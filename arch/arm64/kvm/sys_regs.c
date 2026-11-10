@@ -1762,6 +1762,22 @@ static unsigned int ptrauth_visibility(const struct kvm_vcpu *vcpu,
 	__PTRAUTH_KEY(k ## KEYLO_EL1),					\
 	__PTRAUTH_KEY(k ## KEYHI_EL1)
 
+static unsigned int apple_pauth_visibility(const struct kvm_vcpu *vcpu,
+					   const struct sys_reg_desc *rd)
+{
+	return kvm_has_apple_pauth() ? 0 : REG_HIDDEN;
+}
+
+/*
+ * The guest's Apple PAuth state, for userspace: a VMM serves the guest's
+ * key management hypercalls with KVM_SET_ONE_REG on the EL12 encodings.
+ * The guest itself can't access it: if its access traps, it UNDEFs, as
+ * do the EL1 forms, APSTS and the VM key, which have no entry here.
+ */
+#define APPLE_PAUTH_REG(enc, r)						\
+	{ SYS_DESC(SYS_IMP_APL_ ## enc), undef_access, reset_val, r, 0,	\
+	  .visibility = apple_pauth_visibility }
+
 static bool access_arch_timer(struct kvm_vcpu *vcpu,
 			      struct sys_reg_params *p,
 			      const struct sys_reg_desc *r)
@@ -4136,11 +4152,16 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 
 	EL2_REG(SP_EL2, NULL, reset_unknown, 0),
 
+	APPLE_PAUTH_REG(KERNKEYLO_EL12, APPLE_KERNKEYLO_EL1),
+	APPLE_PAUTH_REG(KERNKEYHI_EL12, APPLE_KERNKEYHI_EL1),
+
 	{ SYS_DESC(SYS_IMP_APL_AFPCR_EL0), access_apple_afpcr, reset_val,
 	  APPLE_AFPCR_EL0, 0, .visibility = apple_afpcr_visibility },
 
 	{ SYS_DESC(SYS_IMP_APL_ASPSR_EL1), access_apple_aspsr, reset_val,
 	  APPLE_ASPSR_EL1, 0, .visibility = apple_aspsr_visibility },
+
+	APPLE_PAUTH_REG(APCTL_EL12, APPLE_APCTL_EL1),
 };
 
 static bool handle_at_s1e01(struct kvm_vcpu *vcpu, struct sys_reg_params *p,
