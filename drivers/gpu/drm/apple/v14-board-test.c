@@ -104,6 +104,26 @@ static void v14_board_j514c(struct kunit *test)
 	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6031-dcp", j516, &known));
 }
 
+static void v14_board_j514m(struct kunit *test)
+{
+	const struct dcp_v14_board *b;
+	bool known;
+
+	b = board_for("apple,t6034-dcp", j514, &known);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_STREQ(test, b->panel, "apple,panel-j514");
+	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6034-handoff");
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
+	KUNIT_EXPECT_TRUE(test, b->panel_nits);
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, true));
+	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6034-dcp", j516, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6034-dcp", NULL, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+}
+
 /*
  * A T6031 DCP is matched by its panel node: a T6034 (J514M, J516M) with the
  * J514 or J516 panel gets that panel's T6031 record (its DCP image is still
@@ -348,6 +368,7 @@ static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_j504),
 	KUNIT_CASE(v14_board_j516c),
 	KUNIT_CASE(v14_board_j514c),
+	KUNIT_CASE(v14_board_j514m),
 	KUNIT_CASE(v14_board_t6031_other_boards),
 	KUNIT_CASE(v14_board_j516c_image),
 	KUNIT_CASE(v14_board_unchanged),

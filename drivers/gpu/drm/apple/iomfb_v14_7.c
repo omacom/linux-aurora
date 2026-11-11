@@ -282,6 +282,10 @@ static const struct dcp_v14_board dcp_v14_board_j514m = {
 	.handoff = "apple,t6034-handoff",
 	.promotion = true,
 	.log_bringup = true,
+	/* Same pinned DCP image as J516C: zero stamps cap this panel at 60 fps. */
+	.swap_timestamps = true,
+	/* J516C's 14.7 image uses the bounded nits block for the J514 panel too. */
+	.panel_nits = true,
 };
 
 static const struct dcp_v14_board *const dcp_v14_boards[] = {
