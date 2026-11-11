@@ -111,8 +111,9 @@ static void v14_board_t6034(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, b->name, "J514M");
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6034-handoff");
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
-	KUNIT_EXPECT_FALSE(test, b->panel_nits);
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_TRUE(test, b->panel_nits);
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, true));
 
 	b = board_for("apple,t6034-dcp", j516, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
