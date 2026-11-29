@@ -75,8 +75,18 @@ static void hci_read_codec_capabilities(struct hci_dev *hdev, __u8 transport,
 			skb = __hci_cmd_sync_sk(hdev, HCI_OP_READ_LOCAL_CODEC_CAPS,
 						sizeof(*cmd), cmd, 0, HCI_CMD_TIMEOUT, NULL);
 			if (IS_ERR(skb)) {
-				bt_dev_err(hdev, "Failed to read codec capabilities (%ld)",
-					   PTR_ERR(skb));
+				if (PTR_ERR(skb) == -EINVAL) {
+					bt_dev_dbg(hdev,
+						   "No codec capabilities for codec %u transport %u",
+						   cmd->id, cmd->transport);
+					hci_dev_lock(hdev);
+					hci_codec_list_add(&hdev->local_codecs, cmd,
+							   NULL, NULL, 0);
+					hci_dev_unlock(hdev);
+				} else {
+					bt_dev_err(hdev, "Failed to read codec capabilities (%ld)",
+						   PTR_ERR(skb));
+				}
 				continue;
 			}
 
