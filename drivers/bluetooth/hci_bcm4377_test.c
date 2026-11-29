@@ -122,9 +122,125 @@ static void bcm4377_footer_event_len_test(struct kunit *test)
 	}
 }
 
+/*
+ * BCM4388 returns separate ID and transport arrays for Read Local Supported
+ * Codecs v2; verify re-interleaving against a live BCM4388 capture.
+ */
+static void bcm4377_fixup_codecs_v2_bcm4388_test(struct kunit *test)
+{
+	static const u8 raw[] = {
+		HCI_EV_CMD_COMPLETE, 0x19, 0x01, 0x0d, 0x10,
+		0x00, 0x07,
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+		0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04,
+		0x01,
+		0x75, 0x00, 0x10, 0x00,
+		0x02,
+	};
+	static const u8 expected[] = {
+		HCI_EV_CMD_COMPLETE, 0x19, 0x01, 0x0d, 0x10,
+		0x00, 0x07,
+		0x00, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03, 0x02,
+		0x04, 0x02, 0x05, 0x02, 0x06, 0x04,
+		0x01,
+		0x75, 0x00, 0x10, 0x00, 0x02,
+	};
+	struct sk_buff *skb;
+
+	skb = bt_skb_alloc(sizeof(raw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	memcpy(skb_put(skb, sizeof(raw)), raw, sizeof(raw));
+
+	bcm4377_fixup_codecs_v2(skb);
+	KUNIT_EXPECT_EQ(test, skb->len, sizeof(expected));
+	KUNIT_EXPECT_EQ(test, memcmp(skb->data, expected, sizeof(expected)), 0);
+	kfree_skb(skb);
+}
+
+static void bcm4377_fixup_codecs_v2_multi_vendor_test(struct kunit *test)
+{
+	static const u8 raw[] = {
+		HCI_EV_CMD_COMPLETE, 0x14, 0x01, 0x0d, 0x10,
+		0x00, 0x02,
+		0x05, 0x06,
+		0x02, 0x04,
+		0x02,
+		0x75, 0x00, 0x10, 0x00,
+		0x4c, 0x00, 0x01, 0x02,
+		0x02, 0x04,
+	};
+	static const u8 expected[] = {
+		HCI_EV_CMD_COMPLETE, 0x14, 0x01, 0x0d, 0x10,
+		0x00, 0x02,
+		0x05, 0x02, 0x06, 0x04,
+		0x02,
+		0x75, 0x00, 0x10, 0x00, 0x02,
+		0x4c, 0x00, 0x01, 0x02, 0x04,
+	};
+	struct sk_buff *skb;
+
+	skb = bt_skb_alloc(sizeof(raw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	memcpy(skb_put(skb, sizeof(raw)), raw, sizeof(raw));
+
+	bcm4377_fixup_codecs_v2(skb);
+	KUNIT_EXPECT_EQ(test, skb->len, sizeof(expected));
+	KUNIT_EXPECT_EQ(test, memcmp(skb->data, expected, sizeof(expected)), 0);
+	kfree_skb(skb);
+}
+
+static void bcm4377_fixup_codecs_v2_ignored_test(struct kunit *test)
+{
+	static const u8 err_status[] = {
+		HCI_EV_CMD_COMPLETE, 0x08, 0x01, 0x0d, 0x10,
+		0x12, 0x01, 0x05, 0x02, 0x00,
+	};
+	static const u8 other_opcode[] = {
+		HCI_EV_CMD_COMPLETE, 0x08, 0x01, 0x0b, 0x10,
+		0x00, 0x01, 0x05, 0x02, 0x00,
+	};
+	static const u8 truncated_skb[] = {
+		HCI_EV_CMD_COMPLETE, 0x19, 0x01, 0x0d, 0x10,
+		0x00, 0x07, 0x00, 0x01, 0x02,
+	};
+	static const u8 truncated_plen[] = {
+		HCI_EV_CMD_COMPLETE, 0x08, 0x01, 0x0d, 0x10,
+		0x00, 0x07, 0x00, 0x01, 0x02,
+	};
+	static const u8 empty_codecs[] = {
+		HCI_EV_CMD_COMPLETE, 0x06, 0x01, 0x0d, 0x10,
+		0x00, 0x00, 0x00,
+	};
+	static const struct {
+		const u8 *data;
+		size_t len;
+	} cases[] = {
+		{ err_status, sizeof(err_status) },
+		{ other_opcode, sizeof(other_opcode) },
+		{ truncated_skb, sizeof(truncated_skb) },
+		{ truncated_plen, sizeof(truncated_plen) },
+		{ empty_codecs, sizeof(empty_codecs) },
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct sk_buff *skb = bt_skb_alloc(cases[i].len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, skb);
+		memcpy(skb_put(skb, cases[i].len), cases[i].data, cases[i].len);
+		bcm4377_fixup_codecs_v2(skb);
+		KUNIT_EXPECT_EQ(test, skb->len, cases[i].len);
+		KUNIT_EXPECT_EQ(test, memcmp(skb->data, cases[i].data, cases[i].len), 0);
+		kfree_skb(skb);
+	}
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
+	KUNIT_CASE(bcm4377_fixup_codecs_v2_bcm4388_test),
+	KUNIT_CASE(bcm4377_fixup_codecs_v2_multi_vendor_test),
+	KUNIT_CASE(bcm4377_fixup_codecs_v2_ignored_test),
 	{}
 };
 
