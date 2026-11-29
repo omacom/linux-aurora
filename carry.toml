@@ -117,3 +117,25 @@ ours = "xart-pin-7.3"
 commit = "7d15e097880b49a4f07fa203b6bae0fd5c3a189f"
 why = "M1 Air (J313) Touch ID: the owner can pin the shared xART lockers setup rewrites (7.3 port, Naeem's J313 stage C/D pass)"
 upstream = "port of omacom/linux-aurora#486 and #506 (7.2 line, open); drops when they land upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#3605"
+commit = "222e0e6b1a2d3e9427e70eea9484c33ca14c8513"
+why = "Thunderbolt ACIO: stop ~10/s Phase 3 AT register read timeout syslog spam from wiping out the boot dmesg ring buffer on unanswered ports"
+
+[[carry]]
+pr = "aurora-silicon/linux#3606"
+commit = "4551c62631fce1bb0d75eee16b7f6963cace3d0c"
+why = "ANE (H14): bind quietly when firmware is absent so boot has no spurious -ENODEV error and the seven PMGR domains reach sync_state()"
+
+[[carry]]
+pr = "aurora-silicon/linux#3607"
+commit = "40936f1338528a5a33f4410fbeec4d5c2cb92979"
+commits = ["21bf1ba01f000e5869b7f749166090cf55663151", "aa3002fe6e90dd132bf73800c2254e18d1b28b30"]
+why = "Bluetooth (BCM4388): fix Read Local Supported Codecs v2 SoA layout and -EINVAL SCO caps so boot has zero codec capability errors and LC3 enumerates"
+note = "carries the two runtime commits; the third commit adds KUnit tests to hci_bcm4377_test.c which postdates intake 00cbc67d1a0c"
+
+[[carry]]
+pr = "aurora-silicon/linux#3608"
+commit = "87830763197ebd055c6c84b7160112a3f5ed28a0"
+why = "Asahi GPU: honor fault_log_ratelimit() in mark_pending_events() so suppressed GPU fault/timeout bursts do not leak Pending events lines"
