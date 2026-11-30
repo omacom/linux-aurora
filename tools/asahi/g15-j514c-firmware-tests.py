@@ -29,9 +29,10 @@ for match in re.finditer(
     }
     machine = re.search(r'machine:\s*Some\(kernel::c_str!\("([^"]+)"\)\)', body)
     rows.append((fields, digest, machine.group(1) if machine else None))
-assert sum(machine == "apple,j514c" for _, _, machine in rows) == 2
-assert any(machine == "apple,j516c" for _, _, machine in rows)
-assert all(machine == "apple,j516c" for _, _, machine in rows if machine != "apple,j514c")
+# Both T6031 MacBook Pros take every row (4 measured raw + 1 normalized b000); the digests stay distinct.
+assert len(rows) == 5
+assert all(machine is None for _, _, machine in rows)
+assert len({tuple(digest) for _, digest, _ in rows}) == len(rows)
 measurements = []
 machines = []
 for fields, digest, machine in rows:
@@ -63,36 +64,22 @@ fn expected(sha256: &[u8; 32], board: &str) -> Verdict {
     }
 }
 #[test]
-fn j514c_exact_candidate() {
-  for index in (0..MACHINES.len()).filter(|&i| MACHINES[i] == Some("apple,j514c")) {
-    let exact = rows("apple,j514c")[index].0;
-    assert_eq!(lookup::verdict(&exact, rows("apple,j514c"), 0), Verdict::Pinned(index));
-    for board in ["apple,j516c", "apple,j514m", "apple,j516m"] {
-        assert_eq!(lookup::verdict(&exact, rows(board), 0), expected(&exact.sha256, board));
+fn every_row_on_both_t6031_boards() {
+  for index in 0..MACHINES.len() {
+    let exact = rows("apple,j516c")[index].0;
+    for board in ["apple,j514c", "apple,j516c"] {
+      assert_eq!(lookup::verdict(&exact, rows(board), 0), Verdict::Pinned(index));
+      assert_eq!(lookup::verdict(&exact, rows(board), 0), expected(&exact.sha256, board));
+      let mut bad = exact; bad.sha256[31] ^= 1;
+      assert_eq!(lookup::verdict(&bad, rows(board), 0), Verdict::Refused);
+      let mut bad = exact; bad.text_size += 0x4000;
+      assert_eq!(lookup::verdict(&bad, rows(board), 0), Verdict::Refused);
+      let mut bad = exact; bad.data_size += 0x4000;
+      assert_eq!(lookup::verdict(&bad, rows(board), 0), Verdict::Refused);
+      let mut bad = exact; bad.marker += 8;
+      assert_eq!(lookup::verdict(&bad, rows(board), 0), Verdict::Refused);
     }
-    let mut bad = exact; bad.sha256[31] ^= 1;
-    assert_eq!(lookup::verdict(&bad, rows("apple,j514c"), 0), Verdict::Refused);
-    let mut bad = exact; bad.text_size += 0x4000;
-    assert_eq!(lookup::verdict(&bad, rows("apple,j514c"), 0), Verdict::Refused);
-    let mut bad = exact; bad.data_size += 0x4000;
-    assert_eq!(lookup::verdict(&bad, rows("apple,j514c"), 0), Verdict::Refused);
-    let mut bad = exact; bad.marker += 8;
-    assert_eq!(lookup::verdict(&bad, rows("apple,j514c"), 0), Verdict::Refused);
   }
-}
-#[test]
-fn existing_rows_unchanged() {
-    for (index, board) in MACHINES.into_iter().enumerate() {
-        if board.is_none() || board == Some("apple,j516c") {
-            let measured = rows("apple,j516c")[index].0;
-            assert_eq!(lookup::verdict(&measured, rows("apple,j516c"), 0), Verdict::Pinned(index));
-            if board.is_some() {
-                for other in ["apple,j514c", "apple,j514m", "apple,j516m"] {
-                    assert_eq!(lookup::verdict(&measured, rows(other), 0), expected(&measured.sha256, other));
-                }
-            }
-        }
-    }
 }
 '''
 for token, replacement in {
