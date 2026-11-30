@@ -255,11 +255,10 @@ static const struct dcp_v14_board dcp_v14_board_j516m = {
 /*
  * J514C (MacBook Pro 14", M3 Max): the T6031 DCP running the J516C image
  * (the DCP image is the SoC's; its UUID is checked at probe), in the J514S
- * chassis, so the J514 panel: the board file names the J514S panel values,
- * not yet read from a J514C, and the panel size comes from the boot
- * framebuffer. Every panel timing and the display clock are logged. Selected
- * by the T6031 DCP and the J514 panel (apple,panel-j514), which a T6034 J514M
- * has too.
+ * chassis, so the 3024x1964 J514 panel with 74 notch rows, as on the J504.
+ * The board file names the J514S panel values, not yet read from a J514C.
+ * Every panel timing and the display clock are logged. Selected by the T6031
+ * DCP and the J514 panel (apple,panel-j514).
  */
 static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.name = "J514C",
@@ -268,11 +267,17 @@ static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.panel = "apple,panel-j514",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6031-handoff",
+	.panel_width = 3024,
+	.panel_height = 1964,
 	.promotion = true,
 	.log_bringup = true,
+	.base_edid = true,
+	/* The J516C image, as on the J514M: same stamps and nits block. */
+	.swap_timestamps = true,
+	.panel_nits = true,
 };
 
-/* J514M's 14.7 DCP image and panel geometry. */
+/* J514M's 14.7 DCP image and J514 panel. */
 static const struct dcp_v14_board dcp_v14_board_j514m = {
 	.name = "J514M",
 	.debugfs = "dcp-j514m",
@@ -280,8 +285,11 @@ static const struct dcp_v14_board dcp_v14_board_j514m = {
 	.panel = "apple,panel-j514",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6034-handoff",
+	.panel_width = 3024,
+	.panel_height = 1964,
 	.promotion = true,
 	.log_bringup = true,
+	.base_edid = true,
 	/* Same pinned DCP image as J516C: zero stamps cap this panel at 60 fps. */
 	.swap_timestamps = true,
 	/* J516C's 14.7 image uses the bounded nits block for the J514 panel too. */

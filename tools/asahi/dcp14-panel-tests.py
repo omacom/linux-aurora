@@ -153,14 +153,15 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      height=2234;assert(dcp_v14_geometry(&m)==0&&m.panel_height==2234);
      height=2160;notch=0;assert(dcp_v14_geometry(&m)==-EINVAL);
      notch=74;width=3024;stride=width*4;height=1890;assert(dcp_v14_geometry(&m)==-EINVAL);
-     /* J514C is now admitted explicitly; its dimensions come from simplefb. */
+     /* J514C: the J514 panel, 3024x1964, like the J504. */
      panel.compatible="apple,panel-j514";
      const struct dcp_v14_board *c14=iomfb_v14_7_board(&dev);
      assert(!IS_ERR(c14)&&c14==&dcp_v14_board_j514c&&c14!=c);
      assert(!strcmp(c14->name,"J514C")&&!strcmp(c14->debugfs,"dcp-j514c"));
      assert(!strcmp(c14->firmware_uuid,"F493F03E-CC40-3D89-9A08-5F259BA2B246"));
      assert(!strcmp(c14->handoff,"apple,t6031-handoff")&&c14->promotion&&c14->log_bringup);
-     assert(!c14->panel_width&&!c14->panel_height&&!c14->ctm_set&&!c14->ctm_get);
+     assert(c14->panel_width==3024&&c14->panel_height==1964&&!c14->ctm_set&&!c14->ctm_get);
+     assert(c14->swap_timestamps&&c14->panel_nits&&c14->base_edid);
      image_uuid=c14->firmware_uuid;assert(probe_gate(&dev,c14)==0);
      image_uuid="90F849E1-B422-367E-B389-50246F8DEC47";assert(probe_gate(&dev,c14)==-ENODEV);
      image_uuid=NULL;assert(probe_gate(&dev,c14)==-ENODEV);
@@ -170,10 +171,12 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      width=3024;height=1890;stride=width*4;notch=74;
      assert(dcp_v14_geometry(&m14)==0&&m14.panel_width==3024&&m14.panel_height==1964);
      assert(m14.notch_rows==74);
-     /* Unsized board with boot loader keeping the notch (aura show-notch=1): 1964 stays 1964. */
+     /* A boot loader that keeps the notch rows hands over the whole panel. */
      height=1964;boot_show_notch=true;
-     assert(dcp_v14_geometry(&m14)==0&&m14.panel_width==3024&&m14.panel_height==1964&&m14.notch_rows==74);
-     boot_show_notch=false;height=1890;
+     assert(dcp_v14_geometry(&m14)==0&&m14.panel_height==1964&&m14.notch_rows==74);
+     boot_show_notch=false;assert(dcp_v14_geometry(&m14)==0&&m14.panel_height==1964);height=1890;
+     width=3456;stride=width*4;height=2160;assert(dcp_v14_geometry(&m14)==-EINVAL);
+     width=3024;stride=width*4;height=1890;
      stride++;assert(dcp_v14_geometry(&m14)==-EINVAL);stride--;
      notch=MAX_NOTCH_HEIGHT+1;assert(dcp_v14_geometry(&m14)==-EINVAL);notch=74;
      width=0;stride=0;assert(dcp_v14_geometry(&m14)==-EINVAL);
