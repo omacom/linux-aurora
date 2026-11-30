@@ -33,6 +33,14 @@ mod sensor;
 mod shim;
 mod shmem;
 mod sks;
+mod stac;
+mod stac_client;
+#[allow(dead_code)]
+mod stac_lifecycle;
+#[allow(dead_code)]
+mod stac_ops;
+#[allow(dead_code)]
+mod stac_ta_wire;
 mod store;
 mod transfer;
 mod trusted;
@@ -101,6 +109,10 @@ static_assert!(VERIFY_WORK_ID != 0);
 const LATE_ATTACH_WORK_ID: u64 = 4;
 static_assert!(LATE_ATTACH_WORK_ID != VERIFY_WORK_ID && LATE_ATTACH_WORK_ID != ENROL_WORK_ID);
 static_assert!(LATE_ATTACH_WORK_ID != SETTLE_WORK_ID && LATE_ATTACH_WORK_ID != 0);
+const STAC_WORK_ID: u64 = 5;
+static_assert!(STAC_WORK_ID != LATE_ATTACH_WORK_ID && STAC_WORK_ID != VERIFY_WORK_ID);
+static_assert!(STAC_WORK_ID != ENROL_WORK_ID && STAC_WORK_ID != SETTLE_WORK_ID);
+static_assert!(STAC_WORK_ID != 0);
 
 // When an attach-time sensor bring-up falls short, one more round runs this
 // long after Touch ID was activated. A round that cannot run yet, because the
@@ -359,6 +371,7 @@ enum ImageOutcome {
 
 enum CaptureWait {
     Ready(u32),
+    AccessoryReady,
     Timeout,
     Fault(u8),
     Abandon,
@@ -703,9 +716,32 @@ struct SepData {
     #[pin]
     ool_scrd: Mutex<Option<OolPair>>,
     #[pin]
+    scrd_exchange_lock: Mutex<()>,
+    #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
     scrd_wq: CondVar,
+
+    #[pin]
+    ool_stac: Mutex<Option<OolPair>>,
+    #[pin]
+    stac_rx: Mutex<stac::Exchange>,
+    #[pin]
+    stac_wq: CondVar,
+    #[pin]
+    stac_op: Mutex<()>,
+    #[pin]
+    stac_event_lock: Mutex<()>,
+    #[pin]
+    stac_lc: Mutex<stac_lifecycle::Lifecycle>,
+    #[pin]
+    stac_attach: Mutex<Option<stac_client::Attach>>,
+    #[pin]
+    stac_ready_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
+    stac_named: Atomic<bool>,
+    stac_layout: Atomic<u32>,
+    stac_absent_logged: Atomic<bool>,
+    stac_ta_session: Atomic<bool>,
 
     #[pin]
     bio_session: Mutex<bio::Session>,
@@ -793,12 +829,16 @@ struct SepData {
 
     #[pin]
     late_attach_work: DelayedWork<SepData, LATE_ATTACH_WORK_ID>,
+
+    #[pin]
+    stac_work: Work<SepData, STAC_WORK_ID>,
 }
 
 impl_has_work! {
     impl HasWork<Self, 0> for SepData { self.rx_work }
     impl HasWork<Self, ENROL_WORK_ID> for SepData { self.enrol_work }
     impl HasWork<Self, VERIFY_WORK_ID> for SepData { self.verify_work }
+    impl HasWork<Self, STAC_WORK_ID> for SepData { self.stac_work }
 }
 
 impl_has_delayed_work! {
@@ -842,6 +882,12 @@ impl SepData {
             proto::EP_SCRD,
             OOL_SIZE_SCRD,
             (OOL_SIZE_SCRD, OOL_SIZE_SCRD),
+        )?;
+        let ool_stac = Self::alloc_ool(
+            dev,
+            stac::EP_STAC,
+            stac::OOL_SIZE_STAC,
+            (stac::OOL_SIZE_STAC, stac::OOL_SIZE_STAC),
         )?;
         let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
@@ -945,8 +991,21 @@ impl SepData {
                 sks_probe <- new_mutex!(SksProbe::new()),
                 sks_wq <- new_condvar!("SepData::sks_wq"),
                 ool_scrd <- new_mutex!(Some(ool_scrd)),
+                scrd_exchange_lock <- new_mutex!(()),
                 scrd_probe <- new_mutex!(ScrdProbe::new()),
                 scrd_wq <- new_condvar!("SepData::scrd_wq"),
+                ool_stac <- new_mutex!(Some(ool_stac)),
+                stac_rx <- new_mutex!(stac::Exchange::new()),
+                stac_wq <- new_condvar!("SepData::stac_wq"),
+                stac_op <- new_mutex!(()),
+                stac_event_lock <- new_mutex!(()),
+                stac_lc <- new_mutex!(stac_lifecycle::Lifecycle::new()),
+                stac_attach <- new_mutex!(None),
+                stac_ready_uid <- new_mutex!(None),
+                stac_named: Atomic::new(false),
+                stac_layout: Atomic::new(0),
+                stac_absent_logged: Atomic::new(false),
+                stac_ta_session: Atomic::new(true),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -983,6 +1042,7 @@ impl SepData {
                 verify_work <- new_work!("SepData::verify_work"),
                 settle_work <- new_delayed_work!("SepData::settle_work"),
                 late_attach_work <- new_delayed_work!("SepData::late_attach_work"),
+                stac_work <- new_work!("SepData::stac_work"),
             }),
             GFP_KERNEL,
         )
@@ -1837,6 +1897,7 @@ impl SepData {
         payload: &[u8],
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
+        let _exchange = self.scrd_exchange_lock.lock();
         if !self.ool_registered(&self.ool_scrd) {
             return None;
         }
@@ -1987,44 +2048,147 @@ impl SepData {
         Some(acm_handle)
     }
 
-    fn establish_scrd_match_context(&self, user: crate::sbio::UserId) -> bool {
+    pub(crate) fn mint_scrd_accessory_auth_handle(
+        &self,
+        wait_ms: u32,
+    ) -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
         if !self.scrd_ready() {
-            return false;
+            return None;
         }
-        let Some(du) = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID) else {
-            return false;
-        };
+        let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)?;
+        let du = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID)?;
         let special = du.special_handle();
         let stored = match keybag::read(keybag::Slot::Identity) {
             Ok(keybag::State::Present(s)) => s,
-            _ => {
-                return false;
-            }
+            _ => return None,
         };
 
-        let established = (|| -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
-            let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
-            if status != 0 {
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+        if status != 0 {
+            dev_warn!(self.dev, "stac: scrd init status {}\n", status);
+            return None;
+        }
+        let (status, out) =
+            self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
+        if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
+            dev_warn!(self.dev, "stac: scrd context create status {}\n", status);
+            return None;
+        }
+        let mut acm_handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        acm_handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&acm_handle))?;
+        if status != 0 {
+            crate::image::wipe(&mut acm_handle);
+            dev_warn!(self.dev, "stac: scrd externalize status {}\n", status);
+            return None;
+        }
+        let Some(out) = self.sks_send(self.sks_req_verify_secret(special, stored.secret(), &acm_handle)) else {
+            crate::image::wipe(&mut acm_handle);
+            return None;
+        };
+        if out.reply.status != 0 {
+            crate::image::wipe(&mut acm_handle);
+            dev_warn!(self.dev, "stac: sks verify_secret status {}\n", out.reply.status);
+            return None;
+        }
+
+        if wait_ms > 0 {
+            dev_info!(
+                self.dev,
+                "stac: double-press the MacBook Touch ID button now (waiting up to {} s)...\n",
+                wait_ms / 1000
+            );
+        }
+
+        let step_ms: u32 = 200;
+        let mut elapsed: u32 = 0;
+        let mut add_st: i32 = -1;
+        let mut satisfied = false;
+        loop {
+            if self.shutting_down.load(Relaxed) || shim::stac_ta_is_detached() {
+                crate::image::wipe(&mut acm_handle);
                 return None;
             }
-            let (status, out) =
-                self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
-            if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
-                return None;
+            if let Some((st, _)) = self.scrd_command(&crate::scrd::scrd_add_credential(
+                &acm_handle,
+                crate::scrd::ACM_CRED_PUSH_BUTTON_SECONDARY,
+            )) {
+                add_st = st;
+                if add_st == 0 {
+                    // Use preflight=true so maxUsageCount=1 is NOT consumed before stac 0x14!
+                    if let Some((pol_st, pol_out)) = self.scrd_command(
+                        &crate::scrd::scrd_verify_accessory_authorization_preflight(&acm_handle),
+                    ) {
+                        satisfied = pol_st == 0
+                            && pol_out.len() >= 4
+                            && u32::from_le_bytes([pol_out[0], pol_out[1], pol_out[2], pol_out[3]])
+                                != 0;
+                        if satisfied {
+                            break;
+                        }
+                    }
+                }
             }
-            let mut acm_handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
-            acm_handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
-            let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&acm_handle))?;
-            if status != 0 {
-                return None;
+            if elapsed >= wait_ms {
+                break;
             }
-            let out = self.sks_send(self.sks_req_verify_secret(special, stored.secret(), &acm_handle))?;
-            if out.reply.status != 0 {
-                return None;
-            }
-            self.scrd_command(&crate::scrd::scrd_verify_touchid_enrollment(&acm_handle))?;
-            Some(acm_handle)
-        })().is_some();
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(step_ms)));
+            elapsed = elapsed.saturating_add(step_ms);
+        }
+
+        dev_info!(
+            self.dev,
+            "stac: scrd AccessoryAuthorization preflight add_st={} satisfied={}\n",
+            add_st,
+            satisfied
+        );
+        if add_st != 0 || !satisfied {
+            crate::image::wipe(&mut acm_handle);
+            return None;
+        }
+        Some(acm_handle)
+    }
+
+    fn mint_scrd_acm_handle_for(
+        &self,
+        user: crate::sbio::UserId,
+    ) -> Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]> {
+        if !self.scrd_ready() {
+            return None;
+        }
+        let du = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID)?;
+        let special = du.special_handle();
+        let stored = match keybag::read(keybag::Slot::Identity) {
+            Ok(keybag::State::Present(s)) => s,
+            _ => return None,
+        };
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+        if status != 0 {
+            return None;
+        }
+        let (status, out) =
+            self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
+        if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
+            return None;
+        }
+        let mut acm_handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        acm_handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(&acm_handle))?;
+        if status != 0 {
+            return None;
+        }
+        let out = self.sks_send(self.sks_req_verify_secret(special, stored.secret(), &acm_handle))?;
+        if out.reply.status != 0 {
+            return None;
+        }
+        self.scrd_command(&crate::scrd::scrd_verify_touchid_enrollment(&acm_handle))?;
+        Some(acm_handle)
+    }
+
+    fn establish_scrd_match_context(&self, user: crate::sbio::UserId) -> bool {
+        let established = self.mint_scrd_acm_handle_for(user).is_some();
         dev_info!(self.dev, "scrd: cold-match credential established {}\n", established);
         established
     }
@@ -2228,6 +2392,7 @@ impl SepData {
         }
 
         this.run_bringup();
+        Self::queue_stac_online(this.clone());
         diag::bringup_ended();
         this.finish_bringup();
         Self::arm_settle(this);
@@ -2299,6 +2464,8 @@ impl SepData {
 
             proto::EP_SCRD => self.on_scrd(msg),
 
+            stac::EP_STAC => self.on_stac(msg),
+
             proto::EP_BOOT => self.on_boot(msg),
 
             ep => dev_info!(self.dev, "rx: unhandled endpoint {:#04x} (msg0 {:#018x})\n", ep, msg.msg0),
@@ -2336,6 +2503,7 @@ impl SepData {
         match f.ty {
             proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
                 let _ = table.slot(f.param);
+                self.stac_discovered(&f);
                 diag::endpoints(table.eps.len());
                 dev_info!(
                     self.dev,
@@ -2358,12 +2526,14 @@ impl SepData {
             self.trusted_ready.notify_all();
         }
         bio::release(&mut self.bio_session.lock());
+        shim::ta_bio_notify_detach();
         self.worker_gone.notify_all();
         self.rng_shutdown.store(true, Relaxed);
         self.control_wq.notify_all();
         self.sbio_wq.notify_all();
         self.sks_wq.notify_all();
         self.scrd_wq.notify_all();
+        self.stac_wq.notify_all();
         pm::unregister();
         // Release any capture start still held for a resume that will not be
         // reported now.
@@ -2379,6 +2549,7 @@ impl SepData {
         self.sbio_wq.notify_all();
         self.sks_wq.notify_all();
         self.scrd_wq.notify_all();
+        self.stac_wq.notify_all();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -2391,6 +2562,7 @@ impl SepData {
             sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast());
             sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.enrol_work)).cast());
             sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.verify_work)).cast());
+            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast());
             sep_cancel_delayed_work_sync(
                 DelayedWork::raw_as_work(core::ptr::addr_of!(self.settle_work)).cast(),
             );
@@ -2411,6 +2583,7 @@ impl SepData {
             &self.ool_sbio,
             &self.ool_sks,
             &self.ool_scrd,
+            &self.ool_stac,
         ] {
             if let Some(buffers) = slot.lock().take() {
                 if buffers.registered {
@@ -2603,7 +2776,19 @@ impl WorkItem<VERIFY_WORK_ID> for SepData {
 }
 
 
-struct SepDriver(Arc<SepData>);
+impl WorkItem<STAC_WORK_ID> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        this.run_stac_online();
+    }
+}
+
+
+struct SepDriver {
+    data: Arc<SepData>,
+    stac: stac_client::Client,
+}
 
 // Deliberately not exported as a module alias: udev must not load the driver
 // on its own. The loader service loads it once the iBoot system container's
@@ -2680,13 +2865,18 @@ impl platform::Driver for SepDriver {
             SepData::arm_settle(&data);
         }
 
-        Ok(SepDriver(data))
+        let stac = stac_client::Client::register(data.clone());
+
+        Ok(SepDriver { data, stac })
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
-        self.0.remove();
+        // Stop SEP workers (verify/enrol/stac) before tearing down the TA shim
+        // and freeing its capture buffer; `self.stac` keeps `Arc<SepData>` live.
+        self.data.remove();
+        self.stac.unregister();
     }
 }
 
