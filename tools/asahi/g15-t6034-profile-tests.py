@@ -157,12 +157,13 @@ fn main() {
 }
 '''
 for token,replacement in {'FIRMWARE':firmware,'MATCHING':str(G15/'identity/matching.rs'),'LOOKUP':str(G15/'identity/lookup.rs')}.items():identity_source=identity_source.replace(token,replacement)
+# Both T6034 boards must power up as the 30-core G15C.
+source = source.replace(' assert_eq!((c.hw_ids', ' assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041200,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0001040a,0x7b5ed7f5fd));\n assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5fc7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fc));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5ff));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0));\n' + ' assert_eq!((c.hw_ids', 1)
 j516m_source = source.replace('let c=&t6034::CONFIG;', 'let c=&j516m::CONFIG;')
 j516m_source = j516m_source.replace('use g15::hw::{t6031,t6034};', 'use g15::hw::{t6031,j516m};')
 j516m_source = j516m_source.replace('apple,j514m', 'apple,j516m')
 j516m_source = j516m_source.replace('0x7b5fc7f5fd', '0x7b5ed7f5fd')
 j516m_source = j516m_source.replace('[0x1fd,0x1fd,0x1fc,0x1ed]', '[0x1fd,0x1fd,0x1ed,0x1ed]')
-j516m_source = j516m_source.replace(' assert_eq!((c.hw_ids', ' assert!(j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fd));\n assert!(!j516m::identity_matches(0x07041200,0x0021040a,0x7b5ed7f5fd));\n assert!(!j516m::identity_matches(0x07041100,0x0001040a,0x7b5ed7f5fd));\n assert!(j516m::identity_matches(0x07041100,0x0021040a,0x7b5fc7f5fd));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fc));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5ff));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0));\n' + ' assert_eq!((c.hw_ids', 1)
 with tempfile.TemporaryDirectory(prefix='t6034-profile-') as temp:
  for name,code in [('profile-j514m',source),('profile-j516m',j516m_source),('measurement-refusal',identity_source)]:
   p=Path(temp)/name;p.with_suffix('.rs').write_text(code)
