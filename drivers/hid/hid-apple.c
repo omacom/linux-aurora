@@ -19,6 +19,7 @@
 
 #include <linux/device.h>
 #include <linux/hid.h>
+#include <linux/hid-apple-ta.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -127,6 +128,7 @@ struct apple_sc {
 	DECLARE_BITMAP(pressed_numlock, KEY_CNT);
 	struct timer_list battery_timer;
 	struct apple_sc_backlight *backlight;
+	struct apple_ta_device *ta;
 };
 
 struct apple_key_translation {
@@ -760,6 +762,31 @@ static void apple_setup_input(struct input_dev *input)
 	apple_setup_key_translation(input, macbookpro_dedicated_esc_fn_keys);
 }
 
+/* The Magic Keyboards with Touch ID, whose Touch ID key reports Consumer Menu. */
+static bool apple_has_touchid_key(struct hid_device *hdev)
+{
+	switch (hdev->product) {
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2021:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2021:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_FINGERPRINT_2024:
+	case USB_DEVICE_ID_APPLE_MAGIC_KEYBOARD_NUMPAD_2024:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool apple_has_ta_collection(struct hid_device *hdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < hdev->maxcollection; i++) {
+		if (hdev->collection[i].usage == 0xff00004b)
+			return true;
+	}
+	return false;
+}
+
 static int apple_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 		struct hid_field *field, struct hid_usage *usage,
 		unsigned long **bit, int *max)
@@ -774,6 +801,12 @@ static int apple_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 		hid_map_usage_clear(hi, usage, bit, max, EV_KEY, KEY_FN);
 		asc->fn_found = true;
 		apple_setup_input(hi->input);
+		return 1;
+	}
+
+	/* The Touch ID key is the power key, as on the Macs with a built-in one. */
+	if (usage->hid == (HID_UP_CONSUMER | 0x0040) && apple_has_touchid_key(hdev)) {
+		hid_map_usage_clear(hi, usage, bit, max, EV_KEY, KEY_POWER);
 		return 1;
 	}
 
@@ -1020,6 +1053,15 @@ static int apple_probe(struct hid_device *hdev,
 		return ret;
 	}
 
+	/*
+	 * On USB the Touch ID interface (0xff00:0x4b) is a dedicated interface;
+	 * leave it to hid-apple-ta.
+	 */
+	if (hdev->bus == BUS_USB && hdev->maxcollection > 0 &&
+	    hdev->collection[0].usage == 0xff00004b &&
+	    apple_has_touchid_key(hdev))
+		return -ENODEV;
+
 	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	if (ret) {
 		hid_err(hdev, "hw start failed\n");
@@ -1042,6 +1084,22 @@ static int apple_probe(struct hid_device *hdev,
 			goto out_err;
 	}
 
+	/*
+	 * On Bluetooth the Touch ID collection shares the HID device with the
+	 * keyboard; publish asc->ta and enable HID I/O before starting client
+	 * attach so early 0x40 identity replies are never dropped in probe.
+	 */
+	if (hdev->bus == BUS_BLUETOOTH && apple_has_touchid_key(hdev) &&
+	    apple_has_ta_collection(hdev)) {
+		struct apple_ta_device *ta = apple_ta_bt_alloc(hdev);
+
+		if (ta) {
+			WRITE_ONCE(asc->ta, ta);
+			hid_device_io_start(hdev);
+			apple_ta_bt_start(ta);
+		}
+	}
+
 	return 0;
 
 out_err:
@@ -1052,9 +1110,33 @@ out_err:
 	return ret;
 }
 
+static int apple_raw_event(struct hid_device *hdev, struct hid_report *report,
+			   u8 *data, int size)
+{
+	struct apple_sc *asc = hid_get_drvdata(hdev);
+	struct apple_ta_device *ta = READ_ONCE(asc->ta);
+
+	/*
+	 * Return negative to prevent __hid_input_report() from forwarding
+	 * biometric and TACP Touch ID frames (0x20/0x21/0x22) to hidraw.
+	 */
+	if (ta && size > 0 &&
+	    (data[0] == 0x20 || data[0] == 0x21 || data[0] == 0x22)) {
+		apple_ta_bt_raw_event(ta, data, size);
+		return -1;
+	}
+	return 0;
+}
+
 static void apple_remove(struct hid_device *hdev)
 {
 	struct apple_sc *asc = hid_get_drvdata(hdev);
+	struct apple_ta_device *ta = READ_ONCE(asc->ta);
+
+	if (ta) {
+		WRITE_ONCE(asc->ta, NULL);
+		apple_ta_bt_detach(ta);
+	}
 
 	if (asc->quirks & APPLE_RDESC_BATTERY)
 		timer_delete_sync(&asc->battery_timer);
@@ -1320,6 +1402,7 @@ static struct hid_driver apple_driver = {
 	.report_fixup = apple_report_fixup,
 	.probe = apple_probe,
 	.remove = apple_remove,
+	.raw_event = apple_raw_event,
 	.event = apple_event,
 	.input_mapping = apple_input_mapping,
 	.input_mapped = apple_input_mapped,
