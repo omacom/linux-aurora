@@ -97,3 +97,12 @@ pub(crate) const CONFIG: Config = Config {
     // ten slots per cluster used by these G15C command words.
     compute: super::t6031::CONFIG.compute,
 };
+
+/// The 14-core-CPU, 30-core-GPU M3 Max (J514M and J516M): its G15C revision and counts, and
+/// exactly 30 enabled cores. Which cores are fused off differs between Macs of the same bin, so
+/// the mask itself is not pinned (the per-cluster plausibility check in `start()` still applies).
+pub(crate) const ENABLED_CORES: u32 = 30;
+
+pub(crate) fn identity_matches(version: u32, counts: u32, cores: u64) -> bool {
+    version == 0x07041100 && counts == 0x0021040a && cores.count_ones() == ENABLED_CORES
+}
