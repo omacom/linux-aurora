@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * mmio_nisv_wb - Test NISV MMIO load/store-immediate writeback emulation and
- * KVM_CAP_ARM_NISV_TO_USER precedence.
+ * KVM_CAP_ARM_NISV_TO_USER interaction.
  *
  * Verifies:
  *  1. Pre-index and post-index MMIO writeback on userspace-handled MMIO:
@@ -16,9 +16,11 @@
  *  5. CONSTRAINED UNPREDICTABLE writeback forms with Rt == Rn (both loads and
  *     stores, pre-index and post-index) are rejected cleanly without mutating
  *     Rn.
- *  6. KVM_CAP_ARM_NISV_TO_USER takes precedence over in-kernel NISV
- *     load/store-immediate decoding on both userspace and in-kernel MMIO
- *     addresses.
+ *  6. With KVM_CAP_ARM_NISV_TO_USER enabled (as QEMU enables unconditionally),
+ *     decodable single-register load/store-immediate accesses on userspace and
+ *     in-kernel (vGICv3) MMIO are emulated with deferred writeback when
+ *     emulate_nisv_ldst=Y, while non-decodable NISV instructions (e.g. stp and
+ *     Rt == Rn writeback) still exit to userspace with KVM_EXIT_ARM_NISV.
  */
 
 #include <errno.h>
@@ -469,90 +471,180 @@ static void run_rt_eq_rn_case(void *guest_fn, const char *name)
 	ksft_test_result_pass("%s\n", name);
 }
 
-/* --- 7. KVM_CAP_ARM_NISV_TO_USER precedence over emulate_nisv_ldst --- */
+/* --- 7. KVM_CAP_ARM_NISV_TO_USER with emulate_nisv_ldst=Y --- */
 
-extern char nisv_user_pre_insn, nisv_vgic_post_insn;
+extern char nisv_stp_insn, nisv_rt_eq_rn_insn;
 
-static void guest_nisv_precedence_user(void)
+static void guest_nisv_to_user_mmio(void)
 {
 	register u64 base asm("x19") = MMIO_ADDR;
-	register u64 val asm("x20") = 0x42;
+	register u64 val asm("x20") = 0x1122334455667788ULL;
 
-	WRITE_ONCE(expected_abort_pc, (u64)&nisv_user_pre_insn);
+	/* Pre-index store (+16): writes MMIO_ADDR + 16, x19 -> MMIO_ADDR + 16 */
+	asm volatile("str x20, [x19, #16]!"
+		     : "+r"(base) : "r"(val) : "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	GUEST_DONE();
+}
+
+static void guest_nisv_to_user_vgic(void)
+{
+	register u64 base asm("x19") = GICD_BASE_GPA + GICD_IGROUPR + 4;
+	register u32 val asm("w20") = 0x55aa0005U;
+	register u32 readback asm("w21");
+
+	/*
+	 * Pre-index store (+128) to GICD_ISENABLER[1] (SPIs 32..63):
+	 * writes 0x55aa0005 to GICD_BASE_GPA + 0x104, x19 -> +0x104.
+	 */
+	asm volatile("str w20, [x19, #128]!"
+		     : "+r"(base) : "r"(val) : "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	/*
+	 * Post-index load (+4) from GICD_ISENABLER[1]: reads back the enabled
+	 * mask written above and advances x19 -> GICD_BASE_GPA + 0x108.
+	 */
+	asm volatile("ldr w21, [x19], #4"
+		     : "+r"(base), "=r"(readback) :: "memory");
+	GUEST_SYNC_ARGS(0, base, readback, 0, 0);
+
+	GUEST_ASSERT_EQ(readback, val);
+	GUEST_DONE();
+}
+
+static void guest_nisv_to_user_stp(void)
+{
+	register u64 base asm("x19") = MMIO_ADDR;
+	register u64 v0 asm("x20") = 0x1111222233334444ULL;
+	register u64 v1 asm("x21") = 0x5555666677778888ULL;
+
+	WRITE_ONCE(expected_abort_pc, (u64)&nisv_stp_insn);
 	WRITE_ONCE(expected_abort_x19, MMIO_ADDR);
 
-	asm volatile("nisv_user_pre_insn:\n\t"
-		     "str x20, [x19, #16]!\n\t"
-		     : "+r"(base) : "r"(val) : "memory");
-	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV, not silent emulation");
+	/*
+	 * Load/store pair instructions always fault with ISV=0 and are not
+	 * decoded by kvm_emulate_nisv_ldst(), so they still exit to userspace
+	 * via KVM_EXIT_ARM_NISV.
+	 */
+	asm volatile("nisv_stp_insn:\n\t"
+		     "stp x20, x21, [x19, #16]!\n\t"
+		     : "+r"(base) : "r"(v0), "r"(v1) : "memory");
+	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV for stp, not silent emulation");
 }
 
-static void guest_nisv_precedence_vgic(void)
+static void guest_nisv_to_user_rt_eq_rn(void)
 {
-	register u64 base asm("x19") = GICD_BASE_GPA + GICD_TYPER;
-	register u32 val asm("w20");
+	register u64 base asm("x19") = MMIO_ADDR;
 
-	WRITE_ONCE(expected_abort_pc, (u64)&nisv_vgic_post_insn);
-	WRITE_ONCE(expected_abort_x19, GICD_BASE_GPA + GICD_TYPER);
+	WRITE_ONCE(expected_abort_pc, (u64)&nisv_rt_eq_rn_insn);
+	WRITE_ONCE(expected_abort_x19, MMIO_ADDR);
 
-	asm volatile("nisv_vgic_post_insn:\n\t"
-		     "ldr w20, [x19], #4\n\t"
-		     : "+r"(base), "=r"(val) :: "memory");
-	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV on vGIC, not in-kernel emulation");
+	/*
+	 * .inst 0xf8008e73 = str x19, [x19, #8]!
+	 * Rejected as CONSTRAINED UNPREDICTABLE (Rt == Rn with writeback), so
+	 * it still exits to userspace via KVM_EXIT_ARM_NISV.
+	 */
+	asm volatile("nisv_rt_eq_rn_insn:\n\t"
+		     ".inst 0xf8008e73\n\t"
+		     : "+r"(base) :: "memory");
+	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV for Rt == Rn writeback");
 }
 
-static void test_nisv_to_user_precedence(void)
+static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
+				      u64 expect_ipa)
 {
 	struct kvm_vcpu *vcpu;
-	struct kvm_vm *vm;
-	struct kvm_run *run;
-	int gic_fd;
+	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_fn,
+					   expect_sea_wb_handler);
+	struct kvm_run *run = vcpu->run;
 
-	/* Userspace MMIO range with KVM_CAP_ARM_NISV_TO_USER */
-	vm = vm_create_mmio(&vcpu, guest_nisv_precedence_user,
-			    expect_sea_wb_handler);
 	vm_enable_cap(vm, KVM_CAP_ARM_NISV_TO_USER, 1);
-	run = vcpu->run;
 
 	vcpu_run(vcpu);
 	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
-	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, MMIO_ADDR + 16);
+	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, expect_ipa);
 	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
 
 	vcpu_inject_sea(vcpu);
 	expect_ucall_done(vcpu);
 	kvm_vm_free(vm);
-	ksft_test_result_pass("nisv_to_user_precedence_user_mmio\n");
+	ksft_test_result_pass("%s\n", name);
+}
 
-	/* In-kernel vGIC range with KVM_CAP_ARM_NISV_TO_USER */
-	if (!kvm_supports_vgic_v3()) {
-		ksft_test_result_skip("nisv_to_user_precedence_vgic (no vGICv3)\n");
-		return;
-	}
+static void test_nisv_to_user_interaction(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm;
+	struct kvm_run *run;
+	u64 stored = 0;
+	int gic_fd;
 
-	vm = vm_create_mmio(&vcpu, guest_nisv_precedence_vgic,
-			    expect_sea_wb_handler);
-	gic_fd = vgic_v3_setup(vm, 1, 64);
-	TEST_ASSERT(gic_fd >= 0, "Failed to create vGICv3");
+	/*
+	 * Decodable pre-index store on userspace MMIO with
+	 * KVM_CAP_ARM_NISV_TO_USER enabled must emulate via KVM_EXIT_MMIO with
+	 * deferred writeback.
+	 */
+	vm = vm_create_mmio(&vcpu, guest_nisv_to_user_mmio,
+			    unexpected_dabt_handler);
 	vm_enable_cap(vm, KVM_CAP_ARM_NISV_TO_USER, 1);
 	run = vcpu->run;
 
 	vcpu_run(vcpu);
-	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
-	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, GICD_BASE_GPA + GICD_TYPER);
-	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), GICD_BASE_GPA + GICD_TYPER);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(run->mmio.is_write, "Expected MMIO write");
+	TEST_ASSERT_EQ(run->mmio.phys_addr, MMIO_ADDR + MMIO_STRIDE_OFF);
+	TEST_ASSERT_EQ(run->mmio.len, 8);
+	memcpy(&stored, run->mmio.data, 8);
+	TEST_ASSERT_EQ(stored, 0x1122334455667788ULL);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
 
-	vcpu_inject_sea(vcpu);
+	expect_ucall_sync2(vcpu, MMIO_ADDR + MMIO_STRIDE_OFF,
+			   0x1122334455667788ULL);
 	expect_ucall_done(vcpu);
-	close(gic_fd);
 	kvm_vm_free(vm);
-	ksft_test_result_pass("nisv_to_user_precedence_vgic\n");
+	ksft_test_result_pass("nisv_to_user_emulates_user_mmio\n");
+
+	/*
+	 * Decodable pre-index store and post-index load on in-kernel vGICv3
+	 * with KVM_CAP_ARM_NISV_TO_USER enabled must complete in-kernel.
+	 */
+	if (!kvm_supports_vgic_v3()) {
+		ksft_test_result_skip("nisv_to_user_emulates_vgic (no vGICv3)\n");
+	} else {
+		vm = vm_create_mmio(&vcpu, guest_nisv_to_user_vgic,
+				    unexpected_dabt_handler);
+		gic_fd = vgic_v3_setup(vm, 1, 64);
+		TEST_ASSERT(gic_fd >= 0, "Failed to create vGICv3");
+		vm_enable_cap(vm, KVM_CAP_ARM_NISV_TO_USER, 1);
+
+		expect_ucall_sync2(vcpu, GICD_BASE_GPA + GICD_ISENABLER + 4,
+				   0x55aa0005U);
+		expect_ucall_sync2(vcpu, GICD_BASE_GPA + GICD_ISENABLER + 8,
+				   0x55aa0005U);
+		expect_ucall_done(vcpu);
+		close(gic_fd);
+		kvm_vm_free(vm);
+		ksft_test_result_pass("nisv_to_user_emulates_vgic\n");
+	}
+
+	/*
+	 * Non-decodable NISV instructions must still exit to userspace with
+	 * KVM_EXIT_ARM_NISV and leave Rn untouched.
+	 */
+	run_nisv_to_user_fallback(guest_nisv_to_user_stp,
+				  "nisv_to_user_fallback_stp",
+				  MMIO_ADDR + MMIO_STRIDE_OFF);
+	run_nisv_to_user_fallback(guest_nisv_to_user_rt_eq_rn,
+				  "nisv_to_user_fallback_rt_eq_rn",
+				  MMIO_ADDR + 8);
 }
 
 int main(void)
 {
 	ksft_print_header();
-	ksft_set_plan(12);
+	ksft_set_plan(14);
 
 	test_pre_index_userspace();
 	test_post_index_userspace();
@@ -566,7 +658,7 @@ int main(void)
 	run_rt_eq_rn_case(guest_rt_eq_rn_str_post, "rt_eq_rn_str_post_rejected");
 	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_pre, "rt_eq_rn_ldr_pre_rejected");
 	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_post, "rt_eq_rn_ldr_post_rejected");
-	test_nisv_to_user_precedence();
+	test_nisv_to_user_interaction();
 
 	ksft_finished();
 }

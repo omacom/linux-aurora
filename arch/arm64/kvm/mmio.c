@@ -161,7 +161,7 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 static bool emulate_nisv_ldst = true;
 module_param(emulate_nisv_ldst, bool, 0644);
 MODULE_PARM_DESC(emulate_nisv_ldst,
-		 "Decode and emulate MMIO load/store-immediate aborts without a valid syndrome (skipped when KVM_CAP_ARM_NISV_TO_USER is enabled)");
+		 "Decode and emulate MMIO load/store-immediate aborts without a valid syndrome; non-decodable NISV aborts (or all NISV aborts when N) still exit to userspace via KVM_EXIT_ARM_NISV when KVM_CAP_ARM_NISV_TO_USER is enabled");
 
 /*
  * Some guests (macOS on the VMApple platform) access MMIO with writeback
@@ -264,13 +264,14 @@ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
 	vcpu->arch.mmio_wb.pending = false;
 
 	/*
-	 * If userspace explicitly requested NISV aborts via
-	 * KVM_CAP_ARM_NISV_TO_USER, preserve userspace precedence and skip
-	 * in-kernel load/store-immediate decoding.
+	 * VMMs such as QEMU unconditionally enable KVM_CAP_ARM_NISV_TO_USER to
+	 * inject external aborts for unhandled NISV faults. Decode supported
+	 * single-register load/store-immediate accesses here when
+	 * emulate_nisv_ldst=Y; non-decodable NISV aborts (or all NISV aborts
+	 * when emulate_nisv_ldst=N) still exit to userspace via
+	 * KVM_EXIT_ARM_NISV below.
 	 */
-	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu) &&
-	    !test_bit(KVM_ARCH_FLAG_RETURN_NISV_IO_ABORT_TO_USER,
-		      &vcpu->kvm->arch.flags))
+	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu))
 		kvm_emulate_nisv_ldst(vcpu);
 
 	esr = kvm_vcpu_get_esr(vcpu);
