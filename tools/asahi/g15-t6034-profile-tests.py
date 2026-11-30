@@ -58,25 +58,25 @@ fn main() {
  assert_eq!((c.num_clusters,c.num_cores_per_cluster),(4,10));
  assert_eq!(c.gpu_revision,0x11);
  assert_eq!((c.hw_ids[0].version,c.hw_ids[0].counts),(0x07041100,0x0021040a));
- // An empty table is the first diagnostic build. A completed profile may
- // contain only the measured row for this exact board.
+ // An empty table is the first diagnostic build. A completed profile holds
+ // the one measured row, shared by both T6034 boards (J514M and J516M).
  assert_eq!(c.firmware.len(),1);
  if !c.firmware.is_empty() {
   use lookup::{Measured,Verdict};
   assert_eq!(c.firmware.len(),1);
   let b=&c.firmware[0];
-  assert_eq!(b.machine.map(|m|m.to_bytes()),Some(b"apple,j514m".as_slice()));
+  assert!(b.machine.is_none());
   let exact=Measured {text_size:b.text_size,data_size:b.data_size,marker:b.marker,sha256:b.text_sha256};
   let verdict=|measured:&Measured,board:&[u8]| {
    let qualified=c.firmware.iter().map(|b| {
     (Measured {text_size:b.text_size,data_size:b.data_size,marker:b.marker,sha256:b.text_sha256},
-     b.machine.is_some_and(|m|m.to_bytes()==board))
+     b.machine.map_or(true,|m|m.to_bytes()==board))
    });
    lookup::verdict(measured,qualified,0)
   };
-  assert_eq!(verdict(&exact,b"apple,j514m"),Verdict::Pinned(0));
-  for board in [b"apple,j514c".as_slice(),b"apple,j516c",b"apple,j516m",b"apple,j514s",b"apple,j999"] {
-   assert_eq!(verdict(&exact,board),Verdict::Refused);
+  // Which boards reach this table is the admission's call (boot.rs), not the row's.
+  for board in [b"apple,j514m".as_slice(),b"apple,j516m"] {
+   assert_eq!(verdict(&exact,board),Verdict::Pinned(0));
   }
   let mut changed=exact;changed.sha256[31]^=1;
   assert_eq!(verdict(&changed,b"apple,j514m"),Verdict::Refused);
@@ -160,7 +160,6 @@ for token,replacement in {'FIRMWARE':firmware,'MATCHING':str(G15/'identity/match
 j516m_source = source.replace('let c=&t6034::CONFIG;', 'let c=&j516m::CONFIG;')
 j516m_source = j516m_source.replace('use g15::hw::{t6031,t6034};', 'use g15::hw::{t6031,j516m};')
 j516m_source = j516m_source.replace('apple,j514m', 'apple,j516m')
-j516m_source = j516m_source.replace('b"apple,j516m",b"apple,j514s"', 'b"apple,j514m",b"apple,j514s"')
 j516m_source = j516m_source.replace('0x7b5fc7f5fd', '0x7b5ed7f5fd')
 j516m_source = j516m_source.replace('[0x1fd,0x1fd,0x1fc,0x1ed]', '[0x1fd,0x1fd,0x1ed,0x1ed]')
 j516m_source = j516m_source.replace(' assert_eq!((c.hw_ids', ' assert!(j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fd));\n assert!(!j516m::identity_matches(0x07041200,0x0021040a,0x7b5ed7f5fd));\n assert!(!j516m::identity_matches(0x07041100,0x0001040a,0x7b5ed7f5fd));\n assert!(j516m::identity_matches(0x07041100,0x0021040a,0x7b5fc7f5fd));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fc));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5ff));\n assert!(!j516m::identity_matches(0x07041100,0x0021040a,0));\n' + ' assert_eq!((c.hw_ids', 1)

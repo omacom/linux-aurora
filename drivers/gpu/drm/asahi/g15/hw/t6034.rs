@@ -10,8 +10,9 @@
 //! unqualified for this board and are identified at admission.
 //!
 //! The loaded firmware identity below was measured after native display
-//! publication on J514M. Runtime and power/thermal qualification remain
-//! pending; this profile never permits the generic digest-prefix override.
+//! publication on J514M, and the J516M loads the same TEXT. Runtime and
+//! power/thermal qualification remain pending; this profile never permits the
+//! generic digest-prefix override.
 
 use super::super::Config;
 use super::{FirmwareBuild, HwId, IoMap, Layout};
@@ -74,9 +75,10 @@ pub(crate) const CONFIG: Config = Config {
         version: 0x07041100,
         counts: 0x0021040a,
     }],
+    // The same TEXT measured on a J514M and a J516M: one row for both boards.
     firmware: &[FirmwareBuild {
-        name: "J514M RTKit 2419.140.12 (runtime qualification pending)",
-        machine: Some(kernel::c_str!("apple,j514m")),
+        name: "T6034 RTKit 2419.140.12, measured on J514M and J516M",
+        machine: None,
         text_size: 0x64000,
         data_size: 0x140000,
         marker: 0x5cf28,
