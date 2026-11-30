@@ -233,6 +233,11 @@ unsafe extern "C" fn pm_event(entering: bool) {
     // notifier call, so it is live for this borrow.
     let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
     sleep_event(&*sep, entering);
+    if entering {
+        sep.stac_ta_event(crate::stac_lifecycle::Event::ServiceOffline);
+    } else if sep.phase.load(kernel::sync::atomic::Relaxed) == crate::PHASE_READY {
+        SepData::queue_stac_online(sep.into());
+    }
 }
 
 /// Runs `f` on the registered instance. Only for callbacks that

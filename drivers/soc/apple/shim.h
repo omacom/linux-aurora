@@ -306,7 +306,6 @@ unsigned char *sep_tk_blob_ptr(struct trusted_key_payload *p);
 unsigned int sep_tk_blob_len(const struct trusted_key_payload *p);
 void sep_tk_set_blob_len(struct trusted_key_payload *p, unsigned int n);
 
-
 /* -- hdcp_shim.c ------------------------------------------------------- */
 
 enum sep_hdcp_step {
@@ -342,5 +341,36 @@ int sep_complete_attach_register(struct device *dev, void *ctx,
 void sep_complete_attach_unregister(struct device *dev);
 void sep_diag_keystore_ended(void);
 void sep_diag_set_xart(bool writable);
+
+/* Trusted-accessory keyboard client & biometric channel (stac_ta_shim.c). */
+typedef void (*sep_stac_ta_event_fn)(void *ctx);
+typedef void (*sep_stac_ta_identify_fn)(void *ctx);
+typedef int (*sep_stac_ta_pair_fn)(void *ctx);
+typedef int (*sep_stac_ta_session_fn)(void *ctx);
+typedef int (*sep_stac_ta_authorize_fn)(void *ctx);
+
+int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
+			 sep_stac_ta_event_fn detached,
+			 sep_stac_ta_event_fn grace_expired,
+			 sep_stac_ta_identify_fn identify,
+			 sep_stac_ta_pair_fn pair,
+			 sep_stac_ta_session_fn session,
+			 sep_stac_ta_authorize_fn authorize);
+void sep_stac_ta_unregister(void);
+void sep_stac_ta_identify(void);
+void sep_stac_ta_grace_start(unsigned int delay_ms);
+void sep_stac_ta_grace_cancel(void);
+bool sep_stac_ta_is_detached(void);
+ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
+			    size_t cap, unsigned int timeout_ms);
+ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len);
+
+int sep_ta_bio_arm(u8 mode);
+void sep_ta_bio_idle(void);
+void sep_ta_bio_notify_detach(void);
+bool sep_ta_bio_is_detached(void);
+bool sep_ta_bio_has_image(void);
+ssize_t sep_ta_bio_take_image(u8 *out, size_t max);
+bool sep_ta_bio_wait_ms(unsigned int ms);
 
 #endif /* SEP_SHIM_H */

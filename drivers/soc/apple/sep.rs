@@ -44,6 +44,13 @@ mod skdl;
 mod sks;
 mod sse;
 mod stac;
+mod stac_client;
+#[allow(dead_code)]
+mod stac_lifecycle;
+#[allow(dead_code)]
+mod stac_ops;
+#[allow(dead_code)]
+mod stac_ta_wire;
 mod store;
 mod transfer;
 mod trusted;
@@ -393,6 +400,7 @@ enum ImageOutcome {
 
 enum CaptureWait {
     Ready(u32),
+    AccessoryReady,
     Timeout,
     Fault(u8),
     Abandon,
@@ -826,9 +834,20 @@ struct SepData {
     stac_rx: Mutex<stac::Exchange>,
     #[pin]
     stac_wq: CondVar,
+    #[pin]
+    stac_op: Mutex<()>,
+    #[pin]
+    stac_event_lock: Mutex<()>,
+    #[pin]
+    stac_lc: Mutex<stac_lifecycle::Lifecycle>,
+    #[pin]
+    stac_attach: Mutex<Option<stac_client::Attach>>,
+    #[pin]
+    stac_ready_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
     stac_named: Atomic<bool>,
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
+    stac_ta_session: Atomic<bool>,
 
     // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
     // (held for a whole step, so one exchange is in flight), the reply wait,
@@ -1270,9 +1289,15 @@ impl SepData {
                 ool_stac <- new_mutex!(Some(ool_stac)),
                 stac_rx <- new_mutex!(stac::Exchange::new()),
                 stac_wq <- new_condvar!("SepData::stac_wq"),
+                stac_op <- new_mutex!(()),
+                stac_event_lock <- new_mutex!(()),
+                stac_lc <- new_mutex!(stac_lifecycle::Lifecycle::new()),
+                stac_attach <- new_mutex!(None),
+                stac_ready_uid <- new_mutex!(None),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                stac_ta_session: Atomic::new(true),
                 ool_hdcp <- new_mutex!(Some(ool_hdcp)),
                 hdcp_state <- new_mutex!(hdcp::State::new()),
                 hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
@@ -2841,6 +2866,125 @@ impl SepData {
 
         Some(acm_handle)
     }
+}
+
+pub(crate) struct ScrdAuthContext<'a> {
+    sep: &'a SepData,
+    handle: [u8; crate::scrd::SCRD_ACM_HANDLE_LEN],
+}
+
+impl ScrdAuthContext<'_> {
+    pub(crate) fn handle(&self) -> &[u8; crate::scrd::SCRD_ACM_HANDLE_LEN] {
+        &self.handle
+    }
+}
+
+impl Drop for ScrdAuthContext<'_> {
+    fn drop(&mut self) {
+        self.sep.close_unlock_evaluation(&self.handle);
+        crate::image::wipe(&mut self.handle);
+    }
+}
+
+impl SepData {
+    pub(crate) fn mint_scrd_accessory_auth_handle(
+        &self,
+        wait_ms: u32,
+    ) -> Option<ScrdAuthContext<'_>> {
+        if !self.scrd_ready() {
+            return None;
+        }
+        let user = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)?;
+        let du = crate::sks::DesignateUser::new(SBIO_PROBE_USER_ID)?;
+        let special = du.special_handle();
+        let stored = match keybag::read(keybag::Slot::Identity) {
+            Ok(keybag::State::Present(s)) => s,
+            _ => return None,
+        };
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_initialize())?;
+        if status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: scrd init status {}\n", status);
+            return None;
+        }
+        let (status, out) =
+            self.scrd_command(&crate::scrd::scrd_context_create_tracked(user.value()))?;
+        if status != 0 || out.len() < crate::scrd::SCRD_ACM_HANDLE_LEN {
+            dev_warn_ratelimited!(self.dev, "stac: scrd context create status {}\n", status);
+            return None;
+        }
+        let mut handle = [0u8; crate::scrd::SCRD_ACM_HANDLE_LEN];
+        handle.copy_from_slice(&out[..crate::scrd::SCRD_ACM_HANDLE_LEN]);
+        let auth = ScrdAuthContext { sep: self, handle };
+
+        let (status, _) = self.scrd_command(&crate::scrd::scrd_context_externalize(auth.handle()))?;
+        if status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: scrd externalize status {}\n", status);
+            return None;
+        }
+        let out = self.sks_send(self.sks_req_verify_secret(special, stored.secret(), auth.handle()))?;
+        if out.reply.status != 0 {
+            dev_warn_ratelimited!(self.dev, "stac: sks verify_secret status {}\n", out.reply.status);
+            return None;
+        }
+
+        if wait_ms > 0 {
+            dev_info_ratelimited!(
+                self.dev,
+                "stac: double-press the MacBook Touch ID button now (waiting up to {} s)...\n",
+                wait_ms / 1000
+            );
+        }
+
+        let step_ms: u32 = 200;
+        let mut elapsed: u32 = 0;
+        let mut add_st: i32 = -1;
+        let mut satisfied = false;
+        loop {
+            if self.shutting_down.load(Relaxed) || shim::stac_ta_is_detached() {
+                return None;
+            }
+            if let Some((st, _)) = self.scrd_command(&crate::scrd::scrd_add_credential(
+                auth.handle(),
+                crate::scrd::ACM_CRED_PUSH_BUTTON_SECONDARY,
+            )) {
+                add_st = st;
+                if add_st == 0 {
+                    // Use preflight=true so maxUsageCount=1 is NOT consumed before stac 0x14!
+                    if let Some((pol_st, pol_out)) = self.scrd_command(
+                        &crate::scrd::scrd_verify_accessory_authorization_preflight(auth.handle()),
+                    ) {
+                        satisfied = pol_st == 0
+                            && pol_out.len() >= 4
+                            && u32::from_le_bytes([pol_out[0], pol_out[1], pol_out[2], pol_out[3]])
+                                != 0;
+                        if satisfied {
+                            break;
+                        }
+                    }
+                }
+            }
+            if elapsed >= wait_ms {
+                break;
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(step_ms)));
+            elapsed = elapsed.saturating_add(step_ms);
+        }
+
+        dev_info_ratelimited!(
+            self.dev,
+            "stac: scrd AccessoryAuthorization preflight add_st={} satisfied={}\n",
+            add_st,
+            satisfied
+        );
+        if add_st != 0 || !satisfied {
+            return None;
+        }
+        Some(auth)
+    }
+}
+
+impl SepData {
 
     fn establish_scrd_match_context(&self, user: crate::sbio::UserId) -> bool {
         if !self.scrd_ready() {
@@ -3484,12 +3628,14 @@ impl SepData {
             self.trusted_ready.notify_all();
         }
         bio::release(&mut self.bio_session.lock());
+        shim::ta_bio_notify_detach();
         self.worker_gone.notify_all();
         self.rng_shutdown.store(true, Relaxed);
         self.control_wq.notify_all();
         self.sbio_wq.notify_all();
         self.sks_wq.notify_all();
         self.scrd_wq.notify_all();
+        self.stac_wq.notify_all();
         self.hdcp_wq.notify_all();
         pm::unregister();
         // Release any capture start still held for a resume that will not be
@@ -3789,7 +3935,11 @@ impl WorkItem<VERIFY_WORK_ID> for SepData {
 }
 
 
-struct SepDriver(Arc<SepData>, attach::Attribute);
+struct SepDriver {
+    data: Arc<SepData>,
+    attribute: attach::Attribute,
+    stac: stac_client::Client,
+}
 
 // Deliberately not exported as a module alias: udev must not load the driver
 // on its own. The loader service loads it once the iBoot system container's
@@ -3894,14 +4044,23 @@ impl platform::Driver for SepDriver {
                 return Err(e);
             }
         };
-        Ok(SepDriver(data, attribute))
+        let stac = stac_client::Client::register(data.clone());
+        Ok(SepDriver {
+            data,
+            attribute,
+            stac,
+        })
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
-        self.1.unregister();
-        self.0.remove();
+        // Stop sysfs attach completion and SEP workers (verify/enrol/stac)
+        // before tearing down the TA shim and freeing its capture buffer;
+        // `self.stac` keeps `Arc<SepData>` live.
+        self.attribute.unregister();
+        self.data.remove();
+        self.stac.unregister();
     }
 }
 

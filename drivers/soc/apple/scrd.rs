@@ -19,10 +19,15 @@ const SCRD_CMD_CONTEXT_DELETE: u8 = 0x02;
 const SCRD_CMD_CONTEXT_CREATE_TRACKED: u8 = 0x24;
 const SCRD_CMD_CONTEXT_EXTERNALIZE: u8 = 0x13;
 const SCRD_CMD_VERIFY_POLICY: u8 = 0x03;
+const SCRD_CMD_ADD_CREDENTIAL: u8 = 0x05;
+
+pub(crate) const ACM_CRED_PUSH_BUTTON_SECONDARY: u32 = 0x10;
+const ACM_SCOPE_CONTEXT: u32 = 1;
 
 const SCRD_INIT_LOG_LEVEL: u8 = 0x28;
 
 const SCRD_POLICY_TOUCHID_ENROLLMENT: &[u8] = b"TouchIdEnrollment";
+const SCRD_POLICY_ACCESSORY_AUTHORIZATION: &[u8] = b"AccessoryAuthorization";
 
 /// The policy an unlock evaluation asks for. Its context waits for a
 /// biometric match instead of being satisfied in advance.
@@ -48,6 +53,10 @@ pub(crate) const SCRD_REQUIREMENT_BIOMETRY_MATCHED: u32 = 3;
 static_assert!(
     8 + SCRD_ACM_HANDLE_LEN + SCRD_POLICY_TOUCHID_ENROLLMENT.len() + 1 + 1 + 8 <= SCRD_MAX_LOGICAL
 );
+static_assert!(
+    8 + SCRD_ACM_HANDLE_LEN + SCRD_POLICY_ACCESSORY_AUTHORIZATION.len() + 1 + 1 + 8 <= SCRD_MAX_LOGICAL
+);
+static_assert!(8 + SCRD_ACM_HANDLE_LEN + 32 + 4 <= SCRD_MAX_LOGICAL);
 
 pub(crate) struct ScrdCommand {
     request: u8,
@@ -112,15 +121,30 @@ pub(crate) fn scrd_context_externalize(handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> Sc
 }
 
 pub(crate) fn scrd_verify_touchid_enrollment(handle: &[u8; SCRD_ACM_HANDLE_LEN]) -> ScrdCommand {
+    scrd_verify_policy(handle, SCRD_POLICY_TOUCHID_ENROLLMENT, false)
+}
+
+pub(crate) fn scrd_verify_accessory_authorization_preflight(
+    handle: &[u8; SCRD_ACM_HANDLE_LEN],
+) -> ScrdCommand {
+    scrd_verify_policy(handle, SCRD_POLICY_ACCESSORY_AUTHORIZATION, true)
+}
+
+fn scrd_verify_policy(
+    handle: &[u8; SCRD_ACM_HANDLE_LEN],
+    policy: &[u8],
+    preflight: bool,
+) -> ScrdCommand {
     let mut payload = [0u8; SCRD_MAX_LOGICAL];
     scrd_header(&mut payload, SCRD_CMD_VERIFY_POLICY, 0, 1);
     let mut n = 8;
     payload[n..n + SCRD_ACM_HANDLE_LEN].copy_from_slice(handle);
     n += SCRD_ACM_HANDLE_LEN;
-    payload[n..n + SCRD_POLICY_TOUCHID_ENROLLMENT.len()]
-        .copy_from_slice(SCRD_POLICY_TOUCHID_ENROLLMENT);
-    n += SCRD_POLICY_TOUCHID_ENROLLMENT.len();
-    // then NUL, preflight(1), u32 flags, u32 param count -- all zero
+    payload[n..n + policy.len()].copy_from_slice(policy);
+    n += policy.len();
+    // NUL terminator, preflight byte, u32 flags (0), u32 param count (0)
+    payload[n] = 0;
+    payload[n + 1] = u8::from(preflight);
     n += 1 + 1 + 4 + 4;
     ScrdCommand {
         request: SCRD_REQUEST_COMMAND,
@@ -247,6 +271,27 @@ pub(crate) fn parse_policy_answer(reply: &[u8]) -> Option<PolicyAnswer> {
     })
 }
 
+pub(crate) fn scrd_add_credential(
+    handle: &[u8; SCRD_ACM_HANDLE_LEN],
+    cred_type: u32,
+) -> ScrdCommand {
+    let mut payload = [0u8; SCRD_MAX_LOGICAL];
+    scrd_header(&mut payload, SCRD_CMD_ADD_CREDENTIAL, 0, 1);
+    let mut n = 8;
+    payload[n..n + SCRD_ACM_HANDLE_LEN].copy_from_slice(handle);
+    n += SCRD_ACM_HANDLE_LEN;
+    // 32-byte ACMCredential header (dataSize = 0 at offset +28)
+    payload[n..n + 4].copy_from_slice(&cred_type.to_le_bytes());
+    n += 32;
+    payload[n..n + 4].copy_from_slice(&ACM_SCOPE_CONTEXT.to_le_bytes());
+    n += 4;
+    ScrdCommand {
+        request: SCRD_REQUEST_COMMAND,
+        payload,
+        payload_len: n,
+        name: c"SCRD_ADD_CREDENTIAL",
+    }
+}
 pub(crate) struct ScrdReply {
     pub(crate) request: u8,
     pub(crate) response_size: u16,

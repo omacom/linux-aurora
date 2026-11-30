@@ -362,3 +362,68 @@ impl Drop for BioChardev {
         unsafe { sep_bio_unregister(self.dev) };
     }
 }
+
+extern "C" {
+    fn sep_stac_ta_is_detached() -> bool;
+    fn sep_ta_bio_arm(mode: u8) -> c_int;
+    fn sep_ta_bio_idle();
+    fn sep_ta_bio_notify_detach();
+    fn sep_ta_bio_is_detached() -> bool;
+    fn sep_ta_bio_has_image() -> bool;
+    fn sep_ta_bio_take_image(out: *mut u8, max: usize) -> isize;
+    fn sep_ta_bio_wait_ms(ms: c_uint) -> bool;
+}
+
+pub(crate) fn stac_ta_is_detached() -> bool {
+    // SAFETY: C shim handles atomic read.
+    unsafe { sep_stac_ta_is_detached() }
+}
+
+pub(crate) const TA_BIO_IMAGE_LEN: usize = 10817;
+pub(crate) const TA_BIO_CMD_MATCH: u8 = 0x7a;
+pub(crate) const TA_BIO_CMD_ENROL: u8 = 0x7c;
+
+pub(crate) fn ta_bio_arm(mode: u8) -> Result<()> {
+    // SAFETY: C shim handles locking and checks attachment.
+    let rc = unsafe { sep_ta_bio_arm(mode) };
+    if rc < 0 {
+        Err(Error::from_errno(rc))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn ta_bio_idle() {
+    // SAFETY: C shim handles locking and checks attachment.
+    unsafe { sep_ta_bio_idle() };
+}
+
+pub(crate) fn ta_bio_notify_detach() {
+    // SAFETY: C shim handles locking.
+    unsafe { sep_ta_bio_notify_detach() };
+}
+
+pub(crate) fn ta_bio_is_detached() -> bool {
+    // SAFETY: C shim handles atomic read.
+    unsafe { sep_ta_bio_is_detached() }
+}
+
+pub(crate) fn ta_bio_has_image() -> bool {
+    // SAFETY: C shim handles locking.
+    unsafe { sep_ta_bio_has_image() }
+}
+
+pub(crate) fn ta_bio_take_image(out: &mut [u8]) -> Result<usize> {
+    // SAFETY: `out` is a valid writable slice of `out.len()` bytes.
+    let rc = unsafe { sep_ta_bio_take_image(out.as_mut_ptr(), out.len()) };
+    if rc < 0 {
+        Err(Error::from_errno(rc as c_int))
+    } else {
+        Ok(rc as usize)
+    }
+}
+
+pub(crate) fn ta_bio_wait_ms(ms: u32) -> bool {
+    // SAFETY: C shim waits on waitqueue with timeout.
+    unsafe { sep_ta_bio_wait_ms(ms) }
+}
