@@ -723,13 +723,11 @@ pub(crate) fn start(
         );
         return Err(eproto());
     }
-    if cfg.chip_id == 0x6034
-        && glue::machine(kernel::c_str!("apple,j516m"))
-        && !hw::j516m::identity_matches(id.version, id.counts, id.cores)
-    {
+    if cfg.chip_id == 0x6034 && !hw::t6034::identity_matches(id.version, id.counts, id.cores) {
         dev_err!(
             d,
-            "J516M powered identity is not the 30-core G15C: version {:#x} counts {:#x} core-mask {:#x}\n",
+            "{} powered identity is not the 30-core G15C: version {:#x} counts {:#x} core-mask {:#x}\n",
+            cfg.name,
             id.version,
             id.counts,
             id.cores
