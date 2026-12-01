@@ -34,6 +34,16 @@
 	firmware-name = "apple/tpmtfw-j514s.bin";
 };
 
+&port00 {
+	/* CLKREQ# routed on AP GPIO 163 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&port01 {
+	/* CLKREQ# routed on AP GPIO 164 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
 &wifi0 {
 	brcm,board-type = "apple,texa";
 };
