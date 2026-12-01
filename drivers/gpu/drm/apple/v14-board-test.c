@@ -350,6 +350,21 @@ static void v14_board_j504(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j504, &known));
 }
 
+static void v14_encode_surface_l10r(struct kunit *test)
+{
+	u8 opaque[DCP_V14_SURFACE_SIZE], alpha[DCP_V14_SURFACE_SIZE];
+
+	dcp_v14_encode_surface(opaque, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(opaque + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, opaque[DCP_V14_SURF_OPAQUE], 1);
+
+	dcp_v14_encode_surface(alpha, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(alpha + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, alpha[DCP_V14_SURF_OPAQUE], 0);
+}
+
 static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_j504),
 	KUNIT_CASE(v14_board_j516c),
@@ -361,6 +376,7 @@ static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_unchanged),
 	KUNIT_CASE(v14_board_swap_timestamps),
 	KUNIT_CASE(v14_swap_timestamps_encoding),
+	KUNIT_CASE(v14_encode_surface_l10r),
 	{}
 };
 
