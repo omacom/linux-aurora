@@ -2683,9 +2683,11 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	 * ProMotion timing is offered twice, as the 26.6 path does: as the
 	 * variable-refresh mode, and as a locked 60 Hz mode whose swaps carry
 	 * none, which the firmware then shows at 60 Hz. The firmware keeps
-	 * its boot timing either way.
+	 * its boot timing either way. Only split when the parser also admitted
+	 * the mode as VRR so we never advertise vrr_capable on a rejected range.
 	 */
-	split = v14->board->promotion && drm_mode_vrefresh(&best->mode) == 120 &&
+	split = v14->board->promotion && best->vrr &&
+		drm_mode_vrefresh(&best->mode) == 120 &&
 		dcp_v14_board_stamps_swaps(v14->board, false);
 	selected = kcalloc(split ? 2 : 1, sizeof(*selected), GFP_KERNEL);
 	if (!selected) {
@@ -2695,7 +2697,6 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	selected[0] = *best;
 	kfree(modes);
 	if (split) {
-		selected[0].vrr = true;
 		selected[1] = selected[0];
 		selected[1].vrr = false;
 		selected[1].mode.clock = DIV_ROUND_CLOSEST(selected[1].mode.clock, 2);
@@ -2703,7 +2704,7 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 		drm_mode_set_name(&selected[1].mode);
 	}
 	v14->locked_mode = split;
-	WRITE_ONCE(v14->timed, true);
+	v14->timed = true;
 	mutex_lock(&dcp->modes_lock);
 	kfree(dcp->modes);
 	dcp->modes = selected;
@@ -2944,7 +2945,7 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	if (!ret) {
 		dcp_v14_encode_swap(swap, id, DCP_V14_BLACK, surface, iova, width, height,
 				    dst_y, DCP_V14_LAYER);
-		if (dcp_v14_board_stamps_swaps(v14->board, v14->external) && READ_ONCE(v14->timed))
+		if (dcp_v14_board_stamps_swaps(v14->board, v14->external) && v14->timed)
 			dcp_v14_swap_timestamps(swap);
 		nits = dcp_v14_swap_nits(v14, swap, &present);
 		ret = dcp_v14_call_guarded(v14, A(407), swap, DCP_V14_SWAP_SIZE, result, sizeof(result),
@@ -3424,18 +3425,20 @@ out:
 
 int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
 {
-	if (dcp->external)
-		return dcp_v14_external_modeset(dcp, crtc_state);
 	struct dcp_display_mode mode;
 
+	if (dcp->external)
+		return dcp_v14_external_modeset(dcp, crtc_state);
 	/*
 	 * The firmware keeps the timing it booted with, which every mode
 	 * shares: the mode only decides whether swaps carry timing words.
 	 */
 	if (!lookup_mode(dcp, &crtc_state->mode, &mode))
 		return -EINVAL;
-	if (dcp->v14)
-		WRITE_ONCE(dcp->v14->timed, !dcp->v14->locked_mode || mode.vrr);
+	if (dcp->v14) {
+		guard(mutex)(&dcp->v14->lock);
+		dcp->v14->timed = !dcp->v14->locked_mode || mode.vrr;
+	}
 	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock)
 		dcp->mode_state.valid = true;
 	return 0;
