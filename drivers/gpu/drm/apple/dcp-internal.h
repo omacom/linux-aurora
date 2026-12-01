@@ -192,6 +192,24 @@ struct dcp_fb_reference {
 
 #define MAX_NOTCH_HEIGHT 160
 
+struct device_node;
+bool dcp_boot_show_notch(const struct device_node *chosen);
+
+/*
+ * Rows of the panel behind a boot framebuffer of @fb_height rows. A board with
+ * a @known_height (non-zero) already tells whether the boot loader kept the
+ * @notch rows: fb_height == known_height means kept, otherwise hidden. When
+ * @known_height is 0 (unsized board), trust @notch_kept (aura sets
+ * chosen.asahi,show-notch=1 when it keeps the notch rows).
+ */
+static inline u32 dcp_boot_panel_height(u32 fb_height, u32 notch,
+					u32 known_height, bool notch_kept)
+{
+	if (notch && (fb_height == known_height || (!known_height && notch_kept)))
+		return fb_height;
+	return fb_height + notch;
+}
+
 struct dcp_brightness {
 	struct backlight_device *bl_dev;
 	u32 maximum;
