@@ -469,7 +469,7 @@
 
 	ultra_jpeg0: jpeg@2cf000000 {
 		compatible = "apple,t6032-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf000000 0x0 0x8000>;
+		reg = <0x2 0xcf000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1282 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
@@ -480,7 +480,7 @@
 
 	ultra_jpeg1: jpeg@2cf008000 {
 		compatible = "apple,t6032-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf008000 0x0 0x8000>;
+		reg = <0x2 0xcf008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1287 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
@@ -799,7 +799,7 @@
 
 	ultra_jpeg2: jpeg@2cf000000 {
 		compatible = "apple,t6032-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf000000 0x0 0x8000>;
+		reg = <0x2 0xcf000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1282 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg_die1>;
@@ -810,7 +810,7 @@
 
 	ultra_jpeg3: jpeg@2cf008000 {
 		compatible = "apple,t6032-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf008000 0x0 0x8000>;
+		reg = <0x2 0xcf008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1287 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg_die1>;

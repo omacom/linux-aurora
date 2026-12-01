@@ -831,7 +831,7 @@
 
 	jpeg0: jpeg@2cf000000 {
 		compatible = "apple,t6031-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf000000 0x0 0x8000>;
+		reg = <0x2 0xcf000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1282 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
@@ -841,7 +841,7 @@
 
 	jpeg1: jpeg@2cf008000 {
 		compatible = "apple,t6031-jpeg", "apple,jpeg";
-		reg = <0x2 0xcf008000 0x0 0x8000>;
+		reg = <0x2 0xcf008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1287 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
