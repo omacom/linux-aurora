@@ -68,6 +68,7 @@ struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0;
+ bool irq_allocated, unmasked;
  int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
  struct { int intmask, mailboxmask; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
@@ -157,7 +158,12 @@ static bool device_may_wakeup(struct device *d) {(void)d;return true;}
 static int wake_error, save_error; static unsigned d3_informs, d0_informs;
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
 static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
-static void pci_restore_state(struct pci_dev *p) {p->state_saved=false;}
+static int irq_depth; static unsigned kicks;
+static void disable_irq(int irq) {(void)irq;irq_depth++;}
+static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
+static void irq_wake_thread(int irq,void *id) {(void)irq;(void)id;kicks++;}
+/* The function stayed in D0 with its link up: no handler may run during the restore. */
+static void pci_restore_state(struct pci_dev *p) {assert(irq_depth==1);p->state_saved=false;}
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) {d->irq_wake_enabled=false;}
 static int brcmf_pcie_pm_leave_D3(struct device *dev);
 static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
@@ -169,7 +175,11 @@ static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
 }
 static int brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d,int r) {(void)d;(void)r;return retain;}
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
-static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=true;}
+static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=true;}
+/* Ring servicing off and no handler running: the thread neither services the rings nor unmasks. */
+static void brcmf_pcie_intr_quiesce(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=false;}
+/* The dongle's interrupt only, for the WoWLAN wake: ring servicing stays off. */
+static void brcmf_pcie_intr_unmask(struct brcmf_pciedev_info *d) {assert(d->wowl_sleeping);d->unmasked=true;}
 static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->intr);d->ready=true;}
 static void brcmf_chip_detach(void *c) {(void)c;}
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
@@ -242,6 +252,7 @@ static void reset(void) {
  cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
  static typeof(*devinfo.reginfo) regs;devinfo.reginfo=&regs;
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
+ devinfo.irq_allocated=devinfo.unmasked=true;irq_depth=0;kicks=0;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=0;ack=true;retain=1;d3_informs=d0_informs=0;
  pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;
@@ -325,13 +336,16 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(!d3_informs && devinfo.state==BRCMFMAC_PCIE_STATE_UP);
   if(fail) {
    assert(ret==-EINVAL && !devinfo.wowl_sleeping && !devinfo.irq_wake_enabled);
-   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);cases++;continue;
+   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);
+   assert(devinfo.intr && devinfo.unmasked);cases++;continue;
   }
   assert(!ret && devinfo.wowl_sleeping && devinfo.irq_wake_enabled && pdev.state_saved);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && !devinfo.timer && ndev[0].stopped);
-  devinfo.intr=false;
+  /* No ring servicing across the sleep, but the wake interrupt stays unmasked. */
+  assert(!devinfo.intr && devinfo.unmasked);
   assert(!brcmf_pcie_pm_leave_D3(&device));
   assert(!devinfo.wowl_sleeping && !devinfo.irq_wake_enabled && !pdev.state_saved && devinfo.intr);
+  assert(devinfo.unmasked && !irq_depth && kicks==1);
   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
   assert(!d0_informs && !removes && !probes);cases++;
  }
@@ -344,13 +358,16 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   assert(!d3_informs && devinfo.state==BRCMFMAC_PCIE_STATE_UP && !devinfo.wowl_sleeping);
   if(fail) {
    assert(ret==-EINVAL && !devinfo.s2idle_d0 && !pdev.state_saved);
-   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);cases++;continue;
+   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer);
+   assert(devinfo.intr && devinfo.unmasked);cases++;continue;
   }
   assert(!ret && devinfo.s2idle_d0 && pdev.state_saved && !devinfo.irq_wake_enabled);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && !devinfo.timer && ndev[0].stopped);
-  devinfo.intr=false;
+  /* No ring servicing and the dongle masked across the sleep. */
+  assert(!devinfo.intr && !devinfo.unmasked);
   assert(!brcmf_pcie_pm_leave_D3(&device));
   assert(!devinfo.s2idle_d0 && !pdev.state_saved && devinfo.intr);
+  assert(devinfo.unmasked && !irq_depth && kicks==1);
   assert(bus.state==BRCMF_BUS_UP && !msgbuf.tx_suspended && devinfo.timer && !ndev[0].stopped);
   assert(msgbuf.flowring_work.queued && msgbuf.txflow_work.queued);
   assert(!d0_informs && !removes && !probes);cases++;
@@ -394,7 +411,8 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutation', choices=['country-gate', 'queue-reasons', 'worker-gate',
                                               'resume-order', 'tx-drain', 'lpas-resume',
-                                              's2idle-d3', 'wowl-s2idle-only'])
+                                              's2idle-d3', 'wowl-s2idle-only',
+                                              'd0-quiesce', 'd0-restore-irq', 'd0-kick'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -431,6 +449,14 @@ def main():
     elif args.mutation == 'wowl-s2idle-only':
         body = body.replace('if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&\n\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)',
                             'if (false)')
+    elif args.mutation == 'd0-quiesce':
+        body = body.replace('\t/* Nothing touches the rings until brcmf_pcie_wowl_wake() at resume. */\n'
+                            '\tbrcmf_pcie_intr_quiesce(devinfo);\n', '')
+    elif args.mutation == 'd0-restore-irq':
+        body = body.replace('\t\tdisable_irq(devinfo->pdev->irq);\n', '')
+        body = body.replace('\t\tenable_irq(devinfo->pdev->irq);\n', '')
+    elif args.mutation == 'd0-kick':
+        body = body.replace('irq_wake_thread(devinfo->pdev->irq, devinfo);', ';')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
