@@ -1136,7 +1136,8 @@ static int apple_probe_per_dcp(struct device *dev,
 
 	if (dcp_fw_compat_is_14_7(dcp)) {
 		planes[0] = apple_plane_init_v14_7(drm, 1U << num, 0,
-						    DRM_PLANE_TYPE_PRIMARY);
+						    DRM_PLANE_TYPE_PRIMARY,
+						    dcp_v14_7_is_internal(dcp));
 		if (IS_ERR(planes[0]))
 			return PTR_ERR(planes[0]);
 		ret = drm_plane_create_zpos_immutable_property(planes[0], 0);

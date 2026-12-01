@@ -4159,6 +4159,13 @@ bool dcp_fw_compat_is_14_7(struct platform_device *pdev)
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6;
 }
 
+bool dcp_v14_7_is_internal(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp->fw_compat == DCP_FIRMWARE_V_14_7 && !dcp->external;
+}
+
 /*
  * GAMMA_LUT entries, 0 where the driver cannot program the gamma table.
  *
