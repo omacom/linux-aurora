@@ -101,8 +101,13 @@ static void macsmc_hwmon_test_find_temp(struct kunit *test)
 #define DIE_TEST_F40	0x42200000	/* 40.0f */
 #define DIE_TEST_F45_5	0x42360000	/* 45.5f */
 #define DIE_TEST_F50	0x42480000	/* 50.0f */
+#define DIE_TEST_FNEG127 0xc2fe0000	/* -127.0f, below lower die bound */
+#define DIE_TEST_F151	0x43170000	/* 151.0f, above upper die bound */
+#define DIE_TEST_FNAN	0x7fc00000	/* NaN, unavailable reading */
 
 static u32 die_test_gpu;
+static u32 die_test_opt_val;
+static int die_test_opt_err;
 
 static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
 {
@@ -117,6 +122,11 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 		break;
 	case __SMC_KEY('T', 'p', '0', '1'):
 		value = DIE_TEST_F45_5;
+		break;
+	case __SMC_KEY('T', 'p', '0', 'n'):
+		if (die_test_opt_err)
+			return die_test_opt_err;
+		value = die_test_opt_val;
 		break;
 	default:
 		return -EINVAL;
@@ -144,6 +154,7 @@ static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 	};
 	int temp = 0;
 
+	mutex_init(&hwmon.die_lock);
 	die_test_sensor(&sensors[0], SMC_KEY(Tg0f));
 	sensors[0].has_no_data_below = true;
 	sensors[0].no_data_below = 10000;
@@ -166,6 +177,84 @@ static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 	die_test_gpu = DIE_TEST_F4_607;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&hwmon, &temp), -ENODATA);
 }
+
+/*
+ * A die sensor that has never returned a valid reading (e.g. a fused-off core
+ * on a binned SKU, or a brief boot-time glitch) is skipped while other sensors
+ * are live, joins as soon as it returns a valid reading, and fails the zone
+ * strictly if it breaks or goes out of range afterwards.
+ */
+static void macsmc_hwmon_test_die_never_valid_and_recovery(struct kunit *test)
+{
+	struct {
+		struct apple_smc smc;
+		struct device dev;
+		struct macsmc_hwmon_sensor sensors[3];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	int temp = 0;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->hwmon.dev = &ctx->dev;
+	ctx->hwmon.smc = &ctx->smc;
+	ctx->hwmon.temp.sensors = ctx->sensors;
+	ctx->hwmon.temp.count = 3;
+
+	mutex_init(&ctx->hwmon.die_lock);
+	die_test_sensor(&ctx->sensors[0], SMC_KEY(Te05));
+	die_test_sensor(&ctx->sensors[1], SMC_KEY(Tp01));
+	die_test_sensor(&ctx->sensors[2], SMC_KEY(Tp0n));
+	kunit_activate_static_stub(test, apple_smc_read, die_test_read);
+
+	/* Never-valid sensor returning -EIO, -ETIMEDOUT, NaN, or -127 C does not break the zone. */
+	die_test_opt_err = -EIO;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[2].die_seen);
+
+	die_test_opt_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+
+	die_test_opt_err = 0;
+	die_test_opt_val = DIE_TEST_FNAN;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+
+	die_test_opt_val = DIE_TEST_FNEG127;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 45500);
+	KUNIT_EXPECT_FALSE(test, ctx->sensors[2].die_seen);
+
+	/* Once it produces a valid reading, it joins the aggregate and latches live. */
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+	KUNIT_EXPECT_TRUE(test, ctx->sensors[2].die_seen);
+
+	/* After latching live, any error or out-of-range value fails the zone strictly. */
+	die_test_opt_val = DIE_TEST_F151;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), -ERANGE);
+	die_test_opt_val = DIE_TEST_FNAN;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), -ENODATA);
+	die_test_opt_err = -EIO;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), -EIO);
+
+	/* Single-key board: never hides failure when no sensor is valid, and recovers cleanly. */
+	memset(&ctx->sensors[0], 0, sizeof(ctx->sensors[0]));
+	die_test_sensor(&ctx->sensors[0], SMC_KEY(Tp0n));
+	ctx->hwmon.temp.count = 1;
+	die_test_opt_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), -ETIMEDOUT);
+	die_test_opt_err = 0;
+	die_test_opt_val = DIE_TEST_FNAN;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), -ENODATA);
+	die_test_opt_val = DIE_TEST_F50;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&ctx->hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, temp, 50000);
+	KUNIT_EXPECT_TRUE(test, ctx->sensors[0].die_seen);
+}
 #endif
 
 static struct kunit_case macsmc_hwmon_test_cases[] = {
@@ -174,6 +263,7 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_find_temp),
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
+	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
 #endif
 	{}
 };
