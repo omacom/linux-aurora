@@ -2185,9 +2185,20 @@
 #include "t6030-misc-interfaces.dtsi"
 
 &smc_hwmon {
-	/* Not yet checked on hardware; absent firmware keys are skipped. */
-	apple,soc-die-keys = "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D",
-			     "Tf0E", "Tf14", "Tf18", "Tf19", "Tf1A",
-			     "Tf24", "Tf25", "Tf2A", "Tf2B";
+	/*
+	 * Hardware-verified on a 12-core J514S (MacBook Pro 14", M3 Pro):
+	 * - E-cluster (6 Sawtooth cores): Te05, Te0H, Te0P (+8-9 C under load).
+	 * - P-cores 0..5 (Everest, middle key of each SMC triplet, tracking
+	 *   the PMP hotspot ~7 C above the first key as on M3/M4):
+	 *   Tp0V (cpu_p00), Tp0b (cpu_p01), Tp1J (cpu_p02), Tp1R (cpu_p03),
+	 *   Tp0h (cpu_p04), Tp0n (cpu_p05, +24-28 C under single-core burn).
+	 * - Verified present GPU/fabric Tf keys (excluding Tf0x/Tf2A/Tf2B which
+	 *   are absent on J514S, and Tf1D/Tf2D which spike >135 C transiently).
+	 * Absent keys on binned 11-core SKUs are skipped at probe.
+	 */
+	apple,soc-die-keys = "Te05", "Te0H", "Te0P",
+			     "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			     "Tf14", "Tf18", "Tf19", "Tf1A",
+			     "Tf24", "Tf25", "Tf28", "Tf29", "Tf2E";
 	apple,thermal-pressure-key = "mTPL";
 };
