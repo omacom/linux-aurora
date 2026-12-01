@@ -7224,7 +7224,7 @@ static bool dcp_external_is_idle(struct apple_dcp *dcp)
  * drive the full panel (aura: chosen.asahi,show-notch=1). Follow it, so the
  * mode covers the same rows as the boot framebuffer did.
  */
-static bool dcp_boot_show_notch(const struct device_node *chosen)
+bool dcp_boot_show_notch(const struct device_node *chosen)
 {
 	const char *val;
 
