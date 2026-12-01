@@ -875,9 +875,30 @@ static int aj_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV, "requires a power domain\n");
 	}
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!res || resource_size(res) != APPLE_JPEG_REG_SIZE)
+	if (!res)
 		return -EINVAL;
-	jpeg->regs = devm_ioremap_resource(dev, res);
+	if (resource_size(res) == 2 * APPLE_JPEG_REG_SIZE &&
+	    (of_device_is_compatible(dev->of_node, "apple,t6031-jpeg") ||
+	     of_device_is_compatible(dev->of_node, "apple,t6032-jpeg"))) {
+		/*
+		 * Shipped T6031/T6032 DTBs declared a 0x8000 window overlapping
+		 * the adjacent dart_jpeg at +0x4000. Trim to the 0x4000 engine
+		 * register block while preserving flags (including
+		 * IORESOURCE_MEM_NONPOSTED).
+		 */
+		struct resource trimmed = {
+			.start = res->start,
+			.end = res->start + APPLE_JPEG_REG_SIZE - 1,
+			.name = res->name,
+			.flags = res->flags,
+		};
+
+		jpeg->regs = devm_ioremap_resource(dev, &trimmed);
+	} else if (resource_size(res) == APPLE_JPEG_REG_SIZE) {
+		jpeg->regs = devm_ioremap_resource(dev, res);
+	} else {
+		return -EINVAL;
+	}
 	if (IS_ERR(jpeg->regs))
 		return PTR_ERR(jpeg->regs);
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(jpeg->variant->layout->dma_addr_bits));
