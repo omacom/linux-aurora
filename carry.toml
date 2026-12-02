@@ -66,11 +66,11 @@ note = "pinned at intake 4a42f3105002 to the last reviewed commit before #2155 m
 
 [[carry]]
 pr = "aurora-silicon/linux#3490"
-commit = "e6e8509a4c22793d53597280f97eb63c4eae613d"
-commits = ["717a6ff246c551d25d63097e2d65e1403c858249", "e6e8509a4c22793d53597280f97eb63c4eae613d"]
+commit = "8ba26a7e7edcb48dcd706e1addfe40d15bf4d658"
+commits = ["717a6ff246c551d25d63097e2d65e1403c858249", "e6e8509a4c22793d53597280f97eb63c4eae613d", "d8d6a0ccfe4c88b757151c1c73cb5a996696227d", "71867b6642273f2bf25897b33b4729deeccbb84e", "8ba26a7e7edcb48dcd706e1addfe40d15bf4d658"]
 deps = ["aurora-silicon/linux#2148"]
 why = "M3/G15 GPU: qualified agx_stats, gpu_memory sysfs, and live fdinfo frequencies (for btop)"
-note = "re-pinned at intake 4a42f3105002 to upstream #3490 head (two commits cherry-pick cleanly onto 4a42f3105002 + #2148; drops the 00cbc67d1a0c rebase commit d98f2a8e20c1)"
+note = "re-pinned to upstream #3490 head 8ba26a7e7edc (adds M3 receive-ring dma_mb(Full) release barrier, single transactional M3/G15 stats consumer, and PM suspend/resume boundary drain)"
 
 [[carry]]
 pr = "aurora-silicon/linux#3770"
