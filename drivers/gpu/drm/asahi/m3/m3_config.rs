@@ -479,10 +479,10 @@ impl Config {
         if self.profile == super::m3_profile::Profile::Extended {
             return self.drain_extended(dev);
         }
-        // Event, trace, stats and six independent firmware log rings.
+        // Event, trace and six independent firmware log rings; stats is
+        // consumed exclusively through `drain_stats_only()` below.
         for (state, ring, size, count, channels) in [(storage::EVENT*2,storage::EVENT*2+1,0x38,256,1),
             (storage::TRACE*2,storage::TRACE*2+1,0x38,512,1),
-            (storage::STATS*2,storage::STATS*2+1,0x40,256,1),
             (storage::FIRMWARE_LOG*2,storage::FIRMWARE_LOG*2+1,init::fwlog::ENTRY_SIZE,init::fwlog::SLOTS,init::fwlog::CHANNELS)] {
             for channel in 0..channels {
                 let base = channel * 0x30;
@@ -490,11 +490,6 @@ impl Config {
                 let w = self.objects[state].read_u32(base+0x20)? as usize;
                 if r >= count || w >= count { return Err(EIO); }
                 let previous_read = r;
-                let now_ns = if state == storage::STATS * 2 && r != w {
-                    <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
-                } else {
-                    0
-                };
                 while r != w {
                     if (state==storage::TRACE*2 && self.completed_events<4) || state==storage::FIRMWARE_LOG*2 {
                         let mut raw=[0u8;0xd8];
@@ -507,12 +502,6 @@ impl Config {
                             self.objects[FWLOG_PAYLOAD].read(offset,&mut payload)?;
                             dev_info!(dev.as_ref(),"M3 fwlog payload {} {:02x?}\n",channel,payload);
                         }
-                    }
-                    if state == storage::STATS * 2 {
-                        let mut raw = [0u8; crate::stats_m3::STATS_RECORD_BYTES];
-                        self.objects[ring].read(r * size, &mut raw)?;
-                        self.telemetry
-                            .record_bytes(&raw, now_ns, self.freq_table.max_state());
                     }
                     if state == storage::EVENT*2 {
                         let kind = self.objects[ring].read_u32(r*size)?;
@@ -537,7 +526,8 @@ impl Config {
                 }
             }
         }
-        Ok(())
+        let now_ns = <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        self.drain_stats_only(now_ns)
     }
 
     pub(crate) fn freq_table(&self) -> crate::stats_m3::FreqTable {
@@ -548,8 +538,9 @@ impl Config {
         self.telemetry.suspend(suspended);
     }
 
-    /// Drain only the legacy RTKit 2419 statistics ring without touching event,
-    /// trace or firmware-log rings and without waking the GPU.
+    /// The single consumer of the legacy RTKit 2419 statistics ring: decodes
+    /// records transactionally without touching event, trace or firmware-log
+    /// rings and without waking the GPU.
     fn drain_stats_only(&mut self, now_ns: u64) -> Result {
         if self.profile != super::m3_profile::Profile::Legacy {
             return Ok(());
@@ -567,13 +558,14 @@ impl Config {
         if r == w {
             return Ok(());
         }
+        let mut telemetry = self.telemetry.clone();
         while r != w {
             let mut raw = [0u8; SIZE];
             self.objects[ring].read(r * SIZE, &mut raw)?;
-            self.telemetry
-                .record_bytes(&raw, now_ns, self.freq_table.max_state());
+            telemetry.record_bytes(&raw, now_ns, self.freq_table.max_state());
             r = (r + 1) % COUNT;
         }
+        self.telemetry = telemetry;
         agx_memory::release_slots();
         self.objects[state].u32(0, r as u32)?;
         agx_memory::publish();

@@ -448,7 +448,7 @@ impl Orphan {
     /// Drains the receive rings, if they exist.
     pub(crate) fn drain(&mut self) -> Result {
         if let Some(channels) = &mut self.channels {
-            channels.drain_rings(&self.session.dev, &mut self.events)?;
+            channels.drain_rings(&self.session.dev, &mut self.events, super::engine::now_ns())?;
         }
         Ok(())
     }
@@ -607,7 +607,7 @@ fn run(
         if magic == runtime::READY_MAGIC && ready == 1 {
             break;
         }
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if start.elapsed() > Delta::from_millis(2000) {
             let (magic, ready) = init.readiness()?;
@@ -629,7 +629,7 @@ fn run(
         ready
     );
     devctl_op(session, channels, events, init, devctl::IMPORT_GLOBALS)?;
-    channels.drain_rings(&dev, events)?;
+    channels.drain_rings(&dev, events, super::engine::now_ns())?;
     dev_info!(
         dev,
         "M3: firmware accepted owned initdata and device controls\n"
