@@ -184,3 +184,10 @@ commit = "ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"
 commits = ["ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"]
 why = "v14.7/v26.6 display (M3 Pro/Max, M4): register pixel blend mode (Coverage) on primary planes to eliminate the boot-time DRM alpha/blend-mode warning"
 note = "7.3 cherry-pick of merged upstream PR aurora-silicon/linux#3857 (merge 35e2cd47e305, landed after intake 4a42f3105002)"
+
+[[carry]]
+pr = "aurora-silicon/linux#3872"
+commit = "d111f97272cc625640540485a1ca3ed7b674c9fb"
+commits = ["d111f97272cc625640540485a1ca3ed7b674c9fb"]
+why = "Apple DCP external HDMI/DP (M1-M4): fall back to safe SDR via filtered catalogue scan when automatic SDR BT2020_RGB (Hyprland cm=edid) has no safe BT.2020 match, preventing an infinite modeset retry loop (~64 W idle vs ~6.4 W on 4K60 HDMI 2.0 TVs after intake #3052)"
+note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3872 (c97b9dbff5b2, merge b8c3c45b90f8); retires automatically on next intake sync"
