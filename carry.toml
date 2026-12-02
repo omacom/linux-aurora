@@ -191,3 +191,10 @@ commit = "d111f97272cc625640540485a1ca3ed7b674c9fb"
 commits = ["d111f97272cc625640540485a1ca3ed7b674c9fb"]
 why = "Apple DCP external HDMI/DP (M1-M4): fall back to safe SDR via filtered catalogue scan when automatic SDR BT2020_RGB (Hyprland cm=edid) has no safe BT.2020 match, preventing an infinite modeset retry loop (~64 W idle vs ~6.4 W on 4K60 HDMI 2.0 TVs after intake #3052)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3872 (c97b9dbff5b2, merge b8c3c45b90f8); retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#3793"
+commit = "a07768d32bc46e174f0da6a4817c3efeac245697"
+commits = ["a07768d32bc46e174f0da6a4817c3efeac245697"]
+why = "M3 Pro (J514S): add supports-clkreq on port00 (BCM4388 Wi-Fi/BT) and port01 (GL9755 SD) to enable PCIe ASPM L1.1/L1.2 substates and Clock PM (-360 mW idle verified)"
+note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3793 (2ef9503ecbe0, merge 3f959b948897); retires automatically on next intake sync"
