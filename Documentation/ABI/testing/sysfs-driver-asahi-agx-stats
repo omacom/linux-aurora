@@ -274,4 +274,5 @@ Description:
 		- Reads acquire the backend's device mutex, drain only the
 		  statistics ring without waking the GPU, and respect
 		  `asahi.stats_export=0`, fault/crash states and system suspend
-		  boundaries.
+		  boundaries (records queued before resume are consumed without
+		  admission, and values read `stale` while suspended).

@@ -538,6 +538,14 @@ impl Config {
         self.telemetry.suspend(suspended);
     }
 
+    /// PM boundary: consume what is queued under the old admission, then switch it.
+    /// Out-of-range ring indices permanently return `EIO` and never feed telemetry,
+    /// so no separate ring-advance fallback is needed on drain error.
+    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {
+        let _ = self.drain_stats_only(now_ns);
+        self.telemetry.suspend(suspended);
+    }
+
     /// The single consumer of the legacy RTKit 2419 statistics ring: decodes
     /// records transactionally without touching event, trace or firmware-log
     /// rings and without waking the GPU.

@@ -1456,7 +1456,14 @@ impl Runtime {
         inner.config.read_qualified_stats(&inner.device, healthy, now_ns)
     }
     pub(crate) fn suspend_stats(&mut self, suspended: bool) {
-        self.inner.config.suspend_stats(suspended);
+        let inner: &mut Inner = &mut *self.inner;
+        let healthy = !inner.fault_captured && inner.state.healthy();
+        if healthy {
+            let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            inner.config.stats_boundary(suspended, now_ns);
+        } else {
+            inner.config.suspend_stats(suspended);
+        }
     }
     pub(crate) fn new_vm(&mut self, id: u64, range: core::ops::Range<u64>) -> Result<mmu::Vm> {
         use crate::util::RangeExt;
