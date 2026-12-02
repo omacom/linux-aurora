@@ -3564,9 +3564,10 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
 		return 0;
 	if (!READ_ONCE(dcp->iomfb_template_pq) || dcp_is_ext26(dcp)) {
-		/* Fixed 8-bit SDR pipes satisfy any default SDR request with max_bpc >= 8. */
+		/* Fixed 8-bit SDR pipes satisfy default or auto BT.2020 SDR with max_bpc >= 8. */
 		if (req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    (req.colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
+		     req.colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) &&
 		    req.color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
 		    req.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO &&
 		    (!req.max_bpc || req.max_bpc >= 8))
