@@ -57,7 +57,9 @@ pub(crate) const TAG_POWER_OFF: u32 = 0x03;
 pub(crate) const TAG_UTILIZATION: u32 = 0x04;
 pub(crate) const TAG_POWER_STATE: u32 = 0x0b;
 
-/// `Readout::util_source` values matching `sysfs.c::asahi_stats_util_source`.
+/// `Readout::util_source` values matching `sysfs.c::agx_qualified_stats_show`.
+#[allow(dead_code)]
+pub(crate) const UTIL_SOURCE_TAG_13: u32 = 0;
 pub(crate) const UTIL_SOURCE_TAG_04: u32 = 1;
 pub(crate) const UTIL_SOURCE_UNSUPPORTED: u32 = 2;
 

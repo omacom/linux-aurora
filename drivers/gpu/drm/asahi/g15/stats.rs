@@ -7,84 +7,15 @@
 //! submissions, and return a qualified `Readout`.
 
 use core::sync::atomic::Ordering;
-use kernel::{prelude::*, sync::Arc};
+use kernel::sync::Arc;
 
-use super::{
-    channel::{Channels, Ring},
-    engine,
-    fw::channels::{STATE_READ, STATE_WRITE},
-    power::pstate::{self, StatsSeen},
-    regs::{mb, rmb, wmb},
-    Shared,
-};
+use super::{board, engine, power::pstate, Shared};
 use crate::{
     g17::telemetry::Readout,
-    stats_m3::{self, FreqTable, HwPstateSnapshot, Telemetry},
+    stats_m3::{self, FreqTable, HwPstateSnapshot},
 };
 
-impl Channels {
-    fn note_stats_telemetry(
-        ring: &Ring,
-        seen: &mut StatsSeen,
-        telemetry: &mut Telemetry,
-        now_ns: u64,
-    ) -> Result<Option<u32>> {
-        let producer = ring.state.r32(STATE_WRITE)?;
-        let read = ring.state.r32(STATE_READ)?;
-        let Some(slots) = pstate::pending(read, producer) else {
-            return Ok(None);
-        };
-        rmb();
-        for slot in slots {
-            let at = slot as usize * pstate::STATS_RECORD;
-            let tag = ring.ring.r32(at + pstate::STATS_TAG)?;
-            let pstate_word = ring.ring.r32(at + pstate::POWER_STATE_INDEX)?;
-            seen.note(tag, pstate_word);
-            let words = match tag {
-                stats_m3::TAG_UTILIZATION | stats_m3::TAG_POWER_STATE => [
-                    tag,
-                    ring.ring.r32(at + 0x04)?,
-                    ring.ring.r32(at + 0x08)?,
-                    ring.ring.r32(at + 0x0c)?,
-                    ring.ring.r32(at + 0x10)?,
-                    ring.ring.r32(at + 0x14)?,
-                    ring.ring.r32(at + 0x18)?,
-                    ring.ring.r32(at + 0x1c)?,
-                    pstate_word,
-                ],
-                _ => [tag, 0, 0, 0, 0, 0, 0, 0, pstate_word],
-            };
-            telemetry.record_words(&words, now_ns, (pstate::STATES - 1) as u32);
-        }
-        Ok(Some(producer))
-    }
-
-    /// Drains only the statistics ring, updating both `stats_seen` and `telemetry`,
-    /// without touching event, log or trace rings and without waking the GPU.
-    pub(crate) fn drain_stats_only(&mut self, now_ns: u64) -> Result {
-        let mut seen = self.stats_seen;
-        let mut telemetry = self.telemetry.clone();
-        if let Some(producer) =
-            Self::note_stats_telemetry(&self.stats, &mut seen, &mut telemetry, now_ns)?
-        {
-            self.stats_seen = seen;
-            self.telemetry = telemetry;
-            if self.stats.read()? != producer {
-                mb();
-                self.stats.state.w32(STATE_READ, producer)?;
-                wmb();
-            }
-            return Ok(());
-        }
-        self.telemetry.invalidate();
-        let producer = self.stats.state.r32(STATE_WRITE)?;
-        if self.stats.state.r32(STATE_READ)? != producer {
-            self.stats.state.w32(STATE_READ, producer)?;
-            wmb();
-        }
-        Ok(())
-    }
-}
+const _: () = assert!(pstate::STATES == board::DVFS_STATES);
 
 pub(crate) struct Reader(pub(super) Arc<Shared>, pub(super) FreqTable);
 
@@ -105,7 +36,7 @@ impl Reader {
             firmware.channels.telemetry.invalidate();
             return firmware.channels.telemetry.read(now_ns, None, &self.1);
         }
-        if firmware.channels.drain_stats_only(now_ns).is_err() {
+        if firmware.channels.drain_stats(now_ns).is_err() {
             firmware.channels.telemetry.invalidate();
             return firmware.channels.telemetry.read(now_ns, None, &self.1);
         }

@@ -249,9 +249,14 @@ impl Channels {
         Ok(())
     }
 
-    /// Notes the stats records from the consumer to the producer into `seen`; returns the
-    /// producer, or `None` when an index is out of the ring.
-    fn note_stats(ring: &Ring, seen: &mut StatsSeen) -> Result<Option<u32>> {
+    /// Notes the stats records from the consumer to the producer into `seen`
+    /// (and, when supplied, into `telemetry`); returns the producer, or `None`
+    /// when an index is out of the ring.
+    fn note_stats(
+        ring: &Ring,
+        seen: &mut StatsSeen,
+        mut telemetry: Option<(&mut crate::stats_m3::Telemetry, u64)>,
+    ) -> Result<Option<u32>> {
         let producer = ring.state.r32(STATE_WRITE)?;
         let read = ring.state.r32(STATE_READ)?;
         let Some(slots) = pstate::pending(read, producer) else {
@@ -260,10 +265,26 @@ impl Channels {
         rmb();
         for slot in slots {
             let at = slot as usize * pstate::STATS_RECORD;
-            seen.note(
-                ring.ring.r32(at + pstate::STATS_TAG)?,
-                ring.ring.r32(at + pstate::POWER_STATE_INDEX)?,
-            );
+            let tag = ring.ring.r32(at + pstate::STATS_TAG)?;
+            let pstate_word = ring.ring.r32(at + pstate::POWER_STATE_INDEX)?;
+            seen.note(tag, pstate_word);
+            if let Some((telem, now_ns)) = telemetry.as_mut() {
+                let words = match tag {
+                    crate::stats_m3::TAG_UTILIZATION | crate::stats_m3::TAG_POWER_STATE => [
+                        tag,
+                        ring.ring.r32(at + 0x04)?,
+                        ring.ring.r32(at + 0x08)?,
+                        ring.ring.r32(at + 0x0c)?,
+                        ring.ring.r32(at + 0x10)?,
+                        ring.ring.r32(at + 0x14)?,
+                        ring.ring.r32(at + 0x18)?,
+                        ring.ring.r32(at + 0x1c)?,
+                        pstate_word,
+                    ],
+                    _ => [tag, 0, 0, 0, 0, 0, 0, 0, pstate_word],
+                };
+                telem.record_words(&words, *now_ns, (pstate::STATES - 1) as u32);
+            }
         }
         Ok(Some(producer))
     }
@@ -271,25 +292,21 @@ impl Channels {
     /// The stats ring noted up to its producer, without consuming it.
     pub(crate) fn peek_stats(&self) -> Result<StatsSeen> {
         let mut seen = self.stats_seen;
-        Self::note_stats(&self.stats, &mut seen)?;
+        Self::note_stats(&self.stats, &mut seen, None)?;
         Ok(seen)
     }
 
-    /// Drains every receive ring: events (decoded into `events`), the six log sub-rings, trace
-    /// and stats (noted into [`Self::stats_seen`] first).
-    pub(crate) fn drain_rings(
-        &mut self,
-        dev: &kernel::device::Device,
-        events: &mut Events,
-    ) -> Result {
-        events.drain(dev, &self.event)?;
-        for i in 0..rings::LOG_RINGS {
-            Self::drain_one(&self.log, i * 0x30)?;
-        }
-        Self::drain_one(&self.trace, 0)?;
+    /// The single consumer of the statistics ring: updates both `stats_seen`
+    /// and `telemetry` atomically without touching event, log or trace rings
+    /// and without waking the GPU.
+    pub(crate) fn drain_stats(&mut self, now_ns: u64) -> Result {
         let mut seen = self.stats_seen;
-        if let Some(producer) = Self::note_stats(&self.stats, &mut seen)? {
+        let mut telemetry = self.telemetry.clone();
+        if let Some(producer) =
+            Self::note_stats(&self.stats, &mut seen, Some((&mut telemetry, now_ns)))?
+        {
             self.stats_seen = seen;
+            self.telemetry = telemetry;
             if self.stats.read()? != producer {
                 // The record loads complete before the slots go back to the firmware.
                 mb();
@@ -298,7 +315,24 @@ impl Channels {
             }
             return Ok(());
         }
+        self.telemetry.invalidate();
         Self::drain_one(&self.stats, 0)
+    }
+
+    /// Drains every receive ring: events (decoded into `events`), the six log sub-rings, trace
+    /// and stats (noted into [`Self::stats_seen`] and [`Self::telemetry`] first).
+    pub(crate) fn drain_rings(
+        &mut self,
+        dev: &kernel::device::Device,
+        events: &mut Events,
+        now_ns: u64,
+    ) -> Result {
+        events.drain(dev, &self.event)?;
+        for i in 0..rings::LOG_RINGS {
+            Self::drain_one(&self.log, i * 0x30)?;
+        }
+        Self::drain_one(&self.trace, 0)?;
+        self.drain_stats(now_ns)
     }
 }
 
@@ -322,8 +356,7 @@ pub(crate) fn devctl_submit(
     let expired = || start.elapsed() > Delta::from_millis(2000);
     let opcode = record.opcode();
     while channels.devctl.read()? != producer {
-        channels.drain_stats_only(super::engine::now_ns())?;
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if init.halted()? {
             return Err(EBUSY);
@@ -353,8 +386,7 @@ pub(crate) fn devctl_submit(
         return Ok(());
     }
     loop {
-        channels.drain_stats_only(super::engine::now_ns())?;
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if channels.devctl.read()? == next && channels.devctl.completion()? == next {
             return Ok(());
@@ -400,7 +432,7 @@ impl Firmware {
     /// Drains the receive rings and decodes events. Called first in every poll pass.
     pub(crate) fn drain_rings(&mut self) -> Result {
         let dev = self.session.dev.clone();
-        self.channels.drain_stats_only(super::engine::now_ns())?;
-        self.channels.drain_rings(&dev, &mut self.events)
+        self.channels
+            .drain_rings(&dev, &mut self.events, super::engine::now_ns())
     }
 }
