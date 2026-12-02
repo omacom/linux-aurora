@@ -189,3 +189,10 @@ commit = "395aea0e7a9bbe934b3cbbf33c86214509393181"
 commits = ["395aea0e7a9bbe934b3cbbf33c86214509393181"]
 why = "M3 Pro (T6030): add per-CPU opp-microwatt power curves for Sawtooth (E) and Everest (P) OPP tables so Energy Aware Scheduling (sched_energy_aware=1 with schedutil) and power-allocator thermal governor work"
 note = "7.3 cherry-pick of aurora-silicon/linux#3802"
+
+[[carry]]
+pr = "aurora-silicon/linux#3847"
+commit = "1068b9272e85bca4e45a62c0ba47b51c30e0e192"
+commits = ["6f03edf812bad8236e01906c869c3b7c87ebddaa", "1068b9272e85bca4e45a62c0ba47b51c30e0e192"]
+why = "M3 Max/Ultra (T6031/T6034/T6032): fix JPEG reg window (0x8000 -> 0x4000) overlapping dart_jpeg* and trim legacy 0x8000 boot.bin DTBs in apple-jpeg probe so both JPEG engines probe cleanly and ps_jpg reaches sync_state()"
+note = "7.3 cherry-pick of the two commits in aurora-silicon/linux#3847"
