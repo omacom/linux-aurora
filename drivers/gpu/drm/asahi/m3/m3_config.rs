@@ -491,7 +491,6 @@ impl Config {
                 if r >= count || w >= count { return Err(EIO); }
                 let previous_read = r;
                 let now_ns = if state == storage::STATS * 2 && r != w {
-                    agx_memory::publish();
                     <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
                 } else {
                     0
@@ -532,7 +531,7 @@ impl Config {
                 // Publish actual consumption only, as RxChannel::get does.
                 // Empty polls need no write to firmware's shared state line.
                 if r != previous_read {
-                    agx_memory::publish();
+                    agx_memory::release_slots();
                     self.objects[state].u32(base, r as u32)?;
                     agx_memory::publish();
                 }
@@ -568,7 +567,6 @@ impl Config {
         if r == w {
             return Ok(());
         }
-        agx_memory::publish();
         while r != w {
             let mut raw = [0u8; SIZE];
             self.objects[ring].read(r * SIZE, &mut raw)?;
@@ -576,7 +574,7 @@ impl Config {
                 .record_bytes(&raw, now_ns, self.freq_table.max_state());
             r = (r + 1) % COUNT;
         }
-        agx_memory::publish();
+        agx_memory::release_slots();
         self.objects[state].u32(0, r as u32)?;
         agx_memory::publish();
         Ok(())
@@ -680,7 +678,10 @@ impl Config {
                     }
                     read = (read + 1) % capacity;
                 }
-                if read != before { self.objects[state].u32(at, read)?; }
+                if read != before {
+                    agx_memory::release_slots();
+                    self.objects[state].u32(at, read)?;
+                }
             }
         }
         agx_memory::publish();
