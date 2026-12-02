@@ -153,3 +153,39 @@ pr = "aurora-silicon/linux#3792"
 commit = "a792526cbed2fbf7ecd2068801a9b7ec4808b5d9"
 why = "M3 Pro (J514S, J516S): with aura b17 keeping the notch rows (chosen.asahi,show-notch=1), unsized v14.7 panels came out notch-rows too tall (3024x2038), so DCP and GPU failed to probe (omacom/omarchy#20833)"
 note = "7.3 backport against pre-#2814 boot_show_notch(void); upstream PR aurora-silicon/linux#3792 targets main's dcp_boot_show_notch(of_chosen)"
+
+[[carry]]
+pr = "aurora-silicon/linux#1969"
+commit = "f837d8bcfc17e34c5fa833edd8ee4804e7c8d384"
+commits = ["f837d8bcfc17e34c5fa833edd8ee4804e7c8d384"]
+why = "M3 Pro (T6030): set .swap_timestamps = true on dcp_v14_board_t6030 so the 120 Hz ProMotion panel stops capping swaps at 60 fps and unlocks locked-60Hz / 120Hz VRR mode splitting"
+note = "7.3 port of merged upstream PR aurora-silicon/linux#1969 (merge commit 546464e28812, landed after intake 00cbc67d1a0c); retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#3799"
+commit = "eb5f1b1e2665688d5c748dc342b744b9b6da352f"
+commits = ["c64857fdf98a4cd7977464fd07ec03321f3b8f6d", "eb5f1b1e2665688d5c748dc342b744b9b6da352f"]
+why = "M3 Pro (T6030): guard never-valid SoC die sensors on binned SKUs with a die_seen latch and replace unverified Tf* placeholder apple,soc-die-keys (8 of 14 absent on J514S) with the 18 hardware-verified 12-core J514S CPU/fabric die sensors"
+note = "7.3 backport of the two commits in aurora-silicon/linux#3799 against pre-refactor macsmc-hwmon.c and t6030.dtsi context"
+
+[[carry]]
+pr = "aurora-silicon/linux#3800"
+commit = "186b41428ff895bb6f2080514a547244fc2333d7"
+commits = ["8b84fee7fd45c99aa884f7fccf49384b024889bc", "186b41428ff895bb6f2080514a547244fc2333d7"]
+deps = ["aurora-silicon/linux#1969"]
+why = "M3 Pro (v14.7): offer a locked 60 Hz mode beside 120 Hz VRR on swap-stamping ProMotion panels, enable zero_vrr_range_fallback so parser-validated VRR range reaches userspace, and serialize timed swap updates under v14->lock"
+note = "carries the two runtime commits (with best->vrr split guard); the third commit adds the dcp_v14_locked_mode KUnit suite"
+
+[[carry]]
+pr = "aurora-silicon/linux#3801"
+commit = "dfddffbed03638c5a820c1255db0c2474a6e71d9"
+commits = ["4d9abad58f618bb5ba29902b77468fd2e4a37b87", "f2a04b19e91694eaa69e3848d709ff334c8bf78a"]
+why = "M3 Pro (v14.7): scan out 10-bit (XRGB2101010/ARGB2101010 -> l10r) framebuffers on internal v14.7 panels while keeping external v14.7 and v26.6 planes 8-bit only"
+note = "carries the two runtime commits; the third commit (dfddffbed036) adds a KUnit case to v14-board-test.c that overlaps #3792's KUnit table addition"
+
+[[carry]]
+pr = "aurora-silicon/linux#3802"
+commit = "395aea0e7a9bbe934b3cbbf33c86214509393181"
+commits = ["395aea0e7a9bbe934b3cbbf33c86214509393181"]
+why = "M3 Pro (T6030): add per-CPU opp-microwatt power curves for Sawtooth (E) and Everest (P) OPP tables so Energy Aware Scheduling (sched_energy_aware=1 with schedutil) and power-allocator thermal governor work"
+note = "7.3 cherry-pick of aurora-silicon/linux#3802"
