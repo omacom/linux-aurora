@@ -191,3 +191,9 @@ commit = "d111f97272cc625640540485a1ca3ed7b674c9fb"
 commits = ["d111f97272cc625640540485a1ca3ed7b674c9fb"]
 why = "Apple DCP external HDMI/DP (M1-M4): fall back to safe SDR via filtered catalogue scan when automatic SDR BT2020_RGB (Hyprland cm=edid) has no safe BT.2020 match, preventing an infinite modeset retry loop (~64 W idle vs ~6.4 W on 4K60 HDMI 2.0 TVs after intake #3052)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3872 (c97b9dbff5b2, merge b8c3c45b90f8); retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#3980"
+commit = "27421628166f9b686bd6002015fd07d1c74a0eaf"
+commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
+why = "Arm64 tracing agents need the VFS and file-mapping probe targets and the conservative BPF stack-liveness backport to load on Aurora 7.3"
