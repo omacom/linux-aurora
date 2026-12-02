@@ -3459,6 +3459,67 @@ static bool apple_t6030_msi_slice_valid(u32 base, u32 count, u32 aic_irq,
 	       count == 32 && aic_irq == aic_base + base;
 }
 
+/*
+ * Validate a T8122 PCIe-C bridge's 32-vector MSI slice within the shared
+ * 256-vector window (vectors 32..255, with 0..31 owned by internal PCIe)
+ * without u32 addition wrap.
+ */
+static bool apple_t8122_msi_window(u32 base, u32 irq, u32 nvecs, u32 *aic_base)
+{
+	if (base < 32 || base > 224 || (base & 0x1f) || nvecs != 32 || irq < base)
+		return false;
+	*aic_base = irq - base;
+	return true;
+}
+
+/*
+ * Locate the AIC IRQ cell in an msi-ranges interrupt specifier. Single-die
+ * AIC uses <type irq flags> (3 cells, IRQ at index 1); multi-die AIC (such as
+ * T6031) uses <type die irq flags> (4 cells, die 0 only, IRQ at index 2).
+ * Returns the IRQ cell index, or -1 for any other specifier shape.
+ */
+static int apple_pciec_msi_irq_index(unsigned int args_count,
+				     unsigned int arg0, unsigned int arg1,
+				     unsigned int arg2, unsigned int arg3,
+				     unsigned int expected_flags,
+				     bool allow_multidie)
+{
+	if (arg0 != 0)
+		return -1;
+	if (args_count == 3 && arg2 == expected_flags)
+		return 1;
+	if (allow_multidie && args_count == 4 && arg1 == 0 &&
+	    arg3 == expected_flags)
+		return 2;
+	return -1;
+}
+
+/* One bit per 32-vector slice of T8122's shared MSI window: no two bridges share one. */
+static DEFINE_MUTEX(apple_t8122_msi_lock);
+static unsigned long apple_t8122_msi_claimed;
+
+static void apple_t8122_msi_release(void *data)
+{
+	mutex_lock(&apple_t8122_msi_lock);
+	clear_bit((unsigned long)data, &apple_t8122_msi_claimed);
+	mutex_unlock(&apple_t8122_msi_lock);
+}
+
+static int apple_t8122_msi_claim(struct apple_pcie *pcie, u32 base)
+{
+	unsigned long slice = base / 32;
+	bool taken;
+
+	mutex_lock(&apple_t8122_msi_lock);
+	taken = test_and_set_bit(slice, &apple_t8122_msi_claimed);
+	mutex_unlock(&apple_t8122_msi_lock);
+	if (taken) {
+		dev_err(pcie->dev, "MSI vectors %u..%u are another bridge's\n", base, base + 31);
+		return -EBUSY;
+	}
+	return devm_add_action_or_reset(pcie->dev, apple_t8122_msi_release, (void *)slice);
+}
+
 static int apple_msi_init(struct apple_pcie *pcie)
 {
 	struct fwnode_handle *fwnode = dev_fwnode(pcie->dev);
@@ -3539,11 +3600,21 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
+		int irq_idx;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		irq_idx = apple_pciec_msi_irq_index(args.args_count,
+						    args.args[0], args.args[1],
+						    args.args[2], args.args[3],
+						    IRQ_TYPE_EDGE_RISING,
+						    pcie->hw == &t8122_pciec_hw);
+		if (irq_idx < 0)
+			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
 		if (of_machine_is_compatible("apple,t6030")) {
+			if (irq_idx != 1)
+				goto invalid_slice;
 			aic_base = 1342;
 			switch (ecam.start) {
 			case 0x730000000ULL:
@@ -3559,6 +3630,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 				goto invalid_slice;
 			}
 		} else if (of_machine_is_compatible("apple,t6040")) {
+			if (irq_idx != 1)
+				goto invalid_slice;
 			aic_base = 2071;
 			switch (ecam.start) {
 			case 0x1c50000000ULL:
@@ -3573,18 +3646,29 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			default:
 				goto invalid_slice;
 			}
+		} else if (pcie->hw == &t8122_pciec_hw) {
+			/* The node names its slice; check its shape, not the board. */
+			if (of_property_read_u32(to_of_node(fwnode),
+						 "apple,msi-vector-base",
+						 &expected_base) ||
+			    !apple_t8122_msi_window(expected_base,
+						    args.args[irq_idx],
+						    pcie->nvecs, &aic_base))
+				goto invalid_slice;
+			ret = apple_t8122_msi_claim(pcie, expected_base);
+			if (ret) {
+				of_node_put(args.np);
+				return ret;	/* -EBUSY, logged by the claim */
+			}
 		} else {
 			goto invalid_slice;
 		}
-		if (args.args_count != 3 || args.args[0] != 0 ||
-		    args.args[2] != IRQ_TYPE_EDGE_RISING)
-			goto invalid_slice;
 		ret = of_property_read_u32(to_of_node(fwnode),
 					   "apple,msi-vector-base",
 					   &pcie->msi_vector_base);
 		if (!of_find_property(to_of_node(fwnode),
 				      "apple,msi-vector-base", NULL) &&
-		    aic_base == 1342 && args.args[1] == 1342 && pcie->nvecs == 512) {
+		    aic_base == 1342 && args.args[irq_idx] == 1342 && pcie->nvecs == 512) {
 			/*
 			 * Old experimental boot DTs exposed the global window to
 			 * each host. Correct it here so old recovery kernels can
@@ -3592,15 +3676,15 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			 */
 			pcie->msi_vector_base = expected_base;
 			pcie->nvecs = 32;
-			args.args[1] += expected_base;
+			args.args[irq_idx] += expected_base;
 			dev_info(pcie->dev, "correcting legacy MSI window to IRQ %u count 32\n",
-				 args.args[1]);
+				 args.args[irq_idx]);
 		} else if (ret) {
 			goto invalid_slice;
 		}
 		if (pcie->msi_vector_base != expected_base ||
 		    !apple_t6030_msi_slice_valid(pcie->msi_vector_base,
-					pcie->nvecs, args.args[1], aic_base))
+					pcie->nvecs, args.args[irq_idx], aic_base))
 			goto invalid_slice;
 	}
 
