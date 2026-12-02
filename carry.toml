@@ -198,3 +198,10 @@ commit = "a07768d32bc46e174f0da6a4817c3efeac245697"
 commits = ["a07768d32bc46e174f0da6a4817c3efeac245697"]
 why = "M3 Pro (J514S): add supports-clkreq on port00 (BCM4388 Wi-Fi/BT) and port01 (GL9755 SD) to enable PCIe ASPM L1.1/L1.2 substates and Clock PM (-360 mW idle verified)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3793 (2ef9503ecbe0, merge 3f959b948897); retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#4014"
+commit = "92ad1cef3e33a30b81a8d7d223278b896349894f"
+commits = ["2f5b66e68400cf5a0a8a299fbeeb61f2d2ad6d76", "92ad1cef3e33a30b81a8d7d223278b896349894f"]
+why = "M3 Max (T6031/T6034: J514C/J516C/J514M/J516M): enable USB4 PCIe tunnels on ATC0, ATC1, and ATC2 (accept 4-cell die-0 AIC MSI specifiers in pcie-apple and add t6031-usb4.dtsi)"
+note = "4a42f3105002 port of upstream PR aurora-silicon/linux#4014 (51e6f907133a + 33a87e888ec3, preserving Will Bunting authorship from omacom/linux-aurora#498); Codex Round 2 VERIFIED (01a23922-8c08-7ea3-998d-e53b3c7efbc1, native arm64 Kbuild W=1 0 warnings)"
