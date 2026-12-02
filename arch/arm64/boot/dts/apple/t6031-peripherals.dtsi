@@ -251,7 +251,7 @@
 		      <0x7 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec0_dart 15>;
+		iommus = <&usb4_0_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -263,7 +263,7 @@
 		      <0xb 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec1_dart 15>;
+		iommus = <&usb4_1_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -275,7 +275,7 @@
 		      <0xf 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec2_dart 15>;
+		iommus = <&usb4_2_pcie_dart 15>;
 		status = "disabled";
 	};
 

@@ -59,6 +59,8 @@
 
 #include "t6031-misc-interfaces.dtsi"
 
+#include "t6031-usb4.dtsi"
+
 &smc_hwmon {
 	/* M3 Max die keys; absent firmware keys are skipped. */
 	apple,soc-die-keys = "Tf04", "Tf06", "Tf09", "Tf0A", "Tf0B",
