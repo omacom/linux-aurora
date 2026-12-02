@@ -243,6 +243,11 @@ impl Telemetry {
     }
 
     /// PM suspend/resume boundary callback.
+    ///
+    /// Healthy backends must drain the firmware statistics ring *before*
+    /// calling this so pre-suspend samples flush on `suspend(true)` and
+    /// sleep-epoch queued records are consumed without admission before
+    /// `suspend(false)` opens the post-resume epoch.
     pub(crate) fn suspend(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.invalidate();

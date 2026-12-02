@@ -50,8 +50,19 @@ impl Reader {
     }
 
     pub(crate) fn suspend(&self, suspended: bool) {
-        if let Some(firmware) = self.0.state.lock().as_deref_mut() {
+        let mut state = self.0.state.lock();
+        let Some(firmware) = state.as_deref_mut() else {
+            return;
+        };
+        let unhealthy = self.0.crashed.load(Ordering::Acquire)
+            || self.0.orphaned.load(Ordering::Acquire)
+            || firmware.recovery.failed().is_some();
+        if unhealthy {
             firmware.channels.telemetry.suspend(suspended);
+        } else {
+            firmware
+                .channels
+                .stats_boundary(suspended, engine::now_ns());
         }
     }
 

@@ -319,6 +319,18 @@ impl Channels {
         Self::drain_one(&self.stats, 0)
     }
 
+    /// PM boundary: consume what is queued under the old admission, then switch it.
+    /// On suspend (`true`), genuine pre-suspend records are flushed before gating;
+    /// on resume (`false`), queued sleep-epoch records are discarded before new
+    /// admission starts.
+    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {
+        if self.drain_stats(now_ns).is_err() {
+            self.telemetry.invalidate();
+            let _ = Self::drain_one(&self.stats, 0);
+        }
+        self.telemetry.suspend(suspended);
+    }
+
     /// Drains every receive ring: events (decoded into `events`), the six log sub-rings, trace
     /// and stats (noted into [`Self::stats_seen`] and [`Self::telemetry`] first).
     pub(crate) fn drain_rings(

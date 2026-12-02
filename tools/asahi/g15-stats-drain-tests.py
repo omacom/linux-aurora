@@ -71,6 +71,14 @@ MUTATIONS = {
     'oldest-power-state': (PSTATE, 'if tag == TAG_POWER_STATE {', 'if tag == TAG_POWER_STATE && self.last.is_none() {'),
     # Consume stats without feeding telemetry.
     'no-telemetry': (CHANNEL, 'Some((&mut telemetry, now_ns))', 'None'),
+    # Flip suspended admission before draining queued records at a PM boundary.
+    'boundary-flip-first': (
+        CHANNEL,
+        '    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {\n',
+        '    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {\n        self.telemetry.suspend(suspended);\n',
+    ),
+    # Skip advancing the consumer on a faulted PM boundary drain.
+    'boundary-skip-fallback': (CHANNEL, '            let _ = Self::drain_one(&self.stats, 0);\n', ''),
 }
 
 
@@ -405,7 +413,47 @@ fn main() {
         assert_eq!(n.telemetry, stats_m3::Telemetry::default());
     }
 
-    // 5. The HardwareDataA frequency single against the host's arithmetic.
+    // 5. PM suspend/resume boundaries: drain under old admission, then flip.
+    // Resume: records queued before resume are consumed without admission; post-resume records are admitted.
+    {
+        let wn = world(10, &[20, 25], size, &pattern);
+        let mut n = new(&wn);
+        n.telemetry.suspended = true;
+        take_log();
+        n.stats_boundary(false, 0);
+        let lb = take_log();
+        assert!(visible(&lb).contains(&Ev::Store(STATS, STATE_READ, 20)));
+        assert!(n.telemetry.accepted.is_empty(), "pre-resume queued records must not be admitted");
+        assert_eq!(n.telemetry.dropped, 10);
+        assert!(!n.telemetry.suspended);
+        n.drain_rings(&dev, &mut ev, 0).unwrap();
+        let accepted_slots: Vec<u32> = n.telemetry.accepted.iter().map(|w| w[8] ^ 0x5a).collect();
+        assert_eq!(accepted_slots, slot_range(20, 25), "only post-resume records are admitted");
+    }
+    // Suspend: genuine pre-suspend records are flushed into telemetry before suspending.
+    {
+        let wn = world(10, &[20], size, &pattern);
+        let mut n = new(&wn);
+        take_log();
+        n.stats_boundary(true, 0);
+        let accepted_slots: Vec<u32> = n.telemetry.accepted.iter().map(|w| w[8] ^ 0x5a).collect();
+        assert_eq!(accepted_slots, slot_range(10, 20), "pre-suspend records must flush before suspending");
+        assert!(n.telemetry.suspended);
+    }
+    // Faulted resume drain: fallback advances consumer so queued records are not admitted after resume.
+    {
+        let wn = world(250, &[5], 0x3000, &pattern);
+        let mut n = new(&wn);
+        n.telemetry.suspended = true;
+        take_log();
+        n.stats_boundary(false, 0);
+        let lb = take_log();
+        assert!(visible(&lb).contains(&Ev::Store(STATS, STATE_READ, 5)));
+        assert!(n.telemetry.accepted.is_empty());
+        assert!(!n.telemetry.suspended);
+    }
+
+    // 6. The HardwareDataA frequency single against the host's arithmetic.
     let mut singles = 0u32;
     for sign in [0u32, 1] { for exp in 0u32..=255 {
         for frac in [0u32, 1, 2, 0x3ff, 0x40_0000, 0x40_0001, 0x55_5555, 0x7f_fffe, 0x7f_ffff] {
@@ -474,6 +522,7 @@ def main():
             '    fn note_stats(',
             '    pub(crate) fn peek_stats(',
             '    pub(crate) fn drain_stats(',
+            '    pub(crate) fn stats_boundary(',
             '    pub(crate) fn drain_rings(')]
         ring_read = item(channel, '    pub(crate) fn read(&self) -> Result<u32> {')
         sm3_consts = '\n'.join('    ' + const(sm3, n) for n in ('TAG_UTILIZATION', 'TAG_POWER_STATE'))
