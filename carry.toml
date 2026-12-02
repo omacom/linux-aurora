@@ -196,3 +196,31 @@ commit = "1068b9272e85bca4e45a62c0ba47b51c30e0e192"
 commits = ["6f03edf812bad8236e01906c869c3b7c87ebddaa", "1068b9272e85bca4e45a62c0ba47b51c30e0e192"]
 why = "M3 Max/Ultra (T6031/T6034/T6032): fix JPEG reg window (0x8000 -> 0x4000) overlapping dart_jpeg* and trim legacy 0x8000 boot.bin DTBs in apple-jpeg probe so both JPEG engines probe cleanly and ps_jpg reaches sync_state()"
 note = "7.3 cherry-pick of the two commits in aurora-silicon/linux#3847"
+
+[[carry]]
+pr = "aurora-silicon/linux#3854"
+commit = "7f400f01033616876a859903182656e124c007e3"
+commits = ["7f400f01033616876a859903182656e124c007e3"]
+why = "M3 Max/Ultra (T6031/T6034/T6032 die 0): add hardware-measured per-CPU opp-microwatt curves to sawtooth_opp and everest_opp so the CPU energy model, EAS, and power_allocator thermal governor work"
+note = "7.3 cherry-pick of aurora-silicon/linux#3854"
+
+[[carry]]
+pr = "aurora-silicon/linux#3855"
+commit = "5d3c5ec2be8cbccdd5b9343890cdfacf302ca95c"
+commits = ["5d3c5ec2be8cbccdd5b9343890cdfacf302ca95c"]
+why = "M3 Max (T6031/T6034): add SoC die thermal limits (100 C passive, 110 C hot) and mTPL thermal pressure key to smc_hwmon, matching T6030"
+note = "7.3 cherry-pick of aurora-silicon/linux#3855"
+
+[[carry]]
+pr = "aurora-silicon/linux#3856"
+commit = "ee8247f2563e3c8d7443d804e914bcfbfc4598c5"
+commits = ["ee8247f2563e3c8d7443d804e914bcfbfc4598c5"]
+why = "M3 Max (J514c/J516c/J514m/J516m): add supports-clkreq on port00 (Wi-Fi/BT) and port01 (SD) to enable PCIe ASPM L1 substates and Clock PM"
+note = "7.3 cherry-pick of aurora-silicon/linux#3856"
+
+[[carry]]
+pr = "aurora-silicon/linux#3857"
+commit = "ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"
+commits = ["ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"]
+why = "v14.7/v26.6 display (M3 Pro/Max, M4): register pixel blend mode (Coverage) on primary planes to eliminate the boot-time DRM alpha/blend-mode warning"
+note = "7.3 cherry-pick of aurora-silicon/linux#3857"
