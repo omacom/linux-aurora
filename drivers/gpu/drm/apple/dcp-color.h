@@ -125,11 +125,10 @@ static inline bool dcp_color_space_matches(u8 colorimetry,
 		if (colorimetry == DCP_COLORIMETRY_BT2020_RGB)
 			return true;
 		/*
-		 * Compositors (e.g. Mutter) request BT2020_RGB with AUTO format
-		 * for HDR even on timings where only YCbCr BT.2020 is safe.
+		 * Compositors (e.g. Mutter, Hyprland) request BT2020_RGB with
+		 * AUTO format even on timings where only YCbCr BT.2020 is safe.
 		 */
-		return hdr &&
-		       req->color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
+		return req->color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
 		       colorimetry == DCP_COLORIMETRY_BT2020_YCC;
 	case DRM_MODE_COLORIMETRY_BT2020_YCC:
 		return colorimetry == DCP_COLORIMETRY_BT2020_YCC;
@@ -283,32 +282,15 @@ static inline int dcp_default_sdr_color(const struct dcp_display_mode *mode,
 	return -EINVAL;
 }
 
-static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
-					const struct dcp_color_request *req,
-					struct dcp_color_mode *out)
+static inline const struct dcp_color_entry *
+dcp_scan_color_modes(const struct dcp_display_mode *mode,
+		     const struct dcp_color_request *req)
 {
 	u8 max_bpc = req->max_bpc ? req->max_bpc : 12;
 	bool hdr = req->eotf != HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
 	unsigned int pass, max_pass, i;
 	const struct dcp_color_entry *best = NULL;
 	u32 best_rank = 0;
-
-	if (dcp_color_request_is_default(req)) {
-		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
-			return dcp_default_sdr_color(mode, out);
-		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
-		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
-		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
-			if (!req->allow_hdr || mode->pq.score < 0)
-				return -EINVAL;
-			*out = mode->pq;
-			return 0;
-		}
-	}
-
-	if (hdr && !req->allow_hdr)
-		return -EINVAL;
 
 	max_pass = (req->allow_unsafe_sdr && !mode->sdr_usable && mode->sdr_unsafe) ? 2 : 1;
 	for (pass = 0; pass < max_pass && !best; pass++) {
@@ -346,6 +328,52 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 		}
 	}
 
+	return best;
+}
+
+static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
+					const struct dcp_color_request *req,
+					struct dcp_color_mode *out)
+{
+	bool hdr = req->eotf != HDMI_EOTF_TRADITIONAL_GAMMA_SDR;
+	const struct dcp_color_entry *best;
+
+	if (dcp_color_request_is_default(req)) {
+		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
+		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
+			return dcp_default_sdr_color(mode, out);
+		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
+		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
+		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
+			if (!req->allow_hdr || mode->pq.score < 0)
+				return -EINVAL;
+			*out = mode->pq;
+			return 0;
+		}
+	}
+
+	if (hdr && !req->allow_hdr)
+		return -EINVAL;
+
+	best = dcp_scan_color_modes(mode, req);
+	if (!best && !hdr &&
+	    req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB &&
+	    req->color_format == DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
+	    req->broadcast_rgb == DRM_HDMI_BROADCAST_RGB_AUTO) {
+		/*
+		 * Compositors (e.g. Hyprland's default cm=edid) set
+		 * Colorspace=BT2020_RGB in SDR when the sink EDID advertises
+		 * BT.2020, even on bandwidth-limited timings (such as 4K60
+		 * HDMI 2.0) where only 8-bit sRGB/BT.601 YCbCr 4:2:0 is safe.
+		 * Rejecting that commit with -EINVAL traps compositors in an
+		 * unpaced modeset retry loop; fall back through the filtered
+		 * catalogue so unsafe, EOTF, and max_bpc rules still apply.
+		 */
+		struct dcp_color_request fallback = *req;
+
+		fallback.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+		best = dcp_scan_color_modes(mode, &fallback);
+	}
 	if (!best)
 		return -EINVAL;
 	dcp_color_mode_from_entry(out, best);
