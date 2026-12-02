@@ -147,3 +147,9 @@ note = "carries the two runtime commits; the third commit adds KUnit tests to hc
 pr = "aurora-silicon/linux#3608"
 commit = "87830763197ebd055c6c84b7160112a3f5ed28a0"
 why = "Asahi GPU: honor fault_log_ratelimit() in mark_pending_events() so suppressed GPU fault/timeout bursts do not leak Pending events lines"
+
+[[carry]]
+pr = "aurora-silicon/linux#3792"
+commit = "a792526cbed2fbf7ecd2068801a9b7ec4808b5d9"
+why = "M3 Pro (J514S, J516S): with aura b17 keeping the notch rows (chosen.asahi,show-notch=1), unsized v14.7 panels came out notch-rows too tall (3024x2038), so DCP and GPU failed to probe (omacom/omarchy#20833)"
+note = "7.3 backport against pre-#2814 boot_show_notch(void); upstream PR aurora-silicon/linux#3792 targets main's dcp_boot_show_notch(of_chosen)"
