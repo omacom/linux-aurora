@@ -72,6 +72,7 @@ problems and bugs in particular.
    tainted-kernels
    ramoops
    dynamic-debug-howto
+   apple-sio-aes-snapshot
    init
    kdump/index
    perf/index

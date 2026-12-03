@@ -55,6 +55,12 @@
 	firmware-name = "apple/mesacal-j314c.bin";
 };
 
+/* Opt-in powered snapshot; keep separate from the default-disabled node. */
+&aes {
+	interrupts-extended = <&aic AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
+	status = "okay";
+};
+
 &wifi0 {
 	brcm,board-type = "apple,maldives";
 };
