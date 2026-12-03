@@ -235,3 +235,9 @@ commit = "522c88062442bcad912d6507c8e713c7f27e26b6"
 commits = ["522c88062442bcad912d6507c8e713c7f27e26b6"]
 why = "M2 Max (J414c/J416c, T6021): fix 20 nonexistent M1-only SMC hwmon keys, 3 cpufreq ceiling warnings, and miswired P0->P1 CPU thermal zones; add all 16 GPU temperature channels and 17 properly wired E/P0/P1 CPU thermal zones"
 note = "4a42f3105002 cherry-pick of upstream PR aurora-silicon/linux#4177 (c0a478db512b, leaving T6020 unchanged per review), hardware-verified on J416c M2 Max and J314s M1 Pro; retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#4060"
+commit = "72df143cd3ae62afd5c4cdbc5197b440fbd914ae"
+why = "Touch ID: enrolling a second finger can fail with EBUSY if PREPARE_ENROL runs before the duplicate-check verify worker exits. Wait for the worker as ENROL_START does."
+note = "merged upstream on 2026-12-03 (merge f0225b3f708a); the one commit applies to carry/aurora-7.3.0-6 (a756afc) with shifted context in drivers/soc/apple/sbio.rs; retires on the intake sync that includes its merge"
