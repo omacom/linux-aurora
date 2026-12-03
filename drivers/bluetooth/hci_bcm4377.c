@@ -1181,10 +1181,15 @@ static int __bcm4378_send_calibration(struct bcm4377_data *bcm4377,
 	size_t blocks =
 		DIV_ROUND_UP(data_size, (size_t)BCM4378_CALIBRATION_CHUNK_SIZE);
 
-	if (!data) {
-		dev_err(&bcm4377->pdev->dev,
-			"no calibration data available.\n");
-		return -ENOENT;
+	if (!data || !data_size) {
+		/*
+		 * Some machines (e.g. the M2 Ultra Mac Pro, J180d) have no
+		 * Bluetooth calibration in the ADT at all. Skip the upload and
+		 * let the chip run with its own OTP/default calibration.
+		 */
+		dev_warn(&bcm4377->pdev->dev,
+			 "no calibration data available, skipping upload\n");
+		return 0;
 	}
 
 	for (i = 0, left = data_size; i < blocks; ++i, left -= transfer_len) {
@@ -2654,18 +2659,14 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
-	if (!bcm4377->taurus_beamforming_cal_blob) {
-		dev_err(&bcm4377->pdev->dev,
-			"no brcm,taurus-bf-cal-blob property\n");
-		return -ENOENT;
-	}
+	if (!bcm4377->taurus_beamforming_cal_blob)
+		dev_warn(&bcm4377->pdev->dev,
+			 "no brcm,taurus-bf-cal-blob property\n");
 	bcm4377->taurus_cal_blob = of_get_property(np, "brcm,taurus-cal-blob",
 						   &bcm4377->taurus_cal_size);
-	if (!bcm4377->taurus_cal_blob) {
-		dev_err(&bcm4377->pdev->dev,
-			"no brcm,taurus-cal-blob property\n");
-		return -ENOENT;
-	}
+	if (!bcm4377->taurus_cal_blob)
+		dev_warn(&bcm4377->pdev->dev,
+			 "no brcm,taurus-cal-blob property\n");
 
 	device_property_read_u8_array(&bcm4377->pdev->dev, "local-bd-address",
 				      (u8 *)&bcm4377->bdaddr, 6);
