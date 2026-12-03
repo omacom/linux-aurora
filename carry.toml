@@ -220,3 +220,11 @@ after = "b2c5b936f94fd48bead07c6641547e41367884f5"
 deps = ["omacom/linux-aurora#457"]
 why = "14-inch M3 Max: J514C/J514M display records match the 16-inch (J514 panel pinned, fixes #540 on aura b17); GPU firmware pinned per chip, so a J514C on the 14.8 stub keeps native graphics"
 upstream = "no aurora-silicon PR yet; omacom-side parity of the M3 Max board guards. Needs an upstream PR once qualified on a J514C and a J514M"
+
+[[carry]]
+ours = "m3-max-t6034-fw-optin"
+commit = "08ded234543a33b9d66b7bcf418560d1fd4f6b16"
+after = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+deps = ["m3-max-14-16-parity"]
+why = "J514M/J516M (T6034): an owner whose boot chain loads an unpinned GPU firmware build can admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), and the refusal prints the value to use, instead of only falling back to software rendering"
+upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision. Drops when an upstream equivalent lands or measured T6034 digests make it unnecessary"
