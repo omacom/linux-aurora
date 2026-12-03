@@ -158,6 +158,39 @@ pub(crate) struct Attest {
     pub(crate) reserved: [u8; 3],
 }
 
+/// Upper bound for a complete, transport-unwrapped system-key attestation DER.
+pub(crate) const EXPORT_ATTESTATION_MAX: usize = 4096;
+
+#[repr(C)]
+pub(crate) struct ExportAttestationHeader {
+    pub(crate) version: u32,
+    pub(crate) der_len: u32,
+    pub(crate) public_key: [u8; ATTEST_PUB_LEN],
+    pub(crate) reserved: [u8; 7],
+}
+
+// This type fixes the ioctl size; the handler writes its header and payload
+// separately to avoid placing the complete buffer on the kernel stack.
+#[repr(C)]
+pub(crate) struct ExportAttestation {
+    pub(crate) header: ExportAttestationHeader,
+    pub(crate) der: [u8; EXPORT_ATTESTATION_MAX],
+}
+
+#[repr(C)]
+pub(crate) struct SystemPublicKeyHeader {
+    pub(crate) version: u32,
+    pub(crate) system_key_type: u32,
+    pub(crate) generation: u32,
+    pub(crate) key_len: u32,
+}
+
+#[repr(C)]
+pub(crate) struct SystemPublicKey {
+    pub(crate) header: SystemPublicKeyHeader,
+    pub(crate) data: [u8; EXPORT_ATTESTATION_MAX],
+}
+
 // Sizes are baked into the ioctl numbers.
 static_assert!(core::mem::size_of::<Identity>() == 144);
 static_assert!(core::mem::size_of::<Info>() == 32);
@@ -168,6 +201,10 @@ static_assert!(core::mem::size_of::<VerifyStart>() == 40);
 static_assert!(core::mem::size_of::<VerifyPoll>() == 72);
 static_assert!(core::mem::size_of::<Delete>() == 16);
 static_assert!(core::mem::size_of::<Attest>() == 176);
+static_assert!(core::mem::size_of::<ExportAttestationHeader>() == 80);
+static_assert!(core::mem::size_of::<ExportAttestation>() == 4176);
+static_assert!(core::mem::size_of::<SystemPublicKeyHeader>() == 16);
+static_assert!(core::mem::size_of::<SystemPublicKey>() == 4112);
 
 macro_rules! ioctl_pod {
     (to_user: $($t:ty),*; from_user: $($u:ty),*) => {
@@ -182,8 +219,8 @@ macro_rules! ioctl_pod {
     };
 }
 ioctl_pod! {
-    to_user: Info, List, EnrolPoll, VerifyPoll, Attest;
-    from_user: EnrolStart, VerifyStart, Delete, Attest
+    to_user: Info, List, EnrolPoll, VerifyPoll, Attest, ExportAttestationHeader, SystemPublicKeyHeader;
+    from_user: EnrolStart, VerifyStart, Delete, Attest, SystemPublicKeyHeader
 }
 
 const MAGIC: u32 = 0xB1;
@@ -198,6 +235,8 @@ const IOC_CANCEL: u32 = _IO(MAGIC, 0x07);
 const IOC_DELETE: u32 = _IOW::<Delete>(MAGIC, 0x08);
 const IOC_DELETE_ALL: u32 = _IO(MAGIC, 0x09);
 pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x0a);
+pub(crate) const IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x0c);
+pub(crate) const IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x0d);
 
 pub(crate) struct MatchEvidence {
     identity: [u8; UUID_LEN],

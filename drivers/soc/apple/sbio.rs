@@ -3410,6 +3410,12 @@ impl SepData {
         if cmd == bio::IOC_ATTEST {
             return self.bio_attest(arg);
         }
+        if cmd == bio::IOC_EXPORT_ATTESTATION {
+            return self.bio_export_attestation(arg);
+        }
+        if cmd == bio::IOC_SYSTEM_PUBLIC_KEY {
+            return self.bio_system_public_key(arg);
+        }
         // With xART writes off the enclave cannot persist what an enrolment or
         // a match changes. It saves anti-replay state after every match, and a
         // refused save has left it unresponsive until reboot. Refuse the
@@ -3513,6 +3519,86 @@ impl SepData {
         kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())
             .writer()
             .write(&out)?;
+        Ok(bio::Handled {
+            ret: 0,
+            wake: false,
+            start_enrol: false,
+            start_verify: false,
+            delete_identity: None,
+            delete_identities: KVec::new(),
+        })
+    }
+
+    fn bio_export_attestation(&self, arg: usize) -> Result<bio::Handled> {
+        if !shim::capable_admin() {
+            return Err(EPERM);
+        }
+        let (der, public_key) = self.refkey_export_attestation()?;
+        if der.len() > bio::EXPORT_ATTESTATION_MAX || public_key.len() != bio::ATTEST_PUB_LEN {
+            return Err(EOVERFLOW);
+        }
+        let mut header = bio::ExportAttestationHeader {
+            version: 1,
+            der_len: der.len() as u32,
+            public_key: [0u8; bio::ATTEST_PUB_LEN],
+            reserved: [0u8; 7],
+        };
+        header.public_key.copy_from_slice(&public_key);
+        let user = kernel::uaccess::UserPtr::from_addr(arg);
+        let mut writer = kernel::uaccess::UserSlice::new(
+            user,
+            core::mem::size_of::<bio::ExportAttestation>(),
+        ).writer();
+        writer.write(&header)?;
+        writer.write_slice(&der)?;
+        // Always initialise the whole userspace struct, including unused tail.
+        let zeros = [0u8; 128];
+        let mut remaining = bio::EXPORT_ATTESTATION_MAX - der.len();
+        while remaining != 0 {
+            let n = remaining.min(zeros.len());
+            writer.write_slice(&zeros[..n])?;
+            remaining -= n;
+        }
+        Ok(bio::Handled {
+            ret: 0,
+            wake: false,
+            start_enrol: false,
+            start_verify: false,
+            delete_identity: None,
+            delete_identities: KVec::new(),
+        })
+    }
+
+    fn bio_system_public_key(&self, arg: usize) -> Result<bio::Handled> {
+        if !shim::capable_admin() {
+            return Err(EPERM);
+        }
+        let user = kernel::uaccess::UserPtr::from_addr(arg);
+        let mut header: bio::SystemPublicKeyHeader = kernel::uaccess::UserSlice::new(
+            user,
+            core::mem::size_of::<bio::SystemPublicKeyHeader>(),
+        ).reader().read()?;
+        if header.version != 1 || header.key_len != 0 {
+            return Err(EINVAL);
+        }
+        let data = self.refkey_system_public_key(header.system_key_type, header.generation)?;
+        if data.is_empty() || data.len() > bio::EXPORT_ATTESTATION_MAX {
+            return Err(EOVERFLOW);
+        }
+        header.key_len = data.len() as u32;
+        let mut writer = kernel::uaccess::UserSlice::new(
+            user,
+            core::mem::size_of::<bio::SystemPublicKey>(),
+        ).writer();
+        writer.write(&header)?;
+        writer.write_slice(&data)?;
+        let zeros = [0u8; 128];
+        let mut remaining = bio::EXPORT_ATTESTATION_MAX - data.len();
+        while remaining != 0 {
+            let n = remaining.min(zeros.len());
+            writer.write_slice(&zeros[..n])?;
+            remaining -= n;
+        }
         Ok(bio::Handled {
             ret: 0,
             wake: false,

@@ -2776,6 +2776,10 @@ module! {
             default: 0,
             description: "Opt-in J414s diagnostic: with zero live identities, select the system context and try saving the missing owner Catacomb",
         },
+        refkey_attest_acl: u8 {
+            default: 0,
+            description: "Create the machine ref-key with an ACL that permits attestation (oa); only applied when the key is created",
+        },
         refkey_v2: u8 {
             default: 0,
             description: "Explicit recovery slot for a new identity-bag context; preserves the original machine ref-key",

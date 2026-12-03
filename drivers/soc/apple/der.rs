@@ -10,6 +10,7 @@ const TAG_SEQUENCE: u8 = 0x30;
 const TAG_UTF8: u8 = 0x0c;
 pub(crate) const TAG_INTEGER: u8 = 0x02;
 pub(crate) const TAG_OCTET_STRING: u8 = 0x04;
+const TAG_BOOLEAN: u8 = 0x01;
 
 const MAX_ITEM: usize = 4096;
 
@@ -51,6 +52,8 @@ pub(crate) enum RefKeyValue<'a> {
     Integer(u32),
     Octets(&'a [u8]),
     Der(&'a [u8]),
+    /// DER BOOLEAN. Canonical form is 0xff for true, 0x00 for false.
+    Bool(bool),
 }
 
 /// Canonical DER `SET OF SEQUENCE`, members sorted by key — the shape the
@@ -83,6 +86,10 @@ pub(crate) fn encode_refkey_set(items: &[(&[u8], RefKeyValue<'_>)]) -> Result<KV
                 }
                 put_header(&mut inner, TAG_OCTET_STRING, b.len())?;
                 inner.extend_from_slice(b, GFP_KERNEL)?;
+            }
+            RefKeyValue::Bool(v) => {
+                put_header(&mut inner, TAG_BOOLEAN, 1)?;
+                inner.push(if *v { 0xff } else { 0x00 }, GFP_KERNEL)?;
             }
             RefKeyValue::Der(d) => inner.extend_from_slice(d, GFP_KERNEL)?,
         }
