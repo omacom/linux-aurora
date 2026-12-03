@@ -205,3 +205,26 @@ commit = "92ad1cef3e33a30b81a8d7d223278b896349894f"
 commits = ["2f5b66e68400cf5a0a8a299fbeeb61f2d2ad6d76", "92ad1cef3e33a30b81a8d7d223278b896349894f"]
 why = "M3 Max (T6031/T6034: J514C/J516C/J514M/J516M): enable USB4 PCIe tunnels on ATC0, ATC1, and ATC2 (accept 4-cell die-0 AIC MSI specifiers in pcie-apple and add t6031-usb4.dtsi)"
 note = "4a42f3105002 port of upstream PR aurora-silicon/linux#4014 (51e6f907133a + 33a87e888ec3, preserving Will Bunting authorship from omacom/linux-aurora#498); Codex Round 2 VERIFIED (01a23922-8c08-7ea3-998d-e53b3c7efbc1, native arm64 Kbuild W=1 0 warnings)"
+
+[[carry]]
+ours = "omacom/linux-aurora#457"
+commit = "b2c5b936f94fd48bead07c6641547e41367884f5"
+after = "0c1f88f8861395fad066099b65c16900e59d7755"
+why = "J514M (14-inch M3 Max): 120 Hz presents at 120 fps and the backlight registers (swap timestamps, panel nits)"
+upstream = "7.3 port of omacom/linux-aurora#457 (Scott Jones, 7.2 line, open); no aurora-silicon PR yet. Drops when it lands upstream"
+
+[[carry]]
+ours = "m3-max-14-16-parity"
+commit = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+after = "b2c5b936f94fd48bead07c6641547e41367884f5"
+deps = ["omacom/linux-aurora#457"]
+why = "14-inch M3 Max: J514C/J514M display records match the 16-inch (J514 panel pinned, fixes #540 on aura b17); GPU firmware pinned per chip, so a J514C on the 14.8 stub keeps native graphics"
+upstream = "no aurora-silicon PR yet; omacom-side parity of the M3 Max board guards. Needs an upstream PR once qualified on a J514C and a J514M"
+
+[[carry]]
+ours = "m3-max-t6034-fw-optin"
+commit = "08ded234543a33b9d66b7bcf418560d1fd4f6b16"
+after = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+deps = ["m3-max-14-16-parity"]
+why = "J514M/J516M (T6034): an owner whose boot chain loads an unpinned GPU firmware build can admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), and the refusal prints the value to use, instead of only falling back to software rendering"
+upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision. Drops when an upstream equivalent lands or measured T6034 digests make it unnecessary"
