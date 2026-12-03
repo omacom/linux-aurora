@@ -11,8 +11,8 @@
 //!
 //! The loaded firmware identity below was measured after native display
 //! publication on J514M, and the J516M loads the same TEXT. Runtime and
-//! power/thermal qualification remain pending; this profile never permits the
-//! generic digest-prefix override.
+//! power/thermal qualification remain pending. Another build is refused unless
+//! the owner admits it for a boot with `g15_accept_text_prefix`, as on T6031.
 
 use super::super::Config;
 use super::{FirmwareBuild, HwId, IoMap, Layout};

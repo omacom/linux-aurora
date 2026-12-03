@@ -6,6 +6,7 @@ The diagnostic profile has no firmware row. Once a measured row is present,
 exercise the complete public identities and J514M/J516M bindings without reading an image.
 """
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,7 +116,7 @@ firmware=item(identity,'pub(crate) fn firmware(')
 identity_source=r'''
 #![allow(dead_code,unused_variables)]
 use std::fmt;
-use std::sync::atomic::{AtomicU32,Ordering};
+use std::sync::atomic::{AtomicU32,AtomicU64,Ordering};
 #[derive(Debug)] struct Error;
 impl From<std::num::TryFromIntError> for Error { fn from(_:std::num::TryFromIntError)->Self { Self } }
 type Result<T=()> = std::result::Result<T,Error>;
@@ -124,16 +125,18 @@ const EINVAL:Error=Error;
 mod device { pub struct Device; }
 struct FirmwareBuild { text_size:u64,data_size:u64,marker:u32,text_sha256:[u8;32],machine:Option<&'static str>,name:&'static str }
 mod adt { pub struct GpuAdt { pub text:std::ops::Range<u64>,pub data:std::ops::Range<u64> } }
-mod params { pub fn accept_text_prefix()->u64 { super::PREFIX_READS.fetch_add(1,super::Ordering::Relaxed); 0x1111111111111111 } }
+mod params { pub fn accept_text_prefix()->u64 { super::PREFIX_READS.fetch_add(1,super::Ordering::Relaxed); super::PREFIX.load(super::Ordering::Relaxed) } }
 static PREFIX_READS:AtomicU32=AtomicU32::new(0);
-mod glue { pub fn sha256(_: &[u8])->[u8;32] {[0x11;32]} pub fn machine(_: &str)->bool {true} }
+static PREFIX:AtomicU64=AtomicU64::new(0);
+thread_local! { static ERRORS:std::cell::RefCell<Vec<String>>=const { std::cell::RefCell::new(Vec::new()) }; }
+mod glue { pub fn sha256(_: &[u8])->[u8;32] {super::MEASURED} pub fn machine(_: &str)->bool {true} }
 #[path="MATCHING"] mod matching;
 #[path="LOOKUP"] mod lookup;
 use lookup::{Measured,Verdict};
 struct Hex<'a>(&'a [u8]);
 impl fmt::Display for Hex<'_> {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {for b in self.0 {write!(f,"{:02x}",b)?;}Ok(())}}
 impl From<&FirmwareBuild> for Measured { fn from(b:&FirmwareBuild)->Self {Self {text_size:b.text_size,data_size:b.data_size,marker:b.marker,sha256:b.text_sha256}} }
-macro_rules! dev_err { ($d:expr,$($x:tt)*) => {{ eprintln!($($x)*); }} }
+macro_rules! dev_err { ($d:expr,$($x:tt)*) => {{ ERRORS.with(|e| e.borrow_mut().push(format!($($x)*))); }} }
 macro_rules! dev_info { ($d:expr,$($x:tt)*) => {{}} }
 macro_rules! dev_warn { ($d:expr,$($x:tt)*) => {{}} }
 fn copy_physical(_:u64,size:usize)->Result<KVVec<u8>> {
@@ -143,19 +146,47 @@ mod identity {
  use super::*;
  FIRMWARE
 }
-static PINNED:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:[0x11;32],machine:Some("apple,j514m"),name:"synthetic pinned identity"}];
+// Asymmetric, so that a byte-order slip in the printed opt-in cannot pass.
+const MEASURED:[u8;32]=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
+static PINNED:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:MEASURED,machine:Some("apple,j514m"),name:"synthetic pinned identity"}];
+T6034_ROWS_DECL
 static OTHER:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:[0x22;32],machine:None,name:"other"}];
 fn main() {
  let a=adt::GpuAdt{text:0x1000..0x1040,data:0x2000..0x2040};
- assert!(identity::firmware(&device::Device,&a,&[],true).is_err());
+ let errors=|| ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+ PREFIX.store(0x0102030405060708,Ordering::Relaxed);
+ assert!(identity::firmware(&device::Device,&a,&[]).is_err());
  assert_eq!(PREFIX_READS.load(Ordering::Relaxed),0,"empty profile must not consult prefix escape hatch");
- assert!(identity::firmware(&device::Device,&a,&PINNED,false).unwrap().is_some(),"pinned exact identity remains admitted with prefix disabled");
- assert!(identity::firmware(&device::Device,&a,&OTHER,false).is_err(),"nonempty strict profile must reject a matching override prefix");
- assert_eq!(PREFIX_READS.load(Ordering::Relaxed),0,"strict profiles never consult the prefix escape hatch");
- assert!(identity::firmware(&device::Device,&a,&OTHER,true).unwrap().is_none(),"existing explicitly requested prefix behavior remains");
- assert_eq!(PREFIX_READS.load(Ordering::Relaxed),1);
+ assert!(!errors().iter().any(|l| l.contains("g15_accept_text_prefix")),"an empty profile offers no opt-in");
+ assert!(identity::firmware(&device::Device,&a,&PINNED).unwrap().is_some(),"pinned exact identity is admitted");
+ // T6034 (J514M/J516M) takes the owner's opt-in like the other G15 profiles: nothing by default,
+ // the named prefix for one boot.
+ for (cfg,name) in [(&T6034_ROWS[..],"t6034")] {
+  PREFIX.store(0,Ordering::Relaxed);
+  assert!(identity::firmware(&device::Device,&a,cfg).is_err(),"{name}: an unpinned build stays refused by default");
+  let log=errors();
+  assert!(log.iter().any(|l| l.starts_with("unsupported GPU firmware build") && l.contains("report this line")),"{name}: refusal names what to report: {log:?}");
+  // The printed value, parsed back, is what admits the build.
+  let hint=log.iter().find_map(|l| l.split("aurora.g15_accept_text_prefix=0x").nth(1)).unwrap_or_else(|| panic!("{name}: refusal says how to opt in: {log:?}"));
+  let printed=u64::from_str_radix(hint.trim(),16).expect("hint value is hex");
+  assert_eq!(printed,0x0102030405060708,"{name}: the hint names the digest's first 8 bytes, big-endian");
+  PREFIX.store(printed,Ordering::Relaxed);
+  assert!(identity::firmware(&device::Device,&a,cfg).unwrap().is_none(),"{name}: the printed prefix admits the build for one boot");
+  PREFIX.store(printed^1,Ordering::Relaxed);
+  assert!(identity::firmware(&device::Device,&a,cfg).is_err(),"{name}: only the named prefix is admitted");
+  errors();
+ }
 }
 '''
+# The T6034 profile's own firmware rows (J514M and J516M share them), as the identity harness types them.
+t6034=(G15/'hw/t6034.rs').read_text();a=t6034.index('firmware: &[')+len('firmware: &[');at=a;depth=1
+while depth:
+    depth+=(t6034[at]=='[')-(t6034[at]==']');at+=1
+rows=t6034[a:at-1]
+digests=[[int(b,16) for b in re.findall(r'0x([0-9a-f]{2})\b',d)] for d in re.findall(r'text_sha256:\s*\[(.*?)\]',rows,re.S)]
+assert digests and all(len(d)==32 for d in digests),digests
+identity_source=identity_source.replace('T6034_ROWS_DECL','static T6034_ROWS:[FirmwareBuild;%d]=[%s];'%(len(digests),','.join(
+ 'FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:[%s],machine:None,name:"t6034 row"}'%','.join(map(str,d)) for d in digests)))
 for token,replacement in {'FIRMWARE':firmware,'MATCHING':str(G15/'identity/matching.rs'),'LOOKUP':str(G15/'identity/lookup.rs')}.items():identity_source=identity_source.replace(token,replacement)
 # Both T6034 boards must power up as the 30-core G15C.
 source = source.replace(' assert_eq!((c.hw_ids', ' assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041200,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0001040a,0x7b5ed7f5fd));\n assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5fc7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fc));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5ff));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0));\n' + ' assert_eq!((c.hw_ids', 1)
