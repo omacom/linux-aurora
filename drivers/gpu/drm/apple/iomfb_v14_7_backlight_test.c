@@ -387,16 +387,22 @@ static bool v14_bl_queued(struct apple_dcp_v14 *v14)
 }
 
 /*
- * The production paths on J514C: no policy is consulted, no
- * level is encoded, the work does nothing, sleep leaves the gate alone.
+ * The production paths on a record without the nits block: no policy is
+ * consulted, no level is encoded, the work does nothing, sleep leaves the
+ * gate alone. Every internal-panel record now has the block, so take the
+ * J514C record (machine and DCP still admitted) with it turned off.
  */
 static void v14_bl_other_boards_untouched(struct kunit *test)
 {
-	const struct dcp_v14_board *boards[] = {
-		&dcp_v14_board_j514c,
-	};
+	struct dcp_v14_board *no_nits = kunit_kzalloc(test, sizeof(*no_nits), GFP_KERNEL);
+	const struct dcp_v14_board *boards[1];
 	struct dcp_backlight_present present;
 	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, no_nits);
+	*no_nits = dcp_v14_board_j514c;
+	no_nits->panel_nits = false;
+	boards[0] = no_nits;
 
 	for (i = 0; i < ARRAY_SIZE(boards); i++) {
 		struct v14_bl_fixture f = v14_bl_fixture(test, boards[i], false);
