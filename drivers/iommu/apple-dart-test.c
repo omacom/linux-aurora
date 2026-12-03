@@ -114,9 +114,10 @@ static void apple_dart_test_consumer_window(struct kunit *test)
 	dev->of_node = &node;
 
 	/*
-	 * J613's common scanout alias survives both DART defaults, but only
-	 * inside each stream's own window: the external DART excludes its top
-	 * 64 KiB, so the shared aperture must too.
+	 * On a 36-bit DART the 1 TiB scanout alias lies above the translated
+	 * bits. It survives both DART defaults, but only inside each stream's
+	 * own window: the second DART excludes its top 64 KiB, so the shared
+	 * aperture must too.
 	 */
 	for (i = 0; i < 2; i++) {
 		dart->dma_min = i ? 0 : 0x10000000000;
@@ -152,6 +153,64 @@ static void apple_dart_test_consumer_window(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, dma_min, (dma_addr_t)0);
 	KUNIT_EXPECT_EQ(test, dma_max, (dma_addr_t)0xffffeffff);
+}
+
+/*
+ * The T8122 display DARTs translate 42 bits, so the 1 TiB scanout window is no
+ * alias there: it is disjoint from a low window on the DART, and a DART that
+ * serves both must have none, with each consumer naming its own.
+ */
+static void apple_dart_test_t8122_consumer_window(struct kunit *test)
+{
+	static const struct {
+		u64 dart_min, dart_max, base, size;
+		int ret;
+		u64 min, max;
+	} windows[] = {
+		/* Scanout: the panel's DART, the external one with a low window. */
+		{ 0x10000000000, 0x10fffffffff, 0x10000000000, 0x1000000000,
+		  0, 0x10000000000, 0x10fffffffff },
+		{ 0, 0xffffeffff, 0x10000000000, 0x1000000000, -EINVAL },
+		/* The external DART without one: scanout, then PIODMA. */
+		{ 0, DMA_BIT_MASK(42), 0x10000000000, 0x1000000000,
+		  0, 0x10000000000, 0x10fffffffff },
+		{ 0, DMA_BIT_MASK(42), 0, 0xfffff0000, 0, 0, 0xffffeffff },
+	};
+	__be64 value[2];
+	struct property property = {
+		.name = "apple,dma-range",
+		.length = sizeof(value),
+		.value = value,
+	};
+	struct device_node node = { .properties = &property };
+	struct of_phandle_args args = { .args_count = 1 };
+	struct apple_dart *dart;
+	struct device *dev;
+	dma_addr_t dma_min, dma_max;
+	int i;
+
+	dev = kunit_device_register(test, "apple-dart-t8122-window-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->ias = 42;
+	dart->pgsize = SZ_16K;
+	dev->of_node = &node;
+
+	for (i = 0; i < ARRAY_SIZE(windows); i++) {
+		value[0] = cpu_to_be64(windows[i].base);
+		value[1] = cpu_to_be64(windows[i].size);
+		dart->dma_min = windows[i].dart_min;
+		dart->dma_max = windows[i].dart_max;
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_parse_dma_window(dev, dart, &args, &dma_min,
+								      &dma_max),
+				    windows[i].ret, "window %d", i);
+		if (windows[i].ret)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, dma_min, (dma_addr_t)windows[i].min, "window %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, dma_max, (dma_addr_t)windows[i].max, "window %d", i);
+	}
+	dev->of_node = NULL;
 }
 
 static void apple_dart_test_disjoint_consumer_window(struct kunit *test)
@@ -1704,6 +1763,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
 	KUNIT_CASE(apple_dart_test_consumer_window),
+	KUNIT_CASE(apple_dart_test_t8122_consumer_window),
 	KUNIT_CASE(apple_dart_test_disjoint_consumer_window),
 	KUNIT_CASE(apple_dart_test_invalid_consumer_window),
 	KUNIT_CASE(apple_dart_test_independent_remap_roots),
