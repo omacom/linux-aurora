@@ -217,6 +217,14 @@ int main(void) {
     assert(queries == 0 && v27 == 1 && links == 0);
     route.tunnel = false; xbar_clocks_on_link = false;
 
+    node.compatible = "apple,t6034-dcpext";
+    struct apple_dcp max = { .dev = &dev, .active_typec_route = &route };
+    reset(); assert(dcp_direct_crossbar_link(&max, true) == 0 && links == 0);
+    xbar_clocks_on_link = true;
+    reset(); assert(dcp_direct_crossbar_link(&max, true) == 0 && links == 1 && last == &a);
+    reset(); assert(dcp_direct_crossbar_link(&max, false) == 0 && links == 1 && !last_up);
+    xbar_clocks_on_link = false;
+
     machine = "apple,other"; node.compatible = "apple,other-dcp";
     struct apple_dcp unrelated = { .dev = &dev, .active_typec_route = &route };
     reset(); assert(dcp_direct_crossbar_link(&unrelated, true) == 0);

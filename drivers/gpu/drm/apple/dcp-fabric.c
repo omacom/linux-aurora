@@ -3644,11 +3644,12 @@ int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 		on_link = dcp_typec_xbar_clocks_on_link(dcp);
 		if (!on_link)
 			return dcp_direct_crossbar_link_t6050(dcp, up);
+	} else if (of_device_is_compatible(dcp->dev->of_node, "apple,t6034-dcpext")) {
+		on_link = dcp_typec_xbar_clocks_on_link(dcp);
 	}
 	/*
-	 * On T6030, a T6041 firmware-27 dcpext, a T8132 dcpext and the selected
-	 * native26 pipeline, selecting a crossbar output only routes it;
-	 * link-up enables clocks.
+	 * On T6030, T6034, a T6041 firmware-27 dcpext, a T8132 dcpext and the
+	 * selected native26 pipeline, link-up enables the crossbar clocks.
 	 */
 	if (!on_link && !dcp_fabric_t6030_xbar() &&
 	    !dcp_t6041_ext_v27(dcp) &&
