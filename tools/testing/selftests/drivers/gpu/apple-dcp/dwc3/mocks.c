@@ -243,6 +243,12 @@ static inline bool apple_t8132_usb_host_first(void)
 {
 	return apple_t8132_air() || apple_t8132_pro_mini_imac();
 }
+/* As in <linux/soc/apple/dp-tunnel.h>. */
+static inline bool apple_dp_tunnel_m3_soc(void)
+{
+	return of_machine_is_compatible("apple,t6030") ||
+	       of_machine_is_compatible("apple,t6034");
+}
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(p, v) ((p) = (v))

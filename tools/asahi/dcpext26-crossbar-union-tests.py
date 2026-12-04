@@ -11,6 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric.c').read_text()
 header = (ROOT / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+dp_tunnel = (ROOT / 'include/linux/soc/apple/dp-tunnel.h').read_text()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--drop-native26', action='store_true')
 parser.add_argument('--drop-t8132', action='store_true')
@@ -89,8 +90,8 @@ int main(void) {
     struct device dev = { &node };
     struct mux_control a = {1}, b = {2};
     struct apple_dcp_typec_route route = { .xbar = &a, .selected = true };
-    for (int profile = 0; profile < 3; profile++) {
-        machine = profile == 0 ? "apple,t6030" : "apple,other";
+    for (int profile = 0; profile < 4; profile++) {
+        machine = profile == 0 ? "apple,t6030" : profile == 3 ? "apple,t6034" : "apple,other";
         node.compatible = profile == 1 ? "apple,t8132-dcpext" : "apple,other-dcp";
         struct apple_dcp d = { .dev = &dev, .active_typec_route = &route };
         d.hw.iomfb_method_profile = profile == 2 ? DCP_IOMFB_METHODS_J613_EXT26 : 0;
@@ -148,7 +149,8 @@ int main(void) {
     return 0;
 }
 '''
-unit = pre + function(header, 'dcp_is_ext26') + '\n'
+unit = pre + function(dp_tunnel, 'apple_dp_tunnel_m3_soc') + '\n'
+unit += function(header, 'dcp_is_ext26') + '\n'
 unit += function(source, 'dcp_t6041_ext_v27') + '\n'
 unit += function(source, 'dcp_t8132_ext_m4_node') + '\n'
 unit += function(source, 'dcp_is_t8132_ext') + '\n' + link + '\n' + cases

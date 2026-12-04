@@ -3892,7 +3892,7 @@ static int atc_tunnel_set_t602x(struct apple_atcphy *atcphy, unsigned int dpin,
  */
 static bool apple_atc_tunnel_t8122_clock(struct apple_atcphy *atcphy)
 {
-	return (of_machine_is_compatible("apple,t6030") &&
+	return (apple_dp_tunnel_m3_soc() &&
 		atcphy->hw->gen == ATCPHY_GENERATION_T8122) ||
 	       atcphy->hw->gen == ATCPHY_GENERATION_T8132;
 }
@@ -4531,7 +4531,7 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	/* Keep failed transitions retryable even when the requested mode is unchanged. */
 	atcphy->mode_dirty = true;
 	/* the mode change below may power the PHY down: stop the tunnel clock first */
-	if (of_machine_is_compatible("apple,t6030") &&
+	if (apple_dp_tunnel_m3_soc() &&
 	    atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
 		ret = atc_t8122_tunnel_stop(atcphy);
 		if (ret)

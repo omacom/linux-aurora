@@ -12,7 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 FUNCTIONS = {
     'include/linux/soc/apple/dp-tunnel.h': ['apple_dp_tunnel_t6030_pclk',
-                                            'apple_dp_tunnel_t8132_pclk'],
+                                            'apple_dp_tunnel_t8132_pclk',
+                                            'apple_dp_tunnel_m3_soc'],
     'drivers/gpu/drm/apple/dcp-fabric-core.c': ['dcp_fabric_tunnel_clock_blocked'],
     'drivers/gpu/drm/apple/dcp-fabric.c': [
         'dcp_route_tunnel_clock_blocked', 'dcp_fabric_snapshot_port',
@@ -28,7 +29,7 @@ MUTATIONS = {
 
 
 def function(source, name):
-    match = re.search(r'^(?:static\s+)?(?:inline\s+)?(?:int|void|u8|struct mux_control \*)\s*' +
+    match = re.search(r'^(?:static\s+)?(?:inline\s+)?(?:bool|int|void|u8|struct mux_control \*)\s*' +
                       name + r'\([^;]*?\)\n\{', source, re.M | re.S)
     if not match:
         raise ValueError(name)

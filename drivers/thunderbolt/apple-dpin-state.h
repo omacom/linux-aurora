@@ -32,6 +32,7 @@ extern const struct apple_dpin_policy apple_dpin_disabled;
 extern const struct apple_dpin_policy apple_dpin_m1;
 extern const struct apple_dpin_policy apple_dpin_m2;
 extern const struct apple_dpin_policy apple_dpin_m3;
+extern const struct apple_dpin_policy apple_dpin_m3_max;
 extern const struct apple_dpin_policy apple_dpin_m4;
 extern const struct apple_dpin_policy apple_dpin_m5;
 
