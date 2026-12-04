@@ -9954,6 +9954,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
  * not hold up its wakee for longer than that; and only a waker alone on its
  * CPU, so at most one wakee is stacked on it. Tasks that wake many others are
  * spread by wake_wide() before this is considered.
+ *
+ * A workqueue worker never qualifies. A worker pool wakes an idle worker
+ * because it has work that no running worker has taken yet, and an unbound
+ * pool wakes the next one as each worker starts an item, so that items queued
+ * together run side by side. Stacked on the waking CPU, the woken workers take
+ * the items one after another instead.
  */
 static bool wake_short_local(struct task_struct *p, int cpu)
 {
@@ -9964,6 +9970,8 @@ static bool wake_short_local(struct task_struct *p, int cpu)
 	bool brief = false;
 
 	if (!in_task() || waker->sched_class != &fair_sched_class)
+		return false;
+	if (p->flags & PF_WQ_WORKER)
 		return false;
 	if (p->se.burst_avg > limit || waker->se.burst_avg > limit)
 		return false;
