@@ -72,6 +72,7 @@ def controls(ROOT):
     struct apple_dcp;
     static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
     static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp) { (void)dcp; return false; }
+    static bool __attribute__((unused)) dcp_is_v14_7_external(const struct apple_dcp *dcp) { (void)dcp; return false; }
     #define dcp_queue_typec_reconnect(dcp,delay) ((void)(dcp),(void)(delay))
     #define dev_info_once(...) ((void)0)
     #define USB_TYPEC_DP_SID 0xff01
