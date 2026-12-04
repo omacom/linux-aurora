@@ -784,8 +784,10 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 
 	np = of_find_compatible_node(NULL, NULL, "apple,agx-t8103");
 	if (np) {
+		if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
+			return -ENOMEM;
+		s->gpu_np = np;
 		t->gpu = of_find_device_by_node(np);
-		of_node_put(np);
 	}
 	if (t->gpu &&
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->gpu->dev))
@@ -1745,6 +1747,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.cluster_cpu = { T8103_CLUSTER_E, T8103_CLUSTER_P },
 	.ncluster_cpu = 2,
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
 	.pmu_usid = T8103_PMU_USID,
 	.wake_mask = T8103_WAKE_MASK,
 	.wake_status = T8103_WAKE_STATUS,

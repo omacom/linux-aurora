@@ -455,6 +455,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-management', 'any-system', 'any-version',
                                    'ignore-ops-version', 'any-buffer-endpoint'), out()),
     'rtkit-retained-tests.py': [(out(), PASS)],
+    'sleep-legacy-fw-tests.py': [([], PASS)],
     't6030-clock-tests.py': [(out(), PASS)],
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],

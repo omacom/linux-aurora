@@ -285,7 +285,14 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
     }
     match data.g17.as_ref() {
         Some(gpu) => kernel::error::from_result(|| gpu.sleep_prepare().map(|_| 0)),
-        None => EBUSY.to_errno(),
+        None => {
+            // SAFETY: `dev` is a valid bound device for the duration of `prepare`.
+            dev_warn!(
+                unsafe { kernel::device::Device::<kernel::device::Normal>::from_raw(dev) },
+                "GPU: deep sleep refused, legacy firmware backend has no deep-sleep support\n"
+            );
+            EBUSY.to_errno()
+        }
     }
 }
 
