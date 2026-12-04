@@ -272,3 +272,10 @@ commits = ["2e5ac0783bf79cda4c70e25b71316bdfffd1402e", "fc011012b3fdb34f04f17a64
 deps = ["aurora-silicon/linux#4381"]
 why = "M3 Pro / M3 Max (aurora-g15): harden GPU hang recovery (owner PID/comm + failstop stats, alternating uncached render allocator sets while preserving first spare swap on idle reclaim, guilty-VM isolation + fault-safe collateral protection under probation, and bounded post-resume PB growth during recovery drain); fixes omacom/linux-aurora#520"
 note = "aurora-7.3.0-7 + #4381 (11a0d061d295) cherry-picks of upstream PR aurora-silicon/linux#4424 (0f41f86a64d5 + a54fec5319c8); 8/8 G15 host & mutation suites pass on main and 7.3.0-7 and combined #4381+#4424 stack applies with zero conflicts (boot-filled + input-error + handoff + queue-credit tests PASS); upstream head a54fec5319c8 hardware-verified 27/27 live GPU hangs PASS with 0 fail-stops on J516C (maclab j1205-154709-ec52); retires automatically when #4424 merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4030"
+commit = "8c2e9e5dbd9014048029e23240633d016500d8c5"
+commits = ["0dc7bdbb18670c42f3f03d59d09e1e9739745621", "8c2e9e5dbd9014048029e23240633d016500d8c5"]
+why = "M3 Air (T8122) on the 14.7 OS firmware stub: since the DART aperture change (7e604265b39b, in the intake from aurora4 on) the display subsystem runs without an IOMMU, the internal DCP faults about 2.7 s into boot and the J613 panel stays black before the LUKS prompt; J615 loses its external displays (fixes aurora-silicon/linux#4023, #4003, omacom/linux-aurora#573)"
+note = "merged upstream on 2026-12-03 (merge 83053b4efa7a); both commits (display gate fix + DART KUnit cases) pick cleanly onto carry/aurora-7.3.0-8 (e2d5a9770866); retires on the intake sync that includes its merge"
