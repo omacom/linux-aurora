@@ -2085,6 +2085,16 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip: on
+	 * BCM4388, triggering the ChipCommon watchdog reset while MSI is
+	 * enabled after suspend/resume has cycled PCI_MSI_FLAGS_ENABLE
+	 * hard-resets the host. Disabling MSI first also keeps
+	 * brcmf_pcie_reset_device()'s pci_restore_state() from re-enabling
+	 * MSI while the function is being torn down.
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away, as remove does:
 	 * firmware that is still running DMAs into the RX buffers that
 	 * brcmf_detach() unmaps.
@@ -2092,8 +2102,6 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_reset_device(devinfo);
 
 	brcmf_detach(dev);
-
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	kfree(bus_if->msgbuf->flowrings);
@@ -3422,6 +3430,12 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_bus_cancel_reset_work(bus);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip; see the
+	 * comment in brcmf_pcie_reset().
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away. Until the chip is
 	 * reset its firmware keeps running and DMAs received frames into the
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
@@ -3437,7 +3451,6 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	kfree(bus->msgbuf);
 	kfree(bus);
 
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	brcmf_pcie_release_resource(devinfo);
