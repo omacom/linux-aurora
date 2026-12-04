@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6034 external display processors dcpext0 and dcpext1.
+ *
+ * The J516M ADT places dcpext0 0x8000_0000 below the panel's DCP block
+ * (coprocessor 0x3_06c0_0000, mailbox 0x3_06c0_8000, firmware DART
+ * 0x3_0530_c000, display DART 0x3_0530_4000, IRQ 1047) and dcpext1 at
+ * 0x4_4ac0_0000 (mailbox 0x4_4ac0_8000, firmware DART 0x4_4930_c000,
+ * display DART 0x4_4930_4000, IRQ 1083). Their preloaded 14.7 firmware is
+ * the panel's image (F493F03E-...), and their nubs share the T6030 dcpext
+ * four-segment layout, so they run on the T6030 dcpext handoff protocol:
+ * compatible falls back to apple,t6030-dcpext.
+ *
+ * Power: as for the panel, dispextN_fe is the child of dispextN_cpu on
+ * T6031/T6034, so each processor holds the front end (and with it all three
+ * states); its DART and mailbox hold dispextN_cpu, which is what Aura's
+ * display DART handoff and the display gate check.
+ *
+ * The stub display DARTs (iommu@305304000, iommu@449304000) and stub piodma
+ * subnodes from t6031-dieX.dtsi are removed so Aura can publish the live
+ * inherited display DARTs cleanly when armed.
+ *
+ * Every external display node stays disabled. Aura describes the firmware
+ * memory and display DARTs only with chosen.aurora,t6034-dcpext=1 /
+ * aurora,t6034-dispext=1 (or legacy asahi,t6034-*), and the display gate
+ * enables the nodes only when those markers are present.
+ */
+
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+		dcpext1 = &dcpext1;
+	};
+};
+
+&soc {
+	/* Aura creates these with the inherited page tables on dispext handoff. */
+	/delete-node/ iommu@305304000;
+	/delete-node/ iommu@449304000;
+};
+
+&dcpext0_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&dcpext1_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&atcphy0_xbar {
+	status = "okay";
+};
+
+&atcphy1_xbar {
+	status = "okay";
+};
+
+&atcphy2_xbar {
+	status = "okay";
+};
+
+&dcpext0 {
+	compatible = "apple,t6034-dcpext", "apple,t6030-dcpext", "apple,dcpext";
+	reg = <0x3 0x06c00000 0x0 0x4000>;
+	reg-names = "coproc";
+	iommus = <&dcpext0_dart 5>;
+	power-domains = <&ps_dispext0_fe>;
+	resets = <&ps_dispext0_cpu>;
+	/delete-property/ clocks;
+	/delete-property/ apple,bw-scratch;
+	/delete-property/ apple,iomfb-surfaces;
+	/*
+	 * The gate sets this too; naming it here gives the entry the phandle
+	 * the gate requires (dtc emits one only if referenced).
+	 */
+	apple,pmp-report = <&pmp_report_dispext0>;
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	apple,connector-type = "USB-C";
+	apple,dcp-index = <1>;
+	apple,typec-dptx-phys = <0 1 2>;
+	apple,typec-mux-indices = <0 0 0>;
+	status = "disabled";
+
+	/delete-node/ piodma;
+
+	/* Enabled together with the processor by the display gate. */
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	compatible = "apple,t6034-dcpext", "apple,t6030-dcpext", "apple,dcpext";
+	reg = <0x4 0x4ac00000 0x0 0x4000>;
+	reg-names = "coproc";
+	iommus = <&dcpext1_dart 5>;
+	power-domains = <&ps_dispext1_fe>;
+	resets = <&ps_dispext1_cpu>;
+	/delete-property/ clocks;
+	/delete-property/ apple,bw-scratch;
+	/delete-property/ apple,iomfb-surfaces;
+	apple,pmp-report = <&pmp_report_dispext1>;
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	apple,connector-type = "USB-C";
+	apple,dcp-index = <2>;
+	apple,typec-dptx-phys = <0 1 2>;
+	apple,typec-mux-indices = <2 2 2>;
+	status = "disabled";
+
+	/delete-node/ piodma;
+
+	/* Enabled together with the processor by the display gate. */
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext1>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext1>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
+/* The driver waits for the PMP to acknowledge these requests before RUN. */
+&pmp_report_dispext0 {
+	apple,always-on;
+};
+
+&pmp_report_dispext1 {
+	apple,always-on;
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec0_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec1_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+
+			typec1_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec2_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+
+			typec2_dcpext1: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext1_typec2>;
+			};
+		};
+	};
+};

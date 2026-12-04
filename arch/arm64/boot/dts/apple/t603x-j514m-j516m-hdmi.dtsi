@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * HDMI port of the 14-core M3 Max MacBook Pros (T6034: J514M and J516M),
+ * matching the J514C/J516C/J514S/J516S layout.
+ *
+ * ATC3 is a DisplayPort-only PHY behind display-crossbar0's atc3 endpoint,
+ * feeding the on-board DP-to-HDMI converter (dp2hdmi-gpio0). Its power enables
+ * are SMC gP0f (15, hdmi_pwr_en) and gP1a (26, dp2hdmi_pwr_en); the hotplug
+ * signal is AOP GPIO 42 (atc3-hdmi function-hdmi_hpd).
+ *
+ * dcpext0 takes the fixed HDMI route and stays a hybrid pipeline, lent to a
+ * USB-C port while no HDMI display is attached. The atcphy3 alias lets Aura
+ * copy the ADT's atc-phy3 calibration tunables into the node.
+ */
+
+/ {
+	aliases {
+		/* Aura copies the ADT's atc-phy3 calibration to this alias. */
+		atcphy3 = &atcphy3;
+	};
+};
+
+&atcphy3 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy3_dp: endpoint {
+				remote-endpoint = <&dcpext0_dpout>;
+			};
+		};
+	};
+};
+
+&atcphy3_xbar {
+	status = "okay";
+};
+
+&dcpext0 {
+	apple,connector-type = "HDMI-A";
+
+	/* HDMI HPD, also used as the hotplug interrupt */
+	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+
+	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
+	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	mux-index = <0>;
+	apple,dptx-phy = <3>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+
+			dcpext0_dpout: endpoint {
+				remote-endpoint = <&atcphy3_dp>;
+			};
+		};
+	};
+};
+
+/*
+ * ATC3 has no USB consumer that would hold its common block on, so across
+ * system sleep it would power down and lose the HDMI PHY state.
+ */
+&ps_atc3_common {
+	apple,always-on;
+};
