@@ -193,6 +193,57 @@ why = "Apple DCP external HDMI/DP (M1-M4): fall back to safe SDR via filtered ca
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3872 (c97b9dbff5b2, merge b8c3c45b90f8); retires automatically on next intake sync"
 
 [[carry]]
+pr = "aurora-silicon/linux#3793"
+commit = "a07768d32bc46e174f0da6a4817c3efeac245697"
+commits = ["a07768d32bc46e174f0da6a4817c3efeac245697"]
+why = "M3 Pro (J514S): add supports-clkreq on port00 (BCM4388 Wi-Fi/BT) and port01 (GL9755 SD) to enable PCIe ASPM L1.1/L1.2 substates and Clock PM (-360 mW idle verified)"
+note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3793 (2ef9503ecbe0, merge 3f959b948897); retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#4014"
+commit = "92ad1cef3e33a30b81a8d7d223278b896349894f"
+commits = ["2f5b66e68400cf5a0a8a299fbeeb61f2d2ad6d76", "92ad1cef3e33a30b81a8d7d223278b896349894f"]
+why = "M3 Max (T6031/T6034: J514C/J516C/J514M/J516M): enable USB4 PCIe tunnels on ATC0, ATC1, and ATC2 (accept 4-cell die-0 AIC MSI specifiers in pcie-apple and add t6031-usb4.dtsi)"
+note = "4a42f3105002 port of upstream PR aurora-silicon/linux#4014 (51e6f907133a + 33a87e888ec3, preserving Will Bunting authorship from omacom/linux-aurora#498); Codex Round 2 VERIFIED (01a23922-8c08-7ea3-998d-e53b3c7efbc1, native arm64 Kbuild W=1 0 warnings)"
+
+[[carry]]
+ours = "omacom/linux-aurora#457"
+commit = "b2c5b936f94fd48bead07c6641547e41367884f5"
+after = "0c1f88f8861395fad066099b65c16900e59d7755"
+why = "J514M (14-inch M3 Max): 120 Hz presents at 120 fps and the backlight registers (swap timestamps, panel nits)"
+upstream = "7.3 port of omacom/linux-aurora#457 (Scott Jones, 7.2 line, open); no aurora-silicon PR yet. Drops when it lands upstream"
+
+[[carry]]
+ours = "m3-max-14-16-parity"
+commit = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+after = "b2c5b936f94fd48bead07c6641547e41367884f5"
+deps = ["omacom/linux-aurora#457"]
+why = "14-inch M3 Max: J514C/J514M display records match the 16-inch (J514 panel pinned, fixes #540 on aura b17); GPU firmware pinned per chip, so a J514C on the 14.8 stub keeps native graphics"
+upstream = "no aurora-silicon PR yet; omacom-side parity of the M3 Max board guards. Needs an upstream PR once qualified on a J514C and a J514M"
+
+[[carry]]
+ours = "m3-max-t6034-fw-optin"
+commit = "08ded234543a33b9d66b7bcf418560d1fd4f6b16"
+after = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+deps = ["m3-max-14-16-parity"]
+why = "J514M/J516M (T6034): an owner whose boot chain loads an unpinned GPU firmware build can admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), and the refusal prints the value to use, instead of only falling back to software rendering"
+upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision. Drops when an upstream equivalent lands or measured T6034 digests make it unnecessary"
+
+[[carry]]
+pr = "aurora-silicon/linux#4177"
+commit = "522c88062442bcad912d6507c8e713c7f27e26b6"
+commits = ["522c88062442bcad912d6507c8e713c7f27e26b6"]
+why = "M2 Max (J414c/J416c, T6021): fix 20 nonexistent M1-only SMC hwmon keys, 3 cpufreq ceiling warnings, and miswired P0->P1 CPU thermal zones; add all 16 GPU temperature channels and 17 properly wired E/P0/P1 CPU thermal zones"
+note = "4a42f3105002 cherry-pick of upstream PR aurora-silicon/linux#4177 (c0a478db512b, leaving T6020 unchanged per review), hardware-verified on J416c M2 Max and J314s M1 Pro; retires automatically on next intake sync"
+
+[[carry]]
+pr = "aurora-silicon/linux#4207"
+commit = "0086a6a5bb020f6a3ac20902769886332ac85e32"
+commits = ["0086a6a5bb020f6a3ac20902769886332ac85e32"]
+why = "M1 (T8103: J274, J293, J313, J456, J457) on 13.5 OS firmware stubs: keep s2idle as the default sleep mode when GPU (< 27.x) or internal DCP (< 14.x) firmware-compat lacks deep-sleep support, preventing GPU -EBUSY suspend failures and failed s2idle fallbacks (fixes omacom/linux-aurora#567), and warn on explicit legacy GPU deep-sleep refusals"
+note = "T8103-only backport of upstream PR aurora-silicon/linux#4207 (b5484a7d9dae + f81e62ad1cb5) onto 4a42f3105002 / aurora-7.3.0-6 (sleep-t8112.h is not yet present on this intake); retires automatically once upstream #4207 merges and is taken in"
+
+[[carry]]
 pr = "aurora-silicon/linux#3980"
 commit = "27421628166f9b686bd6002015fd07d1c74a0eaf"
 commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
