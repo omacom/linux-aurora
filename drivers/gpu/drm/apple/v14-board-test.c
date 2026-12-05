@@ -4,8 +4,9 @@
  * and which DCP firmware image a record admits. The J516C (T6031) record
  * admits only the T6030 image, whose IOMFB layouts were validated, and
  * refuses every other. Which DCPs stamp their swaps: the internal panel of a
- * record with swap_timestamps set (T6030, J516C, J516M, J514M, J514C); the
- * T8122 panels and external processors keep zero timestamps, byte for byte.
+ * record with swap_timestamps set (T6030, J516C, J516M, J514M, J514C, J504);
+ * the 60 Hz Air T8122 panels and external processors keep zero timestamps,
+ * byte for byte.
  */
 #include <kunit/test.h>
 #include <linux/string.h>
@@ -269,33 +270,37 @@ static void v14_board_unchanged(struct kunit *test)
 
 /*
  * Only the internal panel of a record with swap_timestamps set (T6030, J516C,
- * J516M, J514M, J514C) stamps its swaps; J516M and J514M are checked in their
- * own cases.
+ * J516M, J514M, J514C, J504) stamps its swaps; J516M and J514M are checked in
+ * their own cases.
  */
 static void v14_board_swap_timestamps(struct kunit *test)
 {
-	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b;
+	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b, *j504_b;
 	bool known;
 
 	j516c_b = board_for("apple,t6031-dcp", j516c, &known);
 	j514c_b = board_for("apple,t6031-dcp", j514c, &known);
 	t6030_b = board_for("apple,t6030-dcp", j516s, &known);
 	j613_b = board_for("apple,t8122-dcp", j613, &known);
-	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b);
+	j504_b = board_for_panel("apple,t8122-dcp", j504, "apple,panel-j504", &known);
+	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, j514c_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
 	/* The J514C runs the J516C image and stamps too. */
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, true));
-	/* The external role, the T8122 panel, no record. */
+	/* The external role, the 60 Hz Air T8122 panel, no record. */
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j516c_b, true));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j504_b, false));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j504_b, true));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(NULL, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(NULL, true));
 }
@@ -344,7 +349,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 
 /*
  * J504 (14" M3 MacBook Pro): the J613 image on the T8122 DCP, its own 3024x1964
- * ProMotion panel, the qualified level block (brightness) and unstamped swaps, selected by
+ * ProMotion panel, the qualified level block (brightness) and stamped swaps, selected by
  * the DCP's panel node (apple,panel-j504). The other T8122 Macs (J433, J434) have no record.
  */
 static void v14_board_j504(struct kunit *test)
@@ -372,7 +377,7 @@ static void v14_board_j504(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
 
 	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j433, &known));
 	KUNIT_EXPECT_TRUE(test, known);
