@@ -279,3 +279,11 @@ commit = "8c2e9e5dbd9014048029e23240633d016500d8c5"
 commits = ["0dc7bdbb18670c42f3f03d59d09e1e9739745621", "8c2e9e5dbd9014048029e23240633d016500d8c5"]
 why = "M3 Air (T8122) on the 14.7 OS firmware stub: since the DART aperture change (7e604265b39b, in the intake from aurora4 on) the display subsystem runs without an IOMMU, the internal DCP faults about 2.7 s into boot and the J613 panel stays black before the LUKS prompt; J615 loses its external displays (fixes aurora-silicon/linux#4023, #4003, omacom/linux-aurora#573)"
 note = "merged upstream on 2026-12-03 (merge 83053b4efa7a); both commits (display gate fix + DART KUnit cases) pick cleanly onto carry/aurora-7.3.0-8 (e2d5a9770866); retires on the intake sync that includes its merge"
+
+[[carry]]
+ours = "j516m-t6034-display-handoff"
+commit = "cbba7da48c53ff740104d7fbfd3a6e26dcc21f73"
+after = "6f464082e1181e74d806a60cc1675914c3bbbbcf"
+deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity"]
+why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
+upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
