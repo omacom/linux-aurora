@@ -287,3 +287,10 @@ after = "6f464082e1181e74d806a60cc1675914c3bbbbcf"
 deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity"]
 why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
 upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#3980"
+commit = "1655dd9fb53104e0ffff9711235418fcc57bb491"
+commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
+why = "Arm64 tracing agents need the VFS and file-mapping probe targets and the conservative BPF stack-liveness backport to load on Aurora 7.3"
+note = "Merged upstream as 2e27bb5c81bb. Retire this carry when the Omacom intake includes that merge."
