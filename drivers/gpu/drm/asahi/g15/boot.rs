@@ -63,6 +63,7 @@ pub(crate) mod glue {
             arg: *mut core::ffi::c_void,
             out: *mut u8,
         );
+        fn asahi_g15_current_comm(buf: *mut core::ffi::c_char, len: usize);
         fn asahi_g15_board() -> bool;
         fn asahi_g15_machine(compatible: *const core::ffi::c_char) -> bool;
         fn asahi_g15_hold_power(dev: *mut core::ffi::c_void);
@@ -117,6 +118,14 @@ pub(crate) mod glue {
             );
         }
         out
+    }
+
+    /// Snapshot of `current->group_leader->comm` via `get_task_comm()`.
+    pub(crate) fn current_comm() -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        // SAFETY: `buf` is valid for a 16-byte NUL-terminated write.
+        unsafe { asahi_g15_current_comm(buf.as_mut_ptr().cast(), buf.len()) };
+        buf
     }
 
     /// A J514S/J516S T6030 board (`apple_pmp_t6030_board()`).
