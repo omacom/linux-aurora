@@ -3,7 +3,8 @@
 //! Exact firmware and hardware identity.
 //!
 //! The firmware build is the SHA-256 of TEXT with the 8 entropy bytes after the single
-//! `GKTS\x08\0\0\0` marker zeroed, plus the segment sizes, looked up in the SoC
+//! `GKTS\x08\0\0\0` marker zeroed (and, for a build that declares `boot_filled` ranges, those
+//! iBoot-populated ranges zeroed too), plus the segment sizes, looked up in the SoC
 //! configuration's `firmware` list; the hardware revision is checked against its `hw_ids` at
 //! start ([`super::boot`]). An unknown build or revision is refused with its measured identity;
 //! an unknown build's refusal also says what to report so that it can be pinned. The pure
@@ -93,10 +94,16 @@ pub(crate) fn firmware(
         marker: u32::try_from(at)?,
         sha256: glue::sha256(&copy),
     };
-    // A qualified build pins only on the machine it names.
-    let qualified = builds
-        .iter()
-        .map(|b| (Measured::from(b), b.machine.map_or(true, glue::machine)));
+    // A qualified build pins only on the machine it names. Exact GKTS-only rows take priority;
+    // a build with `boot_filled` ranges is streamed through SHA-256 with those ranges replaced
+    // by zeros, without allocating a second copy of TEXT.
+    let qualified = builds.iter().map(|b| {
+        (
+            Measured::from(b),
+            b.machine.map_or(true, glue::machine),
+            b.boot_filled,
+        )
+    });
     // A profile with no pinned build is measurement-only: the escape hatch needs a table to
     // fall back from.
     let accept_prefix = if builds.is_empty() {
@@ -104,7 +111,14 @@ pub(crate) fn firmware(
     } else {
         super::params::accept_text_prefix()
     };
-    match lookup::verdict(&m, qualified, accept_prefix) {
+    match lookup::verdict_normalized(&m, qualified, accept_prefix, |ranges| {
+        lookup::validate_boot_filled(copy.len(), ranges).then(|| {
+            glue::sha256_stream(|update| {
+                let ok = lookup::stream_boot_filled(&copy, ranges, update);
+                debug_assert!(ok);
+            })
+        })
+    }) {
         Verdict::Pinned(i) => {
             let build = builds.get(i).ok_or(EINVAL)?;
             dev_info!(dev, "GPU firmware build: {}\n", build.name);

@@ -119,6 +119,56 @@ pub(crate) const LAYOUT: Layout = Layout {
     record_empty_writable: &RECORD_EMPTY_WRITABLE,
 };
 
+/// What iBoot writes into the macOS 14.x G15C b000 TEXT (RTKit-2419.140.12, LC_UUID
+/// f9bea4a3-d65b-386d-b884-ecf2df7b159e) at load time, in TEXT order:
+/// - the ImageInfo boot word at 0x4224 and the __DATA physical address at 0x423c;
+/// - the values of the 34 patchbay TLV records in 0x5cf28..0x5d110 (tags and lengths stay
+///   hashed);
+/// - the entry count and 0x2d4-byte body of the two tunable tables at 0x5d110 and 0x5d3e8
+///   (the 3-byte table headers stay hashed).
+pub(crate) const BOOT_FILLED_14_G15C_B000: &[(u32, u32)] = &[
+    (0x4224, 4),
+    (0x423c, 8),
+    (0x5cf30, 8),
+    (0x5cf40, 8),
+    (0x5cf50, 8),
+    (0x5cf60, 4),
+    (0x5cf6c, 1),
+    (0x5cf75, 8),
+    (0x5cf85, 8),
+    (0x5cf95, 4),
+    (0x5cfa1, 8),
+    (0x5cfb1, 1),
+    (0x5cfba, 1),
+    (0x5cfc3, 8),
+    (0x5cfd3, 8),
+    (0x5cfe3, 8),
+    (0x5cff3, 8),
+    (0x5d003, 8),
+    (0x5d013, 8),
+    (0x5d023, 8),
+    (0x5d033, 8),
+    (0x5d043, 8),
+    (0x5d053, 8),
+    (0x5d063, 8),
+    (0x5d073, 8),
+    (0x5d083, 8),
+    (0x5d093, 4),
+    (0x5d09f, 8),
+    (0x5d0af, 4),
+    (0x5d0bb, 4),
+    (0x5d0c7, 4),
+    (0x5d0d3, 8),
+    (0x5d0e3, 8),
+    (0x5d0f3, 1),
+    (0x5d0fc, 8),
+    (0x5d10c, 4),
+    (0x5d113, 1),
+    (0x5d114, 0x2d4),
+    (0x5d3eb, 1),
+    (0x5d3ec, 0x2d4),
+];
+
 pub(crate) const CONFIG: Config = Config {
     name: "T6031 G15C",
     chip_id: 0x6031,
@@ -132,13 +182,12 @@ pub(crate) const CONFIG: Config = Config {
         version: 0x07041100,
         counts: 0x0021040a,
     }],
-    // The stubs the boot chains of T6031 MacBook Pros leave loaded (RTKit-2419.140.12): the
-    // macOS 14.7 chain's, the macOS 14.8 boot volume's, and two more TEXTs (omacom
-    // /linux-aurora#289). Same segment sizes and marker; the layout, board images and initdata
-    // below do not depend on which one is loaded, and the J514C and J516C share the chip and
-    // its boot chain, so every digest is admitted on both (the TEXT 125f0497 was seen on each).
-    // The names say where a digest was measured, not that it identifies one build or board.
-    // A further digest can be admitted for one boot with `g15_accept_text_prefix`, which logs it.
+    // Measured per-unit GKTS-only digests first (shared by J514C and J516C), followed by the
+    // normalized macOS 14.x G15C b000 image (LC_UUID f9bea4a3-d65b-386d-b884-ecf2df7b159e) with
+    // every range iBoot fills zeroed (`BOOT_FILLED_14_G15C_B000`), so all T6031 boards and memory
+    // sizes share one digest independent of DRAM carveouts, chip ID/revision words and board
+    // tunables. A further digest can still be admitted for one boot with `g15_accept_text_prefix`,
+    // which logs it.
     firmware: &[
         FirmwareBuild {
             name: "macOS 14.7 stub firmware (iBoot-10151.140.19.700.2), measured on J516C",
@@ -146,6 +195,7 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0xc2, 0x6e, 0xc8, 0x9c, 0x11, 0x50, 0xeb, 0x65, 0x49, 0xcf, 0x60, 0x2e, 0x01,
                 0x2d, 0x0c, 0x5f, 0x49, 0xeb, 0x75, 0x6e, 0x89, 0x6d, 0x6b, 0xb8, 0x34, 0x2c,
@@ -158,6 +208,7 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0x1b, 0xf2, 0xfd, 0x34, 0x76, 0xbe, 0xfe, 0x73, 0x6b, 0xc2, 0xc0, 0x70, 0xba,
                 0xd4, 0x5f, 0x8b, 0xe3, 0x6b, 0x68, 0xcd, 0x11, 0xbc, 0xff, 0x16, 0xc9, 0x02,
@@ -175,6 +226,7 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0x12, 0x5f, 0x04, 0x97, 0xc7, 0x90, 0x4f, 0xde, 0x87, 0xb0, 0x5a, 0x92, 0x64,
                 0xa8, 0x8c, 0xf0, 0x3b, 0xdb, 0x35, 0x72, 0xa1, 0x71, 0x5c, 0xec, 0x91, 0xbd,
@@ -189,10 +241,24 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0x66, 0x99, 0x13, 0xfb, 0xa2, 0x73, 0x6e, 0x4b, 0x8f, 0x8a, 0x0f, 0x81, 0xea,
                 0xdc, 0x5a, 0xc0, 0x0c, 0x9d, 0xc5, 0x1f, 0xdd, 0x4c, 0x9d, 0x37, 0x70, 0xc6,
                 0x6d, 0x2b, 0x0a, 0x1e, 0x87, 0x86,
+            ],
+        },
+        FirmwareBuild {
+            name: "macOS 14.x G15C b000 firmware (RTKit-2419.140.12, boot-filled normalized)",
+            machine: None,
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: BOOT_FILLED_14_G15C_B000,
+            text_sha256: [
+                0x5a, 0xef, 0x3e, 0xea, 0x32, 0x62, 0xf1, 0x86, 0x63, 0x34, 0xce, 0xfb, 0xa7,
+                0x10, 0x07, 0x8d, 0xa9, 0x98, 0xde, 0xdc, 0x12, 0x7f, 0xc3, 0x07, 0x72, 0x34,
+                0x20, 0x87, 0x0a, 0x54, 0xde, 0xfc,
             ],
         },
     ],
