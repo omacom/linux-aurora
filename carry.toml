@@ -257,3 +257,10 @@ commit = "4537e5c9b2a3d82121ca503479f88f7829ecbca6"
 commits = ["4537e5c9b2a3d82121ca503479f88f7829ecbca6"]
 why = "M3 14-inch MacBook Pro (J504, T8122): set .swap_timestamps = true on dcp_v14_board_j504 so the 120 Hz ProMotion panel stops capping swaps at 60 fps on firmware 14.7 (fixes omacom/linux-aurora#524)"
 note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4410 (294b17d542e8, dcp14-panel-tests.py + dcp14-backlight-tests.py PASS); retires automatically on next intake sync after #4410 merges"
+
+[[carry]]
+pr = "aurora-silicon/linux#2407"
+commit = "02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"
+commits = ["02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"]
+why = "M3 Pro / M3 Max (T6030/T6031/T6034): add #cooling-cells = <2> to CPU nodes with OPP tables so apple-soc-cpufreq registers cpufreq cooling devices once thermal zones bind them"
+note = "clean aurora-7.3.0-7 cherry-pick of upstream PR aurora-silicon/linux#2407 (419db51f06d4, approved by aurora-silicon-review; built cleanly as maclab b1205-144737-a0c7); retires automatically when #2407 merges upstream"
