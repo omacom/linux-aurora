@@ -290,6 +290,7 @@ upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies 
 
 [[carry]]
 pr = "aurora-silicon/linux#3980"
-commit = "27421628166f9b686bd6002015fd07d1c74a0eaf"
+commit = "1655dd9fb53104e0ffff9711235418fcc57bb491"
 commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
 why = "Arm64 tracing agents need the VFS and file-mapping probe targets and the conservative BPF stack-liveness backport to load on Aurora 7.3"
+note = "Merged upstream as 2e27bb5c81bb. Retire this carry when the Omacom intake includes that merge."
