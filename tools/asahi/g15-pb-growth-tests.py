@@ -706,6 +706,7 @@ MODEL = r'''
             pub refills: u64,
             pub reclaims: u64,
             pub freed: u64,
+            pub replies_ok: u64,
         }
         pub struct Live {
             pub block_ctl: FwObject,
