@@ -264,3 +264,11 @@ commit = "02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"
 commits = ["02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"]
 why = "M3 Pro / M3 Max (T6030/T6031/T6034): add #cooling-cells = <2> to CPU nodes with OPP tables so apple-soc-cpufreq registers cpufreq cooling devices once thermal zones bind them"
 note = "clean aurora-7.3.0-7 cherry-pick of upstream PR aurora-silicon/linux#2407 (419db51f06d4, approved by aurora-silicon-review; built cleanly as maclab b1205-144737-a0c7); retires automatically when #2407 merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4424"
+commit = "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"
+commits = ["2e5ac0783bf79cda4c70e25b71316bdfffd1402e", "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"]
+deps = ["aurora-silicon/linux#4381"]
+why = "M3 Pro / M3 Max (aurora-g15): harden GPU hang recovery (owner PID/comm + failstop stats, alternating uncached render allocator sets while preserving first spare swap on idle reclaim, guilty-VM isolation + fault-safe collateral protection under probation, and bounded post-resume PB growth during recovery drain); fixes omacom/linux-aurora#520"
+note = "aurora-7.3.0-7 + #4381 (11a0d061d295) cherry-picks of upstream PR aurora-silicon/linux#4424 (0f41f86a64d5 + a54fec5319c8); 8/8 G15 host & mutation suites pass on main and 7.3.0-7 and combined #4381+#4424 stack applies with zero conflicts (boot-filled + input-error + handoff + queue-credit tests PASS); upstream head a54fec5319c8 hardware-verified 27/27 live GPU hangs PASS with 0 fail-stops on J516C (maclab j1205-154709-ec52); retires automatically when #4424 merges upstream"
