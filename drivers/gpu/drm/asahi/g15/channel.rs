@@ -86,6 +86,8 @@ pub(crate) struct Channels {
     producer: [u32; 3],
     /// Host producer of the device-control ring.
     devctl_producer: u32,
+    /// Optional monotonic-ns deadline bounding [`devctl_submit`] waits (used during recovery drain).
+    pub(crate) devctl_deadline_ns: Option<u64>,
 }
 
 fn fw_object(objects: &mut Objects, at: u64, size: usize) -> Result<Arc<FwObject>> {
@@ -177,6 +179,7 @@ impl Channels {
             telemetry: crate::stats_m3::Telemetry::new(true),
             producer: [0; 3],
             devctl_producer: 0,
+            devctl_deadline_ns: None,
         })
     }
 
@@ -198,6 +201,11 @@ impl Channels {
     /// The channel's write cell (state +0x20).
     pub(crate) fn write_cell(&self, channel: Channel) -> Result<u32> {
         self.channel(channel).write()
+    }
+
+    /// Whether the device-control ring has consumed all previously posted host records.
+    pub(crate) fn devctl_ready(&self) -> Result<bool> {
+        Ok(self.devctl.read()? == self.devctl_producer)
     }
 
     /// Writes one submit record at the channel's producer and advances it, only if every earlier
@@ -365,7 +373,11 @@ pub(crate) fn devctl_submit(
     let producer = channels.devctl_producer;
     let next = (producer + 1) % RING_SLOTS;
     let start = Instant::<Monotonic>::now();
-    let expired = || start.elapsed() > Delta::from_millis(2000);
+    let deadline_ns = channels.devctl_deadline_ns;
+    let expired = || {
+        start.elapsed() > Delta::from_millis(2000)
+            || deadline_ns.is_some_and(|deadline| super::engine::now_ns() >= deadline)
+    };
     let opcode = record.opcode();
     while channels.devctl.read()? != producer {
         channels.drain_rings(&dev, events, super::engine::now_ns())?;

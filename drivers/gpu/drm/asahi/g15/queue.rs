@@ -128,7 +128,7 @@ impl Queue {
             return Err(EIO);
         }
         let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
+        if vm_state.status.get() != 0 || vm_state.status.recovery_guilty() {
             return Err(EIO);
         }
         let credit = QueueCredit::acquire(&gpu.shared)?;
@@ -172,7 +172,7 @@ impl Queue {
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        if self.vm.status.get() != 0 {
+        if self.vm.status.get() != 0 || self.vm.status.recovery_guilty() {
             return Err(EIO);
         }
         let prepared = command::prepare(bytes, self.accepted, objects)?;
@@ -226,7 +226,11 @@ impl crate::queue::Queue for Queue {
             }
             Err(error) => {
                 // A refused submission leaves the VM usable unless the device is lost.
-                self.vm.status.record_if_device_loss(error);
+                // When recovery already marked this VM guilty, let its pending completion
+                // record the real recovery errno (e.g. ETIMEDOUT) first instead of racing EIO.
+                if !self.vm.status.recovery_guilty() {
+                    self.vm.status.record_if_device_loss(error);
+                }
                 syncs.refuse(&self.timeline, error);
                 Err(error)
             }
