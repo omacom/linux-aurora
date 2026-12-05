@@ -244,6 +244,51 @@ why = "M1 (T8103: J274, J293, J313, J456, J457) on 13.5 OS firmware stubs: keep 
 note = "T8103-only backport of upstream PR aurora-silicon/linux#4207 (b5484a7d9dae + f81e62ad1cb5) onto 4a42f3105002 / aurora-7.3.0-6 (sleep-t8112.h is not yet present on this intake); retires automatically once upstream #4207 merges and is taken in"
 
 [[carry]]
+pr = "aurora-silicon/linux#4381"
+commit = "11a0d061d2952bd0ede05c5bfc31396c1727da3f"
+commits = ["11a0d061d2952bd0ede05c5bfc31396c1727da3f"]
+deps = ["aurora-silicon/linux#2146", "aurora-silicon/linux#2148", "m3-max-t6034-fw-optin"]
+why = "M3 Pro/Max (T6030/T6031/T6034: J514S/J516S/J514C/J516C/J514M/J516M): normalize the 40 iBoot boot-filled TEXT ranges (1,678 bytes) via zero-allocation streaming SHA-256 so every macOS 14.x b000 unit matches without per-RAM-size or per-tunable raw digest churn (fixes omacom/linux-aurora#247 and #289)"
+note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4381 (2ec1d126f487), also wiring BOOT_FILLED_14_G15C_B000 into T6034 (J514M/J516M); retires automatically on next intake sync after #4381 merges"
+
+[[carry]]
+pr = "aurora-silicon/linux#4410"
+commit = "4537e5c9b2a3d82121ca503479f88f7829ecbca6"
+commits = ["4537e5c9b2a3d82121ca503479f88f7829ecbca6"]
+why = "M3 14-inch MacBook Pro (J504, T8122): set .swap_timestamps = true on dcp_v14_board_j504 so the 120 Hz ProMotion panel stops capping swaps at 60 fps on firmware 14.7 (fixes omacom/linux-aurora#524)"
+note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4410 (294b17d542e8, dcp14-panel-tests.py + dcp14-backlight-tests.py PASS); retires automatically on next intake sync after #4410 merges"
+
+[[carry]]
+pr = "aurora-silicon/linux#2407"
+commit = "02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"
+commits = ["02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"]
+why = "M3 Pro / M3 Max (T6030/T6031/T6034): add #cooling-cells = <2> to CPU nodes with OPP tables so apple-soc-cpufreq registers cpufreq cooling devices once thermal zones bind them"
+note = "clean aurora-7.3.0-7 cherry-pick of upstream PR aurora-silicon/linux#2407 (419db51f06d4, approved by aurora-silicon-review; built cleanly as maclab b1205-144737-a0c7); retires automatically when #2407 merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4424"
+commit = "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"
+commits = ["2e5ac0783bf79cda4c70e25b71316bdfffd1402e", "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"]
+deps = ["aurora-silicon/linux#4381"]
+why = "M3 Pro / M3 Max (aurora-g15): harden GPU hang recovery (owner PID/comm + failstop stats, alternating uncached render allocator sets while preserving first spare swap on idle reclaim, guilty-VM isolation + fault-safe collateral protection under probation, and bounded post-resume PB growth during recovery drain); fixes omacom/linux-aurora#520"
+note = "aurora-7.3.0-7 + #4381 (11a0d061d295) cherry-picks of upstream PR aurora-silicon/linux#4424 (0f41f86a64d5 + a54fec5319c8); 8/8 G15 host & mutation suites pass on main and 7.3.0-7 and combined #4381+#4424 stack applies with zero conflicts (boot-filled + input-error + handoff + queue-credit tests PASS); upstream head a54fec5319c8 hardware-verified 27/27 live GPU hangs PASS with 0 fail-stops on J516C (maclab j1205-154709-ec52); retires automatically when #4424 merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4030"
+commit = "8c2e9e5dbd9014048029e23240633d016500d8c5"
+commits = ["0dc7bdbb18670c42f3f03d59d09e1e9739745621", "8c2e9e5dbd9014048029e23240633d016500d8c5"]
+why = "M3 Air (T8122) on the 14.7 OS firmware stub: since the DART aperture change (7e604265b39b, in the intake from aurora4 on) the display subsystem runs without an IOMMU, the internal DCP faults about 2.7 s into boot and the J613 panel stays black before the LUKS prompt; J615 loses its external displays (fixes aurora-silicon/linux#4023, #4003, omacom/linux-aurora#573)"
+note = "merged upstream on 2026-12-03 (merge 83053b4efa7a); both commits (display gate fix + DART KUnit cases) pick cleanly onto carry/aurora-7.3.0-8 (e2d5a9770866); retires on the intake sync that includes its merge"
+
+[[carry]]
+ours = "j516m-t6034-display-handoff"
+commit = "cbba7da48c53ff740104d7fbfd3a6e26dcc21f73"
+after = "6f464082e1181e74d806a60cc1675914c3bbbbcf"
+deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity"]
+why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
+upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
+
+[[carry]]
 pr = "aurora-silicon/linux#3980"
 commit = "27421628166f9b686bd6002015fd07d1c74a0eaf"
 commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
