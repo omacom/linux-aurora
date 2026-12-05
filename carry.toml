@@ -242,3 +242,11 @@ commit = "0086a6a5bb020f6a3ac20902769886332ac85e32"
 commits = ["0086a6a5bb020f6a3ac20902769886332ac85e32"]
 why = "M1 (T8103: J274, J293, J313, J456, J457) on 13.5 OS firmware stubs: keep s2idle as the default sleep mode when GPU (< 27.x) or internal DCP (< 14.x) firmware-compat lacks deep-sleep support, preventing GPU -EBUSY suspend failures and failed s2idle fallbacks (fixes omacom/linux-aurora#567), and warn on explicit legacy GPU deep-sleep refusals"
 note = "T8103-only backport of upstream PR aurora-silicon/linux#4207 (b5484a7d9dae + f81e62ad1cb5) onto 4a42f3105002 / aurora-7.3.0-6 (sleep-t8112.h is not yet present on this intake); retires automatically once upstream #4207 merges and is taken in"
+
+[[carry]]
+pr = "aurora-silicon/linux#4381"
+commit = "11a0d061d2952bd0ede05c5bfc31396c1727da3f"
+commits = ["11a0d061d2952bd0ede05c5bfc31396c1727da3f"]
+deps = ["aurora-silicon/linux#2146", "aurora-silicon/linux#2148", "m3-max-t6034-fw-optin"]
+why = "M3 Pro/Max (T6030/T6031/T6034: J514S/J516S/J514C/J516C/J514M/J516M): normalize the 40 iBoot boot-filled TEXT ranges (1,678 bytes) via zero-allocation streaming SHA-256 so every macOS 14.x b000 unit matches without per-RAM-size or per-tunable raw digest churn (fixes omacom/linux-aurora#247 and #289)"
+note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4381 (2ec1d126f487), also wiring BOOT_FILLED_14_G15C_B000 into T6034 (J514M/J516M); retires automatically on next intake sync after #4381 merges"
