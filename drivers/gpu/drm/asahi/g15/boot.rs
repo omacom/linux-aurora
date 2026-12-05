@@ -57,6 +57,12 @@ pub(crate) mod glue {
 
     extern "C" {
         fn asahi_g15_sha256(data: *const u8, len: usize, out: *mut u8);
+        fn asahi_g15_sha256_update(sctx: *mut core::ffi::c_void, data: *const u8, len: usize);
+        fn asahi_g15_sha256_stream(
+            feed: extern "C" fn(sctx: *mut core::ffi::c_void, arg: *mut core::ffi::c_void),
+            arg: *mut core::ffi::c_void,
+            out: *mut u8,
+        );
         fn asahi_g15_board() -> bool;
         fn asahi_g15_machine(compatible: *const core::ffi::c_char) -> bool;
         fn asahi_g15_hold_power(dev: *mut core::ffi::c_void);
@@ -82,6 +88,34 @@ pub(crate) mod glue {
         let mut out = [0u8; 32];
         // SAFETY: `data` is valid for its length and `out` holds the 32-byte digest.
         unsafe { asahi_g15_sha256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+        out
+    }
+
+    /// Streaming SHA-256 (`sha256_init`/`sha256_update`/`sha256_final`) without heap allocation.
+    pub(crate) fn sha256_stream<F: FnMut(&mut dyn FnMut(&[u8]))>(mut feed: F) -> [u8; 32] {
+        extern "C" fn trampoline<F: FnMut(&mut dyn FnMut(&[u8]))>(
+            sctx: *mut core::ffi::c_void,
+            arg: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: `arg` points to `feed` on `sha256_stream`'s stack for the duration of this
+            // synchronous callback, and `sctx` is valid until `trampoline` returns.
+            let feed = unsafe { &mut *(arg as *mut F) };
+            let mut update = |chunk: &[u8]| {
+                // SAFETY: `sctx` is active for this callback and `chunk` is valid for its length.
+                unsafe { asahi_g15_sha256_update(sctx, chunk.as_ptr(), chunk.len()) };
+            };
+            feed(&mut update);
+        }
+        let mut out = [0u8; 32];
+        // SAFETY: `trampoline` is invoked synchronously before `asahi_g15_sha256_stream` returns,
+        // `arg` points to `feed`, and `out` holds the 32-byte digest.
+        unsafe {
+            asahi_g15_sha256_stream(
+                trampoline::<F>,
+                (&mut feed as *mut F).cast(),
+                out.as_mut_ptr(),
+            );
+        }
         out
     }
 

@@ -137,7 +137,7 @@ fn main() {
         OWNER_CALLS.set(0); let bytes = fixture(kind);
         assert!(parse(&dev, &Adt { data: &bytes }).is_err()); assert_eq!(OWNER_CALLS.get(), 0);
     }
-    assert_eq!(BUILDS.len(), 5, "maintained B0 firmware row must not require an absent profile symbol");
+    assert_eq!(BUILDS.len(), 6, "maintained B0 firmware row must not require an absent profile symbol");
     for (row, machine) in [(1, &b"apple,j516s"[..]), (2, &b"apple,j514s"[..])] {
         assert_eq!(BUILDS[row].machine.unwrap().to_bytes(), machine);
         assert_eq!((BUILDS[row].text_size, BUILDS[row].data_size, BUILDS[row].marker), (0x5c000, 0x114000, 0x58e88));
@@ -148,6 +148,9 @@ fn main() {
     assert!(BUILDS[3].machine.is_none() && BUILDS[4].machine.is_none());
     assert_eq!((BUILDS[3].text_size, BUILDS[3].data_size, BUILDS[3].marker), (0x5c000, 0x114000, 0x58e88));
     assert_eq!(BUILDS[3].text_sha256, [0xcd,0x05,0xaf,0x6a,0x82,0x8b,0x52,0xe4,0xc2,0xfe,0xd2,0x00,0x86,0xd3,0xd1,0x8a,0x7d,0xb4,0x2e,0x03,0xa8,0xfd,0x6f,0x83,0x54,0xf9,0xf0,0x6e,0x0a,0x61,0x36,0x3e]);
+    assert!(BUILDS[5].machine.is_none() && !BUILDS[5].boot_filled.is_empty());
+    assert_eq!((BUILDS[5].text_size, BUILDS[5].data_size, BUILDS[5].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[5].text_sha256, [0x8c,0xaf,0x5d,0x57,0x00,0xd8,0x94,0xf9,0x66,0x24,0x4b,0x85,0x10,0x3f,0x90,0x67,0x57,0xe7,0xbf,0xd2,0x21,0x56,0x72,0xb4,0xd9,0x4d,0xfd,0x61,0x8d,0xc0,0x32,0x69]);
     for (i, a) in BUILDS.iter().enumerate() {
         for b in &BUILDS[i + 1..] {
             assert!(a.text_sha256 != b.text_sha256 || a.machine.is_some(),
@@ -223,9 +226,10 @@ def main():
     constants='\n'.join(re.search(r'pub\(crate\) const '+n+r':[^;]+;', hw).group(0) for n in ['PAGE','PA_MASK','TTBS_SIZE','TABLES_SIZE','HANDOFF_SIZE','SHARED_L2_SIZE','UPPER'])
     # GpuAdt carries the T6031 sensor rows, sized by the record builder's production constant.
     record_constants=re.search(r'pub\(crate\) const SENSOR_ROW_COUNT:[^;]+;', record).group(0)
+    bf_start=hw.index('pub(crate) const BOOT_FILLED_14_G15S_B000'); bf_end=hw.index('];',bf_start)+2
     start=hw.index('        firmware: &['); start=hw.index('[',start); end=start+1; depth=1
     while depth: depth+=(hw[end]=='[')-(hw[end]==']'); end+=1
-    firmware='static BUILDS: &[FirmwareBuild] = &'+hw[start:end]+';\n'+item(hw,'pub(crate) struct FirmwareBuild')
+    firmware=hw[bf_start:bf_end]+'\nstatic BUILDS: &[FirmwareBuild] = &'+hw[start:end]+';\n'+item(hw,'pub(crate) struct FirmwareBuild')
     constructor=item(boot,'    fn new(dev: &device::Device, shared: &Arc<Shared>)')
     identity='mod identity {\n'+''.join(f'#[path = "{G15 / "identity" / (name + ".rs")}"] pub(crate) mod {name};\n' for name in ['matching', 'lookup'])+'}\n'
     source=PREFIX+'\nmod hw {\n'+constants+'\n}\nmod record {\n'+record_constants+'\n}\n'+helpers+'\n'+firmware+'\nimpl Rtkit {\n'+constructor+'\n}\n'+identity+CASES
