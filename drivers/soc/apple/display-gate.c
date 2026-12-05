@@ -247,27 +247,13 @@ static bool gate_t6034_requested __initdata;
 static bool __init gate_t6034_default_board(void)
 {
 	return of_machine_is_compatible("apple,t6034") &&
-	       of_machine_is_compatible("apple,j514m");
+	       (of_machine_is_compatible("apple,j514m") ||
+		of_machine_is_compatible("apple,j516m"));
 }
 
 static bool __init gate_t6034_wanted(int sw)
 {
 	return gate_t6034_default_board() && gate_t6031_wanted(sw, true);
-}
-
-/*
- * J516M: the T6031 display layout on a T6034, with J514M's owner switch
- * (apple_t6034_display.enable) and the same default: on unless it is 0.
- */
-static bool __init gate_j516m_default_board(void)
-{
-	return of_machine_is_compatible("apple,t6034") &&
-	       of_machine_is_compatible("apple,j516m");
-}
-
-static bool __init gate_j516m_wanted(int sw)
-{
-	return gate_j516m_default_board() && gate_t6031_wanted(sw, true);
 }
 
 /* One SoC's internal display handoff, as the gate checks and completes it */
@@ -451,7 +437,7 @@ static const struct gate_soc gate_t8132 __initconst = {
 	.run = gate_t8132_run,
 };
 
-/* Fresh J514M ADT: shared PMP image/layout, separate root and handoff. */
+/* T6034 (J514M, J516M): shared PMP image/layout, separate root and handoff. */
 static const struct gate_soc gate_t6034 __initconst = {
 	.machine = "apple,t6034",
 	.prefix = "apple-t6034-display: ",
@@ -475,33 +461,6 @@ static const struct gate_soc gate_t6034 __initconst = {
 	.fw_uuids = "asahi,t6034-fw-uuids",
 };
 
-static bool gate_j516m_requested __initdata;
-
-/* ADT-confirmed T6031 display layout, admitted only on the J516M. */
-static const struct gate_soc gate_j516m __initconst = {
-	.machine = "apple,j516m",
-	.prefix = "apple-t6034-display: ",
-	.name = "T6034",
-	.dcp_compat = "apple,t6031-dcp",
-	.display_compat = "apple,t6031-display-subsystem",
-	.marker = "apple,t6031-handoff",
-	.pwrstate_compat = "apple,t6031-pmgr-pwrstate",
-	.dcp_full_name = "dcp@386c00000",
-	.pmp_values = "/chosen/asahi,t6031-pmp",
-	.pmp_uuid = gate_t6031_pmp_uuid,
-	.report_compat = "apple,t6031-pmp-v2-report",
-	.disp_entry = "report@10",
-	.reuse_pmp = true,
-	.pmp_compat = "apple,t6031-pmp-v2",
-	.ans_entry = "report@21",
-	.requested = &gate_j516m_requested,
-	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
-	.pmp_ps_any_pmgr = true,
-	.describe = true,
-	.fw_uuids = "asahi,t6031-fw-uuids",
-	/* External displays (dcpext) are not qualified on the J516M: left off. */
-};
-
 static const struct gate_soc *const gate_socs[] __initconst = {
 	&gate_t6030,
 	&gate_t8122,
@@ -509,7 +468,6 @@ static const struct gate_soc *const gate_socs[] __initconst = {
 	&gate_t6041,
 	&gate_t6041_max,
 	&gate_t8132,
-	&gate_j516m,
 	&gate_t6034,
 };
 
@@ -2345,16 +2303,6 @@ static void __init gate_run(void)
 				  board);
 	}
 
-	if (gate_soc == &gate_j516m) {
-		if (!gate_j516m_default_board()) {
-			gate_info("unsupported board; native display stays disabled\n");
-			return;
-		}
-		gate_j516m_requested = gate_j516m_wanted(gate_t6034_switch);
-		if (gate_t6034_switch < 0)
-			gate_info("native display on by default on J516M; apple_t6034_display.enable=0 keeps the boot framebuffer\n");
-	}
-
 	if (gate_soc == &gate_t6034) {
 		if (!gate_t6034_default_board()) {
 			gate_info("unsupported board; native display stays disabled\n");
@@ -2362,12 +2310,13 @@ static void __init gate_run(void)
 		}
 		gate_t6034_requested = gate_t6034_wanted(gate_t6034_switch);
 		if (gate_t6034_switch < 0)
-			gate_info("native display on by default on J514M; apple_t6034_display.enable=0 keeps the boot framebuffer\n");
+			gate_info("native display on by default on %s; apple_t6034_display.enable=0 keeps the boot framebuffer\n",
+				  of_machine_is_compatible("apple,j516m") ? "J516M" : "J514M");
 	}
 
 	if (!*gate_soc->requested) {
 		/* Each opt-in SoC's own switch: T6031's is not T6034's */
-		int sw = gate_soc == &gate_t6034 || gate_soc == &gate_j516m ?
+		int sw = gate_soc == &gate_t6034 ?
 			 gate_t6034_switch : gate_t6031_switch;
 
 		if (gate_soc->opt_in && sw < 0)

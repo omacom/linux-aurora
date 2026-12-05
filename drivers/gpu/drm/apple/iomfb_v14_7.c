@@ -205,15 +205,15 @@ static const struct dcp_v14_board dcp_v14_board_j516c = {
 	.base_edid = true,
 };
 
-/* J516M uses the J516C image; its first boot offered only a 120 Hz panel timing. */
+/* J516M uses the T6034 handoff with the J516C 14.7 image and J516 panel. */
 static const struct dcp_v14_board dcp_v14_board_j516m = {
 	.name = "J516M",
 	.debugfs = "dcp-j516m",
-	.dcp_compatible = "apple,t6031-dcp",
+	.dcp_compatible = "apple,t6034-dcp",
 	.machine = "apple,j516m",
 	.soc = "apple,t6034",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
-	.handoff = "apple,t6031-handoff",
+	.handoff = "apple,t6034-handoff",
 	.panel_width = 3456,
 	.panel_height = 2234,
 	.promotion = true,
