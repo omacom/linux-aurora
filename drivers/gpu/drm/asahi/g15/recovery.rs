@@ -128,8 +128,9 @@ pub(crate) struct Recovery {
     /// it publishes renders.
     pub(crate) fs_resync: bool,
     pub(crate) reinit: bool,
-    /// Firmware error events already answered.
+    /// Firmware error and fault events already answered.
     pub(crate) errors_seen: u32,
+    pub(crate) faults_seen: u32,
     /// The retirement check of this poll pass saw a fault; set by the poll pass, consumed by
     /// [`Firmware::check_hangs`].
     pub(crate) receipt_fault: bool,
@@ -163,6 +164,7 @@ impl Recovery {
             fs_resync: false,
             reinit: false,
             errors_seen: 0,
+            faults_seen: 0,
             receipt_fault: false,
             failed: None,
             recoveries: 0,
@@ -377,12 +379,17 @@ impl Firmware {
         let render = (0..self.engine.flights.len()).any(|i| self.receipts(i).renders != 0);
         let probation = core::mem::take(&mut self.recovery.probation);
         if recover {
-            let (error, mut recovered) = self.recover();
+            let (mut error, mut recovered) = self.recover();
             if recovered && self.preempt_disarm().is_err() {
                 recovered = false;
             }
             if recovered {
+                let _ = self.drain_rings();
+                if fault || self.saw_fault() {
+                    error = EIO;
+                }
                 self.recovery.errors_seen = self.events.errors;
+                self.recovery.faults_seen = self.events.faults;
                 self.recovery.recoveries += 1;
                 if render {
                     self.recovery.fs_resync = true;
@@ -666,6 +673,12 @@ impl Firmware {
         Ok((self.control_r32(control::RESUME)? == 0, t))
     }
 
+    /// True if any unanswered type-0 fault event or non-zero firmware fault word was seen.
+    fn saw_fault(&mut self) -> bool {
+        self.events.faults != self.recovery.faults_seen
+            || self.engine_state().is_ok_and(|state| state.fault != 0)
+    }
+
     /// The firmware recovery handshake, with a published prefix active (or a firmware error
     /// with nothing published) and a firmware error event seen (or a receipt fault). Returns
     /// the error for the failed prefixes and whether the firmware halted, consumed the host's
@@ -681,8 +694,9 @@ impl Firmware {
             Failure::Fault => EIO,
             Failure::Timeout => ETIMEDOUT,
         };
+        let mut saw_fault = error == EIO || self.saw_fault();
         let (kind, slot, raw) = last.map_or((0, -1, [0; 14]), |e| (e.kind, e.slot, e.raw));
-        let what = if error == EIO { "fault" } else { "timeout" };
+        let what = if saw_fault { "fault" } else { "timeout" };
         dev_warn!(
             self.dev(),
             "GPU {}: event type {} slot {} raw {:08x?}; recovering\n",
@@ -692,7 +706,7 @@ impl Firmware {
             raw
         );
         self.recover_snapshot("error");
-        let recovered = match self.handshake() {
+        let recovered = match self.handshake(&mut saw_fault) {
             Ok(recovered) => recovered,
             Err(e) => {
                 dev_err!(
@@ -703,6 +717,7 @@ impl Firmware {
                 false
             }
         };
+        let error = if saw_fault { EIO } else { error };
         (error, recovered)
     }
 
@@ -820,13 +835,19 @@ impl Firmware {
     }
 
     /// The halt, resume and drain steps of [`Self::recover`].
-    fn handshake(&mut self) -> Result<bool> {
+    fn handshake(&mut self, saw_fault: &mut bool) -> Result<bool> {
         // The event precedes the halt publication: wait for the real halt.
         let mut t = 0;
         while t < logic::HALT_POLLS && self.control_r32(control::HALTED)? != 1 {
             let _ = self.drain_rings();
+            if self.saw_fault() {
+                *saw_fault = true;
+            }
             poll_sleep();
             t += 1;
+        }
+        if self.saw_fault() {
+            *saw_fault = true;
         }
         if self.control_r32(control::HALTED)? != 1 || self.transport_error().is_some() {
             dev_err!(self.dev(), "recovery: firmware did not halt ({} ms)\n", t);
@@ -856,6 +877,9 @@ impl Firmware {
             && !self.drained()
         {
             let _ = self.drain_rings();
+            if self.saw_fault() {
+                *saw_fault = true;
+            }
             let halted = self.control_r32(control::HALTED)? == 1;
             if halted
                 && self.transport_error().is_none()
@@ -898,6 +922,9 @@ impl Firmware {
             }
             poll_sleep();
             t += 1;
+        }
+        if self.saw_fault() {
+            *saw_fault = true;
         }
         self.recover_snapshot("resumed");
         if grown != 0 {

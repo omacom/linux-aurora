@@ -842,17 +842,19 @@ impl Firmware {
     }
 
     /// (Re)initializes the render UMA managers, PB lists and PB manager. `rebuild`: the priming
-    /// prefix after a recovered abort: the first one moves to the uncached spare set, later
-    /// ones alternate between it and a second uncached set (at most one swap per recovery, so
-    /// retrying a failed priming prefix never swaps back to the firmware-visible set).
+    /// prefix after a recovered abort or idle PB reclaim: the first rebuild always moves off the
+    /// ASC-cached set to the uncached spare set; later recovered aborts alternate between it and
+    /// a second uncached set (at most one swap per recovery, so retrying a failed priming prefix
+    /// never swaps back to the firmware-visible set).
     pub(crate) fn init_render_pools(&mut self, rebuild: bool) -> Result {
-        if rebuild && self.pools.rebuild_swap_pending {
+        if rebuild {
             if self.pools.spare_ready {
                 self.pools.take_spare();
-            } else {
+                self.pools.rebuild_swap_pending = false;
+            } else if self.pools.rebuild_swap_pending {
                 self.pools.take_alt();
+                self.pools.rebuild_swap_pending = false;
             }
-            self.pools.rebuild_swap_pending = false;
         }
         self.pools.init()
     }
