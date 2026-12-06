@@ -19,6 +19,7 @@ properties:
       - enum:
           - apple,display-subsystem
           - apple,t6031-display-subsystem
+          - apple,t6034-display-subsystem
           - apple,t8122-display-subsystem
           - apple,t8132-display-subsystem
       - const: apple,t8132-display-diagnostics
@@ -61,6 +62,13 @@ properties:
       remaining bits are intersected with the window of each referenced DART
       stream, so the aperture never extends past any of them. Other consumers
       of the same DART retain their own apertures.
+
+  apple,t6034-handoff:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description:
+      Set by the boot loader on a T6034 display subsystem node once it has
+      verified and locked the inherited DART mappings for handoff.
 
 required:
   - compatible
