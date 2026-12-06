@@ -287,3 +287,10 @@ after = "6f464082e1181e74d806a60cc1675914c3bbbbcf"
 deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity"]
 why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
 upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4327"
+commit = "c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"
+commits = ["c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"]
+why = "M3 (T8122: J613, J615, J504): parent ps_sio_adma under ps_audio_p instead of ps_fpwm0 so apple_admac wakes ps_audio_p when probing after apple-mca autosuspends it, fixing intermittent SError boot panics (fixes aurora-silicon/linux#4178, omacom/linux-aurora#585)"
+note = "merged upstream on 2026-12-04 (merge 63f46424a322); 1-line t8122-pmgr.dtsi change cherry-picks cleanly onto carry/aurora-7.3.0-9 (cbba7da48c53); retires automatically on the intake sync that includes its merge"
