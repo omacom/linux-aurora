@@ -294,3 +294,11 @@ commit = "c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"
 commits = ["c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"]
 why = "M3 (T8122: J613, J615, J504): parent ps_sio_adma under ps_audio_p instead of ps_fpwm0 so apple_admac wakes ps_audio_p when probing after apple-mca autosuspends it, fixing intermittent SError boot panics (fixes aurora-silicon/linux#4178, omacom/linux-aurora#585)"
 note = "merged upstream on 2026-12-04 (merge 63f46424a322); 1-line t8122-pmgr.dtsi change cherry-picks cleanly onto carry/aurora-7.3.0-9 (cbba7da48c53); retires automatically on the intake sync that includes its merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#4299"
+commit = "fdb54c8f22b664daab5cb5c062bb91930f5f5788"
+commits = ["fdb54c8f22b664daab5cb5c062bb91930f5f5788"]
+deps = ["aurora-silicon/linux#3770"]
+why = "BCM4388 (M2 Max / M3 Pro / M3 Max): release IRQ and disable MSI before ChipCommon watchdog reset in brcmf_pcie_remove() and brcmf_pcie_reset(), fixing immediate host hard-resets on brcmfmac unload/reset after s2idle (omacom/omarchy-mac-pkgs#257, aurora-silicon/linux#3785) and fixing the pre-existing brcmf_pcie_remove() use-after-free where kfree(bus) ran before brcmf_pcie_release_irq()"
+note = "aurora-7.3.0-10 (981d03b3f090) port of merged upstream PR aurora-silicon/linux#4299 (b791c0678094, merged at cad89b73, tag carry-input/4299-fdb54c8f22b6); drops post-intake s2idle_l1_suppressed and brcmf-ps-nap-tests.py context; verified 5/5 brcmf-pcie-reset-irq-tests.py controls + 3/3 mutations killed + 37/37 brcmf-suspend-tests.py controls on Linux arm64; retires automatically on next intake sync"
