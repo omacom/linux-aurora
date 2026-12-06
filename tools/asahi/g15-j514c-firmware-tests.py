@@ -29,8 +29,8 @@ for match in re.finditer(
     }
     machine = re.search(r'machine:\s*Some\(kernel::c_str!\("([^"]+)"\)\)', body)
     rows.append((fields, digest, machine.group(1) if machine else None))
-# Both T6031 MacBook Pros take every row; the digests stay distinct.
-assert len(rows) == 4
+# Both T6031 MacBook Pros take every row (4 measured raw + 1 normalized b000); the digests stay distinct.
+assert len(rows) == 5
 assert all(machine is None for _, _, machine in rows)
 assert len({tuple(digest) for _, digest, _ in rows}) == len(rows)
 measurements = []

@@ -59,14 +59,15 @@ fn main() {
  assert_eq!((c.num_clusters,c.num_cores_per_cluster),(4,10));
  assert_eq!(c.gpu_revision,0x11);
  assert_eq!((c.hw_ids[0].version,c.hw_ids[0].counts),(0x07041100,0x0021040a));
- // An empty table is the first diagnostic build. A completed profile holds
- // the one measured row, shared by both T6034 boards (J514M and J516M).
- assert_eq!(c.firmware.len(),1);
+ // Exact measured row plus normalized 14.x G15C b000 row, shared by both T6034 boards (J514M and J516M).
+ assert_eq!(c.firmware.len(),2);
  if !c.firmware.is_empty() {
   use lookup::{Measured,Verdict};
-  assert_eq!(c.firmware.len(),1);
+  assert_eq!(c.firmware.len(),2);
   let b=&c.firmware[0];
-  assert!(b.machine.is_none());
+  assert!(b.machine.is_none() && b.boot_filled.is_empty());
+  let norm=&c.firmware[1];
+  assert!(norm.machine.is_none() && norm.boot_filled.len()==40);
   let exact=Measured {text_size:b.text_size,data_size:b.data_size,marker:b.marker,sha256:b.text_sha256};
   let verdict=|measured:&Measured,board:&[u8]| {
    let qualified=c.firmware.iter().map(|b| {
@@ -123,13 +124,17 @@ type Result<T=()> = std::result::Result<T,Error>;
 type KVVec<T> = Vec<T>;
 const EINVAL:Error=Error;
 mod device { pub struct Device; }
-struct FirmwareBuild { text_size:u64,data_size:u64,marker:u32,text_sha256:[u8;32],machine:Option<&'static str>,name:&'static str }
+struct FirmwareBuild { text_size:u64,data_size:u64,marker:u32,boot_filled:&'static [(u32,u32)],text_sha256:[u8;32],machine:Option<&'static str>,name:&'static str }
 mod adt { pub struct GpuAdt { pub text:std::ops::Range<u64>,pub data:std::ops::Range<u64> } }
 mod params { pub fn accept_text_prefix()->u64 { super::PREFIX_READS.fetch_add(1,super::Ordering::Relaxed); super::PREFIX.load(super::Ordering::Relaxed) } }
 static PREFIX_READS:AtomicU32=AtomicU32::new(0);
 static PREFIX:AtomicU64=AtomicU64::new(0);
 thread_local! { static ERRORS:std::cell::RefCell<Vec<String>>=const { std::cell::RefCell::new(Vec::new()) }; }
-mod glue { pub fn sha256(_: &[u8])->[u8;32] {super::MEASURED} pub fn machine(_: &str)->bool {true} }
+mod glue {
+ pub fn sha256(_: &[u8])->[u8;32] {super::MEASURED}
+ pub fn sha256_stream<F: FnMut(&mut dyn FnMut(&[u8]))>(mut feed: F)->[u8;32] { let mut u = |_: &[u8]| {}; feed(&mut u); [0x33;32] }
+ pub fn machine(_: &str)->bool {true}
+}
 #[path="MATCHING"] mod matching;
 #[path="LOOKUP"] mod lookup;
 use lookup::{Measured,Verdict};
@@ -148,9 +153,9 @@ mod identity {
 }
 // Asymmetric, so that a byte-order slip in the printed opt-in cannot pass.
 const MEASURED:[u8;32]=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
-static PINNED:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:MEASURED,machine:Some("apple,j514m"),name:"synthetic pinned identity"}];
+static PINNED:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,boot_filled:&[],text_sha256:MEASURED,machine:Some("apple,j514m"),name:"synthetic pinned identity"}];
 T6034_ROWS_DECL
-static OTHER:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:[0x22;32],machine:None,name:"other"}];
+static OTHER:[FirmwareBuild;1]=[FirmwareBuild {text_size:64,data_size:64,marker:16,boot_filled:&[],text_sha256:[0x22;32],machine:None,name:"other"}];
 fn main() {
  let a=adt::GpuAdt{text:0x1000..0x1040,data:0x2000..0x2040};
  let errors=|| ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()));
@@ -186,7 +191,7 @@ rows=t6034[a:at-1]
 digests=[[int(b,16) for b in re.findall(r'0x([0-9a-f]{2})\b',d)] for d in re.findall(r'text_sha256:\s*\[(.*?)\]',rows,re.S)]
 assert digests and all(len(d)==32 for d in digests),digests
 identity_source=identity_source.replace('T6034_ROWS_DECL','static T6034_ROWS:[FirmwareBuild;%d]=[%s];'%(len(digests),','.join(
- 'FirmwareBuild {text_size:64,data_size:64,marker:16,text_sha256:[%s],machine:None,name:"t6034 row"}'%','.join(map(str,d)) for d in digests)))
+ 'FirmwareBuild {text_size:64,data_size:64,marker:16,boot_filled:&[],text_sha256:[%s],machine:None,name:"t6034 row"}'%','.join(map(str,d)) for d in digests)))
 for token,replacement in {'FIRMWARE':firmware,'MATCHING':str(G15/'identity/matching.rs'),'LOOKUP':str(G15/'identity/lookup.rs')}.items():identity_source=identity_source.replace(token,replacement)
 # Both T6034 boards must power up as the 30-core G15C.
 source = source.replace(' assert_eq!((c.hw_ids', ' assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041200,0x0021040a,0x7b5ed7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0001040a,0x7b5ed7f5fd));\n assert!(g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5fc7f5fd));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5fc));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0x7b5ed7f5ff));\n assert!(!g15::hw::t6034::identity_matches(0x07041100,0x0021040a,0));\n' + ' assert_eq!((c.hw_ids', 1)
