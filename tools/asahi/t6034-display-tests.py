@@ -35,8 +35,10 @@ defines='\n'.join(l for l in driver.splitlines() if l.startswith('#define DCP_V1
 records=driver[driver.index('static const struct dcp_v14_board dcp_v14_board_t6030'):driver.index('struct dcp_v14_property {')]
 functions='\n'.join([
  item(gate,'static bool __init gate_t6034_default_board('),
- item(gate,'static bool __init gate_j516m_default_board('),
- item(driver,'const struct dcp_v14_board *dcp_v14_board_select('),item(driver,'bool dcp_v14_board_admits(')])
+ item(driver,'const struct dcp_v14_board *dcp_v14_board_select('),item(driver,'bool dcp_v14_board_admits('),
+ item(driver,'static bool dcp_v14_panel_nits_admit(')])
+gate_t6034_def = item(gate, 'static const struct gate_soc gate_t6034 __initconst = {') + ';'
+gate_socs_def = item(gate, 'static const struct gate_soc *const gate_socs[] __initconst = {') + ';'
 main = r'''
 int main(void)
 {
@@ -44,37 +46,30 @@ int main(void)
  const char *socs[]={"apple,t6034","apple,t6031","apple,t6030",NULL};
  dcp="apple,t6034-dcp";
  for(unsigned i=0;i<ARRAY_SIZE(boards);i++) for(unsigned j=0;j<ARRAY_SIZE(socs);j++) {
-  board=boards[i];soc=socs[j];bool expected=i==0&&j==0,known;
+  board=boards[i];soc=socs[j];bool expected=(i==0||i==1)&&j==0,known;
   assert(gate_t6034_default_board()==expected);
   const struct dcp_v14_board *b=dcp_v14_board_select(dcp_is,machine_is,panel_is,NULL,&known);
   assert(known && (!!b)==expected);
   if(!b)continue;
   assert(!strcmp(b->handoff,"apple,t6034-handoff"));
   assert(b->promotion && b->log_bringup && !b->ctm_set && !b->ctm_get && b->panel_nits && b->swap_timestamps);
-  assert(b->panel_width==3024 && b->panel_height==1964 && b->base_edid);
+  assert(dcp_v14_panel_nits_admit(b,machine_is,NULL));
+  if(i==0) {
+   assert(!strcmp(b->name,"J514M") && b->panel_width==3024 && b->panel_height==1964 && b->base_edid);
+  } else {
+   assert(!strcmp(b->name,"J516M") && b->panel_width==3456 && b->panel_height==2234 && b->base_edid);
+  }
   assert(dcp_v14_board_admits(b,"F493F03E-CC40-3D89-9A08-5F259BA2B246"));
   assert(!dcp_v14_board_admits(b,"F493F03E-CC40-3D89-9A08-5F259BA2B247"));
   assert(!dcp_v14_board_admits(b,"f493f03e-cc40-3d89-9a08-5f259ba2b246"));
+  assert(!dcp_v14_board_admits(b,"DDF38191-93B3-324A-BC8F-643006F5AC82"));
   assert(!dcp_v14_board_admits(b,NULL));
  }
- board="apple,j514m";soc="apple,t6034";dcp="apple,t6031-dcp";bool known;
+ bool known;
+ dcp="apple,t6031-dcp";
+ board="apple,j514m";soc="apple,t6034";
  assert(!dcp_v14_board_select(dcp_is,machine_is,panel_is,NULL,&known));
- /* J516M: the T6031 display layout on a T6034 */
- for(unsigned i=0;i<ARRAY_SIZE(boards);i++) for(unsigned j=0;j<ARRAY_SIZE(socs);j++) {
-  board=boards[i];soc=socs[j];bool expected=i==1&&j==0;
-  assert(gate_j516m_default_board()==expected);
-  dcp="apple,t6031-dcp";
-  const struct dcp_v14_board *b=dcp_v14_board_select(dcp_is,machine_is,panel_is,NULL,&known);
-  if(i==1) {
-   assert(known && (!!b)==expected);
-   if(!b)continue;
-   assert(!strcmp(b->name,"J516M") && !strcmp(b->handoff,"apple,t6031-handoff"));
-   assert(b->promotion && b->swap_timestamps && !b->ctm_set);
-   assert(dcp_v14_board_admits(b,"F493F03E-CC40-3D89-9A08-5F259BA2B246"));
-   assert(!dcp_v14_board_admits(b,"DDF38191-93B3-324A-BC8F-643006F5AC82"));
-  }
- }
- board="apple,j516m";soc="apple,t6034";dcp="apple,t6034-dcp";
+ board="apple,j516m";soc="apple,t6034";
  assert(!dcp_v14_board_select(dcp_is,machine_is,panel_is,NULL,&known));
  return 0;
 }
@@ -84,7 +79,8 @@ mutants={
  'control':source,
  'lost-board-soc':source.replace('.soc = "apple,t6034",','.soc = NULL,'),
  'lost-firmware-identity':source.replace('return uuid && !strcmp(uuid, board->firmware_uuid);','return uuid != NULL;'),
- 'j516m-any-soc':source.replace('return of_machine_is_compatible("apple,t6034") &&\n\t       of_machine_is_compatible("apple,j516m");','return of_machine_is_compatible("apple,j516m");'),
+ 't6034-any-soc':source.replace('return of_machine_is_compatible("apple,t6034") &&\n\t       (of_machine_is_compatible("apple,j514m") ||\n\t\tof_machine_is_compatible("apple,j516m"));','return of_machine_is_compatible("apple,j514m") || of_machine_is_compatible("apple,j516m");'),
+ 'j516m-lost-nits-admit':source.replace('machine_is(ctx, "apple,j516m") || ',''),
 }
 with tempfile.TemporaryDirectory(prefix='t6034-display-') as directory:
  for name,c in mutants.items():
@@ -94,8 +90,35 @@ with tempfile.TemporaryDirectory(prefix='t6034-display-') as directory:
   assert (result.returncode==0)==(name=='control'),(name,result.stderr)
   print(name+': '+('pass' if name=='control' else 'caught'))
 assert 'if (gate_soc == &gate_t6034 && !gate_t6034_default_board())' in gate
-assert 'if (gate_soc == &gate_j516m && !gate_j516m_default_board())' in gate
-print('T6034 (J514M, J516M) exact root pair and firmware identity: PASS')
+for expected in (
+ '.machine = "apple,t6034",',
+ '.dcp_compat = "apple,t6034-dcp",',
+ '.display_compat = "apple,t6034-display-subsystem",',
+ '.marker = "apple,t6034-handoff",',
+ '.pmp_values = "/chosen/asahi,t6034-pmp",',
+ '.report_compat = "apple,t6034-pmp-v2-report",',
+ '.pmp_compat = "apple,t6034-pmp-v2",',
+ '.fw_uuids = "asahi,t6034-fw-uuids",',
+):
+ assert expected in gate_t6034_def, expected
+assert '&gate_t6034,' in gate_socs_def and 'gate_j516m' not in gate_socs_def and 'gate_j516m' not in gate
+gate_resolve_fn = item(gate, 'static int __init gate_resolve(')
+gate_pmp_resolve_fn = item(gate, 'static int __init gate_pmp_resolve(')
+gate_reuse_fn = item(gate, 'static int __init gate_reuse_resolve(')
+assert 'gate_find_one(gate_soc->dcp_compat)' in gate_resolve_fn
+assert 'gate_find_one(gate_soc->display_compat)' in gate_resolve_fn
+assert 'of_find_node_by_path(gate_soc->pmp_values)' in gate_pmp_resolve_fn
+assert 'gate_find_one(gate_soc->report_compat)' in gate_reuse_fn
+assert 'gate_find_one(gate_soc->pmp_compat)' in gate_reuse_fn
+for board_dts in ('arch/arm64/boot/dts/apple/t6034-j514m.dts', 'arch/arm64/boot/dts/apple/t6034-j516m.dts'):
+ dts = (ROOT / board_dts).read_text()
+ assert '#include "t6034-dcp.dtsi"' in dts and '#include "t6031-dcp.dtsi"' not in dts, board_dts
+ for forbidden in ('apple,t6031-display-subsystem', 'apple,t6031-dcp', 'apple,t6031-pmp-v2'):
+  assert forbidden not in dts, (board_dts, forbidden)
+t6034_dcp_dtsi = (ROOT / 'arch/arm64/boot/dts/apple/t6034-dcp.dtsi').read_text()
+for compat in ('"apple,t6034-display-subsystem"', '"apple,t6034-dcp"', '"apple,t6034-pmp-v2"', '"apple,t6034-pmp-v2-report"'):
+ assert compat in t6034_dcp_dtsi, compat
+print('T6034 (J514M, J516M) exact root pair, gate contract, DTS wiring and firmware identity: PASS')
 
 # Compile the production report layout records and OF match table. Matching
 # T6034 through its generic T6020 fallback binds a report that never creates

@@ -51,13 +51,14 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
     static struct device_node fb={"simple-framebuffer"},dcp={"apple,t8122-dcp",&panel};
     static struct device_node *of_get_child_by_name(const struct device_node*n,const char*name){return strcmp(name,"panel")||!n->panel->compatible?NULL:n->panel;}
     static u32 width,height,stride,notch,marker_value=1;
-    static const char *image_uuid;
+    static const char *image_uuid, *present_marker;
     static int of_property_read_string(struct device_node*n,const char*k,const char**v){*v=image_uuid;return 0;}
     #define dev_err_probe(d,e,...) (e)
     static struct device_node *of_find_compatible_node(void*a,void*b,const char*c){return &fb;}
     static int of_property_read_u32(struct device_node*n,const char*k,u32*v){
-     if(!strcmp(k,"apple,t8122-handoff")||!strcmp(k,"apple,t6031-handoff"))*v=marker_value;
-     else if(!strcmp(k,"width"))*v=width;
+     if(present_marker) { if(!strcmp(k,present_marker)){*v=marker_value;return 0;} }
+     else if(!strcmp(k,"apple,t8122-handoff")||!strcmp(k,"apple,t6031-handoff")||!strcmp(k,"apple,t6034-handoff")){*v=marker_value;return 0;}
+     if(!strcmp(k,"width"))*v=width;
      else if(!strcmp(k,"height"))*v=height;
      else if(!strcmp(k,"stride"))*v=stride;
      else if(!strcmp(k,"apple,notch-height"))*v=notch;
@@ -193,14 +194,20 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      dcp.compatible="apple,t6031-dcp";machine="apple,j514s";assert(IS_ERR(iomfb_v14_7_board(&dev)));
      machine="apple,j613";assert(IS_ERR(iomfb_v14_7_board(&dev)));
      machine="apple,j516m";
+     assert(IS_ERR(iomfb_v14_7_board(&dev)));
+     dcp.compatible="apple,t6034-dcp";
      const struct dcp_v14_board*m16=iomfb_v14_7_board(&dev);
-     assert(!IS_ERR(m16)&&m16&&!strcmp(m16->name,"J516M"));
+     assert(!IS_ERR(m16)&&m16&&!strcmp(m16->name,"J516M")&&!strcmp(m16->handoff,"apple,t6034-handoff"));
      assert(m16->promotion&&m16->swap_timestamps&&!m16->ctm_set);
      assert(dcp_v14_board_stamps_swaps(m16,false));
      assert(!dcp_v14_board_stamps_swaps(m16,true));
      assert(!dcp_v14_board_stamps_swaps(NULL,false));
      image_uuid="F493F03E-CC40-3D89-9A08-5F259BA2B246";
+     present_marker="apple,t6031-handoff";
+     assert(probe_gate(&dev,m16)==-ENODEV);
+     present_marker="apple,t6034-handoff";
      assert(probe_gate(&dev,m16)==0);
+     present_marker=NULL;
      image_uuid="DDF38191-93B3-324A-BC8F-643006F5AC82";
      assert(probe_gate(&dev,m16)==-ENODEV);
      marker_value=0;image_uuid=m16->firmware_uuid;

@@ -154,12 +154,13 @@ static void v14_board_j514m(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, true));
 	KUNIT_EXPECT_NULL(test, board_for("apple,t6034-dcp", j514m_wrong_soc, &known));
-	KUNIT_EXPECT_NULL(test, board_for("apple,t6034-dcp", j516m, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6034-dcp", t6034_other, &known));
+	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6034-dcp", j516m, &known));
 	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j514m, &known));
 }
 
 /*
- * The J516M: a T6034 with the T6031 DCP layout, running the J516C image on the
+ * The J516M: a T6034 with the T6034 DCP handoff, running the J516C image on the
  * J516 panel. Admitted only on its own record, with its own SoC.
  */
 static void v14_board_j516m(struct kunit *test)
@@ -167,14 +168,14 @@ static void v14_board_j516m(struct kunit *test)
 	const struct dcp_v14_board *b;
 	bool known;
 
-	b = board_for("apple,t6031-dcp", j516m, &known);
+	b = board_for("apple,t6034-dcp", j516m, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	KUNIT_EXPECT_TRUE(test, known);
 	KUNIT_EXPECT_STREQ(test, b->name, "J516M");
 	KUNIT_EXPECT_STREQ(test, b->debugfs, "dcp-j516m");
 	KUNIT_EXPECT_STREQ(test, b->machine, "apple,j516m");
 	KUNIT_EXPECT_STREQ(test, b->soc, "apple,t6034");
-	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6031-handoff");
+	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6034-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J516C_DCP_IMAGE);
 	KUNIT_EXPECT_EQ(test, b->panel_width, 3456);
 	KUNIT_EXPECT_EQ(test, b->panel_height, 2234);
@@ -187,11 +188,12 @@ static void v14_board_j516m(struct kunit *test)
 	/* Neither the J516C record nor the J514M one. */
 	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6031-dcp", j516c, &known));
 	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6034-dcp", j514m, &known));
-	/* Its name on a T6031 root is not a J516M. */
-	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j516m_wrong_soc, &known));
+	/* Its name on a T6031 root or T6031 DCP is not a J516M. */
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6034-dcp", j516m_wrong_soc, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j516m, &known));
 }
 
-/* A T6031 DCP on any other T6034, or on a J514M, has no record: refused. */
+/* A T6031 DCP on any T6034 board has no record: refused. */
 static void v14_board_t6031_other_boards(struct kunit *test)
 {
 	bool known;
@@ -199,6 +201,8 @@ static void v14_board_t6031_other_boards(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", t6034_other, &known));
 	KUNIT_EXPECT_TRUE(test, known);
 	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j514m, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j516m, &known));
 	KUNIT_EXPECT_TRUE(test, known);
 	/* Not a 14.x internal DCP at all. */
 	KUNIT_EXPECT_NULL(test, board_for("apple,t8112-dcp", j516c, &known));

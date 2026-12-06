@@ -119,7 +119,9 @@ static bool v14_bl_ctx_dcp_is(const void *ctx, const char *compat)
 
 static bool v14_bl_ctx_machine_is(const void *ctx, const char *compat)
 {
-	return !strcmp(((const char *const *)ctx)[1], compat);
+	const char *const *c = ctx;
+
+	return !strcmp(c[1], compat) || (c[3] && !strcmp(c[3], compat));
 }
 
 /* The DCP's panel node compatible; NULL: no panel node. */
@@ -130,20 +132,21 @@ static bool v14_bl_ctx_panel_is(const void *ctx, const char *compat)
 	return panel && !strcmp(panel, compat);
 }
 
-/* Admitted T6030, J516C, J613, J514M, J514C panels and J504/J615 panel nodes carry levels. */
+/* Admitted T6030, J516C, J613, J514M, J516M, J514C panels and J504/J615 panel nodes carry levels. */
 static void v14_bl_boards(struct kunit *test)
 {
-	static const char *const t6030_j516s[] = { "apple,t6030-dcp", "apple,j516s", NULL };
-	static const char *const t6030_j514s[] = { "apple,t6030-dcp", "apple,j514s", NULL };
-	static const char *const j613[] = { "apple,t8122-dcp", "apple,j613", NULL };
-	static const char *const j615[] = { "apple,t8122-dcp", "apple,j615", "apple,panel-j615" };
-	static const char *const j615_no_panel[] = { "apple,t8122-dcp", "apple,j615", NULL };
-	static const char *const j504[] = { "apple,t8122-dcp", "apple,j504", "apple,panel-j504" };
-	static const char *const j504_no_panel[] = { "apple,t8122-dcp", "apple,j504", NULL };
-	static const char *const j516c[] = { "apple,t6031-dcp", "apple,j516c", NULL };
-	static const char *const j514m[] = { "apple,t6034-dcp", "apple,j514m", NULL };
-	static const char *const j514c[] = { "apple,t6031-dcp", "apple,j514c", NULL };
-	static const char *const other_t6030[] = { "apple,t6030-dcp", "apple,other", NULL };
+	static const char *const t6030_j516s[] = { "apple,t6030-dcp", "apple,j516s", NULL, NULL };
+	static const char *const t6030_j514s[] = { "apple,t6030-dcp", "apple,j514s", NULL, NULL };
+	static const char *const j613[] = { "apple,t8122-dcp", "apple,j613", NULL, NULL };
+	static const char *const j615[] = { "apple,t8122-dcp", "apple,j615", "apple,panel-j615", NULL };
+	static const char *const j615_no_panel[] = { "apple,t8122-dcp", "apple,j615", NULL, NULL };
+	static const char *const j504[] = { "apple,t8122-dcp", "apple,j504", "apple,panel-j504", NULL };
+	static const char *const j504_no_panel[] = { "apple,t8122-dcp", "apple,j504", NULL, NULL };
+	static const char *const j516c[] = { "apple,t6031-dcp", "apple,j516c", NULL, NULL };
+	static const char *const j514m[] = { "apple,t6034-dcp", "apple,j514m", NULL, "apple,t6034" };
+	static const char *const j516m[] = { "apple,t6034-dcp", "apple,j516m", NULL, "apple,t6034" };
+	static const char *const j514c[] = { "apple,t6031-dcp", "apple,j514c", NULL, NULL };
+	static const char *const other_t6030[] = { "apple,t6030-dcp", "apple,other", NULL, NULL };
 	const struct dcp_v14_board *board;
 	bool known;
 
@@ -192,8 +195,17 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, board);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j516c));
-	/* The J514M root is admitted too; its record's flag is in v14-board-test. */
+	/* J514M and J516M select their own T6034 records and pass the nits guard. */
+	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
+				     j514m, &known);
+	KUNIT_ASSERT_NOT_NULL(test, board);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j514m));
+	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
+				     j516m, &known);
+	KUNIT_ASSERT_NOT_NULL(test, board);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j516m));
 	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
 				     j514c, &known);
 	KUNIT_ASSERT_NOT_NULL(test, board);
