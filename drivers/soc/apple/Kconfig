@@ -561,6 +561,10 @@ config APPLE_DISPLAY_GATE
 	  displays up. The Type-C ports work as USB ports after 20 seconds
 	  meanwhile, and take the display routes once the chain is up.
 
+	  J514M/J516M (T6034) use an independent apple,t6034-handoff profile and
+	  the same checked PMP firmware layout. It starts on normal boots of those
+	  exact board and SoC pairs when the boot loader marks the handoff; other
+	  T6034 boards stay off.
 	  Say 'y' if you want the native display on M3 Pro, M3 Max, M3 and
 	  M4 Pro Macs.
 

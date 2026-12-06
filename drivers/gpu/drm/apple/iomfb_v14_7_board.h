@@ -51,6 +51,11 @@ struct dcp_v14_board {
 	bool swap_timestamps;
 	/* This panel and firmware image take a level block in their swaps. */
 	bool panel_nits;
+	/*
+	 * The panel gets a base EDID (make, model and size) built from its
+	 * device-tree node, as the firmware gives none.
+	 */
+	bool base_edid;
 };
 
 /* Whether the DCP node or its panel node (as @ctx gives them) has @compat. */
