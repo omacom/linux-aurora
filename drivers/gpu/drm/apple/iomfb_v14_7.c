@@ -175,7 +175,8 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
  * The colour matrix methods are this image's, and so is the panel level
  * block the J613 qualified (brightness in nits, 500 at most here). Its swaps
- * keep zero timestamps as on the Airs. Every panel timing and the
+ * carry timestamps as on the other 14.7 ProMotion panels (T6030, J516C) so
+ * 120 Hz presentation does not cap at 60 fps. Every panel timing and the
  * display clock are logged for the first boots. Selected by the T8122 DCP
  * and the panel node the board device tree puts under it
  * (apple,panel-j504), not by the machine.
@@ -191,6 +192,7 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.panel_height = 1964,
 	.promotion = true,
 	.log_bringup = true,
+	.swap_timestamps = true,
 	.panel_nits = true,
 	.ctm_set = A(421),
 	.ctm_get = A(420),
