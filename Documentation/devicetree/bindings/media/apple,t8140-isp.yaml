@@ -98,6 +98,14 @@ properties:
       camera streams whether or not the indicator is shown. The indicator is
       software, not a privacy guarantee.
 
+  apple,center-stage:
+    type: boolean
+    description:
+      Optional. Present when the attached front camera module is a Center Stage
+      ultra-wide camera (named "<Mac model> Camera" by macOS rather than
+      "FaceTime HD Camera"). Allows the driver to advertise the right V4L2 card
+      name before deferred firmware start probes the sensor.
+
   sensor-presets:
     type: object
     description:

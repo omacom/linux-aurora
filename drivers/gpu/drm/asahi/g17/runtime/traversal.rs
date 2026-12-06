@@ -109,12 +109,10 @@ impl Backend {
     /// The command runs for one client at a time: it traces rays, or it is a render with mesh
     /// shading. Two clients' mesh renders in the GPU together lose whole mesh workgroups or give
     /// one view's primitives another view's per-primitive data; one after the other they are
-    /// correct. `aurora.g17_mesh_exclusion=0` lets mesh renders overlap again, for an A/B.
+    /// correct.
     fn exclusive(packet: &Packet) -> bool {
         packet.command.traces_rays()
-            || (packet.engine() == Engine::Render
-                && packet.command.mesh_output()
-                && mesh_exclusion())
+            || (packet.engine() == Engine::Render && packet.command.mesh_output())
     }
 
     /// Whether the command may be published from its submit ioctl: never one that runs for one
@@ -129,15 +127,4 @@ impl Backend {
         }
         packet.engine() != Engine::Compute || self.shared.traversal.idle()
     }
-}
-
-unsafe extern "C" {
-    fn asahi_g17_mesh_exclusion() -> u32;
-}
-
-/// `aurora.g17_mesh_exclusion` (g17/mesh_exclusion.c): renders with mesh shading run for one
-/// client at a time.
-fn mesh_exclusion() -> bool {
-    // SAFETY: Reads a module parameter; no other effect.
-    unsafe { asahi_g17_mesh_exclusion() != 0 }
 }

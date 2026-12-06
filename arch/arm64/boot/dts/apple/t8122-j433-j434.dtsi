@@ -70,7 +70,11 @@
 
 / {
 	sound: sound {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -85,8 +89,13 @@
 
 #include "isp-imx364.dtsi"
 
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp {
 	apple,platform-id = <10>;
+	apple,camera-indicator = <&dcp>;
 };
 
 #include "hwmon-fan-dual.dtsi"

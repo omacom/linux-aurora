@@ -1039,7 +1039,6 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 492 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_nub_spmi1>;
-			status = "disabled";
 		};
 
 		/* The AOP's SPMI bus (NFC controller). */
@@ -1763,8 +1762,9 @@
 			reg = <0x3 0x81080000 0x0 0x10000>,
 			      <0x3 0x81090000 0x0 0x10000>,
 			      <0x3 0x810a0000 0x0 0x4000>,
-			      <0x3 0x81100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
+			      <0x3 0x81100000 0x0 0x10000>,
+			      <0x3 0x81070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
 			iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
 			dma-coherent;
 		};

@@ -146,6 +146,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 443 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_isp_sys>;
+		/*
+		 * It keeps Linux's values through a wake that kept DRAM up,
+		 * but its address filter works again only once written.
+		 */
+		apple,restore-on-power-up;
 		/* As on the Neo: 3-level tables, the ISP fetches at vm-base
 		 * 0x10000000000 and the walk ignores the high bits. */
 		apple,dma-range = <0x0 0x0 0x8 0x0>;
@@ -212,6 +217,7 @@
 
 &isp {
 	apple,temporal-filter = <1>;
+	apple,center-stage;
 
 	/*
 	 * All presets scale from the binned sensor mode config 8 (3040x2880

@@ -64,6 +64,7 @@
 #define APR_RING_BYTES		SZ_128K
 #define APR_ENCODE_DESC_BYTES	0x180
 #define APR_DECODE_DESC_BYTES	0x100
+#define APR_RAW_DECODE_DESC_BYTES 0x80
 /* Kept for the encode descriptor tests and callers. */
 #define APR_DESC_BYTES		APR_ENCODE_DESC_BYTES
 
@@ -200,6 +201,15 @@ struct apr_decode_frame {
 	bool bottom_field_first;
 };
 
+struct apr_raw_decode_frame {
+	u32 width;
+	u32 height;
+	u32 stride;		/* bytes per half-res u16 plane, multiple of 64 */
+	u64 input;
+	u64 planes[4];		/* R, Gr, Gb, B plane DMA addresses */
+	u16 job_id;
+};
+
 struct apr_prores_info {
 	u32 frame_size;
 	u32 width;
@@ -214,6 +224,26 @@ struct apr_prores_info {
 	u8 primaries;
 	u8 transfer;
 	u8 matrix;
+};
+
+struct apr_raw_info {
+	u32 frame_size;
+	u32 header_size;
+	u32 width;
+	u32 height;
+	u32 nb_tw;
+	u32 nb_th;
+	u32 nb_tiles;
+	u32 tile_table_offset;
+	u32 tiles_offset;
+	u32 tiles_end;
+	u16 flags;
+	u16 sensel_range;
+	u16 lin_curve[8];
+	u8 qmat[64];
+	u8 version;
+	u8 bayer_pattern;
+	u8 tile_align;
 };
 
 /* Matrices are 8x8 in raster order, as carried in the ProRes frame header. */
@@ -231,8 +261,10 @@ u32 apr_slice_count(u32 width, u32 height, u32 log2_slice);
 int apr_build_desc(const struct apr_frame *f, u8 *desc);
 int apr_build_desc_v0(const struct apr_frame *f, u8 *desc);
 int apr_build_decode_desc(const struct apr_decode_frame *f, u8 *desc);
+int apr_build_raw_decode_desc(const struct apr_raw_decode_frame *f, u8 *desc);
 int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info);
 int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
+int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info);
 extern const struct apri_layout apri_t6041;
 extern const struct apri_layout apri_t6050;
 extern const struct apri_layout apri_t8132;
@@ -263,5 +295,8 @@ enum apr_done_id apr_job_id_check(u16 done_id, u16 next_id);
 bool apr_jobs_full(unsigned int jobs, unsigned int encodes);
 void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 		    u32 desc_bytes);
+
+struct vb2_v4l2_buffer;
+void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
 #endif

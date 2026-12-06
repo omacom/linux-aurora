@@ -63,9 +63,17 @@ struct dcp_v26_event {
 /* Called with the lock held. */
 static void link_fail(struct dcp_v26_link *link)
 {
+	struct dcp_v26_event *e, *next;
+
 	if (!link->failed)
 		dev_err(link->dev, "DCP link stopped; firmware buffers are kept until reboot\n");
 	link->failed = true;
+	/* Nothing dequeues events from a failed link. */
+	list_for_each_entry_safe(e, next, &link->events, list) {
+		list_del(&e->list);
+		kfree(e);
+	}
+	link->event_count = 0;
 	wake_up(&link->wait);
 }
 
@@ -115,6 +123,25 @@ void dcp_v26_link_fail(struct dcp_v26_link *link)
 	link_fail(link);
 	mutex_unlock(&link->lock);
 	complete(&link->ready);
+}
+
+/* Clears transient RPC/callback state before a warm restart; keeps the RPC mapping. */
+void dcp_v26_link_reset(struct dcp_v26_link *link)
+{
+	struct dcp_v26_event *e, *tmp;
+
+	mutex_lock(&link->lock);
+	list_for_each_entry_safe(e, tmp, &link->events, list) {
+		list_del(&e->list);
+		kfree(e);
+	}
+	link->event_count = 0;
+	link->callback_count = 0;
+	link->callback_depth = 0;
+	memset(link->calls, 0, sizeof(link->calls));
+	memset(link->callbacks, 0, sizeof(link->callbacks));
+	link->failed = false;
+	mutex_unlock(&link->lock);
 }
 
 bool dcp_v26_link_failed(struct dcp_v26_link *link)
@@ -409,6 +436,7 @@ int dcp_v26_link_pump(struct dcp_v26_link *link, unsigned long timeout,
 /*
  * Calls @tag and handles the callbacks that arrive until its reply, and, for
  * a non-zero @completion_id, until the swap-complete callback for that swap.
+ * A call that fails once submitted, including by timing out, stops the link.
  * Must not be called concurrently with itself or dcp_v26_link_pump(), except
  * from inside a callback handler.
  */
@@ -443,6 +471,10 @@ retry:
 			ret = dcp_v26_link_pump(link, 0, callback, cookie);
 			if (ret) {
 				kfree(packet);
+				/* The caller gives up on the session: stop queueing. */
+				mutex_lock(&link->lock);
+				link_fail(link);
+				mutex_unlock(&link->lock);
 				return ret;
 			}
 		}
@@ -450,6 +482,7 @@ retry:
 	mutex_lock(&link->lock);
 	nested = link->callback_depth != 0;
 	if (nested && !link->callback_count) {
+		link_fail(link);
 		mutex_unlock(&link->lock);
 		kfree(packet);
 		return -EPROTO;
@@ -471,8 +504,10 @@ retry:
 		struct dcp_v26_event *e = link_next_event(link, max_t(long, deadline - jiffies, 0));
 		struct apple_dcp_link_rpc_header *h;
 
-		if (IS_ERR(e))
-			return PTR_ERR(e);
+		if (IS_ERR(e)) {
+			ret = PTR_ERR(e);
+			goto abandon;
+		}
 		h = (void *)e->data;
 		if (e->kind == DCP_V26_EVENT_REPLY) {
 			if (replied || e->size != size || e->message != expected ||
@@ -494,9 +529,16 @@ retry:
 		}
 		kfree(e);
 		if (ret)
-			return ret;
+			goto abandon;
 		if (replied && (!completion_id || completed == completion_id))
 			return 0;
 	}
-	return -ETIMEDOUT;
+	ret = -ETIMEDOUT;
+abandon:
+	/* The firmware may still answer: queue nothing for a call nobody waits for. */
+	mutex_lock(&link->lock);
+	link->calls[nested].active = false;
+	link_fail(link);
+	mutex_unlock(&link->lock);
+	return ret;
 }

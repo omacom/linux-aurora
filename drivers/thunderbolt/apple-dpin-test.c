@@ -2,7 +2,6 @@
 /* Trace oracle transcribed from the worker at a3828b73e0ef. */
 #include <kunit/test.h>
 #include <linux/errno.h>
-#include <linux/of.h>
 
 #include "apple-dpin-platform.h"
 #include "apple-dpin-state.h"
@@ -340,44 +339,31 @@ static void apple_dpin_readiness_budgets(struct kunit *test)
 static void apple_dpin_qualification_profiles(struct kunit *test)
 {
 	const struct {
-		const char *soc;
 		const struct apple_dpin_policy *hw;
 		bool routes;
 		const struct apple_dpin_policy *expected;
 	} cases[] = {
-		{ "apple,t8103", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6000", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6001", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6002", &apple_dpin_m1, true, &apple_dpin_disabled },
-		{ "apple,t8112", &apple_dpin_m1, true, &apple_dpin_m1 },
-		{ "apple,t8112", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6020", &apple_dpin_m2, true, &apple_dpin_m2 },
-		{ "apple,t6021", &apple_dpin_m2, true, &apple_dpin_m2 },
-		{ "apple,t6020", &apple_dpin_m2, false, &apple_dpin_disabled },
-		{ "apple,t6021", &apple_dpin_m2, false, &apple_dpin_disabled },
-		{ "apple,t6022", &apple_dpin_m2, true, &apple_dpin_disabled },
-		{ "apple,t6030", &apple_dpin_m3, true, &apple_dpin_m3 },
-		{ "apple,t6031", &apple_dpin_m3, true, &apple_dpin_disabled },
-		{ "apple,t8132", &apple_dpin_m4, true, &apple_dpin_m4 },
-		{ "apple,t8132", &apple_dpin_m4, false, &apple_dpin_m4 },
-		{ "apple,t6050", &apple_dpin_m5, true, &apple_dpin_m5 },
-		{ "apple,t6050", &apple_dpin_m5, false, &apple_dpin_m5 },
-		{ "apple,unknown", &apple_dpin_m1, true, &apple_dpin_disabled },
+		/* t8103, t8112, t600x: single-stream flow, wiring not needed */
+		{ &apple_dpin_m1, false, &apple_dpin_m1 },
+		{ &apple_dpin_m1, true, &apple_dpin_m1 },
+		/* t602x: two streams paired with two pipelines need both wired */
+		{ &apple_dpin_m2, true, &apple_dpin_m2 },
+		{ &apple_dpin_m2, false, &apple_dpin_disabled },
+		/* t6030, t8122 */
+		{ &apple_dpin_m3, true, &apple_dpin_m3 },
+		{ &apple_dpin_m3, false, &apple_dpin_m3 },
+		{ &apple_dpin_m4, false, &apple_dpin_m4 },
+		{ &apple_dpin_m5, true, &apple_dpin_m5 },
+		/* a router whose DP IN is not known to work */
+		{ &apple_dpin_disabled, true, &apple_dpin_disabled },
 	};
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].soc,
-			.length = strlen(cases[i].soc) + 1,
-		};
-		struct device_node root = { .properties = &compatible };
-		const struct apple_dpin_policy *policy;
-
-		policy = apple_dpin_policy_select(cases[i].hw, &root, cases[i].routes);
-		KUNIT_EXPECT_PTR_EQ(test, policy, cases[i].expected);
-	}
-	KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(&apple_dpin_m1, NULL, true),
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(cases[i].hw,
+								   cases[i].routes),
+				    cases[i].expected);
+	KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(NULL, true),
 			    &apple_dpin_disabled);
 }
 

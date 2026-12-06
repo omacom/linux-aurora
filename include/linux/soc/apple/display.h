@@ -58,12 +58,22 @@ static inline bool apple_dcp_image_v27_2(const struct device_node *np,
  * from the ADT's /arm-io/disp0): the firmware-27 backend's, not the M4
  * 26.6.2 one's. Keyed on the processor, the image and the handoff, so a main
  * DCP a boot loader leaves running idle (a Mac mini's) is never adopted.
+ * If the boot loader published apple,t8132-dcp-firmware-ready, require it
+ * to be 1; absent keeps compatibility with older loaders.
  */
 static inline bool apple_t8132_dcp_v27_2(const struct device_node *np)
 {
-	return apple_dcp_image_v27_2(np, "apple,t8132-dcp",
-				     APPLE_T8132_DCP_26B123_UUID) &&
-	       of_property_present(np, "apple,clock-ids");
+	u32 ready = 1;
+
+	if (!apple_dcp_image_v27_2(np, "apple,t8132-dcp",
+				   APPLE_T8132_DCP_26B123_UUID) ||
+	    !of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_property_present(np, "apple,t8132-dcp-firmware-ready") &&
+	    (of_property_read_u32(np, "apple,t8132-dcp-firmware-ready", &ready) ||
+	     ready != 1))
+		return false;
+	return true;
 }
 
 static inline bool apple_t6041_dcp_any_v27_2(const struct device_node *np,
@@ -143,6 +153,53 @@ static inline bool apple_t8122_dcpext_v27_2(const struct device_node *np)
 
 	dcp = of_find_compatible_node(NULL, NULL, "apple,t8122-dcp");
 	internal = apple_t8122_dcpext_v27_2_for_internal(np, dcp);
+	of_node_put(dcp);
+	return internal;
+}
+
+/* T6031 DCP image shipped with macOS 27.2 (26B123). */
+#define APPLE_T6031_DCP_26B123_UUID "0C885956-0484-36CA-97D6-0255FA2D4F9E"
+
+/* The T6031 internal display processor, handed over on the 27.2 image. */
+static inline bool apple_t6031_dcp_v27_2(const struct device_node *np)
+{
+	return apple_dcp_image_v27_2(np, "apple,t6031-dcp",
+				     APPLE_T6031_DCP_26B123_UUID);
+}
+
+/*
+ * A T6031 external display processor on the 27.2 image. It shares the internal
+ * processor's image (__TEXT); it qualifies when its own firmware version and
+ * compatibility are 27.2.0 and the internal DCP was handed over on 27.2.
+ */
+static inline bool
+apple_t6031_dcpext_v27_2_for_internal(const struct device_node *np,
+				      const struct device_node *internal_dcp)
+{
+	u32 fw[3], compat[3];
+
+	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext") ||
+	    of_property_count_u32_elems(np, "apple,firmware-version") != 3 ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != 3 ||
+	    of_property_read_u32_array(np, "apple,firmware-version", fw, 3) ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", compat, 3) ||
+	    fw[0] != 27 || fw[1] != 2 || fw[2] != 0 ||
+	    compat[0] != 27 || compat[1] != 2 || compat[2] != 0)
+		return false;
+
+	return apple_t6031_dcp_v27_2(internal_dcp);
+}
+
+static inline bool apple_t6031_dcpext_v27_2(const struct device_node *np)
+{
+	struct device_node *dcp;
+	bool internal;
+
+	if (!np || !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return false;
+
+	dcp = of_find_compatible_node(NULL, NULL, "apple,t6031-dcp");
+	internal = apple_t6031_dcpext_v27_2_for_internal(np, dcp);
 	of_node_put(dcp);
 	return internal;
 }

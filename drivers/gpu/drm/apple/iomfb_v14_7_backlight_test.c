@@ -95,7 +95,7 @@ static void v14_bl_swap_unchanged_without_level(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, swap);
 	KUNIT_ASSERT_NOT_NULL(test, plain);
-	dcp_v14_encode_surface(surface, 3456 * 4, 3456, 2160, true);
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_BGRA, 3456 * 4, 3456, 2160, true);
 	dcp_v14_encode_swap(plain, 7, DCP_V14_BLACK, surface, 0x100000000ULL, 3456, 2160, 74,
 			    DCP_V14_LAYER);
 	dcp_v14_encode_swap(swap, 7, DCP_V14_BLACK, surface, 0x100000000ULL, 3456, 2160, 74,
@@ -343,6 +343,8 @@ static struct v14_bl_fixture v14_bl_fixture(struct kunit *test,
 	f.v14->dcp = f.dcp;
 	f.v14->started = true;
 	mutex_init(&f.v14->lock);
+	/* As at bind: the session's link, with no RTKit behind it. */
+	dcp_v14_link_init(&f.v14->link, dev, NULL);
 	INIT_DELAYED_WORK(&f.v14->backlight_work, dcp_v14_backlight_work);
 	spin_lock_init(&f.v14->bl_gate_lock);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_bl_fixture_stop, f.v14), 0);

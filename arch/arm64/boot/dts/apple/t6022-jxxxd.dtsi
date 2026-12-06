@@ -283,3 +283,72 @@
 		/* 6: DP1 */
 	};
 };
+
+/* Keep die-0 ATC common domains always-on across all T6022 boards. */
+&ps_atc0_common {
+	apple,always-on;
+};
+
+&ps_atc1_common {
+	apple,always-on;
+};
+
+&ps_atc2_common {
+	apple,always-on;
+};
+
+&ps_atc3_common {
+	apple,always-on;
+};
+
+/*
+ * Shared die-0 external display clocks and Type-C DP PHY / display crossbar
+ * wiring for dcpext2 (0x48dc00000, crossbar state 4) and dcpext3 (0x50dc00000,
+ * crossbar state 6) over die-0 atcphy0..3. Matches t6021-display2.dtsi and
+ * t6022-j475d.dts; both DCPs remain disabled on J180d.
+ */
+/ {
+	clk_dispext2: clock-dispext2 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext2";
+	};
+
+	clk_dispext3: clock-dispext3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext3";
+	};
+};
+
+&die0 {
+	dcp@48dc00000 {
+		clocks = <&clk_dispext2>;
+		apple,connector-type = "USB-C";
+		apple,dptx-phy = <1>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+		       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2", "typec3";
+		mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+			       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+		mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		apple,typec-mux-indices = <4 4 4 4>;
+		apple,typec-dptx-phys = <0 1 2 3>;
+	};
+
+	dcp@50dc00000 {
+		clocks = <&clk_dispext3>;
+		apple,connector-type = "USB-C";
+		apple,dptx-phy = <1>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+		       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2", "typec3";
+		mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+			       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+		mux-control-names = "typec0", "typec1", "typec2", "typec3";
+		apple,typec-mux-indices = <6 6 6 6>;
+		apple,typec-dptx-phys = <0 1 2 3>;
+	};
+};

@@ -38,8 +38,10 @@ root, and never adds the record to Linux's list. See XART-SAFETY.md.
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -47,7 +49,10 @@ import time
 import zlib
 
 ALLOW = "/var/lib/aurora-sep-xart-allow-once.bin"
-CONTAINER = "/dev/disk/by-partlabel/iBootSystemContainer"
+ISC_PARTITION_NAME = "iBootSystemContainer"
+ANS_DRIVER = "nvme-apple"
+SYS_BLOCK = Path("/sys/class/block")
+DEV_ROOT = Path("/dev")
 GL_SIZE = 0x600000
 ROLLBACK = "/var/lib/aurora-rollback"
 HOST_FILES = (
@@ -153,16 +158,112 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def _parse_uevent(path):
+    props = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return props
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+    return props
+
+
+def _is_ans_internal(block_device):
+    """True iff the nearest platform-bus ancestor is bound to nvme-apple."""
+    try:
+        cur = block_device.resolve()
+    except OSError:
+        return False
+    while cur.parent != cur:
+        cur = cur.parent
+        subsystem = cur / "subsystem"
+        if not subsystem.exists():
+            continue
+        try:
+            subsys_name = subsystem.resolve().name
+        except OSError:
+            continue
+        if subsys_name != "platform":
+            continue
+        driver = cur / "driver"
+        if not driver.exists():
+            return False
+        try:
+            return driver.resolve().name == ANS_DRIVER
+        except OSError:
+            return False
+    return False
+
+
+def find_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    """Locate iBootSystemContainer below the embedded ANS NVMe controller.
+
+    Mirrors drivers/soc/apple/store_shim.c so a same-label USB or PCIe decoy
+    cannot hijack /dev/disk/by-partlabel/iBootSystemContainer.
+    """
+    sys_block = Path(sys_block)
+    dev_root = Path(dev_root)
+    try:
+        entries = sorted(sys_block.iterdir())
+    except OSError as error:
+        raise ValueError(f"cannot inspect {sys_block}: {error}") from error
+    for entry in entries:
+        props = _parse_uevent(entry / "uevent")
+        if props.get("DEVTYPE") != "partition":
+            continue
+        if props.get("PARTNAME") != ISC_PARTITION_NAME:
+            continue
+        if not _is_ans_internal(entry):
+            continue
+        devname = props.get("DEVNAME", entry.name)
+        if devname.startswith("/dev/"):
+            devname = devname[5:]
+        if not devname or "/" in devname or devname in (".", ".."):
+            continue
+        device = dev_root / devname
+        if not device.exists():
+            continue
+        rdev = None
+        if "MAJOR" in props and "MINOR" in props:
+            try:
+                rdev = (int(props["MAJOR"]), int(props["MINOR"]))
+            except ValueError:
+                rdev = None
+        return device, rdev
+    raise ValueError(f"no {ISC_PARTITION_NAME} partition found below {ANS_DRIVER}")
+
+
+def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    device, rdev = find_internal_isc(sys_block=sys_block, dev_root=dev_root)
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            raise ValueError(f"{device} is not a block device")
+        if rdev is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
+            raise ValueError(f"{device} changed device number before open")
+    except Exception:
+        os.close(fd)
+        raise
+    return device, fd
+
+
 def backup(log):
     m = BASE.search(log)
     if not m:
         die("the driver did not report the gigalocker's location this boot; is apple_sep loaded?")
     base = int(m.group(1), 16)
+    try:
+        container, fd = open_internal_isc()
+    except (OSError, ValueError) as error:
+        die(f"cannot open internal {ISC_PARTITION_NAME}: {error}")
     dest = os.path.join(ROLLBACK, time.strftime("sep-policy-change-%Y%m%d-%H%M%S"))
     os.makedirs(dest, mode=0o700)
     # Read the extent twice: the enclave may write between the reads, and a
     # torn copy is worse than none.
-    fd = os.open(CONTAINER, os.O_RDONLY)
     try:
         first = os.pread(fd, GL_SIZE, base)
         second = os.pread(fd, GL_SIZE, base)
@@ -173,7 +274,7 @@ def backup(log):
     with open(os.path.join(dest, "gigalocker.gl"), "wb") as f:
         f.write(first)
     with open(os.path.join(dest, "gigalocker.base"), "w") as f:
-        f.write(f"{CONTAINER} byte offset {base:#x}, {GL_SIZE:#x} bytes\n")
+        f.write(f"{container} byte offset {base:#x}, {GL_SIZE:#x} bytes\n")
     for path in HOST_FILES:
         if os.path.exists(path):
             shutil.copy2(path, dest)

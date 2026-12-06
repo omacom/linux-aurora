@@ -57,6 +57,7 @@ pub(crate) mod glue {
 
     extern "C" {
         fn asahi_g15_sha256(data: *const u8, len: usize, out: *mut u8);
+        fn asahi_g15_current_comm(buf: *mut core::ffi::c_char, len: usize);
         fn asahi_g15_board() -> bool;
         fn asahi_g15_machine(compatible: *const core::ffi::c_char) -> bool;
         fn asahi_g15_hold_power(dev: *mut core::ffi::c_void);
@@ -83,6 +84,14 @@ pub(crate) mod glue {
         // SAFETY: `data` is valid for its length and `out` holds the 32-byte digest.
         unsafe { asahi_g15_sha256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
         out
+    }
+
+    /// Snapshot of `current->group_leader->comm` via `get_task_comm()`.
+    pub(crate) fn current_comm() -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        // SAFETY: `buf` is valid for a 16-byte NUL-terminated write.
+        unsafe { asahi_g15_current_comm(buf.as_mut_ptr().cast(), buf.len()) };
+        buf
     }
 
     /// A J514S/J516S T6030 board (`apple_pmp_t6030_board()`).
@@ -448,7 +457,7 @@ impl Orphan {
     /// Drains the receive rings, if they exist.
     pub(crate) fn drain(&mut self) -> Result {
         if let Some(channels) = &mut self.channels {
-            channels.drain_rings(&self.session.dev, &mut self.events)?;
+            channels.drain_rings(&self.session.dev, &mut self.events, super::engine::now_ns())?;
         }
         Ok(())
     }
@@ -573,7 +582,7 @@ fn run(
         if magic == runtime::READY_MAGIC && ready == 1 {
             break;
         }
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if start.elapsed() > Delta::from_millis(2000) {
             let (magic, ready) = init.readiness()?;
@@ -595,7 +604,7 @@ fn run(
         ready
     );
     devctl_op(session, channels, events, init, devctl::IMPORT_GLOBALS)?;
-    channels.drain_rings(&dev, events)?;
+    channels.drain_rings(&dev, events, super::engine::now_ns())?;
     dev_info!(
         dev,
         "M3: firmware accepted owned initdata and device controls\n"

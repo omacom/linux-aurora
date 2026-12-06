@@ -65,9 +65,9 @@ properties:
           Signed root-key container, for sensors whose enclave session needs
           one.
     description:
-      Per-device factory data written at manufacture, so neither
-      redistributable nor derivable from the compatible; the board
-      description has to name it.
+      Optional per-device factory data written at manufacture, so neither
+      redistributable nor derivable from the compatible. When omitted, the
+      driver falls back to its default blob names.
 
   spi-cpha: true
 
@@ -76,7 +76,6 @@ properties:
 required:
   - compatible
   - reg
-  - firmware-name
 
 oneOf:
   - required:

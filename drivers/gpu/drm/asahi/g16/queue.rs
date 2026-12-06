@@ -10,8 +10,9 @@
 //! process (such as a compositor). It reserves no hardware graph or execution context.
 //! QUEUE_CREATE validates
 //! `usc_exec_base` (4 GiB aligned, the window inside the user range) and refuses a failed VM or
-//! GPU (EIO); HIGH/REALTIME are refused by the shared `file.rs`. `render_scs_layout` (the
-//! largest ray-query scratch layouts of the queue's render stages) is reserved at creation:
+//! GPU (EIO); REALTIME is refused by `file.rs` and HIGH requires authorization.
+//! `render_scs_layout` (the largest ray-query scratch layouts of the queue's render stages) is
+//! reserved at creation:
 //! EINVAL for a malformed layout, E2BIG beyond the largest SCS-capable UMA pool; a render
 //! whose scratch exceeds the reservation is refused (EINVAL), as on the M4 Pro. The
 //! reservation also sizes the SCS-capable render pools its VM creates for it
@@ -41,7 +42,6 @@ use super::{
     fence::{InputFences, Syncs, Timeline},
     hw,
     job::{Job, Scheduler},
-    params,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -49,8 +49,8 @@ use crate::{file, mmu};
 
 /// Per-queue state the engine reads.
 pub(crate) struct QueueState {
-    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (MEDIUM 2,
-    /// LOW 3; `file.rs` refuses HIGH and REALTIME). Smaller is served first.
+    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (HIGH 1,
+    /// MEDIUM 2, LOW 3; `file.rs` refuses REALTIME). Smaller is served first.
     pub(crate) priority: u32,
     /// Completed stage time of the DRM file that created this queue (deduplicated per file).
     pub(crate) usage: Arc<crate::usage::Client>,
@@ -212,10 +212,6 @@ impl Queue {
         if gpu.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
-            return Err(EIO);
-        }
         let credit = QueueCredit::acquire(&usage)?;
         let timeline = Timeline::new()?;
         let scheduler = Scheduler::new(&gpu.shared.dev)?;
@@ -236,6 +232,12 @@ impl Queue {
             GFP_KERNEL,
         )?;
         let proof = command::SpanProof::new_boxed()?;
+        // Bind an idle VM only after every fallible queue resource check and
+        // allocation has succeeded so a refused first queue leaves the VM idle.
+        let vm_state = vm::lookup(gpu, &vm)?;
+        if vm_state.status.get() != 0 {
+            return Err(EIO);
+        }
         Ok(Self {
             scheduler,
             state,
@@ -263,16 +265,8 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = if self.cfg.gpu_generation < 16 {
-            command::parse_stream_for(
-                bytes,
-                params::early_tiling(),
-                self.cfg.num_clusters,
-                self.cfg.gpu_generation,
-            )?
-        } else {
-            command::parse_stream(bytes, params::early_tiling())?
-        };
+        let parsed =
+            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -308,7 +302,13 @@ impl Queue {
         let hints = super::resources::PrepareHints {
             expand_compute_ext: self.shared.base_compute_quarantined.load(Ordering::Acquire),
             quarantined_compute_mask: self.shared.quarantined_compute_mask.load(Ordering::Acquire),
-            expand_render_ext: self.shared.base_render_quarantined.load(Ordering::Acquire),
+            quarantined_compute_uma_mask: self
+                .shared
+                .quarantined_compute_uma_mask
+                .load(Ordering::Acquire),
+            next_compute_uma_slot: &self.shared.next_compute_uma_slot,
+            compute_uma_slot_users: &self.shared.compute_uma_slot_users,
+            quarantined_render_mask: self.shared.quarantined_render_mask.load(Ordering::Acquire),
             quarantined_pb_mask: self.shared.quarantined_pb_mask.load(Ordering::Acquire),
             next_pb_slot: &self.shared.next_pb_slot,
             active_render_vms: &self.shared.active_render_vms,

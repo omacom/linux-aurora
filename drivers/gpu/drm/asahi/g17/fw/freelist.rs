@@ -17,6 +17,14 @@ pub(crate) const RENDER_BLOCKS: usize = 44;
 /// yield 96 blocks on 32-core T6041 and scale linearly on larger parts.
 pub(crate) const MULTI_CLUSTER_RENDER_BLOCKS_PER_CORE: usize = 3;
 pub(crate) const COMPUTE_BLOCKS: usize = 21;
+/// Minimum compute pool per active USC core (in 1 MiB blocks).
+///
+/// Each enabled core draws from the shared compute free list for SCS
+/// traversal and private-memory allocations. Three blocks per enabled core
+/// (floored at [`COMPUTE_BLOCKS`]) keep 21 blocks on 5-core A18 Pro, give
+/// 48/60 blocks on 16/20-core T6040 and 96 on 32-core T6041, and preserve
+/// any larger static floor (such as 40-core T6041's 160 blocks).
+pub(crate) const COMPUTE_BLOCKS_PER_CORE: usize = 3;
 
 /// Render reserves eight run words per block; compute packs runs consecutively.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

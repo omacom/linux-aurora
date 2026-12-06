@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <kunit/test.h>
 #include <linux/module.h>
+#include <linux/vmalloc.h>
 
 #include "ane_h16_boot_data.h"
 
@@ -58,6 +59,10 @@ struct ane_h16_sim {
 	bool wrong_table;
 	bool stale_table;
 	bool no_clear;
+	/* The table was published (DONE); host READY writes to SCRATCH3 after it. */
+	bool table_published;
+	u32 scratch3_ready_writes;
+	u32 scratch3_early_writes;
 	bool no_startup_reply;
 	bool shared_pending;
 	bool shared_replied;
@@ -264,7 +269,13 @@ static void sim_write32(void *ctx, enum ane_h16_window w, u32 off, u32 value)
 				s->scratch[0] = lower_32_bits(address);
 				s->scratch[1] = upper_32_bits(address);
 			}
+			s->table_published = true;
 			s->scratch[7] = f->ready;
+		}
+		if (cell == 3 && value == f->ready) {
+			s->scratch3_ready_writes++;
+			if (!s->table_published)
+				s->scratch3_early_writes++;
 		}
 		if (cell == 3 && value == f->ready && !s->no_clear)
 			s->scratch[3] = 0;
@@ -892,6 +903,8 @@ static void ane_h16_startup_restart_budget_test(struct kunit *test)
 	sim_use_restart(s, 4, 2);
 	KUNIT_EXPECT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, s->boot.restarts, 2U);
+	/* ops->restart sees which restart it is, for its wait. */
+	KUNIT_EXPECT_EQ(test, s->boot.restart_attempt, 2U);
 	KUNIT_EXPECT_EQ(test, s->power_cycles, 2U);
 	KUNIT_EXPECT_TRUE(test, s->boot.quarantined);
 	KUNIT_EXPECT_EQ(test, s->quarantines, 1U);
@@ -1338,6 +1351,176 @@ static void ane_h16_t8122_no_ce_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->dapf_writes, 25U);
 }
 
+/*
+ * H14 (T8112) 27.2: the legacy engine writes before RUN, the H14 init block
+ * words (TEXT DVA, config span of TEXT + DATA, heap floor, nap bit), the
+ * H16 boot ACK in the order macOS 27.2 uses on the J473 (READY to SCRATCH3
+ * after the table is published, the firmware clears it), and DVA|1 FREE.
+ */
+static void sim_use_t8112(struct ane_h16_sim *s)
+{
+	s->build = ane_h14_build_t8112_26b123;
+	s->mmio = ane_h14_mmio_t8112[0];
+	s->dart_params = 0x24240101;
+	s->soc.h16_mmio = ane_h14_mmio_t8112;
+	s->soc.h16_mmio_count = ARRAY_SIZE(ane_h14_mmio_t8112);
+	s->soc.dapf_count = 4;
+	s->soc.dapf_offset = 0x4000;
+	s->soc.has_xl = false;
+	s->soc.scratch = 0x1840048;
+	s->soc.doorbell = 0x1844000;
+	s->soc.irq_status = 0x184c000;
+	s->soc.irq_ack = 0x1850000;
+	s->soc.preload_dva[0] = 0x800000000;
+	s->soc.preload_dva[1] = 0x8000d8000;
+	s->soc.chip_family = 14;
+	s->ce_timeout = true;
+	s->expect_tuning = ARRAY_SIZE(ane_h14_engine_t8112);
+	/* The J473's requests: 8 channels, IPC 0xc441 bytes, a 15 MiB heap. */
+	s->channel_request = 8;
+	s->ipc_request = 0xc440;
+	s->heap_request = 0xf00000;
+}
+
+static void ane_h16_t8112_boot_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+	unsigned int i;
+	u8 *p;
+
+	sim_use_t8112(s);
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_EXPECT_EQ(test, s->tuning_writes, (u32)ARRAY_SIZE(ane_h14_engine_t8112));
+	for (i = 0; i < ARRAY_SIZE(ane_h14_engine_t8112); i++)
+		KUNIT_EXPECT_EQ(test, s->engine[ane_h14_engine_t8112[i].offset / 4],
+				ane_h14_engine_t8112[i].value);
+	KUNIT_EXPECT_EQ(test, s->ce_ack, 0ULL);
+	KUNIT_EXPECT_EQ(test, s->scratch3_ready_writes, 1U);
+	KUNIT_EXPECT_EQ(test, s->scratch3_early_writes, 0U);
+	KUNIT_EXPECT_EQ(test, s->scratch[3], 0U);
+	KUNIT_EXPECT_EQ(test, s->command_count, 4U);
+	KUNIT_EXPECT_TRUE(test, s->boot.transport.allow_free);
+	KUNIT_EXPECT_FALSE(test, s->boot.transport.native_free);
+	/* Five DAPF writes per record, four records. */
+	KUNIT_EXPECT_EQ(test, s->dapf_writes, 20U);
+	KUNIT_EXPECT_EQ(test, s->boot.pool.dva, 0x8008f0000ULL);
+	KUNIT_EXPECT_EQ(test, s->boot.ipc.dva, 0x80093c000ULL);
+	KUNIT_EXPECT_EQ(test, s->boot.ipc.size, (size_t)0x10000);
+	KUNIT_EXPECT_EQ(test, s->boot.heap.dva, 0x800950000ULL);
+	KUNIT_EXPECT_EQ(test, s->boot.heap.size, (size_t)0xf00000);
+	/* The init block opens the pool, as the legacy H14 boot publishes it. */
+	KUNIT_EXPECT_EQ(test, s->build.init_offset, 0U);
+	p = (u8 *)s->boot.pool.cpu;
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p), 0x800000000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 8), 0x80093c000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x10), 0x6ec000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x18), 0x10000000ULL - 0x6ec000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x20), 0x800950000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x28), 0xf00000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x50), 0xc441ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x58), 0x8008f0000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x60), 0x40000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(p + 0x68), 64U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(p + 0x6c + 0x84), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(p + 0x12c), 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(p + 0x30), 0ULL);
+	/* The firmware tail ends where the pool begins, no later. */
+	KUNIT_EXPECT_LE(test, 0x800000000ULL + s->build.tail_end, s->build.pool_dva);
+	KUNIT_EXPECT_GT(test, s->build.tail_end, s->build.config_span);
+}
+
+/* A heap request below 16 KiB is raised to the floor, as the legacy H14 boot did. */
+static void ane_h16_t8112_heap_floor_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	sim_use_t8112(s);
+	s->heap_request = 0x100;
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_EXPECT_EQ(test, s->boot.heap.size, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64((u8 *)s->boot.pool.cpu + 0x28), (u64)SZ_16K);
+}
+
+/* No heap request: no heap surface, the floor stays unused. */
+static void ane_h16_t8112_no_heap_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	sim_use_t8112(s);
+	s->heap_request = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), 0);
+	KUNIT_EXPECT_NULL(test, s->boot.heap.cpu);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64((u8 *)s->boot.pool.cpu + 0x28), 0ULL);
+}
+
+/* A firmware that never clears the READY the host wrote to SCRATCH3 times out. */
+static void ane_h16_t8112_ack_timeout_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	sim_use_t8112(s);
+	s->no_clear = true;
+	KUNIT_EXPECT_EQ(test, ane_h16_run(&s->boot, ANE_H16_BOOT), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->scratch3_ready_writes, 1U);
+	KUNIT_EXPECT_EQ(test, s->scratch3_early_writes, 0U);
+	KUNIT_EXPECT_TRUE(test, s->boot.quarantined);
+	KUNIT_EXPECT_EQ(test, s->command_count, 0U);
+}
+
+/* A DART revision outside the T8112 table is refused before any write. */
+static void ane_h16_t8112_revision_test(struct kunit *test)
+{
+	struct ane_h16_sim *s = test->priv;
+
+	sim_use_t8112(s);
+	s->dart_params = 0x2a2a0202;
+	KUNIT_EXPECT_EQ(test, ane_h16_run(&s->boot, ANE_H16_STARTUP), -ENODEV);
+	KUNIT_EXPECT_EQ(test, s->tuning_writes, 0U);
+	KUNIT_EXPECT_EQ(test, s->dapf_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, s->boot.ran);
+}
+
+/*
+ * The J473 27.2 pin: its cells frame a preload of the J473 shape (tag at
+ * value - 8, width at value - 4), the mutable ones normalize, and a preload
+ * other than the measured one is refused.
+ */
+static void ane_h16_t8112_preload_rule_test(struct kunit *test)
+{
+	const struct ane_h16_preload_rule *r = &ane_h14_preload_26b123_j473;
+	u8 *text = kunit_kzalloc(test, r->text_size, GFP_KERNEL);
+	u8 *data = vzalloc(r->data_size);
+	u8 digest[SHA256_DIGEST_SIZE], again[SHA256_DIGEST_SIZE];
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, text);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_EXPECT_PTR_EQ(test, ane_t8112_profiles_26b123[0].preload, r);
+	for (i = 0; i < r->cell_count; i++) {
+		memcpy(data + r->cells[i].value - 8, r->cells[i].tag, 4);
+		put_unaligned_le32(r->cells[i].width, data + r->cells[i].value - 4);
+	}
+	KUNIT_EXPECT_EQ(test, ane_h16_preload_digest(r, text, r->text_size, data,
+						     r->data_size, digest), 0);
+	/* GKTS and ECAP change on every boot: the digest does not. */
+	memset(data + 0x6330, 0x5a, 8);
+	memset(data + 0x6423, 0xa5, 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_preload_digest(r, text, r->text_size, data,
+						     r->data_size, again), 0);
+	KUNIT_EXPECT_MEMEQ(test, digest, again, sizeof(digest));
+	KUNIT_EXPECT_EQ(test, ane_h16_preload_validate(r, text, r->text_size, data,
+						       r->data_size), -ENOEXEC);
+	/* A fixed cell, or a moved tag, is not this build. */
+	data[0x6555] ^= 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_preload_digest(r, text, r->text_size, data,
+						     r->data_size, again), 0);
+	KUNIT_EXPECT_MEMNEQ(test, digest, again, sizeof(digest));
+	data[0x6330 - 8] ^= 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_preload_digest(r, text, r->text_size, data,
+						     r->data_size, again), -ENOEXEC);
+	vfree(data);
+}
+
 /* The T8132 boots with its own engine writes only: no XL or C1PPT. */
 static void ane_h16_t8132_tunables_test(struct kunit *test)
 {
@@ -1423,6 +1606,12 @@ static struct kunit_case ane_h16_boot_cases[] = {
 	KUNIT_CASE(ane_h16_dapf_five_readback_test),
 	KUNIT_CASE(ane_h16_no_xl_test),
 	KUNIT_CASE(ane_h16_t8122_no_ce_test),
+	KUNIT_CASE(ane_h16_t8112_boot_test),
+	KUNIT_CASE(ane_h16_t8112_no_heap_test),
+	KUNIT_CASE(ane_h16_t8112_ack_timeout_test),
+	KUNIT_CASE(ane_h16_t8112_heap_floor_test),
+	KUNIT_CASE(ane_h16_t8112_revision_test),
+	KUNIT_CASE(ane_h16_t8112_preload_rule_test),
 	KUNIT_CASE(ane_h16_t8132_tunables_test),
 	KUNIT_CASE(ane_h16_t8132_locked_test),
 	KUNIT_CASE(ane_h16_t8132_locked_strobe_test),

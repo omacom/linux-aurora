@@ -30,16 +30,16 @@ impl G18GraphicsMemory {
             _ => return Err(EINVAL),
         };
         if !uat.is_t8152_geometry() || mmu::UAT_PGSZ != payload::PAGE_BYTES { return Err(ENODEV); }
-        let firmware = match Firmware::request(name, dev.as_ref().as_ref()) {
-            Ok(firmware) => firmware,
-            // Stage 10 executes no capture bytes: every application command
-            // is rebuilt from Mesa's parameters. It needs only the colour-a
-            // page layout, which is mapped here with zeroed contents.
-            Err(e) if e == ENOENT && profile == 1
-                && crate::g18::params::g18_initdata_test.value() == 10 =>
-                return Self::layout_only(dev, uat),
-            Err(e) => return Err(e),
-        };
+        // Stage 10 executes no capture bytes: every application command is
+        // rebuilt from Mesa's parameters. It needs only the colour-a page
+        // layout, mapped here with zeroed contents, so skip requesting the
+        // capture file (which otherwise logs a spurious firmware-load error).
+        if profile == 1
+            && crate::g18::params::g18_initdata_test.value() == crate::g18::boot::STAGE_DRM
+        {
+            return Self::layout_only(dev, uat);
+        }
+        let firmware = Firmware::request(name, dev.as_ref().as_ref())?;
         let input = payload::GraphicsPayload::parse(firmware.data()).map_err(|_| EINVAL)?;
         if input.capture() as u32 != profile { return Err(EINVAL); }
         let (context, aliases, pages) = Self::map_pages(dev, uat,

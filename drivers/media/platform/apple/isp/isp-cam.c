@@ -70,7 +70,8 @@ static const struct isp_setfile isp_setfiles[] = {
 	[ISP_IMX514_2820_04] = {0x514, "imx514", 0x28200405, "apple/isp_2820_04XX.dat", 0xa198},
 	[ISP_IMX558_1921_01] = {0x558, "imx558", 0x19210106, "apple/isp_1921_01XX.dat", 0xad40,
 				0, ISP_TEMPORAL_FILTER_OFF},
-	[ISP_IMX558_1922_02] = {0x558, "imx558", 0x19220201, "apple/isp_1922_02XX.dat", 0xad40},
+	[ISP_IMX558_1922_02] = {0x558, "imx558", 0x19220201, "apple/isp_1922_02XX.dat", 0xad40,
+				0, ISP_TEMPORAL_FILTER_OFF},
 	[ISP_IMX558_1925_03] = {0x558, "imx558", 0x19250306, "apple/isp_1925_03XX.dat", 0xcbc0,
 				0xcba6, ISP_TEMPORAL_FILTER_OFF},
 	[ISP_IMX603_7920_01] = {0x603, "imx603", 0x79200109, "apple/isp_7920_01XX.dat", 0xad2c},
@@ -97,20 +98,36 @@ static const struct isp_setfile isp_setfiles[] = {
 	[ISP_IMX913_7523_01] = {0x913, "imx913", 0x75230107, "apple/isp_7523_01XX.dat", 0x247f8},
 	[ISP_IMX958_2224_01] = {0x958, "imx958-uw", 0x22240106, "apple/isp_2224_01XX.dat", 0x6ff4,
 				0, ISP_TEMPORAL_FILTER_BAND0, -156},
+	[ISP_IMX958_2226_01] = {0x958, "imx958-uw", 0x22260101, "apple/isp_2226_01XX.dat", 0x7024,
+				0, ISP_TEMPORAL_FILTER_BAND0, -156},
 	[ISP_VD56G0_6221_01] = {0xd56, "vd56g0", 0x62210102, "apple/isp_6221_01XX.dat", 0x1b80},
 	[ISP_VD56G0_6222_01] = {0xd56, "vd56g0", 0x62220102, "apple/isp_6222_01XX.dat", 0x1b80},
 };
 // clang-format on
 
+/*
+ * Base setfile to try when a platform-specific variant is absent from an
+ * older firmware extraction on disk.
+ */
+static enum isp_sensor_id isp_setfile_fallback(enum isp_sensor_id id)
+{
+	switch (id) {
+	case ISP_IMX558_1922_02:
+		return ISP_IMX558_1921_01;
+	case ISP_IMX958_2226_01:
+		return ISP_IMX958_2224_01;
+	default:
+		return id;
+	}
+}
+
 static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	u32 platform = isp->platform_id;
 	enum isp_sensor_id id;
 	int err = 0;
 
-	/* TODO need more datapoints to figure out the sub-versions
-	 * Defaulting to 1st release for now, the calib files aren't too different.
-	 */
 	switch (fmt->version) {
 	case 0x248:
 		id = ISP_IMX248_1820_01;
@@ -149,6 +166,9 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		/* The H17 firmware only parses header version 0x21 setfiles. */
 		if (isp->hw->fw_abi == ISP_FW_ABI_H17)
 			id = ISP_IMX558_1925_03;
+		/* M2 Air: measured better on 1922_02XX. */
+		else if (platform == 0x0e)
+			id = ISP_IMX558_1922_02;
 		else
 			id = ISP_IMX558_1921_01;
 		break;
@@ -186,8 +206,11 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* Section 0x50f of 2224 names sensor 0x958; 2924's names 0x614. */
-		id = ISP_IMX958_2224_01;
+		/* M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0xba)
+			id = ISP_IMX958_2226_01;
+		else
+			id = ISP_IMX958_2224_01;
 		break;
 	case 0xd56:
 		id = ISP_VD56G0_6221_01;
@@ -457,6 +480,42 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
+static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+{
+	struct isp_permodule_lsc *lsc = &isp->lsc;
+	u8 num_x, num_y, bit_depth;
+	u16 data_size;
+	int err;
+
+	lsc->valid = false;
+	devm_kfree(isp->dev, lsc->data);
+	lsc->data = NULL;
+
+	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
+					     &data_size, &bit_depth);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	lsc->num_x = num_x;
+	lsc->num_y = num_y;
+	lsc->data_size = data_size;
+	lsc->bit_depth = bit_depth;
+
+	err = isp_cmd_ch_sensor_lsc_grid_get(isp, ch, lsc);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
+		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+	return 0;
+}
+
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -494,8 +553,9 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 	err = isp_ch_get_sensor_id(isp, ch);
 	if (err ||
 	    (fmt->id != ISP_IMX248_1820_01 && fmt->id != ISP_IMX558_1921_01 &&
-	     fmt->id != ISP_IMX558_1925_03 && fmt->id != ISP_IMX364_8720_01 &&
-	     fmt->id != ISP_IMX958_2224_01)) {
+	     fmt->id != ISP_IMX558_1922_02 && fmt->id != ISP_IMX558_1925_03 &&
+	     fmt->id != ISP_IMX364_8720_01 && fmt->id != ISP_IMX958_2224_01 &&
+	     fmt->id != ISP_IMX958_2226_01)) {
 		dev_err(isp->dev,
 			"ch %d: unsupported sensor. Please file a bug report with hardware info & dmesg trace.\n",
 			ch);
@@ -513,6 +573,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
 	if (!err)
 		err = isp_add_call_sizes(isp);
+	if (!err)
+		err = isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
@@ -806,10 +868,282 @@ bad:
 	dev_warn_once(isp->dev, "setfile: noise filter gains not computed, keeping the stock ones\n");
 }
 
+#define LSC_Q		24
+#define LSC_ONE		BIT_ULL(LSC_Q)
+#define LSC_RATIO_MAX	BIT_ULL(24)	/* 256.0 in Q16 */
+
+/* A binary32 in [0, 1] as Q24, or -1 for anything else. */
+static s64 isp_lsc_coord(u32 bits)
+{
+	u32 exp = (bits >> 23) & 0xff;
+	u64 mant = BIT(23) | (bits & GENMASK(22, 0));
+
+	if (bits > 0x3f800000)	/* negative, above 1.0, inf or NaN */
+		return -1;
+	if (exp < 127 - 24)
+		return 0;
+	/* value = mant * 2^(exp - 150), so Q24 = mant * 2^(exp - 126) */
+	return exp >= 126 ? mant << (exp - 126) : mant >> (126 - exp);
+}
+
+/* One NVM sample; @flip turns the grid by 180 degrees. */
+static u32 isp_lsc_raw(const struct isp_permodule_lsc *lsc, int plane, int x,
+		       int y, bool flip)
+{
+	int n = lsc->num_x * lsc->num_y;
+	int idx = y * lsc->num_x + x;
+
+	if (flip)
+		idx = n - 1 - idx;
+	idx += plane * n;
+	if (lsc->bit_depth > 8)
+		return get_unaligned_le16(lsc->data + 2 * idx) &
+		       GENMASK(lsc->bit_depth - 1, 0);
+	return lsc->data[idx];
+}
+
+/* Bilinear NVM sample at (@u, @v) in Q24, in raw units times 256. */
+static u64 isp_lsc_at(const struct isp_permodule_lsc *lsc, const s64 *xq,
+		      const s64 *yq, int plane, s64 u, s64 v, bool flip)
+{
+	int i = 0, j = 0;
+	u64 fx, fy, top, bot;
+
+	u = clamp(u, xq[0], xq[lsc->num_x - 1]);
+	v = clamp(v, yq[0], yq[lsc->num_y - 1]);
+	while (i < lsc->num_x - 2 && u >= xq[i + 1])
+		i++;
+	while (j < lsc->num_y - 2 && v >= yq[j + 1])
+		j++;
+	fx = div64_u64((u64)(u - xq[i]) << 8, xq[i + 1] - xq[i]);
+	fy = div64_u64((u64)(v - yq[j]) << 8, yq[j + 1] - yq[j]);
+
+	top = isp_lsc_raw(lsc, plane, i, j, flip) * (256 - fx) +
+	      isp_lsc_raw(lsc, plane, i + 1, j, flip) * fx;
+	bot = isp_lsc_raw(lsc, plane, i, j + 1, flip) * (256 - fx) +
+	      isp_lsc_raw(lsc, plane, i + 1, j + 1, flip) * fx;
+	return (top * (256 - fy) + bot * fy) >> 8;
+}
+
+/*
+ * NVM samples for the four planes at table point @k, and their sum.
+ * Returns false if any of them is zero.
+ */
+static bool isp_lsc_point(const struct isp_permodule_lsc *lsc, const s64 *xq,
+			  const s64 *yq, u32 k, u32 gw, u32 sx, u32 sy,
+			  u32 plane_w, u32 plane_h, bool flip, u64 m[4],
+			  u64 *sum)
+{
+	s64 u = min_t(u64, div_u64((u64)(k % gw) * sx << LSC_Q, plane_w),
+		      LSC_ONE);
+	s64 v = min_t(u64, div_u64((u64)(k / gw) * sy << LSC_Q, plane_h),
+		      LSC_ONE);
+
+	*sum = 0;
+	for (int t = 0; t < 4; t++) {
+		m[t] = isp_lsc_at(lsc, xq, yq, t, u, v, flip);
+		if (!m[t])
+			return false;
+		*sum += m[t];
+	}
+	return true;
+}
+
+/* @sum / @m over the same at the reference point (@ref, Q16), in Q16. */
+static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
+{
+	return min_t(u64, div64_u64(div64_u64(sum << 16, m) << 16, ref),
+		     LSC_RATIO_MAX);
+}
+
+/*
+ * Correct this module's colour shading from its own NVM measurement.
+ *
+ * Section 0xc003 holds four Q12 gain tables, one per Bayer plane, made
+ * for a typical module: their sum sets how much the brightness rises
+ * towards the edges, their ratios correct the typical colour shading.
+ * The NVM grid is this module's measured shading of the same four planes.
+ *
+ * Keep the stock brightness curve (the sum of the four gains at each
+ * point) and replace the stock colour ratios with this module's: plane t
+ * gets a weight
+ *
+ *   weight_t(k) = g_t(ref) * r_t(k) / r_t(ref)
+ *
+ * Normalize the weights at each point to the sum of the stock gains.
+ * Here r_t = (sum of NVM planes) /
+ * (NVM plane t), and ref is the table point at the shading centre,
+ * @centre_dy shading-frame pixels below the frame's centre. Every plane
+ * then leaves the same shape, so a grey scene stays grey to the corners,
+ * and the centre keeps its stock gains.
+ *
+ * The NVM grid may be stored turned by 180 degrees against the tables.
+ * Take the orientation whose colour ratios are closer to the stock ones.
+ */
+static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
+				     size_t len,
+				     const struct isp_permodule_lsc *lsc,
+				     int centre_dy)
+{
+	u32 lsc_size, w, h, plane_w, plane_h, sx, sy, gw, gh, n;
+	size_t sec = isp_setfile_find(data, len, 0xc003, &lsc_size);
+	s64 xq[ISP_LSC_MAX_GRID_X], yq[ISP_LSC_MAX_GRID_Y];
+	u64 m[4], sum, ref_sum, ref_r[4], ref_s[4], err[2] = {};
+	u64 ref_stock = 0;
+	s64 cy;
+	void *tab[4];
+	u32 ref;
+	bool flip;
+	int t;
+
+	if (!sec || !lsc->valid || !lsc->data || lsc_size < 0x54)
+		return false;
+
+	w = get_unaligned_le16(data + sec + 6);
+	h = get_unaligned_le16(data + sec + 8);
+	plane_w = w / 2;
+	plane_h = h / 2;
+	if (!plane_w || !plane_h || w > 16384 || h > 16384)
+		return false;
+
+	sx = get_unaligned_le16(data + sec + 0xa + 2);
+	sy = get_unaligned_le16(data + sec + 0xa + 4);
+	gw = get_unaligned_le16(data + sec + 0xa + 14);
+	gh = get_unaligned_le16(data + sec + 0xa + 16);
+	n = gw * gh;
+	if (!sx || !sy || sx > 1024 || sy > 1024 || gw < 2 || gh < 2)
+		return false;
+	/* One grid shared by the four tables, no origin offset. */
+	for (t = 0; t < 4; t++) {
+		const void *rec = data + sec + 0xa + 18 * t;
+		u64 off = 0x54 + 2ULL * get_unaligned_le16(rec + 6);
+
+		if (get_unaligned_le16(rec + 2) != sx ||
+		    get_unaligned_le16(rec + 4) != sy ||
+		    get_unaligned_le16(rec + 10) || get_unaligned_le16(rec + 12) ||
+		    get_unaligned_le16(rec + 14) != gw ||
+		    get_unaligned_le16(rec + 16) != gh ||
+		    off + 2ULL * n > lsc_size)
+			return false;
+		tab[t] = data + sec + off;
+	}
+
+	for (int i = 0; i < lsc->num_x; i++) {
+		xq[i] = isp_lsc_coord(lsc->x_coords[i]);
+		if (xq[i] < 0 || (i && xq[i] <= xq[i - 1]))
+			return false;
+	}
+	for (int j = 0; j < lsc->num_y; j++) {
+		yq[j] = isp_lsc_coord(lsc->y_coords[j]);
+		if (yq[j] < 0 || (j && yq[j] <= yq[j - 1]))
+			return false;
+	}
+
+	for (u32 k = 0; k < n; k++)
+		for (t = 0; t < 4; t++)
+			if (!get_unaligned_le16(tab[t] + 2 * k))
+				return false;
+
+	/* The tables cover one colour plane: half the frame's pixels. */
+	cy = (s64)h / 2 + centre_dy;
+	if (cy <= 0 || cy >= h)
+		return false;
+	ref = min_t(u32, DIV_ROUND_CLOSEST((u32)cy / 2, sy), gh - 1) * gw +
+	      min_t(u32, DIV_ROUND_CLOSEST(w / 4, sx), gw - 1);
+	for (t = 0; t < 4; t++)
+		ref_stock += get_unaligned_le16(tab[t] + 2 * ref);
+	/* Stock colour ratios as plane / sum, the inverse of the NVM ones. */
+	for (t = 0; t < 4; t++)
+		ref_s[t] = div64_u64((u64)get_unaligned_le16(tab[t] + 2 * ref) << 16,
+				     ref_stock);
+
+	for (int f = 0; f < 2; f++) {
+		if (!isp_lsc_point(lsc, xq, yq, ref, gw, sx, sy, plane_w,
+				   plane_h, f, m, &ref_sum))
+			return false;
+		for (t = 0; t < 4; t++)
+			ref_r[t] = div64_u64(ref_sum << 16, m[t]);
+
+		for (u32 k = 0; k < n; k++) {
+			u64 s = 0;
+
+			if (!isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w,
+					   plane_h, f, m, &sum))
+				return false;
+			for (t = 0; t < 4; t++)
+				s += get_unaligned_le16(tab[t] + 2 * k);
+			for (t = 0; t < 4; t++) {
+				u64 unit = isp_lsc_ratio(m[t], sum, ref_r[t]);
+				u64 stock = isp_lsc_ratio(s, get_unaligned_le16(tab[t] + 2 * k),
+							  ref_s[t]);
+
+				err[f] += unit > stock ? unit - stock : stock - unit;
+			}
+		}
+	}
+	flip = err[1] < err[0];
+
+	isp_lsc_point(lsc, xq, yq, ref, gw, sx, sy, plane_w, plane_h, flip, m,
+		      &ref_sum);
+	for (t = 0; t < 4; t++) {
+		ref_r[t] = div64_u64(ref_sum << 16, m[t]);
+		ref_s[t] = get_unaligned_le16(tab[t] + 2 * ref);
+	}
+
+	for (u32 k = 0; k < n; k++) {
+		u64 weight[4], total = 0, prefix = 0;
+		u32 gain[4], allocated = 0, stock = 0;
+
+		if (k == ref)
+			continue;
+
+		isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w, plane_h,
+			      flip, m, &sum);
+		for (t = 0; t < 4; t++) {
+			stock += get_unaligned_le16(tab[t] + 2 * k);
+			weight[t] = ref_s[t] * isp_lsc_ratio(m[t], sum, ref_r[t]);
+			total += weight[t];
+		}
+
+		/* Round cumulative shares so the four integer gains sum to stock. */
+		for (t = 0; t < 4; t++) {
+			u32 next;
+
+			prefix += weight[t];
+			next = div64_u64(prefix * stock + total / 2, total);
+			gain[t] = next - allocated;
+			if (!gain[t] || gain[t] > U16_MAX)
+				break;
+			allocated = next;
+		}
+		if (t != 4)
+			continue;
+
+		for (t = 0; t < 4; t++)
+			put_unaligned_le16(gain[t], tab[t] + 2 * k);
+	}
+
+	/* Each record starts with its table's largest gain. */
+	for (t = 0; t < 4; t++) {
+		u16 top = 0;
+
+		for (u32 k = 0; k < n; k++)
+			top = max(top, get_unaligned_le16(tab[t] + 2 * k));
+		put_unaligned_le16(top, data + sec + 0xa + 18 * t);
+	}
+
+	dev_dbg(isp->dev,
+		"setfile: module colour shading from NVM %ux%u, %s, ref %u/%u\n",
+		lsc->num_x, lsc->num_y, flip ? "turned" : "upright", ref % gw,
+		ref / gw);
+	return true;
+}
+
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
-	const struct isp_setfile *setfile = &isp_setfiles[fmt->id];
+	enum isp_sensor_id id = fmt->id;
+	const struct isp_setfile *setfile = &isp_setfiles[id];
 	size_t len = setfile->file_size ?: setfile->size;
 	const struct firmware *fw;
 	u32 magic;
@@ -817,10 +1151,17 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 	KUNIT_STATIC_STUB_REDIRECT(isp_ch_load_setfile, isp, ch);
 
-	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size))
-		return -ENOSPC;
-
 	err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	if (err == -ENOENT && isp_setfile_fallback(id) != id) {
+		enum isp_sensor_id fb = isp_setfile_fallback(id);
+
+		dev_warn_once(isp->dev,
+			      "setfile '%s' missing, falling back to '%s'\n",
+			      setfile->path, isp_setfiles[fb].path);
+		setfile = &isp_setfiles[fb];
+		len = setfile->file_size ?: setfile->size;
+		err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	}
 	if (err) {
 		if (err == -ENOENT)
 			dev_warn_once(isp->dev,
@@ -830,6 +1171,11 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 			dev_err(isp->dev, "failed to read setfile '%s': %d\n",
 				setfile->path, err);
 		return err;
+	}
+
+	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size)) {
+		release_firmware(fw);
+		return -ENOSPC;
 	}
 
 	if (fw->size < len) {
@@ -850,10 +1196,14 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	memcpy(isp->data_surf->virt, fw->data, len);
 	memset(isp->data_surf->virt + len, 0, setfile->size - len);
 	release_firmware(fw);
+
 	/* Seen on T6040 only; T8140 runs its setfiles as they are. */
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
 
+	if (isp->lsc.valid)
+		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
+					 &isp->lsc, setfile->snf_centre_dy);
 	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
 			       setfile->snf_centre_dy);
 

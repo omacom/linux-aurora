@@ -32,6 +32,7 @@ PRELUDE = r'''
 #define AVD_H_
 #define AVD_QUEUE_H_
 #define AVD_MAX_FRAMES 16
+#define AVD_MAX_REFS 16
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
 #define AVD_FRAME_TIMEOUT 2000
@@ -149,6 +150,8 @@ static int pm_runtime_resume_and_get(void *d) { (void)d; if(pm_error)return pm_e
 static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
+static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
+static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;
 static u32 last_perf_width,last_perf_height;

@@ -63,8 +63,10 @@ static void apple_g17_rx_util_min_test(struct kunit *test)
 		.rx_util_min = -1, .rx_util_min_applied = -1,
 	};
 
-	KUNIT_EXPECT_EQ(test, apple_mbox_set_rx_util_min(&mbox, 0), -EOPNOTSUPP);
+	/* A hard-IRQ receive handler has no thread to clamp, whatever the role. */
 	mbox.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX;
+	KUNIT_EXPECT_EQ(test, apple_mbox_set_rx_util_min(&mbox, 0), -EOPNOTSUPP);
+	mbox.rx_threaded = true;
 	if (!IS_ENABLED(CONFIG_UCLAMP_TASK)) {
 		KUNIT_EXPECT_EQ(test, apple_mbox_set_rx_util_min(&mbox, 0), -EOPNOTSUPP);
 		kunit_skip(test, "needs CONFIG_UCLAMP_TASK");
@@ -93,52 +95,29 @@ static void apple_g17_rx_util_min_test(struct kunit *test)
 #endif
 }
 
-static void apple_g17_rx_hardirq_dispatch_test(struct kunit *test)
+static void apple_g17_v8_excluded_test(struct kunit *test)
 {
-	const struct apple_mbox_hw hw = {
-		.i2a_control = 0, .i2a_recv0 = 8, .i2a_recv1 = 16,
-		.control_empty = BIT(17),
-	};
-	struct apple_mbox mbox = { .hw = &hw, .rx = apple_g17_test_rx };
-	unsigned int count = 0;
-	void *regs = kunit_kzalloc(test, 32, GFP_KERNEL);
-
-	KUNIT_ASSERT_NOT_NULL(test, regs);
-	mbox.regs = (void __iomem *)regs;
-	const struct apple_mbox_hw hw_v8 = {
-		.i2a_control = 0, .i2a_recv0 = 8, .i2a_recv1 = 16,
-		.control_empty = BIT(17),
-		.is_ascwrap_v8 = true,
-	};
+	const struct apple_mbox_hw hw = { .control_empty = BIT(17) };
+	const struct apple_mbox_hw hw_v8 = { .control_empty = BIT(17), .is_ascwrap_v8 = true };
+	struct apple_mbox mbox = { .hw = &hw };
 	struct apple_mbox mbox_v8 = { .hw = &hw_v8 };
 
-	mbox.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX;
-	mbox.cookie = &count;
-	spin_lock_init(&mbox.rx_lock);
-
-	/* ASCWrap v6 GFX/GFX1 use the hard-IRQ split; ASCWrap v8 stays excluded
-	 * so apple_mbox_recv_irq() keeps running apple_mbox_v8_rx_irq_guard().
+	/* ASCWrap v6 GFX/GFX1 take the threaded G17 receive handler; ASCWrap v8
+	 * stays on apple_mbox_recv_irq() with apple_mbox_v8_rx_irq_guard().
 	 */
+	mbox.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX;
+	KUNIT_EXPECT_TRUE(test, apple_mbox_is_g17(&mbox));
+	mbox.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1;
 	KUNIT_EXPECT_TRUE(test, apple_mbox_is_g17(&mbox));
 	mbox_v8.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX;
 	KUNIT_EXPECT_FALSE(test, apple_mbox_is_g17(&mbox_v8));
 	mbox_v8.ascwrap_v6.role = APPLE_MBOX_ASCWRAP_V6_ROLE_GFX1;
 	KUNIT_EXPECT_FALSE(test, apple_mbox_is_g17(&mbox_v8));
-
-	/* Empty FIFO finishes directly in hard IRQ without waking the thread. */
-	writel(BIT(17), mbox.regs);
-	KUNIT_EXPECT_EQ(test, apple_mbox_g17_recv_irq(0, &mbox), IRQ_HANDLED);
-	KUNIT_EXPECT_EQ(test, count, 0U);
-
-	/* Saturated budget wakes the oneshot throttle thread. */
-	writel(0, mbox.regs);
-	KUNIT_EXPECT_EQ(test, apple_mbox_g17_recv_irq(0, &mbox), IRQ_WAKE_THREAD);
-	KUNIT_EXPECT_EQ(test, count, (unsigned int)APPLE_G17_MBOX_RX_BUDGET);
 }
 
 static struct kunit_case apple_g17_stall_cases[] = {
 	KUNIT_CASE(apple_g17_rx_flood_bounded_test),
-	KUNIT_CASE(apple_g17_rx_hardirq_dispatch_test),
+	KUNIT_CASE(apple_g17_v8_excluded_test),
 	KUNIT_CASE(apple_g17_tx_stall_bounded_test),
 	KUNIT_CASE(apple_g17_rx_util_min_test),
 	{ }

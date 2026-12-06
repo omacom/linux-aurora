@@ -14,8 +14,8 @@ pub(crate) const MAX_REFILL_NS: u64 = 2_000_000;
 pub(crate) const STREAK_ON: u32 = 8;
 /// Upper saturation bound on the consecutive-burst streak counter.
 pub(crate) const STREAK_MAX: u32 = 64;
-/// How long CPU capacity boost lingers after the most recent refill-pressure sample.
-pub(crate) const LINGER_NS: u64 = 8_000_000;
+/// How long CPU capacity boost and GPU-bound wait hints linger after the most recent sample.
+pub(crate) const LINGER_NS: u64 = 20_000_000;
 /// EWMA busy-sum ceiling (~8x 600 us incremental flight time) below which overlapping
 /// pipelined (`d >= 2`) flights are still host-recording-bound rather than GPU-bound.
 pub(crate) const SHORT_PIPELINE_BUSY_SUM_NS: u64 = 4_800_000;
@@ -129,7 +129,6 @@ impl Detector {
             && now_ns < self.until.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn bound(&self, now_ns: u64) -> bool {
         !self.stopping.load(Ordering::Acquire)
             && !self.paused.load(Ordering::Acquire)
@@ -208,6 +207,22 @@ mod tests {
         assert!(d.bound(now));
         assert!(!d.wanted(now));
         assert!(!d.take_pending());
+        // Still bound across an 8-16 ms pass, then expires at the 20 ms linger boundary.
+        assert!(d.bound(now + 15_000_000));
+        assert!(!d.bound(now + LINGER_NS));
+    }
+
+    #[test]
+    fn gpu_bound_long_pass_lingers_for_full_frame() {
+        let d = Detector::new();
+        // 8 ms GPU passes with 1.7 ms host gaps stay GPU-bound without requesting a CPU floor,
+        // and linger across a 16 ms frame until the 20 ms boundary.
+        let now = run(&d, 16, 8_000_000, 1_700_000);
+        assert!(d.bound(now));
+        assert!(!d.wanted(now));
+        assert!(!d.take_pending());
+        assert!(d.bound(now + 16_000_000));
+        assert!(d.bound(now + LINGER_NS - 1));
         assert!(!d.bound(now + LINGER_NS));
     }
 

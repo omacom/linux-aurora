@@ -37,6 +37,7 @@
 		disp0 = &display;
 		disp0-piodma = &disp0_piodma;
 		nvram = &nvram;
+		sep = &sep;
 	};
 
 	chosen {
@@ -970,32 +971,6 @@
 
 &smc {
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
-};
-
-/*
- * ADT aop-spmi0/stockholm-spmi: the Stockholm NFC controller at SPMI 9, its
- * interrupts in 224-230 and its enable on SMC gp0e, as on the J773s.
- */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &smc_mbox {
@@ -1201,6 +1176,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/* ADT dart-apcie3: the DART of port 3 */
@@ -1210,6 +1186,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1751 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/*
@@ -2088,7 +2065,33 @@
 #include "t6041-j575c-usbc-dcpext3.dtsi"
 #include "t6041-j575c-hdmi.dtsi"
 
-/* Not described: the SEP (no Touch ID sensor). */
+/*
+ * Deep sleep, as on the J614c and J616c: the four GP PCIe ports (ADT
+ * /arm-io/apcie pci-bridge0..3: Wi-Fi/BT, the SD reader, the 10 Gb
+ * Ethernet and the ASM3142 USB controller) and the four ATC PHYs behind
+ * the back Type-C ports. A desktop has no lid; the wake masks
+ * come from iBoot, which t6041-sleep saves and restores.
+ */
+&t6041_sleep {
+	apple,apcie = <&pcie0>;
+	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
+};
+
+/*
+ * The SEP, as on the J614c and J616c: iBoot hands it over booted (ADT sep
+ * sepfw-booted, iop-sep,ascwrap-v6) at the t604x.dtsi addresses and
+ * interrupts, behind dart-sep with the same vm-base and vm-size. The sep
+ * alias lets the loader reserve the SEP firmware; apple_sep enables the SEP
+ * and its DART. The ADT has no Touch ID sensor (no spi2/mesa): spi2 and the
+ * sensor node stay disabled.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
+&sep_mbox {
+	status = "okay";
+};
 
 /*
  * The PMP, as the M4 Max MacBook Pros run it. The pmp alias lets the loader

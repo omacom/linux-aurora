@@ -3,6 +3,7 @@
 //! Bounded input-fence components. Collection happens before the device mutex,
 //! because polling a container's status can signal it and run callbacks.
 
+use core::mem::MaybeUninit;
 use kernel::{bindings, dma_fence::{Fence, RawDmaFence}, prelude::*};
 
 #[repr(C)]
@@ -12,12 +13,18 @@ pub(crate) struct Leaf {
 }
 
 unsafe extern "C" {
+    fn asahi_g17_fence_status(fence: *mut bindings::dma_fence) -> i32;
     fn asahi_g17_collect_fences_coalesced(head: *mut bindings::dma_fence,
         out: *mut Leaf, capacity: usize) -> i32;
     fn asahi_g17_put_fence(fence: *mut bindings::dma_fence);
     fn asahi_g17_fence_order(a: *mut bindings::dma_fence, b: *mut bindings::dma_fence) -> i32;
     fn asahi_g17_merge_fences(fences: *const *mut bindings::dma_fence, count: usize)
         -> *mut bindings::dma_fence;
+}
+
+pub(crate) fn fence_status(fence: &Fence) -> i32 {
+    // SAFETY: The owned fence keeps the raw DMA fence alive for this read.
+    unsafe { asahi_g17_fence_status(fence.raw()) }
 }
 
 impl super::dependency::FenceOrder for Fence {
@@ -33,9 +40,10 @@ impl super::dependency::FenceOrder for Fence {
 
 /// One fence that signals once all of `fences` have (see `job::MERGED_DEPENDENCIES`).
 pub(super) fn merge(fences: &[Fence]) -> Result<Fence> {
-    let mut raw = KVec::with_capacity(fences.len(), GFP_KERNEL)?;
+    // As many as the command waits for: no contiguous pages, charged to the caller.
+    let mut raw = KVVec::with_capacity(fences.len(), GFP_KERNEL_ACCOUNT)?;
     for fence in fences {
-        raw.push(fence.raw(), GFP_KERNEL)?;
+        raw.push(fence.raw(), GFP_KERNEL_ACCOUNT)?;
     }
     // SAFETY: Every pointer is a live fence borrowed from `fences` for this call;
     // the helper only reads them and returns a new reference of its own.
@@ -54,11 +62,61 @@ impl Drop for Leaf {
     }
 }
 
+const INLINE_LEAVES: usize = 4;
+
+/// Owned collected leaves: stack-backed for the common <= 4-leaf case (zero heap allocation),
+/// spilling to a `KVec` only when an input holds more distinct leaves.
+pub(crate) enum Leaves {
+    Inline {
+        len: usize,
+        items: [MaybeUninit<Leaf>; INLINE_LEAVES],
+    },
+    Heap(KVec<Leaf>),
+}
+
+impl core::ops::Deref for Leaves {
+    type Target = [Leaf];
+
+    fn deref(&self) -> &[Leaf] {
+        match self {
+            Self::Inline { len, items } => {
+                // SAFETY: `items[..*len]` were initialized by the C collector.
+                unsafe { core::slice::from_raw_parts(items.as_ptr().cast(), *len) }
+            }
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        if let Self::Inline { len, items } = self {
+            for slot in &mut items[..*len] {
+                // SAFETY: Each slot in `0..*len` is initialized and dropped once here.
+                unsafe { slot.assume_init_drop() };
+            }
+        }
+    }
+}
+
 fn collect_with(
     input: &Fence,
     collector: unsafe extern "C" fn(*mut bindings::dma_fence, *mut Leaf, usize) -> i32,
-) -> Option<KVec<Leaf>> {
-    let mut capacity = 4;
+) -> Option<Leaves> {
+    let mut capacity = INLINE_LEAVES;
+    let mut inline = [const { MaybeUninit::<Leaf>::uninit() }; INLINE_LEAVES];
+    // SAFETY: `input` owns its fence; the C helper initializes `count` leaves or releases all on error.
+    let count = unsafe { collector(input.raw(), inline.as_mut_ptr().cast(), capacity) };
+    if count >= 0 {
+        return Some(Leaves::Inline {
+            len: count as usize,
+            items: inline,
+        });
+    }
+    if count != ENOSPC.to_errno() {
+        return None;
+    }
+    capacity = 16;
     loop {
         let mut leaves = KVec::with_capacity(capacity, GFP_KERNEL).ok()?;
         // SAFETY: The input owns its fence. The C helper writes at most capacity
@@ -73,15 +131,156 @@ fn collect_with(
         }
         // SAFETY: The helper returned this many initialized, owned records.
         unsafe { leaves.set_len(count as usize) };
-        return Some(leaves);
+        return Some(Leaves::Heap(leaves));
     }
 }
 
 /// The leaves of `input`, coalescing unsignalled non-error leaves sharing a `dma_fence` context
 /// to their latest sequence number so deep timeline chains stay bounded by distinct contexts.
+/// Distinct-context `ExportFence`s are all returned so `Backend::input_sources()` can coalesce
+/// same-`(epoch, QID)` firmware waits while retaining earlier error dependencies separately.
 /// Allocation, unsupported containers, or a large prefix retain normal waits.
-pub(crate) fn collect_coalesced(input: &Fence) -> Option<KVec<Leaf>> {
+pub(crate) fn collect_coalesced(input: &Fence) -> Option<Leaves> {
     collect_with(input, asahi_g17_collect_fences_coalesced)
+}
+
+/// A submission's input fences that had not signalled without error when it was accepted, as base
+/// fences, each kept once ([`dedup`]). Every
+/// command of the submission waits on all of them and consumes their status, so the commands
+/// share one list: a copy each made a 64-command submission hold every input 64 times, for as
+/// long as its commands stayed queued.
+pub(crate) struct Inputs {
+    fences: KVVec<Fence>,
+    /// One fence for all of them, past [`super::job::MERGED_DEPENDENCIES`]: what each command's
+    /// scheduler job waits on instead of every input.
+    merged: Option<Fence>,
+}
+
+impl Inputs {
+    /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
+    /// to the caller and needs no contiguous pages.
+    pub(crate) fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>)
+        -> Result<Option<kernel::sync::Arc<Self>>>
+    {
+        let mut fences = KVVec::new();
+        for fence in inputs {
+            // An input that already signalled without error orders nothing and has no status left
+            // to consume. Keeping it would send a render through the scheduler thread instead of
+            // inline publication: most compositor and client renders carry such buffer fences.
+            if super::job::fence_status(fence) > 0 {
+                continue;
+            }
+            // Keep a container's base fences (a timeline point's, an array's), so inputs that
+            // share them hold each once. Where collection fails the input itself is kept.
+            match collect_coalesced(fence) {
+                Some(leaves) => {
+                    for leaf in leaves.iter() {
+                        // SAFETY: The leaf holds a reference while `leaves` lives, so the fence is
+                        // valid; the new `Fence` takes a reference of its own.
+                        fences.push(unsafe {
+                            bindings::dma_fence_get(leaf.fence);
+                            Fence::from_raw(leaf.fence)
+                        }, GFP_KERNEL_ACCOUNT)?;
+                    }
+                }
+                None => fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?,
+            }
+        }
+        dedup(&mut fences);
+        if fences.is_empty() {
+            return Ok(None);
+        }
+        let merged = if fences.len() > super::job::MERGED_DEPENDENCIES {
+            Some(merge(&fences)?)
+        } else {
+            None
+        };
+        Ok(Some(kernel::sync::Arc::new(Self { fences, merged }, GFP_KERNEL_ACCOUNT)?))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.fences
+    }
+
+    /// The inputs as one command holds them.
+    pub(crate) fn for_command(self: &kernel::sync::Arc<Self>) -> Result<CommandInputs> {
+        Ok(CommandInputs(self.clone()))
+    }
+}
+
+/// Keeps each fence once and, of the unsignalled healthy fences of one context, only the latest,
+/// which signals after every earlier one (as [`collect_coalesced`] does within one input). A failed
+/// fence is never folded into another, so every error is still consumed. Context 0 names no
+/// timeline.
+fn dedup(fences: &mut KVVec<Fence>) {
+    use super::dependency::{FenceOrder, FenceOrdering};
+    // SAFETY: Each fence is a live reference; a fence's context is fixed once it is published.
+    let key = |fence: &Fence| (unsafe { (*fence.raw()).context }, fence.raw() as usize);
+    fences.sort_unstable_by_key(key);
+    let mut kept = 0;
+    for index in 0..fences.len() {
+        if kept > 0 {
+            let (last, next) = (&fences[kept - 1], &fences[index]);
+            let ((context, address), (last_context, last_address)) = (key(next), key(last));
+            if address == last_address {
+                continue;
+            }
+            if context != 0
+                && context == last_context
+                && super::job::fence_status(last) == 0
+                && super::job::fence_status(next) == 0
+            {
+                if matches!(next.order(last), FenceOrdering::Later) {
+                    fences.swap(kept - 1, index);
+                }
+                continue;
+            }
+        }
+        fences.swap(kept, index);
+        kept += 1;
+    }
+    fences.truncate(kept);
+}
+
+/// What one command of a submission waits on for the submission's `inputs` (the fences as
+/// userspace passed them): the list the commands share, or, when its compute sources take some
+/// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
+/// for.
+pub(crate) fn command_inputs<'a>(
+    shared: Option<&kernel::sync::Arc<Inputs>>,
+    inputs: impl Iterator<Item = &'a Fence> + Clone,
+    covered: impl Fn(&Fence) -> bool,
+) -> Result<Option<CommandInputs>> {
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    if !inputs.clone().any(|fence| covered(fence)) {
+        return Ok(Some(shared.for_command()?));
+    }
+    // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
+    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+}
+
+/// One command's share of its submission's [`Inputs`].
+pub(crate) struct CommandInputs(kernel::sync::Arc<Inputs>);
+
+impl CommandInputs {
+    /// Every input, for the status checks before publication.
+    pub(crate) fn fences(&self) -> &[Fence] {
+        &self.0.fences
+    }
+
+    /// What the command's scheduler job waits on for its inputs: each of a few, or one fence
+    /// merged from many.
+    pub(crate) fn dependencies(&self) -> &[Fence] {
+        self.0.merged.as_ref().map_or(&self.0.fences[..], core::slice::from_ref)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        kernel::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 
@@ -91,6 +290,61 @@ use kernel::{new_mutex, sync::{Arc, Mutex}};
 
 pub(super) struct Source {
     pub(super) submission: Arc<Submission>,
+}
+
+pub(super) enum Coalesce {
+    Duplicate,
+    Coalesced,
+    Insert,
+}
+
+/// Deduplicates and coalesces `submission` into `(sources, source_keys, coalesced_errors)`.
+///
+/// Two healthy unsignalled published compute submissions on the same `(epoch, QID)` execute in
+/// FIFO order on that QID, so firmware only needs a barrier on the latest publication ordinal.
+/// Because an earlier submission can still fail independently after collection (for example via
+/// its own producer failure, cancellation, or recovery interrupt) while the retained later
+/// submission completes cleanly, every superseded earlier submission is retained in
+/// `coalesced_errors` so [`Sources::check`] propagates its error to the consumer.
+pub(super) fn coalesce_source(
+    sources: &mut KVec<Source>,
+    source_keys: &mut KVec<Option<(u64, u64)>>,
+    coalesced_errors: &mut KVec<Arc<Submission>>,
+    submission: Arc<Submission>,
+    pub_key: Option<(u64, u64)>,
+) -> Result<Coalesce> {
+    if sources
+        .iter()
+        .any(|known| Arc::ptr_eq(&known.submission, &submission))
+        || coalesced_errors
+            .iter()
+            .any(|known| Arc::ptr_eq(known, &submission))
+    {
+        return Ok(Coalesce::Duplicate);
+    }
+    if let Some((key, seq)) = pub_key {
+        if let Some(pos) = source_keys
+            .iter()
+            .position(|existing| existing.is_some_and(|(k, _)| k == key))
+        {
+            if let Some((_, existing_seq)) = source_keys[pos] {
+                let earlier = if seq > existing_seq {
+                    source_keys[pos] = Some((key, seq));
+                    core::mem::replace(&mut sources[pos].submission, submission)
+                } else {
+                    submission
+                };
+                coalesced_errors.push(earlier, GFP_KERNEL)?;
+                return Ok(Coalesce::Coalesced);
+            }
+        }
+    }
+    if sources.len() == super::fw::kick::KICK_BARRIERS_MAX {
+        return Err(ENOSPC);
+    }
+    sources.push(Source { submission }, GFP_KERNEL)?;
+    source_keys.push(pub_key, GFP_KERNEL)?;
+    Ok(Coalesce::Insert)
 }
 
 /// The counter is independent of a physical queue's allocation and survives
@@ -137,16 +391,21 @@ pub(super) struct Sources {
     inputs: KVec<Fence>,
     publication_waits: KVec<Fence>,
     pub(super) sources: KVec<Source>,
+    coalesced_errors: KVec<Arc<Submission>>,
     #[pin]
     holds: Mutex<KVec<Hold>>,
 }
 impl Sources {
-    pub(super) fn new(inputs: KVec<Fence>, sources: KVec<Source>,
-        publication_waits: KVec<Fence>) -> Result<Arc<Self>> {
+    pub(super) fn new(
+        inputs: KVec<Fence>,
+        sources: KVec<Source>,
+        coalesced_errors: KVec<Arc<Submission>>,
+        publication_waits: KVec<Fence>,
+    ) -> Result<Arc<Self>> {
         CONVERTED.fetch_add(1, Ordering::Relaxed);
         if !publication_waits.is_empty() { PENDING.fetch_add(1, Ordering::Relaxed); }
         Arc::pin_init(pin_init!(Self {
-            inputs, sources, publication_waits,
+            inputs, sources, coalesced_errors, publication_waits,
             holds <- new_mutex!(KVec::new(), "G17 source binding loans"),
         }), GFP_KERNEL)
     }
@@ -156,6 +415,7 @@ impl Sources {
     pub(super) fn publication_waits(&self) -> &[Fence] { &self.publication_waits }
     pub(super) fn check(&self) -> Result {
         for source in &self.sources { source.submission.source_status()?; }
+        for submission in &self.coalesced_errors { submission.source_status()?; }
         Ok(())
     }
     pub(super) fn set_holds(&self, holds: KVec<Hold>) {
@@ -279,5 +539,145 @@ mod tests {
         assert!(hint.has_readers(&readers));
         drop(next);
         assert!(!hint.has_readers(&readers));
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_inputs)]
+mod inputs_tests {
+    use super::*;
+    use crate::g17::{
+        fence::{independent, CompletionFence},
+        job::MERGED_DEPENDENCIES,
+    };
+    use kernel::{c_str, dma_fence::FenceContexts, sync::LockClassKey};
+
+    static KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+
+    fn contexts() -> FenceContexts {
+        FenceContexts::new(1, c_str!("asahi_inputs_test"), KEY).unwrap()
+    }
+
+    fn unsignalled(contexts: &FenceContexts, count: usize) -> KVec<Fence> {
+        let mut fences = KVec::new();
+        for _ in 0..count {
+            let fence = Fence::from_fence(&independent(contexts).unwrap());
+            fences.push(fence, GFP_KERNEL).unwrap();
+        }
+        fences
+    }
+
+    #[test]
+    fn commands_of_one_submission_share_its_inputs() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 64);
+        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let first = inputs.for_command().unwrap();
+        let second = inputs.for_command().unwrap();
+        // Every command still checks every input before publication.
+        assert_eq!(first.fences().len(), 64);
+        assert_eq!(second.fences().len(), 64);
+        // But holds no copy of its own, and its scheduler job waits on one merged fence.
+        assert!(first.shares_with(&second));
+        assert!(first.dependencies().len() <= MERGED_DEPENDENCIES);
+    }
+
+    #[test]
+    fn a_few_inputs_stay_separate_dependencies() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, MERGED_DEPENDENCIES);
+        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let command = inputs.for_command().unwrap();
+        assert_eq!(command.dependencies().len(), MERGED_DEPENDENCIES);
+        for (dependency, fence) in command.dependencies().iter().zip(fences.iter()) {
+            assert_eq!(dependency.raw(), fence.raw());
+        }
+    }
+
+    #[test]
+    fn a_repeated_input_is_kept_once() {
+        let contexts = contexts();
+        let fence = Fence::from_fence(&independent(&contexts).unwrap());
+        let inputs = Inputs::new(core::iter::repeat(&fence).take(100)).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 1);
+        assert_eq!(inputs.fences()[0].raw(), fence.raw());
+    }
+
+    #[test]
+    fn points_of_one_timeline_keep_the_latest() {
+        let contexts = contexts();
+        let earlier = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        let other = Fence::from_fence(&independent(&contexts).unwrap());
+        let inputs = Inputs::new([&later, &other, &earlier]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
+        assert!(inputs.fences().iter().any(|fence| fence.raw() == later.raw()));
+        assert!(inputs.fences().iter().any(|fence| fence.raw() == other.raw()));
+    }
+
+    #[test]
+    fn a_container_is_kept_as_its_base_fences() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 2);
+        let array = merge(&fences).unwrap();
+        let inputs = Inputs::new([&array, &fences[0], &fences[1]]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
+        for fence in fences.iter() {
+            assert!(inputs.fences().iter().any(|kept| kept.raw() == fence.raw()));
+        }
+    }
+
+    #[test]
+    fn sources_cover_inputs_as_passed_not_their_base_fences() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 2);
+        let container = merge(&fences).unwrap();
+        let mut heads = KVec::new();
+        heads.push(container.clone(), GFP_KERNEL).unwrap();
+        let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new()).unwrap();
+        // The submission keeps the container's base fences, which the sources do not list.
+        let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
+        assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
+        // Coverage is decided on the inputs as passed, so the command still waits on none.
+        let covered = |fence: &Fence| sources.contains_input(fence);
+        assert!(command_inputs(Some(&inputs), core::iter::once(&container), covered).unwrap().is_none());
+        // With an input the sources leave, the command waits on that one only, in its own list.
+        let other = Fence::from_fence(&independent(&contexts).unwrap());
+        let both = Inputs::new([&container, &other]).unwrap().unwrap();
+        let own = command_inputs(Some(&both), [&container, &other].into_iter(), covered)
+            .unwrap()
+            .unwrap();
+        assert!(!own.shares_with(&both.for_command().unwrap()));
+        assert_eq!(own.fences().len(), 1);
+        assert_eq!(own.fences()[0].raw(), other.raw());
+    }
+
+    #[test]
+    fn a_failed_point_is_never_folded_into_a_later_one() {
+        let contexts = contexts();
+        let failed: kernel::dma_fence::UserFence<CompletionFence> =
+            contexts.new_fence(0, CompletionFence).unwrap().into();
+        let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
+        failed.set_error(EIO);
+        failed.signal();
+        let failed = Fence::from_fence(&failed);
+        let inputs = Inputs::new([&later, &failed]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 2);
+    }
+
+    #[test]
+    fn signalled_inputs_are_left_out() {
+        let contexts = contexts();
+        let done = independent(&contexts).unwrap();
+        done.signal();
+        let done = Fence::from_fence(&done);
+        assert!(Inputs::new(core::iter::once(&done)).unwrap().is_none());
+        let failed = independent(&contexts).unwrap();
+        failed.set_error(EIO);
+        failed.signal();
+        let failed = Fence::from_fence(&failed);
+        // A failed input keeps its status for the command to consume.
+        let inputs = Inputs::new([&done, &failed]).unwrap().unwrap();
+        assert_eq!(inputs.fences().len(), 1);
+        assert_eq!(inputs.fences()[0].raw(), failed.raw());
     }
 }

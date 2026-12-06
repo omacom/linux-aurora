@@ -16,6 +16,14 @@
 		dcp = &dcp;
 		disp0 = &display;
 	};
+
+	/* The scanout frontend; it has no registers of its own. */
+	display: display-subsystem {
+		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
+		iommus = <&disp0_dart 0>;
+		dma-noncoherent;
+		status = "disabled";
+	};
 };
 
 &soc {
@@ -36,11 +44,14 @@
 
 	dcp_dart: iommu@30a340000 {
 		compatible = "apple,t8132-dart", "apple,t8110-dart";
-		reg = <0x3 0x0a340000 0x0 0x20000>;
+		reg = <0x3 0x0a340000 0x0 0x20000>,
+		      <0x3 0x8079cb80 0x0 0x4>;
+		reg-names = "dart", "gapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 678 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 42>;
 		status = "disabled";
 	};
 
@@ -51,6 +62,7 @@
 		interrupts = <AIC_IRQ 678 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 8>;
 		status = "disabled";
 	};
 
@@ -71,6 +83,7 @@
 		power-domains = <&ps_disp_cpu>;
 		dma-noncoherent;
 		apple,bw-scratch = <&pmgr_dcp 0 4 0>;
+		apple,pmc-interface = <&pmc_disp0>;
 		status = "disabled";
 
 		disp0_piodma: piodma {
@@ -90,13 +103,5 @@
 		reg = <0x3 0x82820000 0x0 0x8>;
 		reg-names = "dcp-bw-scratch";
 		#apple,bw-scratch-cells = <3>;
-	};
-
-	/* The scanout frontend; it has no registers of its own. */
-	display: display-subsystem {
-		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
-		iommus = <&disp0_dart 0>;
-		dma-noncoherent;
-		status = "disabled";
 	};
 };

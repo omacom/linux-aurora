@@ -261,7 +261,7 @@ ane_fw_rtk_receive(struct ane_fw_rtk *rtk, u64 word0, u64 word1,
 		if (rtk->fragments & BIT(base))
 			return -EPROTO;
 		rtk->fragments |= BIT(base);
-		rtk->endpoints[base] = word0;
+		rtk->endpoints[base] = word0 & 0xffffffffU;
 		ret = send(ctx, ANE_FW_RTK_TYPE(8) | ((u64)base << 32) |
 			   (word0 & ANE_FW_RTK_LAST ? ANE_FW_RTK_LAST : 1), 0);
 		if (ret || !(word0 & ANE_FW_RTK_LAST))

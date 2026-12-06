@@ -110,18 +110,24 @@ allOf:
                 - apple,t8142-avd
 
         reg:
+          minItems: 4
           items:
             - description: cm3 code
             - description: cm3 sram
             - description: mbox registers
             - description: decode ctrl registers
+            - description: >
+                PIODMA registers; the CM3 boot reads the SRAM base from
+                them. Optional: without it only the legacy transport runs.
 
         reg-names:
+          minItems: 4
           items:
             - const: code
             - const: sram
             - const: mbox
             - const: ctrl
+            - const: piodma
 
         iommus:
           minItems: 1

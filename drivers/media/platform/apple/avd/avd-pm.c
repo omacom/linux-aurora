@@ -277,7 +277,7 @@ int avd_pm_attach_perf(struct avd_dev *avd, unsigned int index)
 
 /*
  * Engage the optional "perf" floor only when active decode demand requires it:
- * frames larger than 1080p, multiple concurrent active streams, queue backlog,
+ * frames larger than 4K, multiple concurrent active streams, queue backlog,
  * or sustained high pixel throughput with Schmitt-trigger hysteresis and a
  * hold-down window to prevent floor thrashing.
  */

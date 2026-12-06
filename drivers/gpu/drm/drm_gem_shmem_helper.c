@@ -252,6 +252,15 @@ void drm_gem_shmem_free(struct drm_gem_shmem_object *shmem)
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_free);
 
+/* Reports the pages that back the object now (see &drm_gem_shmem_object.pages_changed). */
+static void drm_gem_shmem_pages_changed(struct drm_gem_shmem_object *shmem)
+{
+	if (shmem->pages_changed)
+		shmem->pages_changed(shmem, shmem->pages ?
+				     shmem->base.size >> PAGE_SHIFT :
+				     shmem->cpu_pages_count);
+}
+
 static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 {
 	struct drm_gem_object *obj = &shmem->base;
@@ -283,6 +292,8 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 
 	refcount_set(&shmem->pages_use_count, 1);
 
+	drm_gem_shmem_pages_changed(shmem);
+
 	return 0;
 }
 
@@ -310,6 +321,8 @@ void drm_gem_shmem_put_pages_locked(struct drm_gem_shmem_object *shmem)
 		shmem->pages = NULL;
 		shmem->pages_mark_accessed_on_put = false;
 		shmem->pages_mark_dirty_on_put = false;
+
+		drm_gem_shmem_pages_changed(shmem);
 	}
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_put_pages_locked);
@@ -585,6 +598,7 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 		return page;
 	shmem->cpu_pages[index] = page;
 	shmem->cpu_pages_count++;
+	drm_gem_shmem_pages_changed(shmem);
 	return page;
 }
 
@@ -622,6 +636,7 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 	}
 	kvfree(shmem->cpu_pages);
 	shmem->cpu_pages = NULL;
+	drm_gem_shmem_pages_changed(shmem);
 }
 
 static struct page *drm_gem_shmem_present_page(struct drm_gem_shmem_object *shmem,
@@ -1043,8 +1058,15 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = vma_get_page_prot(vma);
-	if (shmem->map_wc)
+	if (shmem->map_wc) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+		/*
+		 * The pages are plain system memory, so any uncached memory
+		 * type is safe. This lets KVM map them write-combined into a
+		 * guest instead of a cacheable or device type.
+		 */
+		vm_flags_set(vma, VM_ALLOW_ANY_UNCACHED);
+	}
 
 	return 0;
 }

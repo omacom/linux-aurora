@@ -59,10 +59,10 @@ struct Shared{preparations:Gate,state:State,changed:Changed,crashed:AtomicBool}
 impl Shared{fn drm(&self)->Result<()>{Ok(())} fn note_changed(&self){self.changed.notify_all();}}
 struct Context{m5:bool}impl Context{fn vm(&self)->&(){&()} fn is_m5(&self)->bool{self.m5}}
 struct Backend{shared:Shared,context:Context}
-struct Allocator<'a>{dev:&'a (),uat:&'a ()}
+struct Allocator<'a>{dev:&'a (),uat:&'a (),client:Option<&'a ()>}
 struct ComputeShared;struct ComputeScheduler;
 fn allocate(){if ALLOCATE.load(Ordering::SeqCst){NOW.fetch_add(25_000_000,Ordering::SeqCst);}}
-impl ComputeShared{fn new(_:&Allocator<'_>)->Result<Self>{allocate();Ok(Self)}}
+impl ComputeShared{fn new()->Result<Self>{allocate();Ok(Self)}}
 impl ComputeScheduler{fn new(_:&Allocator<'_>)->Result<Self>{allocate();Ok(Self)}}
 struct Init{shared:bool,scheduler:bool}
 impl Init{
@@ -83,7 +83,7 @@ fn main(){
   let b=Backend{context:Context{m5:false},shared:Shared{preparations:Gate,changed:Changed,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:Init{shared:false,scheduler:false},queues:Queues{compute_building:building,compute_scheduler_building:building}}))))}};
   let check=||{if CANCEL.load(Ordering::SeqCst)&&now_ns()>=10_000_000{Err(ECANCELED)}else{Ok(())}};
   let admission=Admission::new(20_000_000,&check);
-  let alloc=Allocator{dev:&(),uat:&()};
+  let alloc=Allocator{dev:&(),uat:&(),client:None};
   let r=if scheduler{b.compute_scheduler(&alloc,&Lease,&admission)}else{b.shared_compute(&admission)};
   assert_eq!(r,Err(if cancel{ECANCELED}else{EBUSY}),"constructor must propagate deadline/cancel");
   assert_eq!(now_ns(),if building{if cancel{10_000_000}else{20_000_000}}else{25_000_000});

@@ -474,7 +474,8 @@ static int combo_pm_notify(struct notifier_block *nb, unsigned long action, void
 	guard(mutex)(&dp->lock);
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		if (pm_suspend_default_s2idle() || dp->faulted || dp->aon_syscore ||
+		if (pm_suspend_default_s2idle() || pm_suspend_no_platform() ||
+		    dp->faulted || dp->aon_syscore ||
 		    dp->combo_mode == COMBO_SAFE || !dp->domain[0].active)
 			break;
 		if (!apple_sleep_usb_aon_keep(dp->port, true))

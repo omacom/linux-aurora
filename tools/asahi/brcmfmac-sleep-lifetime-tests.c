@@ -15,6 +15,11 @@ struct device_driver {
 struct pci_driver {
 	struct device_driver driver;
 };
+
+struct pci_dev {
+	int irq;
+};
+
 struct device {
 	pthread_mutex_t lock;
 	struct device_driver *driver;
@@ -22,8 +27,9 @@ struct device {
 };
 struct brcmf_pciedev_info {
 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
-	bool wowl_irq, wowl_enabled, fwseed;
+	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated;
 	int state, mbdata_resp_wait;
+	struct pci_dev *pdev;
 };
 struct brcmf_pciedev {
 	struct brcmf_pciedev_info *devinfo;
@@ -43,6 +49,7 @@ struct brcmf_bus {
 };
 static struct pci_driver brcmf_pciedrvr;
 static struct device_driver foreign_driver;
+static struct pci_dev endpoint_pdev;
 static struct device endpoint = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static _Thread_local bool endpoint_locked;
 static bool owned;
@@ -147,8 +154,18 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 /* The asynchronous setup publication is supplied before the callback starts. */
 #define smp_load_acquire(p) (*(p))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define wait_event_timeout(wait, condition, timeout) \
 	((void)(wait), (void)(condition), (void)(timeout))
+static void synchronize_irq(int irq)
+{
+	(void)irq;
+}
+
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *info)
+{
+	(void)info;
+}
 static void brcmf_txflowblock_if(struct brcmf_if *ifp, int reason, bool block)
 {
 	(void)ifp;
@@ -217,6 +234,7 @@ static void bind(bool setup_complete)
 	bus->bus_priv.pcie->devinfo =
 		calloc(1, sizeof(*bus->bus_priv.pcie->devinfo));
 	assert(bus->bus_priv.pcie->devinfo);
+	bus->bus_priv.pcie->devinfo->pdev = &endpoint_pdev;
 	bus->bus_priv.pcie->devinfo->setup_complete = setup_complete;
 	endpoint.driver = &brcmf_pciedrvr.driver;
 	endpoint.data = bus;

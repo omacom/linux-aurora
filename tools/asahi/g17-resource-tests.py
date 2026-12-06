@@ -116,7 +116,7 @@ def admission_tests(root, source):
      assert!(!guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(5)),"destination retains at most two channels");
      assert!(guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(6)));
      assert!((1..=6).all(|owner|guarded.owners.iter().filter(|o|**o==owner).count()<=pairs));
-     let mut recency=State::new();recency.owners[9]=1;recency.owners[2]=1;
+     let mut recency=State::new();recency.set_owner(9,1);recency.set_owner(2,1);
      recency.take_idle(9,1);let epoch=recency.epochs[9];
      assert_eq!(recency.borrow_warm_sibling(1,9),Some(2));
      assert_eq!(recency.epochs[2],0);assert_eq!(recency.epochs[9],epoch);
@@ -392,6 +392,7 @@ impl KernelObject {
 }
 struct Allocator<'a> {dev:&'a Device,uat:&'a Uat}
 impl Allocator<'_> {
+ fn backing(&self,size:usize,cpu:CpuMap)->Result<KernelObject> {KernelObject::backing(self.dev,size,cpu)}
 '''+method+'''
 }
 fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std::result::Result<u64,i32>,attempts:usize) {

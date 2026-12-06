@@ -4,8 +4,10 @@
  * Firmware fills RAM and CPU release addresses. Keep new devices disabled;
  * CPU harvesting, firmware handoff and enables need separate qualification.
  */
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	#address-cells = <2>;
@@ -139,7 +141,6 @@
 	};
 
 	cpu_pmu: pmu {
-		status = "disabled";
 		compatible = "apple,t8142-pmu";
 		interrupt-parent = <&aic>;
 		/* The AIC raises both clusters' PMU FIQs as this one, as on T8140. */
@@ -215,6 +216,19 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 		status = "disabled";
+	};
+
+	/*
+	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
+	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
+	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
+	 * boot core (P core 0) then never powers down in WFI. Same pmgr in
+	 * the J704, J813 and J815 ADTs.
+	 */
+	cluster_pwrgate: power-gate@380724000 {
+		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
+		reg = <0x3 0x80724000 0x0 0x4>,
+		      <0x3 0x80724060 0x0 0x4>;
 	};
 };
 
@@ -313,3 +327,4 @@
 };
 
 #include "t8142-peripherals.dtsi"
+#include "t8142-psci-idle.dtsi"

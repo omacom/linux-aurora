@@ -46,7 +46,7 @@ PREPARE = handoff.PREPARE
 
 EXTRA = r'''
 thread_local! {
-    static UNMAPPED: RefCell<Vec<(u64, u64)>> = RefCell::new(Vec::new());
+    static FAIL_ENCODE: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static CLOSED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static POISONED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     static STOPPED: RefCell<bool> = RefCell::new(false);
@@ -138,9 +138,9 @@ fn main() {
     let d = device(false);
     d.render(1, SCISSOR, 64, true).unwrap();
     d.render(1, SCISSOR, 64, true).unwrap();
-    UNMAPPED.with(|u| u.borrow_mut().push((2, SCISSOR)));
-    let r = d.render(2, SCISSOR, 64, true); refused(&d, r, EFAULT, "unmapped scissor", 2);
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(2));
+    let r = d.render(2, SCISSOR, 64, true); refused(&d, r, EFAULT, "late prepare refusal", 2);
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     d.render(2, SCISSOR, 64, true).unwrap();
     CLOSED.with(|c| c.borrow_mut().push(3));
     let r = d.render(3, SCISSOR, 64, true); refused(&d, r, ENOENT, "closed VM", 3);
@@ -149,13 +149,13 @@ fn main() {
     d.render(1, SCISSOR, 64, true).unwrap();
     assert_eq!(d.job(|j| j.generation), 4);
     d.render(2, SCISSOR, ALLOC_LIMIT, true).unwrap();
-    println!("PASS render: unmapped address, closed VM and failed target allocation fail their job only; the session, its path and the client VMs serve on");
+    println!("PASS render: late prepare refusal, closed VM and failed target allocation fail their job only; the session, its path and the client VMs serve on");
 
     drop(d);
     let d = device(false);
-    UNMAPPED.with(|u| u.borrow_mut().push((1, SCISSOR)));
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(1));
     let r = d.render(1, SCISSOR, 64, true); refused(&d, r, EFAULT, "first frame", 0);
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     d.render(1, SCISSOR, 64, true).unwrap();
     d.render(2, SCISSOR, 64, true).unwrap();
     println!("PASS render: a first frame refused after its kernel aliases were made is prepared again");
@@ -166,9 +166,9 @@ fn main() {
     assert!(d.render(1, SCISSOR, 64, true).is_err() && !d.live(), "a job that did not retire must still end the session");
     drop(d);
     let d = device(true);
-    UNMAPPED.with(|u| u.borrow_mut().push((1, SCISSOR)));
+    FAIL_ENCODE.with(|u| u.borrow_mut().push(1));
     assert!(d.render(1, SCISSOR, 64, true).is_err() && !d.live(), "a crashed firmware must still end the session");
-    UNMAPPED.with(|u| u.borrow_mut().clear());
+    FAIL_ENCODE.with(|u| u.borrow_mut().clear());
     println!("PASS render: an unretired job and a crashed firmware stay fatal");
     compute();
 }
@@ -203,9 +203,9 @@ def build(read):
          'pub fn retain_t8140_job(&self) -> Result<T8140VmJobGuard> {\n'
          '            if CLOSED.with(|c| c.borrow().contains(&self.id)) { Err(ENOENT) } else { Ok(T8140VmJobGuard) } }\n'
          '        pub fn status(&self) -> Option<Status> { Some(Status(self.id)) }'),
-        ('pub fn translate_iova(&self, a: u64) -> Result<u64> { Ok(a) }',
-         'pub fn translate_iova(&self, a: u64) -> Result<u64> {\n'
-         '            if UNMAPPED.with(|u| u.borrow().contains(&(self.id, a))) { Err(EFAULT) } else { Ok(a) } }'),
+        ('fn encode_application(&mut self, _: &AsahiDrmDevice, _: Frame) -> Result { Ok(()) }',
+         'fn encode_application(&mut self, _: &AsahiDrmDevice, _: Frame) -> Result {\n'
+         '        if FAIL_ENCODE.with(|u| u.borrow().contains(&self.job.program.vm.id)) { Err(EFAULT) } else { Ok(()) } }'),
         ('fn regrow_wc_at(&mut self, _: &AsahiDrmDevice, _: &mmu::Vm, _: u64, size: usize) -> Result {',
          'fn regrow_wc_at(&mut self, _: &AsahiDrmDevice, _: &mmu::Vm, _: u64, size: usize) -> Result {\n'
          '        if size > ALLOC_LIMIT { return Err(ENOMEM); }'),

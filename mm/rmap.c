@@ -1803,7 +1803,8 @@ static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area
 		if (!was_anon)
 			mod_mthp_stat(0, MTHP_STAT_NR_ANON, 1);
 	}
-	ret = mm_subpage_bind_rmap(subpage, vma, address);
+	ret = mm_subpage_bind_rmap(subpage, vma, address,
+				   GFP_NOWAIT | __GFP_NOWARN);
 	if (ret)
 		return ret;
 	atomic_inc(&subpage->mapcount);

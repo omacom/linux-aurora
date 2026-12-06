@@ -400,7 +400,7 @@ struct Admitted { regs: regs::Regs, adt: adt::GpuAdt, board_images: u32 }
 '''
 
 RS_MAIN = r'''
-static T6031: Config = Config { platform: hw::Platform::DeviceTree, machine: "apple,j516c", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
+static T6031: Config = Config { platform: hw::Platform::DeviceTree, machine: "apple,t6031", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
 static T6030: Config = Config { platform: hw::Platform::AdtWithPmp, machine: "apple,t6030", name: "T6030 G15S", firmware: (), board: hw::Board::Templates };
 const TAIL: [&str; 6] = ["adt", "identity", "coherent", "board_images", "regs", "hold"];
 fn run(cfg: &'static Config, machine: bool, pmp: i32, display: i32) -> (Result<()>, Vec<&'static str>) {

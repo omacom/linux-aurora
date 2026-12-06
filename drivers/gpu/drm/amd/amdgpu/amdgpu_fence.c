@@ -455,6 +455,7 @@ int amdgpu_fence_driver_init_ring(struct amdgpu_ring *ring)
 	ring->fence_drv.sync_seq = 0;
 	atomic_set(&ring->fence_drv.last_seq, 0);
 	ring->fence_drv.initialized = false;
+	ring->fence_drv.irq_enabled = false;
 
 	timer_setup(&ring->fence_drv.fallback_timer, amdgpu_fence_fallback, 0);
 
@@ -551,9 +552,12 @@ void amdgpu_fence_driver_hw_fini(struct amdgpu_device *adev)
 
 		if (!drm_dev_is_unplugged(adev_to_drm(adev)) &&
 		    ring->fence_drv.irq_src &&
-		    amdgpu_fence_need_ring_interrupt_restore(ring))
+		    ring->fence_drv.irq_enabled &&
+		    amdgpu_fence_need_ring_interrupt_restore(ring)) {
 			amdgpu_irq_put(adev, ring->fence_drv.irq_src,
 				       ring->fence_drv.irq_type);
+			ring->fence_drv.irq_enabled = false;
+		}
 
 		timer_delete_sync(&ring->fence_drv.fallback_timer);
 	}
@@ -601,6 +605,7 @@ void amdgpu_fence_driver_sw_fini(struct amdgpu_device *adev)
 		kfree(ring->fence_drv.fences);
 		ring->fence_drv.fences = NULL;
 		ring->fence_drv.initialized = false;
+		ring->fence_drv.irq_enabled = false;
 	}
 }
 
@@ -628,9 +633,12 @@ void amdgpu_fence_driver_hw_init(struct amdgpu_device *adev)
 
 		/* enable the interrupt */
 		if (ring->fence_drv.irq_src &&
-		    amdgpu_fence_need_ring_interrupt_restore(ring))
-			amdgpu_irq_get(adev, ring->fence_drv.irq_src,
-				       ring->fence_drv.irq_type);
+		    !ring->fence_drv.irq_enabled &&
+		    amdgpu_fence_need_ring_interrupt_restore(ring)) {
+			if (!amdgpu_irq_get(adev, ring->fence_drv.irq_src,
+					    ring->fence_drv.irq_type))
+				ring->fence_drv.irq_enabled = true;
+		}
 	}
 }
 

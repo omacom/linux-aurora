@@ -48,6 +48,10 @@ struct rtk_test_ctx {
 	unsigned int n_recv;
 	u8 recv_ep;
 	u64 recv_msg;
+
+	int send_ret;
+	u8 ioreport_fill;
+	void (*on_send)(struct rtk_test_ctx *ctx, u8 ep, u64 message);
 };
 
 static int rtk_test_send(struct apple_rtkit *rtk, u8 ep, u64 message,
@@ -60,6 +64,10 @@ static int rtk_test_send(struct apple_rtkit *rtk, u8 ep, u64 message,
 		ctx->sent[ctx->n_sent].msg = message;
 	}
 	ctx->n_sent++;
+	if (ctx->send_ret)
+		return ctx->send_ret;
+	if (ctx->on_send)
+		ctx->on_send(ctx, ep, message);
 	return 0;
 }
 
@@ -151,9 +159,14 @@ static int rtk_test_init(struct kunit *test)
 	rtk->handshake_timeout_ms = APPLE_RTKIT_HANDSHAKE_TIMEOUT_MS;
 	init_completion(&rtk->epmap_completion);
 	init_completion(&rtk->coreanalytics_completion);
+	init_completion(&rtk->ioreport_completion);
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
 	init_completion(&rtk->strict_idle_done);
+	mutex_init(&rtk->ioreport_lock);
+	spin_lock_init(&rtk->ioreport_state_lock);
+	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+	rtk->ioreport_timeout_ms = APPLE_RTKIT_IOREPORT_TIMEOUT_MS;
 	INIT_KFIFO(rtk->sync_ack_fifo);
 	INIT_KFIFO(rtk->m5_saved.deferred);
 	INIT_DELAYED_WORK(&rtk->crashlog_late_work, apple_rtkit_crashlog_late);
@@ -792,27 +805,28 @@ static void rtk_test_kdebug(struct kunit *test)
 
 static void rtk_test_coreanalytics_encoding(struct kunit *test)
 {
-	u64 reply;
+	u64 req, expected, reply;
+	u32 count;
 
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(APPLE_RTKIT_CA_UNIT_4K |
-							     FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3)),
-			0x3000);
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(APPLE_RTKIT_CA_UNIT_1M |
-							     FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2)),
-			0x200000);
+	req = APPLE_RTKIT_CA_UNIT_4K | FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0x3000);
+	req = APPLE_RTKIT_CA_UNIT_1M | FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0x200000);
 	/* Without a unit there is no size. */
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2)),
-			0);
+	req = FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0);
 
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x3000, 0x40000, &reply), 0);
-	KUNIT_EXPECT_EQ(test, reply,
-			FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_BUFFER_REPLY) |
-			FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3) | APPLE_RTKIT_CA_UNIT_4K | 0x40000);
+	expected = FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_BUFFER_REPLY) |
+		   FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3) | APPLE_RTKIT_CA_UNIT_4K | 0x40000;
+	KUNIT_EXPECT_EQ(test, reply, expected);
 	/* A partial unit rounds up; a megabyte or more counts in megabytes. */
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x2001, 0, &reply), 0);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_CA_COUNT, reply), 3);
+	count = FIELD_GET(APPLE_RTKIT_CA_COUNT, reply);
+	KUNIT_EXPECT_EQ(test, count, 3U);
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x180000, 0, &reply), 0);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_CA_COUNT, reply), 2);
+	count = FIELD_GET(APPLE_RTKIT_CA_COUNT, reply);
+	KUNIT_EXPECT_EQ(test, count, 2U);
 	KUNIT_EXPECT_TRUE(test, reply & APPLE_RTKIT_CA_UNIT_1M);
 	KUNIT_EXPECT_FALSE(test, reply & APPLE_RTKIT_CA_UNIT_4K);
 
@@ -994,6 +1008,137 @@ static void rtk_test_crashlog_header_valid(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 0);
 }
 
+static void rtk_test_ioreport_reply_on_send(struct rtk_test_ctx *ctx, u8 ep,
+					    u64 message)
+{
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 reply = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+			       APPLE_RTKIT_IOREPORT_SAMPLE);
+
+	if (ep != APPLE_RTKIT_EP_IOREPORT ||
+	    FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, message) !=
+	    APPLE_RTKIT_IOREPORT_SAMPLE)
+		return;
+
+	memset(rtk->ioreport_buffer.buffer, ctx->ioreport_fill,
+	       rtk->ioreport_buffer.size);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_IOREPORT, reply, false, 0);
+}
+
+static void rtk_test_ioreport_setup_buffer(struct kunit *test,
+					   struct rtk_test_ctx *ctx)
+{
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 req = rtk_test_buffer_request(APPLE_RTKIT_BUFFER_REQUEST, SZ_4K, 0);
+
+	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_IOREPORT, req, false, 0);
+	KUNIT_ASSERT_EQ(test, apple_rtkit_ioreport_size(rtk), (size_t)SZ_4K);
+	KUNIT_ASSERT_NOT_NULL(test, rtk->ioreport_buffer.buffer);
+}
+
+static void rtk_test_ioreport_snapshot_ok(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 sample = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+				APPLE_RTKIT_IOREPORT_SAMPLE);
+	u8 dst[64] = {};
+	size_t len = 0;
+
+	rtk_test_ioreport_setup_buffer(test, ctx);
+	ctx->ioreport_fill = 0x5a;
+	ctx->on_send = rtk_test_ioreport_reply_on_send;
+
+	KUNIT_ASSERT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			0);
+	KUNIT_EXPECT_EQ(test, len, sizeof(dst));
+	KUNIT_EXPECT_EQ(test, dst[0], (u8)0x5a);
+	KUNIT_EXPECT_EQ(test, dst[sizeof(dst) - 1], (u8)0x5a);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_IDLE);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 2U);
+	rtk_test_expect_sent(test, 1, APPLE_RTKIT_EP_IOREPORT, sample);
+}
+
+static void rtk_test_ioreport_late_reply_rejected_until_drained(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 sample = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+				APPLE_RTKIT_IOREPORT_SAMPLE);
+	u8 dst[64] = {};
+	size_t len = 0;
+
+	rtk_test_ioreport_setup_buffer(test, ctx);
+	rtk->ioreport_timeout_ms = 20;
+	memset(rtk->ioreport_buffer.buffer, 0x11, rtk->ioreport_buffer.size);
+
+	/* Request A times out and remains pending in flight. */
+	KUNIT_EXPECT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_TIMED_OUT);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+
+	/* Request B is rejected without sending another sample while A is pending. */
+	KUNIT_EXPECT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 2U);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_TIMED_OUT);
+
+	/* Late reply for A drains the pending state without completing a waiter. */
+	memset(rtk->ioreport_buffer.buffer, 0x22, rtk->ioreport_buffer.size);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_IOREPORT, sample, false, 0);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_IDLE);
+	KUNIT_EXPECT_FALSE(test, completion_done(&rtk->ioreport_completion));
+
+	/* Request C now sends a fresh sample and receives C's own data. */
+	ctx->ioreport_fill = 0x33;
+	ctx->on_send = rtk_test_ioreport_reply_on_send;
+	KUNIT_ASSERT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			0);
+	KUNIT_EXPECT_EQ(test, len, sizeof(dst));
+	KUNIT_EXPECT_EQ(test, dst[0], (u8)0x33);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 3U);
+	rtk_test_expect_sent(test, 2, APPLE_RTKIT_EP_IOREPORT, sample);
+}
+
+static void rtk_test_ioreport_unsolicited_reply_and_send_error(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 sample = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
+				APPLE_RTKIT_IOREPORT_SAMPLE);
+	u8 dst[64] = {};
+	size_t len = 0;
+
+	rtk_test_ioreport_setup_buffer(test, ctx);
+	rtk->ioreport_timeout_ms = 20;
+
+	/* An unsolicited reply while idle must not arm the completion. */
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_IOREPORT, sample, false, 0);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_IDLE);
+	KUNIT_EXPECT_FALSE(test, completion_done(&rtk->ioreport_completion));
+
+	/* A failed send must restore idle state so later requests proceed. */
+	ctx->send_ret = -EIO;
+	KUNIT_EXPECT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_IDLE);
+
+	/* With no reply, a subsequent request still times out rather than completing early. */
+	ctx->send_ret = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_rtkit_ioreport_snapshot(rtk, dst, sizeof(dst), &len),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, rtk->ioreport_state, APPLE_RTKIT_IOREPORT_TIMED_OUT);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -1022,6 +1167,9 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_crashlog_unreadable),
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),
 	KUNIT_CASE(rtk_test_crashlog_header_valid),
+	KUNIT_CASE(rtk_test_ioreport_snapshot_ok),
+	KUNIT_CASE(rtk_test_ioreport_late_reply_rejected_until_drained),
+	KUNIT_CASE(rtk_test_ioreport_unsolicited_reply_and_send_error),
 	{}
 };
 

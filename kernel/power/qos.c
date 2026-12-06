@@ -602,6 +602,7 @@ s32 freq_qos_read_value(struct freq_constraints *qos,
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(freq_qos_read_value);
 
 /**
  * freq_qos_apply - Add/modify/remove frequency QoS request.

@@ -88,7 +88,10 @@ struct apple_smc_wake_reason;
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
- * @event_handlers: Notifier call chain for events received from SMC
+ * @event_handlers: Notifier call chain for events received from SMC; when
+ *                  non-NULL, the notifier data pointer points to a u64
+ *                  CLOCK_MONOTONIC receive timestamp in nanoseconds (0 for
+ *                  sleep-buffered notifications)
  * @rtk: Pointer to Apple RTKit instance
  * @init_done: Completion for initialization
  * @boot_stage: Current boot stage of SMC
@@ -107,6 +110,7 @@ struct apple_sleep_smc_policy;
 
 struct apple_smc {
 	struct device *dev;
+	u64 bind_gen;
 
 	u32 key_count;
 	smc_key first_key;
@@ -122,6 +126,7 @@ struct apple_smc {
 	bool sleep_warned;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
+	u64 sleep_pmvc_at;
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;
@@ -133,7 +138,6 @@ struct apple_smc {
 	 * resolve only the matching pending ID; timeout never cancels SRAM use.
 	 */
 	bool saved_enabled, saved_blocked, saved_scope, saved_committed;
-	bool port_dark_wake;
 	bool saved_pending, saved_recovery, saved_wake;
 	int saved_fault, saved_notice_error, saved_restore_error;
 	/*
@@ -165,6 +169,8 @@ struct apple_smc {
 	 * radio alone among them, and when the last sleep began.
 	 */
 	unsigned int dark_wakes, radio_dark_wakes;
+	/* MBSW bits that, alone, are a dark wake (apple,dark-wake-reasons) */
+	u64 dark_wake_mask;
 	ktime_t sleep_entry_boot, sleep_entry_mono;
 	/* MBSW's bits as this SoC numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
@@ -261,6 +267,41 @@ int apple_smc_warm_reset_parse(struct device_node *np, struct apple_smc_warm_res
  * @wr: the parsed reset; cleared
  */
 void apple_smc_warm_reset_put(struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_ready - report whether the SMC for @wr is bound
+ * @wr: the parsed reset
+ *
+ * Return: True when @wr has a parsed reset and its SMC device is bound.
+ */
+bool apple_smc_warm_reset_ready(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_lock - pin the SMC binding across a runtime warm reset
+ * @wr: the parsed reset
+ *
+ * Acquires the SMC device lock and verifies that the SMC driver is bound.
+ * Callers must pair a true return with apple_smc_warm_reset_unlock() and call
+ * apple_smc_warm_reset_locked() while holding it.
+ *
+ * Return: True when locked and bound, false otherwise (unlocked).
+ */
+bool apple_smc_warm_reset_lock(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_unlock - release the lock taken by apple_smc_warm_reset_lock()
+ * @wr: the parsed reset
+ */
+void apple_smc_warm_reset_unlock(const struct apple_smc_warm_reset *wr);
+
+/**
+ * apple_smc_warm_reset_locked - give a parsed warm reset with the SMC binding pinned
+ * @wr: the parsed reset
+ * @noirq: from another device's noirq callbacks
+ *
+ * Return: Zero on success, -ENODEV when the SMC isn't bound, or the first write's error.
+ */
+int apple_smc_warm_reset_locked(const struct apple_smc_warm_reset *wr, bool noirq);
 
 /**
  * apple_smc_warm_reset - give a parsed warm reset

@@ -6,6 +6,7 @@
 #include <linux/dma-map-ops.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -36,9 +37,10 @@
 
 #define ANE_H16_TX_WORDS 272
 /* Private program window above the SHAREDMALLOC range; host policy. */
-#define ANE_H16_PROGRAM_WINDOW SZ_1G
-/* ane_h16_alloc_prot(): a DVA range from the program window. */
+#define ANE_H16_PROGRAM_WINDOW (4ULL * SZ_1G)
+/* ane_h16_alloc_prot(): a DVA range from the program or shared window. */
 #define ANE_H16_PROGRAM_ANY U64_MAX
+#define ANE_H16_SHARED_ANY (U64_MAX - 1)
 
 struct ane_h16_mapping {
 	struct list_head node;
@@ -56,7 +58,11 @@ struct ane_h16_device {
 	struct ane_h16_boot boot;
 	struct device *dev;
 	void __iomem *window[ANE_H16_WINDOWS];
-	struct device *power[5];
+	struct device *power[ANE_FW_DOMAINS_MAX];
+	/* The T8112 power gate word, or NULL (ane_fw_platform.pwgate_window). */
+	void __iomem *pwgate_base;
+	void __iomem *pwgate;
+	bool pwgate_opened;
 	/* Optional "perf" floor, voted only while an EXECUTE is in flight. */
 	struct device *perf;
 	bool perf_held;
@@ -126,14 +132,14 @@ struct ane_h16_device {
 	bool rpm_enabled;
 	bool rpm_held;
 	bool rpm_busy;
-	/* genpd's transitions of each of the five domains across a sleep. */
+	/* genpd's transitions of each ANE domain across a sleep. */
 	struct ane_h16_genpd {
 		struct notifier_block nb;
 		struct ane_h16_device *h;
 		bool added;
 		unsigned int offs, ons;
 		u64 off_at, off_ns;
-	} genpd[5];
+	} genpd[ANE_FW_DOMAINS_MAX];
 	u64 resume_ready_ns;
 	/* EXCLAVE_MODE_STOP completed in this firmware boot (variant build). */
 	bool mode_stopped;
@@ -378,45 +384,81 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
 	return status & BIT(2) ? 0 : -ETIMEDOUT;
 }
 
-/* Reverse of acquisition: perf floor, DARTs, then base, td, mpm, cpu, sys. */
+/*
+ * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
+ * power off base, td, mpm and cpu while the DARTs and sys stay powered so any
+ * in-flight DMA still has live translations, then suspend the DARTs and drop
+ * sys last.
+ */
 static void ane_h16_power_down(struct ane_h16_device *h)
 {
 	unsigned int i;
 
 	ane_h16_busy(h, false);
 	ane_h16_irq_wait_set(h, false);
+	if (h->engine_on && !h->boot.soc->sleep_warm && h->boot.build) {
+		h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
+				     h->boot.build->cpu_control, 0);
+		(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+					  h->boot.build->cpu_control);
+		h->boot.transport_ops->write_barrier(h->boot.ctx);
+		usleep_range(50, 100);
+	}
+	for (i = h->powered; i-- > 1; )
+		pm_runtime_put_sync(h->power[i]);
 	for (i = ARRAY_SIZE(h->dart); i-- > 0; )
 		pm_runtime_put_sync(h->dart[i]);
-	for (i = h->powered; i-- > 0; )
-		pm_runtime_put_sync(h->power[i]);
+	if (h->powered)
+		pm_runtime_put_sync(h->power[0]);
 	WRITE_ONCE(h->engine_on, false);
 	dev_info(h->dev, "H16 ANE: powered down\n");
 }
 
-/* The five domains in order, then the DARTs (their resume restores SID0). */
+/*
+ * Raise sys and confirm it settled with BUSY clear before restoring the DARTs,
+ * then raise cpu, mpm, td and base and confirm each settled before engine MMIO.
+ */
 static int ane_h16_power_up(struct ane_h16_device *h)
 {
-	unsigned int i, j;
+	unsigned int i = 0, j = 0;
 	int ret;
 
-	for (i = 0; i < h->powered; i++) {
-		ret = pm_runtime_resume_and_get(h->power[i]);
-		if (ret < 0)
-			goto power;
+	if (!h->powered)
+		return -ENODEV;
+	ret = pm_runtime_resume_and_get(h->power[0]);
+	if (ret < 0)
+		return ret;
+	ret = apple_pmgr_ps_verify_state(h->power[0], true);
+	if (ret && ret != -EOPNOTSUPP) {
+		dev_err(h->dev, "H16 ANE: sys domain did not settle on (%d)\n", ret);
+		goto power0;
 	}
 	for (j = 0; j < ARRAY_SIZE(h->dart); j++) {
 		ret = pm_runtime_resume_and_get(h->dart[j]);
 		if (ret < 0)
 			goto dart;
 	}
+	for (i = 1; i < h->powered; i++) {
+		ret = pm_runtime_resume_and_get(h->power[i]);
+		if (ret < 0)
+			goto power;
+		ret = apple_pmgr_ps_verify_state(h->power[i], true);
+		if (ret && ret != -EOPNOTSUPP) {
+			dev_err(h->dev, "H16 ANE: domain %u did not settle on (%d)\n", i, ret);
+			i++;
+			goto power;
+		}
+	}
 	WRITE_ONCE(h->engine_on, true);
 	return 0;
+power:
+	while (i-- > 1)
+		pm_runtime_put_sync(h->power[i]);
 dart:
 	while (j--)
 		pm_runtime_put_sync(h->dart[j]);
-power:
-	while (i--)
-		pm_runtime_put_sync(h->power[i]);
+power0:
+	pm_runtime_put_sync(h->power[0]);
 	return ret;
 }
 
@@ -484,11 +526,74 @@ static int ane_h16_warm_boot(struct ane_h16_device *h)
 }
 
 /* Called by genpd under its lock, in the noirq phase too: record only. */
+/*
+ * The T8112 power gate. Its word gates the ANE: bits 29:28 set (it reads
+ * 0x30000000) is closed, both clear is open. It must be open before the CPU
+ * domain (power-domains[0]) turns on and is closed again after that turns
+ * off, with ANE_SYS, its parent, on both times: genpd calls this after the
+ * parent is on and before the domain is written (PRE_ON), and after the
+ * domain is off and before the parent goes off (OFF). Only the two known
+ * values are written; any other word fails the power-up without a write.
+ */
+#define ANE_H16_PWGATE_CLOSED GENMASK(29, 28)
+#define ANE_H16_PWGATE_POLL_US 10
+#define ANE_H16_PWGATE_TIMEOUT_US 100000
+
+static int ane_h16_pwgate_event(struct ane_h16_device *h, unsigned long action)
+{
+	u32 gate;
+	int ret;
+
+	switch (action) {
+	case GENPD_NOTIFY_PRE_ON:
+		gate = readl(h->pwgate);
+		if (!(gate & ANE_H16_PWGATE_CLOSED))
+			return NOTIFY_OK;
+		if (gate != ANE_H16_PWGATE_CLOSED) {
+			dev_err(h->dev, "H16 ANE: power gate word %#x is not a known state\n",
+				gate);
+			return notifier_from_errno(-EIO);
+		}
+		writel(0, h->pwgate);
+		ret = readl_poll_timeout_atomic(h->pwgate, gate, !(gate & ANE_H16_PWGATE_CLOSED),
+						ANE_H16_PWGATE_POLL_US,
+						ANE_H16_PWGATE_TIMEOUT_US);
+		if (ret) {
+			writel(ANE_H16_PWGATE_CLOSED, h->pwgate);
+			dev_err(h->dev, "H16 ANE: power gate did not open (word %#x)\n", gate);
+			return notifier_from_errno(ret);
+		}
+		h->pwgate_opened = true;
+		return NOTIFY_OK;
+	case GENPD_NOTIFY_OFF:
+		if (!h->pwgate_opened)
+			return NOTIFY_OK;
+		h->pwgate_opened = false;
+		writel(ANE_H16_PWGATE_CLOSED, h->pwgate);
+		ret = readl_poll_timeout_atomic(h->pwgate, gate,
+						(gate & ANE_H16_PWGATE_CLOSED) ==
+						ANE_H16_PWGATE_CLOSED,
+						ANE_H16_PWGATE_POLL_US,
+						ANE_H16_PWGATE_TIMEOUT_US);
+		if (ret)
+			dev_warn(h->dev, "H16 ANE: power gate did not close (word %#x)\n", gate);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
 static int ane_h16_genpd_event(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct ane_h16_genpd *g = container_of(nb, struct ane_h16_genpd, nb);
 	u64 now = ktime_get_boottime_ns();
 
+	if (g == &g->h->genpd[g->h->boot.soc->pwgate_domain] && g->h->pwgate) {
+		int ret = ane_h16_pwgate_event(g->h, action);
+
+		if (ret != NOTIFY_OK && ret != NOTIFY_DONE)
+			return ret;
+	}
 	if (action == GENPD_NOTIFY_OFF) {
 		g->offs++;
 		g->off_at = now;
@@ -503,7 +608,7 @@ static int ane_h16_genpd_event(struct notifier_block *nb, unsigned long action, 
 
 static void ane_h16_genpd_record(struct ane_h16_device *h)
 {
-	char line[160];
+	char line[256];
 	int n = 0;
 
 	for (unsigned int i = 0; i < h->powered; i++)
@@ -536,12 +641,41 @@ static int ane_h16_sys_cycle(struct ane_h16_device *h)
 	struct device_node *np = of_parse_phandle(h->dev->of_node, "power-domains", 0);
 	int ret;
 
+	/* T8112: power-domains[0] is the CPU domain; ANE_SYS is its parent. */
+	if (np && h->boot.soc->sys_parent) {
+		struct device_node *cpu = np;
+
+		np = of_parse_phandle(cpu, "power-domains", 0);
+		of_node_put(cpu);
+	}
 	if (!np)
 		return -ENODEV;
 	ret = apple_pmgr_ps_cycle(np);
 	of_node_put(np);
 	if (ret)
 		dev_err(h->dev, "H16 ANE: sys domain power cycle failed, error %d\n", ret);
+	return ret;
+}
+
+/*
+ * After the engine is powered up again: on a SoC whose ANE DARTs lose SID0's
+ * translation registers with the engine (dart_reattach), attaching the
+ * retained domain again rewrites them from its page tables and synchronizes
+ * the TLBs, as the H17 cold path does. The DART devices' own runtime resume
+ * runs before the ANE domains are up, so it cannot restore them there.
+ */
+static int ane_h16_dart_reattach(struct ane_h16_device *h)
+{
+	int ret;
+
+	if (!h->boot.soc->dart_reattach || !h->attached)
+		return 0;
+	iommu_detach_device(h->domain, h->dev);
+	ret = iommu_attach_device(h->domain, h->dev);
+	if (ret) {
+		h->attached = false;
+		dev_err(h->dev, "H16 ANE: DART attach after power-up failed, error %d\n", ret);
+	}
 	return ret;
 }
 
@@ -559,7 +693,8 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 		offs[i] = h->genpd[i].offs;
 	if (h->engine_on)
 		ane_h16_power_down(h);
-	for (i = 1; verify && i < h->powered; i++) {
+	/* With sys_parent, power-domains[0] is a child of ANE_SYS too. */
+	for (i = h->boot.soc->sys_parent ? 0 : 1; verify && i < h->powered; i++) {
 		if (!h->genpd[i].added || h->genpd[i].offs == offs[i]) {
 			dev_err(h->dev, "H16 ANE: domain %u did not power off; no restart\n", i);
 			/* Powered again, so the quarantine can read its evidence. */
@@ -567,7 +702,7 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 			return ret ?: -EIO;
 		}
 	}
-	if (verify) {
+	if (verify && (!h->genpd[0].added || h->genpd[0].offs == offs[0])) {
 		ret = ane_h16_sys_cycle(h);
 		if (ret) {
 			ret = ane_h16_power_up(h) ?: ret;
@@ -575,6 +710,8 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 		}
 	}
 	ret = ane_h16_power_up(h);
+	if (!ret)
+		ret = ane_h16_dart_reattach(h);
 	if (!ret)
 		ret = ane_h16_dapf(b, true);
 	if (!ret)
@@ -687,16 +824,28 @@ static void ane_h16_unpark(struct ane_h16_device *h)
 		 h->resume_replayed, restarts);
 }
 
+static void ane_h16_wake_put(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	pm_runtime_mark_last_busy(h->dev);
+	pm_runtime_put_autosuspend(h->dev);
+}
+
 /*
  * A request for a parked engine: runtime PM resumes the device (and its
  * DART suppliers) and its resume callback boots the engine. Called without
- * ane_h16_lock, which the callback takes.
+ * ane_h16_lock, which the callback takes. When @held is non-NULL, hand the
+ * runtime-PM reference to the caller so the engine cannot autosuspend again
+ * before admission completes.
  */
-static int ane_h16_session_wake(void *ctx)
+static int ane_h16_session_wake(void *ctx, bool *held)
 {
 	struct ane_h16_device *h = ctx;
 	int ret;
 
+	if (held)
+		*held = false;
 	if (!READ_ONCE(h->parked))
 		return 0;
 	/* The system is going to sleep or coming back: PM_POST_SUSPEND wakes waiters. */
@@ -719,9 +868,16 @@ static int ane_h16_session_wake(void *ctx)
 		pm_runtime_put_sync_suspend(h->dev);
 		return -EAGAIN;
 	}
-	pm_runtime_mark_last_busy(h->dev);
-	pm_runtime_put_autosuspend(h->dev);
-	return READ_ONCE(h->session.quarantined) ? -EIO : 0;
+	if (READ_ONCE(h->session.quarantined)) {
+		ane_h16_wake_put(h);
+		return -EIO;
+	}
+	if (held) {
+		*held = true;
+		return 0;
+	}
+	ane_h16_wake_put(h);
+	return 0;
 }
 
 /*
@@ -843,6 +999,22 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 		h->genpd[i].off_ns = 0;
 	}
 	WRITE_ONCE(h->sleep_quarantined, false);
+	/*
+	 * A bring-up that failed after RUN, every restart used: the firmware
+	 * cannot be asked for anything and holds no program. Power the engine
+	 * off under it, as for a hung session, and let the sleep go on. It stays
+	 * off and quarantined until reboot, every mapping held.
+	 */
+	if (!h->program_ready && h->boot.ran && h->boot.quarantined && ane_t6021_hung_stop) {
+		if (h->engine_on) {
+			unsigned int held = ane_h16_hold_darts(h);
+
+			ane_h16_power_down(h);
+			ane_h16_release_darts(h, held);
+			dev_info(h->dev, "H16 ANE: engine that failed its bring-up powered off for system sleep\n");
+		}
+		return 0;
+	}
 	if (!h->program_ready || (h->boot.quarantined && !ane_t6021_hung_stop))
 		return -EBUSY;
 	ane_h16_session_sleep(&h->session, true);
@@ -1195,7 +1367,8 @@ static int ane_h16_map_heap_tail(struct ane_h16_device *h)
 {
 	struct ane_h16_boot *b = &h->boot;
 	u64 tail = b->soc->preload_dva[1] + b->soc->preload_size[1];
-	u64 end = b->soc->preload_dva[0] + b->build->config_span;
+	u64 end = b->soc->preload_dva[0] +
+		  (b->build->tail_end ?: b->build->config_span);
 	struct ane_fw_surface s;
 	int ret;
 
@@ -1304,9 +1477,10 @@ static void ane_h16_mapping_free(struct ane_h16_mapping *m)
 }
 
 /*
- * Map size bytes of fresh zeroed memory at dva, or with ANE_H16_PROGRAM_ANY
- * at a range of the program window. Memory that never reached the IOMMU is
- * freed on failure; a failed or partial iommu_map_sgtable() keeps the
+ * Map size bytes of fresh zeroed memory at dva, at a range of the program
+ * window (ANE_H16_PROGRAM_ANY), or at the next bounded shared DVA slot
+ * (ANE_H16_SHARED_ANY). Memory and DVA space that never reached the IOMMU are
+ * released on failure; a failed or partial iommu_map_sgtable() keeps the
  * mapping, its memory and its range until reset.
  */
 static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, int prot,
@@ -1324,7 +1498,8 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 		return -EOPNOTSUPP;
 	}
 	if (!size || !IS_ALIGNED(size, SZ_16K) || PAGE_SIZE > SZ_16K ||
-	    (dva != ANE_H16_PROGRAM_ANY && !IS_ALIGNED(dva, SZ_16K)))
+	    (dva != ANE_H16_PROGRAM_ANY && dva != ANE_H16_SHARED_ANY &&
+	     !IS_ALIGNED(dva, SZ_16K)))
 		return -EINVAL;
 	m = kzalloc_obj(*m);
 	if (!m)
@@ -1361,6 +1536,16 @@ static int ane_h16_alloc_prot(struct ane_h16_device *h, u64 dva, size_t size, in
 			goto free;
 		}
 		dva = h->program_start + m->range.start;
+	} else if (dva == ANE_H16_SHARED_ANY) {
+		if (h->shared_next > h->program_start ||
+		    size > h->program_start - h->shared_next) {
+			mutex_unlock(&h->window_lock);
+			sg_free_table(&sgt);
+			ret = -ENOSPC;
+			goto free;
+		}
+		dva = h->shared_next;
+		h->shared_next += size;
 	}
 	m->dva = dva;
 	/* Recorded before publication, including a failed/partial mapping. */
@@ -1558,13 +1743,13 @@ static void ane_h16_relax(void *ctx, u64 waited_ns)
 static int ane_h16_alloc_shared(void *ctx, size_t size, u32 tag, struct ane_fw_surface *out)
 {
 	struct ane_h16_device *h = ctx;
-	int ret = ane_h16_alloc_at(h, h->shared_next, size, out);
+	int ret;
 
-	if (!ret) {
-		h->shared_next += size;
+	ret = ane_h16_alloc_prot(h, ANE_H16_SHARED_ANY, size,
+				 IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, out);
+	if (!ret)
 		dev_info(h->dev, "H16 SHAREDMALLOC bytes %zx tag %08x DVA %llx\n",
 			 size, tag, out->dva);
-	}
 	return ret;
 }
 
@@ -1611,11 +1796,17 @@ static void ane_h16_startup_fwlog(struct ane_h16_device *h)
 
 /*
  * Power cycles allowed after a startup timeout or stop at bring-up. On the
- * J616s the firmware's CPU is stopped part way through startup on about one
- * boot in six: it posts no further request and never answers the pending
- * command.
+ * J616s the firmware's CPU is stopped part way through startup when it runs
+ * while the rest of the SoC comes up around it: every stop seen at boot fell
+ * within the burst of other blocks powering up as their drivers load (the
+ * GPU, the display controllers, the media and I/O coprocessors). Restarted
+ * at once, the firmware ran into the same burst: 4 of 10 boots with a stop
+ * used up both restarts and stayed quarantined. Each restart now waits
+ * longer first, with the engine powered and its CPU held, so a later one
+ * boots after the burst.
  */
-#define ANE_H16_STARTUP_RESTARTS 2
+#define ANE_H16_STARTUP_RESTARTS 4
+#define ANE_H16_RESTART_WAIT_MS 250
 
 /*
  * A startup that timed out at bring-up: keep the log, then a verified power
@@ -1631,13 +1822,19 @@ static int ane_h16_restart_engine(void *ctx)
 	struct ane_h16_device *h = ctx;
 	int ret;
 
+	unsigned int attempt = clamp(h->boot.restart_attempt, 1U, ANE_H16_STARTUP_RESTARTS);
+	unsigned int wait = ANE_H16_RESTART_WAIT_MS << (attempt - 1);
+
 	ane_h16_startup_fwlog(h);
 	ret = ane_h16_power_cycle(h, true);
-	if (ret)
+	if (ret) {
 		dev_err(h->dev, "H16 ANE: startup timed out; power cycle failed, error %d\n", ret);
-	else
-		dev_warn(h->dev, "H16 ANE: startup timed out; engine power cycled, booting again\n");
-	return ret;
+		return ret;
+	}
+	dev_warn(h->dev, "H16 ANE: startup timed out; engine power cycled, booting again in %u ms\n",
+		 wait);
+	msleep(wait);
+	return 0;
 }
 
 static const struct ane_h16_boot_ops ane_h16_ops = {
@@ -1832,6 +2029,7 @@ static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.log = ane_h16_log,
 	.busy = ane_h16_busy,
 	.wake = ane_h16_session_wake,
+	.wake_put = ane_h16_wake_put,
 	.hung = ane_h16_hung,
 };
 
@@ -1908,12 +2106,24 @@ static void ane_h16_release(struct ane_h16_device *h)
 	while (h->powered) {
 		struct device *pd = h->power[--h->powered];
 
+		/* The power gate notifier closes the gate as the CPU domain goes off. */
+		if (h->pwgate && h->genpd[h->powered].added) {
+			pm_runtime_put_sync(pd);
+			dev_pm_genpd_remove_notifier(pd);
+			h->genpd[h->powered].added = false;
+			dev_pm_domain_detach(pd, true);
+			continue;
+		}
 		if (h->genpd[h->powered].added)
 			dev_pm_genpd_remove_notifier(pd);
 		h->genpd[h->powered].added = false;
 		pm_runtime_put_sync(pd);
 		dev_pm_domain_detach(pd, true);
 	}
+	if (h->pwgate_base)
+		iounmap(h->pwgate_base);
+	h->pwgate_base = NULL;
+	h->pwgate = NULL;
 	WRITE_ONCE(h->engine_on, false);
 	h->acquired = false;
 	vfree(h->pristine_data);
@@ -2017,7 +2227,7 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 {
 	struct device_node *np = pdev->dev.of_node;
 	static const char * const names[] = { "engine", "pmgr", "aux-3" };
-	unsigned int i, j;
+	unsigned int i, j, domains;
 	bool perf;
 	int ret, irq, n;
 
@@ -2027,24 +2237,52 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 
 		h->boot.pmu_base = pmgr ? pmgr->start : 0;
 	}
-	n = of_count_phandle_with_args(np, "power-domains", "#power-domain-cells");
-	perf = n == 6 && of_property_match_string(np, "power-domain-names", "perf") == 5;
-	if (n != 5 && !perf)
+	domains = h->boot.soc->domain_count ?: 5;
+	if (domains > ANE_FW_DOMAINS_MAX)
 		return -EINVAL;
-	for (i = 0; i < 5; i++) {
+	n = of_count_phandle_with_args(np, "power-domains", "#power-domain-cells");
+	perf = n == domains + 1 &&
+	       of_property_match_string(np, "power-domain-names", "perf") == domains;
+	if (n != domains && !perf)
+		return -EINVAL;
+	if (h->boot.soc->pwgate_window) {
+		struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+								  h->boot.soc->pwgate_window);
+
+		if (!r || resource_size(r) < h->boot.soc->pwgate_offset + 4)
+			return -ENODEV;
+		h->pwgate_base = ioremap_np(r->start, resource_size(r));
+		if (!h->pwgate_base)
+			return -ENOMEM;
+		h->pwgate = h->pwgate_base + h->boot.soc->pwgate_offset;
+	}
+	for (i = 0; i < domains; i++) {
 		struct device *pd = dev_pm_domain_attach_by_id(h->dev, i);
 
 		if (IS_ERR_OR_NULL(pd))
 			return pd ? PTR_ERR(pd) : -ENODEV;
+		h->genpd[h->powered].h = h;
+		h->genpd[h->powered].nb.notifier_call = ane_h16_genpd_event;
+		/* The power gate must see the CPU domain's first PRE_ON. */
+		if (h->pwgate) {
+			h->genpd[h->powered].added =
+				!dev_pm_genpd_add_notifier(pd, &h->genpd[h->powered].nb);
+			if (i == h->boot.soc->pwgate_domain && !h->genpd[h->powered].added) {
+				dev_pm_domain_detach(pd, true);
+				return -EBUSY;
+			}
+		}
 		ret = pm_runtime_resume_and_get(pd);
 		if (ret < 0) {
+			if (h->genpd[h->powered].added)
+				dev_pm_genpd_remove_notifier(pd);
+			h->genpd[h->powered].added = false;
 			dev_pm_domain_detach(pd, true);
 			return ret;
 		}
-		h->genpd[h->powered].h = h;
-		h->genpd[h->powered].nb.notifier_call = ane_h16_genpd_event;
-		h->genpd[h->powered].added =
-			!dev_pm_genpd_add_notifier(pd, &h->genpd[h->powered].nb);
+		if (!h->pwgate)
+			h->genpd[h->powered].added =
+				!dev_pm_genpd_add_notifier(pd, &h->genpd[h->powered].nb);
 		h->power[h->powered++] = pd;
 	}
 	if (perf) {
@@ -2110,6 +2348,9 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 	}
 	if (!h->window[ANE_H16_DAPF])
 		return -ENODEV;
+	/* The ASC mailbox node's driver owns this line; the backend polls. */
+	if (h->boot.soc->irq_role == ANE_FW_IRQ_MAILBOX)
+		return 0;
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;

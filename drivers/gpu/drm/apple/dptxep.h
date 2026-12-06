@@ -60,6 +60,8 @@ struct dptx_port {
 	bool enabled, connected;
 	/* A published session closed; unlike initial discovery, this is terminal. */
 	bool closed;
+	/* Compact initial discovery: hold port->enabled until startup completes. */
+	bool staged;
 	struct completion enable_completion;
 	struct completion linkcfg_completion;
 	u32 unit;

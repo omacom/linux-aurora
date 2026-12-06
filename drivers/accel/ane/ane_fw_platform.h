@@ -9,8 +9,10 @@
 #include <linux/sizes.h>
 #include <linux/types.h>
 
-/* DAPF records: four on T6041 and T8140, five on T6050 and T8132. */
+/* DAPF records: four on T6041, T8112 and T8140, five on T6050 and T8132. */
 #define ANE_FW_DAPF_MAX 5
+/* ANE power domains of the H16 backend: five on H15/H16, seven on T8112. */
+#define ANE_FW_DOMAINS_MAX 7
 
 struct device_node;
 struct platform_device;
@@ -25,6 +27,11 @@ enum ane_fw_owner {
 enum ane_fw_irq_role {
 	ANE_FW_IRQ_UNKNOWN,
 	ANE_FW_IRQ_CHANNELS,
+	/*
+	 * The line is the ASC mailbox's receive interrupt, which the mailbox
+	 * node's driver owns (T8112): the backend polls and never requests it.
+	 */
+	ANE_FW_IRQ_MAILBOX,
 };
 
 struct ane_fw_bridge_op {
@@ -68,6 +75,29 @@ struct ane_fw_platform {
 	u32 irq_ack;
 	const u32 *power_words;
 	u32 power_count;
+	/*
+	 * The ANE power domains the H16 backend attaches, in power-domains
+	 * order; 0 means five. With sys_parent, power-domains[0] is the CPU
+	 * domain and its parent (ANE_SYS, which the DARTs sit in) is the one
+	 * power cycled on its own; otherwise power-domains[0] is ANE_SYS.
+	 */
+	u8 domain_count;
+	bool sys_parent;
+	/*
+	 * A power gate word (T8112: "set" + 0x8b8, bits 29:28 set = closed)
+	 * that must be open before power-domains[0] turns on and closed again
+	 * after it turns off. NULL: none.
+	 */
+	const char *pwgate_window;
+	u32 pwgate_offset;
+	u8 pwgate_domain;
+	/*
+	 * The ANE DARTs lose SID0's translation registers when the engine
+	 * powers off, and their own runtime resume runs before the ANE domains
+	 * are back (T8112: DART1 faulted NO TTBR after an idle power
+	 * cycle). The backend attaches its domain again after every power-up.
+	 */
+	bool dart_reattach;
 	u64 preload_dva[2];
 	u64 preload_size[2];
 	u16 stream_mask;
@@ -75,6 +105,13 @@ struct ane_fw_platform {
 	bool boot_qualified;
 	bool firmware_preloaded;
 	bool safe_reset;
+	/*
+	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
+	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * handoff can populate preload reservations and IOVAs without cold-boot
+	 * ownership).
+	 */
+	bool require_cold_boot;
 	/*
 	 * System sleep first takes the firmware out of Exclave mode
 	 * (EXCLAVE_MODE_STOP on the control ring) so that SUSPEND can run.
@@ -123,6 +160,11 @@ struct ane_fw_platform {
 	 * so unlike text_pin this is computed from the image.
 	 */
 	const u8 *text_code_pin;
+	/*
+	 * Another build with this layout and these environment sections, its
+	 * code pin computed the same way (T6050: 27.2 26B8125, the K boards').
+	 */
+	const u8 *text_code_pin_alt;
 	struct ane_fw_text_env {
 		u32 offset, size;
 	} text_env[2];
@@ -187,6 +229,8 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
 				    ane_t8142_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
+extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
+extern const struct ane_fw_platform ane_t8112_platform;
 extern const struct ane_fw_platform ane_t8132_platform;
 int ane_fw_platform_preflight(struct platform_device *pdev,
 			      const struct ane_fw_platform *soc);
@@ -201,6 +245,7 @@ int ane_fw_platform_runtime_resume(struct device *dev);
 int ane_fw_preload_range(struct device_node *np, unsigned int index, u64 *phys, u64 *size);
 const struct ane_fw_platform *ane_fw_platform_build(struct device_node *np,
 						    const struct ane_fw_platform *soc);
+bool ane_fw_preload_handoff(struct device_node *np);
 int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_platform *soc);
 void ane_h16_backend_remove(struct platform_device *pdev);
 int ane_h16_backend_suspend(struct device *dev);

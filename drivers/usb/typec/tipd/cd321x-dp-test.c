@@ -221,7 +221,8 @@ static void cd321x_dp_irq_hpd_retrains_test(struct kunit *test)
 /* Either IRQ_HPD indication becoming set is an attention. */
 static void cd321x_dp_irq_hpd_sources_test(struct kunit *test)
 {
-	u32 hpd = DP_D | HPD, irq = hpd | CD321X_DATA_STATUS_HPD_IRQ;
+	u32 no_hpd = DP_D;
+	u32 hpd = no_hpd | HPD, irq = hpd | CD321X_DATA_STATUS_HPD_IRQ;
 
 	KUNIT_EXPECT_TRUE(test, cd321x_dp_irq_hpd(false, hpd, irq, 0, 0));
 	KUNIT_EXPECT_TRUE(test, cd321x_dp_irq_hpd(false, hpd, hpd, DP_STATUS_HPD_STATE,
@@ -231,7 +232,8 @@ static void cd321x_dp_irq_hpd_sources_test(struct kunit *test)
 						   DP_STATUS_IRQ_HPD));
 	KUNIT_EXPECT_FALSE(test, cd321x_dp_irq_hpd(false, irq, hpd, DP_STATUS_IRQ_HPD, 0));
 	/* IRQ_HPD is only valid with HPD high. */
-	KUNIT_EXPECT_FALSE(test, cd321x_dp_irq_hpd(false, DP_D, DP_D | CD321X_DATA_STATUS_HPD_IRQ,
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_irq_hpd(false, no_hpd,
+						   no_hpd | CD321X_DATA_STATUS_HPD_IRQ,
 						   0, DP_STATUS_IRQ_HPD));
 }
 

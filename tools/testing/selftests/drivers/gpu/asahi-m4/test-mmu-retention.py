@@ -65,10 +65,10 @@ struct KernelMapping(ManuallyDrop<Node>);impl KernelMapping{fn iova(&self)->u64{
 '''
 map_drop=body(mm,'impl Drop for KernelMapping {')
 # The actual PageTable Drop chooses whether to visit/free physical pages; the mock records those effects.
-pages=r'''
+pages='#[derive(Clone,Copy)]\n'+body(pt,'enum Missing {')+r'''
 struct Page;impl Page{unsafe fn from_phys(_p:u64){ROOT_FREES.fetch_add(1,Ordering::Relaxed);}}
 struct UatPageTable{retained:bool,ttb_owned:bool,ttb:u64,va_range:Range<u64>}
-impl UatPageTable{fn new()->Self{Self{retained:false,ttb_owned:true,ttb:0x804000000,va_range:0..0x4000}}fn with_pages<F>(&mut self,_r:Range<u64>,_a:bool,_f:bool,mut f:F)->Result where F:FnMut(u64,&[AtomicU64])->Result{TREE_FREES.fetch_add(1,Ordering::Relaxed);f(0,&[AtomicU64::new(0)])}
+impl UatPageTable{fn new()->Self{Self{retained:false,ttb_owned:true,ttb:0x804000000,va_range:0..0x4000}}fn with_pages<F>(&mut self,_r:Range<u64>,_a:Missing,_f:bool,mut f:F)->Result where F:FnMut(u64,&[AtomicU64])->Result{TREE_FREES.fetch_add(1,Ordering::Relaxed);f(0,&[AtomicU64::new(0)])}
 '''+body(pt,'pub(crate) fn retain(')+'}\n'+body(pt,'impl Drop for UatPageTable {')
 bindings=r'''
 #[derive(Clone,Copy)]struct Token(u32);impl Token{fn last_slot(&self)->u32{self.0}}

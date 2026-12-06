@@ -76,6 +76,7 @@ struct t8152_atc_port {
 	bool route_started;
 	u32 link_rate;
 	u32 lanes, next_lanes;
+	u32 hpd_seq;
 };
 
 struct t8152_atc {
@@ -461,7 +462,20 @@ static int atc_activate(struct t8152_display *disp)
 	 * the DP PLL and PMAs running (without them the firmware reports
 	 * DEVICE_NOT_RESPONDING); the firmware switches to its rate afterwards.
 	 */
-	return atc_dp_start(disp, atc, 1);
+	ret = atc_dp_start(disp, atc, 1);
+	if (!ret) {
+		ret = phy_set_mode_ext(atc->phy, PHY_MODE_DP, atc->lanes);
+		if (ret == -EOPNOTSUPP) {
+			ret = 0;
+		} else if (ret == -EAGAIN) {
+			dev_dbg(disp->dev, "ATC%u: DP USB3 deferred\n", atc->index);
+			ret = 0;
+		} else if (ret) {
+			dev_err(disp->dev, "ATC%u: DP PHY mode set failed: %d\n",
+				atc->index, ret);
+		}
+	}
+	return ret;
 fail:
 	dev_err(disp->dev, "ATC%u: cold start failed (cfg %#x/%#x)\n",
 		atc->index, readl(cfg), readl(cfg + 4));
@@ -474,11 +488,19 @@ static int atc_deactivate(struct t8152_display *disp)
 {
 	struct t8152_atc_port *atc = atc_cur(disp);
 	void __iomem *cfg = atc->base + ATC_CFG;
-	int ret = 0;
+	int ret = 0, power_ret;
 	u32 reg;
 
 	if (!atc->active)
 		return 0;
+	/* Park any Pin B/D/F USB3 lane before tearing down the common block. */
+	ret = phy_set_mode_ext(atc->phy, PHY_MODE_INVALID, 0);
+	if (ret && ret != -EOPNOTSUPP) {
+		dev_err(disp->dev, "ATC%u: USB3 lane park failed: %d\n",
+			atc->index, ret);
+		return ret;
+	}
+	ret = 0;
 	if (atc->link_rate && atc_dp_stop(disp, atc)) {
 		dev_err(disp->dev, "ATC%u: DP stop failed\n", atc->index);
 		return -EIO;
@@ -505,10 +527,25 @@ static int atc_deactivate(struct t8152_display *disp)
 		ret = -ETIMEDOUT;
 	}
 	writel(readl(cfg + 0x30) & ~BIT(0), cfg + 0x30);
+	/* Then its power: retain active/ownership if power-off refuses. */
+	power_ret = phy_power_off(atc->phy);
+	if (power_ret) {
+		dev_err(disp->dev, "ATC%u: PHY power off failed: %d\n",
+			atc->index, power_ret);
+		return power_ret;
+	}
 	atc->active = false;
-	/* Then its power: the next activation starts it cold. */
-	if (phy_power_off(atc->phy))
-		ret = -ETIMEDOUT;
+	/* Release ownership immediately once the sink is actually unplugged. */
+	{
+		bool flipped;
+		u32 lanes;
+
+		if (!t8152_typec_sink(disp, atc->index, &flipped, &lanes)) {
+			guard(mutex)(&atc_owner_lock);
+			if (atc_owner[atc->index] == disp->dev)
+				atc_owner[atc->index] = NULL;
+		}
+	}
 	dev_info(disp->dev, "ATC%u: powered down: %d\n", atc->index, ret);
 	return ret;
 }
@@ -519,8 +556,12 @@ static int atc_set_link_rate(struct t8152_display *disp, u32 rate)
 	u32 r;
 	int ret;
 
-	/* The firmware drops the link (rate 0) before it retrains. */
-	if (!rate || rate == atc->link_rate)
+	/*
+	 * The firmware drops the link (rate 0) before it retrains. Force a
+	 * full lane restart when a prior crossbar borrow (e.g. EDID read)
+	 * interrupted the live link, even if the target rate is unchanged.
+	 */
+	if (!rate || (rate == atc->link_rate && !READ_ONCE(disp->port[0].needs_retrain)))
 		return 0;
 	for (r = 0; r < ARRAY_SIZE(atc_rates); r++)
 		if (atc_rates[r] == rate)
@@ -635,8 +676,14 @@ static int atc_read_edid(struct t8152_display *disp, u8 *buf, size_t size)
 	if (!ret)
 		ret = t8152_aux_read_edid(disp, atc->aux, buf, size);
 	atc_route_stop(disp, atc);
-	if (was_started)
+	if (was_started) {
 		atc_route_start(disp, atc);
+		/*
+		 * Switching the crossbar to AUX0 interrupted the live main
+		 * link: ask the firmware to retrain it on the next link check.
+		 */
+		WRITE_ONCE(disp->port[0].needs_retrain, true);
+	}
 out:
 	mutex_unlock(&atc_aux_lock);
 	return ret;
@@ -658,9 +705,18 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 		ret = t8152_typec_sink(disp, atc->cur->index, flipped,
 				       &atc->cur->next_lanes);
 		/* The plug changed: a new sink */
-		if (ret > 0 && (atc->cur->swap != *flipped ||
-				atc->cur->lanes != atc->cur->next_lanes))
-			disp->hpd = 0;
+		if (ret > 0) {
+			u32 seq = t8152_typec_hpd_seq(disp, atc->cur->index);
+
+			if (atc->cur->swap != *flipped ||
+			    atc->cur->lanes != atc->cur->next_lanes) {
+				disp->hpd = 0;
+				disp->hpd_bounced = false;
+			} else if (seq != atc->cur->hpd_seq) {
+				disp->hpd_bounced = true;
+			}
+			atc->cur->hpd_seq = seq;
+		}
 		if (ret)
 			goto out;
 		/* Unplug powers down in KMS; release on the next poll. */
@@ -674,8 +730,10 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 		    t8152_typec_sink(disp, port->index, flipped, &port->next_lanes) <= 0)
 			continue;
 		atc_owner[port->index] = disp->dev;
+		port->hpd_seq = t8152_typec_hpd_seq(disp, port->index);
 		atc->next = port;
 		disp->hpd = 0;
+		disp->hpd_bounced = false;
 		ret = 1;
 		break;
 	}
@@ -688,15 +746,19 @@ out:
  * Drive the port a sink was found on: power the old one down and connect
  * the DPTX port to the new one's display crossbar endpoint.
  */
-static void atc_select(struct t8152_display *disp)
+static int atc_select(struct t8152_display *disp)
 {
 	struct t8152_atc *atc = disp->phy_priv;
 	struct t8152_atc_port *port = atc->next;
+	int ret;
 
 	if (!port || port == atc->cur)
-		return;
-	if (atc->cur->active && atc_deactivate(disp))
-		return;
+		return 0;
+	if (atc->cur->active) {
+		ret = atc_deactivate(disp);
+		if (ret)
+			return ret;
+	}
 	mutex_lock(&atc_owner_lock);
 	if (atc_owner[atc->cur->index] == disp->dev)
 		atc_owner[atc->cur->index] = NULL;
@@ -705,6 +767,7 @@ static void atc_select(struct t8152_display *disp)
 		 port->index, atc->cur->index);
 	atc->cur = port;
 	disp->dcp_output = port->dfp;
+	return 0;
 }
 
 /*
@@ -833,6 +896,13 @@ static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
 	if (port->active && (readl(port->base + 0x2040) & BIT(16)) &&
 	    r < ARRAY_SIZE(atc_rates))
 		port->link_rate = atc_rates[r];
+	if (port->active) {
+		int mode_ret = phy_set_mode_ext(port->phy, PHY_MODE_DP, port->lanes);
+
+		if (mode_ret && mode_ret != -EOPNOTSUPP && mode_ret != -EAGAIN)
+			dev_warn(disp->dev, "ATC%u: inherited DP PHY mode set failed: %d\n",
+				 port->index, mode_ret);
+	}
 	dev_info(disp->dev,
 		 "ATC%u: inherited state: active %d, rate %#x, route %d, reversed %d (cfg %#x)\n",
 		 port->index, port->active, port->link_rate, port->route_started,
@@ -972,7 +1042,16 @@ err_power:
 	 * the PHY power atc_port_init() took for an inherited link.
 	 */
 	for (unsigned int i = 0; i < atc->nports; i++)
-		if (atc->port[i].active)
-			phy_power_off(atc->port[i].phy);
+		if (atc->port[i].active) {
+			int mode_ret = phy_set_mode_ext(atc->port[i].phy,
+							PHY_MODE_INVALID, 0);
+
+			if (!mode_ret || mode_ret == -EOPNOTSUPP)
+				phy_power_off(atc->port[i].phy);
+			else
+				dev_err(disp->dev,
+					"ATC%u: probe rollback USB3 park failed: %d\n",
+					atc->port[i].index, mode_ret);
+		}
 	return ret;
 }

@@ -99,6 +99,21 @@
 						label = "dispext_cpu";
 						apple,min-state = <4>;
 					};
+
+					t8122_ps_atc0_common: power-controller@400 {
+						compatible = "apple,t8122-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x400 4>;
+						#power-domain-cells = <0>;
+						label = "atc0_common";
+					};
+
+					t8122_ps_atc0_usb: power-controller@408 {
+						compatible = "apple,t8122-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x408 4>;
+						#power-domain-cells = <0>;
+						label = "atc0_usb";
+						power-domains = <&t8122_ps_atc0_common>;
+					};
 				};
 
 				t8122_pmp_dart: iommu@2d0300000 {
@@ -260,6 +275,15 @@
 				t8122_dcpext_mem: dcpext-firmware {
 				};
 
+				t8122_xbar0: mux@70304c000 {
+					compatible = "apple,t8122-display-crossbar",
+						     "apple,t6020-display-crossbar";
+					reg = <0x7 0x0304c000 0x0 0x4000>;
+					#mux-control-cells = <1>;
+					power-domains = <&t8122_ps_atc0_usb>;
+					status = "disabled";
+				};
+
 				dcp@31ac00000 {
 					compatible = "apple,t8122-dcpext", "apple,dcpext";
 					mboxes = <&t8122_dcpext_mbox>;
@@ -268,6 +292,7 @@
 					reg-names = "coproc";
 					reg = <0x3 0x1ac00000 0x0 0x4000>;
 					power-domains = <&t8122_ps_dispext_cpu>;
+					mux-controls = <&t8122_xbar0 0>;
 					apple,pmp-report = <&t8122_report_dispext>;
 					memory-region = <&t8122_dcpext_mem>;
 					status = "disabled";

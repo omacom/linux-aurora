@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Native DMA implementation of the measured J813 Control/Alpha bootstrap.
- * Wire layout source: AppleCentauriCommon/scripts/alpha_wifi_scan.py v259.
- * Polling and bounded bootstrap rings are deliberate bring-up restrictions.
- */
+/* Apple N1 Control and Alpha ACIPC bootstrap and DMA resource management. */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -137,6 +134,93 @@ static const struct file_operations firmware_crash_fops = {
 	.llseek = default_llseek,
 };
 
+/* Replace *@saved with a copy of @len bytes at @src; false without memory. */
+static bool centauri_keep(void **saved, u32 *saved_len, const void *src, u32 len)
+{
+	void *copy = kvmalloc(len, GFP_KERNEL);
+
+	if (!copy)
+		return false;
+	dma_rmb();
+	memcpy(copy, src, len);
+	kvfree(*saved);
+	*saved = copy;
+	*saved_len = len;
+	return true;
+}
+
+/*
+ * A restart frees the secondary memory and the Alpha DRAM log, and with them
+ * the crash region and the log of the firmware that stopped. Keep copies,
+ * read through "firmware_crash_saved" and "firmware_log_saved". Called with
+ * boot_lock held, before the restart frees anything.
+ */
+void centauri_save_crash(struct centauri *c)
+{
+	struct cen_buffer *secondary, *log;
+	u32 offset, length;
+
+	lockdep_assert_held(&c->boot_lock);
+	if (!c->ipc)
+		return;
+	secondary = c->ipc->secondary;
+	if (secondary &&
+	    !ftab_entry(secondary->cpu, secondary->size, "cras", &offset, &length, false) &&
+	    centauri_keep(&c->crash_saved, &c->crash_saved_len, secondary->cpu + offset, length))
+		dev_info(&c->pdev->dev, "recovery: kept the firmware crash region (%u bytes%s)\n",
+			 length, memchr_inv(c->crash_saved, 0, length) ? "" : ", all zero");
+	/* Only a log the firmware set up: its header starts with version 0x201 */
+	log = c->ipc->alpha_log;
+	if (log && get_unaligned_le16(log->cpu) == 0x201 &&
+	    centauri_keep(&c->log_saved, &c->log_saved_len, log->cpu, log->size))
+		dev_info(&c->pdev->dev,
+			 "recovery: kept the firmware log (%u bytes, consumer %u producer %u)\n",
+			 c->log_saved_len, get_unaligned_le32(c->log_saved + 0x10),
+			 get_unaligned_le32(c->log_saved + 0xb0));
+}
+
+static ssize_t firmware_crash_saved_read(struct file *file, char __user *buffer,
+					 size_t count, loff_t *pos)
+{
+	struct centauri *c = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&c->boot_lock);
+	ret = c->crash_saved ?
+	      simple_read_from_buffer(buffer, count, pos, c->crash_saved,
+				      c->crash_saved_len) : -ENODATA;
+	mutex_unlock(&c->boot_lock);
+	return ret;
+}
+
+static const struct file_operations firmware_crash_saved_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = firmware_crash_saved_read,
+	.llseek = default_llseek,
+};
+
+static ssize_t firmware_log_saved_read(struct file *file, char __user *buffer,
+				       size_t count, loff_t *pos)
+{
+	struct centauri *c = file->private_data;
+	ssize_t ret;
+
+	mutex_lock(&c->boot_lock);
+	ret = c->log_saved ?
+	      simple_read_from_buffer(buffer, count, pos, c->log_saved,
+				      c->log_saved_len) : -ENODATA;
+	mutex_unlock(&c->boot_lock);
+	return ret;
+}
+
+static const struct file_operations firmware_log_saved_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = firmware_log_saved_read,
+	.llseek = default_llseek,
+};
+
 static int secondary_init(struct centauri *c)
 {
 	u32 offset, length, count, i, required;
@@ -177,6 +261,14 @@ static int secondary_init(struct centauri *c)
 	if (!c->crash_file)
 		c->crash_file = debugfs_create_file("firmware_crash", 0400, c->debug, c,
 						    &firmware_crash_fops);
+	if (!c->crash_saved_file)
+		c->crash_saved_file = debugfs_create_file("firmware_crash_saved", 0400,
+							  c->debug, c,
+							  &firmware_crash_saved_fops);
+	if (!c->log_saved_file)
+		c->log_saved_file = debugfs_create_file("firmware_log_saved", 0400,
+							c->debug, c,
+							&firmware_log_saved_fops);
 	return 0;
 }
 
@@ -574,15 +666,36 @@ bool centauri_beta_running(struct centauri *c)
 	return readl(ipc->bar[2] + 0x18) == 2 && !readl(ipc->bar[2]);
 }
 
-void centauri_free_ipc(struct centauri *c)
+/*
+ * Clearing Bus Master stops new requests only. The read back of the command
+ * register returns after the function's earlier posted writes, and the wait
+ * covers its requests still in flight.
+ */
+bool centauri_stop_dma(struct pci_dev *pdev)
+{
+	u16 command;
+
+	pci_clear_master(pdev);
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    (command & PCI_COMMAND_MASTER))
+		return false;
+	return pci_wait_for_pending_transaction(pdev);
+}
+
+/*
+ * Stop the IPC's interrupts and every function's DMA. Returns false if a
+ * function's DMA could not be stopped; a later call (a retried restart, or
+ * removal) tries again.
+ */
+bool centauri_stop_ipc(struct centauri *c)
 {
 	struct centauri_ipc *ipc = c->ipc;
-	struct cen_buffer *buffer, *next;
+	bool stopped = true;
 	int i, cap;
 	u16 control;
 
 	if (!ipc)
-		return;
+		return true;
 	for (i = 0; i < 3; i++)
 		if (ipc->vectors[i])
 			free_vectors(c, i);
@@ -598,6 +711,21 @@ void centauri_free_ipc(struct centauri *c)
 		}
 		pci_clear_master(ipc->function[i]);
 	}
+	for (i = 0; i < 3; i++)
+		if (ipc->function[i] && !centauri_stop_dma(ipc->function[i]))
+			stopped = false;
+	return stopped;
+}
+
+/* Only after centauri_stop_ipc() and the boot DMA's stop both succeeded. */
+void centauri_free_ipc(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct cen_buffer *buffer, *next;
+	int i;
+
+	if (!ipc)
+		return;
 	list_for_each_entry_safe(buffer, next, &ipc->buffers, list) {
 		dma_free_coherent(buffer->dev, buffer->size, buffer->cpu, buffer->dma);
 		list_del(&buffer->list);
@@ -637,7 +765,7 @@ int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *res
 }
 
 /* Called once under the Wi-Fi lock. Published logging memory stays owned by
- * IPC until every function has bus mastering disabled in centauri_free_ipc.
+ * IPC until every function's DMA has stopped in centauri_stop_ipc.
  */
 int centauri_alpha_log_buffer(struct centauri *c, void **cpu, dma_addr_t *dma, size_t *size)
 {

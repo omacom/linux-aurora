@@ -18,6 +18,7 @@ void apple_pcie_tunnel_unregister_notifier(struct notifier_block *nb);
 bool apple_pcie_tunnel_needs_cold_init(struct device_node *np);
 int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel);
 int apple_pcie_tunnel_quiesce(struct device *dev);
+int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too);
 int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too);
 int apple_pcie_tunnel_restore(struct device *dev);
 int apple_pcie_tunnel_check_state(struct device *dev);
@@ -41,6 +42,9 @@ int apple_pcie_tunnel_cio_finish(struct device *dev);
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
 bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge);
 ktime_t apple_pcie_t6050_link_up_time(struct pci_dev *bridge);
+bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge);
+bool apple_pcie_t6050_recycle_lock(struct pci_dev *bridge);
+void apple_pcie_t6050_recycle_unlock(struct pci_dev *bridge);
 int apple_pcie_t6050_port_recycle(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_reset(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge);
@@ -53,6 +57,20 @@ static inline bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge)
 static inline ktime_t apple_pcie_t6050_link_up_time(struct pci_dev *bridge)
 {
 	return 0;
+}
+
+static inline bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge)
+{
+	return false;
+}
+
+static inline bool apple_pcie_t6050_recycle_lock(struct pci_dev *bridge)
+{
+	return false;
+}
+
+static inline void apple_pcie_t6050_recycle_unlock(struct pci_dev *bridge)
+{
 }
 
 static inline int apple_pcie_t6050_port_recycle(struct pci_dev *bridge)

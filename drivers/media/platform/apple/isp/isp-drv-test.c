@@ -169,10 +169,50 @@ static void isp_test_dapf_mmio_merge(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mmio[1].size, 0x4000);
 }
 
+/*
+ * J516s ISP DART DAPF entries derive the seven 16 KiB-aligned MMIO windows and
+ * exclude the broad 0x0..0xa0000000 non-MMIO record (ctrl 0x33).
+ */
+static void isp_test_dart_dapf_mmio(struct kunit *test)
+{
+	static const u64 ranges[] = {
+		0x350704000ULL, 0x35070402bULL,
+		0x350730000ULL, 0x350733fffULL,
+		0x350c3c000ULL, 0x350c3c003ULL,
+		0x37442c000ULL, 0x37442c003ULL,
+		0x374448000ULL, 0x374448003ULL,
+		0x309460000ULL, 0x309460003ULL,
+		0x000000000ULL, 0x0a0000000ULL,
+		0x3503c0000ULL, 0x3503e0000ULL,
+	};
+	static const u32 ctrl[] = { 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x33, 0x31 };
+	static const struct isp_mmio_window expect[] = {
+		{ 0x309460000ULL, SZ_16K },
+		{ 0x3503c0000ULL, 0x24000 },
+		{ 0x350704000ULL, SZ_16K },
+		{ 0x350730000ULL, SZ_16K },
+		{ 0x350c3c000ULL, SZ_16K },
+		{ 0x37442c000ULL, SZ_16K },
+		{ 0x374448000ULL, SZ_16K },
+	};
+	static const u64 bad[] = { 0x35070402bULL, 0x350704000ULL };
+	struct isp_mmio_window mmio[ARRAY_SIZE(ctrl)];
+	int used;
+
+	used = isp_dart_dapf_mmio_windows(ranges, ctrl, ARRAY_SIZE(ctrl), mmio);
+	KUNIT_ASSERT_EQ(test, used, (int)ARRAY_SIZE(expect));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expect); i++) {
+		KUNIT_EXPECT_EQ(test, mmio[i].base, expect[i].base);
+		KUNIT_EXPECT_EQ(test, mmio[i].size, expect[i].size);
+	}
+	KUNIT_EXPECT_EQ(test, isp_dart_dapf_mmio_windows(bad, ctrl, 1, mmio), -EINVAL);
+}
+
 static struct kunit_case isp_dapf_test_cases[] = {
 	KUNIT_CASE(isp_test_dapf_in_fw_mmio),
 	KUNIT_CASE(isp_test_dapf_mmio_windows),
 	KUNIT_CASE(isp_test_dapf_mmio_merge),
+	KUNIT_CASE(isp_test_dart_dapf_mmio),
 	KUNIT_CASE(isp_test_dapf_program),
 	KUNIT_CASE(isp_test_dapf_program_t6050),
 	{}

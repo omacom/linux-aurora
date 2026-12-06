@@ -585,6 +585,7 @@ config EDAC_APPLE_SOC
 config EDAC_APPLE_SOC_KUNIT_TEST
 	tristate "KUnit tests for Apple SoC error reporting" if !KUNIT_ALL_TESTS
 	depends on EDAC_APPLE_SOC && KUNIT
+	select IRQ_SIM
 	default KUNIT_ALL_TESTS
 	help
 	  Build KUnit tests for the Apple SoC error reporting driver: the

@@ -921,6 +921,34 @@ void pm_wakeup_clear(unsigned int irq_number)
 		atomic_set(&pm_abort_suspend, 0);
 }
 
+/**
+ * pm_wakeup_consume_irq - Consume one recorded wakeup IRQ event.
+ * @irq_number: Wakeup IRQ number to consume (must match wakeup_irq[0]).
+ *
+ * Remove @irq_number from the head of the wakeup IRQ buffer, promote any second
+ * wakeup IRQ to wakeup_irq[0], and decrement pm_abort_suspend by one. Any
+ * subsequent wakeup IRQ or non-IRQ wakeup event remains pending.
+ */
+void pm_wakeup_consume_irq(unsigned int irq_number)
+{
+	bool consumed = false;
+	unsigned long flags;
+
+	if (!irq_number)
+		return;
+
+	raw_spin_lock_irqsave(&wakeup_irq_lock, flags);
+	if (wakeup_irq[0] == irq_number) {
+		wakeup_irq[0] = wakeup_irq[1];
+		wakeup_irq[1] = 0;
+		consumed = true;
+	}
+	raw_spin_unlock_irqrestore(&wakeup_irq_lock, flags);
+
+	if (consumed)
+		pm_system_cancel_wakeup();
+}
+
 void pm_system_irq_wakeup(unsigned int irq_number)
 {
 	unsigned long flags;

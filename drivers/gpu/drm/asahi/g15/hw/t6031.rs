@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! T6031 (M3 Max, G15C) configuration, admitted on J516C only.
+//! T6031 (M3 Max, G15C) configuration, on every T6031 board whose boot loader hands the
+//! native display over.
 //!
 //! One die, four clusters of ten core slots. The firmware is the same RTKit 2419 generation as
 //! the T6030's and the initdata graph keeps the T6030 canonical VAs; what differs is the SoC
@@ -13,6 +14,15 @@
 //! value was measured on a J516C: the SGX identification
 //! registers, the loaded firmware segment, the device tree the boot loader hands over and the
 //! initdata of that machine.
+//!
+//! Admission is by SoC, as on T6030: the first start waits for the T6031 native display, which
+//! the display gate enables only where the boot loader marked the handoff, and the loaded
+//! firmware, the hardware identity, the core mask and the device tree's GPU regions must check
+//! out. What is per machine comes from the device tree the boot loader fills from that
+//! machine's ADT (operating points, voltages, gains, power zones, sensor rows). The few record
+//! words neither carries (maximum power, relative powers, MTR masks; see `board::record`) are
+//! the J516C reference machine's on every board, as the T6030 templates' machine's words are on
+//! the J514S.
 
 use super::super::Config;
 use super::{FirmwareBuild, HwId, IoMap, Layout};
@@ -159,9 +169,9 @@ pub(crate) const CONFIG: Config = Config {
             ],
         },
     ],
-    // The reference words and measured layout belong to the J516C, not
-    // every T6031 board (in particular, not the 14-inch J514C).
-    machine: kernel::c_str!("apple,j516c"),
+    // The SoC, as on T6030: the native display handoff, the firmware and hardware identity and
+    // the device tree decide the rest (see the module comment).
+    machine: kernel::c_str!("apple,t6031"),
     platform: super::Platform::DeviceTree,
     layout: &LAYOUT,
     board: super::Board::DeviceTree(&super::super::board::record::J516C),

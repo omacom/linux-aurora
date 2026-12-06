@@ -73,6 +73,139 @@ impl<T: Retention + Clone> FailureRecord<T> {
     }
 }
 
+/// One engine's command failures on one queue, kept while a consumer that covered the failed
+/// command may still check it. A consumer used to keep one completed fence per unfinished producer
+/// of the other engine it covered, only to fail when one of them failed. It now notes `since` (see
+/// [`Self::since`]) before it reads its producers' statuses, and its prefix, and fails when a
+/// failure past `since` is within the prefix ([`Self::failed`]).
+///
+/// A failure is entered before the failed command's fence signals ([`Self::begin`]) and marked done
+/// after it ([`Self::end`]): a check that would find the fence failed finds the entry, and `since`
+/// stays below an entry still in flight, whose fence a consumer may yet read as unfinished.
+#[pin_data]
+pub(crate) struct FailureLog {
+    #[pin]
+    state: kernel::sync::Mutex<LogState>,
+}
+
+#[derive(Default)]
+struct LogState {
+    /// Failures entered so far.
+    count: u64,
+    /// `(count after it, sequence, done)` of the failures a consumer may still need, oldest first.
+    entries: KVVec<(u64, u64, bool)>,
+    /// The count after the latest failure that could not be entered. A consumer whose `since` is
+    /// below it fails, as it may have missed that failure.
+    lost: Option<u64>,
+    /// How many failures that could not be entered are still in flight, and the count after the
+    /// first of them: `since` stays below it, as below an entry in flight.
+    lost_open: (usize, u64),
+}
+
+impl FailureLog {
+    pub(crate) fn new() -> Result<kernel::sync::Arc<Self>> {
+        kernel::sync::Arc::pin_init(
+            pin_init!(Self {
+                state <- kernel::new_mutex!(LogState::default(), "g17::FailureLog"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// A consumer's `since`: every failure entered up to it has signalled its fence, so a
+    /// consumer that reads its producers' statuses after this finds those failed; failures past
+    /// it count through the log.
+    pub(crate) fn since(&self) -> u64 {
+        let state = self.state.lock();
+        let entry = state.entries.iter().find(|&&(_, _, done)| !done).map(|&(count, _, _)| count);
+        let lost = (state.lost_open.0 > 0).then_some(state.lost_open.1);
+        [entry, lost].into_iter().flatten().min().map_or(state.count, |count| count - 1)
+    }
+
+    /// The command `sequence` of this engine failed: called before its fence signals, and
+    /// [`Self::end`] with the returned count after it. Takes no memory reclaim may wait for.
+    pub(crate) fn begin(&self, sequence: u64) -> u64 {
+        self.begin_with(sequence, |entries, entry| entries.push(entry, GFP_NOWAIT).is_ok())
+    }
+
+    fn begin_with(
+        &self,
+        sequence: u64,
+        enter: impl FnOnce(&mut KVVec<(u64, u64, bool)>, (u64, u64, bool)) -> bool,
+    ) -> u64 {
+        let mut state = self.state.lock();
+        state.count += 1;
+        let count = state.count;
+        if !enter(&mut state.entries, (count, sequence, false)) {
+            state.lost = Some(count);
+            if state.lost_open.0 == 0 {
+                state.lost_open.1 = count;
+            }
+            state.lost_open.0 += 1;
+        }
+        count
+    }
+
+    /// The failure entered as `count` has signalled its fence.
+    pub(crate) fn end(&self, count: u64) {
+        let mut state = self.state.lock();
+        match state.entries.iter_mut().find(|entry| entry.0 == count) {
+            Some(entry) => entry.2 = true,
+            // Not entered: entries in flight are never trimmed.
+            None => state.lost_open.0 -= 1,
+        }
+    }
+
+    /// Whether a command of this engine within `prefix` failed after `since`.
+    pub(crate) fn failed(&self, since: u64, prefix: Option<u64>) -> bool {
+        let state = self.state.lock();
+        (prefix.is_some() && state.lost.is_some_and(|lost| lost > since))
+            || state.entries.iter().any(|&(count, sequence, _)| {
+                count > since && Order::contains(prefix, sequence)
+            })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    /// Keeps only the failures a consumer may still check, and those still in flight.
+    /// `consumers` are the `(since, prefix)` of the unfinished commands of the other engine, in
+    /// the order they were accepted (so `since` does not decrease). A done failure is kept while
+    /// one of them has a smaller `since` and covers its sequence. Each kept done failure then
+    /// stands for at least one (consumer, producer) pair that used to hold a completed fence, so
+    /// the log never holds more than those fences did, plus the failures in flight.
+    pub(crate) fn trim(&self, consumers: impl Iterator<Item = (u64, Option<u64>)>) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        if state.entries.is_empty() && state.lost.is_none() {
+            return;
+        }
+        let mut consumers = consumers.peekable();
+        // The furthest prefix among the consumers whose `since` is below `count`.
+        let mut reach: Option<u64> = None;
+        let mut reach_below = |count: u64| {
+            while let Some(&(since, prefix)) = consumers.peek() {
+                if since >= count {
+                    break;
+                }
+                reach = reach.max(prefix);
+                consumers.next();
+            }
+            reach
+        };
+        state.entries.retain(|&mut (count, sequence, done)| {
+            !done || Order::contains(reach_below(count), sequence)
+        });
+        if let Some(lost) = state.lost {
+            if state.lost_open.0 == 0 && reach_below(lost).is_none() {
+                state.lost = None;
+            }
+        }
+    }
+}
+
 pub(crate) struct Frontier {
     dependencies: [KickDependency; KICK_BARRIERS_MAX],
     sequences: [u64; KICK_BARRIERS_MAX],
@@ -200,6 +333,83 @@ impl<'a, F: FenceOrder> ProducerWaits<'a, F> {
 #[kunit_tests(asahi_g17_dependency)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_producer_failing_after_acceptance_fails_its_consumer() {
+        let log = FailureLog::new().unwrap();
+        let since = log.since();
+        let entered = log.begin(5);
+        // In flight: a check already finds it, and no later `since` passes it.
+        assert!(log.failed(since, Some(10)));
+        assert_eq!(log.since(), since);
+        log.end(entered);
+        assert!(log.failed(since, Some(10)));
+        // Outside the prefix it covers, or covering nothing.
+        assert!(!log.failed(since, Some(4)));
+        assert!(!log.failed(since, None));
+    }
+
+    #[test]
+    fn a_failure_before_acceptance_does_not_fail_a_later_consumer() {
+        // A producer that failed (and retired) before the consumer was accepted: a plain
+        // "lowest failed sequence" would fail every later consumer covering it for good.
+        let log = FailureLog::new().unwrap();
+        let entered = log.begin(5);
+        log.end(entered);
+        let since = log.since();
+        assert!(!log.failed(since, Some(100)));
+        // A failure after acceptance still counts, below or above the earlier one.
+        log.begin(3);
+        assert!(log.failed(since, Some(100)));
+    }
+
+    #[test]
+    fn trimming_keeps_only_what_an_unfinished_consumer_can_check() {
+        let log = FailureLog::new().unwrap();
+        let early = log.since();
+        for sequence in [5, 20] {
+            let entered = log.begin(sequence);
+            log.end(entered);
+        }
+        let late = log.since();
+        let entered = log.begin(7);
+        log.end(entered);
+        // An unfinished consumer accepted before all three, covering up to 10, and one accepted
+        // after the first two, covering up to 6.
+        log.trim([(early, Some(10)), (late, Some(6))].into_iter());
+        // Seq 20 is beyond every prefix, and seq 7 failed after the second consumer's acceptance
+        // but beyond its prefix; the first consumer covers it.
+        assert_eq!(log.len(), 2);
+        assert!(log.failed(early, Some(10)));
+        assert!(!log.failed(late, Some(6)));
+        // With no consumer left, nothing is kept.
+        log.trim(core::iter::empty());
+        assert_eq!(log.len(), 0);
+        assert!(!log.failed(early, Some(10)));
+    }
+
+    #[test]
+    fn a_failure_the_log_could_not_enter_fails_whoever_may_have_missed_it() {
+        let log = FailureLog::new().unwrap();
+        let before = log.since();
+        let first = log.begin_with(5, |_, _| false);
+        // In flight: a consumer accepted now may read its fence as unfinished.
+        let during = log.since();
+        assert_eq!(during, before);
+        log.end(first);
+        let between = log.since();
+        assert!(log.failed(during, Some(1)));
+        assert!(!log.failed(between, Some(1)));
+        // A later lost failure fails a consumer accepted between the two.
+        let second = log.begin_with(6, |_, _| false);
+        assert!(log.failed(between, Some(1)));
+        // Kept while in flight, even with no consumer left.
+        log.trim(core::iter::empty());
+        assert!(log.failed(between, Some(1)));
+        log.end(second);
+        log.trim(core::iter::empty());
+        assert!(!log.failed(between, Some(1)));
+    }
 
     #[derive(Clone)]
     struct Probe(kernel::sync::Arc<core::sync::atomic::AtomicBool>);

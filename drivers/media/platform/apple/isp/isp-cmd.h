@@ -277,6 +277,8 @@ static_assert(sizeof(struct cmd_flicker_sensor_set) == 0xc);
 
 int isp_cmd_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize,
 		 int timeout);
+int isp_cmd_send_data(struct apple_isp *isp, void *args, u32 insize,
+		      u32 outsize, int timeout);
 int isp_cmd_start(struct apple_isp *isp, u32 mode);
 int isp_cmd_stop(struct apple_isp *isp, u32 mode);
 int isp_cmd_stop_cold(struct apple_isp *isp, u32 mode);
@@ -830,5 +832,51 @@ static_assert(sizeof(struct cmd_ch_semantic_awb_enable) == 0x10);
 int isp_cmd_ch_semantic_video_enable(struct apple_isp *isp, u32 chan,
 				     u32 enable);
 int isp_cmd_ch_semantic_awb_enable(struct apple_isp *isp, u32 chan, u32 enable);
+
+struct cmd_ch_sensor_lsc_info_legacy {
+	u64 opcode;
+	u32 chan;
+	u8 num_x;
+	u8 num_y;
+	u16 data_size;
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_info_legacy) == 0x10);
+
+struct cmd_ch_sensor_lsc_info_h17 {
+	u64 opcode;
+	u32 chan;
+	u8 num_x;
+	u8 num_y;
+	u16 data_size;
+	u8 bit_depth;
+	u8 pad_11[3];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_info_h17) == 0x14);
+
+struct cmd_ch_sensor_lsc_grid_legacy {
+	u64 opcode;
+	u32 chan;
+	u8 valid;
+	u8 pad_d[3];
+	u32 x_coords[ISP_LSC_LEGACY_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_LEGACY_MAX_GRID_Y];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_grid_legacy) == 0xb0);
+
+struct cmd_ch_sensor_lsc_grid_h17 {
+	u64 opcode;
+	u32 chan;
+	u8 valid;
+	u8 pad_d[3];
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_grid_h17) == 0x114);
+
+int isp_cmd_ch_sensor_lsc_info_get(struct apple_isp *isp, u32 chan,
+				   u8 *num_x, u8 *num_y, u16 *data_size,
+				   u8 *bit_depth);
+int isp_cmd_ch_sensor_lsc_grid_get(struct apple_isp *isp, u32 chan,
+				   struct isp_permodule_lsc *lsc);
 
 #endif /* __ISP_CMD_H__ */

@@ -188,7 +188,7 @@ def build_harness(mutation=None):
     identity_wired_ok = (
         'packet.context.next_compute_identity()' in parent_pred
         and 'object_ids: m5_object_ids,' in m5_args_block
-        and 'submit_sequence: if board.completion_inputs() { u64::from(m5_ordinal) } else { 0 },' in m5_args_block
+        and 'submit_sequence: if board.completion_inputs() {\n                u64::from(m5_ordinal)\n' in m5_args_block
         and 'completion_ordinal: crate::g17::fw::m5::compute::completion_ordinal(board, m5_ordinal),' in m5_args_block
         and 'peek_compute_ordinal' not in queue_src
     )
@@ -382,6 +382,7 @@ impl Queue {{
         self.channel_index = 0;
         Ok(self.unpublished)
     }}
+    fn acknowledge_context_kill(&self, _cookie: u64) {{}}
     fn acknowledge_exit(&mut self, cookie: u64) -> bool {{
         if self.exit_cookie == Some(cookie) {{
             self.exit_acked = true;
@@ -438,6 +439,7 @@ const RENDER_KILL_ACKNOWLEDGED: usize = 0;
 
 struct Registry {{
     compute: Vec<Option<Entry>>,
+    compute_occupied_mask: u128,
     qids: Qids,
     admission: Admission,
     teardown: Teardown,
@@ -523,6 +525,7 @@ fn main() {{
     let req = ComputeCapacity(16);
     let log = Arc::new(RefCell::new(Vec::new()));
     let mut reg = Registry {{
+        compute_occupied_mask: 0b111,
         compute: vec![
             make_entry(Queue {{
                 qid: 10, owner: Some(1), channel_index: 0, active_len: 1, replays: 0,

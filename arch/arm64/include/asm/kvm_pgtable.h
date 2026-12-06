@@ -882,6 +882,17 @@ int kvm_pgtable_get_leaf(struct kvm_pgtable *pgt, u64 addr,
 enum kvm_pgtable_prot kvm_pgtable_stage2_pte_prot(kvm_pte_t pte);
 
 /**
+ * kvm_pgtable_stage2_pte_is_normal() - Check whether a stage-2 Page-Table
+ *					Entry is a valid Normal (cacheable)
+ *					mapping.
+ * @pgt:	Page-table structure the entry belongs to.
+ * @pte:	Page-table entry
+ *
+ * Return: true if @pte is valid and neither Normal-NC nor Device.
+ */
+bool kvm_pgtable_stage2_pte_is_normal(struct kvm_pgtable *pgt, kvm_pte_t pte);
+
+/**
  * kvm_pgtable_hyp_pte_prot() - Retrieve the protection attributes of a stage-1
  *				Page-Table Entry.
  * @pte:	Page-table entry

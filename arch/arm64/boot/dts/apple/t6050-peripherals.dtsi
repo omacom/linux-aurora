@@ -1470,6 +1470,9 @@
 		reg = <0x2 0x8a1a8000 0x0 0x4000>,
 		      <0x2 0x8a1a4000 0x0 0x4000>,
 		      <0x2 0x8a1a0000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -1577,7 +1580,8 @@
 
 
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
 	apciec0_dart: iommu@2a4000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xa4000000 0x0 0x20000>;
@@ -1598,7 +1602,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
 	apciec1_dart: iommu@2ac000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xac000000 0x0 0x20000>;
@@ -3163,6 +3168,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x85260000 0x0 0x20000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2469 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr0>;
 		#iommu-cells = <1>;
@@ -3212,6 +3218,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa1260000 0x0 0x20000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2493 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr1>;
 		#iommu-cells = <1>;
@@ -3246,6 +3253,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x830a0000 0x0 0xc000>,
 		      <0x22 0x830b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3257,6 +3266,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x83080000 0x0 0xc000>,
 		      <0x22 0x83094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3275,7 +3285,9 @@
 		             <AIC_IRQ 0 2793 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 2796 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 2795 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ave1_dart 0>, <&ave1_dart1 0>;
+		/* dart-ave1 has the same SIDs as dart-ave0: 0 and 12 (the temporal filter). */
+		iommus = <&ave1_dart 0>, <&ave1_dart 12>,
+			 <&ave1_dart1 0>, <&ave1_dart1 12>;
 		power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>, <&ps_venc1_pipe5>,
 				<&ps_venc1_me0>, <&ps_venc1_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
@@ -3331,6 +3343,25 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The second ProRes engine (ADT apr1, "apr,n1"). The ADT has it only in the children for
+	 * the M5 Max and Ultra die variants (:sotra_h17c, h17cr1, h17cr2, h17d), not for the M5
+	 * Pro (h17s); its DART, dart-apr1, is described above for every T6050 the same way. The
+	 * node stays disabled: unlike apr0 it has no SCODEC windows (aux, ctrl), which the T6050
+	 * ProRes variant needs.
+	 */
+	apr1: prores@230b000000 {
+		compatible = "apple,t6050-prores", "apple,prores";
+		reg = <0x23 0xb000000 0x0 0x4000>,
+		      <0x23 0xa000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
+		interrupts = <AIC_IRQ 0 1763 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apr1_dart 0>;
+		power-domains = <&ps_prores>;
+		status = "disabled";
+	};
+
 	apr1_dart: iommu@230b020000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xb020000 0x0 0xc000>,
@@ -3366,6 +3397,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x81020000 0x0 0xc000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 1356 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;
@@ -3389,6 +3421,7 @@
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>;
 		clocks = <&peripheral_clocks 335>, <&peripheral_clocks 334>, <&peripheral_clocks 381>;
 		apple,firmware-preloaded;
@@ -3690,25 +3723,6 @@
 		status = "disabled";
 	};
 #endif
-
-
-
-#if defined(T6050_J873S)
-	apr1: prores@230b000000 {
-		compatible = "apple,t6050-prores", "apple,prores";
-		reg = <0x23 0xb000000 0x0 0x4000>,
-		      <0x23 0xa000000 0x0 0x1000000>;
-		interrupts = <AIC_IRQ 0 1763 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apr1_dart 0>;
-		power-domains = <&ps_prores>;
-		status = "disabled";
-	};
-#endif
-
-
-
-
 };
 
 /*
@@ -3757,3 +3771,10 @@
 		status = "disabled";
 	};
 };
+
+/*
+ * The Neural Engine's firmware reservations and enables (die 0, present on
+ * every T6050 board; starts only when the boot loader hands off the preloaded
+ * firmware).
+ */
+#include "t6050-ane.dtsi"

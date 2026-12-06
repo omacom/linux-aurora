@@ -260,6 +260,7 @@ impl Admission {
 
 struct Registry {
     compute: KVec<Option<ComputeEntry>>,
+    compute_occupied_mask: u128,
     identities: Identities,
     qids: Qids,
     admission: Admission,
@@ -324,6 +325,7 @@ fn backend(channels: &[(Rollback, u32, bool)]) -> Backend {
         compute.push(None);
     }
     let queues = Registry {
+        compute_occupied_mask: compute.iter().enumerate().fold(0u128, |m, (i, e)| if e.is_some() { m | (1u128 << i) } else { m }),
         compute,
         identities: Identities(100),
         qids: Qids { next: 40, cancelled: Vec::new(), refuse: None },

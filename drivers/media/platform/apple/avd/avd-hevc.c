@@ -665,7 +665,7 @@ static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
 		dma_addr_t mv_color_addr =
 			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf,
 						      0) +
-			round_down(ref->base.vb.planes[0].length -
+			round_down(vb2_plane_size(&ref->base.vb.vb2_buf, 0) -
 				   mv_color_size(fmt_width(ctx), fmt_height(ctx)),
 				   AVD_ALIGN);
 		pusha(mv_color_addr, "slc_bd4_sps_tile_addr2_lsb8",
@@ -679,9 +679,7 @@ static void set_slice(struct avd_ctx *ctx, struct avd_hevc_run *run,
 {
 	dma_addr_t slc_addr =
 		run->base.coded_in + offset + sl->data_byte_offset;
-	push(AVD_OP_CODED_DATA | flags | AVD_OP_CODED_DATA_ADDR(slc_addr >> 32),
-	     "cm3_cmd_set_coded_slice");
-	push((u32)(slc_addr & 0xffffffff), "slc_bd8_slice_addr");
+	push_coded_data(ctx, slc_addr, flags);
 	push(size, "slc_bdc_slice_size");
 }
 
@@ -1259,7 +1257,7 @@ static int avd_hevc_alloc_bufs(struct avd_ctx *ctx, struct avd_hevc_bank *bank)
 	struct avd_dev *avd = ctx->dev;
 	int ret;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -1712,6 +1710,13 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_hevc_sps_image_fmt(run.sps));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run.sps->pic_width_in_luma_samples,
+					run.sps->pic_height_in_luma_samples);
+	/* Interchange images are 4:2:0; 4:0:0 and 4:2:2 have other planes. */
+	if (!ret && run.sps->chroma_format_idc != 1 &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		ret = -EINVAL;
 	if (ret)
 		goto complete;
 

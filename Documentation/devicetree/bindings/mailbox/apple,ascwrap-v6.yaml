@@ -25,16 +25,15 @@ properties:
       - apple,t8140-ascwrap-v6
       - apple,t8142-ascwrap-v6
       - apple,t6050-j775d-ascwrap-v6
+      - apple,t8152-gfx-ascwrap-v8
 
   reg:
-    items:
-      - description: ASC wrapper registers
-      - description: Coprocessor vector-base register
+    minItems: 2
+    maxItems: 4
 
   reg-names:
-    items:
-      - const: wrapper
-      - const: iop-vbar
+    minItems: 2
+    maxItems: 4
 
   interrupts:
     items:
@@ -74,6 +73,36 @@ allOf:
       properties:
         apple,firmware-role:
           const: GFX
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8152-gfx-ascwrap-v8
+    then:
+      properties:
+        reg:
+          items:
+            - description: ASC wrapper registers
+            - description: Coprocessor vector-base register
+            - description: Post-office mailbox window
+            - description: PSD service block
+        reg-names:
+          items:
+            - const: wrapper
+            - const: iop-vbar
+            - const: mailbox
+            - const: psd
+    else:
+      properties:
+        reg:
+          items:
+            - description: ASC wrapper registers
+            - description: Coprocessor vector-base register
+        reg-names:
+          items:
+            - const: wrapper
+            - const: iop-vbar
 
 additionalProperties: false
 

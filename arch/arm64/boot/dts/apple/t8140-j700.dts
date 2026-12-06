@@ -1936,6 +1936,7 @@
 	hpm1: usb-pd@a {
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
+		apple,no-dp-sid-update;
 		apple,sleep-ssps;
 		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
 			     <39 IRQ_TYPE_EDGE_RISING>,
@@ -1962,6 +1963,7 @@
 		compatible = "apple,sn201202x";
 		reg = <0xc SPMI_USID>;
 		apple,debug-lock-key = "007J";
+		apple,no-dp-sid-update;
 		apple,sleep-ssps;
 		interrupts = <11 IRQ_TYPE_EDGE_RISING>,
 			     <13 IRQ_TYPE_EDGE_RISING>,

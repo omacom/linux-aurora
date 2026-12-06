@@ -242,13 +242,14 @@ static void free_io_pgtable_ops(struct io_pgtable_ops *ops)
 }
 struct io_pgtable { struct io_pgtable_cfg cfg; };
 #define io_pgtable_ops_to_pgtable(p) (p)
-struct iommu_domain { int unused; };
+struct iommu_domain { const void *ops; int type; };
 struct apple_dart_domain {
     struct iommu_domain domain;
     struct io_pgtable *pgtbl_ops;
     struct apple_dart_atomic_stream_map stream_maps[2];
     void *dcp;
     u64 dma_offset;
+    bool finalized;
 };
 static struct apple_dart_domain *to_dart_domain(struct iommu_domain *p)
 { return (struct apple_dart_domain *)p; }
@@ -410,6 +411,10 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *p, unsigned o)
                  'apple_dart_mod_streams(',
                  'static int apple_dart_domain_add_streams(',
                  'apple_dart_setup_translation(',
+                 'static void apple_dart_attach_paging_undo(',
+                 'static void apple_dart_attach_paging_drop_streams(',
+                 'static int apple_dart_cfg_pm_get(',
+                 'static void apple_dart_cfg_pm_put(',
                  'static int apple_dart_attach_dev_paging_unguarded(',
                  'static int apple_dart_attach_dev_paging_v27(',
                  'static int apple_dart_attach_dev_paging(',

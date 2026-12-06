@@ -447,6 +447,7 @@ struct brcmf_pciedev_info {
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
 	bool s2idle_d0;
+	bool s2idle_l1_suppressed;
 	bool wakeup_created;
 	bool wakeup_capable;
 	u8 dma_idx_sz;
@@ -460,6 +461,7 @@ struct brcmf_pciedev_info {
 	struct brcmf_otp_params otp;
 	bool fwseed;
 	bool fw_dead;
+	bool d3_suspended;
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
 	u32 recoveries;
@@ -1263,21 +1265,46 @@ static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *devinfo,
 }
 
 
-static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *devinfo)
-{
-	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, 0);
-
-	devinfo->irq_ready = false;
-}
-
-
-static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *devinfo)
+static void brcmf_pcie_intr_unmask(struct brcmf_pciedev_info *devinfo)
 {
 	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask,
 			       devinfo->reginfo->int_d2h_db |
 			       devinfo->reginfo->int_fn0);
+}
 
-	devinfo->irq_ready = true;
+/*
+ * The threaded handler services the rings and unmasks the dongle only while
+ * irq_ready is set. Clear it before masking, so a thread that sees it clear
+ * does neither.
+ */
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *devinfo)
+{
+	WRITE_ONCE(devinfo->irq_ready, false);
+	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, 0);
+}
+
+/*
+ * Set irq_ready before unmasking: an interrupt raised as soon as the mask
+ * opens must find it set, or its thread would leave the dongle masked. The
+ * MMIO write orders the store before the unmask.
+ */
+static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *devinfo)
+{
+	WRITE_ONCE(devinfo->irq_ready, true);
+	brcmf_pcie_intr_unmask(devinfo);
+}
+
+/*
+ * Stop ring servicing and wait for a handler already running. A thread that
+ * read irq_ready before it was cleared can still have unmasked the dongle, so
+ * mask it again once the handlers are done.
+ */
+static void brcmf_pcie_intr_quiesce(struct brcmf_pciedev_info *devinfo)
+{
+	brcmf_pcie_intr_disable(devinfo);
+	if (devinfo->irq_allocated)
+		synchronize_irq(devinfo->pdev->irq);
+	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, 0);
 }
 
 static void brcmf_pcie_hostready(struct brcmf_pciedev_info *devinfo)
@@ -1294,8 +1321,14 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
 
+	if (READ_ONCE(devinfo->d3_suspended))
+		return IRQ_NONE;
+
 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
-		brcmf_pcie_intr_disable(devinfo);
+		/* Mask the dongle only: irq_ready gates ring servicing while the
+		 * rings are not set up or are being torn down, not this IRQ.
+		 */
+		brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, 0);
 		brcmf_dbg(PCIE, "Enter\n");
 		return IRQ_WAKE_THREAD;
 	}
@@ -1330,13 +1363,17 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
 			brcmf_pcie_poll_mb_data(devinfo);
 	}
 	if (devinfo->have_msi || status & devinfo->reginfo->int_d2h_db) {
-		if (devinfo->state == BRCMFMAC_PCIE_STATE_UP && devinfo->irq_ready)
+		if (devinfo->state == BRCMFMAC_PCIE_STATE_UP &&
+		    READ_ONCE(devinfo->irq_ready))
 			brcmf_proto_msgbuf_rx_trigger(&devinfo->pdev->dev);
 	}
 
 	brcmf_pcie_bus_console_read(devinfo, false);
-	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
-		brcmf_pcie_intr_enable(devinfo);
+	/* Unmask, but leave irq_ready to the code that sets the rings up and
+	 * tears them down.
+	 */
+	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP && READ_ONCE(devinfo->irq_ready))
+		brcmf_pcie_intr_unmask(devinfo);
 	devinfo->in_irq = false;
 	return IRQ_HANDLED;
 }
@@ -1417,7 +1454,8 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
 		devinfo->wakeup_created = false;
 	}
 	devinfo->wowl_irq = false;
-	bus->wowl_s2idle_only = false;
+	if (bus)
+		bus->wowl_s2idle_only = false;
 	brcmf_pcie_intr_disable(devinfo);
 	free_irq(pdev->irq, devinfo);
 	pci_disable_msi(pdev);
@@ -1503,6 +1541,10 @@ static int brcmf_pcie_ring_mb_update_rptr(void *ctx)
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
 		return -EIO;
 
+	/* Flowrings are allocated before their depth is configured. */
+	if (!commonring->depth)
+		return -EIO;
+
 	/* The dongle's index is only used inside the ring; keep the last good one */
 	ptr = devinfo->read_ptr(devinfo, ring->r_idx_addr);
 	if (ptr >= commonring->depth) {
@@ -1528,6 +1570,10 @@ static int brcmf_pcie_ring_mb_update_wptr(void *ctx)
 	u16 ptr;
 
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+		return -EIO;
+
+	/* Flowrings are allocated before their depth is configured. */
+	if (!commonring->depth)
 		return -EIO;
 
 	/* The dongle's index is only used inside the ring; keep the last good one */
@@ -2053,6 +2099,16 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip: on
+	 * BCM4388, triggering the ChipCommon watchdog reset while MSI is
+	 * enabled after suspend/resume has cycled PCI_MSI_FLAGS_ENABLE
+	 * hard-resets the host. Disabling MSI first also keeps
+	 * brcmf_pcie_reset_device()'s pci_restore_state() from re-enabling
+	 * MSI while the function is being torn down.
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away, as remove does:
 	 * firmware that is still running DMAs into the RX buffers that
 	 * brcmf_detach() unmaps.
@@ -2060,8 +2116,6 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_reset_device(devinfo);
 
 	brcmf_detach(dev);
-
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	kfree(bus_if->msgbuf->flowrings);
@@ -3390,6 +3444,12 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_bus_cancel_reset_work(bus);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip; see the
+	 * comment in brcmf_pcie_reset().
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away. Until the chip is
 	 * reset its firmware keeps running and DMAs received frames into the
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
@@ -3400,12 +3460,17 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
 
+	if (devinfo->s2idle_l1_suppressed) {
+		devinfo->s2idle_l1_suppressed = false;
+		pcie_aspm_sleep_restore(pdev, PCIE_LINK_STATE_L1);
+	}
+
+	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->bus_priv.pcie);
 	kfree(bus->msgbuf->flowrings);
 	kfree(bus->msgbuf);
 	kfree(bus);
 
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	brcmf_pcie_release_resource(devinfo);
@@ -3418,7 +3483,6 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		brcmf_release_module_param(devinfo->settings);
 
 	kfree(devinfo);
-	dev_set_drvdata(&pdev->dev, NULL);
 }
 
 
@@ -3457,10 +3521,22 @@ static void brcmf_pcie_wowl_wake(struct brcmf_bus *bus,
 				 struct brcmf_pciedev_info *devinfo)
 {
 	devinfo->wowl_sleeping = false;
+	/*
+	 * Ring servicing stopped at the sleep. Turn it back on, with the mask
+	 * set explicitly rather than left to whichever interrupt comes next,
+	 * before the bus is up and TX queues wake.
+	 */
 	brcmf_pcie_intr_enable(devinfo);
 	brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 	brcmf_msgbuf_resume(bus->drvr);
 	brcmf_pcie_fwcon_timer(devinfo, true);
+	/*
+	 * Completions posted while the dongle was masked may have no interrupt
+	 * of their own (in MSI mode the firmware clears mailboxint itself), so
+	 * run the thread once.
+	 */
+	if (devinfo->irq_allocated)
+		irq_wake_thread(devinfo->pdev->irq, devinfo);
 }
 
 /*
@@ -3485,12 +3561,21 @@ static int brcmf_pcie_wowl_sleep(struct device *dev)
 	}
 	devinfo->irq_wake_enabled = true;
 
+	/*
+	 * No ring servicing until the wake. A matched frame must still raise
+	 * the MSI, so unmask the dongle again with irq_ready clear: its thread
+	 * reports the wakeup and leaves the dongle masked. wowl_sleeping is set
+	 * first so that interrupt is never taken for an ordinary one.
+	 */
+	brcmf_pcie_intr_quiesce(devinfo);
+	devinfo->wowl_sleeping = true;
+	brcmf_pcie_intr_unmask(devinfo);
+
 	ret = pci_save_state(devinfo->pdev);
 	if (ret) {
 		brcmf_pcie_disable_irq_wake(devinfo);
 		goto fail;
 	}
-	devinfo->wowl_sleeping = true;
 	return 0;
 
 fail:
@@ -3516,8 +3601,12 @@ static int brcmf_pcie_s2idle_sleep(struct device *dev)
 	struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
 	int ret;
 
+	/* Nothing touches the rings until brcmf_pcie_wowl_wake() at resume. */
+	brcmf_pcie_intr_quiesce(devinfo);
+
 	ret = pci_save_state(devinfo->pdev);
 	if (ret) {
+		brcmf_pcie_intr_enable(devinfo);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
@@ -3592,6 +3681,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	WRITE_ONCE(devinfo->d3_suspended, true);
+	if (devinfo->irq_allocated)
+		synchronize_irq(devinfo->pdev->irq);
+	brcmf_pcie_intr_disable(devinfo);
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
@@ -3615,18 +3708,50 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
+	/*
+	 * In both sleeps the function and its link stayed in D0. Keep the
+	 * handlers off the device while pci_restore_state() rewrites its config
+	 * space, ASPM/L1SS and MSI state.
+	 */
 	if (devinfo->wowl_sleeping) {
+		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
+		enable_irq(devinfo->pdev->irq);
 		brcmf_pcie_disable_irq_wake(devinfo);
 		brcmf_pcie_wowl_wake(bus, devinfo);
 		return 0;
 	}
 
 	if (devinfo->s2idle_d0) {
+		u32 intmask;
+
 		devinfo->s2idle_d0 = false;
+		if (!pci_device_is_present(devinfo->pdev)) {
+			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
+			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+			WRITE_ONCE(devinfo->d3_suspended, true);
+			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+			return -ENODEV;
+		}
+		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		return 0;
+		enable_irq(devinfo->pdev->irq);
+		intmask = brcmf_pcie_read_pcie32(devinfo,
+						 devinfo->reginfo->intmask);
+		if (intmask != 0 && intmask != 0xffffffff) {
+			brcmf_pcie_wowl_wake(bus, devinfo);
+			return 0;
+		}
+		/* Radio rail was cut during s2idle: run cold reprobe. */
+		WRITE_ONCE(devinfo->d3_suspended, true);
+		goto cleanup;
+	}
+
+	if (!pci_device_is_present(devinfo->pdev)) {
+		brcmf_err(bus, "PCIe device absent on resume, skipping BAR access\n");
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+		return -ENODEV;
 	}
 
 	/* Check if device is still up and running, if so we are ready */
@@ -3638,6 +3763,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+		WRITE_ONCE(devinfo->d3_suspended, false);
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
@@ -3667,7 +3793,55 @@ cleanup:
 }
 
 
+/*
+ * On BCM4378 (Apple M1 / T8103), allowing the PCIe link into ASPM L1 across
+ * s2idle causes a hard SoC reset while the radio transitions through MPC with
+ * the function kept in D0. Suppress ASPM L1 (and its L1SS substates) from
+ * prepare() through complete() so runtime ASPM L1/L1SS savings remain active
+ * while awake.
+ */
+static int brcmf_pcie_pm_prepare(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+	int ret;
+
+	if (!bus)
+		return 0;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->fwseed ||
+	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	ret = pcie_aspm_sleep_disable(devinfo->pdev, PCIE_LINK_STATE_L1);
+	if (ret)
+		return ret;
+
+	devinfo->s2idle_l1_suppressed = true;
+	return 0;
+}
+
+static void brcmf_pcie_pm_complete(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+
+	if (!bus)
+		return;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->s2idle_l1_suppressed)
+		return;
+
+	devinfo->s2idle_l1_suppressed = false;
+	pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);
+}
+
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+	.prepare = brcmf_pcie_pm_prepare,
+	.complete = brcmf_pcie_pm_complete,
 	.suspend = brcmf_pcie_pm_enter_D3,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,

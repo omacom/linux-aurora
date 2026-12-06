@@ -698,10 +698,9 @@ impl G18UmaPoolMemory {
         if !self.render || self.scratch.len() != crate::g18::uapi::render_policy::uma_blocks() as usize { return Err(EINVAL); }
         let mut pages = 0;
         let mut audit = |high: u64, low: u64, bytes: usize| -> Result {
-            let pa = uat.kernel_vm().translate_pages(high, bytes)?;
-            if vm.translate_pages(low, bytes)? != pa
-                || uat.kernel_lower_vm().translate_pages(low, bytes)? != pa { return Err(EFAULT); }
-            pages += pa.len();
+            let count = uat.kernel_vm().verify_pages_match(high, vm, low, bytes)?;
+            uat.kernel_vm().verify_pages_match(high, uat.kernel_lower_vm(), low, bytes)?;
+            pages += count;
             Ok(())
         };
         for (i, page) in self.directory.iter().enumerate() {

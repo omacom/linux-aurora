@@ -20,3 +20,8 @@
 &mtp_mt {
 	apple,power-method = <2>;
 };
+
+/* Deep sleep has been through full sleeps and wakes on the 27.2 J615 only. */
+&sleep {
+	/delete-property/ apple,sleep-tested;
+};

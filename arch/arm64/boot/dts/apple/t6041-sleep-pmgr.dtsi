@@ -91,7 +91,6 @@
 		#reset-cells = <0>;
 		label = "dpa_p";
 		power-domains = <&ps_sio>;
-		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1847,4 +1846,12 @@
 
 &ps_venc1_sys {
 	power-domains = <&ps_fab0_soc>;
+};
+
+/*
+ * T6041 sleep stops the internal DCP from the host side, matching
+ * t6041-j614c-j616c.dtsi; dcp stays disabled on desktop J575c.
+ */
+&dcp {
+	apple,sleep-host-stop;
 };

@@ -93,7 +93,7 @@ void g18_demand_end(struct g18_demand *demand)
 	if (!WARN_ON_ONCE(!demand->jobs))
 		demand->jobs--;
 	mutex_unlock(&demand->lock);
-	mod_delayed_work(system_wq, &demand->idle,
+	mod_delayed_work(system_dfl_wq, &demand->idle,
 			 msecs_to_jiffies(G18_DEMAND_IDLE_MS));
 }
 

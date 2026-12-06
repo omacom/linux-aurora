@@ -64,7 +64,10 @@ import tempfile
 import time
 
 
-DEVICE = Path('/dev/disk/by-partlabel/iBootSystemContainer')
+ISC_PARTITION_NAME = 'iBootSystemContainer'
+ANS_DRIVER = 'nvme-apple'
+SYS_BLOCK = Path('/sys/class/block')
+DEV_ROOT = Path('/dev')
 STATE = Path('/var/lib/aurora-sep')
 RUN = Path('/run/aurora-sep')
 EXTRACTOR = Path('/usr/libexec/aurora/extract-mesa-calibration')
@@ -573,6 +576,8 @@ def live_identity(tree):
         policy = item.with_name('local-policy-manifest')
         if b'apple,sep' not in item.read_bytes().split(b'\0') or not policy.exists():
             continue
+        if not enabled(item.parent, tree):
+            continue
         try:
             properties = manifest(policy.read_bytes()).get(b'MANP', {})
         except Refused:
@@ -748,6 +753,16 @@ def enabled(node, tree):
         if node == tree or node == node.parent:
             return True
         node = node.parent
+
+
+def sep_present(tree):
+    """Whether the device tree has an enabled Secure Enclave node."""
+    for item in tree.rglob('compatible'):
+        if b'apple,sep' not in item.read_bytes().split(b'\0'):
+            continue
+        if enabled(item.parent, tree):
+            return True
+    return False
 
 
 def sensor_names(tree):
@@ -1008,6 +1023,12 @@ def setup(read, device, extractor, tree, firmware, state, run, *, check=False, t
             private_directory(state)
             record(state, result, [])
         return result
+    has_sep = sep_present(tree)
+    result['sep'] = has_sep
+    if not has_sep:
+        result['status'] = 'no-sep'
+        log('this Mac has no enabled SEP node in its device tree; Touch ID is unavailable')
+        return result
     identity = live_identity(tree)
     result['identity_known'] = None not in identity
     lock = None
@@ -1097,6 +1118,99 @@ def firmware_dirs():
     return kept, Path(search) if search and Path(search) != kept else None
 
 
+def _parse_uevent(path):
+    props = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return props
+    for line in text.splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            props[key] = value
+    return props
+
+
+def _is_ans_internal(block_device):
+    """True iff the nearest platform-bus ancestor is bound to nvme-apple."""
+    try:
+        cur = block_device.resolve()
+    except OSError:
+        return False
+    while cur.parent != cur:
+        cur = cur.parent
+        subsystem = cur / 'subsystem'
+        if not subsystem.exists():
+            continue
+        try:
+            subsys_name = subsystem.resolve().name
+        except OSError:
+            continue
+        if subsys_name != 'platform':
+            continue
+        driver = cur / 'driver'
+        if not driver.exists():
+            return False
+        try:
+            return driver.resolve().name == ANS_DRIVER
+        except OSError:
+            return False
+    return False
+
+
+def find_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    """Locate iBootSystemContainer below the embedded ANS NVMe controller.
+
+    Mirrors drivers/soc/apple/store_shim.c so a same-label USB or PCIe decoy
+    cannot hijack /dev/disk/by-partlabel/iBootSystemContainer.
+    """
+    sys_block = Path(sys_block)
+    dev_root = Path(dev_root)
+    try:
+        entries = sorted(sys_block.iterdir())
+    except OSError as error:
+        raise ValueError(f'cannot inspect {sys_block}: {error}') from error
+    for entry in entries:
+        props = _parse_uevent(entry / 'uevent')
+        if props.get('DEVTYPE') != 'partition':
+            continue
+        if props.get('PARTNAME') != ISC_PARTITION_NAME:
+            continue
+        if not _is_ans_internal(entry):
+            continue
+        devname = props.get('DEVNAME', entry.name)
+        if devname.startswith('/dev/'):
+            devname = devname[5:]
+        if not devname or '/' in devname or devname in ('.', '..'):
+            continue
+        device = dev_root / devname
+        if not device.exists():
+            continue
+        rdev = None
+        if 'MAJOR' in props and 'MINOR' in props:
+            try:
+                rdev = (int(props['MAJOR']), int(props['MINOR']))
+            except ValueError:
+                rdev = None
+        return device, rdev
+    raise ValueError(f'no {ISC_PARTITION_NAME} partition found below {ANS_DRIVER}')
+
+
+def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
+    device, rdev = find_internal_isc(sys_block=sys_block, dev_root=dev_root)
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISBLK(st.st_mode):
+            raise ValueError(f'{device} is not a block device')
+        if rdev is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
+            raise ValueError(f'{device} changed device number before open')
+    except Exception:
+        os.close(fd)
+        raise
+    return device, fd
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='aurora-touchid-setup',
@@ -1122,11 +1236,9 @@ def main(argv=None):
             log('the enclave refused the installed Touch ID file this boot; rebuilding it once')
     firmware, search = firmware_dirs()
     try:
-        if not stat.S_ISBLK(DEVICE.stat().st_mode):
-            raise ValueError(f'{DEVICE} is not a block device')
-        fd = os.open(DEVICE, os.O_RDONLY | os.O_CLOEXEC)
+        device, fd = open_internal_isc()
         try:
-            result = setup(lambda offset, length: os.pread(fd, length, offset), DEVICE, EXTRACTOR,
+            result = setup(lambda offset, length: os.pread(fd, length, offset), device, EXTRACTOR,
                            DT, firmware, STATE, RUN, check=args.check, trigger=trigger, search=search)
         finally:
             os.close(fd)

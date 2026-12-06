@@ -13,6 +13,7 @@
 	aliases {
 		mtp = &mtp;
 		keyboard = &keyboard;
+		sio = &sio;
 	};
 
 	/* State 1 is 300 MHz; firmware SRAM OPP tables begin at state 2. */
@@ -167,7 +168,7 @@
 			opp-microwatt = <3841000>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 			opp-microwatt = <4520000>;
@@ -243,6 +244,31 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/*
+			 * The low-power profile holds PPSM, the SoC power the
+			 * SMC measures, at the boot loader's apple,low-power-mw.
+			 * PPSM updates once a second and stays live under Linux;
+			 * the SMC's package power keys (PZC0, PZC1) read 0 here.
+			 * A GPU load takes the limit on the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PPSM";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
+			 * T8142 GPU busy-share memory-state ladder (shared by
+			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
+			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
+			 * column matches apple_clpc_hw_t8142's DCS 7 / fabric 4
+			 * GPU floor so saturated GPU workloads keep full memory
+			 * bandwidth while light desktop compositing drops to
+			 * DCS 1 / fabric 0.
+			 */
+			apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
 
@@ -262,6 +288,11 @@
 		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/*
+		 * Told of a deep sleep after the other coprocessors stopped: ANS
+		 * fails its IDLE handshake when the SMC hears first.
+		 */
+		apple,sleep-late-notice;
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
@@ -271,6 +302,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 	};
 
@@ -343,11 +381,13 @@
 			 * stays firmware-driven and there is no Force Touch stage.
 			 */
 			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };
 
-#include "t8142-j813-psci-idle.dtsi"
 #include "t8142-j813-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 
@@ -395,19 +435,6 @@
 
 &{/soc} {
 	/*
-	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
-	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
-	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
-	 * boot core (P core 0) then never powers down in WFI. The PMGR is the
-	 * SoC's, so J815 has the same words.
-	 */
-	cluster_pwrgate: power-gate@380724000 {
-		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
-		reg = <0x3 0x80724000 0x0 0x4>,
-		      <0x3 0x80724060 0x0 0x4>;
-	};
-
-	/*
 	 * The internal display's power words for a DCP firmware stop (DPMS off):
 	 * /arm-io/pmgr reg[34] (pwrgate: DISP_CPU's retention words 0x11cc and
 	 * 0x11f0, the pmgr's retention_config_ff/_mem) and reg[32] (ps: DISP_CPU
@@ -442,11 +469,33 @@
 	status = "okay";
 };
 
+&ps_uart_p {
+	status = "okay";
+};
+
+&ps_sio_cpu {
+	/*
+	 * The SIO firmware brings up its native SPI and UART DMA shims when it
+	 * takes its shim table, so their parent states must be on while it
+	 * runs. Sleep reads the SIO's run bit at commit, so it stays on until
+	 * then.
+	 */
+	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
+	apple,always-on;
+	status = "okay";
+};
+
 &ps_aes {
 	status = "okay";
 };
 
+/* The boot tables sit in the window above the preloaded segments (ADT vm-base, vm-size). */
 &sio_dart {
+	apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
+	status = "okay";
+};
+
+&sio_mbox {
 	status = "okay";
 };
 

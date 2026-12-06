@@ -2,6 +2,7 @@
 /* Additional T6020 hardware resources. Keep unqualified blocks disabled. */
 
 &{/soc} {
+	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
 	m2_dart_dispext0_1: iommu@289300000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
 		reg = <0x2 0x89300000 0x0 0x4000>;
@@ -86,7 +87,6 @@
 			<AIC_IRQ 0 1161 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1164 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1168 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_dwi: dwi@28e0fc000 {
@@ -95,13 +95,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 22 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dwi>;
-		status = "disabled";
 	};
 
 	m2_aic_timebase: timer@28e148000 {
 		compatible = "apple,t6020-aic-timebase", "apple,aic-timebase";
 		reg = <0x2 0x8e148000 0x0 0x1000>;
-		status = "disabled";
 	};
 
 	m2_mcc: memory-controller@28e3c0000 {
@@ -112,13 +110,11 @@
 			<0x2 0x1000000 0x0 0x1000000>,
 			<0x2 0x2000000 0x0 0x1000000>,
 			<0x2 0x3000000 0x0 0x1000000>;
-		status = "disabled";
 	};
 
 	m2_clvr_spmi0_sideband: spmi-sideband@290004000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x90004000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_clvr_spmi0: spmi@29000c000 {
@@ -130,20 +126,17 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		pmic@b {
 			compatible = "apple,mirabeau-pmic", "apple,spmi-nvmem";
 			reg = <0xb SPMI_USID>;
 			read-only;
-			status = "disabled";
 		};
 	};
 
 	m2_clvr_spmi1_sideband: spmi-sideband@290044000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x90044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_clvr_spmi1: spmi@29004c000 {
@@ -155,20 +148,17 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		pmic@b {
 			compatible = "apple,mirabeau-pmic", "apple,spmi-nvmem";
 			reg = <0xb SPMI_USID>;
 			read-only;
-			status = "disabled";
 		};
 	};
 
 	m2_clvr_spmi2_sideband: spmi-sideband@290084000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x90084000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_clvr_spmi2: spmi@29008c000 {
@@ -180,26 +170,22 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		pmic@b {
 			compatible = "apple,mirabeau-pmic", "apple,spmi-nvmem";
 			reg = <0xb SPMI_USID>;
 			read-only;
-			status = "disabled";
 		};
 	};
 
 	m2_nub_spmi0_sideband: spmi-sideband@29e104000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x9e104000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_nub_spmi1_sideband: spmi-sideband@29e144000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x9e144000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_nub_spmi1: spmi@29e154000 {
@@ -211,7 +197,6 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		pmic@a {
 			compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
@@ -224,7 +209,6 @@
 			compatible = "apple,t6020-spmi-peripheral",
 				"apple,spmi-peripheral";
 			reg = <0xd SPMI_USID>;
-			status = "disabled";
 		};
 	};
 
@@ -241,7 +225,6 @@
 	m2_aop_spmi0_sideband: spmi-sideband@2a6884000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0xa6884000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_aop_spmi0: spmi@2a6894000 {
@@ -253,7 +236,6 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		nfc@8 {
 			compatible = "apple,t6020-spmi-nfc",
@@ -267,21 +249,18 @@
 				<180 IRQ_TYPE_LEVEL_HIGH>,
 				<181 IRQ_TYPE_LEVEL_HIGH>,
 				<182 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 
 		peripheral@e {
 			compatible = "apple,t6020-spmi-peripheral",
 				"apple,spmi-peripheral";
 			reg = <0xe SPMI_USID>;
-			status = "disabled";
 		};
 	};
 
 	m2_aop_spmi1_sideband: spmi-sideband@2a68c4000 {
 		compatible = "apple,t6020-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0xa68c4000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_aop_spmi1: spmi@2a68d4000 {
@@ -293,7 +272,6 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		nfc@8 {
 			compatible = "apple,t6020-spmi-nfc",
@@ -307,7 +285,6 @@
 				<180 IRQ_TYPE_LEVEL_HIGH>,
 				<181 IRQ_TYPE_LEVEL_HIGH>,
 				<182 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 	};
 
@@ -320,7 +297,6 @@
 		interrupts = <AIC_IRQ 0 1558 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr0_0 1>;
 		power-domains = <&ps_scodec>, <&ps_afr>;
-		status = "disabled";
 	};
 
 	m2_dart_apr0_0: iommu@311028000 {
@@ -330,7 +306,6 @@
 		interrupts = <AIC_IRQ 0 1557 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_dart_scdc0: iommu@31102c000 {
@@ -340,7 +315,6 @@
 		interrupts = <AIC_IRQ 0 1557 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_scdc0: coprocessor@312400000 {
@@ -364,6 +338,7 @@
 		status = "disabled";
 	};
 
+	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
 	m2_dart_dispext1_1: iommu@315300000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
 		reg = <0x3 0x15300000 0x0 0x4000>;
@@ -376,12 +351,11 @@
 
 	m2_jpeg0: jpeg@38d000000 {
 		compatible = "apple,t6020-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg0 0>;
 		power-domains = <&ps_jpg>;
-		status = "disabled";
 	};
 
 	m2_dart_jpeg0: iommu@38d004000 {
@@ -391,17 +365,15 @@
 		interrupts = <AIC_IRQ 0 1178 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_jpeg1: jpeg@38d008000 {
 		compatible = "apple,t6020-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg1 0>;
 		power-domains = <&ps_jpg>;
-		status = "disabled";
 	};
 
 	m2_dart_jpeg1: iommu@38d00c000 {
@@ -411,7 +383,6 @@
 		interrupts = <AIC_IRQ 0 1183 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_error_handler: error-handler@394c40000 {
@@ -589,7 +560,6 @@
 		interrupts = <AIC_IRQ 0 1217 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&sio_dart 1>;
 		power-domains = <&ps_aes>;
-		status = "disabled";
 	};
 
 	m2_scaler0: scaler@40b000000 {
@@ -602,7 +572,6 @@
 			<AIC_IRQ 0 1188 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_scaler0 0>, <&m2_dart_scaler0 1>;
 		power-domains = <&ps_msr0>, <&ps_afr>, <&ps_msr0_ase_core>;
-		status = "disabled";
 	};
 
 	m2_dart_scaler0: iommu@40b200000 {
@@ -612,16 +581,15 @@
 		interrupts = <AIC_IRQ 0 1187 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr0>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
-	m2_dart_ave0_2: iommu@40d020000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd020000 0x0 0x4000>;
+	m2_ave0_dma: dma-controller@40d020000 {
+		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
+		reg = <0x4 0xd020000 0x0 0x4000>,
+			<0x4 0xd044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -632,7 +600,6 @@
 		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_dart_ave0_1: iommu@40d040000 {
@@ -642,17 +609,6 @@
 		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
 		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
-	m2_dart_ave0_3: iommu@40d044000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd044000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_venc_sys>;
-		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_ave0: video-codec@40d100000 {
@@ -670,7 +626,7 @@
 			<AIC_IRQ 0 1103 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1106 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1105 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>, <&m2_dart_ave0_2 0>, <&m2_dart_ave0_3 0>;
+		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>, <&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>, <&ps_afr>;
 		status = "disabled";
 	};
@@ -691,7 +647,6 @@
 		reg = <0x7 0x1e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1384 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc0_dpin1: displayport-input@701e58000 {
@@ -699,10 +654,39 @@
 		reg = <0x7 0x1e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1385 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
-	m2_apciec0_piodma: dma-controller@722000000 {
+	m2_atc1_dpin0: displayport-input@b01e50000 {
+		compatible = "apple,t6020-dpin", "apple,dpin";
+		reg = <0xb 0x1e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1432 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	m2_atc1_dpin1: displayport-input@b01e58000 {
+		compatible = "apple,t6020-dpin", "apple,dpin";
+		reg = <0xb 0x1e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1433 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	m2_atc2_dpin0: displayport-input@f01e50000 {
+		compatible = "apple,t6020-dpin", "apple,dpin";
+		reg = <0xf 0x1e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1480 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	m2_atc2_dpin1: displayport-input@f01e58000 {
+		compatible = "apple,t6020-dpin", "apple,dpin";
+		reg = <0xf 0x1e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1481 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
+
+&usb4_0_pcie_tunnel {
+	m2_apciec0_piodma: dma@722000000 {
 		compatible = "apple,t6020-pciec-piodma", "apple,pciec-piodma";
 		reg = <0x7 0x22000000 0x0 0x4000>,
 			<0x7 0x22004000 0x0 0x4000>,
@@ -711,26 +695,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1266 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apciec0_dart 15>;
-		status = "disabled";
 	};
+};
 
-	m2_atc1_dpin0: displayport-input@b01e50000 {
-		compatible = "apple,t6020-dpin", "apple,dpin";
-		reg = <0xb 0x1e50000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1432 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_atc1_dpin1: displayport-input@b01e58000 {
-		compatible = "apple,t6020-dpin", "apple,dpin";
-		reg = <0xb 0x1e58000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1433 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec1_piodma: dma-controller@b22000000 {
+&usb4_1_pcie_tunnel {
+	m2_apciec1_piodma: dma@b22000000 {
 		compatible = "apple,t6020-pciec-piodma", "apple,pciec-piodma";
 		reg = <0xb 0x22000000 0x0 0x4000>,
 			<0xb 0x22004000 0x0 0x4000>,
@@ -739,26 +708,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1284 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apciec1_dart 15>;
-		status = "disabled";
 	};
+};
 
-	m2_atc2_dpin0: displayport-input@f01e50000 {
-		compatible = "apple,t6020-dpin", "apple,dpin";
-		reg = <0xf 0x1e50000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1480 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_atc2_dpin1: displayport-input@f01e58000 {
-		compatible = "apple,t6020-dpin", "apple,dpin";
-		reg = <0xf 0x1e58000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1481 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec2_piodma: dma-controller@f22000000 {
+&usb4_2_pcie_tunnel {
+	m2_apciec2_piodma: dma@f22000000 {
 		compatible = "apple,t6020-pciec-piodma", "apple,pciec-piodma";
 		reg = <0xf 0x22000000 0x0 0x4000>,
 			<0xf 0x22004000 0x0 0x4000>,
@@ -767,6 +721,5 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1302 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apciec2_dart 15>;
-		status = "disabled";
 	};
 };

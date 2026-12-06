@@ -89,6 +89,7 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 		spin_lock_irqsave(&ci->lock, flags);
 		ci->fb = NULL;
 		ci->plane = NULL;
+		dcp_ind_slot_reset(&ci->slot);
 		dcp_ind_suspend(&ci->state);
 		spin_unlock_irqrestore(&ci->lock, flags);
 		if (fb)
@@ -448,6 +449,15 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 }
 EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_set);
 
+static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
+					   struct drm_framebuffer *slot_fb)
+{
+	dcp_ind_present_done(&ci->state, slot_fb && slot_fb == ci->fb);
+	/* Queued under the lock: release drops the fb under it, so no work is queued after it. */
+	if (ci->fb && dcp_ind_wants_resume(&ci->state))
+		schedule_work(&ci->resume);
+}
+
 /* A completed present: the first one that carried the square confirms it. */
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb)
 {
@@ -457,9 +467,57 @@ void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot
 	if (!ci->has_surf)
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
-	dcp_ind_present_done(&ci->state, slot_fb && slot_fb == ci->fb);
-	/* Queued under the lock: release drops the fb under it, so no work is queued after it. */
-	if (ci->fb && dcp_ind_wants_resume(&ci->state))
-		schedule_work(&ci->resume);
+	dcp_indicator_swap_done_locked(ci, slot_fb);
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
+				struct drm_framebuffer *slot_fb)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+	bool force_clear;
+
+	if (!ci->has_surf)
+		return false;
+	spin_lock_irqsave(&ci->lock, flags);
+	force_clear = dcp_ind_slot_prepare(&ci->slot, &ci->state, touched, slot_fb);
+	spin_unlock_irqrestore(&ci->lock, flags);
+	return force_clear;
+}
+
+void dcp_indicator_swap_complete(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	dcp_indicator_swap_done_locked(ci, dcp_ind_slot_complete(&ci->slot));
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+void dcp_indicator_swap_abort(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	dcp_ind_slot_abort(&ci->slot);
+	spin_unlock_irqrestore(&ci->lock, flags);
+}
+
+void dcp_indicator_swap_reset(struct apple_dcp *dcp)
+{
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	unsigned long flags;
+
+	if (!ci->has_surf)
+		return;
+	spin_lock_irqsave(&ci->lock, flags);
+	dcp_ind_slot_reset(&ci->slot);
 	spin_unlock_irqrestore(&ci->lock, flags);
 }

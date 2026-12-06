@@ -1927,6 +1927,39 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 	return sdhci_pci_resume_host(chip);
 }
 
+static int gl9755_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct sdhci_host *host = slot->host;
+	u32 val;
+	int ret;
+
+	/*
+	 * A sleep that takes the reader's power resets its vendor configuration,
+	 * which the PCI core's state restore does not cover: set it up again as
+	 * at probe before the host resumes.
+	 */
+	gl9755_hw_setting(slot);
+	gl9755_vendor_init(host);
+
+	ret = sdhci_pci_gli_resume(chip);
+	if (ret)
+		return ret;
+
+	/*
+	 * After such a power cut the chip reports an empty slot, with the
+	 * card state stable, for most of a second. The detect the core runs
+	 * right after resume would take the card that sat in the slot for
+	 * removed. Wait for that card to show up again.
+	 */
+	if (host->mmc->card)
+		read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
+				  10000, 1500000, false, host,
+				  SDHCI_PRESENT_STATE);
+
+	return 0;
+}
+
 static int gl9763e_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2052,7 +2085,7 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.remove_host	= sdhci_pci_uhs2_remove_host,
 	.ops            = &sdhci_gl9755_ops,
 #ifdef CONFIG_PM_SLEEP
-	.resume         = sdhci_pci_gli_resume,
+	.resume         = gl9755_resume,
 #endif
 };
 

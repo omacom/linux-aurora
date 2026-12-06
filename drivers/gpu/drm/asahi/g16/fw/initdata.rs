@@ -19,6 +19,9 @@ pub(crate) const OBJECT_COUNT: usize = 31;
 pub(crate) const LOADER_COUNT: usize = 42;
 pub(crate) const LOADER_STRIDE: usize = 0x28;
 
+/// Globals word imported by firmware at boot and recovery. Zero holds the GPU awake.
+pub(crate) const GLOBALS_IDLE_POWER_OFF: usize = 0x30;
+
 /// Stable positions in the firmware's object inventory.
 pub(crate) mod id {
     pub(crate) const ROOT: usize = 0;
@@ -559,6 +562,20 @@ const fn runs_fit(runs: &[Run], size: usize) -> bool {
     true
 }
 
+// 25G83 offsets; later layouts move both delay words together.
+const CORE_IDLE_OFF_DELAY: usize = 0x9b8;
+const FENDER_IDLE_OFF_DELAY: usize = 0x9bc;
+const SHORT_IDLE_MS: u32 = 2;
+const LONG_IDLE_MS: u32 = 40;
+
+/// The core and Fender off timers run in sequence. Use the longer interval
+/// before core power-off so a short gap between submissions can resume at once.
+/// The complete domain still falls idle after the same total interval.
+pub(crate) fn set_runtime_idle_delays(layout: &Layout, globals: &mut [u8]) -> Result<(), ()> {
+    put32(globals, remap(layout.globals, CORE_IDLE_OFF_DELAY, 4)?, LONG_IDLE_MS)?;
+    put32(globals, remap(layout.globals, FENDER_IDLE_OFF_DELAY, 4)?, SHORT_IDLE_MS)
+}
+
 /// Fixed 25G83 GLOBALS words remapped into every ABI; shared by `encode_for` and `layout_fits`.
 const GLOBALS_FIXED: &[(usize, u32)] = &[
     (0x78, 1),
@@ -567,8 +584,8 @@ const GLOBALS_FIXED: &[(usize, u32)] = &[
     (0x998, 40),
     (0x99c, 10),
     (0x9a0, 250),
-    (0x9b8, 2),
-    (0x9bc, 40),
+    (CORE_IDLE_OFF_DELAY, SHORT_IDLE_MS),
+    (FENDER_IDLE_OFF_DELAY, LONG_IDLE_MS),
     (0x9c0, 5),
     // Firmware DM2 (compute) progress-watchdog thresholds (~4 ms/tick):
     // - 0x9c8 (26B123 0x9cc): secondary DM2 soft-preempt watchdog, raised from 40 (~0.16 s)

@@ -774,6 +774,11 @@ struct ane_asc_tunables;
  */
 struct ane_t602x_soc {
 	const struct ane_fw_platform *platform;
+	/*
+	 * Taken instead of the legacy path only when the boot loader hands the
+	 * preload over (ane_fw_preload_handoff(); T8112 on a 27.2 stub).
+	 */
+	const struct ane_fw_platform *handoff_platform;
 	u32 soc;
 	u32 soc_revision;
 	bool revision_fuse;

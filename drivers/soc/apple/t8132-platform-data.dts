@@ -37,11 +37,13 @@
 #include "../../../arch/arm64/boot/dts/apple/t8132-j713-usb4-pmgr.dtsi"
 #include "../../../arch/arm64/boot/dts/apple/t8132-memory.dtsi"
 
-/* The J713's SEP domain, for its deep sleep: every other board keeps it off. */
+/*
+ * The SEP domain, for deep sleep on every board that loads through this
+ * tree: the SoC tree enables the enclave everywhere, so no board keeps it off.
+ */
 &ps_sep {
 	apple,firmware-owned;
 	status = "okay";
-	apple,policy-machine = "apple,j713";
 };
 
 /* The J713's ACIO power states: every other board keeps its own (or none). */
@@ -101,5 +103,13 @@
 };
 
 &ps_dpa_p {
+	status = "okay";
+};
+
+&ps_dpa1 {
+	status = "okay";
+};
+
+&ps_dpa2 {
 	status = "okay";
 };

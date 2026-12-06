@@ -174,7 +174,9 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
 	case 122: case 123: case 582:
 		return 0; /* False, not an unimplemented service returning success. */
 	case 101:
-		put_unaligned_le32(dcp_m4_pf->boot_stride, out);
+		if (!dcp_m4_panel)
+			return -ENODEV;
+		put_unaligned_le32(dcp_m4_panel->boot_stride, out);
 		return 0;
 	case 125:
 		value = get_unaligned_le32(in + 64);

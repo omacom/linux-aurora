@@ -821,7 +821,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c6: i2c@429028000 {
@@ -835,7 +834,6 @@
 		power-domains = <&ps_i2c6>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@429030000 {
@@ -849,7 +847,6 @@
 		power-domains = <&ps_i2c8>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	fpwm0: pwm@429040000 {
@@ -1167,6 +1164,13 @@
 			#gpio-cells = <2>;
 		};
 
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
+		};
+
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
 			#thermal-sensor-cells = <1>;
@@ -1250,6 +1254,8 @@
 	aop_mbox: mailbox@510608000 {
 		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
 		reg = <0x5 0x10608000 0x0 0x4000>;
+		/* A periodic report need not wake the system. */
+		apple,hold-rx-in-sleep;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 710 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 711 IRQ_TYPE_LEVEL_HIGH>,
@@ -2061,7 +2067,8 @@
 		power-domains = <&ps_venc0_dma>, <&ps_venc0_pipe4>,
 				<&ps_venc0_pipe5>, <&ps_venc0_me0>, <&ps_venc0_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&ave0_dart0 0>, <&ave0_dart1 0>;
+		iommus = <&ave0_dart0 0>, <&ave0_dart0 12>,
+			 <&ave0_dart1 0>, <&ave0_dart1 12>;
 		status = "disabled";
 	};
 };

@@ -98,7 +98,11 @@ impl WorkStates {
 
 /// How far past the oldest waiting ioctl a new ioctl may be ordered: the ordinals past the
 /// turn remembered for ioctls that left early.
-pub(super) const ORDER_WINDOW: u64 = 1024;
+pub(super) const ORDER_WINDOW: u64 = 2048;
+
+/// Cap for extra work-state splits inside multi-command ioctls, keeping the upper half of
+/// [`ORDER_WINDOW`] permanently reserved for new ioctls.
+pub(super) const ORDER_SPLIT_LIMIT: u64 = ORDER_WINDOW / 2;
 
 /// The order in which a context's ioctls take work-state nodes.
 ///
@@ -118,6 +122,13 @@ pub(super) const ORDER_WINDOW: u64 = 1024;
 /// it. Taking nodes strictly in turn keeps the words in submission order. Each engine admits
 /// from its own scheduler, so the turn costs a scheduler round trip whenever the other engine's
 /// ioctl is ready first.
+/// Which waiters to wake after [`Order::admit`] or [`Order::leave`] advances the turn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct OrderWake {
+    pub(super) publishers: bool,
+    pub(super) submitters: bool,
+}
+
 pub(super) struct Order {
     /// The next ordinal to hand out.
     next: u64,
@@ -125,8 +136,10 @@ pub(super) struct Order {
     turn: u64,
     /// Ordinals past the turn that left, as bits at ordinal % ORDER_WINDOW.
     done: [u64; (ORDER_WINDOW / 64) as usize],
-    /// An ioctl was refused since the turn last moved: its publisher waits for the next move.
+    /// A scheduler publisher was refused since the turn last moved.
     refused: bool,
+    /// A submitter hit the full window since the turn last moved.
+    submitter_waiting: bool,
 }
 impl Order {
     pub(super) const fn new() -> Self {
@@ -135,17 +148,28 @@ impl Order {
             turn: 0,
             done: [0; (ORDER_WINDOW / 64) as usize],
             refused: false,
+            submitter_waiting: false,
         }
     }
     /// The ordinal of a new ioctl, in submission order. None while [`ORDER_WINDOW`] ioctls of
-    /// the context are past the oldest one still waiting for its node.
+    /// the context are past the oldest one still waiting for its node; remembers the refusal
+    /// so the next turn advance wakes blocked submitters.
     pub(super) fn assign(&mut self) -> Option<u64> {
         if self.next - self.turn >= ORDER_WINDOW {
+            self.submitter_waiting = true;
             return None;
         }
         let ordinal = self.next;
         self.next += 1;
         Some(ordinal)
+    }
+    /// The ordinal of an extra work-state split within a multi-command ioctl. None once
+    /// [`ORDER_SPLIT_LIMIT`] ordinals are ahead of the turn so new ioctls keep full headroom.
+    pub(super) fn assign_split(&mut self) -> Option<u64> {
+        if self.next - self.turn >= ORDER_SPLIT_LIMIT {
+            return None;
+        }
+        self.assign()
     }
     /// Whether the ioctl `ordinal` may take its node now: only at its turn. A refusal is
     /// remembered until the turn next moves, so that move wakes the refused publisher.
@@ -154,28 +178,30 @@ impl Order {
         self.refused |= !admits;
         admits
     }
-    /// The ioctl `ordinal` took its node at its turn. Returns whether a refused ioctl may now be
-    /// admitted.
-    pub(super) fn admit(&mut self, ordinal: u64) -> bool {
+    /// The ioctl `ordinal` took its node at its turn. Returns which waiters may now retry.
+    pub(super) fn admit(&mut self, ordinal: u64) -> OrderWake {
         self.finish(ordinal)
     }
     /// The ioctl `ordinal` left without taking a node (it failed or was cancelled first).
-    /// Returns whether a refused ioctl may now be admitted.
-    pub(super) fn leave(&mut self, ordinal: u64) -> bool {
+    /// Returns which waiters may now retry.
+    pub(super) fn leave(&mut self, ordinal: u64) -> OrderWake {
         self.finish(ordinal)
     }
-    fn finish(&mut self, ordinal: u64) -> bool {
+    fn finish(&mut self, ordinal: u64) -> OrderWake {
         if ordinal < self.turn {
-            return false;
+            return OrderWake::default();
         }
         if ordinal == self.turn {
             self.pass();
-            return core::mem::take(&mut self.refused);
+            return OrderWake {
+                publishers: core::mem::take(&mut self.refused),
+                submitters: core::mem::take(&mut self.submitter_waiting),
+            };
         }
         // assign() keeps every ordinal within the window past the turn.
         let bit = ordinal % ORDER_WINDOW;
         self.done[(bit / 64) as usize] |= 1 << (bit % 64);
-        false
+        OrderWake::default()
     }
     /// Moves the turn past the current ordinal and every following one already done.
     fn pass(&mut self) {
@@ -208,6 +234,11 @@ pub(super) struct RenderSlots {
     used: [u64; 2],
     epoch: u64,
 }
+/// Whether channel `index` may serve a pair whose queue records carry `required`.
+fn allows(required: Option<u32>, index: usize) -> bool {
+    required.is_none_or(|slot| slot as usize == index)
+}
+
 impl RenderSlots {
     pub(super) const fn new() -> Self {
         Self {
@@ -219,26 +250,29 @@ impl RenderSlots {
             epoch: 0,
         }
     }
-    fn get(&mut self, pair: u8) -> Option<u32> {
+    fn get(&mut self, pair: u8, required: Option<u32>) -> Option<u32> {
         if let Some(index) = self.pairs.iter().position(|value| *value == Some(pair)) {
             return Some(index as u32);
         }
-        let index = self.pairs.iter().position(Option::is_none)?;
+        let index = (0..2).find(|&index| allows(required, index) && self.pairs[index].is_none())?;
         self.pairs[index] = Some(pair);
         Some(index as u32)
     }
     /// The channel of `pair`, rebinding the least recently used channel whose publications
-    /// have all retired (`retired(qids, ordinal)`) when both are bound to other pairs. `None`:
-    /// no channel can move yet.
+    /// have all retired (`retired(qids, ordinal)`) when both are bound to other pairs. With
+    /// `required`, the channel the pair's queue records already carry, only that channel may
+    /// bind to it. `None`: no channel can move yet.
     pub(super) fn bind(
         &mut self,
         pair: u8,
+        required: Option<u32>,
         retired: impl Fn([u8; 2], u64) -> bool,
     ) -> Option<(u32, Option<u8>)> {
-        if let Some(index) = self.get(pair) {
+        if let Some(index) = self.get(pair, required) {
             return Some((index, None));
         }
         let index = (0..2)
+            .filter(|&index| allows(required, index))
             .filter(|index| self.last[*index].is_none_or(|(qids, ordinal)| retired(qids, ordinal)))
             .min_by_key(|index| self.used[*index])?;
         let previous = self.pairs[index];
@@ -344,13 +378,13 @@ mod tests {
         }
         assert!(order.admits(ordinals[0]));
         // Its admission moves the turn and wakes the refused.
-        assert!(order.admit(ordinals[0]));
+        assert_eq!(order.admit(ordinals[0]), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(ordinals[1]));
         // Nobody was refused since, so the next admission wakes nobody.
-        assert!(!order.admit(ordinals[1]));
+        assert_eq!(order.admit(ordinals[1]), OrderWake::default());
         assert!(!order.admits(ordinals[3]));
         assert!(order.admits(ordinals[2]));
-        assert!(order.admit(ordinals[2]));
+        assert_eq!(order.admit(ordinals[2]), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(ordinals[3]));
     }
 
@@ -364,14 +398,14 @@ mod tests {
             order.assign().unwrap(),
         );
         // b and c fail before their turn; while a waits, d waits too.
-        assert!(!order.leave(b));
-        assert!(!order.leave(c));
+        assert_eq!(order.leave(b), OrderWake::default());
+        assert_eq!(order.leave(c), OrderWake::default());
         assert!(!order.admits(d));
         // Once a takes its node, the turn passes b and c as well, and the refused one may retry.
-        assert!(order.admit(a));
+        assert_eq!(order.admit(a), OrderWake { publishers: true, submitters: false });
         assert!(order.admits(d));
         // An ordinal already passed leaves without effect.
-        assert!(!order.leave(a));
+        assert_eq!(order.leave(a), OrderWake::default());
     }
 
     #[test]
@@ -384,10 +418,24 @@ mod tests {
         }
         assert!(order.assign().is_none());
         // An ioctl leaving far ahead is remembered within the window.
-        assert!(!order.leave(last));
+        assert_eq!(order.leave(last), OrderWake::default());
         assert!(order.admits(first));
-        assert!(!order.admit(first));
+        // Only the refused submitter waiting on the full window is woken once the turn advances.
+        assert_eq!(order.admit(first), OrderWake { publishers: false, submitters: true });
         assert!(order.assign().is_some());
+    }
+
+    #[test]
+    fn split_ordinals_reserve_half_the_window_for_new_ioctls() {
+        let mut order = Order::new();
+        for _ in 0..ORDER_SPLIT_LIMIT {
+            assert!(order.assign_split().is_some());
+        }
+        assert!(order.assign_split().is_none());
+        for _ in ORDER_SPLIT_LIMIT..ORDER_WINDOW {
+            assert!(order.assign().is_some());
+        }
+        assert!(order.assign().is_none());
     }
 
     #[test]
@@ -396,8 +444,29 @@ mod tests {
         for _ in 0..24 {
             let ordinal = order.assign().unwrap();
             assert!(order.admits(ordinal));
-            assert!(!order.admit(ordinal));
+            assert_eq!(order.admit(ordinal), OrderWake::default());
         }
+    }
+
+    #[test]
+    fn a_pair_takes_only_the_channel_its_records_carry() {
+        let retired = |_: [u8; 2], _: u64| true;
+        let mut slots = RenderSlots::new();
+        // A pair whose records carry channel 1 takes it although channel 0 is free.
+        assert_eq!(slots.bind(5, Some(1), retired), Some((1, None)));
+        assert_eq!(slots.bind(6, None, retired), Some((0, None)));
+        assert!(slots.published(5, [10, 11], 1));
+        assert!(slots.published(6, [12, 13], 2));
+        // A third pair takes the least recently used retired channel.
+        assert_eq!(slots.bind(7, None, retired), Some((1, Some(5))));
+        assert!(slots.published(7, [14, 15], 3));
+        // Pair 5's records carry channel 1: while pair 7's publications run it waits, although
+        // channel 0 has retired, and it takes channel 1 once they retire.
+        let running = |qids: [u8; 2], _: u64| qids != [14, 15];
+        assert_eq!(slots.bind(5, Some(1), running), None);
+        assert_eq!(slots.bind(5, Some(1), retired), Some((1, Some(7))));
+        // Unconstrained, the same move takes the least recently used retired channel.
+        assert_eq!(slots.bind(7, None, running), Some((0, Some(6))));
     }
 
     #[test]

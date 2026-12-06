@@ -16,6 +16,21 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/*
+		 * The DP855 panel timing controller (ADT /arm-io/spi4/dp855).
+		 * i2c-dp855 reads the panel management devices behind it and
+		 * shares its I2C engine with the display firmware through the
+		 * controller's lock. Boards that have it set the chip select
+		 * and enable spi4.
+		 */
+		panel_controller: panel-timing-controller@0 {
+			compatible = "parade,dp855";
+			reg = <0>;
+			spi-max-frequency = <1000000>;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+		};
 	};
 
 	nub_spmi_a1: spmi@388a08000 {
@@ -43,7 +58,17 @@
 		#interrupt-cells = <2>;
 		#address-cells = <2>;
 		#size-cells = <0>;
-		status = "disabled";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	/* ADT /arm-io/nub-spmi1: the auxiliary PMU (pmu-aux) at USID 0xe. */

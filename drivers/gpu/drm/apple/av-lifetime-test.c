@@ -153,9 +153,11 @@ static struct av_life_test *av_life_setup(struct kunit *test, work_func_t owner_
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	KUNIT_ASSERT_NOT_NULL(test, t->ep);
 	t->dcp->dev = t->dev;
+	spin_lock_init(&t->dcp->afk_tx_lock);
 	dev_set_drvdata(t->dev, t->dcp);
 	afk_ep_init_state(t->ep);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	init_waitqueue_head(&t->asrv->gen_wq);
 #endif
@@ -483,6 +485,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
 	INIT_WORK(&t->asrv->terminate_wq, fn);
 	t->asrv->works_live = true;
@@ -629,6 +632,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
 	init_rwsem(&t->asrv->srv_rwsem);
+	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
 	INIT_WORK(&t->asrv->terminate_wq, av_life_owner_fn);
 	t->asrv->works_live = true;
@@ -669,9 +673,48 @@ static void av_lifetime_producer_rebind_balance(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->owner_runs), 2);
 }
 
+/* Firmware unplug wakes a classic Close waiting on the audio interface. */
+static void av_lifetime_unplug_aborts_close_waiter(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct apple_epic_service *srv;
+	struct completion comp;
+	bool aborted = false;
+
+	mutex_init(&t->asrv->plug_lock);
+	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv);
+	spin_lock_init(&srv->lock);
+	srv->ep = t->ep;
+	srv->channel = 7;
+	srv->enabled = true;
+	srv->users = 1;
+
+	init_completion(&comp);
+	set_bit(0, srv->cmd_map);
+	srv->cmds[0].completion = &comp;
+	srv->cmds[0].aborted = &aborted;
+
+	/* Without an active Close, unplug does not disturb other commands. */
+	av_service_unplug(t->dcp);
+	KUNIT_EXPECT_FALSE(test, completion_done(&comp));
+	KUNIT_EXPECT_FALSE(test, aborted);
+
+	/* While __av_service_disconnect() waits on Close, unplug wakes it immediately. */
+	t->asrv->closing_srv = srv;
+	av_service_unplug(t->dcp);
+	KUNIT_EXPECT_TRUE(test, completion_done(&comp));
+	KUNIT_EXPECT_TRUE(test, aborted);
+	KUNIT_EXPECT_TRUE(test, srv->cmds[0].free_on_ack);
+	KUNIT_EXPECT_EQ(test, srv->users, 1U);
+	t->asrv->closing_srv = NULL;
+	clear_bit(0, srv->cmd_map);
+}
+
 static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),
+	KUNIT_CASE(av_lifetime_unplug_aborts_close_waiter),
 	KUNIT_CASE(av_lifetime_devres_order),
 	KUNIT_CASE(av_lifetime_devres_null_endpoint),
 	KUNIT_CASE(av_lifetime_devres_error_endpoint),

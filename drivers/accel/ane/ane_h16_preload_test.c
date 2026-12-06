@@ -369,7 +369,9 @@ static void preload_profiles_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, ane_t8132_profiles[i].require_dart_unlocked);
 		for (j = 0; j < ARRAY_SIZE(ane_h16_profiles); j++) {
 			KUNIT_EXPECT_EQ(test, ane_h16_profiles[j].require_dart_unlocked,
-					ane_h16_profiles[j].preload == &ane_h16_preload_26b123);
+					ane_h16_profiles[j].preload == &ane_h16_preload_26b123 ||
+					ane_h16_profiles[j].preload ==
+						&ane_h16_preload_26b123_j616c_32);
 			KUNIT_EXPECT_NE(test, memcmp(ane_t8132_profiles[i].preload->digest,
 						     ane_h16_profiles[j].preload->digest,
 						     SHA256_DIGEST_SIZE), 0);

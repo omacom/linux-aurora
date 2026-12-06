@@ -517,7 +517,57 @@ static void isp_test_exposure_control_gate(struct kunit *test)
 	v4l2_ctrl_handler_free(&isp->ctrl_handler);
 }
 
+static void isp_test_card_name(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	char card[32];
+
+	/* Older FaceTime HD Macs (and MacBook Neo) keep "FaceTime HD Camera". */
+	apple_isp_format_card_name("Apple MacBook Air (13-inch, M2, 2022)",
+				   false, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	apple_isp_format_card_name("Apple MacBook Neo (A18 Pro, 2026)",
+				   false, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	/* Center Stage Macs derive "<Mac model> Camera" from DT root /model. */
+	apple_isp_format_card_name("Apple MacBook Pro (14-inch, M5 Pro, 2026)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "MacBook Pro Camera");
+
+	apple_isp_format_card_name("Apple MacBook Air (13-inch, M4, 2025)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "MacBook Air Camera");
+
+	apple_isp_format_card_name("Apple iMac (24-inch, M4, 2024)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "iMac Camera");
+
+	/* Missing, empty, or over-long model falls back safely. */
+	apple_isp_format_card_name(NULL, true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple ", true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple (2025)", true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple VeryLongModelNameThatExceedsCard",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	/* Both DT apple,center-stage and detected IMX958 trigger Center Stage. */
+	KUNIT_EXPECT_FALSE(test, apple_isp_is_center_stage(isp));
+	isp->center_stage = true;
+	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
+	isp->center_stage = false;
+	isp_get_current_format(isp)->version = 0x958;
+	KUNIT_EXPECT_FALSE(test, apple_isp_is_center_stage(isp));
+	isp->camera_detected = true;
+	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
+	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),

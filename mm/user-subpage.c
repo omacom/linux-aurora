@@ -715,7 +715,8 @@ bool mm_subpage_match_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 	return matches;
 }
 
-static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr, size_t size)
+static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr,
+			   size_t size, gfp_t gfp)
 {
 	struct mem_cgroup *memcg, *saved;
 	void *maps;
@@ -726,7 +727,7 @@ static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr, size_t siz
 	} while (memcg && !mem_cgroup_tryget(memcg));
 	rcu_read_unlock();
 	saved = set_active_memcg(memcg);
-	maps = kcalloc(nr, size, GFP_NOWAIT | __GFP_NOWARN | __GFP_ACCOUNT);
+	maps = kcalloc(nr, size, gfp | __GFP_ACCOUNT);
 	set_active_memcg(saved);
 	mem_cgroup_put(memcg);
 	return maps;
@@ -748,7 +749,7 @@ static void subpage_put_retired_root(struct work_struct *work)
 
 /* The folio lock serializes binding and sidecar creation against migration. */
 int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
-			unsigned long address)
+			unsigned long address, gfp_t gfp)
 {
 	struct mm_subpage_owner *owner = slot->owner;
 	struct mm_subpage_pool *pool = owner->pool;
@@ -766,19 +767,24 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 	}
 	if (!owner->rmap && !rmap_matches(slot_rmap(slot), vma, address)) {
 		spin_unlock_irqrestore(&pool->lock, flags);
-		/* The caller may also hold a PTE lock. Never enter reclaim here. */
-		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift, sizeof(*maps));
+		/* Callers under PTL pass GFP_NOWAIT; preflight callers pass GFP_KERNEL. */
+		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift,
+				     sizeof(*maps), gfp);
 		if (!maps)
 			return -ENOMEM;
 		spin_lock_irqsave(&pool->lock, flags);
-		for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
-			maps[i].offset = i << owner->shift;
-			if (!owner->slots[i].rmap_bound)
-				continue;
-			maps[i] = slot_rmap(&owner->slots[i]);
-			get_anon_vma(maps[i].root);
+		if (owner->rmap) {
+			kfree(maps);
+		} else {
+			for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
+				maps[i].offset = i << owner->shift;
+				if (!owner->slots[i].rmap_bound)
+					continue;
+				maps[i] = slot_rmap(&owner->slots[i]);
+				get_anon_vma(maps[i].root);
+			}
+			owner->rmap = maps;
 		}
-		owner->rmap = maps;
 	}
 	if (owner->rmap) {
 		struct mm_subpage_rmap *map = &owner->rmap[slot->index];
@@ -786,12 +792,18 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 		if (map->root && map->root != vma->anon_vma->root) {
 			/* A final anon_vma put may sleep; the caller can hold a PTL. */
 			spin_unlock_irqrestore(&pool->lock, flags);
-			retired = owner_kcalloc(owner, 1, sizeof(*retired));
+			retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
 			if (!retired)
 				return -ENOMEM;
 			INIT_WORK(&retired->work, subpage_put_retired_root);
 			spin_lock_irqsave(&pool->lock, flags);
-			retired->root = map->root;
+			map = &owner->rmap[slot->index];
+			if (map->root && map->root != vma->anon_vma->root) {
+				retired->root = map->root;
+			} else {
+				kfree(retired);
+				retired = NULL;
+			}
 		}
 		if (map->root != vma->anon_vma->root) {
 			get_anon_vma(vma->anon_vma->root);
@@ -821,7 +833,7 @@ int mm_subpage_prepare_anon_rmap(struct mm_subpage *slot,
 	if (!owner->anon_root && !owner->rmap &&
 	    mm_subpage_offset(slot) == vma_page_offset_at(vma, address).offset)
 		return 0;
-	return mm_subpage_bind_rmap(slot, vma, address);
+	return mm_subpage_bind_rmap(slot, vma, address, GFP_KERNEL);
 }
 
 static bool subpage_move_allowed(struct mm_subpage *slot, bool swap)
@@ -857,7 +869,8 @@ int mm_subpage_move_prepare(struct mm_subpage_move *move, struct mm_subpage *slo
 
 	/* Allocate before touching either PTE. The folio lock serializes writers. */
 	if (!owner->rmap) {
-		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift, sizeof(*maps));
+		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift,
+				     sizeof(*maps), GFP_NOWAIT | __GFP_NOWARN);
 		if (!maps)
 			return -ENOMEM;
 		spin_lock_irqsave(&owner->pool->lock, flags);
@@ -874,7 +887,8 @@ int mm_subpage_move_prepare(struct mm_subpage_move *move, struct mm_subpage *slo
 	old = owner->rmap[slot->index];
 	move->root_changed = old.root != dst->anon_vma->root;
 	if (move->root_changed && old.root) {
-		move->retired = owner_kcalloc(owner, 1, sizeof(*move->retired));
+		move->retired = owner_kcalloc(owner, 1, sizeof(*move->retired),
+					      GFP_NOWAIT | __GFP_NOWARN);
 		if (!move->retired)
 			return -ENOMEM;
 		INIT_WORK(&move->retired->work, subpage_put_retired_root);

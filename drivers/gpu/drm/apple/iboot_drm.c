@@ -38,18 +38,11 @@
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
 
+#include "av.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
-
-/*
- * Swap between the scanout buffers per frame. Off: frames are copied into
- * the buffer on screen, which tears during motion.
- */
-static bool buffered = true;
-module_param_named(iboot_buffered, buffered, bool, 0444);
-MODULE_PARM_DESC(iboot_buffered, "iBoot interface displays: copy each frame into a scanout buffer that is not on screen (default: on)");
 
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
 
@@ -262,6 +255,7 @@ static int iboot_connector_get_modes(struct drm_connector *connector)
 	int count = 0;
 
 	drm_edid_connector_update(connector, ib->edid);
+	av_audio_sink_changed(ib->dcp);
 	if (ib->edid)
 		return iboot_edid_get_modes(connector);
 
@@ -367,6 +361,29 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		status = connector_status_unknown;
 		goto out;
 	}
+	if (!hpd)
+		ib->hpd_bounce_count = 0;
+	if (disp->hpd_bounced) {
+		disp->hpd_bounced = false;
+		/*
+		 * An asleep monitor waking up after we start driving video
+		 * can emit a long HPD low->high pulse that clears its DPCD
+		 * link state and expects retraining. Ignore pulses when idle
+		 * (!powered || !mode_set) and rate-limit retries so a flaky
+		 * sink cannot loop.
+		 */
+		if (hpd && disp->hpd && ib->powered && ib->mode_set) {
+			if (time_after(jiffies, ib->hpd_bounce_time + 30 * HZ))
+				ib->hpd_bounce_count = 0;
+			if (ib->hpd_bounce_count < 2) {
+				ib->hpd_bounce_count++;
+				ib->hpd_bounce_time = jiffies;
+				dev_info(dcp->dev,
+					 "sink bounced HPD while active, reconnecting\n");
+				disp->hpd = 0;
+			}
+		}
+	}
 	if (hpd != disp->hpd) {
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
@@ -376,13 +393,27 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		 */
 		if (disp->usbc) {
 			if (!hpd || ib->powered) {
+				int pwret;
+
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				if (!ibootep_set_power(dcp, false)) {
+				pwret = ibootep_set_power(dcp, false);
+				if (!pwret || !hpd) {
+					int deact;
+
 					ib->powered = false;
 					ib->mode_set = false;
-					disp->phy->deactivate(disp);
+					deact = disp->phy->deactivate(disp);
+					if (deact) {
+						dev_err(dcp->dev,
+							"PHY deactivate failed: %d\n",
+							deact);
+						disp->hpd = hpd ? 0 : 1;
+						dcp_iboot_hpd_event(ib);
+						status = connector_status_disconnected;
+						goto out;
+					}
 				}
 			}
 			/*
@@ -390,16 +421,50 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 * between two polls): start the PHY cold again, the
 			 * new plug may come the other way round.
 			 */
-			if (hpd)
-				disp->phy->deactivate(disp);
+			if (hpd) {
+				int deact = disp->phy->deactivate(disp);
+
+				if (deact) {
+					dev_err(dcp->dev,
+						"PHY deactivate before plug failed: %d\n",
+						deact);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			/* The sink may be on another port now. */
-			if (hpd && disp->phy->select)
-				disp->phy->select(disp);
+			if (hpd && disp->phy->select) {
+				int sel = disp->phy->select(disp);
+
+				if (sel) {
+					dev_err(dcp->dev, "PHY select failed: %d\n", sel);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			if (hpd && disp->phy->set_orientation)
 				disp->phy->set_orientation(disp, flipped);
 			/* The firmware talks AUX as soon as it sees HPD. */
-			if (hpd && disp->phy->activate(disp))
-				dev_err(dcp->dev, "PHY activation failed\n");
+			if (hpd) {
+				int act = disp->phy->activate(disp);
+
+				if (act) {
+					if (act != -EBUSY)
+						dev_err(dcp->dev,
+							"PHY activation failed: %d\n",
+							act);
+					disp->hpd = 0;
+					if (act == -EBUSY || act == -EAGAIN ||
+					    act == -ETIMEDOUT)
+						dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			if (hpd && t8152_dptx_connect(disp, 0))
 				dev_err(dcp->dev, "DPTX connect failed\n");
 			if (hpd && t8152_dptx_set_hpd(disp, 0, true))
@@ -440,7 +505,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				    candidate->height == ib->cur_mode.height &&
 				    candidate->fps == ib->cur_mode.fps) {
 					t = candidate;
-					break;
+					if (!memcmp(candidate->flags, ib->cur_mode.flags,
+						    sizeof(candidate->flags)))
+						break;
 				}
 			}
 			if (t && c && !ib->powered) {
@@ -460,6 +527,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					connector_status_disconnected;
 out:
 	mutex_unlock(&ib->lock);
+	if (status == connector_status_disconnected)
+		av_service_disconnect(dcp);
 	return status;
 }
 
@@ -620,10 +689,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (!iboot_scanning_locked(ib))
 		goto out;
 	period = iboot_period_ns(ib);
-	if (!READ_ONCE(buffered)) {
-		/* Into the buffer on screen (tears during motion). */
-		back = ib->front;
-	} else if (ib->pending >= 0) {
+	if (ib->pending >= 0) {
 		back = ib->pending;
 	} else {
 		/* The other buffer that left the screen first. */
@@ -827,6 +893,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct apple_dcp *dcp = ib->dcp;
 	const struct iboot_timing_mode *t;
 	const struct iboot_color_mode *c;
+	bool connect_audio = false;
 	int ret;
 
 	mutex_lock(&ib->lock);
@@ -857,8 +924,10 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		}
 		ib->powered = true;
 	}
-	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t)))
+	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t))) {
+		connect_audio = true;
 		goto out;
+	}
 	dev_info(dcp->dev, "modeset %ux%u@%d\n", le32_to_cpu(t->width),
 		 le32_to_cpu(t->height), iboot_refresh(t));
 	/*
@@ -878,9 +947,14 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	c = iboot_find_color(ib);
 	if (!t || !c)
 		goto out;
-	iboot_set_mode_locked(ib, t, c);
+	if (!iboot_set_mode_locked(ib, t, c)) {
+		ib->hpd_bounce_count = 0;
+		connect_audio = true;
+	}
 out:
 	mutex_unlock(&ib->lock);
+	if (connect_audio)
+		av_service_connect(dcp);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -915,13 +989,22 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 		} else {
 			dev_info(ib->dcp->dev, "display off\n");
 			/* Nothing scans out: power the PHY down as well. */
-			if (!ib->disp.phy->deactivate(&ib->disp))
-				ib->disp.port[0].link_rate = 0;
+			{
+				int deact = ib->disp.phy->deactivate(&ib->disp);
+
+				if (deact)
+					dev_err(ib->dcp->dev,
+						"PHY deactivate failed: %d\n",
+						deact);
+				else
+					ib->disp.port[0].link_rate = 0;
+			}
 		}
 		ib->powered = !!ret;
 		ib->mode_set = false;
 	}
 	mutex_unlock(&ib->lock);
+	av_service_disconnect(ib->dcp);
 	drm_dev_exit(idx);
 }
 

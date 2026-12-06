@@ -132,6 +132,8 @@ pub(crate) const HWCONFIG_T6002: super::HwConfig = HwConfig {
     io_mappings: &iomaps(8, true),
     sram_base: None,
     sram_size: None,
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    v27_2: None,
 };
 
 pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {

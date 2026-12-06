@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The M4 Pro and M4 Max USB4/Thunderbolt connector-to-router links: each Type-C port's
+ * connector (typec0-2, port@2) is linked to the USB4 router behind the same ATC PHY (ADT acioN
+ * atc-phy-parent = atc-phyN, hpmN acio-parent = acioN). The routers stay disabled unless a board
+ * enables them, and a port controller skips a link to a disabled router.
+ */
+
+&usb4_0_acio_tbt {
+	remote-endpoint = <&typec0_con_tbt>;
+};
+
+&usb4_1_acio_tbt {
+	remote-endpoint = <&typec1_con_tbt>;
+};
+
+&usb4_2_acio_tbt {
+	remote-endpoint = <&typec2_con_tbt>;
+};
+
+&typec0 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec0_con_tbt: endpoint {
+				remote-endpoint = <&usb4_0_acio_tbt>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec1_con_tbt: endpoint {
+				remote-endpoint = <&usb4_1_acio_tbt>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@2 {
+			reg = <2>;
+			typec2_con_tbt: endpoint {
+				remote-endpoint = <&usb4_2_acio_tbt>;
+			};
+		};
+	};
+};

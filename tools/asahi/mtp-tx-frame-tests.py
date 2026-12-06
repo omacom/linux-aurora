@@ -80,8 +80,12 @@ static int dockchannel_send(struct dockchannel *dc, const void *buf, size_t coun
     usleep(200);  /* the next write of this frame comes later */
     return (int)count;
 }
-struct dockchannel_hid { struct dockchannel *dc; struct mutex tx_mutex; };
+struct dockchannel_hid { struct dockchannel *dc; struct mutex tx_mutex; bool use_scm_mailbox; };
 struct dchid_iface { struct dockchannel_hid *dchid; int index; u8 tx_seq; };
+static int dchid_scm_send_frame(struct dchid_iface *iface, u32 flags, void *msg, size_t size) {
+    assert(0);
+    return -EOPNOTSUPP;
+}
 '''
 
 CASES = r'''

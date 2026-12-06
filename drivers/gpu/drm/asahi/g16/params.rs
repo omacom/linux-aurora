@@ -45,9 +45,13 @@ pub(crate) fn compute_units() -> usize {
     hw::sizes::COMPUTE_UNITS
 }
 
-/// Compute commands in flight at most.
+/// Compute commands in flight at most: bounded by retained compute units
+/// (`COMPUTE_UNITS - 1`, leaving one unit for displacement) and `FLIGHTS`.
 pub(crate) fn compute_flights() -> usize {
-    32usize.clamp(1, hw::sizes::FLIGHTS)
+    hw::sizes::COMPUTE_UNITS
+        .saturating_sub(1)
+        .min(hw::sizes::FLIGHTS)
+        .max(1)
 }
 
 /// Render commands in flight at most: bounded by both retained pass slots
@@ -79,16 +83,6 @@ pub(crate) fn recovery() -> bool {
     module_parameters::g16_recovery.value() != 0
 }
 
-/// Whether the CDM/VDM stream gates are on.
-pub(crate) fn stream_gate() -> bool {
-    module_parameters::g16_stream_gate.value() != 0
-}
-
-/// Fragment-only render barriers overlap a pipelined render's TA with the prior render's FS.
-pub(crate) fn early_tiling() -> bool {
-    true
-}
-
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
@@ -97,13 +91,27 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
         | if gpu.cfg.gpu_generation >= 16 {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
-                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+        } else {
+            0
+        }
+        // G15 (M3) has the ray-tracing unit, and its 26B123 register lists carry the same
+        // intersection-table, SCS and stack words as G16G.
+        | if gpu.cfg.gpu_generation >= 15 {
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
         } else {
             0
         }
         | if gpu.cfg.max_tile_buffer >= hw::sizes::TILE_BUFFER_48K {
             crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+        } else {
+            0
+        }
+        // The G15 27.2 firmware takes the HAL200-form direct compute launch, spill word
+        // included, while the GPU's HAL generation stays HAL_LEGACY: report the launch on its
+        // own (hw::FwAbi::compute_ti_spill_launch).
+        | if gpu.abi.compute_ti_spill_launch() {
+            crate::file::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
         } else {
             0
         }

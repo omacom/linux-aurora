@@ -15,6 +15,40 @@
 
 / {
 	compatible = "apple,t6020", "apple,arm-platform";
+
+	soc {
+		/*
+		 * The sleep's registers (ADT /arm-io/pmgr, wdt, nub-spmi0 and nub-spmi1): the
+		 * PMGR's four power-word blocks, its power gates, CPU start, cluster and commit
+		 * words, the watchdog, both nub SPMI buses, the wake controller, and the SoC
+		 * clocks, PLL and always-on word the commit reads. Each board enables it with
+		 * its ADT's wake sources.
+		 */
+		sleep: sleep-controller@28e080000 {
+			compatible = "apple,t6020-sleep";
+			reg = <0x2 0x8e080000 0x0 0xc000>,
+			      <0x2 0x90280000 0x0 0xc000>,
+			      <0x2 0x9e280000 0x0 0x4000>,
+			      <0x4 0x04e80000 0x0 0x4000>,
+			      <0x2 0x8e08c000 0x0 0x100>,
+			      <0x2 0x8e0a8000 0x0 0x18>,
+			      <0x2 0x8e088000 0x0 0x40>,
+			      <0x2 0x9e5c4000 0x0 0x4>,
+			      <0x2 0x9e2c4000 0x0 0x100>,
+			      <0x2 0x9e114000 0x0 0x100>,
+			      <0x2 0x9e154000 0x0 0x100>,
+			      <0x2 0x9e004000 0x0 0x100>,
+			      <0x2 0x8e038000 0x0 0x200>,
+			      <0x2 0x8e224000 0x0 0x4>,
+			      <0x2 0x9e2cd010 0x0 0x4>;
+			reg-names = "ps", "ps-east", "ps-aon", "ps-gfx", "pwrgate",
+				    "cpu-start", "cluster", "commit", "wdt", "spmi",
+				    "spmi1", "wake", "clk-mux", "pll", "aon-cfg";
+			apple,pinctrl = <&pinctrl_ap>;
+			apple,pinctrl-skip-pins = <130 131 135>;
+			status = "disabled";
+		};
+	};
 };
 
 /delete-node/ &pmgr_south;
@@ -39,4 +73,8 @@
 	apple,fast-die0-integral-gain = <1350.0>;
 	apple,ppm-filter-time-constant-ms = <32>;
 	apple,ppm-ki = <28.0>;
+};
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
 };

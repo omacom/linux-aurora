@@ -49,7 +49,7 @@ int mm_subpage_move_commit(struct mm_subpage_move *move);
 void mm_subpage_move_finish(struct mm_subpage_move *move);
 
 int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
-			unsigned long address);
+			unsigned long address, gfp_t gfp);
 bool mm_subpage_match_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 			  unsigned long address);
 /* Return -1 for ordinary linear rmap; otherwise return referenced identities. */

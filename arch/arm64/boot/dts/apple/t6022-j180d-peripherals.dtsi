@@ -11,13 +11,11 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
 		peripheral@e {
 			compatible = "apple,t6022-spmi-peripheral",
 				"apple,spmi-peripheral";
 			reg = <0xe SPMI_USID>;
-			status = "disabled";
 		};
 	};
 
@@ -39,7 +37,6 @@
 		reg = <0xf 0x1e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1480 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc6_dpin1: displayport-input@f01e58000 {
@@ -47,19 +44,6 @@
 		reg = <0xf 0x1e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1481 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec6_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6022-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-			<0xf 0x22004000 0x0 0x4000>,
-			<0xf 0x22008000 0x0 0x4000>,
-			<0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1302 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart_die1 15>;
-		status = "disabled";
 	};
 
 	m2_atc7_dpin0: displayport-input@1301e50000 {
@@ -67,7 +51,6 @@
 		reg = <0x13 0x1e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1528 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc7_dpin1: displayport-input@1301e58000 {
@@ -75,19 +58,6 @@
 		reg = <0x13 0x1e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1529 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec7_piodma: dma-controller@1322000000 {
-		compatible = "apple,t6022-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x13 0x22000000 0x0 0x4000>,
-			<0x13 0x22004000 0x0 0x4000>,
-			<0x13 0x22008000 0x0 0x4000>,
-			<0x13 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1320 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec3_dart_die1 15>;
-		status = "disabled";
 	};
 
 	m2_apcie_ge1_piodma: dma-controller@1694010000 {
@@ -100,4 +70,88 @@
 		iommus = <&pcie_ge_dart_die1 15>;
 		status = "disabled";
 	};
+};
+
+&usb4_2_pcie_tunnel_die1 {
+	m2_apciec6_piodma: dma@f22000000 {
+		compatible = "apple,t6022-pciec-piodma", "apple,pciec-piodma";
+		reg = <0xf 0x22000000 0x0 0x4000>,
+			<0xf 0x22004000 0x0 0x4000>,
+			<0xf 0x22008000 0x0 0x4000>,
+			<0xf 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 1302 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apciec2_dart_die1 15>;
+	};
+};
+
+&usb4_3_pcie_tunnel_die1 {
+	m2_apciec7_piodma: dma@1322000000 {
+		compatible = "apple,t6022-pciec-piodma", "apple,pciec-piodma";
+		reg = <0x13 0x22000000 0x0 0x4000>,
+			<0x13 0x22004000 0x0 0x4000>,
+			<0x13 0x22008000 0x0 0x4000>,
+			<0x13 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 1320 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apciec3_dart_die1 15>;
+	};
+};
+
+/*
+ * Align disabled die-0 external display blocks with sibling t6022-j475d
+ * (t602x-j474-j475.dtsi + t6021-display2.dtsi). Every node stays disabled.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>,
+		       <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy3_xbar 1>,
+		       <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>,
+		       <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0", "typec3-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1", "typec3-dpin1";
+	apple,typec-mux-indices = <2 2 2 2>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+};
+
+&m2_dart_dispext2_0 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dart_dcpext2 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dcpext2 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1220>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	resets = <&ps_dispext2_cpu0>;
+	apple,dcp-index = <3>;
+};
+
+&m2_dart_dispext3_0 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dart_dcpext3 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dcpext3 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1228>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	resets = <&ps_dispext3_cpu0>;
+	apple,dcp-index = <4>;
 };

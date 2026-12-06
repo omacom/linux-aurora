@@ -458,6 +458,13 @@ impl G18ExecutionContext {
     /// that no work of the previous VM is outstanding. Publication of the new
     /// lower root is explicit again, once the new owner's graph is prepared.
     pub(crate) fn rebind(&mut self, vm: &Vm) -> Result {
+        // Steady-state same-VM jobs keep the already-validated low VM and its
+        // immutable TTB roots; retracting the slot alone avoids taking
+        // `dma_resv_lock` inside the post-publication job worker.
+        if self.matches(vm) {
+            self.retract();
+            return Ok(());
+        }
         {
             let owner = vm.gpuvm.lock_inner();
             if owner.is_kernel || !core::ptr::eq(
@@ -516,6 +523,79 @@ impl Vm {
     /// The module-1134 name of [`Vm::retain_job`].
     pub(crate) fn retain_t8140_job(&self) -> Result<VmJobGuard> {
         self.retain_job()
+    }
+
+    /// Translate `[start, end)` page-by-page into `out` under this VM's own
+    /// reservation, without heap allocation.
+    fn translate_pages_into(&self, start: u64, end: u64, out: &mut [u64]) -> Result {
+        // SAFETY: See `Vm::translate_iova()`. A page-table read needs only the
+        // VM's own reservation, not every external object's.
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        vm_exec
+            .unique_gpuvm
+            .data()
+            .page_table
+            .translate_pages(start..end, out)
+    }
+
+    /// Verify that `[address, address + bytes)` is mapped in this VM and return
+    /// the number of pages checked, without heap allocation.
+    #[inline(never)]
+    pub(crate) fn verify_pages_mapped(&self, address: u64, bytes: usize) -> Result<usize> {
+        const CHUNK: usize = 32;
+        let offset = address & UAT_PGMSK as u64;
+        let start = address - offset;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let span = (pages as u64).checked_mul(UAT_PGSZ as u64).ok_or(EINVAL)?;
+        start.checked_add(span).ok_or(EINVAL)?;
+        let mut buf = [0u64; CHUNK];
+        let mut done = 0usize;
+        while done < pages {
+            let n = (pages - done).min(CHUNK);
+            let s = start + ((done as u64) << UAT_PGBIT);
+            let e = s + ((n as u64) << UAT_PGBIT);
+            self.translate_pages_into(s, e, &mut buf[..n])?;
+            done += n;
+        }
+        Ok(pages)
+    }
+
+    /// Verify that `[address, address + bytes)` in this VM translates to the
+    /// same physical pages as `[other_address, other_address + bytes)` in
+    /// `other`, returning the number of pages checked without heap allocation.
+    /// Locks one VM at a time so `self` and `other` may alias safely.
+    #[inline(never)]
+    pub(crate) fn verify_pages_match(
+        &self,
+        address: u64,
+        other: &Vm,
+        other_address: u64,
+        bytes: usize,
+    ) -> Result<usize> {
+        const CHUNK: usize = 32;
+        let offset_a = address & UAT_PGMSK as u64;
+        let offset_b = other_address & UAT_PGMSK as u64;
+        let start_a = address - offset_a;
+        let start_b = other_address - offset_b;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let span = (pages as u64).checked_mul(UAT_PGSZ as u64).ok_or(EINVAL)?;
+        start_a.checked_add(span).ok_or(EINVAL)?;
+        start_b.checked_add(span).ok_or(EINVAL)?;
+        let mut a = [0u64; CHUNK];
+        let mut b = [0u64; CHUNK];
+        let mut done = 0usize;
+        while done < pages {
+            let n = (pages - done).min(CHUNK);
+            let delta = (done as u64) << UAT_PGBIT;
+            let len = (n as u64) << UAT_PGBIT;
+            self.translate_pages_into(start_a + delta, start_a + delta + len, &mut a[..n])?;
+            other.translate_pages_into(start_b + delta, start_b + delta + len, &mut b[..n])?;
+            if offset_a != offset_b || a[..n] != b[..n] {
+                return Err(EFAULT);
+            }
+            done += n;
+        }
+        Ok(pages)
     }
 
     /// Reserve a checked number of trailing unmapped pages for M5 resources.

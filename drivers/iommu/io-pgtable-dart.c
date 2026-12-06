@@ -119,9 +119,9 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 	size_t sz = data->iop.cfg.pgsize_bitmap;
 
 	for (i = 0; i < num_entries; i++)
-		if (ptep[i] & APPLE_DART_PTE_VALID) {
+		if (READ_ONCE(ptep[i]) & APPLE_DART_PTE_VALID) {
 			/* We require an unmap first */
-			WARN_ON(ptep[i] & APPLE_DART_PTE_VALID);
+			WARN_ON(READ_ONCE(ptep[i]) & APPLE_DART_PTE_VALID);
 			return -EEXIST;
 		}
 
@@ -132,7 +132,8 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 	pte |= APPLE_DART_PTE_VALID;
 
 	for (i = 0; i < num_entries; i++)
-		ptep[i] = pte | paddr_to_iopte(paddr + i * sz, data);
+		WRITE_ONCE(ptep[i],
+			   pte | paddr_to_iopte(paddr + i * sz, data));
 
 	return 0;
 }
@@ -171,12 +172,22 @@ static int dart_get_last_index(struct dart_io_pgtable *data, unsigned long iova)
 		 ((1 << data->bits_per_level) - 1);
 }
 
+static bool dart_iova_valid(const struct dart_io_pgtable *data,
+			    unsigned long iova)
+{
+	return iova < (1ULL << data->iop.cfg.ias);
+}
+
 static dart_iopte *dart_get_last(struct dart_io_pgtable *data, unsigned long iova)
 {
 	dart_iopte pte, *ptep;
 	int level = data->levels;
-	int tbl = dart_get_index(data, iova, level);
+	int tbl;
 
+	if (!dart_iova_valid(data, iova))
+		return NULL;
+
+	tbl = dart_get_index(data, iova, level);
 	if (tbl >= (1 << data->tbl_bits))
 		return NULL;
 
@@ -230,7 +241,8 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	struct dart_io_pgtable *data = io_pgtable_ops_to_data(ops);
 	struct io_pgtable_cfg *cfg = &data->iop.cfg;
 	size_t tblsz = DART_GRANULE(data);
-	int ret = 0, tbl, num_entries, max_entries, map_idx_start;
+	size_t ias_entries, max_entries;
+	int ret = 0, tbl, num_entries, map_idx_start;
 	dart_iopte pte, *cptep, *ptep;
 	dart_iopte prot;
 	int level = data->levels;
@@ -246,10 +258,16 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	if (!(iommu_prot & (IOMMU_READ | IOMMU_WRITE)))
 		return -EINVAL;
 
+	if (!dart_iova_valid(data, iova))
+		return -ENOMEM;
+
 	tbl = dart_get_index(data, iova, level);
 
 	if (tbl >= (1 << data->tbl_bits))
 		return -ENOMEM;
+
+	if (!pgcount)
+		return 0;
 
 	ptep = data->pgd[tbl];
 	while (--level > 1) {
@@ -276,8 +294,10 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	/* install a leaf entries into L2 table */
 	prot = dart_prot_to_pte(data, iommu_prot);
 	map_idx_start = dart_get_last_index(data, iova);
-	max_entries = DART_PTES_PER_TABLE(data) - map_idx_start;
-	num_entries = min_t(int, pgcount, max_entries);
+	ias_entries = ((1ULL << cfg->ias) - (iova & ~(pgsize - 1))) >> __ffs(pgsize);
+	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - map_idx_start,
+			    ias_entries);
+	num_entries = min_t(size_t, pgcount, max_entries);
 	ptep += map_idx_start;
 	ret = dart_init_pte(data, iova, paddr, prot, num_entries, ptep);
 	if (!ret && mapped)
@@ -298,7 +318,8 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 {
 	struct dart_io_pgtable *data = io_pgtable_ops_to_data(ops);
 	struct io_pgtable_cfg *cfg = &data->iop.cfg;
-	int i = 0, num_entries, max_entries, unmap_idx_start;
+	size_t ias_entries, max_entries;
+	int i = 0, num_entries, unmap_idx_start;
 	dart_iopte pte, *ptep;
 
 	if (WARN_ON(pgsize != cfg->pgsize_bitmap || !pgcount))
@@ -313,8 +334,10 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 	unmap_idx_start = dart_get_last_index(data, iova);
 	ptep += unmap_idx_start;
 
-	max_entries = DART_PTES_PER_TABLE(data) - unmap_idx_start;
-	num_entries = min_t(int, pgcount, max_entries);
+	ias_entries = ((1ULL << cfg->ias) - (iova & ~(pgsize - 1))) >> __ffs(pgsize);
+	max_entries = min_t(size_t, DART_PTES_PER_TABLE(data) - unmap_idx_start,
+			    ias_entries);
+	num_entries = min_t(size_t, pgcount, max_entries);
 
 	while (i < num_entries) {
 		pte = READ_ONCE(*ptep);
@@ -322,7 +345,7 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 			break;
 
 		/* clear pte */
-		*ptep = 0;
+		WRITE_ONCE(*ptep, 0);
 
 		if (!iommu_iotlb_gather_queued(gather))
 			io_pgtable_tlb_add_page(&data->iop, gather,
@@ -377,6 +400,9 @@ dart_alloc_pgtable(struct io_pgtable_cfg *cfg)
 
 	pg_shift = __ffs(cfg->pgsize_bitmap);
 	bits_per_level = pg_shift - ilog2(sizeof(dart_iopte));
+
+	if (cfg->ias <= pg_shift)
+		return NULL;
 
 	va_bits = cfg->ias - pg_shift;
 

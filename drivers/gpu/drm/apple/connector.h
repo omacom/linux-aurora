@@ -19,6 +19,7 @@ bool dcp_connector_connected(struct apple_connector *connector);
 void dcp_queue_hotplug(struct apple_connector *connector);
 void dcp_route_failure_notify(struct apple_connector *connector);
 void dcp_retrain_oob(struct apple_connector *connector);
+void dcp_typec_probe_dropped(struct apple_connector *connector);
 enum drm_connector_status apple_connector_detect(struct drm_connector *connector, bool force);
 
 void apple_connector_backlight_init(struct apple_connector *connector);
@@ -37,6 +38,9 @@ struct apple_connector {
 
 	/* The pipeline currently driving this connector, NULL if unrouted. */
 	struct platform_device *dcp;
+
+	/* An external display's DDC bus (dcp-ddc.c), NULL for a panel. */
+	struct i2c_adapter *ddc;
 
 	/*
 	 * A Type-C connector has one encoder covering its allowed pipelines.
@@ -67,6 +71,12 @@ struct apple_connector {
 	struct work_struct hotplug_wq;
 	atomic_t hotplug_reasons;
 
+	/*
+	 * Dropping this connector's CRTC after its Type-C cable is gone.  Out
+	 * of line because the cable path cannot take the modeset locks.
+	 */
+	struct work_struct release_crtc_wq;
+
 	struct mutex chunk_lock;
 
 	struct dcp_chunks color_elements;
@@ -89,6 +99,12 @@ struct apple_connector {
 	 * chosen one; -1 until then, and nothing is sent.
 	 */
 	int bl_level;
+	/*
+	 * The height limit of the probe in progress (fill_modes(), under
+	 * mode_config.mutex): a client whose surface is shorter than the panel,
+	 * the console's, is offered the notch-free modes (dcp-notch.h).
+	 */
+	u32 probe_max_y;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)
@@ -103,4 +119,7 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks);
+void apple_connector_release_crtc(struct work_struct *work);
+void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
+
 #endif

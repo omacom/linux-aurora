@@ -47,6 +47,8 @@ struct t8152_typec_port {
 	bool sink;
 	bool flipped;
 	u32 lanes;
+	/* incremented each time HPD drops so active-stream bounces are observable */
+	u32 hpd_seq;
 };
 
 /* A DCP that drives USB-C, told about the ports' changes */
@@ -92,7 +94,13 @@ static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *st
 
 	guard(spinlock)(&t8152_typec_lock);
 	/* The sink answers AUX once it raised HPD, not at alt mode entry. */
-	port->sink = dp && (dp->status & DP_STATUS_HPD_STATE);
+	{
+		bool sink = dp && (dp->status & DP_STATUS_HPD_STATE);
+
+		if (port->sink && !sink)
+			port->hpd_seq++;
+		port->sink = sink;
+	}
 	port->flipped = flipped;
 	port->lanes = lanes;
 	list_for_each_entry(typec, &t8152_typec_displays, node)
@@ -104,10 +112,12 @@ static int t8152_typec_set(struct typec_mux_dev *mux, struct typec_mux_state *st
  * 1 with a DisplayPort sink on the port of ATC @index (DP alt mode, HPD
  * high), 0 without.
  *
- * A HPD pulse that ends before the DCP looks is not a new sink: an EV2780
- * without a video stream drops HPD for about 160 ms every few seconds, and
- * connecting it anew each time kept its link from coming up. A sink that is
- * really unplugged leaves DP alt mode with its partner.
+ * A HPD pulse that ends before the DCP looks is not a new sink when idle: an
+ * EV2780 without a video stream drops HPD for about 160 ms every few seconds,
+ * and connecting it anew each time kept its link from coming up. When an
+ * asleep monitor wakes up after a live stream starts, however, it resets its
+ * DPCD link state on a long HPD bounce and expects a retrain; callers inspect
+ * t8152_typec_hpd_seq() to handle bounces only while actively driving a mode.
  */
 int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 		     u32 *lanes)
@@ -123,6 +133,14 @@ int t8152_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 	*flipped = port->flipped;
 	*lanes = port->lanes;
 	return 1;
+}
+
+u32 t8152_typec_hpd_seq(struct t8152_display *disp, u32 index)
+{
+	if (!disp->typec || index >= T8152_TYPEC_PORTS)
+		return 0;
+	guard(spinlock)(&t8152_typec_lock);
+	return t8152_typec_ports[index].hpd_seq;
 }
 
 static int t8152_typec_port_register(struct device *dev, struct device_node *np)

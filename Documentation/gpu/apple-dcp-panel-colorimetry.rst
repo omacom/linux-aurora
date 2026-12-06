@@ -56,7 +56,7 @@ white-point containment. These are metadata validation rules, not panel
 calibration or a measurement of its optical output.
 
 Data still required
-------------------
+-------------------
 
 The current ``dcp-panel-adt.c`` reader consumes panel identity and dimensions,
 not colour calibration. Neither its implementation nor the panel binding
@@ -85,7 +85,7 @@ does not assert that a particular panel now advertises P3, and it does not
 manufacture a colour description when firmware omits it.
 
 Expected gamut and userspace
----------------------------
+----------------------------
 
 Apple specifies the 2024 16-inch MacBook Pro as wide colour P3 [1]_, but the
 MacBook Neo as sRGB [2]_. Neo must not receive a P3 default. Standard Display P3

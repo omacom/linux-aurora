@@ -263,6 +263,12 @@ struct apple_isp_hw {
 	bool fw_restart;
 
 	/*
+	 * Derive fw_mmio from the first IOMMU DART's apple,dapf-ranges (and
+	 * optional apple,dapf-ctrl), excluding broad non-MMIO filter entries.
+	 */
+	bool fw_mmio_from_dart_dapf;
+
+	/*
 	 * Start the firmware, and detect the camera, at the first stream
 	 * instead of at probe, so the ISP stays off until then. The firmware
 	 * must be resident or start again (fw_restore): the camera is
@@ -337,6 +343,7 @@ enum isp_sensor_id {
 	ISP_IMX853_7622_01,
 	ISP_IMX913_7523_01,
 	ISP_IMX958_2224_01,
+	ISP_IMX958_2226_01,
 	ISP_VD56G0_6221_01,
 	ISP_VD56G0_6222_01,
 };
@@ -360,6 +367,24 @@ struct isp_format {
 	size_t total_size;
 };
 
+#define ISP_LSC_LEGACY_MAX_GRID_X	23
+#define ISP_LSC_LEGACY_MAX_GRID_Y	17
+#define ISP_LSC_LEGACY_MAX_DATA_SIZE	1564
+#define ISP_LSC_MAX_GRID_X		27
+#define ISP_LSC_MAX_GRID_Y		38
+#define ISP_LSC_MAX_DATA_SIZE		0x2010
+
+struct isp_permodule_lsc {
+	bool valid;
+	u8 num_x;
+	u8 num_y;
+	u8 bit_depth;
+	u16 data_size;
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+	u8 *data;
+};
+
 struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
@@ -373,6 +398,7 @@ struct apple_isp {
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
 	/* Read-only sensor configuration replies, cached before video registration. */
@@ -381,6 +407,7 @@ struct apple_isp {
 
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
+	struct isp_permodule_lsc lsc;
 	unsigned int current_ch;
 
 	struct video_device vdev;

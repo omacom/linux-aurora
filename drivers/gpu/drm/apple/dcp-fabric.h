@@ -64,6 +64,7 @@ struct apple_dcp_typec_route {
 };
 
 int dcp_typec_phy_on(struct apple_dcp *dcp);
+bool dcp_typec_phy_release(struct apple_dcp *dcp);
 bool dcp_is_typec_output(struct apple_dcp *dcp);
 bool dcp_is_usb4_output(struct apple_dcp *dcp);
 bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
@@ -166,6 +167,8 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
+int dcp_ext_idle_wake(struct apple_dcp *dcp);
+void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 

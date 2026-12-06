@@ -8,6 +8,7 @@
 #include <kunit/test.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "apple-prores.h"
 
@@ -85,7 +86,7 @@ static struct apr_frame apr_test_frame(void)
 		.luma_stride = 640, .chroma_stride = 640,
 		.luma = 0x10000100000ULL, .chroma = 0x10000200000ULL,
 		.output = 0x10000400000ULL, .output_size = SZ_1M,
-		.primaries = 1, .transfer = 1, .matrix = 1,
+		.primaries = 1, .transfer = 16, .matrix = 9,
 	};
 }
 
@@ -113,8 +114,12 @@ static void apr_test_desc_422(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x84), 320);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x86), 240);
 	KUNIT_EXPECT_EQ(test, d[0x88], 0x80);
-	KUNIT_EXPECT_EQ(test, d[0x89], 1);
-	KUNIT_EXPECT_EQ(test, d[0x8b], 1);
+	KUNIT_EXPECT_EQ(test, d[0x89], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8a], f.primaries);
+	KUNIT_EXPECT_EQ(test, d[0x8b], f.transfer);
+	KUNIT_EXPECT_EQ(test, d[0x8c], f.matrix);
+	KUNIT_EXPECT_EQ(test, d[0x8d], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8e], 0);
 	KUNIT_EXPECT_EQ(test, d[0x8f], 0x03);
 	/* 20 macroblocks per row: two 8-wide slices and one 4-wide. */
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x78), 45);
@@ -1207,6 +1212,189 @@ static void apr_test_job_id(struct kunit *test)
 	}
 }
 
+static void apr_test_parse_raw_frame(struct kunit *test)
+{
+	struct apr_raw_info info;
+	u8 *buf;
+	u32 hdr_len = 72 + 64 + 16; /* fixed + qmat + 8-point curve */
+	u32 nb_tiles = 6; /* 64x32 with align=1 -> tw16=4 -> 2*2=4? wait 64x48: 2*3=6 */
+	u32 tile_len = 12; /* 8B tile header + 4x1B components */
+	u32 total = 8 + hdr_len + nb_tiles * 2 + nb_tiles * tile_len;
+	u32 pos, i;
+
+	buf = kunit_kzalloc(test, total + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	put_unaligned_be32(total, buf);
+	memcpy(buf + 4, "prrf", 4);
+	put_unaligned_be16(hdr_len, buf + 8);
+	buf[11] = 0; /* version 0 */
+	memcpy(buf + 12, "aurr", 4);
+	put_unaligned_be16(64, buf + 16);
+	put_unaligned_be16(48, buf + 18);
+	put_unaligned_be16(0, buf + 24); /* RGGB */
+	put_unaligned_be16(0xfeff, buf + 26);
+	/* flags: align=1 (bit 1), qmat present (bit 0), lin_curve present (bit 4) */
+	put_unaligned_be16((1 << 1) | 0x01 | 0x10, buf + 8 + 70);
+	for (i = 0; i < 64; i++)
+		buf[8 + 72 + i] = 4 + (i & 7);
+	for (i = 0; i < 8; i++)
+		put_unaligned_be16(i * 4096, buf + 8 + 72 + 64 + 2 * i);
+
+	pos = 8 + hdr_len;
+	for (i = 0; i < nb_tiles; i++)
+		put_unaligned_be16(tile_len, buf + pos + 2 * i);
+	pos += nb_tiles * 2;
+	for (i = 0; i < nb_tiles; i++) {
+		u8 *t = buf + pos + i * tile_len;
+
+		t[0] = 8 << 3;
+		t[1] = 4;
+		put_unaligned_be16(1, t + 2);
+		put_unaligned_be16(1, t + 4);
+		put_unaligned_be16(1, t + 6);
+	}
+
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.width, 64U);
+	KUNIT_EXPECT_EQ(test, info.height, 48U);
+	KUNIT_EXPECT_EQ(test, info.nb_tw, 2U);
+	KUNIT_EXPECT_EQ(test, info.nb_th, 3U);
+	KUNIT_EXPECT_EQ(test, info.nb_tiles, nb_tiles);
+	KUNIT_EXPECT_EQ(test, info.tile_align, 1U);
+	KUNIT_EXPECT_EQ(test, info.qmat[0], 4U);
+	KUNIT_EXPECT_EQ(test, info.lin_curve[7], 7U * 4096U);
+	KUNIT_EXPECT_EQ(test, info.tiles_end, total);
+
+	/* Trailing metadata bytes within frame_size are allowed. */
+	put_unaligned_be32(total + 8, buf);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total + 8, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.tiles_end, total);
+	put_unaligned_be32(total, buf);
+
+	/* Rejects: bad magic, odd dimensions, align > 4, tile overflow. */
+	buf[4] = 'x';
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	buf[4] = 'p';
+
+	put_unaligned_be16(63, buf + 16);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	put_unaligned_be16(64, buf + 16);
+
+	put_unaligned_be16((5 << 1) | 0x01 | 0x10, buf + 8 + 70);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	put_unaligned_be16((1 << 1) | 0x01 | 0x10, buf + 8 + 70);
+
+	/* Tile component sizes summing past tile end must fail. */
+	put_unaligned_be16(5, buf + 8 + hdr_len + nb_tiles * 2 + 2);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+}
+
+static void apr_test_raw_decode_desc(struct kunit *test)
+{
+	const struct apr_raw_decode_frame f = {
+		.width = 1920,
+		.height = 1080,
+		.stride = 1920,
+		.input = 0x10001678000ULL,
+		.planes = {
+			0x100001a8000ULL,
+			0x100002a7000ULL,
+			0x100003a6000ULL,
+			0x100004a5000ULL,
+		},
+		.job_id = 0x4001,
+	};
+	struct apr_raw_decode_frame bad;
+	u8 desc[APR_RAW_DECODE_DESC_BYTES];
+
+	KUNIT_ASSERT_EQ(test, apr_build_raw_decode_desc(&f, desc), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x000), 0x40011043U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x004), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x008), f.input);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x014), 1920U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x016), 1080U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x01c), 1920U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x01e), 1080U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x020), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x022), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x024), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x026), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x028), f.planes[0]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x030), f.planes[2]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x038), f.planes[1]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x040), f.planes[3]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x048), 3U);
+
+	bad = f;
+	bad.width = 1919;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.height = 1079;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.stride = 1900;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.planes[3] = 0;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+}
+
+static void apr_test_empty_last_buf_reset(struct kunit *test)
+{
+	static const struct v4l2_timecode zero_tc;
+	struct vb2_v4l2_buffer *dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	struct vb2_v4l2_buffer *fresh = kunit_kzalloc(test, sizeof(*fresh), GFP_KERNEL);
+	const u32 stale_flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+				V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, fresh);
+
+	/* Recycled CAPTURE buffer carrying metadata from a previous frame. */
+	dst->vb2_buf.num_planes = 1;
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 4096);
+	dst->vb2_buf.timestamp = 0x123456789abcdef0ULL;
+	dst->vb2_buf.copied_timestamp = 1;
+	dst->timecode = (struct v4l2_timecode){
+		.type = V4L2_TC_TYPE_30FPS,
+		.flags = V4L2_TC_FLAG_DROPFRAME,
+		.frames = 29,
+		.seconds = 59,
+		.minutes = 59,
+		.hours = 23,
+		.userbits = { 1, 2, 3, 4 },
+	};
+	dst->field = V4L2_FIELD_INTERLACED;
+	dst->flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+		     V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+		     V4L2_BUF_FLAG_TSTAMP_SRC_SOE | V4L2_BUF_FLAG_MAPPED;
+
+	apr_reset_empty_last_buf(dst);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, dst->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, dst->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &dst->timecode, &zero_tc, sizeof(dst->timecode));
+	KUNIT_EXPECT_EQ(test, dst->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, dst->flags & stale_flags, 0U);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_MAPPED,
+			(u32)V4L2_BUF_FLAG_MAPPED);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_LAST, 0U);
+
+	/* Fresh CAPTURE buffer that was never delivered before drain. */
+	fresh->vb2_buf.num_planes = 1;
+	apr_reset_empty_last_buf(fresh);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&fresh->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, fresh->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, fresh->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &fresh->timecode, &zero_tc, sizeof(fresh->timecode));
+	KUNIT_EXPECT_EQ(test, fresh->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, fresh->flags, 0U);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -1243,6 +1431,9 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_ring_tail),
 	KUNIT_CASE(apr_test_inflight),
 	KUNIT_CASE(apr_test_job_id),
+	KUNIT_CASE(apr_test_parse_raw_frame),
+	KUNIT_CASE(apr_test_raw_decode_desc),
+	KUNIT_CASE(apr_test_empty_last_buf_reset),
 	{}
 };
 

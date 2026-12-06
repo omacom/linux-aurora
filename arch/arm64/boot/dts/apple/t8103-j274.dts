@@ -31,8 +31,24 @@
 	status = "okay";
 };
 
-&dpaudio0 {
-	status = "okay";
+/*
+ * iBoot on Mac mini does not start AOP firmware (no internal mic, ALS, or lid),
+ * so keep AOP disabled on J274 (matching live J473 M2 Mac mini findings).
+ */
+&aop_mbox {
+	status = "disabled";
+};
+
+&aop_dart {
+	status = "disabled";
+};
+
+&aop_admac {
+	status = "disabled";
+};
+
+&aop {
+	status = "disabled";
 };
 
 &bluetooth0 {
@@ -115,8 +131,11 @@
 	sound {
 		compatible = "apple,j274-macaudio", "apple,macaudio";
 		model = "Mac mini J274";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -128,6 +147,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {

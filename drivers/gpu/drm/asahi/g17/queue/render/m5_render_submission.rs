@@ -113,13 +113,27 @@ fn single_layer_compressed_depth_zls(pass: &RenderPass) -> bool {
         && (pass.zls_control & (S_LOAD | S_STORE) == 0 || pass.stencil.va != 0)
 }
 
-pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+fn total_ram_bytes() -> Result<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL_RAM_BYTES: AtomicU64 = AtomicU64::new(0);
+    let cached = TOTAL_RAM_BYTES.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Ok(cached);
+    }
     let mut info = core::mem::MaybeUninit::<kernel::bindings::sysinfo>::zeroed();
     // SAFETY: The complete sysinfo is initialized and writable.
     unsafe { kernel::bindings::si_meminfo(info.as_mut_ptr()); }
     // SAFETY: The object was initialized before si_meminfo filled it.
     let info = unsafe { info.assume_init() };
     let ram = (info.totalram as u64).checked_mul(u64::from(info.mem_unit)).ok_or(EOVERFLOW)?;
+    if ram != 0 {
+        TOTAL_RAM_BYTES.store(ram, Ordering::Relaxed);
+    }
+    Ok(ram)
+}
+
+pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+    let ram = total_ram_bytes()?;
     let initial = blocks.checked_mul(crate::g17::buffer::BlockGeometry::M5_BLOCK_BYTES)
         .ok_or(EOVERFLOW)?;
     crate::g17::buffer::BlockGeometry::m5(ram, initial as u64)
@@ -129,7 +143,18 @@ pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::Bl
 /// board, which an M5 plan needs.
 pub(crate) fn layout(command: &Validated, clusters: u32, programs: RegisterPrograms,
     board: Option<&'static crate::g17::fw::m5::initdata::Board>) -> Result<target::Layout> {
-    Ok(layout_and_window(command, clusters, programs, board)?.0)
+    let Validated::Render { pass, plan, pair_window, .. } = command else { return Err(EINVAL); };
+    // `SUBMIT` already validated the pass and checked its compact-window reservation when
+    // `pair_window` is populated; skip repeating those checks during pair preparation.
+    if pair_window.is_none() {
+        return Ok(layout_and_window(command, clusters, programs, board)?.0);
+    }
+    let layout = target::Layout::new(pass, clusters, programs)?;
+    if plan.is_none() {
+        return Ok(layout);
+    }
+    let geometry = parameter_geometry(layout.tvb_blocks)?;
+    m5_slices(layout, pass, clusters, geometry)
 }
 
 /// The target layout of a render and, for an M5 render, the bytes of the client's compact
@@ -149,23 +174,29 @@ pub(crate) fn layout_and_window(command: &Validated, clusters: u32, programs: Re
     Ok((layout, Some(reserved)))
 }
 
-/// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
-/// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
-fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
-    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
-    -> Result<(target::Layout, usize)> {
+/// Derives the M5 tiler slice layout of `pass` from its G17P layout.
+fn m5_slices(layout: target::Layout, pass: &RenderPass, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry) -> Result<target::Layout> {
     // One target group per cluster unless the pass asks for few primitives.
     // Both target storage and the segment controls use the physical cluster count.
     // The auxiliary tables cover the complete parameter inventory, including
     // future growth, rather than just the initially resident physical blocks.
     let bytes = geometry.capacity.checked_mul(geometry.block_bytes).ok_or(EOVERFLOW)?;
     let groups = if pass.few_primitives { 1 } else { clusters };
-    let layout = layout.with_m5_slices(pass, clusters, groups, 64, bytes)?;
+    layout.with_m5_slices(pass, clusters, groups, 64, bytes)
+}
+
+/// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
+/// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
+fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
+    -> Result<(target::Layout, usize)> {
+    let layout = m5_slices(layout, pass, clusters, geometry)?;
     // A pair maps its objects in the client's compact window, whose 32-bit offsets make it
     // 4 GiB. A layout whose pair does not fit there on its own can never be mapped: refuse it
     // as memory that cannot be had, before any of it is allocated. SUBMIT derives the layout,
     // so the refusal is the ioctl's.
-    let reserved = pair_window_bytes(&layout, geometry, state, mesh_storage)?;
+    let reserved = pair_window_bytes(&layout, clusters, geometry, state, mesh_storage)?;
     if reserved as u64 > compact::WINDOW_BYTES {
         return Err(ENOMEM);
     }
@@ -179,14 +210,19 @@ fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
 /// list, its metrics entry, and, while the binding is enabled, the task-stage mesh storage. A
 /// pair maps that storage on its first task-stage kick and keeps it for the passes that follow,
 /// so every pair counts it, whether or not this pass has a task stage.
-fn pair_sizes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeometry,
-    state: usize, mesh_storage: Option<usize>) -> Result<compact::PairSizes> {
-    let depth = crate::hw::t8140::queues::RENDER_DEPTH as usize;
+fn pair_sizes(layout: &target::Layout, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, state: usize, mesh_storage: Option<usize>)
+    -> Result<compact::PairSizes> {
+    let depth = usize::from(crate::g17::pairs::render_depth_for(
+        crate::g17::fw::m5::pool::SCENE_TABLE_ENTRIES,
+        crate::g17::pairs::pairs_for_clusters(clusters),
+    ));
     Ok(compact::PairSizes {
         records: layout.record_stride()?.checked_mul(depth).ok_or(EOVERFLOW)?,
         tpc: layout.tpc_capacity()?,
         blocks: layout.tvb_blocks,
         geometry,
+        depth,
         state,
         mesh_storage,
     })
@@ -194,9 +230,10 @@ fn pair_sizes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeomet
 
 /// Bytes of the client's M5 compact window that a render pair built for `layout` reserves
 /// ([`pair_sizes`]).
-fn pair_window_bytes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeometry,
-    state: usize, mesh_storage: Option<usize>) -> Result<usize> {
-    pair_sizes(layout, geometry, state, mesh_storage)?.window_bytes()
+fn pair_window_bytes(layout: &target::Layout, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, state: usize, mesh_storage: Option<usize>)
+    -> Result<usize> {
+    pair_sizes(layout, clusters, geometry, state, mesh_storage)?.window_bytes()
 }
 
 pub(crate) fn controls(
@@ -381,6 +418,10 @@ mod tests {
         let geometry = BlockGeometry::m5(RAM, 32 * BlockGeometry::M5_BLOCK_BYTES as u64).unwrap();
         let sizes = compact::PairSizes {
             records: 0, tpc: 0, blocks: 0, geometry,
+            depth: usize::from(crate::g17::pairs::render_depth_for(
+                crate::g17::fw::m5::pool::SCENE_TABLE_ENTRIES,
+                crate::g17::pairs::pairs_for_clusters(8),
+            )),
             state: STATE, mesh_storage: None,
         };
         let sized = [PairObject::Records, PairObject::Tpc, PairObject::ParameterBlock]
@@ -391,5 +432,45 @@ mod tests {
         // Each block takes its stride, guard included.
         assert_eq!(PairObject::ParameterBlock.window_bytes(geometry.block_bytes).unwrap(),
             geometry.stride);
+    }
+
+    #[test]
+    fn layout_fast_path_matches_layout_and_window() {
+        let board = &crate::g17::fw::m5::initdata::J716C;
+        let plan = crate::g17::render_resources::Plan {
+            sizes: crate::g17::fw::m5::pool_budget::Sizes {
+                minimum: 0,
+                ideal: 0,
+            },
+            geometry: crate::g17::fw::m5::pool::PoolGeometry::g17s(1).unwrap(),
+            resource_flags: 0,
+            pressure: 96,
+            stages: None,
+        };
+        for few in [false, true] {
+            let mut cmd = Validated::Render {
+                long_job: false,
+                pass: pass(1024, 1, 32, few),
+                ray_query: None,
+                resources: None,
+                plan: Some(plan),
+                pair_window: None,
+            };
+            let (full, window) =
+                layout_and_window(&cmd, 4, RegisterPrograms::G17P, Some(board)).unwrap();
+            assert!(window.is_some());
+            if let Validated::Render { pair_window, .. } = &mut cmd {
+                *pair_window = window;
+            }
+            let fast = layout(&cmd, 4, RegisterPrograms::G17P, Some(board)).unwrap();
+            assert_eq!(fast.tilemap_size, full.tilemap_size);
+            assert_eq!(fast.layer_offset, full.layer_offset);
+            assert_eq!(fast.heap_offset, full.heap_offset);
+            assert_eq!(fast.used, full.used);
+            assert_eq!(fast.tpc_size, full.tpc_size);
+            assert_eq!(fast.tvb_blocks, full.tvb_blocks);
+            assert_eq!(fast.record_stride().unwrap(), full.record_stride().unwrap());
+            assert_eq!(fast.tpc_capacity().unwrap(), full.tpc_capacity().unwrap());
+        }
     }
 }

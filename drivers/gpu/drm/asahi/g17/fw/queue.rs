@@ -267,8 +267,10 @@ pub(crate) struct QueueRecordArgs {
 /// Description of one hardware queue, named by its work-ring slots.
 ///
 /// The host writes it whole at queue creation and changes the owner fields of
-/// an idle queue with [`QueueRecord::set_compute_owner`] or, for render
-/// queues, field by field (`render/memory.rs`).
+/// an idle compute queue with [`QueueRecord::set_compute_owner`]. Render
+/// queue records are never retargeted: another owner gets new records, and
+/// G17P writes the work slot (`unk_38`) only before the records' first kick
+/// (`render/memory.rs`).
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct QueueRecord {
@@ -325,6 +327,23 @@ impl QueueRecord {
             scheduler_va: args.scheduler_va,
             unk_a4: [0; 0x1c],
         }
+    }
+
+    /// Whether the record names this owner with this profile.
+    pub(crate) fn names_owner(
+        &self,
+        job_list_va: u64,
+        scheduler_va: u64,
+        owner_pid: u32,
+        policy: Policy,
+    ) -> bool {
+        let (job_list, scheduler, pid, priority, current) =
+            (self.job_list_va, self.scheduler_va, self.owner_pid, self.priority, self.policy);
+        job_list == job_list_va
+            && scheduler == scheduler_va
+            && pid == owner_pid
+            && priority == [u32::from(policy.priority()); 2]
+            && current == u32::from(policy.policy())
     }
 
     /// Hands an idle compute queue to a new owner.
@@ -567,6 +586,103 @@ impl QueueConfig {
             unk_86: [0; 0x3a],
         })
     }
+
+    /// Whether this cached compute configuration already matches a steady-state
+    /// publication (no install, seed, QoS, or context update flags) with the
+    /// given dynamic fields.
+    pub(crate) fn matches_steady_compute(
+        &self,
+        context_id: u16,
+        free_list: &FreeListBinding,
+        scheduler_va: u64,
+        policy: Policy,
+        qos_slot: u8,
+        owner_pid: u32,
+    ) -> bool {
+        let (install, seed_valid, qos_update, context_update) = (
+            self.install,
+            self.completion_seed_valid,
+            self.qos_update,
+            self.context_update,
+        );
+        if install != 0 || seed_valid != 0 || qos_update != 0 || context_update != 0 {
+            return false;
+        }
+        let (ctx, fl_va, fl_gen, fl_slot, sched, prio, pol, qos, pid) = (
+            self.context_id,
+            self.free_list_va,
+            self.free_list_generation,
+            self.free_list_slot,
+            self.scheduler_va,
+            self.priority,
+            self.policy,
+            self.qos_slot,
+            self.owner_pid,
+        );
+        ctx == context_id
+            && fl_va == free_list.va
+            && fl_gen == free_list.generation
+            && fl_slot == free_list.slot
+            && sched == scheduler_va
+            && prio == u16::from(policy.priority())
+            && pol == policy.policy()
+            && qos == u16::from(qos_slot)
+            && pid == owner_pid
+    }
+
+    /// Whether this cached render configuration's durable identity matches a
+    /// steady-state publication (caller has already verified no install, seed,
+    /// QoS, or context update is needed).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Compares independent fields of QueueConfig without constructing a 192-byte record."
+    )]
+    pub(crate) fn matches_steady_render_identity(
+        &self,
+        context_id: u16,
+        free_list: &FreeListBinding,
+        scheduler_va: u64,
+        policy: Policy,
+        qos_slot: u8,
+        owner_pid: u32,
+        tiling: Option<(&TilingBinding, Option<u32>)>,
+    ) -> bool {
+        let (ctx, fl_va, fl_gen, fl_slot, sched, prio, pol, qos, pid) = (
+            self.context_id,
+            self.free_list_va,
+            self.free_list_generation,
+            self.free_list_slot,
+            self.scheduler_va,
+            self.priority,
+            self.policy,
+            self.qos_slot,
+            self.owner_pid,
+        );
+        if ctx != context_id
+            || fl_va != free_list.va
+            || fl_gen != free_list.generation
+            || fl_slot != free_list.slot
+            || sched != scheduler_va
+            || prio != u16::from(policy.priority())
+            || pol != policy.policy()
+            || qos != u16::from(qos_slot)
+            || pid != owner_pid
+        {
+            return false;
+        }
+        match tiling {
+            Some((binding, parameter_manager)) => {
+                let (pb_va, pb_token, pb_slot, fragment_qid) =
+                    (self.pb_va, self.pb_token, self.pb_slot, self.fragment_qid);
+                let expected_frag = parameter_manager.unwrap_or(u32::from(binding.fragment_qid));
+                pb_va == binding.pb_va
+                    && pb_token == binding.pb_token
+                    && pb_slot == binding.pb_slot
+                    && fragment_qid == expected_frag
+            }
+            None => true,
+        }
+    }
 }
 
 /// The 25G83 firmware's buffer-manager initialization (tag 5), before the first tiling
@@ -682,5 +798,77 @@ impl KickPredecessor {
             previous: previous.get(),
             unk_0e: Self::UNK_0E,
         })
+    }
+}
+
+#[kunit_tests(asahi_g17_queue_config_steady)]
+mod queue_config_steady_tests {
+    use super::*;
+
+    #[test]
+    fn steady_compute_and_render_matchers_track_all_dynamic_fields() {
+        let policy = Policy::new(2, 2, 4, 8192);
+        let free_list = FreeListBinding {
+            va: 0x1_0000_0000,
+            generation: 7,
+            slot: 3,
+        };
+        let compute_args = QueueConfigArgs {
+            target: QueueConfigTarget::Compute,
+            kick_ring_va: 0x2_0000_0000,
+            kick_ring_fw_va: 0xf_0000_0000,
+            qid: 5,
+            install: false,
+            completion_seed: None,
+            context_id: 11,
+            free_list,
+            scheduler_va: 0x3_0000_0000,
+            policy,
+            qos_slot: 2,
+            qos_update: false,
+            owner_pid: 4242,
+            context_update: false,
+        };
+        let cfg = QueueConfig::new(&compute_args).unwrap();
+        assert!(cfg.matches_steady_compute(11, &free_list, 0x3_0000_0000, policy, 2, 4242));
+        assert!(!cfg.matches_steady_compute(12, &free_list, 0x3_0000_0000, policy, 2, 4242));
+        assert!(!cfg.matches_steady_compute(11, &FreeListBinding { generation: 8, ..free_list }, 0x3_0000_0000, policy, 2, 4242));
+        assert!(!cfg.matches_steady_compute(11, &free_list, 0x3_0000_4000, policy, 2, 4242));
+        assert!(!cfg.matches_steady_compute(11, &free_list, 0x3_0000_0000, Policy::new(1, 0, 20, 8192), 2, 4242));
+        assert!(!cfg.matches_steady_compute(11, &free_list, 0x3_0000_0000, policy, 3, 4242));
+        assert!(!cfg.matches_steady_compute(11, &free_list, 0x3_0000_0000, policy, 2, 4243));
+
+        let mut flagged = cfg;
+        flagged.install = 1;
+        assert!(!flagged.matches_steady_compute(11, &free_list, 0x3_0000_0000, policy, 2, 4242));
+
+        let tiling = TilingBinding {
+            pb_va: 0x4_0000_0000,
+            pb_token: 0xdead_beef,
+            pb_slot: 1,
+            fragment_qid: 9,
+        };
+        let render_args = QueueConfigArgs {
+            target: QueueConfigTarget::Tiling(Some(tiling)),
+            install: true,
+            ..compute_args
+        };
+        let mut rcfg = QueueConfig::new(&render_args).unwrap();
+        // Durable identity ignores transient install/update/seed flags.
+        assert!(rcfg.matches_steady_render_identity(
+            11, &free_list, 0x3_0000_0000, policy, 2, 4242, Some((&tiling, None))
+        ));
+        assert!(!rcfg.matches_steady_render_identity(
+            11, &free_list, 0x3_0000_0000, policy, 2, 4242,
+            Some((&TilingBinding { pb_token: 0xbad, ..tiling }, None))
+        ));
+        // Parameter manager override (M5 non-J813 TA config).
+        rcfg.fragment_qid = 1;
+        assert!(rcfg.matches_steady_render_identity(
+            11, &free_list, 0x3_0000_0000, policy, 2, 4242, Some((&tiling, Some(1)))
+        ));
+        assert!(!rcfg.matches_steady_render_identity(
+            11, &free_list, 0x3_0000_0000, policy, 2, 4242, Some((&tiling, Some(2)))
+        ));
     }
 }

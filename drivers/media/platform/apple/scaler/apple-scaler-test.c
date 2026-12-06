@@ -635,9 +635,265 @@ static void asc_test_job_rejects(struct kunit *test)
 	job.csc = &csc;
 	KUNIT_EXPECT_GT(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), 0);
 	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, 8), -ENOSPC);
-	/* scaling is not handled by this path yet */
+	/* up to 4x either way per axis */
+	job.dst.width = 16;
+	KUNIT_EXPECT_GT(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), 0);
+	job.dst.width = 15;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.dst.width = 256;
+	KUNIT_EXPECT_GT(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), 0);
+	job.dst.width = 258;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	job.dst.width = 64;
+	job.dst.height = 0;
+	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+	/* the lossless layout converts at 1:1 only */
+	job.dst.height = 64;
+	job.csc = NULL;
+	job.dst.fmt = asc_find_format(V4L2_PIX_FMT_APPLE_L8V0);
+	KUNIT_ASSERT_NOT_NULL(test, job.dst.fmt);
+	KUNIT_EXPECT_GT(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), 0);
 	job.dst.width = 32;
 	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
+}
+
+/* Every phase of every filter set sums to 1.0 and the kernels are symmetric. */
+static void asc_test_filters(struct kunit *test)
+{
+	static const u32 steps[] = { 0x155554, 0x2aaaa8, 0x3fffff, 0x492490, 0x600000,
+				     0x800000, 0xaaaaa8, 0x1000000 };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(steps); i++) {
+		const struct asc_filter *f = asc_filter_for(steps[i]);
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_EXPECT_GE(test, f->ratio, steps[i]);
+		for (unsigned int taps = 9; taps <= 15; taps += 6)
+			for (unsigned int slot = 0; slot < ASC_FILTER_PHASES; slot++) {
+				int sum = 0;
+
+				for (unsigned int t = 0; t < taps; t++) {
+					unsigned int ms = ASC_FILTER_PHASES - slot;
+					unsigned int mt = taps - 1 - t;
+					s16 v = asc_filter_coef(f, taps, t, slot);
+
+					sum += v;
+					/*
+					 * A left phase mirrors the right one (slot 16,
+					 * half a pixel left, has no right twin).
+					 */
+					if (slot && slot != ASC_FILTER_PHASES / 2)
+						KUNIT_EXPECT_EQ(test, v,
+								asc_filter_coef(f, taps, mt, ms));
+				}
+				KUNIT_EXPECT_EQ_MSG(test, sum, 4096, "step %#x taps %u slot %u",
+						    steps[i], taps, slot);
+			}
+		/* the 9-tap kernel sits on the centre taps of the 15-tap bank */
+		for (unsigned int slot = 0; slot < ASC_FILTER_PHASES; slot++)
+			for (unsigned int t = 0; t < 3; t++) {
+				KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 15, t, slot), 0);
+				KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 15, 14 - t, slot), 0);
+			}
+	}
+	/* the upscaling set interpolates: phase 0 passes the source through */
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(asc_filter_for(0x2aaaa8), 9, 4, 0), 4096);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(asc_filter_for(0x2aaaa8), 9, 5, 0), 0);
+	/* steps past 4x have no set */
+	KUNIT_EXPECT_NULL(test, asc_filter_for(0x1000004));
+}
+
+struct asc_scale_case {
+	const char *name;
+	u32 src, dst;
+	u32 sw, sh, dw, dh;
+	/* final values: V and H flags, step, inverse step, phases (luma, chroma) */
+	u32 flags, step, inv, init, cinit;
+	u32 c800, c900;
+};
+
+/*
+ * Scaled jobs as macOS programs them (traces/display/20261108-msr-trace
+ * phases I, D, L: flags, steps and chroma resampling), with this driver's
+ * centred initial phases, which differ from macOS when downscaling (macOS
+ * starts on the first source pixel). Both axes scale by the same factor.
+ */
+static const struct asc_scale_case asc_scale_cases[] = {
+	{ "NV12 1080p to NV12 720p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
+	  1920, 1080, 1280, 720, 0x1e3, 0x600000, 0x2aaaa8, 0x100000, 0x200000, 0xd, 0x10103 },
+	{ "NV12 1080p to ARGB32 720p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_ARGB32,
+	  1920, 1080, 1280, 720, 0x1e3, 0x600000, 0x2aaaa8, 0x100000, 0x100000, 0xd, 0 },
+	{ "ARGB32 360p to ARGB32 1080p", V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_ARGB32,
+	  640, 360, 1920, 1080, 0x61, 0x155554, 0xc00000, 0x6aaaab, 0x6aaaa8, 0xc, 0 },
+	{ "NV12 720p to NV12 1080p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
+	  1280, 720, 1920, 1080, 0x63, 0x2aaaa8, 0x600000, 0x755555, 0x6aaaa8, 0xd, 0x10103 },
+	/* 4x: the phase (1.5 pixels) stops just under one pixel */
+	{ "NV12 1080p to NV12 270p", V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12,
+	  1920, 1080, 480, 270, 0x1e3, 0x1000000, 0x100000, 0x3ffffc, 0x3ffffc, 0xd, 0x10103 },
+};
+
+static void asc_scale_case_desc(const struct asc_scale_case *c, char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(asc_scale, asc_scale_cases, asc_scale_case_desc);
+
+static void asc_test_job_scaled(struct kunit *test)
+{
+	const struct asc_scale_case *c = test->param_value;
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_csc csc;
+	struct asc_job job = {
+		.src = { .fmt = asc_find_format(c->src), .width = c->sw, .height = c->sh,
+			 .dva = { 0x100000000ULL, 0x100800000ULL }, .stride = { 7680, 7680 } },
+		.dst = { .fmt = asc_find_format(c->dst), .width = c->dw, .height = c->dh,
+			 .dva = { 0x200000000ULL, 0x200800000ULL }, .stride = { 7680, 7680 } },
+		.transform_id = 0xc4,
+		.msr20 = true,
+	};
+	bool found;
+	int n;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, job.src.fmt);
+	KUNIT_ASSERT_NOT_NULL(test, job.dst.fmt);
+	if (job.src.fmt->yuv != job.dst.fmt->yuv) {
+		KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709,
+						      V4L2_QUANTIZATION_LIM_RANGE,
+						      job.src.fmt->yuv, &csc), 0);
+		job.csc = &csc;
+	}
+	n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+	KUNIT_ASSERT_GT(test, n, 0);
+	KUNIT_EXPECT_EQ(test, w[n - 1].off, ASC_START);
+
+	for (u32 base = 0x1000; base <= 0x2000; base += 0x1000) {
+		unsigned int taps = base == 0x1000 ? 9 : 15;
+		const struct asc_filter *f = asc_filter_for(c->step);
+
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base, &found), c->flags);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x0c, &found), c->step);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x20, &found), c->step);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x10, &found), c->step);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x14, &found), c->inv);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x18, &found), c->inv);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x24, &found), c->inv);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x04, &found), c->init);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x1c, &found), c->init);
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x08, &found), c->cinit);
+		/* both banks hold the selected set: one per word, then two per word */
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		for (unsigned int i = 0; i < taps * ASC_FILTER_PHASES; i++) {
+			u16 v = asc_filter_coef(f, taps, i / ASC_FILTER_PHASES,
+						i % ASC_FILTER_PHASES);
+			u32 b1 = t_final(w, n, base + 0xc00 + 4 * (i / 2), &found);
+
+			KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x400 + 4 * i, &found),
+					(u32)v << 16 | v);
+			KUNIT_EXPECT_TRUE(test, found);
+			KUNIT_EXPECT_EQ(test, i & 1 ? b1 >> 16 : b1 & 0xffff, v);
+		}
+		/* nothing past the bank */
+		KUNIT_EXPECT_EQ(test, t_final(w, n, base + 0x400 + 4 * taps * ASC_FILTER_PHASES,
+					      &found), 0);
+		KUNIT_EXPECT_FALSE(test, found);
+	}
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x480, &found), 0);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x800, &found), c->c800);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x900, &found), c->c900);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x2dc, &found), c->dw);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x2e0, &found), c->dh);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x1fc, &found), c->sw);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x200, &found), c->sh);
+}
+
+/* One axis scaled, the other at 1:1: the 1:1 axis runs no filter. */
+static void asc_test_job_one_axis(struct kunit *test)
+{
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_job job = {
+		.src = { .fmt = asc_find_format(V4L2_PIX_FMT_NV12), .width = 1920, .height = 1080,
+			 .stride = { 1920, 1920 } },
+		.dst = { .fmt = asc_find_format(V4L2_PIX_FMT_NV12), .width = 1920, .height = 720,
+			 .stride = { 1920, 1920 } },
+	};
+	bool found;
+	int n;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	n = asc_job_build(&job, w, ASC_JOB_MAX_WRITES);
+	KUNIT_ASSERT_GT(test, n, 0);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x1000, &found), 0x1e3);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x100c, &found), 0x600000);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x2000, &found), 0x2);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x200c, &found), 0x400000);
+	KUNIT_EXPECT_EQ(test, t_final(w, n, 0x2004, &found), 0);
+	t_final(w, n, 0x2400, &found);
+	KUNIT_EXPECT_FALSE(test, found);
+	t_final(w, n, 0x1400, &found);
+	KUNIT_EXPECT_TRUE(test, found);
+	KUNIT_EXPECT_LE(test, n, ASC_JOB_MAX_WRITES);
+}
+
+/*
+ * An XRGB32 destination is programmed write for write like ARGB32: the
+ * engine writes both four bytes per pixel, and a source without alpha has
+ * the fill on, as macOS drives every Y'CbCr to R'G'B' job.
+ */
+static void asc_test_job_xrgb(struct kunit *test)
+{
+	static const u32 sources[] = {
+		V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_P010,
+		V4L2_PIX_FMT_ARGB32, V4L2_PIX_FMT_XRGB32,
+	};
+	struct asc_reg *a, *x;
+	struct asc_csc csc;
+
+	a = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*a), GFP_KERNEL);
+	x = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*x), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709, V4L2_QUANTIZATION_LIM_RANGE,
+					      true, &csc), 0);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sources); i++) {
+		struct asc_job job = {
+			.src = {
+				.fmt = asc_find_format(sources[i]),
+				.width = 1280, .height = 720,
+				.dva = { 0x100000000ULL, 0x100400000ULL },
+				.stride = { 2560, 2560 },
+			},
+			.dst = {
+				.width = 1280, .height = 720,
+				.dva = { 0x200000000ULL }, .stride = { 5120 },
+			},
+			.transform_id = 0x94,
+			.msr20 = true,
+		};
+		int na, nx;
+		u32 fill = 0;
+
+		KUNIT_ASSERT_NOT_NULL(test, job.src.fmt);
+		job.csc = job.src.fmt->yuv ? &csc : NULL;
+		job.dst.fmt = asc_find_format(V4L2_PIX_FMT_ARGB32);
+		na = asc_job_build(&job, a, ASC_JOB_MAX_WRITES);
+		job.dst.fmt = asc_find_format(V4L2_PIX_FMT_XRGB32);
+		nx = asc_job_build(&job, x, ASC_JOB_MAX_WRITES);
+		KUNIT_ASSERT_GT(test, na, 0);
+		KUNIT_ASSERT_EQ(test, nx, na);
+		for (int j = 0; j < na; j++) {
+			KUNIT_EXPECT_EQ_MSG(test, x[j].off, a[j].off, "source %p4cc, write %d",
+					    &sources[i], j);
+			KUNIT_EXPECT_EQ_MSG(test, x[j].val, a[j].val, "source %p4cc, register %#x",
+					    &sources[i], a[j].off);
+			if (x[j].off == 0x8c)
+				fill = x[j].val;
+		}
+		KUNIT_EXPECT_EQ_MSG(test, fill, job.src.fmt->alpha ? 0x0000ffffU : 0x8000ffffU,
+				    "source %p4cc", &sources[i]);
+	}
 }
 
 /* ---- MSR23 job builder ---- */
@@ -956,6 +1212,10 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_job_rejects),
 	KUNIT_CASE(asc_test_lossless_geom),
 	KUNIT_CASE(asc_test_job_lossless),
+	KUNIT_CASE(asc_test_job_xrgb),
+	KUNIT_CASE(asc_test_filters),
+	KUNIT_CASE_PARAM(asc_test_job_scaled, asc_scale_gen_params),
+	KUNIT_CASE(asc_test_job_one_axis),
 	KUNIT_CASE(asc_test_msr23_csc),
 	KUNIT_CASE(asc_test_msr23_scale),
 	KUNIT_CASE(asc_test_msr23_rejects),

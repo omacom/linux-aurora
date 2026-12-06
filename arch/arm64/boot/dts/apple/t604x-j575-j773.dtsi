@@ -41,6 +41,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1742 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 		status = "disabled";
 	};
 };
@@ -79,4 +80,20 @@
 
 &ps_isp_clr {
 	status = "disabled";
+};
+
+/*
+ * SoC-invariant ATC3 PMGR domain wiring matching t604x-extdisp.dtsi.
+ * All three domains remain disabled on J773s until ATC3 bring-up.
+ */
+&ps_atc3_common {
+	apple,always-on;
+};
+
+&ps_atc3_usb_aon {
+	apple,always-on;
+};
+
+&ps_atc3_common_dp {
+	power-domains = <&ps_atc3_phymxwrap>;
 };

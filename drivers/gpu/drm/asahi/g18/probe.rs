@@ -338,6 +338,10 @@ fn prepare_t8152_device(
         return Err(ENODEV);
     }
 
+    if stage == g18_live_boot::STAGE_DRM {
+        g18_live_boot::ensure_psd_powered(pdev)?;
+    }
+
     // PSD state first, read-only. Nothing below reads SGX unless the sgx
     // service proves the block active and acknowledged.
     let mut psd = [regs::T8152PsdSample {

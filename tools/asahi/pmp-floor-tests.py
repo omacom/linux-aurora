@@ -513,6 +513,135 @@ int main(void)
     print('pmp-floor: referenced sampling, removal and hotplug passed')
 
 
+HOTPLUG_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#define NCPU 4
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < NCPU; (cpu)++)
+#define for_each_online_cpu(cpu) for_each_possible_cpu(cpu) if (cpu_online(cpu))
+#define __percpu
+#define READ_ONCE(x) (x)
+#define xchg(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define hlist_entry_safe(p, t, m) ((p) ? container_of(p, t, m) : NULL)
+#define per_cpu_ptr(p, cpu) (&(p)[cpu])
+#define msecs_to_jiffies(ms) (ms)
+#define PMP_FLOOR_SAMPLE_MS 30
+struct hlist_node { int unused; };
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct delayed_work { bool pending; int cpu; };
+struct pmp_floor_idle { struct delayed_work work; void *f; };
+struct pmp_floor {
+	bool enabled, stopped, suspended, faulted;
+	struct { bool raised; } gov;
+	struct delayed_work work;
+	struct pmp_floor_idle *idle;
+	struct hlist_node hp_node;
+	int hp_state;
+};
+static bool online[NCPU], read_locked, hotplug_held, registered;
+static int fired[NCPU], removes;
+static void cpus_read_lock(void) { assert(!read_locked && !hotplug_held); read_locked = true; }
+static void cpus_read_unlock(void) { assert(read_locked); read_locked = false; }
+static bool cpu_online(unsigned int cpu) { assert(read_locked); return online[cpu]; }
+static bool queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; if (w->pending) return false; w->pending = true; w->cpu = cpu; return true; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ return queue_delayed_work_on(-1, wq, w, d); }
+static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
+static void cpuhp_state_remove_instance_nocalls(int state, struct hlist_node *n)
+{ assert(state == 7 && registered); (void)n; registered = false; removes++; }
+static void cpuhp_remove_multi_state(int state) { assert(state == 7 && !registered); }
+"""
+
+
+def hotplug_checks():
+    # Failure modes: a CPU that comes online after the last pmp_floor_queue()
+    # never gets a sampler (only it busy => the floor never rises), an
+    # outgoing CPU's sampler survives (its timer migrates), a callback takes
+    # the CPU hotplug lock it already runs under, callbacks after stop.
+    src = SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
+                                          'static void pmp_floor_queue(',
+                                          'static int pmp_floor_cpu_online(',
+                                          'static int pmp_floor_cpu_offline(',
+                                          'static void pmp_floor_hp_remove('))
+    stop = block(src, 'static void pmp_floor_stop(')
+    assert stop.index('pmp_floor_hp_remove(f);') < stop.index('pmp_floor_cancel(f);')
+    probe = block(src, 'static int pmp_floor_probe(')
+    assert 'cpuhp_state_add_instance_nocalls(f->hp_state, &f->hp_node)' in probe
+    assert 'devm_add_action_or_reset(dev, pmp_floor_hp_remove_action, f)' in probe
+    main = r"""
+/* The hotplug core: callbacks run on the CPU with CPU hotplug held. */
+static void cpu_up(struct pmp_floor *f, unsigned int cpu)
+{ online[cpu] = true; if (registered) { hotplug_held = true; pmp_floor_cpu_online(cpu, &f->hp_node); hotplug_held = false; } }
+static void cpu_down(struct pmp_floor *f, unsigned int cpu)
+{ if (registered) { hotplug_held = true; pmp_floor_cpu_offline(cpu, &f->hp_node); hotplug_held = false; } online[cpu] = false; }
+/* A deferrable timer fires only on its own CPU while that CPU runs. */
+static void run_only(struct pmp_floor *f, unsigned int cpu)
+{ struct delayed_work *w = &f->idle[cpu].work; if (w->pending && w->cpu == (int)cpu) { w->pending = false; fired[cpu]++; } }
+int main(void)
+{
+	struct pmp_floor_idle idle[NCPU] = {0};
+	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7 };
+	registered = true;
+	online[0] = true;				/* CPU0 only, at admission */
+	pmp_floor_queue(&f);
+	assert(idle[0].work.pending && !idle[1].work.pending && !f.work.pending);
+	cpu_up(&f, 1);					/* online while idle */
+	assert(idle[1].work.pending && idle[1].work.cpu == 1);
+	run_only(&f, 1);				/* control: only the new CPU is busy */
+	assert(fired[1] == 1 && fired[0] == 0);
+	pmp_floor_queue(&f);				/* its sampler re-arms itself */
+	assert(idle[1].work.pending && idle[0].work.pending);
+	cpu_down(&f, 1);				/* outgoing CPU: sampler dropped */
+	assert(!idle[1].work.pending);
+	pmp_floor_queue(&f);
+	assert(!idle[1].work.pending && idle[0].work.pending);
+	f.gov.raised = true; pmp_floor_queue(&f);	/* raised: regular worker only */
+	assert(!idle[0].work.pending && f.work.pending);
+	cpu_up(&f, 2);					/* extra sampler while raised is harmless */
+	f.gov.raised = false; f.work.pending = false; idle[2].work.pending = false;
+	f.enabled = false; cpu_up(&f, 3);		/* not admitted/enabled: nothing armed */
+	assert(!idle[3].work.pending);
+	f.enabled = true; f.stopped = true;
+	pmp_floor_hp_remove(&f); pmp_floor_hp_remove(&f);
+	assert(removes == 1 && f.hp_state == -1);
+	cpu_down(&f, 3); cpu_up(&f, 3);			/* no callbacks after stop */
+	assert(!idle[3].work.pending);
+	printf("pmp-floor: CPU hotplug sampler coverage passed\n");
+	return 0;
+}
+"""
+    mutants = {
+        'online-not-armed': ('if (READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)',
+                             'if (0 && READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)'),
+        'offline-kept': ('cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);\n\treturn 0;',
+                         '(void)cpu;\n\treturn 0;'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 'hp.c').write_text(HOTPLUG_HARNESS + body + main)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                            *([] if name == 'production' else ['-Wno-unused']),
+                            str(d / 'hp.c'), '-o', str(d / 'hp')], check=True)
+            r = subprocess.run([str(d / 'hp')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'hotplug mutant {name} survived'
+                print(f'pmp-floor: hotplug mutant {name} killed')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutant', choices=sorted(MUTANTS))
@@ -526,6 +655,7 @@ def main():
     else:
         static_checks()
         sampling_checks()
+        hotplug_checks()
     with tempfile.TemporaryDirectory(dir=a.out) as d:
         d = Path(d)
         (d / 'gov.h').write_text(hdr)

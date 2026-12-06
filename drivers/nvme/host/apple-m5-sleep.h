@@ -149,7 +149,7 @@ static int apple_nvme_m5_resources(struct apple_nvme *anv)
 	if (!anv->hw->has_separate_nvmmu || !anv->lsq_in_nvmmu ||
 	    !anv->hw->needs_ioq_registers || anv->hw->max_queue_depth != 64 ||
 	    anv->hw->cold_reset || !anv->sart ||
-	    !(anv->hw->quirks & NVME_QUIRK_BROKEN_FUA))
+	    !(anv->ctrl.quirks & NVME_QUIRK_BROKEN_FUA))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(required); i++) {
 		struct resource *r = platform_get_resource_byname(pdev,
@@ -190,8 +190,7 @@ static int apple_nvme_m5_attach(struct apple_nvme *anv)
 /* T6050's ANS2, whose final stop the sleep makes in its last steps */
 static bool apple_nvme_m5_sleep(struct apple_nvme *anv)
 {
-	return anv->hw->m5_sleep == &apple_nvme_t6050_sleep_policy && apple_sleep_ans_late() &&
-	       of_device_is_compatible(anv->dev->of_node, "apple,t6050-nvme-ans2");
+	return anv->hw->m5_sleep == &apple_nvme_t6050_sleep_policy && apple_sleep_ans_late();
 }
 
 struct apple_nvme_m5_drain {

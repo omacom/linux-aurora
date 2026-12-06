@@ -121,6 +121,22 @@ properties:
       before the firmware starts. The firmware reaches these registers
       through identity mappings of the 16 KiB pages that contain them.
 
+  apple,camera-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional. The display coprocessor asked to present the software camera
+      indicator while the camera streams. The request is best-effort and the
+      camera streams whether or not the indicator is shown. The indicator is
+      software, not a privacy guarantee.
+
+  apple,center-stage:
+    type: boolean
+    description:
+      Optional. Present when the attached front camera module is a Center Stage
+      ultra-wide camera (named "<Mac model> Camera" by macOS rather than
+      "FaceTime HD Camera"). Allows the driver to advertise the right V4L2 card
+      name before deferred firmware start probes the sensor.
+
   sensor-presets:
     type: object
     description:

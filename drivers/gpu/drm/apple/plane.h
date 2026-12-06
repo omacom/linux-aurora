@@ -24,6 +24,8 @@ struct apple_plane {
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
 
 struct dcp_fb_reference;
+struct drm_format_info;
+struct drm_mode_fb_cmd2;
 
 struct apple_plane_state {
 	struct drm_plane_state base;
@@ -44,14 +46,19 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   bool xrgb_is_alpha,
 				   enum drm_plane_type type,
 				   bool interchange,
-				   bool premultiplied, bool native26);
+				   bool premultiplied, bool native26,
+				   bool element_geometry);
 struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 					 unsigned long possible_crtcs,
 					 u32 iomfb_surf,
-					 enum drm_plane_type type);
+					 enum drm_plane_type type,
+					 bool internal_v14_7);
 
 /* T8132 internal panel: the qualified single-surface firmware profile. */
 struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 				      unsigned long possible_crtcs, u32 iomfb_surf);
+
+int apple_plane_fb_extent(const struct drm_format_info *fmt,
+			  const struct drm_mode_fb_cmd2 *mode_cmd, u64 *end);
 
 #endif /* __APPLE_PLANE_H__ */

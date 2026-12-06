@@ -67,6 +67,18 @@ nvbios_vpstate_parse(struct nvkm_bios *b, struct nvbios_vpstate_header *h)
 		else
 			h->tdp_id = 0xff;
 		return 0;
+	case 0x20:
+		h->hlen   = nvbios_rd08(b, h->offset + 0x1);
+		h->elen   = nvbios_rd08(b, h->offset + 0x2);
+		h->ecount = nvbios_rd08(b, h->offset + 0x3);
+		h->slen   = nvbios_rd08(b, h->offset + 0x4);
+		h->scount = nvbios_rd08(b, h->offset + 0x5);
+		if (h->hlen < 0x9 || !h->elen || h->slen < 4 || !h->scount)
+			return -EINVAL;
+		h->tdp_id   = nvbios_rd08(b, h->offset + 0x6);
+		h->boost_id = nvbios_rd08(b, h->offset + 0x7);
+		h->base_id  = nvbios_rd08(b, h->offset + 0x8);
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -78,11 +90,21 @@ nvbios_vpstate_entry(struct nvkm_bios *b, struct nvbios_vpstate_header *h,
 {
 	u32 offset;
 
-	if (!e || !h || idx > h->ecount)
+	if (!e || !h || idx >= h->ecount)
 		return -EINVAL;
 
 	offset = h->offset + h->hlen + idx * (h->elen + (h->slen * h->scount));
-	e->pstate    = nvbios_rd08(b, offset);
-	e->clock_mhz = nvbios_rd16(b, offset + 0x5);
-	return 0;
+	e->pstate = nvbios_rd08(b, offset);
+	switch (h->version) {
+	case 0x10:
+		e->clock_mhz = nvbios_rd16(b, offset + 0x5);
+		return 0;
+	case 0x20:
+		if (e->pstate == 0xff)
+			return -EINVAL;
+		e->clock_mhz = nvbios_rd32(b, offset + h->elen) & 0x3fff;
+		return e->clock_mhz ? 0 : -EINVAL;
+	default:
+		return -EINVAL;
+	}
 }

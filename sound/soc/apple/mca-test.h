@@ -4,7 +4,12 @@
  * for an advance of the DMA, laps included. And how late a capture samples,
  * from the apple,rx-delay-bclks of its source ports.
  */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 #define MCA_TEST_RATE		48000
 #define MCA_TEST_PERIOD		512
@@ -108,11 +113,355 @@ static void mca_capture_lap_syncs_everything(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, len[0], (size_t)MCA_TEST_BYTES);
 }
 
+#define MCA_TEST_CLUSTERS	2
+#define MCA_TEST_REG_SIZE	0x800
+#define MCA_TEST_SWITCH_SIZE	(MCA_TEST_CLUSTERS * SWITCH_STRIDE)
+
+struct mca_test_env {
+	struct mca_data *mca;
+	struct device *dev;
+	struct device *pd_dev[MCA_TEST_CLUSTERS];
+	struct snd_soc_dai fe_dai[MCA_TEST_CLUSTERS];
+	struct snd_soc_dai be_dai[MCA_TEST_CLUSTERS];
+	struct snd_soc_dai *fe_dais[MCA_TEST_CLUSTERS];
+	struct snd_soc_dai *be_dais[MCA_TEST_CLUSTERS];
+	struct snd_soc_pcm_runtime *fe_rtd[MCA_TEST_CLUSTERS];
+	struct snd_soc_pcm_runtime *be_rtd[MCA_TEST_CLUSTERS];
+	struct snd_pcm_substream fe_sub[MCA_TEST_CLUSTERS];
+	struct snd_pcm_substream be_sub[MCA_TEST_CLUSTERS];
+	struct snd_soc_dpcm dpcm[MCA_TEST_CLUSTERS];
+};
+
+static void mca_test_cleanup_links(void *data)
+{
+	struct mca_data *mca = data;
+	int i;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		if (mca->clusters[i].pd_link) {
+			device_link_del(mca->clusters[i].pd_link);
+			mca->clusters[i].pd_link = NULL;
+		}
+	}
+}
+
+static struct mca_test_env *mca_test_env_alloc(struct kunit *test)
+{
+	struct mca_test_env *env;
+	struct mca_data *mca;
+	void *switch_mem;
+	int i;
+
+	env = kunit_kzalloc(test, sizeof(*env), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, env);
+
+	mca = kunit_kzalloc(test, struct_size(mca, clusters, MCA_TEST_CLUSTERS),
+			    GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mca);
+	env->mca = mca;
+
+	env->dev = kunit_device_register(test, "apple-mca-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, env->dev);
+	dev_set_drvdata(env->dev, mca);
+	KUNIT_ASSERT_EQ(test, devm_pm_runtime_set_active_enabled(env->dev), 0);
+
+	switch_mem = kunit_kzalloc(test, MCA_TEST_SWITCH_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, switch_mem);
+
+	mca->dev = env->dev;
+	mca->switch_base = (__force void __iomem *)switch_mem;
+	mca->nclusters = MCA_TEST_CLUSTERS;
+	mutex_init(&mca->port_mutex);
+
+	for (i = 0; i < MCA_TEST_CLUSTERS; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+		void *regs;
+
+		regs = kunit_kzalloc(test, MCA_TEST_REG_SIZE, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, regs);
+		env->pd_dev[i] = kunit_device_register(test, i ? "mca-pd1" : "mca-pd0");
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, env->pd_dev[i]);
+		KUNIT_ASSERT_EQ(test,
+				devm_pm_runtime_set_active_enabled(env->pd_dev[i]),
+				0);
+
+		cl->no = i;
+		cl->host = mca;
+		cl->base = (__force void __iomem *)regs;
+		cl->pd_dev = env->pd_dev[i];
+		cl->port_clk_driver = -1;
+
+		env->fe_dai[i].id = i;
+		env->fe_dai[i].dev = env->dev;
+		env->be_dai[i].id = MCA_TEST_CLUSTERS + i;
+		env->be_dai[i].dev = env->dev;
+
+		env->fe_dais[i] = &env->fe_dai[i];
+		env->be_dais[i] = &env->be_dai[i];
+
+		env->fe_rtd[i] = kunit_kzalloc(test, sizeof(*env->fe_rtd[i]),
+					       GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, env->fe_rtd[i]);
+		env->fe_rtd[i]->dev = env->dev;
+		env->fe_rtd[i]->dais = &env->fe_dais[i];
+		INIT_LIST_HEAD(&env->fe_rtd[i]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
+		INIT_LIST_HEAD(&env->fe_rtd[i]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
+		INIT_LIST_HEAD(&env->fe_rtd[i]->dpcm[SNDRV_PCM_STREAM_CAPTURE].be_clients);
+		INIT_LIST_HEAD(&env->fe_rtd[i]->dpcm[SNDRV_PCM_STREAM_CAPTURE].fe_clients);
+
+		env->be_rtd[i] = kunit_kzalloc(test, sizeof(*env->be_rtd[i]),
+					       GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, env->be_rtd[i]);
+		env->be_rtd[i]->dev = env->dev;
+		env->be_rtd[i]->dais = &env->be_dais[i];
+		INIT_LIST_HEAD(&env->be_rtd[i]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
+		INIT_LIST_HEAD(&env->be_rtd[i]->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
+		INIT_LIST_HEAD(&env->be_rtd[i]->dpcm[SNDRV_PCM_STREAM_CAPTURE].be_clients);
+		INIT_LIST_HEAD(&env->be_rtd[i]->dpcm[SNDRV_PCM_STREAM_CAPTURE].fe_clients);
+
+		env->fe_sub[i].stream = SNDRV_PCM_STREAM_PLAYBACK;
+		env->fe_sub[i].private_data = env->fe_rtd[i];
+		env->be_sub[i].stream = SNDRV_PCM_STREAM_PLAYBACK;
+		env->be_sub[i].private_data = env->be_rtd[i];
+	}
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mca_test_cleanup_links, mca),
+			0);
+
+	return env;
+}
+
+static void mca_test_link_dpcm(struct mca_test_env *env, int slot,
+			       int fe_idx, int be_idx, int stream)
+{
+	struct snd_soc_dpcm *dpcm = &env->dpcm[slot];
+
+	dpcm->fe = env->fe_rtd[fe_idx];
+	dpcm->be = env->be_rtd[be_idx];
+	list_add_tail(&dpcm->list_be, &env->fe_rtd[fe_idx]->dpcm[stream].be_clients);
+	list_add_tail(&dpcm->list_fe, &env->be_rtd[be_idx]->dpcm[stream].fe_clients);
+}
+
+static void mca_crop_mask_negative_and_msb_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, mca_crop_mask(0x3U, -1), 0U);
+	KUNIT_EXPECT_EQ(test, mca_crop_mask(0x3U, 0), 0U);
+	KUNIT_EXPECT_EQ(test, mca_crop_mask(0x80000001U, 1), 0x1U);
+	KUNIT_EXPECT_EQ(test, mca_crop_mask(0x80000003U, 2), 0x3U);
+}
+
+static void mca_tdm_and_serdes_bounds_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	struct snd_soc_dai *dai = &env->fe_dai[0];
+
+	/* Out-of-range slot counts and unsupported widths must be rejected. */
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0x1, 0x1, -1, 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0x1ffff, 0x1ffff, 17, 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0x3, 0x3, 2, 12), -EINVAL);
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0x0, 0x0, 0, 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cl->tdm_slots, 0);
+	KUNIT_EXPECT_EQ(test, cl->tdm_slot_width, 0);
+
+	/* Valid 16-slot TDM and clearing TDM back to 0/0 succeed. */
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0xffff, 0xffff, 16, 16), 0);
+	KUNIT_EXPECT_EQ(test, cl->tdm_slots, 16);
+	KUNIT_EXPECT_EQ(test, mca_fe_set_tdm_slot(dai, 0, 0, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, cl->tdm_slots, 0);
+
+	/* SERDES slot field is 4 bits (1..16 slots); 0 and 17 must fail. */
+	KUNIT_EXPECT_EQ(test,
+			mca_configure_serdes(cl, CLUSTER_TX_OFF, 0x1ffff, 17, 2, 16, true, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test,
+			mca_configure_serdes(cl, CLUSTER_TX_OFF, 0x1, 0, 1, 16, true, 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_CONF), 0U);
+}
+
+static void mca_fe_hw_params_min_bclk_ratio_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+	struct snd_pcm_hw_params *params;
+
+	params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->min = 48000;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE)->max = 48000;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 2;
+	hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 2;
+	snd_mask_set_format(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
+			    SNDRV_PCM_FORMAT_S16_LE);
+
+	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	KUNIT_ASSERT_EQ(test, mca_fe_set_tdm_slot(&env->fe_dai[0], 0x3, 0x3, 2, 16), 0);
+	KUNIT_ASSERT_EQ(test, mca_set_bclk_ratio(&env->fe_dai[0], 1), 0);
+
+	/* bclk_ratio < 2 would underflow (bclk_ratio / 2) - 1 to U32_MAX. */
+	KUNIT_EXPECT_EQ(test, mca_fe_hw_params(&env->fe_sub[0], params, &env->fe_dai[0]),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(cl->base + REG_SYNCGEN_HI_PERIOD), 0U);
+	KUNIT_EXPECT_EQ(test, readl(cl->base + REG_SYNCGEN_LO_PERIOD), 0U);
+}
+
+static void mca_fe_prepare_empty_portmask_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_cluster *cl = &env->mca->clusters[0];
+
+	cl->clk_provider = false;
+	cl->syncgen_in_use = 0;
+
+	/* No BE linked => portmask is 0; must not program port -1 or leak pd_link. */
+	KUNIT_EXPECT_EQ(test, mca_fe_prepare(&env->fe_sub[0], &env->fe_dai[0]), -EINVAL);
+	KUNIT_EXPECT_NULL(test, cl->pd_link);
+	KUNIT_EXPECT_EQ(test, cl->syncgen_in_use, 0);
+	KUNIT_EXPECT_EQ(test, readl(cl->base + REG_SYNCGEN_MCLK_SEL), 0U);
+	KUNIT_EXPECT_EQ(test, readl(cl->base + REG_SYNCGEN_STATUS), 0U);
+}
+
+struct mca_race_state {
+	struct mca_test_env *env;
+	struct task_struct *worker;
+	struct completion start_second;
+	struct completion second_done;
+	atomic_t enable_calls;
+	atomic_t disable_calls;
+	int second_ret;
+};
+
+static int mca_test_fake_enable_clocks(struct mca_cluster *cl)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_race_state *st = test->priv;
+
+	atomic_inc(&st->enable_calls);
+	complete(&st->start_second);
+	/* Give the concurrent caller a window to race if port_mutex is not held. */
+	wait_for_completion_timeout(&st->second_done, msecs_to_jiffies(50));
+	return 0;
+}
+
+static void mca_test_fake_disable_clocks(struct mca_cluster *cl)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_race_state *st = test->priv;
+
+	atomic_inc(&st->disable_calls);
+}
+
+static int mca_test_second_prepare_fn(void *data)
+{
+	struct mca_race_state *st = data;
+
+	if (wait_for_completion_interruptible_timeout(&st->start_second,
+						      msecs_to_jiffies(2000)) > 0)
+		st->second_ret = mca_be_prepare(&st->env->be_sub[1],
+						&st->env->be_dai[1]);
+	complete_all(&st->second_done);
+
+	while (!kthread_should_stop())
+		schedule_timeout_interruptible(msecs_to_jiffies(10));
+	return 0;
+}
+
+static void mca_test_stop_worker(void *data)
+{
+	struct mca_race_state *st = data;
+
+	complete(&st->start_second);
+	if (st->worker) {
+		kthread_stop(st->worker);
+		put_task_struct(st->worker);
+		st->worker = NULL;
+	}
+}
+
+static void mca_be_prepare_concurrent_enable_race_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_cluster *fe_cl = &env->mca->clusters[0];
+	struct mca_race_state *st;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+	st->env = env;
+	init_completion(&st->start_second);
+	init_completion(&st->second_done);
+	st->second_ret = -EIO;
+	test->priv = st;
+
+	fe_cl->clk_provider = true;
+	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	mca_test_link_dpcm(env, 1, 0, 1, SNDRV_PCM_STREAM_PLAYBACK);
+	KUNIT_ASSERT_EQ(test, mca_be_startup(&env->be_sub[0], &env->be_dai[0]), 0);
+	KUNIT_ASSERT_EQ(test, mca_be_startup(&env->be_sub[1], &env->be_dai[1]), 0);
+
+	kunit_activate_static_stub(test, mca_fe_enable_clocks,
+				   mca_test_fake_enable_clocks);
+	kunit_activate_static_stub(test, mca_fe_disable_clocks,
+				   mca_test_fake_disable_clocks);
+
+	st->worker = kthread_create(mca_test_second_prepare_fn, st,
+				    "mca-prepare-race");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(st->worker));
+	get_task_struct(st->worker);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mca_test_stop_worker, st),
+			0);
+	wake_up_process(st->worker);
+
+	KUNIT_EXPECT_EQ(test, mca_be_prepare(&env->be_sub[0], &env->be_dai[0]), 0);
+	KUNIT_ASSERT_GT(test,
+			wait_for_completion_timeout(&st->second_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, st->second_ret, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->enable_calls), 1);
+	/*
+	 * If port_mutex did not serialize mca_be_prepare(), the worker thread
+	 * raced into the real mca_fe_enable_clocks(), creating a duplicate
+	 * pd_link and enabling SYNCGEN while the first caller was in flight.
+	 */
+	KUNIT_EXPECT_NULL(test, fe_cl->pd_link);
+	KUNIT_EXPECT_EQ(test, readl(fe_cl->base + REG_SYNCGEN_STATUS), 0U);
+	KUNIT_EXPECT_TRUE(test, env->mca->clusters[0].clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK]);
+	KUNIT_EXPECT_TRUE(test, env->mca->clusters[1].clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK]);
+
+	/* Shutting down the first BE keeps clocks alive; the second disables once. */
+	mca_be_shutdown(&env->be_sub[0], &env->be_dai[0]);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->disable_calls), 0);
+	mca_be_shutdown(&env->be_sub[1], &env->be_dai[1]);
+	KUNIT_EXPECT_EQ(test, atomic_read(&st->disable_calls), 1);
+}
+
+static void mca_be_prepare_no_fe_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+
+	/* No FE linked to BE0: mca_be_get_fe() returns NULL. */
+	KUNIT_EXPECT_EQ(test, mca_be_prepare(&env->be_sub[0], &env->be_dai[0]), -EINVAL);
+
+	/* Multiple FEs linked to BE0: mca_be_get_fe() also returns NULL. */
+	mca_test_link_dpcm(env, 0, 0, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	mca_test_link_dpcm(env, 1, 1, 0, SNDRV_PCM_STREAM_PLAYBACK);
+	KUNIT_EXPECT_EQ(test, mca_be_prepare(&env->be_sub[0], &env->be_dai[0]), -EINVAL);
+}
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
 	KUNIT_CASE(mca_capture_ranges_follow_the_dma),
 	KUNIT_CASE(mca_capture_lap_syncs_everything),
+	KUNIT_CASE(mca_crop_mask_negative_and_msb_test),
+	KUNIT_CASE(mca_tdm_and_serdes_bounds_test),
+	KUNIT_CASE(mca_fe_hw_params_min_bclk_ratio_test),
+	KUNIT_CASE(mca_fe_prepare_empty_portmask_test),
+	KUNIT_CASE(mca_be_prepare_concurrent_enable_race_test),
+	KUNIT_CASE(mca_be_prepare_no_fe_test),
 	{}
 };
 

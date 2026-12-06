@@ -37,6 +37,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j504", "apple,panel-mini-led", "apple,panel";
 		/*
@@ -109,6 +111,10 @@
 	status = "okay";
 };
 
+&dart_mtp_companion1 {
+	status = "okay";
+};
+
 &mtp_dockchannel {
 	status = "okay";
 };
@@ -155,6 +161,11 @@
 &aop_audio {
 	apple,chassis-name = "J504";
 	apple,machine-kind = "MacBook Pro";
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 &i2c1 {
@@ -244,8 +255,11 @@
 	sound: sound {
 		compatible = "apple,j314-macaudio", "apple,j504-macaudio", "apple,macaudio";
 		model = "MacBook Pro J504";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -266,6 +280,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -282,6 +297,7 @@
 
 &isp {
 	apple,platform-id = <4>;
+	apple,camera-indicator = <&dcp>;
 };
 
 #include "hwmon-fan-dual.dtsi"

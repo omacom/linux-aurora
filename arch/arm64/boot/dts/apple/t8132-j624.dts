@@ -9,6 +9,8 @@
 
 /dts-v1/;
 
+#include <dt-bindings/phy/phy.h>
+
 #include "t8132.dtsi"
 #include "t8132-j623-j624.dtsi"
 #include "t8132-atc23.dtsi"
@@ -222,4 +224,15 @@
 
 &ps_atc3_usb {
 	status = "okay";
+};
+
+/*
+ * External USB-C display PHYs for dcpext0 over all four ATC ports; dcpext0
+ * stays disabled pending per-board bring-up.
+ */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
 };

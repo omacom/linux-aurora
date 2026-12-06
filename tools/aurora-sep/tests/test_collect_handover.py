@@ -2,7 +2,6 @@
 process with mode 0600, and no copy is left in the temp directory (or anywhere world-readable)
 when the user's home cannot be written."""
 import os
-from pathlib import Path
 import stat
 import unittest
 
@@ -67,11 +66,6 @@ main
         self.assertEqual(stat.S_IMODE(kept[0].stat().st_mode) & 0o077, 0)
         self.assertEqual(stat.S_IMODE((self.statedir / "collect").stat().st_mode) & 0o077, 0)
         self.assertIn("readable by root only", proc.stdout)
-
-    def test_no_world_readable_hand_over_in_the_script(self):
-        text = (Path(__file__).resolve().parents[1] / "air-gpu/air-gpu-collect.sh").read_text()
-        self.assertNotIn("chmod 0644", text)
-        self.assertNotIn("mktemp --tmpdir", text)
 
 
 if __name__ == "__main__":

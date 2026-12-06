@@ -119,11 +119,15 @@ for sources without the handover remain.
 The standalone plane-layout.py test executes the production atomic check and
 update, the DRM block-format descriptors, and the surface structs with synthetic
 GEM sizes. It checks RGB8/RGB10/FP16 and semiplanar YUV layouts, tile padding,
-metadata, offsets, GEM boundaries, arithmetic overflow and invisible planes.
-Packed P030/P230 remain supported for LINEAR; INTERCHANGE is refused and omitted
-from per-format modifier advertisement until its packed tile layout is known.
-DRM's three-pixel block descriptor establishes linear storage, not how those
-blocks cross the interchange tile and compression-subtile boundaries.
+metadata, offsets, plane order, GEM boundaries, arithmetic overflow and
+invisible planes, on surfaces with and without element geometry. Packed P030
+and P230 are supported for LINEAR. P030 INTERCHANGE takes the dense tiles AVD
+writes for V4L2 AX03, 10 bits per Y sample and 20 bits per CbCr pair in
+128-byte aligned regions: 128x64, 3840x2160 and 7680x4320 images end at 15744,
+16322560 and 64829440 bytes, and plane offsets or DMA addresses off a 128-byte
+boundary are refused. It is advertised and admitted only on planes whose DCP
+surface carries element geometry. P230 INTERCHANGE stays refused and omitted
+from per-format modifier advertisement, as its packing is not known.
 Run `./plane-layout.py --mutations --ref <old-public-revision> --output <dir>`
 to retain the compiled before/after controls, baseline reproducer and runtime
 mutation results. A compile failure never counts as a mutation kill. DRM

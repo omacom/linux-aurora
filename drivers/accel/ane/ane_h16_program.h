@@ -34,12 +34,12 @@
 #define ANE_H16_REPORT_MAX 0x100
 /*
  * One program's LOAD and CREATE, which stay in the command arena while the
- * program lives, in a record of their own. 128 records take 136 KiB of the
+ * program lives, in a record of their own. 160 records take 170 KiB of the
  * 256 KiB arena and leave the rest to EXECUTE batches and teardown.
  */
 #define ANE_H16_RECORD_SIZE (ALIGN(ANE_H16_LOAD_SIZE, ANE_FW_SLOT_SIZE) + \
 			     ALIGN(ANE_H16_CREATE_SIZE, ANE_FW_SLOT_SIZE))
-#define ANE_H16_RECORDS 128
+#define ANE_H16_RECORDS 160
 /* First value of the firmware mcache DSID pool (custom-BAR facts, 4). */
 #define ANE_H16_MCACHE_DSID 36
 
@@ -204,9 +204,18 @@ struct ane_h16_session_ops {
 	void (*busy)(void *ctx, bool busy);
 	/*
 	 * Optional. The engine is parked (off, no firmware) until a request needs
-	 * it: bring it up, or return an error if it can't come up now.
+	 * it: bring it up, or return an error if it can't come up now. When
+	 * @held is non-NULL and the backend wakes the engine under a runtime-PM
+	 * reference, it keeps that reference through admission and sets *@held
+	 * true; the caller drops it with wake_put() once admitted or when
+	 * giving up.
 	 */
-	int (*wake)(void *ctx);
+	int (*wake)(void *ctx, bool *held);
+	/*
+	 * Optional. Release the runtime-PM reference that wake() handed over
+	 * via *@held.
+	 */
+	void (*wake_put)(void *ctx);
 	/*
 	 * Optional. Called once when the session quarantines (a request hung
 	 * or the firmware answered something it cannot have meant), possibly
@@ -378,6 +387,8 @@ struct ane_h16_session {
 	wait_queue_head_t wake;
 	/* The accel node lock the sleep gate serializes on. */
 	struct mutex *lock;
+	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
+	struct mutex load_lock;
 	/* Generation of the last loaded program, and of the last one executed. */
 	u64 generation;
 	u64 executed;
@@ -386,6 +397,7 @@ struct ane_h16_session {
 	/* All admission, transport and completion state is under lock. */
 	unsigned int depth;
 	unsigned int active;
+	unsigned int mapping;
 	unsigned int running;
 	unsigned int draining;
 	bool pipelined;
@@ -427,6 +439,14 @@ struct ane_h16_session {
 	spinlock_t export_lock;
 	struct list_head exports_done;
 	struct work_struct export_work;
+	/*
+	 * Preallocated buffers for h16_execute() / h16_wait_report() (both
+	 * serialized under s->lock) so dma_fence signaling paths perform no
+	 * reclaim-capable heap allocations.
+	 */
+	u8 report_buf[ANE_H16_REPORT_MAX];
+	u8 exec_cmd_buf[ANE_H16_EXECUTE_BASE_SIZE +
+			ANE_H16_MAX_CUSTOM_BARS * ANE_H16_CUSTOM_BAR_STRIDE];
 };
 
 int ane_h16_session_init(struct ane_h16_session *s, struct ane_fw_transport *transport,
@@ -441,8 +461,16 @@ int ane_h16_session_load(struct ane_h16_session *s,
 			 const void *const aux[ANE_H16_AUX_COUNT],
 			 const size_t aux_size[ANE_H16_AUX_COUNT],
 			 struct ane_h16_program **program);
+/* Caller holds s->lock; drops s->lock around reclaim-capable allocations. */
+int ane_h16_session_load_unlocked(struct ane_h16_session *s,
+				  struct ane_h16_hwx_snapshot *snapshot,
+				  const void *const aux[ANE_H16_AUX_COUNT],
+				  const size_t aux_size[ANE_H16_AUX_COUNT],
+				  struct ane_h16_program **program);
 /* Caller holds s->lock; acquire may drop it while waiting. */
-int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p);
+int ane_h16_session_acquire(struct ane_h16_session *s, struct ane_h16_program *p,
+			    bool nonblock);
+int ane_h16_session_acquire_sync(struct ane_h16_session *s, struct ane_h16_program *p);
 void ane_h16_session_release(struct ane_h16_session *s, struct ane_h16_program *p);
 int ane_h16_session_run(struct ane_h16_session *s, struct ane_h16_program *p);
 int ane_h16_session_execute(struct ane_h16_session *s, struct ane_h16_program *p);
@@ -450,10 +478,24 @@ int ane_h16_session_close(struct ane_h16_session *s, struct ane_h16_program *p);
 void ane_h16_session_put(struct ane_h16_session *s, struct ane_h16_program *p);
 int ane_h16_session_export(struct ane_h16_session *s, struct ane_h16_program *p,
 			   unsigned int index, struct ane_h16_export **out);
+int ane_h16_session_export_with(struct ane_h16_session *s, struct ane_h16_program *p,
+				unsigned int index, struct ane_h16_export **prealloc,
+				struct ane_h16_export **out);
 void ane_h16_export_get(struct ane_h16_export *e);
 void ane_h16_export_put(struct ane_h16_export *e);
 void ane_h16_session_flush_exports(struct ane_h16_session *s);
 int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock);
+int ane_h16_session_enter_hold(struct ane_h16_session *s, bool nonblock,
+			       bool *wake_held);
+static inline void ane_h16_session_wake_put(struct ane_h16_session *s,
+					    bool *held)
+{
+	if (held && *held) {
+		*held = false;
+		if (s->ops && s->ops->wake_put)
+			s->ops->wake_put(s->ctx);
+	}
+}
 unsigned int ane_h16_session_dump_fwlog(struct ane_h16_session *s);
 void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep);
 int ane_h16_session_gate_expire(struct ane_h16_session *s);

@@ -152,6 +152,8 @@ impl gpu::Gpu for M5DrmGpu {
         params.gpu_hal_generation = 300;
         // One hardware command per submission.
         params.max_commands_per_submission = 1;
+        // Its user VMs have idle reclaim (`new_user_vm()`, `Vm::with_status()`).
+        params.features |= crate::mmu::idle_vm_reclaim_feature();
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }

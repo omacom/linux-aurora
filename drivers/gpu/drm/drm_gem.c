@@ -40,6 +40,7 @@
 #include <linux/pagemap.h>
 #include <linux/folio_batch.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/string_helpers.h>
@@ -692,6 +693,11 @@ struct page **drm_gem_get_pages(struct drm_gem_object *obj)
 	i = 0;
 	while (i < npages) {
 		unsigned long nr;
+
+		if (fatal_signal_pending(current)) {
+			folio = ERR_PTR(-EINTR);
+			goto fail;
+		}
 		folio = shmem_read_folio_gfp(mapping, i,
 				mapping_gfp_mask(mapping));
 		if (IS_ERR(folio))

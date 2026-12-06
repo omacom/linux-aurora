@@ -49,6 +49,22 @@
 		usb4-6-nhi = &usb4_2_nhi_die1;
 		usb4-7-acio = &usb4_3_acio_die1;
 		usb4-7-nhi = &usb4_3_nhi_die1;
+		usb4-0-pcie-adapter = &usb4_0_acio;
+		usb4-0-pcie = &apciec0;
+		usb4-1-pcie-adapter = &usb4_1_acio;
+		usb4-1-pcie = &apciec1;
+		usb4-2-pcie-adapter = &usb4_2_acio;
+		usb4-2-pcie = &apciec2;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+		usb4-3-pcie = &apciec3;
+		usb4-4-pcie-adapter = &usb4_0_acio_die1;
+		usb4-4-pcie = &apciec0_die1;
+		usb4-5-pcie-adapter = &usb4_1_acio_die1;
+		usb4-5-pcie = &apciec1_die1;
+		usb4-6-pcie-adapter = &usb4_2_acio_die1;
+		usb4-6-pcie = &apciec2_die1;
+		usb4-7-pcie-adapter = &usb4_3_acio_die1;
+		usb4-7-pcie = &apciec3_die1;
 		wifi0 = &wifi0;
 
 		usb4_0_rc = &usb4_0_acio;
@@ -670,8 +686,11 @@
 	sound: sound {
 		compatible = "apple,j180-macaudio", "apple,macaudio";
 		model = "Mac Pro J180";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			/*
 			* DANGER ZONE: You can blow your speakers!
@@ -690,6 +709,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -1237,3 +1257,40 @@
 #include "t6022-peripherals.dtsi"
 
 #include "t6022-j180d-peripherals.dtsi"
+
+/*
+ * The fourth router on each die (ADT acio3/apciec3 and acio7/apciec7): its PCIe tunnel. The
+ * Ultra's ATC3 tunnel (t602x-dieX.dtsi) is staged with identity-mapped ranges and left disabled
+ * for the J475d, whose ADT has no apciec3/apciec7; the J180d's has both.
+ */
+&usb4_3_pcie_tunnel {
+	status = "okay";
+};
+
+&apciec3_dart {
+	status = "okay";
+};
+
+&apciec3 {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
+};
+
+&usb4_3_pcie_tunnel_die1 {
+	status = "okay";
+};
+
+&apciec3_dart_die1 {
+	status = "okay";
+};
+
+&apciec3_die1 {
+	status = "okay";
+};
+
+&usb4_3_acio_die1 {
+	apple,pcie-tunnel = <&usb4_3_pcie_tunnel_die1>;
+};

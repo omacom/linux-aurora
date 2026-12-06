@@ -379,6 +379,8 @@ void arm64_impdef_cpu_reset_restore(void)
 	if (cpus_have_cap(ARM64_HAS_AMX_APPLE))
 		cpu_disable_el0_amx(NULL);
 #endif
+	if (cpus_have_cap(ARM64_WORKAROUND_PMUV3_IMPDEF_TRAPS))
+		cpu_enable_impdef_pmuv3_traps(NULL);
 }
 
 void __init init_cpucap_indirect_list_impdef(void)

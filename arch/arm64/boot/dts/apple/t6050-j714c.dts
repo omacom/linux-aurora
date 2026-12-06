@@ -19,6 +19,10 @@
 #include "t6050-soc-max.dtsi"
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC1_USB4_ROUTER
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC0_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
 #include "t6050-max.dtsi"
 
@@ -211,7 +215,8 @@
  * 107 their shutdown line.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 113>;
+	/* AP pin 138 is the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). */
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 30>, <139 82>;
 };
 
 /*
@@ -330,6 +335,11 @@
 
 #include "t6050-peripherals.dtsi"
 
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
+#include "t6050-touchid.dtsi"
+#include "t6050-media.dtsi"
+
 /*
  * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s. iBoot loads its firmware and the
  * driver starts it with these boot arguments and the firmware properties below. Its report
@@ -384,6 +394,8 @@
 #include "t6050-max-pmp-tunables.dtsi"
 
 #include "t6050-max-atc2.dtsi"
+
+#include "t6050-magsafe.dtsi"
 
 /* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
 &ps_i2c3 {
@@ -475,7 +487,7 @@
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
 
-		connector {
+		typec1: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Left Front";
 			power-role = "dual";
@@ -514,23 +526,31 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-/* The video decoder, its DART and power states. */
-&pmgr4 {
-	status = "okay";
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
+#include "t6050-isp.dtsi"
+
+/*
+ * The left-front port's USB4/Thunderbolt router (acio1) with its PCIe and DP tunnels, and the
+ * left-back port (ATC0: USB 2/3, hpm0, router, tunnels), as on the K114c: the J714cAP ADT's
+ * acio0-1, acio-cpu0-1, dart-acio0-1, apciec0-1, dart-apciec0-1, atc0/1-dpin0..3, atc-phy0-1 and
+ * usb-drd0-1 have the K114cAP's interrupts, and its PD controllers sit as on the K boards (hpm0
+ * 0xc and hpm1 0xa on nub-spmi-a0). The ATC0 PHY's tables come from the boot loader (aura#574) on
+ * a normal boot; the CIO RX_TOP values are the 14-inch boards' (J714s, K114s).
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+
+/* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
 
-&ps_fab1_soc {
-	status = "okay";
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
 };
 
-&ps_avd_sys {
-	status = "okay";
-};
-
-&avd_dart {
-	status = "okay";
-};
-
-&avd {
-	status = "okay";
+&aop_accel {
+	label = "accel-base";
 };

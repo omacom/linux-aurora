@@ -2,30 +2,17 @@
 /* Additional T8112 hardware resources. Keep unqualified blocks disabled. */
 
 &aop_spmi0 {
-	interrupt-parent = <&aic>;
-	interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
-	#address-cells = <2>;
-	#size-cells = <0>;
-	interrupt-controller;
-	#interrupt-cells = <2>;
-	status = "disabled";
+	status = "okay";
 
 	peripheral@e {
 		compatible = "apple,t8112-spmi-peripheral",
 			"apple,spmi-peripheral";
 		reg = <0xe SPMI_USID>;
-		status = "disabled";
 	};
 };
 
 &aop_spmi1 {
-	interrupt-parent = <&aic>;
-	interrupts = <AIC_IRQ 357 IRQ_TYPE_LEVEL_HIGH>;
-	#address-cells = <2>;
-	#size-cells = <0>;
-	interrupt-controller;
-	#interrupt-cells = <2>;
-	status = "disabled";
+	status = "okay";
 
 	nfc@8 {
 		compatible = "apple,t8112-spmi-nfc",
@@ -39,7 +26,6 @@
 			<180 IRQ_TYPE_LEVEL_HIGH>,
 			<181 IRQ_TYPE_LEVEL_HIGH>,
 			<182 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 };
 

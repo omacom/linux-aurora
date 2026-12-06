@@ -202,6 +202,10 @@ struct PmpData {
     self_ack_start: bool,
     /// See [`PmpHwConfig::confirm_ioreg_len`].
     confirm_ioreg_len: bool,
+    /// See [`PmpHwConfig::register_ack_index`].
+    register_ack_index: bool,
+    /// See [`PmpHwConfig::commit_cpu_down`].
+    commit_cpu_down: bool,
 }
 
 impl PmpData {
@@ -239,6 +243,8 @@ impl PmpData {
                     sram_backup_data,
                     self_ack_start: cfg.self_ack_start,
                     confirm_ioreg_len: cfg.confirm_ioreg_len,
+                    register_ack_index: cfg.register_ack_index,
+                    commit_cpu_down: cfg.commit_cpu_down,
                 }
             ),
             GFP_KERNEL,
@@ -494,7 +500,11 @@ impl PmpData {
         }
         state.ioreg_entries.push(size, GFP_KERNEL)?;
         state.ioreg_ids.push(id, GFP_KERNEL)?;
-        let index = state.ioreg_entries.len() as u64;
+        let index = if self.register_ack_index {
+            state.ioreg_entries.len() as u64
+        } else {
+            0
+        };
         let msg = (OPC_REGISTER_IOREG | OPC_ACK_MASK) << OPC_SHIFT | (index << 32) | size as u64;
         Ok(msg)
     }
@@ -620,7 +630,11 @@ impl PmpData {
         let pmp_mmio = self.pmp_mmio.access(bound_dev)?.as_view();
         let mut copy = self.sram_alloc(&pmp_mmio)?;
         stop.rtk = self.rtkit_handle()?;
-        stop.control = self.asc_cpu_control()?;
+        stop.control = if self.commit_cpu_down {
+            self.asc_cpu_control()?
+        } else {
+            core::ptr::null_mut()
+        };
         stop.sram = core::ptr::null_mut();
         stop.words = core::ptr::null_mut();
         stop.count = 0;
@@ -948,6 +962,8 @@ impl rtkit::Operations for PmpData {
 
     fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
         data.fail_display(EIO);
+        // SAFETY: `data.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
+        unsafe { bindings::apple_pmp_report_mark_crashed(data.dev.as_raw()) };
         dev_err!(data.dev, "PMP firmware crashed");
     }
 }
@@ -977,6 +993,13 @@ struct PmpHwConfig {
     self_ack_start: bool,
     /// Answer UPDATE_IOREG with the registered entry's length instead of 0.
     confirm_ioreg_len: bool,
+    /// Put the entry's count in bits 47:32 of the REGISTER_IOREG acknowledgment. macOS 27.2
+    /// leaves them 0 on T6030.
+    register_ack_index: bool,
+    /// At the commit, wait for the CPU status to show the firmware's CPU down after the idle
+    /// pair. On T6030 macOS waits for nothing there: after the IOP's acknowledgment it turns
+    /// the mailbox's receive off and reads the mailbox's first word once.
+    commit_cpu_down: bool,
 }
 
 /// Whether a PMP firmware needs endpoint 7 to finish its RTKit boot.
@@ -998,6 +1021,8 @@ const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
     sram_backup_data: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
 };
 
 /// T8140: the DART translates 42 bits and its DMA window starts at 1 TiB.
@@ -1009,6 +1034,8 @@ const HW_CFG_T8140: PmpHwConfig = PmpHwConfig {
     sram_backup_data: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
 };
 
 /// T6041: the DART window starts at 1 TiB; the boot argument header is
@@ -1019,11 +1046,14 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
     check_bootargs_uuid: true,
     coreanalytics: Ep7::Always,
     // 26.6.2 firmware (J616C): __DATA at 0x500761000, 0x7d000 bytes; the 27.2 firmware has it at
-    // 0x62000. Kept across a real sleep.
+    // 0x62000, so its offset comes from the SRAM header (word 0x234), as on the T8132. Kept
+    // across a real sleep.
     sram_backup: Some((0x61000, 0x7d000)),
-    sram_backup_data: false,
+    sram_backup_data: true,
     self_ack_start: false,
     confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
 };
 
 /// T8142: the DART window starts at 1 TiB as on T8140. Its registry-v2
@@ -1037,6 +1067,8 @@ const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
     sram_backup_data: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
 };
 
 /// T6050: the DART window starts at 1 TiB (ADT dart-pmp0 vm-base) and spans
@@ -1050,6 +1082,27 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     sram_backup_data: false,
     self_ack_start: false,
     confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
+};
+
+/// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
+/// (the ADT's second segment, offset 0x2f000, size 0x46000 on J413) has to be kept. When the
+/// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
+const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x2f000, 0x46000)),
+    confirm_ioreg_len: true,
+    ..HW_CFG_DEFAULT
+};
+
+/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132: the ADT's
+/// second segment on J414s (27.2), 0xa4000 bytes at offset 0x58000, its offset read from the
+/// SRAM header (word 0x234). When the boot loader supplies `apple,sram-keep`, both offset and
+/// size come from the DT instead. This firmware stops in suspend_late (pmp-export.c).
+const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x58000, 0xa4000)),
+    sram_backup_data: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8122: the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
@@ -1072,6 +1125,29 @@ const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
     sram_backup_data: true,
     self_ack_start: true,
     confirm_ioreg_len: true,
+    register_ack_index: true,
+    commit_cpu_down: true,
+};
+
+/// T6030 (J516S, macOS 27.2 image 5D66805B): the DART window starts at 1 TiB (ADT dart-pmp
+/// vm-base, 64 GiB), and macOS answers the firmware's allocations from it. As macOS does, the host
+/// sends no SET_IOP_PWR_STATE at the start: the firmware acknowledges IOP power on by itself. It
+/// answers UPDATE_IOREG with 8, the registered entry's length, and REGISTER_IOREG with the length
+/// alone. The image has endpoints 1 to 4 and 0x20, no endpoint 7. Over a sleep the sleep engine
+/// reloads `__TEXT`, while `PMS_SRAM` loses power, so Linux keeps and restores `__DATA` (0x66000
+/// bytes starting at header word 0x234, 0x3a000 on 27.2/26B123 per ADT `segment-ranges`, unless
+/// the DT supplies `apple,sram-keep`). At the commit macOS sends the idle pair, turns the
+/// mailbox's receive off and goes on: no wait on the CPU status.
+const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
+    dma_mask: Some(DmaMask::new::<42>()),
+    check_bootargs_uuid: false,
+    coreanalytics: Ep7::No,
+    sram_backup: Some((0x3a000, 0x66000)),
+    sram_backup_data: true,
+    self_ack_start: true,
+    confirm_ioreg_len: true,
+    register_ack_index: false,
+    commit_cpu_down: false,
 };
 
 impl Drop for PmpDriver {
@@ -1085,12 +1161,15 @@ kernel::of_device_table!(
     OF_TABLE,
     <PmpDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,t8112-pmp-v2"), &HW_CFG_T8112),
         (of::DeviceId::new(c"apple,t8122-pmp-v2"), &HW_CFG_T8122),
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &HW_CFG_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &HW_CFG_T8140),
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &HW_CFG_T8142),
         (of::DeviceId::new(c"apple,t6041-pmp-v2"), &HW_CFG_T6041),
         (of::DeviceId::new(c"apple,t6050-pmp-v2"), &HW_CFG_T6050),
+        (of::DeviceId::new(c"apple,t6030-pmp-v2"), &HW_CFG_T6030),
+        (of::DeviceId::new(c"apple,t6020-pmp-v2"), &HW_CFG_T6020),
         (of::DeviceId::new(c"apple,t6000-pmp-v2"), &HW_CFG_DEFAULT),
     ]
 );

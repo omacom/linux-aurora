@@ -96,7 +96,8 @@ config USB4_APPLE_DPIN_KUNIT_TEST
 	help
 	  Test Apple DP-IN display handoff decisions against the legacy rules.
 	  Check retry, sleep, teardown and host policy trace equivalence with
-	  the pre-extraction driver, including unqualified SoC exclusions.
+	  the pre-extraction driver, and the DP IN policy a router description
+	  and its connector wiring select.
 	  The tests use no live Apple devices or hardware register access.
 
 endif # USB4

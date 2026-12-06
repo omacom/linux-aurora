@@ -109,6 +109,8 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct G18DrmConfig {
     /// Admit compute commands (module parameter `g18_admit_compute`, default 1).
+    /// When enabled, GET_PARAMS advertises
+    /// `DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES`.
     pub(crate) admit_compute: bool,
     /// Admit exactly the native 4x MSAA render set (module parameter
     /// `g18_admit_msaa4`, default 1; msaa163). Off refuses every
@@ -119,6 +121,17 @@ pub(crate) struct G18DrmConfig {
     /// feature unadvertised and refuses the flag, so Mesa keeps refusing
     /// draws whose programs need a thread-private frame.
     pub(crate) admit_graphics_scratch: bool,
+}
+
+/// Feature bit for the G18 compute resource suffix
+/// (`DRM_ASAHI_COMPUTE_G18_RESOURCES`). Advertised when the G18 DRM adapter
+/// admits compute commands, and omitted when compute is disabled.
+pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        uapi::DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES as u64
+    } else {
+        0
+    }
 }
 
 pub(crate) struct G18DrmGpu {
@@ -201,6 +214,7 @@ impl gpu::Gpu for G18DrmGpu {
         if self.config.admit_graphics_scratch {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
+        params.features |= compute_resources_feature(self.config.admit_compute);
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
         Ok(())
@@ -367,12 +381,21 @@ const DEVICE_DEPTH: usize = 256;
 /// The shortest time between two reports of a failed asynchronous job.
 const FAILURE_REPORT_INTERVAL: Delta = Delta::from_millis(1000);
 
+/// Retains a job's VM and active-job mapping guard until destruction runs off
+/// the job worker via [`crate::cleanup::Deferred`]. `vm_job` drops before `vm`
+/// so deferred unmaps drain while the VM handle is still held.
+struct JobMappingGuard {
+    _vm_job: Option<mmu::VmJobGuard>,
+    vm: mmu::Vm,
+}
+
 /// One accepted submission. Dropping it signals its output fence.
 struct G18Job {
     runtime: Arc<dyn G18DrmRuntime>,
     submit_lock: Arc<Mutex<()>>,
-    vm: mmu::Vm,
-    vm_job: Option<mmu::VmJobGuard>,
+    /// VM and mapping guard, released asynchronously on `aurora-ts-cleanup` so
+    /// the job worker never takes VM reservations or runs GEM teardown inline.
+    mapping: Option<crate::cleanup::Deferred<JobMappingGuard>>,
     commands: KVec<Admitted>,
     /// Set for a submission without outputs: its ioctl waits for the job
     /// and returns this (0 or a negative errno).
@@ -390,9 +413,9 @@ struct G18Job {
 impl G18Job {
     fn run(mut job: KBox<Self>, jobs: &JobQueue) {
         let result = job.execute();
-        // Release the mappings before the fence signals, as a synchronous
-        // submit did.
-        job.vm_job = None;
+        // Hand the mapping guard and VM reference to deferred cleanup before
+        // signalling the fence, without taking VM reservations on the worker.
+        job.mapping = None;
         match (&job.result, result) {
             (Some(slot), result) =>
                 slot.store(result.err().map_or(0, |error| error.to_errno()), Ordering::Release),
@@ -427,7 +450,8 @@ impl G18Job {
             if status < 0 { return Err(Error::from_errno(status)); }
         }
         let _serialized = self.submit_lock.lock();
-        if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
+        let vm = &self.mapping.as_ref().ok_or(EIO)?.vm;
+        if vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
         // An empty command buffer is a synchronization-only submission.
         // Never manufacture a hardware job or relax hardware retirement checks.
@@ -439,20 +463,20 @@ impl G18Job {
         // starts, so every barrier (an earlier command of this submission, or
         // any earlier submission) has completed when its waiter begins.
         for command in self.commands.drain_all() {
-            if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
+            if vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
             if self.runtime.is_crashed() { return Err(ENODEV); }
             // Without job stage ticks, the CPU bracket `[t0, t1]` around the
             // job bounds every stage: starts get t0, ends get t1.
             let t0 = counter_ticks();
             match command {
                 Admitted::Render(render, slots) => {
-                    let retired = self.runtime.submit_render(&self.vm, &render)?;
+                    let retired = self.runtime.submit_render(vm, &render)?;
                     let t1 = counter_ticks();
                     slots.publish(retired.stage_ticks.unwrap_or([t0, t1, t0, t1]),
                         counter_frequency());
                 }
                 Admitted::Compute(command, slots) => {
-                    let retired = self.runtime.submit_compute(&self.vm, &command)?;
+                    let retired = self.runtime.submit_compute(vm, &command)?;
                     let t1 = counter_ticks();
                     let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
                     slots.publish([start, end, 0, 0], counter_frequency());
@@ -733,9 +757,13 @@ impl queue::Queue for G18Queue {
             };
             let inputs = publication.input_fences()?;
             let (vm_job, commands) = self.prepare(cmdbuf_raw, objects)?;
-            Ok((slot, result, inputs, vm_job, commands))
+            let mapping = crate::cleanup::Deferred::new(JobMappingGuard {
+                _vm_job: vm_job,
+                vm: self.vm.clone(),
+            })?;
+            Ok((slot, result, inputs, mapping, commands))
         })();
-        let (slot, result, inputs, vm_job, commands) = match accepted {
+        let (slot, result, inputs, mapping, commands) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 drop(room);
@@ -753,7 +781,7 @@ impl queue::Queue for G18Queue {
         let comm = unsafe { (*task.as_ptr()).comm }.map(|c| c as u8);
         let job = |fence| slot.write(G18Job {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            vm: self.vm.clone(), vm_job, commands, result: result.clone(), inputs,
+            mapping: Some(mapping), commands, result: result.clone(), inputs,
             fence, queue_failed: self.failed.clone(),
             submission: submission_id, pid: task.pid(), comm,
         });

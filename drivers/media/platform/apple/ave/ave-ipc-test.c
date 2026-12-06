@@ -933,21 +933,29 @@ static void ave_ipc_test_drain_log(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(*t_slot(ave, r, 3)), 1ULL);
 	KUNIT_EXPECT_EQ(test, r->consumer, 3);
 
-	/* Below the window, then a NULL line; the index wraps. */
-	t_fw_post(ave, AVE_RING_LOG, 3, T_FW_BASE - 0x100, 0x10);
-	t_fw_post(ave, AVE_RING_LOG, 0, 0, 0x10);
+	/* 64-bit oversized line length (BIT_ULL(32)) clamps cleanly too. */
+	t_fw_post(ave, AVE_RING_LOG, 3,
+		  T_FW_BASE + T_IPC_BYTES - AVE_LOG_LINE_MAX, BIT_ULL(32));
 	ave_ipc_drain_log(ave);
-	KUNIT_EXPECT_EQ(test, r->consumer, 1);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(*t_slot(ave, r, 3)),
 			(u64)AVE_LOG_SLOT_FREE);
+	KUNIT_EXPECT_EQ(test, r->consumer, 0);
+
+	/* Below the window, then a NULL line; the index wraps. */
+	t_fw_post(ave, AVE_RING_LOG, 0, T_FW_BASE - 0x100, 0x10);
+	t_fw_post(ave, AVE_RING_LOG, 1, 0, 0x10);
+	ave_ipc_drain_log(ave);
+	KUNIT_EXPECT_EQ(test, r->consumer, 2);
 	KUNIT_EXPECT_EQ(test, le64_to_cpu(*t_slot(ave, r, 0)),
+			(u64)AVE_LOG_SLOT_FREE);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(*t_slot(ave, r, 1)),
 			(u64)AVE_LOG_SLOT_FREE);
 
 	/* A full ring is read once round, not forever. */
 	for (unsigned int n = 0; n < 4; n++)
 		t_fw_post(ave, AVE_RING_LOG, n, T_FW_BASE + T_MSG_OFF, 5);
 	ave_ipc_drain_log(ave);
-	KUNIT_EXPECT_EQ(test, r->consumer, 1);
+	KUNIT_EXPECT_EQ(test, r->consumer, 2);
 	t_canary_intact(test, ave);
 
 	/* No TERMINAL channel: nothing to read. */
@@ -1097,6 +1105,122 @@ static void ave_ipc_test_smalloc_huge(struct kunit *test)
 			0ULL);
 }
 
+/*
+ * Ring slot word 1 is 64-bit: any non-zero upper 32 bits must be rejected
+ * rather than silently truncated to u32 on IO acks, T2H messages, or
+ * SHAREDMALLOC requests.
+ */
+static void ave_ipc_test_ring_len_high_bits(struct kunit *test)
+{
+	struct ave_ring *r;
+	struct ave_dev *ave;
+	struct t_ipc ti;
+	u64 good, addr;
+	u32 len;
+
+	/* Direct ave_ring_recv(): > U32_MAX fails without advancing indices. */
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1, T_IPC_BYTES);
+	ave = ti.ave;
+	t_rings(ave);
+	r = &ave->ring[AVE_RING_T2H];
+	t_fw_post(ave, AVE_RING_T2H, 0, T_FW_BASE + T_MSG_OFF, BIT_ULL(32) | 0x40);
+	KUNIT_EXPECT_EQ(test, ave_ring_recv(ave, r, &addr, &len), -EPROTO);
+	KUNIT_EXPECT_EQ(test, r->consumer, 0);
+	KUNIT_EXPECT_EQ(test, r->producer, -1);
+
+	/* IO ack with slot[1] = BIT_ULL(32) must not truncate to len == 0. */
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1, T_IPC_BYTES);
+	ave = ti.ave;
+	good = T_FW_BASE + ti.t->scalar_offset + 2 * AVE_IPC_SCALAR_BYTES;
+	t_rings(ave);
+	ave->unacked = BIT(AVE_BUF_SCALAR(2));
+	KUNIT_ASSERT_EQ(test, ave_ring_send(ave, &ave->ring[AVE_RING_IO], good, 0x40), 0);
+	t_fw_post(ave, AVE_RING_IO, 0, good, BIT_ULL(32));
+	KUNIT_EXPECT_EQ(test, ave_ipc_poll_once(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ave->unacked, (u32)BIT(AVE_BUF_SCALAR(2)));
+
+	/* T2H reply with slot[1] = BIT_ULL(32) | 0x40 must not dispatch. */
+	t_msg_init(test, &ti);
+	ave = ti.ave;
+	t_fw_post(ave, AVE_RING_T2H, 0, T_FW_BASE + T_MSG_OFF, BIT_ULL(32) | 0x40);
+	KUNIT_EXPECT_EQ(test, ave_ipc_poll_once(ave), -EPROTO);
+	KUNIT_EXPECT_NULL(test, memchr_inv(ave->msg, 0x5a, sizeof(ave->msg)));
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_OPEN], 1);
+
+	/* SHAREDMALLOC request with slot[1] = BIT_ULL(32) | SZ_4K must fail. */
+	t_pool_init(test, &ti);
+	ave = ti.ave;
+	memset(ave->ring, 0, sizeof(ave->ring));
+	t_ring(ave, AVE_RING_SMALLOC, 0x800, 4, 3, true);
+	t_fw_post(ave, AVE_RING_SMALLOC, 0, 0, BIT_ULL(32) | SZ_4K);
+	KUNIT_EXPECT_EQ(test, ave_ipc_serve_smalloc(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(t_slot(ave, &ave->ring[AVE_RING_SMALLOC], 0)[0]),
+			0ULL);
+	t_canary_intact(test, ave);
+}
+
+/*
+ * Unknown channel descriptors (including dir == 0 channels initialized by the
+ * host) must not overlap known or other unknown rings, and a failed parse must
+ * not leave ave->ring[] partially populated.
+ */
+static void ave_ipc_test_channels_unknown_overlap_and_rollback(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct t_ipc ti;
+	__le64 *t2h_slot;
+	const u64 sentinel = 0x1122334455667788ULL;
+
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1, T_IPC_BYTES);
+	ave = ti.ave;
+	ave->channel_bytes = ti.t->hello[1];
+	t_table_6070(ave);
+
+	/* Unknown dir==0 DEBUG overlapping IO_T2H must be rejected untouched. */
+	t2h_slot = ave->ipc.cpu + AVE_IPC_CHANNEL_OFF + 0x9380;
+	*t2h_slot = cpu_to_le64(sentinel);
+	put_unaligned_le64(t_chan_addr(0x9380), t_desc(ave, 2) + AVE_CHAN_DESC_ADDR);
+	KUNIT_EXPECT_EQ(test, ave_ipc_parse_channels(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(*t2h_slot), sentinel);
+	KUNIT_EXPECT_EQ(test, ave->ring[AVE_RING_IO].slots, 0U);
+	KUNIT_EXPECT_EQ(test, ave->ring[AVE_RING_T2H].slots, 0U);
+
+	/* Unknown dir==0 BUF_H2T overlapping TERMINAL must be rejected. */
+	t_table_6070(ave);
+	put_unaligned_le64(t_chan_addr(0x700), t_desc(ave, 3) + AVE_CHAN_DESC_ADDR);
+	KUNIT_EXPECT_EQ(test, ave_ipc_parse_channels(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ave->ring[AVE_RING_LOG].slots, 0U);
+
+	/* Unknown dir==1 BUF_T2H overlapping IO_T2H must be rejected. */
+	t_table_6070(ave);
+	put_unaligned_le64(t_chan_addr(0x9380), t_desc(ave, 4) + AVE_CHAN_DESC_ADDR);
+	KUNIT_EXPECT_EQ(test, ave_ipc_parse_channels(ave), -EPROTO);
+
+	/* Partial failure on descriptor 1 must not leave descriptor 0 in ave->ring[]. */
+	t_channels_init(test, &ti);
+	ave = ti.ave;
+	put_unaligned_le32(0, t_desc(ave, 1) + AVE_CHAN_DESC_SLOTS);
+	KUNIT_EXPECT_EQ(test, ave_ipc_parse_channels(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ave->ring[AVE_RING_IO].slots, 0U);
+	KUNIT_EXPECT_EQ(test, ave->ring[AVE_RING_T2H].slots, 0U);
+	t_canary_intact(test, ave);
+}
+
+/* Shared-memory allocations must stay within ave->ipc.size even if pool metadata exceeds it. */
+static void ave_ipc_test_smalloc_window_cap(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct t_ipc ti;
+	u64 addr;
+
+	t_pool_init(test, &ti);
+	ave = ti.ave;
+	ti.t->smalloc_bytes = T_POOL_BYTES + SZ_64K;
+	KUNIT_EXPECT_EQ(test, ave_smalloc_get(ave, T_POOL_BYTES + SZ_4K, &addr), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_smalloc_get(ave, T_POOL_BYTES, &addr), 0);
+	t_canary_intact(test, ave);
+}
+
 static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_hello_9003),
 	KUNIT_CASE(ave_ipc_test_negotiate_bad_hello),
@@ -1118,6 +1242,9 @@ static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_smalloc_slots),
 	KUNIT_CASE(ave_ipc_test_serve_smalloc),
 	KUNIT_CASE(ave_ipc_test_smalloc_huge),
+	KUNIT_CASE(ave_ipc_test_ring_len_high_bits),
+	KUNIT_CASE(ave_ipc_test_channels_unknown_overlap_and_rollback),
+	KUNIT_CASE(ave_ipc_test_smalloc_window_cap),
 	{}
 };
 

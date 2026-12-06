@@ -111,14 +111,12 @@ int apple_dart_cio_check(struct apple_dart_cio *s, bool quiesced)
 }
 EXPORT_SYMBOL_GPL(apple_dart_cio_check);
 
-int apple_dart_cio_prepare(struct apple_dart_cio *s)
+static int apple_dart_cio_prepare_common(struct apple_dart_cio *s)
 {
 	struct apple_dart *dart;
 	unsigned long flags;
 	int ret;
 
-	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
-		return -EINVAL;
 	dart = s->dart;
 	ret = pm_runtime_resume_and_get(dart->dev);
 	if (ret < 0)
@@ -153,7 +151,22 @@ int apple_dart_cio_prepare(struct apple_dart_cio *s)
 		pm_runtime_put(dart->dev);
 	return ret;
 }
+
+int apple_dart_cio_prepare(struct apple_dart_cio *s)
+{
+	if (!s || !s->owner || pm_suspend_target_state != PM_SUSPEND_MEM)
+		return -EINVAL;
+	return apple_dart_cio_prepare_common(s);
+}
 EXPORT_SYMBOL_GPL(apple_dart_cio_prepare);
+
+int apple_dart_cio_prepare_runtime(struct apple_dart_cio *s)
+{
+	if (!s || !s->owner)
+		return -EINVAL;
+	return apple_dart_cio_prepare_common(s);
+}
+EXPORT_SYMBOL_GPL(apple_dart_cio_prepare_runtime);
 
 static int apple_dart_cio_gapf(struct apple_dart_cio *s, bool on)
 {
@@ -335,6 +348,21 @@ int apple_dart_cio_on(struct apple_dart_cio *s)
 	 */
 	if (s->dart->full_errors && s->saved.common.version == DART_CIO_VERSION_T6050)
 		apple_dart_t8110_enable_errors(s->dart);
+	/*
+	 * A display DART whose firmware left clock protection off before sleep
+	 * only needed it raised for restore; drop it back before reopening so a
+	 * release failure keeps the DART closed (matching finish()'s contract)
+	 * and later consumer power-downs of the shared PMGR domain do not fault.
+	 */
+	if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {
+		ret = apple_dart_cio_gapf(s, false);
+		if (ret) {
+			dev_err(s->dart->dev,
+				"CIO DART slice %u release failed: %d\n",
+				s->slice, ret);
+			return ret;
+		}
+	}
 	/* Updates that came after the restore's flush are flushed; requesters still wait. */
 	ret = apple_dart_cio_reopen(s);
 	if (ret) {

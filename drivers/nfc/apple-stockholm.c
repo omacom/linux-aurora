@@ -1324,6 +1324,7 @@ static int stockholm_probe(struct spmi_device *sdev)
 
 static const struct of_device_id stockholm_of_match[] = {
 	{ .compatible = "apple,stockholm-nci", .data = &stockholm_model96 },
+	{ .compatible = "apple,t8103-stockholm-spmi", .data = &stockholm_model_b2 },
 	{ .compatible = "apple,t6000-stockholm-spmi", .data = &stockholm_model_b2 },
 	{ .compatible = "apple,t8112-stockholm-spmi", .data = &stockholm_model_b2 },
 	{}

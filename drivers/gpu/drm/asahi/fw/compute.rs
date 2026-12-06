@@ -104,7 +104,7 @@ pub(crate) mod raw {
 #[derive(Debug)]
 pub(crate) struct RunCompute {
     pub(crate) notifier: Arc<GpuObject<event::Notifier::ver>>,
-    pub(crate) preempt_buf: GpuArray<u8>,
+    pub(crate) preempt_buf: crate::queue::PreemptBuf,
     pub(crate) micro_seq: microseq::MicroSequence,
     pub(crate) vm_bind: mmu::VmBind,
     pub(crate) timestamps: Arc<GpuObject<job::JobTimestamps>>,

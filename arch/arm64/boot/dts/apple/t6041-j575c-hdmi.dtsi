@@ -19,6 +19,17 @@
 		dcpext0 = &dcpext0;
 	};
 
+	/*
+	 * disp0's first clock in the boot loader's device tree, matching
+	 * sibling T6041 boards (t6041-j614c-j616c.dtsi) and T6040.
+	 */
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "disp0";
+	};
+
 	reserved-memory {
 		/* Filled by the boot loader, as dcpext1's (t6041-j575c-usbc.dtsi). */
 		dcpext0_text: dcpext0-text {
@@ -92,4 +103,8 @@
 	apple,dptx-phy = <4>;
 	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
 	memory-region-names = "text", "data", "heap";
+};
+
+&dcp {
+	clocks = <&clk_disp0>;
 };

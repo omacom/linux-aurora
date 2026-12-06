@@ -135,6 +135,7 @@ typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static unsigned errs, armed;
 #define dev_err(d, ...) ((void)(d), errs++)
 #define AV_AUDIOSRV_REPLACE_MS 1000
@@ -149,13 +150,14 @@ static struct lock *lock_take(struct lock *l) {assert(!l->held); l->held = 1; ta
 static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
 #define guard(type) struct lock *_g __attribute__((cleanup(lock_drop))) = lock_take
 #define scoped_guard(type, l) \
-    for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l), *_once = _guard; \
-         _once; _once = NULL)
+    for (bool once = true; once; once = false) \
+        for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l); \
+             once; once = false)
 struct apple_epic_service {bool torndown; unsigned pins;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
-    struct lock srv_rwsem, plug_lock;
-    struct apple_epic_service *srv;
+    struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
+    struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;
@@ -173,6 +175,7 @@ static bool dcp_audiosrv_native_link(struct device *dev) {(void)dev; return nati
 static bool dcp_is_v14_7_external(const struct apple_dcp *dcp) {(void)dcp; return false;}
 static bool iomfb_v14_7_external_powered(struct apple_dcp *dcp) {(void)dcp; return true;}
 static bool dcp_is_v27_external(const struct apple_dcp *dcp) {(void)dcp; return v27;}
+static bool dcp_is_iboot_audio(const struct apple_dcp *dcp) {(void)dcp; return false;}
 static void av_v27_start(struct apple_dcp *dcp, struct apple_epic_service *srv) {(void)dcp; assert(srv->pins); v27_starts++;}
 static void dcpaud_connect(struct platform_device *pdev, bool plugged) {(void)pdev; (void)plugged; connects++;}
 static void dcpaud_disconnect(struct platform_device *pdev) {(void)pdev; disconnects++;}

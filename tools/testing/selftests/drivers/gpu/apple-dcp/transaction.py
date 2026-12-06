@@ -88,7 +88,7 @@ def controls(ROOT):
     static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
     static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
-    static int xbar_error,xbar_calls;
+    static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
     static int mux_control_select(struct mux_control *m,unsigned n) { (void)m;(void)n;return 0; }
     static void dpavservep_detach(struct apple_dcp *d) { (void)d; }
@@ -98,7 +98,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static unsigned int __attribute__((unused)) dcp_hybrid_fails;
     static void dcp_firmware_metadata_connection(struct apple_dcp *d,unsigned n,bool c) { (void)d;(void)n;(void)c; }
     static bool dcp_typec_keep_order(void) { return false; }
-    static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
+    static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static int connect_calls;
     static int dcp_dptx_connect_oob(void *dev,unsigned n) { (void)dev;(void)n;connect_calls++;display.external_cable=true;display.dptxport[0].connected=true;display.typec_cable_connected=true;connector.connected=true;return 0; }
@@ -119,9 +119,11 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     #ifndef DCP_IOMFB_METHODS_H17P_EXTERNAL
     #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
     #endif
-    /* T6030 external processors (dcp->external_native) are not in these scenarios. */
-    static void __attribute__((unused)) dcp_external_sink_irq(struct apple_dcp *d) { (void)d;assert(!"T6030 external sink IRQ"); }
+    /* A connected sink's IRQ_HPD goes to the firmware's DPTX port; these scenarios only count it. */
+    static int sink_irqs;
+    static void __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++; }
     static bool __attribute__((unused)) iomfb_v14_7_external_failed(struct apple_dcp *d) { (void)d;assert(!"T6030 external state");return false; }
+    static void __attribute__((unused)) iomfb_m4_ext_idle_release(struct apple_dcp *d) { (void)d; }
     /* fw_compat is UNKNOWN here: never H17P, 14.7 or 26.6. */
     #ifndef DCP_FIRMWARE_H17P
     #define DCP_FIRMWARE_H17P 5
@@ -203,6 +205,20 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       fprintf(stderr,"DP after failed SAFE: ret=%d connects=%d pending=%d wanted=%d hpd=%d\n",ret,connect_calls,port.safe_pending,port.dp_wanted,port.hpd);
       assert(ret<0&&connect_calls==0&&!port.dp_wanted);
      }
+     if(argv[1][0]=='i') {
+      /* A connected sink's IRQ_HPD goes to the firmware's DPTX port, once per request. */
+      struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};
+      struct typec_displayport_data data={.status=DP_STATUS_HPD_STATE};
+      struct typec_mux_state dp={.alt=&alt,.mode=TYPEC_DP_STATE_A,.data=&data};
+      int ret=typec_mux_set(&mux,&dp);
+      fprintf(stderr,"DP: ret=%d connects=%d hpd=%d sink_irqs=%d\n",ret,connect_calls,port.hpd,sink_irqs);
+      assert(ret==0&&port.hpd&&sink_irqs==0);
+      data.status=DP_STATUS_HPD_STATE|DP_STATUS_IRQ_HPD;
+      ret=typec_mux_set(&mux,&dp);
+      fprintf(stderr,"IRQ_HPD: ret=%d sink_irqs=%d\n",ret,sink_irqs);
+      assert(ret==0&&sink_irqs==1);
+      puts("PASS a connected sink's IRQ_HPD is passed to the firmware's DPTX port");
+     }
      if(argv[1][0]=='a') {
       struct altmode alt={.mux=&mux,.adev={.svid=USB_TYPEC_DP_SID}};phy_error=-ETIMEDOUT;
       int ret=typec_altmode_set_mux(&alt,TYPEC_STATE_SAFE,NULL);
@@ -234,6 +250,64 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     check('provider-order-releases-failed-lease',actual,(('release',),))
     check('failed-safe-allows-new-dp-admission',actual,(('dp',),))
     check('altmode-safe-skips-quiescence',actual,(('altmode',),))
+    check('connected-irq-hpd-to-firmware',actual,(('irq',),))
+
+    # Exact production dcp_dptx_sink_irq(): passed-through, reconnect fallback,
+    # disconnect-error stop, and no-link/unavailable guards.
+    sink_irq_unit = r'''
+    #include <assert.h>
+    #include <errno.h>
+    #include <stdbool.h>
+    #include <stdio.h>
+    #include <string.h>
+    #define READ_ONCE(x) (x)
+    #define dev_dbg(...) ((void)0)
+    #define dev_info(...) ((void)0)
+    struct device { int unused; };
+    struct platform_device { struct device dev; };
+    struct apple_epic_service { int id; };
+    struct apple_dptxport { struct apple_epic_service *service; bool available, connected; };
+    struct apple_dcp { struct device *dev; struct apple_dptxport dptxport[1]; };
+    static struct platform_device pdev_inst;
+    static struct platform_device *to_platform_device(struct device *d) { (void)d; return &pdev_inst; }
+    static bool dptx_service_available(struct apple_dptxport *p) { return p->available; }
+    static int sink_irq_error, disconnect_error;
+    static int sink_irq_calls, disconnect_calls, connect_calls;
+    static char seq[16];
+    static void rec(char c) { size_t n = strlen(seq); if (n + 1 < sizeof(seq)) { seq[n] = c; seq[n + 1] = 0; } }
+    static int dptxport_sink_irq(struct apple_epic_service *s) { (void)s; rec('I'); sink_irq_calls++; return sink_irq_error; }
+    static int dcp_dptx_disconnect_oob(struct platform_device *p, unsigned idx) { (void)p; assert(idx == 0); rec('D'); disconnect_calls++; return disconnect_error; }
+    static int dcp_dptx_connect_oob(struct platform_device *p, unsigned idx) { (void)p; assert(idx == 0); rec('C'); connect_calls++; return 0; }
+    ''' + block(dcp, 'void dcp_dptx_sink_irq(') + r'''
+    static void reset(void) { sink_irq_error = disconnect_error = 0; sink_irq_calls = disconnect_calls = connect_calls = 0; seq[0] = 0; }
+    int main(void) {
+     struct apple_epic_service svc = { .id = 1 };
+     struct apple_dcp dcp = { .dev = &pdev_inst.dev, .dptxport = {{ .service = &svc, .available = true, .connected = true }} };
+     /* Passed to firmware: no reconnect. */
+     reset();
+     dcp_dptx_sink_irq(&dcp);
+     assert(sink_irq_calls == 1 && disconnect_calls == 0 && connect_calls == 0 && !strcmp(seq, "I"));
+     /* Firmware refuses/fails call: fall back to disconnect then connect. */
+     reset(); sink_irq_error = -EOPNOTSUPP;
+     dcp_dptx_sink_irq(&dcp);
+     assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 1 && !strcmp(seq, "IDC"));
+     /* Disconnect error stops before reconnect. */
+     reset(); sink_irq_error = -EIO; disconnect_error = -ENODEV;
+     dcp_dptx_sink_irq(&dcp);
+     assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 0 && !strcmp(seq, "ID"));
+     /* Early guards: missing service, unavailable service, or disconnected link. */
+     reset(); dcp.dptxport[0].service = NULL;
+     dcp_dptx_sink_irq(&dcp);
+     dcp.dptxport[0].service = &svc; dcp.dptxport[0].available = false;
+     dcp_dptx_sink_irq(&dcp);
+     dcp.dptxport[0].available = true; dcp.dptxport[0].connected = false;
+     dcp_dptx_sink_irq(&dcp);
+     assert(sink_irq_calls == 0 && disconnect_calls == 0 && connect_calls == 0 && seq[0] == 0);
+     puts("PASS dcp_dptx_sink_irq passes IRQ_HPD to firmware and falls back to reconnect on error");
+     return 0;
+    }
+    '''
+    check('dcp-sink-irq-fallback', sink_irq_unit)
 
     # Real pthread fabric/consumer mutexes. Pause the SAFE actor after its actual
     # DCP prepare has returned and released its locks, before any set callback.
@@ -373,7 +447,7 @@ def probe(root):
     unit = quiesce.make_unit(root)
     unit = unit.replace(block(unit, 'int main('), block(unit, 'int main(').replace('int main(', 'int __attribute__((unused)) prior_main(', 1), 1)
     unit = unit.replace('struct tipd_data {', 'struct fwnode_handle;\nstruct tipd_data { unsigned irq_mask1; int (*init)(struct tps6598x *); int (*switch_power_state)(struct tps6598x *, int); int (*register_port)(struct tps6598x *, struct fwnode_handle *); bool (*read_data_status)(struct tps6598x *); bool (*read_power_status)(struct tps6598x *); int (*connect)(struct tps6598x *,u32); void (*ready)(struct tps6598x *); void *irq_handler;')
-    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup; u32 status; bool (*sleep_event)(struct tps6598x *);')
+    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup,h17_display; u32 status; bool (*sleep_event)(struct tps6598x *);')
     helpers = r"""
 #undef dev_err
 #define dev_err(...) ((void)0)
@@ -383,6 +457,8 @@ def probe(root):
 #define TPS_MODE_DBMA 3
 #define TPS_REG_VID 0
 #define TPS_REG_INT_MASK1 1
+#define APPLE_CD_REG_INT_POWER_STATUS_UPDATE (1ULL << 9)
+#define APPLE_CD_REG_INT_STATUS_UPDATE (1ULL << 8)
 #define TPS_STATUS_PLUG_PRESENT 1
 #define GPIOD_OUT_LOW 0
 #include <stdint.h>
@@ -427,6 +503,7 @@ static void queue_delayed_work(int wq,int *work,unsigned delay) { (void)wq;(void
 static bool device_property_read_bool(void *d,const char *p) { (void)d;(void)p;return false; }
 static void tipd_debugfs_register(struct tps6598x *t) { (void)t; }
 static void tipd_port_list_add(struct tps6598x *t) { (void)t; }
+static void cd321x_replug_kept_attach(struct tps6598x *t) { (void)t; }
 static int register_port(struct tps6598x *t,struct fwnode_handle *f) { (void)t;(void)f;return register_error; }
 static bool read_data_status(struct tps6598x *t) { (void)t;return true; }
 static int connect(struct tps6598x *t,u32 status) { (void)t;(void)status;return connect_error; }
@@ -437,7 +514,12 @@ static int __attribute__((unused)) tipd_boot_power_on(struct tps6598x *t,u32 *s)
 """
     helpers += '\n#define of_machine_is_compatible(name) (!strcmp((name), \"apple,t8140\"))\n#define BIT_ULL(n) (1ULL << (n))\n#define SN201202X_INT_DP_SID_UPDATE BIT_ULL(37)\n'
     helpers += block(core, 'static bool cd321x_uses_dp_sid(') + '\n' + block(core, 'static u64 cd321x_irq_mask(') + '\n'
+    helpers += ''.join(line + '\n' for line in core.splitlines() if line.startswith('#define TIPD_PROBE_READ_'))
+    helpers += block(core, 'static int tipd_read_plug_state(') + '\n'
     unit += helpers + block(core, 'int tipd_init(') + r"""
+static int power_reads_failing;
+static bool flaky_power_status(struct tps6598x *t) { (void)t;return !(power_reads_failing&&power_reads_failing--); }
+static void ready(struct tps6598x *t) { (void)t; }
 static void probe_initial(struct cd321x *c) {
  initial(c);ordinary_port=true;phy_provider.safe_after_role=true;c->tps.irq=1;data.register_port=register_port;data.read_data_status=read_data_status;data.read_power_status=tps6598x_read_power_status;data.connect=connect;
  connect_error=irq_error=register_error=node_puts=mux_get_error=0;
@@ -461,6 +543,14 @@ int main(void) {
  assert(tipd_init(&c.tps)==-ENODEV&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0&&node_puts==1);
  probe_initial(&c);register_error=-EIO;
  assert(tipd_init(&c.tps)==-EIO&&reset_calls==0&&stops==0&&phy_calls==0&&unregisters==0);
+ /* A plug present at probe whose status reads fail: retried, then left to ->ready() where there is one */
+ probe_initial(&c);data.read_power_status=flaky_power_status;power_reads_failing=2;data.ready=NULL;
+ assert(!tipd_init(&c.tps)&&!power_reads_failing);
+ probe_initial(&c);data.read_power_status=flaky_power_status;power_reads_failing=100;data.ready=NULL;
+ assert(tipd_init(&c.tps)==-EINVAL);
+ probe_initial(&c);data.read_power_status=flaky_power_status;power_reads_failing=100;data.ready=ready;
+ assert(!tipd_init(&c.tps)&&!(c.tps.status&TPS_STATUS_PLUG_PRESENT));
+ data.ready=NULL;power_reads_failing=0;
  puts("PASS actual probe rollback preserves primary errors, blocks reset after SAFE/role/registration errors and resets only a patched controller");
 }
 """

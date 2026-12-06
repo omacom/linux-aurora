@@ -40,10 +40,12 @@
 /*
  * After its sleep request, the enclave has gone down: DEV_DISABLE where its firmware sets
  * it, or its actual state at 0. The M1's enclave never sets DEV_DISABLE (measured on J313).
+ * T6020's does, and its actual state may read 0 before that.
  */
 static bool sep_ps_down(u32 state)
 {
-	return (state & SEP_PS_DEV_DISABLE) || !FIELD_GET(SEP_PS_ACTUAL, state);
+	return (state & SEP_PS_DEV_DISABLE) ||
+	       (!apple_sleep_sep_dev_disable() && !FIELD_GET(SEP_PS_ACTUAL, state));
 }
 
 /* One-shot precommit test: no SLEEP request or commit coprocessor stop. */

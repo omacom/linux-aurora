@@ -131,7 +131,8 @@ static int apple_pmu_rtc_counter(struct apple_pmu_rtc *rtc, u64 *ticks)
 /* Return the offset in 1/65536 second units, matching the PMU counter. */
 static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 {
-	u64 offset = 0;
+	__le64 raw = 0;
+	u64 offset;
 	size_t bytes;
 	void *value;
 
@@ -143,9 +144,9 @@ static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 		kfree(value);
 		return -EINVAL;
 	}
-	memcpy(&offset, value, bytes);
+	memcpy(&raw, value, bytes);
 	kfree(value);
-	offset = le64_to_cpu(offset);
+	offset = le64_to_cpu(raw);
 	if (rtc->hw->offset_in_seconds) {
 		if (offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
 			return -ERANGE;
@@ -268,18 +269,39 @@ static int apple_pmu_rtc_start_alarm(struct apple_pmu_rtc *rtc)
 	return error;
 }
 
-static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator)
+static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
+					const s64 *epoch)
 {
-	u64 counter;
+	u64 counter, delta;
+	s64 off, now, alarm_sec;
 	int error;
 
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
-	counter >>= APPLE_PMU_RTC_HZ_SHIFT;
-	if (comparator <= counter)
+	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
-	if (comparator - counter > rtc->hw->max_delay)
+	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (delta <= rtc->hw->max_delay)
+		return 0;
+	/*
+	 * Fractional counter+offset carry shifts read_time() up by at most one
+	 * second relative to (counter >> 16) + (offset >> 16), so only a
+	 * comparator at max_delay + 1 on a sub-second-offset PMU needs the
+	 * offset to check against read_time() + max_delay.
+	 */
+	if (rtc->hw->offset_in_seconds || delta > (u64)rtc->hw->max_delay + 1)
+		return -ERANGE;
+	if (epoch) {
+		off = *epoch;
+	} else {
+		error = apple_pmu_rtc_offset(rtc, &off);
+		if (error)
+			return error;
+	}
+	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
+	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (alarm_sec - now > rtc->hw->max_delay)
 		return -ERANGE;
 	return 0;
 }
@@ -330,7 +352,7 @@ static int apple_pmu_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	deadline = rtc_tm_to_time64(&alarm->time) - (epoch >> APPLE_PMU_RTC_HZ_SHIFT);
 	if (deadline < 0 || deadline > U32_MAX)
 		return -ERANGE;
-	error = apple_pmu_rtc_validate_alarm(rtc, deadline);
+	error = apple_pmu_rtc_validate_alarm(rtc, deadline, &epoch);
 	if (error)
 		return error;
 	error = apple_pmu_rtc_stop_alarm(rtc);
@@ -367,7 +389,7 @@ static int apple_pmu_rtc_alarm_enable(struct device *dev, unsigned int enable)
 				 &comparator, sizeof(comparator));
 	if (error)
 		return error;
-	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator));
+	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
 	return error ?: apple_pmu_rtc_start_alarm(rtc);
 }
 
@@ -420,9 +442,13 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 					 &comparator, sizeof(comparator));
 	if (error)
 		return error;
-	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM) &&
-	    !apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator)))
-		return 0;
+	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM)) {
+		error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
+		if (!error)
+			return 0;
+		if (error != -ETIME && error != -ERANGE)
+			return error;
+	}
 	return apple_pmu_rtc_stop_alarm(rtc);
 }
 

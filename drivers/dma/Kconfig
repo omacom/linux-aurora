@@ -97,6 +97,7 @@ config APPLE_ADMAC
 config APPLE_PIODMA
 	tristate "Apple PCIe PIODMA support"
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on PCIE_APPLE || !PCIE_APPLE
 	default m if ARCH_APPLE
 	select DMA_ENGINE
 	select DMA_VIRTUAL_CHANNELS
@@ -105,6 +106,18 @@ config APPLE_PIODMA
 	  controllers. Each engine provides one memory-to-memory DMA channel
 	  through the DMA engine API. The provider uses the PIODMA-specific
 	  DART stream described by the device tree.
+
+config APPLE_PIODMA_KUNIT_TEST
+	bool "KUnit tests for the Apple PCIe PIODMA stop handling" if !KUNIT_ALL_TESTS
+	depends on APPLE_PIODMA=y && KUNIT=y
+	select IRQ_SIM
+	default KUNIT_ALL_TESTS
+	help
+	  Check, against a register file standing in for the engine, that
+	  a terminated or failed request is held, and that synchronize does
+	  not return, until the engine is seen stopped; that the client of a
+	  failed request is told only then; and that nothing else is started
+	  on an engine that did not stop.
 
 config APPLE_SIO
 	tristate "Apple SIO support"
@@ -129,7 +142,13 @@ config APPLE_SIO_KUNIT_TEST
 	  Also check protocol-9 table order, DMA array counts and ACK failures.
 	  And check that a firmware ACK, NACK or report naming a tag that
 	  is not outstanding, or a channel the device does not have, is
-	  dropped.
+	  dropped; that a reply answers only the request its tag was handed
+	  out for, on that request's endpoint and of its reply type; and
+	  that a call that timed out keeps its tag until its late reply,
+	  which answers nothing else, with calls refused while half the
+	  tags are kept so. Also check that a transfer whose TERMINATE was
+	  refused or not answered keeps its descriptors, and that synchronizing
+	  the channel waits until it is stopped.
 
 config APPLE_SIO_T6030_KUNIT_TEST
 	bool "KUnit tests for the T6030 SIO boot-table check" if !KUNIT_ALL_TESTS

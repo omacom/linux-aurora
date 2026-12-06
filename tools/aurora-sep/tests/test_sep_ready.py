@@ -79,6 +79,13 @@ class SepReadyTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("were not restored", log)
 
+    def test_refused_restore_is_not_ready(self):
+        self.state(touchid="ready", sensor="online",
+                   sensor_attach="attached", restore="refused")
+        rc, log = self.run_ready()
+        self.assertEqual(rc, 1)
+        self.assertIn("enrol the fingerprints again", log)
+
     def attached(self, restore="restored", **attrs):
         self.state(touchid="ready", sensor="online", sensor_attach="attached",
                    restore=restore, **attrs)

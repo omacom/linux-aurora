@@ -11,6 +11,7 @@
 
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef u64 dma_addr_t;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define cmpxchg(p, old, v) __sync_val_compare_and_swap(p, old, v)

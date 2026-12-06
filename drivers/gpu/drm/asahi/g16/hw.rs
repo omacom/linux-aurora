@@ -61,6 +61,8 @@ pub(crate) struct Config {
     pub(crate) hw_ids: &'static [HwId],
     /// Compatible of the original ADT SGX node.
     pub(crate) adt_compatible: &'static [u8],
+    /// Voltage tables in that node's performance states: one for the GPU, or one per cluster.
+    pub(crate) perf_tables: usize,
     /// NUL-terminated compatible of the native display subsystem supplier.
     pub(crate) display_compatible: &'static [u8],
     /// Qualified boot-loader handoffs.
@@ -88,6 +90,13 @@ pub(crate) struct Config {
     pub(crate) host_block_ready: bool,
     /// Whether the TVM gate and firmware warm restart are supported.
     pub(crate) deep_sleep: bool,
+    /// Where a deep sleep stops the firmware.
+    pub(crate) sleep_stop: SleepStop,
+    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
+    /// (G15S, where the stop is left to the commit).
+    pub(crate) sleep_quiet_stop: bool,
+    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
     /// Whether FS->compute cross-engine barriers require `BarrierType::Hold` (type 1), as on G15.
@@ -96,6 +105,29 @@ pub(crate) struct Config {
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
     pub(crate) max_tile_buffer: u32,
+}
+
+/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SleepSram {
+    /// Where the saved range starts.
+    pub(crate) start: usize,
+    /// Bytes saved.
+    pub(crate) save: usize,
+    /// Bytes written back, from `start`.
+    pub(crate) restore: usize,
+}
+
+/// When a deep sleep stops the GPU's firmware and powers its domain off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SleepStop {
+    /// In the sleep's commit, with interrupts off and every refusal behind it. A sleep refused
+    /// before then finds the firmware running; only a real wake restarts it.
+    Commit,
+    /// In `.prepare`, before any other device suspends, as macOS does: the firmware restarts
+    /// warm after every sleep, real or refused.
+    Prepare,
 }
 
 impl Config {
@@ -124,6 +156,7 @@ pub(crate) mod t8132 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t8132",
+        perf_tables: 1,
         display_compatible: b"apple,t8132-display-subsystem\0",
         layouts: &[&FW_25G83, &FW_26B123],
         firmware: &[
@@ -244,6 +277,9 @@ pub(crate) mod t8132 {
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
         deep_sleep: true,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
         supports_render_scs: true,
         cross_engine_hold: false,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
@@ -378,6 +414,7 @@ pub(crate) mod t6030 {
             ..HwId::EXACT
         }],
         adt_compatible: b"gpu,t6030",
+        perf_tables: 1,
         display_compatible: b"apple,t6030-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
@@ -404,8 +441,30 @@ pub(crate) mod t6030 {
         // per-pipe host-block control words cleared before endpoints 0x20/0x21 start.
         host_block_zero_order: &[0, 0x1808, 0x3010],
         host_block_ready: false,
-        deep_sleep: false,
-        supports_render_scs: false,
+        // macOS 27.2 on J516s stops the GPU in its device sleep, before any display request
+        // goes, 4.1 to 4.5 s before the commit: AP and IOP IDLE, the mailbox's receive off, the
+        // PMP's AGX request withdrawn, then the GFX word off. Its wake raises GFX, makes the
+        // request again and takes the firmware's HELLO. The same in all three full records
+        // (s2r-trace ref/t6030-macos-s2r-{entry,wake}-full-{1,2,3}.tsv). There is no TVM gate:
+        // AFR and the GPU PMGR's other blocks are the sleep controller's.
+        //
+        // With the ASC page and sgx hooked as well (lane A, mac-gpustop-1,
+        // ref/t6030-macos-gpu-stop-asc-sgx.tsv): before the idle macOS saves sgx reg[1]
+        // +0x60000..+0x80000, in order, 64 bits at a time; after the idle it clears the ASC's
+        // CPU_CONTROL (never reading CPU_STATUS) before GFX goes off. Its restart writes back
+        // +0x60000..+0x74000 with GFX on, then sets the run bit and takes the firmware's HELLO.
+        // sgx reg[1] is at "sgx" +0xd00000 (ADT /arm-io/sgx reg[1], 0x290d00000).
+        deep_sleep: true,
+        sleep_stop: super::SleepStop::Prepare,
+        sleep_quiet_stop: true,
+        sleep_sram: Some(super::SleepSram {
+            start: 0xd60000,
+            save: 0x20000,
+            restore: 0x14000,
+        }),
+        // Measured on the J516s (18 cores, 27.2): vertex, geometry and fragment ray queries and
+        // 400 acceleration-structure cases with render scratch, no fault or recovery.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
@@ -416,7 +475,7 @@ pub(crate) mod t6030 {
         text_size: 0x60000,
         data_size: 0x134000,
         abi: super::FwAbi::V26B123G15S,
-        initdata: &initdata::G15S_26B123,
+        initdata: Some(&initdata::G15S_26B123),
         scratch: Scratch {
             register: HOST_BLOCK,
             // The G15S scratch window leaves an unmapped guard page at VA +0x14000 while the
@@ -482,7 +541,148 @@ pub(crate) mod t6030 {
     ];
 }
 
-/// The handoff marker aura publishes for the T8132 and T6030 GPUs.
+/// T6031 (G15C, M3 Max) on 26B123: admission only. The handoff, the loaded image, the hardware
+/// identity and the shape of the ADT's performance states are known, and [`LAYOUT`] refuses the
+/// start until the rest is. The 14.x firmware stays with the G15 backend, which needs no handoff
+/// marker.
+///
+/// The image is build b000 of `armfw_g15c.im4p` in Apple's 26B123 restore image, the build a J516c
+/// reports as loaded (LC_UUID 72FEEEBD-EBEE-3556-99FE-9CF5922235F2). Its segments have the G15S
+/// image's sizes and its boot-filled records the same shape. `tools/asahi/agx-firmware-digest.py`
+/// prints the digest from the same file.
+pub(crate) mod t6031 {
+    use super::{Config, FirmwareBuild, FwLayout, HwId, Scratch, FW_26B123, HOST_BLOCK, UPPER};
+
+    pub(crate) const CONFIG: Config = Config {
+        chip_id: 0x6031,
+        gpu_generation: 15,
+        gpu_hal_generation: kernel::uapi::drm_asahi_gpu_hal_generation_DRM_ASAHI_GPU_HAL_LEGACY,
+        gpu_variant: crate::hw::GpuVariant::C,
+        gpu_revision: 0x12,
+        uat_ias: 42,
+        uat_oas: 42,
+        num_clusters: 4,
+        num_cores_per_cluster: 10,
+        // As the G15 backend reads a J516c.
+        hw_ids: &[HwId {
+            version: 0x07041100,
+            counts: 0x0021040a,
+            ..HwId::EXACT
+        }],
+        adt_compatible: b"gpu,t6031",
+        perf_tables: 4,
+        display_compatible: b"apple,t6031-display-subsystem\0",
+        layouts: &[&LAYOUT],
+        firmware: &[FirmwareBuild {
+            name: "Apple GFX 26B123 G15C (build b000, iBoot-filled ranges zeroed)",
+            text_size: LAYOUT.text_size,
+            data_size: LAYOUT.data_size,
+            entropy: &[[0x5c30a, 0x5c3ed]],
+            boot_filled: BOOT_FILLED_B000,
+            text_sha256: [
+                0xa1, 0x58, 0xcd, 0x77, 0x1a, 0x00, 0xe6, 0xb7, 0x40, 0xaa, 0x46, 0x6e, 0xcd, 0x34,
+                0x86, 0x7a, 0xb7, 0xe4, 0x27, 0xf1, 0x9f, 0x27, 0xdc, 0xc7, 0x03, 0x09, 0x0c, 0x65,
+                0xff, 0x3a, 0xe4, 0xa1,
+            ],
+        }],
+        needs_handoff_marker: true,
+        handoff_property: super::G16_HANDOFF_PROPERTY,
+        firmware_compat: &[[27, 2, 0]],
+        prepare_pmp: false,
+        // `ps_gfx` in t6031-pmgr.dtsi.
+        power_offset: 0x110,
+        // Not known on this GPU, and unused while `LAYOUT` refuses the start.
+        fault_banks: 0,
+        axi2af: false,
+        host_block_zero_order: &[],
+        host_block_ready: false,
+        deep_sleep: false,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
+        supports_render_scs: false,
+        cross_engine_hold: true,
+        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+    };
+
+    /// Only what identifies the handoff and the image: the rest of a start is not known.
+    pub(crate) const LAYOUT: FwLayout = FwLayout {
+        name: "26B123 G15C",
+        segment_vas: &[UPPER, UPPER + 0x60000, UPPER + 0x18c000],
+        text_size: 0x60000,
+        data_size: 0x134000,
+        abi: super::FwAbi::V26B123G15S,
+        initdata: None,
+        scratch: Scratch {
+            register: HOST_BLOCK,
+            spans: &[],
+            pointer: 0,
+        },
+        powered: None,
+        // Not taken over from the T6030's 26B123 values: the first two differ between T6030 and
+        // T6031 on 14.x (`g15::board::record`, `g15::hw::t6031`), the third was never compared.
+        unmeasured: &[
+            "how HW data takes the four clusters' voltages and the CS and AFR states",
+            "the compute and render register values that scale with the cluster count",
+            "the host block, fault banks and sleep sequence of this GPU",
+        ],
+        ..FW_26B123
+    };
+
+    /// What iBoot writes into the 26B123 G15C b000 TEXT it loads: the two header fields, the
+    /// values of the 39 boot parameter records from 0x5c30a to 0x5c53b, and the entry count and
+    /// body of the two tunable tables at 0x5c53b and 0x5c813. The same records as on G15S
+    /// and G15G; the tags, lengths and table headers stay in the digest.
+    pub(crate) const BOOT_FILLED_B000: &[(u32, u32)] = &[
+        (0x224, 4),
+        (0x23c, 8),
+        (0x5c312, 8),
+        (0x5c322, 8),
+        (0x5c332, 8),
+        (0x5c342, 8),
+        (0x5c352, 8),
+        (0x5c362, 8),
+        (0x5c372, 8),
+        (0x5c382, 4),
+        (0x5c38e, 1),
+        (0x5c397, 8),
+        (0x5c3a7, 8),
+        (0x5c3b7, 4),
+        (0x5c3c3, 8),
+        (0x5c3d3, 1),
+        (0x5c3dc, 1),
+        (0x5c3e5, 8),
+        (0x5c3f5, 8),
+        (0x5c405, 8),
+        (0x5c415, 8),
+        (0x5c425, 8),
+        (0x5c435, 8),
+        (0x5c445, 8),
+        (0x5c455, 8),
+        (0x5c465, 8),
+        (0x5c475, 8),
+        (0x5c485, 8),
+        (0x5c495, 1),
+        (0x5c49e, 8),
+        (0x5c4ae, 4),
+        (0x5c4ba, 8),
+        (0x5c4ca, 4),
+        (0x5c4d6, 4),
+        (0x5c4e2, 4),
+        (0x5c4ee, 8),
+        (0x5c4fe, 8),
+        (0x5c50e, 1),
+        (0x5c517, 8),
+        (0x5c527, 8),
+        (0x5c537, 4),
+        (0x5c53e, 1),
+        (0x5c53f, 0x2d4),
+        (0x5c816, 1),
+        (0x5c817, 0x2d4),
+    ];
+}
+
+/// The handoff marker aura publishes for the T8132, T6030 and T6031 GPUs.
 pub(crate) const G16_HANDOFF_PROPERTY: &core::ffi::CStr = c"apple,g16-handoff-version";
 
 /// T8122 (G15G), qualified with the C0 image the macOS 27.2 boot chain loads (26B123).
@@ -516,21 +716,21 @@ pub(crate) mod t8122 {
             counts_mask: 0x000fff00,
         }],
         adt_compatible: b"gpu,t8122",
+        perf_tables: 1,
         display_compatible: b"apple,t8122-display-subsystem\0",
         layouts: &[&LAYOUT],
         firmware: &[FirmwareBuild {
-            // GKTS/ECAP-normalized loaded TEXT, measured on the J615 over three boots
-            // (linux#2781, `m3_firmware::T8122_IMAGES_27`): only the two entropy values are
-            // zeroed, which is this backend's normalization with no boot-filled ranges.
-            name: "Apple GFX 26B123 G15G (C0, entropy zeroed)",
+            // 26B123 (macOS 27.2) G15G C0 image with every range iBoot fills zeroed
+            // (`BOOT_FILLED_26B123`), so all T8122 boards and memory sizes share one digest.
+            name: "Apple GFX 26B123 G15G (C0, iBoot-filled ranges zeroed)",
             text_size: LAYOUT.text_size,
             data_size: LAYOUT.data_size,
             entropy: &[[0x60f60, 0x61043]],
-            boot_filled: &[],
+            boot_filled: BOOT_FILLED_26B123,
             text_sha256: [
-                0x74, 0x06, 0xa5, 0x68, 0x34, 0x28, 0x37, 0xa7, 0x9f, 0x22, 0xc0, 0x3f, 0x7d, 0x45,
-                0x7f, 0x9f, 0x9d, 0x3e, 0x08, 0x8c, 0x4b, 0x78, 0xd7, 0x83, 0xe2, 0xdc, 0xad, 0x76,
-                0x71, 0x6f, 0x16, 0xf5,
+                0x65, 0x33, 0xad, 0xc8, 0x74, 0x51, 0x82, 0x8a, 0x96, 0xe2, 0xe2, 0x2e, 0x05, 0x6b,
+                0xcf, 0x12, 0x41, 0xbf, 0xe6, 0x0a, 0xcb, 0x9b, 0x68, 0x9c, 0x93, 0xce, 0x85, 0x06,
+                0x6f, 0x20, 0xb9, 0x98,
             ],
         }],
         needs_handoff_marker: true,
@@ -545,8 +745,15 @@ pub(crate) mod t8122 {
         axi2af: false,
         host_block_zero_order: &super::start_27_2::HOST_BLOCK_ZERO_ORDER,
         host_block_ready: true,
-        deep_sleep: false,
-        supports_render_scs: false,
+        // Defer GPU stop to apple-sleep's commit hook (matching the T8122 m3 runtime): a sleep
+        // refused before commit leaves the firmware running, and ps_gfx has no TVM parent.
+        deep_sleep: true,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
+        // Measured on the J615 (26B123): vertex-, geometry- and fragment-stage ray
+        // queries with render scratch run clean. T6030 is not measured yet.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
@@ -557,7 +764,7 @@ pub(crate) mod t8122 {
         name: "26B123 G15G",
         segment_vas: &[UPPER, UPPER + 0x64000, UPPER + 0x118000],
         data_size: 0xbc000,
-        initdata: &initdata::G15G_26B123,
+        initdata: Some(&initdata::G15G_26B123),
         // The G15 family's 26B123 protocol: the J615 firmware installs root[1] at root + 3
         // pages with 0x403 attributes, the G15S convention, not G16G's.
         abi: super::FwAbi::V26B123G15S,
@@ -566,6 +773,62 @@ pub(crate) mod t8122 {
         powered: None,
         ..FW_26B123
     };
+
+    /// What iBoot writes into the 26B123 G15G C0 TEXT it loads, in TEXT order:
+    /// - the header word at 0x224 and the DATA address at 0x23c;
+    /// - the value of each of the 39 boot parameter records the header at 0x22c places from
+    ///   0x60f60 to 0x61191 (carveout addresses below top of DRAM, per-boot slide, entropy);
+    /// - the entry count and 0x2d4-byte body of the two tunable tables at 0x61191 and 0x61469
+    ///   (described by the SNUT/ZNUT records, total 0x5b0 bytes), which iBoot populates per board.
+    ///
+    /// The tags, lengths and table headers remain covered by the digest.
+    pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
+        (0x224, 4),
+        (0x23c, 8),
+        (0x60f68, 8),
+        (0x60f78, 8),
+        (0x60f88, 8),
+        (0x60f98, 8),
+        (0x60fa8, 8),
+        (0x60fb8, 8),
+        (0x60fc8, 8),
+        (0x60fd8, 4),
+        (0x60fe4, 1),
+        (0x60fed, 8),
+        (0x60ffd, 8),
+        (0x6100d, 4),
+        (0x61019, 8),
+        (0x61029, 1),
+        (0x61032, 1),
+        (0x6103b, 8),
+        (0x6104b, 8),
+        (0x6105b, 8),
+        (0x6106b, 8),
+        (0x6107b, 8),
+        (0x6108b, 8),
+        (0x6109b, 8),
+        (0x610ab, 8),
+        (0x610bb, 8),
+        (0x610cb, 8),
+        (0x610db, 8),
+        (0x610eb, 1),
+        (0x610f4, 8),
+        (0x61104, 4),
+        (0x61110, 8),
+        (0x61120, 4),
+        (0x6112c, 4),
+        (0x61138, 4),
+        (0x61144, 8),
+        (0x61154, 8),
+        (0x61164, 1),
+        (0x6116d, 8),
+        (0x6117d, 8),
+        (0x6118d, 4),
+        (0x61194, 1),
+        (0x61195, 0x2d4),
+        (0x6146c, 1),
+        (0x6146d, 0x2d4),
+    ];
 }
 
 /// Which part of the loaded image a firmware page-table leaf maps.
@@ -594,6 +857,15 @@ pub(crate) enum FwAbi {
 }
 
 impl FwAbi {
+    /// The firmware takes the HAL200-form direct compute launch, the thread-invariant spill
+    /// reservation in word 1 included, on a GPU that reports HAL_LEGACY
+    /// (DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH). The G15 27.2 firmware does: measured on the
+    /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
+    /// launch and does not report it.
+    pub(crate) const fn compute_ti_spill_launch(self) -> bool {
+        matches!(self, Self::V26B123G15S)
+    }
+
     /// Offset of the table installed in root[1] after startup, and the
     /// descriptor attributes the firmware uses for it and the shared L2.
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
@@ -701,8 +973,9 @@ pub(crate) struct FwLayout {
     pub(crate) data_size: u64,
     /// The firmware ABI of the builds this layout holds.
     pub(crate) abi: FwAbi,
-    /// InitData wire layout, including the version word of this firmware image.
-    pub(crate) initdata: &'static super::fw::initdata::Layout,
+    /// InitData wire layout, including the version word of this firmware image; `None` until
+    /// known, which refuses the firmware.
+    pub(crate) initdata: Option<&'static super::fw::initdata::Layout>,
     pub(crate) scratch: Scratch,
     /// Every leaf the boot loader builds in the firmware's own page tables, in VA order, and
     /// the only leaves cold admission accepts (none: the firmware builds its own tree at
@@ -719,6 +992,8 @@ pub(crate) struct FwLayout {
     /// firmware that powers it down while idle; `None` for one that keeps it powered while it
     /// runs. While that byte is 0 the host reads no GPU register.
     pub(crate) powered: Option<usize>,
+    /// What else a start of this firmware needs that is not measured yet, which refuses it.
+    pub(crate) unmeasured: &'static [&'static str],
 }
 
 impl FwLayout {
@@ -731,6 +1006,9 @@ impl FwLayout {
     /// firmware can be started.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = &'static str> {
         [
+            self.initdata
+                .is_none()
+                .then_some("the InitData version, HW data and register map the firmware takes"),
             self.leaves
                 .is_none()
                 .then_some("the leaves the boot loader builds in the firmware page tables"),
@@ -744,6 +1022,7 @@ impl FwLayout {
         ]
         .into_iter()
         .flatten()
+        .chain(self.unmeasured.iter().copied())
     }
 }
 
@@ -756,7 +1035,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     text_size: 0x60000,
     data_size: 0x13c000,
     abi: FwAbi::V25G83,
-    initdata: &super::fw::initdata::V25G83,
+    initdata: Some(&super::fw::initdata::V25G83),
     scratch: T8132_SCRATCH,
     leaves: Some(&[
         Leaves {
@@ -795,6 +1074,7 @@ pub(crate) const FW_25G83: FwLayout = FwLayout {
     start: Start::Wake25G83,
     // The GPU stays powered from START until the firmware stops.
     powered: None,
+    unmeasured: &[],
 };
 
 /// 26B123 (macOS 27.2, also 26B131): __TEXT 0x64000, __DATA 0xd0000 and a __DATA_SHARED_RO
@@ -819,7 +1099,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     text_size: 0x64000,
     data_size: 0xd8000,
     abi: FwAbi::V26B123,
-    initdata: &super::fw::initdata::V26B123,
+    initdata: Some(&super::fw::initdata::V26B123),
     scratch: T8132_SCRATCH,
     // The firmware builds its own tree at start; admit only an empty tree.
     leaves: Some(&[]),
@@ -834,6 +1114,7 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     // the next work, under the PPL handoff lock, and sets this byte to 1 after each power-up
     // and to 0 after each power-down.
     powered: Some(0x648),
+    unmeasured: &[],
 };
 
 /// User VA range reported as `vm_start..vm_end`: 42 bits with the final two pages excluded.
@@ -945,12 +1226,14 @@ pub(crate) mod client {
     // pack at a 40 MiB stride from 0x7080000000 up to the SCS compute records (0x70b8000000),
     // clear of [`DYNAMIC`] and [`SCS_POOLS`] and leaving 7.25 MiB guard above each unit's
     // 32.75 MiB footprint (`0x20c0000`). Every alias is inside Mesa's reserved hole.
-    pub(crate) const EXT_COMPUTE_STRIDE: u64 = 0x02800000;
+    pub(crate) const EXT_COMPUTE_POOL_STRIDE: u64 = 0x02100000;
+    pub(crate) const EXT_COMPUTE_REC_BASE: u64 = 0x70b4000000;
+    pub(crate) const EXT_COMPUTE_REC_STRIDE: u64 = 0x00100000;
     pub(crate) const fn compute_base(k: u64) -> u64 {
         if k < 2 {
             0x7001000000 + k * 0x04000000
         } else {
-            0x7080000000 + (k - 2) * EXT_COMPUTE_STRIDE
+            0x7080000000 + (k - 2) * EXT_COMPUTE_POOL_STRIDE
         }
     }
     pub(crate) const fn compute_pool(k: u64) -> u64 {
@@ -963,13 +1246,25 @@ pub(crate) mod client {
         compute_base(k) + 0x2020000
     }
     pub(crate) const fn compute_preempt(k: u64) -> u64 {
-        compute_base(k) + 0x2030000
+        if k < 2 {
+            compute_base(k) + 0x2030000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE
+        }
     }
     pub(crate) const fn compute_aux(k: u64) -> u64 {
-        compute_base(k) + 0x2040000
+        if k < 2 {
+            compute_base(k) + 0x2040000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x10000
+        }
     }
     pub(crate) const fn compute_context(k: u64) -> u64 {
-        compute_base(k) + 0x2080000
+        if k < 2 {
+            compute_base(k) + 0x2080000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
+        }
     }
     pub(crate) const WORK_PAGE: u64 = 0x7000100000;
     pub(crate) const WORK_OFF: u64 = 0;
@@ -1022,17 +1317,23 @@ pub(crate) mod client {
     }
     /// Kernel-placed client objects (PB page lists, `Objects::alloc_dynamic_client`).
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
-    /// SCS pool windows, after [`DYNAMIC`] and up to the CT window: each holds one
-    /// SCS-capable UMA pool and, right after it, its freelist (`rt::window_bytes`). Windows 0
-    /// and 1 are the SCS compute units', 2 and 3 the SCS render allocators'.
+    /// SCS pool windows: each holds one SCS-capable UMA pool and, right after it, its freelist
+    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
+    /// window, the SCS render allocators' two follow the PB heap window
+    /// ([`SCS_RENDER_POOLS`]).
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
-    pub(crate) const SCS_POOL_WINDOW: u64 = 0x8000000;
-    pub(crate) const SCS_POOL_WINDOWS: u64 = 4;
+    /// One window holds a render pool for both stages of Mesa's ray-query layout
+    /// (`0x0130000060010070`, 989 pages per core) on the most cores of a configuration that
+    /// takes render scratch: the T6030's 20 core slots need 95 rows (190 MiB) and the 4-MiB
+    /// freelist. Two windows fit before the CT window, and two between the PB heap window and
+    /// the context-0 work range of lower aliases (0x70f1000000, `Objects::alloc_private_in`).
+    pub(crate) const SCS_POOL_WINDOW: u64 = 0x10000000;
+    pub(crate) const SCS_RENDER_POOLS: u64 = PB_HEAP + PB_HEAP_SIZE;
     pub(crate) const fn scs_compute_pool(k: u64) -> u64 {
         SCS_POOLS + k * SCS_POOL_WINDOW
     }
     pub(crate) const fn scs_render_pool(k: u64) -> u64 {
-        SCS_POOLS + (2 + k) * SCS_POOL_WINDOW
+        SCS_RENDER_POOLS + k * SCS_POOL_WINDOW
     }
     /// Offsets of a render allocator's records from its state.
     pub(crate) const RENDER_LIST_OFF: u64 = render_list(0) - render_state(0);
@@ -1042,7 +1343,6 @@ pub(crate) mod client {
     pub(crate) const fn pb_heap(k: u64) -> u64 {
         PB_HEAP + k * PB_HEAP_SIZE
     }
-    pub(crate) const PB_BLOCK_LIST: u64 = 0x70e0000000;
     pub(crate) const PB_PAGE_LIST: u64 = 0x7012040000;
     pub(crate) const PB_PAGE_LIST_SIZE: u64 = 0x8000;
 
@@ -1121,12 +1421,38 @@ pub(crate) mod sizes {
     /// `notifier`, `threshold`, `job_list`) and completion event (`work::compute::EVENTS`) so
     /// concurrent compute VMs lease disjoint workqueues instead of mixing ASIDs in one active
     /// `qinfo`. Pipe 0 exclusively owns `0..PIPE1_COMPUTE_START` for base-only and SCS VMs;
-    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (18 units
-    /// for 7 secondary pipes, leaving 11 active units beyond the 7 undisplaced retired leases).
-    pub(crate) const COMPUTE_PIPES: usize = 8;
+    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (58 units
+    /// for 15 secondary pipes, leaving 43 active units beyond the 15 undisplaced retired leases).
+    pub(crate) const COMPUTE_PIPES: usize = 16;
     /// Maximum concurrent compute pipes one VM may occupy at once, preserving the render
     /// ring-entry bound (`MAX_RENDER_RING_ENTRIES = 5`) since cross-VM render/compute drains.
     pub(crate) const MAX_VM_COMPUTE_PIPES: usize = 2;
+    /// Firmware TA/FS render queue pairs, each leased to one rendering VM at a time
+    /// (`Firmware::render_pair_for`): two VMs' renders on one pair fault (linux#3201), on two
+    /// pairs they run side by side, as macOS 26B123 gives every Metal process its own TA and FS
+    /// queue. Each pair owns a disjoint `RenderGraph` (TA and FS `qinfo`, work rings, `qstate`,
+    /// stamps, job lists, notifier page, threshold: fourteen objects of one 16 KiB page each,
+    /// 224 KiB, allocated at probe) and its own completion events (`work::render_pair::events`);
+    /// all pairs share `sched_ctx`, the `Channel::Ta`/`Channel::Fs` submit rings and their
+    /// doorbells, as the macOS processes share one doorbell.
+    ///
+    /// Eight: as many as the completion-event block names (`work::render_pair::MAX_PAIRS`), so
+    /// a compositor and seven clients render without a pair handoff. A pair registers with the
+    /// firmware on its first record, and a VM takes the lowest free pair, so pairs beyond the
+    /// clients rendering at once stay unregistered.
+    pub(crate) const RENDER_PAIRS: usize = 8;
+    const _: () = assert!(RENDER_PAIRS >= 1 && RENDER_PAIRS <= 8);
+    /// Per-stage event and recovery-snapshot cells: pair 0 TA/FS at `0`/`1`, compute pipes at
+    /// `2..2 + COMPUTE_PIPES`, then TA/FS of pairs `1..RENDER_PAIRS` ([`render_stage`]).
+    pub(crate) const STAGES: usize = 2 + COMPUTE_PIPES + 2 * (RENDER_PAIRS - 1);
+    /// The [`STAGES`] cell of render pair `pair`'s TA (`stage` 0) or FS (`stage` 1).
+    pub(crate) const fn render_stage(pair: usize, stage: usize) -> usize {
+        if pair == 0 {
+            stage
+        } else {
+            2 + COMPUTE_PIPES + 2 * (pair - 1) + stage
+        }
+    }
     const _: () = assert!(COMPUTE_PIPES >= 2 && COMPUTE_PIPES <= 16);
     const _: () = assert!(MAX_VM_COMPUTE_PIPES >= 2 && MAX_VM_COMPUTE_PIPES <= COMPUTE_PIPES);
     const _: () = assert!(COMPUTE_UNITS - PIPE1_COMPUTE_START >= (COMPUTE_PIPES - 1) * 2);
@@ -1166,19 +1492,6 @@ pub(crate) mod sizes {
     /// Worst-case firmware work-ring entries per compute command (`fs2c` barrier + cross-pipe
     /// `c2c` barrier + `work`).
     pub(crate) const MAX_COMPUTE_RING_ENTRIES: usize = 3;
-    /// Maximum unfinished TA passes kept in flight at once for heavy multi-layer or large-tilemap
-    /// renders so heavy bursts stay inside M4 firmware's `<= 4`-pass TA/scene pipeline.
-    pub(crate) const TA_WAVE_PASSES: usize = 4;
-    /// Maximum unfinished TA passes kept in flight at once for light single-layer renders
-    /// (`tilemap_bytes <= TA_LIGHT_TILEMAP_BYTES`), doubling the wave window for light render
-    /// bursts and deeper micro-coalesced batches.
-    pub(crate) const TA_WAVE_PASSES_LIGHT: usize = 8;
-    /// Tilemap byte threshold at or below which a single-layer render qualifies for
-    /// `TA_WAVE_PASSES_LIGHT`.
-    pub(crate) const TA_LIGHT_TILEMAP_BYTES: u64 = 64 * 1024;
-    /// Headroom below the active TA wave cap at which a TA-wave-paused render queue wakes to
-    /// launch the next wave, avoiding 1-pass stub drips.
-    pub(crate) const TA_WAVE_REFILL_HEADROOM: usize = 2;
     /// Base render pass slots allocated on first render (full TPC/tilemap capacity).
     pub(crate) const BASE_RENDER_SLOTS: usize = 2;
     /// Retained render pass slots per VM at most. A slot is reused only after a later render
@@ -1188,7 +1501,7 @@ pub(crate) mod sizes {
     /// queue/recovery capacities: `47` in-flight passes consume at most `47 * 4 = 188` entries of
     /// each 256-entry TA/FS work ring (`QUEUE_CAP = 256`, 255 usable, ring cap `63`), use
     /// per-allocator hardware UMA slots `RENDER_UMA_SLOT + slot` (`33..38`, strictly inside the
-    /// firmware render slot range `33..64`), post at most `FLIGHTS = 32` `SubmitRecord`s (vs
+    /// firmware render slot range `33..64`), post at most `FLIGHTS = 64` `SubmitRecord`s (vs
     /// `AHEAD_RECORDS = 128` / `RING_SLOTS = 256`), and stay far below the firmware recovery
     /// `snapshot_entries = 448` limit.
     pub(crate) const RENDER_SLOTS: usize = 48;
@@ -1217,27 +1530,40 @@ pub(crate) mod sizes {
     pub(crate) const PB_GROW_STEP: u32 = 10;
     /// Published prefixes at most. Warm render commands may pipeline across VMs on disjoint
     /// hardware UMA slots, compute only behind its own VM's work, while cold `InitBM` renders
-    /// and recovery paths drain.
-    pub(crate) const FLIGHTS: usize = 32;
-    /// Retained compute units per VM at most; each unit owns its own hardware UMA slot
-    /// (`COMPUTE_UMA_SLOT + index`, fitting in `1..RENDER_UMA_SLOT = 33`). A unit is reused
-    /// only after a later publication retired (it displaced the unit), so `n` units keep up to
-    /// `n - 1` compute commands in flight (`23 * 2 = 46` entries of the 256-entry compute work
-    /// ring `QUEUE_CAP`, well inside `AHEAD_RECORDS = 128`, `RING_SLOTS = 256`, and recovery
-    /// `snapshot_entries = 448`).
-    pub(crate) const COMPUTE_UNITS: usize = 24;
-    const _: () = assert!(COMPUTE_UNITS >= 2);
+    /// and recovery paths drain. Bounded by channel ahead limit (`AHEAD_RECORDS = 128`).
+    pub(crate) const FLIGHTS: usize = 64;
+    /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
+    /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
+    /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,
+    /// `63 * 3 = 189 < 256`), the `u64` slot mask (`<= 64`), `SCHEDULER_CREDITS = 64`, and
+    /// recovery `snapshot_entries = 448`. With `COMPUTE_PIPES = 16` holding up to 16
+    /// undisplaced retired owners, 64 units leave 48 reusable units (3 per VM at 16 processes).
+    pub(crate) const COMPUTE_UNITS: usize = 64;
+    /// Disjoint per-VM client VA windows for `SharedComputeUma` pool/freelist/list allocation
+    /// (2 base windows + 24 extension windows below `EXT_COMPUTE_REC_BASE`).
+    pub(crate) const COMPUTE_UMA_WINDOWS: usize = 26;
+    /// Device-wide hardware compute UMA manager slots (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`,
+    /// slots `1..=32`). Non-SCS compute VMs share one UMA descriptor, pool, and hardware slot
+    /// across all of their compute units and pipes so firmware skips UMA teardown and rebind
+    /// while any command of the VM remains queued or active.
+    pub(crate) const COMPUTE_UMA_SLOTS: usize =
+        (super::engine::RENDER_UMA_SLOT - super::engine::COMPUTE_UMA_SLOT) as usize;
+    const _: () = assert!(COMPUTE_UMA_SLOTS == 32);
+    const _: () = assert!(COMPUTE_UNITS >= 2 && COMPUTE_UNITS <= 64);
     const _: () = assert!((COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < QUEUE_CAP as usize);
+    const _: () =
+        assert!(super::client::compute_list(2) + 0x4000 <= super::client::compute_base(3));
     const _: () = assert!(
-        super::client::compute_context(2) + 0x40000 <= super::client::compute_base(3)
+        super::client::compute_base(COMPUTE_UMA_WINDOWS as u64)
+            <= super::client::EXT_COMPUTE_REC_BASE
     );
+    const _: () =
+        assert!(super::client::compute_context(2) + 0x40000 <= super::client::compute_preempt(3));
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::PB_HEAP
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+            <= super::client::scs_compute_records(0)
     );
-    const _: () = assert!(
-        super::engine::COMPUTE_UMA_SLOT + (COMPUTE_UNITS as u32)
-            <= super::engine::RENDER_UMA_SLOT
-    );
+    const _: () = assert!(SCS_COMPUTE_UNITS <= COMPUTE_UMA_SLOTS);
     /// SCS-capable compute units per VM, bound dynamically to healthy compute ledger indices
     /// (and UMA slots) preferring pipe-0-exclusive indices `0..PIPE1_COMPUTE_START`.
     pub(crate) const SCS_COMPUTE_UNITS: usize = 2;
@@ -1252,11 +1578,10 @@ pub(crate) mod sizes {
     /// Bytes of a base UMA pool (its seeds of 4 KiB).
     pub(crate) const POOL_BYTES: u64 = 0x2000000;
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::scs_compute_records(0)
-            && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
-                + super::client::COMPUTE_CONTEXT_OFF
-                + 0x40000
-                <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
+        super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
+            + super::client::COMPUTE_CONTEXT_OFF
+            + 0x40000
+            <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
             && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
                 <= super::client::PB_HEAP
             && super::client::WORK_PAGE
@@ -1273,16 +1598,15 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit and render allocator, between the dynamic range and the
-    // CT window.
+    // One window per SCS compute unit, between the dynamic range and the CT window, and one per
+    // SCS render allocator, after the PB heap window in the client aperture (the ray-tracing host
+    // test checks they end below the context-0 work range of lower aliases).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
-                == super::client::scs_render_pool(0)
+            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64) <= super::client::CT
+            && super::client::pb_heap(1) <= super::client::scs_render_pool(0)
             && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
-                == super::client::SCS_POOLS
-                    + super::client::SCS_POOL_WINDOWS * super::client::SCS_POOL_WINDOW
-            && super::client::scs_render_pool(BASE_PB_SLOTS as u64) <= super::client::CT
+                <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
     );
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
@@ -1295,10 +1619,14 @@ pub(crate) mod sizes {
     pub(crate) const COALESCE_WINDOW_NS: u64 = (COALESCE_WINDOW_US as u64) * 1000;
     /// Per-queue retired CDM execution EWMA threshold (microseconds) at or above which
     /// barrier-free compute fans out across both CDM pipes instead of staying 1-pipe affine.
-    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 200;
+    /// Light dispatches, a few tens of microseconds each, stay well below it and keep folding
+    /// on one pipe; heavy dispatches of about 185 us clear it with room to get faster.
+    pub(crate) const COMPUTE_HEAVY_EMA_US: u32 = 140;
     /// Elapsed wall-clock time (nanoseconds) on a sole active single-command compute flight
     /// that immediately classifies the queue as heavy before its first retirement updates EWMA.
-    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = 180_000;
+    /// It is the same crossover as [`COMPUTE_HEAVY_EMA_US`], so a queue the probe promotes
+    /// stays heavy once its retired dispatches feed the EWMA.
+    pub(crate) const COMPUTE_HEAVY_INFLIGHT_NS: u64 = COMPUTE_HEAVY_EMA_US as u64 * 1000;
     /// Jobs admitted to the engine per logical queue: enough to keep deep queues (`d=64`)
     /// queued back to back without scheduler backpressure stalls; exact prior-command
     /// dependencies still gate each one.

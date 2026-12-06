@@ -11,10 +11,16 @@
 
 #include "t8122.dtsi"
 #include "t8122-j613-j615.dtsi"
+#include "t8122-j613-qspi.dtsi"
 
 / {
 	compatible = "apple,j613", "apple,t8122", "apple,arm-platform";
 	model = "Apple MacBook Air (13-inch, M3, 2024)";
+};
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2: CPU copy 21 -> 92 GB/s. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
 };
 
 &dcp {
@@ -92,8 +98,11 @@
 	sound {
 		compatible = "apple,j613-macaudio", "apple,j413-macaudio", "apple,macaudio";
 		model = "MacBook Air J613";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-2 = "zero";
@@ -110,6 +119,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -127,6 +137,9 @@
 };
 
 &mesa {
+	/* ADT spi2/mesa: data ready on AP GPIO 199 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j613.bin";
 };
@@ -134,4 +147,22 @@
 /* The J613 MTP firmware cannot be restarted once quiesced: hand it over running. */
 &mtp {
 	apple,rtkit-keep-running;
+};
+
+/* SWDF/SWUF can stay busy without end on these controllers. */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+&hpm5 {
+	apple,no-data-role-swap;
+};
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
 };

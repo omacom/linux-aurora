@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * Deep sleep (suspend to RAM) on the K116s: the J714s description with this board's differences
- * (the pins, the display coprocessor's secure mailbox, dcpext0). The sleep controller and what
+ * (the pins and the display coprocessor's secure mailbox). The sleep controller and what
  * it needs from the rest of the tree.
  */
 
@@ -88,6 +88,8 @@
 	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "wifibt",
 				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
 				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+	/* Woken for one of these alone, the system sleeps again without user space */
+	apple,dark-wake-reasons = "wifibt";
 };
 
 /*
@@ -265,21 +267,4 @@
  */
 &dcp {
 	apple,secure-mbox = <&dcp_secure_mbox>;
-};
-
-/*
- * dcpext0 without its Type-C route, as dcpext1 to 3 are here. Its PHY's DP side
- * is not described on this board, and the engine's probe waits for it and gives the engine
- * up; a deep sleep needs the engine bound, to stop its firmware.
- */
-&dcpext0 {
-	/delete-property/ apple,connector-type;
-	/delete-property/ apple,dptx-die;
-	/delete-property/ apple,typec-dptx-phys;
-	/delete-property/ apple,typec-mux-indices;
-	/delete-property/ phys;
-	/delete-property/ phy-names;
-	/delete-property/ mux-controls;
-	/delete-property/ mux-control-names;
-	/delete-node/ typec-routes;
 };

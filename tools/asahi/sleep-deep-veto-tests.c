@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * A deep sleep that a driver vetoes before it starts: pm_suspend() takes s2idle for that one
+ * sleep, and deep again once nothing vetoes. The PM core, the sleep driver's veto list and the
+ * USB4 port's check are the production functions; the rest is stubbed.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef int suspend_state_t;
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
+#define PM_SUSPEND_STANDBY 2
+#define PM_SUSPEND_MEM 3
+#define PM_SUSPEND_MAX 4
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define GFP_KERNEL 0
+#define EXPORT_SYMBOL(x)
+#define EXPORT_SYMBOL_GPL(x)
+#define __maybe_unused __attribute__((unused))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+struct list_head {
+	struct list_head *next, *prev;
+};
+
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+
+static void list_add_tail(struct list_head *node, struct list_head *head)
+{
+	node->prev = head->prev;
+	node->next = head;
+	head->prev->next = node;
+	head->prev = node;
+}
+
+static void list_del(struct list_head *node)
+{
+	node->prev->next = node->next;
+	node->next->prev = node->prev;
+	node->next = NULL;
+	node->prev = NULL;
+}
+
+static bool list_empty(const struct list_head *head)
+{
+	return head->next == head;
+}
+
+#define list_for_each_entry(pos, head, member)                                   \
+	for (pos = container_of((head)->next, typeof(*pos), member);             \
+	     &pos->member != (head);                                             \
+	     pos = container_of(pos->member.next, typeof(*pos), member))
+
+/* A mutex taken twice, or released when free, is a bug in the code under test. */
+struct mutex {
+	bool held;
+};
+
+#define DEFINE_MUTEX(name) struct mutex name
+
+static struct mutex *mutex_guard_take(struct mutex *lock)
+{
+	assert(!lock->held);
+	lock->held = true;
+	return lock;
+}
+
+static void mutex_guard_release(struct mutex **lock)
+{
+	assert((*lock)->held);
+	(*lock)->held = false;
+}
+
+#define GUARD_NAME_(n) guard_##n
+#define GUARD_NAME(n) GUARD_NAME_(n)
+#define guard(type)                                                               \
+	struct type *__attribute__((cleanup(type##_guard_release)))               \
+	GUARD_NAME(__COUNTER__) = type##_guard_take
+#define scoped_guard(type, lock)                                                  \
+	for (struct type *scope_ = type##_guard_take(lock); scope_;               \
+	     type##_guard_release(&scope_), scope_ = NULL)
+
+/* A device with what devres needs: its allocations and actions, undone at unbind. */
+struct device {
+	const char *name;
+	void *drvdata;
+	void *allocs[4];
+	unsigned int nallocs;
+	void (*actions[4])(void *data);
+	void *action_data[4];
+	unsigned int nactions;
+};
+
+struct platform_device {
+	struct device dev;
+};
+
+static const char *dev_name(const struct device *dev)
+{
+	return dev->name;
+}
+
+static void *dev_get_drvdata(const struct device *dev)
+{
+	return dev->drvdata;
+}
+
+static void *devm_kzalloc(struct device *dev, size_t size, int gfp)
+{
+	void *p = calloc(1, size);
+
+	(void)gfp;
+	assert(p && dev->nallocs < 4);
+	dev->allocs[dev->nallocs++] = p;
+	return p;
+}
+
+static int devm_add_action_or_reset(struct device *dev, void (*action)(void *data), void *data)
+{
+	assert(dev->nactions < 4);
+	dev->actions[dev->nactions] = action;
+	dev->action_data[dev->nactions++] = data;
+	return 0;
+}
+
+static void unbind(struct device *dev)
+{
+	while (dev->nactions--)
+		dev->actions[dev->nactions](dev->action_data[dev->nactions]);
+	dev->nactions = 0;
+	while (dev->nallocs--)
+		free(dev->allocs[dev->nallocs]);
+	dev->nallocs = 0;
+}
+
+static char logged[4096];
+
+static void log_line(const char *prefix, const char *fmt, ...)
+{
+	size_t len = strlen(logged);
+	va_list ap;
+
+	va_start(ap, fmt);
+	snprintf(logged + len, sizeof(logged) - len, "%s: ", prefix);
+	len = strlen(logged);
+	vsnprintf(logged + len, sizeof(logged) - len, fmt, ap);
+	va_end(ap);
+}
+
+#define pr_info(fmt, ...) log_line("PM", fmt, ##__VA_ARGS__)
+#define dev_info(dev, fmt, ...) log_line(dev_name(dev), fmt, ##__VA_ARGS__)
+
+/* The PM core around pm_suspend(). */
+struct platform_suspend_ops {
+	bool (*deep_vetoed)(void);
+};
+
+static const char *const mem_sleep_labels[] = {
+	[PM_SUSPEND_TO_IDLE] = "s2idle",
+	[PM_SUSPEND_STANDBY] = "shallow",
+	[PM_SUSPEND_MEM] = "deep",
+};
+
+static const struct platform_suspend_ops *suspend_ops __maybe_unused;
+static suspend_state_t entered = PM_SUSPEND_ON;
+static int enter_error, saved_errno = 1;
+
+static int enter_state(suspend_state_t state)
+{
+	entered = state;
+	return enter_error;
+}
+
+static void dpm_save_errno(int error)
+{
+	saved_errno = error;
+}
+
+/* The sleep driver. */
+struct apple_sleep_soc {
+	bool apcie_ports_host;
+};
+
+struct apple_sleep {
+	const struct apple_sleep_soc *soc;
+	struct device *dev;
+	bool apcie_ports_unowned;
+};
+
+static struct apple_sleep *apple_sleep;
+static LIST_HEAD(sleep_deep_vetoes);
+static DEFINE_MUTEX(sleep_deep_veto_lock);
+static bool apcie_ports_host_owned;
+static unsigned int asked;
+
+/* A USB4 port. */
+struct apple_cio {
+	struct mutex lock, pcie_tunnel_lock;
+	bool removing, resume_recovery_failed;
+	u32 current_cable_info;
+	bool pcie_tunnel_requested, pcie_tunnel_populated;
+};
+
+static struct platform_device tunnel_host = { .dev = { .name = "530000000.pcie" } };
+static bool tunnel_host_found = true;
+static int tunnel_removable = 0, tunnel_refs;
+static struct apple_cio *tunnel_acio;
+
+static struct platform_device *apple_cio_find_pcie_tunnel(struct apple_cio *acio)
+{
+	/* Under both of the port's locks, as the teardown looks it up. */
+	assert(acio->lock.held && acio->pcie_tunnel_lock.held);
+	if (!acio->pcie_tunnel_populated || !tunnel_host_found)
+		return NULL;
+	tunnel_refs++;
+	return &tunnel_host;
+}
+
+static void put_device(struct device *dev)
+{
+	assert(dev == &tunnel_host.dev && tunnel_refs > 0);
+	tunnel_refs--;
+}
+
+static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+{
+	assert(dev == &tunnel_host.dev && !in_use_too);
+	assert(tunnel_acio && tunnel_acio->lock.held && tunnel_acio->pcie_tunnel_lock.held);
+	return tunnel_removable;
+}
+
+/* ACTUAL_FUNCTIONS */
+
+static bool counted_vetoed(void)
+{
+	asked++;
+	return apple_sleep_deep_vetoed();
+}
+
+static const struct platform_suspend_ops apple_ops = { .deep_vetoed = counted_vetoed };
+static const struct platform_suspend_ops other_ops = { 0 };
+
+#define sleep_as(state, expect, why) sleep_as_at(state, expect, why, __LINE__)
+
+static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const char *why, int line)
+{
+	char want[64];
+
+	logged[0] = '\0';
+	entered = PM_SUSPEND_ON;
+	assert(pm_suspend(state) == enter_error);
+	assert(saved_errno == enter_error);
+	snprintf(want, sizeof(want), "PM: suspend entry (%s)\n", mem_sleep_labels[expect]);
+	if (entered != expect || !strstr(logged, want)) {
+		fprintf(stderr, "FAIL line %d: %s: asked %s, entered %s\n%s", line, why,
+			mem_sleep_labels[state], mem_sleep_labels[entered], logged);
+		abort();
+	}
+	assert(!strstr(logged, "vetoed") == (expect == state));
+	printf("ok - %s\n", why);
+}
+
+int main(void)
+{
+	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
+	static const struct apple_sleep_soc other = { 0 };
+	struct device sleep_dev = { .name = "23d2b0000.sleep" };
+	struct device pmp = { .name = "2a0000000.pmp" };
+	struct device port = { .name = "501ac0000.cio" };
+	struct apple_cio acio = { .current_cable_info = 0x1 };
+	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
+
+	/* A platform without the callback: deep stays deep. */
+	suspend_ops = &other_ops;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "no callback, deep");
+
+	/* A driver that knows at its probe, before the sleep driver's: it still counts. */
+	assert(devm_apple_sleep_deep_veto(&pmp, NULL) == 0);
+	apple_sleep = &s;
+	suspend_ops = &apple_ops;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "static veto: s2idle instead of deep");
+	assert(strstr(logged, "deep sleep vetoed by 2a0000000.pmp"));
+
+	/* A sleep that isn't deep asks nothing and stays what it was. */
+	asked = 0;
+	sleep_as(PM_SUSPEND_TO_IDLE, PM_SUSPEND_TO_IDLE, "s2idle stays s2idle");
+	sleep_as(PM_SUSPEND_STANDBY, PM_SUSPEND_STANDBY, "shallow stays shallow");
+	assert(!asked);
+
+	/* An error from the s2idle sleep is still the caller's. */
+	enter_error = -EBUSY;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "s2idle error returned");
+	enter_error = 0;
+
+	/* Unbound, it vetoes no more. */
+	unbind(&pmp);
+	assert(list_empty(&sleep_deep_vetoes));
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "veto gone: deep again");
+
+	/* T8132 with no host that sets its PCIe ports up again after a deep sleep. */
+	s.soc = &t8132;
+	s.apcie_ports_unowned = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "orphaned PCIe ports: s2idle");
+	apple_sleep_apcie_ports_owned(true);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
+	s.soc = &other;
+
+	/* A USB4 port asks its PCIe tunnel each time. */
+	port.drvdata = &acio;
+	tunnel_acio = &acio;
+	assert(devm_apple_sleep_deep_veto(&port, apple_cio_deep_vetoed) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "port, no PCIe tunnel: deep");
+	acio.pcie_tunnel_populated = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "port, removable tunnel: deep");
+	tunnel_removable = -EOPNOTSUPP;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "eGPU behind the port: s2idle");
+	assert(strstr(logged, "deep sleep vetoed by 501ac0000.cio"));
+	tunnel_removable = -EBUSY;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "disk in use behind the port: s2idle");
+	acio.pcie_tunnel_populated = false;
+	acio.pcie_tunnel_requested = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "tunnel asked for, not up yet: deep");
+	acio.pcie_tunnel_populated = true;
+	tunnel_host_found = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "no tunnelled host: deep");
+	tunnel_host_found = true;
+	acio.current_cable_info = 0;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "nothing plugged in: deep");
+	acio.current_cable_info = 0x1;
+	acio.removing = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "port going away: deep");
+	acio.removing = false;
+	unbind(&port);
+	assert(list_empty(&sleep_deep_vetoes));
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "port unbound: deep");
+
+	assert(!tunnel_refs && !acio.lock.held && !acio.pcie_tunnel_lock.held);
+	return 0;
+}

@@ -22,6 +22,7 @@ FUNCTIONS = {
 MUTATIONS = {
     'clock-ignored': ('& BIT(dpin)))', '& 0))'),
     'snapshot-ignores-yield': ('port->dp_wanted && !port->typec_yielded;', 'port->dp_wanted;'),
+    'snapshot-ignores-failure': ('!iomfb_m4_ext_failed(dcp)', '!iomfb_m4_ext_failed(dcp) || true'),
     'snapshot-two-slots': ('i < ARRAY_SIZE(port->slots); i++)\n\t\tport->core.owner[i]',
                            'i < 2; i++)\n\t\tport->core.owner[i]'),
 }

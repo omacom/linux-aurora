@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// KUnit tests for the clock switching in cs42l84_mute_stream(), and for
-// writing the registers back after a firmware sleep.
+// KUnit tests for the clock switching in cs42l84_mute_stream(), for
+// writing the registers back after a firmware sleep, and for holding back
+// headset remote buttons until the plug has stayed in.
 //
 // This file is included at the end of cs42l84.c when
 // CONFIG_SND_SOC_CS42L84_TEST is enabled, so the tests can reach the
@@ -238,6 +239,7 @@ static void cs42l84_test_resume_without_prepare(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	unsigned int writes;
 
 	if (!IS_ENABLED(CONFIG_PM))
@@ -248,7 +250,7 @@ static void cs42l84_test_resume_without_prepare(struct kunit *test)
 	cs42l84_test_set_power(priv, SNDRV_CTL_POWER_D3hot);
 	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 1, SNDRV_PCM_STREAM_PLAYBACK), 0);
 	KUNIT_ASSERT_EQ(test, priv->cs42l84.stream_use, 0);
-	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], CS42L84_CCM_CTL1_RCO);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
 	cs42l84_test_clear_log(priv);
 
 	cs42l84_test_set_power(priv, SNDRV_CTL_POWER_D2);
@@ -313,6 +315,7 @@ static void cs42l84_test_unmute_pll_lock_timeout(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	int pll_stop, refclk_stop;
 
 	cs42l84_test_set_clk(test, clk);
@@ -324,7 +327,7 @@ static void cs42l84_test_unmute_pll_lock_timeout(struct kunit *test)
 
 	/* Still on the oscillator */
 	KUNIT_EXPECT_EQ(test, cs42l84_test_count_writes(priv, CS42L84_CCM_CTL1), 0);
-	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], CS42L84_CCM_CTL1_RCO);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
 
 	/* The PLL was started and stopped again, then its reference clock */
 	pll_stop = cs42l84_test_last_write(priv, CS42L84_PLL_CTL1);
@@ -385,6 +388,7 @@ static void cs42l84_test_mute_returns_to_rco(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	int dac, ccm, pll_stop, refclk_stop;
 
 	cs42l84_test_set_clk(test, clk);
@@ -399,7 +403,7 @@ static void cs42l84_test_mute_returns_to_rco(struct kunit *test)
 
 	ccm = cs42l84_test_find_write(priv, CS42L84_CCM_CTL1, dac);
 	KUNIT_ASSERT_GT(test, ccm, dac);
-	KUNIT_EXPECT_EQ(test, priv->writes[ccm].val, CS42L84_CCM_CTL1_RCO);
+	KUNIT_EXPECT_EQ(test, priv->writes[ccm].val, rco);
 
 	pll_stop = cs42l84_test_find_write(priv, CS42L84_PLL_CTL1, ccm);
 	KUNIT_ASSERT_GT(test, pll_stop, ccm);
@@ -440,6 +444,65 @@ static void cs42l84_test_unmute_bclk(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, priv->writes[dac].val & CS42L84_DAC_CTL1_UNMUTE);
 
 	KUNIT_EXPECT_EQ(test, priv->cs42l84.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
+}
+
+/* Component probe enables both soft ramp and zero-cross on the headphone DAC */
+static void cs42l84_test_probe_enables_soft_ramp(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+
+	KUNIT_ASSERT_EQ(test, cs42l84_component_probe(&priv->component), 0);
+	KUNIT_EXPECT_EQ(test,
+			priv->regs[CS42L84_HP_VOL_CTL] &
+			(CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS),
+			CS42L84_HP_VOL_CTL_SOFT | CS42L84_HP_VOL_CTL_ZERO_CROSS);
+}
+
+/*
+ * Simultaneous DAC and ADC power-up runs the midrail settle wait once on the
+ * first POST_PMU and leaves the second POST_PMU as a no-op; both widgets carry
+ * the callback.
+ */
+static void cs42l84_test_hp_adc_ev_settle(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	bool saw_dac = false, saw_adc = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cs42l84_dapm_widgets); i++) {
+		const struct snd_soc_dapm_widget *w = &cs42l84_dapm_widgets[i];
+
+		if (!strcmp(w->name, "DAC")) {
+			saw_dac = true;
+			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
+			KUNIT_EXPECT_EQ(test, w->event_flags,
+					(unsigned short)(SND_SOC_DAPM_PRE_PMU |
+							 SND_SOC_DAPM_POST_PMU));
+		} else if (!strcmp(w->name, "ADC")) {
+			saw_adc = true;
+			KUNIT_EXPECT_PTR_EQ(test, w->event, &cs42l84_hp_adc_ev);
+			KUNIT_EXPECT_EQ(test, w->event_flags,
+					(unsigned short)(SND_SOC_DAPM_PRE_PMU |
+							 SND_SOC_DAPM_POST_PMU));
+		}
+	}
+	KUNIT_EXPECT_TRUE(test, saw_dac);
+	KUNIT_EXPECT_TRUE(test, saw_adc);
+
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_PRE_PMU);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_adc_up_pending);
+
+	/* Second widget powering up in the same DAPM sequence */
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_PRE_PMU);
+	KUNIT_EXPECT_TRUE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_POST_PMU);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
+
+	cs42l84_hp_adc_settle_event(&priv->cs42l84, SND_SOC_DAPM_POST_PMU);
+	KUNIT_EXPECT_FALSE(test, priv->cs42l84.hp_adc_up_pending);
 }
 
 static int cs42l84_test_case_init(struct kunit *test)
@@ -509,6 +572,8 @@ static struct kunit_case cs42l84_test_cases[] = {
 			 cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_mute_returns_to_rco, cs42l84_test_pll_clks_gen_params),
 	KUNIT_CASE_PARAM(cs42l84_test_unmute_bclk, cs42l84_test_bclk_clks_gen_params),
+	KUNIT_CASE(cs42l84_test_probe_enables_soft_ramp),
+	KUNIT_CASE(cs42l84_test_hp_adc_ev_settle),
 	{ } /* terminator */
 };
 
@@ -775,4 +840,277 @@ static struct kunit_suite cs42l84_sleep_test_suite = {
 	.test_cases = cs42l84_sleep_test_cases,
 };
 
-kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite);
+/*
+ * Headset remote buttons: cs42l84_remote_poll() queues each poll's button
+ * edges with cs42l84_remote_hold() and reports what cs42l84_remote_next()
+ * hands back. Each edge is held for CS42L84_REMOTE_HOLD_MS from its own
+ * timestamp and dropped if the plug leaves meanwhile (a plug on its way out
+ * shorts the mic ring, which reads as play/pause).
+ */
+
+static unsigned long cs42l84_test_ms(unsigned int ms)
+{
+	return msecs_to_jiffies(ms);
+}
+
+static unsigned long cs42l84_test_hold(void)
+{
+	return cs42l84_test_ms(CS42L84_REMOTE_HOLD_MS);
+}
+
+/*
+ * One poll as cs42l84_remote_poll() does it: returns the buttons reported
+ * and adds the number of press/release pulses to @pulses.
+ */
+static int cs42l84_test_poll(struct cs42l84_private *cs42l84, int edges,
+			     bool plugged, unsigned long now,
+			     unsigned int *pulses)
+{
+	int button, report = 0;
+
+	cs42l84_remote_hold(cs42l84, edges, now);
+	while ((button = cs42l84_remote_next(cs42l84, plugged, now))) {
+		report |= button;
+		(*pulses)++;
+	}
+	return report;
+}
+
+/* A press is reported once, after the hold, while the plug stays in */
+static void cs42l84_test_remote_press_after_hold(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold() - 1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	/* Reported once */
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + 2 * cs42l84_test_hold(),
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, pulses, 1);
+}
+
+/* The unplug path: the short reads as play/pause, then the sense falls */
+static void cs42l84_test_remote_dropped_on_unplug(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, false, t0 + 1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			0);
+	KUNIT_EXPECT_EQ(test, pulses, 0);
+}
+
+/* The unplug IRQ stops the remote before the sense was seen falling */
+static void cs42l84_test_remote_dropped_on_stop(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t0,
+						&pulses), 0);
+	cs42l84_remote_stop(cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			0);
+	KUNIT_EXPECT_EQ(test, pulses, 0);
+}
+
+/* Edges one poll apart are each reported at their own deadline */
+static void cs42l84_test_remote_edges_own_deadline(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long poll = cs42l84_test_ms(CS42L84_REMOTE_POLL_MS);
+	unsigned long t0 = jiffies;
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_1, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_2, true,
+						t0 + poll, &pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_1);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + poll + cs42l84_test_hold() - 1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + poll + cs42l84_test_hold(),
+						&pulses), SND_JACK_BTN_2);
+	KUNIT_EXPECT_EQ(test, pulses, 2);
+}
+
+/*
+ * A fresh edge is not released by an older one's deadline: volume at 0 ms,
+ * still plugged at 240 ms, play/pause at 270 ms. The 270 ms poll reports the
+ * volume press only; play/pause waits for its own hold (and an unplug in
+ * that window would still drop it).
+ */
+static void cs42l84_test_remote_fresh_edge_held(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned long t1 = t0 + cs42l84_test_ms(270);
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_1, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_ms(240),
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t1,
+						&pulses), SND_JACK_BTN_1);
+	KUNIT_EXPECT_EQ(test, pulses, 1);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t1 + cs42l84_test_hold() - 1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t1 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	KUNIT_EXPECT_EQ(test, pulses, 2);
+
+	/* Same start, but the plug leaves before the fresh edge's deadline */
+	pulses = 0;
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_1, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t1,
+						&pulses), SND_JACK_BTN_1);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, false,
+						t1 + cs42l84_test_ms(CS42L84_REMOTE_POLL_MS),
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t1 + cs42l84_test_hold(), &pulses),
+			0);
+	KUNIT_EXPECT_EQ(test, pulses, 1);
+}
+
+/* Two rises of one button at 0 and 90 ms are two presses, not one */
+static void cs42l84_test_remote_two_presses(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned long t1 = t0 + cs42l84_test_ms(90);
+	unsigned int pulses = 0;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	KUNIT_EXPECT_EQ(test, pulses, 1);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t1 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	KUNIT_EXPECT_EQ(test, pulses, 2);
+
+	/* Both due at one late poll: still two pulses */
+	pulses = 0;
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t0,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true, t1,
+						&pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t1 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	KUNIT_EXPECT_EQ(test, pulses, 2);
+}
+
+/* More edges than fit are dropped, never reported early */
+static void cs42l84_test_remote_queue_full(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+	unsigned int pulses = 0;
+	int i;
+
+	for (i = 0; i < CS42L84_REMOTE_HELD_MAX + 1; i++)
+		KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, SND_JACK_BTN_0, true,
+							t0, &pulses), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84->remote_held_count, CS42L84_REMOTE_HELD_MAX);
+	KUNIT_EXPECT_EQ(test, cs42l84_test_poll(cs42l84, 0, true,
+						t0 + cs42l84_test_hold(), &pulses),
+			SND_JACK_BTN_0);
+	KUNIT_EXPECT_EQ(test, pulses, CS42L84_REMOTE_HELD_MAX);
+	KUNIT_EXPECT_EQ(test, cs42l84->remote_held_count, 0);
+}
+
+struct cs42l84_test_sense_param {
+	const char *desc;
+	bool ring_detect;
+	unsigned int status;
+	bool plugged;
+};
+
+static const struct cs42l84_test_sense_param cs42l84_test_senses[] = {
+	{ "tip plugged", false, CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, true },
+	{ "tip debouncing", false, CS42L84_TS_PLUG, false },
+	{ "tip empty", false, 0, false },
+	{ "tip empty, ring plugged", false, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, false },
+	{ "ring plugged", true, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, true },
+	{ "ring debouncing", true, CS42L84_RS_PLUG, false },
+	{ "ring empty, tip plugged", true, CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, false },
+};
+
+static void cs42l84_test_sense_desc(const struct cs42l84_test_sense_param *param, char *desc)
+{
+	strscpy(desc, param->desc, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(cs42l84_test_senses, cs42l84_test_senses, cs42l84_test_sense_desc);
+
+/* The sense in use (tip, or ring with cirrus,ring-sense-detect) decides */
+static void cs42l84_test_remote_sense(struct kunit *test)
+{
+	const struct cs42l84_test_sense_param *param = test->param_value;
+	struct cs42l84_test_priv *priv = test->priv;
+
+	priv->cs42l84.ring_detect = param->ring_detect;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = param->status;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_sense_plugged(&priv->cs42l84), param->plugged);
+}
+
+static struct kunit_case cs42l84_remote_test_cases[] = {
+	KUNIT_CASE(cs42l84_test_remote_press_after_hold),
+	KUNIT_CASE(cs42l84_test_remote_dropped_on_unplug),
+	KUNIT_CASE(cs42l84_test_remote_dropped_on_stop),
+	KUNIT_CASE(cs42l84_test_remote_edges_own_deadline),
+	KUNIT_CASE(cs42l84_test_remote_fresh_edge_held),
+	KUNIT_CASE(cs42l84_test_remote_two_presses),
+	KUNIT_CASE(cs42l84_test_remote_queue_full),
+	KUNIT_CASE_PARAM(cs42l84_test_remote_sense, cs42l84_test_senses_gen_params),
+	{ } /* terminator */
+};
+
+static struct kunit_suite cs42l84_remote_test_suite = {
+	.name = "snd-soc-cs42l84-remote-test",
+	.init = cs42l84_test_case_init,
+	.test_cases = cs42l84_remote_test_cases,
+};
+
+kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite,
+		  &cs42l84_remote_test_suite);

@@ -159,9 +159,18 @@ impl SnapshotEntry {
 /// Bounded per-stage history of recently retired firmware stamps.
 pub(crate) const RETIRED_STAMPS_CAP: usize = 64;
 /// Number of compute pipes tracked by [`RetiredStamps`] (matches `hw::sizes::COMPUTE_PIPES`).
-pub(crate) const RETIRED_COMPUTE_PIPES: usize = 8;
-/// Total retired-stamp stages: compute pipes `0..RETIRED_COMPUTE_PIPES`, TA, FS.
-pub(crate) const RETIRED_STAGES: usize = RETIRED_COMPUTE_PIPES + 2;
+pub(crate) const RETIRED_COMPUTE_PIPES: usize = 16;
+/// Number of TA/FS render queue pairs tracked by [`RetiredStamps`] (matches
+/// `hw::sizes::RENDER_PAIRS`).
+pub(crate) const RETIRED_RENDER_PAIRS: usize = 8;
+/// Total retired-stamp stages: compute pipes `0..RETIRED_COMPUTE_PIPES`, then TA and FS of each
+/// render pair ([`retired_render_stage`]).
+pub(crate) const RETIRED_STAGES: usize = RETIRED_COMPUTE_PIPES + 2 * RETIRED_RENDER_PAIRS;
+
+/// The [`RetiredStamps`] stage of render pair `pair`'s TA (`stage` 0) or FS (`stage` 1).
+pub(crate) const fn retired_render_stage(pair: usize, stage: usize) -> usize {
+    RETIRED_COMPUTE_PIPES + 2 * pair + stage
+}
 
 /// Bounded per-stage ring of recently retired compute pipe and TA/FS firmware stamps
 /// so a late recovery snapshot arriving after pipelined retirement resolves any recently
@@ -206,8 +215,10 @@ impl RetiredStamps {
     pub(crate) fn contains(&self, event: u32, target: u32) -> bool {
         let stage = match event {
             e if (15..15 + RETIRED_COMPUTE_PIPES as u32).contains(&e) => (e - 15) as usize,
-            0x70 => RETIRED_COMPUTE_PIPES,
-            0x71 => RETIRED_COMPUTE_PIPES + 1,
+            // Render pair p: TA 0x70 + 2p, FS 0x71 + 2p.
+            e if (0x70..0x70 + 2 * RETIRED_RENDER_PAIRS as u32).contains(&e) => {
+                RETIRED_COMPUTE_PIPES + (e - 0x70) as usize
+            }
             _ => return false,
         };
         let len = self.len[stage] as usize;
@@ -312,6 +323,38 @@ pub(crate) fn admit(now: u64, window_ns: &mut u64, count: &mut u32) -> bool {
     true
 }
 
+/// Charge a restart to every distinct guilty owner without short-circuiting.
+///
+/// Returns `true` iff at least one guilty owner was named and every owner's budget accepted the
+/// restart. If any owner is over budget, remaining owners are still charged so no guilty owner
+/// escapes accounting.
+#[allow(dead_code)]
+pub(crate) fn charge_guilty<T>(guilty: &[T], mut charge: impl FnMut(&T) -> bool) -> bool {
+    if guilty.is_empty() {
+        return false;
+    }
+    let mut charged = true;
+    for owner in guilty {
+        if !charge(owner) {
+            charged = false;
+        }
+    }
+    charged
+}
+
+/// Admit a recovery after attributing it to guilty VMs. A restart charged to its guilty VMs'
+/// per-VM budgets (`VmStatus::charge_restart`) does not consume the device-wide storm window;
+/// an unattributed restart or one whose guilty VM exceeded its budget falls back to [`admit`].
+#[allow(dead_code)]
+pub(crate) fn admit_restart(
+    charged: bool,
+    now: u64,
+    window_ns: &mut u64,
+    count: &mut u32,
+) -> bool {
+    charged || admit(now, window_ns, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +379,15 @@ mod tests {
             assert!(!retired.contains(event, target.wrapping_add(0x100)));
         }
         assert!(!retired.contains(0x72, 0));
+        // Render pair 1 (0x72/0x73) keeps its own history; dense per-pair stamps collide
+        // across pairs, so a pair-1 stamp never names a pair-0 owner.
+        retired.push(retired_render_stage(1, 1), 0x400);
+        assert!(retired.contains(0x73, 0x400));
+        assert!(!retired.contains(0x71, 0x400));
+        assert!(!retired.contains(0x72, 0x400));
+        retired.push(retired_render_stage(7, 0), 0x500);
+        assert!(retired.contains(0x7e, 0x500));
+        assert!(!retired.contains(0x80, 0x500));
         // Pipelined bursts retain all recent stamps up to RETIRED_STAMPS_CAP and evict oldest.
         let mut ring = RetiredStamps::new();
         for i in 0..(RETIRED_STAMPS_CAP as u32 + 4) {
@@ -426,6 +478,41 @@ mod tests {
         assert!(!admit(WINDOW_NS + 1, &mut window, &mut count));
         assert!(admit(WINDOW_NS + 2, &mut window, &mut count));
         assert_eq!((window, count), (WINDOW_NS + 2, 1));
+    }
+
+    #[test]
+    fn charged_restarts_do_not_consume_the_device_storm_window() {
+        let (mut window, mut count) = (1, 0);
+        for _ in 0..(WINDOW_LIMIT * 3) {
+            assert!(admit_restart(true, 100, &mut window, &mut count));
+        }
+        assert_eq!((window, count), (1, 0));
+        // Uncharged restarts still trip the device-wide storm limit on the 33rd.
+        for _ in 0..WINDOW_LIMIT {
+            assert!(admit_restart(false, 100, &mut window, &mut count));
+        }
+        assert!(!admit_restart(false, 101, &mut window, &mut count));
+        assert_eq!(count, WINDOW_LIMIT);
+        // A charged restart after the window is saturated is still admitted for its own VM.
+        assert!(admit_restart(true, 101, &mut window, &mut count));
+        assert_eq!(count, WINDOW_LIMIT);
+    }
+
+    #[test]
+    fn charge_guilty_charges_every_owner_without_short_circuiting() {
+        assert!(!charge_guilty::<u32>(&[], |_| true));
+        let mut seen = [0u32; 2];
+        // Even when owner 0 is already over budget, owner 1 must still be charged.
+        assert!(!charge_guilty(&[0usize, 1usize], |&id| {
+            seen[id] += 1;
+            id != 0
+        }));
+        assert_eq!(seen, [1, 1]);
+        assert!(charge_guilty(&[0usize, 1usize], |&id| {
+            seen[id] += 1;
+            true
+        }));
+        assert_eq!(seen, [2, 2]);
     }
 
     #[test]

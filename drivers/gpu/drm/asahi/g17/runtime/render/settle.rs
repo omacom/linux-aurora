@@ -76,7 +76,10 @@ impl crate::g17::Firmware {
                 .and_then(Option::as_ref)
                 .and_then(|entry| entry.pair.as_ref())
                 .ok_or(EIO)?;
-            if pair.replay_contains(packet) || !pair.contains_packet(packet) {
+            if pair.replay_contains(packet)
+                || !pair.contains_packet(packet)
+                || pair.retired_held(packet)
+            {
                 return Ok(());
             }
             let generation = self.recovery.generation();
@@ -144,12 +147,12 @@ impl crate::g17::Firmware {
             .flatten()
             .filter_map(|entry| entry.pair.as_ref())
             .find(|pair| pair.qids().contains(&qid))
-            .and_then(|pair| pair.oldest_packet());
+            .and_then(|pair| pair.oldest_unblamed_packet());
         if let Some(packet) = packet {
             // Unclassified work counts as innocent, and a blamed group must never be replayed.
-            // Work an earlier recovery spared is collateral here (classify() blames before its
-            // collateral check) and stays spared, so its failure stays non-sticky; the blame
-            // itself is recorded apart from the class, and refuses any replay of it.
+            // Collateral work stays spared: its failure stays non-sticky, and with ECANCELED
+            // (`recovery::classify`) its client is not told. The blame itself is recorded apart
+            // from the class, and refuses any replay of it.
             packet.completion.note_blamed();
             if !packet.completion.spared() {
                 packet.completion.classify(crate::g17::recovery::Class::Guilty);

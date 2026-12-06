@@ -27,6 +27,7 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
@@ -366,37 +367,41 @@ int ave_mctf_cmd_start(struct ave_ctx *ctx)
 }
 
 /*
- * Fill input surface @n from @src: a lossless picture as it is, an NV12
- * picture written with every tile raw. The
- * conversion runs in cached memory; the DMA surfaces see only bulk copies.
+ * Whether a picture of @bytes starting at @data_offset fits in a plane of
+ * @plane_size bytes. vb2 only keeps data_offset below bytesused, and both
+ * are u32, so their sum is taken without wrapping.
+ */
+bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes)
+{
+	size_t end;
+
+	return !check_add_overflow((size_t)data_offset, bytes, &end) &&
+	       end <= plane_size;
+}
+
+/* The bytes ave_mctf_put_picture() reads from an OUTPUT plane of format @f. */
+size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f)
+{
+	return f->plane_fmt[0].sizeimage;
+}
+
+/*
+ * Fill input surface @n from @src: the lossless picture is copied as it is.
  */
 static int ave_mctf_put_picture(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 				unsigned int n)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_cmp420_geom *g = &sess->mctf_geom;
-	const struct ave_params *p = &sess->p;
-	size_t luma = (size_t)p->stride * p->height;
+	u32 off = src->vb2_buf.planes[0].data_offset;
 	u8 *to = sess->mctf_in[n].cpu;
 	const u8 *from = vb2_plane_vaddr(&src->vb2_buf, 0);
 
-	if (!to || !from || !sess->mctf_surf || !sess->mctf_lin)
+	if (!to || !from)
 		return -EFAULT;
-	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
-		if (src->vb2_buf.planes[0].data_offset + g->bytes >
-		    vb2_plane_size(&src->vb2_buf, 0))
-			return -EINVAL;
-		memcpy(to, from + src->vb2_buf.planes[0].data_offset, g->bytes);
-		return 0;
-	}
-	if (src->vb2_buf.planes[0].data_offset + luma * 3 / 2 >
-	    vb2_plane_size(&src->vb2_buf, 0))
+	if (!ave_mctf_input_fits(vb2_plane_size(&src->vb2_buf, 0), off, g->bytes))
 		return -EINVAL;
-	from += src->vb2_buf.planes[0].data_offset;
-	memcpy(sess->mctf_lin, from, luma * 3 / 2);
-	ave_cmp420_pack(g, sess->mctf_surf, sess->mctf_lin, sess->mctf_lin + luma,
-			p->stride);
-	memcpy(to, sess->mctf_surf, g->bytes);
+	memcpy(to, from + off, g->bytes);
 	return 0;
 }
 
@@ -442,7 +447,6 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	 * keeps no reference to it (slot 0's surface is the firmware's own).
 	 */
 	s->mctf_direct = dst && slot == 1 &&
-			  ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_APPLE_L8V0 &&
 			  vb2_plane_size(&dst->vb2_buf, 0) >= sess->mctf_geom.bytes;
 	f.out = s->mctf_direct ? vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0) :
 				 sess->mctf_out[slot].dma;
@@ -465,6 +469,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	/* Pin both pictures before publishing the command. */
 	s->input_mem = dst ? ave_vb2_get(&src->vb2_buf) : NULL;
 	s->output_mem = dst ? ave_vb2_get(&dst->vb2_buf) : NULL;
+	s->dma_faults = apple_ave_dma_fault_count(ave->dma_faults);
+	s->dma_faulted = false;
 	ret = ave_ipc_submit(ave, buf, l->process_bytes,
 			     ave->layout->process_timeout_us, false);
 	dev_dbg(ave->dev,

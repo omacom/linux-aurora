@@ -25,6 +25,7 @@ allOf:
         apple,sleep-retained: false
         apple,sleep-driver-owned: false
         apple,always-on: false
+        apple,auto-pm: false
         apple,auto-managed: false
         apple,min-state: false
         apple,force-disable: false
@@ -47,6 +48,15 @@ allOf:
     then:
       properties:
         apple,no-auto-pm: false
+        apple,firmware-owned: false
+        apple,inherited-on: false
+  - if:
+      required:
+        - apple,auto-pm
+    then:
+      properties:
+        apple,no-auto-pm: false
+        apple,auto-managed: false
         apple,firmware-owned: false
         apple,inherited-on: false
   - if:
@@ -153,6 +163,16 @@ properties:
       firmware is started cold by Linux and must not be clock or power
       gated behind its back, such as the T6030 external display
       coprocessors' CPU domains.
+    type: boolean
+
+  apple,auto-pm:
+    description: |
+      Opt-in automatic power management (auto-enable) for a domain on an
+      SoC where automatic power management is disabled by default (such as
+      T8132). The driver verifies that hardware advertises a nonzero
+      PS_AUTO field before setting AUTO_ENABLE and lowers the domain in
+      two steps (clearing AUTO_ENABLE back to ACTIVE before requesting a
+      lower state).
     type: boolean
 
   apple,auto-managed:

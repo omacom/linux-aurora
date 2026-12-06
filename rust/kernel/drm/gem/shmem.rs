@@ -241,6 +241,27 @@ impl<T: DriverObject> Object<T> {
         let _ = unsafe { KBox::from_raw(this) };
     }
 
+    /// `pages_changed` callback of the C helpers, for drivers that implement
+    /// [`DriverObject::pages_changed`].
+    extern "C" fn pages_changed_callback(
+        shmem: *mut bindings::drm_gem_shmem_object,
+        resident: usize,
+    ) {
+        // SAFETY: The C helpers pass a live shmem object of this driver, with its reservation lock
+        // held. Every GEM object of the driver is an `Object<T>` (see `create_object_callback()`).
+        let obj: &gem::DriverAllocImpl<T> =
+            unsafe { IntoGEMObject::from_raw(&raw mut (*shmem).base) };
+        T::pages_changed(obj, resident);
+    }
+
+    /// The `pages_changed` callback to install in a new object.
+    const PAGES_CHANGED: Option<unsafe extern "C" fn(*mut bindings::drm_gem_shmem_object, usize)> =
+        if T::HAS_PAGES_CHANGED {
+            Some(Self::pages_changed_callback)
+        } else {
+            None
+        };
+
     extern "C" fn refuse_export_callback(
         _obj: *mut bindings::drm_gem_object,
         _flags: i32,
@@ -405,6 +426,9 @@ impl<T: DriverObject> Object<T> {
         // SAFETY: The object is initialized but not published. The C initializer
         // reads this policy when setting up the backing mapping's GFP mask.
         unsafe { (*new.as_raw_shmem()).pages_bounded_reclaim = config.pages_bounded_reclaim };
+
+        // SAFETY: The object is not published yet; the C helpers read this only once it has pages.
+        unsafe { (*new.as_raw_shmem()).pages_changed = Self::PAGES_CHANGED };
 
         // SAFETY: The arguments are all valid via the type invariants.
         to_result(unsafe { bindings::drm_gem_shmem_init(dev.as_raw(), new.as_raw_shmem(), size) })?;
@@ -589,6 +613,7 @@ impl<T: DriverObject> Object<T> {
         unsafe {
             let obj = (*new).obj.get();
             (*obj).base.funcs = &Self::VTABLE;
+            (*obj).pages_changed = Self::PAGES_CHANGED;
             &raw mut (*obj).base
         }
     }
@@ -634,6 +659,25 @@ impl<T: DriverObject> Object<T> {
     pub unsafe fn has_sg_table_locked(&self) -> bool {
         // SAFETY: Reservation ownership serializes the C table pointer.
         !unsafe { (*self.as_raw_shmem()).sgt }.is_null()
+    }
+
+    /// The shmem pages that back the object now, as [`DriverObject::pages_changed`] reports
+    /// them: all of them while its page array exists, otherwise those CPU faults populated in
+    /// revocable mappings.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the object's DMA reservation lock.
+    pub unsafe fn resident_pages_locked(&self) -> usize {
+        let shmem = self.as_raw_shmem();
+        // SAFETY: Reservation ownership serializes the page array and the CPU page count.
+        unsafe {
+            if (*shmem).pages.is_null() {
+                (*shmem).cpu_pages_count
+            } else {
+                self.size() >> crate::page::PAGE_SHIFT
+            }
+        }
     }
 
     /// Whether backing without a Rust SG lease can be reclaimed or purged.
@@ -1103,7 +1147,12 @@ mod tests {
     struct KunitDriver;
     struct KunitFile;
     #[pin_data]
-    struct KunitObject {}
+    struct KunitObject {
+        /// The resident pages `pages_changed` last reported.
+        resident: AtomicUsize,
+        /// How often `pages_changed` was called.
+        changes: AtomicUsize,
+    }
 
     const INFO: drm::DriverInfo = drm::DriverInfo {
         major: 0,
@@ -1137,7 +1186,15 @@ mod tests {
             _size: usize,
             _args: Self::Args,
         ) -> impl PinInit<Self, Error> {
-            try_pin_init!(KunitObject {})
+            try_pin_init!(KunitObject {
+                resident: AtomicUsize::new(0),
+                changes: AtomicUsize::new(0),
+            })
+        }
+
+        fn pages_changed(obj: &Object<KunitObject>, resident: usize) {
+            obj.resident.store(resident, Ordering::Release);
+            obj.changes.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1229,6 +1286,40 @@ mod tests {
         assert_eq!(obj.sgt_access.load(Ordering::Acquire), 1);
         drop(second);
         assert_eq!(obj.sgt_access.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pages_changed_spans_every_holder() -> Result {
+        const PAGES: usize = 4;
+        let (dev, drm) = create_drm_dev()?;
+        let obj = Object::<KunitObject>::new(&drm, PAGES * PAGE_SIZE, ObjectConfig::default(), ())?;
+        let resident = |obj: &Object<KunitObject>| {
+            let _guard = DmaResvGuard::new(obj);
+            // SAFETY: The reservation is held.
+            let now = unsafe { obj.resident_pages_locked() };
+            // The callback reported what the object now has.
+            assert_eq!(obj.resident.load(Ordering::Acquire), now);
+            now
+        };
+        assert_eq!(resident(&obj), 0);
+        let vmap = obj.vmap::<4>()?;
+        assert_eq!(resident(&obj), PAGES);
+        let table = obj.sg_table(dev.as_ref().as_ref())?.into_lease();
+        drop(vmap);
+        // The device SG table still holds the pages.
+        assert_eq!(resident(&obj), PAGES);
+        drop(table);
+        {
+            let _guard = DmaResvGuard::new(&obj);
+            // SAFETY: Reservation held; no device mappings or SG leases exist in this test.
+            unsafe { obj.release_idle_pages_locked()? };
+        }
+        assert_eq!(resident(&obj), 0);
+        assert_eq!(obj.changes.load(Ordering::Acquire), 2);
+        drop(obj.vmap::<4>()?);
+        assert_eq!(resident(&obj), 0);
+        assert_eq!(obj.changes.load(Ordering::Acquire), 4);
         Ok(())
     }
 

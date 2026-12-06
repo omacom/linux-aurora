@@ -41,6 +41,7 @@
 		power-domains = <&ps_gfx>;
 		/* Do not hold back ps_gfx sync_state() if the GPU never probes. */
 		post-init-providers = <&ps_gfx>;
+		apple,clpc = <&clpc>;
 		mboxes = <&agx_mbox>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>,
 				<&uat_handoff>, <&uat_pagetables_l2>;
@@ -53,6 +54,7 @@
 		apple,firmware-compat = <0 0 0>;
 
 		operating-points-v2 = <&gpu_opp>;
+		#cooling-cells = <2>;
 
 		/* The boot loader sets "okay" as its last step. */
 		status = "disabled";

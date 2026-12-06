@@ -87,6 +87,16 @@
 
 #define CS42L84_TSRS_PLUG_STATUS		0x1288
 
+/*
+ * No public reference describes 0x1470 and 0x1471. They take the names of
+ * the CS42L42/CS42L83 registers at the same offsets of that codec's headset
+ * interface page (0x1b70 and 0x1b71), the page whose 0x1b73 to 0x1b75 line
+ * up with TIP_SENSE_CTL2, MISC_DET_CTL and MIC_DET_CTL1 here. Their bits
+ * have not been checked against the CS42L42 layout.
+ */
+#define CS42L84_HSBIAS_SC_AUTOCTL		0x1470
+#define CS42L84_WAKE_CTL			0x1471
+
 #define CS42L84_TIP_SENSE_CTL2			0x1473
 #define CS42L84_TIP_SENSE_CTL2_MODE		GENMASK(7, 6)
 #define CS42L84_TIP_SENSE_CTL2_MODE_DISABLED	0b00
@@ -114,6 +124,15 @@
  * there is no public register reference for CS42L84.
  */
 #define CS42L84_HS_DET_STATUS2_SHORT_TRUE	BIT(0)
+
+/*
+ * Detect interrupt masks, undocumented. A set bit in DET_INT1_MASK masks its
+ * source: bits 5 and 6 gate the sources that latch in REMOTE_BUTTON_STATUS1
+ * (see cs42l84_irq_thread()). Named after the CS42L42 DET_INT1_MASK and
+ * DET_INT2_MASK; the addresses and the other bits are this codec's own.
+ */
+#define CS42L84_DET_INT1_MASK			0x1480
+#define CS42L84_DET_INT2_MASK			0x1481
 
 /*
  * Undocumented, empirically-discovered register that pulses a bit when the
@@ -153,6 +172,14 @@
 #define CS42L84_HS_SWITCH_CTL_GNDHS_HS4		BIT(0)
 
 #define CS42L84_HS_CLAMP_DISABLE		0x1813
+
+/*
+ * Undocumented. Named for its one known use: macOS writes 0x01 here as its
+ * last transaction before it holds the codec in reset for a sleep (see
+ * cs42l84_sleep_seq[]). The value reads back, so it is not a self-clearing
+ * command; what the bit does is not known.
+ */
+#define CS42L84_SLEEP_CTL			0x181c
 
 #define CS42L84_ADC_CTL1			0x2000
 #define CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT	6
@@ -222,12 +249,31 @@
 #define CS42L84_DEBOUNCE_TIME_125MS		0b001
 #define CS42L84_DEBOUNCE_TIME_500MS		0b011
 
+/* The fall debounce cs42l84_setup_plug_detect() programs on tip and ring sense. */
+#define CS42L84_SENSE_FALL_DEBOUNCE		CS42L84_DEBOUNCE_TIME_125MS
+#define CS42L84_SENSE_FALL_DEBOUNCE_MS		125
+
 #define CS42L84_BOOT_TIME_US			3000
 #define CS42L84_CLOCK_SWITCH_DELAY_US		150
 #define CS42L84_PLL_LOCK_POLL_US		250
 #define CS42L84_PLL_LOCK_TIMEOUT_US		1250
+#define CS42L84_HP_ADC_EN_TIME_US		20000
+#define CS42L84_MUTE_RAMP_TIME_US		20000
 
 /* Poll interval while a mic-equipped headset is attached, looking for remote button pulses. */
 #define CS42L84_REMOTE_POLL_MS			30
+/*
+ * How long a remote button edge is held back before it is reported. Pulling
+ * the plug out shorts the microphone ring (the play/pause signal) before the
+ * plug sense has debounced the removal; a press is only reported once the
+ * plug has stayed in for twice the sense fall debounce after it.
+ */
+#define CS42L84_REMOTE_HOLD_MS			(2 * CS42L84_SENSE_FALL_DEBOUNCE_MS)
+/*
+ * Edges that can be held back at once. A button needs a released poll between
+ * two rises, so each of the three rises at most every 2 polls: within one hold
+ * that is 3 * DIV_ROUND_UP(250, 2 * 30) = 15 edges.
+ */
+#define CS42L84_REMOTE_HELD_MAX			16
 
 #endif /* __CS42L84_H__ */

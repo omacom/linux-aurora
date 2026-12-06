@@ -198,7 +198,7 @@ struct avd_vp9_bank {
 	} bufs;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
-	u8 submit_num;
+	u32 submit_num;
 };
 
 struct avd_vp9_ctx {
@@ -375,6 +375,14 @@ static u32 seg_features(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	const struct v4l2_vp9_segmentation *seg = &vp9_ctx->b->cur.seg;
 	u32 feature_val = 0;
 	int feature_id = 0;
+
+	/*
+	 * Feature data persists while segmentation is off, but only applies
+	 * while it is on (VP9 seg_feature_active()). The hardware applies
+	 * whatever it is given, so send none for an unsegmented frame.
+	 */
+	if (!(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED))
+		return 0;
 
 	feature_id = V4L2_VP9_SEG_LVL_ALT_Q;
 	feature_val |= VP9_FEAT_LVL_ALT_Q_EN(v4l2_vp9_seg_feat_enabled(
@@ -582,12 +590,7 @@ static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 				return ret;
 
 			ctx->job.num++;
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     run->base.coded_in >> 32),
-			     "cm3_cmd_set_slice_data");
-			push((u32)((run->base.coded_in + offset) & 0xffffffff),
-			     "til_ab4_tile_addr_low");
+			push_coded_data(ctx, run->base.coded_in + offset, 0);
 			push(tile_size, "til_ab8_tile_size");
 			push(AVD_OP_SL_DIM_START |
 				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /
@@ -760,6 +763,10 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
 	unsigned int aligned_width, aligned_height, width, height;
+	/* Interchange images are laid out on 32-pixel tile columns. */
+	unsigned int width_align =
+		avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat) ?
+		AVD_IX_TILE : 64;
 
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
@@ -778,7 +785,8 @@ static int validate_dec_params(struct avd_ctx *ctx,
 		return -EINVAL;
 
 	aligned_width = max_t(unsigned int,
-			      round_up(dec_params->frame_width_minus_1 + 1, 64),
+			      round_up(dec_params->frame_width_minus_1 + 1,
+				       width_align),
 			      64);
 	aligned_height = max_t(unsigned int,
 			       round_up(dec_params->frame_height_minus_1 + 1, 16),
@@ -817,7 +825,7 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx, struct avd_vp9_bank *bank)
 			    10 :
 			    8;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -971,6 +979,9 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_vp9_frame_image_fmt(dec_params));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, dec_params->frame_width_minus_1 + 1,
+					dec_params->frame_height_minus_1 + 1);
 	if (ret)
 		return ret;
 
@@ -1396,7 +1407,7 @@ static unsigned int avd_vp9_pp_kicks(struct avd_ctx *ctx)
 {
 	struct avd_vp9_ctx *priv = ctx->priv;
 
-	return max_t(int, priv->b->submit_num, 1);
+	return max_t(u32, priv->b->submit_num, 1);
 }
 
 static void avd_vp9_submit(struct avd_ctx *ctx)
@@ -1415,7 +1426,7 @@ static void avd_vp9_submit(struct avd_ctx *ctx)
 		       AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
 		       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
 	       avd->ctrl + avd->variant->submit_offset);
-	for (int i = 0; i < vp9_ctx->b->submit_num - 1; i++)
+	for (u32 i = 1; i < vp9_ctx->b->submit_num; i++)
 		writel(AVD_OP_EXEC | submit_mask |
 			       AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
 			       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),

@@ -127,9 +127,11 @@ struct apple_spmi {
 	/* The sources a driver uses, enabled or not. */
 	DECLARE_BITMAP(irq_used, SPMI_MAX_PERIPHERAL_IRQS);
 	int irq;
+	bool keep_pending;
 	bool notify_irq;
 	bool notify_parked;
 	bool prev_fail;
+	unsigned int held_spurious;
 };
 
 static void apple_spmi_irq_ack_raw(struct apple_spmi *spmi, u32 irq)
@@ -531,8 +533,16 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 		handled = true;
 	}
 	/* Other queues' responses, such as the sleep's own commands at the debug link's cut. */
-	if (val & ~BIT(notify % 32)) {
-		writel(val & ~BIT(notify % 32), spmi->regs + spmi->hw->irq_ack + (notify / 32) * 4);
+	val &= ~BIT(notify % 32);
+	if (val && spmi->keep_pending) {
+		u32 enabled = readl(spmi->regs + spmi->hw->irq_mask + (notify / 32) * 4);
+
+		/* The sleep driver can enable controller sources outside this driver. */
+		held |= !!(val & ~enabled);
+		val &= enabled;
+	}
+	if (val) {
+		writel(val, spmi->regs + spmi->hw->irq_ack + (notify / 32) * 4);
 		handled = true;
 	}
 
@@ -549,6 +559,14 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 		 * pending for its unmask: it isn't a bad interrupt either.
 		 */
 		stray = val & ~spmi->irq_used[offset / sizeof(val)];
+		if (stray && spmi->keep_pending) {
+			void __iomem *mask = spmi->regs + spmi->hw->irq_mask + offset;
+			u64 enabled = readl(mask);
+
+			enabled |= (u64)readl(mask + 4) << 32;
+			held |= !!(stray & ~enabled);
+			stray &= enabled;
+		}
 		if (stray) {
 			writel(lower_32_bits(stray), spmi->regs + spmi->hw->irq_ack + offset);
 			writel(upper_32_bits(stray), spmi->regs + spmi->hw->irq_ack + offset + 4);
@@ -574,8 +592,36 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
 	 * Keep the diagnostic for unclassified nonempty samples, including a
 	 * mask transition; an empty parent needs no invented controller ACK.
 	 */
-	if (!handled && !held && raw_pending)
+	if (handled) {
+		spmi->held_spurious = 0;
+	} else if (held && spmi->keep_pending) {
+		/*
+		 * Masked pending bits should not re-assert the parent IRQ; if they
+		 * ever do, bound retries and ack stuck unowned masked bits without
+		 * dropping driver-requested interrupts or the RX notify vector.
+		 */
+		if (++spmi->held_spurious >= 8) {
+			u32 used_words[SPMI_MAX_PERIPHERAL_IRQS / 32];
+
+			dev_warn_once(spmi->dev,
+				      "stuck masked pending SPMI interrupt; acknowledging unowned bits\n");
+			bitmap_to_arr32(used_words, spmi->irq_used, notify);
+			for (offset = 0; offset <= (notify / 32) * 4; offset += 4) {
+				u32 pend = readl(spmi->regs + spmi->hw->irq_ack + offset);
+				u32 mask = readl(spmi->regs + spmi->hw->irq_mask + offset);
+				u32 owned = (offset < (notify / 32) * 4) ?
+					    used_words[offset / 4] : BIT(notify % 32);
+				u32 stuck = pend & ~mask & ~owned;
+
+				if (stuck)
+					writel(stuck, spmi->regs + spmi->hw->irq_ack + offset);
+			}
+			spmi->held_spurious = 0;
+			handled = true;
+		}
+	} else if (!held && raw_pending) {
 		handle_bad_irq(desc);
+	}
 	/*
 	 * The acks are posted writes: let them reach the controller before the parent is
 	 * unmasked, or it fires again for what was just cleared.
@@ -613,8 +659,11 @@ static int apple_spmi_init_irq(struct platform_device *pdev,
 	for (size_t offset = 0; offset < spmi->num_irqs / 8 + (spmi->hw->legacy_irqs ? 4 : 0);
 	     offset += 4) {
 		writel(0, spmi->regs + spmi->hw->irq_mask + offset);
-		writel(U32_MAX, spmi->regs + spmi->hw->irq_ack + offset);
+		if (!spmi->keep_pending)
+			writel(U32_MAX, spmi->regs + spmi->hw->irq_ack + offset);
 	}
+	if (spmi->keep_pending)
+		apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
 
 	spmi->irqd = devm_irq_domain_instantiate(&pdev->dev, &info);
 	if (IS_ERR(spmi->irqd))
@@ -731,6 +780,8 @@ static int apple_spmi_probe(struct platform_device *pdev)
 	spmi->hw = device_get_match_data(&pdev->dev);
 	if (!spmi->hw)
 		return -EINVAL;
+	spmi->keep_pending = of_property_read_bool(pdev->dev.of_node,
+						   "apple,keep-pending-irqs");
 	spmi->num_irqs = spmi->hw->num_irqs;
 	if (spmi->hw->legacy_irqs) {
 		u32 response_vector;
@@ -834,6 +885,26 @@ void apple_spmi_fifo_unlock(struct device *dev)
 	mutex_unlock(&spmi->fifo_lock);
 }
 EXPORT_SYMBOL_GPL(apple_spmi_fifo_unlock);
+
+/* Only called during the platform's noirq resume with secondary CPUs offline. */
+bool apple_spmi_irq_wake_armed(struct device *dev, unsigned int hwirq)
+{
+	struct apple_spmi *spmi;
+	struct irq_data *data;
+	unsigned int irq;
+
+	if (!dev || dev->driver != &apple_spmi_driver.driver)
+		return false;
+	spmi = dev_get_drvdata(dev);
+	if (!spmi->irqd || hwirq >= spmi->hw->num_irqs ||
+	    !test_bit(hwirq, spmi->irq_mask_cache))
+		return false;
+
+	irq = irq_find_mapping(spmi->irqd, hwirq);
+	data = irq ? irq_get_irq_data(irq) : NULL;
+	return data && irqd_is_wakeup_armed(data) && !irqd_irq_disabled(data);
+}
+EXPORT_SYMBOL_GPL(apple_spmi_irq_wake_armed);
 
 module_platform_driver(apple_spmi_driver);
 

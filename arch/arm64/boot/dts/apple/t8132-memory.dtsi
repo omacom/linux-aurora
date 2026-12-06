@@ -56,6 +56,11 @@
 			compatible = "apple,t8132-clpc";
 			reg = <3>;
 			apple,gpu-power-state = <&ps_gfx>;
+			apple,gpu-busy-memory-states = <1 2 4 5>, <0 0 0 3>;
+			apple,gpu-busy-permille = <160 500 800>;
+			/* Per-cluster CPM keep-alive registers (E-cluster, P-cluster). */
+			apple,cpg-keepalive-regs = /bits/ 64 <0x210e402f0 0x8
+							      0x211e402f0 0x8>;
 		};
 	};
 };

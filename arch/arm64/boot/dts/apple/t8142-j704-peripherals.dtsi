@@ -185,6 +185,13 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
+		};
 	};
 
 	mtp: mtp@394600000 {
@@ -247,6 +254,16 @@
 
 			/* Layout is filled by the loader using this machine's own data. */
 			keyboard: keyboard { };
+
+			/*
+			 * The trackpad's haptic engine. The MTP firmware offers it
+			 * as interface 4 "actuator"; without this node the click
+			 * stays firmware-driven and there is no Force Touch stage.
+			 */
+			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };

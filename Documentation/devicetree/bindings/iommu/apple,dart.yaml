@@ -36,6 +36,8 @@ properties:
           - apple,t8152-acio-dart
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
+          - apple,t8152-ane-dart
+          - apple,t8152-disp-isoc-dart
       - items:
           - const: apple,t8140-ane-dart
           - const: apple,t8140-dart
@@ -159,6 +161,18 @@ properties:
     description:
       The last word of each filter entry, one per range in apple,dapf-ranges.
       1 where absent.
+
+  apple,dapf-ctrl:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The control word of each filter entry, in apple,dapf-ranges order.
+      Takes precedence over apple,dapf-r0 when both are supplied.
+
+  apple,dapf-r0:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The config word of each filter entry, the one written last, one per
+      range in apple,dapf-ranges. 0x31 where absent.
 
   apple,restore-on-power-up:
     type: boolean
@@ -356,6 +370,7 @@ required:
   - interrupts
 
 dependencies:
+  apple,dapf-ctrl: [ 'apple,dapf-ranges' ]
   apple,gapf-slice-values: [ 'apple,gapf-slice' ]
   apple,sid16-page: [ 'apple,managed-sids' ]
 
@@ -389,6 +404,8 @@ allOf:
               - apple,t8152-acio-dart
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
+              - apple,t8152-ane-dart
+              - apple,t8152-disp-isoc-dart
     then:
       description:
         The T8152 Gen3 DARTs in front of the display coprocessors and their
@@ -402,6 +419,9 @@ allOf:
         inactive streams and are initialized by the operating system.
         The T8152 AVD instance uses the same aperture, starts unlocked with
         inactive streams and is initialized after its PSD domain is on.
+        The T8152 ANE instances (four per engine) use the same aperture,
+        start unlocked with inactive streams, and initialize stream 0 with
+        four-level 42-bit tables after their PSD power domain is on.
       properties:
         reg:
           minItems: 2
@@ -423,7 +443,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8152-avd-dart
+            enum:
+              - apple,t8152-avd-dart
+              - apple,t8152-ane-dart
     then:
       required:
         - power-domains

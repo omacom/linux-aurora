@@ -39,8 +39,6 @@ typedef uint64_t u64; typedef int64_t s64; typedef int64_t ktime_t;
 #define lock_map_acquire_try(x) ((void)0)
 #define lock_map_release(x) ((void)0)
 #define trace_suspend_resume(...) ((void)0)
-#define WARN_ON(x) ((x)?(warnings++,1):0)
-#define WARN_ON_ONCE(x) WARN_ON(x)
 #define pr_err(...) ((void)0)
 #define for_each_cpu(cpu,mask) for(cpu=0;cpu<(mask)->count;cpu++)
 #define per_cpu(v,cpu) v[cpu]
@@ -49,10 +47,17 @@ struct platform_device {struct {struct device_node *of_node;} dev;};
 static struct platform_device pdev;
 struct module; struct cpumask {int count;};
 struct cpuidle_device; struct cpuidle_driver;
-struct cpuidle_device {int cpu; struct cpuidle_state_usage states_usage[10];};
+struct cpuidle_device {int cpu; ktime_t next_hrtimer; struct cpuidle_state_usage states_usage[10];};
 static struct cpumask possible={6}; static const struct cpumask *cpu_possible_mask=&possible;
 static struct cpuidle_device cpuidle_dev[6];
 static int current, irq[6], warnings, wfi, deep, pm, pm_fail, reg_fail=-1, drv_fail;
+static bool warn_on(bool condition)
+{
+    warnings += condition;
+    return condition;
+}
+#define WARN_ON(x) warn_on(x)
+#define WARN_ON_ONCE(x) WARN_ON(x)
 static int registered[6], unregistered, rcu[6], frozen, stopped[6], online=6;
 static int tick_freeze_depth, tick_freeze_lock, tick_freeze_map, system_state;
 static int tk_suspend, tk_resume, local_suspend, local_resume, sched_suspend, sched_resume;
@@ -88,16 +93,32 @@ static void cpu_do_idle(void);
 static int cpuidle_register_driver(struct cpuidle_driver *drv);
 static int cpuidle_register_device(struct cpuidle_device *dev){if(dev->cpu==reg_fail)return -5; registered[dev->cpu]=1;return 0;}
 static void cpuidle_unregister(struct cpuidle_driver *drv){(void)drv;memset(registered,0,sizeof(registered));unregistered++;}
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
+typedef void (*smp_call_func_t)(void *info);
+static const struct cpumask *sync_mask; static int sync_calls, sync_wait;
+static void on_each_cpu_mask(const struct cpumask *mask, smp_call_func_t func, void *info, bool wait){sync_mask=mask;sync_wait=wait;func(info);sync_calls++;}
+struct apple_cpuidle_park_ops {void *(*enter)(unsigned int cpu, ktime_t next_wake, s64 latency_limit_ns); void (*exit)(void *cookie);};
+static const struct apple_cpuidle_park_ops *apple_park_ops;
+static int park_enter, park_exit, park_cookie, wfi_rcu, wfi_irq;
+static bool park_take=true;
+static s64 cpuidle_governor_latency_req(unsigned int cpu){(void)cpu;return 123000;}
 '''
 MAIN = r'''
 static int cpuidle_register_driver(struct cpuidle_driver *drv){if(drv_fail)return -5;__cpuidle_driver_init(drv);return 0;}
 static void cpu_do_idle(void){
-    check(irq[current]);wfi++;
+    check(irq[current]);wfi++;wfi_rcu=rcu[current];wfi_irq=irq[current];
     if(fanout && current<5){int previous=current;current++;irq[current]=1;
         cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[current],100000);current=previous;}
     if(faulty_irq)irq[current]=0;
 }
 static struct cpuidle_driver original;
+/* The hooks run with RCU watching, and interrupts off from @enter through the WFI to @exit. */
+static void *mock_park_enter(unsigned int cpu, ktime_t next_wake, s64 latency){
+    check(irq[current]&&rcu[current]==0&&cpu==(unsigned)current&&next_wake==777&&latency==123000);
+    park_enter++;return park_take?&park_cookie:NULL;}
+static void mock_park_exit(void *cookie){check(irq[current]&&rcu[current]==0&&cookie==&park_cookie);park_exit++;}
+static const struct apple_cpuidle_park_ops mock_park_ops={mock_park_enter,mock_park_exit};
 static void reset(const char *m){
     apple_idle_driver=original;machine=m; current=0;
     memset(cpuidle_dev,0,sizeof(cpuidle_dev)); memset(registered,0,sizeof(registered));
@@ -105,6 +126,8 @@ static void reset(const char *m){
     wfi=deep=pm=pm_fail=warnings=unregistered=0;reg_fail=-1;drv_fail=0;
     tick_freeze_depth=frozen=tk_suspend=tk_resume=local_suspend=local_resume=sched_suspend=sched_resume=0;
     fanout=faulty_irq=0;
+    apple_park_ops=NULL;park_enter=park_exit=wfi_rcu=wfi_irq=0;park_take=true;
+    sync_mask=NULL;sync_calls=sync_wait=0;
 }
 int main(void){
     original=apple_idle_driver;
@@ -115,12 +138,37 @@ int main(void){
     check(apple_idle_driver.state_count==(EXPECT_FIXED?2:1));
     check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==expected);
     check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==expected);
-    check(tick_freeze_depth==0&&!frozen);check(deep==0&&pm==0);
+    check(tick_freeze_depth==0&&!frozen&&system_state==SYSTEM_RUNNING);check(deep==0&&pm==0);
     check(local_suspend==expected&&local_resume==expected);
     if(EXPECT_FIXED){
-        check(apple_idle_driver.states[1].enter==apple_enter_wfi);
-        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi);
-        check(apple_idle_driver.states[1].flags==0);
+        check(apple_idle_driver.states[1].enter==apple_enter_wfi_park);
+        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_rcu);
+        check(apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+        check(apple_idle_driver.states[1].exit_latency==apple_idle_driver.states[0].exit_latency);
+        check(apple_idle_driver.states[1].target_residency==apple_idle_driver.states[0].target_residency);
+        /* The parking hooks run around the WFI of index 1, never in s2idle. */
+        reset("apple,t8140");apple_cpuidle_probe(&pdev);apple_park_ops=&mock_park_ops;
+        cpuidle_dev[0].next_hrtimer=777;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==1&&park_exit==1&&wfi==1&&rcu[0]==0);
+        check(wfi_rcu==1&&wfi_irq==1);
+        park_take=false;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==2&&park_exit==1&&wfi==2);
+        check(wfi_rcu==1&&wfi_irq==1);
+        apple_park_ops=NULL;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==2&&park_exit==1&&wfi==3&&rcu[0]==0);
+        check(wfi_rcu==1);
+        /* Waiting for a cluster to leave the hooks interrupts its CPUs alone, and waits. */
+        {struct cpumask cluster={2};apple_cpuidle_park_sync(&cluster);
+         check(sync_calls==1&&sync_mask==&cluster&&sync_wait==1);}
+        apple_park_ops=&mock_park_ops;
+        check(apple_idle_driver.states[0].enter(&cpuidle_dev[0],&apple_idle_driver,0)==0);
+        check(park_enter==2&&wfi==4);
+        check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
+        check(park_enter==2&&park_exit==1&&wfi==5&&rcu[0]==0&&tick_freeze_depth==0);
+        check(wfi_rcu==1);
         check(apple_idle_driver.states[1].exit_latency_ns==1000);
         check(apple_idle_driver.states[1].target_residency_ns==1000);
         check(apple_idle_driver.states[1].power_usage==apple_idle_driver.states[0].power_usage);
@@ -144,7 +192,9 @@ int main(void){
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==0);
         reset("apple,t8140");apple_cpuidle_probe(&pdev);apple_idle_driver.states[1].flags=CPUIDLE_FLAG_TIMER_STOP;
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,CPUIDLE_FLAG_TIMER_STOP,false)==0);
+        /* The core's leaked-IRQ check, on a state that leaves RCU to the core. */
         reset("apple,t8140");apple_cpuidle_probe(&pdev);faulty_irq=1;
+        apple_idle_driver.states[1].enter_s2idle=apple_enter_wfi;apple_idle_driver.states[1].flags=0;
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(warnings==1&&tick_freeze_depth==0&&rcu[0]==0&&stopped[0]==0);
     }
@@ -164,8 +214,8 @@ int main(void){
     {
         const char *m="apple,t6041";
         reset(m);check(!apple_cpuidle_probe(&pdev));
-        check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_wfi);
-        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi&&apple_idle_driver.states[1].flags==0);
+        check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_wfi_park);
+        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_rcu&&apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
         check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==1);
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(local_suspend==1&&local_resume==1&&deep==0&&pm==0&&tick_freeze_depth==0&&!frozen);
@@ -190,7 +240,9 @@ def s2idle(root):
     text = MOCKS.replace('struct cpuidle_device {int cpu;', structs + drvstruct + '\nstruct cpuidle_device {int cpu;')
     text += '\n' + function(driver, '__cpuidle_driver_init') + function(core, 'cpuidle_register')
     text += apple[apple.index('enum idle_state {'):apple.index('asm(')]
-    text += function(apple, 'apple_enter_wfi') + function(apple, 'apple_enter_idle')
+    text += function(apple, 'apple_enter_wfi') + function(apple, 'apple_enter_wfi_rcu')
+    text += function(apple, 'apple_enter_wfi_park') + function(apple, 'apple_enter_idle')
+    text += function(apple, 'apple_cpuidle_park_nop') + function(apple, 'apple_cpuidle_park_sync')
     text += apple[apple.index('static struct cpuidle_driver apple_idle_driver ='):apple.index('static int apple_cpuidle_probe')]
     text += function(apple, 'apple_cpuidle_probe')
     text += function(tick, 'tick_freeze') + function(tick, 'tick_unfreeze')

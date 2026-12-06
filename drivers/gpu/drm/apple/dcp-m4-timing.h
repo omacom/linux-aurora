@@ -148,7 +148,7 @@ static inline int dcp_m4_timing_axis(const struct dcp_m4_timing_parser *p,
 		"Active", "Total", "FrontPorch", "SyncWidth", "BackPorch", "PreciseSyncRate",
 		"SyncPolarity", "PixelRepetition",
 	};
-	const u32 (*values)[8] = dcp_m4_pf->timing;
+	const u32 (*values)[8] = dcp_m4_panel ? dcp_m4_panel->timing : NULL;
 	int axis = dcp_m4_timing_field(p, mode, name, 1);
 
 	if (!values)
@@ -173,7 +173,7 @@ static inline int dcp_m4_parse_timing(const void *data, size_t size, struct dcp_
 	unsigned int mode = 0, element = 1;
 	const u32 *h, *v;
 
-	if (!dcp_m4_pf->timing)
+	if (!dcp_m4_panel || !dcp_m4_panel->timing)
 		return -ENODEV;
 	if (!data || !out || size < 4 || size > (1U << 20) || get_unaligned_le32(data) != 0xd3)
 		return -EINVAL;
@@ -188,7 +188,7 @@ static inline int dcp_m4_parse_timing(const void *data, size_t size, struct dcp_
 		goto done;
 	ret = -EINVAL;
 	if (p->pos != size || p->token[0].type != 2 || !p->token[0].count ||
-	    p->token[0].count > dcp_m4_pf->timing_elements)
+	    p->token[0].count > dcp_m4_panel->timing_elements)
 		goto done;
 	/* Exactly one element is ID 2, and no other is preferred. */
 	for (unsigned int i = 0; i < p->token[0].count;
@@ -224,8 +224,8 @@ static inline int dcp_m4_parse_timing(const void *data, size_t size, struct dcp_
 	for (unsigned int i = 0; i < 7; i++)
 		if (!dcp_m4_timing_equals(p, color, color_fields[i], 4, color_values[i]))
 			goto done;
-	h = dcp_m4_pf->timing[0];
-	v = dcp_m4_pf->timing[1];
+	h = dcp_m4_panel->timing[0];
+	v = dcp_m4_panel->timing[1];
 	*out = (struct dcp_m4_timing) {
 		.id = 2, .color_id = 1,
 		.hdisplay = h[0], .hsync_start = h[0] + h[2],

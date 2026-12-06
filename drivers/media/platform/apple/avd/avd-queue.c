@@ -89,6 +89,7 @@ static void avd_retire(struct avd_dev *avd)
 			} else if (ctx->coded_fmt_desc->ops->done) {
 				ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, state);
 			}
+			avd_frame_put_refs(f);
 			if (ctx->coded_fmt_desc->frame_ops && f->src->vb2_buf.req_obj.req)
 				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
 							   &ctx->ctrl_hdl);
@@ -386,15 +387,26 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
 	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
+	struct vb2_v4l2_buffer *dst;
 	struct avd_frame *f = NULL;
 	unsigned long flags;
 	unsigned int i, inflight, streams;
+	bool dst_pinned;
 	int ret;
 
 	mutex_lock(&avd->queue_mutex);
 	/* A queued retry can outlive drain/abort finishing its m2m dispatch. */
 	if (v4l2_m2m_get_curr_priv(avd->m2m_dev) != ctx)
 		goto unlock;
+	/*
+	 * A requeued CAPTURE buffer can still be a reference of an older frame
+	 * in flight. Writing it, or replacing its timestamp and layout, must
+	 * wait until that frame retires, unless the codec orders the reuse.
+	 * Pins only drop under queue_mutex, so this stays true until the
+	 * retirement that restarts the deferred job.
+	 */
+	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	dst_pinned = dst && avd_dst_reuse_waits(ctx, dst);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	if (avd->deferred_ctx == ctx)
 		avd->deferred_ctx = NULL;
@@ -410,7 +422,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 						 VB2_BUF_STATE_ERROR);
 		goto unlock;
 	}
-	if (avd->inflight < avd_max_inflight(avd)) {
+	if (!dst_pinned && avd->inflight < avd_max_inflight(avd)) {
 		for (i = 0; i < AVD_MAX_FRAMES; i++) {
 			if (avd->frames[i].state == AVD_FRAME_FREE) {
 				f = &avd->frames[i];
@@ -419,10 +431,16 @@ static void avd_queue_submit_work(struct work_struct *work)
 		}
 	}
 	if (!f) {
-		/* Keep the m2m job; the worker restarts it when a slot frees. */
+		/*
+		 * Keep the m2m job; the worker restarts it when a frame retires.
+		 * The pinning frame is in flight and its retirement runs the
+		 * worker, so a pinned destination needs no kick, which would
+		 * only restart the job before the pin drops.
+		 */
 		avd->deferred_ctx = ctx;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		if (!dst_pinned)
+			mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 		goto unlock;
 	}
 	ret = avd_slot_reserve(f, ctx, ++avd->frame_seq);
@@ -514,6 +532,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 			ops->retire(ctx, f, VB2_BUF_STATE_DONE);
 		else if (!ops && ctx->coded_fmt_desc->ops->done)
 			ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, VB2_BUF_STATE_DONE);
+		avd_frame_put_refs(f);
 		if (ops && f->src->vb2_buf.req_obj.req)
 			v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
 		spin_lock_irqsave(&avd->queue_lock, flags);
@@ -626,9 +645,15 @@ void avd_queue_drain(struct avd_ctx *ctx)
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	/* A deferred job is still m2m's running job: end it so abort can wait. */
-	if (finish_deferred)
+	if (finish_deferred) {
+		struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+
+		/* Complete the request's controls too, or its fd never signals. */
+		if (src && src->vb2_buf.req_obj.req)
+			v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
 		v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev, ctx->fh.m2m_ctx,
 						 VB2_BUF_STATE_ERROR);
+	}
 	avd_retire(avd);
 
 	/*

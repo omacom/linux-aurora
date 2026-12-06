@@ -20,7 +20,8 @@ MUTATIONS = {
     # The M1 layout on M4 cores: counters 3-5 and 7-9 never count.
     'm1-layout': ('shift = (index - 2) * 16;', 'shift = (index - 2) * 8;'),
     # Cycles allowed on a configurable counter, which counts nothing.
-    'cycles-anywhere': ('\t\treturn BIT(0);\n', '\t\treturn BIT(0) | M4_PMU_CNTR_EVT;\n'),
+    'cycles-anywhere': ('\tcase M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE:\n\t\treturn BIT(0);\n',
+                        '\tcase M4_PMU_PERFCTR_CORE_ACTIVE_CYCLE:\n\t\treturn BIT(0) | M4_PMU_CNTR_EVT;\n'),
     # Counters 8 and 9 exposed although they never count.
     'expose-8-9': ('#define M4_PMU_CNTR_EVT\t\t\tGENMASK(7, 2)', '#define M4_PMU_CNTR_EVT\t\t\tGENMASK(9, 2)'),
     # Filter flags back inside the 16-bit event field.

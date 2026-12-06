@@ -277,11 +277,19 @@
 	status = "okay";
 };
 
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
+};
+
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -302,6 +310,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -634,8 +643,17 @@
 	};
 };
 
+/*
+ * DRM owns swap slots 0 and 1 on the internal DCP (no apple,iomfb-surfaces),
+ * so the software camera indicator takes slot 3, as verified on J516s.
+ */
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp {
 	apple,platform-id = <9>;
+	apple,camera-indicator = <&dcp>;
 };
 
 #include "isp-imx558-cfg0.dtsi"

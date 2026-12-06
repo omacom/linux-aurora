@@ -216,6 +216,13 @@ properties:
 
   ranges: true
 
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Connection to the DisplayPort/HDMI audio interface.
+
 patternProperties:
   "^usb-c@[0-9a-f]+$":
     type: object

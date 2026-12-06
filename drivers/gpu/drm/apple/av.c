@@ -22,6 +22,8 @@
 #include "cec.h"
 #include "dcp.h"
 #include "dcp-internal.h"
+#include "iomfb_iboot.h"
+#include "t8132_ext_drm.h"
 
 struct dcp_av_audio_cmds {
 	/* commands in group 0*/
@@ -99,9 +101,13 @@ struct audiosrv_data {
 	struct platform_device *audio_dev;
 	bool plugged;
 	struct mutex plug_lock;
+	/* Serializes callbacks made outside plug_lock against av_detach_audio_dev(). */
+	struct rw_semaphore audio_cb_rwsem;
 
 	struct apple_epic_service *srv;
 	struct rw_semaphore srv_rwsem;
+	/* Classic instance currently waiting on Close (plug_lock). */
+	struct apple_epic_service *closing_srv;
 	/* Workqueue for starting the audio service */
 	struct work_struct start_av_service_wq;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -136,6 +142,7 @@ struct audiosrv_data {
 	bool warned_get_elements;
 	bool warned_get_product_attrs;
 	bool is_open;
+	bool ready;
 	/*
 	 * A classic Open the firmware refused (-EINVAL), judged once the
 	 * instance has had time to be replaced (av_work_open_check()).
@@ -306,9 +313,13 @@ int dcp_audiosrv_stoplink(struct device *dev)
 
 int dcp_audiosrv_unprepare(struct device *dev)
 {
-	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct apple_dcp *dcp;
+	struct audiosrv_data *asrv;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_unprepare, dev);
+	dcp = dev_get_drvdata(dev);
+	asrv = dcp->audiosrv;
 
 	down_write(&asrv->srv_rwsem);
 	ret = afk_service_call(asrv->srv, 0, asrv->cmds.unprepare, NULL, 0, 64,
@@ -333,9 +344,16 @@ static bool av_desktop_audio_role(struct apple_dcp *dcp)
 	       dcp_is_v27_external(dcp);
 }
 
+static bool dcp_is_iboot_audio(const struct apple_dcp *dcp)
+{
+	return dcp && dcp->fw_compat == DCP_FIRMWARE_IBOOT;
+}
+
 bool dcp_audiosrv_link_by_format(struct device *dev)
 {
-	return dcp_is_v27_external(dev_get_drvdata(dev));
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	return dcp_is_v27_external(dcp) || dcp_is_iboot_audio(dcp);
 }
 
 /* Native audio links are selected from the firmware role, before service start. */
@@ -343,7 +361,8 @@ bool dcp_audiosrv_native_link(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
-	return dcp_is_v14_7_external(dcp) || av_desktop_audio_role(dcp);
+	return dcp_is_v14_7_external(dcp) || av_desktop_audio_role(dcp) ||
+	       dcp_is_iboot_audio(dcp);
 }
 
 /* The 14.7 external role's audio service calls; KUnit stubs them. */
@@ -617,7 +636,7 @@ int dcp_audiosrv_link(struct device *dev, enum dcp_audio_link op,
 		return 0;
 	static_assert(sizeof(*cookie) == DCP_SOUND_COOKIE_SIZE_V14_7);
 	static_assert(sizeof(struct dcp_audio_link_format) <= sizeof(*cookie));
-	by_format = dcp_is_v27_external(dcp);
+	by_format = dcp_is_v27_external(dcp) || dcp_is_iboot_audio(dcp);
 	if (!by_format)
 		memcpy(body, cookie, sizeof(*cookie));
 	else if (op != DCP_AUDIO_LINK_QUERY)
@@ -636,18 +655,34 @@ int dcp_audiosrv_link(struct device *dev, enum dcp_audio_link op,
 		/* A link ends on the instance it was prepared on; one gone took it along. */
 		if (op != DCP_AUDIO_LINK_PREPARE && asrv->link_gen != asrv->open_gen)
 			return -ENODEV;
+		memset(reply, 0, sizeof(reply));
 		ret = av_audiosrv_call(asrv->open_srv, command, body, sizeof(body), 0,
 				       reply, sizeof(reply));
 		if (ret)
 			return ret;
-		status = get_unaligned_le32(by_format ? reply : reply + 48);
 		if (op == DCP_AUDIO_LINK_QUERY) {
+			status = get_unaligned_le32(by_format ? reply : reply + 48);
 			dev_dbg(dev, "audiosrv: link state %#x\n", status);
 			return 0;
 		}
-		if (by_format ? status != 1 : status) {
-			dev_err(dev, "audiosrv: link method %u answered %#x\n", command, status);
-			return -EIO;
+		/*
+		 * iBoot firmware echoes the 48-byte format header at +0 and
+		 * returns the IOReturn status at +48.
+		 */
+		if (dcp_is_iboot_audio(dcp)) {
+			status = get_unaligned_le32(reply + 48);
+			if (status) {
+				dev_err(dev, "audiosrv: link method %u answered %#x\n",
+					command, status);
+				return -EIO;
+			}
+		} else {
+			status = get_unaligned_le32(by_format ? reply : reply + 48);
+			if (by_format ? status != 1 : status) {
+				dev_err(dev, "audiosrv: link method %u answered %#x\n",
+					command, status);
+				return -EIO;
+			}
 		}
 		if (op == DCP_AUDIO_LINK_PREPARE) {
 			if (!av_audiosrv_open_published(asrv))
@@ -845,9 +880,20 @@ int dcp_audio_sink_eld(struct device *dev, u8 *eld, size_t size)
 	dcp = dev_get_drvdata(dev);
 	if (!dcp)
 		return -ENODEV;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+	if (dcp->fw_compat == DCP_FIRMWARE_IBOOT) {
+		struct dcp_iboot *ib = READ_ONCE(dcp->iboot);
+
+		if (!ib)
+			return -ENODEV;
+		guard(mutex)(&ib->connector.eld_mutex);
+		memcpy(eld, ib->connector.eld, min(size, sizeof(ib->connector.eld)));
+		return 0;
+	}
+#endif
 	connector = READ_ONCE(dcp->connector);
 	if (!connector)
-		return -ENODEV;
+		return t8132_ext_drm_sink_eld(dev, eld, size);
 	guard(mutex)(&connector->base.eld_mutex);
 	memcpy(eld, connector->base.eld, min(size, sizeof(connector->base.eld)));
 	return 0;
@@ -932,7 +978,8 @@ static void av_video_init(struct apple_epic_service *service, const char *name,
 	struct audiosrv_data *asrv = service->ep->dcp->audiosrv;
 	struct apple_epic_service *old;
 
-	if (!asrv || !dcp_is_v27_external(service->ep->dcp))
+	if (!asrv || (!dcp_is_v27_external(service->ep->dcp) &&
+		      !dcp_is_iboot_audio(service->ep->dcp)))
 		return;
 	service = afk_service_get(service);
 	if (!service)
@@ -1103,6 +1150,58 @@ static const struct apple_epic_service_ops avep_ops[] = {
 	{}
 };
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+enum av_iboot_service_kind {
+	AV_IBOOT_NONE = 0,
+	AV_IBOOT_AUDIO = 1,
+	AV_IBOOT_VIDEO = 2,
+};
+
+static void av_iboot_init(struct apple_epic_service *service, const char *name,
+			  const char *class, s64 unit)
+{
+	if (name && strstr(name, "dcpav-audio-interface")) {
+		service->cookie = (void *)AV_IBOOT_AUDIO;
+		av_audiosrv_init(service, name, class, unit);
+	} else if (name && strstr(name, "dcpav-video-interface")) {
+		struct dcp_iboot *ib = READ_ONCE(service->ep->dcp->iboot);
+
+		service->cookie = (void *)AV_IBOOT_VIDEO;
+		av_video_init(service, name, class, unit);
+		if (ib)
+			dcp_iboot_av_started(ib);
+	} else {
+		service->cookie = (void *)AV_IBOOT_NONE;
+	}
+}
+
+static int av_iboot_report(struct apple_epic_service *service, u32 idx,
+			   const void *data, size_t data_size)
+{
+	if (service->cookie == (void *)AV_IBOOT_AUDIO)
+		return av_audiosrv_report(service, idx, data, data_size);
+	return 0;
+}
+
+static void av_iboot_teardown(struct apple_epic_service *service)
+{
+	if (service->cookie == (void *)AV_IBOOT_AUDIO)
+		av_audiosrv_teardown(service);
+	else if (service->cookie == (void *)AV_IBOOT_VIDEO)
+		av_video_teardown(service);
+	else
+		afk_service_disable(service);
+}
+
+static const struct apple_epic_service_ops av_iboot_ops = {
+	.name = "dcpav-iboot",
+	.reusable = true,
+	.init = av_iboot_init,
+	.report = av_iboot_report,
+	.teardown = av_iboot_teardown,
+};
+#endif
+
 void av_audio_sink_changed(struct apple_dcp *dcp)
 {
 	struct audiosrv_data *asrv = dcp->audiosrv;
@@ -1164,7 +1263,7 @@ void av_service_connect(struct apple_dcp *dcp)
 	if (dcp_audiosrv_native_link(dcp->dev)) {
 		if (dcp_is_v14_7_external(dcp) && !iomfb_v14_7_external_powered(dcp))
 			goto out;
-		if (dcp_is_v27_external(dcp)) {
+		if (dcp_is_v27_external(dcp) || dcp_is_iboot_audio(dcp)) {
 			u64 gen;
 
 			scoped_guard(rwsem_read, &asrv->srv_rwsem)
@@ -1228,6 +1327,7 @@ void av_audio_before_modeset(struct apple_dcp *dcp)
 
 	if (!asrv || !dcp_audiosrv_native_link(dcp->dev))
 		return;
+	guard(rwsem_read)(&asrv->audio_cb_rwsem);
 	scoped_guard(mutex, &asrv->plug_lock) {
 		if (asrv->plugged)
 			audio_dev = asrv->audio_dev;
@@ -1268,29 +1368,33 @@ static void __av_service_disconnect(struct apple_dcp *dcp, const u64 *gen)
 		struct platform_device *audio_dev = NULL;
 		bool published = true;
 
-		/*
-		 * Each step acts on instance @gen only, checked as it is taken:
-		 * a successor may be published and opened in between.
-		 */
-		scoped_guard(mutex, &asrv->plug_lock) {
-			if (gen) {
-				scoped_guard(rwsem_read, &asrv->srv_rwsem)
-					published = asrv->gen == *gen;
+		scoped_guard(rwsem_read, &asrv->audio_cb_rwsem) {
+			/*
+			 * Each step acts on instance @gen only, checked as it is taken:
+			 * a successor may be published and opened in between.
+			 */
+			scoped_guard(mutex, &asrv->plug_lock) {
+				if (gen) {
+					scoped_guard(rwsem_read, &asrv->srv_rwsem)
+						published = asrv->gen == *gen;
+				}
+				if (published) {
+					audio_dev = asrv->audio_dev;
+					if (audio_dev)
+						dcpaud_disconnect(audio_dev);
+				}
 			}
-			if (published) {
-				audio_dev = asrv->audio_dev;
-				if (audio_dev)
-					dcpaud_disconnect(audio_dev);
+			if (published && audio_dev) {
+				/*
+				 * The open PCM's link ends on the service, before its
+				 * Close; outside plug_lock, which the endpoint's
+				 * receive path takes.
+				 */
+				dcpaud_release_link(audio_dev, gen);
 			}
 		}
 		if (!published)
 			goto out;
-		/*
-		 * The open PCM's link ends on the service, before its Close;
-		 * outside plug_lock, which the endpoint's receive path takes.
-		 */
-		if (audio_dev)
-			dcpaud_release_link(audio_dev, gen);
 		av_audiosrv_close(dcp, asrv, gen);
 		goto out;
 	}
@@ -1298,21 +1402,27 @@ static void __av_service_disconnect(struct apple_dcp *dcp, const u64 *gen)
 	/* Only the published instance's Open is closed, and only once. */
 	scoped_guard(mutex, &asrv->plug_lock) {
 		opened = asrv->is_open && av_audiosrv_published(asrv, service);
-		if (opened && asrv->audio_dev)
-			dcpaud_disconnect(asrv->audio_dev);
+		if (opened) {
+			asrv->closing_srv = service;
+			if (asrv->audio_dev)
+				dcpaud_disconnect(asrv->audio_dev);
+		}
 	}
 	if (!opened)
 		goto out;
 
 	ret = afk_service_call(service, 0, asrv->cmds.close, NULL, 0, 16,
 			       NULL, 0, 16);
-	if (ret) {
+	if (ret == -ENODEV)
+		dev_dbg(dcp->dev, "audio service already closed or unplugged\n");
+	else if (ret)
 		dev_err(dcp->dev, "error closing audio service: %d\n", ret);
-	}
 	if (service->torndown)
 		afk_service_disable(service);
 	/* A successor published meanwhile keeps its own state. */
 	scoped_guard(mutex, &asrv->plug_lock) {
+		if (asrv->closing_srv == service)
+			asrv->closing_srv = NULL;
 		if (av_audiosrv_published(asrv, service))
 			asrv->is_open = false;
 	}
@@ -1323,6 +1433,28 @@ out:
 void av_service_disconnect(struct apple_dcp *dcp)
 {
 	__av_service_disconnect(dcp, NULL);
+}
+
+/*
+ * The firmware reported the display unplugged. A classic Close already in
+ * flight on its audio interface may never be answered once the sink is gone,
+ * stalling the hotplug notification behind the caller's DRM modeset locks:
+ * wake that waiter now and leave its DMA buffers to any late reply or endpoint
+ * shutdown.
+ */
+void av_service_unplug(struct apple_dcp *dcp)
+{
+	struct audiosrv_data *asrv = dcp ? dcp->audiosrv : NULL;
+	struct apple_epic_service *service;
+
+	if (!asrv)
+		return;
+	scoped_guard(mutex, &asrv->plug_lock)
+		service = afk_service_pin(asrv->closing_srv);
+	if (!service)
+		return;
+	afk_service_abort_waiters(service);
+	afk_service_put(service);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -1460,6 +1592,8 @@ static void av_audiosrv_cleanup(void *data)
 	struct apple_dcp *dcp = cleanup->dcp;
 
 	/* Keep RX alive until any owner work that may make an RPC has left. */
+	if (asrv)
+		WRITE_ONCE(asrv->ready, false);
 	if (asrv && asrv->works_live) {
 		av_audiosrv_block_owner_restart(asrv);
 		av_audiosrv_drain_owner(asrv);
@@ -1521,9 +1655,54 @@ void av_audiosrv_reports_restart(struct apple_dcp *dcp)
 	up_write(&asrv->srv_rwsem);
 }
 
+bool av_audiosrv_ready(struct device *dcp_dev)
+{
+	struct apple_dcp *dcp = dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
+	struct audiosrv_data *asrv;
+
+	/* Pairs with smp_store_release() in avep_init() after afk_start(). */
+	asrv = dcp ? smp_load_acquire(&dcp->audiosrv) : NULL;
+
+	/* Pairs with smp_store_release() in avep_init() once started. */
+	return asrv && smp_load_acquire(&asrv->ready);
+}
+
+void av_attach_audio_dev(struct device *dcp_dev, struct platform_device *audio_pdev)
+{
+	struct apple_dcp *dcp = dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
+	struct audiosrv_data *asrv = dcp ? READ_ONCE(dcp->audiosrv) : NULL;
+	bool plugged;
+
+	if (!asrv)
+		return;
+	scoped_guard(mutex, &asrv->plug_lock) {
+		asrv->audio_dev = audio_pdev;
+		plugged = asrv->plugged;
+	}
+	if (plugged)
+		av_service_connect(dcp);
+}
+
+void av_detach_audio_dev(struct device *dcp_dev, struct platform_device *audio_pdev)
+{
+	struct apple_dcp *dcp = dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
+	struct audiosrv_data *asrv = dcp ? READ_ONCE(dcp->audiosrv) : NULL;
+
+	if (!asrv)
+		return;
+	scoped_guard(mutex, &asrv->plug_lock) {
+		if (asrv->audio_dev == audio_pdev)
+			asrv->audio_dev = NULL;
+	}
+	/* Wait for any in-flight callback that snapshotted audio_dev before detach. */
+	scoped_guard(rwsem_write, &asrv->audio_cb_rwsem) {
+	}
+}
+
 int avep_init(struct apple_dcp *dcp)
 {
 	struct audiosrv_data *audiosrv_data;
+	struct apple_dcp_afkep *avep;
 	struct platform_device *audio_pdev;
 	struct device *dev = dcp->dev;
 	struct device_node *endpoint, *audio_node = NULL;
@@ -1567,6 +1746,7 @@ int avep_init(struct apple_dcp *dcp)
 		return -ENOMEM;
 	}
 	init_rwsem(&audiosrv_data->srv_rwsem);
+	init_rwsem(&audiosrv_data->audio_cb_rwsem);
 	mutex_init(&audiosrv_data->plug_lock);
 
 	switch (dcp->fw_compat) {
@@ -1587,6 +1767,12 @@ int avep_init(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_27_0:
 		audiosrv_data->cmds = dcp_av_audio_cmds_v27;
 		break;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+	case DCP_FIRMWARE_IBOOT:
+		audiosrv_data->cmds = dcp_av_audio_cmds_v27;
+		ops = NULL;
+		break;
+#endif
 	default:
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 		/*
@@ -1614,46 +1800,66 @@ unsupported:
 	init_waitqueue_head(&audiosrv_data->gen_wq);
 #endif
 	audiosrv_data->works_live = true;
-	dcp->audiosrv = audiosrv_data;
 
 	audio_pdev = of_find_device_by_node(audio_node);
 	of_node_put(audio_node);
 	if (!audio_pdev) {
 		dev_info(dev, "No DP/HDMI audio device not ready\n");
+		dcp->audiosrv = audiosrv_data;
 		return av_audiosrv_register_cleanup(dcp, audiosrv_data, NULL);
 	}
-	dcp->audiosrv->audio_dev = audio_pdev;
-
-	device_link_add(&audio_pdev->dev, dev,
-			DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+	/*
+	 * iBoot DCPs have no component master, so the audio platform device
+	 * creates its own managed consumer link and attaches once its own
+	 * probe finishes (av_attach_audio_dev()).
+	 */
+	if (dcp->fw_compat != DCP_FIRMWARE_IBOOT) {
+		audiosrv_data->audio_dev = audio_pdev;
+		device_link_add(&audio_pdev->dev, dev,
+				DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+	} else {
+		put_device(&audio_pdev->dev);
+	}
 
 	/* The J700 and T6050 DCPEXTs: start the audio endpoint only if the firmware has it. */
 	if ((dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	     dcp_is_v27_external(dcp)) &&
 	    !apple_rtkit_has_endpoint(dcp->rtk, av_endpoint)) {
 		dev_info(dev, "no DP/HDMI audio endpoint\n");
+		dcp->audiosrv = audiosrv_data;
 		return av_audiosrv_register_cleanup(dcp, audiosrv_data, NULL);
 	}
 
-	dcp->avep = afk_init(dcp, av_endpoint, ops);
-	if (IS_ERR(dcp->avep)) {
-		ret = PTR_ERR(dcp->avep);
-		if (!av_audiosrv_register_cleanup(dcp, audiosrv_data, dcp->avep))
+	avep = afk_init(dcp, av_endpoint, ops);
+	if (IS_ERR(avep)) {
+		ret = PTR_ERR(avep);
+		if (!av_audiosrv_register_cleanup(dcp, audiosrv_data, avep))
 			av_audiosrv_cleanup(&audiosrv_data->cleanup);
 		return ret;
 	}
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152)
+	if (dcp->fw_compat == DCP_FIRMWARE_IBOOT)
+		avep->unmatched_ops = &av_iboot_ops;
+#endif
+	avep->debugfs_entry = dcp->ep_debugfs[av_endpoint - 0x20];
 	/* Newer than afk_release_context, so owner work drains before RX dies. */
-	ret = av_audiosrv_register_cleanup(dcp, audiosrv_data, dcp->avep);
+	ret = av_audiosrv_register_cleanup(dcp, audiosrv_data, avep);
 	if (ret)
 		return ret;
-	dcp->avep->debugfs_entry = dcp->ep_debugfs[av_endpoint - 0x20];
-	/* afk_start waits for RX: publish the desktop route before starting. */
+	/* afk_start waits for RX: publish audiosrv and avep once fully initialized. */
+	smp_store_release(&dcp->audiosrv, audiosrv_data);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
-		WRITE_ONCE(dcp->desktop->graph[av_endpoint - 0x20], dcp->avep);
-	ret = afk_start(dcp->avep);
-	if (ret)
+		WRITE_ONCE(dcp->desktop->graph[av_endpoint - 0x20], avep);
+	/* Pairs with smp_load_acquire() in dcp_iboot_rtk_recv(). */
+	smp_store_release(&dcp->avep, avep);
+	ret = afk_start(avep);
+	if (ret) {
 		av_audiosrv_cleanup(&audiosrv_data->cleanup);
-	return ret;
+		return ret;
+	}
+	/* Pairs with smp_load_acquire() in av_audiosrv_ready(). */
+	smp_store_release(&audiosrv_data->ready, true);
+	return 0;
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
