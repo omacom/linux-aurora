@@ -86,6 +86,12 @@ static bool scope_seen(struct dma_fence *const *expanded, size_t count,
 	return false;
 }
 
+/* Fences of this driver that the collector looks inside, as it does containers. */
+static bool has_children(struct dma_fence *fence)
+{
+	return asahi_g17_is_scope(fence) || asahi_g17_is_barrier(fence);
+}
+
 /* Called without the device mutex: status polling may run fence callbacks. */
 static noinline_for_stack int
 collect_container_fences(struct dma_fence *head,
@@ -152,7 +158,7 @@ collect_container_fences(struct dma_fence *head,
 						} else {
 							pending[depth++] = child;
 						}
-					} else if (!dma_fence_is_container(child)) {
+					} else if (!has_children(child) && !dma_fence_is_container(child)) {
 						error = collect_leaf(child, out, capacity, &count,
 								     coalesce_contexts);
 						dma_fence_put(child);
@@ -178,6 +184,36 @@ collect_container_fences(struct dma_fence *head,
 			continue;
 		}
 
+		if (asahi_g17_is_barrier(node)) {
+			unsigned int i;
+
+			for (i = 0; !error; ++i) {
+				leaf = asahi_g17_barrier_child(node, i);
+				if (!leaf)
+					break;
+				if (!has_children(leaf) && !dma_fence_is_container(leaf)) {
+					error = collect_leaf(leaf, out, capacity, &count,
+							     coalesce_contexts);
+				} else if (depth == ARRAY_SIZE(pending)) {
+					error = -ENOSPC;
+				} else {
+					pending[depth++] = leaf;
+					continue;
+				}
+				dma_fence_put(leaf);
+			}
+			/*
+			 * A signalled barrier drops its children, possibly during the walk.
+			 * Those not seen signalled cleanly unless the barrier has an error:
+			 * it is then the failed leaf.
+			 */
+			if (!error && asahi_g17_fence_status(node) < 0)
+				error = collect_leaf(node, out, capacity, &count,
+						     coalesce_contexts);
+			dma_fence_put(node);
+			continue;
+		}
+
 		if (dma_fence_is_container(node)) {
 			struct dma_fence *scope = asahi_g17_scope_for_chain(node);
 
@@ -196,8 +232,9 @@ collect_container_fences(struct dma_fence *head,
 		}
 
 		dma_fence_unwrap_for_each(leaf, &cursor, node) {
-			if (asahi_g17_is_scope(leaf)) {
-				if (scope_seen(expanded, ARRAY_SIZE(expanded), leaf))
+			if (has_children(leaf)) {
+				if (asahi_g17_is_scope(leaf) &&
+				    scope_seen(expanded, ARRAY_SIZE(expanded), leaf))
 					continue;
 				if (depth == ARRAY_SIZE(pending))
 					error = -ENOSPC;
@@ -235,7 +272,7 @@ static int collect_fences(struct dma_fence *head,
 	size_t count = 0;
 	int error;
 
-	if (dma_fence_is_container(head) || asahi_g17_is_scope(head))
+	if (dma_fence_is_container(head) || has_children(head))
 		return collect_container_fences(head, out, capacity, coalesce_contexts);
 
 	/* The caller already owns head; only the returned leaf needs a reference. */
@@ -261,23 +298,107 @@ void asahi_g17_put_fence(struct dma_fence *fence)
 	dma_fence_put(fence);
 }
 
+enum { MERGE_INLINE = 64, MERGE_DEDUP = 16 };
+
 /*
- * One fence that signals once every one of @fences has: unwrapped, already
- * signalled members dropped and same-context members deduplicated. The
- * fences stay borrowed; returns a new reference, or NULL without memory.
+ * Merge leaves: the first MERGE_DEDUP kept ones are all compared with each
+ * next leaf, and after that only the last @window ones.
+ */
+static struct dma_fence *merge_leaves(struct dma_fence *const *fences, size_t count,
+				      size_t window)
+{
+	struct dma_fence *stack_buf[MERGE_INLINE];
+	struct dma_fence **unsignaled = stack_buf;
+	struct dma_fence *merged;
+	size_t i, j, n = 0, failed = count;
+
+	if (count > MERGE_INLINE) {
+		unsignaled = kvmalloc_array(count, sizeof(*unsignaled), GFP_KERNEL_ACCOUNT);
+		if (!unsignaled)
+			return NULL;
+	}
+	for (i = 0; i < count; ++i) {
+		struct dma_fence *f = fences[i];
+		int status;
+		bool dup = false;
+
+		if (!f)
+			continue;
+		status = asahi_g17_fence_status(f);
+		if (status > 0)
+			continue;
+		/* Failed leaves are never coalesced; gather them from the end. */
+		if (status < 0) {
+			unsignaled[--failed] = f;
+			continue;
+		}
+		for (j = n > MERGE_DEDUP ? n - window : 0; j < n; ++j) {
+			if (unsignaled[j] == f) {
+				dup = true;
+				break;
+			}
+			if (f->context != 0 && unsignaled[j]->context == f->context) {
+				if (dma_fence_is_later(f, unsignaled[j]))
+					unsignaled[j] = f;
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			unsignaled[n++] = f;
+	}
+	while (failed < count)
+		unsignaled[n++] = unsignaled[failed++];
+	merged = asahi_g17_barrier_create(unsignaled, n);
+	if (unsignaled != stack_buf)
+		kvfree(unsignaled);
+	return merged;
+}
+
+/*
+ * Merge @fences by the leaves inside their chains and arrays. As a child, a
+ * chain would report none of its members' errors, and each container would
+ * queue irq_work of its own.
+ */
+static struct dma_fence *merge_unwrapped(struct dma_fence *const *fences, size_t count)
+{
+	struct dma_fence **leaves, *leaf, *merged;
+	struct dma_fence_unwrap cursor;
+	size_t i, capacity = 0, n = 0;
+
+	for (i = 0; i < count; ++i)
+		dma_fence_unwrap_for_each(leaf, &cursor, fences[i])
+			++capacity;
+	leaves = kvmalloc_array(capacity, sizeof(*leaves), GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+	if (!leaves)
+		return NULL;
+	/* A chain only loses links, so this walk finds no more leaves than the first. */
+	for (i = 0; i < count; ++i)
+		dma_fence_unwrap_for_each(leaf, &cursor, fences[i])
+			leaves[n++] = dma_fence_get(leaf);
+	merged = merge_leaves(leaves, n, MERGE_DEDUP);
+	while (n)
+		dma_fence_put(leaves[--n]);
+	kvfree(leaves);
+	return merged;
+}
+
+/*
+ * One fence that signals once every one of @fences has: already-signalled
+ * non-error members are skipped, small inputs deduplicate identical pointers
+ * and same-context members (keeping the latest seqno), already-signalled
+ * error status is preserved, and 2+ remaining fences join an inline-drained
+ * asahi_g17_barrier rather than a sorted dma_fence_array. The fences stay
+ * borrowed; returns a new reference, or NULL without memory.
  */
 struct dma_fence *asahi_g17_merge_fences(struct dma_fence *const *fences, size_t count)
 {
-	struct dma_fence_unwrap *cursors;
-	struct dma_fence *merged;
+	size_t i;
 
-	/* One cursor per fence the command waits for: no contiguous pages needed. */
-	cursors = kvmalloc_array(count, sizeof(*cursors), GFP_KERNEL_ACCOUNT);
-	if (!cursors)
-		return NULL;
-	merged = __dma_fence_unwrap_merge(count, (struct dma_fence **)fences, cursors);
-	kvfree(cursors);
-	return merged;
+	for (i = 0; i < count; ++i)
+		if (fences[i] && dma_fence_is_container(fences[i]))
+			return merge_unwrapped(fences, count);
+	return merge_leaves(fences, count, 1);
 }
 
 /*

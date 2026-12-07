@@ -23,6 +23,14 @@ bool asahi_g17_is_scope(struct dma_fence *fence);
 /* Returns owned child references, or zero once the scope is signalled. */
 unsigned int asahi_g17_scope_children(struct dma_fence *fence,
 				     struct dma_fence *children[2]);
+struct dma_fence *asahi_g17_barrier_create(struct dma_fence *const *fences,
+					   size_t count);
+bool asahi_g17_is_barrier(struct dma_fence *fence);
+/* Returns an owned reference to child @index, or NULL past the last one or once
+ * the barrier is signalled, when its status covers every child.
+ */
+struct dma_fence *asahi_g17_barrier_child(struct dma_fence *fence,
+					  unsigned int index);
 void asahi_g17_note_compute_waiter(void);
 void asahi_g17_unnote_compute_waiter(void);
 #endif

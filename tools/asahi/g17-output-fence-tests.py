@@ -206,7 +206,10 @@ static struct llist_node *llist_del_all(struct llist_head *head)
 {
 	return __atomic_exchange_n(&head->first, NULL, __ATOMIC_ACQ_REL);
 }
-struct asahi_g17_scope { struct llist_node ready; };
+struct asahi_g17_deferred {
+	struct llist_node ready;
+	void (*complete)(struct asahi_g17_deferred *node);
+};
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 static __thread struct llist_head *active_scopes;
 #define __this_cpu_read(var) (var)
@@ -215,7 +218,6 @@ static __thread struct llist_head *active_scopes;
 #define preempt_enable() do { } while (0)
 #define local_irq_save(fl) ((fl) = 0)
 #define local_irq_restore(fl) ((void)(fl))
-static void scope_complete(struct asahi_g17_scope *scope) { (void)scope; abort(); }
 static void scope_defer_list(struct llist_node *nodes) { if (nodes) abort(); }
 
 void asahi_g17_signal_fence(struct dma_fence *fence);
