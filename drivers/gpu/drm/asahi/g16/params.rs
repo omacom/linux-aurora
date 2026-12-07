@@ -5,8 +5,8 @@
 //! With the shared `file.rs` additions (VM_STATUS and VM_STATUS_MIRROR from `supports_vm_status`,
 //! SOFT_FAULTS from `soft_faults` and `fault_control`, VDM_USC_INVALIDATE, and
 //! `INDEPENDENT_QUEUES` from `queue_limits`), G16 advertises per-command input readiness/errors,
-//! exact queue-local historical prefixes, fragment-only and staged render barriers
-//! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `FEW_PRIMITIVES`,
+//! exact queue-local historical prefixes, ordered fragment-only and staged render barriers
+//! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `SPARSE_TILES`, `FEW_PRIMITIVES`,
 //! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`) and bounded AS builds
 //! (`BOUNDED_AS_BUILD`).
 
@@ -45,9 +45,13 @@ pub(crate) fn compute_units() -> usize {
     hw::sizes::COMPUTE_UNITS
 }
 
-/// Compute commands in flight at most.
+/// Compute commands in flight at most: bounded by retained compute units
+/// (`COMPUTE_UNITS - 1`, leaving one unit for displacement) and `FLIGHTS`.
 pub(crate) fn compute_flights() -> usize {
-    32usize.clamp(1, hw::sizes::FLIGHTS)
+    hw::sizes::COMPUTE_UNITS
+        .saturating_sub(1)
+        .min(hw::sizes::FLIGHTS)
+        .max(1)
 }
 
 /// Render commands in flight at most: bounded by both retained pass slots
@@ -79,26 +83,24 @@ pub(crate) fn recovery() -> bool {
     module_parameters::g16_recovery.value() != 0
 }
 
-/// Whether the CDM/VDM stream gates are on.
-pub(crate) fn stream_gate() -> bool {
-    module_parameters::g16_stream_gate.value() != 0
-}
-
-/// Fragment-only render barriers overlap a pipelined render's TA with the prior render's FS.
-pub(crate) fn early_tiling() -> bool {
-    true
-}
-
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
+        | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
-        | if gpu.cfg.gpu_generation >= 16 {
+        | if gpu.cfg.supports_few_primitives {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
-                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+        } else {
+            0
+        }
+        // G15 (M3) has the ray-tracing unit, and its 26B123 register lists carry the same
+        // intersection-table, SCS and stack words as G16G.
+        | if gpu.cfg.gpu_generation >= 15 {
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
+                | crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
         } else {
             0
         }
@@ -107,8 +109,18 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         } else {
             0
         }
+        // The G15 27.2 firmware takes the HAL200-form direct compute launch, spill word
+        // included, while the GPU's HAL generation stays HAL_LEGACY: report the launch on its
+        // own (hw::FwAbi::compute_ti_spill_launch).
+        | if gpu.abi.compute_ti_spill_launch() {
+            crate::file::DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
+        } else {
+            0
+        }
+        | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
-        | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
+        | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
     params.gpu_generation = gpu.cfg.gpu_generation;
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;
@@ -119,6 +131,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
     params.max_frequency_khz = gpu.max_frequency_khz;
     params.usc_generation = 3;
     params.gpu_hal_generation = gpu.cfg.gpu_hal_generation;
+    params.max_mesh_workgroups = gpu.cfg.max_mesh_workgroups;
     params.max_commands_per_submission = super::command::MAX_COMMANDS;
     params.max_attachments = hw::sizes::MAX_ATTACHMENTS as u32;
     for (i, mask) in gpu.id.core_masks.iter().enumerate() {

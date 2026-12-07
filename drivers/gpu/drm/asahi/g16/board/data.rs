@@ -59,6 +59,10 @@ pub(crate) fn select_named(
 ) -> core::result::Result<(Performance, &'static str), super::super::adt::perf::Error> {
     use super::super::adt::perf::Error;
 
+    // How the firmware takes one voltage table per cluster is not known.
+    if source.tables != 1 {
+        return Err(Error::Shape);
+    }
     let layouts = match source.count {
         14 => core::slice::from_ref(&NINE_ROW_LAYOUT),
         16 => LAYOUTS.as_slice(),

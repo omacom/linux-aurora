@@ -2,7 +2,9 @@
 #include <kunit/test.h>
 #include <linux/soc/apple/pmp-cooling.h>
 #include <linux/soc/apple/pmp-power-policy.h>
+#include <linux/time64.h>
 #include "apple-pmp-confirm.h"
+#include "apple-pmp-hold.h"
 
 static void apple_pmp_test_fault_recovery(struct kunit *test)
 {
@@ -153,6 +155,480 @@ static void apple_pmp_test_gpu_attachment(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.level[2], 0U);
 }
 
+static void apple_pmp_test_gated_hold(struct kunit *test)
+{
+	struct apple_pmp_gated_hold hold;
+	long mc = 0;
+
+	apple_pmp_gated_hold_reset(&hold);
+	/* Startup fails closed on -ENODATA even when CPUs are idle. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 1000000000ULL, &mc,
+						    -ENODATA, true),
+			-ENODATA);
+
+	/* Seed with a cool valid reading. */
+	mc = 45000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 1000000000ULL, &mc,
+						    0, true),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, 45000L);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 1000000000ULL);
+
+	/*
+	 * Idle CPUs ride out dark sensors up to APPLE_PMP_GATED_IDLE_CAP_NS,
+	 * advancing valid_ns while keeping real_valid_ns anchored to the last
+	 * real sample.
+	 */
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 10000000000ULL, &mc,
+						    -ENODATA, true),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, 45000L);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 10000000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 1000000000ULL);
+
+	/* Once work begins, the hold lasts < APPLE_PMP_GATED_HOLD_NS, then fails closed. */
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    10000000000ULL +
+						    APPLE_PMP_GATED_HOLD_NS - 1,
+						    &mc, -ENODATA, false),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, 45000L);
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    10000000000ULL +
+						    APPLE_PMP_GATED_HOLD_NS,
+						    &mc, -ENODATA, false),
+			-ENODATA);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+
+	/* A fault cannot clear on subsequent idle -ENODATA without a live sample. */
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 13000000000ULL, &mc,
+						    -ENODATA, true),
+			-ENODATA);
+
+	/* Absolute idle cap fails closed even when CPUs stay idle continuously. */
+	mc = 48000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 20000000000ULL, &mc,
+						    0, true),
+			0);
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    20000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS - 1,
+						    &mc, -ENODATA, true),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, 48000L);
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    20000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS,
+						    &mc, -ENODATA, true),
+			-ENODATA);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+
+	/* Busy transition near the idle cap still cannot exceed the absolute cap. */
+	mc = 49000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 40000000000ULL, &mc,
+						    0, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    40000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS -
+						    500000000ULL,
+						    &mc, -ENODATA, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold,
+						    40000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS,
+						    &mc, -ENODATA, false),
+			-ENODATA);
+
+	/*
+	 * A reading at APPLE_PMP_GATED_HOLD_MC is held only across one transient
+	 * refresh glitch (up to APPLE_PMP_TRANSIENT_HOLD_NS), even while idle.
+	 */
+	mc = APPLE_PMP_GATED_HOLD_MC;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 60000000000ULL, &mc,
+						    0, true),
+			0);
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
+						    APPLE_PMP_TRANSIENT_HOLD_NS,
+						    &mc, -ENODATA, true),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, (long)APPLE_PMP_GATED_HOLD_MC);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 60000000000ULL);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 60000000000ULL +
+						    APPLE_PMP_TRANSIENT_HOLD_NS + 1,
+						    &mc, -ENODATA, true),
+			-ENODATA);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+
+	/* At or above passive throttling there is no transient hold either. */
+	mc = APPLE_PMP_PASSIVE_MC;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 62000000000ULL, &mc,
+						    0, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 62000000001ULL, &mc,
+						    -ENODATA, true),
+			-ENODATA);
+
+	/* Non-ENODATA errors always fail closed and invalidate the hold. */
+	mc = 50000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 65000000000ULL, &mc,
+						    0, true),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 65100000000ULL, &mc,
+						    -EIO, true),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+
+	/*
+	 * Sleep resume restarts the busy-hold clock for a cool valid hold, but
+	 * keeps the real-sample age: ktime does not count the suspended time.
+	 */
+	mc = 52000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 70000000000ULL, &mc,
+						    0, false),
+			0);
+	apple_pmp_gated_hold_resume(&hold, 71500000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 71500000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
+	mc = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 73000000000ULL, &mc,
+						    -ENODATA, false),
+			0);
+	KUNIT_EXPECT_EQ(test, mc, 52000L);
+
+	/*
+	 * Aborted suspends run .complete without a new sample: however often it
+	 * runs, the absolute cap still counts from the last real read.
+	 */
+	apple_pmp_gated_hold_resume(&hold, 80000000000ULL);
+	apple_pmp_gated_hold_resume(&hold, 84900000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 70000000000ULL);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 70000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS - 1,
+						    &mc, -ENODATA, true),
+			0);
+	apple_pmp_gated_hold_resume(&hold, 70000000000ULL +
+				    APPLE_PMP_GATED_IDLE_CAP_NS - 1);
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 70000000000ULL +
+						    APPLE_PMP_GATED_IDLE_CAP_NS,
+						    &mc, -ENODATA, true),
+			-ENODATA);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+	mc = 52000;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 151000000000ULL, &mc,
+						    0, false),
+			0);
+
+	/* Resume must not grant a hold after a hot reading or fault. */
+	mc = APPLE_PMP_GATED_HOLD_MC;
+	KUNIT_EXPECT_EQ(test,
+			apple_pmp_gated_hold_sample(&hold, 152000000000ULL, &mc,
+						    0, false),
+			0);
+	apple_pmp_gated_hold_resume(&hold, 160000000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 152000000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 152000000000ULL);
+	apple_pmp_gated_hold_reset(&hold);
+	apple_pmp_gated_hold_resume(&hold, 165000000000ULL);
+	KUNIT_EXPECT_EQ(test, hold.valid_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
+}
+
+static void apple_pmp_test_die_idle(struct kunit *test)
+{
+	/* An idle J773g's highest GPU rail reading, and one under a light GPU load. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, 0, 43));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(true, 0, 1630));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW - 1));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW));
+	/* A failed read keeps the last rail value: it says nothing about now. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, -ENODATA, 1630));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(false, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(false, -ENODATA, 0));
+}
+
+/*
+ * Ten idle minutes with one reading every 14 s must cost no sensor error and
+ * stay at the slow cadence: an expired hold polls every 5 ms until the sensors
+ * read again and the guard has stepped back down.
+ */
+static void apple_pmp_test_dark_idle_rate(struct kunit *test)
+{
+	const u64 start = 10ULL * NSEC_PER_SEC, dark = 14ULL * NSEC_PER_SEC;
+	unsigned int polls = 0, errors = 0;
+	struct apple_pmp_cooling cooling;
+	struct apple_pmp_gated_hold hold;
+	u64 now = 0, real = 0;
+	bool fast = true;
+
+	apple_pmp_gated_hold_reset(&hold);
+	apple_pmp_cooling_init(&cooling);
+	while (now < start + 600ULL * NSEC_PER_SEC) {
+		bool valid = now < start || now - real >= dark;
+		long mc = valid ? 46000 : 0;
+		int ret;
+
+		now += (fast ? 5 : 100) * NSEC_PER_MSEC;
+		if (valid)
+			real = now;
+		ret = apple_pmp_gated_hold_sample(&hold, now, &mc,
+						  valid ? 0 : -ENODATA, true);
+		apple_pmp_cooling_sample(&cooling, now, mc, ret);
+		fast = apple_pmp_cooling_fast(&cooling, mc, ret);
+		if (now > start) {
+			polls++;
+			errors += ret != 0;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, errors, 0U);
+	KUNIT_EXPECT_EQ(test, polls, 6000U);
+}
+
+static void apple_pmp_test_cpu_idle_tracker(struct kunit *test)
+{
+	struct apple_pmp_idle_tracker tracker;
+	struct apple_pmp_cpu_sample cpus[10] = {};
+	struct apple_pmp_idle_acc acc;
+	unsigned int i;
+
+	/* Summed permille avoids per-CPU truncation (10 CPUs x 2.9% = 290). */
+	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(0, 0, 10), 1000U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(100, 1000, 0), 1000U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(29000, 1000000, 10), 290U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(24000, 1000000, 10), 240U);
+	KUNIT_EXPECT_EQ(test, apple_pmp_cpus_busy_permille(25000, 1000000, 10), 250U);
+
+	apple_pmp_idle_tracker_reset(&tracker);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_window_due(&tracker, 100000000ULL));
+
+	/* First call only primes per-CPU baselines and fails closed (not idle). */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	for (i = 0; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 100000, 100000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 100000000ULL));
+
+	/* Inside APPLE_PMP_IDLE_WINDOW_NS, window is not due yet. */
+	KUNIT_EXPECT_FALSE(test,
+			   apple_pmp_idle_window_due(&tracker,
+						     100000000ULL +
+						     APPLE_PMP_IDLE_WINDOW_NS - 1));
+	KUNIT_EXPECT_TRUE(test,
+			  apple_pmp_idle_window_due(&tracker,
+						    100000000ULL +
+						    APPLE_PMP_IDLE_WINDOW_NS));
+
+	/* Ten CPUs each at 2.9% busy sum to 290 permille (>= 250) -> busy. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	for (i = 0; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 197100, 200000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 200000000ULL));
+
+	/* Ten CPUs each at 2.4% busy sum to 240 permille (< 250) -> idle. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	for (i = 0; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 294700, 300000);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_finish(&tracker, &acc, 300000000ULL));
+
+	/* One CPU at 25% + nine fully idle (with slight tick skew di > dw) -> busy. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 369700, 400000);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 394800, 400000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 400000000ULL));
+
+	/* Offline CPU clears its baseline without breaking idle detection. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], false, 0, 0);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 494800, 500000);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_finish(&tracker, &acc, 500000000ULL));
+	KUNIT_EXPECT_EQ(test, cpus[0].wall, 0ULL);
+
+	/* Re-onlining CPU 0 fails closed for one window to re-prime its baseline. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 600000, 600000);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 594800, 600000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 600000000ULL));
+
+	/* Next window with all CPUs primed and quiet is idle again. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 700000, 700000);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 694800, 700000);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_idle_finish(&tracker, &acc, 700000000ULL));
+
+	/* Zero idle advance on one CPU counts as 100% busy for that core -> busy. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 700000, 800000);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 794800, 800000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 800000000ULL));
+
+	/* Non-advancing wall time on any online CPU fails closed. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	apple_pmp_idle_add_cpu(&acc, &cpus[0], true, 700000, 800000);
+	for (i = 1; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], true, 894800, 900000);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 900000000ULL));
+
+	/* All CPUs offline fails closed. */
+	apple_pmp_idle_begin(&acc, tracker.window_ns != 0);
+	for (i = 0; i < ARRAY_SIZE(cpus); i++)
+		apple_pmp_idle_add_cpu(&acc, &cpus[i], false, 0, 0);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_idle_finish(&tracker, &acc, 1000000000ULL));
+}
+
+static void apple_pmp_test_zone_notify(struct kunit *test)
+{
+	struct apple_pmp_zone_notify notify;
+	const u64 interval = 100000000ULL;
+
+	apple_pmp_zone_notify_reset(&notify);
+
+	/* Healthy updates are throttled to the governor interval (never re-enable). */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 100000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 150000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_NONE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 200000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+
+	/* Fault entry notifies once; subsequent fault polls let thermal_core back off. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 205000000ULL,
+							-ENODATA, false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 210000000ULL,
+							-ENODATA, false, interval),
+			APPLE_PMP_ZONE_NONE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 500000000ULL,
+							-ENODATA, false, interval),
+			APPLE_PMP_ZONE_NONE);
+
+	/* Recovery notifies immediately without waiting for the governor interval. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 505000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 510000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_NONE);
+
+	/* Recovery after thermal_zone_broken_disable() re-enables, then updates on next poll. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 600000000ULL,
+							-ENODATA, false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 700000000ULL,
+							-ENODATA, true, interval),
+			APPLE_PMP_ZONE_NONE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 705000000ULL, 0,
+							true, interval),
+			APPLE_PMP_ZONE_REENABLE);
+	/* Failed re-enable retries are throttled to interval_ns. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 710000000ULL, 0,
+							true, interval),
+			APPLE_PMP_ZONE_NONE);
+	/* A recurring fault while re-enable is pending stays quiet until recovery. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 715000000ULL,
+							-ENODATA, true, interval),
+			APPLE_PMP_ZONE_NONE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 720000000ULL, 0,
+							true, interval),
+			APPLE_PMP_ZONE_REENABLE);
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 820000000ULL, 0,
+							true, interval),
+			APPLE_PMP_ZONE_REENABLE);
+	/* Once re-enable clears fault_disabled, the next good sample updates immediately. */
+	KUNIT_EXPECT_EQ(test,
+			(int)apple_pmp_zone_notify_step(&notify, 825000000ULL, 0,
+							false, interval),
+			APPLE_PMP_ZONE_UPDATE);
+}
+
+static void apple_pmp_test_fault_disable_origin(struct kunit *test)
+{
+	int core_task = 0, user_task = 0;
+
+	/* The core's broken-sensor disable runs in the task whose read failed. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							-ENODATA));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							-EIO));
+	/* A user space disable during the same fault comes from another task. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &user_task,
+							 -ENODATA));
+	/* No failed read, or a healthy or still-starting zone: never a fault disable. */
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(NULL, &user_task,
+							 -ENODATA));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_fault_disable(&core_task, &core_task,
+							 -EAGAIN));
+	/*
+	 * A user task that reads a failing temp and then writes mode=disabled
+	 * itself is not recorded as the failed reader, so its disable stays.
+	 */
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&user_task, false), NULL);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_pmp_fault_disable(apple_pmp_fault_reader(&user_task, false),
+						   &user_task, -ENODATA));
+	KUNIT_EXPECT_PTR_EQ(test, apple_pmp_fault_reader(&core_task, true),
+			    (const void *)&core_task);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_pmp_fault_disable(apple_pmp_fault_reader(&core_task, true),
+						  &core_task, -ENODATA));
+}
+
 static void apple_pmp_test_unbudgeted(struct kunit *test)
 {
 	struct apple_pmp_power_policy state;
@@ -250,6 +726,12 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_gpu_budget_freshness),
 	KUNIT_CASE(apple_pmp_test_shared_power_arbitration),
 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
+	KUNIT_CASE(apple_pmp_test_gated_hold),
+	KUNIT_CASE(apple_pmp_test_die_idle),
+	KUNIT_CASE(apple_pmp_test_dark_idle_rate),
+	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
+	KUNIT_CASE(apple_pmp_test_zone_notify),
+	KUNIT_CASE(apple_pmp_test_fault_disable_origin),
 	KUNIT_CASE(apple_pmp_test_unbudgeted),
 	KUNIT_CASE(apple_pmp_test_unbudgeted_dark),
 	{},

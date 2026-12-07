@@ -75,18 +75,26 @@ struct dcp_v26_link {
 		struct apple_dcp_link_rpc_header header;
 	} calls[2];
 
-	/* Firmware callbacks awaiting a reply, innermost last. */
+	/*
+	 * Firmware callbacks awaiting a reply, in arrival order. Callbacks
+	 * from separate firmware threads can be outstanding at once and are
+	 * answered in the order they are handled, not necessarily the last
+	 * one first.
+	 */
 	struct {
 		u64 message;
 		void *output;
 		u32 size;
 		u32 call;
 	} callbacks[DCP_V26_LINK_MAX_CALLBACKS];
+	/* The callback each running handler answers, innermost last. */
+	u64 handling[DCP_V26_LINK_MAX_CALLBACKS];
 };
 
 void dcp_v26_link_init(struct dcp_v26_link *link, struct device *dev,
 		       struct apple_rtkit *rtk);
 int dcp_v26_link_start(struct dcp_v26_link *link);
+void dcp_v26_link_reset(struct dcp_v26_link *link);
 void dcp_v26_link_receive(struct dcp_v26_link *link, u64 message);
 void dcp_v26_link_fail(struct dcp_v26_link *link);
 bool dcp_v26_link_failed(struct dcp_v26_link *link);

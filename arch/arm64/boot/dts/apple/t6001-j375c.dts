@@ -24,6 +24,7 @@
 
 &wifi0 {
 	brcm,board-type = "apple,okinawa";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -65,6 +66,10 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
 
 #include "t6001-j375c-peripherals.dtsi"
 

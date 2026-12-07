@@ -13,6 +13,7 @@ struct spihid_test {
 	struct kunit *test;
 	unsigned int writes;
 	unsigned int bad_status;
+	const u8 *bad_status_bytes;
 	unsigned int corrupt_replies;
 	int spi_error;
 	bool stale_first;
@@ -59,9 +60,9 @@ static int spihid_test_transfer(struct spi_controller *ctlr,
 	}
 
 	if (ctx->writes <= ctx->bad_status) {
-		static const u8 bad[] = { 0x9c, 0x17, 0xe5, 0xf8 };
+		const u8 *bad = ctx->bad_status_bytes ?: spi_hid_apple_status_unavailable;
 
-		memcpy(spihid->status_buf, bad, sizeof(bad));
+		memcpy(spihid->status_buf, bad, sizeof(spi_hid_apple_status_unavailable));
 	} else {
 		memcpy(spihid->status_buf, spi_hid_apple_status_ok,
 		       sizeof(spi_hid_apple_status_ok));
@@ -399,9 +400,357 @@ static void spihid_test_mngt_report_desc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->spihid->mngt.hid_desc_len, 0);
 }
 
+/*
+ * A transport that logs what the core asks of it. Its disable_irq() stands
+ * for the real one, which returns only after the threaded handler has run.
+ */
+struct spihid_test_ops {
+	struct spihid_apple_ops ops;
+	struct spihid_test *ctx;
+	struct spi_device *spi;
+	char log[64];
+	size_t log_len;
+	bool boot;		/* enable_irq() delivers the boot message */
+	int irq_enabled;
+	bool hid_at_irq_off;	/* a HID device still existed at disable_irq() */
+	int power_at_irq_off;
+};
+
+#define to_spihid_test_ops(o) container_of(o, struct spihid_test_ops, ops)
+
+static void spihid_test_log(struct spihid_test_ops *t, const char *what)
+{
+	t->log_len += scnprintf(t->log + t->log_len, sizeof(t->log) - t->log_len,
+				"%s ", what);
+}
+
+static int spihid_test_power_on(struct spihid_apple_ops *ops)
+{
+	spihid_test_log(to_spihid_test_ops(ops), "on");
+	return 0;
+}
+
+static int spihid_test_power_off(struct spihid_apple_ops *ops)
+{
+	spihid_test_log(to_spihid_test_ops(ops), "off");
+	return 0;
+}
+
+static int spihid_test_enable_irq(struct spihid_apple_ops *ops)
+{
+	struct spihid_test_ops *t = to_spihid_test_ops(ops);
+	struct spihid_apple *spihid = spi_get_drvdata(t->spi);
+
+	spihid_test_log(t, "irq-on");
+	t->irq_enabled++;
+	if (t->boot) {
+		/* The fake controller now answers this state's transfers. */
+		t->ctx->spihid = spihid;
+		spihid->status_booted = true;
+		wake_up_interruptible(&spihid->wait);
+	}
+	return 0;
+}
+
+static int spihid_test_disable_irq(struct spihid_apple_ops *ops)
+{
+	struct spihid_test_ops *t = to_spihid_test_ops(ops);
+	struct spihid_apple *spihid = spi_get_drvdata(t->spi);
+
+	spihid_test_log(t, "irq-off");
+	t->irq_enabled--;
+	t->hid_at_irq_off = spihid->kbd.hid || spihid->tp.hid || spihid->aux.hid;
+	t->power_at_irq_off = atomic_read(&spihid->power);
+	return 0;
+}
+
+static struct spihid_test_ops *spihid_test_ops_init(struct kunit *test,
+						    struct spi_device *spi)
+{
+	struct spihid_test_ops *t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->ctx = test->priv;
+	t->spi = spi;
+	t->ops.power_on = spihid_test_power_on;
+	t->ops.power_off = spihid_test_power_off;
+	t->ops.enable_irq = spihid_test_enable_irq;
+	t->ops.disable_irq = spihid_test_disable_irq;
+	return t;
+}
+
+/*
+ * The IRQ is requested before the core's device-managed state, so devres
+ * frees that state first when probe fails. A probe that fails after it
+ * enabled the IRQ must have stopped the handler and powered the controller
+ * off by the time it returns.
+ */
+static void spihid_test_probe_fails(struct kunit *test, bool boot)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *orig = ctx->spihid;
+	struct spi_device *spi = orig->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+	void *group;
+	int ret;
+
+	t->boot = boot;
+	group = devres_open_group(&spi->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+
+	ret = spihid_apple_core_probe(spi, &t->ops);
+
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on irq-off off ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
+
+	ctx->spihid = orig;
+	spi_set_drvdata(spi, orig);
+	devres_release_group(&spi->dev, group);
+}
+
+/* No boot message: probe gives up waiting for the device to boot. */
+static void spihid_test_probe_boot_timeout(struct kunit *test)
+{
+	spihid_test_probe_fails(test, false);
+}
+
+/* Booted, but the device information never comes. */
+static void spihid_test_probe_info_timeout(struct kunit *test)
+{
+	spihid_test_probe_fails(test, true);
+}
+
+/* Remove stops the IRQ, and with it report delivery, before the HID devices go. */
+static void spihid_test_remove_irq_first(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spihid->spidev);
+
+	spihid->ops = &t->ops;
+	spi_set_drvdata(spihid->spidev, spihid);
+	spihid->kbd.hid = hid_allocate_device();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(spihid->kbd.hid));
+	spihid->tp.hid = hid_allocate_device();
+	KUNIT_ASSERT_FALSE(test, IS_ERR(spihid->tp.hid));
+
+	spihid_apple_core_remove(spihid->spidev);
+
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off off ");
+	KUNIT_EXPECT_TRUE(test, t->hid_at_irq_off);
+	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
+	KUNIT_EXPECT_NULL(test, spihid->kbd.hid);
+	KUNIT_EXPECT_NULL(test, spihid->tp.hid);
+}
+
+static void spihid_test_status_classification(struct kunit *test)
+{
+	static const u8 unknown_bad[4] = { 0xde, 0xad, 0xbe, 0xef };
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	u8 buf[32];
+	int ret;
+
+	KUNIT_EXPECT_TRUE(test,
+			  spihid_status_unavailable(spi_hid_apple_status_unavailable));
+	KUNIT_EXPECT_FALSE(test,
+			   spihid_status_unavailable(spi_hid_apple_status_ok));
+	KUNIT_EXPECT_FALSE(test, spihid_status_unavailable(unknown_bad));
+
+	/* Transient report-not-available (9c 17 e5 f8) recovers and counts. */
+	ctx->bad_status = 1;
+	ctx->bad_status_bytes = spi_hid_apple_status_unavailable;
+	ret = spihid_get_report(spihid, &spihid->tp, 0xd9, buf, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, ret, sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
+	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 1);
+
+	/* Other bad status words remain replayable within the same budget. */
+	ctx->writes = 0;
+	ctx->bad_status = 1;
+	ctx->bad_status_bytes = unknown_bad;
+	ret = spihid_get_report(spihid, &spihid->tp, 0xd9, buf, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, ret, sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
+	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 2);
+}
+
+static void spihid_test_device_info_strings(struct kunit *test)
+{
+	static const char vendor[] = "Apple Inc.";
+	static const char product[] = "Apple Internal Keyboard / Trackpad";
+	static const char serial[] = "FM7123456789ABC";
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_device_info *info;
+	u8 payload[128] = {};
+	u16 off = sizeof(*info);
+	size_t vlen = strlen(vendor);
+	size_t plen = strlen(product);
+	size_t slen = strlen(serial);
+
+	info = (struct spihid_device_info *)payload;
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0x05ac);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+
+	info->vendor_str[0] = cpu_to_le16(off);
+	info->vendor_str[1] = cpu_to_le16(vlen);
+	memcpy(payload + off, vendor, vlen);
+	off += vlen;
+
+	info->product_str[0] = cpu_to_le16(off);
+	info->product_str[1] = cpu_to_le16(plen);
+	memcpy(payload + off, product, plen);
+	off += plen;
+
+	info->serial_str[0] = cpu_to_le16(off);
+	info->serial_str[1] = cpu_to_le16(slen);
+	memcpy(payload + off, serial, slen);
+	off += slen;
+
+	KUNIT_ASSERT_TRUE(test, spihid_process_device_info(spihid,
+							   SPIHID_DEVICE_ID_INFO,
+							   payload, off));
+	KUNIT_EXPECT_EQ(test, spihid->num_devices, 4U);
+	KUNIT_EXPECT_EQ(test, spihid->vendor_id, 0x05acU);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+	KUNIT_EXPECT_EQ(test, spihid->version_number, 0x0100U);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->vendor, vendor);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->product, product);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->serial, serial);
+}
+
+static void spihid_test_send_pkt(struct spihid_apple *spihid, u8 flags,
+				 u8 device, u16 offset, u16 remain,
+				 const u8 *data, u16 len)
+{
+	struct spihid_transfer_packet *pkt = (void *)spihid->rx_buf;
+
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->flags = flags;
+	pkt->device = device;
+	pkt->offset = cpu_to_le16(offset);
+	pkt->remain = cpu_to_le16(remain);
+	pkt->length = cpu_to_le16(len);
+	if (len && len <= sizeof(pkt->data))
+		memcpy(pkt->data, data, len);
+	pkt->crc16 = cpu_to_le16(crc16(0, (u8 *)pkt,
+				       offsetof(struct spihid_transfer_packet, crc16)));
+	spihid_process_read(spihid);
+}
+
+static void spihid_test_short_continuation(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_msg_hdr *hdr;
+	struct spihid_device_info *info;
+	u8 msg[sizeof(*hdr) + sizeof(*info) + sizeof(__le16)] = {};
+	size_t total = sizeof(msg);
+	size_t tail = 4;
+	size_t head = total - tail;
+
+	hdr = (struct spihid_msg_hdr *)msg;
+	hdr->unknown0 = 0x20;
+	hdr->unknown1 = 0x01;
+	hdr->unknown2 = SPIHID_DEVICE_ID_INFO;
+	hdr->length = cpu_to_le16(sizeof(*info));
+
+	info = (struct spihid_device_info *)(msg + sizeof(*hdr));
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0x05ac);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+
+	put_unaligned_le16(crc16(0, msg, total - sizeof(__le16)),
+			   msg + total - sizeof(__le16));
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     0, tail, msg, head);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, head);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, total);
+
+	spihid_test_send_pkt(spihid, SPIHID_WRITE_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     head, 0, msg + head, tail);
+	KUNIT_EXPECT_EQ(test, spihid->vendor_id, 0x05acU);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+}
+
+static void spihid_test_tiny_reassembled_rejected(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	u8 frag[4] = { 0x11, 0x22, 0x33, 0x44 };
+
+	/* Zero-length fragment is dropped without altering state. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 0);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+
+	/* Two tiny fragments summing to < 10 bytes are safely rejected. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 4U);
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     4, 0, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+
+	/* A 1-byte message passed directly cannot underflow CRC length. */
+	spihid_process_message(spihid, frag, 1, SPIHID_DEVICE_ID_TP,
+			       SPIHID_READ_PACKET);
+
+	/* Inconsistent offset/remain resets reassembly state cleanly. */
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     0, 4, frag, 4);
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_TP,
+			     4, 2, frag, 4);
+	KUNIT_EXPECT_EQ(test, spihid->report.offset, 0U);
+	KUNIT_EXPECT_EQ(test, spihid->report.length, 0U);
+}
+
+static int spihid_test_wake_cb(wait_queue_entry_t *wq_entry, unsigned int mode,
+			       int flags, void *key)
+{
+	bool *woken = wq_entry->private;
+
+	*woken = true;
+	return 0;
+}
+
+static void spihid_test_booted_short_packet(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	bool woken = false;
+	wait_queue_entry_t wq_entry = {
+		.private = &woken,
+		.func = spihid_test_wake_cb,
+	};
+
+	KUNIT_ASSERT_FALSE(test, spihid->status_booted);
+	add_wait_queue(&spihid->wait, &wq_entry);
+
+	spihid_test_send_pkt(spihid, SPIHID_READ_PACKET, SPIHID_DEVICE_ID_MNGT,
+			     0, 0, spi_hid_apple_booted,
+			     sizeof(spi_hid_apple_booted));
+
+	remove_wait_queue(&spihid->wait, &wq_entry);
+	KUNIT_EXPECT_TRUE(test, spihid->status_booted);
+	KUNIT_EXPECT_TRUE(test, woken);
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
+	KUNIT_CASE(spihid_test_status_classification),
 	KUNIT_CASE(spihid_test_crc_timeout_retry),
 	KUNIT_CASE(spihid_test_stale_reply),
 	KUNIT_CASE(spihid_test_retry_limit),
@@ -412,6 +761,13 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_oversized_message),
 	KUNIT_CASE(spihid_test_max_message),
 	KUNIT_CASE(spihid_test_mngt_report_desc),
+	KUNIT_CASE(spihid_test_probe_boot_timeout),
+	KUNIT_CASE(spihid_test_probe_info_timeout),
+	KUNIT_CASE(spihid_test_remove_irq_first),
+	KUNIT_CASE(spihid_test_device_info_strings),
+	KUNIT_CASE(spihid_test_short_continuation),
+	KUNIT_CASE(spihid_test_tiny_reassembled_rejected),
+	KUNIT_CASE(spihid_test_booted_short_packet),
 	{}
 };
 

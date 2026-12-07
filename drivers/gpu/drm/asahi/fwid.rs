@@ -260,6 +260,37 @@ pub(crate) struct Identity {
     measured: Option<(Records, [u8; 32])>,
 }
 
+/// Where an image-info header can be in TEXT: the 14.x images, and the later ones.
+const IMAGE_INFO: [usize; 2] = [0x4200, 0x200];
+
+/// The UUID in `text`'s image-info header (a branch, the magic `uuid`, version 5), if it has one.
+fn image_uuid(text: &[u8]) -> Option<&[u8; 16]> {
+    IMAGE_INFO.into_iter().find_map(|at| {
+        let header = text.get(at..at + 0x24)?;
+        (header[4..12] == *b"uuid\x05\0\0\0")
+            .then(|| header[0x14..].try_into().ok())
+            .flatten()
+    })
+}
+
+/// The UUID of a loaded image, as a load command or the original ADT prints it.
+struct Uuid<'a>(Option<&'a [u8; 16]>);
+
+impl fmt::Display for Uuid<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(uuid) = self.0 else {
+            return f.write_str("unknown");
+        };
+        for (i, b) in uuid.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                f.write_str("-")?;
+            }
+            write!(f, "{:02X}", b)?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TEXT {:#x} DATA {:#x}", self.text_size, self.data_size)?;
@@ -299,15 +330,20 @@ pub(crate) fn identify(
             dev_err!(dev, "GPU firmware TEXT changed while it was measured\n");
         }
     })?;
-    if let Some(build) = measured.find(builds) {
+    let found = measured.find(builds);
+    // Normalized as the build it is, else as `identity()` reports an unknown one.
+    let identity = measured.identity(found.map_or(builds, core::slice::from_ref));
+    dev_info!(
+        dev,
+        "GPU firmware image: UUID {}, {}\n",
+        Uuid(image_uuid(&measured.text)),
+        identity
+    );
+    if let Some(build) = found {
         dev_info!(dev, "GPU firmware build: {}\n", build.name);
         return Ok(build);
     }
-    dev_err!(
-        dev,
-        "unsupported GPU firmware build: {}\n",
-        measured.identity(builds)
-    );
+    dev_err!(dev, "unsupported GPU firmware build: {}\n", identity);
     for build in builds {
         dev_err!(dev, "supported: {}\n", build.name);
     }
@@ -422,6 +458,23 @@ mod tests {
         assert_eq!(digest_at(&mut image, &[[0, 32]], &[]), None);
         assert_eq!(image, original);
         assert!(Records::find(&image).is_none());
+    }
+
+    #[test]
+    fn the_image_uuid_is_read_from_either_header() {
+        let uuid: [u8; 16] = core::array::from_fn(|i| 0xa0 + i as u8);
+        for at in IMAGE_INFO {
+            let mut text = KVVec::from_elem(0u8, 0x4300, GFP_KERNEL).unwrap();
+            assert!(image_uuid(&text).is_none());
+            text[at + 4..at + 12].copy_from_slice(b"uuid\x05\0\0\0");
+            text[at + 0x14..at + 0x24].copy_from_slice(&uuid);
+            assert_eq!(image_uuid(&text), Some(&uuid));
+            // Another header version, and a TEXT that ends inside the header.
+            text[at + 8] = 6;
+            assert!(image_uuid(&text).is_none());
+            text[at + 8] = 5;
+            assert!(image_uuid(&text[..at + 0x23]).is_none());
+        }
     }
 
     fn measured(
@@ -634,6 +687,90 @@ mod tests {
         assert!(measured(builds, 0x138000, &[[gkts, ecap]], build.text_sha256).is_none());
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t8122_26b123_zeroes_what_iboot_fills() {
+        let builds = crate::g16::hw::t8122::CONFIG.firmware;
+        let filled = crate::g16::hw::t8122::BOOT_FILLED_26B123;
+        let build = builds.iter().find(|b| b.boot_filled == filled).unwrap();
+        let [gkts, ecap] = build.entropy[0];
+        assert!(filled
+            .iter()
+            .all(|&(offset, len)| u64::from(offset) + u64::from(len) <= build.text_size));
+        // Header's per-boot word and DATA address, then one value per parameter record:
+        // each follows its 8-byte tag and length, back to back from the GKTS record.
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert_eq!(next, 0x60f60 + 0x231);
+        assert!(filled.contains(&(gkts + 8, 8)));
+        assert!(filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body, 0x2d8 bytes from its header.
+        for (i, table) in [next, next + 0x2d8].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x2d4)]);
+        }
+        // `measured` stands for a 0x60000 TEXT; this one is larger.
+        let at = |data_size, digest| {
+            lookup(builds, build.text_size, data_size, |b| {
+                (b.entropy == [[gkts, ecap]]).then_some(digest)
+            })
+        };
+        assert!(core::ptr::eq(at(0xbc000, build.text_sha256).unwrap(), build));
+        assert!(at(0xb8000, build.text_sha256).is_none());
+        assert!(at(0xbc000, [0; 32]).is_none());
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6031_26b123_zeroes_what_iboot_fills() {
+        use crate::g16::hw::{t6030, t6031};
+        let builds = t6031::CONFIG.firmware;
+        let [build] = builds else {
+            panic!("the J516c's build is the only one");
+        };
+        let filled = build.boot_filled;
+        assert_eq!(filled, t6031::BOOT_FILLED_B000);
+        let [gkts, ecap] = build.entropy[0];
+        // The header's per-boot word and DATA address, then one value per parameter record:
+        // each follows its 8-byte tag and length, back to back from the GKTS record.
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert_eq!(next, gkts + 0x231);
+        assert!(filled.contains(&(gkts + 8, 8)));
+        assert!(filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body, 0x2d8 bytes from its header.
+        for (i, table) in [next, next + 0x2d8].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x2d4)]);
+        }
+        // The G15S records, value for value, at this image's place.
+        let g15s = &t6030::CONFIG.firmware[0];
+        assert_eq!(filled.len(), g15s.boot_filled.len());
+        let moved = gkts - g15s.entropy[0][0];
+        for (&(off, len), &(g15s_off, g15s_len)) in filled[2..].iter().zip(&g15s.boot_filled[2..]) {
+            assert_eq!((off, len), (g15s_off + moved, g15s_len));
+        }
+        assert_eq!(
+            (build.text_size, build.data_size),
+            (g15s.text_size, g15s.data_size)
+        );
+        let at = &[[gkts, ecap]];
+        let found = measured(builds, build.data_size, at, build.text_sha256).unwrap();
+        assert!(core::ptr::eq(found, build));
+        assert!(measured(builds, build.data_size, at, g15s.text_sha256).is_none());
+        assert!(measured(builds, 0x12c000, at, build.text_sha256).is_none());
+        let other = t6030::CONFIG.firmware;
+        assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
+    }
+
     #[test]
     fn t6050_admits_only_its_pinned_image() {
         for cfg in [
@@ -651,13 +788,19 @@ mod tests {
     #[test]
     fn m5_builds_name_their_layouts() {
         use crate::g17::fw::variant::{Firmware, M5Layouts};
-        for cfg in [&crate::hw::t6050::CONFIG, &crate::hw::t6050::CONFIG_MAX] {
+        for cfg in [
+            &crate::hw::t6050::CONFIG,
+            &crate::hw::t6050::CONFIG_MAX,
+            &crate::hw::t6050::CONFIG_ULTRA,
+        ] {
             let Firmware::Identified(builds) = cfg.firmware else {
-                panic!("the M5 Pro and Max must identify their loaded firmware");
+                panic!("the M5 Pro, Max and Ultra must identify their loaded firmware");
             };
             for (i, build) in builds.iter().enumerate() {
-                // 27.2 (26B123) moved the InitData layouts.
-                let layouts = if build.os_version >= [27, 2, 0] {
+                // 27.2 (26B123) moved the InitData layouts; 27.3 (26C5035r) added a HW-data word.
+                let layouts = if build.os_version >= [27, 3, 0] {
+                    M5Layouts::V26C5035
+                } else if build.os_version >= [27, 2, 0] {
                     M5Layouts::V26B123
                 } else {
                     M5Layouts::V26A428
@@ -668,6 +811,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m5_ultra_identifies_each_build() {
+        use crate::g17::fw::variant::{Firmware, M5Layouts};
+        let Firmware::Identified(builds) = crate::hw::t6050::CONFIG_ULTRA.firmware else {
+            panic!("the M5 Ultra must identify its loaded firmware");
+        };
+        t6050_admits_only(builds);
+        let b123 = builds
+            .iter()
+            .find(|build| build.os_version == [27, 2, 0])
+            .expect("the M5 Ultra must identify its 27.2 build");
+        let a428 = builds
+            .iter()
+            .find(|build| build.os_version == [27, 0, 0])
+            .expect("the M5 Ultra must identify its 27.0 build");
+        // Same TEXT and DATA sizes for both builds, so each is told apart by its digest and its
+        // own record offsets.
+        assert_ne!(b123.images[0].entropy, a428.images[0].entropy);
+        for (image, other) in [(&b123.images[0], a428.images), (&a428.images[0], b123.images)] {
+            assert!(lookup(other, image.text_size, image.data_size, |m| {
+                (m.entropy == image.entropy).then_some(image.text_sha256)
+            })
+            .is_none());
+            assert!(lookup(other, image.text_size, image.data_size, |_| {
+                Some(image.text_sha256)
+            })
+            .is_none());
+        }
+        // 27.2 runs the board on the 26B123 layouts, 27.0 on 26A428's; both as probed.
+        assert_eq!(b123.variant.m5_layouts, Some(M5Layouts::V26B123));
+        assert_eq!(a428.variant.m5_layouts, Some(M5Layouts::V26A428));
+        assert!(builds.iter().all(|build| build.config.is_none()));
     }
 
     fn t6050_admits_only(builds: &[crate::g17::fw::variant::Build]) {

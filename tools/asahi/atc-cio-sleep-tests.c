@@ -30,7 +30,7 @@ struct apple_atcphy {
 	int lock;
 	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty,
 		pipe_pending;
-	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off,
+	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off, pd_state_forgotten,
 		t8132_suspended;
 	unsigned int pipe_state;
 	enum atcphy_mode mode;

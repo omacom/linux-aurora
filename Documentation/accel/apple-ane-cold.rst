@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 Cold-acquired H17 firmware backend
-=================================
+==================================
 
 This backend shares the H16/H17 channel transport, LOAD and EXECUTE wire
 formats and UUID completion helpers. It does not take over a running Exclave
@@ -116,7 +116,7 @@ foreign streams. Rollback is an ordinary reboot to the saved production
 entry, never module unload after acquisition.
 
 Program integration and measured limits
---------------------------------------
+---------------------------------------
 
 ``program`` creates the shared H16/H17 program session on this transport and
 registers the ABI 3 accel node (``DRM_ANE_CHIP_H17``). Userspace passes the

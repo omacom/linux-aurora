@@ -543,6 +543,155 @@ static void macsmc_wktp_quarantined_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
 }
 
+static void macsmc_saved_late_notice_test(struct kunit *test)
+{
+	static const char t8132_compat[] = "apple,t8132-smc\0apple,t8103-smc";
+	static const char t8142_compat[] = "apple,t8142-smc\0apple,t8103-smc";
+	static const char t6041_compat[] = "apple,t6041-smc\0apple,t8103-smc";
+	static const char t6050_compat[] = "apple,t6050-smc";
+	static const char t8103_compat[] = "apple,t8103-smc\0apple,smc";
+	static const char t8112_compat[] = "apple,t8112-smc\0apple,smc";
+	static const char t8112_legacy_compat[] = "apple,t8112-smc\0apple,t8103-smc";
+	static const char t6020_compat[] = "apple,t6020-smc\0apple,t8103-smc";
+	struct property prop_late = {
+		.name = "apple,sleep-late-notice",
+	};
+	struct property prop_compat = {
+		.name = "compatible",
+		.value = (void *)t8132_compat,
+		.length = sizeof(t8132_compat),
+	};
+	struct device_node np = {
+		.properties = &prop_compat,
+	};
+
+	/*
+	 * Newer SoCs without apple,sleep-late-notice must stay on the standard
+	 * transport even when apple,t8103-smc is listed as a fallback.
+	 */
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8142_compat;
+	prop_compat.length = sizeof(t8142_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6041_compat;
+	prop_compat.length = sizeof(t6041_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6050_compat;
+	prop_compat.length = sizeof(t6050_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	/*
+	 * Legacy gen-1 DTBs without apple,sleep-late-notice still select the
+	 * late-notice saved transport via their most-specific compatible.
+	 */
+	prop_compat.value = (void *)t8103_compat;
+	prop_compat.length = sizeof(t8103_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8112_compat;
+	prop_compat.length = sizeof(t8112_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8112_legacy_compat;
+	prop_compat.length = sizeof(t8112_legacy_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6020_compat;
+	prop_compat.length = sizeof(t6020_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	/* Paired DTBs carrying apple,sleep-late-notice select it explicitly. */
+	prop_compat.next = &prop_late;
+	prop_compat.value = (void *)t8142_compat;
+	prop_compat.length = sizeof(t8142_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8132_compat;
+	prop_compat.length = sizeof(t8132_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8103_compat;
+	prop_compat.length = sizeof(t8103_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(NULL));
+}
+
+static void macsmc_telemetry_only_test(struct kunit *test)
+{
+	static const char t8152_compat[] = "apple,t8152-smc";
+	static const char t6050_compat[] = "apple,t6050-smc";
+	static const char t8142_compat[] = "apple,t8142-smc\0apple,t8103-smc";
+	struct property prop_notify = {
+		.name = "apple,notifications",
+	};
+	struct property prop_compat = {
+		.name = "compatible",
+		.value = (void *)t8152_compat,
+		.length = sizeof(t8152_compat),
+	};
+	struct device_node np = {
+		.properties = &prop_compat,
+	};
+
+	/* T8152 stays telemetry-only unless apple,notifications is present. */
+	KUNIT_EXPECT_TRUE(test, apple_smc_telemetry_only(&np));
+
+	prop_compat.next = &prop_notify;
+	KUNIT_EXPECT_FALSE(test, apple_smc_telemetry_only(&np));
+
+	/* Other SoCs are never restricted to telemetry-only. */
+	prop_compat.next = NULL;
+	prop_compat.value = (void *)t6050_compat;
+	prop_compat.length = sizeof(t6050_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_telemetry_only(&np));
+
+	prop_compat.value = (void *)t8142_compat;
+	prop_compat.length = sizeof(t8142_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_telemetry_only(&np));
+
+	KUNIT_EXPECT_FALSE(test, apple_smc_telemetry_only(NULL));
+}
+
+static void macsmc_wifibt_wake_bit_test(struct kunit *test)
+{
+	static const struct apple_smc_wake_reason no_wifibt[] = {
+		{ 8, "lid" }, { }
+	};
+	static const struct apple_smc_wake_reason with_wifibt[] = {
+		{ 8, "lid" }, { 13, "wifibt" }, { }
+	};
+	struct macsmc_test_context *ctx = test->priv;
+
+	/* Missing "wifibt" entry must not shift by -1 or spuriously match bit 63. */
+	ctx->smc.wake_reasons = no_wifibt;
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "wifibt"), -1);
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(63), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   U64_MAX, "wifibt"));
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	ctx->result = 4;
+	ctx->record = BIT_ULL(63);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		KUNIT_EXPECT_EQ(test, apple_sleep_radio_woke(), 0);
+
+	/* Present "wifibt" bit matches only when that bit is set. */
+	ctx->smc.wake_reasons = with_wifibt;
+	KUNIT_EXPECT_TRUE(test, apple_smc_wake_reason_set(&ctx->smc,
+							  BIT_ULL(13), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(8), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(63), "wifibt"));
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_key_index_test),
@@ -559,12 +708,15 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_notice_test),
 	KUNIT_CASE(macsmc_lid_wake_test),
 	KUNIT_CASE(macsmc_wake_reason_test),
+	KUNIT_CASE(macsmc_wifibt_wake_bit_test),
 	KUNIT_CASE(macsmc_port_reasons_test),
 	KUNIT_CASE(macsmc_early_message_test),
 	KUNIT_CASE(macsmc_wktp_probe_test),
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
+	KUNIT_CASE(macsmc_saved_late_notice_test),
+	KUNIT_CASE(macsmc_telemetry_only_test),
 	{}
 };
 

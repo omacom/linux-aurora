@@ -2,14 +2,17 @@
 /* Copyright 2026 Joshua Warren */
 
 #include <kunit/visibility.h>
-#include <linux/interrupt.h>
+#include <linux/bits.h>
 #include <linux/gfp.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
+#include <linux/minmax.h>
 #include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
@@ -203,21 +206,41 @@ VISIBLE_IF_KUNIT int ane_dart_scratch_slot(struct ane_device *ane, u64 iova,
 {
 	struct drm_mm *mm = &ane->mm;
 	struct drm_mm_node *node;
+	u64 end, mm_start, mm_end, sc_size;
 
 	*host = NULL;
-	if (iova + size < iova)
+	if (!size || check_add_overflow(iova, size, &end))
 		return -EINVAL;
+	if (ane->scratch_pages < 0 || ane->scratch_pages >= ANE_DART_SCRATCH_MAX)
+		return -ENOSPC;
+
+	/*
+	 * drm_mm_for_each_node_in_range() requires [start, end) to stay
+	 * within the allocator's managed range, and never catches addresses
+	 * below mm_start (such as the NULL guard page).
+	 */
+	mm_start = mm->head_node.start + mm->head_node.size;
+	mm_end = mm->head_node.start;
+	if (iova < mm_start || end > mm_end)
+		return -ERANGE;
+
+	sc_size = (ane->shift && ane->shift < 64) ? BIT_ULL(ane->shift) : size;
 	/* A drain in an unmapped BO has no separate drm_mm node. */
-	for (int i = 0; i < ane->scratch_pages; i++)
-		if (ane->scratch[i].iova == iova)
+	for (int i = 0; i < ane->scratch_pages; i++) {
+		u64 sc_start = ane->scratch[i].iova;
+		u64 sc_end;
+
+		if (check_add_overflow(sc_start, sc_size, &sc_end) ||
+		    (iova < sc_end && sc_start < end))
 			return -EBUSY;
-	drm_mm_for_each_node_in_range(node, mm, iova, iova + size) {
+	}
+	drm_mm_for_each_node_in_range(node, mm, iova, end) {
 		/* Past the end of the range that the allocator manages. */
 		if (node == &mm->head_node)
 			return -ERANGE;
 		if (node->color != ANE_MM_BO_UNMAPPED ||
 		    node->start > iova ||
-		    node->start + node->size < iova + size)
+		    node->start + node->size < end)
 			return -EBUSY;
 		*host = node;
 		return 0;
@@ -229,8 +252,13 @@ EXPORT_SYMBOL_IF_KUNIT(ane_dart_scratch_slot);
 /* Does a drain page sit in the range of the BO that owns @host? */
 bool ane_dart_scratch_in(struct ane_device *ane, struct drm_mm_node *host)
 {
-	for (int i = 0; i < ane->scratch_pages; i++)
-		if (host && ane->scratch[i].host == host)
+	int count;
+
+	if (!host || ane->scratch_pages <= 0)
+		return false;
+	count = min(ane->scratch_pages, ANE_DART_SCRATCH_MAX);
+	for (int i = 0; i < count; i++)
+		if (ane->scratch[i].host == host)
 			return true;
 	return false;
 }
@@ -260,17 +288,20 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	struct ane_dart_scratch *scratch;
 	struct drm_mm_node *node = NULL, *host;
 	struct page *page;
-	u64 iova;
+	u64 iova, page_size;
 	int ret, i;
 
 	lockdep_assert_held(&ane->engine_lock);
+	if (ane->shift >= BITS_PER_LONG)
+		return -EINVAL;
+	page_size = BIT_ULL(ane->shift);
 	page = ane_dart_alloc_scratch_page();
 	if (!page)
 		return -ENOMEM;
-	iova = fault_iova & ~((1ULL << ane->shift) - 1);
+	iova = fault_iova & ~(page_size - 1);
 
 	mutex_lock(&ane->iommu_lock);
-	ret = ane_dart_scratch_slot(ane, iova, BIT(ane->shift), &host);
+	ret = ane_dart_scratch_slot(ane, iova, page_size, &host);
 	if (ret)
 		goto refuse;
 	if (!host) {
@@ -280,7 +311,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 			goto refuse;
 		}
 		node->start = iova;
-		node->size = BIT(ane->shift);
+		node->size = page_size;
 		node->color = ANE_MM_SCRATCH;
 		ret = drm_mm_reserve_node(&ane->mm, node);
 		if (ret) {
@@ -290,7 +321,7 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 	}
 
 	ret = iommu_map(ane->domain, iova, page_to_phys(page),
-			BIT(ane->shift), IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+			page_size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 	if (ret) {
 		if (node) {
 			drm_mm_remove_node(node);
@@ -298,14 +329,14 @@ int ane_dart_drain_fault(struct ane_device *ane, u64 fault_iova)
 		}
 		goto refuse;
 	}
-	mutex_unlock(&ane->iommu_lock);
-	dev_dbg(ane->dev, "fault drain: page at %#llx in %s\n", iova,
-		host ? "an unmapped buffer's range" : "a hole");
 	scratch = &ane->scratch[ane->scratch_pages++];
 	scratch->iova = iova;
 	scratch->page = page;
 	scratch->node = node;
 	scratch->host = host;
+	mutex_unlock(&ane->iommu_lock);
+	dev_dbg(ane->dev, "fault drain: page at %#llx in %s\n", iova,
+		host ? "an unmapped buffer's range" : "a hole");
 	for (i = 0; i < ane->dart_count; i++)
 		ane_dart_invalidate(ane, &ane->darts[i]);
 	return 0;
@@ -320,15 +351,19 @@ refuse:
 void ane_dart_release_scratch(struct ane_device *ane,
 			      struct ane_dart_scratch *scratch, int pages)
 {
+	u64 page_size;
 	int i, d;
 
+	if (!scratch || pages <= 0 || ane->shift >= BITS_PER_LONG)
+		return;
+	page_size = BIT_ULL(ane->shift);
 	mutex_lock(&ane->iommu_lock);
 	for (i = 0; i < pages; i++) {
 		size_t unmapped;
 
 		unmapped = iommu_unmap(ane->domain, scratch[i].iova,
-				       BIT(ane->shift));
-		if (unmapped != BIT(ane->shift))
+				       page_size);
+		if (unmapped != page_size)
 			dev_err(ane->dev,
 				"scratch unmap short at %#llx: %zu\n",
 				scratch[i].iova, unmapped);
@@ -338,11 +373,12 @@ void ane_dart_release_scratch(struct ane_device *ane,
 		}
 		scratch[i].node = NULL;
 		scratch[i].host = NULL;
-		__free_page(scratch[i].page);
-		scratch[i].page = NULL;
+		if (scratch[i].page) {
+			__free_page(scratch[i].page);
+			scratch[i].page = NULL;
+		}
 	}
 	mutex_unlock(&ane->iommu_lock);
-	if (pages)
-		for (d = 0; d < ane->dart_count; d++)
-			ane_dart_invalidate(ane, &ane->darts[d]);
+	for (d = 0; d < ane->dart_count; d++)
+		ane_dart_invalidate(ane, &ane->darts[d]);
 }

@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only
 
 T8140 radio PCIe bootstrap
-=========================
+==========================
 
 The J700 radio link needs one validated PIODMA config read of function 0's
 vendor/device word before native ECAM works. This is a bounded PCIe bootstrap,

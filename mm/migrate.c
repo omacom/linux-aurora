@@ -348,16 +348,17 @@ struct rmap_walk_arg {
 };
 
 #ifdef CONFIG_MM_SUBPAGE
-static void remove_migration_subpage(struct folio *folio,
+static void remove_migration_subpage(struct page *page,
 		struct page_vma_mapped_walk *pvmw, pte_t old)
 {
+	struct folio *folio = page_folio(page);
 	struct vm_area_struct *vma = pvmw->vma;
 	softleaf_t entry = softleaf_from_pte(old);
 	struct mm_subpage *slot;
 	pte_t pte;
 	int ret;
 
-	slot = mm_subpage_migrate_restore(folio, pte_swp_subpage_offset(old));
+	slot = mm_subpage_migrate_restore_page(page, pte_swp_subpage_offset(old));
 	pte = phys_pte_mm(vma->vm_mm, mm_subpage_phys(slot), READ_ONCE(vma->vm_page_prot));
 	if (!softleaf_is_migration_young(entry))
 		pte = pte_mkold(pte);
@@ -421,7 +422,7 @@ static bool remove_migration_pte(struct folio *folio,
 
 #ifdef CONFIG_MM_SUBPAGE
 		if (mm_page_size(vma->vm_mm) < PAGE_SIZE && folio_test_anon(folio)) {
-			remove_migration_subpage(folio, &pvmw, old_pte);
+			remove_migration_subpage(folio_page(folio, idx), &pvmw, old_pte);
 			continue;
 		}
 #endif
@@ -1956,11 +1957,12 @@ static int migrate_pages_batch(struct list_head *from,
 			 * we will migrate them after the rest of the
 			 * list is processed.
 			 */
-			if (!thp_migration_supported() && is_thp) {
+			if ((!thp_migration_supported() && is_thp) ||
+			    (is_large && mm_subpage_folio_has_owner(folio))) {
 				nr_failed++;
-				stats->nr_thp_failed++;
+				stats->nr_thp_failed += is_thp;
 				if (!try_split_folio(folio, split_folios, mode)) {
-					stats->nr_thp_split++;
+					stats->nr_thp_split += is_thp;
 					stats->nr_split++;
 					continue;
 				}

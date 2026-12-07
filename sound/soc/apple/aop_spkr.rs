@@ -20,10 +20,13 @@
 //! `pw1 `, `idle`, each confirmed through property 200): `pw1 ` powers the audio fabric, the ADMAC
 //! included, and `pwrd` runs the serializer clocks. The ADMAC registers only answer with the fabric
 //! powered, so the back-end startup raises `pw1 ` before a front-end requests its channel (DPCM
-//! starts the back-end first), and every front-end holds its own reference until it has released
-//! the channel (DPCM shuts the back-end down before it closes the front-end). `pwrd` is requested
-//! in the back-end prepare, before the amps unmute, and dropped in hw_free, after they muted: the
-//! clocks run whenever an amp may be active.
+//! starts the back-end first), and every DMA-backed front-end holds its own reference until it has
+//! released the channel (DPCM shuts the back-end down before it closes the front-end). Ring-backed
+//! speaker sense capture (`j616-pcm-2`, `spkr` capture) allocates no DMA channel of its own and
+//! transfers no frames while playback is closed, so it does not hold `pw1 ` and lets `spkr` return
+//! to `idle` between playback sessions. `pwrd` is requested in the back-end prepare, before the
+//! amps unmute, and dropped in hw_free, after they muted: the clocks run whenever an amp may be
+//! active.
 //!
 //! Alignment. Neither slot stream carries a frame marker: a channel lines up with its slots only
 //! when its DMA meets a serializer that starts afresh (Asahi's MCA driver resets the serializer on
@@ -126,14 +129,55 @@ impl AudioGetDeviceProp {
     }
 }
 
+/// Outcome of the last `pwrd` -> `pw1 ` stop transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopState {
+    /// No failed stop pending.
+    Clean,
+    /// The `pw1 ` power request itself timed out; skip redundant `idle` RPCs.
+    RequestTimedOut,
+    /// The `pw1 ` power request succeeded, but its `power_state()` readback
+    /// failed, timed out, or reported another state, leaving the actual
+    /// serializer state unconfirmed.
+    ReadbackUnconfirmed,
+}
+
+enum SetPowerError {
+    /// Property 202 (`PROP_POWER_REQUEST`) failed, timed out, or was rejected.
+    Request(Error),
+    /// Property 202 succeeded, but Property 200 (`PROP_POWER_STATE`) readback failed.
+    Readback(Error),
+    /// Property 202 succeeded, but Property 200 reported a different state.
+    Mismatch(u32),
+}
+
+impl SetPowerError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Request(e) | Self::Readback(e) => e,
+            Self::Mismatch(_) => EIO,
+        }
+    }
+
+    fn stop_state(&self) -> StopState {
+        match self {
+            Self::Request(e) if *e == ETIMEDOUT => StopState::RequestTimedOut,
+            Self::Request(_) => StopState::Clean,
+            Self::Readback(_) | Self::Mismatch(_) => StopState::ReadbackUnconfirmed,
+        }
+    }
+}
+
 /// A firmware audio service: attachment, power-state users and whether the serializer runs.
 struct ServiceState {
     attached: bool,
-    /// back-end directions started plus front-ends holding a DMA channel
+    /// non-ring back-end directions started plus front-ends holding a DMA channel
     users: u32,
     running: bool,
     /// The serializer ran when the system suspended: resume brings it back.
     resume_run: bool,
+    /// Outcome of the last `pwrd` -> `pw1 ` stop.
+    stop_state: StopState,
     sequence: u32,
 }
 
@@ -145,8 +189,14 @@ pub(crate) struct Service {
     tag: &'static str,
     /// The `pwrd` request parameter: output or input.
     pwrd_param: u32,
-    /// The speaker service's sense ring; `None` for the jack's services.
+    /// The speaker service's sense ring; `None` for the jack's services or a speaker stream
+    /// without V/I sense.
     ring: Option<SenseRing>,
+    /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
+    /// the serializer is down to `pw1 `.
+    deferred_tx: AtomicPtr<bindings::dma_chan>,
+    /// The speaker playback channel was started (a START succeeded) and not stopped since.
+    tx_started: AtomicBool,
     #[pin]
     state: Mutex<ServiceState>,
 }
@@ -166,11 +216,14 @@ impl Service {
                 tag,
                 pwrd_param,
                 ring: ring.then(SenseRing::new),
+                deferred_tx: AtomicPtr::new(ptr::null_mut()),
+                tx_started: AtomicBool::new(false),
                 state <- new_mutex!(ServiceState {
                     attached: false,
                     users: 0,
                     running: false,
                     resume_run: false,
+                    stop_state: StopState::Clean,
                     sequence: 0,
                 }),
             }),
@@ -215,16 +268,24 @@ impl Service {
         Ok(u32::from_le_bytes([ret[4], ret[5], ret[6], ret[7]]))
     }
 
-    /// Property 202, then the property 200 readback: a state the firmware did not take fails the
-    /// stream.
-    fn set_power(&self, st: &mut ServiceState, state: u32, param: u32) -> Result<()> {
+    /// Property 202, then the property 200 readback, distinguishing request failures from
+    /// readback failures or state mismatches.
+    fn set_power_detailed(
+        &self,
+        st: &mut ServiceState,
+        state: u32,
+        param: u32,
+    ) -> core::result::Result<(), SetPowerError> {
         st.sequence = st.sequence.wrapping_add(1);
         let msg = AudioSetDeviceProp::new(
             self.dev_id,
             PROP_POWER_REQUEST,
             PowerSetting::new(self.dev_id, st.sequence, state, param),
         );
-        let ret = self.aop.epic_wrapped_call(&msg)?;
+        let ret = self
+            .aop
+            .epic_wrapped_call(&msg)
+            .map_err(SetPowerError::Request)?;
         if ret != 0 {
             dev_err!(
                 self.aop.dev,
@@ -233,12 +294,114 @@ impl Service {
                 state,
                 ret
             );
-            return Err(EIO);
+            return Err(SetPowerError::Request(EIO));
         }
-        if self.power_state()? != state {
-            return Err(EIO);
+        let now = self.power_state().map_err(SetPowerError::Readback)?;
+        if now != state {
+            return Err(SetPowerError::Mismatch(now));
         }
         Ok(())
+    }
+
+    /// Property 202, then the property 200 readback: a state the firmware did not take fails the
+    /// stream.
+    fn set_power(&self, st: &mut ServiceState, state: u32, param: u32) -> Result<()> {
+        self.set_power_detailed(st, state, param)
+            .map_err(SetPowerError::into_error)
+    }
+
+    fn stop_to_pw1(&self, st: &mut ServiceState, context: &str) {
+        match self.set_power_detailed(st, STATE_PW1, 0) {
+            Ok(()) => st.stop_state = StopState::Clean,
+            Err(e) => {
+                st.stop_state = e.stop_state();
+                match e {
+                    SetPowerError::Request(err) => {
+                        dev_err!(self.aop.dev, "{} {} failed: {:?}\n", self.tag, context, err)
+                    }
+                    SetPowerError::Readback(err) => dev_err!(
+                        self.aop.dev,
+                        "{} {} readback failed: {:?}\n",
+                        self.tag,
+                        context,
+                        err
+                    ),
+                    SetPowerError::Mismatch(now) => dev_err!(
+                        self.aop.dev,
+                        "{} {} left state {:#x}\n",
+                        self.tag,
+                        context,
+                        now
+                    ),
+                }
+            }
+        }
+        st.running = false;
+    }
+
+    /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
+    /// serializer runs (`pwrd`) with the playback DMA stopped for a while
+    /// (aurora-silicon/linux#2188), and the serializer only goes down to `pw1 ` much later, after
+    /// the amps muted (or at the next prepare, after an xrun). So the channel keeps running, on
+    /// a buffer filled with silence, and `finish_tx_stop` stops it only after that `pw1 `: the
+    /// serializer never runs without host data. A stop just before the `pw1 ` is not enough:
+    /// the firmware still crashed when the `pw1 ` followed the DMA stop by about a millisecond.
+    /// The words the stopped serializer leaves in the channel's FIFO do not reach the next
+    /// stream: a channel start resets its FIFO (measured on J616C with the serializer down: a
+    /// channel restarted after such a stop takes in its full 256 bytes again, every time), so
+    /// the next start still meets an empty FIFO on a fresh serializer.
+    ///
+    /// # Safety
+    ///
+    /// `substream` is the live speaker playback front-end with a dmaengine runtime, under its
+    /// stream lock.
+    unsafe fn defer_tx_stop(&self, substream: *mut bindings::snd_pcm_substream) {
+        // SAFETY: by the caller's contract.
+        unsafe {
+            let rt = (*substream).runtime;
+            if !(*rt).dma_area.is_null() {
+                ptr::write_bytes((*rt).dma_area, 0, (*rt).dma_bytes);
+            }
+            fence(Ordering::SeqCst);
+            let chan = bindings::snd_dmaengine_pcm_get_chan(substream);
+            self.deferred_tx.store(chan, Ordering::Release);
+        }
+    }
+
+    /// Stops a playback channel `defer_tx_stop` left running. Process context, right after the
+    /// serializer went down to `pw1 ` (amps already muted).
+    fn finish_tx_stop(&self) {
+        let chan = self.deferred_tx.swap(ptr::null_mut(), Ordering::AcqRel);
+        if chan.is_null() {
+            return;
+        }
+        // SAFETY: the front-end's channel stays requested until its close, which finishes any
+        // deferred stop before it releases the channel.
+        unsafe {
+            let dma = (*chan).device;
+            if let Some(f) = (*dma).device_terminate_all {
+                f(chan);
+            }
+            if let Some(f) = (*dma).device_synchronize {
+                f(chan);
+            }
+        }
+    }
+
+    /// The front-end prepare, after the back-end's: a stop still deferred with the serializer
+    /// down ends here. The back-end's own prepare finishes it when the back-end is attached;
+    /// this covers a front-end whose back-end was stopped without it (a route change mid-stream),
+    /// whose next START would otherwise be refused.
+    fn finish_tx_stop_if_down(&self) {
+        let st = self.state.lock();
+        if !st.running {
+            self.finish_tx_stop();
+        }
+    }
+
+    /// Whether a stop of this channel is still deferred.
+    fn tx_stop_deferred(&self, chan: *mut bindings::dma_chan) -> bool {
+        !chan.is_null() && self.deferred_tx.load(Ordering::Acquire) == chan
     }
 
     /// A user of the service: the first one attaches it (once per firmware lifetime) and raises
@@ -258,7 +421,9 @@ impl Service {
                             now
                         )
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(e) if e == ETIMEDOUT || e == EIO => return Err(e),
+                    Err(_) => {}
                 }
             }
             if !st.attached {
@@ -277,6 +442,7 @@ impl Service {
                 st.attached = true;
             }
             self.set_power(&mut st, STATE_PW1, 0)?;
+            st.stop_state = StopState::Clean;
         }
         st.users += 1;
         Ok(())
@@ -294,52 +460,131 @@ impl Service {
             return;
         }
         if st.running {
-            if let Err(e) = self.set_power(&mut st, STATE_PW1, 0) {
-                dev_err!(
-                    self.aop.dev,
-                    "{} pw1 at shutdown failed: {:?}\n",
-                    self.tag,
-                    e
-                );
-            }
-            st.running = false;
+            self.stop_to_pw1(&mut st, "pw1 at shutdown");
         }
+        // A deferred playback channel stops once the serializer is down.
+        self.finish_tx_stop();
         // The channel goes while the fabric is still powered.
         if let Some(ring) = &self.ring {
             ring.release();
         }
-        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
-            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+        match st.stop_state {
+            StopState::RequestTimedOut => {}
+            StopState::ReadbackUnconfirmed => {
+                // The `pw1 ` request succeeded, but readback did not confirm it; probe the
+                // firmware state once and, if needed, retry `pw1 ` once before `idle`.
+                match self.power_state() {
+                    Ok(STATE_IDLE) => {
+                        st.stop_state = StopState::Clean;
+                    }
+                    Ok(STATE_PW1) => {
+                        st.stop_state = StopState::Clean;
+                        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                        }
+                    }
+                    Ok(now) => {
+                        dev_warn!(
+                            self.aop.dev,
+                            "{} unconfirmed stop left state {:#x}; retrying pw1\n",
+                            self.tag,
+                            now
+                        );
+                        match self.set_power_detailed(&mut st, STATE_PW1, 0) {
+                            Ok(()) => {
+                                st.stop_state = StopState::Clean;
+                                if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                                    dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                                }
+                            }
+                            Err(SetPowerError::Mismatch(STATE_IDLE)) => {
+                                st.stop_state = StopState::Clean;
+                            }
+                            Err(SetPowerError::Readback(e)) if e != ETIMEDOUT => {
+                                dev_err!(
+                                    self.aop.dev,
+                                    "{} pw1 recovery readback failed: {:?}\n",
+                                    self.tag,
+                                    e
+                                );
+                                st.stop_state = StopState::Clean;
+                                if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                                    dev_err!(
+                                        self.aop.dev,
+                                        "{} idle failed: {:?}\n",
+                                        self.tag,
+                                        idle_err
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                st.stop_state = e.stop_state();
+                                dev_err!(
+                                    self.aop.dev,
+                                    "{} pw1 recovery failed: {:?}\n",
+                                    self.tag,
+                                    e.into_error()
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e == ETIMEDOUT => {
+                        dev_err!(
+                            self.aop.dev,
+                            "{} state readback before idle timed out\n",
+                            self.tag
+                        );
+                        st.stop_state = StopState::RequestTimedOut;
+                    }
+                    Err(e) => {
+                        dev_err!(
+                            self.aop.dev,
+                            "{} state readback before idle failed: {:?}\n",
+                            self.tag,
+                            e
+                        );
+                        st.stop_state = StopState::Clean;
+                        if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, idle_err);
+                        }
+                    }
+                }
+            }
+            StopState::Clean => {
+                if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                    dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                }
+            }
         }
     }
 
     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
     ///
-    /// The speaker service starts a fresh serializer every time: a running one goes down to
-    /// `pw1 ` first (the sense ring sees a gap of the two firmware round trips; the playback DMA
-    /// is stopped, as prepare only runs on a stopped stream), then the sense ring is armed and
-    /// `pwrd` starts the serializer on it. The playback channel starts after this, in the
-    /// trigger, from the FIFO the stopped stream drained into the running serializer.
+    /// The speaker service starts a fresh serializer every time, whether or not a sense ring is
+    /// present: a running one goes down to `pw1 ` first (if present, the sense ring sees a gap of
+    /// the two firmware round trips; the playback DMA is stopped, or still runs on silence after a
+    /// stop and stops after the `pw1 `), then the sense ring (if any) is armed and `pwrd` starts
+    /// the serializer. The playback channel starts after this, in the trigger, on a freshly reset
+    /// FIFO.
     /// `quiesce` runs before a running serializer stops: amps left unmuted (a re-prepare after a
     /// resume or an xrun) must not see their clocks stop.
     fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
         let mut st = self.state.lock();
-        if st.users == 0 {
-            return Err(EINVAL);
-        }
-        let Some(ring) = &self.ring else {
-            if !st.running {
-                self.set_power(&mut st, STATE_PWRD, self.pwrd_param)?;
-                st.running = true;
-            }
-            return Ok(());
-        };
-        if st.running {
-            quiesce();
-            self.set_power(&mut st, STATE_PW1, 0)?;
-            st.running = false;
-        }
-        self.start_with_ring(&mut st, ring)
+        run_service_step(
+            &mut st,
+            service_restarts_on_run(self.dev_id),
+            quiesce,
+            |st| self.set_power_detailed(st, STATE_PW1, 0),
+            || self.finish_tx_stop(),
+            |st| match &self.ring {
+                Some(ring) => self.start_with_ring(st, ring),
+                None => {
+                    self.set_power(st, STATE_PWRD, self.pwrd_param)?;
+                    st.running = true;
+                    Ok(())
+                }
+            },
+        )
     }
 
     /// Arms the sense ring on the stopped serializer, then `pwrd`.
@@ -364,11 +609,9 @@ impl Service {
 
     fn stop_locked(&self, st: &mut ServiceState) {
         if st.running {
-            if let Err(e) = self.set_power(st, STATE_PW1, 0) {
-                dev_err!(self.aop.dev, "{} pw1 failed: {:?}\n", self.tag, e);
-            }
-            st.running = false;
+            self.stop_to_pw1(st, "pw1");
         }
+        self.finish_tx_stop();
         if let Some(ring) = &self.ring {
             ring.stop();
         }
@@ -390,6 +633,15 @@ impl Service {
         if !mem::take(&mut st.resume_run) || st.users == 0 {
             return Ok(());
         }
+        if st.stop_state != StopState::Clean {
+            match self.set_power_detailed(&mut st, STATE_PW1, 0) {
+                Ok(()) => st.stop_state = StopState::Clean,
+                Err(e) => {
+                    st.stop_state = e.stop_state();
+                    return Err(e.into_error());
+                }
+            }
+        }
         match &self.ring {
             Some(ring) => self.start_with_ring(&mut st, ring),
             None => {
@@ -399,6 +651,63 @@ impl Service {
             }
         }
     }
+}
+
+/// Whether `Service::run` restarts a running serializer through `pw1 ` and finishes any deferred
+/// TX stop before `pwrd`. Only the speaker service defers TX stop and aligns playback slots on a
+/// fresh serializer, whether or not it carries a V/I sense ring.
+const fn service_restarts_on_run(dev_id: u32) -> bool {
+    dev_id == AUDIO_DEV_SPKR
+}
+
+/// Executes `Service::run`'s serializer state transition under `st`.
+fn run_service_step<Q, P, F, S>(
+    st: &mut ServiceState,
+    restarts_on_run: bool,
+    quiesce: Q,
+    mut set_power_pw1: P,
+    mut finish_tx_stop: F,
+    start: S,
+) -> Result<()>
+where
+    Q: FnOnce(),
+    P: FnMut(&mut ServiceState) -> core::result::Result<(), SetPowerError>,
+    F: FnMut(),
+    S: FnOnce(&mut ServiceState) -> Result<()>,
+{
+    if st.users == 0 {
+        return Err(EINVAL);
+    }
+    if !restarts_on_run {
+        if st.stop_state != StopState::Clean {
+            match set_power_pw1(st) {
+                Ok(()) => st.stop_state = StopState::Clean,
+                Err(e) => {
+                    st.stop_state = e.stop_state();
+                    return Err(e.into_error());
+                }
+            }
+        }
+        if !st.running {
+            start(st)?;
+        }
+        return Ok(());
+    }
+    if st.running || st.stop_state != StopState::Clean {
+        quiesce();
+        let pw1 = set_power_pw1(st);
+        st.running = false;
+        finish_tx_stop();
+        match pw1 {
+            Ok(()) => st.stop_state = StopState::Clean,
+            Err(e) => {
+                st.stop_state = e.stop_state();
+                return Err(e.into_error());
+            }
+        }
+    }
+    finish_tx_stop();
+    start(st)
 }
 
 const SENSE_FRAME_BYTES: usize = SENSE_CHANNELS as usize * 2;
@@ -765,7 +1074,7 @@ const BE_DAI_ID_JACK: u32 = 11;
 /// DAIs by table index.
 const DT_DAI_JACK: u32 = 4;
 /// Which service's power a front-end stream needs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Svc {
     Spkr,
     Cout,
@@ -868,6 +1177,23 @@ impl AsocContext {
     }
 }
 
+/// Whether a back-end DAI and stream direction drives its own serializer (and therefore needs
+/// `pw1 ` from back-end startup through shutdown). Speaker capture rides on playback's `pwrd` via
+/// the sense ring and does not pin `pw1 ` while playback is closed.
+const fn be_runs_serializer(dai_id: u32, playback: bool) -> bool {
+    match dai_id {
+        BE_DAI_ID_JACK => true,
+        _ => playback,
+    }
+}
+
+/// Whether a front-end stream holds a service `pw1 ` reference across open..close: DMA-backed
+/// front-ends need the audio fabric powered for their ADMAC channel, whereas ring-backed sense
+/// capture allocates no channel of its own.
+const fn fe_needs_power(stream: &FeStream, has_ring: bool) -> bool {
+    !(stream.ring && has_ring)
+}
+
 /// The service behind a back-end DAI and direction, and whether its prepare runs the serializer:
 /// the speaker sense rides on the playback's `pwrd`, the jack's directions are separate services.
 ///
@@ -886,11 +1212,13 @@ unsafe fn be_service<'a>(
             is_playback(substream),
         )
     };
-    match (id, playback) {
-        (BE_DAI_ID_JACK, true) => (&ctx.cout, true),
-        (BE_DAI_ID_JACK, false) => (&ctx.cin, true),
-        (_, playback) => (&ctx.spkr, playback),
-    }
+    let runs = be_runs_serializer(id, playback);
+    let svc = match (id, playback) {
+        (BE_DAI_ID_JACK, true) => &ctx.cout,
+        (BE_DAI_ID_JACK, false) => &ctx.cin,
+        _ => &ctx.spkr,
+    };
+    (svc, runs)
 }
 
 /// The front-end stream of a runtime and substream, `None` for a back-end or a stream this machine
@@ -1036,17 +1364,18 @@ unsafe extern "C" fn pcm_open(
         return ENODEV.to_errno();
     };
     let svc = ctx.service(stream.svc);
+    if !fe_needs_power(stream, svc.ring.is_some()) {
+        if let Some(ring) = &svc.ring {
+            let ret = sense_open(substream);
+            if ret < 0 {
+                return ret;
+            }
+            ring.attach(substream);
+            return 0;
+        }
+    }
     if let Err(e) = svc.get() {
         return e.to_errno();
-    }
-    if let (true, Some(ring)) = (stream.ring, &svc.ring) {
-        let ret = sense_open(substream);
-        if ret < 0 {
-            svc.put();
-            return ret;
-        }
-        ring.attach(substream);
-        return 0;
     }
     // SAFETY: the device is live and the name NUL-terminated.
     let chan = match from_err_ptr(unsafe {
@@ -1108,7 +1437,10 @@ fn pcm_open_dmaengine(
                 substream,
                 bindings::SNDRV_DMA_TYPE_DEV as i32,
                 (*(*chan).device).dev,
-                0,
+                // Preallocated at the maximum, with no smaller fallback (max 0): a later
+                // hw_params never frees a buffer that a deferred stop's channel may still be
+                // reading.
+                PCM_BUFFER_MAX,
                 0,
             )
         };
@@ -1157,11 +1489,21 @@ unsafe extern "C" fn pcm_close(
         return 0;
     };
     let svc = ctx.service(stream.svc);
-    if let (true, Some(ring)) = (stream.ring, &svc.ring) {
-        // SAFETY: the attached sense front-end, in its close.
-        unsafe { ring.detach(substream) };
-        svc.put();
-        return 0;
+    if !fe_needs_power(stream, svc.ring.is_some()) {
+        if let Some(ring) = &svc.ring {
+            // SAFETY: the attached sense front-end, in its close.
+            unsafe { ring.detach(substream) };
+            return 0;
+        }
+    }
+    // A stop still deferred (no hw_free ran) ends before the channel is released, after the
+    // serializer is down.
+    // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+    if stream.svc == Svc::Spkr
+        && !stream.ring
+        && svc.tx_stop_deferred(unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) })
+    {
+        svc.stop();
     }
     // The channel goes first, with the fabric still powered by this front-end's reference. SAFETY:
     // the dmaengine runtime was set up by `pcm_open`.
@@ -1208,6 +1550,26 @@ unsafe extern "C" fn pcm_hw_params(
     }
 }
 
+/// The speaker service behind the speaker playback front-end, `None` for every other stream.
+///
+/// # Safety
+///
+/// As for `fe_stream`, and `component` must be this module's registered component.
+unsafe fn speaker_tx<'a>(
+    component: *mut bindings::snd_soc_component,
+    substream: *mut bindings::snd_pcm_substream,
+) -> Option<&'a Service> {
+    // SAFETY: by the caller's contract.
+    let (ctx, rtd) = unsafe { (context(component), rtd_of(substream)) };
+    // SAFETY: as above.
+    if unsafe { is_be(rtd) || !is_playback(substream) } {
+        return None;
+    }
+    // SAFETY: as above.
+    let (_, stream) = unsafe { fe_stream(rtd, substream) }?;
+    (stream.svc == Svc::Spkr && !stream.ring).then(|| ctx.service(Svc::Spkr))
+}
+
 /// # Safety
 ///
 /// Called by ASoC on this module's registered component with live arguments.
@@ -1241,8 +1603,53 @@ unsafe extern "C" fn pcm_trigger(
         }
         return 0;
     }
+    // The speakers' playback channel stops only once the serializer is down (`defer_tx_stop`).
+    // SAFETY: as above.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_STOP | bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                // Only a channel that runs is left running (a START refused further up the
+                // chain is undone with a STOP of a channel that never started).
+                if svc.tx_started.swap(false, Ordering::AcqRel) {
+                    // SAFETY: the speaker playback front-end, under its stream lock.
+                    unsafe { svc.defer_tx_stop(substream) };
+                    return 0;
+                }
+            }
+            bindings::SNDRV_PCM_TRIGGER_START => {
+                // A start always follows a prepare, which finished any deferred stop (the
+                // back-end's, or `pcm_prepare` once the serializer is down).
+                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+                let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+                if svc.tx_stop_deferred(chan) {
+                    return EBUSY.to_errno();
+                }
+                // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+                let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
+                if ret == 0 {
+                    svc.tx_started.store(true, Ordering::Release);
+                }
+                return ret;
+            }
+            _ => {}
+        }
+    }
     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+}
+
+/// # Safety
+///
+/// Called by ASoC on this module's registered component with live arguments.
+unsafe extern "C" fn pcm_prepare(
+    component: *mut bindings::snd_soc_component,
+    substream: *mut bindings::snd_pcm_substream,
+) -> i32 {
+    // SAFETY: as for `pcm_open`.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        svc.finish_tx_stop_if_down();
+    }
+    0
 }
 
 /// # Safety
@@ -1255,6 +1662,15 @@ unsafe extern "C" fn pcm_sync_stop(
     // SAFETY: as for `pcm_open`.
     if unsafe { is_be(rtd_of(substream)) || sense_ring(component, substream).is_some() } {
         return 0;
+    }
+    // A deferred stop is still running its channel: the back-end's prepare or hw_free ends it.
+    // SAFETY: as above.
+    if let Some(svc) = unsafe { speaker_tx(component, substream) } {
+        // SAFETY: the dmaengine runtime was set up by `pcm_open`.
+        let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
+        if svc.tx_stop_deferred(chan) {
+            return 0;
+        }
     }
     // SAFETY: the dmaengine runtime was set up by `pcm_open`.
     unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) }
@@ -1308,7 +1724,9 @@ unsafe extern "C" fn dai_set_bclk_ratio(_dai: *mut bindings::snd_soc_dai, _ratio
     0
 }
 
-/// Back-end startup: `pw1 ` (the first user attaches the service).
+/// Back-end startup: `pw1 ` for directions that drive a serializer (the first user attaches the
+/// service). Speaker sense capture rides on playback's `pwrd` and leaves `spkr` idle until
+/// playback opens.
 ///
 /// # Safety
 ///
@@ -1318,7 +1736,11 @@ unsafe extern "C" fn be_startup(
     dai: *mut bindings::snd_soc_dai,
 ) -> i32 {
     // SAFETY: by the caller's contract.
-    match unsafe { be_service(dai, substream) }.0.get() {
+    let (svc, runs) = unsafe { be_service(dai, substream) };
+    if !runs {
+        return 0;
+    }
+    match svc.get() {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
@@ -1391,7 +1813,10 @@ unsafe extern "C" fn be_shutdown(
     dai: *mut bindings::snd_soc_dai,
 ) {
     // SAFETY: by the caller's contract.
-    unsafe { be_service(dai, substream) }.0.put();
+    let (svc, runs) = unsafe { be_service(dai, substream) };
+    if runs {
+        svc.put();
+    }
 }
 
 struct DaiOps {
@@ -1615,6 +2040,7 @@ fn component_driver(name: &'static CStr) -> bindings::snd_soc_component_driver {
         open: Some(pcm_open),
         close: Some(pcm_close),
         hw_params: Some(pcm_hw_params),
+        prepare: Some(pcm_prepare),
         trigger: Some(pcm_trigger),
         sync_stop: Some(pcm_sync_stop),
         pointer: Some(pcm_pointer),
@@ -1679,7 +2105,14 @@ pub(crate) struct SpeakerComponent {
 
 impl SpeakerComponent {
     pub(crate) fn register(aop: Arc<SndSocAopData>) -> Result<Self> {
-        let spkr = Service::new(aop.clone(), AUDIO_DEV_SPKR, "spkr", PWRD_OUTPUT, true)?;
+        // A Mac whose speaker stream has no sense channel (such as the Mac mini
+        // M4, J773g: its ADT audio-speaker stream lists no RX channel) runs the
+        // speaker service without a sense ring.
+        let has_sense = aop
+            .fwnode
+            .property_match_string(c_str!("dma-names"), c_str!("sense"))
+            .is_ok();
+        let spkr = Service::new(aop.clone(), AUDIO_DEV_SPKR, "spkr", PWRD_OUTPUT, has_sense)?;
         let cout = Service::new(aop.clone(), AUDIO_DEV_COUT, "cout", PWRD_OUTPUT, false)?;
         let cin = Service::new(aop.clone(), AUDIO_DEV_CIN, "cin", PWRD_INPUT, false)?;
         let services = [&spkr, &cout, &cin];
@@ -1783,5 +2216,176 @@ mod tests {
     fn the_ring_is_80_ms_of_2_5_ms_periods() {
         assert_eq!(SENSE_RING_NS, 80_000_000);
         assert_eq!(SENSE_RING_PERIOD_NS, 2_500_000);
+    }
+
+    #[test]
+    fn ring_sense_capture_defers_service_power() {
+        // Speaker playback and both jack directions run serializers and require pw1.
+        assert!(be_runs_serializer(BE_DAI_ID_SPKR, true));
+        assert!(be_runs_serializer(BE_DAI_ID_JACK, true));
+        assert!(be_runs_serializer(BE_DAI_ID_JACK, false));
+        // Speaker sense capture rides on playback's ring and does not pin pw1 while idle.
+        assert!(!be_runs_serializer(BE_DAI_ID_SPKR, false));
+
+        // Only the ring-backed speaker sense front-end (j616-pcm-2 capture) defers pw1.
+        let spkr_play = FE_STREAMS[1][0].as_ref().unwrap();
+        let spkr_sense = FE_STREAMS[2][1].as_ref().unwrap();
+        let jack_play = FE_STREAMS[3][0].as_ref().unwrap();
+        let jack_cap = FE_STREAMS[3][1].as_ref().unwrap();
+        assert!(fe_needs_power(spkr_play, true));
+        assert!(!fe_needs_power(spkr_sense, true));
+        assert!(fe_needs_power(spkr_sense, false));
+        assert!(fe_needs_power(jack_play, false));
+        assert!(fe_needs_power(jack_cap, false));
+    }
+
+    #[test]
+    fn senseless_spkr_reprepare_restarts_and_finishes_deferred_tx() {
+        use core::cell::Cell;
+
+        assert!(service_restarts_on_run(AUDIO_DEV_SPKR));
+        assert!(!service_restarts_on_run(AUDIO_DEV_COUT));
+        assert!(!service_restarts_on_run(AUDIO_DEV_CIN));
+
+        let seq: [Cell<u8>; 8] = [
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+        ];
+        let len = Cell::new(0usize);
+        let push = |ev: u8| {
+            let i = len.get();
+            seq[i].set(ev);
+            len.set(i + 1);
+        };
+        let deferred_tx = Cell::new(false);
+
+        let mut st = ServiceState {
+            attached: true,
+            users: 1,
+            running: false,
+            resume_run: false,
+            stop_state: StopState::Clean,
+            sequence: 0,
+        };
+
+        // Initial prepare on a sense-less speaker starts the serializer directly.
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || {
+                if deferred_tx.replace(false) {
+                    push(3);
+                }
+            },
+            |st| {
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert_eq!(len.get(), 1);
+        assert_eq!(seq[0].get(), 4);
+
+        // Stop without hw_free (e.g. XRUN or snd_pcm_drop) leaves st.running == true and
+        // deferred_tx armed. Re-prepare must quiesce -> pw1 -> finish_tx_stop -> pwrd.
+        deferred_tx.set(true);
+        len.set(0);
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || {
+                if deferred_tx.replace(false) {
+                    push(3);
+                }
+            },
+            |st| {
+                assert!(!st.running);
+                assert!(!deferred_tx.get());
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert!(!deferred_tx.get());
+        assert!(st.stop_state == StopState::Clean);
+        assert_eq!(len.get(), 4);
+        assert_eq!(
+            [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
+            [1, 2, 3, 4]
+        );
+
+        // Jack services (cout/cin) keep a running serializer up without quiesce or restart.
+        len.set(0);
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_COUT),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || push(3),
+            |st| {
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert_eq!(len.get(), 0);
+    }
+
+    #[test]
+    fn senseless_spkr_pw1_failure_still_finishes_deferred_tx() {
+        let mut st = ServiceState {
+            attached: true,
+            users: 1,
+            running: true,
+            resume_run: false,
+            stop_state: StopState::Clean,
+            sequence: 0,
+        };
+        let mut deferred_tx = true;
+        let mut quiesced = false;
+        let mut started = false;
+
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || quiesced = true,
+            |_| Err(SetPowerError::Request(ETIMEDOUT)),
+            || deferred_tx = false,
+            |_| {
+                started = true;
+                Ok(())
+            },
+        );
+        assert!(res == Err(ETIMEDOUT));
+        assert!(quiesced);
+        assert!(!deferred_tx);
+        assert!(!st.running);
+        assert!(!started);
+        assert!(st.stop_state == StopState::RequestTimedOut);
     }
 }

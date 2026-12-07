@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* No drivers bind here. Only the OF address and phandle translations are used. */
+&{/} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	dcp-south-pmgr-test {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		test_dcp_south: display-power@28e680000 {
+			compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+			reg = <2 0x8e680000 0 0x8000>;
+			reg-names = "ps";
+		};
+
+		test_dcp_north: display-power@28e080000 {
+			compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+			reg = <2 0x8e080000 0 0xc000>;
+			reg-names = "ps";
+		};
+
+		power-management@28e680000 {
+			reg = <2 0x8e680000 0 0x8000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			test_dcp_sys2: power-controller@1d0 {
+				reg = <0x1d0 4>;
+				#power-domain-cells = <0>;
+			};
+			test_dcp_fe2: power-controller@1e0 {
+				reg = <0x1e0 4>;
+				#power-domain-cells = <0>;
+				power-domains = <&test_dcp_sys2>;
+			};
+			test_dcp_cpu2: power-controller@1e8 {
+				reg = <0x1e8 4>;
+				#power-domain-cells = <0>;
+				power-domains = <&test_dcp_fe2>;
+			};
+			test_dcp_sys3: power-controller@220 {
+				reg = <0x220 4>;
+				#power-domain-cells = <0>;
+			};
+			test_dcp_fe3: power-controller@230 {
+				reg = <0x230 4>;
+				#power-domain-cells = <0>;
+				power-domains = <&test_dcp_sys3>;
+			};
+			test_dcp_cpu3: power-controller@238 {
+				reg = <0x238 4>;
+				#power-domain-cells = <0>;
+				power-domains = <&test_dcp_fe3>;
+			};
+		};
+
+		dcp2 {
+			compatible = "apple,t6020-dcpext";
+			apple,display-power = <&test_dcp_south>;
+			power-domains = <&test_dcp_cpu2>;
+		};
+		dcp3 {
+			compatible = "apple,t6020-dcpext";
+			apple,display-power = <&test_dcp_south>;
+			power-domains = <&test_dcp_cpu3>;
+		};
+		dcp-base {
+			compatible = "apple,t6020-dcpext";
+			apple,display-power = <&test_dcp_north>;
+		};
+		dcp-wrong-bank {
+			compatible = "apple,t6020-dcpext";
+			apple,display-power = <&test_dcp_north>;
+			power-domains = <&test_dcp_cpu2>;
+		};
+	};
+};

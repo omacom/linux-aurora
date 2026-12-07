@@ -24,15 +24,18 @@ impl G18UmaPoolMemory {
         -> Result<KVec<mmu::KernelMapping>> {
         if !self.render || self.scratch_plan.is_none() {return Err(EINVAL);}
         self.clear_scratch_for(vm)?;
-        let mut aliases=KVec::new();
+        let mut aliases=KVec::with_capacity(self.directory.len()+1+self.scratch.len(),GFP_NOWAIT)?;
         for (index,page) in self.directory.iter_mut().enumerate() {
             let address=DIRECTORY_BASE+self.layout.page_offset(index as u32).ok_or(EINVAL)?;
-            aliases.push(page.map_alias_at(vm,address,mmu::PROT_GPU_SHARED_RW)?,GFP_KERNEL)?;
+            aliases.push(page.map_alias_at(vm,address,mmu::PROT_GPU_SHARED_RW)?,GFP_NOWAIT)?;
         }
-        aliases.push(self.block_list.map_alias_at(vm,BLOCK_LIST_BASE,mmu::PROT_GPU_SHARED_RW)?,GFP_KERNEL)?;
+        let block_list = self
+            .block_list
+            .map_alias_at(vm, BLOCK_LIST_BASE, mmu::PROT_GPU_SHARED_RW)?;
+        aliases.push(block_list, GFP_NOWAIT)?;
         for (index,block) in self.scratch.iter_mut().enumerate() {
             aliases.push(block.map_alias_at(vm,BLOCK_DATA_BASE+index as u64*BLOCK_DATA_STRIDE,
-                mmu::PROT_GPU_SHARED_RW)?,GFP_KERNEL)?;
+                mmu::PROT_GPU_SHARED_RW)?,GFP_NOWAIT)?;
         }
         self.audit_render_mappings(uat,vm)?;Ok(aliases)
     }

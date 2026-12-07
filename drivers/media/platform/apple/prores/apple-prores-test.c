@@ -5,9 +5,19 @@
  * Expected register words are the values the engine is known to run with
  * (m1n1 proxyclient experiments/prores.py, MIT).
  */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
+#include <linux/pm_runtime.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-fh.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "apple-prores.h"
 
@@ -85,7 +95,7 @@ static struct apr_frame apr_test_frame(void)
 		.luma_stride = 640, .chroma_stride = 640,
 		.luma = 0x10000100000ULL, .chroma = 0x10000200000ULL,
 		.output = 0x10000400000ULL, .output_size = SZ_1M,
-		.primaries = 1, .transfer = 1, .matrix = 1,
+		.primaries = 1, .transfer = 16, .matrix = 9,
 	};
 }
 
@@ -113,8 +123,12 @@ static void apr_test_desc_422(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x84), 320);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x86), 240);
 	KUNIT_EXPECT_EQ(test, d[0x88], 0x80);
-	KUNIT_EXPECT_EQ(test, d[0x89], 1);
-	KUNIT_EXPECT_EQ(test, d[0x8b], 1);
+	KUNIT_EXPECT_EQ(test, d[0x89], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8a], f.primaries);
+	KUNIT_EXPECT_EQ(test, d[0x8b], f.transfer);
+	KUNIT_EXPECT_EQ(test, d[0x8c], f.matrix);
+	KUNIT_EXPECT_EQ(test, d[0x8d], 0);
+	KUNIT_EXPECT_EQ(test, d[0x8e], 0);
 	KUNIT_EXPECT_EQ(test, d[0x8f], 0x03);
 	/* 20 macroblocks per row: two 8-wide slices and one 4-wide. */
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(d + 0x78), 45);
@@ -1207,6 +1221,677 @@ static void apr_test_job_id(struct kunit *test)
 	}
 }
 
+static void apr_test_parse_raw_frame(struct kunit *test)
+{
+	struct apr_raw_info info;
+	u8 *buf;
+	u32 hdr_len = 72 + 64 + 16; /* fixed + qmat + 8-point curve */
+	u32 nb_tiles = 6; /* 64x32 with align=1 -> tw16=4 -> 2*2=4? wait 64x48: 2*3=6 */
+	u32 tile_len = 12; /* 8B tile header + 4x1B components */
+	u32 total = 8 + hdr_len + nb_tiles * 2 + nb_tiles * tile_len;
+	u32 pos, i;
+
+	buf = kunit_kzalloc(test, total + 16, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	put_unaligned_be32(total, buf);
+	memcpy(buf + 4, "prrf", 4);
+	put_unaligned_be16(hdr_len, buf + 8);
+	buf[11] = 0; /* version 0 */
+	memcpy(buf + 12, "aurr", 4);
+	put_unaligned_be16(64, buf + 16);
+	put_unaligned_be16(48, buf + 18);
+	put_unaligned_be16(0, buf + 24); /* RGGB */
+	put_unaligned_be16(0xfeff, buf + 26);
+	/* flags: align=1 (bit 1), qmat present (bit 0), lin_curve present (bit 4) */
+	put_unaligned_be16((1 << 1) | 0x01 | 0x10, buf + 8 + 70);
+	for (i = 0; i < 64; i++)
+		buf[8 + 72 + i] = 4 + (i & 7);
+	for (i = 0; i < 8; i++)
+		put_unaligned_be16(i * 4096, buf + 8 + 72 + 64 + 2 * i);
+
+	pos = 8 + hdr_len;
+	for (i = 0; i < nb_tiles; i++)
+		put_unaligned_be16(tile_len, buf + pos + 2 * i);
+	pos += nb_tiles * 2;
+	for (i = 0; i < nb_tiles; i++) {
+		u8 *t = buf + pos + i * tile_len;
+
+		t[0] = 8 << 3;
+		t[1] = 4;
+		put_unaligned_be16(1, t + 2);
+		put_unaligned_be16(1, t + 4);
+		put_unaligned_be16(1, t + 6);
+	}
+
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.width, 64U);
+	KUNIT_EXPECT_EQ(test, info.height, 48U);
+	KUNIT_EXPECT_EQ(test, info.nb_tw, 2U);
+	KUNIT_EXPECT_EQ(test, info.nb_th, 3U);
+	KUNIT_EXPECT_EQ(test, info.nb_tiles, nb_tiles);
+	KUNIT_EXPECT_EQ(test, info.tile_align, 1U);
+	KUNIT_EXPECT_EQ(test, info.qmat[0], 4U);
+	KUNIT_EXPECT_EQ(test, info.lin_curve[7], 7U * 4096U);
+	KUNIT_EXPECT_EQ(test, info.tiles_end, total);
+
+	/* Trailing metadata bytes within frame_size are allowed. */
+	put_unaligned_be32(total + 8, buf);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total + 8, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.tiles_end, total);
+	put_unaligned_be32(total, buf);
+
+	/* Rejects: bad magic, odd dimensions, align > 4, tile overflow. */
+	buf[4] = 'x';
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	buf[4] = 'p';
+
+	put_unaligned_be16(63, buf + 16);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	put_unaligned_be16(64, buf + 16);
+
+	put_unaligned_be16((5 << 1) | 0x01 | 0x10, buf + 8 + 70);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+	put_unaligned_be16((1 << 1) | 0x01 | 0x10, buf + 8 + 70);
+
+	/* Tile component sizes summing past tile end must fail. */
+	put_unaligned_be16(5, buf + 8 + hdr_len + nb_tiles * 2 + 2);
+	KUNIT_EXPECT_EQ(test, apr_parse_raw_frame(buf, total, &info), -EINVAL);
+}
+
+static void apr_test_raw_decode_desc(struct kunit *test)
+{
+	const struct apr_raw_decode_frame f = {
+		.width = 1920,
+		.height = 1080,
+		.stride = 1920,
+		.input = 0x10001678000ULL,
+		.planes = {
+			0x100001a8000ULL,
+			0x100002a7000ULL,
+			0x100003a6000ULL,
+			0x100004a5000ULL,
+		},
+		.job_id = 0x4001,
+	};
+	struct apr_raw_decode_frame bad;
+	u8 desc[APR_RAW_DECODE_DESC_BYTES];
+
+	KUNIT_ASSERT_EQ(test, apr_build_raw_decode_desc(&f, desc), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x000), 0x40011043U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x004), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x008), f.input);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x014), 1920U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x016), 1080U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x01c), 1920U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x01e), 1080U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x020), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x022), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x024), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(desc + 0x026), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x028), f.planes[0]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x030), f.planes[2]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x038), f.planes[1]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(desc + 0x040), f.planes[3]);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(desc + 0x048), 3U);
+
+	bad = f;
+	bad.width = 1919;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.height = 1079;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.stride = 1900;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+	bad = f;
+	bad.planes[3] = 0;
+	KUNIT_EXPECT_EQ(test, apr_build_raw_decode_desc(&bad, desc), -EINVAL);
+}
+
+static void apr_test_empty_last_buf_reset(struct kunit *test)
+{
+	static const struct v4l2_timecode zero_tc;
+	struct vb2_v4l2_buffer *dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	struct vb2_v4l2_buffer *fresh = kunit_kzalloc(test, sizeof(*fresh), GFP_KERNEL);
+	const u32 stale_flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+				V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, fresh);
+
+	/* Recycled CAPTURE buffer carrying metadata from a previous frame. */
+	dst->vb2_buf.num_planes = 1;
+	dst->vb2_buf.planes[0].length = 4096;
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 4096);
+	KUNIT_ASSERT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 4096UL);
+	dst->vb2_buf.timestamp = 0x123456789abcdef0ULL;
+	dst->vb2_buf.copied_timestamp = 1;
+	dst->timecode = (struct v4l2_timecode){
+		.type = V4L2_TC_TYPE_30FPS,
+		.flags = V4L2_TC_FLAG_DROPFRAME,
+		.frames = 29,
+		.seconds = 59,
+		.minutes = 59,
+		.hours = 23,
+		.userbits = { 1, 2, 3, 4 },
+	};
+	dst->field = V4L2_FIELD_INTERLACED;
+	dst->flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+		     V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+		     V4L2_BUF_FLAG_TSTAMP_SRC_SOE | V4L2_BUF_FLAG_MAPPED;
+
+	apr_reset_empty_last_buf(dst);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, dst->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, dst->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &dst->timecode, &zero_tc, sizeof(dst->timecode));
+	KUNIT_EXPECT_EQ(test, dst->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, dst->flags & stale_flags, 0U);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_MAPPED,
+			(u32)V4L2_BUF_FLAG_MAPPED);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_LAST, 0U);
+
+	/* Fresh CAPTURE buffer that was never delivered before drain. */
+	fresh->vb2_buf.num_planes = 1;
+	apr_reset_empty_last_buf(fresh);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&fresh->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, fresh->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, fresh->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &fresh->timecode, &zero_tc, sizeof(fresh->timecode));
+	KUNIT_EXPECT_EQ(test, fresh->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, fresh->flags, 0U);
+}
+
+/*
+ * Large dimensions must saturate 32-bit budgets instead of wrapping *max below
+ * *target, and invalid slice shifts must return 0 rather than shifting >= 32.
+ */
+static void apr_test_budget_and_slice_bounds(struct kunit *test)
+{
+	u32 target = 0, max = 0;
+
+	/* 65535x58260 XQ: 9/8 * target exceeds U32_MAX and must saturate, not wrap. */
+	apr_frame_budget(APR_PROFILE_4444_XQ, 65535, 58260, &target, &max);
+	KUNIT_EXPECT_GE(test, max, target);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Very large dimensions saturate both target and max to U32_MAX. */
+	apr_frame_budget(APR_PROFILE_4444_XQ, 100000, 100000, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, U32_MAX);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Invalid profile must zero outputs rather than reading policy OOB. */
+	target = 1;
+	max = 1;
+	apr_frame_budget(APR_PROFILES, 1920, 1080, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, 0U);
+	KUNIT_EXPECT_EQ(test, max, 0U);
+	KUNIT_EXPECT_EQ(test, apr_qmat_reg(NULL, 0), 0U);
+
+	/* log2_slice >= 32 must not perform an out-of-range shift. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1920, 1080, 32), 0U);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1920, 1080, 63), 0U);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(U32_MAX, 16, 3), BIT(25));
+}
+
+/*
+ * apr_ring_write() must ignore out-of-bounds ring offsets and oversized
+ * descriptors instead of underflowing ring_bytes - offset and writing OOB.
+ */
+static void apr_test_ring_write_bounds(struct kunit *test)
+{
+	u8 *buf = kunit_kzalloc(test, 256, GFP_KERNEL);
+	u8 *desc = kunit_kzalloc(test, 160, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+	memset(desc, 0x3c, 160);
+
+	/* Offset past ring_bytes must not underflow and corrupt past ring end. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 136, desc, 16);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Offset equal to ring_bytes must not silently write to offset 0. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 128, desc, 16);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Descriptor larger than the ring must be rejected without writing. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 0, desc, 144);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Zero ring_bytes must not divide by zero or report a valid tail. */
+	KUNIT_EXPECT_EQ(test, apr_ring_distance(0, 16, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apr_ring_free(0, 0, 0), 0U);
+	KUNIT_EXPECT_FALSE(test, apr_ring_tail_valid(0, 0, 0, 0));
+	apr_ring_write(buf, 0, 0, desc, 16);
+}
+
+/*
+ * apr_parse_init() must reject layouts whose header is shorter than the
+ * 16-byte APRI header or whose block/entry counts exceed struct apr_init_data.
+ */
+static void apr_test_apri_layout_bounds(struct kunit *test)
+{
+	struct apr_init_data *init = kunit_kzalloc(test, sizeof(*init), GFP_KERNEL);
+	struct apri_layout bad_short = {
+		.soc = 0x6041,
+		.blocks = 0,
+		.size = 8,
+	};
+	struct apri_layout bad_entries = {
+		.soc = 0x6041,
+		.blocks = 1,
+		.size = 16 + 8 + (APRI_MAX_COUNT + 1) * 12,
+		.counts = { APRI_MAX_COUNT + 1 },
+		.limits = { 0x4000 },
+	};
+	u8 *buf;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, init);
+	buf = kunit_kzalloc(test, bad_entries.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	/*
+	 * Place a valid 16-byte header in buf, but pass size = 8: apr_parse_init
+	 * must reject size < 16 instead of reading past the 8-byte buffer.
+	 */
+	memcpy(buf, "APRI", 4);
+	put_unaligned_le32(1, buf + 4);
+	put_unaligned_le32(0x6041, buf + 8);
+	put_unaligned_le32(0, buf + 12);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_short, buf, 8, init), -EINVAL);
+
+	/*
+	 * Entry count APRI_MAX_COUNT + 1 must be rejected instead of writing
+	 * past init->blocks[0].entries[] into init->blocks[1].
+	 */
+	memset(buf, 0, bad_entries.size);
+	memcpy(buf, "APRI", 4);
+	put_unaligned_le32(1, buf + 4);
+	put_unaligned_le32(0x6041, buf + 8);
+	put_unaligned_le32(1, buf + 12);
+	put_unaligned_le32(1, buf + 16);
+	put_unaligned_le32(APRI_MAX_COUNT + 1, buf + 20);
+	for (i = 0; i < APRI_MAX_COUNT + 1; i++) {
+		size_t pos = 24 + i * 12;
+
+		put_unaligned_le32(i * 4, buf + pos);
+		put_unaligned_le32(0xff, buf + pos + 4);
+		put_unaligned_le32(i & 0xff, buf + pos + 8);
+	}
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_entries, buf, bad_entries.size, init),
+			-EINVAL);
+
+	/* Block count exceeding APRI_MAX_BLOCKS must be rejected up front. */
+	bad_short.size = 16;
+	bad_short.blocks = APRI_MAX_BLOCKS + 1;
+	put_unaligned_le32(APRI_MAX_BLOCKS + 1, buf + 12);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_short, buf, 16, init), -EINVAL);
+}
+
+static void apr_test_budget_u64_overflow(struct kunit *test)
+{
+	u32 target, max;
+	unsigned int p;
+
+	/*
+	 * 0x80000000 x 0x80000000 HQ has m = 2^61; 8 * m wraps u64 to 0
+	 * unless multiplication overflow is checked before scaling.
+	 */
+	apr_frame_budget(APR_PROFILE_HQ, 0x80000000U, 0x80000000U, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, U32_MAX);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Every profile must saturate to U32_MAX at extreme u32 dimensions. */
+	for (p = 0; p < APR_PROFILES; p++) {
+		apr_frame_budget(p, U32_MAX, U32_MAX, &target, &max);
+		KUNIT_EXPECT_EQ_MSG(test, target, U32_MAX, "profile %u target", p);
+		KUNIT_EXPECT_EQ_MSG(test, max, U32_MAX, "profile %u max", p);
+	}
+}
+
+static void apr_test_slice_count_u32_overflow(struct kunit *test)
+{
+	/* 65536 x 65536 macroblocks = 2^32 slices must saturate, not wrap to 0. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048576, 1048576, 0), U32_MAX);
+	/* 65537 x 65536 macroblocks must not wrap modulo 2^32 below APR_MAX_SLICES. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048592, 1048576, 0), U32_MAX);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(U32_MAX, U32_MAX, 0), U32_MAX);
+}
+
+static void apr_test_ring_advance_wrap_and_bounds(struct kunit *test)
+{
+	const u32 r = APR_RING_BYTES;
+	const u32 g = APR_RING_GENERATION;
+
+	/* Multiple ring wraps must keep offset < ring_bytes and track generation parity. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 2 * r, r), 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 3 * r, r), g | 0x100U);
+
+	/* u32 addition overflow must not corrupt offset or drop generation toggles. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX - r + 1, r), g | 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX, r), 0xffU);
+
+	/* Invalid ring sizes must return 0 cleanly. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, g + 1), 0U);
+}
+
+struct apr_test_enc_cmd_state {
+	struct mutex lock; /* serialises the test vb2 queues */
+	struct file file;
+	struct v4l2_fh fh;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_buffer src_buf;
+	struct v4l2_m2m_buffer dst_buf;
+	unsigned int run_count;
+};
+
+static int apr_test_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
+				unsigned int *nplanes, unsigned int sizes[],
+				struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void apr_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops apr_test_vb2_ops = {
+	.queue_setup = apr_test_queue_setup,
+	.buf_queue = apr_test_buf_queue,
+};
+
+static int apr_test_init_queue(void *priv, struct vb2_queue *q, u32 type)
+{
+	struct apr_test_enc_cmd_state *s = priv;
+
+	q->type = type;
+	q->io_modes = VB2_MMAP;
+	q->drv_priv = priv;
+	q->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	q->ops = &apr_test_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	q->lock = &s->lock;
+	return vb2_queue_init(q);
+}
+
+static int apr_test_queue_init(void *priv, struct vb2_queue *src,
+			       struct vb2_queue *dst)
+{
+	int ret = apr_test_init_queue(priv, src,
+				      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+
+	return ret ?: apr_test_init_queue(priv, dst,
+					  V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+}
+
+static void apr_test_device_run(void *priv)
+{
+	struct apr_test_enc_cmd_state *s = priv;
+	struct v4l2_m2m_ctx *m2m = s->fh.m2m_ctx;
+
+	s->run_count++;
+	v4l2_m2m_src_buf_remove(m2m);
+	v4l2_m2m_dst_buf_remove(m2m);
+	v4l2_m2m_job_finish(s->m2m_dev, m2m);
+}
+
+static const struct v4l2_m2m_ops apr_test_m2m_ops = {
+	.device_run = apr_test_device_run,
+};
+
+static void apr_test_enc_cmd_cleanup(void *data)
+{
+	struct apr_test_enc_cmd_state *s = data;
+
+	if (!IS_ERR_OR_NULL(s->fh.m2m_ctx)) {
+		struct v4l2_m2m_ctx *m2m = s->fh.m2m_ctx;
+
+		while (v4l2_m2m_src_buf_remove(m2m))
+			;
+		while (v4l2_m2m_dst_buf_remove(m2m))
+			;
+		v4l2_m2m_get_src_vq(m2m)->streaming = 0;
+		v4l2_m2m_get_dst_vq(m2m)->streaming = 0;
+		v4l2_m2m_ctx_release(m2m);
+	}
+	if (!IS_ERR_OR_NULL(s->m2m_dev))
+		v4l2_m2m_release(s->m2m_dev);
+	mutex_destroy(&s->lock);
+	kfree(s);
+}
+
+static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
+{
+	struct apr_test_enc_cmd_state *s;
+	struct v4l2_encoder_cmd ec = {};
+	struct v4l2_m2m_ctx *m2m;
+	struct vb2_queue *src_vq, *dst_vq;
+	int ret;
+
+	s = kzalloc_obj(*s, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&s->lock);
+	ret = kunit_add_action_or_reset(test, apr_test_enc_cmd_cleanup, s);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	s->m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->m2m_dev));
+	s->fh.m2m_ctx = v4l2_m2m_ctx_init(s->m2m_dev, s, apr_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->fh.m2m_ctx));
+
+	s->file.private_data = &s->fh;
+	m2m = s->fh.m2m_ctx;
+	src_vq = v4l2_m2m_get_src_vq(m2m);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m);
+
+	/*
+	 * Simulate an encoder context after a completed V4L2_ENC_CMD_STOP drain
+	 * where userspace dequeued the V4L2_BUF_FLAG_LAST CAPTURE buffer and
+	 * queued fresh OUTPUT/CAPTURE buffers before calling V4L2_ENC_CMD_START.
+	 */
+	src_vq->streaming = 1;
+	dst_vq->streaming = 1;
+	dst_vq->last_buffer_dequeued = 1;
+	v4l2_m2m_mark_stopped(m2m);
+
+	s->src_buf.vb.vb2_buf.vb2_queue = src_vq;
+	s->src_buf.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	s->dst_buf.vb.vb2_buf.vb2_queue = dst_vq;
+	s->dst_buf.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	v4l2_m2m_buf_queue(m2m, &s->src_buf.vb);
+	v4l2_m2m_buf_queue(m2m, &s->dst_buf.vb);
+
+	/* Unsupported encoder commands must be rejected without touching state. */
+	ec.cmd = V4L2_ENC_CMD_PAUSE;
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), -EINVAL);
+	KUNIT_EXPECT_TRUE(test, v4l2_m2m_has_stopped(m2m));
+	KUNIT_EXPECT_TRUE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 0U);
+
+	/* START while a drain is still active must return -EBUSY and preserve state. */
+	m2m->is_draining = true;
+	ec.cmd = V4L2_ENC_CMD_START;
+	ec.flags = 0;
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, m2m->is_draining);
+	KUNIT_EXPECT_TRUE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 0U);
+	m2m->is_draining = false;
+
+	/*
+	 * START after drain completion must clear has_stopped and
+	 * last_buffer_dequeued (avoiding -EPIPE on subsequent DQBUF) and
+	 * reschedule already-queued buffers.
+	 */
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), 0);
+	KUNIT_EXPECT_FALSE(test, v4l2_m2m_has_stopped(m2m));
+	KUNIT_EXPECT_FALSE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
+}
+
+struct apr_test_mmio_counts {
+	unsigned int reads;
+	unsigned int writes;
+};
+
+static u32 apr_test_stub_read(struct apr_dev *apr, u32 reg)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+
+	if (counts)
+		counts->reads++;
+	return 0;
+}
+
+static void apr_test_stub_write(struct apr_dev *apr, u32 reg, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+
+	if (counts)
+		counts->writes++;
+}
+
+static void apr_test_free_dev_action(void *data)
+{
+	apr_kunit_free_dev(data);
+}
+
+static void apr_test_release_m2m_action(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apr_test_pm_disable_action(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
+{
+	struct apr_test_mmio_counts *counts;
+	struct device *dev;
+	struct apr_dev *apr;
+	bool hung = true, broken = true, resetting = true;
+	int ret;
+
+	counts = kunit_kzalloc(test, sizeof(*counts), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, counts);
+
+	dev = kunit_device_register(test, "apr-watchdog-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	test->priv = counts;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+
+	/*
+	 * Case 1: hung watchdog fires after ring_ready was cleared (engine off).
+	 * Must not read/write MMIO or mark the engine permanently broken.
+	 */
+	apr_kunit_set_watchdog_state(apr, false, true, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+
+	/*
+	 * Case 2: runtime PM is enabled and the device is RPM_SUSPENDED while
+	 * ring_ready is still set (race against runtime suspend).
+	 */
+	*counts = (struct apr_test_mmio_counts){};
+	pm_runtime_enable(dev);
+	ret = kunit_add_action_or_reset(test, apr_test_pm_disable_action, dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	apr_kunit_set_watchdog_state(apr, true, true, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+
+	/*
+	 * Case 3: idle watchdog (!njobs && !hung) must exit under hw_lock
+	 * without touching MMIO or waking/bumping runtime PM.
+	 */
+	*counts = (struct apr_test_mmio_counts){};
+	apr_kunit_set_watchdog_state(apr, false, false, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+}
+
+static void apr_test_suspend_cancels_watchdog(struct kunit *test)
+{
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apr_dev *apr;
+	bool pending = true;
+	int ret;
+
+	dev = kunit_device_register(test, "apr-suspend-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/*
+	 * Simulate a hung ring with zero outstanding jobs and a queued
+	 * watchdog when system suspend runs.
+	 */
+	apr_kunit_set_watchdog_state(apr, false, true, true);
+	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
+	KUNIT_ASSERT_TRUE(test, pending);
+
+	KUNIT_EXPECT_EQ(test, apr_suspend(dev), 0);
+	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -1243,6 +1928,18 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_ring_tail),
 	KUNIT_CASE(apr_test_inflight),
 	KUNIT_CASE(apr_test_job_id),
+	KUNIT_CASE(apr_test_parse_raw_frame),
+	KUNIT_CASE(apr_test_raw_decode_desc),
+	KUNIT_CASE(apr_test_empty_last_buf_reset),
+	KUNIT_CASE(apr_test_budget_and_slice_bounds),
+	KUNIT_CASE(apr_test_ring_write_bounds),
+	KUNIT_CASE(apr_test_apri_layout_bounds),
+	KUNIT_CASE(apr_test_budget_u64_overflow),
+	KUNIT_CASE(apr_test_slice_count_u32_overflow),
+	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
+	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
+	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
+	KUNIT_CASE(apr_test_suspend_cancels_watchdog),
 	{}
 };
 

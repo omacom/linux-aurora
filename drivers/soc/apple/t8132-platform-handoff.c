@@ -135,9 +135,23 @@ static int __init t8132_fdt_node_offset(const void *data,
 
 static bool __init t8132_policy_applies(const void *data, int offset)
 {
-	const char *machine = fdt_getprop(data, offset, "apple,policy-machine", NULL);
+	int count = fdt_stringlist_count(data, offset, "apple,policy-machine");
+	int i;
 
-	return !machine || of_machine_is_compatible(machine);
+	if (count == -FDT_ERR_NOTFOUND)
+		return true;
+	if (count < 0)
+		return false;
+
+	for (i = 0; i < count; i++) {
+		const char *machine = fdt_stringlist_get(data, offset,
+							 "apple,policy-machine", i, NULL);
+
+		if (machine && of_machine_is_compatible(machine))
+			return true;
+	}
+
+	return false;
 }
 
 /*

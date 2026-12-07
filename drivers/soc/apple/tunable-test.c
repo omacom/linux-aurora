@@ -10,10 +10,13 @@
 #include <kunit/test.h>
 #include <linux/err.h>
 #include <linux/ioport.h>
+#include <linux/limits.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/tunable.h>
+#include <linux/spinlock.h>
 
 #define TUNABLE_TEST_PROP  "apple,tunable-test"
 #define TUNABLE_TEST_NREGS 8
@@ -345,6 +348,88 @@ static void tunable_test_apply_null(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, tunable_test_rd(t, 0x00), 0x12345678);
 }
 
+static size_t tunable_test_devres_count(struct device *dev)
+{
+	unsigned long flags;
+	size_t count;
+
+	spin_lock_irqsave(&dev->devres_lock, flags);
+	count = list_count_nodes(&dev->devres_head);
+	spin_unlock_irqrestore(&dev->devres_lock, flags);
+
+	return count;
+}
+
+/* Negative property lengths must be rejected with -EINVAL, never sign-extended */
+static void tunable_test_parse_negative_length(struct kunit *test)
+{
+	static const __be32 dummy[3] = {};
+	static const int bad[] = { -4, -12, -16, INT_MIN };
+	struct tunable_test *t = test->priv;
+	struct resource res = DEFINE_RES_MEM(0x2a0000000ULL, 0x20);
+	size_t before = tunable_test_devres_count(t->dev);
+	struct apple_tunable *tunable;
+	int i;
+
+	t->prop.name = (char *)TUNABLE_TEST_PROP;
+	t->prop.value = (void *)dummy;
+	t->np.properties = &t->prop;
+
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
+		t->prop.length = bad[i];
+		tunable = devm_apple_tunable_parse(t->dev, &t->np, TUNABLE_TEST_PROP, &res);
+		KUNIT_EXPECT_EQ_MSG(test, PTR_ERR_OR_ZERO(tunable), -EINVAL,
+				    "length %d", bad[i]);
+	}
+	KUNIT_EXPECT_EQ(test, tunable_test_devres_count(t->dev), before);
+}
+
+/* A non-empty property with a NULL value pointer must be rejected, not zero-filled */
+static void tunable_test_parse_null_value(struct kunit *test)
+{
+	struct tunable_test *t = test->priv;
+	struct resource res = DEFINE_RES_MEM(0x2a0000000ULL, 0x20);
+	size_t before = tunable_test_devres_count(t->dev);
+	struct apple_tunable *tunable;
+
+	t->prop.name = (char *)TUNABLE_TEST_PROP;
+	t->prop.value = NULL;
+	t->np.properties = &t->prop;
+
+	t->prop.length = 12;
+	tunable = devm_apple_tunable_parse(t->dev, &t->np, TUNABLE_TEST_PROP, &res);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(tunable), -EINVAL);
+
+	t->prop.length = 24;
+	tunable = devm_apple_tunable_parse(t->dev, &t->np, TUNABLE_TEST_PROP, &res);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(tunable), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tunable_test_devres_count(t->dev), before);
+
+	/* A zero-length property with NULL value is still a valid empty tunable */
+	t->prop.length = 0;
+	tunable = devm_apple_tunable_parse(t->dev, &t->np, TUNABLE_TEST_PROP, &res);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tunable);
+	KUNIT_EXPECT_EQ(test, tunable->sz, 0);
+}
+
+/* Failed validation must release the devm allocation instead of leaking it on dev */
+static void tunable_test_parse_error_frees_devm(struct kunit *test)
+{
+	static const u32 unaligned[] = { 0x00, 0xff, 0x12, 0x02, 0xff, 0x34 };
+	static const u32 oob[] = { 0x00, 0xff, 0x12, 0x20, 0xff, 0x34 };
+	struct tunable_test *t = test->priv;
+	size_t before = tunable_test_devres_count(t->dev);
+	struct apple_tunable *tunable;
+
+	tunable = tunable_test_parse(test, unaligned, sizeof(unaligned), 0x20);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(tunable), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tunable_test_devres_count(t->dev), before);
+
+	tunable = tunable_test_parse(test, oob, sizeof(oob), 0x20);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(tunable), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tunable_test_devres_count(t->dev), before);
+}
+
 static struct kunit_case tunable_test_cases[] = {
 	KUNIT_CASE(tunable_test_parse_triplets),
 	KUNIT_CASE(tunable_test_parse_missing),
@@ -358,6 +443,9 @@ static struct kunit_case tunable_test_cases[] = {
 	KUNIT_CASE(tunable_test_apply_order),
 	KUNIT_CASE(tunable_test_apply_value_outside_mask),
 	KUNIT_CASE(tunable_test_apply_null),
+	KUNIT_CASE(tunable_test_parse_negative_length),
+	KUNIT_CASE(tunable_test_parse_null_value),
+	KUNIT_CASE(tunable_test_parse_error_frees_devm),
 	{}
 };
 

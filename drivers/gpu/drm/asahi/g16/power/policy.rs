@@ -25,9 +25,11 @@ pub(crate) const RAMP_WINDOW_NS: u64 = SAMPLE_NS;
 /// bridges sub-ms depth-1 inter-job gaps and avoids redundant `mod_delayed_work(..., 0)`
 /// flushes without holding across 60 Hz (16.67 ms) or 120 Hz (8.33 ms) frame periods.
 pub(crate) const CLPC_IDLE_HOLD_NS: u64 = 2_000_000;
-/// Lowest governed state. On the J713 S1-S3 draw under 0.1 W for a desktop
-/// load and S4 several times that; S3 runs at 2.4 times the clock of S1.
-pub(crate) const FLOOR: u32 = 3;
+/// Lowest governed state (S2). On J713, S2 runs at 618 MHz (vs 796 MHz at S3),
+/// saving ~115-135 mW system power at idle and during paced 1080p30/1080p60
+/// hardware-decoded video playback while keeping desktop and video compositing
+/// within the lowest CLPC busy-share rungs.
+pub(crate) const FLOOR: u32 = 2;
 
 /// Completion polling must not turn into a PMP MMIO read on every pass.
 pub(crate) fn read_due(last: Option<u64>, now: u64) -> bool {
@@ -53,6 +55,22 @@ pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
     } else {
         top.saturating_sub(level).max(1)
     }
+}
+
+/// The performance-state ceiling for a CLPC low-power GPU cap reduction `level`
+/// out of `max_level`. Level 0 means no reduction (`top`); `level >= max_level`
+/// reaches `S1`, stepping monotonically down across `top..=1` in between.
+pub(crate) fn clpc_cap_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let span = top.saturating_sub(1);
+    let drop = (level.saturating_mul(span).saturating_add(max_level / 2)) / max_level;
+    top.saturating_sub(drop).max(1)
 }
 
 /// Percentage of `window` ns the GPU was busy for.
@@ -191,6 +209,203 @@ const BURST_GAP_NS: u64 = CLPC_IDLE_HOLD_NS;
 /// Consecutive sub-`BURST_GAP_NS` turnarounds required before bridging short gaps.
 const BURST_STREAK_ON: u32 = 4;
 
+/// CLPC GPU busy-share measurement window (200 ms): spans multiple frames of
+/// paced 24-120 fps workloads while reacting quickly to sustained load changes.
+pub(crate) const CLPC_BUSY_WINDOW_NS: u64 = 200_000_000;
+/// Maximum window span before discarding a stale gap and clearing any cached share.
+pub(crate) const CLPC_BUSY_WINDOW_MAX_NS: u64 = 2_000_000_000;
+/// Idle gap after drain long enough to forget the prior busy share so a new
+/// burst after genuine idle starts at the top column, while paced 15-120 fps
+/// streams (8-67 ms gaps) preserve their window.
+pub(crate) const CLPC_BUSY_IDLE_RESET_NS: u64 = 100_000_000;
+/// Continuous busy run duration (or partial-window high-duty span) that lifts
+/// CLPC immediately to 1000 permille so a long render/compute job or saturated
+/// burst never sits at a low memory floor waiting for the full window.
+pub(crate) const CLPC_BUSY_LONG_NS: u64 = 50_000_000;
+/// Actual measured busy share (without inflating idle gaps) required over at
+/// least [`CLPC_BUSY_LONG_NS`] before lifting a below-top window early.
+const CLPC_BUSY_LIFT_PERMILLE: u32 = 800;
+
+/// Action to apply to the CLPC GPU busy-share input after a policy step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClpcBusyAction {
+    /// Publish a measured or lifted busy share (0..=1000 permille).
+    Set(u32),
+    /// Clear any cached busy share so active work starts at the top column.
+    Clear,
+}
+
+/// Permille of `window` ns the GPU spent busy (0..=1000).
+fn permille_of(busy: u64, window: u64) -> u32 {
+    if window == 0 {
+        1000
+    } else {
+        let busy = busy.min(window);
+        let share = match busy.checked_mul(1000) {
+            Some(scaled) => scaled / window,
+            None => busy / (window / 1000),
+        };
+        share.min(1000) as u32
+    }
+}
+
+/// Per-window GPU busy-share tracker (0..=1000 permille) driving CLPC's optional
+/// DT-configured GPU memory/fabric ladder (`apple,gpu-busy-memory-states`).
+///
+/// Tracks actual publication-to-drain busy time (never counting idle gaps) across
+/// [`CLPC_BUSY_WINDOW_NS`] windows, preserves the window across brief inter-frame
+/// idle shorter than [`CLPC_BUSY_IDLE_RESET_NS`], resets from the drain timestamp
+/// on genuine idle even if an idle poll was delayed, and overrides to 1000 permille
+/// whenever a single unbroken run reaches [`CLPC_BUSY_LONG_NS`] (or an active
+/// partial window of at least [`CLPC_BUSY_LONG_NS`] reaches
+/// [`CLPC_BUSY_LIFT_PERMILLE`] actual busy time while below the top column).
+pub(crate) struct ClpcBusyShare {
+    window_start: Option<u64>,
+    busy_since: Option<u64>,
+    continuous_since: Option<u64>,
+    idle_since: Option<u64>,
+    inactive: bool,
+    busy_ns: u64,
+    below_top: bool,
+}
+
+impl ClpcBusyShare {
+    pub(crate) const fn new() -> Self {
+        Self {
+            window_start: None,
+            busy_since: None,
+            continuous_since: None,
+            idle_since: None,
+            inactive: false,
+            busy_ns: 0,
+            below_top: false,
+        }
+    }
+
+    /// Unconditionally resets the window and forgets any prior busy share (for
+    /// genuine idle expiry, fail-stop, or system sleep).
+    pub(crate) fn clear_active(&mut self) {
+        self.window_start = None;
+        self.busy_since = None;
+        self.continuous_since = None;
+        self.idle_since = None;
+        self.inactive = false;
+        self.busy_ns = 0;
+        self.below_top = false;
+    }
+
+    /// Records that CLPC became inactive after [`CLPC_IDLE_HOLD_NS`] expired so
+    /// subsequent idle housekeeping polls do not emit busy-share updates.
+    pub(crate) fn note_inactive(&mut self, now: u64) {
+        self.inactive = true;
+        self.idle_since.get_or_insert(now);
+    }
+
+    /// Evaluates whether the idle gap since the last drain reached
+    /// [`CLPC_BUSY_IDLE_RESET_NS`] before publishing work at `now`. Returns
+    /// `true` after clearing local state so the caller expires any delayed CLPC
+    /// hold and clears the provider's cached share before reactivating.
+    pub(crate) fn resume(&mut self, now: u64) -> bool {
+        self.inactive = false;
+        if self.busy_since.is_some() {
+            return false;
+        }
+        let Some(since) = self.idle_since else {
+            return false;
+        };
+        if now.saturating_sub(since) >= CLPC_BUSY_IDLE_RESET_NS {
+            self.clear_active();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_long_run(&self, now: u64) -> bool {
+        self.continuous_since
+            .is_some_and(|start| now.saturating_sub(start) >= CLPC_BUSY_LONG_NS)
+    }
+
+    /// Records work publication at `now`. Returns `Some(1000)` if a continuous
+    /// busy run while below the top CLPC column has reached [`CLPC_BUSY_LONG_NS`].
+    pub(crate) fn busy(&mut self, now: u64) -> Option<u32> {
+        self.inactive = false;
+        if self.busy_since.is_none() {
+            self.idle_since = None;
+            if self.window_start.is_none() {
+                self.window_start = Some(now);
+                self.busy_ns = 0;
+            }
+            self.busy_since = Some(now);
+            self.continuous_since = Some(now);
+        }
+        if self.below_top && self.is_long_run(now) {
+            self.below_top = false;
+            Some(1000)
+        } else {
+            None
+        }
+    }
+
+    /// Records engine drain at `now`.
+    pub(crate) fn idle(&mut self, now: u64) {
+        if let Some(since) = self.busy_since.take() {
+            self.busy_ns = self.busy_ns.saturating_add(now.saturating_sub(since));
+            self.continuous_since = None;
+            self.idle_since = Some(now);
+        }
+    }
+
+    /// Evaluates immediate lift or window completion at `now`.
+    pub(crate) fn sample(&mut self, now: u64, active: bool) -> Option<ClpcBusyAction> {
+        if !active && self.inactive {
+            return None;
+        }
+        if !active {
+            self.idle(now);
+        } else {
+            self.inactive = false;
+            if self.busy_since.is_none() {
+                let _ = self.busy(now);
+            }
+        }
+        let long_run = self.is_long_run(now);
+        let start = self.window_start?;
+        let elapsed = now.saturating_sub(start);
+        if elapsed < CLPC_BUSY_WINDOW_NS {
+            if self.below_top && active {
+                let in_flight = self.busy_since.map_or(0, |s| now.saturating_sub(s));
+                let actual_busy = self.busy_ns.saturating_add(in_flight);
+                let high_duty = elapsed >= CLPC_BUSY_LONG_NS
+                    && permille_of(actual_busy, elapsed) >= CLPC_BUSY_LIFT_PERMILLE;
+                if long_run || high_duty {
+                    self.below_top = false;
+                    return Some(ClpcBusyAction::Set(1000));
+                }
+            }
+            return None;
+        }
+        if let Some(since) = self.busy_since.as_mut() {
+            self.busy_ns = self.busy_ns.saturating_add(now.saturating_sub(*since));
+            *since = now;
+        }
+        let busy = self.busy_ns;
+        self.busy_ns = 0;
+        self.window_start = Some(now);
+        if elapsed > CLPC_BUSY_WINDOW_MAX_NS && !long_run {
+            self.below_top = false;
+            return Some(ClpcBusyAction::Clear);
+        }
+        let permille = if long_run {
+            1000
+        } else {
+            permille_of(busy, elapsed)
+        };
+        self.below_top = permille < 1000;
+        Some(ClpcBusyAction::Set(permille))
+    }
+}
+
 /// Busy-time accounting over the governor's windows. The engine reports each
 /// publication and drain; each power service closes the window once it is due.
 pub(crate) struct Governor {
@@ -266,6 +481,21 @@ impl Governor {
         let active = self.busy_since.map_or(0, |s| now.saturating_sub(s));
         let util = utilization(self.busy_ns.saturating_add(active), window);
         ramp_demand(self.demand, util, self.top).min(limit) > self.demand
+    }
+
+    /// Live utilization percentage (0..=100) for thermal power accounting.
+    pub(crate) fn current_load_pct(&self, now: u64, busy: bool) -> u32 {
+        if !busy {
+            return self.average.min(100);
+        }
+        let window = now.wrapping_sub(self.window_ns);
+        let active = self.busy_since.map_or(0, |since| now.saturating_sub(since));
+        let live = if window > 0 {
+            utilization(self.busy_ns.saturating_add(active), window)
+        } else {
+            100
+        };
+        self.average.max(live).min(100)
     }
 
     /// Closes the window once it is due and returns the state to publish
@@ -1021,5 +1251,198 @@ mod tests {
             ),
             4
         );
+    }
+
+    #[test]
+    fn clpc_busy_share_scales_paced_video_resets_after_idle_and_lifts_bursts() {
+        // 1. Paced 24 fps video (1.5 ms busy every 41.67 ms, idle ~40 ms < 100 ms reset):
+        // preserves window and settles well below 160 permille.
+        let mut bs = ClpcBusyShare::new();
+        let mut t = T;
+        let mut reports = 0u32;
+        for _ in 0..12 {
+            assert!(!bs.resume(t));
+            assert_eq!(bs.busy(t), None);
+            if let Some(ClpcBusyAction::Set(p)) = bs.sample(t, true) {
+                assert!(p < 100, "24 fps video should stay low, got {p}");
+                reports += 1;
+            }
+            bs.idle(t + 1_500_000);
+            let exp = t + 1_500_000 + CLPC_IDLE_HOLD_NS;
+            bs.note_inactive(exp);
+            assert_eq!(bs.sample(exp + 20_000_000, false), None);
+            t += 41_666_667;
+        }
+        assert!(reports >= 2);
+
+        // 2. Genuine idle (>= 100 ms after drain) resets the window and signals clear_busy(),
+        // even if the delayed idle poll never called note_inactive().
+        let mut bs = ClpcBusyShare::new();
+        assert_eq!(bs.busy(T), None);
+        bs.idle(T + 1_000_000);
+        assert_eq!(bs.busy(T + 189_000_000), None);
+        let drain = T + 190_000_000;
+        bs.idle(drain);
+        assert_eq!(
+            bs.sample(T + CLPC_BUSY_WINDOW_NS, false),
+            Some(ClpcBusyAction::Set(10))
+        );
+        // Fast submit arrives 130 ms after drain (monotonically after window close) before
+        // service_power() expires hold: resume() still detects genuine idle from idle_since.
+        let delayed_submit = drain + 130_000_000;
+        assert!(bs.resume(delayed_submit));
+        assert!(!bs.resume(delayed_submit + 1_000_000));
+        assert_eq!(bs.busy(delayed_submit), None);
+        assert_eq!(bs.sample(delayed_submit, true), None);
+
+        // 3. Stale window (> 2 s) without a long continuous run clears cached share
+        // rather than leaving an old low vote in CLPC.
+        let mut bs = ClpcBusyShare::new();
+        assert_eq!(bs.busy(T), None);
+        bs.idle(T + 1_000_000);
+        assert_eq!(
+            bs.sample(T + CLPC_BUSY_WINDOW_NS, false),
+            Some(ClpcBusyAction::Set(5))
+        );
+        let stale = T + CLPC_BUSY_WINDOW_NS + CLPC_BUSY_WINDOW_MAX_NS + 100_000_000;
+        assert_eq!(bs.sample(stale, false), Some(ClpcBusyAction::Clear));
+
+        // 4. Five evenly spaced 100 us flights per 120 Hz frame (1.56 ms gaps < 2 ms):
+        // real busy share is 60 permille; idle gaps must never inflate the share or lift.
+        let mut bs = ClpcBusyShare::new();
+        let mut t = T;
+        let mut reports = 0u32;
+        for _ in 0..40 {
+            let mut jt = t;
+            for _ in 0..5 {
+                assert!(!bs.resume(jt));
+                assert_eq!(bs.busy(jt), None);
+                if let Some(action) = bs.sample(jt, true) {
+                    assert!(
+                        matches!(action, ClpcBusyAction::Set(p) if (55..=65).contains(&p)),
+                        "expected ~60 permille, got {action:?}"
+                    );
+                    reports += 1;
+                }
+                bs.idle(jt + 100_000);
+                jt += 1_666_667;
+            }
+            t += 8_333_335;
+        }
+        assert!(reports >= 1);
+
+        // 5. Saturated back-to-back d=1 burst (90% real busy) transitioning directly
+        // from light paced work (idle gap < 100 ms, below_top == true) lifts early at
+        // 50 ms without counting idle gaps.
+        let mut bs = ClpcBusyShare::new();
+        assert_eq!(bs.busy(T), None);
+        bs.idle(T + 1_000_000);
+        // Keep idle gap < 100 ms so the burst starts while still below_top.
+        assert_eq!(bs.busy(T + 160_000_000), None);
+        bs.idle(T + 161_000_000);
+        assert_eq!(
+            bs.sample(T + CLPC_BUSY_WINDOW_NS, false),
+            Some(ClpcBusyAction::Set(10))
+        );
+        let mut bt = T + CLPC_BUSY_WINDOW_NS;
+        let mut lifted = false;
+        for _ in 0..60 {
+            assert!(!bs.resume(bt));
+            let _ = bs.busy(bt);
+            if bs.sample(bt + 900_000, true) == Some(ClpcBusyAction::Set(1000)) {
+                lifted = true;
+                break;
+            }
+            bs.idle(bt + 900_000);
+            bt += 1_000_000;
+        }
+        assert!(lifted);
+        assert!(bt - (T + CLPC_BUSY_WINDOW_NS) <= CLPC_BUSY_LONG_NS);
+
+        // 6. Long continuous job reaching 50 ms right at a window close with unknown
+        // cached share (below_top == false) must report 1000, never downgrade to 250.
+        let mut bs = ClpcBusyShare::new();
+        assert_eq!(bs.busy(T), None);
+        bs.idle(T + 1_000_000);
+        let long_start = T + CLPC_BUSY_WINDOW_NS - CLPC_BUSY_LONG_NS;
+        assert_eq!(bs.busy(long_start), None);
+        assert_eq!(
+            bs.sample(T + CLPC_BUSY_WINDOW_NS, true),
+            Some(ClpcBusyAction::Set(1000))
+        );
+        // Continues across the next window boundary while still unbroken: stays 1000.
+        assert_eq!(
+            bs.sample(T + 2 * CLPC_BUSY_WINDOW_NS, true),
+            Some(ClpcBusyAction::Set(1000))
+        );
+
+        // 7. Solo long command (>= 50 ms continuous) while below top lifts at 50 ms
+        // even when straddling a 200 ms window boundary.
+        let mut bs = ClpcBusyShare::new();
+        assert_eq!(bs.busy(T), None);
+        bs.idle(T + 1_000_000);
+        assert_eq!(
+            bs.sample(T + CLPC_BUSY_WINDOW_NS, false),
+            Some(ClpcBusyAction::Set(5))
+        );
+        let start = T + 380_000_000;
+        assert_eq!(bs.busy(start), None);
+        assert_eq!(
+            bs.sample(T + 400_000_000, true),
+            Some(ClpcBusyAction::Set(100))
+        );
+        assert_eq!(bs.sample(start + CLPC_BUSY_LONG_NS - 1, true), None);
+        assert_eq!(
+            bs.sample(start + CLPC_BUSY_LONG_NS, true),
+            Some(ClpcBusyAction::Set(1000))
+        );
+
+        // 8. Teardown / sleep clear_active resets all state cleanly.
+        bs.clear_active();
+        assert_eq!(
+            bs.sample(start + CLPC_BUSY_LONG_NS + CLPC_BUSY_WINDOW_NS, false),
+            None
+        );
+    }
+
+    #[test]
+    fn clpc_cap_ceiling_steps_monotonically_to_s1() {
+        // No cap or zero max_level preserves top.
+        for top in [8, 9, 10] {
+            assert_eq!(clpc_cap_ceiling(top, 0, 6), top);
+            assert_eq!(clpc_cap_ceiling(top, 3, 0), top);
+            assert_eq!(clpc_cap_ceiling(top, 6, 6), 1);
+            assert_eq!(clpc_cap_ceiling(top, 9, 6), 1);
+
+            let mut prev = top;
+            for level in 1..=6 {
+                let c = clpc_cap_ceiling(top, level, 6);
+                assert!(c >= 1 && c <= prev, "top={top} level={level}: {c} > {prev}");
+                assert!(c < prev, "top={top} level={level} did not step down: {c}");
+                prev = c;
+            }
+            assert_eq!(prev, 1);
+        }
+        // T8122 9-row table (top = S8) spans S8 -> S7 -> S6 -> S4 -> S3 -> S2 -> S1.
+        assert_eq!(
+            (0..=6).map(|l| clpc_cap_ceiling(8, l, 6)).collect::<Vec<_>>(),
+            vec![8, 7, 6, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn current_load_pct_tracks_cold_burst_and_idle_decay() {
+        let mut g = started();
+        assert_eq!(g.current_load_pct(T, false), 0);
+        // Cold burst reports high live load immediately before the first 20 ms window closes.
+        g.busy(T);
+        assert_eq!(g.current_load_pct(T + RAMP_WINDOW_NS, true), 100);
+        assert_eq!(g.govern(T + WINDOW_NS, TOP, true), TOP);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, true), 100);
+        // Idle falls back to the smoothed average and decays to zero.
+        g.idle(T + WINDOW_NS);
+        assert_eq!(g.current_load_pct(T + WINDOW_NS, false), 25);
+        assert_eq!(g.govern(T + 6 * WINDOW_NS, TOP, false), FLOOR);
+        assert_eq!(g.current_load_pct(T + 6 * WINDOW_NS, false), 0);
     }
 }

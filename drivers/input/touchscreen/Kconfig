@@ -118,6 +118,7 @@ config TOUCHSCREEN_APPLE_Z2
 config TOUCHSCREEN_APPLE_Z2_KUNIT_TEST
 	bool "KUnit tests for the Apple Z2 touchscreen driver" if !KUNIT_ALL_TESTS
 	depends on TOUCHSCREEN_APPLE_Z2=y && KUNIT=y
+	select IRQ_SIM
 	default KUNIT_ALL_TESTS
 	help
 	  Build tests for the Apple Z2 touchscreen driver: the parsing of

@@ -358,6 +358,72 @@ static void indicator_plane_check_reads_the_plane_state(struct kunit *test)
 			DCP_IND_PLANE_RESTORE);
 }
 
+/*
+ * Non-H17 IOMFB templates track the indicator slot fb across atomic commits:
+ * added, preserved on untouched primary flips, rolled back on rejected or
+ * watchdogged swaps, cleared on disable or unwanted-retained flushes, and
+ * reset on power-off/release.
+ */
+static void indicator_non_h17_slot_lifecycle(struct kunit *test)
+{
+	static const struct drm_framebuffer_funcs own_funcs;
+	struct drm_framebuffer dot = { .funcs = &own_funcs };
+	struct dcp_indicator ind = {};
+	struct dcp_ind_slot slot = {};
+	struct drm_framebuffer *fb;
+
+	/* Primary-only present before indicator is submitted confirms nothing. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
+	fb = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
+	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+
+	/* Rejected or watchdogged indicator swap rolls back pending without confirming. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	dcp_ind_slot_abort(&slot);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
+	fb = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
+	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+
+	/* Indicator swap completes and confirms DCP_IND_LIT. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	fb = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
+	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+
+	/* Subsequent primary-only flip keeps the presented indicator fb. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
+	fb = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
+
+	/* Explicit disable clears the slot on completion. */
+	dcp_ind_end(&ind);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, NULL));
+	fb = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
+
+	/* Indicator stopped while retained forces a null-layer update on next flush. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	dcp_ind_end(&ind);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), NULL);
+
+	/* Reset clears both presented and pending (power-off, sleep, release). */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	dcp_ind_slot_reset(&slot);
+	KUNIT_EXPECT_PTR_EQ(test, slot.presented, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, slot.pending, NULL);
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_starts_off),
 	KUNIT_CASE(indicator_confirmed_only_after_present),
@@ -370,6 +436,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_lit_across_suspend_asks_again),
 	KUNIT_CASE(indicator_plane_reservation),
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
+	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
 	{}
 };
 

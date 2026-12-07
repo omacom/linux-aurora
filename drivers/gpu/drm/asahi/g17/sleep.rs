@@ -136,7 +136,11 @@ impl Hardware for Firmware {
         // A target without the bridge (the M5): its core gating, written once at probe, is
         // lost when a real sleep powers the domain off. Written again before the run bit.
         if enable && !self.bridge.enabled {
+            self.port.clear_m5_gating_cached();
             return self.bridge.regs.enable_g17_gating();
+        }
+        if !enable && !self.bridge.enabled {
+            let _ = self.port.release_m5_gating();
         }
         self.bridge.set_gating(enable)
     }
@@ -339,6 +343,7 @@ impl Shared {
                     let _ = firmware.release_registration_power();
                 }
                 if firmware.sleep_quiet(now)? {
+                    let _ = firmware.port.release_m5_gating();
                     return Ok(());
                 }
             }
@@ -503,7 +508,12 @@ impl Shared {
         self.sleep_gate.store(true, Ordering::Release);
         self.preparations.close();
         let result = self.preparations.wait_drained_until(deadline).map_err(|_| EBUSY)
-            .and_then(|_| self.wait_quiet(deadline))
+            .and_then(|_| {
+                if let Some(firmware) = (*self.state.lock()).as_deref_mut() {
+                    let _ = firmware.port.release_m5_gating();
+                }
+                self.wait_quiet(deadline)
+            })
             .and_then(|_| {
                 self.sleeping.store(true, Ordering::Release);
                 self.join_event_workers();
@@ -512,6 +522,7 @@ impl Shared {
                 if !firmware.sleep_quiet(super::now_ns())? {
                     return Err(EBUSY);
                 }
+                firmware.port.release_m5_gating()?;
                 self.sleep_leave_for_commit(firmware)
             });
         match result {
@@ -563,6 +574,7 @@ impl Shared {
                         }
                         firmware.rings.invalidate_statistics();
                         firmware.port.statistics_epoch_bump();
+                        firmware.port.clear_effort_and_busy();
                     }
                     result
                 }

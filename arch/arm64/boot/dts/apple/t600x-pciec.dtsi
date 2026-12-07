@@ -1,27 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * PCIe-C root complexes used by USB4 tunnels on T6000/T6001.
+ * PCIe-C root complexes used by USB4 tunnels on T6000/T6001/T6002, included once per die
+ * (DIE, DIE_NO and SOC_NODE as for t600x-dieX.dtsi).
  *
  * Copyright The Asahi Linux Contributors
  */
 
-	usb4_0_pcie_tunnel: usb4-pcie-tunnel-0 {
+	DIE_NODE(usb4_0_pcie_tunnel): usb4-pcie-tunnel-0 {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		apciec0_dart: iommu@721008000 {
+		DIE_NODE(apciec0_dart): iommu@721008000 {
 			compatible = "apple,t8110-dart";
 			reg = <0x7 0x21008000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1198 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <AIC_IRQ DIE_NO 1198 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
-			power-domains = <&ps_atc0_pcie>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			power-domains = <&DIE_NODE(ps_atc0_pcie)>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
-		apciec0: pcie@730000000 {
+		DIE_NODE(apciec0): pcie@730000000 {
 			compatible = "apple,t6000-pciec";
 			apple,pciec-kernel-init;
 			device_type = "pci";
@@ -37,14 +43,14 @@
 				    "debug", "ltssm", "intr2axi";
 
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1197 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_atc0_pcie>;
+			interrupts = <AIC_IRQ DIE_NO 1197 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&DIE_NODE(ps_atc0_pcie)>;
 
 			msi-controller;
-			msi-parent = <&apciec0>;
-			msi-ranges = <&aic AIC_IRQ 0 1614 IRQ_TYPE_EDGE_RISING 32>;
+			msi-parent = <&DIE_NODE(apciec0)>;
+			msi-ranges = <&aic AIC_IRQ DIE_NO 1614 IRQ_TYPE_EDGE_RISING 32>;
 
-			iommu-map = <0x0 &apciec0_dart 0x0 0x40>;
+			iommu-map = <0x0 &DIE_NODE(apciec0_dart) 0x0 0x40>;
 			iommu-map-mask = <0x3f>;
 
 			bus-range = <0x0 0x7f>;
@@ -57,7 +63,7 @@
 				 <0x42000000 0x0 0x40000000
 				  0xa 0x40000000 0x0 0x40000000>;
 
-			apciec0_port: pci@0,0 {
+			DIE_NODE(apciec0_port): pci@0,0 {
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				external-facing;
@@ -69,31 +75,47 @@
 				interrupt-controller;
 				#interrupt-cells = <1>;
 				interrupt-map-mask = <0 0 0 7>;
-				interrupt-map = <0 0 0 1 &apciec0_port 0 0 0 0>,
-						<0 0 0 2 &apciec0_port 0 0 0 1>,
-						<0 0 0 3 &apciec0_port 0 0 0 2>,
-						<0 0 0 4 &apciec0_port 0 0 0 3>;
+				interrupt-map = <0 0 0 1 &DIE_NODE(apciec0_port) 0 0 0 0>,
+						<0 0 0 2 &DIE_NODE(apciec0_port) 0 0 0 1>,
+						<0 0 0 3 &DIE_NODE(apciec0_port) 0 0 0 2>,
+						<0 0 0 4 &DIE_NODE(apciec0_port) 0 0 0 3>;
 			};
+		};
+
+		DIE_NODE(apciec0_piodma): dma@722000000 {
+			compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x7 0x22000000 0x0 0x4000>,
+			      <0x7 0x22004000 0x0 0x4000>,
+			      <0x7 0x22008000 0x0 0x4000>,
+			      <0x7 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ DIE_NO 1199 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&DIE_NODE(apciec0_dart) 15>;
 		};
 	};
 
-	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
+	DIE_NODE(usb4_1_pcie_tunnel): usb4-pcie-tunnel-1 {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		apciec1_dart: iommu@b21008000 {
+		DIE_NODE(apciec1_dart): iommu@b21008000 {
 			compatible = "apple,t8110-dart";
 			reg = <0xb 0x21008000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1215 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <AIC_IRQ DIE_NO 1215 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
-			power-domains = <&ps_atc1_pcie>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			power-domains = <&DIE_NODE(ps_atc1_pcie)>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
-		apciec1: pcie@b30000000 {
+		DIE_NODE(apciec1): pcie@b30000000 {
 			compatible = "apple,t6000-pciec";
 			apple,pciec-kernel-init;
 			device_type = "pci";
@@ -109,14 +131,14 @@
 				    "debug", "ltssm", "intr2axi";
 
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1214 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_atc1_pcie>;
+			interrupts = <AIC_IRQ DIE_NO 1214 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&DIE_NODE(ps_atc1_pcie)>;
 
 			msi-controller;
-			msi-parent = <&apciec1>;
-			msi-ranges = <&aic AIC_IRQ 0 1646 IRQ_TYPE_EDGE_RISING 32>;
+			msi-parent = <&DIE_NODE(apciec1)>;
+			msi-ranges = <&aic AIC_IRQ DIE_NO 1646 IRQ_TYPE_EDGE_RISING 32>;
 
-			iommu-map = <0x0 &apciec1_dart 0x0 0x40>;
+			iommu-map = <0x0 &DIE_NODE(apciec1_dart) 0x0 0x40>;
 			iommu-map-mask = <0x3f>;
 
 			bus-range = <0x0 0x7f>;
@@ -129,7 +151,7 @@
 				 <0x42000000 0x0 0x40000000
 				  0xe 0x40000000 0x0 0x40000000>;
 
-			apciec1_port: pci@0,0 {
+			DIE_NODE(apciec1_port): pci@0,0 {
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				external-facing;
@@ -141,31 +163,47 @@
 				interrupt-controller;
 				#interrupt-cells = <1>;
 				interrupt-map-mask = <0 0 0 7>;
-				interrupt-map = <0 0 0 1 &apciec1_port 0 0 0 0>,
-						<0 0 0 2 &apciec1_port 0 0 0 1>,
-						<0 0 0 3 &apciec1_port 0 0 0 2>,
-						<0 0 0 4 &apciec1_port 0 0 0 3>;
+				interrupt-map = <0 0 0 1 &DIE_NODE(apciec1_port) 0 0 0 0>,
+						<0 0 0 2 &DIE_NODE(apciec1_port) 0 0 0 1>,
+						<0 0 0 3 &DIE_NODE(apciec1_port) 0 0 0 2>,
+						<0 0 0 4 &DIE_NODE(apciec1_port) 0 0 0 3>;
 			};
+		};
+
+		DIE_NODE(apciec1_piodma): dma@b22000000 {
+			compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xb 0x22000000 0x0 0x4000>,
+			      <0xb 0x22004000 0x0 0x4000>,
+			      <0xb 0x22008000 0x0 0x4000>,
+			      <0xb 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ DIE_NO 1216 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&DIE_NODE(apciec1_dart) 15>;
 		};
 	};
 
-	usb4_2_pcie_tunnel: usb4-pcie-tunnel-2 {
+	DIE_NODE(usb4_2_pcie_tunnel): usb4-pcie-tunnel-2 {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		apciec2_dart: iommu@f21008000 {
+		DIE_NODE(apciec2_dart): iommu@f21008000 {
 			compatible = "apple,t8110-dart";
 			reg = <0xf 0x21008000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1232 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <AIC_IRQ DIE_NO 1232 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
-			power-domains = <&ps_atc2_pcie>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			power-domains = <&DIE_NODE(ps_atc2_pcie)>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
-		apciec2: pcie@f30000000 {
+		DIE_NODE(apciec2): pcie@f30000000 {
 			compatible = "apple,t6000-pciec";
 			apple,pciec-kernel-init;
 			device_type = "pci";
@@ -181,14 +219,14 @@
 				    "debug", "ltssm", "intr2axi";
 
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1231 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_atc2_pcie>;
+			interrupts = <AIC_IRQ DIE_NO 1231 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&DIE_NODE(ps_atc2_pcie)>;
 
 			msi-controller;
-			msi-parent = <&apciec2>;
-			msi-ranges = <&aic AIC_IRQ 0 1678 IRQ_TYPE_EDGE_RISING 32>;
+			msi-parent = <&DIE_NODE(apciec2)>;
+			msi-ranges = <&aic AIC_IRQ DIE_NO 1678 IRQ_TYPE_EDGE_RISING 32>;
 
-			iommu-map = <0x0 &apciec2_dart 0x0 0x40>;
+			iommu-map = <0x0 &DIE_NODE(apciec2_dart) 0x0 0x40>;
 			iommu-map-mask = <0x3f>;
 
 			bus-range = <0x0 0x7f>;
@@ -201,7 +239,7 @@
 				 <0x42000000 0x0 0x40000000
 				  0x12 0x40000000 0x0 0x40000000>;
 
-			apciec2_port: pci@0,0 {
+			DIE_NODE(apciec2_port): pci@0,0 {
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				external-facing;
@@ -213,30 +251,47 @@
 				interrupt-controller;
 				#interrupt-cells = <1>;
 				interrupt-map-mask = <0 0 0 7>;
-				interrupt-map = <0 0 0 1 &apciec2_port 0 0 0 0>,
-						<0 0 0 2 &apciec2_port 0 0 0 1>,
-						<0 0 0 3 &apciec2_port 0 0 0 2>,
-						<0 0 0 4 &apciec2_port 0 0 0 3>;
+				interrupt-map = <0 0 0 1 &DIE_NODE(apciec2_port) 0 0 0 0>,
+						<0 0 0 2 &DIE_NODE(apciec2_port) 0 0 0 1>,
+						<0 0 0 3 &DIE_NODE(apciec2_port) 0 0 0 2>,
+						<0 0 0 4 &DIE_NODE(apciec2_port) 0 0 0 3>;
 			};
+		};
+
+		DIE_NODE(apciec2_piodma): dma@f22000000 {
+			compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xf 0x22000000 0x0 0x4000>,
+			      <0xf 0x22004000 0x0 0x4000>,
+			      <0xf 0x22008000 0x0 0x4000>,
+			      <0xf 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ DIE_NO 1233 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&DIE_NODE(apciec2_dart) 15>;
 		};
 	};
 
-	usb4_3_pcie_tunnel: usb4-pcie-tunnel-3 {
+	DIE_NODE(usb4_3_pcie_tunnel): usb4-pcie-tunnel-3 {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		apciec3_dart: iommu@1321008000 {
+		DIE_NODE(apciec3_dart): iommu@1321008000 {
 			compatible = "apple,t8110-dart";
 			reg = <0x13 0x21008000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1249 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <AIC_IRQ DIE_NO 1249 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
-			power-domains = <&ps_atc3_pcie>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			power-domains = <&DIE_NODE(ps_atc3_pcie)>;
+			/*
+			 * 32-bit IOVA space: matches apciec0..2, keeping DMA
+			 * above the lower 2 GiB 32-bit MMIO window and below
+			 * the 0xffe00000 ADT vm-size / MSI doorbell.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
+#include "t600x-pciec-dart-tunables.dtsi"
 		};
 
-		apciec3: pcie@1330000000 {
+		DIE_NODE(apciec3): pcie@1330000000 {
 			compatible = "apple,t6000-pciec";
 			apple,pciec-kernel-init;
 			device_type = "pci";
@@ -252,14 +307,14 @@
 				    "debug", "ltssm", "intr2axi";
 
 			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1248 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_atc3_pcie>;
+			interrupts = <AIC_IRQ DIE_NO 1248 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&DIE_NODE(ps_atc3_pcie)>;
 
 			msi-controller;
-			msi-parent = <&apciec3>;
-			msi-ranges = <&aic AIC_IRQ 0 1710 IRQ_TYPE_EDGE_RISING 32>;
+			msi-parent = <&DIE_NODE(apciec3)>;
+			msi-ranges = <&aic AIC_IRQ DIE_NO 1710 IRQ_TYPE_EDGE_RISING 32>;
 
-			iommu-map = <0x0 &apciec3_dart 0x0 0x40>;
+			iommu-map = <0x0 &DIE_NODE(apciec3_dart) 0x0 0x40>;
 			iommu-map-mask = <0x3f>;
 
 			bus-range = <0x0 0x7f>;
@@ -272,7 +327,7 @@
 				 <0x42000000 0x0 0x40000000
 				  0x16 0x40000000 0x0 0x40000000>;
 
-			apciec3_port: pci@0,0 {
+			DIE_NODE(apciec3_port): pci@0,0 {
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				external-facing;
@@ -284,10 +339,21 @@
 				interrupt-controller;
 				#interrupt-cells = <1>;
 				interrupt-map-mask = <0 0 0 7>;
-				interrupt-map = <0 0 0 1 &apciec3_port 0 0 0 0>,
-						<0 0 0 2 &apciec3_port 0 0 0 1>,
-						<0 0 0 3 &apciec3_port 0 0 0 2>,
-						<0 0 0 4 &apciec3_port 0 0 0 3>;
+				interrupt-map = <0 0 0 1 &DIE_NODE(apciec3_port) 0 0 0 0>,
+						<0 0 0 2 &DIE_NODE(apciec3_port) 0 0 0 1>,
+						<0 0 0 3 &DIE_NODE(apciec3_port) 0 0 0 2>,
+						<0 0 0 4 &DIE_NODE(apciec3_port) 0 0 0 3>;
 			};
+		};
+
+		DIE_NODE(apciec3_piodma): dma@1322000000 {
+			compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x13 0x22000000 0x0 0x4000>,
+			      <0x13 0x22004000 0x0 0x4000>,
+			      <0x13 0x22008000 0x0 0x4000>,
+			      <0x13 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ DIE_NO 1250 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&DIE_NODE(apciec3_dart) 15>;
 		};
 	};

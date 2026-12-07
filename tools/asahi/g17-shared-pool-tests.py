@@ -116,20 +116,207 @@ fn main(){
 
 def callers():
     """The reclaim only returns backing its batch has room for: both capacity
-    waits must hand it the batch that has that room."""
+    waits must hand it a batch with room for both vacated compute pools and
+    render pool backing, scale the lower-VA threshold to the GPU's pool span,
+    and wake/retry immediately when backing is freed."""
     runtime = (ROOT / 'runtime.rs').read_text()
     submit = (ROOT / 'runtime/render/submit.rs').read_text()
     room = item(runtime, '    fn reclaim() -> Result<Self>')
+    assert 'batch.vacated = KVVec::with_capacity(QIDS' in room, room
     assert 'batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS' in room, room
     for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    fn reclaim_render_capacity(')]:
         body = item(text, signature)
         assert 'reclaim_idle_render_pools(' in body, signature
         assert 'DeferredBatch::reclaim()?' in body and 'DeferredBatch::publication()' not in body, signature
-        assert 'self.lower_window_short()' in body and 'if pools {' in body, signature
+        assert 'self.lower_window_short(' in body and 'if pools {' in body, signature
+        assert 'self.shared.channels.notify()' in body, signature
     assert 'self.render.len() < self.render.capacity()' in item(runtime, '    pub(super) fn render_backing_room('), 'room rule'
+    assert 'self.vacated.len() < self.vacated.capacity()' in item(runtime, '    pub(super) fn vacated_room('), 'vacated room rule'
     short = item(runtime, '    fn lower_window_short(')
-    assert 'lower_pressure()' in short and 'RENDER_POOL_SPAN' in short and 'is_m5()' in short, short
-    print('PASS both capacity waits give the reclaim a batch with room for render pool backing, while the window is short')
+    assert 'lower_pressure()' in short and 'RENDER_POOL_SPAN' in short and 'min_span' in short and 'is_m5()' in short, short
+    wait = item(runtime, '    fn wait_channels(')
+    assert 'if self.reclaim_capacity(' in wait and 'return Ok(());' in wait, wait
+    print('PASS both capacity waits give the reclaim a batch with room for vacated compute and render pools, scale the lower-VA threshold, and retry immediately when backing is freed')
+
+
+def reclaim_flow_fixture():
+    freelist = (ROOT / 'freelist.rs').read_text()
+    runtime = (ROOT / 'runtime.rs').read_text()
+    pool_span = item(freelist, 'pub(crate) const fn pool_span(').replace('pub(crate) ', '')
+    render_span = item(runtime, 'pub(super) fn render_pool_lower_span(').replace('pub(super) ', '')
+    compute_span = item(runtime, 'pub(super) fn compute_pool_lower_span(').replace('pub(super) ', '')
+    short = item(runtime, '    fn lower_window_short(')
+    wait = item(runtime, '    fn wait_channels(')
+    observe = item(runtime, '    pub(super) fn observe_pool_releases(').replace('pub(super) ', '')
+    return r'''
+#![allow(dead_code, unused_imports, unused_variables, unused_mut)]
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+type Result<T=()> = std::result::Result<T, i32>;
+const EINVAL: i32 = -22;
+const QIDS: usize = 128;
+const TABLE_SIZE: usize = 0x21_0000;
+const FREE_LIST_BLOCK_SIZE: usize = 0x10_0000;
+const RENDER_BLOCKS: usize = 44;
+const COMPUTE_BLOCKS: usize = 21;
+mod mmu { pub const UAT_PGSZ: usize = 0x4000; }
+pub ''' + pool_span + r'''
+pub const RENDER_POOL_SPAN: u64 = pool_span(RENDER_BLOCKS);
+mod super_mod {
+    pub mod fw {
+        pub mod freelist {
+            pub const RENDER_BLOCKS: usize = 44;
+            pub const COMPUTE_BLOCKS: usize = 21;
+        }
+        pub mod render_rt {
+            pub fn base_blocks(active_cores: u32, clusters: u32) -> crate::Result<usize> {
+                if active_cores == 0 || clusters == 0 { return Err(crate::EINVAL); }
+                if clusters <= 2 { return Ok(44); }
+                Ok(((active_cores as usize) * 3).max(44))
+            }
+        }
+        pub mod compute_pool {
+            pub fn base_blocks(base: usize, active_cores: u32) -> crate::Result<usize> {
+                if active_cores == 0 { return Err(crate::EINVAL); }
+                Ok(((active_cores as usize) * 3).max(base).max(21))
+            }
+        }
+    }
+    pub mod freelist {
+        pub use crate::{pool_span, RENDER_POOL_SPAN};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        pub static PRESSURE: AtomicBool = AtomicBool::new(false);
+        pub fn lower_pressure() -> bool { PRESSURE.load(Ordering::Acquire) }
+    }
+    pub mod initdata {
+        use std::sync::atomic::AtomicU32;
+        pub struct InitData { pub consumer: AtomicU32, pub producer: AtomicU32 }
+        impl InitData {
+            pub fn control_consumer(&self) -> crate::Result<&AtomicU32> { Ok(&self.consumer) }
+            pub fn control_producer(&self) -> crate::Result<&AtomicU32> { Ok(&self.producer) }
+        }
+    }
+    pub mod channel {
+        pub fn observe_control(_consumer: u32, _producer: u32) {}
+    }
+}
+use super_mod as super_alias;
+''' + render_span.replace('super::', 'super_mod::') + '\n' + compute_span.replace('super::', 'super_mod::') + r'''
+fn fence(_: Ordering) {}
+struct ComputeQueue { vacated: bool }
+impl ComputeQueue {
+    fn observe_vacancy(&mut self, _c: u32, _p: u32) -> Result<Option<u32>> {
+        if self.vacated { self.vacated = false; Ok(Some(1)) } else { Ok(None) }
+    }
+}
+struct ComputeEntry { queue: Option<Box<ComputeQueue>> }
+struct Registry { compute: Vec<Option<ComputeEntry>> }
+struct DeferredBatch { vacated: Vec<u32>, vacated_cap: usize }
+impl DeferredBatch {
+    fn new(vacated_cap: usize) -> Self { Self { vacated: Vec::with_capacity(vacated_cap), vacated_cap } }
+    fn vacated_room(&self) -> bool { self.vacated.len() < self.vacated_cap }
+    fn defer_vacated(&mut self, v: u32) { assert!(self.vacated_room()); self.vacated.push(v); }
+}
+impl Registry {
+''' + observe.replace('super::', 'super_mod::') + r'''
+}
+struct LowerVm { largest: u64 }
+impl LowerVm { fn capacity(&self, _range: std::ops::Range<u64>) -> Result<(u64, u64)> { Ok((self.largest, self.largest)) } }
+#[derive(Clone)]
+struct Uat { largest: u64 }
+impl Uat {
+    fn kernel_lower_vm(&self) -> LowerVm { LowerVm { largest: self.largest } }
+    fn kernel_lower_dynamic_range(&self) -> std::ops::Range<u64> { 0..1 }
+}
+struct Firmware { uat: Uat }
+struct Shared {
+    state: Mutex<Option<Box<Firmware>>>,
+    channels: (),
+    reclaim_freed: AtomicBool,
+    wait_calls: AtomicUsize,
+}
+impl Shared {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Option<Box<Firmware>>> { self.state.lock().unwrap() }
+}
+struct StateLock(Mutex<Option<Box<Firmware>>>);
+impl StateLock { fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<Firmware>>> { self.0.lock().unwrap() } }
+struct SharedWrap {
+    state: StateLock,
+    channels: (),
+    reclaim_freed: AtomicBool,
+    wait_calls: AtomicUsize,
+}
+struct Context { m5: bool }
+impl Context { fn is_m5(&self) -> bool { self.m5 } }
+struct Admission<'a>(&'a ());
+struct Backend { context: Context, shared: SharedWrap }
+impl Backend {
+    fn reclaim_capacity(&self, _admission: &Admission<'_>, _reclaim_backing: bool, _min_span: u64) -> Result<bool> {
+        Ok(self.shared.reclaim_freed.load(Ordering::Acquire))
+    }
+    fn wait_release(&self, _domain: &(), _observed: u64, _admission: &Admission<'_>) -> Result {
+        self.shared.wait_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+''' + short.replace('super::', 'super_mod::') + '\n' + wait + r'''
+}
+fn backend(m5: bool, largest: u64) -> Backend {
+    Backend {
+        context: Context { m5 },
+        shared: SharedWrap {
+            state: StateLock(Mutex::new(Some(Box::new(Firmware { uat: Uat { largest } })))),
+            channels: (),
+            reclaim_freed: AtomicBool::new(false),
+            wait_calls: AtomicUsize::new(0),
+        },
+    }
+}
+fn main() {
+    let mib = 1024 * 1024u64;
+    // 1. GPU-scaled pool spans: A18 Pro, M4 Pro 20-core, M4 Max 32-core, M4 Max 40-core.
+    assert_eq!(render_pool_lower_span(5, 1, 44), RENDER_POOL_SPAN);
+    assert_eq!(compute_pool_lower_span(5, 21, 0), RENDER_POOL_SPAN);
+    assert_eq!(render_pool_lower_span(20, 2, 44), RENDER_POOL_SPAN);
+    assert_eq!(compute_pool_lower_span(20, 21, 0), pool_span(60));
+    assert_eq!(render_pool_lower_span(32, 4, 44), pool_span(96));
+    assert_eq!(compute_pool_lower_span(32, 96, 0), pool_span(96));
+    assert_eq!(render_pool_lower_span(40, 4, 44), pool_span(120));
+    assert_eq!(compute_pool_lower_span(40, 160, 0), pool_span(160));
+    assert_eq!(compute_pool_lower_span(40, 160, 192), pool_span(192));
+
+    // 2. lower_window_short respects scaled spans on 40-core T6041 (122 MiB render, 162 MiB compute).
+    super_mod::freelist::PRESSURE.store(false, Ordering::Release);
+    let r_span = render_pool_lower_span(40, 4, 44);
+    let c_span = compute_pool_lower_span(40, 160, 0);
+    let b100 = backend(false, 100 * mib);
+    assert!(b100.lower_window_short(r_span), "40-core render must see 100 MiB hole as short");
+    assert!(b100.lower_window_short(c_span), "40-core compute must see 100 MiB hole as short");
+    let b140 = backend(false, 140 * mib);
+    assert!(!b140.lower_window_short(r_span), "40-core render fits in 140 MiB hole");
+    assert!(b140.lower_window_short(c_span), "40-core compute must see 140 MiB hole as short");
+    let b200 = backend(false, 200 * mib);
+    assert!(!b200.lower_window_short(c_span), "40-core compute fits in 200 MiB hole");
+    assert!(!backend(true, 16 * mib).lower_window_short(c_span), "M5 never marks lower window short");
+
+    // 3. DeferredBatch::reclaim() must provide vacated room for observe_pool_releases().
+    let init = super_mod::initdata::InitData { consumer: 1.into(), producer: 1.into() };
+    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })] };
+    let mut batch = DeferredBatch::new(QIDS);
+    let freed = reg.observe_pool_releases(&init, &mut batch).unwrap();
+    assert_eq!(freed, 1, "reclaim batch must observe and collect vacated compute pools");
+    assert_eq!(batch.vacated.len(), 1, "reclaim batch must defer vacated compute pools");
+
+    // 4. wait_channels must retry immediately when reclaim_capacity freed backing.
+    let admission = Admission(&());
+    let b = backend(false, 100 * mib);
+    b.shared.reclaim_freed.store(true, Ordering::Release);
+    b.wait_channels(0, &admission, true, c_span).unwrap();
+    assert_eq!(b.shared.wait_calls.load(Ordering::SeqCst), 0, "must retry immediately when reclaim freed backing");
+    b.shared.reclaim_freed.store(false, Ordering::Release);
+    b.wait_channels(0, &admission, true, c_span).unwrap();
+    assert_eq!(b.shared.wait_calls.load(Ordering::SeqCst), 1, "must wait when reclaim freed nothing");
+    println!("PASS GPU-scaled lower_window_short, vacated compute pool reclaim, and immediate retry in wait_channels");
+}
+'''
 
 
 def main():
@@ -139,6 +326,19 @@ def main():
                  ('ignore-release-consumption', source.replace('!render.pools.released(u32::from(pool.id()), pool.control_va())', 'false')),
                  ('ignore-admission-borrower', source.replace('self.admission.owner_active(entry.reservation.owner)', 'false')),
                  ('ignore-constructor', source.replace('other.constructing', 'false'))]
+    flow = reclaim_flow_fixture()
+    flow_mutations = [
+        ('flow-fixed', flow, None),
+        ('reclaim-zero-vacated', flow.replace('DeferredBatch::new(QIDS)', 'DeferredBatch::new(0)'),
+         'reclaim batch must observe and collect vacated compute pools'),
+        ('hardcoded-44-block-span',
+         flow.replace('min_span.max(super_mod::freelist::RENDER_POOL_SPAN)', 'super_mod::freelist::RENDER_POOL_SPAN'),
+         '40-core render must see 100 MiB hole as short'),
+        ('sleep-after-reclaim',
+         flow.replace('if self.reclaim_capacity(admission, reclaim_backing, min_span)? {\n            return Ok(());\n        }',
+                      'let _ = self.reclaim_capacity(admission, reclaim_backing, min_span)?;'),
+         'must retry immediately when reclaim freed backing'),
+    ]
     with tempfile.TemporaryDirectory(prefix='g17-shared-pools-') as tmp:
         for name, code in mutations:
             path = Path(tmp) / (name + '.rs')
@@ -151,6 +351,20 @@ def main():
                 print(result.stdout.strip())
             else:
                 assert result.returncode != 0 and 'must retain pool backing' in result.stderr, result.stderr
+                print('PASS negative control:', name)
+        for name, code, expected_err in flow_mutations:
+            if expected_err is not None:
+                assert code != flow, f'mutation {name} had no effect'
+            path = Path(tmp) / (name + '.rs')
+            binary = path.with_suffix('')
+            path.write_text(code)
+            subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', str(path), '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            if expected_err is None:
+                assert result.returncode == 0, result.stderr
+                print(result.stdout.strip())
+            else:
+                assert result.returncode != 0 and expected_err in result.stderr, result.stderr
                 print('PASS negative control:', name)
 
 

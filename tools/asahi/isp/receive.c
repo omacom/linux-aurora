@@ -33,6 +33,7 @@ struct isp_channel {
 struct apple_isp {
 	struct isp_channel *chan_sm, *chan_tm, *chan_bt;
 	int ipc_error, wait, vbq, buf_lock;
+	int *active_vbq;
 	bool ipc_quiescing;
 	unsigned long state;
 };

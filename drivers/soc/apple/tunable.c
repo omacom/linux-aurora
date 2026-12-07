@@ -24,8 +24,7 @@ struct apple_tunable *devm_apple_tunable_parse(struct device *dev,
 	struct apple_tunable *tunable;
 	struct property *prop;
 	const __be32 *p;
-	size_t sz;
-	int i;
+	size_t i, sz;
 
 	if (resource_size(res) < 4)
 		return ERR_PTR(-EINVAL);
@@ -34,7 +33,8 @@ struct apple_tunable *devm_apple_tunable_parse(struct device *dev,
 	if (!prop)
 		return ERR_PTR(-ENOENT);
 
-	if (prop->length % (3 * sizeof(u32)))
+	if (prop->length < 0 || (prop->length && !prop->value) ||
+	    prop->length % (3 * sizeof(u32)))
 		return ERR_PTR(-EINVAL);
 	sz = prop->length / (3 * sizeof(u32));
 
@@ -45,17 +45,27 @@ struct apple_tunable *devm_apple_tunable_parse(struct device *dev,
 
 	for (i = 0, p = NULL; i < tunable->sz; ++i) {
 		p = of_prop_next_u32(prop, p, &tunable->values[i].offset);
+		if (!p)
+			goto err_inval;
 		p = of_prop_next_u32(prop, p, &tunable->values[i].mask);
+		if (!p)
+			goto err_inval;
 		p = of_prop_next_u32(prop, p, &tunable->values[i].value);
+		if (!p)
+			goto err_inval;
 
 		/* Sanity checks to catch bugs in our bootloader */
 		if (tunable->values[i].offset % 4)
-			return ERR_PTR(-EINVAL);
+			goto err_inval;
 		if (tunable->values[i].offset > (resource_size(res) - 4))
-			return ERR_PTR(-EINVAL);
+			goto err_inval;
 	}
 
 	return tunable;
+
+err_inval:
+	devm_kfree(dev, tunable);
+	return ERR_PTR(-EINVAL);
 }
 EXPORT_SYMBOL(devm_apple_tunable_parse);
 

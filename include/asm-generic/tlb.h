@@ -308,6 +308,7 @@ bool __tlb_remove_folio_pages(struct mmu_gather *tlb, struct page *page,
 struct mm_subpage;
 /* Consumes one slot reference; true requires flushing the full batch. */
 bool __tlb_remove_subpage(struct mmu_gather *tlb, struct mm_subpage *subpage);
+unsigned int tlb_subpage_room(struct mmu_gather *tlb, unsigned int nr);
 #endif
 
 #ifdef CONFIG_SMP

@@ -9,19 +9,23 @@
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/build_bug.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/pci-apple-piodma.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
@@ -31,6 +35,8 @@
 #define APPLE_PIODMA_ARENA_SIZE		SZ_16K
 #define APPLE_PIODMA_COMPLETION_OFFSET	SZ_4K
 #define APPLE_PIODMA_IDLE_TIMEOUT_US	50000
+/* How often an engine that did not stop is told to stop again */
+#define APPLE_PIODMA_RESET_RETRY_MS	100
 
 static_assert(APPLE_PIODMA_PACKET_SOURCE_LO_BITS ==
 	      __const_hweight32(APPLE_PIODMA_PACKET0_SOURCE_LO));
@@ -60,18 +66,43 @@ struct apple_piodma {
 	void __iomem *fabric;
 	struct apple_piodma_hw_slot *slot;
 	dma_addr_t slot_dma;
+	u64 dma_mask;
 	int irq;
+
+	/* Optional parent PCIe host held out of ASPM L1SS while active. */
+	struct device *pcie_host;
+	int (*link_get)(struct device *host);
+	void (*link_put)(struct device *host);
+	bool link_held;
 
 	/* Serialises engine re-initialisation after a stop or an error. */
 	struct mutex reset_lock;
-	struct work_struct reset_work;
+	struct delayed_work reset_work;
+	bool irq_disabled;
 
 	/* Protected by vc.lock. */
 	struct apple_piodma_desc *active;
+	/*
+	 * A request that failed while the engine may still be copying it; it
+	 * completes once the engine is seen stopped.
+	 */
+	struct apple_piodma_desc *failed;
 	size_t chunk;
 	unsigned int generation;
 	u8 tag;
 	bool halted;
+	/*
+	 * The engine was told to stop with a request on it, and has not yet
+	 * been seen stopped: until it has, it may still read the request's
+	 * source and write its destination.
+	 */
+	bool stopping;
+	/*
+	 * Runtime suspend has confirmed the engine idle and released the PCIe
+	 * L1SS hold: reset_work must not re-initialise or restart the queue
+	 * until runtime resume brings the link and engine back.
+	 */
+	bool suspended;
 
 	bool allocated;
 };
@@ -84,6 +115,121 @@ static inline struct apple_piodma *to_apple_piodma(struct dma_chan *chan)
 static inline struct apple_piodma_desc *to_apple_piodma_desc(struct virt_dma_desc *vd)
 {
 	return container_of(vd, struct apple_piodma_desc, vd);
+}
+
+static int apple_piodma_link_hold(struct apple_piodma *piodma)
+{
+	int ret;
+
+	if (!piodma->pcie_host || !piodma->link_get || piodma->link_held)
+		return 0;
+
+	ret = piodma->link_get(piodma->pcie_host);
+	if (!ret)
+		piodma->link_held = true;
+	return ret;
+}
+
+static void apple_piodma_link_release(struct apple_piodma *piodma)
+{
+	if (!piodma->link_held)
+		return;
+
+	piodma->link_held = false;
+	if (piodma->pcie_host && piodma->link_put)
+		piodma->link_put(piodma->pcie_host);
+}
+
+static int apple_piodma_parse_addr_bits(struct device *dev, u32 *bits)
+{
+	u32 val;
+	int ret;
+
+	ret = of_property_read_u32(dev->of_node, "apple,address-bits", &val);
+	if (ret == -EINVAL) {
+		*bits = APPLE_PIODMA_PACKET_BITS;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	if (val < APPLE_PIODMA_PACKET_BITS || val > APPLE_PIODMA_POINTER_BITS)
+		return -EINVAL;
+
+	*bits = val;
+	return 0;
+}
+
+static int apple_piodma_validate_aperture(bool force_aperture,
+					  dma_addr_t aperture_start,
+					  dma_addr_t aperture_end,
+					  u64 dma_mask)
+{
+	u64 aligned_start, effective_end;
+
+	if (!force_aperture)
+		return 0;
+	if (aperture_start > aperture_end || aperture_start > dma_mask)
+		return -EOPNOTSUPP;
+	if (check_add_overflow((u64)aperture_start,
+			       (u64)(APPLE_PIODMA_ARENA_SIZE - 1),
+			       &aligned_start))
+		return -EOPNOTSUPP;
+	aligned_start &= ~(u64)(APPLE_PIODMA_ARENA_SIZE - 1);
+
+	effective_end = min_t(u64, aperture_end, dma_mask);
+	if (aligned_start > effective_end ||
+	    effective_end - aligned_start < APPLE_PIODMA_ARENA_SIZE - 1)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static void apple_piodma_put_host(void *data)
+{
+	put_device(data);
+}
+
+static int apple_piodma_prep_pcie_host(struct apple_piodma *piodma)
+{
+	struct device *dev = piodma->dev;
+	struct platform_device *host_pdev;
+	struct device_node *host_np;
+	struct device_link *link;
+	int ret;
+
+	host_np = of_parse_phandle(dev->of_node, "apple,pcie-host", 0);
+	if (!host_np)
+		return 0;
+	if (!of_device_is_available(host_np)) {
+		of_node_put(host_np);
+		return 0;
+	}
+
+	host_pdev = of_find_device_by_node(host_np);
+	of_node_put(host_np);
+	if (!host_pdev)
+		return -EPROBE_DEFER;
+
+	if (IS_ENABLED(CONFIG_PCIE_APPLE) && !device_is_bound(&host_pdev->dev)) {
+		put_device(&host_pdev->dev);
+		return -EPROBE_DEFER;
+	}
+
+	ret = devm_add_action_or_reset(dev, apple_piodma_put_host,
+				       &host_pdev->dev);
+	if (ret)
+		return ret;
+
+	link = device_link_add(dev, &host_pdev->dev,
+			       DL_FLAG_PM_RUNTIME |
+			       DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link)
+		return -EPROBE_DEFER;
+
+	piodma->pcie_host = &host_pdev->dev;
+	piodma->link_get = apple_pcie_piodma_link_get;
+	piodma->link_put = apple_pcie_piodma_link_put;
+	return 0;
 }
 
 static int apple_piodma_wait_idle(struct apple_piodma *piodma)
@@ -267,35 +413,82 @@ static void apple_piodma_halt_locked(struct apple_piodma *piodma)
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
 	piodma->halted = true;
-	schedule_work(&piodma->reset_work);
+	piodma->stopping = true;
+	mod_delayed_work(system_dfl_wq, &piodma->reset_work, 0);
+}
+
+/*
+ * apple_piodma_hw_init() saw the engine stopped and idle; vc.lock held.
+ * A request that failed is complete now that nothing copies it any more.
+ */
+static void apple_piodma_restart_locked(struct apple_piodma *piodma)
+{
+	lockdep_assert_held(&piodma->vc.lock);
+
+	/* Any IRQ that sampled the engine before the reset is now stale. */
+	WRITE_ONCE(piodma->generation, piodma->generation + 1);
+	piodma->halted = false;
+	piodma->stopping = false;
+	if (piodma->failed) {
+		vchan_cookie_complete(&piodma->failed->vd);
+		piodma->failed = NULL;
+	}
+}
+
+static bool apple_piodma_stopping(struct apple_piodma *piodma)
+{
+	unsigned long flags;
+	bool stopping;
+
+	spin_lock_irqsave(&piodma->vc.lock, flags);
+	stopping = piodma->stopping;
+	spin_unlock_irqrestore(&piodma->vc.lock, flags);
+
+	return stopping;
+}
+
+static void apple_piodma_resume_queue_locked(struct apple_piodma *piodma)
+{
+	lockdep_assert_held(&piodma->vc.lock);
+
+	/* A chunk cut off by suspend is copied again from the start. */
+	if (piodma->active)
+		apple_piodma_start_locked(piodma);
+	else
+		apple_piodma_start_next_locked(piodma);
 }
 
 static void apple_piodma_reset_work(struct work_struct *work)
 {
 	struct apple_piodma *piodma =
-		container_of(work, struct apple_piodma, reset_work);
+		container_of(to_delayed_work(work), struct apple_piodma,
+			     reset_work);
 	unsigned long flags;
-	bool halted;
+	bool run;
 	int ret;
 
 	mutex_lock(&piodma->reset_lock);
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	halted = piodma->halted;
+	run = piodma->halted && !piodma->suspended;
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
-	if (!halted)
+	if (!run)
 		goto out;
 
 	ret = apple_piodma_hw_init(piodma);
 	if (ret) {
-		dev_err(piodma->dev, "request engine did not restart: %d\n", ret);
+		/* Stay halted, and keep what it may still copy, until it stops. */
+		dev_err_ratelimited(piodma->dev,
+				    "request engine did not restart: %d\n", ret);
+		mod_delayed_work(system_dfl_wq, &piodma->reset_work,
+				 msecs_to_jiffies(APPLE_PIODMA_RESET_RETRY_MS));
 		goto out;
 	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	/* Any IRQ that sampled the engine before the reset is now stale. */
-	piodma->generation++;
-	piodma->halted = false;
-	apple_piodma_start_next_locked(piodma);
+	if (!piodma->suspended) {
+		apple_piodma_restart_locked(piodma);
+		apple_piodma_resume_queue_locked(piodma);
+	}
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 out:
 	mutex_unlock(&piodma->reset_lock);
@@ -340,14 +533,20 @@ static irqreturn_t apple_piodma_irq(int irq, void *data)
 				    status, tag, piodma->tag);
 		desc->vd.tx_result.result = DMA_TRANS_ABORTED;
 		desc->vd.tx_result.residue = desc->len - desc->done;
+		/* The engine may still be copying it: complete it once stopped. */
+		list_del(&desc->vd.node);
+		piodma->active = NULL;
+		piodma->failed = desc;
 		apple_piodma_halt_locked(piodma);
-	} else {
-		desc->done += piodma->chunk;
-		if (desc->done < desc->len) {
-			apple_piodma_start_locked(piodma);
-			spin_unlock_irqrestore(&piodma->vc.lock, flags);
-			return IRQ_HANDLED;
-		}
+		spin_unlock_irqrestore(&piodma->vc.lock, flags);
+		return IRQ_HANDLED;
+	}
+
+	desc->done += piodma->chunk;
+	if (desc->done < desc->len) {
+		apple_piodma_start_locked(piodma);
+		spin_unlock_irqrestore(&piodma->vc.lock, flags);
+		return IRQ_HANDLED;
 	}
 
 	list_del(&desc->vd.node);
@@ -365,13 +564,14 @@ apple_piodma_prep_memcpy(struct dma_chan *chan, dma_addr_t dst,
 {
 	struct apple_piodma *piodma = to_apple_piodma(chan);
 	struct apple_piodma_desc *desc;
+	u64 mask = piodma->dma_mask ?: APPLE_PIODMA_PACKET_MASK;
 	dma_addr_t last;
 
 	if (!len || !IS_ALIGNED(src | dst | len, APPLE_PIODMA_COPY_ALIGN) ||
 	    check_add_overflow(src, len - 1, &last) ||
-	    last > APPLE_PIODMA_PACKET_MASK ||
+	    last > mask ||
 	    check_add_overflow(dst, len - 1, &last) ||
-	    last > APPLE_PIODMA_PACKET_MASK)
+	    last > mask)
 		return NULL;
 
 	desc = kzalloc_obj(*desc, GFP_NOWAIT);
@@ -403,25 +603,57 @@ static int apple_piodma_terminate_all(struct dma_chan *chan)
 	LIST_HEAD(head);
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	if (piodma->active) {
-		apple_piodma_halt_locked(piodma);
+	/*
+	 * Free only the requests the engine never saw: what it was given is
+	 * freed by device_synchronize once the engine is seen stopped, so
+	 * desc_terminated is left alone.
+	 */
+	if (piodma->active)
 		list_del(&piodma->active->vd.node);
+	list_splice_tail_init(&piodma->vc.desc_allocated, &head);
+	list_splice_tail_init(&piodma->vc.desc_submitted, &head);
+	list_splice_tail_init(&piodma->vc.desc_issued, &head);
+	list_splice_tail_init(&piodma->vc.desc_completed, &head);
+	if (piodma->active) {
+		if (!piodma->suspended)
+			apple_piodma_halt_locked(piodma);
 		vchan_terminate_vdesc(&piodma->active->vd);
 		piodma->active = NULL;
 	}
-	vchan_get_all_descriptors(&piodma->vc, &head);
+	/* Its client is not called back. */
+	if (piodma->failed) {
+		vchan_terminate_vdesc(&piodma->failed->vd);
+		piodma->failed = NULL;
+	}
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 	vchan_dma_desc_free_list(&piodma->vc, &head);
 
 	return 0;
 }
 
+/*
+ * Returns once the engine is seen stopped, so that the memory of every
+ * request it was given may be freed. An engine that does not stop is told to
+ * stop again every APPLE_PIODMA_RESET_RETRY_MS, for as long as it takes:
+ * returning earlier would hand the client memory the engine may still write.
+ */
 static void apple_piodma_synchronize(struct dma_chan *chan)
 {
 	struct apple_piodma *piodma = to_apple_piodma(chan);
+	bool warned = false;
 
-	synchronize_irq(piodma->irq);
-	flush_work(&piodma->reset_work);
+	for (;;) {
+		synchronize_irq(piodma->irq);
+		flush_delayed_work(&piodma->reset_work);
+		if (!apple_piodma_stopping(piodma))
+			break;
+		if (!warned) {
+			dev_warn(piodma->dev,
+				 "waiting for the request engine to stop\n");
+			warned = true;
+		}
+		msleep(APPLE_PIODMA_RESET_RETRY_MS);
+	}
 	vchan_synchronize(&piodma->vc);
 }
 
@@ -438,8 +670,14 @@ static int apple_piodma_alloc_chan_resources(struct dma_chan *chan)
 		return ret;
 	/* Runtime resume configured the engine; this covers !CONFIG_PM. */
 	if (!IS_ENABLED(CONFIG_PM)) {
+		ret = apple_piodma_link_hold(piodma);
+		if (ret) {
+			pm_runtime_put_sync(piodma->dev);
+			return ret;
+		}
 		ret = apple_piodma_hw_init(piodma);
 		if (ret) {
+			apple_piodma_link_release(piodma);
 			pm_runtime_put_sync(piodma->dev);
 			return ret;
 		}
@@ -457,6 +695,8 @@ static void apple_piodma_free_chan_resources(struct dma_chan *chan)
 	vchan_free_chan_resources(&piodma->vc);
 	if (piodma->allocated) {
 		piodma->allocated = false;
+		if (!IS_ENABLED(CONFIG_PM))
+			apple_piodma_link_release(piodma);
 		pm_runtime_mark_last_busy(piodma->dev);
 		pm_runtime_put_autosuspend(piodma->dev);
 	}
@@ -473,36 +713,91 @@ static int apple_piodma_runtime_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
-	ret = apple_piodma_hw_init(piodma);
+	mutex_lock(&piodma->reset_lock);
+
+	ret = apple_piodma_link_hold(piodma);
 	if (ret)
-		return ret;
+		goto out;
+
+	ret = apple_piodma_hw_init(piodma);
+	if (ret) {
+		apple_piodma_link_release(piodma);
+		goto out;
+	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	piodma->generation++;
-	piodma->halted = false;
-	/* A chunk cut off by system suspend is copied again from the start. */
-	if (piodma->active)
-		apple_piodma_start_locked(piodma);
-	else
-		apple_piodma_start_next_locked(piodma);
+	piodma->suspended = false;
+	apple_piodma_restart_locked(piodma);
+	apple_piodma_resume_queue_locked(piodma);
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
-	return 0;
+
+	if (piodma->irq > 0 && piodma->irq_disabled) {
+		piodma->irq_disabled = false;
+		enable_irq(piodma->irq);
+	}
+out:
+	mutex_unlock(&piodma->reset_lock);
+	return ret;
 }
 
 static int apple_piodma_runtime_suspend(struct device *dev)
 {
 	struct apple_piodma *piodma = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool in_flight;
+	int ret;
+
+	/*
+	 * Serialise with apple_piodma_reset_work() and mark suspended under
+	 * reset_lock so a queued worker on system_dfl_wq cannot re-initialise
+	 * the engine or restart the queue after we confirm idle and drop the
+	 * PCIe L1SS hold. Keep piodma->active intact so resume (or timeout
+	 * recovery) replays a cut-off chunk from the start.
+	 */
+	mutex_lock(&piodma->reset_lock);
+
+	spin_lock_irqsave(&piodma->vc.lock, flags);
+	in_flight = piodma->active || piodma->stopping;
+	piodma->halted = true;
+	writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
+	spin_unlock_irqrestore(&piodma->vc.lock, flags);
+
+	ret = apple_piodma_wait_idle(piodma);
+	if (ret) {
+		if (in_flight) {
+			spin_lock_irqsave(&piodma->vc.lock, flags);
+			piodma->stopping = true;
+			spin_unlock_irqrestore(&piodma->vc.lock, flags);
+		}
+		mod_delayed_work(system_dfl_wq, &piodma->reset_work, 0);
+		mutex_unlock(&piodma->reset_lock);
+		return -EBUSY;
+	}
+
+	spin_lock_irqsave(&piodma->vc.lock, flags);
+	piodma->stopping = false;
+	piodma->suspended = true;
+	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 	apple_piodma_ack_irqs(piodma);
+	if (piodma->irq > 0 && !piodma->irq_disabled) {
+		disable_irq(piodma->irq);
+		piodma->irq_disabled = true;
+	}
+	apple_piodma_link_release(piodma);
+	mutex_unlock(&piodma->reset_lock);
+	cancel_delayed_work_sync(&piodma->reset_work);
 	return 0;
 }
 
 static int apple_piodma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
 	struct apple_piodma *piodma;
 	u64 pointer_last;
+	u32 addr_bits;
 	int ret;
 
 	piodma = devm_kzalloc(dev, sizeof(*piodma), GFP_KERNEL);
@@ -519,7 +814,37 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (piodma->irq < 0)
 		return piodma->irq;
 
-	ret = dma_set_mask_and_coherent(dev, APPLE_PIODMA_PACKET_MASK);
+	ret = apple_piodma_parse_addr_bits(dev, &addr_bits);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid apple,address-bits\n");
+	/*
+	 * The 4-word packet carries 36-bit source and destination addresses
+	 * even when the engine pointer registers are wider (up to 42 bits).
+	 */
+	piodma->dma_mask = min_t(u64, DMA_BIT_MASK(addr_bits),
+				 APPLE_PIODMA_PACKET_MASK);
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (domain) {
+		ret = apple_piodma_validate_aperture(domain->geometry.force_aperture,
+						     domain->geometry.aperture_start,
+						     domain->geometry.aperture_end,
+						     piodma->dma_mask);
+		if (ret) {
+			dev_info(dev,
+				 "IOMMU aperture [%pad-%pad] exceeds %u-bit packet reach (hw %u-bit)\n",
+				 &domain->geometry.aperture_start,
+				 &domain->geometry.aperture_end,
+				 APPLE_PIODMA_PACKET_BITS, addr_bits);
+			return ret;
+		}
+	}
+
+	ret = apple_piodma_prep_pcie_host(piodma);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to acquire PCIe host\n");
+
+	ret = dma_set_mask_and_coherent(dev, piodma->dma_mask);
 	if (ret)
 		return ret;
 	piodma->slot = dmam_alloc_coherent(dev, APPLE_PIODMA_ARENA_SIZE,
@@ -529,13 +854,13 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (!IS_ALIGNED(piodma->slot_dma, APPLE_PIODMA_ARENA_SIZE) ||
 	    check_add_overflow((u64)piodma->slot_dma,
 			       APPLE_PIODMA_ARENA_SIZE - 1, &pointer_last) ||
-	    pointer_last > APPLE_PIODMA_PACKET_MASK)
+	    pointer_last > piodma->dma_mask)
 		return -ERANGE;
 
 	ret = devm_mutex_init(dev, &piodma->reset_lock);
 	if (ret)
 		return ret;
-	INIT_WORK(&piodma->reset_work, apple_piodma_reset_work);
+	INIT_DELAYED_WORK(&piodma->reset_work, apple_piodma_reset_work);
 	/* Start halted: runtime resume configures the engine. */
 	piodma->halted = true;
 
@@ -573,6 +898,8 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (ret) {
 		pm_runtime_disable(dev);
 		pm_runtime_dont_use_autosuspend(dev);
+		devm_free_irq(dev, piodma->irq, piodma);
+		cancel_delayed_work_sync(&piodma->reset_work);
 		goto err_tasklet;
 	}
 
@@ -593,21 +920,31 @@ static void apple_piodma_remove(struct platform_device *pdev)
 	dma_async_device_unregister(&piodma->dma);
 	if (piodma->allocated)
 		apple_piodma_free_chan_resources(&piodma->vc.chan);
-	cancel_work_sync(&piodma->reset_work);
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	if (piodma->irq > 0)
+		devm_free_irq(&pdev->dev, piodma->irq, piodma);
+	cancel_delayed_work_sync(&piodma->reset_work);
 	if (ret >= 0) {
 		writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 		apple_piodma_ack_irqs(piodma);
-		pm_runtime_put_noidle(&pdev->dev);
 	}
-	pm_runtime_disable(&pdev->dev);
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	apple_piodma_link_release(piodma);
+	if (ret >= 0)
+		pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
 	tasklet_kill(&piodma->vc.task);
 }
 
+/*
+ * Bind only to native PCIe PIODMA engines. Tunneled PCIe-C PIODMA engines
+ * ("apple,pciec-piodma") live under USB4 PCIe tunnels whose port clock is
+ * stopped before ACIO depopulates its children, and require tunnel-side
+ * bring-up that this driver does not implement yet; binding them causes
+ * driver-core runtime resume during unbind/teardown to fault in hw_init.
+ */
 static const struct of_device_id apple_piodma_of_match[] = {
 	{ .compatible = "apple,pcie-piodma" },
-	{ .compatible = "apple,pciec-piodma" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_piodma_of_match);
@@ -628,6 +965,10 @@ static struct platform_driver apple_piodma_driver = {
 	},
 };
 module_platform_driver(apple_piodma_driver);
+
+#if IS_ENABLED(CONFIG_APPLE_PIODMA_KUNIT_TEST)
+#include "apple-piodma-test.c"
+#endif
 
 MODULE_DESCRIPTION("Apple PCIe PIODMA engine driver");
 MODULE_LICENSE("GPL");

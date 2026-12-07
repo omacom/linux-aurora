@@ -736,6 +736,8 @@ static inline int tb_port_write(struct tb_port *port, const void *buffer,
 #define tb_err(tb, fmt, arg...) dev_err((tb)->nhi->dev, fmt, ## arg)
 #define tb_WARN(tb, fmt, arg...) dev_WARN((tb)->nhi->dev, fmt, ## arg)
 #define tb_warn(tb, fmt, arg...) dev_warn((tb)->nhi->dev, fmt, ## arg)
+#define tb_warn_ratelimited(tb, fmt, arg...) \
+	dev_warn_ratelimited((tb)->nhi->dev, fmt, ## arg)
 #define tb_info(tb, fmt, arg...) dev_info((tb)->nhi->dev, fmt, ## arg)
 #define tb_dbg(tb, fmt, arg...) dev_dbg((tb)->nhi->dev, fmt, ## arg)
 
@@ -760,6 +762,8 @@ static inline int tb_port_write(struct tb_port *port, const void *buffer,
 	__TB_PORT_PRINT(tb_WARN, port, fmt, ##arg)
 #define tb_port_warn(port, fmt, arg...) \
 	__TB_PORT_PRINT(tb_warn, port, fmt, ##arg)
+#define tb_port_warn_ratelimited(port, fmt, arg...) \
+	__TB_PORT_PRINT(tb_warn_ratelimited, port, fmt, ##arg)
 #define tb_port_info(port, fmt, arg...) \
 	__TB_PORT_PRINT(tb_info, port, fmt, ##arg)
 #define tb_port_dbg(port, fmt, arg...) \
@@ -771,21 +775,31 @@ struct tb *tb_probe(struct tb_nhi *nhi);
 int tb_consumed_dp_bandwidth(struct tb *tb, struct tb_port *src_port,
 			     struct tb_port *dst_port, struct tb_port *port,
 			     int *consumed_up, int *consumed_down);
-u32 tb_dp_host_rate_limit(struct tb *tb);
+u32 tb_dp_host_rate_limit(struct tb *tb, bool *relinking);
 void tb_dp_host_tunnel_gone(struct tb *tb, unsigned int before);
 bool tb_domain_event_cb(void *data, enum tb_cfg_pkg_type type,
 			const void *buf, size_t size);
 bool tb_domain_retain_noirq_control(struct tb *tb);
 bool tb_xdp_noirq_request(enum tb_xdp_type type);
+int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
+			      const uuid_t *src_uuid, const uuid_t *dst_uuid,
+			      int retry, u32 **block, u32 *generation);
 #endif
 #if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+struct tb_tunnel;
+
 size_t tb_test_cm_size(void);
 void tb_test_cm_init(struct tb *tb);
 struct list_head *tb_test_cm_tunnels(struct tb *tb);
 struct list_head *tb_test_cm_dp_resources(struct tb *tb);
 void tb_test_cm_set_relink_deferred(struct tb *tb, bool deferred);
 bool tb_test_cm_relink_armed(struct tb *tb);
+bool tb_test_cm_relink_held(struct tb *tb);
+bool tb_test_cm_dp_pending(struct tb *tb);
+void tb_test_cm_set_state(struct tb *tb, bool active, bool stopping);
+void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel);
 void tb_test_cm_stop(struct tb *tb);
+void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port);
 #endif
 
 extern const struct device_type tb_domain_type;
@@ -1649,5 +1663,7 @@ void tb_configfs_exit(void);
 static inline int tb_configfs_init(void) { return 0; }
 static inline void tb_configfs_exit(void) { }
 #endif
+
+int tb_apple_sleep_quiesce(struct tb *tb);
 
 #endif

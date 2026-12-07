@@ -429,21 +429,39 @@
 		nub_spmi0: spmi@308714000 {
 			/*
 			 * Gen 4: FIFO registers at 0x200 (the block is 0x4000
-			 * long); polled, so no interrupts are described yet.
+			 * long); AIC IRQ 675 per the J873g ADT.
 			 */
 			compatible = "apple,t8152-spmi", "apple,t8142-spmi";
 			reg = <0x3 0x08714000 0x0 0x4000>;
 			#address-cells = <2>;
 			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 675 IRQ_TYPE_LEVEL_HIGH>;
 
 			pmic@e {
 				compatible = "apple,woodcote-pmic", "apple,spmi-nvmem";
 				reg = <0xe SPMI_USID>;
 
+				pmu_rtc: rtc {
+					compatible = "apple,t8152-pmu-rtc", "apple,t6041-pmu-rtc";
+					interrupt-parent = <&nub_spmi0>;
+					interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+					wakeup-source;
+				};
+
 				nvmem-layout {
 					compatible = "fixed-layout";
 					#address-cells = <1>;
 					#size-cells = <1>;
+
+					/* ADT info-rtc_scrpad: 48-bit offset in 32768 Hz ticks. */
+					rtc_offset: rtc-offset@2100 {
+						reg = <0x2100 0x6>;
+					};
 
 					boot_stage: boot-stage@f801 {
 						reg = <0xf801 0x1>;
@@ -501,16 +519,30 @@
 						   "boot_error_count", "panic_count";
 			};
 
+			rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+			};
+
 			m6_smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
 
+				/*
+				 * In automatic mode the SMC holds this fan at its F0Mn
+				 * minimum, even at 93 C under sustained full load
+				 * (t8152-j873-thermal.dtsi). It accepts a manual speed
+				 * from userspace and returns the fan to firmware control
+				 * when the request is dropped.
+				 */
 				fan-F0Ac {
 					apple,key-id = "F0Ac";
 					apple,fan-minimum = "F0Mn";
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
+					apple,fan-manual-control;
 					label = "Fan";
 				};
 			};
@@ -534,18 +566,6 @@
 #include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
-
-/* Retain the register view published by this board's live hardware capture. */
-&dwc3_0_dart {
-	reg = <0x4 0x3020000 0x0 0xc000>,
-	      <0x4 0x3040000 0x0 0xc000>;
-};
-
-/* Retain the register view published by this board's live hardware capture. */
-&dwc3_3_dart {
-	reg = <0x4 0x13020000 0x0 0xc000>,
-	      <0x4 0x13040000 0x0 0xc000>;
-};
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -672,6 +692,7 @@
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"
+#include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"

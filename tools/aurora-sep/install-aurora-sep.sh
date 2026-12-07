@@ -979,7 +979,7 @@ m3_air_default() {
 # out of the block. m1n1 then reads only the owner's 0, and arms a switch only
 # when it reads 1. The line stays when this script rewrites its block.
 m3_air_switch_off() {
-  m1n1_conf_without_switches | grep -qxF "${1%%=*}=0"
+  grep -qxF "${1%%=*}=0" <<<"$(m1n1_conf_without_switches)"
 }
 
 # The Air switches this Mac's owner switched off, separated by spaces.
@@ -3717,7 +3717,7 @@ kept_conf_turns_writes_off() {
   read_only_conf_is_ours "$MODPROBE_CONF" && return 1
   grep -qE '^[[:space:]]*options[[:space:]]+apple[-_]sep[[:space:]](.*[[:space:]])?(xart[-_]writes|provision[-_]keybag)=0+([[:space:]]|$)' \
     "$MODPROBE_CONF" 2>/dev/null || return 1
-  modinfo -F parm apple_sep 2>/dev/null | grep -qE '^(xart_writes|provision_keybag):'
+  grep -qE '^(xart_writes|provision_keybag):' <<<"$(modinfo -F parm apple_sep 2>/dev/null)"
 }
 
 # The driver provisions an identity keybag and writes to the enclave's
@@ -5921,7 +5921,7 @@ m3_privacy_check() { # TGZ SECRETS LIST
         found=1
       fi
     done
-    if LC_ALL=C grep -aoiE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' "$f" | grep -q .; then
+    if LC_ALL=C grep -qaiE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' "$f"; then
       echo "a MAC address in ${f#"$x/files/"}"
       found=1
     fi

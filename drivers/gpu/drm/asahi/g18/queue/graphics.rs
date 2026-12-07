@@ -1033,12 +1033,10 @@ impl G18ParameterBuffer {
         for (address, bytes) in [(a.page_list_low, self.inputs.page_list_bytes as usize),
             (a.metrics_low, METRICS_BYTES), (a.scene_scratch_low, SCENE_SCRATCH_BYTES),
             (a.discard_low, DISCARD_BYTES), (a.blocks_low, self.policy.blocks as usize * G18_PB_BLOCK_BYTES as usize)] {
-            let low = vm.translate_pages(address, bytes)?;
-            if vm.translate_pages(bias + address, bytes)? != low { return Err(EFAULT); }
-            pages += low.len();
+            pages += vm.verify_pages_match(address, vm, bias + address, bytes)?;
         }
         for object in [&self.state, &self.graph, &self.page_list, &self.metrics] {
-            uat.kernel_vm().translate_pages(object.iova(), object.logical_size)?;
+            uat.kernel_vm().verify_pages_mapped(object.iova(), object.logical_size)?;
         }
         Ok(pages)
     }

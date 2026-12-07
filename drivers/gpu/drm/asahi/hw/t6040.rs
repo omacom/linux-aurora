@@ -59,12 +59,17 @@ pub(crate) const CONFIG: Config = Config {
     m5: None,
     adopt_root_entries: false,
     fabric_bridge: false,
-    sleep_restart: false,
+    sleep_restart: true,
     // The firmware's per-slot recovery keys are not known for this build; recovery relies on
     // the firmware's own blame.
     recovery_slot_keys: None,
     // Userspace drives this GPU as a G16 part.
     gpu_generation: GpuGen::G16,
+    // Measured on a 20-core M4 Pro (firmware 25G83, m4.212): mesh draws of 1000 and 2048
+    // workgroups whose workgroups count themselves in and out with atomics never had more than
+    // 256 running at once, with 32 or 64 invocations and 0 to 28 KiB of shared memory each;
+    // 128-invocation workgroups peaked at 124-204.
+    max_mesh_workgroups: 256,
     // The macOS 26.6.2 boot firmware (iBoot mBoot-18000.161.10) loads the 25G83 GPU firmware.
     firmware: fw::variant::Firmware::Identified(&[fw::variant::Build {
         os_version: [26, 6, 2],

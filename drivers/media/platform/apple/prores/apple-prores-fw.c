@@ -95,7 +95,8 @@ int apr_parse_init(const struct apri_layout *layout, const u8 *data,
 	size_t pos = APRI_HEADER_SIZE;
 	u32 block_index;
 
-	if (!layout || !data || !init || size != layout->size)
+	if (!layout || !data || !init || size < APRI_HEADER_SIZE ||
+	    size != layout->size || layout->blocks > APRI_MAX_BLOCKS)
 		return -EINVAL;
 	if (memcmp(data, "APRI", 4) ||
 	    get_unaligned_le32(data + 4) != APRI_VERSION ||
@@ -109,6 +110,8 @@ int apr_parse_init(const struct apri_layout *layout, const u8 *data,
 		size_t entries_size, end;
 		u32 entry_index;
 
+		if (layout->counts[block_index] > APRI_MAX_COUNT)
+			return -EINVAL;
 		if (check_add_overflow(pos, (size_t)APRI_BLOCK_HEADER_SIZE, &end) ||
 		    end > size)
 			return -EINVAL;

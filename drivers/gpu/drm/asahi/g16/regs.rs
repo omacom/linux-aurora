@@ -148,9 +148,12 @@ pub(crate) struct Identity {
     pub(crate) version: u32,
     pub(crate) counts: u32,
     /// Raw enabled-core mask and its per-cluster split (10 bits each).
-    pub(crate) cores: u32,
-    pub(crate) core_masks: [u32; 2],
+    pub(crate) cores: u64,
+    pub(crate) core_masks: [u32; MAX_CLUSTERS],
 }
+
+/// Most clusters of a supported GPU.
+const MAX_CLUSTERS: usize = 4;
 
 /// Maximum number of fault banks across the supported SGX status windows.
 const MAX_FAULT_BANKS: usize = 8;
@@ -176,6 +179,24 @@ impl EngineState {
         self.status
     }
 }
+
+/// The enabled-core mask of each cluster in `cores`, [`super::hw::CLUSTER_BITS`] bits each.
+const fn cluster_masks(cores: u64) -> [u32; MAX_CLUSTERS] {
+    let bits = super::hw::CLUSTER_BITS;
+    let mut masks = [0; MAX_CLUSTERS];
+    let mut i = 0;
+    while i < MAX_CLUSTERS {
+        masks[i] = (cores >> (i as u32 * bits)) as u32 & ((1 << bits) - 1);
+        i += 1;
+    }
+    masks
+}
+// T6030, 9 and 10 cores; T6031, 40 cores.
+const _: () = assert!(matches!(cluster_masks(0xffdff), [0x1ff, 0x3ff, 0, 0]));
+const _: () = assert!(matches!(
+    cluster_masks(0xff_ffff_ffff),
+    [0x3ff, 0x3ff, 0x3ff, 0x3ff]
+));
 
 /// Fault-register snapshot taken while firmware is halted for recovery.
 #[derive(Copy, Clone, Default)]
@@ -258,16 +279,18 @@ impl Regs {
     }
 
     /// Reads the identification words and the enabled-core mask (after the AGX vote on 25G83).
-    pub(crate) fn identity(&self) -> Result<Identity> {
+    pub(crate) fn identity(&self, cfg: &super::Config) -> Result<Identity> {
         let version = self.res.sgx_read32_at(SGX_ID)?;
         let counts = self.res.sgx_read32_at(SGX_ID + 0x10)?;
-        let cores = self.res.sgx_read32_at(SGX_CORE + 0x1500)?;
-        let mask = (1u32 << super::hw::CLUSTER_BITS) - 1;
+        let mut cores = u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1500)?);
+        if cfg.core_slots() > u32::BITS {
+            cores |= u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1504)?) << u32::BITS;
+        }
         Ok(Identity {
             version,
             counts,
             cores,
-            core_masks: [cores & mask, (cores >> super::hw::CLUSTER_BITS) & mask],
+            core_masks: cluster_masks(cores),
         })
     }
 

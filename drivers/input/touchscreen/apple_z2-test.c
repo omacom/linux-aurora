@@ -13,8 +13,15 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/irq.h>
+#include <linux/irq_sim.h>
+#include <linux/kthread.h>
 #include <linux/property.h>
 #include <linux/sizes.h>
+#if IS_ENABLED(CONFIG_GPIOLIB)
+#include <linux/gpio/driver.h>
+#include <linux/gpio/machine.h>
+#endif
 
 /* Size of the receive buffer that apple_z2_probe() allocates */
 #define Z2_TEST_RX_SIZE		APPLE_Z2_RX_BUF_SIZE
@@ -70,10 +77,33 @@ struct z2_test_finger {
 
 struct z2_test_ctx {
 	struct apple_z2 z2;
+	struct device *parent;
 	struct input_handler handler;
 	struct input_handle handle;
 	struct software_node swnode;
 	struct property_entry props[8];
+
+	/* Simulated IRQ and reset GPIO for boot/shutdown lifecycle tests */
+	struct fwnode_handle *fwnode;
+	struct irq_domain *domain;
+	int virq;
+	bool irq_requested;
+	bool fire_irq_on_deassert;
+	int reset_val;
+#if IS_ENABLED(CONFIG_GPIOLIB)
+	struct gpio_chip gc;
+#endif
+
+	/* Concurrency detector for concurrent read_packet / IRQ tests */
+	struct task_struct *race_peer;
+	bool race_enabled;
+	bool race_triggered;
+	bool race_stop;
+	bool awaiting_pkt_read;
+	struct completion race_go;
+	struct completion race_done;
+	atomic_t tx_clobbered;
+	atomic_t interleaved_reads;
 
 	/* Touch report under construction */
 	u8 *msg;
@@ -125,6 +155,20 @@ static int z2_test_transfer_one(struct spi_controller *ctlr,
 		return -EIO;
 
 	if (tx && rx) {
+		u8 orig_counter = tx[1];
+
+		if (ctx->race_enabled) {
+			if (ctx->awaiting_pkt_read)
+				atomic_inc(&ctx->interleaved_reads);
+			if (!ctx->race_triggered) {
+				ctx->race_triggered = true;
+				ctx->awaiting_pkt_read = true;
+				complete(&ctx->race_go);
+				usleep_range(10000, 12000);
+			}
+			if (READ_ONCE(tx[1]) != orig_counter)
+				atomic_inc(&ctx->tx_clobbered);
+		}
 		/* Interrupt data command: answer with the pending length */
 		memset(rx, 0, xfer->len);
 		if (tx[0] == APPLE_Z2_CMD_READ_INTERRUPT_DATA &&
@@ -133,6 +177,7 @@ static int z2_test_transfer_one(struct spi_controller *ctlr,
 			put_unaligned_le16(ctx->pkt_wire_len, rx + 1);
 		}
 	} else if (rx) {
+		ctx->awaiting_pkt_read = false;
 		/* Packet read: only the packet's own bytes are written */
 		ctx->max_rx_len = max(ctx->max_rx_len, xfer->len);
 		memcpy(rx, ctx->pkt,
@@ -259,6 +304,10 @@ static struct z2_test_ctx *z2_test_setup(struct kunit *test,
 
 	parent = kunit_device_register(test, "apple-z2-kunit");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+	ctx->parent = parent;
+	KUNIT_ASSERT_EQ(test, devm_mutex_init(parent, &ctx->z2.io_lock), 0);
+	init_completion(&ctx->race_go);
+	init_completion(&ctx->race_done);
 
 	ctlr = devm_spi_alloc_host(parent, 0);
 	KUNIT_ASSERT_NOT_NULL(test, ctlr);
@@ -1244,6 +1293,358 @@ static void z2_fw_spi_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->nxfers, 3);
 }
 
+static void z2_test_teardown_irq(void *data)
+{
+	struct z2_test_ctx *ctx = data;
+
+	if (ctx->irq_requested)
+		free_irq(ctx->virq, &ctx->z2);
+	if (ctx->virq > 0)
+		irq_dispose_mapping(ctx->virq);
+	if (ctx->domain && !IS_ERR(ctx->domain))
+		irq_domain_remove_sim(ctx->domain);
+	if (ctx->fwnode)
+		irq_domain_free_fwnode(ctx->fwnode);
+}
+
+#if IS_ENABLED(CONFIG_GPIOLIB)
+static int z2_test_gpio_set(struct gpio_chip *gc, unsigned int offset,
+			    int value)
+{
+	struct z2_test_ctx *ctx = gpiochip_get_data(gc);
+
+	ctx->reset_val = !!value;
+	if (!value && ctx->fire_irq_on_deassert)
+		irq_set_irqchip_state(ctx->virq, IRQCHIP_STATE_PENDING, true);
+	return 0;
+}
+
+static int z2_test_gpio_dir_out(struct gpio_chip *gc, unsigned int offset,
+				int value)
+{
+	return z2_test_gpio_set(gc, offset, value);
+}
+
+static void z2_test_free_gpio(void *data)
+{
+	gpiochip_free_own_desc(data);
+}
+#endif
+
+static void z2_test_setup_hw(struct kunit *test, struct z2_test_ctx *ctx)
+{
+	ctx->fwnode = irq_domain_alloc_named_fwnode("apple-z2-kunit-irq");
+	KUNIT_ASSERT_NOT_NULL(test, ctx->fwnode);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, z2_test_teardown_irq,
+						  ctx), 0);
+	ctx->domain = irq_domain_create_sim(ctx->fwnode, 1);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->domain));
+	ctx->virq = irq_create_mapping(ctx->domain, 0);
+	KUNIT_ASSERT_GT(test, ctx->virq, 0);
+	KUNIT_ASSERT_EQ(test,
+			request_threaded_irq(ctx->virq, NULL, apple_z2_irq,
+					     IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					     "apple-z2-kunit", &ctx->z2), 0);
+	ctx->irq_requested = true;
+	ctx->z2.spidev->irq = ctx->virq;
+	spi_set_drvdata(ctx->z2.spidev, &ctx->z2);
+
+#if IS_ENABLED(CONFIG_GPIOLIB)
+	ctx->gc.label = "apple-z2-kunit-gpio";
+	ctx->gc.parent = ctx->parent;
+	ctx->gc.owner = THIS_MODULE;
+	ctx->gc.base = -1;
+	ctx->gc.ngpio = 1;
+	ctx->gc.direction_output = z2_test_gpio_dir_out;
+	ctx->gc.set = z2_test_gpio_set;
+	KUNIT_ASSERT_EQ(test,
+			devm_gpiochip_add_data(ctx->parent, &ctx->gc, ctx), 0);
+	ctx->z2.reset_gpio = gpiochip_request_own_desc(&ctx->gc, 0, "reset",
+						       GPIO_ACTIVE_HIGH,
+						       GPIOD_OUT_HIGH);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->z2.reset_gpio));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, z2_test_free_gpio,
+						  ctx->z2.reset_gpio), 0);
+#endif
+}
+
+/*
+ * Boot timeout must re-disable the IRQ and re-assert reset so probe failure
+ * or a subsequent resume does not leave the IRQ enabled and warn on re-enable.
+ */
+static void z2_boot_timeout_cleans_up(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+
+	z2_test_setup_hw(test, ctx);
+	ctx->fire_irq_on_deassert = false;
+
+	KUNIT_EXPECT_EQ(test, apple_z2_boot(&ctx->z2), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, ctx->z2.booted);
+#if IS_ENABLED(CONFIG_GPIOLIB)
+	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
+#endif
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->virq)));
+
+	/* A second boot attempt must not trigger an unbalanced IRQ enable. */
+	KUNIT_EXPECT_EQ(test, apple_z2_boot(&ctx->z2), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->virq)));
+#if IS_ENABLED(CONFIG_GPIOLIB)
+	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
+#endif
+}
+
+/*
+ * Calling shutdown after a failed boot (e.g. suspend/remove after failed
+ * resume) must not double-disable the IRQ and wedge the next boot.
+ */
+static void z2_shutdown_after_failed_boot_balanced(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_GPIOLIB))
+		kunit_skip(test, "requires CONFIG_GPIOLIB for reset-triggered IRQ");
+
+	z2_test_setup_hw(test, ctx);
+	ctx->z2.fw_name = "apple-z2-kunit/missing.bin";
+	ctx->fire_irq_on_deassert = true;
+
+	/* Boot receives its IRQ, then fails in firmware upload and cleans up. */
+	ret = apple_z2_boot(&ctx->z2);
+	KUNIT_ASSERT_LT(test, ret, 0);
+	KUNIT_ASSERT_NE(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->virq)));
+	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
+
+	/* Shutdown must not push IRQ disable depth to 2. */
+	apple_z2_shutdown(ctx->z2.spidev);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->virq)));
+
+	/* Next boot must still receive its IRQ rather than timing out. */
+	ret = apple_z2_boot(&ctx->z2);
+	KUNIT_EXPECT_NE(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->virq)));
+	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
+}
+
+static void z2_test_stop_race_peer(void *data)
+{
+	struct z2_test_ctx *ctx = data;
+
+	WRITE_ONCE(ctx->race_stop, true);
+	complete(&ctx->race_go);
+	kthread_stop(ctx->race_peer);
+}
+
+static int z2_test_irq_race_fn(void *data)
+{
+	struct z2_test_ctx *ctx = data;
+
+	wait_for_completion(&ctx->race_go);
+	if (!READ_ONCE(ctx->race_stop) && !kthread_should_stop()) {
+		apple_z2_irq(0, &ctx->z2);
+		complete(&ctx->race_done);
+	}
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
+	return 0;
+}
+
+/*
+ * A concurrent IRQ while apple_z2_read_packet() is active (such as right after
+ * firmware upload sets z2->booted = true) must not clobber tx_buf in flight or
+ * interleave SPI command/data phases.
+ */
+static void z2_read_packet_serializes_concurrent_irq(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+
+	ctx->z2.booted = true;
+	ctx->race_enabled = true;
+	z2_test_put_touch(ctx, 0, 3, APPLE_Z2_TOUCH_STARTED, 700, 300);
+	z2_test_queue_packet(ctx, 1, z2_test_wire_len(1));
+
+	ctx->race_peer = kthread_run(z2_test_irq_race_fn, ctx, "apple-z2-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->race_peer);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, z2_test_stop_race_peer,
+						  ctx),
+			0);
+
+	KUNIT_EXPECT_EQ(test, apple_z2_read_packet(&ctx->z2), 0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&ctx->race_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->tx_clobbered), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->interleaved_reads), 0);
+	KUNIT_EXPECT_GE(test, ctx->nxfers, 3);
+}
+
+static void z2_parse_negative_orientation(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+	static const struct {
+		u16 wire;
+		s32 expected;
+	} cases[] = {
+		{ 0xffff, -1 },
+		{ 0xf000, -4096 },
+		{ 0x8000, S16_MIN },
+		{ 0x7fff, S16_MAX },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct z2_test_finger f = {
+			.key = i + 1,
+			.state = APPLE_Z2_TOUCH_STARTED,
+			.x = 100 + i,
+			.y = 50 + i,
+			.orientation = cases[i].wire,
+		};
+		int slot;
+
+		z2_test_clear_log(ctx);
+		z2_test_put_finger(ctx, 0, &f);
+		z2_test_parse(ctx, 1, z2_test_msg_len(1));
+
+		slot = z2_test_slot_of(ctx, f.key);
+		KUNIT_ASSERT_GE(test, slot, 0);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    z2_test_slot_abs(ctx, slot,
+						     ABS_MT_ORIENTATION),
+				    cases[i].expected,
+				    "wire orientation %#x", cases[i].wire);
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      z2_test_has_event(ctx, EV_ABS,
+							ABS_MT_ORIENTATION,
+							cases[i].expected),
+				      "wire orientation %#x", cases[i].wire);
+	}
+}
+
+static void z2_fw_cal_blob_unaligned_odd(struct kunit *test)
+{
+	static const u8 cal5[] = { 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const u8 expected5[] = {
+		0x01, 0x30,			/* blob command */
+		0x02, 0x00,			/* 2 x 32-bit words */
+		0x56, 0x34, 0x12, 0x00,		/* address */
+		0x9e, 0x00,			/* header checksum */
+		0x00, 0x00,			/* header padding */
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x00, 0x00, 0x00,
+		0xff, 0x00, 0x00, 0x00,		/* data checksum */
+	};
+	static const struct z2_test_cfg cfg5 = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal = cal5,
+		.cal_len = sizeof(cal5),
+	};
+	struct z2_test_ctx *ctx = z2_test_setup(test, &cfg5);
+	size_t size = 0;
+	const u8 *blob;
+
+	/* Odd calibration length: must pad to 4 bytes and pass 16-bit SPI upload. */
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+	KUNIT_EXPECT_EQ(test, size, sizeof(expected5));
+	if (size == sizeof(expected5))
+		KUNIT_EXPECT_MEMEQ(test, blob, expected5, size);
+	kfree(blob);
+
+	KUNIT_EXPECT_EQ(test, z2_test_upload(ctx, "apple-z2-kunit/good.bin"),
+			0);
+	if (ctx->nxfers >= 6)
+		z2_test_expect_blob(test, ctx, 4, expected5,
+				    sizeof(expected5), 16);
+}
+
+static void z2_fw_cal_blob_unaligned_even(struct kunit *test)
+{
+	static const u8 cal6[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+	static const u8 expected6[] = {
+		0x01, 0x30,
+		0x02, 0x00,
+		0x56, 0x34, 0x12, 0x00,
+		0x9e, 0x00,
+		0x00, 0x00,
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00,
+		0x15, 0x00, 0x00, 0x00,
+	};
+	static const struct z2_test_cfg cfg6 = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal = cal6,
+		.cal_len = sizeof(cal6),
+	};
+	struct z2_test_ctx *ctx = z2_test_setup(test, &cfg6);
+	size_t size = 0;
+	const u8 *blob;
+
+	/* Even non-4-byte-aligned length: must still pad payload and checksum. */
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+	KUNIT_EXPECT_EQ(test, size, sizeof(expected6));
+	if (size == sizeof(expected6))
+		KUNIT_EXPECT_MEMEQ(test, blob, expected6, size);
+	kfree(blob);
+}
+
+struct z2_test_oversize_case {
+	const char *name;
+	size_t len;
+};
+
+static void z2_test_oversize_desc(const struct z2_test_oversize_case *c,
+				  char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+static const struct z2_test_oversize_case z2_test_cal_oversize[] = {
+	{ "max-plus-1", (size_t)U16_MAX * 4 + 1 },
+	{ "max-plus-4", (size_t)U16_MAX * 4 + 4 },
+};
+
+KUNIT_ARRAY_PARAM(z2_cal_oversize, z2_test_cal_oversize, z2_test_oversize_desc);
+
+static void z2_fw_cal_blob_oversize(struct kunit *test)
+{
+	const struct z2_test_oversize_case *c = test->param_value;
+	struct z2_test_cfg cfg = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal_len = c->len,
+	};
+	struct z2_test_ctx *ctx;
+	u8 *big;
+	size_t size = 0;
+	const u8 *blob;
+
+	big = kunit_kzalloc(test, c->len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, big);
+	cfg.cal = big;
+
+	ctx = z2_test_setup(test, &cfg);
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blob));
+	if (IS_ERR(blob))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(blob), -EINVAL);
+	else
+		kfree(blob);
+}
+
 static struct kunit_case apple_z2_test_cases[] = {
 	KUNIT_CASE(z2_parse_raw_layout),
 	KUNIT_CASE(z2_parse_touch_move_release),
@@ -1273,6 +1674,13 @@ static struct kunit_case apple_z2_test_cases[] = {
 	KUNIT_CASE(z2_fw_short_header),
 	KUNIT_CASE(z2_fw_missing),
 	KUNIT_CASE(z2_fw_spi_error),
+	KUNIT_CASE(z2_boot_timeout_cleans_up),
+	KUNIT_CASE(z2_shutdown_after_failed_boot_balanced),
+	KUNIT_CASE(z2_read_packet_serializes_concurrent_irq),
+	KUNIT_CASE(z2_parse_negative_orientation),
+	KUNIT_CASE(z2_fw_cal_blob_unaligned_odd),
+	KUNIT_CASE(z2_fw_cal_blob_unaligned_even),
+	KUNIT_CASE_PARAM(z2_fw_cal_blob_oversize, z2_cal_oversize_gen_params),
 	{}
 };
 

@@ -11,6 +11,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 
 #[macro_use]
 mod ratelimit;
+mod apfs_read;
 mod attach;
 mod bio;
 mod catacomb;
@@ -29,8 +30,10 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
+mod ready;
 mod refkey;
 mod refkey_seal;
 mod registration;
@@ -38,9 +41,11 @@ mod rxring;
 mod sbio;
 mod scrd;
 mod sensor;
+mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
+mod srep;
 mod sks;
 mod sse;
 mod stac;
@@ -52,6 +57,8 @@ mod xarm;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+use ready::Bringup as _;
 
 use kernel::{
     bindings,
@@ -144,9 +151,16 @@ const LATE_ATTACH_DEFERS: u32 = 3;
 // result is still wanted.
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
 
-// J700 traces show the key-store endpoint arriving around 43 s after boot,
-// well after the first infrastructure endpoints. The wait exits promptly on
-// other machines when their key store becomes ready.
+// How long the bring-up waits for the key store to be advertised, and a
+// trusted-key caller for the bring-up to end. Both waits end on the event
+// itself (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never
+// waits this long; on expiry the key store counts as absent and callers get
+// an error. The bound covers a J700 that advertised the key store about 43 s
+// after boot (commit fdcf9537f07b), about twice that. Regular-root boots now
+// see it within 2 s of attach on every Mac; why the J700 was that slow, and
+// whether an early (initrd) load still is, is open:
+// https://github.com/aurora-silicon/linux/issues/2323. A trusted-key caller
+// waits inside key_construction_mutex: see issue 2313.
 const EXCHANGE_TIMEOUT_MS: time::Msecs = 90000;
 
 const PHASE_ATTACH: u32 = 0;
@@ -326,16 +340,66 @@ pub(crate) struct PatchLoaded(());
 
 pub(crate) struct ParametersApplied(());
 
-pub(crate) struct CalibrationBlob(kernel::firmware::Firmware);
+/// A per-device sensor record (the calibration or the signed root key): the
+/// packaged file, or this Mac's own factory record.
+pub(crate) enum SensorRecord {
+    Packaged(kernel::firmware::Firmware),
+    Factory(KVVec<u8>),
+}
 
-impl CalibrationBlob {
-    fn new(fw: kernel::firmware::Firmware) -> CalibrationBlob {
-        CalibrationBlob(fw)
-    }
-
+impl SensorRecord {
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.0.data()
+        match self {
+            SensorRecord::Packaged(fw) => fw.data(),
+            SensorRecord::Factory(bytes) => bytes,
+        }
     }
+}
+
+/// This Mac's factory sensor records, or why they cannot be used.
+type FactoryRecords = core::result::Result<sensor_factory::Records<KVVec<u8>>, apfs_read::Refusal>;
+
+/// The iBoot System Container's block device, opened read-only.
+struct FactoryDisk(shim::StoreFile);
+
+impl apfs_read::Media for FactoryDisk {
+    type Buf = KVVec<u8>;
+
+    fn size(&self) -> apfs_read::Read<u64> {
+        self.0.size().map_err(|_| apfs_read::Refusal::Io)
+    }
+
+    fn buffer(&self, len: usize) -> apfs_read::Read<KVVec<u8>> {
+        let mut buf = KVVec::new();
+        buf.resize(len, 0, GFP_KERNEL)
+            .map_err(|_| apfs_read::Refusal::NoMemory)?;
+        Ok(buf)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> apfs_read::Read<()> {
+        self.0
+            .read_exact(offset, buf)
+            .map_err(|_| apfs_read::Refusal::Io)
+    }
+}
+
+/// A kernel-owned copy of one factory record, for a single sensor request.
+fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
+    let mut copy = KVVec::new();
+    copy.extend_from_slice(bytes, GFP_KERNEL)
+        .map_err(|_| apfs_read::Refusal::NoMemory)?;
+    Ok(copy)
+}
+
+/// Reads this Mac's factory sensor records from the container the xART
+/// store also uses, never writing to it. The container must hold this
+/// boot's volume group; `root_key` adds the signed root key.
+fn read_factory_records(root_key: bool) -> FactoryRecords {
+    let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
+        .map_err(|_| apfs_read::Refusal::Unavailable)?;
+    let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
+    sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
 }
 
 struct EnrolMaterial {
@@ -468,24 +532,20 @@ static_assert!(ENROL_STATUS_RETRY != ENROL_STATUS_SENSOR);
 // this, so the stages cannot run out before the budget does.
 const ENROL_MAX_CAPTURES: u32 = 36;
 
-const ENROL_POLL_MS: u32 = 2;
-
-// Interrupt-driven capture blocks on the data-ready line rather than polling
-// SPI status. This is the maximum a single wait blocks before re-reading status
-// as a backstop; the interrupt wakes it far sooner when a frame is ready.
+// Capture blocks on the sensor's data-ready interrupt. This is the longest a
+// single wait blocks before status is read again, which bounds a missed edge;
+// the interrupt wakes it as soon as the sensor has something.
 const ENROL_IRQ_WAIT_MS: u32 = 250;
 
 const ENROL_CAPTURE_TIMEOUT_MS: u32 = 60_000;
-const ENROL_POLL_ATTEMPTS: u32 = ENROL_CAPTURE_TIMEOUT_MS / ENROL_POLL_MS;
-static_assert!(ENROL_POLL_ATTEMPTS * ENROL_POLL_MS == ENROL_CAPTURE_TIMEOUT_MS);
 
 // How long the next capture waits for the last touch's finger to be lifted
 // before it arms anyway: as long as a capture waits for a finger.
 const LIFT_WAIT_MS: u32 = ENROL_CAPTURE_TIMEOUT_MS;
 
-// The backstop interval of that wait. The sensor's interrupt wakes it at the
+// The longest one wait of that blocks on the interrupt, which wakes it at the
 // lift; this bounds a missed edge (macOS arms within 2 ms of the lift).
-const LIFT_POLL_MS: u32 = 20;
+const LIFT_IRQ_WAIT_MS: u32 = 20;
 
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
@@ -715,9 +775,17 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
+
+    // This Mac's factory sensor records, read at most once per boot and only
+    // when a packaged file is missing.
+    #[pin]
+    factory_records: Mutex<Option<FactoryRecords>>,
 
     enrol_open: Atomic<bool>,
 
@@ -856,15 +924,30 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
     // What discovery said about the endpoints the driver checks and sends
-    // nothing to (see `sse`, `hibe`, `skdl`).
+    // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
     sse_layout: Atomic<u32>,
     hibe_named: Atomic<bool>,
     hibe_layout: Atomic<u32>,
     skdl_named: Atomic<bool>,
     skdl_layout: Atomic<u32>,
+    srep_named: Atomic<bool>,
+    srep_layout: Atomic<u32>,
     #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
@@ -1238,8 +1321,10 @@ impl SepData {
                 capture_refusal_logged: Atomic::new(false),
                 sensor_calibrated: Atomic::new(false),
                 sensor_key_loaded: Atomic::new(false),
+                factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
@@ -1286,12 +1371,20 @@ impl SepData {
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
                 hibe_layout: Atomic::new(0),
                 skdl_named: Atomic::new(false),
                 skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -2496,7 +2589,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2588,7 +2685,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2596,7 +2693,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2607,7 +2704,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2621,7 +2718,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 
@@ -3181,8 +3278,8 @@ impl SepData {
                 now
             );
             diag::attach(false);
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
         dev_info_ratelimited!(
@@ -3203,8 +3300,8 @@ impl SepData {
                 "xarm: out-of-line buffer registration failed ({:?}); the persistent-state exchange cannot run\n",
                 e
             );
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
 
@@ -3243,32 +3340,44 @@ impl SepData {
             }
         }
 
-        if this.keystore_only.load(Relaxed) {
-            this.run_keystore_bringup();
-            diag::keystore_ended();
+        let keystore_only = this.keystore_only.load(Relaxed);
+        let keystore_open = if keystore_only {
+            this.run_keystore_bringup()
         } else {
-            this.run_bringup();
-            diag::bringup_ended();
-        }
+            this.run_bringup()
+        };
+        // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
+        // send nothing at boot on macOS; `skdl` has no Linux receipt or
+        // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
+        // `PHASE_READY` store, see `ready`. The summary reads the key-store
+        // state `finish_bringup()` sets, so it follows the store.
+        ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
-        this.finish_bringup();
         // As macOS does once the enclave is up.
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
         Self::queue_pnon_digest(this.clone());
-        // As macOS does at boot, these are checked and sent nothing.
-        this.sse_attach();
-        this.hibe_attach();
-        this.skdl_attach();
         Self::arm_settle(this);
     }
 
-    // Publish completion under the same lock that trusted consumers wait on.
-    // PHASE_READY ends discovery/initialisation; it is not proof of success.
-    fn finish_bringup(&self) {
-        let _guard = self.endpoints.lock();
-        self.phase.store(PHASE_READY, Relaxed);
-        self.trusted_ready.notify_all();
+    /// Finalizes per-endpoint diagnostics when bring-up ends early (no
+    /// endpoints advertised or `xarm` OOL registration failed) so sysfs does
+    /// not stay in `"pending"` for the rest of the boot.
+    fn finalize_failed_bringup_endpoints(&self) {
+        diag::stac(if self.endpoint_present(stac::EP_STAC) {
+            diag::Stac::Failed
+        } else {
+            diag::Stac::Absent
+        });
+        diag::pnon(
+            if self.endpoint_present(pnon::EP_PNON) {
+                diag::Pnon::Failed
+            } else {
+                diag::Pnon::Absent
+            },
+            None,
+        );
+        self.attach_idle_endpoints();
     }
 
     /// Completes the original attach without sending a second registration.
@@ -3285,9 +3394,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3301,16 +3415,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
@@ -3335,9 +3454,26 @@ impl SepData {
         Ok(())
     }
 
-    /// Trusted-key callbacks can run as soon as probe publishes the source,
-    /// while endpoint discovery and key-store initialisation are still running.
-    /// Wait only in those consumers, leaving bringup free to establish the key.
+    /// Non-blocking readiness check for trusted-key callbacks (`tk_get_random`,
+    /// `tk_seal`, `tk_unseal`). Those run under the keyring core's global
+    /// `key_construction_mutex`, so they must fail fast with `EAGAIN` while
+    /// bring-up is still running (or the enclave is transiently gated for
+    /// sleep) instead of stalling every other key instantiation on the machine.
+    pub(crate) fn check_trusted_ready(&self) -> Result<()> {
+        let guard = self.endpoints.lock();
+        trusted::ready_state(
+            self.shutting_down.load(Relaxed),
+            self.phase.load(Acquire),
+            guard.eps.iter().any(|e| e.id == proto::EP_SKS),
+            self.sks_initialized.load(Acquire),
+            self.sleep_gate(),
+        )
+    }
+
+    /// Waits for endpoint discovery and key-store initialisation to finish.
+    /// Only for callers outside `key_construction_mutex` (sysfs
+    /// `complete_attach` and `/dev/sep-key` ioctls); trusted-key callbacks
+    /// must use [`Self::check_trusted_ready`].
     pub(crate) fn wait_for_trusted_ready(&self) -> Result<()> {
         let mut remaining = time::msecs_to_jiffies(EXCHANGE_TIMEOUT_MS);
         let mut guard = self.endpoints.lock();
@@ -3345,12 +3481,12 @@ impl SepData {
             if self.shutting_down.load(Relaxed) {
                 return Err(ENODEV);
             }
-            if self.phase.load(Relaxed) == PHASE_READY {
+            if self.phase.load(Acquire) == PHASE_READY {
                 // A completed but failed attach must not look ready.
                 if !guard.eps.iter().any(|e| e.id == proto::EP_SKS) {
                     return Err(ENODEV);
                 }
-                if !self.sks_initialized.load(Relaxed) {
+                if !self.sks_initialized.load(Acquire) {
                     return Err(EIO);
                 }
                 return Ok(());
@@ -3405,6 +3541,8 @@ impl SepData {
 
             skdl::EP_SKDL => self.on_skdl(msg),
 
+            srep::EP_SREP => self.on_srep(msg),
+
             proto::EP_BOOT => self.on_boot(msg),
 
             ep => {
@@ -3446,38 +3584,57 @@ impl SepData {
     }
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
-        let mut table = self.endpoints.lock();
-        match f.ty {
-            proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
-                let _ = table.slot(f.param);
-                self.stac_discovered(&f);
-                self.hdcp_discovered(&f);
-                self.pnon_discovered(&f);
-                self.sse_discovered(&f);
-                self.hibe_discovered(&f);
-                self.skdl_discovered(&f);
-                diag::endpoints(table.eps.len());
-                if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                    diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+        let mut late_ep = None;
+        {
+            let mut table = self.endpoints.lock();
+            match f.ty {
+                proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
+                    let _ = table.slot(f.param);
+                    self.stac_discovered(&f);
+                    self.hdcp_discovered(&f);
+                    self.pnon_discovered(&f);
+                    self.sse_discovered(&f);
+                    self.hibe_discovered(&f);
+                    self.skdl_discovered(&f);
+                    self.srep_discovered(&f);
+                    diag::endpoints(table.eps.len());
+                    if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
+                        diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+                    }
+                    late_ep =
+                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
+                    // One summary line follows at the end of the bring-up, and
+                    // diag/endpoint_names lists them; keep the per-message trace
+                    // at debug level.
+                    dev_dbg!(
+                        self.dev,
+                        "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                        f.param,
+                        f.ty,
+                        msg.msg0,
+                        table.eps.len()
+                    );
                 }
-                // One summary line follows at the end of the bring-up, and
-                // diag/endpoint_names lists them; keep the per-message trace
-                // at debug level.
-                dev_dbg!(
-                    self.dev,
-                    "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
-                    f.param,
-                    f.ty,
-                    msg.msg0,
-                    table.eps.len()
-                );
+                ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
-            ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
+        }
+        // Refresh attach-only endpoint diagnostics if discovery arrived after
+        // bring-up settled (with `self.endpoints` released).
+        match late_ep {
+            Some(sse::EP_SSE) => self.sse_attach(),
+            Some(hibe::EP_HIBE) => self.hibe_attach(),
+            Some(skdl::EP_SKDL) => self.skdl_attach(),
+            Some(srep::EP_SREP) => self.srep_attach(),
+            _ => {}
         }
     }
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
@@ -3685,6 +3842,35 @@ unsafe extern "C" fn hwrng_read_trampoline(
     // SAFETY: per the contract above.
     let this = unsafe { &*ctx.cast::<SepData>() };
     this.hwrng_fill(data.cast::<u8>(), max, wait)
+}
+
+impl ready::Bringup for SepData {
+    fn attach_idle_endpoints(&self) {
+        self.sse_attach();
+        self.hibe_attach();
+        self.skdl_attach();
+        self.srep_attach();
+    }
+
+    // Publish completion under the same lock that trusted consumers inspect.
+    // PHASE_READY ends discovery/initialisation; it is not proof of success.
+    // Store PHASE_READY before diag/keystore leaves "unknown" (and wakes
+    // poll() waiters) and before waking wait_for_trusted_ready() callers so
+    // userspace that waits on diag/keystore immediately sees the finished
+    // bring-up instead of racing into -EAGAIN.
+    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
+        let _guard = self.endpoints.lock();
+        self.phase.store(PHASE_READY, Release);
+        if keystore_open {
+            diag::keystore_open();
+        }
+        if keystore_only {
+            diag::keystore_ended();
+        } else {
+            diag::bringup_ended();
+        }
+        self.trusted_ready.notify_all();
+    }
 }
 
 impl MailCallback for SepData {

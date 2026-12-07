@@ -407,6 +407,133 @@ static void ave_cmp420_hw_cbcr(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, c + 64 * i, t_hw_c_pairs[i], 64);
 }
 
+/*
+ * Luma mode 7 does not carry its payload length in the metadata byte, so
+ * encountering it loses payload sync for the remainder of the storage tile.
+ */
+static void ave_cmp420_y_mode7_desync(struct kunit *test)
+{
+	struct ave_cmp420_stats ys, cs;
+	struct t_pic t;
+	u8 *again, *ymeta, *ybody;
+
+	t_pic_init(test, &t, 32, 32, 32);
+	again = t_alloc(test, t.g.bytes);
+	ymeta = t.surf + t.g.y_meta;
+	ybody = t_ybody(&t, 0, 0);
+
+	/* Solid block 0 (0x33), then mode 7 (0xe0), then 30 solids (0x55). */
+	memset(ymeta, 0x60, 32);
+	ymeta[1] = 0xe0;
+	memset(ybody, 0x55, 1024);
+	ybody[0] = 0x33;
+	memset(t.surf + t.g.c_meta, 0x01, 8);
+
+	ave_cmp420_unpack(&t.g, t.surf, t.out, t.out + t.luma, t.stride, &ys, &cs);
+	KUNIT_EXPECT_EQ(test, ys.solid, 1U);
+	KUNIT_EXPECT_EQ(test, ys.other, 31U);
+	KUNIT_EXPECT_EQ(test, ys.raw, 0U);
+	KUNIT_EXPECT_EQ(test, ys.coded, 0U);
+	KUNIT_EXPECT_EQ(test, ys.tiles_other, 1U);
+
+	ave_cmp420_pack(&t.g, again, t.out, t.out + t.luma, t.stride);
+	for (u32 j = 0; j < 32; j++)
+		KUNIT_EXPECT_EQ(test, again[j], 0x33);
+	for (u32 j = 32; j < 1024; j++)
+		KUNIT_EXPECT_EQ(test, again[j], AVE_CMP420_Y_MARK);
+
+	/* Mode 7 (0xff) in slot 0 followed by raw blocks marks the whole tile. */
+	memset(ymeta, 0x1f, 32);
+	ymeta[0] = 0xff;
+	ave_cmp420_unpack(&t.g, t.surf, t.out, t.out + t.luma, t.stride, &ys, &cs);
+	KUNIT_EXPECT_EQ(test, ys.other, 32U);
+	KUNIT_EXPECT_EQ(test, ys.raw, 0U);
+	KUNIT_EXPECT_EQ(test, ys.solid, 0U);
+	KUNIT_EXPECT_EQ(test, ys.coded, 0U);
+}
+
+/*
+ * Coded luma and CbCr blocks whose decoded bit width exceeds the metadata
+ * byte length must be rejected as other/marked without losing payload sync
+ * for subsequent blocks in the tile.
+ */
+static void ave_cmp420_coded_truncated(struct kunit *test)
+{
+	struct ave_cmp420_stats ys, cs;
+	struct t_pic t;
+	u8 *again, *ymeta, *ybody, *cmeta, *cbody;
+
+	t_pic_init(test, &t, 32, 32, 32);
+	again = t_alloc(test, t.g.bytes);
+	ymeta = t.surf + t.g.y_meta;
+	ybody = t_ybody(&t, 0, 0);
+	cmeta = t.surf + t.g.c_meta;
+	cbody = t_cbody(&t, 0, 0);
+
+	/*
+	 * Luma slot 0: mode 0, n = 1 byte (8 bits < 43 minimum bits),
+	 * followed by 31 solid blocks (0x42).
+	 * CbCr slot 0: Cb direct, n = 1 byte (8 bits < 30-bit header),
+	 * followed by 7 solid blocks (0x44, 0xbb).
+	 */
+	memset(ymeta, 0x60, 32);
+	ymeta[0] = 0x00;
+	memset(ybody, 0x42, 1024);
+	ybody[0] = 0x00;
+
+	memset(cmeta, 0x01, 8);
+	cmeta[0] = 0x00;
+	cbody[0] = 0x00;
+	for (u32 i = 0; i < 7; i++) {
+		cbody[1 + 2 * i] = 0x44;
+		cbody[1 + 2 * i + 1] = 0xbb;
+	}
+
+	ave_cmp420_unpack(&t.g, t.surf, t.out, t.out + t.luma, t.stride, &ys, &cs);
+	KUNIT_EXPECT_EQ(test, ys.coded, 0U);
+	KUNIT_EXPECT_EQ(test, ys.other, 1U);
+	KUNIT_EXPECT_EQ(test, ys.solid, 31U);
+	KUNIT_EXPECT_EQ(test, cs.coded, 0U);
+	KUNIT_EXPECT_EQ(test, cs.other, 1U);
+	KUNIT_EXPECT_EQ(test, cs.solid, 7U);
+
+	ave_cmp420_pack(&t.g, again, t.out, t.out + t.luma, t.stride);
+	for (u32 j = 0; j < 32; j++) {
+		KUNIT_EXPECT_EQ(test, again[j], AVE_CMP420_Y_MARK);
+		KUNIT_EXPECT_EQ(test, again[32 + j], 0x42);
+		KUNIT_EXPECT_EQ(test, again[t.g.c + 2 * j], AVE_CMP420_CB_MARK);
+		KUNIT_EXPECT_EQ(test, again[t.g.c + 2 * j + 1], AVE_CMP420_CR_MARK);
+		KUNIT_EXPECT_EQ(test, again[t.g.c + 64 + 2 * j], 0x44);
+		KUNIT_EXPECT_EQ(test, again[t.g.c + 64 + 2 * j + 1], 0xbb);
+	}
+
+	/*
+	 * Near-boundary check:
+	 * - Luma mode 0, has_bias=0, width=2 (bits 3..1 == 1) needs
+	 *   1 + 3 + 8 + 31 * 2 = 74 bits (10 bytes): 9 bytes fails, 10 passes.
+	 * - CbCr flags=0, w0=1, w1=1 (both direct) needs
+	 *   8 + 3 + 3 + 8 + 8 + 31 * 2 = 92 bits (12 bytes): 11 fails, 12 passes.
+	 */
+	memset(ybody, 0x00, 1024);
+	ybody[0] = 0x02; /* has_bias=0, width-1=1 -> w=2 */
+	ymeta[0] = 0x08; /* n = 9 bytes (72 bits < 74) */
+	memset(cbody, 0x00, 512);
+	cmeta[0] = 0x0a; /* n = 11 bytes (88 bits < 92) */
+	ave_cmp420_unpack(&t.g, t.surf, t.out, t.out + t.luma, t.stride, &ys, &cs);
+	KUNIT_EXPECT_EQ(test, ys.coded, 0U);
+	KUNIT_EXPECT_EQ(test, ys.other, 1U);
+	KUNIT_EXPECT_EQ(test, cs.coded, 0U);
+	KUNIT_EXPECT_EQ(test, cs.other, 1U);
+
+	ymeta[0] = 0x09; /* n = 10 bytes (80 bits >= 74) */
+	cmeta[0] = 0x0b; /* n = 12 bytes (96 bits >= 92) */
+	ave_cmp420_unpack(&t.g, t.surf, t.out, t.out + t.luma, t.stride, &ys, &cs);
+	KUNIT_EXPECT_EQ(test, ys.coded, 1U);
+	KUNIT_EXPECT_EQ(test, ys.other, 0U);
+	KUNIT_EXPECT_EQ(test, cs.coded, 1U);
+	KUNIT_EXPECT_EQ(test, cs.other, 0U);
+}
+
 static void ave_cmp420_bounds(struct kunit *test)
 {
 	static const u32 sizes[][2] = {
@@ -452,6 +579,8 @@ static struct kunit_case ave_cmp420_cases[] = {
 	KUNIT_CASE(ave_cmp420_round_trip),
 	KUNIT_CASE(ave_cmp420_hw_blocks),
 	KUNIT_CASE(ave_cmp420_hw_cbcr),
+	KUNIT_CASE(ave_cmp420_y_mode7_desync),
+	KUNIT_CASE(ave_cmp420_coded_truncated),
 	KUNIT_CASE(ave_cmp420_bounds),
 	{}
 };

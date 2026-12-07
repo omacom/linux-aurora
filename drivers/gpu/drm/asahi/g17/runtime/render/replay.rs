@@ -15,7 +15,13 @@ impl super::RenderState {
     pub(in crate::g17) fn owner_render_state(&self, owner: u64, generation: u64) -> (bool, bool) {
         let mut executed = false;
         let mut live = false;
-        for pair in self.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref()) {
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(pair) = self.entries[slot].as_ref().and_then(|entry| entry.pair.as_ref()) else {
+                continue;
+            };
             if pair.owner() != Some(owner) {
                 continue;
             }
@@ -24,30 +30,93 @@ impl super::RenderState {
         }
         (executed, live)
     }
+    fn entry_parked_through(entry: &super::Entry, owner: u64, through: Option<u64>) -> bool {
+        if let Some(pair) = entry.pair.as_ref() {
+            pair.owner() == Some(owner) && pair.replay_through(through)
+        } else if let Some((borrowed_owner, sequence)) = entry.borrowed_replay {
+            borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)
+        } else {
+            false
+        }
+    }
+
     /// A parked render of the owner precedes a command waiting through `through`.
     pub(in crate::g17) fn owner_parked_through(&self, owner: u64, through: Option<u64>) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.pair.as_ref())
-            .any(|pair| pair.owner() == Some(owner) && pair.replay_through(through))
+        if through.is_none() {
+            return false;
+        }
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot]
+                .as_ref()
+                .is_some_and(|entry| Self::entry_parked_through(entry, owner, through))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A parked render of the owner on a sibling slot precedes `through` (either wait frontier).
+    pub(in crate::g17) fn owner_parked_other_through(
+        &self,
+        owner: u64,
+        slot: usize,
+        through: Option<u64>,
+        tiling_through: Option<u64>,
+    ) -> bool {
+        if through.is_none() && tiling_through.is_none() {
+            return false;
+        }
+        let mut mask = self.populated_mask & !(1u64 << slot);
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[index].as_ref().is_some_and(|entry| {
+                Self::entry_parked_through(entry, owner, through)
+                    || Self::entry_parked_through(entry, owner, tiling_through)
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether any pair holds a group parked for replay.
     pub(in crate::g17) fn replay_parked(&self) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.pair.as_ref())
-            .any(|pair| pair.replay_front().is_some())
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot].as_ref().is_some_and(|entry| {
+                entry
+                    .pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.replay_front().is_some())
+                    || entry.borrowed_replay.is_some()
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::g17) fn replay_polling(&self) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.pair.as_ref())
-            .any(|pair| pair.replay_polling())
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot]
+                .as_ref()
+                .and_then(|entry| entry.pair.as_ref())
+                .is_some_and(|pair| pair.replay_polling())
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -61,9 +130,15 @@ impl Firmware {
         if crate::g17::recovery::Memory::recovery_state(&self.init)? != 0 {
             return Ok(());
         }
-        for slot in 0..self.queues.render.entries.len() {
-            // Publish the parked groups front first; a pause keeps the rest parked.
-            while self.replay_render_front(slot, deferred)? {}
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for slot in 0..self.queues.render.entries.len() {
+                // Publish the parked groups front first; a pause keeps the rest parked.
+                while self.replay_render_front(slot, deferred)? {
+                    progressed = true;
+                }
+            }
         }
         Ok(())
     }
@@ -100,6 +175,16 @@ impl Firmware {
         if busy {
             return Ok(false);
         }
+        // Defer while a covered sibling predecessor of the same owner is still parked on
+        // another slot so republication resolves its replacement kick into `render_prefix`.
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            slot,
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
+            return Ok(false);
+        }
         if closed || packet.cancel_requested() || !packet.context.is_current() {
             self.with_render(slot, |pair, _| {
                 pair.fail_replay(ECANCELED, &mut |event| deferred.push(event))
@@ -109,6 +194,18 @@ impl Firmware {
         if packet.completion.status().get() != 0 {
             self.with_render(slot, |pair, _| {
                 pair.fail_replay(EIO, &mut |event| deferred.push(event))
+            })?;
+            return Ok(false);
+        }
+        // Fail before preparing or publishing if a producer's fence already
+        // signalled an error (for example a dropped compute replay); defer if
+        // a host input fence is still pending.
+        if let Err(error) = packet.check_replay_dependencies() {
+            if error == EBUSY || error == EAGAIN {
+                return Ok(false);
+            }
+            self.with_render(slot, |pair, _| {
+                pair.fail_replay(error, &mut |event| deferred.push(event))
             })?;
             return Ok(false);
         }
@@ -127,8 +224,9 @@ impl Firmware {
             let alloc = Allocator {
                 dev: &dev,
                 uat: &uat,
+                client: None,
             };
-            pair.prepare(&alloc, &packet, addresses)
+            pair.prepare(&alloc, &packet, addresses, 0)
         });
         match prepared {
             Ok(()) => {}

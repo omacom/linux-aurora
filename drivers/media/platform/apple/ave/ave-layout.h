@@ -210,6 +210,10 @@ struct ave_start_layout {
 	u32 h264_pixel_packing;
 	u32 h264_transform_mode;
 	u32 h264_skip_mode;
+	/* H.264 motion lambdas. Zero leaves inter mode decision unweighted. */
+	u32 h264_me_fullpel_lambda;
+	u32 h264_md_inter_lambda;
+	u32 h264_md_intra_lambda;
 	u32 h264_input_bit_depth;
 	u32 h264_parameter_set_count;
 	u32 h264_slice_map_count;
@@ -290,6 +294,7 @@ struct ave_start_layout {
 	u32 hevc_sps_scaling_enabled;
 	u32 hevc_sps_sao;
 	u32 hevc_sps_tmvp;
+	u32 hevc_vui;
 	u32 hevc_sps_fw_header;
 	u32 hevc_sps_header_len;
 	u32 hevc_pps_extra_slice_bits;
@@ -382,6 +387,14 @@ struct ave_fw_layout {
 	u8 process_subtype, max_slots, mcc_dsid;
 	u8 max_sessions;
 	u32 codec_state_bytes[2];
+	/*
+	 * Encode settings of this firmware, checked on one SoC; abi.rst says
+	 * which and against what.
+	 */
+	/* H.264 P pictures are references; inter decisions are weighted. */
+	bool h264_inter;
+	/* CBR and VBR run the 6070 firmware rate controller (mode 1). */
+	bool rate_control;
 	bool counted;
 	/*
 	 * A counted layout normally runs only 30 fps sessions with B-frames
@@ -396,6 +409,7 @@ extern const struct ave_fw_layout ave_layout_9003_78_0;
 extern const struct ave_fw_layout ave_layout_6070_11_1;
 /* Not selectable until its loader TEXT CRC is measured and qualified. */
 extern const struct ave_fw_layout ave_layout_26a428, ave_layout_26b123;
+extern const struct ave_fw_layout ave_layout_t6050_26b123;
 const struct ave_fw_layout *ave_layout_for_crc(u32 crc);
 
 #endif

@@ -30,11 +30,8 @@ const CONTEXT_SIZE: usize = 0x20000;
 const REGION_A_SIZE: usize = core::mem::size_of::<abi::RegionA>();
 const REGION_C_SIZE: usize = 0x1000;
 
-const COMPUTE_BLOCKS_MAPPED: usize = 22;
-const COMPUTE_BLOCKS_POPULATED: usize = 21;
 const COMPUTE_CONTROL_BLOCKS: u32 = 25;
 const COMPUTE_CONTROL_CURSOR: u32 = 0x18;
-const COMPUTE_RUN_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 /// A borrowed completion slot. Read the identity before requesting its timestamps;
 /// unrelated QIDs need only the control word. Each access is an aligned live load.
@@ -80,40 +77,30 @@ impl ComputeCompletion<'_> {
     }
 }
 
-/// Unpublished device-wide compute backing, prepared without the device mutex. The cache
-/// identity belongs to this allocation, not to any one physical queue or client VM.
+/// The device-wide compute pool's installation, prepared without the device mutex. Its identity
+/// tells which client VMs were readied for it; it belongs to this installation, not to any one
+/// physical queue or client VM.
+///
+/// The pool's control names a page list, a run list and blocks at fixed lower addresses. Only
+/// client VMs ever mapped them, read-write in every VM that ran compute, so one client could
+/// rewrite what every compute queue allocates from. On the A18 Pro neither the firmware nor the
+/// GPU used them there: the control's counters never moved. Nothing maps or backs them now.
 pub(super) struct ComputeShared {
     id: u64,
-    pages: KernelObject,
-    runs: KernelObject,
-    blocks: KVec<KernelObject>,
 }
 
 impl ComputeShared {
-    pub(super) fn new(alloc: &super::object::Allocator<'_>) -> Result<Self> {
-        let pages =
-            KernelObject::backing(alloc.dev, low::RENDER_PAGE_LIST_SIZE, CpuMap::WriteCombined)?;
-        let runs =
-            KernelObject::backing(alloc.dev, low::RENDER_RUN_LIST_SIZE, CpuMap::WriteCombined)?;
-        let mut blocks = KVec::with_capacity(COMPUTE_BLOCKS_MAPPED, GFP_KERNEL)?;
-        for _ in 0..COMPUTE_BLOCKS_MAPPED {
-            blocks.push(
-                KernelObject::backing(alloc.dev, abi::FREE_LIST_BLOCK_SIZE, CpuMap::WriteCombined)?,
-                GFP_KERNEL,
-            )?;
-        }
-        let id = u64::from(super::ids::OBJECTS.object()?);
+    pub(super) fn new() -> Result<Self> {
         Ok(Self {
-            id,
-            pages,
-            runs,
-            blocks,
+            id: u64::from(super::ids::OBJECTS.object()?),
         })
     }
 }
 
 /// A device-global scheduler, retained independently of whichever physical queue first
-/// needed it. Its generation reservation precedes later graph allocation failures.
+/// needed it. Its generation reservation precedes later graph allocation failures. Only the
+/// firmware reads and writes it, and it sits in the upper half every execution context
+/// includes, so it is firmware-only.
 pub(super) struct ComputeScheduler {
     object: KernelObject,
 }
@@ -123,7 +110,7 @@ impl ComputeScheduler {
         let mut object = alloc.kernel(
             mmu::UAT_PGSZ,
             mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         object.initialize::<super::fw::context::Scheduler>(0, |state| {
@@ -177,6 +164,7 @@ pub(super) struct InitData {
     /// The lowest effort that keeps work above the base performance state
     /// ([`active_effort`]); zero on M5, which has no such table.
     active_effort: u32,
+    coarse_base_opp: bool,
     /// The M5 firmware build's layout, where [`Self::m5`].
     graph: &'static super::fw::m5::initdata::Graph,
     /// Power-policy layout of the M5 firmware build.
@@ -303,6 +291,7 @@ impl InitData {
             m5: false,
             v26b123: false,
             active_effort: 0,
+            coarse_base_opp: false,
             graph: &super::fw::m5::initdata::M5_GRAPH,
             m5_policy: &crate::g17::fw::m5::initdata::M5_26A428_POLICY,
             m5_status_config: &crate::g17::fw::m5::initdata::M5_26A428_STATUS_CONFIG,
@@ -482,7 +471,7 @@ impl InitData {
 
     /// The statistics record tags the family's firmware emits.
     pub(super) fn statistics_types(&self) -> u64 {
-        if self.m5 {
+        if self.m5 || self.v26b123 {
             super::fw::m5::STATISTICS_TYPES
         } else {
             u64::from(super::fw::channels::STATISTICS_TYPES)
@@ -530,9 +519,9 @@ impl InitData {
         self.compute_shared.is_some()
     }
 
-    /// Install a prepared aperture once while holding the device mutex. A competing preparer
-    /// may have installed its allocation first; the redundant unpublished backing then drops.
-    pub(super) fn install_compute_shared(&mut self, mut shared: ComputeShared) -> Result {
+    /// Install a prepared pool once while holding the device mutex. A competing preparer may
+    /// have installed its own first; the redundant one then drops.
+    pub(super) fn install_compute_shared(&mut self, shared: ComputeShared) -> Result {
         if self.compute_shared.is_some() {
             return Ok(());
         }
@@ -551,27 +540,13 @@ impl InitData {
         self.object_mut(boot_control)?.bytes_mut().fill(0);
         self.object_mut(boot_control)?.write(0, control)?;
         self.object_mut(boot_state)?.bytes_mut().fill(0);
-        shared
-            .pages
-            .initialize::<[u64; low::RENDER_PAGE_LIST_SIZE / 8]>(0, |pages| {
-                abi::fill_page_list(pages, (0..COMPUTE_BLOCKS_POPULATED).map(low::compute_block))
-            })?;
-        shared
-            .runs
-            .initialize::<[u64; low::RENDER_RUN_LIST_SIZE / 8]>(0, |runs| {
-                for (index, run) in runs.iter_mut().take(COMPUTE_BLOCKS_POPULATED).enumerate() {
-                    *run = (low::compute_block(index) & COMPUTE_RUN_ADDRESS_MASK)
-                        | (u64::from(abi::FREE_LIST_BLOCK_PAGES) << 52);
-                }
-                Ok(())
-            })?;
         fence(Ordering::SeqCst);
         self.compute_shared = Some(shared);
         Ok(())
     }
 
-    /// Whether `vm` has the shared compute aperture mapped. M5 has no shared
-    /// aperture: its compute queues need only their own pools, so every VM is ready.
+    /// Whether `vm` was readied for the installed compute pool. M5 has no shared
+    /// pool: its compute queues need only their own pools, so every VM is ready.
     pub(super) fn compute_vm_cached(&self, vm: &mmu::Vm) -> bool {
         self.m5
             || self
@@ -580,42 +555,17 @@ impl InitData {
                 .is_some_and(|shared| vm.compute_pool_mappings_match(shared.id))
     }
 
+    /// Readies `vm` for the installed compute pool. Nothing of the pool is mapped into it, and
+    /// neither are the completion rings: the host retires every client's compute work on the
+    /// rings' records, so no client may write them. The firmware fills them through its own
+    /// aliases; on the A18 Pro every compute command still retired on its record.
     pub(super) fn cache_compute_vm(&self, vm: &mmu::Vm) -> Result {
         let shared = self.compute_shared.as_ref().ok_or(EIO)?;
         if vm.compute_pool_mappings_match(shared.id) {
             return Ok(());
         }
         vm.clear_compute_pool_mappings();
-        let mut mappings = KVec::with_capacity(26, GFP_KERNEL)?;
-        mappings.push(
-            shared
-                .pages
-                .map_alias(vm, low::COMPUTE_POOL_PAGE_LIST, mmu::PROT_GPU_SHARED_RW)?,
-            GFP_KERNEL,
-        )?;
-        mappings.push(
-            shared
-                .runs
-                .map_alias(vm, low::COMPUTE_POOL_RUN_LIST, mmu::PROT_GPU_SHARED_RW)?,
-            GFP_KERNEL,
-        )?;
-        for (index, block) in shared.blocks.iter().take(COMPUTE_BLOCKS_MAPPED).enumerate() {
-            mappings.push(
-                block.map_alias(vm, low::compute_block(index), mmu::PROT_GPU_SHARED_RW)?,
-                GFP_KERNEL,
-            )?;
-        }
-        for slot in 0..2 {
-            mappings.push(
-                self.object(self.completion_rings[slot].ok_or(EINVAL)?)?.map_alias(
-                    vm,
-                    low::COMPLETION_RINGS[slot],
-                    mmu::PROT_GPU_SHARED_RW,
-                )?,
-                GFP_KERNEL,
-            )?;
-        }
-        vm.install_compute_pool_mappings(shared.id, mappings)
+        vm.install_compute_pool_mappings(shared.id, KVec::new())
     }
 
     /// The descriptor-table views remain immutable for the firmware session.
@@ -1197,7 +1147,8 @@ impl InitData {
         if variant.graph == super::fw::variant::InitGraph::V25G83 {
             return self.build_25g83(&env, cfg, metrics, active_cores, variant);
         }
-        self.active_effort = active_effort(&Self::opps(dev, cfg.opps, clusters)?, cfg.perf()?)?;
+        (self.active_effort, self.coarse_base_opp) =
+            active_effort(&Self::opps(dev, cfg.opps, clusters)?, cfg.perf()?)?;
         self.map_register_windows(&env, cfg.windows)?;
         let tables = self.build_descriptor_tables(&env, abi::private::SIZE)?;
         self.build_render_free_lists(&env)?;
@@ -1276,29 +1227,29 @@ impl InitData {
     }
 
     /// Render and boot free-list controls, descriptor pages and the two queue contexts.
+    ///
+    /// All of them sit in the upper half, which every execution context includes, and only the
+    /// firmware reads and writes them: they are firmware-only. The descriptor pages hold the
+    /// completion stamps the host takes as proof that a render's cache maintenance finished,
+    /// and the boot free list's control becomes the device-wide compute pool's.
     fn build_render_free_lists(&mut self, env: &BuildEnv<'_>) -> Result {
-        use mmu::{
-            PROT_FW_PRIV_RW as FP, PROT_FW_SHARED_RW as FS, PROT_GPU_FW_PRIV_RW as GFP,
-            PROT_GPU_FW_SHARED_RW as GFS,
-        };
+        use mmu::{PROT_FW_PRIV_RW as FP, PROT_FW_SHARED_RW as FS};
         use CpuMap::WriteCombined as WC;
-        for (offset, state, class, prot, initial) in [
+        for (offset, state, class, initial) in [
             (
                 high::RENDER_FREE_LIST,
                 high::RENDER_FREE_LIST_STATE,
                 abi::FreeListClass::One,
-                FP,
                 abi::FreeListState::RENDER,
             ),
             (
                 high::BOOT_FREE_LIST,
                 high::BOOT_FREE_LIST_STATE,
                 abi::FreeListClass::Two,
-                GFP,
                 abi::FreeListState::BOOT,
             ),
         ] {
-            let control = self.add(env.fixed(offset, mmu::UAT_PGSZ, prot, WC)?)?;
+            let control = self.add(env.fixed(offset, mmu::UAT_PGSZ, FP, WC)?)?;
             self.object_mut(control)?.write(
                 0,
                 abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1310,20 +1261,15 @@ impl InitData {
                     state_va: env.base + state,
                 }),
             )?;
-            let state_prot = if class == abi::FreeListClass::One {
-                FS
-            } else {
-                GFS
-            };
-            let state = self.add(env.fixed(state, mmu::UAT_PGSZ, state_prot, WC)?)?;
+            let state = self.add(env.fixed(state, mmu::UAT_PGSZ, FS, WC)?)?;
             self.object_mut(state)?.write(0, initial)?;
             if class == abi::FreeListClass::Two {
                 self.boot_control = Some(control);
                 self.boot_state = Some(state);
             }
         }
-        self.stamps[0] = self.add(env.fixed(high::DESCRIPTOR_PAGE_A, mmu::UAT_PGSZ, GFS, WC)?)?;
-        self.stamps[1] = self.add(env.fixed(high::DESCRIPTOR_PAGE_B, mmu::UAT_PGSZ, GFP, WC)?)?;
+        self.stamps[0] = self.add(env.fixed(high::DESCRIPTOR_PAGE_A, mmu::UAT_PGSZ, FS, WC)?)?;
+        self.stamps[1] = self.add(env.fixed(high::DESCRIPTOR_PAGE_B, mmu::UAT_PGSZ, FP, WC)?)?;
         self.add(env.fixed(high::TA_CONTEXT, CONTEXT_SIZE, FS, WC)?)?;
         self.add(env.fixed(high::FRAGMENT_CONTEXT, CONTEXT_SIZE, FS, WC)?)?;
         Ok(())
@@ -1377,10 +1323,14 @@ impl InitData {
 
     /// Compute free-list controls and states, zero blocks, run list and the compute page
     /// list inside the render blocks.
+    ///
+    /// The controls and states sit in the upper half, which every execution context includes,
+    /// and only the firmware reads and writes them: they are firmware-only, as the render free
+    /// list's are.
     fn build_compute_pools(&mut self, env: &BuildEnv<'_>, first_block: usize) -> Result {
-        use mmu::PROT_GPU_FW_SHARED_RW as GFS;
+        use mmu::{PROT_FW_SHARED_RW as FS, PROT_GPU_FW_SHARED_RW as GFS};
         use CpuMap::{WriteBack as WB, WriteCombined as WC};
-        let compute = self.add(env.fixed(high::COMPUTE_FREE_LIST, mmu::UAT_PGSZ, GFS, WC)?)?;
+        let compute = self.add(env.fixed(high::COMPUTE_FREE_LIST, mmu::UAT_PGSZ, FS, WC)?)?;
         self.object_mut(compute)?.write(
             0,
             abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1408,7 +1358,7 @@ impl InitData {
                 abi::fill_run_list(list, low::COMPUTE_FREE_LIST_BLOCKS)
             })?;
         let ready =
-            self.add(env.fixed(high::COMPUTE_READY_FREE_LIST, mmu::UAT_PGSZ, GFS, WC)?)?;
+            self.add(env.fixed(high::COMPUTE_READY_FREE_LIST, mmu::UAT_PGSZ, FS, WC)?)?;
         self.object_mut(ready)?.write(
             0,
             abi::FreeListControl::new(&abi::FreeListArgs {
@@ -1421,7 +1371,7 @@ impl InitData {
             }),
         )?;
         for state in [high::COMPUTE_READY_FREE_LIST_STATE, high::COMPUTE_STATE] {
-            let obj = self.add(env.fixed(state, mmu::UAT_PGSZ, GFS, WC)?)?;
+            let obj = self.add(env.fixed(state, mmu::UAT_PGSZ, FS, WC)?)?;
             self.object_mut(obj)?
                 .write(0, abi::FreeListState::COMPUTE)?;
         }
@@ -1678,16 +1628,22 @@ impl InitData {
         self.m5
     }
 
+    pub(super) fn uses_base_for_light_work(&self) -> bool {
+        !self.m5 && self.coarse_base_opp
+    }
+
     /// The effort value the firmware is given for a requested `effort`. The firmware takes the
     /// effort as a floor for its performance state, as a fraction of the top state's frequency
     /// (16.16); without one, its own controller raises the state for work that queues up behind
     /// the running command and otherwise lets it fall to the base state.
     ///
     /// M5 publishes none while paced work streams, and publishes the full effort while either a
-    /// host thread waits for submitted work (`waited`) or a client has kept the GPU running
-    /// without going idle for longer than the effort hold (`bound`, [`super::power::BusyRuns`]):
-    /// pipelined compute and render loops that keep the GPU continuously busy without blocking on
-    /// an unsignalled fence would otherwise fall to the base performance state.
+    /// host thread waits for submitted work (`waited`), waits on a pure-compute syncobj
+    /// (`compute_waited`, which `sync_scope.c` notes separately from `ExportFence::waited`), or a
+    /// client has kept the GPU running without going idle for longer than the effort hold
+    /// (`bound`, [`super::power::BusyRuns`]): pipelined compute and render loops that keep the GPU
+    /// continuously busy without blocking on an unsignalled fence, or submit-and-wait compute
+    /// loops using scoped syncobj waits, would otherwise fall to the base performance state.
     ///
     /// The other G17 SoCs publish the full effort while `bound` or while a host thread is waiting
     /// on a pure-compute submission (`compute_waited`): a submit-and-wait loop queues nothing
@@ -1701,6 +1657,10 @@ impl InitData {
     /// render waiter doesn't tell paced work from a submit-and-wait loop, because paced work has
     /// one too (the compositor, or the next frame's fence); pure-compute waiters exclude paced
     /// render compositors.
+    ///
+    /// A large jump from the base OPP can hold the GPU at a much higher clock
+    /// for light compositing. Let firmware choose the frequency for this work
+    /// while keeping the requested effort for bound work and compute waiters.
     pub(super) fn submission_effort(
         &self,
         effort: u32,
@@ -1709,10 +1669,12 @@ impl InitData {
         compute_waited: bool,
     ) -> u32 {
         if self.m5 {
-            return if waited || bound { effort } else { 0 };
+            return if waited || bound || compute_waited { effort } else { 0 };
         }
         if bound || compute_waited {
             effort
+        } else if self.uses_base_for_light_work() {
+            0
         } else {
             effort.min(self.active_effort)
         }
@@ -2235,8 +2197,10 @@ impl InitData {
 /// table the firmware is given: the frequency of the first state above the base as a fraction
 /// of the top state's (16.16, rounded up). The base state is the one the table's B curve gives
 /// no relative performance (on T6040 the boot loader's `apple,perf-base-pstate`); the firmware
-/// powers the GPU up in it.
-pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result<u32> {
+/// powers the GPU up in it. The second result reports a jump of at least 50%
+/// from the base to the next state, as on tables with no intermediate rung
+/// between 338 and 618 MHz.
+pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result<(u32, bool)> {
     let base = perf.relative_b.iter().skip(1).take_while(|&&value| value == 0).count();
     let frequency = |state: usize| -> Result<u64> {
         let index = usize::from(*perf.states_a.get(state).ok_or(EINVAL)?);
@@ -2247,7 +2211,10 @@ pub(super) fn active_effort(opps: &[abi::Opp], perf: &abi::PerfConfig) -> Result
         return Err(EINVAL);
     }
     let effort = (active * u64::from(super::power::FULL_EFFORT)).div_ceil(top);
-    u32::try_from(effort).map_err(|_| EINVAL)
+    let base_frequency = frequency(base)?;
+    let coarse_base_opp = base_frequency != 0
+        && active.saturating_sub(base_frequency) >= base_frequency.div_ceil(2);
+    Ok((u32::try_from(effort).map_err(|_| EINVAL)?, coarse_base_opp))
 }
 
 #[kernel::macros::kunit_tests(asahi_g17_active_effort)]
@@ -2264,7 +2231,14 @@ mod active_effort_tests {
         let opps = [0, 338, 492, 618, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338,
             1326, 1470].map(opp);
         // State 2 (492 MHz) of 1470 MHz, rounded up: the firmware never picks state 1 for it.
-        assert_eq!(active_effort(&opps, &t8140::PERF), Ok(0x55af));
+        assert_eq!(active_effort(&opps, &t8140::PERF), Ok((0x55af, false)));
+    }
+
+    #[test]
+    fn a_large_base_to_active_gap_keeps_light_work_at_base() {
+        let opps = [0, 338, 618, 700, 796, 928, 952, 1056, 1053, 1170, 1152, 1278, 1204, 1338,
+            1326, 1470].map(opp);
+        assert!(active_effort(&opps, &t8140::PERF).unwrap().1);
     }
 
     #[test]

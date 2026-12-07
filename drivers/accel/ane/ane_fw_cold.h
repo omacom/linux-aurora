@@ -307,6 +307,9 @@ static inline int ane_fw_heap_tail(const u64 dva[2], const u64 size[2], u64 limi
 /* The exact /chosen/apple,ane-cold-boot value a raw loader boot publishes. */
 #define ANE_FW_COLD_BOOT_EVIDENCE "raw-no-xnu-ane-untouched-v1"
 
+/* /chosen/apple,ane-cold-boot names a raw loader boot (ANE_FW_COLD_BOOT_EVIDENCE). */
+bool ane_fw_raw_boot(void);
+
 /*
  * What the loader handed off, as read from the DT and the TEXT segment, and
  * the live state of the engine. marker is /chosen/apple,ane-cold-boot or
@@ -357,5 +360,12 @@ int ane_fw_staged_runtime_suspend(struct device *dev);
 int ane_fw_staged_runtime_resume(struct device *dev);
 void ane_fw_staged_start(void);
 bool ane_fw_staged_exit(void);
+
+struct apple_ane_peer;
+struct device *ane_fw_cold_peer_find(struct device_node *np);
+int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *peer,
+			    phys_addr_t *doorbell, u32 *doorbell_value);
+void ane_fw_cold_peer_detach(struct device *dev);
+void ane_fw_cold_peer_release(struct device *dev);
 
 #endif /* __ANE_FW_COLD_H__ */

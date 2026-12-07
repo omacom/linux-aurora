@@ -610,3 +610,19 @@ impl Syncs {
         }
     }
 }
+
+/// Whether a submission's outputs stay untouched: nothing of it was published, and it was
+/// refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, so the same
+/// failures after its outputs were published are returned as EIO: the outputs carry the failure.
+pub(crate) fn submit_result(published: bool, result: Result) -> Result {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
+    }
+}

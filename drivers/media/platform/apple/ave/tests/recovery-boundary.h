@@ -7,6 +7,7 @@
 #define dev_err_ratelimited(...) test_log(__VA_ARGS__)
 #define lockdep_assert_held(p) assert((p)->held)
 #define MEMREMAP_WC 0
+#define __iomem
 /* Host memory is coherent; the production write barrier is simulated. */
 #define wmb() ((void)0)
 #define msecs_to_jiffies(x) (x)
@@ -74,10 +75,12 @@ struct ave_ctx {
 
 struct ave_dev {
 	struct device *dev;
+	struct apple_ave_dma_faults *dma_faults;
 	struct mutex hw_lock;
 	enum ave_fw_state fw_state;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
 	struct ave_session *failed_sessions;
+	unsigned int failed_count;
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	bool inject_wedge, data_dirty;
@@ -86,6 +89,9 @@ struct ave_dev {
 	const struct ave_fw_layout *layout;
 	u32 data_crc;
 	struct ave_fw_segment text, data;
+	u64 data_alias;
+	void *dapf;
+	phys_addr_t dapf_phys;
 	void *data_pristine;
 	struct ave_ring ring[2];
 	u64 ipc_fw_base;
@@ -100,6 +106,27 @@ struct ave_dev {
 	bool witness_unusable;
 	u32 mctf_pool_changed;
 };
+
+/* ave_session_attach(): the firmware is running; Open is answered. */
+int ave_cmd_start(struct ave_ctx *ctx);
+static int ave_fw_ensure_running(struct ave_dev *ave)
+{
+	ave->fw_state = AVE_FW_RUNNING;
+	return 0;
+}
+static int ave_cmd_open(struct ave_ctx *ctx)
+{
+	ctx->sess->fw_open = true;
+	return 0;
+}
+static int ave_sess_mctf_borrow(struct ave_ctx *ctx)
+{
+	return 0;
+}
+static int ave_mctf_cmd_start(struct ave_ctx *ctx)
+{
+	return 0;
+}
 
 static void *test_ctrl_addr;
 static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
@@ -156,6 +183,11 @@ static void writel(u32 v, void *p)
 		if (p == test_ctrl_addr)
 			stop_seen = !v;
 	}
+}
+
+static void writeq(u64 v, void *p)
+{
+	*(u64 *)p = v;
 }
 
 static void *memremap(phys_addr_t p, size_t size, unsigned int mode)

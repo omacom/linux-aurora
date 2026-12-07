@@ -32,7 +32,7 @@ struct device {
 struct device_link {};
 struct regmap {
 	u32 value;
-	int fail, fail_read;
+	int fail, fail_read, fail_clear;
 	unsigned int offset;
 };
 struct apple_dart_sleep {
@@ -112,7 +112,7 @@ static int regmap_update_bits(struct regmap *map, unsigned int off, u32 mask,
 			      u32 value)
 {
 	assert(off == map->offset && mask == BIT(4));
-	if (map->fail)
+	if (map->fail || (!value && map->fail_clear))
 		return -EIO;
 	map->value = (map->value & ~mask) | value;
 	return 0;
@@ -341,10 +341,46 @@ int main(void)
 	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
 	assert(gapf.value == (BIT(1) | BIT(7)));
 	lose_power();
-	/* After the sleep the slice word reads zero: it is written back. */
+	/* After the sleep the slice word reads zero: restored, protection back off. */
+	gapf.value = 0;
+	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(7)));
+	assert(!apple_dart_cio_finish(&state));
+	cases++;
+	/* Active slice lost across sleep: BIT(4) stays restored after wake. */
+	reset_owner(5, false);
+	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
+	lose_power();
 	gapf.value = 0;
 	assert(!apple_dart_cio_on(&state) && gapf.value == (BIT(1) | BIT(4) | BIT(7)));
 	assert(!apple_dart_cio_finish(&state));
+	cases++;
+	/* Protection release error on wake keeps the DART closed until dead finish. */
+	reset_owner(5, false);
+	gapf.value = BIT(1) | BIT(7);
+	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
+	lose_power();
+	gapf.value = 0;
+	gapf.fail_clear = 1;
+	assert(apple_dart_cio_on(&state) == -EIO && !state.restored);
+	assert(dart.sleep_closed && dart.commands_gated && !state.dead);
+	assert(apple_dart_cio_finish(&state) == -EIO && state.dead);
+	assert(dart.sleep_closed && dart.commands_gated && !dart.cio_active && !provider.refs);
+	closed_writer();
+	assert(apple_dart_cio_prepare(&state) == -EIO && !provider.refs);
+	cases++;
+	/* Retrying wake after a transient protection release error reopens cleanly. */
+	reset_owner(5, false);
+	gapf.value = BIT(1) | BIT(7);
+	assert(!apple_dart_cio_prepare(&state) && !apple_dart_cio_off(&state));
+	lose_power();
+	gapf.value = 0;
+	gapf.fail_clear = 1;
+	assert(apple_dart_cio_on(&state) == -EIO && !state.restored);
+	assert(dart.sleep_closed && dart.commands_gated);
+	gapf.fail_clear = 0;
+	assert(!apple_dart_cio_on(&state) && state.restored);
+	assert(!dart.sleep_closed && !dart.commands_gated && gapf.value == (BIT(1) | BIT(7)));
+	assert(!apple_dart_cio_finish(&state) && !state.dead && !provider.refs);
 	cases++;
 	/*
 	 * A DART its owner could not save refuses the sleep at prepare, with every requester
@@ -405,5 +441,14 @@ int main(void)
 		assert(!apple_dart_cio_finish(&state) && !provider.refs);
 		cases++;
 	}
+	/* Runtime prepare works outside PM_SUSPEND_MEM while sleep prepare refuses. */
+	reset_owner(5, false);
+	pm_suspend_target_state = 0;
+	assert(apple_dart_cio_prepare(&state) == -EINVAL && !dart.cio_active && !provider.refs);
+	assert(!apple_dart_cio_prepare_runtime(&state) && !apple_dart_cio_off(&state));
+	lose_power();
+	assert(!apple_dart_cio_on(&state) && !apple_dart_cio_finish(&state) && !provider.refs);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	cases++;
 	printf("PASS %u CIO DART ownership cases\n", cases);
 }

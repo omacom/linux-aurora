@@ -368,6 +368,23 @@ impl<'a> JobFences<'a> {
         // SAFETY: self.0.finished is always a valid fence
         unsafe { Fence::get_raw(&mut self.0.finished) }
     }
+
+    /// Marks the job's finished fence with `DRM_SCHED_FENCE_DONT_PIPELINE`.
+    ///
+    /// Prevents cross-entity dependency pipelining on a shared scheduler so a
+    /// job on another entity waits until this job finishes rather than only
+    /// until it is handed to `run_job`. Same-entity dependencies still
+    /// pipeline.
+    pub fn set_dont_pipeline(&mut self) {
+        // SAFETY: `self.0` is an armed job's valid `drm_sched_fence` and
+        // `finished.flags` is atomically updated by `set_bit()`.
+        unsafe {
+            bindings::set_bit(
+                bindings::DRM_SCHED_FENCE_DONT_PIPELINE as usize,
+                addr_of_mut!(self.0.finished.flags),
+            );
+        }
+    }
 }
 
 struct EntityInner<T: JobImpl> {
@@ -471,9 +488,10 @@ pub struct SchedulerInner<T: JobImpl> {
 // SchedulerInner instead, so outstanding work cannot prevent finalization.
 struct SchedulerOwner<T: JobImpl> {
     allocation: Arc<SchedulerInner<T>>,
-    /// The driver's submission queue, if it supplied one. Fields drop after `Drop::drop`, so the
-    /// queue is destroyed only after `drm_sched_fini` has stopped the scheduler's work on it.
-    _submit_wq: Option<crate::workqueue::OwnedQueue>,
+    /// The driver's submission queue, if it supplied one; possibly shared with other schedulers.
+    /// Fields drop after `Drop::drop`, so this reference keeps it alive until `drm_sched_fini` has
+    /// stopped the scheduler's work on it.
+    _submit_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
     /// The driver's timeout queue, if it supplied one; possibly shared with other schedulers. This
     /// reference keeps it alive until `drm_sched_fini` has synchronized the timeout work.
     _timeout_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
@@ -560,7 +578,7 @@ impl<T: JobImpl> Scheduler<T> {
         hang_limit: u32,
         timeout_ms: time::Msecs,
         name: &'static CStr,
-        submit_wq: Option<crate::workqueue::OwnedQueue>,
+        submit_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
         timeout_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
     ) -> Result<Scheduler<T>> {
         Self::init(
@@ -585,7 +603,7 @@ impl<T: JobImpl> Scheduler<T> {
         hang_limit: u32,
         timeout_ms: time::Msecs,
         name: &'static CStr,
-        submit_wq: Option<crate::workqueue::OwnedQueue>,
+        submit_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
         timeout_wq: Option<Arc<crate::workqueue::OwnedQueue>>,
     ) -> Result<Scheduler<T>> {
         // Allocate the owner before starting C workers: no fallible allocation

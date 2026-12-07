@@ -122,7 +122,9 @@ const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
 ];
 const PFK_VOLUME_PARAMS_LEN: usize = PFK_VOLUME_PARAMS_PREFIX.len() + 16;
 
-const FV_PARAMS_DER: [u8; 35] = [
+/// The unwrap's parameter set: keychain class 0, options 0. The owner proof
+/// of `/dev/sep-pnon` sends the same.
+pub(crate) const FV_PARAMS_DER: [u8; 35] = [
     0x31, 0x21, 0x30, 0x0a, 0x0c, 0x02, b'k', b'c', 0x04, 0x04, 0, 0, 0, 0, 0x30, 0x13, 0x0c, 0x07,
     b'o', b'p', b't', b'i', b'o', b'n', b's', 0x04, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
 ];

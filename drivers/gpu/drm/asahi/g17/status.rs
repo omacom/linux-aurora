@@ -85,7 +85,7 @@ impl VmStatus {
             failures_finished: AtomicU64::new(0),
             tgid,
             comm,
-            mirror <- new_mutex!(None, "Asahi VM status mirror"),
+            mirror <- new_mutex!(None, "Aurora VM status mirror"),
         })
     }
 

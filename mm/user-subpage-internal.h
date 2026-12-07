@@ -49,7 +49,7 @@ int mm_subpage_move_commit(struct mm_subpage_move *move);
 void mm_subpage_move_finish(struct mm_subpage_move *move);
 
 int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
-			unsigned long address);
+			unsigned long address, gfp_t gfp);
 bool mm_subpage_match_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 			  unsigned long address);
 /* Return -1 for ordinary linear rmap; otherwise return referenced identities. */
@@ -64,6 +64,10 @@ struct anon_vma *mm_subpage_anon_root(const struct mm_subpage *subpage);
 /* Folio lock held; called once before publishing anonymous folio mapping. */
 void mm_subpage_hold_anon_root(struct mm_subpage *subpage, struct anon_vma *root,
 			       bool droppable);
+void mm_subpage_owner_set_anon_root(struct mm_subpage_owner *owner,
+				    struct anon_vma *root, bool droppable);
+struct mm_subpage *mm_subpage_owner_slot(struct mm_subpage_owner *owner,
+					 unsigned int index);
 bool mm_subpage_is_droppable(const struct mm_subpage *subpage);
 
 #endif

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/vmalloc.h>
 
 #include "mt7932.h"
 
@@ -602,6 +604,247 @@ static void mt_late_association_channel_preserves_terminal_test(struct kunit *te
 	}
 }
 
+struct mt_scan_fail_test_ctx {
+	struct mt7932 *m;
+	void *bar;
+	int fail_cid3_err;
+	unsigned int scan_cmds;
+	unsigned int cancel_cmds;
+	unsigned int scan_done_calls;
+	bool scan_done_aborted;
+	unsigned int recovered;
+};
+
+static struct mt_scan_fail_test_ctx *mt_scan_fail_ctx;
+
+static void mt_scan_fail_noop_work(struct work_struct *work)
+{
+}
+
+static void mt_scan_fail_recover_work(struct work_struct *work)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_ctx;
+
+	if (ctx)
+		ctx->recovered++;
+}
+
+static int mt_scan_fail_request_stub(struct mt7932 *m, u8 cid, bool runtime,
+				     bool set, bool wait, const void *payload,
+				     size_t length)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_ctx;
+
+	if (!ctx)
+		return -ENODEV;
+	if (cid == 0x1b) {
+		ctx->cancel_cmds++;
+		return 0;
+	}
+	if (cid == 3) {
+		ctx->scan_cmds++;
+		return ctx->fail_cid3_err;
+	}
+	return 0;
+}
+
+static void mt_scan_fail_complete_stub(struct cfg80211_scan_request *request,
+				       struct cfg80211_scan_info *info)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_ctx;
+
+	if (!ctx)
+		return;
+	ctx->scan_done_calls++;
+	ctx->scan_done_aborted = info->aborted;
+}
+
+static void mt_scan_fail_test_cleanup(void *data)
+{
+	struct mt_scan_fail_test_ctx *ctx = data;
+	struct mt7932 *m = ctx->m;
+
+	cancel_delayed_work_sync(&m->scan_timeout_work);
+	cancel_work_sync(&m->scan_finish_work);
+	cancel_work_sync(&m->recover_work);
+	m->scan_request = NULL;
+	m->retired_scan_seq = 0;
+	if (m->wiphy) {
+		wiphy_free(m->wiphy);
+		m->wiphy = NULL;
+	}
+	m->bar = NULL;
+	vfree(ctx->bar);
+	mt_scan_fail_ctx = NULL;
+}
+
+static struct mt_scan_fail_test_ctx *mt_scan_fail_test_setup(struct kunit *test)
+{
+	static const struct cfg80211_ops ops = {};
+	struct mt_scan_fail_test_ctx *ctx;
+	struct mt7932 *m = test->priv;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->m = m;
+	ctx->bar = vzalloc(0xd5000);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->bar);
+	m->bar = (__force void __iomem *)ctx->bar;
+
+	m->wiphy = wiphy_new(&ops, sizeof(m));
+	if (!m->wiphy) {
+		m->bar = NULL;
+		vfree(ctx->bar);
+		KUNIT_ASSERT_NOT_NULL(test, m->wiphy);
+	}
+	*(struct mt7932 **)wiphy_priv(m->wiphy) = m;
+
+	init_completion(&m->scan_done);
+	INIT_WORK(&m->scan_finish_work, mt_scan_fail_noop_work);
+	INIT_DELAYED_WORK(&m->scan_timeout_work, mt_scan_fail_noop_work);
+	INIT_WORK(&m->recover_work, mt_scan_fail_recover_work);
+	m->ready = true;
+	m->connecting = false;
+	m->bss_active = true;
+	m->rf_ready = true;
+	mt_scan_fail_ctx = ctx;
+
+	kunit_activate_static_stub(test, mt_request, mt_scan_fail_request_stub);
+	kunit_activate_static_stub(test, mt_scan_complete, mt_scan_fail_complete_stub);
+	ret = kunit_add_action_or_reset(test, mt_scan_fail_test_cleanup, ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	return ctx;
+}
+
+static void mt_scan_batch_submit_failure_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct mt7932 *m = ctx->m;
+	struct ieee80211_channel ch2 = {
+		.band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,
+	};
+	struct ieee80211_channel ch5 = {
+		.band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36,
+	};
+	struct cfg80211_ssid ssid = { .ssid = "test", .ssid_len = 4 };
+	struct cfg80211_scan_request *scan;
+	u8 packet[40] = {};
+	struct mt7932_event event = { .packet = packet, .length = sizeof(packet) };
+	unsigned long flags;
+
+	scan = kunit_kzalloc(test, struct_size(scan, channels, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scan);
+	scan->wdev = &m->wdev;
+	scan->wiphy = m->wiphy;
+	scan->ssids = &ssid;
+	scan->n_ssids = 1;
+	scan->n_channels = 2;
+	scan->channels[0] = &ch2;
+	scan->channels[1] = &ch5;
+
+	/* Batch 1 succeeds and finishes normally via EID 0x0d. */
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 1U);
+	KUNIT_EXPECT_FALSE(test, m->scan_finished);
+
+	packet[36] = m->scan_seq;
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_scan_event(m, &event);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	flush_work(&m->scan_finish_work);
+	KUNIT_EXPECT_TRUE(test, m->scan_finished);
+
+	/* Batch 2 fails before firmware submission: must not latch retired_scan_seq. */
+	ctx->fail_cid3_err = -ENOSPC;
+	mt_scan_finish_work(&m->scan_finish_work);
+
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->scan_done_aborted);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_request, NULL);
+	KUNIT_EXPECT_EQ(test, m->retired_scan_seq, 0);
+	KUNIT_EXPECT_EQ(test, ctx->cancel_cmds, 0U);
+	KUNIT_EXPECT_TRUE(test, m->scan_finished);
+	KUNIT_EXPECT_TRUE(test, completion_done(&m->scan_done));
+
+	/* Subsequent scans must still be admitted, not permanently wedged with -EIO. */
+	ctx->fail_cid3_err = 0;
+	KUNIT_EXPECT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 3U);
+}
+
+static void mt_scan_empty_abort_no_retire_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct mt7932 *m = ctx->m;
+	struct ieee80211_channel radar = {
+		.band = NL80211_BAND_5GHZ,
+		.center_freq = 5260,
+		.hw_value = 52,
+		.flags = IEEE80211_CHAN_RADAR,
+	};
+	struct cfg80211_scan_request *scan;
+
+	scan = kunit_kzalloc(test, struct_size(scan, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scan);
+	scan->wdev = &m->wdev;
+	scan->wiphy = m->wiphy;
+	scan->n_channels = 1;
+	scan->channels[0] = &radar;
+
+	/* Associated radar-only scan submits zero firmware batches. */
+	m->scan_seq = 5;
+	m->connected = true;
+	m->connect_channel = 6;
+	m->connect_band = NL80211_BAND_2GHZ;
+
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 0U);
+	flush_work(&m->scan_finish_work);
+
+	/* Aborting before completion runs must not retire stale scan_seq. */
+	mt_abort_scan(m->wiphy, &m->wdev);
+	flush_work(&m->scan_finish_work);
+	mt_scan_finish_work(&m->scan_finish_work);
+
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->scan_done_aborted);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_request, NULL);
+	KUNIT_EXPECT_EQ(test, m->retired_scan_seq, 0);
+	KUNIT_EXPECT_EQ(test, ctx->cancel_cmds, 0U);
+	KUNIT_EXPECT_TRUE(test, m->scan_finished);
+}
+
+static void mt_connect_discover_submit_failure_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct mt7932 *m = ctx->m;
+	struct ieee80211_channel ch2 = {
+		.band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,
+	};
+	int ret;
+
+	m->band2.band = NL80211_BAND_2GHZ;
+	m->band2.channels = &ch2;
+	m->band2.n_channels = 1;
+	memcpy(m->connect_ssid, "test", 4);
+	m->connect_ssid_length = 4;
+	ctx->fail_cid3_err = -ENOSPC;
+
+	mutex_lock(&m->command_mutex);
+	ret = mt_connect_discover(m);
+	mutex_unlock(&m->command_mutex);
+	flush_work(&m->recover_work);
+
+	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->cancel_cmds, 0U);
+	KUNIT_EXPECT_FALSE(test, m->link_failed);
+	KUNIT_EXPECT_FALSE(test, m->discovering);
+	KUNIT_EXPECT_EQ(test, ctx->recovered, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &m->recovery));
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
@@ -616,6 +859,9 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_scan_connect_settle_test),
 	KUNIT_CASE(mt_rf_failure_during_publication_test),
 	KUNIT_CASE(mt_rf_failure_at_move_start_test),
+	KUNIT_CASE(mt_scan_batch_submit_failure_test),
+	KUNIT_CASE(mt_scan_empty_abort_no_retire_test),
+	KUNIT_CASE(mt_connect_discover_submit_failure_test),
 	{}
 };
 

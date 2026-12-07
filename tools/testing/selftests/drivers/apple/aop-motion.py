@@ -24,6 +24,11 @@ def const(source, name):
     return source[start:source.index(";", start) + 1]
 
 
+def array_const(source, name):
+    start = source.index(f"const {name}")
+    return source[start:source.index("];", start) + 2]
+
+
 def main():
     root = Path(__file__).resolve().parents[5]
     motion = (root / "drivers/iio/common/aop_sensors/aop_motion.rs").read_text()
@@ -37,7 +42,13 @@ def main():
              block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum SyncAction"),
              block(motion, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum IdleStep"),
              block(motion, "struct Stream<T>"),
-             block(motion, "impl<T> Stream<T>"), r'''
+             block(motion, "impl<T> Stream<T>"),
+             const(motion, "PROP_INTERVAL"), const(motion, "PROP_MODE"),
+             const(motion, "MODE_ON"), const(motion, "PROP_BATCH"),
+             const(motion, "PROP_RAW"), "type Write = (u32, u32);",
+             array_const(motion, "START_COMPANIONS"),
+             array_const(motion, "STOP_COMPANIONS"),
+             block(motion, "fn start_or_undo<E>("), r'''
 fn report(prefix: u8, xyz: [i32; 3], suffix: u8) -> Vec<u8> {
     let mut r = vec![prefix; 6];
     for v in xyz {
@@ -331,6 +342,93 @@ fn failed_stop_keeps_active_until_reset_cal() {
     assert_eq!(s.next_action(), SyncAction::None);
     s.direct_until = Some(2_000);
     assert_eq!(s.next_action(), SyncAction::Start { calibrate: true });
+}
+/// A service that applies each write it gets; `fail` makes the write of a
+/// property fail, before (`applied == false`) or after (a lost reply) it took.
+struct Svc {
+    props: std::collections::BTreeMap<u32, u32>,
+    log: Vec<Write>,
+    fail: Option<(u32, bool)>,
+}
+impl Svc {
+    fn new(fail: Option<(u32, bool)>) -> std::cell::RefCell<Self> {
+        std::cell::RefCell::new(Svc { props: Default::default(), log: vec![], fail })
+    }
+    fn set(&mut self, (prop, value): Write) -> Result<(), Error> {
+        self.log.push((prop, value));
+        match self.fail {
+            Some((p, applied)) if p == prop => {
+                if applied {
+                    self.props.insert(prop, value);
+                }
+                Err(Error(-5))
+            }
+            _ => {
+                self.props.insert(prop, value);
+                Ok(())
+            }
+        }
+    }
+}
+/// The writes of a start, and the undo the driver makes: the stop's
+/// companions, then the zero interval, each best effort.
+fn start(svc: &std::cell::RefCell<Svc>, companions: bool, interval: u32) -> Result<(), Error> {
+    let (on, off): (&[Write], &[Write]) = if companions {
+        (&START_COMPANIONS, &STOP_COMPANIONS)
+    } else {
+        (&[], &[])
+    };
+    start_or_undo(
+        on,
+        (PROP_INTERVAL, interval),
+        |w| svc.borrow_mut().set(w),
+        || {
+            let mut s = svc.borrow_mut();
+            s.fail = None;
+            for &w in off {
+                let _ = s.set(w);
+            }
+            let _ = s.set((PROP_INTERVAL, 0));
+        },
+    )
+}
+#[test]
+fn full_start_writes_in_order_without_undo() {
+    let svc = Svc::new(None);
+    assert_eq!(start(&svc, true, 10_000), Ok(()));
+    assert_eq!(svc.borrow().log, vec![(PROP_MODE, MODE_ON), (PROP_BATCH, 1),
+                                      (PROP_RAW, 0), (PROP_INTERVAL, 10_000)]);
+}
+#[test]
+fn companion_failing_after_another_is_undone() {
+    // 0x3d is taken, 0x16 refused: nothing further is started, the stop's
+    // companions and the zero interval follow, and the refusal is returned.
+    let svc = Svc::new(Some((PROP_BATCH, false)));
+    assert_eq!(start(&svc, true, 10_000), Err(Error(-5)));
+    let s = svc.borrow();
+    assert_eq!(s.log, vec![(PROP_MODE, MODE_ON), (PROP_BATCH, 1),
+                           (PROP_BATCH, 0), (PROP_RAW, 0), (PROP_INTERVAL, 0)]);
+    assert_eq!(s.props.get(&PROP_INTERVAL), Some(&0));
+}
+#[test]
+fn interval_applied_with_lost_reply_is_stopped() {
+    // The interval took but its reply was lost: the reports would run with
+    // the stream recorded as stopped, so the undo sets the zero interval.
+    let svc = Svc::new(Some((PROP_INTERVAL, true)));
+    assert_eq!(start(&svc, true, 10_000), Err(Error(-5)));
+    let s = svc.borrow();
+    assert_eq!(s.props.get(&PROP_INTERVAL), Some(&0));
+    assert_eq!(s.props.get(&PROP_BATCH), Some(&0));
+    assert_eq!(s.log.last(), Some(&(PROP_INTERVAL, 0)));
+}
+#[test]
+fn legacy_start_without_companions() {
+    let svc = Svc::new(None);
+    assert_eq!(start(&svc, false, 20_000), Ok(()));
+    assert_eq!(svc.borrow().log, vec![(PROP_INTERVAL, 20_000)]);
+    let svc = Svc::new(Some((PROP_INTERVAL, true)));
+    assert_eq!(start(&svc, false, 20_000), Err(Error(-5)));
+    assert_eq!(svc.borrow().log, vec![(PROP_INTERVAL, 20_000), (PROP_INTERVAL, 0)]);
 }
 ''']
     with tempfile.TemporaryDirectory(prefix="aop-motion-") as tmp:

@@ -46,11 +46,35 @@ config APPLE_CENTAURI_T6050
 	  platform and protocol properties. It binds only behind a T6050 host;
 	  the J813/J873 transport remains available independently.
 
+config APPLE_CENTAURI_T6050_KUNIT_TEST
+	bool "KUnit tests for the T6050 N1 transport sleep checks" if !KUNIT_ALL_TESTS
+	depends on APPLE_CENTAURI_T6050 && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the decision that lets a failed or stopped N1
+	  startup allow system sleep only when no boot DMA can be in flight.
+	  They need no N1 hardware.
+
+	  If unsure, say N.
+
 config APPLE_CENTAURI_T6050_WIFI
 	bool "T6050 N1 Centauri cfg80211 station interface"
 	depends on APPLE_CENTAURI_T6050
 	default y
 	help
 	  Add scanning and station connections for the T6050 protocol profile.
+
+config APPLE_CENTAURI_T6050_KUNIT_TEST
+	bool "KUnit tests for the T6050 N1 Centauri Wi-Fi connect checks" if !KUNIT_ALL_TESTS
+	depends on APPLE_CENTAURI_T6050_WIFI && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests that pass connect requests to the T6050 Centauri Wi-Fi
+	  admission checks and compare the result: a network without
+	  security is admitted only for open-system or automatic
+	  authentication, contradictory security settings are refused, and
+	  6 GHz stays limited to WPA3-Personal. They need no N1 hardware.
+
+	  If unsure, say N.
 
 endif

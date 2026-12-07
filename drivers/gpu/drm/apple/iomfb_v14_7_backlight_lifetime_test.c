@@ -319,6 +319,8 @@ static void v14_bl_failed_submit_unknown(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_backlight_level_known(c->f.dcp));
 	KUNIT_EXPECT_EQ(test, c->f.v14->nits_presents, 0ULL);
 	KUNIT_EXPECT_TRUE(test, c->f.v14->failed);
+	/* Nothing pumps a failed session: its link is stopped too. */
+	KUNIT_EXPECT_TRUE(test, dcp_v14_link_failed(&c->f.v14->link));
 	KUNIT_EXPECT_FALSE(test, work_busy(&c->f.v14->backlight_work.work));
 	/* Neither a later kick nor a work callback may retry the failed panel. */
 	dcp_v14_backlight_kick(c->f.dcp);
@@ -326,6 +328,21 @@ static void v14_bl_failed_submit_unknown(struct kunit *test)
 	dcp_v14_backlight_work(&c->f.v14->backlight_work.work);
 	KUNIT_EXPECT_EQ(test, atomic_read(&c->submits), 1);
 	KUNIT_EXPECT_FALSE(test, work_busy(&c->f.v14->backlight_work.work));
+}
+
+/* An external display refusing a swap ends nothing: the session and its link go on. */
+static void v14_bl_external_refusal_keeps_link(struct kunit *test)
+{
+	struct v14_bl_rpc *c = v14_bl_rpc_setup(test);
+
+	c->refuse = true;
+	c->f.v14->external = true;
+	mutex_lock(&c->f.v14->lock);
+	KUNIT_EXPECT_EQ(test, dcp_v14_swap_locked(c->f.v14, NULL, 0, 0, 0, 0, NULL), -EIO);
+	mutex_unlock(&c->f.v14->lock);
+	KUNIT_EXPECT_FALSE(test, c->f.v14->failed);
+	KUNIT_EXPECT_FALSE(test, dcp_v14_link_failed(&c->f.v14->link));
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->submits), 1);
 }
 
 static void v14_bl_mutex_unlock(void *data)
@@ -407,6 +424,7 @@ static struct kunit_case v14_bl_lifetime_cases[] = {
 	KUNIT_CASE(v14_bl_running_work_suspend),
 	KUNIT_CASE(v14_bl_dpms_dispatch),
 	KUNIT_CASE(v14_bl_failed_submit_unknown),
+	KUNIT_CASE(v14_bl_external_refusal_keeps_link),
 	KUNIT_CASE(v14_bl_registration_unbind_race),
 	KUNIT_CASE(v14_bl_class_unregistered),
 	KUNIT_CASE(v14_bl_fbdev_unknown_level),

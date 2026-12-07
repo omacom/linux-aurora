@@ -30,6 +30,26 @@
 
 /* Scale ratios are unsigned Q22. */
 #define ASC_RATIO_SHIFT			22
+/* Initial phases are signed Q1.22: 23-bit two's complement. */
+#define ASC_DDA_MASK			GENMASK(22, 0)
+#define ASC_DDA_MIN			(-(1 << ASC_RATIO_SHIFT))
+#define ASC_DDA_MAX			((1 << ASC_RATIO_SHIFT) - 4)
+/* Largest scale factor either way, per axis (the filter bins end at 4). */
+#define ASC_MAX_SCALE			4
+
+/* Polyphase filter: a 9-tap kernel, 32 phases per source pixel. */
+#define ASC_FILTER_TAPS			9
+#define ASC_FILTER_PHASES		32
+
+/**
+ * struct asc_filter - one polyphase filter set
+ * @ratio: largest step (src/dst, Q22) the set is used for
+ * @phase: taps of phases 0/32 to 16/32, Q12
+ */
+struct asc_filter {
+	u32 ratio;
+	s16 phase[ASC_FILTER_PHASES / 2 + 1][ASC_FILTER_TAPS];
+};
 
 /**
  * struct asc_csc - one colour conversion, in register encoding
@@ -103,7 +123,8 @@ struct asc_reg {
 };
 
 #define ASC_MAX_PLANES		2
-#define ASC_JOB_MAX_WRITES	224
+/* A scaled job: about 230 pipeline words plus 1152 filter bank words. */
+#define ASC_JOB_MAX_WRITES	1408
 
 /**
  * struct asc_image - one side of a job
@@ -129,6 +150,7 @@ struct asc_image {
  * @dst: image written
  * @csc: colour conversion, or NULL to pass components through
  * @transform_id: tag the engine carries for this job
+ * @msr20: the engine has the MSR20-generation control block
  */
 struct asc_job {
 	struct asc_image src;
@@ -140,6 +162,18 @@ struct asc_job {
 
 int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max);
 
+/* Can one axis go from @in to @out pixels? */
+static inline bool asc_scale_ok(u32 in, u32 out)
+{
+	return in && out && (u64)in <= (u64)ASC_MAX_SCALE * out &&
+	       (u64)out <= (u64)ASC_MAX_SCALE * in;
+}
+
+static inline bool asc_job_scaled(const struct asc_job *job)
+{
+	return job->src.width != job->dst.width || job->src.height != job->dst.height;
+}
+
 const struct asc_format *asc_find_format(u32 fourcc);
 const struct asc_format *asc_format_by_index(unsigned int index);
 
@@ -149,5 +183,14 @@ int asc_csc_compute(enum v4l2_ycbcr_encoding enc,
 u32 asc_csc_offset_reg(s32 offset);
 
 u32 asc_scale_ratio(u32 in, u32 out);
+const struct asc_filter *asc_filter_for(u32 step);
+s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
+		    unsigned int slot);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted);
+#endif
 
 #endif /* APPLE_SCALER_HW_H */

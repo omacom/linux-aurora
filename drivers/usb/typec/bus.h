@@ -23,8 +23,15 @@ struct altmode {
 
 	struct altmode			*partner;
 	struct altmode			*plug[2];
+
+	/* Protects @bound, @mod_ref and changes of adev.active */
+	spinlock_t			lock;
+	bool				bound;
+	bool				mod_ref;
 };
 
 #define to_altmode(d) container_of(d, struct altmode, adev)
+
+void typec_altmode_update_mod_ref(struct altmode *alt);
 
 #endif /* __USB_TYPEC_ALTMODE_H__ */

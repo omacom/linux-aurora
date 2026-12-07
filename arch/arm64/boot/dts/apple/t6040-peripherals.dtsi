@@ -78,7 +78,6 @@
 		             <AIC_IRQ 1030 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1031 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1032 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/scaler0. */
@@ -113,7 +112,6 @@
 		      <0x5 0x085c0000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 635 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/apcie0-piodma. */
@@ -140,45 +138,6 @@
 		status = "okay";
 	};
 
-	/* ADT /arm-io/apciec0-piodma. */
-	apciec0_piodma: dma@384068000 {
-		compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x84068000 0x0 0x4000>,
-		      <0x3 0x8406c000 0x0 0x4000>,
-		      <0x3 0x84070000 0x0 0x4000>,
-		      <0x3 0x8403c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1607 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 254>;
-		status = "disabled";
-	};
-
-	/* ADT /arm-io/apciec1-piodma. */
-	apciec1_piodma: dma@38c068000 {
-		compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x8c068000 0x0 0x4000>,
-		      <0x3 0x8c06c000 0x0 0x4000>,
-		      <0x3 0x8c070000 0x0 0x4000>,
-		      <0x3 0x8c03c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1639 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 254>;
-		status = "disabled";
-	};
-
-	/* ADT /arm-io/apciec2-piodma. */
-	apciec2_piodma: dma@394068000 {
-		compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x94068000 0x0 0x4000>,
-		      <0x3 0x9406c000 0x0 0x4000>,
-		      <0x3 0x94070000 0x0 0x4000>,
-		      <0x3 0x9403c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1671 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 254>;
-		status = "disabled";
-	};
-
 	/* ADT /arm-io/apr0. */
 	apr0: video-codec@301000000 {
 		compatible = "apple,t6041-prores", "apple,prores";
@@ -200,7 +159,6 @@
 		reg = <0x3 0x81e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/atc0-dpin1. */
@@ -209,7 +167,6 @@
 		reg = <0x3 0x81e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/atc1-dpin0. */
@@ -218,7 +175,6 @@
 		reg = <0x3 0x89e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/atc1-dpin1. */
@@ -227,7 +183,6 @@
 		reg = <0x3 0x89e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1835 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/atc2-dpin0. */
@@ -236,7 +191,6 @@
 		reg = <0x3 0x91e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1882 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/atc2-dpin1. */
@@ -245,7 +199,6 @@
 		reg = <0x3 0x91e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1883 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 
@@ -320,6 +273,7 @@
 		      <0x5 0x022a0000 0x0 0x4000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
+		/* No Linux clock provider driver yet; enabling defers scaler0. */
 		status = "disabled";
 	};
 };
@@ -336,7 +290,6 @@
 		reg = <0xb SPMI_USID>;
 		interrupt-parent = <&aon_ptd>;
 		interrupts = <0x62746d30>, <0x62746d31>;
-		status = "disabled";
 	};
 };
 
@@ -344,6 +297,40 @@
 	radio_pmu: pmic@e {
 		compatible = "apple,t6041-radio-pmu", "apple,radio-pmu";
 		reg = <0xe SPMI_USID>;
-		status = "disabled";
 	};
+};
+
+/*
+ * External display DART power domains are SoC-invariant on T6040: DISPEXT0
+ * DARTs sit in ps_dispext0_fe and DISPEXT1 DARTs sit in ps_dispext1_fe.
+ * Each DART keeps its existing status.
+ */
+&dispext0_dart {
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dcpext0_dart {
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dispext1_dart {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+/*
+ * SoC-invariant DCP and SMC sleep wiring shared across T6040 boards, matching
+ * t6040-j616s.dts. Internal dcp remains disabled on J773s, and t6040_sleep
+ * remains disabled on J614s/J773s.
+ */
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+&smc {
+	apple,sleep-wake-type;
 };

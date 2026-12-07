@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Sleep wiring shared by the Apple M2 (T8112) laptops (J413, J415, J493):
+ * SMC PMU wake-reason table, USB-PD CD321x system power state (SSPS) on the
+ * two Type-C ports, and the MTP keyboard/trackpad wake sources.
+ *
+ * Verified against the J413, J415, and J493 macOS 27.2 ADTs: all three carry
+ * the same 13 smc-pmu event_name-bitN entries (identical bit numbers and string
+ * lengths), the same two cd3217 port controllers (hpm0, hpm1), and the same
+ * 24e400000.mtp block. Board-specific deep-sleep readiness (apple,sleep-tested)
+ * remains per-board in the *-fw27.dts files.
+ */
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 12 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "charger", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/* The port controllers' system power state: S3 before a firmware-driven sleep, S0 after it */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+/* The SoC's wake sources plus the MTP's (keyboard and trackpad). */
+&sleep {
+	apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147 154 155 156 157 229 231 248>;
+};

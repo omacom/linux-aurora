@@ -109,7 +109,7 @@ g18_param!(g18_render_variant: u32 = 0, PARAM_OPS_U32,
 g18_param!(g18_render_profile: u32 = 1, PARAM_OPS_U32,
     "Stage 9 G18GFX01 v2 profile: 1=colour-a, 2=colour-b, 4=fragment-witness (colour only). Gears profile3 is offline only and refused by H1. Every other stage, including the default stage10, requires 1");
 g18_param!(g18_admit_compute: u32 = 1, PARAM_OPS_U32,
-    "G18 DRM adapter: 1 admits single-dispatch compute commands (K1). 0 refuses them");
+    "G18 DRM adapter: 1 (default) advertises DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES and admits compute commands including the G18 compute resource suffix (K1). 0 refuses compute commands and leaves the feature unadvertised");
 g18_param!(g18_admit_msaa4: u32 = 1, PARAM_OPS_U32,
     "G18 DRM adapter (g18_initdata_test=10 only): 1 (default) admits exactly the native 4x MSAA render (4 samples, 32x16 utiles, sample positions 0xeaa26e26, 8-byte samples, one layer, no depth/stencil) with its native 4x command fields; Mesa needs AGX_G18_MSAA4=1 to submit it. 0 refuses every multisampled render");
 g18_param!(g18_admit_graphics_scratch: u32 = 1, PARAM_OPS_U32,

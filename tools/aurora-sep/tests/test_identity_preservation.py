@@ -255,12 +255,12 @@ mod sbio{
  pub struct NoExistingCatacomb;impl NoExistingCatacomb{pub fn from_zero_identities(_:usize)->Option<Self>{None}}
  pub enum ContextScope{SYSTEM}pub fn sbio_select_context(_:ContextScope,_:&NoExistingCatacomb){}
  pub struct ComponentStates;impl ComponentStates{pub fn new(_:&[u8])->Self{Self}pub fn state_for(&self,_:i32)->Option<u32>{None}}
- pub struct CatacombUser;impl CatacombUser{pub const OWNER:Self=Self;pub fn value(&self)->i32{0}}
+ pub struct CatacombUser;impl CatacombUser{pub const MASTER:Self=Self;pub const OWNER:Self=Self;pub fn value(&self)->i32{0}}
 }
 struct Status;impl Status{fn is_ok(&self)->bool{true}fn answered(&self)->Option<u32>{None}}
 impl std::fmt::Display for Status{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{Ok(())}}
 struct Done{status:Status}
-struct Sbio{dev:(),templates_restored:AtomicBool}
+struct Sbio{dev:(),templates_restored:AtomicBool,stored_set_refused:AtomicBool}
 impl Sbio{
  fn with_host_store<R>(&self,f:impl FnOnce(&Store)->R)->Option<R>{if HOST.with(|h|h.get())<0{None}else{Some(f(&Store))}}
  fn sbio_transfer_raw(&self,_:u8,_:u8,_:&[u8])->Result<Done>{TRANSFERRED.with(|t|t.set(true));Ok(Done{status:Status})}
@@ -276,7 +276,7 @@ impl Sbio{
 }
 fn set(files:[i32;3],host:i32){FILE.with(|f|*f.borrow_mut()=files);HOST.with(|h|h.set(host));ASKED_ENCLAVE.with(|a|a.set(false));TRANSFERRED.with(|t|t.set(false));}
 fn main(){
- let s=Sbio{dev:(),templates_restored:AtomicBool::new(false)};
+ let s=Sbio{dev:(),templates_restored:AtomicBool::new(false),stored_set_refused:AtomicBool::new(false)};
  let user=PRIVATE_TYPE_CATACOMB_USER;
  set([0,0,EIO],-1);
  assert_eq!(s.restore_catacomb(Some(0),1,user,c"user"),RestoreOutcome::Failed,"unreadable catacomb restored as missing");

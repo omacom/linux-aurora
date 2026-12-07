@@ -28,6 +28,7 @@ struct apple_sart;
 struct apple_sart *devm_apple_sart_get(struct device *dev);
 void apple_sart_save_now(struct apple_sart *sart);
 void apple_sart_restore_early(struct apple_sart *sart);
+void apple_sart_restore(struct apple_sart *sart);
 
 /*
  * Adds the region [paddr, paddr+size] to the DMA allow list.

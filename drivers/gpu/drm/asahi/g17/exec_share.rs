@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Logical queues of one VM share one UAT execution context (G17P).
+//! Logical queues of one VM share one UAT execution context.
 //!
 //! GPU caches are tagged by address and context: queues of one VM in separate contexts see
 //! each other's writes only after a memory-scope write-back at the end of each command, so
@@ -10,19 +10,21 @@
 //! The sharers keep their own scheduler pages, QoS identities and work lists; only the
 //! TTBAT slot (the context id) is common. Work keys are the context id plus the low six bits
 //! of a work-state word, so the sharers draw their work-state indices from one claim map.
-//! The root is released by the last sharer's explicit release; a sharer dropped without one
-//! leaves the root to the last reference, as an unshared context does.
+//! The root is released when the last sharer leaves, whether by explicit release or drop.
 
 use crate::mmu::{ExecutionContext, Vm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{prelude::*, sync::Arc};
 
 struct Entry {
+    id: u64,
     vm: u64,
     execution: Arc<ExecutionContext>,
     claims: Arc<AtomicU64>,
     users: u32,
 }
+
+static NEXT_SHARE_ID: AtomicU64 = AtomicU64::new(1);
 
 kernel::sync::global_lock! {
     // SAFETY: Module initialization initializes this lock before registering adapters.
@@ -39,6 +41,7 @@ pub(crate) unsafe fn init() {
 
 /// One logical queue's use of a shared execution context.
 pub(crate) struct Use {
+    id: u64,
     vm: u64,
     execution: Arc<ExecutionContext>,
     claims: Arc<AtomicU64>,
@@ -46,6 +49,10 @@ pub(crate) struct Use {
 }
 
 impl Use {
+    /// Non-zero identity shared by every logical queue in this execution context.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
     /// The work-state index claims of the sharers.
     pub(crate) fn claims(&self) -> &Arc<AtomicU64> {
         &self.claims
@@ -64,7 +71,9 @@ impl Use {
 impl Drop for Use {
     fn drop(&mut self) {
         if !self.done.swap(true, Ordering::AcqRel) {
-            drop(leave(self.vm, &self.execution));
+            if let Some(last) = leave(self.vm, &self.execution) {
+                last.release();
+            }
         }
     }
 }
@@ -88,11 +97,12 @@ pub(crate) fn join(vm: &Vm) -> Option<(Arc<ExecutionContext>, Use)> {
     let mut shares = SHARES.lock();
     let entry = shares
         .iter_mut()
-        .find(|entry| entry.vm == vm.id() && entry.execution.is_current())?;
+        .find(|entry| entry.execution.vm().same_as(vm) && entry.execution.is_current())?;
     entry.users = entry.users.checked_add(1)?;
     Some((
         entry.execution.clone(),
         Use {
+            id: entry.id,
             vm: entry.vm,
             execution: entry.execution.clone(),
             claims: entry.claims.clone(),
@@ -104,9 +114,14 @@ pub(crate) fn join(vm: &Vm) -> Option<(Arc<ExecutionContext>, Use)> {
 /// Offers a new context of `vm` for sharing.
 pub(crate) fn offer(vm: &Vm, execution: &Arc<ExecutionContext>) -> Result<Use> {
     let claims = Arc::new(AtomicU64::new(0), GFP_KERNEL)?;
+    let id = NEXT_SHARE_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        return Err(EOVERFLOW);
+    }
     let mut shares = SHARES.lock();
     shares.push(
         Entry {
+            id,
             vm: vm.id(),
             execution: execution.clone(),
             claims: claims.clone(),
@@ -115,6 +130,7 @@ pub(crate) fn offer(vm: &Vm, execution: &Arc<ExecutionContext>) -> Result<Use> {
         GFP_KERNEL,
     )?;
     Ok(Use {
+        id,
         vm: vm.id(),
         execution: execution.clone(),
         claims,

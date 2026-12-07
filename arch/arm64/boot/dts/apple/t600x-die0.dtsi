@@ -54,7 +54,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@285810000 {
@@ -64,7 +64,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@285820000 {
@@ -74,7 +74,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@285c04000 {
@@ -86,8 +86,10 @@
 		interrupt-names = "ane";
 		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
 		power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>;
-		status = "disabled";
+			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>,
+			<&ps_pms_sram>;
+		apple,performance-controller = <&pmp_report>;
+		status = "okay";
 	};
 
 	clvr_spmi0: spmi@28e501100 {
@@ -149,7 +151,9 @@
 
 	pmp_report: pmp_report@28e3c0000 {
 		compatible = "apple,t6000-pmp-v2-report";
-		reg = <0x2 0x8e3c0000 0x0 0x20000>;
+		reg = <0x2 0x8e3c0000 0x0 0x20000>,
+		      <0x2 0x85868000 0x0 0x4000>;
+		reg-names = "report", "ane-dvfs";
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -244,61 +248,63 @@
 			status = "disabled";
 		};
 
-		pmp_report_afnc4_ioa: report@1d {
+		pmp_report_afnc4_ioa: report@1a {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x1d>;
+			reg = <0x1a>;
 			label = "pmp-afnc4-ioa";
 			#power-domain-cells = <0>;
 			apple,always-on;
+			apple,no-ack;
 		};
 
-		pmp_report_afnc5_ioa: report@1e {
+		pmp_report_afnc5_ioa: report@1b {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x1e>;
+			reg = <0x1b>;
 			label = "pmp-afnc5-ioa";
 			#power-domain-cells = <0>;
 			apple,always-on;
+			apple,no-ack;
 		};
 
-		pmp_report_dispext2: report@20 {
+		pmp_report_dispext2: report@1d {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x20>;
+			reg = <0x1d>;
 			label = "pmp-dispext2";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_dispext2_cpu0>;
 			status = "disabled";
 		};
 
-		pmp_report_dispext3: report@21 {
+		pmp_report_dispext3: report@1e {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x21>;
+			reg = <0x1e>;
 			label = "pmp-dispext3";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_dispext3_cpu0>;
 			status = "disabled";
 		};
 
-		pmp_report_venc1: report@22 {
+		pmp_report_venc1: report@1f {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x22>;
+			reg = <0x1f>;
 			label = "pmp-venc1";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_venc1_sys>;
 			status = "disabled";
 		};
 
-		pmp_report_msr1: report@23 {
+		pmp_report_msr1: report@20 {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x23>;
+			reg = <0x20>;
 			label = "pmp-msr1";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_msr1>;
 			status = "disabled";
 		};
 
-		pmp_report_prores: report@24 {
+		pmp_report_prores: report@21 {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x24>;
+			reg = <0x21>;
 			label = "pmp-prores";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_prores>;
@@ -566,6 +572,14 @@
 		las {
 			compatible = "apple,t6000-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	disp0_dart: iommu@38b304000 {
@@ -791,7 +805,6 @@
 		power-domains = <&ps_i2c5>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
-		status = "disabled";
 	};
 
 	spi1: spi@39b104000 {

@@ -10,8 +10,10 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
+#include <linux/unaligned.h>
 
 /* Join removal and serialize the firmware's untagged power reply stream. */
 static DEFINE_MUTEX(pmp_lock);
@@ -106,6 +108,70 @@ int apple_pmp_set_device_power(u8 command, u16 device_id, u32 enabled)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_set_device_power);
 
+/* The ADT's iop-pmp-nub soc-device records: u32 ID at 0, the device's name at 116. */
+#define PMP_SOC_DEVICE_BYTES	0x7c
+#define PMP_SOC_DEVICE_NAME	116
+
+/* The ID of the first soc-device record named @name in the PMP's apple,tunable-soc-device. */
+static int apple_pmp_soc_device_id(const struct device_node *np, const char *name, u16 *id)
+{
+	char want[8] = {};
+	const u8 *table;
+	int len, i;
+
+	if (strlen(name) > sizeof(want))
+		return -EINVAL;
+	memcpy(want, name, strlen(name));
+	table = of_get_property(np, "apple,tunable-soc-device", &len);
+	if (!table || len <= 0 || len % PMP_SOC_DEVICE_BYTES)
+		return -ENODEV;
+	for (i = 0; i < len; i += PMP_SOC_DEVICE_BYTES) {
+		u32 rec_id;
+
+		if (memcmp(table + i + PMP_SOC_DEVICE_NAME, want, sizeof(want)))
+			continue;
+		rec_id = get_unaligned_le32(table + i);
+		/* The device-power command carries a four-bit ID. */
+		if (rec_id > 15)
+			return -ERANGE;
+		*id = rec_id;
+		return 0;
+	}
+	return -ENODEV;
+}
+
+/*
+ * T602x (M2 Pro, Max and Ultra) GPU firmware 27.2: the PMP grants the GPU clusters on the RTKit
+ * device-power vote for the soc-device record named AGX (ID 11 on T6020/T6021, the record whose
+ * PTD request bit the pmp-gfx report entry sets), as T6030's firmware needs its AGX vote. The
+ * caller owns the vote. Returns -EPROBE_DEFER until an available PMP has registered.
+ */
+int apple_pmp_t602x_agx_vote(bool enable)
+{
+	struct device_node *np;
+	bool available;
+	u16 id;
+	int ret;
+
+	scoped_guard(mutex, &pmp_lock) {
+		if (pmp_data) {
+			if (pmp_asleep)
+				return -EAGAIN;
+			if (!of_device_is_compatible(pmp_device->of_node, "apple,t6020-pmp-v2"))
+				return -ENODEV;
+			ret = apple_pmp_soc_device_id(pmp_device->of_node, "AGX", &id);
+			if (ret)
+				return ret;
+			return apple_pmp_send_power_command(pmp_data, 0x0f, id, enable);
+		}
+	}
+	np = of_find_compatible_node(NULL, NULL, "apple,t6020-pmp-v2");
+	available = np && of_device_is_available(np);
+	of_node_put(np);
+	return available ? -EPROBE_DEFER : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_t602x_agx_vote);
+
 /* Reassert after startup, including a report left set by an earlier failure. */
 int apple_pmp_t6030_gpu_ready(void)
 {
@@ -130,7 +196,7 @@ EXPORT_SYMBOL_GPL(apple_pmp_t6030_gpu_ready);
  * still running, and the GPU's request, withdrawn at the commit, reaches a running PMP.
  */
 static struct apple_pmp_commit_stop pmp_commit;
-static bool pmp_commit_registered, pmp_commit_used;
+static bool pmp_commit_registered, pmp_commit_used, pmp_rx_held;
 
 /* Interrupts off, one CPU: what apple_pmp_sleep() does, through pointers taken before. */
 static int apple_pmp_commit_stop_fn(void *unused)
@@ -142,6 +208,8 @@ static int apple_pmp_commit_stop_fn(void *unused)
 
 	ret = apple_rtkit_sleep_idle_polled(c->rtk, c->control, &us);
 	apple_rtkit_mailbox_recv_off(c->rtk);
+	if (!c->control)
+		apple_rtkit_mailbox_status(c->rtk);
 	for (i = 0; c->sram && i < c->count; i++)
 		c->words[i] = readl_relaxed(c->sram + 4 * i);
 	/* Told to idle, it can't carry on whatever it answered: the sleep goes on. The value is
@@ -183,18 +251,39 @@ bool apple_pmp_keep_bound(void)
 /* Whether the sleep's last step takes the PMP: registered with the sleep driver, once. */
 static bool apple_pmp_commit_available(struct device *dev)
 {
-	void __iomem *asc;
+	void __iomem *asc = NULL;
 	int idx;
 
 	if (pmp_commit_registered)
 		return true;
-	idx = of_property_match_string(dev->of_node, "reg-names", "asc");
-	asc = idx >= 0 ? of_iomap(dev->of_node, idx) : NULL;
-	if (!asc)
-		return false;
+	/*
+	 * On T6030 macOS never reads ASC CPU_STATUS or clears CPU_CONTROL_RUN
+	 * at the PMP's commit stop (t29-mac-t331cap-8B9ClHbz, HV recs 1397438..1397459);
+	 * it sends the idle pair, disables mailbox receive, reads mailbox +0x0 once,
+	 * and lowers the PMP power word.
+	 */
+	if (!of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+		idx = of_property_match_string(dev->of_node, "reg-names", "asc");
+		asc = idx >= 0 ? of_iomap(dev->of_node, idx) : NULL;
+		if (!asc)
+			return false;
+	}
 	if (apple_sleep_coproc_register(dev, asc, false, apple_pmp_commit_stop_fn, NULL)) {
-		iounmap(asc);
+		if (asc)
+			iounmap(asc);
 		return false;
+	}
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+		struct device_node *dart_np = of_parse_phandle(dev->of_node, "iommus", 0);
+
+		if (dart_np) {
+			int ret = apple_dart_set_pmp_sleep(dart_np);
+
+			of_node_put(dart_np);
+			if (ret)
+				dev_warn(dev, "could not mark PMP DART for sleep gating: %d\n",
+					 ret);
+		}
 	}
 	pmp_commit_registered = true;
 
@@ -208,6 +297,14 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	ret = apple_pmp_sleep_prepare(pmp_data, &pmp_commit);
 	if (ret)
 		return ret;
+	/*
+	 * Hold RX across T6030 sleep so an early HELLO stays queued until
+	 * apple-dart restores pmp_dart and RTKit is ready for a warm restart.
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") && pmp_commit.rtk) {
+		apple_rtkit_hold_rx(pmp_commit.rtk);
+		pmp_rx_held = true;
+	}
 	apple_sleep_coproc_set_ready(dev, true);
 	pmp_commit_used = true;
 	dev_dbg(dev, "idle and stop left for the sleep's commit\n");
@@ -215,9 +312,21 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	return 0;
 }
 
+/*
+ * T6020: at the sleep's commit, interrupts off, the firmware answers no idle request
+ * (SET_AP_PWR_STATE(IDLE) unanswered for 200 ms on two J414s, aurora-silicon/linux#3336),
+ * and the commit after it never reaches the sleep. The same stop here, interrupts on, idles
+ * it in about 22 ms, and both units slept and woke with it. Its stop stays in suspend_late:
+ * a sleep refused after this leaves the firmware stopped until the next real sleep.
+ */
+static bool apple_pmp_stop_late(struct device *dev)
+{
+	return of_device_is_compatible(dev->of_node, "apple,t6020-pmp-v2");
+}
+
 static int apple_pmp_suspend_late(struct device *dev)
 {
-	bool at_commit;
+	bool at_commit = false;
 	int ret;
 
 	if (!pm_suspend_via_firmware())
@@ -226,11 +335,26 @@ static int apple_pmp_suspend_late(struct device *dev)
 	guard(mutex)(&pmp_lock);
 	if (pmp_device != dev || pmp_asleep)
 		return 0;
-	at_commit = apple_pmp_commit_available(dev);
-	/* Idled any earlier, a refusal after it would leave it stopped. */
-	if (!at_commit && apple_sleep_commit_stops_coprocs()) {
-		dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
-		return -EBUSY;
+	if (apple_pmp_stop_late(dev)) {
+		/*
+		 * A dry run stops before the commit, and nothing restarts a stopped firmware
+		 * without a real sleep: it stays running, and what its stop needs is checked.
+		 */
+		if (apple_sleep_dry_run()) {
+			ret = apple_pmp_sleep_prepare(pmp_data, &pmp_commit);
+			if (ret)
+				return dev_err_probe(dev, ret, "firmware can't stop for sleep\n");
+			dev_info(dev, "dry run: firmware left running, %zu bytes of SRAM to keep\n",
+				 pmp_commit.count * sizeof(u32));
+			return 0;
+		}
+	} else {
+		at_commit = apple_pmp_commit_available(dev);
+		/* Idled any earlier, a refusal after it would leave it stopped. */
+		if (!at_commit && apple_sleep_commit_stops_coprocs()) {
+			dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
+			return -EBUSY;
+		}
 	}
 	apple_pmp_report_sleep(dev, at_commit);
 	ret = at_commit ? apple_pmp_commit_prepare(dev) : apple_pmp_sleep(pmp_data);
@@ -253,10 +377,19 @@ static int apple_pmp_resume_early(struct device *dev)
 	/* Left for the commit: if the sleep was refused before it, the firmware never idled. */
 	if (pmp_commit_used) {
 		bool stopped = apple_sleep_coproc_stopped(dev);
+		int wake_err = apple_sleep_coproc_wake_error(dev);
+
+		/* Keep the coprocessor stopped and RX held until a real wake restores power. */
+		if (wake_err)
+			return pm_resume_via_firmware() ? wake_err : 0;
 
 		pmp_commit_used = false;
 		apple_sleep_coproc_set_ready(dev, false);
 		if (!pm_resume_via_firmware() && !stopped) {
+			if (pmp_rx_held) {
+				pmp_rx_held = false;
+				apple_rtkit_resume_rx(pmp_commit.rtk);
+			}
 			pmp_asleep = false;
 			apple_pmp_report_wake(dev, true);
 			dev_info(dev, "sleep refused before the commit: firmware never stopped\n");
@@ -265,10 +398,15 @@ static int apple_pmp_resume_early(struct device *dev)
 	}
 	/* A stopped firmware doesn't restart with its power kept: the next real sleep does. */
 	if (!pm_resume_via_firmware()) {
+		if (pmp_rx_held) {
+			pmp_rx_held = false;
+			apple_rtkit_resume_rx(pmp_commit.rtk);
+		}
 		dev_warn(dev, "sleep refused: firmware stays stopped until a real sleep\n");
 		return 0;
 	}
 	pmp_asleep = false;
+	pmp_rx_held = false;
 	ret = apple_pmp_wake(pmp_data);
 	if (ret)
 		dev_err(dev, "firmware did not come back from sleep: %d\n", ret);

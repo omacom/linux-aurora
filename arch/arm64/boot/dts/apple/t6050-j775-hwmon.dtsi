@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * SMC hwmon keys of the T6050 Mac Studio: the DC input power and the two fans.
+ * The J775d includes this file; the J775c's board tree carries the same keys
+ * itself.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/*
+ * The Studio's DC input. PSTR and PDTR read 0 on the Studio; PD0R is its DC input (36.5 W at an
+ * idle desktop).
+ */
+&smc_hwmon {
+	power-PD0R {
+		apple,key-id = "PD0R";
+		label = "DC Input Power";
+	};
+};
+
+#include "hwmon-fan-dual.dtsi"
+
+/*
+ * The Studio's SMC has F0Ac/F0Mn/F0Mx/F0Tg and F1*, but its mode keys are F0md/F1md (ui8, flags 0xd0:
+ * readable, writable, a function key), not the F0Md/F1Md the dtsi names. With the dtsi's names
+ * each fan loses its mode key, and with it kernel control. With the real keys the fans can be set by the kernel's
+ * thermal policy (the M5 GPU governor, through macsmc_hwmon_fans_request()). No
+ * apple,fan-manual-control: userspace still only reads them.
+ */
+&smc_hwmon {
+	fan-F0Ac {
+		apple,fan-mode = "F0md";
+	};
+
+	fan-F1Ac {
+		apple,fan-mode = "F1md";
+	};
+};

@@ -2300,10 +2300,92 @@ void pci_assign_unassigned_bridge_resources(struct pci_dev *bridge)
 }
 EXPORT_SYMBOL_GPL(pci_assign_unassigned_bridge_resources);
 
+static struct pci_dev *pbus_find_bridge_for_window(struct pci_bus *bus,
+						   struct resource *win,
+						   unsigned int *resno)
+{
+	struct pci_dev *dev;
+	unsigned int i;
+
+	list_for_each_entry(dev, &bus->devices, bus_list) {
+		if (!dev->subordinate)
+			continue;
+		for (i = PCI_BRIDGE_RESOURCES; i <= PCI_BRIDGE_RESOURCE_END; i++) {
+			if (&dev->resource[i] == win) {
+				*resno = i;
+				return dev;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Return true only if every assigned child inside @win belongs to a
+ * downstream PCI bridge whose own window subtree contains no endpoint
+ * resources and no fixed windows.
+ */
+static bool pbus_window_has_only_empty_bridges(struct pci_bus *bus,
+					       struct resource *win)
+{
+	struct resource *r;
+
+	for (r = win->child; r; r = r->sibling) {
+		struct pci_dev *dev;
+		unsigned int idx;
+
+		dev = pbus_find_bridge_for_window(bus, r, &idx);
+		if (!dev || (r->flags & IORESOURCE_PCI_FIXED))
+			return false;
+		if (!pbus_window_has_only_empty_bridges(dev->subordinate, r))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Release every empty downstream bridge window beneath @win bottom-up and
+ * record it on @saved. Because pci_dev_res_add_to_list() prepends, releasing
+ * children before parents keeps @saved in parent-first order for restore.
+ */
+static int pbus_release_empty_child_bridges(struct pci_bus *bus,
+					    struct resource *win,
+					    struct list_head *saved)
+{
+	struct resource *r, *next;
+	int ret;
+
+	for (r = win->child; r; r = next) {
+		struct pci_dev *dev;
+		unsigned int idx;
+
+		next = r->sibling;
+		dev = pbus_find_bridge_for_window(bus, r, &idx);
+		if (WARN_ON_ONCE(!dev))
+			return -EINVAL;
+
+		ret = pbus_release_empty_child_bridges(dev->subordinate, r, saved);
+		if (ret)
+			return ret;
+
+		ret = pci_dev_res_add_to_list(saved, dev, r, 0, 0);
+		if (ret)
+			return ret;
+
+		pci_release_resource(dev, idx);
+	}
+
+	return 0;
+}
+
 /*
  * Walk to the root bus, find the bridge window relevant for @res and
  * release it when possible. If the bridge window contains assigned
- * resources, it cannot be released.
+ * resources, it cannot be released unless every remaining child belongs
+ * to an empty downstream bridge (such as an unoccupied Thunderbolt
+ * hotplug downstream port).
  */
 static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *res,
 					  struct list_head *saved)
@@ -2323,6 +2405,12 @@ static int pbus_reassign_bridge_resources(struct pci_bus *bus, struct resource *
 			break;
 
 		i = pci_resource_num(bridge, res);
+
+		if (res->child && pbus_window_has_only_empty_bridges(bus, res)) {
+			ret = pbus_release_empty_child_bridges(bus, res, saved);
+			if (ret)
+				return ret;
+		}
 
 		/* Ignore BARs which are still in use */
 		if (!res->child) {

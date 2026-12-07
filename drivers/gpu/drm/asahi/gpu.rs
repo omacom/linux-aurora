@@ -51,6 +51,7 @@ use kernel::{
         UniqueArc, //
     },
     time::{
+        delay::fsleep,
         Delta,
         Instant,
         Monotonic, //
@@ -124,6 +125,63 @@ const RX_WORK_RUNNING: u32 = 1 << 1;
 const MSG_TX_DOORBELL: u64 = 0x83 << 48;
 /// Firmware control channel doorbell.
 const MSG_FWCTL: u64 = 0x84 << 48;
+
+/// How long a system sleep waits for submitted GPU work to retire before refusing.
+const SLEEP_DRAIN_MS: u32 = 1000;
+/// ASC_CPU_CONTROL's run bit.
+const ASC_RUN: u32 = 0x10;
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn apple_sleep_commit_stops_coprocs() -> bool;
+    fn apple_sleep_coproc_register_first(
+        dev: *mut kernel::bindings::device,
+        last_stop: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> core::ffi::c_int>,
+        data: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn apple_sleep_coproc_set_ready(dev: *mut kernel::bindings::device, ready: bool);
+    fn apple_sleep_coproc_stopped(dev: *mut kernel::bindings::device) -> bool;
+    fn apple_sleep_coproc_wake_error(dev: *mut kernel::bindings::device) -> core::ffi::c_int;
+    fn apple_sleep_coproc_unregister(dev: *mut kernel::bindings::device);
+}
+
+/// The legacy firmware's stop, run by the sleep driver's commit once every refusal is behind it.
+pub(crate) struct SleepStop {
+    rtk: *mut kernel::bindings::apple_rtkit,
+    asc_ctl: *mut u8,
+    ran: bool,
+    idle_ret: core::ffi::c_int,
+    idle_us: u32,
+}
+
+// SAFETY: Owned by `GpuManager::sleep_stop`; the commit callback touches it with interrupts off
+// on the single boot CPU, and nothing else does until `sleep_complete()` unregisters it.
+unsafe impl Send for SleepStop {}
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn legacy_commit_stop(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: `data` is the `SleepStop` boxed in `GpuManager::sleep_stop` until
+    // `sleep_complete()` unregisters this callback.
+    let c = unsafe { &mut *data.cast::<SleepStop>() };
+    c.ran = true;
+    // SAFETY: `rtk` and `asc_ctl` stay mapped while the device is bound; this runs at the
+    // commit with interrupts off.
+    unsafe {
+        c.idle_ret = kernel::bindings::apple_rtkit_sleep_idle_polled(
+            c.rtk,
+            c.asc_ctl.cast(),
+            &mut c.idle_us,
+        );
+        if c.idle_ret != 0 {
+            return c.idle_ret;
+        }
+        kernel::bindings::apple_rtkit_mailbox_recv_off(c.rtk);
+        let ctl = kernel::bindings::readl(c.asc_ctl.cast());
+        kernel::bindings::writel(ctl & !ASC_RUN, c.asc_ctl.cast());
+    }
+    0
+}
 // /// Halt the firmware (?).
 // const MSG_HALT: u64 = 0x85 << 48;
 
@@ -210,6 +268,22 @@ fn garbage_action(
         (false, _) => GarbageAction::Keep,
         (true, true) => GarbageAction::Collect,
         (true, false) => GarbageAction::Hold,
+    }
+}
+
+/// Maximum number of invalidated contexts whose queue structures wait for a firmware PowerOff.
+///
+/// Under sustained load the firmware may report every PowerOff in the same statistics batch as the
+/// following PowerOn, so the release boundary can be minutes away. The contexts invalidated
+/// longest ago are released once more than this many wait. Each one costs roughly 60 KiB.
+const MAX_POWERED_CONTEXTS: usize = 1024;
+
+/// Releases the contexts invalidated longest ago while more than [`MAX_POWERED_CONTEXTS`] wait
+/// for a firmware PowerOff. `powered` is in invalidation order, oldest first.
+fn release_oldest_powered<T>(powered: &mut KVec<T>) {
+    let excess = powered.len().saturating_sub(MAX_POWERED_CONTEXTS);
+    if excess != 0 {
+        core::mem::drop(powered.drain(..excess));
     }
 }
 
@@ -337,6 +411,12 @@ pub(crate) struct GpuManager {
     next_mmio_iova: u64,
     #[pin]
     rtkit: Mutex<Option<rtkit::RtKit<GpuManager::ver>>>,
+    /// The firmware's stop, registered with the sleep driver for the commit of a deep sleep.
+    #[pin]
+    sleep_stop: Mutex<Option<KBox<SleepStop>>>,
+    /// The sleep passed this device's suspend_noirq: nothing may reach the firmware until
+    /// `sleep_complete()`.
+    sleep_sealed: AtomicBool,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -410,6 +490,11 @@ pub(crate) trait Gpu: Send + Sync {
         usize::MAX
     }
 
+    /// Admission bound on a submission's input plus output syncs, checked before parsing them.
+    fn max_syncs(&self) -> usize {
+        usize::MAX
+    }
+
     /// The firmware statistics snapshot of this GPU, if its firmware reports any.
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>>;
 
@@ -467,6 +552,11 @@ pub(crate) trait Gpu: Send + Sync {
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Like [`Gpu::syncobj_wait_hint`], with the arming state kept per client: called once per
+    /// successful submission with the submitting client's state (see `crate::wait_hint`).
+    fn client_wait_hint(&self, _client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        None
+    }
     /// The VA range that user VMs may use (`vm_start..vm_end` of GET_PARAMS).
     fn user_range(&self) -> Range<u64> {
         self.uat_geometry().user_usable_range()
@@ -508,13 +598,23 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Create a new `Vm` with the given range reserved for kernel-managed objects.
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm>;
-    /// Create a VM charged to a DRM file when the backend bounds retained bindings.
-    fn new_vm_for_file(&self, kernel_range: Range<u64>, _file_id: u64) -> Result<mmu::Vm> {
+    /// Create a VM charged to a DRM file when the backend bounds retained bindings; kernel
+    /// memory the backend sizes by the VM's client is charged to `_memory`.
+    fn new_vm_for_file(
+        &self,
+        kernel_range: Range<u64>,
+        _file_id: u64,
+        _memory: &Arc<crate::memacct::Client>,
+    ) -> Result<mmu::Vm> {
         self.new_vm(kernel_range)
     }
     /// Release the backend's handle owner after closing user mapping admission.
     /// Accepted jobs and firmware resource leases retain their own references.
     fn vm_closed(&self, _vm: &mmu::Vm) {}
+    /// Whether this GPU backend schedules `DRM_ASAHI_PRIORITY_HIGH` queues.
+    fn supports_high_priority(&self) -> bool {
+        false
+    }
     /// Create a new user command queue.
     fn new_queue(
         &self,
@@ -538,6 +638,21 @@ pub(crate) trait Gpu: Send + Sync {
     fn timestamp_window_size(&self) -> u64 {
         0
     }
+    /// Prepare the GPU firmware for a firmware-driven system sleep (S2R). `asc_ctl` is the
+    /// mapped ASC_CPU_CONTROL register.
+    fn sleep_prepare(&self, _asc_ctl: *mut u8) -> Result {
+        Err(EBUSY)
+    }
+    /// Called at suspend_noirq: refuses a sleep that work reached after the prepare.
+    fn sleep_seal(&self) -> Result {
+        Ok(())
+    }
+    /// Whether the firmware runs until the sleep's commit, so its power domain must stay on.
+    fn sleep_holds_pd(&self) -> bool {
+        false
+    }
+    /// Restart or wake the GPU firmware after a system sleep.
+    fn sleep_complete(&self, _start_cpu: &dyn Fn()) {}
 }
 
 /// Trait used to abstract the firmware/GPU-dependent variants of the GpuManager.
@@ -1129,6 +1244,8 @@ impl GpuManager::ver {
                 io_mappings: KVec::new(),
                 next_mmio_iova: IOVA_KERN_MMIO_RANGE.start,
                 rtkit <- new_mutex!(None, "rtkit"),
+                sleep_stop <- new_mutex!(None, "sleep_stop"),
+                sleep_sealed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 garbage_held: AtomicBool::new(false),
                 event_manager,
@@ -1378,8 +1495,15 @@ impl GpuManager::ver {
 
     /// Mark work associated with currently in-progress event slots as failed, after a fault or
     /// timeout.
-    fn mark_pending_events(&self, culprit_slot: Option<u32>, error: workqueue::WorkError) {
-        dev_err!(self.dev.as_ref(), "  Pending events:\n");
+    fn mark_pending_events(
+        &self,
+        culprit_slot: Option<u32>,
+        error: workqueue::WorkError,
+        log: bool,
+    ) {
+        if log {
+            dev_err!(self.dev.as_ref(), "  Pending events:\n");
+        }
 
         self.initdata.globals.with(|raw, _inner| {
             for (index, i) in raw.pending_stamps.iter().enumerate() {
@@ -1395,14 +1519,16 @@ impl GpuManager::ver {
                     let flags = info & 0xf;
                     #[ver(V < V13_5)]
                     let flags = info & 0x7;
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "    [{}:{}] flags={} value={:#x}\n",
-                        index,
-                        slot,
-                        flags,
-                        wait_value
-                    );
+                    if log {
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "    [{}:{}] flags={} value={:#x}\n",
+                            index,
+                            slot,
+                            flags,
+                            wait_value
+                        );
+                    }
                     let error = if culprit_slot.is_some() && culprit_slot != Some(slot) {
                         workqueue::WorkError::Killed
                     } else {
@@ -1422,7 +1548,7 @@ impl GpuManager::ver {
     /// full report, and `suppressed` is the number of reports dropped since the
     /// last emitted one (so the coalesced count can be surfaced). The fault is
     /// always handled and recovered regardless of whether it is logged.
-    fn fault_log_ratelimit(&self) -> (bool, u32) {
+    pub(crate) fn fault_log_ratelimit(&self) -> (bool, u32) {
         // Anyone debugging the GPU sets VerboseFaults and wants every report, so
         // never throttle in that case; just drain any coalesced count.
         if debug_enabled(DebugFlags::VerboseFaults) {
@@ -1622,10 +1748,36 @@ impl GpuManager::ver {
         self.rtkit.lock().is_some()
     }
 
+    /// Called with the RTKit lock held before any message to the firmware: once a deep sleep
+    /// is past suspend_noirq nothing is sent until `sleep_complete()`.
+    fn sleep_gate(&self, _rtk: Pin<&mut rtkit::RtKit<GpuManager::ver>>) -> Result {
+        if self.sleep_sealed.load(Ordering::Acquire) {
+            dev_warn!(self.dev.as_ref(), "s2r: GPU message during sleep refused\n");
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// The GPU's `struct device`, for the sleep driver's coprocessor registration.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn raw_device(&self) -> *mut kernel::bindings::device {
+        let pdev: &kernel::platform::Device = self.dev.as_ref();
+        let dev: &kernel::device::Device = pdev.as_ref();
+        dev.as_raw()
+    }
+
+    /// GPU operations started and not yet finished (the firmware's pending-submission count).
+    fn pending_ops(&self) -> u32 {
+        self.initdata
+            .globals
+            .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire))
+    }
+
     /// Ring a doorbell on this manager's RTKit transport, or fail with ENODEV without one.
     fn ring_doorbell(&self, message: u64) -> Result {
         let mut guard = self.rtkit.lock();
-        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        self.sleep_gate(rtk.as_mut())?;
         rtk.send_message(EP_DOORBELL, message)
     }
 
@@ -1637,15 +1789,12 @@ impl GpuManager::ver {
         msg: &fw::channels::DeviceControlMsg::ver,
     ) -> Result<u32> {
         let mut guard = self.rtkit.lock();
-        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        self.sleep_gate(rtk.as_mut())?;
         let token = txch.device_control.send(msg);
         rtk.send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
         Ok(token)
     }
-}
-
-extern "C" {
-    fn asahi_min_cpu_capacity() -> u32;
 }
 
 #[versions(AGX)]
@@ -1662,22 +1811,11 @@ impl Gpu for GpuManager::ver {
     /// sleeps briefly between submissions and the CPU scheduler places and
     /// clocks it like idle work: on G13/G14 a single client then spends more
     /// time waking, recording and submitting than the GPU spends executing.
-    /// Give its blocking syncobj waits the G17 feed's expiring capacity hint
-    /// (half of the capacity scale, valid for 8 ms after each submission) when
-    /// that fits on every CPU, so the hint only raises the clock of the core
-    /// the waiter wakes on. Where the smallest cores are below half scale the
-    /// hint would move the waiter to another cluster instead, so none is given.
-    /// The hint changes no task attribute or affinity.
-    fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
-        /// Half of the CPU capacity scale (0..1024), as for the G17 feed.
-        const WAIT_UTIL_MIN: u32 = 512;
-        const WAIT_HINT_MS: u32 = 8;
-        if !cfg!(CONFIG_UCLAMP_TASK) {
-            return None;
-        }
-        // SAFETY: The helper only reads the per-CPU capacity table.
-        let smallest = unsafe { asahi_min_cpu_capacity() };
-        (smallest >= WAIT_UTIL_MIN).then_some((WAIT_UTIL_MIN, WAIT_HINT_MS))
+    /// Give the blocking syncobj waits of a client that submits back to back
+    /// an expiring capacity hint (see `wait_hint`), armed by that client's own
+    /// submissions. The hint changes no task attribute or affinity.
+    fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        client.after_submit()
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {
@@ -1819,6 +1957,185 @@ impl Gpu for GpuManager::ver {
             window.into_share(),
         )
     }
+
+    fn sleep_prepare(&self, asc_ctl: *mut u8) -> Result {
+        if self.is_crashed() {
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware already crashed before sleep; skipping its stop\n"
+            );
+            return Ok(());
+        }
+        #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+        {
+            let _ = asc_ctl;
+            Err(EBUSY)
+        }
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            // SAFETY: Reads the sleep driver's state: true where its commit stops coprocessors.
+            if !unsafe { apple_sleep_commit_stops_coprocs() } {
+                return Err(EBUSY);
+            }
+            // User space is frozen by now: let the work already submitted retire.
+            for _ in 0..SLEEP_DRAIN_MS / 5 {
+                if self.pending_ops() == 0 {
+                    break;
+                }
+                fsleep(Delta::from_millis(5));
+            }
+            let left = self.pending_ops();
+            if left != 0 {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "s2r: sleep refused, {} GPU submissions still running\n",
+                    left
+                );
+                return Err(EBUSY);
+            }
+            let rtk = self.rtkit.lock().as_ref().ok_or(ENODEV)?.as_raw();
+            let mut slot = self.sleep_stop.lock();
+            *slot = Some(KBox::new(
+                SleepStop {
+                    rtk,
+                    asc_ctl,
+                    ran: false,
+                    idle_ret: 0,
+                    idle_us: 0,
+                },
+                GFP_KERNEL,
+            )?);
+            let data = slot.as_deref_mut().map_or(core::ptr::null_mut(), |c| {
+                core::ptr::from_mut(c).cast::<core::ffi::c_void>()
+            });
+            let dev = self.raw_device();
+            // SAFETY: `dev` is the bound GPU device; `data` stays at the same address until
+            // `sleep_complete()` unregisters it.
+            let ret =
+                unsafe { apple_sleep_coproc_register_first(dev, Some(legacy_commit_stop), data) };
+            if ret != 0 {
+                *slot = None;
+                return Err(Error::from_errno(ret));
+            }
+            // SAFETY: `dev` was just registered.
+            unsafe { apple_sleep_coproc_set_ready(dev, true) };
+            dev_info!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware stops at the sleep commit\n"
+            );
+            Ok(())
+        }
+    }
+
+    fn sleep_seal(&self) -> Result {
+        if self.sleep_stop.lock().is_none() {
+            return Ok(());
+        }
+        let _guard = self.rtkit.lock();
+        let left = self.pending_ops();
+        if left != 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2r: sleep refused, {} GPU submissions started after the prepare\n",
+                left
+            );
+            return Err(EBUSY);
+        }
+        self.sleep_sealed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn sleep_holds_pd(&self) -> bool {
+        self.sleep_stop.lock().is_some()
+    }
+
+    fn sleep_complete(&self, start_cpu: &dyn Fn()) {
+        #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+        let _ = start_cpu;
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            let Some(stop) = self.sleep_stop.lock().take() else {
+                self.sleep_sealed.store(false, Ordering::Release);
+                return;
+            };
+            let dev = self.raw_device();
+            // SAFETY: `dev` is registered until the unregister below; `stop` outlives it.
+            let (stopped, wake_err) = unsafe {
+                let stopped = stop.ran || apple_sleep_coproc_stopped(dev);
+                let wake_err = apple_sleep_coproc_wake_error(dev);
+                apple_sleep_coproc_unregister(dev);
+                (stopped, wake_err)
+            };
+            // SAFETY: Reads a global PM flag word.
+            let real = unsafe { kernel::bindings::pm_resume_via_firmware() };
+            if !stopped {
+                self.sleep_sealed.store(false, Ordering::Release);
+                dev_info!(
+                    self.dev.as_ref(),
+                    "s2r: sleep refused before the commit; GPU firmware kept running\n"
+                );
+                return;
+            }
+            // From here on the firmware is stopped. `sleep_sealed` stays set until it runs
+            // again, so nothing is sent to a halted mailbox; on failure it stays set for good.
+            if !real {
+                // Refused after the commit: the GPU block was not power-cycled, so the idled
+                // ASC cannot be restarted warm.
+                self.sleep_failed(format_args!(
+                    "s2r: sleep refused after the commit; GPU firmware stays stopped until reboot\n"
+                ));
+                return;
+            }
+            if stop.idle_ret != 0 || wake_err != 0 {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware stop failed at the commit (idle {} wake {})\n",
+                    stop.idle_ret, wake_err
+                ));
+                return;
+            }
+            // Restart without `self.rtkit` held: `apple_rtkit_warm_restart()` flushes the RTKit
+            // workqueue and `apple_rtkit_boot()` waits on messages handled there, and the receive
+            // callbacks take that lock to send. While `sleep_sealed` is set they fail fast.
+            // SAFETY: `stop.rtk` is the RTKit instance installed at probe; it lives as long as the
+            // bound device, and the PM core keeps the device bound across this callback.
+            let res = kernel::error::to_result(unsafe {
+                kernel::bindings::apple_rtkit_warm_restart(stop.rtk)
+            })
+            .and_then(|()| {
+                start_cpu();
+                // SAFETY: As above.
+                kernel::error::to_result(unsafe { kernel::bindings::apple_rtkit_boot(stop.rtk) })
+            });
+            if let Err(e) = res {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware warm restart failed: {:?}\n",
+                    e
+                ));
+                return;
+            }
+            self.sleep_sealed.store(false, Ordering::Release);
+            let kick = self.kick_firmware();
+            dev_info!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
+                real,
+                stop.idle_us,
+                kick
+            );
+        }
+    }
+}
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    /// The firmware was stopped at the sleep commit and will not run again: keep the sleep gate
+    /// closed, mark the GPU crashed and fail all pending work.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn sleep_failed(&self, msg: core::fmt::Arguments<'_>) {
+        self.crashed.store(true, Ordering::Relaxed);
+        dev_err!(self.dev.as_ref(), "{}", msg);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+    }
 }
 
 #[versions(AGX)]
@@ -1882,6 +2199,9 @@ impl GpuManager for GpuManager::ver {
             if let Err(err) = powered.push_within_capacity(retained) {
                 core::mem::forget(err.0);
             }
+
+            // Bound the memory held when no PowerOff boundary arrives, oldest first.
+            release_oldest_powered(&mut powered);
         }
 
         let mut guard = self.alloc.lock();
@@ -2002,7 +2322,7 @@ impl GpuManager for GpuManager::ver {
             Some(info) => workqueue::WorkError::Fault(info),
             None => workqueue::WorkError::Timeout,
         };
-        self.mark_pending_events(event_slot.try_into().ok(), error);
+        self.mark_pending_events(event_slot.try_into().ok(), error, log);
         self.recover(log);
     }
 
@@ -2028,7 +2348,7 @@ impl GpuManager for GpuManager::ver {
             Some(info) => workqueue::WorkError::Fault(info),
             None => workqueue::WorkError::Unknown,
         };
-        self.mark_pending_events(None, error);
+        self.mark_pending_events(None, error, log);
         self.recover(log);
     }
 
@@ -2150,7 +2470,8 @@ impl GpuManager for GpuManager::ver {
         let mut fwctl = self.fwctl_channel.lock();
         let token = {
             let mut guard = self.rtkit.lock();
-            let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            self.sleep_gate(rtk.as_mut())?;
             let token = fwctl.send(&msg);
             rtk.send_message(EP_DOORBELL, MSG_FWCTL)?;
             token
@@ -2212,6 +2533,35 @@ impl GpuManagerPriv for GpuManager::ver {
 #[kunit_tests(asahi_gpu_garbage)]
 mod tests {
     use super::*;
+
+    /// Invalidated contexts in invalidation order, numbered from 0.
+    fn invalidated(count: usize) -> KVec<usize> {
+        let mut powered = KVec::with_capacity(count, GFP_KERNEL).unwrap();
+        for context in 0..count {
+            powered.push(context, GFP_KERNEL).unwrap();
+            release_oldest_powered(&mut powered);
+        }
+        powered
+    }
+
+    #[test]
+    fn contexts_up_to_the_bound_all_wait_for_poweroff() {
+        let powered = invalidated(MAX_POWERED_CONTEXTS);
+        assert_eq!(powered.len(), MAX_POWERED_CONTEXTS);
+        assert_eq!(powered[0], 0);
+    }
+
+    #[test]
+    fn churn_without_poweroff_holds_only_the_newest_contexts() {
+        // Four times the bound without a PowerOff: without the bound all would be held.
+        let churned = 4 * MAX_POWERED_CONTEXTS;
+        let powered = invalidated(churned);
+        assert_eq!(powered.len(), MAX_POWERED_CONTEXTS);
+        // The ones invalidated longest ago went first, and the order is kept.
+        assert_eq!(powered[0], churned - MAX_POWERED_CONTEXTS);
+        assert!(powered.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        assert_eq!(powered[MAX_POWERED_CONTEXTS - 1], churned - 1);
+    }
 
     const UNDER: (usize, usize) = (MAX_FW_ALLOC_GARBAGE_OBJECTS, MAX_FW_ALLOC_GARBAGE_BYTES);
     const OVER_COUNT: (usize, usize) = (MAX_FW_ALLOC_GARBAGE_OBJECTS + 1, 0);

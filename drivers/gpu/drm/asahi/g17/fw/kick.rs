@@ -39,6 +39,7 @@ pub(crate) const CONTEXT_MAX: u8 = 0x3f;
 
 const KICK_TIMESTAMP_BITS: u32 = 40;
 const KICK_TIMESTAMP_MASK: u64 = (1 << KICK_TIMESTAMP_BITS) - 1;
+const KICK_TIMESTAMP_HALF: u64 = 1 << (KICK_TIMESTAMP_BITS - 1);
 const KICK_SLOT_MASK: u64 = KICK_SLOTS as u64 - 1;
 /// GPU addresses packed into kick entries are 32-byte aligned and 43 bits wide.
 const PACKED_VA_SHIFT: u32 = 5;
@@ -100,6 +101,13 @@ impl KickTimestamp {
         Self(self.0.wrapping_sub(1) & KICK_TIMESTAMP_MASK)
     }
 
+    /// Returns true when `self` follows `other` in modular 40-bit kick order
+    /// (valid for live kicks of one queue in the same epoch, which are at most `KICK_SLOTS` apart).
+    pub(crate) const fn is_later_than(self, other: Self) -> bool {
+        let delta = self.0.wrapping_sub(other.0) & KICK_TIMESTAMP_MASK;
+        delta != 0 && delta < KICK_TIMESTAMP_HALF
+    }
+
     /// Returns the completion value of this kick: the timestamp in bits 39:0
     /// and `pass_seq`, the low byte of the logical queue's render-pass count,
     /// in bits 47:40.
@@ -136,6 +144,11 @@ impl KickDependency {
     /// Returns the queue that was kicked.
     pub(crate) const fn qid(self) -> u8 {
         self.qid
+    }
+
+    /// Returns the kick timestamp on [`Self::qid`].
+    pub(crate) const fn timestamp(self) -> KickTimestamp {
+        self.timestamp
     }
 
     /// Returns the dependency word: the timestamp in bits 39:0 and the QID in
@@ -184,15 +197,13 @@ pub(crate) struct WriteRange {
 
 /// Class of an [`McacheRange`].
 ///
-/// The auxiliary framebuffer range takes class 2 and attachment ranges take
-/// class 1.
+/// Attachment ranges take class 1; a fragment pass's auxiliary framebuffer
+/// range would take class 2, but fragment kicks name no MCache table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum McacheClass {
-    /// A render-target attachment.
+    /// Memory the work writes: a compute write range.
     Attachment = 1,
-    /// The auxiliary framebuffer.
-    AuxFramebuffer = 2,
 }
 
 /// One MCache range: a GPU address range that work writes, in 128-byte cache
@@ -256,8 +267,8 @@ pub(crate) const MCACHE_INLINE_RANGES: usize = 16;
 pub(crate) struct RegisterArray {
     /// Register writes, in order.
     pub(crate) entries: [RegisterWrite; REGISTER_ARRAY_ENTRIES],
-    /// Space after the entries. The first fragment array keeps its MCache
-    /// table here when the table fits; it is zero everywhere else.
+    /// Space after the entries. A compute descriptor's main array keeps its
+    /// MCache table here; it is zero everywhere else.
     pub(crate) mcache: [McacheRange; MCACHE_INLINE_RANGES],
     /// GPU address of this array, as seen by the work's VM.
     pub(crate) self_va: u64,
@@ -376,7 +387,7 @@ pub(crate) struct KickArgs<'a> {
     /// Kicks of other queues this kick must wait for.
     pub(crate) barriers: &'a [KickDependency],
     /// Two-bit completion classes for each explicit dependency followed by
-    /// the implicit parent and the ancestor if any. Interfaces without typed
+    /// the input class for the implicit parent and the ancestor if any. Interfaces without typed
     /// dependencies use `None`.
     pub(crate) dependency_types: Option<&'a [u8]>,
     /// GPU address of the work descriptor (firmware alias).
@@ -428,7 +439,7 @@ pub(crate) struct KickEntry {
     /// Valid-dependency mask in bits 31:0, QoS slot in bits 39:32, class in
     /// bits 47:40; bits 63:48 are all ones.
     pub(crate) dependency_control: u64,
-    /// Explicit barriers followed by the implicit parent.
+    /// Explicit barriers followed by any remaining implicit dependencies.
     pub(crate) dependencies: [u64; KICK_DEPENDENCIES],
     /// Engine-specific event mask.
     pub(crate) event_mask: [u64; 4],
@@ -474,7 +485,10 @@ impl KickEntry {
     /// Builds the entry described by `args`.
     pub(crate) fn new(args: &KickArgs<'_>) -> Result<Self> {
         let barriers = args.barriers.len();
-        let count = barriers + 1 + usize::from(args.ancestor.is_some());
+        let parent = KickDependency { qid: args.qid, timestamp: args.parent };
+        let explicit_parent = args.barriers.iter().position(|barrier| *barrier == parent);
+        let input_count = barriers + 1 + usize::from(args.ancestor.is_some());
+        let count = input_count - usize::from(explicit_parent.is_some());
         if args.qid > QID_MAX
             || barriers > KICK_BARRIERS_MAX
             || count > KICK_DEPENDENCIES
@@ -502,23 +516,37 @@ impl KickEntry {
         };
 
         let mut dependencies = [0; KICK_DEPENDENCIES];
-        for (slot, barrier) in dependencies.iter_mut().zip(args.barriers) {
-            *slot = barrier.word();
-        }
-        // The implicit dependencies on this queue follow the barriers: the parent, then the
-        // ancestor if any (`count` fits the array).
-        let implicit = [Some(args.parent), args.ancestor].into_iter().flatten();
-        for (slot, timestamp) in dependencies[barriers..].iter_mut().zip(implicit) {
-            *slot = KickDependency { qid: args.qid, timestamp }.word();
-        }
         let mut dependency_types = 0;
-        if let Some(types) = args.dependency_types {
-            if types.len() != count || types.iter().any(|kind| *kind > 3) {
-                return Err(EINVAL);
+        if args.dependency_types.is_some_and(|types| {
+            types.len() != input_count || types.iter().any(|kind| *kind > 3)
+        }) {
+            return Err(EINVAL);
+        }
+        // A barrier on the parent already supplies its ordering. In particular,
+        // a pipelined implicit dependency must not shadow a completion wait.
+        let implicit = [Some(parent), args.ancestor.map(|timestamp| KickDependency {
+            qid: args.qid,
+            timestamp,
+        })];
+        let mut slot = 0;
+        for (index, dependency) in Iterator::chain(
+            args.barriers.iter().copied(),
+            implicit.into_iter().flatten(),
+        )
+        .enumerate()
+        {
+            if index == barriers && explicit_parent.is_some() {
+                continue;
             }
-            for (index, kind) in types.iter().enumerate() {
-                dependency_types |= u64::from(*kind) << (2 * index);
+            dependencies[slot] = dependency.word();
+            if let Some(types) = args.dependency_types {
+                let mut kind = types[index];
+                if dependency == parent && args.parent == KickTimestamp::ZERO && kind == 1 {
+                    kind = 3;
+                }
+                dependency_types |= u64::from(kind) << (2 * slot);
             }
+            slot += 1;
         }
         let mask = if count == KICK_DEPENDENCIES {
             u32::MAX
@@ -654,5 +682,53 @@ impl RenderRegistration {
 
     pub(crate) fn queues(&self) -> &[KsmQueue; 2] {
         &self.queues
+    }
+}
+
+#[kunit_tests(asahi_g17_kick_dependencies)]
+mod tests {
+    use super::{KickArgs, KickDependency, KickEntry, KickQos, KickTimestamp};
+
+    fn kick(parent: KickTimestamp, barriers: &[KickDependency], types: &[u8]) -> KickEntry {
+        KickEntry::new(&KickArgs {
+            qid: 5,
+            timestamp: KickTimestamp::FIRST,
+            parent,
+            ancestor: Some(KickTimestamp::FIRST),
+            barriers,
+            dependency_types: Some(types),
+            descriptor_va: 0,
+            queue_va: 0,
+            qos: KickQos { slot: 0, class: 0 },
+            mcache: None,
+            event_mask: [0; 4],
+            register_arrays: [None; 4],
+            scs_enabled: false,
+            compute_matrix: false,
+            priority: 0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_parent_keeps_completion_class_and_ancestor_keeps_its_slot() {
+        let parent = KickTimestamp::new(KickTimestamp::FIRST.get() + 1).unwrap();
+        let dependency = KickDependency::new(5, parent).unwrap();
+        let entry = kick(parent, &[dependency], &[2, 3, 1]);
+        assert_eq!(entry.dependency_control as u32, 0b11);
+        assert_eq!(entry.dependencies[0], dependency.word());
+        assert_eq!(
+            entry.dependencies[1],
+            KickDependency::new(5, KickTimestamp::FIRST).unwrap().word()
+        );
+        assert_eq!(entry.dependencies[2], 0);
+        assert_eq!(entry.dependency_types, 2 | (1 << 2));
+    }
+
+    #[test]
+    fn fresh_empty_parent_uses_pipelined_class() {
+        let entry = kick(KickTimestamp::ZERO, &[], &[1, 1]);
+        assert_eq!(entry.dependency_control as u32, 0b11);
+        assert_eq!(entry.dependency_types, 3 | (1 << 2));
     }
 }

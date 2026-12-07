@@ -28,6 +28,10 @@ struct State {
 #[pin_data]
 pub(crate) struct Availability {
     generation: AtomicU64,
+    /// Set by `observe()` before checking the resource so `advance()` can skip the `SeqCst`
+    /// `generation.fetch_add(1)` RMW on uncontended notifications while preserving Dekker
+    /// ordering with every concurrent observer/waiter.
+    observed: AtomicBool,
     has_waiters: AtomicBool,
     #[pin]
     state: Mutex<State>,
@@ -39,6 +43,7 @@ impl Availability {
         Arc::pin_init(
             try_pin_init!(Self {
                 generation: AtomicU64::new(0),
+                observed: AtomicBool::new(false),
                 has_waiters: AtomicBool::new(false),
                 state <- new_mutex!(
                     State { waiters: None },
@@ -51,8 +56,13 @@ impl Availability {
     }
 
     /// Sample before checking capacity under the resource's own synchronization.
+    /// Reads `generation` before publishing `observed = true` with `SeqCst`, pairing with
+    /// `advance()` clearing `observed` before incrementing `generation`: any `advance()` that
+    /// clears `observed` after this store is guaranteed to bump `generation` past `gen`.
     pub(crate) fn observe(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        let gen = self.generation.load(Ordering::Acquire);
+        self.observed.store(true, Ordering::SeqCst);
+        gen
     }
 
     pub(crate) fn has_waiters(&self) -> bool {
@@ -126,6 +136,11 @@ impl Availability {
 
     /// Notifies, returning the generation before this notification.
     fn advance(&self) -> u64 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !self.observed.load(Ordering::Relaxed) && !self.has_waiters.load(Ordering::Relaxed) {
+            return self.generation.load(Ordering::Relaxed);
+        }
+        self.observed.store(false, Ordering::SeqCst);
         let previous = self.generation.fetch_add(1, Ordering::SeqCst);
         if !self.has_waiters.load(Ordering::SeqCst) {
             return previous;

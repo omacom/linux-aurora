@@ -210,10 +210,13 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 
 	/* Pin before publishing the command, including an uncertain send failure. */
 	s->input_mem = ave_vb2_get(&src->vb2_buf);
+	s->dma_faults = apple_ave_dma_fault_count(ave->dma_faults);
+	s->dma_faulted = false;
 	ret = ave_ipc_submit(ave, buf, len, fw->process_timeout_us, false);
 	if (ret)
 		return ret;
 	s->src = src;
+	s->bitrate = bitrate;
 	s->busy = true;
 	s->status = 0;
 	sess->progress = jiffies;

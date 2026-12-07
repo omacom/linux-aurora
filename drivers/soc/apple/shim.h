@@ -57,7 +57,7 @@ void *sep_store_open_trunc(const char *path);
 void *sep_store_open_writable_existing(const char *path);
 void *sep_store_open_ro(const char *path);
 void *sep_store_open_block(const char *path, int writable);
-void *sep_store_open_internal_block(const char *path, int writable);
+void *sep_store_open_internal_block(const char *label, int writable);
 void sep_store_close(void *handle);
 long long sep_store_size(void *handle);
 long sep_store_read(void *handle, long long off, void *buf, size_t len);
@@ -179,6 +179,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_RESTORE_RESTORED	1
 #define SEP_DIAG_RESTORE_EMPTY		2
 #define SEP_DIAG_RESTORE_UNPROVEN	3
+#define SEP_DIAG_RESTORE_REFUSED	4
 
 /* Mirrored by xart_guard.rs (Matching). */
 #define SEP_DIAG_MATCHING_UNKNOWN	0
@@ -209,6 +210,14 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_PNON_FAILED		3
 #define SEP_DIAG_PNON_DIGEST_LEN	48
 
+/*
+ * Mirrored by diag.rs (Trusted). The word keeps the state in its low byte and,
+ * for SEP_DIAG_TRUSTED_REFUSED, the enclave's status in the next one.
+ */
+#define SEP_DIAG_TRUSTED_UNKNOWN	0
+#define SEP_DIAG_TRUSTED_READY		1
+#define SEP_DIAG_TRUSTED_REFUSED	2
+
 /* Mirrored by diag.rs (Offer): endpoints checked at bring-up, sent nothing. */
 #define SEP_DIAG_OFFER_PENDING		0
 #define SEP_DIAG_OFFER_IDLE		1
@@ -216,6 +225,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_EP_SSE			0x0c
 #define SEP_DIAG_EP_HIBE		0x14
 #define SEP_DIAG_EP_SKDL		0x17
+#define SEP_DIAG_EP_SREP		0x1b
 
 struct device;
 
@@ -233,11 +243,16 @@ unsigned int sep_diag_sensor_bind(void);
 void sep_diag_set_sensor_result(unsigned int bind, bool online);
 void sep_diag_set_bio_published(void);
 void sep_diag_set_touchid(bool started);
+void sep_diag_set_touchid_absent(void);
 void sep_diag_set_sensor_attach(int state);
 void sep_diag_set_restore(int state);
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
 			     int matching);
 void sep_diag_xart_guard_refused(int matching);
+void sep_diag_set_trusted(int state, int status);
+void sep_diag_set_trusted_atomic(atomic_t *word, int state, int status);
+void sep_diag_clear_trusted_refusal(void);
+void sep_diag_clear_trusted_refusal_atomic(atomic_t *word);
 void sep_diag_bringup_ended(void);
 void sep_diag_set_endpoint(u8 id, u32 name);
 void sep_diag_set_os_identity(int source);
@@ -248,6 +263,8 @@ void sep_diag_set_offer(u8 endpoint, int state);
 unsigned int sep_diag_sse_event(void);
 unsigned int sep_diag_xarm_failed(void);
 unsigned int sep_diag_unhandled(void);
+unsigned int sep_diag_sensor_bringup_failed(void);
+unsigned int sep_diag_capture_frame_error(void);
 void sep_diag_sleep(bool entering);
 void sep_diag_log_summary(struct device *dev);
 

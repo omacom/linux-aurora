@@ -11,8 +11,11 @@ int nvkm_volt_new_(const struct nvkm_volt_func *, struct nvkm_device *, enum nvk
 
 struct nvkm_volt_func {
 	int (*oneinit)(struct nvkm_volt *);
+	int (*fini)(struct nvkm_volt *volt, bool suspend);
 	int (*volt_get)(struct nvkm_volt *);
 	int (*volt_set)(struct nvkm_volt *, u32 uv);
+	bool (*can_set)(struct nvkm_volt *volt);
+	u32 (*max_uv_get)(struct nvkm_volt *volt, int temp_c);
 	int (*vid_get)(struct nvkm_volt *);
 	int (*vid_set)(struct nvkm_volt *, u8 vid);
 	int (*set_id)(struct nvkm_volt *, u8 id, int condition);

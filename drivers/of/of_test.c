@@ -170,6 +170,107 @@ static struct kunit_suite of_address_suite = {
 	.test_cases = of_address_test_cases,
 };
 
+#if IS_ENABLED(CONFIG_OF_ADDRESS)	/* platform.c builds the helpers only with it */
+/*
+ * The node flags of_platform_notify() reads, stepped through the orders in
+ * which registrations, removals and the notifier can interleave.
+ */
+static struct device_node *of_claim_test_node(struct kunit *test)
+{
+	struct device_node *np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	return np;
+}
+
+static void of_platform_claim_completes(struct kunit *test)
+{
+	struct device_node *np = of_claim_test_node(test);
+
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_claim_node(np));
+	of_platform_claim_done(np);
+	KUNIT_EXPECT_TRUE(test, of_platform_node_held(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_claim_node(np));
+}
+
+static void of_platform_claim_fails(struct kunit *test)
+{
+	struct device_node *np = of_claim_test_node(test);
+
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	of_platform_claim_drop(np);
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	KUNIT_EXPECT_FALSE(test, of_node_check_flag(np, OF_POPULATED));
+	KUNIT_EXPECT_TRUE(test, of_platform_claim_node(np));
+}
+
+/*
+ * of_platform_device_destroy() clears OF_POPULATED before it unregisters the
+ * old device. A new registration that claims the node meanwhile does not
+ * count until its own device is added, and not at all if that fails on the
+ * old device's name.
+ */
+static void of_platform_claim_after_removal(struct kunit *test)
+{
+	struct device_node *np = of_claim_test_node(test);
+
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	of_platform_claim_done(np);
+	of_node_clear_flag(np, OF_POPULATED);	/* removal, still unregistering */
+
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	of_platform_claim_drop(np);		/* name clash with the old device */
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	of_platform_claim_done(np);		/* old device gone: added */
+	KUNIT_EXPECT_TRUE(test, of_platform_node_held(np));
+}
+
+/* A removal during a registration does not open the node to a second one. */
+static void of_platform_claim_removed_while_adding(struct kunit *test)
+{
+	struct device_node *np = of_claim_test_node(test);
+
+	KUNIT_ASSERT_TRUE(test, of_platform_claim_node(np));
+	of_node_clear_flag(np, OF_POPULATED);
+	KUNIT_EXPECT_FALSE(test, of_platform_claim_node(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	of_platform_claim_done(np);
+	KUNIT_EXPECT_FALSE(test, of_platform_node_held(np));
+	KUNIT_EXPECT_TRUE(test, of_platform_claim_node(np));
+}
+
+/* A node another subsystem marks populated counts as held, as before. */
+static void of_platform_claim_other_holder(struct kunit *test)
+{
+	struct device_node *np = of_claim_test_node(test);
+
+	of_node_set_flag(np, OF_POPULATED);
+	KUNIT_EXPECT_TRUE(test, of_platform_node_held(np));
+	KUNIT_EXPECT_FALSE(test, of_platform_claim_node(np));
+}
+
+static struct kunit_case of_platform_claim_test_cases[] = {
+	KUNIT_CASE(of_platform_claim_completes),
+	KUNIT_CASE(of_platform_claim_fails),
+	KUNIT_CASE(of_platform_claim_after_removal),
+	KUNIT_CASE(of_platform_claim_removed_while_adding),
+	KUNIT_CASE(of_platform_claim_other_holder),
+	{}
+};
+
+static struct kunit_suite of_platform_claim_suite = {
+	.name = "of_platform_claim",
+	.test_cases = of_platform_claim_test_cases,
+};
+kunit_test_suite(of_platform_claim_suite);
+#endif /* CONFIG_OF_ADDRESS */
+
 kunit_test_suites(
 	&of_dtb_suite, &of_address_suite,
 );

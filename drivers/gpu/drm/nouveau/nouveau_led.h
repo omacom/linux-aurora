@@ -33,6 +33,12 @@ struct nouveau_led {
 	struct drm_device *dev;
 
 	struct led_classdev led;
+	bool has_logo;
+
+	/* output enable of a board-level RGB LED controller (DCB GPIO 0x6b) */
+	struct led_classdev ext_enable;
+	u8 ext_enable_line;
+	bool has_ext_enable;
 };
 
 static inline struct nouveau_led *

@@ -83,6 +83,46 @@
 &dcp {
 	apple,panel-width-mm = <302>;
 	apple,panel-height-mm = <196>;
+	apple,pmc-interface = <&pmc_disp0>;
+
+	panel: panel {
+		compatible = "apple,panel-j604", "apple,panel-mini-led", "apple,panel";
+		/* 3024x1964 at 254 ppi; 74 notch rows above the desktop. */
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+		apple,max-brightness = <1000>;
+	};
+};
+
+/*
+ * The DCP powers its display domains down while blanked
+ * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
+ * J604 ADT has them (42 and 8), and the consumer-switched display power states.
+ */
+&ps_disp_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x2504c 0x3 0x3>, <0x25070 0x1 0x0>;
+};
+
+&dcp_dart {
+	apple,clock-protection = <&ps_prot 42>;
+};
+
+&disp0_dart {
+	apple,clock-protection = <&ps_prot 8>;
 };
 
 /*
@@ -293,10 +333,74 @@
 &wifi0 {
 	/* ADT /arm-io/wlan module-instance */
 	brcm,board-type = "apple,guam";
+	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,guam";
+};
+
+/* Native radio sleep recovery needs CLKREQ# (ADT pci-bridge0 function-clkreq 0xa0). */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
+/*
+ * External DCP deep-sleep power-off: consumer-switched power states and
+ * ADT-verified clock-protection slices (5, 4, 30, 29), matching the J713.
+ */
+&ps_dispext0_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext0 4 0x800104>;
+};
+
+&ps_dispext0_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	power-domains = <&ps_dispext0_sys>, <&pmc_dispext0>;
+};
+
+&ps_dispext0_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
+};
+
+&ps_dispext1_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext1 4 0x800104>;
+};
+
+&ps_dispext1_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
+};
+
+&ps_dispext1_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
+};
+
+&dcpext0_dart {
+	apple,clock-protection = <&ps_prot 5>;
+};
+
+&dispext0_dart {
+	apple,clock-protection = <&ps_prot 4>;
+};
+
+&dcpext1_dart {
+	apple,clock-protection = <&ps_prot 30>;
+};
+
+&dispext1_dart {
+	apple,clock-protection = <&ps_prot 29>;
 };
 
 /*
@@ -370,6 +474,42 @@
 };
 
 &avd {
+	status = "okay";
+};
+
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
 	status = "okay";
 };
 
@@ -634,14 +774,8 @@
 	cirrus,ring-sense-detect;
 };
 
-/*
- * ProRes: the engine and its DART. The driver binds the T8132 engine whenever
- * apple/prores-t8132-init.bin is installed and leaves it off without it.
- */
-&dart_apr0 {
+&aop_spmi1 {
 	status = "okay";
 };
 
-&apr {
-	status = "okay";
-};
+#include "t8132-j713-j715-dpaudio.dtsi"

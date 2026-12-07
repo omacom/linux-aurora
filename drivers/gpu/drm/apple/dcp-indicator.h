@@ -18,6 +18,9 @@
 #include <drm/drm_plane.h>
 #endif
 
+/* Top-right screen-edge inset (in pixels) for the camera privacy indicator. */
+#define DCP_INDICATOR_MARGIN	12
+
 enum dcp_ind_state {
 	DCP_IND_OFF,
 	/* Requested; no present carrying the square has completed yet. */
@@ -132,6 +135,58 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
 	return ind->wanted && ind->state == DCP_IND_OFF;
+}
+
+/*
+ * Non-H17 IOMFB templates do not retain a full per-present scanout snapshot:
+ * track the indicator slot's presented and in-flight framebuffer pointers
+ * alongside the indicator state.
+ */
+struct dcp_ind_slot {
+	struct drm_framebuffer *presented;
+	struct drm_framebuffer *pending;
+};
+
+/*
+ * Prepare a non-H17 swap for the indicator slot. Returns true when the slot
+ * was not touched by the commit, still holds a presented framebuffer, and the
+ * indicator is no longer wanted, so the caller must emit a null-layer update.
+ */
+static inline bool dcp_ind_slot_prepare(struct dcp_ind_slot *slot,
+					const struct dcp_indicator *ind,
+					bool touched,
+					struct drm_framebuffer *fb)
+{
+	if (touched) {
+		slot->pending = fb;
+		return false;
+	}
+	if (slot->presented && !ind->wanted) {
+		slot->pending = NULL;
+		return true;
+	}
+	slot->pending = slot->presented;
+	return false;
+}
+
+/* Complete a non-H17 swap: promote the in-flight slot fb and return it. */
+static inline struct drm_framebuffer *dcp_ind_slot_complete(struct dcp_ind_slot *slot)
+{
+	slot->presented = slot->pending;
+	return slot->presented;
+}
+
+/* Roll back a rejected or timed-out non-H17 swap without changing presented. */
+static inline void dcp_ind_slot_abort(struct dcp_ind_slot *slot)
+{
+	slot->pending = slot->presented;
+}
+
+/* Drop both presented and in-flight state (power-off, sleep, shutdown, release). */
+static inline void dcp_ind_slot_reset(struct dcp_ind_slot *slot)
+{
+	slot->presented = NULL;
+	slot->pending = NULL;
 }
 
 enum dcp_ind_plane_action {

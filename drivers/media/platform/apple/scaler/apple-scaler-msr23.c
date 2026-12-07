@@ -23,6 +23,7 @@
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 
 #include <kunit/visibility.h>
@@ -471,20 +472,44 @@ static int msr23_matrix(u32 *img, const struct msr23_job *job, bool to_yuv, bool
 	return 0;
 }
 
+static u32 msr23_ybpp(const struct msr23_fmt *f)
+{
+	return f->rgb ? 4 : msr23_bits(f, 0) > 8 ? 2 : 1;
+}
+
+static bool msr23_strides_ok(const struct msr23_pic *p, const struct msr23_fmt *f)
+{
+	u32 ybpp = msr23_ybpp(f);
+	u32 plane_bytes;
+
+	if (p->stride[0] < p->width * ybpp ||
+	    check_mul_overflow(p->height, p->stride[0], &plane_bytes))
+		return false;
+	if (!f->rgb && !f->grey) {
+		u32 min_cstride = (p->width / f->hs) * 2 * ybpp;
+
+		if (p->stride[1] < min_cstride ||
+		    check_mul_overflow(p->height / f->vs, p->stride[1], &plane_bytes))
+			return false;
+	}
+	return true;
+}
+
 static bool msr23_size_ok(const struct msr23_pic *p)
 {
 	return !((p->width | p->height) & 1) && min(p->width, p->height) >= MSR23_MIN_SIZE &&
-	       p->width <= MSR23_MAX_WIDTH && (u64)p->width * p->height <= MSR23_MAX_PIXELS;
+	       max(p->width, p->height) <= MSR23_MAX_WIDTH &&
+	       (u64)p->width * p->height <= MSR23_MAX_PIXELS;
 }
 
-/* A job's crop or compose rectangle: all of the picture when its width is 0. */
+/* A job's crop or compose rectangle: all of the picture when all fields are 0. */
 static void msr23_region(const struct msr23_pic *p, const struct v4l2_rect *r,
 			 struct v4l2_rect *out)
 {
-	if (r->width)
-		*out = *r;
-	else
+	if (!r->left && !r->top && !r->width && !r->height)
 		*out = (struct v4l2_rect){ 0, 0, p->width, p->height };
+	else
+		*out = *r;
 }
 
 /* Even, at least the minimum size, and inside the picture. */
@@ -536,12 +561,20 @@ static void msr23_turned(const struct msr23_job *job, const struct v4l2_rect *c,
  */
 int msr23_check(const struct msr23_job *job)
 {
-	const struct msr23_pic *sp = &job->src, *dp = &job->dst;
-	const struct msr23_fmt *s = msr23_fmt(sp->fourcc), *d = msr23_fmt(dp->fourcc);
+	const struct msr23_pic *sp, *dp;
+	const struct msr23_fmt *s, *d;
 	struct v4l2_rect c, o;
 	u32 sw, sh, dw, dh;
 
-	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey)
+	if (!job)
+		return -EINVAL;
+	sp = &job->src;
+	dp = &job->dst;
+	s = msr23_fmt(sp->fourcc);
+	d = msr23_fmt(dp->fourcc);
+
+	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
+	    !msr23_strides_ok(sp, s) || !msr23_strides_ok(dp, d))
 		return -EINVAL;
 	if (job->rotate % 90 || job->rotate > 270)
 		return -EINVAL;
@@ -565,6 +598,15 @@ int msr23_check(const struct msr23_job *job)
 	if (s->rgb != d->rgb && sw == dw && sh == dh && !(job->rotate % 180) &&
 	    (msr23_orient(job) & 0x70))
 		return -EINVAL;
+	if (s->rgb != d->rgb) {
+		struct asc_csc csc;
+
+		if (asc_csc_compute(job->enc,
+				    job->full ? V4L2_QUANTIZATION_FULL_RANGE :
+				    V4L2_QUANTIZATION_LIM_RANGE,
+				    !s->rgb, &csc))
+			return -EINVAL;
+	}
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_check);
@@ -582,8 +624,8 @@ EXPORT_SYMBOL_IF_KUNIT(msr23_check);
  */
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 {
-	const struct msr23_pic *sp = &job->src, *dp = &job->dst;
-	const struct msr23_fmt *s = msr23_fmt(sp->fourcc), *d = msr23_fmt(dp->fourcc);
+	const struct msr23_pic *sp, *dp;
+	const struct msr23_fmt *s, *d;
 	struct v4l2_rect c, o, whole;
 	struct msr23_pic sub;
 	u32 sw, sh, dw, dh, ybpp;
@@ -593,9 +635,15 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	unsigned int i;
 	int ret;
 
+	if (!job || !img || !out)
+		return -EINVAL;
 	ret = msr23_check(job);
 	if (ret)
 		return ret;
+	sp = &job->src;
+	dp = &job->dst;
+	s = msr23_fmt(sp->fourcc);
+	d = msr23_fmt(dp->fourcc);
 	/*
 	 * The source is read rotated: from the reader on, the pipe (scaler,
 	 * window) works in the destination's orientation.
@@ -655,7 +703,7 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	sub.height = o.height;
 	whole = (struct v4l2_rect){ 0, 0, o.width, o.height };
 	msr23_side(img, &sub, &whole, d, true);
-	ybpp = d->rgb ? 4 : msr23_bits(d, 0) > 8 ? 2 : 1;
+	ybpp = msr23_ybpp(d);
 	out->dst_off[0] = (u32)o.top * dp->stride[0] + (u32)o.left * ybpp;
 	out->dst_off[1] = d->rgb || d->grey ? 0 :
 			  (u32)o.top / d->vs * dp->stride[1] + (u32)o.left / d->hs * 2 * ybpp;

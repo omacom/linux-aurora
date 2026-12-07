@@ -67,6 +67,10 @@ pub trait Operations {
     /// before the endpoint map is acknowledged.
     const COPROC_PLACES_BUFFERS: bool = false;
 
+    /// Whether [`Operations::recv_message_early`] is safe in raw hard-IRQ context
+    /// (no allocations, no sleeping locks, no non-raw spinlocks).
+    const RECV_MESSAGE_EARLY_RAW: bool = false;
+
     /// Called when RTKit crashes.
     fn crashed(_data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {}
 
@@ -217,11 +221,15 @@ unsafe extern "C" fn shmem_destroy_callback<T: Operations>(
 
 impl<T: Operations> RtKit<T> {
     const VTABLE: bindings::apple_rtkit_ops = bindings::apple_rtkit_ops {
-        flags: if T::COPROC_PLACES_BUFFERS {
+        flags: (if T::COPROC_PLACES_BUFFERS {
             bindings::APPLE_RTKIT_COPROC_PLACES_BUFFERS
         } else {
             0
-        },
+        }) | (if T::RECV_MESSAGE_EARLY_RAW {
+            bindings::APPLE_RTKIT_RECV_EARLY_RAW
+        } else {
+            0
+        }),
         syslog_is_debug: None,
         crashed: Some(crashed_callback::<T>),
         recv_message: Some(recv_message_callback::<T>),
@@ -386,6 +394,12 @@ impl<T: Operations> RtKit<T> {
     pub fn idle(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
         to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
+    }
+
+    /// Requests IOP power gating on supporting firmware and waits for its acknowledgment.
+    pub fn pwrgate(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_pwrgate(self.rtk) })
     }
 
     /// Prepares for HELLO from firmware restarting warm, which keeps its buffers and rings. The

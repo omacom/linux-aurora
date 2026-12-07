@@ -120,6 +120,7 @@ struct t6050_dp {
 	int rate;
 	bool enabled, faulted;
 	bool typec, reverse, multifunction;
+	bool fixed_sleep_stopped;
 	struct apple_rtkit *rtkit;
 	void __iomem *fw_data;
 	bool fw_running;
@@ -646,8 +647,9 @@ static int t6050_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 		return -EBUSY;
 	if (mode == PHY_MODE_DP)
 		return dp->typec ? (dp->enabled ? 0 : -ENOLINK) : atc_start(dp);
+	/* A fixed DP PHY stays started (see t6050_dp_start_fixed()): only its link goes down. */
 	if (mode == PHY_MODE_INVALID)
-		return dp->combo ? atc_link_rate(dp, -1) : atc_stop(dp);
+		return dp->combo || !dp->typec ? atc_link_rate(dp, -1) : atc_stop(dp);
 	return -EINVAL;
 }
 
@@ -997,6 +999,25 @@ static int t6050_typec_register(struct t6050_dp *dp)
 	return devm_add_action_or_reset(dp->dev, t6050_typec_mux_release, mux);
 }
 
+/*
+ * A fixed DP PHY, one without a Type-C mux (the PHY in front of an HDMI port's DP-to-HDMI converter),
+ * has nothing that starts it before the display processor connects: a Type-C PHY is started by its
+ * mux, and the display processor only asks for DisplayPort mode (t6050_dp_set_mode()) once the link
+ * is up. Firmware 27 does not get that far with the PHY off: the connect fails with link faults
+ * 22/24 on the PHY's target. Start it once here; it stays started until shutdown.
+ */
+static void t6050_dp_start_fixed(struct t6050_dp *dp)
+{
+	int ret;
+
+	if (dp->typec || dp->combo)
+		return;
+	scoped_guard(mutex, &dp->lock)
+		ret = atc_start(dp);
+	if (ret)
+		dev_warn(dp->dev, "fixed DP PHY did not start: %d\n", ret);
+}
+
 static int t6050_dp_probe(struct platform_device *pdev)
 {
 	static const char * const domains[] = {"usb-aon", "common", "wrapper", "usb"};
@@ -1217,7 +1238,10 @@ static int t6050_dp_probe(struct platform_device *pdev)
 	provider = devm_of_phy_provider_register(dev, dp->combo ? combo_xlate : of_phy_simple_xlate);
 	if (IS_ERR(provider))
 		return PTR_ERR(provider);
-	return dp->typec ? t6050_typec_register(dp) : 0;
+	if (dp->typec)
+		return t6050_typec_register(dp);
+	t6050_dp_start_fixed(dp);
+	return 0;
 }
 
 static void t6050_dp_shutdown(struct platform_device *pdev)
@@ -1233,8 +1257,21 @@ static int t6050_dp_suspend_late(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (!dp->combo)
+	if (!dp->combo) {
+		int ret;
+
+		if (dp->typec || !pm_suspend_via_firmware())
+			return 0;
+		guard(mutex)(&dp->lock);
+		dp->fixed_sleep_stopped = false;
+		if (!dp->enabled || dp->faulted)
+			return 0;
+		ret = atc_stop(dp);
+		if (ret)
+			return ret;
+		dp->fixed_sleep_stopped = true;
 		return 0;
+	}
 	if (pm_suspend_no_platform()) {
 		combo_s2idle_hold(dp);
 		return 0;
@@ -1274,8 +1311,20 @@ static int t6050_dp_resume(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (dp->combo)
+	if (dp->combo) {
 		combo_resume(dp);
+		return 0;
+	}
+	if (!dp->typec) {
+		bool restart;
+
+		scoped_guard(mutex, &dp->lock) {
+			restart = dp->fixed_sleep_stopped;
+			dp->fixed_sleep_stopped = false;
+		}
+		if (restart)
+			t6050_dp_start_fixed(dp);
+	}
 	return 0;
 }
 

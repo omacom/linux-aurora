@@ -89,8 +89,8 @@ static bool of_machine_is_compatible(const char *s) {
 }
 /* No /chosen: the qualified-firmware term is off and the Air gates decide. */
 static struct device_node *of_chosen;
-static int of_property_read_string(const struct device_node *n,const char *p,const char **out) {
-    (void)n;(void)p;(void)out;return -22;
+static int aurora_chosen_read_string(const struct device_node *n,const char *k,const char **out) {
+    (void)n;(void)k;(void)out;return -22;
 }
 AIR_HELPER
 static bool of_device_is_compatible(const struct device_node *n,const char *s) {

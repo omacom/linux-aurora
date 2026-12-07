@@ -140,6 +140,7 @@ static struct av_v14_test *av_v14_setup(struct kunit *test)
 	t->dcp->desktop_external = true;
 
 	init_rwsem(&asrv->srv_rwsem);
+	init_rwsem(&asrv->audio_cb_rwsem);
 	mutex_init(&asrv->plug_lock);
 	mutex_init(&asrv->open_lock);
 	init_waitqueue_head(&asrv->gen_wq);

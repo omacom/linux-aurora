@@ -531,6 +531,9 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	}
 	if (!timing || clock > 2550000)
 		return ERR_PTR(-ERANGE);
+	/* A swap-paced panel takes any rate down to its lowest, not only its timings'. */
+	if (metadata->vrr_min_hz && metadata->vrr_min_hz < min_v)
+		min_v = metadata->vrr_min_hz;
 
 	memcpy(block.header, "\x00\xff\xff\xff\xff\xff\xff\x00", 8);
 	block.product_id.manufacturer_name = cpu_to_be16(manufacturer);

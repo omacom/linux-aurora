@@ -41,6 +41,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j293", "apple,panel";
 		width-mm = <286>;
@@ -265,22 +267,6 @@
 	status = "okay";
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
 };
@@ -294,8 +280,11 @@
 	sound {
 		compatible = "apple,j293-macaudio", "apple,macaudio";
 		model = "MacBook Pro J293";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "pulldown";
 			dai-tdm-idle-mode-2 = "pulldown";
@@ -310,6 +299,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -327,6 +317,7 @@
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 

@@ -26,20 +26,28 @@ properties:
       - items:
           - enum:
               - apple,t6000-aop-accel
+              - apple,t6020-aop-accel
               - apple,t6030-aop-accel
               - apple,t6031-aop-accel
               - apple,t6041-aop-accel
+              - apple,t6050-aop-accel
               - apple,t8112-aop-accel
+              - apple,t8122-aop-accel
               - apple,t8132-aop-accel
+              - apple,t8142-aop-accel
           - const: apple,aop-accel
       - items:
           - enum:
               - apple,t6000-aop-gyro
+              - apple,t6020-aop-gyro
               - apple,t6030-aop-gyro
               - apple,t6031-aop-gyro
               - apple,t6041-aop-gyro
+              - apple,t6050-aop-gyro
               - apple,t8112-aop-gyro
+              - apple,t8122-aop-gyro
               - apple,t8132-aop-gyro
+              - apple,t8142-aop-gyro
           - const: apple,aop-gyro
 
   label:

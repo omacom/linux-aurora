@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * J813 DisplayPort audio: each external display engine's dp-audio takes its
+ * samples from that engine's own ADMAC (admac-dispextN, behind
+ * dart-dispextN-isoc), all in the engine's DISPEXTN_ADMA power domain.
+ * dp-audio1 belongs to dcpext0 (front USB-C port) and dp-audio2 to dcpext1
+ * (rear USB-C port). The boot loader finds each ADMAC's control block by its
+ * alias and copies the block's ADT tunables into it.
+ */
+
+/ {
+	aliases {
+		admac-dispext0-control = &admac_dispext0_ced_ssw;
+		admac-dispext1-control = &admac_dispext1_ced_ssw;
+	};
+
+	dpaudio1: audio-controller-1 {
+		compatible = "apple,t8142-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext0 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext0_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio1_dcpext0: endpoint {
+					remote-endpoint = <&dcpext0_audio>;
+				};
+			};
+		};
+	};
+
+	dpaudio2: audio-controller-2 {
+		compatible = "apple,t8142-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext1 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext1_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio2_dcpext1: endpoint {
+					remote-endpoint = <&dcpext1_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext0 {
+	power-domains = <&ps_dispext0_cpu>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext0_audio: endpoint {
+				remote-endpoint = <&dpaudio1_dcpext0>;
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	power-domains = <&ps_dispext1_cpu>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext1_audio: endpoint {
+				remote-endpoint = <&dpaudio2_dcpext1>;
+			};
+		};
+	};
+};
+
+&ps_dispext0_adma {
+	status = "okay";
+};
+
+&dispext0_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext0 {
+	status = "okay";
+};
+
+&ps_dispext1_adma {
+	status = "okay";
+};
+
+&dispext1_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext1 {
+	status = "okay";
+};
+
+/*
+ * External display firmware-owned PMGR domains and SoC-invariant wiring for
+ * the disabled external DCPs, mailboxes, and DARTs across all T8142 boards.
+ */
+&pmgr {
+	ps_dispext0_sys: power-controller@308 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x308 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		apple,firmware-owned;
+		label = "dispext0-sys";
+	};
+
+	ps_dispext0_fe: power-controller@418 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x418 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext0_sys>;
+		apple,firmware-owned;
+		label = "dispext0-fe";
+	};
+
+	ps_dispext0_cpu: power-controller@428 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x428 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext0_fe>;
+		apple,firmware-owned;
+		label = "dispext0-cpu";
+	};
+
+	ps_dispext1_sys: power-controller@2b8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x2b8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		apple,firmware-owned;
+		label = "dispext1-sys";
+	};
+
+	ps_dispext1_fe: power-controller@3a8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3a8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext1_sys>;
+		apple,firmware-owned;
+		label = "dispext1-fe";
+	};
+
+	ps_dispext1_cpu: power-controller@3b8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext1_fe>;
+		apple,firmware-owned;
+		label = "dispext1-cpu";
+	};
+};
+
+&dcpext0_mbox {
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&dispext0_dart {
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&dcpext0_dart {
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&dcpext1_mbox {
+	power-domains = <&ps_dispext1_cpu>;
+};
+
+&dispext1_dart {
+	power-domains = <&ps_dispext1_cpu>;
+};
+
+&dcpext1_dart {
+	reg = <3 0xaa340000 0 0x20000>, <3 0x80717fec 0 4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <31>;
+	power-domains = <&ps_dispext1_cpu>;
+};

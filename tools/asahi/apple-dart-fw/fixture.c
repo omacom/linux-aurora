@@ -19,6 +19,8 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define GFP_KERNEL 0
 #define MEMREMAP_WB 0
 #define READ_ONCE(x) (x)
+/* Kernel options, all off on the host: KUnit-only hooks drop out. */
+#define IS_ENABLED(option) 0
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dma_wmb() ((void)0)
 #define IS_ALIGNED(x,a) (((x)&((a)-1))==0)
@@ -71,7 +73,7 @@ struct apple_dart {
 	bool cio_active;
 	/* A J714s display sleep's and its firmware 27 provider's, never set here. */
 	struct device *m5_sleep_owner;
-	bool v27_provider, v27_lost;
+	bool v27_provider, v27_lost, isp_host;
 };
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};

@@ -379,9 +379,20 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 		}
 		surf->type = req->arg2;
 
+		/*
+		 * macOS gives each surface an ID here. The firmware names
+		 * surfaces to the ANE by it (isp-ane.c), so only firmware with
+		 * an ANE endpoint gets one.
+		 */
+		if (isp->hw->peer_doorbell) {
+			mutex_lock(&isp->gc_lock);
+			surf->id = ++isp->surf_id ?: ++isp->surf_id;
+			mutex_unlock(&isp->gc_lock);
+		}
+
 		rsp->arg0 = surf->iova | ISP_IPC_FLAG_ACK;
 		rsp->arg1 = 0x0;
-		rsp->arg2 = 0x0; /* macOS uses this to index surfaces */
+		rsp->arg2 = surf->id;
 
 		switch (surf->type) {
 		case 0x4c4f47: /* "LOG" */

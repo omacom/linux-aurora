@@ -130,12 +130,25 @@ static inline unsigned int pmp_floor_clamp(unsigned int v, unsigned int lo, unsi
 /* Share of @wall spent busy, in percent, 0..100. */
 static inline unsigned int pmp_floor_busy_pct(unsigned long long busy, unsigned long long wall)
 {
+	unsigned long long d, r, q, rem;
+
 	if (!wall)
 		return 0;
 	if (busy >= wall)
 		return 100;
-	/* busy < wall; ns * 100 overflows only after ~5 years. */
-	return (unsigned int)(busy * 100 / wall);
+	if (busy <= ~0ULL / 100)
+		return (unsigned int)(busy * 100 / wall);
+	/*
+	 * busy > ULLONG_MAX / 100 and busy < wall: split wall = 100 * d + r
+	 * so 100 * busy = q * wall + (100 * rem - q * r) without overflowing.
+	 */
+	d = wall / 100;
+	r = wall % 100;
+	q = busy / d;
+	rem = busy % d;
+	if (100 * rem < q * r)
+		q--;
+	return (unsigned int)q;
 }
 
 /* CPU busy time from cumulative idle and wall time (cpufreq's get_cpu_idle_time). */
@@ -165,7 +178,8 @@ static inline bool pmp_floor_rate_ok(const struct pmp_floor_gov *g,
 				     unsigned long long now)
 {
 	return !g->transitioned ||
-	       now - g->last_transition_ns >= c->min_interval_ms * PMP_FLOOR_NS_PER_MS;
+	       (now >= g->last_transition_ns &&
+		now - g->last_transition_ns >= c->min_interval_ms * PMP_FLOOR_NS_PER_MS);
 }
 
 /*
@@ -192,6 +206,7 @@ static inline enum pmp_floor_action pmp_floor_gov_step(struct pmp_floor_gov *g,
 	if (!g->raised && demand && g->streak >= (c->raise_samples ? c->raise_samples : 1))
 		want = PMP_FLOOR_RAISE;
 	else if (g->raised && !demand &&
+		 now >= g->last_demand_ns &&
 		 now - g->last_demand_ns >= c->hold_ms * PMP_FLOOR_NS_PER_MS)
 		want = PMP_FLOOR_DROP;
 
@@ -318,11 +333,10 @@ static inline unsigned int pmp_floor_le32(const unsigned char *p)
 	       (unsigned int)p[2] << 16 | (unsigned int)p[3] << 24;
 }
 
-/* The one soc-device record named @name, or NULL if none or several are. */
-static inline const unsigned char *pmp_floor_named_once(const unsigned char *t, size_t len,
-							const char *name)
+/* Number of soc-device records named @name. */
+static inline unsigned int pmp_floor_name_count(const unsigned char *t, size_t len,
+						const char *name)
 {
-	const unsigned char *rec = NULL;
 	char want[8] = { 0 };
 	unsigned int i, found = 0;
 	size_t pos;
@@ -330,11 +344,9 @@ static inline const unsigned char *pmp_floor_named_once(const unsigned char *t, 
 	for (i = 0; i < sizeof(want) && name[i]; i++)
 		want[i] = name[i];
 	for (pos = 0; pos + PMP_FLOOR_REC_SIZE <= len; pos += PMP_FLOOR_REC_SIZE)
-		if (!memcmp(t + pos + PMP_FLOOR_REC_NAME, want, sizeof(want))) {
+		if (!memcmp(t + pos + PMP_FLOOR_REC_NAME, want, sizeof(want)))
 			found++;
-			rec = t + pos;
-		}
-	return found == 1 ? rec : NULL;
+	return found;
 }
 
 /* The single range with @id, named @name, of at least @minimum entries. */
@@ -363,22 +375,32 @@ static inline const char *pmp_floor_tables_check(const unsigned char *dev, size_
 						 const unsigned char *rng, size_t rlen,
 						 struct pmp_floor_layout *l)
 {
+	struct pmp_floor_layout out = { 0 };
+	unsigned int pacc1;
+
+	if (!l)
+		return "layout";
 	if (!dev || !dlen || dlen % PMP_FLOOR_REC_SIZE)
 		return "soc-device table size";
-	if (!pmp_floor_named_once(dev, dlen, "EACC0") || !pmp_floor_named_once(dev, dlen, "PACC0"))
+	if (pmp_floor_name_count(dev, dlen, "EACC0") != 1 ||
+	    pmp_floor_name_count(dev, dlen, "PACC0") != 1)
 		return "CPU clients EACC0/PACC0 not named once";
-	l->clients = pmp_floor_named_once(dev, dlen, "PACC1") ? 3 : PMP_FLOOR_CLIENTS;
+	pacc1 = pmp_floor_name_count(dev, dlen, "PACC1");
+	if (pacc1 > 1)
+		return "CPU client PACC1 named more than once";
+	out.clients = pacc1 ? 3 : PMP_FLOOR_CLIENTS;
 	if (!rng || !rlen || rlen % PMP_FLOOR_RANGE_SIZE)
 		return "ptd-range table size";
 	if (!pmp_floor_range_find(rng, rlen, PMP_FLOOR_CPU_RANGE, "SOC-DEV-DVFS",
-				  l->clients, &l->cpu_first))
+				  out.clients, &out.cpu_first))
 		return "SOC-DEV-DVFS range";
 	if (!pmp_floor_range_find(rng, rlen, PMP_FLOOR_STATE_RANGE, "DVFS-STATE",
-				  2 * PMP_FLOOR_CLIENTS, &l->state_first))
+				  2 * PMP_FLOOR_CLIENTS, &out.state_first))
 		return "DVFS-STATE range";
 	/* A base near 2^32 would wrap the alias arithmetic; no real table has one. */
-	if (l->cpu_first > 0x100000 || l->state_first > 0x100000)
+	if (out.cpu_first > 0x100000 || out.state_first > 0x100000)
 		return "ptd-range base out of range";
+	*l = out;
 	return NULL;
 }
 

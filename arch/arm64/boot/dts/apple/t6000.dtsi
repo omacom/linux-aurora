@@ -79,10 +79,14 @@
 	apple,bandwidth-class-bytes-per-second = /bits/ 64 <200000000000>;
 };
 
-&pmp_report {
-	reg = <0x2 0x8e3c0000 0x0 0x20000>,
-	      <0x2 0x85868000 0x0 0x4000>;
-	reg-names = "report", "ane-dvfs";
+/*
+ * The external DCPs' firmware runs through s2idle and a sleep given up, and the DCP puts
+ * itself on the wakeup path for it. With APPLE_USE_PMP this entry is dcpext1's power domain:
+ * keep it, and the dispext1 power states under it, on then. dispext0's and disp0's entries
+ * have that from apple,always-on.
+ */
+&pmp_report_dispext1 {
+	apple,sleep-wakeup-path;
 };
 
 #ifdef APPLE_USE_PMP
@@ -133,12 +137,6 @@
 	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 };
 #endif
-
-&ane {
-	apple,performance-controller = <&pmp_report>;
-	power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-		<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>, <&ps_pms_sram>;
-};
 
 /*
  * T6000 has no power state registers for the AFNC3 fabric controllers or

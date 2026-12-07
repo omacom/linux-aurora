@@ -21,8 +21,10 @@ select:
     compatible:
       contains:
         enum:
+          - apple,t6020-dptx-phy
           - apple,t6041-dptx-phy
           - apple,t6050-dptx-phy
+          - apple,t8112-dptx-phy
           - apple,t8122-dptx-phy
           - apple,t8132-dptx-phy
   required:
@@ -33,6 +35,8 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6020-dptx-phy
+              - apple,t8112-dptx-phy
               - apple,t8122-dptx-phy
           - const: apple,dptx-phy
       - const: apple,t6050-dptx-phy

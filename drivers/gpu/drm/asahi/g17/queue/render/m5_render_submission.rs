@@ -113,13 +113,27 @@ fn single_layer_compressed_depth_zls(pass: &RenderPass) -> bool {
         && (pass.zls_control & (S_LOAD | S_STORE) == 0 || pass.stencil.va != 0)
 }
 
-pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+fn total_ram_bytes() -> Result<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL_RAM_BYTES: AtomicU64 = AtomicU64::new(0);
+    let cached = TOTAL_RAM_BYTES.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Ok(cached);
+    }
     let mut info = core::mem::MaybeUninit::<kernel::bindings::sysinfo>::zeroed();
     // SAFETY: The complete sysinfo is initialized and writable.
     unsafe { kernel::bindings::si_meminfo(info.as_mut_ptr()); }
     // SAFETY: The object was initialized before si_meminfo filled it.
     let info = unsafe { info.assume_init() };
     let ram = (info.totalram as u64).checked_mul(u64::from(info.mem_unit)).ok_or(EOVERFLOW)?;
+    if ram != 0 {
+        TOTAL_RAM_BYTES.store(ram, Ordering::Relaxed);
+    }
+    Ok(ram)
+}
+
+pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::BlockGeometry> {
+    let ram = total_ram_bytes()?;
     let initial = blocks.checked_mul(crate::g17::buffer::BlockGeometry::M5_BLOCK_BYTES)
         .ok_or(EOVERFLOW)?;
     crate::g17::buffer::BlockGeometry::m5(ram, initial as u64)
@@ -129,7 +143,18 @@ pub(crate) fn parameter_geometry(blocks: usize) -> Result<crate::g17::buffer::Bl
 /// board, which an M5 plan needs.
 pub(crate) fn layout(command: &Validated, clusters: u32, programs: RegisterPrograms,
     board: Option<&'static crate::g17::fw::m5::initdata::Board>) -> Result<target::Layout> {
-    Ok(layout_and_window(command, clusters, programs, board)?.0)
+    let Validated::Render { pass, plan, pair_window, .. } = command else { return Err(EINVAL); };
+    // `SUBMIT` already validated the pass and checked its compact-window reservation when
+    // `pair_window` is populated; skip repeating those checks during pair preparation.
+    if pair_window.is_none() {
+        return Ok(layout_and_window(command, clusters, programs, board)?.0);
+    }
+    let layout = target::Layout::new(pass, clusters, programs)?;
+    if plan.is_none() {
+        return Ok(layout);
+    }
+    let geometry = parameter_geometry(layout.tvb_blocks)?;
+    m5_slices(layout, pass, clusters, geometry)
 }
 
 /// The target layout of a render and, for an M5 render, the bytes of the client's compact
@@ -149,23 +174,29 @@ pub(crate) fn layout_and_window(command: &Validated, clusters: u32, programs: Re
     Ok((layout, Some(reserved)))
 }
 
-/// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
-/// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
-fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
-    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
-    -> Result<(target::Layout, usize)> {
+/// Derives the M5 tiler slice layout of `pass` from its G17P layout.
+fn m5_slices(layout: target::Layout, pass: &RenderPass, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry) -> Result<target::Layout> {
     // One target group per cluster unless the pass asks for few primitives.
     // Both target storage and the segment controls use the physical cluster count.
     // The auxiliary tables cover the complete parameter inventory, including
     // future growth, rather than just the initially resident physical blocks.
     let bytes = geometry.capacity.checked_mul(geometry.block_bytes).ok_or(EOVERFLOW)?;
     let groups = if pass.few_primitives { 1 } else { clusters };
-    let layout = layout.with_m5_slices(pass, clusters, groups, 64, bytes)?;
+    layout.with_m5_slices(pass, clusters, groups, 64, bytes)
+}
+
+/// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
+/// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
+fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
+    -> Result<(target::Layout, usize)> {
+    let layout = m5_slices(layout, pass, clusters, geometry)?;
     // A pair maps its objects in the client's compact window, whose 32-bit offsets make it
     // 4 GiB. A layout whose pair does not fit there on its own can never be mapped: refuse it
     // as memory that cannot be had, before any of it is allocated. SUBMIT derives the layout,
     // so the refusal is the ioctl's.
-    let reserved = pair_window_bytes(&layout, geometry, state, mesh_storage)?;
+    let reserved = pair_window_bytes(&layout, clusters, geometry, state, mesh_storage)?;
     if reserved as u64 > compact::WINDOW_BYTES {
         return Err(ENOMEM);
     }
@@ -179,14 +210,19 @@ fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
 /// list, its metrics entry, and, while the binding is enabled, the task-stage mesh storage. A
 /// pair maps that storage on its first task-stage kick and keeps it for the passes that follow,
 /// so every pair counts it, whether or not this pass has a task stage.
-fn pair_sizes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeometry,
-    state: usize, mesh_storage: Option<usize>) -> Result<compact::PairSizes> {
-    let depth = crate::hw::t8140::queues::RENDER_DEPTH as usize;
+fn pair_sizes(layout: &target::Layout, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, state: usize, mesh_storage: Option<usize>)
+    -> Result<compact::PairSizes> {
+    let depth = usize::from(crate::g17::pairs::render_depth_for(
+        crate::g17::fw::m5::pool::SCENE_TABLE_ENTRIES,
+        crate::g17::pairs::pairs_for_clusters(clusters),
+    ));
     Ok(compact::PairSizes {
         records: layout.record_stride()?.checked_mul(depth).ok_or(EOVERFLOW)?,
         tpc: layout.tpc_capacity()?,
         blocks: layout.tvb_blocks,
         geometry,
+        depth,
         state,
         mesh_storage,
     })
@@ -194,9 +230,10 @@ fn pair_sizes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeomet
 
 /// Bytes of the client's M5 compact window that a render pair built for `layout` reserves
 /// ([`pair_sizes`]).
-fn pair_window_bytes(layout: &target::Layout, geometry: crate::g17::buffer::BlockGeometry,
-    state: usize, mesh_storage: Option<usize>) -> Result<usize> {
-    pair_sizes(layout, geometry, state, mesh_storage)?.window_bytes()
+fn pair_window_bytes(layout: &target::Layout, clusters: u32,
+    geometry: crate::g17::buffer::BlockGeometry, state: usize, mesh_storage: Option<usize>)
+    -> Result<usize> {
+    pair_sizes(layout, clusters, geometry, state, mesh_storage)?.window_bytes()
 }
 
 pub(crate) fn controls(
@@ -225,7 +262,11 @@ pub(crate) fn controls(
     })
 }
 
-pub(crate) fn inputs(args: &RenderArgs<'_>, usage: [u64; 2]) -> Result<cmd::M5RenderCommandInputs> {
+pub(crate) fn inputs(
+    args: &RenderArgs<'_>,
+    usage: [u64; 2],
+    cluster_affinity: u32,
+) -> Result<cmd::M5RenderCommandInputs> {
     let r = args.resources;
     let mut fields = cmd::M5RenderCommandInputs::default();
     let token = crate::g17::fw::m5::render_tail::context_token(u32::from(r.context_id),
@@ -262,6 +303,7 @@ pub(crate) fn inputs(args: &RenderArgs<'_>, usage: [u64; 2]) -> Result<cmd::M5Re
     fields.ta.completion = completion(&args.ta, u64::from(r.ta_ids.current));
     fields.fragment.completion = completion(&args.fragment, u64::from(r.fragment_ids.current));
     fields.ta.pb_slot = r.pb_slot;
+    fields.ta.ta_word_a = cluster_affinity;
     fields.ta.pb_state = r.pb_va;
     fields.fragment.pm_state = r.pb_va;
     fields.ta.pm_scene = r.scene_va;
@@ -381,6 +423,10 @@ mod tests {
         let geometry = BlockGeometry::m5(RAM, 32 * BlockGeometry::M5_BLOCK_BYTES as u64).unwrap();
         let sizes = compact::PairSizes {
             records: 0, tpc: 0, blocks: 0, geometry,
+            depth: usize::from(crate::g17::pairs::render_depth_for(
+                crate::g17::fw::m5::pool::SCENE_TABLE_ENTRIES,
+                crate::g17::pairs::pairs_for_clusters(8),
+            )),
             state: STATE, mesh_storage: None,
         };
         let sized = [PairObject::Records, PairObject::Tpc, PairObject::ParameterBlock]
@@ -391,5 +437,127 @@ mod tests {
         // Each block takes its stride, guard included.
         assert_eq!(PairObject::ParameterBlock.window_bytes(geometry.block_bytes).unwrap(),
             geometry.stride);
+    }
+
+    #[test]
+    fn cluster_affinity_survives_full_and_patched_ta_commands() {
+        use crate::g17::fw::{
+            m5::{initdata::J714, render_assembly::COMMAND_STORAGE_BYTES, render_template},
+            render::{Deflake, RenderResources, RenderStage},
+            render_rt::RayQueryStage,
+        };
+
+        const USER_BASE: u64 = 0x10_0000_0000;
+        const LOW: u64 = USER_BASE + 0x90_0000;
+        const STATUS: u64 = 0xffff_f000_0003_0000;
+        let mut pass = pass(256, 1, 32, false);
+        pass.vdm_va = USER_BASE + 0x10_0000;
+        pass.usc_base = USER_BASE + 0x20_0000;
+        pass.sample_size = 8;
+        // SAFETY: RenderResources and TaExtra contain only integers and a bool.
+        let mut resources: RenderResources = unsafe { core::mem::zeroed() };
+        let extra: regs::TaExtra = unsafe { core::mem::zeroed() };
+        resources.context_id = 4;
+        resources.context_generation = 2;
+        resources.pb_slot = 1;
+        resources.pb_va = USER_BASE + 0x30_0000;
+        resources.scene_va = USER_BASE + 0x40_0000;
+        resources.scene_end_va = USER_BASE + 0x41_0000;
+        resources.pm_scratch = USER_BASE + 0x42_0000;
+        resources.pm_metric = USER_BASE + 0x43_0000;
+        resources.tilemap_va = USER_BASE + 0x50_0000;
+        resources.layermeta_va = USER_BASE + 0x51_0000;
+        resources.heapmeta_va = USER_BASE + 0x52_0000;
+        resources.tpc_va = USER_BASE + 0x53_0000;
+        resources.tpc_size = 0x1_0000;
+        resources.deflake_va = USER_BASE + 0x70_0000;
+        resources.aux_fb_va = USER_BASE + 0x80_0000;
+        resources.ta_status_va = STATUS;
+        resources.fragment_status_va = STATUS + 8;
+        resources.fragment_status_fw_va = STATUS + 8;
+        resources.timestamp_va = STATUS + 0x100;
+        let stage = RenderStage {
+            qid: 5, descriptor_va: LOW, state_word: 0,
+            stamp_va: STATUS + 0x200, aux_stamp_va: STATUS + 0x208,
+        };
+        let mut args = RenderArgs {
+            pass: &pass,
+            resources: &resources,
+            ray_query: RayQueryStage::NONE_PAIR,
+            ordinal: 0,
+            ta_notify: false,
+            ta: stage,
+            fragment: RenderStage { qid: 6, descriptor_va: LOW + 0x4000, ..stage },
+            programs: RegisterPrograms::G17P,
+            ta_mode_1: false,
+            clusters: J714.clusters,
+            deflake: Deflake::FOUR_CLUSTERS,
+        };
+
+        let mut workspace = KBox::<regs::Workspace>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: The complete workspace contains only integer storage and is zeroed here.
+        let mut workspace = unsafe {
+            core::ptr::write_bytes(workspace.as_mut_ptr(), 0, 1);
+            workspace.assume_init()
+        };
+        let mut storage = KVVec::with_capacity(COMMAND_STORAGE_BYTES, GFP_KERNEL).unwrap();
+        storage.resize(COMMAND_STORAGE_BYTES, 0u8, GFP_KERNEL).unwrap();
+        let mut template = render_template::TemplateSlot::new_box().unwrap();
+        let controls = controls(&pass, &J714).unwrap();
+        use render_template::Path;
+        for (ordinal, (affinity, expected)) in
+            [(0, Path::Full), (0, Path::Verified), (0, Path::Patched),
+             (1, Path::Full), (1, Path::Verified), (1, Path::Patched)].into_iter().enumerate()
+        {
+            args.ordinal = ordinal as u64;
+            let mut fields = inputs(&args, [STATUS + 0x300, STATUS + 0x340], affinity).unwrap();
+            regs::apply_pass(&args, &controls, &mut fields).unwrap();
+            let (_, path) = render_template::encode(
+                &mut storage, LOW, 1, &args, &controls, extra,
+                regs::FragmentDispatch { words: [0; 2] }, &fields, &mut workspace, &mut template,
+            ).unwrap();
+            assert_eq!(path, expected);
+            assert_eq!(u32::from_le_bytes(storage[0x1c..0x20].try_into().unwrap()), affinity);
+        }
+    }
+
+    #[test]
+    fn layout_fast_path_matches_layout_and_window() {
+        let board = &crate::g17::fw::m5::initdata::J716C;
+        let plan = crate::g17::render_resources::Plan {
+            sizes: crate::g17::fw::m5::pool_budget::Sizes {
+                minimum: 0,
+                ideal: 0,
+            },
+            geometry: crate::g17::fw::m5::pool::PoolGeometry::g17s(1).unwrap(),
+            resource_flags: 0,
+            pressure: 96,
+            stages: None,
+        };
+        for few in [false, true] {
+            let mut cmd = Validated::Render {
+                long_job: false,
+                pass: pass(1024, 1, 32, few),
+                ray_query: None,
+                resources: None,
+                plan: Some(plan),
+                pair_window: None,
+            };
+            let (full, window) =
+                layout_and_window(&cmd, 4, RegisterPrograms::G17P, Some(board)).unwrap();
+            assert!(window.is_some());
+            if let Validated::Render { pair_window, .. } = &mut cmd {
+                *pair_window = window;
+            }
+            let fast = layout(&cmd, 4, RegisterPrograms::G17P, Some(board)).unwrap();
+            assert_eq!(fast.tilemap_size, full.tilemap_size);
+            assert_eq!(fast.layer_offset, full.layer_offset);
+            assert_eq!(fast.heap_offset, full.heap_offset);
+            assert_eq!(fast.used, full.used);
+            assert_eq!(fast.tpc_size, full.tpc_size);
+            assert_eq!(fast.tvb_blocks, full.tvb_blocks);
+            assert_eq!(fast.record_stride().unwrap(), full.record_stride().unwrap());
+            assert_eq!(fast.tpc_capacity().unwrap(), full.tpc_capacity().unwrap());
+        }
     }
 }

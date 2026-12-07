@@ -493,3 +493,313 @@ lost:
 	return -EUCLEAN;
 }
 EXPORT_SYMBOL_GPL(apple_dart_v27_finish);
+/*
+ * A display DART kept through its DCP's own power cycle, for a firmware 27 sleep stopped at the
+ * DCP's suspend (T6030). The DCP sets its domains' retention up for the power gate, so the DART
+ * keeps its translations: macOS 27.2 on J516s never writes them again around the cycle, and
+ * reads the same back. Only its error reporting and its streams are written, as macOS writes
+ * them on the DCP's own DART: before the domains go off, every error masked and what is latched
+ * cleared; once they are on again, the TLB flushed, the error mask and the diagnostic lock as
+ * they were, and every stream that was enabled turned on again. Between the two the DART is dark
+ * (maps reach memory only, their invalidations wait) and its commands are gated, so that
+ * neither its interrupt nor its own sleep callbacks read a powered-off block. Only for the
+ * register layout of those DARTs, revisions before 2.2.
+ */
+struct apple_dart_v27_cycle {
+	struct apple_dart *dart;
+	struct device *owner;
+	u32 enabled[BITS_TO_U32(DART_MAX_STREAMS)];
+	u32 error_mask, diag_lock, protect, lock;
+	u32 tcr[DART_MAX_STREAMS];
+	u32 ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
+};
+
+static bool apple_dart_v27_cycle_same(struct apple_dart_v27_cycle *c, unsigned int *first)
+{
+	struct apple_dart *d = c->dart;
+	bool locked = c->protect & c->lock & DART_T8110_PROTECT_TTBR_TCR;
+	unsigned int sid, idx;
+
+	*first = d->num_streams;
+	if (readl(d->regs + DART_T8110_PROTECT) != c->protect ||
+	    readl(d->regs + DART_T8110_PROTECT_LOCK) != c->lock)
+		return false;
+	for (sid = 0; sid < d->num_streams; sid++) {
+		u32 tcr = readl(d->regs + DART_TCR(d, sid));
+		u32 bit = BIT(sid % 32);
+		bool was_on = c->enabled[sid / 32] & bit;
+		bool tcr_same = tcr == c->tcr[sid];
+		bool ttbr_same = true, any_valid = false;
+		bool bypass = (tcr | c->tcr[sid]) & d->hw->tcr_bypass;
+
+		for (idx = 0; idx < d->hw->ttbr_count && idx < DART_MAX_TTBR; idx++) {
+			u32 ttbr = readl(d->regs + DART_TTBR(d, sid, idx));
+
+			if (ttbr != c->ttbr[sid][idx])
+				ttbr_same = false;
+			if ((ttbr | c->ttbr[sid][idx]) & d->hw->ttbr_valid)
+				any_valid = true;
+		}
+		if (tcr_same && ttbr_same)
+			continue;
+		/*
+		 * The cycle keeps an off stream with no valid table disabled.
+		 * Allow an unchanged TCR, or a locked TCR change without bypass.
+		 */
+		if (!was_on && !any_valid && (tcr_same || (locked && !bypass))) {
+			if (!(d->v27_stray[sid / 32] & bit)) {
+				d->v27_stray[sid / 32] |= bit;
+				dev_info(c->owner,
+					 "V27 DART cycle: %s stream %u off and invalid (TCR %#x/%#x TTBR0 %#x/%#x); not a loss\n",
+					 dev_name(d->dev), sid, tcr, c->tcr[sid],
+					 readl(d->regs + DART_TTBR(d, sid, 0)),
+					 c->ttbr[sid][0]);
+			}
+			continue;
+		}
+		*first = sid;
+		return false;
+	}
+	return true;
+}
+
+/* The whole TLB, under the lock its other commands take */
+static int apple_dart_v27_cycle_flush(struct apple_dart *d)
+{
+	unsigned long flags;
+	u32 val;
+	int ret;
+
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_dart_v27_cycle_flush, d);
+#endif
+	spin_lock_irqsave(&d->lock, flags);
+	ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
+					!(val & DART_T8110_TLB_CMD_BUSY), 1,
+					DART_T8110_FLUSH_BUSY_TIMEOUT);
+	if (!ret) {
+		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+		       d->regs + DART_T8110_TLB_CMD);
+		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, val,
+						!(val & DART_T8110_TLB_CMD_BUSY), 1,
+						DART_T8110_FLUSH_BUSY_TIMEOUT);
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+	return ret;
+}
+
+/*
+ * Back to usable: drain in-flight dark writers and flush the TLB before
+ * clearing display_dark and ungating commands. Any drain or flush failure
+ * leaves the DART dark, gated, and marked stale.
+ */
+static int apple_dart_v27_cycle_release(struct apple_dart_v27_cycle *c)
+{
+	struct apple_dart *d = c->dart;
+	unsigned long flags;
+	unsigned int tries;
+	int ret;
+
+	spin_lock_irqsave(&d->managed_lock, flags);
+	WRITE_ONCE(d->display_tlb_stale, true);
+	spin_unlock_irqrestore(&d->managed_lock, flags);
+
+	for (tries = 0; ; tries++) {
+		bool stale = false;
+
+		spin_lock_irqsave(&d->managed_lock, flags);
+		if (!d->display_dark) {
+			scoped_guard(spinlock, &d->lock)
+				WRITE_ONCE(d->commands_gated, false);
+			spin_unlock_irqrestore(&d->managed_lock, flags);
+			return 0;
+		}
+		if (!d->display_dark_writers) {
+			stale = READ_ONCE(d->display_tlb_stale);
+			WRITE_ONCE(d->display_tlb_stale, false);
+			if (!stale) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				WRITE_ONCE(d->display_dark, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+		}
+		spin_unlock_irqrestore(&d->managed_lock, flags);
+		if (stale) {
+			ret = apple_dart_v27_cycle_flush(d);
+			if (ret) {
+				spin_lock_irqsave(&d->managed_lock, flags);
+				WRITE_ONCE(d->display_tlb_stale, true);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return ret;
+			}
+			spin_lock_irqsave(&d->managed_lock, flags);
+			if (!d->display_dark) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+			if (!d->display_dark_writers && !READ_ONCE(d->display_tlb_stale)) {
+				scoped_guard(spinlock, &d->lock)
+					WRITE_ONCE(d->commands_gated, false);
+				WRITE_ONCE(d->display_dark, false);
+				spin_unlock_irqrestore(&d->managed_lock, flags);
+				return 0;
+			}
+			spin_unlock_irqrestore(&d->managed_lock, flags);
+			if (tries == 10000)
+				break;
+			continue;
+		}
+		if (tries == 10000)
+			break;
+		usleep_range(10, 20);
+	}
+	spin_lock_irqsave(&d->managed_lock, flags);
+	WRITE_ONCE(d->display_tlb_stale, true);
+	spin_unlock_irqrestore(&d->managed_lock, flags);
+	dev_err(d->dev, "V27 DART cycle: dark writers did not drain at release\n");
+	return -EBUSY;
+}
+
+int apple_dart_v27_cycle_off(struct device *dev, struct device *owner,
+			     struct apple_dart_v27_cycle **cycle)
+{
+	struct apple_dart_v27_cycle *c;
+	struct apple_dart *d;
+	unsigned int sid, idx, word;
+	int ret, idle;
+
+	*cycle = NULL;
+	if (!dev || !owner || dev->driver != &apple_dart_driver.driver || !dev_get_drvdata(dev))
+		return -ENODEV;
+	d = dev_get_drvdata(dev);
+	/* Every other way a DART is held across a sleep is its own. */
+	if (d->hw->type != DART_T8110 || d->version >= 0x0202 || d->tunneled || d->live_mtp ||
+	    d->isp_host || d->host_resumes || d->dispext || d->managed_sids ||
+	    d->preserve_display || d->sleep_saved || d->m5_sleep_owner ||
+	    apple_dart_has_borrowed(d) || READ_ONCE(d->host_off) ||
+	    READ_ONCE(d->commands_gated) || READ_ONCE(d->display_dark)) {
+		dev_info(owner, "V27 DART cycle: %s is held otherwise\n", dev_name(dev));
+		return -EOPNOTSUPP;
+	}
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->dart = d;
+	c->owner = owner;
+	ret = apple_dart_power_dark(dev, true);
+	if (ret) {
+		dev_info(owner, "V27 DART cycle: %s dark entry failed: %d\n", dev_name(dev), ret);
+		kfree(c);
+		return ret;
+	}
+	apple_dart_quiesce_commands(dev);
+	/* Its masters stopped: nothing in flight, and no fault left behind. */
+	ret = read_poll_timeout_atomic(apple_dart_m5_idle, idle, idle != -EBUSY, 1,
+				       DART_T8110_IDLE_TIMEOUT_US, false, d);
+	ret = ret ?: idle;
+	if (ret) {
+		dev_info(owner, "V27 DART cycle: %s not idle: %d\n", dev_name(dev), ret);
+		idle = apple_dart_v27_cycle_release(c);
+		if (idle)
+			dev_err(owner, "V27 DART cycle: %s rollback flush failed: %d\n",
+				dev_name(dev), idle);
+		kfree(c);
+		return idle ?: ret;
+	}
+	for (sid = 0; sid < d->num_streams; sid++) {
+		c->tcr[sid] = readl(d->regs + DART_TCR(d, sid));
+		for (idx = 0; idx < d->hw->ttbr_count && idx < DART_MAX_TTBR; idx++)
+			c->ttbr[sid][idx] = readl(d->regs + DART_TTBR(d, sid, idx));
+	}
+	for (word = 0; word < BITS_TO_U32(d->num_streams); word++)
+		c->enabled[word] = readl(d->regs + DART_T8110_ENABLE_STREAMS + 4 * word);
+	c->protect = readl(d->regs + DART_T8110_PROTECT);
+	c->lock = readl(d->regs + DART_T8110_PROTECT_LOCK);
+	c->error_mask = readl(d->regs + DART_T8110_ERROR_MASK);
+	c->diag_lock = readl(d->regs + DART_T8110_DIAG_LOCK);
+	scoped_guard(spinlock_irqsave, &d->lock) {
+		writel(U32_MAX, d->regs + DART_T8110_ERROR_MASK);
+		writel(readl(d->regs + DART_T8110_ERROR), d->regs + DART_T8110_ERROR);
+		writel(U32_MAX, d->regs + DART_T8110_ERR_IRQ_STATUS);
+	}
+	get_device(dev);
+	*cycle = c;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_v27_cycle_off);
+
+/*
+ * The domains are on again. A DART that lost what it held, or whose streams or TLB don't come
+ * back as they were, stays dark and gated: nothing may translate through tables it no longer
+ * has. Either way the hold is over: the cycle is freed.
+ */
+int apple_dart_v27_cycle_on(struct apple_dart_v27_cycle *c)
+{
+	struct apple_dart *d;
+	unsigned int first, word;
+	u32 now;
+	int ret;
+
+	if (!c)
+		return -EINVAL;
+	d = c->dart;
+	if (!apple_dart_v27_cycle_same(c, &first)) {
+		dev_err(c->owner, "V27 DART cycle: %s lost its state: PROTECT %#x/%#x LOCK %#x/%#x, first stream differing %u\n",
+			dev_name(d->dev), readl(d->regs + DART_T8110_PROTECT), c->protect,
+			readl(d->regs + DART_T8110_PROTECT_LOCK), c->lock, first);
+		if (first < d->num_streams)
+			dev_err(c->owner, "V27 DART cycle: stream %u enabled %u TCR %#x/%#x TTBR0 %#x/%#x\n",
+				first, !!(c->enabled[first / 32] & BIT(first % 32)),
+				readl(d->regs + DART_TCR(d, first)), c->tcr[first],
+				readl(d->regs + DART_TTBR(d, first, 0)), c->ttbr[first][0]);
+		ret = -EIO;
+		goto out;
+	}
+	ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
+					!(now & DART_T8110_TLB_CMD_BUSY), 1,
+					DART_T8110_FLUSH_BUSY_TIMEOUT);
+	if (!ret) {
+		writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+		       d->regs + DART_T8110_TLB_CMD);
+		ret = readl_poll_timeout_atomic(d->regs + DART_T8110_TLB_CMD, now,
+						!(now & DART_T8110_TLB_CMD_BUSY), 1,
+						DART_T8110_FLUSH_BUSY_TIMEOUT);
+	}
+	if (ret) {
+		dev_err(c->owner, "V27 DART cycle: %s flush: %d\n", dev_name(d->dev), ret);
+		goto out;
+	}
+	writel(c->diag_lock, d->regs + DART_T8110_DIAG_LOCK);
+	writel(c->error_mask, d->regs + DART_T8110_ERROR_MASK);
+	/* Exactly the streams it had: one enabled since, with no client of ours, goes off. */
+	for (word = 0; word < BITS_TO_U32(d->num_streams); word++) {
+		void __iomem *enable = d->regs + DART_T8110_ENABLE_STREAMS + 4 * word;
+
+		writel(c->enabled[word], enable);
+		now = readl(enable);
+		if (now & ~c->enabled[word]) {
+			writel(now & ~c->enabled[word],
+			       d->regs + DART_T8110_DISABLE_STREAMS + 4 * word);
+			now = readl(enable);
+		}
+		if (now != c->enabled[word]) {
+			dev_err(c->owner, "V27 DART cycle: %s streams %#x, had %#x (word %u)\n",
+				dev_name(d->dev), now, c->enabled[word], word);
+			ret = -EIO;
+			goto out;
+		}
+	}
+	ret = apple_dart_v27_cycle_release(c);
+	if (ret)
+		dev_err(c->owner, "V27 DART cycle: %s flush once lit: %d\n", dev_name(d->dev),
+			ret);
+out:
+	put_device(d->dev);
+	kfree(c);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_v27_cycle_on);

@@ -11,6 +11,8 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <dt-bindings/phy/phy.h>
+
 #include "t8132-desktop.dtsi"
 #include "t8132-isp.dtsi"
 
@@ -62,11 +64,6 @@
 	apple,machine-kind = "iMac";
 };
 
-/* The headphone codec's tip sense is inverted (guessed, as on the M3 iMacs). */
-&jack_codec {
-	cirrus,ts-inv = <1>;
-};
-
 /* The port controllers' places are guessed, as on every M4 ADT. */
 &typec0 {
 	label = "USB-C Back 1";
@@ -92,22 +89,95 @@
 	status = "okay";
 };
 
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};
+
 /*
  * ADT /arm-io/spi4/dp855: the panel timing controller. The J623 and J624
  * ADTs give the same chip select as the M4 laptops (spi4 function-spi_cs0,
- * GPIO 76). i2c-dp855 reads the panel management devices behind it and
- * shares its I2C engine with the display firmware through the controller's
- * lock.
+ * GPIO 76).
  */
 &spi4 {
 	cs-gpios = <&pinctrl_ap 76 GPIO_ACTIVE_LOW>;
 	status = "okay";
+};
 
-	panel-timing-controller@0 {
-		compatible = "parade,dp855";
-		reg = <0>;
-		spi-max-frequency = <1000000>;
-		spi-cs-setup-delay-ns = <20>;
-		spi-cs-hold-delay-ns = <20>;
+/*
+ * On the M4 iMacs (J623, J624), ADT /arm-io/aop-spmi1/stockholm-spmi places
+ * the Stockholm NFC controller on aop-spmi1 rather than aop-spmi0 (same USID 9,
+ * interrupts 224-230, and VEN on SMC gp0e).
+ */
+&aop_spmi0 {
+	status = "disabled";
+};
+
+&stockholm {
+	status = "disabled";
+};
+
+&aop_spmi1 {
+	status = "okay";
+
+	nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi1>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
 	};
+};
+
+/*
+ * External USB-C display wiring for dcpext1 over the common ATC0/ATC1 ports
+ * (crossbar UFP endpoint 2, selector 4), matching sibling T8132 boards.
+ * dcpext1 stays disabled pending per-board bring-up.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1";
+	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
+		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
+		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>;
+	mux-control-names = "typec0", "typec1",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1";
+	apple,typec-mux-indices = <4 4>;
+	apple,typec-dptx-phys = <0 1>;
 };

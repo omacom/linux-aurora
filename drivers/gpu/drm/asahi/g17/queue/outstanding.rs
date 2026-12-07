@@ -84,14 +84,16 @@ impl<T: Status> Outstanding<T> {
     }
 
     /// The entries still held whose sequence `prefix` covers ([`Order::contains`]).
-    pub(crate) fn prefix(&self, prefix: Option<u64>) -> impl Iterator<Item = (u64, &T)> + Clone {
+    pub(crate) fn prefix(&self, prefix: Option<u64>)
+        -> impl DoubleEndedIterator<Item = (u64, &T)> + Clone
+    {
         let held = &self.entries[self.head..];
         // Accepted sequences increase from one, so the entries a prefix covers come first.
         let end = held.partition_point(|(sequence, _)| Order::contains(prefix, *sequence));
         Self::held(&held[..end])
     }
 
-    fn held(entries: &[(u64, Option<T>)]) -> impl Iterator<Item = (u64, &T)> + Clone {
+    fn held(entries: &[(u64, Option<T>)]) -> impl DoubleEndedIterator<Item = (u64, &T)> + Clone {
         entries
             .iter()
             .filter_map(|(sequence, entry)| Some((*sequence, entry.as_ref()?)))

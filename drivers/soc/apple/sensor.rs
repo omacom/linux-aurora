@@ -26,6 +26,29 @@ extern "C" {
     fn sep_sensor_irq_arm();
     fn sep_sensor_irq_wait(timeout_ms: c_uint) -> c_int;
     fn sep_sensor_firmware_name(index: c_uint) -> *const c_char;
+    fn apple_touchid_busy_begin();
+    fn apple_touchid_busy_end();
+}
+
+/// Marks the sensor as reading for as long as it lives (see
+/// `drivers/soc/apple/touchid_busy.c`): on MacBooks the sensor is the power
+/// key, and the SMC input driver ignores a power key press while one of these
+/// is alive and for a moment after the last one drops, as macOS does.
+pub(crate) struct Reading(());
+
+impl Reading {
+    pub(crate) fn begin() -> Reading {
+        // SAFETY: no arguments; the counter it bumps lives in built-in code.
+        unsafe { apple_touchid_busy_begin() };
+        Reading(())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the `apple_touchid_busy_begin()` in `begin()`.
+        unsafe { apple_touchid_busy_end() };
+    }
 }
 
 /// The calibration blob's name from the board description, or `None` when the
@@ -91,7 +114,6 @@ impl CsTiming {
 pub(crate) enum PowerSource {
     None,
     NodeProperty,
-    ChipLine,
     /// Rails switched by the SMC on J700.
     SmcRails,
 }
@@ -100,7 +122,6 @@ impl PowerSource {
     fn from_wire(v: c_int) -> PowerSource {
         match v {
             1 => PowerSource::NodeProperty,
-            2 => PowerSource::ChipLine,
             3 => PowerSource::SmcRails,
             _ => PowerSource::None,
         }
@@ -110,7 +131,6 @@ impl PowerSource {
         match self {
             PowerSource::None => c"none — no power line was taken",
             PowerSource::NodeProperty => c"the sensor node's own gpios property",
-            PowerSource::ChipLine => c"/soc/pinctrl@39b028000 line 122, taken by device-tree node",
             PowerSource::SmcRails => c"the sensor node's SMC-switched rails (apple,smc-power-key)",
         }
     }

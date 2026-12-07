@@ -14,8 +14,29 @@
 #include <linux/mm_subpage.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 
 #include "user_pages.h"
+
+/*
+ * Snapshot a GPU mapping that userspace or the GPU can write concurrently.
+ * Only individual aligned loads are atomic; the buffer is not a transaction.
+ */
+void asahi_copy_gpu_read_once(u8 *dst, const u8 *src, size_t len)
+{
+	while (len && !IS_ALIGNED((unsigned long)src, sizeof(u32))) {
+		*dst++ = READ_ONCE(*src++);
+		len--;
+	}
+	while (len >= sizeof(u32)) {
+		put_unaligned(READ_ONCE(*(const u32 *)src), (u32 *)dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+		len -= sizeof(u32);
+	}
+	while (len--)
+		*dst++ = READ_ONCE(*src++);
+}
 
 #ifdef CONFIG_MM_SUBPAGE
 /* Pinned fragments of a range; released only through asahi_unpin_user_fragments(). */

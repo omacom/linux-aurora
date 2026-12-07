@@ -381,6 +381,19 @@
 						<0 0 0 4 &usb4_0_pcie_port 0 0 0 3>;
 			};
 		};
+
+		/* ADT /arm-io/apciec0-piodma. */
+		apciec0_piodma: dma@384068000 {
+			compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1607 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec0_dart 254>;
+			status = "disabled";
+		};
 	};
 
 	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
@@ -452,6 +465,19 @@
 						<0 0 0 4 &usb4_1_pcie_port 0 0 0 3>;
 			};
 		};
+
+		/* ADT /arm-io/apciec1-piodma. */
+		apciec1_piodma: dma@38c068000 {
+			compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x8c068000 0x0 0x4000>,
+			      <0x3 0x8c06c000 0x0 0x4000>,
+			      <0x3 0x8c070000 0x0 0x4000>,
+			      <0x3 0x8c03c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1639 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec1_dart 254>;
+			status = "disabled";
+		};
 	};
 
 	usb4_2_pcie_tunnel: usb4-pcie-tunnel-2 {
@@ -522,6 +548,19 @@
 						<0 0 0 3 &usb4_2_pcie_port 0 0 0 2>,
 						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
 			};
+		};
+
+		/* ADT /arm-io/apciec2-piodma. */
+		apciec2_piodma: dma@394068000 {
+			compatible = "apple,t6041-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x94068000 0x0 0x4000>,
+			      <0x3 0x9406c000 0x0 0x4000>,
+			      <0x3 0x94070000 0x0 0x4000>,
+			      <0x3 0x9403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1671 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec2_dart 254>;
+			status = "disabled";
 		};
 	};
 };

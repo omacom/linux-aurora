@@ -103,10 +103,12 @@ pub(crate) fn build(
     cfg: &super::Config,
     regs: &super::regs::Regs,
     enabled_cores: u32,
+    allow_idle: bool,
     objects: &mut Objects,
 ) -> Result<(InitData, Channels, u32)> {
     let abi = adt.layout.abi;
-    let layout = adt.layout.initdata;
+    // Admission refused a layout without one.
+    let layout = adt.layout.initdata.ok_or(ENOTSUPP)?;
     let performance = board::qualify(dev, adt)?;
     // The top row of the qualified table, excluding the off state.
     let ceiling = performance.count as u32 - 1;
@@ -307,6 +309,9 @@ pub(crate) fn build(
             .ok_or(EINVAL)?,
         GFP_KERNEL,
     )?;
+    if allow_idle {
+        wire::set_runtime_idle_delays(layout, &mut images[id::GLOBALS]).map_err(|()| EINVAL)?;
+    }
     // Host startup policy: Main and PowerPerformance contain the top row, but the
     // published selectors remain S1 until the thermal owner admits a raise.
     for at in layout.pstate_selectors {

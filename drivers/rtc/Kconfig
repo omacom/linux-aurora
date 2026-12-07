@@ -2098,12 +2098,13 @@ config RTC_DRV_APPLE_PMU
 	tristate "Apple PMU RTC alarm"
 	depends on ARCH_APPLE && NVMEM_APPLE_SPMI && PM_SLEEP
 	help
-	  Read the PMU clock on M1 Pro/Max/Ultra, M2, M4 Pro and A18 Pro
-	  systems and use its alarm to wake the system from suspend-to-idle,
-	  and on A18 Pro from a firmware-driven suspend too. A18 Pro alarms
-	  reach as far as the PMU's comparator, and the clock can be set here;
-	  elsewhere alarms are limited to one hour and the shared clock is set
-	  through the SMC RTC.
+	  Read the PMU clock on Apple Silicon systems (M1-M6 and A18 Pro)
+	  and use its alarm to wake the system from suspend-to-idle, and on
+	  A18 Pro and M4/M5/M6 systems from a firmware-driven suspend too.
+	  A18 Pro (Baku) and M4/M5/M6 (Abbey/Chapel/Woodcote) alarms reach
+	  as far as the PMU's 32-bit comparator; on A18 Pro the clock can
+	  also be set here, while elsewhere alarms are limited to one hour
+	  and the shared clock is set through the SMC RTC.
 
 	  Say Y where this is the system's first RTC (rtc0), so that it sets
 	  the system time at boot.

@@ -516,8 +516,10 @@ int aq_nic_start(struct aq_nic_s *self)
 		aq_vec = self->aq_vec[i];
 		err = aq_vec_start(aq_vec);
 		if (err < 0)
-			goto err_exit;
+			goto err_vec;
 	}
+	/* All vectors have NAPI enabled; a failure past here is undone by aq_nic_stop(). */
+	aq_utils_obj_set(&self->flags, AQ_NIC_FLAG_DPATH_UP);
 
 	err = aq_reapply_rxnfc_all_rules(self);
 	if (err < 0)
@@ -599,6 +601,11 @@ int aq_nic_start(struct aq_nic_s *self)
 	}
 	netif_tx_start_all_queues(self->ndev);
 
+	return 0;
+
+err_vec:
+	while (i--)
+		aq_vec_stop(self->aq_vec[i]);
 err_exit:
 	return err;
 }
@@ -1428,6 +1435,15 @@ int aq_nic_stop(struct aq_nic_s *self)
 {
 	unsigned int i = 0U;
 
+	/*
+	 * Stopped already, with no start since: a resume whose aq_nic_init() failed leaves
+	 * the interface running and its NAPI contexts disabled, and a second napi_disable()
+	 * would wait for ever.
+	 */
+	if (!aq_utils_obj_test(&self->flags, AQ_NIC_FLAG_DPATH_UP))
+		return 0;
+	aq_utils_obj_clear(&self->flags, AQ_NIC_FLAG_DPATH_UP);
+
 	netif_tx_disable(self->ndev);
 	netif_carrier_off(self->ndev);
 
@@ -1453,6 +1469,9 @@ int aq_nic_stop(struct aq_nic_s *self)
 
 void aq_nic_set_power(struct aq_nic_s *self)
 {
+	/* A controller that did not come back from a sleep answers no firmware request. */
+	if (!pci_device_is_present(self->pdev))
+		return;
 	if (self->power_state != AQ_HW_POWER_STATE_D0 ||
 	    self->aq_hw->aq_nic_cfg->wol)
 		if (likely(self->aq_fw_ops->set_power)) {

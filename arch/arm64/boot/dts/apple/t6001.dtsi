@@ -22,6 +22,17 @@
 
 #define APPLE_T600X_NON_ULTRA
 
+#ifndef APPLE_T6000_SUBSET
+/*
+ * The PMP manages system power states on every M1 Max: m1n1 boots it, it
+ * takes over the fabric and DCS p-states, and the GPU's AGX vote, the CPU
+ * memory floor and the AVD, JPEG, scaler and video encoder report to it.
+ * The PMP firmware, its DVFS domain table and the report layout are the
+ * SoC's, the same on every T6001 board.
+ */
+#define APPLE_USE_PMP
+#endif
+
 #include "t600x-common.dtsi"
 
 / {
@@ -93,63 +104,99 @@
 };
 
 #include "hwmon-common.dtsi"
+
+#ifndef APPLE_T6000_SUBSET
 /*
- * The ANE has run on the M1 Pro and the M1 Max, so enable it here with its
- * DARTs and the power states only it uses. t6000.dtsi includes this file.
+ * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
+ * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
+ * 0xc000 base size so ps_prores and apr1 probe cleanly.
  */
-&ane {
-	status = "okay";
+&pmgr_south {
+	reg = <0x2 0x8e680000 0 0xc004>;
 };
 
-&ane_dart0 {
-	status = "okay";
-};
+/*
+ * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
+ * As on T6000, width and maximum rate are inferred from topology and the
+ * published bandwidth class, and lower-state rates remain unqualified; the
+ * PMP's DVFS domain table lists four DCS states. State IDs below describe
+ * firmware DCS states, not PMGR codes.
+ *
+ * The report only validates this description and publishes it read-only
+ * (its dram/ sysfs group); nothing else reads it.
+ */
+/ {
+	dram_opp: opp-table-dram {
+		compatible = "operating-points-v2-apple-dram";
+		opp-shared;
 
-&ane_dart1 {
-	status = "okay";
-};
+		opp-0 {
+			opp-level = <0>;
+		};
 
-&ane_dart2 {
-	status = "okay";
-};
+		opp-1 {
+			opp-level = <1>;
+		};
 
-&ps_ane_base {
-	status = "okay";
-};
+		opp-2 {
+			opp-level = <2>;
+		};
 
-&ps_ane_set0 {
-	status = "okay";
-};
-
-&ps_ane_set1 {
-	status = "okay";
-};
-
-&ps_ane_set2 {
-	status = "okay";
-};
-
-&ps_ane_set3 {
-	status = "okay";
-};
-
-&ps_ane_set4 {
-	status = "okay";
+		opp-3 {
+			opp-level = <3>;
+			opp-hz = /bits/ 64 <3200000000>;
+			apple,data-rate = /bits/ 64 <6400000000>;
+		};
+	};
 };
 
 &pmp_report {
-	reg = <0x2 0x8e3c0000 0x0 0x20000>,
-	      <0x2 0x85868000 0x0 0x4000>;
-	reg-names = "report", "ane-dvfs";
+	operating-points-v2 = <&dram_opp>;
+	apple,dram-type = "lpddr5";
+	apple,data-bus-width = <512>;
+	apple,dcs-state-count = <4>;
+	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <409600000000>;
+	apple,bandwidth-class-bytes-per-second = /bits/ 64 <400000000000>;
 };
 
-&ane {
-	apple,performance-controller = <&pmp_report>;
-	power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-		<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>, <&ps_pms_sram>;
+#ifdef APPLE_USE_PMP
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
+ * memory state; the CPU clients' floor raises it while the CPUs are busy:
+ * request class 0x21 (DRAM) at 3 and class 0x25 (fabric) at 2, the top of
+ * the four DCS and three fabric states in this SoC's PMP DVFS domain table,
+ * as on T6000.
+ *
+ * The video encoder, AVD, the JPEG codecs and the scaler also report to the
+ * PMP while they are powered. The bootloader fills each entry's performance
+ * levels from this machine's ADT (apple,adt-dvfs); an entry it leaves
+ * unfilled sends the power request only.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 2>;
 };
 
-#ifndef APPLE_T6000_SUBSET
+&pmp_report_venc_sys {
+	apple,adt-dvfs;
+	status = "okay";
+};
+
+&pmp_report_avd_sys {
+	apple,adt-dvfs;
+};
+
+&pmp_report_jpg {
+	apple,adt-dvfs;
+};
+
+&pmp_report_msr0 {
+	apple,adt-dvfs;
+	status = "okay";
+};
+
+#endif
+
 #include "t6001-peripherals.dtsi"
 #include "t6001-aux-spmi.dtsi"
 #include "t6001-display-extra.dtsi"
@@ -169,5 +216,17 @@
 
 &ave {
 	status = "okay";
+#ifdef APPLE_USE_PMP
+	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+			<&pmp_report_venc_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+#endif
 };
+
+#ifdef APPLE_USE_PMP
+&scaler0 {
+	power-domains = <&pmp_report_msr0>, <&ps_msr0_ase_core>;
+};
+#endif
 #endif

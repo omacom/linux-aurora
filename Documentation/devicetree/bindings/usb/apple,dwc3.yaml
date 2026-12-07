@@ -13,6 +13,10 @@ description:
   Apple Silicon SoCs use a Synopsys DesignWare DWC3 based controller for each of
   their Type-C ports.
 
+  A controller wired to a fixed on-board hub (a hub child node, dr_mode =
+  "host", no Type-C connector) has no role to switch, so it needs no USB role
+  switch.
+
   On T8152 the bootloader can hand a controller over already running, powered
   and with the USB2 side of its ATC PHY set up for host mode. Such a controller
   is described by its DWC3 core region, as a host. Its PHY reset and power
@@ -66,6 +70,26 @@ allOf:
     then:
       required:
         - resets
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8152-dwc3
+      not:
+        anyOf:
+          - properties:
+              status:
+                const: disabled
+            required:
+              - status
+          - properties:
+              dr_mode:
+                const: host
+            required:
+              - dr_mode
+    then:
+      required:
         - usb-role-switch
   - if:
       properties:

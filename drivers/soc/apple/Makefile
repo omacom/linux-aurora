@@ -4,6 +4,9 @@ obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
 
+obj-$(CONFIG_APPLE_PANEL_NOTCH) += panel-notch.o
+obj-$(CONFIG_APPLE_PANEL_NOTCH_KUNIT_TEST) += panel-notch-test.o
+
 obj-$(CONFIG_APPLE_DBGVIEW) += apple-dbgview.o
 apple-dbgview-y = dbgview.o
 obj-$(CONFIG_APPLE_DBGVIEW_KUNIT_TEST) += dbgview-test.o
@@ -37,7 +40,8 @@ apple-display-gate-y := display-gate.o t6030-pmp.dtbo.o t6030-j516s-pmp.dtbo.o
 apple-display-gate-$(CONFIG_APPLE_DISPLAY_GATE_KUNIT_TEST) += t6031-gate-test.dtbo.o \
 							t6030-gate-test.dtbo.o \
 							t8122-gate-test.dtbo.o \
-							t6041-gate-test.dtbo.o
+							t6041-gate-test.dtbo.o \
+							t8132-gate-test.dtbo.o
 # The gate adds the interrupt parent from the base tree at boot.
 DTC_FLAGS_t6030-pmp := -Wno-interrupts_property
 DTC_FLAGS_t6030-j516s-pmp := -Wno-interrupts_property
@@ -57,6 +61,7 @@ obj-$(CONFIG_APPLE_AOP) += aop.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
 obj-$(CONFIG_APPLE_SEP_HDCP_INTERFACE) += hdcp_shim.o
+obj-$(CONFIG_APPLE_TOUCHID_BUSY) += touchid_busy.o
 
 obj-$(CONFIG_APPLE_SEP) += apple-sep.o
 apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \
@@ -77,4 +82,10 @@ obj-$(CONFIG_APPLE_REGVIEW) += apple-regview.o
 apple-regview-y := regview.o
 obj-$(CONFIG_APPLE_REGVIEW_KUNIT_TEST) += regview-test.o
 
+obj-$(CONFIG_APPLE_ADT_SYSFS) += adt-sysfs.o
+obj-$(CONFIG_APPLE_ADT_SYSFS_KUNIT_TEST) += adt-sysfs-test.o
+
 obj-$(CONFIG_APPLE_AURORA_BOOT_SECURITY) += aurora-boot-security.o
+ifeq ($(CONFIG_APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST),m)
+obj-m += aurora-boot-security-test.o
+endif

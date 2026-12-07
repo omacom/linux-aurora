@@ -323,7 +323,6 @@ int mt_data_prepare(struct mt7932 *m)
 
 	if (m->tx[0].count != ARRAY_SIZE(m->data_live))
 		return -EINVAL;
-	spin_lock_init(&m->data_lock);
 	m->data_headers = mt_alloc(m, 512 * 64, &m->data_headers_dma);
 	m->data_payloads = mt_alloc(m, 512 * 4096, &m->data_payloads_dma);
 	if (!m->data_headers || !m->data_payloads)
@@ -356,7 +355,7 @@ int mt_data_prepare(struct mt7932 *m)
 	 */
 	dev_dbg(&m->pdev->dev, "MAC_RTS_RESPONSE: sequence matched, EID=%02x length=%zu\n",
 		m->reply[28], m->reply_length);
-	/* Publish the initialized data_lock and DMA state to failure handlers. */
+	/* Publish the initialized TX/RX DMA state to failure handlers. */
 	smp_store_release(&m->data_ready, true);
 	dev_dbg(&m->pdev->dev, "ETHERNET_PREPARED: TX0 retained coherent slots=512, RX translation enabled\n");
 	return 0;

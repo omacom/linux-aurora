@@ -22,6 +22,18 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6031-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-smc-notice;
+	};
+
 	soc: soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -59,6 +71,8 @@
 
 #include "t6031-misc-interfaces.dtsi"
 
+#include "t6031-usb4.dtsi"
+
 &smc_hwmon {
 	/* M3 Max die keys; absent firmware keys are skipped. */
 	apple,soc-die-keys = "Tf04", "Tf06", "Tf09", "Tf0A", "Tf0B",
@@ -66,4 +80,14 @@
 			     "Tf24", "Tf26", "Tf29", "Tf2A", "Tf2B",
 			     "Tf34", "Tf36", "Tf39", "Tf3A", "Tf3B",
 			     "Tf44", "Tf46", "Tf49", "Tf4A", "Tf4B";
+	/*
+	 * SoC die limits from the J516c ADT /arm-io/pmp/iop-pmp-nub: the PMP's
+	 * fast die control holds the average die temperature at
+	 * fast-die-ctrl-ts-avg-temp (100 C) and the hottest die sensor at the
+	 * fast-die-ctrl-loop target (110 C). Power consumers shed performance
+	 * from the first and hold their lowest state at the second.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+	apple,thermal-pressure-key = "mTPL";
 };

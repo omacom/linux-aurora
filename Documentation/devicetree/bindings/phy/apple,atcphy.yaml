@@ -41,16 +41,19 @@ description: >
   for that bank and the common configuration in the lpdptx region.
 
   The T8152 variant is supported as the USB3 PHY of a fixed-USB3 port, see
-  apple,fixed-usb3, and as the PHY of a Type-C port in USB4/Thunderbolt
-  ("Converged IO", CIO) mode alone. Its core bank also holds the USB
-  controller's DARTs. Its power domains are the ATC's PMGR power states and
-  PSD service the PHY needs, in the order they are powered up. The lanes of
-  the mode are powered up and the crossbar set between the common-a tunables
-  and the others. A fixed-USB3 port is described by its core and pipehandler
-  banks. A Type-C port is described by its core bank alone: its DisplayPort
-  alternate mode is driven by the display controller, which takes the PHY
-  through its DisplayPort PHY (PHY_TYPE_DP) and has the PHY's power domains
-  powered while it drives it, and its USB2 side is left to the bootloader.
+  apple,fixed-usb3, and as the PHY of a Type-C port in USB3 and
+  USB4/Thunderbolt ("Converged IO", CIO) modes. Its core bank also holds the
+  USB controller's DARTs. Its power domains are the ATC's PMGR power states
+  and PSD service the PHY needs, in the order they are powered up. The lanes
+  of the mode are powered up and the crossbar set between the common-a
+  tunables and the others. A fixed-USB3 port is described by its core and
+  pipehandler banks. A Type-C port is described by its core bank and, when
+  SuperSpeed USB3 switching is enabled, its pipehandler bank, plus optional
+  usb2phy and usb2evt banks to re-synchronize the eUSB2 host PHY with its
+  external repeater on Type-C hotplug: its DisplayPort alternate mode is
+  driven by the display controller, which takes the PHY through its
+  DisplayPort PHY (PHY_TYPE_DP) and has the PHY's power domains powered while
+  it drives it.
 
 allOf:
   - $ref: /schemas/usb/usb-switch.yaml#
@@ -71,7 +74,7 @@ allOf:
             - description: Common controls for USB and DisplayPort
             - description: DisplayPort alternate mode PHY
             - description: AXI to Apple Fabric interface
-            - description: USB2 PHY
+            - description: USB2 PHY, or LIOA on a DisplayPort-only T8142 PHY
             - description: USB3 PIPE interface
             - description: Local IO address translation controls (T8142)
         reg-names:
@@ -80,7 +83,7 @@ allOf:
             - const: core
             - const: lpdptx
             - const: axi2af
-            - const: usb2phy
+            - enum: [ usb2phy, lioa ]
             - const: pipehandler
             - const: lioa
       oneOf:
@@ -89,11 +92,31 @@ allOf:
               maxItems: 1
             reg-names:
               maxItems: 1
+        # USB and DisplayPort: the fourth bank is the USB2 PHY.
         - properties:
             reg:
               minItems: 5
             reg-names:
               minItems: 5
+              items:
+                - const: core
+                - const: lpdptx
+                - const: axi2af
+                - const: usb2phy
+                - const: pipehandler
+                - const: lioa
+        # T8142 ATC2 drives only the fixed DisplayPort link (the J704's HDMI
+        # port): it has no USB controller and no USB banks.
+        - properties:
+            reg:
+              minItems: 4
+              maxItems: 4
+            reg-names:
+              items:
+                - const: core
+                - const: lpdptx
+                - const: axi2af
+                - const: lioa
       required:
         - power-domains
     else:
@@ -147,12 +170,16 @@ allOf:
                 - description:
                     PHY core with its power and reset block, which also holds
                     the USB controller's DARTs
-                - description: USB3 PIPE interface controls (fixed-USB3 port)
+                - description: USB3 PIPE interface controls
+                - description: USB2 PHY specific controls
+                - description: USB2 UTMI event counter controls
             reg-names:
               minItems: 1
               items:
                 - const: core
                 - const: pipehandler
+                - const: usb2phy
+                - const: usb2evt
             power-domains:
               items:
                 - description: The ATC's USB_AON power state
@@ -209,11 +236,6 @@ allOf:
           reg-names:
             minItems: 2
       else:
-        properties:
-          reg:
-            maxItems: 1
-          reg-names:
-            maxItems: 1
         required:
           - mode-switch
           - orientation-switch
@@ -233,10 +255,10 @@ allOf:
     then:
       properties:
         reg:
-          minItems: 5
+          minItems: 4
           maxItems: 6
         reg-names:
-          minItems: 5
+          minItems: 4
           maxItems: 6
     else:
       properties:
@@ -285,6 +307,8 @@ allOf:
     then:
       properties:
         apple,dp-alt-mode: false
+        apple,lane-config: false
+        apple,plug-orientation: false
         apple,tunable-usb3-axi2af: false
         apple,tunable-usb3-lioa: false
         apple,tunable-usb3-fabric: false
@@ -314,9 +338,25 @@ allOf:
                 - apple,t8152-atcphy
     then:
       required:
-        - orientation-switch
         - mode-switch
         - ports
+  # A PHY with a USB side serves a Type-C connector, which has an orientation.
+  # A DisplayPort-only T8142 PHY drives a fixed link and has none.
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - apple,t8122-atcphy
+                - apple,t6030-atcphy
+                - apple,t6031-atcphy
+        reg-names:
+          contains:
+            const: usb2phy
+    then:
+      required:
+        - orientation-switch
 
 $defs:
   apple,tunable:
@@ -420,6 +460,37 @@ properties:
       DisplayPort alternate mode, so 4-lane DP and USB3+DP run the PHY's own
       DP transmitter instead of falling back to USB. Without it, DP on T8132
       is only carried in USB4/Thunderbolt tunnels.
+
+  apple,idle-power-off:
+    type: boolean
+    description: >
+      The PHY's consumers and platform power-domain tree allow the PHY to
+      runtime-suspend when idle so its common power domain can drop while the
+      system runs.
+
+  apple,lane-config:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - const: 2
+      - const: 0
+    description: >
+      T8132 only. The lane configuration of a PHY whose SuperSpeed lanes are
+      wired to a hub on the board rather than to a Type-C connector, with no
+      port controller to select a mode: the value of the PHY's
+      atc-lane-config in Apple's device tree. The PHY then runs the lanes
+      from probe on, and routes the USB3 PIPE to them before the USB
+      controller leaves reset. <2 0> carries USB3 on one lane, with the other
+      lane idle in DisplayPort mode. Only a USB controller with a fixed hub
+      child uses it; anything else keeps the port on USB2.
+
+  apple,plug-orientation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [1]
+    description: >
+      T8132 only. The orientation of the lanes of apple,lane-config: the
+      value of the PHY's atc-plug-orientation in Apple's device tree. 1 is
+      the normal (unswapped) orientation in Apple's device tree, USB3 on
+      lane 0.
 
   apple,tunable-usb3-axi2af:
     $ref: "#/$defs/apple,tunable"
@@ -611,6 +682,10 @@ required:
   - reg
   - reg-names
   - "#phy-cells"
+
+dependencies:
+  apple,lane-config: [ "apple,plug-orientation" ]
+  apple,plug-orientation: [ "apple,lane-config" ]
 
 additionalProperties: false
 

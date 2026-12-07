@@ -158,3 +158,150 @@ nvbios_volt_entry_parse(struct nvkm_bios *bios, int idx, u8 *ver, u8 *len,
 	}
 	return volt;
 }
+
+static u32
+nvbios_f32_to_u32(u32 bits)
+{
+	int exp = ((bits >> 23) & 0xff) - 127;
+	u32 mant = bits & 0x7fffff;
+	u32 val;
+
+	if ((bits & BIT(31)) || exp < 0 || exp > 31)
+		return 0;
+
+	val = BIT(23) | mant;
+	if (exp >= 23)
+		return val << (exp - 23);
+	return val >> (23 - exp);
+}
+
+static bool
+nvbios_vfe_3x_equ_bounds(struct nvkm_bios *bios, u8 equ_idx,
+			 u32 *out_min, u32 *out_max)
+{
+	struct bit_entry bit_P;
+	u32 vfe, ebase, entry;
+	u8 ver, hdr, vsz, vcnt, esz, ecnt;
+
+	if (equ_idx == 0xff)
+		return false;
+
+	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x24)
+		return false;
+
+	vfe = nvbios_rd32(bios, bit_P.offset + 0x20);
+	if (!vfe)
+		return false;
+
+	ver = nvbios_rd08(bios, vfe + 0x00);
+	if (ver != 0x30)
+		return false;
+
+	hdr  = nvbios_rd08(bios, vfe + 0x01);
+	vsz  = nvbios_rd08(bios, vfe + 0x02);
+	vcnt = nvbios_rd08(bios, vfe + 0x03);
+	esz  = nvbios_rd08(bios, vfe + 0x04);
+	ecnt = nvbios_rd08(bios, vfe + 0x05);
+	if (equ_idx >= ecnt || esz < 0x0b)
+		return false;
+
+	ebase = vfe + hdr + (u32)vcnt * vsz;
+	entry = ebase + (u32)equ_idx * esz;
+	*out_min = nvbios_f32_to_u32(nvbios_rd32(bios, entry + 0x03));
+	*out_max = nvbios_f32_to_u32(nvbios_rd32(bios, entry + 0x07));
+	if (!*out_max || (*out_min && *out_min > *out_max)) {
+		*out_min = 0;
+		*out_max = 0;
+		return false;
+	}
+	return true;
+}
+
+int
+nvbios_volt_psv_parse(struct nvkm_bios *bios, struct nvbios_volt_psv *info)
+{
+	struct bit_entry bit_P;
+	u32 rail_tbl, dev_tbl;
+	u8 ver, hdr, esz, ecnt, i;
+	u8 rel_idx = 0xff, vmin_idx = 0xff;
+	bool found = false;
+
+	memset(info, 0x00, sizeof(*info));
+	info->rel_vfe_idx = 0xff;
+
+	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x70)
+		return -ENOENT;
+
+	dev_tbl = nvbios_rd32(bios, bit_P.offset + 0x6c);
+	if (!dev_tbl)
+		return -ENOENT;
+
+	ver  = nvbios_rd08(bios, dev_tbl + 0x00);
+	hdr  = nvbios_rd08(bios, dev_tbl + 0x01);
+	esz  = nvbios_rd08(bios, dev_tbl + 0x02);
+	ecnt = nvbios_rd08(bios, dev_tbl + 0x03);
+	if (ver != 0x10 || esz < 0x18 || !ecnt)
+		return -EINVAL;
+
+	for (i = 0; i < ecnt; i++) {
+		u32 e = dev_tbl + hdr + (u32)i * esz;
+		u8 type = nvbios_rd08(bios, e + 0x00);
+		u8 dom  = nvbios_rd08(bios, e + 0x01);
+		u32 p0, p1, p2, p3, p4;
+
+		/* Look for default-operation PSV PWM device on LOGIC rail (0). */
+		if (type != 0x02 || dom != 0x00)
+			continue;
+
+		p0 = nvbios_rd32(bios, e + 0x04);
+		p1 = nvbios_rd32(bios, e + 0x08);
+		if (((p1 >> 24) & 0xff) != 0x00)
+			continue;
+
+		p2 = nvbios_rd32(bios, e + 0x0c);
+		p3 = nvbios_rd32(bios, e + 0x10);
+		p4 = nvbios_rd32(bios, e + 0x14);
+
+		info->settle_us = nvbios_rd16(bios, e + 0x02);
+		info->freq_hz   = p0 & 0x00ffffff;
+		info->min_uv    = p1 & 0x00ffffff;
+		info->max_uv    = p2 & 0x00ffffff;
+		info->base_uv   = sign_extend32(p3 & 0x00ffffff, 23);
+		info->scale_uv  = sign_extend32(p4 & 0x00ffffff, 23);
+		found = true;
+		break;
+	}
+
+	if (!found || !info->freq_hz || info->scale_uv <= 0)
+		return -ENOENT;
+
+	rail_tbl = nvbios_rd32(bios, bit_P.offset + 0x68);
+	if (rail_tbl && nvbios_rd08(bios, rail_tbl + 0x00) == 0x10) {
+		u8 rhdr  = nvbios_rd08(bios, rail_tbl + 0x01);
+		u8 resz  = nvbios_rd08(bios, rail_tbl + 0x02);
+		u8 recnt = nvbios_rd08(bios, rail_tbl + 0x03);
+
+		if (recnt >= 1 && resz >= 0x07) {
+			u32 re = rail_tbl + rhdr;
+
+			info->boot_uv = nvbios_rd32(bios, re + 0x00);
+			rel_idx = nvbios_rd08(bios, re + 0x04);
+			if (resz >= 0x0a)
+				vmin_idx = nvbios_rd08(bios, re + 0x09);
+		}
+	}
+
+	info->rel_vfe_idx = rel_idx;
+	nvbios_vfe_3x_equ_bounds(bios, rel_idx, &info->rel_min_uv,
+				 &info->rel_max_uv);
+	if (vmin_idx != 0xff) {
+		u32 vmin_lo = 0, vmin_hi = 0;
+
+		if (nvbios_vfe_3x_equ_bounds(bios, vmin_idx, &vmin_lo, &vmin_hi))
+			info->vmin_uv = vmin_lo ? vmin_lo : vmin_hi;
+	}
+
+	return 0;
+}

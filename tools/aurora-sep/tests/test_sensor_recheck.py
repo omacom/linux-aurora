@@ -31,7 +31,7 @@ def method(source, name):
 class SensorRecheckTest(unittest.TestCase):
     def test_status_is_read_after_registration_on_every_profile(self):
         body = method(SBIO.read_text(), 'wake_sensor')
-        after = body[body.index('self.register_sensor(&id)'):]
+        after = body[body.index('self.register_sensor('):]
         read = after.index('sensor::status()')
         # Nothing between the registration and the read: no profile branch,
         # no patch step, no other sensor request.

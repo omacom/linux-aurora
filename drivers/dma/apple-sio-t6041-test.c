@@ -255,9 +255,14 @@ static void sio_t6041_match_test(struct kunit *test)
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6041);
-	/* T8140 takes the T6041 tables, with its own channel record */
+	/* T8140 and T8142 take the T6041 tables, with T8140's channel record */
 	for (id = sio_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t8140-sio"))
+			break;
+	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
+	for (id = sio_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8142-sio"))
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);

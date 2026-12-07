@@ -24,6 +24,10 @@
 		usb4-4-nhi = &usb4_0_nhi_die1;
 		usb4-5-acio = &usb4_1_acio_die1;
 		usb4-5-nhi = &usb4_1_nhi_die1;
+		usb4-4-pcie-adapter = &usb4_0_acio_die1;
+		usb4-4-pcie = &apciec0_die1;
+		usb4-5-pcie-adapter = &usb4_1_acio_die1;
+		usb4-5-pcie = &apciec1_die1;
 
 		usb4_4_rc = &usb4_0_acio_die1;
 		usb4_4_nhi = &usb4_0_nhi_die1;
@@ -268,6 +272,9 @@
 
 /delete-node/ &usb4_3_acio_die1;
 /delete-node/ &usb4_3_mbox_die1;
+/* No ADT acio6/7 either: no die-1 PCIe tunnels 2 and 3 */
+/delete-node/ &usb4_2_pcie_tunnel_die1;
+/delete-node/ &usb4_3_pcie_tunnel_die1;
 
 /delete-node/ &dwc3_2_dart_0_die1;
 /delete-node/ &dwc3_2_dart_1_die1;
@@ -304,3 +311,56 @@
 #include "hwmon-fan-dual.dtsi"
 
 #include "t6002-j375d-control.dtsi"
+
+/*
+ * The die-1 routers' PCIe tunnels (ADT apciec4/5: die 0's apciec0/1 at die 1, the same local
+ * addresses and interrupts), as die 0's four (t600x-j375.dtsi).
+ */
+&usb4_0_acio_die1 {
+	apple,pcie-tunnel = <&usb4_0_pcie_tunnel_die1>;
+};
+
+&usb4_1_acio_die1 {
+	apple,pcie-tunnel = <&usb4_1_pcie_tunnel_die1>;
+};
+
+/* Match die 0 CPUs in t600x-common.dtsi so all 20 cores expose cooling cells. */
+&cpu_e10 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e11 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p20 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p21 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p22 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p23 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p30 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p31 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p32 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p33 {
+	#cooling-cells = <2>;
+};

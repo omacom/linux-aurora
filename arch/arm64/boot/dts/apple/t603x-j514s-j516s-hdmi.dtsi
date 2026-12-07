@@ -102,8 +102,3 @@
 &sio_mbox {
 	status = "okay";
 };
-
-/* Nothing else holds ATC3 on across sleep, which loses the PHY state. */
-&ps_atc3_common {
-	apple,always-on;
-};

@@ -159,7 +159,7 @@
 			opp-level = <13>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 		};
@@ -234,6 +234,31 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/*
+			 * The low-power profile holds PHPC (Heatpipe Power,
+			 * live at ~1 Hz under Linux on J704; PZC0/PZC1 read 0)
+			 * at the boot loader's apple,low-power-mw (9000 mW
+			 * from the J704 ADT). A GPU load takes the limit on
+			 * the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PHPC";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
+			 * T8142 GPU busy-share memory-state ladder (matching
+			 * t8142-j813-j815.dtsi): DCS 1, 2, 5, 7 and fabric
+			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
+			 * column matches apple_clpc_hw_t8142's DCS 7 / fabric 4
+			 * GPU floor so saturated GPU workloads keep full memory
+			 * bandwidth while light paced workloads drop to
+			 * DCS 1 / fabric 0.
+			 */
+			apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
 };
@@ -319,11 +344,92 @@
 };
 
 #include "t8142-j704-display.dtsi"
+#include "t8142-j813-gpu.dtsi"
 #include "t8142-j704-peripherals.dtsi"
 #include "t8142-j704-usb.dtsi"
 #include "t8142-j704-avd.dtsi"
+#include "t8142-j813-isp.dtsi"
 #include "t8142-j704-nvme.dtsi"
 #include "t8142-j704-pcie.dtsi"
 #include "t8142-j704-power.dtsi"
 #include "t8142-j704-hwmon.dtsi"
+#include "t8142-j704-hdmi.dtsi"
 #include "t8142-j704-audio.dtsi"
+#include "t8142-j704-usbc-display.dtsi"
+#include "t8142-j813-dpaudio.dtsi"
+
+/* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
+&pmgr {
+	ps_spi2: power-controller@440 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x440 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_spi_p>;
+		label = "spi2";
+	};
+};
+
+&{/soc} {
+	spi2: spi@3a5108000 {
+		compatible = "apple,t8142-spi", "apple,t8103-spi";
+		reg = <0x3 0xa5108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1241 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpol;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+			enable-gpios = <&pinctrl_nub 36 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <200 IRQ_TYPE_EDGE_RISING>;
+			/* Per-device files, built from the Mac's own factory records. */
+			firmware-name = "apple/mesacal-j704.bin", "apple/msrk-j704.bin";
+			status = "okay";
+		};
+	};
+};
+
+/* Expose the sensor's two pins next to the ones sound uses. */
+&pinctrl_ap {
+	gpio-reserved-ranges = <0 100>, <101 49>, <152 48>, <201 23>;
+};
+
+&pinctrl_nub {
+	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * Firmware TEXT region; overwritten from the ADT by Aura Stage 2.
+		 */
+		gpu_fw_text: fw-text {
+			reg = <0x100 0x00e54000 0x0 0x9c000>;
+			no-map;
+		};
+	};
+};
+
+&gpu_opp {
+	/* J704 ADT advertises 14 GPU perf states (J813 has 13); filled by bootloader. */
+	opp13 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; opp-microvolt-sram = <0>; };
+};
+
+&gpu {
+	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
+			<&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
+			<&gpu_fw_data>, <&gpu_fw_text>;
+	memory-region-names = "ttbs", "pagetables", "handoff",
+			      "shared-l2", "gfx-data", "gfx1-data", "fw-data",
+			      "fw-text";
+};

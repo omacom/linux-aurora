@@ -35,6 +35,8 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 				apple,pmp = <&pmp>;
+				apple,cpu-memory-floor = <0x21 2 0x25 4>;
+				phandle = <0x104>;
 
 				/*
 				 * The gate points the DCP at this entry (apple,pmp-report)
@@ -78,6 +80,21 @@
 					status = "disabled";
 				};
 
+				/*
+				 * The GPU's request: AGX, soc-device record 4 in the ADT
+				 * iop-pmp-nub. macOS 27.2 holds it while its GPU driver runs,
+				 * withdraws it before GFX goes off for a sleep and makes it
+				 * again once GFX is back. The gate links the GPU to it
+				 * (apple,pmp-report-entry); the GPU driver makes it.
+				 */
+				pmp_report_agx: report@4 {
+					compatible = "apple,t6000-pmp-v2-report-entry";
+					reg = <0x4>;
+					label = "pmp-agx";
+					#power-domain-cells = <0>;
+					phandle = <0x103>;
+				};
+
 				pmp_report_ans: report@10 {
 					compatible = "apple,t6000-pmp-v2-report-entry";
 					reg = <0x10>;
@@ -109,7 +126,7 @@
 
 			pmp: pmp@350500000 {
 				compatible = "apple,t6030-pmp-v2", "apple,t6000-pmp-v2";
-				reg = <0x3 0x50500000 0x0 0x80000>,
+				reg = <0x3 0x50500000 0x0 0xc0000>,
 				      <0x3 0x50c00000 0x0 0x4000>;
 				reg-names = "pmp", "asc";
 				mboxes = <&pmp_mbox>;

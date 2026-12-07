@@ -116,6 +116,42 @@ properties:
       state at this temperature. Taken from the machine's ADT. Must be above
       apple,soc-die-passive-millicelsius. The trip reports the event without
       shutting the machine down.
+  apple,fan-guard-keys:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 16
+    items:
+      pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC keys of temperature channels (discovered with
+      apple,discover-temperatures, or described by temperature-* children)
+      that the driver watches while a fan is in manual mode from userspace.
+      When the hottest of them reaches apple,fan-guard-millicelsius (or
+      cannot be read), every fan the driver may set runs at its maximum, and
+      no manual target is accepted, until the hottest is
+      apple,fan-guard-hysteresis-millicelsius below the limit; then the fans
+      go back to the SMC. Keys absent from the running firmware are skipped;
+      if none is left, or the limit or the hysteresis is missing, manual fan
+      control is refused. Without the property there is no temperature guard
+      (a target still lapses after fan_lease_s). The guard channels get a
+      tempN_crit with the limit and a tempN_crit_hyst with the release
+      temperature.
+
+  apple,fan-guard-millicelsius:
+    minimum: 1
+    description:
+      Temperature in millidegrees Celsius at which apple,fan-guard-keys
+      put the fans at their maximum. The SMC reports no such limit and the
+      driver has none built in, so it must come from the device tree (the
+      module parameter fan_guard_c can only lower it).
+
+  apple,fan-guard-hysteresis-millicelsius:
+    minimum: 1
+    description:
+      How far, in millidegrees Celsius, the hottest guard temperature must
+      fall below apple,fan-guard-millicelsius before the fans held at their
+      maximum go back to the SMC. Must be below the limit. Needed with
+      apple,fan-guard-keys, as the driver has no built-in margin.
 
   apple,thermal-pressure-key:
     $ref: /schemas/types.yaml#/definitions/string

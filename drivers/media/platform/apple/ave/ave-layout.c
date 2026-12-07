@@ -211,6 +211,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_dpb_minus1 = 0x5b00,
 			.hevc_reorder = 0x5b04,
 			.hevc_reorder_on = 0x95fc,
+			.hevc_vui = 0x74a0,
 		},
 	},
 	.process = {
@@ -281,11 +282,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 /*
  * The macOS 27.0 (26A428) command layout. The macOS 27.2 (26B123) build
  * keeps every field where 26A428 has it; only the Process commands grow
- * (ave_layout_26b123). rate_copy is the Start's second integer frame rate
- * and hevc_low_delay the HEVC Process low-delay word, 0 where a build's
- * sessions have not been run with them.
+ * (ave_layout_26b123). rate_copy is the Start's second integer frame rate,
+ * hevc_low_delay the HEVC Process low-delay word, and dyn_rc enables the
+ * per-frame rate-control and forced-keyframe Process offsets; each is 0
+ * where a build's sessions have not been run with it.
  */
-#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay) \
+#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc) \
 	.abi = &ave_abi_9003, \
 	.kind = AVE_LAYOUT_26A428, \
 	.encode_ready = true, \
@@ -485,12 +487,19 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_cq_copy = 0xbefc, \
 			.hevc_cq_codec = 0x37c8, \
 			.hevc_cq_picture = 0x9e38, \
+			.hevc_vui = 0x80a4, \
 		}, \
 	}, \
 	.process = { \
 		[0] = { \
 			.first_frame = 0xdc0, \
 			.fps_int = 0x1328, \
+			.bitrate = (dyn_rc) ? 0x1338 : 0, \
+			.limits = (dyn_rc) ? 0x1340 : 0, \
+			.limit_bytes = (dyn_rc) ? 0x1348 : 0, \
+			.limit_secs = (dyn_rc) ? 0x1350 : 0, \
+			.force_key = (dyn_rc) ? 0x1370 : 0, \
+			.force_type = (dyn_rc) ? 0x29d8 : 0, \
 			.in_w = 0x5648, \
 			.in_h = 0x564c, \
 			.ordinal = 0x5650, \
@@ -512,6 +521,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 		[1] = { \
 			.first_frame = 0x1568, \
 			.fps_int = 0x1ad0, \
+			.bitrate = (dyn_rc) ? 0x1ae0 : 0, \
+			.limits = (dyn_rc) ? 0x1ae8 : 0, \
+			.limit_bytes = (dyn_rc) ? 0x1af0 : 0, \
+			.limit_secs = (dyn_rc) ? 0x1af8 : 0, \
+			.force_key = (dyn_rc) ? 0x1b18 : 0, \
+			.force_type = (dyn_rc) ? 0x3180 : 0, \
 			.in_w = 0x5df0, \
 			.in_h = 0x5df4, \
 			.ordinal = 0x5df8, \
@@ -551,7 +566,7 @@ const struct ave_fw_layout ave_layout_26a428 = {
 	 * +0x320c (60 at 60 fps), and 3 at Process +0xce4 for HEVC without
 	 * B-frames.
 	 */
-	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4)
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 0)
 	/* 60 fps and sessions without B-frames encode on the M5 (J815). */
 	.any_gop = true,
 };
@@ -565,7 +580,19 @@ const struct ave_fw_layout ave_layout_26a428 = {
 const struct ave_fw_layout ave_layout_26b123 = {
 	.name = "26B123",
 	.bytes = { { 0x3b40, 0x6e08 }, { 0x13ee0, 0x78c8 } },
-	AVE_LAYOUT_26A428_FIELDS(0, 0)
+	AVE_LAYOUT_26A428_FIELDS(0, 0, 1)
+	.any_gop = true,
+};
+
+/*
+ * The T6050 build of macOS 27.2 (26B123), as the J714s runs it: the 26A428
+ * command sizes, unlike the 26B123 builds of other chips, with the per-frame
+ * rate-control and forced-keyframe Process offsets.
+ */
+const struct ave_fw_layout ave_layout_t6050_26b123 = {
+	.name = "T6050 26B123",
+	.bytes = { { 0x3b40, 0x6df8 }, { 0x13ee0, 0x78b8 } },
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
 	.any_gop = true,
 };
 
@@ -587,6 +614,8 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 	.max_slots = 5,
 	.max_sessions = 1,
 	.codec_state_bytes = { 0x984, 0x5884 },
+	.h264_inter = true,
+	.rate_control = true,
 	.start = {
 		[0] = {
 			.header = AVE_SURFACE(0x40, 0x10),
@@ -677,6 +706,9 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 			.h264_pixel_packing = 0xfce8,
 			.h264_transform_mode = 0xfcec,
 			.h264_skip_mode = 0xfcf0,
+			.h264_me_fullpel_lambda = 0xff98,
+			.h264_md_inter_lambda = 0xffa4,
+			.h264_md_intra_lambda = 0xffa8,
 			.h264_input_bit_depth = 0xfd20,
 			.h264_parameter_set_count = 0xfda4,
 			.h264_slice_map_count = 0xfdac,
@@ -808,6 +840,7 @@ const struct ave_fw_layout ave_layout_6070_11_1 = {
 			.hevc_sps_scaling_enabled = 0x24970,
 			.hevc_sps_sao = 0x2621d,
 			.hevc_sps_tmvp = 0x262b8,
+			.hevc_vui = 0x262bc,
 			.hevc_sps_fw_header = 0x26375,
 			.hevc_sps_header_len = 0x26378,
 			.hevc_pps_extra_slice_bits = 0x2848c,
@@ -986,11 +1019,15 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	/*
 	 * The M4 Pro and M4 Max get the same 25G83 firmware build as the
 	 * A18 Pro, built for their own chips, and speak the same command layout.
+	 * So does the M4 (T8132) with the 26.6.2 stub: on J713, H.264 and HEVC
+	 * sessions with this layout encode streams that decode correctly.
 	 */
 	if (crc == AVE_FW_TEXT_CRC_9003_78_0 || crc == AVE_FW_TEXT_CRC_T6040_25G83 ||
-	    crc == AVE_FW_TEXT_CRC_T6041_25G83)
+	    crc == AVE_FW_TEXT_CRC_T6041_25G83 ||
+	    crc == AVE_FW_TEXT_CRC_T8132_25G83)
 		return &ave_layout_9003_78_0;
-	if (crc == 0x460c7a7c || crc == 0x25bfd039)
+	if (crc == 0x460c7a7c || crc == 0x25bfd039 ||
+	    crc == AVE_FW_TEXT_CRC_T6022_6070)
 		return &ave_layout_6070_11_1;
 	/*
 	 * The macOS 27.0 build for the M5 Pro and Max, and the M5's build of the
@@ -1001,14 +1038,23 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T8142_26A428)
 		return &ave_layout_26a428;
 	/*
-	 * The macOS 27.3 beta 1 build speaks the same command layout: H.264
-	 * and HEVC encode with it on a J714s.
+	 * T6050 builds 26B123, 26B8125, and 26C5035 speak the same 26A428
+	 * command layout: H.264 and HEVC encode with 26B123 on J716c and
+	 * J714s and 26C5035 on J714s. 26B123 also takes per-frame bit
+	 * rates and forced keyframes.
 	 */
-	if (crc == AVE_FW_TEXT_CRC_T6050_26C5035)
+	if (crc == AVE_FW_TEXT_CRC_T6050_26B123)
+		return &ave_layout_t6050_26b123;
+	if (crc == AVE_FW_TEXT_CRC_T6050_26C5035 ||
+	    crc == AVE_FW_TEXT_CRC_T6050_26B8125)
 		return &ave_layout_26a428;
 	if (crc == AVE_FW_TEXT_CRC_T8132_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6041_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T8112_26B123)
+	    crc == AVE_FW_TEXT_CRC_T6030_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6000_26B123)
 		return &ave_layout_26b123;
 	/*
 	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3

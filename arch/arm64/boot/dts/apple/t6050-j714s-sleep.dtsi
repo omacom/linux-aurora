@@ -96,19 +96,6 @@
 	apple,function-warm-reset = <&smc 0x62706c69 0x1000000>;
 };
 
-/*
- * The PMU's alarm wakes the SoC from a sleep. Its interrupt (the ADT gives the PMU two on
- * nub-spmi0) is not described: nub_spmi0 is not an interrupt controller in this tree.
- */
-&pmu {
-	pmu_rtc: rtc {
-		compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
-		nvmem-cells = <&rtc_offset>;
-		nvmem-cell-names = "rtc_offset";
-		wakeup-source;
-	};
-};
-
 /* On through the commit: the sleep stops their users in its last steps. */
 &ps_pmp {
 	apple,always-on;

@@ -52,10 +52,6 @@
  * tradeoff between discard state accuracy and the cost of accounting.
  */
 
-/* This is an initial delay to give some chance for block reuse */
-#define BTRFS_DISCARD_DELAY		(120ULL * NSEC_PER_SEC)
-#define BTRFS_DISCARD_UNUSED_DELAY	(10ULL * NSEC_PER_SEC)
-
 #define BTRFS_DISCARD_MIN_DELAY_MSEC	(1UL)
 #define BTRFS_DISCARD_MAX_DELAY_MSEC	(1000UL)
 #define BTRFS_DISCARD_MAX_IOPS		(1000U)
@@ -97,10 +93,12 @@ static void __add_to_discard_list(struct btrfs_discard_ctl *discard_ctl,
 
 	if (list_empty(&block_group->discard_list) ||
 	    block_group->discard_index == BTRFS_DISCARD_INDEX_UNUSED) {
+		u64 delay_ns = (u64)READ_ONCE(discard_ctl->discard_delay_ms) *
+			       NSEC_PER_MSEC;
+
 		if (block_group->discard_index == BTRFS_DISCARD_INDEX_UNUSED)
 			block_group->discard_index = BTRFS_DISCARD_INDEX_START;
-		block_group->discard_eligible_time = (ktime_get_ns() +
-						      BTRFS_DISCARD_DELAY);
+		block_group->discard_eligible_time = ktime_get_ns() + delay_ns;
 		block_group->discard_state = BTRFS_DISCARD_RESET_CURSOR;
 	}
 	if (list_empty(&block_group->discard_list))
@@ -128,6 +126,7 @@ static void add_to_discard_unused_list(struct btrfs_discard_ctl *discard_ctl,
 				       struct btrfs_block_group *block_group)
 {
 	bool queued;
+	u64 delay_ns;
 
 	spin_lock(&discard_ctl->lock);
 
@@ -140,9 +139,10 @@ static void add_to_discard_unused_list(struct btrfs_discard_ctl *discard_ctl,
 
 	list_del_init(&block_group->discard_list);
 
+	delay_ns = (u64)READ_ONCE(discard_ctl->discard_unused_delay_ms) *
+		   NSEC_PER_MSEC;
 	block_group->discard_index = BTRFS_DISCARD_INDEX_UNUSED;
-	block_group->discard_eligible_time = (ktime_get_ns() +
-					      BTRFS_DISCARD_UNUSED_DELAY);
+	block_group->discard_eligible_time = ktime_get_ns() + delay_ns;
 	block_group->discard_state = BTRFS_DISCARD_RESET_CURSOR;
 	if (!queued)
 		btrfs_get_block_group(block_group);
@@ -481,6 +481,40 @@ void btrfs_discard_schedule_work(struct btrfs_discard_ctl *discard_ctl,
 }
 
 /*
+ * Update the initial async discard delay for unused or active block groups
+ * and clamp already-queued block groups down to the new deadline.
+ */
+void btrfs_discard_update_delay(struct btrfs_discard_ctl *discard_ctl,
+				bool unused_list, u32 delay_ms)
+{
+	const u64 now = ktime_get_ns();
+	const u64 max_eligible = now + (u64)delay_ms * NSEC_PER_MSEC;
+	struct btrfs_block_group *block_group;
+	int start_idx = unused_list ? BTRFS_DISCARD_INDEX_UNUSED :
+				      BTRFS_DISCARD_INDEX_START;
+	int end_idx = unused_list ? BTRFS_DISCARD_INDEX_START :
+				    BTRFS_NR_DISCARD_LISTS;
+	int i;
+
+	spin_lock(&discard_ctl->lock);
+	if (unused_list)
+		WRITE_ONCE(discard_ctl->discard_unused_delay_ms, delay_ms);
+	else
+		WRITE_ONCE(discard_ctl->discard_delay_ms, delay_ms);
+
+	for (i = start_idx; i < end_idx; i++) {
+		list_for_each_entry(block_group, &discard_ctl->discard_list[i],
+				    discard_list) {
+			if (block_group->discard_eligible_time > max_eligible)
+				block_group->discard_eligible_time = max_eligible;
+		}
+	}
+
+	__btrfs_discard_schedule_work(discard_ctl, now, true);
+	spin_unlock(&discard_ctl->lock);
+}
+
+/*
  * Determine next step of a block_group.
  *
  * @discard_ctl: discard control
@@ -813,6 +847,9 @@ void btrfs_discard_init(struct btrfs_fs_info *fs_info)
 	atomic64_set(&discard_ctl->discardable_bytes, 0);
 	discard_ctl->max_discard_size = BTRFS_ASYNC_DISCARD_DEFAULT_MAX_SIZE;
 	discard_ctl->delay_ms = BTRFS_DISCARD_MAX_DELAY_MSEC;
+	discard_ctl->discard_delay_ms = BTRFS_DISCARD_DEFAULT_DELAY_MS;
+	discard_ctl->discard_unused_delay_ms =
+		BTRFS_DISCARD_DEFAULT_UNUSED_DELAY_MS;
 	discard_ctl->iops_limit = BTRFS_DISCARD_MAX_IOPS;
 	discard_ctl->kbps_limit = 0;
 	discard_ctl->discard_extent_bytes = 0;

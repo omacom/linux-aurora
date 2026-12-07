@@ -552,6 +552,8 @@ struct SndSocAopData {
     pstate_cookie: Atomic<u32>,
     fwnode: ARef<FwNode>,
     hwdata: &'static SndSocAopHwConfig,
+    /// Array captures open now (each holds the 'pwrd' state it set at open).
+    open_streams: Atomic<u32>,
 }
 
 impl SndSocAopData {
@@ -570,6 +572,7 @@ impl SndSocAopData {
                 fwnode,
                 hwdata,
                 pstate_cookie: Atomic::new(1),
+                open_streams: Atomic::new(0),
             },
             GFP_KERNEL,
         )?)
@@ -774,6 +777,11 @@ struct SndSocAopDriver {
     spkr: Option<aop_spkr::SpeakerComponent>,
     /// The low-power microphone, PCM 1 of the card, where the firmware streams it inline.
     lpai: Option<Arc<aop_lpai::LpaiCapture>>,
+    /// The array's data and PCM 0, for system sleep; none on a Mac without mics.
+    data: Option<Arc<SndSocAopData>>,
+    pcm: *mut bindings::snd_pcm,
+    /// Captures were open when the last system sleep began.
+    slept_open: Atomic<u32>,
 }
 
 fn copy_str(target: &mut [u8], source: &[u8]) {
@@ -818,6 +826,12 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         dev_err!(data.dev, "Unable to enter 'pw1 ' state");
         return e.to_errno();
     }
+    // ALSA does not call close after a failed open: unwind 'pw1 ' after any DMA release.
+    let power = ScopeGuard::new(|| {
+        if data.set_audio_power(POWER_STATE_OFF, 0).is_err() {
+            dev_err!(data.dev, "Unable to restore 'idle' power state");
+        }
+    });
     let mut hwparams = bindings::snd_pcm_hardware {
         info: bindings::SNDRV_PCM_INFO_MMAP
             | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -893,6 +907,8 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
         return e.to_errno();
     }
+    power.dismiss();
+    data.open_streams.fetch_add(1, Relaxed);
     0
 }
 
@@ -909,6 +925,7 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
         dev_err!(data.dev, "Unable to close channel");
         return ret;
     }
+    data.open_streams.fetch_sub(1, Relaxed);
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 1) {
         dev_err!(data.dev, "Unable to power mic off");
         return e.to_errno();
@@ -951,6 +968,9 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai,
+            data: Some(data.clone()),
+            pcm: ptr::null_mut(),
+            slept_open: Atomic::new(0),
         };
         let ret = unsafe {
             bindings::snd_card_new(
@@ -1003,6 +1023,7 @@ impl SndSocAopDriver {
             dev_err!(data.dev, "Unable to allocate PCM device");
             return Err(Error::from_errno(ret));
         }
+        this.pcm = pcm;
 
         unsafe {
             bindings::snd_pcm_set_ops(
@@ -1037,6 +1058,50 @@ impl SndSocAopDriver {
             return Err(Error::from_errno(ret));
         }
         Ok(this)
+    }
+}
+
+impl SndSocAopDriver {
+    /// Quiesces open PDM array streams before AOP stops its AFK endpoints during
+    /// suspend-to-idle: stop the array's streams the ALSA way, so userspace sees
+    /// them suspended and prepares them again afterwards, and take an open array
+    /// from `'pwrd'` to `'pw1 '` as a close does.
+    fn sleep_stop(&self) {
+        let Some(data) = &self.data else { return };
+        if self.pcm.is_null() {
+            return;
+        }
+        // SAFETY: PCM 0 lives as long as the card, and the driver core keeps unbind away from
+        // a system sleep.
+        let ret = unsafe { bindings::snd_pcm_suspend_all(self.pcm) };
+        if ret < 0 {
+            dev_err!(data.dev, "unable to suspend the array PCM: {}\n", ret);
+        }
+        let open = data.open_streams.load(Relaxed);
+        self.slept_open.store(open, Relaxed);
+        if open != 0 && data.set_audio_power(POWER_STATE_IDLE, 1).is_err() {
+            dev_warn!(data.dev, "array not taken to 'pw1 ' before the sleep\n");
+        }
+    }
+
+    /// After the wake: an array still open gets its `'pwrd'` state back before
+    /// userspace starts it again, as at open.
+    fn sleep_restore(&self) {
+        let Some(data) = &self.data else { return };
+        if self.slept_open.xchg(0, Relaxed) == 0 || data.open_streams.load(Relaxed) == 0 {
+            return;
+        }
+        match data.set_audio_power(POWER_STATE_ON, 1) {
+            Ok(()) => dev_dbg!(
+                data.dev,
+                "array microphones powered again after the sleep\n"
+            ),
+            Err(e) => dev_err!(
+                data.dev,
+                "array microphones not back after the sleep: {:?}\n",
+                e
+            ),
+        }
     }
 }
 
@@ -1112,15 +1177,25 @@ kernel::of_device_table!(
     ]
 );
 
-/// A system sleep with a firmware behind it. The firmware keeps running, so what it runs for
-/// the streams has to stop first. Other variants' firmware isn't traced around a sleep.
+fn should_audio_sleep_stop(via_fw: bool, no_platform: bool, is_t8140: bool) -> bool {
+    if via_fw {
+        return is_t8140;
+    }
+    no_platform
+}
+
+/// A system sleep with a firmware behind it, or suspend-to-idle where AOP stops its endpoints.
+/// The firmware keeps running, so what it runs for the streams has to stop first.
 ///
 /// # Safety
 ///
 /// Called by the PM core with a live device of this driver.
 unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
-    // SAFETY: the helper only reads a flag.
-    if !unsafe { bindings::pm_suspend_via_firmware() } {
+    // SAFETY: these helpers only read PM flags.
+    let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
+    // SAFETY: these helpers only read PM flags.
+    let no_platform = unsafe { bindings::pm_suspend_no_platform() };
+    if !via_fw && !no_platform {
         return 0;
     }
     // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
@@ -1130,14 +1205,40 @@ unsafe extern "C" fn aop_audio_suspend(dev: *mut bindings::device) -> i32 {
         return 0;
     }
     // SAFETY: this driver stored it at probe, and it stays until unbind.
-    if let AopAudio::T8140(driver) = unsafe { &*driver } {
-        driver.sleep_stop();
+    match unsafe { &*driver } {
+        AopAudio::T8140(driver) if should_audio_sleep_stop(via_fw, no_platform, true) => {
+            driver.sleep_stop();
+        }
+        AopAudio::Pdm { driver } if should_audio_sleep_stop(via_fw, no_platform, false) => {
+            driver.sleep_stop();
+        }
+        AopAudio::T8140(_) | AopAudio::Pdm { .. } => {}
+    }
+    0
+}
+
+/// The wake after a sleep that quiesced an open PDM array: restore `'pwrd'`.
+///
+/// # Safety
+///
+/// Called by the PM core with a live device of this driver.
+unsafe extern "C" fn aop_audio_resume(dev: *mut bindings::device) -> i32 {
+    // SAFETY: the PM core passes a live device, and keeps unbind away for this call.
+    let dev = unsafe { device::Device::<device::Normal>::from_raw(dev) };
+    let driver = dev.get_drvdata::<AopAudio>();
+    if driver.is_null() {
+        return 0;
+    }
+    // SAFETY: this driver stored it at probe, and it stays until unbind.
+    if let AopAudio::Pdm { driver } = unsafe { &*driver } {
+        driver.sleep_restore();
     }
     0
 }
 
 static AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
     suspend: Some(aop_audio_suspend),
+    resume: Some(aop_audio_resume),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
 };
@@ -1145,7 +1246,7 @@ static AOP_AUDIO_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
 /// The bound driver, as the variant set it up.
 enum AopAudio {
     /// Held for its `Drop`, which frees the card.
-    Pdm { _driver: SndSocAopDriver },
+    Pdm { driver: SndSocAopDriver },
     T8140(aop_t8140::SndSocT8140AopDriver),
 }
 
@@ -1166,7 +1267,7 @@ impl platform::Driver for AopAudio {
         let variant: &'static AopVariant = *info.ok_or(ENODEV)?;
         Ok(match variant {
             AopVariant::Pdm(hw) => AopAudio::Pdm {
-                _driver: SndSocAopDriver::probe(pdev, hw)?,
+                driver: SndSocAopDriver::probe(pdev, hw)?,
             },
             AopVariant::T8140 => AopAudio::T8140(aop_t8140::SndSocT8140AopDriver::probe(pdev)?),
         })
@@ -1192,6 +1293,9 @@ impl SndSocAopDriver {
             mic: aop_lid::MicLid::new()?,
             spkr: None,
             lpai: None,
+            data: None,
+            pcm: ptr::null_mut(),
+            slept_open: Atomic::new(0),
         };
         this.spkr = Some(aop_spkr::SpeakerComponent::register(data)?);
         Ok(this)
@@ -1328,4 +1432,24 @@ module_platform_driver! {
             description: "Enable mics without user space handling",
         },
     },
+}
+
+#[kunit_tests(snd_soc_apple_aop_s2idle)]
+mod s2idle_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_audio_sleep_stop() {
+        // Firmware-driven deep sleep preserves existing T8140/PDM gating.
+        assert!(should_audio_sleep_stop(true, false, true));
+        assert!(!should_audio_sleep_stop(true, false, false));
+
+        // s2idle stops open streams on both T8140 and PDM variants before AOP endpoints stop.
+        assert!(should_audio_sleep_stop(false, true, true));
+        assert!(should_audio_sleep_stop(false, true, false));
+
+        // Non-firmware, non-s2idle states do not stop streams.
+        assert!(!should_audio_sleep_stop(false, false, true));
+        assert!(!should_audio_sleep_stop(false, false, false));
+    }
 }

@@ -428,7 +428,7 @@ pub(crate) const SEED_BYTES: u64 = 0x1000;
 /// Freelist entries of one 2-MiB pool-table row.
 pub(crate) const SEEDS_PER_ROW: u32 = 512;
 /// The most freelist entries of an SCS-capable UMA pool: the whole rows whose pool and
-/// freelist fit one SCS pool window (62 rows, 124 MiB, and the 4-MiB freelist). The 256-row
+/// freelist fit one SCS pool window (126 rows, 252 MiB, and the 4-MiB freelist). The 256-row
 /// pool table holds more.
 pub(crate) const MAX_SCS_SEEDS: u32 = max_window_seeds(super::hw::client::SCS_POOL_WINDOW);
 const _: () = assert!(BASE_SEEDS % SEEDS_PER_ROW == 0 && MAX_SCS_SEEDS % SEEDS_PER_ROW == 0);

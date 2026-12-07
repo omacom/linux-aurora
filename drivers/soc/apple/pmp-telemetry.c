@@ -8,6 +8,7 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/mutex.h>
 #include <linux/rculist.h>
 #include <linux/platform_device.h>
@@ -29,10 +30,14 @@ static atomic64_t apple_pmp_telemetry_generation = ATOMIC64_INIT(0);
 
 struct apple_pmp_telemetry {
 	struct device *dev;
+	struct device *hwmon;
+	struct platform_device *thermal;
 	struct list_head list;
 	void __iomem *sram;
 	void __iomem *asc;
 	bool online;
+	bool has_gpu_policy;
+	bool unlinked;
 	spinlock_t gpu_lock;
 	struct apple_pmp_gpu_lease gpu;
 	u64 generation;
@@ -147,6 +152,7 @@ struct apple_pmp_gpu {
 struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 {
 	struct apple_pmp_telemetry *sensors;
+	struct platform_device *pdev;
 	struct apple_pmp_gpu *gpu;
 	int ret = -EPROBE_DEFER;
 
@@ -158,10 +164,26 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		ret = -EINVAL;
 		goto fail;
 	}
+	pdev = of_find_device_by_node(gpu->node);
+	if (!pdev)
+		goto fail;
+
+	/* Probe registers telemetry before binding completes. */
+	device_lock(&pdev->dev);
+	if (device_is_bound(&pdev->dev))
+		ret = -ENODEV;
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node || !READ_ONCE(sensors->online))
+		if (sensors->dev != &pdev->dev)
 			continue;
+		if (!sensors->has_gpu_policy) {
+			ret = -ENODEV;
+			break;
+		}
+		if (!READ_ONCE(sensors->online)) {
+			ret = -EPROBE_DEFER;
+			continue;
+		}
 		spin_lock(&sensors->gpu_lock);
 		gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
 		spin_unlock(&sensors->gpu_lock);
@@ -174,6 +196,8 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		break;
 	}
 	rcu_read_unlock();
+	device_unlock(&pdev->dev);
+	platform_device_put(pdev);
 	if (!ret)
 		return gpu;
 fail:
@@ -325,21 +349,56 @@ static const struct hwmon_chip_info apple_pmp_hwmon_chip = {
 	.info = apple_pmp_hwmon_info,
 };
 
-static void apple_pmp_thermal_unregister(void *data)
+bool apple_pmp_telemetry_supported(const struct device_node *np)
 {
-	platform_device_unregister(data);
+	return of_device_is_compatible(np, "apple,t8132-pmp-v2");
+}
+EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
+
+static bool apple_pmp_hwmon_supported(const struct device_node *np)
+{
+	return apple_pmp_telemetry_supported(np) ||
+	       of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
+	       of_device_is_compatible(np, "apple,t6030-pmp-v2");
+}
+
+static void apple_pmp_telemetry_teardown(struct apple_pmp_telemetry *sensors)
+{
+	struct platform_device *thermal;
+	struct device *hwmon;
+	bool need_sync_rcu = false;
+
+	spin_lock(&sensors->gpu_lock);
+	WRITE_ONCE(sensors->online, false);
+	apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
+	spin_unlock(&sensors->gpu_lock);
+
+	mutex_lock(&apple_pmp_telemetry_lock);
+	thermal = sensors->thermal;
+	sensors->thermal = NULL;
+	hwmon = sensors->hwmon;
+	sensors->hwmon = NULL;
+	if (!sensors->unlinked) {
+		sensors->unlinked = true;
+		if (!list_empty(&sensors->list)) {
+			list_del_rcu(&sensors->list);
+			need_sync_rcu = true;
+		}
+	}
+	mutex_unlock(&apple_pmp_telemetry_lock);
+
+	if (thermal)
+		platform_device_unregister(thermal);
+	if (IS_REACHABLE(CONFIG_HWMON) && hwmon)
+		hwmon_device_unregister(hwmon);
+	cancel_delayed_work_sync(&sensors->locate);
+	if (need_sync_rcu)
+		synchronize_rcu();
 }
 
 static void apple_pmp_telemetry_release(void *data)
 {
-	struct apple_pmp_telemetry *sensors = data;
-
-	cancel_delayed_work_sync(&sensors->locate);
-	mutex_lock(&apple_pmp_telemetry_lock);
-	if (!list_empty(&sensors->list))
-		list_del_rcu(&sensors->list);
-	mutex_unlock(&apple_pmp_telemetry_lock);
-	synchronize_rcu();
+	apple_pmp_telemetry_teardown(data);
 }
 
 int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
@@ -351,7 +410,7 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	struct device *hwmon;
 	int ret;
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t8132-pmp-v2"))
+	if (!apple_pmp_hwmon_supported(dev->of_node))
 		return 0;
 	if (size < apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
 			   PMP_TEMP_RECORD_SIZE)
@@ -364,38 +423,70 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	apple_pmp_temp_map_default(&sensors->temps);
 	INIT_DELAYED_WORK(&sensors->locate, apple_pmp_temps_locate);
 	INIT_LIST_HEAD(&sensors->list);
+	spin_lock_init(&sensors->gpu_lock);
 	ret = devm_add_action_or_reset(dev, apple_pmp_telemetry_release,
 				       sensors);
 	if (ret)
 		return ret;
-	spin_lock_init(&sensors->gpu_lock);
 	sensors->sram = sram;
 	sensors->asc = asc;
 	sensors->online = true;
+	sensors->has_gpu_policy = apple_pmp_telemetry_supported(dev->of_node);
 	sensors->generation = atomic64_inc_return(&apple_pmp_telemetry_generation);
 	mutex_lock(&apple_pmp_telemetry_lock);
 	list_add_tail_rcu(&sensors->list, &apple_pmp_telemetry_list);
 	mutex_unlock(&apple_pmp_telemetry_lock);
 	queue_delayed_work(system_freezable_wq, &sensors->locate, 0);
 	if (IS_REACHABLE(CONFIG_HWMON)) {
-		hwmon = devm_hwmon_device_register_with_info(
-			dev, "apple_pmp", sensors, &apple_pmp_hwmon_chip, NULL);
-		if (IS_ERR(hwmon))
-			return PTR_ERR(hwmon);
+		hwmon = hwmon_device_register_with_info(dev, "apple_pmp",
+							sensors,
+							&apple_pmp_hwmon_chip,
+							NULL);
+		if (IS_ERR(hwmon)) {
+			ret = PTR_ERR(hwmon);
+			goto err_teardown;
+		}
+		mutex_lock(&apple_pmp_telemetry_lock);
+		sensors->hwmon = hwmon;
+		mutex_unlock(&apple_pmp_telemetry_lock);
 	}
+	if (!sensors->has_gpu_policy)
+		return 0;
 	data.read = apple_pmp_sensor_read;
 	data.cookie = sensors;
 	data.dev = dev;
 	child = platform_device_register_data(dev, "apple-pmp-thermal",
 					      PLATFORM_DEVID_AUTO, &data,
 					      sizeof(data));
-	if (IS_ERR(child))
-		return PTR_ERR(child);
-	ret = devm_add_action_or_reset(dev, apple_pmp_thermal_unregister,
-				       child);
-	if (ret)
-		return ret;
+	if (IS_ERR(child)) {
+		ret = PTR_ERR(child);
+		goto err_teardown;
+	}
+	mutex_lock(&apple_pmp_telemetry_lock);
+	sensors->thermal = child;
+	mutex_unlock(&apple_pmp_telemetry_lock);
 	return 0;
+
+err_teardown:
+	apple_pmp_telemetry_teardown(sensors);
+	return ret;
+}
+
+void apple_pmp_telemetry_unregister(struct device *dev)
+{
+	struct apple_pmp_telemetry *sensors = NULL, *iter;
+
+	mutex_lock(&apple_pmp_telemetry_lock);
+	list_for_each_entry(iter, &apple_pmp_telemetry_list, list) {
+		if (iter->dev == dev) {
+			sensors = iter;
+			break;
+		}
+	}
+	mutex_unlock(&apple_pmp_telemetry_lock);
+
+	if (sensors)
+		apple_pmp_telemetry_teardown(sensors);
 }
 
 void apple_pmp_telemetry_stop(struct device *dev)

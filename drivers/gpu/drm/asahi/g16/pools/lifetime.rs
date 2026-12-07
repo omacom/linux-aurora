@@ -11,6 +11,11 @@
 //! in flight (the compute queue); without it, publication stays serialized against every
 //! owner (the render pass slots).
 //!
+//! With `ordered` pipes, the owners of every pipe run on the engines that load them in
+//! publication order (the render queue pairs, ordered by their stage barriers): an owner is
+//! then reusable once any owner published after it retired, on any pipe. Retirement is still
+//! observed in order only per pipe.
+//!
 //! Core-only so the transition system is executable in host tests.
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -29,6 +34,9 @@ struct Unit {
     generation: u8,
     pipe: u8,
     publication: u64,
+    /// A later publication retired ([`Lifetime::displaced_by_scan`]), kept by `retire()` and
+    /// `quarantine()` so that claiming among many owners need not compare them all pairwise.
+    displaced: bool,
 }
 
 /// Accounting of physical owners, including permanently retained abort storage.
@@ -47,6 +55,8 @@ pub(crate) struct Lifetime<const N: usize> {
     units: [Unit; N],
     sequence: u64,
     pipelined: bool,
+    /// Owners of every pipe run in publication order (module documentation).
+    ordered: bool,
 }
 impl<const N: usize> Lifetime<N> {
     pub(crate) const fn new(pipelined: bool) -> Self {
@@ -56,12 +66,19 @@ impl<const N: usize> Lifetime<N> {
             generation: 0,
             pipe: 0,
             publication: 0,
+            displaced: false,
         };
         Self {
             units: [unit; N],
             sequence: 0,
             pipelined,
+            ordered: false,
         }
+    }
+    /// The owners of every pipe run in publication order (module documentation).
+    pub(crate) const fn ordered(mut self) -> Self {
+        self.ordered = true;
+        self
     }
     #[allow(dead_code)]
     pub(crate) fn generation(&self, k: usize) -> u8 {
@@ -94,16 +111,21 @@ impl<const N: usize> Lifetime<N> {
         };
         match u.state {
             State::Fresh => true,
-            // A later publication on the same hardware pipe retired: it started only after this
-            // owner finished on that pipe, and its load displaced this owner from the slot.
-            State::Retired => self.units.iter().enumerate().any(|(b, other)| {
-                b != k
-                    && other.state == State::Retired
-                    && other.pipe == u.pipe
-                    && other.publication > u.publication
-            }),
+            State::Retired => u.displaced,
             _ => false,
         }
+    }
+    /// Whether a later publication than retired owner `k`'s retired: with `ordered` pipes on any
+    /// pipe, else on `k`'s own, where it started only after `k` finished and its load displaced
+    /// `k` from the slot. The newest retired owner of a pipe is never claimed, so it stays
+    /// [`State::Retired`] and keeps proving this for the others.
+    fn displaced_by_scan(&self, k: usize) -> bool {
+        let u = self.units[k];
+        self.units.iter().any(|other| {
+            other.state == State::Retired
+                && (self.ordered || other.pipe == u.pipe)
+                && other.publication > u.publication
+        })
     }
     /// No amount of firmware progress can make a unit claimable. The caller must fail
     /// pending work rather than wait forever after abort/quarantine or sequence exhaustion.
@@ -119,7 +141,7 @@ impl<const N: usize> Lifetime<N> {
                 .any(|u| matches!(u.state, State::Preparing | State::Published))
     }
     /// [`Self::exhausted`] restricted to owners selected by `mask` (bit `k` -> owner `k`).
-    pub(crate) fn exhausted_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn exhausted_in_mask(&self, mask: u64) -> bool {
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -133,12 +155,12 @@ impl<const N: usize> Lifetime<N> {
             .iter()
             .any(|u| matches!(u.state, State::Preparing | State::Published))
     }
-    /// Bitmask of permanently quarantined owners in `0..N.min(32)`.
-    pub(crate) fn quarantined_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for k in 0..N.min(32) {
+    /// Bitmask of permanently quarantined owners in `0..N.min(64)`.
+    pub(crate) fn quarantined_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for k in 0..N.min(64) {
             if self.units[k].state == State::Quarantined {
-                mask |= 1u32 << k;
+                mask |= 1u64 << k;
             }
         }
         mask
@@ -172,6 +194,7 @@ impl<const N: usize> Lifetime<N> {
             };
         }
     }
+    #[cfg(test)]
     pub(crate) fn publish(&mut self, k: usize) -> bool {
         self.publish_on(k, 0)
     }
@@ -194,6 +217,7 @@ impl<const N: usize> Lifetime<N> {
         self.sequence += 1;
         self.units[k].pipe = pipe;
         self.units[k].publication = self.sequence;
+        self.units[k].displaced = false;
         self.units[k].state = State::Published;
         true
     }
@@ -213,17 +237,97 @@ impl<const N: usize> Lifetime<N> {
             return false;
         }
         self.units[k].state = State::Retired;
+        self.units[k].displaced = self.displaced_by_scan(k);
+        let ordered = self.ordered;
+        for other in self.units.iter_mut() {
+            if (ordered || other.pipe == pipe) && other.publication < publication {
+                other.displaced = true;
+            }
+        }
         true
     }
     /// A firmware-aborted owner is retained forever and cannot grant a displacement lease.
     pub(crate) fn quarantine(&mut self, k: usize) {
+        let retired = self.units[k].state == State::Retired;
         self.units[k].state = State::Quarantined;
+        if retired {
+            // It may have been the only proof of an earlier owner's displacement.
+            for b in 0..N {
+                self.units[b].displaced = self.displaced_by_scan(b);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kept_displacement_matches_the_pairwise_scan() {
+        // Every transition of a small ledger, drawn by a fixed linear congruential sequence.
+        fn run<const N: usize>(mut l: Lifetime<N>, pipes: u64) {
+            let mut seed = 1u64;
+            let mut next = |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let mut reused = 0;
+            for _ in 0..4000 {
+                let k = next(N as u64) as usize;
+                match next(16) {
+                    0..=4 => reused += u32::from(l.claim(k)),
+                    5 => l.cancel(k),
+                    6..=9 => {
+                        l.publish_on(k, next(pipes) as u8);
+                    }
+                    10..=14 => {
+                        l.retire(k);
+                    }
+                    // Rare: a quarantined owner never comes back.
+                    _ if next(200) == 0 && l.counts().quarantined as usize + 3 < N => {
+                        l.quarantine(k)
+                    }
+                    _ => {}
+                }
+                for b in 0..N {
+                    let scan = match l.units[b].state {
+                        State::Fresh => true,
+                        State::Retired => l.displaced_by_scan(b),
+                        _ => false,
+                    };
+                    assert_eq!(l.available(b), scan);
+                }
+            }
+            assert!(reused > 100);
+        }
+        run(Lifetime::<12>::new(true), 3);
+        run(Lifetime::<12>::new(true).ordered(), 3);
+        run(Lifetime::<12>::new(false), 2);
+    }
+    #[test]
+    fn ordered_pipes_displace_by_publication_on_any_pipe() {
+        // Owner 0 on pipe 0, then owner 1 on pipe 1; pipe 1 retires first.
+        let mut l = Lifetime::<3>::new(true).ordered();
+        assert!(l.claim(0) && l.publish_on(0, 0));
+        assert!(l.claim(1) && l.publish_on(1, 1));
+        assert!(l.retire(1));
+        assert!(!l.available(1));
+        assert!(l.retire(0));
+        // The later publication displaced the earlier one across pipes, not the reverse.
+        assert!(l.available(0) && !l.available(1));
+        // Each pipe still retires its own owners in order.
+        assert!(l.claim(0) && l.publish_on(0, 0));
+        assert!(l.claim(2) && l.publish_on(2, 0));
+        assert!(!l.retire(2));
+        assert!(l.retire(0) && l.retire(2));
+        // Without ordered pipes only the same pipe displaces (the compute pipes).
+        let mut c = Lifetime::<3>::new(true);
+        assert!(c.claim(0) && c.publish_on(0, 0) && c.retire(0));
+        assert!(c.claim(2) && c.publish_on(2, 1) && c.retire(2));
+        assert!(!c.available(0));
+    }
     #[test]
     fn distinct_retired_displacement_is_required() {
         let mut l = Lifetime::<2>::new(false);

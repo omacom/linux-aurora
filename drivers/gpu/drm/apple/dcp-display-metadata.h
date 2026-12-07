@@ -20,6 +20,8 @@ struct dcp_display_metadata {
 	u32 max_luminance, max_fall, min_luminance; /* 16.16 cd/m2 */
 	/* DCP_METADATA_DEFAULT_*: what the sink left out, so the EDID leaves undefined */
 	u32 defaults;
+	/* A swap-paced panel's lowest rate (dcp_refresh_swap_paced()); 0 if none */
+	u32 vrr_min_hz;
 };
 
 #define DCP_METADATA_DEFAULT_SIZE	BIT(0)

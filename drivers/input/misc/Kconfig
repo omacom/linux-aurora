@@ -1038,6 +1038,7 @@ config INPUT_MACSMC_INPUT_KUNIT_TEST
 	bool "KUnit tests for the Apple SMC lid/buttons driver" if !KUNIT_ALL_TESTS
 	depends on INPUT_MACSMC_INPUT=y && KUNIT=y
 	depends on MFD_MACSMC_KUNIT_TEST && SUSPEND
+	select APPLE_TOUCHID_BUSY
 	default KUNIT_ALL_TESTS
 	help
 	  Build tests for the Apple SMC input driver: the decoding of the

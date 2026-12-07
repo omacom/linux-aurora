@@ -33,6 +33,7 @@ PREFIX = r'''
 #include <errno.h>
 #define SNDRV_CTL_ELEM_ACCESS_WRITE 2
 #define SNDRV_CTL_ELEM_ACCESS_INACTIVE 256
+#define SNDRV_CTL_ELEM_ACCESS_USER (1 << 29)
 #define SNDRV_CTL_EVENT_MASK_INFO 2
 #define SNDRV_CTL_EVENT_MASK_VALUE 1
 #define SNDRV_CTL_ELEM_TYPE_ENUMERATED 3
@@ -80,8 +81,10 @@ struct macaudio_snd_data {
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma) { return ma->spk_iface == 1; }
 #define GFP_KERNEL 0
 #define devm_kcalloc(d, n, s, g) calloc(n, s)
+#define devm_kfree(d, p) free(p)
 #define kzalloc_obj(o) calloc(1, sizeof(o))
 #define kfree free
+#define simple_strtoul strtoul
 #define lockdep_assert_held(p) ((void)0)
 #define smp_load_acquire(p) __atomic_load_n(p, __ATOMIC_ACQUIRE)
 static void snd_ctl_notify(struct snd_card *c, int e, struct snd_ctl_elem_id *i) {}
@@ -284,8 +287,43 @@ static void hpf_scenario(void)
   check(regs[0].reg == 6 && regs[1].reg == 6, "safe 800 Hz", "HPF");
   check(macaudio_spk_set_hpf(&ma, true) == 0, "grant", "HPF");
   for (i = 0; i < 2; i++) check(regs[i].reg == (initial + i) % 7, "restore each amp DT corner", "HPF");
-  free(ma.spk_hpfs); free(ma.spk_hpf_granted);
+  macaudio_spk_drop_hpfs(&ma);
+  check(!ma.spk_hpfs && !ma.spk_hpf_granted && !ma.spk_nr_hpfs, "drop clears capture", "HPF");
  }
+#ifdef HAVE_DYNAMIC_HPF_SAFE_ITEM
+ /* Dynamic safe-corner selection picks the highest "<N> Hz" item, regardless of order. */
+ {
+  const char * const dyn_texts[] = { "Disabled", "1600 Hz", "400 Hz", "800 Hz", "800 Hz!", "200 Hz", "0 Hz" };
+  struct snd_soc_card soc = { .snd_card = &card, .data = &ma };
+  ma.card = soc;
+  ma.spk_nr_hpfs = 0;
+  for (i = 0; i < 2; i++) {
+   snprintf(controls[i].id.name, sizeof(controls[i].id.name), "%s Tweeter HPF Corner Frequency", i ? "Right" : "Left");
+   controls[i].count = 1; controls[i].vd[0].access = 3;
+   controls[i].info = enum_info; controls[i].get = enum_get; controls[i].put = snd_soc_put_enum_double;
+   controls[i].private_value = (unsigned long)&e; controls[i].component = &regs[i]; controls[i].texts = dyn_texts;
+   controls[i].next = i ? NULL : &controls[1]; regs[i].reg = 2;
+  }
+  check(macaudio_spk_take_hpfs(&ma) == 0, "capture dynamic DT corner", "HPF");
+  check(macaudio_spk_set_hpf(&ma, false) == 0, "dynamic floor", "HPF");
+  check(regs[0].reg == 1 && regs[1].reg == 1, "safe highest Hz (1600 Hz)", "HPF");
+  check(macaudio_spk_set_hpf(&ma, true) == 0, "dynamic grant", "HPF");
+  check(regs[0].reg == 2 && regs[1].reg == 2, "restore dynamic DT corner", "HPF");
+  free(ma.spk_hpfs); free(ma.spk_hpf_granted);
+#ifdef HAVE_SET_FIXED_HPF
+  check(macaudio_set_fixed_hpf(&soc, "* Tweeter HPF Corner Frequency", true) == 2, "fixed dynamic HPF", "HPF");
+  check(regs[0].reg == 1 && regs[1].reg == 1, "fixed safe highest Hz (1600 Hz)", "HPF");
+  {
+   struct snd_ctl_file ordinary = {0};
+   for (i = 0; i < 2; i++) {
+    struct snd_ctl_elem_value v = { .id = controls[i].id };
+    check(snd_ctl_elem_write(&card, &ordinary, &v) == -EPERM, "fixed dynamic HPF denies write", "HPF");
+    check(regs[i].reg == 1, "fixed dynamic HPF keeps safe corner", "HPF");
+   }
+  }
+#endif
+ }
+#endif
 }
 int main(void)
 {
@@ -328,18 +366,22 @@ def main():
         parts.append(function(ma, "macaudio_deny_write"))
     if "static int macaudio_set_fixed_enum(" in ma:
         parts.append(function(ma, "macaudio_set_fixed_enum"))
-    if "static const char *macaudio_speaker_hpf(" in ma:
-        parts += re.findall(r"^#define MACAUDIO_\w*HPF\w*\s.*$", ma, re.M)
-        parts.append(function(ma, "macaudio_speaker_hpf"))
     parts += re.findall(r"^#define MACAUDIO_\w*HPF\w*\s.*$", ma, re.M)
+    if "static const char *macaudio_speaker_hpf(" in ma:
+        parts.append(function(ma, "macaudio_speaker_hpf"))
+    has_dyn_hpf = "static int macaudio_hpf_safe_item(" in ma
     parts += [function(ma, "macaudio_sense_owner_check"),
               function(ma, "macaudio_sense_write_check"),
               *([function(ma, "macaudio_route_check"), function(ma, "macaudio_route_write_check")]
                 if "static int macaudio_route_write_check(" in ma else []),
               function(ma, "macaudio_protect_sense"),
-              function(ma, "macaudio_enum_item"),
+              *(["#define HAVE_DYNAMIC_HPF_SAFE_ITEM 1", function(ma, "macaudio_hpf_safe_item")]
+                if has_dyn_hpf else [function(ma, "macaudio_enum_item")]),
+              function(ma, "macaudio_spk_drop_hpfs"),
               function(ma, "macaudio_spk_take_hpfs"),
               function(ma, "macaudio_spk_set_hpf")]
+    if "static int macaudio_set_fixed_hpf(" in ma:
+        parts += ["#define HAVE_SET_FIXED_HPF 1", function(ma, "macaudio_set_fixed_hpf")]
     parts += [ma[ma.index("#define CHECK(call,"):ma.index("static int macaudio_set_speaker(")],
               function(ma, "macaudio_set_speaker"), MAIN]
     with tempfile.TemporaryDirectory(prefix="macaudio-fixed-") as temp:

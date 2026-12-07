@@ -10,6 +10,11 @@ against an in-memory MMIO register model with write-order and barrier tracking.
 - Without a "reconfig" MMIO resource (legacy wdt-version 2): probe adopts
   WD1_CTRL RESET_EN, start/stop/ping/set_timeout/get_timeleft/suspend/resume/
   restart drive WD1 unchanged and leave WD2 untouched.
+  - Where the sleep's safety net is WD1 (T8103, T8112, T6020, T6030), probe
+    registers the sleep handoff, and suspend/ping/resume leave WD1 to the sleep
+    from .begin to .end, so a hang in a later device .suspend still resets.
+  - Where the handoff does not match (a sleep whose net is WD2, or none),
+    suspend and resume still stop and restart WD1 during that sleep.
 - With a "reconfig" MMIO resource (simple-reconfig-wdog-support):
   - Probe rejects undersized (< 4 B) reconfig resources with -EINVAL.
   - Probe registers the sleep handoff before touching watchdog registers so a
@@ -31,7 +36,9 @@ against an in-memory MMIO register model with write-order and barrier tracking.
     t6050_seq(T6050_SEQ_WDT) and restore it on wake after CTL=0, W1C IRQ_STATUS
     clear, and a readl() barrier, followed by a readl() barrier before re-arming.
 
---old-ref REV compiles and runs apple_wdt.c from REV and expects failure.
+--old-ref REV compiles and runs apple_wdt.c from REV and expects failure
+(70a00e583b032: get_timeleft() underflow; a0e5cf151159: WD1 stopped at
+.suspend while the sleep owns it, linux#4247).
 --mutation NAME mutates the driver/helper source and expects failure.
 """
 import argparse
@@ -67,10 +74,23 @@ def apply_mutation(body, t6050_helpers, mutation):
     if not mutation:
         return body, t6050_helpers
     if mutation == 'ignore-sleep-handoff':
-        needle = 'if (wdt->reconfig && apple_sleep_wdt_active(wdd->parent))\n\t\treturn 0;'
+        needle = 'if (apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;'
         if needle not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(needle, 'if (0)\n\t\treturn 0;'), t6050_helpers
+    if mutation == 'wd1-suspend-stops':
+        susp_needle = ('\t/* The sleep\'s safety net: a hang in a later .suspend still resets. */\n'
+                       '\tif (apple_wdt_sleep_owned(dev))\n\t\treturn 0;')
+        stop_needle = ('\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
+                       '\tif (apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
+        if susp_needle not in body or stop_needle not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        mut = body.replace(susp_needle, '\tif (wdt->reconfig && apple_wdt_sleep_owned(dev))\n'
+                                        '\t\treturn 0;')
+        mut = mut.replace(stop_needle,
+                          '\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
+                          '\tif (wdt->reconfig && apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
+        return mut, t6050_helpers
     if mutation == 'no-bark-in-start':
         needle = '\twritel_relaxed(bark_ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);'
         if needle not in body:
@@ -102,21 +122,29 @@ def apply_mutation(body, t6050_helpers, mutation):
                '\t(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);')
         return body.replace(old, new), t6050_helpers
     if mutation == 'register-after-arm':
-        reg_block = ('\t\tret = apple_sleep_wdt_register(dev, wdt_res,\n'
-                     '\t\t\t\t\t       apple_wdt_sleep_restore, wdt);\n'
-                     '\t\tif (ret)\n'
-                     '\t\t\treturn ret;\n'
-                     '\t\tret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);\n'
-                     '\t\tif (ret)\n'
-                     '\t\t\treturn ret;\n')
-        tail = '\treturn devm_watchdog_register_device(dev, &wdt->wdd);'
+        reg_block = ('\tret = apple_sleep_wdt_register(dev, wdt_res, apple_wdt_sleep_restore, wdt);\n'
+                     '\tif (ret)\n'
+                     '\t\treturn ret;\n'
+                     '\tret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);\n'
+                     '\tif (ret)\n'
+                     '\t\treturn ret;\n')
+        tail = ('\tret = devm_watchdog_register_device(dev, &wdt->wdd);\n'
+                '\tif (ret) {\n'
+                '\t\tif (is_kdump_kernel())\n'
+                '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
+                '\t\treturn ret;\n'
+                '\t}\n\n'
+                '\treturn 0;')
         if reg_block not in body or tail not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         mut = body.replace(reg_block, '')
         mut = mut.replace(tail,
                           '\tret = devm_watchdog_register_device(dev, &wdt->wdd);\n'
-                          '\tif (ret)\n\t\treturn ret;\n'
-                          '\tif (wdt->reconfig) {\n' + reg_block + '\t}\n\treturn 0;')
+                          '\tif (ret) {\n'
+                          '\t\tif (is_kdump_kernel())\n'
+                          '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
+                          '\t\treturn ret;\n'
+                          '\t}\n' + reg_block + '\treturn 0;')
         return mut, t6050_helpers
     if mutation == 'hwrunning-after-arm':
         old = ('\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);\n'
@@ -176,6 +204,7 @@ typedef uintptr_t resource_size_t;
 
 #define WDOG_ACTIVE 0
 #define WDOG_HW_RUNNING 1
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
@@ -250,6 +279,7 @@ struct watchdog_device {
 	struct device *parent;
 	const struct watchdog_ops *ops;
 	const struct watchdog_info *info;
+	unsigned int min_timeout;
 	unsigned int timeout;
 	unsigned int max_hw_heartbeat_ms;
 	unsigned long status;
@@ -296,6 +326,8 @@ static struct watchdog_device *registered_wdd;
 static struct watchdog_device *current_probe_wdd;
 static bool expect_hw_running_before_wd2_write;
 static bool mock_sleep_active;
+/* The sleep node names this block and its safety net is the timer the watchdog drives. */
+static bool mock_sleep_match;
 static int mock_sleep_reg_ret;
 static struct device *mock_sleep_owner;
 static const struct resource *mock_sleep_reg_res;
@@ -491,6 +523,8 @@ static int apple_sleep_wdt_register(struct device *dev, const struct resource *w
 {
 	if (mock_sleep_reg_ret)
 		return mock_sleep_reg_ret;
+	if (!mock_sleep_match)
+		return 0;
 	mock_sleep_owner = dev;
 	mock_sleep_reg_res = wdt;
 	mock_sleep_restore = restore;
@@ -597,6 +631,7 @@ static void reset_hw(bool has_reconfig, unsigned long clk_rate, bool kdump)
 	current_probe_wdd = NULL;
 	expect_hw_running_before_wd2_write = false;
 	mock_sleep_active = false;
+	mock_sleep_match = true;
 	mock_sleep_reg_ret = 0;
 	mock_sleep_owner = NULL;
 	mock_sleep_reg_res = NULL;
@@ -668,6 +703,73 @@ int main(void)
 	assert(mmio_regs[0x14 / 4] == 0);
 	assert(mmio_regs[0x2c / 4] == 0);
 	assert(mdelay_total_ms == 150);
+	teardown_pdev(&pdev);
+
+	/*
+	 * 1b. Legacy WD1 that is the sleep's safety net (.wdt_wd1: T8103, T8112, T6020, T6030):
+	 * from .begin to .end suspend, ping and resume leave WD1 to the sleep, so a hang in a
+	 * later device .suspend still resets (linux#4247). The sleep puts WD1 back at .end.
+	 */
+	reset_hw(false, 24000000UL, false);
+	assert(apple_wdt_probe(&pdev) == 0);
+	wdd = registered_wdd;
+	/* systemd's 60 s runtime watchdog */
+	assert(wdd->ops->set_timeout(wdd, 60) == 0);
+	assert(wdd->ops->start(wdd) == 0);
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	/* apple_sleep_begin() saved WD1 and armed it for 120 s */
+	mock_sleep_active = true;
+	mmio_regs[0x10 / 4] = 1000u;
+	mmio_regs[0x14 / 4] = 120u * 24000000u;
+	mmio_regs[0x1c / 4] = BIT(2);
+	write_log_len = 0;
+	assert(apple_wdt_suspend(&pdev.dev) == 0);
+	assert(mmio_regs[0x1c / 4] == BIT(2));
+	/* The core's keepalive on another CPU must not rewind the sleep's count */
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x10 / 4] == 1000u);
+	assert(apple_wdt_resume(&pdev.dev) == 0);
+	assert(write_log_len == 0);
+	assert(mmio_regs[0x14 / 4] == 120u * 24000000u);
+	assert(mock_sleep_owner == &pdev.dev);
+	assert(mock_sleep_reg_res == &mock_wdt_res);
+	/* apple_sleep_end() put 60 s back; outside a sleep apple_wdt drives WD1 again */
+	mock_sleep_active = false;
+	mmio_regs[0x14 / 4] = 60u * 24000000u;
+	assert(apple_wdt_suspend(&pdev.dev) == 0);
+	assert(mmio_regs[0x1c / 4] == 0);
+	assert(apple_wdt_resume(&pdev.dev) == 0);
+	assert(mmio_regs[0x1c / 4] == BIT(2));
+	assert(mmio_regs[0x10 / 4] == 0);
+	assert(wdd->ops->get_timeleft(wdd) == 60u);
+	assert(mmio_regs[0x2c / 4] == 0);
+	teardown_pdev(&pdev);
+	assert(teardown_order_len == 2);
+	assert(teardown_order[0] == DEVM_WDT);
+	assert(teardown_order[1] == DEVM_ACTION);
+	assert(mock_sleep_owner == NULL);
+
+	/*
+	 * 1c. Legacy WD1 where the handoff does not match (a sleep whose net is WD2, or none:
+	 * T8122, T8132, T8140, T6041): during that sleep WD1 is still stopped and restarted.
+	 */
+	reset_hw(false, 24000000UL, false);
+	mock_sleep_match = false;
+	assert(apple_wdt_probe(&pdev) == 0);
+	wdd = registered_wdd;
+	assert(mock_sleep_owner == NULL);
+	assert(wdd->ops->start(wdd) == 0);
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	mock_sleep_active = true;
+	mmio_regs[0x10 / 4] = 1000u;
+	assert(apple_wdt_suspend(&pdev.dev) == 0);
+	assert(mmio_regs[0x1c / 4] == 0);
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x10 / 4] == 0);
+	assert(apple_wdt_resume(&pdev.dev) == 0);
+	assert(mmio_regs[0x1c / 4] == BIT(2));
+	assert(mmio_regs[0x2c / 4] == 0);
+	mock_sleep_active = false;
 	teardown_pdev(&pdev);
 
 	/* 2. Simple-reconfig WD2: undersized reconfig resource rejected with 0 writes */
@@ -819,6 +921,10 @@ int main(void)
 	mock_sleep_restore(mock_sleep_data);
 	mock_sleep_active = false;
 	assert(mmio_regs[0x2c / 4] == 0);
+	/* Stopped WD2: a counter below the bark is no time left */
+	mmio_regs[0x20 / 4] = 5u * 24000000u;
+	assert(wdd->ops->get_timeleft(wdd) == 0);
+	mmio_regs[0x20 / 4] = 0;
 
 	/* 7. Restart uses clock-derived bark delay (40 ms) and WD2, never WD1 */
 	reconfig_reg = 0;
@@ -969,7 +1075,7 @@ int main(void)
 	}
 #endif
 
-	puts("PASS apple_wdt legacy WD1, simple-reconfig WD2, sleep handoff, and T6050 wake");
+	puts("PASS apple_wdt legacy WD1, WD1 and WD2 sleep handoff, simple-reconfig WD2, and T6050 wake");
 	return 0;
 }
 '''

@@ -9,6 +9,7 @@
  * transport arena and uses the firmware quiesce/restore handshake. Unload
  * releases DMA only after the PCI function has stopped bus mastering.
  */
+#include <kunit/static_stub.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -59,7 +60,13 @@
 #define BT7932_SEMAPHORE 0xc1060
 #define BT7932_SEMAPHORE_RELEASE 0xc1260
 #define BT7932_CHIP_ID 0xc0200
+#define BT7932_PCI_DEVICE_ID 0x793b
 #define BT7932_BOOT_CONFIG 0x48c
+#define BT7932_BOOT_STATE_MASK 0x0000000f
+#define BT7932_BOOT_ROM_SHIFT 4
+#define BT7932_BOOT_ROM_MASK 0x7
+#define BT7932_BOOT_WIFI_MASK 0x000f0000
+#define BT7932_AER_FLR_MASK 0x0057f010
 #define BT7932_CONTROL_POOL_SIZE (BT7932_DEPTH * BT7932_CONTROL_SIZE)
 #define BT7932_COMPLETION_SIZE (BT7932_DEPTH * 0x18)
 #define BT7932_TX_QUEUE_MAX 128
@@ -213,7 +220,7 @@ static void bt7932_fault_locked(struct bt7932 *bt, const char *reason)
 	 * Whatever raised the fault, a saved state that the PCI core has yet
 	 * to restore must not bring bus mastering back: save it again.
 	 */
-	if (bt->pci_saved)
+	if (bt->pci_saved && pci_device_is_present(bt->pdev))
 		pci_save_state(bt->pdev);
 	if (bt->irq_requested)
 		disable_irq_nosync(bt->irq);
@@ -826,21 +833,26 @@ static int bt7932_rx_locked(struct bt7932 *bt, unsigned int channel)
 		return -EPROTO;
 	for (i = 0; i < count; i++) {
 		u8 *descriptor = bt->arena + ring->offset + slot * geo->stride;
-		u32 length = descriptor[1] | descriptor[2] << 8 | descriptor[3] << 16;
+		u8 hdr[16];
+		u32 length;
 		struct sk_buff *skb;
 
-		if (descriptor[0] != 2 || get_unaligned_le16(descriptor + 12) != slot ||
-		    descriptor[14] || descriptor[15] != 4 ||
-		    memchr_inv(descriptor + 4, 0, 8) || length > geo->payload)
-			return -EPROTO;
-		if (geo->packet && !bt7932_hci_length(geo->packet, descriptor + 16, length))
+		memcpy(hdr, descriptor, sizeof(hdr));
+		length = hdr[1] | hdr[2] << 8 | hdr[3] << 16;
+		if (hdr[0] != 2 || get_unaligned_le16(hdr + 12) != slot ||
+		    hdr[14] || hdr[15] != 4 ||
+		    memchr_inv(hdr + 4, 0, 8) || length > geo->payload)
 			return -EPROTO;
 		if (geo->packet && bt->opened) {
 			skb = bt_skb_alloc(length, GFP_KERNEL);
 			if (!skb)
 				return -ENOMEM;
 			hci_skb_pkt_type(skb) = geo->packet;
-			skb_put_data(skb, descriptor + 16, length);
+			skb_put_data(skb, descriptor + sizeof(hdr), length);
+			if (!bt7932_hci_length(geo->packet, skb->data, length)) {
+				kfree_skb(skb);
+				return -EPROTO;
+			}
 			bt->hdev->stat.byte_rx += length;
 			/*
 			 * From the start of bt7932_suspend() until resume, a
@@ -849,12 +861,19 @@ static int bt7932_rx_locked(struct bt7932 *bt, unsigned int channel)
 			 * remember that it arrived.
 			 */
 			if (geo->packet == HCI_EVENT_PKT && bt->wake_tracking &&
-			    bt7932_wake_report(bt, descriptor + 16, length)) {
+			    bt7932_wake_report(bt, skb->data, length)) {
 				if (bt->wake_expected)
-					bt7932_log_wake(bt, descriptor + 16, length);
+					bt7932_log_wake(bt, skb->data, length);
 				pm_wakeup_dev_event(&bt->pdev->dev, 0, true);
 			}
 			hci_recv_frame(bt->hdev, skb);
+		} else if (geo->packet) {
+			u8 hci_hdr[4];
+
+			memcpy(hci_hdr, descriptor + sizeof(hdr),
+			       min_t(size_t, length, sizeof(hci_hdr)));
+			if (!bt7932_hci_length(geo->packet, hci_hdr, length))
+				return -EPROTO;
 		}
 		slot = (slot + 1) & BT7932_MASK;
 	}
@@ -1068,7 +1087,9 @@ static int bt7932_open(struct hci_dev *hdev)
 	 * failing its setup and faulting the transport. bt7932_resume()
 	 * unblocks it before it resumes HCI, which waits for this open.
 	 */
-	wait_event(bt->wake_wait, !READ_ONCE(bt->tx_blocked));
+	wait_event(bt->wake_wait,
+		   !READ_ONCE(bt->tx_blocked) || READ_ONCE(bt->fault) ||
+		   READ_ONCE(bt->stopping));
 	mutex_lock(&bt->lock);
 	if (bt->fault || !bt->ipc_ready || bt->stopping ||
 	    bt->pm_state != BT7932_RUNNING)
@@ -1119,7 +1140,9 @@ static int bt7932_send(struct hci_dev *hdev, struct sk_buff *skb)
 	if (!bt7932_hci_length(hci_skb_pkt_type(skb), skb->data, skb->len))
 		return -EINVAL;
 	spin_lock_irqsave(&bt->tx_queue.lock, flags);
-	if (READ_ONCE(bt->stopping) || READ_ONCE(bt->pm_state) != BT7932_RUNNING) {
+	if (READ_ONCE(bt->fault) || !READ_ONCE(bt->opened) ||
+	    READ_ONCE(bt->stopping) || READ_ONCE(bt->tx_blocked) ||
+	    READ_ONCE(bt->pm_state) != BT7932_RUNNING) {
 		spin_unlock_irqrestore(&bt->tx_queue.lock, flags);
 		return -EHOSTDOWN;
 	}
@@ -1342,6 +1365,132 @@ static void bt7932_cleanup(struct bt7932 *bt, bool release_dma)
 	kfree_sensitive(bt);
 }
 
+static bool bt7932_boot_cold(u32 boot)
+{
+	return boot != U32_MAX && !(boot & BT7932_BOOT_STATE_MASK) &&
+	       ((boot >> BT7932_BOOT_ROM_SHIFT) & BT7932_BOOT_ROM_MASK) <= 1;
+}
+
+static bool bt7932_boot_stale(u32 boot)
+{
+	return boot != U32_MAX && (boot & BT7932_BOOT_STATE_MASK) &&
+	       ((boot >> BT7932_BOOT_ROM_SHIFT) & BT7932_BOOT_ROM_MASK) <= 1;
+}
+
+static bool bt7932_flr_wifi_changed(u32 before, u32 after)
+{
+	return before != U32_MAX && after != U32_MAX &&
+	       ((before ^ after) & BT7932_BOOT_WIFI_MASK) != 0;
+}
+
+static bool bt7932_release_dma(bool reset_ok, bool drained, bool retained)
+{
+	return !retained || reset_ok || drained;
+}
+
+static int bt7932_reset_identity(struct pci_dev *pdev)
+{
+	u32 id;
+
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+	    id != (BT7932_PCI_DEVICE_ID << 16 | PCI_VENDOR_ID_MEDIATEK))
+		return -ENODEV;
+	return 0;
+}
+
+/*
+ * Reset function 1 back to cold ROM (boot state 0) with bus mastering clear.
+ * Callers must stop all MMIO access to BAR0 (unmapped before FLR) so that no
+ * non-posted access races the reset window. Never takes function 0's device
+ * lock, because Wi-Fi trylocks function 1 during its own FLR.
+ */
+static int bt7932_function_reset(struct pci_dev *pdev)
+{
+	u32 aer_mask = 0, boot_before = U32_MAX, boot = U32_MAX;
+	u16 command = U16_MAX, status = U16_MAX;
+	int aer, ret;
+
+	device_lock_assert(&pdev->dev);
+	if (!pci_device_is_present(pdev) || pdev->current_state != PCI_D0)
+		return -ENODEV;
+	ret = pcie_reset_flr(pdev, true);
+	if (ret)
+		return ret;
+	ret = bt7932_reset_identity(pdev);
+	if (ret)
+		return ret;
+	aer = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_ERR);
+	pci_cfg_access_lock(pdev);
+	if (pci_read_config_dword(pdev, BT7932_BOOT_CONFIG, &boot_before) ||
+	    boot_before == U32_MAX) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if (aer) {
+		ret = pci_read_config_dword(pdev, aer + PCI_ERR_UNCOR_MASK, &aer_mask);
+		if (ret || aer_mask == U32_MAX) {
+			ret = -EIO;
+			goto unlock;
+		}
+		/* Preserve the OS mask while masking reset-related AER errors. */
+		ret = pci_write_config_dword(pdev, aer + PCI_ERR_UNCOR_MASK,
+					     aer_mask | BT7932_AER_FLR_MASK);
+		if (ret) {
+			ret = -EIO;
+			goto unlock;
+		}
+	}
+	pci_clear_master(pdev);
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
+		ret = -EIO;
+		goto restore_aer;
+	}
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		ret = -ETIMEDOUT;
+		goto restore_aer;
+	}
+	if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
+	    status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
+		ret = -EIO;
+		goto restore_aer;
+	}
+	ret = pci_save_state(pdev);
+	if (ret)
+		goto restore_aer;
+	ret = pci_write_config_word(pdev, PCI_COMMAND, PCI_COMMAND_INTX_DISABLE);
+	if (!ret)
+		ret = pcie_reset_flr(pdev, false);
+	else
+		ret = -EIO;
+	/* Saved BME is already clear; restore BAR/config state, never old DMA. */
+	pci_restore_state(pdev);
+	if (ret)
+		goto restore_aer;
+	ret = bt7932_reset_identity(pdev);
+	if (ret)
+		goto restore_aer;
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    command == U16_MAX || (command & PCI_COMMAND_MASTER) ||
+	    pci_read_config_dword(pdev, BT7932_BOOT_CONFIG, &boot) ||
+	    boot == U32_MAX) {
+		ret = -EIO;
+		goto restore_aer;
+	}
+	if (bt7932_flr_wifi_changed(boot_before, boot))
+		dev_warn(&pdev->dev,
+			 "BT_FLR_SCOPE_WARN Wi-Fi boot nibble changed across fn1 FLR: %#x -> %#x\n",
+			 boot_before, boot);
+	if (!bt7932_boot_cold(boot))
+		ret = -EIO;
+restore_aer:
+	if (aer && pci_write_config_dword(pdev, aer + PCI_ERR_UNCOR_MASK, aer_mask))
+		ret = ret ?: -EIO;
+unlock:
+	pci_cfg_access_unlock(pdev);
+	return ret;
+}
+
 /*
  * Admission was only qualified with the Wi-Fi function already running its
  * firmware. Wait until mt7932-fullmac is bound to function 0, then link the
@@ -1421,19 +1570,31 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		goto fail;
 	bt->regions = true;
+	ret = pci_read_config_dword(pdev, BT7932_BOOT_CONFIG, &boot);
+	if (!ret && bt7932_boot_stale(boot)) {
+		int flr_ret;
+
+		dev_info(&pdev->dev, "BT_STALE_RESET boot=%#x\n", boot);
+		flr_ret = bt7932_function_reset(pdev);
+		if (flr_ret) {
+			dev_warn(&pdev->dev, "BT_FLR_FAILED stage=probe error=%d\n", flr_ret);
+		} else {
+			dev_dbg(&pdev->dev, "BT_FLR_OK stage=probe\n");
+			ret = pci_read_config_dword(pdev, BT7932_BOOT_CONFIG, &boot);
+		}
+	}
+	if (ret || !bt7932_boot_cold(boot)) {
+		dev_err(&pdev->dev, "BT_IDENTITY_REJECT config_status=%d boot=%#x\n", ret, boot);
+		ret = -ENODEV;
+		goto fail;
+	}
 	bt->bar = pci_iomap(pdev, 0, BT7932_BAR_SIZE);
 	if (!bt->bar) {
 		ret = -ENOMEM;
 		goto fail;
 	}
 	dev_dbg(&pdev->dev, "BT_BAR0 resource=%pR\n", &pdev->resource[0]);
-	ret = pci_read_config_dword(pdev, BT7932_BOOT_CONFIG, &boot);
-	if (ret || boot == U32_MAX || (boot & 0xf) || ((boot >> 4) & 7) > 1) {
-		dev_err(&pdev->dev, "BT_IDENTITY_REJECT config_status=%d boot=%#x\n", ret, boot);
-		ret = -ENODEV;
-		goto fail;
-	}
-	bt->rom = (boot >> 4) & 7;
+	bt->rom = (boot >> BT7932_BOOT_ROM_SHIFT) & BT7932_BOOT_ROM_MASK;
 	writel(0x188d7001, bt->bar + BT7932_CONNECTION_SELECTOR);
 	selector = readl(bt->bar + BT7932_CONNECTION_SELECTOR);
 	chip = readl(bt->bar + BT7932_CHIP_ID);
@@ -1721,7 +1882,9 @@ static int bt7932_arm_wakeup(struct bt7932 *bt)
 		bt->wake_armed = true;
 		bt->wake_expected = true;
 		/* A failed wake handshake would fault the transport. */
-		bt->tx_blocked = true;
+		spin_lock_irq(&bt->tx_queue.lock);
+		WRITE_ONCE(bt->tx_blocked, true);
+		spin_unlock_irq(&bt->tx_queue.lock);
 	}
 	mutex_unlock(&bt->lock);
 	if (ret) {
@@ -1743,7 +1906,7 @@ static void bt7932_disarm_wakeup(struct bt7932 *bt)
 	disable_irq_wake(bt->irq);
 	mutex_lock(&bt->lock);
 	bt->wake_armed = false;
-	bt->tx_blocked = false;
+	WRITE_ONCE(bt->tx_blocked, false);
 	bt->pci_saved = false;
 	mutex_unlock(&bt->lock);
 	wake_up_all(&bt->wake_wait);
@@ -1918,6 +2081,12 @@ static int bt7932_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static void bt7932_radio_recover(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(bt7932_radio_recover);
+	apple_piodma_radio_recover();
+}
+
 static int bt7932_resume(struct device *dev)
 {
 	struct bt7932 *bt = pci_get_drvdata(to_pci_dev(dev));
@@ -1931,7 +2100,9 @@ static int bt7932_resume(struct device *dev)
 		mutex_lock(&bt->lock);
 		bt7932_fault_locked(bt, "radio gone after the sleep");
 		mutex_unlock(&bt->lock);
-		apple_piodma_radio_recover();
+		if (bt->wake_armed)
+			bt7932_disarm_wakeup(bt);
+		bt7932_radio_recover();
 		return -ENODEV;
 	}
 
@@ -1952,7 +2123,7 @@ static int bt7932_resume(struct device *dev)
 		ret = bt7932_restore_transport(bt);
 		if (ret) {
 			bt7932_track_wake(bt, false);
-			apple_piodma_radio_recover();
+			bt7932_radio_recover();
 			return ret;
 		}
 	}
@@ -1981,11 +2152,35 @@ static const struct dev_pm_ops bt7932_pm_ops = {
 	.restore = bt7932_resume,
 };
 
+static void bt7932_shutdown(struct pci_dev *pdev)
+{
+	struct bt7932 *bt = pci_get_drvdata(pdev);
+
+	if (!bt)
+		return;
+	mutex_lock(&bt->lock);
+	WRITE_ONCE(bt->stopping, true);
+	WRITE_ONCE(bt->opened, false);
+	mutex_unlock(&bt->lock);
+	wake_up_all(&bt->wake_wait);
+	cancel_work_sync(&bt->tx_work);
+	skb_queue_purge(&bt->tx_queue);
+	if (bt->wake_armed)
+		bt7932_disarm_wakeup(bt);
+	if (bt->irq_requested) {
+		free_irq(bt->irq, bt);
+		bt->irq_requested = false;
+	}
+	pci_clear_master(pdev);
+	/* Storage remains allocated through system reset, even if the engine is stuck. */
+}
+
 static void bt7932_remove(struct pci_dev *pdev)
 {
 	struct bt7932 *bt = pci_get_drvdata(pdev);
 	u16 command = U16_MAX;
-	bool quiesced, drained;
+	bool quiesced, drained, reset_ok = false, release_dma;
+	int reset_ret = 0;
 
 	/*
 	 * The HCI core stops its command and event work before it closes a device it
@@ -2004,25 +2199,46 @@ static void bt7932_remove(struct pci_dev *pdev)
 	wake_up_all(&bt->wake_wait);
 	cancel_work_sync(&bt->tx_work);
 	skb_queue_purge(&bt->tx_queue);
+	if (bt->wake_armed)
+		bt7932_disarm_wakeup(bt);
 	if (bt->irq_requested) {
 		free_irq(bt->irq, bt);
 		bt->irq_requested = false;
+	}
+	if (bt->vectors) {
+		pci_free_irq_vectors(pdev);
+		bt->vectors = false;
 	}
 	pci_clear_master(pdev);
 	drained = quiesced && !pci_read_config_word(pdev, PCI_COMMAND, &command) &&
 		  command != U16_MAX && !(command & PCI_COMMAND_MASTER) &&
 		  pci_wait_for_pending_transaction(pdev);
-	if (!drained && bt->retained) {
+	if (bt->bar) {
+		pci_iounmap(pdev, bt->bar);
+		bt->bar = NULL;
+	}
+	if (bt->retained) {
+		reset_ret = bt7932_function_reset(pdev);
+		reset_ok = !reset_ret;
+		if (reset_ok)
+			dev_dbg(&pdev->dev, "BT_FLR_OK stage=remove\n");
+		else
+			dev_warn(&pdev->dev, "BT_FLR_FAILED stage=remove error=%d\n", reset_ret);
+	}
+	release_dma = bt7932_release_dma(reset_ok, drained, bt->retained);
+	if (!release_dma) {
 		/* Keep the DMA allocations and their device alive until reset. */
 		get_device(&pdev->dev);
-		dev_err(&pdev->dev, "PCI drain unconfirmed; DMA retained until reset\n");
+		dev_err(&pdev->dev,
+			"DMA_RETAINED reset_error=%d quiesced=%u; DMA retained until reset\n",
+			reset_ret, quiesced);
 	}
 	pci_set_drvdata(pdev, NULL);
-	bt7932_cleanup(bt, drained || !bt->retained);
+	bt7932_cleanup(bt, release_dma);
 }
 
 static const struct pci_device_id bt7932_ids[] = {
-	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x793b) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, BT7932_PCI_DEVICE_ID) },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, bt7932_ids);
@@ -2032,7 +2248,7 @@ static struct pci_driver bt7932_driver = {
 	.id_table = bt7932_ids,
 	.probe = bt7932_probe,
 	.remove = bt7932_remove,
-	.shutdown = bt7932_remove,
+	.shutdown = bt7932_shutdown,
 	.driver = {
 		.pm = pm_sleep_ptr(&bt7932_pm_ops),
 	},

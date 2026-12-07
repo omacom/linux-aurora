@@ -1028,7 +1028,9 @@ struct dwc3_glue_ops {
  * @ep0_in_setup: one control transfer is completed and enter setup phase
  * @lock: for synchronizing
  * @mutex: for mode switching
- * @connect_mutex: for the pull-up and err_recovery_work
+ * @connect_mutex: for the pull-up, gadget PM suspend/resume and err_recovery_work
+ * @gadget_suspended: true while a glue driver holds the gadget suspended
+ *	across a sleep epoch; serialized by @connect_mutex
  * @dev: pointer to our struct device
  * @sysdev: pointer to the DMA-capable device
  * @xhci: pointer to our xHCI child
@@ -1225,8 +1227,9 @@ struct dwc3 {
 	/* mode switching lock */
 	struct mutex		mutex;
 
-	/* serializes pull-up run/stop vs error recovery */
+	/* serializes pull-up run/stop, gadget suspend/resume and error recovery */
 	struct mutex		connect_mutex;
+	bool			gadget_suspended;
 
 	struct device		*dev;
 	struct device		*sysdev;

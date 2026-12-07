@@ -68,10 +68,11 @@ def fixture():
     firmware = '\n'.join(item(control, signature) for signature in [
         'fn kill_route_for(', 'fn kill_releases_render(', 'fn kill_waits_as_failed(',
         'fn render_kill_candidate(', 'fn foreign_compute_running(', 'fn compute_exit_pending(',
-        'fn compute_failed(', 'fn close_failed_owners('])
+        'fn compute_failed(', 'fn close_failed_owners(', 'fn close_for_open_client('])
     queue = '\n'.join([item(exit, signature) for signature in [
         'fn active_traversal(', 'pub(crate) fn exit_candidate(', 'fn holds_only_owed_stamp(',
-        'pub(crate) fn running_commands(', 'pub(crate) fn timed_out(', 'pub(crate) fn exit_published(']]
+        'pub(crate) fn running_commands(', 'pub(crate) fn timed_out(', 'pub(crate) fn exit_published(',
+        'pub(crate) fn failed_open_owner(']]
         + [item(compute, signature) for signature in [
         'pub(crate) fn fault_pending(', 'pub(crate) fn context(', 'pub(crate) fn switching_from(',
         'pub(crate) fn idle_for_context(', 'pub(crate) fn in_flight(']])
@@ -108,8 +109,12 @@ mod g17 {
     }
 }
 
-pub struct Context { killed: Cell<bool>, closed: Cell<bool>, open_client: Cell<bool> }
+/// The VM status: non-zero once the VM failed as its own (a spared bystander keeps 0).
+pub struct VmStatus { error: Cell<i32> }
+impl VmStatus { fn get(&self) -> i32 { self.error.get() } }
+pub struct Context { killed: Cell<bool>, closed: Cell<bool>, open_client: Cell<bool>, status: VmStatus }
 impl Context {
+    fn status(&self) -> &VmStatus { &self.status }
     fn kill_published(&self) -> bool { self.killed.get() }
     fn id(&self) -> u32 { 0 }
     fn is_closed(&self) -> bool { self.closed.get() }
@@ -131,6 +136,7 @@ pub struct Previous { publication: Option<(u64, u64)>, context: Arc<Context> }
 pub struct Transaction;
 
 pub struct Queue {
+    owner: Option<u64>,
     binding: Option<Binding>,
     graph: Graph,
     released: bool,
@@ -213,12 +219,14 @@ mod tests {
     use super::*;
 
     fn context() -> Arc<Context> {
-        Arc::new(Context { killed: Cell::new(false), closed: Cell::new(false), open_client: Cell::new(false) })
+        Arc::new(Context { killed: Cell::new(false), closed: Cell::new(false), open_client: Cell::new(false),
+            status: VmStatus { error: Cell::new(0) } })
     }
 
     /// A queue bound to `context`, its owner open, holding no command.
     fn queue(context: &Arc<Context>) -> Queue {
         Queue {
+            owner: None,
             binding: Some(Binding { context: context.clone() }),
             graph: Graph { m5: false },
             released: false,
@@ -466,6 +474,48 @@ mod tests {
     }
 
     #[test]
+    fn a_compute_only_failed_vm_with_an_open_client_is_closed() {
+        // An open owner's quarantined compute queue, holding a published command of its VM.
+        fn open(context: &Arc<Context>, owner: u64) -> Queue {
+            let mut q = queue(context);
+            q.owner = Some(owner);
+            q.quarantined = true;
+            command(&mut q, false);
+            q
+        }
+        let (watchdog, guilty, spared) = (context(), context(), context());
+        watchdog.status.error.set(-110);
+        guilty.status.error.set(-5);
+        // A bystander a restart spared (or blamed only collaterally) keeps a clear status.
+        let mut fw = firmware(vec![open(&watchdog, 200), open(&guilty, 201), open(&spared, 202)]);
+        assert_eq!(fw.close_failed_owners(0), Ok(()));
+        assert!(watchdog.is_closed() && watchdog.open_client.get(), "a compute-only failed VM's open client is never closed");
+        assert!(guilty.is_closed());
+        assert!(!spared.is_closed(), "a spared bystander was closed");
+        assert_eq!((fw.queues.teardown.entries, &fw.queues.admission.released[..]), (2, &[200, 201][..]));
+        // A context with both a failed pair and a failed compute queue is closed once.
+        let both = context();
+        both.status.error.set(-110);
+        let mut fw = firmware(vec![open(&both, 203)]);
+        fw.queues.render.failed = vec![(0, 203, both.clone())];
+        assert_eq!(fw.close_failed_owners(0), Ok(()));
+        assert_eq!((fw.queues.teardown.entries, &fw.queues.admission.released[..]), (1, &[203][..]));
+        // Not a queue its client already released, and never on M5.
+        let closed = context();
+        closed.status.error.set(-110);
+        let mut released = open(&closed, 204);
+        released.released = true;
+        let mut fw = firmware(vec![released]);
+        assert_eq!(fw.close_failed_owners(0), Ok(()));
+        assert_eq!(fw.queues.teardown.entries, 0);
+        let mut fw = firmware(vec![open(&watchdog, 205)]);
+        fw.init.m5 = true;
+        watchdog.closed.set(false);
+        assert_eq!(fw.close_failed_owners(0), Ok(()));
+        assert_eq!(fw.queues.teardown.entries, 0);
+    }
+
+    #[test]
     fn a_kill_does_not_wait_for_another_closed_contexts_owed_compute() {
         let (c5, c11, live) = (context(), context(), context());
         let now = 10_000 * MS;
@@ -519,11 +569,13 @@ MUTATIONS = {
                          '            false,\n')],
     'owed-blocks-kill': [('queue.running_commands() && !queue.context()', 'queue.in_flight() && !queue.context()')],
     # A failed release after the latch is logged and skipped: its slot and admission leak.
-    'post-latch-swallowed': [('            self.queues.release_compute(owner)?;\n',
-                              '            if self.queues.release_compute(owner).is_err() { continue; }\n')],
+    'post-latch-swallowed': [('        self.queues.release_compute(owner)?;\n',
+                              '        if self.queues.release_compute(owner).is_err() { return Ok(()); }\n')],
     # A failed teardown reservation aborts the pass for the other failed owners.
-    'reserve-fails-pass': [('            if let Err(error) = self.queues.teardown.close(&context, now) {',
-                            '            if let Err(error) = self.queues.teardown.close(&context, now) {\n                return Err(error);')],
+    'reserve-fails-pass': [('        if let Err(error) = self.queues.teardown.close(context, now) {',
+                            '        if let Err(error) = self.queues.teardown.close(context, now) {\n            return Err(error);')],
+    # A failed VM with compute queues only is left open: its open client is never closed.
+    'close-pairs-only': [('            if let Some((owner, context)) = failed {\n                self.close_for_open_client(owner, &context, now)?;\n            }\n', '')],
     'open-owed-skipped': [('self.in_flight() && !self.holds_only_owed_stamp()',
                            'self.in_flight() && !self.active.iter().all(|active| active.stamps_owed)')],
 }

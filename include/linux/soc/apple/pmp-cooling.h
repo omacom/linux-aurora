@@ -66,6 +66,13 @@ static inline unsigned int apple_pmp_cooling_level(const struct apple_pmp_coolin
 	return s->level;
 }
 
+/* Whether another valid idle observation can relax the startup backstop. */
+static inline bool apple_pmp_cooling_startup_pending(const struct apple_pmp_cooling *s,
+						    long mc, int error, unsigned int governor)
+{
+	return !error && mc < APPLE_PMP_RELEASE_MC && (s->hard || s->level > governor);
+}
+
 /* Sample at the fast cadence whenever a decision could depend on it. */
 static inline bool apple_pmp_cooling_fast(const struct apple_pmp_cooling *s,
 					  long mc, int error)

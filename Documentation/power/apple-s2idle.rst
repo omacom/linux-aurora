@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0
 
 Apple Silicon suspend-to-idle wake qualification
-===============================================
+================================================
 
 A missing wake IRQ number does not establish that an Apple Silicon system
 has no wake source. There are two interrupt paths to distinguish:
@@ -48,7 +48,7 @@ provides a working recovery alarm. A PMIC's compatible string, register
 layout, offset cell and interrupt wiring must all match its RTC driver.
 
 Establish the failing phase
---------------------------
+---------------------------
 
 The ``PM: suspend entry (s2idle)`` message is printed before process
 freezing and device suspend. It does not prove entry into the idle loop.

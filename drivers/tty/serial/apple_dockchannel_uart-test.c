@@ -12,7 +12,9 @@
 
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
 #include <linux/irq_sim.h>
+#include <linux/kthread.h>
 
 #define DCUT_CHANNEL	3
 #define DCUT_OTHERS	(BIT(0) | BIT(1) | BIT(9) | BIT(31))
@@ -46,6 +48,9 @@ struct dcut_ctx {
 	unsigned int rx_chunk_pos;
 	u32 rx_counts[DCUT_STEPS];
 	unsigned int rx_ncounts;
+	bool rx_stuck;
+	unsigned int rx_stuck_reads;
+	unsigned int rx_stuck_bailout;
 
 	/* TX FIFO */
 	unsigned int tx_room;
@@ -76,6 +81,13 @@ static u32 dcut_rx_readl(struct dcuart_port *dcuart, u32 reg)
 
 	switch (reg) {
 	case DATA_RX_COUNT:
+		if (ctx->rx_stuck) {
+			if (ctx->rx_stuck_reads >= 8 * FIFO_SIZE) {
+				ctx->rx_stuck_bailout++;
+				return 0;
+			}
+			return ~0U;
+		}
 		if (!ctx->rx_visible && ctx->rx_chunk_pos < ctx->rx_nchunk)
 			ctx->rx_visible = ctx->rx_chunk[ctx->rx_chunk_pos++];
 		if (ctx->violations > DCUT_RUNAWAY)
@@ -84,6 +96,10 @@ static u32 dcut_rx_readl(struct dcuart_port *dcuart, u32 reg)
 			ctx->rx_counts[ctx->rx_ncounts++] = ctx->rx_visible;
 		return ctx->rx_visible;
 	case DATA_RX8:
+		if (ctx->rx_stuck) {
+			ctx->rx_stuck_reads++;
+			return 0x5a0041a5;
+		}
 		if (!ctx->rx_visible || ctx->rx_pos >= ctx->rx_len) {
 			ctx->violations++;
 			return 0xdeadbeef;
@@ -674,6 +690,254 @@ static void dcut_drain_timer_no_reader(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->rx_ncounts, 0);
 }
 
+static void dcut_drain_timer_idle_backoff(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	const unsigned int expected[] = { 20, 40, 80, SW_DRAIN_IDLE_MS, SW_DRAIN_IDLE_MS };
+	unsigned int got_ms;
+	bool pending;
+	int ret;
+	size_t i;
+
+	dc->sw_drain = true;
+	local_bh_disable();
+	ret = dcuart_startup(&dc->port);
+	got_ms = dc->drain_ms;
+	pending = timer_pending(&dc->drain_timer);
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, pending);
+	KUNIT_EXPECT_EQ(test, got_ms, SW_DRAIN_MS);
+
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		local_bh_disable();
+		dcuart_drain_timer(&dc->drain_timer);
+		got_ms = dc->drain_ms;
+		pending = timer_pending(&dc->drain_timer);
+		timer_delete(&dc->drain_timer);
+		local_bh_enable();
+		timer_delete_sync(&dc->drain_timer);
+
+		KUNIT_EXPECT_EQ(test, got_ms, expected[i]);
+		KUNIT_EXPECT_TRUE(test, pending);
+	}
+
+	/* Receiving a byte snaps polling back to SW_DRAIN_MS. */
+	dcut_queue_rx(ctx, 1, 1);
+	local_bh_disable();
+	dcuart_drain_timer(&dc->drain_timer);
+	got_ms = dc->drain_ms;
+	pending = timer_pending(&dc->drain_timer);
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_EQ(test, dc->port.icount.rx, 1);
+	KUNIT_EXPECT_EQ(test, got_ms, SW_DRAIN_MS);
+	KUNIT_EXPECT_TRUE(test, pending);
+
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+}
+
+static void dcut_drain_timer_closed_console(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	unsigned long before, after, expires;
+	unsigned int got_ms;
+	bool pending;
+
+	dc->sw_drain = true;
+	ctx->state->port.console = true;
+	KUNIT_EXPECT_EQ(test, dcuart_startup(&dc->port), 0);
+	timer_delete_sync(&dc->drain_timer);
+
+	/* No tty open: skip RX MMIO and stop the drain timer completely. */
+	dcut_queue_rx(ctx, 2, 2);
+	dcuart_drain_timer(&dc->drain_timer);
+	KUNIT_EXPECT_EQ(test, ctx->rx_ncounts, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.rx, 0);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+
+	/* Reopen restarts polling immediately at SW_DRAIN_MS via start_rx(). */
+	ctx->state->port.count = 1;
+	local_bh_disable();
+	before = jiffies;
+	dcuart_start_rx(&dc->port);
+	after = jiffies;
+	pending = timer_pending(&dc->drain_timer);
+	got_ms = dc->drain_ms;
+	expires = dc->drain_timer.expires;
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_TRUE(test, pending);
+	KUNIT_EXPECT_EQ(test, got_ms, SW_DRAIN_MS);
+	KUNIT_EXPECT_TRUE(test, time_before_eq(expires,
+					       after + msecs_to_jiffies(SW_DRAIN_MS)));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(expires, before));
+
+	/* Next callback drains the buffered bytes and stays at SW_DRAIN_MS. */
+	local_bh_disable();
+	dcuart_drain_timer(&dc->drain_timer);
+	got_ms = dc->drain_ms;
+	pending = timer_pending(&dc->drain_timer);
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_EQ(test, dc->port.icount.rx, 2);
+	KUNIT_EXPECT_EQ(test, got_ms, SW_DRAIN_MS);
+	KUNIT_EXPECT_TRUE(test, pending);
+
+	/* stop_rx() pauses polling and start_rx() resumes it. */
+	dcuart_stop_rx(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+	dcuart_drain_timer(&dc->drain_timer);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+	local_bh_disable();
+	dcuart_start_rx(&dc->port);
+	pending = timer_pending(&dc->drain_timer);
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+	KUNIT_EXPECT_TRUE(test, pending);
+
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+}
+
+static void dcut_shutdown_blocks_rearm(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->sw_drain = true;
+	dc->never_wait = true;
+	KUNIT_EXPECT_EQ(test, dcuart_startup(&dc->port), 0);
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+
+	/* A racing timer callback, TX kick, or start_rx must not re-arm. */
+	dcut_queue_tx(ctx, "abc");
+	ctx->tx_room = 0;
+	dcuart_drain_timer(&dc->drain_timer);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+	dcuart_start_rx(&dc->port);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+
+	/* Re-starting the port clears shutting_down and resumes polling. */
+	KUNIT_EXPECT_EQ(test, dcuart_startup(&dc->port), 0);
+	KUNIT_EXPECT_TRUE(test, timer_pending(&dc->drain_timer));
+	dcuart_shutdown(&dc->port);
+}
+
+static void dcut_start_tx_shortens_backoff(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	unsigned long backed_off_expires, tx_expires;
+	unsigned int backed_off_ms, tx_ms, gen_before, gen_after;
+	bool backed_off_pending, tx_pending;
+	int i, ret;
+
+	dc->sw_drain = true;
+	dc->never_wait = true;
+	local_bh_disable();
+	ret = dcuart_startup(&dc->port);
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+
+	/* Drive real backoff up to SW_DRAIN_IDLE_MS so expires reflects 100 ms. */
+	local_bh_disable();
+	for (i = 0; i < 4; i++) {
+		dcuart_drain_timer(&dc->drain_timer);
+		if (i < 3)
+			timer_delete(&dc->drain_timer);
+	}
+	backed_off_ms = dc->drain_ms;
+	backed_off_pending = timer_pending(&dc->drain_timer);
+	backed_off_expires = dc->drain_timer.expires;
+	gen_before = dc->drain_kick_gen;
+
+	dcut_queue_tx(ctx, "hello");
+	ctx->tx_room = 2;
+	dcuart_start_tx(&dc->port);
+	tx_ms = dc->drain_ms;
+	gen_after = dc->drain_kick_gen;
+	tx_pending = timer_pending(&dc->drain_timer);
+	tx_expires = dc->drain_timer.expires;
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_EQ(test, backed_off_ms, SW_DRAIN_IDLE_MS);
+	KUNIT_EXPECT_TRUE(test, backed_off_pending);
+	KUNIT_EXPECT_EQ(test, tx_ms, SW_DRAIN_MS);
+	KUNIT_EXPECT_NE(test, gen_after, gen_before);
+	KUNIT_EXPECT_TRUE(test, tx_pending);
+	KUNIT_EXPECT_TRUE(test, time_before(tx_expires, backed_off_expires));
+
+	dcuart_shutdown(&dc->port);
+}
+
+static void dcut_preserves_earlier_deadline(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	unsigned long early_expires, rx_expires, cb_expires;
+	unsigned int rx_ms, cb_ms;
+	bool rx_pending, cb_pending;
+
+	dc->sw_drain = true;
+	ctx->state->port.console = true;
+	ctx->state->port.count = 1;
+	KUNIT_EXPECT_EQ(test, dcuart_startup(&dc->port), 0);
+	timer_delete_sync(&dc->drain_timer);
+
+	/*
+	 * Repeated start_rx() on an already-open console must not push an
+	 * earlier pending deadline forward, and an empty RX poll must preserve
+	 * a kick armed before the callback snapshots drain_kick_gen.
+	 */
+	local_bh_disable();
+	early_expires = jiffies + 1;
+	dc->drain_ms = SW_DRAIN_MS;
+	mod_timer(&dc->drain_timer, early_expires);
+
+	dcuart_start_rx(&dc->port);
+	rx_pending = timer_pending(&dc->drain_timer);
+	rx_expires = dc->drain_timer.expires;
+	rx_ms = dc->drain_ms;
+
+	dcuart_drain_timer(&dc->drain_timer);
+	cb_pending = timer_pending(&dc->drain_timer);
+	cb_expires = dc->drain_timer.expires;
+	cb_ms = dc->drain_ms;
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	KUNIT_EXPECT_TRUE(test, rx_pending);
+	KUNIT_EXPECT_EQ(test, rx_expires, early_expires);
+	KUNIT_EXPECT_EQ(test, rx_ms, SW_DRAIN_MS);
+	KUNIT_EXPECT_TRUE(test, cb_pending);
+	KUNIT_EXPECT_EQ(test, cb_expires, early_expires);
+	KUNIT_EXPECT_EQ(test, cb_ms, SW_DRAIN_MS);
+
+	dcuart_shutdown(&dc->port);
+}
+
 /* termios and port ops */
 
 static void dcut_set_termios(struct kunit *test)
@@ -814,6 +1078,326 @@ static void dcut_console_write_never_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->dcuart.console_tx.room, 64 - 4);
 }
 
+/* A latched TX flag alone is not handled and must return IRQ_NONE. */
+static void dcut_interrupt_tx_only_returns_none(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	u32 *flag = dcut_reg(ctx->irqregs, IRQ_FLAG);
+	u32 initial = ctx->dcuart.irq_tx | DCUT_OTHERS;
+
+	WRITE_ONCE(*flag, initial);
+
+	KUNIT_EXPECT_EQ(test, dcuart_interrupt(0, &ctx->dcuart), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*flag), initial);
+	KUNIT_EXPECT_EQ(test, ctx->rx_ncounts, 0);
+}
+
+/* Racing RX interrupts must not drain RX after stop_rx() or shutdown(). */
+static void dcut_interrupt_respects_stop_and_shutdown(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	u32 *flag = dcut_reg(ctx->irqregs, IRQ_FLAG);
+
+	dcut_setup_irq(test, ctx);
+	KUNIT_ASSERT_EQ(test, dcuart_startup(&dc->port), 0);
+
+	dcut_queue_rx(ctx, 4, 4);
+	dcuart_stop_rx(&dc->port);
+	WRITE_ONCE(*flag, dc->irq_rx);
+	KUNIT_EXPECT_EQ(test, dcuart_interrupt(0, dc), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.rx, 0);
+	KUNIT_EXPECT_EQ(test, ctx->rx_visible, 4);
+
+	dcuart_start_rx(&dc->port);
+	dcuart_shutdown(&dc->port);
+	WRITE_ONCE(*flag, dc->irq_rx);
+	KUNIT_EXPECT_EQ(test, dcuart_interrupt(0, dc), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.rx, 0);
+	KUNIT_EXPECT_EQ(test, ctx->rx_visible, 4);
+}
+
+/* A stuck non-zero DATA_RX_COUNT must not spin forever inside dcuart_drain_rx(). */
+static void dcut_drain_rx_bounded_on_stuck_count(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	bool got;
+
+	ctx->rx_stuck = true;
+	KUNIT_EXPECT_LE(test, dcut_drain(ctx, &got), (unsigned int)(2 * FIFO_SIZE));
+	KUNIT_EXPECT_TRUE(test, got);
+	KUNIT_EXPECT_EQ(test, ctx->rx_stuck_bailout, 0);
+}
+
+/* Repeated shutdown must not push IRQ disable depth past 1. */
+static void dcut_irq_balance_repeated_shutdown(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dcut_setup_irq(test, ctx);
+	KUNIT_ASSERT_EQ(test, dcuart_startup(&dc->port), 0);
+	KUNIT_ASSERT_TRUE(test, dcut_irq_enabled(ctx));
+
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, dcut_irq_enabled(ctx));
+
+	/* Second shutdown (e.g. remove after close) must be a no-op on IRQ depth. */
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, dcut_irq_enabled(ctx));
+
+	/* Next startup must re-enable the IRQ line cleanly. */
+	KUNIT_ASSERT_EQ(test, dcuart_startup(&dc->port), 0);
+	KUNIT_EXPECT_TRUE(test, dcut_irq_enabled(ctx));
+
+	dcuart_shutdown(&dc->port);
+	KUNIT_EXPECT_FALSE(test, dcut_irq_enabled(ctx));
+}
+
+struct dcut_mask_race {
+	struct dcuart_port port_a;
+	struct dcuart_port port_b;
+	struct task_struct *peer;
+	struct completion start;
+	struct completion done;
+	u32 *mask_reg;
+	bool stop;
+	unsigned int lost_a;
+	unsigned int lost_b;
+};
+
+static void dcut_stop_mask_peer(void *data)
+{
+	struct dcut_mask_race *race = data;
+
+	WRITE_ONCE(race->stop, true);
+	complete(&race->start);
+	kthread_stop(race->peer);
+}
+
+static int dcut_mask_race_peer(void *data)
+{
+	struct dcut_mask_race *race = data;
+	unsigned int i;
+
+	wait_for_completion(&race->start);
+	for (i = 0; i < 20000 && !READ_ONCE(race->stop) && !kthread_should_stop(); i++) {
+		dcuart_irq_update(&race->port_b, race->port_b.irq_rx, true);
+		if (!(READ_ONCE(*race->mask_reg) & race->port_b.irq_rx))
+			race->lost_b++;
+		dcuart_irq_update(&race->port_b, race->port_b.irq_rx, false);
+		if (READ_ONCE(*race->mask_reg) & race->port_b.irq_rx)
+			race->lost_b++;
+	}
+	complete(&race->done);
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
+	return 0;
+}
+
+/* Concurrent mask updates on sibling channels must not clobber each other's bits. */
+static void dcut_irq_mask_concurrent_channels(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcut_mask_race *race;
+	unsigned int i;
+
+	race = kunit_kzalloc(test, sizeof(*race), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, race);
+	race->mask_reg = dcut_reg(ctx->irqregs, IRQ_MASK);
+	WRITE_ONCE(*race->mask_reg, 0);
+
+	race->port_a.irq_base = (void __force __iomem *)ctx->irqregs;
+	race->port_a.irq_rx = IRQ_RX(1);
+	race->port_b.irq_base = (void __force __iomem *)ctx->irqregs;
+	race->port_b.irq_rx = IRQ_RX(2);
+	init_completion(&race->start);
+	init_completion(&race->done);
+
+	race->peer = kthread_run(dcut_mask_race_peer, race, "dcuart-mask-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, race->peer);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcut_stop_mask_peer, race),
+			0);
+
+	complete(&race->start);
+	for (i = 0; i < 20000; i++) {
+		dcuart_irq_update(&race->port_a, race->port_a.irq_rx, true);
+		if (!(READ_ONCE(*race->mask_reg) & race->port_a.irq_rx))
+			race->lost_a++;
+		dcuart_irq_update(&race->port_a, race->port_a.irq_rx, false);
+		if (READ_ONCE(*race->mask_reg) & race->port_a.irq_rx)
+			race->lost_a++;
+	}
+
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&race->done,
+						    msecs_to_jiffies(5000)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, race->lost_a, 0);
+	KUNIT_EXPECT_EQ(test, race->lost_b, 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*race->mask_reg), 0);
+}
+
+/*
+ * A pending x_char must arm the drain timer when the TX FIFO is full, drain
+ * once room opens, and be cleared on TX_STUCK_TICKS instead of lingering.
+ */
+static void dcut_tx_x_char_full_and_stuck(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dc->port.x_char = 0x13;
+	ctx->tx_room = 0;
+
+	/* With xmit_fifo empty and TX FIFO full, start_tx must arm the timer. */
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0x13);
+	KUNIT_EXPECT_TRUE(test, timer_pending(&dc->drain_timer));
+	timer_delete_sync(&dc->drain_timer);
+
+	/* Once room opens, the timer sends x_char and stops. */
+	ctx->tx_room = 1;
+	dcuart_drain_timer(&dc->drain_timer);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x13);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+
+	/* An x_char alone with no reader drops after TX_STUCK_TICKS ticks. */
+	dc->port.x_char = 0x11;
+	ctx->tx_room = 0;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 1);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 1);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0x11);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+
+	/* Stuck drop with both x_char and xmit_fifo clears both. */
+	dcut_queue_tx(ctx, "ab");
+	dc->port.x_char = 0x13;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 3);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+}
+
+/* Sending x_char counts as TX progress and must reset tx_stuck_ticks. */
+static void dcut_tx_x_char_progress_resets_stuck(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dcut_queue_tx(ctx, "abcd");
+	dc->port.x_char = 0x13;
+	dc->tx_stuck_ticks = TX_STUCK_TICKS - 1;
+	ctx->tx_room = 1;
+
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 4);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x13);
+}
+
+/*
+ * Flow-control stopped TX must not be treated as a stuck FIFO and must not
+ * drop queued bytes, while x_char still transmits ahead of the paused queue.
+ */
+static void dcut_tx_stopped_preserves_queue(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dcut_queue_tx(ctx, "abcd");
+	dc->port.hw_stopped = 1;
+	ctx->tx_room = 16;
+
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+	KUNIT_EXPECT_EQ(test, ctx->tx_len, 0);
+
+	/* x_char is still sent while normal TX is stopped. */
+	dc->port.x_char = 0x11;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x11);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+}
+
+/* Waiting start_tx must honor x_char and uart_tx_stopped(). */
+static void dcut_start_tx_waiting_x_char_and_stopped(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	u32 *tx8 = dcut_reg(ctx->data, DATA_TX8);
+
+	WRITE_ONCE(*dcut_reg(ctx->data, DATA_TX_FREE), 1);
+
+	/* x_char alone must be transmitted and cleared. */
+	WRITE_ONCE(*tx8, DCUT_POISON);
+	dc->port.x_char = 0x11;
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), 0x11);
+
+	/* When TX is stopped, queued bytes stay in xmit_fifo. */
+	WRITE_ONCE(*tx8, DCUT_POISON);
+	dc->port.hw_stopped = 1;
+	dcut_queue_tx(ctx, "xy");
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 2);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), DCUT_POISON);
+
+	/* x_char still sends while TX is stopped. */
+	dc->port.x_char = 0x13;
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), 0x13);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 2);
+}
+
+/* stop_rx must keep the drain timer alive when an x_char is waiting to send. */
+static void dcut_stop_rx_keeps_timer_for_x_char(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->sw_drain = true;
+	dc->never_wait = true;
+	KUNIT_ASSERT_EQ(test, dcuart_startup(&dc->port), 0);
+
+	dc->port.x_char = 0x13;
+	ctx->tx_room = 0;
+	local_bh_disable();
+	dcuart_stop_rx(&dc->port);
+	KUNIT_EXPECT_TRUE(test, timer_pending(&dc->drain_timer));
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	dcuart_shutdown(&dc->port);
+}
+
 static struct kunit_case dcuart_test_cases[] = {
 	KUNIT_CASE(dcut_drain_rx_bytes),
 	KUNIT_CASE(dcut_drain_rx_empty),
@@ -837,12 +1421,27 @@ static struct kunit_case dcuart_test_cases[] = {
 	KUNIT_CASE(dcut_start_tx_waiting),
 	KUNIT_CASE(dcut_drain_timer_sw_drain),
 	KUNIT_CASE(dcut_drain_timer_no_reader),
+	KUNIT_CASE(dcut_drain_timer_idle_backoff),
+	KUNIT_CASE(dcut_drain_timer_closed_console),
+	KUNIT_CASE(dcut_shutdown_blocks_rearm),
+	KUNIT_CASE(dcut_start_tx_shortens_backoff),
+	KUNIT_CASE(dcut_preserves_earlier_deadline),
 	KUNIT_CASE(dcut_set_termios),
 	KUNIT_CASE(dcut_port_ops),
 	KUNIT_CASE(dcut_console_putc_room),
 	KUNIT_CASE(dcut_wait_putc_no_reader),
 	KUNIT_CASE(dcut_console_setup),
 	KUNIT_CASE(dcut_console_write_never_wait),
+	KUNIT_CASE(dcut_interrupt_tx_only_returns_none),
+	KUNIT_CASE(dcut_interrupt_respects_stop_and_shutdown),
+	KUNIT_CASE(dcut_drain_rx_bounded_on_stuck_count),
+	KUNIT_CASE(dcut_irq_balance_repeated_shutdown),
+	KUNIT_CASE(dcut_irq_mask_concurrent_channels),
+	KUNIT_CASE(dcut_tx_x_char_full_and_stuck),
+	KUNIT_CASE(dcut_tx_x_char_progress_resets_stuck),
+	KUNIT_CASE(dcut_tx_stopped_preserves_queue),
+	KUNIT_CASE(dcut_start_tx_waiting_x_char_and_stopped),
+	KUNIT_CASE(dcut_stop_rx_keeps_timer_for_x_char),
 	{}
 };
 

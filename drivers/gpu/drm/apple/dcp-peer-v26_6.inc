@@ -14,6 +14,38 @@
  */
 
 static DEFINE_MUTEX(dcp_peer_lock);
+static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_idle_wq);
+/*
+ * Held for read across dcp_peer_record_retired_v27() after dropping
+ * dcp_peer_lock so unbind/remove cannot devm-free the peer under it.
+ */
+static DECLARE_RWSEM(dcp_peer_retire_rwsem);
+static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_stop_wq);
+
+static struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	peer->peer_idle_users++;
+	return get_device(peer->dev);
+}
+
+static void dcp_peer_idle_put_locked(struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!WARN_ON_ONCE(!peer->peer_idle_users) && !--peer->peer_idle_users)
+		wake_up_all(&dcp_peer_idle_wq);
+}
+
+static bool dcp_peer_idle_busy(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_peer_lock);
+	return dcp->peer_idle_users > 0;
+}
+
+static void dcp_peer_idle_drain(struct apple_dcp *dcp)
+{
+	wait_event(dcp_peer_idle_wq, !dcp_peer_idle_busy(dcp));
+}
 
 /* ---- tiling state (D114/D115 callbacks) ---- */
 
@@ -183,6 +215,12 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 		dcp->peer_owner->peer_reserved = NULL;
 		dcp->peer_owner = NULL;
 	}
+}
+
+static void dcp_peer_retire_sync(void)
+{
+	down_write(&dcp_peer_retire_rwsem);
+	up_write(&dcp_peer_retire_rwsem);
 }
 
 /* ---- display IDs from D575 hotplug ---- */

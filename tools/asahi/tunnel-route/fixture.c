@@ -61,7 +61,7 @@ struct apple_dcp_typec_port {
 	struct apple_connector *connector, *secondary_connector;
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
-static bool t6030, t8132_ext;
+static bool t6030, t8132_ext, ext_failed;
 static bool of_machine_is_compatible(const char *compatible)
 {
 	assert(!strcmp(compatible, "apple,t6030"));
@@ -89,13 +89,13 @@ static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *d)
 {
 	return DCP_FABRIC_ABSENT;
 }
-static bool dcpext_scanout_terminal(struct apple_dcp *d)
-{
-	return false;
-}
 static bool dcp_tb_services_ready(struct apple_dcp *d)
 {
 	return true;
+}
+static bool iomfb_m4_ext_failed(struct apple_dcp *d)
+{
+	return ext_failed;
 }
 /* PRODUCTION_FUNCTIONS */
 int main(void)
@@ -204,6 +204,13 @@ int main(void)
 			assert(!dcp_typec_tunnel_ctl(&r, DCP_FABRIC_DPIN_MAX));
 		}
 	}
+	/* A direct stream does not take a pipeline whose session failed. */
+	dcp_fabric_snapshot_port(&port, false);
+	assert(dcp.fabric.services_ready);
+	ext_failed = true;
+	dcp_fabric_snapshot_port(&port, false);
+	assert(!dcp.fabric.services_ready);
+	ext_failed = false;
 	/* The snapshot carries every owner slot, DP IN 2 and 3's own included. */
 	for (unsigned int slot = 0; slot < DCP_FABRIC_DPIN_MAX; slot++) {
 		memset(port.slots, 0, sizeof(port.slots));

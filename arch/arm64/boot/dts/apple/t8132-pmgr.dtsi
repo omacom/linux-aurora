@@ -21,6 +21,7 @@
 		#reset-cells = <0>;
 		label = "aic";
 		apple,always-on; /* Core device */
+		apple,firmware-owned;
 	};
 
 	ps_dwi: power-controller@118 {
@@ -37,6 +38,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "gpio";
+		apple,firmware-owned;
 	};
 
 	ps_pmc: power-controller@138 {
@@ -198,6 +200,8 @@
 		#reset-cells = <0>;
 		label = "disp_sys";
 		apple,always-on; /* TODO: figure out if we can enable PM here */
+		apple,firmware-owned;
+		apple,consumer-switched;
 	};
 
 	ps_disp_fe: power-controller@248 {
@@ -208,6 +212,8 @@
 		label = "disp_fe";
 		power-domains = <&ps_disp_sys>;
 		apple,always-on; /* TODO: figure out if we can enable PM here */
+		apple,firmware-owned;
+		apple,consumer-switched;
 	};
 
 	ps_gfx: power-controller@250 {
@@ -844,6 +850,7 @@
 		#reset-cells = <0>;
 		label = "apcie_sys_st";
 		power-domains = <&ps_ans>, <&ps_apcie_st>;
+		apple,auto-pm;
 	};
 
 	ps_apcie_phy_sw: power-controller@550 {
@@ -853,6 +860,7 @@
 		#reset-cells = <0>;
 		label = "apcie_phy_sw";
 		power-domains = <&ps_apcie_sys_st>, <&ps_apcie_sys_gp>;
+		apple,auto-pm;
 	};
 
 	ps_msr: power-controller@560 {
@@ -896,6 +904,10 @@
 		label = "avd_sys";
 	};
 
+	/*
+	 * The enclave's own: only named, as the sleep's last refusal reads its
+	 * state to see the enclave gate. Linux never switches it.
+	 */
 	ps_sep: power-controller@c00 {
 		compatible = "apple,t8132-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0xc00 4>;
@@ -903,6 +915,7 @@
 		#reset-cells = <0>;
 		label = "sep";
 		apple,always-on;
+		apple,firmware-owned;
 	};
 
 	/* The ISP's own power states, children of ISP_SYS */
@@ -1124,6 +1137,10 @@
 		#reset-cells = <0>;
 		label = "disp_cpu";
 		power-domains = <&ps_disp_fe>;
+		apple,firmware-owned;
+		apple,consumer-switched;
+		/* Power-gate retention workaround, as macOS sets it while off. */
+		apple,retention-workaround = <0x2504c 0x3 0x3>, <0x25070 0x1 0x0>;
 
 		status = "disabled"; /* Locked, don't touch it */
 	};
@@ -1200,6 +1217,7 @@
 		#reset-cells = <0>;
 		label = "nub_gpio";
 		apple,always-on;
+		apple,firmware-owned;
 	};
 
 	ps_nub_sram: power-controller@a0 {
@@ -1226,6 +1244,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc0_usb_aon";
+		apple,inherited-on;
 	};
 
 	ps_atc1_usb_aon: power-controller@b8 {
@@ -1234,6 +1253,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc1_usb_aon";
+		apple,inherited-on;
 	};
 
 	ps_atc0_usb: power-controller@c0 {

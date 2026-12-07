@@ -179,6 +179,7 @@ impl super::Registry {
         let mut matched = false;
         for entry in self.compute.iter_mut().flatten() {
             if let Some(mut queue) = entry.queue.as_deref_mut() {
+                queue.acknowledge_context_kill(cookie);
                 matched |= queue.acknowledge_exit(cookie);
             }
         }
@@ -376,7 +377,7 @@ impl Firmware {
         // killed before anything below can fail. Keep the killed graph until processor
         // stop, and the held render identities until this context's scheduler release
         // is consumed or processors stop.
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "compute exit");
         let mut queue = self.queues.compute[index]
             .as_mut()
@@ -444,13 +445,15 @@ impl Firmware {
         !self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0
     }
 
-    /// Closes, on its client's behalf, each queue whose VM a GPU recovery failed as guilty
-    /// (`Pair::failed_guilty`), as its client's close (`release_queue`) would. Nothing of that
-    /// VM can run again: its status refuses every later submission and publication. But a client
-    /// that keeps the queue open after the lost device (a process that ignores it, or waits in an
-    /// error dialog) would keep its guilty work published, and that work hangs the GPU again after
-    /// every restart until the storm limit stops the GPU for every client: a guilty pair is killed
-    /// only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
+    /// Closes, on its client's behalf, each queue whose VM failed as its own (`Pair::failed_vm`):
+    /// a GPU recovery found it guilty, or the host watchdog failed its command. This is what its
+    /// client's close (`release_queue`) would do. Nothing of that VM can run again: its status
+    /// refuses every later submission and publication. But a client that keeps the queue open
+    /// after the lost device (a process that ignores it, or waits in an error dialog) would keep
+    /// its failed work published. A guilty pair's work hangs the GPU again after every restart
+    /// until the storm limit stops the GPU for every client. A hung command the watchdog failed
+    /// holds the GPU with no restart at all, and every other VM's work waits behind it. Such a
+    /// pair is killed only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
     /// same kill, release and detach as an exited client's. The client's own close later finds the
     /// queue closed (`Context::note_closed`) and leaves the teardown entry alone; the scheduler
     /// release waits for that close (`Context::held_by_open_client`). Not on M5, which
@@ -459,33 +462,49 @@ impl Firmware {
         if self.init.is_m5() {
             return Ok(());
         }
-        let generation = self.recovery.generation();
         for slot in 0..crate::hw::t8140::queues::RENDER_SLOTS {
-            let Some((owner, context)) = self.queues.render.failed_open_owner(slot) else {
-                continue;
-            };
-            if context.is_closed() {
-                continue;
+            if let Some((owner, context)) = self.queues.render.failed_open_owner(slot) {
+                self.close_for_open_client(owner, &context, now)?;
             }
-            // In the order of the client's own close (`release_queue`): the context counts as
-            // closed only once its teardown entry is reserved. A close that could not reserve it
-            // closed nothing, and the next service pass retries it.
-            if let Err(error) = self.queues.teardown.close(&context, now) {
-                pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
-                continue;
-            }
-            context.note_closed(generation);
-            context.note_open_client(true);
-            // Closed now, so no later close releases the owner: an error from here fails the
-            // event service, which stops the device, as the client's own close does.
-            self.queues.release_compute(owner)?;
-            self.queues.release_render(owner)?;
-            // As at a client's close: hold the owner's pairs before admission releases it.
-            self.queues.sync_render_holds();
-            self.queues.admission.release_owner(owner);
-            pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: a GPU recovery failed its VM as guilty\n",
-                context.id(), generation);
         }
+        // A failed VM with compute queues only has no pair to find it by.
+        for index in 0..self.queues.compute.len() {
+            let failed = self.queues.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+                .and_then(|queue| queue.failed_open_owner());
+            if let Some((owner, context)) = failed {
+                self.close_for_open_client(owner, &context, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of [`Self::close_failed_owners`]: closes `owner`'s queues of `context`, unless
+    /// that context is closed already (through another of its queues, or by its client).
+    fn close_for_open_client(&mut self, owner: u64, context: &Arc<Context>, now: u64) -> Result {
+        if context.is_closed() {
+            return Ok(());
+        }
+        let generation = self.recovery.generation();
+        // In the order of the client's own close (`release_queue`): the context counts as
+        // closed only once its teardown entry is reserved. A close that could not reserve it
+        // closed nothing, and the next service pass retries it.
+        if let Err(error) = self.queues.teardown.close(context, now) {
+            pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
+            return Ok(());
+        }
+        context.note_closed(generation);
+        context.note_open_client(true);
+        // Closed now, so no later close releases the owner: an error from here fails the
+        // event service, which stops the device, as the client's own close does.
+        self.queues.release_compute(owner)?;
+        self.queues.release_render(owner)?;
+        // As at a client's close: hold the owner's pairs before admission releases it.
+        self.queues.sync_render_holds();
+        self.queues.admission.release_owner(owner);
+        pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: its VM failed as its own\n",
+            context.id(), generation);
         Ok(())
     }
 
@@ -603,7 +622,7 @@ impl Firmware {
         // Publication is irrevocable, so mark the context killed before anything below
         // can fail. The held pairs stay held until this context's scheduler release is
         // consumed (`release_killed_slots` at detach).
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "render kill");
         self.queues.teardown.record_render_kill(index, cookie, now)?;
         record_kill_wait(self.queues.teardown.take_kill_wait(index, now));

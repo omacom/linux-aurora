@@ -123,6 +123,10 @@ int mt_awdl_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			struct station_del_parameters *params);
 int mt_awdl_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			   const u8 *mac, struct station_parameters *params);
+#if IS_ENABLED(CONFIG_KUNIT)
+int mt_awdl_net_open(struct net_device *netdev);
+netdev_tx_t mt_awdl_xmit(struct sk_buff *skb, struct net_device *netdev);
+#endif
 #else
 static inline void mt_awdl_wiphy_setup(struct mt7932 *m) {}
 static inline int mt_awdl_register(struct mt7932 *m) { return 0; }

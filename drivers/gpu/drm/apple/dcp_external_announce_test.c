@@ -110,6 +110,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, announce_test_noop);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hdmi_settle_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->hdmi_recheck_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, announce_test_noop);

@@ -29,11 +29,14 @@
  */
 
 #include <linux/export.h>
+#include <linux/fdtable.h>
+#include <linux/fs.h>
 #include <linux/slab.h>
 
 #include <drm/drm_auth.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
+#include <drm/drm_ioctl.h>
 #include <drm/drm_lease.h>
 #include <drm/drm_print.h>
 
@@ -90,6 +93,53 @@ bool drm_is_current_master(struct drm_file *fpriv)
 	return ret;
 }
 EXPORT_SYMBOL(drm_is_current_master);
+
+static int drm_match_kms_master_fd(const void *data, struct file *filp,
+				   unsigned int fd)
+{
+	struct inode *inode;
+	struct drm_file *fpriv;
+	struct drm_device *dev;
+
+	if (!filp)
+		return 0;
+
+	inode = file_inode(filp);
+	if (!S_ISCHR(inode->i_mode) || imajor(inode) != DRM_MAJOR)
+		return 0;
+
+	if (!filp->f_op || filp->f_op->open != drm_open)
+		return 0;
+
+	fpriv = filp->private_data;
+	if (!fpriv || !drm_is_primary_client(fpriv))
+		return 0;
+
+	dev = fpriv->minor->dev;
+	if (drm_dev_is_unplugged(dev) ||
+	    !drm_core_check_feature(dev, DRIVER_MODESET))
+		return 0;
+
+	return drm_is_current_master(fpriv) ? 1 : 0;
+}
+
+/**
+ * drm_current_is_kms_master - checks whether current holds master on a KMS card
+ *
+ * On split KMS/render platforms (where the display controller and render-only
+ * GPU are separate DRM devices), a Wayland compositor holds DRM master on the
+ * KMS primary node while opening the GPU render node. Checking whether the
+ * calling task currently owns an active KMS master fd lets render-only GPU
+ * drivers grant elevated queue priority to the active compositor without
+ * requiring CAP_SYS_NICE. Any live DRIVER_MODESET primary node counts, and
+ * priority is checked at queue creation so existing queues retain their
+ * priority across a VT switch or DROP_MASTER (matching amdgpu).
+ */
+bool drm_current_is_kms_master(void)
+{
+	return iterate_fd(current->files, 0, drm_match_kms_master_fd, NULL) != 0;
+}
+EXPORT_SYMBOL(drm_current_is_kms_master);
 
 int drm_getmagic(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {

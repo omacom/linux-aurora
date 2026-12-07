@@ -86,6 +86,17 @@ impl Transaction {
 }
 
 impl Queue {
+    /// This queue's open owner and its context while its VM failed as its own (its status
+    /// records the failure: a recovery found it guilty, or the host watchdog failed its command)
+    /// and the queue is quarantined: `close_failed_owners` closes it on its client's behalf. A
+    /// bystander a recovery only spared or blamed collaterally keeps a clear status. Not on M5.
+    pub(crate) fn failed_open_owner(&self) -> Option<(u64, Arc<Context>)> {
+        let owner = self.owner?;
+        let context = self.context()?;
+        (!self.graph.m5 && self.quarantined && !self.released && context.status().get() != 0)
+            .then(|| (owner, context.clone()))
+    }
+
     /// A running command with ray traversal scratch is never killed. On Neo, killing a
     /// traversal that stopped making progress either crashed the GPU firmware
     /// when the queue's pool was then released, or stalled every later render
@@ -147,6 +158,12 @@ impl Queue {
     /// how long ago the watchdog failed it. The owner's VM has already failed, so it loses
     /// nothing it could still use; without the kill a command that never terminates keeps
     /// running, and keeps this queue, until the owner closes.
+    ///
+    /// That holds for a command whose allowance another VM's waiting work took
+    /// ([`crate::g17::recovery::Class::Forfeited`]) too: only spared work keeps its VM through
+    /// [`Self::timeout`], so the timeout of a forfeited command fails its VM as it does any
+    /// command past its allowance. The kill names every queue of the context, sibling
+    /// channels included, so it must not reach a VM that can still submit to them.
     pub(crate) fn open_timeout_kill(&self, now: u64) -> Option<(Arc<Context>, u64)> {
         if self.released || self.timed_out_at == 0 || !self.timed_out() {
             return None;
@@ -223,6 +240,17 @@ impl Queue {
             exit.phase == Phase::Published
                 && now.saturating_sub(exit.announced.unwrap_or(exit.published)) < POLL_NS
         })
+    }
+    /// The firmware acknowledged ContextKill `cookie`. If it is the kill of the context this
+    /// queue's record names, bound or retained after its owner exited, that kill is finished
+    /// (`Context::kill_unfinished`): every kill's acknowledgement passes every compute queue.
+    pub(crate) fn acknowledge_context_kill(&self, cookie: u64) {
+        if let Some(context) = self.context() {
+            context.acknowledge_kill(cookie);
+        }
+        if let Some(pages) = &self.retained_owner {
+            pages.acknowledge_kill(cookie);
+        }
     }
     /// Event consumption and record_exit are serialized by the device mutex.
     /// A kill pins this exact queue transaction through its final witness;

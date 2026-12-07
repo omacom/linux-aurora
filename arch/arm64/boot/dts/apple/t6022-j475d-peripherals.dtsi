@@ -11,20 +11,26 @@
 		#size-cells = <0>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
-		status = "disabled";
 
+		/*
+		 * The ADT also lists a workaround instance of the follower on
+		 * aop-spmi0 (stockholm-spmi-wa: same USID, interrupts and VEN).
+		 * Linux uses the aop-spmi1 instance that every T602x board has;
+		 * this one stays off until a bind row shows which bus answers.
+		 */
 		nfc@8 {
-			compatible = "apple,t6022-spmi-nfc",
-				"apple,spmi-nfc";
+			compatible = "apple,t6020-stockholm-spmi", "apple,stockholm-spmi";
 			reg = <0x8 SPMI_USID>;
-			interrupt-parent = <&m2_aop_spmi0>;
-			interrupts = <176 IRQ_TYPE_LEVEL_HIGH>,
-				<177 IRQ_TYPE_LEVEL_HIGH>,
-				<178 IRQ_TYPE_LEVEL_HIGH>,
-				<179 IRQ_TYPE_LEVEL_HIGH>,
-				<180 IRQ_TYPE_LEVEL_HIGH>,
-				<181 IRQ_TYPE_LEVEL_HIGH>,
-				<182 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts-extended = <&m2_aop_spmi0 176 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 177 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 178 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 179 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 180 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 181 IRQ_TYPE_NONE>,
+					      <&pinctrl_aop 30 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "event0", "event1", "event2", "error",
+					  "event4", "host-wake", "data-ready";
+			enable-gpios = <&smc_gpio_low 3 GPIO_ACTIVE_HIGH>;
 			status = "disabled";
 		};
 
@@ -32,7 +38,6 @@
 			compatible = "apple,t6022-spmi-peripheral",
 				"apple,spmi-peripheral";
 			reg = <0xe SPMI_USID>;
-			status = "disabled";
 		};
 	};
 

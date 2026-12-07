@@ -365,7 +365,7 @@ static int mt_retire_connection(struct mt7932 *m)
 	unsigned long flags, deadline;
 	unsigned int i;
 	bool drained, event_received;
-	int ret = 0;
+	int irq, ret = 0;
 
 	if (READ_ONCE(m->stopping))
 		return -ESHUTDOWN;
@@ -434,7 +434,9 @@ static int mt_retire_connection(struct mt7932 *m)
 	 * claiming this is a firmware generation fence. Single-flight firmware
 	 * lifecycle ordering remains necessary for asynchronous EE events.
 	 */
-	synchronize_irq(m->pdev->irq);
+	irq = pci_irq_vector(m->pdev, 0);
+	if (irq > 0)
+		synchronize_irq(irq);
 	flush_work(&m->cal_work);
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);

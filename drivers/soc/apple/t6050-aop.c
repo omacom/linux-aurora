@@ -38,7 +38,12 @@
 #include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
+
+#if IS_ENABLED(CONFIG_APPLE_T6050_AOP_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
 
 #define AOP_CPU_CONTROL		0x44
 #define AOP_CPU_CONTROL_RUN	BIT(4)
@@ -114,7 +119,9 @@ struct t6050_aop {
 	/* Since a sleep's stop, until AP ON is answered after it */
 	bool asleep;
 	/* The wake: the endpoint whose answer is waited for, and the code that answers */
+	spinlock_t wake_lock;	/* serializes wake state, ring[].closed, and ring init metadata */
 	struct completion wake_answered;
+	u32 wake_seq;
 	u8 wake_ep;
 	u32 wake_code;
 	/* From the device tree: the INIT's argument, and the sleep and wake elements' messages */
@@ -133,12 +140,25 @@ static void t6050_aop_crashed(void *cookie, const void *crashlog, size_t size)
 	dev_err(aop->dev, "firmware crashed\n");
 }
 
+static int t6050_aop2_send_msg(struct t6050_aop *aop, u8 ep, u64 msg)
+{
+#if IS_ENABLED(CONFIG_APPLE_T6050_AOP_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(t6050_aop2_send_msg, aop, ep, msg);
+#endif
+	return apple_rtkit_send_message(aop->rtk, ep, msg, NULL, false);
+}
+
 static void t6050_aop_send(struct t6050_aop *aop, u8 ep, u64 msg)
 {
-	int ret = apple_rtkit_send_message(aop->rtk, ep, msg, NULL, false);
+	int ret = t6050_aop2_send_msg(aop, ep, msg);
 
 	if (ret)
 		dev_err(aop->dev, "endpoint %#x: send %#llx: %d\n", ep, msg, ret);
+}
+
+static u32 t6050_aop2_wake_code(u32 code_word)
+{
+	return (FIELD_GET(AFK_QE_ANSWER_CODE, code_word) + 1) & AFK_QE_ANSWER_CODE;
 }
 
 /*
@@ -171,11 +191,14 @@ static void t6050_aop_getbuf(struct t6050_aop *aop, u8 ep, u64 msg)
 {
 	struct t6050_aop_ring *r = &aop->ring[ep - AOP_EP_FIRST];
 	size_t size = (size_t)FIELD_GET(AFK_GETBUF_SIZE, msg) << AFK_BLOCK_SHIFT;
+	unsigned long flags;
 	void *buf;
 	int ret;
 
 	/* Only this endpoint's messages, in order, change its buffer. */
+	spin_lock_irqsave(&aop->wake_lock, flags);
 	ret = t6050_aop_getbuf_claim(r, size);
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
 	if (ret < 0) {
 		dev_err_ratelimited(aop->dev, "endpoint %#x: no buffer for a %#zx byte GETBUF (has %#zx)\n",
 				    ep, size, r->buf ? r->size : 0);
@@ -217,38 +240,67 @@ static void t6050_aop_recv(void *cookie, u8 ep, u64 msg)
 	case AFK_GETBUF:
 		t6050_aop_getbuf(aop, ep, msg);
 		break;
-	case AFK_INIT_TX:
+	case AFK_INIT_TX: {
+		unsigned long flags;
+
+		spin_lock_irqsave(&aop->wake_lock, flags);
 		r->tx_off = FIELD_GET(AFK_RING_OFFSET, msg) << AFK_BLOCK_SHIFT;
 		r->tx_size = FIELD_GET(AFK_RING_SIZE, msg) << AFK_BLOCK_SHIFT;
-		WRITE_ONCE(r->tx_ready, true);
+		r->tx_ready = true;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
 		break;
-	case AFK_INIT_RX:
+	}
+	case AFK_INIT_RX: {
+		unsigned long flags;
+
+		spin_lock_irqsave(&aop->wake_lock, flags);
 		r->rx_off = FIELD_GET(AFK_RING_OFFSET, msg) << AFK_BLOCK_SHIFT;
 		r->rx_size = FIELD_GET(AFK_RING_SIZE, msg) << AFK_BLOCK_SHIFT;
-		WRITE_ONCE(r->rx_ready, true);
+		r->rx_ready = true;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
 		t6050_aop_send(aop, ep, FIELD_PREP(AFK_TYPE, AFK_START));
 		break;
-	case AFK_START_ACK:
+	}
+	case AFK_START_ACK: {
+		unsigned long flags;
+
 		/* Started again from a GETBUF: no sleep element of the last setup is pending. */
+		spin_lock_irqsave(&aop->wake_lock, flags);
 		r->closed = false;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
 		set_bit(ep - AOP_EP_FIRST, &aop->opened);
 		break;
-	case AFK_RING:
+	}
+	case AFK_RING: {
+		unsigned long flags;
+		u32 seq;
+
 		/* Only the wake's answers are taken here; the sleep's are, interrupts off. */
-		if (READ_ONCE(aop->wake_ep) != ep)
+		spin_lock_irqsave(&aop->wake_lock, flags);
+		if (aop->wake_ep != ep) {
+			spin_unlock_irqrestore(&aop->wake_lock, flags);
 			break;
+		}
+		seq = aop->wake_seq;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
+
 		code = t6050_aop2_take(aop, ep, FIELD_GET(AFK_RING_OLD_WPTR, msg),
 				       FIELD_GET(AFK_RING_NEW_WPTR, msg));
 		/* Without a ring to read, the firmware's message itself is the answer. */
-		if (code == -EINVAL || code == aop->wake_code) {
-			r->closed = false;
-			WRITE_ONCE(aop->wake_ep, 0);
-			complete(&aop->wake_answered);
+		if (code == -ENODEV || code == aop->wake_code) {
+			spin_lock_irqsave(&aop->wake_lock, flags);
+			if (aop->wake_ep == ep && aop->wake_seq == seq) {
+				r->closed = false;
+				aop->wake_ep = 0;
+				complete(&aop->wake_answered);
+			}
+			spin_unlock_irqrestore(&aop->wake_lock, flags);
 		} else {
 			dev_dbg(aop->dev, "endpoint %#x: %#llx is not the wake's answer: %d\n", ep,
 				msg, code);
 		}
 		break;
+	}
 	default:
 		/* The rings' announcements and the firmware's own traffic need no answer. */
 		break;
@@ -268,7 +320,8 @@ static int t6050_aop2_view(struct t6050_aop_ring *r, u32 off, u32 size, bool rea
 	/* Pairs with t6050_aop_getbuf(): a buffer found here comes with its size. */
 	u8 *buf = smp_load_acquire(&r->buf);
 
-	if (!ready || !buf || size < sizeof(__le32) || off > r->size || size > r->size - off)
+	if (!ready || !buf || (off & 3) || size < sizeof(__le32) ||
+	    off > r->size || size > r->size - off)
 		return -EINVAL;
 	v->hdr = buf + off;
 	v->bufsz = le32_to_cpu(READ_ONCE(*(__le32 *)v->hdr));
@@ -276,10 +329,44 @@ static int t6050_aop2_view(struct t6050_aop_ring *r, u32 off, u32 size, bool rea
 	    v->bufsz > AFK_RING_MAX)
 		return -EINVAL;
 	v->stride = (size - v->bufsz) / 3;
-	if (v->stride < sizeof(__le32))
+	if (v->stride < sizeof(__le32) || (v->stride & 3))
 		return -EINVAL;
 
 	return 0;
+}
+
+static int t6050_aop2_view_tx(struct t6050_aop *aop, struct t6050_aop_ring *r,
+			      struct t6050_aop_view *v)
+{
+	unsigned long flags;
+	u32 off, size;
+	bool ready;
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	ready = r->tx_ready;
+	off = r->tx_off;
+	size = r->tx_size;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+	if (!ready)
+		return -ENODEV;
+	return t6050_aop2_view(r, off, size, true, v);
+}
+
+static int t6050_aop2_view_rx(struct t6050_aop *aop, struct t6050_aop_ring *r,
+			      struct t6050_aop_view *v)
+{
+	unsigned long flags;
+	u32 off, size;
+	bool ready;
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	ready = r->rx_ready;
+	off = r->rx_off;
+	size = r->rx_size;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+	if (!ready)
+		return -ENODEV;
+	return t6050_aop2_view(r, off, size, true, v);
 }
 
 static u32 t6050_aop2_ptr(const struct t6050_aop_view *v, unsigned int which)
@@ -299,14 +386,17 @@ static u32 t6050_aop2_ptr(const struct t6050_aop_view *v, unsigned int which)
 static int t6050_aop2_put(struct t6050_aop *aop, u8 ep, const u32 *msg, unsigned int len,
 			  u64 *kick)
 {
-	struct t6050_aop_ring *r = &aop->ring[ep - AOP_EP_FIRST];
+	struct t6050_aop_ring *r;
 	struct t6050_aop_view v;
 	u32 rptr, wptr, at, next, used;
 	unsigned int i;
 	__le32 *qe;
 	int ret;
 
-	ret = t6050_aop2_view(r, r->tx_off, r->tx_size, READ_ONCE(r->tx_ready), &v);
+	if (ep < AOP_EP_FIRST || ep > AOP_EP_LAST || !len || len > AOP2_SLEEP_MSG_MAX)
+		return -EINVAL;
+	r = &aop->ring[ep - AOP_EP_FIRST];
+	ret = t6050_aop2_view_tx(aop, r, &v);
 	if (ret)
 		return ret;
 	dma_rmb();
@@ -363,7 +453,7 @@ static int t6050_aop2_rx_wptr(struct t6050_aop *aop, u8 ep)
 	struct t6050_aop_view v;
 	u32 wptr;
 
-	if (t6050_aop2_view(r, r->rx_off, r->rx_size, READ_ONCE(r->rx_ready), &v))
+	if (t6050_aop2_view_rx(aop, r, &v))
 		return -EINVAL;
 	dma_rmb();
 	wptr = t6050_aop2_ptr(&v, AFK_PTR_WRITE);
@@ -390,17 +480,26 @@ static int t6050_aop2_answer_at(const struct t6050_aop_view *v, u32 at)
  * What the firmware put on its ring between two of its write pointers is taken: the read pointer
  * moves up to the new one. The answer's code if the element at the old one is an answer to a
  * sleep or wake element (at the ring's start if it went around), -ENOMSG if it is something
- * else or nothing came, -EINVAL without a ring to read.
+ * else or nothing came, -ENODEV without a ring to read, -EPROTO for invalid ring pointers.
  */
 static int t6050_aop2_take(struct t6050_aop *aop, u8 ep, u32 old, u32 new)
 {
-	struct t6050_aop_ring *r = &aop->ring[ep - AOP_EP_FIRST];
+	struct t6050_aop_ring *r;
 	struct t6050_aop_view v;
 	int code;
 
-	if (t6050_aop2_view(r, r->rx_off, r->rx_size, READ_ONCE(r->rx_ready), &v) ||
-	    old >= v.bufsz || new >= v.bufsz)
+	if (ep < AOP_EP_FIRST || ep > AOP_EP_LAST)
 		return -EINVAL;
+	r = &aop->ring[ep - AOP_EP_FIRST];
+	code = t6050_aop2_view_rx(aop, r, &v);
+	if (code) {
+		/* Pairs with t6050_aop_getbuf(): check if a ring buffer exists. */
+		if (code == -ENODEV || !smp_load_acquire(&r->buf))
+			return -ENODEV;
+		return -EPROTO;
+	}
+	if (old >= v.bufsz || new >= v.bufsz || (old & 3) || (new & 3))
+		return -EPROTO;
 	if (old == new)
 		return -ENOMSG;
 	dma_rmb();
@@ -426,7 +525,13 @@ static int t6050_aop2_element(struct t6050_aop *aop, u8 ep)
 					  FIELD_PREP(AFK_TYPE, AFK_RING));
 	if (ret)
 		return ret;
-	aop->ring[ep - AOP_EP_FIRST].closed = true;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&aop->wake_lock, flags);
+		aop->ring[ep - AOP_EP_FIRST].closed = true;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
+	}
 	after = t6050_aop2_rx_wptr(aop, ep);
 	if (before < 0 || after < 0)
 		return 0;
@@ -467,12 +572,17 @@ static int t6050_aop_sleep_stop(void *data)
 	apple_rtkit_polled_begin(aop->rtk);
 	/* Without a message from the device tree, only the AP's IDLE. */
 	for (i = 0; aop->sleep_msg_len && i < aop->sleep_len; i++) {
+		unsigned long flags;
 		u8 ep = aop->sleep_order[i];
+		bool closed;
 
 		if (!test_bit(ep - AOP_EP_FIRST, &aop->opened))
 			continue;
 		/* One the last wake did not open again is closed already. */
-		if (aop->ring[ep - AOP_EP_FIRST].closed) {
+		spin_lock_irqsave(&aop->wake_lock, flags);
+		closed = aop->ring[ep - AOP_EP_FIRST].closed;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
+		if (closed) {
 			skipped++;
 			continue;
 		}
@@ -554,19 +664,34 @@ static int t6050_aop_suspend_late(struct device *dev)
  */
 static int t6050_aop2_wake_element(struct t6050_aop *aop, u8 ep)
 {
+	unsigned long flags;
 	u64 kick;
 	int ret;
 
-	reinit_completion(&aop->wake_answered);
 	ret = t6050_aop2_put(aop, ep, aop->wake_msg, aop->wake_msg_len, &kick);
 	if (ret)
 		return ret;
-	WRITE_ONCE(aop->wake_ep, ep);
-	ret = apple_rtkit_send_message(aop->rtk, ep, kick, NULL, false);
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	reinit_completion(&aop->wake_answered);
+	aop->wake_seq++;
+	aop->wake_ep = ep;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+
+	ret = t6050_aop2_send_msg(aop, ep, kick);
 	if (!ret && !wait_for_completion_timeout(&aop->wake_answered,
 						 msecs_to_jiffies(AOP2_WAKE_ANSWER_MS)))
 		ret = -ETIMEDOUT;
-	WRITE_ONCE(aop->wake_ep, 0);
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	if (aop->wake_ep == ep) {
+		aop->wake_ep = 0;
+		aop->wake_seq++;
+	} else if (ret == -ETIMEDOUT && try_wait_for_completion(&aop->wake_answered)) {
+		/* The answer arrived just as the wait timed out. */
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
 
 	return ret;
 }
@@ -591,9 +716,14 @@ static void t6050_aop_restart(struct t6050_aop *aop)
 	}
 	aop->asleep = false;
 	for (i = 0; i < aop->sleep_len; i++) {
+		unsigned long flags;
 		u8 ep = aop->sleep_order[i];
+		bool is_closed;
 
-		if (!aop->ring[ep - AOP_EP_FIRST].closed)
+		spin_lock_irqsave(&aop->wake_lock, flags);
+		is_closed = aop->ring[ep - AOP_EP_FIRST].closed;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
+		if (!is_closed)
 			continue;
 		closed++;
 		if (!aop->wake_msg_len)
@@ -725,10 +855,11 @@ static int t6050_aop_probe(struct platform_device *pdev)
 	if (ret > 0) {
 		aop->wake_msg_len = ret;
 		/* The firmware answers with the code after the message's. */
-		aop->wake_code = FIELD_GET(AFK_QE_ANSWER_CODE, aop->wake_msg[AFK_QE_CODE_WORD]) + 1;
+		aop->wake_code = t6050_aop2_wake_code(aop->wake_msg[AFK_QE_CODE_WORD]);
 	} else if (aop->sleep_msg_len) {
 		dev_warn(dev, "a sleep message and no wake message: endpoints closed for a sleep stay closed\n");
 	}
+	spin_lock_init(&aop->wake_lock);
 	init_completion(&aop->wake_answered);
 	aop->open_len = t6050_aop2_order(dev, "apple,open-endpoints", aop->open_order);
 	aop->sleep_len = t6050_aop2_order(dev, "apple,sleep-endpoints", aop->sleep_order);

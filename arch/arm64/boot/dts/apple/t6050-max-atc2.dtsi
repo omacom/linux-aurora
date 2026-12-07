@@ -35,6 +35,31 @@
 	status = "okay";
 };
 
+/*
+ * The right router's suppliers, disabled in t6050-peripherals.dtsi and
+ * required by acio2, acio2_dart, acio2_pcie_tunnel and apciec2_dart
+ * (enabled via t6050-max-atc2-router.dtsi below).
+ */
+&ps_atc2_cio {
+	status = "okay";
+};
+
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
+&ps_atc2_cio_auss {
+	status = "okay";
+};
+
+&ps_atc2_pcie {
+	status = "okay";
+};
+
 &atc2_phy_mbox {
 	status = "okay";
 };

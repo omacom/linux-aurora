@@ -1053,8 +1053,8 @@ static inline void sched_cache_set(bool has_multi_llcs) { }
 
 /*
  * Return true if @sd belongs to an LLC group whose enclosing
- * partition spans more than one LLC. @sd must be the topmost
- * SD_SHARE_LLC domain.
+ * partition spans more than one LLC of matching CPU capacity.
+ * @sd must be the topmost SD_SHARE_LLC domain.
  *
  * Any duplicated parent domains with the same span as @sd are
  * skipped: before cpu_attach_domain() degeneration these still
@@ -1066,11 +1066,15 @@ static inline void sched_cache_set(bool has_multi_llcs) { }
  * scheduling is still enabled when multiple nodes exist.
  * However, NUMA balancing decisions take precedence over
  * cache-aware scheduling. Conversely, if there is only one
- * LLC per partition, cache-aware scheduling should be disabled.
+ * LLC per capacity class in the partition, cache-aware
+ * scheduling should be disabled because cross-capacity
+ * boundaries are governed by asymmetric CPU capacity scheduling.
  */
 static bool sd_in_multi_llcs(struct sched_domain *sd)
 {
 	struct sched_domain *sdp = sd->parent;
+	unsigned long cap;
+	int cpu;
 
 	/* it does not make sense to aggregate to 1 CPU */
 	if (sd->span_weight == 1)
@@ -1079,7 +1083,19 @@ static bool sd_in_multi_llcs(struct sched_domain *sd)
 	while (sdp && sdp->span_weight == sd->span_weight)
 		sdp = sdp->parent;
 
-	return !!sdp;
+	if (!sdp)
+		return false;
+
+	while (sdp->parent)
+		sdp = sdp->parent;
+
+	cap = arch_scale_cpu_capacity(cpumask_first(sched_domain_span(sd)));
+	for_each_cpu_andnot(cpu, sched_domain_span(sdp), sched_domain_span(sd)) {
+		if (arch_scale_cpu_capacity(cpu) == cap)
+			return true;
+	}
+
+	return false;
 }
 
 /*
@@ -3460,15 +3476,20 @@ match1:
 				 * multi-LLC partition still being active.
 				 */
 				struct sched_domain *sd;
-				int cpu = cpumask_first(doms_cur[j]);
+				int cpu;
 
 				guard(rcu)();
-				sd = rcu_dereference(cpu_rq(cpu)->sd);
-				while (sd && sd->parent && (sd->parent->flags & SD_SHARE_LLC))
-					sd = sd->parent;
-				if (sd && (sd->flags & SD_SHARE_LLC) && sd->parent &&
-				    sd_in_multi_llcs(sd))
-					has_multi_llcs = true;
+				for_each_cpu(cpu, doms_cur[j]) {
+					sd = rcu_dereference(cpu_rq(cpu)->sd);
+					while (sd && sd->parent &&
+					       (sd->parent->flags & SD_SHARE_LLC))
+						sd = sd->parent;
+					if (sd && (sd->flags & SD_SHARE_LLC) &&
+					    sd->parent && sd_in_multi_llcs(sd)) {
+						has_multi_llcs = true;
+						break;
+					}
+				}
 				goto match2;
 			}
 		}

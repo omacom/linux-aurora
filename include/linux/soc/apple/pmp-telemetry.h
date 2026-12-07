@@ -18,9 +18,16 @@ struct apple_pmp_sensor_data {
 	struct device *dev;
 };
 
+/*
+ * Whether the PMP at @np registers a telemetry provider when it probes. For
+ * any other PMP, apple_pmp_gpu_get() and apple_pmp_telemetry_get_hotspot()
+ * never stop returning -EPROBE_DEFER.
+ */
+bool apple_pmp_telemetry_supported(const struct device_node *np);
 int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 			       size_t size, void __iomem *asc);
 void apple_pmp_telemetry_stop(struct device *dev);
+void apple_pmp_telemetry_unregister(struct device *dev);
 
 /* The GPU consumer is resolved through its apple,pmp phandle. No consumer
  * retains a pointer into the removable thermal policy or its work items.

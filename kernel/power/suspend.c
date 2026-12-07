@@ -55,6 +55,9 @@ EXPORT_SYMBOL_GPL(pm_suspend_target_state);
 unsigned int pm_suspend_global_flags;
 EXPORT_SYMBOL_GPL(pm_suspend_global_flags);
 
+unsigned int pm_dark_wake_irq;
+EXPORT_SYMBOL_GPL(pm_dark_wake_irq);
+
 static const struct platform_suspend_ops *suspend_ops;
 static const struct platform_s2idle_ops *s2idle_ops;
 static DECLARE_SWAIT_QUEUE_HEAD(s2idle_wait_head);
@@ -409,6 +412,27 @@ void __weak arch_suspend_enable_irqs(void)
 	local_irq_enable();
 }
 
+void pm_consume_dark_wake(void)
+{
+	unsigned int irq;
+
+	if (!pm_dark_wake())
+		return;
+
+	/*
+	 * Consume only the classified dark-wake IRQ if it was recorded first,
+	 * so re-entry is not aborted by it. A firmware-only dark wake (irq 0),
+	 * a sole unrelated wake IRQ, an unrelated IRQ recorded ahead of the
+	 * dark-wake IRQ, a second wake IRQ, or any non-IRQ wakeup event all
+	 * stay pending and cancel dark wake so resume continues to user space.
+	 */
+	irq = xchg(&pm_dark_wake_irq, 0);
+	if (irq)
+		pm_wakeup_consume_irq(irq);
+	if (pm_wakeup_irq() || pm_wakeup_pending())
+		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+}
+
 /**
  * suspend_enter - Make the system enter the given sleep state.
  * @state: System sleep state to enter.
@@ -485,6 +509,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
  Platform_wake:
 	platform_resume_noirq(state);
 	dpm_resume_noirq(PMSG_RESUME);
+	if (!error)
+		pm_consume_dark_wake();
 
  Platform_early_resume:
 	platform_resume_early(state);
@@ -494,6 +520,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
  Platform_finish:
 	platform_resume_finish(state);
+	/* Held wakeup events count again before the dark-wake check, and end the loop. */
+	if (pm_wakeup_hold(false))
+		*wakeup = true;
 	return error;
 }
 
@@ -532,9 +561,11 @@ int suspend_devices_and_enter(suspend_state_t state)
 	do {
 		error = suspend_enter(state, &wakeup);
 	} while (!error && !wakeup && platform_suspend_again(state));
-	/* Only a wake from the sleep state can be dark. */
-	if (error)
+	/* Only a wake from the sleep state with no later wakeup can stay dark. */
+	if (error || (pm_dark_wake() && (wakeup || pm_wakeup_irq() || pm_wakeup_pending()))) {
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+		WRITE_ONCE(pm_dark_wake_irq, 0);
+	}
 
  Resume_devices:
 	suspend_test_start();
@@ -546,6 +577,8 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+	/* Wakeup events a platform held and did not let go of count again. */
+	pm_wakeup_hold(false);
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 
@@ -613,6 +646,20 @@ static int enter_state(suspend_state_t state)
 	if (state == PM_SUSPEND_TO_IDLE)
 		pm_set_suspend_no_platform();
 	error = suspend_prepare(state);
+	if (error && state == PM_SUSPEND_MEM && pm_suspend_fallback_s2idle()) {
+#ifdef CONFIG_PM_DEBUG
+		if (pm_test_level != TEST_NONE && pm_test_level <= TEST_CPUS) {
+			pr_warn("Unsupported test mode for suspend to idle fallback, please choose none/freezer/devices/platform.\n");
+			goto Unlock;
+		}
+#endif
+		pr_info("deep sleep refused (%d), falling back to s2idle\n", error);
+		state = PM_SUSPEND_TO_IDLE;
+		s2idle_begin();
+		pm_suspend_clear_flags();
+		pm_set_suspend_no_platform();
+		error = suspend_prepare(state);
+	}
 	if (error)
 		goto Unlock;
 
@@ -654,6 +701,13 @@ int pm_suspend(suspend_state_t state)
 
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
+
+	/* Before anything is frozen: suspend-to-idle needs nothing from the platform. */
+	if (state == PM_SUSPEND_MEM && suspend_ops && suspend_ops->deep_vetoed &&
+	    suspend_ops->deep_vetoed()) {
+		pr_info("deep sleep vetoed by the platform, suspending to idle\n");
+		state = PM_SUSPEND_TO_IDLE;
+	}
 
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);

@@ -41,7 +41,7 @@ PRELUDE = r'''
 typedef int irqreturn_t;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct frame { int state,status; };
+struct avd_frame { int state,status; bool scheduler_held; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -62,7 +62,7 @@ struct avd_dev {
   const struct queue *queue;
  } pm;
  bool faulted;unsigned int storm_count;unsigned long storm_start,last_recover,rest_until;
- struct frame frames[AVD_MAX_FRAMES];int queue_lock,contexts;
+ struct avd_frame frames[AVD_MAX_FRAMES];int queue_lock,contexts;
 };
 static struct avd_dev d;
 static unsigned long jiffies=100;
@@ -124,10 +124,15 @@ int main(void) {
  assert(avd_pm_recover(&d) == -EIO);
  assert(attaches == 1 && !resets && !boots && !detaches && perf_suspends == 1);
  assert(d.pm.dma_parked && !d.pm.irq_enabled && attached == d.empty_domain);
- init();reset_error=-EIO;d.frames[0].state=AVD_FRAME_SUBMITTED;avd_reset_queue(&d,-ETIMEDOUT);
+ init();reset_error=-EIO;
+ d.frames[0].state=AVD_FRAME_SUBMITTED;
+ d.frames[1]=(struct avd_frame){.state=AVD_FRAME_DONE,.scheduler_held=true};
+ avd_reset_queue(&d,-ETIMEDOUT);
  assert(d.faulted&&resets==1&&!boots&&!detaches&&d.pm.dma_parked&&attached==d.empty_domain&&perf_suspends==1);
- assert(d.frames[0].state==AVD_FRAME_DONE&&!d.pm.irq_enabled);
+ assert(d.frames[0].state==AVD_FRAME_DONE&&d.frames[0].status==-ETIMEDOUT&&!d.pm.irq_enabled);
+ assert(d.frames[1].state==AVD_FRAME_DONE&&!d.frames[1].status);
  d.frames[0].state=AVD_FRAME_FREE;
+ d.frames[1].state=AVD_FRAME_FREE;
  assert(!avd_pm_power_off(&d)&&!avd_pm_power_on(&d));
  assert(!boots&&!resubmits&&!d.pm.irq_enabled&&attached==d.empty_domain&&perf_suspends==2);
  init();boot_error=-ETIMEDOUT;avd_reset_queue(&d,-ETIMEDOUT);

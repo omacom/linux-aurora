@@ -13,6 +13,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/sched/mm.h>
 #include <linux/module.h>
 #include <linux/gfp.h>
@@ -1272,8 +1273,9 @@ retry:
 				 * Split partially mapped folios right away.
 				 * We can free the unmapped pages without IO.
 				 */
-				if (data_race(!list_empty(&folio->_deferred_list) &&
-				    folio_test_partially_mapped(folio)) &&
+				if ((data_race(!list_empty(&folio->_deferred_list) &&
+				    folio_test_partially_mapped(folio)) ||
+				    mm_subpage_folio_has_owner(folio)) &&
 				    split_folio_to_list(folio, folio_list))
 					goto activate_locked;
 			}

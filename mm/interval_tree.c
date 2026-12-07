@@ -18,10 +18,16 @@ INTERVAL_TREE_DEFINE(struct vm_area_struct, shared.rb,
 		     vma_start_pgoff, vma_last_pgoff, static,
 		     __mapping_rmap_tree)
 
-void mapping_rmap_tree_insert(struct vm_area_struct *vma,
+static noinline __used void
+vma_interval_tree_insert(struct vm_area_struct *vma, struct rb_root_cached *root)
+{
+	__mapping_rmap_tree_insert(vma, root);
+}
+
+noinline void mapping_rmap_tree_insert(struct vm_area_struct *vma,
 			      struct address_space *mapping)
 {
-	__mapping_rmap_tree_insert(vma, &mapping->i_mmap);
+	vma_interval_tree_insert(vma, &mapping->i_mmap);
 }
 
 /* Insert vma immediately after prev in the interval tree */
@@ -58,10 +64,16 @@ void mapping_rmap_tree_insert_after(struct vm_area_struct *vma,
 			    &__mapping_rmap_tree_augment);
 }
 
-void mapping_rmap_tree_remove(struct vm_area_struct *vma,
+static noinline __used void
+vma_interval_tree_remove(struct vm_area_struct *vma, struct rb_root_cached *root)
+{
+	__mapping_rmap_tree_remove(vma, root);
+}
+
+noinline void mapping_rmap_tree_remove(struct vm_area_struct *vma,
 			      struct address_space *mapping)
 {
-	__mapping_rmap_tree_remove(vma, &mapping->i_mmap);
+	vma_interval_tree_remove(vma, &mapping->i_mmap);
 }
 
 struct vm_area_struct *

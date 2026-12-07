@@ -253,7 +253,7 @@ static void cd321x_late_link_failure_test(struct kunit *test)
 	cd321x_pm_snapshot_ready(&pm);
 	cd321x_pm_complete(&pm);
 	/* The link drops after the final successful resume health check. */
-	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 	KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
@@ -282,7 +282,7 @@ static void cd321x_link_event_during_final_apply_test(struct kunit *test)
 	cd321x_pm_snapshot_ready(&pm);
 	KUNIT_ASSERT_EQ(test, pm.attempts_left, 0U);
 	/* A queued APPLY must not hide an event with its exhausted read budget. */
-	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 	KUNIT_EXPECT_TRUE(test, pm.force_reconnect);
 	cd321x_pm_complete(&pm);
@@ -297,7 +297,7 @@ static void cd321x_link_reprobe_storm_bounded_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (event = 0; event < CD321X_LINK_EVENTS; event++) {
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 		for (attempt = 0; attempt < CD321X_RESUME_ATTEMPTS; attempt++) {
 			KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 			cd321x_pm_snapshot_ready(&pm);
@@ -305,7 +305,7 @@ static void cd321x_link_reprobe_storm_bounded_test(struct kunit *test)
 					attempt + 1 < CD321X_RESUME_ATTEMPTS);
 		}
 	}
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 	KUNIT_EXPECT_EQ(test, pm.phase, CD321X_PM_STALE);
@@ -318,14 +318,14 @@ static void cd321x_success_does_not_refill_link_budget_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (i = 0; i < CD321X_LINK_EVENTS; i++) {
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 		KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 		cd321x_pm_snapshot_ready(&pm);
 		/* An old host event can reach a now healthy session: keep it. */
 		KUNIT_EXPECT_FALSE(test, pm.force_reconnect);
 		cd321x_pm_complete(&pm);
 	}
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_EQ(test, pm.phase, CD321X_PM_RUNNING);
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 }
@@ -335,14 +335,14 @@ static void cd321x_link_event_init_and_remove_test(struct kunit *test)
 	struct cd321x_pm_state pm = {};
 
 	cd321x_pm_init(&pm);
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_ready(&pm));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_ready(&pm));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 	cd321x_pm_remove(&pm);
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_ready(&pm));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 }
@@ -354,14 +354,14 @@ static void cd321x_link_event_suspend_and_rearm_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (i = 0; i < CD321X_LINK_EVENTS; i++)
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	cd321x_pm_prepare(&pm);
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_resume(&pm));
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, (unsigned int)CD321X_LINK_EVENTS);
-	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	/* An actual attachment change also permits a bounded new sequence. */
 	cd321x_pm_new_connection(&pm);
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, (unsigned int)CD321X_LINK_EVENTS);
@@ -725,7 +725,7 @@ static void cd321x_completion_failure_sequence_test(struct kunit *test)
 	cd321x_pm_complete(&pm);
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, (unsigned int)CD321X_LINK_EVENTS);
 
-	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 	cd321x_pm_snapshot_ready(&pm);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, true));
@@ -735,7 +735,7 @@ static void cd321x_completion_failure_sequence_test(struct kunit *test)
 	/* Completion after a successful forced restart must spend no budget. */
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_activation_ready(&pm));
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 1U);
-	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 2U);
 }
@@ -747,7 +747,7 @@ static void cd321x_ready_keeps_failed_recovery_bounded_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (event = 0; event < CD321X_LINK_EVENTS; event++) {
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 		for (attempt = 0; attempt < CD321X_RESUME_ATTEMPTS; attempt++) {
 			KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 			cd321x_pm_snapshot_ready(&pm);
@@ -755,7 +755,7 @@ static void cd321x_ready_keeps_failed_recovery_bounded_test(struct kunit *test)
 		}
 		KUNIT_EXPECT_FALSE(test, cd321x_pm_activation_ready(&pm));
 	}
-	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm));
+	KUNIT_EXPECT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_begin_read(&pm));
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, 0U);
 }
@@ -786,7 +786,7 @@ static void cd321x_ready_with_exhausted_fault_budget_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (i = 0; i < CD321X_LINK_EVENTS; i++) {
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
 		KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
 		cd321x_pm_snapshot_ready(&pm);
 		cd321x_pm_complete(&pm);
@@ -801,7 +801,7 @@ static void cd321x_ready_with_exhausted_fault_budget_test(struct kunit *test)
 	}
 	KUNIT_ASSERT_EQ(test, pm.phase, CD321X_PM_STALE);
 	/* The refused fault must not swallow the completion that came with it. */
-	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, true, true, false),
+	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, true, true, false, 0),
 			CD321X_PM_FAULT_REFUSED | CD321X_PM_READY_ACCEPTED);
 	KUNIT_EXPECT_FALSE(test, pm.provider_busy);
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, 0U);
@@ -815,11 +815,11 @@ static void cd321x_fault_outranks_coalesced_ready_test(struct kunit *test)
 	cd321x_pm_new_connection(&pm);
 	KUNIT_ASSERT_TRUE(test, cd321x_pm_retry(&pm, false));
 	/* An accepted fault already cleared provider_busy: READY adds nothing. */
-	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, true, true, false),
+	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, true, true, false, 0),
 			CD321X_PM_FAULT_ACCEPTED);
 	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 1U);
 	KUNIT_EXPECT_EQ(test, pm.phase, CD321X_PM_REVALIDATE);
-	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, false), 0U);
+	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, false, 0), 0U);
 }
 
 static void cd321x_ready_during_apply_test(struct kunit *test)
@@ -941,6 +941,34 @@ static void cd321x_reset_setup_bound_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 }
 
+/* A reset the driver made gets its attempts, also after an earlier setup used its own up. */
+static void cd321x_reset_by_driver_test(struct kunit *test)
+{
+	struct cd321x_pm_state pm = {};
+	struct cd321x_setup_fixture f = { .state = 7, .mask = 0x0507, .fail_s0 = 3 };
+	unsigned int i;
+
+	for (i = 0; i < CD321X_RESUME_ATTEMPTS + 1; i++)
+		KUNIT_ASSERT_EQ(test, cd321x_setup_run(&pm, 1, 0x602,
+						    &cd321x_fake_setup_ops, &f), -EIO);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, cd321x_setup_run(&pm, 0, 0x602,
+						    &cd321x_fake_setup_ops, &f), 1);
+	KUNIT_EXPECT_FALSE(test, pm.setup_pending);
+
+	/* A sleeping port gets them on its resume, one not ready yet once it is. */
+	cd321x_pm_prepare(&pm);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_resume(&pm));
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
+	cd321x_pm_init(&pm);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_ready(&pm));
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
+}
+
 static void cd321x_reset_setup_pm_fence_test(struct kunit *test)
 {
 	struct cd321x_pm_state pm = {};
@@ -1030,13 +1058,13 @@ static void cd321x_restore_ignores_fault_budget_test(struct kunit *test)
 
 	cd321x_pm_new_connection(&pm);
 	for (i = 0; i < CD321X_LINK_EVENTS; i++)
-		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm));
-	KUNIT_ASSERT_FALSE(test, cd321x_pm_link_event(&pm));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 0));
+	KUNIT_ASSERT_FALSE(test, cd321x_pm_link_event(&pm, 0));
 	cd321x_pm_snapshot_ready(&pm);
 	cd321x_pm_complete(&pm);
 
 	/* A sleep restore still gets its bounded fresh read. */
-	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, true),
+	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, true, 0),
 			CD321X_PM_RESTORE_ACCEPTED);
 	KUNIT_EXPECT_EQ(test, pm.phase, CD321X_PM_REVALIDATE);
 	KUNIT_EXPECT_EQ(test, pm.attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
@@ -1045,7 +1073,46 @@ static void cd321x_restore_ignores_fault_budget_test(struct kunit *test)
 
 	/* A prepared port revalidates on its own resume instead. */
 	cd321x_pm_prepare(&pm);
-	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, true), 0U);
+	KUNIT_EXPECT_EQ(test, cd321x_pm_notifications(&pm, false, false, true, 0), 0U);
+}
+
+static void cd321x_link_event_window_refill_test(struct kunit *test)
+{
+	struct cd321x_pm_state pm = {};
+	unsigned int i;
+
+	cd321x_pm_new_connection(&pm);
+	for (i = 0; i < CD321X_LINK_EVENTS; i++) {
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, 1000 + i * 5000));
+		KUNIT_ASSERT_TRUE(test, cd321x_pm_begin_read(&pm));
+		cd321x_pm_snapshot_ready(&pm);
+		cd321x_pm_complete(&pm);
+	}
+	KUNIT_EXPECT_EQ(test, pm.link_events_left, 0U);
+	/* Still inside the window opened at t=1000 ms: refused. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_pm_link_event(&pm, 1000 + CD321X_LINK_WINDOW_MS - 1));
+	KUNIT_EXPECT_EQ(test,
+			cd321x_pm_notifications(&pm, true, false, false,
+						1000 + CD321X_LINK_WINDOW_MS - 1),
+			CD321X_PM_FAULT_REFUSED);
+
+	/* Once the window expires, recovery reopens without a physical replug. */
+	KUNIT_EXPECT_EQ(test,
+			cd321x_pm_notifications(&pm, true, false, false,
+						1000 + CD321X_LINK_WINDOW_MS),
+			CD321X_PM_FAULT_ACCEPTED);
+	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 1U);
+	KUNIT_EXPECT_EQ(test, pm.link_window_ms, 1000U + CD321X_LINK_WINDOW_MS);
+
+	/* Partial consumption also refills after a quiet window, including across wrap. */
+	cd321x_pm_new_connection(&pm);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, UINT_MAX - 10000));
+	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 1U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, CD321X_LINK_WINDOW_MS - 10002));
+	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 2U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_link_event(&pm, CD321X_LINK_WINDOW_MS - 10001));
+	KUNIT_EXPECT_EQ(test, pm.link_events_left, CD321X_LINK_EVENTS - 1U);
 }
 
 static void cd321x_dp_send_test(struct kunit *test)
@@ -1060,9 +1127,35 @@ static void cd321x_dp_send_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, irq, false), CD321X_DP_SEND);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(irq, hpd, false), CD321X_DP_SEND);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, 0, false), CD321X_DP_SEND);
-	/* An HPD pulse is sent once, as an edge if the route holds IRQ_HPD. */
-	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, irq, true), CD321X_DP_SEND);
+	/* A coalesced HPD drop/rise replays HPD low first, then high. */
+	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, hpd, true), CD321X_DP_SEND_EDGE);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(irq, irq, true), CD321X_DP_SEND_EDGE);
+}
+
+static void cd321x_dp_sid_coalesced_hpd_low_test(struct kunit *test)
+{
+	const u32 hpd = DP_STATUS_HPD_STATE | DP_STATUS_CON_UFP_D;
+	const u32 irq = hpd | DP_STATUS_IRQ_HPD;
+	const u32 multi = hpd | DP_STATUS_PREFER_MULTI_FUNC;
+
+	/* Polled SN201202x with unchanged HPD-high status replays HPD low. */
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, irq, hpd));
+	/* IRQ-driven ports see the low level directly; initial attach does not replay. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(false, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, false, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, false, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, false, hpd, hpd));
+	/* Prior HPD low, active IRQ_HPD, or non-HPD status changes are not coalesced drops. */
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, 0, hpd));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, 0));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, irq));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, multi));
 }
 
 /* Probe joins the same timed series, without making the port usable early. */
@@ -1109,6 +1202,7 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_success_does_not_refill_link_budget_test),
 	KUNIT_CASE(cd321x_link_event_init_and_remove_test),
 	KUNIT_CASE(cd321x_link_event_suspend_and_rearm_test),
+	KUNIT_CASE(cd321x_link_event_window_refill_test),
 	KUNIT_CASE(cd321x_healthy_resume_keeps_connection_test),
 	KUNIT_CASE(cd321x_failed_resume_forces_reconnect_test),
 	KUNIT_CASE(cd321x_stale_recovery_keeps_reconnect_test),
@@ -1135,7 +1229,9 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_held_mux_other_failure_test),
 	KUNIT_CASE(cd321x_display_taken_test),
 	KUNIT_CASE(cd321x_dp_send_test),
+	KUNIT_CASE(cd321x_dp_sid_coalesced_hpd_low_test),
 	KUNIT_CASE(cd321x_restore_ignores_fault_budget_test),
+	KUNIT_CASE(cd321x_reset_by_driver_test),
 	{}
 };
 

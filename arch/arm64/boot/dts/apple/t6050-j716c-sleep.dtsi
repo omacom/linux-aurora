@@ -77,6 +77,8 @@
 				   <&aop_spmi0>;
 		/* SEP's, PMP0's, SIO's and the DCP's DART, stopped in the sleep's last steps */
 		apple,sleep-darts = <&sep_dart>, <&pmp0_dart>, <&sio_dart>, <&dcp_dart>;
+		/* The encoders' system domains: lowered at the entry when left on with no user */
+		apple,entry-off-domains = <&ps_venc0_sys>, <&ps_venc1_sys>;
 		/* The N1's host: its link is shut down for the sleep and brought back after it */
 		apple,radio-pcie = <&pcie0>;
 		apple,pinctrl = <&pinctrl_ap>;
@@ -96,28 +98,11 @@
 };
 
 /*
- * Abbey's counter and alarm layout match the J716c hardware description. The
- * generation 4 SPMI controller has no Linux PMU alarm IRQ yet; enabling the RTC
- * alone does not qualify the platform wake route or deep sleep.
+ * MagSafe's PD controller (t6050-magsafe.dtsi) is separate from all three USB-C data ports.
+ * It stays off until t6050-j716c-sleep-devices.dtsi enables it with the sleep.
  */
-&pmu {
-	pmu_rtc: rtc {
-		compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
-		nvmem-cells = <&rtc_offset>;
-		nvmem-cell-names = "rtc_offset";
-		wakeup-source;
-		status = "okay";
-	};
-};
-
-/* MagSafe's controller is separate from all three USB-C data ports. */
-&nub_spmi_a0 {
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-		status = "disabled";
-	};
+&hpm5 {
+	status = "disabled";
 };
 
 /* Split the two ASC mailboxes from their coprocessor banks for later use. */
@@ -171,10 +156,5 @@
 	/delete-property/ interrupts;
 	dma-channels = <128>;
 	mboxes = <&sio_mbox>;
-	status = "disabled";
-};
-
-&sio_dart {
-	power-domains = <&ps_sio_cpu>;
 	status = "disabled";
 };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * KUnit tests for the Apple AON PTD battery readout: record placement, the
+ * KUnit tests for the Apple AON PTD record readout: record placement, the
  * stable two-read sample and the unit conversions. No hardware is needed.
  *
  * Included by apple-aon-ptd-hwmon.c.
@@ -8,40 +8,92 @@
 
 #include <kunit/test.h>
 
-static void apple_ptd_test_record_offset(struct kunit *test)
+static void apple_ptd_test_record_layout(struct kunit *test)
 {
-	u32 off = 0;
+	struct apple_ptd_record battery = { PTD_BATT_ID, 1, 0x3fc, 4 };
+	struct apple_ptd_record budget = { PTD_BUDGET_ID, 1, 0x3fb, 1 };
 
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x12, 4,
-						      0x4000, &off), 0);
-	KUNIT_EXPECT_EQ(test, off, 0x120);
-
-	/* The record may end exactly at the end of the window. */
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x3fc, 4,
-						      0x4000, &off), 0);
-	KUNIT_EXPECT_EQ(test, off, 0x3fc0);
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, NULL, 0x4000), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(&battery, NULL, 0x4000), 0);
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budget, 0x3fc0), 0);
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(&battery, &budget, 0x4000), 0);
+	budget.start = battery.start;
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(&battery, &budget, 0x4000), -EINVAL);
+	budget.start += 3;
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(&battery, &budget, 0x4000), -EINVAL);
+	budget.start++;
+	KUNIT_EXPECT_EQ(test, apple_ptd_validate(&battery, &budget, 0x4010), 0);
 }
 
 static void apple_ptd_test_record_rejects(struct kunit *test)
 {
-	u32 off = 0xdead;
+	const struct apple_ptd_record rows[] = {
+		{ PTD_BATT_ID + 1, 1, 0x12, 4 },
+		{ PTD_BATT_ID, 2, 0x12, 4 },
+		{ PTD_BATT_ID, 1, 0x12, 3 },
+		{ PTD_BATT_ID, 1, 0x3fd, 4 },
+		{ PTD_BATT_ID, 1, U32_MAX - 1, 4 },
+		{ PTD_BATT_ID, 1, 0x12, U32_MAX },
+	};
+	const struct apple_ptd_record budgets[] = {
+		{ PTD_BATT_ID, 1, 0x100, 1 },
+		{ PTD_BUDGET_ID, 2, 0x100, 1 },
+		{ PTD_BUDGET_ID, 1, 0x100, 0 },
+		{ PTD_BUDGET_ID, 1, 0x100, 2 },
+		{ PTD_BUDGET_ID, 1, 0x400, 1 },
+		{ PTD_BUDGET_ID, 1, U32_MAX, 1 },
+	};
+	unsigned int i;
 
-	/* Another record or another layout version: not ours. */
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID + 1, 1, 0x12, 4,
-						      0x4000, &off), -ENODEV);
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 2, 0x12, 4,
-						      0x4000, &off), -ENODEV);
-	/* Too short for the words we read. */
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x12, 3,
-						      0x4000, &off), -EINVAL);
-	/* Past the end of the peek window, including u32 wrap-around. */
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x3fd, 4,
-						      0x4000, &off), -EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0xfffffffe, 4,
-						      0x4000, &off), -EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x12, 0xffffffff,
-						      0x4000, &off), -EINVAL);
-	KUNIT_EXPECT_EQ(test, off, 0xdead);
+	for (i = 0; i < ARRAY_SIZE(rows); i++)
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&rows[i], NULL, 0x4000), -EINVAL);
+	for (i = 0; i < ARRAY_SIZE(budgets); i++)
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budgets[i], 0x4000), -EINVAL);
+#ifdef CONFIG_PHYS_ADDR_T_64BIT
+	{
+		const struct apple_ptd_record batt_hi = { PTD_BATT_ID, 1, 0x10000000, 4 };
+		const struct apple_ptd_record batt_wrap = { PTD_BATT_ID, 1, 0x10000001, 4 };
+		const struct apple_ptd_record batt_max = { PTD_BATT_ID, 1, 0x0fffffff, 4 };
+		const struct apple_ptd_record budg_hi = { PTD_BUDGET_ID, 1, 0x10000000, 1 };
+		const struct apple_ptd_record budg_max = { PTD_BUDGET_ID, 1, 0x0fffffff, 1 };
+
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_hi, NULL, 0x100000040ULL), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_wrap, NULL, 0x200000000ULL),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_max, NULL, 0x100000030ULL), 0);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budg_hi, 0x100000010ULL), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budg_max, 0x100000000ULL), 0);
+	}
+#endif
+}
+
+static void apple_ptd_test_budget(struct kunit *test)
+{
+	static const struct {
+		u16 raw;
+		u64 uw;
+	} cases[] = {
+		{ 0x3c00, 1000000 }, { 0x4bc0, 15500000 }, { 0x5380, 60000000 },
+		{ 0x5640, 100000000 }, { 0x3400, 250000 }, { 0x0001, 0 },
+		{ 0x0200, 30 }, { 0x7bff, 65504000000ULL },
+	};
+	const u16 invalid[] = { 0xbc00, 0x0000, 0x7c00, 0x7e00 };
+	struct apple_ptd_sample s = { .word = { 0, PTD_BUDGET_VALID } };
+	unsigned int i;
+	u64 value;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		s.word[0] = BIT_ULL(40) | cases[i].raw;
+		KUNIT_ASSERT_EQ(test, apple_ptd_budget_uw(&s, &value), 0);
+		KUNIT_EXPECT_EQ(test, value, cases[i].uw);
+	}
+	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+		s.word[0] = invalid[i];
+		KUNIT_EXPECT_EQ(test, apple_ptd_budget_uw(&s, &value), -ENODATA);
+	}
+	s.word[0] = 0x3c00;
+	s.word[1] = BIT(0);
+	KUNIT_EXPECT_EQ(test, apple_ptd_budget_uw(&s, &value), -ENODATA);
 }
 
 /* A record the producer rewrites on the first @torn reads. */
@@ -58,7 +110,7 @@ static void apple_ptd_test_read(void *ctx, struct apple_ptd_sample *out)
 	for (i = 0; i < PTD_BATT_WORDS; i++)
 		out->word[i] = 0x100 + i;
 	if (src->reads < src->torn)
-		out->word[PTD_SYS_POWER] = src->reads;
+		out->word[PTD_SYS_POWER] |= (u64)(src->reads + 1) << 32;
 	src->reads++;
 }
 
@@ -129,7 +181,8 @@ static void apple_ptd_test_uq16(struct kunit *test)
 }
 
 static struct kunit_case apple_ptd_test_cases[] = {
-	KUNIT_CASE(apple_ptd_test_record_offset),
+	KUNIT_CASE(apple_ptd_test_budget),
+	KUNIT_CASE(apple_ptd_test_record_layout),
 	KUNIT_CASE(apple_ptd_test_record_rejects),
 	KUNIT_CASE(apple_ptd_test_stable_read),
 	KUNIT_CASE(apple_ptd_test_stable_read_gives_up),

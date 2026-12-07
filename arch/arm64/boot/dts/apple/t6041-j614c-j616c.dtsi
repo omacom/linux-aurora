@@ -183,10 +183,14 @@
 		 *   per P cluster and 2 W for E.
 		 * - Hot at 120 C only reports; critical is the sochot level, after
 		 *   three samples.
+		 * - Below switch-on, the 21 backstop zones poll every 5 s so
+		 *   thermal_core coalesces their timers (round_jiffies_relative()
+		 *   only applies above 1 s); passive polling stays at 1 s once a
+		 *   zone reaches switch-on.
 		 */
 		cpu-die-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <48000>;
@@ -260,7 +264,7 @@
 
 		cpu-e0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -306,7 +310,7 @@
 
 		cpu-e1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -352,7 +356,7 @@
 
 		cpu-e2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -398,7 +402,7 @@
 
 		cpu-e3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <2000>;
@@ -444,7 +448,7 @@
 
 		cpu-p00-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -492,7 +496,7 @@
 
 		cpu-p01-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -540,7 +544,7 @@
 
 		cpu-p02-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -588,7 +592,7 @@
 
 		cpu-p03-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -636,7 +640,7 @@
 
 		cpu-p04-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -684,7 +688,7 @@
 
 		cpu-p05-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -732,7 +736,7 @@
 
 		cpu-p10-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -780,7 +784,7 @@
 
 		cpu-p11-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -828,7 +832,7 @@
 
 		cpu-p12-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -876,7 +880,7 @@
 
 		cpu-p13-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -924,7 +928,7 @@
 
 		cpu-p14-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -972,7 +976,7 @@
 
 		cpu-p15-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			integral-time-constant-ms = <20000>;
 			critical-samples = <3>;
 			sustainable-power = <24000>;
@@ -1027,7 +1031,7 @@
 		 */
 		gpu0-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 23>;	/* Tg05 */
 
@@ -1087,7 +1091,7 @@
 
 		gpu1-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 39>;	/* Tg1V */
 
@@ -1147,7 +1151,7 @@
 
 		gpu2-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 46>;	/* Tg2Q */
 
@@ -1207,7 +1211,7 @@
 
 		gpu3-thermal {
 			polling-delay-passive = <1000>;
-			polling-delay = <1000>;
+			polling-delay = <5000>;
 			critical-samples = <3>;
 			thermal-sensors = <&smc_hwmon 54>;	/* Tg3q */
 
@@ -1280,12 +1284,6 @@
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-	};
 };
 
 &smc_mbox {
@@ -1689,6 +1687,14 @@
 
 	multi-touch {
 		apple,power-method = <2>;
+		/* Touch states and path IDs (1/2/5/6 hover/approach, 3/4 touching). */
+		apple,touch-states;
+		/*
+		 * Fingers reach a tool area of ~1010 (J616c records); hand classes
+		 * (6, 7, 8, 12) past 1100 on two reports, or any surface contact
+		 * past 2200 at once, mark a palm.
+		 */
+		apple,palm-tool-area = <1100 2200>;
 	};
 
 	keyboard: keyboard {
@@ -1721,6 +1727,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	pcie0: pcie@1cb0000000 {
@@ -1850,12 +1857,12 @@
 &t6041_sleep {
 	apple,apcie = <&pcie0>;
 	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
-	status = "okay";
 };
 
 &dcp {
 	apple,sleep-host-stop;
 	apple,display-power = <&dcp_power>;
+	apple,camera-indicator-surface = <3>;
 	clocks = <&clk_disp0>;
 	phandle = <&dcp>;
 
@@ -2728,31 +2735,17 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;
 	/* ADT isp0 cam-connections-scheme */
 	apple,cam-connections-scheme = <0x10>;
+	apple,center-stage;
 	status = "okay";
-
-	/* The front camera, an IMX958: firmware configuration 5. */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720 */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";
@@ -2853,13 +2846,19 @@
  * DisplayPort/HDMI audio, as on the M4 Pro boards (t6040-j616s-dpaudio.dtsi).
  * The J614c's ADT has the J616s's: dcpext0's audio is dp-audio1 (SIO DMA
  * channel 0x66) and dcpext1's is dp-audio2 (0x68). The PMGR has DPA1
- * (0x238) and DPA2 (0x240) under the shared DPA_P power state.
+ * (0x238) and DPA2 (0x240) under the shared DPA_P power state. dcpext2's
+ * audio is dp-audio3 (0x6a) with DPA3 (0x248) under DPA_P, read from the
+ * J616c ADT.
  */
 &ps_dpa1 {
 	status = "okay";
 };
 
 &ps_dpa2 {
+	status = "okay";
+};
+
+&ps_dpa3 {
 	status = "okay";
 };
 
@@ -2901,6 +2900,25 @@
 			};
 		};
 	};
+
+	dpaudio3: audio-controller-3 {
+		compatible = "apple,t6041-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6a>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa3>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio3_dcpext: endpoint {
+					remote-endpoint = <&dcpext2_audio>;
+				};
+			};
+		};
+	};
 };
 
 &dcpext0 {
@@ -2931,6 +2949,20 @@
 	};
 };
 
+&dcpext2 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext2_audio: endpoint {
+				remote-endpoint = <&dpaudio3_dcpext>;
+			};
+		};
+	};
+};
+
 /* Both JPEG engines, as on the M4 Pro boards; they have no board wiring. */
 &ps_jpg {
 	status = "okay";
@@ -2951,3 +2983,13 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports, as on the J614s/J616s: typec0 (left back, hpm0,
+ * ACIO0), typec1 (left front, hpm1, ACIO1) and typec2 (right, hpm2, ACIO2). The J616c ADT pairs
+ * them by hpm0-2's acio-parent and acio0-2's atc-phy-parent, and its acio0-2, acio-cpu0-2,
+ * dart-acio0-2, apciec0-2 and dart-apciec0-2 equal the J616s's (and the J614c's). The routers'
+ * LSTX pins are in the AOP pin controller, which the HDMI display gate enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

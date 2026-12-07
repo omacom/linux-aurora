@@ -5,6 +5,8 @@ obj-$(CONFIG_SND_SOC_APPLE_AOP_AUDIO)	+= snd-soc-aop.o
 
 snd-soc-t8152-aop-audio-y	:= t8152_aop_audio.o
 obj-$(CONFIG_SND_SOC_APPLE_T8152_AOP_AUDIO)	+= snd-soc-t8152-aop-audio.o
+# aop_lid.rs is built into both modules; its KUnit suite runs from snd-soc-aop.
+RUSTFLAGS_t8152_aop_audio.o += --cfg aop_lid_shared
 
 snd-soc-apple-mca-y	:= mca.o
 

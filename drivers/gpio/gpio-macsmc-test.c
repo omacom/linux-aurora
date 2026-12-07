@@ -444,6 +444,43 @@ static void macsmc_gpio_test_pcio_outputs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 0, 0), -EBUSY);
 }
 
+static int macsmc_gpio_test_trailing_key(struct apple_smc *smc, int index,
+					 smc_key *key)
+{
+	if (index < 0 || index >= smc->key_count)
+		return -EINVAL;
+
+	if (index == 8) {
+		*key = _SMC_KEY("gP00");
+		return 0;
+	}
+	if (index == 9) {
+		*key = _SMC_KEY("gP01");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+/* GPIO keys at the end of the SMC key table must not query past key_count. */
+static void macsmc_gpio_test_valid_mask_trailing_keys(struct kunit *test)
+{
+	struct macsmc_gpio_test *ctx = macsmc_gpio_test_alloc(test, "gpio", NULL);
+	struct gpio_chip *gc = &ctx->smcgp->gc;
+	unsigned int i, valid = 0;
+
+	kunit_activate_static_stub(test, macsmc_gpio_get_key_by_index,
+				   macsmc_gpio_test_trailing_key);
+	ctx->smc.key_count = 10;
+	ctx->smcgp->first_index = 8;
+
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false, false);
+	for (i = 0; i < MAX_GPIO; i++)
+		valid += gpiochip_line_is_valid(gc, i);
+	KUNIT_EXPECT_EQ(test, valid, 2);
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 0));
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 1));
+}
+
 static struct kunit_case macsmc_gpio_test_cases[] = {
 	KUNIT_CASE(macsmc_gpio_test_key_name),
 	KUNIT_CASE(macsmc_gpio_test_key_nr),
@@ -453,6 +490,7 @@ static struct kunit_case macsmc_gpio_test_cases[] = {
 	KUNIT_CASE(macsmc_gpio_test_output_template),
 	KUNIT_CASE(macsmc_gpio_test_j700_pcio),
 	KUNIT_CASE(macsmc_gpio_test_valid_mask),
+	KUNIT_CASE(macsmc_gpio_test_valid_mask_trailing_keys),
 	KUNIT_CASE(macsmc_gpio_test_pcio_template_not_j700),
 	KUNIT_CASE(macsmc_gpio_test_template_errors),
 	KUNIT_CASE(macsmc_gpio_test_pcio_outputs),

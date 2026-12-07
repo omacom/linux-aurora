@@ -134,7 +134,8 @@ struct apple_mbox_hw {
     bool is_ascwrap_v8, counted_fifo, has_irq_controls; unsigned i2a_control;
 };
 struct apple_mbox {
-    void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock;
+    void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock, rx_hw_lock;
+    struct apple_mbox_msg rx_deferred; bool rx_deferred_valid;
     void (*rx)(struct apple_mbox *, struct apple_mbox_msg, void *); void *cookie;
 };
 static struct device_node parent, node = { &parent };
@@ -144,7 +145,7 @@ static struct apple_mbox_hw hw;
 static struct apple_mbox mbox;
 static int apple_sleep_coprocs_lock;
 static void *apple_sleep;
-static bool apple_sleep_external_commit;
+static bool apple_sleep_external_commit, sep_dev_disable;
 static struct {
     struct device *dev; int (*stop)(void *); void *data;
 } apple_sleep_enclave;
@@ -162,6 +163,7 @@ static ktime_t now;
 static bool (*sep_pm_told)(void);
 static bool yes(void) { return true; }
 static bool no(void) { return false; }
+static bool apple_sleep_sep_dev_disable(void) { return sep_dev_disable; }
 static bool pm_suspend_via_firmware(void) { return firmware; }
 static bool pm_resume_via_firmware(void) { return real_wake; }
 static bool is_kernel_in_hyp_mode(void) { return hyp; }
@@ -203,6 +205,8 @@ static void lock_rx(void) {
 static void unlock_rx(void) { assert(lock_depth == 1); lock_depth--; message_in_lock = false; }
 #define spin_lock_irqsave(lock, flags) do { (flags) = 0; lock_rx(); } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); unlock_rx(); } while (0)
+#define raw_spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 static void foreign_rx(struct apple_mbox *m, struct apple_mbox_msg msg, void *cookie) {
     assert(cookie == &device); ++forwarded;
 }
@@ -260,6 +264,7 @@ void fixture(void) {
     mbox = (struct apple_mbox){ .regs = &hw, .hw = &hw, .rx = foreign_rx, .cookie = &device };
     config_enabled = hyp = sep_pm_suspending = dart_present = dart_ready = map_ok = true;
     firmware = tx_ready = true; apple_sleep = &device; apple_sleep_external_commit = false;
+    sep_dev_disable = false;
     real_wake = pending_wake = late_wake = sleep_refuse_before_send = false;
     domain_error = property_error = address_error = read_error = gate_after = reads = 0;
     put_refs = maps = unmaps = lookups = prepares = restores = sends = closes = 0;
@@ -406,6 +411,13 @@ static void test_sent(void) {
     assert(closes == 1 && sep_pm_commit.gate_valid && sep_pm_commit.gate_ret == -ETIMEDOUT);
     /* An enclave that gates without ever setting DEV_DISABLE (M1): its actual state at 0. */
     fixture(); assert(stage() == 0); reply(0); close_gate = 0; actual_gate = 1;
+    assert(sep_pm_commit_stop(&sep_pm_commit) == 0);
+    assert(closes == 1 && sep_pm_commit.gate_valid && !sep_pm_commit.gate_ret);
+    /* One that does set it (T6020): its actual state at 0 is not enough, DEV_DISABLE is. */
+    fixture(); assert(stage() == 0); reply(0); close_gate = 0; actual_gate = 1;
+    sep_dev_disable = true; expect_stop_fatal("did not gate after send: -110");
+    assert(closes == 1 && sep_pm_commit.gate_valid && sep_pm_commit.gate_ret == -ETIMEDOUT);
+    fixture(); assert(stage() == 0); reply(0); sep_dev_disable = true;
     assert(sep_pm_commit_stop(&sep_pm_commit) == 0);
     assert(closes == 1 && sep_pm_commit.gate_valid && !sep_pm_commit.gate_ret);
 

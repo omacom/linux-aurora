@@ -20,6 +20,7 @@
 &wifi0 {
 	compatible = "pci14e4,4434";
 	brcm,board-type = "apple,canary";
+	wakeup-source;
 };
 
 &bluetooth0 {
@@ -129,3 +130,56 @@
 #include "t6021-peripherals.dtsi"
 
 #include "t6021-j475c-peripherals.dtsi"
+
+/*
+ * Align disabled dcpext2/dcpext3 blocks with sibling t6021-display2.dtsi and
+ * t6022-j475d.dts over the four rear Thunderbolt ports (atcphy0..3 and
+ * atcphy0..3_xbar, crossbar states 4 and 6). Both DCPs remain disabled.
+ */
+/ {
+	clk_dispext2: clock-dispext2 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext2";
+	};
+
+	clk_dispext3: clock-dispext3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "clk_dispext3";
+	};
+};
+
+&m2_dcpext2 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1220>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	clocks = <&clk_dispext2>;
+	apple,connector-type = "USB-C";
+	apple,dptx-phy = <1>;
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <4 4 4 4>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+};
+
+&m2_dcpext3 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1228>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	clocks = <&clk_dispext3>;
+	apple,connector-type = "USB-C";
+	apple,dptx-phy = <1>;
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3";
+	apple,typec-mux-indices = <6 6 6 6>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+};
