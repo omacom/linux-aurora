@@ -3163,8 +3163,14 @@ impl Queue {
             && self.replays.len == 0
             && !self.quarantined
             && !self.awaiting_witness;
-        let parent_class = m5_board
-            .map(|board| crate::g17::fw::m5::compute::parent_dependency(board, parent_retired));
+        let parent_class = m5_board.map(|board| {
+            use crate::g17::fw::m5::compute::{parent_dependency, COMPUTE_PIPELINED_DEPENDENCY};
+            if kick_parent == crate::g17::fw::kick::KickTimestamp::ZERO {
+                COMPUTE_PIPELINED_DEPENDENCY
+            } else {
+                parent_dependency(board, parent_retired)
+            }
+        });
         let multi_channel = m5_board.is_some_and(crate::g17::fw::m5::compute::multi_channel);
         let (m5_ordinal, m5_object_ids) = if multi_channel {
             packet.context.next_compute_identity()
