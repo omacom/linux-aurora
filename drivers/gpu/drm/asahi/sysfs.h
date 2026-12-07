@@ -27,6 +27,10 @@ struct asahi_qualified_stats {
 	u64 achieved_frequency_hz;
 	u32 busy_status;
 	u32 util_source;
+	u32 power_status;
+	u32 power_mw;
+	u32 temp_status;
+	s32 temp_mc;
 };
 
 typedef void (*asahi_stats_read_fn)(const void *snapshot, struct asahi_qualified_stats *out);

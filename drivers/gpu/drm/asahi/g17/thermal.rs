@@ -242,6 +242,19 @@ fn zone_temperature_mc(_provider: &SensorProvider, name: &CStr) -> Option<i32> {
         .filter(|temp| (0..=125_000).contains(temp))
 }
 
+/// Measured SoC hotspot temperature in milli-C, or None when neither measured
+/// hotspot zone is readable. Unlike [`hotspot_temperature_mc`], this never
+/// synthesizes a reading from a GPU die sensor plus a fixed offset, so
+/// telemetry/hwmon surfaces report unavailable when no measured hotspot exists.
+pub(crate) fn measured_hotspot_temperature_mc() -> Option<i32> {
+    let provider = SensorProvider::acquire()?;
+    if hotspot_fans_only() {
+        return zone_temperature_mc(&provider, SOC_DIE_ZONE);
+    }
+    zone_temperature_mc(&provider, J714_HOTSPOT_ZONE)
+        .or_else(|| zone_temperature_mc(&provider, SOC_DIE_ZONE))
+}
+
 /// SoC hotspot temperature in milli-C (the hottest GPU die sensor plus its offset when the hotspot
 /// cannot be read), or None when no sensor can be read. Called without driver locks held: zone
 /// lookups and sensor reads may sleep.

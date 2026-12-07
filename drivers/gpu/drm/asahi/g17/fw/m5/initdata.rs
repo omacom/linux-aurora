@@ -2659,6 +2659,13 @@ impl Graph {
     pub(crate) fn is_common26(&self) -> bool {
         self.profile.is_common26()
     }
+
+    /// Whether the GPU power word of the shared power-policy block can be read
+    /// (`InitData::m5_gpu_power_mw`). Its place is known for the M5 Pro build only, not for
+    /// the common 26A428 interface (J813), so power is unsupported there.
+    pub(crate) fn reports_gpu_power(&self) -> bool {
+        !self.is_common26()
+    }
 }
 
 /// Encode the common primary status-B span: status B, status config and the gap to status A. The

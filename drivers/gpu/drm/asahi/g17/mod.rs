@@ -2407,9 +2407,10 @@ impl Gpu {
         )?;
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
-                qualified_reader: Some(crate::stats::QualifiedReader::G17(stats::Reader(
+                qualified_reader: Some(crate::stats::QualifiedReader::G17(stats::Reader::new(
                     shared.clone(),
                     frequencies,
+                    shared.m5_board.is_some_and(|board| board.graph.reports_gpu_power()),
                 ))),
                 ..Default::default()
             },

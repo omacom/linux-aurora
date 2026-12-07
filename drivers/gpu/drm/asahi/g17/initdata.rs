@@ -2157,8 +2157,7 @@ impl InitData {
     /// M5 only: the GPU's current power draw in mW, as the firmware's power controller reports it
     /// (integer word of the shared power-policy block).
     pub(super) fn m5_gpu_power_mw(&self) -> Result<u32> {
-        // The power word's place is the M5 Pro build's.
-        if !self.m5 || self.graph.is_common26() { return Err(EINVAL); }
+        if !self.m5 || !self.graph.reports_gpu_power() { return Err(EINVAL); }
         Ok(self.object(self.bundle)?
             .word(self.graph.shared.policy + super::thermal::POLICY_GPU_POWER)?
             .load(Ordering::Relaxed))

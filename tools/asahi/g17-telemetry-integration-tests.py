@@ -102,9 +102,11 @@ mod g17 {
             pub slots:RefCell<[[[u32;18];8];2]>,
             pub m5:bool,
             pub v26b123:bool,
+            pub power_mw:Option<u32>,
         }
         impl InitData {
-            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false, v26b123:false } }
+            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false, power_mw:None, v26b123:false } }
+            pub fn m5_gpu_power_mw(&self)->Result<u32> { self.power_mw.ok_or(-22) }
             INITDATA_FAMILY
             pub fn push(&self,role:Role,words:[u32;18]) {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -147,7 +149,15 @@ mod g17 {
     impl State {
         fn lock(&self)->std::sync::MutexGuard<'_,Option<Box<Firmware>>> { self.0.lock().unwrap() }
     }
-    struct Variant { graph:fw::variant::InitGraph, telemetry_protocol:telemetry::Protocol }
+    mod thermal {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        pub static HOTSPOT: AtomicI32 = AtomicI32::new(i32::MIN);
+        pub fn measured_hotspot_temperature_mc() -> Option<i32> {
+            let v = HOTSPOT.load(Ordering::Relaxed);
+            (v != i32::MIN).then_some(v)
+        }
+    }
+    struct Variant { graph:fw::variant::InitGraph, telemetry_protocol:telemetry::Protocol, m5_commands:bool }
     struct Shared { state:State, dev:crate::device::Device, variant:Variant, crashed:std::sync::atomic::AtomicBool }
     mod reports;
 '''
@@ -161,12 +171,22 @@ RUST_TESTS = r'''
 
     fn reader_with(graph:fw::variant::InitGraph,protocol:telemetry::Protocol,frequencies:Option<stats::StateFrequencies>)->stats::Reader {
         let max_pstate=frequencies.as_ref().map_or(0,stats::StateFrequencies::max_pstate);
-        stats::Reader(std::sync::Arc::new(Shared {
+        stats::Reader::new(std::sync::Arc::new(Shared {
             state:State(std::sync::Mutex::new(Some(Box::new(Firmware {
                 rings:channel::Rings::new(graph,protocol,max_pstate).unwrap(),
                 init:initdata::InitData::new(),powered:true,epoch:0,recovery:Recovery(false),
-            })))),dev:crate::device::Device,variant:Variant { graph, telemetry_protocol:protocol },crashed:false.into(),
-        }),frequencies)
+            })))),dev:crate::device::Device,variant:Variant { graph, telemetry_protocol:protocol, m5_commands:false },crashed:false.into(),
+        }),frequencies,false)
+    }
+
+    fn m5_reader(power_layout:bool)->stats::Reader {
+        use fw::variant::InitGraph;
+        stats::Reader::new(std::sync::Arc::new(Shared {
+            state:State(std::sync::Mutex::new(Some(Box::new(Firmware {
+                rings:channel::Rings::new(InitGraph::G17P,telemetry::Protocol::PSTATE_8MS,13).unwrap(),
+                init:initdata::InitData::new(),powered:true,epoch:0,recovery:Recovery(false),
+            })))),dev:crate::device::Device,variant:Variant { graph:InitGraph::G17P, telemetry_protocol:telemetry::Protocol::PSTATE_8MS, m5_commands:true },crashed:false.into(),
+        }),None,power_layout)
     }
 
     fn reader(graph:fw::variant::InitGraph)->stats::Reader {
@@ -511,7 +531,7 @@ RUST_TESTS = r'''
         init.push(Secondary,HIST_ACTIVE);
         let shared=std::sync::Arc::new(Shared { state:State(std::sync::Mutex::new(Some(Box::new(Firmware {
             rings,init:initdata::InitData::new(),powered:true,epoch:0,recovery:Recovery(false),
-        })))),dev,variant:Variant { graph, telemetry_protocol:telemetry::Protocol::PSTATE_16MS },crashed:false.into() });
+        })))),dev,variant:Variant { graph, telemetry_protocol:telemetry::Protocol::PSTATE_16MS, m5_commands:false },crashed:false.into() });
         let view=reports::View(shared.clone());
         struct View<'a>(&'a reports::View);
         impl std::fmt::Display for View<'_> {
@@ -633,6 +653,48 @@ RUST_TESTS = r'''
         rings.drain_statistics(&dev,&init,Primary);
         assert_eq!(rings.read_statistics(1).pstate_status,telemetry::UNAVAILABLE);
     }
+
+    #[test]
+    fn m5_reader_exposes_power_and_hotspot_while_non_m5_marks_unsupported() {
+        use {fw::variant::InitGraph,std::sync::atomic::Ordering::Relaxed};
+        let non_m5=reader(InitGraph::G17P);
+        let non_m5_view=non_m5.read();
+        assert_eq!(non_m5_view.power_status,telemetry::UNSUPPORTED);
+        assert_eq!(non_m5_view.temp_status,telemetry::UNSUPPORTED);
+
+        let m5=m5_reader(true);
+        m5.0.state.lock().as_mut().unwrap().init.power_mw=Some(42150);
+        thermal::HOTSPOT.store(54321,Relaxed);
+        NOW.with(|now| now.set(1_000_000_000));
+        let view=m5.read();
+        assert_eq!(view.power_status,telemetry::VALID);
+        assert_eq!(view.power_mw,42150);
+        assert_eq!(view.temp_status,telemetry::VALID);
+        assert_eq!(view.temp_mc,54321);
+        thermal::HOTSPOT.store(i32::MIN,Relaxed);
+    }
+
+    #[test]
+    fn m5_power_unsupported_by_layout_differs_from_temporarily_unavailable() {
+        // A layout with the power word but no reading yet: supported, temporarily unavailable
+        // (the hwmon attribute exists and returns -ENODATA).
+        let pending=m5_reader(true);
+        let view=pending.read();
+        assert_eq!(view.power_status,telemetry::UNAVAILABLE);
+        assert_eq!(view.power_mw,0);
+        // The common26 layout: unsupported (the hwmon attribute is hidden), even if a word
+        // were readable, and with the firmware detached.
+        let common26=m5_reader(false);
+        common26.0.state.lock().as_mut().unwrap().init.power_mw=Some(42150);
+        let view=common26.read();
+        assert_eq!(view.power_status,telemetry::UNSUPPORTED);
+        assert_eq!(view.power_mw,0);
+        *common26.0.state.lock()=None;
+        assert_eq!(common26.read().power_status,telemetry::UNSUPPORTED);
+        *pending.0.state.lock()=None;
+        assert_eq!(pending.read().power_status,telemetry::UNAVAILABLE);
+    }
+
     #[test]
     fn v26b123_admits_statistics_tag_32_without_quarantine() {
         use {channel::Rings,fw::variant::InitGraph,Role::*};
@@ -666,13 +728,41 @@ C_HEADER = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+typedef int32_t s32;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define IS_REACHABLE(x) 1
+#define ENODATA 61
+#define EOPNOTSUPP 95
+typedef unsigned short umode_t;
+typedef long long ktime_t;
+static ktime_t fake_now=1;
+static ktime_t ktime_get(void) { return fake_now; }
+#define ktime_sub(a,b) ((a)-(b))
+struct mutex { int unused; };
+#define mutex_init(m) ((void)(m))
+#define mutex_destroy(m) ((void)(m))
+enum hwmon_sensor_types { hwmon_temp, hwmon_power };
+enum { hwmon_temp_input, hwmon_temp_label };
+enum { hwmon_power_input, hwmon_power_average, hwmon_power_label };
 #define PAGE_SIZE 4096
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(ptr,type,member) ((type*)((char*)(ptr)-offsetof(type,member)))
-struct device {};
+struct device { void *drvdata; };
+static struct device hwmon_dev;
+static int hwmon_registered, hwmon_unregistered;
+static const int asahi_hwmon_chip;
+static const void *const asahi_hwmon_groups[1];
+static struct device *hwmon_device_register_with_info(struct device *dev,const char *name,void *drvdata,
+                                                      const int *chip,const void *const *groups) {
+    (void)dev;(void)name;(void)chip;(void)groups;
+    hwmon_dev.drvdata=drvdata;hwmon_registered++;return &hwmon_dev;
+}
+static void hwmon_device_unregister(struct device *dev) { (void)dev; hwmon_unregistered++; }
+static void *dev_get_drvdata(struct device *dev) { return dev->drvdata; }
+#define IS_ERR(p) 0
+#define dev_warn(...) ((void)0)
 struct device_attribute {
     struct { const char *name; unsigned mode; } attr;
     ssize_t (*show)(struct device*,struct device_attribute*,char*);
@@ -802,6 +892,16 @@ int main(void) {
     current=(struct asahi_qualified_stats){.util_status=1,.pstate_status=1,.pstate=6,.busy_status=2,.busy_ns=77};
     agx_stats_show(NULL,&stats.attr,now);
     assert(strstr(now,"busy_ns stale\n") && !strstr(now,"busy_ns 77"));
+    /* M5: valid power and hotspot temperature appear in agx_stats. */
+    current=(struct asahi_qualified_stats){.util_status=1,.pstate_status=1,.pstate=13,.achieved_frequency_hz=1620000000,
+                                          .power_status=1,.power_mw=42150,.temp_status=1,.temp_mc=54321};
+    agx_stats_show(NULL,&stats.attr,now);
+    assert(strstr(now,"power_mw 42150\n"));
+    assert(strstr(now,"hotspot_temperature_mc 54321\n"));
+    current.power_status=3;current.temp_status=3;
+    agx_stats_show(NULL,&stats.attr,now);
+    assert(strstr(now,"power_mw unsupported\n"));
+    assert(strstr(now,"hotspot_temperature_mc unsupported\n"));
     /* G16S: pstate unsupported by firmware, utilisation still valid. */
     current=(struct asahi_qualified_stats){.util_status=1,.pstate_status=3,.tiler=30,.renderer=80,.device=57,.pstate=0,
                                           .util_samples=19,.util_host_ns=123};
@@ -846,6 +946,41 @@ int main(void) {
     fail_file=0;fail_notifier=1;created=0;
     assert(asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL)==-12);
     assert(created==0 && registered==removed);
+    fail_notifier=0;created=0;
+    /* hwmon: an unsupported capability hides its attributes; a supported one that has no
+     * reading at the moment stays visible and returns -ENODATA. */
+    long value;
+    current=(struct asahi_qualified_stats){.pstate_status=3,.power_status=3,.power_mw=42150,.temp_status=0};
+    assert(!asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL));
+    struct asahi_stats_attribute *hw=handle;
+    assert(hw->hwmon==&hwmon_dev && hwmon_dev.drvdata==hw);
+    assert(asahi_hwmon_is_visible(hw,hwmon_power,hwmon_power_input,0)==0);
+    assert(asahi_hwmon_is_visible(hw,hwmon_temp,hwmon_temp_input,0)==0444);
+    assert(asahi_hwmon_read(hw->hwmon,hwmon_temp,hwmon_temp_input,0,&value)==-ENODATA);
+    asahi_sysfs_unregister(&dev,handle);
+    assert(hwmon_unregistered==hwmon_registered);
+    current=(struct asahi_qualified_stats){.pstate_status=3,.power_status=0,.temp_status=3};
+    assert(!asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL));
+    hw=handle;
+    assert(asahi_hwmon_is_visible(hw,hwmon_power,hwmon_power_input,0)==0444);
+    assert(asahi_hwmon_is_visible(hw,hwmon_temp,hwmon_temp_input,0)==0);
+    assert(asahi_hwmon_read(hw->hwmon,hwmon_power,hwmon_power_input,0,&value)==-ENODATA);
+    /* A reading arrives; the 250 ms cache keeps the old sample until it expires. */
+    current.power_status=1;current.power_mw=42150;
+    assert(asahi_hwmon_read(hw->hwmon,hwmon_power,hwmon_power_input,0,&value)==-ENODATA);
+    fake_now+=ASAHI_HWMON_CACHE_NS;
+    assert(!asahi_hwmon_read(hw->hwmon,hwmon_power,hwmon_power_input,0,&value) && value==42150000);
+    /* No window average: power1_average does not exist. */
+    assert(asahi_hwmon_read(hw->hwmon,hwmon_power,hwmon_power_average,0,&value)==-EOPNOTSUPP);
+    asahi_sysfs_unregister(&dev,handle);
+    /* Nothing supported: no hwmon device. */
+    int before_hwmon=hwmon_registered;
+    current=(struct asahi_qualified_stats){.pstate_status=3,.power_status=3,.temp_status=3};
+    assert(!asahi_sysfs_register(&dev,&snap,1,&memory,&handle,read_stats,suspend_stats,NULL));
+    assert(hwmon_registered==before_hwmon && !((struct asahi_stats_attribute*)handle)->hwmon);
+    asahi_sysfs_unregister(&dev,handle);
+    assert(hwmon_unregistered==hwmon_registered);
+    puts("PASS: hwmon unsupported vs unavailable power and temperature");
     puts("PASS: 512 byte-identical legacy prefixes and frequency lookups, G17 capabilities, PM lifecycle and registration rollback");
 }
 '''
@@ -925,12 +1060,13 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
     header = (RUST_HEADER.replace('M5_STATISTICS_TYPES', m5_types).replace('M5_ASSERTS_GPU_POWER', m5_power)
               .replace('INITDATA_FAMILY', family))
 
-    reader_rs = ('#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n' + item(stats_rs, 'pub(crate) struct StateFrequencies')
+    reader_consts = '\n'.join(line for line in stats_rs.splitlines() if line.startswith('const HOTSPOT_'))
+    reader_rs = (reader_consts + '\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n' + item(stats_rs, 'pub(crate) struct StateFrequencies')
                  + '\n' + item(stats_rs, 'impl StateFrequencies') + '\n'
-                 + 'pub(crate) struct Reader(pub(super) Arc<Shared>, pub(super) Option<StateFrequencies>);\n'
+                 + 'pub(crate) struct Reader(pub(super) Arc<Shared>, pub(super) Option<StateFrequencies>, AtomicI32, AtomicU64, bool);\n'
                  + item(stats_rs, 'impl Reader'))
     (work / 'rings.rs').write_text(header + 'mod stats { use super::{fw::variant::InitGraph, telemetry::Readout, Shared};\n'
-                                  + 'use std::sync::{Arc,atomic::Ordering};\n' + reader_rs + '\n'
+                                  + 'use std::sync::{Arc,atomic::{AtomicI32,AtomicU64,Ordering}};\n' + reader_rs + '\n'
                                   + policy + '\n}\nmod telemetry;\nmod channel;\n' + RUST_TESTS)
     # Rust resolves child modules relative to the inline parent's directory.
     (work / 'g17').mkdir(exist_ok=True)
@@ -953,7 +1089,11 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
     pieces += [line for line in source.splitlines() if line.startswith('static DEFINE_MUTEX(asahi_limit_lock)')]
     for signature in ['static const char *asahi_stats_quality', 'static ssize_t agx_qualified_stats_show',
                       'static int asahi_stats_pm_notify', 'static ssize_t agx_stats_show',
-                      'static ssize_t gpu_mem_limit_pct_show', 'static ssize_t gpu_mem_limit_pct_store',
+                      'static ssize_t gpu_mem_limit_pct_show', 'static ssize_t gpu_mem_limit_pct_store']:
+        pieces.append(item(source, signature))
+    pieces += [line for line in source.splitlines() if line.startswith('#define ASAHI_HWMON_CACHE_NS')]
+    for signature in ['static void asahi_hwmon_sample(', 'static umode_t asahi_hwmon_is_visible(',
+                      'static int asahi_hwmon_read(', 'static void asahi_hwmon_register(',
                       'int asahi_sysfs_register(', 'void asahi_sysfs_unregister(']:
         pieces.append(item(source, signature))
     pieces.append(C_TESTS)
