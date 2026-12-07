@@ -1274,8 +1274,16 @@ mod tests {
         assert_eq!(c.source().source_status(), Ok(true));
         assert!(consumer_fwd.check().is_ok());
         assert!(consumer_rev.check().is_ok());
+        // The merged fence now leaves only the pending export to wait for.
+        let pending = super::super::sync_input::collect_coalesced(&merged).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].fence == a.fence().raw() && pending[0].status == 0);
 
         a.finish_enqueue(Err(EIO));
+        // The failure is still there once the merged fence has signalled.
+        assert!(super::super::job::fence_status(&merged) != 0);
+        let failed = super::super::sync_input::collect_coalesced(&merged).unwrap();
+        assert!(failed.iter().any(|leaf| leaf.status < 0));
         assert_eq!(a.source().published_order_key(), None);
         assert_eq!(
             consumer_fwd.check(),
