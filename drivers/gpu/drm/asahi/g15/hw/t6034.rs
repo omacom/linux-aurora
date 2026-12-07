@@ -75,20 +75,36 @@ pub(crate) const CONFIG: Config = Config {
         version: 0x07041100,
         counts: 0x0021040a,
     }],
-    // The same TEXT measured on a J514M and a J516M: one row for both boards.
-    firmware: &[FirmwareBuild {
-        name: "T6034 RTKit 2419.140.12, measured on J514M and J516M",
-        machine: None,
-        text_size: 0x64000,
-        data_size: 0x140000,
-        marker: 0x5cf28,
-        boot_filled: &[],
-        text_sha256: [
+    // Measured raw digest first, followed by the normalized macOS 14.x G15C b000 image shared
+    // by both T6034 boards (J514M and J516M).
+    firmware: &[
+        FirmwareBuild {
+            name: "T6034 RTKit 2419.140.12, measured on J514M and J516M",
+            machine: None,
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: &[],
+            text_sha256: [
                 0x4c, 0xa2, 0x4b, 0x65, 0x8f, 0x8e, 0xbe, 0x7c, 0x27, 0x37, 0x5f, 0xdf, 0x38,
                 0xe4, 0x1e, 0x5d, 0xaf, 0x86, 0x32, 0x51, 0x50, 0x77, 0xb5, 0x37, 0xca, 0x19,
                 0xe6, 0xd0, 0xdc, 0x77, 0x04, 0xb7,
-        ],
-    }],
+            ],
+        },
+        FirmwareBuild {
+            name: "macOS 14.x G15C b000 firmware (RTKit-2419.140.12, boot-filled normalized)",
+            machine: None,
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: super::t6031::BOOT_FILLED_14_G15C_B000,
+            text_sha256: [
+                0x5a, 0xef, 0x3e, 0xea, 0x32, 0x62, 0xf1, 0x86, 0x63, 0x34, 0xce, 0xfb, 0xa7,
+                0x10, 0x07, 0x8d, 0xa9, 0x98, 0xde, 0xdc, 0x12, 0x7f, 0xc3, 0x07, 0x72, 0x34,
+                0x20, 0x87, 0x0a, 0x54, 0xde, 0xfc,
+            ],
+        },
+    ],
     machine: kernel::c_str!("apple,j514m"),
     platform: super::Platform::DeviceTree,
     layout: &LAYOUT,
