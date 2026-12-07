@@ -19,10 +19,15 @@ pub(crate) const fn graphics_pointer_head(generation: u64) -> u32 {
         % GRAPHICS_POINTER_COUNT as u64) as u32
 }
 
+/// Diagnostic seed offset so generations 1..=6 immediately exercise the
+/// 24-bit stamp wrap: 0xffff_fd00 -> 0xffff_fe00 -> 0xffff_ff00 -> 0x0000_0000
+/// -> 0x0000_0100 -> 0x0000_0200 (DO NOT MERGE).
+const STAMP_WRAP_TEST_OFFSET: u64 = 0x00ff_fffc;
+
 /// Completion stamp value written by firmware into the queue's stamp word.
 /// Low byte is reserved (0); upper 24 bits wrap naturally modulo 2^24.
 pub(crate) const fn graphics_stamp_value(generation: u64) -> u32 {
-    (generation as u32).wrapping_shl(8)
+    (generation.wrapping_add(STAMP_WRAP_TEST_OFFSET) as u32).wrapping_shl(8)
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -81,10 +86,10 @@ const _: () = {
         == graphics_pointer_head(u32::MAX as u64 + 1));
     assert!((graphics_pointer_head(MAX_GRAPHICS_GENERATION - 1) + 3) % GRAPHICS_POINTER_COUNT
         == graphics_pointer_head(MAX_GRAPHICS_GENERATION));
-    assert!(graphics_stamp_value(1) == 0x100);
-    assert!(graphics_stamp_value(0x00ff_ffff) == 0xffff_ff00);
-    assert!(graphics_stamp_value(0x0100_0000) == 0);
-    assert!(graphics_stamp_value(0x0100_0001) == 0x100);
+    assert!(graphics_stamp_value(1) == 0xffff_fd00);
+    assert!(graphics_stamp_value(3) == 0xffff_ff00);
+    assert!(graphics_stamp_value(4) == 0);
+    assert!(graphics_stamp_value(5) == 0x100);
 };
 
 #[kernel::macros::kunit_tests(asahi_m5_completion)]
@@ -93,7 +98,7 @@ mod tests {
 
     #[test]
     fn wrapped_zero_stamp_retires_render_and_compute() {
-        let wrapped = graphics_stamp_value(0x0100_0000);
+        let wrapped = graphics_stamp_value(4);
         assert_eq!(wrapped, 0);
 
         let gfx = M5GraphicsCompletion {

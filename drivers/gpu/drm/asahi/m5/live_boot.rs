@@ -7,7 +7,9 @@ use super::provider::{validate_provider, ExpectedProvider, G17PAscwrapV6Role,
 use crate::{driver::AsahiDrmDevice, m5::resources::M5FirmwareMemory,
     m5::fw_msg, mmu, regs};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use crate::m5::completion::{graphics_pointer_head, MAX_GRAPHICS_GENERATION};
+use crate::m5::completion::{
+    graphics_pointer_head, graphics_stamp_value, MAX_GRAPHICS_GENERATION,
+};
 
 /// Application jobs are polled for retirement. A 1 ms step put up to a
 /// millisecond of idle GPU after every job, several per video frame.
@@ -413,6 +415,12 @@ impl M5Runtime {
                 if outer == [memory.application_outer_head(); 3]
                     && inner == [[graphics_pointer_head(generation); 3]; 2]
                     && M5FirmwareMemory::graphics_pair_complete(completion, generation) {
+                    if generation <= 8 {
+                        dev_info!(session.dev.as_ref(),
+                            "M5_STAMP_WRAP_TEST render gen={} stamp={:#010x} head={} ok\n",
+                            generation, graphics_stamp_value(generation),
+                            graphics_pointer_head(generation));
+                    }
                     dev_dbg!(session.dev.as_ref(),
                         "M5_APPLICATION generation={} completed; both queues retired\n",
                         generation);
@@ -493,6 +501,12 @@ impl M5Runtime {
                     fsleep(Delta::from_micros(APPLICATION_POLL_US));
                 }
                 if !retired { return Err(ETIMEDOUT); }
+                if dispatch && generation <= 8 {
+                    dev_info!(session.dev.as_ref(),
+                        "M5_STAMP_WRAP_TEST compute gen={} stamp={:#010x} head={} ok\n",
+                        generation, graphics_stamp_value(generation),
+                        graphics_pointer_head(generation));
+                }
                 dev_dbg!(session.dev.as_ref(),
                     "M5_APPLICATION_COMPUTE {} generation={} queue=12 outer={} status={:x?}\n",
                     if dispatch { "completed" } else { "installed" }, generation,
