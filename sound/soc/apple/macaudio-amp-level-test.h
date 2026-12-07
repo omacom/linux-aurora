@@ -123,6 +123,19 @@ static void macaudio_level_no_table(struct kunit *test)
 	}
 }
 
+/* Speaker Sense PCM detection across MCA, V/I-sensed AOP, J700 spkr-tap, and sense-less AOP */
+static void macaudio_cpu_sense_dma_names(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, macaudio_cpu_has_sense(
+		macaudio_level_test_node(test, "macaudio-kunit-cpu-mca")));
+	KUNIT_EXPECT_TRUE(test, macaudio_cpu_has_sense(
+		macaudio_level_test_node(test, "macaudio-kunit-cpu-aop-sense")));
+	KUNIT_EXPECT_TRUE(test, macaudio_cpu_has_sense(
+		macaudio_level_test_node(test, "macaudio-kunit-cpu-aop-spkr-tap")));
+	KUNIT_EXPECT_FALSE(test, macaudio_cpu_has_sense(
+		macaudio_level_test_node(test, "macaudio-kunit-cpu-aop-no-sense")));
+}
+
 static int macaudio_level_test_init(struct kunit *test)
 {
 	return of_overlay_apply_kunit(test, macaudio_kunit);
@@ -135,6 +148,7 @@ static struct kunit_case macaudio_level_cases[] = {
 	KUNIT_CASE(macaudio_levels_fixed_ceiling),
 	KUNIT_CASE(macaudio_levels_v2_only_requires_dcblocker),
 	KUNIT_CASE(macaudio_level_no_table),
+	KUNIT_CASE(macaudio_cpu_sense_dma_names),
 	{}
 };
 
