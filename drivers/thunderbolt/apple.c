@@ -236,6 +236,22 @@ static const struct apple_cio_hw apple_cio_t6030_hw = {
 };
 
 /*
+ * T6031/T6034 (M3 Max): keep the t8103 ACIO bring-up and lifecycle safeguards
+ * it has inherited so far (no MxWrap region in its DT node); only the DP IN
+ * policy switches to the M3 Max one. DP tunnels still need the root to be on
+ * apple_dpin_qualified_soc.
+ */
+static const struct apple_cio_hw apple_cio_t6031_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.psd_power_cycle = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.dp = &apple_dpin_m3_max,
+};
+
+/*
  * T8132 has the T6030 ACIO layout and MxWrap CPU block, but the CIO reconfig
  * already starts the CPU from its preloaded SRAM: RUN is never written. LSTX
  * is handed over once RTKit is up, followed by the LSTX pin. Its links can
@@ -703,6 +719,8 @@ static const struct of_device_id apple_dpin_qualified_soc[] = {
 	{ .compatible = "apple,t6020" },
 	{ .compatible = "apple,t6021" },
 	{ .compatible = "apple,t6030" },
+	/* T6034: T8122-generation ATC PHYs and the M3 Max DP IN flow. */
+	{ .compatible = "apple,t6034" },
 	{ .compatible = "apple,t8132" },
 	/* T6040/T6041 (M4 Pro/Max): M4 DP IN flow, PHY tunnel pixel clock */
 	{ .compatible = "apple,t6040" },
@@ -5073,6 +5091,10 @@ static const struct of_device_id apple_acio_match[] = {
 	{
 		.compatible = "apple,t8122-usb4-acio",
 		.data = &apple_cio_t8122_hw,
+	},
+	{
+		.compatible = "apple,t6031-usb4-acio",
+		.data = &apple_cio_t6031_hw,
 	},
 	{
 		.compatible = "apple,t6020-usb4-acio",

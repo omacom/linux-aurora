@@ -34,6 +34,19 @@ const struct apple_dpin_policy apple_dpin_m3 = {
 };
 
 /*
+ * M3 Max (T6031/T6034): the T6030 flow, without bandwidth allocation mode.
+ * Its DCP DPTX firmware never requests bandwidth through the DP IN adapter, so
+ * an allocation-mode tunnel carries none and the sink drops the stream right
+ * after the mode set.
+ */
+const struct apple_dpin_policy apple_dpin_m3_max = {
+	.flow = APPLE_DPIN_CHANGED,
+	.capacity_retry = true,
+	.defer_new_bringup = true,
+	.host_policy = TB_HOST_DP_NOTIFY | TB_HOST_DP_NO_BW_ALLOC,
+};
+
+/*
  * M4 (T8132): the M3 flow. The DP IN handshake is the t8103 one, which
  * writes only DPTX_INACTIVE (+0x0c bit 0) and polls its ACK (+0x10 bit 0),
  * gated on HPD. The DP IN interrupts are not set up (nothing handles them),

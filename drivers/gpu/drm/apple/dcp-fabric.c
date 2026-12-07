@@ -262,7 +262,7 @@ static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *rou
 	if (dcp_is_t8132_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
-	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6030"),
+	return dcp_fabric_tunnel_clock_blocked(apple_dp_tunnel_m3_soc(),
 					       route->mux_index);
 }
 
@@ -357,7 +357,7 @@ bool dcp_typec_dual_stream(void)
 bool dcp_typec_ordered_dual_stream(void)
 {
 	return dcp_fabric_ordered_dual_stream(dcp_typec_dual_stream(),
-					    of_machine_is_compatible("apple,t6030") ||
+					    apple_dp_tunnel_m3_soc() ||
 					    of_machine_is_compatible("apple,t6050"));
 }
 
@@ -522,8 +522,8 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (of_machine_is_compatible("apple,t6030") || t8132) {
+	/* A T8132 dcpext names its source (2 or 4), as T6030/T6034 do. */
+	if (apple_dp_tunnel_m3_soc() || t8132) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
 		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
@@ -2087,14 +2087,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
 		    dcp_t8142_ext(dcp)) {
 			port->preferred_route = port->owner;
@@ -2216,12 +2217,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	}
 
 	/*
-	 * Desktop 26.x has one Type-C pipeline: only a port with a sink (HPD)
-	 * takes it. A dock or cable in DP alt mode without a display behind it
-	 * would otherwise hold it against the port that has one.
+	 * Desktop 26.x, firmware 27, and 14.7 native external pipes can have
+	 * fewer Type-C pipelines than USB-C ports: only a port with a sink
+	 * (HPD) takes one. A dock or cable in DP alt mode without a display
+	 * behind it would otherwise hold a pipeline against a port that has
+	 * one.
 	 */
 	if (!port->owner && !hpd &&
 	    (route->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	     dcp_is_v14_7_external(route->dcp) ||
 	     dcp_t6041_ext_v27(route->dcp) ||
 	     dcp_t8142_ext(route->dcp))) {
 		port->applied_valid = true;
@@ -2722,11 +2726,11 @@ int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_t6041_ext_v27(dcp))
 		return dcp_direct_crossbar_link_t6050(dcp, up);
 	/*
-	 * On T6030, a T6041 firmware-27 dcpext, a T8132 dcpext and the selected
-	 * native26 pipeline, selecting a crossbar output only routes it;
-	 * link-up enables clocks.
+	 * On T6030/T6034, a T6041 firmware-27 dcpext, a T8132 dcpext and the
+	 * selected native26 pipeline, selecting a crossbar output only routes
+	 * it; link-up enables clocks.
 	 */
-	if (!of_machine_is_compatible("apple,t6030") &&
+	if (!apple_dp_tunnel_m3_soc() &&
 	    !dcp_t6041_ext_v27(dcp) &&
 	    !dcp_is_t8132_ext(dcp) && !dcp_is_ext26(dcp))
 		return 0;
@@ -2805,7 +2809,7 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 		}
 		return ret;
 	}
-	if (of_machine_is_compatible("apple,t6030") &&
+	if (apple_dp_tunnel_m3_soc() &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
 	     apple_dp_tunnel_t6030_pclk(route->mux_index,
 				      route->tunnel_dpin) < 0))

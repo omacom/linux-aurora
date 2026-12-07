@@ -12,10 +12,16 @@
 #include "t6034.dtsi"
 #include "t6034-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t6034-dcpext.dtsi"
+#include "t603x-j514m-j516m-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516m", "apple,t6034", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Max, 14 CPU cores, Nov 2023)";
+
+	chosen {
+		aurora,t6034-dispext = "1";
+	};
 };
 
 &mtp_mt {
@@ -81,9 +87,3 @@
 		status = "disabled";
 	};
 };
-
-/*
- * J516M uses the T6034 display handoff and 400 MHz disp0 boot-clock metadata
- * from t6034-dcp.dtsi, matching aura 1.0.0b18 (dcp_soc_t6034) and J514M.
- * External displays (dcpext, HDMI) are not described here yet.
- */

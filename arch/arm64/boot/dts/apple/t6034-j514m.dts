@@ -12,10 +12,16 @@
 #include "t6034.dtsi"
 #include "t6034-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t6034-dcpext.dtsi"
+#include "t603x-j514m-j516m-hdmi.dtsi"
 
 / {
 	compatible = "apple,j514m", "apple,t6034", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Max, 14 CPU cores, Nov 2023)";
+
+	chosen {
+		aurora,t6034-dispext = "1";
+	};
 };
 
 &mtp_mt {

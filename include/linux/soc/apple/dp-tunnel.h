@@ -272,6 +272,17 @@ apple_dp_tunnel_routes_port(struct device_node *connector_np)
 }
 
 /*
+ * SoCs whose DP IN tunnels run the T6030 (M3) flow: T8122-generation ATC PHYs
+ * clocking both DP IN outputs, and a crossbar that routes every output itself.
+ * T6034 has the same ATC generation.
+ */
+static inline bool apple_dp_tunnel_m3_soc(void)
+{
+	return of_machine_is_compatible("apple,t6030") ||
+	       of_machine_is_compatible("apple,t6034");
+}
+
+/*
  * DT wiring only: no DCP registration, firmware or display status.
  * Two candidates alone (e.g. j314) are single-stream. Named DPIN0/1 controls,
  * or old-DTB typecN-usb4 cell 1, must share the DP-alt crossbar (cell 0).

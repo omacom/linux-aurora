@@ -72,6 +72,7 @@ def controls(ROOT):
     struct apple_dcp;
     static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
     static bool dcp_t6041_ext_v27(const struct apple_dcp *dcp) { (void)dcp; return false; }
+    static bool __attribute__((unused)) dcp_is_v14_7_external(const struct apple_dcp *dcp) { (void)dcp; return false; }
     #define dcp_queue_typec_reconnect(dcp,delay) ((void)(dcp),(void)(delay))
     #define dev_info_once(...) ((void)0)
     #define USB_TYPEC_DP_SID 0xff01
@@ -143,8 +144,9 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
         'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
     if 'bool dcp_typec_ordered_dual_stream(void)\n{' in dcp:
-        # These scenarios are an M1/M2 Type-C port, never the native T6030 or T6050 machine.
-        available='''static bool of_machine_is_compatible(const char *compat) { assert(!strcmp(compat,"apple,t6030")||!strcmp(compat,"apple,t6050"));return false; }
+        # These scenarios are an M1/M2 Type-C port, never a native M3 or T6050 machine.
+        available='''static bool of_machine_is_compatible(const char *compat) { assert(!strcmp(compat,"apple,t6030")||!strcmp(compat,"apple,t6034")||!strcmp(compat,"apple,t6050"));return false; }
+    static bool __attribute__((unused)) apple_dp_tunnel_m3_soc(void) { return of_machine_is_compatible("apple,t6030") || of_machine_is_compatible("apple,t6034"); }
     '''+available
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')

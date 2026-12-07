@@ -282,6 +282,8 @@ struct tb_nhi_ops {
  * the request.
  */
 #define TB_HOST_DP_BW_HELD_ACK		BIT(7)
+/* The host's DPTX never requests bandwidth: keep DP tunnels out of allocation mode. */
+#define TB_HOST_DP_NO_BW_ALLOC		BIT(8)
 
 /*
  * Minimal number of vectors when we use MSI-X. Two for control channel
