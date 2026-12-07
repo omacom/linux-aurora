@@ -149,8 +149,16 @@ Description:
 		power_mw, temperature_raw
 		           Unsupported on T6040 V25G83 (M4 Pro), which is left
 		           on Protocol::NONE because it has not been measured
-		           yet; power_mw and temperature_raw are unsupported on
-		           all G16S/G17P firmwares.
+		           yet; temperature_raw is unsupported on all G16S/G17P
+		           firmwares, and power_mw on all but M5 (see below).
+
+		hotspot_temperature_mc
+		           Appended after temperature_raw. Signed integer, the
+		           SoC hotspot temperature in millidegrees Celsius, as
+		           the driver's G17 thermal code reads it from the SoC
+		           sensors (not from a firmware statistics record),
+		           cached for 250 ms. M5 only; unsupported on every
+		           other G16S/G17P firmware.
 
 		The V26A428 firmware (A18 Pro T8140 and M5) and T6041 (M4 Max,
 		25G83) use the same snapshot and keys, with these
@@ -212,7 +220,29 @@ Description:
 		           of the commands' own execution intervals for loads
 		           busy more than half the time.
 
-		requested_frequency_hz, power_mw, temperature_raw
+		power_mw   M5 only, and only for a firmware build whose
+		           InitData layout carries the GPU power word of the
+		           shared power-policy block (the M5 Pro build's layout;
+		           not the common 26A428 interface of the J813). The
+		           GPU's current power draw in mW as the firmware's power
+		           controller reports it: an instantaneous reading, not a
+		           window average, and not the legacy AvgPower message.
+		           Unsupported on the A18 Pro, T6041 and common-interface
+		           M5 builds, where power can never be read.
+
+		hotspot_temperature_mc
+		           M5 only (see above).
+
+		power_mw, hotspot_temperature_mc
+		           Printed only while a reading is valid. agx_stats
+		           prints unsupported otherwise, including while the
+		           reading is temporarily unavailable. The aurora_gpu
+		           hwmon device keeps the two apart: power1_input and
+		           power1_label exist only where power_mw is supported,
+		           temp1_* only on M5, and a supported attribute with
+		           no current reading returns -ENODATA.
+
+		requested_frequency_hz, temperature_raw
 		           Unsupported.
 
 		The host uses a 16 ms age/averaging-window limit for V25G83 and

@@ -40,12 +40,18 @@ pub(crate) struct Readout {
     /// Utilisation source selector for `sysfs.c`: 0 = tag 0x13 (G16S/G17P),
     /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported.
     pub(crate) util_source: u32,
+    pub(crate) power_status: u32,
+    pub(crate) power_mw: u32,
+    pub(crate) temp_status: u32,
+    pub(crate) temp_mc: i32,
 }
 
 const _: () = {
     assert!(core::mem::offset_of!(Readout, util_host_ns) == 24);
     assert!(core::mem::offset_of!(Readout, busy_ns) == 56);
-    assert!(core::mem::size_of::<Readout>() == 80);
+    assert!(core::mem::offset_of!(Readout, power_status) == 80);
+    assert!(core::mem::offset_of!(Readout, temp_mc) == 92);
+    assert!(core::mem::size_of::<Readout>() == 96);
 };
 
 const TIMER_HZ: u64 = 24_000_000;
@@ -573,6 +579,10 @@ mod tests {
         achieved_frequency_hz: 0,
         busy_status: UNSUPPORTED,
         util_source: 0,
+        power_status: UNAVAILABLE,
+        power_mw: 0,
+        temp_status: UNAVAILABLE,
+        temp_mc: 0,
     };
 
     fn ticks_ns(ticks: u64) -> u64 {
