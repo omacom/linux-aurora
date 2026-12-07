@@ -301,3 +301,10 @@ commit = "bbbfc7960831c16ad5654ce5c406452360c1e6ba"
 commits = ["8833c907d6b35c451ed0e22b4311ea527d6f663e", "3001857af6da4cd64c5e4f4a504d98cd777064f2", "bbbfc7960831c16ad5654ce5c406452360c1e6ba"]
 why = "Apple NVMe (M1/M2/M3/M4 Pro ANS): send every flush to the drive (flush_interval default 0, no deferred acked-but-unsent flushes) and treat FUA as not durable on every ANS (NVME_QUIRK_BROKEN_FUA in the common quirk set), so a hard reset no longer loses writes that fsync had already confirmed or corrupts btrfs roots (aurora-silicon/linux#4469)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989 (merge cc22dab9ed31, head bbbfc7960831, tag carry-input/2989-bbbfc7960831): the three non-merge fix commits only, skipping forward-merge 43da713b1d61; applies cleanly onto carry/aurora-7.3.0-10 (981d03b3f090) -> carry/aurora-7.3.0-11 (1a7ab9adbe32) touching only drivers/nvme/host/apple.c and drivers/nvme/host/apple-m5-sleep.h; retires automatically on the intake sync that includes #2989's merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#5055"
+commit = "f2735f958b181d98154d958ebf90d0937bb0a576"
+commits = ["f2735f958b181d98154d958ebf90d0937bb0a576"]
+why = "M5 GPU: let 24-bit completion stamps wrap across 40-bit SKSM generations instead of capping application_generation and application_compute_generation at 0x00ff_ffff (16,777,215) and permanently returning -EBUSY after ~2.9 days of Wayland desktop uptime"
+note = "tag carry-input/5055-f2735f958b18; 0-line diff between intake 4a42f3105002 and upstream/main on all 7 modified drivers/gpu/drm/asahi/m5/ files, so it applies cleanly; hardware-verified on M5 MacBook Air (AppleJ815, 25G76) across 0xfffffd00..0x00000400 for render and compute plus live ARM64 KUnit on m4pro; retires automatically on the intake sync that includes #5055's merge"
