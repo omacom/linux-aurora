@@ -426,6 +426,13 @@ impl Prot {
         self.ap != AP_GPU && self.memattr == MEMATTR_CACHED
     }
 
+    /// Whether this protection selects a cached GPU-only leaf, as a
+    /// `DRM_ASAHI_BIND_CACHED` user bind requests. Unmapping such a leaf needs
+    /// the same downgrade-before-unmap step as [`Self::is_cached_noncoherent`].
+    pub(crate) const fn is_gpu_cached(&self) -> bool {
+        self.ap == AP_GPU && self.memattr == MEMATTR_CACHED
+    }
+
     pub(crate) const fn as_uncached(&self) -> Self {
         self.memattr(MEMATTR_UNCACHED)
     }

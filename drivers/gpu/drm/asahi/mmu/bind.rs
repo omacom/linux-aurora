@@ -177,6 +177,8 @@ impl Vm {
                             )
                         } else if map.single_page {
                             (GpuVaFlag::REPEAT.into(), UAT_PGSZ as u32)
+                        } else if map.prot.is_gpu_cached() {
+                            (GpuVaFlags::from(super::GPUVA_CACHED), 0)
                         } else {
                             (GpuVaFlags::empty(), 0)
                         };
