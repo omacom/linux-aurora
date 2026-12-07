@@ -289,6 +289,20 @@ why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14
 upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
 
 [[carry]]
+pr = "aurora-silicon/linux#4327"
+commit = "c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"
+commits = ["c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"]
+why = "M3 (T8122: J613, J615, J504): parent ps_sio_adma under ps_audio_p instead of ps_fpwm0 so apple_admac wakes ps_audio_p when probing after apple-mca autosuspends it, fixing intermittent SError boot panics (fixes aurora-silicon/linux#4178, omacom/linux-aurora#585)"
+note = "merged upstream on 2026-12-04 (merge 63f46424a322); 1-line t8122-pmgr.dtsi change cherry-picks cleanly onto carry/aurora-7.3.0-9 (cbba7da48c53); retires automatically on the intake sync that includes its merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#2989"
+commit = "bbbfc7960831c16ad5654ce5c406452360c1e6ba"
+commits = ["8833c907d6b35c451ed0e22b4311ea527d6f663e", "3001857af6da4cd64c5e4f4a504d98cd777064f2", "bbbfc7960831c16ad5654ce5c406452360c1e6ba"]
+why = "Apple NVMe (M1/M2/M3/M4 Pro ANS): send every flush to the drive (flush_interval default 0, no deferred acked-but-unsent flushes) and treat FUA as not durable on every ANS (NVME_QUIRK_BROKEN_FUA in the common quirk set), so a hard reset no longer loses writes that fsync had already confirmed or corrupts btrfs roots (aurora-silicon/linux#4469)"
+note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989 (merge cc22dab9ed31, head bbbfc7960831, tag carry-input/2989-bbbfc7960831): the three non-merge fix commits only, skipping forward-merge 43da713b1d61; applies cleanly onto carry/aurora-7.3.0-10 (981d03b3f090) -> carry/aurora-7.3.0-11 (1a7ab9adbe32) touching only drivers/nvme/host/apple.c and drivers/nvme/host/apple-m5-sleep.h; retires automatically on the intake sync that includes #2989's merge"
+
+[[carry]]
 pr = "aurora-silicon/linux#3980"
 commit = "1655dd9fb53104e0ffff9711235418fcc57bb491"
 commits = ["65fa3d3ee4d3db47d3903209da4c84ac2f438092", "27421628166f9b686bd6002015fd07d1c74a0eaf"]
