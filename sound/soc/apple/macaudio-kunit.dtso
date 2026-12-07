@@ -77,4 +77,20 @@
 	macaudio-kunit-codec-v2-short-dcblk {
 		sound-dai = <&ma_amp_dcblk_a>, <&ma_amp_dcblk_short>;
 	};
+
+	macaudio-kunit-cpu-mca {
+		dma-names = "tx0a", "rx0a";
+	};
+
+	macaudio-kunit-cpu-aop-sense {
+		dma-names = "cout", "cin", "spkr", "sense", "hpai";
+	};
+
+	macaudio-kunit-cpu-aop-spkr-tap {
+		dma-names = "spkr", "cout", "cin", "spkr-tap", "hpai";
+	};
+
+	macaudio-kunit-cpu-aop-no-sense {
+		dma-names = "cout", "cin", "spkr";
+	};
 };

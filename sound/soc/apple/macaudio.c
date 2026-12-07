@@ -3072,6 +3072,20 @@ static int macaudio_get_codec_idle_props(struct device_node *np,
 	return 0;
 }
 
+static bool macaudio_cpu_has_sense(const struct device_node *cpu_node)
+{
+	/*
+	 * MCA links do not use an AOP "spkr" DMA channel and always expose
+	 * Speaker Sense when speakers are protected. AOP-fed speaker nodes
+	 * advertise either a V/I "sense" channel or a digital "spkr-tap"
+	 * capture channel (T8140 / J700); sense-less AOP nodes (J873g, J773g)
+	 * omit both.
+	 */
+	return of_property_match_string(cpu_node, "dma-names", "spkr") < 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "sense") >= 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "spkr-tap") >= 0;
+}
+
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
 {
 	struct device_node *codec = NULL;
@@ -3277,13 +3291,9 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			link_props->is_headphones = !speakers;
 			if (speakers && ma->cfg->amp != AMP_SSM3515 &&
 			    (ma->cfg->safe_vol != 0 || ma->cfg->spk_v2_only) &&
-			    !ma->cfg->spk_fixed_ceiling) {
-				if (of_property_match_string(link->cpus->of_node,
-							     "dma-names", "spkr") < 0 ||
-				    of_property_match_string(link->cpus->of_node,
-							     "dma-names", "sense") >= 0)
-					ma->has_sense = 1;
-			}
+			    !ma->cfg->spk_fixed_ceiling &&
+			    macaudio_cpu_has_sense(link->cpus->of_node))
+				ma->has_sense = 1;
 			if (speakers && ma->cfg->spk_dai_fmt)
 				link->dai_fmt = ma->cfg->spk_dai_fmt;
 
