@@ -149,8 +149,10 @@ pub(crate) fn held_user_sg_table<'a>(
     dev: &'a kernel::device::Device<kernel::device::Bound>,
     prot: mmu::Prot,
 ) -> Result<shmem::SGTable<'a, AsahiObject>> {
+    // A BIND_CACHED read-only prot differs only in memattr: compare the
+    // permission shape, not the whole leaf encoding.
     if gem.user_memory.as_ref().is_some_and(|user| !user.writable)
-        && prot != mmu::PROT_GPU_SHARED_RO
+        && prot.as_uncached() != mmu::PROT_GPU_SHARED_RO
     {
         return Err(EACCES);
     }
