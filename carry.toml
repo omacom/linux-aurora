@@ -115,3 +115,18 @@ commit = "e6537bd424fd818c8bd5b46976918d2003817b3d"
 commits = ["e6537bd424fd818c8bd5b46976918d2003817b3d"]
 why = "M4/M5 GPU (G17): replace sorted dma_fence_array merge with inline-drained asahi_g17_barrier and 64-slot stack fast path to cut multi-dependency submit overhead"
 note = "5a097faf8d8d port of aurora-silicon/linux#3324 (c2070b586b6a) preserving scope_seen() chain coalescing, KVVec(GFP_KERNEL_ACCOUNT) fallback, and updated asahi-m4 ASan/UBSan selftests; retires automatically once merged upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#3357"
+commit = "88860a0fd6cef65c041375aa0d5c9b4dd0b888ce"
+merge = true
+why = "M1 Max (T6001) video encoder: admit its build of the 13.5 (6070.11.1) firmware so the driver binds"
+note = "upstream PR aurora-silicon/linux#3357 (open, review required; aurora-silicon-review Verdict: MERGE at 88860a0fd6ce; KUnit ave, apple-build and host-tests passing). Its branch merges main three times, last at 49424e0e68e8, an ancestor of intake 5a097faf8d8d, so the merge adds only its 3 own commits (609a031fc3b1, 658ad317049c, 88860a0fd6ce) and those 3 merge commits; merged onto 5a097faf8d8d it applies without conflict and differs from the intake only in AVE driver and doc files (7 files, +114 -4). Probe-only on its own: needs aurora-silicon/linux#5032 to encode; retires automatically once merged upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#5032"
+commit = "1823cc78dea559c5f57b7d4ea04387cb3be46ceb"
+after = "88860a0fd6cef65c041375aa0d5c9b4dd0b888ce"
+deps = ["aurora-silicon/linux#3357"]
+why = "M1 Max (T6001) video encoder: give the admitted firmware the 6070.11.1 command layout so it encodes"
+note = "upstream PR aurora-silicon/linux#5032 (open, review required; aurora-silicon-review Verdict: MERGE at 1823cc78dea5; KUnit ave, apple-build and host-tests passing), stacked on #3357 (its branch carries #3357's commits); one commit after 88860a0fd6ce, which picks without conflict onto the #3357 merge. Needs the T6001 PMP wiring of aurora-silicon/linux#3401, which the 5a097faf8d8d intake brings; retires automatically once merged upstream"
