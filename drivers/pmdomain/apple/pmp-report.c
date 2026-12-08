@@ -1775,7 +1775,7 @@ struct pmp_floor {
 	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
 	u64 fw_busy_ns, fw_valid_until;
 	unsigned int fw_gpu_pct;
-	bool fw_active;
+	bool fw_active, fw_primed;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
@@ -1790,6 +1790,19 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu = { .lock = __SPIN_LOCK_UNLOCKED(pmp_floor_gpu.lock) };
 
+/* A timed worker may run before the shared deadline; preserve a fresh report. */
+static bool pmp_floor_fw_demand(struct pmp_floor *f)
+{
+	unsigned long flags;
+	bool demand;
+
+	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
+	demand = ktime_get_ns() < f->fw_valid_until &&
+		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
+	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
+	return demand;
+}
+
 static void pmp_floor_queue(struct pmp_floor *f)
 {
 	unsigned long delay = msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS);
@@ -1802,7 +1815,7 @@ static void pmp_floor_queue(struct pmp_floor *f)
 	 * wakes anyway; CPU demand needs a running CPU, and a GPU busy edge
 	 * moves it back.
 	 */
-	if (!f->gov.raised && f->gpu_pct < f->cfg.gpu_busy_pct) {
+	if (!f->gov.raised && f->gpu_pct < f->cfg.gpu_busy_pct && !pmp_floor_fw_demand(f)) {
 		/* A report arriving during this sample may have queued timed work. */
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->idle_work, delay);
 	} else {
@@ -1859,7 +1872,10 @@ void apple_pmp_floor_gpu_account(u64 busy_ns, unsigned int pct)
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
-	if (f && f->fw_active) {
+	if (f && f->fw_active && !f->fw_primed) {
+		/* Its start may precede admission, re-enable, or resume. */
+		f->fw_primed = true;
+	} else if (f && f->fw_active) {
 		u64 window = pmp_floor_fw_window_ns(busy_ns, pct);
 
 		f->fw_busy_ns += busy_ns;
@@ -1976,6 +1992,7 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	lockdep_assert_held(&f->lock);
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f->fw_active = active;
+	f->fw_primed = false;
 	f->fw_valid_until = 0;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
