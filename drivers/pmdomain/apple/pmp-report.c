@@ -431,6 +431,53 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 
+/* Read-only sampling for the J416c bandwidth comparison. */
+static bool pmp_memory_observation_available(struct apple_pmp_report *rep)
+{
+	return of_machine_is_compatible("apple,j416c") &&
+	       of_device_is_compatible(rep->dev->of_node, "apple,t6020-pmp-v2-report");
+}
+
+static void pmp_memory_observation_show(struct seq_file *s, struct apple_pmp_report *rep)
+{
+	struct pmp_floor_layout layout;
+	struct device_node *pmp;
+	struct resource *res;
+	const u8 *devices, *ranges;
+	int dlen = 0, rlen = 0;
+	const char *reason;
+	unsigned int i;
+
+	pmp = of_find_node_by_path("/soc/pmp@28e700000");
+	if (!of_device_is_available(pmp) ||
+	    !of_device_is_compatible(pmp, "apple,t6020-pmp-v2"))
+		goto out;
+	devices = of_get_property(pmp, "apple,tunable-soc-device", &dlen);
+	ranges = of_get_property(pmp, "apple,tunable-ptd-range", &rlen);
+	reason = pmp_floor_tables_check(devices, dlen, ranges, rlen, &layout);
+	if (reason) {
+		seq_printf(s, "memory tables: %s\n", reason);
+		goto out;
+	}
+	res = platform_get_resource(to_platform_device(rep->dev), IORESOURCE_MEM, 0);
+	if (!res || layout.cpu_first != 0x210 || layout.state_first != 8 ||
+	    layout.clients != 3 || resource_size(res) < pmp_floor_layout_end(&layout))
+		goto out;
+	if (!apple_sleep_pmp_sram_ok() || READ_ONCE(rep->defer) ||
+	    !apple_pmp_report_running(rep))
+		goto out;
+
+	seq_puts(s, "memory state:");
+	for (i = 0; i < 4; i++)
+		seq_printf(s, " %#llx", readq(rep->base + pmp_floor_state_read(&layout, i)));
+	seq_puts(s, "\ncpu requests:");
+	for (i = 0; i < layout.clients; i++)
+		seq_printf(s, " %#llx", readq(rep->base + PMP_FLOOR_READ(layout.cpu_first + i)));
+	seq_putc(s, '\n');
+out:
+	of_node_put(pmp);
+}
+
 /* Read only the documented status and fast-die entries, never the aperture. */
 static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 {
@@ -443,6 +490,8 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
+	if (running && pmp_memory_observation_available(rep))
+		pmp_memory_observation_show(s, rep);
 	if (!running || !offs->fast_die)
 		return 0;
 
@@ -2818,7 +2867,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (rep->offsets == &apple_pmp_offsets_t600x)
 		apple_pmp_agx_activity_resume();
 
-	if (rep->offsets->fast_die || rep->start)
+	if (rep->offsets->fast_die || rep->start || pmp_memory_observation_available(rep))
 		rep->debugfs = debugfs_create_file(dev_name(dev), 0400,
 						   apple_pmp_report_debugfs, rep,
 						   &apple_pmp_report_status_fops);
