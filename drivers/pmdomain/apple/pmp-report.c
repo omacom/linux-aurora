@@ -5,6 +5,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
@@ -1773,9 +1774,9 @@ struct pmp_floor {
 	u64 gpu_prev, last_ns;
 	unsigned long next_sample;
 	/* Legacy firmware windows, protected by pmp_floor_gpu.lock. */
-	u64 fw_busy_ns, fw_valid_until;
+	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
 	unsigned int fw_gpu_pct;
-	bool fw_active, fw_primed;
+	bool fw_active;
 	unsigned int cpu_pct, cpu_sum, gpu_pct, reason, raise_reason;
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
@@ -1797,7 +1798,7 @@ static bool pmp_floor_fw_demand(struct pmp_floor *f)
 	bool demand;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
-	demand = ktime_get_ns() < f->fw_valid_until &&
+	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, arch_timer_read_counter()) &&
 		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return demand;
@@ -1858,6 +1859,9 @@ EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
 
 /**
  * apple_pmp_floor_gpu_account() - credit a completed GPU utilization window
+ * @start: firmware counter at the start of the measurement
+ * @end: firmware counter at the end
+ * @hz: firmware counter frequency
  * @busy_ns: time spent busy in that window, in nanoseconds
  * @pct: measured utilization (0..100), or zero on a power transition
  *
@@ -1865,23 +1869,26 @@ EXPORT_SYMBOL_GPL(apple_pmp_floor_gpu_activity);
  * One window can span many governor samples. Keep its measured percentage
  * for one reporting interval, capped at one second if the firmware stops.
  */
-void apple_pmp_floor_gpu_account(u64 busy_ns, unsigned int pct)
+void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsigned int pct)
 {
 	struct pmp_floor *f;
 	unsigned long flags;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
-	if (f && f->fw_active && !f->fw_primed) {
-		/* Its start may precede admission, re-enable, or resume. */
-		f->fw_primed = true;
-	} else if (f && f->fw_active) {
-		u64 window = pmp_floor_fw_window_ns(busy_ns, pct);
+	if (f && f->fw_active) {
+		u64 now = arch_timer_read_counter();
+		u32 rate = arch_timer_get_rate();
 
-		f->fw_busy_ns += busy_ns;
-		f->fw_gpu_pct = window ? pct : 0;
-		f->fw_valid_until = ktime_get_ns() + window;
-		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct) {
+		/* Legacy AGX timestamps run on the architectural system counter. */
+		f->fw_span = hz == rate ? pmp_floor_fw_span(start, end, now, f->fw_admitted,
+							    rate) : 0;
+		f->fw_end = end;
+		f->fw_gpu_pct = f->fw_span && pct <= 100 ? pct : 0;
+		if (f->fw_span)
+			f->fw_busy_ns += busy_ns;
+		if (f->fw_gpu_pct >= f->cfg.gpu_busy_pct &&
+		    pmp_floor_fw_live(end, f->fw_span, now)) {
 			cancel_delayed_work(&f->idle_work);
 			queue_delayed_work(system_freezable_power_efficient_wq, &f->work,
 					   msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
@@ -1904,7 +1911,8 @@ static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
 	if (edges)
 		*edges = pmp_floor_gpu.edges;
 	if (fw_pct)
-		*fw_pct = now < f->fw_valid_until ? f->fw_gpu_pct : 0;
+		*fw_pct = pmp_floor_fw_live(f->fw_end, f->fw_span, arch_timer_read_counter()) ?
+			  f->fw_gpu_pct : 0;
 	if (fw_busy)
 		*fw_busy = f->fw_busy_ns;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
@@ -1992,8 +2000,8 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	lockdep_assert_held(&f->lock);
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f->fw_active = active;
-	f->fw_primed = false;
-	f->fw_valid_until = 0;
+	f->fw_admitted = active ? arch_timer_read_counter() : 0;
+	f->fw_span = 0;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
 

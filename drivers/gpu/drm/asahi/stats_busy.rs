@@ -27,6 +27,12 @@ impl BusyIntegrator {
         }
     }
 
+    /// Previous firmware timestamp and clock rate for the next utilization window.
+    #[cfg(CONFIG_APPLE_PMP_REPORT)]
+    pub(crate) fn window_clock(&self, end: u64) -> (u64, u64) {
+        (self.last_ts.unwrap_or(end), self.ts_hz)
+    }
+
     /// The GPU powered off or on: the next window has no valid start.
     pub(crate) fn power_changed(&mut self) {
         self.last_ts = None;

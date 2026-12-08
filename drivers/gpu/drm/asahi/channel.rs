@@ -681,10 +681,16 @@ impl StatsChannel::ver {
                                 .max()
                                 .unwrap_or(0)
                                 .min(100);
+                            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+                            let (start, hz) = self.busy.window_clock(timestamp.0);
                             let busy = self.busy.utilization(timestamp.0, util);
                             // SAFETY: both inputs describe the same completed window.
                             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-                            unsafe { kernel::bindings::apple_pmp_floor_gpu_account(busy, util) };
+                            unsafe {
+                                kernel::bindings::apple_pmp_floor_gpu_account(
+                                    start, timestamp.0, hz, busy, util,
+                                )
+                            };
                             if export {
                                 self.snap.util1.store(*util1, Ordering::Relaxed);
                                 self.snap.util2.store(*util2, Ordering::Relaxed);
@@ -704,7 +710,7 @@ impl StatsChannel::ver {
                             self.busy.power_changed();
                             // SAFETY: a power transition closes the previous window.
                             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-                            unsafe { kernel::bindings::apple_pmp_floor_gpu_account(0, 0) };
+                            unsafe { kernel::bindings::apple_pmp_floor_gpu_account(0, 0, 0, 0, 0) };
                         }
                         _ => {}
                     }

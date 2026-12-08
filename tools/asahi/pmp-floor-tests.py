@@ -113,16 +113,18 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_pct(100, 1000, 140, 1030) == 0);	/* idle > wall */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 90, 1030) == 0);	/* idle went back */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 100, 1000) == 0);	/* no time */
-	/* A one-second 60% report covers multiple 30 ms governor samples.
-	 * A short window expires sooner; a missing or invalid report grants nothing.
-	 */
-	CHECK(pmp_floor_fw_window_ns(600 * MS, 60) == 1000 * MS);
-	CHECK(pmp_floor_fw_window_ns(15 * MS, 50) == 30 * MS);
-	CHECK(pmp_floor_fw_window_ns(1 * MS, 1) == 100 * MS);
-	CHECK(pmp_floor_fw_window_ns(~0ULL, 1) == 1000 * MS);
-	CHECK(!pmp_floor_fw_window_ns(0, 100));
-	CHECK(!pmp_floor_fw_window_ns(100 * MS, 0));
-	CHECK(!pmp_floor_fw_window_ns(100 * MS, 101));
+	/* Firmware and host use the architectural counter. Delivery can be late. */
+	CHECK(!pmp_floor_fw_span(500, 1500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(1500, 2500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(2500, 3500, 3501, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3500, 3400, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3000, 3001, 3000, 1000));
+	CHECK(pmp_floor_fw_span(3000, 3100, 3110, 3000, 1000) == 100);
+	CHECK(!pmp_floor_fw_live(3100, 100, 3099));
+	CHECK(pmp_floor_fw_live(3100, 100, 3199));
+	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
+	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
+	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
 	return 0;
 }
 

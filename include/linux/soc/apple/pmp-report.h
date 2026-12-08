@@ -16,7 +16,8 @@ struct device;
 #if IS_ENABLED(CONFIG_APPLE_PMP_REPORT)
 /* CPU memory-floor GPU demand input; no-op without an admitted owner. */
 void apple_pmp_floor_gpu_activity(bool busy);
-void apple_pmp_floor_gpu_account(u64 busy_ns, unsigned int pct);
+void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
+				unsigned int pct);
 int apple_pmp_report_ane_available(const struct device_node *np);
 int apple_pmp_report_ane_perf(const struct device_node *np,
 			      struct device *owner, unsigned int level, bool *held);
@@ -146,7 +147,8 @@ static inline void apple_pmp_floor_gpu_activity(bool busy)
 {
 }
 
-static inline void apple_pmp_floor_gpu_account(u64 busy_ns, unsigned int pct)
+static inline void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns,
+				unsigned int pct)
 {
 }
 #endif
