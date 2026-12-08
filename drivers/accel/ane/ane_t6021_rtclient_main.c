@@ -308,6 +308,7 @@ struct ane_rtclient {
 	u64 channel_table_offset;
 	struct ane_h16_pending_table pending;
 	struct ane_h16_pending *waiting;
+	u64 call_cookie; /* current legacy CALL, under ane_t6021_fw_lock */
 	struct list_head h16_processes;
 	struct ane_legacy_buffer *legacy_buffers;
 	u32 legacy_allocated;	/* high-water mark of the table */
@@ -1123,11 +1124,6 @@ static void ane_t6021_trace_free(void)
 	vfree(ane_t6021_trace);
 }
 
-/* The CALL cookie (CALL +0x20); the firmware returns it in the call's
- * IO_T2H events.
- */
-#define ANE_CALL_COOKIE		0xADD0
-
 /* IO_T2H event of a PROCEDURE_CALL, 0x28 bytes: u32 sequence, u32 0x300,
  * u64 cookie, u32 program id, u32 process id, u32 0, u32 state. The
  * firmware posts two per call: state 0 about 0.2-0.5 ms after the ack
@@ -1234,9 +1230,9 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 			const u8 *ev = ane_rtclient_fw_cpu(ane, hdr,
 							   ANE_T2H_CALL_STATE_OFF + 4);
 
-			if (ev &&
+			if (ev && ane->call_cookie &&
 			    get_unaligned_le64(ev + ANE_T2H_CALL_COOKIE_OFF) ==
-			    ANE_CALL_COOKIE) {
+			    ane->call_cookie) {
 				u32 state = get_unaligned_le32(ev +
 							       ANE_T2H_CALL_STATE_OFF);
 
@@ -2273,7 +2269,10 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 		*(u32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
 		*(u64 *)(cmd + 0x10) = cpu_to_le64(0);
 		*(u32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
-		*(u64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
+		/* The firmware echoes this value in both progress and finish events. */
+		if (!++ane->call_cookie)
+			++ane->call_cookie;
+		*(u64 *)(cmd + 0x20) = cpu_to_le64(ane->call_cookie);
 		*(u32 *)(cmd + 0x28) = cpu_to_le32(user->count);
 		for (i = 0; i < user->count; i++) {
 			struct ane_t6021_bo *bo = NULL, *b;
