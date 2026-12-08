@@ -2066,7 +2066,8 @@ static void pmp_floor_read_state(struct pmp_floor *f)
 {
 	unsigned int i;
 
-	if (!apple_sleep_pmp_sram_ok())
+	if (!apple_sleep_pmp_sram_ok() ||
+	    (f->trial && !apple_pmp_report_running(f->rep)))
 		return;
 	for (i = 0; i < ARRAY_SIZE(f->resp); i++)
 		f->resp[i] = readq(f->state + PMP_FLOOR_READ(i));
@@ -2078,7 +2079,8 @@ static void pmp_floor_write(struct pmp_floor *f, u64 word)
 	unsigned int i;
 
 	lockdep_assert_held(&f->lock);
-	if (!apple_sleep_pmp_sram_ok())
+	if (!apple_sleep_pmp_sram_ok() ||
+	    (f->trial && !apple_pmp_report_running(f->rep)))
 		return;
 	writeq(word, f->update);
 	for (i = 0; i < f->others; i++)
@@ -2253,6 +2255,11 @@ static void pmp_floor_sample(struct pmp_floor *f)
 	unsigned int cpct = 0, csum = 0;
 	enum pmp_floor_action act;
 
+	if (f->trial && !apple_pmp_report_running(f->rep)) {
+		f->why = "PMP stopped during J416c trial";
+		f->faulted = true;
+		return;
+	}
 	f->samples++;
 	pmp_floor_sample_cpus(f, period, &cpct, &csum);
 	gpu = pmp_floor_gpu_busy_ns(now, NULL);
@@ -2340,7 +2347,7 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		return -EINVAL;
 	}
 	status = readq(rep->base + rep->offsets->status);
-	if (status != PMP_REPORT_READY) {
+	if (status != PMP_REPORT_READY || (f->trial && !apple_pmp_report_running(rep))) {
 		f->why = "PMP status not READY";
 		return -EIO;
 	}
@@ -2529,7 +2536,9 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *a,
 	if (ret)
 		return ret;
 	mutex_lock(&f->lock);
-	if (!f->admitted || f->faulted || f->stopped) {
+	if (on && f->trial && !apple_pmp_report_running(f->rep)) {
+		ret = -EIO;
+	} else if (!f->admitted || f->faulted || f->stopped) {
 		ret = -EPERM;
 	} else if (on != f->enabled) {
 		WRITE_ONCE(f->enabled, on);
