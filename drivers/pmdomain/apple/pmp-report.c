@@ -2327,6 +2327,7 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	struct resource *res;
 	const u8 *dev, *rng;
 	int dlen = 0, rlen = 0;
+	unsigned int client;
 	u64 status;
 
 	lockdep_assert_held(&f->lock);
@@ -2351,7 +2352,9 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		f->why = "PMP status not READY";
 		return -EIO;
 	}
-	f->update = rep->base + pmp_floor_req_update(&f->layout);
+	/* The native J416c copy trace identifies PACC1 as the active voter. */
+	client = f->layout.cpu_first + (f->trial ? 2 : PMP_FLOOR_PACC0);
+	f->update = rep->base + PMP_FLOOR_UPDATE(client);
 	f->state = rep->base + pmp_floor_state_read(&f->layout, 0);
 	pmp_floor_read_state(f);
 	if (f->all) {
@@ -2372,10 +2375,10 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		return 0;
 	}
 	/* The one read of the request entry, before any write. */
-	f->initial = readq(rep->base + pmp_floor_req_read(&f->layout));
+	f->initial = readq(rep->base + PMP_FLOOR_READ(client));
 	f->word = f->initial;
 	if (!pmp_floor_initial_ok(f->initial)) {
-		f->why = "PACC0 request held by another producer";
+		f->why = "CPU request held by another producer";
 		return -EBUSY;
 	}
 	return 0;
@@ -2410,8 +2413,8 @@ static void pmp_floor_start_work(struct work_struct *work)
 	f->admitted = true;
 	f->why = NULL;
 	WRITE_ONCE(f->enabled, !f->trial);
-	dev_info(f->dev, "memory floor owner admitted: PACC0 update +%#llx, %s %u, initial %#llx, DVFS-STATE %#llx/%#llx/%#llx/%#llx; governor %#llx cpu>=%u%% gpu>=%u%% x%u hold %u ms\n",
-		 pmp_floor_req_update(&f->layout),
+	dev_info(f->dev, "memory floor owner admitted: CPU update +%#llx, %s %u, initial %#llx, DVFS-STATE %#llx/%#llx/%#llx/%#llx; governor %#llx cpu>=%u%% gpu>=%u%% x%u hold %u ms\n",
+		 (u64)(f->update - rep->base),
 		 f->all ? "CPU clients" : "client", f->all ? f->layout.clients : 1,
 		 f->initial, f->resp[0], f->resp[1], f->resp[2], f->resp[3], f->on,
 		 f->cfg.cpu_busy_pct, f->cfg.gpu_busy_pct, f->cfg.raise_samples, f->cfg.hold_ms);
