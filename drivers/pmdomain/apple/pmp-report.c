@@ -2342,6 +2342,21 @@ static int pmp_floor_admit(struct pmp_floor *f)
 		f->why = "J416c layout mismatch";
 		return -EINVAL;
 	}
+	if (f->trial) {
+		const u8 *record;
+
+		if (dlen < 10 * PMP_FLOOR_REC_SIZE)
+			return -EINVAL;
+		record = dev + 9 * PMP_FLOOR_REC_SIZE;
+		if (get_unaligned_le32(record) != 10 ||
+		    memcmp(record + PMP_FLOOR_REC_NAME, "PACC1", 6) ||
+		    get_unaligned_le32(record + 0x18) != 0 ||
+		    get_unaligned_le32(record + 0x1c) != 2 ||
+		    get_unaligned_le32(record + 0x2c) != 2) {
+			f->why = "J416c CPU domain selectors differ";
+			return -EINVAL;
+		}
+	}
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < pmp_floor_layout_end(&f->layout)) {
 		f->why = "report resource too small";
@@ -2662,15 +2677,18 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 		domain = of_get_property(pmp, "apple,tunable-dvfs-domain", &len);
 		if (!of_device_is_available(pmp) ||
 		    !of_device_is_compatible(pmp, "apple,t6020-pmp-v2") ||
-		    !domain || len < 28 || len % 28 ||
+		    !domain || len < 56 || len % 28 ||
 		    get_unaligned_le32(domain) != 1 || get_unaligned_le32(domain + 4) != 4 ||
-		    memcmp(domain + 12, "DCS", 4)) {
+		    memcmp(domain + 12, "DCS", 4) || get_unaligned_le32(domain + 28) != 2 ||
+		    get_unaligned_le32(domain + 32) != 4 || memcmp(domain + 40, "FAB", 4)) {
 			of_node_put(pmp);
 			return 0;
 		}
 		cells[0] = 0x25;
 		cells[1] = 3;
-		if (!pmp_floor_word_of(cells, 2, &on)) {
+		cells[2] = 0x21;
+		cells[3] = 3;
+		if (!pmp_floor_word_of(cells, 4, &on)) {
 			of_node_put(pmp);
 			return 0;
 		}
