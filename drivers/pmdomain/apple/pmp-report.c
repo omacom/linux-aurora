@@ -490,7 +490,7 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
-	if (running && pmp_memory_observation_available(rep))
+	if (running && !rep->floor && pmp_memory_observation_available(rep))
 		pmp_memory_observation_show(s, rep);
 	if (!running || !offs->fast_die)
 		return 0;
@@ -1922,6 +1922,7 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_wait_ready);
 #define PMP_FLOOR_START_POLLS		600	/* 1 s each, for the PMP to report ready */
 
 struct pmp_floor {
+	bool trial;
 	struct apple_pmp_report *rep;
 	struct device *dev;
 	struct device_node *pmp;
@@ -2328,6 +2329,11 @@ static int pmp_floor_admit(struct pmp_floor *f)
 					&f->layout);
 	if (f->why)
 		return -EINVAL;
+	if (f->trial && (f->layout.cpu_first != 0x210 || f->layout.state_first != 8 ||
+			 f->layout.clients != 3)) {
+		f->why = "J416c layout mismatch";
+		return -EINVAL;
+	}
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < pmp_floor_layout_end(&f->layout)) {
 		f->why = "report resource too small";
@@ -2396,7 +2402,7 @@ static void pmp_floor_start_work(struct work_struct *work)
 	}
 	f->admitted = true;
 	f->why = NULL;
-	WRITE_ONCE(f->enabled, true);
+	WRITE_ONCE(f->enabled, !f->trial);
 	dev_info(f->dev, "memory floor owner admitted: PACC0 update +%#llx, %s %u, initial %#llx, DVFS-STATE %#llx/%#llx/%#llx/%#llx; governor %#llx cpu>=%u%% gpu>=%u%% x%u hold %u ms\n",
 		 pmp_floor_req_update(&f->layout),
 		 f->all ? "CPU clients" : "client", f->all ? f->layout.clients : 1,
@@ -2627,26 +2633,46 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 	struct device *dev = rep->dev;
 	struct pmp_floor *f;
 	struct device_node *pmp;
+	bool trial;
 	u32 cells[PMP_FLOOR_CELLS_MAX];
 	unsigned long flags;
 	unsigned int cpu;
 	int n, ret;
 	u64 on;
 
-	if (!of_property_present(dev->of_node, "apple,cpu-memory-floor"))
-		return 0;
-	/* A bad floor description costs the floor only, never the report. */
-	n = of_property_count_u32_elems(dev->of_node, "apple,cpu-memory-floor");
-	if (n <= 0 || n > ARRAY_SIZE(cells) ||
-	    of_property_read_u32_array(dev->of_node, "apple,cpu-memory-floor", cells, n) ||
-	    !pmp_floor_word_of(cells, n, &on)) {
-		dev_err(dev, "invalid apple,cpu-memory-floor; no memory floor\n");
-		return 0;
-	}
-	pmp = pmp_floor_find_pmp(dev->of_node);
-	if (IS_ERR_OR_NULL(pmp)) {
-		dev_err(dev, "memory floor: no unique PMP for the report; no memory floor\n");
-		return 0;
+	trial = !of_property_present(dev->of_node, "apple,cpu-memory-floor") &&
+		pmp_memory_observation_available(rep);
+	if (trial) {
+		const u8 *domain;
+		int len;
+
+		pmp = of_find_node_by_path("/soc/pmp@28e700000");
+		domain = of_get_property(pmp, "apple,tunable-dvfs-domain", &len);
+		if (!of_device_is_available(pmp) ||
+		    !of_device_is_compatible(pmp, "apple,t6020-pmp-v2") ||
+		    !domain || len < 28 || len % 28 ||
+		    get_unaligned_le32(domain) != 1 || get_unaligned_le32(domain + 4) != 4 ||
+		    memcmp(domain + 12, "DCS", 4)) {
+			of_node_put(pmp);
+			return 0;
+		}
+		cells[0] = 0x25;
+		cells[1] = 3;
+		if (!pmp_floor_word_of(cells, 2, &on)) {
+			of_node_put(pmp);
+			return 0;
+		}
+	} else {
+		if (!of_property_present(dev->of_node, "apple,cpu-memory-floor"))
+			return 0;
+		n = of_property_count_u32_elems(dev->of_node, "apple,cpu-memory-floor");
+		if (n <= 0 || n > ARRAY_SIZE(cells) ||
+		    of_property_read_u32_array(dev->of_node, "apple,cpu-memory-floor", cells, n) ||
+		    !pmp_floor_word_of(cells, n, &on))
+			return 0;
+		pmp = pmp_floor_find_pmp(dev->of_node);
+		if (IS_ERR_OR_NULL(pmp))
+			return 0;
 	}
 	ret = devm_add_action_or_reset(dev, pmp_floor_put_pmp, pmp);
 	if (ret)
@@ -2694,7 +2720,8 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 		return ret;
 	f->on = on;
 	f->all = rep->offsets->floor_all_clients;
-	f->confirm = rep->offsets->floor_confirm;
+	f->trial = trial;
+	f->confirm = trial || rep->offsets->floor_confirm;
 	f->cfg.cpu_busy_pct = PMP_FLOOR_CPU_BUSY_PCT;
 	f->cfg.cpu_sum_pct = PMP_FLOOR_CPU_SUM_PCT;
 	f->cfg.gpu_busy_pct = PMP_FLOOR_GPU_BUSY_PCT;
