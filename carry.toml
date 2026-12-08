@@ -304,7 +304,7 @@ note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989
 
 [[carry]]
 pr = "aurora-silicon/linux#5165"
-commit = "4c003217cfe20c528fae70b389d76e5b6aacb1d5"
-commits = ["4c003217cfe20c528fae70b389d76e5b6aacb1d5"]
+commit = "a3ce230c481029e59d547f629a448da937c3eebe"
+commits = ["4c003217cfe20c528fae70b389d76e5b6aacb1d5", "a3ce230c481029e59d547f629a448da937c3eebe"]
 why = "On M1 Pro, the admitted PMP memory-floor governor sees zero GPU demand during sustained legacy AGX work. Feed it measured firmware utilization and expire the input when reports stop."
-note = "Backport of 11ae4ce58946 onto carry/aurora-7.3.0-11, using the single deferrable sampler in this series. Retire on intake of the upstream fix."
+note = "Backport through 5b831f82b85b onto carry/aurora-7.3.0-11, using the single deferrable sampler in this series. Retire on intake of the upstream fix."
