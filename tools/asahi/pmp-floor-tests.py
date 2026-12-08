@@ -374,7 +374,7 @@ def static_checks():
     begin = src.index(' * Demand-driven CPU memory floor.')
     end = src.index('static int apple_pmp_report_probe(struct platform_device *pdev)')
     floor = src[begin:end]
-    req_reads = re.findall(r'readq\([^;]*pmp_floor_req_read\(', src)
+    req_reads = re.findall(r'readq\([^;]*PMP_FLOOR_READ\(client\)', floor)
     assert len(req_reads) == 1, f'request-word reads: {len(req_reads)}'
     assert not re.search(r'readq\([^;]*0x111[0-9a-f]', src), 'literal request-alias read'
     # Every store in the floor code goes through pmp_floor_write().
@@ -383,13 +383,14 @@ def static_checks():
     w = block(floor, 'static void pmp_floor_write(')
     assert 'writeq(word, f->update);' in w and 'writeq(word, f->other[i]);' in w and 'readq' not in w
     assert floor.count('f->other[f->others++] = ') == 1
-    # The update alias is the PACC0 word only.
+    # One shared index selects both aliases. Only the J416c trial uses PACC1.
     assert floor.count('f->update = ') == 1
-    assert 'f->update = rep->base + pmp_floor_req_update(&f->layout);' in floor
+    assert 'client = f->layout.cpu_first + (f->trial ? 2 : PMP_FLOOR_PACC0);' in floor
+    assert 'f->update = rep->base + PMP_FLOOR_UPDATE(client);' in floor
     # The request read happens before any write could have been issued: in admit,
     # which runs only before f->admitted is set.
     admit = block(floor, 'static int pmp_floor_admit(')
-    assert 'pmp_floor_req_read(&f->layout)' in admit
+    assert 'readq(rep->base + PMP_FLOOR_READ(client))' in admit
     assert 'pmp_floor_write' not in admit
     # Every exit path publishes floor 0 through pmp_floor_release().
     for fn, needle in [('static void pmp_floor_stop(', 'pmp_floor_release('),
@@ -411,7 +412,7 @@ def static_checks():
     assert 'j613_floor' not in src and 'floor_default' not in src
     # T600x floors every CPU client and never reads a request entry: the
     # single request read sits after the all-clients return in admit.
-    assert admit.index('if (f->all) {') < admit.index('pmp_floor_req_read(&f->layout)')
+    assert admit.index('if (f->all) {') < admit.index('readq(rep->base + PMP_FLOOR_READ(client))')
     assert 'request' not in block(floor, 'static void pmp_floor_raise(')
     print('pmp-floor: static source checks passed')
 

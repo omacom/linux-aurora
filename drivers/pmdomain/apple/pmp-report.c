@@ -2414,7 +2414,7 @@ static void pmp_floor_start_work(struct work_struct *work)
 	f->why = NULL;
 	WRITE_ONCE(f->enabled, !f->trial);
 	dev_info(f->dev, "memory floor owner admitted: CPU update +%#llx, %s %u, initial %#llx, DVFS-STATE %#llx/%#llx/%#llx/%#llx; governor %#llx cpu>=%u%% gpu>=%u%% x%u hold %u ms\n",
-		 (u64)(f->update - rep->base),
+		 (u64)(f->update - f->rep->base),
 		 f->all ? "CPU clients" : "client", f->all ? f->layout.clients : 1,
 		 f->initial, f->resp[0], f->resp[1], f->resp[2], f->resp[3], f->on,
 		 f->cfg.cpu_busy_pct, f->cfg.gpu_busy_pct, f->cfg.raise_samples, f->cfg.hold_ms);
