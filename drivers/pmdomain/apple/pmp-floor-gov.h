@@ -127,6 +127,19 @@ static inline unsigned int pmp_floor_clamp(unsigned int v, unsigned int lo, unsi
 	return v < lo ? lo : v > hi ? hi : v;
 }
 
+/* Keep a completed firmware measurement for at most one reporting interval. */
+static inline unsigned long long pmp_floor_fw_window_ns(unsigned long long busy_ns,
+							unsigned int pct)
+{
+	const unsigned long long limit = 1000 * PMP_FLOOR_NS_PER_MS;
+
+	if (!pct || pct > 100)
+		return 0;
+	if (busy_ns >= (limit / 100) * pct)
+		return limit;
+	return busy_ns * 100 / pct;
+}
+
 /* Share of @wall spent busy, in percent, 0..100. */
 static inline unsigned int pmp_floor_busy_pct(unsigned long long busy, unsigned long long wall)
 {
