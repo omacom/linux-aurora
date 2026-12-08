@@ -2266,11 +2266,12 @@ static DEVICE_ATTR_RW(enable);
 static ssize_t status_show(struct device *dev, struct device_attribute *a, char *buf)
 {
 	struct pmp_floor *f = pmp_floor_of(dev);
-	u64 now = ktime_get_ns(), edges, gpu = pmp_floor_gpu_busy_ns(now, &edges);
-	u64 held;
+	u64 now, edges, gpu, held;
 	int n;
 
 	mutex_lock(&f->lock);
+	now = ktime_get_ns();
+	gpu = pmp_floor_gpu_busy_ns(now, &edges);
 	if (f->admitted && !f->stopped)
 		pmp_floor_read_state(f);
 	held = f->held_ns + (f->gov.raised ? now - f->raised_at : 0);
