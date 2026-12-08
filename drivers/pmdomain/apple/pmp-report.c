@@ -5,6 +5,9 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#ifdef CONFIG_ARM64
+#include <asm/arch_timer.h>
+#endif
 #include <clocksource/arm_arch_timer.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
@@ -1791,6 +1794,16 @@ static struct {
 	struct pmp_floor *wake;
 } pmp_floor_gpu = { .lock = __SPIN_LOCK_UNLOCKED(pmp_floor_gpu.lock) };
 
+/* Legacy AGX firmware timestamps use the physical system counter. */
+static u64 pmp_floor_fw_now(void)
+{
+#ifdef CONFIG_ARM64
+	return __arch_counter_get_cntpct_stable();
+#else
+	return 0;
+#endif
+}
+
 /* A timed worker may run before the shared deadline; preserve a fresh report. */
 static bool pmp_floor_fw_demand(struct pmp_floor *f)
 {
@@ -1798,7 +1811,7 @@ static bool pmp_floor_fw_demand(struct pmp_floor *f)
 	bool demand;
 
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
-	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, arch_timer_read_counter()) &&
+	demand = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) &&
 		 f->fw_gpu_pct >= f->cfg.gpu_busy_pct;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	return demand;
@@ -1877,7 +1890,7 @@ void apple_pmp_floor_gpu_account(u64 start, u64 end, u64 hz, u64 busy_ns, unsign
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f = pmp_floor_gpu.wake;
 	if (f && f->fw_active) {
-		u64 now = arch_timer_read_counter();
+		u64 now = pmp_floor_fw_now();
 		u32 rate = arch_timer_get_rate();
 
 		/* Legacy AGX timestamps run on the architectural system counter. */
@@ -1911,7 +1924,7 @@ static u64 pmp_floor_gpu_busy_ns(struct pmp_floor *f, u64 now, u64 *edges,
 	if (edges)
 		*edges = pmp_floor_gpu.edges;
 	if (fw_pct)
-		*fw_pct = pmp_floor_fw_live(f->fw_end, f->fw_span, arch_timer_read_counter()) ?
+		*fw_pct = pmp_floor_fw_live(f->fw_end, f->fw_span, pmp_floor_fw_now()) ?
 			  f->fw_gpu_pct : 0;
 	if (fw_busy)
 		*fw_busy = f->fw_busy_ns;
@@ -2000,7 +2013,7 @@ static void pmp_floor_fw_enable(struct pmp_floor *f, bool active)
 	lockdep_assert_held(&f->lock);
 	spin_lock_irqsave(&pmp_floor_gpu.lock, flags);
 	f->fw_active = active;
-	f->fw_admitted = active ? arch_timer_read_counter() : 0;
+	f->fw_admitted = active ? pmp_floor_fw_now() : 0;
 	f->fw_span = 0;
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 }
