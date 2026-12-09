@@ -581,6 +581,19 @@ class MainTest(unittest.TestCase):
             self.assertIn("refkey_v2=1", err)
             self.assertFalse(directory.exists())
 
+    def test_main_names_j314c_on_eopnotsupp(self):
+        for answers in ({"attestation": OSError(errno.EOPNOTSUPP, "Operation not supported")},
+                        {"system": {(1, 1): OSError(errno.EOPNOTSUPP, "Operation not supported")}}):
+            with self.subTest(answers=answers), tempfile.TemporaryDirectory() as root, \
+                    FakeDevice(**answers).installed():
+                directory = Path(root) / "bundle"
+                code, _, err = run_main("--output-dir", str(directory),
+                                        "--include-system-public-keys")
+                self.assertEqual(code, 1)
+                self.assertIn("Operation not supported", err)
+                self.assertIn("J314c", err)
+                self.assertFalse(directory.exists())
+
     def test_main_uses_the_device_option(self):
         with tempfile.TemporaryDirectory() as root, \
                 FakeDevice(device="/dev/other-sep").installed() as device:

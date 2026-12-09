@@ -41,6 +41,8 @@ pub(crate) struct RefkeySession {
     rejected: bool,
     /// The enclave's refusal to attest has been logged this boot.
     attest_refusal_logged: bool,
+    /// The refusal of `refkey_attest_acl=1` off J314c has been logged.
+    acl_refusal_logged: bool,
 }
 
 impl RefkeySession {
@@ -48,6 +50,7 @@ impl RefkeySession {
         Self {
             rejected: false,
             attest_refusal_logged: false,
+            acl_refusal_logged: false,
         }
     }
 
@@ -155,6 +158,8 @@ fn complete_attestation_der(der: &[u8]) -> bool {
 impl SepData {
     // System-key getters use keybag -1, not the target ref-key's designated
     // identity bag. Keep only the negotiated profile's operation envelope.
+    // Only profiles with `refkey_attestation` (J314c, envelope 3) send it;
+    // the variant-5 envelope here is unverified and unreached.
     fn sks_req_system_public_key(&self, der_set: &[u8]) -> Result<SksRequest> {
         let envelope = match self.profile.key_store {
             profile::KeyStore::Sepos13 { .. } => 3,
@@ -420,6 +425,20 @@ impl SepData {
             }
         }
         session.may_create()?;
+        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
+        // The ACL is fixed at creation and has only been tried on J314c.
+        // Elsewhere create no key at all rather than one without the ACL the
+        // parameter asked for, which could never be changed.
+        if attest_acl && !self.profile.refkey_attestation {
+            if !session.acl_refusal_logged {
+                session.acl_refusal_logged = true;
+                dev_err!(
+                    self.dev,
+                    "sks: refkey_attest_acl=1 is only supported on J314c; not creating the machine ref-key (unset it to create one without the ACL)\n"
+                );
+            }
+            return Err(EOPNOTSUPP);
+        }
 
         let Some(blob) = self.sks_create_refkey(handle, secret) else {
             dev_warn!(
@@ -432,7 +451,6 @@ impl SepData {
         // proved it still signs and unseals: an existing key file is never
         // replaced, so a key the ACL locked out would end trusted-key
         // sealing on this slot for good.
-        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
         if !keep_new_refkey(attest_acl, || self.sks_refkey_round_trip(handle, &blob)) {
             dev_err!(
                 self.dev,
@@ -667,8 +685,17 @@ impl SepData {
     /// Export committed-UIK attestation of the existing machine key.
     /// This path never creates, replaces, or persists a key, and never logs its
     /// reference blob, public point, or attestation payload.
+    ///
+    /// Only on J314c, the one board `oska` has run on; elsewhere
+    /// `EOPNOTSUPP` before any exchange. On J314c (the T6000 profile, the
+    /// 13.5 key store) the request goes through the envelope-3 branches
+    /// below; the variant-5 branches are unreached until another board is
+    /// verified and enabled in its profile.
     pub(crate) fn refkey_export_attestation(&self) -> Result<(KVec<u8>, KVec<u8>)> {
         use crate::der::RefKeyValue as RV;
+        if !self.profile.refkey_attestation {
+            return Err(EOPNOTSUPP);
+        }
         self.wait_for_trusted_ready()?;
         self.load_existing_machine_refkey()?;
         let (blob, public_key) = {
@@ -757,6 +784,10 @@ impl SepData {
         use crate::der::RefKeyValue as RV;
         if !system_key_selector_ok(system_key_type, generation) {
             return Err(EINVAL);
+        }
+        // As the export: only on J314c, where `oskgp` has run.
+        if !self.profile.refkey_attestation {
+            return Err(EOPNOTSUPP);
         }
         self.wait_for_trusted_ready()?;
         let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();

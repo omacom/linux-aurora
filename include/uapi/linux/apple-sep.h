@@ -135,6 +135,8 @@ struct sep_bio_attest {
  * version is 1; all reserved bytes and unused DER bytes are zero on success.
  * EOVERFLOW means the complete DER exceeds this API's fixed bound. EBUSY means
  * an enrol, a verify or a deletion is running; retry once it has finished.
+ * EOPNOTSUPP: this Mac is not one the request has been verified on (only the
+ * 14-inch M1 Max MacBook Pro, J314c); SEP_BIO_SYSTEM_PUBLIC_KEY likewise.
  */
 #define SEP_BIO_EXPORT_ATTESTATION_MAX 4096
 struct sep_bio_export_attestation {

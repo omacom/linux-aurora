@@ -246,6 +246,10 @@ def main():
               "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
         return 1
     except OSError as error:
+        if error.errno == errno.EOPNOTSUPP:
+            print(f"export failed: {error.strerror}: the SEP driver allows attestation "
+                  "export only on the 14-inch M1 Max MacBook Pro (J314c)", file=sys.stderr)
+            return 1
         if error.errno != errno.ENOKEY:
             print(f"export failed: {error}", file=sys.stderr)
             return 1

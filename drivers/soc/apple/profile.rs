@@ -184,6 +184,11 @@ pub(crate) struct PlatformProfile {
     /// The `xart_guard` level when the parameter is left at its default (see
     /// [`crate::xart_guard`]).
     pub(crate) xart_guard: u8,
+    /// Whether the system-key requests (`oska` attestation of the machine
+    /// ref-key, `oskgp` public data) and a ref-key created with the
+    /// attestation ACL are allowed. They have only been seen working on
+    /// J314c; everywhere else they are refused before reaching the enclave.
+    pub(crate) refkey_attestation: bool,
 }
 
 pub(crate) const T8103: PlatformProfile = PlatformProfile {
@@ -221,6 +226,7 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // macOS shares this enclave: keep Linux to its own xART records.
     xart_guard: 1,
+    refkey_attestation: false,
 };
 
 /// M1 Pro (J316s). The M1 family cold-boots its SEP like T8103, so the boot
@@ -264,6 +270,7 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     // keybag can only be created there with xart_guard=0. J314c has its own
     // default: see T6000_J314C.
     xart_guard: 1,
+    refkey_attestation: false,
 };
 
 /// M1 Max MacBook Pro 14" (J314c): [`T6000`] with the xART guard off by
@@ -272,10 +279,12 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
 /// refuses the pre-Linux record a cold-boot keybag creation rewrites
 /// (XART-SAFETY.md). `xart_guard=1` restores the guard on this board. Every
 /// other T6000/T6001 board keeps T6000's level 1. Keyed on the board, as
-/// T8122 is on J613/J615, so no other M1 Pro/Max loses the guard.
+/// T8122 is on J613/J615, so no other M1 Pro/Max loses the guard. It is also
+/// the only board the system-key attestation requests have run on.
 pub(crate) const T6000_J314C: PlatformProfile = PlatformProfile {
     name: "T6000/J314c",
     xart_guard: 0,
+    refkey_attestation: true,
     ..T6000
 };
 
@@ -310,6 +319,7 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
+    refkey_attestation: false,
 };
 
 /// M2 Pro/Max on system firmware before 26.3. Their enclave refuses the
@@ -366,6 +376,7 @@ pub(crate) const T8140: PlatformProfile = PlatformProfile {
     // Linux records from before the guard's list exist here, and Linux has
     // left the macOS records unchanged on this platform.
     xart_guard: 0,
+    refkey_attestation: false,
 };
 
 /// MacBook Air M2 (J413, J415). iBoot leaves the SEP running and the Mesa
@@ -411,6 +422,7 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     nonce_session: false,
     // Guarded from its first Linux boot (2026-10-16): no record refused.
     xart_guard: 1,
+    refkey_attestation: false,
 };
 
 /// MacBook Air M3 (J613, J615). The J613 and J615 ADTs (26.6.2, 25G83) are
@@ -666,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn the_board_variant_changes_only_the_guard() {
+    fn the_board_variant_changes_only_the_guard_and_attestation() {
         let (a, b) = (&T6000, &T6000_J314C);
         assert!(a.shmem_capacity == b.shmem_capacity);
         assert!(a.shmem_first_item == b.shmem_first_item);
@@ -682,6 +694,18 @@ mod tests {
         assert!(a.keybag_create.arg == b.keybag_create.arg);
         assert!(a.persistent_enrol == b.persistent_enrol);
         assert!(a.nonce_session == b.nonce_session);
+    }
+
+    #[test]
+    fn system_key_attestation_is_j314c_only() {
+        assert!(T6000_J314C.refkey_attestation);
+        for p in [&T8103, &T6000, &T6020, &T6020_SEPOS13, &T8140, &T8112, &T8122] {
+            assert!(!p.refkey_attestation);
+        }
+        let j314c = selected(&[b"apple,j314c", b"apple,t6001"]);
+        assert!(j314c.is_some_and(|p| p.refkey_attestation));
+        let j316c = selected(&[b"apple,j316c", b"apple,t6001"]);
+        assert!(j316c.is_some_and(|p| !p.refkey_attestation));
     }
 
     #[test]

@@ -43,6 +43,8 @@ Errors from the ioctls:
 - `EOVERFLOW`: the enclave returned more than 4096 bytes.
 - `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is
   running on the device; retry once it has finished.
+- `EOPNOTSUPP`: the driver allows these requests only on the 14-inch M1
+  Max MacBook Pro (J314c), the one Mac they have been verified on.
 - `ENODEV` or `ETIMEDOUT`: the enclave key store did not come up.
 - `EIO`: any other enclave failure, such as a key store that failed to
   initialise, a refused attestation or a malformed reply.
