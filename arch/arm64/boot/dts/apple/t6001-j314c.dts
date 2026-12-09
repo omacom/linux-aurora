@@ -55,7 +55,10 @@
 	firmware-name = "apple/mesacal-j314c.bin";
 };
 
-/* Opt-in powered snapshot; keep separate from the default-disabled node. */
+/*
+ * AES resources and IRQ are verified on J314c only. Every other T600x board
+ * keeps the shared node disabled and describes no AES interrupt.
+ */
 &aes {
 	interrupts-extended = <&aic AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
 	status = "okay";

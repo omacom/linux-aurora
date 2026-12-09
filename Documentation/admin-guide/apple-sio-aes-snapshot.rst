@@ -33,10 +33,13 @@ There is no claim that power transitions preserve a pre-Linux disable latch.
 
 The shared device-tree node is disabled by default and the Kconfig option
 defaults to N. A reviewed normal kernel/DTB build must explicitly enable the
-node on a board whose resources and revision have been verified. Keeping the
-node disabled prevents the device from being created; a check inside probe
-would be too late to prevent initial platform power-domain attachment. Do not
-use a dynamic node or forced module load as a substitute for that review.
+node on a board whose resources and revision have been verified. Only
+``t6001-j314c.dts`` (MacBookPro18,4) does so, with its verified interrupt;
+other T600x boards keep the node disabled and describe no AES interrupt.
+Keeping the node disabled prevents the device from being created; a check
+inside probe would be too late to prevent initial platform power-domain
+attachment. Do not use a dynamic node or forced module load as a substitute
+for that review.
 
 The verified T6001/J314c firmware metadata used for this layout identifies engine
 0x39b060000 (0x4000 bytes), shared disable bank 0x2922d0000 (0x8000 bytes),
