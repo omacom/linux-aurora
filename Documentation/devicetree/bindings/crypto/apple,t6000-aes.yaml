@@ -16,6 +16,10 @@ description: |
   shared disable word at offset zero. It does not describe other revisions
   or firmware layouts with per-slot disable-register overrides.
 
+  The resources have been verified against T6001 (J314c) firmware data
+  only. The node is present but disabled on every T600x die; a board
+  enables it once its resources and interrupt have been verified.
+
 properties:
   compatible:
     const: apple,t6000-aes
@@ -38,7 +42,7 @@ properties:
   power-domains:
     maxItems: 1
 
-  interrupts-extended:
+  interrupts:
     maxItems: 1
     description: Engine completion and FIFO status interrupt
 
@@ -53,6 +57,9 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
     soc {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -64,6 +71,7 @@ examples:
             reg-names = "engine", "key-disable";
             iommus = <&sio_dart_0 1>, <&sio_dart_1 1>;
             power-domains = <&ps_aes>;
-            status = "disabled";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
         };
     };
