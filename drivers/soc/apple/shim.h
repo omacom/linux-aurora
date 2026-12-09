@@ -120,7 +120,12 @@ struct sep_fv_ops {
 			    struct apple_sep_fv_new_file_key *key);
 };
 
+typedef int (*sep_fv_new_media_key_fn)(void *context, const u8 container_uuid[16],
+				       u8 *wrapped);
+
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
+int sep_fv_register_v2_with_media(void *context, const struct sep_fv_ops *ops,
+				  sep_fv_new_media_key_fn new_media_key);
 void sep_fv_unregister_v2(void *context);
 
 /* -- p256_shim.c ------------------------------------------------------- */

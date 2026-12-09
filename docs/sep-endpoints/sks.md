@@ -48,7 +48,7 @@ transport status, response image and operation status checks still apply.
 | HANDLE_TIMER_FIRE | timer_header_fields | expired_handle, timer_kind, reserved_fields, opaque_token, opaque_counter; the request field meanings are not fully named |
 | VERIFY_SECRET | designated_handle, secret_blob, optional_context_blob, verification_flags | structure_variant, returned_state_flags; context and password-validation modes differ |
 | PERFORM_OPERATION | bag_handle, envelope_version, operation_DER | operation-specific DER/blob result; create/sign/attest/seal are nested operations, not new top-level opcodes |
-| NEW_PFK | volume_handle, parameters_DER, protection_class, options, context_blob, auxiliary_blob | Wrapped file-key result; complete filesystem integration not implied |
+| NEW_PFK | volume_handle, parameters_DER, protection_class, options, context_blob, auxiliary_blob | Wrapped file-key result; complete filesystem integration not implied. For protection class 14 the class-wrapped copy (40 bytes) is a container media key, which UNWRAP_MEDIA_KEY for class 14 takes back, also after a restart (`apple_sep_fv_new_media_key`) |
 | UNWRAP_PFK | volume_handle, parameters_DER, protection_class, wrapped_key, wrapped_wrapping_key, auxiliary_blob, options | Unwrapped file-key result in the existing storage path |
 | UNWRAP_MEDIA_KEY | wrapped_media_key, bag_handle, protection_class | Parsed storage-key response; not general key export |
 | NEW_VEK | parameters_DER, secret, KEK_record, domain_binding | Wrapped VEK record; no independent proof of macOS volume compatibility |

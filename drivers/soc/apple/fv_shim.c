@@ -11,9 +11,11 @@
 static DECLARE_RWSEM(apple_sep_fv_registration_lock);
 static DEFINE_MUTEX(apple_sep_fv_call_lock);
 static struct sep_fv_ops apple_sep_fv_ops;
+static sep_fv_new_media_key_fn apple_sep_fv_new_media;
 static void *apple_sep_fv_context;
 
-int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
+int sep_fv_register_v2_with_media(void *context, const struct sep_fv_ops *ops,
+				  sep_fv_new_media_key_fn new_media_key)
 {
 	int ret = 0;
 
@@ -28,10 +30,18 @@ int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
 		ret = -EBUSY;
 	else {
 		apple_sep_fv_ops = *ops;
+		apple_sep_fv_new_media = new_media_key;
 		apple_sep_fv_context = context;
 	}
 	up_write(&apple_sep_fv_registration_lock);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(sep_fv_register_v2_with_media);
+
+/* Preserve the six-callback registration used by the 7.3 intake. */
+int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
+{
+	return sep_fv_register_v2_with_media(context, ops, NULL);
 }
 EXPORT_SYMBOL_GPL(sep_fv_register_v2);
 
@@ -40,6 +50,7 @@ void sep_fv_unregister_v2(void *context)
 	down_write(&apple_sep_fv_registration_lock);
 	if (apple_sep_fv_context == context) {
 		apple_sep_fv_context = NULL;
+		apple_sep_fv_new_media = NULL;
 		memzero_explicit(&apple_sep_fv_ops, sizeof(apple_sep_fv_ops));
 	}
 	up_write(&apple_sep_fv_registration_lock);
@@ -313,3 +324,46 @@ int apple_sep_fv_new_file_key_v2(const u8 volume_uuid[16],
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_file_key_v2);
+
+struct new_media_key_call {
+	const u8 *container_uuid;
+	u8 *wrapped;
+};
+
+static int call_new_media_key(const struct sep_fv_ops *ops, void *argument)
+{
+	struct new_media_key_call *call = argument;
+
+	if (!apple_sep_fv_new_media)
+		return -EOPNOTSUPP;
+	return apple_sep_fv_new_media(apple_sep_fv_context, call->container_uuid,
+				      call->wrapped);
+}
+
+/**
+ * apple_sep_fv_new_media_key() - make the media key of a new APFS container
+ * @container_uuid: the new container's UUID, which its media keybag entry
+ *                  is filed under
+ * @wrapped: %APPLE_SEP_FV_MEDIA_KEY_SIZE bytes for the wrapped key
+ *
+ * Asks the Secure Enclave for a key of the media protection class, wrapped
+ * as the container's media keybag keeps it. apple_sep_fv_unwrap_media_key()
+ * with that class turns it into the key the container's keybag is read and
+ * written with. The enclave keeps no record of it: nothing to retire.
+ */
+int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped)
+{
+	struct new_media_key_call call = {
+		.container_uuid = container_uuid,
+		.wrapped = wrapped,
+	};
+	int ret;
+
+	if (!container_uuid || !wrapped)
+		return -EINVAL;
+	ret = apple_sep_fv_call(call_new_media_key, &call);
+	if (ret)
+		memzero_explicit(wrapped, APPLE_SEP_FV_MEDIA_KEY_SIZE);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_new_media_key);
