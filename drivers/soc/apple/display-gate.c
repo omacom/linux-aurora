@@ -243,6 +243,15 @@ static bool gate_dcpext_requested __initdata = true;
  */
 static bool gate_t6031_dcpext_requested __initdata;
 
+/*
+ * apple_t6031_display.dcpext_mask: which of dcpext0..3 (bit N: dcpextN) the
+ * gate may enable once apple_t6031_display.dcpext=1 asks for them; all four
+ * unless set. It stages pipes from the command line without a new device
+ * tree (0x3: dcpext0 and dcpext1). With dcpext off it enables nothing.
+ */
+#define GATE_T6031_DCPEXT_ALL	0xfU
+static u32 gate_t6031_dcpext_mask __initdata = GATE_T6031_DCPEXT_ALL;
+
 /* Whether the T6031 native display is requested: an explicit 0 or 1 wins. */
 static bool __init gate_t6031_wanted(int sw, bool default_board)
 {
@@ -316,6 +325,8 @@ struct gate_soc {
 	 */
 	bool dcpext_fe_first;
 	const char *dcpext_opt_in;	/* set: off unless this is on the command line */
+	const u32 *dcpext_mask;		/* set: bit N allows dcpextN */
+	const char *dcpext_mask_param;	/* the command line option that sets it */
 };
 
 static const struct gate_soc gate_t6030 __initconst = {
@@ -414,6 +425,8 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.dcpext_requested = &gate_t6031_dcpext_requested,
 	.dcpext_fe_first = true,
 	.dcpext_opt_in = "apple_t6031_display.dcpext=1",
+	.dcpext_mask = &gate_t6031_dcpext_mask,
+	.dcpext_mask_param = "apple_t6031_display.dcpext_mask",
 };
 
 static void __init gate_t6041_run(void);
@@ -1282,6 +1295,30 @@ static int __init gate_t6031_dcpext_setup(char *arg)
 }
 early_param("apple_t6031_display.dcpext", gate_t6031_dcpext_setup);
 
+/* Bits past dcpext3 are refused: there is no such processor to stage. */
+static int __init gate_t6031_dcpext_mask_setup(char *arg)
+{
+	u32 mask;
+	int ret;
+
+	if (!arg)
+		return -EINVAL;
+	ret = kstrtou32(arg, 0, &mask);
+	if (ret)
+		return ret;
+	if (mask & ~GATE_T6031_DCPEXT_ALL)
+		return -EINVAL;
+	gate_t6031_dcpext_mask = mask;
+	return 0;
+}
+early_param("apple_t6031_display.dcpext_mask", gate_t6031_dcpext_mask_setup);
+
+/* Whether @mask (none: every processor) lets the gate enable dcpext@index. */
+static bool __init gate_dcpext_allowed(const u32 *mask, unsigned int index)
+{
+	return !mask || (index < 32 && (*mask & BIT(index)));
+}
+
 static bool gate_scanout_requested __initdata = true;
 
 static int __init gate_scanout_setup(char *arg)
@@ -1798,6 +1835,10 @@ static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
 		gate_ext_refuse(np, "power, memory or PMP prerequisites are not described");
 		goto put;
 	}
+	if (!gate_dcpext_allowed(gate_soc->dcpext_mask, ext.index)) {
+		gate_ext_refuse(np, "not in the command line's dcpext mask");
+		goto put;
+	}
 	/*
 	 * The display driver refuses any other firmware at probe. Its Type-C
 	 * routes would then never register, and every port that lists them
@@ -1840,6 +1881,8 @@ static void __init gate_dcpext(const char *refuse)
 	if (!refuse && !*gate_soc->dcpext_requested)
 		refuse = gate_soc->dcpext_opt_in ?
 			 "not requested on the command line" : "disabled on the command line";
+	if (!refuse && gate_soc->dcpext_mask)
+		gate_info("%s=%#x\n", gate_soc->dcpext_mask_param, *gate_soc->dcpext_mask);
 	for_each_compatible_node(np, NULL, gate_soc->dcpext_compat)
 		gate_dcpext_one(np, refuse);
 }
