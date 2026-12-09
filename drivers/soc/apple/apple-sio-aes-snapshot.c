@@ -19,10 +19,47 @@
 #define APPLE_AES_V3_READY_MASK		0x3f80
 #define APPLE_AES_DISABLE_MASK		0x07
 
+enum apple_aes_readiness {
+	APPLE_AES_READY,
+	APPLE_AES_NOT_READY,
+	APPLE_AES_ALL_ONES,
+};
+
 struct apple_aes_snapshot {
 	u32 readiness;
+	enum apple_aes_readiness readiness_state;
 	u32 disable;
 	bool disable_valid;
+};
+
+/*
+ * Revision 3 requires every readiness bit, not just a nonzero word. An
+ * all-ones read is told apart: it is what an unpowered or absent block
+ * returns, not a block that is merely not ready yet.
+ */
+static enum apple_aes_readiness apple_aes_snapshot_readiness(u32 readiness)
+{
+	if (readiness == ~0U)
+		return APPLE_AES_ALL_ONES;
+	if ((readiness & APPLE_AES_V3_READY_MASK) != APPLE_AES_V3_READY_MASK)
+		return APPLE_AES_NOT_READY;
+	return APPLE_AES_READY;
+}
+
+/* Records the disable word unless it reads all-ones. */
+static void apple_aes_snapshot_record_disable(struct apple_aes_snapshot *snapshot,
+					      u32 value)
+{
+	if (value == ~0U)
+		return;
+	snapshot->disable = value & APPLE_AES_DISABLE_MASK;
+	snapshot->disable_valid = true;
+}
+
+static const char *const apple_aes_readiness_names[] = {
+	[APPLE_AES_READY] = "ready",
+	[APPLE_AES_NOT_READY] = "not-ready",
+	[APPLE_AES_ALL_ONES] = "all-ones",
 };
 
 static int apple_aes_snapshot_show(struct seq_file *s, void *unused)
@@ -33,6 +70,8 @@ static int apple_aes_snapshot_show(struct seq_file *s, void *unused)
 	seq_printf(s, "readiness_raw: %#010x\n", snapshot->readiness);
 	seq_printf(s, "readiness_required_mask: %#010x\n",
 		   APPLE_AES_V3_READY_MASK);
+	seq_printf(s, "readiness_state: %s\n",
+		   apple_aes_readiness_names[snapshot->readiness_state]);
 	if (!snapshot->disable_valid) {
 		seq_puts(s, "disable_state: unavailable\n");
 		seq_puts(s, "uid1_disable_bit: unavailable\n");
@@ -57,11 +96,19 @@ static void apple_aes_snapshot_remove_debugfs(void *directory)
 	debugfs_remove_recursive(directory);
 }
 
+/*
+ * The engine bank is this device's own and is claimed. The key-disable bank is
+ * shared by the SoC's key-disable controls, and this driver reads one word of
+ * it, so it is mapped without claiming the region: a later driver for that
+ * bank must not get -EBUSY because of a diagnostic.
+ */
 static void __iomem *apple_aes_snapshot_map(struct platform_device *pdev,
 					    unsigned int index, const char *name,
-					    resource_size_t expected_size)
+					    resource_size_t expected_size,
+					    bool shared)
 {
 	struct resource *resource, *named;
+	void __iomem *base;
 
 	resource = platform_get_resource(pdev, IORESOURCE_MEM, index);
 	named = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
@@ -69,7 +116,11 @@ static void __iomem *apple_aes_snapshot_map(struct platform_device *pdev,
 	    resource_size(resource) != expected_size)
 		return IOMEM_ERR_PTR(-EINVAL);
 
-	return devm_ioremap_resource(&pdev->dev, resource);
+	if (!shared)
+		return devm_ioremap_resource(&pdev->dev, resource);
+	base = devm_ioremap(&pdev->dev, resource->start,
+			    resource_size(resource));
+	return base ? base : IOMEM_ERR_PTR(-ENOMEM);
 }
 
 static int apple_aes_snapshot_probe(struct platform_device *pdev)
@@ -93,10 +144,10 @@ static int apple_aes_snapshot_probe(struct platform_device *pdev)
 	if (platform_get_resource(pdev, IORESOURCE_MEM, 2))
 		return dev_err_probe(dev, -EINVAL, "Unexpected register bank\n");
 
-	engine = apple_aes_snapshot_map(pdev, 0, "engine", 0x4000);
+	engine = apple_aes_snapshot_map(pdev, 0, "engine", 0x4000, false);
 	if (IS_ERR(engine))
 		return dev_err_probe(dev, PTR_ERR(engine), "Invalid engine bank\n");
-	disable = apple_aes_snapshot_map(pdev, 1, "key-disable", 0x8000);
+	disable = apple_aes_snapshot_map(pdev, 1, "key-disable", 0x8000, true);
 	if (IS_ERR(disable))
 		return dev_err_probe(dev, PTR_ERR(disable), "Invalid disable bank\n");
 
@@ -113,20 +164,15 @@ static int apple_aes_snapshot_probe(struct platform_device *pdev)
 
 	/*
 	 * At most two AES register reads; no polling or register writes.
-	 * Revision 3 requires every readiness bit, not just a nonzero word.
-	 * Reject all-ones reads conservatively as unavailable as well.
+	 * Readiness is sampled once, as soon as the domain is up: a block that
+	 * is merely slow reads as not-ready, which the state file names, and
+	 * a rebind samples it again. See the admin guide.
 	 */
 	snapshot->readiness = readl(engine + APPLE_AES_READINESS_OFFSET);
-	if (snapshot->readiness != ~0U &&
-	    (snapshot->readiness & APPLE_AES_V3_READY_MASK) ==
-						APPLE_AES_V3_READY_MASK) {
-		u32 value = readl(disable);
-
-		if (value != ~0U) {
-			snapshot->disable = value & APPLE_AES_DISABLE_MASK;
-			snapshot->disable_valid = true;
-		}
-	}
+	snapshot->readiness_state =
+		apple_aes_snapshot_readiness(snapshot->readiness);
+	if (snapshot->readiness_state == APPLE_AES_READY)
+		apple_aes_snapshot_record_disable(snapshot, readl(disable));
 
 	/*
 	 * The snapshot is taken. A refused suspend (for example with
@@ -179,3 +225,7 @@ module_platform_driver(apple_aes_snapshot_driver);
 
 MODULE_DESCRIPTION("Apple T6000 AES powered-probe status snapshot");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_APPLE_SIO_AES_SNAPSHOT_KUNIT_TEST)
+#include "apple-sio-aes-snapshot-test.c"
+#endif

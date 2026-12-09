@@ -16,9 +16,15 @@ DMA, write a FIFO, access a DKEY bank or write any AES register.
 The driver takes at most two register reads during probe: the engine readiness
 word at offset 0x0c, followed by the shared disable word at offset zero only
 when every native readiness-mask bit (0x3f80) is set. All-ones values are
-conservatively rejected. There is no polling or retry. Unready or rejected
-reads yield unavailable disable state, never an inference from zero-filled
-storage. Reading the diagnostic file accesses only the cached result.
+conservatively rejected. There is no polling or retry: readiness is sampled
+once, as soon as the power domain is up, so a block that is merely slow to
+become ready reads as ``not-ready``; unbinding and binding the device samples
+it again. Unready or rejected reads yield unavailable disable state, never an
+inference from zero-filled storage. Reading the diagnostic file accesses only
+the cached result.
+
+The engine bank is claimed by the driver. The shared disable bank is only
+mapped, not claimed, so another driver for that bank can still bind.
 
 Power and ownership
 ===================
@@ -57,7 +63,10 @@ debugfs file is::
 
   /sys/kernel/debug/apple-sio-aes-snapshot-<device-name>/state
 
-It reports ``phase: powered-probe`` and the sampled readiness word. When
+It reports ``phase: powered-probe``, the sampled readiness word, and
+``readiness_state``: ``ready`` when every required bit is set, ``not-ready``
+when one is clear, or ``all-ones`` for the value an unpowered or absent block
+reads as. When
 readiness or the disable read is unavailable, every disable bit is reported
 as ``unavailable``. Otherwise it reports the shared word's UID1 bit 0, GID0
 bit 1 and GID1 bit 2 as ``set`` or ``clear``. A clear disable bit does not

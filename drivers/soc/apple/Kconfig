@@ -107,6 +107,17 @@ config APPLE_SIO_AES_SNAPSHOT
 
 	  If unsure, say N.
 
+config APPLE_SIO_AES_SNAPSHOT_KUNIT_TEST
+	bool "KUnit tests for the Apple T6000 AES snapshot" if !KUNIT_ALL_TESTS
+	depends on APPLE_SIO_AES_SNAPSHOT && KUNIT
+	depends on KUNIT=y || APPLE_SIO_AES_SNAPSHOT=m
+	default KUNIT_ALL_TESTS
+	help
+	  Test the snapshot's readiness and disable-word decisions on values,
+	  without touching hardware. Only useful for kernel developers.
+
+	  If unsure, say N.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
