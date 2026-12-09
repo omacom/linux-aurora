@@ -27,6 +27,12 @@ use super::object::{Class, FwObject, Objects, Placement, Request};
 use super::Firmware;
 use crate::driver::AsahiDrmDevice as AsahiDevice;
 
+// A pool-table entry holds one pool (its pages in bits 63:52); the entry count is a 12-bit field
+// of the GPU's rebuild request and the table is one 0x1000-byte object.
+static_assert!(pools::TABLE_VALID == (sizes::POOL_SIZE / pools::SEED_BYTES) << 52);
+static_assert!(pools::TABLE_ENTRIES < 0x1000);
+static_assert!(pools::TABLE_ENTRIES as usize * 8 <= 0x1000);
+
 /// Firmware class of firmware-maintained command objects.
 pub(crate) const fn cmd_fw() -> Class {
     if tuning::FW_CACHED {
@@ -204,6 +210,8 @@ impl ComputeGraph {
                 off += pools::SEED_BYTES;
             }
         }
+        // One entry per 0x40-byte row; the row's other seven entries stay zero (a zeroed
+        // allocation), so the GPU reads them as empty runs.
         for (k, pool) in self.pools.iter().enumerate() {
             let gva = pool.gva.ok_or(EINVAL)?;
             self.pool_table
@@ -218,7 +226,7 @@ impl ComputeGraph {
         m.w32(manager::SEEDS_A, pools::SEEDS)?;
         m.w32(manager::SEEDS_B, pools::SEEDS)?;
         m.w64(manager::POOL_TABLE, self.pool_table.gva.ok_or(EINVAL)?)?;
-        m.w32(manager::UNK_44, manager::UNK_44_VALUE)?;
+        m.w32(manager::TABLE_ENTRIES, pools::TABLE_ENTRIES)?;
         m.w64(manager::COUNTER, self.counter.va)?;
         self.counter.w32(0, 1)?;
 
