@@ -1994,6 +1994,18 @@ static unsigned int uclamp_scope_set(unsigned int value, bool raise)
 }
 
 /**
+ * sched_util_min_scope_prepare - activate utilization clamping before I/O
+ *
+ * May sleep and take the CPU hotplug read lock. Call from setup if later
+ * scope entry must not take the locks needed to patch the static key.
+ */
+void sched_util_min_scope_prepare(void)
+{
+	static_branch_enable(&sched_uclamp_used);
+}
+EXPORT_SYMBOL_GPL(sched_util_min_scope_prepare);
+
+/**
  * sched_util_min_scope_enter - request a temporary current-task capacity floor
  * @value: capacity hint, 0..1024, subject to user, cgroup and system caps
  *
