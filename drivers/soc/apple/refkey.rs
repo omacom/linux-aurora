@@ -644,3 +644,44 @@ impl SepData {
     }
 }
 
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_refkey_der)]
+mod tests {
+    use super::*;
+
+    fn sequence(header: &[u8], body_len: usize) -> Result<KVec<u8>> {
+        let mut der = KVec::new();
+        der.extend_from_slice(header, GFP_KERNEL)?;
+        der.resize(header.len() + body_len, 0x5a, GFP_KERNEL)?;
+        Ok(der)
+    }
+
+    #[test]
+    fn attestation_der_accepts_canonical_lengths() -> Result<()> {
+        assert!(complete_attestation_der(&sequence(&[0x30, 0x02], 2)?));
+        assert!(complete_attestation_der(&sequence(&[0x30, 0x7f], 127)?));
+        assert!(complete_attestation_der(&sequence(&[0x30, 0x81, 0x80], 128)?));
+        assert!(complete_attestation_der(&sequence(&[0x30, 0x82, 0x01, 0x00], 256)?));
+        assert!(complete_attestation_der(&sequence(&[0x30, 0x82, 0x0f, 0xfc], 4092)?));
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_der_rejects_bad_framing() -> Result<()> {
+        assert!(!complete_attestation_der(&[]));
+        assert!(!complete_attestation_der(&[0x30]));
+        // Not a SEQUENCE, empty, truncated, trailing bytes.
+        assert!(!complete_attestation_der(&sequence(&[0x31, 0x02], 2)?));
+        assert!(!complete_attestation_der(&[0x30, 0x00]));
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x03], 2)?));
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x02], 3)?));
+        // Indefinite, non-minimal, leading zero, length field too long.
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x80], 2)?));
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x81, 0x7f], 127)?));
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x82, 0x00, 0x80], 128)?));
+        assert!(!complete_attestation_der(&sequence(&[0x30, 0x83, 0x00, 0x01, 0x00], 256)?));
+        // Long form with the length bytes cut off.
+        assert!(!complete_attestation_der(&[0x30, 0x82, 0x01]));
+        Ok(())
+    }
+}

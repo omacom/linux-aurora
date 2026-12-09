@@ -165,3 +165,24 @@ pub(crate) fn octet_string_body(tlv: &[u8]) -> Option<&[u8]> {
         _ => None,
     }
 }
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_der)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn booleans_encode_canonically_and_sort_by_key() -> Result<()> {
+        let set = encode_refkey_set(&[
+            (b"odel".as_slice(), RefKeyValue::Bool(true)),
+            (b"oa".as_slice(), RefKeyValue::Bool(false)),
+        ])?;
+        let expected: &[u8] = &[
+            0x31, 0x14, //
+            0x30, 0x07, 0x0c, 0x02, b'o', b'a', 0x01, 0x01, 0x00, //
+            0x30, 0x09, 0x0c, 0x04, b'o', b'd', b'e', b'l', 0x01, 0x01, 0xff,
+        ];
+        assert_eq!(&set[..], expected);
+        Ok(())
+    }
+}
