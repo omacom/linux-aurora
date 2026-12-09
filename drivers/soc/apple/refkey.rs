@@ -411,7 +411,6 @@ impl SepData {
         items.push((b"d", RV::Octets(challenge)), GFP_KERNEL).ok()?;
         items.push((b"rk", RV::Der(refkey_blob)), GFP_KERNEL).ok()?;
         let der = crate::der::encode_refkey_set(&items).ok()?;
-        dev_warn!(self.dev, "sks: oa sent {} bytes dig {}", der.len(), challenge.len());
         let out = self.sks_send(self.sks_req_refkey(handle.value(), &der))?;
         if out.reply.status != 0 {
             dev_warn!(
@@ -459,12 +458,6 @@ impl SepData {
             ));
         }
         let sig = self.sks_refkey_sign(handle, &blob, challenge);
-        if *crate::module_parameters::refkey_attest_acl.value() != 0 {
-            let _ = self.refkey_oa(handle, &blob, challenge);
-            for (t, g) in [(1u32, 1u32), (3, 1), (2, 3), (2, 2)] {
-                let _ = self.refkey_oska(handle, &blob, t, g);
-            }
-        }
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
         Ok((sig.ok_or(EIO)?, pubk))
     }
@@ -577,98 +570,6 @@ impl SepData {
         let mut exported = KVec::new();
         exported.extend_from_slice(data, GFP_KERNEL)?;
         Ok(exported)
-    }
-
-    /// Attestation-chained (op `oa`): the enclave returns its own attestation over
-    /// the ref-key, which only works when the key was created with the `oa` ACL bit.
-    pub(crate) fn refkey_oa(
-        &self,
-        handle: crate::sks::KeyBagHandle,
-        blob: &[u8],
-        digest: &[u8],
-    ) -> Option<KVec<u8>> {
-        use crate::der::RefKeyValue as RV;
-        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
-        // oa takes a nested request: d is a dictionary naming the key to be
-        // attested, and the outer rk is the attesting key. With a single key
-        // the two are the same blob. `inner` must outlive `items`.
-        let inner = {
-            let mut it: KVec<(&[u8], RV<'_>)> = KVec::new();
-            it.push((b"rk", RV::Der(blob)), GFP_KERNEL).ok()?;
-            crate::der::encode_refkey_set(&it).ok()?
-        };
-        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
-        items.push((b"o", RV::Utf8(b"oa")), GFP_KERNEL).ok()?;
-        items.push((b"d", RV::Der(&inner)), GFP_KERNEL).ok()?;
-        items.push((b"rk", RV::Der(blob)), GFP_KERNEL).ok()?;
-        if let Ok(d) = crate::der::encode_refkey_set(&items) {
-            dev_warn!(self.dev, "sks: oa der len {}", d.len());
-            for (n, chunk) in d.chunks(16).enumerate() {
-                if n > 3 { break; }
-                dev_warn!(self.dev, "sks: oa {:02x?}", chunk);
-            }
-        }
-        let der = crate::der::encode_refkey_set(&items).ok()?;
-        let out = self.sks_send(self.sks_req_refkey(handle.value(), &der))?;
-        let out_ver = out.reply.status;
-        dev_warn!(
-            self.dev,
-            "sks: oa probe status {} response {} bytes\n",
-            out.reply.status,
-            out.response.len()
-        );
-        if out.reply.status != 0 {
-            return None;
-        }
-        let mut owned: KVec<u8> = KVec::new();
-        owned.extend_from_slice(&out.response, GFP_KERNEL).ok()?;
-        Some(owned)
-    }
-
-    /// System-key attestation (op `oska`): attests `target` using a committed
-    /// system key selected by type, e.g. 2 = UIK committed (`com.apple.setoken.uikc`).
-    /// Apple reaches this via aks_system_key_attest (0x187DC24DC), which adds the
-    /// system-key type and a generation number (0x187DC2548).
-    pub(crate) fn refkey_oska(
-        &self,
-        handle: crate::sks::KeyBagHandle,
-        target: &[u8],
-        syskey_type: u32,
-        generation: u32,
-    ) -> Option<KVec<u8>> {
-        use crate::der::RefKeyValue as RV;
-        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
-        items.push((b"o", RV::Utf8(b"oska")), GFP_KERNEL).ok()?;
-        items.push((b"rk", RV::Der(target)), GFP_KERNEL).ok()?;
-        items.push((b"skt", RV::Integer(syskey_type)), GFP_KERNEL).ok()?;
-        items.push((b"skg", RV::Integer(generation)), GFP_KERNEL).ok()?;
-        let der = crate::der::encode_refkey_set(&items).ok()?;
-        let out = self.sks_send(self.sks_req_refkey(handle.value(), &der))?;
-        dev_warn!(
-            self.dev,
-            "sks: oska skt={} skg={} status {} resp {} bytes\n",
-            syskey_type,
-            generation,
-            out.reply.status,
-            out.response.len()
-        );
-        if out.reply.status != 0 {
-            return None;
-        }
-        if out.reply.status == 0 {
-            dev_warn!(self.dev, "sks: oska raw head {:02x?}", &out.response[..out.response.len().min(24)]);
-            if let Some(b) = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out) {
-                dev_warn!(self.dev, "sks: oska unwrapped {} bytes", b.len());
-                for chunk in b.chunks(20) {
-                    dev_warn!(self.dev, "sks: oska body {:02x?}", chunk);
-                }
-            } else {
-                dev_warn!(self.dev, "sks: oska unwrap FAILED");
-            }
-        }
-        let mut owned: KVec<u8> = KVec::new();
-        owned.extend_from_slice(&out.response, GFP_KERNEL).ok()?;
-        Some(owned)
     }
 
     /// Enclave ECIES-decrypt (o = "oecd"); takes the ephemeral from the front of `d`.
