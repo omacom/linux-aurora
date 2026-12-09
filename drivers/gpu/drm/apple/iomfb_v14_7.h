@@ -68,6 +68,8 @@ bool iomfb_v14_7_split_busy(struct apple_dcp *dcp);
 bool iomfb_v14_7_split_suspend(struct apple_dcp *dcp);
 bool iomfb_v14_7_split_route_begin(struct apple_dcp *dcp);
 void iomfb_v14_7_split_route_end(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_tracks_sink(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_draining(struct apple_dcp *dcp);
 void iomfb_v14_7_split_attach(struct apple_dcp *dcp);
 void iomfb_v14_7_split_disconnect(struct apple_dcp *dcp);
 int iomfb_v14_7_split_hint(struct apple_dcp *dcp, u8 *reply, size_t len);

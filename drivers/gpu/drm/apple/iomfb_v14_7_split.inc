@@ -133,6 +133,27 @@ void iomfb_v14_7_split_route_end(struct apple_dcp *dcp)
 		s->routing = false;
 }
 
+bool iomfb_v14_7_split_tracks_sink(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v14_7_split_tracks_sink, dcp);
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	return s && (s->owner || s->granted_peer >= 0 ||
+		     (dcp->v14 && READ_ONCE(dcp->v14->split_latched_off)));
+}
+
+bool iomfb_v14_7_split_draining(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v14_7_split_draining, dcp);
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	return s && s->owner && s->owner->split_closing;
+}
+
 static bool split_pipe_failed(struct apple_dcp *dcp)
 {
 	return READ_ONCE(dcp->crashed) || READ_ONCE(dcp->peer_unbinding) ||
@@ -291,6 +312,7 @@ static void iomfb_v14_7_split_withdraw(struct apple_dcp *dcp)
 
 void iomfb_v14_7_split_disconnect(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v14_7_split_disconnect, dcp);
 	split_sink_lost(dcp, SPLIT_DISCONNECTED);
 }
 
@@ -298,6 +320,7 @@ void iomfb_v14_7_split_attach(struct apple_dcp *dcp)
 {
 	struct dcp_v14_split_slot *s;
 
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v14_7_split_attach, dcp);
 	if (!dcp_is_v14_7_external(dcp))
 		return;
 	guard(mutex)(&split_peer_lock);

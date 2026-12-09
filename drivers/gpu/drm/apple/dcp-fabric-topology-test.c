@@ -526,6 +526,499 @@ static void topology_rgb8_only_test(struct kunit *test)
 							    t->first + RGB8_PORTS));
 }
 
+struct topology_hdmi_split_ctx {
+	struct apple_dcp dcp;
+	struct device *dev;
+	bool tracks_sink;
+	bool draining;
+	bool attached;
+	bool ordered_dual_stream;
+	int hpd_level;
+	int hpd_seq[8];
+	unsigned int hpd_seq_len;
+	unsigned int hpd_seq_idx;
+	int connect_ret;
+	unsigned int attaches;
+	unsigned int disconnects;
+	unsigned int connects;
+	unsigned int fixed_connects;
+	unsigned int capacity_notifies;
+	atomic_t recheck_runs;
+};
+
+static struct topology_hdmi_split_ctx *topology_hdmi_ctx;
+
+static void topology_hdmi_recheck_noop(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, hdmi_recheck_wq);
+	struct topology_hdmi_split_ctx *c = container_of(dcp,
+							 struct topology_hdmi_split_ctx,
+							 dcp);
+
+	atomic_inc(&c->recheck_runs);
+}
+
+static bool topology_hdmi_tracks_sink(struct apple_dcp *dcp)
+{
+	return topology_hdmi_ctx->tracks_sink;
+}
+
+static bool topology_hdmi_draining(struct apple_dcp *dcp)
+{
+	return topology_hdmi_ctx->draining;
+}
+
+static void topology_hdmi_attach(struct apple_dcp *dcp)
+{
+	topology_hdmi_ctx->attaches++;
+}
+
+static void topology_hdmi_disconnect(struct apple_dcp *dcp)
+{
+	topology_hdmi_ctx->disconnects++;
+}
+
+static int topology_hdmi_read_hpd(void *ctx)
+{
+	struct topology_hdmi_split_ctx *c = topology_hdmi_ctx;
+
+	if (c->hpd_seq_idx < c->hpd_seq_len)
+		return c->hpd_seq[c->hpd_seq_idx++];
+	return c->hpd_level;
+}
+
+static void topology_hdmi_wait_stub(void *ctx, unsigned int ms)
+{
+}
+
+static void topology_hdmi_connect_fixed_stub(void *ctx)
+{
+	topology_hdmi_ctx->fixed_connects++;
+}
+
+static void topology_hdmi_capacity_stub(void *ctx)
+{
+	topology_hdmi_ctx->capacity_notifies++;
+}
+
+static bool topology_hdmi_port_attached(struct apple_dcp *dcp)
+{
+	return topology_hdmi_ctx->attached;
+}
+
+static int topology_hdmi_dptx_connect(struct apple_dcp *dcp, u32 port)
+{
+	topology_hdmi_ctx->connects++;
+	return topology_hdmi_ctx->connect_ret;
+}
+
+static bool topology_hdmi_ordered_dual_stream(void)
+{
+	return topology_hdmi_ctx->ordered_dual_stream;
+}
+
+static void topology_hdmi_split_cleanup(void *data)
+{
+	struct topology_hdmi_split_ctx *c = data;
+
+	cancel_delayed_work_sync(&c->dcp.hdmi_settle_wq);
+	cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+	cancel_delayed_work_sync(&c->dcp.external_retry_wq);
+	c->dev->of_node = NULL;
+	topology_hdmi_ctx = NULL;
+}
+
+static struct topology_hdmi_split_ctx *topology_hdmi_split_init(struct kunit *test)
+{
+	static struct property pipe_compat = {
+		.name = "compatible", .value = "apple,t6031-dcpext",
+		.length = sizeof("apple,t6031-dcpext"),
+	};
+	static struct device_node pipe_node = { .properties = &pipe_compat };
+	struct topology_hdmi_split_ctx *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->dev = kunit_device_register(test, "dcp-hdmi-split");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, c->dev);
+	c->dev->of_node = &pipe_node;
+	c->dcp.dev = c->dev;
+	c->dcp.fw_compat = DCP_FIRMWARE_V_14_7;
+	c->dcp.external = true;
+	c->dcp.external_native = true;
+	c->dcp.active = true;
+	c->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	c->dcp.fixed_phy = (struct phy *)c;
+	c->dcp.hdmi_hpd = (struct gpio_desc *)c;
+	c->dcp.nr_typec_routes = 1;
+	spin_lock_init(&c->dcp.hdmi_presence_lock);
+	INIT_DELAYED_WORK(&c->dcp.hdmi_settle_wq, topology_noop);
+	INIT_DELAYED_WORK(&c->dcp.hdmi_recheck_wq, topology_hdmi_recheck_noop);
+	INIT_DELAYED_WORK(&c->dcp.external_retry_wq, topology_noop);
+	topology_hdmi_ctx = c;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_hdmi_split_cleanup, c), 0);
+	kunit_activate_static_stub(test, iomfb_v14_7_split_tracks_sink, topology_hdmi_tracks_sink);
+	kunit_activate_static_stub(test, iomfb_v14_7_split_draining, topology_hdmi_draining);
+	kunit_activate_static_stub(test, iomfb_v14_7_split_attach, topology_hdmi_attach);
+	kunit_activate_static_stub(test, iomfb_v14_7_split_disconnect, topology_hdmi_disconnect);
+	kunit_activate_static_stub(test, dcp_hdmi_read_hpd, topology_hdmi_read_hpd);
+	kunit_activate_static_stub(test, dcp_hdmi_wait, topology_hdmi_wait_stub);
+	kunit_activate_static_stub(test, dcp_hdmi_connect_fixed, topology_hdmi_connect_fixed_stub);
+	kunit_activate_static_stub(test, dcp_hdmi_capacity_available, topology_hdmi_capacity_stub);
+	kunit_activate_static_stub(test, dcp_hdmi_port_attached, topology_hdmi_port_attached);
+	kunit_activate_static_stub(test, dcp_dptx_connect, topology_hdmi_dptx_connect);
+	kunit_activate_static_stub(test, dcp_typec_ordered_dual_stream,
+				   topology_hdmi_ordered_dual_stream);
+	return c;
+}
+
+struct topology_hdmi_run_ctx {
+	bool borrowed;
+	bool keep_order;
+	int levels[2];
+	unsigned int reads, observed, connects, rebalances, waits;
+};
+
+static bool topology_run_borrowed(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	return r->borrowed;
+}
+
+static bool topology_run_keep_order(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	return r->keep_order;
+}
+
+static bool topology_run_false(void *ctx)
+{
+	return false;
+}
+
+static int topology_run_read(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	return r->levels[r->reads++];
+}
+
+static void topology_run_wait(void *ctx, unsigned int ms)
+{
+}
+
+static void topology_run_rebalance(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	r->rebalances++;
+}
+
+static void topology_run_waiting(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	r->waits++;
+}
+
+static void topology_run_observed(void *ctx, bool high, bool debounced)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	r->observed++;
+}
+
+static void topology_run_connect(void *ctx)
+{
+	struct topology_hdmi_run_ctx *r = ctx;
+
+	r->connects++;
+}
+
+static const struct dcp_fabric_hdmi_ops topology_run_ops = {
+	.borrowed = topology_run_borrowed,
+	.keep_order = topology_run_keep_order,
+	.dual_stream = topology_run_false,
+	.read_hpd = topology_run_read,
+	.wait = topology_run_wait,
+	.rebalance = topology_run_rebalance,
+	.waiting = topology_run_waiting,
+	.observed = topology_run_observed,
+	.connect_fixed = topology_run_connect,
+};
+
+/* Negative GPIO reads must abort before observed(), connect_fixed(), rebalance or waiting. */
+static void topology_hdmi_negative_read_test(struct kunit *test)
+{
+	struct topology_hdmi_run_ctx r = { .levels = { -EIO, 1 } };
+
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.observed, 0U);
+	KUNIT_EXPECT_EQ(test, r.connects, 0U);
+
+	r = (struct topology_hdmi_run_ctx){ .levels = { 1, -EIO } };
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.observed, 1U);
+	KUNIT_EXPECT_EQ(test, r.connects, 0U);
+
+	/* Borrowed branch treats negative GPIO reads as errors, never truthy. */
+	r = (struct topology_hdmi_run_ctx){ .borrowed = true, .keep_order = true,
+					    .levels = { -EIO, 1 } };
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.rebalances, 0U);
+
+	r = (struct topology_hdmi_run_ctx){ .borrowed = true, .keep_order = true,
+					    .levels = { 1, -EIO } };
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.rebalances, 0U);
+
+	r = (struct topology_hdmi_run_ctx){ .borrowed = true, .keep_order = false,
+					    .levels = { -EIO, 0 } };
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.waits, 0U);
+
+	r = (struct topology_hdmi_run_ctx){ .levels = { 1, 1 } };
+	KUNIT_EXPECT_TRUE(test, dcp_fabric_run_hdmi(&topology_run_ops, &r));
+	KUNIT_EXPECT_EQ(test, r.observed, 2U);
+	KUNIT_EXPECT_EQ(test, r.connects, 1U);
+}
+
+/* Transient -EIO during debounce retains a pending retry even when presence is PRESENT. */
+static void topology_hdmi_retry_after_error_test(struct kunit *test)
+{
+	struct topology_hdmi_split_ctx *c = topology_hdmi_split_init(test);
+	unsigned int i;
+	int before;
+
+	dcp_hdmi_edge(&c->dcp);
+	/* Sample high -> PRESENT, run_hdmi reads high then -EIO on debounce read. */
+	c->hpd_seq[0] = 1;
+	c->hpd_seq[1] = 1;
+	c->hpd_seq[2] = -EIO;
+	c->hpd_seq_len = 3;
+	c->hpd_seq_idx = 0;
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		KUNIT_EXPECT_FALSE(test, dcp_hdmi_update_locked(&c->dcp));
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_PRESENT);
+	KUNIT_EXPECT_EQ(test, c->attaches, 0U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 0U);
+	KUNIT_EXPECT_TRUE(test, c->dcp.hdmi_update_pending);
+
+	/* Recheck sees steady high (presence unchanged) and completes the deferred connect. */
+	c->hpd_seq_len = 0;
+	c->hpd_seq_idx = 0;
+	c->hpd_level = 1;
+	dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	KUNIT_EXPECT_EQ(test, c->attaches, 1U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 1U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, 0);
+
+	/* Persistent -EIO exhausts fast retries, then recovers at settle expiry. */
+	cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+	dcp_hdmi_edge(&c->dcp);
+	c->hpd_level = -EIO;
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		KUNIT_EXPECT_FALSE(test, dcp_hdmi_update_locked(&c->dcp));
+	for (i = 0; i < DCP_HDMI_UPDATE_MAX_RETRIES + 2; i++) {
+		cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+		dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	}
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, DCP_HDMI_UPDATE_MAX_RETRIES);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_settle_wq));
+	KUNIT_EXPECT_TRUE(test, c->dcp.hdmi_update_pending);
+
+	c->dcp.hdmi_presence.deadline = jiffies - 1;
+	c->hpd_level = 1;
+	cancel_delayed_work_sync(&c->dcp.hdmi_settle_wq);
+	dcp_hdmi_settle_work(&c->dcp.hdmi_settle_wq.work);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_PRESENT);
+	KUNIT_EXPECT_EQ(test, c->attaches, 2U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 2U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_settle_wq));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+
+	/* Single failed post-IRQ recheck after a masked rising edge recovers on settle expiry. */
+	flush_delayed_work(&c->dcp.hdmi_recheck_wq);
+	before = atomic_read(&c->recheck_runs);
+	dcp_hdmi_edge(&c->dcp);
+	c->hpd_level = 0;
+	KUNIT_EXPECT_EQ(test, dcp_dp2hdmi_hpd(0, &c->dcp), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	flush_delayed_work(&c->dcp.hdmi_recheck_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->recheck_runs), before + 1);
+	c->hpd_level = -EIO;
+	dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	KUNIT_EXPECT_TRUE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_SETTLING);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_settle_wq));
+
+	cancel_delayed_work_sync(&c->dcp.hdmi_settle_wq);
+	c->dcp.hdmi_presence.deadline = jiffies - 1;
+	c->hpd_level = 1;
+	dcp_hdmi_settle_work(&c->dcp.hdmi_settle_wq.work);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_PRESENT);
+	KUNIT_EXPECT_EQ(test, c->attaches, 3U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 3U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+
+	/* Intermittent -EIO synthesizing recheck edges still respects the fast-retry cap. */
+	cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+	dcp_hdmi_edge(&c->dcp);
+	c->hpd_level = -EIO;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		KUNIT_EXPECT_FALSE(test, dcp_hdmi_update_locked(&c->dcp));
+		dcp_hdmi_schedule_retry_locked(&c->dcp);
+	}
+	for (i = 0; i < DCP_HDMI_UPDATE_MAX_RETRIES + 2; i++) {
+		cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+		c->hpd_seq[0] = 1;
+		c->hpd_seq[1] = -EIO;
+		c->hpd_seq[2] = -EIO;
+		c->hpd_seq_len = 3;
+		c->hpd_seq_idx = 0;
+		dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	}
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, DCP_HDMI_UPDATE_MAX_RETRIES);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_settle_wq));
+	KUNIT_EXPECT_TRUE(test, c->dcp.hdmi_update_pending);
+
+	c->hpd_seq_len = 0;
+	c->hpd_seq_idx = 0;
+	c->dcp.hdmi_presence.deadline = jiffies - 1;
+	c->hpd_level = 1;
+	cancel_delayed_work_sync(&c->dcp.hdmi_settle_wq);
+	dcp_hdmi_settle_work(&c->dcp.hdmi_settle_wq.work);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_PRESENT);
+	KUNIT_EXPECT_EQ(test, c->attaches, 4U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 4U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_settle_wq));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+
+	/* Non-settling outputs (ordered dual-stream) also recover via delayed recheck. */
+	c->ordered_dual_stream = true;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_settle_enabled(&c->dcp));
+	c->hpd_level = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_dp2hdmi_hpd(0, &c->dcp), IRQ_HANDLED);
+	KUNIT_EXPECT_TRUE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+	for (i = 0; i < DCP_HDMI_UPDATE_MAX_RETRIES + 2; i++) {
+		cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+		dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	}
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, DCP_HDMI_UPDATE_MAX_RETRIES);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+	cancel_delayed_work_sync(&c->dcp.hdmi_recheck_wq);
+	c->hpd_level = 1;
+	dcp_hdmi_recheck_work(&c->dcp.hdmi_recheck_wq.work);
+	KUNIT_EXPECT_EQ(test, c->attaches, 5U);
+	KUNIT_EXPECT_EQ(test, c->fixed_connects, 5U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.hdmi_update_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_update_retries, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&c->dcp.hdmi_recheck_wq));
+}
+
+/* Transient HDMI low stays settling while tracked; only presence expiry disconnects. */
+static void topology_hdmi_split_presence_test(struct kunit *test)
+{
+	struct topology_hdmi_split_ctx *c = topology_hdmi_split_init(test);
+	u64 gen;
+
+	/* Untracked startup low keeps the immediate ABSENT shortcut. */
+	c->tracks_sink = false;
+	c->dcp.hdmi_presence_prev = DCP_FABRIC_ABSENT;
+	gen = dcp_fabric_presence_edge(&c->dcp.hdmi_presence, jiffies,
+				       msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_sample(&c->dcp, gen, 0));
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_ABSENT);
+	c->attached = false;
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_port_tracked_present(&c->dcp));
+
+	/* Tracked split sink: low enters SETTLING; observed(low) does not disconnect. */
+	c->tracks_sink = true;
+	c->dcp.hdmi_presence_prev = DCP_FABRIC_ABSENT;
+	gen = dcp_fabric_presence_edge(&c->dcp.hdmi_presence, jiffies,
+				       msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_sample(&c->dcp, gen, 0));
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_SETTLING);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_port_tracked_present(&c->dcp));
+	dcp_hdmi_observed(&c->dcp, false, false);
+	KUNIT_EXPECT_EQ(test, c->disconnects, 0U);
+	dcp_hdmi_observed(&c->dcp, true, false);
+	KUNIT_EXPECT_EQ(test, c->attaches, 0U);
+	dcp_hdmi_observed(&c->dcp, true, true);
+	KUNIT_EXPECT_EQ(test, c->attaches, 1U);
+
+	/* Presence expiry with persistent low disconnects once and clears pending HDMI. */
+	c->dcp.split_hdmi_pending = true;
+	c->dcp.hdmi_presence.deadline = jiffies - 1;
+	c->hpd_level = 0;
+	dcp_hdmi_settle_work(&c->dcp.hdmi_settle_wq.work);
+	KUNIT_EXPECT_EQ(test, c->disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, c->capacity_notifies, 1U);
+	KUNIT_EXPECT_FALSE(test, c->dcp.split_hdmi_pending);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_ABSENT);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_port_tracked_present(&c->dcp));
+
+	/* Expiry seeing high does not disconnect or notify capacity. */
+	gen = dcp_fabric_presence_edge(&c->dcp.hdmi_presence, jiffies,
+				       msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_sample(&c->dcp, gen, 0));
+	c->dcp.hdmi_presence.deadline = jiffies - 1;
+	c->hpd_level = 1;
+	dcp_hdmi_settle_work(&c->dcp.hdmi_settle_wq.work);
+	KUNIT_EXPECT_EQ(test, c->disconnects, 1U);
+	KUNIT_EXPECT_EQ(test, c->capacity_notifies, 1U);
+	KUNIT_EXPECT_EQ(test, c->dcp.hdmi_presence.state, DCP_FABRIC_PRESENT);
+}
+
+/* Handover while an old split drains queues split_hdmi_pending and retries once clear. */
+static void topology_hdmi_handover_draining_test(struct kunit *test)
+{
+	struct topology_hdmi_split_ctx *c = topology_hdmi_split_init(test);
+
+	c->attached = true;
+	c->draining = true;
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_handover_hdmi_connect(&c->dcp);
+	KUNIT_EXPECT_EQ(test, c->attaches, 1U);
+	KUNIT_EXPECT_TRUE(test, c->dcp.split_hdmi_pending);
+	KUNIT_EXPECT_EQ(test, c->connects, 0U);
+
+	/* Still draining: per-DCP retry step keeps pending set without touching live ports. */
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_split_retry_hdmi_dcp_locked(&c->dcp);
+	KUNIT_EXPECT_TRUE(test, c->dcp.split_hdmi_pending);
+	KUNIT_EXPECT_EQ(test, c->connects, 0U);
+
+	/* Drain finished: per-DCP retry step connects fixed HDMI once. */
+	c->draining = false;
+	c->connect_ret = 0;
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_split_retry_hdmi_dcp_locked(&c->dcp);
+	KUNIT_EXPECT_FALSE(test, c->dcp.split_hdmi_pending);
+	KUNIT_EXPECT_EQ(test, c->attaches, 2U);
+	KUNIT_EXPECT_EQ(test, c->connects, 1U);
+
+	/* -EBUSY from dcp_dptx_connect queues bounded retry. */
+	c->connect_ret = -EBUSY;
+	scoped_guard(mutex, &dcp_typec_fabric_lock)
+		dcp_handover_hdmi_connect(&c->dcp);
+	KUNIT_EXPECT_EQ(test, c->connects, 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&c->dcp.external_retry_wq));
+}
+
 static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_pipeline_identity_test),
 	KUNIT_CASE(topology_adopt_release_test),
@@ -534,6 +1027,10 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_supplier_test),
 	KUNIT_CASE(topology_route_skip_test),
 	KUNIT_CASE(topology_rgb8_only_test),
+	KUNIT_CASE(topology_hdmi_negative_read_test),
+	KUNIT_CASE(topology_hdmi_retry_after_error_test),
+	KUNIT_CASE(topology_hdmi_split_presence_test),
+	KUNIT_CASE(topology_hdmi_handover_draining_test),
 	{}
 };
 

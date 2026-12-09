@@ -1338,6 +1338,10 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	bool split_hdmi_pending; /* dcp_typec_fabric_lock */
+	bool hdmi_update_pending; /* dcp_typec_fabric_lock */
+	u64 hdmi_update_generation; /* dcp_typec_fabric_lock */
+	u8 hdmi_update_retries; /* dcp_typec_fabric_lock */
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 

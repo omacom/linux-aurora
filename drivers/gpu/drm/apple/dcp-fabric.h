@@ -74,6 +74,8 @@ int dcp_validate_unit0_mux_indices(struct device *dev);
 bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
 /* The fixed HDMI output, not lent to a Type-C display, has HPD high. */
 bool dcp_hdmi_port_attached(struct apple_dcp *dcp);
+/* Tracked fixed-HDMI presence, tolerating transient low/errors during settle. */
+bool dcp_hdmi_port_tracked_present(struct apple_dcp *dcp);
 
 bool dcp_has_typec_routes(struct platform_device *pdev);
 
