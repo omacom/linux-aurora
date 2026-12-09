@@ -56,6 +56,10 @@ module_param(typec_follow_crtc, bool, 0444);
  * wider than one pipe (one monitor on two inputs: the desktop's choice of
  * input, the monitor cannot tell which one it shows).
  */
+static bool split_dock_main;
+module_param(split_dock_main, bool, 0644);
+MODULE_PARM_DESC(split_dock_main, "Prefer the idle T6031 HDMI pipeline for direct and tunneled DP");
+
 static int typec_hybrid_first = -1;
 
 static void dcp_fabric_hybrid_policy_changed(void);
@@ -181,6 +185,9 @@ struct apple_dcp_typec_port {
  * would take it in the blink and keep the returning HDMI display dark.
  */
 #define DCP_HDMI_HOLD_MS	10000
+#define DCP_HDMI_RETRY_MS	200
+#define DCP_HDMI_SLOW_RETRY_MS	1000
+#define DCP_HDMI_UPDATE_MAX_RETRIES 5
 
 static DEFINE_MUTEX(dcp_typec_fabric_lock);
 
@@ -194,8 +201,9 @@ static unsigned int dcp_hybrid_fails;
 /* Current DTs wire the same stream capacity on every physical port. */
 static atomic_t dcp_dual_stream_routes = ATOMIC_INIT(0);
 
+static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp);
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
+static bool dcp_hdmi_update_locked(struct apple_dcp *dcp);
 static int dcp_hdmi_read_hpd(void *ctx);
 static bool dcp_hdmi_borrowed(void *ctx);
 
@@ -208,6 +216,66 @@ bool dcp_is_typec_output(struct apple_dcp *dcp)
 bool dcp_is_usb4_output(struct apple_dcp *dcp)
 {
 	return dcp->active_typec_route && dcp->active_typec_route->tunnel;
+}
+
+/*
+ * Refuse a T6030/T6031 external processor whose crossbar state @index (from
+ * @prop of @np) is not a unit-0 selector: 0, 2, 4 or 6 (see
+ * dcp_fabric_unit0_mux_valid()). Other processors are not checked.
+ */
+int dcp_check_unit0_mux(struct device *dev, const struct device_node *np,
+			const char *prop, u32 index)
+{
+	if (!of_device_is_compatible(np, "apple,t6030-dcpext") &&
+	    !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return 0;
+	if (dcp_fabric_unit0_mux_valid(index))
+		return 0;
+	return dev_err_probe(dev, -EINVAL,
+			     "%pOF: %s %u is not a unit-0 crossbar selector (2 * endpoint: 0, 2, 4 or 6)\n",
+			     np, prop, index);
+}
+
+int dcp_validate_unit0_mux_indices(struct device *dev)
+{
+	const struct device_node *np = dev->of_node;
+	u32 index;
+	int count, i, ret;
+
+	if (!of_device_is_compatible(np, "apple,t6030-dcpext") &&
+	    !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return 0;
+
+	if (!of_property_read_u32(np, "mux-index", &index)) {
+		ret = dcp_check_unit0_mux(dev, np, "mux-index", index);
+		if (ret)
+			return ret;
+	}
+
+	count = of_property_count_u32_elems(np, "apple,typec-mux-indices");
+	if (count <= 0)
+		return 0;
+
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_u32_index(np, "apple,typec-mux-indices", i, &index);
+		if (ret)
+			return ret;
+		ret = dcp_check_unit0_mux(dev, np, "apple,typec-mux-indices", index);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * T6031 (M3 Max) has the T6030 (M3 Pro) DP IN clock path: the same
+ * T8122-generation ATC PHYs and T6030 external processors.
+ */
+static bool dcp_fabric_t603x(void)
+{
+	return of_machine_is_compatible("apple,t6030") ||
+	       of_machine_is_compatible("apple,t6031");
 }
 
 /* SoC flow support and board wiring are separate qualifications. */
@@ -226,6 +294,25 @@ bool dcp_hdmi_port_attached(struct apple_dcp *dcp)
 
 	return dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route) &&
 	       gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+}
+
+bool dcp_hdmi_port_tracked_present(struct apple_dcp *dcp)
+{
+	enum dcp_fabric_presence_state state;
+	unsigned long flags;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_port_tracked_present, dcp);
+	if (!dcp->hdmi_hpd || READ_ONCE(dcp->active_typec_route) ||
+	    READ_ONCE(dcp->hdmi_yielded))
+		return false;
+	if (dcp_hdmi_settle_enabled(dcp)) {
+		spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+		state = dcp->hdmi_presence.state;
+		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+		if (state != DCP_FABRIC_ABSENT)
+			return true;
+	}
+	return dcp_hdmi_port_attached(dcp);
 }
 
 bool dcp_t8132_ext_m4_node(const struct device_node *np)
@@ -255,14 +342,20 @@ static bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route)
 
 /*
  * DP IN outputs (bits 0/1) whose tunnel pixel clock source @route cannot be:
- * T6030 even sources only, T8132 its dcpexts (2 and 4), others any.
+ * T6030 sources 0 and 2, T6031 the even sources 0..6 of its dcpext0..3,
+ * T8132 its dcpexts (2 and 4), others any.
  */
 static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
 {
 	if (dcp_is_t8132_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
-	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6030"),
+	if (!dcp_fabric_t603x())
+		return dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_ANY,
+						       route->mux_index);
+	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6031") ?
+					       DCP_FABRIC_PCLK_T6031 :
+					       DCP_FABRIC_PCLK_T6030,
 					       route->mux_index);
 }
 
@@ -271,6 +364,24 @@ static bool dcp_typec_route_is_dp(const struct typec_mux_state *state)
 	return state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
 	       state->mode >= TYPEC_DP_STATE_A &&
 	       state->mode <= TYPEC_DP_STATE_F;
+}
+
+/* Routes and their mux handles are immutable between probe and remove. */
+bool dcp_fabric_shared_switch(const struct apple_dcp *main, const struct apple_dcp *peer)
+{
+	for (unsigned int i = 0; i < main->nr_typec_routes; i++) {
+		const struct apple_dcp_typec_route *m = &main->typec_routes[i];
+
+		for (unsigned int j = 0; j < peer->nr_typec_routes; j++) {
+			const struct apple_dcp_typec_route *p = &peer->typec_routes[j];
+
+			if (m->xbar && m->xbar == p->xbar &&
+			    m->mux_index == 2 * (main->index - 1) &&
+			    p->mux_index == 2 * (peer->index - 1))
+				return true;
+		}
+	}
+	return false;
 }
 
 /* Keep a live fixed output on its own pipeline. */
@@ -320,7 +431,7 @@ static bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
 
-	return dcp_typec_route_fixed_output_busy(route) ||
+	return iomfb_v14_7_split_busy(dcp) || dcp_typec_route_fixed_output_busy(route) ||
 	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
 }
 
@@ -356,9 +467,11 @@ bool dcp_typec_dual_stream(void)
  */
 bool dcp_typec_ordered_dual_stream(void)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_typec_ordered_dual_stream);
+
 	return dcp_fabric_ordered_dual_stream(dcp_typec_dual_stream(),
-					    of_machine_is_compatible("apple,t6030") ||
-					    of_machine_is_compatible("apple,t6050"));
+					      dcp_fabric_t603x() ||
+					      of_machine_is_compatible("apple,t6050"));
 }
 
 /*
@@ -522,11 +635,13 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		return ret;
 	}
 
-	/* A T8132 dcpext names its source (2 or 4), as T6030 does. */
-	if (of_machine_is_compatible("apple,t6030") || t8132) {
+	/* A T8132 dcpext names its source (2 or 4), as T6030/T6031 do. */
+	if (dcp_fabric_t603x() || t8132) {
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
 		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+		    of_machine_is_compatible("apple,t6031") ?
+			    dcp_fabric_t6031_pclk(route->mux_index, dpin) < 0 :
 			    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
 			return -EOPNOTSUPP;
 		fn = symbol_get(apple_atc_dp_tunnel_rate_source);
@@ -663,8 +778,8 @@ static void dcp_typec_route_phy_off(struct apple_dcp_typec_route *route)
 	phy_exit(route->phy);
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_activate_claimed(struct apple_dcp_typec_route *route,
+					    struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -791,7 +906,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 							  drm_crtc_index(&dcp->crtc->base),
 							  connector->candidate_crtcs);
 	}
-	dcp->active_typec_route = route;
+	WRITE_ONCE(dcp->active_typec_route, route);
 	scoped_guard(mutex, &dcp->tb_lock) {
 		route->deactivate_xbar_done = false;
 		route->deactivate_error = 0;
@@ -812,6 +927,23 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+/* Serialize the check-to-publish window with firmware hint reservations. */
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	if (!iomfb_v14_7_split_route_begin(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_activate_claimed(route, xbar);
+	if (!ret) {
+		route->dcp->split_hdmi_pending = false;
+		iomfb_v14_7_split_attach(route->dcp);
+	}
+	iomfb_v14_7_split_route_end(route->dcp);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -821,6 +953,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool ended_attachment;
 	int ret = 0;
 
+	if (READ_ONCE(dcp->active_typec_route) == route)
+		iomfb_v14_7_split_disconnect(dcp);
 	dcp_tb_events_retire(dcp);
 
 	WRITE_ONCE(dcp->peer_starved, false);
@@ -904,7 +1038,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	route->selected = false;
 	ended_attachment = dcp_modes_end_typec(dcp, route);
 	if (dcp->active_typec_route == route)
-		dcp->active_typec_route = NULL;
+		WRITE_ONCE(dcp->active_typec_route, NULL);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
 		/*
@@ -952,7 +1086,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 		 * sink's HPD blinks; the HDMI display waits.
 		 */
 		if (dcp->hdmi_hpd && !READ_ONCE(dcp->hdmi_yielded) &&
-		    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+		    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0) {
 			dcp->phy = dcp->fixed_phy;
 			dcp->dptx_phy = dcp->fixed_dptx_phy;
 
@@ -965,6 +1099,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 					return ret;
 				dcp->fixed_route_selected = true;
 			}
+			if (ended_attachment && dcp_is_t6031_native_external(dcp))
+				iomfb_v14_7_split_attach(dcp);
 		} else {
 			dcp->phy = dcp->typec_routes[0].phy;
 			dcp->dptx_phy = dcp->typec_routes[0].dptx_phy;
@@ -1078,6 +1214,12 @@ static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	state = dcp->hdmi_presence.state;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	if (state == DCP_FABRIC_SETTLING && dcp_is_v14_7_external(dcp) &&
+	    dcp->hdmi_hpd && (READ_ONCE(split_dock_main) ||
+			      (dcp_typec_hybrid_first() && iomfb_v14_7_split_modeset_enabled())) &&
+	    of_device_is_compatible(dcp->dev->of_node, "apple,t6031-dcpext") &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0)
+		return DCP_FABRIC_ABSENT;
 	return state;
 }
 
@@ -1119,10 +1261,12 @@ static void dcp_hdmi_schedule(struct apple_dcp *dcp)
 static bool dcp_hdmi_sample(struct apple_dcp *dcp, u64 generation, int level)
 {
 	unsigned long flags;
-	bool accepted;
+	bool accepted, tracked;
 
 	if (!dcp_hdmi_settle_enabled(dcp))
 		return false;
+	tracked = level == 0 && dcp_is_t6031_native_external(dcp) &&
+		  iomfb_v14_7_split_tracks_sink(dcp);
 	/* A failed GPIO read cannot establish absence. Keep a full guard. */
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	accepted = dcp_fabric_presence_sample(&dcp->hdmi_presence, generation,
@@ -1135,13 +1279,36 @@ static bool dcp_hdmi_sample(struct apple_dcp *dcp, u64 generation, int level)
 	 * now, not ten seconds later, when a Type-C port has already been
 	 * planned or moved onto another pipeline.
 	 */
-	if (accepted && level == 0 && dcp->hdmi_presence_prev == DCP_FABRIC_ABSENT) {
+	if (accepted && !tracked && level == 0 && dcp->hdmi_presence_prev == DCP_FABRIC_ABSENT) {
 		dcp->hdmi_presence.state = DCP_FABRIC_ABSENT;
 		dcp->hdmi_presence.deadline = 0;
 	}
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
 	return accepted;
+}
+
+static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret);
+
+/* Called with fabric held after the old Type-C route has gone. */
+static void dcp_handover_hdmi_connect(struct apple_dcp *dcp)
+{
+	int ret;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (dcp_is_t6031_native_external(dcp)) {
+		if (dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded) ||
+		    !dcp_hdmi_port_attached(dcp))
+			return;
+		iomfb_v14_7_split_attach(dcp);
+		if (iomfb_v14_7_split_draining(dcp)) {
+			dcp->split_hdmi_pending = true;
+			return;
+		}
+	}
+	ret = dcp_dptx_connect(dcp, 0);
+	if (dcp_is_t6031_native_external(dcp))
+		dcp_hdmi_connect_failed(dcp, ret);
 }
 
 /*
@@ -1241,12 +1408,13 @@ static bool dcp_typec_move_off_hybrid_locked(struct apple_dcp_typec_port *port,
 	port->owner = to;
 	dcp_typec_port_attach(port);
 	if (to != owner && hyb->active && gpiod_get_value_cansleep(hyb->hdmi_hpd) > 0)
-		dcp_dptx_connect(hyb, 0);
+		dcp_handover_hdmi_connect(hyb);
 	return to != owner;
 }
 
 static void dcp_hdmi_capacity_available(void *ctx)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_capacity_available, ctx);
 	dcp_typec_pipeline_freed();
 	dcp_typec_move_starved_locked();
 }
@@ -1300,13 +1468,46 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp)
 	dcp_fabric_hdmi_unplugged_locked(dcp);
 }
 
+static void dcp_hdmi_mark_pending_locked(struct apple_dcp *dcp, u64 generation)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!dcp->hdmi_update_pending || dcp->hdmi_update_generation != generation)
+		dcp->hdmi_update_retries = 0;
+	dcp->hdmi_update_generation = generation;
+	dcp->hdmi_update_pending = true;
+}
+
+static void dcp_hdmi_clear_pending_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	dcp->hdmi_update_pending = false;
+	dcp->hdmi_update_retries = 0;
+}
+
+static void dcp_hdmi_schedule_retry_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (dcp->hdmi_update_retries < DCP_HDMI_UPDATE_MAX_RETRIES) {
+		dcp->hdmi_update_retries++;
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq,
+				 msecs_to_jiffies(DCP_HDMI_RETRY_MS));
+		return;
+	}
+	if (dcp_hdmi_settle_enabled(dcp)) {
+		dcp_hdmi_sample(dcp, dcp->hdmi_update_generation, -EIO);
+		return;
+	}
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq,
+			 msecs_to_jiffies(DCP_HDMI_SLOW_RETRY_MS));
+}
+
 static void dcp_hdmi_settle_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp, hdmi_settle_wq);
 	unsigned long flags;
 	u64 generation;
-	bool available;
+	bool was_settling, available, confirmed_high;
 	int level;
 
 	guard(mutex)(&dcp_typec_fabric_lock);
@@ -1315,16 +1516,33 @@ static void dcp_hdmi_settle_work(struct work_struct *work)
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	generation = dcp->hdmi_presence.generation;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	level = dcp_hdmi_read_hpd(dcp);
 	if (level < 0) {
 		dcp_hdmi_sample(dcp, generation, level);
 		return;
 	}
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
+	was_settling = dcp->hdmi_presence.state == DCP_FABRIC_SETTLING;
 	available = dcp_fabric_presence_expire(&dcp->hdmi_presence, generation,
 					       level > 0, jiffies);
+	confirmed_high = !available && was_settling &&
+			 dcp->hdmi_presence.state == DCP_FABRIC_PRESENT;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	dcp_hdmi_schedule(dcp);
+	if (available) {
+		dcp_hdmi_clear_pending_locked(dcp);
+		cancel_delayed_work(&dcp->hdmi_recheck_wq);
+	} else if (confirmed_high && dcp->hdmi_update_pending &&
+		   dcp->hdmi_update_generation == generation) {
+		if (dcp_hdmi_update_locked(dcp))
+			cancel_delayed_work(&dcp->hdmi_recheck_wq);
+		else
+			dcp_hdmi_schedule_retry_locked(dcp);
+	}
+	if (available && !dcp->active_typec_route && dcp_is_t6031_native_external(dcp)) {
+		dcp->split_hdmi_pending = false;
+		iomfb_v14_7_split_disconnect(dcp);
+	}
 	/* Notify direct ports once when HDMI capacity becomes available. */
 	dcp_fabric_run_capacity(available, dcp_hdmi_capacity_available, dcp);
 }
@@ -1334,34 +1552,50 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp, hdmi_recheck_wq);
 	unsigned long flags;
-	u64 generation;
-	bool changed;
+	u64 generation, new_generation;
+	bool changed, retry_pending;
 	int level;
 
 	/* Oneshot unmask precedes thread completion. Never wait under fabric. */
-	synchronize_irq(dcp->hdmi_hpd_irq);
+	if (dcp->hdmi_hpd_irq)
+		synchronize_irq(dcp->hdmi_hpd_irq);
 	guard(mutex)(&dcp_typec_fabric_lock);
-	if (!dcp_hdmi_settle_enabled(dcp))
+	if (!dcp_hdmi_settle_enabled(dcp)) {
+		if (!dcp->hdmi_update_pending)
+			return;
+		if (!dcp_hdmi_update_locked(dcp))
+			dcp_hdmi_schedule_retry_locked(dcp);
 		return;
+	}
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	generation = dcp->hdmi_presence.generation;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	level = dcp_hdmi_read_hpd(dcp);
 	if (level < 0) {
 		dcp_hdmi_sample(dcp, generation, level);
+		dcp_hdmi_mark_pending_locked(dcp, generation);
+		dcp_hdmi_schedule_retry_locked(dcp);
 		return;
 	}
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
 					      level > 0, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+	new_generation = dcp->hdmi_presence.generation;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-	if (!changed)
+	retry_pending = dcp->hdmi_update_pending &&
+			dcp->hdmi_update_generation == generation;
+	if (!changed && !retry_pending)
 		return;
+	/* Carry the fast-retry budget across synthetic recheck edges. */
+	if (changed && retry_pending)
+		dcp->hdmi_update_generation = new_generation;
 	dcp_hdmi_schedule(dcp);
-	dcp_hdmi_update_locked(dcp);
 	/* Catch a level change during this update's firmware/debounce waits. */
-	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	if (!dcp_hdmi_update_locked(dcp))
+		dcp_hdmi_schedule_retry_locked(dcp);
+	else
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 }
 
 static void dcp_hybrid_work(struct work_struct *work);
@@ -1717,7 +1951,7 @@ static void dcp_rebalance_connect_fixed(void *data)
 {
 	struct dcp_deactivate_context *ctx = data;
 
-	dcp_dptx_connect(ctx->dcp, 0);
+	dcp_handover_hdmi_connect(ctx->dcp);
 }
 
 static const struct dcp_fabric_deactivate_ops dcp_rebalance_deactivate_ops = {
@@ -1870,6 +2104,39 @@ static void dcp_typec_pipeline_freed(void)
 		dcp_typec_route_waiting();
 }
 
+static void dcp_split_retry_hdmi_dcp_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!dcp->split_hdmi_pending || iomfb_v14_7_split_draining(dcp))
+		return;
+	dcp->split_hdmi_pending = false;
+	if (dcp->active && !READ_ONCE(dcp->peer_unbinding) &&
+	    !READ_ONCE(dcp->external_detached))
+		dcp_handover_hdmi_connect(dcp);
+}
+
+/* A disconnect may be drained by a caller holding the fabric lock. */
+static void dcp_split_retry_ports(struct work_struct *work)
+{
+	struct apple_dcp_typec_port *port;
+	struct apple_dcp_typec_route *r;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	list_for_each_entry(port, &dcp_typec_ports, link)
+		list_for_each_entry(r, &port->routes, port_link)
+			dcp_split_retry_hdmi_dcp_locked(r->dcp);
+	dcp_typec_route_waiting();
+}
+
+/* A booted native 14.7 session pins the module for these route callbacks. */
+static DECLARE_WORK(dcp_split_retry_work, dcp_split_retry_ports);
+
+void dcp_fabric_split_peer_freed(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_split_peer_freed);
+	schedule_work(&dcp_split_retry_work);
+}
+
 /*
  * Re-run the pairing pass from outside the fabric: once DRM is registered,
  * as ports routed before that could not follow it, and when the last
@@ -2008,6 +2275,19 @@ static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
 	return -ENOSPC;
 }
 
+/*
+ * Desktop 26.x, firmware 27, and 14.7 native external pipes (T6030, T6031)
+ * can have fewer Type-C pipelines than USB-C ports: only a port with a sink
+ * (HPD) holds one, see dcp_fabric_hpd_step().
+ */
+static bool dcp_typec_hpd_gated(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	       dcp_is_v14_7_external(dcp) ||
+	       dcp_t6041_ext_v27(dcp) ||
+	       dcp_t8142_ext(dcp);
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -2087,16 +2367,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
-		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
+		if (dcp_fabric_hpd_step(dcp_typec_hpd_gated(dcp), true, false, hpd) ==
+		    DCP_FABRIC_HPD_RELEASE) {
 			port->preferred_route = port->owner;
 			port->hpd = false;
 			/*
@@ -2112,7 +2391,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 			/* The hybrid went back to a live HDMI display. */
 			if (dcp->hdmi_hpd && dcp->active && !READ_ONCE(dcp->hdmi_yielded) &&
 			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+				dcp_handover_hdmi_connect(dcp);
 			dcp_typec_pipeline_freed();
 		}
 	}
@@ -2150,7 +2429,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 			if (dcp->hdmi_hpd && dcp->active &&
 			    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-				dcp_dptx_connect(dcp, 0);
+				dcp_handover_hdmi_connect(dcp);
 			dcp_typec_pipeline_freed();
 		} else if (was_counted && dcp_typec_keep_order()) {
 			/* a stream the plan left dark is gone: plan the rest */
@@ -2216,14 +2495,14 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	}
 
 	/*
-	 * Desktop 26.x has one Type-C pipeline: only a port with a sink (HPD)
-	 * takes it. A dock or cable in DP alt mode without a display behind it
-	 * would otherwise hold it against the port that has one.
+	 * Desktop 26.x, firmware 27, and 14.7 native external pipes can have
+	 * fewer Type-C pipelines than USB-C ports: only a port with a sink
+	 * (HPD) takes one. A dock or cable in DP alt mode without a display
+	 * behind it would otherwise hold a pipeline against a port that has
+	 * one.
 	 */
-	if (!port->owner && !hpd &&
-	    (route->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	     dcp_t6041_ext_v27(route->dcp) ||
-	     dcp_t8142_ext(route->dcp))) {
+	if (dcp_fabric_hpd_step(dcp_typec_hpd_gated(route->dcp), !!port->owner, false,
+				hpd) == DCP_FABRIC_HPD_SKIP) {
 		port->applied_valid = true;
 		return 0;
 	}
@@ -2650,10 +2929,11 @@ int dcp_tunnel_crossbar_down(struct apple_dcp *dcp, u32 unit)
 }
 
 /*
- * T6030 routes a direct DP PHY output of its crossbar on select and clocks
- * it only while a link runs, as it does its DP IN outputs. From DCP's link
- * configuration calls: clocks up once a link is configured at a nonzero
- * rate, down before the rate changes and when DCP deactivates the port.
+ * T6030 and T6031 route a direct DP PHY output of their crossbar on select
+ * and clock it only while a link runs, as they do their DP IN outputs. From
+ * DCP's link configuration calls: clocks up once a link is configured at a
+ * nonzero rate, down before the rate changes and when DCP deactivates the
+ * port.
  * The output is the borrowed Type-C route's, or the fixed route's. Other
  * SoCs clock it at select. Runs inside a DCP apcall: only tb_lock.
  */
@@ -2722,11 +3002,12 @@ int dcp_direct_crossbar_link(struct apple_dcp *dcp, bool up)
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_t6041_ext_v27(dcp))
 		return dcp_direct_crossbar_link_t6050(dcp, up);
 	/*
-	 * On T6030, a T6041 firmware-27 dcpext, a T8132 dcpext and the selected
-	 * native26 pipeline, selecting a crossbar output only routes it;
-	 * link-up enables clocks.
+	 * On T6030, T6031, a T6041 firmware-27 dcpext, a T8132 dcpext and the
+	 * selected native26 pipeline, selecting a crossbar output only routes
+	 * it; link-up enables clocks.
 	 */
 	if (!of_machine_is_compatible("apple,t6030") &&
+	    !of_machine_is_compatible("apple,t6031") &&
 	    !dcp_t6041_ext_v27(dcp) &&
 	    !dcp_is_t8132_ext(dcp) && !dcp_is_ext26(dcp))
 		return 0;
@@ -2805,10 +3086,11 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 		}
 		return ret;
 	}
-	if (of_machine_is_compatible("apple,t6030") &&
+	if (dcp_fabric_t603x() &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
-	     apple_dp_tunnel_t6030_pclk(route->mux_index,
-				      route->tunnel_dpin) < 0))
+	     (of_machine_is_compatible("apple,t6031") ?
+	      apple_dp_tunnel_t6031_pclk(route->mux_index, route->tunnel_dpin) :
+	      apple_dp_tunnel_t6030_pclk(route->mux_index, route->tunnel_dpin)) < 0))
 		return -EOPNOTSUPP;
 	if (unit) {
 		/* Each DP IN owns a reference, including on a shared clock. */
@@ -3001,6 +3283,18 @@ static int dcp_tb_candidate(void *data)
 	if (ordered)
 		planned = dcp_typec_rebalance_locked(port, stream);
 	ctx->planned = planned;
+	if (!ordered && READ_ONCE(split_dock_main)) {
+		struct apple_dcp_typec_route *r;
+
+		list_for_each_entry(r, &port->routes, port_link) {
+			if (dcp_is_t6031_native_external(r->dcp) && r->dcp->fixed_phy &&
+			    dcp_typec_route_available(r) &&
+			    dcp_typec_tunnel_ctl(r, dpin)) {
+				planned = r;
+				break;
+			}
+		}
+	}
 
 	/*
 	 * A tunnel that comes back goes back to its last pipeline while that is held for it
@@ -3009,7 +3303,8 @@ static int dcp_tb_candidate(void *data)
 	 * first, took the pipeline of a DP-alt display on another port, and both displays came
 	 * back on other connectors.
 	 */
-	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
+	if (!ordered && !planned && port->tb_last[stream] &&
+	    time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
 			.dual_stream = dcp_typec_ordered_dual_stream(),
 			.follow = dcp_typec_port_follows(port),
@@ -3450,6 +3745,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 			return ret;
 	}
 	dcp = (*slot)->dcp;
+	if (READ_ONCE(dcp->active_typec_route) == *slot)
+		iomfb_v14_7_split_disconnect(dcp);
 	dcp_tb_events_retire(dcp);
 	/*
 	 * A refused display release keeps the route and its binding owned.
@@ -3499,7 +3796,7 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	}
 	if (dcp->hdmi_hpd && dcp->active &&
 	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
-		dcp_dptx_connect(dcp, 0);
+		dcp_handover_hdmi_connect(dcp);
 	dcp_typec_pipeline_freed();
 	return 0;
 }
@@ -4278,7 +4575,7 @@ static int dcp_typec_follow_move(struct dcp_typec_follow *follow,
 
 		if (freed->hdmi_hpd && freed->active &&
 		    gpiod_get_value_cansleep(freed->hdmi_hpd))
-			dcp_dptx_connect(freed, 0);
+			dcp_handover_hdmi_connect(freed);
 		dcp_typec_route_waiting();
 	}
 	kfree(ctx.slots[0].modes);
@@ -4986,6 +5283,10 @@ static int dcp_register_typec_routes_present(void *data)
 		if (ret)
 			return dev_err_probe(dev, ret, "%pOF: missing crossbar state\n",
 					     route_np);
+		ret = dcp_check_unit0_mux(dev, dev->of_node, "apple,typec-mux-indices",
+					  route->mux_index);
+		if (ret)
+			return ret;
 
 		/* A route for USB4 DP tunnels only is never given a DP-alt stream. */
 		route->core.tunnel_only =
@@ -5396,11 +5697,13 @@ static int dcp_hdmi_read_hpd(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_read_hpd, ctx);
 	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
 }
 
 static void dcp_hdmi_wait(void *ctx, unsigned int ms)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_wait, ctx, ms);
 	msleep(ms);
 }
 
@@ -5418,6 +5721,9 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
+	if (high && debounced && !READ_ONCE(dcp->active_typec_route) &&
+	    dcp_is_v14_7_external(dcp))
+		iomfb_v14_7_split_attach(dcp);
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else
@@ -5435,7 +5741,10 @@ static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 static void dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
-	int ret = dcp_fixed_output_select(dcp);
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_connect_fixed, ctx);
+	ret = dcp_fixed_output_select(dcp);
 
 	/*
 	 * A new HDMI attach gets its own retries. The converter's HPD pulses
@@ -5649,6 +5958,8 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 		dcp_hdmi_connect_failed(dcp, ret);
 		return;
 	}
+	if (dcp_is_t6031_native_external(dcp))
+		iomfb_v14_7_split_attach(dcp);
 	dcp_fixed_hdmi_reinit_locked(dcp, "its display link did not come up");
 	ret = dcp_fixed_output_select(dcp);
 	if (!ret)
@@ -5838,21 +6149,27 @@ static void dcp_hybrid_work(struct work_struct *work)
 	}
 }
 
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
+static bool dcp_hdmi_update_locked(struct apple_dcp *dcp)
 {
 	unsigned long flags;
-	u64 generation;
+	u64 generation = 0;
 	int level;
+	bool done;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 	if (dcp_hdmi_settle_enabled(dcp)) {
 		spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 		generation = dcp->hdmi_presence.generation;
 		spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		level = dcp_hdmi_read_hpd(dcp);
 		dcp_hdmi_sample(dcp, generation, level);
 	}
-	dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	done = dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	if (done)
+		dcp_hdmi_clear_pending_locked(dcp);
+	else
+		dcp_hdmi_mark_pending_locked(dcp, generation);
+	return done;
 }
 
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
@@ -5865,8 +6182,12 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	guard(mutex)(&dcp_typec_fabric_lock);
 	dcp_hdmi_update_locked(dcp);
 	/* The GPIO edge detector is off throughout an oneshot handler. */
-	if (dcp_hdmi_settle_enabled(dcp))
-		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	if (dcp_hdmi_settle_enabled(dcp) || dcp->hdmi_update_pending)
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq,
+				 dcp->hdmi_update_pending ?
+				 msecs_to_jiffies(DCP_HDMI_RETRY_MS) : 0);
+	else
+		cancel_delayed_work(&dcp->hdmi_recheck_wq);
 	return IRQ_HANDLED;
 }
 

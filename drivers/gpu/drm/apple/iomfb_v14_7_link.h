@@ -12,6 +12,7 @@
 
 #include "dcp-link.h"
 
+#define DCP_V14_LONG_CALL_TIMEOUT	(20 * HZ)
 #define DCP_V14_LINK_MAX_EVENTS		32
 #define DCP_V14_LINK_MAX_CALLBACKS	8
 
@@ -46,6 +47,15 @@ struct dcp_v14_link {
 	unsigned int callback_count;
 	/* Callback handlers running on the caller's stack. */
 	unsigned int callback_depth;
+	/* Experimental (split_modeset): outer calls may take 20 s instead of 5 s. */
+	bool long_calls;
+	/* Monotonic notification for a successfully submitted outer A472(0). */
+	u32 off_sequence;
+	/* RPC owner only. Snapshot after sending each outer modeset. */
+	u32 normal_sequence, modeset_normal_before;
+	u32 start_sequence;
+	/* RPC owner only, reset on each outer A407 submission. */
+	u32 completed_swap;
 	bool failed;
 	bool enabled;
 	struct work_struct *idle_work;
@@ -92,6 +102,9 @@ int dcp_v14_link_call_guarded(struct dcp_v14_link *link, u32 tag, const void *in
 		      u32 input_size, void *output, u32 output_size,
 		      u32 completion_id, dcp_v14_callback_fn callback, void *cookie,
 		      dcp_v14_admit_fn admit, void *admit_cookie, bool *vetoed);
+u32 dcp_v14_link_outer_tag(struct dcp_v14_link *link);
+int dcp_v14_link_wait_swap(struct dcp_v14_link *link, u32 id, unsigned long timeout,
+			   dcp_v14_callback_fn callback, void *cookie);
 int dcp_v14_link_pump(struct dcp_v14_link *link, unsigned long timeout,
 		      dcp_v14_callback_fn callback, void *cookie);
 

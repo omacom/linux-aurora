@@ -729,7 +729,7 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 			     struct dcp_display_mode *out, bool external_sdr,
 			     const struct timing_color_restrictions *limits,
 			     bool limits_known,
-			     struct dcp_color_mode *unsafe_rgb8)
+			     struct dcp_color_mode *unsafe_rgb8, bool *local_entries)
 {
 	struct iterator outer_it;
 	struct dcp_color_mode bootstrap = { .score = -1 };
@@ -752,6 +752,9 @@ static int parse_color_modes(struct dcp_parse_ctx *handle,
 	ret = iterator_begin(handle, &outer_it, false);
 	if (ret)
 		return ret;
+
+	if (local_entries && outer_it.len)
+		*local_entries = true;
 
 	color_scores = kcalloc(DCP_MAX_COLOR_ENTRIES, sizeof(*color_scores),
 			       GFP_KERNEL);
@@ -982,6 +985,26 @@ out_free:
 }
 
 /*
+ * A T6031 external processor (firmware 14.7) publishes every timing with an
+ * empty ColorModes: the color modes are the display's ColorElements, less the
+ * timing-specific restrictions. Use the same effective limits as local colors.
+ * Only full-range SDR RGB is taken, as for H17P external SDR.
+ */
+static int parse_shared_colors(const struct dcp_parse_ctx *handle,
+			       const struct timing_color_restrictions *limits,
+			       struct dcp_display_mode *out)
+{
+	struct dcp_parse_ctx colors;
+	int ret;
+
+	ret = parse(handle->shared_colors, handle->shared_colors_len, &colors);
+	if (ret)
+		return ret;
+	colors.dcp = handle->dcp;
+	return parse_color_modes(&colors, out, true, limits, true, NULL, NULL);
+}
+
+/*
  * Calculate the pixel clock for a mode given the 16:16 fixed-point refresh
  * rate. The pixel clock is the refresh rate times the pixel count. DRM
  * specifies the clock in kHz. The intermediate result may overflow a u32, so
@@ -1056,6 +1079,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	bool timing_keys = external_sdr || handle->metadata_timing;
 	bool limits_known;
 	struct drm_display_mode *mode = &out->mode;
+	bool local_entries = false;
 
 	memset(out, 0, sizeof(*out));
 	out->sdr_rgb.score = -1;
@@ -1071,7 +1095,9 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		struct dcp_parse_ctx scan = *handle;
 
 		ret = parse_timing_color_restrictions(&scan, &limits);
-		if (external_sdr && ret)
+		if (ret && (external_sdr ||
+			    (ret == -ENOMEM && (handle->shared_colors ||
+						handle->shared_colors_policy))))
 			return ret;
 		/* Elsewhere only the PQ element needs them: none without. */
 		limits_known = !ret;
@@ -1118,7 +1144,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 			ret = parse_color_modes(it.handle, out, external_sdr, &limits,
 					limits_known,
 					handle->automatic_1080p180_rgb8 ?
-					&unsafe_rgb8 : NULL);
+					&unsafe_rgb8 : NULL, &local_entries);
 		else if (!strcmp(key, "ID"))
 			ret = parse_int_bound(it.handle, &id, 0, U32_MAX);
 		else if (!strcmp(key, "IsVirtual")) {
@@ -1177,6 +1203,14 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		out->automatic_rgb8_quirk = handle->automatic_1080p180_rgb8;
 	}
 
+	if (!internal && handle->shared_colors && !local_entries) {
+		if (!limits_known)
+			return -EINVAL;
+		ret = parse_shared_colors(handle, &limits, out);
+		if (ret)
+			return ret;
+	}
+
 	if (out->sdr_rgb.score >= 0)
 		best_color_mode = out->sdr_rgb.id;
 	else if (out->sdr_444.score >= 0)
@@ -1192,7 +1226,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	/*
 	 * Reject modes without valid color mode.
 	 */
-	if (best_color_mode < 0 || id < 0 || *score < 0 ||
+	if (id < 0 || *score < 0 ||
 	    horiz.active <= 0 || vert.active <= notch_height ||
 	    vert.precise_sync_rate <= 0)
 		return -EINVAL;
@@ -1221,6 +1255,9 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	clock = calculate_clock(&horiz, &vert);
 	if (!clock || clock > INT_MAX)
 		return -EINVAL;
+	if (best_color_mode < 0)
+		return (handle->shared_colors || handle->shared_colors_policy) ?
+			-ENODATA : -EINVAL;
 
 	vert.active -= notch_height;
 	vert.sync_width += notch_height;
@@ -1493,7 +1530,7 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 	struct dcp_display_mode *mode, *modes;
 	struct dcp_display_mode *best_mode = NULL;
 	s64 score, best_score = -1;
-	bool best_preferred = false;
+	bool best_preferred = false, missing_pair = false;
 
 	ret = iterator_begin(handle, &it, false);
 
@@ -1524,6 +1561,11 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 		ret = parse_mode(it.handle, mode, &score, width_mm, height_mm,
 				 notch_height, internal, external_sdr);
 
+		if (ret == -ENOMEM && (handle->shared_colors || handle->shared_colors_policy)) {
+			kfree(modes);
+			return ERR_PTR(ret);
+		}
+		missing_pair |= ret == -ENODATA;
 		/* Errors for a single mode are recoverable -- just skip it. */
 		if (ret) {
 			/* A failed parse can stop in the middle of the dictionary. */
@@ -1547,6 +1589,11 @@ struct dcp_display_mode *enumerate_modes(struct dcp_parse_ctx *handle,
 			best_preferred = mode->preferred;
 			best_mode = mode;
 		}
+	}
+
+	if ((handle->shared_colors || handle->shared_colors_policy) && !*count && missing_pair) {
+		kfree(modes);
+		return ERR_PTR(-ENODATA);
 	}
 
 	/* A panel keeps the timing its firmware prefers. */

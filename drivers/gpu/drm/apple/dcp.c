@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/suspend.h>
 #include <linux/align.h>
@@ -2811,6 +2812,10 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	}
 
+	if (iomfb_v14_7_split_link_busy(dcp)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 	if (dcp->dptxport[port].connected)
 		goto out_unlock;
 	if (dcp->external)
@@ -3165,7 +3170,11 @@ bool dcp_t6030_ext_native(const struct device_node *np)
 	of_node_put(piodma);
 	if (dart.args_count != 1 || dart.args[0] != 4 || !of_device_is_available(dart.np))
 		goto out;
-	display = of_find_compatible_node(NULL, NULL, "apple,t6030-display-subsystem");
+	/* The display subsystem of the processor's own SoC. */
+	display = of_find_compatible_node(NULL, NULL,
+					  of_device_is_compatible(np, "apple,t6031-dcpext") ?
+					  "apple,t6031-display-subsystem" :
+					  "apple,t6030-display-subsystem");
 	n = display && of_device_is_available(display) ?
 		of_count_phandle_with_args(display, "iommus", "#iommu-cells") : 0;
 	for (i = 0; i < n && !native; i++) {
@@ -3250,7 +3259,7 @@ static bool dcp_external_crtc_showing(struct apple_dcp *dcp)
 		return false;
 	drm_modeset_lock(&crtc->mutex, NULL);
 	if (crtc->state && crtc->state->active)
-		showing = iomfb_v14_7_external_showing(dcp, &crtc->state->mode);
+		showing = iomfb_v14_7_restore_showing(dcp, &crtc->state->mode);
 	drm_modeset_unlock(&crtc->mutex);
 	return showing;
 }
@@ -3281,7 +3290,6 @@ void dcp_external_retry_work(struct work_struct *work)
 		}
 		if (dcp_external_crtc_showing(dcp)) {
 			dev_info(dcp->dev, "display retry: the display is back in its mode and showing\n");
-			dcp_mode_set_valid(&dcp->mode_state, true);
 			return;
 		}
 		dev_info(dcp->dev, "display retry: setting the display mode again\n");
@@ -3546,6 +3554,7 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	struct dcp_fabric_session session = {};
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect, dcp, port);
 	/* The fixed HDMI output of a desktop 26.x processor has no Type-C session. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && !dcp_is_typec_output(dcp))
 		return dcp_desktop_dptx_connect(dcp, port);
@@ -4019,6 +4028,7 @@ bool dcp_hold_resume_event(struct platform_device *pdev)
 static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->hpd_mutex);
+	iomfb_v14_7_split_attach(dcp);
 	dcp->typec_generation++;
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
@@ -7788,6 +7798,8 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		return 0;
 	dcp_peer_bound_26_6(dcp);
 	ret = dcp_comp_bind_pipe(dev, main, data);
+	if (!ret && dcp_is_v14_7_external(dcp))
+		iomfb_v14_7_split_bound(dcp, main);
 	if (ret && dcp->ext_failsafe) {
 		dcp_ext_give_up(dcp, ret, "bind");
 		return 0;
@@ -8551,6 +8563,10 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (dcp_session_retained(dev))
 		return dev_err_probe(dev, -EBUSY, "Previous live DCP session requires a reboot\n");
 
+	ret = dcp_validate_unit0_mux_indices(dev);
+	if (ret)
+		return ret;
+
 	/* Reject unsupported external firmware before replacing the boot display. */
 	if (of_device_is_compatible(dev->of_node, "apple,t8140-dcpext") &&
 	    !dcp_h17p_external_supported(dev->of_node)) {
@@ -9068,6 +9084,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			of_property_read_u32(dev->of_node, "mux-index", &mux_index) :
 			-ENODATA;
 		if (!ret) {
+			ret = dcp_check_unit0_mux(dev, dev->of_node, "mux-index", mux_index);
+			if (ret)
+				return ret;
 			dcp->fixed_mux_index = mux_index;
 			dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
 			if (IS_ERR(dcp->xbar) && dcp->external_native) {
@@ -9701,7 +9720,10 @@ static int dcp_platform_prepare(struct device *dev)
 			dev_warn(dev, "external firmware/scanout attempted: refusing PM prepare; reboot required for retained DMA\n");
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->external_suspended, true);
+	if (!iomfb_v14_7_split_suspend(dcp)) {
+		mutex_unlock(&dcp->hpd_mutex);
+		return -EBUSY;
+	}
 	mutex_unlock(&dcp->hpd_mutex);
 	return 0;
 }
@@ -11552,7 +11574,10 @@ static int dcp_platform_suspend(struct device *dev)
 				dev_warn(dev, "external firmware/scanout attempted: suspend refused; retained DMA requires reboot\n");
 			return -EBUSY;
 		}
-		WRITE_ONCE(dcp->external_suspended, true);
+		if (!iomfb_v14_7_split_suspend(dcp)) {
+			mutex_unlock(&dcp->hpd_mutex);
+			return -EBUSY;
+		}
 		mutex_unlock(&dcp->hpd_mutex);
 	}
 

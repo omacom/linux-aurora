@@ -561,6 +561,9 @@ struct dcp_camera_indicator {
 };
 
 struct apple_dcp {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	struct dcp_v14_test_registry *split_test_registry;
+#endif
 	struct dcp_camera_indicator camera_ind;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
 	struct iomfb_m4 *v26_6;
@@ -716,6 +719,8 @@ struct apple_dcp {
 	struct work_struct external_ready_work;
 	/* Native: the firmware's start state, see iomfb_v14_7.c. */
 	unsigned int external_phase;
+	/* Native start published RUNNING, FAILED or a sleep deferral. */
+	wait_queue_head_t external_start_wait;
 	/* Native: bounded recovery of a display link or mode, see dcp.c. */
 	struct delayed_work external_retry_wq;
 	atomic_t external_retries;
@@ -1336,6 +1341,10 @@ struct apple_dcp {
 	bool hdmi_edge_seen;
 	struct delayed_work hdmi_settle_wq;
 	struct delayed_work hdmi_recheck_wq;
+	bool split_hdmi_pending; /* dcp_typec_fabric_lock */
+	bool hdmi_update_pending; /* dcp_typec_fabric_lock */
+	u64 hdmi_update_generation; /* dcp_typec_fabric_lock */
+	u8 hdmi_update_retries; /* dcp_typec_fabric_lock */
 	/* T6030 HDMI converter service requests, see dcp-hdmi.c */
 	struct dcp_hdmi *hdmi;
 
@@ -1563,6 +1572,12 @@ static inline bool dcp_is_ext26(const struct apple_dcp *dcp)
 static inline bool dcp_is_v14_7_external(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_14_7 && dcp->external_native;
+}
+
+static inline bool dcp_is_t6031_native_external(const struct apple_dcp *dcp)
+{
+	return dcp_is_v14_7_external(dcp) &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6031-dcpext");
 }
 
 /*

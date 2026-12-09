@@ -43,6 +43,10 @@ properties:
               - apple,t8142-dcpext
           - const: apple,dcpext
       - items:
+          - const: apple,t6031-dcpext
+          - const: apple,t6030-dcpext
+          - const: apple,dcpext
+      - items:
           - const: apple,t8140-dcpext
           - const: apple,dcp
       - description:
@@ -65,11 +69,11 @@ properties:
         const: apple,t8122-dcp
 
   reg:
-    minItems: 2
+    minItems: 1
     maxItems: 8
 
   reg-names:
-    minItems: 2
+    minItems: 1
     items:
       - const: coproc
       - const: disp-0
@@ -682,6 +686,25 @@ dependentRequired:
   apple,rtkit-handoff: [ 'apple,rtkit-version', 'apple,rtkit-epmap', 'apple,rtkit-buffers' ]
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          items:
+            - const: apple,t6031-dcpext
+            - const: apple,t6030-dcpext
+            - const: apple,dcpext
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+    else:
+      properties:
+        reg:
+          minItems: 2
+        reg-names:
+          minItems: 2
   - if:
       not:
         properties:

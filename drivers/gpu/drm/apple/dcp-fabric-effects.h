@@ -102,30 +102,50 @@ struct dcp_fabric_hdmi_ops {
 	void (*connect_fixed)(void *ctx);
 };
 
-static inline void dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
+static inline bool dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 				       void *ctx)
 {
+	int level;
 	bool connected;
 
 	if (ops->borrowed(ctx)) {
-		if (ops->keep_order(ctx) && ops->read_hpd(ctx)) {
-			ops->wait(ctx, 500);
-			if (ops->read_hpd(ctx))
-				ops->rebalance(ctx);
-		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx)) {
-			ops->waiting(ctx);
+		if (ops->keep_order(ctx)) {
+			level = ops->read_hpd(ctx);
+			if (level < 0)
+				return false;
+			if (level > 0) {
+				ops->wait(ctx, 500);
+				level = ops->read_hpd(ctx);
+				if (level < 0)
+					return false;
+				if (level > 0)
+					ops->rebalance(ctx);
+			}
+		} else if (!ops->dual_stream(ctx)) {
+			level = ops->read_hpd(ctx);
+			if (level < 0)
+				return false;
+			if (level > 0)
+				ops->waiting(ctx);
 		}
-		return;
+		return true;
 	}
-	connected = ops->read_hpd(ctx);
+	level = ops->read_hpd(ctx);
+	if (level < 0)
+		return false;
+	connected = level > 0;
 	ops->observed(ctx, connected, false);
 	if (connected) {
 		ops->wait(ctx, 500);
-		connected = ops->read_hpd(ctx);
+		level = ops->read_hpd(ctx);
+		if (level < 0)
+			return false;
+		connected = level > 0;
 		ops->observed(ctx, connected, true);
 	}
 	if (connected)
 		ops->connect_fixed(ctx);
+	return true;
 }
 
 struct dcp_fabric_deactivate_ops {

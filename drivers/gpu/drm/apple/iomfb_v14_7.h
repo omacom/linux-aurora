@@ -11,6 +11,7 @@ struct dcp_v14_board;
 struct device;
 struct drm_atomic_commit;
 struct drm_crtc;
+struct drm_display_mode;
 struct drm_crtc_state;
 struct device_node;
 
@@ -60,11 +61,23 @@ int iomfb_v14_7_external_open(struct apple_dcp *dcp);
 const char *iomfb_v14_7_external_busy(struct apple_dcp *dcp);
 /* The external session can no longer be used until reboot. */
 bool iomfb_v14_7_external_failed(struct apple_dcp *dcp);
+void iomfb_v14_7_split_bound(struct apple_dcp *dcp, struct device *master);
+bool iomfb_v14_7_split_modeset_enabled(void);
+bool iomfb_v14_7_split_link_busy(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_busy(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_suspend(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_route_begin(struct apple_dcp *dcp);
+void iomfb_v14_7_split_route_end(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_tracks_sink(struct apple_dcp *dcp);
+bool iomfb_v14_7_split_draining(struct apple_dcp *dcp);
+void iomfb_v14_7_split_attach(struct apple_dcp *dcp);
+void iomfb_v14_7_split_disconnect(struct apple_dcp *dcp);
+int iomfb_v14_7_split_hint(struct apple_dcp *dcp, u8 *reply, size_t len);
 /* The attached display is powered (A472 on) in the mode last set. */
 bool iomfb_v14_7_external_powered(struct apple_dcp *dcp);
 /* The firmware runs this mode, set last, and shows swaps in it. */
-bool iomfb_v14_7_external_showing(struct apple_dcp *dcp,
-				  const struct drm_display_mode *mode);
+bool iomfb_v14_7_restore_showing(struct apple_dcp *dcp,
+				 const struct drm_display_mode *mode);
 /*
  * The attached display came or went (_hotplug), or its timings were
  * withdrawn (_withdrawn); _release() reports a display that was kept

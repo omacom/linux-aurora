@@ -252,6 +252,24 @@ static const struct apple_cio_hw apple_cio_t8132_hw = {
 	.dp = &apple_dpin_m4,
 };
 
+/*
+ * The T6031 (M3 Max) ACIO boots like t8103 (no MxWrap region in its DT
+ * node), and so has its lifecycle too: deep sleep removes the CIO domains
+ * and the ATC PHY is shared with DWC3, so a connected router is torn down
+ * before tasks freeze and restarted at once on wake; the router goes to ACIO
+ * sleep before its domains power off, and a started one is stopped before
+ * reboot. Its DP IN adapters take the T6030 (M3 Pro) flow.
+ */
+static const struct apple_cio_hw apple_cio_t6031_hw = {
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
+	.psd_power_cycle = true,
+	.stop_at_reboot = true,
+	.sleep_router_on_stop = true,
+	.dp = &apple_dpin_m3_max,
+};
+
 /* MXWrap-v2p3 is started by reconfiguration, using its counted mailbox. */
 static const struct apple_cio_hw apple_cio_t8152_hw = {
 	.psd_power_cycle = true,
@@ -703,6 +721,7 @@ static const struct of_device_id apple_dpin_qualified_soc[] = {
 	{ .compatible = "apple,t6020" },
 	{ .compatible = "apple,t6021" },
 	{ .compatible = "apple,t6030" },
+	{ .compatible = "apple,t6031" },
 	{ .compatible = "apple,t8132" },
 	/* T6040/T6041 (M4 Pro/Max): M4 DP IN flow, PHY tunnel pixel clock */
 	{ .compatible = "apple,t6040" },
@@ -5069,6 +5088,10 @@ static const struct of_device_id apple_acio_match[] = {
 	{
 		.compatible = "apple,t6030-usb4-acio",
 		.data = &apple_cio_t6030_hw,
+	},
+	{
+		.compatible = "apple,t6031-usb4-acio",
+		.data = &apple_cio_t6031_hw,
 	},
 	{
 		.compatible = "apple,t8122-usb4-acio",

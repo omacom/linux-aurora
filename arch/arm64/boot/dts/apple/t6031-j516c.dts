@@ -12,6 +12,8 @@
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t603x-j514c-j516c-dcpext.dtsi"
+#include "t603x-j514c-j516c-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
@@ -65,7 +67,6 @@
 	compatible = "apple,j516-macaudio", "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J516";
 };
-
 
 &i2c4 {
 	sd_card_control: card-control@20 {

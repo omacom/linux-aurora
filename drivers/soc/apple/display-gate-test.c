@@ -530,6 +530,52 @@ static void __init gate_t6031_param(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gate_t6031_switch, 1);
 }
 
+/*
+ * apple_t6031_display.dcpext_mask: all four dcpexts by default, a subset to
+ * stage pipes from the command line, nothing past dcpext3; and only T6031
+ * has a mask, so T6030 allows every processor as before.
+ */
+static void __init gate_t6031_dcpext_mask_param(struct kunit *test)
+{
+	u32 saved = gate_t6031_dcpext_mask;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, saved, GATE_T6031_DCPEXT_ALL);
+	KUNIT_EXPECT_PTR_EQ(test, gate_t6031.dcpext_mask, &gate_t6031_dcpext_mask);
+	KUNIT_EXPECT_NULL(test, gate_t6030.dcpext_mask);
+	/* dcpext=0 (the stock default) still refuses all, whatever the mask */
+	KUNIT_EXPECT_FALSE(test, gate_t6031_dcpext_requested);
+
+	for (i = 0; i < 8; i++) {
+		KUNIT_EXPECT_EQ(test, gate_dcpext_allowed(&gate_t6031_dcpext_mask, i), i < 4);
+		KUNIT_EXPECT_TRUE(test, gate_dcpext_allowed(NULL, i));
+	}
+	KUNIT_EXPECT_FALSE(test, gate_dcpext_allowed(&gate_t6031_dcpext_mask, UINT_MAX));
+	KUNIT_EXPECT_TRUE(test, gate_dcpext_allowed(NULL, UINT_MAX));
+
+	/* dcpext0 + dcpext1 */
+	KUNIT_EXPECT_EQ(test, gate_t6031_dcpext_mask_setup("0x3"), 0);
+	KUNIT_EXPECT_EQ(test, gate_t6031_dcpext_mask, 0x3U);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, gate_dcpext_allowed(&gate_t6031_dcpext_mask, i), i < 2);
+	/* decimal, and dcpext3 alone */
+	KUNIT_EXPECT_EQ(test, gate_t6031_dcpext_mask_setup("8"), 0);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, gate_dcpext_allowed(&gate_t6031_dcpext_mask, i), i == 3);
+	/* none */
+	KUNIT_EXPECT_EQ(test, gate_t6031_dcpext_mask_setup("0"), 0);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_FALSE(test, gate_dcpext_allowed(&gate_t6031_dcpext_mask, i));
+	/* rejected values leave the mask alone */
+	KUNIT_EXPECT_NE(test, gate_t6031_dcpext_mask_setup("0x10"), 0);
+	KUNIT_EXPECT_NE(test, gate_t6031_dcpext_mask_setup("0x1f"), 0);
+	KUNIT_EXPECT_NE(test, gate_t6031_dcpext_mask_setup("all"), 0);
+	KUNIT_EXPECT_NE(test, gate_t6031_dcpext_mask_setup(NULL), 0);
+	KUNIT_EXPECT_EQ(test, gate_t6031_dcpext_mask, 0U);
+
+	gate_t6031_dcpext_mask = saved;
+}
+
 /* An explicit 0 or 1 wins; unset, only the default board asks for it. */
 static void __init gate_t6031_resolution(struct kunit *test)
 {
@@ -1290,6 +1336,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_param),
 	KUNIT_CASE(gate_t6031_resolution),
+	KUNIT_CASE(gate_t6031_dcpext_mask_param),
 	KUNIT_CASE(gate_t6031_off_by_default),
 	KUNIT_CASE_PARAM(gate_t6031_default_board_on, gt_default_board_gen_params),
 	KUNIT_CASE_PARAM(gate_t6031_default_board_switched_off, gt_default_board_gen_params),

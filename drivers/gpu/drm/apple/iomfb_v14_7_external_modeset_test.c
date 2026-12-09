@@ -151,7 +151,21 @@ static void v14_ext_modeset_mode_change(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, s->v14->powered);
 }
 
+/* At fractional refresh the active rate crosses the ceiling before total clock does. */
+static void v14_ext_fractional_split(struct kunit *test)
+{
+	struct drm_display_mode mode = {
+		.hdisplay = 5120, .vdisplay = 2160, .htotal = 5240, .vtotal = 2200,
+		.clock = 1328096,
+	};
+
+	KUNIT_EXPECT_EQ(test, split_mode_class(&mode), DCP_V14_SPLIT_DUAL);
+	mode.clock = 1328000;
+	KUNIT_EXPECT_EQ(test, split_mode_class(&mode), DCP_V14_SPLIT_SINGLE);
+}
+
 static struct kunit_case v14_ext_modeset_cases[] = {
+	KUNIT_CASE(v14_ext_fractional_split),
 	KUNIT_CASE(v14_ext_modeset_sets_mode_again_after_power_on),
 	KUNIT_CASE(v14_ext_modeset_mode_change),
 	{}

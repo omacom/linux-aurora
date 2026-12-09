@@ -206,7 +206,7 @@ static int dcp_dpxbar_link(void *xbar, bool up)
 static int model_poll(void *address, u32 *value)
 {
 	unsigned i = polls++, off = (u8 *)address - registers;
-	if (faults & (UINT64_C(1) << i))
+	if (i < 64 && (faults & (UINT64_C(1) << i)))
 		return -ETIMEDOUT;
 	if (off == AUS_COMMON_DIG_RCAL1)
 		*value = AUS_COMMON_DIG_RCAL1_ALL_CODES_DONE;
@@ -341,6 +341,74 @@ int main(int argc, char **argv)
 		}
 		assert(!t6050_calls && !writes && !polls && !crossbar_stops);
 		printf("PASS %s: T6040 ATC PHY tunnel clock through phy_configure\n", name);
+		return 0;
+	}
+	if (!strcmp(name, "t6031-sources")) {
+		/*
+		 * T6030 keeps its 2-source ceiling ({0, 2}); T6031 always accepts
+		 * {0, 2} and rejects odd or >= 8 sources, and in target mode also
+		 * accepts {4, 6} (dcpext2 and dcpext3 unit-0 mux indices).
+		 */
+		machine = "apple,t6030";
+		for (unsigned source = 0; source < 10; source++) {
+			for (unsigned dpin = 0; dpin < 3; dpin++) {
+				bool ok = dpin < 2 && (source == 0 || source == 2);
+				int ret = clock_call(&phy, source, dpin, 0x14);
+				assert(ret == (ok ? 0 : -EOPNOTSUPP));
+				if (ok) {
+					assert(!clock_call(&phy, source, dpin, 0));
+					assert(!d.tunnel_clock_on && !d.tunnel_users);
+				}
+			}
+		}
+		machine = "apple,t6031";
+		for (unsigned source = 0; source < 10; source++) {
+			for (unsigned dpin = 0; dpin < 3; dpin++) {
+#ifdef T6031_STRICT_TARGET
+				bool ok = dpin < 2 && (source < 8) && !(source & 1);
+#else
+				bool ok = dpin < 2 && (source == 0 || source == 2);
+#endif
+				int ret = clock_call(&phy, source, dpin, 0x14);
+				assert(ret == (ok ? 0 : -EOPNOTSUPP));
+				if (ok) {
+					assert(!clock_call(&phy, source, dpin, 0));
+					assert(!d.tunnel_clock_on && !d.tunnel_users);
+				}
+			}
+		}
+		printf("PASS %s: T6030 {0,2} invariant and T6031 %s source gate\n",
+		       name,
+#ifdef T6031_STRICT_TARGET
+		       "target {0,2,4,6}"
+#else
+		       "baseline {0,2}"
+#endif
+		);
+		return 0;
+	}
+	if (!strcmp(name, "t6031-dual-pipe-clocks")) {
+		/* Concurrent DP IN0/1 on T6031 even sources, shared PLL, clean stop. */
+		machine = "apple,t6031";
+#ifdef T6031_STRICT_TARGET
+		static const unsigned pairs[][2] = { { 0, 2 }, { 4, 6 }, { 2, 6 } };
+#else
+		static const unsigned pairs[][2] = { { 0, 2 } };
+#endif
+		for (unsigned p = 0; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
+			unsigned s0 = pairs[p][0], s1 = pairs[p][1];
+			assert(!clock_call(&phy, s0, 0, 0x14));
+			assert(d.tunnel_clock_on && d.tunnel_users == BIT(0));
+			assert(!clock_call(&phy, s1, 1, 0x1e));
+			assert(d.tunnel_users == (BIT(0) | BIT(1)));
+			assert(clock_call(&phy, s1, 0, 0x06) == -ESTALE);
+			assert(!clock_call(&phy, s0, 0, 0));
+			assert(d.tunnel_clock_on && d.tunnel_users == BIT(1));
+			assert(!clock_call(&phy, s1, 1, 0));
+			assert(!d.tunnel_clock_on && !d.tunnel_users &&
+			       !(tx() & T8122_PCLK_ENABLES));
+		}
+		printf("PASS %s: T6031 multi-pipe concurrent DP IN clocks\n", name);
 		return 0;
 	}
 	if (!strcmp(name, "wrong-generation")) {
