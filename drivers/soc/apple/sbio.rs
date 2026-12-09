@@ -3232,7 +3232,8 @@ impl SepData {
     }
 
     /// Called by the enrol and verify work items before they touch the sensor,
-    /// and by a deletion before it touches the enclave. Returns false if the
+    /// and by a deletion or a ref-key ioctl before it touches the enclave
+    /// ([`Self::while_awake`]). Returns false if the
     /// system is going to sleep; the session has then been ended and the
     /// capture or deletion must not start. A true return must be paired with
     /// [`Self::capture_end`].
@@ -3505,7 +3506,9 @@ impl SepData {
                 .read()?;
         // Any opener may sign with the existing key; only CAP_SYS_ADMIN may
         // have a missing one created.
-        let (sig, pubk) = self.refkey_attest_sign(&req.challenge, shim::capable_admin())?;
+        let may_create = shim::capable_admin();
+        let (sig, pubk) =
+            self.while_awake(|| self.refkey_attest_sign(&req.challenge, may_create))?;
         if sig.len() > bio::ATTEST_SIG_MAX || pubk.len() != bio::ATTEST_PUB_LEN {
             return Err(EIO);
         }
@@ -3531,6 +3534,21 @@ impl SepData {
         })
     }
 
+    /// Runs `f`, which talks to the enclave, with the system awake: it waits
+    /// out a suspend in progress, and one that starts meanwhile waits for `f`
+    /// as for a capture ([`Self::sleep_prepare`]).
+    fn while_awake<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        loop {
+            self.wait_until_awake()?;
+            if self.capture_begin() {
+                break;
+            }
+        }
+        let result = f();
+        self.capture_end();
+        result
+    }
+
     fn bio_export_attestation(&self, arg: usize) -> Result<bio::Handled> {
         if !shim::capable_admin() {
             return Err(EPERM);
@@ -3540,11 +3558,21 @@ impl SepData {
         // `catacomb_writer` for their whole run, and a deletion while it
         // saves, so holding it keeps the export out of a match in progress,
         // in either order. Refuse instead of waiting on a capture, as
-        // DELETE does while one is active.
-        let Some(_writer) = self.catacomb_writer.try_lock() else {
-            return Err(EBUSY);
+        // DELETE does while one is active. As a deletion does, it also waits
+        // out a suspend and holds the next one off until it is done.
+        let (der, public_key) = loop {
+            self.wait_until_awake()?;
+            let Some(_writer) = self.catacomb_writer.try_lock() else {
+                return Err(EBUSY);
+            };
+            // A suspend began after the wait: wait it out.
+            if !self.capture_begin() {
+                continue;
+            }
+            let exported = self.refkey_export_attestation();
+            self.capture_end();
+            break exported?;
         };
-        let (der, public_key) = self.refkey_export_attestation()?;
         let reply = bio::export_attestation_reply(&der, &public_key)?;
         let user = kernel::uaccess::UserPtr::from_addr(arg);
         kernel::uaccess::UserSlice::new(user, reply.len())
@@ -3571,7 +3599,9 @@ impl SepData {
         ).reader().read()?;
         bio::system_public_key_request(&header)?;
         // refkey_system_public_key() never returns empty data (EIO).
-        let data = self.refkey_system_public_key(header.system_key_type, header.generation)?;
+        let data = self.while_awake(|| {
+            self.refkey_system_public_key(header.system_key_type, header.generation)
+        })?;
         let reply = bio::system_public_key_reply(&header, &data)?;
         kernel::uaccess::UserSlice::new(user, reply.len())
             .writer()

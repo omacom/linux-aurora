@@ -765,8 +765,9 @@ struct SepData {
     #[pin]
     sleep_over: CondVar,
 
-    // Enrol and verify work items, and deletions, between `capture_begin`
-    // and `capture_end`.
+    // Enrol and verify work items, deletions and the ref-key ioctls
+    // (SEP_BIO_ATTEST, the export and the system public key), between
+    // `capture_begin` and `capture_end`.
     captures_running: Atomic<u32>,
 
     // Signalled when an enrol or verify work item has stopped.
