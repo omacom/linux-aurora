@@ -12,6 +12,8 @@
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t603x-j514c-j516c-dcpext.dtsi"
+#include "t603x-j514c-j516c-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
@@ -66,7 +68,6 @@
 	model = "MacBook Pro J516";
 };
 
-
 &i2c4 {
 	sd_card_control: card-control@20 {
 		compatible = "apple,t6031-sd-card-control", "apple,sd-card-control";
@@ -81,4 +82,23 @@
 		reg = <0x8>;
 		status = "disabled";
 	};
+};
+
+/*
+ * On this J516C only dcpext0 brings up an external display: dcpext1..3 time
+ * out in the DPTX remote port (HPD assert, link configuration) on USB-C and
+ * on the HDMI route alike. Keep them away from the display gate, which only
+ * enables processors left "disabled", so the allocator always picks dcpext0.
+ * The DRM device waits only for available processors.
+ */
+&dcpext1 {
+	status = "fail";
+};
+
+&dcpext2 {
+	status = "fail";
+};
+
+&dcpext3 {
+	status = "fail";
 };

@@ -34,6 +34,7 @@ extern const struct apple_dpin_policy apple_dpin_m2;
 extern const struct apple_dpin_policy apple_dpin_m3;
 extern const struct apple_dpin_policy apple_dpin_m4;
 extern const struct apple_dpin_policy apple_dpin_m5;
+extern const struct apple_dpin_policy apple_dpin_m3_max;
 
 enum apple_dpin_phase {
 	APPLE_DPIN_IDLE,

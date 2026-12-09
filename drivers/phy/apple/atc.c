@@ -3886,13 +3886,15 @@ static int atc_tunnel_set_t602x(struct apple_atcphy *atcphy, unsigned int dpin,
 }
 
 /*
- * T6030 (M3 Pro) uses T8122-generation PHYs for both DP IN clock outputs.
- * The T8132 (M4) PHY has the same tunnel clock: AUSPLL descriptor, APB
- * handshake, lock bit and TX_DP_CTRL0 selects are at the same offsets.
+ * T6030 (M3 Pro) and T6031 (M3 Max) use T8122-generation PHYs for both DP IN
+ * clock outputs. The T8132 (M4) PHY has the same tunnel clock: AUSPLL
+ * descriptor, APB handshake, lock bit and TX_DP_CTRL0 selects are at the same
+ * offsets.
  */
 static bool apple_atc_tunnel_t8122_clock(struct apple_atcphy *atcphy)
 {
-	return (of_machine_is_compatible("apple,t6030") &&
+	return ((of_machine_is_compatible("apple,t6030") ||
+		 of_machine_is_compatible("apple,t6031")) &&
 		atcphy->hw->gen == ATCPHY_GENERATION_T8122) ||
 	       atcphy->hw->gen == ATCPHY_GENERATION_T8132;
 }
@@ -4531,8 +4533,7 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	/* Keep failed transitions retryable even when the requested mode is unchanged. */
 	atcphy->mode_dirty = true;
 	/* the mode change below may power the PHY down: stop the tunnel clock first */
-	if (of_machine_is_compatible("apple,t6030") &&
-	    atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
+	if (apple_atc_tunnel_t8122_clock(atcphy)) {
 		ret = atc_t8122_tunnel_stop(atcphy);
 		if (ret)
 			return ret;

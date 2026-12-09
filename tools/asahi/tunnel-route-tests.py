@@ -15,8 +15,8 @@ FUNCTIONS = {
                                             'apple_dp_tunnel_t8132_pclk'],
     'drivers/gpu/drm/apple/dcp-fabric-core.c': ['dcp_fabric_tunnel_clock_blocked'],
     'drivers/gpu/drm/apple/dcp-fabric.c': [
-        'dcp_route_tunnel_clock_blocked', 'dcp_fabric_snapshot_port',
-        'dcp_typec_tunnel_ctl'],
+        'dcp_fabric_t603x', 'dcp_route_tunnel_clock_blocked',
+        'dcp_fabric_snapshot_port', 'dcp_typec_tunnel_ctl'],
 }
 # Each must make the fixture fail.
 MUTATIONS = {
@@ -28,7 +28,8 @@ MUTATIONS = {
 
 
 def function(source, name):
-    match = re.search(r'^(?:static\s+)?(?:inline\s+)?(?:int|void|u8|struct mux_control \*)\s*' +
+    match = re.search(r'^(?:static\s+)?(?:inline\s+)?' +
+                      r'(?:bool|int|void|u8|struct mux_control \*)\s*' +
                       name + r'\([^;]*?\)\n\{', source, re.M | re.S)
     if not match:
         raise ValueError(name)

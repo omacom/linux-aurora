@@ -61,11 +61,15 @@ struct apple_dcp_typec_port {
 	struct apple_connector *connector, *secondary_connector;
 	bool dp_wanted, dp_hpd, typec_yielded;
 };
-static bool t6030, t8132_ext;
+static bool t8132_ext;
+/* The root compatible being tested: NULL for an SoC outside T6030/T6031. */
+static const char *machine;
+static const char *const socs[] = { NULL, "apple,t6030", "apple,t6031" };
 static bool of_machine_is_compatible(const char *compatible)
 {
-	assert(!strcmp(compatible, "apple,t6030"));
-	return t6030;
+	assert(!strcmp(compatible, "apple,t6030") ||
+	       !strcmp(compatible, "apple,t6031"));
+	return machine && !strcmp(compatible, machine);
 }
 /* Production: an M4-adopted apple,t8132-dcpext (dcp_t8132_ext_m4_node()). */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
@@ -114,8 +118,9 @@ int main(void)
 	source0.next = &source2;
 	for (unsigned int i = 0; i < 1 + DCP_FABRIC_DPIN_MAX; i++)
 		chip.mux[i].chip = &chip;
-	for (unsigned int soc = 0; soc < 2; soc++) {
-		t6030 = soc;
+	for (unsigned int soc = 0; soc < ARRAY_SIZE(socs); soc++) {
+		machine = socs[soc];
+		assert(dcp_fabric_t603x() == (soc != 0));
 		for (unsigned int named = 0; named < 2; named++) {
 			source0.dpin[0] = source2.dpin[0] =
 				named ? &chip.mux[1] : NULL;
@@ -151,8 +156,8 @@ int main(void)
 		.xbar = &chip.mux[0],
 		.mux_index = 1,
 	};
-	for (unsigned int soc = 0; soc < 2; soc++) {
-		t6030 = soc;
+	for (unsigned int soc = 0; soc < ARRAY_SIZE(socs); soc++) {
+		machine = socs[soc];
 		for (unsigned int dpin = 0; dpin < 2; dpin++)
 			assert(dcp_typec_tunnel_ctl(&source1, dpin) ==
 			       (soc ? NULL : &chip.mux[1 + dpin]));
@@ -162,8 +167,8 @@ int main(void)
 	 * on either DP IN, never as 0, 1 or 3, whatever the machine.
 	 */
 	t8132_ext = true;
-	for (unsigned int soc = 0; soc < 2; soc++) {
-		t6030 = soc;
+	for (unsigned int soc = 0; soc < ARRAY_SIZE(socs); soc++) {
+		machine = socs[soc];
 		for (unsigned int source = 0; source < 5; source++) {
 			struct apple_dcp_typec_route r = {
 				.dcp = &dcp,
@@ -187,7 +192,7 @@ int main(void)
 	 * T6050: a T8142-layout crossbar has an output per DP IN, named or by
 	 * the legacy order; a four-output one has no DP IN 3.
 	 */
-	t6030 = false;
+	machine = NULL;
 	for (unsigned int outputs = 4; outputs <= 1 + DCP_FABRIC_DPIN_MAX; outputs++) {
 		struct mux_chip xbar = { .controllers = outputs };
 		struct apple_dcp_typec_route r = { .dcp = &dcp, .xbar = &xbar.mux[0] };
