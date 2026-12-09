@@ -18,8 +18,9 @@
 //!
 //! The parameter's default, -1, takes the platform profile's level: 1 on the
 //! M1, M2 and M3 Macs, whose enclave Linux shares with a macOS install, and
-//! 0 on the MacBook Neo, which already holds Linux records from before the
-//! list existed and would otherwise lose write access to them.
+//! 0 on the MacBook Neo and the M1 Pro and Max (the T6000 profile), which
+//! already hold Linux records from before the list existed and would
+//! otherwise lose write access to them.
 //!
 //! The effective level, whether the list could be loaded and every refused
 //! write are reported in the driver's `diag` attributes, with what they make
@@ -34,29 +35,23 @@
 //! retried in the same slot rather than skipped. It can never leave a Linux
 //! record that the next boot treats as another OS's.
 //!
-//! Creating Linux’s identity keybag also rewrites one existing kind-4
-//! record: the enclave commits the pending locker as part of the create. The
-//! create therefore runs in a window ([`keybag_create_window`]): exactly one
-//! kind-4 rewrite, never a delete, at most once per boot, and only once the
-//! record’s previous value is saved in a host file ([`PREVIOUS_PATH`]). The
-//! record is not added to Linux’s list.
-//!
-//! An unfinished create is sent again only if Linux’s list shows it left no
-//! record behind ([`may_retry_create`]).
+//! One exception lets a fresh install set up Touch ID on a warm-attach Mac.
+//! Blessing a newly installed OS in macOS leaves a SEP-xART locker (kind 4)
+//! that every OS's enclave reads at attach in a pending state, and the next
+//! enclave to save its state commits it. macOS's enclave does that at boot;
+//! under Linux the first save is the first `CREATE_KEYBAG`. While that create
+//! runs on an install whose list is loaded and empty ([`FirstSetup`]), the
+//! guard lets the enclave rewrite the first existing kind-4 locker it writes;
+//! nothing identifies that locker as the pending one. It does not list the
+//! locker as Linux's, and the list records the window as consumed before it
+//! opens, so no later create on this install gets it again.
 
 use crate::shim::StoreFile;
 use crate::xart_store::{crc32_ieee, Key};
 use kernel::prelude::*;
-use kernel::sync::atomic::{Atomic, Relaxed};
 
 /// Host file listing the session records Linux created.
 pub(crate) const OWNED_PATH: &CStr = c"/var/lib/aurora-sep-xart-owned.bin";
-/// Host file keeping the previous value of every record a window let the
-/// enclave rewrite.
-pub(crate) const PREVIOUS_PATH: &CStr = c"/var/lib/aurora-sep-xart-policy-previous.bin";
-const PREVIOUS_HEAD: usize = 32;
-const PREVIOUS_SLACK: usize = 32;
-const PREVIOUS_MAGIC: &[u8; 4] = b"AXGP";
 
 const ENTRY_SIZE: usize = 32;
 const ENTRY_MAGIC: &[u8; 4] = b"AXGO";
@@ -96,111 +91,22 @@ pub(crate) fn decide(level: u8, key: &Key, existed: bool, owned: bool) -> Verdic
     }
 }
 
-/// Why the guard let the enclave rewrite an existing record Linux did not
-/// create.
+/// Whether the first keybag creation of a fresh install is in progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rewrite {
-    /// The creation of Linux's identity keybag. (1 was a boot-policy-change
-    /// window that nothing opened; it is not reused.)
-    KeybagCreate = 2,
+pub(crate) enum FirstSetup {
+    /// No first keybag creation is in progress.
+    Closed,
+    /// The enclave may rewrite one existing SEP-xART locker.
+    Open,
+    /// It has; further refusals stand.
+    Used,
 }
 
-/// Whether this boot's one window has started, and the [`Rewrite`] it is
-/// open for now (0 when closed).
-static WINDOW_STARTED: Atomic<bool> = Atomic::new(false);
-static WINDOW_OPEN: Atomic<u32> = Atomic::new(0);
-
-/// The window open now.
-fn open_window() -> Option<Rewrite> {
-    match WINDOW_OPEN.load(Relaxed) {
-        2 => Some(Rewrite::KeybagCreate),
-        _ => None,
-    }
-}
-
-/// Runs `f` with the window open for `why`, unless this boot had one already.
-fn with_window<T>(why: Rewrite, f: impl FnOnce() -> T) -> T {
-    if WINDOW_STARTED.xchg(true, Relaxed) {
-        return f();
-    }
-    WINDOW_OPEN.store(why as u32, Relaxed);
-    let result = f();
-    WINDOW_OPEN.store(0, Relaxed);
-    result
-}
-
-/// Runs `create`, the identity keybag's CREATE_KEYBAG exchange, with the
-/// window open: the enclave rewrites one existing kind-4 record to create it.
-pub(crate) fn keybag_create_window<T>(create: impl FnOnce() -> T) -> T {
-    with_window(Rewrite::KeybagCreate, create)
-}
-
-impl Rewrite {
-    /// The reason as the kernel log gives it.
-    pub(crate) fn describe(self) -> &'static str {
-        match self {
-            Rewrite::KeybagCreate => "while Linux's identity keybag was created",
-        }
-    }
-}
-
-/// A session id, printed the way the guard's log lines expect it.
-pub(crate) struct Id<'a>(pub(crate) &'a [u8; 16]);
-
-impl kernel::fmt::Display for Id<'_> {
-    fn fmt(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
-        for byte in self.0 {
-            write!(f, "{:02x}", byte)?;
-        }
-        Ok(())
-    }
-}
-
-/// The kind of session record a window may rewrite.
-const KIND_LOCKER: u8 = 4;
-
-/// Linux's list as an unfinished create's intent recorded it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unfinished {
-    /// Written by a driver that did not record it.
-    Unmarked,
-    /// No guard ran with a list.
-    Unguarded,
-    /// The list had this many entries.
-    Guarded(u64),
-}
-
-/// Saves `value`, the current value of `key`, before the enclave rewrites
-/// it. The rewrite goes ahead only once this is durable.
-pub(crate) fn save_previous(key: &Key, value: &[u8]) -> Result<()> {
-    let (file, _created) = StoreFile::open_host(PREVIOUS_PATH)?;
-    file.sync_parent()?;
-    let end = file.size()?;
-    let mut head = [0u8; PREVIOUS_HEAD];
-    head[..4].copy_from_slice(PREVIOUS_MAGIC);
-    head[4] = key.kind;
-    head[5..21].copy_from_slice(&key.uuid);
-    head[24..28].copy_from_slice(&(value.len() as u32).to_le_bytes());
-    head[28..32].copy_from_slice(&crc32_ieee(value).to_le_bytes());
-    file.write_all(end, &head)?;
-    // Slack keeps torn copies apart: a torn entry rounds down to a valid one.
-    file.write_all(end + PREVIOUS_HEAD as u64, value)?;
-    file.write_all(end + (PREVIOUS_HEAD + value.len()) as u64, &[0u8; PREVIOUS_SLACK])?;
-    file.sync()?;
-    Ok(())
-}
-
-/// Whether an unfinished create may be sent again, given the entries in
-/// Linux's list at load (`None` without a list). Every new session record is
-/// listed before it is written, so an unchanged list means the create left
-/// nothing; an unmarked intent needs an empty list.
-pub(crate) fn may_retry_create(unfinished: Unfinished, listed: Option<u64>) -> bool {
-    match (unfinished, listed) {
-        (_, None) => false,
-        (Unfinished::Guarded(then), Some(now)) => now == then,
-        (Unfinished::Unmarked, Some(now)) => now == 0,
-        (Unfinished::Unguarded, Some(_)) => false,
-    }
+/// Whether a request the guard would refuse passes as the enclave committing a
+/// pending SEP-xART locker during the first keybag creation: a rewrite (not a
+/// delete) of a kind-4 record at level 1, while the window is open.
+pub(crate) fn first_setup_allows(level: u8, window: FirstSetup, key: &Key, write: bool) -> bool {
+    level == 1 && window == FirstSetup::Open && write && key.kind == 4
 }
 
 /// The guard level for `xart_guard=param` on a platform whose profile
@@ -337,12 +243,10 @@ pub(crate) struct Guard<F: ListFile = StoreFile> {
     file: Option<F>,
     /// Byte offset of the next entry.
     end: u64,
-    at_load: u64,
     owned: KVec<Key>,
     existed: KVec<Key>,
     refused: usize,
-    save_previous: Option<Rewrite>,
-    window_used: bool,
+    first_setup: FirstSetup,
 }
 
 impl Guard {
@@ -365,12 +269,10 @@ impl<F: ListFile> Guard<F> {
             level,
             file: None,
             end: 0,
-            at_load: 0,
             owned: KVec::new(),
             existed: existing,
             refused: 0,
-            save_previous: None,
-            window_used: false,
+            first_setup: FirstSetup::Closed,
         };
         // A list created this boot (or by a crashed one) is only safe to adopt
         // into once its name is durable: fsync() of the file alone does not
@@ -385,7 +287,6 @@ impl<F: ListFile> Guard<F> {
                         e
                     );
                 } else {
-                    guard.at_load = guard.end / ENTRY_SIZE as u64;
                     guard.file = Some(file);
                 }
             }
@@ -451,25 +352,37 @@ impl<F: ListFile> Guard<F> {
         self.file.is_some()
     }
 
-    /// How many entries Linux’s list held when it was loaded, or `None`
-    /// without a list. A later boot compares it with an unfinished create’s
-    /// intent to tell whether that create left a record.
-    ///
-    /// Entries are counted as [`Guard::listed_now`] counts them: whole
-    /// 32-byte slots in the file, repeated, damaged and marker entries
-    /// included, not distinct keys.
-    pub(crate) fn listed_at_load(&self) -> Option<u64> {
-        self.file.as_ref()?;
-        Some(self.at_load)
+    /// Opens the first-setup window for one keybag creation, only at level 1
+    /// on a fresh install: the list loaded and holding no entry, torn ones
+    /// included. The window is recorded as consumed in the list, durably,
+    /// before it opens, so it opens at most once per install whatever becomes
+    /// of the keybag. `Ok(false)` when the install is not eligible; an error,
+    /// with the window shut, when the record could not be made durable.
+    pub(crate) fn open_first_setup(&mut self) -> Result<bool> {
+        if self.level != 1 {
+            return Ok(false);
+        }
+        let Some(file) = self.file.as_ref() else {
+            return Ok(false);
+        };
+        // The file's length, not `end`: a torn first entry rounds `end` down
+        // to 0 but is still an earlier setup.
+        if !file.size().is_ok_and(|size| size == 0) {
+            return Ok(false);
+        }
+        // The list's directory entry was flushed when it was opened. A failed
+        // write or flush leaves `end` at 0, so an adoption overwrites the
+        // slot, and any bytes that survive keep the window shut.
+        file.write_all(0, &setup_consumed())?;
+        file.sync()?;
+        self.end = ENTRY_SIZE as u64;
+        self.first_setup = FirstSetup::Open;
+        Ok(true)
     }
 
-    /// How many entries Linux’s list holds now, in the unit of
-    /// [`Guard::listed_at_load`], or `None` without a list. An unfinished
-    /// create’s intent records this, and the next boot compares it with
-    /// that boot’s [`Guard::listed_at_load`].
-    pub(crate) fn listed_now(&self) -> Option<u64> {
-        self.file.as_ref()?;
-        Some(self.end / ENTRY_SIZE as u64)
+    /// Closes the first-setup window, used or not.
+    pub(crate) fn close_first_setup(&mut self) {
+        self.first_setup = FirstSetup::Closed;
     }
 
     fn adopt(&mut self, key: &Key) -> Result<()> {
@@ -510,13 +423,11 @@ impl<F: ListFile> Guard<F> {
                     e
                 )
             }),
-            Verdict::Refuse if write && self.take_window_for(key) => {
-                let why = open_window().unwrap();
-                self.save_previous = Some(why);
+            Verdict::Refuse if first_setup_allows(self.level, self.first_setup, key, write) => {
+                self.first_setup = FirstSetup::Used;
                 pr_info!(
-                    "xART guard: allowed the enclave to rewrite an existing kind-{} record {}\n",
-                    key.kind,
-                    why.describe()
+                    "xART guard: allowed the enclave to commit an existing kind-{} locker during this install's first keybag creation\n",
+                    key.kind
                 );
                 Ok(())
             }
@@ -534,40 +445,6 @@ impl<F: ListFile> Guard<F> {
                 Err(EPERM)
             }
         }
-    }
-}
-
-
-impl<F: ListFile> Guard<F> {
-    /// Uses this boot’s window if it is open for `key`: a rewrite of a
-    /// kind-4 record at level 1, at most once.
-    fn take_window_for(&mut self, key: &Key) -> bool {
-        if key.kind != KIND_LOCKER || self.window_used {
-            return false;
-        }
-        if open_window().is_none() {
-            return false;
-        }
-        self.window_used = true;
-        true
-    }
-
-    /// Why the write just allowed rewrites an existing record, if it does.
-    pub(crate) fn take_save_previous(&mut self) -> Option<Rewrite> {
-        self.save_previous.take()
-    }
-
-    /// The previous value could not be saved: the rewrite is refused after
-    /// all.
-    pub(crate) fn refuse_unsaved(&mut self, key: &Key, e: Error) {
-        crate::diag::xart_guard_refused();
-        self.refused += 1;
-        pr_warn!(
-            "xART guard: could not save kind-{} record {} before rewriting it ({:?}); refusing it\n",
-            key.kind,
-            Id(&key.uuid),
-            e
-        );
     }
 }
 
@@ -775,64 +652,143 @@ mod tests {
     }
 
     #[test]
-    fn the_window_takes_one_kind_4_rewrite() {
-        let bytes = RefCell::new(KVec::new());
-        let mut guard = Guard::with_file(1, keys(&[]).unwrap(), Ok(mem(&bytes)));
-        // Closed: nothing passes.
-        assert!(!guard.take_window_for(&session(1)));
-        keybag_create_window(|| {
-            assert!(guard.take_window_for(&session(1)));
-            // Once only, and only for a kind-4 record.
-            assert!(!guard.take_window_for(&session(2)));
-            assert!(!guard.take_window_for(&Key::new(3, [1; 16])));
-        });
-        assert!(!guard.take_window_for(&session(3)));
+    fn first_setup_allows_only_a_kind_4_rewrite_at_level_1() {
+        let open = FirstSetup::Open;
+        assert!(first_setup_allows(1, open, &session(1), true));
+        assert!(!first_setup_allows(1, open, &session(1), false));
+        assert!(!first_setup_allows(1, open, &Key::new(3, [1; 16]), true));
+        assert!(!first_setup_allows(2, open, &session(1), true));
+        assert!(!first_setup_allows(1, FirstSetup::Closed, &session(1), true));
+        assert!(!first_setup_allows(1, FirstSetup::Used, &session(1), true));
     }
 
     #[test]
-    fn listed_counts_agree_with_repeated_and_damaged_entries() -> Result<()> {
-        // A repeated entry, a damaged one and an old first-setup marker:
-        // fewer distinct keys than slots in the file.
-        let a = session(1);
-        let b = session(2);
-        let mut damaged = encode(&session(3));
-        damaged[9] ^= 1;
-        let mut bytes = list_of(&[a, b, a])?;
-        bytes.extend_from_slice(&damaged, GFP_KERNEL)?;
-        bytes.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
-        let bytes = RefCell::new(bytes);
-        let mut guard = Guard::with_file(1, keys(&[a, b])?, Ok(mem(&bytes)));
-        assert_eq!(guard.owned.len(), 2);
-        // An intent written now is compared with the next boot's count at
-        // load: with nothing listed in between they must be equal.
-        assert_eq!(guard.listed_at_load(), Some(5));
-        assert_eq!(guard.listed_now(), guard.listed_at_load());
-        assert!(may_retry_create(
-            Unfinished::Guarded(guard.listed_now().unwrap()),
-            Guard::with_file(1, keys(&[a, b])?, Ok(mem(&bytes))).listed_at_load(),
-        ));
-        // A record adopted after the intent shows up on the next boot.
-        let then = guard.listed_now().unwrap();
-        assert_eq!(guard.check(&session(4), true), Ok(()));
-        assert_eq!(guard.listed_now(), Some(then + 1));
-        let next = Guard::with_file(1, keys(&[a, b, session(4)])?, Ok(mem(&bytes)));
-        assert!(!may_retry_create(Unfinished::Guarded(then), next.listed_at_load()));
-        // Without a list there is nothing to count.
-        let none = Guard::<MemFile<'_>>::with_file(1, KVec::new(), Err(ENOENT));
-        assert_eq!(none.listed_now(), None);
+    fn a_fresh_install_commits_one_locker_during_its_first_create() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let pending = session(1);
+        let other = session(2);
+        let user = Key::new(3, [3; 16]);
+        let mut guard = Guard::with_file(1, keys(&[pending, other, user])?, Ok(mem(&bytes)));
+        // Outside the window the locker is protected as before.
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        // The window is consumed in the list before it opens.
+        assert_eq!(&bytes.borrow()[..], &setup_consumed()[..]);
+        // A delete, or a USER-xART locker, does not use the window.
+        assert_eq!(guard.check(&other, false), Err(EPERM));
+        assert_eq!(guard.check(&user, true), Err(EPERM));
+        assert_eq!(guard.check(&pending, true), Ok(()));
+        // One rewrite only, and the locker does not become Linux's.
+        assert_eq!(guard.check(&other, true), Err(EPERM));
+        assert_eq!(listed(&bytes)[..], [None]);
+        guard.close_first_setup();
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+        assert_eq!(guard.refused, 5);
         Ok(())
     }
 
     #[test]
-    fn an_unfinished_create_is_retried_only_with_evidence() {
-        // An unchanged list means the create left nothing.
-        assert!(may_retry_create(Unfinished::Guarded(3), Some(3)));
-        assert!(!may_retry_create(Unfinished::Guarded(3), Some(4)));
-        // An unmarked intent needs an empty list, and no list never retries.
-        assert!(may_retry_create(Unfinished::Unmarked, Some(0)));
-        assert!(!may_retry_create(Unfinished::Unmarked, Some(1)));
-        assert!(!may_retry_create(Unfinished::Unguarded, Some(0)));
-        assert!(!may_retry_create(Unfinished::Guarded(3), None));
+    fn first_setup_opens_once_per_install() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let pending = session(1);
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(mem(&bytes)));
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        guard.close_first_setup();
+        // A second create this boot, unused window or not.
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+
+        // After a reboot, or with the keybag file removed by a Touch ID reset,
+        // which keeps the list.
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(mem(&bytes)));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+        assert_eq!(bytes.borrow().len(), ENTRY_SIZE);
+        Ok(())
+    }
+
+    #[test]
+    fn the_consumed_marker_lists_no_record() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        bytes.borrow_mut().extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        let fresh = session(5);
+        let mut guard = Guard::with_file(1, KVec::new(), Ok(mem(&bytes)));
+        assert!(guard.list_loaded());
+        assert_eq!(guard.owned.len(), 0);
+        // An adoption appends after the marker and keeps it.
+        assert_eq!(guard.check(&fresh, true), Ok(()));
+        assert_eq!(listed(&bytes)[..], [None, Some(fresh)]);
+        assert_eq!(&bytes.borrow()[..ENTRY_SIZE], &setup_consumed()[..]);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+
+        // Adopting in the same boot as the window also appends after it.
+        let bytes = RefCell::new(KVec::new());
+        let mut guard = Guard::with_file(1, KVec::new(), Ok(mem(&bytes)));
+        assert_eq!(guard.open_first_setup(), Ok(true));
+        assert_eq!(guard.check(&fresh, true), Ok(()));
+        assert_eq!(listed(&bytes)[..], [None, Some(fresh)]);
+        Ok(())
+    }
+
+    #[test]
+    fn first_setup_stays_shut_when_it_cannot_be_recorded() -> Result<()> {
+        let pending = session(1);
+        let fresh = session(5);
+
+        // The write fails: nothing lands, and the window stays shut.
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        faults.write.set(true);
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(faulty(&bytes, &faults)));
+        assert_eq!(guard.open_first_setup(), Err(EIO));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+        faults.write.set(false);
+        assert_eq!(guard.open_first_setup(), Ok(true));
+
+        // The marker lands but its flush fails: the window stays shut, and
+        // the bytes that landed keep it shut on every later attempt.
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        faults.sync.set(true);
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(faulty(&bytes, &faults)));
+        assert_eq!(guard.open_first_setup(), Err(EIO));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+        faults.sync.set(false);
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        // The unflushed slot is the next adoption's.
+        assert_eq!(guard.check(&fresh, true), Ok(()));
+        assert_eq!(listed(&bytes)[..], [Some(fresh)]);
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(mem(&bytes)));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        Ok(())
+    }
+
+    #[test]
+    fn first_setup_needs_level_1_and_an_empty_loaded_list() -> Result<()> {
+        let pending = session(1);
+        let own = session(2);
+        let bytes = RefCell::new(list_of(&[own])?);
+        let mut guard = Guard::with_file(1, keys(&[pending, own])?, Ok(mem(&bytes)));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+
+        // A torn entry is still an earlier setup.
+        let torn = RefCell::new(KVec::new());
+        torn.borrow_mut().extend_from_slice(&encode(&own)[..10], GFP_KERNEL)?;
+        let mut guard = Guard::with_file(1, keys(&[pending])?, Ok(mem(&torn)));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(torn.borrow().len(), 10);
+
+        let mut guard = Guard::<MemFile<'_>>::with_file(1, keys(&[pending])?, Err(ENOENT));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(guard.check(&pending, true), Err(EPERM));
+
+        // Level 2 gets no window and consumes nothing.
+        let empty = RefCell::new(KVec::new());
+        let mut guard = Guard::with_file(2, keys(&[pending])?, Ok(mem(&empty)));
+        assert_eq!(guard.open_first_setup(), Ok(false));
+        assert_eq!(empty.borrow().len(), 0);
+        Ok(())
     }
 
     #[test]

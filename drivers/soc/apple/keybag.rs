@@ -41,7 +41,6 @@ const STATE_COMMITTED_BAG_UUID: u32 = 3;
 /// Only an `AsGenerated` UUID may be repaired on a mismatch; adopting one for a
 /// read-back record would point it at a different bag and strand the real one.
 pub(crate) use crate::keybag_identity::{SnapshotIdentity, UuidProvenance};
-pub(crate) use crate::xart_guard::Unfinished;
 
 impl UuidProvenance {
     fn state(self) -> u32 {
@@ -237,78 +236,8 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
     }))
 }
 
-/// The intent marker in the UUID field: "AXGI", one guarded byte, three zero
-/// bytes, then the entry count, little-endian. Older drivers left it zero;
-/// every driver reads either as an intent.
-const MARK_MAGIC: &[u8; 4] = b"AXGI";
-
-fn encode_mark(unfinished: Unfinished) -> [u8; UUID_LEN] {
-    let mut uuid = [0u8; UUID_LEN];
-    let (guarded, entries) = match unfinished {
-        Unfinished::Unmarked => return uuid,
-        Unfinished::Unguarded => (0, 0),
-        Unfinished::Guarded(entries) => (1, entries),
-    };
-    uuid[..4].copy_from_slice(MARK_MAGIC);
-    uuid[4] = guarded;
-    uuid[8..].copy_from_slice(&entries.to_le_bytes());
-    uuid
-}
-
-fn decode_mark(uuid: &[u8; UUID_LEN]) -> Option<Unfinished> {
-    if *uuid == [0; UUID_LEN] {
-        return Some(Unfinished::Unmarked);
-    }
-    if &uuid[..4] != MARK_MAGIC || uuid[5..8] != [0; 3] {
-        return None;
-    }
-    let mut entries = [0u8; 8];
-    entries.copy_from_slice(&uuid[8..]);
-    let entries = u64::from_le_bytes(entries);
-    match uuid[4] {
-        0 if entries == 0 => Some(Unfinished::Unguarded),
-        1 => Some(Unfinished::Guarded(entries)),
-        _ => None,
-    }
-}
-
-/// Records the intent, with Linux's list as it is now.
-pub(crate) fn write_intent(slot: Slot, unfinished: Unfinished) -> Result<()> {
-    write_record(slot, 0, &[], &encode_mark(unfinished), &[])
-}
-
-/// The intent in `slot`, which [`read`] reports as `EEXIST`.
-pub(crate) fn unfinished(slot: Slot) -> Result<Unfinished> {
-    let file = shim::StoreFile::open_readonly(slot.path())?;
-    if file.size()? != HEADER as u64 {
-        return Err(EINVAL);
-    }
-    let mut head = [0u8; HEADER];
-    file.read_exact(0, &mut head)?;
-    if head[..MAGIC.len()] != MAGIC {
-        return Err(EINVAL);
-    }
-    let version = u32::from_le_bytes([
-        head[OFF_VERSION],
-        head[OFF_VERSION + 1],
-        head[OFF_VERSION + 2],
-        head[OFF_VERSION + 3],
-    ]);
-    if version != VERSION {
-        return Err(ENOTSYNC);
-    }
-    let mut uuid = [0u8; UUID_LEN];
-    uuid.copy_from_slice(&head[OFF_UUID..OFF_UUID + UUID_LEN]);
-    decode_mark(&uuid).ok_or(EEXIST)
-}
-
-/// The no-bag proof for sending an unfinished create again; the file must
-/// still say what `seen` says it did.
-pub(crate) fn retry_unfinished(slot: Slot, seen: Unfinished) -> Result<NoStoredKeyBag> {
-    if unfinished(slot)? != seen {
-        return Err(EEXIST);
-    }
-    Ok(NoStoredKeyBag { slot })
+pub(crate) fn write_intent(slot: Slot) -> Result<()> {
+    write_record(slot, 0, &[], &[0; UUID_LEN], &[])
 }
 
 pub(crate) fn mark_refused(slot: Slot) -> Result<()> {

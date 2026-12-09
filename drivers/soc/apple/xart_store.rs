@@ -353,9 +353,6 @@ impl Store {
 
         if let Some(guard) = self.guard.as_mut() {
             guard.check(key, true)?;
-            if guard.take_save_previous().is_some() {
-                self.save_previous(key)?;
-            }
         }
 
         let old = self.find(key);
@@ -414,33 +411,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Saves the current value of `key` before the guard lets the enclave
-    /// rewrite it, and logs the rewrite. Refuses it when that fails.
-    fn save_previous(&mut self, key: &Key) -> Result<()> {
-        let saved = match self.read(key) {
-            Ok(Some(value)) => crate::xart_guard::save_previous(key, &value),
-            Ok(None) => Err(ENOENT),
-            Err(e) => Err(e),
-        };
-        match saved {
-            Ok(()) => {
-                pr_notice!(
-                    "xART guard: allowed one rewrite of kind-{} record {}; its previous value is in {}\n",
-                    key.kind,
-                    crate::xart_guard::Id(&key.uuid),
-                    crate::xart_guard::PREVIOUS_PATH
-                );
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(guard) = self.guard.as_mut() {
-                    guard.refuse_unsaved(key, e);
-                }
-                Err(EPERM)
-            }
-        }
-    }
-
     /// Whether this store accepts writes: `xart_writes=1` and APFS proved the
     /// extent writable.
     pub(crate) fn writes_enabled(&self) -> bool {
@@ -472,17 +442,18 @@ impl Store {
             .map(|guard| (guard.effective_level(), guard.list_loaded()))
     }
 
-    /// The entries in Linux's list when it was loaded, or `None` without a
-    /// list. Compared with an unfinished create's intent to tell whether that
-    /// create left a record.
-    pub(crate) fn guard_listed_at_load(&self) -> Option<u64> {
-        self.guard.as_ref()?.listed_at_load()
+    /// Opens the guard's first-setup window (see [`crate::xart_guard`]).
+    /// `Ok(false)` without a guard or once this install has listed anything.
+    pub(crate) fn open_first_setup(&mut self) -> Result<bool> {
+        self.guard
+            .as_mut()
+            .map_or(Ok(false), |guard| guard.open_first_setup())
     }
 
-    /// The entries in Linux's list now, counted as
-    /// [`Self::guard_listed_at_load`] counts them, or `None` without a list.
-    pub(crate) fn guard_listed_now(&self) -> Option<u64> {
-        self.guard.as_ref()?.listed_now()
+    pub(crate) fn close_first_setup(&mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.close_first_setup();
+        }
     }
 
     /// Byte offset of the APFS-resolved gigalocker extent in the container.
