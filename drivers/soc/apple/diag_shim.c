@@ -370,18 +370,28 @@ static const struct attribute_group sep_diag_group = {
  * The fixed facts are stored before the group is added, so no reader sees them
  * unset. devres removes the group when the driver unbinds.
  *
- * The state outlives an unbind. A probe after an instance that registered
- * with the SEP stops at the registration marker before it gets here, so no
- * group comes back to show a stale "ready". A probe after one that did not
- * register does get here, and would otherwise show that instance's Touch ID
- * outcome before its own first open. Userspace
- * (aurora-sep-export-attestation) relies on "unknown" meaning that no open
- * of this instance has activated Touch ID yet, so start over.
+ * The state is static and outlives an unbind, but an instance that reached
+ * the SEP leaves the registration marker behind, and every later probe stops
+ * at it before getting here: after such an instance the group does not come
+ * back until reboot. A probe only gets here a second time after one that
+ * failed before writing the marker, so before /dev/sep-bio existed and
+ * before any Touch ID outcome. That instance can still have left an attach
+ * result, so as a defence every per-instance value starts over at the state
+ * it has before the first probe (0 for each), not just touchid, and every
+ * attribute describes the bound instance. sensor is left alone (it follows
+ * the SPI device, which binds independently), and xart_guard, xart_refusals
+ * and matching were just set by sep_diag_set_xart_guard().
  */
 int sep_diag_register(struct device *dev, const char *profile,
 		      size_t profile_len, bool cold, bool sepos13, bool xart)
 {
+	atomic_set(&sep_diag.attach, SEP_DIAG_ATTACH_PENDING);
+	atomic_set(&sep_diag.endpoints, 0);
+	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
+	atomic_set(&sep_diag.keybag, 0);
 	atomic_set(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING);
+	atomic_set(&sep_diag.sensor_attach, 0);
+	atomic_set(&sep_diag.restore, 0);
 	profile_len = min(profile_len, sizeof(sep_diag.profile) - 1);
 	memcpy(sep_diag.profile, profile, profile_len);
 	sep_diag.profile[profile_len] = '\0';

@@ -116,12 +116,14 @@ class FakeSysfs:
     and never appear in sysfs, and the tool must not depend on either.
     """
 
-    def __init__(self, root, touchid="ready"):
+    def __init__(self, root, touchid="ready", diag=True):
         self.root = Path(root)
-        diag = self.root / "devices" / "sep.sep" / "diag"
-        diag.mkdir(parents=True)
-        if touchid is not None:
-            (diag / "touchid").write_text(touchid + "\n")
+        device = self.root / "devices" / "sep.sep"
+        device.mkdir(parents=True)
+        if diag:
+            (device / "diag").mkdir()
+            if touchid is not None:
+                (device / "diag" / "touchid").write_text(touchid + "\n")
         self.glob = str(self.root / "devices" / "*.sep" / "diag" / "touchid")
 
     def check(self):
@@ -466,6 +468,19 @@ class ActivationTest(unittest.TestCase):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 with self.assertRaisesRegex(EXPORT.NotActivated, message):
                     self.check(**kwargs)
+
+    def test_refuses_after_an_unbind(self):
+        # Once an instance has reached the SEP, the driver cannot bind again
+        # until reboot (probe stops at the registration marker), so after an
+        # unbind the device can remain with no diag directory at all, as
+        # Documentation/ABI/testing/sysfs-driver-apple-sep describes.
+        with self.assertRaisesRegex(EXPORT.NotActivated, "no readable diag/touchid"):
+            self.check(diag=False)
+        # And with no SEP device at all.
+        with tempfile.TemporaryDirectory() as root:
+            glob_ = str(Path(root) / "devices" / "*.sep" / "diag" / "touchid")
+            with self.assertRaisesRegex(EXPORT.NotActivated, "no readable diag/touchid"):
+                EXPORT.check_activated(glob_)
 
     def test_refuses_an_empty_or_unrecognised_state(self):
         for state in ["", "published", "READY", "ready-ish"]:

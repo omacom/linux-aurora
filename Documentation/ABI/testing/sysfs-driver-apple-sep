@@ -205,9 +205,11 @@ Description:
 				the next boot.
 		=========	============================================
 
-		A driver bound again (after an unbind) starts over at
-		"unknown": the outcome shown is always that of the
-		currently bound instance.
+		The driver cannot be bound again in the same boot once an
+		instance has reached the SEP (the probe refuses with EBUSY
+		at the registration marker), so after an unbind the whole
+		diag directory is absent until the next boot: tools must
+		treat a missing touchid attribute as not activated.
 
 		"failed" can be intentional. With provision_keybag=0, as on
 		a read-only install (xart_writes=0, provision_keybag=0), the
