@@ -21,14 +21,21 @@ FUNCTIONS = {
         'atc_t8122_tunnel_stop', 'atc_t8122_tunnel_pclk', 'atc_t8122_tunnel_start',
         'apple_atc_dp_tunnel_rate_source'],
     'drivers/gpu/drm/apple/dcp-fabric.c': [
-        'dcp_phy_clocks_tunnel', 'dcp_phy_tunnel_rate', 'dcp_route_clock_rate', 'dcp_tunnel_set_rate'],
+        'dcp_fabric_t603x', 'dcp_phy_clocks_tunnel', 'dcp_phy_tunnel_rate',
+        'dcp_route_clock_rate', 'dcp_tunnel_set_rate'],
+}
+OPTIONAL_FUNCTIONS = {
+    'include/linux/soc/apple/dp-tunnel.h': [
+        'apple_dp_tunnel_t6031_pclk', 'apple_dp_tunnel_t603x_pclk'],
+    'drivers/gpu/drm/apple/dcp-fabric-core.h': [
+        'dcp_fabric_t6031_pclk', 'dcp_fabric_t603x_pclk'],
 }
 CASES = ['dual-start', 'reverse-start', 'stop-second', 'same-rate',
          'stale-owner', 'same-source', 'retune-one', 'busy-mode', 'busy-pll',
          'invalid-source', 'invalid-rate', 'wrong-generation', 'failed-cleanup', 'failed-final-stop',
          'stale-ack', 'unflagged-ack']
 CASES += ['fail-start-' + str(i) for i in range(4)]
-CASES += ['t6050-dpin-clocks', 't6040-tunnel-clock']
+CASES += ['t6050-dpin-clocks', 't6040-tunnel-clock', 't6031-sources', 't6031-dual-pipe-clocks']
 
 def function(source, name):
     match = re.search(r'^(?:static\s+)?(?:inline\s+)?(?:unsigned\s+)?(?:int|void|bool)\s+' + name +
@@ -46,11 +53,20 @@ def function(source, name):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--mode', choices=['baseline', 'target'], default='baseline')
     parser.add_argument('--callback-ref')
     parser.add_argument('--pclk-function', type=Path)
     args = parser.parse_args()
-    bodies = {name: function((ROOT / path).read_text(), name)
-              for path, names in FUNCTIONS.items() for name in names}
+    bodies = {}
+    for path, names in FUNCTIONS.items():
+        text = (ROOT / path).read_text()
+        for name in names:
+            bodies[name] = function(text, name)
+        for opt_name in OPTIONAL_FUNCTIONS.get(path, ()):
+            try:
+                bodies[opt_name] = function(text, opt_name)
+            except ValueError:
+                pass
     if args.callback_ref:
         original = subprocess.check_output(
             ['git', 'show', args.callback_ref + ':drivers/gpu/drm/apple/dcp-fabric.c'],
@@ -80,9 +96,12 @@ def main():
     source = args.out / 'production.c'
     source.write_text(code)
     binary = args.out / 'production'
-    subprocess.run(['cc', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    '-Wno-unused-parameter', str(source), '-o', str(binary)], check=True)
+    cflags = ['cc', '-std=gnu11', '-g', '-Wall', '-Wextra', '-Werror',
+              '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+              '-Wno-unused-parameter', '-Wno-unused-function']
+    if args.mode == 'target':
+        cflags.append('-DT6031_STRICT_TARGET=1')
+    subprocess.run(cflags + [str(source), '-o', str(binary)], check=True)
     def no_core():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     results = []
