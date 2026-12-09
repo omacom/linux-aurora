@@ -109,6 +109,12 @@ struct sep_bio_delete {
  * returns the DER signature and public point. The private key never leaves the
  * enclave.
  */
+/*
+ * Signs challenge with the machine ref-key. Any opener may use an existing
+ * key; a missing one is created only for a CAP_SYS_ADMIN caller (ENOKEY
+ * otherwise). EKEYREJECTED: a key created this boot was rejected and none is
+ * created again until reboot.
+ */
 struct sep_bio_attest {
 	__u32 sig_len;                              /* out: DER signature length */
 	__u8  challenge[SEP_BIO_CHALLENGE_LEN];  /* in */

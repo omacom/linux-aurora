@@ -3503,7 +3503,9 @@ impl SepData {
             kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::Attest>())
                 .reader()
                 .read()?;
-        let (sig, pubk) = self.refkey_attest_sign(&req.challenge)?;
+        // Any opener may sign with the existing key; only CAP_SYS_ADMIN may
+        // have a missing one created.
+        let (sig, pubk) = self.refkey_attest_sign(&req.challenge, shim::capable_admin())?;
         if sig.len() > bio::ATTEST_SIG_MAX || pubk.len() != bio::ATTEST_PUB_LEN {
             return Err(EIO);
         }

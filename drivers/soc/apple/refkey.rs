@@ -31,6 +31,72 @@ fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
     matches!((system_key_type, generation), (1, 1) | (2, 2))
 }
 
+/// Machine ref-key state kept for the boot, behind `SepData::refkey_session`.
+/// Holding the lock serialises every sequence here that recovers, unlocks
+/// and unloads the identity keybag, so one sequence's unload cannot land in
+/// the middle of another's.
+pub(crate) struct RefkeySession {
+    /// A key this boot created could not be kept (it failed its round trip
+    /// or could not be persisted). No further key is created until reboot.
+    rejected: bool,
+    /// The enclave's refusal to attest has been logged this boot.
+    attest_refusal_logged: bool,
+}
+
+impl RefkeySession {
+    pub(crate) const fn new() -> Self {
+        Self {
+            rejected: false,
+            attest_refusal_logged: false,
+        }
+    }
+
+    /// `EKEYREJECTED` once a created key has been rejected this boot.
+    fn may_create(&self) -> Result {
+        if self.rejected {
+            Err(EKEYREJECTED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Whether a key just created may be kept. One created with the attestation
+/// ACL is kept only once it has proved it still unseals and signs; the
+/// round trip runs only then.
+fn keep_new_refkey(attest_acl: bool, round_trip: impl FnOnce() -> bool) -> bool {
+    !attest_acl || round_trip()
+}
+
+/// The `oc` request that creates the machine ref-key. With `attest_acl` it
+/// carries an ACL that permits attestation (`oa`) and deletion (`odel`);
+/// the ACL can only be set at creation.
+fn refkey_create_request(
+    protection_class: u32,
+    key_type: u32,
+    attest_acl: bool,
+) -> Result<KVec<u8>> {
+    use crate::der::RefKeyValue as RV;
+    let acl = if attest_acl {
+        crate::der::encode_refkey_set(&[
+            (b"oa".as_slice(), RV::Bool(true)),
+            (b"odel".as_slice(), RV::Bool(true)),
+        ])?
+    } else {
+        KVec::new()
+    };
+    let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+    items.push((b"o", RV::Utf8(b"oc")), GFP_KERNEL)?;
+    items.push((b"bc", RV::Integer(protection_class)), GFP_KERNEL)?;
+    items.push((b"kt", RV::Integer(key_type)), GFP_KERNEL)?;
+    // Without `oa` the ref-key cannot produce the attestation-chained proof
+    // that device identity needs.
+    if attest_acl {
+        items.push((b"acl", RV::Der(&acl)), GFP_KERNEL)?;
+    }
+    crate::der::encode_refkey_set(&items)
+}
+
 /// The uapi error for a failed open of the machine ref-key file: `ENOKEY`
 /// only when it is missing, as `SEP_BIO_EXPORT_ATTESTATION` documents.
 fn refkey_open_error(error: Error) -> Error {
@@ -180,8 +246,6 @@ impl SepData {
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
     ) -> Option<KVec<u8>> {
-        use crate::der::RefKeyValue as RV;
-
         let (protection_class, key_type) = match self.profile.key_store {
             // J313 accepted this non-class-F class and 13.5 EC key type for
             // creation, same-boot unseal, and post-reboot unseal. The exact
@@ -204,37 +268,8 @@ impl SepData {
             return None;
         }
 
-        let acl = if *crate::module_parameters::refkey_attest_acl.value() != 0 {
-            crate::der::encode_refkey_set(&[
-                (b"oa".as_slice(), RV::Bool(true)),
-                (b"odel".as_slice(), RV::Bool(true)),
-            ])
-            .ok()?
-        } else {
-            KVec::new()
-        };
-        let create_der = {
-            let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
-            if items.push((b"o", RV::Utf8(b"oc")), GFP_KERNEL).is_err()
-                || items
-                    .push((b"bc", RV::Integer(protection_class)), GFP_KERNEL)
-                    .is_err()
-                || items
-                    .push((b"kt", RV::Integer(key_type)), GFP_KERNEL)
-                    .is_err()
-            {
-                return None;
-            }
-            // Attestation (`oa`) is an ACL permission and only settable at
-            // create time. Without it the ref-key cannot produce the
-            // attestation-chained proof that device identity needs.
-            if !acl.is_empty()
-                && items.push((b"acl", RV::Der(&acl)), GFP_KERNEL).is_err()
-            {
-                return None;
-            }
-            crate::der::encode_refkey_set(&items).ok()?
-        };
+        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
+        let create_der = refkey_create_request(protection_class, key_type, attest_acl).ok()?;
         let cout = match self.sks_send(self.sks_req_refkey(handle.value(), &create_der)) {
             Some(out) => out,
             None => {
@@ -290,11 +325,68 @@ impl SepData {
         (pub_raw.len() == refkey_seal::POINT_LEN).then_some(pub_raw)
     }
 
+    /// Op `odel`: ask the enclave to delete a ref-key this boot created and
+    /// does not keep. Best effort: the key is dropped either way.
+    fn sks_refkey_delete(&self, handle: crate::sks::KeyBagHandle, blob: &[u8]) {
+        use crate::der::RefKeyValue as RV;
+        let request = crate::der::encode_refkey_set(&[
+            (b"o".as_slice(), RV::Utf8(b"odel")),
+            (b"rk".as_slice(), RV::Der(blob)),
+        ]);
+        let status = match request {
+            Ok(der) => self
+                .sks_send(self.sks_req_refkey(handle.value(), &der))
+                .map(|out| out.reply.status),
+            Err(_) => None,
+        };
+        match status {
+            Some(0) => dev_info!(self.dev, "sks: deleted the rejected ref-key\n"),
+            Some(status) => dev_warn!(
+                self.dev,
+                "sks: the enclave refused to delete the rejected ref-key (status {})\n",
+                status
+            ),
+            None => dev_warn!(self.dev, "sks: deleting the rejected ref-key got no reply\n"),
+        }
+    }
+
+    /// A key this boot created and will not keep: delete it and, with
+    /// `latch`, create no other until reboot, so a key the enclave keeps
+    /// rejecting is not created again on every request.
+    fn reject_new_refkey(
+        &self,
+        session: &mut RefkeySession,
+        handle: crate::sks::KeyBagHandle,
+        blob: &[u8],
+        latch: bool,
+    ) {
+        self.sks_refkey_delete(handle, blob);
+        if latch {
+            session.rejected = true;
+            dev_err!(
+                self.dev,
+                "sks: no machine ref-key will be created again this boot; trusted-key sealing and SEP_BIO_ATTEST fail with EKEYREJECTED until reboot\n"
+            );
+        }
+    }
+
+    /// Load the machine ref-key, or create and persist one when its file is
+    /// missing, with `handle` recovered and unlocked by the caller.
     pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
+        let mut session = self.refkey_session.lock();
+        let _ = self.machine_refkey_locked(&mut session, handle, secret);
+    }
+
+    fn machine_refkey_locked(
+        &self,
+        session: &mut RefkeySession,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+    ) -> Result {
         let path = machine_refkey_path();
 
         if self.machine_refkey.lock().is_some() {
-            return;
+            return Ok(());
         }
 
         match shim::StoreFile::open_readonly(path) {
@@ -306,14 +398,14 @@ impl SepData {
                         && f.read_exact(0, &mut blob).is_ok()
                         && self.cache_machine_refkey(blob)
                     {
-                        return;
+                        return Ok(());
                     }
                 }
                 dev_err!(
                     self.dev,
                     "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
                 );
-                return;
+                return Err(EINVAL);
             }
             // Only a missing file is created. Any other open failure (EACCES,
             // EIO, /var not mounted yet) may hide an existing key.
@@ -324,29 +416,30 @@ impl SepData {
                     "sks: could not open the machine ref-key file ({:?}); not creating one\n",
                     e
                 );
-                return;
+                return Err(e);
             }
         }
+        session.may_create()?;
 
         let Some(blob) = self.sks_create_refkey(handle, secret) else {
             dev_warn!(
                 self.dev,
                 "sks: could not create the machine ref-key; trusted-key sealing is unavailable this boot.\n"
             );
-            return;
+            return Err(EIO);
         };
         // A key created with an explicit ACL is persisted only once it has
         // proved it still signs and unseals: an existing key file is never
         // replaced, so a key the ACL locked out would end trusted-key
         // sealing on this slot for good.
-        if *crate::module_parameters::refkey_attest_acl.value() != 0
-            && !self.sks_refkey_round_trip(handle, &blob)
-        {
+        let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
+        if !keep_new_refkey(attest_acl, || self.sks_refkey_round_trip(handle, &blob)) {
             dev_err!(
                 self.dev,
                 "sks: the new ref-key with the attestation ACL failed its sign/unseal round trip; not persisting it\n"
             );
-            return;
+            self.reject_new_refkey(session, handle, &blob, true);
+            return Err(EKEYREJECTED);
         }
         // Create the file exclusively: a key file that appeared meanwhile is
         // never overwritten.
@@ -357,18 +450,26 @@ impl SepData {
                     self.dev,
                     "sks: a machine ref-key file appeared while creating one; keeping it, not this key\n"
                 );
-                return;
+                // The next request loads that file.
+                self.reject_new_refkey(session, handle, &blob, false);
+                return Err(EEXIST);
             }
             Err(e) => {
                 dev_err!(self.dev, "sks: could not persist machine ref-key ({:?})\n", e);
-                return;
+                self.reject_new_refkey(session, handle, &blob, true);
+                return Err(e);
             }
         };
-        if f.write_all(0, &blob).is_err() || f.sync().is_err() {
+        if let Err(e) = f.write_all(0, &blob).and_then(|()| f.sync()) {
             dev_err!(self.dev, "sks: machine ref-key persistence failed\n");
-            return;
+            self.reject_new_refkey(session, handle, &blob, true);
+            return Err(e);
         }
-        let _ = self.cache_machine_refkey(blob);
+        if self.cache_machine_refkey(blob) {
+            Ok(())
+        } else {
+            Err(EIO)
+        }
     }
 
     fn cache_machine_refkey(&self, blob: KVec<u8>) -> bool {
@@ -407,10 +508,17 @@ impl SepData {
         Ok(())
     }
 
+    /// The cached machine ref-key, loaded or, when its file is missing,
+    /// created. `EKEYREJECTED` once a created key was rejected this boot.
     fn ensure_machine_refkey(&self) -> Result<()> {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
+        let mut session = self.refkey_session.lock();
+        if self.machine_refkey.lock().is_some() {
+            return Ok(());
+        }
+        session.may_create()?;
         if !self.sks_ready() {
             return Err(ENODEV);
         }
@@ -418,13 +526,9 @@ impl SepData {
             return Err(ENODEV);
         };
         let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
-        self.sks_machine_refkey(handle, stored.secret());
+        let result = self.machine_refkey_locked(&mut session, handle, stored.secret());
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-        if self.machine_refkey.lock().is_some() {
-            Ok(())
-        } else {
-            Err(EIO)
-        }
+        result
     }
 
     pub(crate) fn refkey_seal_trusted(&self, key: &[u8]) -> Result<KVec<u8>> {
@@ -458,6 +562,7 @@ impl SepData {
             b.extend_from_slice(&mk.blob, GFP_KERNEL)?;
             b
         };
+        let _session = self.refkey_session.lock();
         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
             return Err(ENODEV);
         };
@@ -518,8 +623,20 @@ impl SepData {
     /// This is a bare signature, not an attestation chain; committed-UIK
     /// attestation of the same key is [`Self::refkey_export_attestation`],
     /// which needs a key created with `refkey_attest_acl=1`.
-    pub(crate) fn refkey_attest_sign(&self, challenge: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
-        self.ensure_machine_refkey()?;
+    ///
+    /// Only with `may_create` (a CAP_SYS_ADMIN caller) is a missing key
+    /// created; otherwise an existing one is loaded, and `ENOKEY` means
+    /// there is none. Touch ID activation creates it at boot.
+    pub(crate) fn refkey_attest_sign(
+        &self,
+        challenge: &[u8],
+        may_create: bool,
+    ) -> Result<(KVec<u8>, KVec<u8>)> {
+        if may_create {
+            self.ensure_machine_refkey()?;
+        } else {
+            self.load_existing_machine_refkey()?;
+        }
         let (blob, pubk) = {
             let guard = self.machine_refkey.lock();
             let mk = guard.as_ref().ok_or(ENODEV)?;
@@ -529,6 +646,7 @@ impl SepData {
             p.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
             (b, p)
         };
+        let _session = self.refkey_session.lock();
         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
             return Err(ENODEV);
         };
@@ -569,6 +687,7 @@ impl SepData {
             public_key.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
             (blob, public_key)
         };
+        let mut session = self.refkey_session.lock();
         let keybag::State::Present(stored) = keybag::read(keybag::Slot::Identity)? else {
             return Err(ENOKEY);
         };
@@ -595,13 +714,18 @@ impl SepData {
             let request = crate::der::encode_refkey_set(&items)?;
             let out = self.sks_send(self.sks_req_refkey(handle.value(), &request)).ok_or(EIO)?;
             if out.reply.status != 0 {
-                // Most likely a ref-key created without the attestation
-                // ACL; the ACL is fixed at creation.
-                dev_warn!(
-                    self.dev,
-                    "sks: the enclave refused to attest the machine ref-key (status {}); a key created without refkey_attest_acl=1 cannot be attested\n",
-                    out.reply.status
-                );
+                // A ref-key created without the attestation ACL is refused;
+                // the ACL is fixed at creation. The status does not say
+                // whether that is the cause. Logged once a boot: every
+                // export of such a key is refused the same way.
+                if !session.attest_refusal_logged {
+                    session.attest_refusal_logged = true;
+                    dev_warn!(
+                        self.dev,
+                        "sks: the enclave refused to attest the machine ref-key (status {}); a key created without refkey_attest_acl=1 is refused this way, but the status does not name the cause (not logged again this boot)\n",
+                        out.reply.status
+                    );
+                }
                 return Err(EIO);
             }
             let body = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out).ok_or(EIO)?;
@@ -744,6 +868,50 @@ mod tests {
         use crate::der::RefKeyValue as RV;
         let rk = crate::der::encode_refkey_set(&[(b"pub".as_slice(), RV::Octets(point))])?;
         crate::der::encode_refkey_set(&[(b"rk".as_slice(), RV::Der(&rk))])
+    }
+
+    #[test]
+    fn the_create_request_carries_the_acl_only_when_asked() -> Result<()> {
+        use crate::der::refkey_find;
+        let plain = refkey_create_request(9, 4, false)?;
+        assert!(refkey_find(&plain, b"o") == Some(&[0x0c, 0x02, b'o', b'c'][..]));
+        assert!(refkey_find(&plain, b"bc") == Some(&[0x02, 0x01, 9][..]));
+        assert!(refkey_find(&plain, b"kt") == Some(&[0x02, 0x01, 4][..]));
+        assert!(refkey_find(&plain, b"acl").is_none());
+
+        let attest = refkey_create_request(9, 5, true)?;
+        assert!(refkey_find(&attest, b"o") == Some(&[0x0c, 0x02, b'o', b'c'][..]));
+        assert!(refkey_find(&attest, b"kt") == Some(&[0x02, 0x01, 5][..]));
+        let acl = refkey_find(&attest, b"acl").ok_or(EINVAL)?;
+        // Exactly oa and odel, both true, as a canonical SET.
+        let expected: &[u8] = &[
+            0x31, 0x14, //
+            0x30, 0x07, 0x0c, 0x02, b'o', b'a', 0x01, 0x01, 0xff, //
+            0x30, 0x09, 0x0c, 0x04, b'o', b'd', b'e', b'l', 0x01, 0x01, 0xff,
+        ];
+        assert_eq!(acl, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_acl_key_must_pass_the_round_trip() {
+        let mut ran = false;
+        assert!(keep_new_refkey(false, || {
+            ran = true;
+            false
+        }));
+        assert!(!ran);
+        assert!(keep_new_refkey(true, || true));
+        assert!(!keep_new_refkey(true, || false));
+    }
+
+    #[test]
+    fn a_rejected_key_stops_creation_for_the_boot() {
+        let mut session = RefkeySession::new();
+        assert_eq!(session.may_create(), Ok(()));
+        session.rejected = true;
+        assert_eq!(session.may_create(), Err(EKEYREJECTED));
+        assert_eq!(session.may_create(), Err(EKEYREJECTED));
     }
 
     #[test]

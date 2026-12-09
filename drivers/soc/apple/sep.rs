@@ -731,6 +731,11 @@ struct SepData {
     #[pin]
     machine_refkey: Mutex<Option<MachineRefKey>>,
 
+    // Serialises the ref-key sequences that recover and unload the identity
+    // keybag, and remembers a created key this boot rejected (refkey.rs).
+    #[pin]
+    refkey_session: Mutex<refkey::RefkeySession>,
+
     #[pin]
     fv_volumes: Mutex<KVec<fv::VolumeMap>>,
 
@@ -960,6 +965,7 @@ impl SepData {
                 xarm <- new_mutex!(XarmState::new()),
                 rng <- new_mutex!(None),
                 machine_refkey <- new_mutex!(None),
+                refkey_session <- new_mutex!(refkey::RefkeySession::new()),
                 fv_volumes <- new_mutex!(KVec::new()),
                 enrol_frames_accepted: Atomic::new(0),
                 rng_shutdown: Atomic::new(false),
@@ -2786,16 +2792,14 @@ module! {
             // has been attested through oska; the seal/unseal/sign check that
             // refkey.rs runs before persisting such a key has not yet run on
             // hardware. If the enclave denies the operations the ACL leaves
-            // out, that check fails and no key is persisted. Nothing caches
-            // the failure: ensure_machine_refkey() creates and checks a new
-            // key on every later request that needs one (trusted-key seal or
-            // unseal, SEP_BIO_ATTEST), so the description says so.
+            // out, that check fails: the key is deleted (odel) and no other
+            // is created until reboot (RefkeySession), so the description
+            // says so.
             description: "Create the machine ref-key with an ACL that permits attestation \
                 (oa, odel); only applied when the key is created. Attestation seen working on \
                 J314c. Such a key is persisted only if it also seals, unseals and signs (a \
-                check not yet run on hardware); otherwise none is kept, every trusted-key seal, \
-                unseal or attestation request creates and checks a new one, and trusted-key \
-                sealing is unavailable",
+                check not yet run on hardware); otherwise it is deleted, no other is created \
+                until reboot, and trusted-key sealing and SEP_BIO_ATTEST fail with EKEYREJECTED",
         },
         refkey_v2: u8 {
             default: 0,
