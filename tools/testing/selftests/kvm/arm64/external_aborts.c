@@ -143,9 +143,13 @@ static void test_mmio_nisv_guest(void)
 {
 	WRITE_ONCE(expected_abort_pc, (u64)&test_mmio_nisv_insn);
 
+	/*
+	 * A load pair never has a valid syndrome, and unlike a single-register
+	 * writeback load KVM does not decode it (emulate_nisv_ldst).
+	 */
 	asm volatile("test_mmio_nisv_insn:\n\t"
-		     "ldr x0, [%0], #8\n\t"
-		     : : "r" (MMIO_ADDR) : "x0", "memory");
+		     "ldp x0, x1, [%0]\n\t"
+		     : : "r" (MMIO_ADDR) : "x0", "x1", "memory");
 
 	GUEST_FAIL("MMIO instruction should not retire");
 }
