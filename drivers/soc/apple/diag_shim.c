@@ -58,7 +58,7 @@
 #define SEP_DIAG_TOUCHID_STARTED	3
 #define SEP_DIAG_TOUCHID_FAILED		4
 
-static struct {
+struct sep_diag_state {
 	/* Set at probe, before the group is added. */
 	char profile[32];
 	bool cold;
@@ -78,7 +78,26 @@ static struct {
 	atomic_t restore;
 	atomic_t xart_refusals;
 	atomic_t matching;
-} sep_diag;
+};
+
+static struct sep_diag_state sep_diag;
+
+/*
+ * Every per-instance value back to the state it has before the first probe
+ * (0 for each). sensor follows the SPI device, which binds independently, and
+ * xart_guard, xart_refusals and matching are set by sep_diag_set_xart_guard()
+ * just before sep_diag_register(), so those are left alone.
+ */
+static void sep_diag_reset_instance(struct sep_diag_state *diag)
+{
+	atomic_set(&diag->attach, SEP_DIAG_ATTACH_PENDING);
+	atomic_set(&diag->endpoints, 0);
+	atomic_set(&diag->keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
+	atomic_set(&diag->keybag, 0);
+	atomic_set(&diag->touchid, SEP_DIAG_TOUCHID_PENDING);
+	atomic_set(&diag->sensor_attach, 0);
+	atomic_set(&diag->restore, 0);
+}
 
 static unsigned int sep_diag_sensor(void)
 {
@@ -385,13 +404,7 @@ static const struct attribute_group sep_diag_group = {
 int sep_diag_register(struct device *dev, const char *profile,
 		      size_t profile_len, bool cold, bool sepos13, bool xart)
 {
-	atomic_set(&sep_diag.attach, SEP_DIAG_ATTACH_PENDING);
-	atomic_set(&sep_diag.endpoints, 0);
-	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
-	atomic_set(&sep_diag.keybag, 0);
-	atomic_set(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING);
-	atomic_set(&sep_diag.sensor_attach, 0);
-	atomic_set(&sep_diag.restore, 0);
+	sep_diag_reset_instance(&sep_diag);
 	profile_len = min(profile_len, sizeof(sep_diag.profile) - 1);
 	memcpy(sep_diag.profile, profile, profile_len);
 	sep_diag.profile[profile_len] = '\0';
@@ -525,3 +538,7 @@ void sep_diag_bringup_ended(void)
 	atomic_cmpxchg(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING,
 		       SEP_DIAG_TOUCHID_UNAVAILABLE);
 }
+
+#if IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "diag_shim-test.c"
+#endif

@@ -140,6 +140,18 @@ fn checksum_input(
     Ok(crate::Secret(v))
 }
 
+/// What a record's `state` says about the bag: committed (`Some`, with how
+/// its UUID was learnt), refused so none exists (`None`), or `EEXIST` for
+/// an intent record or a state this driver does not know, where a bag may
+/// exist unnamed and creating again would orphan it permanently. The caller
+/// cannot tell those two apart.
+fn named_bag(state: u32) -> Result<Option<UuidProvenance>> {
+    if state == STATE_REFUSED {
+        return Ok(None);
+    }
+    UuidProvenance::from_state(state).map(Some).ok_or(EEXIST)
+}
+
 /// Absent only when the file is missing; every other unreadable state errors —
 /// "cannot tell" must never read as "nothing here", which would orphan a bag.
 pub(crate) fn read(slot: Slot) -> Result<State> {
@@ -176,13 +188,8 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
         head[OFF_STATE + 2],
         head[OFF_STATE + 3],
     ]);
-    if state == STATE_REFUSED {
+    let Some(provenance) = named_bag(state)? else {
         return Ok(State::Absent(NoStoredKeyBag { slot }));
-    }
-    let Some(provenance) = UuidProvenance::from_state(state) else {
-        // Intent or unknown state: a bag may exist unnamed; creating again would
-        // orphan it permanently. The caller cannot tell the two apart.
-        return Err(EEXIST);
     };
 
     let len = u32::from_le_bytes([
@@ -360,5 +367,18 @@ mod tests {
         assert!(UuidProvenance::from_state(STATE_REFUSED).is_none());
         assert!(UuidProvenance::from_state(4).is_none());
         assert!(UuidProvenance::from_state(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn read_refuses_to_guess_at_an_unnamed_bag() {
+        // What read() returns for each state: Present for a committed bag,
+        // Absent for the refused marker, EEXIST for the rest.
+        for p in [UuidProvenance::AsGenerated, UuidProvenance::ReadBackFromBag] {
+            assert!(matches!(named_bag(p.state()), Ok(Some(q)) if q == p));
+        }
+        assert!(matches!(named_bag(STATE_REFUSED), Ok(None)));
+        for state in [0, 4, u32::MAX] {
+            assert!(matches!(named_bag(state), Err(e) if e == EEXIST));
+        }
     }
 }
