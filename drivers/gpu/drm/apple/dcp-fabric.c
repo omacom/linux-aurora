@@ -265,14 +265,20 @@ static bool dcp_typec_route_no_dp_alt(const struct apple_dcp_typec_route *route)
 
 /*
  * DP IN outputs (bits 0/1) whose tunnel pixel clock source @route cannot be:
- * T6030 even sources only, T8132 its dcpexts (2 and 4), others any.
+ * T6030 sources 0 and 2, T6031 the even sources 0..6 of its dcpext0..3,
+ * T8132 its dcpexts (2 and 4), others any.
  */
 static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
 {
 	if (dcp_is_t8132_ext(route->dcp))
 		return (apple_dp_tunnel_t8132_pclk(route->mux_index, 0) < 0 ? BIT(0) : 0) |
 		       (apple_dp_tunnel_t8132_pclk(route->mux_index, 1) < 0 ? BIT(1) : 0);
-	return dcp_fabric_tunnel_clock_blocked(dcp_fabric_t603x(),
+	if (!dcp_fabric_t603x())
+		return dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_ANY,
+						       route->mux_index);
+	return dcp_fabric_tunnel_clock_blocked(of_machine_is_compatible("apple,t6031") ?
+					       DCP_FABRIC_PCLK_T6031 :
+					       DCP_FABRIC_PCLK_T6030,
 					       route->mux_index);
 }
 
@@ -537,6 +543,8 @@ static int dcp_route_clock_rate(struct apple_dcp_typec_route *route,
 		typeof(apple_atc_dp_tunnel_rate_source) *fn;
 
 		if (t8132 ? apple_dp_tunnel_t8132_pclk(route->mux_index, dpin) < 0 :
+		    of_machine_is_compatible("apple,t6031") ?
+			    dcp_fabric_t6031_pclk(route->mux_index, dpin) < 0 :
 			    dcp_fabric_t6030_pclk(route->mux_index, dpin) < 0)
 			return -EOPNOTSUPP;
 		fn = symbol_get(apple_atc_dp_tunnel_rate_source);
@@ -2819,8 +2827,9 @@ int dcp_tunnel_set_rate(struct apple_dcp *dcp, struct phy *phy, u32 unit,
 	}
 	if (dcp_fabric_t603x() &&
 	    (unit || dcp->dptx_dfp_port != 1 + route->tunnel_dpin ||
-	     apple_dp_tunnel_t6030_pclk(route->mux_index,
-				      route->tunnel_dpin) < 0))
+	     (of_machine_is_compatible("apple,t6031") ?
+	      apple_dp_tunnel_t6031_pclk(route->mux_index, route->tunnel_dpin) :
+	      apple_dp_tunnel_t6030_pclk(route->mux_index, route->tunnel_dpin)) < 0))
 		return -EOPNOTSUPP;
 	if (unit) {
 		/* Each DP IN owns a reference, including on a shared clock. */

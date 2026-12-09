@@ -3905,6 +3905,9 @@ static int apple_atc_tunnel_pclk(struct apple_atcphy *atcphy, unsigned int sourc
 {
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		return apple_dp_tunnel_t8132_pclk(source, dpin);
+	/* T6031's dcpext0..3 are sources 0, 2, 4, 6; T6030 has 0 and 2 only. */
+	if (of_machine_is_compatible("apple,t6031"))
+		return apple_dp_tunnel_t6031_pclk(source, dpin);
 	return apple_dp_tunnel_t6030_pclk(source, dpin);
 }
 

@@ -26,11 +26,18 @@ bool dcp_fabric_t6020_flow(bool usb4, bool soc_support, bool connector_wired)
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_t6020_flow);
 
-u8 dcp_fabric_tunnel_clock_blocked(bool t6030, unsigned int source)
+u8 dcp_fabric_tunnel_clock_blocked(enum dcp_fabric_pclk_map map, unsigned int source)
 {
-	return t6030 ?
-		(dcp_fabric_t6030_pclk(source, 0) < 0 ? BIT(0) : 0) |
-		(dcp_fabric_t6030_pclk(source, 1) < 0 ? BIT(1) : 0) : 0;
+	switch (map) {
+	case DCP_FABRIC_PCLK_T6030:
+		return (dcp_fabric_t6030_pclk(source, 0) < 0 ? BIT(0) : 0) |
+		       (dcp_fabric_t6030_pclk(source, 1) < 0 ? BIT(1) : 0);
+	case DCP_FABRIC_PCLK_T6031:
+		return (dcp_fabric_t6031_pclk(source, 0) < 0 ? BIT(0) : 0) |
+		       (dcp_fabric_t6031_pclk(source, 1) < 0 ? BIT(1) : 0);
+	default:
+		return 0;
+	}
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_tunnel_clock_blocked);
 

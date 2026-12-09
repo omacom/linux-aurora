@@ -104,6 +104,27 @@ static void atc_tunnel_t6030_clock_sources(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6030_pclk(0, ~0U), -EOPNOTSUPP);
 }
 
+static void atc_tunnel_t6031_clock_sources(struct kunit *test)
+{
+	unsigned int source;
+
+	/* dcpext0..3 = sources 0, 2, 4, 6: PCLK1 for DP IN 0, PCLK2 for DP IN 1 */
+	for (source = 0; source < 8; source += 2) {
+		KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source, 0), 0);
+		KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source, 1), 1);
+		KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source, 2), -EOPNOTSUPP);
+		/* the odd second unit of each pair has no tunnel clock */
+		KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source + 1, 0), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source + 1, 1), -EOPNOTSUPP);
+	}
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(8, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(~0U - 1, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(0, ~0U), -EOPNOTSUPP);
+	/* T6030 is unchanged: 4 and 6 stay refused there */
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6030_pclk(4, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6030_pclk(6, 1), -EOPNOTSUPP);
+}
+
 static void atc_tunnel_t8132_clock_sources(struct kunit *test)
 {
 	/* dcpext0 (2) and dcpext1 (4): PCLK1 for DP IN 0, PCLK2 for DP IN 1 */
@@ -153,6 +174,7 @@ static void atc_tunnel_t8132_one_rate(struct kunit *test)
 
 static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_t6030_clock_sources),
+	KUNIT_CASE(atc_tunnel_t6031_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_one_rate),
 	KUNIT_CASE(atc_tunnel_pclk_gates),

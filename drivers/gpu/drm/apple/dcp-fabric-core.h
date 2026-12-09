@@ -120,7 +120,24 @@ static inline int dcp_fabric_t6030_pclk(unsigned int source, unsigned int dpin)
 {
 	return dpin < 2 && (source == 0 || source == 2) ? (int)dpin : -EOPNOTSUPP;
 }
-u8 dcp_fabric_tunnel_clock_blocked(bool t6030, unsigned int source);
+
+/*
+ * T6031's dcpext0..3 are the even unit-0 sources 0, 2, 4, 6, each on DP IN0/1
+ * through DPTX PCLK1/2. Parity with apple_dp_tunnel_t6031_pclk() is tested.
+ */
+static inline int dcp_fabric_t6031_pclk(unsigned int source, unsigned int dpin)
+{
+	return dpin < 2 && source < 8 && !(source & 1) ? (int)dpin : -EOPNOTSUPP;
+}
+
+/* Which tunnel pixel clock sources a SoC has (dcp_fabric_tunnel_clock_blocked()). */
+enum dcp_fabric_pclk_map {
+	DCP_FABRIC_PCLK_ANY,	/* no per-source restriction */
+	DCP_FABRIC_PCLK_T6030,	/* sources 0 and 2 */
+	DCP_FABRIC_PCLK_T6031,	/* sources 0, 2, 4 and 6 */
+};
+
+u8 dcp_fabric_tunnel_clock_blocked(enum dcp_fabric_pclk_map map, unsigned int source);
 
 enum dcp_fabric_capacity_action {
 	DCP_FABRIC_PROMOTE,

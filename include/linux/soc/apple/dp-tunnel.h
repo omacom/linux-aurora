@@ -74,6 +74,17 @@ static inline int apple_dp_tunnel_t6030_pclk(unsigned int source, unsigned int d
 }
 
 /*
+ * T6031's external processors dcpext0..3 are unit-0 crossbar sources
+ * 2 * endpoint = 0, 2, 4, 6 (AppleATCDPXBAR::getMuxSelector); each feeds
+ * DP IN0/1 through PCLK1/2 as on T6030. Odd sources are the second unit of a
+ * pair and have no tunnel pixel clock of their own.
+ */
+static inline int apple_dp_tunnel_t6031_pclk(unsigned int source, unsigned int dpin)
+{
+	return dpin < 2 && source < 8 && !(source & 1) ? (int)dpin : -EOPNOTSUPP;
+}
+
+/*
  * T8132's external pipes are crossbar sources 2 (dcpext0) and 4 (dcpext1).
  * Either feeds DP IN0 through DPTX PCLK1 and DP IN1 through PCLK2.
  */

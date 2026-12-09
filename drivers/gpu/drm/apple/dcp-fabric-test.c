@@ -1922,9 +1922,9 @@ static void fabric_t6030_init(struct fabric_fixture *f)
 	for (p = 0; p < 3; p++) {
 		f->port[p].candidate_crtcs[1] = BIT(1) | BIT(2);
 		f->route[p][0].tunnel_clock_blocked =
-			dcp_fabric_tunnel_clock_blocked(true, 0);
+			dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6030, 0);
 		f->route[p][1].tunnel_clock_blocked =
-			dcp_fabric_tunnel_clock_blocked(true, 2);
+			dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6030, 2);
 	}
 }
 
@@ -2045,10 +2045,44 @@ static void fabric_t6030_clock_routes_test(struct kunit *test)
 	fabric_release(&f, 0, 0);
 	KUNIT_EXPECT_PTR_EQ(test, f.port[0].owner[1], &f.route[0][0]);
 	fabric_release(&f, 0, 1);
-	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(true, 1), (u8)3);
-	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(true, 4), (u8)3);
-	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(false, 0), (u8)0);
-	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(false, 2), (u8)0);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6030, 1), (u8)3);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6030, 4), (u8)3);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_ANY, 0), (u8)0);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_ANY, 2), (u8)0);
+}
+
+/*
+ * T6031: dcpext0..3 are unit-0 crossbar sources 0, 2, 4, 6 (2 * endpoint),
+ * each on DP IN 0/1. Odd sources, sources >= 8 and DP IN >= 2 have no tunnel
+ * pixel clock, and T6030 keeps its {0, 2} ceiling.
+ */
+static void fabric_t6031_clock_sources_test(struct kunit *test)
+{
+	unsigned int source, dpin;
+
+	for (source = 0; source < 10; source++) {
+		bool t6031_ok = source < 8 && !(source & 1);
+		bool t6030_ok = source == 0 || source == 2;
+
+		for (dpin = 0; dpin < 3; dpin++) {
+			int want = t6031_ok && dpin < 2 ? (int)dpin : -EOPNOTSUPP;
+
+			KUNIT_EXPECT_EQ(test, dcp_fabric_t6031_pclk(source, dpin), want);
+			KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(source, dpin), want);
+		}
+		KUNIT_EXPECT_EQ(test,
+				dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6031, source),
+				(u8)(t6031_ok ? 0 : 3));
+		KUNIT_EXPECT_EQ(test,
+				dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_T6030, source),
+				(u8)(t6030_ok ? 0 : 3));
+		KUNIT_EXPECT_EQ(test,
+				dcp_fabric_tunnel_clock_blocked(DCP_FABRIC_PCLK_ANY, source),
+				(u8)0);
+	}
+	KUNIT_EXPECT_EQ(test, dcp_fabric_t6031_pclk(UINT_MAX, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_t6031_pclk(0, UINT_MAX), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_dp_tunnel_t6031_pclk(UINT_MAX - 1, 0), -EOPNOTSUPP);
 }
 
 static void fabric_t6030_plan_test(struct kunit *test)
@@ -2664,6 +2698,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t6030_dual_policy_test),
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
+	KUNIT_CASE(fabric_t6031_clock_sources_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
