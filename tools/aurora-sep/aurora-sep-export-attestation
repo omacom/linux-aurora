@@ -5,8 +5,9 @@
 Requires the matching SEP_BIO_EXPORT_ATTESTATION kernel ioctl. This does not
 request certificate issuance or export private key material. The first open of
 /dev/sep-bio in a boot activates Touch ID, which creates the machine ref-key if
-none exists, so the tool refuses to be that first opener: Touch ID must already
-have been activated this boot and the ref-key file must exist.
+none exists, so the tool refuses to be that first opener: the driver must show
+that Touch ID was already activated. The export itself never creates a key; a
+missing one fails with ENOKEY.
 """
 
 import argparse
@@ -29,10 +30,16 @@ SYSTEM_HEADER = struct.Struct("=IIII")
 SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
 SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0D
 SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
-REFKEY_PATHS = {False: "/var/lib/aurora-sep-refkey.bin",
-                True: "/var/lib/aurora-sep-refkey-v2.bin"}
-REFKEY_V2_PARAM = "/sys/module/apple_sep/parameters/refkey_v2"
 TOUCHID_DIAG_GLOB = "/sys/bus/platform/devices/*.sep/diag/touchid"
+# diag/touchid states that mean an open of this driver instance already
+# activated Touch ID. Anything else, including a state this tool does not
+# know, is refused.
+ACTIVATED = ("ready", "not-ready")
+# The driver's ref-key slots. Which one it uses depends on its refkey_v2
+# parameter, which Rust modules do not expose in sysfs, so the tool does not
+# check for the file itself and reports the ioctl's ENOKEY instead.
+REFKEY_HINT = ("/var/lib/aurora-sep-refkey.bin, or /var/lib/aurora-sep-refkey-v2.bin "
+               "when apple_sep has refkey_v2=1")
 
 
 class NotActivated(Exception):
@@ -47,31 +54,29 @@ def _read_text(path):
         return None
 
 
-def check_activated(param=None, refkey_paths=None, diag_glob=None):
+def check_activated(diag_glob=None):
     """Refuse unless opening sep-bio cannot activate Touch ID or create a key.
 
     The driver activates Touch ID, and creates the machine ref-key when its
-    file is missing, on the first open of a boot (aurora-sep-ready.service
-    does that open). Its diag/touchid attribute reads "unknown" until then.
+    file is missing, on the first open after it binds (aurora-sep-ready.service
+    does that open at boot). Its diag/touchid attribute reads "unknown" until
+    then. Fail closed: only a state in ACTIVATED lets the tool open the device.
     """
-    param = REFKEY_V2_PARAM if param is None else param
-    refkey_paths = REFKEY_PATHS if refkey_paths is None else refkey_paths
     diag_glob = TOUCHID_DIAG_GLOB if diag_glob is None else diag_glob
     states = [_read_text(path) for path in sorted(glob.glob(diag_glob))]
-    states = [state for state in states if state is not None]
-    if not states:
-        raise NotActivated("the SEP driver reports no diag/touchid attribute; "
-                           "is apple_sep loaded?")
+    if not states or None in states:
+        raise NotActivated("the SEP driver reports no readable diag/touchid "
+                           "attribute; is apple_sep loaded?")
     if "unknown" in states:
         raise NotActivated("Touch ID has not been activated this boot; run this "
                            "after aurora-sep-ready.service, not as the first opener")
     if "failed" in states:
         raise NotActivated("Touch ID activation failed this boot; the device "
                            "fails with EIO until the next boot")
-    v2 = (_read_text(param) or "0") not in ("0", "N", "n")
-    refkey = refkey_paths[v2]
-    if not os.path.exists(refkey):
-        raise NotActivated(f"no machine ref-key at {refkey}")
+    unknown = sorted(set(states) - set(ACTIVATED))
+    if unknown:
+        raise NotActivated(f"unrecognised diag/touchid state {unknown[0]!r}; "
+                           "refusing to open the device")
 
 
 class MissingIoctl(OSError):
@@ -198,6 +203,15 @@ def save_bundle(directory, der, point, system_keys=None):
                 output.write(data)
                 output.flush()
                 os.fsync(output.fileno())
+        # Make the new names durable too, not only the file contents. A
+        # failure here removes the bundle like any other, so a retry does not
+        # stop at "output path already exists".
+        for path in (directory, directory.absolute().parent):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except BaseException:
         # Best effort: a cleanup failure must not hide the original error.
         for path in reversed(created):
@@ -206,13 +220,6 @@ def save_bundle(directory, der, point, system_keys=None):
         with contextlib.suppress(OSError):
             directory.rmdir()
         raise
-    # Make the new names durable too, not only the file contents.
-    for path in (directory, directory.absolute().parent):
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def main():
@@ -238,7 +245,14 @@ def main():
         print(f"export failed: {args.device} does not implement {error.ioctl_name} "
               "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
         return 1
-    except (OSError, ValueError, NotActivated) as error:
+    except OSError as error:
+        if error.errno != errno.ENOKEY:
+            print(f"export failed: {error}", file=sys.stderr)
+            return 1
+        print(f"export failed: {error.strerror}: no identity keybag or no machine "
+              f"ref-key ({REFKEY_HINT})", file=sys.stderr)
+        return 1
+    except (ValueError, NotActivated) as error:
         print(f"export failed: {error}", file=sys.stderr)
         return 1
     print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")

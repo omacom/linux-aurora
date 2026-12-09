@@ -17,20 +17,39 @@ The first open of `/dev/sep-bio` in a boot activates Touch ID, and that
 activation creates the machine ref-key if its file is missing, with whatever
 `refkey_attest_acl` is set to then; the ACL cannot be changed afterwards. A
 failed activation keeps the device failing with `EIO` until the next boot.
-So the tool refuses to be the first opener: it runs only when the driver's
-`diag/touchid` attribute shows Touch ID was activated this boot (by
-`aurora-sep-ready.service`) and the ref-key file exists
-(`/var/lib/aurora-sep-refkey.bin`, or `-v2.bin` with `refkey_v2=1`).
+So the tool refuses to be the first opener: it opens the device only when
+the driver's `diag/touchid` attribute reads `ready` or `not-ready`, which
+means an open of the currently bound driver (normally
+`aurora-sep-ready.service` at boot) has already activated Touch ID. Any other
+state, including one the tool does not recognise, is refused. The export
+ioctl only reads the existing ref-key and never creates one. The tool does
+not check for the ref-key file itself: the driver reads
+`/var/lib/aurora-sep-refkey.bin`, or `/var/lib/aurora-sep-refkey-v2.bin` when
+loaded with `refkey_v2=1`, and that parameter is not visible in sysfs, so a
+missing key is reported by the ioctl as `ENOKEY`.
 `/dev/sep-bio` also takes one opener at a time: stop `fprintd` first, or the
 export fails with `EBUSY`.
 
-Errors: `ENOTTY` means the device is not `sep-bio` or the running module
-predates this interface (building a new module does not activate the ioctl;
-do not reload an attached SEP to try it). `EIO` most often means the ref-key
-was created without `refkey_attest_acl=1`, as on every install made before
-that parameter, and cannot be attested; the kernel log says so. A corrupt
-ref-key file gives `EINVAL`, and a public point that does not match the
-reference gives `EIO`.
+Errors from the ioctls:
+
+- `EPERM`: the caller lacks CAP_SYS_ADMIN.
+- `ENOTTY`: the device is not `sep-bio`, or the running module predates this
+  interface (building a new module does not activate the ioctl; do not reload
+  an attached SEP to try it).
+- `ENOKEY`: the ref-key file the driver uses, or the identity keybag, is
+  missing.
+- `EINVAL`: the ref-key file is corrupt or has an unexpected size.
+- `EOVERFLOW`: the enclave returned more than 4096 bytes.
+- `ENODEV` or `ETIMEDOUT`: the enclave key store did not come up.
+- `EIO`: any other enclave failure, such as a key store that failed to
+  initialise, a refused attestation or a malformed reply.
+  The most common cause is a ref-key created without `refkey_attest_acl=1`,
+  as on every install made before that parameter, which cannot be attested;
+  the kernel log says so. A public point that does not match the reference
+  also gives `EIO`.
+
+If writing the bundle fails at any point, including the final directory
+`fsync`, the partial bundle is removed so the command can simply be run again.
 Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
 UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
 These outputs are opaque `oskgp` public data; the exporter makes no assumption
