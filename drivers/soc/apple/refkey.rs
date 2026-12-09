@@ -803,13 +803,26 @@ impl SepData {
             return Err(ENODEV);
         };
         let (handle, _uuid) = self.sks_recover(&stored).ok_or(EIO)?;
-        if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
-            let _ = self.sks_send(self.sks_req_change_lock_state(
-                handle,
-                LockState::Unlocked,
-                stored.secret(),
-                healthy,
-            ));
+        // As for unseal and export: on the 13.5 key store sks_req_refkey()
+        // addresses the designated identity session, not `handle`, so that
+        // session is what must be unlocked; unlocking `handle` alone does
+        // not reach it. This path matches the creation round trip, which
+        // signs after the same preparation, but a standalone attest sign
+        // on it has not been run on hardware. It fails closed (EIO) when
+        // the preparation fails.
+        if self.profile.key_store == profile::KeyStore::Variant5 {
+            if let Some(healthy) = self.sks_health_check(c"ref-key attest") {
+                let _ = self.sks_send(self.sks_req_change_lock_state(
+                    handle,
+                    LockState::Unlocked,
+                    stored.secret(),
+                    healthy,
+                ));
+            }
+        } else if !self.sks_prepare_identity_refkey(handle, stored.secret()) {
+            dev_warn!(self.dev, "sks: ref-key attest could not unlock the identity session\n");
+            let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+            return Err(EIO);
         }
         let sig = self.sks_refkey_sign(handle, &blob, challenge);
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
