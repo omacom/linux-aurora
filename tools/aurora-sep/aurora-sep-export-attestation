@@ -3,13 +3,17 @@
 """Export committed-UIK attestation and its existing target key's public point.
 
 Requires the matching SEP_BIO_EXPORT_ATTESTATION kernel ioctl. This does not
-request certificate issuance, create a key, or export private key material.
+request certificate issuance or export private key material. The first open of
+/dev/sep-bio in a boot activates Touch ID, which creates the machine ref-key if
+none exists, so the tool refuses to be that first opener: Touch ID must already
+have been activated this boot and the ref-key file must exist.
 """
 
 import argparse
 import contextlib
 import errno
 import fcntl
+import glob
 import json
 import os
 import struct
@@ -25,6 +29,49 @@ SYSTEM_HEADER = struct.Struct("=IIII")
 SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
 SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0D
 SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
+REFKEY_PATHS = {False: "/var/lib/aurora-sep-refkey.bin",
+                True: "/var/lib/aurora-sep-refkey-v2.bin"}
+REFKEY_V2_PARAM = "/sys/module/apple_sep/parameters/refkey_v2"
+TOUCHID_DIAG_GLOB = "/sys/bus/platform/devices/*.sep/diag/touchid"
+
+
+class NotActivated(Exception):
+    """Opening the device now could create a ref-key or latch a failure."""
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def check_activated(param=None, refkey_paths=None, diag_glob=None):
+    """Refuse unless opening sep-bio cannot activate Touch ID or create a key.
+
+    The driver activates Touch ID, and creates the machine ref-key when its
+    file is missing, on the first open of a boot (aurora-sep-ready.service
+    does that open). Its diag/touchid attribute reads "unknown" until then.
+    """
+    param = REFKEY_V2_PARAM if param is None else param
+    refkey_paths = REFKEY_PATHS if refkey_paths is None else refkey_paths
+    diag_glob = TOUCHID_DIAG_GLOB if diag_glob is None else diag_glob
+    states = [_read_text(path) for path in sorted(glob.glob(diag_glob))]
+    states = [state for state in states if state is not None]
+    if not states:
+        raise NotActivated("the SEP driver reports no diag/touchid attribute; "
+                           "is apple_sep loaded?")
+    if "unknown" in states:
+        raise NotActivated("Touch ID has not been activated this boot; run this "
+                           "after aurora-sep-ready.service, not as the first opener")
+    if "failed" in states:
+        raise NotActivated("Touch ID activation failed this boot; the device "
+                           "fails with EIO until the next boot")
+    v2 = (_read_text(param) or "0") not in ("0", "N", "n")
+    refkey = refkey_paths[v2]
+    if not os.path.exists(refkey):
+        raise NotActivated(f"no machine ref-key at {refkey}")
 
 
 class MissingIoctl(OSError):
@@ -159,6 +206,13 @@ def save_bundle(directory, der, point, system_keys=None):
         with contextlib.suppress(OSError):
             directory.rmdir()
         raise
+    # Make the new names durable too, not only the file contents.
+    for path in (directory, directory.absolute().parent):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def main():
@@ -177,13 +231,14 @@ def main():
         parent = args.output_dir.absolute().parent
         if not parent.is_dir():
             raise FileNotFoundError(errno.ENOENT, "output parent directory does not exist", str(parent))
+        check_activated()
         der, point, system_keys = export(args.device, args.include_system_public_keys)
         save_bundle(args.output_dir, der, point, system_keys)
     except MissingIoctl as error:
         print(f"export failed: {args.device} does not implement {error.ioctl_name} "
               "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, NotActivated) as error:
         print(f"export failed: {error}", file=sys.stderr)
         return 1
     print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")

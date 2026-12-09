@@ -106,6 +106,40 @@ class FakeDevice:
             yield self
 
 
+class FakeSysfs:
+    """A Touch ID diag attribute, the refkey_v2 parameter and ref-key files."""
+
+    def __init__(self, root, touchid="ready", refkey_v2="0", refkeys=("v1",)):
+        self.root = Path(root)
+        diag = self.root / "devices" / "sep.sep" / "diag"
+        diag.mkdir(parents=True)
+        if touchid is not None:
+            (diag / "touchid").write_text(touchid + "\n")
+        self.param = self.root / "refkey_v2"
+        self.param.write_text(refkey_v2 + "\n")
+        self.paths = {False: str(self.root / "refkey.bin"),
+                      True: str(self.root / "refkey-v2.bin")}
+        for name in refkeys:
+            Path(self.paths[name == "v2"]).write_bytes(b"opaque")
+        self.glob = str(self.root / "devices" / "*.sep" / "diag" / "touchid")
+
+    def check(self):
+        EXPORT.check_activated(str(self.param), self.paths, self.glob)
+
+    @contextlib.contextmanager
+    def installed(self):
+        with mock.patch.object(EXPORT, "REFKEY_V2_PARAM", str(self.param)), \
+                mock.patch.object(EXPORT, "REFKEY_PATHS", self.paths), \
+                mock.patch.object(EXPORT, "TOUCHID_DIAG_GLOB", self.glob):
+            yield self
+
+
+@contextlib.contextmanager
+def activated():
+    with tempfile.TemporaryDirectory() as root, FakeSysfs(root).installed() as sysfs:
+        yield sysfs
+
+
 def run_main(*argv):
     stdout, stderr = io.StringIO(), io.StringIO()
     with mock.patch.object(sys, "argv", ["aurora-sep-export-attestation", *argv]), \
@@ -126,6 +160,25 @@ class ExportBoundaryTest(unittest.TestCase):
         framed = (0).to_bytes(4, "little") + len(ENVELOPE).to_bytes(4, "little") + ENVELOPE
         with self.assertRaisesRegex(ValueError, "complete DER"):
             EXPORT.decode_response(response(framed))
+
+    def test_system_public_data_rejects_bad_length_size_and_version(self):
+        def reply(length, version=1, data=b"x"):
+            return bytearray(EXPORT.SYSTEM_HEADER.pack(version, 2, 2, length)
+                             + data.ljust(EXPORT.DER_MAX, b"\0"))
+        cases = [
+            (reply(0, data=b""), "invalid system public-key length"),
+            (reply(EXPORT.DER_MAX + 1), "invalid system public-key length"),
+            (reply(1)[:-1], "response size"),
+            (reply(1) + b"\0", "response size"),
+            (reply(1, version=2), "response version"),
+        ]
+        for data, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    EXPORT.decode_system_key_response(data, 2, 2)
+        full = bytes(range(256)) * (EXPORT.DER_MAX // 256)
+        self.assertEqual(EXPORT.decode_system_key_response(
+            reply(EXPORT.DER_MAX, data=full), 2, 2), full)
 
     def test_system_public_data_is_opaque_but_selector_and_bounds_are_checked(self):
         data = b"opaque public data, no point or DER assumption"
@@ -263,6 +316,43 @@ int main(void)
                 with self.assertRaisesRegex(OSError, "disk full"):
                     EXPORT.save_bundle(directory, ENVELOPE, POINT)
 
+    def test_a_write_failure_after_one_file_really_removes_the_bundle(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "bundle"
+            real_fdopen = os.fdopen
+            opened = []
+
+            def fdopen(fd, *args, **kwargs):
+                opened.append(fd)
+                if len(opened) == 2:
+                    os.close(fd)
+                    raise OSError(errno.ENOSPC, "disk full")
+                return real_fdopen(fd, *args, **kwargs)
+
+            with mock.patch.object(EXPORT.os, "fdopen", fdopen):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    EXPORT.save_bundle(directory, ENVELOPE, POINT)
+            self.assertEqual(len(opened), 2)
+            self.assertFalse(directory.exists())
+            self.assertEqual(os.listdir(root), [])
+
+    def test_save_syncs_the_bundle_and_its_parent_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "bundle"
+            synced = []
+            real_fsync = os.fsync
+
+            def fsync(fd):
+                synced.append(os.path.realpath(f"/proc/self/fd/{fd}"))
+                return real_fsync(fd)
+
+            with mock.patch.object(EXPORT.os, "fsync", fsync):
+                EXPORT.save_bundle(directory, ENVELOPE, POINT)
+            if not all(path.startswith("/") for path in synced):
+                self.skipTest("needs /proc/self/fd")
+            self.assertIn(os.path.realpath(directory), synced)
+            self.assertIn(os.path.realpath(root), synced)
+
 
 class ExportIoctlTest(unittest.TestCase):
     def test_export_reads_the_attestation_only_by_default(self):
@@ -303,7 +393,68 @@ class ExportIoctlTest(unittest.TestCase):
         self.assertEqual(caught.exception.ioctl_name, "SEP_BIO_SYSTEM_PUBLIC_KEY")
 
 
+class ActivationTest(unittest.TestCase):
+    def check(self, **kwargs):
+        with tempfile.TemporaryDirectory() as root:
+            FakeSysfs(root, **kwargs).check()
+
+    def test_accepts_an_activated_touch_id_with_its_ref_key(self):
+        self.check(touchid="ready")
+        self.check(touchid="not-ready")
+        self.check(refkey_v2="1", refkeys=("v2",))
+        self.check(refkey_v2="Y", refkeys=("v2",))
+
+    def test_refuses_to_be_the_first_opener(self):
+        cases = [
+            (dict(touchid="unknown"), "not been activated"),
+            (dict(touchid="failed"), "activation failed"),
+            (dict(touchid=None), "no diag/touchid"),
+            (dict(refkeys=()), "no machine ref-key"),
+            (dict(refkey_v2="1", refkeys=("v1",)), "refkey-v2.bin"),
+            (dict(refkey_v2="0", refkeys=("v2",)), "refkey.bin"),
+        ]
+        for kwargs, message in cases:
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                with self.assertRaisesRegex(EXPORT.NotActivated, message):
+                    self.check(**kwargs)
+
+    def test_main_never_opens_the_device_before_activation(self):
+        with tempfile.TemporaryDirectory() as root, \
+                FakeSysfs(root, touchid="unknown").installed(), \
+                FakeDevice().installed() as device:
+            directory = Path(root) / "bundle"
+            code, _, err = run_main("--output-dir", str(directory))
+        self.assertEqual(code, 1)
+        self.assertIn("aurora-sep-ready.service", err)
+        self.assertFalse(hasattr(device, "path"))
+        self.assertEqual(device.calls, [])
+        with tempfile.TemporaryDirectory() as root, \
+                FakeSysfs(root, refkeys=()).installed(), \
+                FakeDevice().installed() as device:
+            code, _, err = run_main("--output-dir", str(Path(root) / "bundle"))
+        self.assertEqual(code, 1)
+        self.assertIn("no machine ref-key", err)
+        self.assertFalse(hasattr(device, "path"))
+
+
 class MainTest(unittest.TestCase):
+    def setUp(self):
+        context = activated()
+        context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+
+    def test_main_refuses_a_dangling_symlink_output(self):
+        with tempfile.TemporaryDirectory() as root, FakeDevice().installed() as device:
+            link = Path(root) / "bundle"
+            target = Path(root) / "elsewhere"
+            link.symlink_to(target)
+            code, _, err = run_main("--output-dir", str(link))
+            self.assertEqual(code, 1)
+            self.assertIn("already exists", err)
+            self.assertFalse(target.exists())
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(hasattr(device, "path"))
+
     def test_main_saves_a_bundle_and_reports_it(self):
         with tempfile.TemporaryDirectory() as root, FakeDevice().installed():
             directory = Path(root) / "bundle"

@@ -10,22 +10,27 @@ the corresponding public point. It needs the matching
 `/dev/sep-bio`.
 The output directory must be new; it is created with mode 0700 and its files
 with mode 0600. The command never exports a private key, requests certificate
-issuance, creates a missing ref-key, or replaces an existing output. A persisted
-reference may be loaded read-only when the driver's cache is empty. The DER
-may be an encrypted envelope: it is preserved verbatim after removing SEP
-transport framing. `ENOTTY` means the device is not `sep-bio` or the running
-module predates this interface. Building a new module does not activate the
-ioctl; do not reload an attached SEP to try it.
-"Key unavailable" has several errors: `ENOKEY` when no ref-key file or
-identity keybag exists (also when the `refkey_v2` module parameter selects the
-other ref-key file), `EINVAL` when the ref-key file is corrupt, and `EIO`
-when its public point does not match the reference or the enclave refuses.
+issuance, or replaces an existing output. The DER may be an encrypted
+envelope: it is preserved verbatim after removing SEP transport framing.
 
-`/dev/sep-bio` takes one opener at a time: the export fails with `EBUSY`
-while `fprintd` holds it. Its first open in a boot also activates Touch ID,
-and a failed activation keeps the device failing with `EIO` until the next
-boot. Run the export only after the loader service (`aurora-sep.service`)
-has reported the enclave ready, with `fprintd` stopped.
+The first open of `/dev/sep-bio` in a boot activates Touch ID, and that
+activation creates the machine ref-key if its file is missing, with whatever
+`refkey_attest_acl` is set to then; the ACL cannot be changed afterwards. A
+failed activation keeps the device failing with `EIO` until the next boot.
+So the tool refuses to be the first opener: it runs only when the driver's
+`diag/touchid` attribute shows Touch ID was activated this boot (by
+`aurora-sep-ready.service`) and the ref-key file exists
+(`/var/lib/aurora-sep-refkey.bin`, or `-v2.bin` with `refkey_v2=1`).
+`/dev/sep-bio` also takes one opener at a time: stop `fprintd` first, or the
+export fails with `EBUSY`.
+
+Errors: `ENOTTY` means the device is not `sep-bio` or the running module
+predates this interface (building a new module does not activate the ioctl;
+do not reload an attached SEP to try it). `EIO` most often means the ref-key
+was created without `refkey_attest_acl=1`, as on every install made before
+that parameter, and cannot be attested; the kernel log says so. A corrupt
+ref-key file gives `EINVAL`, and a public point that does not match the
+reference gives `EIO`.
 Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
 UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
 These outputs are opaque `oskgp` public data; the exporter makes no assumption
