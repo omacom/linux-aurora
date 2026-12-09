@@ -304,7 +304,7 @@ note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989
 
 [[carry]]
 pr = "aurora-silicon/linux#5329"
-commit = "bf01aef5072a08b4fdae6eaa4cb76b027df52c63"
-commits = ["7fe746b32f8d47470ae8e3ff4f988bdf1ffe1709", "49688597f17cd538637fd39fd958189eeb66cff6", "bf01aef5072a08b4fdae6eaa4cb76b027df52c63"]
+commit = "51ea5e6e6897603f3a1f1a422a01e3583f94a18e"
+commits = ["7fe746b32f8d47470ae8e3ff4f988bdf1ffe1709", "49688597f17cd538637fd39fd958189eeb66cff6", "bf01aef5072a08b4fdae6eaa4cb76b027df52c63", "51ea5e6e6897603f3a1f1a422a01e3583f94a18e"]
 why = "Allow device-mapper to reconstruct inline-encrypted volumes with their original keyring reference, IV offset and hardware-wrapped key type."
 note = "Source fix for the dm-inlinecrypt module proposed in #629. Retire when the release intake contains the upstream fix."
