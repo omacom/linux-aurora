@@ -225,6 +225,13 @@ void kvm_reset_vcpu(struct kvm_vcpu *vcpu)
 	vcpu->arch.ctxt.spsr_irq = 0;
 	vcpu->arch.ctxt.spsr_fiq = 0;
 	vcpu_gp_regs(vcpu)->pstate = pstate;
+
+	/*
+	 * Drop an MMIO access left unfinished by a KVM_EXIT_MMIO: completing it
+	 * on the next KVM_RUN would write Rt (and Rn on writeback) and advance
+	 * the PC of the vCPU just reset.
+	 */
+	vcpu->mmio_needed = 0;
 	vcpu->arch.mmio_wb.pending = false;
 
 	/* Reset system registers */
