@@ -13,6 +13,24 @@ use kernel::sync::atomic::Relaxed;
 
 pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
 
+const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
+const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
+
+/// The machine ref-key file the refkey_v2 parameter selects. Creation,
+/// sealing and export must all read the same one.
+fn machine_refkey_path() -> &'static CStr {
+    if *crate::module_parameters::refkey_v2.value() != 0 {
+        MACHINE_REFKEY_V2_PATH
+    } else {
+        MACHINE_REFKEY_PATH
+    }
+}
+
+/// The system keys `oskgp` may be asked for: SIK (1,1) and committed UIK (2,2).
+fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
+    matches!((system_key_type, generation), (1, 1) | (2, 2))
+}
+
 // Validate only the envelope's DER framing. Its content may be encrypted and
 // must remain byte-for-byte intact for the attestation consumer.
 fn complete_attestation_der(der: &[u8]) -> bool {
@@ -246,13 +264,7 @@ impl SepData {
     }
 
     pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
-        const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
-        const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
-        let path = if *crate::module_parameters::refkey_v2.value() != 0 {
-            MACHINE_REFKEY_V2_PATH
-        } else {
-            MACHINE_REFKEY_PATH
-        };
+        let path = machine_refkey_path();
 
         if self.machine_refkey.lock().is_some() {
             return;
@@ -325,12 +337,7 @@ impl SepData {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
-        let path = if *crate::module_parameters::refkey_v2.value() != 0 {
-            c"/var/lib/aurora-sep-refkey-v2.bin"
-        } else {
-            c"/var/lib/aurora-sep-refkey.bin"
-        };
-        let file = shim::StoreFile::open_readonly(path).map_err(|error| {
+        let file = shim::StoreFile::open_readonly(machine_refkey_path()).map_err(|error| {
             if error == ENOENT { ENOKEY } else { error }
         })?;
         let size = file.size()?;
@@ -462,8 +469,10 @@ impl SepData {
         Some(owned)
     }
 
-    /// Attestation of key possession by signing proof; op `oa` (attestation-chained)
-    /// needs the SEP device attestation key, absent on a Linux-attached SEP.
+    /// Proof of key possession: the machine ref-key signs `challenge` (`osgn`).
+    /// This is a bare signature, not an attestation chain; committed-UIK
+    /// attestation of the same key is [`Self::refkey_export_attestation`],
+    /// which needs a key created with `refkey_attest_acl=1`.
     pub(crate) fn refkey_attest_sign(&self, challenge: &[u8]) -> Result<(KVec<u8>, KVec<u8>)> {
         self.ensure_machine_refkey()?;
         let (blob, pubk) = {
@@ -577,7 +586,7 @@ impl SepData {
         generation: u32,
     ) -> Result<KVec<u8>> {
         use crate::der::RefKeyValue as RV;
-        if !matches!((system_key_type, generation), (1, 1) | (2, 2)) {
+        if !system_key_selector_ok(system_key_type, generation) {
             return Err(EINVAL);
         }
         self.wait_for_trusted_ready()?;
@@ -683,5 +692,15 @@ mod tests {
         // Long form with the length bytes cut off.
         assert!(!complete_attestation_der(&[0x30, 0x82, 0x01]));
         Ok(())
+    }
+
+    #[test]
+    fn only_sik_and_committed_uik_are_exported() {
+        assert!(system_key_selector_ok(1, 1));
+        assert!(system_key_selector_ok(2, 2));
+        for (system_key_type, generation) in [(0, 0), (1, 2), (2, 1), (1, 0), (3, 3), (u32::MAX, 2)]
+        {
+            assert!(!system_key_selector_ok(system_key_type, generation));
+        }
     }
 }

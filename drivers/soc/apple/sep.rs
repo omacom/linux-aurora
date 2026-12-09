@@ -2778,7 +2778,16 @@ module! {
         },
         refkey_attest_acl: u8 {
             default: 0,
-            description: "Create the machine ref-key with an ACL that permits attestation (oa); only applied when the key is created",
+            // The ACL lists only oa and odel. A J314c key created this way
+            // has been attested through oska; the seal/unseal/sign check that
+            // refkey.rs runs before persisting such a key has not yet run on
+            // hardware. If the enclave denies the operations the ACL leaves
+            // out, that check fails and no key is persisted.
+            description: "Create the machine ref-key with an ACL that permits attestation \
+                (oa, odel); only applied when the key is created. Attestation seen working on \
+                J314c. Such a key is persisted only if it also seals, unseals and signs (a \
+                check not yet run on hardware); otherwise none is kept, a new one is tried \
+                each boot and trusted-key sealing is unavailable",
         },
         refkey_v2: u8 {
             default: 0,
