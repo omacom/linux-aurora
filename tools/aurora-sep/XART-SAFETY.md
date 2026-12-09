@@ -28,13 +28,19 @@ The default, `xart_guard=-1`, takes the platform's level:
 
 | Platform | Default |
 | --- | --- |
-| M1 (T8103), M1 Pro/Max (T6000/T6001) | 1 |
+| M1 (T8103) | 1 |
+| M1 Pro/Max (T6000/T6001) | 0 |
 | M2 (T8112), M2 Pro/Max (T6020/T6021) | 1 |
 | M3 (T8122) | 1 |
 | MacBook Neo (T8140) | 0 |
 
 The Neo stays at 0 because it already holds Linux records from before the
-list existed, and a guarded boot would treat those as another OS's.
+list existed, and a guarded boot would treat those as another OS's. The M1
+Pro/Max profile stays at 0 for the same reason: installs that ran it
+unguarded hold Linux records the list never saw. Level 1 would also refuse
+the pre-Linux record a cold-boot keybag creation rewrites (see below), so a
+fresh install there would get no identity keybag. Raising either default
+needs those records migrated first.
 
 What the guard allows depends on what the enclave writes, and that differs
 between restoring Touch ID at boot, using it, and setting it up. The driver
@@ -79,7 +85,8 @@ another finger into an existing keybag does not create one.
 
 | Platform | Bootstrap | Keybag creation under level 1 |
 | --- | --- | --- |
-| M1 (T8103), M1 Pro/Max (T6000/T6001) | cold boot | Refused: it rewrites a pre-Linux session record (seen on T6000; T8103 and T6001 untested). Needs `xart_guard=0`. |
+| M1 (T8103) | cold boot | Refused: it rewrites a pre-Linux session record (seen on T6000; untested on T8103). Needs `xart_guard=0`. |
+| M1 Pro/Max (T6000/T6001) | cold boot | Guard off by default. With `xart_guard=1` it is refused as on T8103 (seen on T6000; T6001 untested). |
 | M2 (T8112) | warm attach | No xART writes (J413), so the guard does not affect it. |
 | M2 Max (T6021, J416c) | warm attach | On a fresh install, commits one pending SEP-xART locker; allowed once (see "Fresh installs"). Otherwise no xART writes. |
 | M2 Pro (T6020), M3 (T8122) | warm attach | Untested. |

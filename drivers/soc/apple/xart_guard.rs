@@ -1000,13 +1000,15 @@ mod tests {
 
         // On where Linux shares the enclave with macOS.
         assert_eq!(level(-1, profile::T8103.xart_guard), Some(1));
-        assert_eq!(level(-1, profile::T6000.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020_SEPOS13.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8112.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8122.xart_guard), Some(1));
-        // Off on the Neo, whose Linux records predate the list.
+        // Off on the Neo, whose Linux records predate the list, and on
+        // T6000/T6001, whose existing installs predate it too (see
+        // profile.rs and XART-SAFETY.md).
         assert_eq!(level(-1, profile::T8140.xart_guard), None);
+        assert_eq!(level(-1, profile::T6000.xart_guard), None);
         assert_eq!(level(i8::MIN, 1), Some(1));
     }
 
