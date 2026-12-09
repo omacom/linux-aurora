@@ -6495,8 +6495,9 @@ fingerprint.
    If the profile line says a SoC you did not expect, report that verbatim.
    On every MacBook Pro M2 Pro/Max (J414s, J414c, J416s, J416c) it reads
    "T6020/J414s", or "T6020/J414s (13.5 key store)" on system firmware 26.2
-   or earlier; on the MacBook Pro 14"/16" M1 Max (J314c, J316c)
-   "T6000/J316s", and on the MacBook Air 13" M2 (J413) "T8112/J415". Those
+   or earlier; on the MacBook Pro 14" M1 Max (J314c) "T6000/J314c", on the
+   MacBook Pro 16" M1 Max (J316c) "T6000/J316s", and on the MacBook Air 13"
+   M2 (J413) "T8112/J415". Those
    are expected. On an M2 Pro/Max, also quote the line that starts
    "M2 Pro/Max on system firmware".
    If "CREATE_KEYBAG" fails with status -13, quote that line too. Firmware

@@ -17,17 +17,14 @@
 //! then be unavailable, but no other OS's record changes.
 //!
 //! The parameter's default, -1, takes the platform profile's level: 1 on the
-//! M1, M2 and M3 Macs, whose enclave Linux shares with a macOS install, and
-//! 0 on the MacBook Neo and the M1 Pro and Max (the T6000 profile), which
-//! already hold Linux records from before the list existed and would
-//! otherwise lose write access to them.
-//!
-//! The T6000 default used to be 1. An M1 Pro or Max install that ran guarded
-//! under it runs unguarded after the upgrade, and the enclave can then
-//! rewrite records that are not on the list, macOS's included. To keep the
-//! guard, set `xart_guard=1` (`options apple_sep xart_guard=1` in
-//! /etc/modprobe.d/). Records created while the guard was off are not on the
-//! list and are refused like another OS's (XART-SAFETY.md).
+//! M1, M1 Pro/Max, M2 and M3 Macs, whose enclave Linux shares with a macOS
+//! install, and 0 on the MacBook Neo and the M1 Max MacBook Pro 14" (J314c,
+//! keyed on the board), which already hold Linux records from before the
+//! list existed and would otherwise lose write access to them. Every other
+//! M1 Pro/Max board keeps level 1. On J314c, `xart_guard=1` (`options
+//! apple_sep xart_guard=1` in /etc/modprobe.d/) restores the guard; records
+//! created while it was off are not on the list and are refused like another
+//! OS's (XART-SAFETY.md).
 //!
 //! The effective level, whether the list could be loaded and every refused
 //! write are reported in the driver's `diag` attributes, with what they make
@@ -1007,17 +1004,16 @@ mod tests {
 
         // On where Linux shares the enclave with macOS.
         assert_eq!(level(-1, profile::T8103.xart_guard), Some(1));
+        assert_eq!(level(-1, profile::T6000.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020_SEPOS13.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8112.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T8122.xart_guard), Some(1));
-        // Off on the Neo, whose Linux records predate the list, and on
-        // T6000/T6001, whose existing installs predate it too (see
-        // profile.rs and XART-SAFETY.md). T6000/T6001 installs guarded
-        // under the earlier default of 1 lose the guard on upgrade unless
-        // they set xart_guard=1: level(1, 0) below.
+        // Off on the Neo and on J314c, whose Linux records predate the list
+        // (see profile.rs and XART-SAFETY.md); xart_guard=1 restores it
+        // there: level(1, 0) below.
         assert_eq!(level(-1, profile::T8140.xart_guard), None);
-        assert_eq!(level(-1, profile::T6000.xart_guard), None);
+        assert_eq!(level(-1, profile::T6000_J314C.xart_guard), None);
         assert_eq!(level(i8::MIN, 1), Some(1));
     }
 

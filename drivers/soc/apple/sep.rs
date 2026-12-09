@@ -2750,12 +2750,11 @@ module! {
         },
         xart_guard: i8 {
             default: -1,
-            description: "-1: the platform's level: 1 on M1 (T8103), M2 and M3 Macs, 0 on \
-                M1 Pro/Max (T6000/T6001) and the MacBook Neo; 0: off; 1: refuse the enclave's \
-                writes and deletes of xART session records this Linux install did not create; \
-                2: also refuse writes to the shared root records. M1 Pro/Max installs that ran \
-                guarded under the earlier default of 1 run unguarded after upgrading; set 1 to \
-                keep the guard",
+            description: "-1: the platform's level: 1 on M1, M1 Pro/Max, M2 and M3 Macs, 0 on \
+                the 14-inch M1 Max MacBook Pro (J314c) and the MacBook Neo; 0: off; 1: refuse the \
+                enclave's writes and deletes of xART session records this Linux install did not \
+                create (set 1 on J314c to restore the guard there); 2: also refuse writes to the \
+                shared root records",
         },
         os_uuid_hi: u64 {
             default: 0,

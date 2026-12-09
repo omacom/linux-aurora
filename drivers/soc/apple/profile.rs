@@ -14,7 +14,8 @@
 //! * `T8103` / J313 (MacBook Air, M1): the host boots the SEP with the boot
 //!   endpoint handshake over a 0x30000 shared-memory window.
 //! * `T6000` / J316s (MacBook Pro 16", M1 Pro): the T8103 boot handshake and
-//!   key store, with the sensor on the T6020 SPI2 address.
+//!   key store, with the sensor on the T6020 SPI2 address. `T6000_J314C` is
+//!   the same profile on J314c with the xART guard off by default.
 //! * `T6020` / J414s (MacBook Pro 14", M2 Pro): the driver does the warm
 //!   single-message registration over a 0x40000 window. Before system
 //!   firmware 26.3 the enclave speaks the T8103 key store.
@@ -258,16 +259,24 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     },
     persistent_enrol: true,
     nonce_session: false,
-    // Unlike T8103, unguarded by default, as on T8140. Installs that ran
-    // this profile unguarded (J314c) hold Linux records the guard's list
-    // never saw, and level 1 would refuse writes to them. Level 1 also has
-    // no window for the pre-Linux record a cold-boot create rewrites
-    // (XART-SAFETY.md), so xart_guard=1 here keeps macOS's records safe but
-    // leaves a fresh install without an identity keybag. Raising the
-    // default needs those records migrated first. The default was 1
-    // before, so installs that ran guarded lose the guard on upgrade unless
-    // they set xart_guard=1 (xart_guard.rs, XART-SAFETY.md).
+    // As T8103. On J316s, creating the identity keybag also rewrites a
+    // session record that predates Linux. The guard refuses that, so the
+    // keybag can only be created there with xart_guard=0. J314c has its own
+    // default: see T6000_J314C.
+    xart_guard: 1,
+};
+
+/// M1 Max MacBook Pro 14" (J314c): [`T6000`] with the xART guard off by
+/// default. Existing J314c installs ran unguarded and hold Linux records the
+/// guard's list never saw; level 1 would refuse writes to them, and it also
+/// refuses the pre-Linux record a cold-boot keybag creation rewrites
+/// (XART-SAFETY.md). `xart_guard=1` restores the guard on this board. Every
+/// other T6000/T6001 board keeps T6000's level 1. Keyed on the board, as
+/// T8122 is on J613/J615, so no other M1 Pro/Max loses the guard.
+pub(crate) const T6000_J314C: PlatformProfile = PlatformProfile {
+    name: "T6000/J314c",
     xart_guard: 0,
+    ..T6000
 };
 
 pub(crate) const T6020: PlatformProfile = PlatformProfile {
@@ -554,22 +563,40 @@ fn t6020_profile() -> &'static PlatformProfile {
 /// rather than guessed at, so the driver cannot run a handshake with the wrong
 /// geometry.
 pub(crate) fn detect() -> Result<&'static PlatformProfile> {
-    if machine_has(b"apple,t8103") {
+    select(machine_has, t6020_profile)
+}
+
+/// [`detect`] over the root compatibles `has` reports, with `t6020` choosing
+/// the M2 Pro/Max profile from the firmware. Split out so tests can run the
+/// same mapping without a device tree.
+fn select(
+    has: impl Fn(&[u8]) -> bool,
+    t6020: impl FnOnce() -> &'static PlatformProfile,
+) -> Result<&'static PlatformProfile> {
+    // The board, not the SoC, picks the M1 Pro/Max xART guard default.
+    let t6000 = || {
+        if has(b"apple,j314c") {
+            &T6000_J314C
+        } else {
+            &T6000
+        }
+    };
+    if has(b"apple,t8103") {
         return Ok(&T8103);
     }
-    if machine_has(b"apple,t6020") {
-        return Ok(t6020_profile());
+    if has(b"apple,t6020") {
+        return Ok(t6020());
     }
     // t6020.dtsi is defined as a cut-down t6021: it includes t6021.dtsi and
     // disables the parts the smaller die lacks. Both pull in t602x-die0.dtsi,
     // so the SEP, its DART and the SPI controller sit at the same addresses
     // with the same interrupts on either part, and the T6020 constants apply
     // to the M2 Max unchanged.
-    if machine_has(b"apple,t6021") {
-        return Ok(t6020_profile());
+    if has(b"apple,t6021") {
+        return Ok(t6020());
     }
-    if machine_has(b"apple,t6000") {
-        return Ok(&T6000);
+    if has(b"apple,t6000") {
+        return Ok(t6000());
     }
     // t6000.dtsi is defined as a cut-down t6001: it includes t6001.dtsi and
     // deletes the parts the smaller die lacks. Both pull in t600x-die0.dtsi,
@@ -578,18 +605,18 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
     // constants apply to the M1 Max unchanged. The Mac Studio (j375c) is also
     // a t6001 but leaves the SEP disabled, so nothing binds there; apple,t6002
     // (M1 Ultra, no built-in sensor) stays unmapped.
-    if machine_has(b"apple,t6001") {
-        return Ok(&T6000);
+    if has(b"apple,t6001") {
+        return Ok(t6000());
     }
-    if machine_has(b"apple,t8140") {
+    if has(b"apple,t8140") {
         return Ok(&T8140);
     }
-    if machine_has(b"apple,t8112") {
+    if has(b"apple,t8112") {
         return Ok(&T8112);
     }
     // Only the boards whose ADTs were read: the other T8122 Macs (J433, J434,
     // J504) share the SoC but their sensor wiring is unchecked.
-    if machine_has(b"apple,t8122") && (machine_has(b"apple,j613") || machine_has(b"apple,j615")) {
+    if has(b"apple,t8122") && (has(b"apple,j613") || has(b"apple,j615")) {
         return Ok(&T8122);
     }
     Err(ENODEV)
@@ -605,12 +632,72 @@ mod tests {
         // Changing one of these changes what an existing install may write
         // to the shared gigalocker: see xart_guard.rs and XART-SAFETY.md.
         assert_eq!(T8103.xart_guard, 1);
-        assert_eq!(T6000.xart_guard, 0);
+        assert_eq!(T6000.xart_guard, 1);
+        assert_eq!(T6000_J314C.xart_guard, 0);
         assert_eq!(T6020.xart_guard, 1);
         assert_eq!(T6020_SEPOS13.xart_guard, 1);
         assert_eq!(T8140.xart_guard, 0);
         assert_eq!(T8112.xart_guard, 1);
         assert_eq!(T8122.xart_guard, 1);
+    }
+
+    /// The profile `select` picks for a machine whose root compatibles
+    /// are `compatible`.
+    fn selected(compatible: &[&[u8]]) -> Option<&'static PlatformProfile> {
+        select(|name| compatible.iter().any(|c| *c == name), || &T6020).ok()
+    }
+
+    #[test]
+    fn only_j314c_runs_the_m1_pro_max_unguarded() {
+        let j314c = selected(&[b"apple,j314c", b"apple,t6001", b"apple,arm-platform"]);
+        assert!(j314c.is_some_and(|p| core::ptr::eq(p, &T6000_J314C)));
+        assert_eq!(j314c.map(|p| p.xart_guard), Some(0));
+
+        // Every other M1 Pro/Max board keeps the guard.
+        for board in [&b"apple,j314s"[..], b"apple,j316s", b"apple,j316c", b"apple,j375c"] {
+            for soc in [&b"apple,t6000"[..], b"apple,t6001"] {
+                let p = selected(&[board, soc, b"apple,arm-platform"]);
+                assert!(p.is_some_and(|p| core::ptr::eq(p, &T6000)));
+                assert_eq!(p.map(|p| p.xart_guard), Some(1));
+            }
+        }
+        // A J314c compatible alone does not select an SEP profile.
+        assert!(selected(&[b"apple,j314c"]).is_none());
+    }
+
+    #[test]
+    fn the_board_variant_changes_only_the_guard() {
+        let (a, b) = (&T6000, &T6000_J314C);
+        assert!(a.shmem_capacity == b.shmem_capacity);
+        assert!(a.shmem_first_item == b.shmem_first_item);
+        assert!(a.bootstrap == b.bootstrap);
+        assert!(a.identity == b.identity);
+        assert!(a.sensor.controller_base == b.sensor.controller_base);
+        assert!(a.sensor.mode == b.sensor.mode);
+        assert!(a.sensor.expected_id == b.sensor.expected_id);
+        assert!(core::ptr::eq(a.dart_window, b.dart_window));
+        assert!(a.key_store == b.key_store);
+        assert!(a.keybag_create.variant == b.keybag_create.variant);
+        assert!(a.keybag_create.bag_type == b.keybag_create.bag_type);
+        assert!(a.keybag_create.arg == b.keybag_create.arg);
+        assert!(a.persistent_enrol == b.persistent_enrol);
+        assert!(a.nonce_session == b.nonce_session);
+    }
+
+    #[test]
+    fn the_other_socs_map_as_before() {
+        let is = |c: &[&[u8]], want: &PlatformProfile| {
+            selected(c).is_some_and(|p| core::ptr::eq(p, want))
+        };
+        assert!(is(&[b"apple,j313", b"apple,t8103"], &T8103));
+        assert!(is(&[b"apple,j414s", b"apple,t6020"], &T6020));
+        assert!(is(&[b"apple,j416c", b"apple,t6021"], &T6020));
+        assert!(is(&[b"apple,j700", b"apple,t8140"], &T8140));
+        assert!(is(&[b"apple,j413", b"apple,t8112"], &T8112));
+        assert!(is(&[b"apple,j613", b"apple,t8122"], &T8122));
+        assert!(is(&[b"apple,j615", b"apple,t8122"], &T8122));
+        assert!(selected(&[b"apple,j433", b"apple,t8122"]).is_none());
+        assert!(selected(&[b"apple,j375d", b"apple,t6002"]).is_none());
     }
 
     #[test]
@@ -679,7 +766,7 @@ mod dart_window_tests {
 
     #[test]
     fn the_other_profiles_keep_the_bit40_window() {
-        for profile in [&T8103, &T6000, &T6020, &T8140, &T6020_SEPOS13, &T8122] {
+        for profile in [&T8103, &T6000, &T6000_J314C, &T6020, &T8140, &T6020_SEPOS13, &T8122] {
             assert_eq!(offset(profile.dart_window), 1 << 40);
             assert_eq!(range(profile.dart_window), (0, 1 << 32));
         }
