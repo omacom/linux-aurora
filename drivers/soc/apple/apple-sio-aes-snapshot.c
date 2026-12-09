@@ -128,24 +128,29 @@ static int apple_aes_snapshot_probe(struct platform_device *pdev)
 		}
 	}
 
+	/*
+	 * The snapshot is taken. A refused suspend (for example with
+	 * power/control set to "on") leaves the domain powered, nothing else.
+	 */
 	ret = pm_runtime_put_sync_suspend(dev);
 	if (ret < 0)
-		return dev_err_probe(dev, ret, "Failed to release AES power\n");
+		dev_warn(dev, "AES power not released (%d)\n", ret);
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "apple-sio-aes-snapshot-%s",
 			      dev_name(dev));
 	if (!name)
 		return -ENOMEM;
+	/* As usual for debugfs, a failure here does not fail the probe. */
 	directory = debugfs_create_dir(name, NULL);
-	if (IS_ERR(directory))
-		return PTR_ERR(directory);
 	ret = devm_add_action_or_reset(dev, apple_aes_snapshot_remove_debugfs,
 				       directory);
 	if (ret)
 		return ret;
 	state = debugfs_create_file("state", 0400, directory, snapshot,
 				    &apple_aes_snapshot_fops);
-	return PTR_ERR_OR_ZERO(state);
+	if (IS_ERR(state))
+		dev_warn(dev, "no debugfs state file (%ld)\n", PTR_ERR(state));
+	return 0;
 }
 
 static const struct of_device_id apple_aes_snapshot_match[] = {
