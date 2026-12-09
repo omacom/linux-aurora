@@ -22,7 +22,7 @@ POINT = bytes.fromhex(
     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
 )
 # A version-2 envelope is deliberately accepted as opaque DER, not decoded as
-# a supposed plaintext X.509 certificate. This was misidentified in old notes.
+# a supposed plaintext X.509 certificate.
 ENVELOPE = bytes.fromhex("300a02010230050403616263")
 
 
