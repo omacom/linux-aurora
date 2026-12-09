@@ -31,6 +31,33 @@ fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
     matches!((system_key_type, generation), (1, 1) | (2, 2))
 }
 
+/// The uapi error for a failed open of the machine ref-key file: `ENOKEY`
+/// only when it is missing, as `SEP_BIO_EXPORT_ATTESTATION` documents.
+fn refkey_open_error(error: Error) -> Error {
+    if error == ENOENT {
+        ENOKEY
+    } else {
+        error
+    }
+}
+
+/// The size of a machine ref-key file that may hold a reference.
+fn machine_refkey_size(size: u64) -> Result<usize> {
+    if (1..=8192).contains(&size) {
+        Ok(size as usize)
+    } else {
+        Err(EINVAL)
+    }
+}
+
+/// The uncompressed public point a persisted reference names, or `EINVAL`.
+fn existing_refkey_point(blob: &[u8]) -> Result<&[u8]> {
+    match SepData::refkey_pub(blob) {
+        Some(point) if point.first() == Some(&4) => Ok(point),
+        _ => Err(EINVAL),
+    }
+}
+
 // Validate only the envelope's DER framing. Its content may be encrypted and
 // must remain byte-for-byte intact for the attestation consumer.
 fn complete_attestation_der(der: &[u8]) -> bool {
@@ -270,22 +297,35 @@ impl SepData {
             return;
         }
 
-        if let Ok(f) = shim::StoreFile::open_readonly(path) {
-            let sz = f.size().unwrap_or(0);
-            if (1..=8192).contains(&sz) {
-                let mut blob: KVec<u8> = KVec::new();
-                if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
-                    && f.read_exact(0, &mut blob).is_ok()
-                    && self.cache_machine_refkey(blob)
-                {
-                    return;
+        match shim::StoreFile::open_readonly(path) {
+            Ok(f) => {
+                let sz = f.size().unwrap_or(0);
+                if machine_refkey_size(sz).is_ok() {
+                    let mut blob: KVec<u8> = KVec::new();
+                    if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
+                        && f.read_exact(0, &mut blob).is_ok()
+                        && self.cache_machine_refkey(blob)
+                    {
+                        return;
+                    }
                 }
+                dev_err!(
+                    self.dev,
+                    "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
+                );
+                return;
             }
-            dev_err!(
-                self.dev,
-                "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
-            );
-            return;
+            // Only a missing file is created. Any other open failure (EACCES,
+            // EIO, /var not mounted yet) may hide an existing key.
+            Err(e) if e == ENOENT => {}
+            Err(e) => {
+                dev_err!(
+                    self.dev,
+                    "sks: could not open the machine ref-key file ({:?}); not creating one\n",
+                    e
+                );
+                return;
+            }
         }
 
         let Some(blob) = self.sks_create_refkey(handle, secret) else {
@@ -308,9 +348,21 @@ impl SepData {
             );
             return;
         }
-        let Ok(f) = shim::StoreFile::open(path) else {
-            dev_err!(self.dev, "sks: could not persist machine ref-key\n");
-            return;
+        // Create the file exclusively: a key file that appeared meanwhile is
+        // never overwritten.
+        let f = match shim::StoreFile::open_host(path) {
+            Ok((f, true)) => f,
+            Ok((_, false)) => {
+                dev_err!(
+                    self.dev,
+                    "sks: a machine ref-key file appeared while creating one; keeping it, not this key\n"
+                );
+                return;
+            }
+            Err(e) => {
+                dev_err!(self.dev, "sks: could not persist machine ref-key ({:?})\n", e);
+                return;
+            }
         };
         if f.write_all(0, &blob).is_err() || f.sync().is_err() {
             dev_err!(self.dev, "sks: machine ref-key persistence failed\n");
@@ -337,20 +389,13 @@ impl SepData {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
-        let file = shim::StoreFile::open_readonly(machine_refkey_path()).map_err(|error| {
-            if error == ENOENT { ENOKEY } else { error }
-        })?;
-        let size = file.size()?;
-        if !(1..=8192).contains(&size) {
-            return Err(EINVAL);
-        }
+        let file =
+            shim::StoreFile::open_readonly(machine_refkey_path()).map_err(refkey_open_error)?;
+        let size = machine_refkey_size(file.size()?)?;
         let mut blob = KVec::new();
-        blob.resize(size as usize, 0u8, GFP_KERNEL)?;
+        blob.resize(size, 0u8, GFP_KERNEL)?;
         file.read_exact(0, &mut blob)?;
-        let point = Self::refkey_pub(&blob).ok_or(EINVAL)?;
-        if point.first() != Some(&4) {
-            return Err(EINVAL);
-        }
+        let point = existing_refkey_point(&blob)?;
         let mut public_key = KVec::new();
         public_key.extend_from_slice(point, GFP_KERNEL)?;
         let mut cached = self.machine_refkey.lock();
@@ -691,6 +736,58 @@ mod tests {
         assert!(!complete_attestation_der(&sequence(&[0x30, 0x83, 0x00, 0x01, 0x00], 256)?));
         // Long form with the length bytes cut off.
         assert!(!complete_attestation_der(&[0x30, 0x82, 0x01]));
+        Ok(())
+    }
+
+    /// A reference as the enclave returns it: `rk` holding `pub`.
+    fn reference(point: &[u8]) -> Result<KVec<u8>> {
+        use crate::der::RefKeyValue as RV;
+        let rk = crate::der::encode_refkey_set(&[(b"pub".as_slice(), RV::Octets(point))])?;
+        crate::der::encode_refkey_set(&[(b"rk".as_slice(), RV::Der(&rk))])
+    }
+
+    #[test]
+    fn only_a_missing_key_file_is_enokey() {
+        assert_eq!(refkey_open_error(ENOENT), ENOKEY);
+        for error in [EACCES, EIO, EPERM, ENOTDIR, ELOOP, ENOMEM] {
+            assert_eq!(refkey_open_error(error), error);
+        }
+    }
+
+    #[test]
+    fn key_file_sizes_are_bounded() {
+        assert_eq!(machine_refkey_size(0), Err(EINVAL));
+        assert_eq!(machine_refkey_size(1), Ok(1));
+        assert_eq!(machine_refkey_size(8192), Ok(8192));
+        assert_eq!(machine_refkey_size(8193), Err(EINVAL));
+        assert_eq!(machine_refkey_size(u64::MAX), Err(EINVAL));
+    }
+
+    #[test]
+    fn an_existing_key_needs_an_uncompressed_point() -> Result<()> {
+        let mut point = [0x11u8; refkey_seal::POINT_LEN];
+        point[0] = 4;
+        let blob = reference(&point)?;
+        assert!(existing_refkey_point(&blob) == Ok(&point[..]));
+
+        // Compressed or otherwise prefixed, short, long, no rk, no pub.
+        point[0] = 2;
+        assert_eq!(existing_refkey_point(&reference(&point)?).err(), Some(EINVAL));
+        point[0] = 4;
+        let short = reference(&point[..point.len() - 1])?;
+        assert_eq!(existing_refkey_point(&short).err(), Some(EINVAL));
+        let mut long = KVec::new();
+        long.extend_from_slice(&point, GFP_KERNEL)?;
+        long.push(0, GFP_KERNEL)?;
+        assert_eq!(existing_refkey_point(&reference(&long)?).err(), Some(EINVAL));
+        use crate::der::RefKeyValue as RV;
+        let no_rk = crate::der::encode_refkey_set(&[(b"pub".as_slice(), RV::Octets(&point))])?;
+        assert_eq!(existing_refkey_point(&no_rk).err(), Some(EINVAL));
+        let empty_rk = crate::der::encode_refkey_set(&[])?;
+        let no_pub = crate::der::encode_refkey_set(&[(b"rk".as_slice(), RV::Der(&empty_rk))])?;
+        assert_eq!(existing_refkey_point(&no_pub).err(), Some(EINVAL));
+        assert_eq!(existing_refkey_point(&[]).err(), Some(EINVAL));
+        assert_eq!(existing_refkey_point(&[0x31, 0x00]).err(), Some(EINVAL));
         Ok(())
     }
 

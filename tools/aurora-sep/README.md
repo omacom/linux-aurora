@@ -37,7 +37,8 @@ Errors from the ioctls:
   interface (building a new module does not activate the ioctl; do not reload
   an attached SEP to try it).
 - `ENOKEY`: the ref-key file the driver uses, or the identity keybag, is
-  missing.
+  missing. A ref-key file that exists but cannot be opened gives the open's
+  own error instead (for example `EACCES` or `EIO`).
 - `EINVAL`: the ref-key file is corrupt or has an unexpected size.
 - `EOVERFLOW`: the enclave returned more than 4096 bytes.
 - `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is

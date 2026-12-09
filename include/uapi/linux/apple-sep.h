@@ -121,7 +121,8 @@ struct sep_bio_attest {
  * Committed-UIK (system type 2, generation 2) attestation of the existing
  * machine ref-key. Requires CAP_SYS_ADMIN in addition to device permissions.
  * No key is created or replaced: an existing persisted reference is loaded
- * read-only if needed; ENOKEY means it is absent. The 65-byte public point
+ * read-only if needed; ENOKEY means it is absent (any other failure to open
+ * it is returned as it is). The 65-byte public point
  * belongs to the exact target key
  * passed to the enclave. DER is returned verbatim, without SEP IPC framing;
  * encrypted attestation envelopes are valid results. No private key is exported.
