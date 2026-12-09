@@ -22,14 +22,32 @@
  *     into a W register), a zero-extending ldrh into a register whose upper
  *     bits are set, a byte store and a store of xzr (Rt == 31).
  *
+ * Cases 1-6 run when kvm.emulate_nisv_ldst is Y. When it is N (the default)
+ * the test checks the documented behaviour instead:
+ *
+ *  7. The same writeback forms exit with KVM_EXIT_ARM_NISV under
+ *     KVM_CAP_ARM_NISV_TO_USER, with Rn untouched and the hardware syndrome
+ *     passed through, and an injected SEA reaches the guest with the
+ *     original Rn. Without the capability KVM_RUN fails with ENOSYS.
+ *
+ * In both states:
+ *
+ *  8. A writeback store with SP as the base register is never decoded: it
+ *     exits with KVM_EXIT_ARM_NISV and KVM does not touch SP.
+ *  9. KVM_ARM_VCPU_INIT between KVM_EXIT_MMIO and the next KVM_RUN drops
+ *     the unfinished access: neither Rt nor (with writeback) Rn is written
+ *     and the PC is not advanced on the reset vCPU.
+ *
  * Writeback forms with Rt == Rn are CONSTRAINED UNPREDICTABLE: a CPU may
  * UNDEF them, treat them as a NOP or perform the access, so whether one ever
  * reaches KVM depends on the CPU. KVM refuses to decode them, but this test
- * does not exercise them.
+ * does not exercise them. Nor does it exercise LDTR/STTR, a FAR mismatch or
+ * a tagged base: the CPU reports a valid syndrome for the first, and the
+ * others cannot be produced reliably from a guest.
  *
- * The test needs the kvm.emulate_nisv_ldst module parameter and skips when it
- * is absent or N. It creates its own vGICv3 where needed, so the library's
- * default vGIC is disabled.
+ * The test skips when the kvm.emulate_nisv_ldst parameter is absent (a
+ * kernel without the decoder). It creates its own vGICv3 where needed, so
+ * the library's default vGIC is disabled.
  */
 
 #include <errno.h>
@@ -497,7 +515,7 @@ static void guest_nisv_to_user_stp(void)
 }
 
 static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
-				      u64 expect_ipa)
+				      u64 expect_ipa, bool expect_write)
 {
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_fn,
@@ -509,9 +527,12 @@ static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
 	vcpu_run(vcpu);
 	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
 	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, expect_ipa);
-	/* The hardware syndrome reaches userspace: a store has WnR set. */
-	TEST_ASSERT(run->arm_nisv.esr_iss & ESR_ELx_WNR,
-		    "WnR clear in KVM_EXIT_ARM_NISV syndrome for a store: 0x%llx",
+	/* The hardware syndrome reaches userspace: WnR gives the direction. */
+	TEST_ASSERT(!!(run->arm_nisv.esr_iss & ESR_ELx_WNR) == expect_write,
+		    "WnR wrong in KVM_EXIT_ARM_NISV syndrome: 0x%llx",
+		    run->arm_nisv.esr_iss);
+	TEST_ASSERT(!(run->arm_nisv.esr_iss & ESR_ELx_ISV),
+		    "ISV set in KVM_EXIT_ARM_NISV syndrome: 0x%llx",
 		    run->arm_nisv.esr_iss);
 	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
 
@@ -583,7 +604,7 @@ static void test_nisv_to_user_interaction(void)
 	 */
 	run_nisv_to_user_fallback(guest_nisv_to_user_stp,
 				  "nisv_to_user_fallback_stp",
-				  MMIO_ADDR + MMIO_STRIDE_OFF);
+				  MMIO_ADDR + MMIO_STRIDE_OFF, true);
 }
 
 /* --- 6. Narrow writeback accesses --- */
@@ -688,28 +709,174 @@ static void test_narrow_sign_ext_userspace(void)
 	ksft_test_result_pass("narrow_sign_ext_userspace\n");
 }
 
+/* --- 7. emulate_nisv_ldst=N: the documented NISV behaviour --- */
+
+static void test_nisv_off_without_cap(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_abort_pre,
+					   unexpected_dabt_handler);
+	int ret;
+
+	ret = __vcpu_run(vcpu);
+	TEST_ASSERT(ret == -1 && errno == ENOSYS,
+		    "Expected KVM_RUN to fail with ENOSYS, got %d (errno %d)",
+		    ret, errno);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
+
+	kvm_vm_free(vm);
+	ksft_test_result_pass("nisv_off_enosys_without_cap\n");
+}
+
+/* --- 8. SP as the base register is never decoded --- */
+
+extern char sp_base_insn;
+
+static void guest_sp_base(void)
+{
+	register u64 base asm("x19") = MMIO_ADDR;
+	register u64 val asm("x20") = 0x5a5a5a5aULL;
+	register u64 saved asm("x22");
+
+	/*
+	 * Nothing may use the stack while SP points at MMIO, so SP is switched
+	 * and restored in one asm statement. The host steps over the store.
+	 */
+	asm volatile("mov x22, sp\n\t"
+		     "mov sp, x19\n\t"
+		     "sp_base_insn:\n\t"
+		     "str x20, [sp, #16]!\n\t"
+		     "mov x19, sp\n\t"
+		     "mov sp, x22\n\t"
+		     : "+r"(base), "=&r"(saved) : "r"(val) : "memory");
+	GUEST_SYNC_ARGS(0, base, 0, 0, 0);
+
+	GUEST_DONE();
+}
+
+static void test_sp_base_not_decoded(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_sp_base,
+					   unexpected_dabt_handler);
+	struct kvm_run *run = vcpu->run;
+	u64 pc;
+
+	vm_enable_cap(vm, KVM_CAP_ARM_NISV_TO_USER, 1);
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
+	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, MMIO_ADDR + MMIO_STRIDE_OFF);
+	TEST_ASSERT(run->arm_nisv.esr_iss & ESR_ELx_WNR,
+		    "WnR clear in KVM_EXIT_ARM_NISV syndrome for a store: 0x%llx",
+		    run->arm_nisv.esr_iss);
+
+	/* KVM did not complete the access: PC is still on the store. */
+	pc = vcpu_get_reg(vcpu, ARM64_CORE_REG(regs.pc));
+	TEST_ASSERT_EQ(pc, (u64)&sp_base_insn);
+
+	/* Skip the store without its writeback; SP must still be the base. */
+	vcpu_set_reg(vcpu, ARM64_CORE_REG(regs.pc), pc + 4);
+	expect_ucall_sync2(vcpu, MMIO_ADDR, 0);
+	expect_ucall_done(vcpu);
+
+	kvm_vm_free(vm);
+	ksft_test_result_pass("sp_base_not_decoded\n");
+}
+
+/* --- 9. vCPU reset drops an unfinished MMIO access --- */
+
+static void guest_reset_plain(void)
+{
+	register u64 base asm("x19") = MMIO_ADDR;
+	register u64 val asm("x20");
+
+	/* A valid syndrome: KVM_EXIT_MMIO whatever emulate_nisv_ldst is. */
+	asm volatile("ldr x20, [x19]"
+		     : "=r"(val) : "r"(base) : "memory");
+	GUEST_FAIL("A reset vCPU must not complete the load");
+}
+
+static void guest_reset_wb(void)
+{
+	register u64 base asm("x19") = MMIO_ADDR;
+	register u64 val asm("x20");
+
+	asm volatile("ldr x20, [x19], #16"
+		     : "+r"(base), "=r"(val) :: "memory");
+	GUEST_FAIL("A reset vCPU must not complete the load");
+}
+
+static void run_reset_case(void *guest_fn, const char *name)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_fn,
+					   unexpected_dabt_handler);
+	struct kvm_run *run = vcpu->run;
+	u64 data = 0x0123456789abcdefULL;
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(!run->mmio.is_write, "Expected MMIO read");
+	TEST_ASSERT_EQ(run->mmio.phys_addr, MMIO_ADDR);
+	memcpy(run->mmio.data, &data, 8);
+
+	/* Reset the vCPU as a VMM does on a guest reboot. */
+	vcpu_ioctl(vcpu, KVM_ARM_VCPU_INIT, &vcpu->init);
+
+	/* Re-enter only to complete what is pending, then stop. */
+	run->immediate_exit = 1;
+	TEST_ASSERT(__vcpu_run(vcpu) == -1 && errno == EINTR,
+		    "Expected EINTR with immediate_exit");
+	run->immediate_exit = 0;
+
+	TEST_ASSERT_EQ(vcpu_get_reg(vcpu, ARM64_CORE_REG(regs.pc)), 0);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), 0);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 20), 0);
+
+	kvm_vm_free(vm);
+	ksft_test_result_pass("%s\n", name);
+}
+
 int main(void)
 {
-	/*
-	 * Without the parameter (an unpatched kernel) or with it off, these
-	 * writeback forms exit as NISV, which this test does not expect.
-	 */
-	TEST_REQUIRE(get_kvm_param_bool("emulate_nisv_ldst"));
+	bool emulate;
+
+	/* Absent on a kernel without the decoder: nothing here applies. */
+	emulate = get_kvm_param_bool("emulate_nisv_ldst");
 	test_disable_default_vgic();
 
 	ksft_print_header();
-	ksft_set_plan(10);
+	ksft_set_plan(emulate ? 13 : 6);
+	ksft_print_msg("kvm.emulate_nisv_ldst=%c\n", emulate ? 'Y' : 'N');
 
-	test_pre_index_userspace();
-	test_post_index_userspace();
-	test_inkernel_vgic_writeback();
-	run_abort_case(guest_abort_pre, "abort_pre_index_no_wb",
-		       MMIO_ADDR + 16, true);
-	run_abort_case(guest_abort_post, "abort_post_index_no_wb",
-		       MMIO_ADDR, false);
-	test_replay_single_writeback();
-	test_nisv_to_user_interaction();
-	test_narrow_sign_ext_userspace();
+	if (emulate) {
+		test_pre_index_userspace();
+		test_post_index_userspace();
+		test_inkernel_vgic_writeback();
+		run_abort_case(guest_abort_pre, "abort_pre_index_no_wb",
+			       MMIO_ADDR + 16, true);
+		run_abort_case(guest_abort_post, "abort_post_index_no_wb",
+			       MMIO_ADDR, false);
+		test_replay_single_writeback();
+		test_nisv_to_user_interaction();
+		test_narrow_sign_ext_userspace();
+		run_reset_case(guest_reset_wb, "reset_drops_pending_wb");
+	} else {
+		run_nisv_to_user_fallback(guest_abort_pre,
+					  "nisv_off_pre_index_store_exits",
+					  MMIO_ADDR + MMIO_STRIDE_OFF, true);
+		run_nisv_to_user_fallback(guest_abort_post,
+					  "nisv_off_post_index_load_exits",
+					  MMIO_ADDR, false);
+		run_nisv_to_user_fallback(guest_nisv_to_user_stp,
+					  "nisv_off_stp_exits",
+					  MMIO_ADDR + MMIO_STRIDE_OFF, true);
+		test_nisv_off_without_cap();
+	}
+
+	test_sp_base_not_decoded();
+	run_reset_case(guest_reset_plain, "reset_drops_pending_mmio");
 
 	ksft_finished();
 }

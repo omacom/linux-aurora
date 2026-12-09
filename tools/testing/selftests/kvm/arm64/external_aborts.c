@@ -145,7 +145,9 @@ static void test_mmio_nisv_guest(void)
 
 	/*
 	 * A load pair never has a valid syndrome, and unlike a single-register
-	 * writeback load KVM does not decode it (emulate_nisv_ldst).
+	 * writeback load KVM never decodes it, so this tests the NISV path
+	 * whatever kvm.emulate_nisv_ldst is set to (mmio_nisv_wb covers both
+	 * settings for the single-register forms).
 	 */
 	asm volatile("test_mmio_nisv_insn:\n\t"
 		     "ldp x0, x1, [%0]\n\t"
