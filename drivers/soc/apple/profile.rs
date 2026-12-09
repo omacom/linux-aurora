@@ -258,12 +258,13 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     },
     persistent_enrol: true,
     nonce_session: false,
-    // Unlike T8103, unguarded by default. The keybag-create window now lets
-    // the one pre-Linux kind-4 rewrite through at level 1, but installs that
-    // ran this profile unguarded (J314c) hold Linux records the guard's list
-    // never saw, and level 1 would refuse them. Raising the default needs a
-    // migration of those records first; until then pass xart_guard=1 to
-    // opt in on a fresh install.
+    // Unlike T8103, unguarded by default, as on T8140. Installs that ran
+    // this profile unguarded (J314c) hold Linux records the guard's list
+    // never saw, and level 1 would refuse writes to them. Level 1 also has
+    // no window for the pre-Linux record a cold-boot create rewrites
+    // (XART-SAFETY.md), so xart_guard=1 here keeps macOS's records safe but
+    // leaves a fresh install without an identity keybag. Raising the
+    // default needs those records migrated first.
     xart_guard: 0,
 };
 
@@ -596,6 +597,19 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
 #[::kernel::macros::kunit_tests(apple_sep_profile)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xart_guard_defaults_are_pinned() {
+        // Changing one of these changes what an existing install may write
+        // to the shared gigalocker: see xart_guard.rs and XART-SAFETY.md.
+        assert_eq!(T8103.xart_guard, 1);
+        assert_eq!(T6000.xart_guard, 0);
+        assert_eq!(T6020.xart_guard, 1);
+        assert_eq!(T6020_SEPOS13.xart_guard, 1);
+        assert_eq!(T8140.xart_guard, 0);
+        assert_eq!(T8112.xart_guard, 1);
+        assert_eq!(T8122.xart_guard, 1);
+    }
 
     #[test]
     fn old_firmware_uses_the_legacy_key_store() {
