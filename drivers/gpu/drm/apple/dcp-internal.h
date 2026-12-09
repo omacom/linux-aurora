@@ -561,6 +561,9 @@ struct dcp_camera_indicator {
 };
 
 struct apple_dcp {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	struct dcp_v14_test_registry *split_test_registry;
+#endif
 	struct dcp_camera_indicator camera_ind;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
 	struct iomfb_m4 *v26_6;

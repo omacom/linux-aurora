@@ -76,8 +76,8 @@ int iomfb_v14_7_split_hint(struct apple_dcp *dcp, u8 *reply, size_t len);
 /* The attached display is powered (A472 on) in the mode last set. */
 bool iomfb_v14_7_external_powered(struct apple_dcp *dcp);
 /* The firmware runs this mode, set last, and shows swaps in it. */
-bool iomfb_v14_7_external_showing(struct apple_dcp *dcp,
-				  const struct drm_display_mode *mode);
+bool iomfb_v14_7_restore_showing(struct apple_dcp *dcp,
+				 const struct drm_display_mode *mode);
 /*
  * The attached display came or went (_hotplug), or its timings were
  * withdrawn (_withdrawn); _release() reports a display that was kept

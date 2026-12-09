@@ -3259,7 +3259,7 @@ static bool dcp_external_crtc_showing(struct apple_dcp *dcp)
 		return false;
 	drm_modeset_lock(&crtc->mutex, NULL);
 	if (crtc->state && crtc->state->active)
-		showing = iomfb_v14_7_external_showing(dcp, &crtc->state->mode);
+		showing = iomfb_v14_7_restore_showing(dcp, &crtc->state->mode);
 	drm_modeset_unlock(&crtc->mutex);
 	return showing;
 }
@@ -3290,7 +3290,6 @@ void dcp_external_retry_work(struct work_struct *work)
 		}
 		if (dcp_external_crtc_showing(dcp)) {
 			dev_info(dcp->dev, "display retry: the display is back in its mode and showing\n");
-			dcp_mode_set_valid(&dcp->mode_state, true);
 			return;
 		}
 		dev_info(dcp->dev, "display retry: setting the display mode again\n");
@@ -3556,7 +3555,6 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	int ret;
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_connect, dcp, port);
-
 	/* The fixed HDMI output of a desktop 26.x processor has no Type-C session. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && !dcp_is_typec_output(dcp))
 		return dcp_desktop_dptx_connect(dcp, port);

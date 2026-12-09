@@ -14,21 +14,49 @@ struct dcp_v14_split_slot {
 	struct apple_dcp_v14 *owner;
 	u64 generation;
 	u64 reserved_generation;
+	u64 hint_sequence;
+	u64 single_attachment; /* nonzero while MAIN selects a single mode */
 	int granted_peer;
-	bool routing, unbinding, blocked, ending, withdrawn;
+	bool routing, unbinding, blocked, ending, withdrawn, single_cancelled;
 	struct drm_device *quarantined_drm;
 };
 
 static DEFINE_MUTEX(split_peer_lock);
 static DECLARE_WAIT_QUEUE_HEAD(split_unbind_wait);
-static struct dcp_v14_split_slot split_slots[DCP_V14_SPLIT_UFPS];
+static struct dcp_v14_split_slot native_slots[DCP_V14_SPLIT_UFPS];
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+struct dcp_v14_test_registry {
+	struct dcp_v14_split_slot slots[DCP_V14_SPLIT_UFPS];
+	bool modeset;
+};
+#endif
+
+static struct dcp_v14_split_slot *split_registry(struct apple_dcp *dcp)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->split_test_registry)
+		return dcp->split_test_registry->slots;
+#endif
+	return native_slots;
+}
+
+static bool split_modeset_for(struct apple_dcp *dcp)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->split_test_registry)
+		return dcp->split_test_registry->modeset;
+#endif
+	return READ_ONCE(split_modeset);
+}
 
 static struct dcp_v14_split_slot *split_slot(struct apple_dcp *dcp)
 {
+	struct dcp_v14_split_slot *split_slots = split_registry(dcp);
 	u32 ufp = dcp->index - 1;
 
 	lockdep_assert_held(&split_peer_lock);
-	if (ufp >= ARRAY_SIZE(split_slots) || split_slots[ufp].dcp != dcp)
+	if (ufp >= DCP_V14_SPLIT_UFPS || split_slots[ufp].dcp != dcp)
 		return NULL;
 	return &split_slots[ufp];
 }
@@ -41,9 +69,10 @@ static struct iommu_domain *split_dma_domain(struct device *dev)
 
 void iomfb_v14_7_split_bound(struct apple_dcp *dcp, struct device *master)
 {
+	struct dcp_v14_split_slot *split_slots = split_registry(dcp);
 	u32 ufp = dcp->index - 1;
 
-	if (ufp >= ARRAY_SIZE(split_slots) || !dcp_is_t6031_native_external(dcp) ||
+	if (ufp >= DCP_V14_SPLIT_UFPS || !dcp_is_t6031_native_external(dcp) ||
 	    dcp->dcpext_scanout ||
 	    !of_device_is_compatible(master->of_node, "apple,t6031-display-subsystem"))
 		return;
@@ -92,47 +121,6 @@ bool iomfb_v14_7_split_busy(struct apple_dcp *dcp)
 	return READ_ONCE(dcp->peer_unbinding) || (s && (s->owner || s->blocked || s->unbinding));
 }
 
-/* Called with hpd_mutex held, after the native start/link checks. */
-bool iomfb_v14_7_split_suspend(struct apple_dcp *dcp)
-{
-	struct dcp_v14_split_slot *s;
-
-	guard(mutex)(&split_peer_lock);
-	s = split_slot(dcp);
-	if (s && (s->owner || s->routing || s->blocked))
-		return false;
-	WRITE_ONCE(dcp->external_suspended, true);
-	return true;
-}
-
-bool iomfb_v14_7_split_route_begin(struct apple_dcp *dcp)
-{
-	struct dcp_v14_split_slot *s;
-
-	if (!dcp_is_v14_7_external(dcp))
-		return true;
-	guard(mutex)(&split_peer_lock);
-	s = split_slot(dcp);
-	if (READ_ONCE(dcp->peer_unbinding) ||
-	    (s && (s->owner || s->blocked || s->unbinding || READ_ONCE(dcp->external_suspended))))
-		return false;
-	if (s)
-		s->routing = true;
-	return true;
-}
-
-void iomfb_v14_7_split_route_end(struct apple_dcp *dcp)
-{
-	struct dcp_v14_split_slot *s;
-
-	if (!dcp_is_v14_7_external(dcp))
-		return;
-	guard(mutex)(&split_peer_lock);
-	s = split_slot(dcp);
-	if (s)
-		s->routing = false;
-}
-
 bool iomfb_v14_7_split_tracks_sink(struct apple_dcp *dcp)
 {
 	struct dcp_v14_split_slot *s;
@@ -152,6 +140,48 @@ bool iomfb_v14_7_split_draining(struct apple_dcp *dcp)
 	guard(mutex)(&split_peer_lock);
 	s = split_slot(dcp);
 	return s && s->owner && s->owner->split_closing;
+}
+
+/* Called with hpd_mutex held, after the native start/link checks. */
+bool iomfb_v14_7_split_suspend(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (s && (s->owner || s->single_attachment || s->routing || s->blocked))
+		return false;
+	WRITE_ONCE(dcp->external_suspended, true);
+	return true;
+}
+
+bool iomfb_v14_7_split_route_begin(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	if (!dcp_is_v14_7_external(dcp))
+		return true;
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (READ_ONCE(dcp->peer_unbinding) ||
+	    (s && (s->owner || s->single_attachment || s->blocked || s->unbinding ||
+		   READ_ONCE(dcp->external_suspended))))
+		return false;
+	if (s)
+		s->routing = true;
+	return true;
+}
+
+void iomfb_v14_7_split_route_end(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	if (!dcp_is_v14_7_external(dcp))
+		return;
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (s)
+		s->routing = false;
 }
 
 static bool split_pipe_failed(struct apple_dcp *dcp)
@@ -175,7 +205,8 @@ static u32 split_peer_reject(struct dcp_v14_split_slot *main,
 		main->master == slot->master && main->domain == slot->domain,
 		h->external_native && !h->dcpext_scanout,
 		split_pipe_failed(h) || slot->blocked || slot->unbinding,
-		slot->owner && !ours, slot->routing || READ_ONCE(h->active_typec_route),
+		slot->owner && !ours,
+		slot->single_attachment || slot->routing || READ_ONCE(h->active_typec_route),
 		READ_ONCE(h->external_link_ready) || READ_ONCE(h->dptxport[0].connected) ||
 		(connector && READ_ONCE(connector->connected)) ||
 		(!ours && h->v14 && READ_ONCE(h->v14->powered)));
@@ -183,11 +214,13 @@ static u32 split_peer_reject(struct dcp_v14_split_slot *main,
 
 static int split_reserve(struct apple_dcp *dcp, int exact_peer, bool claim)
 {
+	struct dcp_v14_split_slot *split_slots = split_registry(dcp);
 	struct dcp_v14_split_slot *main = split_slot(dcp);
 	struct apple_dcp_v14 *v14 = dcp->v14;
 
 	if (!main || !main->domain || !iommu_is_dma_domain(main->domain) ||
-	    main->ending || main->withdrawn || main->routing || split_slot_busy(main) || !v14 ||
+	    main->single_attachment || main->ending || main->withdrawn || main->routing ||
+	    split_slot_busy(main) || !v14 ||
 	    READ_ONCE(v14->split_latched_off) || split_pipe_failed(dcp))
 		return -ENODEV;
 	if (main->owner) {
@@ -197,7 +230,7 @@ static int split_reserve(struct apple_dcp *dcp, int exact_peer, bool claim)
 		       (exact_peer < 0 || peer == &split_slots[exact_peer]) ?
 			v14->reserved_helper->index - 1 : -EBUSY;
 	}
-	for (u32 i = 0; i < ARRAY_SIZE(split_slots); i++) {
+	for (u32 i = 0; i < DCP_V14_SPLIT_UFPS; i++) {
 		struct dcp_v14_split_slot *s = &split_slots[i];
 		struct apple_dcp *h = s->dcp;
 		struct drm_device *drm;
@@ -230,11 +263,21 @@ static int split_reserve(struct apple_dcp *dcp, int exact_peer, bool claim)
 	return -ENODEV;
 }
 
-static void split_close(struct apple_dcp_v14 *v14)
+static void split_close(struct apple_dcp_v14 *v14, bool keep_single)
 {
+	struct dcp_v14_split_slot *s;
+
 	lockdep_assert_held(&split_peer_lock);
-	if (!v14 || v14->split_closing)
+	if (!v14)
 		return;
+	s = split_slot(v14->dcp);
+	if (!keep_single && s)
+		s->single_cancelled = true;
+	if (v14->split_closing) {
+		v14->split_keep_single &= keep_single;
+		return;
+	}
+	v14->split_keep_single = keep_single;
 	WRITE_ONCE(v14->split_closing, true);
 	wake_up_all(&v14->reserved_helper->external_start_wait);
 	queue_work(system_dfl_long_wq, &v14->split_disconnect_work);
@@ -247,7 +290,7 @@ struct split_stop_waiter {
 };
 
 /* The worker completes all callers of this generation before admitting another. */
-static int split_stop(struct apple_dcp *dcp, bool failed, u64 generation)
+static int split_stop(struct apple_dcp *dcp, enum split_stop_reason reason, u64 generation)
 {
 	struct apple_dcp_v14 *v14 = dcp->v14;
 	struct dcp_v14_split_slot *s;
@@ -262,13 +305,13 @@ static int split_stop(struct apple_dcp *dcp, bool failed, u64 generation)
 			return v14->stop_result;
 		if (s->owner != v14 || generation != v14->split_generation)
 			return -ESTALE;
-		if (failed && s->reserved_generation == s->generation) {
+		if (reason == SPLIT_FAILED && s->reserved_generation == s->generation) {
 			s->granted_peer = -1;
 			WRITE_ONCE(v14->split_latched_off, true);
 			v14->split_notify = true;
 		}
 		list_add_tail(&waiter.entry, &v14->stop_waiters);
-		split_close(v14);
+		split_close(v14, reason == SPLIT_DEMOTE);
 	}
 	wait_for_completion(&waiter.done);
 	return waiter.result;
@@ -298,11 +341,15 @@ static void split_sink_lost(struct apple_dcp *dcp, enum split_sink_event event)
 	if (event == SPLIT_DESCRIPTION_LOST)
 		s->withdrawn = true;
 	if (dcp->v14) {
-		dcp->v14->split_notify = false;
+		if (event != SPLIT_HINT_REMOVED)
+			dcp->v14->split_notify = false;
+		else if (s->owner && !s->owner->split_closing &&
+			 READ_ONCE(s->owner->split_role) == DCP_V14_SPLIT_MAIN)
+			s->owner->split_notify = true;
 		if (event == SPLIT_DISCONNECTED)
 			WRITE_ONCE(dcp->v14->split_latched_off, false);
 	}
-	split_close(s->owner);
+	split_close(s->owner, event == SPLIT_HINT_REMOVED);
 }
 
 static void iomfb_v14_7_split_withdraw(struct apple_dcp *dcp)
@@ -359,7 +406,7 @@ static bool split_device_stopped(struct apple_dcp *dcp)
 		WRITE_ONCE(owner->split_latched_off, true);
 		owner->split_notify = true;
 	}
-	split_close(owner);
+	split_close(owner, owner && owner->dcp != dcp);
 	return true;
 }
 
@@ -371,8 +418,8 @@ int iomfb_v14_7_split_hint(struct apple_dcp *dcp, u8 *reply, size_t len)
 	};
 	struct dcp_v14_split_mode mode;
 	struct dcp_v14_split_slot *slot;
-	u64 generation = 0;
-	bool attached = false;
+	u64 generation = 0, sequence = 0;
+	bool attached = false, existing_grant = false;
 	int peer = -ENODEV;
 
 	if (dcp_v14_split_hints_decode(reply, len, &req))
@@ -385,22 +432,38 @@ int iomfb_v14_7_split_hint(struct apple_dcp *dcp, u8 *reply, size_t len)
 		.width = req.width, .height = req.height, .total_rate = req.total_rate,
 		.active_rate = req.active_rate, .tiles_h = req.tiles_h, .tiles_v = req.tiles_v,
 	};
-	if (dcp_v14_split_classify(&mode) == DCP_V14_SPLIT_DUAL) {
-		scoped_guard(mutex, &split_peer_lock) {
-			slot = split_slot(dcp);
-			if (slot)
-				generation = slot->generation;
+	scoped_guard(mutex, &split_peer_lock) {
+		slot = split_slot(dcp);
+		if (slot) {
+			generation = slot->generation;
+			sequence = ++slot->hint_sequence;
+			existing_grant = slot->granted_peer >= 0 ||
+					 (slot->owner && slot->owner == dcp->v14);
 		}
+	}
+	if (dcp_v14_split_classify(&mode) == DCP_V14_SPLIT_DUAL) {
 		/* HDMI GPIO access can sleep. Revalidate the attachment on return. */
-		attached = READ_ONCE(dcp->active_typec_route) ?
-			READ_ONCE(dcp->typec_cable_connected) : dcp_hdmi_port_attached(dcp);
+		if (READ_ONCE(dcp->active_typec_route))
+			attached = READ_ONCE(dcp->typec_cable_connected);
+		else if (existing_grant)
+			attached = dcp_hdmi_port_tracked_present(dcp);
+		else
+			attached = dcp_hdmi_port_attached(dcp);
 	}
 	guard(mutex)(&split_peer_lock);
 	slot = split_slot(dcp);
-	if (attached && slot && slot->generation == generation)
-		peer = split_reserve(dcp, slot->granted_peer, true);
-	if (peer >= 0)
-		slot->granted_peer = peer;
+	if (slot && slot->generation == generation && slot->hint_sequence == sequence &&
+	    (!slot->owner || slot->owner == dcp->v14)) {
+		if (attached)
+			peer = split_reserve(dcp, slot->granted_peer, true);
+		slot->granted_peer = peer < 0 ? -1 : peer;
+		if (peer < 0) {
+			if (slot->owner && !slot->owner->split_closing &&
+			    READ_ONCE(slot->owner->split_role) == DCP_V14_SPLIT_MAIN)
+				slot->owner->split_notify = true;
+			split_close(slot->owner, true);
+		}
+	}
 	dcp_v14_split_encode_reply(reply, dcp->index - 1, peer, peer >= 0, caps);
 	return 0;
 }
@@ -431,7 +494,7 @@ static void dcp_v14_split_wake(struct work_struct *work)
 			split_slot(v14->dcp)->granted_peer = -1;
 			WRITE_ONCE(v14->split_latched_off, true);
 			v14->split_notify = true;
-			split_close(v14);
+			split_close(v14, true);
 		}
 	} else {
 		guard(mutex)(&v14->lock);
@@ -572,11 +635,19 @@ static void dcp_v14_split_disconnect_work(struct work_struct *work)
 	unsigned int count = 0;
 	struct apple_dcp_v14 *h;
 	int main_ret = 0, helper_ret = 0, ret;
+	bool keep = false;
 
 	flush_work(&v14->split_wake_work);
 	mutex_lock(&v14->lock);
 	v14->ready_peer = NULL;
 	h = READ_ONCE(hdcp->v14);
+	if (!dcp_v14_split_peer(v14)) {
+		mutex_lock(&split_peer_lock);
+		keep = v14->split_keep_single && !iomfb_v14_7_external_failed(mdcp);
+		if (keep)
+			goto status;
+		mutex_unlock(&split_peer_lock);
+	}
 	if (h && dcp_v14_split_peer(v14)) {
 		split_power_down(v14, h, &main_ret);
 		helper_ret = v14->split_off_ret;
@@ -594,6 +665,7 @@ static void dcp_v14_split_disconnect_work(struct work_struct *work)
 		if (v14->powered && !READ_ONCE(v14->failed))
 			main_ret = dcp_v14_set_power(v14, false);
 	}
+status:
 	if (iomfb_v14_7_external_failed(mdcp))
 		main_ret = main_ret ?: -EIO;
 	if (iomfb_v14_7_external_failed(hdcp))
@@ -602,8 +674,21 @@ static void dcp_v14_split_disconnect_work(struct work_struct *work)
 	WRITE_ONCE(v14->split_blocked, !!main_ret);
 	if (h && helper_ret)
 		WRITE_ONCE(h->split_blocked, true);
-	v14->mode_live = false;
-	dcp_mode_invalidate(&mdcp->mode_state);
+	if (!keep) {
+		struct dcp_v14_split_slot *s;
+
+		v14->mode_live = false;
+		guard(mutex)(&split_peer_lock);
+		s = split_slot(mdcp);
+		/* dcp_mode_finish() must accept the deliberate dual-to-single change. */
+		if (!ret && s && s->single_attachment == s->generation &&
+		    !s->single_cancelled && v14->split_keep_single)
+			dcp_mode_set_valid(&mdcp->mode_state, false);
+		else
+			dcp_mode_invalidate(&mdcp->mode_state);
+	}
+	if (keep)
+		goto publish;
 	mutex_unlock(&v14->lock);
 	while (count)
 		drm_framebuffer_put(retired[--count]);
@@ -612,7 +697,9 @@ static void dcp_v14_split_disconnect_work(struct work_struct *work)
 	if (!helper_ret)
 		dcp_release_all_retained_framebuffers(hdcp);
 
-	scoped_guard(mutex, &split_peer_lock) {
+	mutex_lock(&split_peer_lock);
+publish:
+	{
 		struct dcp_v14_split_slot *m = split_slot(mdcp), *p = split_slot(hdcp);
 		struct split_stop_waiter *waiter, *next;
 
@@ -654,6 +741,9 @@ static void dcp_v14_split_disconnect_work(struct work_struct *work)
 		}
 		wake_up_all(&split_unbind_wait);
 	}
+	mutex_unlock(&split_peer_lock);
+	if (keep)
+		mutex_unlock(&v14->lock);
 	if (!ret)
 		drm_dev_put(drm);
 	if (!main_ret || !helper_ret)
@@ -676,6 +766,7 @@ static void dcp_v14_split_unbind(struct apple_dcp *dcp)
 {
 	struct dcp_v14_split_slot *s;
 	struct apple_dcp_v14 *owner, *v14;
+	struct dcp_v14_split_slot *split_slots = split_registry(dcp);
 
 	if (!dcp_is_v14_7_external(dcp))
 		return;
@@ -685,16 +776,15 @@ static void dcp_v14_split_unbind(struct apple_dcp *dcp)
 			return;
 		s->unbinding = true;
 		owner = s->owner;
-		for (unsigned int i = 0; i < ARRAY_SIZE(split_slots); i++)
+		for (unsigned int i = 0; i < DCP_V14_SPLIT_UFPS; i++)
 			if (split_slots[i].granted_peer == dcp->index - 1)
 				split_slots[i].granted_peer = -1;
 		s->granted_peer = -1;
 		if (owner && owner->dcp != dcp)
 			owner->split_notify = true;
-		split_close(owner);
+		split_close(owner, owner && owner->dcp != dcp);
 	}
-	if (owner)
-		wait_event(split_unbind_wait, !READ_ONCE(s->owner));
+	wait_event(split_unbind_wait, !READ_ONCE(s->owner) && !READ_ONCE(s->single_attachment));
 	v14 = READ_ONCE(dcp->v14);
 	if (v14) {
 		WRITE_ONCE(v14->split_latched_off, false);
@@ -731,7 +821,7 @@ static enum dcp_v14_split_class split_mode_class(const struct drm_display_mode *
 
 /* Narrow modes remain available after a refused grant or a split failure. */
 static int split_mode_plan(struct apple_dcp *dcp, const struct drm_display_mode *mode,
-			   u64 *generation)
+			   u64 *generation, u64 *attachment)
 {
 	enum dcp_v14_split_class class;
 	struct dcp_v14_split_slot *s;
@@ -740,22 +830,84 @@ static int split_mode_plan(struct apple_dcp *dcp, const struct drm_display_mode 
 		return DCP_V14_SPLIT_SINGLE;
 	guard(mutex)(&split_peer_lock);
 	s = split_slot(dcp);
-	if (split_slot_busy(s))
-		return -EBUSY;
-	if (generation && s && s->owner)
-		*generation = s->owner->split_generation;
-	if (!s || !READ_ONCE(split_modeset))
+	if (!s)
 		return DCP_V14_SPLIT_SINGLE;
-	class = split_mode_class(mode);
-	if (class == DCP_V14_SPLIT_SINGLE)
-		return class;
-	if (class == DCP_V14_SPLIT_DUAL && s->granted_peer >= 0 &&
-	    split_reserve(dcp, s->granted_peer, generation != NULL) >= 0) {
-		if (generation)
-			*generation = s->owner->split_generation;
+	class = split_modeset_for(dcp) ? split_mode_class(mode) : DCP_V14_SPLIT_SINGLE;
+	if ((attachment && s->single_attachment) || s->blocked || s->unbinding ||
+	    (s->owner && (s->owner != dcp->v14 ||
+	     (s->owner->split_closing && (!generation || class != DCP_V14_SPLIT_SINGLE)))))
+		return -EBUSY;
+	if (generation && s->owner)
+		*generation = s->owner->split_generation;
+	if (class == DCP_V14_SPLIT_SINGLE) {
+		if (attachment) {
+			if (s->ending || s->withdrawn || s->routing ||
+			    READ_ONCE(dcp->external_suspended))
+				return -EBUSY;
+			s->single_cancelled = s->owner && s->owner->split_closing &&
+					      !s->owner->split_keep_single;
+			*attachment = s->single_attachment = s->generation;
+		}
 		return class;
 	}
+	if (class == DCP_V14_SPLIT_DUAL && s->granted_peer >= 0) {
+		struct dcp_v14_split_slot *peer = &split_registry(dcp)[s->granted_peer];
+
+		if (s->single_attachment)
+			return -EBUSY;
+		if (split_reserve(dcp, s->granted_peer, generation != NULL) >= 0) {
+			if (generation)
+				*generation = s->owner->split_generation;
+			return class;
+		}
+		if (peer->dcp && peer->single_attachment && !peer->blocked &&
+		    !peer->unbinding && !split_pipe_failed(peer->dcp) &&
+		    dcp->v14 && !READ_ONCE(dcp->v14->split_latched_off) &&
+		    !split_pipe_failed(dcp) &&
+		    s->master == peer->master && s->domain == peer->domain)
+			return -EBUSY;
+	}
 	return -EINVAL;
+}
+
+/* Hold the registry only for the ownership check and publication. */
+static int split_single_commit(struct apple_dcp *dcp, u64 attachment, bool publish)
+{
+	struct dcp_v14_split_slot *s;
+
+	lockdep_assert_held(&dcp->v14->lock);
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (attachment && (!s || s->generation != attachment ||
+	    s->single_attachment != attachment || s->single_cancelled || s->owner || s->ending ||
+	    s->withdrawn || s->blocked || s->unbinding))
+		return -ESTALE;
+	if (publish)
+		dcp_mode_set_valid(&dcp->mode_state, true);
+	return 0;
+}
+
+static void split_single_cancel(struct apple_dcp *dcp)
+{
+	struct dcp_v14_split_slot *s;
+
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (s && s->single_attachment)
+		s->single_cancelled = true;
+}
+
+static void split_single_end(struct apple_dcp *dcp, u64 attachment)
+{
+	struct dcp_v14_split_slot *s;
+
+	if (!attachment)
+		return;
+	guard(mutex)(&split_peer_lock);
+	s = split_slot(dcp);
+	if (s && s->single_attachment == attachment)
+		s->single_attachment = 0;
+	wake_up_all(&split_unbind_wait);
 }
 
 /* Called under MAIN's RPC lock, after settle and before programming. */
@@ -872,11 +1024,14 @@ static int dcp_v14_split_modeset_locked(struct apple_dcp_v14 *m,
 	u8 in361[DCP_V14_A362_IN_LEN] = {}, full[DCP_V14_A362_OUT_LEN];
 	u8 request[DCP_V14_A362_IN_LEN];
 	u32 w = mode->mode.hdisplay / 2;
-	u64 generation = m->description_generation;
+	u64 generation = READ_ONCE(m->description_generation), helper_generation;
 	__le32 two = cpu_to_le32(2), status;
 	int ret;
 
 	lockdep_assert_held(&m->lock);
+	mutex_lock_nested(&h->lock, SINGLE_DEPTH_NESTING);
+	helper_generation = READ_ONCE(h->description_generation);
+	mutex_unlock(&h->lock);
 	ret = dcp_v14_call(m, A(409), &two, sizeof(two), &status, sizeof(status), 0);
 	put_unaligned_le32(mode->timing_mode_id, in361 + 0x70);
 	put_unaligned_le32(mode->color_mode_id, in361 + 0x74);
@@ -910,8 +1065,10 @@ static int dcp_v14_split_modeset_locked(struct apple_dcp_v14 *m,
 	ret = ret ?: m->split_helper_ret;
 	mutex_lock_nested(&h->lock, SINGLE_DEPTH_NESTING);
 	if (!ret && (READ_ONCE(m->split_closing) || READ_ONCE(m->failed) || READ_ONCE(h->failed) ||
-		     generation != m->description_generation))
+		     generation != READ_ONCE(m->description_generation)))
 		ret = -ENOLINK;
+	if (!ret && helper_generation != READ_ONCE(h->description_generation))
+		ret = -EAGAIN;
 	if (!ret) {
 		h->panel_width = m->panel_width = w;
 		h->panel_height = m->panel_height = mode->mode.vdisplay;
