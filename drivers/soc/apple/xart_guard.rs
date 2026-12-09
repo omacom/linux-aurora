@@ -100,9 +100,8 @@ pub(crate) fn decide(level: u8, key: &Key, existed: bool, owned: bool) -> Verdic
 /// create.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rewrite {
-    /// The first unlock of an existing keybag, or a one-time allowance.
-    PolicyChange = 1,
-    /// The creation of Linux's identity keybag.
+    /// The creation of Linux's identity keybag. (1 was a boot-policy-change
+    /// window that nothing opened; it is not reused.)
     KeybagCreate = 2,
 }
 
@@ -114,7 +113,6 @@ static WINDOW_OPEN: Atomic<u32> = Atomic::new(0);
 /// The window open now.
 fn open_window() -> Option<Rewrite> {
     match WINDOW_OPEN.load(Relaxed) {
-        1 => Some(Rewrite::PolicyChange),
         2 => Some(Rewrite::KeybagCreate),
         _ => None,
     }
@@ -141,7 +139,6 @@ impl Rewrite {
     /// The reason as the kernel log gives it.
     pub(crate) fn describe(self) -> &'static str {
         match self {
-            Rewrite::PolicyChange => "for a boot policy change",
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
         }
     }
@@ -171,12 +168,6 @@ pub(crate) enum Unfinished {
     Unguarded,
     /// The list had this many entries.
     Guarded(u64),
-}
-
-/// Keeps the window shut for the rest of the boot: a keybag or ref-key
-/// created this boot is not unlocked under an older policy.
-pub(crate) fn close_policy_window() {
-    WINDOW_STARTED.store(true, Relaxed);
 }
 
 /// Saves `value`, the current value of `key`, before the enclave rewrites
