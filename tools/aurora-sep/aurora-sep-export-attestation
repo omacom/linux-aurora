@@ -7,6 +7,7 @@ request certificate issuance, create a key, or export private key material.
 """
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import json
@@ -23,6 +24,24 @@ EXPORT_ATTESTATION = (2 << 30) | (RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0C
 SYSTEM_HEADER = struct.Struct("=IIII")
 SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
 SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x0D
+SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
+
+
+class MissingIoctl(OSError):
+    """The device rejected one of this tool's ioctls with ENOTTY."""
+
+    def __init__(self, name):
+        super().__init__(errno.ENOTTY, f"the device does not implement {name}")
+        self.ioctl_name = name
+
+
+def _ioctl(fd, request, buffer, name):
+    try:
+        fcntl.ioctl(fd, request, buffer, True)
+    except OSError as error:
+        if error.errno == errno.ENOTTY:
+            raise MissingIoctl(name) from error
+        raise
 
 
 def complete_der(data):
@@ -65,6 +84,8 @@ def decode_system_key_response(response, system_key_type, generation):
     if len(response) != SYSTEM_RESPONSE_SIZE:
         raise ValueError("incorrect system public-key response size")
     version, actual_type, actual_generation, length = SYSTEM_HEADER.unpack_from(response)
+    # The driver echoes the request's selector, so this only catches a
+    # buffer the ioctl did not fill in as this tool expects.
     if (version, actual_type, actual_generation) != (1, system_key_type, generation):
         raise ValueError("incorrect system public-key selector or response version")
     if not 0 < length <= DER_MAX:
@@ -78,14 +99,14 @@ def export(device, include_system_public_keys=False):
     fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
     try:
         response = bytearray(RESPONSE_SIZE)
-        fcntl.ioctl(fd, EXPORT_ATTESTATION, response, True)
+        _ioctl(fd, EXPORT_ATTESTATION, response, "SEP_BIO_EXPORT_ATTESTATION")
         der, point = decode_response(response)
         system_keys = {}
         if include_system_public_keys:
-            for name, system_key_type, generation in [("SIKPub", 1, 1), ("UIKPub", 2, 2)]:
+            for name, system_key_type, generation in SYSTEM_KEYS:
                 public_response = bytearray(SYSTEM_RESPONSE_SIZE)
                 SYSTEM_HEADER.pack_into(public_response, 0, 1, system_key_type, generation, 0)
-                fcntl.ioctl(fd, SYSTEM_PUBLIC_KEY, public_response, True)
+                _ioctl(fd, SYSTEM_PUBLIC_KEY, public_response, "SEP_BIO_SYSTEM_PUBLIC_KEY")
                 system_keys[name] = decode_system_key_response(
                     public_response, system_key_type, generation)
     finally:
@@ -131,9 +152,12 @@ def save_bundle(directory, der, point, system_keys=None):
                 output.flush()
                 os.fsync(output.fileno())
     except BaseException:
+        # Best effort: a cleanup failure must not hide the original error.
         for path in reversed(created):
-            path.unlink()
-        directory.rmdir()
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            directory.rmdir()
         raise
 
 
@@ -148,13 +172,19 @@ def main():
     try:
         if args.output_dir.exists() or args.output_dir.is_symlink():
             raise FileExistsError(errno.EEXIST, "output path already exists", str(args.output_dir))
+        # Check before the export: it unlocks the SEP identity keybag, and a
+        # missing parent would only fail after that work.
+        parent = args.output_dir.absolute().parent
+        if not parent.is_dir():
+            raise FileNotFoundError(errno.ENOENT, "output parent directory does not exist", str(parent))
         der, point, system_keys = export(args.device, args.include_system_public_keys)
         save_bundle(args.output_dir, der, point, system_keys)
+    except MissingIoctl as error:
+        print(f"export failed: {args.device} does not implement {error.ioctl_name} "
+              "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
-        if isinstance(error, OSError) and error.errno == errno.ENOTTY:
-            print("export failed: the running SEP driver lacks the export ioctl", file=sys.stderr)
-        else:
-            print(f"export failed: {error}", file=sys.stderr)
+        print(f"export failed: {error}", file=sys.stderr)
         return 1
     print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")
     return 0

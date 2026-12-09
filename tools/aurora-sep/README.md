@@ -13,9 +13,19 @@ with mode 0600. The command never exports a private key, requests certificate
 issuance, creates a missing ref-key, or replaces an existing output. A persisted
 reference may be loaded read-only when the driver's cache is empty. The DER
 may be an encrypted envelope: it is preserved verbatim after removing SEP
-transport framing. `ENOKEY` means the existing key is unavailable; `ENOTTY`
-means the running module predates this interface. Building a new module does
-not activate the ioctl; do not reload an attached SEP to try it.
+transport framing. `ENOTTY` means the device is not `sep-bio` or the running
+module predates this interface. Building a new module does not activate the
+ioctl; do not reload an attached SEP to try it.
+"Key unavailable" has several errors: `ENOKEY` when no ref-key file or
+identity keybag exists (also when the `refkey_v2` module parameter selects the
+other ref-key file), `EINVAL` when the ref-key file is corrupt, and `EIO`
+when its public point does not match the reference or the enclave refuses.
+
+`/dev/sep-bio` takes one opener at a time: the export fails with `EBUSY`
+while `fprintd` holds it. Its first open in a boot also activates Touch ID,
+and a failed activation keeps the device failing with `EIO` until the next
+boot. Run the export only after the loader service (`aurora-sep.service`)
+has reported the enclave ready, with `fprintd` stopped.
 Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
 UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
 These outputs are opaque `oskgp` public data; the exporter makes no assumption
