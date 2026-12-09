@@ -13,17 +13,19 @@
  *     Rn is never modified and the guest exception handler sees original Rn.
  *  4. Replayed MMIO (userspace clears exit_reason to re-execute the faulting
  *     instruction, and immediate_exit re-entry): Rn is never double-applied.
- *  5. CONSTRAINED UNPREDICTABLE writeback forms with Rt == Rn (both loads and
- *     stores, pre-index and post-index) are rejected cleanly without mutating
- *     Rn.
- *  6. With KVM_CAP_ARM_NISV_TO_USER enabled (as QEMU enables unconditionally),
+ *  5. With KVM_CAP_ARM_NISV_TO_USER enabled (as QEMU enables unconditionally),
  *     decodable single-register load/store-immediate accesses on userspace and
  *     in-kernel (vGICv3) MMIO are emulated with deferred writeback when
- *     emulate_nisv_ldst=Y, while non-decodable NISV instructions (e.g. stp and
- *     Rt == Rn writeback) still exit to userspace with KVM_EXIT_ARM_NISV.
- *  7. Narrow and sign-extending writeback loads (ldrsw, ldrsb, ldrsh into a
- *     W register) and a byte store report the access size and sign-extend
- *     the result as the synthesised syndrome says.
+ *     emulate_nisv_ldst=Y, while non-decodable NISV instructions (stp) still
+ *     exit to userspace with KVM_EXIT_ARM_NISV.
+ *  6. Narrow writeback accesses: sign-extending loads (ldrsw, ldrsb, ldrsh
+ *     into a W register), a zero-extending ldrh into a register whose upper
+ *     bits are set, a byte store and a store of xzr (Rt == 31).
+ *
+ * Writeback forms with Rt == Rn are CONSTRAINED UNPREDICTABLE: a CPU may
+ * UNDEF them, treat them as a NOP or perform the access, so whether one ever
+ * reaches KVM depends on the CPU. KVM refuses to decode them, but this test
+ * does not exercise them.
  *
  * The test needs the kvm.emulate_nisv_ldst module parameter and skips when it
  * is absent or N. It creates its own vGICv3 where needed, so the library's
@@ -251,6 +253,10 @@ static void guest_inkernel_vgic(void)
 	register u64 base asm("x19") = GICD_BASE_GPA;
 	register u32 typer1 asm("w20");
 	register u32 typer2 asm("w21");
+	u32 plain;
+
+	/* No writeback: a valid syndrome, decoded by the CPU, not by KVM. */
+	plain = READ_ONCE(*(volatile u32 *)(GICD_BASE_GPA + GICD_TYPER));
 
 	/* Pre-index: reads GICD_BASE_GPA + GICD_TYPER (0x4), x19 -> +4 */
 	asm volatile("ldr w20, [x19, #4]!"
@@ -262,7 +268,8 @@ static void guest_inkernel_vgic(void)
 		     : "+r"(base), "=r"(typer2) :: "memory");
 	GUEST_SYNC_ARGS(0, base, typer2, 0, 0);
 
-	GUEST_ASSERT_EQ(typer1, typer2);
+	GUEST_ASSERT_EQ(typer1, plain);
+	GUEST_ASSERT_EQ(typer2, plain);
 	GUEST_DONE();
 }
 
@@ -426,61 +433,9 @@ static void test_replay_single_writeback(void)
 	ksft_test_result_pass("replay_single_writeback\n");
 }
 
-/* --- 6. Writeback with Rt == Rn rejected (loads & stores, pre & post) --- */
+/* --- 5. KVM_CAP_ARM_NISV_TO_USER with emulate_nisv_ldst=Y --- */
 
-static void guest_rt_eq_rn_str_pre(void)
-{
-	register u64 base asm("x19") = MMIO_ADDR;
-
-	/* .inst 0xf8008e73 = str x19, [x19, #8]! */
-	asm volatile(".inst 0xf8008e73" : "+r"(base) :: "memory");
-	GUEST_FAIL("CONSTRAINED UNPREDICTABLE str x19, [x19, #8]! must not retire");
-}
-
-static void guest_rt_eq_rn_str_post(void)
-{
-	register u64 base asm("x19") = MMIO_ADDR;
-
-	/* .inst 0xf8008673 = str x19, [x19], #8 */
-	asm volatile(".inst 0xf8008673" : "+r"(base) :: "memory");
-	GUEST_FAIL("CONSTRAINED UNPREDICTABLE str x19, [x19], #8 must not retire");
-}
-
-static void guest_rt_eq_rn_ldr_pre(void)
-{
-	register u64 base asm("x19") = MMIO_ADDR;
-
-	/* .inst 0xf8408e73 = ldr x19, [x19, #8]! */
-	asm volatile(".inst 0xf8408e73" : "+r"(base) :: "memory");
-	GUEST_FAIL("CONSTRAINED UNPREDICTABLE ldr x19, [x19, #8]! must not retire");
-}
-
-static void guest_rt_eq_rn_ldr_post(void)
-{
-	register u64 base asm("x19") = MMIO_ADDR;
-
-	/* .inst 0xf8408673 = ldr x19, [x19], #8 */
-	asm volatile(".inst 0xf8408673" : "+r"(base) :: "memory");
-	GUEST_FAIL("CONSTRAINED UNPREDICTABLE ldr x19, [x19], #8 must not retire");
-}
-
-static void run_rt_eq_rn_case(void *guest_fn, const char *name)
-{
-	struct kvm_vcpu *vcpu;
-	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_fn,
-					   unexpected_dabt_handler);
-
-	TEST_ASSERT(_vcpu_run(vcpu) == -1 && errno == ENOSYS,
-		    "%s: expected -ENOSYS", name);
-	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
-
-	kvm_vm_free(vm);
-	ksft_test_result_pass("%s\n", name);
-}
-
-/* --- 7. KVM_CAP_ARM_NISV_TO_USER with emulate_nisv_ldst=Y --- */
-
-extern char nisv_stp_insn, nisv_rt_eq_rn_insn;
+extern char nisv_stp_insn;
 
 static void guest_nisv_to_user_mmio(void)
 {
@@ -541,24 +496,6 @@ static void guest_nisv_to_user_stp(void)
 	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV for stp, not silent emulation");
 }
 
-static void guest_nisv_to_user_rt_eq_rn(void)
-{
-	register u64 base asm("x19") = MMIO_ADDR;
-
-	WRITE_ONCE(expected_abort_pc, (u64)&nisv_rt_eq_rn_insn);
-	WRITE_ONCE(expected_abort_x19, MMIO_ADDR);
-
-	/*
-	 * .inst 0xf8008e73 = str x19, [x19, #8]!
-	 * Rejected as CONSTRAINED UNPREDICTABLE (Rt == Rn with writeback), so
-	 * it still exits to userspace via KVM_EXIT_ARM_NISV.
-	 */
-	asm volatile("nisv_rt_eq_rn_insn:\n\t"
-		     ".inst 0xf8008e73\n\t"
-		     : "+r"(base) :: "memory");
-	GUEST_FAIL("Expected KVM_EXIT_ARM_NISV for Rt == Rn writeback");
-}
-
 static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
 				      u64 expect_ipa)
 {
@@ -572,9 +509,9 @@ static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
 	vcpu_run(vcpu);
 	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
 	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, expect_ipa);
-	/* No synthesised syndrome may leak into the NISV exit. */
-	TEST_ASSERT(!(run->arm_nisv.esr_iss & ESR_ELx_ISV),
-		    "ISV set in KVM_EXIT_ARM_NISV syndrome: 0x%llx",
+	/* The hardware syndrome reaches userspace: a store has WnR set. */
+	TEST_ASSERT(run->arm_nisv.esr_iss & ESR_ELx_WNR,
+		    "WnR clear in KVM_EXIT_ARM_NISV syndrome for a store: 0x%llx",
 		    run->arm_nisv.esr_iss);
 	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
 
@@ -647,12 +584,9 @@ static void test_nisv_to_user_interaction(void)
 	run_nisv_to_user_fallback(guest_nisv_to_user_stp,
 				  "nisv_to_user_fallback_stp",
 				  MMIO_ADDR + MMIO_STRIDE_OFF);
-	run_nisv_to_user_fallback(guest_nisv_to_user_rt_eq_rn,
-				  "nisv_to_user_fallback_rt_eq_rn",
-				  MMIO_ADDR + 8);
 }
 
-/* --- 7. Narrow and sign-extending writeback accesses --- */
+/* --- 6. Narrow writeback accesses --- */
 
 static void guest_narrow_sign_ext(void)
 {
@@ -680,6 +614,17 @@ static void guest_narrow_sign_ext(void)
 		     : "+r"(base) : "r"(val) : "memory");
 	GUEST_SYNC_ARGS(0, base, val, 0, 0);
 
+	/* ldrh pre-index (+8) zero-extends over set upper bits, x19 -> +8 */
+	val = ~0ULL;
+	asm volatile("ldrh w20, [x19, #8]!"
+		     : "+r"(base), "+r"(val) :: "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	/* str xzr post-index (-8): writes 8 zero bytes at +8, x19 -> MMIO_ADDR */
+	asm volatile("str xzr, [x19], #-8"
+		     : "+r"(base) :: "memory");
+	GUEST_SYNC_ARGS(0, base, 0, 0, 0);
+
 	GUEST_DONE();
 }
 
@@ -704,6 +649,7 @@ static void test_narrow_sign_ext_userspace(void)
 	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_narrow_sign_ext,
 					   unexpected_dabt_handler);
 	struct kvm_run *run = vcpu->run;
+	u64 stored = ~0ULL;
 
 	expect_narrow_read(vcpu, MMIO_ADDR + 4, 4, MMIO_ADDR, 0x80000001ULL);
 	expect_ucall_sync2(vcpu, MMIO_ADDR + 4, 0xffffffff80000001ULL);
@@ -724,6 +670,19 @@ static void test_narrow_sign_ext_userspace(void)
 	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR + 8);
 	expect_ucall_sync2(vcpu, MMIO_ADDR, 0xa5);
 
+	expect_narrow_read(vcpu, MMIO_ADDR + 8, 2, MMIO_ADDR, 0x8001ULL);
+	expect_ucall_sync2(vcpu, MMIO_ADDR + 8, 0x8001ULL);
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(run->mmio.is_write, "Expected MMIO write");
+	TEST_ASSERT_EQ(run->mmio.phys_addr, MMIO_ADDR + 8);
+	TEST_ASSERT_EQ(run->mmio.len, 8);
+	memcpy(&stored, run->mmio.data, 8);
+	TEST_ASSERT_EQ(stored, 0);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR + 8);
+	expect_ucall_sync2(vcpu, MMIO_ADDR, 0);
+
 	expect_ucall_done(vcpu);
 	kvm_vm_free(vm);
 	ksft_test_result_pass("narrow_sign_ext_userspace\n");
@@ -739,7 +698,7 @@ int main(void)
 	test_disable_default_vgic();
 
 	ksft_print_header();
-	ksft_set_plan(15);
+	ksft_set_plan(10);
 
 	test_pre_index_userspace();
 	test_post_index_userspace();
@@ -749,10 +708,6 @@ int main(void)
 	run_abort_case(guest_abort_post, "abort_post_index_no_wb",
 		       MMIO_ADDR, false);
 	test_replay_single_writeback();
-	run_rt_eq_rn_case(guest_rt_eq_rn_str_pre, "rt_eq_rn_str_pre_rejected");
-	run_rt_eq_rn_case(guest_rt_eq_rn_str_post, "rt_eq_rn_str_post_rejected");
-	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_pre, "rt_eq_rn_ldr_pre_rejected");
-	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_post, "rt_eq_rn_ldr_post_rejected");
 	test_nisv_to_user_interaction();
 	test_narrow_sign_ext_userspace();
 
