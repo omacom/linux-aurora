@@ -21,6 +21,13 @@
  *     in-kernel (vGICv3) MMIO are emulated with deferred writeback when
  *     emulate_nisv_ldst=Y, while non-decodable NISV instructions (e.g. stp and
  *     Rt == Rn writeback) still exit to userspace with KVM_EXIT_ARM_NISV.
+ *  7. Narrow and sign-extending writeback loads (ldrsw, ldrsb, ldrsh into a
+ *     W register) and a byte store report the access size and sign-extend
+ *     the result as the synthesised syndrome says.
+ *
+ * The test needs the kvm.emulate_nisv_ldst module parameter and skips when it
+ * is absent or N. It creates its own vGICv3 where needed, so the library's
+ * default vGIC is disabled.
  */
 
 #include <errno.h>
@@ -407,7 +414,7 @@ static void test_replay_single_writeback(void)
 	/* Complete load with immediate_exit=1 first to test idempotent return */
 	memcpy(run->mmio.data, &load_val, 8);
 	run->immediate_exit = 1;
-	TEST_ASSERT(_vcpu_run(vcpu) == -1 && errno == EINTR,
+	TEST_ASSERT(__vcpu_run(vcpu) == -1 && errno == EINTR,
 		    "Expected EINTR with immediate_exit");
 	run->immediate_exit = 0;
 
@@ -565,6 +572,10 @@ static void run_nisv_to_user_fallback(void *guest_fn, const char *name,
 	vcpu_run(vcpu);
 	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_ARM_NISV);
 	TEST_ASSERT_EQ(run->arm_nisv.fault_ipa, expect_ipa);
+	/* No synthesised syndrome may leak into the NISV exit. */
+	TEST_ASSERT(!(run->arm_nisv.esr_iss & ESR_ELx_ISV),
+		    "ISV set in KVM_EXIT_ARM_NISV syndrome: 0x%llx",
+		    run->arm_nisv.esr_iss);
 	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR);
 
 	vcpu_inject_sea(vcpu);
@@ -641,10 +652,94 @@ static void test_nisv_to_user_interaction(void)
 				  MMIO_ADDR + 8);
 }
 
+/* --- 7. Narrow and sign-extending writeback accesses --- */
+
+static void guest_narrow_sign_ext(void)
+{
+	register u64 base asm("x19") = MMIO_ADDR;
+	register u64 val asm("x20");
+
+	/* ldrsw pre-index (+4): reads 4 bytes at +4, x19 -> +4 */
+	asm volatile("ldrsw x20, [x19, #4]!"
+		     : "+r"(base), "=r"(val) :: "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	/* ldrsb post-index (+2): reads 1 byte at +4, x19 -> +6 */
+	asm volatile("ldrsb x20, [x19], #2"
+		     : "+r"(base), "=r"(val) :: "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	/* ldrsh into W, pre-index (+2): reads 2 bytes at +8, x19 -> +8 */
+	asm volatile("ldrsh w20, [x19, #2]!"
+		     : "+r"(base), "=r"(val) :: "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	/* strb post-index (-8): writes 1 byte at +8, x19 -> MMIO_ADDR */
+	val = 0xa5;
+	asm volatile("strb w20, [x19], #-8"
+		     : "+r"(base) : "r"(val) : "memory");
+	GUEST_SYNC_ARGS(0, base, val, 0, 0);
+
+	GUEST_DONE();
+}
+
+static void expect_narrow_read(struct kvm_vcpu *vcpu, u64 ipa, u32 len,
+			       u64 base_before, u64 data)
+{
+	struct kvm_run *run = vcpu->run;
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(!run->mmio.is_write, "Expected MMIO read");
+	TEST_ASSERT_EQ(run->mmio.phys_addr, ipa);
+	TEST_ASSERT_EQ(run->mmio.len, len);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), base_before);
+	memset(run->mmio.data, 0, sizeof(run->mmio.data));
+	memcpy(run->mmio.data, &data, len);
+}
+
+static void test_narrow_sign_ext_userspace(void)
+{
+	struct kvm_vcpu *vcpu;
+	struct kvm_vm *vm = vm_create_mmio(&vcpu, guest_narrow_sign_ext,
+					   unexpected_dabt_handler);
+	struct kvm_run *run = vcpu->run;
+
+	expect_narrow_read(vcpu, MMIO_ADDR + 4, 4, MMIO_ADDR, 0x80000001ULL);
+	expect_ucall_sync2(vcpu, MMIO_ADDR + 4, 0xffffffff80000001ULL);
+
+	expect_narrow_read(vcpu, MMIO_ADDR + 4, 1, MMIO_ADDR + 4, 0x80ULL);
+	expect_ucall_sync2(vcpu, MMIO_ADDR + 6, 0xffffffffffffff80ULL);
+
+	/* A W destination is sign-extended to 32 bits, then zero-extended. */
+	expect_narrow_read(vcpu, MMIO_ADDR + 8, 2, MMIO_ADDR + 6, 0x8001ULL);
+	expect_ucall_sync2(vcpu, MMIO_ADDR + 8, 0xffff8001ULL);
+
+	vcpu_run(vcpu);
+	TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MMIO);
+	TEST_ASSERT(run->mmio.is_write, "Expected MMIO write");
+	TEST_ASSERT_EQ(run->mmio.phys_addr, MMIO_ADDR + 8);
+	TEST_ASSERT_EQ(run->mmio.len, 1);
+	TEST_ASSERT_EQ(run->mmio.data[0], 0xa5);
+	TEST_ASSERT_EQ(vcpu_get_x(vcpu, 19), MMIO_ADDR + 8);
+	expect_ucall_sync2(vcpu, MMIO_ADDR, 0xa5);
+
+	expect_ucall_done(vcpu);
+	kvm_vm_free(vm);
+	ksft_test_result_pass("narrow_sign_ext_userspace\n");
+}
+
 int main(void)
 {
+	/*
+	 * Without the parameter (an unpatched kernel) or with it off, these
+	 * writeback forms exit as NISV, which this test does not expect.
+	 */
+	TEST_REQUIRE(get_kvm_param_bool("emulate_nisv_ldst"));
+	test_disable_default_vgic();
+
 	ksft_print_header();
-	ksft_set_plan(14);
+	ksft_set_plan(15);
 
 	test_pre_index_userspace();
 	test_post_index_userspace();
@@ -659,6 +754,7 @@ int main(void)
 	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_pre, "rt_eq_rn_ldr_pre_rejected");
 	run_rt_eq_rn_case(guest_rt_eq_rn_ldr_post, "rt_eq_rn_ldr_post_rejected");
 	test_nisv_to_user_interaction();
+	test_narrow_sign_ext_userspace();
 
 	ksft_finished();
 }
