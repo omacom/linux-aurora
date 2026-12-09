@@ -6,6 +6,7 @@
 
 #include <linux/kvm_host.h>
 #include <asm/kvm_emulate.h>
+#include <asm/kvm_nested.h>
 #include <trace/events/kvm.h>
 
 #include "trace.h"
@@ -172,10 +173,35 @@ MODULE_PARM_DESC(emulate_nisv_ldst,
  * ISS so the regular MMIO path (in-kernel devices or userspace) handles the
  * access. Anything else keeps the previous behaviour.
  */
+
+/*
+ * Translate the faulting PC to an IPA with KVM's software stage-1 walker.
+ * Only the address is wanted, so permissions (execute-only, PAN, POE) are
+ * ignored. The walk reads the guest's tables through the memslots, so a
+ * table page that the host has unmapped at stage 2 still translates; the
+ * walk only fails if the guest's own tables don't map the PC. Called with
+ * kvm->srcu held, from io_mem_abort().
+ */
+static bool kvm_nisv_insn_ipa(struct kvm_vcpu *vcpu, u64 *ipa)
+{
+	struct s1_walk_info wi = {
+		.regime	= TR_EL10,
+		.as_el0	= (*vcpu_cpsr(vcpu) & PSR_MODE_MASK) == PSR_MODE_EL0t,
+		.pan	= false,
+	};
+	struct s1_walk_result wr = {};
+
+	if (__kvm_translate_va(vcpu, &wi, &wr, *vcpu_pc(vcpu)) || wr.failed)
+		return false;
+
+	*ipa = wr.pa;
+	return true;
+}
+
 static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 {
 	struct kvm_vcpu_fault_info *fault = &vcpu->arch.fault;
-	u64 par = fault->insn_par, ipa, base, addr, iss;
+	u64 ipa, base, addr, iss;
 	unsigned int size, opc, rt, rn, idx = 0;
 	bool store, sign, sf, wb = false, post_idx = false;
 	s64 off;
@@ -183,16 +209,17 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	u32 insn;
 
 	/*
-	 * In a nested context the AT in __get_fault_insn_par() returns an L2
-	 * IPA, which kvm_read_guest() would treat as an L1 IPA: don't decode.
+	 * Nested virt is left alone: the walk below covers the EL1&0 regime
+	 * of a non-nested guest only. S1PTW aborts are on the guest's tables,
+	 * never on MMIO data.
 	 */
-	if (!emulate_nisv_ldst || (par & SYS_PAR_EL1_F) ||
-	    is_nested_ctxt(vcpu) || vcpu_mode_is_32bit(vcpu) ||
-	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV)))
+	if (!emulate_nisv_ldst || vcpu_has_nv(vcpu) ||
+	    vcpu_mode_is_32bit(vcpu) ||
+	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV | ESR_ELx_S1PTW)))
 		return false;
 
-	ipa = (par & SYS_PAR_EL1_PA) | (*vcpu_pc(vcpu) & GENMASK_ULL(11, 0));
-	if (kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
+	if (!kvm_nisv_insn_ipa(vcpu, &ipa) ||
+	    kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
 		return false;
 	insn = le32_to_cpu(raw);
 

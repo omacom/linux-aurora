@@ -443,12 +443,7 @@ static inline void ___deactivate_traps(struct kvm_vcpu *vcpu)
 
 static inline bool __populate_fault_info(struct kvm_vcpu *vcpu)
 {
-	if (!__get_fault_info(vcpu->arch.fault.esr_el2, &vcpu->arch.fault))
-		return false;
-
-	/* Only a guest's own aborts are decoded, never the host's (pKVM). */
-	__get_fault_insn_par(&vcpu->arch.fault);
-	return true;
+	return __get_fault_info(vcpu->arch.fault.esr_el2, &vcpu->arch.fault);
 }
 
 static inline bool kvm_hyp_handle_mops(struct kvm_vcpu *vcpu, u64 *exit_code)
