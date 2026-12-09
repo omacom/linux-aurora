@@ -111,6 +111,20 @@ enum dcp_fabric_wiring {
 enum dcp_fabric_wiring dcp_fabric_wiring(bool dpin0, bool dpin1, bool legacy,
 					 unsigned int endpoints);
 bool dcp_fabric_t6020_flow(bool usb4, bool soc_support, bool connector_wired);
+
+/*
+ * What a DP-alt mode update does with a port's pipeline on processors that
+ * can be fewer than the USB-C ports (@gated: desktop 26.x, firmware 27 and
+ * 14.7 native external pipes): only a port whose sink asserts HPD holds one.
+ */
+enum dcp_fabric_hpd_step {
+	DCP_FABRIC_HPD_ROUTE,	/* route, or keep routing, the port */
+	DCP_FABRIC_HPD_SKIP,	/* no sink: take no pipeline for it */
+	DCP_FABRIC_HPD_RELEASE,	/* the sink left: give its pipeline back */
+};
+
+enum dcp_fabric_hpd_step dcp_fabric_hpd_step(bool gated, bool owned, bool tunnel,
+					     bool hpd);
 /*
  * T6030's even external sources feed DP IN0/1 through DPTX PCLK1/2. Keep this
  * pure policy helper independent of OF/PHY header dependencies. The fabric
@@ -128,6 +142,18 @@ static inline int dcp_fabric_t6030_pclk(unsigned int source, unsigned int dpin)
 static inline int dcp_fabric_t6031_pclk(unsigned int source, unsigned int dpin)
 {
 	return dpin < 2 && source < 8 && !(source & 1) ? (int)dpin : -EOPNOTSUPP;
+}
+
+/*
+ * The T6030/T6031 external processors sit on unit 0 of the ATC display
+ * crossbars, whose selector is 2 * endpoint + unit
+ * (AppleATCDPXBAR::getMuxSelector): an odd state or one past the four
+ * endpoints feeds another processor's second link, and its DPTX port then
+ * times out on HPD and link training.
+ */
+static inline bool dcp_fabric_unit0_mux_valid(u32 index)
+{
+	return index < 8 && !(index & 1);
 }
 
 /* Which tunnel pixel clock sources a SoC has (dcp_fabric_tunnel_clock_blocked()). */

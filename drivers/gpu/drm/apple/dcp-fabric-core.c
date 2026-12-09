@@ -26,6 +26,16 @@ bool dcp_fabric_t6020_flow(bool usb4, bool soc_support, bool connector_wired)
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_t6020_flow);
 
+/* A Thunderbolt/USB4 tunnel's HPD is its own path's (DP IN events). */
+enum dcp_fabric_hpd_step dcp_fabric_hpd_step(bool gated, bool owned, bool tunnel,
+					     bool hpd)
+{
+	if (!gated || hpd || tunnel)
+		return DCP_FABRIC_HPD_ROUTE;
+	return owned ? DCP_FABRIC_HPD_RELEASE : DCP_FABRIC_HPD_SKIP;
+}
+EXPORT_SYMBOL_GPL(dcp_fabric_hpd_step);
+
 u8 dcp_fabric_tunnel_clock_blocked(enum dcp_fabric_pclk_map map, unsigned int source)
 {
 	switch (map) {

@@ -2052,6 +2052,58 @@ static void fabric_t6030_clock_routes_test(struct kunit *test)
 }
 
 /*
+ * #605 HPD gating, which 14.7 native external pipes (T6030, T6031) now share
+ * with desktop 26.x and firmware 27: a DP-alt port without a sink takes no
+ * pipeline, and one whose sink left gives its pipeline back. Ungated
+ * processors and tunnels route as before, whatever HPD says.
+ */
+static void fabric_hpd_step_test(struct kunit *test)
+{
+	unsigned int owned, tunnel;
+
+	for (owned = 0; owned < 2; owned++) {
+		for (tunnel = 0; tunnel < 2; tunnel++) {
+			/* not gated: HPD never changes routing */
+			KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(false, owned, tunnel, false),
+					DCP_FABRIC_HPD_ROUTE);
+			KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(false, owned, tunnel, true),
+					DCP_FABRIC_HPD_ROUTE);
+			/* a sink is present: route */
+			KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(true, owned, tunnel, true),
+					DCP_FABRIC_HPD_ROUTE);
+		}
+		/* a tunnel's HPD comes through its DP IN events */
+		KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(true, owned, true, false),
+				DCP_FABRIC_HPD_ROUTE);
+	}
+	/* a dock or cable without a display holds no pipeline */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(true, false, false, false),
+			DCP_FABRIC_HPD_SKIP);
+	/* the monitor behind a dock left: the pipeline goes back */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_hpd_step(true, true, false, false),
+			DCP_FABRIC_HPD_RELEASE);
+}
+
+/*
+ * The probe guard of the T6030/T6031 dcpexts: their unit-0 crossbar states
+ * are 2 * endpoint, so the stale <1 1 1>..<3 3 3> J516C values are refused.
+ */
+static void fabric_unit0_mux_test(struct kunit *test)
+{
+	u32 index;
+
+	for (index = 0; index < 16; index++)
+		KUNIT_EXPECT_EQ(test, dcp_fabric_unit0_mux_valid(index),
+				index == 0 || index == 2 || index == 4 || index == 6);
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_unit0_mux_valid(U32_MAX));
+	KUNIT_EXPECT_FALSE(test, dcp_fabric_unit0_mux_valid(U32_MAX - 1));
+	/* every unit-0 selector has a T6031 tunnel clock */
+	for (index = 0; index < 8; index++)
+		KUNIT_EXPECT_EQ(test, dcp_fabric_unit0_mux_valid(index),
+				dcp_fabric_t6031_pclk(index, 0) == 0);
+}
+
+/*
  * T6031: dcpext0..3 are unit-0 crossbar sources 0, 2, 4, 6 (2 * endpoint),
  * each on DP IN 0/1. Odd sources, sources >= 8 and DP IN >= 2 have no tunnel
  * pixel clock, and T6030 keeps its {0, 2} ceiling.
@@ -2699,6 +2751,8 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
 	KUNIT_CASE(fabric_t6031_clock_sources_test),
+	KUNIT_CASE(fabric_hpd_step_test),
+	KUNIT_CASE(fabric_unit0_mux_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),

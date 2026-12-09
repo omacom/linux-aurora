@@ -66,6 +66,9 @@ struct apple_dcp_typec_route {
 int dcp_typec_phy_on(struct apple_dcp *dcp);
 bool dcp_is_typec_output(struct apple_dcp *dcp);
 bool dcp_is_usb4_output(struct apple_dcp *dcp);
+int dcp_check_unit0_mux(struct device *dev, const struct device_node *np,
+			const char *prop, u32 index);
+int dcp_validate_unit0_mux_indices(struct device *dev);
 bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
 /* The fixed HDMI output, not lent to a Type-C display, has HPD high. */
 bool dcp_hdmi_port_attached(struct apple_dcp *dcp);

@@ -211,6 +211,56 @@ bool dcp_is_usb4_output(struct apple_dcp *dcp)
 }
 
 /*
+ * Refuse a T6030/T6031 external processor whose crossbar state @index (from
+ * @prop of @np) is not a unit-0 selector: 0, 2, 4 or 6 (see
+ * dcp_fabric_unit0_mux_valid()). Other processors are not checked.
+ */
+int dcp_check_unit0_mux(struct device *dev, const struct device_node *np,
+			const char *prop, u32 index)
+{
+	if (!of_device_is_compatible(np, "apple,t6030-dcpext") &&
+	    !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return 0;
+	if (dcp_fabric_unit0_mux_valid(index))
+		return 0;
+	return dev_err_probe(dev, -EINVAL,
+			     "%pOF: %s %u is not a unit-0 crossbar selector (2 * endpoint: 0, 2, 4 or 6)\n",
+			     np, prop, index);
+}
+
+int dcp_validate_unit0_mux_indices(struct device *dev)
+{
+	const struct device_node *np = dev->of_node;
+	u32 index;
+	int count, i, ret;
+
+	if (!of_device_is_compatible(np, "apple,t6030-dcpext") &&
+	    !of_device_is_compatible(np, "apple,t6031-dcpext"))
+		return 0;
+
+	if (!of_property_read_u32(np, "mux-index", &index)) {
+		ret = dcp_check_unit0_mux(dev, np, "mux-index", index);
+		if (ret)
+			return ret;
+	}
+
+	count = of_property_count_u32_elems(np, "apple,typec-mux-indices");
+	if (count <= 0)
+		return 0;
+
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_u32_index(np, "apple,typec-mux-indices", i, &index);
+		if (ret)
+			return ret;
+		ret = dcp_check_unit0_mux(dev, np, "apple,typec-mux-indices", index);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
  * T6031 (M3 Max) has the T6030 (M3 Pro) DP IN clock path: the same
  * T8122-generation ATC PHYs and T6030 external processors.
  */
@@ -2026,6 +2076,19 @@ static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
 	return -ENOSPC;
 }
 
+/*
+ * Desktop 26.x, firmware 27, and 14.7 native external pipes (T6030, T6031)
+ * can have fewer Type-C pipelines than USB-C ports: only a port with a sink
+ * (HPD) holds one, see dcp_fabric_hpd_step().
+ */
+static bool dcp_typec_hpd_gated(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	       dcp_is_v14_7_external(dcp) ||
+	       dcp_t6041_ext_v27(dcp) ||
+	       dcp_t8142_ext(dcp);
+}
+
 static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
@@ -2105,16 +2168,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
-		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-		    dcp_t6041_ext_v27(dcp) ||
-		    dcp_t8142_ext(dcp)) {
+		if (dcp_fabric_hpd_step(dcp_typec_hpd_gated(dcp), true, false, hpd) ==
+		    DCP_FABRIC_HPD_RELEASE) {
 			port->preferred_route = port->owner;
 			port->hpd = false;
 			/*
@@ -2234,14 +2296,14 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	}
 
 	/*
-	 * Desktop 26.x has one Type-C pipeline: only a port with a sink (HPD)
-	 * takes it. A dock or cable in DP alt mode without a display behind it
-	 * would otherwise hold it against the port that has one.
+	 * Desktop 26.x, firmware 27, and 14.7 native external pipes can have
+	 * fewer Type-C pipelines than USB-C ports: only a port with a sink
+	 * (HPD) takes one. A dock or cable in DP alt mode without a display
+	 * behind it would otherwise hold a pipeline against a port that has
+	 * one.
 	 */
-	if (!port->owner && !hpd &&
-	    (route->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	     dcp_t6041_ext_v27(route->dcp) ||
-	     dcp_t8142_ext(route->dcp))) {
+	if (dcp_fabric_hpd_step(dcp_typec_hpd_gated(route->dcp), !!port->owner, false,
+				hpd) == DCP_FABRIC_HPD_SKIP) {
 		port->applied_valid = true;
 		return 0;
 	}
@@ -5007,6 +5069,10 @@ static int dcp_register_typec_routes_present(void *data)
 		if (ret)
 			return dev_err_probe(dev, ret, "%pOF: missing crossbar state\n",
 					     route_np);
+		ret = dcp_check_unit0_mux(dev, dev->of_node, "apple,typec-mux-indices",
+					  route->mux_index);
+		if (ret)
+			return ret;
 
 		/* A route for USB4 DP tunnels only is never given a DP-alt stream. */
 		route->core.tunnel_only =
