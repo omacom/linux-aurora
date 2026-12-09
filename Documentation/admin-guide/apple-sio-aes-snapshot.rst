@@ -62,9 +62,8 @@ establish that a hardware key, transform, or higher-level operation works.
 No key material is read or returned. This is a diagnostic debugfs format,
 not a stable userspace API.
 
-The separately named driver does not replace or modify any existing AES
-driver draft. Only one driver may bind the same AES device; do not enable
-another driver claiming ``apple,t6000-aes`` in the diagnostic build.
+Only one driver may bind the same AES device; do not enable another driver
+claiming ``apple,t6000-aes`` in the diagnostic build.
 
 Build review
 ============

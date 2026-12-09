@@ -94,7 +94,6 @@ config APPLE_SIO_AES_SNAPSHOT
 	tristate "Apple T6000 AES powered-state diagnostic snapshot"
 	depends on OF && PM && DEBUG_FS
 	depends on APPLE_DART && APPLE_PMGR_PWRSTATE
-	depends on APPLE_SIO_AES = n
 	help
 	  Cache the readiness and shared key-disable bits of a verified
 	  revision-3 T6000 SIO AES device during a powered probe. The device
