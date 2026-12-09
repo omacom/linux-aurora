@@ -197,7 +197,7 @@ pub(crate) const CONFIG: Config = Config {
     firmware: &[
         FirmwareBuild {
             name: "macOS 14.7 stub firmware (iBoot-10151.140.19.700.2), J516C",
-            machine: None,
+            machine: Some(kernel::c_str!("apple,j516c")),
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
@@ -210,7 +210,7 @@ pub(crate) const CONFIG: Config = Config {
         },
         FirmwareBuild {
             name: "macOS 14.8 stub firmware, J516C",
-            machine: None,
+            machine: Some(kernel::c_str!("apple,j516c")),
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
@@ -219,6 +219,55 @@ pub(crate) const CONFIG: Config = Config {
                 0x1b, 0xf2, 0xfd, 0x34, 0x76, 0xbe, 0xfe, 0x73, 0x6b, 0xc2, 0xc0, 0x70, 0xba,
                 0xd4, 0x5f, 0x8b, 0xe3, 0x6b, 0x68, 0xcd, 0x11, 0xbc, 0xff, 0x16, 0xc9, 0x02,
                 0x9d, 0x6b, 0xcd, 0xa0, 0x26, 0xcf,
+            ],
+        },
+        // Two J516Cs (iBoot2 iBoot-10151.140.19.700.2, OS firmware 14.7; iBoot1 mBoot-20457.1.29
+        // and mBoot-20457.41.3) load this TEXT. On the second, 10 boots, glxinfo on the M3 Max
+        // renderer and a GLES compute job with no mismatches, no GPU faults (#289).
+        FirmwareBuild {
+            name: "J516C stub firmware, TEXT 125f0497 (seen with iBoot-10151.140.19.700.2)",
+            machine: Some(kernel::c_str!("apple,j516c")),
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: &[],
+            text_sha256: [
+                0x12, 0x5f, 0x04, 0x97, 0xc7, 0x90, 0x4f, 0xde, 0x87, 0xb0, 0x5a, 0x92, 0x64,
+                0xa8, 0x8c, 0xf0, 0x3b, 0xdb, 0x35, 0x72, 0xa1, 0x71, 0x5c, 0xec, 0x91, 0xbd,
+                0x0f, 0x9b, 0x78, 0x24, 0x55, 0x44,
+            ],
+        },
+        // Measured by the normal driver on J514C's 14.7 boot chain (system
+        // firmware 26.5.2). Short native GL/Vulkan and normal-login checks passed;
+        // power/thermal qualification remains open. Exact board identity is required.
+        FirmwareBuild {
+            name: "J514C macOS 14.7 boot-chain firmware",
+            machine: Some(kernel::c_str!("apple,j514c")),
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: &[],
+            text_sha256: [
+                0x66, 0x99, 0x13, 0xfb, 0xa2, 0x73, 0x6e, 0x4b, 0x8f, 0x8a, 0x0f, 0x81,
+                0xea, 0xdc, 0x5a, 0xc0, 0x0c, 0x9d, 0xc5, 0x1f, 0xdd, 0x4c, 0x9d, 0x37,
+                0x70, 0xc6, 0x6d, 0x2b, 0x0a, 0x1e, 0x87, 0x86,
+            ],
+        },
+        // The same TEXT as the J516C row above, on one J514C (OS firmware 14.7, system firmware
+        // 26.6.2). With `g15_accept_text_prefix`, 3 boots with the GPU up; OpenGL 4.6 accelerated
+        // and no asahi-g15 errors on the one checked; idle only. Exact board identity is
+        // required; Vulkan, load and power/thermal qualification remain open.
+        FirmwareBuild {
+            name: "J514C stub firmware, TEXT 125f0497",
+            machine: Some(kernel::c_str!("apple,j514c")),
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: &[],
+            text_sha256: [
+                0x12, 0x5f, 0x04, 0x97, 0xc7, 0x90, 0x4f, 0xde, 0x87, 0xb0, 0x5a, 0x92, 0x64,
+                0xa8, 0x8c, 0xf0, 0x3b, 0xdb, 0x35, 0x72, 0xa1, 0x71, 0x5c, 0xec, 0x91, 0xbd,
+                0x0f, 0x9b, 0x78, 0x24, 0x55, 0x44,
             ],
         },
         FirmwareBuild {
