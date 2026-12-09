@@ -58,8 +58,8 @@ static void apple_aes_snapshot_remove_debugfs(void *directory)
 }
 
 static void __iomem *apple_aes_snapshot_map(struct platform_device *pdev,
-					  unsigned int index, const char *name,
-					  resource_size_t expected_size)
+					    unsigned int index, const char *name,
+					    resource_size_t expected_size)
 {
 	struct resource *resource, *named;
 
@@ -133,7 +133,7 @@ static int apple_aes_snapshot_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "Failed to release AES power\n");
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "apple-sio-aes-snapshot-%s",
-			     dev_name(dev));
+			      dev_name(dev));
 	if (!name)
 		return -ENOMEM;
 	directory = debugfs_create_dir(name, NULL);
