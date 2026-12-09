@@ -256,7 +256,7 @@ static void guest_inkernel_vgic(void)
 	u32 plain;
 
 	/* No writeback: a valid syndrome, decoded by the CPU, not by KVM. */
-	plain = READ_ONCE(*(volatile u32 *)(GICD_BASE_GPA + GICD_TYPER));
+	plain = READ_ONCE(*(u32 *)(GICD_BASE_GPA + GICD_TYPER));
 
 	/* Pre-index: reads GICD_BASE_GPA + GICD_TYPER (0x4), x19 -> +4 */
 	asm volatile("ldr w20, [x19, #4]!"
