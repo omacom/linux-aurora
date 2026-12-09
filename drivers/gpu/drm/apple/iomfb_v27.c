@@ -340,16 +340,13 @@ u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
 /*
  * Whether the id above is verified for the build of @methods, so that an
  * alpha-only primary (T8142, T6041) offers XRGB8888 and XBGR8888 on its
- * strength (iomfb_v27_opaque_x_offers_xrgb()). Not for any build yet: 27.2
- * flips to true only after a 27.2 hardware row shows the property accepted
- * ("opaque X property 0x4f set") and XRGB scanned out correctly, both on
- * the K114s (blend CRC, linux#4453) and on a T8142. The property itself is
- * sent either way.
+ * strength (iomfb_v27_opaque_x_offers_xrgb()). 27.2 is: the K114s row
+ * (linux#4663) showed the property accepted and XRGB scanned out opaque
+ * whatever the X byte. A build is marked only after such a row.
  */
 bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
 {
-	(void)methods;
-	return false;
+	return methods && methods == dcp_methods_27_2;
 }
 
 /*
