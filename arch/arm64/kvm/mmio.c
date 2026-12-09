@@ -182,8 +182,12 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	__le32 raw;
 	u32 insn;
 
+	/*
+	 * In a nested context the AT in __get_fault_insn_par() returns an L2
+	 * IPA, which kvm_read_guest() would treat as an L1 IPA: don't decode.
+	 */
 	if (!emulate_nisv_ldst || (par & SYS_PAR_EL1_F) ||
-	    vcpu_mode_is_32bit(vcpu) ||
+	    is_nested_ctxt(vcpu) || vcpu_mode_is_32bit(vcpu) ||
 	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV)))
 		return false;
 

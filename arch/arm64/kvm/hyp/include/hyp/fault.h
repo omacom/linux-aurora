@@ -84,17 +84,28 @@ static inline bool __hpfar_valid(u64 esr)
  * store to MMIO) can only be emulated by decoding the instruction. Resolve
  * the IPA of the faulting PC now, while the guest's EL1 translation regime
  * is still live; the decode itself happens later in io_mem_abort().
+ *
+ * Stage-1 page table walks, cache maintenance and FnV aborts are never
+ * decoded, so skip the AT for them. As in __translate_far_to_hpfar(), use
+ * AT S1E1A when POE is supported so that an execute-only mapping of the
+ * instruction still translates.
  */
-static inline void __get_fault_insn_par(u64 esr, struct kvm_vcpu_fault_info *fault)
+static inline void __get_fault_insn_par(struct kvm_vcpu_fault_info *fault)
 {
-	u64 par, tmp;
+	u64 esr = fault->esr_el2;
+	u64 par, tmp, pc;
+	int ret;
 
 	fault->insn_par = SYS_PAR_EL1_F;
-	if (ESR_ELx_EC(esr) != ESR_ELx_EC_DABT_LOW || (esr & ESR_ELx_ISV))
+	if (ESR_ELx_EC(esr) != ESR_ELx_EC_DABT_LOW ||
+	    (esr & (ESR_ELx_ISV | ESR_ELx_S1PTW | ESR_ELx_CM | ESR_ELx_FnV)))
 		return;
 
+	pc = read_sysreg_el2(SYS_ELR);
 	par = read_sysreg_par();
-	if (!__kvm_at(OP_AT_S1E1R, read_sysreg_el2(SYS_ELR)))
+	ret = system_supports_poe() ? __kvm_at(OP_AT_S1E1A, pc) :
+				      __kvm_at(OP_AT_S1E1R, pc);
+	if (!ret)
 		tmp = read_sysreg_par();
 	else
 		tmp = SYS_PAR_EL1_F;
@@ -108,7 +119,6 @@ static inline bool __get_fault_info(u64 esr, struct kvm_vcpu_fault_info *fault)
 
 	fault->far_el2		= read_sysreg_el2(SYS_FAR);
 	fault->hpfar_el2	= 0;
-	__get_fault_insn_par(esr, fault);
 
 	if (__hpfar_valid(esr))
 		hpfar = read_sysreg(hpfar_el2);
