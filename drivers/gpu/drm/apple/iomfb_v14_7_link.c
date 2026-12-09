@@ -38,12 +38,8 @@ struct dcp_v14_event {
 static void link_fail(struct dcp_v14_link *link)
 {
 	struct dcp_v14_event *e, *next;
+	bool first = !link->failed;
 
-	if (!link->failed) {
-		dev_err(link->dev, "DCP link stopped; firmware buffers are kept until reboot\n");
-		if (link->idle_work)
-			queue_work(system_dfl_wq, link->idle_work);
-	}
 	link->failed = true;
 	/* Nothing dequeues events from a failed link. */
 	list_for_each_entry_safe(e, next, &link->events, list) {
@@ -51,6 +47,11 @@ static void link_fail(struct dcp_v14_link *link)
 		kfree(e);
 	}
 	link->event_count = 0;
+	if (first) {
+		dev_err(link->dev, "DCP link stopped; firmware buffers are kept until reboot\n");
+		if (link->idle_work)
+			queue_work(system_dfl_wq, link->idle_work);
+	}
 	wake_up(&link->wait);
 }
 
