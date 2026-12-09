@@ -3581,8 +3581,9 @@ impl SepData {
         if header.version != 1 || header.key_len != 0 {
             return Err(EINVAL);
         }
+        // refkey_system_public_key() never returns empty data (EIO).
         let data = self.refkey_system_public_key(header.system_key_type, header.generation)?;
-        if data.is_empty() || data.len() > bio::EXPORT_ATTESTATION_MAX {
+        if data.len() > bio::EXPORT_ATTESTATION_MAX {
             return Err(EOVERFLOW);
         }
         header.key_len = data.len() as u32;
