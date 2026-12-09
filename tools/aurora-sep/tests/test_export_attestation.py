@@ -93,6 +93,9 @@ class FakeDevice:
                 raise self.attestation
             buffer[:] = self.attestation
         elif request == EXPORT.SYSTEM_PUBLIC_KEY:
+            # As the driver: the input data area must be all zero.
+            if any(buffer[EXPORT.SYSTEM_HEADER.size:]):
+                raise OSError(errno.EINVAL, "nonzero input data")
             selector = EXPORT.SYSTEM_HEADER.unpack_from(buffer)[1:3]
             data = self.system[selector]
             if isinstance(data, OSError):

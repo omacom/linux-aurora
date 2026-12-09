@@ -279,10 +279,15 @@ pub(crate) fn export_attestation_reply(der: &[u8], public_key: &[u8]) -> Result<
     reply(header.as_bytes(), der, core::mem::size_of::<ExportAttestation>())
 }
 
-/// Checks a `SEP_BIO_SYSTEM_PUBLIC_KEY` request: version 1 and no key yet.
-/// The selector is checked by the caller against what the enclave supports.
-pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader) -> Result {
+/// Checks a `SEP_BIO_SYSTEM_PUBLIC_KEY` request: version 1, no key yet, and
+/// an all-zero `data` area, so the input area can be given a meaning later
+/// without a new version. The selector is checked by the caller against
+/// what the enclave supports.
+pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader, data: &[u8]) -> Result {
     if header.version != 1 || header.key_len != 0 {
+        return Err(EINVAL);
+    }
+    if data.len() != EXPORT_ATTESTATION_MAX || data.iter().any(|byte| *byte != 0) {
         return Err(EINVAL);
     }
     Ok(())
@@ -1200,11 +1205,27 @@ mod tests {
     }
 
     #[test]
-    fn system_request_needs_version_1_and_no_key() {
-        assert!(system_public_key_request(&request(1, 0)).is_ok());
-        assert_eq!(system_public_key_request(&request(0, 0)).err(), Some(EINVAL));
-        assert_eq!(system_public_key_request(&request(2, 0)).err(), Some(EINVAL));
-        assert_eq!(system_public_key_request(&request(1, 1)).err(), Some(EINVAL));
+    fn system_request_needs_version_1_and_no_key() -> Result<()> {
+        let mut zero = KVec::new();
+        zero.resize(EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
+        assert!(system_public_key_request(&request(1, 0), &zero).is_ok());
+        assert_eq!(system_public_key_request(&request(0, 0), &zero).err(), Some(EINVAL));
+        assert_eq!(system_public_key_request(&request(2, 0), &zero).err(), Some(EINVAL));
+        assert_eq!(system_public_key_request(&request(1, 1), &zero).err(), Some(EINVAL));
+        Ok(())
+    }
+
+    #[test]
+    fn system_request_needs_a_zero_input_area() -> Result<()> {
+        let mut data = KVec::new();
+        data.resize(EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
+        for at in [0, 1, EXPORT_ATTESTATION_MAX - 1] {
+            data[at] = 1;
+            assert_eq!(system_public_key_request(&request(1, 0), &data).err(), Some(EINVAL));
+            data[at] = 0;
+        }
+        assert_eq!(system_public_key_request(&request(1, 0), &data[1..]).err(), Some(EINVAL));
+        Ok(())
     }
 
     #[test]

@@ -3593,11 +3593,16 @@ impl SepData {
             return Err(EPERM);
         }
         let user = kernel::uaccess::UserPtr::from_addr(arg);
-        let header: bio::SystemPublicKeyHeader = kernel::uaccess::UserSlice::new(
+        let mut reader = kernel::uaccess::UserSlice::new(
             user,
-            core::mem::size_of::<bio::SystemPublicKeyHeader>(),
-        ).reader().read()?;
-        bio::system_public_key_request(&header)?;
+            core::mem::size_of::<bio::SystemPublicKey>(),
+        )
+        .reader();
+        let header: bio::SystemPublicKeyHeader = reader.read()?;
+        let mut input = KVec::new();
+        input.resize(bio::EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
+        reader.read_slice(&mut input)?;
+        bio::system_public_key_request(&header, &input)?;
         // refkey_system_public_key() never returns empty data (EIO).
         let data = self.while_awake(|| {
             self.refkey_system_public_key(header.system_key_type, header.generation)

@@ -149,9 +149,10 @@ struct sep_bio_export_attestation {
 
 /*
  * Read-only system public data, requiring CAP_SYS_ADMIN. Input version=1,
- * key_len=0, and only (system_key_type,generation)=(1,1) for SIK or (2,2)
- * for committed UIK. Output key_len bytes are verbatim oskgp public data,
- * stripped of SKS status/blob framing; no EC-point/DER encoding is implied.
+ * key_len=0, data all zero (EINVAL otherwise), and only
+ * (system_key_type,generation)=(1,1) for SIK or (2,2) for committed UIK.
+ * Output key_len bytes are verbatim oskgp public data, stripped of SKS
+ * status/blob framing; no EC-point/DER encoding is implied.
  * Unused data bytes are zero. This operation never creates or commits a key.
  */
 struct sep_bio_system_public_key {
