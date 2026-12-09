@@ -219,6 +219,7 @@ struct apple_nvme_hw {
 	const struct apple_nvme_m5_policy *m5_sleep;
 	bool has_lsq_nvmmu;
 	bool has_queue_count;
+	blk_features_t ns_features;
 	bool has_separate_nvmmu;
 	/*
 	 * T6040: the linear submission queue doorbells are in the NVMMU block
@@ -2975,6 +2976,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	 * the same, so the block layer follows each FUA write with a flush.
 	 * The T6050 sleep checks for this quirk in ctrl.quirks.
 	 */
+	anv->ctrl.ns_features = anv->hw->ns_features;
 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
 			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_BROKEN_FUA |
@@ -3564,6 +3566,7 @@ static const struct apple_nvme_hw apple_nvme_t8015_hw = {
 };
 
 static const struct apple_nvme_hw apple_nvme_t8103_hw = {
+	.ns_features = BLK_FEAT_INLINE_CRYPT_WRITES,
 	.has_lsq_nvmmu = true,
 	.has_queue_count = true,
 	.max_queue_depth = 64,

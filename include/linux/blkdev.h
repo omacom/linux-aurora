@@ -357,6 +357,9 @@ typedef unsigned int __bitwise blk_features_t;
 #define BLK_FEAT_RAID_PARTIAL_STRIPES_EXPENSIVE \
 	((__force blk_features_t)(1u << 15))
 
+/* Prefer issuer-side software encryption for large writes to this device. */
+#define BLK_FEAT_INLINE_CRYPT_WRITES	((__force blk_features_t)(1u << 16))
+
 /*
  * Flags automatically inherited when stacking limits.
  */
