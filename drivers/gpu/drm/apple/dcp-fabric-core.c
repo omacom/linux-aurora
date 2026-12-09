@@ -397,6 +397,11 @@ dcp_fabric_tunnel_candidate(const struct dcp_fabric_port *port,
 			*error = -ESHUTDOWN;
 			return NULL;
 		}
+		/* A preferred, unordered dock route waits for its native DPTX service. */
+		if (!ordered && route == planned) {
+			*error = pipeline->services_ready ? 0 : -EAGAIN;
+			return pipeline->services_ready ? route : NULL;
+		}
 		if (!pipeline->services_ready) {
 			waiting = true;
 			continue;

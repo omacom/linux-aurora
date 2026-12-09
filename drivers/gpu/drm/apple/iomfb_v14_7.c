@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -10,7 +11,6 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/workqueue.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -25,6 +25,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_color_mgmt.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -35,6 +36,7 @@
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-split-v14.h"
 #include "dcp-internal.h"
 #include "dcpext_scanout.h"
 #include "dcp-lifecycle.h"
@@ -417,7 +419,71 @@ struct apple_dcp_v14 {
 	enum dcp_v14_bl_gate bl_gate;
 	u32 nits_sent;
 	u64 nits_presents, brightness_presents, nits_refused;
+
+	/*
+	 * Experimental (split_modeset): one display driven by two external
+	 * pipes, as macOS 14 does for modes above one pipe's pixel rate.
+	 * MAIN owns the link and the connector; HELPER drives the right half.
+	 * split_peer is set on both while the split is live (under MAIN's lock,
+	 * then HELPER's).
+	 */
+	enum { DCP_V14_SPLIT_NONE, DCP_V14_SPLIT_MAIN, DCP_V14_SPLIT_HELPER } split_role;
+	struct apple_dcp_v14 *split_peer, *ready_peer;
+	/* Reservation outlives helper boot and is released by disconnect_work. */
+	struct apple_dcp *reserved_helper;
+	struct iommu_domain *split_domain;
+	struct drm_device *split_drm;
+	struct work_struct split_wake_work, split_disconnect_work;
+	bool split_closing, split_latched_off, split_disabled, split_power_uncertain;
+	struct dcp_v14_split_role tiling;
+	bool split_dsc, split_relay_enabled;
+	struct work_struct split_work, split_normal_work;
+	int split_helper_ret;
+	int split_relay_ret;
+	bool split_blocked, split_notify, split_off_aborted;
+	u64 split_generation, stopped_generation;
+	int stop_result;
+	struct list_head stop_waiters;
+	u32 split_color, split_timing;	/* the +10000 IDs */
+	u8 split_dsc_caps[0x20];	/* A364 reply -> A365 */
+	u8 split_dsc_bpp[8];		/* A367 reply -> A368 (first 4 bytes) */
+	u8 split_dsc_slice[12];		/* A369 reply -> A370 */
+
+	/* Candidates with uncertain DMA, transferred to the blocked pipe at stop. */
+	struct drm_framebuffer *split_stale[DCP_V14_SPLIT_FB_STASH];
+	unsigned int split_nstale;
+	/* MAIN, while leaving the split: HELPER's power-down runs alongside MAIN's. */
+	struct work_struct split_off_work;
+	u32 split_off_seq;
+	int split_off_ret;
+	bool split_off_after_main;	/* HELPER waits until MAIN's A472(0) is pending */
 };
+
+/* split_modeset: the tiling tables of both pipes are read by either callback path. */
+static DEFINE_SPINLOCK(dcp_v14_split_table_lock);
+
+static bool split_modeset;
+module_param(split_modeset, bool, 0644);
+MODULE_PARM_DESC(split_modeset, "Enable paired T6031 external modesets (requires split_alloc)");
+
+bool iomfb_v14_7_split_modeset_enabled(void)
+{
+	return READ_ONCE(split_modeset);
+}
+
+static int split_mode_plan(struct apple_dcp *dcp, const struct drm_display_mode *mode,
+			   u64 *generation);
+static int split_stop(struct apple_dcp *dcp, bool failed, u64 generation);
+static void iomfb_v14_7_split_withdraw(struct apple_dcp *dcp);
+static void split_description_ready(struct apple_dcp *dcp);
+static bool split_device_stopped(struct apple_dcp *dcp);
+static void dcp_v14_split_init(struct apple_dcp_v14 *v14);
+static void dcp_v14_split_unbind(struct apple_dcp *dcp);
+static struct apple_dcp_v14 *dcp_v14_split_peer(struct apple_dcp_v14 *v14)
+{
+	guard(spinlock_irqsave)(&dcp_v14_split_table_lock);
+	return v14->split_peer;
+}
 
 /*
  * The panel's DCP session; one per boot, RTKit is never started twice. The
@@ -576,6 +642,8 @@ static void dcp_v14_stopped_work(struct work_struct *work)
 	struct apple_connector *connector;
 
 	if (!dcp || READ_ONCE(dcp->external_detached))
+		return;
+	if (split_device_stopped(dcp))
 		return;
 	connector = READ_ONCE(dcp->connector);
 	dev_err(v14->dev, "external display session stopped: its display is reported disconnected\n");
@@ -874,8 +942,10 @@ void dcp_v14_external_hotplug(struct apple_dcp *dcp, bool connected)
 	if (connected && dcp_is_typec_output(dcp) && !READ_ONCE(dcp->typec_cable_connected))
 		return;
 	/* Described again: a connector kept connected meanwhile is current. */
-	if (connected)
+	if (connected) {
+		split_description_ready(dcp);
 		atomic_set(&dcp->external_held, 0);
+	}
 	if (connected && dcp_is_typec_output(dcp))
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 	if (!connected)
@@ -959,8 +1029,11 @@ void iomfb_v14_7_external_withdrawn(struct apple_dcp *dcp)
 	    hdmi_hpd)
 		dcp_external_retry(dcp, "display withdrawn while its port has HPD",
 				   0, DCP_V14_DESC_RELINK_MS);
-	if (!dcp_v14_external_hold(dcp, hdmi_hpd))
+	if (!dcp_v14_external_hold(dcp, hdmi_hpd)) {
+		if (!(READ_ONCE(dcp->typec_crtc_off) && READ_ONCE(dcp->typec_cable_connected)))
+			iomfb_v14_7_split_withdraw(dcp);
 		dcp_v14_external_hotplug(dcp, false);
+	}
 }
 
 /*
@@ -972,8 +1045,10 @@ bool iomfb_v14_7_external_release(struct apple_dcp *dcp)
 {
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
-	if (!atomic_xchg(&dcp->external_held, 0) || !connector ||
-	    !READ_ONCE(connector->connected))
+	if (!atomic_xchg(&dcp->external_held, 0))
+		return false;
+	iomfb_v14_7_split_withdraw(dcp);
+	if (!connector || !READ_ONCE(connector->connected))
 		return false;
 	dev_info(dcp->dev, "display not described again: reporting it disconnected\n");
 	dcp_v14_external_hotplug(dcp, false);
@@ -1276,6 +1351,75 @@ property_reply:
 }
 
 /* Runs on the thread that owns the RPC stream; the lock is held. */
+/*
+ * split_modeset: MAIN's firmware stored "mode set done, waiting for the
+ * peer" (D116 para 10 = 2) inside MAIN's A411. Read the DSC setup MAIN
+ * negotiated (nested calls: MAIN's outer slot holds the A411), then let a
+ * worker give it to HELPER and set HELPER's mode while this thread keeps
+ * answering MAIN's callbacks. Values are copied as macOS 14 does.
+ */
+static int dcp_v14_split_relay(struct apple_dcp_v14 *v14)
+{
+	u8 z36[0x24] = {}, z4[4] = {}, z12[12] = {};
+	__le32 dsc_on = 0;
+	int ret;
+
+	ret = dcp_v14_call(v14, A(366), NULL, 0, &dsc_on, sizeof(dsc_on), 0);
+	v14->split_dsc = dcp_v14_split_dsc_relay(le32_to_cpu(dsc_on));
+	if (!ret && v14->split_dsc)
+		ret = dcp_v14_call(v14, A(364), z36, sizeof(z36), v14->split_dsc_caps,
+				   sizeof(v14->split_dsc_caps), 0);
+	if (!ret && v14->split_dsc)
+		ret = dcp_v14_call(v14, A(367), z4, sizeof(z4), v14->split_dsc_bpp,
+				   sizeof(v14->split_dsc_bpp), 0);
+	if (!ret && v14->split_dsc)
+		ret = dcp_v14_call(v14, A(369), z12, sizeof(z12), v14->split_dsc_slice,
+				   sizeof(v14->split_dsc_slice), 0);
+	if (ret)
+		return ret;
+	v14->split_helper_ret = -EINPROGRESS;
+	return queue_work(system_dfl_long_wq, &v14->split_work) ? 0 : -EBUSY;
+}
+
+/*
+ * split_modeset: D115 reads a tiling entry (event 1: this pipe's own,
+ * event 2: the peer's), D116 stores this pipe's entry. Answers as macOS 14:
+ * para 1 dual pipe on, 4 pipe index, 5 slice x origin, 8 VFTG merge on,
+ * 9 primary (owns the link), 11 zero; firmware-set paras are shared.
+ */
+static int dcp_v14_split_tiling(struct apple_dcp_v14 *v14, u32 tag, const u8 *in, u8 *out)
+{
+	u32 ev = get_unaligned_le32(in), para = get_unaligned_le32(in + 4);
+	u32 value = 0;
+	bool relay = false;
+	bool in_modeset = v14->split_relay_enabled && dcp_v14_link_outer_tag(&v14->link) == A(411);
+	int ret;
+
+	if (in[12] > 1)
+		return -EINVAL;
+	scoped_guard(spinlock_irqsave, &dcp_v14_split_table_lock) {
+		struct apple_dcp_v14 *peer = v14->split_peer;
+
+		if (tag == D(116)) {
+			ret = dcp_v14_split_d116(&v14->tiling, para, get_unaligned_le32(in + 8));
+			if (!in_modeset)
+				v14->tiling.relay_armed = false;
+		} else {
+			ret = dcp_v14_split_d115(&v14->tiling, peer ? &peer->tiling : NULL,
+						 ev, para, &value, &relay);
+		}
+	}
+	if (relay && in_modeset)
+		v14->split_relay_ret = dcp_v14_split_relay(v14);
+	if (tag == D(116)) {
+		out[0] = !ret;
+	} else {
+		put_unaligned_le32(value, out);
+		out[4] = !ret;
+	}
+	return 0;
+}
+
 static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_size,
 			    void *output, u32 out_size)
 {
@@ -1316,6 +1460,8 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	 * byte. Like the M1/M2 hosts: no tiled display, no setter.
 	 */
 	if ((tag == D(115) && SHAPE(16, 8)) || (tag == D(116) && SHAPE(16, 4))) {
+		if (READ_ONCE(v14->split_role) != DCP_V14_SPLIT_NONE)
+			return dcp_v14_split_tiling(v14, tag, in, out);
 		if (in[12] > 1)
 			return -EINVAL;
 		if (tag == D(115))
@@ -1577,8 +1723,11 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 			return PTR_ERR(p);
 		p->value = count == 8 ? get_unaligned_le64(in + key_offset + 64) :
 					get_unaligned_le32(in + key_offset + 64);
-		if (tag == D(104))
+		if (tag == D(104)) {
 			p->value = in[64];
+			if (!strcmp(p->key, "NormalModeActive"))
+				v14->link.normal_sequence++;
+		}
 		if (out_size)
 			out[0] = 1;
 		return 0;
@@ -1651,17 +1800,10 @@ static void dcp_v14_crashed(void *cookie, const void *crashlog, size_t crashlog_
 
 	WRITE_ONCE(v14->failed, true);
 	if (dcp) {
-		struct apple_connector *connector = READ_ONCE(dcp->connector);
-
 		WRITE_ONCE(dcp->crashed, true);
 		if (dcp->external)
 			dcpext_scanout_fault(dcp, -EIO);
-		/* The display it drove is gone until reboot. */
-		if (v14->external && connector && !READ_ONCE(dcp->external_detached)) {
-			WRITE_ONCE(connector->connected, false);
-			apple_connector_edid_set_live(connector, false);
-			dcp_queue_hotplug(connector);
-		}
+		dcp_v14_external_stopped(v14);
 	}
 	dev_err(v14->dev, "DCP firmware crashed; its buffers are kept until reboot\n");
 	dcp_v14_link_fail(&v14->link);
@@ -2216,6 +2358,7 @@ int iomfb_v14_7_external_prepare(struct apple_dcp *dcp)
 	atomic_set(&dcp->external_requested, 0);
 	atomic_set(&dcp->external_retries, 0);
 	WRITE_ONCE(dcp->external_phase, DCPEXT_IDLE);
+	init_waitqueue_head(&dcp->external_start_wait);
 	INIT_WORK(&dcp->external_work, dcpext_bringup);
 	INIT_WORK(&dcp->external_ready_work, dcpext_ready_work);
 	INIT_DELAYED_WORK(&dcp->external_retry_wq, dcp_external_retry_work);
@@ -2232,13 +2375,12 @@ int iomfb_v14_7_external_prepare(struct apple_dcp *dcp)
 		goto refuse;
 	}
 	/*
-	 * The callbacks here are those of one firmware image: T6030's, or on a
-	 * T6031 external processor the J516C image its internal DCP runs.
+	 * T6031 exposes the native 14.7 endpoint on both display sizes.
+	 * Other native external processors retain their image-specific check.
 	 */
-	if (of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid) ||
-	    (strcmp(uuid, DCP_V14_FIRMWARE_UUID) &&
-	     (!of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
-	      strcmp(uuid, DCP_V14_J516C_FIRMWARE_UUID)))) {
+	if (!dcp_is_t6031_native_external(dcp) &&
+	    (of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid) ||
+	     strcmp(uuid, DCP_V14_FIRMWARE_UUID))) {
 		dev_err(dev, "external display processor firmware %s is not supported\n",
 			uuid ?: "(unknown)");
 		ret = -ENODEV;
@@ -2305,6 +2447,8 @@ bool iomfb_v14_7_external_ready(struct apple_dcp *dcp)
  */
 const char *iomfb_v14_7_external_busy(struct apple_dcp *dcp)
 {
+	if (iomfb_v14_7_split_busy(dcp))
+		return "a split display owns the pipeline";
 	switch (smp_load_acquire(&dcp->external_phase)) {
 	case DCPEXT_STARTING:
 		return "its firmware is starting";
@@ -2453,6 +2597,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&v14->backlight_work, dcp_v14_backlight_work);
 	spin_lock_init(&v14->bl_gate_lock);
 	INIT_WORK(&v14->stopped_work, dcp_v14_stopped_work);
+	dcp_v14_split_init(v14);
 	dcp->v14 = v14;
 	dcp_v14_link_init(&v14->link, dev, NULL);
 
@@ -2522,6 +2667,7 @@ static bool dcpext_start_deferred(struct apple_dcp *dcp)
 		return false;
 	WRITE_ONCE(dcp->external_phase, DCPEXT_IDLE);
 	atomic_set(&dcp->external_requested, 0);
+	wake_up_all(&dcp->external_start_wait);
 	dev_info(dcp->dev, "system sleep began: the external display processor starts on the next attach\n");
 	module_put(THIS_MODULE);
 	return true;
@@ -2539,6 +2685,7 @@ static void dcpext_bringup(struct work_struct *work)
 		return;
 	/* Pairs with external_ready(): the endpoints are published first. */
 	smp_store_release(&dcp->external_phase, ret ? DCPEXT_FAILED : DCPEXT_RUNNING);
+	wake_up_all(&dcp->external_start_wait);
 	if (ret) {
 		dev_err(dcp->dev, "external display processor did not start: %d; no retry until reboot\n",
 			ret);
@@ -2667,6 +2814,7 @@ void iomfb_v14_7_unbind(struct apple_dcp *dcp)
 {
 	struct apple_dcp_v14 *v14 = dcp->v14;
 
+	dcp_v14_split_unbind(dcp);
 	dcp->active = false;
 	dcp_mode_invalidate(&dcp->mode_state);
 	if (dcp->external_native && !v14)
@@ -2714,6 +2862,7 @@ void iomfb_v14_7_remove(struct apple_dcp *dcp)
 {
 	struct apple_dcp_v14 *v14;
 
+	dcp_v14_split_unbind(dcp);
 	/* Bring-up creates the external session; a late start must not. */
 	if (dcp->external)
 		disable_work_sync(&dcp->external_work);
@@ -3010,6 +3159,19 @@ static bool dcp_v14_swap_admit(void *cookie)
 
 	if (!v14->external)
 		return true;
+	if (READ_ONCE(v14->split_closing) || READ_ONCE(v14->split_blocked))
+		return false;
+	/* split_modeset HELPER: no display of its own; follows MAIN's. */
+	if (READ_ONCE(v14->split_role) == DCP_V14_SPLIT_HELPER) {
+		struct apple_dcp_v14 *mv14 = dcp_v14_split_peer(v14);
+		struct apple_dcp *mdcp = mv14 ? READ_ONCE(mv14->dcp) : NULL;
+
+		if (READ_ONCE(v14->failed) || !READ_ONCE(v14->powered) ||
+		    !READ_ONCE(v14->mode_live) || !mdcp)
+			return false;
+		connector = READ_ONCE(mdcp->connector);
+		return connector && READ_ONCE(connector->connected);
+	}
 	if (!dcp || READ_ONCE(v14->failed) || !READ_ONCE(v14->powered) ||
 	    !READ_ONCE(v14->mode_live) ||
 	    admission->generation != v14->description_generation ||
@@ -3219,18 +3381,172 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, struct drm_framebu
 	return true;
 }
 
+struct split_swap_admission {
+	struct dcp_v14_swap_admission main, helper;
+};
+
+static bool split_swap_admit(void *cookie)
+{
+	struct split_swap_admission *pair = cookie;
+
+	return dcp_v14_swap_admit(&pair->main) && dcp_v14_swap_admit(&pair->helper);
+}
+
+/*
+ * split_modeset: one frame on both pipes, as macOS 14 does it: A406 on MAIN,
+ * A406 on HELPER with MAIN's swap ID, A407 on MAIN, A407 on HELPER. Both
+ * records describe the whole framebuffer at the same IOVA (the display
+ * subsystem's DMA domain spans both display DARTs); only the source rect
+ * differs: MAIN (0, 0, w, h), HELPER (w, 0, w, h), dst (0, 0, w, h) on both.
+ * Both locks held (MAIN outer). Returns true when both swaps were taken.
+ */
+static bool dcp_v14_split_present_locked(struct apple_dcp_v14 *mv14, struct apple_dcp_v14 *hv14,
+					 struct drm_framebuffer *fb, u32 w, u32 h,
+					 const struct drm_crtc_state *ctm_state,
+					 struct drm_framebuffer **r0, struct drm_framebuffer **r1,
+					 bool *submitted)
+{
+	struct split_swap_admission pair = { .main.v14 = mv14, .helper.v14 = hv14 };
+	bool candidate_pinned = false;
+	__le32 start[4] = {}, started[2] = {}, result[3];
+	u8 surface[DCP_V14_SURFACE_SIZE] = {};
+	u8 *mswap = NULL, *hswap = NULL;
+	u64 iova = 0;
+	u32 id, hid, start_sequence;
+	int ret;
+
+	lockdep_assert_held(&mv14->lock);
+	lockdep_assert_held(&hv14->lock);
+	*submitted = false;
+	if (READ_ONCE(mv14->split_latched_off) || mv14->split_nstale >= DCP_V14_SPLIT_FB_STASH ||
+	    READ_ONCE(mv14->failed) || READ_ONCE(hv14->failed))
+		return false;
+	if (fb && (iommu_get_domain_for_dev(drm_dev_dma_dev(fb->dev)) != mv14->split_domain ||
+		   !w || !h || 2 * w > fb->width || h > fb->height ||
+		   w > mv14->panel_width || w > hv14->panel_width ||
+		   h > mv14->panel_height || h > hv14->panel_height))
+		return false;
+	mswap = kmalloc(DCP_V14_SWAP_SIZE, GFP_KERNEL);
+	hswap = kmalloc(DCP_V14_SWAP_SIZE, GFP_KERNEL);
+	if (!mswap || !hswap) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (fb) {
+		dcp_v14_encode_surface(surface, dcp_v14_format(fb->format->format),
+				       fb->pitches[0], fb->width, fb->height,
+				       dcp_v14_format_opaque(fb->format->format));
+		iova = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr;
+	}
+	start_sequence = mv14->link.start_sequence;
+
+	pair.main.generation = mv14->description_generation;
+	pair.helper.generation = hv14->description_generation;
+	dcp_v14_ctm_locked(mv14, ctm_state);
+	dcp_v14_ctm_locked(hv14, ctm_state);
+
+	ret = dcp_v14_call_guarded(mv14, A(406), start, sizeof(start), started, sizeof(started),
+				   0, split_swap_admit, &pair);
+	*submitted = mv14->link.start_sequence != start_sequence;
+	if (!ret && le32_to_cpu(started[1]))
+		ret = -EIO;
+	id = le32_to_cpu(started[0]);
+	if (!ret && !id)
+		ret = -EPROTO;
+	if (ret)
+		goto out;
+	start[0] = cpu_to_le32(id);
+	memset(started, 0, sizeof(started));
+	ret = dcp_v14_call_guarded(hv14, A(406), start, sizeof(start), started, sizeof(started),
+				   0, split_swap_admit, &pair);
+	if (!ret && le32_to_cpu(started[1]))
+		ret = -EIO;
+	hid = le32_to_cpu(started[0]);
+	/* Both starts are outstanding. Only a paired stop may discard them. */
+	if (!ret && hid != id)
+		ret = -EPROTO;
+	if (ret)
+		goto out;
+
+	dcp_v14_encode_swap(mswap, id, DCP_V14_BLACK, fb ? surface : NULL, iova, w, h, 0,
+			    DCP_V14_LAYER);
+	dcp_v14_encode_swap(hswap, id, DCP_V14_BLACK, fb ? surface : NULL, iova, w, h, 0,
+			    DCP_V14_LAYER);
+	if (fb)
+		dcp_v14_put_rect(hswap + DCP_V14_SWAP_SRC(DCP_V14_LAYER), w, 0, w, h);
+	/* MAIN's submit is answered at once; its completion may wait for HELPER's. */
+	/* A transport failure can follow DMA admission on either pipe. */
+	if (fb)
+		drm_framebuffer_get(fb);
+	candidate_pinned = fb;
+	ret = dcp_v14_call_guarded(mv14, A(407), mswap, DCP_V14_SWAP_SIZE, result, sizeof(result),
+				   0, split_swap_admit, &pair);
+	if (!ret && get_unaligned_le32((u8 *)result + 5))
+		ret = -EIO;
+	if (!ret)
+		ret = dcp_v14_call_guarded(hv14, A(407), hswap, DCP_V14_SWAP_SIZE, result,
+					   sizeof(result), id, split_swap_admit, &pair);
+	if (!ret && get_unaligned_le32((u8 *)result + 5))
+		ret = -EIO;
+	if (!ret)
+		ret = dcp_v14_link_wait_swap(&mv14->link, id, HZ / 2, dcp_v14_callback, mv14);
+out:
+	kfree(mswap);
+	kfree(hswap);
+	if (ret) {
+		/* Both prior active_fb pins survive. The next attempt needs a proven stop. */
+		if (candidate_pinned)
+			mv14->split_stale[mv14->split_nstale++] = fb;
+		return false;
+	}
+	if (fb)
+		drm_framebuffer_get(fb);
+	*r0 = dcp_v14_publish_surface(mv14, fb, surface, iova, w, h, 0);
+	*r1 = dcp_v14_publish_surface(hv14, fb, surface, iova, w, h, 0);
+	mv14->swaps++;
+	hv14->swaps++;
+	if (fb) {
+		mv14->mode_swaps++;
+		hv14->mode_swaps++;
+	}
+	return true;
+}
+
 static bool dcp_v14_present(struct apple_dcp_v14 *v14, struct drm_framebuffer *fb,
 			    u32 width, u32 height, u32 dst_y,
 			    const struct drm_crtc_state *ctm_state)
 {
-	struct drm_framebuffer *retired = NULL;
-	bool shown;
+	struct drm_framebuffer *retired = NULL, *peer_retired = NULL;
+	struct apple_dcp *dcp = v14->dcp;
+	bool shown = false, stopped = false, submitted = false;
+	u64 generation = 0;
 
 	mutex_lock(&v14->lock);
-	shown = dcp_v14_present_locked(v14, fb, width, height, dst_y, ctm_state, &retired);
+	if (v14->split_role == DCP_V14_SPLIT_MAIN && !READ_ONCE(v14->split_closing)) {
+		struct apple_dcp_v14 *h = dcp_v14_split_peer(v14);
+
+		mutex_lock_nested(&h->lock, SINGLE_DEPTH_NESTING);
+		shown = dcp_v14_split_present_locked(v14, h, fb, width / 2, height,
+						     ctm_state, &retired, &peer_retired,
+						     &submitted);
+		stopped = !shown && (submitted || v14->failed || h->failed);
+		generation = READ_ONCE(v14->split_generation);
+		mutex_unlock(&h->lock);
+		if (stopped) {
+			v14->mode_live = false;
+			dcp_mode_invalidate(&dcp->mode_state);
+		}
+	} else if (v14->split_role == DCP_V14_SPLIT_NONE && !READ_ONCE(v14->split_closing) &&
+		   !READ_ONCE(v14->split_blocked)) {
+		shown = dcp_v14_present_locked(v14, fb, width, height, dst_y, ctm_state, &retired);
+	}
 	mutex_unlock(&v14->lock);
 	if (retired)
 		drm_framebuffer_put(retired);
+	if (peer_retired)
+		drm_framebuffer_put(peer_retired);
+	if (stopped)
+		split_stop(dcp, true, generation);
 	return shown;
 }
 
@@ -3346,6 +3662,8 @@ int iomfb_v14_7_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		if (dcp->external_native &&
 		    (dcp->crashed || (v14 && READ_ONCE(v14->failed))))
 			return 0;
+		if (split_mode_plan(dcp, &crtc_state->mode, NULL) < 0)
+			return -EINVAL;
 		if (dcp->crashed || !v14 || READ_ONCE(v14->failed) || !v14->opened)
 			return -EIO;
 	} else if (dcp->crashed || !v14 || READ_ONCE(v14->failed)) {
@@ -3393,6 +3711,9 @@ static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
 	ret = dcp_v14_call(v14, A(472), in, sizeof(in), out, sizeof(out), 0);
 	if (!ret && get_unaligned_le32(out + 4))
 		ret = -EIO;
+	/* A partial paired power transition needs an acknowledged stop before retiring DMA. */
+	if (dcp_v14_split_peer(v14))
+		v14->split_power_uncertain = !!ret;
 	/* A refused power-down leaves nothing on: the display is gone already. */
 	if (!ret || (!on && !READ_ONCE(v14->failed)))
 		v14->powered = on;
@@ -3435,15 +3756,18 @@ static int dcp_v14_external_wait_normal(struct apple_dcp_v14 *v14)
 
 	lockdep_assert_held(&v14->lock);
 	for (;;) {
+		if (v14->failed)
+			return -EIO;
 		p = dcp_v14_property(v14, 0, key, false);
-		if (IS_ERR_OR_NULL(p) || p->value) {
+		if ((!IS_ERR_OR_NULL(p) && p->value &&
+		     (v14->split_role == DCP_V14_SPLIT_NONE ||
+		      v14->link.normal_sequence != v14->link.modeset_normal_before)) ||
+		    (IS_ERR_OR_NULL(p) && v14->split_role == DCP_V14_SPLIT_NONE)) {
 			if (pumped)
 				dev_dbg(v14->dev, "display timings running %lld us after power-on\n",
 					ktime_us_delta(ktime_get(), start));
 			return 0;
 		}
-		if (v14->failed)
-			return -EIO;
 		if (!time_before(jiffies, deadline))
 			break;
 		ret = dcp_v14_pump(v14, deadline - jiffies);
@@ -3568,18 +3892,32 @@ static void dcp_v14_audio_on(struct apple_dcp *dcp)
 	av_service_connect(dcp);
 }
 
-/* An external display: power down, set the new mode, power up. */
+#include "iomfb_v14_7_split.inc"
+
 static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
 {
 	struct apple_dcp_v14 *v14 = dcp->v14;
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
-	bool audio_off = false;
+	bool audio_off = false, want_split;
+	u64 generation = 0;
 	int ret = 0;
 
 	if (!mode)
 		return -ENOMEM;
 	if (!v14 || READ_ONCE(v14->failed) || !v14->opened)
 		return -EIO;
+	ret = split_mode_plan(dcp, &crtc_state->mode, &generation);
+	if (ret < 0)
+		return ret;
+	want_split = ret == DCP_V14_SPLIT_DUAL;
+	if (generation && !want_split && (READ_ONCE(v14->split_role) == DCP_V14_SPLIT_MAIN ||
+					  READ_ONCE(v14->split_closing))) {
+		ret = split_stop(dcp, false, generation);
+		if (ret)
+			return ret;
+	}
+	if (want_split && READ_ONCE(v14->reserved_helper))
+		flush_work(&v14->split_wake_work);
 	/*
 	 * The sink's audio stops before the display is powered down for the
 	 * mode change (as dcp_poweroff() has it), outside the RPC lock; it is
@@ -3592,6 +3930,11 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 	ret = dcp_v14_external_settle(dcp, v14);
 	if (ret)
 		goto out;
+	ret = split_recheck(dcp, generation, want_split);
+	if (ret) {
+		mutex_unlock(&v14->lock);
+		goto out;
+	}
 	/* Only after the wait: a new description replaces the catalog. */
 	if (!lookup_mode(dcp, &crtc_state->mode, mode)) {
 		mutex_unlock(&v14->lock);
@@ -3603,16 +3946,48 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 	 * it again only restarts its timings under the display. A retry or a
 	 * replayed CRTC lands here when the display came back as it was.
 	 */
-	if (dcp_v14_external_mode_live(v14, mode)) {
+	if (dcp_v14_external_mode_live(v14, mode) &&
+	    v14->split_role == (want_split ? DCP_V14_SPLIT_MAIN : DCP_V14_SPLIT_NONE) &&
+	    !READ_ONCE(v14->split_closing) &&
+	    (!want_split || (v14->ready_peer && !READ_ONCE(v14->ready_peer->failed)))) {
+		dcp_mode_set_valid(&dcp->mode_state, true);
 		mutex_unlock(&v14->lock);
 		dev_info(dcp->dev, "display mode " DRM_MODE_FMT " (timing %u, color %u) already active and showing\n",
 			 DRM_MODE_ARG(&crtc_state->mode),
 			 mode->timing_mode_id, mode->color_mode_id);
 		atomic_set(&dcp->external_retries, 0);
-		dcp_mode_set_valid(&dcp->mode_state, true);
 		if (dcp->avep)
 			dcp_v14_audio_on(dcp);
 		return 0;
+	}
+	if (want_split && v14->ready_peer && !READ_ONCE(v14->split_closing)) {
+		ret = dcp_v14_split_modeset_locked(v14, mode);
+		if (!ret) {
+			struct dcp_v14_split_slot *s;
+
+			guard(mutex)(&split_peer_lock);
+			s = split_slot(dcp);
+			if (!s || s->owner != v14 || s->granted_peer < 0 || v14->split_closing ||
+			    generation != v14->split_generation || READ_ONCE(v14->failed) ||
+			    READ_ONCE(v14->ready_peer->failed)) {
+				ret = -ENOLINK;
+			} else {
+				v14->mode_timing = mode->timing_mode_id;
+				v14->mode_color = mode->color_mode_id;
+				v14->mode_swaps = 0;
+				v14->mode_live = true;
+				dcp_mode_set_valid(&dcp->mode_state, true);
+			}
+		}
+		mutex_unlock(&v14->lock);
+		if (ret)
+			split_stop(dcp, true, generation);
+		goto out;
+	}
+	if (want_split || v14->split_role != DCP_V14_SPLIT_NONE || READ_ONCE(v14->split_closing)) {
+		mutex_unlock(&v14->lock);
+		ret = -EBUSY;
+		goto out;
 	}
 	if (v14->powered && dcp_v14_set_power(v14, false))
 		dev_warn(dcp->dev, "display did not power down before the mode change\n");
@@ -3643,6 +4018,7 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 		v14->mode_color = mode->color_mode_id;
 		v14->mode_swaps = 0;
 		v14->mode_live = true;
+		dcp_mode_set_valid(&dcp->mode_state, true);
 	}
 	mutex_unlock(&v14->lock);
 out:
@@ -3661,8 +4037,6 @@ out:
 		return ret;
 	}
 	atomic_set(&dcp->external_retries, 0);
-	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock)
-		dcp->mode_state.valid = true;
 	/* A472 on: the sink's audio again. */
 	if (dcp->avep)
 		dcp_v14_audio_on(dcp);
@@ -3749,9 +4123,17 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 		/* Audio stops with the display, as dcp_poweroff() has it. */
 		if (dcp->avep)
 			av_service_disconnect(dcp);
-		if (v14 && v14->opened && !READ_ONCE(v14->failed)) {
+		/* split_modeset: the helper stays on while it shows MAIN's right half. */
+		if (v14 && READ_ONCE(v14->split_role) == DCP_V14_SPLIT_HELPER)
+			return;
+		if (v14 && v14->opened) {
+			if (READ_ONCE(v14->reserved_helper) &&
+			    split_stop(dcp, false, READ_ONCE(v14->split_generation)))
+				return;
 			mutex_lock(&v14->lock);
-			if (v14->powered && dcp_v14_set_power(v14, false))
+			if (v14->split_role == DCP_V14_SPLIT_NONE && !v14->split_power_uncertain &&
+			    !READ_ONCE(v14->failed) && v14->powered &&
+			    dcp_v14_set_power(v14, false))
 				dev_warn(dcp->dev, "display did not power down\n");
 			mutex_unlock(&v14->lock);
 		}
@@ -3768,6 +4150,7 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 #include "iomfb_v14_7_external_modeset_test.c"
 #include "iomfb_v14_7_shared_colors_test.c"
 #include "iomfb_v14_7_normal_mode_test.c"
+#include "iomfb_v14_7_split_rpc_test.c"
 #include "iomfb_v14_7_backlight_test.c"
 #include "iomfb_v14_7_backlight_lifetime_test.c"
 #endif

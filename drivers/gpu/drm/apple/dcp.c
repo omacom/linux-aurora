@@ -2811,6 +2811,10 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		goto out_unlock;
 	}
 
+	if (iomfb_v14_7_split_link_busy(dcp)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 	if (dcp->dptxport[port].connected)
 		goto out_unlock;
 	if (dcp->external)
@@ -4023,6 +4027,7 @@ bool dcp_hold_resume_event(struct platform_device *pdev)
 static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->hpd_mutex);
+	iomfb_v14_7_split_attach(dcp);
 	dcp->typec_generation++;
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
@@ -7792,6 +7797,8 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		return 0;
 	dcp_peer_bound_26_6(dcp);
 	ret = dcp_comp_bind_pipe(dev, main, data);
+	if (!ret && dcp_is_v14_7_external(dcp))
+		iomfb_v14_7_split_bound(dcp, main);
 	if (ret && dcp->ext_failsafe) {
 		dcp_ext_give_up(dcp, ret, "bind");
 		return 0;
@@ -9712,7 +9719,10 @@ static int dcp_platform_prepare(struct device *dev)
 			dev_warn(dev, "external firmware/scanout attempted: refusing PM prepare; reboot required for retained DMA\n");
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->external_suspended, true);
+	if (!iomfb_v14_7_split_suspend(dcp)) {
+		mutex_unlock(&dcp->hpd_mutex);
+		return -EBUSY;
+	}
 	mutex_unlock(&dcp->hpd_mutex);
 	return 0;
 }
@@ -11563,7 +11573,10 @@ static int dcp_platform_suspend(struct device *dev)
 				dev_warn(dev, "external firmware/scanout attempted: suspend refused; retained DMA requires reboot\n");
 			return -EBUSY;
 		}
-		WRITE_ONCE(dcp->external_suspended, true);
+		if (!iomfb_v14_7_split_suspend(dcp)) {
+			mutex_unlock(&dcp->hpd_mutex);
+			return -EBUSY;
+		}
 		mutex_unlock(&dcp->hpd_mutex);
 	}
 

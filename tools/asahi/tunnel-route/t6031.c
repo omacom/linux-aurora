@@ -271,11 +271,44 @@ static void test_hybrid_first(void)
 	}
 }
 
+/* The dock may arrive before the HDMI-capable DCP has booted. */
+static void test_split_dock_main(void)
+{
+	struct dcp_fabric_pipeline pipes[2] = {
+		{ .bound = true, .services_ready = true, .crtc_index = 2 },
+		{ .bound = true, .has_fixed = true, .crtc_index = 1 },
+	};
+	struct dcp_fabric_route routes[2] = {
+		{ .pipeline = &pipes[0], .next = &routes[1] }, { .pipeline = &pipes[1] },
+	};
+	struct dcp_fabric_port port = { .routes = routes };
+	struct dcp_fabric_policy policy = { .hybrid_first = true };
+	struct dcp_fabric_route *hybrid = &routes[1], *got;
+	int err;
+
+	got = dcp_fabric_tunnel_candidate(&port, &policy, NULL, false, 0, true, &err);
+	CHECK(got == &routes[0] && !err, "ordinary dock uses available DPTX");
+	got = dcp_fabric_tunnel_candidate(&port, &policy, hybrid, false, 0, true, &err);
+	CHECK(!got && err == -EAGAIN, "split dock waits for the idle hybrid");
+	pipes[1].services_ready = true;
+	got = dcp_fabric_tunnel_candidate(&port, &policy, hybrid, false, 0, true, &err);
+	CHECK(got == hybrid && !err, "split dock takes the ready hybrid");
+	pipes[1].presence = DCP_FABRIC_PRESENT;
+	got = dcp_fabric_tunnel_candidate(&port, &policy, hybrid, false, 0, true, &err);
+	CHECK(got == &routes[0] && !err, "present HDMI keeps its hybrid");
+	pipes[1].presence = DCP_FABRIC_ABSENT;
+	hybrid->tunnel_clock_blocked = BIT(0);
+	got = dcp_fabric_tunnel_candidate(&port, &policy, hybrid, false, 0, true, &err);
+	CHECK(got == &routes[0] && !err, "dock needs a usable clock on the chosen DP IN");
+}
+
 int main(void)
 {
 	test_clock_matrix();
 	test_presence_settling();
 	test_hybrid_first();
+	if (T6031_TARGET)
+		test_split_dock_main();
 	if (failures) {
 		printf("FAIL: T6031 %s: %u check(s) failed\n",
 		       T6031_TARGET ? "target" : "baseline", failures);

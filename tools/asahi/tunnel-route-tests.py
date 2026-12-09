@@ -36,7 +36,8 @@ T6031_FUNCTIONS = {
     'drivers/gpu/drm/apple/dcp-fabric-core.c': [
         'dcp_fabric_tunnel_clock_blocked', 'dcp_fabric_presence_edge',
         'dcp_fabric_presence_sample', 'dcp_fabric_presence_expire',
-        'dcp_fabric_available', 'dcp_fabric_score'],
+        'dcp_fabric_available', 'dcp_fabric_score', 'dcp_fabric_fits',
+        'dcp_fabric_tunnel_keeps_direct', 'dcp_fabric_tunnel_candidate'],
     'drivers/gpu/drm/apple/dcp-fabric.c': [
         'dcp_typec_hybrid_first', 'dcp_fabric_t603x', 'dcp_route_tunnel_clock_blocked',
         'dcp_fabric_snapshot_port', 'dcp_typec_tunnel_ctl'],
@@ -71,7 +72,7 @@ MUTATIONS = {
 
 def function(source, name):
     match = re.search(r'^(?:static\s+)?(?:inline\s+)?' +
-                      r'(?:bool|int|void|u8|u64|unsigned int|struct mux_control \*)\s*' +
+                      r'(?:bool|int|void|u8|u64|unsigned int|struct (?:mux_control|dcp_fabric_route) \*)\s*' +
                       name + r'\([^;]*?\)\n\{', source, re.M | re.S)
     if not match:
         raise ValueError(name)
@@ -171,7 +172,11 @@ def main():
         target = ['T6031_TARGET=%d' % (args.mode == 'target')]
         t_run = build(out, 't6031', t_code, target)
         mutants = {}
-        for name, (old, new) in T6031_MUTATIONS.items():
+        t_mutations = dict(T6031_MUTATIONS)
+        if args.mode == 'target':
+            t_mutations['dock-preference-skipped'] = (
+                'if (!ordered && route == planned)', 'if (false && route == planned)')
+        for name, (old, new) in t_mutations.items():
             if t_run.returncode:
                 mutants[name] = 'not-evaluated'
                 continue

@@ -109,7 +109,9 @@ config DRM_APPLE_KUNIT_TEST
 	  backlight policy (takeover, DPMS, suspend, fades and present
 	  completion).
 	  The tests cover the header strides used by older firmware and
-	  larger rings, as well as malformed ring size combinations.
+	  larger rings, as well as malformed ring size combinations. They
+	  also exercise the 14.7 split-display hints, timings, firmware
+	  rendezvous, and framebuffer retirement.
 	  This option is intended for developer test kernels.
 	  Also test the Type-C modeset, hotplug and service ownership state,
 	  the system resume of a CRTC whose mode is no longer admissible,

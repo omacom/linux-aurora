@@ -716,6 +716,8 @@ struct apple_dcp {
 	struct work_struct external_ready_work;
 	/* Native: the firmware's start state, see iomfb_v14_7.c. */
 	unsigned int external_phase;
+	/* Native start published RUNNING, FAILED or a sleep deferral. */
+	wait_queue_head_t external_start_wait;
 	/* Native: bounded recovery of a display link or mode, see dcp.c. */
 	struct delayed_work external_retry_wq;
 	atomic_t external_retries;
@@ -1563,6 +1565,12 @@ static inline bool dcp_is_ext26(const struct apple_dcp *dcp)
 static inline bool dcp_is_v14_7_external(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_14_7 && dcp->external_native;
+}
+
+static inline bool dcp_is_t6031_native_external(const struct apple_dcp *dcp)
+{
+	return dcp_is_v14_7_external(dcp) &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6031-dcpext");
 }
 
 /*

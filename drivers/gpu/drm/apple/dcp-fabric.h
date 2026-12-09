@@ -63,6 +63,8 @@ struct apple_dcp_typec_route {
 	bool sleep_parked;
 };
 
+void dcp_fabric_split_peer_freed(void);
+bool dcp_fabric_shared_switch(const struct apple_dcp *main, const struct apple_dcp *peer);
 int dcp_typec_phy_on(struct apple_dcp *dcp);
 bool dcp_is_typec_output(struct apple_dcp *dcp);
 bool dcp_is_usb4_output(struct apple_dcp *dcp);

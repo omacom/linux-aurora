@@ -162,13 +162,13 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp)
 void dcp_peer_bound_26_6(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
-	dcp->peer_unbinding = false;
+	WRITE_ONCE(dcp->peer_unbinding, false);
 }
 
 static void dcp_peer_forget(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
-	dcp->peer_unbinding = true;
+	WRITE_ONCE(dcp->peer_unbinding, true);
 	if (dcp->peer_reserved) {
 		dcp->peer_reserved->peer_owner = NULL;
 		memset(&dcp->peer_reserved->peer_tiling, 0,

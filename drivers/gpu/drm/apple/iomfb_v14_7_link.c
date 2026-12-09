@@ -7,7 +7,10 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+
+#include <kunit/static_stub.h>
 
 #include "iomfb_v14_7_link.h"
 
@@ -36,8 +39,11 @@ static void link_fail(struct dcp_v14_link *link)
 {
 	struct dcp_v14_event *e, *next;
 
-	if (!link->failed)
+	if (!link->failed) {
 		dev_err(link->dev, "DCP link stopped; firmware buffers are kept until reboot\n");
+		if (link->idle_work)
+			queue_work(system_dfl_wq, link->idle_work);
+	}
 	link->failed = true;
 	/* Nothing dequeues events from a failed link. */
 	list_for_each_entry_safe(e, next, &link->events, list) {
@@ -224,6 +230,12 @@ out:
 	mutex_unlock(&link->lock);
 }
 
+static int link_send(struct dcp_v14_link *link, u64 message)
+{
+	KUNIT_STATIC_STUB_REDIRECT(link_send, link, message);
+	return apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT, message, NULL, false);
+}
+
 /*
  * Places a call packet (header, input, zeroed output) and sends it. A nested
  * call goes out on the stream of @parent, the callback its caller handles.
@@ -291,9 +303,20 @@ static int link_submit(struct dcp_v14_link *link, const struct apple_dcp_link_rp
 	apple_dcp_link_rpc_message(offset, size, false, &message);
 	apple_dcp_link_stream_message(message, 0, remote, &message);
 	dma_wmb();
-	ret = apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT, message, NULL, false);
-	if (ret)
+	ret = link_send(link, message);
+	if (ret) {
 		link_fail(link);
+	} else if (!nested && le32_to_cpu(rpc->call) == DCP_V14_TAG('A', 472) &&
+		   input_size == 12 && !get_unaligned_le64(rpc + 1)) {
+		WRITE_ONCE(link->off_sequence, link->off_sequence + 1);
+		wake_up_all(&link->wait);
+	} else if (!nested && le32_to_cpu(rpc->call) == DCP_V14_TAG('A', 411)) {
+		link->modeset_normal_before = link->normal_sequence;
+	} else if (!nested && le32_to_cpu(rpc->call) == DCP_V14_TAG('A', 406)) {
+		link->start_sequence++;
+	} else if (!nested && le32_to_cpu(rpc->call) == DCP_V14_TAG('A', 407)) {
+		link->completed_swap = 0;
+	}
 out:
 	mutex_unlock(&link->lock);
 	return ret;
@@ -325,8 +348,7 @@ static int link_reply(struct dcp_v14_link *link, u64 message, const void *output
 	i--;
 	memcpy(link->callbacks[i].output, output, size);
 	dma_wmb();
-	ret = apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT,
-				       apple_dcp_link_rpc_reply(message), NULL, false);
+	ret = link_send(link, apple_dcp_link_rpc_reply(message));
 	if (ret) {
 		link_fail(link);
 	} else {
@@ -384,9 +406,13 @@ static int link_callback(struct dcp_v14_link *link, struct dcp_v14_event *e,
 		dev_err(link->dev, "callback %#x (%u/%u bytes) failed: %d\n", tag, in, out, ret);
 		return ret;
 	}
-	if (tag == DCP_V14_TAG_D589 && in == DCP_V14_D589_IN_SIZE && completed)
-		*completed = get_unaligned_le32(h + 1);
-	return link_reply(link, e->message, e->data + sizeof(*h) + in, out);
+	ret = link_reply(link, e->message, e->data + sizeof(*h) + in, out);
+	if (!ret && tag == DCP_V14_TAG_D589 && in == DCP_V14_D589_IN_SIZE) {
+		link->completed_swap = get_unaligned_le32(h + 1);
+		if (completed)
+			*completed = link->completed_swap;
+	}
+	return ret;
 }
 
 int dcp_v14_link_pump(struct dcp_v14_link *link, unsigned long timeout,
@@ -402,6 +428,55 @@ int dcp_v14_link_pump(struct dcp_v14_link *link, unsigned long timeout,
 	return ret;
 }
 
+/* Experimental (split_modeset): is an outer call on the link right now? */
+u32 dcp_v14_link_outer_tag(struct dcp_v14_link *link)
+{
+	u32 pending;
+
+	mutex_lock(&link->lock);
+	pending = link->calls[0].active ? le32_to_cpu(link->calls[0].header.call) : 0;
+	mutex_unlock(&link->lock);
+	return pending;
+}
+
+/*
+ * Experimental (split_modeset): handle callbacks until the swap-complete
+ * callback for swap @id, with no call outstanding. Same rules as
+ * dcp_v14_link_pump(). -ETIMEDOUT leaves the link usable.
+ */
+int dcp_v14_link_wait_swap(struct dcp_v14_link *link, u32 id, unsigned long timeout,
+			   dcp_v14_callback_fn callback, void *cookie)
+{
+	unsigned long deadline = jiffies + timeout;
+	u32 completed = 0;
+	int ret;
+
+	if (!id)
+		return -EINVAL;
+	if (link->completed_swap == id)
+		return 0;
+	while (time_before(jiffies, deadline)) {
+		struct dcp_v14_event *e = link_next_event(link, max_t(long, deadline - jiffies, 0));
+
+		if (IS_ERR(e))
+			return PTR_ERR(e);
+		ret = link_callback(link, e, callback, cookie, &completed);
+		kfree(e);
+		if (ret)
+			return ret;
+		if (completed == id)
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static unsigned long link_call_timeout(struct dcp_v14_link *link)
+{
+	if (!link->callback_depth && READ_ONCE(link->long_calls))
+		return DCP_V14_LONG_CALL_TIMEOUT;
+	return DCP_V14_CALL_TIMEOUT;
+}
+
 /*
  * Calls @tag and handles the callbacks that arrive until its reply, and, for
  * a non-zero @completion_id, until the swap-complete callback for that swap.
@@ -415,7 +490,7 @@ int dcp_v14_link_call_guarded(struct dcp_v14_link *link, u32 tag, const void *in
 		      dcp_v14_admit_fn admit, void *admit_cookie, bool *vetoed)
 {
 	struct apple_dcp_link_rpc_header *packet;
-	unsigned long deadline = jiffies + DCP_V14_CALL_TIMEOUT;
+	unsigned long deadline = jiffies + link_call_timeout(link);
 	u64 expected = APPLE_DCP_LINK_MSG_RPC_REPLY, parent = 0;
 	u32 size, completed = 0;
 	bool nested, replied = false;
@@ -523,3 +598,90 @@ int dcp_v14_link_call(struct dcp_v14_link *link, u32 tag, const void *input,
 	return dcp_v14_link_call_guarded(link, tag, input, input_size, output,
 		output_size, completion_id, callback, cookie, NULL, NULL, &vetoed);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+/* Synchronous firmware ACK, with the real link queue, drain and submit path. */
+static int v14_link_test_send(struct dcp_v14_link *link, u64 message)
+{
+	struct apple_dcp_link_stream_layout layout;
+
+	if (message & BIT_ULL(6))
+		return 0;
+	apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, false, &layout);
+	link_event(link, DCP_V14_EVENT_REPLY, apple_dcp_link_rpc_reply(message),
+		   link->rpc + layout.local_offset, link->calls[0].size);
+	link->calls[0].active = false;
+	return 0;
+}
+
+static int v14_link_test_normal(void *cookie, u32 tag, const void *in, u32 in_size,
+				void *out, u32 out_size)
+{
+	struct dcp_v14_link *link = cookie;
+
+	if (tag != DCP_V14_TAG('D', 104) || in_size != 68 || out_size ||
+	    strcmp(in, "NormalModeActive") || !((const u8 *)in)[64])
+		return -EINVAL;
+	link->normal_sequence++;
+	return 0;
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(v14_link_test_free, vfree, const void *);
+
+static void v14_link_queued_normal_before_submit(struct kunit *test)
+{
+	struct dcp_v14_link *link = kunit_kzalloc(test, sizeof(*link), GFP_KERNEL);
+	struct apple_dcp_link_stream_layout layout;
+	struct apple_dcp_link_rpc_header *packet;
+	struct device *dev = kunit_device_register(test, "v14-link-normal");
+	u64 message;
+	u8 *value;
+
+	KUNIT_ASSERT_NOT_NULL(test, link);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dcp_v14_link_init(link, dev, NULL);
+	link->enabled = true;
+	link->rpc = vzalloc(APPLE_DCP_LINK_RPC_MEMORY_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, link->rpc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_link_test_free, link->rpc), 0);
+	kunit_activate_static_stub(test, link_send, v14_link_test_send);
+	KUNIT_ASSERT_EQ(test, apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, false,
+							   &layout), 0);
+	packet = link->rpc + layout.remote_offset;
+	apple_dcp_link_rpc_header_encode(packet, DCP_V14_TAG('D', 104), 68, 0);
+	value = (u8 *)(packet + 1);
+	memcpy(value, "NormalModeActive", sizeof("NormalModeActive"));
+	value[64] = 1;
+	KUNIT_ASSERT_EQ(test, apple_dcp_link_rpc_message(0, sizeof(*packet) + 68, false,
+							 &message), 0);
+	dcp_v14_link_receive(link, message);
+	KUNIT_ASSERT_EQ(test, link->event_count, 1U);
+	KUNIT_ASSERT_EQ(test, dcp_v14_link_call(link, DCP_V14_TAG('A', 411), NULL, 0, NULL, 0, 0,
+						v14_link_test_normal, link), 0);
+	KUNIT_EXPECT_EQ(test, link->normal_sequence, 1U);
+	KUNIT_EXPECT_EQ(test, link->modeset_normal_before, link->normal_sequence);
+	dcp_v14_link_receive(link, message);
+	KUNIT_ASSERT_EQ(test, dcp_v14_link_pump(link, 0, v14_link_test_normal, link), 0);
+	KUNIT_EXPECT_NE(test, link->modeset_normal_before, link->normal_sequence);
+
+	link->long_calls = true;
+	KUNIT_EXPECT_EQ(test, link_call_timeout(link), DCP_V14_LONG_CALL_TIMEOUT);
+	link->callback_depth = 1;
+	KUNIT_EXPECT_EQ(test, link_call_timeout(link), DCP_V14_CALL_TIMEOUT);
+}
+
+static struct kunit_case v14_link_cases[] = {
+	KUNIT_CASE(v14_link_queued_normal_before_submit),
+	{}
+};
+
+static struct kunit_suite v14_link_suite = {
+	.name = "dcp_v14_link_submission",
+	.test_cases = v14_link_cases,
+};
+
+kunit_test_suite(v14_link_suite);
+#endif

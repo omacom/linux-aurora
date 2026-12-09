@@ -56,6 +56,10 @@ module_param(typec_follow_crtc, bool, 0444);
  * wider than one pipe (one monitor on two inputs: the desktop's choice of
  * input, the monitor cannot tell which one it shows).
  */
+static bool split_dock_main;
+module_param(split_dock_main, bool, 0644);
+MODULE_PARM_DESC(split_dock_main, "Prefer the idle T6031 HDMI pipeline for direct and tunneled DP");
+
 static int typec_hybrid_first = -1;
 
 static void dcp_fabric_hybrid_policy_changed(void);
@@ -339,6 +343,24 @@ static bool dcp_typec_route_is_dp(const struct typec_mux_state *state)
 	       state->mode <= TYPEC_DP_STATE_F;
 }
 
+/* Routes and their mux handles are immutable between probe and remove. */
+bool dcp_fabric_shared_switch(const struct apple_dcp *main, const struct apple_dcp *peer)
+{
+	for (unsigned int i = 0; i < main->nr_typec_routes; i++) {
+		const struct apple_dcp_typec_route *m = &main->typec_routes[i];
+
+		for (unsigned int j = 0; j < peer->nr_typec_routes; j++) {
+			const struct apple_dcp_typec_route *p = &peer->typec_routes[j];
+
+			if (m->xbar && m->xbar == p->xbar &&
+			    m->mux_index == 2 * (main->index - 1) &&
+			    p->mux_index == 2 * (peer->index - 1))
+				return true;
+		}
+	}
+	return false;
+}
+
 /* Keep a live fixed output on its own pipeline. */
 static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *route)
 {
@@ -386,7 +408,7 @@ static bool dcp_typec_route_busy(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
 
-	return dcp_typec_route_fixed_output_busy(route) ||
+	return iomfb_v14_7_split_busy(dcp) || dcp_typec_route_fixed_output_busy(route) ||
 	       (dcp->external_native && iomfb_v14_7_external_failed(dcp));
 }
 
@@ -731,8 +753,8 @@ static void dcp_typec_route_phy_off(struct apple_dcp_typec_route *route)
 	phy_exit(route->phy);
 }
 
-static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
-				    struct mux_control *xbar)
+static int dcp_typec_route_activate_claimed(struct apple_dcp_typec_route *route,
+					    struct mux_control *xbar)
 {
 	struct apple_dcp *dcp = route->dcp;
 	struct apple_connector *connector =
@@ -859,7 +881,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 							  drm_crtc_index(&dcp->crtc->base),
 							  connector->candidate_crtcs);
 	}
-	dcp->active_typec_route = route;
+	WRITE_ONCE(dcp->active_typec_route, route);
 	scoped_guard(mutex, &dcp->tb_lock) {
 		route->deactivate_xbar_done = false;
 		route->deactivate_error = 0;
@@ -880,6 +902,21 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	return 0;
 }
 
+/* Serialize the check-to-publish window with firmware hint reservations. */
+static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
+				    struct mux_control *xbar)
+{
+	int ret;
+
+	if (!iomfb_v14_7_split_route_begin(route->dcp))
+		return -EBUSY;
+	ret = dcp_typec_route_activate_claimed(route, xbar);
+	if (!ret)
+		iomfb_v14_7_split_attach(route->dcp);
+	iomfb_v14_7_split_route_end(route->dcp);
+	return ret;
+}
+
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 {
 	struct apple_dcp *dcp = route->dcp;
@@ -889,6 +926,8 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	bool ended_attachment;
 	int ret = 0;
 
+	if (READ_ONCE(dcp->active_typec_route) == route)
+		iomfb_v14_7_split_disconnect(dcp);
 	dcp_tb_events_retire(dcp);
 
 	WRITE_ONCE(dcp->peer_starved, false);
@@ -972,7 +1011,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 	route->selected = false;
 	ended_attachment = dcp_modes_end_typec(dcp, route);
 	if (dcp->active_typec_route == route)
-		dcp->active_typec_route = NULL;
+		WRITE_ONCE(dcp->active_typec_route, NULL);
 
 	if (connector && connector->dcp == to_platform_device(dcp->dev)) {
 		/*
@@ -1146,6 +1185,12 @@ static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	state = dcp->hdmi_presence.state;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
+	if (state == DCP_FABRIC_SETTLING && dcp_is_v14_7_external(dcp) &&
+	    dcp->hdmi_hpd && (READ_ONCE(split_dock_main) ||
+			      (dcp_typec_hybrid_first() && iomfb_v14_7_split_modeset_enabled())) &&
+	    of_device_is_compatible(dcp->dev->of_node, "apple,t6031-dcpext") &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0)
+		return DCP_FABRIC_ABSENT;
 	return state;
 }
 
@@ -1936,6 +1981,21 @@ static void dcp_typec_pipeline_freed(void)
 		dcp_typec_rebalance_locked(NULL, 0);
 	else
 		dcp_typec_route_waiting();
+}
+
+/* A disconnect may be drained by a caller holding the fabric lock. */
+static void dcp_split_retry_ports(struct work_struct *work)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	dcp_typec_route_waiting();
+}
+
+/* A booted native 14.7 session pins the module for these route callbacks. */
+static DECLARE_WORK(dcp_split_retry_work, dcp_split_retry_ports);
+
+void dcp_fabric_split_peer_freed(void)
+{
+	schedule_work(&dcp_split_retry_work);
 }
 
 /*
@@ -3084,6 +3144,18 @@ static int dcp_tb_candidate(void *data)
 	if (ordered)
 		planned = dcp_typec_rebalance_locked(port, stream);
 	ctx->planned = planned;
+	if (!ordered && READ_ONCE(split_dock_main)) {
+		struct apple_dcp_typec_route *r;
+
+		list_for_each_entry(r, &port->routes, port_link) {
+			if (dcp_is_t6031_native_external(r->dcp) && r->dcp->fixed_phy &&
+			    dcp_typec_route_available(r) &&
+			    dcp_typec_tunnel_ctl(r, dpin)) {
+				planned = r;
+				break;
+			}
+		}
+	}
 
 	/*
 	 * A tunnel that comes back goes back to its last pipeline while that is held for it
@@ -3092,7 +3164,8 @@ static int dcp_tb_candidate(void *data)
 	 * first, took the pipeline of a DP-alt display on another port, and both displays came
 	 * back on other connectors.
 	 */
-	if (!ordered && port->tb_last[stream] && time_before(jiffies, port->tb_last_until[stream])) {
+	if (!ordered && !planned && port->tb_last[stream] &&
+	    time_before(jiffies, port->tb_last_until[stream])) {
 		struct dcp_fabric_policy policy = {
 			.dual_stream = dcp_typec_ordered_dual_stream(),
 			.follow = dcp_typec_port_follows(port),
@@ -3533,6 +3606,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 			return ret;
 	}
 	dcp = (*slot)->dcp;
+	if (READ_ONCE(dcp->active_typec_route) == *slot)
+		iomfb_v14_7_split_disconnect(dcp);
 	dcp_tb_events_retire(dcp);
 	/*
 	 * A refused display release keeps the route and its binding owned.
@@ -5505,6 +5580,12 @@ static void dcp_hdmi_observed(void *ctx, bool high, bool debounced)
 {
 	struct apple_dcp *dcp = ctx;
 
+	if (dcp_is_v14_7_external(dcp) && !READ_ONCE(dcp->active_typec_route)) {
+		if (high)
+			iomfb_v14_7_split_attach(dcp);
+		else
+			iomfb_v14_7_split_disconnect(dcp);
+	}
 	if (debounced)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", high);
 	else

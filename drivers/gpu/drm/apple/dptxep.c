@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2022 Sven Peter <sven@svenpeter.dev> */
 
-#include <linux/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/module.h>
@@ -19,6 +18,8 @@
 #include "dcp.h"
 #include "dcp-hdmi.h"
 #include "dptxep.h"
+#include "iomfb_v14_7.h"
+#include "dcp-split-v14.h"
 #include "dcp-180hz.h"
 #include "dptx-service.h"
 #include "parser.h"
@@ -785,6 +786,21 @@ static void dptxport_note_tile_hint(struct apple_epic_service *service,
 	}
 }
 
+static bool split_alloc;
+module_param(split_alloc, bool, 0644);
+MODULE_PARM_DESC(split_alloc, "Reserve an upward external DCP for T6031 VFTGMerge");
+
+static int dptxport_v14_split_alloc(struct apple_epic_service *service,
+				    const void *data, size_t data_size,
+				    void *reply, size_t reply_size)
+{
+	if (data_size != DCP_V14_HINTS_LEN || reply_size < data_size)
+		return -EINVAL;
+	memcpy(reply, data, data_size);
+	dptxport_note_tile_hint(service, data, data_size);
+	return iomfb_v14_7_split_hint(service->ep->dcp, reply, data_size);
+}
+
 static int dptxport_call_set_tiled_display_hint(struct apple_epic_service *service,
 						 const void *data, size_t data_size,
 						 void *reply_, size_t reply_size)
@@ -1030,6 +1046,10 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 		 * TB3: two 2560x2880 tiles) takes its second tile on dpin1, so
 		 * the hint is recorded on the desktop 26.6 path as well.
 		 */
+		if (READ_ONCE(split_alloc) && data_size == DCP_V14_HINTS_LEN &&
+		    dptx && !dptx->unit && dcp_is_t6031_native_external(service->ep->dcp))
+			return dptxport_v14_split_alloc(service, data, data_size,
+							reply, reply_size);
 		if (service->ep->dcp->dptx_tunnel &&
 		    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 			dptxport_note_tile_hint(service, data, data_size);
@@ -1744,3 +1764,59 @@ int dpav_ctrl_init(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "DPAV controller did not announce a service\n");
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+static void v14_hints_stock_wire(struct kunit *test)
+{
+	static struct property compat = {
+		.name = "compatible", .value = "apple,t6031-dcpext",
+		.length = sizeof("apple,t6031-dcpext"),
+	};
+	static struct device_node np = { .properties = &compat };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+	struct apple_epic_service *service = kunit_kzalloc(test, sizeof(*service), GFP_KERNEL);
+	u8 input[DCP_V14_HINTS_LEN], reply[sizeof(input)], stock[sizeof(input)];
+	bool saved = READ_ONCE(split_alloc);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	KUNIT_ASSERT_NOT_NULL(test, service);
+	dcp->dev = kunit_device_register(test, "v14-hints");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->dev);
+	dcp->dev->of_node = &np;
+	dcp->fw_compat = DCP_FIRMWARE_V_14_7;
+	dcp->external_native = true;
+	ep->dcp = dcp;
+	service->ep = ep;
+	service->cookie = &dcp->dptxport[0];
+	memset(input, 0xa5, sizeof(input));
+	memcpy(stock, input, sizeof(stock));
+	put_unaligned_le32(1, stock);
+	WRITE_ONCE(split_alloc, false);
+	KUNIT_EXPECT_EQ(test, dptxport_call(service, DPTX_APCALL_SET_TILED_DISPLAY_HINTS,
+					    input, sizeof(input), reply, sizeof(reply)), 0);
+	KUNIT_EXPECT_MEMEQ(test, reply, stock, sizeof(reply));
+	WRITE_ONCE(split_alloc, true);
+	KUNIT_EXPECT_EQ(test, dptxport_call(service, DPTX_APCALL_SET_TILED_DISPLAY_HINTS,
+					    input, sizeof(input) - 1, reply, sizeof(reply)), 0);
+	KUNIT_EXPECT_MEMEQ(test, reply, stock, sizeof(reply) - 1);
+	WRITE_ONCE(split_alloc, saved);
+	dcp->dev->of_node = NULL;
+}
+
+static struct kunit_case v14_hints_cases[] = {
+	KUNIT_CASE(v14_hints_stock_wire),
+	{}
+};
+
+static struct kunit_suite v14_hints_suite = {
+	.name = "dcp_v14_dptx_hints",
+	.test_cases = v14_hints_cases,
+};
+
+kunit_test_suite(v14_hints_suite);
+#endif

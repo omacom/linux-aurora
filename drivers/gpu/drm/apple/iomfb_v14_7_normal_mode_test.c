@@ -204,8 +204,23 @@ static void v14_nm_session_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->pumps, 0U);
 }
 
+/* A previous split mode reported true. The new pair needs fresh D104s. */
+static void v14_nm_split_needs_fresh_normal(struct kunit *test)
+{
+	static const enum v14_nm_step steps[] = { V14_NM_TIMEOUT, V14_NM_NORMAL_1 };
+	struct v14_nm *s = v14_nm_setup(test, steps, ARRAY_SIZE(steps));
+
+	s->v14->split_role = DCP_V14_SPLIT_HELPER;
+	KUNIT_ASSERT_EQ(test, v14_nm_d104(s->v14, true), 0);
+	s->v14->link.modeset_normal_before = s->v14->link.normal_sequence;
+	KUNIT_EXPECT_EQ(test, v14_nm_wait(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, v14_nm_wait(s), 0);
+	KUNIT_EXPECT_EQ(test, s->pumps, 2U);
+}
+
 static struct kunit_case v14_nm_cases[] = {
 	KUNIT_CASE(v14_nm_not_reported),
+	KUNIT_CASE(v14_nm_split_needs_fresh_normal),
 	KUNIT_CASE(v14_nm_already_running),
 	KUNIT_CASE(v14_nm_deferred),
 	KUNIT_CASE(v14_nm_every_power_on),
