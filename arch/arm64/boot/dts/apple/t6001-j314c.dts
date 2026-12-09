@@ -56,11 +56,14 @@
 };
 
 /*
- * AES resources and IRQ are verified on J314c only. Every other T600x board
- * keeps the shared node disabled and describes no AES interrupt.
+ * The AES resources and interrupt come from the J314c (T6001, single die)
+ * ADT and are verified on this board only; the in-tree snapshot driver does
+ * not request the interrupt. Every other T600x board keeps the shared node
+ * disabled and describes no AES interrupt.
  */
 &aes {
-	interrupts-extended = <&aic AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
 	status = "okay";
 };
 
