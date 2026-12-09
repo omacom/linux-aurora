@@ -113,7 +113,11 @@
 		apple,connector-type = "USB-C";
 		apple,dcp-index = <1>;
 		apple,typec-dptx-phys = <0 1 2>;
-		/* The crossbar's upstream port N is dispextN (ADT display-crossbar0). */
+		/*
+		 * Unit-0 crossbar selector for dispext0: 2 * endpoint + unit, the
+		 * ADT dp-switch-ufp-endpoint 0 (AppleATCDPXBAR::getMuxSelector).
+		 * Odd selectors (unit 1) feed the second link of the pair.
+		 */
 		apple,typec-mux-indices = <0 0 0>;
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -218,8 +222,12 @@
 		apple,connector-type = "USB-C";
 		apple,dcp-index = <2>;
 		apple,typec-dptx-phys = <0 1 2>;
-		/* The crossbar's upstream port N is dispextN (ADT display-crossbar0). */
-		apple,typec-mux-indices = <1 1 1>;
+		/*
+		 * Unit-0 crossbar selector for dispext1: 2 * endpoint + unit, the
+		 * ADT dp-switch-ufp-endpoint 1 (AppleATCDPXBAR::getMuxSelector).
+		 * Odd selectors (unit 1) feed the second link of the pair.
+		 */
+		apple,typec-mux-indices = <2 2 2>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -323,8 +331,12 @@
 		apple,connector-type = "USB-C";
 		apple,dcp-index = <3>;
 		apple,typec-dptx-phys = <0 1 2>;
-		/* The crossbar's upstream port N is dispextN (ADT display-crossbar0). */
-		apple,typec-mux-indices = <2 2 2>;
+		/*
+		 * Unit-0 crossbar selector for dispext2: 2 * endpoint + unit, the
+		 * ADT dp-switch-ufp-endpoint 2 (AppleATCDPXBAR::getMuxSelector).
+		 * Odd selectors (unit 1) feed the second link of the pair.
+		 */
+		apple,typec-mux-indices = <4 4 4>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -428,8 +440,12 @@
 		apple,connector-type = "USB-C";
 		apple,dcp-index = <4>;
 		apple,typec-dptx-phys = <0 1 2>;
-		/* The crossbar's upstream port N is dispextN (ADT display-crossbar0). */
-		apple,typec-mux-indices = <3 3 3>;
+		/*
+		 * Unit-0 crossbar selector for dispext3: 2 * endpoint + unit, the
+		 * ADT dp-switch-ufp-endpoint 3 (AppleATCDPXBAR::getMuxSelector).
+		 * Odd selectors (unit 1) feed the second link of the pair.
+		 */
+		apple,typec-mux-indices = <6 6 6>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;

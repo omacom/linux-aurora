@@ -12,8 +12,11 @@
  * Any dispext can reach ATC3 through the crossbar; dcpext0 takes the fixed
  * route here, as the first external processor does on T6030, and stays a
  * hybrid pipeline that is lent to a USB-C port while no HDMI display is
- * attached. (On the J516C dcpext3 times out on the fixed route just as
- * dcpext1..3 do on USB-C.)
+ * attached. apple,typec-hybrid-first makes the fabric place the first USB-C
+ * display on that hybrid pipeline while HDMI is absent, keeping dcpext1..3
+ * free for more displays. (dcpext1..3 used to time out in the DPTX remote
+ * port because their crossbar selectors were 1..3 instead of 2 * endpoint;
+ * see t6031-dcpext.dtsi.)
  *
  * The port's audio (DPA1 over the SIO) is not described yet.
  */
@@ -87,9 +90,10 @@
 			    "typec0-dpin0", "typec0-dpin1",
 			    "typec1-dpin0", "typec1-dpin1",
 			    "typec2-dpin0", "typec2-dpin1";
-	/* The crossbar's upstream port N is dispextN (ADT display-crossbar0). */
+	/* ATC3 crossbar selector 2 * endpoint + unit for dispext0, unit 0. */
 	mux-index = <0>;
 	apple,dptx-phy = <3>;
+	apple,typec-hybrid-first;
 
 	ports {
 		#address-cells = <1>;
