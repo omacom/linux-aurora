@@ -221,6 +221,23 @@ impl SepData {
         Some(refkey_blob)
     }
 
+    /// Whether a freshly created ref-key signs (`osgn`) and unseals (`oecd`)
+    /// a throwaway value, with `handle` still unlocked from its creation.
+    fn sks_refkey_round_trip(&self, handle: crate::sks::KeyBagHandle, blob: &[u8]) -> bool {
+        let Some(public_key) = Self::refkey_pub(blob) else {
+            return false;
+        };
+        let probe = [0x5au8; 32];
+        let Ok(sealed) = refkey_seal::ecies_seal(public_key, &probe) else {
+            return false;
+        };
+        let unsealed = self.sks_refkey_unseal(handle, blob, &sealed);
+        if unsealed.as_deref() != Some(&probe[..]) {
+            return false;
+        }
+        self.sks_refkey_sign(handle, blob, &[0u8; 32]).is_some()
+    }
+
     fn refkey_pub(blob: &[u8]) -> Option<&[u8]> {
         let rk_tlv = crate::der::refkey_find(blob, b"rk")?;
         let pub_raw =
@@ -266,6 +283,19 @@ impl SepData {
             );
             return;
         };
+        // A key created with an explicit ACL is persisted only once it has
+        // proved it still signs and unseals: an existing key file is never
+        // replaced, so a key the ACL locked out would end trusted-key
+        // sealing on this slot for good.
+        if *crate::module_parameters::refkey_attest_acl.value() != 0
+            && !self.sks_refkey_round_trip(handle, &blob)
+        {
+            dev_err!(
+                self.dev,
+                "sks: the new ref-key with the attestation ACL failed its sign/unseal round trip; not persisting it\n"
+            );
+            return;
+        }
         let Ok(f) = shim::StoreFile::open(path) else {
             dev_err!(self.dev, "sks: could not persist machine ref-key\n");
             return;
@@ -511,6 +541,13 @@ impl SepData {
             let request = crate::der::encode_refkey_set(&items)?;
             let out = self.sks_send(self.sks_req_refkey(handle.value(), &request)).ok_or(EIO)?;
             if out.reply.status != 0 {
+                // Most likely a ref-key created without the attestation
+                // ACL; the ACL is fixed at creation.
+                dev_warn!(
+                    self.dev,
+                    "sks: the enclave refused to attest the machine ref-key (status {}); a key created without refkey_attest_acl=1 cannot be attested\n",
+                    out.reply.status
+                );
                 return Err(EIO);
             }
             let body = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out).ok_or(EIO)?;
@@ -606,3 +643,4 @@ impl SepData {
         }
     }
 }
+
