@@ -4,6 +4,7 @@
 use crate::store::{Key, Store};
 use kernel::ioctl::{_IO, _IOR, _IOW, _IOWR};
 use kernel::prelude::*;
+use kernel::transmute::AsBytes;
 use kernel::uaccess::{UserPtr, UserSlice};
 
 pub(crate) const IFACE_VERSION: u32 = 4;
@@ -169,8 +170,8 @@ pub(crate) struct ExportAttestationHeader {
     pub(crate) reserved: [u8; 7],
 }
 
-// This type fixes the ioctl size; the handler writes its header and payload
-// separately to avoid placing the complete buffer on the kernel stack.
+// This type fixes the ioctl size; the reply is built on the heap by
+// `export_attestation_reply` to keep the complete buffer off the kernel stack.
 #[repr(C)]
 pub(crate) struct ExportAttestation {
     pub(crate) header: ExportAttestationHeader,
@@ -237,6 +238,72 @@ const IOC_DELETE_ALL: u32 = _IO(MAGIC, 0x09);
 pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x0a);
 pub(crate) const IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x0c);
 pub(crate) const IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x0d);
+
+// aurora-sep-export-attestation computes these by hand, and its tests compare
+// its values with these two literals.
+static_assert!(IOC_EXPORT_ATTESTATION == 0x9050_b10c);
+static_assert!(IOC_SYSTEM_PUBLIC_KEY == 0xd010_b10d);
+
+/// The header, the payload, then zeros up to `size`: every byte of the
+/// user's buffer is written.
+fn reply(header: &[u8], payload: &[u8], size: usize) -> Result<KVec<u8>> {
+    if header.len() + payload.len() > size {
+        return Err(EOVERFLOW);
+    }
+    let mut out = KVec::with_capacity(size, GFP_KERNEL)?;
+    out.extend_from_slice(header, GFP_KERNEL)?;
+    out.extend_from_slice(payload, GFP_KERNEL)?;
+    out.resize(size, 0u8, GFP_KERNEL)?;
+    Ok(out)
+}
+
+/// The complete `SEP_BIO_EXPORT_ATTESTATION` reply.
+///
+/// `EOVERFLOW` only for a DER over [`EXPORT_ATTESTATION_MAX`], as the uapi
+/// header documents. A public point that is not [`ATTEST_PUB_LEN`] bytes is a
+/// malformed enclave reply, `EIO`, as in `SEP_BIO_ATTEST`.
+pub(crate) fn export_attestation_reply(der: &[u8], public_key: &[u8]) -> Result<KVec<u8>> {
+    if der.len() > EXPORT_ATTESTATION_MAX {
+        return Err(EOVERFLOW);
+    }
+    if public_key.len() != ATTEST_PUB_LEN {
+        return Err(EIO);
+    }
+    let mut header = ExportAttestationHeader {
+        version: 1,
+        der_len: der.len() as u32,
+        public_key: [0u8; ATTEST_PUB_LEN],
+        reserved: [0u8; 7],
+    };
+    header.public_key.copy_from_slice(public_key);
+    reply(header.as_bytes(), der, core::mem::size_of::<ExportAttestation>())
+}
+
+/// Checks a `SEP_BIO_SYSTEM_PUBLIC_KEY` request: version 1 and no key yet.
+/// The selector is checked by the caller against what the enclave supports.
+pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader) -> Result {
+    if header.version != 1 || header.key_len != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// The complete `SEP_BIO_SYSTEM_PUBLIC_KEY` reply for request `header`.
+pub(crate) fn system_public_key_reply(
+    header: &SystemPublicKeyHeader,
+    data: &[u8],
+) -> Result<KVec<u8>> {
+    if data.len() > EXPORT_ATTESTATION_MAX {
+        return Err(EOVERFLOW);
+    }
+    let out = SystemPublicKeyHeader {
+        version: header.version,
+        system_key_type: header.system_key_type,
+        generation: header.generation,
+        key_len: data.len() as u32,
+    };
+    reply(out.as_bytes(), data, core::mem::size_of::<SystemPublicKey>())
+}
 
 pub(crate) struct MatchEvidence {
     identity: [u8; UUID_LEN],
@@ -1074,4 +1141,88 @@ pub(crate) fn open(session: &mut Session) -> Result<()> {
 
 pub(crate) fn release(session: &mut Session) {
     session.reset();
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_bio_reply)]
+mod tests {
+    use super::*;
+
+    fn u32_at(buf: &[u8], off: usize) -> u32 {
+        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn point() -> [u8; ATTEST_PUB_LEN] {
+        let mut p = [0x11u8; ATTEST_PUB_LEN];
+        p[0] = 4;
+        p
+    }
+
+    #[test]
+    fn export_reply_is_header_then_der_then_zeros() -> Result<()> {
+        let der = [0x30u8, 0x03, 0x02, 0x01, 0x07];
+        let out = export_attestation_reply(&der, &point())?;
+        assert_eq!(out.len(), core::mem::size_of::<ExportAttestation>());
+        assert_eq!(out.len(), 4176);
+        assert_eq!(u32_at(&out, 0), 1);
+        assert_eq!(u32_at(&out, 4), der.len() as u32);
+        assert!(out[8..8 + ATTEST_PUB_LEN] == point());
+        assert!(out[8 + ATTEST_PUB_LEN..80].iter().all(|b| *b == 0));
+        assert!(out[80..80 + der.len()] == der);
+        assert!(out[80 + der.len()..].iter().all(|b| *b == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn export_reply_takes_a_full_der_and_no_more() -> Result<()> {
+        let mut der = KVec::new();
+        der.resize(EXPORT_ATTESTATION_MAX, 0x5a, GFP_KERNEL)?;
+        let out = export_attestation_reply(&der, &point())?;
+        assert_eq!(out.len(), 4176);
+        assert_eq!(u32_at(&out, 4), EXPORT_ATTESTATION_MAX as u32);
+        assert!(out[80..].iter().all(|b| *b == 0x5a));
+        der.push(0x5a, GFP_KERNEL)?;
+        assert_eq!(export_attestation_reply(&der, &point()).err(), Some(EOVERFLOW));
+        Ok(())
+    }
+
+    #[test]
+    fn export_reply_refuses_a_wrong_size_point_with_eio() {
+        let der = [0x30u8, 0x00];
+        assert_eq!(export_attestation_reply(&der, &point()[..64]).err(), Some(EIO));
+        let long = [4u8; ATTEST_PUB_LEN + 1];
+        assert_eq!(export_attestation_reply(&der, &long).err(), Some(EIO));
+        assert_eq!(export_attestation_reply(&der, &[]).err(), Some(EIO));
+    }
+
+    fn request(version: u32, key_len: u32) -> SystemPublicKeyHeader {
+        SystemPublicKeyHeader { version, system_key_type: 2, generation: 2, key_len }
+    }
+
+    #[test]
+    fn system_request_needs_version_1_and_no_key() {
+        assert!(system_public_key_request(&request(1, 0)).is_ok());
+        assert_eq!(system_public_key_request(&request(0, 0)).err(), Some(EINVAL));
+        assert_eq!(system_public_key_request(&request(2, 0)).err(), Some(EINVAL));
+        assert_eq!(system_public_key_request(&request(1, 1)).err(), Some(EINVAL));
+    }
+
+    #[test]
+    fn system_reply_is_header_then_data_then_zeros() -> Result<()> {
+        let data = [0xa5u8; 97];
+        let out = system_public_key_reply(&request(1, 0), &data)?;
+        assert_eq!(out.len(), core::mem::size_of::<SystemPublicKey>());
+        assert_eq!(out.len(), 4112);
+        assert_eq!(u32_at(&out, 0), 1);
+        assert_eq!(u32_at(&out, 4), 2);
+        assert_eq!(u32_at(&out, 8), 2);
+        assert_eq!(u32_at(&out, 12), data.len() as u32);
+        assert!(out[16..16 + data.len()] == data);
+        assert!(out[16 + data.len()..].iter().all(|b| *b == 0));
+
+        let mut full = KVec::new();
+        full.resize(EXPORT_ATTESTATION_MAX + 1, 0, GFP_KERNEL)?;
+        assert_eq!(system_public_key_reply(&request(1, 0), &full).err(), Some(EOVERFLOW));
+        Ok(())
+    }
 }

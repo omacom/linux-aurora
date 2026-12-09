@@ -126,7 +126,8 @@ struct sep_bio_attest {
  * passed to the enclave. DER is returned verbatim, without SEP IPC framing;
  * encrypted attestation envelopes are valid results. No private key is exported.
  * version is 1; all reserved bytes and unused DER bytes are zero on success.
- * EOVERFLOW means the complete DER exceeds this API's fixed bound.
+ * EOVERFLOW means the complete DER exceeds this API's fixed bound. EBUSY means
+ * an enrol, a verify or a deletion is running; retry once it has finished.
  */
 #define SEP_BIO_EXPORT_ATTESTATION_MAX 4096
 struct sep_bio_export_attestation {

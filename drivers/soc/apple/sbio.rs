@@ -3533,32 +3533,21 @@ impl SepData {
         if !shim::capable_admin() {
             return Err(EPERM);
         }
-        let (der, public_key) = self.refkey_export_attestation()?;
-        if der.len() > bio::EXPORT_ATTESTATION_MAX || public_key.len() != bio::ATTEST_PUB_LEN {
-            return Err(EOVERFLOW);
-        }
-        let mut header = bio::ExportAttestationHeader {
-            version: 1,
-            der_len: der.len() as u32,
-            public_key: [0u8; bio::ATTEST_PUB_LEN],
-            reserved: [0u8; 7],
+        // The export recovers, unlocks and unloads the identity keybag in
+        // separate exchanges. Enrol and verify work items hold
+        // `catacomb_writer` for their whole run, and a deletion while it
+        // saves, so holding it keeps the export out of a match in progress,
+        // in either order. Refuse instead of waiting on a capture, as
+        // DELETE does while one is active.
+        let Some(_writer) = self.catacomb_writer.try_lock() else {
+            return Err(EBUSY);
         };
-        header.public_key.copy_from_slice(&public_key);
+        let (der, public_key) = self.refkey_export_attestation()?;
+        let reply = bio::export_attestation_reply(&der, &public_key)?;
         let user = kernel::uaccess::UserPtr::from_addr(arg);
-        let mut writer = kernel::uaccess::UserSlice::new(
-            user,
-            core::mem::size_of::<bio::ExportAttestation>(),
-        ).writer();
-        writer.write(&header)?;
-        writer.write_slice(&der)?;
-        // Always initialise the whole userspace struct, including unused tail.
-        let zeros = [0u8; 128];
-        let mut remaining = bio::EXPORT_ATTESTATION_MAX - der.len();
-        while remaining != 0 {
-            let n = remaining.min(zeros.len());
-            writer.write_slice(&zeros[..n])?;
-            remaining -= n;
-        }
+        kernel::uaccess::UserSlice::new(user, reply.len())
+            .writer()
+            .write_slice(&reply)?;
         Ok(bio::Handled {
             ret: 0,
             wake: false,
@@ -3574,32 +3563,17 @@ impl SepData {
             return Err(EPERM);
         }
         let user = kernel::uaccess::UserPtr::from_addr(arg);
-        let mut header: bio::SystemPublicKeyHeader = kernel::uaccess::UserSlice::new(
+        let header: bio::SystemPublicKeyHeader = kernel::uaccess::UserSlice::new(
             user,
             core::mem::size_of::<bio::SystemPublicKeyHeader>(),
         ).reader().read()?;
-        if header.version != 1 || header.key_len != 0 {
-            return Err(EINVAL);
-        }
+        bio::system_public_key_request(&header)?;
         // refkey_system_public_key() never returns empty data (EIO).
         let data = self.refkey_system_public_key(header.system_key_type, header.generation)?;
-        if data.len() > bio::EXPORT_ATTESTATION_MAX {
-            return Err(EOVERFLOW);
-        }
-        header.key_len = data.len() as u32;
-        let mut writer = kernel::uaccess::UserSlice::new(
-            user,
-            core::mem::size_of::<bio::SystemPublicKey>(),
-        ).writer();
-        writer.write(&header)?;
-        writer.write_slice(&data)?;
-        let zeros = [0u8; 128];
-        let mut remaining = bio::EXPORT_ATTESTATION_MAX - data.len();
-        while remaining != 0 {
-            let n = remaining.min(zeros.len());
-            writer.write_slice(&zeros[..n])?;
-            remaining -= n;
-        }
+        let reply = bio::system_public_key_reply(&header, &data)?;
+        kernel::uaccess::UserSlice::new(user, reply.len())
+            .writer()
+            .write_slice(&reply)?;
         Ok(bio::Handled {
             ret: 0,
             wake: false,

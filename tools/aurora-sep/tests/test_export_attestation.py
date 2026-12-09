@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,7 @@ from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "aurora-sep-export-attestation"
 UAPI = Path(__file__).resolve().parents[3] / "include/uapi/linux/apple-sep.h"
+BIO_RS = Path(__file__).resolve().parents[3] / "drivers/soc/apple/bio.rs"
 LOADER = importlib.machinery.SourceFileLoader("export_attestation", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 EXPORT = importlib.util.module_from_spec(SPEC)
@@ -266,6 +268,22 @@ int main(void)
         self.assertEqual(system, EXPORT.SYSTEM_PUBLIC_KEY)
         self.assertEqual(export_size, EXPORT.RESPONSE_SIZE)
         self.assertEqual(system_size, EXPORT.SYSTEM_RESPONSE_SIZE)
+
+    def test_ioctl_numbers_match_the_driver(self):
+        # bio.rs pins the numbers it decodes with static_assert!, so the
+        # hand-computed values here, the uapi header (above) and the
+        # driver cannot drift apart unnoticed.
+        if not BIO_RS.exists():
+            self.skipTest("needs the kernel source tree")
+        source = BIO_RS.read_text()
+        pinned = {}
+        for name in ("IOC_EXPORT_ATTESTATION", "IOC_SYSTEM_PUBLIC_KEY"):
+            match = re.search(
+                r"static_assert!\(" + name + r" == (0x[0-9a-f_]+)\);", source)
+            self.assertIsNotNone(match, f"bio.rs does not pin {name}")
+            pinned[name] = int(match.group(1).replace("_", ""), 16)
+        self.assertEqual(pinned["IOC_EXPORT_ATTESTATION"], EXPORT.EXPORT_ATTESTATION)
+        self.assertEqual(pinned["IOC_SYSTEM_PUBLIC_KEY"], EXPORT.SYSTEM_PUBLIC_KEY)
 
     def test_rejects_truncation_padding_and_noncanonical_der(self):
         for data in [ENVELOPE[:-1], ENVELOPE + b"\0", b"\x30\x80\0\0",

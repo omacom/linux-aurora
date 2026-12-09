@@ -40,6 +40,8 @@ Errors from the ioctls:
   missing.
 - `EINVAL`: the ref-key file is corrupt or has an unexpected size.
 - `EOVERFLOW`: the enclave returned more than 4096 bytes.
+- `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is
+  running on the device; retry once it has finished.
 - `ENODEV` or `ETIMEDOUT`: the enclave key store did not come up.
 - `EIO`: any other enclave failure, such as a key store that failed to
   initialise, a refused attestation or a malformed reply.
