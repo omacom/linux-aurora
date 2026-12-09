@@ -258,8 +258,12 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     },
     persistent_enrol: true,
     nonce_session: false,
-    // As T8103. On J316s, creating the identity keybag also rewrites a
-    // session record that predates Linux, so the guard stays off there.
+    // Unlike T8103, unguarded by default. The keybag-create window now lets
+    // the one pre-Linux kind-4 rewrite through at level 1, but installs that
+    // ran this profile unguarded (J314c) hold Linux records the guard's list
+    // never saw, and level 1 would refuse them. Raising the default needs a
+    // migration of those records first; until then pass xart_guard=1 to
+    // opt in on a fresh install.
     xart_guard: 0,
 };
 
