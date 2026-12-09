@@ -204,7 +204,9 @@ static inline void __mpam_guest_load(void)
  * vcpu is loaded, like its other EL1 registers. The VM key and APSTS are
  * not guest state: they are written on every load, before the guest's
  * keys, so that a CPU never runs a vcpu under another VM's key. The host
- * runs at EL2 and doesn't use any of them, so nothing is restored on put.
+ * runs at EL2 and doesn't use any of them. The VM key is cleared on put so
+ * that it does not stay in a CPU after the vcpu leaves it (it is wiped from
+ * memory when the VM is destroyed); APSTS is left as it is.
  */
 static void __apple_pauth_load(struct kvm_vcpu *vcpu)
 {
@@ -235,6 +237,11 @@ static void __apple_pauth_save(struct kvm_vcpu *vcpu)
 	ctxt_sys_reg(ctxt, APPLE_APCTL_EL1) = read_sysreg_s(SYS_IMP_APL_APCTL_EL12);
 	ctxt_sys_reg(ctxt, APPLE_KERNKEYLO_EL1) = read_sysreg_s(SYS_IMP_APL_KERNKEYLO_EL12);
 	ctxt_sys_reg(ctxt, APPLE_KERNKEYHI_EL1) = read_sysreg_s(SYS_IMP_APL_KERNKEYHI_EL12);
+
+	/* After the guest's keys are saved: the next load writes both again */
+	isb();
+	write_sysreg_s(0, SYS_IMP_APL_APVMKEYLO_EL2);
+	write_sysreg_s(0, SYS_IMP_APL_APVMKEYHI_EL2);
 }
 
 /**

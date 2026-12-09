@@ -12,6 +12,7 @@
 #include <linux/kvm_host.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/mman.h>
@@ -3022,20 +3023,58 @@ void kvm_arch_irq_bypass_start(struct irq_bypass_consumer *cons)
 	kvm_arm_resume_guest(irqfd->kvm);
 }
 
-DEFINE_STATIC_KEY_FALSE(kvm_apple_pauth);
+/*
+ * Apple PAuth virtualization is opt-in. With it on, every VM runs under a
+ * random VM key that userspace can neither read nor set (see
+ * __apple_pauth_load()), so a guest that signs pointers in Apple mode
+ * cannot be restored into another VM. Hosts that run macOS guests on QEMU's
+ * vmapple machine turn it on with kvm.apple_pauth=1; everyone else keeps
+ * the upstream behaviour. After init the parameter reads back whether the
+ * state is really handled.
+ */
+static bool apple_pauth;
+module_param(apple_pauth, bool, 0444);
+MODULE_PARM_DESC(apple_pauth,
+		 "Virtualize Apple's PAuth state for macOS guests on M1/M2 hosts in VHE mode (default N); reads back Y only if enabled");
+
+DEFINE_STATIC_KEY_FALSE_RO(kvm_apple_pauth);
 
 static void __init kvm_apple_pauth_init(void)
 {
-	/*
-	 * The capability matches the CPU by MIDR at EL2, which a guest
-	 * hypervisor (nested virt) also sees, but there these registers UNDEF.
-	 * Apple machines have no firmware below EL2, so bare metal has no
-	 * SMCCC conduit, while a hypervisor below us provides one.
-	 */
-	if (!has_vhe() || !cpus_have_final_cap(ARM64_HAS_PAUTH_VIRT_APPLE) ||
-	    arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_NONE)
+	if (!apple_pauth)
 		return;
 
+	apple_pauth = false;
+
+	if (!has_vhe() || !cpus_have_final_cap(ARM64_HAS_PAUTH_VIRT_APPLE)) {
+		kvm_info("apple_pauth: needs an M1 or M2 host in VHE mode; Apple PAuth virtualization stays off\n");
+		return;
+	}
+
+	/*
+	 * The capability matches the CPU by MIDR at EL2, which a guest
+	 * hypervisor (nested virt) also sees, but there these registers UNDEF,
+	 * and an UNDEF at EL2 on the first vcpu_load panics the host. Neither
+	 * test below proves bare metal on its own, so require both:
+	 *
+	 * - the firmware describes an Apple machine: a VM's device tree (QEMU
+	 *   virt, or any other VMM's) does not claim "apple,arm-platform";
+	 * - there is no SMCCC conduit: Apple machines have no firmware below
+	 *   EL2, while a hypervisor below us normally provides PSCI. A
+	 *   hypervisor without SMCCC 1.1 or PSCI passes this test, which is
+	 *   why the first one is needed.
+	 */
+	if (!of_machine_is_compatible("apple,arm-platform")) {
+		kvm_info("apple_pauth: not an Apple machine (or running under a hypervisor); Apple PAuth virtualization stays off\n");
+		return;
+	}
+
+	if (arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_NONE) {
+		kvm_info("apple_pauth: an SMCCC conduit is present, so a hypervisor or firmware runs below EL2; Apple PAuth virtualization stays off\n");
+		return;
+	}
+
+	apple_pauth = true;
 	static_branch_enable(&kvm_apple_pauth);
 	kvm_info("Apple PAuth virtualization state enabled\n");
 }

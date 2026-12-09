@@ -413,7 +413,8 @@ struct kvm_arch {
 
 	/*
 	 * Apple PAuth VM key (APVMKEYLO/HI_EL2), random per VM, used by all
-	 * vCPUs for the VM's life. Only set if kvm_has_apple_pauth().
+	 * vCPUs for the VM's life. Only set if kvm_has_apple_pauth(), which
+	 * needs kvm.apple_pauth=1.
 	 */
 	u64 apple_vmkey[2];
 
@@ -1442,9 +1443,10 @@ static inline bool kvm_system_needs_idmapped_vectors(void)
 }
 
 /*
- * Apple's PAuth state is only handled under VHE on bare metal, where KVM
- * owns EL2 and reaches the guest's copy through the EL12 encodings. nVHE,
- * hVHE and protected mode never see it. Set once at init.
+ * Apple's PAuth state is only handled with kvm.apple_pauth=1, under VHE on
+ * bare metal, where KVM owns EL2 and reaches the guest's copy through the
+ * EL12 encodings. nVHE, hVHE and protected mode never see it. Set once at
+ * init, and read-only after it.
  */
 DECLARE_STATIC_KEY_FALSE(kvm_apple_pauth);
 

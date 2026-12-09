@@ -1541,6 +1541,15 @@ static unsigned int apple_pauth_visibility(const struct kvm_vcpu *vcpu,
  * key management hypercalls with KVM_SET_ONE_REG on the EL12 encodings.
  * The guest itself can't access it: if its access traps, it UNDEFs, as
  * do the EL1 forms, APSTS and the VM key, which have no entry here.
+ *
+ * Values are taken whole, without a writable-bits mask. They are the
+ * guest's own EL1 copies, reached through the EL12 aliases, and only act on
+ * that guest's EL1/EL0 pointer authentication; the host at EL2 uses
+ * APCTL_EL2 and its own keys. Userspace already owns the rest of the
+ * guest's state. No list of APCTL bits is complete enough for a mask: m1n1
+ * names bits 0, 2 and 3, while QEMU's vmapple support writes 0x19 or 0x1b
+ * (bits 0, 1, 3 and 4), and whatever the hardware reads back on put must
+ * survive a KVM_GET_ONE_REG/KVM_SET_ONE_REG round trip for migration.
  */
 #define APPLE_PAUTH_REG(enc, r)						\
 	{ SYS_DESC(SYS_IMP_APL_ ## enc), undef_access, reset_val, r, 0,	\

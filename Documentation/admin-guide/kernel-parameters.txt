@@ -3072,6 +3072,20 @@ Kernel parameters
 	kvm.ignore_msrs=[KVM] Ignore guest accesses to unhandled MSRs.
 			Default is 0 (don't ignore, but inject #GP)
 
+	kvm.apple_pauth=
+			[KVM,ARM64] Virtualize Apple's pointer authentication
+			state (APCTL, the kernel key and the VM key) for
+			macOS guests, such as those of QEMU's vmapple machine.
+			Only takes effect on M1 and M2 hosts (Apple CPUs
+			whose registers are unlocked) running KVM in VHE mode
+			on bare metal; elsewhere it logs why and stays off,
+			and /sys/module/kvm/parameters/apple_pauth reads N.
+			When on, every VM runs under a random VM key that
+			userspace cannot read or set, so a guest that signs
+			pointers in Apple mode cannot be migrated or restored
+			into another VM.
+			Default is N (off).
+
 	kvm.eager_page_split=
 			[KVM,X86] Controls whether or not KVM will try to
 			proactively split all huge pages during dirty logging.

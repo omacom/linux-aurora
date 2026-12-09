@@ -2632,6 +2632,16 @@ arm64 system registers have the following id bit patterns::
      derived from the register encoding for CNTV_CVAL_EL0.  As this is
      API, it must remain this way.
 
+With the kvm.apple_pauth module parameter on (default off; M1 and M2 hosts
+in VHE mode only), three Apple IMPDEF registers of the guest are listed and
+accessible through their EL12 encodings: KERNKEYLO_EL12 (3, 6, 15, 2, 3),
+KERNKEYHI_EL12 (3, 6, 15, 2, 4) and APCTL_EL12 (3, 6, 15, 15, 0). They
+reset to 0 and are not accessible to the guest itself. Each VM then also
+runs under a random VM key that is not exposed, so a guest that signs
+pointers in Apple mode cannot be restored into another VM. Without the
+parameter these registers are not listed and accessing them fails with
+ENOENT.
+
 arm64 firmware pseudo-registers have the following bit pattern::
 
   0x6030 0000 0014 <regno:16>
