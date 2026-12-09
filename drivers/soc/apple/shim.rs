@@ -16,6 +16,13 @@ extern "C" {
     fn sep_store_write(handle: *mut c_void, off: i64, buf: *const c_void, len: usize) -> c_long;
     fn sep_store_sync(handle: *mut c_void) -> c_int;
     fn sep_store_sync_parent(handle: *mut c_void) -> c_int;
+    fn sep_store_dir_ready(dir: *const c_char) -> c_int;
+    fn sep_store_publish(
+        dir: *const c_char,
+        name: *const c_char,
+        buf: *const c_void,
+        len: usize,
+    ) -> c_int;
     fn sep_random_bytes(buf: *mut c_void, len: usize) -> c_int;
 }
 
@@ -25,6 +32,30 @@ pub(crate) fn random_bytes(buf: &mut [u8]) -> Result<()> {
     // bytes (via `get_random_bytes`) and retains no reference to the buffer.
     let ret = unsafe { sep_random_bytes(buf.as_mut_ptr().cast(), buf.len()) };
     kernel::error::to_result(ret)
+}
+
+/// `Ok` when `dir` is a directory on a writable, non-volatile filesystem;
+/// `EAGAIN` while it is missing, read-only, or on rootfs, tmpfs or ramfs
+/// (its filesystem is not mounted yet). Other lookup errors as they are.
+pub(crate) fn store_dir_ready(dir: &CStr) -> Result<()> {
+    // SAFETY: `dir` is NUL-terminated and only read for the call.
+    kernel::error::to_result(unsafe { sep_store_dir_ready(dir.as_char_ptr()) })
+}
+
+/// Publishes `data` as the new file `name` in `dir`, never replacing one:
+/// written and synced unnamed, then linked in. `EEXIST` when `name` exists;
+/// on any error no file named `name` was created and nothing partial is left.
+pub(crate) fn store_publish(dir: &CStr, name: &CStr, data: &[u8]) -> Result<()> {
+    // SAFETY: `dir` and `name` are NUL-terminated, `data` is readable for its
+    // length, and the shim keeps no reference to any of them after the call.
+    kernel::error::to_result(unsafe {
+        sep_store_publish(
+            dir.as_char_ptr(),
+            name.as_char_ptr(),
+            data.as_ptr().cast::<c_void>(),
+            data.len(),
+        )
+    })
 }
 
 /// Backing-store file handle.

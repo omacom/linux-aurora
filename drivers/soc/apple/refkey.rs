@@ -13,8 +13,12 @@ use kernel::sync::atomic::Relaxed;
 
 pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
 
+/// The key store: the directory that holds the machine ref-key files.
+const MACHINE_REFKEY_DIR: &CStr = c"/var/lib";
 const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
+const MACHINE_REFKEY_NAME: &CStr = c"aurora-sep-refkey.bin";
 const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
+const MACHINE_REFKEY_V2_NAME: &CStr = c"aurora-sep-refkey-v2.bin";
 
 /// The machine ref-key file the refkey_v2 parameter selects. Creation,
 /// sealing and export must all read the same one.
@@ -23,6 +27,15 @@ fn machine_refkey_path() -> &'static CStr {
         MACHINE_REFKEY_V2_PATH
     } else {
         MACHINE_REFKEY_PATH
+    }
+}
+
+/// The name of [`machine_refkey_path`] in [`MACHINE_REFKEY_DIR`].
+fn machine_refkey_name() -> &'static CStr {
+    if *crate::module_parameters::refkey_v2.value() != 0 {
+        MACHINE_REFKEY_V2_NAME
+    } else {
+        MACHINE_REFKEY_NAME
     }
 }
 
@@ -37,11 +50,13 @@ fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
 /// the middle of another's.
 pub(crate) struct RefkeySession {
     /// A key this boot created could not be kept (it failed its round trip
-    /// or could not be persisted). No further key is created until reboot.
+    /// or could not be persisted). No further key is created until reboot;
+    /// a key file that exists is still loaded.
     rejected: bool,
     /// The enclave's refusal to attest has been logged this boot.
     attest_refusal_logged: bool,
-    /// The refusal of `refkey_attest_acl=1` off J314c has been logged.
+    /// The refusal of `refkey_attest_acl=1` on a profile without ref-key
+    /// attestation has been logged.
     acl_refusal_logged: bool,
 }
 
@@ -124,6 +139,251 @@ fn existing_refkey_point(blob: &[u8]) -> Result<&[u8]> {
     match SepData::refkey_pub(blob) {
         Some(point) if point.first() == Some(&4) => Ok(point),
         _ => Err(EINVAL),
+    }
+}
+
+/// What follows trying the existing key file before a create: `Ok(true)`
+/// when it loaded, `Ok(false)` when it is missing (`ENOKEY`) and a key may
+/// be created, or the error. The file is always tried first, so a key
+/// rejected earlier this boot never hides one that exists.
+fn existing_or_may_create(load: Result, session: &RefkeySession) -> Result<bool> {
+    match load {
+        Ok(()) => Ok(true),
+        Err(e) if e == ENOKEY => session.may_create().map(|()| false),
+        Err(e) => Err(e),
+    }
+}
+
+/// How a failed publish of a new key file is handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistFailure {
+    /// A key file appeared meanwhile: keep that one and load it.
+    Appeared,
+    /// The key store went away or read-only (`/var` not mounted, remounted):
+    /// drop the new key and retry on a later request.
+    NotReady,
+    /// Anything else: drop the new key and create none again this boot.
+    Failed,
+}
+
+fn persist_failure(error: Error) -> PersistFailure {
+    if error == EEXIST {
+        PersistFailure::Appeared
+    } else if [EAGAIN, ENOENT, ENOTDIR, EROFS].contains(&error) {
+        PersistFailure::NotReady
+    } else {
+        PersistFailure::Failed
+    }
+}
+
+/// What [`load_or_create_refkey`] reports to the log.
+#[derive(Clone, Copy)]
+enum Note {
+    AclUnsupported,
+    StoreNotReady(Error),
+    RoundTripFailed,
+    Appeared,
+    PersistFailed(Error),
+    Latched,
+}
+
+/// The steps of loading or creating the machine ref-key: the key file and
+/// the enclave, behind a trait so their order is tested without either.
+trait RefkeySteps {
+    /// The key file's bytes, a validated reference; `ENOENT` when the file
+    /// is missing, any other error when it exists but cannot be used.
+    fn read_file(&self) -> Result<KVec<u8>>;
+    /// `Ok` once the key store keeps files across boots; `EAGAIN` before.
+    fn store_ready(&self) -> Result;
+    /// A new enclave ref-key, a validated reference.
+    fn create(&self) -> Result<KVec<u8>>;
+    /// Whether a new key still unseals and signs.
+    fn passes_round_trip(&self, blob: &[u8]) -> bool;
+    /// Writes `blob` as the key file atomically: `EEXIST`, replacing
+    /// nothing, when one exists; never a partial file.
+    fn publish(&self, blob: &[u8]) -> Result;
+    /// Asks the enclave to delete a new key that is not kept.
+    fn delete(&self, blob: &[u8]);
+    fn note(&self, note: Note);
+}
+
+/// Drops a new key; with `latch`, no other is created until reboot, so a
+/// key the enclave or the store keeps rejecting is not created on every
+/// request.
+fn reject_new_refkey(
+    steps: &impl RefkeySteps,
+    session: &mut RefkeySession,
+    blob: &[u8],
+    latch: bool,
+) {
+    steps.delete(blob);
+    if latch {
+        session.rejected = true;
+        steps.note(Note::Latched);
+    }
+}
+
+/// The machine ref-key: its file when one exists, otherwise a new key,
+/// created only once the key store is ready and returned only once its file
+/// is in place. The file is tried before anything else, so neither a key
+/// rejected earlier this boot nor a store that was not ready then hides one.
+fn load_or_create_refkey(
+    steps: &impl RefkeySteps,
+    session: &mut RefkeySession,
+    attest_acl: bool,
+    acl_supported: bool,
+) -> Result<KVec<u8>> {
+    match steps.read_file() {
+        Err(e) if e == ENOENT => {}
+        // An existing file, usable or not, is never replaced.
+        loaded => return loaded,
+    }
+    session.may_create()?;
+    // The ACL is fixed at creation and has only been tried on the profiles
+    // with ref-key attestation. Elsewhere create no key at all rather than
+    // one without the ACL the parameter asked for, which could never be
+    // changed.
+    if attest_acl && !acl_supported {
+        if !session.acl_refusal_logged {
+            session.acl_refusal_logged = true;
+            steps.note(Note::AclUnsupported);
+        }
+        return Err(EOPNOTSUPP);
+    }
+    // A missing file says nothing while the store is not mounted: a key
+    // created now could not be kept, or would hide the one there.
+    if let Err(e) = steps.store_ready() {
+        steps.note(Note::StoreNotReady(e));
+        return Err(e);
+    }
+    let blob = steps.create()?;
+    // A key created with an explicit ACL is persisted only once it has
+    // proved it still signs and unseals: an existing key file is never
+    // replaced, so a key the ACL locked out would end trusted-key sealing
+    // on this slot for good.
+    if !keep_new_refkey(attest_acl, || steps.passes_round_trip(&blob)) {
+        steps.note(Note::RoundTripFailed);
+        reject_new_refkey(steps, session, &blob, true);
+        return Err(EKEYREJECTED);
+    }
+    let Err(e) = steps.publish(&blob) else {
+        return Ok(blob);
+    };
+    // No file names the new key: it is deleted whatever the cause.
+    match persist_failure(e) {
+        PersistFailure::Appeared => {
+            steps.note(Note::Appeared);
+            reject_new_refkey(steps, session, &blob, false);
+            steps.read_file()
+        }
+        PersistFailure::NotReady => {
+            steps.note(Note::StoreNotReady(e));
+            reject_new_refkey(steps, session, &blob, false);
+            Err(EAGAIN)
+        }
+        PersistFailure::Failed => {
+            steps.note(Note::PersistFailed(e));
+            reject_new_refkey(steps, session, &blob, true);
+            Err(e)
+        }
+    }
+}
+
+/// The machine ref-key file's bytes once they hold a usable reference.
+/// Open errors are returned as they are (`ENOENT`: missing).
+fn read_machine_refkey_file() -> Result<KVec<u8>> {
+    let file = shim::StoreFile::open_readonly(machine_refkey_path())?;
+    let size = machine_refkey_size(file.size()?)?;
+    let mut blob = KVec::new();
+    blob.resize(size, 0u8, GFP_KERNEL)?;
+    file.read_exact(0, &mut blob)?;
+    existing_refkey_point(&blob)?;
+    Ok(blob)
+}
+
+/// [`RefkeySteps`] on the enclave, with `handle` recovered and unlocked.
+struct EnclaveRefkeySteps<'a> {
+    sep: &'a SepData,
+    handle: crate::sks::KeyBagHandle,
+    secret: &'a [u8],
+}
+
+impl RefkeySteps for EnclaveRefkeySteps<'_> {
+    fn read_file(&self) -> Result<KVec<u8>> {
+        let read = read_machine_refkey_file();
+        if let Err(e) = &read {
+            if *e != ENOENT {
+                dev_err!(
+                    self.sep.dev,
+                    "sks: the machine ref-key file exists but cannot be used ({:?}); refusing replacement\n",
+                    e
+                );
+            }
+        }
+        read
+    }
+
+    fn store_ready(&self) -> Result {
+        shim::store_dir_ready(MACHINE_REFKEY_DIR)
+    }
+
+    fn create(&self) -> Result<KVec<u8>> {
+        let Some(blob) = self.sep.sks_create_refkey(self.handle, self.secret) else {
+            dev_warn!(
+                self.sep.dev,
+                "sks: could not create the machine ref-key; trusted-key sealing is unavailable for now\n"
+            );
+            return Err(EIO);
+        };
+        if existing_refkey_point(&blob).is_err() {
+            dev_err!(self.sep.dev, "sks: the new ref-key names no usable public point\n");
+            self.sep.sks_refkey_delete(self.handle, &blob);
+            return Err(EIO);
+        }
+        Ok(blob)
+    }
+
+    fn passes_round_trip(&self, blob: &[u8]) -> bool {
+        self.sep.sks_refkey_round_trip(self.handle, blob)
+    }
+
+    fn publish(&self, blob: &[u8]) -> Result {
+        shim::store_publish(MACHINE_REFKEY_DIR, machine_refkey_name(), blob)
+    }
+
+    fn delete(&self, blob: &[u8]) {
+        self.sep.sks_refkey_delete(self.handle, blob);
+    }
+
+    fn note(&self, note: Note) {
+        let sep = self.sep;
+        match note {
+            Note::AclUnsupported => dev_err!(
+                sep.dev,
+                "sks: refkey_attest_acl=1 is only supported on profiles with ref-key attestation, not {}; not creating the machine ref-key (unset it to create one without the ACL)\n",
+                sep.profile.name
+            ),
+            Note::StoreNotReady(e) => dev_warn!(
+                sep.dev,
+                "sks: the machine ref-key store (/var/lib) is not ready ({:?}); no key is created until it is\n",
+                e
+            ),
+            Note::RoundTripFailed => dev_err!(
+                sep.dev,
+                "sks: the new ref-key with the attestation ACL failed its sign/unseal round trip; not persisting it\n"
+            ),
+            Note::Appeared => dev_warn!(
+                sep.dev,
+                "sks: a machine ref-key file appeared while creating one; loading it instead of this key\n"
+            ),
+            Note::PersistFailed(e) => {
+                dev_err!(sep.dev, "sks: could not persist the machine ref-key ({:?})\n", e)
+            }
+            Note::Latched => dev_err!(
+                sep.dev,
+                "sks: no machine ref-key will be created again this boot; while its file is missing, trusted-key sealing and SEP_BIO_ATTEST fail with EKEYREJECTED until reboot\n"
+            ),
+        }
     }
 }
 
@@ -355,26 +615,6 @@ impl SepData {
         }
     }
 
-    /// A key this boot created and will not keep: delete it and, with
-    /// `latch`, create no other until reboot, so a key the enclave keeps
-    /// rejecting is not created again on every request.
-    fn reject_new_refkey(
-        &self,
-        session: &mut RefkeySession,
-        handle: crate::sks::KeyBagHandle,
-        blob: &[u8],
-        latch: bool,
-    ) {
-        self.sks_refkey_delete(handle, blob);
-        if latch {
-            session.rejected = true;
-            dev_err!(
-                self.dev,
-                "sks: no machine ref-key will be created again this boot; trusted-key sealing and SEP_BIO_ATTEST fail with EKEYREJECTED until reboot\n"
-            );
-        }
-    }
-
     /// Load the machine ref-key, or create and persist one when its file is
     /// missing, with `handle` recovered and unlocked by the caller.
     pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
@@ -388,118 +628,26 @@ impl SepData {
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
     ) -> Result {
-        let path = machine_refkey_path();
-
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
-
-        match shim::StoreFile::open_readonly(path) {
-            Ok(f) => {
-                let sz = f.size().unwrap_or(0);
-                if machine_refkey_size(sz).is_ok() {
-                    let mut blob: KVec<u8> = KVec::new();
-                    if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
-                        && f.read_exact(0, &mut blob).is_ok()
-                        && self.cache_machine_refkey(blob)
-                    {
-                        return Ok(());
-                    }
-                }
-                dev_err!(
-                    self.dev,
-                    "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
-                );
-                return Err(EINVAL);
-            }
-            // Only a missing file is created. Any other open failure (EACCES,
-            // EIO, /var not mounted yet) may hide an existing key.
-            Err(e) if e == ENOENT => {}
-            Err(e) => {
-                dev_err!(
-                    self.dev,
-                    "sks: could not open the machine ref-key file ({:?}); not creating one\n",
-                    e
-                );
-                return Err(e);
-            }
-        }
-        session.may_create()?;
+        let steps = EnclaveRefkeySteps { sep: self, handle, secret };
         let attest_acl = *crate::module_parameters::refkey_attest_acl.value() != 0;
-        // The ACL is fixed at creation and has only been tried on J314c.
-        // Elsewhere create no key at all rather than one without the ACL the
-        // parameter asked for, which could never be changed.
-        if attest_acl && !self.profile.refkey_attestation {
-            if !session.acl_refusal_logged {
-                session.acl_refusal_logged = true;
-                dev_err!(
-                    self.dev,
-                    "sks: refkey_attest_acl=1 is only supported on J314c; not creating the machine ref-key (unset it to create one without the ACL)\n"
-                );
-            }
-            return Err(EOPNOTSUPP);
-        }
-
-        let Some(blob) = self.sks_create_refkey(handle, secret) else {
-            dev_warn!(
-                self.dev,
-                "sks: could not create the machine ref-key; trusted-key sealing is unavailable this boot.\n"
-            );
-            return Err(EIO);
-        };
-        // A key created with an explicit ACL is persisted only once it has
-        // proved it still signs and unseals: an existing key file is never
-        // replaced, so a key the ACL locked out would end trusted-key
-        // sealing on this slot for good.
-        if !keep_new_refkey(attest_acl, || self.sks_refkey_round_trip(handle, &blob)) {
-            dev_err!(
-                self.dev,
-                "sks: the new ref-key with the attestation ACL failed its sign/unseal round trip; not persisting it\n"
-            );
-            self.reject_new_refkey(session, handle, &blob, true);
-            return Err(EKEYREJECTED);
-        }
-        // Create the file exclusively: a key file that appeared meanwhile is
-        // never overwritten.
-        let f = match shim::StoreFile::open_host(path) {
-            Ok((f, true)) => f,
-            Ok((_, false)) => {
-                dev_err!(
-                    self.dev,
-                    "sks: a machine ref-key file appeared while creating one; keeping it, not this key\n"
-                );
-                // The next request loads that file.
-                self.reject_new_refkey(session, handle, &blob, false);
-                return Err(EEXIST);
-            }
-            Err(e) => {
-                dev_err!(self.dev, "sks: could not persist machine ref-key ({:?})\n", e);
-                self.reject_new_refkey(session, handle, &blob, true);
-                return Err(e);
-            }
-        };
-        if let Err(e) = f.write_all(0, &blob).and_then(|()| f.sync()) {
-            dev_err!(self.dev, "sks: machine ref-key persistence failed\n");
-            self.reject_new_refkey(session, handle, &blob, true);
-            return Err(e);
-        }
-        if self.cache_machine_refkey(blob) {
-            Ok(())
-        } else {
-            Err(EIO)
-        }
+        let blob =
+            load_or_create_refkey(&steps, session, attest_acl, self.profile.refkey_attestation)?;
+        self.cache_machine_refkey(blob)
     }
 
-    fn cache_machine_refkey(&self, blob: KVec<u8>) -> bool {
-        let Some(pubv) = Self::refkey_pub(&blob) else {
-            return false;
-        };
+    /// Caches a validated reference, unless a key is cached already: a
+    /// consumer may have loaded one meanwhile, and it is never replaced.
+    fn cache_machine_refkey(&self, blob: KVec<u8>) -> Result {
         let mut pub_raw: KVec<u8> = KVec::new();
-        if pub_raw.extend_from_slice(pubv, GFP_KERNEL).is_err() {
-            return false;
+        pub_raw.extend_from_slice(existing_refkey_point(&blob)?, GFP_KERNEL)?;
+        let mut cached = self.machine_refkey.lock();
+        if cached.is_none() {
+            *cached = Some(MachineRefKey { blob, pub_raw });
         }
-        *self.machine_refkey.lock() = Some(MachineRefKey { blob, pub_raw });
-        true
+        Ok(())
     }
 
     // Export must work after reboot without taking ensure_machine_refkey's
@@ -508,35 +656,21 @@ impl SepData {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
-        let file =
-            shim::StoreFile::open_readonly(machine_refkey_path()).map_err(refkey_open_error)?;
-        let size = machine_refkey_size(file.size()?)?;
-        let mut blob = KVec::new();
-        blob.resize(size, 0u8, GFP_KERNEL)?;
-        file.read_exact(0, &mut blob)?;
-        let point = existing_refkey_point(&blob)?;
-        let mut public_key = KVec::new();
-        public_key.extend_from_slice(point, GFP_KERNEL)?;
-        let mut cached = self.machine_refkey.lock();
-        // Another consumer may have loaded the key while the file was read.
-        // Never replace that cached key with our file snapshot.
-        if cached.is_none() {
-            *cached = Some(MachineRefKey { blob, pub_raw: public_key });
-        }
-        Ok(())
+        self.cache_machine_refkey(read_machine_refkey_file().map_err(refkey_open_error)?)
     }
 
     /// The cached machine ref-key, loaded or, when its file is missing,
-    /// created. `EKEYREJECTED` once a created key was rejected this boot.
+    /// created. An existing file is loaded first, always; `EKEYREJECTED`
+    /// only when it is missing and a key created this boot was rejected,
+    /// `EAGAIN` while the key store is not mounted.
     fn ensure_machine_refkey(&self) -> Result<()> {
         if self.machine_refkey.lock().is_some() {
             return Ok(());
         }
         let mut session = self.refkey_session.lock();
-        if self.machine_refkey.lock().is_some() {
+        if existing_or_may_create(self.load_existing_machine_refkey(), &session)? {
             return Ok(());
         }
-        session.may_create()?;
         if !self.sks_ready() {
             return Err(ENODEV);
         }
@@ -934,6 +1068,228 @@ mod tests {
         assert!(!ran);
         assert!(keep_new_refkey(true, || true));
         assert!(!keep_new_refkey(true, || false));
+    }
+
+    use core::cell::Cell;
+
+    /// The key file and enclave as [`load_or_create_refkey`] sees them.
+    /// `file` is `None` while missing, `Some(Ok(byte))` holding a one-byte
+    /// reference, `Some(Err(e))` existing but unusable.
+    struct FakeSteps {
+        file: Cell<Option<core::result::Result<u8, Error>>>,
+        ready: Cell<Result>,
+        round_trip: bool,
+        publish: Cell<Result>,
+        /// A key file holding this byte appears while publishing (`EEXIST`).
+        appears: Option<u8>,
+        created: Cell<u32>,
+        deleted: Cell<u32>,
+        published: Cell<u32>,
+    }
+
+    /// The byte of a reference this fake's enclave creates.
+    const NEW: u8 = 0x20;
+
+    impl FakeSteps {
+        fn new() -> Self {
+            Self {
+                file: Cell::new(None),
+                ready: Cell::new(Ok(())),
+                round_trip: true,
+                publish: Cell::new(Ok(())),
+                appears: None,
+                created: Cell::new(0),
+                deleted: Cell::new(0),
+                published: Cell::new(0),
+            }
+        }
+    }
+
+    fn one_byte(byte: u8) -> Result<KVec<u8>> {
+        let mut blob = KVec::new();
+        blob.push(byte, GFP_KERNEL)?;
+        Ok(blob)
+    }
+
+    impl RefkeySteps for FakeSteps {
+        fn read_file(&self) -> Result<KVec<u8>> {
+            match self.file.get() {
+                None => Err(ENOENT),
+                Some(Ok(byte)) => one_byte(byte),
+                Some(Err(e)) => Err(e),
+            }
+        }
+
+        fn store_ready(&self) -> Result {
+            self.ready.get()
+        }
+
+        fn create(&self) -> Result<KVec<u8>> {
+            self.created.set(self.created.get() + 1);
+            one_byte(NEW)
+        }
+
+        fn passes_round_trip(&self, _blob: &[u8]) -> bool {
+            self.round_trip
+        }
+
+        fn publish(&self, blob: &[u8]) -> Result {
+            if let Some(byte) = self.appears {
+                self.file.set(Some(Ok(byte)));
+                return Err(EEXIST);
+            }
+            self.publish.get()?;
+            self.published.set(self.published.get() + 1);
+            self.file.set(Some(Ok(blob[0])));
+            Ok(())
+        }
+
+        fn delete(&self, _blob: &[u8]) {
+            self.deleted.set(self.deleted.get() + 1);
+        }
+
+        fn note(&self, _note: Note) {}
+    }
+
+    fn obtain(steps: &FakeSteps, session: &mut RefkeySession) -> Result<u8> {
+        load_or_create_refkey(steps, session, false, true).map(|blob| blob[0])
+    }
+
+    #[test]
+    fn a_missing_file_gets_a_new_persisted_key() {
+        let steps = FakeSteps::new();
+        let mut session = RefkeySession::new();
+        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
+        assert_eq!((steps.created.get(), steps.published.get()), (1, 1));
+        assert_eq!(steps.deleted.get(), 0);
+        // The next request loads the file rather than creating again.
+        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
+        assert_eq!(steps.created.get(), 1);
+    }
+
+    #[test]
+    fn the_latch_never_hides_an_existing_file() {
+        let steps = FakeSteps::new();
+        steps.file.set(Some(Ok(7)));
+        let mut session = RefkeySession::new();
+        session.rejected = true;
+        assert_eq!(obtain(&steps, &mut session), Ok(7));
+        assert_eq!(steps.created.get(), 0);
+
+        // ensure_machine_refkey: the file is tried before the latch.
+        assert_eq!(existing_or_may_create(Ok(()), &session), Ok(true));
+        assert_eq!(existing_or_may_create(Err(ENOKEY), &session), Err(EKEYREJECTED));
+        assert_eq!(existing_or_may_create(Err(EIO), &session), Err(EIO));
+        session.rejected = false;
+        assert_eq!(existing_or_may_create(Err(ENOKEY), &session), Ok(false));
+        assert_eq!(existing_or_may_create(Err(EACCES), &session), Err(EACCES));
+    }
+
+    #[test]
+    fn an_unusable_file_is_never_replaced() {
+        let steps = FakeSteps::new();
+        let mut session = RefkeySession::new();
+        for error in [EINVAL, EACCES, EIO] {
+            steps.file.set(Some(Err(error)));
+            assert_eq!(obtain(&steps, &mut session), Err(error));
+        }
+        assert_eq!(steps.created.get(), 0);
+        assert!(!session.rejected);
+    }
+
+    #[test]
+    fn nothing_is_created_or_latched_before_the_store_is_ready() {
+        let steps = FakeSteps::new();
+        steps.ready.set(Err(EAGAIN));
+        let mut session = RefkeySession::new();
+        assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
+        assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
+        assert_eq!((steps.created.get(), steps.deleted.get()), (0, 0));
+        assert!(!session.rejected);
+
+        // /var is mounted later, holding a key: it loads.
+        steps.ready.set(Ok(()));
+        steps.file.set(Some(Ok(9)));
+        assert_eq!(obtain(&steps, &mut session), Ok(9));
+        assert_eq!(steps.created.get(), 0);
+    }
+
+    #[test]
+    fn a_store_lost_while_persisting_is_retried_not_latched() {
+        let mut session = RefkeySession::new();
+        for error in [ENOENT, EROFS, ENOTDIR, EAGAIN] {
+            let steps = FakeSteps::new();
+            steps.publish.set(Err(error));
+            assert_eq!(obtain(&steps, &mut session), Err(EAGAIN));
+            // The new key is deleted, no file is left, nothing latched.
+            assert_eq!(steps.deleted.get(), 1);
+            assert!(steps.file.get().is_none());
+            assert!(!session.rejected);
+        }
+    }
+
+    #[test]
+    fn a_failed_persist_deletes_the_key_and_latches() {
+        let steps = FakeSteps::new();
+        steps.publish.set(Err(EIO));
+        let mut session = RefkeySession::new();
+        assert_eq!(obtain(&steps, &mut session), Err(EIO));
+        assert_eq!((steps.created.get(), steps.deleted.get()), (1, 1));
+        // No partial file is left to block later boots.
+        assert!(steps.file.get().is_none());
+        assert!(session.rejected);
+        assert_eq!(obtain(&steps, &mut session), Err(EKEYREJECTED));
+        assert_eq!(steps.created.get(), 1);
+        // A key file that shows up later still loads.
+        steps.file.set(Some(Ok(3)));
+        assert_eq!(obtain(&steps, &mut session), Ok(3));
+    }
+
+    #[test]
+    fn a_file_that_appears_while_creating_is_loaded() {
+        let mut steps = FakeSteps::new();
+        steps.appears = Some(5);
+        let mut session = RefkeySession::new();
+        assert_eq!(obtain(&steps, &mut session), Ok(5));
+        assert_eq!((steps.created.get(), steps.deleted.get()), (1, 1));
+        assert_eq!(steps.published.get(), 0);
+        assert!(!session.rejected);
+    }
+
+    #[test]
+    fn a_key_failing_its_round_trip_is_deleted_and_latched() {
+        let mut steps = FakeSteps::new();
+        steps.round_trip = false;
+        let mut session = RefkeySession::new();
+        assert_eq!(
+            load_or_create_refkey(&steps, &mut session, true, true).map(|b| b[0]),
+            Err(EKEYREJECTED)
+        );
+        assert_eq!((steps.deleted.get(), steps.published.get()), (1, 0));
+        assert!(session.rejected);
+    }
+
+    #[test]
+    fn the_acl_is_refused_without_ref_key_attestation() {
+        let steps = FakeSteps::new();
+        let mut session = RefkeySession::new();
+        let result = load_or_create_refkey(&steps, &mut session, true, false);
+        assert_eq!(result.err(), Some(EOPNOTSUPP));
+        assert!(session.acl_refusal_logged);
+        assert_eq!(steps.created.get(), 0);
+        // Without the ACL nothing needs the round trip.
+        assert_eq!(obtain(&steps, &mut session), Ok(NEW));
+    }
+
+    #[test]
+    fn persist_failures_are_sorted() {
+        assert_eq!(persist_failure(EEXIST), PersistFailure::Appeared);
+        for error in [EAGAIN, ENOENT, ENOTDIR, EROFS] {
+            assert_eq!(persist_failure(error), PersistFailure::NotReady);
+        }
+        for error in [EIO, ENOSPC, EDQUOT, EOPNOTSUPP, EACCES, EXDEV] {
+            assert_eq!(persist_failure(error), PersistFailure::Failed);
+        }
     }
 
     #[test]

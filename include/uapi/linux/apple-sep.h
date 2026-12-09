@@ -112,8 +112,10 @@ struct sep_bio_delete {
 /*
  * Signs challenge with the machine ref-key. Any opener may use an existing
  * key; a missing one is created only for a CAP_SYS_ADMIN caller (ENOKEY
- * otherwise). EKEYREJECTED: a key created this boot was rejected and none is
- * created again until reboot.
+ * otherwise). An existing key file is always used. EKEYREJECTED: the file is
+ * missing and a key created this boot was rejected; none is created again
+ * until reboot. EAGAIN: the file is missing and its store (/var/lib) is not
+ * mounted or writable yet; retry once it is.
  */
 struct sep_bio_attest {
 	__u32 sig_len;                              /* out: DER signature length */

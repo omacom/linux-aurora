@@ -16,6 +16,9 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/magic.h>
+#include <linux/mount.h>
+#include <linux/namei.h>
 #include <linux/sched.h>
 #include <linux/types.h>
 
@@ -167,5 +170,134 @@ int sep_store_sync_parent(void *handle)
 
 	ret = vfs_fsync(dir, 0);
 	fput(dir);
+	return ret;
+}
+
+/*
+ * Whether @dir can hold a store file that outlives this boot. Returns 0 when
+ * it is a directory on a writable, non-volatile filesystem, and -EAGAIN when
+ * it is missing, read-only, or on rootfs, tmpfs or ramfs: the filesystem that
+ * holds it is not mounted there (yet), and a file created now could hide or
+ * outlive nothing. Any other lookup error is returned as it is.
+ */
+int sep_store_dir_ready(const char *dir)
+{
+	struct super_block *sb;
+	struct file *d;
+	int ret = 0;
+
+	d = open_as_kernel(dir, O_RDONLY | O_DIRECTORY, 0);
+	if (IS_ERR(d)) {
+		ret = PTR_ERR(d);
+		return ret == -ENOENT || ret == -ENOTDIR ? -EAGAIN : ret;
+	}
+	sb = file_inode(d)->i_sb;
+	if (sb->s_magic == TMPFS_MAGIC || sb->s_magic == RAMFS_MAGIC ||
+	    sb_rdonly(sb) || __mnt_is_readonly(d->f_path.mnt))
+		ret = -EAGAIN;
+	fput(d);
+	return ret;
+}
+
+static int write_all_synced(struct file *f, const void *buf, size_t len)
+{
+	loff_t pos = 0;
+
+	while (pos < len) {
+		ssize_t n = kernel_write(f, buf + pos, len - pos, &pos);
+
+		if (n < 0)
+			return n;
+		if (n == 0)
+			return -EIO;
+	}
+	return vfs_fsync(f, 0);
+}
+
+/*
+ * Links the open unnamed file @tmp into the directory @d as @name. Fails with
+ * -EEXIST, replacing nothing, when @name exists.
+ */
+static int link_new_name(struct file *d, struct file *tmp, const char *name)
+{
+	struct vfsmount *mnt = d->f_path.mnt;
+	struct dentry *child;
+	int ret;
+
+	if (tmp->f_path.mnt != mnt)
+		return -EXDEV;
+	ret = mnt_want_write(mnt);
+	if (ret)
+		return ret;
+	child = start_creating(mnt_idmap(mnt), d->f_path.dentry, &QSTR(name));
+	if (IS_ERR(child)) {
+		ret = PTR_ERR(child);
+	} else {
+		if (d_really_is_positive(child))
+			ret = -EEXIST;
+		else
+			ret = vfs_link(tmp->f_path.dentry, mnt_idmap(mnt),
+				       d_inode(d->f_path.dentry), child, NULL);
+		end_creating(child);
+	}
+	mnt_drop_write(mnt);
+	return ret;
+}
+
+/*
+ * Publishes @len bytes of @buf as the new file @name (mode 0600) in @dir,
+ * never replacing an existing one. The bytes go to an unnamed O_TMPFILE in
+ * @dir and are synced before that file is linked in under @name, so @name
+ * either does not exist or holds all of them: a failed write leaves nothing
+ * behind, as the unnamed file is freed when it is closed.
+ *
+ * Returns 0 once @name is linked, -EEXIST when @name already exists, or
+ * another error, after which no file named @name was created. A failure to
+ * flush the directory after the link is only warned about: the file is
+ * complete, and reporting failure would have the caller discard what the
+ * file names.
+ */
+int sep_store_publish(const char *dir, const char *name, const void *buf,
+		      size_t len)
+{
+	const struct cred *old;
+	struct file *d, *tmp;
+	struct cred *kern;
+	struct path root;
+	int ret;
+
+	kern = prepare_kernel_cred(&init_task);
+	if (!kern)
+		return -ENOMEM;
+
+	task_lock(&init_task);
+	get_fs_root(init_task.fs, &root);
+	task_unlock(&init_task);
+
+	old = override_creds(kern);
+	d = file_open_root(&root, dir, O_RDONLY | O_DIRECTORY, 0);
+	if (IS_ERR(d)) {
+		ret = PTR_ERR(d);
+		goto out_creds;
+	}
+	tmp = file_open_root(&root, dir, O_TMPFILE | O_RDWR | O_LARGEFILE, 0600);
+	if (IS_ERR(tmp)) {
+		ret = PTR_ERR(tmp);
+		goto out_dir;
+	}
+
+	ret = write_all_synced(tmp, buf, len);
+	if (!ret)
+		ret = link_new_name(d, tmp, name);
+	if (!ret && vfs_fsync(d, 0))
+		pr_warn("sep: %s/%s is written, but its directory could not be flushed\n",
+			dir, name);
+
+	fput(tmp);
+out_dir:
+	fput(d);
+out_creds:
+	put_cred(revert_creds(old));
+	path_put(&root);
 	return ret;
 }

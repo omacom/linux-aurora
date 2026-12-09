@@ -52,6 +52,9 @@ long sep_store_write(void *handle, long long off, const void *buf,
 			    size_t len);
 int sep_store_sync(void *handle);
 int sep_store_sync_parent(void *handle);
+int sep_store_dir_ready(const char *dir);
+int sep_store_publish(const char *dir, const char *name, const void *buf,
+		      size_t len);
 
 /* -- sha_shim.c --------------------------------------------------------- */
 
