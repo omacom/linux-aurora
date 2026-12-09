@@ -153,6 +153,15 @@ static int apple_aes_snapshot_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * No revision check in probe: by the time probe runs, the platform core has
+ * already attached the power domain and IOMMU, which is the state change the
+ * review is about. The device tree decides instead: the node is disabled in
+ * the SoC dtsi and enabled only on boards whose block was verified as
+ * revision 3 (J314c). Within probe, the readiness check above still refuses
+ * to read the disable bank unless every revision-3 readiness bit is set.
+ * See Documentation/admin-guide/apple-sio-aes-snapshot.rst.
+ */
 static const struct of_device_id apple_aes_snapshot_match[] = {
 	{ .compatible = "apple,t6000-aes" },
 	{ }

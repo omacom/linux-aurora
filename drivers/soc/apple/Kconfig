@@ -92,13 +92,15 @@ config APPLE_SART
 
 config APPLE_SIO_AES_SNAPSHOT
 	tristate "Apple T6000 AES powered-state diagnostic snapshot"
+	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF && PM && DEBUG_FS
 	depends on APPLE_DART && APPLE_PMGR_PWRSTATE
 	help
 	  Cache the readiness and shared key-disable bits of a verified
-	  revision-3 T6000 SIO AES device during a powered probe. The device
-	  tree node is disabled by default and must be explicitly enabled
-	  for a reviewed diagnostic build. Normal power and IOMMU attachment
+	  revision-3 T6000 SIO AES device during a powered probe. The SoC
+	  device tree node is disabled; only boards whose AES block has been
+	  verified (J314c) enable it, and the driver itself does not check
+	  the revision before binding. Normal power and IOMMU attachment
 	  change hardware state; this is not an immutable boot-state report.
 	  The driver performs no AES register writes or cryptographic work.
 	  See Documentation/admin-guide/apple-sio-aes-snapshot.rst.
