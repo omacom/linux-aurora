@@ -13,7 +13,13 @@
 #define ACTLR_APPLE_TSO		BIT(1)
 
 /*
- * Apple pointer authentication extension (M1/M2), encodings as in m1n1.
+ * Apple pointer authentication extension (M1/M2). The encodings and names
+ * follow m1n1: APCTL, APSTS_EL12 and APVMKEY are in src/cpu_regs.h, and
+ * KERNKEYLO/HI_EL1, KERNKEYLO/HI_EL12 and APSTS_EL1 in the register list
+ * proxyclient/m1n1/apple_regs.json, whose hypervisor maps each _EL1
+ * register to its _EL12 alias (proxyclient/m1n1/hv/__init__.py). APSTS_EL1
+ * keeps m1n1's name although op1 is 6.
+ *
  * EL1 registers, and their EL12 aliases for a VHE hypervisor:
  */
 #define SYS_IMP_APL_APCTL_EL1		sys_reg(3, 4, 15, 0, 4)
