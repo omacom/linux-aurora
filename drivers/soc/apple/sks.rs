@@ -633,7 +633,7 @@ impl SepData {
             Err(e) if e == EEXIST => {
                 dev_err!(
                     self.dev,
-                    "sks: an earlier CREATE_KEYBAG never completed and may have left a bag; not creating another (start over with install-aurora-sep.sh --reset-touchid)\n"
+                    "sks: the identity keybag record is not committed: an earlier CREATE_KEYBAG never completed and may have left a bag, or a newer driver wrote a state this one does not know; not creating another (start over with install-aurora-sep.sh --reset-touchid)\n"
                 );
                 return false;
             }

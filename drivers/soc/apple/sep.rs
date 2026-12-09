@@ -2787,12 +2787,16 @@ module! {
             // has been attested through oska; the seal/unseal/sign check that
             // refkey.rs runs before persisting such a key has not yet run on
             // hardware. If the enclave denies the operations the ACL leaves
-            // out, that check fails and no key is persisted.
+            // out, that check fails and no key is persisted. Nothing caches
+            // the failure: ensure_machine_refkey() creates and checks a new
+            // key on every later request that needs one (trusted-key seal or
+            // unseal, SEP_BIO_ATTEST), so the description says so.
             description: "Create the machine ref-key with an ACL that permits attestation \
                 (oa, odel); only applied when the key is created. Attestation seen working on \
                 J314c. Such a key is persisted only if it also seals, unseals and signs (a \
-                check not yet run on hardware); otherwise none is kept, a new one is tried \
-                each boot and trusted-key sealing is unavailable",
+                check not yet run on hardware); otherwise none is kept, every trusted-key seal, \
+                unseal or attestation request creates and checks a new one, and trusted-key \
+                sealing is unavailable",
         },
         refkey_v2: u8 {
             default: 0,

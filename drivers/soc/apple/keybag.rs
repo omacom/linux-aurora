@@ -181,7 +181,7 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
     }
     let Some(provenance) = UuidProvenance::from_state(state) else {
         // Intent or unknown state: a bag may exist unnamed; creating again would
-        // orphan it permanently.
+        // orphan it permanently. The caller cannot tell the two apart.
         return Err(EEXIST);
     };
 
@@ -341,4 +341,24 @@ fn write_record(
     }
     file.write_all(0, &head)?;
     file.sync()
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_keybag_state)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_committed_states_name_a_bag() {
+        for p in [UuidProvenance::AsGenerated, UuidProvenance::ReadBackFromBag] {
+            assert!(UuidProvenance::from_state(p.state()) == Some(p));
+        }
+        // write_intent()'s record, the refused marker (handled before this
+        // lookup), and states a newer driver may write: no bag is named, so
+        // read() reports EEXIST and provisioning refuses to create another.
+        assert!(UuidProvenance::from_state(0).is_none());
+        assert!(UuidProvenance::from_state(STATE_REFUSED).is_none());
+        assert!(UuidProvenance::from_state(4).is_none());
+        assert!(UuidProvenance::from_state(u32::MAX).is_none());
+    }
 }
