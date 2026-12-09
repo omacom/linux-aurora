@@ -264,7 +264,9 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     // no window for the pre-Linux record a cold-boot create rewrites
     // (XART-SAFETY.md), so xart_guard=1 here keeps macOS's records safe but
     // leaves a fresh install without an identity keybag. Raising the
-    // default needs those records migrated first.
+    // default needs those records migrated first. The default was 1
+    // before, so installs that ran guarded lose the guard on upgrade unless
+    // they set xart_guard=1 (xart_guard.rs, XART-SAFETY.md).
     xart_guard: 0,
 };
 

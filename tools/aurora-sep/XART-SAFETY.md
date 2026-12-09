@@ -42,6 +42,14 @@ the pre-Linux record a cold-boot keybag creation rewrites (see below), so a
 fresh install there would get no identity keybag. Raising either default
 needs those records migrated first.
 
+Upgrading an M1 Pro/Max install: its default used to be 1. An install that
+ran guarded under that default runs unguarded after the upgrade, and the
+enclave can then rewrite or delete session records that are not on the list,
+macOS's included. To keep the guard, set `options apple_sep xart_guard=1` in
+`/etc/modprobe.d/` and reboot. The list kept while the guard was on still
+applies; records the enclave created while it was off are not on it and are
+refused like another OS's (see "Recovery when the guard refuses").
+
 What the guard allows depends on what the enclave writes, and that differs
 between restoring Touch ID at boot, using it, and setting it up. The driver
 does not choose these writes: the enclave asks for them through the xART

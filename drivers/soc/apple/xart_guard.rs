@@ -22,6 +22,13 @@
 //! already hold Linux records from before the list existed and would
 //! otherwise lose write access to them.
 //!
+//! The T6000 default used to be 1. An M1 Pro or Max install that ran guarded
+//! under it runs unguarded after the upgrade, and the enclave can then
+//! rewrite records that are not on the list, macOS's included. To keep the
+//! guard, set `xart_guard=1` (`options apple_sep xart_guard=1` in
+//! /etc/modprobe.d/). Records created while the guard was off are not on the
+//! list and are refused like another OS's (XART-SAFETY.md).
+//!
 //! The effective level, whether the list could be loaded and every refused
 //! write are reported in the driver's `diag` attributes, with what they make
 //! of a fingerprint match ([`Matching`]), so that a readiness check can tell
@@ -1006,7 +1013,9 @@ mod tests {
         assert_eq!(level(-1, profile::T8122.xart_guard), Some(1));
         // Off on the Neo, whose Linux records predate the list, and on
         // T6000/T6001, whose existing installs predate it too (see
-        // profile.rs and XART-SAFETY.md).
+        // profile.rs and XART-SAFETY.md). T6000/T6001 installs guarded
+        // under the earlier default of 1 lose the guard on upgrade unless
+        // they set xart_guard=1: level(1, 0) below.
         assert_eq!(level(-1, profile::T8140.xart_guard), None);
         assert_eq!(level(-1, profile::T6000.xart_guard), None);
         assert_eq!(level(i8::MIN, 1), Some(1));
