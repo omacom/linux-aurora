@@ -463,9 +463,22 @@ impl<F: ListFile> Guard<F> {
     /// How many entries Linux’s list held when it was loaded, or `None`
     /// without a list. A later boot compares it with an unfinished create’s
     /// intent to tell whether that create left a record.
+    ///
+    /// Entries are counted as [`Guard::listed_now`] counts them: whole
+    /// 32-byte slots in the file, repeated, damaged and marker entries
+    /// included, not distinct keys.
     pub(crate) fn listed_at_load(&self) -> Option<u64> {
         self.file.as_ref()?;
         Some(self.at_load)
+    }
+
+    /// How many entries Linux’s list holds now, in the unit of
+    /// [`Guard::listed_at_load`], or `None` without a list. An unfinished
+    /// create’s intent records this, and the next boot compares it with
+    /// that boot’s [`Guard::listed_at_load`].
+    pub(crate) fn listed_now(&self) -> Option<u64> {
+        self.file.as_ref()?;
+        Some(self.end / ENTRY_SIZE as u64)
     }
 
     fn adopt(&mut self, key: &Key) -> Result<()> {
@@ -546,11 +559,6 @@ impl<F: ListFile> Guard<F> {
         }
         self.window_used = true;
         true
-    }
-
-    /// How many records Linux's list holds now.
-    pub(crate) fn owned_len(&self) -> u64 {
-        self.owned.len() as u64
     }
 
     /// Why the write just allowed rewrites an existing record, if it does.
@@ -788,6 +796,40 @@ mod tests {
             assert!(!guard.take_window_for(&Key::new(3, [1; 16])));
         });
         assert!(!guard.take_window_for(&session(3)));
+    }
+
+    #[test]
+    fn listed_counts_agree_with_repeated_and_damaged_entries() -> Result<()> {
+        // A repeated entry, a damaged one and an old first-setup marker:
+        // fewer distinct keys than slots in the file.
+        let a = session(1);
+        let b = session(2);
+        let mut damaged = encode(&session(3));
+        damaged[9] ^= 1;
+        let mut bytes = list_of(&[a, b, a])?;
+        bytes.extend_from_slice(&damaged, GFP_KERNEL)?;
+        bytes.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        let bytes = RefCell::new(bytes);
+        let mut guard = Guard::with_file(1, keys(&[a, b])?, Ok(mem(&bytes)));
+        assert_eq!(guard.owned.len(), 2);
+        // An intent written now is compared with the next boot's count at
+        // load: with nothing listed in between they must be equal.
+        assert_eq!(guard.listed_at_load(), Some(5));
+        assert_eq!(guard.listed_now(), guard.listed_at_load());
+        assert!(may_retry_create(
+            Unfinished::Guarded(guard.listed_now().unwrap()),
+            Guard::with_file(1, keys(&[a, b])?, Ok(mem(&bytes))).listed_at_load(),
+        ));
+        // A record adopted after the intent shows up on the next boot.
+        let then = guard.listed_now().unwrap();
+        assert_eq!(guard.check(&session(4), true), Ok(()));
+        assert_eq!(guard.listed_now(), Some(then + 1));
+        let next = Guard::with_file(1, keys(&[a, b, session(4)])?, Ok(mem(&bytes)));
+        assert!(!may_retry_create(Unfinished::Guarded(then), next.listed_at_load()));
+        // Without a list there is nothing to count.
+        let none = Guard::<MemFile<'_>>::with_file(1, KVec::new(), Err(ENOENT));
+        assert_eq!(none.listed_now(), None);
+        Ok(())
     }
 
     #[test]

@@ -414,8 +414,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether this store accepts writes: `xart_writes=1` and APFS proved the
-    /// extent writable.
     /// Saves the current value of `key` before the guard lets the enclave
     /// rewrite it, and logs the rewrite. Refuses it when that fails.
     fn save_previous(&mut self, key: &Key) -> Result<()> {
@@ -443,6 +441,8 @@ impl Store {
         }
     }
 
+    /// Whether this store accepts writes: `xart_writes=1` and APFS proved the
+    /// extent writable.
     pub(crate) fn writes_enabled(&self) -> bool {
         self.writes_enabled
     }
@@ -472,8 +472,6 @@ impl Store {
             .map(|guard| (guard.effective_level(), guard.list_loaded()))
     }
 
-    /// Opens the guard's first-setup window (see [`crate::xart_guard`]).
-    /// `Ok(false)` without a guard or once this install has listed anything.
     /// The entries in Linux's list when it was loaded, or `None` without a
     /// list. Compared with an unfinished create's intent to tell whether that
     /// create left a record.
@@ -481,11 +479,10 @@ impl Store {
         self.guard.as_ref()?.listed_at_load()
     }
 
-    /// The entries in Linux's list now.
+    /// The entries in Linux's list now, counted as
+    /// [`Self::guard_listed_at_load`] counts them, or `None` without a list.
     pub(crate) fn guard_listed_now(&self) -> Option<u64> {
-        let guard = self.guard.as_ref()?;
-        guard.listed_at_load()?;
-        Some(guard.owned_len())
+        self.guard.as_ref()?.listed_now()
     }
 
     /// Byte offset of the APFS-resolved gigalocker extent in the container.
