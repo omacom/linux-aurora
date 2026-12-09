@@ -205,6 +205,10 @@ Description:
 				the next boot.
 		=========	============================================
 
+		A driver bound again (after an unbind) starts over at
+		"unknown": the outcome shown is always that of the
+		currently bound instance.
+
 		"failed" can be intentional. With provision_keybag=0, as on
 		a read-only install (xart_writes=0, provision_keybag=0), the
 		bring-up still publishes /dev/sep-bio when no identity
