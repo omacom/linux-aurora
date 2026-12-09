@@ -115,3 +115,10 @@ commit = "e6537bd424fd818c8bd5b46976918d2003817b3d"
 commits = ["e6537bd424fd818c8bd5b46976918d2003817b3d"]
 why = "M4/M5 GPU (G17): replace sorted dma_fence_array merge with inline-drained asahi_g17_barrier and 64-slot stack fast path to cut multi-dependency submit overhead"
 note = "5a097faf8d8d port of aurora-silicon/linux#3324 (c2070b586b6a) preserving scope_seen() chain coalescing, KVVec(GFP_KERNEL_ACCOUNT) fallback, and updated asahi-m4 ASan/UBSan selftests; retires automatically once merged upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4715"
+commit = "c77ccd9b55372363d0f8de685dc4252ff4b68433"
+merge = true
+why = "Firmware 27.2 alpha-only primaries on every T8142 and T6041 display processor, internal and external (apple,t8142-dcp; apple,t6041-dcp and apple,t6041-dcpext): offer XRGB8888 and XBGR8888 again with the A352 opaque-X property (0x4f), so XRGB-only clients such as plymouth reach the panel (the J815 LUKS passphrase field showed nothing before). 0x4f is measured on T6050 (K114s) and T8142 (J815), not on T6041"
+note = "carries 38caf32545ff with Ryan Murray's own resolution against 7ff22ce7b0bb (merge c77ccd9b5537, parents 38caf32545ff + 7ff22ce7b0bb); the PR head 8081fd0971d7 also merges aurora-silicon main 5a5a613b6553 (100 commits past intake 5a097faf8d8d), so it is not the carried commit. The other six commits of the series (#4663) are in intake 5a097faf8d8d; retires automatically on the next intake sync that includes #4715 (merged as f25cdcc4374f)"
