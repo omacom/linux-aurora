@@ -1092,6 +1092,7 @@ static int dcp_v14_external_catalog(struct apple_dcp_v14 *v14, struct apple_dcp 
 	if (ret)
 		return ret;
 	ctx.dcp = dcp;
+	ctx.shared_colors_policy = v14->shared_colors;
 	if (colors && colors->size) {
 		ctx.shared_colors = colors->data;
 		ctx.shared_colors_len = colors->size;
@@ -1177,12 +1178,16 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 		ret = dcp_v14_external_catalog(v14, dcp, generation);
 		if (ret == -ESTALE)
 			return;
-		if (ret && part == DCP_V14_DESC_COLOR) {
+		if (v14->shared_colors &&
+		    ((ret == -ENODATA &&
+		      (part == DCP_V14_DESC_COLOR ||
+		       (v14->described & DCP_V14_DESC_TIMING))) ||
+		     (ret && ret != -ENOMEM && part == DCP_V14_DESC_COLOR))) {
 			/*
-			 * The colors the catalog's modes were chosen from changed,
-			 * and the timings no longer give a mode: no mode is left.
+			 * The replaced property no longer offers a usable pair.
 			 */
-			dev_warn(dcp->dev, "display colors leave no usable timing: %d\n", ret);
+			dev_warn(dcp->dev,
+				 "display description leaves no usable timing: %d\n", ret);
 			if (dcp_modes_withdraw(dcp, generation))
 				return;
 			v14->described &= ~DCP_V14_DESC_TIMING;

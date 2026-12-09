@@ -419,6 +419,131 @@ static void v14_sc_not_shared(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->withdrawals, 0U);
 }
 
+/* Timing with custom dimensions, optional local color (id >= 0), unsafe and DSC IDs. */
+static struct v14_sc_blob *v14_sc_timing_ex(struct kunit *test, s64 id, s64 w, s64 h,
+					    s64 local_color_id, bool local_virtual,
+					    s64 unsafe, s64 dsc)
+{
+	struct v14_sc_blob *b = v14_sc_blob(test, 1);
+	u32 fields = 6 + (unsafe >= 0) + (dsc >= 0);
+
+	v14_sc_tag(b, 1, fields);
+	v14_sc_bool(b, "IsVirtual", false);
+	v14_sc_int(b, "ID", id);
+	v14_sc_int(b, "Score", 100);
+	v14_sc_dimension(b, "HorizontalAttributes", w, w + 160, 48, 32, (675U << 16) / 10);
+	v14_sc_dimension(b, "VerticalAttributes", h, h + 45, 3, 5, 60 << 16);
+	v14_sc_key(b, "ColorModes");
+	if (local_color_id >= 0) {
+		v14_sc_tag(b, 2, 1);
+		v14_sc_tag(b, 1, 8);
+		v14_sc_bool(b, "IsVirtual", local_virtual);
+		v14_sc_int(b, "ID", local_color_id);
+		v14_sc_int(b, "Score", 10);
+		v14_sc_int(b, "Depth", 8);
+		v14_sc_int(b, "Colorimetry", DCP_COLORIMETRY_RGB);
+		v14_sc_int(b, "DynamicRange", DCP_COLOR_YCBCR_RANGE_FULL);
+		v14_sc_int(b, "EOTF", DCP_EOTF_SDR_GAMMA);
+		v14_sc_int(b, "PixelEncoding", DCP_COLOR_FORMAT_RGB);
+	} else {
+		v14_sc_tag(b, 2, 0);
+	}
+	if (unsafe >= 0) {
+		v14_sc_key(b, "UnsafeColorElementIDs");
+		v14_sc_tag(b, 2, 1);
+		v14_sc_value(b, unsafe);
+	}
+	if (dsc >= 0) {
+		v14_sc_key(b, "DSCRequiredColorElementIDs");
+		v14_sc_tag(b, 2, 1);
+		v14_sc_value(b, dsc);
+	}
+	return b;
+}
+
+/* Replacement timings leaving zero usable pairs withdraw the stale catalog. */
+static void v14_sc_timing_replacement_withdraws(struct kunit *test)
+{
+	struct v14_sc *s = v14_sc_setup(test, true);
+
+	v14_sc_publish(test, s, "ColorElements", v14_sc_colors(test, v14_sc_id7, 1));
+	v14_sc_publish(test, s, "TimingElements", v14_sc_timings(test, 3, -1));
+	v14_sc_expect_mode(test, s, 3, 7);
+	v14_sc_publish(test, s, "TimingElements", v14_sc_timings(test, 4, 7));
+	v14_sc_expect_none(test, s);
+	KUNIT_EXPECT_EQ(test, s->withdrawals, 1U);
+	v14_sc_publish(test, s, "TimingElements", v14_sc_timings(test, 5, -1));
+	v14_sc_expect_mode(test, s, 5, 7);
+	KUNIT_EXPECT_FALSE(test, s->v14->colors_withdrew);
+}
+
+/* Local-only timing replaced with empty colors before ColorElements withdraws. */
+static void v14_sc_local_then_empty_before_colors(struct kunit *test)
+{
+	struct v14_sc *s = v14_sc_setup(test, true);
+
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 3, 1920, 1080, 9, false, -1, -1));
+	v14_sc_expect_mode(test, s, 3, 9);
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 4, 1920, 1080, -1, false, -1, -1));
+	v14_sc_expect_none(test, s);
+	KUNIT_EXPECT_EQ(test, s->withdrawals, 1U);
+	KUNIT_EXPECT_TRUE(test, s->v14->colors_withdrew);
+	/* Global ColorElements arriving later publishes usable modes and clears withdrawal. */
+	v14_sc_publish(test, s, "ColorElements", v14_sc_colors(test, v14_sc_id7, 1));
+	v14_sc_expect_mode(test, s, 4, 7);
+	KUNIT_EXPECT_FALSE(test, s->v14->colors_withdrew);
+}
+
+/* Local-only timing replaced with virtual-only local colors before ColorElements withdraws. */
+static void v14_sc_local_then_virtual_before_colors(struct kunit *test)
+{
+	struct v14_sc *s = v14_sc_setup(test, true);
+
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 3, 1920, 1080, 9, false, -1, -1));
+	v14_sc_expect_mode(test, s, 3, 9);
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 5, 1920, 1080, 99, true, -1, -1));
+	v14_sc_expect_none(test, s);
+	KUNIT_EXPECT_EQ(test, s->withdrawals, 1U);
+}
+
+/* A nonempty local ColorModes with only virtual entries must not use global colors. */
+static void v14_sc_local_virtual_no_fallback(struct kunit *test)
+{
+	struct v14_sc *s = v14_sc_setup(test, true);
+
+	v14_sc_publish(test, s, "ColorElements", v14_sc_colors(test, v14_sc_id7, 1));
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 3, 1920, 1080, 99, true, -1, -1));
+	v14_sc_expect_none(test, s);
+}
+
+/* Exact 2x1 tiled aggregate size admits DSC-required SDR color; non-tiled excludes it. */
+static void v14_sc_tiled_dsc_exemption(struct kunit *test)
+{
+	struct v14_sc *s = v14_sc_setup(test, true);
+
+	s->dcp->dptxport[0].tile_width = 5120;
+	s->dcp->dptxport[0].tile_height = 2880;
+	/* Pairs with smp_load_acquire(&dcp->dptxport[0].tile_hint) in iomfb.c. */
+	smp_store_release(&s->dcp->dptxport[0].tile_hint, true);
+	v14_sc_publish(test, s, "ColorElements", v14_sc_colors(test, v14_sc_id7, 1));
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 3, 5120, 2880, -1, false, -1, 7));
+	v14_sc_expect_mode(test, s, 3, 7);
+	/* Non-tiled dimensions keep the DSC restriction and withdraw. */
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 4, 2560, 2880, -1, false, -1, 7));
+	v14_sc_expect_none(test, s);
+	/* Unsafe color IDs remain excluded even on the tiled aggregate size. */
+	v14_sc_publish(test, s, "TimingElements",
+		       v14_sc_timing_ex(test, 5, 5120, 2880, -1, false, 7, 7));
+	v14_sc_expect_none(test, s);
+}
+
 static struct kunit_case v14_sc_cases[] = {
 	KUNIT_CASE(v14_sc_colors_then_timings),
 	KUNIT_CASE(v14_sc_timings_then_colors),
@@ -430,6 +555,11 @@ static struct kunit_case v14_sc_cases[] = {
 	KUNIT_CASE(v14_sc_stale_timings),
 	KUNIT_CASE(v14_sc_stale_stored_colors),
 	KUNIT_CASE(v14_sc_not_shared),
+	KUNIT_CASE(v14_sc_timing_replacement_withdraws),
+	KUNIT_CASE(v14_sc_local_then_empty_before_colors),
+	KUNIT_CASE(v14_sc_local_then_virtual_before_colors),
+	KUNIT_CASE(v14_sc_local_virtual_no_fallback),
+	KUNIT_CASE(v14_sc_tiled_dsc_exemption),
 	{}
 };
 

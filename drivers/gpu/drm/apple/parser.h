@@ -59,6 +59,11 @@ struct dcp_parse_ctx {
 	 */
 	const void *shared_colors;
 	u32 shared_colors_len;
+	/*
+	 * Processor uses shared-color semantics even before ColorElements is
+	 * published: a valid timing with no usable color pair reports -ENODATA.
+	 */
+	bool shared_colors_policy;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/*
 	 * T6030 external processor audio elements (DCP firmware 14.7, external
