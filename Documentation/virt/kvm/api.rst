@@ -405,7 +405,8 @@ Errors:
   ENOEXEC    the vcpu hasn't been initialized or the guest tried to execute
              instructions from device memory (arm64)
   ENOSYS     data abort outside memslots with no syndrome info and
-             KVM_CAP_ARM_NISV_TO_USER not enabled (arm64)
+             KVM_CAP_ARM_NISV_TO_USER not enabled (arm64; see
+             KVM_EXIT_ARM_NISV for the kvm.emulate_nisv_ldst exception)
   EPERM      SVE feature set but not finalized (arm64)
   =======    ==============================================================
 
@@ -7131,6 +7132,18 @@ executing the guest, or it can decide to suspend, dump, or restart the guest.
 Note that KVM does not skip the faulting instruction as it does for
 KVM_EXIT_MMIO, but userspace has to emulate any change to the processing state
 if it decides to decode and emulate the instruction.
+
+The host-wide module parameter kvm.emulate_nisv_ldst (default N) changes
+this for one class of instructions. When it is Y, KVM decodes an AArch64
+single-register load or store (immediate: unsigned offset, pre-index or
+post-index, not LDTR/STTR) whose base register is not SP and whose address
+matches the fault, and handles it as an ordinary MMIO access: in-kernel
+devices complete it, otherwise userspace gets KVM_EXIT_MMIO, whether or not
+KVM_CAP_ARM_NISV_TO_USER is enabled. KVM applies the base register
+writeback once the access completes, and not at all if userspace injects an
+external abort instead. Every other access without a syndrome, and every
+such access when the parameter is N, behaves as described above. Nested
+guests, AArch32 guests and protected VMs are never decoded.
 
 This feature isn't available to protected VMs, as userspace does not
 have access to the state that is required to perform the emulation.

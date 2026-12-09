@@ -159,19 +159,40 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
-static bool emulate_nisv_ldst = true;
+/*
+ * Off by default: with it on, an access that the documented ABI reports as
+ * KVM_EXIT_ARM_NISV (or fails with -ENOSYS without KVM_CAP_ARM_NISV_TO_USER)
+ * completes as an ordinary MMIO access instead. It is a host-wide switch for
+ * hosts that run guests needing it (macOS on QEMU's vmapple machine).
+ */
+static bool emulate_nisv_ldst;
 module_param(emulate_nisv_ldst, bool, 0644);
 MODULE_PARM_DESC(emulate_nisv_ldst,
-		 "Decode and emulate MMIO load/store-immediate aborts without a valid syndrome; non-decodable NISV aborts (or all NISV aborts when N) still exit to userspace via KVM_EXIT_ARM_NISV when KVM_CAP_ARM_NISV_TO_USER is enabled");
+		 "Decode and emulate MMIO load/store-immediate aborts without a valid syndrome (default N). When N, and for any access that is not decoded, the documented behaviour applies: KVM_EXIT_ARM_NISV with KVM_CAP_ARM_NISV_TO_USER, -ENOSYS without");
 
 /*
  * Some guests (macOS on the VMApple platform) access MMIO with writeback
  * forms such as "str w9, [x8, #128]!", for which the CPU reports no
- * instruction syndrome. Decode the single-register load/store (immediate)
- * class from guest memory, record any base-register writeback to be applied
- * upon MMIO completion in kvm_handle_mmio_return(), and synthesise a valid
- * ISS so the regular MMIO path (in-kernel devices or userspace) handles the
- * access. Anything else keeps the previous behaviour.
+ * instruction syndrome. With emulate_nisv_ldst=Y, decode the single-register
+ * load/store (immediate) class from guest memory, record any base-register
+ * writeback to be applied upon MMIO completion in kvm_handle_mmio_return(),
+ * and synthesise a valid ISS so the regular MMIO path (in-kernel devices or
+ * userspace) handles the access. Anything else keeps the previous behaviour.
+ *
+ * Known limits. Each either falls back to that behaviour or stays inside
+ * the guest:
+ *
+ * - The instruction is read again from guest memory through the guest's
+ *   current stage-1 tables, so it is not necessarily the one the CPU
+ *   executed: another vCPU may have rewritten or remapped the page since.
+ *   Only the direction (WnR) and the address (FAR) are checked against the
+ *   abort; size, Rt, sign extension and writeback come from the word read.
+ *   A guest racing its own MMIO instructions this way can only corrupt its
+ *   own state, as it could by executing the instruction it wrote.
+ * - Every form with SP as the base register (Rn == 31) is left alone, with
+ *   or without writeback, since SP is not reached through vcpu_get_reg().
+ * - The address is compared with FAR exactly. Under TBI the top byte of FAR
+ *   need not match the base register, so a tagged base is not emulated.
  */
 
 /*
@@ -295,12 +316,11 @@ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
 	vcpu->arch.mmio_wb.pending = false;
 
 	/*
-	 * VMMs such as QEMU unconditionally enable KVM_CAP_ARM_NISV_TO_USER to
-	 * inject external aborts for unhandled NISV faults. Decode supported
-	 * single-register load/store-immediate accesses here when
-	 * emulate_nisv_ldst=Y; non-decodable NISV aborts (or all NISV aborts
-	 * when emulate_nisv_ldst=N) still exit to userspace via
-	 * KVM_EXIT_ARM_NISV below.
+	 * With emulate_nisv_ldst=Y, decode supported single-register
+	 * load/store-immediate accesses here. Everything else, and every NISV
+	 * abort when emulate_nisv_ldst=N (the default), takes the documented
+	 * path below: KVM_EXIT_ARM_NISV if userspace enabled
+	 * KVM_CAP_ARM_NISV_TO_USER, -ENOSYS otherwise.
 	 */
 	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu))
 		kvm_emulate_nisv_ldst(vcpu);

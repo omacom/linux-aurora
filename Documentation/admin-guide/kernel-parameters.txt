@@ -3097,6 +3097,17 @@ Kernel parameters
 
 			Default is Y (on).
 
+	kvm.emulate_nisv_ldst=
+			[KVM,ARM64] Decode and emulate AArch64
+			single-register load/store (immediate) MMIO accesses
+			that fault without a valid instruction syndrome, such
+			as the writeback forms macOS guests use, instead of
+			returning KVM_EXIT_ARM_NISV (or -ENOSYS). See
+			KVM_EXIT_ARM_NISV in Documentation/virt/kvm/api.rst.
+			Can also be changed at runtime through
+			/sys/module/kvm/parameters/emulate_nisv_ldst.
+			Default is N (off).
+
 	kvm.enable_pmu=[KVM,X86]
 			If enabled, KVM will virtualize PMU functionality based
 			on the virtual CPU model defined by userspace.  This
