@@ -30,22 +30,30 @@ def item(text, marker):
 
 
 PREFIX = r'''
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code, unused_variables, unused_macros)]
 use std::{cell::{Cell, RefCell, RefMut}, mem::MaybeUninit, ops::{Deref, DerefMut},
           sync::{Arc, atomic::{AtomicBool, Ordering}}};
 type Error = i32;
 trait FromErrno { fn from_errno(value: i32) -> Self; }
 impl FromErrno for Error { fn from_errno(value: i32) -> Self { value } }
+trait ToErrno { fn to_errno(self) -> i32; }
+impl ToErrno for Error { fn to_errno(self) -> i32 { self } }
 type Result<T = ()> = std::result::Result<T, Error>;
 const GFP_KERNEL: u32 = 0;
 const EINVAL: Error = -22;
+const ENODEV: Error = -19;
 macro_rules! dev_info { ($($args:tt)*) => {{}}; }
+macro_rules! dev_warn { ($($args:tt)*) => {{ crate::WARN_CALLS.set(crate::WARN_CALLS.get() + 1); }}; }
 macro_rules! dev_err { ($($args:tt)*) => {{}}; }
 thread_local! {
     static FAIL: Cell<u32> = const { Cell::new(0) };
     static OWNER_DROPS: Cell<u32> = const { Cell::new(0) };
     static BUFFER_DROPS: Cell<u32> = const { Cell::new(0) };
     static PMP_CALLS: Cell<u32> = const { Cell::new(0) };
+    static T6031_PMP_CALLS: Cell<u32> = const { Cell::new(0) };
+    static T6031_PMP_RET: Cell<i32> = const { Cell::new(0) };
+    static T6031_PMP_ENABLE: Cell<Option<bool>> = const { Cell::new(None) };
+    static WARN_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 fn step(site: u32) -> Result {
     if FAIL.get() & (1 << site) != 0 { Err(-100 - site as i32) } else { Ok(()) }
@@ -77,11 +85,12 @@ struct AsahiDevice;
 impl AsahiDevice { fn as_ref(&self) -> &Self { self } }
 mod hw {
     #[derive(PartialEq)]
-    pub enum Platform { Adt, AdtWithPmp }
+    pub enum Platform { Adt, AdtWithPmp, DeviceTree }
 }
 struct Config { platform: hw::Platform }
 static CONFIG: Config = Config { platform: hw::Platform::Adt };
 static PMP_CONFIG: Config = Config { platform: hw::Platform::AdtWithPmp };
+static DT_CONFIG: Config = Config { platform: hw::Platform::DeviceTree };
 mod mmu { pub struct Uat; }
 mod regs {
     pub struct Identity;
@@ -165,6 +174,11 @@ mod boot {
             super::PMP_CALLS.set(super::PMP_CALLS.get() + 1);
             match super::step(13) { Ok(()) => 0, Err(e) => e }
         }
+        pub unsafe fn asahi_g15_pmp_report_t6031(enable: bool) -> i32 {
+            super::T6031_PMP_CALLS.set(super::T6031_PMP_CALLS.get() + 1);
+            super::T6031_PMP_ENABLE.set(Some(enable));
+            super::T6031_PMP_RET.get()
+        }
     }
     use super::{object::Objects, initdata::InitData, channel::Channels, event::Events};
     pub struct Session { _owner: Owner, uat: Arc<mmu::Uat>, regs: regs::Regs }
@@ -201,6 +215,8 @@ fn orphan() -> boot::Orphan {
 }
 fn reset(fail: u32) {
     FAIL.set(fail); OWNER_DROPS.set(0); BUFFER_DROPS.set(0); PMP_CALLS.set(0);
+    T6031_PMP_CALLS.set(0); T6031_PMP_RET.set(0); T6031_PMP_ENABLE.set(None);
+    WARN_CALLS.set(0);
 }
 fn retained(label: &str) {
     assert_eq!(OWNER_DROPS.get(), 0, "{label}: live session owner dropped");
@@ -257,12 +273,40 @@ fn main() {
     let firmware = Firmware::start_backend(&AsahiDevice, cfg, booted, &shared).expect("normal backend");
     assert_eq!(PMP_CALLS.get(), u32::from(cfg.platform == hw::Platform::AdtWithPmp),
                "PMP readiness used on the wrong platform");
+    assert_eq!(T6031_PMP_CALLS.get(), 0, "T6031 PMP report used on non-DeviceTree platform");
     assert!(Arc::ptr_eq(&uat, &firmware.session.uat()));
     assert!(!shared.orphaned.load(Ordering::Acquire));
     retained("normal success");
     std::mem::forget((shared, firmware));
     }
-    println!("PASS 26 retention cases: orphan OOM, six backend failure sites, four boot-completion sites, PMP readiness failure and both platform success paths");
+    for (ret, expect_warns, label) in [
+        (0, 0, "DeviceTree PMP ok"),
+        (ENODEV, 0, "DeviceTree ENODEV ignored"),
+        (-110, 1, "DeviceTree PMP non-fatal error"),
+    ] {
+        reset(1 << 13);
+        T6031_PMP_RET.set(ret);
+        let shared = Shared::new();
+        let booted = boot::start(&shared).expect("normal boot");
+        let uat: Arc<mmu::Uat> = booted.session.uat();
+        let firmware = Firmware::start_backend(&AsahiDevice, &DT_CONFIG, booted, &shared).expect(label);
+        assert_eq!(PMP_CALLS.get(), 0, "{label}: wrong PMP helper called");
+        assert_eq!(T6031_PMP_CALLS.get(), 1, "{label}: T6031 PMP helper not called");
+        assert_eq!(T6031_PMP_ENABLE.get(), Some(true), "{label}: expected enable=true");
+        assert_eq!(WARN_CALLS.get(), expect_warns, "{label}: unexpected warning count");
+        assert!(Arc::ptr_eq(&uat, &firmware.session.uat()));
+        assert!(!shared.orphaned.load(Ordering::Acquire));
+        retained(label);
+        std::mem::forget((shared, firmware));
+    }
+    reset(1 << 6);
+    let shared = Shared::new();
+    let result = Firmware::start_backend(&AsahiDevice, &DT_CONFIG, booted(), &shared);
+    assert!(matches!(result, Err(-106)), "DeviceTree init_graphs failure changed");
+    assert_eq!(T6031_PMP_CALLS.get(), 0, "T6031 PMP called despite init_graphs failure");
+    retained("DeviceTree backend failure");
+    std::mem::forget(shared);
+    println!("PASS 30 retention cases: orphan OOM, six backend failure sites, four boot-completion sites, PMP readiness failure, both ADT platform paths, and DeviceTree T6031 PMP paths");
     println!("normal success owner_drops={} buffer_drops={}", OWNER_DROPS.get(), BUFFER_DROPS.get());
 }
 '''
@@ -312,7 +356,7 @@ def main():
         name: hashlib.sha256(text.encode()).hexdigest()
         for name, text in [("mod.rs", mod), ("boot.rs", boot), ("kbox.rs", kbox)]},
         "rustc": subprocess.check_output([os.environ.get("HOSTRUSTC", "rustc"), "--version"], text=True).strip(),
-        "cases": 26, "public_old_source_control": CONTROL_REF, "variants": {}}
+        "cases": 30, "public_old_source_control": CONTROL_REF, "variants": {}}
     if args.mutations:
         receipt["old_control_sha256"] = hashlib.sha256(old.encode()).hexdigest()
     for name, text in variants.items():
@@ -344,7 +388,7 @@ def main():
     after = subprocess.run([str(out / "actual")], capture_output=True, text=True, check=True)
     receipt["actual_after_mutants"] = {"exit": after.returncode, "stdout": after.stdout, "stderr": after.stderr}
     receipt["fixed_invariants"] = {"live_session_owner_drops": 0, "firmware_buffer_drops": 0,
-                                   "checked_cases": 26}
+                                   "checked_cases": 30}
     (out / "result.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))
 

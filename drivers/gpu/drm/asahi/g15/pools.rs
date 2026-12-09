@@ -82,6 +82,10 @@ static_assert!(buffer::MAX_BLOCKS as u64 * buffer::BLOCK_BYTES == client::PB_HEA
 static_assert!(buffer::PAGE_LIST_SIZE as u64 == client::PB_PAGE_LIST_SIZE);
 static_assert!(uma_manager::SEEDS == sizes::FREELIST_SEED);
 static_assert!(uma_pools::POOL_SIZE == sizes::POOL_SIZE);
+// The render managers' pool-table entry count (+0x44) covers their eight 0x40-byte rows.
+static_assert!(
+    uma_manager::UNK_44_VALUE as usize == uma_pools::POOLS * uma_pools::POOL_TABLE_STRIDE / 8
+);
 // The ledger keeps the driver's PB maximum: it is not capped by [`growth::MAX_POSTED`]. The
 // initial posting (`tuning::PB_BLOCKS`) is clamped to MIN_BLOCKS..=PB_MAX_BLOCKS.
 static_assert!(tuning::PB_MAX_BLOCKS <= growth::MAX_POSTED);
