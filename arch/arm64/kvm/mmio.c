@@ -159,11 +159,6 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
-static bool emulate_nisv_ldst = true;
-module_param(emulate_nisv_ldst, bool, 0644);
-MODULE_PARM_DESC(emulate_nisv_ldst,
-		 "Decode and emulate MMIO load/store-immediate aborts that lack a valid syndrome");
-
 static bool kvm_nisv_insn_ipa(struct kvm_vcpu *vcpu, u64 *ipa)
 {
 	struct s1_walk_info wi = {
@@ -190,7 +185,8 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	__le32 raw;
 	u32 insn;
 
-	if (!emulate_nisv_ldst || vcpu_has_nv(vcpu) ||
+	if (!test_bit(KVM_ARCH_FLAG_NISV_LDST, &vcpu->kvm->arch.flags) ||
+	    vcpu_has_nv(vcpu) ||
 	    vcpu_mode_is_32bit(vcpu) ||
 	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV | ESR_ELx_S1PTW)))
 		return false;
