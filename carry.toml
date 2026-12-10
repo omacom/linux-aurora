@@ -301,3 +301,17 @@ commit = "bbbfc7960831c16ad5654ce5c406452360c1e6ba"
 commits = ["8833c907d6b35c451ed0e22b4311ea527d6f663e", "3001857af6da4cd64c5e4f4a504d98cd777064f2", "bbbfc7960831c16ad5654ce5c406452360c1e6ba"]
 why = "Apple NVMe (M1/M2/M3/M4 Pro ANS): send every flush to the drive (flush_interval default 0, no deferred acked-but-unsent flushes) and treat FUA as not durable on every ANS (NVME_QUIRK_BROKEN_FUA in the common quirk set), so a hard reset no longer loses writes that fsync had already confirmed or corrupts btrfs roots (aurora-silicon/linux#4469)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989 (merge cc22dab9ed31, head bbbfc7960831, tag carry-input/2989-bbbfc7960831): the three non-merge fix commits only, skipping forward-merge 43da713b1d61; applies cleanly onto carry/aurora-7.3.0-10 (981d03b3f090) -> carry/aurora-7.3.0-11 (1a7ab9adbe32) touching only drivers/nvme/host/apple.c and drivers/nvme/host/apple-m5-sleep.h; retires automatically on the intake sync that includes #2989's merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#2493"
+commit = "31526db064a4a76b8417a90c63dd73bc16759c56"
+commits = ["31526db064a4a76b8417a90c63dd73bc16759c56"]
+why = "Split large checksummed Btrfs reads into 256 KiB parts so verification can overlap later I/O on encrypted filesystems."
+note = "Carry the read split alone. The split-bio status prerequisite from #2463 is already in the 7.3 base."
+
+[[carry]]
+pr = "aurora-silicon/linux#5400"
+commit = "2c7c6ab972e47a78f519a0b64bd41b43d548025b"
+commits = ["2c7c6ab972e47a78f519a0b64bd41b43d548025b"]
+why = "Keep checksum-split children of a blocking Btrfs direct read independently completable so verification can start before the last transfer completes."
+note = "Apply after #2493. Carry only the follow-up commit from #5400. The parent split and the upstream branch merge are already accounted for."
