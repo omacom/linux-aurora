@@ -284,6 +284,18 @@ struct apple_nvme_hw {
 	unsigned long quirks;
 };
 
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+struct apple_nvme;
+
+struct apple_nvme_late_cqe_ops {
+	ktime_t (*now)(struct apple_nvme *anv);
+	void (*delay)(struct apple_nvme *anv);
+	void (*before_relock)(struct apple_nvme *anv);
+	unsigned int wait_iters;
+	unsigned int lock_roundtrips;
+};
+#endif
+
 struct apple_nvme {
 	struct device *dev;
 	struct apple_nvme_m5_sleep m5;
@@ -375,6 +387,9 @@ struct apple_nvme {
 	atomic_t stops;
 	/* A poller consumed completions the CQ interrupt was raised for. */
 	bool polled_cqes;
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	struct apple_nvme_late_cqe_ops *late_cqe_ops;
+#endif
 
 	/*
 	 * Delayed cache flush handling state
@@ -563,7 +578,7 @@ static inline void apple_nvme_account_irq_submit(struct apple_nvme_queue *q,
 	lockdep_assert_held(&anv->lock);
 	if (q->is_adminq || !(req->cmd_flags & REQ_POLLED)) {
 		iod->irq_counted = true;
-		anv->irq_inflight++;
+		WRITE_ONCE(anv->irq_inflight, anv->irq_inflight + 1);
 	}
 }
 
@@ -575,7 +590,7 @@ static inline void apple_nvme_account_irq_done(struct apple_nvme *anv,
 	lockdep_assert_held(&anv->lock);
 	if (iod->irq_counted) {
 		iod->irq_counted = false;
-		anv->irq_inflight--;
+		WRITE_ONCE(anv->irq_inflight, anv->irq_inflight - 1);
 	}
 }
 
@@ -1422,6 +1437,21 @@ static bool apple_nvme_drain_cq(struct apple_nvme_queue *q, bool force,
 	return apple_nvme_poll_cq(q, iob, direct);
 }
 
+static inline void apple_nvme_mark_polled_cqes(struct apple_nvme *anv)
+{
+	/*
+	 * Publish irq_inflight updates from reaped completions before
+	 * signaling polled_cqes to a lockless waiter.
+	 */
+	smp_store_release(&anv->polled_cqes, true);
+}
+
+static inline bool apple_nvme_polled_cqes_pending(struct apple_nvme *anv)
+{
+	/* Pair with apple_nvme_mark_polled_cqes(). */
+	return smp_load_acquire(&anv->polled_cqes);
+}
+
 static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
@@ -1434,7 +1464,7 @@ static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 	found = apple_nvme_drain_cq(q, force, &iob, &direct);
 	/* Let a completion interrupt waiting for these entries claim them. */
 	if (found && !force)
-		anv->polled_cqes = true;
+		apple_nvme_mark_polled_cqes(anv);
 	spin_unlock_irqrestore(&anv->lock, flags);
 
 	apple_nvme_finish_completions(&iob, &direct);
@@ -1460,6 +1490,40 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
  */
 #define APPLE_NVME_LATE_CQE_US	100
 
+static inline ktime_t apple_nvme_late_cqe_now(struct apple_nvme *anv)
+{
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	if (anv->late_cqe_ops && anv->late_cqe_ops->now)
+		return anv->late_cqe_ops->now(anv);
+#endif
+	return ktime_get();
+}
+
+static inline void apple_nvme_late_cqe_delay(struct apple_nvme *anv)
+{
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	if (anv->late_cqe_ops) {
+		anv->late_cqe_ops->wait_iters++;
+		if (anv->late_cqe_ops->delay) {
+			anv->late_cqe_ops->delay(anv);
+			return;
+		}
+	}
+#endif
+	udelay(1);
+}
+
+static inline void apple_nvme_late_cqe_before_relock(struct apple_nvme *anv)
+{
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	if (anv->late_cqe_ops) {
+		anv->late_cqe_ops->lock_roundtrips++;
+		if (anv->late_cqe_ops->before_relock)
+			anv->late_cqe_ops->before_relock(anv);
+	}
+#endif
+}
+
 static bool apple_nvme_wait_late_cqe(struct apple_nvme *anv,
 				     struct io_comp_batch *iob,
 				     struct rq_list *direct)
@@ -1469,26 +1533,50 @@ static bool apple_nvme_wait_late_cqe(struct apple_nvme *anv,
 	ktime_t end;
 
 	lockdep_assert_held(&anv->lock);
-	if (!apple_nvme_queue_enabled(&anv->ioq) &&
-	    !apple_nvme_queue_enabled(&anv->adminq))
+	if (apple_nvme_m5_fenced(anv) ||
+	    (!apple_nvme_queue_enabled(&anv->ioq) &&
+	     !apple_nvme_queue_enabled(&anv->adminq)))
 		return false;
 
-	end = ktime_add_us(ktime_get(), APPLE_NVME_LATE_CQE_US);
+	end = ktime_add_us(apple_nvme_late_cqe_now(anv), APPLE_NVME_LATE_CQE_US);
 	do {
 		/*
-		 * Nothing has been reaped yet, so let submitters and pollers
-		 * take the lock while the entry lands. Interrupts stay off.
-		 * A stop or a sleep may disable the queues meanwhile, and a
-		 * poller may reap the entry: check both once the lock is back.
+		 * Nothing has been reaped yet, so drop anv->lock once and
+		 * peek locklessly while the late entry lands. Interrupts stay
+		 * disabled. Only re-acquire anv->lock when a completion
+		 * appears, the controller or queues stop, a poller drains the
+		 * remaining in-flight IRQ work, or the deadline expires.
 		 */
 		spin_unlock(&anv->lock);
-		udelay(1);
+		do {
+			bool ioq_en, adminq_en;
+
+			apple_nvme_late_cqe_delay(anv);
+
+			if (apple_nvme_m5_fenced(anv))
+				break;
+
+			ioq_en = apple_nvme_queue_enabled(&anv->ioq);
+			adminq_en = apple_nvme_queue_enabled(&anv->adminq);
+			if (!ioq_en && !adminq_en)
+				break;
+
+			if ((ioq_en && apple_nvme_cqe_pending(&anv->ioq)) ||
+			    (adminq_en && apple_nvme_cqe_pending(&anv->adminq)))
+				break;
+
+			if ((claimed || apple_nvme_polled_cqes_pending(anv)) &&
+			    !READ_ONCE(anv->irq_inflight))
+				break;
+		} while (ktime_before(apple_nvme_late_cqe_now(anv), end));
+		apple_nvme_late_cqe_before_relock(anv);
 		spin_lock(&anv->lock);
+
 		if (apple_nvme_m5_fenced(anv) ||
 		    (!apple_nvme_queue_enabled(&anv->ioq) &&
 		     !apple_nvme_queue_enabled(&anv->adminq))) {
-			if (anv->polled_cqes) {
-				anv->polled_cqes = false;
+			if (READ_ONCE(anv->polled_cqes)) {
+				WRITE_ONCE(anv->polled_cqes, false);
 				claimed = true;
 			}
 			return claimed;
@@ -1501,13 +1589,13 @@ static bool apple_nvme_wait_late_cqe(struct apple_nvme *anv,
 		 * waiting while an interrupt-driven or admin command is in
 		 * flight: its entry may be the one still landing.
 		 */
-		if (anv->polled_cqes) {
-			anv->polled_cqes = false;
+		if (READ_ONCE(anv->polled_cqes)) {
+			WRITE_ONCE(anv->polled_cqes, false);
 			claimed = true;
 		}
 		if (claimed && !anv->irq_inflight)
 			return true;
-	} while (ktime_before(ktime_get(), end));
+	} while (ktime_before(apple_nvme_late_cqe_now(anv), end));
 
 	return claimed;
 }
@@ -1524,8 +1612,8 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 		return IRQ_NONE;
 	spin_lock_irqsave(&anv->lock, flags);
 	handled = apple_nvme_handle_queues(anv, &iob, &direct);
-	polled = anv->polled_cqes;
-	anv->polled_cqes = false;
+	polled = READ_ONCE(anv->polled_cqes);
+	WRITE_ONCE(anv->polled_cqes, false);
 	/*
 	 * The CQ keeps its interrupt when the queue is also polled, and a
 	 * poller usually reaps the entry before this handler runs. Skip the
@@ -1899,8 +1987,8 @@ static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
 	apple_nvme_reap_and_cancel(anv, stopped);
 
 	spin_lock_irqsave(&anv->lock, flags);
-	anv->irq_inflight = 0;
-	anv->polled_cqes = false;
+	WRITE_ONCE(anv->irq_inflight, 0);
+	WRITE_ONCE(anv->polled_cqes, false);
 	spin_unlock_irqrestore(&anv->lock, flags);
 
 	/*
@@ -2011,8 +2099,8 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 
 	apple_nvme_reap_and_cancel(anv, true);
 	spin_lock_irqsave(&anv->lock, flags);
-	anv->irq_inflight = 0;
-	anv->polled_cqes = false;
+	WRITE_ONCE(anv->irq_inflight, 0);
+	WRITE_ONCE(anv->polled_cqes, false);
 	spin_unlock_irqrestore(&anv->lock, flags);
 	if (shutdown) {
 		nvme_unquiesce_io_queues(&anv->ctrl);
@@ -2258,7 +2346,7 @@ static int apple_nvme_poll(struct blk_mq_hw_ctx *hctx,
 	    !apple_nvme_m5_fenced(anv)) {
 		found = apple_nvme_drain_cq(q, false, iob, &direct);
 		if (found)
-			anv->polled_cqes = true;
+			apple_nvme_mark_polled_cqes(anv);
 	}
 	spin_unlock_irqrestore(&anv->lock, flags);
 

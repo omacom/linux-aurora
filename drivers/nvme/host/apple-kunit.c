@@ -107,8 +107,10 @@ static void apple_nvme_test_stale_held_until_stop(struct kunit *test)
 struct apple_nvme_test_ctx {
 	struct apple_nvme *anv;
 	struct request_queue *q;
+	struct request_queue *admin_q;
 	/* Tags of the requests that ended. */
 	unsigned long ended;
+	unsigned long admin_ended;
 };
 
 static void apple_nvme_test_free_set(void *set)
@@ -177,10 +179,14 @@ apple_nvme_test_ctx(struct kunit *test, const struct apple_nvme_hw *hw)
 	KUNIT_ASSERT_NOT_NULL(test, ioq->tcbs);
 	KUNIT_ASSERT_NOT_NULL(test, (__force void *)ioq->cq_db);
 	WRITE_ONCE(ioq->cq_state, apple_nvme_cq_state(0, 1));
-	/* The admin queue has nothing to reap: its CQE is never pending. */
-	anv->adminq.cqes = kunit_kzalloc(test, sizeof(*anv->adminq.cqes),
-					 GFP_KERNEL);
+	anv->adminq.cqes = kunit_kcalloc(test,
+					 apple_nvme_queue_depth(&anv->adminq),
+					 sizeof(*anv->adminq.cqes), GFP_KERNEL);
+	anv->adminq.cq_db = (__force u32 __iomem *)kunit_kzalloc(test,
+								 sizeof(u32),
+								 GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, anv->adminq.cqes);
+	KUNIT_ASSERT_NOT_NULL(test, (__force void *)anv->adminq.cq_db);
 	WRITE_ONCE(anv->adminq.cq_state, apple_nvme_cq_state(0, 1));
 
 	apple_nvme_test_add_set(test, &anv->admin_tagset, &anv->adminq);
@@ -188,6 +194,11 @@ apple_nvme_test_ctx(struct kunit *test, const struct apple_nvme_hw *hw)
 	anv->ctrl.admin_tagset = &anv->admin_tagset;
 	anv->ctrl.tagset = &anv->tagset;
 
+	ctx->admin_q = blk_mq_alloc_queue(&anv->admin_tagset, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->admin_q));
+	ret = kunit_add_action_or_reset(test, apple_nvme_test_free_queue,
+					ctx->admin_q);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 	ctx->q = blk_mq_alloc_queue(&anv->tagset, NULL, NULL);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->q));
 	ret = kunit_add_action_or_reset(test, apple_nvme_test_free_queue,
@@ -204,17 +215,20 @@ static enum rq_end_io_ret apple_nvme_test_end_io(struct request *req,
 {
 	struct apple_nvme_test_ctx *ctx = req->end_io_data;
 
-	ctx->ended |= BIT(req->tag);
+	if (req->q == ctx->admin_q)
+		ctx->admin_ended |= BIT(req->tag);
+	else
+		ctx->ended |= BIT(req->tag);
 	return RQ_END_IO_FREE;
 }
 
-/* An I/O command submitted to the controller. */
-static struct request *apple_nvme_test_start(struct kunit *test,
-					     struct apple_nvme_test_ctx *ctx)
+static struct request *apple_nvme_test_start_on(struct kunit *test,
+						struct apple_nvme_test_ctx *ctx,
+						struct request_queue *q)
 {
 	struct request *req;
 
-	req = blk_mq_alloc_request(ctx->q, REQ_OP_DRV_IN, BLK_MQ_REQ_NOWAIT);
+	req = blk_mq_alloc_request(q, REQ_OP_DRV_IN, BLK_MQ_REQ_NOWAIT);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(req));
 	req->rq_flags |= RQF_QUIET;
 	/* Fail it when cancelled instead of requeueing it. */
@@ -224,6 +238,21 @@ static struct request *apple_nvme_test_start(struct kunit *test,
 	nvme_req(req)->cmd->common.command_id = nvme_cid(req);
 	blk_mq_start_request(req);
 	return req;
+}
+
+/* An I/O command submitted to the controller. */
+static struct request *apple_nvme_test_start(struct kunit *test,
+					     struct apple_nvme_test_ctx *ctx)
+{
+	return apple_nvme_test_start_on(test, ctx, ctx->q);
+}
+
+/* An admin command submitted to the controller. */
+static struct request *
+apple_nvme_test_start_admin(struct kunit *test,
+			    struct apple_nvme_test_ctx *ctx)
+{
+	return apple_nvme_test_start_on(test, ctx, ctx->admin_q);
 }
 
 /* The controller posts a completion for req at the CQ head. */
@@ -547,6 +576,388 @@ static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+struct apple_nvme_late_cqe_test_state {
+	struct apple_nvme_late_cqe_ops ops;
+	ktime_t now;
+	bool lock_seen_held;
+	unsigned int post_iter;
+	struct apple_nvme_queue *post_q;
+	struct request *post_req;
+	unsigned int poll_iter;
+	unsigned int disable_iter;
+	unsigned int fence_iter;
+	struct request *relock_post_req;
+	struct blk_mq_hw_ctx *steal_hctx;
+	struct io_comp_batch *steal_iob;
+	unsigned int steal_roundtrip;
+	unsigned int second_post_iter;
+	struct request *second_post_req;
+};
+
+static struct apple_nvme_late_cqe_test_state *
+apple_nvme_late_cqe_state(struct apple_nvme *anv)
+{
+	return container_of(anv->late_cqe_ops,
+			    struct apple_nvme_late_cqe_test_state, ops);
+}
+
+static ktime_t apple_nvme_test_late_now(struct apple_nvme *anv)
+{
+	return apple_nvme_late_cqe_state(anv)->now;
+}
+
+static void apple_nvme_test_late_delay(struct apple_nvme *anv)
+{
+	struct apple_nvme_late_cqe_test_state *st =
+		apple_nvme_late_cqe_state(anv);
+	unsigned int iter = st->ops.wait_iters;
+
+	if (IS_ENABLED(CONFIG_LOCKDEP)) {
+		if (lockdep_is_held(&anv->lock))
+			st->lock_seen_held = true;
+	} else if (spin_trylock(&anv->lock)) {
+		spin_unlock(&anv->lock);
+	} else {
+		st->lock_seen_held = true;
+	}
+
+	st->now = ktime_add_us(st->now, 1);
+
+	if (st->post_iter && iter == st->post_iter && st->post_req)
+		apple_nvme_test_post(st->post_q ?: &anv->ioq, st->post_req);
+	if (st->second_post_iter && iter == st->second_post_iter &&
+	    st->second_post_req)
+		apple_nvme_test_post(&anv->ioq, st->second_post_req);
+	if (st->poll_iter && iter == st->poll_iter)
+		apple_nvme_mark_polled_cqes(anv);
+	if (st->disable_iter && iter == st->disable_iter) {
+		apple_nvme_disable_queue(&anv->ioq);
+		apple_nvme_disable_queue(&anv->adminq);
+	}
+	if (st->fence_iter && iter == st->fence_iter)
+		WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_PREPARED);
+}
+
+static void apple_nvme_test_late_before_relock(struct apple_nvme *anv)
+{
+	struct apple_nvme_late_cqe_test_state *st =
+		apple_nvme_late_cqe_state(anv);
+
+	if (st->relock_post_req && st->ops.lock_roundtrips == 1)
+		apple_nvme_test_post(&anv->ioq, st->relock_post_req);
+	if (st->steal_hctx && st->steal_iob &&
+	    st->ops.lock_roundtrips == st->steal_roundtrip)
+		apple_nvme_poll(st->steal_hctx, st->steal_iob);
+}
+
+static void apple_nvme_test_account_irq(struct apple_nvme *anv,
+					struct apple_nvme_queue *q,
+					struct request *req)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&anv->lock, flags);
+	apple_nvme_account_irq_submit(q, req);
+	spin_unlock_irqrestore(&anv->lock, flags);
+}
+
+/*
+ * When a poller already consumed completions (polled_cqes == true) and no
+ * interrupt-driven or admin command is in flight (irq_inflight == 0),
+ * apple_nvme_irq() claims the interrupt immediately and skips the late wait.
+ */
+static void apple_nvme_test_irq_polled_idle_skips_late_wait(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct blk_mq_hw_ctx hctx = { .driver_data = &anv->ioq };
+	DEFINE_IO_COMP_BATCH(iob);
+	struct apple_nvme_late_cqe_test_state st = {
+		.ops = {
+			.now = apple_nvme_test_late_now,
+			.delay = apple_nvme_test_late_delay,
+			.before_relock = apple_nvme_test_late_before_relock,
+		},
+	};
+	struct request *polled_req;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(&anv->ioq);
+	anv->late_cqe_ops = &st.ops;
+
+	polled_req = apple_nvme_test_start(test, ctx);
+	polled_req->cmd_flags |= REQ_POLLED;
+	apple_nvme_test_post(&anv->ioq, polled_req);
+	KUNIT_ASSERT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
+	apple_nvme_finish_completions(&iob, &(struct rq_list){});
+	KUNIT_ASSERT_EQ(test, ctx->ended, BIT(polled_req->tag));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 0U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 0U);
+
+	anv->late_cqe_ops = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
+/*
+ * Even when polled_cqes is already set (for instance by a timeout reap of an
+ * earlier command), apple_nvme_irq() must still run the lockless late-CQE wait
+ * whenever irq_inflight > 0 so a late admin or IRQ completion is never
+ * stranded, and still claim the interrupt if no late CQE lands in the window.
+ */
+static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct apple_nvme_late_cqe_test_state st;
+	struct request *earlier_req, *admin_req;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(&anv->ioq);
+	apple_nvme_enable_queue(&anv->adminq);
+
+	/*
+	 * Reap an earlier I/O command as apple_nvme_timeout() does, setting
+	 * the controller-wide polled_cqes flag.
+	 */
+	earlier_req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->ioq, earlier_req);
+	apple_nvme_test_post(&anv->ioq, earlier_req);
+	KUNIT_ASSERT_TRUE(test, apple_nvme_handle_cq(&anv->ioq, false));
+	KUNIT_ASSERT_EQ(test, ctx->ended, BIT(earlier_req->tag));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+
+	/*
+	 * An admin command is now in flight and its CQE becomes visible at
+	 * 8 us. A single IRQ must wait locklessly and complete it cleanly.
+	 */
+	admin_req = apple_nvme_test_start_admin(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->adminq, admin_req);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
+
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.post_iter = 8;
+	st.post_q = &anv->adminq;
+	st.post_req = admin_req;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 8U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/*
+	 * When polled_cqes is set and an admin command stays in flight past
+	 * the 100 us window, the wait still runs locklessly with 1 lock
+	 * round-trip and apple_nvme_irq() still returns IRQ_HANDLED.
+	 */
+	ctx->admin_ended = 0;
+	admin_req = apple_nvme_test_start_admin(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->adminq, admin_req);
+	apple_nvme_mark_polled_cqes(anv);
+
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, 0UL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/* Complete the remaining admin request cleanly before teardown. */
+	apple_nvme_test_post(&anv->adminq, admin_req);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_handle_cq(&anv->adminq, false));
+	KUNIT_EXPECT_EQ(test, ctx->admin_ended, BIT(admin_req->tag));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+
+	anv->late_cqe_ops = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
+/*
+ * Verify lockless late-CQE waiting: a CQE arriving after N iterations is
+ * reaped with a single lock round-trip while anv->lock stays unlocked across
+ * the wait, and poller claim, queue disable, and M5 fencing terminate promptly.
+ */
+static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct apple_nvme_late_cqe_test_state st;
+	struct request *req;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(&anv->ioq);
+
+	/* Late CQE arrives on iteration 7: caught with 1 lock round-trip. */
+	req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->ioq, req);
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.post_iter = 7;
+	st.post_req = req;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 7U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/* Poller claims CQE on iteration 5 with irq_inflight == 0. */
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.poll_iter = 5;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 5U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/* Queues disabled on iteration 4 abort wait immediately. */
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.disable_iter = 4;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 4U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+	apple_nvme_enable_queue(&anv->ioq);
+
+	/* M5 sleep fence on iteration 3 aborts wait immediately. */
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.fence_iter = 3;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 3U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
+
+	anv->late_cqe_ops = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
+/*
+ * Verify empty late-CQE waits, CQE arrival racing with lock reacquisition at
+ * timeout expiry, and poller CQE steal while an IRQ command stays in flight.
+ */
+static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct blk_mq_hw_ctx hctx = { .driver_data = &anv->ioq };
+	DEFINE_IO_COMP_BATCH(steal_iob);
+	struct apple_nvme_late_cqe_test_state st;
+	struct request *req, *polled_req, *irq_req;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(&anv->ioq);
+
+	/* Full empty wait takes 100 iterations with only 1 lock round-trip. */
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/* CQE landing after timeout expiry but before relock is not missed. */
+	ctx->ended = 0;
+	req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->ioq, req);
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.relock_post_req = req;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	/*
+	 * Poller steals a polled CQE right before relock while an IRQ command
+	 * is still in flight: wait continues locklessly and catches the late
+	 * IRQ completion on iteration 10.
+	 */
+	ctx->ended = 0;
+	polled_req = apple_nvme_test_start(test, ctx);
+	polled_req->cmd_flags |= REQ_POLLED;
+	irq_req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->ioq, irq_req);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
+
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.post_iter = 5;
+	st.post_req = polled_req;
+	st.steal_hctx = &hctx;
+	st.steal_iob = &steal_iob;
+	st.steal_roundtrip = 1;
+	st.second_post_iter = 10;
+	st.second_post_req = irq_req;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	apple_nvme_finish_completions(&steal_iob, &(struct rq_list){});
+	KUNIT_EXPECT_EQ(test, ctx->ended,
+			BIT(polled_req->tag) | BIT(irq_req->tag));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 10U);
+	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 2U);
+	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
+
+	anv->late_cqe_ops = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -556,6 +967,10 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_second_cqe_ignored),
 	KUNIT_CASE(apple_nvme_test_bad_sgl_prp_cleanup),
 	KUNIT_CASE(apple_nvme_test_poll_lockless_peek),
+	KUNIT_CASE(apple_nvme_test_irq_polled_idle_skips_late_wait),
+	KUNIT_CASE(apple_nvme_test_irq_polled_inflight_waits_late_cqe),
+	KUNIT_CASE(apple_nvme_test_late_cqe_lockless_wait),
+	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
 	{}
 };
 
