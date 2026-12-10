@@ -150,6 +150,10 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
 		set_bit(KVM_ARCH_FLAG_RETURN_NISV_IO_ABORT_TO_USER,
 			&kvm->arch.flags);
 		break;
+	case KVM_CAP_ARM_NISV_LDST:
+		r = 0;
+		set_bit(KVM_ARCH_FLAG_NISV_LDST, &kvm->arch.flags);
+		break;
 	case KVM_CAP_ARM_MTE: {
 		struct kvm_memory_slot *memslot;
 		int bkt;
@@ -402,6 +406,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_VCPU_EVENTS:
 	case KVM_CAP_ARM_IRQ_LINE_LAYOUT_2:
 	case KVM_CAP_ARM_NISV_TO_USER:
+	case KVM_CAP_ARM_NISV_LDST:
 	case KVM_CAP_ARM_INJECT_EXT_DABT:
 	case KVM_CAP_SET_GUEST_DEBUG:
 	case KVM_CAP_VCPU_ATTRIBUTES:
