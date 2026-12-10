@@ -648,11 +648,103 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	dcp_t6041_s2idle_down = saved_s2idle;
 }
 
+static void dcp_t6041_opaque_x_noop_find_darts(struct apple_dcp *dcp)
+{
+}
+
+static int dcp_t6041_opaque_x_failed_rtkit(struct apple_dcp *dcp, void __iomem *control,
+					   bool cycled)
+{
+	return -EIO;
+}
+
+/*
+ * Restarting T6041's internal DCP wipes the firmware's opaque-X property (0x4f):
+ * dcp_t6041_start_internal_hw() must reset opaque_x_state back to WAITING on a
+ * firmware 27.2 panel before the firmware's warm restart, so the next completed
+ * present re-sends it, while leaving non-panel and non-v27 pipes untouched. The
+ * warm restart is stubbed to fail, which ends the restart right after the reset.
+ */
+static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct dcp_panel_identity *panel =
+		kunit_kzalloc(test, sizeof(*panel), GFP_KERNEL);
+	struct device dev = {};
+	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	u32 rsys = 0xf0, rfe = 0xf0, rcpu = 0xf0, gapf = 0, pg_a = 0, pg_b = 0;
+	u32 pmc_reg = 0;
+	void __iomem *domains[3] = {
+		(void __iomem *)&rsys,
+		(void __iomem *)&rfe,
+		(void __iomem *)&rcpu,
+	};
+	struct dcp_t6041_chain main_chain = {
+		.name = "disp0",
+		.is_main = true,
+		.gapf = (void __iomem *)&gapf,
+		.pg_a = (void __iomem *)&pg_a,
+		.pg_b = (void __iomem *)&pg_b,
+		.domains = domains,
+		.num_domains = ARRAY_SIZE(domains),
+	};
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, panel);
+	KUNIT_ASSERT_NOT_NULL(test, methods);
+
+	iomfb_queue_init(host);
+	host->dev = &dev;
+	host->rtk = (struct apple_rtkit *)0x1;
+	host->sleep_host_stop = true;
+	host->pmc_up = true;
+	host->t6041_power.main_chain = &main_chain;
+	host->t6041_power.pmc_dcp = (void __iomem *)&pmc_reg;
+	host->fw_compat = DCP_FIRMWARE_V_27_0;
+	host->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	host->v27_methods = methods;
+	host->xrgb_x_alpha = true;
+	host->panel_identity = panel;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+				   dcp_t6041_opaque_x_noop_find_darts);
+	kunit_activate_static_stub(test, dcp_s2r_ext_rtkit_wake,
+				   dcp_t6041_opaque_x_failed_rtkit);
+
+	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
+	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_WAITING);
+
+	/* Without a panel identity: state is left untouched. */
+	host->panel_identity = NULL;
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
+
+	/* Non-firmware-27 panel: state is left untouched. */
+	host->panel_identity = panel;
+	host->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
+
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
 	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
+	KUNIT_CASE(dcp_t6041_start_internal_hw_resets_opaque_x),
 	{}
 };
 

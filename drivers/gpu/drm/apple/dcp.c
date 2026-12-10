@@ -15658,6 +15658,8 @@ err_unwind:
 			return ret;
 		}
 	}
+	if (!external && powered_off)
+		iomfb_opaque_x_restarted(dcp);
 	iomfb_pause_presentation(dcp, false);
 	if (idle_attempted) {
 		int ap_ret = apple_rtkit_ap_power(dcp->rtk, true);
@@ -16160,8 +16162,9 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
 	iomfb_v27_idle_cache_reset(dcp);
-	ret = apple_rtkit_power_cycled_return(dcp->rtk,
-					      dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	/* The restarted firmware has lost the opaque-X property. */
+	iomfb_opaque_x_restarted(dcp);
+	ret = dcp_s2r_ext_rtkit_wake(dcp, dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL, true);
 	if (ret) {
 		dev_err(dev, "the firmware's warm restart after the sleep failed: %d\n", ret);
 		WRITE_ONCE(dcp->crashed, true);
