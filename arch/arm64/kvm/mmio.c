@@ -6,6 +6,7 @@
 
 #include <linux/kvm_host.h>
 #include <asm/kvm_emulate.h>
+#include <asm/kvm_nested.h>
 #include <trace/events/kvm.h>
 
 #include "trace.h"
@@ -156,28 +157,39 @@ module_param(emulate_nisv_ldst, bool, 0644);
 MODULE_PARM_DESC(emulate_nisv_ldst,
 		 "Decode and emulate MMIO load/store-immediate aborts that lack a valid syndrome");
 
-/*
- * Some guests (macOS on the VMApple platform) access MMIO with writeback
- * forms such as "str w9, [x8, #128]!", for which the CPU reports no
- * instruction syndrome. Decode the single-register load/store (immediate)
- * class from guest memory, apply the base writeback, and synthesise a valid
- * ISS so the regular MMIO path (in-kernel devices or userspace) handles the
- * access. Anything else keeps the previous behaviour.
- */
+static bool kvm_nisv_insn_ipa(struct kvm_vcpu *vcpu, u64 *ipa)
+{
+	struct s1_walk_info wi = {
+		.regime	= TR_EL10,
+		.as_el0	= (*vcpu_cpsr(vcpu) & PSR_MODE_MASK) == PSR_MODE_EL0t,
+		.pan	= false,
+	};
+	struct s1_walk_result wr = {};
+
+	if (__kvm_translate_va(vcpu, &wi, &wr, *vcpu_pc(vcpu)) || wr.failed)
+		return false;
+
+	*ipa = wr.pa;
+	return true;
+}
+
 static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 {
 	struct kvm_vcpu_fault_info *fault = &vcpu->arch.fault;
-	u64 par = fault->insn_par, ipa, base, addr, iss;
+	u64 ipa, base, addr, iss;
 	unsigned int size, opc, rt, rn, idx;
 	bool store, sign, sf, wb = false;
 	s64 off;
 	__le32 raw;
 	u32 insn;
 
-	if (!emulate_nisv_ldst || (par & SYS_PAR_EL1_F) || vcpu_mode_is_32bit(vcpu))
+	if (!emulate_nisv_ldst || vcpu_has_nv(vcpu) ||
+	    vcpu_mode_is_32bit(vcpu) ||
+	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV | ESR_ELx_S1PTW)))
 		return false;
-	ipa = (par & GENMASK_ULL(51, 12)) | (*vcpu_pc(vcpu) & GENMASK_ULL(11, 0));
-	if (kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
+
+	if (!kvm_nisv_insn_ipa(vcpu, &ipa) ||
+	    kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
 		return false;
 	insn = le32_to_cpu(raw);
 
@@ -186,14 +198,13 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	rn = (insn >> 5) & 31;
 	rt = insn & 31;
 	if ((insn & 0x3f000000) == 0x39000000) {
-		/* unsigned immediate offset, no writeback */
 		off = (s64)(((insn >> 10) & 0xfff) << size);
 	} else if ((insn & 0x3f200000) == 0x38000000) {
 		idx = (insn >> 10) & 3;
-		if (idx == 2)		/* unprivileged LDTR/STTR */
+		if (idx == 2)
 			return false;
 		off = sign_extend64((insn >> 12) & 0x1ff, 8);
-		wb = idx != 0;		/* 1: post-index, 3: pre-index */
+		wb = idx != 0;
 	} else {
 		return false;
 	}
@@ -201,7 +212,7 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	store = opc == 0;
 	sign = opc >= 2;
 	if (sign && (size == 3 || (size == 2 && opc == 3)))
-		return false;		/* PRFM or unallocated */
+		return false;
 	if (rn == 31 || (wb && !store && rt == rn))
 		return false;
 
