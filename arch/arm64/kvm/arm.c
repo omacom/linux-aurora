@@ -12,6 +12,7 @@
 #include <linux/kvm_host.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/mman.h>
@@ -156,6 +157,17 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
 		r = 0;
 		set_bit(KVM_ARCH_FLAG_NISV_LDST, &kvm->arch.flags);
 		break;
+	case KVM_CAP_ARM_APPLE_PAUTH: {
+		guard(mutex)(&kvm->lock);
+		if (!kvm_supports_apple_pauth() || kvm->created_vcpus)
+			break;
+
+		get_random_bytes(kvm->arch.apple_vmkey,
+				 sizeof(kvm->arch.apple_vmkey));
+		set_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &kvm->arch.flags);
+		r = 0;
+		break;
+	}
 	case KVM_CAP_ARM_MTE: {
 		struct kvm_memory_slot *memslot;
 		int bkt;
@@ -284,10 +296,6 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	kvm_arm_init_hypercalls(kvm);
 
 	bitmap_zero(kvm->arch.vcpu_features, KVM_VCPU_MAX_FEATURES);
-
-	if (kvm_has_apple_pauth())
-		get_random_bytes(kvm->arch.apple_vmkey,
-				 sizeof(kvm->arch.apple_vmkey));
 
 	return 0;
 
@@ -425,6 +433,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_ARM_WRITABLE_IMP_ID_REGS:
 	case KVM_CAP_ARM_SEA_TO_USER:
 		r = 1;
+		break;
+	case KVM_CAP_ARM_APPLE_PAUTH:
+		r = kvm_supports_apple_pauth();
 		break;
 	case KVM_CAP_SET_GUEST_DEBUG2:
 		return KVM_GUESTDBG_VALID_MASK;
@@ -3054,17 +3065,12 @@ void kvm_arch_irq_bypass_start(struct irq_bypass_consumer *cons)
 	kvm_arm_resume_guest(irqfd->kvm);
 }
 
-DEFINE_STATIC_KEY_FALSE(kvm_apple_pauth);
+DEFINE_STATIC_KEY_FALSE_RO(kvm_apple_pauth);
 
 static void __init kvm_apple_pauth_init(void)
 {
-	/*
-	 * The capability matches the CPU by MIDR at EL2, which a guest
-	 * hypervisor (nested virt) also sees, but there these registers UNDEF.
-	 * Apple machines have no firmware below EL2, so bare metal has no
-	 * SMCCC conduit, while a hypervisor below us provides one.
-	 */
 	if (!has_vhe() || !cpus_have_final_cap(ARM64_HAS_PAUTH_VIRT_APPLE) ||
+	    !of_machine_is_compatible("apple,arm-platform") ||
 	    arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_NONE)
 		return;
 

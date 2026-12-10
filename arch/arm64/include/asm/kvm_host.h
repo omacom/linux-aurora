@@ -368,6 +368,7 @@ struct kvm_arch {
 	/* Unhandled SEAs are taken to userspace */
 #define KVM_ARCH_FLAG_EXIT_SEA				11
 #define KVM_ARCH_FLAG_NISV_LDST				12
+#define KVM_ARCH_FLAG_APPLE_PAUTH			13
 	unsigned long flags;
 
 	/* VM-wide vCPU feature set */
@@ -415,10 +416,6 @@ struct kvm_arch {
 	/* Masks for VNCR-backed and general EL2 sysregs */
 	struct kvm_sysreg_masks	*sysreg_masks;
 
-	/*
-	 * Apple PAuth VM key (APVMKEYLO/HI_EL2), random per VM, used by all
-	 * vCPUs for the VM's life. Only set if kvm_has_apple_pauth().
-	 */
 	u64 apple_vmkey[2];
 
 	/* Count the number of VNCR_EL2 TLBs */
@@ -506,10 +503,9 @@ enum vcpu_sysreg {
 	APGAKEYLO_EL1,
 	APGAKEYHI_EL1,
 
-	/* Apple IMPDEF pointer authentication (kvm_has_apple_pauth()) */
-	APPLE_APCTL_EL1,	/* PAuth control */
-	APPLE_KERNKEYLO_EL1,	/* Kernel key, low */
-	APPLE_KERNKEYHI_EL1,	/* Kernel key, high */
+	APPLE_APCTL_EL1,
+	APPLE_KERNKEYLO_EL1,
+	APPLE_KERNKEYHI_EL1,
 
 	/* Memory Tagging Extension registers */
 	RGSR_EL1,	/* Random Allocation Tag Seed Register */
@@ -1459,17 +1455,16 @@ static inline bool kvm_system_needs_idmapped_vectors(void)
 	return cpus_have_final_cap(ARM64_SPECTRE_V3A);
 }
 
-/*
- * Apple's PAuth state is only handled under VHE on bare metal, where KVM
- * owns EL2 and reaches the guest's copy through the EL12 encodings. nVHE,
- * hVHE and protected mode never see it. Set once at init.
- */
 DECLARE_STATIC_KEY_FALSE(kvm_apple_pauth);
 
-static inline bool kvm_has_apple_pauth(void)
+static inline bool kvm_supports_apple_pauth(void)
 {
 	return static_branch_unlikely(&kvm_apple_pauth);
 }
+
+#define kvm_has_apple_pauth(kvm)					\
+	(kvm_supports_apple_pauth() &&					\
+	 test_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &(kvm)->arch.flags))
 
 void kvm_init_host_debug_data(void);
 void kvm_debug_init_vhe(void);

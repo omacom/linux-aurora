@@ -273,13 +273,6 @@ static bool has_apple_actlr_virt(const struct arm64_cpu_capabilities *entry, int
 	return midr >= MIDR_APPLE_M2_BLIZZARD && midr <= MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0xfff);
 }
 
-/*
- * The Apple pointer authentication registers that a hypervisor needs to
- * run guests (APCTL, KERNKEY, APSTS, APVMKEY) are accessible at EL2 on M1
- * and M2. No ID register advertises them, so match the parts by MIDR.
- * This is the M1 and M2 part of m1n1's table of CPUs whose Apple system
- * registers are unlocked; t6002 and t6022 report t6001 and t6021 parts.
- */
 static const struct midr_range apple_pauth_virt_cpus[] = {
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_ICESTORM),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_FIRESTORM),
@@ -293,6 +286,12 @@ static const struct midr_range apple_pauth_virt_cpus[] = {
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_PRO),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD_MAX),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_MAX),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_SAWTOOTH),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_EVEREST),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_SAWTOOTH_PRO),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_EVEREST_PRO),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_SAWTOOTH_MAX),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M3_EVEREST_MAX),
 	{},
 };
 

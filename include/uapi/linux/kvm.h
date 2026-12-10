@@ -1000,6 +1000,7 @@ struct kvm_enable_cap {
 #define KVM_CAP_PPC_COMPAT_CAPS 250
 #define KVM_CAP_ARM_PMU_V3_STRICT 251
 #define KVM_CAP_ARM_NISV_LDST 0x1000
+#define KVM_CAP_ARM_APPLE_PAUTH 0x1001
 
 struct kvm_irq_routing_irqchip {
 	__u32 irqchip;
