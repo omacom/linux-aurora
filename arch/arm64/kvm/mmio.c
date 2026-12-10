@@ -116,8 +116,10 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 	 * Detect if the MMIO return was already handled or if userspace aborted
 	 * the MMIO access.
 	 */
-	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu)))
+	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu))) {
+		vcpu->arch.mmio_wb.pending = false;
 		return 1;
+	}
 
 	vcpu->mmio_needed = 0;
 
@@ -141,6 +143,11 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 			data = data & 0xffffffff;
 
 		vcpu_set_reg(vcpu, kvm_vcpu_dabt_get_rd(vcpu), data);
+	}
+
+	if (vcpu->arch.mmio_wb.pending) {
+		vcpu->arch.mmio_wb.pending = false;
+		vcpu_set_reg(vcpu, vcpu->arch.mmio_wb.rn, vcpu->arch.mmio_wb.val);
 	}
 
 	/*
@@ -177,8 +184,8 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 {
 	struct kvm_vcpu_fault_info *fault = &vcpu->arch.fault;
 	u64 ipa, base, addr, iss;
-	unsigned int size, opc, rt, rn, idx;
-	bool store, sign, sf, wb = false;
+	unsigned int size, opc, rt, rn, idx = 0;
+	bool store, sign, sf, wb = false, post_idx = false;
 	s64 off;
 	__le32 raw;
 	u32 insn;
@@ -205,6 +212,7 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 			return false;
 		off = sign_extend64((insn >> 12) & 0x1ff, 8);
 		wb = idx != 0;
+		post_idx = idx == 1;
 	} else {
 		return false;
 	}
@@ -213,11 +221,14 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 	sign = opc >= 2;
 	if (sign && (size == 3 || (size == 2 && opc == 3)))
 		return false;
-	if (rn == 31 || (wb && !store && rt == rn))
+	if (store != !!kvm_vcpu_dabt_iswrite(vcpu))
+		return false;
+
+	if (rn == 31 || (wb && rt == rn))
 		return false;
 
 	base = vcpu_get_reg(vcpu, rn);
-	addr = (wb && ((insn >> 10) & 3) == 1) ? base : base + off;
+	addr = post_idx ? base : base + off;
 	if (addr != kvm_vcpu_get_hfar(vcpu))
 		return false;
 
@@ -232,8 +243,11 @@ static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
 		iss |= ESR_ELx_WNR;
 	fault->esr_el2 = (fault->esr_el2 & ~(ESR_ELx_ISS_MASK & ~ESR_ELx_FSC)) | iss;
 
-	if (wb)
-		vcpu_set_reg(vcpu, rn, base + off);
+	if (wb) {
+		vcpu->arch.mmio_wb.rn = rn;
+		vcpu->arch.mmio_wb.val = base + off;
+		vcpu->arch.mmio_wb.pending = true;
+	}
 	return true;
 }
 
@@ -247,6 +261,8 @@ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
 	int len;
 	u8 data_buf[8];
 	u64 esr;
+
+	vcpu->arch.mmio_wb.pending = false;
 
 	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu))
 		kvm_emulate_nisv_ldst(vcpu);
