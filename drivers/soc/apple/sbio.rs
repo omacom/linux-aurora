@@ -5834,6 +5834,12 @@ impl SepData {
         if cmd == bio::IOC_ATTEST {
             return self.bio_attest(arg);
         }
+        if cmd == bio::IOC_EXPORT_ATTESTATION {
+            return self.bio_export_attestation(arg);
+        }
+        if cmd == bio::IOC_SYSTEM_PUBLIC_KEY {
+            return self.bio_system_public_key(arg);
+        }
         if cmd == bio::IOC_LIST_ENCLAVE {
             return self.bio_list_enclave(arg);
         }
@@ -5965,6 +5971,55 @@ impl SepData {
             delete_identity: None,
             delete_identities: KVec::new(),
         })
+    }
+
+    fn while_awake<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        loop {
+            self.wait_until_awake()?;
+            if self.capture_begin() {
+                break;
+            }
+        }
+        let result = f();
+        self.capture_end();
+        result
+    }
+
+    fn bio_export_attestation(&self, arg: usize) -> Result<bio::Handled> {
+        bio::require_admin()?;
+        let (der, public_key) = {
+            let Some(_writer) = self.catacomb_writer.try_lock() else {
+                return Err(EBUSY);
+            };
+            self.while_awake(|| self.refkey_export_attestation())?
+        };
+        let reply = bio::export_attestation_reply(&der, &public_key)?;
+        let user = kernel::uaccess::UserPtr::from_addr(arg);
+        kernel::uaccess::UserSlice::new(user, reply.len())
+            .writer()
+            .write_slice(&reply)?;
+        bio::ok()
+    }
+
+    fn bio_system_public_key(&self, arg: usize) -> Result<bio::Handled> {
+        bio::require_admin()?;
+        let user = kernel::uaccess::UserPtr::from_addr(arg);
+        let mut reader =
+            kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::SystemPublicKey>())
+                .reader();
+        let header: bio::SystemPublicKeyHeader = reader.read()?;
+        let mut input = KVec::new();
+        input.resize(bio::EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
+        reader.read_slice(&mut input)?;
+        bio::system_public_key_request(&header, &input)?;
+        let data = self.while_awake(|| {
+            self.refkey_system_public_key(header.system_key_type, header.generation)
+        })?;
+        let reply = bio::system_public_key_reply(&header, &data)?;
+        kernel::uaccess::UserSlice::new(user, reply.len())
+            .writer()
+            .write_slice(&reply)?;
+        bio::ok()
     }
 
     /// Unlocks the designated user's key bag with the stored secret, as
