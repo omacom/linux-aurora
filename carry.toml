@@ -308,3 +308,10 @@ commit = "31526db064a4a76b8417a90c63dd73bc16759c56"
 commits = ["31526db064a4a76b8417a90c63dd73bc16759c56"]
 why = "Split large checksummed Btrfs reads into 256 KiB parts so verification can overlap later I/O on encrypted filesystems."
 note = "Carry the read split alone. The split-bio status prerequisite from #2463 is already in the 7.3 base."
+
+[[carry]]
+pr = "aurora-silicon/linux#5400"
+commit = "2c7c6ab972e47a78f519a0b64bd41b43d548025b"
+commits = ["2c7c6ab972e47a78f519a0b64bd41b43d548025b"]
+why = "Keep checksum-split children of a blocking Btrfs direct read independently completable so verification can start before the last transfer completes."
+note = "Apply after #2493. Carry only the follow-up commit from #5400. The parent split and the upstream branch merge are already accounted for."
