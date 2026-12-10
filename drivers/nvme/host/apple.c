@@ -158,6 +158,10 @@ struct apple_nvmmu_tcb {
 	u8 _aes_unk[64];
 };
 
+/* Packed CQ consumer cursor: low 16 bits = cq_head, bit 16 = cq_phase. */
+#define APPLE_NVME_CQ_HEAD_MASK		GENMASK(15, 0)
+#define APPLE_NVME_CQ_PHASE_SHIFT	16
+
 /*
  * The Apple NVMe controller only supports a single admin and a single IO queue
  * which are both limited to 64 entries and share a single interrupt.
@@ -167,10 +171,6 @@ struct apple_nvmmu_tcb {
  * present in the NVMMU's tcb array. They are triggered by writing their tag to
  * a MMIO register.
  */
-/* Packed CQ consumer cursor: low 16 bits = cq_head, bit 16 = cq_phase. */
-#define APPLE_NVME_CQ_HEAD_MASK		GENMASK(15, 0)
-#define APPLE_NVME_CQ_PHASE_SHIFT	16
-
 struct apple_nvme_queue {
 	struct nvme_command *sqes;
 	struct nvme_completion *cqes;
@@ -2246,7 +2246,7 @@ static int apple_nvme_poll(struct blk_mq_hw_ctx *hctx,
 	 * Peek locklessly before taking the shared controller lock so an empty
 	 * poll loop does not contend with submissions or IRQ completions.
 	 * apple_nvme_queue_enabled() uses acquire semantics pairing with
-	 * apple_nvme_init_queue(), and cq_state packs head and phase atomically.
+	 * apple_nvme_enable_queue(), and cq_state packs head and phase atomically.
 	 */
 	if (apple_nvme_m5_retained(anv) || READ_ONCE(anv->detached) ||
 	    apple_nvme_m5_fenced(anv) || !apple_nvme_queue_enabled(q) ||
