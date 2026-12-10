@@ -780,13 +780,14 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
  * From pci.c:
  * Will slightly overestimate the number of pages needed.  This is OK
  * as it only leads to a small amount of wasted memory for the lifetime of
- * the I/O.
+ * the I/O.  The last entry of each PRP list page links to the next one.
  */
 static inline size_t apple_nvme_iod_alloc_size(void)
 {
 	const unsigned int nprps = DIV_ROUND_UP(
-		NVME_MAX_KB_SZ + NVME_CTRL_PAGE_SIZE, NVME_CTRL_PAGE_SIZE);
-	const int npages = DIV_ROUND_UP(8 * nprps, PAGE_SIZE - 8);
+		NVME_MAX_KB_SZ * SZ_1K + NVME_CTRL_PAGE_SIZE, NVME_CTRL_PAGE_SIZE);
+	const int npages = DIV_ROUND_UP(sizeof(__le64) * nprps,
+					NVME_CTRL_PAGE_SIZE - sizeof(__le64));
 	const size_t alloc_size = sizeof(__le64 *) * npages +
 				  sizeof(struct scatterlist) * NVME_MAX_SEGS;
 
@@ -2897,7 +2898,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		goto out_detach_genpd;
 	}
 
-	WARN_ON_ONCE(apple_nvme_iod_alloc_size() > PAGE_SIZE);
+	BUILD_BUG_ON(apple_nvme_iod_alloc_size() > PAGE_SIZE);
 	anv->iod_mempool =
 		mempool_create_kmalloc_pool(1, apple_nvme_iod_alloc_size());
 	if (!anv->iod_mempool) {
