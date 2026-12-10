@@ -176,12 +176,12 @@ apple_nvme_test_ctx(struct kunit *test, const struct apple_nvme_hw *hw)
 	KUNIT_ASSERT_NOT_NULL(test, ioq->cqes);
 	KUNIT_ASSERT_NOT_NULL(test, ioq->tcbs);
 	KUNIT_ASSERT_NOT_NULL(test, (__force void *)ioq->cq_db);
-	ioq->cq_phase = 1;
+	WRITE_ONCE(ioq->cq_state, apple_nvme_cq_state(0, 1));
 	/* The admin queue has nothing to reap: its CQE is never pending. */
 	anv->adminq.cqes = kunit_kzalloc(test, sizeof(*anv->adminq.cqes),
 					 GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, anv->adminq.cqes);
-	anv->adminq.cq_phase = 1;
+	WRITE_ONCE(anv->adminq.cq_state, apple_nvme_cq_state(0, 1));
 
 	apple_nvme_test_add_set(test, &anv->admin_tagset, &anv->adminq);
 	apple_nvme_test_add_set(test, &anv->tagset, ioq);
@@ -229,10 +229,11 @@ static struct request *apple_nvme_test_start(struct kunit *test,
 /* The controller posts a completion for req at the CQ head. */
 static void apple_nvme_test_post(struct apple_nvme_queue *q, struct request *req)
 {
-	struct nvme_completion *cqe = &q->cqes[q->cq_head];
+	u32 state = READ_ONCE(q->cq_state);
+	struct nvme_completion *cqe = &q->cqes[apple_nvme_cq_head(state)];
 
 	cqe->command_id = nvme_cid(req);
-	cqe->status = cpu_to_le16(q->cq_phase);
+	cqe->status = cpu_to_le16(apple_nvme_cq_phase(state));
 }
 
 static bool apple_nvme_test_stale(struct request *req)
@@ -462,6 +463,90 @@ static void apple_nvme_test_bad_sgl_prp_cleanup(struct kunit *test)
 	apple_nvme_reap_and_cancel(anv, true);
 }
 
+/*
+ * Verify the lockless peek in apple_nvme_poll(): empty queues, disabled queues,
+ * and detached/retained/fenced controllers return 0 before touching anv->lock,
+ * while live completions (including CQ wrap-around phase flips) are reaped and
+ * accounted identically.
+ */
+static void apple_nvme_test_poll_lockless_peek(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct apple_nvme_queue *ioq = &anv->ioq;
+	struct blk_mq_hw_ctx hctx = { .driver_data = ioq };
+	DEFINE_IO_COMP_BATCH(iob);
+	unsigned int depth = apple_nvme_queue_depth(ioq);
+	struct request *req;
+	unsigned int i;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(ioq);
+
+	/* Empty enabled queue returns 0 without setting polled_cqes. */
+	KUNIT_EXPECT_FALSE(test, apple_nvme_cqe_pending(ioq));
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+	KUNIT_EXPECT_FALSE(test, anv->polled_cqes);
+	KUNIT_EXPECT_TRUE(test, rq_list_empty(&iob.req_list));
+
+	/* Pending CQE is ignored when disabled, detached, retained, or fenced. */
+	req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_post(ioq, req);
+	KUNIT_EXPECT_TRUE(test, apple_nvme_cqe_pending(ioq));
+
+	WRITE_ONCE(ioq->enabled, false);
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+	apple_nvme_enable_queue(ioq);
+
+	WRITE_ONCE(anv->detached, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+	WRITE_ONCE(anv->detached, false);
+
+	WRITE_ONCE(anv->quarantined, true);
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+	WRITE_ONCE(anv->quarantined, false);
+
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_PREPARED);
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
+	KUNIT_EXPECT_FALSE(test, anv->polled_cqes);
+
+	/* Reaping the live completion drains the CQE and sets polled_cqes. */
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
+	apple_nvme_finish_completions(&iob, &(struct rq_list){});
+	KUNIT_EXPECT_TRUE(test, anv->polled_cqes);
+	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(req->tag));
+	KUNIT_EXPECT_EQ(test, apple_nvme_cq_head(READ_ONCE(ioq->cq_state)), 1U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_cq_phase(READ_ONCE(ioq->cq_state)), 1U);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_cqe_pending(ioq));
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+
+	/* Advance across full ring wrap-around so cq_phase flips 1 -> 0 cleanly. */
+	for (i = 1; i <= depth; i++) {
+		u32 before = READ_ONCE(ioq->cq_state);
+		u8 expected_phase = i < depth ? 1 : 0;
+
+		KUNIT_ASSERT_EQ(test, apple_nvme_cq_phase(before), expected_phase);
+		KUNIT_ASSERT_FALSE(test, apple_nvme_cqe_pending(ioq));
+		ctx->ended = 0;
+		anv->polled_cqes = false;
+		req = apple_nvme_test_start(test, ctx);
+		apple_nvme_test_post(ioq, req);
+		KUNIT_ASSERT_TRUE(test, apple_nvme_cqe_pending(ioq));
+		KUNIT_ASSERT_EQ(test, apple_nvme_poll(&hctx, &iob), 1);
+		apple_nvme_finish_completions(&iob, &(struct rq_list){});
+		KUNIT_ASSERT_EQ(test, ctx->ended, BIT(req->tag));
+		KUNIT_ASSERT_TRUE(test, anv->polled_cqes);
+	}
+	KUNIT_EXPECT_EQ(test, apple_nvme_cq_head(READ_ONCE(ioq->cq_state)), 1U);
+	KUNIT_EXPECT_EQ(test, apple_nvme_cq_phase(READ_ONCE(ioq->cq_state)), 0U);
+	KUNIT_EXPECT_FALSE(test, apple_nvme_cqe_pending(ioq));
+	KUNIT_EXPECT_EQ(test, apple_nvme_poll(&hctx, &iob), 0);
+
+	WRITE_ONCE(anv->quarantined, true);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -470,6 +555,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_no_stop_keeps_in_flight),
 	KUNIT_CASE(apple_nvme_test_second_cqe_ignored),
 	KUNIT_CASE(apple_nvme_test_bad_sgl_prp_cleanup),
+	KUNIT_CASE(apple_nvme_test_poll_lockless_peek),
 	{}
 };
 
