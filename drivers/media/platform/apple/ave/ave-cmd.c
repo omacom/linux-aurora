@@ -195,6 +195,18 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	if (slot >= p->slots || p->slots > fw->max_slots)
 		return -EINVAL;
 	s = &sess->slot[slot];
+	if (ave->variant && ave->variant->strict_reply &&
+	    !ave_slot_reuse_fresh(s->issue_gen, s->drained_gen)) {
+		ret = ave_cmd_complete(ctx, 1);
+		if (!ret)
+			ret = ave_ipc_settle(ave, AVE_CMD_WAIT_MS);
+		if (ret)
+			return ret;
+		for (unsigned int k = 0; k < p->slots; k++)
+			if (!sess->slot[k].busy)
+				sess->slot[k].drained_gen =
+					sess->slot[k].issue_gen;
+	}
 	ret = ave_ipc_wait_ack(ave, buf);
 	if (ret)
 		return ret;
@@ -217,6 +229,7 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 		return ret;
 	s->src = src;
 	s->bitrate = bitrate;
+	s->issue_gen++;
 	s->busy = true;
 	s->status = 0;
 	sess->progress = jiffies;

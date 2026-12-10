@@ -4,6 +4,7 @@
 #include <kunit/test.h>
 #include <linux/crc32.h>
 #include <linux/errno.h>
+#include <linux/of.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
@@ -1586,6 +1587,7 @@ static void ave_26b123_layout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, b->any_gop);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T8122_26B123), b);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6030_26B123), b);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6031_26B123), b);
 }
 
 /*
@@ -2589,7 +2591,371 @@ static void ave_m3_probe_only(struct kunit *test)
 	ave->text_crc = 0x25bfd039;
 	ave->layout = ave_layout_for_crc(ave->text_crc);
 	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+}
+
+/*
+ * Multi-encoder SoCs carry per-instance loader CRCs on each encoder node while
+ * /chosen mirrors only the first encoder. Prefer the encoder's own property,
+ * fail closed if a present per-node property is malformed, and fall back to
+ * /chosen only when the property is absent from the node.
+ */
+static void ave_fw_dt_crc_lookup(struct kunit *test)
+{
+	char text_crc[] = "4cd62f12";
+	char ave0_data[] = "99cd5b39";
+	char ave1_data[] = "87a237c0";
+	char bad_hex[] = "nothex00";
+	char overflow_hex[] = "100000000";
+	char unterminated[] = { '8', '7', 'a', '2', '3', '7', 'c', '0' };
+	char short_upper[] = "ABC";
+	static const struct {
+		const char *str;
+		int len;
+		int err;
+	} off_grammar[] = {
+		{ "+87a237c0", sizeof("+87a237c0"), -ERANGE },
+		{ "+7a237c0", sizeof("+7a237c0"), -EINVAL },
+		{ "087a237c0", sizeof("087a237c0"), -ERANGE },
+		{ "0x7a237c", sizeof("0x7a237c"), -EINVAL },
+		{ "7a237c0\n", sizeof("7a237c0\n"), -EINVAL },
+		{ "87a2\0c0", sizeof("87a2\0c0"), -EINVAL },
+		{ "", sizeof(""), -EINVAL },
+	};
+	size_t i;
+	struct {
+		struct device_node chosen;
+		struct device_node ave0;
+		struct device_node ave1;
+		struct device_node empty_node;
+		struct device_node bad_node;
+	} *nodes;
+	struct property chosen_data = {
+		.name = "aurora,ave-data-crc32",
+		.length = sizeof(ave0_data),
+		.value = ave0_data,
+	};
+	struct property chosen_text = {
+		.name = "aurora,ave-text-crc32",
+		.length = sizeof(text_crc),
+		.value = text_crc,
+		.next = &chosen_data,
+	};
+	struct property ave0_prop_data = {
+		.name = "aurora,ave-data-crc32",
+		.length = sizeof(ave0_data),
+		.value = ave0_data,
+	};
+	struct property ave0_prop_text = {
+		.name = "aurora,ave-text-crc32",
+		.length = sizeof(text_crc),
+		.value = text_crc,
+		.next = &ave0_prop_data,
+	};
+	struct property ave1_prop_data = {
+		.name = "aurora,ave-data-crc32",
+		.length = sizeof(ave1_data),
+		.value = ave1_data,
+	};
+	struct property ave1_prop_text = {
+		.name = "aurora,ave-text-crc32",
+		.length = sizeof(text_crc),
+		.value = text_crc,
+		.next = &ave1_prop_data,
+	};
+	struct property bad_prop = {
+		.name = "aurora,ave-data-crc32",
+	};
+	u32 crc;
+
+	if (!IS_ENABLED(CONFIG_OF))
+		kunit_skip(test, "requires CONFIG_OF");
+
+	nodes = kunit_kzalloc(test, sizeof(*nodes), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nodes);
+	nodes->chosen.properties = &chosen_text;
+	nodes->ave0.properties = &ave0_prop_text;
+	nodes->ave1.properties = &ave1_prop_text;
+	nodes->bad_node.properties = &bad_prop;
+
+	/* Each encoder reads its own CRCs even when /chosen holds ave0's. */
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->ave0, &nodes->chosen,
+					"aurora,ave-text-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0x4cd62f12U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->ave0, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0x99cd5b39U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->ave1, &nodes->chosen,
+					"aurora,ave-text-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0x4cd62f12U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->ave1, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0x87a237c0U);
+
+	/* Absent per-node property falls back to /chosen for older loaders. */
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->empty_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0x99cd5b39U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->empty_node, NULL,
+					"aurora,ave-data-crc32", &crc),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->empty_node, &nodes->empty_node,
+					"aurora,ave-data-crc32", &crc),
+			-EINVAL);
+
+	/* Malformed per-node properties fail closed without falling back. */
+	bad_prop.length = sizeof(bad_hex);
+	bad_prop.value = bad_hex;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc),
+			-EINVAL);
+
+	bad_prop.length = sizeof(overflow_hex);
+	bad_prop.value = overflow_hex;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc),
+			-ERANGE);
+
+	bad_prop.length = 0;
+	bad_prop.value = NULL;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc),
+			-ENODATA);
+
+	bad_prop.length = sizeof(unterminated);
+	bad_prop.value = unterminated;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc),
+			-EILSEQ);
+
+	/*
+	 * Strings kstrtou32() would take but the binding forbids are rejected
+	 * outright, and the valid /chosen value is not consulted.
+	 */
+	for (i = 0; i < ARRAY_SIZE(off_grammar); i++) {
+		bad_prop.length = off_grammar[i].len;
+		bad_prop.value = (void *)off_grammar[i].str;
+		crc = 0;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+						    "aurora,ave-data-crc32", &crc),
+				    off_grammar[i].err, "case %zu", i);
+		KUNIT_EXPECT_EQ_MSG(test, crc, 0U, "case %zu", i);
+	}
+
+	/* Upper-case digits and short values are within the binding. */
+	bad_prop.length = sizeof(short_upper);
+	bad_prop.value = short_upper;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_crc(&nodes->bad_node, &nodes->chosen,
+					"aurora,ave-data-crc32", &crc), 0);
+	KUNIT_EXPECT_EQ(test, crc, 0xabcU);
+
+	/*
+	 * Variants with require_local_crc (T6031) refuse /chosen fallback when
+	 * the per-node property is absent or malformed, while legacy variants
+	 * keep the /chosen fallback.
+	 */
+	crc = 0;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_variant_crc(&ave_t6031, &nodes->empty_node,
+						&nodes->chosen,
+						"aurora,ave-data-crc32", &crc),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test, crc, 0U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_variant_crc(&ave_t6031, &nodes->ave1,
+						&nodes->chosen,
+						"aurora,ave-data-crc32", &crc),
+			0);
+	KUNIT_EXPECT_EQ(test, crc, 0x87a237c0U);
+	bad_prop.length = sizeof(bad_hex);
+	bad_prop.value = bad_hex;
+	crc = 0;
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_variant_crc(&ave_t6031, &nodes->bad_node,
+						&nodes->chosen,
+						"aurora,ave-data-crc32", &crc),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, crc, 0U);
+	KUNIT_EXPECT_EQ(test,
+			ave_fw_read_variant_crc(&ave_t6000, &nodes->empty_node,
+						&nodes->chosen,
+						"aurora,ave-data-crc32", &crc),
+			0);
+	KUNIT_EXPECT_EQ(test, crc, 0x99cd5b39U);
+}
+
+/*
+ * T6031 (M3 Max) 26B123/26B131 exact admission, pre-27.2 probe-only chaining,
+ * T6034/T6032 negative guards, and engine/DART resource identity validation.
+ */
+static void ave_t6031_26b123_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6031, 0x154000, 0x134000),
+			    &ave_t6031);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t6031, 0x154000, 0x134000));
+	/* Near-miss sizes (T6030 0x12c000 DATA, T8122 0x134000 TEXT) do not match. */
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031, 0x154000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031, 0x134000, 0x128000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031, 0x158000, 0x134000));
+	KUNIT_EXPECT_PTR_EQ(test, ave_t6031.next_build, &ave_t6031_probe_only);
+	KUNIT_EXPECT_FALSE(test, ave_t6031.boot_qualified);
+	KUNIT_EXPECT_NOT_NULL(test, ave_t6031.regs);
+	KUNIT_EXPECT_EQ(test, ave_t6031.boot_device_id, 19U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.device_type, 19U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.boot_arg_value, 0x10000U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.timebase_multiplier, 1U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.lfs_ref_scale, 2U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.text_crc, AVE_FW_TEXT_CRC_T6031_26B123);
+	KUNIT_EXPECT_EQ(test, ave_t6031.text_link_cell, 0U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.build_count, 0U);
+	KUNIT_EXPECT_EQ(test, ave_t6031.mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, ave_t6031.restore_data_first);
+	KUNIT_EXPECT_EQ(test, ave_t6031.expected_darts, 2U);
+	KUNIT_EXPECT_TRUE(test, ave_t6031.require_local_crc);
+	KUNIT_EXPECT_TRUE(test, ave_t6031.strict_reply);
+	KUNIT_EXPECT_EQ(test, ave_t6031.vcbar_flags, (u64)AVE_COPROC_VCBAR_VALID);
+	KUNIT_EXPECT_EQ(test, ave_fw_vcbar(&ave_t6031, 0x10000000000ULL),
+			0x10000000001ULL);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6031_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6031_26B123),
+			    &ave_layout_26b123);
+
+	ave->variant = &ave_t6031;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, false), -EOPNOTSUPP);
+
+	/* The owner opt-in boots and encodes this build only, without touching live state. */
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), 0);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, true), 0);
+	ave->variant = &ave_t6031_probe_only;	/* 14.7/25G83 never boot */
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	ave->variant = &ave_t6031;
+	ave->layout = NULL;			/* nor another TEXT under its sizes */
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
+}
+
+static void ave_t6031_rejects_and_guards(struct kunit *test)
+{
+	static const u32 rejected_crcs[] = {
+		AVE_FW_TEXT_CRC_T6031_14_7_RAW,
+		AVE_FW_TEXT_CRC_T6031_14_7_CANONICAL,
+		AVE_FW_TEXT_CRC_T6031_25G83,
+		0xf8a96367U, /* T6034 (H15M) 26B123 */
+		0x869e8274U, /* T6032 (H15D) 26B123 */
+		AVE_FW_TEXT_CRC_T6031_26B123 ^ 1U,
+	};
+	static const phys_addr_t ave0_darts[2] = {
+		AVE_T6031_AVE0_DART0_BASE, AVE_T6031_AVE0_DART1_BASE,
+	};
+	static const phys_addr_t ave1_darts[2] = {
+		AVE_T6031_AVE1_DART0_BASE, AVE_T6031_AVE1_DART1_BASE,
+	};
+	static const phys_addr_t mixed_darts[2] = {
+		AVE_T6031_AVE0_DART0_BASE, AVE_T6031_AVE1_DART0_BASE,
+	};
+	static const phys_addr_t dup_darts[2] = {
+		AVE_T6031_AVE0_DART0_BASE, AVE_T6031_AVE0_DART0_BASE,
+	};
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const u32 off = AVE_FW_TEXT_LINK_CELL_T6031_14_7;
+	const u32 size = off + 0x40;
+	u8 *text = kunit_kzalloc(test, size, GFP_KERNEL);
+	u32 zeroed, id_crc;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, text);
+
+	/* 14.7 (7060.21.0) and 25G83 chain to probe-only and never boot. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6031, 0x104000, 0x134000),
+			    &ave_t6031_probe_only);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6031, 0x148000, 0x134000),
+			    &ave_t6031_probe_only);
+	KUNIT_EXPECT_FALSE(test, ave_t6031_probe_only.boot_qualified);
+	KUNIT_EXPECT_EQ(test, ave_t6031_probe_only.expected_darts, 2U);
+	KUNIT_EXPECT_TRUE(test, ave_t6031_probe_only.require_local_crc);
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031_probe_only,
+						    0x104000, 0x12c000));
+
+	ave->variant = &ave_t6031_probe_only;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, false), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, true), -EOPNOTSUPP);
+
+	/* 14.7, 25G83, T6034, T6032 and unknown same-size CRCs stay rejected. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(rejected_crcs); i++) {
+		KUNIT_EXPECT_FALSE_MSG(test, ave_fw_known_crc(rejected_crcs[i]),
+				       "crc %#x", rejected_crcs[i]);
+		KUNIT_EXPECT_NULL_MSG(test, ave_layout_for_crc(rejected_crcs[i]),
+				      "crc %#x", rejected_crcs[i]);
+		KUNIT_EXPECT_NE(test, rejected_crcs[i], ave_t6031.text_crc);
+	}
+
+	/* 14.7 link-cell normalization check at +0x4234. */
+	for (u32 i = 0; i < size; i++)
+		text[i] = i * 5 + 1;
+	memset(text + off, 0, sizeof(u64));
+	zeroed = crc32_le(~0U, text, size) ^ ~0U;
+	put_unaligned_le64(0x4000104000ULL, text + off);
+	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off,
+						 0x10000104000ULL, &id_crc), 0);
+	KUNIT_EXPECT_EQ(test, id_crc, zeroed);
+	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off,
+						 0x10000154000ULL, &id_crc), -ENODEV);
+
+	/* T6034 and non-T6031 machines are forced onto probe-only ave_m3. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, true, false),
+			    &ave_t6031);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, false, true),
+			    &ave_m3);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, true, true),
+			    &ave_m3);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6031, true, false, false),
+			    &ave_m3);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_guard_variant(&ave_t6000, false, false, true),
+			    &ave_t6000);
+
+	/* Engine identity is derived from validated node MMIO and DART bases. */
+	KUNIT_EXPECT_EQ(test, ave_t6031_engine_index(AVE_T6031_AVE0_CODEC_BASE), 0);
+	KUNIT_EXPECT_EQ(test, ave_t6031_engine_index(AVE_T6031_AVE1_CODEC_BASE), 1);
+	KUNIT_EXPECT_EQ(test, ave_t6031_engine_index(0x285200000ULL), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							2, ave0_darts, false), 0);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE1_CODEC_BASE,
+							2, ave1_darts, false), 1);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							2, ave1_darts, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							2, mixed_darts, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							2, dup_darts, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							1, ave0_darts, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_t6031_check_resources(AVE_T6031_AVE0_CODEC_BASE,
+							2, ave0_darts, true), -EINVAL);
 }
 
 static void ave_6070_hevc_main10(struct kunit *test)
@@ -3015,6 +3381,9 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6022_6070_build),
 	KUNIT_CASE(ave_t6030_26b123_build),
 	KUNIT_CASE(ave_m3_probe_only),
+	KUNIT_CASE(ave_fw_dt_crc_lookup),
+	KUNIT_CASE(ave_t6031_26b123_build),
+	KUNIT_CASE(ave_t6031_rejects_and_guards),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
 	KUNIT_CASE(ave_t8112_26b123_build),
