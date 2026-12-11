@@ -308,3 +308,10 @@ commit = "5b031bd5496ecde4bdd8f8af44f9dd708a03f311"
 commits = ["9f0faac726768d7dcbeec395f580c126ae75b350"]
 why = "Use the simple Apple NVMe mapping for eligible single-segment I/O at every 4 KiB offset within a 16 KiB CPU page and clear the unused second PRP."
 note = "Carry the first commit of merged upstream PR #4229. The TCB, doorbell batching and late-completion locking changes are independent of this fix."
+
+[[carry]]
+pr = "aurora-silicon/linux#5431"
+commit = "f9d6845d4be86bf2e5d182d322f51e3ad6795427"
+commits = ["f9d6845d4be86bf2e5d182d322f51e3ad6795427"]
+why = "Check the mapped DMA address and the full request length before using the Apple NVMe direct PRP path."
+note = "Apply after the PRP offset change from #4229. This is the merged upstream correction for the same fast path."
