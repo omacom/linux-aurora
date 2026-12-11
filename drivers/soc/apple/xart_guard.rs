@@ -145,7 +145,7 @@ pub(crate) enum Setup {
     Commit,
     /// Cold boot: nothing. The create's rewrite is refused.
     Refuse,
-    /// J314s, J316s and J316c: one observed provisioning locker.
+    /// J314s, J316s, J314c and J316c: one observed provisioning locker.
     PinOne,
     /// J313: two observed provisioning lockers and one in the first activation.
     PinJ313,
@@ -183,6 +183,7 @@ pub(crate) fn setup(cold: bool, pin: u8, machine_has: impl Fn(&[u8]) -> bool) ->
         Setup::PinJ313
     } else if machine_has(b"apple,j314s")
         || machine_has(b"apple,j316s")
+        || machine_has(b"apple,j314c")
         || machine_has(b"apple,j316c")
     {
         Setup::PinOne
@@ -1248,7 +1249,7 @@ mod tests {
         assert_eq!(select(true, 0, b"apple,j313"), Setup::Refuse);
         assert_eq!(select(true, 2, b"apple,j313"), Setup::Refuse);
         assert_eq!(select(true, 1, b"apple,j313"), Setup::PinJ313);
-        for board in [b"apple,j314s", b"apple,j316s", b"apple,j316c"] {
+        for board in [b"apple,j314s", b"apple,j316s", b"apple,j314c", b"apple,j316c"] {
             assert_eq!(select(true, 1, board), Setup::PinOne);
         }
         assert_eq!(select(true, 1, b"apple,j293"), Setup::ExistingPins);

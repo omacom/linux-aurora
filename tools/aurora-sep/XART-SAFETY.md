@@ -194,7 +194,7 @@ On a T600x Mac where Linux has created its keybag, treat macOS Touch ID as
 unverified until macOS Touch ID unlock and keychain access have been checked
 there. The other cold-boot SoCs differ in detail: on a T8103 (J313) the
 create rewrites no pre-Linux record, the COPY_KEYBAG after it and the first
-activation (after its LOAD_KEYBAG) rewrite three. This earlier measurement covered J316s and J313. The later J316c/T6001 run below recorded one. T6002 has no measured budget.
+activation (after its LOAD_KEYBAG) rewrite three. This earlier measurement covered J316s and J313. The later J316c and J314c (T6001) runs below each recorded one. T6002 has no measured budget.
 
 ## Cold-boot Macs: pinning the shared locker (`xart_guard_pins`)
 
@@ -217,6 +217,7 @@ The board's root device-tree compatible selects the policy. A family name alone 
 | J314s / T6000 | 1 | 0 | One pin during setup. Guarded enrollment and matches before and after reboot on a Stable backport. [J314s report](https://github.com/omacom/linux-aurora/pull/506#issuecomment-7195314332) |
 | J316s / T6000 | 1 | 0 | One provisioning pin at `56b08faee168`. Enrollment failed at capture, so an additional activation allowance has no supporting measurement. [J316s report](https://github.com/omacom/linux-aurora/pull/506#issuecomment-7040944575) |
 | J316c / T6001 | 1 | 0 | The original guarded Stable backport's kernel journal records one pin before the keybag was persisted. The enrollment matched and was later verified after reboot. [J316c test](https://github.com/omacom/linux-aurora/pull/506#issuecomment-7182520459) · [J316c reboot](https://github.com/omacom/linux-aurora/pull/506#issuecomment-7184616701) |
+| J314c / T6001 | 1 | 0 | Two guarded setups, each pinning one locker with no refusals. On stock 7.3.0.aurora10 with FileVault off: three matches before reboot and three after, with the enrolled identity restored. On 7.3.0.aurora11 with FileVault on: 13 matches over four boots, and macOS checked and working after each of four macOS boots. [J314c report](https://github.com/omacom/omarchy-mac-pkgs/pull/202#issuecomment-7457497898) · [J314c diagnostics](https://github.com/omacom/omarchy-mac-pkgs/pull/202#issuecomment-7474733550) |
 | J293 / T8103 | 0 | 0 | An earlier full guarded test succeeded without publishing a count. The driver permits the same recorded pins on opted-in existing installations. A count and the stage of each pin from that run would establish a fresh budget. [J293 report](https://github.com/omacom/linux-aurora/pull/506#issuecomment-7064715679) |
 | Other cold-boot boards | 0 | 0 | No pin exception. |
 

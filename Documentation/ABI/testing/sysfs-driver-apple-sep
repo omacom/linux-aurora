@@ -306,9 +306,9 @@ Description:
 		writes are enabled, the guard runs at level 1, its list
 		loaded within the board's pin limit, and xart_guard_pins=1
 		enables pin use on this board. Otherwise 0. A fresh, empty
-		list qualifies on J313, J314s, J316s and J316c. J293 only
-		qualifies with previously recorded pins. This attribute does
-		not grant a new pin or indicate a keybag was created.
+		list qualifies on J313, J314s, J316s, J314c and J316c. J293
+		only qualifies with previously recorded pins. This attribute
+		does not grant a new pin or indicate a keybag was created.
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/xart_guard_list
 Date:		October 2026

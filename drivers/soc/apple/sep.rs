@@ -2775,7 +2775,7 @@ module! {
         xart_guard_pins: u8 {
             default: 0,
             description: "At xart_guard=1, allow rewrites of previously read SEP-xART lockers \
-                          pinned by this install. J314s/J316s/J316c may pin one during \
+                          pinned by this install. J314s/J316s/J314c/J316c may pin one during \
                           provisioning. J313 may pin two during provisioning and one during its \
                           first activation. J293 may reuse existing pins. 0 disables pins.",
         },
