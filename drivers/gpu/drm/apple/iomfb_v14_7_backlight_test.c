@@ -132,8 +132,8 @@ static const struct dcp_v14_board *v14_bl_board(const char *const *ctx, bool *kn
 
 /*
  * The level block follows the record's panel_nits: the T6030 (J514S, J516S),
- * J613, J615, J504, J516C, J514M and J516M records carry it, the J514C record
- * does not. A record is selected by the DCP and its panel node.
+ * J613, J615, J504, J516C, J514C, J514M and J516M records carry it. A record
+ * is selected by the DCP and its panel node.
  */
 static void v14_bl_boards(struct kunit *test)
 {
@@ -170,7 +170,7 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j514c, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
-	KUNIT_EXPECT_FALSE(test, board->panel_nits);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j514m, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514m);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
@@ -372,13 +372,26 @@ static bool v14_bl_queued(struct apple_dcp_v14 *v14)
 }
 
 /*
- * The production paths on J514C: no policy is consulted, no
- * level is encoded, the work does nothing, sleep leaves the gate alone.
+ * The production paths on a board record without panel_nits: no policy is
+ * consulted, no level is encoded, the work does nothing, sleep leaves the gate
+ * alone. Every real 14.7 board record on this branch enables panel_nits, so
+ * exercise the negative guard with a synthetic non-nits board fixture.
  */
+static const struct dcp_v14_board v14_bl_no_nits_board = {
+	.name = "test-no-nits",
+	.debugfs = "dcp-test-no-nits",
+	.dcp_compatible = "apple,t6031-dcp",
+	.panel = "apple,panel-test-no-nits",
+	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
+	.handoff = "apple,t6031-handoff",
+	.promotion = true,
+	.panel_nits = false,
+};
+
 static void v14_bl_other_boards_untouched(struct kunit *test)
 {
 	const struct dcp_v14_board *boards[] = {
-		&dcp_v14_board_j514c,
+		&v14_bl_no_nits_board,
 	};
 	struct dcp_backlight_present present;
 	unsigned int i;
