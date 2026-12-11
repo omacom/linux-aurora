@@ -77,8 +77,8 @@ static void v14_board_j516c(struct kunit *test)
 }
 
 /*
- * The J514C: the same T6031 DCP and image, the panel from the boot
- * framebuffer, the first boots logged.
+ * The J514C: the same T6031 DCP and image on the 3024x1964 J514 panel, with
+ * the J516C's stamps, nits block and base EDID, the first boots logged.
  */
 static void v14_board_j514c(struct kunit *test)
 {
@@ -93,11 +93,16 @@ static void v14_board_j514c(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, b->panel, j514);
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6031-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J516C_DCP_IMAGE);
-	KUNIT_EXPECT_EQ(test, b->panel_width, 0);
-	KUNIT_EXPECT_EQ(test, b->panel_height, 0);
+	KUNIT_EXPECT_EQ(test, b->panel_width, 3024);
+	KUNIT_EXPECT_EQ(test, b->panel_height, 1964);
 	KUNIT_EXPECT_TRUE(test, b->promotion);
 	KUNIT_EXPECT_TRUE(test, b->log_bringup);
 	KUNIT_EXPECT_EQ(test, b->ctm_set, 0);
+	/* The EDID is built from its own panel node, apple,panel-j514. */
+	KUNIT_EXPECT_TRUE(test, b->base_edid);
+	KUNIT_EXPECT_TRUE(test, b->panel_nits);
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, true));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	/* Not the J516C record. */
@@ -116,6 +121,9 @@ static void v14_board_j514m(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6034-handoff");
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
+	KUNIT_EXPECT_EQ(test, b->panel_width, 3024);
+	KUNIT_EXPECT_EQ(test, b->panel_height, 1964);
+	KUNIT_EXPECT_TRUE(test, b->base_edid);
 	KUNIT_EXPECT_TRUE(test, b->panel_nits);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, true));
@@ -206,7 +214,7 @@ static void v14_board_unchanged(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, known);
 }
 
-/* The T6030, J516C and J504 ProMotion internal panels stamp their swaps. */
+/* The T6030, J516C, J514C and J504 ProMotion internal panels stamp their swaps. */
 static void v14_board_swap_timestamps(struct kunit *test)
 {
 	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b, *j504_b;
@@ -220,14 +228,15 @@ static void v14_board_swap_timestamps(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
-	KUNIT_EXPECT_FALSE(test, j514c_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, j514c_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
-	/* The J514C, the external role, the 60 Hz Air panel, no record. */
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	/* The external role, the 60 Hz Air panel, no record. */
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, true));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j516c_b, true));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));
