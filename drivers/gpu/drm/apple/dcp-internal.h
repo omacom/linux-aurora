@@ -37,6 +37,7 @@
 #include "dcp-color.h"
 #include "dcp-display-metadata.h"
 #include "dcp-metadata-epoch.h"
+#include "dcp-panel-edid.h"
 #include "dcp-180hz.h"
 #include "dcp-refresh.h"
 #include "iomfb.h"
@@ -315,6 +316,8 @@ struct dcp_panel {
 	const struct dcp_color_space *color_target;
 	/// panel gamut parsed from the raw ADT; UNSPECIFIED if absent
 	enum dcp_panel_gamut gamut;
+	/// make and product for the base EDID, from the panel's compatible
+	struct dcp_panel_id id;
 };
 
 /*
