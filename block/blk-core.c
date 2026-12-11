@@ -1054,48 +1054,6 @@ bool blk_bdev_can_poll_direct(struct block_device *bdev)
 }
 EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
 
-int blk_bdev_poll_once(struct block_device *bdev)
-{
-	struct request_queue *q;
-	int ret = 0;
-
-	if (!bdev)
-		return 0;
-	q = bdev_get_queue(bdev);
-	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
-		return 0;
-
-	if (queue_is_mq(q)) {
-		DEFINE_IO_COMP_BATCH(iob);
-
-		if (blk_mq_can_poll_shared_cq(q)) {
-			struct blk_mq_tag_set *set = q->tag_set;
-			unsigned int qoff = set->map[HCTX_TYPE_POLL].queue_offset;
-			unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
-			unsigned int i;
-
-			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
-				struct blk_mq_hw_ctx *hctx = queue_hctx(q, qoff + i);
-				int r;
-
-				if (!hctx)
-					continue;
-				r = q->mq_ops->poll(hctx, &iob);
-				if (r > 0)
-					ret += r;
-			}
-			if (!rq_list_empty(&iob.req_list))
-				iob.complete(&iob);
-		}
-	} else if (bdev->bd_disk && bdev->bd_disk->fops->poll_bdev_once) {
-		ret = bdev->bd_disk->fops->poll_bdev_once(bdev);
-	}
-
-	blk_queue_exit(q);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
-
 void blk_bdev_poll_wait(struct block_device *bdev,
 			struct task_struct *const *waiter,
 			ktime_t deadline)

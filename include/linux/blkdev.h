@@ -1574,7 +1574,6 @@ struct block_device_operations {
 	int (*poll_bio)(struct bio *bio, struct io_comp_batch *iob,
 			unsigned int flags);
 	bool (*can_poll_direct)(struct block_device *bdev);
-	int (*poll_bdev_once)(struct block_device *bdev);
 	void (*poll_bdev_wait)(struct block_device *bdev,
 			       struct task_struct *const *waiter,
 			       ktime_t deadline);

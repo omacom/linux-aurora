@@ -9,7 +9,6 @@ struct block_device;
 struct task_struct;
 
 bool blk_bdev_can_poll_direct(struct block_device *bdev);
-int blk_bdev_poll_once(struct block_device *bdev);
 void blk_bdev_poll_wait(struct block_device *bdev,
 			struct task_struct *const *waiter,
 			ktime_t deadline);

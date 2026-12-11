@@ -274,7 +274,7 @@ static struct block_device *dm_table_single_bdev(struct dm_table *map)
 	struct list_head *devs;
 	struct dm_dev_internal *dd;
 
-	if (!map || dm_table_get_num_targets(map) != 1)
+	if (!map || map->num_targets != 1)
 		return NULL;
 	devs = dm_table_get_devices(map);
 	if (!list_is_singular(devs))
@@ -302,26 +302,6 @@ static bool dm_can_poll_bdev(struct block_device *bdev)
 		can_poll = blk_bdev_can_poll_direct(single);
 	dm_put_live_table(md, srcu_idx);
 	return can_poll;
-}
-
-static int dm_poll_bdev_once(struct block_device *bdev)
-{
-	struct mapped_device *md;
-	struct dm_table *map;
-	struct block_device *single;
-	int srcu_idx, ret = 0;
-
-	if (bdev->bd_disk->fops != &dm_blk_dops)
-		return 0;
-	md = bdev->bd_disk->private_data;
-	if (!md)
-		return 0;
-	map = dm_get_live_table(md, &srcu_idx);
-	single = dm_table_single_bdev(map);
-	if (single)
-		ret = blk_bdev_poll_once(single);
-	dm_put_live_table(md, srcu_idx);
-	return ret;
 }
 
 static void dm_poll_bdev_wait(struct block_device *bdev,
@@ -3883,7 +3863,6 @@ static const struct block_device_operations dm_blk_dops = {
 	.submit_bio = dm_submit_bio,
 	.poll_bio = dm_poll_bio,
 	.can_poll_direct = dm_can_poll_bdev,
-	.poll_bdev_once = dm_poll_bdev_once,
 	.poll_bdev_wait = dm_poll_bdev_wait,
 	.open = dm_blk_open,
 	.release = dm_blk_close,

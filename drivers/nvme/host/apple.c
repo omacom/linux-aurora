@@ -1519,7 +1519,6 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
  * command waiting for the I/O timeout. Give a late entry time to land.
  */
 #define APPLE_NVME_LATE_CQE_US	100
-#define APPLE_NVME_LATE_CQE_DEFER_US	25
 
 static inline ktime_t apple_nvme_late_cqe_now(struct apple_nvme *anv)
 {
@@ -1684,7 +1683,7 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 	if (!handled && polled) {
 		if (anv->irq_inflight && apple_nvme_queue_enabled(&anv->ioq))
 			hrtimer_start(&anv->late_cqe_timer,
-				      ns_to_ktime(APPLE_NVME_LATE_CQE_DEFER_US *
+				      ns_to_ktime(APPLE_NVME_LATE_CQE_US *
 						  NSEC_PER_USEC),
 				      HRTIMER_MODE_REL);
 		handled = true;
