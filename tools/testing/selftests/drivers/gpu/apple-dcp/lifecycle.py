@@ -799,6 +799,9 @@ def bounce(root):
     sessions = bool(SESSION_RAW.search(dcp))
     swap(old_raw, 'static int dcp_dptx_connect_raw(struct apple_dcp *, u32, bool *' +
          (', const struct dcp_fabric_session *, bool, bool, bool *' if sessions else '') + ');')
+    if 'release_timed_out' in raw:
+        # The port remembers a release the firmware did not answer.
+        swap(' void *service, *atcphy;', ' bool release_timed_out; void *service, *atcphy;')
     swap('static int dptxport_set_hpd(void *p, bool on)\n{ (void)p; assert(!on); return hpd_error; }',
          '/* The route powers a desktop 26.x PHY at connect: nothing to do for this scenario. */\n'
          'static int __attribute__((unused)) dcp_typec_phy_on(struct apple_dcp *d) { (void)d; return 0; }\n'
