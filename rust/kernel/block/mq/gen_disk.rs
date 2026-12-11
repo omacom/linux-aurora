@@ -145,6 +145,8 @@ impl GenDiskBuilder {
             pr_ops: core::ptr::null_mut(),
             free_disk: None,
             poll_bio: None,
+            can_poll_direct: None,
+            poll_bdev_wait: None,
         };
 
         // SAFETY: `gendisk` is a valid pointer as we initialized it above
