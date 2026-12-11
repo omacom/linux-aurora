@@ -867,7 +867,39 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
 
+/*
+ * Hybrid-poll synchronous direct reads >= 64 KiB on single-device filesystems
+ * when the underlying device supports direct polling. Small (4 KiB) random
+ * reads stay interrupt-driven to avoid burning CPU on high-concurrency IOPS
+ * workloads, and writes stay interrupt-driven so busy-polling does not compete
+ * with userspace buffer generation. The 1 ms budget bounds spin time while
+ * need_resched() yields immediately under CPU contention.
+ */
+#define BTRFS_DIO_POLL_MIN_SIZE		SZ_64K
+#define BTRFS_DIO_POLL_MAX_US		1000
+
+static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
+			       bool is_write, struct iomap_dio_poll_cfg *cfg)
+{
+	struct btrfs_fs_info *fs_info;
+	struct btrfs_device *dev;
+
+	if (is_write || size < BTRFS_DIO_POLL_MIN_SIZE)
+		return false;
+	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	if (fs_info->fs_devices->num_devices != 1)
+		return false;
+	dev = READ_ONCE(fs_info->fs_devices->latest_dev);
+	if (!dev || !dev->bdev)
+		return false;
+
+	cfg->bdev = dev->bdev;
+	cfg->max_us = BTRFS_DIO_POLL_MAX_US;
+	return true;
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
+	.poll_cfg		= btrfs_dio_poll_cfg,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };

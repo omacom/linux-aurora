@@ -5,6 +5,7 @@
  */
 #include <linux/bio-integrity.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
 #include <linux/fscrypt.h>
 #include <linux/pagemap.h>
 #include <linux/iomap.h>
@@ -878,6 +879,23 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		if (!wait_for_completion) {
 			trace_iomap_dio_rw_queued(inode, iomi.pos, iomi.len);
 			return ERR_PTR(-EIOCBQUEUED);
+		}
+
+		if (dio->dops && dio->dops->poll_cfg &&
+		    READ_ONCE(dio->submit.waiter)) {
+			struct iomap_dio_poll_cfg pcfg = {};
+
+			if (dio->dops->poll_cfg(iocb, dio->size,
+						!!(dio->flags & IOMAP_DIO_WRITE),
+						&pcfg) &&
+			    pcfg.bdev && pcfg.max_us &&
+			    blk_bdev_can_poll_direct(pcfg.bdev)) {
+				ktime_t deadline = ktime_add_us(ktime_get(),
+								pcfg.max_us);
+
+				blk_bdev_poll_wait(pcfg.bdev, &dio->submit.waiter,
+						   deadline);
+			}
 		}
 
 		for (;;) {

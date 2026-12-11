@@ -619,7 +619,14 @@ struct iomap_read_ops {
 #define IOMAP_DIO_UNWRITTEN	(1 << 0)	/* covers unwritten extent(s) */
 #define IOMAP_DIO_COW		(1 << 1)	/* covers COW extent(s) */
 
+struct iomap_dio_poll_cfg {
+	struct block_device *bdev;
+	unsigned int max_us;
+};
+
 struct iomap_dio_ops {
+	bool (*poll_cfg)(const struct kiocb *iocb, size_t size, bool is_write,
+			 struct iomap_dio_poll_cfg *cfg);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,
 		      unsigned flags);
 	void (*submit_io)(const struct iomap_iter *iter, struct bio *bio,
