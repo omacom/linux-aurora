@@ -115,3 +115,37 @@ commit = "e6537bd424fd818c8bd5b46976918d2003817b3d"
 commits = ["e6537bd424fd818c8bd5b46976918d2003817b3d"]
 why = "M4/M5 GPU (G17): replace sorted dma_fence_array merge with inline-drained asahi_g17_barrier and 64-slot stack fast path to cut multi-dependency submit overhead"
 note = "5a097faf8d8d port of aurora-silicon/linux#3324 (c2070b586b6a) preserving scope_seen() chain coalescing, KVVec(GFP_KERNEL_ACCOUNT) fallback, and updated asahi-m4 ASan/UBSan selftests; retires automatically once merged upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#5462"
+commit = "362668a7aee1df8d90c8700238b0ba3904322550"
+commits = ["f3b60d92431c2884e8795f576cbaa5dd33f6613d", "362668a7aee1df8d90c8700238b0ba3904322550"]
+why = "Check for an Apple NVMe completion before taking the shared queue lock during polling."
+note = "Merged upstream after intake 5a097faf8d8d. Required by the direct-poll series."
+
+[[carry]]
+pr = "aurora-silicon/linux#5497"
+commit = "ac5dd1fb727e1ba2109ba97fc3e312ea47cdafc4"
+commits = ["ac5dd1fb727e1ba2109ba97fc3e312ea47cdafc4"]
+deps = ["aurora-silicon/linux#5462"]
+why = "Wait for late Apple NVMe completion entries without repeatedly taking the controller lock."
+note = "Merged upstream after intake 5a097faf8d8d. Preserves the IRQ-side completion wait used by the direct-poll series."
+
+[[carry]]
+pr = "aurora-silicon/linux#5629"
+commit = "69c64b155f195a511b8dd1cbb42b9af9bcb9eeb5"
+commits = [
+  "b6495af49058d549a34ee70643805945cbda34b8",
+  "61e80fde47bfc2d32bd531aabcc15f5e10426501",
+  "573864164e3dfaa14ba6fac0b75905cb5697c909",
+  "a8c6326b2c48001a3ad5beae5d03aa0684b35e46",
+  "78fdd3b34915421e6203cb020e4040583a5d33dc",
+  "5f9a6bef6b13eb267e071f9edb869752545def7c",
+  "5e7e1399cf9cd5485208fe0936793ce061163069",
+  "03499edeb48611e5eef6d713bbe12bde5974d156",
+  "5082eca10fe65bdb3b5386ed26f22b5d732e1904",
+  "69c64b155f195a511b8dd1cbb42b9af9bcb9eeb5",
+]
+deps = ["aurora-silicon/linux#5462", "aurora-silicon/linux#5497"]
+why = "Allow large synchronous Btrfs reads and writes to poll the Apple NVMe shared completion queue through a single-device device-mapper stack."
+note = "Draft pending upstream review and cross-generation validation. The M1 Pro measurements used the AES-XTS series from #5628 separately."
