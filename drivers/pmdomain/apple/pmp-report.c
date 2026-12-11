@@ -1434,17 +1434,10 @@ static void apple_pmp_start_finish(struct apple_pmp_start *st, int result)
 			       1000, 1000000))
 		dev_warn(rep->dev, "PMP did not acknowledge deferred requests %#llx (ack %#llx)\n",
 			 want, val);
-	if (result && READ_ONCE(st->enabled)) {
-		const char *fallback = st->rep->offsets->fallback;
-
-		/* J516M shares the T6031 report layout, but has its own display gate. */
-		if (of_machine_is_compatible("apple,t6034") &&
-		    of_machine_is_compatible("apple,j516m"))
-			fallback = "chosen.aurora,t6034-dcp=0 in the boot loader's configuration";
+	if (result && READ_ONCE(st->enabled))
 		dev_err(st->rep->dev,
 			"%s PMP start failed (%d) after the PMP was enabled: it may keep running until the next reboot. Reboot to stop it; to boot without starting it: %s, or nomodeset\n",
-			st->rep->offsets->name, result, fallback);
-	}
+			st->rep->offsets->name, result, st->rep->offsets->fallback);
 }
 
 /* Teardown has begun: a start still in progress gives up early. */
