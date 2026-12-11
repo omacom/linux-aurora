@@ -211,3 +211,11 @@ commits = ["4a3f89190070e2ca9d23301fd15d444c090dd6c4"]
 deps = ["aurora-silicon/linux#5717"]
 why = "Start the single-reader verified layout with two 128 KiB pieces so blk-mq can issue work earlier."
 note = "Preserve 64 KiB pieces for the rest of the mapped range, with the same offset tracking on allocation failure."
+
+[[carry]]
+pr = "aurora-silicon/linux#5731"
+commit = "9843646a5829854548f0f426873f13e02cfbaf3a"
+commits = ["9843646a5829854548f0f426873f13e02cfbaf3a"]
+deps = ["aurora-silicon/linux#5723"]
+why = "Avoid a slow pair of 32 KiB requests when large verified reads span adjacent mappings on Apple NVMe."
+note = "Fold the half-size tail into a 96 KiB final piece within one mapping. Keep the two leading 128 KiB pieces."
