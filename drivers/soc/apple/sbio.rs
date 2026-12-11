@@ -692,7 +692,41 @@ impl SepData {
         }
     }
 
-    fn sync_device_view(&self) -> bool {
+    fn sbio_accessory_load(&self, raw_frame: &[u8]) -> Option<KVec<u8>> {
+        struct WipeVec(KVec<u8>);
+        impl Drop for WipeVec {
+            fn drop(&mut self) {
+                crate::image::wipe(&mut self.0);
+            }
+        }
+
+        if raw_frame.len() != crate::sbio::TA_RAW_FRAME_BYTES {
+            dev_err_ratelimited!(self.dev, "ta bio: unexpected frame len {}\n", raw_frame.len());
+            return None;
+        }
+        let mut buf = WipeVec(KVec::with_capacity(12 + raw_frame.len(), GFP_KERNEL).ok()?);
+        buf.0.extend_from_slice(&(crate::sbio::TA_IMG_BYTES as u32).to_le_bytes(), GFP_KERNEL).ok()?;
+        buf.0.extend_from_slice(&(crate::sbio::TA_META_BYTES as u32).to_le_bytes(), GFP_KERNEL).ok()?;
+        buf.0.extend_from_slice(&(crate::sbio::TA_CRYPTO_BYTES as u32).to_le_bytes(), GFP_KERNEL).ok()?;
+        buf.0.extend_from_slice(raw_frame, GFP_KERNEL).ok()?;
+        match self.sbio_transfer_raw(
+            crate::sbio::OP_SBIO_ACCESSORY_LOAD_IMAGE,
+            c"ACCESSORY_LOAD_IMAGE",
+            &buf.0,
+        ) {
+            Ok(done) if done.status.is_ok() => Some(done.payload),
+            Ok(done) => {
+                dev_err_ratelimited!(self.dev, "ta bio: ACCESSORY_LOAD_IMAGE refused (status {})\n", done.status);
+                None
+            }
+            Err(e) => {
+                dev_err_ratelimited!(self.dev, "ta bio: ACCESSORY_LOAD_IMAGE failed ({:?})\n", e);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn sync_device_view(&self) -> bool {
         let synced = matches!(
             self.sbio_call(&crate::sbio::sbio_update_device_list()),
             SbioOutcome::Ok(_)
@@ -802,7 +836,7 @@ impl SepData {
                 (NOMATCH_FRAME_WAIT_MS, false)
             }
         };
-        match self.await_capture_within(wait_ms) {
+        match self.await_capture_within(wait_ms, true, false) {
             CaptureWait::Ready(n) => Some((n, streaming)),
             _ => None,
         }
@@ -2113,13 +2147,27 @@ impl SepData {
     /// Brings the sensor up as Touch ID is activated. Returns whether the
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
-        if !self.profile.nonce_session && !sensor::is_bound() {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
-            );
-            diag::sensor_attach(registration::AttachState::NotReady);
-            return false;
+        if !sensor::is_bound() {
+            if self.stac_ready_uid.lock().is_some() {
+                let proved = self.complete_device_view_proof();
+                if proved {
+                    self.refresh_match_credential();
+                }
+                diag::sensor_attach(if proved {
+                    registration::AttachState::Attached
+                } else {
+                    registration::AttachState::NotReady
+                });
+                return false;
+            }
+            if !self.profile.nonce_session {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sbio: no sensor bound at attach; catacomb restore ran but capture awaits a Touch ID accessory\n"
+                );
+                diag::sensor_attach(registration::AttachState::NotReady);
+                return false;
+            }
         }
         let outcome = self.bring_sensor_online_retrying(
             c"attach-time",
@@ -2489,7 +2537,7 @@ impl SepData {
     // and a J313 showed the same symptom. Setting it up once more here was
     // enough for every match that boot, including verifies that re-register
     // the sensor with CLEAR_STATE. It runs on every profile.
-    fn refresh_match_credential(&self) {
+    pub(crate) fn refresh_match_credential(&self) {
         if !self.templates_restored.load(Relaxed) {
             return;
         }
@@ -2528,6 +2576,12 @@ impl SepData {
             || !self.cold_restore_candidate.load(Relaxed)
             || self.device_view_synced.load(Relaxed)
         {
+            return;
+        }
+        if !sensor::is_bound() {
+            if self.stac_ready_uid.lock().is_some() && self.complete_device_view_proof() {
+                self.refresh_match_credential();
+            }
             return;
         }
         dev_warn_ratelimited!(
@@ -2656,40 +2710,53 @@ impl SepData {
         // J815 a sensor kept idle for 57 s between two sudo prompts had reset
         // itself and lost its patch (state 9 in the next capture, boot
         // 0f4c4bbd), while a fresh bring-up takes about 40 ms.
-        if self.sensor_kept.load(Relaxed)
-            && (self.key_touch_active.load(Relaxed)
-                || self.match_scope_gen.load(Relaxed) != self.bio_open_gen.load(Relaxed)
-                || self.match_context.lock().is_none())
-        {
-            dev_info_ratelimited!(self.dev, "verify: a new authentication; bringing the sensor up afresh instead of reusing it\n");
-            let _ = sensor::idle();
-            self.sensor_kept.store(false, Relaxed);
-            self.forget_finger_lift();
-            sensor::power(false);
-        }
+        if sensor::is_bound() {
+            if self.sensor_kept.load(Relaxed)
+                && (self.key_touch_active.load(Relaxed)
+                    || self.match_scope_gen.load(Relaxed) != self.bio_open_gen.load(Relaxed)
+                    || self.match_context.lock().is_none())
+            {
+                dev_info_ratelimited!(self.dev, "verify: a new authentication; bringing the sensor up afresh instead of reusing it\n");
+                let _ = sensor::idle();
+                self.sensor_kept.store(false, Relaxed);
+                self.forget_finger_lift();
+                sensor::power(false);
+            }
 
-        // Arm the capture once the last touch's finger is off the sensor, as
-        // macOS does; a sensor brought up afresh has no touch to wait out.
-        if !self.sensor_kept.load(Relaxed) {
-            self.forget_finger_lift();
-        } else if !self.await_finger_lift(c"verify") {
-            self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-            return;
+            // Arm the capture once the last touch's finger is off the sensor, as
+            // macOS does; a sensor brought up afresh has no touch to wait out.
+            if !self.sensor_kept.load(Relaxed) {
+                self.forget_finger_lift();
+            } else if !self.await_finger_lift(c"verify") {
+                self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                return;
+            }
         }
 
         // macOS registers the sensor once and keeps it for later matches: no
         // power cycle, CLEAR_STATE or re-registration per touch. Do the same
-        // while the sensor stayed up since the last verify.
-        if self.sensor_kept.load(Relaxed) {
+        // while the sensor stayed up since the last verify. If an authorized
+        // Magic Keyboard is ready, continue in keyboard-only mode even without
+        // an onboard sensor (e.g. desktop Mac).
+        let onboard_online = if !sensor::is_bound() {
+            false
+        } else if self.sensor_kept.load(Relaxed) {
             dev_info_ratelimited!(self.dev, "verify: sensor still registered from the last verify; no new bring-up\n");
-        } else if !self.bring_sensor_online_for_verify() {
+            true
+        } else if self.bring_sensor_online_for_verify() {
+            self.sensor_kept.store(true, Relaxed);
+            true
+        } else {
+            false
+        };
+        if !onboard_online && self.stac_ready_uid.lock().is_none() {
             // The enclave refuses a capture from an uncalibrated sensor (0x65 answers 1).
             dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
             self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-            let _ = sensor::idle();
+            if sensor::is_bound() {
+                let _ = sensor::idle();
+            }
             return;
-        } else {
-            self.sensor_kept.store(true, Relaxed);
         }
 
         // Each verify matches under its own unlock evaluation: a context whose
@@ -2738,9 +2805,11 @@ impl SepData {
                         self.dev,
                         "verify: the unlock evaluation did not open; refusing before the capture. This is not a non-matching finger\n"
                     );
-                    let _ = sensor::idle();
-                    self.sensor_kept.store(false, Relaxed);
-                    sensor::power(false);
+                    if onboard_online {
+                        let _ = sensor::idle();
+                        self.sensor_kept.store(false, Relaxed);
+                        sensor::power(false);
+                    }
                     self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE), token_bytes);
                     return;
                 };
@@ -2752,7 +2821,9 @@ impl SepData {
                         "verify: the match operation did not open; refusing before the capture. This is not a non-matching finger\n"
                     );
                     self.close_unlock_evaluation(&evaluation);
-                    let _ = sensor::idle();
+                    if onboard_online {
+                        let _ = sensor::idle();
+                    }
                     self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE), token_bytes);
                     return;
                 }
@@ -2771,7 +2842,7 @@ impl SepData {
         // for a later touch, and never shared with /dev/sep-bio.
         let key_context = key_mode.then(|| crate::key::OwnedContext::new(self, evaluation));
 
-        let mut outcome = self.verify_one_image();
+        let mut outcome = self.verify_one_image(onboard_online);
         // A retry straight from the capture (no finger in time, partial
         // contact, a damaged frame) compared nothing and needs no new
         // bring-up; the touch is simply taken again in the same prompt.
@@ -2785,11 +2856,13 @@ impl SepData {
         // The touch's frames are taken: stop imaging but keep watching the
         // finger, as macOS does right after the image cleanup. The next
         // capture is armed when it is lifted.
-        if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)) || sensor_reset {
-            self.forget_finger_lift();
-            let _ = sensor::idle();
-        } else {
-            self.pause_after_touch(c"verify");
+        if onboard_online {
+            if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)) || sensor_reset {
+                self.forget_finger_lift();
+                let _ = sensor::idle();
+            } else {
+                self.pause_after_touch(c"verify");
+            }
         }
         let answered = matches!(
             outcome,
@@ -2926,8 +2999,10 @@ impl SepData {
         // brings it up from a power cycle. A capture retry keeps it: the
         // prompt's match operation is still open, and a new registration
         // would clear the sensor state under it.
-        if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR))
-            || (matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY)) && !capture_retry)
+        if onboard_online
+            && (matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR))
+                || (matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY))
+                    && !capture_retry))
         {
             self.sensor_kept.store(false, Relaxed);
             self.forget_finger_lift();
@@ -3017,7 +3092,16 @@ impl SepData {
     // Every exit that fails a live verify logs why: userspace sees only a bare
     // "unspecified error", which cannot tell a sensor fault from a refused
     // match step.
-    fn verify_one_image(&self) -> bio::VerifyOutcome {
+    fn verify_one_image(&self, onboard_online: bool) -> bio::VerifyOutcome {
+        struct TaIdleGuard(bool);
+        impl Drop for TaIdleGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::shim::ta_bio_idle();
+                }
+            }
+        }
+
         let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
             dev_err_ratelimited!(self.dev, "verify: invalid probe user id\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
@@ -3040,12 +3124,55 @@ impl SepData {
             self.match_context_generation.load(Relaxed)
         );
 
-        if let Err(e) = sensor::start_capture() {
-            dev_err_ratelimited!(self.dev, "verify: could not start the capture ({:?})\n", e);
+        let ta_uid = *self.stac_ready_uid.lock();
+        let ta_armed = if ta_uid.is_some() {
+            match crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_MATCH) {
+                Ok(()) => true,
+                Err(e) => {
+                    dev_warn_ratelimited!(self.dev, "verify: could not arm Magic Keyboard sensor ({:?})\n", e);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let _ta_guard = TaIdleGuard(ta_armed);
+
+        let onboard_armed = if onboard_online {
+            match sensor::start_capture() {
+                Ok(()) => true,
+                Err(e) => {
+                    if !ta_armed {
+                        dev_err_ratelimited!(self.dev, "verify: could not start the capture ({:?})\n", e);
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                    dev_warn_ratelimited!(self.dev, "verify: onboard sensor start failed ({:?}), using keyboard only\n", e);
+                    false
+                }
+            }
+        } else if !ta_armed {
+            dev_err_ratelimited!(self.dev, "verify: no biometric sensor available\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+        } else {
+            false
+        };
+
+        enum CaptureSource {
+            Local(u32),
+            Accessory([u8; 16]),
         }
-        let advertised = match self.await_capture() {
-            CaptureWait::Ready(n) => n,
+
+        let source = match self.await_capture(onboard_armed, ta_armed) {
+            CaptureWait::Ready(n) => CaptureSource::Local(n),
+            CaptureWait::AccessoryReady => {
+                if onboard_armed {
+                    let _ = sensor::idle();
+                }
+                match ta_uid {
+                    Some(uid) => CaptureSource::Accessory(uid),
+                    None => return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR),
+                }
+            }
             CaptureWait::Timeout => {
                 dev_info_ratelimited!(self.dev, "verify: the capture ended without a frame\n");
                 // No finger came: nothing was compared, so ask again rather
@@ -3083,98 +3210,167 @@ impl SepData {
             }
         };
 
-        let capture = match sensor::read_capture(advertised) {
-            Ok(capture) => capture,
-            Err(sensor::CaptureError::Checksum {
-                advertised: sent,
-                computed,
-            }) => {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
-                    sent,
-                    computed
+        let is_local = matches!(source, CaptureSource::Local(_));
+        let (result, _image) = match source {
+            CaptureSource::Local(advertised) => {
+                let capture = match sensor::read_capture(advertised) {
+                    Ok(capture) => capture,
+                    Err(sensor::CaptureError::Checksum {
+                        advertised: sent,
+                        computed,
+                    }) => {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
+                            sent,
+                            computed
+                        );
+                        self.retry_cause(bio::Guidance::LiftAndMove);
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                    }
+                    Err(sensor::CaptureError::Length(n)) => {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "verify: the sensor advertised an unusable frame length {}\n",
+                            n
+                        );
+                        self.retry_cause(bio::Guidance::LiftAndMove);
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                    }
+                    Err(sensor::CaptureError::Bus(e)) => {
+                        dev_err_ratelimited!(self.dev, "verify: reading the frame failed ({:?})\n", e);
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                    Err(sensor::CaptureError::NoMemory) => {
+                        dev_err_ratelimited!(self.dev, "verify: no memory for the frame\n");
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                };
+
+                if self
+                    .sbio_verify_step(&crate::sbio::sbio_prepare_image_processing())
+                    .is_none()
+                {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let image = ImageContext { sep: self };
+
+                // MATCHING: byte 0x12 set, 0x13 clear; last-image flag at byte 9 (enrol byte 8)
+                let init = crate::sbio::sbio_image_processing_init(
+                    crate::sbio::ImagePurpose::Matching,
+                    true,
+                    true,
+                    0,
+                    user,
+                    crate::shim::monotonic_ns(),
+                    Some(&scope),
                 );
-                self.retry_cause(bio::Guidance::LiftAndMove);
-                return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                if self.sbio_verify_step(&init).is_none() {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+
+                let relay = crate::sbio::SbioRelay::new(&capture);
+                if self.sbio_relay(&relay).is_none() {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "verify: enclave refused the capture (status above); no comparison performed, not a non-match. Reported as a failure so userspace does not tell the user their finger was rejected\n"
+                    );
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                drop(capture);
+
+                let Some(assessment) = self.sbio_verify_step(&crate::sbio::sbio_image_assessment()) else {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                };
+                if assessment.len() <= crate::sbio::ASSESS_USABLE_MATCH {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "verify: image assessment is {} bytes, too short to read\n",
+                        assessment.len()
+                    );
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                if assessment[crate::sbio::ASSESS_USABLE_MATCH] == 0 {
+                    let (reason, cause) = crate::sbio::assessment_reason(&assessment);
+                    dev_warn_ratelimited!(self.dev, "verify: the image is not usable for matching: {}\n", reason);
+                    self.retry_cause(cause);
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                }
+                let result = match self.sbio_match_step() {
+                    MatchStep::Answer(result) => result,
+                    MatchStep::LockedOut => return self.enter_lockout(),
+                    MatchStep::Refused => return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
+                };
+                (result, image)
             }
-            Err(sensor::CaptureError::Length(n)) => {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "verify: the sensor advertised an unusable frame length {}\n",
-                    n
+            CaptureSource::Accessory(uid) => {
+                struct WipeVec(KVec<u8>);
+                impl Drop for WipeVec {
+                    fn drop(&mut self) {
+                        crate::image::wipe(&mut self.0);
+                    }
+                }
+
+                let mut raw = match KVec::with_capacity(crate::sbio::TA_RAW_FRAME_BYTES, GFP_KERNEL) {
+                    Ok(mut v) => {
+                        if v.resize(crate::sbio::TA_RAW_FRAME_BYTES, 0, GFP_KERNEL).is_err() {
+                            return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+                        }
+                        WipeVec(v)
+                    }
+                    Err(_) => return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR),
+                };
+                let got = match crate::shim::ta_bio_take_image(&mut raw.0) {
+                    Ok(n) if n == crate::sbio::TA_RAW_FRAME_BYTES => n,
+                    _ => {
+                        self.retry_cause(bio::Guidance::LiftAndMove);
+                        return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                    }
+                };
+                let _ = got;
+
+                if self
+                    .sbio_verify_step(&crate::sbio::sbio_prepare_image_processing())
+                    .is_none()
+                {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let image = ImageContext { sep: self };
+
+                let meta = &raw.0[crate::sbio::TA_IMG_BYTES..crate::sbio::TA_IMG_BYTES + crate::sbio::TA_META_BYTES];
+                let init = crate::sbio::sbio_image_processing_init_accessory(
+                    crate::sbio::ImagePurpose::Matching,
+                    true,
+                    true,
+                    user,
+                    crate::shim::monotonic_ns(),
+                    &uid,
+                    meta,
+                    Some(&scope),
                 );
-                self.retry_cause(bio::Guidance::LiftAndMove);
-                return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                if self.sbio_verify_step(&init).is_none() {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+
+                if self.sbio_accessory_load(&raw.0).is_none() {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let proc_op = crate::sbio::sbio_accessory_process_image(&uid, meta);
+                if self.sbio_verify_step(&proc_op).is_none() {
+                    return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                drop(raw);
+
+                let result = match self.sbio_match_step() {
+                    MatchStep::Answer(result) => result,
+                    MatchStep::LockedOut => return self.enter_lockout(),
+                    MatchStep::Refused => return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
+                };
+                (result, image)
             }
-            Err(sensor::CaptureError::Bus(e)) => {
-                dev_err_ratelimited!(self.dev, "verify: reading the frame failed ({:?})\n", e);
-                return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
-            }
-            Err(sensor::CaptureError::NoMemory) => {
-                dev_err_ratelimited!(self.dev, "verify: no memory for the frame\n");
-                return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
-            }
-        };
-
-        if self
-            .sbio_verify_step(&crate::sbio::sbio_prepare_image_processing())
-            .is_none()
-        {
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-        let _image = ImageContext { sep: self };
-
-        // MATCHING: byte 0x12 set, 0x13 clear; last-image flag at byte 9 (enrol byte 8)
-        let init = crate::sbio::sbio_image_processing_init(
-            crate::sbio::ImagePurpose::Matching,
-            true,
-            true,
-            0,
-            user,
-            crate::shim::monotonic_ns(),
-            Some(&scope),
-        );
-        if self.sbio_verify_step(&init).is_none() {
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-
-        let relay = crate::sbio::SbioRelay::new(&capture);
-        if self.sbio_relay(&relay).is_none() {
-            dev_err_ratelimited!(
-                self.dev,
-                "verify: enclave refused the capture (status above); no comparison performed, not a non-match. Reported as a failure so userspace does not tell the user their finger was rejected\n"
-            );
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-        drop(capture);
-
-        let Some(assessment) = self.sbio_verify_step(&crate::sbio::sbio_image_assessment()) else {
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        };
-        if assessment.len() <= crate::sbio::ASSESS_USABLE_MATCH {
-            dev_err_ratelimited!(
-                self.dev,
-                "verify: image assessment is {} bytes, too short to read\n",
-                assessment.len()
-            );
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-
-        if assessment[crate::sbio::ASSESS_USABLE_MATCH] == 0 {
-            let (reason, cause) = crate::sbio::assessment_reason(&assessment);
-            dev_warn_ratelimited!(self.dev, "verify: the image is not usable for matching: {}\n", reason);
-            self.retry_cause(cause);
-            return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
-        }
-
-        let result = match self.sbio_match_step() {
-            MatchStep::Answer(result) => result,
-            MatchStep::LockedOut => return self.enter_lockout(),
-            MatchStep::Refused => return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
         };
         // On a no-match macOS finishes the touch before MATCH_POLICY.
-        if crate::sbio::MatchResult::parse(&result).is_some_and(|p| !p.matches(user)) {
+        if is_local && crate::sbio::MatchResult::parse(&result).is_some_and(|p| !p.matches(user)) {
             self.no_match_tail();
         }
         // macOS reads the match policy after every answered result, before
@@ -3236,17 +3432,26 @@ impl SepData {
         self.enrol_frames_accepted.store(0, Relaxed);
         self.sensor_kept.store(false, Relaxed);
 
-        if !self.bring_sensor_online() {
+        let onboard_online = if sensor::is_bound() {
+            self.bring_sensor_online()
+        } else {
+            false
+        };
+        if !onboard_online && self.stac_ready_uid.lock().is_none() {
             dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
             self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
-            let _ = sensor::idle();
+            if sensor::is_bound() {
+                let _ = sensor::idle();
+            }
             return;
         }
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");
             self.finish_enrolment(Err(ENROL_STATUS_ENCLAVE));
-            let _ = sensor::idle();
+            if onboard_online {
+                let _ = sensor::idle();
+            }
             return;
         };
 
@@ -3273,7 +3478,7 @@ impl SepData {
                 break Some(Err(ENROL_STATUS_TOO_MANY));
             }
 
-            match self.enrol_one_image(counter) {
+            match self.enrol_one_image(counter, onboard_online) {
                 ImageOutcome::Progress {
                     stage,
                     percent,
@@ -3332,11 +3537,18 @@ impl SepData {
             // after a fixed pause. A spent budget ends the run at the top of
             // the loop without waiting for the lift.
             if counter < ENROL_MAX_CAPTURES {
-                if self.paused_at_ns.load(Relaxed) == 0 {
-                    self.pause_after_touch(c"enrol");
-                }
-                if !self.await_finger_lift(c"enrol") {
-                    break None;
+                if onboard_online {
+                    if self.paused_at_ns.load(Relaxed) == 0 {
+                        self.pause_after_touch(c"enrol");
+                    }
+                    if !self.await_finger_lift(c"enrol") {
+                        break None;
+                    }
+                } else {
+                    const TA_ENROL_REPOSITION_MS: i64 = 1800;
+                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(
+                        TA_ENROL_REPOSITION_MS,
+                    ));
                 }
             }
         };
@@ -3366,10 +3578,12 @@ impl SepData {
             self.reconcile_identities();
         }
 
-        let _ = sensor::idle();
-        self.sensor_kept.store(false, Relaxed);
-        self.forget_finger_lift();
-        sensor::power(false);
+        if onboard_online {
+            let _ = sensor::idle();
+            self.sensor_kept.store(false, Relaxed);
+            self.forget_finger_lift();
+            sensor::power(false);
+        }
 
         if let Some(result) = outcome {
             let filed = match (result, identity, enrolment_persisted) {
@@ -3852,6 +4066,15 @@ impl SepData {
             return false;
         }
 
+        let _ = self.complete_device_view_proof();
+        true
+    }
+
+    /// Synchronises the enclave's device view (`UPDATE_DEVICE_LIST`) and, on
+    /// the first sync after boot, proves any cold-restored templates so verify
+    /// can proceed (both with an onboard sensor and in keyboard-only desktop
+    /// configurations). Returns whether `UPDATE_DEVICE_LIST` succeeded.
+    pub(crate) fn complete_device_view_proof(&self) -> bool {
         let listed = self.sync_device_view();
 
         if listed && !self.device_view_synced.xchg(true, Relaxed) {
@@ -3892,7 +4115,7 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "sbio: device-view synchronisation or match policy unavailable\n");
         }
 
-        true
+        listed
     }
 
     fn apply_sensor_parameters(&self) -> Option<ParametersApplied> {
@@ -4157,14 +4380,58 @@ impl SepData {
 
     // Like verify, every exit that ends an enrolment says why: userspace sees
     // only "driver status 0x1", which cannot tell these apart.
-    fn enrol_one_image(&self, counter: u32) -> ImageOutcome {
-        if let Err(e) = sensor::start_capture() {
-            dev_err_ratelimited!(self.dev, "enrol: could not start capture {} ({:?})\n", counter, e);
-            return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+    fn enrol_one_image(&self, counter: u32, onboard_online: bool) -> ImageOutcome {
+        struct TaIdleGuard(bool);
+        impl Drop for TaIdleGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::shim::ta_bio_idle();
+                }
+            }
         }
 
-        let available = match self.await_capture() {
-            CaptureWait::Ready(n) => n,
+        let ta_uid = *self.stac_ready_uid.lock();
+        let ta_armed = if ta_uid.is_some() {
+            crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_ENROL).is_ok()
+        } else {
+            false
+        };
+        let _ta_guard = TaIdleGuard(ta_armed);
+
+        let onboard_armed = if onboard_online {
+            match sensor::start_capture() {
+                Ok(()) => true,
+                Err(e) => {
+                    if !ta_armed {
+                        dev_err_ratelimited!(self.dev, "enrol: could not start capture {} ({:?})\n", counter, e);
+                        return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                    false
+                }
+            }
+        } else if !ta_armed {
+            dev_err_ratelimited!(self.dev, "enrol: no biometric sensor available\n");
+            return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+        } else {
+            false
+        };
+
+        enum EnrolSource {
+            Local(u32),
+            Accessory([u8; 16]),
+        }
+
+        let source = match self.await_capture(onboard_armed, ta_armed) {
+            CaptureWait::Ready(n) => EnrolSource::Local(n),
+            CaptureWait::AccessoryReady => {
+                if onboard_armed {
+                    let _ = sensor::idle();
+                }
+                match ta_uid {
+                    Some(uid) => EnrolSource::Accessory(uid),
+                    None => return ImageOutcome::Failed(ENROL_STATUS_SENSOR),
+                }
+            }
             CaptureWait::Timeout => {
                 dev_info_ratelimited!(self.dev, "enrol: capture {} ended without a frame\n", counter);
                 return ImageOutcome::NoFinger;
@@ -4191,95 +4458,158 @@ impl SepData {
             }
         };
 
-        let capture = match sensor::read_capture(available) {
-            Ok(c) => c,
-            Err(sensor::CaptureError::Checksum {
-                advertised: sent,
-                computed,
-            }) => {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
-                    counter,
-                    sent,
-                    computed
-                );
-                return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
-            }
-            Err(sensor::CaptureError::Length(n)) => {
-                dev_warn_ratelimited!(
-                    self.dev,
-                    "enrol: capture {} advertised an unusable frame length {}; retrying\n",
-                    counter,
-                    n
-                );
-                return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
-            }
-            Err(sensor::CaptureError::Bus(e)) => {
-                dev_err_ratelimited!(self.dev, "enrol: reading the frame of capture {} failed ({:?})\n", counter, e);
-                return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
-            }
-            Err(sensor::CaptureError::NoMemory) => {
-                dev_err_ratelimited!(self.dev, "enrol: no memory for the frame of capture {}\n", counter);
-                return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
-            }
-        };
-        // An enrolment touch gives one frame: macOS pauses the sensor as soon
-        // as it has it, while the enclave processes the frame.
-        self.pause_after_touch(c"enrol");
-
         let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
             dev_err_ratelimited!(self.dev, "enrol: invalid user id before image processing\n");
             return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
         };
-        if self
-            .sbio_enrol_step(&crate::sbio::sbio_prepare_image_processing())
-            .is_none()
-        {
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-        let _image = ImageContext { sep: self };
 
-        let init = crate::sbio::sbio_image_processing_init(
-            crate::sbio::ImagePurpose::Enrolment,
-            counter == 0,
-            false,
-            counter,
-            user,
-            crate::shim::monotonic_ns(),
-            None,
-        );
-        if self.sbio_enrol_step(&init).is_none() {
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
+        let result = match source {
+            EnrolSource::Local(available) => {
+                let capture = match sensor::read_capture(available) {
+                    Ok(c) => c,
+                    Err(sensor::CaptureError::Checksum {
+                        advertised: sent,
+                        computed,
+                    }) => {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
+                            counter,
+                            sent,
+                            computed
+                        );
+                        return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
+                    }
+                    Err(sensor::CaptureError::Length(n)) => {
+                        dev_warn_ratelimited!(
+                            self.dev,
+                            "enrol: capture {} advertised an unusable frame length {}; retrying\n",
+                            counter,
+                            n
+                        );
+                        return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
+                    }
+                    Err(sensor::CaptureError::Bus(e)) => {
+                        dev_err_ratelimited!(self.dev, "enrol: reading the frame of capture {} failed ({:?})\n", counter, e);
+                        return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                    Err(sensor::CaptureError::NoMemory) => {
+                        dev_err_ratelimited!(self.dev, "enrol: no memory for the frame of capture {}\n", counter);
+                        return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+                    }
+                };
+                // An enrolment touch gives one frame: macOS pauses the sensor as soon
+                // as it has it, while the enclave processes the frame.
+                self.pause_after_touch(c"enrol");
 
-        let relay = crate::sbio::SbioRelay::new(&capture);
-        if self.sbio_relay(&relay).is_none() {
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-        drop(capture);
+                if self
+                    .sbio_enrol_step(&crate::sbio::sbio_prepare_image_processing())
+                    .is_none()
+                {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let _image = ImageContext { sep: self };
 
-        let Some(assessment) = self.sbio_enrol_step(&crate::sbio::sbio_image_assessment()) else {
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        };
-        if assessment.len() < crate::sbio::ASSESS_MIN_LEN {
-            dev_err_ratelimited!(self.dev, "enrol: image assessment short ({} bytes)\n", assessment.len());
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
-        }
-        let usable = assessment[crate::sbio::ASSESS_USABLE_ENROL] != 0;
-        if !usable {
-            let (reason, cause) = crate::sbio::assessment_reason(&assessment);
-            dev_info_ratelimited!(
-                self.dev,
-                "enrol: capture {} is not usable for enrolment: {}\n",
-                counter,
-                reason
-            );
-            return ImageOutcome::Retry(cause);
-        }
+                let init = crate::sbio::sbio_image_processing_init(
+                    crate::sbio::ImagePurpose::Enrolment,
+                    counter == 0,
+                    false,
+                    counter,
+                    user,
+                    crate::shim::monotonic_ns(),
+                    None,
+                );
+                if self.sbio_enrol_step(&init).is_none() {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
 
-        let Some(result) = self.sbio_enrol_step(&crate::sbio::sbio_enrolment_result()) else {
-            return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                let relay = crate::sbio::SbioRelay::new(&capture);
+                if self.sbio_relay(&relay).is_none() {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                drop(capture);
+
+                let Some(assessment) = self.sbio_enrol_step(&crate::sbio::sbio_image_assessment()) else {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                };
+                if assessment.len() < crate::sbio::ASSESS_MIN_LEN {
+                    dev_err_ratelimited!(self.dev, "enrol: image assessment short ({} bytes)\n", assessment.len());
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                if assessment[crate::sbio::ASSESS_USABLE_ENROL] == 0 {
+                    let (reason, cause) = crate::sbio::assessment_reason(&assessment);
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "enrol: capture {} is not usable for enrolment: {}\n",
+                        counter,
+                        reason
+                    );
+                    return ImageOutcome::Retry(cause);
+                }
+                let Some(result) = self.sbio_enrol_step(&crate::sbio::sbio_enrolment_result()) else {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                };
+                result
+            }
+            EnrolSource::Accessory(uid) => {
+                struct WipeVec(KVec<u8>);
+                impl Drop for WipeVec {
+                    fn drop(&mut self) {
+                        crate::image::wipe(&mut self.0);
+                    }
+                }
+
+                let mut raw = match KVec::with_capacity(crate::sbio::TA_RAW_FRAME_BYTES, GFP_KERNEL) {
+                    Ok(mut v) => {
+                        if v.resize(crate::sbio::TA_RAW_FRAME_BYTES, 0, GFP_KERNEL).is_err() {
+                            return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
+                        }
+                        WipeVec(v)
+                    }
+                    Err(_) => return ImageOutcome::Failed(ENROL_STATUS_SENSOR),
+                };
+                match crate::shim::ta_bio_take_image(&mut raw.0) {
+                    Ok(n) if n == crate::sbio::TA_RAW_FRAME_BYTES => {}
+                    _ => return ImageOutcome::Retry(bio::Guidance::LiftAndMove),
+                }
+
+                if self
+                    .sbio_enrol_step(&crate::sbio::sbio_prepare_image_processing())
+                    .is_none()
+                {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let _image = ImageContext { sep: self };
+
+                let meta = &raw.0[crate::sbio::TA_IMG_BYTES..crate::sbio::TA_IMG_BYTES + crate::sbio::TA_META_BYTES];
+                let init = crate::sbio::sbio_image_processing_init_accessory(
+                    crate::sbio::ImagePurpose::Enrolment,
+                    counter == 0,
+                    false,
+                    user,
+                    crate::shim::monotonic_ns(),
+                    &uid,
+                    meta,
+                    None,
+                );
+                if self.sbio_enrol_step(&init).is_none() {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+
+                if self.sbio_accessory_load(&raw.0).is_none() {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                let proc_op = crate::sbio::sbio_accessory_process_image(&uid, meta);
+                if self.sbio_enrol_step(&proc_op).is_none() {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                }
+                drop(raw);
+
+                let Some(result) = self.sbio_enrol_step(&crate::sbio::sbio_enrolment_result()) else {
+                    return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
+                };
+                result
+            }
         };
         let Some(parsed) = crate::sbio::EnrolmentResult::parse(&result) else {
             dev_err_ratelimited!(self.dev, "enrol: malformed enrolment result ({} bytes)\n", result.len());
@@ -4308,19 +4638,25 @@ impl SepData {
         }
     }
 
-    fn await_capture(&self) -> CaptureWait {
-        self.await_capture_within(u64::from(ENROL_POLL_ATTEMPTS) * u64::from(ENROL_POLL_MS))
+    fn await_capture(&self, onboard_armed: bool, ta_armed: bool) -> CaptureWait {
+        self.await_capture_within(
+            u64::from(ENROL_POLL_ATTEMPTS) * u64::from(ENROL_POLL_MS),
+            onboard_armed,
+            ta_armed,
+        )
     }
 
-    fn await_capture_within(&self, wait_ms: u64) -> CaptureWait {
+    fn await_capture_within(&self, wait_ms: u64, onboard_armed: bool, ta_armed: bool) -> CaptureWait {
         let mut previous: Option<[u8; sensor::STATUS_LEN]> = None;
         let mut armed_reported = false;
+        let mut onboard_active = onboard_armed;
+        let mut ta_active = ta_armed;
 
         // Interrupt-driven capture blocks on the data-ready line instead of
         // polling; the SPI status read below still gates every frame, so a
         // missed or spurious interrupt costs at most one backstop interval. A
         // machine with no data-ready line falls back to SPI polling.
-        let use_irq = sensor::irq_available();
+        let use_irq = onboard_active && sensor::irq_available();
         if use_irq {
             sensor::irq_arm();
         }
@@ -4338,53 +4674,78 @@ impl SepData {
                 return CaptureWait::Abandon;
             }
 
-            let st = match sensor::status() {
-                Ok(st) => st,
-                Err(_) => {
-                    return CaptureWait::Abandon;
+            if ta_active {
+                if crate::shim::ta_bio_has_image() {
+                    return CaptureWait::AccessoryReady;
                 }
+                if crate::shim::ta_bio_is_detached() {
+                    if !onboard_active {
+                        return CaptureWait::Abandon;
+                    }
+                    ta_active = false;
+                }
+            }
+
+            let st = if onboard_active {
+                match sensor::status() {
+                    Ok(st) => Some(st),
+                    Err(_) if ta_active => {
+                        onboard_active = false;
+                        None
+                    }
+                    Err(_) => return CaptureWait::Abandon,
+                }
+            } else {
+                None
             };
 
-            if attempt == 0 || previous != Some(st.raw) {
-                previous = Some(st.raw);
-            }
-
-            if st.state == sensor::STATE_NEEDS_PATCH {
-                return CaptureWait::Fault(st.state);
-            }
-
-            let guide = match st.state {
-                sensor::STATE_ARMED => Some(bio::Guidance::Place),
-                sensor::STATE_READING => Some(bio::Guidance::HoldStill),
-                _ => None,
-            };
-            if let Some(guide) = guide {
-                if bio::capture_guide(
-                    &mut self.bio_session.lock(), self.capture_epoch.load(Relaxed), guide,
-                ) {
-                    self.bio_wake();
+            if let Some(st) = st {
+                if attempt == 0 || previous != Some(st.raw) {
+                    previous = Some(st.raw);
                 }
-            }
 
-            if st.state == sensor::STATE_ARMED && !armed_reported {
-                armed_reported = true;
-            }
+                if st.state == sensor::STATE_NEEDS_PATCH {
+                    if ta_active {
+                        onboard_active = false;
+                    } else {
+                        return CaptureWait::Fault(st.state);
+                    }
+                } else {
+                    let guide = match st.state {
+                        sensor::STATE_ARMED => Some(bio::Guidance::Place),
+                        sensor::STATE_READING => Some(bio::Guidance::HoldStill),
+                        _ => None,
+                    };
+                    if let Some(guide) = guide {
+                        if bio::capture_guide(
+                            &mut self.bio_session.lock(), self.capture_epoch.load(Relaxed), guide,
+                        ) {
+                            self.bio_wake();
+                        }
+                    }
 
-            if let sensor::Offset12::Available(count) = st.offset12() {
-                if count == 0 {
-                    return CaptureWait::Timeout;
+                    if st.state == sensor::STATE_ARMED && !armed_reported {
+                        armed_reported = true;
+                    }
+
+                    if let sensor::Offset12::Available(count) = st.offset12() {
+                        if count == 0 {
+                            return CaptureWait::Timeout;
+                        }
+                        return CaptureWait::Ready(count);
+                    }
                 }
-                return CaptureWait::Ready(count);
             }
 
             if crate::shim::monotonic_ns() >= deadline_ns {
                 break;
             }
 
-            if use_irq {
-                // Block on the data-ready line; the interrupt wakes this the
-                // instant a frame is ready, and the backstop bounds a missed
-                // edge. Re-arm for the next frame.
+            if ta_active {
+                if crate::shim::ta_bio_wait_ms(25) {
+                    return CaptureWait::AccessoryReady;
+                }
+            } else if use_irq {
                 let _ = sensor::irq_wait(ENROL_IRQ_WAIT_MS);
                 sensor::irq_arm();
             } else {
@@ -4392,7 +4753,9 @@ impl SepData {
             }
             attempt = attempt.saturating_add(1);
         }
-        let _ = sensor::status();
+        if onboard_active {
+            let _ = sensor::status();
+        }
         CaptureWait::Timeout
     }
 
@@ -5882,7 +6245,7 @@ impl SepData {
         }
         // The SPI probe may have deferred until its SMC power supplier bound.
         // A saved attach-time snapshot would incorrectly reject later ioctls.
-        let sensor_present = sensor::is_bound();
+        let sensor_present = sensor::is_bound() || self.stac_ready_uid.lock().is_some();
         let handled = if cmd == bio::IOC_DELETE_ORPHAN {
             self.bio_delete_orphan(arg)?
         } else {
@@ -7609,10 +7972,14 @@ impl UserId {
 const IPI_FIRST_IMAGE: usize = 0x07;
 const IPI_TIMESTAMP: usize = 0x40;
 const IPI_CAPTURE_COUNTER: usize = 0x48;
+const IPI_WAKE_ON_MENU_PIN: usize = 0x4c;
+const IPI_BUTTON_STATE: usize = 0x4d;
 const IPI_DEVICE_KIND: usize = 0x4f;
+const IPI_DEVICE_UUID: usize = 0x53;
 const IPI_USER_ID: usize = 0x67;
 
 const IPI_DEVICE_BUILTIN: u32 = 1;
+const IPI_DEVICE_ACCESSORY: u32 = 2;
 /// The match mode word of an authenticated match.
 const IPI_MATCH_MODE: usize = 0x00;
 /// Match mode of an authenticated match in the LocalAuthentication class:
@@ -7634,7 +8001,8 @@ static_assert!(IPI_CREDENTIAL_LEN + 4 == SBIO_IMAGE_INIT_LEN);
 static_assert!(IPI_CREDENTIAL + crate::scrd::SCRD_ACM_HANDLE_LEN <= SBIO_MAX_PAYLOAD);
 
 static_assert!(IPI_USER_ID + 4 <= SBIO_MAX_PAYLOAD);
-static_assert!(IPI_DEVICE_KIND + 4 <= SBIO_MAX_PAYLOAD);
+static_assert!(IPI_DEVICE_KIND + 4 == IPI_DEVICE_UUID);
+static_assert!(IPI_DEVICE_UUID + 16 <= IPI_USER_ID);
 static_assert!(IPI_TIMESTAMP + 8 <= SBIO_MAX_PAYLOAD);
 static_assert!(IPI_CAPTURE_COUNTER + 4 <= SBIO_MAX_PAYLOAD);
 static_assert!(IPI_FIRST_IMAGE < ImagePurpose::Matching.offset());
@@ -7700,6 +8068,46 @@ pub(crate) fn sbio_image_processing_init(
     }
 }
 
+pub(crate) fn sbio_image_processing_init_accessory(
+    purpose: ImagePurpose,
+    first_image: bool,
+    last_image: bool,
+    user: UserId,
+    monotonic_ns: u64,
+    uid: &[u8; 16],
+    meta: &[u8],
+    scope: Option<&[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
+) -> SbioOp {
+    let capture_counter = if meta.len() > 11 {
+        u32::from(meta[11].saturating_sub(1))
+    } else {
+        0
+    };
+    let mut op = sbio_image_processing_init(
+        purpose,
+        first_image,
+        last_image,
+        capture_counter,
+        user,
+        monotonic_ns,
+        scope,
+    );
+    if !meta.is_empty() {
+        let flags = meta[0];
+        op.payload[IPI_WAKE_ON_MENU_PIN] = flags & 0x08;
+        op.payload[IPI_BUTTON_STATE] = match flags & 0x03 {
+            0 => 1,
+            1 => 3,
+            2 => 4,
+            _ => 2,
+        };
+    }
+    op.payload[IPI_DEVICE_KIND..IPI_DEVICE_KIND + 4]
+        .copy_from_slice(&IPI_DEVICE_ACCESSORY.to_le_bytes());
+    op.payload[IPI_DEVICE_UUID..IPI_DEVICE_UUID + 16].copy_from_slice(uid);
+    op
+}
+
 const OP_SBIO_RELAY_CAPTURE: u16 = 0x65;
 
 pub(crate) struct SbioRelay<'a> {
@@ -7731,6 +8139,28 @@ pub(crate) fn sbio_image_assessment() -> SbioOp {
         payload: [0; SBIO_MAX_PAYLOAD],
         payload_len: 0,
         name: c"IMAGE_ASSESSMENT",
+    }
+}
+
+pub(crate) const OP_SBIO_ACCESSORY_LOAD_IMAGE: u16 = 0x74;
+const OP_SBIO_ACCESSORY_PROCESS_IMAGE: u16 = 0x75;
+pub(crate) const TA_IMG_BYTES: usize = 10752;
+pub(crate) const TA_META_BYTES: usize = 17;
+pub(crate) const TA_CRYPTO_BYTES: usize = 48;
+pub(crate) const TA_RAW_FRAME_BYTES: usize = crate::shim::TA_BIO_IMAGE_LEN;
+static_assert!(TA_RAW_FRAME_BYTES == TA_IMG_BYTES + TA_META_BYTES + TA_CRYPTO_BYTES);
+
+pub(crate) fn sbio_accessory_process_image(uid: &[u8; 16], meta: &[u8]) -> SbioOp {
+    let mut payload = [0u8; SBIO_MAX_PAYLOAD];
+    payload[..16].copy_from_slice(uid);
+    if meta.len() >= TA_META_BYTES {
+        payload[16..16 + TA_META_BYTES].copy_from_slice(&meta[..TA_META_BYTES]);
+    }
+    SbioOp {
+        opcode: OP_SBIO_ACCESSORY_PROCESS_IMAGE,
+        payload,
+        payload_len: 16 + TA_META_BYTES,
+        name: c"ACCESSORY_PROCESS_IMAGE",
     }
 }
 

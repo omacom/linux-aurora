@@ -892,6 +892,51 @@ static void hidp_session_dev_del(struct hidp_session *session)
 		input_unregister_device(session->input);
 }
 
+static bool hidp_needs_report_protocol(const struct hid_device *hid)
+{
+	if (!hid || (hid->vendor != 0x004c && hid->vendor != 0x05ac))
+		return false;
+
+	switch (hid->product) {
+	case 0x029a: /* Magic Keyboard with Touch ID (2021) */
+	case 0x029f: /* Magic Keyboard with Touch ID and Numeric Keypad (2021) */
+	case 0x0321: /* Magic Keyboard with Touch ID (2024, USB-C) */
+	case 0x0322: /* Magic Keyboard with Touch ID and Numeric Keypad (2024, USB-C) */
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Apple Magic Keyboards with Touch ID gate their biometric interrupt
+ * reports (0x20/0x21/0x22) on an explicit HIDP SET_PROTOCOL(Report)
+ * handshake on the control channel, matching macOS bluetoothd.
+ */
+static void hidp_set_report_protocol(struct hidp_session *session)
+{
+	int ret;
+
+	if (mutex_lock_interruptible(&session->report_mutex))
+		return;
+
+	set_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags);
+	ret = hidp_send_ctrl_message(session,
+				     HIDP_TRANS_SET_PROTOCOL | HIDP_PROTO_REPORT,
+				     NULL, 0);
+	if (ret < 0)
+		goto out;
+
+	wait_event_interruptible_timeout(session->report_queue,
+		!test_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags) ||
+			atomic_read(&session->terminate),
+		2 * HZ);
+
+out:
+	clear_bit(HIDP_WAITING_FOR_SEND_ACK, &session->flags);
+	mutex_unlock(&session->report_mutex);
+}
+
 /*
  * Asynchronous device registration
  * HID device drivers might want to perform I/O during initialization to
@@ -907,6 +952,12 @@ static void hidp_session_dev_work(struct work_struct *work)
 						    struct hidp_session,
 						    dev_init);
 	int ret;
+
+	if (hidp_needs_report_protocol(session->hid)) {
+		hidp_set_report_protocol(session);
+		if (atomic_read(&session->terminate))
+			return;
+	}
 
 	ret = hidp_session_dev_add(session);
 	if (!ret)
