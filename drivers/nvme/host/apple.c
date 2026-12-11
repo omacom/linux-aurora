@@ -3812,6 +3812,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 
 	WRITE_ONCE(anv->removing, true);
 	if (apple_nvme_m5_fenced(anv)) {
+		hrtimer_cancel(&anv->late_cqe_timer);
 		guard(mutex)(&anv->disable_lock);
 		apple_nvme_m5_fail_locked(anv, -ESHUTDOWN);
 		return;
