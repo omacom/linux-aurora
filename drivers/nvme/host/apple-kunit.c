@@ -958,6 +958,53 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	WRITE_ONCE(anv->quarantined, true);
 }
 
+/*
+ * When polled_cqes is set and only non-admin I/O is in flight (admin_inflight
+ * == 0), apple_nvme_irq() claims the interrupt immediately without spinning
+ * and arms late_cqe_timer to reap any coalesced late I/O CQE.
+ */
+static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct apple_nvme_late_cqe_test_state st;
+	struct request *io_req;
+
+	WRITE_ONCE(anv->quarantined, false);
+	apple_nvme_enable_queue(&anv->ioq);
+	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+
+	io_req = apple_nvme_test_start(test, ctx);
+	apple_nvme_test_account_irq(anv, &anv->ioq, io_req);
+	apple_nvme_mark_polled_cqes(anv);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
+	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->admin_inflight), 0U);
+
+	memset(&st, 0, sizeof(st));
+	st.ops.now = apple_nvme_test_late_now;
+	st.ops.delay = apple_nvme_test_late_delay;
+	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	anv->late_cqe_ops = &st.ops;
+
+	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 0U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&anv->late_cqe_timer));
+	hrtimer_cancel(&anv->late_cqe_timer);
+
+	/* Firing the fallback timer reaps the late I/O CQE cleanly. */
+	apple_nvme_test_post(&anv->ioq, io_req);
+	KUNIT_EXPECT_EQ(test, apple_nvme_late_cqe_timer(&anv->late_cqe_timer),
+			HRTIMER_NORESTART);
+	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(io_req->tag));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
+
+	anv->late_cqe_ops = NULL;
+	WRITE_ONCE(anv->quarantined, true);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -969,6 +1016,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_poll_lockless_peek),
 	KUNIT_CASE(apple_nvme_test_irq_polled_idle_skips_late_wait),
 	KUNIT_CASE(apple_nvme_test_irq_polled_inflight_waits_late_cqe),
+	KUNIT_CASE(apple_nvme_test_irq_polled_io_defers_to_timer),
 	KUNIT_CASE(apple_nvme_test_late_cqe_lockless_wait),
 	KUNIT_CASE(apple_nvme_test_late_cqe_empty_and_relock_race),
 	{}
