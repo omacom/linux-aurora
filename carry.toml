@@ -308,3 +308,10 @@ commit = "1bcb960adce4b5bbe9844886027e0feeb1109631"
 commits = ["1bcb960adce4b5bbe9844886027e0feeb1109631"]
 why = "Large synchronous AES-XTS writes to Apple ANS2 internal storage spend less time in the workqueue when the issuer encrypts them. Keep random writes queued on existing 512-byte mappings."
 note = "Cherry-pick of 868e75103a4d on aurora-7.3.0-11, after #2989. Pinned by carry-input/5251-1bcb960adce4."
+
+[[carry]]
+pr = "aurora-silicon/linux#5637"
+commit = "45969c77d6955ef54289e8d479b70329d74c50d7"
+commits = ["45969c77d6955ef54289e8d479b70329d74c50d7"]
+why = "Apply issuer-side bulk write encryption to native 4 KiB AES-XTS mappings when the internal ANS2 queue requests it. Keep the existing request filters."
+note = "Depends on #5251 immediately above. Cherry-pick of f96cd768ae8e on 7.3 release replay 45969c77d695. Pinned by carry-input/5637-45969c77d695."
