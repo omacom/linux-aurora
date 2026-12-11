@@ -106,14 +106,11 @@ def build(src, out, baseline):
     if not baseline:
         fw = (src / 'ave-fw.c').read_text()
         if per_abi:
-            code += 'static bool ave_allow_unqualified_t6031;\n'
             code += 'static const struct ave_coproc_regs test_t6031_regs;\n'
-            code += 'const struct ave_variant ave_t6031 = { .regs = &test_t6031_regs, .boot_qualified = false };\n'
+            code += 'const struct ave_variant ave_t6031 = { .regs = &test_t6031_regs, .boot_qualified = true };\n'
             code += 'const struct ave_variant ave_t6031_probe_only = { .boot_qualified = false };\n'
-            for fn in ('ave_boot_qualified_for', 'ave_fw_check_boot_for',
-                       'ave_fw_check_boot', 'ave_fw_check_build_for'):
-                if f'{fn}(' in fw:
-                    code += function(fw, fn)
+            if 'ave_fw_check_boot(' in fw:
+                code += function(fw, 'ave_fw_check_boot')
         code += function(fw, 'ave_fw_check_build')
     code += (Path(__file__).parent / 'test.c').read_text()
     out.mkdir(parents=True, exist_ok=True)

@@ -33,26 +33,6 @@
 #include "ave.h"
 #include "ave-regs.h"
 
-static bool ave_allow_unqualified_t6031;
-module_param_named(allow_unqualified_t6031, ave_allow_unqualified_t6031, bool, 0444);
-MODULE_PARM_DESC(allow_unqualified_t6031,
-		 "Owner opt-in: boot and encode on the unqualified T6031 27.2 (26B123/26B131) build; default 0 keeps it probe-only");
-
-/*
- * Only the exact pinned 27.2 build: ave_t6031 pins its TEXT/DATA sizes and
- * TEXT CRC, and pre-27.2 builds chain to ave_t6031_probe_only.
- */
-bool ave_boot_qualified_for(const struct ave_dev *ave, bool allow_t6031)
-{
-	return ave->variant->boot_qualified ||
-	       (allow_t6031 && ave->variant == &ave_t6031);
-}
-
-static bool ave_boot_qualified(const struct ave_dev *ave)
-{
-	return ave_boot_qualified_for(ave, ave_allow_unqualified_t6031);
-}
-
 /*
  * Legacy TEXT CRCs accepted at T8140 probe. Encoding separately requires
  * a layout from ave_layout_for_crc(); command formats change between builds.
@@ -653,9 +633,7 @@ int ave_fw_probe(struct ave_dev *ave)
 
 	ave->data_crc = data_crc;
 	ave->fw_state = AVE_FW_OFF;
-	if (ave_boot_qualified(ave) && !ave->variant->boot_qualified && ave->layout)
-		dev_warn(dev, "owner opt-in: unqualified T6031 27.2 boot and encode enabled\n");
-	if (!ave_boot_qualified(ave) || !ave->layout)
+	if (!ave->variant->boot_qualified || !ave->layout)
 		dev_info(
 			dev,
 			"probe only: firmware TEXT %#zx CRC %08x, DATA %#zx CRC %08x needs qualification\n",
@@ -738,35 +716,22 @@ int ave_alloc(struct ave_dev *ave, struct ave_buf *b, size_t size,
  * Lifecycle support and streaming qualification are independent: a known
  * transport is not enough to send unqualified Start/Process payloads.
  */
-int ave_fw_check_boot_for(struct ave_dev *ave, bool allow_t6031)
-{
-	if (ave_boot_qualified_for(ave, allow_t6031) && ave->variant->regs &&
-	    ave->layout && ave->layout == ave_layout_for_crc(ave->text_crc))
-		return 0;
-	return -EOPNOTSUPP;
-}
-
 int ave_fw_check_boot(struct ave_dev *ave)
 {
-	return ave_fw_check_boot_for(ave, ave_allow_unqualified_t6031);
-}
-
-int ave_fw_check_build_for(struct ave_dev *ave, bool allow_t6031)
-{
-	if (!ave_fw_check_boot_for(ave, allow_t6031) && ave->layout->encode_ready)
+	if (ave->variant->boot_qualified && ave->variant->regs &&
+	    ave->layout && ave->layout == ave_layout_for_crc(ave->text_crc))
 		return 0;
 	return -EOPNOTSUPP;
 }
 
 int ave_fw_check_build(struct ave_dev *ave)
 {
-	int ret = ave_fw_check_build_for(ave, ave_allow_unqualified_t6031);
-
-	if (ret)
-		dev_info(ave->dev,
-			 "encoding refused: firmware TEXT %08x DATA %08x has no qualified command payload\n",
-			 ave->text_crc, ave->data_crc);
-	return ret;
+	if (!ave_fw_check_boot(ave) && ave->layout->encode_ready)
+		return 0;
+	dev_info(ave->dev,
+		 "encoding refused: firmware TEXT %08x DATA %08x has no qualified command payload\n",
+		 ave->text_crc, ave->data_crc);
+	return -EOPNOTSUPP;
 }
 
 /* Only after confirmed Halt, or before the firmware was ever started. */

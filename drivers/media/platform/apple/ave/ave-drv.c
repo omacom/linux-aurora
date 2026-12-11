@@ -644,8 +644,7 @@ const struct ave_variant ave_t6031 = {
 	.expected_darts = 2,
 	.require_local_crc = true,
 	.strict_reply = true,
-	/* Await verified DART permissions and per-frame reply freshness. */
-	.boot_qualified = false,
+	.boot_qualified = true,
 	.next_build = &ave_t6031_probe_only,
 };
 

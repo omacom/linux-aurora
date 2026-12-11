@@ -101,14 +101,13 @@ T8112 ones.
 
 T6031 (M3 Max, J514c/J516c) with the macOS 27.2 firmware (26B123; 27.2.1
 26B131 ships it unchanged; TEXT 0x154000, DATA 0x134000, TEXT CRC
-``d9f7ebdf``) binds both encoders, ave0 and ave1, as device 19 with handshake
-type 19 on the 6070 coprocessor registers and speaks the 26B123 command
-layout. It is not qualified yet and stays probe-only unless the
-``apple_ave.allow_unqualified_t6031=1`` module parameter is set. Each encoder
-needs its own node-local loader CRCs and exactly the two DARTs of its engine,
-and refuses to start unless both DARTs translate through the same Linux page
-table with TEXT mapped read-only and DATA writable. The earlier T6031 builds
-(14.7 and 25G83) and T6034 stay probe-only.
+``d9f7ebdf``) encodes H.264 and HEVC on both encoders, ave0 and ave1, as
+device 19 with handshake type 19 on the 6070 coprocessor registers using
+the 26B123 command layout. Each encoder needs its own node-local loader CRCs
+and exactly the two DARTs of its engine, and refuses to start unless both
+DARTs translate through the same Linux page table with TEXT mapped read-only
+and DATA writable. The earlier T6031 builds (14.7 and 25G83) and T6034 stay
+probe-only.
 
 The rest of the M3 generation (T6030 and both dies of T6032) is probe-only. Its encoders have the T8112 register windows, interrupt order and
 power states, but their firmware builds have not been seen yet, so no build

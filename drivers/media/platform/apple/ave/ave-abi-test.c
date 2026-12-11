@@ -2591,8 +2591,7 @@ static void ave_m3_probe_only(struct kunit *test)
 	ave->text_crc = 0x25bfd039;
 	ave->layout = ave_layout_for_crc(ave->text_crc);
 	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 }
 
 /*
@@ -2815,7 +2814,7 @@ static void ave_t6031_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031, 0x134000, 0x128000));
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6031, 0x158000, 0x134000));
 	KUNIT_EXPECT_PTR_EQ(test, ave_t6031.next_build, &ave_t6031_probe_only);
-	KUNIT_EXPECT_FALSE(test, ave_t6031.boot_qualified);
+	KUNIT_EXPECT_TRUE(test, ave_t6031.boot_qualified);
 	KUNIT_EXPECT_NOT_NULL(test, ave_t6031.regs);
 	KUNIT_EXPECT_EQ(test, ave_t6031.boot_device_id, 19U);
 	KUNIT_EXPECT_EQ(test, ave_t6031.device_type, 19U);
@@ -2840,19 +2839,19 @@ static void ave_t6031_26b123_build(struct kunit *test)
 	ave->variant = &ave_t6031;
 	ave->text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
 	ave->layout = ave_layout_for_crc(ave->text_crc);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, false), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), 0);
 
-	/* The owner opt-in boots and encodes this build only, without touching live state. */
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), 0);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, true), 0);
-	ave->variant = &ave_t6031_probe_only;	/* 14.7/25G83 never boot */
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	/* Pre-27.2 builds and unknown or mismatched TEXT CRCs never boot. */
+	ave->variant = &ave_t6031_probe_only;
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), -EOPNOTSUPP);
 	ave->variant = &ave_t6031;
-	ave->layout = NULL;			/* nor another TEXT under its sizes */
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
+	ave->layout = NULL;
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 	ave->layout = ave_layout_for_crc(ave->text_crc);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
+	ave->text_crc ^= 1U;
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 }
 
 static void ave_t6031_rejects_and_guards(struct kunit *test)
@@ -2900,10 +2899,8 @@ static void ave_t6031_rejects_and_guards(struct kunit *test)
 	ave->variant = &ave_t6031_probe_only;
 	ave->text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
 	ave->layout = ave_layout_for_crc(ave->text_crc);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, false), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_boot_for(ave, true), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, false), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_fw_check_build_for(ave, true), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_build(ave), -EOPNOTSUPP);
 
 	/* 14.7, 25G83, T6034, T6032 and unknown same-size CRCs stay rejected. */
 	for (unsigned int i = 0; i < ARRAY_SIZE(rejected_crcs); i++) {
