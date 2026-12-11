@@ -293,6 +293,7 @@ struct apple_nvme_late_cqe_ops {
 	ktime_t (*now)(struct apple_nvme *anv);
 	void (*delay)(struct apple_nvme *anv);
 	void (*before_relock)(struct apple_nvme *anv);
+	void (*arm_timer)(struct apple_nvme *anv, ktime_t delay);
 	unsigned int wait_iters;
 	unsigned int lock_roundtrips;
 };
@@ -1656,6 +1657,19 @@ static enum hrtimer_restart apple_nvme_late_cqe_timer(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static void apple_nvme_arm_late_cqe_timer(struct apple_nvme *anv)
+{
+	ktime_t delay = ns_to_ktime(APPLE_NVME_LATE_CQE_US * NSEC_PER_USEC);
+
+#if IS_ENABLED(CONFIG_NVME_APPLE_KUNIT_TEST)
+	if (anv->late_cqe_ops && anv->late_cqe_ops->arm_timer) {
+		anv->late_cqe_ops->arm_timer(anv, delay);
+		return;
+	}
+#endif
+	hrtimer_start(&anv->late_cqe_timer, delay, HRTIMER_MODE_REL);
+}
+
 static irqreturn_t apple_nvme_irq(int irq, void *data)
 {
 	struct apple_nvme *anv = data;
@@ -1682,10 +1696,7 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 		handled = apple_nvme_wait_late_cqe(anv, &iob, &direct);
 	if (!handled && polled) {
 		if (anv->irq_inflight && apple_nvme_queue_enabled(&anv->ioq))
-			hrtimer_start(&anv->late_cqe_timer,
-				      ns_to_ktime(APPLE_NVME_LATE_CQE_US *
-						  NSEC_PER_USEC),
-				      HRTIMER_MODE_REL);
+			apple_nvme_arm_late_cqe_timer(anv);
 		handled = true;
 	}
 	spin_unlock_irqrestore(&anv->lock, flags);

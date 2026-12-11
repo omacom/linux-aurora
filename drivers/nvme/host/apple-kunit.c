@@ -606,6 +606,8 @@ struct apple_nvme_late_cqe_test_state {
 	unsigned int steal_roundtrip;
 	unsigned int second_post_iter;
 	struct request *second_post_req;
+	unsigned int timer_armed;
+	ktime_t timer_delay;
 };
 
 static struct apple_nvme_late_cqe_test_state *
@@ -664,6 +666,16 @@ static void apple_nvme_test_late_before_relock(struct apple_nvme *anv)
 		apple_nvme_poll(st->steal_hctx, st->steal_iob);
 }
 
+static void apple_nvme_test_late_arm_timer(struct apple_nvme *anv,
+					   ktime_t delay)
+{
+	struct apple_nvme_late_cqe_test_state *st =
+		apple_nvme_late_cqe_state(anv);
+
+	st->timer_armed++;
+	st->timer_delay = delay;
+}
+
 static void apple_nvme_test_account_irq(struct apple_nvme *anv,
 					struct apple_nvme_queue *q,
 					struct request *req)
@@ -692,6 +704,7 @@ static void apple_nvme_test_irq_polled_idle_skips_late_wait(struct kunit *test)
 			.now = apple_nvme_test_late_now,
 			.delay = apple_nvme_test_late_delay,
 			.before_relock = apple_nvme_test_late_before_relock,
+			.arm_timer = apple_nvme_test_late_arm_timer,
 		},
 	};
 	struct request *polled_req;
@@ -713,6 +726,7 @@ static void apple_nvme_test_irq_polled_idle_skips_late_wait(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 0U);
+	KUNIT_EXPECT_EQ(test, st.timer_armed, 0U);
 
 	anv->late_cqe_ops = NULL;
 	WRITE_ONCE(anv->quarantined, true);
@@ -998,13 +1012,15 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	st.ops.now = apple_nvme_test_late_now;
 	st.ops.delay = apple_nvme_test_late_delay;
 	st.ops.before_relock = apple_nvme_test_late_before_relock;
+	st.ops.arm_timer = apple_nvme_test_late_arm_timer;
 	anv->late_cqe_ops = &st.ops;
 
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 0U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
-	KUNIT_EXPECT_TRUE(test, hrtimer_active(&anv->late_cqe_timer));
-	hrtimer_cancel(&anv->late_cqe_timer);
+	KUNIT_EXPECT_EQ(test, st.timer_armed, 1U);
+	KUNIT_EXPECT_EQ(test, ktime_to_us(st.timer_delay),
+			(s64)APPLE_NVME_LATE_CQE_US);
 
 	/* Firing the fallback timer reaps the late I/O CQE cleanly. */
 	apple_nvme_test_post(&anv->ioq, io_req);
