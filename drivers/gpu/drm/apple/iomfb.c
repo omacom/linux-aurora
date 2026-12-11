@@ -5192,6 +5192,30 @@ int dcp_get_modes(struct drm_connector *connector)
 					 defaults & DCP_METADATA_DEFAULT_DATE ? " date" : "",
 					 defaults & DCP_METADATA_DEFAULT_TIMING ? " timing" : "");
 			}
+		} else if (nr_modes && dcp_is_v14_7_panel(dcp) &&
+			   dcp->panel.id.vendor[0] && dcp->panel.id.timing.clock_khz) {
+			/*
+			 * No firmware/snapshot EDID came for this panel: publish
+			 * the base block for a recognized panel model, then give
+			 * the connector back its size in millimetres.
+			 */
+			int update;
+
+			dcp_update_connector_dimensions(dcp, connector);
+			update = dcp_panel_edid_update(connector, &dcp->panel.id,
+						       connector->display_info.width_mm,
+						       connector->display_info.height_mm);
+			if (update) {
+				dev_warn_once(dcp->dev, "panel EDID publication failed: %d\n", update);
+				if (apple_connector->drm_edid_firmware_derived) {
+					drm_edid_connector_update(connector, NULL);
+					apple_connector->drm_edid_firmware_derived = false;
+				}
+			} else {
+				apple_connector->drm_edid_firmware_derived = true;
+				apple_connector->drm_edid_generation = 0;
+			}
+			dcp_update_connector_dimensions(dcp, connector);
 		} else {
 			if (panel && nr_modes)
 				dev_dbg(dcp->dev, "panel EDID generation failed: %pe\n", derived);
