@@ -887,14 +887,17 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 
 			if (dio->dops->poll_cfg(iocb, dio->size,
 						!!(dio->flags & IOMAP_DIO_WRITE),
-						&pcfg) &&
-			    pcfg.bdev && pcfg.max_us &&
-			    blk_bdev_can_poll_direct(pcfg.bdev)) {
-				ktime_t deadline = ktime_add_us(ktime_get(),
-								pcfg.max_us);
+						&pcfg)) {
+				if (pcfg.bdev && pcfg.max_us &&
+				    blk_bdev_can_poll_direct(pcfg.bdev)) {
+					ktime_t deadline = ktime_add_us(ktime_get(),
+									pcfg.max_us);
 
-				blk_bdev_poll_wait(pcfg.bdev, &dio->submit.waiter,
-						   deadline);
+					blk_bdev_poll_wait(pcfg.bdev, &dio->submit.waiter,
+							   deadline);
+				}
+				if (dio->dops->poll_done)
+					dio->dops->poll_done(iocb);
 			}
 		}
 

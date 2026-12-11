@@ -349,14 +349,11 @@ static void dm_poll_bdev_wait(struct block_device *bdev,
 
 				list_for_each_entry(dd, dm_table_get_devices(map), list)
 					ret += blk_bdev_poll_once(dd->dm_dev->bdev);
-				if (!ret) {
+				if (!ret)
 					cpu_relax();
-					if ((++spins & 15) == 0 &&
-					    !ktime_before(ktime_get(), deadline))
-						break;
-				} else {
-					spins = 0;
-				}
+				if ((++spins & 15) == 0 &&
+				    !ktime_before(ktime_get(), deadline))
+					break;
 			}
 		}
 	}

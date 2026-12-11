@@ -11,6 +11,7 @@
 #include "transaction.h"
 #include "volumes.h"
 #include "bio.h"
+#include "dev-replace.h"
 #include "ordered-data.h"
 
 struct btrfs_dio_data {
@@ -868,12 +869,12 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 };
 
 /*
- * Hybrid-poll synchronous direct reads >= 64 KiB on single-device filesystems
- * when the underlying device supports direct polling. Small (4 KiB) random
- * reads stay interrupt-driven to avoid burning CPU on high-concurrency IOPS
- * workloads, and writes stay interrupt-driven so busy-polling does not compete
- * with userspace buffer generation. The 1 ms budget bounds spin time while
- * need_resched() yields immediately under CPU contention.
+ * Hybrid-poll synchronous direct reads and writes >= 64 KiB on single-device
+ * filesystems when the underlying device supports direct polling. Small (4 KiB)
+ * random I/Os stay interrupt-driven to avoid burning CPU on high-concurrency
+ * IOPS workloads. The 1 ms budget bounds spin time strictly while
+ * need_resched() yields immediately under CPU contention, and
+ * btrfs_bio_counter_inc_blocked() pins the device lifetime across the poll.
  */
 #define BTRFS_DIO_POLL_MIN_SIZE		SZ_64K
 #define BTRFS_DIO_POLL_MAX_US		1000
@@ -883,23 +884,40 @@ static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 {
 	struct btrfs_fs_info *fs_info;
 	struct btrfs_device *dev;
+	struct block_device *bdev = NULL;
 
-	if (is_write || size < BTRFS_DIO_POLL_MIN_SIZE)
+	if (size < BTRFS_DIO_POLL_MIN_SIZE)
 		return false;
 	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
-	if (fs_info->fs_devices->num_devices != 1)
+	btrfs_bio_counter_inc_blocked(fs_info);
+	if (READ_ONCE(fs_info->fs_devices->num_devices) == 1) {
+		rcu_read_lock();
+		dev = rcu_dereference(fs_info->fs_devices->latest_dev);
+		if (dev)
+			bdev = READ_ONCE(dev->bdev);
+		rcu_read_unlock();
+	}
+	if (!bdev) {
+		btrfs_bio_counter_dec(fs_info);
 		return false;
-	dev = READ_ONCE(fs_info->fs_devices->latest_dev);
-	if (!dev || !dev->bdev)
-		return false;
+	}
 
-	cfg->bdev = dev->bdev;
+	cfg->bdev = bdev;
 	cfg->max_us = BTRFS_DIO_POLL_MAX_US;
 	return true;
 }
 
+static void btrfs_dio_poll_done(const struct kiocb *iocb)
+{
+	struct btrfs_fs_info *fs_info =
+		BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+
+	btrfs_bio_counter_dec(fs_info);
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
 	.poll_cfg		= btrfs_dio_poll_cfg,
+	.poll_done		= btrfs_dio_poll_done,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };

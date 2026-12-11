@@ -1154,14 +1154,11 @@ void blk_bdev_poll_wait(struct block_device *bdev,
 		}
 		blk_put_dm_poller(ops);
 		while (READ_ONCE(*waiter) && !need_resched()) {
-			if (!blk_bdev_poll_once(bdev)) {
+			if (!blk_bdev_poll_once(bdev))
 				cpu_relax();
-				if ((++spins & 15) == 0 &&
-				    !ktime_before(ktime_get(), deadline))
-					break;
-			} else {
-				spins = 0;
-			}
+			if ((++spins & 15) == 0 &&
+			    !ktime_before(ktime_get(), deadline))
+				break;
 		}
 		return;
 	}
@@ -1193,13 +1190,12 @@ void blk_bdev_poll_wait(struct block_device *bdev,
 			if (found) {
 				if (!rq_list_empty(&iob.req_list))
 					iob.complete(&iob);
-				spins = 0;
 			} else {
 				cpu_relax();
-				if ((++spins & 31) == 0 &&
-				    !ktime_before(ktime_get(), deadline))
-					break;
 			}
+			if ((++spins & 15) == 0 &&
+			    !ktime_before(ktime_get(), deadline))
+				break;
 		}
 		blk_queue_exit(q);
 	}
