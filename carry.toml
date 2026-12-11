@@ -21,283 +21,62 @@ series_check = "kernel-makefile"
 [upstream]
 repo = "https://github.com/aurora-silicon/linux.git"
 ref = "main"
-intake = "4a42f31050028aa7b9e5dc007e7ea231acc66356"
+intake = "c0f2c875bcdd2c7370bca46c54f8e4837f7e1b94"
 
 [inputs]
 repo = "https://github.com/omacom/linux-aurora.git"
 
 [[carry]]
-pr = "aurora-silicon/linux#2146"
-commit = "89faf622777e5d0d562641d96fd74a5e36c6b636"
-merge = true
-why = "M3 Pro GPU: pin the cd05 and 4118 firmware TEXT"
-note = "re-pinned at intake 4a42f3105002: the old head no longer applied; the new head merges main and adds the any-T6030 pin"
-
-[[carry]]
 pr = "aurora-silicon/linux#2148"
-commit = "dd27aab2e03f6cd722c7e4b20deee390dbf7f68a"
+commit = "705fe9024e9d30fcefbb843a25273179b109830f"
 merge = true
-deps = ["aurora-silicon/linux#2146"]
 why = "M3 Max GPU and display: J514C, J514M, J516M, J516C"
-note = "head = the old pin 5a2b02ae5cdc plus a merge of main; one content conflict with main's T8132 gate in drivers/soc/apple/display-gate.c, both kept"
+note = "rebased onto intake c0f2c875bcdd (parents: c0f2c875bcdd + dd27aab2e03f): preserves switch-less T6031/T8132 display gate, T6031 27.2 PMP UUID/dcpext, aurora_chosen_find_node() bare chosen keys (t6034-pmp, t6034-fw-uuids, t6031-pmp, t6031-fw-uuids), chosen.aurora.* PMP fallback, prefers upstream dcp_panel_edid_snapshot() before synthetic panel EDID fallback, adapts g15/boot.rs to upstream removal of glue::board(), and wires apple_dcp_hw_t6034 + apple,t6034-handoff DT schemas"
 
 [[carry]]
 pr = "aurora-silicon/linux#2149"
-commit = "348e1d69a283430513f76baeb2c6d0160696c747"
+commit = "d960511a3028bae1bc4cc862eea5fcd90d715551"
 merge = true
 deps = ["aurora-silicon/linux#2148"]
 why = "M3 camera on 14.7 firmware"
-note = "head = the old pin ae6c455e0679 merged with #2148's head; its first commit is already upstream as aa89283bd25d"
+note = "rebased onto intake c0f2c875bcdd + #2148 (parents: 705fe9024e9d + 348e1d69a283): preserves isp->center_stage and apple,mlvnr-sensor-config alongside the J613/J615 14.7 temporal_filter quirk"
 
 [[carry]]
 pr = "aurora-silicon/linux#2151"
-commit = "668be257eedd925923aa0c61a3d7514ea6926954"
+commit = "cb61ca75407a5c8df0726d5850f8527576fb3293"
 merge = true
-deps = ["aurora-silicon/linux#2148"]
+deps = ["aurora-silicon/linux#2148", "aurora-silicon/linux#2149"]
 why = "M1 Air (J313) backlight, handed-over panel, keyboard"
-note = "head = the old pin cb8d647d831c plus a merge of main"
-
-[[carry]]
-pr = "aurora-silicon/linux#2155"
-commit = "ad63582f81ac060c9bfdb15fc9cede07edfc2e9f"
-commits = ["0acda1cdf788c1320dcd0365a5abd502464d9099", "ad63582f81ac060c9bfdb15fc9cede07edfc2e9f"]
-why = "ambient light sensor: CT720 color channels"
-note = "pinned at intake 4a42f3105002 to the last reviewed commit before #2155 merged main with the post-4a42f3105002 IIO API change (#3473); adds the describe-by-role follow-up"
-
-[[carry]]
-pr = "aurora-silicon/linux#3490"
-commit = "8ba26a7e7edcb48dcd706e1addfe40d15bf4d658"
-commits = ["717a6ff246c551d25d63097e2d65e1403c858249", "e6e8509a4c22793d53597280f97eb63c4eae613d", "d8d6a0ccfe4c88b757151c1c73cb5a996696227d", "71867b6642273f2bf25897b33b4729deeccbb84e", "8ba26a7e7edcb48dcd706e1addfe40d15bf4d658"]
-deps = ["aurora-silicon/linux#2148"]
-why = "M3/G15 GPU: qualified agx_stats, gpu_memory sysfs, and live fdinfo frequencies (for btop)"
-note = "re-pinned to upstream #3490 head 8ba26a7e7edc (adds M3 receive-ring dma_mb(Full) release barrier, single transactional M3/G15 stats consumer, and PM suspend/resume boundary drain)"
-
-[[carry]]
-pr = "aurora-silicon/linux#3770"
-commit = "1fc02267da02fc8013fca445b617f9aee5c9fcb1"
-commits = ["27b23c7d654525ae7ca12eb99d8f0c26a3072390", "1fc02267da02fc8013fca445b617f9aee5c9fcb1"]
-why = "brcmfmac PCIe: don't drop ring completions in the hard IRQ handler and stop ring servicing across D0 sleeps"
-note = "4a42f3105002 port of merged upstream aurora-silicon/linux#3770 (6b8d44fe3573, 9dab09e9226f; merge ac3f4d9d3888), replaces omacom/linux-aurora#370, adapts brcmf-suspend-tests.py mutation lists to 4a42f3105002"
-
-[[carry]]
-ours = "xart-pin-7.3"
-commit = "7d15e097880b49a4f07fa203b6bae0fd5c3a189f"
-why = "M1 Air (J313) Touch ID: the owner can pin the shared xART lockers setup rewrites (7.3 port, Naeem's J313 stage C/D pass)"
-upstream = "port of omacom/linux-aurora#486 (open) and #506 (closed); drops when an upstream equivalent covering J313 three-pin first activation lands"
-
-[[carry]]
-pr = "aurora-silicon/linux#3605"
-commit = "222e0e6b1a2d3e9427e70eea9484c33ca14c8513"
-why = "Thunderbolt ACIO: stop ~10/s Phase 3 AT register read timeout syslog spam from wiping out the boot dmesg ring buffer on unanswered ports"
-
-[[carry]]
-pr = "aurora-silicon/linux#3606"
-commit = "4551c62631fce1bb0d75eee16b7f6963cace3d0c"
-why = "ANE (H14): bind quietly when firmware is absent so boot has no spurious -ENODEV error and the seven PMGR domains reach sync_state()"
-
-[[carry]]
-pr = "aurora-silicon/linux#3607"
-commit = "40936f1338528a5a33f4410fbeec4d5c2cb92979"
-commits = ["21bf1ba01f000e5869b7f749166090cf55663151", "aa3002fe6e90dd132bf73800c2254e18d1b28b30", "40936f1338528a5a33f4410fbeec4d5c2cb92979"]
-why = "Bluetooth (BCM4388): fix Read Local Supported Codecs v2 SoA layout and -EINVAL SCO caps so boot has zero codec capability errors and LC3 enumerates"
-note = "carries all three commits including KUnit tests (drivers/bluetooth/hci_bcm4377_test.c is present in 4a42f3105002)"
-
-[[carry]]
-pr = "aurora-silicon/linux#3608"
-commit = "87830763197ebd055c6c84b7160112a3f5ed28a0"
-why = "Asahi GPU: honor fault_log_ratelimit() in mark_pending_events() so suppressed GPU fault/timeout bursts do not leak Pending events lines"
-
-[[carry]]
-pr = "aurora-silicon/linux#3792"
-commit = "e47df5598945340b4ca06673463960d340310a42"
-commits = ["e47df5598945340b4ca06673463960d340310a42"]
-why = "M3 Pro (J514S, J516S): with aura b17 keeping the notch rows (chosen.asahi,show-notch=1), unsized v14.7 panels came out notch-rows too tall (3024x2038), so DCP and GPU failed to probe (omacom/omarchy#20833)"
-note = "4a42f3105002 port of merged upstream aurora-silicon/linux#3792 (a34278619b65, merge bbded5b8fbe1) targeting 4a42f3105002's dcp_boot_show_notch(of_chosen) and tools/asahi/dcp14-panel-tests.py; drops pre-#2814 backport a792526cbed2"
-
-[[carry]]
-pr = "aurora-silicon/linux#1969"
-commit = "c8d07711e596231f59bdfb21f9fc8bcfcae772c2"
-commits = ["c8d07711e596231f59bdfb21f9fc8bcfcae772c2"]
-why = "M3 Pro (T6030): set .swap_timestamps = true on dcp_v14_board_t6030 so the 120 Hz ProMotion panel stops capping swaps at 60 fps and unlocks locked-60Hz / 120Hz VRR mode splitting"
-note = "4a42f3105002 carry of merged upstream PR aurora-silicon/linux#1969 (f8d416342d70 + 9181db401c48, merge commit 546464e28812) preserving Krish Nalekar authorship; retires automatically on next intake sync"
-
-[[carry]]
-pr = "aurora-silicon/linux#3799"
-commit = "2805190c3a5f2f726935a5171c552df673e253e9"
-commits = ["5a3363fd4ec0b30abc8626663fa447b4876029bc", "2805190c3a5f2f726935a5171c552df673e253e9"]
-why = "M3 Pro (T6030): guard never-valid SoC die sensors on binned SKUs with a die_seen latch and replace unverified Tf* placeholder apple,soc-die-keys (8 of 14 absent on J514S) with the 18 hardware-verified 12-core J514S CPU/fabric die sensors"
-note = "4a42f3105002 port of the two commits in aurora-silicon/linux#3799 (6da2a8f08011, 8ad53c838ca2) matching 4a42f3105002's macsmc-hwmon.c comment context"
-
-[[carry]]
-pr = "aurora-silicon/linux#3800"
-commit = "186b41428ff895bb6f2080514a547244fc2333d7"
-commits = ["8b84fee7fd45c99aa884f7fccf49384b024889bc", "186b41428ff895bb6f2080514a547244fc2333d7"]
-deps = ["aurora-silicon/linux#1969"]
-why = "M3 Pro (v14.7): offer a locked 60 Hz mode beside 120 Hz VRR on swap-stamping ProMotion panels, enable zero_vrr_range_fallback so parser-validated VRR range reaches userspace, and serialize timed swap updates under v14->lock"
-note = "carries the two runtime commits (with best->vrr split guard); the third commit adds the dcp_v14_locked_mode KUnit suite"
-
-[[carry]]
-pr = "aurora-silicon/linux#3801"
-commit = "dfddffbed03638c5a820c1255db0c2474a6e71d9"
-commits = ["4d9abad58f618bb5ba29902b77468fd2e4a37b87", "f2a04b19e91694eaa69e3848d709ff334c8bf78a"]
-why = "M3 Pro (v14.7): scan out 10-bit (XRGB2101010/ARGB2101010 -> l10r) framebuffers on internal v14.7 panels while keeping external v14.7 and v26.6 planes 8-bit only"
-note = "carries the two runtime commits; the third commit (dfddffbed036) adds a KUnit case to v14-board-test.c that overlaps #3792's KUnit table addition"
-
-[[carry]]
-pr = "aurora-silicon/linux#3802"
-commit = "395aea0e7a9bbe934b3cbbf33c86214509393181"
-commits = ["395aea0e7a9bbe934b3cbbf33c86214509393181"]
-why = "M3 Pro (T6030): add per-CPU opp-microwatt power curves for Sawtooth (E) and Everest (P) OPP tables so Energy Aware Scheduling (sched_energy_aware=1 with schedutil) and power-allocator thermal governor work"
-note = "7.3 cherry-pick of merged upstream PR aurora-silicon/linux#3802 (merge bdb22f2d786f, landed after intake 4a42f3105002)"
-
-[[carry]]
-pr = "aurora-silicon/linux#3847"
-commit = "1068b9272e85bca4e45a62c0ba47b51c30e0e192"
-commits = ["6f03edf812bad8236e01906c869c3b7c87ebddaa", "1068b9272e85bca4e45a62c0ba47b51c30e0e192"]
-why = "M3 Max/Ultra (T6031/T6034/T6032): fix JPEG reg window (0x8000 -> 0x4000) overlapping dart_jpeg* and trim legacy 0x8000 boot.bin DTBs in apple-jpeg probe so both JPEG engines probe cleanly and ps_jpg reaches sync_state()"
-note = "7.3 cherry-pick of merged upstream PR aurora-silicon/linux#3847 (merge 4f2dce318d5f, landed after intake 4a42f3105002)"
-
-[[carry]]
-pr = "aurora-silicon/linux#3854"
-commit = "7f400f01033616876a859903182656e124c007e3"
-commits = ["7f400f01033616876a859903182656e124c007e3"]
-why = "M3 Max/Ultra (T6031/T6034/T6032 die 0): add hardware-measured per-CPU opp-microwatt curves to sawtooth_opp and everest_opp so the CPU energy model, EAS, and power_allocator thermal governor work"
-note = "7.3 cherry-pick of aurora-silicon/linux#3854"
-
-[[carry]]
-pr = "aurora-silicon/linux#3855"
-commit = "5d3c5ec2be8cbccdd5b9343890cdfacf302ca95c"
-commits = ["5d3c5ec2be8cbccdd5b9343890cdfacf302ca95c"]
-why = "M3 Max (T6031/T6034): add SoC die thermal limits (100 C passive, 110 C hot) and mTPL thermal pressure key to smc_hwmon, matching T6030"
-note = "7.3 cherry-pick of aurora-silicon/linux#3855"
-
-[[carry]]
-pr = "aurora-silicon/linux#3856"
-commit = "ee8247f2563e3c8d7443d804e914bcfbfc4598c5"
-commits = ["ee8247f2563e3c8d7443d804e914bcfbfc4598c5"]
-why = "M3 Max (J514c/J516c/J514m/J516m): add supports-clkreq on port00 (Wi-Fi/BT) and port01 (SD) to enable PCIe ASPM L1 substates and Clock PM"
-note = "7.3 cherry-pick of aurora-silicon/linux#3856"
-
-[[carry]]
-pr = "aurora-silicon/linux#3857"
-commit = "ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"
-commits = ["ce7630d346c6e50fcc91cc90f99d2760e69d9fe0"]
-why = "v14.7/v26.6 display (M3 Pro/Max, M4): register pixel blend mode (Coverage) on primary planes to eliminate the boot-time DRM alpha/blend-mode warning"
-note = "7.3 cherry-pick of merged upstream PR aurora-silicon/linux#3857 (merge 35e2cd47e305, landed after intake 4a42f3105002)"
-
-[[carry]]
-pr = "aurora-silicon/linux#3872"
-commit = "d111f97272cc625640540485a1ca3ed7b674c9fb"
-commits = ["d111f97272cc625640540485a1ca3ed7b674c9fb"]
-why = "Apple DCP external HDMI/DP (M1-M4): fall back to safe SDR via filtered catalogue scan when automatic SDR BT2020_RGB (Hyprland cm=edid) has no safe BT.2020 match, preventing an infinite modeset retry loop (~64 W idle vs ~6.4 W on 4K60 HDMI 2.0 TVs after intake #3052)"
-note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3872 (c97b9dbff5b2, merge b8c3c45b90f8); retires automatically on next intake sync"
-
-[[carry]]
-pr = "aurora-silicon/linux#3793"
-commit = "a07768d32bc46e174f0da6a4817c3efeac245697"
-commits = ["a07768d32bc46e174f0da6a4817c3efeac245697"]
-why = "M3 Pro (J514S): add supports-clkreq on port00 (BCM4388 Wi-Fi/BT) and port01 (GL9755 SD) to enable PCIe ASPM L1.1/L1.2 substates and Clock PM (-360 mW idle verified)"
-note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#3793 (2ef9503ecbe0, merge 3f959b948897); retires automatically on next intake sync"
-
-[[carry]]
-pr = "aurora-silicon/linux#4014"
-commit = "92ad1cef3e33a30b81a8d7d223278b896349894f"
-commits = ["2f5b66e68400cf5a0a8a299fbeeb61f2d2ad6d76", "92ad1cef3e33a30b81a8d7d223278b896349894f"]
-why = "M3 Max (T6031/T6034: J514C/J516C/J514M/J516M): enable USB4 PCIe tunnels on ATC0, ATC1, and ATC2 (accept 4-cell die-0 AIC MSI specifiers in pcie-apple and add t6031-usb4.dtsi)"
-note = "4a42f3105002 port of upstream PR aurora-silicon/linux#4014 (51e6f907133a + 33a87e888ec3, preserving Will Bunting authorship from omacom/linux-aurora#498); Codex Round 2 VERIFIED (01a23922-8c08-7ea3-998d-e53b3c7efbc1, native arm64 Kbuild W=1 0 warnings)"
+note = "rebased onto intake c0f2c875bcdd + #2148 + #2149 (parents: d960511a3028 + 668be257eedd): retains _dcp_poweron KUnit stub, dcp_read_notch, apple,t6031-dcpext, and calls _dcp_poweroff(dcp, false)"
 
 [[carry]]
 ours = "omacom/linux-aurora#457"
-commit = "b2c5b936f94fd48bead07c6641547e41367884f5"
-after = "0c1f88f8861395fad066099b65c16900e59d7755"
+commit = "9bafb4aed1cd955ba08bab7046154e4380a0e3ce"
+after = "cb61ca75407a5c8df0726d5850f8527576fb3293"
+deps = ["aurora-silicon/linux#2148"]
 why = "J514M (14-inch M3 Max): 120 Hz presents at 120 fps and the backlight registers (swap timestamps, panel nits)"
 upstream = "7.3 port of omacom/linux-aurora#457 (Scott Jones, 7.2 line, open); no aurora-silicon PR yet. Drops when it lands upstream"
 
 [[carry]]
 ours = "m3-max-14-16-parity"
-commit = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
-after = "b2c5b936f94fd48bead07c6641547e41367884f5"
+commit = "b87585be5816982276b70d55f28c46b91704e423"
+after = "9bafb4aed1cd955ba08bab7046154e4380a0e3ce"
 deps = ["omacom/linux-aurora#457"]
 why = "14-inch M3 Max: J514C/J514M display records match the 16-inch (J514 panel pinned, fixes #540 on aura b17); GPU firmware pinned per chip, so a J514C on the 14.8 stub keeps native graphics"
 upstream = "no aurora-silicon PR yet; omacom-side parity of the M3 Max board guards. Needs an upstream PR once qualified on a J514C and a J514M"
 
 [[carry]]
 ours = "m3-max-t6034-fw-optin"
-commit = "08ded234543a33b9d66b7bcf418560d1fd4f6b16"
-after = "5a307f722be7f9b70d538931be17e921fdbcb2c3"
+commit = "385b7906856125b7eb816526ff094fff576ba6c9"
+after = "b87585be5816982276b70d55f28c46b91704e423"
 deps = ["m3-max-14-16-parity"]
-why = "J514M/J516M (T6034): an owner whose boot chain loads an unpinned GPU firmware build can admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), and the refusal prints the value to use, instead of only falling back to software rendering"
-upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision. Drops when an upstream equivalent lands or measured T6034 digests make it unnecessary"
-
-[[carry]]
-pr = "aurora-silicon/linux#4177"
-commit = "522c88062442bcad912d6507c8e713c7f27e26b6"
-commits = ["522c88062442bcad912d6507c8e713c7f27e26b6"]
-why = "M2 Max (J414c/J416c, T6021): fix 20 nonexistent M1-only SMC hwmon keys, 3 cpufreq ceiling warnings, and miswired P0->P1 CPU thermal zones; add all 16 GPU temperature channels and 17 properly wired E/P0/P1 CPU thermal zones"
-note = "4a42f3105002 cherry-pick of upstream PR aurora-silicon/linux#4177 (c0a478db512b, leaving T6020 unchanged per review), hardware-verified on J416c M2 Max and J314s M1 Pro; retires automatically on next intake sync"
-
-[[carry]]
-pr = "aurora-silicon/linux#4207"
-commit = "0086a6a5bb020f6a3ac20902769886332ac85e32"
-commits = ["0086a6a5bb020f6a3ac20902769886332ac85e32"]
-why = "M1 (T8103: J274, J293, J313, J456, J457) on 13.5 OS firmware stubs: keep s2idle as the default sleep mode when GPU (< 27.x) or internal DCP (< 14.x) firmware-compat lacks deep-sleep support, preventing GPU -EBUSY suspend failures and failed s2idle fallbacks (fixes omacom/linux-aurora#567), and warn on explicit legacy GPU deep-sleep refusals"
-note = "T8103-only backport of upstream PR aurora-silicon/linux#4207 (b5484a7d9dae + f81e62ad1cb5) onto 4a42f3105002 / aurora-7.3.0-6 (sleep-t8112.h is not yet present on this intake); retires automatically once upstream #4207 merges and is taken in"
-
-[[carry]]
-pr = "aurora-silicon/linux#4381"
-commit = "11a0d061d2952bd0ede05c5bfc31396c1727da3f"
-commits = ["11a0d061d2952bd0ede05c5bfc31396c1727da3f"]
-deps = ["aurora-silicon/linux#2146", "aurora-silicon/linux#2148", "m3-max-t6034-fw-optin"]
-why = "M3 Pro/Max (T6030/T6031/T6034: J514S/J516S/J514C/J516C/J514M/J516M): normalize the 40 iBoot boot-filled TEXT ranges (1,678 bytes) via zero-allocation streaming SHA-256 so every macOS 14.x b000 unit matches without per-RAM-size or per-tunable raw digest churn (fixes omacom/linux-aurora#247 and #289)"
-note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4381 (2ec1d126f487), also wiring BOOT_FILLED_14_G15C_B000 into T6034 (J514M/J516M); retires automatically on next intake sync after #4381 merges"
-
-[[carry]]
-pr = "aurora-silicon/linux#4410"
-commit = "4537e5c9b2a3d82121ca503479f88f7829ecbca6"
-commits = ["4537e5c9b2a3d82121ca503479f88f7829ecbca6"]
-why = "M3 14-inch MacBook Pro (J504, T8122): set .swap_timestamps = true on dcp_v14_board_j504 so the 120 Hz ProMotion panel stops capping swaps at 60 fps on firmware 14.7 (fixes omacom/linux-aurora#524)"
-note = "aurora-7.3.0-7 (0086a6a5bb02) port of upstream PR aurora-silicon/linux#4410 (294b17d542e8, dcp14-panel-tests.py + dcp14-backlight-tests.py PASS); retires automatically on next intake sync after #4410 merges"
-
-[[carry]]
-pr = "aurora-silicon/linux#2407"
-commit = "02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"
-commits = ["02744e5bc6d77757d5ebb5ad16370a4b4de6dfe6"]
-why = "M3 Pro / M3 Max (T6030/T6031/T6034): add #cooling-cells = <2> to CPU nodes with OPP tables so apple-soc-cpufreq registers cpufreq cooling devices once thermal zones bind them"
-note = "clean aurora-7.3.0-7 cherry-pick of upstream PR aurora-silicon/linux#2407 (419db51f06d4, approved by aurora-silicon-review; built cleanly as maclab b1205-144737-a0c7); retires automatically when #2407 merges upstream"
-
-[[carry]]
-pr = "aurora-silicon/linux#4424"
-commit = "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"
-commits = ["2e5ac0783bf79cda4c70e25b71316bdfffd1402e", "fc011012b3fdb34f04f17a648c53d4b932cc5a2a"]
-deps = ["aurora-silicon/linux#4381"]
-why = "M3 Pro / M3 Max (aurora-g15): harden GPU hang recovery (owner PID/comm + failstop stats, alternating uncached render allocator sets while preserving first spare swap on idle reclaim, guilty-VM isolation + fault-safe collateral protection under probation, and bounded post-resume PB growth during recovery drain); fixes omacom/linux-aurora#520"
-note = "aurora-7.3.0-7 + #4381 (11a0d061d295) cherry-picks of upstream PR aurora-silicon/linux#4424 (0f41f86a64d5 + a54fec5319c8); 8/8 G15 host & mutation suites pass on main and 7.3.0-7 and combined #4381+#4424 stack applies with zero conflicts (boot-filled + input-error + handoff + queue-credit tests PASS); upstream head a54fec5319c8 hardware-verified 27/27 live GPU hangs PASS with 0 fail-stops on J516C (maclab j1205-154709-ec52); retires automatically when #4424 merges upstream"
-
-[[carry]]
-pr = "aurora-silicon/linux#4030"
-commit = "8c2e9e5dbd9014048029e23240633d016500d8c5"
-commits = ["0dc7bdbb18670c42f3f03d59d09e1e9739745621", "8c2e9e5dbd9014048029e23240633d016500d8c5"]
-why = "M3 Air (T8122) on the 14.7 OS firmware stub: since the DART aperture change (7e604265b39b, in the intake from aurora4 on) the display subsystem runs without an IOMMU, the internal DCP faults about 2.7 s into boot and the J613 panel stays black before the LUKS prompt; J615 loses its external displays (fixes aurora-silicon/linux#4023, #4003, omacom/linux-aurora#573)"
-note = "merged upstream on 2026-12-03 (merge 83053b4efa7a); both commits (display gate fix + DART KUnit cases) pick cleanly onto carry/aurora-7.3.0-8 (e2d5a9770866); retires on the intake sync that includes its merge"
+why = "J514M/J516M (T6034): wire BOOT_FILLED_14_G15C_B000 normalized firmware row from retired #4381 and let owners whose boot chain loads an unpinned GPU firmware build admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), printing the value to use instead of silently falling back to software rendering"
+upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision and keeps T6034 aligned with upstream #4381 boot-filled normalization. Drops when #2148 / upstream T6034 lands"
 
 [[carry]]
 ours = "j516m-t6034-display-handoff"
-commit = "cbba7da48c53ff740104d7fbfd3a6e26dcc21f73"
-after = "6f464082e1181e74d806a60cc1675914c3bbbbcf"
-deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity"]
+commit = "d49982df73c2700429745bcd123c5705f1799e0f"
+after = "385b7906856125b7eb816526ff094fff576ba6c9"
+deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity", "m3-max-t6034-fw-optin"]
 why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
 upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
-
-[[carry]]
-pr = "aurora-silicon/linux#4327"
-commit = "c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"
-commits = ["c7ab9d6268f5a95b2965a05979ada8c9ebb34fcd"]
-why = "M3 (T8122: J613, J615, J504): parent ps_sio_adma under ps_audio_p instead of ps_fpwm0 so apple_admac wakes ps_audio_p when probing after apple-mca autosuspends it, fixing intermittent SError boot panics (fixes aurora-silicon/linux#4178, omacom/linux-aurora#585)"
-note = "merged upstream on 2026-12-04 (merge 63f46424a322); 1-line t8122-pmgr.dtsi change cherry-picks cleanly onto carry/aurora-7.3.0-9 (cbba7da48c53); retires automatically on the intake sync that includes its merge"
-
-[[carry]]
-pr = "aurora-silicon/linux#2989"
-commit = "bbbfc7960831c16ad5654ce5c406452360c1e6ba"
-commits = ["8833c907d6b35c451ed0e22b4311ea527d6f663e", "3001857af6da4cd64c5e4f4a504d98cd777064f2", "bbbfc7960831c16ad5654ce5c406452360c1e6ba"]
-why = "Apple NVMe (M1/M2/M3/M4 Pro ANS): send every flush to the drive (flush_interval default 0, no deferred acked-but-unsent flushes) and treat FUA as not durable on every ANS (NVME_QUIRK_BROKEN_FUA in the common quirk set), so a hard reset no longer loses writes that fsync had already confirmed or corrupts btrfs roots (aurora-silicon/linux#4469)"
-note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989 (merge cc22dab9ed31, head bbbfc7960831, tag carry-input/2989-bbbfc7960831): the three non-merge fix commits only, skipping forward-merge 43da713b1d61; applies cleanly onto carry/aurora-7.3.0-10 (981d03b3f090) -> carry/aurora-7.3.0-11 (1a7ab9adbe32) touching only drivers/nvme/host/apple.c and drivers/nvme/host/apple-m5-sleep.h; retires automatically on the intake sync that includes #2989's merge"
