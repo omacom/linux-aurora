@@ -14,7 +14,8 @@ description:
   child of the AOP node. It names the ADMAC channels of the headset jack, the
   speaker and the speaker amplifiers' voltage and current sense, and where
   the board has one the high-quality microphone array, plus the power
-  domains the host enables while they run.
+  domains the host enables while they run. A board with a low-power
+  microphone ring also names its DART stream.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -29,22 +30,40 @@ properties:
       - const: apple,t8152-aop-audio
 
   dmas:
-    minItems: 4
-    items:
-      - description: Headset jack output
-      - description: Headset microphone input
-      - description: Internal speaker output
-      - description: Speaker amplifier sense input
-      - description: High-quality microphone array input
+    minItems: 3
+    maxItems: 5
+    description:
+      The ADMAC channels named in dma-names, in that order. "cout" is the
+      headset jack output, "cin" the headset microphone input, "spkr" the
+      internal speaker output, "sense" the speaker amplifiers' voltage and
+      current sense input, and "hpai" the high-quality microphone array input.
 
   dma-names:
-    minItems: 4
-    items:
-      - const: cout
-      - const: cin
-      - const: spkr
-      - const: sense
-      - const: hpai
+    oneOf:
+      - description:
+          The headset jack and internal speaker without V/I sense, on a Mac
+          without microphones
+        items:
+          - const: cout
+          - const: cin
+          - const: spkr
+      - description:
+          The headset jack and internal speakers with V/I sense, on a Mac
+          without microphones
+        items:
+          - const: cout
+          - const: cin
+          - const: spkr
+          - const: sense
+      - description:
+          The headset jack, internal speakers with V/I sense, and the
+          high-quality microphone array
+        items:
+          - const: cout
+          - const: cin
+          - const: spkr
+          - const: sense
+          - const: hpai
 
   power-domains:
     minItems: 1
@@ -56,6 +75,36 @@ properties:
 
   '#sound-dai-cells':
     const: 1
+
+  apple,hpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the microphone array begins capture. Without it the array
+      captures without a display indicator.
+
+  apple,lpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the low-power microphone begins capture. Without it the
+      low-power microphone captures without a display indicator.
+
+  iommus:
+    maxItems: 1
+    description:
+      The DART stream of the firmware's low-power microphone I/O buffer. The
+      host allocates the ring the low-power microphone is produced into
+      through it and binds it to the firmware over the AOP's setup port.
+      Without it the card has the microphone array alone.
+
+  apple,dma-range:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description:
+      IOVA window of the low-power microphone's DART stream, expressed as a
+      base followed by its size.
 
   apple,chassis-name:
     $ref: /schemas/types.yaml#/definitions/string

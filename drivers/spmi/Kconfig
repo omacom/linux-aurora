@@ -20,6 +20,19 @@ config SPMI_APPLE
 	  SPMI controller present on many Apple SoCs, including the
 	  t8103 (M1) and t600x (M1 Pro/Max).
 
+config SPMI_APPLE_KUNIT_TEST
+	bool "KUnit tests for Apple SoC SPMI Controller" if !KUNIT_ALL_TESTS
+	depends on SPMI_APPLE && KUNIT
+	depends on SPMI_APPLE=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple SoC SPMI controller driver into
+	  the driver. They check IRQ teardown ordering, fault FIFO drain
+	  serialization, wake-armed IRQ bounds, and command validation
+	  without accessing hardware.
+
+	  If unsure, say N.
+
 config SPMI_HISI3670
 	tristate "Hisilicon 3670 SPMI Controller"
 	select IRQ_DOMAIN_HIERARCHY

@@ -706,6 +706,7 @@ MODEL = r'''
             pub refills: u64,
             pub reclaims: u64,
             pub freed: u64,
+            pub replies_ok: u64,
         }
         pub struct Live {
             pub block_ctl: FwObject,
@@ -2015,6 +2016,16 @@ mod pb_growth_tests {
 '''
 
 
+def git_version():
+    """(major, minor) of the git on PATH, (0, 0) when it cannot be read."""
+    try:
+        text = subprocess.check_output(['git', 'version'], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return (0, 0)
+    m = re.search(r'(\d+)\.(\d+)', text)
+    return (int(m[1]), int(m[2])) if m else (0, 0)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--output', type=Path, help='Work directory (default: a temporary one)')
@@ -2040,7 +2051,16 @@ def main():
 
     def read(path, ref=None):
         ref = ref or a.ref
-        return (subprocess.check_output(['git', 'show', f'{ref}:{path}'], cwd=ROOT, text=True,
+        # OLD_REF is only compared when it is already in the clone: the remote no longer serves it, and in a
+        # partial clone an on-demand fetch of it retries for hours at GBs of memory instead of failing.
+        env = None
+        if ref == OLD_REF:
+            # GIT_NO_LAZY_FETCH needs git 2.45. An older git (Ubuntu 24.04: 2.43, our CI runners) ignores it and
+            # spends ~3.5 GB for ~30 s per read retrying the dead ref, enough to OOM a CI VM: treat it as absent.
+            if git_version() < (2, 45):
+                raise subprocess.CalledProcessError(1, ['git', 'show', f'{ref}:{path}'])
+            env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+        return (subprocess.check_output(['git', 'show', f'{ref}:{path}'], cwd=ROOT, text=True, env=env,
                                         stderr=subprocess.DEVNULL)
                 if ref else (ROOT / path).read_text())
 

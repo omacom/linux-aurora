@@ -217,6 +217,18 @@ class DartPdTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("no power-domains (new)", result.stdout)
 
+    def test_t8152_mtp_sbr_dart_is_exempt(self):
+        # T8152 MTP shares the always-on SBR DART (no AP power-gates in ADT).
+        dart = 'sbr_dart: iommu@5000 { compatible = "apple,t8152-dart", "apple,t8110-dart"; #iommu-cells = <1>; };'
+        mtp = 'input@6000 { compatible = "apple,t8152-mtp-hid"; iommus = <&sbr_dart 4>; };'
+        self.dtb(self.head, "t8152-j804", dts("j804", "t8152", dart, mtp))
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("new: 0", result.stderr)
+        report = self.check("--report")
+        self.assertIn("t8152-j804 /soc/iommu@5000 sbr_dart apple,t8152-dart okay: exempt (MTP)",
+                      report.stdout)
+
     def test_without_baseline_every_gap_fails(self):
         result = subprocess.run([sys.executable, str(CHECKER), "--dtb-dir", str(self.head)],
                                 text=True, capture_output=True)

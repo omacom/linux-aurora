@@ -5,7 +5,10 @@
 
 static const struct nvkm_ram_func
 gp102_ram = {
+	.dtor = gp100_ram_dtor,
 	.init = gp100_ram_init,
+	.fb_active_get = gp100_ram_fb_active_get,
+	.fb_active_put = gp100_ram_fb_active_put,
 };
 
 int

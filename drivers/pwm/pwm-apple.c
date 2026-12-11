@@ -39,6 +39,7 @@ struct apple_pwm {
 	u32 off_cycles;
 	u32 ctrl;
 	bool enabled;
+	bool zero_duty;
 };
 
 static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
@@ -61,6 +62,8 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (ret)
 		return ret;
 
+	bool driving = false;
+
 	if (state->enabled) {
 		u64 on_cycles, off_cycles;
 
@@ -76,18 +79,38 @@ static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 		writel(on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
 		writel(off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
-		writel(APPLE_PWM_CTRL_ENABLE | APPLE_PWM_CTRL_OUTPUT_ENABLE | APPLE_PWM_CTRL_UPDATE,
-		       fpwm->base + APPLE_PWM_CTRL);
+		if (on_cycles > 0) {
+			writel(APPLE_PWM_CTRL_ENABLE |
+			       APPLE_PWM_CTRL_OUTPUT_ENABLE |
+			       APPLE_PWM_CTRL_UPDATE,
+			       fpwm->base + APPLE_PWM_CTRL);
+			fpwm->zero_duty = false;
+			driving = true;
+		} else {
+			/*
+			 * Cycle updates are shadowed until the end of the
+			 * current period, so suspending while CTRL stays
+			 * enabled can gate the clock/domain with a full-duty
+			 * output still driven high. Clear CTRL to force the
+			 * output constant low immediately before runtime
+			 * suspend while retaining ON/OFF cycles for get_state.
+			 */
+			writel(0, fpwm->base + APPLE_PWM_CTRL);
+			(void)readl(fpwm->base + APPLE_PWM_CTRL);
+			fpwm->zero_duty = true;
+		}
 	} else {
 		writel(0, fpwm->base + APPLE_PWM_CTRL);
+		(void)readl(fpwm->base + APPLE_PWM_CTRL);
+		fpwm->zero_duty = false;
 	}
 
-	/* Keep the controller powered for as long as it drives an output. */
-	if (state->enabled && !fpwm->enabled)
+	/* Keep the controller powered only while it actively drives a non-zero output. */
+	if (driving && !fpwm->enabled)
 		pm_runtime_get_noresume(dev);
-	else if (!state->enabled && fpwm->enabled)
+	else if (!driving && fpwm->enabled)
 		pm_runtime_put_noidle(dev);
-	fpwm->enabled = state->enabled;
+	fpwm->enabled = driving;
 	pm_runtime_put(dev);
 	return 0;
 }
@@ -109,7 +132,8 @@ static int apple_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
 	on_cycles = readl(fpwm->base + APPLE_PWM_ON_CYCLES);
 	off_cycles = readl(fpwm->base + APPLE_PWM_OFF_CYCLES);
 
-	state->enabled = (ctrl & APPLE_PWM_CTRL_ENABLE) && (ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE);
+	state->enabled = fpwm->zero_duty ||
+		((ctrl & APPLE_PWM_CTRL_ENABLE) && (ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE));
 	state->polarity = PWM_POLARITY_NORMAL;
 	// on_cycles + off_cycles is 33 bits, NSEC_PER_SEC is 30, there is no overflow
 	state->duty_cycle = DIV64_U64_ROUND_UP((u64)on_cycles * NSEC_PER_SEC, fpwm->clkrate);
@@ -148,7 +172,9 @@ static int apple_pwm_runtime_resume(struct device *dev)
 
 	writel(fpwm->on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
 	writel(fpwm->off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
-	writel(fpwm->ctrl, fpwm->base + APPLE_PWM_CTRL);
+	writel(fpwm->ctrl | ((fpwm->ctrl & APPLE_PWM_CTRL_ENABLE) ?
+			     APPLE_PWM_CTRL_UPDATE : 0),
+	       fpwm->base + APPLE_PWM_CTRL);
 	return 0;
 }
 
@@ -166,6 +192,8 @@ static void apple_pwm_runtime_disable(void *data)
 }
 
 static const struct dev_pm_ops apple_pwm_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
 	RUNTIME_PM_OPS(apple_pwm_runtime_suspend, apple_pwm_runtime_resume, NULL)
 };
 
@@ -212,10 +240,20 @@ static int apple_pwm_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Preserve an output that the bootloader left running. */
+	/* Preserve a non-zero output that the bootloader left running. */
 	fpwm->ctrl = readl(fpwm->base + APPLE_PWM_CTRL);
-	fpwm->enabled = (fpwm->ctrl & APPLE_PWM_CTRL_ENABLE) &&
-			(fpwm->ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE);
+	fpwm->on_cycles = readl(fpwm->base + APPLE_PWM_ON_CYCLES);
+	if ((fpwm->ctrl & APPLE_PWM_CTRL_ENABLE) &&
+	    (fpwm->ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE)) {
+		if (fpwm->on_cycles > 0) {
+			fpwm->enabled = true;
+		} else {
+			writel(0, fpwm->base + APPLE_PWM_CTRL);
+			(void)readl(fpwm->base + APPLE_PWM_CTRL);
+			fpwm->ctrl = 0;
+			fpwm->zero_duty = true;
+		}
+	}
 	pm_runtime_get_noresume(dev); /* probe reference */
 	if (fpwm->enabled)
 		pm_runtime_get_noresume(dev); /* output reference */

@@ -16,9 +16,11 @@
 #include <linux/kernel.h>
 #include <linux/kfifo.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define APPLE_RTKIT_APP_ENDPOINT_START 0x20
@@ -37,6 +39,12 @@ struct apple_rtkit_crashlog_header {
 
 static_assert(sizeof(struct apple_rtkit_crashlog_header) == 0x20);
 
+enum apple_rtkit_ioreport_state {
+	APPLE_RTKIT_IOREPORT_IDLE = 0,
+	APPLE_RTKIT_IOREPORT_WAITING,
+	APPLE_RTKIT_IOREPORT_TIMED_OUT,
+};
+
 struct apple_rtkit {
 	void *cookie;
 	const struct apple_rtkit_ops *ops;
@@ -46,9 +54,17 @@ struct apple_rtkit {
 
 	struct completion epmap_completion;
 	struct completion coreanalytics_completion;
+	struct completion ioreport_completion;
 	struct completion iop_pwr_ack_completion;
 	struct completion ap_pwr_ack_completion;
 	struct completion strict_idle_done;
+
+	/* Serializes IOReport snapshot requests and shared buffer reads. */
+	struct mutex ioreport_lock;
+	/* Serializes ioreport_state transitions and ioreport_completion. */
+	spinlock_t ioreport_state_lock;
+	enum apple_rtkit_ioreport_state ioreport_state;
+	unsigned int ioreport_timeout_ms;
 	bool strict_idle_waiting, strict_idle_poisoned, strict_retained_buffers;
 	/* Firmware 27 sleep callbacks accepted, including queued work and reply ACKs. */
 	atomic_t v27_jobs;
@@ -58,9 +74,13 @@ struct apple_rtkit {
 	int version;
 	/* How long to wait for each handshake reply from the co-processor. */
 	unsigned int handshake_timeout_ms;
+	/* With handshake_deadline_set, no handshake wait runs past this (jiffies). */
+	unsigned long handshake_deadline;
+	bool handshake_deadline_set;
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
+	bool pwrgate_wake_pending;
 	bool crashed;
 	bool shutting_down;
 	/*
@@ -69,7 +89,10 @@ struct apple_rtkit {
 	 * hand out kdebug buffers, and poll the mailbox while waiting.
 	 */
 	bool sync_syslog_ack;
-	/* Echo each OSLOG channel-0 counter, as macOS does. */
+	/*
+	 * Echo each OSLOG channel-0 counter, as macOS does. On unless the node has
+	 * apple,sync-syslog-ack or the client turned it off; off drops the counters.
+	 */
 	bool oslog_echo;
 	/* A counter queued for the receive work and not yet echoed. */
 	u64 oslog_owed;
@@ -80,6 +103,12 @@ struct apple_rtkit {
 	u8 polled_ep;
 	u64 polled_mask, polled_want;
 	bool polled_matched;
+	/*
+	 * Echoes owed while polling with the send FIFO full, oldest first, and the
+	 * error that lost one. Filled by the receive callback, drained by the wait.
+	 */
+	DECLARE_KFIFO(polled_echoes, struct apple_mbox_msg, 32);
+	int polled_echo_err;
 	/* Device interrupts are off: poll the mailbox while waiting. */
 	bool poll_waits;
 	/* The firmware is restarting with its buffers and rings still in place. */
@@ -139,7 +168,6 @@ struct apple_rtkit {
 	bool crashlog_inherited;
 	/* The crash log buffer is the firmware's own, mapped here when it crashed. */
 	bool crashlog_placed;
-	bool oslog_inherited;
 
 	/* A crash reported before the crashlog buffer was mapped: the log is
 	 * read once the co-processor has written it. */

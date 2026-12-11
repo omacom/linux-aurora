@@ -39,11 +39,14 @@
 
 	dcpext0_dart: iommu@286340000 {
 		compatible = "apple,t8132-dart", "apple,t8110-dart";
-		reg = <0x2 0x86340000 0x0 0x20000>;
+		reg = <0x2 0x86340000 0x0 0x20000>,
+		      <0x3 0x8079c240 0x0 0x4>;
+		reg-names = "dart", "gapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 750 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 5>;
 		power-domains = <&ps_dispext0_cpu>;
 		status = "disabled";
 	};
@@ -55,6 +58,7 @@
 		interrupts = <AIC_IRQ 750 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 4>;
 		power-domains = <&ps_dispext0_cpu>;
 		status = "disabled";
 	};
@@ -73,10 +77,12 @@
 		mboxes = <&dcpext0_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext0_dart 23>;
+		apple,hdcp-channels = <7 8>;
 		power-domains = <&ps_dispext0_cpu>;
 		dma-noncoherent;
 		apple,dcp-index = <1>;
 		apple,bw-scratch = <&pmgr_dcpext 0 4 0>;
+		apple,display-power = <&dcp_power>;
 		status = "disabled";
 
 		dcpext0_piodma: piodma {
@@ -114,11 +120,14 @@
 
 	dcpext1_dart: iommu@48a340000 {
 		compatible = "apple,t8132-dart", "apple,t8110-dart";
-		reg = <0x4 0x8a340000 0x0 0x20000>;
+		reg = <0x4 0x8a340000 0x0 0x20000>,
+		      <0x3 0x8079c880 0x0 0x4>;
+		reg-names = "dart", "gapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 824 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 30>;
 		power-domains = <&ps_dispext1_cpu>;
 		status = "disabled";
 	};
@@ -130,6 +139,7 @@
 		interrupts = <AIC_IRQ 824 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 29>;
 		power-domains = <&ps_dispext1_cpu>;
 		status = "disabled";
 	};
@@ -148,10 +158,12 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
+		apple,hdcp-channels = <9 10>;
 		power-domains = <&ps_dispext1_cpu>;
 		dma-noncoherent;
 		apple,dcp-index = <2>;
 		apple,bw-scratch = <&pmgr_dcpext 1 4 0>;
+		apple,display-power = <&dcp_power>;
 		status = "disabled";
 
 		dcpext1_piodma: piodma {
@@ -160,4 +172,44 @@
 			status = "disabled";
 		};
 	};
+};
+
+/*
+ * External DCP silicon power-state properties shared by every T8132 board:
+ * firmware-owned and consumer-switched, with the bus-bridge link word in each
+ * external DCP's disp-3 window (reg 4 + 0x800104) and the macOS retention
+ * workaround words. Status stays owned by each board's PMGR policy.
+ */
+&ps_dispext0_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext0 4 0x800104>;
+};
+
+&ps_dispext0_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_dispext0_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
+};
+
+&ps_dispext1_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext1 4 0x800104>;
+};
+
+&ps_dispext1_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_dispext1_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
 };

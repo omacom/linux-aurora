@@ -27,10 +27,23 @@ struct ane_h16_preload_cell {
  * DATA. Adding a firmware build is a new rule, not new code. @text_size and
  * @data_size are the preload sizes the rule was made for; 0 means
  * ANE_H16_PRELOAD_TEXT_SIZE and ANE_H16_PRELOAD_DATA_SIZE.
+ *
+ * A rule computed from the firmware image instead names the whole patchbay
+ * block (@patchbay_start up to @patchbay_end) in place of @cells: every
+ * record value in it is normalized to zero, and the records must frame the
+ * block exactly. @text_zero_start up to @text_zero_end is the TEXT range the
+ * bootloader fills (the environment sections), normalized to zero; an empty
+ * range keeps all of TEXT in the identity. With those, the iBoot-filled
+ * values (board and boot data) drop out and one digest names the build on
+ * every board.
  */
 struct ane_h16_preload_rule {
 	const struct ane_h16_preload_cell *cells;
 	unsigned int cell_count;
+	u32 patchbay_start;
+	u32 patchbay_end;
+	u32 text_zero_start;
+	u32 text_zero_end;
 	u32 zero_start;
 	u32 zero_end;
 	u32 text_size;

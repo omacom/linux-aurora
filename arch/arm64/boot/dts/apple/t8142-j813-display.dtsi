@@ -55,6 +55,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
+		apple,hdcp-channels = <5 6>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2",
 			    "disp-3", "disp-4", "iop-vbar";
 		reg = <2 0x86e00000 0 0x4000>,
@@ -68,6 +69,8 @@
 		apple,bw-doorbell = <&pmgr_dcp 1 6>;
 		/* Scan out the primary plane on IOMFB surface 2. */
 		apple,iomfb-surfaces = <0 0 1 0>;
+		/* Software camera indicator on surface 3, above primary slot 2. */
+		apple,camera-indicator-surface = <3>;
 		/*
 		 * clkref is the clock the 26.x firmware paths use. Firmware 27
 		 * (DCP_FIRMWARE_V_27_0) asks for its provider clocks by index into

@@ -82,6 +82,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5>;
+		apple,hdcp-channels = <5 6>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
 			    "disp-4", "disp-5", "iop-vbar";
 		reg = <0x2 0x8ec00000 0x0 0x4000>,
@@ -101,6 +102,20 @@
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x908>;
 		/* The 14.x firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
+		apple,display-power = <&dcp_power>;
+		/*
+		 * Firmware 27.2 internal DCP sleep ABI (A534, A550, A534,
+		 * A464, A537), matching t8122-j613-j615.dtsi; firmware 14.7
+		 * and 26.6 paths are unaffected (gated on the 27.2 method
+		 * table).
+		 */
+		apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+		apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+		apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+		apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+							   0x01 0x00 0x00 0x00>;
+		apple,panel-video-open-delay-us = <10000>;
+		apple,panel-hdcp-open-arg = <3>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -116,6 +131,17 @@
 		reg = <0x2 0xd03d0000 0x0 0x4000>;
 		reg-names = "dcp-fw-pmgr";
 		#apple,bw-scratch-cells = <3>;
+	};
+
+	/*
+	 * Display power gates and PMGR power states for DCP and DCPext sleep
+	 * (DISP_CPU/FE/SYS and DISPEXT_CPU/FE/SYS).
+	 */
+	dcp_power: display-power@2d0724000 {
+		compatible = "apple,t8122-display-power";
+		reg = <0x2 0xd0724000 0x0 0x1000>,
+		      <0x2 0xd0700000 0x0 0x14000>;
+		reg-names = "pwrgate", "ps";
 	};
 
 	/*
@@ -166,6 +192,7 @@
 		mboxes = <&dcpext_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext_dart 5>;
+		apple,hdcp-channels = <7 8>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
 			    "disp-4";
 		reg = <0x3 0x1ac00000 0x0 0x4000>,
@@ -181,6 +208,7 @@
 		clocks = <&clk_dispext0>;
 		/* Its first mode set completes only with this PMP request. */
 		apple,pmp-report = <&pmp_report_dispext>;
+		apple,display-power = <&dcp_power>;
 		apple,dcp-index = <1>;
 		status = "disabled";
 

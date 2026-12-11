@@ -21,6 +21,15 @@
 	model = "Apple MacBook Air (15-inch, M4, 2025)";
 
 	/*
+	 * Without U-Boot (stage 1 -> aura -> Linux), iBoot leaves the
+	 * J715's MTP stopped, as on the J604, so the loader programs its DART
+	 * filter as for a halted consumer and Linux cold-starts it.
+	 */
+	chosen {
+		linux-enablement-mac,dapf-halted-handoff = "/arm-io/mtp";
+	};
+
+	/*
 	 * The AOP firmware runs the stream (MCA cluster 0, one serializer for
 	 * the six amps); macaudio's J715 variant links the AOP audio
 	 * component's speaker back-end (DAI 3) to them. The codecs are listed in
@@ -72,7 +81,21 @@
 	model = "MacBook Air J715 Jack";
 };
 
+/*
+ * The cold-started MTP runs on DART stream 0, as on the J604, instead of
+ * the stream 1 the J713's running MTP is handed over on.
+ */
+&mtp_dart {
+	apple,remap-streams = <1 0>, <2 0>, <3 0>;
+};
+
+&mtp {
+	iommus = <&mtp_dart 0>;
+};
+
 &mtp_hid {
+	iommus = <&mtp_dart 0>;
+
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j715.bin";
 	};
@@ -90,6 +113,12 @@
 &aop_audio {
 	apple,chassis-name = "J715";
 	apple,machine-kind = "MacBook Air";
+	/*
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
+	 */
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -195,6 +224,8 @@
  * between the two PHYs.
  */
 &atcphy0 {
+	/* As on the J713 (t8132-j713.dts): both ports run DisplayPort alt mode. */
+	apple,dp-alt-mode;
 	apple,tunable-cio-common =
 		<0x800 0x3f0000 0x230000>,
 		<0x2224 0xc00 0x800>,
@@ -220,6 +251,7 @@
 };
 
 &atcphy1 {
+	apple,dp-alt-mode;
 	apple,tunable-cio-common =
 		<0x800 0x3f0000 0x230000>,
 		<0x2224 0xc00 0x800>,
@@ -251,5 +283,15 @@
 &dcp {
 	apple,panel-width-mm = <327>;
 	apple,panel-height-mm = <211>;
+
+	panel: panel {
+		compatible = "apple,panel-j715", "apple,panel";
+		/* 2880x1864 at 224 ppi; 64 notch rows above the desktop. */
+		width-mm = <327>;
+		height-mm = <211>;
+		adj-height-mm = <204>;
+		apple,max-brightness = <500>;
+	};
 };
 
+#include "macbook-air-15-camera-cutout.dtsi"

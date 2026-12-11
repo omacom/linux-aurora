@@ -296,9 +296,10 @@
 &aop {
 	aop_audio: audio {
 		compatible = "apple,t8142-aop-audio", "apple,t8152-aop-audio";
-		/* The microphone card's name: AppleJ813HPAI. */
+		/* The microphone card's id: AppleJ813Mic. */
 		apple,chassis-name = "J813";
 		apple,machine-kind = "MacBook Air";
+		apple,speaker-amps = <4>;
 		/* hpai: leap-s RX0 (Linux channel 1, odd = DEV_TO_MEM). */
 		dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
 		       <&admac_base_ns 0>, <&admac_base_ns 1>,
@@ -360,3 +361,5 @@
 		};
 	};
 };
+
+/* The array waits for the display indicator; no low-power capture PCM here. */

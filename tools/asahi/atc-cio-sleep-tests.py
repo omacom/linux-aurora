@@ -44,6 +44,10 @@ def main():
                                              'for (unsigned int i = 0; i < 2; i++) {\n\t\t\t\tatcphy->tunnel_dpin_rate[i]'),
         'no-clock-restart-after-failed-stop': ('if (s->clock_users && atcphy_cio_restart_clocks(atcphy, s))',
                                                'if (false)'),
+        'admit-unplanned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !atcphy->cio_sleep_planned)',
+                                   'false'),
+        'drop-s2idle-plan': ('WRITE_ONCE(atcphy->cio_sleep_planned, planned);',
+                             'WRITE_ONCE(atcphy->cio_sleep_planned, false && planned);'),
     }
     variants = {'real': methods}
     for name, (old, new) in mutations.items():

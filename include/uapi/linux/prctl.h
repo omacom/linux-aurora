@@ -517,4 +517,18 @@ struct prctl_mm_map {
 # define PR_AURORA_AMX_AVAILABLE	0
 # define PR_AURORA_AMX_IN_USE		1
 
+/*
+ * Aurora-reserved downstream prctl (0x7F1DBB0, arm64): opt the calling native
+ * 64-bit process into having the kernel maintain the current logical CPU index
+ * in TPIDRRO_EL0 and report availability.
+ *
+ * Off by default: tasks that have not called PR_GET_TPIDRRO_CPU observe 0 in
+ * TPIDRRO_EL0. Calling prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0) enables
+ * TPIDRRO_EL0 CPU-index maintenance for the calling process (inherited across
+ * fork/clone and cleared on execve) and returns 1 for native 64-bit tasks,
+ * 0 for compat 32-bit tasks (which keep their TLS pointer in TPIDRRO_EL0), or
+ * -EINVAL on unsupported kernels/architectures or non-zero arguments.
+ */
+#define PR_GET_TPIDRRO_CPU		0x7F1DBB0
+
 #endif /* _LINUX_PRCTL_H */

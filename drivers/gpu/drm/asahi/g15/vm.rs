@@ -245,19 +245,12 @@ impl Registry {
         vm: &mmu::Vm,
         aliases: KVec<ClientAlias>,
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
-        let mut mappings = KVec::with_capacity(aliases.len(), GFP_KERNEL)?;
-        for alias in aliases {
-            mappings.push(
-                vm.map_at(
-                    alias.gva,
-                    alias.size,
-                    &alias.gem,
-                    mmu::Prot::from_pte(alias.leaf),
-                    false,
-                )?,
-                GFP_KERNEL,
-            )?;
+        let mut maps = KVec::with_capacity(aliases.len(), GFP_KERNEL)?;
+        for alias in aliases.iter() {
+            let prot = mmu::Prot::from_pte(alias.leaf);
+            maps.push((alias.gva, alias.size, &*alias.gem, prot), GFP_KERNEL)?;
         }
+        let mappings = vm.map_at_many(&maps)?;
         let ranges = reserved_ranges();
         let mut reserved = KVec::with_capacity(ranges.len(), GFP_KERNEL)?;
         for range in ranges {

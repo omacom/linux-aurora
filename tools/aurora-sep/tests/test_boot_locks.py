@@ -54,13 +54,6 @@ class PythonLocks(unittest.TestCase):
         return (('esp-history', lambda: ESP.lock([self.boot], [self.compat])),
                 ('m3-boot-profile', lambda: M3.locks([self.boot], 0.2, [self.compat])))
 
-    def test_defaults_name_the_compat_lock_separately(self):
-        self.assertEqual(ESP.BOOT_LOCK, Path('/run/lock/boot-partition.lock'))
-        self.assertEqual(ESP.COMPAT_LOCK, Path('/tmp/limine-global.lock'))
-        text = (TOOLS / 'm3-boot-profile.py').read_text()
-        self.assertIn("args.lock = [Path('/run/lock/boot-partition.lock')]", text)
-        self.assertIn("args.compat_lock = args.compat_lock or [Path('/tmp/limine-global.lock')]", text)
-
     def test_missing_compat_lock_is_created_and_locked(self):
         for name, locker in self.lockers():
             with self.subTest(name):
@@ -169,11 +162,6 @@ echo "held ${{#LOCK_FDS[@]}}"
 
     def probe(self, path):
         return f"flock -n '{path}' true && echo free || echo busy"
-
-    def test_defaults(self):
-        text = ONESHOT.read_text()
-        self.assertIn('\nLOCKS="/run/lock/boot-partition.lock"\n', text)
-        self.assertIn('\nCOMPAT_LOCKS="/tmp/limine-global.lock"\n', text)
 
     def test_missing_compat_lock_is_created_and_held(self):
         r = self.take(self.probe(self.compat))

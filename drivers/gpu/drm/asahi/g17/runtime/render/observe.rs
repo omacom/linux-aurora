@@ -7,6 +7,28 @@ use super::super::DeferredBatch;
 use core::sync::atomic::Ordering;
 use kernel::{prelude::*, sync::Arc};
 
+/// Grace window (ns) a latched fragment `event_masks` bit stays live before an unprogressed
+/// observation clears it: covers ten 50 us rescan ticks so lagged memory stamps or coalesced
+/// completions are never dropped while preventing a perpetual 20 kHz rescan storm.
+pub(in crate::g17::runtime) const RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;
+
+/// Whether a render pair's retained `event_masks` should be cleared after an observation check
+/// finds no ready packet: clears immediately once empty, or once the fragment completion's grace
+/// window has elapsed without an active stamp wait.
+pub(in crate::g17::runtime) fn should_clear_render_event_masks(
+    empty: bool,
+    waiting: bool,
+    noted: bool,
+    event_noted_ns: u64,
+    now_ns: u64,
+) -> bool {
+    empty
+        || (!waiting
+            && noted
+            && event_noted_ns != 0
+            && now_ns.saturating_sub(event_noted_ns) >= RENDER_EVENT_MASK_GRACE_NS)
+}
+
 /// Outcome of attempting single-lock steady-state render completion in `runtime_event_turn()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::g17::runtime) enum FastRenderOutcome {
@@ -27,7 +49,10 @@ impl crate::g17::Firmware {
     /// Whether `observe_renders` has any deferred settlement or in-flight render observation
     /// pending. Pure compute passes can skip dropping and re-acquiring the device mutex when false.
     pub(in crate::g17) fn render_observation_needed(&self) -> bool {
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };
@@ -62,8 +87,17 @@ impl crate::g17::Firmware {
         if self.recovery.pending() {
             return Ok(None);
         }
+        let mut mask = self.queues.render.populated_in(start, end);
+        if mask == 0 {
+            return Ok(None);
+        }
         let state = crate::g17::recovery::Memory::recovery_state(&self.init)?;
-        for slot in start..end.min(self.queues.render.entries.len()) {
+        if state != 0 {
+            return Ok(None);
+        }
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };
@@ -74,10 +108,8 @@ impl crate::g17::Firmware {
                 continue;
             };
             let qids = pair.qids();
-            if !pair.published_in_flight()
-                || (!crate::g17::queue::render::completion_noted(qids, entry.event_masks)
-                    && !pair.stamp_waiting())
-            {
+            let noted = crate::g17::queue::render::completion_noted(qids, entry.event_masks);
+            if !pair.published_in_flight() || (!noted && !pair.stamp_waiting()) {
                 continue;
             }
             let stamps = [
@@ -90,12 +122,17 @@ impl crate::g17::Firmware {
             }
             // The stamps gate this pair out. If its front executed and was consumed anyway, the
             // stamps may never move: after the bound, observe it and retire it on its record.
-            let pair = self.queues.render.entries[slot]
-                .as_mut()
-                .and_then(|entry| entry.pair.as_mut())
-                .ok_or(EIO)?;
-            if pair.note_stamp_wait(stamps, state, crate::g17::now_ns())? {
+            let entry = self.queues.render.entries[slot].as_mut().ok_or(EIO)?;
+            let pair = entry.pair.as_mut().ok_or(EIO)?;
+            let now = crate::g17::now_ns();
+            if pair.note_stamp_wait(stamps, state, now)? {
                 return Ok(Some(slot));
+            }
+            let empty = !pair.in_flight();
+            let waiting = pair.stamp_waiting();
+            if should_clear_render_event_masks(empty, waiting, noted, entry.event_noted_ns, now) {
+                entry.event_masks = [0; 2];
+                entry.event_noted_ns = 0;
             }
         }
         Ok(None)
@@ -130,7 +167,10 @@ impl crate::g17::Firmware {
         let _ = self.queues.retain_render_completions(masks);
         // Returned preparers can have deferred a VM failure or timeout.
         // Only this full worker collector runs their final observations.
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             if self.queues.render.entries[slot]
                 .as_ref()
                 .is_some_and(|entry| {
@@ -193,7 +233,10 @@ impl crate::g17::Firmware {
         {
             return Ok(FastRenderOutcome::Fallback);
         }
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };
@@ -254,7 +297,9 @@ impl crate::g17::Firmware {
                 .as_ref()
                 .is_some_and(|pair| !pair.in_flight())
             {
-                self.queues.render.entry_mut(slot as u8)?.event_masks = [0; 2];
+                let entry = self.queues.render.entry_mut(slot as u8)?;
+                entry.event_masks = [0; 2];
+                entry.event_noted_ns = 0;
             }
             if !progressed
                 || missed
@@ -292,7 +337,7 @@ impl crate::g17::Shared {
             deferred.finish();
         }
         let mut cursor = 1;
-        let mut remaining = crate::hw::t8140::queues::RENDER_DEPTH;
+        let mut remaining = crate::hw::t8140::queues::RENDER_DEPTH_MAX;
         let mut retries = 0;
         loop {
             let epoch = match self.preparations.try_enter() {
@@ -316,7 +361,7 @@ impl crate::g17::Shared {
                 break;
             };
             if slot != cursor {
-                remaining = crate::hw::t8140::queues::RENDER_DEPTH;
+                remaining = crate::hw::t8140::queues::RENDER_DEPTH_MAX;
                 retries = 0;
             }
             let observed = firmware.queues.render.entries[slot]
@@ -360,7 +405,9 @@ impl crate::g17::Shared {
                     .as_ref()
                     .is_some_and(|pair| !pair.in_flight())
                 {
-                    firmware.queues.render.entry_mut(slot as u8)?.event_masks = [0; 2];
+                    let entry = firmware.queues.render.entry_mut(slot as u8)?;
+                    entry.event_masks = [0; 2];
+                    entry.event_noted_ns = 0;
                 }
                 Ok(progressed)
             })();
@@ -376,7 +423,7 @@ impl crate::g17::Shared {
                 cursor = if retries >= 2 { slot + 1 } else { slot };
             }
             if cursor != slot {
-                remaining = crate::hw::t8140::queues::RENDER_DEPTH;
+                remaining = crate::hw::t8140::queues::RENDER_DEPTH_MAX;
                 retries = 0;
             }
         }

@@ -76,19 +76,11 @@
 	adj-height-mm = <216>;
 };
 
+#include "t6000-j314-j316-sleep.dtsi"
+
 &aop_audio {
 	apple,chassis-name = "J316";
 	apple,machine-kind = "MacBook Pro";
-};
-
-&aop {
-	accel {
-		compatible = "apple,t6000-aop-accel", "apple,aop-accel";
-	};
-
-	gyro {
-		compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
-	};
 };
 
 &nub_spmi1 {
@@ -100,55 +92,21 @@
 	};
 };
 
-&clvr_spmi0 {
-	pmic@f {
-		compatible = "apple,monaco-pmic", "apple,spmi-nvmem";
-		reg = <0xf SPMI_USID>;
-		read-only;
-		status = "disabled";
-	};
-};
-
-&clvr_spmi1 {
-	pmic@f {
-		compatible = "apple,monaco-pmic", "apple,spmi-nvmem";
-		reg = <0xf SPMI_USID>;
-		read-only;
-		status = "disabled";
-	};
-};
-
-&clvr_spmi2 {
-	pmic@f {
-		compatible = "apple,monaco-pmic", "apple,spmi-nvmem";
-		reg = <0xf SPMI_USID>;
-		read-only;
-		status = "disabled";
-	};
-};
-
 &sound {
 	compatible = "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J316";
 };
 
-/*
- * NFC controller (Stockholm): identified once, then kept off. VEN is SMC
- * GPIO gP0f with output template 0x00800000, from the function-enable
- * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm in the J316s
- * platform device tree, the same line and template as on the J413.
- */
-&smc_gpio {
-	apple,output-templates = <0xf 0x00800000>;
+&dcp {
+	apple,camera-indicator-surface = <3>;
 };
 
-&aop_spmi1 {
-	status = "okay";
+&isp {
 };
 
-&stockholm {
-	interrupt-names = "event0", "event1", "event2", "error",
-			  "event4", "host-wake", "data-ready";
-	enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-	status = "okay";
+/* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
+&apciec3_piodma {
+	status = "disabled";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

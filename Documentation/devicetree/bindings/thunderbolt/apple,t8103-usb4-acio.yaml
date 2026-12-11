@@ -32,6 +32,9 @@ properties:
       - const: apple,t8142-usb4-acio
       - const: apple,t8152-usb4-acio
       - const: apple,t6040-usb4-acio
+      - items:
+          - const: apple,t6032-usb4-acio
+          - const: apple,t6040-usb4-acio
       - const: apple,t6050-usb4-acio
       - items:
           - enum:
@@ -53,7 +56,7 @@ properties:
           PCIe adapter configuration space of the USB4 router. Present where
           the root complex exposes the adapter separately, so that the tunnel
           can be configured before a PCIe-C link is brought up.
-      - description: MxWrap co-processor control registers, on T8132, T8142 and T6050
+      - description: MxWrap co-processor control registers, on T6030, T8122, T8132, T8142 and T6050
       - description: PCIe router AP firmware registers, on T8142 and T6050
 
   reg-names:
@@ -117,6 +120,14 @@ properties:
       apple,pcie-tunnel is present, the domain after them powers its PCIe-C
       controller and is enabled only after the USB4 PCIe tunnel is active.
 
+  post-init-providers:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 4
+    description:
+      Power-domain suppliers managed explicitly by the router, rather than
+      required before it can probe, to break their initialization dependency
+      cycle. On J613 these are the four power domains listed above.
+
   thunderbolt-switch:
     type: boolean
     description:
@@ -133,7 +144,9 @@ properties:
     description:
       The Type-C PHY whose lanes carry the router's CIO link. A host that
       power-cycles the router for a deep sleep takes the PHY through the
-      sleep with it.
+      sleep with it. On T6040 this is the PHY's USB2 phy, without a name. The
+      router tells it when it runs and when it carries USB3 for the port's USB
+      controller.
 
   phy-names:
     const: cio

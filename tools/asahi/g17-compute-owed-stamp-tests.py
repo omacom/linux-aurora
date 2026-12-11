@@ -52,6 +52,7 @@ def line(source, prefix):
 def fixture():
     retirement = (G17 / 'queue/compute/retirement.rs').read_text()
     compute = (G17 / 'queue/compute.rs').read_text()
+    exit = (G17 / 'queue/compute/exit.rs').read_text()
     control = (G17 / 'runtime/compute_control.rs').read_text()
     timeout = (G17 / 'timeout.rs').read_text()
     depth = re.search(r'pub\(crate\) const COMPUTE_DEPTH: usize = (\d+);',
@@ -80,7 +81,9 @@ def fixture():
         'pub(crate) fn quarantine(', 'pub(crate) fn retire(', 'fn classify_unexecuted(',
         'pub(crate) fn owns_packet(', 'pub(crate) fn retired_held(',
         'pub(crate) fn expire_stamp_wait(', 'pub(crate) fn timeout(',
-        'pub(crate) fn can_classify_timeout('])
+        'pub(crate) fn can_classify_timeout(', 'pub(crate) fn forfeit_head(',
+        'pub(crate) fn note_pending_failed(', 'fn clear_owner(',
+        'pub(crate) fn classify(']) + '\n' + item(exit, 'pub(crate) fn timed_out(')
     pairs = (G17 / 'pairs.rs').read_text()
     hz = re.search(r'pub\(crate\) const COMMAND_TIMESTAMP_HZ: u64 = ([0-9_]+);',
                    (ROOT / 'hw/t8140.rs').read_text()).group(1)
@@ -126,9 +129,9 @@ mod g17 {
 ''' + timeout + r'''
     }
     pub(crate) mod recovery {
-        pub(crate) fn note_retired() {}
+        pub(crate) fn note_retired(_published: u64) {}
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Class { Spared, Guilty }
+        pub(crate) enum Class { Spared, Guilty, Forfeited }
     }
     pub(crate) mod trace {
         pub(crate) const COMPUTE: u8 = 1;
@@ -136,6 +139,7 @@ mod g17 {
     }
     pub(crate) mod job {
         pub(crate) trait Backend { fn fail_vm(&self, error: crate::Error); }
+        pub(crate) fn fence_status(fence: &crate::CompletionFence) -> i32 { fence.0.get() }
     }
     pub(crate) mod pairs {
 ''' + gate + r'''
@@ -160,25 +164,38 @@ pub struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     fn with_capacity(capacity: usize, _: Flags) -> Result<Self> { Ok(Self(Vec::with_capacity(capacity))) }
     fn push_within_capacity(&mut self, value: T) -> std::result::Result<(), T> { self.0.push(value); Ok(()) }
+    fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
 }
 impl<T> Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
 impl<T> DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
 
+/// A completion fence: 0 until it signals, then 1 or a negative error.
+#[derive(Clone)]
+pub struct CompletionFence(std::rc::Rc<Cell<i32>>);
 pub struct VmStatus;
 pub struct Completion {
     result: RefCell<Option<Result<[u64; 4]>>>,
+    fence: CompletionFence,
     class: Cell<Option<recovery::Class>>,
     status: Arc<VmStatus>,
 }
 impl Completion {
-    fn new() -> Self { Self { result: RefCell::new(None), class: Cell::new(None), status: Arc::new(VmStatus) } }
+    fn new() -> Self {
+        Self { result: RefCell::new(None), fence: CompletionFence(Default::default()), class: Cell::new(None),
+            status: Arc::new(VmStatus) }
+    }
+    fn fence(&self) -> CompletionFence { self.fence.clone() }
     /// The first result signals the fence; later ones change nothing.
     fn signal(&self, result: Result<[u64; 4]>) {
         let mut slot = self.result.borrow_mut();
-        if slot.is_none() { *slot = Some(result); }
+        if slot.is_none() {
+            *slot = Some(result);
+            self.fence.0.set(result.map_or_else(|error| error.0, |_| 1));
+        }
     }
     fn spared(&self) -> bool { self.class.get() == Some(recovery::Class::Spared) }
     fn guilty(&self) -> bool { self.class.get() == Some(recovery::Class::Guilty) }
+    fn forfeited(&self) -> bool { self.class.get() == Some(recovery::Class::Forfeited) }
     fn classify(&self, class: recovery::Class) { self.class.set(Some(class)); }
     fn status(&self) -> &Arc<VmStatus> { &self.status }
 }
@@ -206,12 +223,19 @@ impl DeferredBatch {
 pub struct Vm(u64);
 impl Vm { fn id(&self) -> u64 { self.0 } }
 pub struct Context { vm: Vm }
-impl Context { fn vm(&self) -> &Vm { &self.vm } }
+impl Context { fn vm(&self) -> &Vm { &self.vm } fn kill_pending(&self) -> bool { false } }
 pub struct Order { sequence: u64 }
-pub struct Packet { completion: Arc<Completion>, order: Order, context: Context }
+pub struct Packet {
+    completion: Arc<Completion>, order: Order, context: Context, forfeited: Cell<bool>,
+    producers: Cell<Result>,
+}
 impl Packet {
-    fn check_firmware_producers(&self) -> Result { Ok(()) }
+    fn check_firmware_producers(&self) -> Result { self.producers.get() }
     fn within_allowance(&self, _: u64) -> bool { false }
+    fn forfeit_allowance(&self) -> bool { !self.forfeited.replace(true) }
+    fn allowance_forfeited(&self) -> bool { self.forfeited.get() }
+    fn note_first_excuse(&self, _: u64) {}
+    fn first_excuse(&self) -> u64 { 0 }
 }
 pub struct WorkStateLease { drained: Cell<bool> }
 impl WorkStateLease { fn drained(&self) -> Result<bool> { Ok(self.drained.get()) } }
@@ -252,18 +276,19 @@ pub struct Queue {
     terminal: Option<(Arc<VmStatus>, Error)>,
     fault_stamp: Option<u32>,
     timed_out_at: u64,
+    exit: Option<()>,
+    channel_index: u8,
+    pending_failed: KVec<(u64, CompletionFence)>,
+    newest_work: Option<()>,
 }
 impl Queue {
     fn qid(&self) -> u8 { 28 }
+    fn stores_due(&self) -> Option<bool> { None }
     fn owner(&self) -> Option<u64> { self.owner }
     fn retire_configuration(&mut self, _: u64) -> Result { Ok(()) }
     fn valid_ticket(&self, _: &Active, _: &Ticket) -> Result { Ok(()) }
     fn qos_owner(&self) -> qos::Owner { qos::Owner }
-    fn classify(&self, _: &dyn Fn(&Arc<VmStatus>) -> recovery::Class) {}
-    fn clear_owner(&mut self, stamp_released_at: bool) {
-        self.owner = None;
-        if stamp_released_at { self.released_at = now_ns(); }
-    }
+    fn clear_binding_note(&mut self) {}
 ''' + queue + r'''
 }
 
@@ -287,6 +312,15 @@ impl Queues {
     /// Other VMs' heads, as render pairs and other queues give them.
     fn render_timeout_heads(&self) -> impl Iterator<Item = g17::timeout::Head> + '_ {
         self.render.iter().copied()
+    }
+    fn forfeit_blocker(&self, verdict: &g17::timeout::Verdict, excuse: g17::timeout::Excuse,
+        first: u64) -> Option<g17::timeout::Head> {
+        let computes: Vec<_> = self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+            .filter_map(|queue| queue.timeout_head()).collect();
+        let blocker = verdict.forfeits(excuse, first,
+            Iterator::chain(self.render_timeout_heads(), computes.into_iter()))?;
+        self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.forfeit_head(blocker)).then_some(blocker)
     }
 }
 pub struct Init;
@@ -334,13 +368,15 @@ mod owed {
             spared_deferred: false, awaiting_witness: false, retire_pending: false, last_end: 0,
             previous: None, submitted: 0, retirement_ready: true, released: false, owner: Some(OWNER),
             released_at: 0, heavy_run: 0, terminal: None, fault_stamp: None, timed_out_at: 0,
+            exit: None, channel_index: 0, pending_failed: KVec(Vec::new()), newest_work: None,
         }
     }
 
     /// Publishes the command of kick `kick`; `drained`: the rest of its ioctl completed.
     fn publish(queue: &mut Queue, kick: u64, drained: bool) -> Arc<Packet> {
         let packet = Arc::new(Packet { completion: Arc::new(Completion::new()),
-            order: Order { sequence: kick }, context: Context { vm: Vm(70) } });
+            order: Order { sequence: kick }, context: Context { vm: Vm(70) }, forfeited: Cell::new(false),
+            producers: Cell::new(Ok(())) });
         let ticket = Ticket { owner: OWNER, submission: kick, context_id: 1, qid: 28,
             descriptor: 0x1000 + kick, work_node: 0x2000, kick, ordinal: kick as u32,
             item_producer: 4, item_count: 64, epoch: EPOCH };
@@ -430,7 +466,10 @@ mod owed {
         });
         scan(&b);
         assert!(result(&p4).is_some());
-        with_queue(&b, |q| assert_eq!(q.heavy_run, 0, "a short kick closes the gate"));
+        with_queue(&b, |q| {
+            assert_eq!(q.heavy_run, 1, "a short kick decays the heavy run by one");
+            assert!(!g17::pairs::sustained(q.heavy_run), "decaying below threshold closes the gate");
+        });
     }
 
     #[test]
@@ -540,7 +579,7 @@ mod owed {
         let b = backend(q, vec![]);
         assert_eq!(b.defer_compute_timeout(&p, 0, 0), Decision::Own);
         // Behind another VM's older failed work: deferred for the grace, then its own.
-        let failed = Head { vm: 5, published: 0x01, finished: false, failed: true, excused: false };
+        let failed = Head { vm: 5, published: 0x01, finished: false, failed: true, excused: false, kill_pending: false };
         let mut q = queue(false);
         let p = publish(&mut q, 0x10, true);
         let b = backend(q, vec![failed]);
@@ -566,13 +605,52 @@ mod owed {
     }
 
     #[test]
+    fn a_forfeited_blocker_is_failed_and_killed_on_timeout() {
+        // Another VM's waiting job took the rest of this command's allowance: its next expiry
+        // fails it as its own. It is classed as forfeited, not spared, so its VM fails and on
+        // M5 the open timeout kill applies (timed_out), as for any command past its allowance.
+        for m5 in [true, false] {
+            let mut q = queue(m5);
+            let p = publish(&mut q, 0x10, true);
+            let p2 = publish(&mut q, 0x11, true);
+            let b = backend(q, vec![]);
+            assert!(p.forfeit_allowance() && !p.forfeit_allowance(), "a forfeit is taken once");
+            assert_eq!(b.defer_compute_timeout(&p, 0, 0), Decision::Own);
+            assert_eq!(class(&p), Some(recovery::Class::Forfeited), "m5 {m5}");
+            assert_eq!(class(&p2), Some(recovery::Class::Forfeited), "the queue's active set");
+            assert_eq!(b.timeout_compute(&p), Ok(()));
+            assert_eq!(result(&p), Some(Err(ETIMEDOUT)));
+            assert_eq!(result(&p2), Some(Err(ETIMEDOUT)));
+            assert_eq!(b.failed.get(), Some(ETIMEDOUT), "its VM fails, as past its allowance");
+            with_queue(&b, |q| {
+                assert!(q.quarantined && !q.spared_quarantine, "not a spared quarantine");
+                assert_eq!(q.timed_out(), m5, "M5 kills it on timeout");
+            });
+        }
+        // Without a forfeit the same expiry leaves the command unclassified, as before.
+        let mut q = queue(true);
+        let p = publish(&mut q, 0x10, true);
+        let b = backend(q, vec![]);
+        assert_eq!(b.defer_compute_timeout(&p, 0, 0), Decision::Own);
+        assert_eq!(class(&p), None);
+        // Spared work, by contrast, keeps its VM and is never killed: the forfeit must not be.
+        let mut q = queue(true);
+        let p = publish(&mut q, 0x10, true);
+        let b = backend(q, vec![]);
+        with_queue(&b, |q| q.classify(&|_| recovery::Class::Spared));
+        assert_eq!(b.timeout_compute(&p), Ok(()));
+        assert_eq!(b.failed.get(), None);
+        with_queue(&b, |q| assert!(q.spared_quarantine && !q.timed_out()));
+    }
+
+    #[test]
     fn a_watchdog_behind_retired_commands_weighs_its_own_command() {
         let mut q = queue(false);
         let p1 = publish(&mut q, 0x10, true);
         let p2 = publish(&mut q, 0x11, true);
         record(&mut q, &p1, [100, 200]);
         // Another VM's older live work is ahead of the second command.
-        let live = Head { vm: 5, published: 0x05, finished: false, failed: false, excused: false };
+        let live = Head { vm: 5, published: 0x05, finished: false, failed: false, excused: false, kill_pending: false };
         let b = backend(q, vec![live]);
         advance(60 * MS);
         scan(&b);
@@ -703,6 +781,45 @@ mod owed {
     }
 
     #[test]
+    fn a_command_failed_by_its_producer_is_noted_until_its_fence_signals() {
+        for m5 in [true, false] {
+            let mut q = queue(m5);
+            let p1 = publish(&mut q, 0x10, true);
+            let p2 = publish(&mut q, 0x11, true);
+            record(&mut q, &p1, [100, 200]);
+            record(&mut q, &p2, [210, 300]);
+            p1.producers.set(Err(EIO));
+            q.graph.stamp.set(stamp_of(0x11));
+            let b = backend(q, vec![]);
+            let noted = |b: &Backend| with_queue(b, |q| {
+                q.pending_failed.iter().map(|(sequence, fence)| (*sequence, g17::job::fence_status(fence))).collect::<Vec<_>>()
+            });
+            let mut deferred = DeferredBatch::worker().unwrap();
+            with_firmware(&b, |firmware| firmware.scan_compute(None, &mut deferred)).unwrap();
+            with_queue(&b, |q| assert_eq!(q.active.len, 0, "both left the ring"));
+            assert_eq!(noted(&b), vec![(0x10, 0)], "m5 {m5}: only the failed command, its fence not signalled");
+            deferred.finish();
+            assert_eq!(result(&p1), Some(Err(EIO)));
+            assert_eq!(result(&p2), Some(Ok([210, 300, 0, 0])));
+            assert_eq!(noted(&b), vec![(0x10, EIO.0)]);
+            // The next failure drops what signalled meanwhile.
+            let p3 = with_queue(&b, |q| {
+                let p3 = publish(q, 0x12, true);
+                record(q, &p3, [310, 400]);
+                p3.producers.set(Err(EIO));
+                q.graph.stamp.set(stamp_of(0x12));
+                p3
+            });
+            with_firmware(&b, |firmware| firmware.scan_compute(None, &mut deferred)).unwrap();
+            assert_eq!(noted(&b), vec![(0x12, 0)], "m5 {m5}: the signalled one is dropped");
+            with_queue(&b, |q| q.clear_owner(true));
+            assert_eq!(noted(&b), vec![], "a new owner starts without pending failures");
+            deferred.finish();
+            assert_eq!(result(&p3), Some(Err(EIO)));
+        }
+    }
+
+    #[test]
     fn only_the_recorded_oldest_command_has_its_stamp_wait_ended() {
         let mut q = queue(false);
         let p1 = publish(&mut q, 0x10, false);
@@ -745,14 +862,24 @@ MUTATIONS = {
     'held-stamped-pops': [('if stampless || at != 0 {', 'if stampless {')],
     'crossed-behind-owed': [('                    if at != 0 {\n                        // Only its stamp retires it now',
                              '                    if false {\n                        // Only its stamp retires it now')],
-    'owed-classified': [('if active.stamps_owed || completion.spared() || completion.guilty() {',
-                         'if completion.spared() || completion.guilty() {')],
+    # A forfeited blocker is spared again: no VM failure, no M5 timeout kill (linux#2887 review).
+    'forfeit-spared': [('Decision::Own if packet.allowance_forfeited() => Some(Class::Forfeited),',
+                        'Decision::Own if packet.allowance_forfeited() => Some(Class::Spared),')],
+    # A forfeited blocker is not classified at all.
+    'forfeit-unclassified': [('Decision::Own if packet.allowance_forfeited() => Some(Class::Forfeited),', '')],
+    'owed-classified': [('if active.stamps_owed\n                || completion.spared()', 'if completion.spared()')],
     'rebind-check-entry': [('self.previous.as_ref().is_some_and(|p| p.publication != first)',
                             'self.previous.as_ref().is_some_and(|p| p.publication != Some((front.packet.order.sequence, ticket.epoch)))')],
     'timeout-fails-retired': [('if !queue.owns_packet(packet) || queue.retired_held(packet) {',
                                'if !queue.owns_packet(packet) {')],
     'no-owed-poll': [('        if at != 0 {\n            // Owed stamps come without a completion event',
                       '        if false {\n            // Owed stamps come without a completion event')],
+    # A failed command leaves the ring unnoted, stays noted after its fence signalled, or
+    # outlives its owner.
+    'failed-unnoted': [('if failed {\n                        self.note_pending_failed(&packet);', 'if false {\n                        self.note_pending_failed(&packet);')],
+    'succeeded-noted': [('if failed {\n                        self.note_pending_failed(&packet);', 'if true {\n                        self.note_pending_failed(&packet);')],
+    'signalled-kept': [('if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {', 'if false {')],
+    'owner-keeps-failures': [('        self.pending_failed.clear();\n        if stamp_released_at {', '        if stamp_released_at {')],
     # A recordless retirement's synthesized envelope counts as an execution.
     'count-recordless': [('let execution = front.observed.map(|record| record.timestamps);',
                           'let execution = Some(timestamps);')],

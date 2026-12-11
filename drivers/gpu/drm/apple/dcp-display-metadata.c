@@ -198,6 +198,26 @@ const struct dcp_color_space *dcp_panel_gamut_color_space(enum dcp_panel_gamut g
 	}
 }
 
+/* How far an EDID's measured or rounded coordinates may be from the named ones, in 1/1024. */
+#define DCP_EDID_COLOR_TOLERANCE	5
+
+/* Whether the primaries and the white of @edid are those of @space. */
+bool dcp_edid_has_color_space(const struct edid *edid, const struct dcp_color_space *space)
+{
+	const u8 hi[] = { edid->red_x, edid->red_y, edid->green_x, edid->green_y,
+			  edid->blue_x, edid->blue_y, edid->white_x, edid->white_y };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(hi); i++) {
+		u8 lo = i < 4 ? edid->red_green_lo : edid->blue_white_lo;
+		int value = hi[i] << 2 | (lo >> (6 - 2 * (i % 4)) & 3);
+		u32 named = i < 6 ? space->chromaticity[i / 2][i % 2] : space->white[i - 6];
+
+		if (abs(value - (int)DIV_ROUND_CLOSEST(named, 64)) > DCP_EDID_COLOR_TOLERANCE)
+			return false;
+	}
+	return true;
+}
+
 /*
  * An internal panel's colour target: the standard space its ADT names, or
  * else Display P3. Every untagged RGB surface on an internal panel is tagged
@@ -428,7 +448,8 @@ const struct drm_edid *dcp_metadata_edid(const struct dcp_display_metadata *meta
 
 /*
  * This identity-only DTD is not enumerated or programmed. Keep the DCP clock,
- * active area and blanking, but fit vertical sync placement into EDID's six-bit
+ * active area and blanking, give a sync polarity where the firmware gives none
+ * (as on M4), and fit vertical sync placement into EDID's six-bit
  * fields. Notch hiding expands the real sync pulse beyond those fields; the
  * exact syncs remain in the authoritative TimingElements catalogue.
  */
@@ -438,6 +459,7 @@ static int dcp_panel_identity_timing(struct detailed_timing *timing,
 {
 	struct drm_display_mode summary = *mode;
 
+	dcp_metadata_timing_polarity(&summary);
 	/* Refuse invalid source geometry before reducing the EDID summary. */
 	if (mode->vdisplay <= 0 || mode->vdisplay > 4095 ||
 	    mode->vsync_start < mode->vdisplay || mode->vsync_end <= mode->vsync_start ||
@@ -529,8 +551,50 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 			preferred = mode.type & DRM_MODE_TYPE_PREFERRED;
 		}
 	}
+	/*
+	 * A single-timing high-refresh panel (such as a 120 Hz M4 panel whose
+	 * pixel clock exceeds EDID 1.4's 655.35 MHz 16-bit DTD limit) still
+	 * needs one representable identity DTD: halve the clock until it fits
+	 * while keeping the exact active area, blanking and range limits from
+	 * the real timing. The fallback DTD's refresh rate is a fraction of
+	 * the panel's real one; modes come from the DCP catalog, while the
+	 * range descriptor carries the real pixel-clock ceiling (encoding the
+	 * native timing requires a DisplayID Type VII extension follow-up).
+	 */
+	if (!timing) {
+		u32 fallback_h = U32_MAX;
+
+		for (unsigned int i = 0; i < count; i++) {
+			struct drm_display_mode mode = modes[i].mode;
+			struct detailed_timing candidate = {};
+
+			if (mode.clock <= 655350)
+				continue;
+			while (mode.clock > 655350)
+				mode.clock /= 2;
+			mode.clock = DIV_ROUND_CLOSEST(mode.clock, 10) * 10;
+			ret = dcp_panel_identity_timing(&candidate, &mode, &dimensions);
+			if (!ret &&
+			    (!timing || (!preferred && (mode.type & DRM_MODE_TYPE_PREFERRED)))) {
+				struct detailed_pixel_timing *pixel = &candidate.data.pixel_data;
+
+				pixel->width_mm_lo = width_mm;
+				pixel->height_mm_lo = height_mm;
+				pixel->width_height_mm_hi = (width_mm >> 8) << 4 | height_mm >> 8;
+				block.detailed_timings[0] = candidate;
+				timing = true;
+				preferred = mode.type & DRM_MODE_TYPE_PREFERRED;
+				fallback_h = (u32)mode.clock / mode.htotal;
+			}
+		}
+		if (timing)
+			min_h = min(min_h, fallback_h);
+	}
 	if (!timing || clock > 2550000)
 		return ERR_PTR(-ERANGE);
+	/* A swap-paced panel takes any rate down to its lowest, not only its timings'. */
+	if (metadata->vrr_min_hz && metadata->vrr_min_hz < min_v)
+		min_v = metadata->vrr_min_hz;
 
 	memcpy(block.header, "\x00\xff\xff\xff\xff\xff\xff\x00", 8);
 	block.product_id.manufacturer_name = cpu_to_be16(manufacturer);
@@ -542,6 +606,8 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	block.version = 1;
 	block.revision = 4;
 	block.input = DRM_EDID_INPUT_DIGITAL;
+	if (metadata->pq)
+		block.input |= DRM_EDID_DIGITAL_DEPTH_10;
 	block.width_cm = dimensions.width_cm;
 	block.height_cm = dimensions.height_cm;
 	block.gamma = 0xff;
@@ -552,6 +618,8 @@ const struct drm_edid *dcp_panel_edid(const struct dcp_display_metadata *metadat
 	/* Missing or malformed optional colour data leaves the identity usable. */
 	dcp_panel_color(&block, metadata, target);
 	block.features = DRM_EDID_FEATURE_PREFERRED_TIMING;
+	if (metadata->vrr_min_hz)
+		block.features |= DRM_EDID_FEATURE_CONTINUOUS_FREQ;
 	memset(block.standard_timings, 1, sizeof(block.standard_timings));
 	snprintf(name, sizeof(name), "%.3s %04x", metadata->manufacturer, metadata->product);
 	ret = dcp_metadata_text(&block.detailed_timings[1], EDID_DETAIL_MONITOR_NAME,

@@ -16,7 +16,8 @@ def fn(name, s=s):
     a = s.index(name + '(')
     a = s.rfind('\n', 0, a) + 1
     return s[a:s.index('\n}', s.index('{', a)) + 2]
-pre = r'''
+mux_max_devs = next(line for line in s.splitlines() if line.startswith('#define TYPEC_MUX_MAX_DEVS'))
+pre = mux_max_devs + r'''
 #include <string.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -26,7 +27,6 @@ pre = r'''
 #define EPROBE_DEFER 517
 #define ENOMEM 12
 #define ENODEV 19
-#define TYPEC_MUX_MAX_DEVS 4
 #define ERR_PTR(x) ((void *)(intptr_t)(x))
 #define PTR_ERR(x) ((int)(intptr_t)(x))
 #define IS_ERR(x) ((uintptr_t)(x) >= (uintptr_t)-4095)
@@ -38,9 +38,16 @@ static int typec_mux_class,typec_mux_srcu;
 struct typec_mux_dev;
 struct fwnode_handle {struct fwnode_handle *parent;bool available;bool profile;struct typec_mux_dev *provider;};
 struct device {struct fwnode_handle *node;};
-struct typec_mux_dev {struct device dev;bool removed;int owner;unsigned sets;};
+struct typec_mux_state;
+struct typec_mux_dev {
+ struct device dev;
+ bool removed;
+ int owner;
+ unsigned sets;
+ int (*prepare)(struct typec_mux_dev *, struct typec_mux_state *);
+};
 struct typec_mux_context {int unused;};
-struct typec_mux {struct typec_mux_dev *mux_devs[4];unsigned num_mux_devs;struct typec_mux_context *context;};
+struct typec_mux {struct typec_mux_dev *mux_devs[TYPEC_MUX_MAX_DEVS];unsigned num_mux_devs;struct typec_mux_context *context;};
 static int srcu_read_lock(int *s){return 0;}
 static void srcu_read_unlock(int *s,int i){}
 static bool try_module_get(int owner){return true;}
@@ -66,6 +73,7 @@ static int fwnode_connection_find_matches(struct fwnode_handle *n,const char *id
  void *(*match)(const struct fwnode_handle *,const char *,void *),void **out,size_t max){
  return fwnode_graph_devcon_matches(n,id,data,match,out,max);
 }
+static int prepare_route(struct typec_mux_dev *dev, struct typec_mux_state *state){return 0;}
 static void apply(struct typec_mux *m){for(unsigned i=0;i<m->num_mux_devs;i++)m->mux_devs[i]->sets++;}
 '''
 prop = (root / 'drivers/base/property.c').read_text()
@@ -240,7 +248,7 @@ int main(void){
  if (J615_ONLY) { test_j615_pre_activation_retry(); return 0; }
  if (SIBLING_ONLY) { test_sibling_external_fallback(); return 0; }
  struct fwnode_handle processor={.available=false},route={.parent=&processor,.available=true},phy={.available=true},connector={.available=true};
- struct typec_mux_dev atc={.dev.node=&phy},dcp={.dev.node=&route};phy.provider=&atc;targets[0]=&phy;targets[1]=&route;
+ struct typec_mux_dev atc={.dev.node=&phy},dcp={.dev.node=&route,.prepare=prepare_route};phy.provider=&atc;targets[0]=&phy;targets[1]=&route;
  struct fwnode_handle internal={.available=true,.profile=true};
  dcp_node.fwnode=&internal;ext_node.fwnode=&processor;
  struct typec_mux *early=fwnode_typec_mux_get(&connector);assert(early&&!IS_ERR(early)&&early->num_mux_devs==1);
@@ -253,7 +261,10 @@ int main(void){
  struct typec_mux *defer=fwnode_typec_mux_get(&connector);assert(IS_ERR(defer)&&PTR_ERR(defer)==-EPROBE_DEFER);
  route.provider=&dcp; /* DCP probe registers its route after activation. */
  apply(early);apply(own_off);assert(atc.sets==2&&dcp.sets==0); /* Later enable/register never refreshes this handle. */
+ /* A graph may list the transactional display route before the lane mux. */
+ targets[0]=&route;targets[1]=&phy;
  struct typec_mux *late=fwnode_typec_mux_get(&connector);assert(late&&!IS_ERR(late)&&late->num_mux_devs==2);
+ assert(late->mux_devs[0]==&atc&&late->mux_devs[1]==&dcp);
  apply(late);assert(atc.sets==3&&dcp.sets==1);
  free(early);free(own_off);free(late);
  /* Run the connector's actual preflight guard before the graph lookup. */

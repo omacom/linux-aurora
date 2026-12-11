@@ -470,8 +470,10 @@ static ssize_t rescan_store(const struct bus_type *bus, const char *buf, size_t 
 
 	if (val) {
 		pci_lock_rescan_remove();
-		while ((b = pci_find_next_bus(b)) != NULL)
-			pci_rescan_bus(b);
+		while ((b = pci_find_next_bus(b)) != NULL) {
+			if (!pci_sysfs_rescan_check(b))
+				pci_rescan_bus(b);
+		}
 		pci_unlock_rescan_remove();
 	}
 	return count;
@@ -503,6 +505,13 @@ static ssize_t dev_rescan_store(struct device *dev,
 		return -EINVAL;
 
 	if (val) {
+		int ret = pci_sysfs_rescan_check(pdev->bus);
+
+		if (ret) {
+			dev_warn_ratelimited(&pdev->dev,
+					     "userspace rescan is disabled by the host bridge\n");
+			return ret;
+		}
 		pci_lock_rescan_remove();
 		pci_rescan_bus(pdev->bus);
 		pci_unlock_rescan_remove();
@@ -522,6 +531,12 @@ int pci_sysfs_reset_check(struct pci_dev *pdev)
 {
 	/* Uncoordinated resets can invalidate retained DMA ownership. */
 	return pci_find_host_bridge(pdev->bus)->reset_sensitive ? -EOPNOTSUPP : 0;
+}
+
+int pci_sysfs_rescan_check(struct pci_bus *bus)
+{
+	/* Retained DMA hierarchies cannot be rescanned from userspace. */
+	return pci_find_host_bridge(bus)->reset_sensitive ? -EOPNOTSUPP : 0;
 }
 
 static ssize_t remove_store(struct device *dev, struct device_attribute *attr,
@@ -560,6 +575,13 @@ static ssize_t bus_rescan_store(struct device *dev,
 		return -EINVAL;
 
 	if (val) {
+		int ret = pci_sysfs_rescan_check(bus);
+
+		if (ret) {
+			dev_warn_ratelimited(&bus->dev,
+					     "userspace rescan is disabled by the host bridge\n");
+			return ret;
+		}
 		pci_lock_rescan_remove();
 		if (!pci_is_root_bus(bus) && list_empty(&bus->devices))
 			pci_rescan_bus_bridge_resize(bus->self);
@@ -1393,6 +1415,11 @@ static umode_t pci_dev_resource_wc_is_visible(struct kobject *kobj,
 					      const struct bin_attribute *a,
 					      int n)
 {
+	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+
+	if (pci_resource_flags(pdev, n) & IORESOURCE_MEM_NONPOSTED)
+		return 0;
+
 	return __pci_resource_attr_is_visible(kobj, a, n, true,
 					      IORESOURCE_MEM | IORESOURCE_PREFETCH);
 }

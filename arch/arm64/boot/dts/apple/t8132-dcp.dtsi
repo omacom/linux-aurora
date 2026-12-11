@@ -16,6 +16,14 @@
 		dcp = &dcp;
 		disp0 = &display;
 	};
+
+	/* The scanout frontend; it has no registers of its own. */
+	display: display-subsystem {
+		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
+		iommus = <&disp0_dart 0>;
+		dma-noncoherent;
+		status = "disabled";
+	};
 };
 
 &soc {
@@ -36,11 +44,14 @@
 
 	dcp_dart: iommu@30a340000 {
 		compatible = "apple,t8132-dart", "apple,t8110-dart";
-		reg = <0x3 0x0a340000 0x0 0x20000>;
+		reg = <0x3 0x0a340000 0x0 0x20000>,
+		      <0x3 0x8079cb80 0x0 0x4>;
+		reg-names = "dart", "gapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 678 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 42>;
 		status = "disabled";
 	};
 
@@ -51,11 +62,20 @@
 		interrupts = <AIC_IRQ 678 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,clock-protection = <&ps_prot 8>;
+		power-domains = <&ps_disp_cpu>;
 		status = "disabled";
 	};
 
 	dcp: dcp@30ae00000 {
 		compatible = "apple,t8132-dcp";
+		/*
+		 * Required by of_dma_region_cells() when apple-dart parses
+		 * bootloader-injected reserved-memory iommu-addresses for
+		 * the disp0_piodma child node.
+		 */
+		#address-cells = <2>;
+		#size-cells = <2>;
 		reg = <0x3 0x0ae00000 0x0 0x4000>,
 		      <0x3 0x08000000 0x0 0xc20000>,
 		      <0x3 0x0a240000 0x0 0x10000>,
@@ -68,9 +88,13 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
+		apple,hdcp-channels = <5 6>;
 		power-domains = <&ps_disp_cpu>;
 		dma-noncoherent;
 		apple,bw-scratch = <&pmgr_dcp 0 4 0>;
+		apple,pmc-interface = <&pmc_disp0>;
+		apple,display-power = <&dcp_power>;
+		apple,camera-indicator-surface = <3>;
 		status = "disabled";
 
 		disp0_piodma: piodma {
@@ -92,11 +116,16 @@
 		#apple,bw-scratch-cells = <3>;
 	};
 
-	/* The scanout frontend; it has no registers of its own. */
-	display: display-subsystem {
-		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
-		iommus = <&disp0_dart 0>;
-		dma-noncoherent;
-		status = "disabled";
+	/*
+	 * SoC-invariant display power words for firmware-27 deep-sleep stop
+	 * (dcp_s2r_layout_from_dt()): pmc-dcp, PMGR power states, and power
+	 * gate block, matching t8132-j713-j715.dtsi and t8132-j773g.dts.
+	 */
+	dcp_power: display-power@3828a9c14 {
+		compatible = "apple,t8132-display-power";
+		reg = <0x3 0x828a9c14 0x0 0x4>,
+		      <0x3 0x80700000 0x0 0x14000>,
+		      <0x3 0x80724000 0x0 0x2000>;
+		reg-names = "pmc-dcp", "ps", "pwrgate";
 	};
 };

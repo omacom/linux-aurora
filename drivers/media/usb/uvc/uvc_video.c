@@ -1752,6 +1752,9 @@ static void uvc_video_complete(struct urb *urb)
 		break;
 
 	default:
+		if (urb->status == -EPROTO && usb_pipebulk(urb->pipe) &&
+		    usb_pipein(urb->pipe))
+			uvc_insta360_bulk_error(stream);
 		dev_warn(&stream->intf->dev,
 			 "Non-zero status (%d) in video completion handler.\n",
 			 urb->status);
@@ -2037,6 +2040,7 @@ static int uvc_video_start_transfer(struct uvc_streaming *stream,
 
 	stream->sequence = -1;
 	stream->last_fid = -1;
+	atomic_set(&stream->bulk.protocol_errors, 0);
 	stream->bulk.header_size = 0;
 	stream->bulk.skip_payload = 0;
 	stream->bulk.payload_size = 0;

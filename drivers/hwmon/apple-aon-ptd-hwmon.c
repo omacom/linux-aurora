@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple always-on power telemetry (AON PTD): read-only battery readout.
+ * Apple always-on power telemetry (AON PTD).
  *
- * The PTD block holds fixed-size records that firmware keeps up to date. A
- * record is a run of 16-byte slots. Besides its normal read window the block
- * has a peek window (the fourth reg entry) with the same slot layout, whose
- * reads do not consume record updates. This driver maps only the peek window
- * and reads only the six documented words of the battery record that the
- * device tree names in apple,battery-record. It never maps the read, update
- * or interrupt-control windows, takes no interrupts, writes nothing and sets
- * no trips.
- *
- * Read passively, the record carries battery voltage and a non-negative
- * battery-side power figure (it follows the SMC battery power PPBR, not the
- * adapter input), both already filtered by the producer, so the driver
- * adds no filtering of its own. Its other words are either zero or a
- * producer counter and are not read.
+ * Firmware publishes battery measurements and a package thermal budget in
+ * separate records. Read only the records named by the device tree through
+ * the fourth (peek) aperture, which does not consume updates.
  */
 
+#include <linux/align.h>
+#include <linux/bitfield.h>
 #include <linux/hwmon.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -36,8 +27,10 @@
 
 /* The battery record: "IFtb", layout version 1, four slots. */
 #define PTD_BATT_ID		0x49467462
-#define PTD_BATT_VERSION	1
 #define PTD_BATT_MIN_SLOTS	4
+
+#define PTD_BUDGET_ID		0x32504352 /* directory bytes "2PCR" */
+#define PTD_BUDGET_VALID	BIT_ULL(1)
 
 /* Words read, from byte 0x10 of the record; see enum ptd_batt_word. */
 #define PTD_BATT_FIRST		0x10
@@ -54,38 +47,55 @@ enum ptd_batt_word {
 };
 
 struct apple_ptd_sample {
-	u32 word[PTD_BATT_WORDS];
+	u64 word[2];
 };
 
 typedef void (*apple_ptd_read_fn)(void *ctx, struct apple_ptd_sample *out);
 
 struct apple_ptd {
-	void __iomem *peek;
-	u32 offset;		/* byte offset of the battery record in peek */
+	void __iomem *battery;
+	void __iomem *budget;
 	struct mutex lock;	/* protects sample, valid and stamp */
 	struct apple_ptd_sample sample;
 	bool valid;
 	ktime_t stamp;
 };
 
-/*
- * Byte offset of the battery record in a peek window of @window bytes, from
- * the device tree's record row. The id and version select the layout this
- * driver decodes; anything else is not ours to read.
- */
-static int apple_ptd_record_offset(u32 id, u32 version, u32 start, u32 slots,
-				   resource_size_t window, u32 *offset)
-{
-	u64 end;
+struct apple_ptd_record {
+	u32 id;
+	u32 version;
+	u32 start;
+	u32 slots;
+};
 
-	if (id != PTD_BATT_ID || version != PTD_BATT_VERSION)
+static int apple_ptd_validate(const struct apple_ptd_record *battery,
+			      const struct apple_ptd_record *budget,
+			      resource_size_t window)
+{
+	u64 capacity = window / PTD_SLOT_SIZE;
+	u64 battery_end = 0;
+
+	if (!battery && !budget)
 		return -ENODEV;
-	if (slots < PTD_BATT_MIN_SLOTS)
-		return -EINVAL;
-	end = ((u64)start + slots) * PTD_SLOT_SIZE;
-	if (end > window)
-		return -EINVAL;
-	*offset = start * PTD_SLOT_SIZE;
+
+	if (battery) {
+		battery_end = (u64)battery->start + battery->slots;
+		if (battery->id != PTD_BATT_ID || battery->version != 1 ||
+		    battery->slots < PTD_BATT_MIN_SLOTS ||
+		    battery_end > capacity ||
+		    (u64)battery->start * PTD_SLOT_SIZE > U32_MAX)
+			return -EINVAL;
+	}
+
+	if (budget) {
+		if (budget->id != PTD_BUDGET_ID || budget->version != 1 ||
+		    budget->slots != 1 || budget->start >= capacity ||
+		    (u64)budget->start * PTD_SLOT_SIZE > U32_MAX)
+			return -EINVAL;
+		if (battery && budget->start >= battery->start && budget->start < battery_end)
+			return -EINVAL;
+	}
+
 	return 0;
 }
 
@@ -143,11 +153,39 @@ static int apple_ptd_convert(const struct apple_ptd_sample *s,
 static void apple_ptd_peek(void *ctx, struct apple_ptd_sample *out)
 {
 	struct apple_ptd *ptd = ctx;
-	void __iomem *base = ptd->peek + ptd->offset + PTD_BATT_FIRST;
+	void __iomem *base = ptd->battery + PTD_BATT_FIRST;
 	unsigned int i;
 
 	for (i = 0; i < PTD_BATT_WORDS; i++)
 		out->word[i] = readl(base + 4 * i);
+}
+
+static void apple_ptd_peek_budget(void *ctx, struct apple_ptd_sample *out)
+{
+	struct apple_ptd *ptd = ctx;
+
+	out->word[0] = readq(ptd->budget);
+	out->word[1] = readq(ptd->budget + sizeof(u64));
+}
+
+/* Convert positive finite binary16 watts to whole microwatts. */
+static int apple_ptd_budget_uw(const struct apple_ptd_sample *s, u64 *value)
+{
+	u16 raw = s->word[0];
+	int exponent = FIELD_GET(GENMASK(14, 10), raw);
+	u64 mantissa = FIELD_GET(GENMASK(9, 0), raw);
+	int shift;
+
+	if (!(s->word[1] & PTD_BUDGET_VALID) || !raw ||
+	    (raw & BIT(15)) || exponent == 31)
+		return -ENODATA;
+
+	if (exponent)
+		mantissa += BIT(10);
+	shift = max(exponent, 1) - 25;
+	mantissa *= MICRO;
+	*value = shift < 0 ? mantissa >> -shift : mantissa << shift;
+	return 0;
 }
 
 static int apple_ptd_read(struct device *dev, enum hwmon_sensor_types type,
@@ -155,7 +193,19 @@ static int apple_ptd_read(struct device *dev, enum hwmon_sensor_types type,
 {
 	struct apple_ptd *ptd = dev_get_drvdata(dev);
 	ktime_t now = ktime_get_boottime();
+	struct apple_ptd_sample sample;
+	u64 budget;
 	int ret = 0;
+
+	if (type == hwmon_power && attr == hwmon_power_cap) {
+		ret = apple_ptd_stable_read(apple_ptd_peek_budget, ptd, &sample);
+		if (ret)
+			return ret;
+		ret = apple_ptd_budget_uw(&sample, &budget);
+		if (!ret)
+			*val = budget;
+		return ret;
+	}
 
 	mutex_lock(&ptd->lock);
 	if (!ptd->valid || ktime_to_ns(ktime_sub(now, ptd->stamp)) >= PTD_CACHE_NS) {
@@ -173,7 +223,14 @@ static int apple_ptd_read_string(struct device *dev,
 				 enum hwmon_sensor_types type, u32 attr,
 				 int channel, const char **str)
 {
-	*str = type == hwmon_in ? "Battery" : "Battery power";
+	const struct apple_ptd *ptd = dev_get_drvdata(dev);
+
+	if (type == hwmon_in)
+		*str = "Battery";
+	else if (ptd->battery && !channel)
+		*str = "Battery power";
+	else
+		*str = "Package Thermal Budget";
 	return 0;
 }
 
@@ -181,12 +238,23 @@ static umode_t apple_ptd_is_visible(const void *data,
 				    enum hwmon_sensor_types type, u32 attr,
 				    int channel)
 {
-	return 0444;
+	const struct apple_ptd *ptd = data;
+
+	if (type == hwmon_in)
+		return ptd->battery ? 0444 : 0;
+	if (type != hwmon_power)
+		return 0;
+	if (!channel && ptd->battery)
+		return attr == hwmon_power_cap ? 0 : 0444;
+	if (ptd->budget && channel == !!ptd->battery && attr != hwmon_power_input)
+		return 0444;
+	return 0;
 }
 
 static const struct hwmon_channel_info * const apple_ptd_info[] = {
 	HWMON_CHANNEL_INFO(in, HWMON_I_INPUT | HWMON_I_LABEL),
-	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_LABEL),
+	HWMON_CHANNEL_INFO(power, HWMON_P_INPUT | HWMON_P_CAP | HWMON_P_LABEL,
+			   HWMON_P_CAP | HWMON_P_LABEL),
 	NULL
 };
 
@@ -201,19 +269,44 @@ static const struct hwmon_chip_info apple_ptd_chip = {
 	.info = apple_ptd_info,
 };
 
-static int apple_ptd_probe(struct platform_device *pdev)
+static int apple_ptd_parse(struct device_node *np, const char *name,
+			   struct apple_ptd_record *record)
 {
-	struct device *dev = &pdev->dev;
-	struct device *hwmon;
-	struct apple_ptd *ptd;
-	struct resource *res;
 	u32 row[4];
 	int ret;
 
-	/* Without a described battery record there is nothing to read. */
-	if (of_property_read_u32_array(dev->of_node, "apple,battery-record",
-				       row, ARRAY_SIZE(row)))
+	ret = of_property_read_variable_u32_array(np, name, row, ARRAY_SIZE(row),
+						  ARRAY_SIZE(row));
+	if (ret < 0)
+		return -EINVAL;
+
+	record->id = row[0];
+	record->version = row[1];
+	record->start = row[2];
+	record->slots = row[3];
+	return 0;
+}
+
+static int apple_ptd_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct apple_ptd_record battery, budget;
+	struct device_node *np = dev->of_node;
+	bool has_battery, has_budget;
+	void __iomem *peek;
+	struct device *hwmon;
+	struct apple_ptd *ptd;
+	struct resource *res;
+	int ret;
+
+	has_battery = of_property_present(np, "apple,battery-record");
+	has_budget = of_property_present(np, "apple,power-budget-record");
+	if (!has_budget && !has_battery)
 		return -ENODEV;
+	if (has_battery && apple_ptd_parse(np, "apple,battery-record", &battery))
+		return dev_err_probe(dev, -EINVAL, "invalid battery record row\n");
+	if (has_budget && apple_ptd_parse(np, "apple,power-budget-record", &budget))
+		return dev_err_probe(dev, -EINVAL, "invalid budget record row\n");
 
 	ptd = devm_kzalloc(dev, sizeof(*ptd), GFP_KERNEL);
 	if (!ptd)
@@ -222,16 +315,21 @@ static int apple_ptd_probe(struct platform_device *pdev)
 	res = platform_get_resource(pdev, IORESOURCE_MEM, PTD_PEEK_WINDOW);
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no peek window\n");
+	if (has_budget && !IS_ALIGNED(res->start, sizeof(u64)))
+		return dev_err_probe(dev, -EINVAL, "misaligned peek window\n");
 
-	ret = apple_ptd_record_offset(row[0], row[1], row[2], row[3],
-				      resource_size(res), &ptd->offset);
+	ret = apple_ptd_validate(has_battery ? &battery : NULL,
+				 has_budget ? &budget : NULL, resource_size(res));
 	if (ret)
-		return dev_err_probe(dev, ret, "unsupported battery record\n");
+		return dev_err_probe(dev, ret, "invalid telemetry record layout\n");
 
-	/* Only the peek window is mapped; probe reads nothing from it. */
-	ptd->peek = devm_ioremap_resource(dev, res);
-	if (IS_ERR(ptd->peek))
-		return PTR_ERR(ptd->peek);
+	peek = devm_ioremap_resource(dev, res);
+	if (IS_ERR(peek))
+		return PTR_ERR(peek);
+	if (has_battery)
+		ptd->battery = peek + (u64)battery.start * PTD_SLOT_SIZE;
+	if (has_budget)
+		ptd->budget = peek + (u64)budget.start * PTD_SLOT_SIZE;
 
 	ret = devm_mutex_init(dev, &ptd->lock);
 	if (ret)
@@ -244,6 +342,10 @@ static int apple_ptd_probe(struct platform_device *pdev)
 
 static const struct of_device_id apple_ptd_of_match[] = {
 	{ .compatible = "apple,t6041-aon-ptd" },
+	{ .compatible = "apple,t6050-aon-ptd" },
+	{ .compatible = "apple,t8132-aon-ptd" },
+	{ .compatible = "apple,t8142-aon-ptd" },
+	{ .compatible = "apple,t8152-aon-ptd" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_ptd_of_match);
@@ -261,5 +363,5 @@ module_platform_driver(apple_ptd_driver);
 #include "apple-aon-ptd-hwmon-test.c"
 #endif
 
-MODULE_DESCRIPTION("Apple AON PTD read-only battery telemetry");
+MODULE_DESCRIPTION("Apple AON PTD read-only power telemetry");
 MODULE_LICENSE("Dual MIT/GPL");

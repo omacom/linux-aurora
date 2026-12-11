@@ -53,6 +53,11 @@ int gf100_pcie_cap_speed(struct nvkm_pci *);
 int gf100_pcie_init(struct nvkm_pci *);
 int gf100_pcie_set_link(struct nvkm_pci *, enum nvkm_pcie_speed, u8);
 
+enum nvkm_pcie_speed gk104_pcie_max_speed(struct nvkm_pci *pci);
+int gk104_pcie_init(struct nvkm_pci *pci);
+int gk104_pcie_set_link(struct nvkm_pci *pci, enum nvkm_pcie_speed speed,
+			u8 width);
+
 int nvkm_pcie_oneinit(struct nvkm_pci *);
 int nvkm_pcie_init(struct nvkm_pci *);
 #endif

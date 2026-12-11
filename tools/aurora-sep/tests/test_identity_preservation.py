@@ -183,6 +183,10 @@ fn main(){
 
 CATACOMB = r'''
 const MAGIC:[u8;8]=*b"SEPCTMB1";const HEADER:usize=16;const MAX_CATACOMB:usize=1<<20;
+struct CString(std::ffi::CString);
+impl CString{fn try_from_fmt(s:String)->Result<Self>{Ok(Self(std::ffi::CString::new(s).unwrap()))}}
+impl Deref for CString{type Target=CStr;fn deref(&self)->&CStr{&self.0}}
+macro_rules! fmt {($($x:tt)*)=>{format!($($x)*)};}
 const PRIVATE_TYPE_CATACOMB_MASTER:u8=1;const PRIVATE_TYPE_CATACOMB_OWNER:u8=2;const PRIVATE_TYPE_CATACOMB_USER:u8=3;
 thread_local!{static OPEN:Cell<i32>=const{Cell::new(0)};static IMAGE:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};}
 mod shim{
@@ -222,7 +226,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 macro_rules! dev_info {($($x:tt)*)=>{()};}
 const PRIVATE_TYPE_CATACOMB_MASTER:u8=0xF2;const PRIVATE_TYPE_CATACOMB_OWNER:u8=0xF3;const PRIVATE_TYPE_CATACOMB_USER:u8=0xF4;
 const SBIO_PROBE_USER_ID:i32=1;
-#[derive(Debug,PartialEq)] enum RestoreOutcome{Restored,AlreadyActive,NoStoredFile,Failed,EmptyTolerated}
+#[derive(Debug,PartialEq)] enum RestoreOutcome{Restored,AlreadyActive,NoStoredFile,Failed,EmptyTolerated,LoadedEmpty}
+mod userbag{pub const USER_BAG_BASE:u32=0x0100_0000;}
 enum LoadAnswer{StatusZero,ColdTransition,AlreadyActive}
 // 0 = valid file, ENOENT = missing, anything else = read error.
 thread_local!{
@@ -233,8 +238,11 @@ thread_local!{
 }
 mod catacomb{
  use super::*;
+ pub enum Slot{Kind(u8),BagUser(u32)}
+ impl From<u8> for Slot{fn from(kind:u8)->Self{Slot::Kind(kind)}}
  pub fn is_kind(_:u8)->bool{true}
- pub fn read(kind:u8)->Result<Option<KVec<u8>>>{
+ pub fn read(slot:impl Into<Slot>)->Result<Option<KVec<u8>>>{
+  let Slot::Kind(kind)=slot.into() else {return Ok(None)};
   match FILE.with(|f|f.borrow()[(kind-PRIVATE_TYPE_CATACOMB_MASTER) as usize]){
    0=>Ok(Some(KVec(vec![1,0,0,0]))),ENOENT=>Ok(None),e=>Err(e)}
  }
@@ -255,12 +263,12 @@ mod sbio{
  pub struct NoExistingCatacomb;impl NoExistingCatacomb{pub fn from_zero_identities(_:usize)->Option<Self>{None}}
  pub enum ContextScope{SYSTEM}pub fn sbio_select_context(_:ContextScope,_:&NoExistingCatacomb){}
  pub struct ComponentStates;impl ComponentStates{pub fn new(_:&[u8])->Self{Self}pub fn state_for(&self,_:i32)->Option<u32>{None}}
- pub struct CatacombUser;impl CatacombUser{pub const OWNER:Self=Self;pub fn value(&self)->i32{0}}
+ pub struct CatacombUser;impl CatacombUser{pub const MASTER:Self=Self;pub const OWNER:Self=Self;pub fn value(&self)->i32{0}}
 }
 struct Status;impl Status{fn is_ok(&self)->bool{true}fn answered(&self)->Option<u32>{None}}
 impl std::fmt::Display for Status{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{Ok(())}}
 struct Done{status:Status}
-struct Sbio{dev:(),templates_restored:AtomicBool}
+struct Sbio{dev:(),templates_restored:AtomicBool,stored_set_refused:AtomicBool}
 impl Sbio{
  fn with_host_store<R>(&self,f:impl FnOnce(&Store)->R)->Option<R>{if HOST.with(|h|h.get())<0{None}else{Some(f(&Store))}}
  fn sbio_transfer_raw(&self,_:u8,_:u8,_:&[u8])->Result<Done>{TRANSFERRED.with(|t|t.set(true));Ok(Done{status:Status})}
@@ -274,9 +282,10 @@ impl Sbio{
  @@READ_STORED@@
  @@PROBE@@
 }
+@@BAG_COLD@@
 fn set(files:[i32;3],host:i32){FILE.with(|f|*f.borrow_mut()=files);HOST.with(|h|h.set(host));ASKED_ENCLAVE.with(|a|a.set(false));TRANSFERRED.with(|t|t.set(false));}
 fn main(){
- let s=Sbio{dev:(),templates_restored:AtomicBool::new(false)};
+ let s=Sbio{dev:(),templates_restored:AtomicBool::new(false),stored_set_refused:AtomicBool::new(false)};
  let user=PRIVATE_TYPE_CATACOMB_USER;
  set([0,0,EIO],-1);
  assert_eq!(s.restore_catacomb(Some(0),1,user,c"user"),RestoreOutcome::Failed,"unreadable catacomb restored as missing");
@@ -341,8 +350,11 @@ class Preservation(unittest.TestCase):
 
     def test_catacomb_read_error_is_not_absence(self):
         text=(ROOT/'catacomb.rs').read_text()
-        method=body(text,'pub(crate) fn read(kind: u8)')
-        path=body(text,'fn path_for(kind: u8)').replace('crate::','')
+        method=body(text,'pub(crate) fn read(slot: impl Into<Slot>)')
+        path='\n'.join(body(text,item) for item in (
+            'pub(crate) enum Slot {','impl From<u8> for Slot {','enum Path {',
+            'impl core::ops::Deref for Path {','fn fixed_path(kind: u8)',
+            'fn path_for(slot: impl Into<Slot>)')).replace('crate::','')
         crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
         make=lambda m:CATACOMB.replace('METHOD',m).replace('PATH',path).replace('@@CRC@@',crc)
         self.run_rust(make(method))
@@ -353,8 +365,8 @@ class Preservation(unittest.TestCase):
     def test_callers_refuse_unreadable_catacombs(self):
         cat=(ROOT/'catacomb.rs').read_text();sb=(ROOT/'sbio.rs').read_text()
         parts={'IS_SAVED':body(cat,'pub(crate) fn is_saved('),'IS_ABSENT':body(cat,'pub(crate) fn is_absent('),
-               'RESTORE':body(sb,'    fn restore_catacomb('),'READ_STORED':body(sb,'    fn read_stored('),
-               'PROBE':body(sb,'    fn probe_owner_export(')}
+               'RESTORE':body(sb,'fn restore_catacomb('),'READ_STORED':body(sb,'    fn read_stored('),
+               'PROBE':body(sb,'    fn probe_owner_export('),'BAG_COLD':body(sb,'fn bag_cold_load(')}
         def make(**over):
             text=CALLERS
             for key,value in {**parts,**over}.items():
@@ -362,7 +374,7 @@ class Preservation(unittest.TestCase):
             return text
         self.run_rust(make())
         restore=parts['RESTORE'].replace('Err(_) => return RestoreOutcome::Failed,','Err(_) => return RestoreOutcome::NoStoredFile,',1)
-        absent=parts['IS_ABSENT'].replace('matches!(read(kind), Ok(None))','!matches!(read(kind), Ok(Some(_)))',1)
+        absent=parts['IS_ABSENT'].replace('matches!(read(slot), Ok(None))','!matches!(read(slot), Ok(Some(_)))',1)
         for name,old in (('RESTORE',restore),('IS_ABSENT',absent)):
             self.assertNotEqual(old,parts[name])
             self.run_rust(make(**{name:old}),should_pass=False)

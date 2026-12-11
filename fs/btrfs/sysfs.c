@@ -614,6 +614,65 @@ static ssize_t btrfs_discard_max_discard_size_store(struct kobject *kobj,
 BTRFS_ATTR_RW(discard, max_discard_size, btrfs_discard_max_discard_size_show,
 	      btrfs_discard_max_discard_size_store);
 
+static ssize_t btrfs_discard_delay_ms_show(struct kobject *kobj,
+					   struct kobj_attribute *a,
+					   char *buf)
+{
+	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
+
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(fs_info->discard_ctl.discard_delay_ms));
+}
+
+static ssize_t btrfs_discard_delay_ms_store(struct kobject *kobj,
+					    struct kobj_attribute *a,
+					    const char *buf, size_t len)
+{
+	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
+	struct btrfs_discard_ctl *discard_ctl = &fs_info->discard_ctl;
+	u32 delay_ms;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &delay_ms);
+	if (ret || delay_ms > BTRFS_DISCARD_MAX_CONFIG_DELAY_MS)
+		return -EINVAL;
+
+	btrfs_discard_update_delay(discard_ctl, false, delay_ms);
+	return len;
+}
+BTRFS_ATTR_RW(discard, discard_delay_ms, btrfs_discard_delay_ms_show,
+	      btrfs_discard_delay_ms_store);
+
+static ssize_t btrfs_discard_unused_delay_ms_show(struct kobject *kobj,
+						  struct kobj_attribute *a,
+						  char *buf)
+{
+	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
+
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(fs_info->discard_ctl.discard_unused_delay_ms));
+}
+
+static ssize_t btrfs_discard_unused_delay_ms_store(struct kobject *kobj,
+						   struct kobj_attribute *a,
+						   const char *buf, size_t len)
+{
+	struct btrfs_fs_info *fs_info = discard_to_fs_info(kobj);
+	struct btrfs_discard_ctl *discard_ctl = &fs_info->discard_ctl;
+	u32 delay_ms;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &delay_ms);
+	if (ret || delay_ms > BTRFS_DISCARD_MAX_CONFIG_DELAY_MS)
+		return -EINVAL;
+
+	btrfs_discard_update_delay(discard_ctl, true, delay_ms);
+	return len;
+}
+BTRFS_ATTR_RW(discard, discard_unused_delay_ms,
+	      btrfs_discard_unused_delay_ms_show,
+	      btrfs_discard_unused_delay_ms_store);
+
 /*
  * Per-filesystem stats for discard (when mounted with discard=async).
  *
@@ -625,6 +684,8 @@ static const struct attribute *discard_attrs[] = {
 	BTRFS_ATTR_PTR(discard, discard_bitmap_bytes),
 	BTRFS_ATTR_PTR(discard, discard_bytes_saved),
 	BTRFS_ATTR_PTR(discard, discard_extent_bytes),
+	BTRFS_ATTR_PTR(discard, discard_delay_ms),
+	BTRFS_ATTR_PTR(discard, discard_unused_delay_ms),
 	BTRFS_ATTR_PTR(discard, iops_limit),
 	BTRFS_ATTR_PTR(discard, kbps_limit),
 	BTRFS_ATTR_PTR(discard, max_discard_size),

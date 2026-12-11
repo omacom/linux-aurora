@@ -39,6 +39,7 @@ pub(crate) const CONTEXT_MAX: u8 = 0x3f;
 
 const KICK_TIMESTAMP_BITS: u32 = 40;
 const KICK_TIMESTAMP_MASK: u64 = (1 << KICK_TIMESTAMP_BITS) - 1;
+const KICK_TIMESTAMP_HALF: u64 = 1 << (KICK_TIMESTAMP_BITS - 1);
 const KICK_SLOT_MASK: u64 = KICK_SLOTS as u64 - 1;
 /// GPU addresses packed into kick entries are 32-byte aligned and 43 bits wide.
 const PACKED_VA_SHIFT: u32 = 5;
@@ -100,6 +101,13 @@ impl KickTimestamp {
         Self(self.0.wrapping_sub(1) & KICK_TIMESTAMP_MASK)
     }
 
+    /// Returns true when `self` follows `other` in modular 40-bit kick order
+    /// (valid for live kicks of one queue in the same epoch, which are at most `KICK_SLOTS` apart).
+    pub(crate) const fn is_later_than(self, other: Self) -> bool {
+        let delta = self.0.wrapping_sub(other.0) & KICK_TIMESTAMP_MASK;
+        delta != 0 && delta < KICK_TIMESTAMP_HALF
+    }
+
     /// Returns the completion value of this kick: the timestamp in bits 39:0
     /// and `pass_seq`, the low byte of the logical queue's render-pass count,
     /// in bits 47:40.
@@ -136,6 +144,11 @@ impl KickDependency {
     /// Returns the queue that was kicked.
     pub(crate) const fn qid(self) -> u8 {
         self.qid
+    }
+
+    /// Returns the kick timestamp on [`Self::qid`].
+    pub(crate) const fn timestamp(self) -> KickTimestamp {
+        self.timestamp
     }
 
     /// Returns the dependency word: the timestamp in bits 39:0 and the QID in
@@ -184,15 +197,13 @@ pub(crate) struct WriteRange {
 
 /// Class of an [`McacheRange`].
 ///
-/// The auxiliary framebuffer range takes class 2 and attachment ranges take
-/// class 1.
+/// Attachment ranges take class 1; a fragment pass's auxiliary framebuffer
+/// range would take class 2, but fragment kicks name no MCache table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum McacheClass {
-    /// A render-target attachment.
+    /// Memory the work writes: a compute write range.
     Attachment = 1,
-    /// The auxiliary framebuffer.
-    AuxFramebuffer = 2,
 }
 
 /// One MCache range: a GPU address range that work writes, in 128-byte cache
@@ -256,8 +267,8 @@ pub(crate) const MCACHE_INLINE_RANGES: usize = 16;
 pub(crate) struct RegisterArray {
     /// Register writes, in order.
     pub(crate) entries: [RegisterWrite; REGISTER_ARRAY_ENTRIES],
-    /// Space after the entries. The first fragment array keeps its MCache
-    /// table here when the table fits; it is zero everywhere else.
+    /// Space after the entries. A compute descriptor's main array keeps its
+    /// MCache table here; it is zero everywhere else.
     pub(crate) mcache: [McacheRange; MCACHE_INLINE_RANGES],
     /// GPU address of this array, as seen by the work's VM.
     pub(crate) self_va: u64,

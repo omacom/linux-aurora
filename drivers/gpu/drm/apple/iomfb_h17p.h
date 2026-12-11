@@ -35,6 +35,11 @@ struct dcp_present_state_h17p {
 	 */
 	unsigned int nr_retired;
 	u32 retired[IOMFB_DROPPED_MAX];
+	/*
+	 * The Type-C attachment the present was begun for, as counted by the
+	 * detaches (typec_unplugs): see iomfb_present_begun_h17p().
+	 */
+	u64 attachment;
 };
 
 static inline bool
@@ -105,6 +110,26 @@ dcp_present_retire_h17p(struct dcp_present_state_h17p *state, u32 swap_id)
 	state->accepted = false;
 	state->retired[state->nr_retired++] = swap_id;
 	return true;
+}
+
+/* Record a retired paired present ID on a peer engine so a late completion
+ * arriving after the pair stops is ignored instead of crashing the peer.
+ */
+static inline void
+dcp_present_record_retired_h17p(struct dcp_present_state_h17p *state,
+				u32 swap_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < state->nr_retired; i++)
+		if (state->retired[i] == swap_id)
+			return;
+	if (state->nr_retired >= IOMFB_DROPPED_MAX) {
+		for (i = 1; i < IOMFB_DROPPED_MAX; i++)
+			state->retired[i - 1] = state->retired[i];
+		state->nr_retired = IOMFB_DROPPED_MAX - 1;
+	}
+	state->retired[state->nr_retired++] = swap_id;
 }
 
 /* Whether @swap_id was retired; a completion for it is late, not unexpected. */

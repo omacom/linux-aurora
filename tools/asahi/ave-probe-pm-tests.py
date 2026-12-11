@@ -24,9 +24,10 @@ PREFIX = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 struct ave_dev;
 struct device { bool enabled, suspended; unsigned supplier_refs; struct ave_dev *data;
-    const void *of_node; };
+    const void *of_node; void *pm_domain; };
 struct platform_device { struct device dev; };
 struct iommu_domain { unsigned type; };
 struct ave_dev { struct device *dev; const void *variant; int hw_lock;
@@ -43,10 +44,18 @@ struct dev_pm_domain_attach_data {
 #define IS_ERR(x) ((uintptr_t)(x) >= (uintptr_t)-4095)
 #define PTR_ERR(x) ((int)(intptr_t)(x))
 static const char *const ave_pd_names[] = {"dma", "pipe4", "pipe5", "me0", "me1", "perf"};
-/* Whether the node lists the optional "perf" domain (the M4 Pro SoC floor). */
-static bool has_perf;
+static const char *const ave_core_pd_names[] = {"core", "perf"};
+/* Whether the node lists "core" (T8152) and/or the optional "perf" domain. */
+static bool has_core, has_perf;
 static int of_property_match_string(const void *np, const char *prop, const char *str)
-{ (void)np; (void)prop; (void)str; return has_perf ? 5 : -61; }
+{
+    (void)np; (void)prop;
+    if (!strcmp(str, "core"))
+        return has_core ? 0 : -61;
+    if (!strcmp(str, "perf"))
+        return has_perf ? (has_core ? 1 : 5) : -61;
+    return -61;
+}
 static struct ave_dev context;
 static struct iommu_domain domain = {.type = __IOMMU_DOMAIN_PAGING};
 static int attach_error, state_error, enable_error, fw_error, register_error;
@@ -66,9 +75,13 @@ static int dma_set_mask_and_coherent(struct device *d, uint64_t mask)
 static int devm_pm_domain_attach_list(struct device *d,
     const struct dev_pm_domain_attach_data *data, void **list)
 {
+    unsigned want = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
     assert(!d->enabled && d->suspended);
-    assert(data->num_pd_names == (has_perf ? 6U : 5U) && data->pd_flags == PD_FLAG_DEV_LINK_ON);
-    assert(data->num_pd_names < 6 || data->pd_names[5][0] == 'p');
+    assert(data->num_pd_names == want && data->pd_flags == PD_FLAG_DEV_LINK_ON);
+    if (has_core)
+        assert(data->pd_names[0][0] == 'c' && (!has_perf || data->pd_names[1][0] == 'p'));
+    else
+        assert(data->num_pd_names < 6 || data->pd_names[5][0] == 'p');
     assert(!*list);
     if (attach_error) return attach_error;
     /* One virtual device per domain plus the two preactivated DART supplier links. */
@@ -99,7 +112,9 @@ static int devm_pm_runtime_enable(struct device *d)
 }
 static int ave_fw_probe(struct ave_dev *a)
 {
-    assert(!a->dev->enabled && a->dev->supplier_refs == (has_perf ? 8U : 7U));
+    unsigned pds = has_core ? (has_perf ? 2U : 1U) : (has_perf ? 6U : 5U);
+    unsigned want = a->dev->pm_domain ? 2U : (pds + 2U);
+    assert(!a->dev->enabled && a->dev->supplier_refs == want);
     fw_probes++;
     return fw_error;
 }
@@ -121,7 +136,8 @@ static int ave_v4l2_register(struct ave_dev *a)
     return 0;
 }
 static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
-static void ave_map_darts(struct ave_dev *a) { (void)a; }
+static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
+static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
 '''
 
 CASES = r'''
@@ -165,7 +181,21 @@ int main(void)
     assert(ave_probe(&p) == 0);
     assert(!p.dev.supplier_refs);
     has_perf = false;
-    puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths and the perf domain passed");
+    /* A single-domain node (T8152) already has dev->pm_domain attached by the core. */
+    reset(&p);
+    p.dev.pm_domain = &domain;
+    p.dev.supplier_refs = 2;
+    assert(ave_probe(&p) == 0);
+    assert(!context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
+    /* A T8152 node with "core" + "perf" attaches both and starts suspended. */
+    reset(&p);
+    has_core = true;
+    has_perf = true;
+    assert(ave_probe(&p) == 0);
+    assert(context.pd_list && state_updates == 1 && !p.dev.supplier_refs);
+    has_core = false;
+    has_perf = false;
+    puts("AVE probe PM: idle suppliers, immediate use, 10 cycles, 5 error paths, perf, core+perf and single-domain passed");
 }
 '''
 

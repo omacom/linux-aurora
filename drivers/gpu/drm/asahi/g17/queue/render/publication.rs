@@ -38,9 +38,8 @@ pub(super) struct Lane<'a> {
     items: [&'a AtomicU64; 4],
     producer: &'a AtomicU32,
     values: [u64; 4],
-    config: QueueConfig,
+    config: Option<&'a QueueConfig>,
     config_destination: *mut u64,
-    config_present: bool,
     announce: Announcement,
     announce_destination: *mut u8,
     prefix: usize,
@@ -58,8 +57,9 @@ impl<'a> Lane<'a> {
         stage: usize,
         ordinal: u64,
         base: u32,
-        config: QueueConfig,
-        present: bool,
+        qid: u8,
+        priority: u8,
+        config: Option<&'a QueueConfig>,
         timestamp: KickTimestamp,
         lead: bool,
         retained: bool,
@@ -69,6 +69,7 @@ impl<'a> Lane<'a> {
         // records, never the M5 Pro's descriptor-less tag-16 notification.
         let j813 = crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed);
         let m5 = graph.is_m5() && !j813;
+        let present = config.is_some();
         // M5 items carry no descriptor: [configuration], notification.
         let count = if retained {
             0
@@ -76,16 +77,20 @@ impl<'a> Lane<'a> {
             u32::from(present) + u32::from(lead) + if m5 { 1 } else { 2 }
         };
         let window = Window::new(base, count, ITEM_RING_ENTRIES)?;
-        let offset = ordinal as usize % memory::RECORDS;
-        let config_offset = memory::CONFIG[stage] + offset * memory::CONFIG_STRIDE;
-        let announce_offset = memory::ANNOUNCE[stage] + offset * memory::ANNOUNCE_STRIDE;
-        let config_destination = graph
-            .config
-            .pointer(config_offset, size_of::<QueueConfig>())?
-            .cast::<u64>();
-        if config_destination.align_offset(align_of::<u64>()) != 0 {
-            return Err(EINVAL);
-        }
+        let config_offset = graph.config_offset(stage, ordinal);
+        let announce_offset = graph.announce_offset(stage, ordinal);
+        let config_destination = if present {
+            let ptr = graph
+                .config
+                .pointer(config_offset, size_of::<QueueConfig>())?
+                .cast::<u64>();
+            if ptr.align_offset(align_of::<u64>()) != 0 {
+                return Err(EINVAL);
+            }
+            ptr
+        } else {
+            core::ptr::null_mut()
+        };
         let announce_destination = graph
             .queues
             .pointer(announce_offset, if m5 { size_of::<m5::queue::Notification>() }
@@ -128,19 +133,18 @@ impl<'a> Lane<'a> {
             values,
             config,
             config_destination,
-            config_present: present,
             announce: if m5 {
-                Announcement::M5(m5::queue::notification(config.qid.try_into()?, timestamp)?)
+                Announcement::M5(m5::queue::notification(qid, timestamp)?)
             } else {
                 Announcement::Neo(KickAnnounce::new(
-                    config.qid.try_into()?,
+                    qid,
                     if stage == 0 {
                         DataMaster::Tiling
                     } else {
                         DataMaster::Fragment
                     },
                     timestamp,
-                    config.priority as u8,
+                    priority,
                 )?)
             },
             announce_destination,
@@ -156,10 +160,10 @@ impl<'a> Lane<'a> {
         }
     }
     fn config(&self) {
-        if !self.config_present {
+        let Some(config) = self.config else {
             return;
-        }
-        let source = core::ptr::from_ref(&self.config).cast::<u64>();
+        };
+        let source = core::ptr::from_ref(config).cast::<u64>();
         for index in 0..size_of::<QueueConfig>() / 8 {
             // SAFETY: QueueConfig is packed integer storage with no padding;
             // every source qword is read unaligned. The destination is a

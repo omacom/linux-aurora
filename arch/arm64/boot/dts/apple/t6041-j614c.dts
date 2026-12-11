@@ -4,10 +4,16 @@
  *
  * target-type: J614c
  *
- * The J616c's T6041 wiring with the 14-inch chassis of the J614s. There is
- * no J614c ADT yet: its CPU limits and operating points, trackpad and
- * keyboard wiring and panel brightness are the J616c's (guessed), and its
- * Wi-Fi island the J614s's (guessed).
+ * The J616c's T6041 wiring with the 14-inch chassis of the J614s.
+ *
+ * From the J614c: the speakers. macOS on a J614c reports the J614s's
+ * acoustic ID 34 and six speaker records, all six amps bind on a J614c at
+ * the shared J614c/J616c addresses, and the boot loader fills each amp's
+ * speaker-config row from that Mac's own ADT.
+ *
+ * Still borrowed, with no J614c ADT in the tree: the CPU limits and
+ * operating points, trackpad and keyboard wiring and panel brightness are
+ * the J616c's (guessed), and the Wi-Fi island the J614s's (guessed).
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -51,37 +57,16 @@
 };
 
 /*
- * The J614s speakers: no bring-up and no protection profile yet, so the
- * card and the six amps stay disabled, as on the J614s.
+ * The J614s speakers (acoustic ID 34 on the J614c too): the same six amps,
+ * slots and frame as the J616c (the boot loader copies each amp's ADT
+ * speaker-config row). Playback waits for a protection lease, which
+ * speakerguardd v2 takes only after compiling and self-checking this Mac's
+ * own tuning; the legacy protection has no J614 profile, so without v2 the
+ * amps stay at the kernel's floor.
  */
 &sound {
 	compatible = "apple,j614-macaudio", "apple,macaudio";
 	model = "MacBook Pro J614";
-	status = "disabled";
-};
-
-&speaker_left_woof1 {
-	status = "disabled";
-};
-
-&speaker_left_woof2 {
-	status = "disabled";
-};
-
-&speaker_left_tweet {
-	status = "disabled";
-};
-
-&speaker_right_woof1 {
-	status = "disabled";
-};
-
-&speaker_right_woof2 {
-	status = "disabled";
-};
-
-&speaker_right_tweet {
-	status = "disabled";
 };
 
 &sound_jack {
@@ -114,3 +99,10 @@
 &aes {
 	status = "okay";
 };
+
+/* macOS offers High Power mode on 14- and 16-inch M4 Max MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

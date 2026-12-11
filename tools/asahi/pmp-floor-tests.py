@@ -41,6 +41,18 @@ MUTANTS = {
     'no-sum': ('(c->cpu_sum_pct && cluster_sum_pct >= c->cpu_sum_pct)', '(cluster_sum_pct && 0)'),
     # Skip the CPU-client name check.
     'no-names': ('return "CPU clients EACC0/PACC0 not named once";', '(void)0;'),
+    # Accept only the macOS 14/15 E-cluster name (refuses 27.2 J516C).
+    'eacc0-only': ('ordered ? "EACC" : "EACC0"', '"EACC0"'),
+    # Accept the EACC alias on legacy tables too.
+    'eacc-everywhere': ('ordered ? "EACC" : "EACC0"', '"EACC"'),
+    # Accept EACC0 and EACC together as one client.
+    'either-twice': ('ordered ? "EACC" : "EACC0", &cpu[0]) != 1', 'ordered ? "EACC" : "EACC0", &cpu[0]) == 0'),
+    # Trust record names for the SOC-DEV-DVFS slots.
+    'no-slots': ('if (ordered && !pmp_floor_slots_owned(', 'if (0 && !pmp_floor_slots_owned('),
+    # Check slot ownership on legacy tables too.
+    'slots-legacy': ('if (ordered && !pmp_floor_slots_owned(', 'if (!pmp_floor_slots_owned('),
+    # Accept a table with fewer DVFS-eligible records than CPU clients.
+    'slot-short': ('\treturn slot == n;', '\treturn true;'),
 }
 
 HARNESS = r'''
@@ -113,6 +125,25 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_pct(100, 1000, 140, 1030) == 0);	/* idle > wall */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 90, 1030) == 0);	/* idle went back */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 100, 1000) == 0);	/* no time */
+	/* Firmware and host use the architectural counter. Delivery can be late. */
+	CHECK(!pmp_floor_fw_span(500, 1500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(1500, 2500, 3001, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(2500, 3500, 3501, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3500, 3400, 3000, 1000));
+	CHECK(!pmp_floor_fw_span(3000, 3000, 3001, 3000, 1000));
+	CHECK(pmp_floor_fw_span(3000, 3100, 3110, 3000, 1000) == 100);
+	CHECK(!pmp_floor_fw_live(3100, 100, 3099));
+	CHECK(pmp_floor_fw_live(3100, 100, 3199));
+	CHECK(!pmp_floor_fw_live(3100, 100, 3200));
+	CHECK(pmp_floor_fw_span(3000, 6000, 6100, 3000, 1000) == 1000);
+	CHECK(!pmp_floor_fw_live(6000, 1000, 8000));
+	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
+	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
+	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);
+	CHECK(pmp_floor_busy_pct(~0ULL / 2, ~0ULL) == 49);
+	CHECK(pmp_floor_busy_pct(~0ULL / 2 + 1, ~0ULL) == 50);
+	CHECK(pmp_floor_busy_pct(198000000000000000ULL, 200000000000000000ULL) == 99);
+	CHECK(pmp_floor_busy_pct(197999999999999999ULL, 200000000000000000ULL) == 98);
 	return 0;
 }
 
@@ -170,6 +201,13 @@ static int governor(void)
 	CHECK(h.raised);
 	run(&h, &c, &t, 1, 30, false, &r, &d);
 	CHECK(!h.raised);
+	/* Backwards timestamp must not underflow the hold timer into a drop. */
+	struct pmp_floor_gov b = { 0 };
+	struct pmp_floor_gov_cfg cb = c;
+	cb.raise_samples = 1;
+	cb.min_interval_ms = 0;
+	CHECK(pmp_floor_gov_step(&b, &cb, 1000 * MS, true) == PMP_FLOOR_RAISE);
+	CHECK(pmp_floor_gov_step(&b, &cb, 900 * MS, false) == PMP_FLOOR_KEEP && b.raised);
 	return 0;
 }
 
@@ -200,6 +238,9 @@ static int rate_limit(void)
 	/* Out-of-band release is immediate and resets the streak. */
 	pmp_floor_gov_reset(&g, t);
 	CHECK(!g.raised && !g.streak);
+	/* Backwards timestamp after reset must not underflow and bypass min_interval. */
+	CHECK(!pmp_floor_rate_ok(&g, &c, t - 10 * MS));
+	CHECK(pmp_floor_gov_step(&g, &c, t - 10 * MS, true) == PMP_FLOOR_KEEP && !g.raised);
 	return 0;
 }
 
@@ -319,6 +360,9 @@ static int admission(void)
 	dev[7 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME] = 'E'; REFUSED("CPU clients EACC0/PACC0 not named once");
 	dev[7 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME + 5] = 'X'; REFUSED("CPU clients EACC0/PACC0 not named once");
 	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5); REFUSED("CPU clients EACC0/PACC0 not named once");
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	memcpy(dev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	REFUSED("CPU client PACC1 named more than once");
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 4 + 8, 1); REFUSED("SOC-DEV-DVFS range");
 	rng[PMP_FLOOR_RANGE_SIZE * 4 + 16] = 'X'; REFUSED("SOC-DEV-DVFS range");
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 5, 12); REFUSED("SOC-DEV-DVFS range");	/* duplicate id */
@@ -331,9 +375,120 @@ static int admission(void)
 	return 0;
 }
 
+/* J516C (T6031): 35 records in ID order, EACC0/EACC, PACC0, PACC1, AGX at 10..13. */
+#define J516C_RECORDS 35
+static unsigned char jdev[J516C_RECORDS * PMP_FLOOR_REC_SIZE], jrng[2 * 32];
+
+static void j516c_tables(const char *eacc)
+{
+	memset(jdev, 0, sizeof(jdev));
+	memset(jrng, 0, sizeof(jrng));
+	for (int i = 0; i < J516C_RECORDS; i++)
+		put32(jdev + i * PMP_FLOOR_REC_SIZE, i + 1);
+	memcpy(jdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, eacc, strlen(eacc));
+	memcpy(jdev + 11 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC0", 5);
+	memcpy(jdev + 12 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	memcpy(jdev + 13 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "AGX", 3);
+	/* Both ADTs: selector 2 from record 10 (ISP, record 15, has 1), none on 29..32. */
+	for (int i = 10; i < J516C_RECORDS; i++)
+		if (i < 29 || i > 32)
+			put32(jdev + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, i == 15 ? 1 : 2);
+	/* DVFS-STATE at PTD 0x8 (4), SOC-DEV-DVFS at PTD 0x210 (48): both J516C ADTs. */
+	put32(jrng, 3);
+	put32(jrng + PMP_FLOOR_RANGE_BASE, 8);
+	put32(jrng + PMP_FLOOR_RANGE_COUNT, 4);
+	memcpy(jrng + 16, "DVFS-STATE", 10);
+	put32(jrng + PMP_FLOOR_RANGE_SIZE, 12);
+	put32(jrng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE, 0x210);
+	put32(jrng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_COUNT, 48);
+	memcpy(jrng + PMP_FLOOR_RANGE_SIZE + 16, "SOC-DEV-DVFS", 12);
+}
+
+#define J516C_CHECKED() pmp_floor_tables_check_ordered(jdev, sizeof(jdev), jrng, sizeof(jrng), &lay, true)
+#define J516C_LEGACY() pmp_floor_tables_check(jdev, sizeof(jdev), jrng, sizeof(jrng), &lay)
+#define J516C_REFUSED(why) CHECK(J516C_CHECKED() && !strcmp(J516C_CHECKED(), why))
+#define SLOTS "SOC-DEV-DVFS entries not owned by the CPU clients"
+#define SELECTOR(rec, v) put32(jdev + (rec) * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, (v))
+
+static int j516c(void)
+{
+	/* 23G93 (macOS 14.7) names the E cluster EACC0, 26B123 (macOS 27.2) EACC. */
+	const char *names[] = { "EACC0", "EACC" };
+
+	for (int i = 0; i < 2; i++) {
+		j516c_tables(names[i]);
+		memset(&lay, 0, sizeof(lay));
+		CHECK(J516C_CHECKED() == NULL);
+		CHECK(lay.clients == 3 && lay.cpu_first == 0x210 && lay.state_first == 8);
+		CHECK(pmp_floor_req_update(&lay) == 0x11088 && pmp_floor_layout_end(&lay) <= 0x30000);
+	}
+	/* Both names, or either name twice, is not one E-cluster client. */
+	j516c_tables("EACC0");
+	memcpy(jdev + 20 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC", 4);
+	CHECK(J516C_CHECKED() && !strcmp(J516C_CHECKED(), "CPU clients EACC0/PACC0 not named once"));
+	j516c_tables("EACC");
+	memcpy(jdev + 20 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC", 4);
+	CHECK(J516C_CHECKED() && !strcmp(J516C_CHECKED(), "CPU clients EACC0/PACC0 not named once"));
+
+	/* A cleared CPU selector shifts the slots: AGX would take a CPU entry. */
+	for (int rec = 10; rec <= 12; rec++) {
+		j516c_tables("EACC");
+		SELECTOR(rec, 0);
+		J516C_REFUSED(SLOTS);
+	}
+	/* A foreign DVFS record before the CPUs takes entry 0. */
+	j516c_tables("EACC0");
+	SELECTOR(3, 1);
+	J516C_REFUSED(SLOTS);
+	/* CPUs out of order: PACC0 before the E cluster. */
+	j516c_tables("EACC0");
+	memcpy(jdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC0", 5);
+	memcpy(jdev + 11 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5);
+	J516C_REFUSED(SLOTS);
+	/* Fewer DVFS records than CPU clients. */
+	j516c_tables("EACC");
+	for (int rec = 12; rec < J516C_RECORDS; rec++)
+		SELECTOR(rec, 0);
+	J516C_REFUSED(SLOTS);
+	/* PACC1 twice, with or without its own selector. */
+	j516c_tables("EACC");
+	memcpy(jdev + 20 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1\0\0", 7);
+	J516C_REFUSED("CPU client PACC1 named more than once");
+	SELECTOR(20, 0);
+	J516C_REFUSED("CPU client PACC1 named more than once");
+	/* No PACC1: two clients, entries 0 and 1 still the E cluster and PACC0. */
+	j516c_tables("EACC");
+	memset(jdev + 12 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, 0, 8);
+	CHECK(J516C_CHECKED() == NULL && lay.clients == 2);
+
+	/*
+	 * Differential: the legacy (unordered) contract is unchanged. It refuses
+	 * EACC alone, admits EACC0 with EACC, refuses a duplicate PACC1 and
+	 * ignores the selectors; the ordered (T6031) path differs only there.
+	 */
+	j516c_tables("EACC");
+	CHECK(J516C_LEGACY() && !strcmp(J516C_LEGACY(), "CPU clients EACC0/PACC0 not named once"));
+	j516c_tables("EACC0");
+	memcpy(jdev + 20 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC", 4);
+	CHECK(J516C_LEGACY() == NULL && lay.clients == 3);
+	j516c_tables("EACC0");
+	memcpy(jdev + 20 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	CHECK(J516C_LEGACY() && !strcmp(J516C_LEGACY(), "CPU client PACC1 named more than once"));
+	j516c_tables("EACC0");
+	SELECTOR(10, 0);
+	SELECTOR(3, 1);
+	CHECK(J516C_LEGACY() == NULL && lay.clients == 3);
+	tables();
+	CHECK(CHECKED() == NULL);
+	CHECK(pmp_floor_tables_check_ordered(dev, sizeof(dev), rng, sizeof(rng), &lay, true) &&
+	      !strcmp(pmp_floor_tables_check_ordered(dev, sizeof(dev), rng, sizeof(rng), &lay, true),
+		      SLOTS));
+	return 0;
+}
+
 int main(void)
 {
-	int (*t[])(void) = { words, busy, governor, rate_limit, traces, admission };
+	int (*t[])(void) = { words, busy, governor, rate_limit, traces, admission, j516c };
 	for (unsigned int i = 0; i < sizeof(t) / sizeof(t[0]); i++)
 		if (t[i]())
 			return 1;
@@ -513,6 +668,596 @@ int main(void)
     print('pmp-floor: referenced sampling, removal and hotplug passed')
 
 
+HOTPLUG_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#define NCPU 4
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < NCPU; (cpu)++)
+#define for_each_online_cpu(cpu) for_each_possible_cpu(cpu) if (cpu_online(cpu))
+#define __percpu
+#define READ_ONCE(x) (x)
+#define xchg(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define hlist_entry_safe(p, t, m) ((p) ? container_of(p, t, m) : NULL)
+#define per_cpu_ptr(p, cpu) (&(p)[cpu])
+#define msecs_to_jiffies(ms) (ms)
+#define PMP_FLOOR_SAMPLE_MS 30
+struct hlist_node { int unused; };
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct delayed_work { bool pending; int cpu; };
+struct pmp_floor_idle { struct delayed_work work; void *f; };
+struct pmp_floor {
+	bool enabled, stopped, suspended, faulted, primed;
+	unsigned long next_sample;
+	int lock;
+	bool fw_demand;
+	struct { bool raised; } gov;
+	unsigned int gpu_pct;
+	struct { unsigned int gpu_busy_pct; } cfg;
+	struct delayed_work work;
+	struct pmp_floor_idle *idle;
+	struct hlist_node hp_node;
+	int hp_state;
+};
+static bool online[NCPU], read_locked, hotplug_held, registered;
+static int fired[NCPU], removes;
+static bool pmp_floor_fw_demand(struct pmp_floor *f) { return f->fw_demand; }
+static unsigned long jiffies, samples;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
+static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static void pmp_floor_sample(struct pmp_floor *f) { samples++; f->primed = true; }
+static void cpus_read_lock(void) { assert(!read_locked && !hotplug_held); read_locked = true; }
+static void cpus_read_unlock(void) { assert(read_locked); read_locked = false; }
+static bool cpu_online(unsigned int cpu) { assert(read_locked); return online[cpu]; }
+static bool queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; if (w->pending) return false; w->pending = true; w->cpu = cpu; return true; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ return queue_delayed_work_on(-1, wq, w, d); }
+static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
+static void cpuhp_state_remove_instance_nocalls(int state, struct hlist_node *n)
+{ assert(state == 7 && registered); (void)n; registered = false; removes++; }
+static void cpuhp_remove_multi_state(int state) { assert(state == 7 && !registered); }
+"""
+
+
+def hotplug_checks():
+    # Failure modes: a CPU that comes online after the last pmp_floor_queue()
+    # never gets a sampler (only it busy => the floor never rises), an
+    # outgoing CPU's sampler survives (its timer migrates), a callback takes
+    # the CPU hotplug lock it already runs under, callbacks after stop.
+    src = SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
+                                          'static void pmp_floor_queue(',
+                                          'static void pmp_floor_run(',
+                                          'static int pmp_floor_cpu_online(',
+                                          'static int pmp_floor_cpu_offline(',
+                                          'static void pmp_floor_hp_remove('))
+    stop = block(src, 'static void pmp_floor_stop(')
+    assert stop.index('pmp_floor_hp_remove(f);') < stop.index('pmp_floor_cancel(f);')
+    probe = block(src, 'static int pmp_floor_probe(')
+    assert 'cpuhp_state_add_instance_nocalls(f->hp_state, &f->hp_node)' in probe
+    assert 'devm_add_action_or_reset(dev, pmp_floor_hp_remove_action, f)' in probe
+    main = r"""
+/* The hotplug core: callbacks run on the CPU with CPU hotplug held. */
+static void cpu_up(struct pmp_floor *f, unsigned int cpu)
+{ online[cpu] = true; if (registered) { hotplug_held = true; pmp_floor_cpu_online(cpu, &f->hp_node); hotplug_held = false; } }
+static void cpu_down(struct pmp_floor *f, unsigned int cpu)
+{ if (registered) { hotplug_held = true; pmp_floor_cpu_offline(cpu, &f->hp_node); hotplug_held = false; } online[cpu] = false; }
+/* A deferrable timer fires only on its own CPU while that CPU runs. */
+static void run_only(struct pmp_floor *f, unsigned int cpu)
+{ struct delayed_work *w = &f->idle[cpu].work; if (w->pending && w->cpu == (int)cpu) { w->pending = false; fired[cpu]++; } }
+int main(void)
+{
+	struct pmp_floor_idle idle[NCPU] = {0};
+	struct pmp_floor f = { .enabled = true, .idle = idle, .hp_state = 7,
+		.cfg.gpu_busy_pct = 40 };
+	/* A qualifying first GPU sample needs another timed sample on idle CPUs. */
+	f.gpu_pct = 60;
+	jiffies = 30;
+	pmp_floor_run(&f);
+	assert(samples == 1 && f.work.pending);
+	pmp_floor_run(&f);
+	jiffies = 59;
+	pmp_floor_run(&f);
+	assert(samples == 1);
+	jiffies = 60;
+	pmp_floor_run(&f);
+	assert(samples == 2);
+	/* Early timed work sees the newest report even before a due sample. */
+	f.work.pending = false;
+	f.gpu_pct = 0;
+	f.fw_demand = true;
+	jiffies = 61;
+	pmp_floor_run(&f);
+	assert(samples == 2 && f.work.pending);
+	f.fw_demand = false;
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.gpu_pct = 0;
+	/* A firmware report may have queued this timer concurrently. */
+	pmp_floor_queue(&f);
+	assert(f.work.pending);
+	f.work.pending = false;
+	registered = true;
+	online[0] = true;				/* CPU0 only, at admission */
+	pmp_floor_queue(&f);
+	assert(idle[0].work.pending && !idle[1].work.pending && !f.work.pending);
+	cpu_up(&f, 1);					/* online while idle */
+	assert(idle[1].work.pending && idle[1].work.cpu == 1);
+	run_only(&f, 1);				/* control: only the new CPU is busy */
+	assert(fired[1] == 1 && fired[0] == 0);
+	pmp_floor_queue(&f);				/* its sampler re-arms itself */
+	assert(idle[1].work.pending && idle[0].work.pending);
+	cpu_down(&f, 1);				/* outgoing CPU: sampler dropped */
+	assert(!idle[1].work.pending);
+	pmp_floor_queue(&f);
+	assert(!idle[1].work.pending && idle[0].work.pending);
+	f.gov.raised = true; pmp_floor_queue(&f);	/* raised: regular worker only */
+	assert(!idle[0].work.pending && f.work.pending);
+	cpu_up(&f, 2);					/* extra sampler while raised is harmless */
+	f.gov.raised = false; f.work.pending = false; idle[2].work.pending = false;
+	f.enabled = false; cpu_up(&f, 3);		/* not admitted/enabled: nothing armed */
+	assert(!idle[3].work.pending);
+	f.enabled = true; f.stopped = true;
+	pmp_floor_hp_remove(&f); pmp_floor_hp_remove(&f);
+	assert(removes == 1 && f.hp_state == -1);
+	cpu_down(&f, 3); cpu_up(&f, 3);			/* no callbacks after stop */
+	assert(!idle[3].work.pending);
+	printf("pmp-floor: CPU hotplug sampler coverage passed\n");
+	return 0;
+}
+"""
+    mutants = {
+        'online-not-armed': ('if (READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)',
+                             'if (0 && READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)'),
+        'offline-kept': ('cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);\n\treturn 0;',
+                         '(void)cpu;\n\treturn 0;'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 'hp.c').write_text(HOTPLUG_HARNESS + body + main)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                            *([] if name == 'production' else ['-Wno-unused']),
+                            str(d / 'hp.c'), '-o', str(d / 'hp')], check=True)
+            r = subprocess.run([str(d / 'hp')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'hotplug mutant {name} survived'
+                print(f'pmp-floor: hotplug mutant {name} killed')
+
+
+START_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define BIT_ULL(x) (1ULL << (x))
+#define u8 uint8_t
+#define u64 unsigned long long
+#define __iomem
+#define HZ 100
+#define EINVAL 22
+#define EIO 5
+#define EBUSY 16
+#define EAGAIN 11
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define PMP_REPORT_READY 0x1
+#define IORESOURCE_MEM 0x200
+#define lockdep_assert_held(l) assert(*(l))
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define dev_warn(d, ...) (warns++, (void)(d))
+#define dev_info(d, ...) (infos++, (void)(d))
+#define dev_dbg(d, ...) ((void)(d))
+#include "gov.h"
+struct work_struct { int unused; };
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct delayed_work { struct work_struct work; bool pending; };
+struct device { int unused; };
+struct device_node { int unused; };
+struct resource { u64 size; };
+struct apple_pmp_report_offsets { unsigned int status; bool devices_ordered, floor_ordered_slots; };
+struct apple_pmp_report { void __iomem *base; const struct apple_pmp_report_offsets *offsets; };
+struct pmp_floor {
+	struct apple_pmp_report *rep;
+	struct device *dev;
+	struct device_node *pmp;
+	void __iomem *update, *other[PMP_FLOOR_CLIENTS_MAX - 1], *state;
+	unsigned int others;
+	int lock;
+	struct delayed_work start_work;
+	struct pmp_floor_gov_cfg cfg;
+	struct pmp_floor_layout layout;
+	u64 on;
+	bool all, admitted, enabled, stopped, suspended;
+	const char *why;
+	unsigned int start_polls;
+	u64 initial, word, resp[4];
+};
+static int warns, infos, queued, primes;
+static u64 regs[0x30000 / 8];
+static unsigned char sdev[14 * PMP_FLOOR_REC_SIZE], srng[2 * PMP_FLOOR_RANGE_SIZE];
+static struct resource res = { 0x30000 };
+static struct device fdev;
+static struct device_node fpmp;
+static u64 readq(const void __iomem *a) { return *(const u64 *)a; }
+static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static void mutex_lock(int *l) { assert(!*l); *l = 1; }
+static void mutex_unlock(int *l) { assert(*l); *l = 0; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; queued++; if (w->pending) return false; w->pending = true; return true; }
+static struct device *to_platform_device(struct device *d) { return d; }
+static struct resource *platform_get_resource(struct device *d, unsigned int t, unsigned int n)
+{ assert(d == &fdev && t == IORESOURCE_MEM && !n); return &res; }
+static u64 resource_size(const struct resource *r) { return r->size; }
+static const void *of_get_property(const struct device_node *np, const char *name, int *len)
+{
+	assert(np == &fpmp);
+	if (!strcmp(name, "apple,tunable-soc-device")) { *len = sizeof(sdev); return sdev; }
+	assert(!strcmp(name, "apple,tunable-ptd-range"));
+	*len = sizeof(srng);
+	return srng;
+}
+static void pmp_floor_prime(struct pmp_floor *f) { (void)f; primes++; }
+static void pmp_floor_queue(struct pmp_floor *f) { (void)f; }
+static void put32(unsigned char *p, unsigned int v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
+"""
+
+START_MAIN = r"""
+static const struct apple_pmp_report_offsets offs = {
+	.status = 0x10, .devices_ordered = true, .floor_ordered_slots = true,
+};
+/* T6030: ID-ordered records, but the legacy floor admission. */
+static const struct apple_pmp_report_offsets offs_t6030 = { .status = 0x10, .devices_ordered = true };
+static struct apple_pmp_report rep = { regs, &offs };
+static struct pmp_floor f;
+
+/* T6031-shaped: E, PACC0, PACC1 and AGX own SOC-DEV-DVFS entries 0..3. */
+static void reset(void)
+{
+	static const char *names[] = { "EACC", "PACC0", "PACC1", "AGX" };
+
+	memset(sdev, 0, sizeof(sdev));
+	memset(srng, 0, sizeof(srng));
+	memset(regs, 0, sizeof(regs));
+	for (int i = 0; i < 14; i++)
+		put32(sdev + i * PMP_FLOOR_REC_SIZE, i + 1);
+	for (int i = 0; i < 4; i++) {
+		memcpy(sdev + (10 + i) * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, names[i], strlen(names[i]));
+		put32(sdev + (10 + i) * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, 2);
+	}
+	put32(srng, PMP_FLOOR_STATE_RANGE);
+	put32(srng + PMP_FLOOR_RANGE_BASE, 8);
+	put32(srng + PMP_FLOOR_RANGE_COUNT, 4);
+	memcpy(srng + PMP_FLOOR_RANGE_NAME, "DVFS-STATE", 10);
+	put32(srng + PMP_FLOOR_RANGE_SIZE, PMP_FLOOR_CPU_RANGE);
+	put32(srng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE, 0x210);
+	put32(srng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_COUNT, 48);
+	memcpy(srng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_NAME, "SOC-DEV-DVFS", 12);
+	memset(&f, 0, sizeof(f));
+	rep.offsets = &offs;
+	f.rep = &rep;
+	f.dev = &fdev;
+	f.pmp = &fpmp;
+	f.all = true;
+	warns = infos = queued = primes = 0;
+}
+
+/* One run of the start worker, as the workqueue would. */
+static void poll(void)
+{
+	f.start_work.pending = false;
+	pmp_floor_start_work(&f.start_work.work);
+	assert(!f.lock);
+}
+
+int main(void)
+{
+	/* READY, then DVFS-STATE[0] valid only on the fourth poll: retried, then admitted. */
+	reset();
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	for (int i = 0; i < 3; i++) {
+		poll();
+		assert(!f.admitted && !f.why && f.start_work.pending && f.start_polls == (unsigned int)i + 1);
+	}
+	/* Still transient: resume's re-arm condition holds, nothing terminal recorded. */
+	assert(!f.stopped && !f.admitted && !f.why);
+	regs[0x80 / 8] = 0x1234;
+	poll();
+	assert(f.admitted && f.enabled && !f.why && !f.start_work.pending && !warns && infos == 1);
+	assert(f.layout.clients == 3 && f.others == 2 && primes == 1 && f.resp[0] == 0x1234);
+	assert((char *)f.update == (char *)regs + 0x11088);
+	assert((char *)f.other[0] == (char *)regs + 0x11080 && (char *)f.other[1] == (char *)regs + 0x11090);
+
+	/* READY but DVFS-STATE[0] never valid: refused only once the polls run out. */
+	reset();
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	for (unsigned int i = 1; i < PMP_FLOOR_START_POLLS; i++) {
+		poll();
+		assert(!f.why && f.start_work.pending);
+	}
+	poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "DVFS-STATE not ready"));
+	assert(!f.start_work.pending && warns == 1 && f.start_polls == PMP_FLOOR_START_POLLS);
+
+	/* Never READY: the existing bound and reason. */
+	reset();
+	for (unsigned int i = 0; i < PMP_FLOOR_START_POLLS; i++)
+		poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "PMP never reported READY") && warns == 1);
+
+	/* A table error is terminal at once, even with DVFS-STATE not yet valid. */
+	reset();
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	put32(sdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, 0);
+	poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "SOC-DEV-DVFS entries not owned by the CPU clients"));
+	assert(!f.start_work.pending && warns == 1 && f.start_polls == 0);
+
+	/* T6030 keeps the legacy contract: EACC alone is not EACC0, selectors are ignored. */
+	reset();
+	rep.offsets = &offs_t6030;
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "CPU clients EACC0/PACC0 not named once"));
+	reset();
+	rep.offsets = &offs_t6030;
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	memcpy(sdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5);
+	put32(sdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, 0);
+	poll();
+	assert(f.admitted && !f.why && f.layout.clients == 3);
+
+	printf("pmp-floor: start worker transient DVFS-STATE retry passed\n");
+	return 0;
+}
+"""
+
+
+def start_checks():
+    # Failure modes: READY with DVFS-STATE[0] still 0 ends admission for the
+    # boot (no retry, f->why blocks resume), the retry is unbounded, or a
+    # table error becomes retryable.
+    src = SRC.read_text()
+    polls = re.search(r'#define PMP_FLOOR_START_POLLS\s+(\d+)', src).group(1)
+    fns = ''.join(block(src, f) for f in ('static void pmp_floor_read_state(',
+                                          'static int pmp_floor_admit(',
+                                          'static void pmp_floor_start_work('))
+    mutants = {
+        'transient-terminal': ('\t\tif (!f->resp[0])\n\t\t\treturn -EAGAIN;',
+                               '\t\tif (!f->resp[0])\n\t\t\treturn -EIO;'),
+        'no-retry': ('if (ret == -EAGAIN) {', 'if (status != PMP_REPORT_READY) {'),
+        'unbounded': ('if (++f->start_polls >= PMP_FLOOR_START_POLLS) {',
+                      'if (++f->start_polls >= PMP_FLOOR_START_POLLS * 2) {'),
+        'unordered-admit': ('&f->layout, rep->offsets->floor_ordered_slots);', '&f->layout, false);'),
+        # Gate the 27.2 rules on record order, which also takes T6030.
+        'devices-ordered-admit': ('&f->layout, rep->offsets->floor_ordered_slots);',
+                                  '&f->layout, rep->offsets->devices_ordered);'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 'st.c').write_text(START_HARNESS + f'#define PMP_FLOOR_START_POLLS {polls}\n' +
+                                    body + START_MAIN)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-fsanitize=address,undefined',
+                            '-fno-sanitize-recover=all', str(d / 'st.c'), '-o', str(d / 'st')],
+                           check=True)
+            r = subprocess.run([str(d / 'st')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'start mutant {name} survived'
+                print(f'pmp-floor: start mutant {name} killed')
+
+
+FW_ACCOUNT_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define BIT_ULL(x) (1ULL << (x))
+#define u32 uint32_t
+#define u64 uint64_t
+#define NCPU 2
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < NCPU; (cpu)++)
+#define per_cpu_ptr(p, cpu) (&(p)[cpu])
+#define msecs_to_jiffies(ms) (ms)
+#define PMP_FLOOR_SAMPLE_MS 30
+#define lockdep_assert_held(l) assert(*(l))
+#define spin_lock_irqsave(l, flags) do { (void)(l); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(l); (void)(flags); } while (0)
+#include "gov.h"
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct delayed_work { bool pending; };
+struct pmp_floor_idle { struct delayed_work work; void *f; };
+struct pmp_floor {
+	int lock;
+	struct { unsigned int gpu_busy_pct; } cfg;
+	struct delayed_work work;
+	struct pmp_floor_idle *idle;
+	u64 fw_busy_ns, fw_admitted, fw_end, fw_span;
+	unsigned int fw_gpu_pct;
+	bool fw_active;
+};
+static struct {
+	int lock;
+	bool busy;
+	u64 since, busy_ns, edges;
+	struct pmp_floor *wake;
+} pmp_floor_gpu;
+static u64 mock_fw_now;
+static u32 mock_arch_rate = 1000;
+static u64 pmp_floor_fw_now(void) { return mock_fw_now; }
+static u32 arch_timer_get_rate(void) { return mock_arch_rate; }
+static bool cancel_delayed_work(struct delayed_work *w)
+{ bool was = w->pending; w->pending = false; return was; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; if (w->pending) return false; w->pending = true; return true; }
+"""
+
+
+def fw_account_checks():
+    # Failure modes: duplicate endpoint or invalid/older report clears live GPU
+    # demand, power-transition reset fails to clear live demand, invalid/duplicate
+    # report credits busy_ns, or natural expiry is broken.
+    src = SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
+                                          'static bool pmp_floor_fw_demand(',
+                                          'void apple_pmp_floor_gpu_account(',
+                                          'static u64 pmp_floor_gpu_busy_ns(',
+                                          'static void pmp_floor_fw_enable('))
+    main = r"""
+int main(void)
+{
+	struct pmp_floor_idle idle[NCPU] = {0};
+	struct pmp_floor f = {
+		.lock = 1,
+		.cfg.gpu_busy_pct = 40,
+		.idle = idle,
+	};
+	unsigned int fw_pct = 0;
+	u64 fw_busy = 0;
+
+	pmp_floor_gpu.wake = &f;
+
+	/* Admit at tick 2000 with a 1000 Hz counter. */
+	mock_fw_now = 2000;
+	mock_arch_rate = 1000;
+	pmp_floor_fw_enable(&f, true);
+	assert(f.fw_active && f.fw_admitted == 2000 && f.fw_span == 0);
+	assert(!pmp_floor_fw_demand(&f));
+
+	/* Deliver a valid 75% window [2100, 2200] at tick 2201. */
+	idle[0].work.pending = true;
+	mock_fw_now = 2201;
+	apple_pmp_floor_gpu_account(2100, 2200, 1000, 75000000ULL, 75);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL);
+	assert(!idle[0].work.pending && f.work.pending);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Duplicate endpoint start==end==2200 at tick 2202 must preserve demand. */
+	f.work.pending = false;
+	mock_fw_now = 2202;
+	apple_pmp_floor_gpu_account(2200, 2200, 1000, 0, 0);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL && !f.work.pending);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Repeated identical window, older window, overlapping start, bad hz/pct/end. */
+	mock_fw_now = 2203;
+	apple_pmp_floor_gpu_account(2100, 2200, 1000, 75000000ULL, 0);
+	apple_pmp_floor_gpu_account(2050, 2150, 1000, 10000000ULL, 10);
+	apple_pmp_floor_gpu_account(2150, 2203, 1000, 10000000ULL, 10);
+	apple_pmp_floor_gpu_account(2200, 2203, 2000, 1000000ULL, 10);
+	apple_pmp_floor_gpu_account(2200, 2203, 1000, 1000000ULL, 101);
+	apple_pmp_floor_gpu_account(2200, 2250, 1000, 1000000ULL, 10);
+	apple_pmp_floor_gpu_account(2202, 2201, 1000, 0, 0);
+	apple_pmp_floor_gpu_account(0, 0, 0, 0, 1);
+	apple_pmp_floor_gpu_account(0, 0, 1000, 0, 0);
+	assert(f.fw_span == 100 && f.fw_end == 2200 && f.fw_gpu_pct == 75);
+	assert(f.fw_busy_ns == 75000000ULL);
+	assert(pmp_floor_fw_demand(&f));
+
+	/* Previous window remains live through tick 2299 and expires naturally at 2300. */
+	mock_fw_now = 2299;
+	assert(pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 75 && fw_busy == 75000000ULL);
+	mock_fw_now = 2300;
+	assert(!pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 0 && fw_busy == 75000000ULL);
+
+	/* New live window [2200, 2300], then explicit all-zero power-transition reset. */
+	mock_fw_now = 2301;
+	apple_pmp_floor_gpu_account(2200, 2300, 1000, 80000000ULL, 80);
+	assert(f.fw_span == 100 && f.fw_end == 2300 && f.fw_gpu_pct == 80);
+	assert(f.fw_busy_ns == 155000000ULL && pmp_floor_fw_demand(&f));
+
+	mock_fw_now = 2305;
+	apple_pmp_floor_gpu_account(0, 0, 0, 0, 0);
+	assert(f.fw_span == 0 && f.fw_gpu_pct == 0 && f.fw_busy_ns == 155000000ULL);
+	assert(!pmp_floor_fw_demand(&f));
+	pmp_floor_gpu_busy_ns(&f, 0, NULL, &fw_pct, &fw_busy);
+	assert(fw_pct == 0 && fw_busy == 155000000ULL);
+
+	/* Stale pre-reset window cannot resurrect demand; post-reset window succeeds. */
+	mock_fw_now = 2306;
+	apple_pmp_floor_gpu_account(2150, 2250, 1000, 50000000ULL, 90);
+	assert(!pmp_floor_fw_demand(&f) && f.fw_busy_ns == 155000000ULL);
+
+	mock_fw_now = 2401;
+	apple_pmp_floor_gpu_account(2310, 2400, 1000, 60000000ULL, 67);
+	assert(f.fw_span == 90 && f.fw_end == 2400 && f.fw_gpu_pct == 67);
+	assert(f.fw_busy_ns == 215000000ULL && pmp_floor_fw_demand(&f));
+
+	/* A valid 0% window replaces demand cleanly. */
+	mock_fw_now = 2451;
+	apple_pmp_floor_gpu_account(2400, 2450, 1000, 0, 0);
+	assert(f.fw_span == 50 && f.fw_end == 2450 && f.fw_gpu_pct == 0);
+	assert(!pmp_floor_fw_demand(&f));
+
+	printf("pmp-floor: firmware GPU window accounting passed\n");
+	return 0;
+}
+"""
+    mutants = {
+        'dup-clears-demand': ('if (span && pct <= 100 && start >= f->fw_end) {',
+                              'if (1) {'),
+        'reset-ignored': ('if (!start && !end && !hz && !busy_ns && !pct) {',
+                          'if (0 && !start && !end && !hz && !busy_ns && !pct) {'),
+        'older-overwrites': ('if (span && pct <= 100 && start >= f->fw_end) {',
+                             'if (span && pct <= 100) {'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 'fw.c').write_text(FW_ACCOUNT_HARNESS + body + main)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                            *([] if name == 'production' else ['-Wno-unused']),
+                            str(d / 'fw.c'), '-o', str(d / 'fw')], check=True)
+            r = subprocess.run([str(d / 'fw')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'fw-account mutant {name} survived'
+                print(f'pmp-floor: fw-account mutant {name} killed')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--mutant', choices=sorted(MUTANTS))
@@ -526,6 +1271,9 @@ def main():
     else:
         static_checks()
         sampling_checks()
+        hotplug_checks()
+        start_checks()
+        fw_account_checks()
     with tempfile.TemporaryDirectory(dir=a.out) as d:
         d = Path(d)
         (d / 'gov.h').write_text(hdr)

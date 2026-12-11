@@ -201,6 +201,23 @@ pub(crate) fn op_sleep() -> ControlOp {
     }
 }
 
+/// Asks the enclave to save its state for a resume from a saved image and
+/// gate its own power domain. The sleep-type (`param`) is the only difference
+/// from [`op_sleep`]: a plain sleep keeps the enclave resident; a hibernation
+/// tells it the host is about to write an image it will resume from a cold
+/// boot, after which the enclave is re-booted rather than woken.
+pub(crate) fn op_hibernate() -> ControlOp {
+    ControlOp {
+        ty: 0x0c,
+        param: 0x03,
+        data: 0,
+        expect_reply: true,
+        timeout_ms: SLEEP_TIMEOUT_MS,
+        reserved_tag: false,
+        name: c"HIBERNATE",
+    }
+}
+
 pub(crate) fn encode_control(op: &ControlOp, tag: u8) -> Message {
     Message {
         msg0: u64::from(EP_CONTROL)
@@ -326,6 +343,15 @@ mod tests {
     fn sleep_request_matches_the_trace() {
         let msg = encode_control(&op_sleep(), TAG_SLEEP);
         assert_eq!(msg.msg0, 0x0000_0000_020c_0800);
+        assert_eq!(msg.msg1, 0);
+    }
+
+    #[test]
+    fn hibernate_request_differs_only_in_the_sleep_type() {
+        // Same endpoint, tag and opcode as a plain sleep; only the sleep-type
+        // (param) rises from 2 to 3.
+        let msg = encode_control(&op_hibernate(), TAG_SLEEP);
+        assert_eq!(msg.msg0, 0x0000_0000_030c_0800);
         assert_eq!(msg.msg1, 0);
     }
 

@@ -36,6 +36,7 @@ pub(crate) enum ComputeProgram {
 }
 
 const V25F84_REGISTERS: usize = 36;
+const V25F84_REGISTERS_MAX: usize = V25F84_REGISTERS + 1;
 const V25F84_CHECKPOINTS: [u16; 4] = [34, 35, 35, V25F84_REGISTERS as u16];
 const V25F84_UNK_0A599_FIRST: u64 = 0x0000_0132_0040_0020;
 
@@ -49,7 +50,7 @@ const V25F84_UNK_0A599_FIRST: u64 = 0x0000_0132_0040_0020;
 /// registers the program writes are the native `generateRegisterList`
 /// formulas use `com.apple.AGXG17P`; the
 /// disabled program keeps the native disabled constants.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScratchRequest {
     pages: u16,
     window: u64,
@@ -75,6 +76,15 @@ impl ScratchRequest {
     /// Native tail reservation when enabled.
     const TAIL_ENABLED: u64 = 8;
 
+    /// Disabled shader-context scratch request.
+    pub(crate) const NONE: Self = Self {
+        pages: 0,
+        window: Self::WINDOW_DISABLED,
+        stack: Self::STACK_DISABLED,
+        driver: 0,
+        tail: 0,
+    };
+
     /// Payload-free layouts request no scratch even if depth/cliques are set.
     /// Otherwise derive the Gen1 end and round it up with the native two-page
     /// guard; the per-register words are the native formulas, so they are
@@ -85,13 +95,7 @@ impl ScratchRequest {
         let user = (layout >> 32) & u64::from(u16::MAX);
         let driver = (layout >> 48) & u64::from(u16::MAX);
         if user == 0 && driver == 0 {
-            return Ok(Self {
-                pages: 0,
-                window: Self::WINDOW_DISABLED,
-                stack: Self::STACK_DISABLED,
-                driver: 0,
-                tail: 0,
-            });
+            return Ok(Self::NONE);
         }
         let threads = cliques.checked_mul(Self::THREADS_PER_CLIQUE).ok_or(EINVAL)?;
         let stack_bytes = threads
@@ -147,10 +151,11 @@ impl ScratchRequest {
     }
 
     fn checkpoints(self, program: ComputeProgram) -> [u16; 4] {
-        match program {
-            ComputeProgram::G17P => CHECKPOINTS.map(|count| count + u16::from(self.enabled())),
+        let base = match program {
+            ComputeProgram::G17P => CHECKPOINTS,
             ComputeProgram::V25F84 => V25F84_CHECKPOINTS,
-        }
+        };
+        base.map(|count| count + u16::from(self.enabled()))
     }
 }
 const ALT_REGISTERS: usize = 4;
@@ -251,7 +256,7 @@ impl OperandState {
 /// count.
 const CHECKPOINTS: [u16; 4] = [39, 40, 40, COMPUTE_REGISTERS as u16];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntersectionTables {
     pub(crate) pool: u64,
     pub(crate) pool_bytes: u64,
@@ -294,6 +299,20 @@ impl IntersectionTables {
             return Err(EINVAL);
         }
         Ok(Self { pool, pool_bytes, auxiliary: 0, first, count, default_program, default_control })
+    }
+
+    pub(crate) fn parse_opt(bytes: &[u8]) -> Result<Option<Self>> {
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        if chunks
+            .into_iter()
+            .all(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()) == 0)
+            && rem.iter().all(|&b| b == 0)
+        {
+            return Ok(None);
+        }
+        let tables = Self::parse(bytes)?;
+        Ok(tables.enabled().then_some(tables))
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
@@ -450,7 +469,7 @@ fn compute_registers(args: &ComputeArgs) -> Result<[RegisterWrite; COMPUTE_REGIS
     ])
 }
 
-fn compute_registers_25f84(args: &ComputeArgs) -> Result<[RegisterWrite; V25F84_REGISTERS]> {
+fn compute_registers_25f84(args: &ComputeArgs) -> Result<[RegisterWrite; V25F84_REGISTERS_MAX]> {
     let preempt = args.preempt_va;
     let operand = args.operand_state_va;
     let state = args.operand;
@@ -459,6 +478,7 @@ fn compute_registers_25f84(args: &ComputeArgs) -> Result<[RegisterWrite; V25F84_
     let intersection = args.intersection.words();
 
     Ok([
+        RegisterWrite::new(0x017d9, 1),
         RegisterWrite::new(0x1a510, preempt),
         RegisterWrite::new(0x1a420, args.cdm_va),
         RegisterWrite::new(0x1a4d0, offset_va(preempt, PREEMPT_STATE[0])?),
@@ -641,15 +661,15 @@ impl ComputeDescriptor {
         self.context_id = args.context_id.into();
         self.work_state_va = args.work_state_va;
         self.checkpoints = args.scratch.checkpoints(args.program);
+        let first = usize::from(!args.scratch.enabled());
         match args.program {
             ComputeProgram::G17P => {
                 let registers = compute_registers(args)?;
-                let first = usize::from(!args.scratch.enabled());
                 self.registers.set(registers_va, &registers[first..])?;
             }
             ComputeProgram::V25F84 => {
-                self.registers
-                    .set(registers_va, &compute_registers_25f84(args)?)?;
+                let registers = compute_registers_25f84(args)?;
+                self.registers.set(registers_va, &registers[first..])?;
             }
         }
         self.alt_registers.set(alt_registers_va, &alt_registers)?;
@@ -776,3 +796,187 @@ impl QueueContextItem {
     }
 }
 static_assert!(size_of::<QueueContextItem>() == 0x200);
+
+#[kunit_tests(asahi_g17_compute_program)]
+mod tests {
+    use super::*;
+    use crate::g17::fw::variant::{V25F84, V26B123};
+
+    fn zeroed_descriptor() -> KBox<ComputeDescriptor> {
+        let mut desc = KBox::<ComputeDescriptor>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `ComputeDescriptor` implements `Zeroable` and all-zero bytes are valid.
+        unsafe {
+            core::ptr::write_bytes(desc.as_mut_ptr(), 0, 1);
+        }
+        // SAFETY: The descriptor was zero-initialized above.
+        unsafe { desc.assume_init() }
+    }
+
+    fn fixture(program: ComputeProgram, scs: bool) -> ComputeArgs {
+        let scratch = ScratchRequest::new(if scs { (1 << 32) | (1 << 24) | 8 } else { 0 }).unwrap();
+        let intersection = if scs {
+            IntersectionTables::new(0x10_0004_0000, 0x4000, 0, 4, 0, 0).unwrap()
+        } else {
+            IntersectionTables::NONE
+        };
+        ComputeArgs {
+            program,
+            intersection,
+            scratch,
+            usc_base: 0x10_0000_0000,
+            cdm_va: 0x10_0001_0000,
+            cdm_end_va: 0x10_0001_0100,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            descriptor_va: 0x10_0002_0000,
+            context_id: 1,
+            context_generation: 1,
+            work_state: 1,
+            work_state_va: 0x10_0005_0000,
+            qid: 0,
+            kick_count: 0,
+            kick: KickTimestamp::FIRST,
+            preempt_va: 0x10_0003_0000,
+            operand_state_va: 0x10_0010_0000,
+            operand: &OperandState::FOUR_BY_TEN,
+            usage_va: 0x10_0006_0000,
+            usage_fw_va: 0x10_0006_0000,
+            free_list_slot: 1,
+            free_list_control_va: 0x10_0007_0000,
+            stamp_va: 0x10_0008_0000,
+            aux_stamp_va: 0x10_0008_0008,
+            status_va: [0x10_0009_0000, 0x10_0009_0008],
+            timestamp_va: 0x10_000a_0000,
+        }
+    }
+
+    fn expected_array_size(count: usize) -> u32 {
+        ((count * core::mem::size_of::<RegisterWrite>()) as u32) << 16 | count as u32
+    }
+
+    #[test]
+    fn v25f84_without_scratch_keeps_36_entry_program_and_checkpoints() {
+        let args = fixture(ComputeProgram::V25F84, false);
+        assert!(!args.scratch.enabled());
+
+        let mut desc = zeroed_descriptor();
+        desc.write_zeroed(&args).unwrap();
+
+        let checkpoints = desc.checkpoints;
+        assert_eq!(checkpoints, V25F84_CHECKPOINTS);
+        assert_eq!(
+            { desc.registers.size },
+            expected_array_size(V25F84_REGISTERS)
+        );
+
+        let entries = &desc.registers.entries[..V25F84_REGISTERS];
+        assert_eq!(
+            (entries[0].reg, entries[0].value),
+            (0x1a510, args.preempt_va)
+        );
+        assert_eq!({ entries[33].reg }, 0x0a5c9);
+        assert_eq!(
+            (entries[34].reg, entries[34].value),
+            (0x1a440, UNK_1A440_FINAL)
+        );
+        assert_eq!((entries[35].reg, entries[35].value), (0x0a599, UNK_0A599));
+        for write in entries {
+            let reg = write.reg;
+            assert_ne!(reg, 0x017d9);
+            assert_ne!(reg, 0x1a141);
+        }
+
+        let bindings = ComputeDescriptor::register_bindings(
+            args.descriptor_va,
+            args.scratch,
+            ComputeProgram::V25F84,
+        )
+        .unwrap();
+        let expected = RegisterArrayBinding::new(
+            args.descriptor_va + ComputeDescriptor::REGISTERS_OFFSET,
+            V25F84_CHECKPOINTS[0] as u8,
+        )
+        .unwrap();
+        assert_eq!(bindings[0], Some(expected));
+    }
+
+    #[test]
+    fn v25f84_with_scratch_prepends_scs_enable_and_shifts_checkpoints() {
+        let plain_args = fixture(ComputeProgram::V25F84, false);
+        let scs_args = fixture(ComputeProgram::V25F84, true);
+        assert!(scs_args.scratch.enabled());
+
+        let mut plain = zeroed_descriptor();
+        plain.write_zeroed(&plain_args).unwrap();
+
+        let mut desc = zeroed_descriptor();
+        desc.write_zeroed(&scs_args).unwrap();
+
+        let checkpoints = desc.checkpoints;
+        assert_eq!(checkpoints, V25F84_CHECKPOINTS.map(|c| c + 1));
+        assert_eq!(
+            { desc.registers.size },
+            expected_array_size(V25F84_REGISTERS_MAX),
+        );
+
+        let plain_entries = &plain.registers.entries[..V25F84_REGISTERS];
+        let scs_entries = &desc.registers.entries[..V25F84_REGISTERS_MAX];
+        assert_eq!((scs_entries[0].reg, scs_entries[0].value), (0x017d9, 1));
+        assert_eq!(
+            (scs_entries[1].reg, scs_entries[1].value),
+            (0x1a510, scs_args.preempt_va),
+        );
+        for (old, new) in plain_entries.iter().zip(&scs_entries[1..]) {
+            assert_eq!({ old.reg }, { new.reg });
+            assert_ne!({ new.reg }, 0x1a141);
+        }
+        assert_eq!({ scs_entries[34].reg }, 0x0a5c9);
+        assert_eq!(
+            (scs_entries[35].reg, scs_entries[35].value),
+            (0x1a440, UNK_1A440_FINAL),
+        );
+        assert_eq!(
+            (scs_entries[36].reg, scs_entries[36].value),
+            (0x0a599, UNK_0A599),
+        );
+
+        let bindings = ComputeDescriptor::register_bindings(
+            scs_args.descriptor_va,
+            scs_args.scratch,
+            ComputeProgram::V25F84,
+        )
+        .unwrap();
+        let expected = RegisterArrayBinding::new(
+            scs_args.descriptor_va + ComputeDescriptor::REGISTERS_OFFSET,
+            (V25F84_CHECKPOINTS[0] + 1) as u8,
+        )
+        .unwrap();
+        assert_eq!(bindings[0], Some(expected));
+    }
+
+    #[test]
+    fn g17p_and_t6041_variants_keep_expected_compute_programs() {
+        let mut desc = zeroed_descriptor();
+        for scs in [false, true] {
+            let args = fixture(ComputeProgram::G17P, scs);
+            crate::g17::fw::clear(&mut *desc);
+            desc.write_zeroed(&args).unwrap();
+            let count = COMPUTE_REGISTERS + usize::from(scs);
+            let checkpoints = desc.checkpoints;
+            assert_eq!(checkpoints, CHECKPOINTS.map(|c| c + u16::from(scs)));
+            assert_eq!({ desc.registers.size }, expected_array_size(count));
+            let first = &desc.registers.entries[0];
+            if scs {
+                assert_eq!((first.reg, first.value), (0x017d9, 1));
+            } else {
+                assert_eq!((first.reg, first.value), (0x1a510, args.preempt_va));
+            }
+        }
+        for variant in [&V25F84, &V26B123] {
+            assert_eq!(variant.compute, ComputeProgram::V25F84);
+            assert!(variant.ray_traversal);
+            assert!(variant.render_ray_query);
+            assert!(!variant.traversal_exclusion);
+        }
+    }
+}

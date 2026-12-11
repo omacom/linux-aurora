@@ -16,10 +16,7 @@ pub(crate) mod storage;
 
 use kernel::prelude::*;
 
-use super::kick::{
-    KickTimestamp, McacheClass, McacheRange, McacheTable, RegisterArray, RegisterArrayBinding,
-    RegisterWrite, WriteRange, MCACHE_INLINE_RANGES,
-};
+use super::kick::{KickTimestamp, RegisterArray, RegisterArrayBinding, RegisterWrite};
 use super::queue::CommandTag;
 use super::{
     clear, offset_va, sampler_max, stamp_value, timestamp_end_va, work_key, ObjectIds, UNK_0A599,
@@ -28,13 +25,8 @@ use super::{
 
 /// Size of a tiling descriptor.
 pub(crate) const TA_DESCRIPTOR_SIZE: usize = 0x9c0;
-/// Size of a [`FragmentSlot`]: the descriptor and its MCache spill table.
+/// Size of a [`FragmentSlot`], the stride of fragment descriptors.
 pub(crate) const FRAGMENT_SLOT_SIZE: usize = 0x2380;
-/// Write ranges of one fragment pass: its attachments and the auxiliary
-/// framebuffer.
-pub(crate) const MCACHE_RANGES_MAX: usize = 17;
-/// Size of the auxiliary framebuffer of a pass.
-pub(crate) const AUX_FB_SIZE: u64 = 0x8000;
 
 /// QoS class of tiling kicks.
 pub(crate) const TA_QOS_CLASS: u8 = 0x0c;
@@ -47,10 +39,10 @@ pub(crate) const RENDER_KICK_EVENT_MASK: [u64; 4] = [0; 4];
 /// from it rather than addresses.
 const USER_BASE: u64 = 0x10_0000_0000;
 /// The VDM control-stream register holds a 39-bit offset from [`USER_BASE`].
-const VDM_OFFSET_LIMIT: u64 = 1 << 39;
+pub(crate) const VDM_OFFSET_LIMIT: u64 = 1 << 39;
 /// The deflake (context) buffer holds three sub-buffers: at its start and at two offsets
 /// that follow the control words of each cluster.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Deflake {
     /// Offsets of the second and third sub-buffers.
     pub(crate) sub: [u64; 2],
@@ -174,7 +166,7 @@ const ZLS_COMPRESS_DEPTH: u64 = 1 << 6;
 const ZLS_COMPRESS_STENCIL: u64 = 1 << 8;
 /// Bits of the main word a partial render sets for itself.
 const ZLS_PARTIAL_CLEAR: u64 = ZLS_COMPRESS_DEPTH | ZLS_COMPRESS_STENCIL | 0xf << 56;
-const STENCIL_CLEAR_BASE: u32 = 0x300;
+pub(crate) const STENCIL_CLEAR_BASE: u32 = 0x300;
 /// Value of the ZLS swizzle registers and descriptor field.
 const ZLS_SWIZZLE: u32 = 0x0404_0404;
 /// Value of register 0x15359 in the partial store and resume arrays; the
@@ -184,10 +176,10 @@ const UNK_15359_PARTIAL: u64 = 0x20;
 /// +0x1f50.
 const UNK_15049: u64 = 0x10_0000;
 /// USC program offsets carry tag bits that are not part of the address.
-const USC_OFFSET_TAG_MASK: u32 = 7;
+pub(crate) const USC_OFFSET_TAG_MASK: u32 = 7;
 
 /// A depth or stencil surface.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ZlsSurface {
     /// GPU address of the surface, or zero when it is not attached.
     pub(crate) va: u64,
@@ -200,7 +192,7 @@ pub(crate) struct ZlsSurface {
 }
 
 /// A USC program and the resource specifier it is launched with.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UscProgram {
     /// Tagged offset of the program in the queue's USC window.
     pub(crate) offset: u32,
@@ -209,7 +201,7 @@ pub(crate) struct UscProgram {
 }
 
 /// Render-pass state from the userspace command.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderPass {
     /// Width of the render target in pixels.
     pub(crate) width: u32,
@@ -295,7 +287,7 @@ pub(crate) struct RenderPass {
 }
 
 /// Kernel-owned objects and identities a render pass uses.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderResources {
     /// UAT context the pass runs in.
     pub(crate) context_id: u16,
@@ -365,7 +357,7 @@ pub(crate) struct RenderResources {
 }
 
 /// Per-stage inputs of a render pass.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderStage {
     /// Queue the stage is kicked on.
     pub(crate) qid: u8,
@@ -388,8 +380,9 @@ pub(crate) struct RenderArgs<'a> {
     pub(crate) resources: &'a RenderResources,
     /// Submission ordinal of the render queue pair, from zero.
     pub(crate) ordinal: u64,
-    /// No earlier render of the queue pair is in flight at submit.
-    pub(crate) pair_idle: bool,
+    /// Whether the tiling descriptor requests a firmware tiling-completion
+    /// notification ([`TaDescriptor::first_kick`]).
+    pub(crate) ta_notify: bool,
     /// Tiling stage.
     pub(crate) ta: RenderStage,
     /// Fragment stage.
@@ -408,7 +401,7 @@ pub(crate) struct RenderArgs<'a> {
 impl RenderArgs<'_> {
     /// Completion stamp value of this pass: the pass's sequence number is the
     /// pair's submission ordinal plus one.
-    fn stamp_value(&self) -> u32 {
+    pub(super) fn stamp_value(&self) -> u32 {
         stamp_value((self.ordinal as u32).wrapping_add(1))
     }
 }
@@ -581,12 +574,12 @@ impl PassWords {
 }
 
 /// Offset of an address from the user window base.
-fn user_offset(va: u64) -> Result<u64> {
+pub(crate) fn user_offset(va: u64) -> Result<u64> {
     va.checked_sub(USER_BASE).ok_or(EINVAL)
 }
 
 /// Offset of an address from the user window base that fits 32 bits.
-fn user_offset32(va: u64) -> Result<u32> {
+pub(crate) fn user_offset32(va: u64) -> Result<u32> {
     u32::try_from(user_offset(va)?).map_err(|_| EINVAL)
 }
 
@@ -1203,11 +1196,24 @@ pub(crate) struct TaDescriptor {
     /// QID of the tiling queue.
     pub(crate) qid: u32,
     pub(crate) unk_8be: u32,
-    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the
-    /// same position. Set on every kick, the firmware also notifies the host of each pass's
-    /// tiling completion, which no retirement needs. On 25G83 a render submitted to an idle
-    /// pair keeps it set: without the notification such a render completes later (render d1
-    /// +12%, two clients at depth 1 +18-24%), while queued renders gain 5-7% without it.
+    /// Non-zero on the first kick of a queue pair, like the fragment descriptor's word at the same
+    /// position. When set on a subsequent kick, the firmware also notifies the host when that
+    /// pass's tiling stage completes. That is a retirement policy, not a descriptor layout, so
+    /// every firmware build that uses [`TaDescriptor::write`] (25G83, 25F84, 26B123, and 26A428;
+    /// M5 uses `write_m5_commands` and is unaffected) follows [`RenderArgs::ta_notify`]
+    /// (`crate::g17::queue::render::ta_notify`).
+    ///
+    /// Setting it on every kick eliminated multi-pass poll stalls past the 32-render in-flight
+    /// window (J616C HZ=250 100-pass 8.8 -> 1.6 ms; M4 Pro HZ=1000 32-200 passes -36 to -39%;
+    /// A18 Pro 26A428 HZ=1000 32-200 passes -13 to -24%), at the cost of extra firmware IRQs on
+    /// single-pass streams (M4 Pro +4-8%, A18 Pro +6-9% at d4-d64) and small multi-pass frames
+    /// (A18 Pro 16-pass mean +10.8%, p99 0.495 -> 1.378 ms, IRQs 14x). Setting it on an idle
+    /// pair keeps depth-1 latency (M4 Pro d1 +12% without it), while deep multi-pass batches
+    /// request strided notifications once the active ring is at least half full plus on the kick
+    /// that fills the window (J616C HZ=1000: 16-pass unchanged at 0.099 -> 0.096 ms and 1.00x
+    /// firmware IRQs, 24-200 passes -22% to -72%, render.light d16 +0.1%, d32 +0.5%). The render
+    /// kick entry's event mask ([`RENDER_KICK_EVENT_MASK`]) is no substitute: it lists events
+    /// the kick waits on ([`super::m5::compute::kick_event_mask`]), not one its completion raises.
     pub(crate) first_kick: u32,
     /// Completion value of the tiling kick (see
     /// [`KickTimestamp::completion_value`]).
@@ -1257,19 +1263,24 @@ static_assert!(core::mem::offset_of!(TaDescriptor, status_va) == 0x945);
 unsafe impl Zeroable for TaDescriptor {}
 
 impl TaDescriptor {
-    const ARRAY_OFFSET: u64 = core::mem::offset_of!(Self, registers) as u64;
+    pub(super) const ARRAY_OFFSET: u64 = core::mem::offset_of!(Self, registers) as u64;
     const UNK_876: u32 = u32::MAX;
     const UNK_932: u8 = 0x44;
     const UNK_93C: u8 = 1;
-    const UNK_93E_FIRST_KICK: [u8; 2] = [0xd0, 0x91];
+    pub(super) const UNK_93E_FIRST_KICK: [u8; 2] = [0xd0, 0x91];
 
     /// Writes the complete descriptor except the completion link.
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
+        let geometry = Geometry::new(args.pass)?;
+        let words = PassWords::new(args.pass)?;
+        self.write_with(args, &geometry, &words)
+    }
+
+    fn write_with(&mut self, args: &RenderArgs<'_>, geometry: &Geometry, words: &PassWords) -> Result {
         let pass = args.pass;
         let resources = args.resources;
-        let geometry = Geometry::new(pass)?;
-        let words = PassWords::new(pass)?;
-        let registers = ta_registers(args, &geometry, &words)?;
+        let registers = ta_registers(args, geometry, words)?;
         let deflake_2a0_offset =
             user_offset32(offset_va(resources.deflake_va, args.deflake.sub[1])?)?;
         let array_va = offset_va(args.ta.descriptor_va, Self::ARRAY_OFFSET)?;
@@ -1290,7 +1301,7 @@ impl TaDescriptor {
         self.unk_48 = (args.ordinal as u32).wrapping_add((args.ordinal / 2) as u32);
         if args.programs == RegisterPrograms::V25G83 {
             self.checkpoints = TA_CHECKPOINTS_25G83.map(|count| count + u16::from(scs_register));
-            let (registers, count) = ta_registers_25g83(args, &geometry, &words)?;
+            let (registers, count) = ta_registers_25g83(args, geometry, words)?;
             self.registers.set(array_va, &registers[..count])?;
         } else if scs_register {
             self.registers.set(array_va, &registers)?;
@@ -1314,10 +1325,7 @@ impl TaDescriptor {
         self.aux_stamp_va = args.ta.aux_stamp_va;
         self.stamp_value_2 = stamp_value;
         self.qid = args.ta.qid.into();
-        self.first_kick = match args.programs == RegisterPrograms::V25G83 {
-            true => u32::from(args.ordinal == 0 || args.pair_idle),
-            false => u32::from(args.ordinal == 0),
-        };
+        self.first_kick = u32::from(args.ta_notify);
         self.current_id = resources.ta_ids.current.into();
         self.ordinal = args.ordinal as u32;
         self.timestamp_start_va = resources.timestamp_va;
@@ -1548,7 +1556,7 @@ unsafe impl Zeroable for FragmentDescriptor {}
 
 impl FragmentDescriptor {
     /// Offset of register array `index` within the descriptor.
-    const fn array_offset(index: usize) -> u64 {
+    pub(super) const fn array_offset(index: usize) -> u64 {
         (core::mem::offset_of!(Self, arrays) + index * size_of::<RegisterArray>()) as u64
     }
 
@@ -1576,24 +1584,23 @@ impl FragmentDescriptor {
     }
 }
 
-/// A fragment descriptor followed by room for an MCache table that does not
-/// fit its first register array.
+/// A fragment descriptor in its slot.
+///
+/// Fragment kicks name no MCache table, so nothing follows the descriptor;
+/// the slot keeps the room an MCache table of more than
+/// [`super::kick::MCACHE_INLINE_RANGES`] ranges once took, leaving the slot
+/// stride unchanged.
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct FragmentSlot {
     /// The descriptor.
     pub(crate) descriptor: FragmentDescriptor,
-    /// MCache table of more than [`MCACHE_INLINE_RANGES`] ranges.
-    pub(crate) mcache: [McacheRange; MCACHE_RANGES_MAX],
-    pub(crate) pad_2350: [u8; 0x30],
+    pub(crate) pad: [u8; FRAGMENT_SLOT_SIZE - size_of::<FragmentDescriptor>()],
 }
 
 static_assert!(size_of::<FragmentSlot>() == FRAGMENT_SLOT_SIZE);
 
 impl FragmentSlot {
-    const INLINE_MCACHE_OFFSET: u64 =
-        FragmentDescriptor::array_offset(0) + core::mem::offset_of!(RegisterArray, mcache) as u64;
-    const SPILL_MCACHE_OFFSET: u64 = core::mem::offset_of!(Self, mcache) as u64;
     const UNK_2110: u32 = u32::MAX;
     const UNK_2124: [u32; 2] = [1, 1];
     const UNK_21CC: u8 = 0x53;
@@ -1604,104 +1611,13 @@ impl FragmentSlot {
     const UNK_1FAC_BASE: u64 = 0x300;
     const UNK_1FAC_TIB_SHIFT: u32 = 33;
 
-    /// Writes the complete descriptor except the completion link and the
-    /// MCache table.
-    ///
-    /// The spill table is left as it is: a kick entry names it only after
-    /// [`Self::set_mcache`] rewrote it, so stale bytes there are never read.
+    /// Writes the complete descriptor except the completion link. The padding
+    /// after it is never read.
+    #[cfg(any(test, CONFIG_KUNIT = "y"))]
     pub(crate) fn write(&mut self, args: &RenderArgs<'_>) -> Result {
-        let pass = args.pass;
-        let resources = args.resources;
-        let geometry = Geometry::new(pass)?;
-        let words = PassWords::new(pass)?;
-        let base = args.fragment.descriptor_va;
-        let array_va = |index| offset_va(base, FragmentDescriptor::array_offset(index));
-        let arrays = [array_va(0)?, array_va(1)?, array_va(2)?, array_va(3)?];
-        let timestamp_end_va = timestamp_end_va(resources.timestamp_va)?;
-        let desc = &mut self.descriptor;
-
-        clear(desc);
-        desc.tag = CommandTag::Fragment as u32;
-        desc.submit_sequence = args.ordinal.wrapping_mul(2);
-        desc.context_id = resources.context_id.into();
-        desc.kick_record_va = resources.kick_record_va;
-        desc.pb_va = resources.pb_va;
-        desc.scene_va = resources.scene_va;
-        desc.scene_end_va = resources.scene_end_va;
-        desc.tilemap_va = resources.tilemap_va;
-        desc.msaa_control = pass.msaa_control;
-        desc.samples = 1 << pass.samples_log2;
-        desc.macro_size = geometry.macro_size as u32;
-        desc.merge_upper_x = pass.merge_upper_x;
-        desc.merge_upper_y = pass.merge_upper_y;
-        desc.tiles = geometry.tiles_x * geometry.tiles_y;
-        let scs_register = args.ray_query[1].scratch.enabled();
-        let extra = u16::from(scs_register);
-        desc.checkpoints = FRAGMENT_CHECKPOINTS.map(|count| count + extra);
-        desc.entries = FRAGMENT_REGISTERS as u16 + extra;
-        let registers = fragment_registers(args, &geometry, &words);
-        if args.programs == RegisterPrograms::V25G83 {
-            desc.checkpoints = FRAGMENT_CHECKPOINTS_25G83.map(|count| count + extra);
-            desc.entries = FRAGMENT_REGISTERS_25G83 as u16 + extra;
-            let (registers, count) = fragment_registers_25g83(args, &geometry, &words)?;
-            desc.arrays[0].set(arrays[0], &registers[..count])?;
-        } else if scs_register {
-            desc.arrays[0].set(arrays[0], &registers)?;
-        } else {
-            desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
-        }
-        desc.arrays[1].set(arrays[1], &partial_store_registers(pass, &words))?;
-        desc.arrays[2].set(arrays[2], &partial_resume_registers(pass, &words))?;
-        desc.arrays[3].set(arrays[3], &partial_load_registers(pass, &words))?;
-        desc.depth_bias_va = pass.depth_bias_va;
-        desc.scissor_va = pass.scissor_va;
-        desc.occlusion_query_va = pass.occlusion_query_va;
-        desc.bg_rsrc_spec = words.bg_rsrc_spec;
-        desc.bg_va = words.bg_va;
-        desc.partial_bg_rsrc_spec = words.partial_bg_rsrc_spec;
-        desc.partial_bg_va = words.partial_bg_va;
-        desc.zls_swizzle = ZLS_SWIZZLE;
-        desc.tib_blocks = words.tib_blocks;
-        desc.aux_fb_flags = words.aux_fb_flags;
-        desc.width = pass.width;
-        desc.height = pass.height;
-        desc.unk_1f50 = UNK_15049;
-        desc.tile_config = words.tile_config;
-        desc.eot_rsrc_spec = words.eot_rsrc_spec as u32;
-        desc.eot_va = words.eot_va;
-        desc.partial_eot_rsrc_spec = words.partial_eot_rsrc_spec as u32;
-        desc.partial_eot_va = words.partial_eot_va;
-        desc.depth_clear = pass.depth_clear;
-        desc.unk_1fac = words.tib_blocks << Self::UNK_1FAC_TIB_SHIFT | Self::UNK_1FAC_BASE;
-        desc.unk_2104 = resources.unk_2104;
-        desc.predecessor_id = resources.fragment_ids.predecessor;
-        desc.unk_210c = resources.unk_210c;
-        desc.unk_2110 = Self::UNK_2110;
-        desc.unk_2124 = Self::UNK_2124;
-        desc.stamp_va = args.fragment.stamp_va;
-        desc.aux_stamp_va = args.fragment.aux_stamp_va;
-        desc.stamp_value = args.stamp_value();
-        desc.qid = args.fragment.qid.into();
-        desc.first_kick = u32::from(args.ordinal == 0);
-        desc.current_id = resources.fragment_ids.current.into();
-        desc.ordinal = args.ordinal as u32;
-        desc.timestamp_start_va = resources.timestamp_va;
-        desc.timestamp_end_va = timestamp_end_va;
-        desc.unk_21a8[..8].copy_from_slice(&resources.timestamp_window[2].to_le_bytes());
-        desc.unk_21a8[8..16].copy_from_slice(&resources.timestamp_window[3].to_le_bytes());
-        desc.unk_21cc = match args.programs == RegisterPrograms::V25G83 {
-            true => FRAGMENT_SLOT_INDEX_25G83 + u8::from(args.ray_query[1].scratch.enabled()),
-            false => Self::UNK_21CC,
-        };
-        desc.free_list_control_va = resources.free_list_control_va;
-        desc.unk_21d6 = Self::UNK_21D6;
-        desc.status_va = resources.fragment_status_va;
-        desc.status_fw_va = resources.fragment_status_fw_va;
-        desc.context_generation = resources.context_generation;
-        desc.unk_2208 = Self::UNK_2208;
-        desc.unk_220c = Self::UNK_220C;
-        desc.unk_222d = Self::UNK_222D;
-        Ok(())
+        let geometry = Geometry::new(args.pass)?;
+        let words = PassWords::new(args.pass)?;
+        write_fragment_descriptor(&mut self.descriptor, args, &geometry, &words)
     }
 
     /// Links the pass to the timestamp of its fragment kick.
@@ -1712,46 +1628,125 @@ impl FragmentSlot {
         self.descriptor.pass_seq = pass_seq;
         self.descriptor.completion = fragment.completion_value(pass_seq);
     }
+}
 
-    /// Writes the MCache table of the pass: the auxiliary framebuffer at
-    /// `aux_fb_va`, then `attachments`, translated in UAT context `context`.
-    /// `slot_va` is the GPU address of this slot as seen by the pass's VM.
-    ///
-    /// Returns the table for the fragment kick entry, or `None` when the pass
-    /// has no attachments.
-    pub(crate) fn set_mcache(
-        &mut self,
-        slot_va: u64,
-        aux_fb_va: u64,
-        attachments: &[WriteRange],
-        context: u8,
-    ) -> Result<Option<McacheTable>> {
-        if attachments.is_empty() {
-            return Ok(None);
-        }
-        let count = attachments.len() + 1;
-        if count > MCACHE_RANGES_MAX {
-            return Err(EINVAL);
-        }
-        let (offset, ranges) = if count <= MCACHE_INLINE_RANGES {
-            (
-                Self::INLINE_MCACHE_OFFSET,
-                &mut self.descriptor.arrays[0].mcache[..count],
-            )
-        } else {
-            (Self::SPILL_MCACHE_OFFSET, &mut self.mcache[..count])
-        };
-        let table = McacheTable::new(offset_va(slot_va, offset)?, count)?;
-        let aux_fb = WriteRange {
-            va: aux_fb_va,
-            size: AUX_FB_SIZE,
-        };
-        ranges[0] = McacheRange::new(&aux_fb, McacheClass::AuxFramebuffer, context)?;
-        for (range, attachment) in ranges[1..].iter_mut().zip(attachments) {
-            *range = McacheRange::new(attachment, McacheClass::Attachment, context)?;
-        }
-        Ok(Some(table))
+fn write_fragment_descriptor(
+    desc: &mut FragmentDescriptor,
+    args: &RenderArgs<'_>,
+    geometry: &Geometry,
+    words: &PassWords,
+) -> Result {
+    let pass = args.pass;
+    let resources = args.resources;
+    let base = args.fragment.descriptor_va;
+    let array_va = |index| offset_va(base, FragmentDescriptor::array_offset(index));
+    let arrays = [array_va(0)?, array_va(1)?, array_va(2)?, array_va(3)?];
+    let timestamp_end_va = timestamp_end_va(resources.timestamp_va)?;
+
+    clear(desc);
+    desc.tag = CommandTag::Fragment as u32;
+    desc.submit_sequence = args.ordinal.wrapping_mul(2);
+    desc.context_id = resources.context_id.into();
+    desc.kick_record_va = resources.kick_record_va;
+    desc.pb_va = resources.pb_va;
+    desc.scene_va = resources.scene_va;
+    desc.scene_end_va = resources.scene_end_va;
+    desc.tilemap_va = resources.tilemap_va;
+    desc.msaa_control = pass.msaa_control;
+    desc.samples = 1 << pass.samples_log2;
+    desc.macro_size = geometry.macro_size as u32;
+    desc.merge_upper_x = pass.merge_upper_x;
+    desc.merge_upper_y = pass.merge_upper_y;
+    desc.tiles = geometry.tiles_x * geometry.tiles_y;
+    let scs_register = args.ray_query[1].scratch.enabled();
+    let extra = u16::from(scs_register);
+    desc.checkpoints = FRAGMENT_CHECKPOINTS.map(|count| count + extra);
+    desc.entries = FRAGMENT_REGISTERS as u16 + extra;
+    let registers = fragment_registers(args, geometry, words);
+    if args.programs == RegisterPrograms::V25G83 {
+        desc.checkpoints = FRAGMENT_CHECKPOINTS_25G83.map(|count| count + extra);
+        desc.entries = FRAGMENT_REGISTERS_25G83 as u16 + extra;
+        let (registers, count) = fragment_registers_25g83(args, geometry, words)?;
+        desc.arrays[0].set(arrays[0], &registers[..count])?;
+    } else if scs_register {
+        desc.arrays[0].set(arrays[0], &registers)?;
+    } else {
+        desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
     }
+    desc.arrays[1].set(arrays[1], &partial_store_registers(pass, words))?;
+    desc.arrays[2].set(arrays[2], &partial_resume_registers(pass, words))?;
+    desc.arrays[3].set(arrays[3], &partial_load_registers(pass, words))?;
+    desc.depth_bias_va = pass.depth_bias_va;
+    desc.scissor_va = pass.scissor_va;
+    desc.occlusion_query_va = pass.occlusion_query_va;
+    desc.bg_rsrc_spec = words.bg_rsrc_spec;
+    desc.bg_va = words.bg_va;
+    desc.partial_bg_rsrc_spec = words.partial_bg_rsrc_spec;
+    desc.partial_bg_va = words.partial_bg_va;
+    desc.zls_swizzle = ZLS_SWIZZLE;
+    desc.tib_blocks = words.tib_blocks;
+    desc.aux_fb_flags = words.aux_fb_flags;
+    desc.width = pass.width;
+    desc.height = pass.height;
+    desc.unk_1f50 = UNK_15049;
+    desc.tile_config = words.tile_config;
+    desc.eot_rsrc_spec = words.eot_rsrc_spec as u32;
+    desc.eot_va = words.eot_va;
+    desc.partial_eot_rsrc_spec = words.partial_eot_rsrc_spec as u32;
+    desc.partial_eot_va = words.partial_eot_va;
+    desc.depth_clear = pass.depth_clear;
+    desc.unk_1fac =
+        words.tib_blocks << FragmentSlot::UNK_1FAC_TIB_SHIFT | FragmentSlot::UNK_1FAC_BASE;
+    desc.unk_2104 = resources.unk_2104;
+    desc.predecessor_id = resources.fragment_ids.predecessor;
+    desc.unk_210c = resources.unk_210c;
+    desc.unk_2110 = FragmentSlot::UNK_2110;
+    desc.unk_2124 = FragmentSlot::UNK_2124;
+    desc.stamp_va = args.fragment.stamp_va;
+    desc.aux_stamp_va = args.fragment.aux_stamp_va;
+    desc.stamp_value = args.stamp_value();
+    desc.qid = args.fragment.qid.into();
+    desc.first_kick = u32::from(args.ordinal == 0);
+    desc.current_id = resources.fragment_ids.current.into();
+    desc.ordinal = args.ordinal as u32;
+    desc.timestamp_start_va = resources.timestamp_va;
+    desc.timestamp_end_va = timestamp_end_va;
+    desc.unk_21a8[..8].copy_from_slice(&resources.timestamp_window[2].to_le_bytes());
+    desc.unk_21a8[8..16].copy_from_slice(&resources.timestamp_window[3].to_le_bytes());
+    desc.unk_21cc = match args.programs == RegisterPrograms::V25G83 {
+        true => FRAGMENT_SLOT_INDEX_25G83 + u8::from(args.ray_query[1].scratch.enabled()),
+        false => FragmentSlot::UNK_21CC,
+    };
+    desc.free_list_control_va = resources.free_list_control_va;
+    desc.unk_21d6 = FragmentSlot::UNK_21D6;
+    desc.status_va = resources.fragment_status_va;
+    desc.status_fw_va = resources.fragment_status_fw_va;
+    desc.context_generation = resources.context_generation;
+    desc.unk_2208 = FragmentSlot::UNK_2208;
+    desc.unk_220c = FragmentSlot::UNK_220C;
+    desc.unk_222d = FragmentSlot::UNK_222D;
+    Ok(())
+}
+
+/// Writes both descriptors of a render pass, deriving [`Geometry`] and
+/// [`PassWords`] once.
+pub(super) fn write_pair(
+    ta: &mut TaDescriptor,
+    fragment: &mut FragmentSlot,
+    args: &RenderArgs<'_>,
+) -> Result {
+    write_pair_descriptors(ta, &mut fragment.descriptor, args)
+}
+
+pub(super) fn write_pair_descriptors(
+    ta: &mut TaDescriptor,
+    fragment: &mut FragmentDescriptor,
+    args: &RenderArgs<'_>,
+) -> Result {
+    let geometry = Geometry::new(args.pass)?;
+    let words = PassWords::new(args.pass)?;
+    ta.write_with(args, &geometry, &words)?;
+    write_fragment_descriptor(fragment, args, &geometry, &words)
 }
 
 #[kunit_tests(asahi_g17_ta_mode)]
@@ -1763,12 +1758,15 @@ mod ta_mode_tests {
         variant::{Firmware, Variant, V25F84, V25G83, V26A428},
     };
 
-    fn selected(firmware: &Firmware) -> &'static Variant {
+    /// The variant of the build `firmware` admits for macOS `os_version`.
+    fn selected(firmware: &Firmware, os_version: [u32; 3]) -> &'static Variant {
         match firmware {
             Firmware::Fixed(variant) => variant,
-            Firmware::Identified(builds) => {
-                assert_eq!(builds.len(), 1);
-                builds[0].variant
+            Firmware::Identified(builds) | Firmware::IdentifiedOrUnmeasured { builds, .. } => {
+                let mut matching = builds.iter().filter(|b| b.os_version == os_version);
+                let build = matching.next().unwrap();
+                assert!(matching.next().is_none());
+                build.variant
             }
         }
     }
@@ -1804,7 +1802,8 @@ mod ta_mode_tests {
     #[test]
     fn policy_is_local_to_the_admitted_t6041_builds() {
         let [f84, g83_40, g83_32, b123] = t6041_variants();
-        let pro = selected(&crate::hw::t6040::CONFIG.firmware);
+        let pro = selected(&crate::hw::t6040::CONFIG.firmware, [26, 6, 2]);
+        let pro_b123 = selected(&crate::hw::t6040::CONFIG.firmware, [27, 2, 0]);
         assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
         assert!(f84.split_firmware_area);
         // 25G83 keeps the M4 Pro's queue and compute rules on the M4 Max.
@@ -1837,6 +1836,13 @@ mod ta_mode_tests {
         assert!(b123.ta_mode_1);
         assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
+        // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules, but keeps TA mode 0.
+        assert_eq!(pro_b123.compute, b123.compute);
+        assert_eq!(pro_b123.split_firmware_area, b123.split_firmware_area);
+        assert_eq!(pro_b123.programs, b123.programs);
+        assert!(!pro_b123.ta_mode_1);
+        assert_eq!(pro_b123.tvb_normal_blocks, b123.tvb_normal_blocks);
+        assert_eq!(pro_b123.render_id_at_create, b123.render_id_at_create);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
         assert!(!V26A428.ta_mode_1);
@@ -1883,7 +1889,7 @@ mod ta_mode_tests {
             resources,
             ray_query: [ray; 2],
             ordinal: 0,
-            pair_idle: true,
+            ta_notify: true,
             ta: stage,
             fragment: stage,
             programs: RegisterPrograms::V25G83,
@@ -1988,6 +1994,35 @@ mod ta_mode_tests {
             for (old, new) in before.iter().zip(&after) {
                 assert_eq!((old.reg, old.value), (new.reg, new.value));
                 assert_ne!({ new.reg }, 0x1c890);
+            }
+        }
+    }
+
+    #[test]
+    fn ta_descriptor_first_kick_follows_ta_notify_across_all_programs() {
+        let (pass, resources) = fixture();
+        let mut desc = KBox::<TaDescriptor>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `TaDescriptor` implements `Zeroable` and is rewritten by `write()`.
+        unsafe {
+            core::ptr::write_bytes(desc.as_mut_ptr(), 0, 1);
+        }
+        // SAFETY: The descriptor was zero-initialized above.
+        let mut desc = unsafe { desc.assume_init() };
+        for programs in [RegisterPrograms::V25G83, RegisterPrograms::G17P] {
+            for (ordinal, ta_notify) in [(0, true), (1, false), (16, true), (31, false), (31, true)]
+            {
+                let mut args = args(&pass, &resources, false);
+                args.programs = programs;
+                args.ordinal = ordinal;
+                args.ta_notify = ta_notify;
+                desc.write(&args).unwrap();
+                assert_eq!({ desc.first_kick }, u32::from(ta_notify));
+                let expected_93e = if ordinal == 0 {
+                    TaDescriptor::UNK_93E_FIRST_KICK
+                } else {
+                    [0, 0]
+                };
+                assert_eq!({ desc.unk_93e }, expected_93e);
             }
         }
     }

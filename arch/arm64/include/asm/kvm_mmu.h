@@ -379,15 +379,19 @@ static inline void kvm_fault_unlock(struct kvm *kvm)
  * VM_PFNMAP VMAs which may not have a kernel direct mapping to a
  * virtual address.
  *
- * With S2FWB and CACHE DIC features, KVM need not do cache flushing
- * and CMOs are NOP'd. This has the effect of no longer requiring a
- * KVA for addresses mapped into the S2. The presence of these features
- * are thus necessary to support cacheable S2 mapping of VM_PFNMAP.
+ * With S2FWB, KVM need not clean the D-cache and those CMOs are NOP'd.
+ * I-cache invalidation is only needed for executable mappings: with
+ * CACHE DIC it is a NOP as well, and without it the fault path refuses
+ * to make a non-KVA VM_PFNMAP page executable (see
+ * kvm_s2_fault_compute_prot()). S2FWB is thus enough to support
+ * cacheable S2 mapping of VM_PFNMAP. pKVM only shares memory that the
+ * host maps itself, so it keeps requiring CACHE DIC as well.
  */
 static inline bool kvm_supports_cacheable_pfnmap(void)
 {
 	return cpus_have_final_cap(ARM64_HAS_STAGE2_FWB) &&
-	       cpus_have_final_cap(ARM64_HAS_CACHE_DIC);
+	       (cpus_have_final_cap(ARM64_HAS_CACHE_DIC) ||
+		!is_protected_kvm_enabled());
 }
 
 #ifdef CONFIG_PTDUMP_STAGE2_DEBUGFS

@@ -25,6 +25,7 @@ properties:
           - apple,t8132-cluster-pwrgate
           - apple,t8140-cluster-pwrgate
           - apple,t8142-cluster-pwrgate
+          - apple,t8152-cluster-pwrgate
       - const: apple,cluster-pwrgate
 
   reg:

@@ -25,10 +25,11 @@ use kernel::{
         },
         msecs_to_jiffies, Delta, Jiffies, Monotonic,
     },
-    workqueue::RawWorkItem,
+    workqueue::{self, RawWorkItem},
 };
 
 use super::channel::Channel;
+use super::job::OwnerOf;
 use super::engine::{complete, now_ns, rmb, Flight, Lap};
 use super::fw::graph::qstate;
 use super::hw::sizes;
@@ -87,7 +88,8 @@ impl Shared {
                     Ok(true) => self.rearm(firmware.engine.chan_wait),
                     // Idle: nothing polls until new work arrives, so a PB reclaim that comes
                     // due with more idle time gets one more pass then. A job's arrival brings
-                    // the poll work forward (`rearm`), which replaces this expiry.
+                    // the poll work forward (the `resnap` timer's `poll_now`), which replaces
+                    // this expiry.
                     Ok(false) => {
                         if let Some(ns) = firmware.reclaim_delay_ns() {
                             let ms = ns.div_ceil(1_000_000).min(u32::MAX as u64) as u32;
@@ -152,7 +154,8 @@ impl Shared {
     }
 
     /// Re-checks a published command soon: hrtimer, with a one-jiffy backup; sooner while a
-    /// ready prefix waits for a channel record's consumption.
+    /// ready prefix waits for a channel record's consumption. The backup leaves a poll that is
+    /// already queued alone, so one a `kick` queued to run now is not pushed out a jiffy.
     pub(crate) fn rearm(self: &Arc<Self>, chan_wait: bool) {
         let mut us = params::resnap_us();
         if chan_wait && module_parameters::g15_repoll_us.value() != 0 {
@@ -165,7 +168,10 @@ impl Shared {
             drop(handle.take());
             *handle = Some(self.clone().start(Delta::from_micros(us as i64)));
         }
-        self.mod_poll(1);
+        // Already queued if this fails. One queued to run now needs no backup, and a later one
+        // (the idle PB reclaim) is brought forward by the timer above.
+        let _ =
+            workqueue::system_highpri().enqueue_delayed::<Arc<Self>, POLL_WORK>(self.clone(), 1);
     }
 
     /// Starts what the engine needs besides the firmware state: the `aurora-g15/stats` and
@@ -438,6 +444,7 @@ impl Firmware {
         };
         if result.is_ok() {
             self.stat_retire(&f);
+            self.recovery.probation = false;
         }
         self.slots.release(&mut f.claims); // after the stats read its timestamp cells
         if f.rebuild {
@@ -447,6 +454,7 @@ impl Firmware {
         if self.engine.flights.is_empty() {
             // Drained: a gap until the next publication.
             self.engine.stats.idle_from_ns = now_ns();
+            self.engine.pmp_floor.report(false);
         }
         // The next prefix starts executing about now.
         self.renew_deadlines();
@@ -474,8 +482,8 @@ impl Firmware {
             s.jobs += 1;
             s.job_cmds += p.count() as u64;
             s.job_max = s.job_max.max(p.count() as u64);
+            complete(done, &job, Ok(()));
         }
-        complete(done, &job, Ok(()));
         // The rest of a compute horizon, after the first job (fence order).
         for j2 in f.group.iter() {
             let p2 = &j2.progress;
@@ -487,9 +495,9 @@ impl Firmware {
                     s.jobs += 1;
                     s.job_cmds += p2.count() as u64;
                     s.job_max = s.job_max.max(p2.count() as u64);
+                    complete(done, j2, Ok(()));
                 }
             }
-            complete(done, j2, Ok(()));
         }
     }
 
@@ -628,9 +636,10 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G15: {}: ctx={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G15: {}: ctx={} owner={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.slot()),
+            OwnerOf(f.map(|f| f.job.owner)),
             e.flights.len(),
             e.ordinal,
             e.target,
@@ -683,6 +692,7 @@ impl Firmware {
         let s = &self.engine.stats;
         let slots = &self.slots.stats;
         let (recoveries, hang_kills) = self.recovery_counts();
+        let r = &self.recovery;
         let us = |ns: u64| ns / 1000;
 
         for (e, name) in ["compute", "render", "mixed"].iter().enumerate() {
@@ -711,6 +721,11 @@ impl Firmware {
             f,
             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
             s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+        )?;
+        writeln!(
+            f,
+            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {}",
+            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts, r.collateral
         )?;
         writeln!(
             f,

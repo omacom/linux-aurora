@@ -82,6 +82,7 @@
 		power-domains = <&ps_gfx>;
 		/* Do not hold back ps_gfx sync_state() if the GPU never probes. */
 		post-init-providers = <&ps_gfx>;
+		apple,clpc = <&clpc>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 				<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;
 		memory-region-names = "ttbs", "pagetables", "handoff",
@@ -93,6 +94,7 @@
 
 		/* No apple,cs-opp, apple,afr-opp or CS/AFR leak coefficients: this GPU has no CS or AFR domain. */
 		operating-points-v2 = <&gpu_opp>;
+		#cooling-cells = <2>;
 
 		apple,min-sram-microvolt = <810000>;
 		apple,perf-base-pstate = <1>;
@@ -148,6 +150,8 @@
 	agx_mbox: mbox@292408000 {
 		compatible = "apple,t6030-agx-asc-mailbox";
 		reg = <0x2 0x92408000 0x0 0x4000>;
+		/* The firmware's idle event notifications need not wake the system. */
+		apple,hold-rx-in-sleep;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 832 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 833 IRQ_TYPE_LEVEL_HIGH>,

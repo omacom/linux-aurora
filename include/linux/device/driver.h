@@ -247,6 +247,7 @@ driver_find_device_by_acpi_dev(const struct device_driver *drv, const void *adev
 
 void driver_deferred_probe_add(struct device *dev);
 int driver_deferred_probe_check_state(struct device *dev);
+void driver_deferred_probe_trigger(void);
 void driver_init(void);
 
 /**

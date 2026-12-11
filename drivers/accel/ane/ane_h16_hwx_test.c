@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <kunit/test.h>
+#include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/uaccess.h>
 
 #include "ane_h16_hwx.h"
 #include "ane_h16_tasks.h"
@@ -681,6 +683,36 @@ static void hwx_import_bounds_test(struct kunit *test)
 }
 
 /*
+ * An import from user memory holds the original bytes, validated and hashed.
+ * A copy that faults part way keeps nothing.
+ */
+static void hwx_import_user_test(struct kunit *test)
+{
+	struct ane_h16_hwx_snapshot snapshot = {};
+	struct hwx_fixture *f = fixture_create(test, false, false);
+	unsigned long user, pages;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	pages = DIV_ROUND_UP(f->size, PAGE_SIZE);
+	user = kunit_vm_mmap(test, NULL, 0, (pages + 1) * PAGE_SIZE, PROT_READ | PROT_WRITE,
+			     MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_TRUE(test, user && !IS_ERR_VALUE(user));
+	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)user, f->bytes, f->size), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_from_user((const void __user *)user, f->size,
+							     &snapshot), 0);
+	KUNIT_EXPECT_EQ(test, snapshot.size, f->size);
+	KUNIT_EXPECT_MEMEQ(test, snapshot.bytes, f->bytes, f->size);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_check(&snapshot), 0);
+	ane_h16_hwx_snapshot_destroy(&snapshot);
+
+	KUNIT_ASSERT_EQ(test, vm_munmap(user + pages * PAGE_SIZE, PAGE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_from_user((const void __user *)user,
+							     pages * PAGE_SIZE + 64, &snapshot),
+			-EFAULT);
+	KUNIT_EXPECT_PTR_EQ(test, snapshot.bytes, NULL);
+}
+
+/*
  * Open a gap of @len bytes at @at in a fixture's link-edit data (symbols, strings, relocations
  * after the load commands), moving every file offset that points at or past it.
  */
@@ -830,6 +862,57 @@ static void hwx_h17_zin_test(struct kunit *test)
 }
 
 /*
+ * Scratch-free (linear, no __DATA) H17 and H18 objects accept both __TEXT
+ * flags 0 and SG_NORELOC (4), while rejecting other values; H16 keeps
+ * requiring flags 0 when no scratch segment is present.
+ */
+static void hwx_h17_h18_scratch_free_text_flags_test(struct kunit *test)
+{
+	struct hwx_fixture *f = fixture_create(test, false, true);
+	struct ane_h16_hwx info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+
+	/* flags = 0: accepted on H17, H18 and H16. */
+	put_unaligned_le32(0, f->bytes + f->text_command + 68);
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H17);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H18, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H18);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H16, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+
+	/* flags = 4 (SG_NORELOC): accepted on H17 and H18, refused on H16. */
+	put_unaligned_le32(4, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H18, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), 0);
+	KUNIT_EXPECT_EQ(test, info.subtype, ANE_HWX_SUBTYPE_H18);
+	KUNIT_EXPECT_EQ(test, info.scratch.size, 0ULL);
+
+	/* Any flag other than 0 or 4 stays refused on both H17 and H18. */
+	put_unaligned_le32(1, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(6, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H17, f->bytes + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+	put_unaligned_le32(1, f->bytes + f->text_command + 68);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(f->bytes, f->size, &info), -ENOEXEC);
+}
+
+/*
  * H15 (M3, subtype 6): 0x890 linear / 0x8b0 mixed program descriptor (no fp32
  * trailer record, trailer_bar 5), 8-word task header, prologue 0 or 1.
  */
@@ -927,7 +1010,9 @@ static struct kunit_case hwx_cases[] = {
 	KUNIT_CASE(hwx_load_original_test),
 	KUNIT_CASE(hwx_load_resources_test),
 	KUNIT_CASE(hwx_import_bounds_test),
+	KUNIT_CASE(hwx_import_user_test),
 	KUNIT_CASE(hwx_h17_zin_test),
+	KUNIT_CASE(hwx_h17_h18_scratch_free_text_flags_test),
 	KUNIT_CASE(hwx_h15_test),
 	{}
 };

@@ -9,8 +9,6 @@
 
 /dts-v1/;
 
-#define T8112_TYPEC_DCP
-
 #include "t8112.dtsi"
 #include "t8112-jxxx.dtsi"
 
@@ -22,8 +20,6 @@
 	aliases {
 		bluetooth0 = &bluetooth0;
 		ethernet0 = &ethernet0;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		sep = &sep;
 		wifi0 = &wifi0;
 	};
@@ -44,6 +40,25 @@
 };
 &dcpext {
 	status = "okay";
+};
+
+&display {
+	/* the boot display (HDMI on dcp) DART first, for the boot loader */
+	iommus = <&disp0_dart 0 0x0 0x0 0xf 0xffff0000>,
+		 <&dispext0_dart 0 0x0 0x0 0xf 0xffff0000>;
+};
+
+&disp0_dart {
+	status = "okay";
+};
+
+/*
+ * As macOS does: the HDMI port (DP to HDMI converter behind dptxphy, DFP
+ * endpoint 5 of the display switch) on the primary DCP, the USB-C ports on
+ * dcpext (t8112-jxxx.dtsi), which offers DSC.
+ */
+&dcp {
+	status = "okay";
 	apple,connector-type = "HDMI-A";
 
 	/*  HDMI HPD gpio, used as interrupt*/
@@ -57,103 +72,32 @@
 	apple,dptx-phy = <5>;
 };
 
-&display {
-	/* dispext0_dart needs to be first for m1n1's */
-	iommus = <&dispext0_dart 0 0x0 0x0 0xf 0xffff0000>,
-		 <&disp0_dart 0 0x0 0x0 0xf 0xffff0000>;
+/*
+ * iBoot on Mac mini does not start AOP firmware (no internal mic, ALS, or lid),
+ * so apple_aop fails RTKit wake with -ETIME (-62) if enabled.
+ */
+&aop_mbox {
+	status = "disabled";
 };
 
-&disp0_dart {
-	status = "okay";
+&aop_dart {
+	status = "disabled";
 };
 
-&dcp {
-	status = "okay";
-	apple,connector-type = "USB-C";
-	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
-	phy-names = "typec0", "typec1";
-	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>;
-	mux-control-names = "typec0", "typec1";
-	apple,typec-mux-indices = <0 0>;
-	apple,typec-dptx-phys = <0 1>;
-
-	typec-routes {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		route@0 {
-			reg = <0>;
-			mode-switch;
-
-			port {
-				dcp_typec0: endpoint {
-					remote-endpoint = <&typec0_dcp>;
-				};
-			};
-		};
-
-		route@1 {
-			reg = <1>;
-			mode-switch;
-
-			port {
-				dcp_typec1: endpoint {
-					remote-endpoint = <&typec1_dcp>;
-				};
-			};
-		};
-	};
+&aop_admac {
+	status = "disabled";
 };
 
-&dcpext {
-	/delete-property/ mux-controls;
-	/delete-property/ mux-control-names;
-	/delete-property/ mux-index;
-};
-
-&dpaudio0 {
-	status = "okay";
-};
-
-&typec0 {
-	ports {
-		port@3 {
-			reg = <3>;
-			typec0_dcp: endpoint {
-				remote-endpoint = <&dcp_typec0>;
-			};
-		};
-	};
-};
-
-&typec1 {
-	ports {
-		port@3 {
-			reg = <3>;
-			typec1_dcp: endpoint {
-				remote-endpoint = <&dcp_typec1>;
-			};
-		};
-	};
+&aop {
+	status = "disabled";
 };
 
 /*
- * Keep the power-domains used for the HDMI port on.
+ * Keep the power-domains used for the HDMI port on (disp0 stays always-on
+ * from t8112.dtsi).
  */
 &framebuffer0 {
-	power-domains = <&ps_dispext_cpu0>, <&ps_dptx_ext_phy>;
-};
-
-/*
- * The M2 Mac mini uses dispext for the HDMI output so it's not necessary to
- * keep disp0 power-domains always-on.
- */
-&ps_disp0_sys {
-	/delete-property/ apple,always-on;
-};
-
-&ps_disp0_fe {
-	/delete-property/ apple,always-on;
+	power-domains = <&ps_disp0_cpu0>, <&ps_dptx_ext_phy>;
 };
 
 /*
@@ -247,8 +191,11 @@
 	sound {
 		compatible = "apple,j473-macaudio", "apple,macaudio";
 		model = "Mac mini J473";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -260,6 +207,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -277,9 +225,47 @@
 	apple,perf-base-pstate = <3>;
 };
 
+/*
+ * The sep alias lets the loader reserve the SEP firmware; apple_sep enables
+ * the SEP and its DART. Mac mini has no Touch ID sensor (no spi2/mesa):
+ * spi2 and the sensor node stay disabled.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
 #include "hwmon-mini.dtsi"
 #include "t8112-hwmon-rails.dtsi"
 #include "t8112-hwmon.dtsi"
 
 
 #include "t8112-j473-peripherals.dtsi"
+#include "t8112-ane-fw27.dtsi"
+
+/*
+ * The 27.2 GPU firmware keeps running through suspend-to-idle. Gating the GFX
+ * domain under it leaves the domain unable to power on at the wake.
+ */
+&ps_gfx {
+	apple,sleep-retained;
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 10 12 13 16 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "enet", "codec", "wifibt", "usb3",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/* The port controllers' system power state: S3 before sleep, S0 after it */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&sleep {
+	apple,sleep-tested;
+};

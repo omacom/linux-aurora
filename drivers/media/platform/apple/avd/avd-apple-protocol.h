@@ -131,6 +131,12 @@ struct avd_apple_hw {
 	u32 inbox_consumer;
 	u32 result_base;
 	struct avd_apple_reply_layout reply;
+	/*
+	 * Optional protocol-specific DMA address width in bits (1..64). Zero
+	 * means the backend has no narrower wire limit than the attached IOMMU
+	 * domain's enforced aperture (e.g. 42-bit DART IOVA on T6040/T6041).
+	 */
+	u8 dma_addr_bits;
 	/* Match-data fact, never a module parameter or a userspace setting. */
 	bool verified;
 };

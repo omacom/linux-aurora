@@ -51,10 +51,15 @@
 };
 
 /*
- * dart-apcie2, described in t8152-peripherals.dtsi. The ADT window is
+ * dart-apcie0 (enabled in t8152-j873-n1.dtsi) and dart-apcie2 share the
+ * APCIE_SYS_GP power domain, matching t8152-j804.dts. The ADT window is
  * 0x20000; keep the 0xc000 this port was brought up with, the size that
  * pcie0_dart has in t8152-j873-n1.dtsi.
  */
+&pcie0_dart {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
 &pcie2_dart {
 	reg = <0x3 0x8a000000 0x0 0xc000>;
 	power-domains = <&ps_apcie_sys_gp>;

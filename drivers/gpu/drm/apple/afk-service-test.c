@@ -340,12 +340,99 @@ static void afk_service_singleton_reannounce_test(struct kunit *test)
 	afk_service_put(owned);
 }
 
+static void afk_service_supersede_aborts_waiter_test(struct kunit *test)
+{
+	struct apple_epic_service *slots, *old, *next;
+	struct completion comp;
+	bool aborted = false;
+	const unsigned int nr = 2;
+	unsigned int i;
+
+	slots = kunit_kcalloc(test, nr, sizeof(*slots), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slots);
+	for (i = 0; i < nr; i++)
+		spin_lock_init(&slots[i].lock);
+
+	old = afk_test_announce(slots, nr, &singleton_audio_ops, 11);
+	KUNIT_ASSERT_NOT_NULL(test, old);
+	init_completion(&comp);
+	set_bit(2, old->cmd_map);
+	old->cmds[2].completion = &comp;
+	old->cmds[2].aborted = &aborted;
+	old->cmds[2].done = false;
+	old->cmds[2].free_on_ack = false;
+	old->cmds[2].keep_on_abort = false;
+
+	/* Firmware announces channel 15 superseding channel 11 while Close is in flight. */
+	next = afk_test_announce(slots, nr, &singleton_audio_ops, 15);
+	KUNIT_ASSERT_NOT_NULL(test, next);
+	KUNIT_ASSERT_PTR_NE(test, next, old);
+	KUNIT_EXPECT_TRUE(test, completion_done(&comp));
+	KUNIT_EXPECT_TRUE(test, aborted);
+	KUNIT_EXPECT_TRUE(test, old->cmds[2].free_on_ack);
+	KUNIT_EXPECT_PTR_EQ(test, old->cmds[2].completion, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, old->cmds[2].aborted, NULL);
+	/* Slot stays matched and non-reclaimable until the late reply releases cmd_map. */
+	KUNIT_EXPECT_TRUE(test, afk_service_matches(old, 11));
+	KUNIT_EXPECT_FALSE(test, afk_service_reinit(old, NULL, &singleton_audio_ops, 19));
+	clear_bit(2, old->cmd_map);
+	KUNIT_EXPECT_FALSE(test, afk_service_matches(old, 11));
+	KUNIT_EXPECT_TRUE(test, afk_service_reinit(old, NULL, &singleton_audio_ops, 19));
+}
+
+static void afk_service_abort_waiters_rules_test(struct kunit *test)
+{
+	struct apple_epic_service *service = test->priv;
+	struct completion done_comp, ext26_comp, live_comp;
+	bool done_aborted = false, ext26_aborted = false, live_aborted = false;
+
+	KUNIT_ASSERT_TRUE(test, afk_service_reinit(service, NULL, &reusable_ops, 7));
+	init_completion(&done_comp);
+	init_completion(&ext26_comp);
+	init_completion(&live_comp);
+
+	/* Slot 0: already done; abort must leave it alone. */
+	set_bit(0, service->cmd_map);
+	service->cmds[0].done = true;
+	service->cmds[0].completion = &done_comp;
+	service->cmds[0].aborted = &done_aborted;
+
+	/* Slot 1: keep_on_abort (ext26) wakes waiter without enabling free_on_ack. */
+	set_bit(1, service->cmd_map);
+	service->cmds[1].keep_on_abort = true;
+	service->cmds[1].completion = &ext26_comp;
+	service->cmds[1].aborted = &ext26_aborted;
+
+	/* Slot 2: normal in-flight waiter wakes with free_on_ack = true. */
+	set_bit(2, service->cmd_map);
+	service->cmds[2].completion = &live_comp;
+	service->cmds[2].aborted = &live_aborted;
+
+	afk_service_abort_waiters(service);
+
+	KUNIT_EXPECT_FALSE(test, completion_done(&done_comp));
+	KUNIT_EXPECT_FALSE(test, done_aborted);
+	KUNIT_EXPECT_FALSE(test, service->cmds[0].free_on_ack);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&ext26_comp));
+	KUNIT_EXPECT_TRUE(test, ext26_aborted);
+	KUNIT_EXPECT_FALSE(test, service->cmds[1].free_on_ack);
+
+	KUNIT_EXPECT_TRUE(test, completion_done(&live_comp));
+	KUNIT_EXPECT_TRUE(test, live_aborted);
+	KUNIT_EXPECT_TRUE(test, service->cmds[2].free_on_ack);
+
+	bitmap_zero(service->cmd_map, MAX_PENDING_CMDS);
+}
+
 static struct kunit_case afk_service_cases[] = {
 	KUNIT_CASE(afk_service_admission_test),
 	KUNIT_CASE(dptx_service_identity_test),
 	KUNIT_CASE(dptx_service_duplicate_close_test),
 	KUNIT_CASE(afk_service_many_generations_test),
 	KUNIT_CASE(afk_service_singleton_reannounce_test),
+	KUNIT_CASE(afk_service_supersede_aborts_waiter_test),
+	KUNIT_CASE(afk_service_abort_waiters_rules_test),
 	KUNIT_CASE(afk_service_reader_pin_test),
 	KUNIT_CASE(afk_service_pending_reply_test),
 	KUNIT_CASE(afk_service_completed_reader_test),

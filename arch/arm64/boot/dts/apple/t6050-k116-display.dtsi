@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+#include "t6050-k114-k116-display.dtsi"
+
+&dcp {
+	/*
+	 * Apple 16-inch dimensional drawing, sheet 1 detail A: the
+	 * centred 11.77 x 6.38 mm camera and sensor keep-out starts
+	 * 1.60 mm below the active edge. The panel has 254 pixels per inch.
+	 */
+	apple,panel-cutout = <3472 2266 1677 16 118 64 32 32>;
+};
+
+&panel {
+	compatible = "apple,panel-k116", "apple,panel";
+	width-mm = <345>;
+	height-mm = <223>;
+};

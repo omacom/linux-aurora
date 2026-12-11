@@ -49,6 +49,12 @@ properties:
     maxItems: 1
     description: GPIO used to control the state of the device.
 
+  ti,sleep-keep-sdz:
+    type: boolean
+    description:
+      Use software shutdown for firmware sleep and keep the shared SDZ
+      line asserted high if the amplifier acknowledges shutdown.
+
   interrupts:
     maxItems: 1
 

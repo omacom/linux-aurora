@@ -48,6 +48,8 @@ properties:
           - enum:
               - apple,t6050-pmu-rtc
               - apple,t8132-pmu-rtc
+              - apple,t8142-pmu-rtc
+              - apple,t8152-pmu-rtc
           - const: apple,t6041-pmu-rtc
       - items:
           - enum:

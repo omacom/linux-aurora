@@ -33,6 +33,8 @@ struct apple_dart_dcp {
 	DECLARE_BITMAP(arena, DCP_DART_ENTRIES); /* SID0 retained surfaces only. */
 	/* SID0 arena slices claimed as remappable host windows. */
 	DECLARE_BITMAP(window, DCP_DART_ENTRIES);
+	/* Number of contiguous slices (1..2) owned by a window starting at root. */
+	u8 window_slices[DCP_DART_ENTRIES];
 	unsigned long retained; /* SID0 pages pinned after an uncertain unmap. */
 	u32 ttbr;
 	unsigned int sid;
@@ -191,9 +193,19 @@ struct apple_dart_dcp_allocation {
 };
 
 /* SID0 slices for the retained copy surfaces; generic DMA gets the other free ones. */
-#define DCP_DART_SCANOUT_SLOTS	4
-/* An external display DART's SID0 arena: the surfaces and host windows. */
-#define DCP_DART_DISPEXT_SLOTS	10
+#define DCP_DART_SCANOUT_SLOTS		4
+/*
+ * An external display DART's SID0 arena (reserved at admission, before mode
+ * selection): up to 18 x 32-MiB slices (576 MiB of the 64-GiB aperture, +256 MiB
+ * over the previous 10-slice cap, leaving >63 GiB unreserved; external SID0 has
+ * no generic DMA consumer and allocates no physical RAM until surfaces are used).
+ */
+#define DCP_DART_DISPEXT_SLOTS		18
+/* Up to two contiguous 32-MiB slices (64 MiB) per external surface or window. */
+#define DCP_DART_DISPEXT_MAX_SLICES	2
+#define DCP_DART_DISPEXT_MAX_SIZE	(DCP_DART_DISPEXT_MAX_SLICES * DCP_DART_SLICE)
+/* Total retained external SID0 surface budget (fits 4K + 5K upgrade and D201). */
+#define DCP_DART_DISPEXT_SCANOUT_MAX	(6 * DCP_DART_SLICE)
 
 static bool apple_dart_has_borrowed(struct apple_dart *dart)
 {
@@ -401,6 +413,27 @@ static int apple_dart_dcp_arena(struct apple_dart_dcp *dcp)
 	return slots >= DCP_DART_SCANOUT_SLOTS ? 0 : -ENOSPC;
 }
 
+/*
+ * The @i-th memory-region entry of @consumer in *@node, NULL for one whose
+ * node is disabled. A tree may carry disabled placeholders for regions only
+ * another handoff fills, as the J713's dcpextN text, data and heap for the
+ * 27.2 image, after which the 26.6.2 boot loader appends its own regions. A
+ * disabled node reserves nothing, so the borrowed path neither checks nor
+ * maps it. A phandle that resolves to no node is still refused.
+ */
+static int apple_dart_dcp_region(struct device_node *consumer, int i,
+				 struct device_node **node)
+{
+	*node = of_parse_phandle(consumer, "memory-region", i);
+	if (!*node)
+		return -EINVAL;
+	if (!of_device_is_available(*node)) {
+		of_node_put(*node);
+		*node = NULL;
+	}
+	return 0;
+}
+
 /* Snapshot only this consumer's real no-map reservations, before table admission. */
 static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 {
@@ -422,8 +455,11 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 		struct resource res;
 		struct reserved_mem *rmem;
 
-		node = of_parse_phandle(consumer, "memory-region", i);
-		if (!node) { ret = -EINVAL; break; }
+		ret = apple_dart_dcp_region(consumer, i, &node);
+		if (ret)
+			break;
+		if (!node)
+			continue;
 		rmem = of_reserved_mem_lookup(node);
 		if (!of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res) || !rmem ||
@@ -435,6 +471,8 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 			break;
 		dcp->leaf_regions[dcp->nr_leaf_regions++] = res;
 	}
+	if (!ret && !dcp->nr_leaf_regions)
+		ret = -EINVAL;
 out:
 	of_node_put(consumer);
 	return ret;
@@ -1038,14 +1076,14 @@ static const struct attribute_group apple_dart_frontend_group = {
 	.attrs = apple_dart_frontend_attrs,
 };
 
-/* The inherited DCP layout is the 26.6.2 firmware's, on every M4 Mac. */
+/*
+ * Per-DCP retained-layout admission: internal or external M4 handoff,
+ * requiring the qualified 26.6.2 firmware alongside the DCP node's readiness
+ * marker (or absent marker for older boot loaders on the internal DCP).
+ */
 static bool apple_dart_dcp_firmware(const struct device_node *np)
 {
-	u32 version[3];
-
-	return of_property_count_u32_elems(np, "apple,firmware-version") == 3 &&
-	       !of_property_read_u32_array(np, "apple,firmware-version", version, 3) &&
-	       version[0] == 26 && version[1] == 6 && version[2] == 2;
+	return apple_t8132_dcp_m4_ready(np) || apple_t8132_dcpext_m4_ready(np);
 }
 
 static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *dev)
@@ -1084,9 +1122,11 @@ static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *de
 		unsigned int matches = 0;
 		int bytes;
 
-		node = of_parse_phandle(dev->of_node, "memory-region", i);
+		ret = apple_dart_dcp_region(dev->of_node, i, &node);
+		if (ret)
+			return ret;
 		if (!node)
-			return -EINVAL;
+			continue;
 		if (!of_device_is_compatible(node, "apple,asc-mem") ||
 		    !of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res)) {

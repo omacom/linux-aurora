@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Stream NV12 1920x1080 frames through the Apple AVE MCTF video device.
 
-Finds the device by its card name, streams N frames (a raw NV12 file, or
-synthetic noise with a moving square), optionally writes the filtered
-frames, and prints per-frame latency and a temporal-noise metric: the
-standard deviation of the frame-to-frame luma difference in a static
-region, for the input and for the output. Python 3 standard library only.
+Finds the MCTF node ("Apple AVE MCTF") and a lossless-capable scaler node,
+converts NV12 <-> V4L2_PIX_FMT_APPLE_L8V0 through the scaler with dmabufs,
+streams N frames (a raw NV12 file, or synthetic noise with a moving square),
+optionally writes the filtered frames, and prints per-frame latency and a
+temporal-noise metric: the standard deviation of the frame-to-frame luma
+difference in a static region, for the input and for the output. Python 3
+standard library only.
 """
 import argparse
 import ctypes as C
@@ -25,8 +27,10 @@ LEVEL_ID = 0x00980900 + 0x1240	# V4L2_CID_USER_BASE + 0x1240
 LEVEL_NAME = b'MCTF Level'
 
 BUF_CAPTURE_MPLANE, BUF_OUTPUT_MPLANE = 9, 10
-MEMORY_MMAP = 1
+CAP_VIDEO_M2M_MPLANE = 0x00004000
+MEMORY_MMAP, MEMORY_DMABUF = 1, 4
 NV12 = int.from_bytes(b'NV12', 'little')
+AL8V = int.from_bytes(b'AL8V', 'little')
 CTRL_FLAG_NEXT_CTRL = 0x80000000
 BUF_FLAG_TIMESTAMP_COPY = 0x4000
 
@@ -117,6 +121,19 @@ class QueryCtrl(C.Structure):
                 ('reserved', C.c_uint32 * 2)]
 
 
+class FmtDesc(C.Structure):
+    _fields_ = [('index', C.c_uint32), ('type', C.c_uint32),
+                ('flags', C.c_uint32), ('description', C.c_char * 32),
+                ('pixelformat', C.c_uint32), ('mbus_code', C.c_uint32),
+                ('reserved', C.c_uint32 * 3)]
+
+
+class ExportBuffer(C.Structure):
+    _fields_ = [('type', C.c_uint32), ('index', C.c_uint32),
+                ('plane', C.c_uint32), ('flags', C.c_uint32),
+                ('fd', C.c_int32), ('reserved', C.c_uint32 * 11)]
+
+
 class Control(C.Structure):
     _fields_ = [('id', C.c_uint32), ('value', C.c_int32)]
 
@@ -126,10 +143,12 @@ def _ioc(d, nr, t):
 
 
 QUERYCAP = _ioc(2, 0, Capability)
+ENUM_FMT = _ioc(3, 2, FmtDesc)
 S_FMT = _ioc(3, 5, Format)
 REQBUFS = _ioc(3, 8, RequestBuffers)
 QUERYBUF = _ioc(3, 9, Buffer)
 QBUF = _ioc(3, 15, Buffer)
+EXPBUF = _ioc(3, 16, ExportBuffer)
 DQBUF = _ioc(3, 17, Buffer)
 STREAMON = _ioc(1, 18, C.c_int)
 STREAMOFF = _ioc(1, 19, C.c_int)
@@ -137,7 +156,22 @@ G_CTRL = _ioc(3, 27, Control)
 S_CTRL = _ioc(3, 28, Control)
 QUERYCTRL = _ioc(3, 36, QueryCtrl)
 
-assert C.sizeof(Format) == 208 and C.sizeof(Buffer) == 88 and C.sizeof(Plane) == 64
+assert (C.sizeof(Format) == 208 and C.sizeof(Buffer) == 88 and
+        C.sizeof(Plane) == 64 and C.sizeof(FmtDesc) == 64 and
+        C.sizeof(ExportBuffer) == 64)
+
+
+def supports_format(fd, typ, fourcc):
+    idx = 0
+    while True:
+        d = FmtDesc(index=idx, type=typ)
+        try:
+            fcntl.ioctl(fd, ENUM_FMT, d)
+        except OSError:
+            return False
+        if d.pixelformat == fourcc:
+            return True
+        idx += 1
 
 
 def find_device():
@@ -160,6 +194,31 @@ def find_device():
     sys.exit('no "%s" video device (is the MCTF module loaded?)' % CARD.decode())
 
 
+def find_scaler():
+    for name in sorted(os.listdir('/dev')):
+        if not name.startswith('video'):
+            continue
+        path = '/dev/' + name
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        cap = Capability()
+        try:
+            fcntl.ioctl(fd, QUERYCAP, cap)
+            if ((cap.device_caps & CAP_VIDEO_M2M_MPLANE) and
+                cap.card != CARD and
+                supports_format(fd, BUF_OUTPUT_MPLANE, NV12) and
+                supports_format(fd, BUF_OUTPUT_MPLANE, AL8V) and
+                supports_format(fd, BUF_CAPTURE_MPLANE, AL8V) and
+                supports_format(fd, BUF_CAPTURE_MPLANE, NV12)):
+                return fd, path, cap
+        except OSError:
+            pass
+        os.close(fd)
+    sys.exit('no lossless-capable V4L2 scaler device (NV12 <-> AL8V)')
+
+
 def level_control(fd):
     q = QueryCtrl(id=CTRL_FLAG_NEXT_CTRL)
     while True:
@@ -172,45 +231,58 @@ def level_control(fd):
         q.id |= CTRL_FLAG_NEXT_CTRL
 
 
-def set_format(fd, typ):
+def set_format(fd, typ, fourcc):
     f = Format(type=typ)
     p = f.fmt.pix_mp
-    p.width, p.height, p.pixelformat, p.num_planes = W, H, NV12, 1
-    p.plane_fmt[0].bytesperline = W
+    p.width, p.height, p.pixelformat, p.num_planes = W, H, fourcc, 1
+    if fourcc == NV12:
+        p.plane_fmt[0].bytesperline = W
     fcntl.ioctl(fd, S_FMT, f)
-    if (p.width, p.height, p.pixelformat) != (W, H, NV12):
+    if (p.width, p.height, p.pixelformat) != (W, H, fourcc):
         sys.exit('format refused: %ux%u %08x' % (p.width, p.height, p.pixelformat))
     return p.plane_fmt[0].sizeimage, p.plane_fmt[0].bytesperline
 
 
-def buffers(fd, typ, count):
-    rb = RequestBuffers(count=count, type=typ, memory=MEMORY_MMAP)
+def buffers(fd, typ, count, memory=MEMORY_MMAP, export=False):
+    rb = RequestBuffers(count=count, type=typ, memory=memory)
     fcntl.ioctl(fd, REQBUFS, rb)
+    if rb.count < count:
+        sys.exit('short REQBUFS: got %d, want %d' % (rb.count, count))
     maps = []
+    dmabufs = []
     for i in range(rb.count):
-        planes = (Plane * 1)()
-        b = Buffer(index=i, type=typ, memory=MEMORY_MMAP, length=1)
-        b.m.planes = planes
-        fcntl.ioctl(fd, QUERYBUF, b)
-        maps.append(mmap.mmap(fd, planes[0].length, mmap.MAP_SHARED,
-                              mmap.PROT_READ | mmap.PROT_WRITE,
-                              offset=planes[0].m.mem_offset))
-    return maps
+        if memory == MEMORY_MMAP:
+            planes = (Plane * 1)()
+            b = Buffer(index=i, type=typ, memory=memory, length=1)
+            b.m.planes = planes
+            fcntl.ioctl(fd, QUERYBUF, b)
+            maps.append(mmap.mmap(fd, planes[0].length, mmap.MAP_SHARED,
+                                  mmap.PROT_READ | mmap.PROT_WRITE,
+                                  offset=planes[0].m.mem_offset))
+            if export:
+                eb = ExportBuffer(type=typ, index=i, plane=0,
+                                  flags=os.O_RDWR | os.O_CLOEXEC)
+                fcntl.ioctl(fd, EXPBUF, eb)
+                dmabufs.append(eb.fd)
+    return maps, dmabufs
 
 
-def qbuf(fd, typ, index, used=0, ts_us=None):
+def qbuf(fd, typ, index, used=0, ts_us=None, memory=MEMORY_MMAP, dmabuf_fd=-1, length=0):
     planes = (Plane * 1)()
     planes[0].bytesused = used
-    b = Buffer(index=index, type=typ, memory=MEMORY_MMAP, length=1)
+    if memory == MEMORY_DMABUF:
+        planes[0].m.fd = dmabuf_fd
+        planes[0].length = length
+    b = Buffer(index=index, type=typ, memory=memory, length=1)
     b.m.planes = planes
     if ts_us is not None:
         b.timestamp.tv_sec, b.timestamp.tv_usec = divmod(ts_us, 1000000)
     fcntl.ioctl(fd, QBUF, b)
 
 
-def dqbuf(fd, typ, timeout=12.0):
+def dqbuf(fd, typ, timeout=12.0, memory=MEMORY_MMAP):
     planes = (Plane * 1)()
-    b = Buffer(type=typ, memory=MEMORY_MMAP, length=1)
+    b = Buffer(type=typ, memory=memory, length=1)
     b.m.planes = planes
     deadline = time.monotonic() + timeout
     while True:
@@ -304,7 +376,10 @@ def main():
     args = ap.parse_args()
 
     fd, path, cap = find_device()
+    sin_fd, spath, scap = find_scaler()
+    sout_fd = os.open(spath, os.O_RDWR)
     print('device %s: driver %s card %s' % (path, cap.driver.decode(), cap.card.decode()))
+    print('scaler %s: driver %s card %s' % (spath, scap.driver.decode(), scap.card.decode()))
     cid, qc = level_control(fd)
     if qc:
         print('control "%s" id %#x range %d..%d default %d' %
@@ -317,15 +392,26 @@ def main():
     fcntl.ioctl(fd, G_CTRL, c)
     print('MCTF Level %d' % c.value)
 
-    out_size, stride = set_format(fd, BUF_OUTPUT_MPLANE)
-    cap_size, _ = set_format(fd, BUF_CAPTURE_MPLANE)
-    print('NV12 %ux%u stride %u, sizeimage OUTPUT %u CAPTURE %u' %
-          (W, H, stride, out_size, cap_size))
-    omaps = buffers(fd, BUF_OUTPUT_MPLANE, max(args.depth + 1, 2))
-    cmaps = buffers(fd, BUF_CAPTURE_MPLANE, max(args.depth + 1, 2))
-    print('%d OUTPUT and %d CAPTURE buffers' % (len(omaps), len(cmaps)))
-    fl = fcntl.fcntl(fd, fcntl.F_GETFL)
-    fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    nbuf = max(args.depth + 1, 2)
+    sin_nv12_size, sin_stride = set_format(sin_fd, BUF_OUTPUT_MPLANE, NV12)
+    sin_l8_size, _ = set_format(sin_fd, BUF_CAPTURE_MPLANE, AL8V)
+    out_size, stride = set_format(fd, BUF_OUTPUT_MPLANE, AL8V)
+    cap_size, _ = set_format(fd, BUF_CAPTURE_MPLANE, AL8V)
+    sout_l8_size, _ = set_format(sout_fd, BUF_OUTPUT_MPLANE, AL8V)
+    sout_nv12_size, _ = set_format(sout_fd, BUF_CAPTURE_MPLANE, NV12)
+    print('AL8V %ux%u pitch %u, sizeimage OUTPUT %u CAPTURE %u (NV12 stride %u)' %
+          (W, H, stride, out_size, cap_size, sin_stride))
+
+    sin_omaps, _ = buffers(sin_fd, BUF_OUTPUT_MPLANE, 1)
+    sin_cmaps, in_dmabufs = buffers(sin_fd, BUF_CAPTURE_MPLANE, nbuf, export=True)
+    buffers(fd, BUF_OUTPUT_MPLANE, nbuf, memory=MEMORY_DMABUF)
+    cmaps, out_dmabufs = buffers(fd, BUF_CAPTURE_MPLANE, nbuf, export=True)
+    buffers(sout_fd, BUF_OUTPUT_MPLANE, nbuf, memory=MEMORY_DMABUF)
+    sout_cmaps, _ = buffers(sout_fd, BUF_CAPTURE_MPLANE, 1)
+    print('%d OUTPUT and %d CAPTURE buffers' % (len(in_dmabufs), len(cmaps)))
+    for dev_fd in (fd, sin_fd, sout_fd):
+        fl = fcntl.fcntl(dev_fd, fcntl.F_GETFL)
+        fcntl.fcntl(dev_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
     src = open(args.input, 'rb') if args.input else None
     synth = None if src else (Pattern() if args.pattern else Synth(args.sigma))
@@ -333,10 +419,11 @@ def main():
 
     for i in range(len(cmaps)):
         qbuf(fd, BUF_CAPTURE_MPLANE, i)
-    fcntl.ioctl(fd, STREAMON, C.c_int(BUF_OUTPUT_MPLANE))
-    fcntl.ioctl(fd, STREAMON, C.c_int(BUF_CAPTURE_MPLANE))
+    for dev_fd in (sin_fd, fd, sout_fd):
+        fcntl.ioctl(dev_fd, STREAMON, C.c_int(BUF_OUTPUT_MPLANE))
+        fcntl.ioctl(dev_fd, STREAMON, C.c_int(BUF_CAPTURE_MPLANE))
 
-    free_out = list(range(len(omaps)))
+    free_out = list(range(len(in_dmabufs)))
     sent = {}		# timestamp (us) -> (frame number, send time, input region, square)
     prev_in = prev_out = None
     rows = []
@@ -355,8 +442,13 @@ def main():
             qbuf(fd, BUF_CAPTURE_MPLANE, b.index)
             return
         n, t_sent, in_reg, in_sq = sent.pop(ts)
-        m = cmaps[b.index]
-        out = m[:FRAME]
+        qbuf(sout_fd, BUF_CAPTURE_MPLANE, 0)
+        qbuf(sout_fd, BUF_OUTPUT_MPLANE, b.index, used=used,
+             memory=MEMORY_DMABUF, dmabuf_fd=out_dmabufs[b.index],
+             length=sout_l8_size)
+        dqbuf(sout_fd, BUF_CAPTURE_MPLANE)
+        dqbuf(sout_fd, BUF_OUTPUT_MPLANE, memory=MEMORY_DMABUF)
+        out = sout_cmaps[0][:FRAME]
         out_reg = region(out)
         if not any(out[:W * 16]) and not any(out[W * H:W * H + W * 8]):
             blank += 1
@@ -374,7 +466,7 @@ def main():
         prev_in, prev_out = in_reg, out_reg
         n_done += 1
         qbuf(fd, BUF_CAPTURE_MPLANE, b.index)
-        ob, _ = dqbuf(fd, BUF_OUTPUT_MPLANE)
+        ob, _ = dqbuf(fd, BUF_OUTPUT_MPLANE, memory=MEMORY_DMABUF)
         free_out.append(ob.index)
 
     try:
@@ -389,18 +481,36 @@ def main():
             else:
                 data = synth.frame(n_sent)
             idx = free_out.pop(0)
-            omaps[idx][:FRAME] = data
+            sin_omaps[0][:FRAME] = data
+            qbuf(sin_fd, BUF_CAPTURE_MPLANE, idx)
+            qbuf(sin_fd, BUF_OUTPUT_MPLANE, 0, used=sin_nv12_size)
+            _, l8_used = dqbuf(sin_fd, BUF_CAPTURE_MPLANE)
+            dqbuf(sin_fd, BUF_OUTPUT_MPLANE)
             ts = int(n_sent * 1e6 / args.fps) + 1
             sent[ts] = (n_sent, time.monotonic(), region(data), square_mean(data, n_sent))
-            qbuf(fd, BUF_OUTPUT_MPLANE, idx, used=out_size, ts_us=ts)
+            qbuf(fd, BUF_OUTPUT_MPLANE, idx, used=l8_used or out_size, ts_us=ts,
+                 memory=MEMORY_DMABUF, dmabuf_fd=in_dmabufs[idx], length=out_size)
             n_sent += 1
             while len(sent) >= args.depth or not free_out:
                 collect()
         while sent:
             collect()
     finally:
-        fcntl.ioctl(fd, STREAMOFF, C.c_int(BUF_OUTPUT_MPLANE))
-        fcntl.ioctl(fd, STREAMOFF, C.c_int(BUF_CAPTURE_MPLANE))
+        for dev_fd in (sin_fd, fd, sout_fd):
+            try:
+                fcntl.ioctl(dev_fd, STREAMOFF, C.c_int(BUF_OUTPUT_MPLANE))
+            except OSError:
+                pass
+            try:
+                fcntl.ioctl(dev_fd, STREAMOFF, C.c_int(BUF_CAPTURE_MPLANE))
+            except OSError:
+                pass
+        for m in sin_omaps + sin_cmaps + cmaps + sout_cmaps:
+            m.close()
+        for dfd in in_dmabufs + out_dmabufs:
+            os.close(dfd)
+        for dev_fd in (sin_fd, fd, sout_fd):
+            os.close(dev_fd)
         if sink:
             sink.close()
 

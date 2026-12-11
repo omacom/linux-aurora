@@ -67,6 +67,10 @@ def main():
         't6050-refuses-after-release': ('if (!pcie && anhi->cio_t6050) {\n\t\tret = -ENODEV;\n\t\tgoto release_cable;',
                                         'if (false) {\n\t\tret = -ENODEV;\n\t\tgoto release_cable;'),
         'refused-without-rescan': ('\ttb_cio_sleep_refused(anhi->tb);\n', '\ttb_cio_sleep_complete(anhi->tb);\n'),
+        'take-unplanned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))',
+                                  'false'),
+        'skip-planned-s2idle': ('(pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !READ_ONCE(anhi->cio_s2idle))',
+                                'true'),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

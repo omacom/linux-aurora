@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! T6031 (M3 Max, G15C) configuration, admitted on J516C only.
+//! T6031 (M3 Max, G15C) configuration, on every T6031 board whose boot loader hands the
+//! native display over.
 //!
 //! One die, four clusters of ten core slots. The firmware is the same RTKit 2419 generation as
 //! the T6030's and the initdata graph keeps the T6030 canonical VAs; what differs is the SoC
@@ -13,6 +14,15 @@
 //! value was measured on a J516C: the SGX identification
 //! registers, the loaded firmware segment, the device tree the boot loader hands over and the
 //! initdata of that machine.
+//!
+//! Admission is by SoC, as on T6030: the first start waits for the T6031 native display, which
+//! the display gate enables only where the boot loader marked the handoff, and the loaded
+//! firmware, the hardware identity, the core mask and the device tree's GPU regions must check
+//! out. What is per machine comes from the device tree the boot loader fills from that
+//! machine's ADT (operating points, voltages, gains, power zones, sensor rows). The few record
+//! words neither carries (maximum power, relative powers, MTR masks; see `board::record`) are
+//! the J516C reference machine's on every board, as the T6030 templates' machine's words are on
+//! the J514S.
 
 use super::super::Config;
 use super::{FirmwareBuild, HwId, IoMap, Layout};
@@ -116,6 +126,56 @@ pub(crate) const LAYOUT: Layout = Layout {
     record_empty_writable: &RECORD_EMPTY_WRITABLE,
 };
 
+/// What iBoot writes into the macOS 14.x G15C b000 TEXT (RTKit-2419.140.12, LC_UUID
+/// f9bea4a3-d65b-386d-b884-ecf2df7b159e) at load time, in TEXT order:
+/// - the ImageInfo boot word at 0x4224 and the __DATA physical address at 0x423c;
+/// - the values of the 34 patchbay TLV records in 0x5cf28..0x5d110 (tags and lengths stay
+///   hashed);
+/// - the entry count and 0x2d4-byte body of the two tunable tables at 0x5d110 and 0x5d3e8
+///   (the 3-byte table headers stay hashed).
+pub(crate) const BOOT_FILLED_14_G15C_B000: &[(u32, u32)] = &[
+    (0x4224, 4),
+    (0x423c, 8),
+    (0x5cf30, 8),
+    (0x5cf40, 8),
+    (0x5cf50, 8),
+    (0x5cf60, 4),
+    (0x5cf6c, 1),
+    (0x5cf75, 8),
+    (0x5cf85, 8),
+    (0x5cf95, 4),
+    (0x5cfa1, 8),
+    (0x5cfb1, 1),
+    (0x5cfba, 1),
+    (0x5cfc3, 8),
+    (0x5cfd3, 8),
+    (0x5cfe3, 8),
+    (0x5cff3, 8),
+    (0x5d003, 8),
+    (0x5d013, 8),
+    (0x5d023, 8),
+    (0x5d033, 8),
+    (0x5d043, 8),
+    (0x5d053, 8),
+    (0x5d063, 8),
+    (0x5d073, 8),
+    (0x5d083, 8),
+    (0x5d093, 4),
+    (0x5d09f, 8),
+    (0x5d0af, 4),
+    (0x5d0bb, 4),
+    (0x5d0c7, 4),
+    (0x5d0d3, 8),
+    (0x5d0e3, 8),
+    (0x5d0f3, 1),
+    (0x5d0fc, 8),
+    (0x5d10c, 4),
+    (0x5d113, 1),
+    (0x5d114, 0x2d4),
+    (0x5d3eb, 1),
+    (0x5d3ec, 0x2d4),
+];
+
 pub(crate) const CONFIG: Config = Config {
     name: "T6031 G15C",
     chip_id: 0x6031,
@@ -129,10 +189,11 @@ pub(crate) const CONFIG: Config = Config {
         version: 0x07041100,
         counts: 0x0021040a,
     }],
-    // The stubs the boot chains of this J516C leave loaded (RTKit-2419.140.12): the macOS 14.7
-    // chain's and the macOS 14.8 boot volume's. Same segment sizes and marker; the layout, board
-    // images and initdata below do not depend on which one is loaded. A further build can be
-    // admitted for one boot with `g15_accept_text_prefix`, which logs its digest.
+    // Measured per-unit GKTS-only digests first, followed by the normalized macOS 14.x G15C b000
+    // image (LC_UUID f9bea4a3-d65b-386d-b884-ecf2df7b159e) with every range iBoot fills zeroed
+    // (`BOOT_FILLED_14_G15C_B000`), so all T6031 boards and memory sizes share one digest
+    // independent of DRAM carveouts, chip ID/revision words and board tunables. A further build
+    // can still be admitted for one boot with `g15_accept_text_prefix`, which logs its digest.
     firmware: &[
         FirmwareBuild {
             name: "macOS 14.7 stub firmware (iBoot-10151.140.19.700.2), J516C",
@@ -140,6 +201,7 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0xc2, 0x6e, 0xc8, 0x9c, 0x11, 0x50, 0xeb, 0x65, 0x49, 0xcf, 0x60, 0x2e, 0x01,
                 0x2d, 0x0c, 0x5f, 0x49, 0xeb, 0x75, 0x6e, 0x89, 0x6d, 0x6b, 0xb8, 0x34, 0x2c,
@@ -152,16 +214,30 @@ pub(crate) const CONFIG: Config = Config {
             text_size: 0x64000,
             data_size: 0x140000,
             marker: 0x5cf28,
+            boot_filled: &[],
             text_sha256: [
                 0x1b, 0xf2, 0xfd, 0x34, 0x76, 0xbe, 0xfe, 0x73, 0x6b, 0xc2, 0xc0, 0x70, 0xba,
                 0xd4, 0x5f, 0x8b, 0xe3, 0x6b, 0x68, 0xcd, 0x11, 0xbc, 0xff, 0x16, 0xc9, 0x02,
                 0x9d, 0x6b, 0xcd, 0xa0, 0x26, 0xcf,
             ],
         },
+        FirmwareBuild {
+            name: "macOS 14.x G15C b000 firmware (RTKit-2419.140.12, boot-filled normalized)",
+            machine: None,
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: BOOT_FILLED_14_G15C_B000,
+            text_sha256: [
+                0x5a, 0xef, 0x3e, 0xea, 0x32, 0x62, 0xf1, 0x86, 0x63, 0x34, 0xce, 0xfb, 0xa7,
+                0x10, 0x07, 0x8d, 0xa9, 0x98, 0xde, 0xdc, 0x12, 0x7f, 0xc3, 0x07, 0x72, 0x34,
+                0x20, 0x87, 0x0a, 0x54, 0xde, 0xfc,
+            ],
+        },
     ],
-    // The reference words and measured layout belong to the J516C, not
-    // every T6031 board (in particular, not the 14-inch J514C).
-    machine: kernel::c_str!("apple,j516c"),
+    // The SoC, as on T6030: the native display handoff, the firmware and hardware identity and
+    // the device tree decide the rest (see the module comment).
+    machine: kernel::c_str!("apple,t6031"),
     platform: super::Platform::DeviceTree,
     layout: &LAYOUT,
     board: super::Board::DeviceTree(&super::super::board::record::J516C),

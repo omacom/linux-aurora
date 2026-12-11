@@ -56,7 +56,6 @@
 	m2_aft: fabric-tracker@200110000 {
 		compatible = "apple,t8112-aft", "apple,aft";
 		reg = <0x2 0x110000 0x0 0x10000>;
-		status = "disabled";
 	};
 
 	m2_aes: aes@23500c000 {
@@ -81,7 +80,6 @@
 		power-domains = <&ps_fpwm0>;
 		clocks = <&clkref>;
 		#pwm-cells = <2>;
-		status = "disabled";
 	};
 
 	m2_aic_timebase: timer@23b0dc000 {
@@ -99,6 +97,27 @@
 
 	m2_event_log_handler: event-log@23b700000 {
 		compatible = "apple,t8112-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <2>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380a4>,
+			<0 0 0x76000>,
+			<1 1 0x3c23c>,
+			<2 2 0x28000>,
+			<2 2 0x6c004>,
+			<3 3 0x78000>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0x3ff0>,
+			<9 9 0x3ff0>,
+			<10 10 0x3ff0>,
+			<11 11 0xff0>,
+			<12 12 0x2800>,
+			<13 13 0xff0>,
+			<14 14 0x400c>,
+			<15 15 0x400c>;
 		reg = <0x2 0x3b700000 0x0 0xcc000>,
 			<0x2 0x3d280000 0x0 0x7c000>,
 			<0x2 0x3b000000 0x0 0x70000>,
@@ -149,25 +168,21 @@
 	m2_nub_spmi0_sideband: spmi-sideband@23d704000 {
 		compatible = "apple,t8112-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x3d704000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_nub_spmi1_sideband: spmi-sideband@23d784000 {
 		compatible = "apple,t8112-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x3d784000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_aop_spmi0_sideband: spmi-sideband@24a884000 {
 		compatible = "apple,t8112-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x4a884000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_aop_spmi1_sideband: spmi-sideband@24a8c4000 {
 		compatible = "apple,t8112-spmi-sideband", "apple,spmi-sideband";
 		reg = <0x2 0x4a8c4000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	m2_scaler0: scaler@263000000 {
@@ -231,6 +246,7 @@
 		status = "disabled";
 	};
 
+	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
 	m2_dart_ave_2: iommu@267020000 {
 		compatible = "apple,t8112-dart", "apple,t8110-dart";
 		reg = <0x2 0x67020000 0x0 0x4000>;
@@ -241,6 +257,7 @@
 		status = "disabled";
 	};
 
+	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
 	m2_dart_ave_3: iommu@267044000 {
 		compatible = "apple,t8112-dart", "apple,t8110-dart";
 		reg = <0x2 0x67044000 0x0 0x4000>;
@@ -251,6 +268,7 @@
 		status = "disabled";
 	};
 
+	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
 	m2_dart_dispext0_1: iommu@271300000 {
 		compatible = "apple,t8112-dart", "apple,t8110-dart";
 		reg = <0x2 0x71300000 0x0 0x4000>;
@@ -271,7 +289,7 @@
 			<AIC_IRQ 943 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr_0 0>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
+		resets = <&ps_scodec>;
 	};
 
 	m2_dart_apr_0: iommu@27d028000 {
@@ -281,7 +299,6 @@
 		interrupts = <AIC_IRQ 905 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
 	m2_dart_scdc: iommu@27d02c000 {
@@ -291,9 +308,9 @@
 		interrupts = <AIC_IRQ 905 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		#iommu-cells = <1>;
-		status = "disabled";
 	};
 
+	/* Absent from J413 and J473 ADTs. */
 	m2_scdc: coprocessor@27e400000 {
 		compatible = "apple,t8112-scdc", "apple,scdc";
 		reg = <0x2 0x7e400000 0x0 0x6c000>,
@@ -321,7 +338,6 @@
 		reg = <0x3 0x81e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1062 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc0_dpin1: displayport-input@381e58000 {
@@ -329,19 +345,6 @@
 		reg = <0x3 0x81e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1063 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec0_piodma: dma-controller@3a2000000 {
-		compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0xa2000000 0x0 0x4000>,
-			<0x3 0xa2004000 0x0 0x4000>,
-			<0x3 0xa2008000 0x0 0x4000>,
-			<0x3 0xa0008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1026 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 15>;
-		status = "disabled";
 	};
 
 	m2_atc1_dpin0: displayport-input@501e50000 {
@@ -349,7 +352,6 @@
 		reg = <0x5 0x1e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1143 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc1_dpin1: displayport-input@501e58000 {
@@ -357,19 +359,6 @@
 		reg = <0x5 0x1e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1144 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	m2_apciec1_piodma: dma-controller@522000000 {
-		compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x5 0x22000000 0x0 0x4000>,
-			<0x5 0x22004000 0x0 0x4000>,
-			<0x5 0x22008000 0x0 0x4000>,
-			<0x5 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1107 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 15>;
-		status = "disabled";
 	};
 };
 
@@ -455,4 +444,28 @@
 		label = "pcpm";
 		status = "disabled";
 	};
+};
+
+&aop_spmi0 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};
+
+&aop_spmi1 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 357 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};
+
+/*
+ * Standard SPI chip-select setup/hold timing for the disabled Touch ID
+ * sensor node, matching t8112-j413.dts, t8112-j415.dts, and t8112-j493.dts.
+ * mesa stays disabled on J473 (Mac mini).
+ */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

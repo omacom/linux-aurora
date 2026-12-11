@@ -13,11 +13,56 @@ description: |
   The T8132 GFX TVM enable bit must be set before powering the PMGR GFX
   domain. It is described as a parent domain so the generic power-domain
   framework orders power-on and power-off around PMGR and its consumers.
-  The resource covers the GFX control word only; adjacent TVM registers
-  and display power gates are not part of this device.
+  The primary resource ("gfx") covers the GFX control word; optional "dcs",
+  "disp", and "soc" resources cover the T8132 DCS, display, and SoC TVM
+  control and status windows (whose lookup tables are pre-loaded by iBoot).
 
 allOf:
   - $ref: power-domain.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8122-gfx-tvm
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+  - oneOf:
+      - properties:
+          reg:
+            maxItems: 1
+          reg-names:
+            maxItems: 1
+      - properties:
+          reg:
+            minItems: 2
+            maxItems: 2
+          reg-names:
+            minItems: 2
+            maxItems: 2
+        required:
+          - reg-names
+      - properties:
+          reg:
+            minItems: 3
+            maxItems: 3
+          reg-names:
+            minItems: 3
+            maxItems: 3
+        required:
+          - reg-names
+      - properties:
+          reg:
+            minItems: 4
+            maxItems: 4
+          reg-names:
+            minItems: 4
+            maxItems: 4
+        required:
+          - reg-names
 
 properties:
   compatible:
@@ -28,7 +73,16 @@ properties:
           - const: apple,t8132-gfx-tvm
 
   reg:
-    maxItems: 1
+    minItems: 1
+    maxItems: 4
+
+  reg-names:
+    minItems: 1
+    items:
+      - const: gfx
+      - const: dcs
+      - const: disp
+      - const: soc
 
   '#power-domain-cells':
     const: 0

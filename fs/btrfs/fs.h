@@ -447,6 +447,8 @@ struct btrfs_discard_ctl {
 	atomic64_t discardable_bytes;
 	u64 max_discard_size;
 	u64 delay_ms;
+	u32 discard_delay_ms;
+	u32 discard_unused_delay_ms;
 	u32 iops_limit;
 	u32 kbps_limit;
 	u64 discard_extent_bytes;

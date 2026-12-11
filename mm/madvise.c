@@ -839,6 +839,15 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 			if (!folio_trylock(folio))
 				continue;
 			/*
+			 * KSM folios can gain new mappings at any time, so we must
+			 * not clear their dirty flag.
+			 */
+			if (folio_test_ksm(folio)) {
+				folio_unlock(folio);
+				continue;
+			}
+
+			/*
 			 * If we have a large folio at this point, we know it is
 			 * fully mapped so if its mapcount is the same as its
 			 * number of pages, it must be exclusive.
@@ -1508,6 +1517,14 @@ static int madvise_vma_behavior(struct madvise_behavior *madv_behavior)
 			goto out;
 		break;
 	case MADV_HUGEPAGE:
+#ifdef CONFIG_MM_SUBPAGE
+		if (mm_page_size(vma->vm_mm) != PAGE_SIZE &&
+		    !vma_is_anonymous(vma)) {
+			error = -EOPNOTSUPP;
+			goto out;
+		}
+#endif
+		fallthrough;
 	case MADV_NOHUGEPAGE:
 		error = hugepage_madvise(vma, &new_flags, behavior);
 		if (error)
@@ -1956,9 +1973,12 @@ static int check_input_range(struct mm_struct *mm, unsigned long start,
 	/* These engines still assume whole native folios/tables. */
 	if (mm_page_size(mm) != PAGE_SIZE) {
 		switch (behavior) {
+		case MADV_HUGEPAGE:
+			if (!mm_subpage_contpte_order(mm))
+				return -EOPNOTSUPP;
+			break;
 		case MADV_MERGEABLE:
 		case MADV_UNMERGEABLE:
-		case MADV_HUGEPAGE:
 		case MADV_COLLAPSE:
 		case MADV_HWPOISON:
 		case MADV_SOFT_OFFLINE:

@@ -33,8 +33,9 @@ pub(crate) struct Events {
     /// Compute completions and stage events seen.
     pub(crate) compute_events: u32,
     pub(crate) stage_events: u32,
-    /// Error events seen, and the last one.
+    /// Error events seen, fault events seen, and the last error event.
     pub(crate) errors: u32,
+    pub(crate) faults: u32,
     pub(crate) last_error: Option<ErrorEvent>,
     /// Channel errors seen.
     pub(crate) channel_errors: u32,
@@ -52,6 +53,7 @@ impl Events {
             compute_events: 0,
             stage_events: 0,
             errors: 0,
+            faults: 0,
             last_error: None,
             channel_errors: 0,
             event_ns: [0; 3],
@@ -111,6 +113,9 @@ impl Events {
                     },
                 });
                 self.errors = self.errors.wrapping_add(1);
+                if kind == event::FAULT {
+                    self.faults = self.faults.wrapping_add(1);
+                }
                 dev_err!(
                     dev,
                     "firmware event {}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}\n",

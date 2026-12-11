@@ -10,7 +10,7 @@ use crate::{driver::AsahiDrmDevice, g18::fw::compute::*, g18::fixture::compute_p
     g18::fixture::compute_triangle::{TrianglePatch, TriangleResult, PATCH_COUNT},
     g18::fw::compute_state::{G18ComputeState, G18_COMPUTE_STATE_BYTES}, mmu};
 use core::sync::atomic::{fence, Ordering};
-use kernel::{firmware::Firmware, prelude::*};
+use kernel::prelude::*;
 
 /// The verified CDM control stream (register 0x1a420) is a 40-byte direct
 /// launch, this barrier and this terminate. Command +0xee0 (`d4e0`, the
@@ -39,7 +39,11 @@ impl G18ComputePayloadMemory {
         if !uat.is_t8152_geometry() || mmu::UAT_PGSZ != payload::PAGE_BYTES {
             return Err(ENODEV);
         }
-        let firmware = Firmware::request(c"asahi/g18-26a428-compute-add.bin", dev.as_ref().as_ref())?;
+        let firmware = super::request_firmware(
+            c"aurora/g18-26a428-compute-add.bin",
+            c"asahi/g18-26a428-compute-add.bin",
+            dev,
+        )?;
         let reference = payload::ComputePayload::parse(firmware.data()).map_err(|_| EINVAL)?;
         let vm = uat.new_t8152_compute_fixture_vm()?;
         let mut pages = KVec::new();
@@ -143,7 +147,11 @@ impl G18ComputePayloadMemory {
     /// Validate every original site before mutating any page. All pages and
     /// roots are still private; failure cannot publish a partial program.
     fn triangle_shader(&mut self, dev: &AsahiDrmDevice, base_fnv: u64) -> Result {
-        let firmware = Firmware::request(c"asahi/g18-26a428-compute-triangle.bin", dev.as_ref().as_ref())?;
+        let firmware = super::request_firmware(
+            c"aurora/g18-26a428-compute-triangle.bin",
+            c"asahi/g18-26a428-compute-triangle.bin",
+            dev,
+        )?;
         let patch = TrianglePatch::parse(firmware.data(), base_fnv).ok_or(EINVAL)?;
         let mut indices = [0usize; PATCH_COUNT];
         for (i, index) in indices.iter_mut().enumerate() {

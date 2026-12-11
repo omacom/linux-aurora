@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,acc-energy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SoC CPU/cluster hardware energy accumulators
+
+maintainers:
+  - Nick <nekreshen@yandex.ru>
+
+description: |
+  Memory-mapped 64-bit hardware energy accumulators in the Apple CPU complex
+  (per-core and cluster memory energy counters). Each reg entry covers one
+  16-byte accumulator pair: the primary 64-bit counter at +0x0 and the
+  companion SRAM 64-bit counter at +0x8, incremented in units of
+  apple,picojoules-per-tick. Referenced by apple,energy-monitor from a CLPC
+  node for 100 ms low-power package limiting.
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - apple,t8142-acc-energy
+      - const: apple,acc-energy
+
+  reg:
+    minItems: 1
+    maxItems: 32
+    description:
+      16-byte register windows, each containing a pair of 64-bit hardware
+      energy accumulators (core/cluster logic at +0x0, SRAM at +0x8).
+
+  apple,picojoules-per-tick:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description:
+      Energy represented by one accumulator tick, in picojoules.
+
+required:
+  - compatible
+  - reg
+  - apple,picojoules-per-tick
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        power-monitor@210059000 {
+            compatible = "apple,t8142-acc-energy", "apple,acc-energy";
+            reg = <0x2 0x10059000 0x0 0x10>,
+                  <0x2 0x10e48000 0x0 0x10>,
+                  <0x2 0x11059000 0x0 0x10>,
+                  <0x2 0x11e48000 0x0 0x10>;
+            apple,picojoules-per-tick = <25>;
+        };
+    };

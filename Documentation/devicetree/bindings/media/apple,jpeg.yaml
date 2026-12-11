@@ -40,6 +40,7 @@ select:
           - apple,t6050-jpeg
           - apple,t8140-jpeg
           - apple,t8142-jpeg
+          - apple,t8152-jpeg
   required:
     - compatible
 
@@ -59,6 +60,7 @@ allOf:
               - apple,t8132-jpeg
               - apple,t6050-jpeg
               - apple,t8142-jpeg
+              - apple,t8152-jpeg
       required:
         - compatible
     then:
@@ -69,6 +71,7 @@ allOf:
                 - apple,t8132-jpeg
                 - apple,t6050-jpeg
                 - apple,t8142-jpeg
+                - apple,t8152-jpeg
             - const: apple,jpeg
 
         reg:
@@ -78,7 +81,16 @@ allOf:
           maxItems: 1
 
         power-domains:
-          maxItems: 1
+          minItems: 1
+          items:
+            - description: The engine's power domain
+            - description: Performance request held while the engine works
+
+        power-domain-names:
+          minItems: 1
+          items:
+            - const: core
+            - const: perf
 
         iommus:
           maxItems: 1
@@ -210,7 +222,6 @@ allOf:
                       contains:
                         enum:
                           - apple,t6030-jpeg
-                          - apple,t6031-jpeg
                           - apple,t8122-jpeg
                 then:
                   properties:

@@ -1,0 +1,724 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+/*
+ * T6020 (M2 Pro): the power words and the memory-side quiesce of its suspend to RAM, from
+ * macOS's sleep entry on J414s as traced under a hypervisor and replayed on two J414s units
+ * that slept and woke with it (aurora-silicon/linux#3336). Included by sleep-t6020.h.
+ */
+
+/*
+ * Every power word the PMGR lists (ADT /arm-io/pmgr devices), by block, and whether macOS
+ * has it off at its commit. The entry saves them all and lowers the ones macOS has off; the
+ * wake raises each one that was fully on, parents first.
+ */
+static const struct t6020_ps_word t6020_ps_words[] = {
+	{ T6020_PS, false, 0x100 },	/* AFI */
+	{ T6020_PS, false, 0x108 },	/* AIC */
+	{ T6020_PS, false, 0x110 },	/* DWI */
+	{ T6020_PS, false, 0x118 },	/* PMS */
+	{ T6020_PS, false, 0x120 },	/* GPIO */
+	{ T6020_PS, false, 0x128 },	/* SOC_DPE */
+	{ T6020_PS, false, 0x130 },	/* PMS_C1PPT */
+	{ T6020_PS, false, 0x138 },	/* PMGR_SOC_OCLA */
+	{ T6020_PS, false, 0x168 },	/* AMCC0 */
+	{ T6020_PS, false, 0x170 },	/* AMCC2 */
+	{ T6020_PS, false, 0x178 },	/* DCS_00 */
+	{ T6020_PS, false, 0x180 },	/* DCS_01 */
+	{ T6020_PS, false, 0x188 },	/* DCS_02 */
+	{ T6020_PS, false, 0x190 },	/* DCS_03 */
+	{ T6020_PS, false, 0x198 },	/* DCS_08 */
+	{ T6020_PS, false, 0x1a0 },	/* DCS_09 */
+	{ T6020_PS, false, 0x1a8 },	/* DCS_10 */
+	{ T6020_PS, false, 0x1b0 },	/* DCS_11 */
+	{ T6020_PS, false, 0x1b8 },	/* AFNC1_IOA */
+	{ T6020_PS, true, 0x1c0 },	/* AFI_D2D_LEFT */
+	{ T6020_PS, true, 0x1c8 },	/* AFI_D2D_RIGHT */
+	{ T6020_PS, false, 0x1d0 },	/* AFC */
+	{ T6020_PS, true, 0x1d8 },	/* AFC_D2D_LEFT */
+	{ T6020_PS, true, 0x1e0 },	/* AFC_D2D_RIGHT */
+	{ T6020_PS, false, 0x1e8 },	/* AFNC0_IOA */
+	{ T6020_PS, false, 0x1f0 },	/* AFNC1_LS */
+	{ T6020_PS, false, 0x1f8 },	/* AFNC0_LS */
+	{ T6020_PS, false, 0x200 },	/* AFNC1_LW0 */
+	{ T6020_PS, false, 0x208 },	/* AFNC1_LW1 */
+	{ T6020_PS, false, 0x210 },	/* AFNC1_LW2 */
+	{ T6020_PS, false, 0x218 },	/* AFNC0_LW0 */
+	{ T6020_PS, true, 0x220 },	/* SCODEC */
+	{ T6020_PS, false, 0x228 },	/* ATC0_COMMON */
+	{ T6020_PS, true, 0x230 },	/* ATC1_COMMON */
+	{ T6020_PS, true, 0x238 },	/* ATC2_COMMON */
+	{ T6020_PS, true, 0x240 },	/* ATC3_COMMON */
+	{ T6020_PS, true, 0x248 },	/* DISPEXT1_SYS */
+	{ T6020_PS, false, 0x250 },	/* PMS_BRIDGE */
+	{ T6020_PS, true, 0x258 },	/* DISPEXT0_SYS */
+	{ T6020_PS, true, 0x260 },	/* ANE_SYS */
+	{ T6020_PS, true, 0x268 },	/* AVD_SYS */
+	{ T6020_PS, true, 0x270 },	/* ATC0_CIO */
+	{ T6020_PS, true, 0x278 },	/* ATC0_PCIE */
+	{ T6020_PS, true, 0x280 },	/* ATC1_CIO */
+	{ T6020_PS, true, 0x288 },	/* ATC1_PCIE */
+	{ T6020_PS, true, 0x290 },	/* ATC2_CIO */
+	{ T6020_PS, true, 0x298 },	/* ATC2_PCIE */
+	{ T6020_PS, true, 0x2a0 },	/* ATC3_CIO */
+	{ T6020_PS, true, 0x2a8 },	/* ATC3_PCIE */
+	{ T6020_PS, true, 0x2b0 },	/* DISPEXT1_FE */
+	{ T6020_PS, true, 0x2b8 },	/* DISPEXT1_CPU0 */
+	{ T6020_PS, true, 0x2c0 },	/* DISPEXT0_FE */
+	{ T6020_PS, true, 0x2c8 },	/* PMP */
+	{ T6020_PS, true, 0x2d0 },	/* PMS_SRAM */
+	{ T6020_PS, true, 0x2d8 },	/* DISPEXT0_CPU0 */
+	{ T6020_PS, true, 0x2e0 },	/* ANE_CPU */
+	{ T6020_PS, true, 0x2e8 },	/* ATC0_CIO_PCIE */
+	{ T6020_PS, true, 0x2f0 },	/* ATC0_CIO_USB */
+	{ T6020_PS, true, 0x2f8 },	/* ATC1_CIO_PCIE */
+	{ T6020_PS, true, 0x300 },	/* ATC1_CIO_USB */
+	{ T6020_PS, true, 0x308 },	/* ATC2_CIO_PCIE */
+	{ T6020_PS, true, 0x310 },	/* ATC2_CIO_USB */
+	{ T6020_PS, true, 0x318 },	/* ATC3_CIO_PCIE */
+	{ T6020_PS, true, 0x320 },	/* ATC3_CIO_USB */
+	{ T6020_PS, true, 0x328 },	/* DISPEXT1_BE */
+	{ T6020_PS, true, 0x330 },	/* DISPEXT1_GP0 */
+	{ T6020_PS, true, 0x338 },	/* DISPEXT1_GP1 */
+	{ T6020_PS, true, 0x340 },	/* DISPEXT1_GP2 */
+	{ T6020_PS, true, 0x348 },	/* DISPEXT1_PPP */
+	{ T6020_PS, true, 0x350 },	/* DISPEXT0_BE */
+	{ T6020_PS, true, 0x358 },	/* DISPEXT0_GP0 */
+	{ T6020_PS, true, 0x360 },	/* DISPEXT0_GP1 */
+	{ T6020_PS, true, 0x368 },	/* DISPEXT0_GP2 */
+	{ T6020_PS, true, 0x370 },	/* DISPEXT0_PPP */
+	{ T6020_PS, true, 0x378 },	/* DISPEXT1_DP */
+	{ T6020_PS, true, 0x380 },	/* DISPEXT1_DSC */
+	{ T6020_PS, true, 0x388 },	/* DISPEXT0_DP */
+	{ T6020_PS, true, 0x390 },	/* TRACE_FAB */
+	{ T6020_PS, true, 0x398 },	/* DISPEXT0_DSC */
+	{ T6020_PS_EAST, false, 0x100 },	/* CLVR_SPMI0 */
+	{ T6020_PS_EAST, false, 0x108 },	/* CLVR_SPMI1 */
+	{ T6020_PS_EAST, false, 0x110 },	/* CLVR_SPMI2 */
+	{ T6020_PS_EAST, false, 0x118 },	/* CLVR_SPMI3 */
+	{ T6020_PS_EAST, false, 0x120 },	/* CLVR_SPMI4 */
+	{ T6020_PS_EAST, true, 0x128 },	/* ISPSENS0 */
+	{ T6020_PS_EAST, true, 0x130 },	/* ISPSENS1 */
+	{ T6020_PS_EAST, true, 0x138 },	/* ISPSENS2 */
+	{ T6020_PS_EAST, true, 0x140 },	/* ISPSENS3 */
+	{ T6020_PS_EAST, false, 0x148 },	/* AFNC6_IOA */
+	{ T6020_PS_EAST, false, 0x150 },	/* AFNC6_LS */
+	{ T6020_PS_EAST, false, 0x158 },	/* AFNC6_LW0 */
+	{ T6020_PS_EAST, false, 0x160 },	/* AFNC2_IOA */
+	{ T6020_PS_EAST, false, 0x168 },	/* AFNC2_LS */
+	{ T6020_PS_EAST, false, 0x170 },	/* AFNC2_LW0 */
+	{ T6020_PS_EAST, false, 0x178 },	/* AFNC2_LW1 */
+	{ T6020_PS_EAST, false, 0x180 },	/* AFNC3_IOA */
+	{ T6020_PS_EAST, false, 0x188 },	/* AFNC3_LS */
+	{ T6020_PS_EAST, false, 0x190 },	/* AFNC3_LW0 */
+	{ T6020_PS_EAST, false, 0x198 },	/* APCIE_GP */
+	{ T6020_PS_EAST, false, 0x1a0 },	/* APCIE_ST */
+	{ T6020_PS_EAST, false, 0x1a8 },	/* ANS2 */
+	{ T6020_PS_EAST, true, 0x1b0 },	/* DISP0_SYS */
+	{ T6020_PS_EAST, true, 0x1b8 },	/* JPG */
+	{ T6020_PS_EAST, false, 0x1c0 },	/* SIO */
+	{ T6020_PS_EAST, true, 0x1c8 },	/* ISP_SYS */
+	{ T6020_PS_EAST, true, 0x1d0 },	/* DISP0_FE */
+	{ T6020_PS_EAST, true, 0x1d8 },	/* DISP0_CPU0 */
+	{ T6020_PS_EAST, false, 0x1e0 },	/* SIO_CPU */
+	{ T6020_PS_EAST, false, 0x1e8 },	/* FPWM0 */
+	{ T6020_PS_EAST, true, 0x1f0 },	/* FPWM1 */
+	{ T6020_PS_EAST, true, 0x1f8 },	/* FPWM2 */
+	{ T6020_PS_EAST, true, 0x200 },	/* I2C0 */
+	{ T6020_PS_EAST, true, 0x208 },	/* I2C1 */
+	{ T6020_PS_EAST, true, 0x210 },	/* I2C2 */
+	{ T6020_PS_EAST, true, 0x218 },	/* I2C3 */
+	{ T6020_PS_EAST, true, 0x220 },	/* I2C4 */
+	{ T6020_PS_EAST, true, 0x228 },	/* I2C5 */
+	{ T6020_PS_EAST, true, 0x230 },	/* I2C6 */
+	{ T6020_PS_EAST, true, 0x238 },	/* I2C7 */
+	{ T6020_PS_EAST, true, 0x240 },	/* I2C8 */
+	{ T6020_PS_EAST, false, 0x248 },	/* SPI_P */
+	{ T6020_PS_EAST, true, 0x250 },	/* SIO_SPMI0 */
+	{ T6020_PS_EAST, true, 0x258 },	/* SIO_SPMI1 */
+	{ T6020_PS_EAST, true, 0x260 },	/* SIO_SPMI2 */
+	{ T6020_PS_EAST, false, 0x268 },	/* UART_P */
+	{ T6020_PS_EAST, false, 0x270 },	/* AUDIO_P */
+	{ T6020_PS_EAST, true, 0x278 },	/* SIO_ADMA */
+	{ T6020_PS_EAST, false, 0x280 },	/* AES */
+	{ T6020_PS_EAST, false, 0x288 },	/* DPTX_PHY_PS */
+	{ T6020_PS_EAST, true, 0x290 },	/* DISP0_BE */
+	{ T6020_PS_EAST, true, 0x298 },	/* DISP0_SPI */
+	{ T6020_PS_EAST, true, 0x2a0 },	/* DISP0_SPMI */
+	{ T6020_PS_EAST, true, 0x2a8 },	/* DISP0_GP0 */
+	{ T6020_PS_EAST, true, 0x2b0 },	/* DISP0_GP1 */
+	{ T6020_PS_EAST, true, 0x2b8 },	/* DISP0_GP2 */
+	{ T6020_PS_EAST, true, 0x2c0 },	/* DISP0_PPP */
+	{ T6020_PS_EAST, true, 0x2c8 },	/* DISP0_BLC */
+	{ T6020_PS_EAST, true, 0x2d0 },	/* DISP0_BRC */
+	{ T6020_PS_EAST, true, 0x2d8 },	/* SPI0 */
+	{ T6020_PS_EAST, true, 0x2e0 },	/* SPI1 */
+	{ T6020_PS_EAST, true, 0x2e8 },	/* SPI2 */
+	{ T6020_PS_EAST, true, 0x2f0 },	/* SPI3 */
+	{ T6020_PS_EAST, true, 0x2f8 },	/* SPI4 */
+	{ T6020_PS_EAST, true, 0x300 },	/* SPI5 */
+	{ T6020_PS_EAST, false, 0x308 },	/* UART_N */
+	{ T6020_PS_EAST, false, 0x310 },	/* UART0 */
+	{ T6020_PS_EAST, false, 0x318 },	/* AMCC1 */
+	{ T6020_PS_EAST, false, 0x320 },	/* AMCC3 */
+	{ T6020_PS_EAST, false, 0x328 },	/* DCS_04 */
+	{ T6020_PS_EAST, false, 0x330 },	/* DCS_05 */
+	{ T6020_PS_EAST, false, 0x338 },	/* DCS_06 */
+	{ T6020_PS_EAST, false, 0x340 },	/* DCS_07 */
+	{ T6020_PS_EAST, false, 0x348 },	/* DCS_12 */
+	{ T6020_PS_EAST, false, 0x350 },	/* DCS_13 */
+	{ T6020_PS_EAST, false, 0x358 },	/* DCS_14 */
+	{ T6020_PS_EAST, false, 0x360 },	/* DCS_15 */
+	{ T6020_PS_EAST, false, 0x368 },	/* UART1 */
+	{ T6020_PS_EAST, false, 0x370 },	/* UART2 */
+	{ T6020_PS_EAST, false, 0x378 },	/* UART3 */
+	{ T6020_PS_EAST, false, 0x380 },	/* UART4 */
+	{ T6020_PS_EAST, false, 0x388 },	/* UART5 */
+	{ T6020_PS_EAST, false, 0x390 },	/* UART6 */
+	{ T6020_PS_EAST, true, 0x398 },	/* MCA0 */
+	{ T6020_PS_EAST, true, 0x3a0 },	/* MCA1 */
+	{ T6020_PS_EAST, true, 0x3a8 },	/* MCA2 */
+	{ T6020_PS_EAST, true, 0x3b0 },	/* MCA3 */
+	{ T6020_PS_EAST, false, 0x3b8 },	/* DPA0 */
+	{ T6020_PS_EAST, false, 0x3c0 },	/* DPA1 */
+	{ T6020_PS_EAST, false, 0x3c8 },	/* DPA2 */
+	{ T6020_PS_EAST, true, 0x3d0 },	/* DPA3 */
+	{ T6020_PS_EAST, true, 0x3d8 },	/* MSR0 */
+	{ T6020_PS_EAST, true, 0x3e0 },	/* VENC_SYS */
+	{ T6020_PS_EAST, true, 0x3e8 },	/* DPA4 */
+	{ T6020_PS_EAST, true, 0x3f0 },	/* MSR0_ASE_CORE */
+	{ T6020_PS_EAST, false, 0x3f8 },	/* APCIE_GPSHR_SYS */
+	{ T6020_PS_EAST, true, 0x400 },	/* DP */
+	{ T6020_PS_EAST, false, 0x408 },	/* APCIE_ST_SYS */
+	{ T6020_PS_EAST, false, 0x410 },	/* APCIE_ST1_SYS */
+	{ T6020_PS_EAST, false, 0x418 },	/* APCIE_GP_SYS */
+	{ T6020_PS_EAST, false, 0x420 },	/* APCIE_GE_SYS */
+	{ T6020_PS_EAST, false, 0x428 },	/* APCIE_PHY_SW */
+	{ T6020_PS_EAST, false, 0xc00 },	/* SEP */
+	{ T6020_PS_GFX, false, 0x000 },	/* GPX */
+	{ T6020_PS_GFX, true, 0x100 },	/* AFR */
+	{ T6020_PS_GFX, true, 0x108 },	/* GFX */
+	{ T6020_PS_AON, false, 0x058 },	/* DEBUG */
+	{ T6020_PS_AON, false, 0x060 },	/* NUB_SPMI0 */
+	{ T6020_PS_AON, false, 0x068 },	/* NUB_SPMI1 */
+	{ T6020_PS_AON, false, 0x070 },	/* NUB_AON */
+	{ T6020_PS_AON, true, 0x078 },	/* MSG */
+	{ T6020_PS_AON, false, 0x080 },	/* NUB_GPIO */
+	{ T6020_PS_AON, false, 0x088 },	/* NUB_FABRIC */
+	{ T6020_PS_AON, false, 0x090 },	/* ATC0_USB_AON */
+	{ T6020_PS_AON, false, 0x098 },	/* ATC1_USB_AON */
+	{ T6020_PS_AON, true, 0x0a0 },	/* ATC2_USB_AON */
+	{ T6020_PS_AON, true, 0x0a8 },	/* ATC3_USB_AON */
+	{ T6020_PS_AON, false, 0x0b0 },	/* MTP_FABRIC */
+	{ T6020_PS_AON, false, 0x0b8 },	/* NUB_SRAM */
+	{ T6020_PS_AON, false, 0x0c0 },	/* DEBUG_SWITCH */
+	{ T6020_PS_AON, false, 0x0c8 },	/* ATC0_USB */
+	{ T6020_PS_AON, true, 0x0d0 },	/* ATC1_USB */
+	{ T6020_PS_AON, true, 0x0d8 },	/* ATC2_USB */
+	{ T6020_PS_AON, true, 0x0e0 },	/* ATC3_USB */
+	{ T6020_PS_AON, false, 0x0e8 },	/* MTP_GPIO */
+	{ T6020_PS_AON, false, 0x0f0 },	/* MTP_BASE */
+	{ T6020_PS_AON, false, 0x0f8 },	/* MTP_PERIPH */
+	{ T6020_PS_AON, false, 0x100 },	/* MTP_SPI0 */
+	{ T6020_PS_AON, true, 0x108 },	/* MTP_I2CM0 */
+	{ T6020_PS_AON, true, 0x110 },	/* MTP_UART0 */
+	{ T6020_PS_AON, false, 0x118 },	/* MTP_CPU */
+	{ T6020_PS_AON, false, 0x120 },	/* MTP_SCM_FABRIC */
+	{ T6020_PS_AON, false, 0x128 },	/* MTP_SRAM */
+	{ T6020_PS_AON, true, 0x130 },	/* MTP_DMA */
+};
+
+/* The 16 KiB pages the memory-side quiesce writes, each mapped once at probe. */
+static const phys_addr_t t6020_mem_pages[] = {
+	0x28e3d0000ULL, 0x2000a0000ULL, 0x28e08c000ULL, 0x2a6820000ULL,
+	0x29e2c4000ULL, 0x2001c0000ULL, 0x2011c0000ULL, 0x2021c0000ULL,
+	0x2031c0000ULL, 0x200158000ULL, 0x200024000ULL, 0x200064000ULL,
+	0x201158000ULL, 0x2000a4000ULL, 0x2000e4000ULL, 0x201024000ULL,
+	0x202158000ULL, 0x201064000ULL, 0x2010a4000ULL, 0x2010e4000ULL,
+	0x202024000ULL, 0x203158000ULL, 0x202064000ULL, 0x2020a4000ULL,
+	0x2020e4000ULL, 0x200200000ULL, 0x200400000ULL, 0x200154000ULL,
+	0x200020000ULL, 0x200060000ULL, 0x2000e0000ULL, 0x201154000ULL,
+	0x201020000ULL, 0x201060000ULL, 0x2010a0000ULL, 0x2010e0000ULL,
+	0x202154000ULL, 0x202020000ULL, 0x202060000ULL, 0x2020a0000ULL,
+	0x2020e0000ULL, 0x203154000ULL, 0x203020000ULL, 0x203060000ULL,
+	0x2030a0000ULL, 0x2030e0000ULL, 0x200460000ULL, 0x200210000ULL,
+	0x200410000ULL, 0x200600000ULL, 0x200860000ULL, 0x200610000ULL,
+	0x200800000ULL, 0x200810000ULL, 0x201200000ULL, 0x201460000ULL,
+	0x201210000ULL, 0x201400000ULL, 0x201410000ULL, 0x201600000ULL,
+	0x201860000ULL, 0x201610000ULL, 0x201800000ULL, 0x201810000ULL,
+	0x202200000ULL, 0x202460000ULL, 0x202210000ULL, 0x202400000ULL,
+	0x202410000ULL, 0x202600000ULL, 0x202860000ULL, 0x202610000ULL,
+	0x202800000ULL, 0x202810000ULL, 0x203200000ULL, 0x203460000ULL,
+	0x203210000ULL, 0x203400000ULL, 0x203410000ULL, 0x203600000ULL,
+	0x203860000ULL, 0x203610000ULL, 0x203800000ULL, 0x203810000ULL,
+	0x280000000ULL, 0x300000000ULL, 0x380000000ULL, 0x400000000ULL,
+	0x340000000ULL, 0x28e0e0000ULL, 0x28e0e8000ULL, 0x28e070000ULL,
+	0x2902ac000ULL, 0x2902b0000ULL, 0x28e0cc000ULL, 0x28e038000ULL,
+};
+
+/*
+ * macOS's last memory-side writes before its commit word, in its order: the CPM power
+ * gates, the SLC's ways, the memory controller's channels stepped down one bit at a time,
+ * the fabric's error reporting off and the SoC clocks parked (page, width, offset, value).
+ */
+static const struct t6020_mem_write t6020_mem_writes[] = {
+	{  0, 8, 0x1080, 0x2000000000000000 },
+	{  1, 4, 0x1004, 0x4000000 },
+	{  0, 8, 0x1088, 0x2000000000000000 },
+	{  0, 8, 0x1090, 0x2000000000000000 },
+	{  0, 8, 0x1000, 0x200 },
+	{  2, 4, 0x0030, 0x80000000 },
+	{  2, 4, 0x0034, 0x80000000 },
+	{  2, 4, 0x0038, 0x80000000 },
+	{  0, 8, 0x1000, 0x0 },
+	{  2, 4, 0x0030, 0x80000000 },
+	{  2, 4, 0x0034, 0x80000000 },
+	{  2, 4, 0x0038, 0x80000000 },
+	{  3, 4, 0x0900, 0xffffffff },
+	{  3, 4, 0x0904, 0xffffffff },
+	{  3, 4, 0x0908, 0xffffffff },
+	{  4, 4, 0x000c, 0x0 },
+	{  5, 4, 0x1c00, 0x0 },
+	{  6, 4, 0x1c00, 0x0 },
+	{  7, 4, 0x1c00, 0x0 },
+	{  8, 4, 0x1c00, 0x0 },
+	{  9, 8, 0x0000, 0xfffe },
+	{ 10, 8, 0x0000, 0xe },
+	{  9, 8, 0x0000, 0xfffc },
+	{ 10, 8, 0x0000, 0xc },
+	{  9, 8, 0x0000, 0xfff8 },
+	{ 10, 8, 0x0000, 0x8 },
+	{  9, 8, 0x0000, 0xfff0 },
+	{ 10, 8, 0x0000, 0x0 },
+	{  9, 8, 0x0000, 0xffe0 },
+	{ 11, 8, 0x0000, 0xe },
+	{  9, 8, 0x0000, 0xffc0 },
+	{ 11, 8, 0x0000, 0xc },
+	{  9, 8, 0x0000, 0xff80 },
+	{  9, 8, 0x0000, 0xff00 },
+	{  9, 8, 0x0000, 0xfe00 },
+	{  9, 8, 0x0000, 0xfc00 },
+	{ 11, 8, 0x0000, 0x8 },
+	{ 11, 8, 0x0000, 0x0 },
+	{  9, 8, 0x0000, 0xf800 },
+	{  9, 8, 0x0000, 0xf000 },
+	{  9, 8, 0x0000, 0xe000 },
+	{  9, 8, 0x0000, 0xc000 },
+	{  9, 8, 0x0000, 0x8000 },
+	{  9, 8, 0x0000, 0x0 },
+	{ 12, 8, 0x0000, 0xfffe },
+	{ 12, 8, 0x0000, 0xfffc },
+	{ 12, 8, 0x0000, 0xfff8 },
+	{ 12, 8, 0x0000, 0xfff0 },
+	{ 13, 8, 0x0000, 0xe },
+	{ 12, 8, 0x0000, 0xffe0 },
+	{ 12, 8, 0x0000, 0xffc0 },
+	{ 13, 8, 0x0000, 0xc },
+	{ 12, 8, 0x0000, 0xff80 },
+	{ 13, 8, 0x0000, 0x8 },
+	{ 12, 8, 0x0000, 0xff00 },
+	{ 13, 8, 0x0000, 0x0 },
+	{ 12, 8, 0x0000, 0xfe00 },
+	{ 14, 8, 0x0000, 0xe },
+	{ 12, 8, 0x0000, 0xfc00 },
+	{ 14, 8, 0x0000, 0xc },
+	{ 12, 8, 0x0000, 0xf800 },
+	{ 14, 8, 0x0000, 0x8 },
+	{ 12, 8, 0x0000, 0xf000 },
+	{ 14, 8, 0x0000, 0x0 },
+	{ 12, 8, 0x0000, 0xe000 },
+	{ 15, 8, 0x0000, 0xe },
+	{ 12, 8, 0x0000, 0xc000 },
+	{ 15, 8, 0x0000, 0xc },
+	{ 12, 8, 0x0000, 0x8000 },
+	{ 15, 8, 0x0000, 0x8 },
+	{ 12, 8, 0x0000, 0x0 },
+	{ 15, 8, 0x0000, 0x0 },
+	{ 16, 8, 0x0000, 0xfffe },
+	{ 17, 8, 0x0000, 0xe },
+	{ 16, 8, 0x0000, 0xfffc },
+	{ 17, 8, 0x0000, 0xc },
+	{ 16, 8, 0x0000, 0xfff8 },
+	{ 17, 8, 0x0000, 0x8 },
+	{ 16, 8, 0x0000, 0xfff0 },
+	{ 17, 8, 0x0000, 0x0 },
+	{ 16, 8, 0x0000, 0xffe0 },
+	{ 18, 8, 0x0000, 0xe },
+	{ 16, 8, 0x0000, 0xffc0 },
+	{ 18, 8, 0x0000, 0xc },
+	{ 16, 8, 0x0000, 0xff80 },
+	{ 18, 8, 0x0000, 0x8 },
+	{ 16, 8, 0x0000, 0xff00 },
+	{ 18, 8, 0x0000, 0x0 },
+	{ 16, 8, 0x0000, 0xfe00 },
+	{ 19, 8, 0x0000, 0xe },
+	{ 16, 8, 0x0000, 0xfc00 },
+	{ 19, 8, 0x0000, 0xc },
+	{ 16, 8, 0x0000, 0xf800 },
+	{ 19, 8, 0x0000, 0x8 },
+	{ 16, 8, 0x0000, 0xf000 },
+	{ 19, 8, 0x0000, 0x0 },
+	{ 16, 8, 0x0000, 0xe000 },
+	{ 20, 8, 0x0000, 0xe },
+	{ 16, 8, 0x0000, 0xc000 },
+	{ 20, 8, 0x0000, 0xc },
+	{ 16, 8, 0x0000, 0x8000 },
+	{ 20, 8, 0x0000, 0x8 },
+	{ 16, 8, 0x0000, 0x0 },
+	{ 20, 8, 0x0000, 0x0 },
+	{ 21, 8, 0x0000, 0xfffe },
+	{ 22, 8, 0x0000, 0xe },
+	{ 21, 8, 0x0000, 0xfffc },
+	{ 22, 8, 0x0000, 0xc },
+	{ 21, 8, 0x0000, 0xfff8 },
+	{ 22, 8, 0x0000, 0x8 },
+	{ 21, 8, 0x0000, 0xfff0 },
+	{ 22, 8, 0x0000, 0x0 },
+	{ 21, 8, 0x0000, 0xffe0 },
+	{ 23, 8, 0x0000, 0xe },
+	{ 21, 8, 0x0000, 0xffc0 },
+	{ 23, 8, 0x0000, 0xc },
+	{ 21, 8, 0x0000, 0xff80 },
+	{ 21, 8, 0x0000, 0xff00 },
+	{ 23, 8, 0x0000, 0x8 },
+	{ 21, 8, 0x0000, 0xfe00 },
+	{ 21, 8, 0x0000, 0xfc00 },
+	{ 23, 8, 0x0000, 0x0 },
+	{ 21, 8, 0x0000, 0xf800 },
+	{ 24, 8, 0x0000, 0xe },
+	{ 21, 8, 0x0000, 0xf000 },
+	{ 24, 8, 0x0000, 0xc },
+	{ 21, 8, 0x0000, 0xe000 },
+	{ 21, 8, 0x0000, 0xc000 },
+	{ 24, 8, 0x0000, 0x8 },
+	{ 21, 8, 0x0000, 0x8000 },
+	{ 21, 8, 0x0000, 0x0 },
+	{ 24, 8, 0x0000, 0x0 },
+	{  9, 8, 0x0800, 0xe },
+	{ 10, 8, 0x0800, 0x0 },
+	{  9, 8, 0x0800, 0xc },
+	{ 11, 8, 0x0800, 0x0 },
+	{  9, 8, 0x0800, 0x8 },
+	{ 13, 8, 0x0800, 0x0 },
+	{  9, 8, 0x0800, 0x0 },
+	{ 14, 8, 0x0800, 0x0 },
+	{ 12, 8, 0x0800, 0xe },
+	{ 15, 8, 0x0800, 0x0 },
+	{ 12, 8, 0x0800, 0xc },
+	{ 17, 8, 0x0800, 0x0 },
+	{ 12, 8, 0x0800, 0x8 },
+	{ 12, 8, 0x0800, 0x0 },
+	{ 18, 8, 0x0800, 0x0 },
+	{ 19, 8, 0x0800, 0x0 },
+	{ 16, 8, 0x0800, 0xe },
+	{ 16, 8, 0x0800, 0xc },
+	{ 16, 8, 0x0800, 0x8 },
+	{ 16, 8, 0x0800, 0x0 },
+	{ 21, 8, 0x0800, 0xe },
+	{ 21, 8, 0x0800, 0xc },
+	{ 21, 8, 0x0800, 0x8 },
+	{ 21, 8, 0x0800, 0x0 },
+	{ 20, 8, 0x0800, 0x0 },
+	{ 22, 8, 0x0800, 0x0 },
+	{ 25, 4, 0x0584, 0x7e },
+	{ 25, 4, 0x0584, 0x7c },
+	{ 25, 4, 0x0584, 0x78 },
+	{ 25, 4, 0x0584, 0x70 },
+	{ 25, 4, 0x0584, 0x60 },
+	{ 25, 4, 0x0584, 0x40 },
+	{ 25, 4, 0x0584, 0x0 },
+	{ 26, 4, 0x0584, 0x2 },
+	{ 26, 4, 0x0584, 0x0 },
+	{ 25, 4, 0x0588, 0x10 },
+	{ 25, 4, 0x0588, 0x0 },
+	{ 27, 4, 0x1000, 0x0 },
+	{ 27, 4, 0x2000, 0x0 },
+	{ 27, 4, 0x1008, 0x0 },
+	{ 27, 4, 0x2008, 0x0 },
+	{ 27, 4, 0x1010, 0x0 },
+	{ 27, 4, 0x2010, 0x0 },
+	{ 28, 4, 0x1000, 0x0 },
+	{ 28, 4, 0x2000, 0x0 },
+	{ 28, 4, 0x1008, 0x0 },
+	{ 28, 4, 0x2008, 0x0 },
+	{ 28, 4, 0x1010, 0x0 },
+	{ 28, 4, 0x2010, 0x0 },
+	{ 29, 4, 0x1000, 0x0 },
+	{ 29, 4, 0x2000, 0x0 },
+	{ 29, 4, 0x1008, 0x0 },
+	{ 29, 4, 0x2008, 0x0 },
+	{ 29, 4, 0x1010, 0x0 },
+	{ 29, 4, 0x2010, 0x0 },
+	{  1, 4, 0x1000, 0x0 },
+	{  1, 4, 0x2000, 0x0 },
+	{  1, 4, 0x1008, 0x0 },
+	{  1, 4, 0x2008, 0x0 },
+	{  1, 4, 0x1010, 0x0 },
+	{  1, 4, 0x2010, 0x0 },
+	{ 30, 4, 0x1000, 0x0 },
+	{ 30, 4, 0x2000, 0x0 },
+	{ 30, 4, 0x1008, 0x0 },
+	{ 30, 4, 0x2008, 0x0 },
+	{ 30, 4, 0x1010, 0x0 },
+	{ 30, 4, 0x2010, 0x0 },
+	{ 31, 4, 0x1000, 0x0 },
+	{ 31, 4, 0x2000, 0x0 },
+	{ 31, 4, 0x1008, 0x0 },
+	{ 31, 4, 0x2008, 0x0 },
+	{ 31, 4, 0x1010, 0x0 },
+	{ 31, 4, 0x2010, 0x0 },
+	{ 32, 4, 0x1000, 0x0 },
+	{ 32, 4, 0x2000, 0x0 },
+	{ 32, 4, 0x1008, 0x0 },
+	{ 32, 4, 0x2008, 0x0 },
+	{ 32, 4, 0x1010, 0x0 },
+	{ 32, 4, 0x2010, 0x0 },
+	{ 33, 4, 0x1000, 0x0 },
+	{ 33, 4, 0x2000, 0x0 },
+	{ 33, 4, 0x1008, 0x0 },
+	{ 33, 4, 0x2008, 0x0 },
+	{ 33, 4, 0x1010, 0x0 },
+	{ 33, 4, 0x2010, 0x0 },
+	{ 34, 4, 0x1000, 0x0 },
+	{ 34, 4, 0x2000, 0x0 },
+	{ 34, 4, 0x1008, 0x0 },
+	{ 34, 4, 0x2008, 0x0 },
+	{ 34, 4, 0x1010, 0x0 },
+	{ 34, 4, 0x2010, 0x0 },
+	{ 35, 4, 0x1000, 0x0 },
+	{ 35, 4, 0x2000, 0x0 },
+	{ 35, 4, 0x1008, 0x0 },
+	{ 35, 4, 0x2008, 0x0 },
+	{ 35, 4, 0x1010, 0x0 },
+	{ 35, 4, 0x2010, 0x0 },
+	{ 36, 4, 0x1000, 0x0 },
+	{ 36, 4, 0x2000, 0x0 },
+	{ 36, 4, 0x1008, 0x0 },
+	{ 36, 4, 0x2008, 0x0 },
+	{ 36, 4, 0x1010, 0x0 },
+	{ 36, 4, 0x2010, 0x0 },
+	{ 37, 4, 0x1000, 0x0 },
+	{ 37, 4, 0x2000, 0x0 },
+	{ 37, 4, 0x1008, 0x0 },
+	{ 37, 4, 0x2008, 0x0 },
+	{ 37, 4, 0x1010, 0x0 },
+	{ 37, 4, 0x2010, 0x0 },
+	{ 38, 4, 0x1000, 0x0 },
+	{ 38, 4, 0x2000, 0x0 },
+	{ 38, 4, 0x1008, 0x0 },
+	{ 38, 4, 0x2008, 0x0 },
+	{ 38, 4, 0x1010, 0x0 },
+	{ 38, 4, 0x2010, 0x0 },
+	{ 39, 4, 0x1000, 0x0 },
+	{ 39, 4, 0x2000, 0x0 },
+	{ 39, 4, 0x1008, 0x0 },
+	{ 39, 4, 0x2008, 0x0 },
+	{ 39, 4, 0x1010, 0x0 },
+	{ 39, 4, 0x2010, 0x0 },
+	{ 40, 4, 0x1000, 0x0 },
+	{ 40, 4, 0x2000, 0x0 },
+	{ 40, 4, 0x1008, 0x0 },
+	{ 40, 4, 0x2008, 0x0 },
+	{ 40, 4, 0x1010, 0x0 },
+	{ 40, 4, 0x2010, 0x0 },
+	{ 41, 4, 0x1000, 0x0 },
+	{ 41, 4, 0x2000, 0x0 },
+	{ 41, 4, 0x1008, 0x0 },
+	{ 41, 4, 0x2008, 0x0 },
+	{ 41, 4, 0x1010, 0x0 },
+	{ 41, 4, 0x2010, 0x0 },
+	{ 42, 4, 0x1000, 0x0 },
+	{ 42, 4, 0x2000, 0x0 },
+	{ 42, 4, 0x1008, 0x0 },
+	{ 42, 4, 0x2008, 0x0 },
+	{ 42, 4, 0x1010, 0x0 },
+	{ 42, 4, 0x2010, 0x0 },
+	{ 43, 4, 0x1000, 0x0 },
+	{ 43, 4, 0x2000, 0x0 },
+	{ 43, 4, 0x1008, 0x0 },
+	{ 43, 4, 0x2008, 0x0 },
+	{ 43, 4, 0x1010, 0x0 },
+	{ 43, 4, 0x2010, 0x0 },
+	{ 44, 4, 0x1000, 0x0 },
+	{ 44, 4, 0x2000, 0x0 },
+	{ 44, 4, 0x1008, 0x0 },
+	{ 44, 4, 0x2008, 0x0 },
+	{ 44, 4, 0x1010, 0x0 },
+	{ 44, 4, 0x2010, 0x0 },
+	{ 45, 4, 0x1000, 0x0 },
+	{ 45, 4, 0x2000, 0x0 },
+	{ 45, 4, 0x1008, 0x0 },
+	{ 45, 4, 0x2008, 0x0 },
+	{ 45, 4, 0x1010, 0x0 },
+	{ 45, 4, 0x2010, 0x0 },
+	{ 25, 4, 0x07a0, 0x0 },
+	{ 46, 4, 0x0010, 0x0 },
+	{ 47, 4, 0x0700, 0x0 },
+	{ 47, 4, 0x0704, 0x0 },
+	{ 47, 4, 0x0708, 0x0 },
+	{ 47, 4, 0x070c, 0x0 },
+	{ 47, 4, 0x0710, 0x0 },
+	{ 47, 4, 0x0714, 0x0 },
+	{ 47, 4, 0x0718, 0x0 },
+	{ 26, 4, 0x07a4, 0x0 },
+	{ 48, 4, 0x0700, 0x0 },
+	{ 48, 4, 0x0704, 0x0 },
+	{ 48, 4, 0x0708, 0x0 },
+	{ 48, 4, 0x070c, 0x0 },
+	{ 48, 4, 0x0710, 0x0 },
+	{ 48, 4, 0x0714, 0x0 },
+	{ 48, 4, 0x0718, 0x0 },
+	{ 49, 4, 0x07a0, 0x0 },
+	{ 50, 4, 0x0010, 0x0 },
+	{ 51, 4, 0x0700, 0x0 },
+	{ 51, 4, 0x0704, 0x0 },
+	{ 51, 4, 0x0708, 0x0 },
+	{ 51, 4, 0x070c, 0x0 },
+	{ 51, 4, 0x0710, 0x0 },
+	{ 51, 4, 0x0714, 0x0 },
+	{ 51, 4, 0x0718, 0x0 },
+	{ 52, 4, 0x07a4, 0x0 },
+	{ 53, 4, 0x0700, 0x0 },
+	{ 53, 4, 0x0704, 0x0 },
+	{ 53, 4, 0x0708, 0x0 },
+	{ 53, 4, 0x070c, 0x0 },
+	{ 53, 4, 0x0710, 0x0 },
+	{ 53, 4, 0x0714, 0x0 },
+	{ 53, 4, 0x0718, 0x0 },
+	{ 54, 4, 0x07a0, 0x0 },
+	{ 55, 4, 0x0010, 0x0 },
+	{ 56, 4, 0x0700, 0x0 },
+	{ 56, 4, 0x0704, 0x0 },
+	{ 56, 4, 0x0708, 0x0 },
+	{ 56, 4, 0x070c, 0x0 },
+	{ 56, 4, 0x0710, 0x0 },
+	{ 56, 4, 0x0714, 0x0 },
+	{ 56, 4, 0x0718, 0x0 },
+	{ 57, 4, 0x07a4, 0x0 },
+	{ 58, 4, 0x0700, 0x0 },
+	{ 58, 4, 0x0704, 0x0 },
+	{ 58, 4, 0x0708, 0x0 },
+	{ 58, 4, 0x070c, 0x0 },
+	{ 58, 4, 0x0710, 0x0 },
+	{ 58, 4, 0x0714, 0x0 },
+	{ 58, 4, 0x0718, 0x0 },
+	{ 59, 4, 0x07a0, 0x0 },
+	{ 60, 4, 0x0010, 0x0 },
+	{ 61, 4, 0x0700, 0x0 },
+	{ 61, 4, 0x0704, 0x0 },
+	{ 61, 4, 0x0708, 0x0 },
+	{ 61, 4, 0x070c, 0x0 },
+	{ 61, 4, 0x0710, 0x0 },
+	{ 61, 4, 0x0714, 0x0 },
+	{ 61, 4, 0x0718, 0x0 },
+	{ 62, 4, 0x07a4, 0x0 },
+	{ 63, 4, 0x0700, 0x0 },
+	{ 63, 4, 0x0704, 0x0 },
+	{ 63, 4, 0x0708, 0x0 },
+	{ 63, 4, 0x070c, 0x0 },
+	{ 63, 4, 0x0710, 0x0 },
+	{ 63, 4, 0x0714, 0x0 },
+	{ 63, 4, 0x0718, 0x0 },
+	{ 64, 4, 0x07a0, 0x0 },
+	{ 65, 4, 0x0010, 0x0 },
+	{ 66, 4, 0x0700, 0x0 },
+	{ 66, 4, 0x0704, 0x0 },
+	{ 66, 4, 0x0708, 0x0 },
+	{ 66, 4, 0x070c, 0x0 },
+	{ 66, 4, 0x0710, 0x0 },
+	{ 66, 4, 0x0714, 0x0 },
+	{ 66, 4, 0x0718, 0x0 },
+	{ 67, 4, 0x07a4, 0x0 },
+	{ 68, 4, 0x0700, 0x0 },
+	{ 68, 4, 0x0704, 0x0 },
+	{ 68, 4, 0x0708, 0x0 },
+	{ 68, 4, 0x070c, 0x0 },
+	{ 68, 4, 0x0710, 0x0 },
+	{ 68, 4, 0x0714, 0x0 },
+	{ 68, 4, 0x0718, 0x0 },
+	{ 69, 4, 0x07a0, 0x0 },
+	{ 70, 4, 0x0010, 0x0 },
+	{ 71, 4, 0x0700, 0x0 },
+	{ 71, 4, 0x0704, 0x0 },
+	{ 71, 4, 0x0708, 0x0 },
+	{ 71, 4, 0x070c, 0x0 },
+	{ 71, 4, 0x0710, 0x0 },
+	{ 71, 4, 0x0714, 0x0 },
+	{ 71, 4, 0x0718, 0x0 },
+	{ 72, 4, 0x07a4, 0x0 },
+	{ 73, 4, 0x0700, 0x0 },
+	{ 73, 4, 0x0704, 0x0 },
+	{ 73, 4, 0x0708, 0x0 },
+	{ 73, 4, 0x070c, 0x0 },
+	{ 73, 4, 0x0710, 0x0 },
+	{ 73, 4, 0x0714, 0x0 },
+	{ 73, 4, 0x0718, 0x0 },
+	{ 74, 4, 0x07a0, 0x0 },
+	{ 75, 4, 0x0010, 0x0 },
+	{ 76, 4, 0x0700, 0x0 },
+	{ 76, 4, 0x0704, 0x0 },
+	{ 76, 4, 0x0708, 0x0 },
+	{ 76, 4, 0x070c, 0x0 },
+	{ 76, 4, 0x0710, 0x0 },
+	{ 76, 4, 0x0714, 0x0 },
+	{ 76, 4, 0x0718, 0x0 },
+	{ 77, 4, 0x07a4, 0x0 },
+	{ 78, 4, 0x0700, 0x0 },
+	{ 78, 4, 0x0704, 0x0 },
+	{ 78, 4, 0x0708, 0x0 },
+	{ 78, 4, 0x070c, 0x0 },
+	{ 78, 4, 0x0710, 0x0 },
+	{ 78, 4, 0x0714, 0x0 },
+	{ 78, 4, 0x0718, 0x0 },
+	{ 79, 4, 0x07a0, 0x0 },
+	{ 80, 4, 0x0010, 0x0 },
+	{ 81, 4, 0x0700, 0x0 },
+	{ 81, 4, 0x0704, 0x0 },
+	{ 81, 4, 0x0708, 0x0 },
+	{ 81, 4, 0x070c, 0x0 },
+	{ 81, 4, 0x0710, 0x0 },
+	{ 81, 4, 0x0714, 0x0 },
+	{ 81, 4, 0x0718, 0x0 },
+	{ 82, 4, 0x07a4, 0x0 },
+	{ 83, 4, 0x0700, 0x0 },
+	{ 83, 4, 0x0704, 0x0 },
+	{ 83, 4, 0x0708, 0x0 },
+	{ 83, 4, 0x070c, 0x0 },
+	{ 83, 4, 0x0710, 0x0 },
+	{ 83, 4, 0x0714, 0x0 },
+	{ 83, 4, 0x0718, 0x0 },
+	{ 84, 4, 0x0a00, 0x0 },
+	{ 85, 4, 0x0a00, 0x0 },
+	{ 86, 4, 0x0a00, 0x0 },
+	{ 87, 4, 0x0a00, 0x0 },
+	{ 88, 4, 0x0a00, 0x0 },
+	{ 89, 4, 0x0000, 0x0 },
+	{ 90, 4, 0x0000, 0x0 },
+	{ 90, 4, 0x0800, 0x0 },
+	{ 90, 4, 0x1000, 0x0 },
+	{ 90, 4, 0x1800, 0x0 },
+	{ 90, 4, 0x2000, 0x0 },
+	{ 91, 4, 0x0000, 0x0 },
+	{ 92, 4, 0x0000, 0x0 },
+	{ 89, 4, 0x0000, 0x0 },
+	{  2, 4, 0x0030, 0x80000000 },
+	{  2, 4, 0x0034, 0x80000000 },
+	{  2, 4, 0x0038, 0x80000000 },
+	{  0, 8, 0x1000, 0x0 },
+	{  2, 4, 0x0030, 0x80000000 },
+	{  2, 4, 0x0034, 0x80000000 },
+	{  2, 4, 0x0038, 0x80000000 },
+	{  0, 8, 0x1000, 0x0 },
+	{  2, 4, 0x0030, 0x80000000 },
+	{  2, 4, 0x0034, 0x80000000 },
+	{  2, 4, 0x0038, 0x80000000 },
+	{ 93, 4, 0x0000, 0x0 },
+	{ 94, 4, 0x0200, 0x0 },
+	{ 94, 4, 0x0400, 0x0 },
+	{ 94, 4, 0x0600, 0x0 },
+	{ 94, 4, 0x0000, 0x0 },
+	{ 94, 4, 0x0400, 0x0 },
+	{ 95, 4, 0x0160, 0x80100000 },
+	{ 95, 4, 0x0168, 0x80100000 },
+	{ 95, 4, 0x0164, 0x80100000 },
+	{ 95, 4, 0x0158, 0x80100000 },
+	{ 95, 4, 0x016c, 0x80100000 },
+};

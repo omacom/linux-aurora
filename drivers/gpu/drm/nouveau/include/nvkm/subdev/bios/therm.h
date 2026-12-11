@@ -41,6 +41,18 @@ enum nvbios_therm_fan_mode {
 	NVBIOS_THERM_FAN_OTHER = 2,
 };
 
+struct nvbios_therm_fan_policy {
+	bool valid;
+	u16 sampling_ms;
+	u8 pwm_min;
+	u8 pwm_mid;
+	u8 pwm_max;
+	u8 temp_min;
+	u8 temp_mid;
+	u8 temp_max;
+	u8 hysteresis;
+};
+
 struct nvbios_therm_fan {
 	enum nvbios_therm_fan_type type;
 
@@ -57,6 +69,7 @@ struct nvbios_therm_fan {
 	u8 nr_fan_trip;
 	u8 linear_min_temp;
 	u8 linear_max_temp;
+	struct nvbios_therm_fan_policy policy;
 };
 
 enum nvbios_therm_domain {

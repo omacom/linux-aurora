@@ -309,66 +309,82 @@
 		opp00 {
 			opp-hz = /bits/ 64 <0>;
 			opp-microvolt = <125000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp01 {
 			opp-hz = /bits/ 64 <338000000>;
 			opp-microvolt = <605000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <492000000>;
 			opp-microvolt = <630000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <618000000>;
 			opp-microvolt = <650000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <796000000>;
 			opp-microvolt = <695000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <928000000>;
 			opp-microvolt = <745000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <952000000>;
 			opp-microvolt = <800000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <1056000000>;
 			opp-microvolt = <800000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp08 {
 			opp-hz = /bits/ 64 <1053000000>;
 			opp-microvolt = <845000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp09 {
 			opp-hz = /bits/ 64 <1170000000>;
 			opp-microvolt = <845000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp10 {
 			opp-hz = /bits/ 64 <1152000000>;
 			opp-microvolt = <885000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp11 {
 			opp-hz = /bits/ 64 <1278000000>;
 			opp-microvolt = <885000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp12 {
 			opp-hz = /bits/ 64 <1204000000>;
 			opp-microvolt = <905000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp13 {
 			opp-hz = /bits/ 64 <1338000000>;
 			opp-microvolt = <905000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp14 {
 			opp-hz = /bits/ 64 <1326000000>;
 			opp-microvolt = <975000>;
+			opp-microvolt-sram = <0>;
 		};
 		opp15 {
 			opp-hz = /bits/ 64 <1470000000>;
 			opp-microvolt = <975000>;
+			opp-microvolt-sram = <0>;
 		};
 	};
 
@@ -462,6 +478,18 @@
 		 * loader fills reg with their span and enables it.
 		 */
 		gpu_fw_data: gpu-fw-data {
+			reg = <0 0 0 0>;
+			no-map;
+			status = "disabled";
+		};
+
+		/*
+		 * The primary's and the secondary's __TEXT, which iBoot loads
+		 * back to back. The loader fills reg with their span and enables
+		 * it; the GPU driver identifies the firmware build from it. Left
+		 * disabled, the driver admits only the 26.6.2 build, unmeasured.
+		 */
+		gpu_fw_text: fw-text {
 			reg = <0 0 0 0>;
 			no-map;
 			status = "disabled";
@@ -753,6 +781,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c2>;
+			resets = <&ps_i2c2>;
 			status = "disabled";
 		};
 
@@ -1039,7 +1068,6 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 492 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_nub_spmi1>;
-			status = "disabled";
 		};
 
 		/* The AOP's SPMI bus (NFC controller). */
@@ -1517,9 +1545,9 @@
 			mboxes = <&gfx_mbox>, <&gfx1_mbox>;
 			power-domains = <&ps_gfx>;
 			memory-region = <&uat_ttbs>, <&uat_pagetables>,
-					<&uat_handoff>, <&gpu_fw_data>;
+					<&uat_handoff>, <&gpu_fw_data>, <&gpu_fw_text>;
 			memory-region-names = "ttbs", "pagetables", "handoff",
-					      "fw-data";
+					      "fw-data", "fw-text";
 			operating-points-v2 = <&gpu_opp>;
 			apple,clpc = <&clpc>;
 			apple,pmp-report-entry = <&pmp_report_gfx>;
@@ -1692,9 +1720,15 @@
 			mboxes = <&dcp_mbox>, <&dcp_secure_mbox>;
 			mbox-names = "mbox", "secure";
 			iommus = <&dcp_dart 23>;
+			apple,hdcp-channels = <5>;
 			power-domains = <&ps_disp_cpu>;
 			clocks = <&clk_disp0_154>, <&clk_disp0_194>;
 			clock-names = "clock-154", "clock-194";
+			/*
+			 * ADT /arm-io/disp0 clock-ids: firmware 27 asks for
+			 * these provider clocks by index.
+			 */
+			apple,clock-ids = <0x154 0x194>;
 			apple,bw-scratch = <&pmgr_dcp 0 5 0>;
 			apple,bw-doorbell = <&pmgr_dcp 1 6>;
 			/*
@@ -1763,8 +1797,9 @@
 			reg = <0x3 0x81080000 0x0 0x10000>,
 			      <0x3 0x81090000 0x0 0x10000>,
 			      <0x3 0x810a0000 0x0 0x4000>,
-			      <0x3 0x81100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
+			      <0x3 0x81100000 0x0 0x10000>,
+			      <0x3 0x81070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
 			iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
 			dma-coherent;
 		};
@@ -1789,6 +1824,7 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			power-domains = <&ps_i2c0>;
+			resets = <&ps_i2c0>;
 			status = "disabled";
 		};
 

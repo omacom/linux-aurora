@@ -83,3 +83,31 @@ and a 38-entry wrapper block: 2,592 bytes in all.  Like T6050, T8142 has
 built-in rows, the 82 system, 12 control, 80 core and 38 wrapper values macOS
 27.2.1 writes before its first job on a J815, so the file is optional and,
 when present, replaces them.
+
+T8152
+=====
+
+``apple/prores-t8152-init.bin`` has T8142's four blocks with ``soc = 0x8152``
+and a 0-entry wrapper block: 2,136 bytes in all (82 system, 80 core, 0
+wrapper and 12 control rows; the AXI-to-fabric bridge is owned by PMGR2 PSD
+firmware).  Like T8132, the driver has no built-in T8152 rows, so the engine
+probes only when the per-machine file is present.
+
+Engines outside the SCODEC block
+================================
+
+T6031, T6032 (apr1, and apr3 on the second die) and T6041 (apr1) also have a
+ProRes engine outside the SCODEC block: a node with only the ``core`` and
+``wrapper`` windows.  Its AXI-to-fabric wrapper is a different block from the
+SCODEC engine's, with its own rows, so it takes its own container:
+
+- ``apple/prores-t6031-standalone-init.bin``: ``soc = 0x6031``, three blocks
+  of 0 (system), 65 (core) and 35 (wrapper) entries, 1,240 bytes.  It serves
+  T6031 and both T6032 dies.
+- ``apple/prores-t6041-standalone-init.bin``: ``soc = 0x6041``, three blocks
+  of 0, 80 and 47 entries, 1,564 bytes.
+
+The core rows are the same as the SCODEC engine's on each chip.  These
+engines have no built-in rows, so without the file the engine is not used,
+as before.
+

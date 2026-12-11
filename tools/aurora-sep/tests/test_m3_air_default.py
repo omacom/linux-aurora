@@ -236,6 +236,12 @@ class AirDefaultTest(flow.M3FlowBase):
         self.uninstall()
         self.assertEqual(self.m1n1_conf.read_text(), "chosen.asahi,t8122-dcp=0\n")
 
+    def test_off_switch_in_a_long_file(self):
+        self.mac("j613")
+        self.m1n1_conf.write_text("chosen.asahi,t8122-dcp=0\n" + "# a note\n" * 20000)
+        self.install()
+        self.assertEqual(self.chosen(), ["chosen.asahi,t8122-dcp=0", GPU_DESC])
+
     def test_off_switch_added_after_the_install(self):
         # The summary's steps: the line at the end, then update-m1n1. m1n1 takes a chosen line's
         # last value, so the 0 wins at once; the next run drops the 1.

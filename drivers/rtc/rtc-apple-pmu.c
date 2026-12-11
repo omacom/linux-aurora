@@ -20,6 +20,13 @@
 #define APPLE_PMU_RTC_HZ_SHIFT	16
 /* The suspend-to-idle limit, where the alarm is all that wakes the system. */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
+/*
+ * Firmware leaves unscheduled comparators near the end of 32-bit time.
+ * Cap validation to APPLE_PMU_RTC_MAX_DELAY inside this top window on
+ * PMUs with a wider max_delay so probe disarms boot sentinels and
+ * set_alarm()/alarm_enable() enforce the exact same reserved range.
+ */
+#define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -64,7 +71,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_abbey = {
 	.event = 0x00,
 	.event_bit = BIT(1),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: macOS's own deep-sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 /*
@@ -131,7 +139,8 @@ static int apple_pmu_rtc_counter(struct apple_pmu_rtc *rtc, u64 *ticks)
 /* Return the offset in 1/65536 second units, matching the PMU counter. */
 static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 {
-	u64 offset = 0;
+	__le64 raw = 0;
+	u64 offset;
 	size_t bytes;
 	void *value;
 
@@ -143,9 +152,9 @@ static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 		kfree(value);
 		return -EINVAL;
 	}
-	memcpy(&offset, value, bytes);
+	memcpy(&raw, value, bytes);
 	kfree(value);
-	offset = le64_to_cpu(offset);
+	offset = le64_to_cpu(raw);
 	if (rtc->hw->offset_in_seconds) {
 		if (offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
 			return -ERANGE;
@@ -268,18 +277,43 @@ static int apple_pmu_rtc_start_alarm(struct apple_pmu_rtc *rtc)
 	return error;
 }
 
-static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator)
+static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
+					const s64 *epoch)
 {
-	u64 counter;
+	u64 counter, delta;
+	s64 off = 0, now, alarm_sec;
+	u32 max_delay = rtc->hw->max_delay;
 	int error;
 
+	if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN &&
+	    max_delay > APPLE_PMU_RTC_MAX_DELAY)
+		max_delay = APPLE_PMU_RTC_MAX_DELAY;
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
-	counter >>= APPLE_PMU_RTC_HZ_SHIFT;
-	if (comparator <= counter)
+	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
-	if (comparator - counter > rtc->hw->max_delay)
+	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (delta <= max_delay)
+		return 0;
+	/*
+	 * Fractional counter+offset carry shifts read_time() up by at most one
+	 * second relative to (counter >> 16) + (offset >> 16), so only a
+	 * comparator at max_delay + 1 on a sub-second-offset PMU needs the
+	 * offset to check against read_time() + max_delay.
+	 */
+	if (rtc->hw->offset_in_seconds || delta > (u64)max_delay + 1)
+		return -ERANGE;
+	if (epoch) {
+		off = *epoch;
+	} else {
+		error = apple_pmu_rtc_offset(rtc, &off);
+		if (error)
+			return error;
+	}
+	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
+	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;
 }
@@ -330,7 +364,7 @@ static int apple_pmu_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	deadline = rtc_tm_to_time64(&alarm->time) - (epoch >> APPLE_PMU_RTC_HZ_SHIFT);
 	if (deadline < 0 || deadline > U32_MAX)
 		return -ERANGE;
-	error = apple_pmu_rtc_validate_alarm(rtc, deadline);
+	error = apple_pmu_rtc_validate_alarm(rtc, deadline, &epoch);
 	if (error)
 		return error;
 	error = apple_pmu_rtc_stop_alarm(rtc);
@@ -367,7 +401,7 @@ static int apple_pmu_rtc_alarm_enable(struct device *dev, unsigned int enable)
 				 &comparator, sizeof(comparator));
 	if (error)
 		return error;
-	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator));
+	error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
 	return error ?: apple_pmu_rtc_start_alarm(rtc);
 }
 
@@ -420,9 +454,13 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 					 &comparator, sizeof(comparator));
 	if (error)
 		return error;
-	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM) &&
-	    !apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator)))
-		return 0;
+	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM)) {
+		error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
+		if (!error)
+			return 0;
+		if (error != -ETIME && error != -ERANGE)
+			return error;
+	}
 	return apple_pmu_rtc_stop_alarm(rtc);
 }
 
@@ -451,9 +489,12 @@ static int apple_pmu_rtc_prepare(struct device *dev)
 	/*
 	 * A firmware-driven suspend programs the wake sources itself, and the
 	 * alarm stays armed in the PMU, which stays powered. Only a sleep state
-	 * without either has no way to bring the alarm back.
+	 * without either has no way to bring the alarm back. Hibernation has no
+	 * suspend target: the machine wakes from it by a cold boot, which needs
+	 * nothing from the alarm.
 	 */
-	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !pm_suspend_via_firmware())
+	if (pm_suspend_target_state != PM_SUSPEND_ON &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !pm_suspend_via_firmware())
 		return -EBUSY;
 	return 0;
 }

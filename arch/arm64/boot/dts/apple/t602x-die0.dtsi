@@ -14,7 +14,7 @@
 		interrupts = <AIC_IRQ 0 884 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "recv-not-empty";
 		#mbox-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart0: iommu@285800000 {
@@ -23,8 +23,8 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_pmp>;
-		status = "disabled";
+		power-domains = <&ps_ane_sys>;
+		status = "okay";
 	};
 
 	ane_dart1: iommu@285810000 {
@@ -34,7 +34,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@285820000 {
@@ -44,7 +44,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@284000000 {
@@ -63,7 +63,7 @@
 		resets = <&ps_ane_cpu>;
 		mboxes = <&ane_mbox>;
 		memory-region = <&ane_alias_iova>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	nco: clock-controller@28e03c000 {
@@ -105,6 +105,22 @@
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		/*
+		 * PMP soc-device "GFX_" (position 10 of /arm-io/pmp/iop-pmp-nub
+		 * soc-device on T6020, T6021 and T6022). The PMP grants the GPU clusters
+		 * only while it is requested; the G14S 27.2 firmware waits for them, so
+		 * on T6020 the boot loader moves the GPU from ps_gfx to this entry (by
+		 * its label) when it hands over that firmware.
+		 */
+		pmp_report_gfx: report@a {
+			compatible = "apple,t6020-pmp-v2-report-entry",
+				"apple,t6000-pmp-v2-report-entry";
+			reg = <0xa>;
+			label = "pmp-gfx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
 
 		pmp_report_ane_sys: report@b {
 			compatible = "apple,t6020-pmp-v2-report-entry",
@@ -311,10 +327,23 @@
 		reg = <0x2 0x9e114000 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 724 IRQ_TYPE_LEVEL_HIGH>;
 
 		pmic1: pmic@b {
 			compatible = "apple,maverick-pmic", "apple,spmi-nvmem";
 			reg = <0xb SPMI_USID>;
+
+			pmu_rtc: rtc {
+				compatible = "apple,t6000-pmu-rtc";
+				interrupt-parent = <&nub_spmi0>;
+				interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+				wakeup-source;
+			};
 
 			nvmem-layout {
 				compatible = "fixed-layout";
@@ -390,11 +419,25 @@
 			<0x2 0xa3e00000 0x0 0x100000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+		apple,sleep-late-notice;
 
 		smc_gpio: gpio {
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		/*
+		 * Stockholm NFC VEN is SMC GPIO gp03 with output template
+		 * 0x00800000, from the function-enable property of
+		 * /arm-io/aop-spmi1/stockholm-spmi/stockholm on every T602x board.
+		 */
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <3 0x00800000>;
 		};
 
 		smc_reboot: reboot {
@@ -497,6 +540,14 @@
 		las {
 			compatible = "apple,t6020-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6020-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6020-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	mtp: mtp@2a9400000 {
@@ -573,9 +624,34 @@
 
 	};
 
+	/*
+	 * The address filter the loader programs from the ADT's dart-isp0
+	 * dapf-instance-0, the same on T6020 and T6021. It admits the ISP
+	 * firmware's MMIO, among it the ISP's PMU, the four AMCCs and the clock
+	 * and bandwidth scratch. A deep sleep clears it, and the firmware's
+	 * first access to its PMU then faults in this DART and the firmware
+	 * never starts. The third entry's config word is 0x33.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
+		apple,dapf-ranges = /bits/ 64 <0x290284000 0x290284033
+					     0x28e0a0000 0x28e0a7fff
+					     0x000000000 0x0a0000000
+					     0x28ec3c000 0x28ec3c003
+					     0x2a642c000 0x2a642c003
+					     0x2a6448000 0x2a6448003
+					     0x285460000 0x285460003
+					     0x200004000 0x2000d62fc
+					     0x201004000 0x2010d62fc
+					     0x202004000 0x2020d62fc
+					     0x203004000 0x2030d62fc
+					     0x28e3d0000 0x28e3d3ffc
+					     0x28e3d0000 0x28e3d3ffc>;
+		apple,dapf-r0 = <0x31 0x31 0x33 0x31 0x31 0x31 0x31
+				 0x31 0x31 0x31 0x31 0x31 0x31>;
 		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 574 IRQ_TYPE_LEVEL_HIGH>;
@@ -663,11 +739,19 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@290280000 {
+		compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x90280000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@389c00000 {
 		compatible = "apple,t6020-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <5>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x3 0x89c00000 0x0 0x4000>, // check?
@@ -685,7 +769,11 @@
 		resets = <&ps_disp0_cpu0>;
 		clocks = <&clk_disp0>;
 		phandle = <&dcp>;
-		// required bus properties for 'piodma' subdevice
+		/*
+		 * Required by of_dma_region_cells() when apple-dart parses
+		 * bootloader-injected reserved-memory iommu-addresses for
+		 * the disp0_piodma child node.
+		 */
 		#address-cells = <2>;
 		#size-cells = <2>;
 
@@ -704,13 +792,6 @@
 				};
 			};
 		};
-	};
-
-	display: display-subsystem {
-		compatible = "apple,display-subsystem";
-		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
-		/* generate phandle explicitly for use in loader */
-		phandle = <&display>;
 	};
 
 	sep_dart: iommu@394ac0000 {
@@ -1261,5 +1342,15 @@
 		interrupts = <AIC_IRQ 0 1353 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_apcie_gp_sys>;
 		status = "disabled";
+	};
+};
+
+/ {
+	/* Component master without MMIO, outside the simple-bus. */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
+		/* generate phandle explicitly for use in loader */
+		phandle = <&display>;
 	};
 };

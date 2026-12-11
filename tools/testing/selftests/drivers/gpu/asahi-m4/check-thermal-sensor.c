@@ -82,6 +82,48 @@ static void locate_selftest(void)
 	free(sram);
 }
 
+/* Five-record PMP firmwares (e.g. T8140 without tp002m) locate cleanly. */
+static void locate_five_record_selftest(void)
+{
+	const size_t t8140_size = 0xa0000;
+	const u32 base = 0x74f94;
+	u8 *sram = calloc(1, t8140_size);
+	struct apple_pmp_temp_map map;
+	long mc = 0;
+	int channel = -1;
+
+	assert(sram);
+	assert(apple_pmp_temp_locate_count(sram, 0x3c000, t8140_size, 0, &map) == -EINVAL);
+	assert(apple_pmp_temp_locate_count(sram, 0x3c000, t8140_size,
+					   PMP_TEMP_CHANNELS + 1, &map) == -EINVAL);
+	/* String-table names with a plausible valid=0 word on tp001m. */
+	for (unsigned int i = 0; i < 5; i++) {
+		u8 *entry = sram + 0x732ec + i * 0x14;
+
+		memcpy(entry, apple_pmp_temp_records[i].name, 7);
+		store32(entry + PMP_TEMP_VALID_OFFSET, i == 4 ? 0 : 27952 + i);
+	}
+	for (unsigned int i = 0; i < 5; i++) {
+		u8 *record = sram + base + i * PMP_TEMP_RECORD_STRIDE;
+
+		memcpy(record, apple_pmp_temp_records[i].name, 7);
+		store32(record + PMP_TEMP_SAMPLE_OFFSET, i == 4 ? 0 : (45 + i * 3) * 64);
+		store32(record + PMP_TEMP_VALID_OFFSET, i == 4 ? 0 : 1);
+	}
+	/* Full 6-record search still fails because tp002m is absent. */
+	assert(apple_pmp_temp_locate(sram, 0x3c000, t8140_size, &map) == -ENOENT);
+	/* 5-record search locates ta000m..tp001m and marks tp002m absent. */
+	assert(!apple_pmp_temp_locate_count(sram, 0x3c000, t8140_size, 5, &map));
+	for (unsigned int i = 0; i < 5; i++)
+		assert(map.offset[i] == base + i * PMP_TEMP_RECORD_STRIDE);
+	assert(map.offset[5] == PMP_TEMP_OFFSET_NONE);
+	assert(apple_pmp_temp_sample_map(sram, &map, 4, &mc) == -ENODATA);
+	assert(apple_pmp_temp_sample_map(sram, &map, 5, &mc) == -ENODATA);
+	assert(!apple_pmp_temp_hotspot_channel_map(sram, &map, &mc, &channel));
+	assert(mc == 54000 && channel == 3);
+	free(sram);
+}
+
 int main(int argc, char **argv)
 {
 	int raw;
@@ -92,6 +134,7 @@ int main(int argc, char **argv)
 	if (argc > 1) {
 		selftest();
 		locate_selftest();
+		locate_five_record_selftest();
 		puts("Production PMP hotspot, missing-record and record-location checks passed");
 		return 0;
 	}

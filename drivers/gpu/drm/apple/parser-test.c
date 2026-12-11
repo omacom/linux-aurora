@@ -8,11 +8,13 @@
 #include <drm/drm_atomic_state_helper.h>
 
 #include "dcp.h"
+#include "dcp-color.h"
 #include <drm/drm_edid.h>
 #include <linux/unaligned.h>
 
 #include "connector.h"
 #include "dcp-internal.h"
+#include "dcp-scale.h"
 #include "dcp-property.h"
 #include "iomfb_internal.h"
 #include "parser.h"
@@ -238,6 +240,8 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 	KUNIT_ASSERT_EQ(test, count, 1U);
 	KUNIT_EXPECT_FALSE(test, modes[0].sdr_usable);
+	/* The default element is on the timing's DSC list. */
+	KUNIT_EXPECT_TRUE(test, modes[0].color_mode_dsc);
 	kfree(modes);
 
 	modes = parse_blob_tiled(blob, &count, 3840, 2160);
@@ -250,7 +254,278 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 	KUNIT_ASSERT_EQ(test, count, 1U);
 	KUNIT_EXPECT_TRUE(test, modes[0].sdr_usable);
+	KUNIT_EXPECT_FALSE(test, modes[0].color_mode_dsc);
 	kfree(modes);
+}
+
+/*
+ * A clockless T6050 external engine refuses DSC-required elements on Type-C,
+ * but not on the fixed HDMI port, where 3840x2160@100/120 has only those.
+ */
+static void color_unclocked_dsc_refusal_port(struct kunit *test)
+{
+	/* Fixed HDMI port: DSC modes stay. */
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(true, true, false));
+	/* Lent to a Type-C display, or a Type-C/DP output: refused. */
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, true, true));
+	KUNIT_EXPECT_TRUE(test, dcp_unclocked_refuses_dsc(true, false, false));
+	/* An engine with its provider clock never refuses. */
+	KUNIT_EXPECT_FALSE(test, dcp_unclocked_refuses_dsc(false, false, true));
+}
+
+/*
+ * A clockless T6050 external engine (dcp_color_request.no_dsc) runs a timing
+ * on an SDR element the firmware does not list as DSC required, even when the
+ * timing's own pick is on the list, and refuses the timing when all are.
+ */
+static void color_no_dsc_picks_uncompressed(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 88,
+		.color_mode_dsc = true,
+		.sdr_rgb = { .id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .score = -1 },
+		.nr_colors = 2,
+		.colors = {
+			{ .id = 88, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+
+	/* Engines that compress keep the timing's own pick. */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 88);
+
+	req.no_dsc = true;
+	KUNIT_EXPECT_TRUE(test, dcp_mode_has_dsc_free_sdr(&mode));
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 83);
+	KUNIT_EXPECT_EQ(test, out.depth, 8);
+	/* A compositor's 10 bpc cap changes nothing. */
+	req.max_bpc = 10;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 83);
+
+	/* 2560x1600@240: every element needs DSC. */
+	mode.colors[1].flags = DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_FALSE(test, dcp_mode_has_dsc_free_sdr(&mode));
+	req.max_bpc = 0;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+}
+
+/*
+ * colors[] keeps the best DCP_MAX_COLOR_ENTRIES elements only. A DSC-required
+ * default element below 64 higher-scored uncompressed SDR elements is not in
+ * it, and a clockless engine must still not be given it.
+ */
+static void color_no_dsc_survives_full_cache(struct kunit *test)
+{
+	struct dcp_display_mode *mode;
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+	unsigned int i;
+
+	mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	mode->color_mode_id = 88;
+	mode->color_mode_dsc = true;
+	mode->sdr_rgb = (struct dcp_color_mode) {
+		.id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB };
+	mode->sdr_444.score = -1;
+	mode->sdr.score = -1;
+	mode->best.score = -1;
+	mode->pq = (struct dcp_color_mode) {
+		.id = 99, .score = 1, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB };
+	mode->pq_dsc = true;
+	for (i = 0; i < DCP_MAX_COLOR_ENTRIES; i++)
+		mode->colors[i] = (struct dcp_color_entry) {
+			.id = i + 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB };
+	mode->nr_colors = DCP_MAX_COLOR_ENTRIES;
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 88);
+
+	req.no_dsc = true;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_NE(test, out.id, 88);
+	KUNIT_EXPECT_GE(test, out.id, 1);
+	KUNIT_EXPECT_LE(test, out.id, DCP_MAX_COLOR_ENTRIES);
+
+	/* The PQ element, also outside the cache and DSC required. */
+	req.eotf = HDMI_EOTF_SMPTE_ST2084;
+	req.allow_hdr = true;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	req.no_dsc = false;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 99);
+}
+
+/*
+ * When a clockless T6050 external engine (no_dsc) requests PQ HDR and the
+ * cached PQ pick needs DSC, default/12-bpc requests must scan the colour
+ * catalogue and select an uncompressed PQ element instead of failing with
+ * -EINVAL.
+ */
+static void color_no_dsc_picks_uncompressed_pq(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 83,
+		.sdr_rgb = { .id = 83, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .id = 113, .score = 10, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			.format = DCP_COLOR_FORMAT_RGB,
+			.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			.range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.pq_dsc = true,
+		.nr_colors = 3,
+		.colors = {
+			{ .id = 113, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 105, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_YCBCR422,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+			  .range = DCP_COLOR_YCBCR_RANGE_LIMITED },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+		.allow_hdr = true,
+		.allow_dsc = true,
+	};
+	struct dcp_color_mode out;
+
+	/* Engines with DSC keep the cached 10-bit RGB PQ element. */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 113);
+
+	/* Clockless engines scan the catalogue for uncompressed YCbCr 4:2:2 PQ. */
+	req.no_dsc = true;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422);
+
+	/* Compositor default max_bpc=12 and DEFAULT colorspace both match. */
+	req.max_bpc = 12;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+	req.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	req.max_bpc = 0;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+
+	/* HDR gate still holds on the fallback path. */
+	req.allow_hdr = false;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+
+	/* When every PQ element requires DSC, reject cleanly. */
+	req.allow_hdr = true;
+	mode.colors[1].flags = DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+}
+
+/*
+ * The iomfb_modeset() fallback must never hand a clockless engine a
+ * DSC-required PQ element or leave it on a DSC-required SDR default.
+ */
+static void color_modeset_fallback_respects_no_dsc(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 88,
+		.color_mode_dsc = true,
+		.sdr_rgb = { .id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .id = 113, .score = 10, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			.format = DCP_COLOR_FORMAT_RGB,
+			.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			.range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.pq_dsc = true,
+		.nr_colors = 3,
+		.colors = {
+			{ .id = 88, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+			{ .id = 113, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_DSC },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+		.allow_hdr = true,
+		.allow_dsc = true,
+		.no_dsc = true,
+	};
+	struct dcp_color_mode selected = { .score = -1 };
+	const struct dcp_color_mode *cmode;
+
+	/* No uncompressed PQ exists: skip DSC PQ and DSC SDR, pick uncompressed SDR 83. */
+	KUNIT_ASSERT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cmode);
+	KUNIT_EXPECT_EQ(test, cmode->id, 83);
+	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 83);
+	KUNIT_EXPECT_EQ(test, cmode->eotf, DCP_EOTF_SDR_GAMMA);
+
+	/*
+	 * When no uncompressed SDR candidate exists either, fail with -EINVAL
+	 * instead of falling back to the cached DSC-required SDR entry.
+	 */
+	mode.color_mode_id = 88;
+	mode.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &selected), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), -EINVAL);
+	KUNIT_EXPECT_NULL(test, cmode);
+	mode.colors[1].flags &= ~DCP_COLOR_FLAG_DSC;
+
+	/* Engines with DSC keep the cached PQ fallback when selection fails. */
+	mode.color_mode_id = 88;
+	req.no_dsc = false;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
+	KUNIT_ASSERT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), 0);
+	KUNIT_ASSERT_NOT_NULL(test, cmode);
+	KUNIT_EXPECT_EQ(test, cmode->id, 113);
+	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 113);
 }
 
 static void parser_score_presence(struct kunit *test)
@@ -558,13 +833,18 @@ static void parser_notch_vrr(struct kunit *test)
 
 static void parser_vrr_empty_range(struct kunit *test)
 {
+	static const enum dcp_firmware_version firmware[] = {
+		DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_13_5,
+		DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_14_7_TEMPLATE,
+		DCP_FIRMWARE_V_27_0,
+	};
 	struct parser_record record = valid_record(7, 10);
 	struct dcp_display_mode *modes;
 	struct parser_blob *blob;
-	unsigned int count, desktop;
+	unsigned int count, i, rate;
 	struct dcp_parse_ctx ctx;
 
-	/* Desktop firmware can publish both fields as zero placeholders. */
+	/* Desktop and 13.5 firmware publish both fields as zero placeholders. */
 	record.rate = 120 << 16;
 	record.vrr = true;
 	record.vrr_zero = true;
@@ -586,25 +866,38 @@ static void parser_vrr_empty_range(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modes[0].min_vrr, 0U);
 	KUNIT_EXPECT_EQ(test, modes[0].max_vrr, 0U);
 	kfree(modes);
-	/* The catalog owner enables this convention only for desktop firmware. */
-	for (desktop = 0; desktop < 2; desktop++) {
-		struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
-		u64 generation;
+	/*
+	 * The catalog owner enables this convention for the firmware whose
+	 * panel takes VRR_ENABLED live (dcp_fw_vrr_live()), and only for a
+	 * ProMotion timing: a 60 Hz panel stays fixed there too.  Firmware 27
+	 * panels keep their fixed refresh.
+	 */
+	for (rate = 60; rate <= 120; rate += 60) {
+		record.rate = rate << 16;
+		blob = make_blob(test, &record, 1);
+		KUNIT_ASSERT_NOT_NULL(test, blob);
+		for (i = 0; i < ARRAY_SIZE(firmware); i++) {
+			struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+			bool vrr = rate == 120 &&
+				   (firmware[i] == DCP_FIRMWARE_V_26_6_DESKTOP ||
+				    firmware[i] == DCP_FIRMWARE_V_13_5);
+			u64 generation;
 
-		KUNIT_ASSERT_NOT_NULL(test, dcp);
-		parser_modes_init(dcp);
-		dcp->fw_compat = desktop ? DCP_FIRMWARE_V_26_6_DESKTOP :
-			DCP_FIRMWARE_V_13_5;
-		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
-		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
-		ctx.dcp = &parser_dcp;
-		generation = dcp_modes_transfer_begin(dcp);
-		KUNIT_ASSERT_EQ(test, dcp_modes_replace(dcp, &ctx, generation), 0);
-		KUNIT_ASSERT_EQ(test, dcp->nr_modes, 1U);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].vrr, !!desktop);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].min_vrr, desktop ? 24U << 16 : 0U);
-		KUNIT_EXPECT_EQ(test, dcp->modes[0].max_vrr, desktop ? 120U << 16 : 0U);
-		kfree(dcp->modes);
+			KUNIT_ASSERT_NOT_NULL(test, dcp);
+			parser_modes_init(dcp);
+			dcp->fw_compat = firmware[i];
+			dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
+			KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+			ctx.dcp = &parser_dcp;
+			generation = dcp_modes_transfer_begin(dcp);
+			KUNIT_ASSERT_EQ(test, dcp_modes_replace(dcp, &ctx, generation), 0);
+			KUNIT_ASSERT_EQ(test, dcp->nr_modes, 1U);
+			KUNIT_EXPECT_EQ_MSG(test, dcp->modes[0].vrr, vrr,
+					    "firmware %u at %u Hz", firmware[i], rate);
+			KUNIT_EXPECT_EQ(test, dcp->modes[0].min_vrr, vrr ? 24U << 16 : 0U);
+			KUNIT_EXPECT_EQ(test, dcp->modes[0].max_vrr, vrr ? 120U << 16 : 0U);
+			kfree(dcp->modes);
+		}
 	}
 }
 
@@ -1165,6 +1458,46 @@ static void parser_attribute_epoch(struct kunit *test)
 	dcp_modes_release(dcp);
 }
 
+/* The external backlight's range is read whole or not at all. */
+static void parser_attributes_backlight_range(struct kunit *test)
+{
+	static const struct {
+		bool has_min, has_max;
+		s64 min, max;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, true, 4 << 16, 600 << 16, 4 << 16, 600 << 16 },
+		{ false, true, 0, 600 << 16, 0, 0 },
+		{ true, false, 4 << 16, 0, 0, 0 },
+		{ true, true, 600 << 16, 600 << 16, 0, 0 },
+		{ true, true, 600 << 16, 4 << 16, 0, 0 },
+		{ true, true, 4 << 16, (s64)U32_MAX + 1, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 1 + cases[i].has_min + cases[i].has_max);
+		blob_bool(blob, "SupportsBacklightControl", true);
+		if (cases[i].has_min)
+			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
+		if (cases[i].has_max)
+			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
+	dcp_modes_release(dcp);
+}
+
 static void parser_attributes_malformed(struct kunit *test)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
@@ -1358,6 +1691,8 @@ static void parser_property_bounds(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(0));
 	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(SZ_16M));
+	/* A Samsung 4K144 TV's property dictionary (linux#4806). */
+	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(1154305));
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(SZ_16M + 1));
 	KUNIT_EXPECT_TRUE(test, dcp_property_chunk_valid(8192, 4096, 4096, 4096));
 	KUNIT_EXPECT_FALSE(test, dcp_property_chunk_valid(8192, 0, 4097, 4096));
@@ -1475,6 +1810,28 @@ static void parser_panel_identity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.max_vfreq, 120);
 	KUNIT_EXPECT_EQ(test, modes[0].mode.clock, 540005);
 	drm_edid_free(edid);
+
+	/*
+	 * A firmware 27 panel: fixed 60 and 120 Hz timings, paced down to 24 Hz
+	 * (vrr_min_hz).  Its range starts there, not at its lowest timing.
+	 */
+	modes[1].vrr = false;
+	modes[1].min_vrr = 0;
+	modes[1].max_vrr = 0;
+	metadata.vrr_min_hz = 24;
+	edid = dcp_panel_edid(&metadata, NULL, modes, 2, 345, 223);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = drm_edid_raw(edid);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.min_vfreq, 24);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.max_vfreq, 121);
+	drm_edid_free(edid);
+	/* Without it the lowest timing (60 Hz) is the floor, as before. */
+	metadata.vrr_min_hz = 0;
+	edid = dcp_panel_edid(&metadata, NULL, modes, 2, 345, 223);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = drm_edid_raw(edid);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.min_vfreq, 60);
+	drm_edid_free(edid);
 }
 
 static const struct dcp_display_mode panel_color_mode = {
@@ -1553,6 +1910,55 @@ static void parser_panel_color_target(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 1), 317U);
 	KUNIT_EXPECT_EQ(test, panel_color_coord(raw, 6), 321U);
 	KUNIT_EXPECT_EQ(test, raw->gamma, 0xff);
+}
+
+/* A timing without a sync polarity, as M4 firmware gives, still describes the panel. */
+static void parser_panel_timing_polarity(struct kunit *test)
+{
+	static const struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .name = "Apple Panel",
+	};
+	struct dcp_display_mode mode = panel_color_mode;
+	const struct drm_edid *edid;
+
+	mode.mode.flags = 0;
+	edid = dcp_panel_edid(&metadata, dcp_color_space_lookup("display-p3"), &mode, 1, 290, 188);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+	KUNIT_EXPECT_EQ(test, drm_edid_raw(edid)->detailed_timings[0].data.pixel_data.misc,
+			0x18 | DRM_EDID_PT_HSYNC_POSITIVE | DRM_EDID_PT_VSYNC_POSITIVE);
+	drm_edid_free(edid);
+	/* The mode published stays the firmware's. */
+	KUNIT_EXPECT_EQ(test, mode.mode.flags, 0U);
+}
+
+/* An EDID's own primaries name a colour space, within its rounding. */
+static void parser_edid_color_space(struct kunit *test)
+{
+	const struct dcp_color_space *p3 = dcp_color_space_lookup("display-p3");
+	const struct dcp_color_space *srgb = dcp_color_space_lookup("srgb");
+	struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .product = 0x616, .name = "Apple Panel",
+	};
+	struct edid edid;
+
+	edid = *panel_color_edid(test, &metadata, p3);
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
+	/* Red x 701/1024 is within the tolerance of 696, 702 is not. */
+	edid.red_x = 701 >> 2;
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (701 & 3) << 6;
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (702 & 3) << 6;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* Display P3 primaries with a D50 white are another space. */
+	edid = *panel_color_edid(test, &metadata, p3);
+	edid.white_x = 353 >> 2;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* No primaries at all. */
+	edid = (struct edid){};
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
 }
 
 static size_t parser_adt_property(u8 *out, size_t capacity, const char *name,
@@ -1774,6 +2180,53 @@ static void parser_identity_bounds(struct kunit *test)
 	}
 }
 
+/* A /product panel serial longer than 256 bytes still names the panel. */
+static void parser_adt_long_serial(struct kunit *test)
+{
+	const char root[] = "device-tree", product[] = "product";
+	const size_t capacity = 2048;
+	u8 *adt = kunit_kzalloc(test, capacity, GFP_KERNEL);
+	u8 *serial = kunit_kzalloc(test, 1025, GFP_KERNEL);
+	static const u32 sizes[] = { 170, 362, 1024, 1025 };
+	u32 seen[ARRAY_SIZE(sizes)];
+
+	KUNIT_ASSERT_NOT_NULL(test, adt);
+	KUNIT_ASSERT_NOT_NULL(test, serial);
+	/* Synthetic printable bytes, not a real serial. */
+	for (unsigned int i = 0; i < 1025; i++)
+		serial[i] = 'A' + i % 26;
+	for (unsigned int t = 0; t < ARRAY_SIZE(sizes); t++) {
+		struct dcp_panel_adt panel = { .identity = { .manufacturer = "APP" } };
+		size_t pos = 8, used;
+
+		memset(adt, 0, capacity);
+		put_unaligned_le32(1, adt);
+		put_unaligned_le32(1, adt + 4);
+		used = parser_adt_property(adt + pos, capacity - pos, "name", root, sizeof(root));
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		put_unaligned_le32(2, adt + pos);
+		put_unaligned_le32(0, adt + pos + 4);
+		pos += 8;
+		used = parser_adt_property(adt + pos, capacity - pos, "name", product,
+					   sizeof(product));
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		used = parser_adt_property(adt + pos, capacity - pos,
+					   "raw-panel-serial-number", serial, sizes[t]);
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		KUNIT_ASSERT_EQ(test, dcp_panel_adt_parse(adt, pos, &panel), 0);
+		seen[t] = panel.identity.serial;
+	}
+	KUNIT_EXPECT_NE(test, seen[0], 0U);
+	KUNIT_EXPECT_NE(test, seen[1], 0U);
+	KUNIT_EXPECT_NE(test, seen[2], 0U);
+	KUNIT_EXPECT_NE(test, seen[0], seen[1]);
+	/* Beyond the bound the property is ignored, as before. */
+	KUNIT_EXPECT_EQ(test, seen[3], 0U);
+}
+
 static void parser_adt_bounds(struct kunit *test)
 {
 	struct dcp_panel_adt panel = { .identity = { .manufacturer = "APP" } };
@@ -1927,6 +2380,148 @@ static void parser_panel_v13_5_publication(struct kunit *test)
 	parser_panel_publication(test, DCP_FIRMWARE_V_13_5, false);
 }
 
+/*
+ * J604 M4 internal panel: no ADT panel child node, single 3024x1964@120Hz
+ * timing (804.56 MHz > EDID 1.4's 655.35 MHz DTD limit), Display P3 target,
+ * 1600/1000-nit XDR/HDR and 24-120 Hz ProMotion VRR.
+ */
+static void parser_panel_j604_m4_edid(struct kunit *test)
+{
+	const size_t adt_capacity = 512;
+	struct dcp_panel_adt panel = {
+		.identity = { .manufacturer = "APP", .name = "Apple Panel" },
+		.width_mm = 302, .height_mm = 196,
+	};
+	struct dcp_display_mode mode = {
+		.mode = {
+			.clock = 804560,
+			.hdisplay = 3024, .hsync_start = 3032,
+			.hsync_end = 3064, .htotal = 3104,
+			.vdisplay = 1964, .vsync_start = 2066,
+			.vsync_end = 2074, .vtotal = 2160,
+			.flags = 0,
+			.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		},
+	};
+	struct dcp_display_metadata metadata;
+	__le32 matrix[10];
+	u8 *adt = kunit_kmalloc(test, adt_capacity, GFP_KERNEL);
+	size_t adt_size;
+	const struct drm_edid *edid;
+	const struct edid *raw;
+	const u8 *bytes, *cta;
+	struct device *dev = drm_kunit_helper_alloc_device(test);
+	struct drm_device *drm;
+	struct drm_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	u8 sum = 0;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, adt);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
+						  DRIVER_MODESET | DRIVER_ATOMIC);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	ret = drmm_connector_init(drm, connector, &parser_route_connector_funcs,
+				  DRM_MODE_CONNECTOR_eDP, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	parser_adt_synthetic_matrix(matrix, 1 << 20);
+	adt_size = parser_adt_color_fixture(adt, adt_capacity, "P3", sizeof("P3"),
+					    matrix, sizeof(matrix));
+	KUNIT_ASSERT_GT(test, adt_size, (size_t)0);
+	KUNIT_ASSERT_EQ(test, dcp_panel_adt_parse(adt, adt_size, &panel), 0);
+	KUNIT_EXPECT_FALSE(test, panel.found);
+	KUNIT_EXPECT_EQ(test, panel.gamut, DCP_PANEL_GAMUT_DISPLAY_P3);
+	KUNIT_EXPECT_STREQ(test, panel.identity.manufacturer, "APP");
+	KUNIT_EXPECT_EQ(test, panel.width_mm, 302U);
+	KUNIT_EXPECT_EQ(test, panel.height_mm, 196U);
+
+	metadata = panel.identity;
+	metadata.pq = true;
+	metadata.static_metadata_type1 = true;
+	metadata.bt2020_rgb = true;
+	metadata.max_luminance = 1600U << 16;
+	metadata.max_fall = 1000U << 16;
+	metadata.min_luminance = 0;
+	metadata.vrr_min_hz = 24;
+
+	edid = dcp_panel_edid(&metadata, dcp_panel_color_target(panel.gamut),
+			      &mode, 1, panel.width_mm, panel.height_mm);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	KUNIT_EXPECT_TRUE(test, drm_edid_valid(edid));
+
+	mutex_lock(&drm->mode_config.mutex);
+	ret = drm_edid_connector_update(connector, edid);
+	mutex_unlock(&drm->mode_config.mutex);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_NOT_NULL(test, connector->edid_blob_ptr);
+	KUNIT_ASSERT_EQ(test, connector->edid_blob_ptr->length, (size_t)(2 * EDID_LENGTH));
+
+	bytes = connector->edid_blob_ptr->data;
+	raw = (const struct edid *)bytes;
+	cta = bytes + EDID_LENGTH;
+
+	for (i = 0; i < EDID_LENGTH; i++)
+		sum += bytes[i];
+	KUNIT_EXPECT_EQ(test, sum, (u8)0);
+	sum = 0;
+	for (i = 0; i < EDID_LENGTH; i++)
+		sum += cta[i];
+	KUNIT_EXPECT_EQ(test, sum, (u8)0);
+
+	KUNIT_EXPECT_EQ(test, be16_to_cpu(raw->product_id.manufacturer_name), 0x0610U);
+	KUNIT_EXPECT_EQ(test, raw->extensions, (u8)1);
+	KUNIT_EXPECT_EQ(test, raw->input,
+			(u8)(DRM_EDID_INPUT_DIGITAL | DRM_EDID_DIGITAL_DEPTH_10));
+	KUNIT_EXPECT_EQ(test, raw->features,
+			(u8)(DRM_EDID_FEATURE_PREFERRED_TIMING | DRM_EDID_FEATURE_CONTINUOUS_FREQ));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_edid_has_color_space(raw, dcp_color_space_lookup("display-p3")));
+	KUNIT_EXPECT_NE(test, raw->red_x, (u8)0);
+	KUNIT_EXPECT_NE(test, raw->green_x, (u8)0);
+	KUNIT_EXPECT_NE(test, raw->blue_x, (u8)0);
+	KUNIT_EXPECT_NE(test, raw->white_x, (u8)0);
+	KUNIT_EXPECT_EQ(test, raw->gamma, (u8)120);
+	KUNIT_EXPECT_MEMEQ(test, raw->detailed_timings[1].data.other_data.data.str.str,
+			   "Apple Panel", 11);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(raw->detailed_timings[0].pixel_clock), (u16)40228);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.min_vfreq,
+			(u8)24);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.max_vfreq,
+			(u8)121);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.pixel_clock_mhz,
+			(u8)81);
+
+	/* CTA-861.3 extension: Colorimetry (BT.2020 RGB) + HDR Static Metadata Type 1. */
+	KUNIT_EXPECT_EQ(test, cta[0], (u8)0x02);
+	KUNIT_EXPECT_EQ(test, cta[1], (u8)0x03);
+	KUNIT_EXPECT_EQ(test, cta[4], (u8)(7 << 5 | 3));
+	KUNIT_EXPECT_EQ(test, cta[5], (u8)0x05);
+	KUNIT_EXPECT_EQ(test, cta[6], (u8)0x80);
+	KUNIT_EXPECT_EQ(test, cta[8], (u8)(7 << 5 | 6));
+	KUNIT_EXPECT_EQ(test, cta[9], (u8)0x06);
+	KUNIT_EXPECT_EQ(test, cta[10], (u8)0x05);
+	KUNIT_EXPECT_EQ(test, cta[11], (u8)0x01);
+	KUNIT_EXPECT_EQ(test, cta[12], (u8)160);
+	KUNIT_EXPECT_EQ(test, cta[13], (u8)138);
+
+	/* Verify DRM parsed bit depth, VRR range and HDR sink metadata. */
+	KUNIT_EXPECT_EQ(test, connector->display_info.bpc, 10U);
+	KUNIT_EXPECT_EQ(test, connector->display_info.monitor_range.min_vfreq, (u16)24);
+	KUNIT_EXPECT_EQ(test, connector->display_info.monitor_range.max_vfreq, (u16)121);
+	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.eotf, (u8)0x05);
+	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.metadata_type,
+			(u8)0x01);
+	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.max_cll,
+			(u8)160);
+	KUNIT_EXPECT_EQ(test, connector->display_info.hdr_sink_metadata.hdmi_type1.max_fall,
+			(u8)138);
+
+	drm_edid_free(edid);
+}
+
 /* No internal panel identity: nothing is invented for the connector. */
 static void parser_panel_identity_absent(struct kunit *test)
 {
@@ -2049,7 +2644,8 @@ static void parser_desktop_metadata_timing(struct kunit *test)
 /*
  * The M5 internal DCP (firmware 27) crashes on any set_digital_out_mode that
  * is not the 120 Hz boot timing (3024x1986@60 killed the co-processor).  The
- * connector must refuse every other mode of the internal panel.
+ * connector must refuse every other timing of the internal panel; its other
+ * rates are offered only as paced modes of the 120 Hz timing.
  */
 static void parser_internal_v27_only_120hz(struct kunit *test)
 {
@@ -2057,6 +2653,7 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	struct platform_device *pipeline = kunit_kzalloc(test, sizeof(*pipeline), GFP_KERNEL);
 	struct apple_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct dcp_display_mode found;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, catalog);
@@ -2095,10 +2692,330 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
 	dcp->boot_rate = 0;
 
+	/* Firmware 14.7 on a shared profile (T6031) keeps every fixed rate. */
+	dcp->fw_compat = DCP_FIRMWARE_V_14_7;
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	/*
+	 * The panel's other rates are paced (dcp_paced_rates()): offered, run on
+	 * the 120 Hz timing, and switched to without a mode set.
+	 */
+	dcp->panel.width_mm = 302;
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	KUNIT_EXPECT_TRUE(test, lookup_mode(dcp, &catalog[1].mode, &found));
+	KUNIT_EXPECT_EQ(test, found.timing_mode_id, 2);
+	KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
+	{
+		struct drm_display_mode synth = {}, phys = {};
+
+		KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &catalog[1].mode,
+							     1512, 992));
+		dcp->iomfb_template_pq = true;
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+							      DRM_MODE_SCALE_ASPECT,
+							      &phys));
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+		KUNIT_EXPECT_EQ(test, phys.hdisplay, catalog[0].mode.hdisplay);
+		KUNIT_EXPECT_EQ(test, phys.vdisplay, catalog[0].mode.vdisplay);
+		KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[1].mode, &phys));
+		/* Also verify iBoot-left-at-60-Hz resolves synthetic 60 Hz onto 60 Hz. */
+		dcp->boot_rate = 60;
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+							      DRM_MODE_SCALE_ASPECT,
+							      &phys));
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 60);
+		dcp->boot_rate = 0;
+		dcp->iomfb_template_pq = false;
+	}
+	/* Left at 60 Hz by iBoot: no pacing, its own 60 Hz timing only. */
+	dcp->boot_rate = 60;
+	KUNIT_EXPECT_FALSE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_BAD);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	KUNIT_EXPECT_TRUE(test, lookup_mode(dcp, &catalog[1].mode, &found));
+	KUNIT_EXPECT_EQ(test, found.timing_mode_id, 3);
+	dcp->boot_rate = 0;
+	dcp->panel.width_mm = 0;
+
 	/* The T8142 Air internal DCP (60 Hz panel, firmware 27.0) and the T6050 dcpext keep every mode. */
 	dcp->hw.only_120hz_modes = false;
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
+static void parser_resolve_phys_mode_policy(struct kunit *test)
+{
+	struct dcp_display_mode *ext_modes = kunit_kcalloc(test, 4, sizeof(*ext_modes), GFP_KERNEL);
+	struct dcp_display_mode *tv_modes = kunit_kcalloc(test, 2, sizeof(*tv_modes), GFP_KERNEL);
+	struct dcp_display_mode *int_modes = kunit_kcalloc(test, 2, sizeof(*int_modes), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct drm_display_mode synth = {}, phys = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ext_modes);
+	KUNIT_ASSERT_NOT_NULL(test, tv_modes);
+	KUNIT_ASSERT_NOT_NULL(test, int_modes);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	parser_modes_init(dcp);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->iomfb_template_pq = true;
+	dcp->modes_admitted = true;
+
+	/* External 4K 120 Hz monitor with DCI-4K 4096x2160@120 in CTA block. */
+	ext_modes[0].mode = (struct drm_display_mode){
+		.clock = 594000, .hdisplay = 3840, .hsync_start = 4016,
+		.hsync_end = 4104, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	ext_modes[1].mode = (struct drm_display_mode){
+		.clock = 1188000, .hdisplay = 3840, .hsync_start = 4016,
+		.hsync_end = 4104, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	ext_modes[2].mode = (struct drm_display_mode){
+		.clock = 1188000, .hdisplay = 4096, .hsync_start = 4184,
+		.hsync_end = 4272, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	ext_modes[3].mode = (struct drm_display_mode){
+		.clock = 297000, .hdisplay = 1920, .hsync_start = 2008,
+		.hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
+		.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	dcp->modes = ext_modes;
+	dcp->nr_modes = 4;
+
+	/* Native UHD 3840x2160@120 must stay on 3840x2160@120, not DCI-4K. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[1].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+
+	/* Synthesized 5120x2880@120 must prefer native UHD 3840x2160@120 over 4096x2160@120. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &ext_modes[1].mode, 5120, 2880));
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+
+	/* Under NONE, non-physical synthesized modes must be rejected, never upscaled. */
+	KUNIT_EXPECT_FALSE(test, dcp_resolve_phys_mode(dcp, &synth,
+						       DRM_MODE_SCALE_NONE, &phys));
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &ext_modes[3].mode, 1536, 864));
+	KUNIT_EXPECT_FALSE(test, dcp_resolve_phys_mode(dcp, &synth,
+						       DRM_MODE_SCALE_NONE, &phys));
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+
+	/* Smaller 1080p@120 upscales onto UHD 3840x2160@120 under ASPECT, 1:1 under NONE. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[3].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[3].mode,
+						      DRM_MODE_SCALE_NONE, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 1920);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1080);
+
+	/* External 1080p connector: advertised and accepted modes must honor scaling_mode. */
+	{
+		struct device *kdev = drm_kunit_helper_alloc_device(test);
+		struct drm_device *drm;
+		struct platform_device *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+		struct apple_connector *aconn = kunit_kzalloc(test, sizeof(*aconn), GFP_KERNEL);
+		struct drm_property fake_prop = {};
+		struct drm_display_mode *pref, *m, *tmp, synth_small = {}, synth_large = {};
+		struct dcp_display_mode *fhd = kunit_kzalloc(test, sizeof(*fhd), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, kdev);
+		drm = __drm_kunit_helper_alloc_drm_device(test, kdev, sizeof(*drm), 0,
+							  DRIVER_MODESET | DRIVER_ATOMIC);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+		KUNIT_ASSERT_NOT_NULL(test, pdev);
+		KUNIT_ASSERT_NOT_NULL(test, aconn);
+		KUNIT_ASSERT_NOT_NULL(test, fhd);
+
+		fhd->mode = (struct drm_display_mode){
+			.clock = 148500, .hdisplay = 1920, .hsync_start = 2008,
+			.hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
+			.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
+			.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		};
+		dcp->modes = fhd;
+		dcp->nr_modes = 1;
+		dcp->connector = aconn;
+		platform_set_drvdata(pdev, dcp);
+		aconn->dcp = pdev;
+		aconn->base.dev = drm;
+		aconn->base.scaling_mode_property = &fake_prop;
+		INIT_LIST_HEAD(&aconn->base.probed_modes);
+
+		KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth_small, &fhd->mode, 1536, 864));
+		KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth_large, &fhd->mode, 2560, 1440));
+
+		pref = drm_mode_duplicate(drm, &fhd->mode);
+		KUNIT_ASSERT_NOT_NULL(test, pref);
+
+		mutex_lock(&drm->mode_config.mutex);
+		drm_mode_probed_add(&aconn->base, pref);
+
+		/* Default external NONE: advertise 0 virtual modes, reject non-physical modes. */
+		aconn->scaling_mode = DRM_MODE_SCALE_NONE;
+		KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 0);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &fhd->mode), MODE_OK);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_small), MODE_BAD);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_large), MODE_BAD);
+
+		/* CENTER: advertise and accept only <= physical (1536x864), reject > physical. */
+		aconn->scaling_mode = DRM_MODE_SCALE_CENTER;
+		KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 1);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_small), MODE_OK);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_large), MODE_BAD);
+
+		/* ASPECT: advertise remaining virtual HiDPI modes and accept both. */
+		aconn->scaling_mode = DRM_MODE_SCALE_ASPECT;
+		KUNIT_EXPECT_EQ(test, dcp_add_scaled_modes(&aconn->base), 5);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_small), MODE_OK);
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&aconn->base, &synth_large), MODE_OK);
+
+		list_for_each_entry_safe(m, tmp, &aconn->base.probed_modes, head) {
+			list_del(&m->head);
+			drm_mode_destroy(drm, m);
+		}
+		mutex_unlock(&drm->mode_config.mutex);
+		dcp->connector = NULL;
+	}
+
+	/* External 4K HDMI TV marking 1080p@60 preferred and 3840x2160@60 non-preferred. */
+	tv_modes[0].mode = (struct drm_display_mode){
+		.clock = 148500, .hdisplay = 1920, .hsync_start = 2008,
+		.hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
+		.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	tv_modes[1].mode = ext_modes[0].mode;
+	tv_modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
+	dcp->modes = tv_modes;
+	dcp->nr_modes = 2;
+
+	/* Selecting exact 3840x2160@60 with ASPECT/FULL must never downgrade to 1080p@60. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &tv_modes[1].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &tv_modes[1].mode,
+						      DRM_MODE_SCALE_FULLSCREEN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+
+	/*
+	 * External display whose PREFERRED timing is inadmissible (unverified
+	 * exception mode): fall back to the largest admissible timing
+	 * (2560x1440@60) as native.
+	 */
+	{
+		struct dcp_display_mode *limited;
+
+		limited = kunit_kcalloc(test, 3, sizeof(*limited), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, limited);
+		mutex_init(&dcp->hpd_mutex);
+		mutex_init(&dcp->dcpavserv.lock);
+		spin_lock_init(&dcp->metadata.lock);
+		limited[0].mode = (struct drm_display_mode){
+			.clock = 1000000, .hdisplay = 2560, .hsync_start = 2608,
+			.hsync_end = 2640, .htotal = 2720, .vdisplay = 1440,
+			.vsync_start = 1443, .vsync_end = 1448, .vtotal = 1525,
+			.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+		};
+		limited[0].automatic_rgb8_quirk = true;
+		limited[1].mode = (struct drm_display_mode){
+			.clock = 241500, .hdisplay = 2560, .hsync_start = 2608,
+			.hsync_end = 2640, .htotal = 2720, .vdisplay = 1440,
+			.vsync_start = 1443, .vsync_end = 1448, .vtotal = 1481,
+			.type = DRM_MODE_TYPE_DRIVER,
+		};
+		limited[2].mode = (struct drm_display_mode){
+			.clock = 74250, .hdisplay = 1280, .hsync_start = 1390,
+			.hsync_end = 1430, .htotal = 1650, .vdisplay = 720,
+			.vsync_start = 725, .vsync_end = 730, .vtotal = 750,
+			.type = DRM_MODE_TYPE_DRIVER,
+		};
+		dcp->modes = limited;
+		dcp->nr_modes = 3;
+
+		/* Verify the preferred exception timing is filtered out as inadmissible. */
+		KUNIT_EXPECT_FALSE(test, dcp_resolve_phys_mode(dcp, &limited[0].mode,
+							       DRM_MODE_SCALE_NONE, &phys));
+
+		/* NONE keeps smaller exact 1280x720@60 unscaled. */
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &limited[2].mode,
+							      DRM_MODE_SCALE_NONE, &phys));
+		KUNIT_EXPECT_EQ(test, phys.hdisplay, 1280);
+		KUNIT_EXPECT_EQ(test, phys.vdisplay, 720);
+
+		/* CENTER and ASPECT target the largest admissible native timing (2560x1440@60). */
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &limited[2].mode,
+							      DRM_MODE_SCALE_CENTER, &phys));
+		KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+		KUNIT_EXPECT_EQ(test, phys.vdisplay, 1440);
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &limited[2].mode,
+							      DRM_MODE_SCALE_ASPECT, &phys));
+		KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+		KUNIT_EXPECT_EQ(test, phys.vdisplay, 1440);
+	}
+
+	/* Internal notched panel: pending atomic notch policy overrides stale dcp->notch_policy. */
+	int_modes[0].mode = (struct drm_display_mode){
+		.clock = 264440, .hdisplay = 2560, .hsync_start = 2568,
+		.hsync_end = 2576, .htotal = 2600, .vdisplay = 1664,
+		.vsync_start = 1672, .vsync_end = 1680, .vtotal = 1696,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	int_modes[0].notch_twin = true;
+	int_modes[1].mode = int_modes[0].mode;
+	int_modes[1].mode.vdisplay = 1600;
+	int_modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
+	int_modes[1].notch_free = true;
+	int_modes[1].notch_twin = true;
+	dcp->modes = int_modes;
+	dcp->nr_modes = 2;
+	dcp->panel.width_mm = 290;
+	dcp->notch_rows = 64;
+	dcp->notch_owned = true;
+	dcp->notch_policy = DCP_NOTCH_HIDDEN;
+
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &int_modes[0].mode, 2944, 1912));
+	/* Stale dcp->notch_policy is HIDDEN, but pending atomic state asks for SHOWN. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
+								DRM_MODE_SCALE_ASPECT,
+								DCP_NOTCH_SHOWN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1664);
+
+	/* Conversely, stale dcp->notch_policy is SHOWN, pending asks for HIDDEN. */
+	dcp->notch_policy = DCP_NOTCH_SHOWN;
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
+								DRM_MODE_SCALE_ASPECT,
+								DCP_NOTCH_HIDDEN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1600);
+
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
 	dcp_modes_release(dcp);
@@ -2372,14 +3289,23 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_j616s_publication),
 	KUNIT_CASE(parser_panel_h17p_publication),
 	KUNIT_CASE(parser_panel_v13_5_publication),
+	KUNIT_CASE(parser_panel_j604_m4_edid),
 	KUNIT_CASE(parser_panel_identity_absent),
+	KUNIT_CASE(parser_adt_long_serial),
 	KUNIT_CASE(parser_adt_bounds),
 	KUNIT_CASE(parser_identity_bounds),
 	KUNIT_CASE(parser_panel_identity_stable),
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
+	KUNIT_CASE(parser_panel_timing_polarity),
+	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
+	KUNIT_CASE(color_unclocked_dsc_refusal_port),
+	KUNIT_CASE(color_no_dsc_picks_uncompressed),
+	KUNIT_CASE(color_no_dsc_survives_full_cache),
+	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
+	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
@@ -2403,6 +3329,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_route_retirement),
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
+	KUNIT_CASE(parser_attributes_backlight_range),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),
@@ -2414,6 +3341,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	{}
 };
 

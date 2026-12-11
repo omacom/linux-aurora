@@ -104,7 +104,9 @@ allOf:
             properties:
               compatible:
                 contains:
-                  const: apple,t8140-sio
+                  enum:
+                    - apple,t8140-sio
+                    - apple,t8142-sio
           then:
             properties:
               reg:
@@ -123,11 +125,16 @@ allOf:
                     enum:
                       - apple,t6031-sio
                       - apple,t8122-sio
+                      - apple,t8152-sio
             then:
               properties:
                 reg:
                   minItems: 2
                   maxItems: 2
+                reg-names:
+                  items:
+                    - const: asc
+                    - const: auxiliary
             else:
               properties:
                 reg:
@@ -147,6 +154,8 @@ properties:
               - apple,t8112-sio
               - apple,t8132-sio
               - apple,t8140-sio
+              - apple,t8142-sio
+              - apple,t8152-sio
               - apple,t6050-sio
           - const: apple,sio
       - description: T6041 firmware requires a generation-specific backend.
@@ -156,11 +165,11 @@ properties:
     minItems: 1
     maxItems: 3
     description: |
-      Coprocessor control registers. T8140, and T6050 once it has its mailbox
-      provider, also publish an auxiliary ASC window and the remaining ASC
-      registers after the mailbox window. The mailbox registers are described
-      by the mailbox provider. A T6050 node without a provider has the whole
-      ASC bank and the auxiliary window, and stays disabled.
+      Coprocessor control registers. T8140, T8142, and T6050 once it has its
+      mailbox provider, also publish an auxiliary ASC window and the remaining
+      ASC registers after the mailbox window. The mailbox registers are
+      described by the mailbox provider. A T6050 node without a provider has
+      the whole ASC bank and the auxiliary window, and stays disabled.
 
   clocks:
     minItems: 1
