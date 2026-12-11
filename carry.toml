@@ -149,3 +149,11 @@ commits = [
 deps = ["aurora-silicon/linux#5462", "aurora-silicon/linux#5497"]
 why = "Allow large synchronous Btrfs reads and writes to poll the Apple NVMe shared completion queue through a single-device device-mapper stack."
 note = "Draft pending upstream review and cross-generation validation. The M1 Pro measurements used the AES-XTS series from #5628 separately."
+
+[[carry]]
+pr = "aurora-silicon/linux#5678"
+commit = "4a80ce46ceff3f276a4d17188bfdf2e3cef844b2"
+commits = ["4a80ce46ceff3f276a4d17188bfdf2e3cef844b2"]
+deps = ["aurora-silicon/linux#5629"]
+why = "Wait for the simulated request end-I/O callback before checking its completion tag in the Apple NVMe KUnit timer test."
+note = "Test-only follow-up for a callback that can run in softirq context on SMP. The functional driver is identical to #5629."
