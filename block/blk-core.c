@@ -40,6 +40,7 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/block.h>
@@ -1020,6 +1021,190 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bio_poll);
+
+static const struct blk_dm_poller_ops __rcu *blk_dm_poller;
+
+void blk_register_dm_poller(const struct blk_dm_poller_ops *ops)
+{
+	rcu_assign_pointer(blk_dm_poller, ops);
+}
+EXPORT_SYMBOL_GPL(blk_register_dm_poller);
+
+void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops)
+{
+	if (rcu_access_pointer(blk_dm_poller) == ops) {
+		RCU_INIT_POINTER(blk_dm_poller, NULL);
+		synchronize_rcu();
+	}
+}
+EXPORT_SYMBOL_GPL(blk_unregister_dm_poller);
+
+static const struct blk_dm_poller_ops *blk_get_dm_poller(void)
+{
+	const struct blk_dm_poller_ops *ops;
+
+	rcu_read_lock();
+	ops = rcu_dereference(blk_dm_poller);
+	if (ops && !try_module_get(ops->owner))
+		ops = NULL;
+	rcu_read_unlock();
+	return ops;
+}
+
+static void blk_put_dm_poller(const struct blk_dm_poller_ops *ops)
+{
+	if (ops)
+		module_put(ops->owner);
+}
+
+bool blk_bdev_can_poll_direct(struct block_device *bdev)
+{
+	struct request_queue *q;
+
+	if (!bdev)
+		return false;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return false;
+	if (queue_is_mq(q))
+		return q->tag_set &&
+		       q->tag_set->nr_maps > HCTX_TYPE_POLL &&
+		       q->tag_set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
+		       q->mq_ops && q->mq_ops->poll;
+
+	{
+		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
+		bool ret = false;
+
+		if (ops && ops->can_poll)
+			ret = ops->can_poll(bdev);
+		blk_put_dm_poller(ops);
+		return ret;
+	}
+}
+EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
+
+int blk_bdev_poll_once(struct block_device *bdev)
+{
+	struct request_queue *q;
+	int ret = 0;
+
+	if (!bdev)
+		return 0;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return 0;
+	if (queue_is_mq(q)) {
+		struct blk_mq_tag_set *set = q->tag_set;
+		DEFINE_IO_COMP_BATCH(iob);
+		unsigned int qoff, nq, i;
+
+		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
+		    !q->mq_ops || !q->mq_ops->poll)
+			return 0;
+		nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		if (!nq)
+			return 0;
+		if (!percpu_ref_tryget(&q->q_usage_counter))
+			return 0;
+		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+			struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+
+			if (hctx)
+				ret += q->mq_ops->poll(hctx, &iob);
+		}
+		if (!rq_list_empty(&iob.req_list))
+			iob.complete(&iob);
+		blk_queue_exit(q);
+		return ret;
+	}
+
+	{
+		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
+
+		if (ops && ops->poll_once)
+			ret = ops->poll_once(bdev);
+		blk_put_dm_poller(ops);
+		return ret;
+	}
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
+
+void blk_bdev_poll_wait(struct block_device *bdev,
+			struct task_struct *const *waiter,
+			ktime_t deadline)
+{
+	struct request_queue *q;
+	unsigned int spins = 0;
+
+	if (!bdev)
+		return;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return;
+
+	if (!queue_is_mq(q)) {
+		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
+
+		if (ops && ops->poll_wait) {
+			ops->poll_wait(bdev, waiter, deadline);
+			blk_put_dm_poller(ops);
+			return;
+		}
+		blk_put_dm_poller(ops);
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			if (!blk_bdev_poll_once(bdev)) {
+				cpu_relax();
+				if ((++spins & 15) == 0 &&
+				    !ktime_before(ktime_get(), deadline))
+					break;
+			} else {
+				spins = 0;
+			}
+		}
+		return;
+	}
+
+	{
+		struct blk_mq_tag_set *set = q->tag_set;
+		unsigned int qoff, nq, i;
+
+		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
+		    !q->mq_ops || !q->mq_ops->poll)
+			return;
+		nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		if (!nq)
+			return;
+		if (!percpu_ref_tryget(&q->q_usage_counter))
+			return;
+
+		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			DEFINE_IO_COMP_BATCH(iob);
+			int found = 0;
+
+			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+				struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+
+				if (hctx)
+					found += q->mq_ops->poll(hctx, &iob);
+			}
+			if (found) {
+				if (!rq_list_empty(&iob.req_list))
+					iob.complete(&iob);
+				spins = 0;
+			} else {
+				cpu_relax();
+				if ((++spins & 31) == 0 &&
+				    !ktime_before(ktime_get(), deadline))
+					break;
+			}
+		}
+		blk_queue_exit(q);
+	}
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_wait);
 
 /*
  * Helper to implement file_operations.iopoll.  Requires the bio to be stored
