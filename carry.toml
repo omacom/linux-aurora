@@ -157,3 +157,11 @@ commits = ["4a80ce46ceff3f276a4d17188bfdf2e3cef844b2"]
 deps = ["aurora-silicon/linux#5629"]
 why = "Wait for the simulated request end-I/O callback before checking its completion tag in the Apple NVMe KUnit timer test."
 note = "Test-only follow-up for a callback that can run in softirq context on SMP. The functional driver is identical to #5629."
+
+[[carry]]
+pr = "aurora-silicon/linux#5631"
+commit = "e73e28d0f5aa1070ba9c8bd127ec4e1d34e6a320"
+merge = true
+deps = ["aurora-silicon/linux#5629"]
+why = "Pipeline bounced Btrfs direct writes and overlap checksum verification with I/O on large blocking reads."
+note = "Rebase of upstream head 4bb531b357bd onto the #653 polling intake at 04499e86f7f4 using the author’s merge af1fa40e7b9d. All 12 input and output blobs match. The M1 performance comparison also included #5628. The later dm-crypt inline completion change is separate."
