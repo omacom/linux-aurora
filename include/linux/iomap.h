@@ -621,13 +621,14 @@ struct iomap_read_ops {
 
 struct iomap_dio_poll_cfg {
 	struct block_device *bdev;
+	void *priv;
 	unsigned int max_us;
 };
 
 struct iomap_dio_ops {
 	bool (*poll_cfg)(const struct kiocb *iocb, size_t size, bool is_write,
 			 struct iomap_dio_poll_cfg *cfg);
-	void (*poll_done)(const struct kiocb *iocb);
+	void (*poll_done)(const struct kiocb *iocb, void *priv);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,
 		      unsigned flags);
 	void (*submit_io)(const struct iomap_iter *iter, struct bio *bio,

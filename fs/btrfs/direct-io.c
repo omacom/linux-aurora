@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/file.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
 #include "ctree.h"
@@ -883,35 +884,44 @@ static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 			       bool is_write, struct iomap_dio_poll_cfg *cfg)
 {
 	struct btrfs_fs_info *fs_info;
+	struct btrfs_fs_devices *fs_devices;
 	struct btrfs_device *dev;
-	struct block_device *bdev = NULL;
+	struct file *bdev_file = NULL;
 
 	if (size < BTRFS_DIO_POLL_MIN_SIZE)
 		return false;
 	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	fs_devices = fs_info->fs_devices;
 	btrfs_bio_counter_inc_blocked(fs_info);
-	if (READ_ONCE(fs_info->fs_devices->num_devices) == 1) {
+	if (READ_ONCE(fs_devices->num_devices) == 1 &&
+	    READ_ONCE(fs_devices->total_devices) == 1 &&
+	    !READ_ONCE(fs_devices->seeding) &&
+	    list_empty(&fs_devices->seed_list)) {
 		rcu_read_lock();
-		dev = rcu_dereference(fs_info->fs_devices->latest_dev);
+		dev = READ_ONCE(fs_devices->latest_dev);
 		if (dev)
-			bdev = READ_ONCE(dev->bdev);
+			bdev_file = get_file_active(&dev->bdev_file);
 		rcu_read_unlock();
 	}
-	if (!bdev) {
+	if (!bdev_file) {
 		btrfs_bio_counter_dec(fs_info);
 		return false;
 	}
 
-	cfg->bdev = bdev;
+	cfg->bdev = file_bdev(bdev_file);
+	cfg->priv = bdev_file;
 	cfg->max_us = BTRFS_DIO_POLL_MAX_US;
 	return true;
 }
 
-static void btrfs_dio_poll_done(const struct kiocb *iocb)
+static void btrfs_dio_poll_done(const struct kiocb *iocb, void *priv)
 {
 	struct btrfs_fs_info *fs_info =
 		BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	struct file *bdev_file = priv;
 
+	if (bdev_file)
+		fput(bdev_file);
 	btrfs_bio_counter_dec(fs_info);
 }
 

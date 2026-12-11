@@ -897,7 +897,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 							   deadline);
 				}
 				if (dio->dops->poll_done)
-					dio->dops->poll_done(iocb);
+					dio->dops->poll_done(iocb, pcfg.priv);
 			}
 		}
 

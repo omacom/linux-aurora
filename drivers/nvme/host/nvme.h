@@ -825,14 +825,8 @@ static inline bool nvme_is_path_error(u16 status)
 	return (status & NVME_SCT_MASK) == NVME_SCT_PATH;
 }
 
-/*
- * Fill in the status and result information from the CQE, and then figure out
- * if blk-mq will need to use IPI magic to complete the request, and if yes do
- * so.  If not let the caller complete the request without an indirect function
- * call.
- */
-static inline bool nvme_try_complete_req(struct request *req, __le16 status,
-		union nvme_result result)
+static inline bool nvme_prep_complete_req(struct request *req, __le16 status,
+					  union nvme_result result)
 {
 	struct nvme_request *rq = nvme_req(req);
 	struct nvme_ctrl *ctrl = rq->ctrl;
@@ -844,9 +838,31 @@ static inline bool nvme_try_complete_req(struct request *req, __le16 status,
 	rq->result = result;
 	/* inject error when permitted by fault injection framework */
 	nvme_should_fail(req);
-	if (unlikely(blk_should_fake_timeout(req->q)))
+	return unlikely(blk_should_fake_timeout(req->q));
+}
+
+/*
+ * Fill in the status and result information from the CQE, and then figure out
+ * if blk-mq will need to use IPI magic to complete the request, and if yes do
+ * so.  If not let the caller complete the request without an indirect function
+ * call.
+ */
+static inline bool nvme_try_complete_req(struct request *req, __le16 status,
+					 union nvme_result result)
+{
+	if (nvme_prep_complete_req(req, status, result))
 		return true;
 	return blk_mq_complete_request_remote(req);
+}
+
+static inline bool nvme_try_complete_req_local(struct request *req,
+					       __le16 status,
+					       union nvme_result result)
+{
+	if (nvme_prep_complete_req(req, status, result))
+		return true;
+	WRITE_ONCE(req->state, MQ_RQ_COMPLETE);
+	return false;
 }
 
 static inline void nvme_get_ctrl(struct nvme_ctrl *ctrl)

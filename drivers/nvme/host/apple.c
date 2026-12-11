@@ -502,6 +502,7 @@ static void apple_nvme_put_resource_owner(void *data)
 	struct apple_nvme *anv = data;
 
 	WRITE_ONCE(anv->detached, true);
+	hrtimer_cancel(&anv->late_cqe_timer);
 	if (!apple_nvme_m5_retained(anv))
 		kref_put(&anv->ref, apple_nvme_release);
 }
@@ -1029,38 +1030,17 @@ static void apple_nvme_ring_locked(struct apple_nvme_queue *q,
 	writel(q->sq_tail, q->sq_db);
 }
 
-static inline bool apple_nvme_cqe_pending(struct apple_nvme_queue *q);
-static bool apple_nvme_drain_cq(struct apple_nvme_queue *q, bool force,
-				struct io_comp_batch *iob,
-				struct rq_list *direct, bool from_poll);
-static inline void apple_nvme_mark_polled_cqes(struct apple_nvme *anv);
-static void apple_nvme_finish_completions(struct io_comp_batch *iob,
-					  struct rq_list *direct);
-
 static void apple_nvme_submit_cmd(struct apple_nvme_queue *q,
 				  struct request *req)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
-	DEFINE_IO_COMP_BATCH(iob);
-	struct rq_list direct = {};
-	bool found = false;
 
 	if (anv->hw->has_lsq_nvmmu)
 		apple_nvme_fill_tcb(q, req);
 
 	spin_lock_irq(&anv->lock);
 	apple_nvme_ring_locked(q, req);
-	if (!q->is_adminq && !apple_nvme_m5_retained(anv) &&
-	    !READ_ONCE(anv->detached) && !apple_nvme_m5_fenced(anv) &&
-	    apple_nvme_cqe_pending(q)) {
-		found = apple_nvme_drain_cq(q, false, &iob, &direct, true);
-		if (found)
-			apple_nvme_mark_polled_cqes(anv);
-	}
 	spin_unlock_irq(&anv->lock);
-
-	if (found)
-		apple_nvme_finish_completions(&iob, &direct);
 }
 
 /*
@@ -1381,23 +1361,10 @@ static inline bool apple_nvme_try_complete_req(struct request *req,
 					       union nvme_result result,
 					       bool from_poll)
 {
-	struct nvme_request *rq;
-	struct nvme_ctrl *ctrl;
-
 	if (!from_poll)
 		return nvme_try_complete_req(req, status, result);
 
-	rq = nvme_req(req);
-	ctrl = rq->ctrl;
-	if (!(ctrl->quirks & NVME_QUIRK_SKIP_CID_GEN))
-		rq->genctr++;
-	rq->status = le16_to_cpu(status) >> 1;
-	rq->result = result;
-	nvme_should_fail(req);
-	if (unlikely(blk_should_fake_timeout(req->q)))
-		return true;
-	WRITE_ONCE(req->state, MQ_RQ_COMPLETE);
-	return false;
+	return nvme_try_complete_req_local(req, status, result);
 }
 
 static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
@@ -1552,6 +1519,7 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
  * command waiting for the I/O timeout. Give a late entry time to land.
  */
 #define APPLE_NVME_LATE_CQE_US	100
+#define APPLE_NVME_LATE_CQE_DEFER_US	25
 
 static inline ktime_t apple_nvme_late_cqe_now(struct apple_nvme *anv)
 {
@@ -1714,9 +1682,9 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 	if (!handled && (!polled || anv->admin_inflight))
 		handled = apple_nvme_wait_late_cqe(anv, &iob, &direct);
 	if (!handled && polled) {
-		if (anv->irq_inflight && anv->late_cqe_timer.function)
+		if (anv->irq_inflight && apple_nvme_queue_enabled(&anv->ioq))
 			hrtimer_start(&anv->late_cqe_timer,
-				      ns_to_ktime(APPLE_NVME_LATE_CQE_US *
+				      ns_to_ktime(APPLE_NVME_LATE_CQE_DEFER_US *
 						  NSEC_PER_USEC),
 				      HRTIMER_MODE_REL);
 		handled = true;
@@ -1824,6 +1792,7 @@ static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
 	iod->npages = -1;
 	iod->nents = 0;
 	iod->irq_counted = false;
+	iod->admin_counted = false;
 	iod->tcb_aes = false;
 	iod->tcb_stale = false;
 
@@ -1909,10 +1878,7 @@ static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
 				   struct rq_list *rqlist)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
-	DEFINE_IO_COMP_BATCH(iob);
-	struct rq_list direct = {};
 	struct request *req;
-	bool found = false;
 
 	if (rq_list_empty(rqlist))
 		return;
@@ -1920,17 +1886,7 @@ static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
 	spin_lock_irq(&anv->lock);
 	while ((req = rq_list_pop(rqlist)))
 		apple_nvme_ring_locked(q, req);
-	if (!q->is_adminq && !apple_nvme_m5_retained(anv) &&
-	    !READ_ONCE(anv->detached) && !apple_nvme_m5_fenced(anv) &&
-	    apple_nvme_cqe_pending(q)) {
-		found = apple_nvme_drain_cq(q, false, &iob, &direct, true);
-		if (found)
-			apple_nvme_mark_polled_cqes(anv);
-	}
 	spin_unlock_irq(&anv->lock);
-
-	if (found)
-		apple_nvme_finish_completions(&iob, &direct);
 }
 
 /*
@@ -2096,13 +2052,12 @@ static void apple_nvme_disable_legacy(struct apple_nvme *anv, bool shutdown)
 
 	apple_nvme_reap_and_cancel(anv, stopped);
 
-	if (anv->late_cqe_timer.function)
-		hrtimer_cancel(&anv->late_cqe_timer);
 	spin_lock_irqsave(&anv->lock, flags);
 	WRITE_ONCE(anv->irq_inflight, 0);
 	WRITE_ONCE(anv->admin_inflight, 0);
 	WRITE_ONCE(anv->polled_cqes, false);
 	spin_unlock_irqrestore(&anv->lock, flags);
+	hrtimer_cancel(&anv->late_cqe_timer);
 
 	/*
 	 * The driver will not be starting up queues again if shutting down so
@@ -2129,6 +2084,7 @@ static void apple_nvme_quarantine(struct apple_nvme *anv, int error)
 		__module_get(THIS_MODULE);
 	apple_nvme_set_reset_ready(anv, false);
 	disable_irq(anv->irq);
+	hrtimer_cancel(&anv->late_cqe_timer);
 	if (anv->pd_count > 1 && !anv->m5.rebuild_pinned) {
 		for (i = 0; i < anv->pd_count; i++)
 			pm_runtime_get_noresume(anv->pd_dev[i]);
@@ -2211,13 +2167,12 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 	}
 
 	apple_nvme_reap_and_cancel(anv, true);
-	if (anv->late_cqe_timer.function)
-		hrtimer_cancel(&anv->late_cqe_timer);
 	spin_lock_irqsave(&anv->lock, flags);
 	WRITE_ONCE(anv->irq_inflight, 0);
 	WRITE_ONCE(anv->admin_inflight, 0);
 	WRITE_ONCE(anv->polled_cqes, false);
 	spin_unlock_irqrestore(&anv->lock, flags);
+	hrtimer_cancel(&anv->late_cqe_timer);
 	if (shutdown) {
 		nvme_unquiesce_io_queues(&anv->ctrl);
 		nvme_unquiesce_admin_queue(&anv->ctrl);
@@ -2259,6 +2214,7 @@ static int apple_nvme_sleep_quiesce(struct apple_nvme *anv)
 	nvme_quiesce_admin_queue(&anv->ctrl);
 	apple_nvme_disable_queue(&anv->ioq);
 	apple_nvme_disable_queue(&anv->adminq);
+	hrtimer_cancel(&anv->late_cqe_timer);
 
 	return 0;
 }
@@ -3247,7 +3203,8 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 	 * tag maps to a unique NVMMU TCB slot.
 	 */
 	anv->tagset.flags = BLK_MQ_F_TAG_HCTX_SHARED |
-			    BLK_MQ_F_NO_SCHED_BY_DEFAULT;
+			    BLK_MQ_F_NO_SCHED_BY_DEFAULT |
+			    BLK_MQ_F_SHARED_POLL_CQ;
 
 	ret = blk_mq_alloc_tag_set(&anv->tagset);
 	if (ret)
@@ -3463,6 +3420,8 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	kref_init(&anv->ref);
 	mutex_init(&anv->disable_lock);
 	spin_lock_init(&anv->event_lock);
+	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_LIST_HEAD(&anv->quarantine_node);
 	INIT_LIST_HEAD(&anv->kept_shmem);
 	anv->controller_start = resource->start;
@@ -3769,8 +3728,6 @@ static int apple_nvme_probe(struct platform_device *pdev)
 	}
 
 	INIT_DELAYED_WORK(&anv->flush_dwork, apple_nvme_flush_work);
-	hrtimer_setup(&anv->late_cqe_timer, apple_nvme_late_cqe_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	if (anv->hw->sleep_traced && (!anv->hw->sleep_untested || sleep_untested)) {
 		if (anv->hw->sleep_untested)
@@ -3809,6 +3766,7 @@ static void apple_nvme_remove(struct platform_device *pdev)
 		apple_sleep_coproc_unregister(anv->dev);
 	if (apple_nvme_m5_fenced(anv)) {
 		WRITE_ONCE(anv->removing, true);
+		hrtimer_cancel(&anv->late_cqe_timer);
 		guard(mutex)(&anv->disable_lock);
 		apple_nvme_m5_fail_locked(anv, -ESHUTDOWN);
 		return;
@@ -3822,9 +3780,8 @@ static void apple_nvme_remove(struct platform_device *pdev)
 	cancel_work_sync(&anv->ctrl.reset_work);
 	nvme_stop_ctrl(&anv->ctrl);
 	cancel_delayed_work_sync(&anv->flush_dwork);
-	if (anv->late_cqe_timer.function)
-		hrtimer_cancel(&anv->late_cqe_timer);
 	nvme_remove_namespaces(&anv->ctrl);
+	hrtimer_cancel(&anv->late_cqe_timer);
 	/* A quarantined controller keeps everything it may still DMA into. */
 	if (apple_nvme_disable(anv, true))
 		return;

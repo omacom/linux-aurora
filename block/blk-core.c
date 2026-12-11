@@ -1022,65 +1022,35 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 }
 EXPORT_SYMBOL_GPL(bio_poll);
 
-static const struct blk_dm_poller_ops __rcu *blk_dm_poller;
-
-void blk_register_dm_poller(const struct blk_dm_poller_ops *ops)
+static bool blk_mq_can_poll_shared_cq(struct request_queue *q)
 {
-	rcu_assign_pointer(blk_dm_poller, ops);
-}
-EXPORT_SYMBOL_GPL(blk_register_dm_poller);
+	struct blk_mq_tag_set *set = q->tag_set;
 
-void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops)
-{
-	if (rcu_access_pointer(blk_dm_poller) == ops) {
-		RCU_INIT_POINTER(blk_dm_poller, NULL);
-		synchronize_rcu();
-	}
-}
-EXPORT_SYMBOL_GPL(blk_unregister_dm_poller);
-
-static const struct blk_dm_poller_ops *blk_get_dm_poller(void)
-{
-	const struct blk_dm_poller_ops *ops;
-
-	rcu_read_lock();
-	ops = rcu_dereference(blk_dm_poller);
-	if (ops && !try_module_get(ops->owner))
-		ops = NULL;
-	rcu_read_unlock();
-	return ops;
-}
-
-static void blk_put_dm_poller(const struct blk_dm_poller_ops *ops)
-{
-	if (ops)
-		module_put(ops->owner);
+	return (q->limits.features & BLK_FEAT_POLL) && set &&
+	       (set->flags & BLK_MQ_F_SHARED_POLL_CQ) &&
+	       set->nr_maps > HCTX_TYPE_POLL &&
+	       set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
+	       q->mq_ops && q->mq_ops->poll;
 }
 
 bool blk_bdev_can_poll_direct(struct block_device *bdev)
 {
 	struct request_queue *q;
+	bool ret = false;
 
 	if (!bdev)
 		return false;
 	q = bdev_get_queue(bdev);
-	if (!q)
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
 		return false;
+
 	if (queue_is_mq(q))
-		return q->tag_set &&
-		       q->tag_set->nr_maps > HCTX_TYPE_POLL &&
-		       q->tag_set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
-		       q->mq_ops && q->mq_ops->poll;
+		ret = blk_mq_can_poll_shared_cq(q);
+	else if (bdev->bd_disk && bdev->bd_disk->fops->can_poll_direct)
+		ret = bdev->bd_disk->fops->can_poll_direct(bdev);
 
-	{
-		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
-		bool ret = false;
-
-		if (ops && ops->can_poll)
-			ret = ops->can_poll(bdev);
-		blk_put_dm_poller(ops);
-		return ret;
-	}
+	blk_queue_exit(q);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
 
@@ -1092,42 +1062,37 @@ int blk_bdev_poll_once(struct block_device *bdev)
 	if (!bdev)
 		return 0;
 	q = bdev_get_queue(bdev);
-	if (!q)
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
 		return 0;
+
 	if (queue_is_mq(q)) {
-		struct blk_mq_tag_set *set = q->tag_set;
 		DEFINE_IO_COMP_BATCH(iob);
-		unsigned int qoff, nq, i;
 
-		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
-		    !q->mq_ops || !q->mq_ops->poll)
-			return 0;
-		nq = set->map[HCTX_TYPE_POLL].nr_queues;
-		if (!nq)
-			return 0;
-		if (!percpu_ref_tryget(&q->q_usage_counter))
-			return 0;
-		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
-		for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
-			struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+		if (blk_mq_can_poll_shared_cq(q)) {
+			struct blk_mq_tag_set *set = q->tag_set;
+			unsigned int qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+			unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
+			unsigned int i;
 
-			if (hctx)
-				ret += q->mq_ops->poll(hctx, &iob);
+			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+				struct blk_mq_hw_ctx *hctx = queue_hctx(q, qoff + i);
+				int r;
+
+				if (!hctx)
+					continue;
+				r = q->mq_ops->poll(hctx, &iob);
+				if (r > 0)
+					ret += r;
+			}
+			if (!rq_list_empty(&iob.req_list))
+				iob.complete(&iob);
 		}
-		if (!rq_list_empty(&iob.req_list))
-			iob.complete(&iob);
-		blk_queue_exit(q);
-		return ret;
+	} else if (bdev->bd_disk && bdev->bd_disk->fops->poll_bdev_once) {
+		ret = bdev->bd_disk->fops->poll_bdev_once(bdev);
 	}
 
-	{
-		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
-
-		if (ops && ops->poll_once)
-			ret = ops->poll_once(bdev);
-		blk_put_dm_poller(ops);
-		return ret;
-	}
+	blk_queue_exit(q);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
 
@@ -1141,64 +1106,47 @@ void blk_bdev_poll_wait(struct block_device *bdev,
 	if (!bdev)
 		return;
 	q = bdev_get_queue(bdev);
-	if (!q)
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
 		return;
 
 	if (!queue_is_mq(q)) {
-		const struct blk_dm_poller_ops *ops = blk_get_dm_poller();
-
-		if (ops && ops->poll_wait) {
-			ops->poll_wait(bdev, waiter, deadline);
-			blk_put_dm_poller(ops);
-			return;
-		}
-		blk_put_dm_poller(ops);
-		while (READ_ONCE(*waiter) && !need_resched()) {
-			if (!blk_bdev_poll_once(bdev))
-				cpu_relax();
-			if ((++spins & 15) == 0 &&
-			    !ktime_before(ktime_get(), deadline))
-				break;
-		}
+		if (bdev->bd_disk && bdev->bd_disk->fops->poll_bdev_wait)
+			bdev->bd_disk->fops->poll_bdev_wait(bdev, waiter, deadline);
+		blk_queue_exit(q);
 		return;
 	}
 
-	{
+	if (blk_mq_can_poll_shared_cq(q)) {
 		struct blk_mq_tag_set *set = q->tag_set;
-		unsigned int qoff, nq, i;
+		unsigned int qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		unsigned int i;
 
-		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
-		    !q->mq_ops || !q->mq_ops->poll)
-			return;
-		nq = set->map[HCTX_TYPE_POLL].nr_queues;
-		if (!nq)
-			return;
-		if (!percpu_ref_tryget(&q->q_usage_counter))
-			return;
-
-		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
 		while (READ_ONCE(*waiter) && !need_resched()) {
 			DEFINE_IO_COMP_BATCH(iob);
 			int found = 0;
 
 			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
-				struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+				struct blk_mq_hw_ctx *hctx = queue_hctx(q, qoff + i);
+				int r;
 
-				if (hctx)
-					found += q->mq_ops->poll(hctx, &iob);
+				if (!hctx)
+					continue;
+				r = q->mq_ops->poll(hctx, &iob);
+				if (r > 0)
+					found += r;
 			}
-			if (found) {
-				if (!rq_list_empty(&iob.req_list))
-					iob.complete(&iob);
-			} else {
+			if (!rq_list_empty(&iob.req_list))
+				iob.complete(&iob);
+			if (!found)
 				cpu_relax();
-			}
 			if ((++spins & 15) == 0 &&
 			    !ktime_before(ktime_get(), deadline))
 				break;
 		}
-		blk_queue_exit(q);
 	}
+
+	blk_queue_exit(q);
 }
 EXPORT_SYMBOL_GPL(blk_bdev_poll_wait);
 
