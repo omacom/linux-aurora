@@ -187,3 +187,19 @@ commits = ["bf0db5be43d37f5ba90db43d086d989f5377d815"]
 deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5631"]
 why = "Let dm-crypt try inline encryption of the final part of a synchronous pipelined Btrfs direct write."
 note = "Carry only the four-file change from the upstream draft. The dependencies provide its AES-XTS path and shared ordered writes. One M1 Pro run reached 4295 MB/s sequential write with matching full-file and reflink checks."
+
+[[carry]]
+pr = "aurora-silicon/linux#5715"
+commit = "c76c236dba5c4316bab00c45e1e833525b51776b"
+commits = ["c76c236dba5c4316bab00c45e1e833525b51776b"]
+deps = ["aurora-silicon/linux#5631"]
+why = "Charge verified read children under the already mapped parent so they can complete while device replacement drains I/O."
+note = "Carry the split accounting commit only. The zero batch synchronizes each charge with the replacement counter sum."
+
+[[carry]]
+pr = "aurora-silicon/linux#5717"
+commit = "b43f7d1e177de5cb37bd4253f0dd0eba69812e40"
+commits = ["b43f7d1e177de5cb37bd4253f0dd0eba69812e40"]
+deps = ["aurora-silicon/linux#5629", "aurora-silicon/linux#5628", "aurora-silicon/linux#5631", "aurora-silicon/linux#5715"]
+why = "Use 64 KiB pieces for eligible large verified direct reads when only one direct I/O is active on the inode and the single-device stack supports shared completion queue polling."
+note = "Carry only the sizing change. The M1 Pro qualification also included the independent #5709 clone fix. Other generations remain untested."
