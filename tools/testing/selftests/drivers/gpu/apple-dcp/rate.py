@@ -907,7 +907,7 @@ struct apple_connector {''')
     bool clamshell; void *fixed_connector;
     bool modes_lock,modes_admitted,modes_provisional,placeholder_retried,external_native; int external_held;
     u64 modes_generation,dimensions_generation; struct work_struct dimensions_wq;
-    struct { int width_mm,height_mm; unsigned adj_height_mm; } panel;
+    struct { int width_mm,height_mm; unsigned adj_height_mm; struct { char vendor[4]; struct { u32 clock_khz; } timing; } id; } panel;
     struct { size_t length,received; void *data; bool contiguous,payload_complete; u64 modes_generation;
         u64 av_service_epoch,automatic_connection_sequence; bool automatic_service_pending;
         struct dcp_metadata_ticket metadata_ticket,mode_ticket;
@@ -977,6 +977,10 @@ static void av_audio_sink_changed(struct apple_dcp *d) { (void)d; }
 /* The stubbed read always carries an EDID: nothing asks for a re-probe. */
 static bool dcpavserv_edid_retry(struct apple_dcp *d,u64 e) { (void)d;(void)e;assert(0);return false; }
 static void dcpavserv_edid_retry_reset(struct apple_dcp *d) { assert(d->dcpavserv.lock); }
+/* These H17P scenarios never reach the 14.7 panel's base EDID. */
+#define dev_warn_once(...) ((void)0)
+static bool dcp_is_v14_7_panel(const struct apple_dcp *d) { (void)d; return false; }
+static int dcp_panel_edid_update(struct drm_connector *c,const void *id,int w,int h) { (void)c;(void)id;(void)w;(void)h;assert(false);return 0; }
 static void dpavservep_detach(struct apple_dcp *d);
 static struct apple_dcp *probing;
 static struct drm_edid transport_edid;
