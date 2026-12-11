@@ -1722,14 +1722,21 @@ static void crypt_free_buffer_pages(struct crypt_config *cc, struct bio *clone)
 	}
 }
 
-/* The queue hint applies to synchronous, sub-block XTS conversions. */
+/* Qualify the XTS mapping geometry once, at construction. */
 static bool crypt_can_inline_bulk_writes(struct crypt_config *cc)
 {
 	struct block_device *bdev = cc->dev->bdev;
+	unsigned int logical_block_size = bdev_logical_block_size(bdev);
 	struct crypto_tfm *tfm;
 
+	if (cc->sector_size == SECTOR_SIZE) {
+		if (cc->sector_size >= logical_block_size)
+			return false;
+	} else if (cc->sector_size != SZ_4K || logical_block_size != SZ_4K) {
+		return false;
+	}
+
 	if (!(bdev_get_queue(bdev)->limits.features & BLK_FEAT_INLINE_CRYPT_WRITES) ||
-	    cc->sector_size != SECTOR_SIZE || cc->sector_size >= bdev_logical_block_size(bdev) ||
 	    cc->iv_gen_ops != &crypt_iv_plain64_ops ||
 	    crypt_integrity_aead(cc) || cc->tuple_size || cc->tfms_count != 1 ||
 	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
