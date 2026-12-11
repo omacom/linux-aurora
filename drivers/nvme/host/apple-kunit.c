@@ -3,6 +3,7 @@
  * Included by apple.c: KUnit tests for requests whose NVMMU TCB the
  * hardware did not invalidate.
  */
+#include <linux/completion.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
 
@@ -125,6 +126,7 @@ struct apple_nvme_test_ctx {
 	/* Tags of the requests that ended. */
 	unsigned long ended;
 	unsigned long admin_ended;
+	struct completion end_io;
 };
 
 static void apple_nvme_test_free_set(void *set)
@@ -174,6 +176,7 @@ apple_nvme_test_ctx(struct kunit *test, const struct apple_nvme_hw *hw)
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	init_completion(&ctx->end_io);
 	anv = apple_nvme_test_anv(test, hw);
 	ctx->anv = anv;
 	/*
@@ -233,6 +236,7 @@ static enum rq_end_io_ret apple_nvme_test_end_io(struct request *req,
 		ctx->admin_ended |= BIT(req->tag);
 	else
 		ctx->ended |= BIT(req->tag);
+	complete(&ctx->end_io);
 	return RQ_END_IO_FREE;
 }
 
@@ -998,11 +1002,13 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	struct apple_nvme *anv = ctx->anv;
 	struct apple_nvme_late_cqe_test_state st;
 	struct request *io_req;
+	unsigned long expected_tag;
 
 	WRITE_ONCE(anv->quarantined, false);
 	apple_nvme_enable_queue(&anv->ioq);
 
 	io_req = apple_nvme_test_start(test, ctx);
+	expected_tag = BIT(io_req->tag);
 	apple_nvme_test_account_irq(anv, &anv->ioq, io_req);
 	apple_nvme_mark_polled_cqes(anv);
 	KUNIT_ASSERT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
@@ -1026,7 +1032,11 @@ static void apple_nvme_test_irq_polled_io_defers_to_timer(struct kunit *test)
 	apple_nvme_test_post(&anv->ioq, io_req);
 	KUNIT_EXPECT_EQ(test, apple_nvme_late_cqe_timer(&anv->late_cqe_timer),
 			HRTIMER_NORESTART);
-	KUNIT_EXPECT_EQ(test, ctx->ended, BIT(io_req->tag));
+	/* blk-mq can run end_io in a softirq after the timer returns. */
+	if (wait_for_completion_timeout(&ctx->end_io, 5 * HZ))
+		KUNIT_EXPECT_EQ(test, ctx->ended, expected_tag);
+	else
+		KUNIT_FAIL(test, "timed out waiting for I/O completion");
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 
 	anv->late_cqe_ops = NULL;
