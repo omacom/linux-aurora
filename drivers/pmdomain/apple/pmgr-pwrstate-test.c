@@ -943,14 +943,14 @@ static struct generic_pm_domain *pmgr_ps_test_register_parent(struct kunit *test
 	KUNIT_ASSERT_NOT_NULL(test, pd);
 	pd->name = kunit_kstrdup(test, name, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, pd->name);
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
 	pd->flags = GENPD_FLAG_IRQ_SAFE;
 	/* Keep on-at-boot test parents on; no consumer probes, so sync_state would power them off. */
 	if (!is_off)
 		pd->flags |= GENPD_FLAG_NO_SYNC_STATE;
 	KUNIT_ASSERT_EQ(test, pm_genpd_init(pd, NULL, is_off), 0);
 
-	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, c);
 	c->np = np;
 	c->genpd = pd;
 	c->active = true;
@@ -1116,6 +1116,207 @@ static void pmgr_ps_probe_deferred_parent_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, ps);
 	KUNIT_EXPECT_NULL(test, ps->genpd.provider);
 	KUNIT_EXPECT_NULL(test, ps->genpd.dev.p);
+}
+
+struct pmgr_ps_test_sub_cleanup {
+	struct device_node *np;
+	struct generic_pm_domain *genpd;
+	struct generic_pm_domain *parents[2];
+};
+
+static void pmgr_ps_test_sub_cleanup_action(void *data)
+{
+	struct pmgr_ps_test_sub_cleanup *c = data;
+
+	of_genpd_del_provider(c->np);
+	WARN_ON(pm_genpd_remove_subdomain(c->parents[1], c->genpd));
+	WARN_ON(pm_genpd_remove_subdomain(c->parents[0], c->genpd));
+	WARN_ON(pm_genpd_remove(c->genpd));
+}
+
+static void pmgr_ps_t6030_atc3_usb_always_on_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *p0, *p1, *usb_legacy, *phy_legacy;
+	struct device_node *p0_fix, *p1_fix, *usb_fix, *phy_fix;
+	struct device_node *p0_dis, *p1_dis, *usb_dis, *phy_dis;
+	struct device_node *p0_probe, *p1_probe, *probe_child;
+	struct pmgr_ps_test_cs *tree, *links;
+	struct generic_pm_domain *p0_pd, *p1_pd;
+	struct pmgr_ps_test_sub_cleanup *sub_cleanup;
+	struct pmgr_ps_test_reg *r;
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	struct regmap *regmap;
+	u32 reg_prop[2] = { APPLE_PMGR_T6030_ATC3_USB, 4 };
+	u32 phandles[2];
+	char name[48], p0_name[56], p1_name[56];
+	int ret;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-t6030-atc3-%d", atomic_inc_return(&instance));
+	snprintf(p0_name, sizeof(p0_name), "%s-aon", name);
+	snprintf(p1_name, sizeof(p1_name), "%s-common", name);
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+
+	/* Case 1: fixed DTB (atcphy3 attaches directly to ps_atc3_usb). */
+	p0_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-aon");
+	p1_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-common");
+	usb_fix = pmgr_ps_test_node(test, cs, pmgr, "fix-usb");
+	phy_fix = pmgr_ps_test_node(test, cs, box, "fix-phy");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_fix, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_fix, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_fix, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_fix, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_fix, "compatible",
+							   "apple,t6030-atcphy"), 0);
+
+	/* Case 2: disabled atcphy3 on ps_atc3_common does not force ps_atc3_usb always-on. */
+	p0_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-aon");
+	p1_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-common");
+	usb_dis = pmgr_ps_test_node(test, cs, pmgr, "dis-usb");
+	phy_dis = pmgr_ps_test_node(test, cs, box, "dis-phy");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_dis, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_dis, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_dis, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_dis, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_dis, "compatible",
+							   "apple,t6030-atcphy"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_dis, "status", "disabled"), 0);
+
+	/* Case 3: legacy DTB (available atcphy3 attaches only to ps_atc3_common). */
+	p0 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@d0");
+	p1 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@4f8");
+	usb_legacy = pmgr_ps_test_node(test, cs, pmgr, "power-controller@f0");
+	phy_legacy = pmgr_ps_test_node(test, cs, box, "phy@1303000000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_legacy, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, usb_legacy, "label", "atc3_usb"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_legacy, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, usb_legacy, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, phy_legacy, "compatible",
+							   "apple,t6030-atcphy"), 0);
+
+	/*
+	 * Case 4: multi-parent cold always-on probe using a unique genpd name so
+	 * running on a live T6030 never collides with the real atc3_usb provider.
+	 */
+	p0_probe = pmgr_ps_test_node(test, cs, pmgr, "probe-aon");
+	p1_probe = pmgr_ps_test_node(test, cs, pmgr, "probe-common");
+	probe_child = pmgr_ps_test_node(test, cs, pmgr, "probe-usb");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0_probe, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1_probe, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, probe_child, "compatible",
+							   "apple,t6030-pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, probe_child, "label", name), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(cs, probe_child, "apple,always-on"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, probe_child, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, probe_child, "#power-domain-cells", 0),
+			0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	p0_fix->phandle = pmgr_ps_test_free_phandle(0x7fff3000);
+	p1_fix->phandle = pmgr_ps_test_free_phandle(p0_fix->phandle + 1);
+	usb_fix->phandle = pmgr_ps_test_free_phandle(p1_fix->phandle + 1);
+	p0_dis->phandle = pmgr_ps_test_free_phandle(usb_fix->phandle + 1);
+	p1_dis->phandle = pmgr_ps_test_free_phandle(p0_dis->phandle + 1);
+	usb_dis->phandle = pmgr_ps_test_free_phandle(p1_dis->phandle + 1);
+	p0->phandle = pmgr_ps_test_free_phandle(usb_dis->phandle + 1);
+	p1->phandle = pmgr_ps_test_free_phandle(p0->phandle + 1);
+	usb_legacy->phandle = pmgr_ps_test_free_phandle(p1->phandle + 1);
+	p0_probe->phandle = pmgr_ps_test_free_phandle(usb_legacy->phandle + 1);
+	p1_probe->phandle = pmgr_ps_test_free_phandle(p0_probe->phandle + 1);
+
+	cs = pmgr_ps_test_cs(test, &links);
+	phandles[0] = p0_fix->phandle;
+	phandles[1] = p1_fix->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_fix, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_fix, "power-domains",
+							usb_fix->phandle), 0);
+
+	phandles[0] = p0_dis->phandle;
+	phandles[1] = p1_dis->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_dis, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_dis, "power-domains",
+							p1_dis->phandle), 0);
+
+	phandles[0] = p0->phandle;
+	phandles[1] = p1->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, usb_legacy, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, phy_legacy, "power-domains",
+							p1->phandle), 0);
+
+	phandles[0] = p0_probe->phandle;
+	phandles[1] = p1_probe->phandle;
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, probe_child, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	pmgr_ps_test_cs_apply(test, links);
+
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_always_on(usb_fix, APPLE_PMGR_T6030_ATC3_USB,
+							 "atc3_usb"));
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_ps_always_on(usb_dis, APPLE_PMGR_T6030_ATC3_USB,
+							 "atc3_usb"));
+	KUNIT_EXPECT_TRUE(test, apple_pmgr_ps_always_on(usb_legacy, APPLE_PMGR_T6030_ATC3_USB,
+							"atc3_usb"));
+
+	/*
+	 * Off-at-boot multi-parent always-on domain waits until all parents exist
+	 * (zero MMIO writes), then powers parents on before raising itself.
+	 */
+	p0_pd = pmgr_ps_test_register_parent(test, p0_probe, p0_name, true);
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->val = FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_CLKGATE) |
+		 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE);
+	pdev = pmgr_ps_test_probe_pdev(test, probe_child);
+	regmap = devm_regmap_init(&pdev->dev, NULL, r, &pmgr_ps_test_regmap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+
+	ret = apple_pmgr_ps_probe_with_regmap(pdev, regmap);
+	KUNIT_EXPECT_TRUE(test, ret == -EPROBE_DEFER || ret == -ENODEV || ret == -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+
+	p1_pd = pmgr_ps_test_register_parent(test, p1_probe, p1_name, true);
+	/* Allocate cleanup record before publishing so OOM cannot leak a live provider. */
+	sub_cleanup = kunit_kzalloc(test, sizeof(*sub_cleanup), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sub_cleanup);
+	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_probe_with_regmap(pdev, regmap), 0);
+	ps = platform_get_drvdata(pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	sub_cleanup->np = probe_child;
+	sub_cleanup->genpd = &ps->genpd;
+	sub_cleanup->parents[0] = p0_pd;
+	sub_cleanup->parents[1] = p1_pd;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_sub_cleanup_action,
+							sub_cleanup), 0);
+
+	KUNIT_EXPECT_TRUE(test, !!(ps->genpd.flags & GENPD_FLAG_ALWAYS_ON));
+	KUNIT_EXPECT_EQ(test, ps->genpd.status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, p0_pd->status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, p1_pd->status, GENPD_STATE_ON);
+	KUNIT_EXPECT_EQ(test, atomic_read(&p0_pd->sd_count), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&p1_pd->sd_count), 1);
 }
 #endif
 
@@ -2070,6 +2271,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_consumer_chain_plain_parent_test),
 	KUNIT_CASE(pmgr_ps_probe_disabled_parent_test),
 	KUNIT_CASE(pmgr_ps_probe_deferred_parent_test),
+	KUNIT_CASE(pmgr_ps_t6030_atc3_usb_always_on_test),
 #endif
 	KUNIT_CASE(pmgr_ps_reset_assert_deassert_test),
 	KUNIT_CASE(pmgr_ps_reset_keeps_flags_test),

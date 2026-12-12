@@ -9396,11 +9396,71 @@ static bool atcphy_has_t8103_usb3_workaround(const struct atcphy_hw *hw,
  * several, like T8152's ATC power states and PSD service: hold them all on
  * while it is bound, powered up in the order they are listed.
  */
+/*
+ * Legacy T6030 device trees attached the DP-only HDMI PHY (atcphy3) directly
+ * to ps_atc3_common rather than ps_atc3_usb. Wait until the sibling atc3_usb
+ * power-domain provider has finished probing (which raises ps_atc3_usb and
+ * marks it always-on) before touching core MMIO.
+ */
+static int atcphy_wait_t6030_legacy_usb_pd(struct apple_atcphy *atcphy)
+{
+	struct device_node *pd_np __free(device_node) = NULL;
+	struct device_node *usb_np;
+
+	if (!atcphy->dp_only || !of_device_is_compatible(atcphy->np, "apple,t6030-atcphy"))
+		return 0;
+
+	pd_np = of_parse_phandle(atcphy->np, "power-domains", 0);
+	if (!pd_np)
+		return 0;
+
+	for_each_compatible_node(usb_np, NULL, "apple,t6030-pmgr-pwrstate") {
+		struct of_phandle_iterator it;
+		struct platform_device *pd_pdev;
+		const char *label = NULL;
+		bool is_child = false;
+		bool bound;
+		int err;
+
+		if (!of_device_is_available(usb_np))
+			continue;
+		if (of_property_read_string(usb_np, "label", &label) ||
+		    strcmp(label, "atc3_usb"))
+			continue;
+		of_for_each_phandle(&it, err, usb_np, "power-domains",
+				    "#power-domain-cells", -1) {
+			if (it.node == pd_np) {
+				of_node_put(it.node);
+				is_child = true;
+				break;
+			}
+		}
+		if (!is_child)
+			continue;
+
+		pd_pdev = of_find_device_by_node(usb_np);
+		of_node_put(usb_np);
+		if (!pd_pdev)
+			return -EPROBE_DEFER;
+		device_lock(&pd_pdev->dev);
+		bound = device_is_bound(&pd_pdev->dev);
+		device_unlock(&pd_pdev->dev);
+		put_device(&pd_pdev->dev);
+		return bound ? 0 : -EPROBE_DEFER;
+	}
+
+	return 0;
+}
+
 static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
 {
 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
 	struct dev_pm_domain_list *pd_list;
 	int ret;
+
+	ret = atcphy_wait_t6030_legacy_usb_pd(atcphy);
+	if (ret)
+		return ret;
 
 	/*
 	 * A CIO-only PHY powers its domains only while it runs CIO mode or the

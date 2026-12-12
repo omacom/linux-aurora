@@ -64,6 +64,7 @@
 				 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE))
 #define APPLE_PMGR_PS_PARENT_TIMEOUT 10000
 #define APPLE_PMGR_T8122_PMS_C1PPT 0x160
+#define APPLE_PMGR_T6030_ATC3_USB 0xf0
 #define APPLE_PMGR_RESET_TIME 1
 #define APPLE_PMGR_T8132_RESET_TIME 10
 
@@ -997,14 +998,62 @@ static int apple_pmgr_ps_check_parents(struct device_node *node)
 	return ret == -ENOENT ? 0 : ret;
 }
 
-/* Explicit DT policy wins; only the T8122 PPT needs the legacy fallback. */
+/*
+ * Legacy T6030 device trees attached the DP-only HDMI PHY (atcphy3) directly
+ * to ps_atc3_common rather than ps_atc3_usb. On T6030 silicon, power-gating
+ * ps_atc3_usb causes atcphy3 core MMIO to hang the fabric synchronously, so
+ * keep ps_atc3_usb always-on whenever an available T6030 ATC PHY attaches to
+ * one of its parent domains instead of ps_atc3_usb itself.
+ */
+static bool apple_pmgr_t6030_atc3_usb_needs_always_on(struct device_node *node,
+						      u32 offset,
+						      const char *name)
+{
+	struct device_node *phy_np;
+	bool parent_consumer = false;
+
+	if (!of_device_is_compatible(node, "apple,t6030-pmgr-pwrstate") ||
+	    offset != APPLE_PMGR_T6030_ATC3_USB || strcmp(name, "atc3_usb"))
+		return false;
+
+	for_each_compatible_node(phy_np, NULL, "apple,t6030-atcphy") {
+		struct device_node *phy_pd;
+		struct of_phandle_iterator it;
+		int err;
+
+		if (!of_device_is_available(phy_np))
+			continue;
+		phy_pd = of_parse_phandle(phy_np, "power-domains", 0);
+		if (!phy_pd)
+			continue;
+		if (phy_pd == node) {
+			of_node_put(phy_pd);
+			of_node_put(phy_np);
+			return false;
+		}
+		of_for_each_phandle(&it, err, node, "power-domains",
+				    "#power-domain-cells", -1) {
+			if (it.node == phy_pd) {
+				of_node_put(it.node);
+				parent_consumer = true;
+				break;
+			}
+		}
+		of_node_put(phy_pd);
+	}
+
+	return parent_consumer;
+}
+
+/* Explicit DT policy wins; keep legacy fallbacks for older device trees. */
 static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
-				   const char *name)
+				    const char *name)
 {
 	return of_property_read_bool(node, "apple,always-on") ||
 	       (of_device_is_compatible(node, "apple,t8122-pmgr-pwrstate") &&
 		offset == APPLE_PMGR_T8122_PMS_C1PPT &&
-		!strcmp(name, "pms_c1ppt"));
+		!strcmp(name, "pms_c1ppt")) ||
+	       apple_pmgr_t6030_atc3_usb_needs_always_on(node, offset, name);
 }
 
 /*
@@ -1290,7 +1339,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	resource_size_t bridge;
 	int ret;
 	const char *name;
-	bool active, t8132, strict_state = false;
+	bool active, t8132, strict_state = false, raised_cold = false;
 	struct device_node *tvm;
 
 	t8132 = of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate");
@@ -1445,6 +1494,17 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		/* Legacy handoff DTs must also keep the throttle controller powered. */
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
+			if (ps->census_ret)
+				return dev_err_probe(dev, ps->census_ret,
+						     "cannot read power state\n");
+			/*
+			 * Multi-parent domains (such as T6030 ps_atc3_usb) are not
+			 * auto-attached by the platform bus: power every parent on
+			 * before raising the child domain itself.
+			 */
+			ret = apple_pmgr_ps_hold_parents(ps, true, &parents);
+			if (ret < 0)
+				return ret;
 			/*
 			 * The boot loader need not leave an always-on domain on,
 			 * so this is not an error: apple_pmgr_ps_set() reports a
@@ -1455,8 +1515,12 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 			/*
 			 * Turn it on so pm_genpd_init does not fail. genpd never
 			 * powers an always-on domain, so keep requesting it on
-			 * even if it does not get there in time.
+			 * even if it does not get there in time. Track the
+			 * attempted raise even if the acknowledgment times out
+			 * so error unwind restores the saved target while
+			 * parents remain held.
 			 */
+			raised_cold = true;
 			active = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE,
 						   !ps->no_auto_enable && !ps->no_auto_pm) == 0;
 		}
@@ -1478,18 +1542,20 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
 	if (ret < 0) {
 		dev_err(dev, "pm_genpd_init failed\n");
-		return ret;
+		goto err_parents;
 	}
 	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
 
-	ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
-	if (ret < 0)
-		goto err_remove_domain;
+	if (!parents) {
+		ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
+		if (ret < 0)
+			goto err_remove_domain;
+	}
 
 	ret = of_genpd_add_subdomains(node, &ps->genpd);
 	if (ret < 0) {
 		ret = dev_err_probe(dev, ret, "failed to add to parent power domains\n");
-		goto err_parents;
+		goto err_remove_domain;
 	}
 
 	/* The subdomain links hold the parents now. */
@@ -1523,10 +1589,20 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
-err_parents:
-	apple_pmgr_ps_release_parents(parents);
 err_remove_domain:
+	if (raised_cold) {
+		apple_pmgr_ps_set(&ps->genpd,
+				  FIELD_GET(APPLE_PMGR_PS_TARGET, ps->census_reg),
+				  false);
+		raised_cold = false;
+	}
 	pm_genpd_remove(&ps->genpd);
+err_parents:
+	if (raised_cold)
+		apple_pmgr_ps_set(&ps->genpd,
+				  FIELD_GET(APPLE_PMGR_PS_TARGET, ps->census_reg),
+				  false);
+	apple_pmgr_ps_release_parents(parents);
 	return ret;
 }
 

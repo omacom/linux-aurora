@@ -2130,6 +2130,14 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8132);
 	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
+	/* T6030 DP-only PHY attaches to ps_atc3_usb (parents ps_atc3_usb_aon, ps_atc3_common). */
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp-usb");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t6030);
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, true));
+
 	/* T6030 DP-only PHY attaches directly to ps_atc3_common under always-on ps_lw30. */
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp");
 	KUNIT_ASSERT_NOT_NULL(test, np);
