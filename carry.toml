@@ -223,10 +223,10 @@ note = "Fold the half-size tail into a 96 KiB final piece within one mapping. Ke
 
 [[carry]]
 pr = "aurora-silicon/linux#5743"
-commit = "07d90f622e2ede5a0d5d7ac76b940388ad7af6fb"
-commits = ["07d90f622e2ede5a0d5d7ac76b940388ad7af6fb"]
+commit = "b2fe4e1cd1e90bc11470e5f183260d3f176711fd"
+commits = ["07d90f622e2ede5a0d5d7ac76b940388ad7af6fb", "b2fe4e1cd1e90bc11470e5f183260d3f176711fd"]
 deps = ["aurora-silicon/linux#5700", "aurora-silicon/linux#5731"]
-why = "Avoid the final worker handoff for two 64 KiB pieces of eligible synchronous verified reads."
+why = "Allow only the mapping task to decrypt the final two eligible 64 KiB pieces inline. Other tasks defer to workers."
 note = "Reuse the final write flag from #5700. Keep worker dispatch outside preemptible task context and for 96 KiB folded tails."
 
 [[carry]]
