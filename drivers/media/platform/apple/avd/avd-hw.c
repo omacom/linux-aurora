@@ -4,6 +4,7 @@
 #include <linux/iopoll.h>
 
 #include "avd.h"
+#include "avd-inst.h"
 #include "avd-regs.h"
 
 /* The plan is to move this to the cm3 */
@@ -104,7 +105,8 @@ void avd_shutdown(struct avd_dev *avd)
 void t8103_configure_stream(struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot)
 {
-	w32(AVD_V3_VP_INSN_FIFO_IOVA + (fifo_idx * 4), addr >> 8);
+	w32(AVD_V3_VP_INSN_FIFO_IOVA + (fifo_idx * 4),
+	    addr >> AVD_LSR_ADDR_SHIFT);
 	w32(AVD_V3_VP_INSN_FIFO_MASK + (fifo_idx * 4), 0);
 	w32(AVD_V3_VP_INSN_FIFO_CACH + (fifo_idx * 4), 0);
 	w32(AVD_V3_VP_INSN_FIFO_XFER + (fifo_idx * 4), 0);
@@ -118,7 +120,8 @@ void t8112_configure_stream(struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot)
 {
 	if (avd->variant->quirks & AVD_QUIRK_LSR) {
-		w32(AVD_V4_VP_INSN_FIFO_IOVA_LO + (fifo_idx * 4), addr >> 8);
+		w32(AVD_V4_VP_INSN_FIFO_IOVA_LO + (fifo_idx * 4),
+		    addr >> AVD_LSR_ADDR_SHIFT);
 	} else {
 		w32(AVD_V4_VP_INSN_FIFO_IOVA_HI + (fifo_idx * 4), addr >> 32);
 		w32(AVD_V4_VP_INSN_FIFO_IOVA_LO + (fifo_idx * 4), addr & 0xffffffff);

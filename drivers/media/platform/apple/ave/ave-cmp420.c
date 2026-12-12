@@ -326,6 +326,8 @@ static bool ave_cmp420_y_coded(const u8 *p, u32 len, u8 mode, u8 *o)
 		bias = ave_cmp420_sget(&b, w);
 	for (u32 k = 1; k < AVE_CMP420_BLOCK; k++)
 		eff[k] = ave_cmp420_residual(&b, w, red, bias, k);
+	if (b.pos > len * 8)
+		return false;
 	ave_cmp420_recon(base, eff, mode & 1, o, 1);
 	return true;
 }
@@ -381,6 +383,8 @@ static bool ave_cmp420_c_coded(const u8 *p, u32 len, u8 meta, u8 *o)
 			if (kind[c] != AVE_CMP420_KIND_CONST)
 				eff[c][k] = ave_cmp420_residual(&b, w[c], red[c],
 								bias[c], k);
+	if (b.pos > len * 8)
+		return false;
 	for (u32 c = 0; c < 2; c++)
 		ave_cmp420_recon(base[c], eff[c], kind[c] == AVE_CMP420_KIND_TREE,
 				 o + c, 2);
@@ -396,13 +400,16 @@ static unsigned int ave_cmp420_y_stile(const u8 *body, const u8 *meta, u8 *out,
 				       struct ave_cmp420_stats *st)
 {
 	unsigned int seen = 0;
+	bool sync = true;
 	u32 off = 0;
 
 	for (u32 i = 0; i < 32; i++) {
 		u8 m = meta[i], *o = out + i * AVE_CMP420_BLOCK;
 		u32 n = (m & 0x1f) + 1;
 
-		if (off + n > AVE_CMP420_Y_BODY) {
+		/* Mode 7 does not carry its payload length in the metadata byte. */
+		if (!sync || (m >> 5) == 7 || off + n > AVE_CMP420_Y_BODY) {
+			sync = false;
 			memset(o, AVE_CMP420_Y_MARK, AVE_CMP420_BLOCK);
 			st->other++;
 			seen |= SEEN_OTHER;
@@ -462,9 +469,9 @@ static unsigned int ave_cmp420_c_ctile(const u8 *body, const u8 *meta, u8 *out,
 		{
 			u32 n = (m & 0x3f) + 1;
 
-			if (off + n > size) {
+			if (!sync || off + n > size) {
 				sync = false;
-			} else if (sync && ave_cmp420_c_coded(body + off, n, m, o)) {
+			} else if (ave_cmp420_c_coded(body + off, n, m, o)) {
 				off += n;
 				st->coded++;
 				seen |= SEEN_RAW;

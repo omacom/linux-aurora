@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Hold the GPU's attached power domain across suspend-to-idle.
+ * Hold the GPU's attached power domain across system sleep when GPU firmware
+ * stays live past genpd's suspend_noirq().
  *
  * When a system sleep does not hand control to platform firmware
  * (!pm_suspend_via_firmware()), the GPU driver leaves its firmware running.
- * genpd would otherwise power the GPU's domain (such as ps_gfx) off in
- * genpd_suspend_noirq(), cutting power under the live coprocessor.
+ * Some backends also keep firmware running across suspend_noirq() during
+ * firmware-driven sleep and defer halting it to the sleep commit hook.
+ * genpd would otherwise power the GPU's domain (such as ps_gfx, or
+ * pmp_report_gfx and its parent ps_gfx) off in genpd_suspend_noirq(), cutting
+ * power under the live coprocessor.
  *
  * Register a temporary GENPD_NOTIFY_PRE_OFF veto notifier on the GPU device's
  * own genpd for the noirq sleep window, matching pcie-apple's consumer-side
@@ -27,6 +31,8 @@
 struct asahi_sleep_pd {
 	struct notifier_block nb;
 	bool active;
+	/* The firmware runs until the commit of a firmware-driven sleep stops it. */
+	bool deep;
 };
 
 /* IRQ-safe domains invoke power notifiers in atomic context. */
@@ -61,12 +67,13 @@ int asahi_sleep_pd_init(struct device *dev)
 	return 0;
 }
 
-int asahi_sleep_pd_suspend_noirq(struct device *dev)
+int asahi_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware)
 {
 	struct asahi_sleep_pd *hold;
 	int ret;
 
-	if (pm_suspend_via_firmware())
+	hold = devres_find(dev, asahi_sleep_pd_release, NULL, NULL);
+	if (pm_suspend_via_firmware() && !hold_firmware && !(hold && hold->deep))
 		return 0;
 
 	/*
@@ -77,13 +84,13 @@ int asahi_sleep_pd_suspend_noirq(struct device *dev)
 	 * directly. For a multi-domain GPU node, genpd_dev_pm_attach() leaves
 	 * dev->pm_domain unset, so dev_pm_genpd_is_on() would return false and
 	 * genpd would power those domains off under live GPU firmware; refuse
-	 * s2idle with -EBUSY rather than failing open.
+	 * sleep with -EBUSY rather than failing open.
 	 */
 	if (!dev->pm_domain) {
 		if (of_count_phandle_with_args(dev->of_node, "power-domains",
 					       "#power-domain-cells") > 1) {
 			dev_warn_once(dev,
-				      "GPU has multiple power domains; s2idle hold only supports a single genpd, refusing s2idle\n");
+				      "GPU has multiple power domains; sleep hold only supports a single genpd, refusing sleep\n");
 			return -EBUSY;
 		}
 		return 0;
@@ -101,7 +108,7 @@ int asahi_sleep_pd_suspend_noirq(struct device *dev)
 
 	ret = dev_pm_genpd_add_notifier(dev, &hold->nb);
 	if (ret == -EEXIST) {
-		dev_warn(dev, "genpd already has a power notifier; refusing s2idle\n");
+		dev_warn(dev, "genpd already has a power notifier; refusing sleep\n");
 		return -EBUSY;
 	}
 	if (ret)
@@ -109,6 +116,23 @@ int asahi_sleep_pd_suspend_noirq(struct device *dev)
 
 	hold->active = true;
 	return 0;
+}
+
+/*
+ * A firmware-driven sleep whose commit stops the firmware, past the last refusal: the
+ * domain stays up under it until then, as across a suspend-to-idle.
+ */
+void asahi_sleep_pd_hold_deep(struct device *dev, bool hold_deep)
+{
+	struct asahi_sleep_pd *hold = devres_find(dev, asahi_sleep_pd_release, NULL, NULL);
+
+	if (hold)
+		hold->deep = hold_deep;
+}
+
+int asahi_sleep_pd_suspend_noirq(struct device *dev)
+{
+	return asahi_sleep_pd_suspend_noirq_hold(dev, false);
 }
 
 int asahi_sleep_pd_resume_noirq(struct device *dev)

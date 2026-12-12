@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/reboot.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
 
@@ -101,6 +102,8 @@ struct cd321x_tbt_test {
 	struct device *dev;
 	unsigned int set_calls;
 	int last_state;
+	/* What the router's sleep_stop answers: the selected sleep powers it off. */
+	bool sleep_powers_off;
 };
 
 static void cd321x_tbt_test_unregister_nodes(void *unused)
@@ -136,6 +139,13 @@ static int cd321x_tbt_test_set(struct typec_thunderbolt_switch_dev *sw,
 	ctx->set_calls++;
 	ctx->last_state = data->state;
 	return 0;
+}
+
+static bool cd321x_tbt_test_sleep_stop(struct typec_thunderbolt_switch_dev *sw)
+{
+	struct cd321x_tbt_test *ctx = kunit_get_current_test()->priv;
+
+	return ctx->sleep_powers_off;
 }
 
 static void cd321x_tbt_test_unregister_switch(void *sw)
@@ -250,13 +260,16 @@ static struct cd321x *cd321x_tbt_test_late_port(struct kunit *test)
 	return cd;
 }
 
-static void cd321x_tbt_test_add_router(struct kunit *test,
-				       const struct software_node *node)
+static void cd321x_tbt_test_add_router_ordered(struct kunit *test,
+					       const struct software_node *node,
+					       bool pd_ordered_stop)
 {
 	struct typec_thunderbolt_switch_desc desc = {
 		.fwnode = software_node_fwnode(node),
 		.set = cd321x_tbt_test_set,
 		.name = node->name,
+		.pd_ordered_stop = pd_ordered_stop,
+		.sleep_stop = cd321x_tbt_test_sleep_stop,
 	};
 	struct typec_thunderbolt_switch_dev *sw_dev;
 	struct device *router;
@@ -269,6 +282,12 @@ static void cd321x_tbt_test_add_router(struct kunit *test,
 	ret = kunit_add_action_or_reset(test, cd321x_tbt_test_unregister_switch,
 					sw_dev);
 	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
+static void cd321x_tbt_test_add_router(struct kunit *test,
+				       const struct software_node *node)
+{
+	cd321x_tbt_test_add_router_ordered(test, node, false);
 }
 
 /* A router that registers after the port gave up is taken; the cable is reread. */
@@ -379,7 +398,7 @@ static void cd321x_tbt_router_rebinds_test(struct kunit *test)
 }
 
 /* A port with a live router, as the cable events find it. */
-static struct cd321x *cd321x_tbt_test_live_port(struct kunit *test)
+static struct cd321x *cd321x_tbt_test_port(struct kunit *test, bool pd_ordered_stop)
 {
 	struct cd321x *cd = cd321x_tbt_test_late_port(test);
 	int ret;
@@ -387,12 +406,17 @@ static struct cd321x *cd321x_tbt_test_live_port(struct kunit *test)
 	ret = cd321x_tbt_watch_late(cd, software_node_fwnode(&cd321x_test_connector));
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	flush_work(&cd->tbt_attach_work);
-	cd321x_tbt_test_add_router(test, &cd321x_test_router);
+	cd321x_tbt_test_add_router_ordered(test, &cd321x_test_router, pd_ordered_stop);
 	flush_work(&cd->tbt_attach_work);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cd->tbt_switch);
 	scoped_guard(mutex, &cd->tps.lock)
 		cd->pm.phase = CD321X_PM_RUNNING;
 	return cd;
+}
+
+static struct cd321x *cd321x_tbt_test_live_port(struct kunit *test)
+{
+	return cd321x_tbt_test_port(test, false);
 }
 
 /* A reboot closes the router's session at once and keeps cable events away. */
@@ -419,6 +443,111 @@ static void cd321x_tbt_reboot_other_action_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cd321x_pm_can_update(&cd->pm));
 }
 
+/* A router that stops on its own is not stopped by the port before sleep. */
+static void cd321x_tbt_sleep_router_stops_itself_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_live_port(test);
+
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
+/* A router that asks for it is put to sleep by the port and woken after. */
+static void cd321x_tbt_sleep_router_ordered_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	/* Deep sleep: the router's domains go away. */
+	ctx->sleep_powers_off = true;
+
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_SLEEP);
+	/* The port is gated for sleep; there is no controller to reread after it. */
+	scoped_guard(mutex, &cd->tps.lock) {
+		KUNIT_EXPECT_EQ(test, cd->pm.phase, CD321X_PM_PREPARED);
+		cd->pm.phase = CD321X_PM_INITIALIZING;
+	}
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+}
+
+/*
+ * s2idle and freeze keep an ordered router up: the port leaves it alone, so a
+ * dock's tunnels cannot refuse the sleep, and nothing is owed after it.
+ */
+static void cd321x_tbt_sleep_router_kept_up_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	ctx->sleep_powers_off = false;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+	KUNIT_EXPECT_FALSE(test, cd->session_pm_armed);
+	scoped_guard(mutex, &cd->tps.lock)
+		KUNIT_EXPECT_EQ(test, cd->pm.phase, CD321X_PM_RUNNING);
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
+/* The answer is asked at every PM_SUSPEND_PREPARE: s2idle, then deep, then s2idle. */
+static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
+{
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct cd321x *cd = cd321x_tbt_test_port(test, true);
+
+	ctx->sleep_powers_off = false;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+
+	ctx->sleep_powers_off = true;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_SLEEP);
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_INITIALIZING;
+	cd321x_session_pm(&cd->session_pm, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+	KUNIT_EXPECT_EQ(test, ctx->last_state, TYPEC_THUNDERBOLT_SWITCH_WAKE);
+
+	ctx->sleep_powers_off = false;
+	scoped_guard(mutex, &cd->tps.lock)
+		cd->pm.phase = CD321X_PM_RUNNING;
+	KUNIT_EXPECT_EQ(test, cd321x_session_pm(&cd->session_pm, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
+}
+
+/* A plain TPS6598x has no struct cd321x around it: its shutdown has no USB4 session to stop. */
+static void cd321x_tbt_shutdown_plain_port_test(struct kunit *test)
+{
+	static const struct tipd_data plain = {
+		.tps_struct_size = sizeof(struct tps6598x),
+	};
+	struct cd321x_tbt_test *ctx = test->priv;
+	struct tps6598x *tps = kunit_kzalloc(test, sizeof(*tps), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tps);
+	tps->data = &plain;
+	mutex_init(&tps->lock);
+	tipd_shutdown_usb4(tps);
+	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
+}
+
 static struct kunit_case cd321x_tbt_cases[] = {
 	KUNIT_CASE(cd321x_tbt_no_router_test),
 	KUNIT_CASE(cd321x_tbt_router_bound_test),
@@ -430,6 +559,11 @@ static struct kunit_case cd321x_tbt_cases[] = {
 	KUNIT_CASE(cd321x_tbt_router_rebinds_test),
 	KUNIT_CASE(cd321x_tbt_reboot_closes_session_test),
 	KUNIT_CASE(cd321x_tbt_reboot_other_action_test),
+	KUNIT_CASE(cd321x_tbt_sleep_router_stops_itself_test),
+	KUNIT_CASE(cd321x_tbt_sleep_router_ordered_test),
+	KUNIT_CASE(cd321x_tbt_sleep_router_kept_up_test),
+	KUNIT_CASE(cd321x_tbt_sleep_follows_selected_state_test),
+	KUNIT_CASE(cd321x_tbt_shutdown_plain_port_test),
 	{}
 };
 

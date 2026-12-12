@@ -32,10 +32,13 @@ PRELUDE = r'''
 #define AVD_H_
 #define AVD_QUEUE_H_
 #define AVD_MAX_FRAMES 16
+#define AVD_MAX_REFS 16
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
 #define AVD_FRAME_TIMEOUT 2000
 #define AVD_RECOVER_GAP_MS 20
+#define AVD_STORM_MAX 2
+#define AVD_STORM_WINDOW 60000
 #define msecs_to_jiffies(x) (x)
 #define AVD_CTX_MAX_HW_ERRORS 1
 #define AVD_PROGRAM_SIZE 4096
@@ -44,6 +47,7 @@ PRELUDE = r'''
 #define dma_rmb() ((void)0)
 #define system_dfl_wq NULL
 #define time_before(a,b) ((long)((a)-(b))<0)
+#define time_after(a,b) time_before(b,a)
 #define WRITE_ONCE(a,b) ((a)=(b))
 #define READ_ONCE(v) (v)
 #define max(a,b) ((a)>(b)?(a):(b))
@@ -55,12 +59,15 @@ static bool warn_on(bool v) { assert(!v);return v; }
 #define mutex_lock(l) ((void)(l))
 #define mutex_unlock(l) ((void)(l))
 #define dev_err(d,...) ((void)(d))
+#define dev_warn(d,...) ((void)(d))
 static unsigned long jiffies=1;
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
 struct work_struct { int unused; };
-struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done;
- struct { struct { void *req; } req_obj; } vb2_buf;
+struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done; enum vb2_buffer_state result;
+ struct { struct { void *req; } req_obj; bool h264_intra; } vb2_buf;
 };
+#define vb2_to_avd_decoded_buf(b) (b)
+#define V4L2_PIX_FMT_H264_SLICE 1
 struct avd_ctx;
 struct avd_dev;
 struct avd_buf { void *cpu; size_t size; };
@@ -86,7 +93,7 @@ struct avd_coded_fmt_ops {
  int (*run)(struct avd_ctx *);
  void (*done)(struct avd_ctx *,struct vb2_v4l2_buffer *,struct vb2_v4l2_buffer *,enum vb2_buffer_state);
 };
-struct format { const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; };
+struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; };
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
@@ -94,6 +101,7 @@ struct avd_ctx {
  bool session_started; u64 session_generation;
  u32 width,height;
  int ctrl_hdl;
+ struct avd_ctx *queue_node;
 };
 struct avd_variant { size_t fp_size; };
 struct avd_backend_ops {
@@ -104,17 +112,20 @@ struct avd_dev {
  const struct avd_variant *variant;
  const struct avd_backend_ops *backend; u64 fw_generation;
  struct avd_frame frames[AVD_MAX_FRAMES]; struct avd_buf *frame_fp[AVD_MAX_FRAMES];
- struct avd_ctx *deferred_ctx; struct avd_frame *building;
+ struct avd_ctx *deferred_ctx, *contexts, *compat_active; struct avd_frame *building;
  unsigned int inflight; u64 frame_seq; bool compat_held,stopping,faulted;
- unsigned long rest_until,last_recover; unsigned int storm_count;
+ unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
- int queue_lock,queue_mutex,queue_work; void *dev,*m2m_dev;
+ struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;
 };
+#define list_for_each_entry(item, head, link) \
+ for ((item) = *(head); (item); (item) = (item)->link)
 static struct avd_ctx *running;
 static unsigned int finishes,raw_finishes,pm_refs;
 static int prepare_result,pm_error,send_result,wake_error;
 static unsigned int wakes,irq_enables;
 static int avd_pm_recover(struct avd_dev *d) { assert(pm_refs);assert(!d->last_recover||jiffies-d->last_recover>=20);wakes++;return wake_error; }
+static int avd_pm_park(struct avd_dev *d) { return avd_pm_recover(d); }
 static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }
 static u32 send_tags[64];static unsigned int send_count;
 static unsigned int capacity=1;
@@ -139,7 +150,10 @@ static void __attribute__((unused)) v4l2_m2m_job_finish(void *d,struct fake_m2m 
  raw_finishes++; finish(m);
 }
 static void v4l2_m2m_buf_done(struct vb2_v4l2_buffer *b,enum vb2_buffer_state s)
-{ (void)s; assert(b && !b->done); b->done++; }
+{ assert(b && !b->done); b->done++; b->result=s; }
+struct vb2_queue { unsigned int type; struct avd_ctx *ctx; };
+#define V4L2_TYPE_IS_OUTPUT(type) ((type) == 1)
+static struct avd_ctx *vb2_get_drv_priv(struct vb2_queue *vq) { return vq->ctx; }
 static void v4l2_m2m_buf_copy_metadata(void *s,void *d) { (void)s;(void)d; }
 static void v4l2_ctrl_request_complete(void *r,void *h) { (void)r;(void)h; }
 static int v4l2_ctrl_request_setup(void *r,void *h) { (void)r;(void)h; return 0; }
@@ -149,6 +163,8 @@ static int pm_runtime_resume_and_get(void *d) { (void)d; if(pm_error)return pm_e
 static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
 static void avd_pm_queue_changed(struct avd_dev *d) { (void)d; }
+static void avd_frame_put_refs(struct avd_frame *f) { (void)f; }
+static bool avd_dst_reuse_waits(struct avd_ctx *c, struct vb2_v4l2_buffer *b) { (void)c; (void)b; return false; }
 static unsigned int perf_starts,perf_idles;
 static const void *last_perf_stream;
 static u32 last_perf_width,last_perf_height;
@@ -178,6 +194,16 @@ static int codec_run(struct avd_ctx *c) {
 }
 '''
 
+WORKER_BOUNDARY = r'''
+#define to_delayed_work(work) (work)
+#define AVD_RETRY_DELAY 1
+#define min(a,b) ((a)<(b)?(a):(b))
+#define time_after(a,b) time_before(b,a)
+#define avd_qfw_debug(d,f,msg) ((void)(f))
+#define schedule_work(work) abort()
+#define v4l2_m2m_try_schedule(ctx) abort()
+'''
+
 MAIN = r'''
 static void submit(struct avd_ctx *c) { assert(!running);running=c;core.curr_ctx=c->fh.m2m_ctx;avd_queue_submit_work(&c->submit_work); }
 static struct avd_frame *owned(struct avd_dev *d,struct avd_ctx *c) {
@@ -187,11 +213,58 @@ static struct avd_frame *owned(struct avd_dev *d,struct avd_ctx *c) {
 static void complete(struct avd_dev *d,struct avd_ctx *c,int status) {
  struct avd_frame *f=owned(d,c);assert(f);f->state=AVD_FRAME_DONE;f->status=status;avd_retire(d);
 }
+static void check_held_reset(void)
+{
+ static const struct avd_backend_ops backend={.submit=transport_submit};
+ static const struct avd_coded_fmt_ops ops={.run=codec_run};
+ static const struct format fmt={.ops=&ops};
+ struct avd_dev d={.m2m_dev=&core,.backend=&backend};
+ struct fake_m2m m={.out_q_ctx.q.subsystem_flags=VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF};
+ struct avd_ctx c={.dev=&d,.fh.m2m_ctx=&m,.coded_fmt_desc=&fmt,.session_started=true};
+ struct avd_buf programs[2]={};
+ struct vb2_v4l2_buffer previous_src={},previous_dst={},next_dst={};
+ struct vb2_v4l2_buffer next_src={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF};
+ struct vb2_v4l2_buffer fresh_src={},fresh_dst={};
+ struct vb2_queue capture={.ctx=&c};
+ unsigned int completed_before=finishes;
+
+ d.contexts=&c;
+ m.ctx=&c;
+ m.priv=&c;
+ for (unsigned int i=0;i<2;i++) {
+  d.frames[i].idx=i;
+  d.frames[i].prog=&programs[i];
+ }
+ capacity=2;
+ wake_error=0;
+ m.src=&previous_src;m.dst=&previous_dst;submit(&c);
+ m.src=&next_src;m.dst=&next_dst;submit(&c);
+ assert(d.inflight==2&&pm_refs==2&&d.frames[1].state==AVD_FRAME_DONE);
+ assert(!next_src.done&&!next_dst.done);
+ avd_reset_queue(&d,-ETIMEDOUT);
+ avd_retire(&d);
+ assert(previous_src.done==1&&previous_src.result==VB2_BUF_STATE_ERROR);
+ assert(previous_dst.done==1&&previous_dst.result==VB2_BUF_STATE_ERROR);
+ assert(next_src.done==1&&next_src.result==VB2_BUF_STATE_DONE);
+ assert(!next_dst.done&&next_dst.is_held&&m.dst==&next_dst);
+ assert(!running&&!d.inflight&&!pm_refs&&finishes==completed_before+2);
+ assert(c.broken&&!c.session_started);
+ avd_m2m_queue_cleanup(&capture,VB2_BUF_STATE_ERROR);
+ assert(next_dst.done==1&&next_dst.result==VB2_BUF_STATE_ERROR&&!m.dst);
+ /* STREAMON supplies a fresh codec context and an unused CAPTURE buffer. */
+ c.broken=false;c.hw_errors=0;
+ m.src=&fresh_src;m.dst=&fresh_dst;submit(&c);complete(&d,&c,0);
+ assert(fresh_src.done==1&&fresh_src.result==VB2_BUF_STATE_DONE);
+ assert(fresh_dst.done==1&&fresh_dst.result==VB2_BUF_STATE_DONE);
+ assert(!running&&!d.inflight&&!pm_refs&&finishes==completed_before+3);
+ puts("PASS: firmware reset preserves accepted HOLD slice through capture cleanup and restart");
+}
+
 int main(void) {
  static const struct avd_backend_ops backend={.submit=transport_submit};
  struct avd_dev d={.m2m_dev=&core,.backend=&backend};struct avd_buf programs[16]={};
  static const struct avd_coded_fmt_ops ops={.run=codec_run};
- static const struct format fmt={.ops=&ops};
+ static const struct format fmt={.ops=&ops,.fourcc=V4L2_PIX_FMT_H264_SLICE};
  struct fake_m2m m[2]={};struct avd_ctx c[2]={};
  struct vb2_v4l2_buffer src[24]={},dst[24]={};
  for(unsigned int i=0;i<16;i++){d.frames[i].idx=i;d.frames[i].prog=&programs[i];}
@@ -214,16 +287,19 @@ int main(void) {
  /* A held intermediate slice returns only OUTPUT and keeps CAPTURE. */
  src[3].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
  m[0].src=&src[3];m[0].dst=&dst[3];submit(&c[0]);
+ avd_retire(&d);
  assert(!d.inflight&&!running&&src[3].done&&!dst[3].done&&dst[3].is_held);
  src[13].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;m[0].src=&src[13];submit(&c[0]);
+ avd_retire(&d);
  assert(!d.inflight&&!running&&src[13].done&&!dst[3].done&&dst[3].is_held);
  m[0].src=&src[4];submit(&c[0]);
  assert(!running&&!src[4].done&&!dst[3].done&&!dst[3].is_held);
  complete(&d,&c[0],0);assert(src[4].done&&dst[3].done);
  /* Final-slice prepare failures detach early and retire buffers with error. */
+ dst[5].vb2_buf.h264_intra=true;
  prepare_result=-EINVAL;m[0].src=&src[5];m[0].dst=&dst[5];submit(&c[0]);
  assert(!running&&!src[5].done&&!dst[5].done);avd_retire(&d);
- assert(src[5].done&&dst[5].done);
+ assert(src[5].done&&dst[5].done&&!dst[5].vb2_buf.h264_intra);
  c[0].broken=false;prepare_result=0;
  /* A rejected intermediate slice retains CAPTURE until its final/error slice. */
  struct vb2_v4l2_buffer rejected={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},
@@ -252,6 +328,42 @@ int main(void) {
  assert(d.inflight==2&&!running&&!src[9].done&&!dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[9].done&&dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[10].done&&dst[10].done&&!d.inflight&&!pm_refs&&!raw_finishes);
+ /* The first slice of the next picture cannot pass the previous final slice. */
+ {
+  struct vb2_v4l2_buffer previous_src={},previous_dst={},next_dst={};
+  struct vb2_v4l2_buffer next_src={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},last_src={};
+  unsigned int sent_before=send_count;
+
+  m[0].src=&previous_src;m[0].dst=&previous_dst;submit(&c[0]);
+  struct avd_frame *previous=owned(&d,&c[0]);assert(previous);
+  m[0].src=&next_src;m[0].dst=&next_dst;submit(&c[0]);
+  avd_retire(&d);
+  assert(!next_src.done);
+  assert(running==&c[0]&&d.inflight==2&&send_count==sent_before+1);
+  assert(!previous_src.done&&!previous_dst.done&&!next_src.done&&!next_dst.done);
+  previous->state=AVD_FRAME_DONE;avd_retire(&d);
+  assert(previous_src.done&&previous_dst.done&&next_src.done&&!next_dst.done);
+  assert(next_dst.is_held&&!running&&!d.inflight&&!pm_refs);
+  m[0].src=&last_src;submit(&c[0]);complete(&d,&c[0],0);
+  assert(last_src.done&&next_dst.done&&!d.inflight&&!pm_refs);
+  puts("PASS: held OUTPUT waits for the previous picture in the same stream");
+ }
+ /* The inbox opens after an earlier picture fails in the same stream. */
+ struct vb2_v4l2_buffer isrc = {}, idst = {}, bsrc = {}, bdst = {};
+ m[0].src = &isrc; m[0].dst = &idst; submit(&c[0]);
+ send_result = -EBUSY;
+ m[0].src = &bsrc; m[0].dst = &bdst; submit(&c[0]);
+ assert(d.frames[1].state == AVD_FRAME_RESERVED && pm_refs == 2);
+ assert(avd_slot_complete(&d.frames[0], d.frames[0].tag, -EINVAL));
+ unsigned int before_retry = send_count;
+ send_result = 0;
+ avd_queue_worker(&d.queue_work);
+ assert(c[0].broken && send_count == before_retry && !d.inflight && !pm_refs);
+ assert(d.frames[1].state == AVD_FRAME_FREE && d.frames[1].status == -ECANCELED);
+ assert(isrc.done && idst.done && bsrc.done && bdst.done);
+ assert(bsrc.result == VB2_BUF_STATE_ERROR && bdst.result == VB2_BUF_STATE_ERROR);
+ c[0].broken = false;
+ puts("PASS: broken stream retires its reserved picture without another submit");
  /* Each probed multislice picture submits exactly once after its last slice. */
  const unsigned int pictures[] = {1,3,4,9,10,12,20};
  for(unsigned int p=0;p<sizeof(pictures)/sizeof(pictures[0]);p++) {
@@ -262,6 +374,7 @@ int main(void) {
    bool last=slice+1==pictures[p];
    picture_src[slice].flags=last?0:V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
    m[0].src=&picture_src[slice];submit(&c[0]);
+   avd_retire(&d);
    assert(!running&&!picture_dst.done);
    if(!last) assert(picture_src[slice].done&&picture_dst.is_held&&send_count==sent_before);
    else assert(!picture_src[slice].done&&!picture_dst.is_held&&send_count==sent_before+1);
@@ -319,6 +432,7 @@ int main(void) {
   complete(&d,&c[1],0);assert(perf_idles==old_idles+1&&!d.inflight&&!pm_refs);
   perf_src[2].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
   m[0].src=&perf_src[2];m[0].dst=&perf_dst[2];submit(&c[0]);
+  avd_retire(&d);
   assert(perf_starts==2&&perf_idles==old_idles+2&&!d.inflight&&!pm_refs);
   m[0].dst=NULL;
   d.pm.perf_ops=NULL;
@@ -327,6 +441,7 @@ int main(void) {
  d.rest_until=jiffies;wake_error=-EIO;m[0].src=&src[19];m[0].dst=&dst[19];
  unsigned int old_sent=send_count;submit(&c[0]);assert(d.faulted&&irq_enables==1&&send_count==old_sent);
  avd_retire(&d);assert(!running&&!pm_refs&&src[19].done&&dst[19].done);
+ check_held_reset();
  puts("PASS: production dispatch/retire: rest/wake, final/held slices, two contexts, capacity retry, prepare/PM/abort errors, exactly-once job_finish");
 }
 '''
@@ -450,11 +565,14 @@ def main():
                     function(CORE.read_text(), 'v4l2_m2m_job_finish_detach') +
                     function(CORE.read_text(), 'v4l2_m2m_buf_done_and_job_finish') +
                     function(legacy, 'avd_job_finish_no_pm') + function(legacy, 'avd_job_finish') +
+                    function(legacy, 'avd_m2m_queue_cleanup') +
+                    function(source, 'avd_reset_queue') +
                     function(source, 'avd_send_frame') +
                     function(source, 'avd_retire') +
                     function(source, 'avd_active_stream_stats') +
                     function(source, 'avd_queue_submit_work') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
+                    WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',

@@ -27,6 +27,7 @@ use crate::{
     module::this_module,
     prelude::*,
     seq_file::SeqFile,
+    sync::poll::PollTable,
     types::{
         ForeignOwnable,
         Opaque, //
@@ -160,6 +161,19 @@ pub trait MiscDevice: Sized {
 
     /// Write to this miscdevice.
     fn write_iter(_kiocb: Kiocb<'_, Self::Ptr>, _iov: &mut IovIterSource<'_>) -> Result<usize> {
+        build_error!(VTABLE_DEFAULT_ERROR)
+    }
+
+    /// Poll this miscdevice.
+    ///
+    /// Registers the wait queues that signal a change with `table` (see
+    /// [`PollTable::register_wait`]) and returns the poll events, such as
+    /// [`bindings::POLLIN`], that are ready now.
+    fn poll(
+        _device: <Self::Ptr as ForeignOwnable>::Borrowed<'_>,
+        _file: &File,
+        _table: &PollTable<'_>,
+    ) -> u32 {
         build_error!(VTABLE_DEFAULT_ERROR)
     }
 
@@ -337,6 +351,29 @@ impl<T: MiscDevice> MiscdeviceVTable<T> {
     /// # Safety
     ///
     /// `file` must be a valid file that is associated with a `MiscDeviceRegistration<T>`.
+    /// `table` must be null or a valid `poll_table` for the duration of the call.
+    unsafe extern "C" fn poll(
+        file: *mut bindings::file,
+        table: *mut bindings::poll_table,
+    ) -> bindings::__poll_t {
+        // SAFETY: The poll call of a file can access the private data.
+        let private = unsafe { (*file).private_data };
+        // SAFETY: Poll calls can borrow the private data of the file.
+        let device = unsafe { <T::Ptr as ForeignOwnable>::borrow(private) };
+
+        // SAFETY:
+        // * The file is valid for the duration of this call.
+        // * There is no active fdget_pos region on the file on this thread.
+        let file = unsafe { File::from_raw_file(file) };
+        // SAFETY: The caller provides a null or valid `poll_table` for the duration of the call.
+        let table = unsafe { PollTable::from_raw(table) };
+
+        T::poll(device, file, &table)
+    }
+
+    /// # Safety
+    ///
+    /// `file` must be a valid file that is associated with a `MiscDeviceRegistration<T>`.
     unsafe extern "C" fn ioctl(file: *mut bindings::file, cmd: c_uint, arg: c_ulong) -> c_long {
         // SAFETY: The ioctl call of a file can access the private data.
         let private = unsafe { (*file).private_data };
@@ -413,6 +450,7 @@ impl<T: MiscDevice> MiscdeviceVTable<T> {
         } else {
             None
         },
+        poll: if T::HAS_POLL { Some(Self::poll) } else { None },
         unlocked_ioctl: if T::HAS_IOCTL {
             Some(Self::ioctl)
         } else {

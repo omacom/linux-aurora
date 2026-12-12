@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Load one H16G or H17 HWX through the ABI 3 accel node and run cases.
+"""Load one H15, H16G or H17 HWX through the ABI 3 accel node and run cases.
 
 The program is loaded once. Each --case names the input files, one per
 input surface in the order H16_LOAD reports, and optionally the expected
@@ -30,7 +30,9 @@ KSFT_PASS, KSFT_FAIL, KSFT_SKIP = 0, 1, 4
 
 DRM_COMMAND_BASE = 0x40
 DRM_ANE_ABI_V3 = 3
-CHIPS = (16, 17)
+CHIPS = (15, 16, 17)
+HWX_MAGIC = 0xbeefface
+SUBTYPE_CHIP = {6: 15, 7: 16, 9: 17}
 SECTIONS = (
     (1, "generic.bin"),
     (2, "operation.bin"),
@@ -62,12 +64,22 @@ def load_module(name, file):
     return module
 
 
-def find_device(explicit):
+def hwx_chip(hwx):
+    if len(hwx) < 12 or struct.unpack_from("<I", hwx, 0)[0] != HWX_MAGIC:
+        return None
+    return SUBTYPE_CHIP.get(struct.unpack_from("<I", hwx, 8)[0])
+
+
+def find_device(explicit, chips=CHIPS, errors=None):
     candidates = [explicit] if explicit else sorted(glob.glob("/dev/accel/accel*"))
     for path in candidates:
         try:
             fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
-        except OSError:
+        except OSError as e:
+            # During discovery an unopenable node may belong to another
+            # accel driver; only report it when the caller named the node.
+            if explicit and errors is not None:
+                errors.append(f"open({path}): {e.strerror} (errno {e.errno})")
             continue
         caps = bytearray(GET_CAPS.size)
         try:
@@ -76,8 +88,11 @@ def find_device(explicit):
             os.close(fd)
             continue
         _, _, abi, chip, _, _, _, _ = GET_CAPS.unpack(caps)
-        if abi == DRM_ANE_ABI_V3 and chip in CHIPS:
+        if abi == DRM_ANE_ABI_V3 and chip in chips:
             return path, fd, chip
+        if explicit and errors is not None and abi == DRM_ANE_ABI_V3:
+            want = "/".join(f"H{c}" for c in chips)
+            errors.append(f"{path}: H{chip} accel node does not match {want} program")
         os.close(fd)
     return None, None, None
 
@@ -130,9 +145,17 @@ def main():
         sections = list(zip((kind for kind, _ in SECTIONS), built))
         print(f"sections built: buffer IDs {ids}, BAR refs {refs}, tasks {tasks}")
 
-    path, fd, chip = find_device(args.device)
+    target = hwx_chip(hwx)
+    chips = (target,) if target is not None else CHIPS
+    errors = []
+    path, fd, chip = find_device(args.device, chips=chips, errors=errors)
+    if fd is None and errors:
+        for error in errors:
+            print(f"FAIL: {error}")
+        return KSFT_FAIL
     if fd is None:
-        print("SKIP: no ABI 3 accel node (program stage not reached)")
+        want = f"H{target} " if target is not None else ""
+        print(f"SKIP: no ABI 3 {want}accel node (program stage not reached)")
         return KSFT_SKIP
     print(f"device {path}, H{chip}")
 

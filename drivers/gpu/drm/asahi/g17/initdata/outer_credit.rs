@@ -74,10 +74,46 @@ impl Credits {
         let index = usize::from(priority);
         let counter = self.reserved.get(index).ok_or(EINVAL)?;
         let seen = (u64::from(cursors[0]) << 32) | u64::from(cursors[1]);
-        self.consumers[index].compare_exchange(u64::MAX, seen, Ordering::AcqRel, Ordering::Acquire).ok();
+        if self.consumers[index].load(Ordering::Relaxed) == u64::MAX {
+            self.consumers[index]
+                .compare_exchange(u64::MAX, seen, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
+        }
         if self.capacity(priority, cursors)? < count { return Err(EBUSY); }
         counter.fetch_add(count, Ordering::AcqRel);
         Ok(OuterClaim { domain: self.clone(), priority: index, remaining: count })
+    }
+
+    /// Checks capacity for a direct M5 publication whose caller holds `Port::m5_outer`
+    /// continuously until it advances the outer ring producer. Because no other reservation,
+    /// scope or publication can run while `m5_outer` is held, no `OuterClaim` or `reserved[]`
+    /// round-trip is needed.
+    pub(crate) fn check_direct_locked(
+        &self,
+        priority: u8,
+        count: u32,
+        cursors: [u32; 3],
+    ) -> Result {
+        if count == 0 || count >= WORK_RING_SLOTS {
+            return Err(EINVAL);
+        }
+        if self.scoped.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        let index = usize::from(priority);
+        if index >= PRIORITIES {
+            return Err(EINVAL);
+        }
+        if self.consumers[index].load(Ordering::Relaxed) == u64::MAX {
+            let seen = (u64::from(cursors[0]) << 32) | u64::from(cursors[1]);
+            self.consumers[index]
+                .compare_exchange(u64::MAX, seen, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
+        }
+        if self.capacity(priority, cursors)? < count {
+            return Err(EBUSY);
+        }
+        Ok(())
     }
 
     /// Consumes one reserved slot for a direct M5 publication without touching
@@ -261,5 +297,32 @@ mod tests {
         drop(queued_compute);
         drop(queued_render);
         assert_eq!(credits.capacity(2, wrapped).unwrap(), n - 1);
+    }
+
+    #[test]
+    fn direct_locked_check_respects_capacity_scope_and_seeds_consumers() {
+        let credits = Credits::new().unwrap();
+        let n = WORK_RING_SLOTS;
+        let cursors = [3, 3, 4];
+        let avail = free(cursors).unwrap();
+        assert_eq!(avail, n - 2);
+
+        // First direct check seeds consumers[] lazily without bumping reserved[].
+        credits.check_direct_locked(1, 2, cursors).unwrap();
+        assert_eq!(credits.capacity(1, cursors).unwrap(), avail);
+        assert!(credits.progressed(1, [4, 4, 4]).unwrap());
+
+        // Respects existing reserved claims at the boundary.
+        let mut held = credits.reserve(1, avail - 1, cursors).unwrap();
+        assert_eq!(credits.check_direct_locked(1, 2, cursors).err(), Some(EBUSY));
+        credits.check_direct_locked(1, 1, cursors).unwrap();
+
+        // Refuses while an OuterScope is active.
+        {
+            let _scope = credits.scope(&mut held).unwrap();
+            assert_eq!(credits.check_direct_locked(1, 1, cursors).err(), Some(EBUSY));
+        }
+        drop(held);
+        credits.check_direct_locked(1, 2, cursors).unwrap();
     }
 }

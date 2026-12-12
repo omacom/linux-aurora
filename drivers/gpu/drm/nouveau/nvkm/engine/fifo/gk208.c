@@ -40,6 +40,7 @@ gk208_runq = {
 	.intr = gk104_runq_intr,
 	.intr_0_names = gk104_runq_intr_0_names,
 	.idle = gk104_runq_idle,
+	.busy = gk104_runq_busy,
 };
 
 static int

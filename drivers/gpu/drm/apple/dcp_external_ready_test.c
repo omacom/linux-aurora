@@ -412,6 +412,101 @@ static void ready_other_link_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ready_probe_lists_180(test, t));
 }
 
+struct ready_notify_ctx {
+	struct ready_test *t;
+	struct apple_connector connector;
+	atomic_t hotplugs;
+};
+
+static void ready_notify_hotplug(struct work_struct *work)
+{
+	struct ready_notify_ctx *ctx = container_of(work, struct ready_notify_ctx,
+						    connector.hotplug_wq);
+
+	atomic_inc(&ctx->hotplugs);
+}
+
+static void ready_notify_cleanup(void *data)
+{
+	struct apple_connector *con = data;
+
+	cancel_work_sync(&con->hotplug_wq);
+}
+
+static struct ready_notify_ctx *ready_notify_init(struct kunit *test)
+{
+	struct ready_notify_ctx *ctx;
+	struct ready_test *t = ready_init(test);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->t = t;
+	ctx->connector = *t->con;
+	t->con = &ctx->connector;
+	t->dcp->connector = t->con;
+	t->con->base.registration_state = DRM_CONNECTOR_REGISTERED;
+	INIT_WORK(&t->con->hotplug_wq, ready_notify_hotplug);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ready_notify_cleanup, t->con), 0);
+	return ctx;
+}
+
+/*
+ * A firmware announcement arriving while presentation is paused and after any
+ * announce hold has ended must still schedule a 180 Hz re-probe when all other
+ * proof inputs are already present, and stay silent without 180 Hz proof.
+ */
+static void ready_paused_announce_notifies_test(struct kunit *test)
+{
+	struct ready_notify_ctx *ctx = ready_notify_init(test);
+	struct ready_test *t = ctx->t;
+	struct apple_dcp *dcp = t->dcp;
+
+	dcp->typec_generation++;
+	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, false);
+	ready_catalogue(t, 2);
+	ready_service(t);
+	ready_link(t, 0x1e, 2);
+	flush_work(&t->con->hotplug_wq);
+	KUNIT_ASSERT_EQ(test, atomic_read(&ctx->hotplugs), 0);
+
+	dcp->announce.holding = false;
+	dcp_firmware_metadata_announced(dcp);
+	flush_work(&t->con->hotplug_wq);
+	KUNIT_EXPECT_TRUE(test, dcp->metadata.epoch.connected);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->hotplugs), 1);
+
+	/* Without a valid 180 Hz link proof, paused announce stays silent. */
+	dcp_180hz_invalidate(dcp);
+	dcp->metadata.epoch.connected = false;
+	dcp_firmware_metadata_announced(dcp);
+	flush_work(&t->con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->hotplugs), 1);
+}
+
+/*
+ * Link config completing before dptxport[0].connected transitions true cannot
+ * notify early; notifying once port 0 connects queues the re-probe.
+ */
+static void ready_late_dptx_connect_notifies_test(struct kunit *test)
+{
+	struct ready_notify_ctx *ctx = ready_notify_init(test);
+	struct ready_test *t = ctx->t;
+	struct apple_dcp *dcp = t->dcp;
+
+	dcp->dptxport[0].connected = false;
+	ready_catalogue(t, 2);
+	ready_service(t);
+	ready_announce(t);
+	ready_link(t, 0x1e, 2);
+	flush_work(&t->con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->hotplugs), 0);
+
+	dcp->dptxport[0].connected = true;
+	dcp_180hz_notify(dcp);
+	flush_work(&t->con->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->hotplugs), 1);
+}
+
 static struct kunit_case ready_cases[] = {
 	KUNIT_CASE(ready_complete_test),
 	KUNIT_CASE(ready_any_order_test),
@@ -420,6 +515,8 @@ static struct kunit_case ready_cases[] = {
 	KUNIT_CASE(ready_downstream_loss_test),
 	KUNIT_CASE(ready_ordinary_catalogue_test),
 	KUNIT_CASE(ready_other_link_test),
+	KUNIT_CASE(ready_paused_announce_notifies_test),
+	KUNIT_CASE(ready_late_dptx_connect_notifies_test),
 	{}
 };
 

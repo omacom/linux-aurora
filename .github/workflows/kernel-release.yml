@@ -37,10 +37,10 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/kernel-release.yml'
+      - '.github/ci/gcp-pr.sh'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
-      - '.github/scripts/kernel-smoke-qemu.sh'
-      - '.github/scripts/kernel-smoke-expected.txt'
+      - '.github/scripts/kernel-smoke-*'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
     - cron: '30 15 * * *'
@@ -51,6 +51,24 @@ on:
         type: choice
         options: [none, edge, nightly]
         default: none
+      build_runner:
+        description: 'Use the GCP builder for a build-only dispatch from an approved ref'
+        type: choice
+        options: [auto, gcp]
+        default: auto
+      pr_number:
+        description: 'Internal PR number for build-only CI'
+        type: string
+      pr_head:
+        description: 'Exact internal PR head SHA'
+        type: string
+      pr_checkout:
+        description: 'Revision selected by the PR check'
+        type: string
+
+      pr_source_run:
+        description: 'GitHub workflow run for the originating PR check'
+        type: string
 
 permissions:
   contents: read
@@ -58,8 +76,8 @@ permissions:
 # Pull requests: a new push replaces the running check. Channel builds and
 # publishing are serialised per channel in the jobs below.
 concurrency:
-  group: kernel-release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: kernel-release-${{ inputs.pr_number && format('gcp-pr-{0}', inputs.pr_number) || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
 
 env:
   LLVM_VERSION: '22.1.6'
@@ -69,26 +87,88 @@ env:
   PAHOLE_VERSION: 'v1.31'
 
 jobs:
+  request-pr-gcp:
+    if: >-
+      github.event_name == 'pull_request' && vars.AURORA_GCP_ARM64 == 'on' &&
+      vars.AURORA_GCP_ARM64_PRS == 'on' && github.base_ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    outputs:
+      dispatched: ${{ steps.dispatch.outputs.dispatched }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
+      - name: Run the release check on GCP
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/ci/gcp-pr.sh dispatch "$PR_NUMBER" "$PR_HEAD" "$PR_HEAD" "$GITHUB_RUN_ID"
+
   plan:
-    runs-on: ubuntu-24.04-arm
+    needs: request-pr-gcp
+    if: >-
+      ${{ !cancelled() && (needs.request-pr-gcp.result == 'skipped' ||
+        (needs.request-pr-gcp.result == 'success' && needs.request-pr-gcp.outputs.dispatched != 'true')) }}
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
       build: ${{ steps.plan.outputs.build }}
       localversion: ${{ steps.plan.outputs.localversion }}
       pkgbase: ${{ steps.plan.outputs.pkgbase }}
+      build_runner: ${{ steps.plan.outputs.build_runner }}
+      smoke_shards: '[0,1,2,3,4,5,6,7,8,9,10,11]'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.pr_number
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/gcp-pr.sh
+          sparse-checkout-cone-mode: false
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PUBLISH: ${{ inputs.publish }}
+          BUILD_RUNNER: ${{ inputs.build_runner }}
+          GCP_ENABLED: ${{ vars.AURORA_GCP_ARM64 }}
+          GCP_PRS_ENABLED: ${{ vars.AURORA_GCP_ARM64_PRS }}
+          AURORA_GCP_PR_AUTHOR_IDS: ${{ vars.AURORA_GCP_PR_AUTHOR_IDS }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD: ${{ inputs.pr_head }}
+          PR_CHECKOUT: ${{ inputs.pr_checkout }}
+          PR_SOURCE_RUN: ${{ inputs.pr_source_run }}
         run: |
           set -euo pipefail
+          if [[ -n "$PR_NUMBER$PR_HEAD$PR_CHECKOUT$PR_SOURCE_RUN" ]]; then
+            if [[ "$EVENT:$REF" != workflow_dispatch:refs/heads/main || "$PUBLISH" != none ||
+                  "$BUILD_RUNNER" != gcp || "$GCP_ENABLED" != on || "$GCP_PRS_ENABLED" != on ]]; then
+              echo '::error::Internal GCP PR builds require a build-only dispatch on main'
+              exit 1
+            fi
+            SHA=$(bash .github/ci/gcp-pr.sh resolve "$PR_NUMBER" "$PR_HEAD" "$PR_CHECKOUT" "$PR_SOURCE_RUN")
+          fi
           build=true
           case "$EVENT:$REF" in
           push:refs/heads/main) channel=edge ;;
@@ -128,18 +208,32 @@ jobs:
           fi
           case "$channel" in
           stable) lv="-aurora-${REF_NAME#v}"; pkg=linux-aurora-bin ;;
-          edge|nightly) lv="-aurora-$channel"; pkg="linux-aurora-$channel-bin" ;;
+          edge)
+            # Each build generates a new signing key, including a rerun.
+            lv="-${sha:0:12}-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT-aurora-edge"
+            pkg=linux-aurora-edge-bin ;;
+          nightly) lv=-aurora-nightly; pkg=linux-aurora-nightly-bin ;;
           *) lv=-aurora-ci; pkg=linux-aurora-ci-bin ;;
           esac
+          if [[ ( "$GCP_ENABLED" == on && "$REF" == refs/heads/main && ( "$EVENT" == push || "$EVENT" == schedule || "$EVENT" == workflow_dispatch ) ) ||
+                ( "$EVENT" == workflow_dispatch && "$PUBLISH" == none && "$BUILD_RUNNER" == gcp ) ]]; then
+            build_runner=aurora-gcp-arm64
+          elif [[ "$REPO" == aurora-silicon/linux && ( "$EVENT" != pull_request || "$HEAD_REPO" == "$REPO" ) ]]; then
+            build_runner=namespace-profile-linux-arm64-8x16
+          else
+            build_runner=ubuntu-24.04-arm
+          fi
           {
             echo "channel=$channel"; echo "sha=$sha"; echo "build=$build"
-            echo "localversion=$lv"; echo "pkgbase=$pkg"
+            echo "localversion=$lv"; echo "pkgbase=$pkg"; echo "build_runner=$build_runner"
           } | tee -a "$GITHUB_OUTPUT"
 
   build:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
-    runs-on: ubuntu-24.04-arm
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
+    runs-on: ${{ needs.plan.outputs.build_runner }}
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
@@ -152,23 +246,29 @@ jobs:
           persist-credentials: false
 
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
             /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
           df -h / "$GITHUB_WORKSPACE"
 
       - name: Install build dependencies
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             cpio kmod rsync zstd xz-utils python3 \
             fakeroot libarchive-tools
 
       - name: Install makepkg (for make pacman-pkg)
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         continue-on-error: true
         # makepkg looks pacman up at start and exits without it.
-        run: sudo apt-get install -y --no-install-recommends makepkg pacman-package-manager
+        run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
 
       - name: Install Rust
         run: |
@@ -181,7 +281,78 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc --version
 
+      - name: Use the persistent compiler and toolchain caches
+        if: needs.plan.outputs.build_runner == 'aurora-gcp-arm64'
+        id: persistent
+        shell: bash
+        run: |
+          set -euo pipefail
+          mountpoint -q /var/lib/aurora-ci
+          tc="/var/lib/aurora-ci/toolchains/kernel-release-llvm${LLVM_VERSION}-${LLVM_SHA256}-bindgen${BINDGEN_VERSION}-pahole${PAHOLE_VERSION}"
+          {
+            echo "TOOLCHAIN_ROOT=$tc"
+            echo "CCACHE_DIR=/var/lib/aurora-ci/ccache"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/linux-ccache-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.stats"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_NAMESPACE=linux-release"
+            echo "KBUILD_CC=ccache clang"
+          } >> "$GITHUB_ENV"
+          if [ -f "$tc/.ready" ]; then echo 'cache-hit=true' >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check the persistent compiler seed
+        if: needs.plan.outputs.build_runner == 'aurora-gcp-arm64'
+        id: seed
+        env:
+          SEED_PREFIX: linux-release-arm64-ccache-seed-v1-${{ env.LLVM_SHA256 }}-
+        run: |
+          set -euo pipefail
+          mountpoint -q /var/lib/aurora-ci
+          path=/var/lib/aurora-ci/toolchains/cache-seeds/linux-release
+          if ! mkdir -p "$path" || [[ ! -r "$path" || ! -w "$path" || ! -x "$path" ]]; then
+            echo "::warning::Compiler seed directory is unavailable ($path). Using the persistent ccache only."
+            exit 0
+          fi
+          key="$SEED_PREFIX$(date -u +%G-W%V)"
+          {
+            echo "path=$path"
+            echo "prefix=$SEED_PREFIX"
+            echo "key=$key"
+            if [[ -f "$path/.ready" && -r "$path/.ready" && "$(<"$path/.ready")" == "$SEED_PREFIX" ]]; then
+              echo ready=true
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Find the shared compiler seed
+        if: steps.seed.outputs.path != '' && (steps.seed.outputs.ready != 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        id: seed-restore
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}
+          restore-keys: ${{ steps.seed.outputs.prefix }}
+          lookup-only: ${{ steps.seed.outputs.ready == 'true' }}
+
+      - name: Select the compiler seed mode
+        if: steps.seed.outputs.path != ''
+        env:
+          SEED_PATH: ${{ steps.seed.outputs.path }}
+          SEED_READY: ${{ steps.seed.outputs.ready }}
+          RESTORED_KEY: ${{ steps.seed-restore.outputs.cache-matched-key }}
+          PRIME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed-restore.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if [[ "$SEED_READY" != true && -z "$RESTORED_KEY" && "$PRIME" != true ]]; then
+            exit 0
+          fi
+          echo "CCACHE_SEED_PATH=$SEED_PATH" >> "$GITHUB_ENV"
+          if [[ "$PRIME" == true ]]; then
+            echo "CCACHE_RESHARE=true" >> "$GITHUB_ENV"
+          fi
+
       - name: Restore toolchain cache
+        if: needs.plan.outputs.build_runner != 'aurora-gcp-arm64'
         id: tc-cache
         uses: actions/cache@v4
         with:
@@ -189,71 +360,234 @@ jobs:
           key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
 
       - name: Install LLVM, bindgen and pahole
-        if: steps.tc-cache.outputs.cache-hit != 'true'
+        if: steps.tc-cache.outputs.cache-hit != 'true' && steps.persistent.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p ~/tc
-          curl -fsSL -o /tmp/llvm.tar.xz \
+          tc="${TOOLCHAIN_ROOT:-$HOME/tc}"
+          scratch="$(mktemp -d "$RUNNER_TEMP/kernel-toolchain.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -p "$tc/llvm"
+          curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-ARM64.tar.xz"
-          echo "$LLVM_SHA256  /tmp/llvm.tar.xz" | sha256sum -c -
-          mkdir -p ~/tc/llvm
-          tar -xJf /tmp/llvm.tar.xz -C ~/tc/llvm --strip-components=1
-          rm /tmp/llvm.tar.xz
+          printf '%s  %s\n' "$LLVM_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
+          # The whole release is 11.8 GB. Unpack only what the kernel build and
+          # bindgen use (about 1 GB); tar fails if a pattern matches nothing.
+          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
+            '*/bin/clang' '*/bin/clang++' '*/bin/clang-[0-9]*' '*/bin/ld.lld' '*/bin/lld' \
+            '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
+            '*/lib/libclang.so*' '*/lib/clang/*'
+          rm "$scratch/llvm.tar.xz"
           git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
-            https://git.kernel.org/pub/scm/devel/pahole/pahole.git /tmp/pahole
-          cmake -S /tmp/pahole -B /tmp/pahole/build -DCMAKE_INSTALL_PREFIX="$HOME/tc/pahole" \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"
+          cmake -S "$scratch/pahole" -B "$scratch/pahole/build" -DCMAKE_INSTALL_PREFIX="$tc/pahole" \
             -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
-          make -C /tmp/pahole/build -j"$(nproc)" install
-          LIBCLANG_PATH=~/tc/llvm/lib cargo install --locked --root ~/tc/bindgen \
+          make -C "$scratch/pahole/build" -j"$(nproc)" install
+          LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
             bindgen-cli --version "$BINDGEN_VERSION"
+          touch "$tc/.ready"
 
       - name: Build
         env:
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+          BUILD_RUNNER: ${{ needs.plan.outputs.build_runner }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/tc/llvm/bin:$HOME/tc/pahole/bin:$HOME/tc/bindgen/bin:$PATH"
-          export LD_LIBRARY_PATH="$HOME/tc/pahole/lib:$HOME/tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          export LIBCLANG_PATH="$HOME/tc/llvm/lib"
+          tc="${TOOLCHAIN_ROOT:-$HOME/tc}"
+          export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
+          export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LIBCLANG_PATH="$tc/llvm/lib"
+          if [[ "$BUILD_RUNNER" == aurora-gcp-arm64 ]]; then
+            JOBS=$(nproc)
+            if [[ "$JOBS" != 32 ]]; then
+              echo "::error::The GCP release runner exposed $JOBS CPUs. Expected 32."
+              exit 1
+            fi
+            export JOBS
+          fi
+          if [[ -n "${CCACHE_SEED_PATH:-}" ]]; then
+            export CCACHE_REMOTE_STORAGE="file:$CCACHE_SEED_PATH|read-only=true"
+            if [[ "${CCACHE_RESHARE:-}" == true ]]; then
+              export CCACHE_REMOTE_STORAGE="file:$CCACHE_SEED_PATH|update-mtime=true"
+            fi
+          fi
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
           df -h /
 
-      - uses: actions/upload-artifact@v4
+      - name: Report compiler cache statistics for this build
+        if: ${{ always() && env.CCACHE_STATSLOG != '' }}
+        run: |
+          if [[ -s "$CCACHE_STATSLOG" ]]; then ccache --show-log-stats; fi
+
+      - id: upload
+        uses: actions/upload-artifact@v4
         with:
           name: kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}
           path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
 
-  smoke:
+      - name: Trim the compiler seed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CCACHE_RESHARE == 'true'
+        id: seed-trim
+        continue-on-error: true
+        env:
+          SEED_PREFIX: ${{ steps.seed.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          ccache --trim-dir "$CCACHE_SEED_PATH" --trim-max-size 1G --trim-method mtime
+          du -sh "$CCACHE_SEED_PATH"
+          printf '%s\n' "$SEED_PREFIX" > "$CCACHE_SEED_PATH/.ready"
+
+      - name: Save the compiler seed for other workers
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.seed-trim.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.seed.outputs.path }}
+          key: ${{ steps.seed.outputs.key }}
+
+  smoke-shard:
     needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.smoke_shards) }}
+    outputs:
+      part_0: ${{ steps.receipt.outputs.part_0 }}
+      part_1: ${{ steps.receipt.outputs.part_1 }}
+      part_2: ${{ steps.receipt.outputs.part_2 }}
+      part_3: ${{ steps.receipt.outputs.part_3 }}
+      part_4: ${{ steps.receipt.outputs.part_4 }}
+      part_5: ${{ steps.receipt.outputs.part_5 }}
+      part_6: ${{ steps.receipt.outputs.part_6 }}
+      part_7: ${{ steps.receipt.outputs.part_7 }}
+      part_8: ${{ steps.receipt.outputs.part_8 }}
+      part_9: ${{ steps.receipt.outputs.part_9 }}
+      part_10: ${{ steps.receipt.outputs.part_10 }}
+      part_11: ${{ steps.receipt.outputs.part_11 }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          # The dispatcher can build a PR based on an older smoke protocol.
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: .github
+          sparse-checkout: .github/scripts
 
-      - uses: actions/download-artifact@v4
+      - name: Use the expected failures from the exact kernel revision
+        if: github.workflow_sha != needs.plan.outputs.sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+        run: |
+          file=.github/scripts/kernel-smoke-expected.txt
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$file?ref=$REVISION" > "$file"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}
+          artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
       - name: Install QEMU
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm busybox-static zstd cpio
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 qemu-system-arm busybox-static zstd cpio
           qemu-system-aarch64 --version
 
-      - name: Boot under QEMU and load every module
+      - name: Boot under QEMU and load this partition
+        env:
+          SMOKE_SHARDS: ${{ strategy.job-total }}
+          SMOKE_SHARD_INDEX: ${{ matrix.shard }}
+          REVISION: ${{ needs.plan.outputs.sha }}
         run: |
+          test "$(cat dist/source.commit)" = "$REVISION"
           krel=$(cat dist/kernel.release)
           gzip -dc "dist/Image-$krel.gz" > Image
           .github/scripts/kernel-smoke-qemu.sh Image "dist/modules-$krel.tar.zst" /bin/busybox smoke
+
+      - id: raw
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-part-${{ needs.build.outputs.artifact }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            smoke/shards/console.${{ matrix.shard }}.log
+            smoke/shards/results.${{ matrix.shard }}.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: receipt
+        if: ${{ !cancelled() && steps.raw.outcome == 'success' }}
+        env:
+          INDEX: ${{ matrix.shard }}
+          BUILD: ${{ needs.build.outputs.artifact }}
+          ARTIFACT: ${{ steps.raw.outputs.artifact-id }}
+          DIGEST: ${{ steps.raw.outputs.artifact-digest }}
+        run: printf 'part_%s=%s:%s:%s\n' "$INDEX" "$BUILD" "$ARTIFACT" "$DIGEST" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: [plan, build, smoke-shard]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The dispatcher can build a PR based on an older smoke protocol.
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Test the smoke gate with offline fixtures
+        run: python3 .github/scripts/kernel-smoke-test.py
+
+      - name: Use the expected failures from the exact kernel revision
+        if: github.workflow_sha != needs.plan.outputs.sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+        run: |
+          file=.github/scripts/kernel-smoke-expected.txt
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$file?ref=$REVISION" > "$file"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
+          path: dist
+
+      - name: Check shard logs against the built kernel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_ARTIFACT: ${{ needs.build.outputs.artifact }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+          MATRIX: ${{ needs.plan.outputs.smoke_shards }}
+          MATRIX_RESULT: ${{ needs.smoke-shard.result }}
+          SHARD_RECEIPTS: ${{ toJSON(needs.smoke-shard.outputs) }}
+        run: |
+          set -euo pipefail
+          test "$(cat dist/source.commit)" = "$REVISION"
+          krel=$(cat dist/kernel.release)
+          SMOKE_SHARDS=$(jq -e 'length' <<<"$MATRIX")
+          export SMOKE_SHARDS
+          mkdir -p smoke/shards
+          tar --zstd -xOf "dist/modules-$krel.tar.zst" "lib/modules/$krel/modules.order" > smoke/modules.order
+          awk -v shards="$SMOKE_SHARDS" -v out=smoke/shards -f .github/scripts/kernel-smoke-plan.awk smoke/modules.order
+          failed=0
+          [[ "$MATRIX_RESULT" == success ]] || failed=1
+          python3 .github/scripts/kernel-smoke-collect.py smoke/shards || failed=1
+          python3 .github/scripts/kernel-smoke-report.py smoke "$SMOKE_SHARDS" "$krel" "$failed"
 
       - if: always()
         uses: actions/upload-artifact@v4
@@ -268,7 +602,10 @@ jobs:
 
   publish:
     needs: [plan, build, smoke]
-    if: needs.plan.outputs.channel != 'none' && needs.plan.outputs.build == 'true'
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
+      needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
+      needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-24.04-arm
     # The release environment only deploys from main and v* tags and holds
     # RELEASE_DEPLOY_KEY, so no other branch's run can read the key.
@@ -342,6 +679,26 @@ jobs:
             esac
           fi
           [ "$old" = "$SHA" ] && { echo "$tag already at $SHA"; exit 0; }
+          # The package version (pkgrel) is the commit's committer time in
+          # Unix seconds (kernel-release-build.sh); pacman only upgrades to a
+          # higher one, so a commit that is not strictly later than the tagged
+          # one (same second, or a skewed clock) is not published.
+          if [ -n "$old" ]; then
+            # Fail closed: a failed or malformed lookup must not compare a
+            # made-up time (GNU date -d "" is today's midnight).
+            ct() {
+              local d
+              d=$(gh api "repos/$GH_REPO/commits/$1" -q .commit.committer.date) || return 1
+              [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+              date -u -d "$d" +%s
+            }
+            old_ct=$(ct "$old") || { echo "::error::cannot read the committer time of $old ($tag); not moving $tag"; exit 1; }
+            new_ct=$(ct "$SHA") || { echo "::error::cannot read the committer time of $SHA; not moving $tag"; exit 1; }
+            if [ "$new_ct" -le "$old_ct" ]; then
+              echo "::error::$SHA (committer time $new_ct) is not later than $tag at $old ($old_ct); its packages would not upgrade the published ones"
+              exit 1
+            fi
+          fi
           # The aurora-* tags are protected by a ruleset that only the release
           # deploy key may bypass; GITHUB_TOKEN cannot move them.
           if [ -z "$DEPLOY_KEY" ]; then

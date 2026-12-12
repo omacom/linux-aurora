@@ -9,9 +9,8 @@ appledrm-$(CONFIG_DRM_APPLE_CEC) += cec.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += audio.o
 appledrm-$(CONFIG_DRM_APPLE_AUDIO) += av.o
 appledrm-y += connector.o dcp-panel-adt.o dcp-display-metadata.o dcp-180hz.o
+appledrm-y += dcp-ddc.o
 appledrm-y += ibootep.o
-appledrm-y += dcpext_scanout.o
-appledrm-y += dcpext_drm.o
 appledrm-y += iomfb_v12_3.o
 appledrm-y += iomfb_v13_3.o
 appledrm-y += iomfb_v14_7_tpl.o
@@ -25,7 +24,9 @@ appledrm-y += iomfb_h17p.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_h17p_test.o parser_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_v27_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += iomfb_external_hdr_hints_test.o
+appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_drv_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_resume_test.o
+appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_unplug_crtc_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += apple_boot_display_test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-syslog-test.o
 appledrm-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-route-supplier-test.dtbo.o
@@ -41,6 +42,7 @@ appledrm-y += epic/dpavservep.o
 appledrm-y += epic/panelavep.o
 appledrm-y += plane.o
 appledrm-y += dcp-indicator.o
+appledrm-$(CONFIG_DRM_APPLE_HDCP) += dcp-hdcp.o dcp-hdcp-tx.o
 
 
 appledrm-$(CONFIG_TRACING) += trace.o
@@ -50,9 +52,13 @@ obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += afk_test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_backlight_test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-indicator-test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-announce-test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-m4-frame-test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-hdcp-test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-hdcp-wire-test.o
 
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += afk-service-test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_cec_test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_scale_test.o
 
 obj-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += afkv2-test.o
 appledrm-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += parser-bounds-test.o
@@ -62,3 +68,4 @@ appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += hotplug-test.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += v14-board-test.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += v14-plane-test.o
 appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += audio-no-sio-test.dtbo.o
+appledrm-$(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) += dcp-south-pmgr-test.dtbo.o

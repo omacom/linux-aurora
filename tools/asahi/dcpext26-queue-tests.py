@@ -64,19 +64,23 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(struct drm_atomic_
 #define for_each_oldnew_plane_in_state(s,p,o,n,i) for(i=0;i<(s)->count&&((p)=&(s)->plane[i],(o)=&(s)->old[i],(n)=&(s)->new[i],1);i++)
 static struct drm_atomic_commit *drm_atomic_commit_get(struct drm_atomic_commit *s){s->refs++;return s;}
 static void drm_atomic_commit_put(struct drm_atomic_commit *s){assert(s->refs>1);s->refs--;}
+static bool iomfb_commit_starts_direct(struct drm_atomic_commit *s){return false;}
 struct work_struct {int scheduled;};
 static void schedule_work(struct work_struct *w){w->scheduled++;}
+struct workqueue_struct;
+static struct workqueue_struct *apple_iomfb_wq(void){return NULL;}
+static bool queue_work(struct workqueue_struct *wq,struct work_struct *w){w->scheduled++;return true;}
 #define cancel_delayed_work(x) ((void)0)
 #define mod_delayed_work(...) ((void)0)
 #define msecs_to_jiffies(x) (x)
 #define current NULL
 static unsigned long jiffies;
 struct apple_dcp;
-struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,backlight_failed;};
+struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,backlight_failed;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
- struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
+ struct {int lock,timeout,backlight_retry,callback_count;void *owner;unsigned long deadline;unsigned queued;bool presentation_paused,peer_paused,backlight_queued,stopped;struct work_struct work;struct list_head pending,dropped;struct iomfb_transaction *active;struct iomfb_scanout_h17p *scanout,*next_scanout;} iomfb;
  struct {bool pending;} present_state_h17p;struct {bool valid;} mode_state;struct {bool connected;} *connector;
  struct {void *data;} chunks;bool native,crashed,ext26_control_pending,ext26_blanked,ext26_normal,ext26_early_complete;
  unsigned ext26_epochs;u64 ext26_retained_bytes;struct list_head ext26_retained;
@@ -92,15 +96,21 @@ static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
 static unsigned flushed;
 static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
 #define iomfb_flush_v27 iomfb_flush_h17p
+/* Paced rates (dcp_paced_rates()) are an internal panel's: none here. */
+struct drm_crtc_state;
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *s,struct drm_crtc *c){return NULL;}
+static u32 dcp_pace_ns(struct apple_dcp *d,const struct drm_crtc_state *c){return 0;}
+static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){return false;}
 '''
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
          'iomfb_ext26_retain_epoch', 'iomfb_discard_pending',
-         'iomfb_queue_advance', 'iomfb_queue_work', 'iomfb_queue']
+         'iomfb_queue_advance', 'iomfb_start_next_locked', 'iomfb_queue_work',
+         'iomfb_queue_admit', 'iomfb_queue']
 code = pre + h + '\n' + '\n'.join(function(n) for n in names)
 a = s.index('struct iomfb_atomic_transaction {')
-b = s.index('\nvoid dcp_flush(', a)
-code += '\n' + s[a:b]
+b = s.index('\n}', s.index('iomfb_atomic_release(')) + 2
+code += '\n' + s[a:b] + '\n' + function('iomfb_queue_atomic')
 code += r'''
 static void setup(struct apple_dcp *d){
  INIT_LIST_HEAD(&d->iomfb.pending);INIT_LIST_HEAD(&d->iomfb.dropped);INIT_LIST_HEAD(&d->ext26_retained);

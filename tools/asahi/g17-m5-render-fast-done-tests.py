@@ -21,9 +21,8 @@ Verifies:
      multi-slot pending work fall back to `observe_renders()`.
    - Slow-path `observe_renders()` folds deferred-error drain and rescan
      checks into `runtime_event_turn()`'s existing `state.lock()` holds.
-4. `Shared::note_changed()` (`mod.rs`) gates `self.changed.notify_all()` on
-   `changed_waiters` and all `changed.wait_timeout` callers in `runtime.rs`
-   use `wait_changed_timeout()`.
+4. `Shared::note_changed()` (`mod.rs`) wakes render waiters only: nothing
+   waits on a separate condition variable any more.
 """
 import argparse
 import os
@@ -73,8 +72,9 @@ def build_harness(mutation=None):
     try_fast = item(observe_src, 'fn fast_observe_renders(')
     observe_fn = item(observe_src, 'pub(in crate::g17) fn observe_renders(')
     turn = item(events_src, 'fn runtime_event_turn(')
-    tracked_cv = item(mod_src, 'impl TrackedCondVar')
+    note_changed = item(mod_src, 'fn note_changed(')
 
+    avail_observe = item(avail_src, 'pub(crate) fn observe(')
     avail_wait = item(avail_src, 'pub(crate) fn wait(')
     avail_advance = item(avail_src, 'fn advance(')
 
@@ -108,22 +108,10 @@ def build_harness(mutation=None):
             'true',
             1,
         )
-    elif mutation == 'unconditional-changed-notify':
-        tracked_cv = tracked_cv.replace(
-            'if self.waiters.load(Ordering::SeqCst) != 0 {',
-            'if true {',
-            1,
-        )
     elif mutation == 'skip-generation-bump':
         avail_advance = avail_advance.replace(
-            'let previous = self.generation.fetch_add(1, Ordering::SeqCst);\n'
-            '        if !self.has_waiters.load(Ordering::SeqCst) {\n'
-            '            return previous;\n'
-            '        }',
-            'if !self.has_waiters.load(Ordering::SeqCst) {\n'
-            '            return self.generation.load(Ordering::Acquire);\n'
-            '        }\n'
-            '        let previous = self.generation.fetch_add(1, Ordering::SeqCst);',
+            'if !self.observed.load(Ordering::Relaxed) && !self.has_waiters.load(Ordering::Relaxed) {',
+            'if !self.has_waiters.load(Ordering::SeqCst) {',
             1,
         )
 
@@ -168,10 +156,11 @@ def build_harness(mutation=None):
             'firmware.try_fast_observe_render(deferred)?',
             'if render_changed {\n            self.note_changed();\n        }',
             'deferred.finish();',
-            'if fast_done {\n            return Ok(());\n        }',
+            'if fast_done {',
             'self.preparations\n                .wait_drained_until(',
             'firmware.drain_render_deferred(masks, deferred)?;',
             'self.observe_renders(deferred)?;',
+            'deferred.flush();',
             'firmware.queues.render_needs_rescan()',
         )
         # Slow-path observe_renders() must no longer acquire extra pre- or post-loop state locks.
@@ -179,14 +168,13 @@ def build_harness(mutation=None):
     )
 
     changed_waiters_ok = (
-        'changed: TrackedCondVar,' in mod_src
-        and 'if self.waiters.load(Ordering::SeqCst) != 0 {' in tracked_cv
-        and 'self.condvar.notify_all();' in tracked_cv
-        and 'self.waiters.fetch_add(1, Ordering::SeqCst);' in tracked_cv
-        and 'self.0.fetch_sub(1, Ordering::Release);' in tracked_cv
+        'TrackedCondVar' not in mod_src
+        and 'condvar' not in note_changed
+        and 'self.renders.notify();' in note_changed
     )
 
-    # Adapt Availability::wait() and advance() for host compilation to test the real Dekker protocol.
+    # Adapt Availability::observe(), wait(), and advance() for host compilation to test the real Dekker protocol.
+    host_observe = avail_observe.replace('pub(crate) ', '')
     host_wait = avail_wait.replace('pub(crate) ', '')
     host_wait = host_wait.replace('Result<Option<Fence>>', 'Result<Option<Arc<AtomicBool>>>')
     host_wait = host_wait.replace('fence::independent(&self.fences)?', 'Ok::<_, i32>(Arc::new(AtomicBool::new(false)))?')
@@ -219,6 +207,7 @@ struct State {{
 
 struct Availability {{
     generation: AtomicU64,
+    observed: AtomicBool,
     has_waiters: AtomicBool,
     lock_trips: AtomicUsize,
     state: Mutex<State>,
@@ -228,6 +217,7 @@ impl Availability {{
     fn new() -> Arc<Self> {{
         Arc::new(Self {{
             generation: AtomicU64::new(0),
+            observed: AtomicBool::new(false),
             has_waiters: AtomicBool::new(false),
             lock_trips: AtomicUsize::new(0),
             state: Mutex::new(State {{ waiters: None }}),
@@ -237,7 +227,7 @@ impl Availability {{
         self.lock_trips.fetch_add(1, Ordering::Relaxed);
         self.state.lock().unwrap()
     }}
-    fn observe(&self) -> u64 {{ self.generation.load(Ordering::Acquire) }}
+    {host_observe}
     fn has_waiters(&self) -> bool {{ self.has_waiters.load(Ordering::Acquire) }}
     fn notify(&self) {{ self.advance(); }}
     fn notify_own(&self, observed: u64) -> u64 {{
@@ -251,6 +241,10 @@ impl Availability {{
 
 fn test_availability_zero_waiter_and_dekker_race() {{
     let a = Availability::new();
+    // Uncontended notify() before any observe() skips the generation RMW entirely.
+    a.notify();
+    assert_eq!(a.generation.load(Ordering::Acquire), 0, "uncontended notify must skip generation bump");
+    assert_eq!(a.lock_trips.load(Ordering::Relaxed), 0);
     let g0 = a.observe();
     assert!(!a.has_waiters());
     assert_eq!(a.lock_trips.load(Ordering::Relaxed), 0);
@@ -346,7 +340,7 @@ fn main() {{
     assert!({str(doorbell_order_ok).lower()}, "DirectHost::notify_render must drop m5_outer then render before port.notify()");
     assert!({str(fast_render_guards_ok).lower()}, "try_fast_observe_render must guard all non-steady states");
     assert!({str(turn_order_ok).lower()}, "runtime_event_turn must scope fast_epoch and fold observe_renders locks");
-    assert!({str(changed_waiters_ok).lower()}, "Shared::note_changed must gate condvar wake on changed_waiters");
+    assert!({str(changed_waiters_ok).lower()}, "Shared::note_changed must wake render waiters only");
     test_availability_zero_waiter_and_dekker_race();
     test_multi_slot_fast_render();
     println!("PASS g17-m5-render-fast-done-tests");
@@ -361,7 +355,6 @@ def main():
                                                'skip-pending-error-fallback',
                                                'single-slot-bailout',
                                                'skip-epoch-check',
-                                               'unconditional-changed-notify',
                                                'skip-generation-bump'])
     args = parser.parse_args()
     src = build_harness(args.mutation)

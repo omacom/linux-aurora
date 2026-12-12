@@ -2,7 +2,7 @@
 
 use crate::g17::fw::{
     self,
-    initdata::{v25g83, PerfConfig, RegionCConfig, RegisterWindow, PERF_STATES},
+    initdata::{v25g83, v26b123, PerfConfig, RegionCConfig, RegisterWindow, PERF_STATES},
 };
 use crate::g17::{Config, CoreLayout, CrashBuffers, FixedBuffer, Identity};
 use crate::hw::{GpuGen, GpuVariant};
@@ -51,8 +51,10 @@ pub(super) const BASE: Config = Config {
     adopt_root_entries: false,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G16,
+    max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
     core_layout: CoreLayout {
         cores: Some((4, 40)),
@@ -64,7 +66,8 @@ pub(super) const BASE: Config = Config {
 };
 
 /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs
-/// [`BASE`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
+/// [`CONFIG_26B123`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and
+/// 26B123.
 pub(crate) const CONFIG: Config = Config {
     firmware: fw::variant::Firmware::Identified(&BUILDS),
     ..BASE
@@ -83,7 +86,7 @@ const BUILDS: [fw::variant::Build; 5] = [
         ..BUILD_25G83_32CORE
     },
     fw::variant::Build {
-        config: Some(&BASE),
+        config: Some(&CONFIG_26B123),
         ..BUILD_26B123
     },
     fw::variant::Build {
@@ -96,18 +99,51 @@ const BUILDS: [fw::variant::Build; 5] = [
 pub(super) const BUILD_26B123: fw::variant::Build = fw::variant::Build {
     os_version: [27, 2, 0],
     name: "macOS 27.2 (26B123, iBoot mBoot-20457.41.3)",
-    images: &[crate::fwid::FirmwareBuild {
-        name: "Apple GFX 26B123 for T6041 (normalized loaded image)",
-        text_size: 0x64000,
-        data_size: 0xcc000,
-        entropy: &[[0x5d88c, 0x5d96f]],
-        boot_filled: &[],
-        text_sha256: [
-            0xcc, 0x4c, 0xb8, 0x28, 0x54, 0x6d, 0x5e, 0xc6, 0x39, 0xfa, 0x14, 0xc1, 0xcc, 0x6c,
-            0xef, 0xc7, 0x27, 0x40, 0x40, 0xfd, 0xbd, 0x5c, 0xb5, 0xa6, 0xec, 0xc4, 0x38, 0xb0,
-            0x3c, 0x84, 0x90, 0x3b,
-        ],
-    }],
+    images: &[
+        // Build b000 (G16C B1) of armfw_g16c.im4p, with every range iBoot fills zeroed
+        // (`BOOT_FILLED_26B123`): the digest of the shipped image with the same ranges zeroed,
+        // which any Mac that loads it has.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 26B123 for T6041 (build b000, iBoot-filled ranges zeroed)",
+            text_size: 0x64000,
+            data_size: 0xcc000,
+            entropy: &[[0x5d88c, 0x5d96f]],
+            boot_filled: BOOT_FILLED_26B123,
+            text_sha256: [
+                0x9a, 0x56, 0x06, 0x13, 0xa5, 0xc7, 0x4d, 0x8f, 0x0a, 0x54, 0xda, 0x43, 0xce, 0x5e,
+                0x06, 0x89, 0x68, 0x1d, 0x76, 0xbe, 0x41, 0x18, 0xb3, 0xde, 0x59, 0x12, 0xc3, 0x55,
+                0x4d, 0x9b, 0xed, 0x6f,
+            ],
+        },
+        // The per-Mac measurements below stay until a Mac has booted with only the entry above.
+        // 40-core J616C.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 26B123 for T6041 (normalized loaded image)",
+            text_size: 0x64000,
+            data_size: 0xcc000,
+            entropy: &[[0x5d88c, 0x5d96f]],
+            boot_filled: &[],
+            text_sha256: [
+                0xcc, 0x4c, 0xb8, 0x28, 0x54, 0x6d, 0x5e, 0xc6, 0x39, 0xfa, 0x14, 0xc1, 0xcc, 0x6c,
+                0xef, 0xc7, 0x27, 0x40, 0x40, 0xfd, 0xbd, 0x5c, 0xb5, 0xa6, 0xec, 0xc4, 0x38, 0xb0,
+                0x3c, 0x84, 0x90, 0x3b,
+            ],
+        },
+        // 32-core J616C: the same digest on ten probes over two boots of a 26B123 stub
+        // under system firmware 27.2.
+        crate::fwid::FirmwareBuild {
+            name: "Apple GFX 26B123 for T6041 (normalized loaded image, 32-core J616C)",
+            text_size: 0x64000,
+            data_size: 0xcc000,
+            entropy: &[[0x5d88c, 0x5d96f]],
+            boot_filled: &[],
+            text_sha256: [
+                0xc6, 0x5e, 0x9d, 0x34, 0xde, 0x7f, 0xa3, 0x30, 0x1a, 0x7e, 0x22, 0x44, 0xe5, 0x5a,
+                0x96, 0xba, 0x79, 0x50, 0x84, 0x0c, 0x1f, 0x38, 0xdb, 0x7c, 0x2f, 0xa5, 0x00, 0x8e,
+                0x91, 0x6e, 0x29, 0xdd,
+            ],
+        },
+    ],
     variant: &fw::variant::Variant {
         ta_mode_1: true,
         render_id_at_create: true,
@@ -115,6 +151,58 @@ pub(super) const BUILD_26B123: fw::variant::Build = fw::variant::Build {
     },
     config: None,
 };
+
+/// What iBoot writes into the 26B123 build b000 TEXT it loads, in TEXT order: the same header
+/// words, 39 boot parameter records and two tunable tables as on T8132
+/// (`g16::hw::t8132::BOOT_FILLED_26B123_B000`), the records from 0x5d88c and the tables from
+/// 0x5dabd.
+pub(crate) const BOOT_FILLED_26B123: &[(u32, u32)] = &[
+    (0x224, 4),
+    (0x23c, 8),
+    (0x5d894, 8),
+    (0x5d8a4, 8),
+    (0x5d8b4, 8),
+    (0x5d8c4, 8),
+    (0x5d8d4, 8),
+    (0x5d8e4, 8),
+    (0x5d8f4, 8),
+    (0x5d904, 4),
+    (0x5d910, 1),
+    (0x5d919, 8),
+    (0x5d929, 8),
+    (0x5d939, 4),
+    (0x5d945, 8),
+    (0x5d955, 1),
+    (0x5d95e, 1),
+    (0x5d967, 8),
+    (0x5d977, 8),
+    (0x5d987, 8),
+    (0x5d997, 8),
+    (0x5d9a7, 8),
+    (0x5d9b7, 8),
+    (0x5d9c7, 8),
+    (0x5d9d7, 8),
+    (0x5d9e7, 8),
+    (0x5d9f7, 8),
+    (0x5da07, 8),
+    (0x5da17, 8),
+    (0x5da27, 4),
+    (0x5da33, 8),
+    (0x5da43, 4),
+    (0x5da4f, 4),
+    (0x5da5b, 8),
+    (0x5da6b, 8),
+    (0x5da7b, 1),
+    (0x5da84, 8),
+    (0x5da94, 8),
+    (0x5daa4, 4),
+    (0x5dab0, 1),
+    (0x5dab9, 4),
+    (0x5dac0, 1),
+    (0x5dac1, 0x34c),
+    (0x5de10, 1),
+    (0x5de11, 0x34c),
+];
 
 const BUILD_25F84: fw::variant::Build = fw::variant::Build {
     os_version: [26, 5, 2],
@@ -205,15 +293,8 @@ pub(super) const BUILD_25G83: fw::variant::Build = fw::variant::Build {
     ],
     // 40-core T6041 parts (J614C, J575C) stay on TA mode 1 until clustered tiling is tested on
     // 40-core hardware; 32-core parts run [`BUILD_25G83_32CORE`] below.
-    // T6041's 25G83 firmware emits pstate reports (tags 0x19/0x1b) and 8 ms
-    // timestamped utilisation records (tag 0x13).
     variant: &fw::variant::Variant {
-        // Tiling and fragment kicks wait on their own prefixes (host path, !m5_commands);
-        // unmeasured on the M4 Pro, which keeps false.
-        render_stage_prefixes: true,
         ta_mode_1: true,
-        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
-        render_id_at_create: true,
         ..fw::variant::V25G83
     },
     config: None,
@@ -242,6 +323,15 @@ const CONFIG_25G83: Config = Config {
     chip: Some(&CHIP_25G83),
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
     // The GPU is restarted after a real sleep, as on the 32-core part.
+    sleep_restart: true,
+    hib_keep_clients: false,
+    ..BASE
+};
+
+/// The 40-core M4 Max on 26B123: [`BASE`] with GPU sleep restart enabled, matching the 32-core
+/// 26B123 and 40-core 25G83 configurations.
+const CONFIG_26B123: Config = Config {
+    firmware: fw::variant::Firmware::Identified(&[BUILD_26B123]),
     sleep_restart: true,
     ..BASE
 };
@@ -390,8 +480,8 @@ pub(super) const REGION_C: RegionCConfig = RegionCConfig {
 };
 
 const CHIP: v25g83::Chip = v25g83::Chip {
-    max_power_mw: MAX_POWER_MW,
-    leakage: {
+    max_power_mw: Some(MAX_POWER_MW),
+    leakage: Some({
         let mut words = [0; 56];
         words[0] = 0x44f9_c000;
         words[1] = 0x44f7_2000;
@@ -404,12 +494,60 @@ const CHIP: v25g83::Chip = v25g83::Chip {
         words[52] = 0x4404_0000;
         words[54] = 0x43df_8000;
         words
-    },
-    aon_table: &[],
+    }),
+    aon_table: false,
     hw_data_words: HW_DATA_WORDS,
     power_config_words: POWER_CONFIG_WORDS,
     perf_a_replicate_lanes: true,
     cs_perf_table: false,
+    v26b123: Some(&CHIP_26B123),
+};
+
+/// The 26B123 values of both T6041 parts: four GPU clusters (g0TR..g3TR) and the SoC sensor,
+/// and the relative-performance calibration observed on native 40-core 26B123 boots.
+pub(super) const CHIP_26B123: v26b123::Chip = v26b123::Chip {
+    clusters: 4,
+    aon_sensors: &[
+        v26b123::AonSensor {
+            key: *b"g0TR",
+            selector: 0x00c20001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g1TR",
+            selector: 0x00970001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g2TR",
+            selector: 0x00920001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g3TR",
+            selector: 0x00c70001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"r0TR",
+            selector: 0x012c0001,
+            config: 0x1401,
+        },
+    ],
+    relative: Some(v26b123::RelativeCalibration {
+        cores: 40,
+        a: [
+            0, 0x41219d11, 0x4194a46c, 0x41cd5835, 0x41f9b2d3, 0x42220d2d, 0x424ab13c, 0x4279cf40,
+            0x428cb17b, 0x429da759, 0x42c80000,
+        ],
+        b: [
+            0, 0, 0x41b4a529, 0x4213bdf0, 0x423d0842, 0x42679ce6, 0x42882108, 0x429d18c6,
+            0x42a81085, 0x42b694a5, 0x42c80000,
+        ],
+    }),
+    // T6041 is the reference the 26B123 builders encode.
+    hardware_words: &[],
+    power_state_words: &[],
 };
 
 /// [`CHIP`] for 25G83: its hardware data has 0 at `+0x2610`, and its power configuration keeps
@@ -495,7 +633,6 @@ const POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
     (0x728, 0x4a714, 1),
     (0x7a8, 0x4a714, 1),
     (0x920, 0x3dd00000, 1),
-    (0x9ec, 0xbbfca403, 1),
     (0x9f0, 0x28, 1),
     (0xa70, 0x4, 1),
     (0xa7c, 0x0, 1),

@@ -24,7 +24,7 @@ pub(crate) struct M5ChannelStateResetValues {
 }
 
 /// Exact reset stores from M5 AGXChannel::resetChannelState at
-/// 0xfffffe000897d36c..0xfffffe000897d410 (AGXG17G 353.14, 25G76).
+/// (AGXG17G 353.14, 25G76).
 /// Uncached stores are separately shared with apply_g17_uncached_channel_reset.
 /// This codec alone does not admit M5 submission or a Linux GPU runtime.
 pub(crate) fn encode_m5_25g76_channel_state_reset(

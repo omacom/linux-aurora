@@ -28,7 +28,9 @@
 #define MSR23_PTR_NC0		(MSR23_B0 + 0x50)	/* spill buffer, NC0 pages */
 #define MSR23_PTR_NC1		(MSR23_B0 + 0x58)	/* spill buffer after NC0 */
 #define MSR23_PTR_SRC(p)	(MSR23_B1 + 0x18 + 8 * (p))
+#define MSR23_PTR_SRC_META(p)	(MSR23_B1 + 0x38 + 8 * (p))
 #define MSR23_PTR_DST(p)	(MSR23_B14 + 0x10 + 8 * (p))
+#define MSR23_PTR_DST_META(p)	(MSR23_B14 + 0x28 + 8 * (p))
 /* Block 0 +0x60: the frame id, as in the record's word 1. */
 #define MSR23_FRAME_ID		(MSR23_B0 + 0x60)
 

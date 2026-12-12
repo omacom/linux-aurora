@@ -13,13 +13,52 @@
 # so the unit cannot name it in a static ConditionPathExists=.
 run=${AURORA_SEP_RUN:-/run/aurora-sep}
 files=${AURORA_TOUCHID_FILES:-/var/lib/aurora-sep/touchid-files}
+dt=${AURORA_SEP_DT:-/sys/firmware/devicetree/base}
+
+node_enabled() {
+    node=$1
+    while :; do
+        if [ -f "$node/status" ]; then
+            status=$(tr -d '\0\n' <"$node/status" 2>/dev/null)
+            case "$status" in
+                okay|ok) ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ "$node" = "$dt" ] && return 0
+        parent=${node%/*}
+        [ -n "$parent" ] && [ "$parent" != "$node" ] || return 0
+        node=$parent
+    done
+}
+
+sep_present() {
+    [ -d "$dt" ] || return 1
+    find -H "$dt" -name compatible -type f 2>/dev/null | (
+        while IFS= read -r compat; do
+            if tr '\0' '\n' <"$compat" 2>/dev/null | grep -qx 'apple,sep'; then
+                if node_enabled "${compat%/compatible}"; then
+                    exit 0
+                fi
+            fi
+        done
+        exit 1
+    )
+}
 
 if [ -e "$run/calibration-refused" ] && [ ! -e "$run/touchid-auto-rebuild" ]; then
-    exit 0
+    sep_present && exit 0
+    exit 1
 fi
-[ -f "$files" ] || exit 0
+if [ ! -f "$files" ]; then
+    sep_present && exit 0
+    exit 1
+fi
 while IFS= read -r path; do
     [ -n "$path" ] || continue
-    [ -e "$path" ] || exit 0
+    if [ ! -e "$path" ]; then
+        sep_present && exit 0
+        exit 1
+    fi
 done <"$files"
 exit 1

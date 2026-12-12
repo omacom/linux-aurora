@@ -3,10 +3,6 @@
 /* Logical peer allocation for a merged mode. This only reserves an otherwise
  * unrouted DCP; it never replaces a physical route.
  */
-static bool peer_allocation_probe = true;
-module_param(peer_allocation_probe, bool, 0444);
-MODULE_PARM_DESC(peer_allocation_probe, "Firmware27 logical peer allocation for merged modes (default: on)");
-
 /*
  * The platform limit on merged modes (dcp_fabric_merged_fits()) holds for the
  * external display processors whose node says so (apple,merged-mode-limit).
@@ -14,7 +10,6 @@ MODULE_PARM_DESC(peer_allocation_probe, "Firmware27 logical peer allocation for 
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
 	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
 }
 
@@ -113,7 +108,7 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 	struct apple_dcp *peer;
 
 	guard(mutex)(&dcp_peer_lock);
-	if (!peer_allocation_probe || dcp->peer_unbinding || dcp->crashed)
+	if (dcp->peer_unbinding || dcp->crashed)
 		return false;
 	peer = dcp->peer_reserved ?: dcp->peer_owner;
 	if (!peer || peer->peer_unbinding || peer->crashed)
@@ -146,8 +141,10 @@ void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related)
 	peer->peer_tiling.display_id_valid = true;
 }
 
-static void dcp_peer_release_locked(struct apple_dcp *dcp)
+static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 {
+	struct apple_dcp *released = NULL;
+
 	if (dcp->peer_reserved) {
 		/* A link-allocation release is not a DMA-stop acknowledgement.
 		 * Keep a prepared pair owned until the AP has powered both down.
@@ -158,22 +155,24 @@ static void dcp_peer_release_locked(struct apple_dcp *dcp)
 		    dcp->peer_reserved->peer_tiling.member) {
 			dcp->peer_tiling.modeset_complete = false;
 			dcp->peer_reserved->peer_tiling.modeset_complete = false;
-			return;
+			return NULL;
 		}
+		released = dcp->peer_reserved;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
-		memset(&dcp->peer_reserved->peer_tiling, 0,
-		       sizeof(dcp->peer_reserved->peer_tiling));
-		dcp->peer_reserved->peer_owner = NULL;
+		memset(&released->peer_tiling, 0, sizeof(released->peer_tiling));
+		released->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
 	}
+	return released;
 }
 
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size)
 {
 	struct dcp_display_hints_v27 *r = reply;
-	struct apple_dcp *peer = NULL;
+	struct apple_dcp *peer = NULL, *released = NULL;
 	struct drm_crtc *crtc;
+	bool need_wake = false;
 	u32 extra;
 
 	if (size != sizeof(*r) || reply_size != sizeof(*r))
@@ -183,27 +182,42 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!peer_allocation_probe)
-		return 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.v27_dual_pipe_peer || port->unit || !dcp->crtc)
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
 	memset(&r->allocation, 0, sizeof(r->allocation));
-	guard(mutex)(&dcp_peer_lock);
-	if (dcp->peer_unbinding || dcp->crashed)
+	mutex_lock(&dcp_peer_lock);
+	if (dcp->peer_unbinding || dcp->crashed) {
+		mutex_unlock(&dcp_peer_lock);
 		return -ENODEV;
+	}
 	if (!extra || !(r->hints[0] & 1)) {
-		dcp_peer_release_locked(dcp);
+		struct device *peer_dev = NULL;
+
+		released = dcp_peer_release_locked(dcp);
+		if (released && !released->peer_unbinding &&
+		    READ_ONCE(released->ext_idle_state) != DCP_EXT_IDLE_CLOSED)
+			peer_dev = dcp_peer_idle_get_locked(released);
+		else
+			released = NULL;
+		mutex_unlock(&dcp_peer_lock);
+		if (released) {
+			dcp_ext_idle_kick(released);
+			scoped_guard(mutex, &dcp_peer_lock)
+				dcp_peer_idle_put_locked(released);
+			put_device(peer_dev);
+		}
 		memset(&r->allocation, 0, sizeof(r->allocation));
 		return 0;
 	}
 	/* This candidate implements a non-tiled, two-pipe reservation. Tiled
 	 * panels and more than one peer require the full display allocator.
 	 */
-	if (extra != 1 || (r->hints[0] & 2) || dcp->peer_owner)
+	if (extra != 1 || (r->hints[0] & 2) || dcp->peer_owner) {
+		mutex_unlock(&dcp_peer_lock);
 		return 0;
+	}
 	peer = dcp->peer_reserved;
 	if (!peer) {
 		drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
@@ -214,6 +228,8 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			 */
 			if (!p || !p->active || p->crashed || p->peer_unbinding ||
 			    p->peer_owner || p->peer_reserved || p->fixed_phy ||
+			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
+			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
 			    p->nr_typec_routes || p->active_typec_route ||
 			    (p->connector && p->connector->connected) ||
 			    !dcp_peer_index_allowed(dcp->index, p->index) ||
@@ -225,12 +241,13 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			    p->dptxport[0].caps.total_rate < port->caps.total_rate ||
 			    p->dptxport[0].caps.active_rate < port->caps.active_rate ||
 			    p->dptxport[0].connected || p->dptxport[1].connected ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6050-dcpext"))
+			    !p->hw.v27_dual_pipe_peer)
 				continue;
 			if (!peer || p->index < peer->index)
 				peer = p;
 		}
 		if (!peer) {
+			mutex_unlock(&dcp_peer_lock);
 			dev_info(dcp->dev, "no eligible idle peer for %u extra pipe\n", extra);
 			return 0;
 		}
@@ -241,6 +258,32 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			 get_unaligned_le32(r->hints + 0x3c),
 			 get_unaligned_le32(r->hints + 0x40),
 			 get_unaligned_le32(r->hints + 0x44));
+	}
+	need_wake = READ_ONCE(peer->ext_idle_state) != DCP_EXT_IDLE_ON;
+	if (need_wake) {
+		struct device *peer_dev;
+		int wake_ret;
+
+		peer_dev = dcp_peer_idle_get_locked(peer);
+		peer->peer_waking++;
+		mutex_unlock(&dcp_peer_lock);
+		wake_ret = dcp_ext_idle_wake(peer);
+		mutex_lock(&dcp_peer_lock);
+		if (!WARN_ON_ONCE(!peer->peer_waking))
+			peer->peer_waking--;
+		dcp_peer_idle_put_locked(peer);
+		if (wake_ret || dcp->peer_unbinding || dcp->crashed ||
+		    dcp->peer_reserved != peer || peer->peer_owner != dcp ||
+		    peer->peer_unbinding || peer->crashed ||
+		    READ_ONCE(peer->sleep_v27_closed) ||
+		    READ_ONCE(peer->ext_idle_state) != DCP_EXT_IDLE_ON) {
+			if (dcp->peer_reserved == peer && peer->peer_owner == dcp)
+				dcp_peer_release_locked(dcp);
+			mutex_unlock(&dcp_peer_lock);
+			put_device(peer_dev);
+			return wake_ret ? 0 : -ENODEV;
+		}
+		put_device(peer_dev);
 	}
 	/*
 	 * The platform limit keeps the reservation: the peer is an engine no
@@ -266,5 +309,6 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	r->peer_id = cpu_to_le32(peer->index);
 	r->extra_pipes = extra;
 	r->flags &= ~3;
+	mutex_unlock(&dcp_peer_lock);
 	return 0;
 }

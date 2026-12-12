@@ -129,15 +129,30 @@ static int macsmc_prepare_atomic(struct sys_off_data *data)
 static int macsmc_power_off(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
+	int ret, i;
 
 	dev_info(reboot->dev, "Issuing power off (off1)\n");
 
-	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(off1)) < 0) {
-		dev_err(reboot->dev, "Failed to issue MBSE = off1 (power_off)\n");
-	} else {
+	/*
+	 * The next handler is PSCI SYSTEM_OFF. Under a monitor that has no
+	 * power-off path it resets the machine instead, so a slow or refused
+	 * off1 must not hand over to it after only 100 ms: retry a refused
+	 * command and give an accepted one time to take effect.
+	 */
+	for (i = 0; i < 3; i++) {
+		ret = apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(off1));
+		if (ret >= 0)
+			break;
+		dev_warn(reboot->dev, "MBSE = off1 refused (%d), attempt %d\n", ret, i + 1);
 		mdelay(100);
-		WARN_ONCE(1, "Unable to power off system\n");
 	}
+	if (ret < 0) {
+		dev_err(reboot->dev, "Failed to issue MBSE = off1 (power_off)\n");
+		return NOTIFY_OK;
+	}
+	for (i = 0; i < 50; i++)
+		mdelay(100);
+	WARN_ONCE(1, "Unable to power off system: off1 accepted, power still on after 5 s\n");
 
 	return NOTIFY_OK;
 }
@@ -305,10 +320,25 @@ static const struct attribute_group macsmc_reboot_group = {
 };
 __ATTRIBUTE_GROUPS(macsmc_reboot);
 
+static u8 macsmc_last_shutdown_cause(struct apple_smc *smc)
+{
+	struct apple_smc_key_info info;
+	u8 cause;
+
+	if (apple_smc_get_key_info(smc, SMC_KEY(MESS), &info) < 0 ||
+	    !(info.flags & APPLE_SMC_READABLE) ||
+	    info.type_code != __SMC_KEY('u', 'i', '8', ' ') ||
+	    info.size != sizeof(cause) || apple_smc_read_u8(smc, SMC_KEY(MESS), &cause))
+		return 0;
+
+	return cause;
+}
+
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_reboot *reboot;
+	u8 cause;
 	int ret, i;
 
 	/*
@@ -382,7 +412,19 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Failed to register restart prepare handler\n");
-	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_HIGH,
+	/*
+	 * Restart through the SoC watchdog first (apple_wdt registers its
+	 * restart handler at priority 128) and keep the SMC as the fallback.
+	 * An SMC restart (MBSE = phra) intermittently never completes: the
+	 * SMC takes the machine down but it does not come back, and the
+	 * hardware watchdog that systemd-shutdown armed for the reboot never
+	 * fires either, so the Mac stays off until it is power-cycled or
+	 * reset over USB-C. On an M2 Mac mini that was 5 of 68 warm reboots;
+	 * restarting through the watchdog bite instead, 0 of 70. The SMC is
+	 * still told a restart is coming (macsmc_reboot_notify()) and still
+	 * handles power-off.
+	 */
+	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
 					    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
@@ -390,6 +432,10 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	ret = devm_register_reboot_notifier(&pdev->dev, &reboot->reboot_notify);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register reboot notifier\n");
+
+	cause = macsmc_last_shutdown_cause(smc);
+	if (cause)
+		dev_info(&pdev->dev, "Last shutdown cause (MESS): 0x%02x\n", cause);
 
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 

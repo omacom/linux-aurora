@@ -140,8 +140,25 @@ static int apple_msi_resume_noirq(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * After a cold hibernation restore the bootloader has re-trained the port
+ * without programming the MSI doorbell or map, so reprogram them before
+ * PCI devices resume and before any port cycle snapshots the tables.
+ */
+static int apple_msi_restore_noirq(struct device *dev)
+{
+	if (pm_hibernate_restored_cold())
+		apple_msi_hw_init(dev_get_drvdata(dev));
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops apple_msi_pm_ops = {
 	.resume_noirq = apple_msi_resume_noirq,
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = apple_msi_restore_noirq,
+#endif
 };
 
 static int apple_msi_probe(struct platform_device *pdev)

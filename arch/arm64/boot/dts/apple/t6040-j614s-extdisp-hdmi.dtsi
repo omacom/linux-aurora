@@ -1,37 +1,41 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J614s HDMI: dcpext2 -> atc3 display crossbar -> atcphy3 (fixed DP PHY) ->
- * on-board DP-to-HDMI converter.
+ * J614s external HDMI/Type-C dcpext2 chain: dcpext2 -> atc3 display crossbar ->
+ * atcphy3 (fixed DP PHY) -> on-board DP-to-HDMI converter, plus Type-C routes
+ * to typec0-2.
  *
- * The J614s ADT has no dcpext0, dart-dcpext0 or dispext0, and its DISPEXT0
- * power states are virtual (no_ps). Its second external display processor is
- * dcpext2, dcpext1's block shifted by 0x4000000 (ADT /arm-io/dcpext2 at
- * 0x406e00000 + 0x2_0000_0000, interrupts +0x48). The HDMI side (atc3-dpphy
- * dp-switch-dfp-endpoint 3, dp2hdmi-gpio0) is the J616s one.
+ * J614s ships with two display-pipe harvesting layouts: some units have
+ * dcpext0 + dcpext1 (like J616s, with DISPEXT2_* virtual/no_ps), while others
+ * have dcpext1 + dcpext2 (with no dcpext0 and DISPEXT0_* virtual/no_ps).
+ * t604x-j614-j616.dtsi already describes dcpext0; this file adds dcpext2
+ * (dcpext1's block shifted by 0x4000000, ADT /arm-io/dcpext2 at
+ * 0x406e00000 + 0x2_0000_0000, interrupts +0x48) alongside it while leaving
+ * dcpext0 intact.
  *
  * As the other external chains, everything here is DISABLED. The boot loader
- * fills dcpext2's firmware memory from this boot's ADT (aura t6041_exts) and
- * the enable gate (drivers/soc/apple/display-gate.c) powers the chain on
+ * fills firmware memory from this boot's live ADT only for the processor that
+ * exists on this Mac (aura t6041_exts), and the enable gate
+ * (drivers/soc/apple/display-gate.c) selects and powers only that HDMI chain
  * once the PMP is bound.
  */
 
 / {
 	reserved-memory {
-		dcpext2_text: dcpext2-text {
+		dcpext2_text: dcpext2-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext2_data: dcpext2-data {
+		dcpext2_data: dcpext2-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext2_heap: dcpext2-heap {
+		dcpext2_heap: dcpext2-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -50,6 +54,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
+		apple,hdcp-channels = <11 12>;
 		/*
 		 * PMGR bandwidth agent scratch: the bwr-agent the ADT dispext2
 		 * function-bw_req_interrupt0 (0x90) names, 0x20000 + 5 * 0x4000.
@@ -103,7 +108,7 @@
 
 				port {
 					dcpext2_typec0: endpoint {
-						remote-endpoint = <&typec0_dcpext0>;
+						remote-endpoint = <&typec0_dcpext2>;
 					};
 				};
 			};
@@ -115,7 +120,7 @@
 
 				port {
 					dcpext2_typec1: endpoint {
-						remote-endpoint = <&typec1_dcpext0>;
+						remote-endpoint = <&typec1_dcpext2>;
 					};
 				};
 			};
@@ -127,7 +132,7 @@
 
 				port {
 					dcpext2_typec2: endpoint {
-						remote-endpoint = <&typec2_dcpext0>;
+						remote-endpoint = <&typec2_dcpext2>;
 					};
 				};
 			};
@@ -218,33 +223,50 @@
 };
 
 /*
- * No dcpext0 on this board: keep it, its DARTs and its mailbox off for good,
- * and give its Type-C routes to dcpext2. Each connector's second display
- * endpoint (port@3 endpoint@1, labelled typecN_dcpext0) leads to dcpext2.
+ * Keep &dcpext0 (including its memory-region placeholders and typec-routes)
+ * intact for J614s units whose live ADT has dcpext0 + dcpext1, and add
+ * dcpext2's Type-C endpoints alongside them. Only the HDMI processor handed
+ * over by the boot loader has its routes enabled by display-gate; the Type-C
+ * core passes over routes whose nodes stay disabled.
  */
-&dcpext0 {
-	/delete-property/ memory-region;
-	/delete-property/ memory-region-names;
-	/delete-node/ typec-routes;
+&typec0 {
+	ports {
+		port@3 {
+			typec0_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+		};
+	};
 };
 
-&typec0_dcpext0 {
-	remote-endpoint = <&dcpext2_typec0>;
+&typec1 {
+	ports {
+		port@3 {
+			typec1_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+		};
+	};
 };
 
-&typec1_dcpext0 {
-	remote-endpoint = <&dcpext2_typec1>;
-};
-
-&typec2_dcpext0 {
-	remote-endpoint = <&dcpext2_typec2>;
+&typec2 {
+	ports {
+		port@3 {
+			typec2_dcpext2: endpoint@2 {
+				reg = <2>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+		};
+	};
 };
 
 /*
  * HDMI audio: dcpext2's audio is ADT dp-audio3 (DPA3: SIO DMA channel 0x6a,
- * power state DPA3 at 0x502280248 under DPA_P), as dcpext0's is DPA1 (0x66)
- * and dcpext1's DPA2 (0x68) in t6040-j616s-dpaudio.dtsi. DPA1 stays wired to
- * the absent dcpext0 and reports no audio support.
+ * power state DPA3 at 0x502280248 under DPA_P), while dcpext0's DPA1 (0x66)
+ * and dcpext1's DPA2 (0x68) remain wired in t6040-j616s-dpaudio.dtsi so
+ * whichever HDMI processor is present on a given J614s has its audio path.
  */
 / {
 	dpaudio3: audio-controller-3 {

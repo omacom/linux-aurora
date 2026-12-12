@@ -473,8 +473,9 @@ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
 	int res;
 
 	/*
-	 * Let the host drop its view of the tunnel before the paths go, while
-	 * what is behind it can still be reached.
+	 * Tell the host that the tunnel is going, before the paths go. A
+	 * deauthorization has let it drop what is behind the tunnel before
+	 * taking tb->lock (pci_tunnel_disapprove_begin).
 	 */
 	if (!activate) {
 		res = tb_pci_tunnel_deactivate_host(tunnel);
@@ -1276,8 +1277,15 @@ static int tb_dp_bandwidth_alloc_mode_enable(struct tb_tunnel *tunnel)
 	for (granularity = 250; tmp / granularity > 255 && granularity <= 1000;
 	     granularity *= 2)
 		;
-	/* The host's own OS programs these adapters at 1 Gb/s. */
-	if (tb_port_dp_bw_held_ack(in))
+	/*
+	 * The host's own OS programs these adapters at 1 Gb/s. The M4
+	 * family's DPTX (TB_HOST_DP_SHARED_RATE) rounds its request to
+	 * 1 Gb/s too: at HBR2 x4 it asks 18000 Mb/s, above the 17500 a
+	 * 250 Mb/s granularity allows.
+	 */
+	if (tb_port_dp_bw_held_ack(in) ||
+	    (tb_port_is_apple_host_dpin(in) &&
+	     tb_host_dp_policy(in->sw->tb->nhi, TB_HOST_DP_SHARED_RATE)))
 		granularity = 1000;
 
 	tb_tunnel_dbg(tunnel, "granularity %d Mb/s\n", granularity);
@@ -1474,9 +1482,13 @@ static void tb_dp_dprx_work(struct work_struct *work)
 		/*
 		 * Nothing drives the tunnel yet, so DPRX cannot be done: leave
 		 * the adapter alone and let the timeout run from when the host
-		 * takes it.
+		 * takes it, also while an attempt to hand it to a display
+		 * runs. The await callback is told; whether a display may be
+		 * reading the DPRX it asks tb_dp_tunnel_retirable().
 		 */
 		tunnel->dprx_timeout = dprx_timeout_to_ktime(dprx_timeout);
+		if (tunnel->await_callback)
+			tunnel->await_callback(tunnel, tunnel->callback_data);
 		queue_delayed_work(tb->wq, &tunnel->dprx_work,
 				   msecs_to_jiffies(TB_DPRX_AWAIT_POLL_DELAY));
 		mutex_unlock(&tb->lock);
@@ -1506,6 +1518,77 @@ static void tb_dp_dprx_work(struct work_struct *work)
 	tunnel->callback(tunnel, tunnel->callback_data);
 	tb_tunnel_put(tunnel);
 	tb_domain_put(tb);
+}
+
+/**
+ * tb_dp_tunnel_dprx_pending() - Is a DP tunnel's DPRX read under way?
+ * @tunnel: DP tunnel
+ *
+ * The tunnel is activated and its DPRX capability read is running, not
+ * given up. Domain lock held.
+ *
+ * Return: %true if so.
+ */
+bool tb_dp_tunnel_dprx_pending(struct tb_tunnel *tunnel)
+{
+	lockdep_assert_held(&tunnel->tb->lock);
+	return tb_tunnel_is_dp(tunnel) && tunnel->state == TB_TUNNEL_ACTIVATING &&
+	       tunnel->dprx_started && !tunnel->dprx_canceled;
+}
+
+/**
+ * tb_dp_tunnel_release_display() - May a re-link take a DP tunnel's DP IN?
+ * @tunnel: DP tunnel
+ *
+ * While the tunnel's DPRX read is under way, a display it was handed to
+ * wakes and trains the DP IN adapter from its firmware's calls; torn down
+ * then, the display loses the adapter under those calls. Only a host that
+ * still waits for a display pipeline for the tunnel, with no attempt to hand
+ * it to one under way, lets it go: it retires the tunnel's display handoff
+ * now (&tb_nhi_ops.dp_tunnel_retire_waiting), atomically against such an
+ * attempt, and the tunnel is torn down without telling it again. Domain lock
+ * held.
+ *
+ * Return: %true if the tunnel may be torn down now, %false if a display may
+ * be reading its DPRX.
+ */
+bool tb_dp_tunnel_release_display(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (!tb_dp_tunnel_dprx_pending(tunnel))
+		return true;
+	if (!ops || !ops->dp_tunnel_retire_waiting)
+		return false;
+	if (tunnel->host_dp_notified &&
+	    !ops->dp_tunnel_retire_waiting(tunnel->tb->nhi, tunnel->src_port,
+					   tunnel->host_dp_generation))
+		return false;
+	tunnel->host_dp_notified = false;
+	return true;
+}
+
+/**
+ * tb_dp_tunnel_retirable() - May a re-link held for a DP tunnel go ahead?
+ * @tunnel: DP tunnel whose DPRX read is under way
+ *
+ * The host waits for a display pipeline for the tunnel, with no attempt to
+ * hand it to a display under way (&tb_nhi_ops.dp_tunnel_retirable): no
+ * display reads its DPRX, and a re-link held for one may be decided again,
+ * which tb_dp_tunnel_release_display() then settles. Domain lock held.
+ *
+ * Return: %true if so.
+ */
+bool tb_dp_tunnel_retirable(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	lockdep_assert_held(&tunnel->tb->lock);
+	if (!ops || !ops->dp_tunnel_retirable)
+		return false;
+	return !tunnel->host_dp_notified ||
+	       ops->dp_tunnel_retirable(tunnel->tb->nhi, tunnel->src_port,
+					tunnel->host_dp_generation);
 }
 
 static int tb_dp_dprx_start(struct tb_tunnel *tunnel)
@@ -2659,18 +2742,66 @@ static int tb_usb3_pre_activate(struct tb_tunnel *tunnel)
 						 &tunnel->allocated_down);
 }
 
+/**
+ * tb_usb3_tunnel_activate_host() - Tell the host that its USB3 tunnel is up
+ * @tunnel: USB3 tunnel whose adapters are enabled
+ *
+ * Only the tunnel that starts at the host router carries the host's own USB
+ * controller; the tunnels between the routers behind it do not. A tunnel
+ * written again after a sleep that kept it is not announced twice.
+ *
+ * Return: %0 on success, negative errno from the host otherwise.
+ */
+int tb_usb3_tunnel_activate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || tb_route(tunnel->src_port->sw))
+		return 0;
+	if (ops && ops->usb3_tunnel_changed) {
+		/* Also take back a change the host only made in part. */
+		tunnel->host_usb3_activated = true;
+		return ops->usb3_tunnel_changed(tunnel->tb->nhi, true);
+	}
+	return 0;
+}
+
+/**
+ * tb_usb3_tunnel_deactivate_host() - Tell the host that its USB3 tunnel goes
+ * @tunnel: USB3 tunnel about to be disabled
+ *
+ * Undoes tb_usb3_tunnel_activate_host(), once.
+ */
+void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || !tunnel->host_usb3_activated)
+		return;
+	tunnel->host_usb3_activated = false;
+	if (ops && ops->usb3_tunnel_changed)
+		ops->usb3_tunnel_changed(tunnel->tb->nhi, false);
+}
+
 static int tb_usb3_activate(struct tb_tunnel *tunnel, bool activate)
 {
 	int res;
+
+	/* The host's controller leaves the tunnel before its adapters go. */
+	if (!activate)
+		tb_usb3_tunnel_deactivate_host(tunnel);
 
 	res = tb_usb3_port_enable(tunnel->src_port, activate);
 	if (res)
 		return res;
 
-	if (tb_port_is_usb3_up(tunnel->dst_port))
-		return tb_usb3_port_enable(tunnel->dst_port, activate);
+	if (tb_port_is_usb3_up(tunnel->dst_port)) {
+		res = tb_usb3_port_enable(tunnel->dst_port, activate);
+		if (res)
+			return res;
+	}
 
-	return 0;
+	return activate ? tb_usb3_tunnel_activate_host(tunnel) : 0;
 }
 
 static int tb_usb3_consumed_bandwidth(struct tb_tunnel *tunnel,

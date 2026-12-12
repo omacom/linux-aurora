@@ -1473,6 +1473,15 @@ static int kvm_translate_vncr(struct kvm_vcpu *vcpu, bool *is_gmem)
 
 	*is_gmem = kvm_slot_has_gmem(memslot);
 	if (!*is_gmem) {
+		/*
+		 * The VNCR fixmap is cacheable, so it must not alias memory
+		 * that stage 2 maps Normal-NC.
+		 */
+		if (kvm_memslot_gfn_reject_vncr(memslot, gfn)) {
+			fail_s1_walk(&vt->wr, ESR_ELx_FSC_EXTABT, false);
+			return -EINVAL;
+		}
+
 		pfn = __kvm_faultin_pfn(memslot, gfn, write_fault ? FOLL_WRITE : 0,
 					&writable, &page);
 		if (is_error_noslot_pfn(pfn)) {

@@ -14,6 +14,8 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
 
+#define APPLE_USE_PMP
+
 / {
 	compatible = "apple,t8112", "apple,arm-platform";
 
@@ -25,11 +27,20 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where the
+	 * machine has one, its package power target from the ADT (pmgr/clpc
+	 * cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
 	clpc: performance-controller {
 		compatible = "apple,t8112-clpc", "apple,clpc";
 		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 	};
 
 	cpus {
@@ -565,6 +576,7 @@
 				<0x2 0x4000000 0 0x1000000>;
 			reg-names = "asc", "sgx";
 			mboxes = <&agx_mbox>;
+			apple,clpc = <&clpc>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_gfx>;
 			#else
@@ -604,7 +616,11 @@
 			apple,ppm-filter-time-constant-ms = <34>;
 			apple,ppm-ki = <205.0>;
 			apple,ppm-kp = <0.75>;
+			apple,pwr-filter-time-constant = <313>;
+			apple,pwr-integral-gain = <0.0202129>;
+			apple,pwr-integral-min-clamp = <0>;
 			apple,pwr-min-duty-cycle = <40>;
+			apple,pwr-proportional-gain = <5.2831855>;
 			apple,core-leak-coef = <1920.0>;
 			apple,sram-leak-coef = <74.0>;
 		};
@@ -699,7 +715,9 @@
 
 		isp_dart0: iommu@22c4a8000 {
 			compatible = "apple,t8110-dart";
-			reg = <0x2 0x2c4a8000 0x0 0x4000>;
+			reg = <0x2 0x2c4a8000 0x0 0x4000>,
+			      <0x2 0x2c4ac000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 274 IRQ_TYPE_LEVEL_HIGH>;
@@ -790,9 +808,11 @@
 
 		dcp: dcp@231c00000 {
 			compatible = "apple,t8112-dcp", "apple,dcp";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <5 6>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
@@ -805,6 +825,7 @@
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_disp0>;
+			apple,pmp-report = <&pmp_report_disp0>;
 			#else
 			power-domains = <&ps_disp0_cpu0>;
 			#endif
@@ -1064,7 +1085,6 @@
 			dmas = <&sio 0x64>;
 			dma-names = "tx";
 			power-domains = <&ps_dpa0>;
-			status = "disabled";
 
 			ports {
 				#address-cells = <1>;
@@ -1163,7 +1183,31 @@
 
 		pmp_dart: iommu@23b300000 {
 			compatible = "apple,t8110-dart";
-			reg = <0x2 0x3b300000 0x0 0x4000>;
+			reg = <0x2 0x3b300000 0x0 0x4000>,
+			      <0x2 0x3b304000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
+			/*
+			 * The loader's address filter, from the ADT's dapf-instance-0,
+			 * written back after a sleep.
+			 */
+			apple,dapf-ranges = /bits/ 64 <0x20001c000 0x200051000
+						     0x20005c000 0x200091000
+						     0x20009c000 0x2000d1000
+						     0x2000dc000 0x200111000
+						     0x200150000 0x200f1c000
+						     0x201004000 0x201004060
+						     0x201404000 0x201404060
+						     0x201804000 0x201804060
+						     0x201c04000 0x201c04060
+						     0x210e40000 0x210e7ffff
+						     0x211e40000 0x211e7ffff
+						     0x26b904000 0x26b913fff
+						     0x204d14000 0x204e24000
+						     0x211ee0000 0x211eedf07
+						     0x211ef0000 0x211ef5f07
+						     0x210ee0000 0x210ee5f07>;
+			apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31 0x31 0x31
+					   0x31 0x31 0x31 0x31 0x31 0x31 0x31 0x31>;
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
@@ -1177,97 +1221,97 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			pmp_report_gfx: report@4 {
+			pmp_report_gfx: report@6 {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x4>;
+				reg = <0x6>;
 				label = "pmp-gfx";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_gfx>;
 			};
 
-			pmp_report_ane_sys: report@5 {
+			pmp_report_ane_sys: report@7 {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x5>;
+				reg = <0x7>;
 				label = "pmp-ane-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_ane_sys>;
 				status = "disabled";
 			};
 
-			pmp_report_isp_sys: report@6 {
+			pmp_report_isp_sys: report@8 {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x6>;
+				reg = <0x8>;
 				label = "pmp-isp-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_isp_sys>;
 				status = "disabled";
 			};
 
-			pmp_report_disp0: report@7 {
+			pmp_report_disp0: report@9 {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x7>;
+				reg = <0x9>;
 				label = "pmp-disp0";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_disp0_cpu0>;
 				apple,always-on;
 			};
 
-			pmp_report_dispext: report@8 {
+			pmp_report_dispext: report@a {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x8>;
+				reg = <0xa>;
 				label = "pmp-dispext";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_dispext_cpu0>;
 			};
 
-			pmp_report_venc_sys: report@9 {
+			pmp_report_venc_sys: report@b {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0x9>;
+				reg = <0xb>;
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
 				status = "disabled";
 			};
 
-			pmp_report_avd_sys: report@a {
+			pmp_report_avd_sys: report@c {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0xa>;
+				reg = <0xc>;
 				label = "pmp-avd-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_avd_sys>;
 			};
 
-			pmp_report_msr: report@b {
+			pmp_report_msr: report@d {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0xb>;
+				reg = <0xd>;
 				label = "pmp-msr";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_msr>;
 				status = "disabled";
 			};
 
-			pmp_report_jpg: report@c {
+			pmp_report_jpg: report@e {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0xc>;
+				reg = <0xe>;
 				label = "pmp-jpg";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_jpg>;
 				status = "disabled";
 			};
 
-			pmp_report_scodec: report@d {
+			pmp_report_scodec: report@f {
 				compatible = "apple,t8112-pmp-v2-report-entry",
 					"apple,t6000-pmp-v2-report-entry";
-				reg = <0xd>;
+				reg = <0xf>;
 				label = "pmp-scodec";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_scodec>;
@@ -1308,6 +1352,47 @@
 			#size-cells = <1>;
 			reg = <0x2 0x3b700000 0 0x14000>;
 			/* child nodes are added in t8103-pmgr.dtsi */
+		};
+
+		dcp_power: display-power@23b700000 {
+			compatible = "apple,t8112-display-power", "apple,t8103-display-power";
+			reg = <0x2 0x3b700000 0x0 0x14000>;
+			reg-names = "ps";
+		};
+
+		sleep: sleep@23b700000 {
+			compatible = "apple,t8112-sleep";
+			reg = <0x2 0x3b700000 0x0 0x14000>,
+			      <0x2 0x3b724000 0x0 0x4000>,
+			      <0x2 0x3b734000 0x0 0x10>,
+			      <0x2 0x3b760000 0x0 0x4000>,
+			      <0x2 0x3b780000 0x0 0x8>,
+			      <0x2 0x3d2d4000 0x0 0x4>,
+			      <0x2 0x3d2b0000 0x0 0x30>,
+			      <0x2 0x3d714000 0x0 0x100>,
+			      <0x2 0x3d004000 0x0 0x48>,
+			      <0x2 0x3d280000 0x0 0x4000>,
+			      <0x2 0x3b000000 0x0 0x70000>,
+			      <0x2 0x0001c000 0x0 0x4000>,
+			      <0x2 0x00024000 0x0 0x1000>,
+			      <0x2 0x00064000 0x0 0x1000>,
+			      <0x2 0x000a4000 0x0 0x1000>,
+			      <0x2 0x000e4000 0x0 0x1000>,
+			      <0x2 0x01000000 0x0 0x1000>;
+			reg-names = "ps", "pwrgate", "cpu-start", "cllt",
+				    "cluster", "commit", "wdt", "spmi",
+				    "wake", "ps-aon", "clk-mux",
+				    "mcc-ctl", "mcc-a", "mcc-b", "mcc-c",
+				    "mcc-d", "mcc-e";
+			apple,display-coprocessors = <&dcp>;
+			apple,pinctrl = <&pinctrl_ap>;
+			/*
+			 * The SoC's wake controller sources every T8112 board has: the AOP, NUB
+			 * (PMU RTC alarm 58), SMC and both ATC ports. Boards with an MTP add its
+			 * sources (229, 231, 248).
+			 */
+			apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147
+					     154 155 156 157>;
 		};
 
 		cio_reset: reset-controller@23b790000 {
@@ -1544,11 +1629,20 @@
 				<0x2 0x3fe00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+			apple,sleep-late-notice;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				/*
+				 * gP0d is the radio's REG_ON (the ports' PWREN), written as
+				 * /amfm function-reg_on describes it in the J413 and J473
+				 * ADTs, pKW4('gP0d', 0x800000). A plain output command
+				 * leaves the radio unpowered through a deep sleep.
+				 */
+				apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 			};
 
 			smc_reboot: reboot {
@@ -1701,7 +1795,6 @@
 			interrupt-names = "send-empty", "send-not-empty",
 				"recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
-			status = "disabled";
 		};
 
 		aop_dart: iommu@24a808000 {
@@ -1710,7 +1803,6 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 338 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
 		};
 
 		aop_spmi0: spmi@24a894000 {
@@ -1739,7 +1831,6 @@
 					      <&aic AIC_IRQ 359 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>;
 			iommus = <&aop_dart 10>;
-			status = "disabled";
 		};
 
 		aop: aop@24ac00000 {
@@ -1749,8 +1840,6 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0>;
-
-			status = "disabled";
 
 			aop_audio: audio {
 				compatible = "apple,t8112-aop-audio", "apple,aop-audio";
@@ -1763,7 +1852,7 @@
 				// intentionally empty
 			};
 
-			las {
+			aop_las: las {
 				compatible = "apple,t8112-aop-las", "apple,aop-las";
 			};
 		};
@@ -1874,6 +1963,7 @@
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
+			power-domains = <&ps_sep>, <&ps_gpio>;
 			status = "disabled";
 		};
 
@@ -1904,9 +1994,10 @@
 			reg = <0x2 0x69080000 0x0 0x10000>,
 				<0x2 0x69090000 0x0 0x10000>,
 				<0x2 0x690a0000 0x0 0x4000>,
-				<0x2 0x69100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>;
+				<0x2 0x69100000 0x0 0x10000>,
+				<0x2 0x69070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+			iommus = <&avd_dart 0>, <&avd_dart 1>;
 			dma-coherent;
 		};
 
@@ -1970,6 +2061,17 @@
 				<&ps_ane_base>, <&ps_ane_set1>, <&ps_ane_set2>,
 				<&ps_ane_set3>, <&ps_ane_set4>;
 			mboxes = <&ane_mbox>;
+			/*
+			 * For a boot loader preload hand-off (macOS 27.2 stubs),
+			 * from the J473 27.2 ADT: ane-type and dart-ane
+			 * dapf-instance-0, inclusive CPU addresses, in record
+			 * order. The legacy disk loader ignores them.
+			 */
+			apple,ane-type = <0x80>;
+			apple,dapf-ranges = /bits/ 64 <0x22b45c000 0x22b45c003>,
+					    /bits/ 64 <0x23b70c000 0x23b70c03b>,
+					    /bits/ 64 <0x23b7004a8 0x23b7004ab>,
+					    /bits/ 64 <0x206468000 0x206468003>;
 		};
 
 		dispext0_dart: iommu@271304000 {
@@ -2010,9 +2112,11 @@
 
 		dcpext: dcp@271c00000 {
 			compatible = "apple,t8112-dcpext", "apple,dcpext";
+			apple,display-power = <&dcp_power>;
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <7 8>;
 			phandle = <&dcpext>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
@@ -2026,6 +2130,7 @@
 			apple,iomfb-surfaces = <1 1 0 1>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_dispext>;
+			apple,pmp-report = <&pmp_report_dispext>;
 			#else
 			power-domains = <&ps_dispext_cpu0>;
 			#endif
@@ -2193,6 +2298,11 @@
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
 				power-domains = <&ps_atc0_pcie>;
+				/*
+				 * 4 GiB IOVA space; its 32-bit MMIO window is the upper
+				 * 2 GiB of bus space.
+				 */
+				apple,dma-range = <0x0 0x4000 0x0 0x7fffc000>;
 			};
 
 			apciec0: pcie@3b0000000 {
@@ -2248,6 +2358,17 @@
 							<0 0 0 3 &apciec0_port 0 0 0 2>,
 							<0 0 0 4 &apciec0_port 0 0 0 3>;
 				};
+			};
+
+			m2_apciec0_piodma: dma@3a2000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x3 0xa2000000 0x0 0x4000>,
+					<0x3 0xa2004000 0x0 0x4000>,
+					<0x3 0xa2008000 0x0 0x4000>,
+					<0x3 0xa0008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1026 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec0_dart 15>;
 			};
 		};
 
@@ -2416,6 +2537,11 @@
 				interrupts = <AIC_IRQ 1025 IRQ_TYPE_LEVEL_HIGH>;
 				#iommu-cells = <1>;
 				power-domains = <&ps_atc1_pcie>;
+				/*
+				 * 4 GiB IOVA space; its 32-bit MMIO window is the lower
+				 * 2 GiB of bus space and the last page holds the MSI doorbell.
+				 */
+				apple,dma-range = <0x0 0x80000000 0x0 0x7fffc000>;
 			};
 
 			apciec1: pcie@530000000 {
@@ -2471,6 +2597,17 @@
 							<0 0 0 3 &apciec1_port 0 0 0 2>,
 							<0 0 0 4 &apciec1_port 0 0 0 3>;
 				};
+			};
+
+			m2_apciec1_piodma: dma@522000000 {
+				compatible = "apple,t8112-pciec-piodma", "apple,pciec-piodma";
+				reg = <0x5 0x22000000 0x0 0x4000>,
+					<0x5 0x22004000 0x0 0x4000>,
+					<0x5 0x22008000 0x0 0x4000>,
+					<0x5 0x20008000 0x0 0x4000>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1107 IRQ_TYPE_LEVEL_HIGH>;
+				iommus = <&apciec1_dart 15>;
 			};
 		};
 
@@ -2581,8 +2718,9 @@
 			      <0x6 0x81000000 0x0 0x4000>,
 			      <0x6 0x82000000 0x0 0x4000>,
 			      <0x6 0x83000000 0x0 0x4000>,
-			      <0x6 0x84000000 0x0 0x4000>;
-			reg-names = "config", "rc", "port0", "port1", "port2", "port3";
+			      <0x6 0x84000000 0x0 0x4000>,
+			      <0x6 0x8c000000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "port1", "port2", "port3", "axi2af";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 781 IRQ_TYPE_LEVEL_HIGH>,
@@ -2742,6 +2880,15 @@
 	apple,dcs-state-count = <5>;
 	apple,peak-bandwidth-bytes-per-second = /bits/ 64 <102400000000>;
 	apple,bandwidth-class-bytes-per-second = /bits/ 64 <100000000000>;
+#ifdef APPLE_USE_PMP
+	apple,pmp = <&pmp>;
+	/*
+	 * Demand-driven CPU memory floor on PACC0: top DCS (class 0x25, level 4
+	 * of 5) and fabric (class 0x21, level 2 of 3) states while the CPUs are
+	 * busy. Without it the PMP leaves DRAM/fabric at idle under CPU load.
+	 */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+#endif
 };
 
 #include "t8112-peripherals.dtsi"

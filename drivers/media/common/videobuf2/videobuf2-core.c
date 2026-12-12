@@ -1445,8 +1445,10 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 				}
 			}
 
-			if (vb->planes[plane].dbuf_duplicated)
+			if (vb->planes[plane].dbuf_duplicated) {
+				planes[plane].dbuf = NULL;
 				continue;
+			}
 
 			/* Acquire each plane's memory */
 			mem_priv = call_ptr_memop(attach_dmabuf,
@@ -1462,6 +1464,7 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 
 			vb->planes[plane].dbuf = planes[plane].dbuf;
 			vb->planes[plane].mem_priv = mem_priv;
+			planes[plane].dbuf = NULL;
 
 			/*
 			 * This pins the buffer(s) with dma_buf_map_attachment()). It's done
@@ -1477,8 +1480,10 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			vb->planes[plane].dbuf_mapped = 1;
 		}
 	} else {
-		for (plane = 0; plane < vb->num_planes; ++plane)
+		for (plane = 0; plane < vb->num_planes; ++plane) {
 			dma_buf_put(planes[plane].dbuf);
+			planes[plane].dbuf = NULL;
+		}
 	}
 
 	/*
@@ -1514,13 +1519,26 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 	return 0;
 
 err_put_planes:
+	/*
+	 * Validation failed before anything in vb->planes changed: drop only
+	 * the new references and keep the current attachment. buf_cleanup was
+	 * not called for it, so the driver may still use that memory.
+	 */
 	for (plane = 0; plane < vb->num_planes; ++plane) {
 		if (!IS_ERR_OR_NULL(planes[plane].dbuf))
 			dma_buf_put(planes[plane].dbuf);
 	}
+
+	return ret;
+
 err_put_vb2_buf:
 	/* In case of errors, release planes that were already acquired */
 	__vb2_buf_dmabuf_put(vb);
+	/* and the references of planes that were not attached yet. */
+	for (plane = 0; plane < vb->num_planes; ++plane) {
+		if (planes[plane].dbuf)
+			dma_buf_put(planes[plane].dbuf);
+	}
 
 	return ret;
 }

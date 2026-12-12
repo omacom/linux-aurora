@@ -32,8 +32,10 @@ def main():
     struct = re.search(r'^struct apple_dart_cio \{.*?\n\};', sources[paths[4]],
                        re.M | re.S).group()
     names = ['apple_dart_cio_bank', 'apple_dart_cio_check',
-             'apple_dart_cio_prepare', 'apple_dart_cio_gapf', 'apple_dart_cio_reopen',
-             'apple_dart_cio_off', 'apple_dart_cio_on', 'apple_dart_cio_finish']
+             'apple_dart_cio_prepare_common', 'apple_dart_cio_prepare',
+             'apple_dart_cio_prepare_runtime', 'apple_dart_cio_gapf',
+             'apple_dart_cio_reopen', 'apple_dart_cio_off',
+             'apple_dart_cio_on', 'apple_dart_cio_finish']
     methods = '\n'.join(function(owner, n) for n in names)
     gate = '\n'.join(function(sources[paths[3]], n) for n in [
         'apple_dart_sleep_writer_get', 'apple_dart_sleep_writer_put', 'apple_dart_sleep_close'])
@@ -59,7 +61,42 @@ def main():
         'overwrite-gapf-neighbors': ('APPLE_PS_PROT_SLICE(s->slice), BIT(4),',
                                     'APPLE_PS_PROT_SLICE(s->slice), ~0U,'),
         'prepare-skips-check': ('ret = apple_dart_cio_check(s, false);', 'ret = 0;'),
+        'system-sleep-unmarked': ('WRITE_ONCE(s->dart->cio_sleep, true);', '(void)0;'),
+        'system-sleep-left-marked': ('\tWRITE_ONCE(dart->cio_sleep, false);\n', ''),
         'skip-v24-error-enables': ('apple_dart_t8110_enable_errors(s->dart);', '(void)0;'),
+        'leak-gapf-protect': ('if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {',
+                              'if (false) {'),
+        'reopen-before-gapf-release': (
+            '\tif (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {\n'
+            '\t\tret = apple_dart_cio_gapf(s, false);\n'
+            '\t\tif (ret) {\n'
+            '\t\t\tdev_err(s->dart->dev,\n'
+            '\t\t\t\t"CIO DART slice %u release failed: %d\\n",\n'
+            '\t\t\t\ts->slice, ret);\n'
+            '\t\t\treturn ret;\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\t/* Updates that came after the restore\'s flush are flushed; requesters still wait. */\n'
+            '\tret = apple_dart_cio_reopen(s);\n'
+            '\tif (ret) {\n'
+            '\t\tdev_err(s->dart->dev, "CIO DART reopen failed: %d\\n", ret);\n'
+            '\t\treturn ret;\n'
+            '\t}',
+            '\tret = apple_dart_cio_reopen(s);\n'
+            '\tif (ret) {\n'
+            '\t\tdev_err(s->dart->dev, "CIO DART reopen failed: %d\\n", ret);\n'
+            '\t\treturn ret;\n'
+            '\t}\n'
+            '\tif (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {\n'
+            '\t\tret = apple_dart_cio_gapf(s, false);\n'
+            '\t\tif (ret) {\n'
+            '\t\t\tdev_err(s->dart->dev,\n'
+            '\t\t\t\t"CIO DART slice %u release failed: %d\\n",\n'
+            '\t\t\t\ts->slice, ret);\n'
+            '\t\t\treturn ret;\n'
+            '\t\t}\n'
+            '\t}',
+        ),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

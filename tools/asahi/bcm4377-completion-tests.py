@@ -19,6 +19,7 @@ struct ring_state {
 };
 struct bcm4377_data {
 	struct ring_state *ring_state;
+	bool unquiesce_pending;
 };
 struct bcm4377_completion_ring {
 	u16 ring_id, n_entries;
@@ -26,6 +27,7 @@ struct bcm4377_completion_ring {
 };
 
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define dma_rmb() ((void)0)
 #define le16_to_cpu(x) (x)
 #define cpu_to_le16(x) (x)
@@ -65,14 +67,15 @@ int main(void)
 	}
 
 	state.completion_ring_head[0] = last;
+	data.unquiesce_pending = true;
 	bcm4377_poll_completion_ring(&data, &ring);
-	assert(handled == 0 && state.completion_ring_tail[0] == last);
+	assert(handled == 0 && state.completion_ring_tail[0] == last && data.unquiesce_pending);
 
 	/* Wrap around. A completion added mid-poll belongs to the next poll. */
 	state.completion_ring_head[0] = 1;
 	advance_head = true;
 	bcm4377_poll_completion_ring(&data, &ring);
-	assert(handled == 2 && slots[0] == last && slots[1] == 0);
+	assert(handled == 2 && slots[0] == last && slots[1] == 0 && !data.unquiesce_pending);
 	assert(state.completion_ring_tail[0] == 1);
 	bcm4377_poll_completion_ring(&data, &ring);
 	assert(handled == 3 && slots[2] == 1 && state.completion_ring_tail[0] == 2);

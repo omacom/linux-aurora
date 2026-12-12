@@ -413,12 +413,12 @@ config SENSORS_ARCTIC_FAN_CONTROLLER
 	  will be called arctic_fan_controller.
 
 config SENSORS_APPLE_AON_PTD
-	tristate "Apple AON PTD battery telemetry (M4 Pro)"
+	tristate "Apple AON PTD power telemetry"
 	depends on (ARCH_APPLE && OF) || COMPILE_TEST
-	depends on HAS_IOMEM
+	depends on HAS_IOMEM && 64BIT
 	help
-	  Read-only battery voltage and battery-side power from the always-on
-	  power telemetry (PTD) block of Apple M4 Pro (T6041) machines. The
+	  Read battery voltage, battery-side power and the package thermal
+	  budget from device-tree-described records in the PTD block. The
 	  driver maps only the block's non-consuming peek window, takes no
 	  interrupts, writes nothing and sets no trips.
 
@@ -426,12 +426,12 @@ config SENSORS_APPLE_AON_PTD
 	  be called apple-aon-ptd-hwmon.
 
 config SENSORS_APPLE_AON_PTD_KUNIT_TEST
-	bool "KUnit tests for the Apple AON PTD battery telemetry" if !KUNIT_ALL_TESTS
+	bool "KUnit tests for the Apple AON PTD power telemetry" if !KUNIT_ALL_TESTS
 	depends on SENSORS_APPLE_AON_PTD && KUNIT=y
 	default KUNIT_ALL_TESTS
 	help
 	  Unit tests for the record placement checks, the stable two-read
-	  sample and the unit conversions of the Apple AON PTD battery
+	  sample and the unit conversions of the Apple AON PTD power
 	  telemetry driver. No hardware is needed. Only useful for kernel
 	  developers.
 

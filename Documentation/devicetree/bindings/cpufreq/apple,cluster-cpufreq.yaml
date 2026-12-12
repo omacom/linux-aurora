@@ -60,13 +60,15 @@ properties:
     description: |
       PMP report region and cluster effort lane. Increasing firmware effort
       imposes a maximum-frequency QoS constraint alongside thermal cooling.
-      If the PMP is unavailable, cpufreq retains its fallback ceiling.
+      If the PMP is unavailable, cpufreq retains its fallback ceiling. A
+      disabled report node means the board does not run the PMP; where the
+      limit is optional for the SoC, no limit applies then.
     items:
       - items:
           - description: PMP report region
-          - description: Cluster lane (0 for E, 1 for P on T8140 and T8142; 0 for
-              E, 1 for P0, 2 for P1 on T6041; 0 for M0, 1 for M1, 2 for P
-              on T6050)
+          - description: Cluster lane (0 for E, 1 for P on T6030, T8132,
+              T8140, T8142 and T8152; 0 for E, 1 for P0, 2 for P1 on T6041;
+              0 for M0, 1 for M1, 2 for P on T6050)
             enum: [0, 1, 2]
 
   apple,firmware-managed-thermal:

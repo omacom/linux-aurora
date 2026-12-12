@@ -53,8 +53,8 @@ impl SubmitRecord {
 pub(crate) mod devctl {
     /// Re-import Globals.
     pub(crate) const IMPORT_GLOBALS: u32 = 0x34;
-    /// Start.
-    pub(crate) const START: u32 = 0x0a;
+    /// Set the firmware idle power-off policy.
+    pub(crate) const IDLE_POWER_OFF: u32 = 0x0a;
     /// Initial no-op, staged before the initdata doorbell.
     pub(crate) const NOP: u32 = 0x1a;
     /// PB growth reply.
@@ -64,23 +64,20 @@ pub(crate) mod devctl {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Opcodes {
         pub(crate) import_globals: u32,
-        pub(crate) start: u32,
         pub(crate) nop: u32,
         pub(crate) grow_reply: u32,
     }
 
     pub(crate) const V25G83: Opcodes = Opcodes {
         import_globals: IMPORT_GLOBALS,
-        start: START,
         nop: NOP,
         grow_reply: GROW_REPLY,
     };
 
-    /// 26B123 device-control opcodes (re-import Globals 0x35, start 0x0a, no-op 0x19,
+    /// 26B123 device-control opcodes (re-import Globals 0x35, no-op 0x19,
     /// PB growth reply 7).
     pub(crate) const V26B123: Opcodes = Opcodes {
         import_globals: 0x35,
-        start: 0x0a,
         nop: 0x19,
         grow_reply: 7,
     };
@@ -100,6 +97,13 @@ impl DevCtl {
         let mut words = [0; 16];
         words[0] = opcode;
         Self { words }
+    }
+
+    /// A zero argument wakes the GPU and holds it on. One permits firmware-managed idle.
+    pub(crate) fn idle_power_off(allow: bool) -> Self {
+        let mut record = Self::op(devctl::IDLE_POWER_OFF);
+        record.words[1] = u32::from(allow);
+        record
     }
 
     /// The opcode.

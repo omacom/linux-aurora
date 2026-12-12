@@ -22,6 +22,12 @@ const FIRST_RENDER_POOL: usize = 129;
 
 pub(super) struct Pools {
     leases: KVec<Option<Lease>>,
+    /// Bit `slot - FIRST_RENDER_POOL` is set while `leases[slot]` has a pending final release.
+    pending_mask: u128,
+    /// Bit `slot - FIRST_RENDER_POOL` is set while `leases[slot]` awaits control-ring observation.
+    awaiting_mask: u128,
+    /// Bit `slot - FIRST_RENDER_POOL` is set while `leases[slot]` is lingering idle.
+    lingering_mask: u128,
 }
 
 /// Undo handle for one unpublished `prepare()` call. Rollback undoes only
@@ -33,12 +39,54 @@ pub(super) struct Preparation {
 }
 
 impl Pools {
+
+    /// The firmware is stopped and every pair that named a lease is gone.
+    pub(super) fn abandon_for_cold_boot(&mut self) {
+        for lease in self.leases.iter_mut() {
+            *lease = None;
+        }
+    }
     pub(super) fn new() -> Result<Self> {
         let mut leases = KVec::with_capacity(POOLS, GFP_KERNEL)?;
         for _ in 0..POOLS {
             leases.push(None, GFP_KERNEL)?;
         }
-        Ok(Self { leases })
+        Ok(Self {
+            leases,
+            pending_mask: 0,
+            awaiting_mask: 0,
+            lingering_mask: 0,
+        })
+    }
+
+    fn sync_masks(&mut self, slot: usize) {
+        let Some(offset) = slot.checked_sub(FIRST_RENDER_POOL) else {
+            return;
+        };
+        let bit = 1u128 << offset;
+        let (pending, awaiting, lingering) = match self.leases[slot].as_ref() {
+            Some(lease) => (
+                lease.pending_release().is_some(),
+                lease.awaits_release(),
+                lease.lingering().is_some(),
+            ),
+            None => (false, false, false),
+        };
+        if pending {
+            self.pending_mask |= bit;
+        } else {
+            self.pending_mask &= !bit;
+        }
+        if awaiting {
+            self.awaiting_mask |= bit;
+        } else {
+            self.awaiting_mask &= !bit;
+        }
+        if lingering {
+            self.lingering_mask |= bit;
+        } else {
+            self.lingering_mask &= !bit;
+        }
     }
 
     fn slot(id: u16) -> Result<usize> {
@@ -96,6 +144,7 @@ impl Pools {
         }
         let generation = next.generation();
         self.leases[slot] = Some(next);
+        self.sync_masks(slot);
         Ok(Preparation { slot, generation })
     }
 
@@ -159,22 +208,28 @@ impl Pools {
     /// Retire preparation only after both deferred outer bodies and their
     /// inner commands exist, before publishing either outer producer.
     pub(super) fn activate(&mut self, id: u16, generation: u64) -> Result {
-        let lease = self.leases[Self::slot(id)?].as_mut().ok_or(EIO)?;
+        let slot = Self::slot(id)?;
+        let lease = self.leases[slot].as_mut().ok_or(EIO)?;
         if lease.generation() != generation {
             return Err(EIO);
         }
-        lease.retire_prepare()
+        let result = lease.retire_prepare();
+        self.sync_masks(slot);
+        result
     }
 
     /// Rolls back one unpublished preparation without disturbing sibling
     /// completions or release observations that occurred while it was lent.
     /// Returns whether a final release is now pending on this pool.
     pub(super) fn rollback(&mut self, preparation: Preparation) -> Result<bool> {
-        let lease = self.leases[preparation.slot].as_mut().ok_or(EIO)?;
+        let slot = preparation.slot;
+        let lease = self.leases[slot].as_mut().ok_or(EIO)?;
         if lease.generation() != preparation.generation {
             return Err(EIO);
         }
-        Ok(lease.cancel_prepare()?.is_some())
+        let pending = lease.cancel_prepare()?.is_some();
+        self.sync_masks(slot);
+        Ok(pending)
     }
 
     /// Preflight a paired retirement before QoS or PB reference accounting.
@@ -190,7 +245,9 @@ impl Pools {
     /// The matching completed() result and other accounting preflights were
     /// accepted under the same device mutex, so this assignment cannot fail.
     pub(super) fn commit_completed(&mut self, id: u16, next: Lease) {
-        self.leases[usize::from(id)] = Some(next);
+        let slot = usize::from(id);
+        self.leases[slot] = Some(next);
+        self.sync_masks(slot);
     }
 
     /// Ends the linger of every idle registration that `keep` (an open owner
@@ -203,13 +260,23 @@ impl Pools {
     ) -> (bool, Option<u64>) {
         let mut ended = false;
         let mut next: Option<u64> = None;
-        for lease in self.leases[FIRST_RENDER_POOL..].iter_mut().flatten() {
+        let mut mask = self.lingering_mask;
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = FIRST_RENDER_POOL + offset;
+            let Some(lease) = self.leases[slot].as_mut() else {
+                self.sync_masks(slot);
+                continue;
+            };
             let Some(since) = lease.lingering() else {
+                self.sync_masks(slot);
                 continue;
             };
             let age = now.saturating_sub(since);
             if age >= LINGER_NS || !keep(&lease.owner()) {
                 lease.end_linger();
+                self.sync_masks(slot);
                 ended = true;
             } else {
                 let delay = LINGER_NS - age;
@@ -220,29 +287,39 @@ impl Pools {
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.leases
-            .iter()
-            .flatten()
-            .any(|lease| lease.pending_release().is_some())
+        self.pending_mask != 0
     }
 
     pub(super) fn complete_grow(&mut self, event: FreeListCompletion) -> Result {
         let id = u16::try_from(event.buffer_slot).map_err(|_| EINVAL)?;
-        let lease = self.leases[Self::slot(id)?].as_mut().ok_or(EIO)?;
-        lease.complete_grow(event)
+        let slot = Self::slot(id)?;
+        let lease = self.leases[slot].as_mut().ok_or(EIO)?;
+        let result = lease.complete_grow(event);
+        self.sync_masks(slot);
+        result
     }
 
     pub(super) fn observe(&mut self, init: &InitData) -> Result {
         // Every render publication observes: with no release in flight there is nothing to
         // witness, and no reason to read the control ring's cursors from shared memory.
-        if !self.leases[FIRST_RENDER_POOL..].iter().flatten().any(|lease| lease.awaits_release()) {
+        let mut mask = self.awaiting_mask;
+        if mask == 0 {
             return Ok(());
         }
         fence(Ordering::Acquire);
         let consumer = init.control_consumer()?.load(Ordering::Relaxed);
         let producer = init.control_producer()?.load(Ordering::Relaxed);
-        for lease in self.leases[FIRST_RENDER_POOL..].iter_mut().flatten() {
-            lease.observe_releases(consumer, producer)?;
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = FIRST_RENDER_POOL + offset;
+            if let Some(lease) = self.leases[slot].as_mut() {
+                let result = lease.observe_releases(consumer, producer);
+                self.sync_masks(slot);
+                result?;
+            } else {
+                self.sync_masks(slot);
+            }
         }
         Ok(())
     }
@@ -254,12 +331,24 @@ impl Pools {
         init: &InitData,
         mut announce: impl FnMut() -> Result,
     ) -> Result {
-        for lease in self.leases[FIRST_RENDER_POOL..].iter_mut().flatten() {
-            let Some(release) = lease.pending_release() else {
+        let mut mask = self.pending_mask;
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot = FIRST_RENDER_POOL + offset;
+            let Some(release) = self.leases[slot]
+                .as_ref()
+                .and_then(|lease| lease.pending_release())
+            else {
+                self.sync_masks(slot);
                 continue;
             };
             let cursor = Rings::publish_control(init, &ControlRecord::FreeListRelease(release))?;
-            lease.mark_release_sent(cursor)?;
+            if let Some(lease) = self.leases[slot].as_mut() {
+                let result = lease.mark_release_sent(cursor);
+                self.sync_masks(slot);
+                result?;
+            }
             fence(Ordering::SeqCst);
             announce()?;
         }

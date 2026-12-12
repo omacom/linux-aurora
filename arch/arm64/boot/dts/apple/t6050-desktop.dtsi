@@ -58,18 +58,20 @@
 	 * debug console (KIS) through usb-drd0; a probe wakes the controller and sets its
 	 * power state even when polled. No ATC0, usb-drd0 or dart-usb0 node either.
 	 */
+#ifndef T6050_ATC0_USB4_ROUTER
 	hpm0: usb-pd@c {
 		compatible = "apple,sn201202x";
 		reg = <0xc SPMI_USID>;
 		status = "disabled";
 	};
+#endif
 
 	/* /arm-io/nub-spmi-a0/hpm1: SN201202x (ACE3), SPMI address 0xa, port-number 2 */
 	hpm1: usb-pd@a {
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
 
-		connector {
+		typec1: connector {
 			compatible = "usb-c-connector";
 			label = T6050_DESKTOP_HPM1_LABEL;
 			power-role = "dual";

@@ -6,6 +6,7 @@
 #include "ane_fw_transport.h"
 
 #define ANE_FW_DARTS 3
+#define ANE_FW_DARTS_MAX 4
 
 struct ane_fw_cold_state {
 	u32 sys, cpu, subblock, gate_request, gate_ack;
@@ -14,7 +15,7 @@ struct ane_fw_cold_state {
 	struct {
 		u32 version, protect, unprotect, lock, error;
 		u32 enabled[16];
-	} dart[ANE_FW_DARTS];
+	} dart[ANE_FW_DARTS_MAX];
 };
 
 /*
@@ -37,17 +38,45 @@ static inline bool ane_fw_cold_pmgr_valid(const struct ane_fw_cold_state *s, boo
 	return raw_boot && !(s->cpu & 0xff) && s->subblock == 0x300;
 }
 
+/*
+ * On T8152, PMGR2 PSD service 30 (ps_ane0) powers ANE0_CPU alongside
+ * ANE0_SYS whenever the ANE DARTs hold ps_ane0 on, while ANE0_TDBASE stays
+ * off (0x300) and PWGATE stays closed until the ANE driver opens them.
+ */
+static inline bool ane_fw_cold_pmgr_soc_valid(const struct ane_fw_cold_state *s,
+					      const struct ane_fw_platform *soc,
+					      bool raw_boot)
+{
+	if (!raw_boot || s->subblock != 0x300)
+		return false;
+	if (!(s->cpu & 0xff))
+		return true;
+	return soc && soc->cpu_with_sys && (s->sys & 0xf0);
+}
+
 static inline bool ane_fw_cold_gate_valid(const struct ane_fw_cold_state *s)
 {
 	return s->gate_request == 3 && !s->gate_ack;
 }
 
+static inline bool ane_fw_cold_gate_soc_valid(const struct ane_fw_cold_state *s,
+					      const struct ane_fw_platform *soc)
+{
+	if (ane_fw_cold_gate_valid(s))
+		return true;
+	return soc && soc->cpu_with_sys && (s->cpu & 0xff) == 0xff &&
+	       !s->gate_request && s->gate_ack == 1;
+}
+
 static inline bool ane_fw_cold_engine_valid(const struct ane_fw_cold_state *s,
 					    const struct ane_fw_platform *soc)
 {
-	unsigned int i;
+	unsigned int i, darts = ane_fw_dart_count(soc);
 
-	if ((s->ce_state & 3) || s->ce_error || s->control || s->status != 0x6a ||
+	if (darts > ANE_FW_DARTS_MAX)
+		return false;
+	if ((!soc->no_ce && ((s->ce_state & 3) || s->ce_error)) ||
+	    s->control || s->status != ane_fw_cold_status(soc) ||
 	    s->rvbar != 0x10000000001ULL || s->pending)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(s->scratch); i++)
@@ -58,7 +87,7 @@ static inline bool ane_fw_cold_engine_valid(const struct ane_fw_cold_state *s,
 	 * stream globally when it binds and isolates them through the per-stream
 	 * TCRs, so they read set on every boot once the DARTs are bound.
 	 */
-	for (i = 0; i < ANE_FW_DARTS; i++) {
+	for (i = 0; i < darts; i++) {
 		if ((s->dart[i].version & 0xffff) != soc->dart_revision ||
 		    (s->dart[i].protect & BIT(0)) ||
 		    (s->dart[i].lock & (BIT(0) | BIT(2))) || s->dart[i].error)
@@ -76,9 +105,11 @@ static inline bool ane_fw_cold_engine_valid(const struct ane_fw_cold_state *s,
 static inline bool ane_fw_cold_engine_restartable(const struct ane_fw_cold_state *s,
 						  const struct ane_fw_platform *soc)
 {
-	unsigned int i;
+	unsigned int i, darts = ane_fw_dart_count(soc);
 
-	for (i = 0; i < ANE_FW_DARTS; i++)
+	if (darts > ANE_FW_DARTS_MAX)
+		return false;
+	for (i = 0; i < darts; i++)
 		if ((s->dart[i].version & 0xffff) != soc->dart_revision ||
 		    (s->dart[i].protect & BIT(0)) ||
 		    (s->dart[i].lock & (BIT(0) | BIT(2))) || s->dart[i].error)
@@ -139,7 +170,7 @@ static inline u64 ane_fw_recover_off_wait(u64 off_at, u64 now, u64 min_ns)
  */
 struct ane_fw_settled {
 	u32 sys, cpu;
-	u32 dart_error[ANE_FW_DARTS];
+	u32 dart_error[ANE_FW_DARTS_MAX];
 	int transport_error;
 };
 
@@ -149,7 +180,7 @@ static inline bool ane_fw_recover_settled(const struct ane_fw_settled *s)
 
 	if ((s->sys & 0xff) != 0xff || (s->cpu & 0xff) != 0xff || s->transport_error)
 		return false;
-	for (i = 0; i < ANE_FW_DARTS; i++)
+	for (i = 0; i < ANE_FW_DARTS_MAX; i++)
 		if (s->dart_error[i])
 			return false;
 	return true;
@@ -276,7 +307,8 @@ static inline enum ane_fw_rvbar ane_fw_rvbar_check(u64 rvbar, u64 text)
 static inline bool ane_fw_cold_valid(const struct ane_fw_cold_state *s,
 				     const struct ane_fw_platform *soc, bool raw_boot)
 {
-	return ane_fw_cold_pmgr_valid(s, raw_boot) && ane_fw_cold_gate_valid(s) &&
+	return ane_fw_cold_pmgr_soc_valid(s, soc, raw_boot) &&
+	       ane_fw_cold_gate_soc_valid(s, soc) &&
 	       ane_fw_cold_engine_valid(s, soc);
 }
 
@@ -306,6 +338,9 @@ static inline int ane_fw_heap_tail(const u64 dva[2], const u64 size[2], u64 limi
 
 /* The exact /chosen/apple,ane-cold-boot value a raw loader boot publishes. */
 #define ANE_FW_COLD_BOOT_EVIDENCE "raw-no-xnu-ane-untouched-v1"
+
+/* /chosen/apple,ane-cold-boot names a raw loader boot (ANE_FW_COLD_BOOT_EVIDENCE). */
+bool ane_fw_raw_boot(void);
 
 /*
  * What the loader handed off, as read from the DT and the TEXT segment, and
@@ -345,7 +380,7 @@ static inline bool ane_fw_cold_handoff_valid(const struct ane_fw_handoff *h,
 					     const struct ane_fw_platform *soc)
 {
 	return ane_fw_cold_handoff_loader_ok(h, soc) && !h->crash_kernel && h->pmgr &&
-	       ane_fw_cold_pmgr_valid(h->pmgr, true);
+	       ane_fw_cold_pmgr_soc_valid(h->pmgr, soc, true);
 }
 
 int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platform *soc);
@@ -357,5 +392,12 @@ int ane_fw_staged_runtime_suspend(struct device *dev);
 int ane_fw_staged_runtime_resume(struct device *dev);
 void ane_fw_staged_start(void);
 bool ane_fw_staged_exit(void);
+
+struct apple_ane_peer;
+struct device *ane_fw_cold_peer_find(struct device_node *np);
+int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *peer,
+			    phys_addr_t *doorbell, u32 *doorbell_value);
+void ane_fw_cold_peer_detach(struct device *dev);
+void ane_fw_cold_peer_release(struct device *dev);
 
 #endif /* __ANE_FW_COLD_H__ */

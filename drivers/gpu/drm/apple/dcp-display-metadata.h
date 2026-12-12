@@ -20,6 +20,8 @@ struct dcp_display_metadata {
 	u32 max_luminance, max_fall, min_luminance; /* 16.16 cd/m2 */
 	/* DCP_METADATA_DEFAULT_*: what the sink left out, so the EDID leaves undefined */
 	u32 defaults;
+	/* A swap-paced panel's lowest rate (dcp_refresh_swap_paced()); 0 if none */
+	u32 vrr_min_hz;
 };
 
 #define DCP_METADATA_DEFAULT_SIZE	BIT(0)
@@ -51,6 +53,9 @@ struct dcp_color_space {
 const struct dcp_color_space *dcp_color_space_lookup(const char *name);
 const struct dcp_color_space *dcp_panel_gamut_color_space(enum dcp_panel_gamut gamut);
 const struct dcp_color_space *dcp_panel_color_target(enum dcp_panel_gamut gamut);
+
+struct edid;
+bool dcp_edid_has_color_space(const struct edid *edid, const struct dcp_color_space *space);
 
 struct drm_edid;
 struct drm_display_mode;

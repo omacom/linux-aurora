@@ -708,7 +708,7 @@ DAPF records per instance against ``apple,dapf-ranges``. The ANE backend
 writes no engine, DART or DAPF register at this rung. Genpd owns power writes.
 
 ``map`` logs all three DART protection words (enforcing bit 0 clear on the
-27.2 26B123 profile) before claiming an exclusive, singleton IOMMU group and an unmanaged domain
+27.2 26B123 profiles) before claiming an exclusive, singleton IOMMU group and an unmanaged domain
 covering the three SID-0 DART instances. Private surfaces currently require
 a DMA-coherent client; noncoherent clients refuse pool allocation before RUN. No
 unexported architecture cache helper is called from the module. It checks
@@ -884,15 +884,18 @@ descriptor (BAR ID, bit offset and width) adds one custom-BAR record with
 selector 1, value type 0 and the first pool DSID, 36. The scratch form sends
 none.
 
-Each H16_EXEC copies inputs into the private input mappings and poisons the
-output mapping. It then sends 0x002d with 0, keeps the request UUID pending
-before publishing EXECUTE on channel 7, and treats the channel-7 reply as
-transport acknowledgment only. Completion is a state-1 0x0300 report whose
-UUID, program, process and procedure IDs all match. Then 0x002d with 1 and
-a DMA read barrier precede the output copy. A state-2 report, a mismatched
-ID, a malformed report or a timeout quarantines the session. Reports with
-an unknown UUID never complete a request. Closing the file sends TERMINATE
-then UNLOAD. Mappings stay until reboot.
+Each H16_EXEC copies inputs into the private input mappings and does not
+touch the output mapping. The surfaces are zeroed at H16_LOAD and belong to
+one open file, so output bytes that the engine does not write keep the
+value of that file's previous execute. H16_EXEC then sends 0x002d with 0,
+keeps the request UUID pending before publishing EXECUTE on channel 7, and
+treats the channel-7 reply as transport acknowledgment only. Completion is
+a state-1 0x0300 report whose UUID, program, process and procedure IDs all
+match. Then 0x002d with 1 and a DMA read barrier precede the output copy. A
+state-2 report, a mismatched ID, a malformed report or a timeout
+quarantines the session. Reports with an unknown UUID never complete a
+request. Closing the file sends TERMINATE then UNLOAD. Mappings stay until
+reboot.
 
 One program lifetime per firmware boot is mandatory. On this firmware
 family the first EXECUTE of a newly loaded program can write into the

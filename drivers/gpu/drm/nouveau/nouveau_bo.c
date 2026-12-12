@@ -357,7 +357,8 @@ nouveau_bo_init(struct nouveau_bo *nvbo, u64 size, int align, u32 domain,
 	INIT_LIST_HEAD(&nvbo->io_reserve_lru);
 
 	ret = ttm_bo_init_reserved(nvbo->bo.bdev, &nvbo->bo, type,
-				   &nvbo->placement, align >> PAGE_SHIFT, &ctx,
+				   &nvbo->placement,
+				   DIV_ROUND_UP(align, PAGE_SIZE), &ctx,
 				   sg, robj, nouveau_bo_del_ttm);
 	if (ret) {
 		/* ttm will call nouveau_bo_del_ttm if it fails.. */
@@ -910,12 +911,12 @@ nouveau_bo_move_prep(struct nouveau_drm *drm, struct ttm_buffer_object *bo,
 	struct nvif_vmm *vmm = &drm->client.vmm.vmm;
 	int ret;
 
-	ret = nvif_vmm_get(vmm, LAZY, false, old_mem->mem.page, 0,
+	ret = nvif_vmm_get(vmm, LAZY, false, nouveau_mem_vmm_page(old_mem, vmm), 0,
 			   old_mem->mem.size, &old_mem->vma[0]);
 	if (ret)
 		return ret;
 
-	ret = nvif_vmm_get(vmm, LAZY, false, new_mem->mem.page, 0,
+	ret = nvif_vmm_get(vmm, LAZY, false, nouveau_mem_vmm_page(new_mem, vmm), 0,
 			   new_mem->mem.size, &old_mem->vma[1]);
 	if (ret)
 		goto done;
@@ -1068,6 +1069,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
 				 struct ttm_resource *new_reg)
 {
 	struct nouveau_mem *mem = new_reg ? nouveau_mem(new_reg) : NULL;
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
 	struct nouveau_bo *nvbo = nouveau_bo(bo);
 	struct nouveau_vma *vma;
 	long ret;
@@ -1079,7 +1081,7 @@ static void nouveau_bo_move_ntfy(struct ttm_buffer_object *bo,
 	nouveau_bo_del_io_reserve_lru(bo);
 
 	if (mem && new_reg->mem_type != TTM_PL_SYSTEM &&
-	    mem->mem.page == nvbo->page) {
+	    nouveau_mem_vmm_page(mem, &drm->client.vmm.vmm) == nvbo->page) {
 		list_for_each_entry(vma, &nvbo->vma_list, head) {
 			nouveau_vma_map(vma, mem);
 		}
@@ -1205,15 +1207,22 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
 			hop->flags = 0;
 			return -EMULTIHOP;
 		}
+		if (nvxx_fb(drm))
+			nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
 					   new_reg);
-	} else
+	} else {
+		if (nvxx_fb(drm))
+			nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
 		ret = -ENODEV;
+	}
 
 	if (ret) {
 		/* Fallback to software copy. */
 		ret = ttm_bo_move_memcpy(bo, ctx, new_reg);
 	}
+	if (nvxx_fb(drm))
+		nvkm_ram_fb_active_put(nvxx_fb(drm)->ram);
 
 out:
 	if (drm->client.device.info.family < NV_DEVICE_INFO_V0_TESLA) {
@@ -1287,10 +1296,13 @@ retry:
 		reg->bus.offset = (reg->start << PAGE_SHIFT) +
 			device->func->resource_addr(device, NVKM_BAR1_FB);
 		reg->bus.is_iomem = true;
+		reg->bus.is_nonposted =
+			nvkm_device_bar_nonposted(device, NVKM_BAR1_FB);
 
 		/* Some BARs do not support being ioremapped WC */
-		if (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA &&
-		    mmu->type[drm->ttm.type_vram].type & NVIF_MEM_UNCACHED)
+		if (reg->bus.is_nonposted ||
+		    (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA &&
+		     mmu->type[drm->ttm.type_vram].type & NVIF_MEM_UNCACHED))
 			reg->bus.caching = ttm_uncached;
 		else
 			reg->bus.caching = ttm_write_combined;
@@ -1393,17 +1405,32 @@ vm_fault_t nouveau_ttm_fault_reserve_notify(struct ttm_buffer_object *bo)
 		nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_GART, 0);
 
 	} else {
-		/* make sure bo is in mappable vram */
-		if (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA ||
-		    bo->resource->start + PFN_UP(bo->resource->size) < mappable)
-			return 0;
+		/*
+		 * Behind a non-posted BAR, userspace VRAM mappings use
+		 * Device-nGnRnE attributes which fault on arm64 memset(0)
+		 * (dc zva). Serve unpinned BOs from GART. A pushbuf moves the
+		 * BO back to its own domain, but EXEC only revalidates evicted
+		 * BOs, so one with VM_BIND mappings has to stay mappable by
+		 * the GPU in GART.
+		 */
+		if (nvkm_device_bar_nonposted(device, NVKM_BAR1_FB) &&
+		    !bo->pin_count &&
+		    (nvbo->page <= PAGE_SHIFT ||
+		     list_empty(&bo->base.gpuva.list))) {
+			nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_GART, 0);
+		} else {
+			/* make sure bo is in mappable vram */
+			if (drm->client.device.info.family >= NV_DEVICE_INFO_V0_TESLA ||
+			    bo->resource->start + PFN_UP(bo->resource->size) < mappable)
+				return 0;
 
-		for (i = 0; i < nvbo->placement.num_placement; ++i) {
-			nvbo->placements[i].fpfn = 0;
-			nvbo->placements[i].lpfn = mappable;
+			for (i = 0; i < nvbo->placement.num_placement; ++i) {
+				nvbo->placements[i].fpfn = 0;
+				nvbo->placements[i].lpfn = mappable;
+			}
+
+			nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_VRAM, 0);
 		}
-
-		nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_VRAM, 0);
 	}
 
 	ret = nouveau_bo_validate(nvbo, false, false);

@@ -156,10 +156,10 @@ bool dcp_fabric_keep_order(bool dual_stream, bool ready, bool frozen)
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_keep_order);
 
-/* T6030 native pipelines retain their route; the encoder follows that owner. */
-bool dcp_fabric_ordered_dual_stream(bool wired, bool t6030)
+/* Pinned pipelines retain their route; the encoder follows that owner. */
+bool dcp_fabric_ordered_dual_stream(bool wired, bool pinned)
 {
-	return wired && !t6030;
+	return wired && !pinned;
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_ordered_dual_stream);
 
@@ -176,6 +176,14 @@ bool dcp_fabric_movable(const struct dcp_fabric_route *owner,
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_movable);
 
+/* Can a direct DP-alt stream take @route now? */
+static bool dcp_fabric_direct_available(const struct dcp_fabric_route *route,
+					const struct dcp_fabric_policy *policy)
+{
+	return !route->tunnel_only && route->pipeline->services_ready &&
+		dcp_fabric_available(route->pipeline, policy);
+}
+
 struct dcp_fabric_route *
 dcp_fabric_free_route(const struct dcp_fabric_port *port,
 		      const struct dcp_fabric_policy *policy)
@@ -186,8 +194,7 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 	for (route = port->routes; route; route = route->next) {
 		unsigned int score;
 
-		if (route->tunnel_only ||
-		    !dcp_fabric_available(route->pipeline, policy))
+		if (!dcp_fabric_direct_available(route, policy))
 			continue;
 		score = dcp_fabric_score(route->pipeline, policy);
 		if (score < best_score) {
@@ -195,8 +202,7 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 			best_score = score;
 		}
 	}
-	if (!last || last->tunnel_only ||
-	    !dcp_fabric_available(last->pipeline, policy))
+	if (!last || !dcp_fabric_direct_available(last, policy))
 		return best;
 	if (!policy->dual_stream && best &&
 	    best_score < dcp_fabric_score(last->pipeline, policy))
@@ -226,6 +232,30 @@ static bool dcp_fabric_port_tunneled(const struct dcp_fabric_port *port)
 		if (port->owner[i] && port->owner[i]->tunnel)
 			return true;
 	return false;
+}
+
+/* The lowest set bit of @mask, 0 for none */
+static u32 dcp_fabric_lowest(u32 mask)
+{
+	return mask & -mask;
+}
+
+/*
+ * Does a dock's second stream on @port leave @pipeline to the first? While
+ * the first stream has no pipeline, the second keeps off the port's lowest
+ * candidate, the one the first takes when both are free, as a compositor
+ * pairs the primary connector first, as long as it is offered one above.
+ * Once the first has a pipeline, wherever that is, the second takes any it
+ * is offered.
+ */
+static bool dcp_fabric_second_yields(const struct dcp_fabric_port *port,
+				     const struct dcp_fabric_pipeline *pipeline)
+{
+	u32 first = dcp_fabric_lowest(port->candidate_crtcs[0]);
+
+	return !port->owner[0] && pipeline->bound &&
+	       BIT(pipeline->crtc_index) == first &&
+	       (port->candidate_crtcs[1] & ~((first << 1) - 1));
 }
 
 static void dcp_fabric_plan_pipeline(struct dcp_fabric_pipeline *pipeline,
@@ -261,6 +291,11 @@ static void dcp_fabric_plan_pipeline(struct dcp_fabric_pipeline *pipeline,
 				       (route->tunnel_clock_blocked & BIT(stream))) ||
 			    (!tunnel && route->tunnel_only))
 				continue;
+			if (stream && !port->plan->second_any &&
+			    dcp_fabric_second_yields(port, pipeline)) {
+				port->plan->second_yielded = true;
+				continue;
+			}
 			port->plan->target[stream] = route;
 			return;
 		}
@@ -275,12 +310,15 @@ void dcp_fabric_plan(struct dcp_fabric_pipeline *pipelines,
 	struct dcp_fabric_pipeline *pipeline;
 	bool again;
 
-	for (port = ports; port; port = port->next)
+	for (port = ports; port; port = port->next) {
 		port->plan->dark = false;
+		port->plan->second_any = false;
+	}
 	do {
 		for (port = ports; port; port = port->next) {
 			port->plan->target[0] = NULL;
 			port->plan->target[1] = NULL;
+			port->plan->second_yielded = false;
 		}
 		/* The adapter supplies pipelines in CRTC index order. */
 		for (pipeline = pipelines; pipeline; pipeline = pipeline->next)
@@ -290,6 +328,15 @@ void dcp_fabric_plan(struct dcp_fabric_pipeline *pipelines,
 		again = false;
 		for (port = ports; port; port = port->next) {
 			struct dcp_fabric_route *target = port->plan->target[0];
+
+			/*
+			 * A second stream left the first's pipeline and found
+			 * none above it: it takes the first's after all.
+			 */
+			if (port->plan->second_yielded && !port->plan->target[1]) {
+				port->plan->second_any = true;
+				again = true;
+			}
 
 			if (port == arriving || !target ||
 			    (port->owner[0] && port->owner[0]->tunnel) ||
@@ -387,6 +434,11 @@ dcp_fabric_tunnel_candidate(const struct dcp_fabric_port *port,
 		score = dcp_fabric_score(pipeline, policy);
 		if (policy->dual_stream && !dcp_fabric_dpin_slot(dpin) &&
 		    !pipeline->has_fixed &&
+		    score < UINT_MAX - 100)
+			score += 100;
+		/* A second stream before its first: the first's pipeline last. */
+		if (policy->dual_stream && dcp_fabric_dpin_slot(dpin) &&
+		    dcp_fabric_second_yields(port, pipeline) &&
 		    score < UINT_MAX - 100)
 			score += 100;
 		/* below the hybrid and stream penalties, above the CRTC order (indices < 50) */
@@ -559,12 +611,46 @@ u32 dcp_fabric_connector_mask(bool dual_stream, bool bound, bool routed,
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_connector_mask);
 
-u32 dcp_fabric_port_crtc_mask(bool secondary, bool ordered_dual, bool typec_only,
-			    u32 mask, u32 candidate)
+/*
+ * possible_crtcs of a routed port's connector, while the pipeline of CRTC
+ * @index drives it: that CRTC alone. A route is made before the modeset and
+ * does not follow another CRTC there, so the atomic check pairs the
+ * connector with that pipeline only (apple_connector_atomic_best_encoder()),
+ * and the mask offers exactly what it accepts. The next attachment may be
+ * given another pipeline (a dock stream's depends on what holds the others
+ * when it comes, dcp_fabric_tunnel_candidate()): its route publishes the
+ * new mask before the hotplug that reports the display.
+ */
+u32 dcp_fabric_routed_crtc_mask(unsigned int index)
 {
-	if (secondary && ordered_dual)
-		return typec_only && (!mask || candidate < mask) ? candidate : mask;
-	return mask | candidate;
+	return BIT(index);
+}
+EXPORT_SYMBOL_GPL(dcp_fabric_routed_crtc_mask);
+
+/*
+ * The CRTCs a port's connector is offered, from the CRTCs of every pipeline
+ * that can drive the port (@candidates), of those among them that drive
+ * Type-C only (@typec_only), and of those whose route can carry a DP
+ * tunnel's second stream (@carriers: a pixel clock and a crossbar control
+ * for its DP IN). A primary connector, or any connector without the ordered
+ * dual-stream policy, is offered them all. An ordered secondary connector,
+ * a dock's second stream, is offered every Type-C-only pipeline its stream
+ * can reach: compositors may read possible_crtcs once, so the set must hold
+ * every pipeline the stream can be given, whichever pipeline the first
+ * stream took (dcp_fabric_tunnel_candidate() keeps the streams in order).
+ * Where a hybrid comes first (M2 Pro/Max laptops), that is the one
+ * Type-C-only pipeline as before. A port whose second stream reaches none
+ * keeps the Type-C-only set, which its tunnel is then refused on.
+ */
+u32 dcp_fabric_port_crtc_mask(bool secondary, bool ordered_dual, u32 candidates,
+			      u32 typec_only, u32 carriers)
+{
+	u32 mask;
+
+	if (!secondary || !ordered_dual)
+		return candidates;
+	mask = candidates & typec_only;
+	return mask & carriers ? mask & carriers : mask;
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_port_crtc_mask);
 

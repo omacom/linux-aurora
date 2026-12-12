@@ -14,7 +14,11 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
 #include <linux/nvmem-provider.h>
+#include <linux/sched/task.h>
 
 #define RTC_TEST_OFFSET		0
 #define RTC_TEST_CTRL		8
@@ -47,6 +51,10 @@ struct macsmc_rtc_test {
 	unsigned int nr_writes;
 	int fail_offset;
 	struct nvmem_cell_lookup lookups[4];
+	/* Optional concurrency hook triggered on offset read during race tests */
+	void (*on_offset_read)(struct macsmc_rtc_test *ctx);
+	void (*on_offset_write)(struct macsmc_rtc_test *ctx);
+	void (*on_alarm_write)(struct macsmc_rtc_test *ctx);
 };
 
 static int macsmc_rtc_test_read(struct apple_smc *smc, smc_key key, void *buf,
@@ -72,6 +80,8 @@ static int macsmc_rtc_test_reg_read(void *priv, unsigned int offset, void *val,
 	struct macsmc_rtc_test *ctx = priv;
 
 	memcpy(val, ctx->nvmem + offset, bytes);
+	if (offset == RTC_TEST_OFFSET && ctx->on_offset_read)
+		ctx->on_offset_read(ctx);
 	return 0;
 }
 
@@ -92,6 +102,10 @@ static int macsmc_rtc_test_reg_write(void *priv, unsigned int offset, void *val,
 	}
 	ctx->nr_writes++;
 	memcpy(ctx->nvmem + offset, val, bytes);
+	if (offset == RTC_TEST_OFFSET && ctx->on_offset_write)
+		ctx->on_offset_write(ctx);
+	if (offset == RTC_TEST_ALARM && ctx->on_alarm_write)
+		ctx->on_alarm_write(ctx);
 	return 0;
 }
 
@@ -121,9 +135,10 @@ static struct nvmem_cell *macsmc_rtc_test_cell(struct kunit *test,
  * An RTC whose offset cell holds @offset_bytes bytes: 6 for a tick offset,
  * 8 for a seconds offset.
  */
-static struct macsmc_rtc_test *macsmc_rtc_test_setup(struct kunit *test,
-						     bool offset_in_seconds,
-						     unsigned int offset_bytes)
+static struct macsmc_rtc_test *macsmc_rtc_test_setup_sizes(struct kunit *test,
+							   bool offset_in_seconds,
+							   unsigned int offset_bytes,
+							   unsigned int alarm_bytes)
 {
 	static const char * const names[] = {
 		"rtc_offset", "rtc_ctrl", "rtc_alarm_mask", "rtc_alarm",
@@ -131,7 +146,7 @@ static struct macsmc_rtc_test *macsmc_rtc_test_setup(struct kunit *test,
 	const unsigned int offsets[] = {
 		RTC_TEST_OFFSET, RTC_TEST_CTRL, RTC_TEST_MASK, RTC_TEST_ALARM,
 	};
-	const unsigned int sizes[] = { offset_bytes, 1, 1, 4 };
+	const unsigned int sizes[] = { offset_bytes, 1, 1, alarm_bytes };
 	struct nvmem_config config = {};
 	struct nvmem_cell_info *cells;
 	struct macsmc_rtc_test *ctx;
@@ -193,6 +208,14 @@ static struct macsmc_rtc_test *macsmc_rtc_test_setup(struct kunit *test,
 	return ctx;
 }
 
+static struct macsmc_rtc_test *macsmc_rtc_test_setup(struct kunit *test,
+						     bool offset_in_seconds,
+						     unsigned int offset_bytes)
+{
+	return macsmc_rtc_test_setup_sizes(test, offset_in_seconds,
+					   offset_bytes, 4);
+}
+
 static void macsmc_rtc_test_put_tick_offset(struct macsmc_rtc_test *ctx, u64 off)
 {
 	u8 le[8];
@@ -215,7 +238,7 @@ static time64_t macsmc_rtc_test_now(struct kunit *test, struct macsmc_rtc_test *
 	int ret;
 
 	ret = macsmc_rtc_get_time(ctx->dev, &tm);
-	KUNIT_EXPECT_GE(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	if (ret < 0)
 		return S64_MIN;
 	return rtc_tm_to_time64(&tm);
@@ -303,13 +326,23 @@ static void macsmc_rtc_test_tick_negative(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_tick_offset(ctx),
 			((u64)-(1LL << RTC_SEC_SHIFT) - ctx->clkm) & RTC_TEST_MASK48);
 
-	KUNIT_EXPECT_GE(test, macsmc_rtc_get_time(ctx->dev, &tm), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), 0);
 	KUNIT_EXPECT_EQ(test, tm.tm_year, 69);
 	KUNIT_EXPECT_EQ(test, tm.tm_mon, 11);
 	KUNIT_EXPECT_EQ(test, tm.tm_mday, 31);
 	KUNIT_EXPECT_EQ(test, tm.tm_hour, 23);
 	KUNIT_EXPECT_EQ(test, tm.tm_min, 59);
 	KUNIT_EXPECT_EQ(test, tm.tm_sec, 59);
+}
+
+/* An offset never written is not a time: reading it must fail. */
+static void macsmc_rtc_test_tick_unset(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, false, RTC_BYTES);
+	struct rtc_time tm;
+
+	ctx->clkm = 1234 * RTC_TEST_TICKS;
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), -EINVAL);
 }
 
 /* Seconds offset: time = CLKM / 2^15 + offset, offset a LE64 at the cell. */
@@ -546,11 +579,309 @@ static void macsmc_rtc_test_alarm_write_error(struct kunit *test)
 	macsmc_rtc_test_expect_write(test, ctx, 0, RTC_TEST_ALARM, 4, 10);
 }
 
+/* Alarms must fail with -EINVAL when the tick offset has never been written. */
+static void macsmc_rtc_test_alarm_unset_offset_tick(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, false, RTC_BYTES);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	rtc_time64_to_tm(RTC_TEST_T, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alrm), -EINVAL);
+	alrm.enabled = 1;
+	rtc_time64_to_tm(RTC_TEST_T, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+
+	/* Non-zero sub-second tick offset (whole seconds == 0) is valid. */
+	macsmc_rtc_test_put_tick_offset(ctx, 1);
+	alrm.enabled = 1;
+	rtc_time64_to_tm(100, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->nvmem + RTC_TEST_ALARM), 100U);
+}
+
+/* Alarms must fail with -EINVAL when the seconds offset has never been written. */
+static void macsmc_rtc_test_alarm_unset_offset_secs(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	rtc_time64_to_tm(RTC_TEST_T, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alrm), -EINVAL);
+	alrm.enabled = 1;
+	rtc_time64_to_tm(RTC_TEST_T, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+}
+
+/* A failed set_alarm() must not clobber the previously accepted alarm_secs. */
+static void macsmc_rtc_test_alarm_set_error_preserves_secs(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	rtc_time64_to_tm(RTC_TEST_T + 100, &alrm.time);
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_ASSERT_EQ(test, ctx->rtc.alarm_secs, 100U);
+
+	/* Inject a write error when attempting to update to +500. */
+	ctx->fail_offset = RTC_TEST_MASK;
+	rtc_time64_to_tm(RTC_TEST_T + 500, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->rtc.alarm_secs, 100U);
+
+	/* Re-enabling must arm the last accepted alarm (100), not failed 500. */
+	ctx->fail_offset = -1;
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_alarm_irq_enable(ctx->dev, 1), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->nvmem + RTC_TEST_ALARM), 100U);
+}
+
+/* Reprogramming an armed alarm must mask and disarm before updating the value. */
+static void macsmc_rtc_test_alarm_rearm_disarms_first(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	rtc_time64_to_tm(RTC_TEST_T + 100, &alrm.time);
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nvmem[RTC_TEST_CTRL],
+			(u8)(RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR));
+
+	ctx->nr_writes = 0;
+	rtc_time64_to_tm(RTC_TEST_T + 500, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 5);
+	macsmc_rtc_test_expect_write(test, ctx, 0, RTC_TEST_MASK, 1, 1);
+	macsmc_rtc_test_expect_write(test, ctx, 1, RTC_TEST_CTRL, 1,
+				     RTC_CTRL_MONITOR);
+	macsmc_rtc_test_expect_write(test, ctx, 2, RTC_TEST_ALARM, 4, 500);
+	macsmc_rtc_test_expect_write(test, ctx, 3, RTC_TEST_MASK, 1, 0);
+	macsmc_rtc_test_expect_write(test, ctx, 4, RTC_TEST_CTRL, 1,
+				     RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR);
+
+	/* If masking fails during rearm, hardware alarm_value must not be clobbered. */
+	ctx->nr_writes = 0;
+	ctx->fail_offset = RTC_TEST_MASK;
+	rtc_time64_to_tm(RTC_TEST_T + 900, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->nvmem + RTC_TEST_ALARM), 500U);
+	KUNIT_EXPECT_EQ(test, ctx->rtc.alarm_secs, 500U);
+}
+
+/* A failed alarm control write after unmasking must restore alarm_mask. */
+static void macsmc_rtc_test_alarm_ctrl_write_error_remasks(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	ctx->nvmem[RTC_TEST_MASK] = 1;
+	ctx->fail_offset = RTC_TEST_CTRL;
+
+	rtc_time64_to_tm(RTC_TEST_T + 100, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->nvmem[RTC_TEST_CTRL], 0);
+	KUNIT_EXPECT_EQ(test, ctx->nvmem[RTC_TEST_MASK], 1);
+	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 3);
+	macsmc_rtc_test_expect_write(test, ctx, 0, RTC_TEST_ALARM, 4, 100);
+	macsmc_rtc_test_expect_write(test, ctx, 1, RTC_TEST_MASK, 1, 0);
+	macsmc_rtc_test_expect_write(test, ctx, 2, RTC_TEST_MASK, 1, 1);
+}
+
+/* Enabling the alarm IRQ with no configured alarm must fail, not disarm. */
+static void macsmc_rtc_test_alarm_enable_without_alarm(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+
+	ctx->nvmem[RTC_TEST_CTRL] = RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR;
+	ctx->nvmem[RTC_TEST_MASK] = 0;
+
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_alarm_irq_enable(ctx->dev, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+	KUNIT_EXPECT_EQ(test, ctx->nvmem[RTC_TEST_CTRL],
+			(u8)(RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR));
+}
+
+/* A truncated rtc_alarm NVMEM cell must return -EIO instead of reading 0. */
+static void macsmc_rtc_test_alarm_short_value_cell(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup_sizes(test, true, 8, 2);
+	struct rtc_wkalrm alrm = {};
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alrm), -EIO);
+}
+
+/* Signed 64-bit overflows in seconds mode must return -ERANGE, not wrap. */
+static void macsmc_rtc_test_secs_overflow(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+	struct rtc_time tm = {};
+
+	put_unaligned_le64((u64)(S64_MAX - 10), ctx->nvmem + RTC_TEST_OFFSET);
+	ctx->clkm = 20 * RTC_TEST_TICKS;
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), -ERANGE);
+
+	put_unaligned_le32(20, ctx->nvmem + RTC_TEST_ALARM);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alrm), -ERANGE);
+
+	put_unaligned_le64((u64)(S64_MIN + 100), ctx->nvmem + RTC_TEST_OFFSET);
+	rtc_time64_to_tm(200, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+}
+
+struct macsmc_rtc_race_ctx {
+	struct macsmc_rtc_test *rtc_ctx;
+	struct rtc_wkalrm alrm;
+	int alarm_ret;
+	atomic_t go;
+	atomic_t in_alarm_window;
+	atomic_t interleaved;
+	struct completion offset_read;
+	struct completion done;
+};
+
+static struct macsmc_rtc_race_ctx *macsmc_rtc_race_global;
+
+static void macsmc_rtc_test_clear_race_ctx(void *data)
+{
+	struct macsmc_rtc_test *ctx = data;
+
+	ctx->on_offset_read = NULL;
+	ctx->on_offset_write = NULL;
+	ctx->on_alarm_write = NULL;
+	macsmc_rtc_race_global = NULL;
+}
+
+static void macsmc_rtc_test_stop_kthread(void *data)
+{
+	struct task_struct *task = data;
+
+	kthread_stop(task);
+	put_task_struct(task);
+}
+
+static int macsmc_rtc_race_worker_fn(void *data)
+{
+	struct macsmc_rtc_race_ctx *rctx = data;
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		/* Pairs with atomic_set_release(&rctx->go, 1) in the test thread. */
+		if (!kthread_should_stop() && !atomic_read_acquire(&rctx->go))
+			schedule();
+		__set_current_state(TASK_RUNNING);
+		if (kthread_should_stop())
+			break;
+		if (atomic_xchg(&rctx->go, 0)) {
+			rctx->alarm_ret = macsmc_rtc_set_alarm(rctx->rtc_ctx->dev,
+							       &rctx->alrm);
+			complete(&rctx->done);
+		}
+	}
+	return 0;
+}
+
+static void macsmc_rtc_race_on_offset_read(struct macsmc_rtc_test *ctx)
+{
+	struct macsmc_rtc_race_ctx *rctx = macsmc_rtc_race_global;
+
+	if (!rctx)
+		return;
+	atomic_set(&rctx->in_alarm_window, 1);
+	complete(&rctx->offset_read);
+	/* Give CPU 0 time to attempt set_time() if alarm_lock is not held. */
+	usleep_range(1000, 2000);
+}
+
+static void macsmc_rtc_race_on_offset_write(struct macsmc_rtc_test *ctx)
+{
+	struct macsmc_rtc_race_ctx *rctx = macsmc_rtc_race_global;
+
+	if (rctx && atomic_read(&rctx->in_alarm_window))
+		atomic_set(&rctx->interleaved, 1);
+}
+
+static void macsmc_rtc_race_on_alarm_write(struct macsmc_rtc_test *ctx)
+{
+	struct macsmc_rtc_race_ctx *rctx = macsmc_rtc_race_global;
+
+	if (rctx)
+		atomic_set(&rctx->in_alarm_window, 0);
+}
+
+/*
+ * set_time() must not interleave between set_alarm()'s offset read and
+ * alarm register write on SMP.
+ */
+static void macsmc_rtc_test_concurrent_set_time_alarm_race(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct macsmc_rtc_race_ctx *rctx;
+	struct task_struct *task;
+
+	rctx = kunit_kzalloc(test, sizeof(*rctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rctx);
+	rctx->rtc_ctx = ctx;
+	rctx->alrm.enabled = 1;
+	rtc_time64_to_tm(RTC_TEST_T + 500, &rctx->alrm.time);
+	atomic_set(&rctx->go, 0);
+	atomic_set(&rctx->in_alarm_window, 0);
+	atomic_set(&rctx->interleaved, 0);
+	init_completion(&rctx->offset_read);
+	init_completion(&rctx->done);
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	ctx->clkm = 0;
+
+	macsmc_rtc_race_global = rctx;
+	ctx->on_offset_read = macsmc_rtc_race_on_offset_read;
+	ctx->on_offset_write = macsmc_rtc_race_on_offset_write;
+	ctx->on_alarm_write = macsmc_rtc_race_on_alarm_write;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  macsmc_rtc_test_clear_race_ctx,
+						  ctx),
+			0);
+
+	task = kthread_create(macsmc_rtc_race_worker_fn, rctx, "rtc-race-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	get_task_struct(task);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  macsmc_rtc_test_stop_kthread,
+						  task),
+			0);
+
+	/* Pairs with atomic_read_acquire(&rctx->go) in the worker thread. */
+	atomic_set_release(&rctx->go, 1);
+	wake_up_process(task);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&rctx->offset_read,
+						    msecs_to_jiffies(5000)),
+			0UL);
+
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_set(ctx, RTC_TEST_T + 3600), 0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&rctx->done,
+						    msecs_to_jiffies(5000)),
+			0UL);
+
+	KUNIT_EXPECT_EQ(test, rctx->alarm_ret, 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&rctx->interleaved), 0);
+}
+
 static struct kunit_case macsmc_rtc_test_cases[] = {
 	KUNIT_CASE(macsmc_rtc_test_tick_read),
 	KUNIT_CASE(macsmc_rtc_test_tick_wrap),
 	KUNIT_CASE(macsmc_rtc_test_tick_set),
 	KUNIT_CASE(macsmc_rtc_test_tick_negative),
+	KUNIT_CASE(macsmc_rtc_test_tick_unset),
 	KUNIT_CASE(macsmc_rtc_test_secs_read),
 	KUNIT_CASE(macsmc_rtc_test_secs_unset),
 	KUNIT_CASE(macsmc_rtc_test_secs_short_cell),
@@ -563,6 +894,15 @@ static struct kunit_case macsmc_rtc_test_cases[] = {
 	KUNIT_CASE(macsmc_rtc_test_alarm_read),
 	KUNIT_CASE(macsmc_rtc_test_alarm_irq),
 	KUNIT_CASE(macsmc_rtc_test_alarm_write_error),
+	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_tick),
+	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_secs),
+	KUNIT_CASE(macsmc_rtc_test_alarm_set_error_preserves_secs),
+	KUNIT_CASE(macsmc_rtc_test_alarm_rearm_disarms_first),
+	KUNIT_CASE(macsmc_rtc_test_alarm_ctrl_write_error_remasks),
+	KUNIT_CASE(macsmc_rtc_test_alarm_enable_without_alarm),
+	KUNIT_CASE(macsmc_rtc_test_alarm_short_value_cell),
+	KUNIT_CASE(macsmc_rtc_test_secs_overflow),
+	KUNIT_CASE(macsmc_rtc_test_concurrent_set_time_alarm_race),
 	{}
 };
 

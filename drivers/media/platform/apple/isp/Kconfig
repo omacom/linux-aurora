@@ -6,6 +6,7 @@ config VIDEO_APPLE_ISP
 	select VIDEOBUF2_V4L2
 	select VIDEOBUF2_DMA_SG
 	select APPLE_PMP_REPORT
+	select CRC32 if HIBERNATION
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF_ADDRESS
 	depends on PM
@@ -14,6 +15,8 @@ config VIDEO_APPLE_ISP
 	# The camera indicator contract is exported by DRM_APPLE: a built-in
 	# ISP cannot link against a modular DRM_APPLE.
 	depends on DRM_APPLE || !DRM_APPLE
+	# MLVNR runs on the ANE: a built-in ISP cannot link against a modular ANE.
+	depends on DRM_ACCEL_ANE || !DRM_ACCEL_ANE
 	help
 	  Driver for the image signal processor that runs the built-in
 	  camera of Apple silicon machines. The ISP firmware is loaded by

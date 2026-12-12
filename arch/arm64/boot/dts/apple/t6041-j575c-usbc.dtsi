@@ -25,21 +25,21 @@
 		 * J616s (t6040-j616s-extdisp-mem-loader.dtsi): __TEXT, __DATA
 		 * and the heap.
 		 */
-		dcpext1_text: dcpext1-text {
+		dcpext1_text: dcpext1-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_data: dcpext1-data {
+		dcpext1_data: dcpext1-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext1_heap: dcpext1-heap {
+		dcpext1_heap: dcpext1-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -179,21 +179,38 @@
 
 /* The DP muxes (the tunables and USB3 are in t6041-j575c-usb3.dtsi) */
 &atcphy0 {
-	mode-switch;
 	orientation-switch;
 };
 
 &atcphy1 {
-	mode-switch;
 	orientation-switch;
 };
 
 &atcphy2 {
-	mode-switch;
 	orientation-switch;
 };
 
 &atcphy3 {
 	mode-switch;
 	orientation-switch;
+};
+
+/*
+ * Port controllers' system power state (S3 before sleep, S0 on wake),
+ * matching sibling T6041 boards in t6041-j614c-j616c.dtsi.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm3 {
+	apple,sleep-ssps;
 };

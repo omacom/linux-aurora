@@ -38,11 +38,54 @@ use kernel::{
 use super::{command::Command, fence::JobFence, hw, queue::QueueState, vm::VmState, Shared};
 use crate::{mmu, timestamp};
 
+/// The submitting process, for hang and recovery logs.
+#[derive(Clone, Copy)]
+pub(crate) struct Owner {
+    pub(crate) tgid: i32,
+    comm: [u8; 16],
+}
+
+impl Owner {
+    /// The calling process (its thread-group leader). Called in the SUBMIT ioctl.
+    fn current() -> Self {
+        let task = kernel::current!();
+        Self {
+            tgid: task.tgid(),
+            comm: super::boot::glue::current_comm(),
+        }
+    }
+
+    pub(crate) fn comm(&self) -> &str {
+        let len = self.comm.iter().position(|&b| b == 0).unwrap_or(16);
+        core::str::from_utf8(&self.comm[..len]).unwrap_or("?")
+    }
+}
+
+impl kernel::fmt::Display for Owner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}[{}]", self.comm(), self.tgid)
+    }
+}
+
+/// An optional [`Owner`] for logs: `-` when nothing is published.
+pub(crate) struct OwnerOf(pub(crate) Option<Owner>);
+
+impl kernel::fmt::Display for OwnerOf {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Some(owner) => kernel::fmt::Display::fmt(owner, f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
 /// A job as the engine sees it.
 #[pin_data]
 pub(crate) struct Job {
     /// Submission ID (debugging).
     pub(crate) id: u64,
+    /// The submitting process.
+    pub(crate) owner: Owner,
     /// The submitting queue (priority, service turn, horizon history).
     pub(crate) queue: Arc<QueueState>,
     /// The job's VM and status.
@@ -64,6 +107,9 @@ pub(crate) struct Job {
     _guard: mmu::VmJobGuard,
     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
     accepted: AtomicBool,
+    /// Failed as collateral of another client's hang: the failure is reported but does not
+    /// poison the VM ([`Job::mark_collateral`]).
+    collateral: AtomicBool,
     /// Handed to the engine (or refused at `run`): the scheduler no longer cancels it.
     started: AtomicBool,
 }
@@ -82,6 +128,7 @@ impl Job {
         Arc::pin_init(
             pin_init!(Self {
                 id,
+                owner: Owner::current(),
                 queue,
                 vm,
                 context: AtomicU32::new(0),
@@ -92,6 +139,7 @@ impl Job {
                 _timestamps: timestamps,
                 _guard: guard,
                 accepted: AtomicBool::new(false),
+                collateral: AtomicBool::new(false),
                 started: AtomicBool::new(false),
             }),
             GFP_KERNEL,
@@ -130,6 +178,12 @@ impl Job {
         self.finish(result, true);
     }
 
+    /// Its coming failure is collateral of another client's hang (the first render after a
+    /// recovery that answered a further halt timed out): report it, keep the VM usable.
+    pub(crate) fn mark_collateral(&self) {
+        self.collateral.store(true, Ordering::Release);
+    }
+
     /// Completes the job; `engine`: the engine had it, so a failure quarantines its mappings.
     /// ECANCELED (never-run work at queue teardown) is only reported, not sticky.
     #[track_caller]
@@ -137,18 +191,26 @@ impl Job {
         if self.progress.signaled.swap(true, Ordering::AcqRel) {
             return;
         }
+        let collateral = self.collateral.load(Ordering::Acquire);
         if let Err(error) = result {
             if error == ECANCELED {
                 self.vm.status.report_failure(error);
             } else {
-                if engine {
+                if engine && !collateral {
                     // Before the error fence becomes visible (G17's rule).
+                    // Collateral jobs are marked only after recovery confirmed the firmware
+                    // drained every flight, so skipping quarantine avoids blocking the innocent
+                    // VM's subsequent submissions for the guard-drain window.
                     self._guard.quarantine();
                 }
-                self.vm.status.record(error);
+                if collateral {
+                    self.vm.status.report_failure(error);
+                } else {
+                    self.vm.status.record(error);
+                }
             }
         }
-        if result.is_ok() || !engine {
+        if result.is_ok() || !engine || collateral {
             self.release_binding();
         }
         self.fence.signal(result);

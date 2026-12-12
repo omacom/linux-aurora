@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run a linked H16G MobileNetV1 224 program through the ABI 3 accel node.
+"""Run a linked H16G or H17 MobileNetV1 224 program through the ABI 3 accel node.
 
 The package directory holds linked/program-0.hwx (one program, 28 tasks,
 DRAM scratch on BAR slot 3), refs/input_NN.bin (fp16 input surfaces),
@@ -66,13 +66,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--package", type=pathlib.Path, required=True)
-    parser.add_argument("--device", help="accel node; default: the first ABI 3 H16 node")
+    parser.add_argument("--device", help="accel node; default: the first matching ABI 3 node")
     parser.add_argument("--images", type=int, default=16)
     parser.add_argument("--timing-runs", type=int, default=20,
                         help="extra EXECUTEs of image 0 for host latency")
     args = parser.parse_args()
 
-    run = load_module("h16_run", "h16-run.py")
+    run = load_module("ane_run", "ane-run.py")
     hwx = (args.package / "linked/program-0.hwx").read_bytes()
     refs = args.package / "refs"
     want_top1 = json.loads((refs / "top1.json").read_text())["top1"][:args.images]
@@ -83,16 +83,20 @@ def main():
         return KSFT_FAIL
     print("sections built: buffer IDs", ids, "BAR refs", bar_refs, "tasks", tasks)
 
+    target = run.hwx_chip(hwx)
+    if target is None:
+        print("FAIL: unsupported HWX target subtype")
+        return KSFT_FAIL
     errors = []
-    path, fd = run.find_device(args.device, errors)
+    path, fd, chip = run.find_device(args.device, chips=(target,), errors=errors)
     if fd is None and errors:
         for error in errors:
             print(f"FAIL: {error}")
         return KSFT_FAIL
     if fd is None:
-        print("SKIP: no ABI 3 H16 accel node (program stage not reached)")
+        print(f"SKIP: no ABI 3 H{target} accel node (program stage not reached)")
         return KSFT_SKIP
-    print(f"device {path}")
+    print(f"device {path}, H{chip}")
 
     keep = []
     hwx_buf = ctypes.create_string_buffer(hwx, len(hwx))

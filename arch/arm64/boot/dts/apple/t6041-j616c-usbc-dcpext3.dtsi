@@ -21,21 +21,21 @@
 	};
 
 	reserved-memory {
-		dcpext3_text: dcpext3-text {
+		dcpext3_text: dcpext3-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext3_data: dcpext3-data {
+		dcpext3_data: dcpext3-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext3_heap: dcpext3-heap {
+		dcpext3_heap: dcpext3-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -54,6 +54,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
+		apple,hdcp-channels = <13 14>;
 		/*
 		 * PMGR bandwidth agent scratch: the bwr-agent the ADT dispext3
 		 * function-bw_req_interrupt0 (0x4f) names: ADT

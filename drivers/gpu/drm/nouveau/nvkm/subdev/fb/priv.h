@@ -21,6 +21,7 @@ struct nvkm_fb_func {
 
 	struct nvkm_fb_func_sysmem {
 		void (*flush_page_init)(struct nvkm_fb *);
+		u8 flush_page_bits;
 	} sysmem;
 
 	struct nvkm_fb_func_vidmem {

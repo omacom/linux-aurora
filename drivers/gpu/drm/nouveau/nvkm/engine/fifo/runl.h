@@ -13,6 +13,7 @@ struct nvkm_engn {
 	const struct nvkm_engn_func {
 		int (*nonstall)(struct nvkm_engn *);
 		bool (*chsw)(struct nvkm_engn *);
+		bool (*idle)(struct nvkm_engn *engn);
 		int (*cxid)(struct nvkm_engn *, bool *cgid);
 		void (*mmu_fault_trigger)(struct nvkm_engn *);
 		bool (*mmu_fault_triggered)(struct nvkm_engn *);

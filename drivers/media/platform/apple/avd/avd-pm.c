@@ -277,7 +277,7 @@ int avd_pm_attach_perf(struct avd_dev *avd, unsigned int index)
 
 /*
  * Engage the optional "perf" floor only when active decode demand requires it:
- * frames larger than 1080p, multiple concurrent active streams, queue backlog,
+ * frames larger than 4K, multiple concurrent active streams, queue backlog,
  * or sustained high pixel throughput with Schmitt-trigger hysteresis and a
  * hold-down window to prevent floor thrashing.
  */
@@ -467,29 +467,6 @@ void avd_pm_prepare_piodma(struct avd_dev *avd)
 		       avd->pm.piodma + AVD_PIODMA_SRAM_BASE);
 }
 
-void avd_pm_disable(struct avd_dev *avd)
-{
-	int ret;
-
-	/* Power suppliers before flushing frees queued by cleanup while idle. */
-	ret = pm_runtime_resume_and_get(avd->dev);
-	if (ret >= 0)
-		ret = pm_runtime_put_sync_suspend(avd->dev);
-	if (ret < 0)
-		dev_warn(avd->dev, "final power transition failed: %d\n", ret);
-	pm_runtime_disable(avd->dev);
-	/* Also close the host IRQ if the final hardware transition failed. */
-	avd_pm_disable_irq(avd);
-	avd_pm_perf_suspend(avd);
-	/* No queue_mutex is held here: let a woken handler thread finish. */
-	if (avd->pm.irq >= 0)
-		synchronize_irq(avd->pm.irq);
-	pm_runtime_dont_use_autosuspend(avd->dev);
-	/* Resume may have kicked the already-stopped queue. */
-	cancel_delayed_work_sync(&avd->queue_work);
-	WARN_ON(!list_empty(&avd->pm.deferred_unmaps));
-}
-
 /* pm.lock held; release records own their storage and may free themselves. */
 static void avd_pm_drain_unmaps(struct avd_dev *avd)
 {
@@ -499,6 +476,59 @@ static void avd_pm_drain_unmaps(struct avd_dev *avd)
 		list_del_init(&unmap->node);
 		unmap->unmap(avd, unmap);
 	}
+}
+
+void avd_pm_disable(struct avd_dev *avd)
+{
+	bool pending;
+	int ret;
+
+	/* Queue cleanup has released the last buffers. Only resume for frees. */
+	scoped_guard(mutex, &avd->pm.lock)
+		pending = !list_empty(&avd->pm.deferred_unmaps);
+	if (pending) {
+		ret = pm_runtime_resume(avd->dev);
+		if (ret < 0)
+			dev_warn(avd->dev, "final runtime resume failed: %d\n", ret);
+	}
+
+	/* A usage reference from power/control=on must not keep firmware live. */
+	ret = pm_runtime_force_suspend(avd->dev);
+	if (ret < 0) {
+		dev_warn(avd->dev, "final runtime suspend failed: %d\n", ret);
+		/* force_suspend re-enables runtime PM on failure. */
+		pm_runtime_disable(avd->dev);
+	}
+	avd_pm_disable_irq(avd);
+	if (avd->pm.dart_active)
+		avd->backend->shutdown(avd);
+	/* No queue_mutex is held here: let a woken handler thread finish. */
+	if (avd->pm.irq >= 0)
+		synchronize_irq(avd->pm.irq);
+	/* Only release deferred DMA allocations while DART can invalidate them. */
+	scoped_guard(mutex, &avd->pm.lock) {
+		if (avd->pm.dart_active) {
+			avd_pm_drain_unmaps(avd);
+			avd->pm.dart_active = false;
+		} else if (!list_empty(&avd->pm.deferred_unmaps)) {
+			struct avd_deferred_unmap *unmap, *next;
+
+			/*
+			 * Deliberately leak the backing buffers rather than
+			 * freeing pages without confirmed DART invalidation.
+			 */
+			dev_warn(avd->dev,
+				 "leaking deferred DMA buffers while DART is inactive\n");
+			list_for_each_entry_safe(unmap, next,
+						 &avd->pm.deferred_unmaps, node)
+				list_del_init(&unmap->node);
+		}
+	}
+	avd_pm_perf_suspend(avd);
+	pm_runtime_set_suspended(avd->dev);
+	pm_runtime_dont_use_autosuspend(avd->dev);
+	/* Resume may have kicked the already-stopped queue. */
+	cancel_delayed_work_sync(&avd->queue_work);
 }
 
 void avd_pm_unmap(struct avd_dev *avd, struct avd_deferred_unmap *unmap)
@@ -649,20 +679,26 @@ int avd_pm_power_on(struct avd_dev *avd)
 int avd_pm_power_off(struct avd_dev *avd)
 {
 	const struct avd_backend_ops *backend = avd->backend;
+	bool irq_enabled;
 	int ret;
 
 	/* PM references cover reservation through retirement, including drain. */
 	if (!avd->pm.queue->idle(avd))
 		return -EBUSY;
 
+	/* Even an idle decoder's IRQ handler can access the mailbox. */
+	irq_enabled = avd->pm.irq_enabled;
+	avd_pm_disable_irq(avd);
 	if (backend->suspend && !avd->pm.dma_parked) {
 		ret = backend->suspend(avd);
-		if (ret)
+		if (ret) {
+			if (irq_enabled)
+				avd_pm_enable_irq(avd);
 			return ret;
+		}
 	} else {
 		backend->shutdown(avd);
 	}
-	avd_pm_disable_irq(avd);
 
 	/* No more firmware DMA; suppliers stay on until this callback returns. */
 	mutex_lock(&avd->pm.lock);

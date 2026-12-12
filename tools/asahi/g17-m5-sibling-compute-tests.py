@@ -13,7 +13,7 @@ primary-first `compute_direct()` routing, and recovery/quarantine interaction:
 2. Dedicated per-sibling `ComputePool` (no `PoolBorrow`, no shared `0x7c/0x80`
    pool control contention): a warm reusable sibling requires a same-VM
    populated fitting pool, a vacant or other-VM idle queue is re-armed with
-   fresh backing, and a fresh sibling allocates its own `PoolBacking::new` +
+   fresh backing, and a fresh sibling builds from its owner's spare kit +
    pool descriptor (g17-m5-sibling-rearm-tests.py runs the re-arm path).
 3. Lock-free `ComputeCell` atomic `(configuring, active_len, last_published)`
    mirror updated via `QueueGuard::drop()`, with primary-first routing in
@@ -127,7 +127,10 @@ def build_harness(mutation=None):
         )
     elif mutation == 'direct-allows-multi-barrier':
         direct_fn = direct_fn.replace(
-            '            || (bound_count > 1 && packet.order.wait_through[1].is_some())\n', '', 1)
+            'if cached_count > 1 && packet.order.wait_through[1].is_some() {',
+            'if false {',
+            1,
+        )
     elif mutation == 'direct-blocks-sibling':
         direct_fn = direct_fn.replace(
             '                } else if can_add_sibling && all_busy {\n'
@@ -178,9 +181,11 @@ def build_harness(mutation=None):
         'PoolBorrow' not in freelist_src
         and 'PoolBorrow' not in queue_src
         and 'shared_pool' not in queue_src
-        and 'PoolBacking::new(' in try_add_sib_fn
-        and 'install_compute_pool(pool.pool_descriptor()?)' in try_add_sib_fn
-        and ordered_ok(source_fn, 'if queue.pool_vacant() {', '} else if queue.pool_serves(vm) {',
+        and 'self.install_fresh(firmware, reservation, required, channel_index)' in try_add_sib_fn
+        and '|row| firmware.init.install_compute_pool(row)' in item(runtime_src, 'fn install_fresh(')
+        and 'install_row(pool_descriptor(pages, id.qid())?)?' in item(queue_src, 'pub(crate) fn new_channel(')
+        and ordered_ok(source_fn, 'if queue.pool_vacant() {',
+                       '} else if queue.pool_serves(vm) && queue.backing_free_for(owner) {',
                        '!queue.pool_fits(required)', '&mut warm')
         and 'let Some(SiblingSource::Warm(qid)) = self.sibling_source(owner, context, required) else' in bind_sib_fn
         and 'qid,\n                    channel_index,\n                    required,' in try_add_sib_fn
@@ -188,7 +193,7 @@ def build_harness(mutation=None):
     identity_wired_ok = (
         'packet.context.next_compute_identity()' in parent_pred
         and 'object_ids: m5_object_ids,' in m5_args_block
-        and 'submit_sequence: if board.completion_inputs() { u64::from(m5_ordinal) } else { 0 },' in m5_args_block
+        and 'submit_sequence: if board.completion_inputs() {\n                u64::from(m5_ordinal)\n' in m5_args_block
         and 'completion_ordinal: crate::g17::fw::m5::compute::completion_ordinal(board, m5_ordinal),' in m5_args_block
         and 'peek_compute_ordinal' not in queue_src
     )
@@ -243,11 +248,14 @@ def build_harness(mutation=None):
         and ordered_ok(
             direct_fn,
             'bound_count > super::pairs::COMPUTE_CHANNELS_MAX',
-            'bound_count > 1 && packet.order.wait_through[1].is_some()',
+            '|| packet.order.wait_through[1].is_some()',
             'let (primary_configuring, primary_active, _) = primary.load_hint();',
             'if primary_active == 0 && !primary_configuring',
             'let (configuring, active, last_published) = cell.load_hint();',
             'if can_add_sibling && all_busy',
+            'if cached_count > 1 && packet.order.wait_through[1].is_some() {',
+            'queue.dependency_checked(',
+            'direct_frontier.insert_kick_order(dep)',
             'self.outer_compute.lock()',
             'claim.remaining() != 0 && claim.priority() == usize::from(priority)',
             'queue.pool_fits(required)',
@@ -370,6 +378,8 @@ impl Queue {{
     fn needs_fresh_backing(&self) -> bool {{ self.needs_fresh_backing }}
     fn pool_vacant(&self) -> bool {{ self.pool_vacant }}
     fn pool_serves(&self, vm: u32) -> bool {{ self.pool_vm == vm }}
+    // The backing of a closed owner, or of the asking one.
+    fn backing_free_for(&self, _: u64) -> bool {{ true }}
     fn pool_fits(&self, req: ComputeCapacity) -> bool {{ self.pool_cap >= req.0 }}
     fn has_ring(&self) -> bool {{ self.has_ring }}
     fn context(&self) -> Option<&Arc<Context>> {{ self.context.as_ref() }}
@@ -382,6 +392,7 @@ impl Queue {{
         self.channel_index = 0;
         Ok(self.unpublished)
     }}
+    fn acknowledge_context_kill(&self, _cookie: u64) {{}}
     fn acknowledge_exit(&mut self, cookie: u64) -> bool {{
         if self.exit_cookie == Some(cookie) {{
             self.exit_acked = true;
@@ -438,6 +449,7 @@ const RENDER_KILL_ACKNOWLEDGED: usize = 0;
 
 struct Registry {{
     compute: Vec<Option<Entry>>,
+    compute_occupied_mask: u128,
     qids: Qids,
     admission: Admission,
     teardown: Teardown,
@@ -523,6 +535,7 @@ fn main() {{
     let req = ComputeCapacity(16);
     let log = Arc::new(RefCell::new(Vec::new()));
     let mut reg = Registry {{
+        compute_occupied_mask: 0b111,
         compute: vec![
             make_entry(Queue {{
                 qid: 10, owner: Some(1), channel_index: 0, active_len: 1, replays: 0,

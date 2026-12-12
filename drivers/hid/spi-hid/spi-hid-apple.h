@@ -13,6 +13,8 @@
  * @power_off: power the device off.
  * @enable_irq: enable irq or ACPI gpe.
  * @disable_irq: disable irq or ACPI gpe.
+ * @enable_irq_wake: enable irq wake for suspend (optional).
+ * @disable_irq_wake: disable irq wake on resume (optional).
  */
 
 struct spihid_apple_ops {

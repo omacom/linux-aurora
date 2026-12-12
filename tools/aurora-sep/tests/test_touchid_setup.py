@@ -479,15 +479,17 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(helper.live_identity(tree), (None, None, SERIAL))
 
 
-def device_tree(root, names=b'apple/mesacal-j713.bin\0', serial=SERIAL, sensor=True):
-    """A device tree with the SEP's local policy, the serial number and,
+def device_tree(root, names=b'apple/mesacal-j713.bin\0', serial=SERIAL, sensor=True, sep=True):
+    """A device tree with optional SEP local policy, the serial number and,
     with `sensor`, a fingerprint node naming `names` (None: no property)."""
     tree = root / 'dt'
-    sep = tree / 'soc' / 'sep@3aa600000'
-    sep.mkdir(parents=True)
-    (sep / 'compatible').write_bytes(b'apple,sep\0')
-    (sep / 'local-policy-manifest').write_bytes(
-        im4m({b'MANP': {b'CHIP': integer(CHIP), b'ECID': integer(ECID)}}))
+    tree.mkdir(parents=True, exist_ok=True)
+    if sep:
+        sep_node = tree / 'soc' / 'sep@3aa600000'
+        sep_node.mkdir(parents=True)
+        (sep_node / 'compatible').write_bytes(b'apple,sep\0')
+        (sep_node / 'local-policy-manifest').write_bytes(
+            im4m({b'MANP': {b'CHIP': integer(CHIP), b'ECID': integer(ECID)}}))
     if serial is not None:
         (tree / 'serial-number').write_bytes(serial + b'\0')
     if sensor:
@@ -712,6 +714,33 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((self.state / helper.FILES).read_text(), '')
         self.assertFalse(self.firmware.exists())
 
+    def test_a_mac_without_an_enabled_sep_node_skips_quietly(self):
+        for case, sep, status in (('absent', False, None),
+                                  ('disabled', True, b'disabled\0'),
+                                  ('disabled-parent', True, b'fail\0')):
+            with self.subTest(case=case):
+                sub = self.root / f'nosep-{case}'
+                tree = device_tree(sub, names=b'apple/mesacal-j704.bin\0apple/msrk-j704.bin\0',
+                                   serial=None, sensor=True, sep=sep)
+                if status is not None:
+                    node = tree / 'soc' / 'sep@3aa600000'
+                    target = node.parent if case == 'disabled-parent' else node
+                    (target / 'status').write_bytes(status)
+                self.tree = tree
+                result = self.setup()
+                self.assertEqual(result['status'], 'no-sep')
+                self.assertTrue(result['sensor'])
+                self.assertFalse(result['sep'])
+                self.assertEqual(result['files'], [])
+                self.assertFalse((self.state / helper.FILES).exists())
+                self.assertFalse(self.firmware.exists())
+        # Enabling SEP on a later boot still runs and installs the files.
+        self.tree = device_tree(self.root / 'sep-later')
+        result = self.setup()
+        self.assertEqual(result['status'], 'changed')
+        self.assertTrue(result['sep'])
+        self.assertEqual(self.target.read_bytes(), EXPECTED)
+
     def test_unknown_identity_fails_and_keeps_the_installed_file(self):
         self.tree = device_tree(self.root / 'noserial', serial=None)
         self.install(self.target, EXPECTED)
@@ -818,11 +847,13 @@ class TriggerTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.run, self.files = self.root / 'run', self.root / 'touchid-files'
         self.run.mkdir()
+        self.tree = device_tree(self.root / 'sep-enabled')
 
-    def needed(self):
+    def needed(self, tree=None):
         return subprocess.run(['sh', str(self.NEEDED)], env={
             **os.environ, 'AURORA_SEP_RUN': str(self.run),
-            'AURORA_TOUCHID_FILES': str(self.files)}).returncode == 0
+            'AURORA_TOUCHID_FILES': str(self.files),
+            'AURORA_SEP_DT': str(tree or self.tree)}).returncode == 0
 
     def test_the_boot_condition_only_checks_that_files_exist(self):
         self.assertTrue(self.needed())  # never ran on this Mac
@@ -834,6 +865,29 @@ class TriggerTests(unittest.TestCase):
         self.assertFalse(self.needed())
         self.files.write_text(f'{present}\n{self.root / "msrk.bin"}\n')
         self.assertTrue(self.needed())
+
+    def test_the_boot_condition_skips_when_no_sep_node_is_enabled(self):
+        no_sep = device_tree(self.root / 'no-sep', sep=False, serial=None)
+        self.assertFalse(self.needed(no_sep))
+        disabled_sep = device_tree(self.root / 'disabled-sep')
+        (disabled_sep / 'soc' / 'sep@3aa600000' / 'status').write_bytes(b'disabled\0')
+        self.assertFalse(self.needed(disabled_sep))
+        disabled_bus = device_tree(self.root / 'disabled-bus')
+        (disabled_bus / 'soc' / 'status').write_bytes(b'disabled\0')
+        self.assertFalse(self.needed(disabled_bus))
+        ok_sep = device_tree(self.root / 'ok-sep')
+        (ok_sep / 'soc' / 'sep@3aa600000' / 'status').write_bytes(b'okay\0')
+        self.assertTrue(self.needed(ok_sep))
+        ok_link = self.root / 'ok-sep-link'
+        ok_link.symlink_to(ok_sep, target_is_directory=True)
+        self.assertTrue(self.needed(ok_link))
+        disabled_bus_link = self.root / 'disabled-bus-link'
+        disabled_bus_link.symlink_to(disabled_bus, target_is_directory=True)
+        self.assertFalse(self.needed(disabled_bus_link))
+        (self.run / helper.REFUSED).write_text('sensor: LOAD_CALIBRATION refused\n')
+        self.assertFalse(self.needed(no_sep))
+        self.assertTrue(self.needed(ok_sep))
+        self.assertTrue(self.needed(ok_link))
 
     def test_a_refusal_runs_it_once_per_boot(self):
         self.files.write_text('')
@@ -905,6 +959,83 @@ class ReadyRepairTests(unittest.TestCase):
         self.assertIn('journalctl', calls)
         self.assertNotIn('systemctl', calls)
         self.assertFalse((self.run / 'calibration-refused').exists())
+
+
+class InternalIscDiscoveryTests(unittest.TestCase):
+    def _part(self, root, name, rel_path, plat_rel, driver, partname='iBootSystemContainer',
+              devtype='partition', major=259, minor=1):
+        sys_bus = root / 'sys/bus/platform'
+        (sys_bus / 'drivers').mkdir(parents=True, exist_ok=True)
+        dev_dir = root / 'sys/devices' / rel_path
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        if plat_rel is not None:
+            plat = root / 'sys/devices' / plat_rel
+            plat.mkdir(parents=True, exist_ok=True)
+            if not (plat / 'subsystem').exists():
+                (plat / 'subsystem').symlink_to(sys_bus)
+            if driver is not None:
+                drv = sys_bus / 'drivers' / driver
+                drv.mkdir(parents=True, exist_ok=True)
+                if not (plat / 'driver').exists():
+                    (plat / 'driver').symlink_to(drv)
+        lines = [f'DEVNAME={name}', f'DEVTYPE={devtype}', f'MAJOR={major}', f'MINOR={minor}']
+        if partname is not None:
+            lines.append(f'PARTNAME={partname}')
+        (dev_dir / 'uevent').write_text('\n'.join(lines) + '\n')
+        sys_block = root / 'sys/class/block'
+        sys_block.mkdir(parents=True, exist_ok=True)
+        (sys_block / name).symlink_to(dev_dir)
+        dev_root = root / 'dev'
+        dev_root.mkdir(parents=True, exist_ok=True)
+        node = dev_root / name
+        node.write_bytes(b'')
+        return node
+
+    def test_find_internal_isc_ignores_usb_decoy_and_by_partlabel(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            usb = self._part(
+                root, 'aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/aaa/aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            ans = self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            partlabel = root / 'dev/disk/by-partlabel'
+            partlabel.mkdir(parents=True)
+            (partlabel / 'iBootSystemContainer').symlink_to(usb)
+
+            device, rdev = helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+            self.assertEqual(device, ans)
+            self.assertEqual(rdev, (259, 1))
+
+    def test_find_internal_isc_refuses_decoy_only_and_rdev_swap(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(
+                root, 'sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/sda/sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            with self.assertRaises(ValueError):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+
+            self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            fake_stat = type('S', (), {'st_mode': 0o060600, 'st_rdev': os.makedev(8, 1)})()
+            with patch.object(helper.os, 'fstat', return_value=fake_stat):
+                with self.assertRaisesRegex(ValueError, 'changed device number'):
+                    helper.open_internal_isc(root / 'sys/class/block', root / 'dev')
 
 
 if __name__ == '__main__':

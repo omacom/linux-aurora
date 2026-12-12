@@ -108,7 +108,7 @@ pub(crate) fn m5_render_completion(
     Ok(m5_hardware_stamp(p)? | u64::from(pass) << 40)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaLinked3d {
 
     pub queue_index: u32,
@@ -120,14 +120,14 @@ pub(crate) struct M5TaLinked3d {
     pub completion: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaPolicy {
     pub policy_a: u32,
     pub policy_b: u8,
     pub policy_c: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5ExtraAddresses {
 
     pub count: u32,
@@ -136,7 +136,7 @@ pub(crate) struct M5ExtraAddresses {
     pub policy: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M5TaCommandFields {
 
     pub sequence: u64,
@@ -188,7 +188,7 @@ pub(crate) struct M5TaCommandFields {
     pub extra: M5ExtraAddresses,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct M53dCommandFields {
     pub sequence: u64,
     pub completion: M5StageCompletion,
@@ -272,7 +272,7 @@ pub(crate) struct M53dCommandFields {
     pub extra: M5ExtraAddresses,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct M5RenderCommandInputs {
 
     pub context_id: u32,
@@ -313,10 +313,6 @@ fn put64(out: &mut [u8], offset: usize, value: u64) {
 fn put128(out: &mut [u8], offset: usize, value: [u64; 2]) {
     put64(out, offset, value[0]);
     put64(out, offset + 8, value[1]);
-}
-
-fn read32(out: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(out[offset..offset + 4].try_into().unwrap())
 }
 
 fn completion_tail(out: &mut [u8], base: usize, c: &M5StageCompletion) {
@@ -384,11 +380,12 @@ fn place_program(out: &mut [u8], low_alias: u64, p: &M5ProgramRef<'_>) -> Result
         .ok_or(M5RenderCommandError::AddressOverflow)?;
     put16(out, offset + PROGRAM_AREA + 8, 0);
     put64(out, offset + PROGRAM_AREA, address);
-    for (index, register) in p.registers.iter().enumerate() {
-        let entry = offset + index * REGISTER_BYTES;
-        let header = (read32(out, entry) & 0xfffc0006) | (register.reg & 0x3fff9);
-        put32(out, entry, header);
-        put64(out, entry + 4, register.value);
+    let entries = &mut out[offset..offset + p.registers.len() * REGISTER_BYTES];
+    for (entry, register) in entries.chunks_exact_mut(REGISTER_BYTES).zip(p.registers.iter()) {
+        let header = (u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) & 0xfffc0006)
+            | (register.reg & 0x3fff9);
+        entry[..4].copy_from_slice(&header.to_le_bytes());
+        entry[4..12].copy_from_slice(&register.value.to_le_bytes());
     }
     put16(out, offset + PROGRAM_AREA + 8, p.registers.len() as u16);
     Ok(address)

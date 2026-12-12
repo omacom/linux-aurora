@@ -63,6 +63,7 @@ static bool command_locked=true;
 #define mutex_unlock(l) do {assert(command_locked);command_locked=false;} while(0)
 #define mutex_lock(l) do {assert(!command_locked);command_locked=true;} while(0)
 static void reinit_completion(int *c){*c=0;}
+static void complete(int *c){*c=1;}
 static void schedule_delayed_work(int *w,unsigned long t){assert(t==60000);}
 struct mt7932 {
  struct cfg80211_scan_request *scan_request;
@@ -79,6 +80,7 @@ struct mt7932 {
  void *connect_bss,*pdev;
 };
 static unsigned commands,waits,cancels,recoveries;
+static int submit_error;
 static bool silent;
 static u8 bodies[4][0x4d4];
 static struct mt7932 *active;
@@ -86,6 +88,7 @@ static bool mt_rf_allowed(struct mt7932 *m){return m->rf_ready;}
 static int mt_request(struct mt7932 *m,u8 cid,bool runtime,bool set,bool reply,const void *body,size_t n){
  if(cid==0x1b){assert(command_locked&&runtime&&set&&!reply&&n==4);cancels++;return 0;}
  assert(command_locked&&cid==3&&runtime&&set&&!reply&&n==0x4d4&&commands<4);
+ if(submit_error)return submit_error;
  memcpy(bodies[commands++],body,n);return 0;
 }
 static unsigned long wait_for_completion_timeout(int *c,unsigned long timeout){
@@ -105,7 +108,7 @@ SUBMIT
 DISCOVER
 static void reset(struct mt7932 *m){
  memset(m,0,sizeof(*m));memset(bodies,0,sizeof(bodies));
- m->rf_ready=true;commands=waits=cancels=recoveries=0;silent=false;active=m;command_locked=true;
+ m->rf_ready=true;commands=waits=cancels=recoveries=0;submit_error=0;silent=false;active=m;command_locked=true;
 }
 int main(void){
  struct mt7932 m;struct cfg80211_scan_request request={};
@@ -154,6 +157,14 @@ int main(void){
  m.band6=(struct ieee80211_supported_band){.band=NL80211_BAND_6GHZ,.n_channels=59,.channels=channels};
  assert(mt_connect_discover(&m)==-ETIMEDOUT);
  assert(commands==1&&cancels==1&&m.link_failed&&recoveries==1&&!m.discovering&&command_locked);
+ /* A failed submission must not leave scan_finished clear or trigger discovery cancel/recovery. */
+ reset(&m);m.scan_request=&request;m.six_legacy_channels=(1ULL<<59)-1;submit_error=-ENOSPC;
+ assert(mt_scan_submit_next(&m)==-ENOSPC);
+ assert(!commands&&m.scan_finished&&m.scan_done==1);
+ reset(&m);m.connect_akm=WLAN_AKM_SUITE_SAE;submit_error=-ENOSPC;
+ m.band6=(struct ieee80211_supported_band){.band=NL80211_BAND_6GHZ,.n_channels=59,.channels=channels};
+ assert(mt_connect_discover(&m)==-ENOSPC);
+ assert(!commands&&!waits&&!cancels&&!m.link_failed&&!recoveries&&!m.discovering&&command_locked);
  puts("MT7932 RNR batching, directed scans and full-band discovery: pass");return 0;
 }
 '''

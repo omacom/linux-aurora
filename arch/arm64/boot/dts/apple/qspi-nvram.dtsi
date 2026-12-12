@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+//
+// Devicetree include for the NVRAM on a boot NOR behind the QSPI controller
+// (ADT /arm-io/qspi/spinor, partitions firmware, anvram, syscfg), for boards
+// whose ADT has no spi1.
+
+/ {
+	aliases {
+		nvram = &nvram;
+	};
+
+	/*
+	 * The boot NOR runs from a PMU rail that is on whenever the SoC is
+	 * and that no OS switches. The ADT gives the flash no supply.
+	 */
+	nor_flash_vcc: regulator-nor-flash-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "nor-flash-vcc";
+		regulator-always-on;
+	};
+};
+
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0x0>;
+		spi-max-frequency = <25000000>;
+		vcc-supply = <&nor_flash_vcc>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				/*
+				 * The loader replaces the size with the ADT's
+				 * (anvram, at most 1 MiB at 0x700000).
+				 */
+				reg = <0x700000 0x100000>;
+			};
+
+			/*
+			 * iBoot firmware and the syscfg factory data. Listed
+			 * after nvram so the nvram MTD index stays the same.
+			 */
+			partition@0 {
+				label = "firmware";
+				reg = <0x0 0x700000>;
+				read-only;
+			};
+		};
+	};
+};

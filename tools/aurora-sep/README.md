@@ -103,6 +103,11 @@ for example with `systemctl edit aurora-sep.service`:
 Environment=AURORA_SEP_READY_TIMEOUT=180
 ```
 
+The loader does not wait when the enclave refuses the identity key-bag unlock
+that trusted keys need: the driver's `diag/trusted` then reads
+`refused <status>`, and the loader logs it and exits at once, because asking
+again gets the same answer.
+
 SEP writes are always on: xART writes and identity-keybag provisioning have
 no switch. The driver's `xart_writes` and `provision_keybag` parameters were
 removed (aurora-silicon/linux#2591), and a stale value on the kernel command
@@ -131,11 +136,9 @@ heuristic. It prints physical addresses and record metadata, not payloads.
 It currently supports only a single-node object map and file-system tree and
 cannot authorize raw writes. Apple's APFS reference is the format authority:
 https://developer.apple.com/support/apple-file-system/Apple-File-System-Reference.pdf.
-`python3 -m unittest discover -s tests -v` runs a synthetic regression case:
-when the first live root moves to slot 10, the legacy heuristic chooses a
-window shifted 90 APFS blocks beyond the actual `.gl` extent. This proves the
-locator can misidentify the extent; it does not identify the historical cause
-of any particular damaged container.
+The [locator tests](tests/test_xart_locator.py) exercise synthetic layouts in
+SEP source CI. [XART-SAFETY.md](XART-SAFETY.md) records the hardware evidence
+and its limits.
 
 For fingerprint support, install libfprint with the aurora driver, then the
 fprintd device policy below. The userspace driver is maintained in
@@ -201,8 +204,18 @@ master at completion; it has not been finger- or reboot-persistence-tested.
 Login must stay password-based until a live post-reboot identity and
 successful match are independently verified.
 
-On each Linux machine, extract its own calibration from its local iBoot System
-Container (the input partition is discovered automatically):
+The driver no longer needs this file. When the calibration the sensor node
+names is not installed, it reads this Mac's own factory record, read-only, from
+the factory-data cache on the Hardware volume of its iBoot System Container,
+once per boot (`drivers/soc/apple/sensor_factory.rs`). On Macs whose enclave
+also takes a signed root key, it reads that the same way. It uses the container
+only when the container holds this boot's volume group, and it refuses any
+APFS layout or record it does not handle, with one log line. An installed file
+still takes precedence.
+
+To install the file anyway, extract this machine's own calibration from its
+local iBoot System Container (the input partition is discovered
+automatically):
 
 ```sh
 sudo install -d -m 0755 /usr/lib/firmware/apple
@@ -413,21 +426,32 @@ and serves the copy to the login screen's shell alone through a GResource
 overlay. When the check is not exactly as expected, for example after a
 GNOME update, it changes nothing. The enable key above still applies.
 
-The login screen asks fprintd for the reader once, as it comes up, and the
-enclave can take most of a minute after boot. The login screen does not wait
-for it: `aurora-sep-greeter-refresh.service` runs once both are up, and when
-Touch ID came up later and nobody has logged in, it shows the login screen
-again so it offers fingerprint. With automatic login, or once someone has
-logged in, it changes nothing. Both are one switch, off by default. It needs
-`gresource` from glib2-devel. With the packages, or after installing it by
-hand, turn it on with `systemctl enable`:
+The login screen does not wait for Touch ID, which can take most of a minute
+after boot. The login screen right after boot takes the password anyway: as on
+macOS, where Touch ID is offered only after one password login since the
+restart, `require_password_after_boot = yes` holds the reader until then.
+Later login screens (after a log out) and the lock screen find the reader once
+it is up. It is one switch, off by default. It needs `gresource` from
+glib2-devel. With the packages, or after installing it by hand, turn it on
+with `systemctl enable`:
 
 ```sh
 install -Dm755 aurora-sep-greeter-fingerprint /usr/local/sbin/aurora-sep-greeter-fingerprint
-install -Dm644 aurora-sep-greeter-fingerprint.service aurora-sep-greeter-refresh.service /etc/systemd/system/
+install -Dm644 aurora-sep-greeter-fingerprint.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable aurora-sep-greeter-fingerprint.service
 ```
+Upgrading an install from before 11-29 (manual or packaged): the old
+`aurora-sep-greeter-refresh.service` is gone, and `refresh` is now a no-op that
+only logs. Remove what is left of it once:
+
+```
+sudo systemctl disable aurora-sep-greeter-refresh.service 2>/dev/null
+sudo rm -f /etc/systemd/system/aurora-sep-greeter-refresh.service \
+  /etc/systemd/system/gdm.service.wants/aurora-sep-greeter-refresh.service
+sudo systemctl daemon-reload
+```
+
 
 Disabling it and rebooting returns the login screen to GNOME's behaviour.
 

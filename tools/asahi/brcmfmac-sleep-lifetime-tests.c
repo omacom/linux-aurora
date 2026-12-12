@@ -15,15 +15,27 @@ struct device_driver {
 struct pci_driver {
 	struct device_driver driver;
 };
+
+struct pci_dev {
+	int irq;
+};
+
 struct device {
 	pthread_mutex_t lock;
 	struct device_driver *driver;
 	void *data;
 };
+
+struct work_struct {
+	int dummy;
+};
+
 struct brcmf_pciedev_info {
 	bool setup_complete, sleep_reset_blocked, mbdata_completed, reset_wanted;
-	bool wowl_irq, wowl_enabled, fwseed;
+	bool wowl_irq, wowl_enabled, fwseed, d3_suspended, irq_allocated, wowl_deep;
 	int state, mbdata_resp_wait;
+	struct work_struct l1_hold_work;
+	struct pci_dev *pdev;
 };
 struct brcmf_pciedev {
 	struct brcmf_pciedev_info *devinfo;
@@ -39,15 +51,17 @@ struct brcmf_bus {
 		struct brcmf_pciedev *pcie;
 	} bus_priv;
 	struct brcmf_pub *drvr;
-	bool removing;
+	bool dark_held;
+	bool removing, wowl_deep_relay;
 };
 static struct pci_driver brcmf_pciedrvr;
 static struct device_driver foreign_driver;
+static struct pci_dev endpoint_pdev;
 static struct device endpoint = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static _Thread_local bool endpoint_locked;
-static bool owned;
+static bool owned, dark_wake;
 static void (*finish_callback)(struct device *dev);
-static unsigned int allows, cancels, schedules;
+static unsigned int allows, cancels, schedules, reprobes;
 
 /* Synchronize the two overlap cases without sleeps or scheduler assumptions. */
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -142,13 +156,60 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 #define BRCMFMAC_PCIE_STATE_DOWN 0
 #define BRCMF_H2D_HOST_D3_INFORM 0
 #define BRCMF_PCIE_MBDATA_TIMEOUT 100
+#define BRCMF_PCIE_L1_HOLD_S2IDLE 1
 #define brcmf_dbg(...) ((void)0)
 #define brcmf_err(...) ((void)0)
+#define brcmf_info(...) ((void)0)
+#define dev_info(dev, ...) ((void)(dev))
+#define dev_warn(dev, ...) ((void)(dev))
+static bool pm_dark_wake(void)
+{
+	return dark_wake;
+}
+
+static int brcmf_pcie_reprobe(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+
+	if (bus)
+		bus->dark_held = false;
+	reprobes++;
+	return 0;
+}
+
+static void cancel_work_sync(struct work_struct *w)
+{
+	(void)w;
+}
+
+static void brcmf_pcie_l1_hold_sync(struct brcmf_pciedev_info *devinfo)
+{
+	(void)devinfo;
+}
+
+static int brcmf_pcie_l1_hold_update(struct brcmf_pciedev_info *devinfo,
+				     unsigned int mask, bool hold)
+{
+	(void)devinfo;
+	(void)mask;
+	(void)hold;
+	return 0;
+}
 /* The asynchronous setup publication is supplied before the callback starts. */
 #define smp_load_acquire(p) (*(p))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define wait_event_timeout(wait, condition, timeout) \
 	((void)(wait), (void)(condition), (void)(timeout))
+static void synchronize_irq(int irq)
+{
+	(void)irq;
+}
+
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *info)
+{
+	(void)info;
+}
 static void brcmf_txflowblock_if(struct brcmf_if *ifp, int reason, bool block)
 {
 	(void)ifp;
@@ -205,7 +266,10 @@ static int brcmf_pcie_s2idle_sleep(struct device *dev)
 	return -EINVAL;
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 /* ACTUAL_FUNCTIONS */
+#pragma GCC diagnostic pop
 
 static void bind(bool setup_complete)
 {
@@ -217,6 +281,7 @@ static void bind(bool setup_complete)
 	bus->bus_priv.pcie->devinfo =
 		calloc(1, sizeof(*bus->bus_priv.pcie->devinfo));
 	assert(bus->bus_priv.pcie->devinfo);
+	bus->bus_priv.pcie->devinfo->pdev = &endpoint_pdev;
 	bus->bus_priv.pcie->devinfo->setup_complete = setup_complete;
 	endpoint.driver = &brcmf_pciedrvr.driver;
 	endpoint.data = bus;
@@ -239,9 +304,13 @@ static void fresh(bool setup_complete)
 	assert(!endpoint.data);
 	watch_lock = lock_attempted = pause_allow = in_allow = release_allow =
 		false;
-	allows = cancels = schedules = 0;
+	allows = 0;
+	cancels = 0;
+	schedules = 0;
+	reprobes = 0;
 	finish_callback = NULL;
 	owned = true;
+	dark_wake = false;
 	device_lock(&endpoint);
 	bind(setup_complete);
 	device_unlock(&endpoint);
@@ -379,12 +448,56 @@ int main(void)
 	assert(allows == 1 && schedules == 1);
 	remove_thread(NULL);
 
-	/* Other hosts do not acquire a deferred reset-work cleanup. */
+	/* Other hosts cancel reset work without registering a radio-sleep finish callback. */
 	fresh(true);
 	owned = false;
-	assert(!suspend_endpoint() && !finish_callback && !cancels);
+	assert(!suspend_endpoint() && !finish_callback && cancels == 1);
 	host_complete();
 	assert(!allows);
+	remove_thread(NULL);
+
+	/* Non-owned hosts still refuse sleep during async setup and unblock immediately. */
+	fresh(false);
+	owned = false;
+	assert(suspend_endpoint() == -EBUSY && !finish_callback && cancels == 1 && allows == 1);
+	remove_thread(NULL);
+
+	/* A dark-held radio stays down across dark-wake re-entry without touching the bus. */
+	fresh(false);
+	owned = false;
+	((struct brcmf_bus *)endpoint.data)->dark_held = true;
+	assert(!suspend_endpoint() && !cancels && !allows);
+	remove_thread(NULL);
+
+	/*
+	 * Non-owned hot-resumed radio across a dark wake: the dark .complete()
+	 * keeps reset work blocked; if the next prepare aborts before Wi-Fi,
+	 * PM_POST_SUSPEND must still unwind the reset block and replay reset_wanted.
+	 */
+	fresh(true);
+	owned = false;
+	assert(!suspend_endpoint() && cancels == 1 && !allows);
+	dark_wake = true;
+	device_lock(&endpoint);
+	brcmf_pcie_pm_complete(&endpoint);
+	device_unlock(&endpoint);
+	assert(!allows && ((struct brcmf_bus *)endpoint.data)->removing);
+	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
+	dark_wake = false;
+	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
+	assert(allows == 1 && schedules == 1 && !reprobes);
+	assert(!((struct brcmf_bus *)endpoint.data)->removing);
+	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
+	assert(allows == 1 && schedules == 1);
+	remove_thread(NULL);
+
+	/* Dark-held radio whose re-entry aborted before Wi-Fi prepares still reprobes. */
+	fresh(true);
+	owned = false;
+	((struct brcmf_bus *)endpoint.data)->dark_held = true;
+	dark_wake = false;
+	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
+	assert(reprobes == 1 && !((struct brcmf_bus *)endpoint.data)->dark_held);
 	remove_thread(NULL);
 	puts("PASS: Wi-Fi abort, binding replacement, overlapping remove/finish and reset replay");
 	return 0;

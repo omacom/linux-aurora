@@ -4,9 +4,9 @@
  * pci-bridge2, with its own DART dart-apcie2): the J604 SD card reader
  * and the J773g Ethernet. Values from the J604 and J773g ADTs.
  *
- * The controller runs the managed radio contract, which admits port 0
- * only, so the port and its DART stay disabled until it admits a second
- * port and its stream.
+ * The managed radio contract admits only port 0, so this port and its
+ * DART stay disabled by default. The J773g enables both by opting out of
+ * the contract and mapping the Ethernet controller to this DART.
  *
  * Copyright The Asahi Linux Contributors
  */
@@ -25,6 +25,24 @@
 		power-domains = <&ps_apcie_sys_gp>;
 		status = "disabled";
 	};
+
+	/*
+	 * ADT apcie2-piodma (J604, J773g, J623, J624): stream 17 of
+	 * dart-apcie2 (mapper-apcie2-piodma). Disabled for the same reason as
+	 * apcie0_piodma (#3345).
+	 */
+	apcie2_piodma: dma@492030000 {
+		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
+		reg = <0x4 0x92030000 0x0 0x4000>,
+		      <0x4 0x92034000 0x0 0x4000>,
+		      <0x4 0x92038000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1251 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&dart_apcie2 17>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "disabled";
+	};
 };
 
 &pcie0 {
@@ -33,8 +51,14 @@
 	      <0x4 0x90028000 0x0 0x8000>,     /* port 0 */
 	      <0x4 0x97020000 0x0 0x4000>,     /* port 0 PHY glue */
 	      <0x4 0x92028000 0x0 0x8000>,     /* port 2 */
-	      <0x4 0x97028000 0x0 0x4000>;     /* port 2 PHY glue */
-	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
+	      <0x4 0x97028000 0x0 0x4000>,     /* port 2 PHY glue */
+	      <0x4 0x96000000 0x0 0x1000000>,  /* axi2af */
+	      <0x4 0x95046200 0x0 0x4000>,     /* cio3pll */
+	      <0x4 0x95044000 0x0 0x4000>,     /* clkgen */
+	      <0x4 0x97000000 0x0 0x40000>,    /* phy-block */
+	      <0x4 0x97040000 0x0 0x20000>;    /* phy-ip */
+	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2",
+		    "axi2af", "cio3pll", "clkgen", "phy-block", "phy-ip";
 
 	/* One per port, in port order; port 1 is unused. */
 	interrupts = <AIC_IRQ 1231 IRQ_TYPE_LEVEL_HIGH>,

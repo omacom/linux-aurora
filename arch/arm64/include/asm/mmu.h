@@ -12,6 +12,8 @@
 #define MMCF_USER_16K	0x4	/* experimental, immutable mm table geometry */
 #define MMCF_USER_64K	0x8	/* internal geometry; larger user ABI not enabled */
 #define MMCF_USER_GRANULE (MMCF_USER_4K | MMCF_USER_16K | MMCF_USER_64K)
+#define MMCF_TPIDRRO_CPU_BIT	4
+#define MMCF_TPIDRRO_CPU	(1UL << MMCF_TPIDRRO_CPU_BIT) /* opt-in TPIDRRO_EL0 CPU index */
 #define USER_ASID_BIT	48
 #define USER_ASID_FLAG	(UL(1) << USER_ASID_BIT)
 

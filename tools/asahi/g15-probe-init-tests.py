@@ -81,6 +81,7 @@ thread_local! {
     static ACTIVATED: Cell<bool> = const { Cell::new(false) };
     static BINDING_READY: Cell<bool> = const { Cell::new(false) };
     static QUEUE_SHARE_READY: Cell<bool> = const { Cell::new(false) };
+    static RESIDENCY_READY: Cell<bool> = const { Cell::new(false) };
     static EXEC_SHARE_READY: Cell<bool> = const { Cell::new(false) };
     static G17_READY: Cell<bool> = const { Cell::new(false) };
     static ATTACH_ERROR: Cell<bool> = const { Cell::new(false) };
@@ -157,9 +158,17 @@ pub trait InPlaceModule: Sized {
 mod binding {
     pub unsafe fn init() { crate::BINDING_READY.set(true); }
 }
+// Boot-memory bookkeeping for a resume from disk; no control reads it.
+mod boot_memory {
+    pub unsafe fn init() {}
+}
 // The queue-share registry must also be ready before an adapter can probe.
 mod queue_share {
     pub unsafe fn init() { crate::QUEUE_SHARE_READY.set(true); }
+}
+// So must the list of VMs whose idle backing the held-memory ceiling evicts.
+mod mmu {
+    pub unsafe fn residency_init() { crate::RESIDENCY_READY.set(true); }
 }
 // So must the registry of execution contexts shared by a VM's G17P queues.
 mod g17 {
@@ -184,6 +193,7 @@ mod driver {
         pub fn new(name: &'static std::ffi::CStr, _module: &'static ThisModule) -> impl PinInit<Self, Error> {
             assert!(BINDING_READY.get(), "adapter registered before binding registry init");
             assert!(QUEUE_SHARE_READY.get(), "adapter registered before queue-share registry init");
+            assert!(RESIDENCY_READY.get(), "adapter registered before the idle-VM eviction list init");
             assert!(EXEC_SHARE_READY.get(), "adapter registered before execution-context share registry init");
             assert!(G17_READY.get(), "adapter registered before g17 compute-waiter target registry init");
             try_pin_init!(Self {
@@ -247,6 +257,7 @@ fn reset(fail_alloc: bool, touch: bool, error: i32) {
     MODULE_READY.store(true, Ordering::Release);
     BINDING_READY.set(false);
     QUEUE_SHARE_READY.set(false);
+    RESIDENCY_READY.set(false);
     EXEC_SHARE_READY.set(false);
     G17_READY.set(false);
     FAIL_ALLOC.set(fail_alloc); TOUCH.set(touch); PROBE_ERROR.set(error);

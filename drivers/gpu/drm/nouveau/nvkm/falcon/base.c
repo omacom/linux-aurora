@@ -256,13 +256,26 @@ nvkm_falcon_oneinit(struct nvkm_falcon *falcon)
 {
 	const struct nvkm_falcon_func *func = falcon->func;
 	const struct nvkm_subdev *subdev = falcon->owner;
+	struct nvkm_device *device = subdev->device;
 	u32 reg;
 
 	if (!falcon->addr) {
-		falcon->addr = nvkm_top_addr(subdev->device, subdev->type, subdev->inst);
+		falcon->addr = nvkm_top_addr(device, subdev->type, subdev->inst);
 		if (WARN_ON(!falcon->addr))
 			return -ENODEV;
 	}
+
+	/*
+	 * A falcon whose engine is still held in PMC reset does not decode
+	 * its registers: the reads below then fault on the PRI ring and the
+	 * cached geometry is zero.  This happens when nothing (e.g. no VBIOS
+	 * on the host) has taken the engine out of reset before its first
+	 * user, such as the GP102+ VPR scrub on NVDEC.  Every caller resets
+	 * and enables the falcon before using it, so enabling it here first
+	 * changes nothing else.
+	 */
+	if (func->reset_pmc && !nvkm_mc_enabled(device, subdev->type, subdev->inst))
+		nvkm_mc_enable(device, subdev->type, subdev->inst);
 
 	reg = nvkm_falcon_rd32(falcon, 0x12c);
 	falcon->version = reg & 0xf;

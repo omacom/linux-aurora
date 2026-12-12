@@ -142,6 +142,42 @@ bool __tlb_remove_subpage(struct mmu_gather *tlb, struct mm_subpage *subpage)
 	/* Keep room for a following native page/count pair. */
 	return batch->nr >= batch->max - 1 && !tlb_next_batch(tlb);
 }
+
+unsigned int tlb_subpage_room(struct mmu_gather *tlb, unsigned int nr)
+{
+	struct mmu_gather_batch *batch = tlb->active;
+	bool can_advance = !(tlb->delayed_rmap && batch != &tlb->local);
+	unsigned int avail;
+
+	if (unlikely(batch->nr >= batch->max))
+		return 0;
+
+	avail = batch->max > batch->nr + 1 ?
+		batch->max - batch->nr - 1 : 0;
+
+	if (avail >= nr)
+		return nr;
+	/*
+	 * Pre-allocate the next batch without advancing tlb->active while the
+	 * current batch may still be empty (tlb_batch_pages_flush stops at the
+	 * first batch with nr == 0).
+	 */
+	if (can_advance && !batch->next &&
+	    tlb->batch_count < MAX_GATHER_BATCH_COUNT) {
+		struct mmu_gather_batch *next = (void *)__get_free_page(GFP_NOWAIT);
+
+		if (next) {
+			tlb->batch_count++;
+			next->next = NULL;
+			next->nr = 0;
+			next->max = MAX_GATHER_BATCH;
+			batch->next = next;
+		}
+	}
+	if (can_advance && batch->next)
+		avail += batch->next->max - 1;
+	return min(nr, avail);
+}
 #else
 #define tlb_free_pages_and_subpages free_pages_and_swap_cache
 #endif

@@ -12,6 +12,7 @@ struct nvkm_devinit_func {
 	void (*preinit)(struct nvkm_devinit *);
 	void (*init)(struct nvkm_devinit *);
 	int  (*post)(struct nvkm_devinit *, bool post);
+	int  (*preos)(struct nvkm_devinit *init);
 	u32  (*mmio)(struct nvkm_devinit *, u32);
 	void (*meminit)(struct nvkm_devinit *);
 	int  (*pll_set)(struct nvkm_devinit *, u32 type, u32 freq);

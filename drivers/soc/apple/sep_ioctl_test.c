@@ -400,12 +400,21 @@ static void sep_bio_session_rules(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sep_ioctl_map(test, &m), 0);
 	bio = sep_kunit_bio_new();
 	KUNIT_ASSERT_NOT_NULL(test, bio);
-	/* VERIFY_START: flags and reserved must be zero. */
-	req[0] = 1;
+	/*
+	 * VERIFY_START: no flag but VERIFY_ACCOUNT, and an account only with
+	 * it. (This session offers VERIFY_ACCOUNT.)
+	 */
+	req[0] = 2;
 	put(test, &m, 1, req, 40);
 	KUNIT_EXPECT_EQ(test, sep_kunit_bio_ioctl(bio, SB_VERIFY_START, m.base + 1), -EINVAL);
 	memset(req, 0, sizeof(req));
 	req[4] = 1;
+	put(test, &m, 1, req, 40);
+	KUNIT_EXPECT_EQ(test, sep_kunit_bio_ioctl(bio, SB_VERIFY_START, m.base + 1), -EINVAL);
+	/* VERIFY_ACCOUNT with the reserved "no account" uid. */
+	memset(req, 0, sizeof(req));
+	req[0] = 1;
+	memset(req + 4, 0xff, 4);
 	put(test, &m, 1, req, 40);
 	KUNIT_EXPECT_EQ(test, sep_kunit_bio_ioctl(bio, SB_VERIFY_START, m.base + 1), -EINVAL);
 	/* ENROL_START: finger 0, 11, a label without the FP1- form. */
@@ -437,7 +446,7 @@ static void sep_bio_session_rules(struct kunit *test)
 	sep_kunit_bio_free(bio);
 }
 
-/* REARM: the password length and reserved word, from user memory. */
+/* REARM: the password length and flags word, from user memory. */
 static void sep_rearm_request(struct kunit *test)
 {
 	static const u32 bad_len[] = { 0, 1025, 0x7fffffff, 0xffffffff };
@@ -455,9 +464,15 @@ static void sep_rearm_request(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, sep_kunit_rearm_read(m.base + 5), -EINVAL);
 	}
 	put_unaligned_le32(1024, req);
-	put_unaligned_le32(1, req + 4);
+	for (i = 1; i < 32; i++) {
+		/* Only SEP_BIO_REARM_FLAG_BOOT_WAIT_ONLY is known. */
+		put_unaligned_le32(BIT(i), req + 4);
+		put(test, &m, 5, req, 1032);
+		KUNIT_EXPECT_EQ(test, sep_kunit_rearm_read(m.base + 5), -EINVAL);
+	}
+	put_unaligned_le32(1, req + 4);	/* SEP_BIO_REARM_FLAG_BOOT_WAIT_ONLY */
 	put(test, &m, 5, req, 1032);
-	KUNIT_EXPECT_EQ(test, sep_kunit_rearm_read(m.base + 5), -EINVAL);
+	KUNIT_EXPECT_EQ(test, sep_kunit_rearm_read(m.base + 5), 0);
 	put_unaligned_le32(0, req + 4);
 	put(test, &m, 5, req, 1032);
 	KUNIT_EXPECT_EQ(test, sep_kunit_rearm_read(m.base + 5), 0);

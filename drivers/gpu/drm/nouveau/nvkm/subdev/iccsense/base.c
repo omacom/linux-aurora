@@ -23,11 +23,19 @@
  */
 #include "priv.h"
 
+#include <linux/limits.h>
+#include <linux/math64.h>
+
 #include <subdev/bios.h>
 #include <subdev/bios/extdev.h>
+#include <subdev/bios/i2c.h>
 #include <subdev/bios/iccsense.h>
 #include <subdev/bios/power_budget.h>
 #include <subdev/i2c.h>
+
+#define NV_PMGR_I2C_PRIV_LEVEL_MASK(i)	(0x0000d7a0U + ((i) * 4U))
+#define NV_PMGR_I2C_PLM_WRITE_L0	BIT(4)
+#define NV_PMGR_I2C_MAX_PORTS		10U
 
 static bool
 nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
@@ -47,28 +55,38 @@ nvkm_iccsense_validate_device(struct i2c_adapter *i2c, u8 addr,
 
 static int
 nvkm_iccsense_poll_lane(struct i2c_adapter *i2c, u8 addr, u8 shunt_reg,
-			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u8 shunt,
+			u8 shunt_shift, u8 bus_reg, u8 bus_shift, u32 uohm,
 			u16 lsb)
 {
 	int vshunt = nv_rd16i2cr(i2c, addr, shunt_reg);
 	int vbus = nv_rd16i2cr(i2c, addr, bus_reg);
+	s16 sv, bv;
+	u64 uw;
 
-	if (vshunt < 0 || vbus < 0)
+	if (vshunt < 0 || vbus < 0 || !uohm)
 		return -EINVAL;
 
-	vshunt >>= shunt_shift;
-	vbus >>= bus_shift;
+	sv = (s16)vshunt;
+	bv = (s16)vbus;
+	if (sv <= 0 || bv <= 0)
+		return 0;
 
-	return vbus * vshunt * lsb / shunt;
+	sv >>= shunt_shift;
+	bv >>= bus_shift;
+	if (sv <= 0 || bv <= 0)
+		return 0;
+
+	uw = div_u64((u64)(u32)bv * (u64)(u32)sv * (u64)lsb * 1000ULL, uohm);
+	return uw > (u64)INT_MAX ? INT_MAX : (int)uw;
 }
 
 static int
 nvkm_iccsense_ina2x9_read(struct nvkm_iccsense *iccsense,
-                          struct nvkm_iccsense_rail *rail,
+			  struct nvkm_iccsense_rail *rail,
 			  u8 shunt_reg, u8 bus_reg)
 {
 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
-				       shunt_reg, 0, bus_reg, 3, rail->mohm,
+				       shunt_reg, 0, bus_reg, 3, rail->uohm,
 				       10 * 4);
 }
 
@@ -92,7 +110,7 @@ nvkm_iccsense_ina3221_read(struct nvkm_iccsense *iccsense,
 {
 	return nvkm_iccsense_poll_lane(rail->sensor->i2c, rail->sensor->addr,
 				       1 + (rail->idx * 2), 3,
-				       2 + (rail->idx * 2), 3, rail->mohm,
+				       2 + (rail->idx * 2), 3, rail->uohm,
 				       40 * 8);
 }
 
@@ -125,6 +143,21 @@ nvkm_iccsense_read_all(struct nvkm_iccsense *iccsense)
 		result += res;
 	}
 	return result;
+}
+
+static bool
+nvkm_iccsense_i2c_plm_locked(struct nvkm_device *device, u8 port, u32 *plm_out)
+{
+	u32 plm;
+
+	if (device->chipset < 0x130 || device->chipset > 0x13f ||
+	    port >= NV_PMGR_I2C_MAX_PORTS)
+		return false;
+
+	plm = nvkm_rd32(device, NV_PMGR_I2C_PRIV_LEVEL_MASK(port));
+	if (plm_out)
+		*plm_out = plm;
+	return plm != 0xffffffffU && !(plm & NV_PMGR_I2C_PLM_WRITE_L0);
 }
 
 static void *
@@ -178,6 +211,27 @@ nvkm_iccsense_create_sensor(struct nvkm_iccsense *iccsense, u8 id)
 		i2c_bus = nvkm_i2c_bus_find(i2c, NVKM_I2C_BUS_PRI);
 	if (!i2c_bus)
 		return NULL;
+
+	if (i2c_bus->id >= 0) {
+		struct dcb_i2c_entry info;
+		u32 plm = 0;
+
+		if (!dcb_i2c_parse(bios, i2c_bus->id, &info) &&
+		    info.type == DCB_I2C_PMGR &&
+		    nvkm_iccsense_i2c_plm_locked(subdev->device, info.drive,
+						 &plm)) {
+			/*
+			 * Total board power requires summing every configured
+			 * rail; invalidate data_valid globally so power1_input
+			 * is hidden rather than reporting a partial sum.
+			 */
+			iccsense->data_valid = false;
+			nvkm_info(subdev,
+				  "sensor %i on I2C port %u is L0 write-locked (PLM 0x%02x); hardware power telemetry requires L2 PMU firmware\n",
+				  id, info.drive, plm & 0xff);
+			return NULL;
+		}
+	}
 
 	addr = extdev.addr >> 1;
 	if (!nvkm_iccsense_validate_device(&i2c_bus->i2c, addr,
@@ -262,7 +316,7 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			int (*read)(struct nvkm_iccsense *,
 				    struct nvkm_iccsense_rail *);
 
-			if (!res->mohm || !res->enabled)
+			if (!res->uohm || !res->enabled)
 				continue;
 
 			switch (sensor->type) {
@@ -280,17 +334,21 @@ nvkm_iccsense_oneinit(struct nvkm_subdev *subdev)
 			}
 
 			rail = kmalloc_obj(*rail);
-			if (!rail)
+			if (!rail) {
+				kfree(stbl.rail);
 				return -ENOMEM;
+			}
 
 			rail->read = read;
 			rail->sensor = sensor;
 			rail->idx = r;
-			rail->mohm = res->mohm;
-			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, mohm: %i }\n", pwr_rail->extdev_id, r, rail->mohm);
+			rail->uohm = res->uohm;
+			nvkm_debug(subdev, "create rail for extdev %i: { idx: %i, uohm: %u }\n",
+				   pwr_rail->extdev_id, r, rail->uohm);
 			list_add_tail(&rail->head, &iccsense->rails);
 		}
 	}
+	kfree(stbl.rail);
 	return 0;
 }
 

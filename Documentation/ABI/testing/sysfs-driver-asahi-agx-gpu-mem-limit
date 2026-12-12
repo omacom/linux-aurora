@@ -11,4 +11,6 @@ Description:
 		GET_PARAMS calls do not change; clients must query again.
 
 		A read returns the current per-client limit as a percentage
-		of RAM. Zero means no limit. Only the owner can write.
+		of RAM: the one on all objects if it is set, otherwise the
+		one on memory that idle reclaim never releases. Zero means no
+		limit. Only the owner can write.

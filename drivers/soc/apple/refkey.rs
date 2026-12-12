@@ -41,6 +41,39 @@ fn complete_attestation_der(der: &[u8]) -> bool {
     len != 0 && header + len == der.len()
 }
 
+fn refkey_target(key_store: profile::KeyStore, keybag: i32) -> Result<(i32, u32)> {
+    match key_store {
+        // Explicit user designations retain their own bag on the 13.5 protocol.
+        profile::KeyStore::Sepos13 { .. } if keybag <= -crate::sks::SKS_DESIGNATE_USER_MIN => {
+            Ok((keybag, 3))
+        }
+        profile::KeyStore::Sepos13 { .. } => {
+            // Identity calls use the designated session. A loaded source
+            // handle and class F with -1 did not persist correctly on J313.
+            let user = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID)
+                .ok_or(EINVAL)?;
+            Ok((user.special_handle().value(), 3))
+        }
+        profile::KeyStore::Variant5 => Ok((keybag, REFKEY_ENVELOPE_VERSION)),
+    }
+}
+
+/// Validates a `DEVICE_STATE_TRANSITION` response body and clears any stale
+/// refusal via `clear_refusal` so a subsequent loader run probes again. `Ready`
+/// stays tied to a successful trusted-key unseal.
+fn record_identity_unlock_with(body: &[u8], clear_refusal: impl FnOnce()) -> bool {
+    if body.len() == 20 && body[..4] == [0; 4] {
+        clear_refusal();
+        true
+    } else {
+        false
+    }
+}
+
+fn record_identity_unlock(body: &[u8]) -> bool {
+    record_identity_unlock_with(body, crate::diag::clear_trusted_refusal)
+}
+
 impl SepData {
     /// Keep only decoded bytes across switch-root, never an open initrd file.
     fn with_identity_keybag<T>(
@@ -65,17 +98,7 @@ impl SepData {
     }
 
     fn sks_req_refkey(&self, keybag: i32, der_set: &[u8]) -> Result<SksRequest> {
-        let (keybag, envelope) = match self.profile.key_store {
-            // The 13.5 operation envelope is 3. Use the designated identity
-            // session rather than the source handle; class F with -1 expired
-            // at the next boot on J313.
-            profile::KeyStore::Sepos13 { .. } => {
-                let user = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID)
-                    .ok_or(EINVAL)?;
-                (user.special_handle().value(), 3)
-            }
-            profile::KeyStore::Variant5 => (keybag, REFKEY_ENVELOPE_VERSION),
-        };
+        let (keybag, envelope) = refkey_target(self.profile.key_store, keybag)?;
         let mut body = image::Body::new();
         body.put_u32(0)?;
         body.put_u64(crate::sks::SKS_CLIENT_ID)?;
@@ -130,12 +153,15 @@ impl SepData {
                 "sks: ref-key identity unlock refused (status {})\n",
                 out.reply.status
             );
+            // An answer, not a lost reply: the enclave decided on this bag.
+            // diag/trusted lets readers stop on it instead of asking again.
+            crate::diag::trusted(crate::diag::Trusted::Refused(out.reply.status));
             return false;
         }
         let Some(body) = self.sks_report_response(c"DEVICE_STATE_TRANSITION", &out) else {
             return false;
         };
-        body.len() == 20 && body[..4] == [0; 4]
+        record_identity_unlock(body)
     }
 
     fn sks_create_refkey(
@@ -343,7 +369,7 @@ impl SepData {
     }
 
     pub(crate) fn refkey_seal_trusted(&self, key: &[u8]) -> Result<KVec<u8>> {
-        self.wait_for_trusted_ready()?;
+        self.check_trusted_ready()?;
         self.ensure_machine_refkey()?;
         let sealed = {
             let guard = self.machine_refkey.lock();
@@ -370,11 +396,13 @@ impl SepData {
             drop(crate::Secret(recovered));
             return Err(EIO); // trusted.rs maps every unseal rejection to EBADMSG.
         }
+        // A seal's round trip ends here too.
+        crate::diag::trusted(crate::diag::Trusted::Ready);
         Ok(recovered)
     }
 
     fn refkey_unseal_cached(&self, sealed: &[u8]) -> Result<KVec<u8>> {
-        self.wait_for_trusted_ready()?;
+        self.check_trusted_ready()?;
         self.ensure_machine_refkey()?;
         let blob = {
             let guard = self.machine_refkey.lock();
@@ -626,6 +654,8 @@ impl SepData {
 
     /// Runs `op` with the identity key bag loaded and unlocked, as a trusted
     /// key unseal does, and unloads the bag afterwards whatever `op` returns.
+    /// Called only from `/dev/sep-key` ioctls (outside `key_construction_mutex`),
+    /// so waiting for bring-up completion is safe here.
     fn with_identity_bag<T>(
         &self,
         op: impl FnOnce(crate::sks::KeyBagHandle, &[u8]) -> Result<T>,
@@ -677,18 +707,25 @@ impl SepData {
     }
 
     /// Test only (`key_selftest`): a ref-key under the designated user bag
-    /// `user` (outer handle `-uid`), which the caller has unlocked. Variant-5
-    /// key store only.
+    /// `user` (outer handle `-uid`), which the caller has unlocked. The key
+    /// type follows the key store, as for identity-bag keys: the 13.5 store
+    /// makes EC type 4 under a designated user bag as it does under the
+    /// identity bag.
     pub(crate) fn user_key_create_in_bag(
         &self,
         user: crate::sks::DesignateUser,
         acl: Option<&[u8]>,
     ) -> Result<KVec<u8>> {
-        if self.profile.key_store != profile::KeyStore::Variant5 {
+        if !self.profile.per_user_keybags() {
             return Err(EOPNOTSUPP);
         }
+        self.userbag_key_admitted(user)?;
+        let key_type = match self.profile.key_store {
+            profile::KeyStore::Sepos13 { .. } => 4,
+            profile::KeyStore::Variant5 => 5,
+        };
         crate::xart_guard::close_policy_window();
-        self.sks_create_refkey_at(user.special_handle().value(), 9, 5, acl).ok_or(EIO)
+        self.sks_create_refkey_at(user.special_handle().value(), 9, key_type, acl).ok_or(EIO)
     }
 
     /// Unseal (enclave `ock` + kernel decrypt, as `user_key_unseal`) with a
@@ -701,6 +738,7 @@ impl SepData {
         acm: Option<&[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
     ) -> Result<KVec<u8>> {
         Self::refkey_pub(blob).ok_or(EINVAL)?;
+        self.userbag_key_admitted(user)?;
         let eph = refkey_seal::sealed_ephemeral(sealed)?;
         let handle = crate::sks::KeyBagHandle::from_load_reply(user.special_handle().value());
         let shared = crate::Secret(self.sks_refkey_key_exchange(handle, blob, eph, acm)?);
@@ -715,6 +753,7 @@ impl SepData {
         digest: &[u8; 32],
         acm: Option<&[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
     ) -> Result<KVec<u8>> {
+        self.userbag_key_admitted(user)?;
         let handle = crate::sks::KeyBagHandle::from_load_reply(user.special_handle().value());
         self.sks_refkey_sign(handle, blob, digest, acm)
     }
@@ -748,7 +787,7 @@ impl SepData {
     /// caller has unlocked the bag with the user's password. Variant-5 key
     /// store only.
     pub(crate) fn fde_key_create(&self, user: crate::sks::DesignateUser) -> Result<KVec<u8>> {
-        if self.profile.key_store != profile::KeyStore::Variant5 {
+        if !self.profile.per_user_keybags() {
             return Err(EOPNOTSUPP);
         }
         crate::xart_guard::close_policy_window();
@@ -798,7 +837,7 @@ impl SepData {
         record: &[u8],
         sealed: &[u8],
     ) -> Result<KVec<u8>> {
-        if self.profile.key_store != profile::KeyStore::Variant5 {
+        if !self.profile.per_user_keybags() {
             return Err(EOPNOTSUPP);
         }
         Self::refkey_pub(record).ok_or(EINVAL)?;
@@ -950,5 +989,75 @@ impl SepData {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_refkey_target)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn user_designations_keep_their_bag_on_each_protocol() -> Result<()> {
+        let old = profile::KeyStore::Sepos13 { cpx_encryption_mode: 2 };
+        let identity = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID)
+            .ok_or(EINVAL)?.special_handle().value();
+        for handle in [0, 7, -1, -(crate::sks::SKS_DESIGNATE_USER_MIN - 1)] {
+            assert_eq!(refkey_target(old, handle)?, (identity, 3));
+        }
+        for handle in [-crate::sks::SKS_DESIGNATE_USER_MIN, -0x0100_03e8] {
+            assert_eq!(refkey_target(old, handle)?, (handle, 3));
+        }
+        for handle in [0, 7, -1, -0x0100_03e8] {
+            assert_eq!(refkey_target(profile::KeyStore::Variant5, handle)?,
+                (handle, REFKEY_ENVELOPE_VERSION));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_refkey_trusted)]
+mod tests {
+    use super::*;
+    use kernel::sync::atomic::Atomic;
+
+    #[test]
+    fn validated_unlock_clears_refusal_without_setting_ready() {
+        let state = Atomic::new(0i32);
+        crate::diag::set_trusted_for_test(&state, crate::diag::Trusted::Refused(-8));
+        assert_eq!(state.load(Relaxed) & 0xff, 2);
+        assert_eq!((state.load(Relaxed) >> 8) as i8, -8);
+
+        assert!(!record_identity_unlock_with(&[0; 19], || {
+            crate::diag::clear_trusted_refusal_for_test(&state)
+        }));
+        assert_eq!(state.load(Relaxed) & 0xff, 2);
+        assert_eq!((state.load(Relaxed) >> 8) as i8, -8);
+
+        let mut bad_status = [0u8; 20];
+        bad_status[0] = 1;
+        assert!(!record_identity_unlock_with(&bad_status, || {
+            crate::diag::clear_trusted_refusal_for_test(&state)
+        }));
+        assert_eq!(state.load(Relaxed) & 0xff, 2);
+
+        assert!(record_identity_unlock_with(&[0; 20], || {
+            crate::diag::clear_trusted_refusal_for_test(&state)
+        }));
+        assert_eq!(state.load(Relaxed), 0);
+
+        crate::diag::set_trusted_for_test(&state, crate::diag::Trusted::Ready);
+        assert_eq!(state.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn validated_unlock_preserves_ready() {
+        let state = Atomic::new(0i32);
+        crate::diag::set_trusted_for_test(&state, crate::diag::Trusted::Ready);
+        assert!(record_identity_unlock_with(&[0; 20], || {
+            crate::diag::clear_trusted_refusal_for_test(&state)
+        }));
+        assert_eq!(state.load(Relaxed), 1);
     }
 }

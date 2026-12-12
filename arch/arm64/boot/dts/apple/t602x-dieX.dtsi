@@ -88,11 +88,19 @@
 		status = "disabled";
 	};
 
+	DIE_NODE(dcpext_power): display-power@28e080000 {
+		compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e080000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	DIE_NODE(dcpext0):  dcp@289c00000 {
 		compatible = "apple,t6020-dcpext", "apple,dcpext";
+		apple,display-power = <&DIE_NODE(dcpext_power)>;
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext0_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0x89c00000 0x0 0x4000>,
@@ -156,7 +164,7 @@
 		compatible = "apple,t6020-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		reg = <0x2 0x90280000 0 0xc000>;
+		reg = <0x2 0x90280000 0 0x10000>;
 	};
 
 	DIE_NODE(pinctrl_nub): pinctrl@29e1f0000 {
@@ -263,9 +271,11 @@
 
 	DIE_NODE(dcpext1):  dcp@315c00000 {
 		compatible = "apple,t6020-dcpext", "apple,dcpext";
+		apple,display-power = <&DIE_NODE(dcpext_power)>;
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext1_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 9) (DIE_NO * 0x100 + 10)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x3 0x15c00000 0x0 0x4000>,

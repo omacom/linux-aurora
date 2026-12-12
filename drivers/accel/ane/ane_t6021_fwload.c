@@ -74,6 +74,7 @@
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 
+#include "ane_fw_platform.h"
 #include "ane_t6021.h"
 #include "ane_t6021_boot.h"
 #include "ane_fw_validate.h"
@@ -217,6 +218,7 @@ const struct ane_t602x_soc ane_t6022_soc = {
 };
 
 const struct ane_t602x_soc ane_t8112_soc = {
+	.handoff_platform = &ane_t8112_platform,
 	.soc = 0x8112, .revision_fuse = true,
 	.fw = &ane_fw_bia, .tunables = &ane_t8112_asc_tunables,
 	.ps_cpu_off = 0xc008, .pwgate_off = 0x8b8,

@@ -15,7 +15,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 
 #define NCO_CHANNEL_STRIDE	0x4000
 #define NCO_CHANNEL_REGSIZE	20
@@ -64,12 +66,25 @@ struct applnco_tables {
 	u16 inv[LFSR_TBLSIZE];
 };
 
+/* A channel's registers, REG_CTRL last when written back */
+struct applnco_regs {
+	u32 ctrl;
+	u32 div;
+	u32 inc1;
+	u32 inc2;
+	u32 accinit;
+};
+
 struct applnco_channel {
 	void __iomem *base;
 	struct applnco_tables *tbl;
 	struct clk_hw hw;
 
 	spinlock_t lock;
+
+	struct applnco_regs saved;	/* over a system sleep */
+	bool suspended;
+	struct applnco_regs hib_saved;	/* over a hibernation */
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -215,8 +230,12 @@ static unsigned long applnco_recalc_rate(struct clk_hw *hw,
 static int applnco_determine_rate(struct clk_hw *hw,
 				  struct clk_rate_request *req)
 {
-	unsigned long lo = req->best_parent_rate / (COARSE_DIV_OFFSET + LFSR_TBLSIZE) + 1;
-	unsigned long hi = req->best_parent_rate / COARSE_DIV_OFFSET;
+	unsigned long lo = req->best_parent_rate /
+			   (2 * (COARSE_DIV_OFFSET + LFSR_TBLSIZE)) + 1;
+	unsigned long hi = req->best_parent_rate / (2 * COARSE_DIV_OFFSET);
+
+	if (lo > hi)
+		return -EINVAL;
 
 	req->rate = clamp(req->rate, lo, hi);
 
@@ -252,6 +271,123 @@ static const struct clk_ops applnco_ops = {
 	.enable = applnco_enable,
 	.disable = applnco_disable,
 	.is_enabled = applnco_is_enabled,
+};
+
+static void applnco_read_regs(struct applnco_channel *chan, struct applnco_regs *regs)
+{
+	regs->ctrl = readl_relaxed(chan->base + REG_CTRL);
+	regs->div = readl_relaxed(chan->base + REG_DIV);
+	regs->inc1 = readl_relaxed(chan->base + REG_INC1);
+	regs->inc2 = readl_relaxed(chan->base + REG_INC2);
+	regs->accinit = readl_relaxed(chan->base + REG_ACCINIT);
+}
+
+/* Stopped while the divider changes, as in applnco_set_rate() */
+static void applnco_write_regs(struct applnco_channel *chan, const struct applnco_regs *regs)
+{
+	writel_relaxed(regs->ctrl & ~CTRL_ENABLE, chan->base + REG_CTRL);
+	writel_relaxed(regs->div, chan->base + REG_DIV);
+	writel_relaxed(regs->inc1, chan->base + REG_INC1);
+	writel_relaxed(regs->inc2, chan->base + REG_INC2);
+	writel_relaxed(regs->accinit, chan->base + REG_ACCINIT);
+	writel_relaxed(regs->ctrl, chan->base + REG_CTRL);
+}
+
+/*
+ * Enter a sleep through the firmware with every channel running. On T6020 the
+ * wake stalls if one has been programmed and then disabled, and the T8103, T8112
+ * and T8122 sleep code enables stopped channels for the same sleep. The sleep can
+ * reset the registers (it does on T8122), so applnco_resume_early() puts all of
+ * them back, with the channel running only if it was.
+ */
+static int applnco_suspend_late(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->saved);
+		applnco_enable_nolock(&chan->hw);
+		chan->suspended = true;
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_resume_early(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		if (chan->suspended)
+			applnco_write_regs(chan, &chan->saved);
+		chan->suspended = false;
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+/*
+ * A cold boot resets the channels before a hibernation image is restored,
+ * while MCA and ASoC resume expecting an enabled channel to keep its divider
+ * and increments. Save them once the clock users are frozen and write them
+ * back when the restore went through a boot.
+ */
+static int applnco_freeze_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_restore_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_write_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops applnco_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(applnco_suspend_late, applnco_resume_early)
+	.freeze_noirq = applnco_freeze_noirq,
+	.restore_noirq = applnco_restore_noirq,
 };
 
 static int applnco_probe(struct platform_device *pdev)
@@ -315,6 +451,8 @@ static int applnco_probe(struct platform_device *pdev)
 		onecell_data->hws[i] = &chan->hw;
 	}
 
+	platform_set_drvdata(pdev, onecell_data);
+
 	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
 							onecell_data);
 }
@@ -330,6 +468,7 @@ static struct platform_driver applnco_driver = {
 	.driver = {
 		.name = "apple-nco",
 		.of_match_table = applnco_ids,
+		.pm = pm_sleep_ptr(&applnco_pm_ops),
 	},
 	.probe = applnco_probe,
 };
@@ -338,3 +477,98 @@ module_platform_driver(applnco_driver);
 MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("Clock driver for NCO blocks on Apple SoCs");
 MODULE_LICENSE("GPL");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/test.h>
+
+static void applnco_test_determine_rate_bounds(struct kunit *test)
+{
+	static const unsigned long parents[] = {
+		4, 5, 7, 8, 4099, 4100, 4101, 8199, 8200, 8201,
+		24000000, 900000000,
+	};
+	unsigned int i;
+
+	/* Parent rates below 2 * COARSE_DIV_OFFSET (4) have no valid divisor. */
+	for (i = 0; i < 4; i++) {
+		struct clk_rate_request req = {
+			.best_parent_rate = i,
+			.rate = 1,
+		};
+
+		KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req),
+				-EINVAL);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(parents); i++) {
+		unsigned long parent = parents[i];
+		struct clk_rate_request req_lo = {
+			.best_parent_rate = parent,
+			.rate = 0,
+		};
+		struct clk_rate_request req_hi = {
+			.best_parent_rate = parent,
+			.rate = parent,
+		};
+		u64 div_lo, div_hi;
+
+		KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req_lo), 0);
+		KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req_hi), 0);
+		KUNIT_EXPECT_LE(test, req_lo.rate, req_hi.rate);
+
+		div_lo = div64_ul(2ULL * parent, req_lo.rate);
+		div_hi = div64_ul(2ULL * parent, req_hi.rate);
+		KUNIT_EXPECT_FALSE(test, applnco_div_out_of_range(div_lo));
+		KUNIT_EXPECT_FALSE(test, applnco_div_out_of_range(div_hi));
+
+		if (req_lo.rate > 1) {
+			u64 below = div64_ul(2ULL * parent, req_lo.rate - 1);
+
+			KUNIT_EXPECT_TRUE(test,
+					  applnco_div_out_of_range(below));
+		}
+		KUNIT_EXPECT_TRUE(test,
+				  applnco_div_out_of_range(div64_ul(2ULL * parent,
+								    req_hi.rate + 1)));
+	}
+}
+
+static void applnco_test_determine_rate_nco_ref(struct kunit *test)
+{
+	struct clk_rate_request req = {
+		.best_parent_rate = 900000000,
+		.rate = 1,
+	};
+
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 219513UL);
+
+	req.rate = 900000000;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 225000000UL);
+
+	/* Rates between 219513 Hz and 439024 Hz were wrongly clamped up before. */
+	req.rate = 300000;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 300000UL);
+
+	/* Upper-bound computation does not overflow at ULONG_MAX. */
+	req.best_parent_rate = ULONG_MAX;
+	req.rate = ULONG_MAX;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, ULONG_MAX / (2 * COARSE_DIV_OFFSET));
+}
+
+static struct kunit_case applnco_test_cases[] = {
+	KUNIT_CASE(applnco_test_determine_rate_bounds),
+	KUNIT_CASE(applnco_test_determine_rate_nco_ref),
+	{}
+};
+
+static struct kunit_suite applnco_test_suite = {
+	.name = "apple-nco",
+	.test_cases = applnco_test_cases,
+};
+
+kunit_test_suite(applnco_test_suite);
+#endif

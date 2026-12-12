@@ -33,15 +33,63 @@
 		gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
+
+	/*
+	 * The speaker: the AOP audio component's speaker back-end (DAI 3) to
+	 * the SN012776. Its playback waits for a protection lease (macaudio).
+	 */
+	sound: sound {
+		compatible = "apple,j773g-macaudio", "apple,macaudio";
+		model = "Mac mini J773g";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Speaker";
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+
+			codec {
+				sound-dai = <&speaker>;
+			};
+		};
+	};
+
+	/* The headphone jack, a card of its own as on the J773s. */
+	sound_jack: sound-jack {
+		compatible = "apple,j773-macaudio-jack", "apple,macaudio";
+		model = "Mac mini J773 Jack";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 4>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
 };
 
 /*
  * iBoot scans out through dispext0 to the HDMI port (dptx-phy and a
  * DP-to-HDMI converter at i2c0 0x08, hot-plug on AOP GPIO 41): keep the
- * power domains used for it on.
+ * power domains used for it on. Hold ps_dispext0_sys (rather than
+ * ps_dispext0_fe, which depends on pmc_dispext0 and thus on apple-pmp) so
+ * simpledrm still binds early when apple-pmp is a module; ps_dispext0_fe
+ * is held always-on and never powered off by genpd.
  */
 &framebuffer0 {
-	power-domains = <&ps_dispext0_fe>, <&ps_dptx_phy>;
+	power-domains = <&ps_dispext0_sys>, <&ps_dptx_phy>;
 };
 
 /*
@@ -54,9 +102,9 @@
  * Every node is disabled. On macOS 27.2 the boot loader (aura) fills
  * dcpext0's firmware memory and firmware clocks, leaves the main DCP running
  * idle, and enables the display subsystem on iBoot's framebuffer; the display
- * gate (drivers/soc/apple/display-gate.c) then enables this chain and points
- * the display subsystem at dispext0's DART. On the M4 26.6.2 firmware path
- * none of it is enabled from here.
+ * gate (drivers/soc/apple/display-gate.c) then enables the admitted external
+ * chains and points the display subsystem at their scanout DARTs. On the M4
+ * 26.6.2 firmware path none of it is enabled from here.
  */
 / {
 	reserved-memory {
@@ -76,6 +124,27 @@
 		};
 
 		dcpext0_heap: dcpext0-heap {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_text: dcpext1-text {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_data: dcpext1-data {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_heap: dcpext1-heap {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -119,20 +188,63 @@
  * once the display driver has taken over, or the domain would be powered off
  * under the running processor.
  */
-&ps_dispext0_fe {
-	apple,always-on;
+&soc {
+	dcp_power: display-power@3828a9c14 {
+		compatible = "apple,t8132-display-power";
+		reg = <0x3 0x828a9c14 0x0 0x4>,
+		      <0x3 0x80700000 0x0 0x14000>,
+		      <0x3 0x80724000 0x0 0x2000>;
+		reg-names = "pmc-dcp", "ps", "pwrgate";
+	};
 };
 
-&dcpext0_mbox {
-	/delete-property/ power-domains;
+/*
+ * Each external DCP powers its CPU, front-end and system domains off around
+ * a deep sleep. Keep them firmware-owned so Linux does not touch an active
+ * or halted pipe outside the consumer-switched deep-sleep path.
+ */
+&ps_dispext0_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext0 4 0x800104>;
+	status = "okay";
+};
+
+&ps_dispext0_fe {
+	apple,always-on;
+	apple,firmware-owned;
+	apple,consumer-switched;
+	status = "okay";
+};
+
+&ps_dispext0_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
+	status = "okay";
+};
+
+/*
+ * The M4 Air PMGR policy disables ps_dptx_phy; J773g wires lpdptx_phy and
+ * its boot framebuffer to it. Keep the domain enabled and always on so
+ * lpdptx_phy does not defer the display subsystem and Linux never powers it
+ * off under iBoot's HDMI boot framebuffer (e.g. during s2idle or nomodeset).
+ */
+&ps_dptx_phy {
+	apple,always-on;
+	status = "okay";
 };
 
 &dcpext0_dart {
-	/delete-property/ power-domains;
+	reg = <0x2 0x86340000 0x0 0x20000>,
+	      <0x3 0x8079c240 0x0 0x4>;
+	reg-names = "dart", "gapf";
+	apple,clock-protection = <&ps_prot 5>;
 };
 
 &dispext0_dart {
-	/delete-property/ power-domains;
+	apple,clock-protection = <&ps_prot 4>;
 };
 
 /*
@@ -141,7 +253,7 @@
  * dcpext0 drives only this port.
  */
 &dcpext0 {
-	/delete-property/ power-domains;
+	apple,display-power = <&dcp_power>;
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,connector-type = "HDMI-A";
 	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
@@ -155,6 +267,104 @@
 	memory-region-names = "text", "data", "heap";
 };
 
+&ps_dispext1_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext1 4 0x800104>;
+	status = "okay";
+};
+
+&ps_dispext1_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	status = "okay";
+};
+
+&ps_dispext1_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
+	status = "okay";
+};
+
+&dcpext1_dart {
+	reg = <0x4 0x8a340000 0x0 0x20000>,
+	      <0x3 0x8079c880 0x0 0x4>;
+	reg-names = "dart", "gapf";
+	apple,clock-protection = <&ps_prot 30>;
+};
+
+&dispext1_dart {
+	apple,clock-protection = <&ps_prot 29>;
+};
+
+/*
+ * dcpext1 feeds the three rear ports through UFP endpoint 2, port 0
+ * (selector 4). Stage 2 needs the processor and its DART disabled while
+ * validating the live handoff. The display gate then enables its chain.
+ */
+&dcpext1 {
+	apple,display-power = <&dcp_power>;
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
+		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
+		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
+		       <&atc3_dpxbar 0>, <&atc3_dpxbar 1>, <&atc3_dpxbar 2>;
+	mux-control-names = "typec0", "typec1",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2", "typec2-dpin0", "typec2-dpin1";
+	apple,typec-mux-indices = <4 4 4>;
+	apple,typec-dptx-phys = <0 1 3>;
+
+	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
+	memory-region-names = "text", "data", "heap";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext1>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext1>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext1_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext1>;
+				};
+			};
+		};
+	};
+};
+
 /*
  * Without this, the PMP firmware faults in the PMC block (0x382800000)
  * shortly after it starts on this board. J713 keeps ps_pmc out of Linux
@@ -165,17 +375,31 @@
 };
 
 /*
- * The AOP audio component always runs a microphone stream, and this Mac
- * has no microphones (ADT iop-audio-controller has no audio-hp) and no
- * speaker sense, so it has no sound card yet. The AOP registers its audio
- * service by itself: without the node, no driver binds it.
+ * No internal microphones (ADT iop-audio-controller has no audio-hp): expose
+ * the speaker stream ("spkr" on base-ns ADMAC1 channel 0; ADT audio-speaker
+ * has no RX channel, so no "sense") and the headphone jack ("cout"/"cin" on
+ * channels 4 and 5, ADT audio-codec-output and audio-codec-input).
  */
-/delete-node/ &aop_audio;
+&aop_audio {
+	dmas = <&admac1 0>, <&admac1 4>, <&admac1 5>;
+	dma-names = "spkr", "cout", "cin";
+	apple,chassis-name = "J773g";
+	apple,machine-kind = "Mac mini";
+};
+
+/*
+ * The headset jack reports the plug on ring sense (ADT audio-codec-output
+ * has enable-ringsense = 1, ringsense-inverted = 1); tip sense keeps
+ * re-asserting with nothing plugged in.
+ */
+&jack_codec {
+	cirrus,ring-sense-detect;
+};
 
 /*
  * The SN012776 speaker amp (ADT /arm-io/i2c3/audio-speaker at 0x38, mono,
- * speaker-protection 0): interrupt on AP GPIO 14, level low. Disabled
- * until the speaker has a sound card and a protection profile.
+ * speaker-protection 0): interrupt on AP GPIO 14, level low, held in
+ * hardware shutdown until the sound card enables it under a protection lease.
  */
 &i2c3 {
 	status = "okay";
@@ -187,20 +411,57 @@
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
 		#sound-dai-cells = <0>;
-		sound-name-prefix = "Speaker";
+		/* Mono speaker controls go unprefixed in macaudio. */
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
 		ti,imon-slot-no = <0>;
 		ti,vmon-slot-no = <2>;
-		status = "disabled";
 	};
+};
+
+&atc0_dpxbar {
+	status = "okay";
+};
+
+&atcphy0 {
+	apple,dp-alt-mode;
+};
+
+&atc1_dpxbar {
+	status = "okay";
+};
+
+&atcphy1 {
+	apple,dp-alt-mode;
+};
+
+&atc3_dpxbar {
+	status = "okay";
 };
 
 &typec0 {
 	label = "USB-C Back Middle";
+
+	ports {
+		port@3 {
+			reg = <3>;
+			typec0_dcpext1: endpoint {
+				remote-endpoint = <&dcpext1_typec0>;
+			};
+		};
+	};
 };
 
 &typec1 {
 	label = "USB-C Back Left";
+
+	ports {
+		port@3 {
+			reg = <3>;
+			typec1_dcpext1: endpoint {
+				remote-endpoint = <&dcpext1_typec1>;
+			};
+		};
+	};
 };
 
 /* ATC3's port controller (ADT nub-spmi-a0 hpm3). */
@@ -237,12 +498,27 @@
 						remote-endpoint = <&atcphy3_typec_lanes>;
 					};
 				};
+
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					typec3_dcpext1: endpoint {
+						remote-endpoint = <&dcpext1_typec3>;
+					};
+				};
 			};
 		};
 	};
 };
 
 &atcphy3 {
+	apple,dp-alt-mode;
 	status = "okay";
 
 	ports {
@@ -286,18 +562,22 @@
 };
 
 /*
- * The two front USB-C ports: an on-board USB2 hub (Apple 05ac:800b, firmware
- * on spi3) on raw USB2 root port 1 of ATC2's controller (ADT usb-drd2), with
- * no port controller. The PHY only enters USB3 mode from a Type-C mode
- * switch, so the hub runs at high speed. The hub child tells dwc3-apple the
- * controller is a host from probe on; the graph link from the PHY's USB3 port
- * to the controller's SuperSpeed port is how the PHY finds that fixed hub
- * and keeps its USB2 path up without a cable event (no SuperSpeed data path
- * is described). The hub's reset and SPI-flash output-enable lines (ADT
- * usb3hub_rst, usb3hub_flash_oe) are AP GPIOs; the boot loader leaves both
- * high, as does macOS, and the hub runs with them high.
+ * The two front USB-C ports: an on-board hub (firmware on spi3) on ATC2's
+ * controller (ADT usb-drd2), with no port controller. Its USB2 half (Apple
+ * 05ac:800b) is on raw xHCI port 1, its SuperSpeed half (05ac:800c) on raw
+ * port 2, which ATC2's PHY carries on its lanes. The hub children tell
+ * dwc3-apple the controller is a host from probe on; the graph link from the
+ * PHY's USB3 port to the controller's SuperSpeed port is how the PHY finds
+ * that fixed hub and keeps its USB2 path up without a cable event. The lane
+ * configuration and plug orientation are the ADT atc-phy2's atc-lane-config
+ * and atc-plug-orientation: with them the PHY runs USB3 on lane 0, unswapped,
+ * from probe on, as macOS does. The hub's reset and SPI-flash output-enable
+ * lines (ADT usb3hub_rst, usb3hub_flash_oe) are AP GPIOs; the boot loader
+ * leaves both high, as does macOS, and the hub runs with them high.
  */
 &atcphy2 {
+	apple,lane-config = <2 0>;
+	apple,plug-orientation = <1>;
 	status = "okay";
 
 	ports {
@@ -323,6 +603,10 @@
 
 &dwc3_2 {
 	dr_mode = "host";
+	/* The hub's SuperSpeed half links at 10 Gb/s on macOS. */
+	maximum-speed = "super-speed-plus";
+	phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
+	phy-names = "usb2-phy", "usb3-phy";
 	#address-cells = <1>;
 	#size-cells = <0>;
 	status = "okay";
@@ -330,6 +614,11 @@
 	hub@1 {
 		compatible = "usb5ac,800b";
 		reg = <1>;
+	};
+
+	hub@2 {
+		compatible = "usb5ac,800c";
+		reg = <2>;
 	};
 
 	ports {
@@ -386,10 +675,51 @@
 
 &pcie0 {
 	/delete-property/ apple,managed-sids;
+	/* ADT mapper-apcie2 maps the Ethernet requester to DART2 stream 1. */
+	iommu-map = <0x100 &dart_apcie0 1 2>,
+		    <0x200 &dart_apcie2 1 1>;
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+/*
+ * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
+ * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
+ * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
+ * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
+ * regardless of apple,address-bits = <42>.
+ */
+&apcie0_piodma {
+	status = "okay";
+};
+
+/*
+ * The radio's CLKREQ# (ADT /arm-io/apcie/pci-bridge0 function-clkreq, AP GPIO
+ * 160). A deep sleep takes the pin's setup with it, and the host gives it back
+ * before it sets this port up again.
+ */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
+&port02 {
+	status = "okay";
 };
 
 #include "hwmon-common.dtsi"
 #include "hwmon-mini.dtsi"
+#include "t8132-j773g-hwmon-rails.dtsi"
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). On desktop J773g this record reports the 12 V main rail
+ * voltage and live system power through the fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+};
 
 /*
  * The PMGR domains of the USB-C ports this board wires beyond ATC0/ATC1, as
@@ -425,4 +755,154 @@
 
 &avd {
 	status = "okay";
+};
+
+/* The SMC's wake reasons (J773g ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "enet", "wifibt", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+/*
+ * The low-power profile holds PHPC (live under Linux on J773g; PZC0/PZC1
+ * read 0) at the boot loader's apple,low-power-mw (9000 mW from the J773g
+ * ADT). A GPU load takes the limit on the GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};
+
+/* Deep sleep, wired as on the J713. */
+&sleep {
+	status = "okay";
+};
+
+/* Deep sleep needs both CPU clusters' power gates; iBoot enables E's only. */
+&cluster_pwrgate {
+	status = "okay";
+};
+
+/* The enclave must take the sleep request, so its driver has to bind. */
+&sep_dart {
+	status = "okay";
+};
+
+/*
+ * Only named: the sleep's last refusal reads its state to see the enclave gate.
+ * The PMGR policy keeps this domain for the J713, so this board states it.
+ */
+&ps_sep {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&sep {
+	/*
+	 * Without a domain the driver tells the enclave at .suspend, and a sleep
+	 * refused after that finds it gated with its mailbox gone. The first
+	 * domain is the one its sleep request is staged against.
+	 */
+	power-domains = <&ps_sep>, <&ps_gpio>;
+	status = "okay";
+};
+
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};
+
+/* The J773g ADT has no DP855 on spi4. */
+&spi4 {
+	/delete-node/ panel-timing-controller@0;
+};
+
+#include "t8132-j713-j715-dpaudio.dtsi"
+#include "t8132-j773g-atcphy-tunables.dtsi"
+#include "t8132-j713-usb4.dtsi"
+#include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
+/*
+ * Rear port 3 (USB-C Back Right, hpm3, ATC3) USB4/Thunderbolt host router
+ * (ADT acio3 / apciec3). ACIO0 and ACIO1 come from t8132-j713-usb4.dtsi.
+ */
+/ {
+	aliases {
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
 };

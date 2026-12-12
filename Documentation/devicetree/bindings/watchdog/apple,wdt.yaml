@@ -55,12 +55,17 @@ properties:
     items:
       - description: Watchdog timer registers
       - description: Simple-reconfig routing register
+      - description:
+          SMC AP deadline register. Where present, the SMC resets the AP
+          once its uptime passes the programmed deadline; this replaces the
+          WD2 route through the simple-reconfig register.
 
   reg-names:
     minItems: 1
     items:
       - const: wdt
       - const: reconfig
+      - const: deadline
 
   clocks:
     maxItems: 1

@@ -1,0 +1,12 @@
+{
+ "kind": "gpu-g14-queues",
+ "comment": "Queue, ring and table facts of the macOS 27.2 (26B123) GPU driver and firmware for the M1 and M2 families, the same in all four drivers (G13G, G13X, G14G, G14X) unless noted. data_masters: the number of each kind of queue. main_rings: channels in the main channel table (four groups of three queues, then device control); extra_rings: the channels after it, in order. event: the event record kind that names a timed-out slot, and that word's [offset, size]. queue_record: the firmware's per-command record in a queue, bytes and count (G14G and G14X firmware). fwutil: G14X Globals offsets of the performance monitor's fabric states, period and first level, the bytes per level and the levels, and the next field after it. aux_tables: G14X hardware data offsets of the two auxiliary operating-point tables and of the next field. Offsets, sizes and counts only.",
+ "build": "26B123",
+ "data_masters": {"vertex": 0, "fragment": 1, "compute": 2},
+ "main_rings": 13,
+ "extra_rings": ["event", "log", "trace", "statistics"],
+ "event": {"timeout": 4, "slot": ["0xc", 4]},
+ "queue_record": {"bytes": "0x58", "count": 128},
+ "fwutil": {"fabric_states": "0x9e8", "period": "0x9ea", "levels_at": "0x9eb", "level_bytes": 6, "levels": 4, "next": "0xa04"},
+ "aux_tables": {"cs": "0x1b64", "afr": "0x1cac", "next": "0x1df4"}
+}

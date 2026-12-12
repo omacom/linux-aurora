@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/chosen/aurora,s2r-mailbox.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Suspend-to-RAM mailbox of the boot object
+
+maintainers:
+  - Diljit Singh <hey@djdev.me>
+
+description: |
+  On Apple silicon the boot object stays resident across a suspend-to-RAM and
+  owns the handshake that wakes the system. It tells the kernel where its
+  mailbox is in /chosen/aurora,s2r-mailbox: the kernel hands the wake there and
+  the boot object reads it on resume. The same object parks the "spin-table"
+  CPUs, so a kernel given this mailbox gets the spin-table CPU enable method.
+  The mailbox moves with the boot object on every boot, so a kernel restored
+  from a hibernation image reads this boot's address here, not the one the
+  image was written with.
+
+select:
+  properties:
+    $nodename:
+      const: chosen
+  required:
+    - $nodename
+
+properties:
+  $nodename:
+    const: chosen
+
+  aurora,s2r-mailbox:
+    $ref: /schemas/types.yaml#/definitions/uint64
+    description:
+      Physical address of the boot object's suspend-to-RAM mailbox. The kernel
+      checks a magic there before it uses the mailbox.
+
+additionalProperties: true
+...

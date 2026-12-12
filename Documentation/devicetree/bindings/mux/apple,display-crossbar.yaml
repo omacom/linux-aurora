@@ -29,6 +29,9 @@ properties:
           - apple,t8132-display-crossbar
           - apple,t8142-display-crossbar
       - items:
+          - const: apple,t6032-display-crossbar
+          - const: apple,t6041-display-crossbar
+      - items:
           - const: apple,t6050-display-crossbar
           - const: apple,t8142-display-crossbar
       - items:

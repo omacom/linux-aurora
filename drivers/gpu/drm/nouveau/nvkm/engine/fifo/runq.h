@@ -11,6 +11,7 @@ struct nvkm_runq {
 		const struct nvkm_bitfield *intr_0_names;
 		bool (*intr_1_ctxnotvalid)(struct nvkm_runq *, int chid);
 		bool (*idle)(struct nvkm_runq *);
+		bool (*busy)(struct nvkm_runq *runq);
 	} *func;
 	struct nvkm_fifo *fifo;
 	int id;

@@ -117,13 +117,30 @@ properties:
     description:
       Firmware temporal-filter strength selected for the attached sensor.
 
+  apple,ane:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional. The Neural Engine the ISP firmware runs its ML noise reduction
+      (MLVNR) and face detection on. The two coprocessors exchange messages on
+      rings in shared memory and ring each other's doorbells.
+
   apple,camera-indicator:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
-      Optional. The display coprocessor asked to present the software camera
-      indicator while the camera streams. The request is best-effort and the
-      camera streams whether or not the indicator is shown. The indicator is
-      software, not a privacy guarantee.
+      Optional. The display coprocessor that presents the software camera
+      indicator while the camera streams. Capture waits until the indicator is
+      presented, except with H17G display firmware, which cannot confirm it.
+      Set it only on Macs without a camera indicator light (MacBook Neo,
+      MacBook Pro with PROLED display); elsewhere the light already shows that
+      the camera is on.
+
+  apple,center-stage:
+    type: boolean
+    description:
+      Optional. Present when the attached front camera module is a Center Stage
+      ultra-wide camera (named "<Mac model> Camera" by macOS rather than
+      "FaceTime HD Camera"). Allows the driver to advertise the right V4L2 card
+      name before deferred firmware start probes the sensor.
 
   sensor-presets:
     type: object

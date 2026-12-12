@@ -109,12 +109,8 @@ fn prompt_step(
 }
 /// Further frames of a no-match touch relayed before the retry pass ends.
 const NOMATCH_EXTRA_FRAMES: u32 = 3;
-/// How long the no-match tail waits for each extra frame of the same touch.
+/// How long the retry pass waits for each extra frame of the same touch.
 const NOMATCH_FRAME_WAIT_MS: u64 = 500;
-/// How long the tail waits on a sensor armed for a finger: one still down is
-/// imaged within a frame period or two (~80 ms each, ~125 ms measured from a
-/// START_CAPTURE on Linux).
-const NOMATCH_ARMED_WAIT_MS: u64 = 250;
 /// Message tag of the enclave's "background operation result ready" notice.
 /// The host answers it with BG_OPS_RESULT (0x21); until it does, the result
 /// stays queued in the enclave.
@@ -723,21 +719,18 @@ impl SepData {
         self.close_unlock_evaluation(&evaluation);
     }
 
-    /// The tail macOS sends after a no-match result: further frames of the
-    /// same touch, each relayed (0x65) and followed by RETRY_CAPTURE_INFO,
-    /// then MATCH_RETRY_FINALIZE, then MATCH_POLICY. macOS relays the frames
-    /// the sensor queued while the finger stayed down (three in the captured
-    /// prompts); the whole touch is one result.
+    /// The retry pass macOS sends when a match result asks for it: further
+    /// frames of the same touch, each relayed (0x65) and followed by
+    /// RETRY_CAPTURE_INFO, then one MATCH_RETRY_FINALIZE, then MATCH_POLICY.
+    /// macOS relays only the frames the sensor queued while the finger stayed
+    /// down (three in the captured Neo prompts) and never starts a new
+    /// capture for it; the whole touch is one result.
     fn no_match_tail(&self) {
         let mut frames: u32 = 0;
-        let mut streamed: u32 = 0;
         while frames < NOMATCH_EXTRA_FRAMES {
-            let Some((advertised, from_stream)) = self.next_tail_frame() else {
+            let Some(advertised) = self.next_tail_frame() else {
                 break;
             };
-            if from_stream {
-                streamed += 1;
-            }
             let Ok(capture) = sensor::read_capture(advertised) else {
                 break;
             };
@@ -752,7 +745,7 @@ impl SepData {
                 Ok(done) => {
                     dev_warn_ratelimited!(
                         self.dev,
-                        "verify: no-match tail: {} answered status {} ({} bytes)\n",
+                        "verify: retry pass: {} answered status {} ({} bytes)\n",
                         op.name(),
                         done.status,
                         done.payload.len()
@@ -760,7 +753,7 @@ impl SepData {
                     break;
                 }
                 Err(e) => {
-                    dev_warn_ratelimited!(self.dev, "verify: no-match tail: {} failed ({:?})\n", op.name(), e);
+                    dev_warn_ratelimited!(self.dev, "verify: retry pass: {} failed ({:?})\n", op.name(), e);
                     break;
                 }
             }
@@ -769,41 +762,30 @@ impl SepData {
         match self.sbio_transfer(&op) {
             Ok(done) => dev_info_ratelimited!(
                 self.dev,
-                "verify: no-match tail: {} further frame(s) relayed ({} still streaming from the touch); {} answered status {}, {} bytes\n",
+                "verify: retry pass the result asked for: {} further frame(s) of the touch relayed; {} answered status {}, {} bytes\n",
                 frames,
-                streamed,
                 op.name(),
                 done.status,
                 done.payload.len()
             ),
-            Err(e) => dev_warn_ratelimited!(self.dev, "verify: no-match tail: {} failed ({:?})\n", op.name(), e),
+            Err(e) => dev_warn_ratelimited!(self.dev, "verify: retry pass: {} failed ({:?})\n", op.name(), e),
         }
     }
 
-    /// The next frame of the touch for the no-match tail, and whether the
-    /// sensor was still imaging it. One START_CAPTURE on macOS yields a frame
-    /// every ~80 ms while the finger stays down, and the tail relays the
-    /// frames taken while MATCH_RESULT ran; take those first. Otherwise the
-    /// capture is started again: a sensor armed for a finger finds one still
-    /// down within a frame period or two, so it waits less for a lifted one.
-    fn next_tail_frame(&self) -> Option<(u32, bool)> {
+    /// The next frame of the touch for the retry pass. One START_CAPTURE on
+    /// macOS yields a frame every ~80 ms while the finger stays down, and the
+    /// pass relays the frames taken while MATCH_RESULT ran. It never starts a
+    /// new capture: a frame of a new image is not part of this touch.
+    fn next_tail_frame(&self) -> Option<u32> {
         let st = sensor::status().ok()?;
         if let Some(n) = st.available().filter(|n| *n > 0) {
-            return Some((n, true));
+            return Some(n);
         }
-        let (wait_ms, streaming) = match st.state {
-            sensor::STATE_READING => (NOMATCH_FRAME_WAIT_MS, true),
-            sensor::STATE_ARMED => {
-                sensor::start_capture().ok()?;
-                (NOMATCH_ARMED_WAIT_MS, false)
-            }
-            _ => {
-                sensor::start_capture().ok()?;
-                (NOMATCH_FRAME_WAIT_MS, false)
-            }
-        };
-        match self.await_capture_within(wait_ms) {
-            CaptureWait::Ready(n) => Some((n, streaming)),
+        if st.state != sensor::STATE_READING {
+            return None;
+        }
+        match self.await_capture_within(NOMATCH_FRAME_WAIT_MS) {
+            CaptureWait::Ready(n) => Some(n),
             _ => None,
         }
     }
@@ -906,10 +888,12 @@ impl SepData {
         if paused_at == 0 {
             return true;
         }
-        let use_irq = sensor::irq_available();
-        if use_irq {
-            sensor::irq_arm();
+        // Bring-up does not finish without the data-ready interrupt.
+        if !sensor::irq_available() {
+            self.forget_finger_lift();
+            return true;
         }
+        sensor::irq_arm();
         let started = shim::boottime_ns();
         let deadline = started.saturating_add(u64::from(LIFT_WAIT_MS) * 1_000_000);
         let mut dropped: u32 = 0;
@@ -972,19 +956,14 @@ impl SepData {
                 let _ = sensor::idle();
                 return true;
             }
-            if use_irq {
-                let _ = sensor::irq_wait(LIFT_POLL_MS);
-                sensor::irq_arm();
-            } else {
-                let poll = kernel::time::Delta::from_millis(i64::from(LIFT_POLL_MS));
-                kernel::time::delay::fsleep(poll);
-            }
+            let _ = sensor::irq_wait(LIFT_IRQ_WAIT_MS);
+            sensor::irq_arm();
         }
     }
 
     fn stash_enrol_identity(&self, record: &[u8]) {
         let mut found: KVec<[u8; bio::UUID_LEN]> = KVec::new();
-        crate::sbio::enrol_identity_candidates(record, SBIO_PROBE_USER_ID, |_at, uuid| {
+        crate::sbio::enrol_identity_candidates(record, self.bio_user(), |_at, uuid| {
             let _ = found.push(uuid, GFP_KERNEL);
         });
         *self.enrol_identity_candidates.lock() = found;
@@ -992,7 +971,7 @@ impl SepData {
 
     fn identity_just_enrolled(&self) -> Option<[u8; bio::UUID_LEN]> {
         let candidates = core::mem::take(&mut *self.enrol_identity_candidates.lock());
-        let listed = self.enclave_identities_for(SBIO_PROBE_USER_ID)?;
+        let listed = self.enclave_identities_for(self.bio_user())?;
 
         let mut confirmed: KVec<[u8; bio::UUID_LEN]> = KVec::new();
         for uuid in candidates.iter() {
@@ -1021,7 +1000,37 @@ impl SepData {
         new_identity
     }
 
+    /// The biometric user the current match or enrolment addresses.
+    pub(crate) fn bio_user(&self) -> i32 {
+        self.bio_subject.lock().map_or(SBIO_PROBE_USER_ID, |s| s.user)
+    }
+
+    /// Where that user's catacomb is kept.
+    fn bio_user_slot(&self) -> crate::catacomb::Slot {
+        match *self.bio_subject.lock() {
+            Some(s) => crate::catacomb::Slot::BagUser(s.uid),
+            None => crate::catacomb::Slot::Kind(PRIVATE_TYPE_CATACOMB_USER),
+        }
+    }
+
+    /// A matched identity belongs to the user the match addressed: one of
+    /// the configured user's indexed templates, or one the enclave lists for
+    /// the bag user.
+    fn bio_identity_known(&self, identity: &[u8; bio::UUID_LEN]) -> bool {
+        let subject = *self.bio_subject.lock();
+        match subject {
+            None => self.bio_index.lock().contains_uuid(identity),
+            Some(s) => self
+                .enclave_identities_for(s.user)
+                .is_some_and(|ids| ids.iter().any(|id| id == identity)),
+        }
+    }
+
     fn reconcile_identities(&self) {
+        // The configured user's index; a bag user's identities are not in it.
+        if self.bio_subject.lock().is_some() {
+            return;
+        }
         let Some(listed) = self.enclave_identities_for(SBIO_PROBE_USER_ID) else {
             return;
         };
@@ -1060,7 +1069,27 @@ impl SepData {
         }
     }
 
-    fn enclave_identities_for(&self, user_id: i32) -> Option<KVec<[u8; bio::UUID_LEN]>> {
+    /// The identities enrolled in Unix accounts' own key bags (designated at
+    /// `USER_BAG_BASE + uid`), whichever accounts' bags the enclave holds.
+    pub(crate) fn enclave_account_identities(&self) -> Option<KVec<[u8; bio::UUID_LEN]>> {
+        let SbioOutcome::Ok(reply) = self.sbio_call(&crate::sbio::sbio_list_identities()) else {
+            return None;
+        };
+        let records = crate::sbio::IdentityRecords::new(&reply)?;
+        let mut out = KVec::new();
+        let mut failed = false;
+        records.each_built_in_account(|identity| {
+            if out.push(*identity.uuid(), GFP_KERNEL).is_err() {
+                failed = true;
+            }
+        });
+        if failed {
+            return None;
+        }
+        Some(out)
+    }
+
+    pub(crate) fn enclave_identities_for(&self, user_id: i32) -> Option<KVec<[u8; bio::UUID_LEN]>> {
         let op = crate::sbio::sbio_list_identities();
         let SbioOutcome::Ok(reply) = self.sbio_call(&op) else {
             return None;
@@ -1082,6 +1111,19 @@ impl SepData {
     }
 
     fn finish_enrolment(&self, outcome: core::result::Result<[u8; bio::UUID_LEN], u32>) {
+        // A bag user's identities are not the configured user's: the shared
+        // index (reconciled against the configured user) never holds them.
+        // Matches check them against the enclave's own list for that user.
+        if self.bio_subject.lock().is_some() {
+            let mut scratch = bio::IdentityIndex::new();
+            let filed = bio::enrol_finish(
+                &mut self.bio_session.lock(), self.capture_epoch.load(Relaxed), &mut scratch, outcome,
+            );
+            if filed {
+                self.bio_wake();
+            }
+            return;
+        }
         let filed = {
             let mut session = self.bio_session.lock();
             let mut index = self.bio_index.lock();
@@ -1113,6 +1155,16 @@ impl SepData {
         if let Some(dev) = self.bio_dev.lock().as_ref() {
             dev.wake();
         }
+    }
+
+    /// Ends an enrolment or verify in progress as a CANCEL does: its caller
+    /// sees a failure it can retry. Returns whether one was ended.
+    pub(crate) fn bio_cancel_capture(&self) -> bool {
+        let woke = bio::abort_capture(&mut self.bio_session.lock());
+        if woke {
+            self.bio_wake();
+        }
+        woke
     }
 
     pub(crate) fn attach_sensor(&self) {
@@ -1158,6 +1210,9 @@ impl SepData {
     }
 
     fn open_enrolment_context(&self, user: crate::sbio::UserId) -> bool {
+        if self.bio_subject.lock().is_some() {
+            return self.open_bag_user_context(user);
+        }
         let listed = match self.enclave_identities_for(SBIO_PROBE_USER_ID) {
             Some(list) => list.len(),
             None => {
@@ -1177,6 +1232,24 @@ impl SepData {
         }
 
         self.open_fresh_context(user, &proof)
+    }
+
+    /// A bag user's enrolment context. Their first enrolment selects a
+    /// context scoped to that user alone, proved by zero identities; never
+    /// SYSTEM, which would also reselect the shared master. Later ones
+    /// activate the component their unlock restored.
+    fn open_bag_user_context(&self, user: crate::sbio::UserId) -> bool {
+        let Some(ids) = self.enclave_identities_for(user.value()) else {
+            return false;
+        };
+        if let Some(proof) = crate::sbio::NoExistingCatacomb::from_zero_identities(ids.len()) {
+            let select = crate::sbio::sbio_select_context(crate::sbio::ContextScope::user(user), &proof);
+            if self.sbio_enrol_step(&select).is_none() {
+                dev_err_ratelimited!(self.dev, "enrol: selecting user {}'s first context was refused\n", user.value());
+                return false;
+            }
+        }
+        self.activate_protected_config(user)
     }
 
     fn enrol_into_existing_context(&self, user: crate::sbio::UserId) -> bool {
@@ -1336,18 +1409,21 @@ impl SepData {
             let _ = self.sbio_call(&crate::sbio::sbio_cancel_operation());
         }
 
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let bag_user = self.bio_subject.lock().is_some();
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             dev_err_ratelimited!(self.dev, "enrol: invalid probe user id\n");
             return None;
         };
 
         // 0x03 answers -3 until a user key bag is designated
-        if !self.keybag_designated.load(Relaxed) {
+        // A bag user's enrolment is authorized by their own password unlock,
+        // not by the identity bag's material.
+        if !bag_user && !self.keybag_designated.load(Relaxed) {
             dev_err_ratelimited!(self.dev, "enrol: no user keybag was designated\n");
             return None;
         }
 
-        if self.enrol_material.lock().is_none() {
+        if !bag_user && self.enrol_material.lock().is_none() {
             dev_err_ratelimited!(self.dev, "enrol: no enrolment material is held\n");
             return None;
         }
@@ -1358,7 +1434,12 @@ impl SepData {
             return None;
         }
 
-        let Some(acm_handle) = self.establish_passcode_validated_context(user) else {
+        let credential = if bag_user {
+            self.userbag_subject_credential()
+        } else {
+            self.establish_passcode_validated_context(user)
+        };
+        let Some(acm_handle) = credential else {
             dev_err_ratelimited!(
                 self.dev,
                 "enrol: could not establish the PasscodeValidated SCRD credential; not falling back to a transient SKS token (a catacomb sealed under one does not survive a reboot)\n"
@@ -1467,7 +1548,7 @@ impl SepData {
             match outcome {
                 RestoreOutcome::Restored | RestoreOutcome::AlreadyActive => any = true,
                 RestoreOutcome::NoStoredFile => missing_files = true,
-                RestoreOutcome::Failed | RestoreOutcome::EmptyTolerated => {}
+                RestoreOutcome::Failed | RestoreOutcome::EmptyTolerated | RestoreOutcome::LoadedEmpty => {}
             }
             if id == user_id {
                 user_outcome = outcome;
@@ -1489,7 +1570,7 @@ impl SepData {
                 missing_files = true;
                 false
             }
-            RestoreOutcome::Failed => false,
+            RestoreOutcome::Failed | RestoreOutcome::LoadedEmpty => false,
         };
 
         if missing_files {
@@ -1503,7 +1584,7 @@ impl SepData {
         user_ok && lockout
     }
 
-    fn read_component_states(&self) -> Option<KVec<u8>> {
+    pub(crate) fn read_component_states(&self) -> Option<KVec<u8>> {
         let op = crate::sbio::sbio_context_state();
         let SbioOutcome::Ok(reply) = self.sbio_call(&op) else {
             return None;
@@ -1516,11 +1597,11 @@ impl SepData {
         Some(reply)
     }
 
-    fn restore_catacomb(
+    pub(crate) fn restore_catacomb(
         &self,
         state: Option<u32>,
         id: i32,
-        kind: u8,
+        kind: impl Into<crate::catacomb::Slot>,
         what: &CStr,
     ) -> RestoreOutcome {
         let Some(state) = state else {
@@ -1559,6 +1640,22 @@ impl SepData {
                             == Some(crate::sbio::SBIO_STATUS_COLD_TRANSITION) =>
                     {
                         let active = self.confirm_active(id, what, LoadAnswer::ColdTransition);
+                        // A bag user's 0x8002 load has been seen to come back
+                        // active with none of the bag's identities: the same
+                        // proof as the configured user's below, without the
+                        // retry.
+                        if id >= crate::userbag::USER_BAG_BASE as i32
+                            && matches!(&active, RestoreOutcome::Restored)
+                        {
+                            let listed = self.enclave_identities_for(id).map(|ids| ids.len());
+                            dev_info_ratelimited!(
+                                self.dev,
+                                "sbio: {} cold-transition load: the enclave lists {:?} of its identities\n",
+                                what,
+                                listed
+                            );
+                            return bag_cold_load(listed);
+                        }
                         if id != SBIO_PROBE_USER_ID
                             || !matches!(&active, RestoreOutcome::Restored)
                         {
@@ -1614,6 +1711,11 @@ impl SepData {
                     }
                     Ok(done) => {
                         dev_warn_ratelimited!(self.dev, "sbio: {} LOAD_CATACOMB refused with status {}\n", what, done.status);
+                        if id == crate::sbio::CatacombUser::MASTER.value()
+                            && done.status.answered().is_some()
+                        {
+                            self.stored_set_refused.store(true, Relaxed);
+                        }
                         RestoreOutcome::Failed
                     }
                     Err(e) => {
@@ -1723,7 +1825,61 @@ impl SepData {
 
     /// `Ok(None)` means provably not stored; any read failure is an error so
     /// it cannot be mistaken for a missing file.
-    fn read_stored(&self, kind: u8, what: &CStr) -> Result<Option<KVec<u8>>> {
+    /// After a bag user's enrolment: their own catacomb first, then any
+    /// other dirty user, the shared master, and the lockout record. Nothing
+    /// is reported saved while any component is still save-pending.
+    fn save_bag_user_components(&self, user: crate::sbio::UserId) -> bool {
+        let Some(configured) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+            return false;
+        };
+        for (who, slot, required, what) in [
+            (crate::sbio::CatacombUser::enrolling(user), self.bio_user_slot(), true, c"bag user catacomb"),
+            (crate::sbio::CatacombUser::enrolling(configured), crate::catacomb::Slot::Kind(PRIVATE_TYPE_CATACOMB_USER), false, c"user catacomb"),
+            (crate::sbio::CatacombUser::OWNER, crate::catacomb::Slot::Kind(PRIVATE_TYPE_CATACOMB_OWNER), false, c"owner catacomb"),
+            (crate::sbio::CatacombUser::MASTER, crate::catacomb::Slot::Kind(PRIVATE_TYPE_CATACOMB_MASTER), true, c"master catacomb"),
+        ] {
+            let Some(raw) = self.read_component_states() else {
+                return false;
+            };
+            let state = crate::sbio::ComponentStates::new(&raw).state_for(who.value());
+            let Some(state) = state else {
+                if required {
+                    dev_err_ratelimited!(self.dev, "enrol: the {} is absent after the enrolment\n", what);
+                    return false;
+                }
+                continue;
+            };
+            if (required || state & crate::sbio::COMPONENT_STATE_SAVE_PENDING != 0)
+                && !self.save_catacomb(who, slot, what)
+            {
+                dev_err_ratelimited!(self.dev, "enrol: saving the {} failed\n", what);
+                return false;
+            }
+            if required && !crate::catacomb::is_saved(slot) {
+                return false;
+            }
+        }
+        let Some(raw) = self.read_component_states() else {
+            return false;
+        };
+        let states = crate::sbio::ComponentStates::new(&raw);
+        if (0..states.count()).any(|i| states.pair(i).is_some_and(|(_, st)| st & crate::sbio::COMPONENT_STATE_SAVE_PENDING != 0)) {
+            dev_err_ratelimited!(self.dev, "enrol: a component is still save-pending after the bag user's enrolment\n");
+            return false;
+        }
+        self.save_lockout()
+    }
+
+    fn read_stored(&self, kind: impl Into<crate::catacomb::Slot>, what: &CStr) -> Result<Option<KVec<u8>>> {
+        let kind = match kind.into() {
+            crate::catacomb::Slot::Kind(kind) => kind,
+            // A bag user's catacomb lives only in its own file.
+            slot @ crate::catacomb::Slot::BagUser(_) => {
+                return crate::catacomb::read(slot).inspect_err(|e| {
+                    dev_err_ratelimited!(self.dev, "restore: cannot read {}: {:?}\n", what, e);
+                });
+            }
+        };
         if crate::catacomb::is_kind(kind) {
             match crate::catacomb::read(kind) {
                 Ok(Some(blob)) => return Ok(Some(blob)),
@@ -1745,6 +1901,9 @@ impl SepData {
     }
 
     fn save_all_components(&self, user: crate::sbio::UserId) -> bool {
+        if self.bio_subject.lock().is_some() {
+            return self.save_bag_user_components(user);
+        }
         if self.profile.persistent_enrol || module_parameters::j414s_persistent_enrol.value() != 0 {
             return self.save_all_components_user_first(user);
         }
@@ -1875,12 +2034,12 @@ impl SepData {
         for (who, kind, what) in [
             (
                 crate::sbio::CatacombUser::enrolling(user),
-                PRIVATE_TYPE_CATACOMB_USER,
+                self.bio_user_slot(),
                 c"post-match user catacomb",
             ),
             (
                 crate::sbio::CatacombUser::MASTER,
-                PRIVATE_TYPE_CATACOMB_MASTER,
+                crate::catacomb::Slot::Kind(PRIVATE_TYPE_CATACOMB_MASTER),
                 c"post-match master catacomb",
             ),
         ] {
@@ -1920,7 +2079,8 @@ impl SepData {
         true
     }
 
-    fn save_catacomb(&self, who: crate::sbio::CatacombUser, kind: u8, what: &CStr) -> bool {
+    fn save_catacomb(&self, who: crate::sbio::CatacombUser, kind: impl Into<crate::catacomb::Slot>, what: &CStr) -> bool {
+        let kind = kind.into();
         let selector = crate::sbio::SaveSelector::new(who);
 
         let save = match self.sbio_transfer(&crate::sbio::sbio_save_catacomb(&selector)) {
@@ -2056,9 +2216,10 @@ impl SepData {
             purpose,
             wanted,
             began_ns: shim::boottime_ns(),
-            attach: kind == Bringup::Attach,
-            // The late round follows the failed attach-time one.
-            retry: u32::from(kind == Bringup::Late),
+            kind,
+            retry_serial: false,
+            // The late and the restore rounds follow a failed attach-time one.
+            retry: u32::from(matches!(kind, Bringup::Late | Bringup::Restore)),
         };
         registration::bring_up(retry, &mut attempts)
     }
@@ -2067,10 +2228,10 @@ impl SepData {
     /// wakes and patches the sensor here; its first verify calibrates it.
     fn attach_bring_sensor_online(&self) -> bool {
         if self.profile.nonce_session {
-            return self.bring_sensor_online();
+            return self.bring_sensor_online(&mut false);
         }
         let bind = diag::sensor_bind();
-        let Some(patch) = self.wake_sensor() else {
+        let Some(patch) = self.wake_sensor(&mut false) else {
             dev_warn_ratelimited!(self.dev, "sbio: the sensor did not wake at attach\n");
             diag::sensor_brought_up(bind, false);
             return false;
@@ -2113,13 +2274,23 @@ impl SepData {
     /// Brings the sensor up as Touch ID is activated. Returns whether the
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
-        if !self.profile.nonce_session && !sensor::is_bound() {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
-            );
-            diag::sensor_attach(registration::AttachState::NotReady);
-            return false;
+        if !sensor::is_bound() {
+            let (state, late) =
+                registration::unbound_attach(self.profile.nonce_session, dt::no_biometric_sensor());
+            diag::sensor_attach(state);
+            if late {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sensor: no sensor bound at attach; retrying in {} s\n",
+                    LATE_ATTACH_DELAY_MS / 1000
+                );
+            } else {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
+                );
+            }
+            return late;
         }
         let outcome = self.bring_sensor_online_retrying(
             c"attach-time",
@@ -2165,6 +2336,10 @@ impl SepData {
             Self::defer_late_attach(this);
             return;
         }
+        let Ok(_capture) = crate::capture::Lease::acquire(this) else {
+            Self::defer_late_attach(this);
+            return;
+        };
         // Enrol, verify and deletion drive the sensor and the enclave under
         // the same lock, and `capture_begin` lets a suspend wait for us.
         let _writer = this.catacomb_writer.lock();
@@ -2176,6 +2351,20 @@ impl SepData {
             // An enrol or a verify got there first.
             diag::sensor_attach(registration::AttachState::Attached);
             this.capture_end();
+            return;
+        }
+        if !sensor::is_bound() {
+            if dt::no_biometric_sensor() {
+                dev_warn_ratelimited!(
+                    this.dev,
+                    "sensor: absent at late attach; capture unavailable\n"
+                );
+                diag::sensor_attach(registration::AttachState::NotReady);
+                this.capture_end();
+                return;
+            }
+            this.capture_end();
+            Self::defer_late_attach(this);
             return;
         }
         dev_info_ratelimited!(
@@ -2237,9 +2426,9 @@ impl SepData {
         self.late_attach_wanted.xchg(false, Relaxed)
     }
 
-    fn bring_sensor_online(&self) -> bool {
+    fn bring_sensor_online(&self, retry_serial: &mut bool) -> bool {
         let bind = diag::sensor_bind();
-        let Some(mut patch) = self.wake_sensor() else {
+        let Some(mut patch) = self.wake_sensor(retry_serial) else {
             diag::sensor_brought_up(bind, false);
             return false;
         };
@@ -2262,7 +2451,7 @@ impl SepData {
             }
             self.sensor_calibrated.store(true, Relaxed);
             if parameters.is_none() {
-                let Some(reloaded_patch) = self.wake_sensor() else {
+                let Some(reloaded_patch) = self.wake_sensor(retry_serial) else {
                     diag::sensor_brought_up(bind, false);
                     return false;
                 };
@@ -2274,36 +2463,38 @@ impl SepData {
             diag::sensor_brought_up(bind, false);
             return false;
         }
-        let ok = match parameters {
+        let mut ok = match parameters {
             Some(parameters) => self.finish_sensor_setup(patch, parameters),
             None => self.complete_bringup(patch),
         };
-        diag::sensor_brought_up(bind, ok);
         // The sensor is patched and idle here -- the only safe moment to
         // configure the data-ready interrupt, which is then left alone for the
-        // driver's life. Interrupt capture is the default; a machine that does
-        // not describe a data-ready line falls back to SPI polling.
+        // driver's life. Capture waits on it, so a sensor without one cannot
+        // capture.
         if ok && !sensor::irq_available() {
             if sensor::irq_setup() {
-                dev_info_ratelimited!(self.dev, "sensor: interrupt-driven capture\n");
+                dev_info_ratelimited!(self.dev, "sensor: data-ready interrupt configured\n");
             } else {
-                dev_warn_ratelimited!(
+                dev_err_ratelimited!(
                     self.dev,
-                    "sensor: no data-ready interrupt (describe it in DT); capture falls back to SPI polling\n"
+                    "sensor: no data-ready interrupt; the device tree must describe the sensor's data-ready line\n"
                 );
+                ok = false;
             }
         }
+        diag::sensor_brought_up(bind, ok);
         ok
     }
 
-    pub(crate) fn run_bringup(&self) {
+    pub(crate) fn run_bringup(&self) -> bool {
         if self.bringup_started.xchg(true, Relaxed) {
-            return;
+            return false;
         }
         if !self.run_keystore_bringup() {
-            return;
+            return false;
         }
         self.finish_keystore_bringup();
+        true
     }
 
     pub(crate) fn run_keystore_bringup(&self) -> bool {
@@ -2331,7 +2522,6 @@ impl SepData {
                 );
             }
         }
-        diag::keystore_open();
         true
     }
 
@@ -2348,7 +2538,18 @@ impl SepData {
         }
         // Either one was already persisted or one has just been.
         diag::keybag(diag::Keybag::Present);
-        if let Err(e) = self.register_bio() {
+        // With no sensor there is nothing to enrol or match: publishing
+        // /dev/sep-bio would only have its first open look for one. The keybag
+        // above still backs the trusted keys, /dev/sep-key and the per-user
+        // key bags on /dev/sep-bio-rearm.
+        if dt::no_biometric_sensor() {
+            dev_info_ratelimited!(
+                self.dev,
+                "bringup: the device tree describes no fingerprint sensor; /dev/{} is not published\n",
+                bio::DEVICE_NAME
+            );
+            diag::touchid_absent();
+        } else if let Err(e) = self.register_bio() {
             dev_err_ratelimited!(
                 self.dev,
                 "bringup: could not publish /dev/{} after SKS became ready: {:?}\n",
@@ -2361,6 +2562,14 @@ impl SepData {
                 self.dev,
                 "bringup: could not publish /dev/{}; a Touch ID lockout will last until a restart: {:?}\n",
                 bio::REARM_DEVICE_NAME,
+                e
+            );
+        }
+        if let Err(e) = self.register_pnon() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::pnon_dev::DEVICE_NAME,
                 e
             );
         }
@@ -2462,6 +2671,10 @@ impl SepData {
             EIO
         })?;
         diag::keybag(diag::Keybag::Present);
+        // If this boot just provisioned the identity keybag, continue the
+        // bounded setup window until the first activation finishes (on a
+        // normal boot this is a no-op and policy_window() below governs).
+        let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
         // When Touch ID comes up before a trusted key is unsealed, this is
         // the keybag's first use this boot, and after a boot policy change
         // the enclave rewrites one session record here; see
@@ -2523,10 +2736,17 @@ impl SepData {
     // undone and every verify refused until reboot. The restore itself is
     // still a valid candidate, so bring the sensor up once more and let
     // complete_bringup() finish the proof before refusing.
+    //
+    // After a failed first patch, the enclave can refuse the serial
+    // re-registration that follows CLEAR_STATE, while a reboot's fresh
+    // registration works: registration::RESTORE makes the second attempt
+    // from a fresh registration, as registration::retry_stage decides for
+    // every other round.
     fn retry_restore_proof(&self) {
         if self.templates_restored.load(Relaxed)
             || !self.cold_restore_candidate.load(Relaxed)
             || self.device_view_synced.load(Relaxed)
+            || !self.verify_wanted()
         {
             return;
         }
@@ -2534,20 +2754,16 @@ impl SepData {
             self.dev,
             "verify: attach-time bring-up left the device-view proof undone; retrying the sensor bring-up\n"
         );
-        if !self.bring_sensor_online() {
-            // After a failed first patch, the enclave can refuse the serial
-            // re-registration that follows CLEAR_STATE, while a reboot's
-            // fresh registration works. Retry once from the fresh stage.
-            dev_warn_ratelimited!(
-                self.dev,
-                "verify: retrying the sensor bring-up from a fresh registration\n"
-            );
-            self.bringup.store(BRINGUP_FRESH, Relaxed);
-            if !self.bring_sensor_online() {
-                dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
-            }
+        let outcome = self.bring_sensor_online_retrying(
+            c"restore",
+            Bringup::Restore,
+            &registration::RESTORE,
+            || self.verify_wanted(),
+        );
+        if !outcome.online() {
+            dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
         }
-        let _ = sensor::idle();
+        self.release_capture_sensor();
         self.refresh_match_credential();
     }
 
@@ -2556,29 +2772,152 @@ impl SepData {
     /// `/dev/sep-key` call, not given up for `/dev/sep-bio` (see
     /// [`Self::capture_live`]).
     fn verify_wanted(&self) -> bool {
-        !self.shutting_down.load(Relaxed) && self.capture_live()
+        registration::may_continue(self.shutting_down.load(Relaxed), self.suspending.load(Relaxed))
+            && self.capture_live()
     }
 
-    // Every verify registers the sensor again. On a profile with a nonce
-    // session that registration can fail as the attach-time one does, most
-    // often the first one after a system suspend, and a new attempt recovers
-    // it in the same way. Without one, the failure ends the user's
-    // authentication even though the sensor works.
-    fn bring_sensor_online_for_verify(&self) -> bool {
-        if !self.profile.nonce_session {
-            return self.bring_sensor_online();
+    fn release_capture_sensor(&self) {
+        let _ = sensor::idle();
+        self.sensor_kept.store(false, Relaxed);
+        self.forget_finger_lift();
+        sensor::power(false);
+    }
+
+    // Recover a failed serial exchange before any capture or enrolment begins.
+    // The underlying intermittent transport failure is tracked in
+    // <https://github.com/aurora-silicon/linux/issues/2322>.
+    fn register_for_capture(
+        &self,
+        purpose: &CStr,
+        kind: Bringup,
+        wanted: impl Fn() -> bool,
+    ) -> registration::Outcome {
+        use registration::Outcome;
+        if !wanted() {
+            return Outcome::Abandoned(0);
         }
-        self.bring_sensor_online_retrying(c"verify", Bringup::Verify, &registration::VERIFY, || {
-            self.verify_wanted()
-        })
-        .online()
+        let result =
+            self.bring_sensor_online_retrying(purpose, kind, &registration::CAPTURE, &wanted);
+        let result = match result {
+            Outcome::Online(n) | Outcome::GaveUp(n) if !wanted() => Outcome::Abandoned(n),
+            other => other,
+        };
+        if !result.online() {
+            self.release_capture_sensor();
+        }
+        result
+    }
+
+    fn prepare_verify_sensor(&self, token_bytes: [u8; bio::TOKEN_LEN]) -> bool {
+        if !self.verify_wanted() {
+            return false;
+        }
+        // Keep registration and its match context together for subsequent
+        // touches of the same authentication. A new prompt needs a fresh
+        // registration: on J815 a sensor idle for 57 s had lost its patch.
+        if self.sensor_kept.load(Relaxed) {
+            if !self.key_touch_active.load(Relaxed)
+                && self.match_scope_gen.load(Relaxed) == self.bio_open_gen.load(Relaxed)
+                && self.match_context.lock().is_some()
+            {
+                let lifted = self.await_finger_lift(c"verify");
+                if !self.verify_wanted() {
+                    return false;
+                }
+                if !lifted {
+                    self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                }
+                return lifted;
+            }
+            self.end_match_scope(c"a fresh sensor registration");
+            self.release_capture_sensor();
+        } else {
+            self.forget_finger_lift();
+        }
+        match self.register_for_capture(c"verify", Bringup::Verify, || self.verify_wanted()) {
+            registration::Outcome::Online(_) => {
+                self.sensor_kept.store(true, Relaxed);
+                true
+            }
+            registration::Outcome::Abandoned(_) => false,
+            registration::Outcome::GaveUp(_) => {
+                dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
+                self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                false
+            }
+        }
     }
 
     pub(crate) fn run_verify(&self) {
+        // A verify for an account whose bag is loaded matches in that user's
+        // own domain; one whose bag is locked needs the password first. A
+        // key touch already runs under its key's subject.
+        let account = if self.key_touch_active.load(Relaxed) {
+            None
+        } else {
+            bio::verify_account(&self.bio_session.lock())
+        };
+        // Held to the end: it routes this match to the account's domain.
+        let mut subject_scope = match account.map(|uid| self.userbag_bio_subject(uid)) {
+            Some(Err(_)) => {
+                dev_info_refusal!(self.dev, "verify: the account's key bag is locked, or not loaded while it holds the account's fingerprints; refusing without a capture until its password\n");
+                self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT), [0u8; bio::TOKEN_LEN]);
+                return;
+            }
+            Some(Ok(Some(subject))) => Some(crate::SubjectScope::new(self, subject)),
+            _ => None,
+        };
+        // A match in a bag user's own domain (a verify naming them, or a key
+        // touch under their bag) is proven by the enclave's own list of that
+        // user's identities, read now, after the bag's catacomb loaded.
+        let mut bag_subject = self.bio_subject.lock().is_some();
+        let mut bag_listed = if bag_subject {
+            self.enclave_identities_for(self.bio_user()).map(|ids| ids.len())
+        } else {
+            None
+        };
+        // A bag user with nothing enrolled in its bag cannot match there, and
+        // the enclave refuses a match against them. Its fingers, if any, were
+        // enrolled while the bag was not loaded, into the shared domain: an
+        // account verify matches there, as for an account with no bag. A key
+        // touch needs the bag's own fingers: no match, without a capture.
+        if bag_listed == Some(0) {
+            if account.is_none() {
+                self.finish_verify(bio::VerifyOutcome::NoMatch, [0u8; bio::TOKEN_LEN]);
+                return;
+            }
+            drop(subject_scope.take());
+            bag_subject = false;
+            bag_listed = None;
+        }
+        // The after-boot and lockout gates below are the configured user's.
+        // A match in an account's own domain (a verify naming it, or a key
+        // touch under its bag) has that account's gates instead
+        // (`account_gates`): its misses, lockout and password are its own.
+        let domain = self.match_account();
         // Asked to wait for the first password since boot, as macOS does
         // after a restart: nothing is wrong with the finger or the enclave,
         // so refuse at once, before any capture.
-        if self.bio_after_boot.load(Relaxed) {
+        if let Some(uid) = domain {
+            let gate = self.account_gates.lock().admit(uid, self.bio_after_boot_asked.load(Relaxed));
+            if let Err(why) = gate {
+                dev_info_refusal!(
+                    self.dev,
+                    "verify: Touch ID for uid {} {}; refusing without a capture until that account's password\n",
+                    uid,
+                    match why {
+                        crate::userbag::AccountRefusal::AfterBoot => "waits for its first password since this boot",
+                        crate::userbag::AccountRefusal::Lockout => "is locked after too many failed attempts",
+                    }
+                );
+                self.finish_verify(
+                    bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT),
+                    [0u8; bio::TOKEN_LEN],
+                );
+                return;
+            }
+        }
+        if domain.is_none() && self.bio_after_boot.load(Relaxed) {
             if !self.bio_lockout_logged.xchg(true, Relaxed) {
                 dev_info_refusal!(
                     self.dev,
@@ -2593,7 +2932,7 @@ impl SepData {
         }
         // A capture now would only be refused at MATCH_RESULT again, so do
         // not ask the user to touch the sensor for it.
-        if self.bio_lockout.load(Relaxed) {
+        if domain.is_none() && self.bio_lockout.load(Relaxed) {
             if !self.bio_lockout_logged.xchg(true, Relaxed) {
                 dev_info_refusal!(
                     self.dev,
@@ -2606,7 +2945,7 @@ impl SepData {
             );
             return;
         }
-        if self.enclave_reports_lockout() {
+        if domain.is_none() && self.enclave_reports_lockout() {
             let outcome = self.enter_lockout();
             self.finish_verify(outcome, [0u8; bio::TOKEN_LEN]);
             return;
@@ -2615,7 +2954,7 @@ impl SepData {
             dev_err_ratelimited!(
                 self.dev,
                 "verify: the enclave reports the Touch ID catacomb of user {} damaged; refusing before the capture. This is not a non-matching finger: the enrolment needs repair\n",
-                SBIO_PROBE_USER_ID
+                self.bio_user()
             );
             self.finish_verify(
                 bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
@@ -2624,10 +2963,24 @@ impl SepData {
             return;
         }
         self.retry_restore_proof();
-        if !self.templates_restored.load(Relaxed) {
+        if !self.verify_wanted() {
+            return;
+        }
+        // The configured user's identity proof: zero identities after a
+        // restore cannot be told from a restore that silently failed. A match
+        // in a bag user's own domain does not use those templates and has its
+        // own proof instead (`bag_identity_proof`): every attach step passed,
+        // and the enclave listed the bag's identities after its catacomb
+        // loaded. A bag listing none answered no match above.
+        let proven = if bag_subject {
+            bag_identity_proof(bag_listed, self.components_restored.load(Relaxed)) == BagProof::Capture
+        } else {
+            self.templates_restored.load(Relaxed)
+        };
+        if !proven {
             dev_err_ratelimited!(
                 self.dev,
-                "verify: refusing before touching the sensor; cold-match prep, restore, or device-view identity proof did not complete. This is not a non-matching finger\n"
+                "verify: refusing before touching the sensor; cold-match prep, restore, or the identity proof (the device view, or a bag's listed identities) did not complete. This is not a non-matching finger\n"
             );
             self.finish_verify(
                 bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
@@ -2637,7 +2990,7 @@ impl SepData {
         }
 
         if self.match_scope_gen.load(Relaxed) != self.bio_open_gen.load(Relaxed) {
-            if let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) {
+            if let Some(user) = crate::sbio::UserId::new(self.bio_user()) {
                 self.settle_owed_enclave_failures(user);
             }
         }
@@ -2651,51 +3004,17 @@ impl SepData {
             return;
         };
 
-        // Reuse the kept sensor only for the next touch of the authentication
-        // that is still open. A new authentication brings it up afresh: on
-        // J815 a sensor kept idle for 57 s between two sudo prompts had reset
-        // itself and lost its patch (state 9 in the next capture, boot
-        // 0f4c4bbd), while a fresh bring-up takes about 40 ms.
-        if self.sensor_kept.load(Relaxed)
-            && (self.key_touch_active.load(Relaxed)
-                || self.match_scope_gen.load(Relaxed) != self.bio_open_gen.load(Relaxed)
-                || self.match_context.lock().is_none())
-        {
-            dev_info_ratelimited!(self.dev, "verify: a new authentication; bringing the sensor up afresh instead of reusing it\n");
-            let _ = sensor::idle();
-            self.sensor_kept.store(false, Relaxed);
-            self.forget_finger_lift();
-            sensor::power(false);
-        }
-
-        // Arm the capture once the last touch's finger is off the sensor, as
-        // macOS does; a sensor brought up afresh has no touch to wait out.
-        if !self.sensor_kept.load(Relaxed) {
-            self.forget_finger_lift();
-        } else if !self.await_finger_lift(c"verify") {
-            self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+        if !self.prepare_verify_sensor(token_bytes) {
             return;
         }
-
-        // macOS registers the sensor once and keeps it for later matches: no
-        // power cycle, CLEAR_STATE or re-registration per touch. Do the same
-        // while the sensor stayed up since the last verify.
-        if self.sensor_kept.load(Relaxed) {
-            dev_info_ratelimited!(self.dev, "verify: sensor still registered from the last verify; no new bring-up\n");
-        } else if !self.bring_sensor_online_for_verify() {
-            // The enclave refuses a capture from an uncalibrated sensor (0x65 answers 1).
-            dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
-            self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-            let _ = sensor::idle();
-            return;
-        } else {
-            self.sensor_kept.store(true, Relaxed);
-        }
+        // From here the sensor captures: a press on it must not reach the
+        // power key. Not before, so a refusal opens no window.
+        let _reading = crate::sensor::Reading::begin();
 
         // Each verify matches under its own unlock evaluation: a context whose
         // preflight leaves a biometric match outstanding, carried in the image
         // init and completed after an enrolled match.
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE), token_bytes);
             return;
         };
@@ -2714,9 +3033,17 @@ impl SepData {
         // Touch ID device: fprintd claims it for one PAM authentication.
         let open_gen = self.bio_open_gen.load(Relaxed);
         let key_mode = self.key_touch_active.load(Relaxed);
+        let retaining = self.key_authorization_request().is_some();
         // A /dev/sep-key signature is its own prompt: a fresh evaluation that
         // never outlives this run, whatever prompt /dev/sep-bio has open.
-        let current = if !key_mode && self.match_scope_gen.load(Relaxed) == open_gen {
+        // The open match operation belongs to the subject it was opened
+        // for: a prompt whose subject changed (another account, or the bag
+        // locked since) starts a new one.
+        let subject_now = *self.bio_subject.lock();
+        let current = if !key_mode
+            && self.match_scope_gen.load(Relaxed) == open_gen
+            && *self.match_scope_subject.lock() == subject_now
+        {
             *self.match_context.lock()
         } else {
             None
@@ -2761,6 +3088,7 @@ impl SepData {
                     self.key_touch_preflight(&evaluation);
                 }
                 self.match_scope_gen.store(open_gen, Relaxed);
+                *self.match_scope_subject.lock() = subject_now;
                 self.match_scope_touches.store(1, Relaxed);
                 self.match_scope_misses.store(0, Relaxed);
                 evaluation
@@ -2769,7 +3097,7 @@ impl SepData {
         // A /dev/sep-key call owns its evaluation outright: it is deleted
         // when this goes, on every path out of this run, never kept open
         // for a later touch, and never shared with /dev/sep-bio.
-        let key_context = key_mode.then(|| crate::key::OwnedContext::new(self, evaluation));
+        let mut key_context = key_mode.then(|| crate::key::OwnedContext::new(self, evaluation));
 
         let mut outcome = self.verify_one_image();
         // A retry straight from the capture (no finger in time, partial
@@ -2802,7 +3130,11 @@ impl SepData {
         let no_match = matches!(outcome, bio::VerifyOutcome::NoMatch);
         let miss = u32::from(no_match);
         let prompt_misses = self.match_scope_misses.load(Relaxed).saturating_add(miss);
-        let total_misses = self.bio_nomatch_streak.load(Relaxed).saturating_add(miss);
+        let total_misses = match domain {
+            Some(uid) => self.account_gates.lock().failures(uid),
+            None => self.bio_nomatch_streak.load(Relaxed),
+        }
+        .saturating_add(miss);
         self.match_scope_misses.store(prompt_misses, Relaxed);
         let step = prompt_step(no_match, capture_retry, prompt_misses, total_misses);
         let keep_open = !key_mode && !self.enclave_reports_lockout() && step == PromptStep::KeepOpen;
@@ -2846,27 +3178,41 @@ impl SepData {
                     }
                 }
             }
-            let matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+            let mut matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+            // A match in a bag user's domain counts only if that bag was not
+            // locked or logged out since the verify took its subject: the
+            // lock ended the password's Touch ID, and the password is asked
+            // for again.
+            let subject = *self.bio_subject.lock();
+            if matched && subject.is_some_and(|s| !self.userbag_subject_current(&s)) {
+                dev_info_refusal!(self.dev, "verify: the account's key bag was locked during this match; not reporting it, the password is needed\n");
+                outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT);
+                matched = false;
+            }
             // The signature runs in the evaluation the match just satisfied,
             // before it is completed (as macOS signs after MATCH_CANCEL) and,
             // if the enclave wants the completed evaluation, once more after.
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the match");
-            }
-            if matched && !self.complete_unlock_evaluation(&evaluation, user) {
+            if matched
+                && !finish_matched_verify(
+                    key_mode,
+                    || self.key_touch_sign(&evaluation, c"after the match"),
+                    || self.complete_unlock_evaluation(&evaluation, user),
+                    || self.key_touch_sign(&evaluation, c"after the completed evaluation"),
+                )
+            {
                 dev_err_ratelimited!(self.dev, "verify: the enclave matched but the unlock policy was not satisfied\n");
                 outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-            }
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the completed evaluation");
+                matched = false;
             }
             *self.match_context.lock() = None;
             self.match_scope_gen.store(0, Relaxed);
-            match key_context {
-                Some(context) => drop(context),
-                None => self.close_unlock_evaluation(&evaluation),
+            if !retaining {
+                match key_context.take() {
+                    Some(context) => drop(context),
+                    None => self.close_unlock_evaluation(&evaluation),
+                }
             }
-            if key_mode && matched && !self.key_context_failed.load(Relaxed) {
+            if key_mode && !retaining && matched && !self.key_context_failed.load(Relaxed) {
                 self.key_touch_after_close(&evaluation);
             }
         }
@@ -2933,8 +3279,24 @@ impl SepData {
             self.forget_finger_lift();
             sensor::power(false);
         }
+        if let Some(uid) = domain {
+            if matches!(outcome, bio::VerifyOutcome::Matched(_) | bio::VerifyOutcome::NoMatch) {
+                let matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+                match self.account_gates.lock().record(uid, matched, VERIFY_RETRY_LIMIT) {
+                    Ok(true) => dev_info_ratelimited!(
+                        self.dev,
+                        "verify: {} failed attempts for uid {} since its last match or password; its Touch ID is locked until that account's password (the retry limit)\n",
+                        VERIFY_RETRY_LIMIT,
+                        uid
+                    ),
+                    Ok(false) => {}
+                    Err(_) => dev_warn_ratelimited!(self.dev, "verify: could not count a result for uid {}\n", uid),
+                }
+            }
+        }
         let streak_before = self.bio_nomatch_streak.load(Relaxed);
         match &outcome {
+            _ if domain.is_some() => {}
             bio::VerifyOutcome::Matched(_) => {
                 self.bio_nomatch_streak.store(0, Relaxed);
                 self.enclave_failures_owed.store(false, Relaxed);
@@ -2961,7 +3323,8 @@ impl SepData {
         }
         // The enclave announces its lockout with the no-match that causes it;
         // the next verify must not ask for another touch.
-        if matches!(outcome, bio::VerifyOutcome::NoMatch)
+        if domain.is_none()
+            && matches!(outcome, bio::VerifyOutcome::NoMatch)
             && self.enclave_reports_lockout()
             && !self.bio_lockout.load(Relaxed)
         {
@@ -2971,7 +3334,8 @@ impl SepData {
         // until a password authentication, as the enclave itself does on
         // macOS. Recorded on the host too, so the lockout holds even if the
         // enclave's own announcement is missed, and across a restart.
-        if matches!(outcome, bio::VerifyOutcome::NoMatch)
+        if domain.is_none()
+            && matches!(outcome, bio::VerifyOutcome::NoMatch)
             && !self.bio_lockout.load(Relaxed)
             && self.bio_nomatch_streak.load(Relaxed) >= VERIFY_RETRY_LIMIT
         {
@@ -2983,7 +3347,7 @@ impl SepData {
             bio::VerifyOutcome::Matched(_) | bio::VerifyOutcome::NoMatch
         );
         if definitive {
-            let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+            let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
                 if !reported_early {
                     let failed = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
                     self.finish_verify(failed, token_bytes);
@@ -3009,6 +3373,11 @@ impl SepData {
             "verify: post-result steps done {} ms after the touch was finished\n",
             shim::boottime_ns().saturating_sub(touched_at) / 1_000_000
         );
+        if retaining && matches!(outcome, bio::VerifyOutcome::Matched(_)) {
+            if key_context.take().ok_or(EIO).and_then(|credential| self.retain_key_authorization(credential)).is_err() {
+                outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
+            }
+        }
         if !reported_early {
             self.finish_verify(outcome, token_bytes);
         }
@@ -3018,7 +3387,7 @@ impl SepData {
     // "unspecified error", which cannot tell a sensor fault from a refused
     // match step.
     fn verify_one_image(&self) -> bio::VerifyOutcome {
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             dev_err_ratelimited!(self.dev, "verify: invalid probe user id\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
         };
@@ -3071,9 +3440,9 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
             }
             CaptureWait::Abandon => {
-                // A cancelled or given-up capture also abandons; only one
-                // still wanted is a fault.
-                if self.capture_live() {
+                // A cancelled, ended or given-up capture also abandons; only
+                // one still wanted is a fault.
+                if self.capture_live() && self.key_capture_wanted() {
                     dev_err_ratelimited!(
                         self.dev,
                         "verify: the sensor status became unreadable during the capture\n"
@@ -3089,6 +3458,7 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
@@ -3099,6 +3469,7 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: the sensor advertised an unusable frame length {}\n",
@@ -3170,12 +3541,22 @@ impl SepData {
 
         let result = match self.sbio_match_step() {
             MatchStep::Answer(result) => result,
-            MatchStep::LockedOut => return self.enter_lockout(),
+            MatchStep::LockedOut => return self.enter_match_lockout(),
             MatchStep::Refused => return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE),
         };
-        // On a no-match macOS finishes the touch before MATCH_POLICY.
-        if crate::sbio::MatchResult::parse(&result).is_some_and(|p| !p.matches(user)) {
-            self.no_match_tail();
+        // macOS finishes the touch before MATCH_POLICY only when the result
+        // asks for it: the enclave sets the result's retry word when it wants
+        // the touch's further frames. Sending the pass unasked is not neutral:
+        // with it after every no-match, the M2 (T8112) enclave locked Touch ID
+        // during the third miss instead of the fifth, consistent with each
+        // unrequested MATCH_RETRY_FINALIZE counting as one more failure.
+        match crate::sbio::MatchResult::parse(&result) {
+            Some(p) if p.retry_requested() => self.no_match_tail(),
+            Some(p) if !p.matches(user) => dev_info_ratelimited!(
+                self.dev,
+                "verify: the no-match result asks for no retry pass; going straight to MATCH_POLICY\n"
+            ),
+            _ => {}
         }
         // macOS reads the match policy after every answered result, before
         // the image cleanup; neither a match nor a no-match counts without it.
@@ -3211,7 +3592,7 @@ impl SepData {
 
         // match result: user id groups templates, UUID at offset 0x04 identifies one
         let identity = *parsed.identity_uuid();
-        let known = self.bio_index.lock().contains_uuid(&identity);
+        let known = self.bio_identity_known(&identity);
 
         dev_info_ratelimited!(
             self.dev,
@@ -3231,22 +3612,54 @@ impl SepData {
         bio::VerifyOutcome::Matched(bio::MatchEvidence::from_enclave_reply(identity))
     }
 
-    pub(crate) fn run_enrolment(&self) {
+    fn prepare_enrolment_sensor(&self) -> bool {
+        let epoch = self.capture_epoch.load(Relaxed);
+        let wanted = || {
+            registration::may_continue(self.shutting_down.load(Relaxed), self.suspending.load(Relaxed))
+                && bio::enrol_is_live(&self.bio_session.lock(), epoch)
+        };
+        if !wanted() {
+            return false;
+        }
         self.end_match_scope(c"an enrolment");
+        if self.sensor_kept.load(Relaxed) {
+            self.release_capture_sensor();
+        }
         self.enrol_frames_accepted.store(0, Relaxed);
-        self.sensor_kept.store(false, Relaxed);
+        match self.register_for_capture(c"enrol", Bringup::Enrol, wanted) {
+            registration::Outcome::Online(_) => true,
+            registration::Outcome::Abandoned(_) => false,
+            registration::Outcome::GaveUp(_) => {
+                dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
+                self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
+                false
+            }
+        }
+    }
 
-        if !self.bring_sensor_online() {
-            dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
-            self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
-            let _ = sensor::idle();
+    pub(crate) fn run_enrolment(&self) {
+        // An enrolment for a Unix account whose bag is loaded goes into that
+        // user's own domain; one whose bag is locked waits for the password.
+        let account = bio::enrol_account(&self.bio_session.lock());
+        let _subject = match account.map(|uid| self.userbag_bio_subject(uid)) {
+            Some(Err(_)) => {
+                dev_info_ratelimited!(self.dev, "enrol: the account's key bag is locked; its password is needed to add a finger\n");
+                self.finish_enrolment(Err(ENROL_STATUS_ENCLAVE));
+                return;
+            }
+            Some(Ok(Some(subject))) => Some(crate::SubjectScope::new(self, subject)),
+            _ => None,
+        };
+        if !self.prepare_enrolment_sensor() {
             return;
         }
+        // As in run_verify(): only once the sensor captures.
+        let _reading = crate::sensor::Reading::begin();
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");
+            self.release_capture_sensor();
             self.finish_enrolment(Err(ENROL_STATUS_ENCLAVE));
-            let _ = sensor::idle();
             return;
         };
 
@@ -3344,7 +3757,7 @@ impl SepData {
         if enrolment_completed {
             open.completed();
 
-            if let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) {
+            if let Some(user) = crate::sbio::UserId::new(self.bio_user()) {
                 if !self.save_all_components(user) {
                     dev_err_ratelimited!(
                         self.dev,
@@ -3366,10 +3779,7 @@ impl SepData {
             self.reconcile_identities();
         }
 
-        let _ = sensor::idle();
-        self.sensor_kept.store(false, Relaxed);
-        self.forget_finger_lift();
-        sensor::power(false);
+        self.release_capture_sensor();
 
         if let Some(result) = outcome {
             let filed = match (result, identity, enrolment_persisted) {
@@ -3453,7 +3863,7 @@ impl SepData {
         }
     }
 
-    fn register_sensor(&self, id: &sensor::Identifier) -> bool {
+    fn register_sensor(&self, id: &sensor::Identifier, retry_serial: &mut bool) -> bool {
         let stage = self.bringup.load(Relaxed);
         let plan = registration::plan(
             stage,
@@ -3524,22 +3934,57 @@ impl SepData {
         }
 
         if self.profile.nonce_session {
-            if !self.authenticate_sensor() {
+            if !self.authenticate_sensor(retry_serial) {
                 return false;
             }
         } else {
             let Some(serial) = self.read_serial_logged() else {
+                *retry_serial = true;
                 return false;
             };
-            let op = crate::sbio::sbio_register_sensor_serial(&serial);
-            if self.sensor_enclave_step(&op).is_none() {
-                return false;
+            match self.send_sensor_serial(&serial) {
+                registration::SerialAnswer::Accepted => {}
+                registration::SerialAnswer::Refused16 => {
+                    dev_warn_ratelimited!(self.dev, "sensor: REGISTER_SERIAL refused with status 0x16\n");
+                    self.sensor_step_failed(c"REGISTER_SERIAL");
+                    *retry_serial = true;
+                    return false;
+                }
+                registration::SerialAnswer::Failed => return false,
             }
         }
         self.bringup.store(BRINGUP_ESTABLISHED, Relaxed);
         self.note_sensor_recoveries();
         let _ = self.log_identity_count(c"after sensor serial registration");
         true
+    }
+
+    fn send_sensor_serial(&self, serial: &sensor::SensorSerial) -> registration::SerialAnswer {
+        let op = crate::sbio::sbio_register_sensor_serial(serial);
+        match self.sbio_transfer(&op) {
+            Ok(done) if done.status.is_ok() => {
+                self.sensor_trace(op.name());
+                registration::SerialAnswer::Accepted
+            }
+            Ok(done) if done.status.answered() == Some(u32::from(crate::sbio::SBIO_STATUS_16)) => {
+                registration::SerialAnswer::Refused16
+            }
+            Ok(done) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sensor: {} refused with status {}\n",
+                    op.name(),
+                    done.status
+                );
+                self.sensor_step_failed(op.name());
+                registration::SerialAnswer::Failed
+            }
+            Err(e) => {
+                dev_warn_ratelimited!(self.dev, "sensor: {} transfer failed: {:?}\n", op.name(), e);
+                self.sensor_step_failed(op.name());
+                registration::SerialAnswer::Failed
+            }
+        }
     }
 
     fn sensor_platform_identity() -> Result<[u8; 12]> {
@@ -3584,7 +4029,7 @@ impl SepData {
 
     /// Authenticates the sensor on a profile with a nonce session, in the
     /// order [`registration::authenticate`] gives.
-    fn authenticate_sensor(&self) -> bool {
+    fn authenticate_sensor(&self, retry_serial: &mut bool) -> bool {
         let mut steps = SensorAuthentication {
             sep: self,
             refused16: false,
@@ -3601,7 +4046,12 @@ impl SepData {
                 );
                 true
             }
+            Err(registration::Stopped::Serial) => {
+                *retry_serial = true;
+                false
+            }
             Err(registration::Stopped::RegisterSerial) if steps.refused16 => {
+                *retry_serial = true;
                 dev_warn_ratelimited!(self.dev, "sensor: REGISTER_SERIAL refused with status 0x16\n");
                 self.sensor_step_failed(c"REGISTER_SERIAL");
                 false
@@ -3622,29 +4072,25 @@ impl SepData {
             );
             return false;
         }
+        // The key is in memory before the nonce goes out, so that reading it
+        // never delays the exchange.
+        let key = if self.sensor_key_loaded.load(Relaxed) {
+            None
+        } else {
+            match self.sensor_root_key() {
+                Some(key) => Some(key),
+                None => return false,
+            }
+        };
         if !self.sensor_session_request(0x81, c"SENSOR_NONCE", nonce) {
             self.sensor_step_failed(c"SENSOR_NONCE");
             return false;
         }
         self.sensor_trace(c"SENSOR_NONCE");
 
-        if !self.sensor_key_loaded.load(Relaxed) {
-            // Per-device data, so the board names it; J700 predates that.
-            let name = sensor::root_key_firmware_name().unwrap_or(ROOT_KEY_FIRMWARE);
-            let firmware = match kernel::firmware::Firmware::request(name, &self.dev) {
-                Ok(firmware) => firmware,
-                Err(error) => {
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "sensor: signed root-key container {} unavailable: {:?}\n",
-                        name,
-                        error
-                    );
-                    return false;
-                }
-            };
-            if firmware.data().is_empty()
-                || !self.sensor_session_request(0x86, c"SENSOR_ROOT_KEY", firmware.data())
+        if let Some(key) = key {
+            if key.bytes().is_empty()
+                || !self.sensor_session_request(0x86, c"SENSOR_ROOT_KEY", key.bytes())
             {
                 self.sensor_step_failed(c"SENSOR_ROOT_KEY");
                 return false;
@@ -3657,7 +4103,28 @@ impl SepData {
         self.establish_session()
     }
 
-    fn wake_sensor(&self) -> Option<PatchLoaded> {
+    /// The signed root key: the packaged file, or without it this Mac's own
+    /// factory record. `None` after the log line that says why neither is
+    /// available.
+    fn sensor_root_key(&self) -> Option<SensorRecord> {
+        // Per-device data, so the board names it; J700 predates that.
+        let name = sensor::root_key_firmware_name().unwrap_or(ROOT_KEY_FIRMWARE);
+        match kernel::firmware::Firmware::request(name, &self.dev) {
+            Ok(firmware) => Some(SensorRecord::Packaged(firmware)),
+            Err(error) if error == ENOENT => self.factory_root_key(name).map(SensorRecord::Factory),
+            Err(error) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sensor: signed root-key container {} unavailable: {:?}\n",
+                    name,
+                    error
+                );
+                None
+            }
+        }
+    }
+
+    fn wake_sensor(&self, retry_serial: &mut bool) -> Option<PatchLoaded> {
         self.sensor_kept.store(false, Relaxed);
         let _source = sensor::power_source();
         self.sensor_power_ns.store(shim::boottime_ns(), Relaxed);
@@ -3714,7 +4181,7 @@ impl SepData {
                     self.sensor_ms()
                 );
             }
-            if !self.register_sensor(&id) {
+            if !self.register_sensor(&id, retry_serial) {
                 dev_warn_ratelimited!(self.dev, "sensor: the enclave did not register the sensor\n");
                 return None;
             }
@@ -3772,12 +4239,93 @@ impl SepData {
         None
     }
 
+    /// Runs `f` on this Mac's factory records, reading them on first use. A
+    /// container that is not there yet is looked for again the next time.
+    fn with_factory_records<R>(&self, f: impl FnOnce(&FactoryRecords) -> R) -> R {
+        let mut records = self.factory_records.lock();
+        if let Some(read) = records.as_ref() {
+            return f(read);
+        }
+        let read = read_factory_records(self.profile.nonce_session);
+        if matches!(read, Err(apfs_read::Refusal::Unavailable)) {
+            return f(&read);
+        }
+        f(records.insert(read))
+    }
+
+    /// A copy of this Mac's factory calibration, or `None` after the one log
+    /// line that says why it cannot be used.
+    fn factory_calibration(&self, name: &CStr) -> Option<KVVec<u8>> {
+        self.with_factory_records(|records| {
+            let found = records
+                .as_ref()
+                .map_err(|refusal| *refusal)
+                .and_then(|r| r.calibration.as_ref().map(|c| (c, r.resealed)).map_err(|e| *e));
+            match found.and_then(|(bytes, resealed)| Ok((copy_record(bytes)?, resealed))) {
+                Ok((copy, resealed)) => {
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "sensor: {} is not packaged; using this Mac's factory calibration from its iBoot System Container{}\n",
+                        name,
+                        if resealed { ", rebuilt with its seal and trust bundle" } else { "" }
+                    );
+                    Some(copy)
+                }
+                Err(refusal) => {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sensor: calibration {} is not packaged and this Mac's factory calibration cannot be used ({}); Touch ID is unavailable\n",
+                        name,
+                        refusal.reason()
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// A copy of this Mac's factory root key, or `None` after the one log line
+    /// that says why it cannot be used.
+    fn factory_root_key(&self, name: &CStr) -> Option<KVVec<u8>> {
+        self.with_factory_records(|records| {
+            let found = match records {
+                Ok(sensor_factory::Records { root_key: Some(key), .. }) => key.as_ref().map_err(|e| *e),
+                Ok(_) => Err(apfs_read::Refusal::Absent),
+                Err(refusal) => Err(*refusal),
+            };
+            match found.and_then(|bytes| copy_record(bytes)) {
+                Ok(copy) => {
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "sensor: {} is not packaged; using this Mac's factory root key from its iBoot System Container, rebuilt with its seal and trust bundle\n",
+                        name
+                    );
+                    Some(copy)
+                }
+                Err(refusal) => {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sensor: signed root-key container {} is not packaged and this Mac's factory root key cannot be used ({}); Touch ID is unavailable\n",
+                        name,
+                        refusal.reason()
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     fn calibrate_sensor(&self) -> bool {
         // The blob is per-device factory data, so its name is board data: take
         // it from the sensor node's firmware-name, falling back to the default.
+        // Without the packaged file, this Mac's own factory record.
         let name = sensor::firmware_name().unwrap_or(CALIBRATION_FIRMWARE);
         let blob = match kernel::firmware::Firmware::request(name, &self.dev) {
-            Ok(fw) => CalibrationBlob::new(fw),
+            Ok(fw) => SensorRecord::Packaged(fw),
+            Err(e) if e == ENOENT => match self.factory_calibration(name) {
+                Some(bytes) => SensorRecord::Factory(bytes),
+                None => return false,
+            },
             Err(e) => {
                 dev_err_ratelimited!(
                     self.dev,
@@ -3858,6 +4406,14 @@ impl SepData {
             let count = self.log_identity_count(c"after device-view synchronisation");
             dev_info_ratelimited!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
             match count {
+                Some(0) if self.stored_set_refused.load(Relaxed) => {
+                    self.templates_restored.store(false, Relaxed);
+                    diag::restore(diag::Restore::Refused);
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                    );
+                }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Empty);
@@ -4197,9 +4753,10 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
+                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); asking for another touch\n",
                     counter,
                     sent,
                     computed
@@ -4207,9 +4764,10 @@ impl SepData {
                 return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} advertised an unusable frame length {}; retrying\n",
+                    "enrol: capture {} advertised an unusable frame length {}; asking for another touch\n",
                     counter,
                     n
                 );
@@ -4228,7 +4786,7 @@ impl SepData {
         // as it has it, while the enclave processes the frame.
         self.pause_after_touch(c"enrol");
 
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             dev_err_ratelimited!(self.dev, "enrol: invalid user id before image processing\n");
             return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
         };
@@ -4309,30 +4867,30 @@ impl SepData {
     }
 
     fn await_capture(&self) -> CaptureWait {
-        self.await_capture_within(u64::from(ENROL_POLL_ATTEMPTS) * u64::from(ENROL_POLL_MS))
+        self.await_capture_within(u64::from(ENROL_CAPTURE_TIMEOUT_MS))
     }
 
     fn await_capture_within(&self, wait_ms: u64) -> CaptureWait {
         let mut previous: Option<[u8; sensor::STATUS_LEN]> = None;
         let mut armed_reported = false;
 
-        // Interrupt-driven capture blocks on the data-ready line instead of
-        // polling; the SPI status read below still gates every frame, so a
-        // missed or spurious interrupt costs at most one backstop interval. A
-        // machine with no data-ready line falls back to SPI polling.
-        let use_irq = sensor::irq_available();
-        if use_irq {
-            sensor::irq_arm();
+        // Capture blocks on the data-ready interrupt; the SPI status read below
+        // still gates every frame, so a missed or spurious interrupt costs at
+        // most one wait. Bring-up does not finish without the interrupt.
+        if !sensor::irq_available() {
+            dev_err_ratelimited!(self.dev, "capture: the sensor has no data-ready interrupt\n");
+            return CaptureWait::Abandon;
         }
+        sensor::irq_arm();
 
         // Bound the wait by wall-clock time, not a fixed iteration count. The
         // data-ready interrupt can wake early on a stray edge (the sensor
         // toggles the line as the finger moves between enrol frames); a fixed
         // attempt budget would then be spent in milliseconds and time the
-        // capture out before the frame lands. Time-bounding degrades, at worst,
-        // to the same duration as the poll path.
+        // capture out before the frame lands.
         let deadline_ns = crate::shim::monotonic_ns().saturating_add(wait_ms.saturating_mul(1_000_000));
         let mut attempt: u32 = 0;
+        let _waiting = crate::key_command::SensorWait::new(self);
         loop {
             if !self.capture_live() {
                 return CaptureWait::Abandon;
@@ -4381,15 +4939,10 @@ impl SepData {
                 break;
             }
 
-            if use_irq {
-                // Block on the data-ready line; the interrupt wakes this the
-                // instant a frame is ready, and the backstop bounds a missed
-                // edge. Re-arm for the next frame.
-                let _ = sensor::irq_wait(ENROL_IRQ_WAIT_MS);
-                sensor::irq_arm();
-            } else {
-                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ENROL_POLL_MS)));
-            }
+            // Block on the data-ready line; the interrupt wakes this the
+            // instant a frame is ready. Re-arm for the next frame.
+            let _ = sensor::irq_wait(ENROL_IRQ_WAIT_MS);
+            sensor::irq_arm();
             attempt = attempt.saturating_add(1);
         }
         let _ = sensor::status();
@@ -4667,7 +5220,7 @@ impl SepData {
     /// and matching stays off.
     fn persist_template_update(&self) -> bool {
         self.persistence_owed.store(true, Relaxed);
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             return false;
         };
         let user_c = crate::sbio::CatacombUser::enrolling(user);
@@ -4675,7 +5228,7 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "sbio: template update: the user catacomb never became save-pending\n");
             return false;
         }
-        if !self.save_catacomb(user_c, PRIVATE_TYPE_CATACOMB_USER, c"user catacomb after a template update") {
+        if !self.save_catacomb(user_c, self.bio_user_slot(), c"user catacomb after a template update") {
             return false;
         }
         self.finish_owed_persistence()
@@ -4687,13 +5240,13 @@ impl SepData {
         if !self.persistence_owed.load(Relaxed) {
             return true;
         }
-        let Some(user) = crate::sbio::UserId::new(SBIO_PROBE_USER_ID) else {
+        let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             return false;
         };
         let user_c = crate::sbio::CatacombUser::enrolling(user);
         // A user save left pending by an earlier failure goes first.
         if self.component_state(user_c).is_some_and(|s| s & crate::sbio::COMPONENT_STATE_SAVE_PENDING != 0)
-            && !self.save_catacomb(user_c, PRIVATE_TYPE_CATACOMB_USER, c"user catacomb after a template update")
+            && !self.save_catacomb(user_c, self.bio_user_slot(), c"user catacomb after a template update")
         {
             return false;
         }
@@ -4972,16 +5525,51 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        // Userspace is thawed before the resume reaches the driver, and
+        // libfprint reopens the reader as soon as the lid opens: the sensor
+        // lease would refuse that open with EBUSY until then, and fprintd
+        // drops a reader whose open fails.
+        self.wait_until_awake()?;
         let mut session = self.bio_session.lock();
         self.wait_for_worker_exit(&mut session, true)?;
         bio::open(&mut session)?;
         drop(session);
-        if let Err(e) = self.prepare_bio_open() {
+        if let Err(e) = self.bio_lease().and_then(|_lease| self.prepare_bio_open()) {
             bio::release(&mut self.bio_session.lock());
             return Err(e);
         }
         self.bio_open_gen.fetch_add(1, Relaxed);
         Ok(())
+    }
+
+    /// Takes the sensor for a `/dev/sep-bio` open or capture start. A
+    /// touch-gated `/dev/sep-key` call that holds it gives it up: while this
+    /// waits, the call's wait ends with `EBUSY` (`bio_wants_capture`), and
+    /// this takes the sensor once the call has let go. A login, sudo or
+    /// lock-screen prompt then gets the sensor instead of `EBUSY`; anything
+    /// else holding the sensor still makes this `EBUSY`.
+    fn bio_lease(&self) -> Result<crate::capture::Lease<'_>> {
+        match crate::capture::Lease::acquire(self) {
+            Err(e) if e == EBUSY && self.key_touch_active.load(Relaxed) => {}
+            other => return other,
+        }
+        self.bio_wants_sensor.fetch_add(1, Relaxed);
+        let mut waited = 0;
+        let leased = loop {
+            if kernel::current!().signal_pending() {
+                break Err(ERESTARTSYS);
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(BIO_PREEMPT_POLL_MS)));
+            waited += BIO_PREEMPT_POLL_MS;
+            // The call clears its flag before it drops the sensor, so EBUSY
+            // after it ends is that last step, not a new owner.
+            match crate::capture::Lease::acquire(self) {
+                Err(e) if e == EBUSY && waited < BIO_PREEMPT_WAIT_MS => continue,
+                other => break other,
+            }
+        };
+        self.bio_wants_sensor.fetch_sub(1, Relaxed);
+        leased
     }
 
     pub(crate) fn bio_release(&self) {
@@ -5016,6 +5604,8 @@ impl SepData {
 
     /// The enrol or verify work item `epoch` has stopped.
     pub(crate) fn capture_worker_stopped(&self, epoch: u64) {
+        // The sensor first: a request woken by the worker's exit finds it free.
+        self.capture.lock().finish_bio(epoch);
         bio::worker_stopped(&mut self.bio_session.lock(), epoch);
         self.worker_gone.notify_all();
     }
@@ -5066,6 +5656,9 @@ impl SepData {
             self.suspending.store(true, Relaxed);
             bio::abort_capture(&mut session)
         };
+        self.cancel_key(ENODEV);
+        self.cancel_context_commands(ENODEV);
+        self.revoke_contexts_for_sleep();
         if woke {
             dev_info_ratelimited!(
                 self.dev,
@@ -5081,15 +5674,21 @@ impl SepData {
                 // laptop awake with its lid shut. The work item has been told
                 // to stop, and the next capture power-cycles and registers
                 // the sensor again.
+                // The contexts are still drained below; only a context
+                // that cannot be disposed of stops /dev/sep-key.
                 dev_warn_ratelimited!(
                     self.dev,
                     "Touch ID: a capture was still running {} ms after the system started to sleep; continuing\n",
                     SLEEP_DRAIN_MS
                 );
-                return;
+                break;
             }
             kernel::time::delay::fsleep(kernel::time::Delta::from_millis(10));
             waited += 10;
+        }
+        let deadline = shim::monotonic_ns().saturating_add(u64::from(SLEEP_DRAIN_MS) * 1_000_000);
+        if self.drain_key_contexts(deadline).is_err() {
+            self.key_context_failed.store(true, Relaxed);
         }
     }
 
@@ -5199,6 +5798,31 @@ impl SepData {
         self.bio_lock_state_seq.load(Relaxed) != 0
             && (last >> 16) as u32 == SBIO_PROBE_USER_ID as u32
             && (last as u16) & bits != 0
+    }
+
+    /// The Unix uid whose own domain the current match runs in: a verify
+    /// naming an account with its own fingerprints, or a key touch under its
+    /// bag. None for the configured user.
+    pub(crate) fn match_account(&self) -> Option<u32> {
+        self.bio_subject.lock().map(|s| s.uid)
+    }
+
+    /// The enclave refused MATCH_RESULT as locked out: in an account's own
+    /// domain that account is locked until its password; otherwise the
+    /// configured user's lockout (`enter_lockout`).
+    fn enter_match_lockout(&self) -> bio::VerifyOutcome {
+        let Some(uid) = self.match_account() else {
+            return self.enter_lockout();
+        };
+        if self.account_gates.lock().lock(uid).is_err() {
+            dev_warn_ratelimited!(self.dev, "verify: could not record the lockout of uid {}\n", uid);
+        }
+        dev_warn_ratelimited!(
+            self.dev,
+            "verify: the enclave stopped matching in the domain of uid {}; its Touch ID is locked until that account's password\n",
+            uid
+        );
+        bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT)
     }
 
     fn enclave_reports_lockout(&self) -> bool {
@@ -5397,10 +6021,17 @@ impl SepData {
             bio::IOC_LOCKOUT_STATE => self.write_lockout_state(arg),
             bio::IOC_REARM => {
                 bio::require_admin()?;
-                self.rearm_after_password(bio::read_rearm(arg)?)
+                let request = bio::read_rearm(arg)?;
+                if request.boot_wait_only {
+                    self.end_boot_wait_after_password(request.password);
+                    Ok(())
+                } else {
+                    self.rearm_after_password(request.password)
+                }
             }
             bio::IOC_REQUIRE_PASSWORD => {
                 bio::require_admin()?;
+                self.bio_after_boot_asked.store(true, Relaxed);
                 if !self.bio_after_boot.xchg(true, Relaxed) {
                     self.bio_lockout_logged.store(false, Relaxed);
                     dev_info_ratelimited!(
@@ -5412,6 +6043,28 @@ impl SepData {
             }
             _ => Err(ENOTTY),
         }
+    }
+
+    /// `REARM` with `REARM_FLAG_BOOT_WAIT_ONLY`: ends only the wait for the
+    /// first password since boot. Userspace asks for this after verifying the
+    /// password of an account that has not enrolled a finger yet, at this
+    /// machine's own login screen: the wait belongs to the machine, so that
+    /// password ends it, as on macOS, where the login password enables Touch
+    /// ID for fingers added later in that boot. It is no enrolled user's
+    /// password, though, so a lockout, the failed matches and the lockout
+    /// record are left as they are: the saved record is handed to the enclave
+    /// as after any first password, and whatever it holds still needs a
+    /// password through the plain `REARM`. The check and the change are this
+    /// one exchange, so nothing userspace read before can go stale.
+    fn end_boot_wait_after_password(&self, _password: crate::Secret) {
+        if self.bio_after_boot.xchg(false, Relaxed) {
+            self.bio_lockout_logged.store(false, Relaxed);
+            dev_info_ratelimited!(
+                self.dev,
+                "Touch ID: armed by the first password since this boot (an account with no fingerprints yet; a lockout, if any, stays)\n"
+            );
+        }
+        self.import_lockout_after_password();
     }
 
     /// Userspace calls this only after the user's password was verified. The
@@ -5775,7 +6428,16 @@ impl SepData {
         bio::require_admin()?;
         bio::validate_enrol_start_arg(arg)?;
         self.require_linux_bio_lane()?;
-        if !bio::idle_for_mutation(&self.bio_session.lock()) { return Err(EBUSY); }
+        {
+            // When fprintd checks for a duplicate before an enrolment, it
+            // identifies the finger first. A no-match is reported before the
+            // verify worker saves the lockout record and collects the
+            // background result, so wait it out as ENROL_START does instead
+            // of refusing the enrolment with EBUSY.
+            let mut session = self.bio_session.lock();
+            self.wait_for_worker_exit(&mut session, false)?;
+            if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
+        }
         if !sensor::is_bound() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
@@ -5831,6 +6493,23 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        if bio::starts_capture(cmd) {
+            self.wait_until_awake()?;
+        }
+        // The last enrol or verify worker keeps the sensor until its
+        // bookkeeping ends, after a no-match is already reported. Every
+        // request that takes the enclave waits for it, or fprintd's next call
+        // (a duplicate check's enrolment, a retry's GET_INFO) is refused.
+        if bio::uses_enclave(cmd) {
+            self.wait_for_worker_exit(&mut self.bio_session.lock(), false)?;
+        }
+        let lease = if bio::starts_capture(cmd) {
+            Some(self.bio_lease()?)
+        } else if bio::uses_enclave(cmd) {
+            Some(crate::capture::Lease::acquire(self)?)
+        } else {
+            None
+        };
         if cmd == bio::IOC_ATTEST {
             return self.bio_attest(arg);
         }
@@ -5889,19 +6568,45 @@ impl SepData {
         // The SPI probe may have deferred until its SMC power supplier bound.
         // A saved attach-time snapshot would incorrectly reject later ioctls.
         let sensor_present = sensor::is_bound();
+        // Also outside the locks: the accounts' own identities, for a list.
+        // An unread list is an error, not an empty one: fprintd deletes the
+        // records of prints a list leaves out.
+        let account_identities = if bio::lists_identities(cmd) && self.touchid_started.load(Relaxed) {
+            self.enclave_account_identities().ok_or_else(|| {
+                dev_info_ratelimited!(self.dev, "Touch ID: could not read the accounts' own identities; refusing the list\n");
+                EAGAIN
+            })?
+        } else {
+            KVec::new()
+        };
+        // A print enrolled into a Unix account's own key bag is not in the
+        // shared index: the enclave holds it under that user. Delete it
+        // there; without this the request reported success and the print
+        // kept matching.
+        if cmd == bio::IOC_DELETE && self.touchid_started.load(Relaxed) {
+            bio::require_admin()?;
+            let request: bio::Delete =
+                kernel::uaccess::UserSlice::new(kernel::uaccess::UserPtr::from_addr(arg), core::mem::size_of::<bio::Delete>())
+                    .reader()
+                    .read()?;
+            if !self.bio_index.lock().contains_uuid(&request.uuid) {
+                if let Some(identity) = self.enclave_account_identity(&request.uuid) {
+                    return self.delete_account_identity(identity);
+                }
+            }
+        }
         let handled = if cmd == bio::IOC_DELETE_ORPHAN {
             self.bio_delete_orphan(arg)?
         } else {
             let mut session = self.bio_session.lock();
-            if bio::starts_capture(cmd) {
-                self.wait_for_worker_exit(&mut session, false)?;
-            }
             let index = self.bio_index.lock();
             let mut ctx = bio::Context {
                 session: &mut session,
                 index: &index,
                 sensor_present,
                 live_identity_count,
+                verify_account: self.profile.per_user_keybags(),
+                account_identities: &account_identities,
             };
             bio::ioctl(&mut ctx, cmd, arg)?
         };
@@ -5935,10 +6640,88 @@ impl SepData {
             deleted?;
         }
 
+        if handled.start_verify || handled.start_enrol {
+            let epoch = bio::queued_epoch(&self.bio_session.lock()).ok_or(EIO)?;
+            lease.ok_or(EIO)?.into_bio(epoch);
+        }
         if handled.wake {
             self.bio_wake();
         }
         Ok(handled)
+    }
+
+    fn enclave_account_identity(&self, uuid: &[u8; bio::UUID_LEN]) -> Option<crate::sbio::IdentityV1> {
+        let SbioOutcome::Ok(reply) = self.sbio_call(&crate::sbio::sbio_list_identities()) else {
+            return None;
+        };
+        crate::sbio::IdentityRecords::new(&reply)?.account_identity(uuid)
+    }
+
+    /// Deletes a print from the Unix account's own key bag that holds it.
+    /// Its bag must be unlocked by the password (its catacomb loaded), as for
+    /// an enrolment into it; then 0x57 in that user's domain, and that user's
+    /// catacomb, any other dirty one, the master and the lockout record are
+    /// saved before success is reported.
+    fn delete_account_identity(&self, identity: crate::sbio::IdentityV1) -> Result<bio::Handled> {
+        if !self.xart_writable() {
+            dev_warn_ratelimited!(
+                self.dev,
+                "Touch ID: deleting a fingerprint needs xart_writes=1; with writes off the deletion would not survive a reboot\n"
+            );
+            return Err(EROFS);
+        }
+        let uid = u32::try_from(identity.user_id())
+            .ok()
+            .and_then(|id| id.checked_sub(crate::userbag::USER_BAG_BASE))
+            .ok_or(EINVAL)?;
+        let deleted = loop {
+            self.wait_until_awake()?;
+            let _writer = self.catacomb_writer.lock();
+            if !bio::idle_for_mutation(&self.bio_session.lock()) {
+                return Err(EBUSY);
+            }
+            // A suspend began while this waited for the lock: wait it out.
+            if !self.capture_begin() {
+                continue;
+            }
+            let deleted = self.delete_in_account_domain(&identity, uid);
+            self.capture_end();
+            break deleted;
+        };
+        deleted?;
+        dev_info_ratelimited!(self.dev, "Touch ID: deleted a fingerprint from uid {}'s own key bag\n", uid);
+        bio::ok()
+    }
+
+    /// Called with `catacomb_writer` held.
+    fn delete_in_account_domain(&self, identity: &crate::sbio::IdentityV1, uid: u32) -> Result<()> {
+        let subject = match self.userbag_bio_subject(uid) {
+            Ok(Some(subject)) if subject.user == identity.user_id() => subject,
+            _ => {
+                dev_info_ratelimited!(
+                    self.dev,
+                    "Touch ID: uid {}'s key bag is not unlocked; unlock it with the password to delete a fingerprint from it\n",
+                    uid
+                );
+                return Err(EACCES);
+            }
+        };
+        let _scope = crate::SubjectScope::new(self, subject);
+        let Some(user) = crate::sbio::UserId::new(subject.user) else {
+            return Err(EIO);
+        };
+        if self.sbio_expect_ok(&crate::sbio::sbio_delete_identity(identity)).is_none() {
+            dev_err_ratelimited!(self.dev, "bio: 0x57 in a key bag's domain failed, status above; nothing was removed\n");
+            return Err(EIO);
+        }
+        if !self.save_bag_user_components(user) {
+            dev_err_ratelimited!(
+                self.dev,
+                "bio: removed from the key bag's domain but not saved; the fingerprint returns at the next boot, and deleting it again retries\n"
+            );
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     fn bio_attest(&self, arg: usize) -> Result<bio::Handled> {
@@ -6072,6 +6855,7 @@ impl SepData {
         };
         let identities = self.log_identity_count(c"after Catacomb restore with sensor registered");
         let identity_ready = matches!(identities, Some(n) if n > 0);
+        self.components_restored.store(prepared && match_context && restored, Relaxed);
         let candidate = prepared && match_context && restored && identity_ready;
         self.cold_restore_candidate.store(candidate, Relaxed);
         // COMPLETE_INIT has not synchronized the device view yet. Never make
@@ -6455,8 +7239,13 @@ enum Bringup {
     Attach,
     /// The late round after an attach that fell short.
     Late,
+    /// Before opening an enrolment.
+    Enrol,
     /// Before a verify.
     Verify,
+    /// Before a verify, when the attach left the restored enrolment
+    /// unproven.
+    Restore,
 }
 
 /// A sensor bring-up with retries, as [`registration::bring_up`] drives it.
@@ -6465,8 +7254,9 @@ struct BringupAttempts<'a, W: Fn() -> bool> {
     purpose: &'a CStr,
     wanted: W,
     began_ns: u64,
-    /// Each attempt is the attach-time one rather than a verify's.
-    attach: bool,
+    kind: Bringup,
+    /// The last attempt could not read the serial or received REGISTER_SERIAL status 0x16.
+    retry_serial: bool,
     /// How many failed attempts the next one follows, in this round or the
     /// one before it; [`registration::retry_stage`] restarts from it.
     retry: u32,
@@ -6483,10 +7273,25 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        if self.attach {
+        self.retry_serial = false;
+        let online = if self.kind == Bringup::Attach {
             self.sep.attach_bring_sensor_online()
         } else {
-            self.sep.bring_sensor_online()
+            self.sep.bring_sensor_online(&mut self.retry_serial)
+        };
+        if !online {
+            // Each failure is logged at the step that failed; the count
+            // shows how often the sensor needs another attempt (#2322).
+            diag::sensor_bringup_failed();
+        }
+        online
+    }
+
+    fn retryable(&self) -> bool {
+        match self.kind {
+            Bringup::Enrol => self.retry_serial,
+            Bringup::Verify => self.sep.profile.nonce_session || self.retry_serial,
+            _ => true,
         }
     }
 
@@ -6566,37 +7371,9 @@ impl registration::Authentication for SensorAuthentication<'_> {
     }
 
     fn register_serial(&mut self, serial: &sensor::SensorSerial) -> registration::SerialAnswer {
-        let op = crate::sbio::sbio_register_sensor_serial(serial);
-        match self.sep.sbio_transfer(&op) {
-            Ok(done) if done.status.is_ok() => {
-                self.sep.sensor_trace(op.name());
-                registration::SerialAnswer::Accepted
-            }
-            Ok(done)
-                if matches!(
-                    done.status.answered(),
-                    Some(err) if err as u16 == crate::sbio::SBIO_STATUS_16
-                ) =>
-            {
-                self.refused16 = true;
-                registration::SerialAnswer::Refused16
-            }
-            Ok(done) => {
-                dev_warn_ratelimited!(
-                    self.sep.dev,
-                    "sensor: {} refused with status {}\n",
-                    op.name(),
-                    done.status
-                );
-                self.sep.sensor_step_failed(op.name());
-                registration::SerialAnswer::Failed
-            }
-            Err(e) => {
-                dev_warn_ratelimited!(self.sep.dev, "sensor: {} transfer failed: {:?}\n", op.name(), e);
-                self.sep.sensor_step_failed(op.name());
-                registration::SerialAnswer::Failed
-            }
-        }
+        let answer = self.sep.send_sensor_serial(serial);
+        self.refused16 = answer == registration::SerialAnswer::Refused16;
+        answer
     }
 
     fn open_session(&mut self, nonce: &[u8; 32]) -> bool {
@@ -6939,7 +7716,7 @@ pub(crate) const SBIO_CALIBRATION_SOURCE: u32 = 3;
 pub(crate) struct SbioCalibration(KVec<u8>);
 
 impl SbioCalibration {
-    pub(crate) fn new(blob: &crate::CalibrationBlob, source: u32) -> Result<SbioCalibration> {
+    pub(crate) fn new(blob: &crate::SensorRecord, source: u32) -> Result<SbioCalibration> {
         let bytes = blob.bytes();
         let mut body = KVec::new();
         body.extend_from_slice(&source.to_le_bytes(), GFP_KERNEL)?;
@@ -7325,6 +8102,31 @@ impl<'a> IdentityRecords<'a> {
             .any(|(identity, _)| identity.uuid == *uuid)
     }
 
+    /// Each built-in identity of a Unix account's own key bag.
+    pub(crate) fn each_built_in_account(&self, mut visit: impl FnMut(IdentityV1)) {
+        let base = crate::userbag::USER_BAG_BASE as i32;
+        for i in 0..self.count() {
+            if let Some((identity, built_in)) = self.record(i) {
+                if built_in && identity.user_id >= base {
+                    visit(identity);
+                }
+            }
+        }
+    }
+
+    /// The built-in identity `uuid` when a Unix account's own key bag holds
+    /// it, as the enclave lists it (that account's user id). The shared index
+    /// never holds these, so a deletion takes the user id from here.
+    pub(crate) fn account_identity(&self, uuid: &[u8; IDENTITY_UUID_LEN]) -> Option<IdentityV1> {
+        let mut found = None;
+        self.each_built_in_account(|identity| {
+            if identity.uuid == *uuid && found.is_none() {
+                found = Some(identity);
+            }
+        });
+        found
+    }
+
     pub(crate) fn each_built_in_for(&self, user_id: i32, mut visit: impl FnMut(IdentityV1)) {
         for i in 0..self.count() {
             if let Some((identity, built_in)) = self.record(i) {
@@ -7336,10 +8138,53 @@ impl<'a> IdentityRecords<'a> {
     }
 }
 
+/// Whether a match in a bag user's own domain may capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BagProof {
+    Capture,
+    /// The enclave lists no identity for the bag: nothing can match.
+    NoMatch,
+    /// Not proven: an attach step failed, or the list could not be read.
+    Refuse,
+}
+
+/// The bag-side counterpart of the configured user's identity proof, from
+/// the number of identities the enclave lists for the bag user after its
+/// catacomb loaded (None: the list could not be read) and whether every
+/// attach step passed (`components_restored`).
+pub(crate) fn bag_identity_proof(listed: Option<usize>, components_restored: bool) -> BagProof {
+    match listed {
+        _ if !components_restored => BagProof::Refuse,
+        None => BagProof::Refuse,
+        Some(0) => BagProof::NoMatch,
+        Some(_) => BagProof::Capture,
+    }
+}
+
+/// What a bag user's catacomb load that answered the cold-transition status
+/// amounts to, from how many of the bag's identities the enclave then lists
+/// (None: the list could not be read).
+fn bag_cold_load(listed: Option<usize>) -> RestoreOutcome {
+    match listed {
+        Some(0) => RestoreOutcome::LoadedEmpty,
+        Some(_) => RestoreOutcome::Restored,
+        None => RestoreOutcome::Failed,
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_enclave_identity_scope)]
 mod identity_scope_tests {
     use super::*;
+
+    #[test]
+    fn a_bag_cold_load_needs_its_identities_back() {
+        assert!(matches!(bag_cold_load(Some(2)), RestoreOutcome::Restored));
+        // Active, but none of the bag's templates came back.
+        assert!(matches!(bag_cold_load(Some(0)), RestoreOutcome::LoadedEmpty));
+        // No proof either way.
+        assert!(matches!(bag_cold_load(None), RestoreOutcome::Failed));
+    }
 
     #[test]
     fn list_excludes_other_users_and_selectors() {
@@ -7365,6 +8210,46 @@ mod identity_scope_tests {
     }
 
     #[test]
+    fn a_bag_match_needs_its_own_listed_identities() {
+        // Every attach step passed and the enclave lists the bag's fingers.
+        assert_eq!(bag_identity_proof(Some(1), true), BagProof::Capture);
+        assert_eq!(bag_identity_proof(Some(5), true), BagProof::Capture);
+        // A bag whose catacomb lists no identity after loading cannot match.
+        assert_eq!(bag_identity_proof(Some(0), true), BagProof::NoMatch);
+        // A list the enclave did not give proves nothing.
+        assert_eq!(bag_identity_proof(None, true), BagProof::Refuse);
+        // Nor does any list when an attach step failed.
+        assert_eq!(bag_identity_proof(Some(1), false), BagProof::Refuse);
+        assert_eq!(bag_identity_proof(Some(0), false), BagProof::Refuse);
+        assert_eq!(bag_identity_proof(None, false), BagProof::Refuse);
+    }
+
+    #[test]
+    fn an_account_identity_keeps_its_own_user() {
+        let account = crate::userbag::USER_BAG_BASE as i32 + 1000;
+        let mut reply = [0u8; 3 * IDENTITY_RECORD_LEN];
+        for (i, (user, selector, byte)) in [
+            (SBIO_PROBE_USER_ID, IR_SELECTOR_BUILTIN, 1u8),
+            (account, IR_SELECTOR_BUILTIN, 2u8),
+            (account, 2, 3u8),
+        ].iter().enumerate() {
+            let at = i * IDENTITY_RECORD_LEN;
+            reply[at..at + 4].copy_from_slice(&user.to_le_bytes());
+            reply[at + 4..at + IDENTITY_V1_LEN].fill(*byte);
+            reply[at + IR_SELECTOR..at + IR_SELECTOR + 4]
+                .copy_from_slice(&selector.to_le_bytes());
+        }
+        let records = IdentityRecords::new(&reply).unwrap();
+        let found = records.account_identity(&[2u8; IDENTITY_UUID_LEN]).unwrap();
+        assert_eq!(found.user_id(), account);
+        // The configured user's identity is not an account's, and neither is
+        // one under another selector.
+        assert!(records.account_identity(&[1u8; IDENTITY_UUID_LEN]).is_none());
+        assert!(records.account_identity(&[3u8; IDENTITY_UUID_LEN]).is_none());
+        assert!(records.account_identity(&[9u8; IDENTITY_UUID_LEN]).is_none());
+    }
+
+    #[test]
     fn match_result_carries_the_exact_enclave_identity() {
         let mut reply = [0u8; SBIO_MATCH_RESULT_LEN];
         reply[MR_USER_ID..MR_USER_ID + 4]
@@ -7374,6 +8259,154 @@ mod identity_scope_tests {
         let user = UserId::new(SBIO_PROBE_USER_ID).unwrap();
         assert!(result.matches(user));
         assert!(*result.identity_uuid() == [0xa5; IDENTITY_UUID_LEN]);
+        assert!(!result.retry_requested());
+    }
+
+    #[test]
+    fn match_result_retry_pass_only_when_the_enclave_asks() {
+        let mut reply = [0u8; SBIO_MATCH_RESULT_LEN];
+        reply[MR_USER_ID..MR_USER_ID + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        let plain = MatchResult::parse(&reply).unwrap();
+        assert!(!plain.retry_requested());
+        reply[MR_RETRY] = 1;
+        let asked = MatchResult::parse(&reply).unwrap();
+        assert!(asked.retry_requested());
+        assert_eq!(MR_RETRY, 0x14);
+    }
+}
+
+/// Runs the touch-gated key operation around unlock-evaluation completion:
+/// first after `MATCH_CANCEL` (`sign_before`), then `complete_evaluation`, and
+/// retries (`sign_after`) only when the unlock evaluation was satisfied.
+/// Returns whether the unlock evaluation completed.
+fn finish_matched_verify(
+    key_mode: bool,
+    sign_before: impl FnOnce(),
+    complete_evaluation: impl FnOnce() -> bool,
+    sign_after: impl FnOnce(),
+) -> bool {
+    if key_mode {
+        sign_before();
+    }
+    if !complete_evaluation() {
+        return false;
+    }
+    if key_mode {
+        sign_after();
+    }
+    true
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_verify_key_eval)]
+mod verify_key_eval_tests {
+    use super::*;
+    use crate::key::{KeyTouch, TouchOp, DIGEST_LEN};
+    use core::cell::{Cell, RefCell};
+
+    fn sign_step(job: &RefCell<KeyTouch>, calls: &Cell<u32>, answer: Result<()>) {
+        let mut job = job.borrow_mut();
+        let Some(grant) = job.take_grant() else {
+            return;
+        };
+        let end = grant.run(|_, _, _, _| {
+            calls.set(calls.get() + 1);
+            answer.map(|()| {
+                let mut v = KVec::new();
+                v.push(0x30, GFP_KERNEL).unwrap();
+                v
+            })
+        });
+        job.settle(end, 0);
+    }
+
+    fn key_job() -> RefCell<KeyTouch> {
+        RefCell::new(
+            KeyTouch::new(TouchOp::Sign, &[1, 2, 3], &[9; DIGEST_LEN], &[], KVec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn failed_evaluation_skips_second_sign() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || false,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(!completed);
+        assert!(!after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Err(e) if e == EKEYREJECTED));
+    }
+
+    #[test]
+    fn satisfied_evaluation_allows_retry_after_refusal() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 2);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn satisfied_evaluation_does_not_rerun_after_first_success() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Ok(())),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn non_key_verify_never_signs() {
+        let before_called = Cell::new(false);
+        let after_called = Cell::new(false);
+        assert!(finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || true,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
+
+        assert!(!finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || false,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
     }
 }
 
@@ -7420,9 +8453,13 @@ pub(crate) const SBIO_MATCH_RESULT_LEN: usize = 0xca2;
 
 const MR_USER_ID: usize = 0x000;
 const MR_IDENTITY: usize = 0x004;
+/// Nonzero when the enclave asks for the same-touch retry pass (further
+/// frames, RETRY_CAPTURE_INFO each, then MATCH_RETRY_FINALIZE).
+const MR_RETRY: usize = MR_IDENTITY + IDENTITY_UUID_LEN;
 static_assert!(MR_USER_ID + 4 <= SBIO_MATCH_RESULT_LEN);
 static_assert!(MR_IDENTITY + IDENTITY_UUID_LEN <= SBIO_MATCH_RESULT_LEN);
 static_assert!(MR_IDENTITY == MR_USER_ID + 4);
+static_assert!(MR_RETRY + 4 <= SBIO_MATCH_RESULT_LEN);
 static_assert!(SBIO_MATCH_RESULT_LEN != SBIO_ENROL_RESULT_LEN);
 
 pub(crate) const IDENTITY_UUID_LEN: usize = 16;
@@ -7444,6 +8481,11 @@ impl IdentityV1 {
         &self.uuid
     }
 
+    /// The enclave user the identity belongs to.
+    pub(crate) fn user_id(&self) -> i32 {
+        self.user_id
+    }
+
     pub(crate) fn wire(&self) -> [u8; IDENTITY_V1_LEN] {
         let mut out = [0u8; IDENTITY_V1_LEN];
         out[0..4].copy_from_slice(&self.user_id.to_le_bytes());
@@ -7455,6 +8497,7 @@ impl IdentityV1 {
 pub(crate) struct MatchResult {
     user_id: i32,
     identity: [u8; IDENTITY_UUID_LEN],
+    retry: u32,
 }
 
 impl MatchResult {
@@ -7472,7 +8515,19 @@ impl MatchResult {
                 bytes[MR_USER_ID + 3],
             ]),
             identity,
+            retry: u32::from_le_bytes([
+                bytes[MR_RETRY],
+                bytes[MR_RETRY + 1],
+                bytes[MR_RETRY + 2],
+                bytes[MR_RETRY + 3],
+            ]),
         })
+    }
+
+    /// Whether the enclave asks the host for the same-touch retry pass
+    /// before MATCH_POLICY.
+    pub(crate) fn retry_requested(&self) -> bool {
+        self.retry != 0
     }
 
     pub(crate) fn identity_uuid(&self) -> &[u8; IDENTITY_UUID_LEN] {

@@ -56,7 +56,8 @@ def build(src, out, baseline):
             code += m[0] + '\n'
     # Later firmware builds; an older baseline does not define them.
     for name in ('AVE_MCTF_BUFS', 'AVE_MCTF_IN_BUFS',
-                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY'):
+                 'AVE_MCTF_OUT_BUFS', 'AVE_MCTF_POOL_LENT', 'AVE_MCTF_POOL_READY',
+                 'AVE_QP_BD_OFFSET_10'):
         m = re.search(r'^#define ' + name + r'\s+[^\n]+', header, re.M)
         if m:
             code += m[0] + '\n'
@@ -109,7 +110,8 @@ def build(src, out, baseline):
                     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                     # host.c pastes whole driver files: helpers the tests don't call are fine.
                     '-Wno-unused-function',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    '-fno-omit-frame-pointer',
                     str(out / 'host.c'), '-o', str(out / 'ave-test')], check=True)
     return out / 'ave-test'
 

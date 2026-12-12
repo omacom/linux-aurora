@@ -10,28 +10,39 @@
 
 struct avd_vp9_tiling_case {
 	const char *desc;
-	u16 width;
+	u32 width;
+	u32 height;
 	u8 tile_rows_log2;
 	u8 tile_cols_log2;
 	int ret;
 };
 
 static const struct avd_vp9_tiling_case avd_vp9_tiling_cases[] = {
-	{ "one tile", 1920, 0, 0, 0 },
-	{ "two tile rows", 1920, 1, 0, 0 },
-	{ "four tile rows", 1920, 2, 0, 0 },
-	{ "eight tile rows", 1920, 3, 0, -EINVAL },
-	{ "2^26 tile rows", 4096, 26, 6, -EINVAL },
-	{ "2^31 tile rows", 4096, 31, 1, -EINVAL },
-	{ "255 tile rows log2", 1920, 255, 0, -EINVAL },
-	{ "four tile columns at 1920", 1920, 0, 2, 0 },
-	{ "eight tile columns at 1920", 1920, 0, 3, -EINVAL },
-	{ "sixteen tile columns at 4096", 4096, 2, 4, 0 },
-	{ "32 tile columns at 4096", 4096, 0, 5, -EINVAL },
-	{ "64 tile columns at 4096", 4096, 0, 6, -EINVAL },
-	{ "two tile columns at 64", 64, 0, 1, -EINVAL },
-	{ "one tile column at 8192", 8192, 0, 0, -EINVAL },
-	{ "two tile columns at 8192", 8192, 0, 1, 0 },
+	{ "one tile", 1920, 1080, 0, 0, 0 },
+	{ "two tile rows", 1920, 1080, 1, 0, 0 },
+	{ "four tile rows", 1920, 1080, 2, 0, 0 },
+	{ "eight tile rows", 1920, 1080, 3, 0, -EINVAL },
+	{ "2^26 tile rows", 4096, 1080, 26, 6, -EINVAL },
+	{ "2^31 tile rows", 4096, 1080, 31, 1, -EINVAL },
+	{ "255 tile rows log2", 1920, 1080, 255, 0, -EINVAL },
+	{ "four tile columns at 1920", 1920, 1080, 0, 2, 0 },
+	{ "eight tile columns at 1920", 1920, 1080, 0, 3, -EINVAL },
+	{ "sixteen tile columns at 4096", 4096, 1080, 2, 4, 0 },
+	{ "32 tile columns at 4096", 4096, 1080, 0, 5, -EINVAL },
+	{ "64 tile columns at 4096", 4096, 1080, 0, 6, -EINVAL },
+	{ "two tile columns at 64", 64, 1080, 0, 1, -EINVAL },
+	{ "one tile column at 8192", 8192, 1080, 0, 0, -EINVAL },
+	{ "two tile columns at 8192", 8192, 1080, 0, 1, 0 },
+	{ "16 tile columns at 8192", 8192, 1080, 0, 4, 0 },
+	{ "32 tile columns at 8192", 8192, 1080, 0, 5, -EINVAL },
+	{ "16 tile columns at 65536", 65536, 1080, 0, 4, 0 },
+	{ "256 tile columns at 65536", 65536, 1080, 0, 8, -EINVAL },
+	{ "two tile rows at height 64", 1920, 64, 1, 0, -EINVAL },
+	{ "four tile rows at height 64", 1920, 64, 2, 0, -EINVAL },
+	{ "two tile rows at height 128", 1920, 128, 1, 0, 0 },
+	{ "four tile rows at height 128", 1920, 128, 2, 0, -EINVAL },
+	{ "four tile rows at height 192", 1920, 192, 2, 0, -EINVAL },
+	{ "four tile rows at height 256", 1920, 256, 2, 0, 0 },
 };
 
 KUNIT_ARRAY_PARAM_DESC(avd_vp9_tiling, avd_vp9_tiling_cases, desc);
@@ -41,7 +52,7 @@ static void avd_vp9_tiling_test(struct kunit *test)
 	const struct avd_vp9_tiling_case *c = test->param_value;
 	struct v4l2_ctrl_vp9_frame frame = {
 		.frame_width_minus_1 = c->width - 1,
-		.frame_height_minus_1 = 1079,
+		.frame_height_minus_1 = c->height - 1,
 		.tile_rows_log2 = c->tile_rows_log2,
 		.tile_cols_log2 = c->tile_cols_log2,
 	};
@@ -156,6 +167,28 @@ static void avd_vp9_frame_fits_test(struct kunit *test)
 }
 
 /*
+ * The map covers every 8x8 block at 3 bits: 1440x2560 (an Instagram VP9
+ * rendition) needs 21600 bytes, more than the 16 KiB page the old per-width
+ * size rounded up to. Measured on T6040: 1408x1984 (16368 bytes) decoded
+ * bit-exact, 1344x2112 (16632 bytes) did not.
+ */
+static void avd_vp9_seg_map_size_test(struct kunit *test)
+{
+	static const u32 sizes[][2] = {
+		{ 64, 64 }, { 1080, 1920 }, { 1344, 2112 }, { 1440, 2560 },
+		{ 2560, 1440 }, { 4096, 2176 },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		u32 w = sizes[i][0], h = sizes[i][1];
+
+		KUNIT_EXPECT_GE(test, avd_vp9_seg_map_size(w, h),
+				DIV_ROUND_UP(DIV_ROUND_UP(w, 8) * DIV_ROUND_UP(h, 8) * 3, 8));
+	}
+	KUNIT_EXPECT_EQ(test, avd_vp9_seg_map_size(1440, 2560), 23 * 40 * 24);
+}
+
+/*
  * A frame larger than the OUTPUT format is refused when the control is set,
  * once the OUTPUT queue streams and the format can no longer follow it.
  */
@@ -202,11 +235,117 @@ static void avd_vp9_try_frame_size_test(struct kunit *test)
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 }
 
+static void avd_vp9_inter_prob_adapt_test(struct kunit *test)
+{
+	u8 tx16[2][2] = {};
+	bool dangling = true;
+
+	KUNIT_ASSERT_EQ(test, avd_vp9_kunit_update_inter_probs(tx16, &dangling), 0);
+	KUNIT_EXPECT_FALSE(test, dangling);
+	KUNIT_EXPECT_NE(test, tx16[0][0], 0);
+}
+
+static void avd_vp9_error_done_preserves_last_test(struct kunit *test)
+{
+	bool last_preserved = false, seg_reset_preserved = false;
+	bool done_updates_last = false;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_error_done_preserves_last(&last_preserved,
+								&seg_reset_preserved,
+								&done_updates_last),
+			0);
+	KUNIT_EXPECT_TRUE(test, last_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_reset_preserved);
+	KUNIT_EXPECT_TRUE(test, done_updates_last);
+}
+
+static void avd_vp9_bad_tiles_preserves_state_test(struct kunit *test)
+{
+	bool fctx_preserved = false, seg_preserved = false;
+	int run_ret = 0;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_tiles_preserves_state(&run_ret,
+								&fctx_preserved,
+								&seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+}
+
+static void avd_vp9_ref_scale_valid_test(struct kunit *test)
+{
+	/* Zero dimensions must be rejected to avoid ref - 1 underflow and div0. */
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(0, 1080, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 0, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(0, 0, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 0, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 1920, 0));
+
+	/* 1:1, exact 2x downscale, and exact 16x upscale are allowed. */
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(1920, 1080, 1920, 1080));
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(1920, 1080, 960, 540));
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(64, 64, 1024, 1024));
+
+	/* Past 2x downscale (including 4x Q14 overflow) or 16x upscale fails. */
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 959, 540));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 960, 539));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 480, 270));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(64, 64, 1025, 1024));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(64, 64, 1024, 1025));
+
+	/* Large u32 values must not overflow intermediate scaling checks. */
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(U32_MAX, U32_MAX,
+							U32_MAX, U32_MAX));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(U32_MAX, 1080, 1, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1, 1080, U32_MAX, 1080));
+}
+
+static void avd_vp9_bad_ref_preserves_state_test(struct kunit *test)
+{
+	bool fctx_preserved = false, seg_preserved = false;
+	int run_ret = 0;
+
+	/* 0x0 reference on an inter frame fails without mutating VP9 state. */
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_ref_preserves_state(0, 0, 1280, 720,
+							      &run_ret,
+							      &fctx_preserved,
+							      &seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+
+	/* 4x-downscale reference (1920x1080 -> 480x270) fails before state commit. */
+	run_ret = 0;
+	fctx_preserved = false;
+	seg_preserved = false;
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_ref_preserves_state(1920, 1080,
+							      480, 270,
+							      &run_ret,
+							      &fctx_preserved,
+							      &seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+}
+
 static struct kunit_case avd_vp9_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_fits_test),
+	KUNIT_CASE(avd_vp9_seg_map_size_test),
 	KUNIT_CASE(avd_vp9_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_vp9_tiling_test, avd_vp9_tiling_gen_params),
 	KUNIT_CASE_PARAM(avd_vp9_tiles_test, avd_vp9_tiles_gen_params),
+	KUNIT_CASE(avd_vp9_inter_prob_adapt_test),
+	KUNIT_CASE(avd_vp9_error_done_preserves_last_test),
+	KUNIT_CASE(avd_vp9_bad_tiles_preserves_state_test),
+	KUNIT_CASE(avd_vp9_ref_scale_valid_test),
+	KUNIT_CASE(avd_vp9_bad_ref_preserves_state_test),
 	{}
 };
 

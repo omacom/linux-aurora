@@ -35,6 +35,7 @@ def function(text, name):
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
 methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
+sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
 harness = r'''
 #![allow(dead_code)]
@@ -638,7 +639,110 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
     q1.cancel(&p_orders,0);
     assert_eq!(cons.check_command_dependencies(0),Err(ECANCELED));
 }
-'''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method)
+mod scheduler_new_check {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    type Result<T = ()> = core::result::Result<T, super::Error>;
+    const GFP_KERNEL: u32 = 0;
+    macro_rules! c_str { ($s:expr) => { $s }; }
+    thread_local! {
+        static CLUSTER_WEIGHT: Cell<u32> = const { Cell::new(4) };
+        static HIGHPRI_CALLS: Cell<u32> = const { Cell::new(0) };
+        static NORMAL_CALLS: Cell<u32> = const { Cell::new(0) };
+        static RESTRICT_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+    mod device { pub struct Device; }
+    mod hw {
+        pub mod sizes { pub const SCHEDULER_CREDITS: u32 = 64; }
+        pub mod tuning { pub const SCHED_TIMEOUT_MS: u32 = 1000; }
+    }
+    struct CpuId;
+    impl CpuId { fn current() -> Self { Self } }
+    struct Cpumask(u32);
+    impl Cpumask {
+        fn cluster_of(_cpu: CpuId) -> Self { Self(CLUSTER_WEIGHT.with(Cell::get)) }
+        fn weight(&self) -> u32 { self.0 }
+    }
+    mod workqueue {
+        use super::*;
+        pub struct OwnedQueue;
+        impl OwnedQueue {
+            pub fn new_ordered_highpri_reclaim(_name: &str) -> Result<Self> {
+                HIGHPRI_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(Self)
+            }
+            pub fn new_ordered_reclaim(_name: &str) -> Result<Self> {
+                NORMAL_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(Self)
+            }
+            pub fn restrict(&self, _mask: Cpumask) -> Result {
+                RESTRICT_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(())
+            }
+        }
+    }
+    mod sched {
+        use super::*;
+        pub enum Priority { Kernel }
+        pub struct Scheduler<T>(core::marker::PhantomData<T>);
+        impl<T> Scheduler<T> {
+            pub fn new_with_queues(
+                _dev: &device::Device,
+                _rqs: u32,
+                _credits: u32,
+                _hang: u32,
+                _timeout: u32,
+                _name: &str,
+                submit: Option<Arc<workqueue::OwnedQueue>>,
+                _timeout_wq: Option<Arc<workqueue::OwnedQueue>>,
+            ) -> Result<Self> {
+                assert!(submit.is_some());
+                Ok(Self(core::marker::PhantomData))
+            }
+        }
+        pub struct Entity<T>(core::marker::PhantomData<T>);
+        impl<T> Entity<T> {
+            pub fn new(_s: &Scheduler<T>, _p: Priority) -> Result<Self> {
+                Ok(Self(core::marker::PhantomData))
+            }
+        }
+    }
+    struct SchedJob;
+    struct Scheduler {
+        entity: sched::Entity<SchedJob>,
+        _scheduler: sched::Scheduler<SchedJob>,
+        pending_sched: Arc<AtomicUsize>,
+    }
+    struct ArcNew;
+    trait ArcExt<T> { fn new_gfp(v: T, _gfp: u32) -> Result<Arc<T>>; }
+    impl<T> ArcExt<T> for Arc<T> { fn new_gfp(v: T, _gfp: u32) -> Result<Arc<T>> { Ok(Arc::new(v)) } }
+    impl Scheduler {
+        SCHED_NEW_METHOD
+    }
+    #[test]
+    fn scheduler_new_uses_unrestricted_highpri_wq() {
+        HIGHPRI_CALLS.with(|c| c.set(0));
+        NORMAL_CALLS.with(|c| c.set(0));
+        RESTRICT_CALLS.with(|c| c.set(0));
+
+        // Submit queue uses WQ_HIGHPRI unconditionally without restrict(), keeping its
+        // unbound worker pool disjoint from aurora_g16_events_unbound's cluster-restricted pools.
+        CLUSTER_WEIGHT.with(|c| c.set(6));
+        let _s = Scheduler::new(&device::Device).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 1);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0, "submit wq must not share cluster-restricted pools");
+
+        CLUSTER_WEIGHT.with(|c| c.set(1));
+        let _s2 = Scheduler::new(&device::Device).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0);
+        let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed, CpuId::current(), Cpumask::cluster_of(CpuId::current()).weight());
+    }
+}
+'''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method).replace('SCHED_NEW_METHOD', sched_new_method.replace('Arc::new(', 'Arc::new_gfp(').replace('core::sync::atomic::AtomicUsize', 'AtomicUsize'))
 
 with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     directory=pathlib.Path(directory); test=directory/'test.rs'; test.write_text(harness)
@@ -649,6 +753,6 @@ with tempfile.TemporaryDirectory(prefix='m4-rust-job-') as directory:
     (OUT/'job-failure-host.log').write_text(result.stdout+result.stderr)
     (OUT/'job-failure-host.json').write_text(json.dumps({
         'source':str(SOURCE),'sha256':hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        'result':'pass','test_groups':25,
+        'result':'pass','test_groups':26,
         'limitations':'Production Job methods with host VM/fence mocks; actual DRM scheduler and firmware publication gates require kernel and execution integration validation.'
     },indent=2)+'\n')

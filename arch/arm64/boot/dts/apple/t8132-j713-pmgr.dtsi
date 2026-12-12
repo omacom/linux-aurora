@@ -22,7 +22,7 @@
 };
 
 &ps_dwi {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_gpio {
@@ -98,11 +98,11 @@
 };
 
 &ps_scodec {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_scodec_streaming {
-	status = "disabled";
+	status = "okay";
 };
 
 /* The DCP powers these down while the display is off. */
@@ -189,7 +189,7 @@
 };
 
 &ps_aes {
-	status = "disabled";
+	status = "okay";
 };
 
 &ps_spi0 {
@@ -439,10 +439,6 @@
 
 &ps_avd_sys {
 	status = "okay";
-};
-
-&ps_sep {
-	status = "disabled";
 };
 
 &ps_isp_cpu {

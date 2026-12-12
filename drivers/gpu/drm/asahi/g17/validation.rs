@@ -48,50 +48,109 @@ impl<const CAPACITY: usize> Requests<CAPACITY> {
         }
     }
 
+    fn clear(&mut self) {
+        self.count = 0;
+        self.overflow = false;
+    }
+
     fn as_slice(&self) -> &[Request] {
         &self.ranges[..self.count]
     }
 
+    fn covers_bucket(&self, bucket: u8, request: Request) -> bool {
+        let slice = self.as_slice();
+        let pos = slice.partition_point(|r| (r.2, r.0) <= (bucket, request.0));
+        pos > 0 && slice[pos - 1].2 == bucket && contains(slice[pos - 1], request)
+    }
+
     fn covers(&self, request: Request) -> bool {
-        self.as_slice().iter().any(|&range| contains(range, request))
+        let needed = request.2;
+        if needed == 0 || needed & !3 != 0 {
+            return false;
+        }
+        if self.covers_bucket(3, request) {
+            return true;
+        }
+        needed != 3 && self.covers_bucket(needed, request)
     }
 
     fn insert(&mut self, request: Request) {
-        let Some(mut request) = pages(request) else {
+        let Some(request) = pages(request) else {
             self.overflow = true;
             return;
         };
         if self.covers(request) {
             return;
         }
-        // Merge only equal permissions, so an adjacent writable page never
-        // grants write access to a read-only page. Restart after each merge
-        // because it can join a range visited earlier.
-        let mut index = 0;
-        while index < self.count {
-            let range = self.ranges[index];
-            let end = request.0 + request.1;
-            let other_end = range.0 + range.1;
-            if contains(request, range)
-                || (request.2 == range.2 && request.0 <= other_end && range.0 <= end)
-            {
-                if request.2 == range.2 {
-                    let start = request.0.min(range.0);
-                    request = (start, end.max(other_end) - start, request.2);
-                }
-                self.count -= 1;
-                self.ranges[index] = self.ranges[self.count];
-                index = 0;
-            } else {
-                index += 1;
+        // Keep ranges sorted by (access, start) with disjoint, non-adjacent
+        // intervals per access bucket so lookups are O(log N) and adjacent
+        // equal-permission ranges merge without granting access across pages.
+        let access = request.2;
+        let mut merged_start = request.0;
+        let mut merged_end = request.0 + request.1;
+        let pos = self
+            .as_slice()
+            .partition_point(|r| (r.2, r.0) <= (access, merged_start));
+        let mut lo = pos;
+        if pos > 0 {
+            let prev = self.ranges[pos - 1];
+            if prev.2 == access && prev.0 + prev.1 >= merged_start {
+                lo = pos - 1;
+                merged_start = prev.0;
+                merged_end = merged_end.max(prev.0 + prev.1);
             }
         }
-        if self.count == CAPACITY {
-            self.overflow = true;
-            return;
+        let mut hi = pos;
+        while hi < self.count {
+            let next = self.ranges[hi];
+            if next.2 != access || next.0 > merged_end {
+                break;
+            }
+            merged_end = merged_end.max(next.0 + next.1);
+            hi += 1;
         }
-        self.ranges[self.count] = request;
-        self.count += 1;
+        if access == 3 {
+            // Prune strictly weaker Read/Write intervals fully covered by the
+            // merged ReadWrite interval, removing bucket 2 before bucket 1 so
+            // earlier indices remain stable.
+            for bucket in [2u8, 1u8] {
+                let p = self
+                    .as_slice()
+                    .partition_point(|r| (r.2, r.0) < (bucket, merged_start));
+                let mut q = p;
+                while q < self.count {
+                    let r = self.ranges[q];
+                    if r.2 != bucket || r.0 + r.1 > merged_end {
+                        break;
+                    }
+                    q += 1;
+                }
+                if q > p {
+                    let removed = q - p;
+                    self.ranges.copy_within(q..self.count, p);
+                    self.count -= removed;
+                    lo -= removed;
+                    hi -= removed;
+                }
+            }
+        }
+        let merged = (merged_start, merged_end - merged_start, access);
+        if lo == hi {
+            if self.count == CAPACITY {
+                self.overflow = true;
+                return;
+            }
+            self.ranges.copy_within(lo..self.count, lo + 1);
+            self.ranges[lo] = merged;
+            self.count += 1;
+        } else {
+            self.ranges[lo] = merged;
+            let extra = hi - lo - 1;
+            if extra != 0 {
+                self.ranges.copy_within(hi..self.count, lo + 1);
+                self.count -= extra;
+            }
+        }
     }
 
 }
@@ -101,13 +160,44 @@ impl<const CAPACITY: usize> Requests<CAPACITY> {
 pub(crate) struct Proof {
     epoch: Option<u64>,
     requests: Requests<MAX_CACHED_RANGES>,
+    /// Transient per-command request set, kept inside the queue so `validate`
+    /// neither zeroes nor copies a kilobyte array on the stack per submit ioctl.
+    scratch: Requests,
 }
 
 impl Proof {
+    #[cfg_attr(not(CONFIG_KUNIT), allow(dead_code))]
     pub(crate) const fn new() -> Self {
         Self {
             epoch: None,
             requests: Requests::new(),
+            scratch: Requests::new(),
+        }
+    }
+
+    /// Initializes the proof directly in place so its cached range arrays never sit on the stack.
+    pub(crate) fn init() -> impl Init<Self> {
+        // SAFETY: Every field is initialized in place; `slot` is valid for writes per
+        // `pin_init::init_from_closure`'s contract.
+        unsafe {
+            pin_init::init_from_closure(|slot: *mut Self| {
+                core::ptr::addr_of_mut!((*slot).epoch).write(None);
+                let requests = core::ptr::addr_of_mut!((*slot).requests);
+                let ranges = core::ptr::addr_of_mut!((*requests).ranges).cast::<Request>();
+                for index in 0..MAX_CACHED_RANGES {
+                    ranges.add(index).write((0, 0, 0));
+                }
+                core::ptr::addr_of_mut!((*requests).count).write(0);
+                core::ptr::addr_of_mut!((*requests).overflow).write(false);
+                let scratch = core::ptr::addr_of_mut!((*slot).scratch);
+                let scratch_ranges = core::ptr::addr_of_mut!((*scratch).ranges).cast::<Request>();
+                for index in 0..MAX_RANGES {
+                    scratch_ranges.add(index).write((0, 0, 0));
+                }
+                core::ptr::addr_of_mut!((*scratch).count).write(0);
+                core::ptr::addr_of_mut!((*scratch).overflow).write(false);
+                Ok(())
+            })
         }
     }
 
@@ -131,22 +221,57 @@ impl Proof {
         missing
     }
 
-    fn record(&mut self, epoch: Option<u64>, requests: Requests) {
+    fn record_into(
+        cached_epoch: &mut Option<u64>,
+        cached: &mut Requests<MAX_CACHED_RANGES>,
+        epoch: Option<u64>,
+        requests: &Requests,
+    ) {
         // Alternating in-flight buffers must not evict each other's proofs.
-        if epoch.is_some() && self.epoch == epoch && !requests.overflow {
+        if epoch.is_some() && *cached_epoch == epoch && !requests.overflow {
             for &request in requests.as_slice() {
-                self.requests.insert(request);
+                cached.insert(request);
             }
-            if !self.requests.overflow {
+            if !cached.overflow {
                 return;
             }
         }
         // An incomplete union cannot be reused; retain the latest complete set.
-        self.epoch = if requests.overflow { None } else { epoch };
-        self.requests = Requests::new();
+        *cached_epoch = if requests.overflow { None } else { epoch };
+        cached.clear();
         for &request in requests.as_slice() {
-            self.requests.insert(request);
+            cached.insert(request);
         }
+    }
+
+    #[cfg_attr(not(CONFIG_KUNIT), allow(dead_code))]
+    fn record(&mut self, epoch: Option<u64>, requests: Requests) {
+        Self::record_into(&mut self.epoch, &mut self.requests, epoch, &requests);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn walk_and_record_scratch(&mut self, vm: &mmu::Vm, epoch: Option<u64>) -> bool {
+        // Proofs from an unchanged epoch still hold: walk only the ranges they do not
+        // cover. A command buffer at a fresh address then no longer re-walks every
+        // render target it names.
+        let partial = self.epoch.is_some() && self.epoch == epoch;
+        let (mut covered, mut walked) = if partial {
+            let missing = self.uncovered(&self.scratch);
+            vm.covers_ranges_batch(missing.as_slice())
+        } else {
+            vm.covers_ranges_batch(self.scratch.as_slice())
+        };
+        if covered && partial && walked != self.epoch {
+            // A mapping changed since the cached proofs were taken: walk everything.
+            (covered, walked) = vm.covers_ranges_batch(self.scratch.as_slice());
+        }
+        if covered {
+            Self::record_into(&mut self.epoch, &mut self.requests, walked, &self.scratch);
+            return true;
+        }
+        self.epoch = None;
+        false
     }
 
     /// The VM-job guard must already pin the mappings for this command. Keep the
@@ -158,43 +283,30 @@ impl Proof {
         range: Range<u64>,
         window: &UscWindow,
         variant: &crate::g17::fw::Variant,
-        payload: &Payload,
+        payload: &Payload<'_>,
     ) -> Result<Validated> {
-        let requests = RefCell::new(Requests::new());
-        let optimistic = payload.validate(window, variant, &Space::Record(&range, &requests));
-        let requests = requests.into_inner();
-        if optimistic.is_ok() && !requests.overflow {
+        self.scratch.clear();
+        let optimistic = {
+            let requests = RefCell::new(&mut self.scratch);
+            payload.validate(window, variant, &Space::Record(&range, &requests))
+        };
+        if optimistic.is_ok() && !self.scratch.overflow {
             let epoch = vm.mapping_validation_epoch();
-            if self.covers(epoch, &requests) {
+            if self.covers(epoch, &self.scratch) || self.walk_and_record_scratch(vm, epoch) {
                 return optimistic;
             }
-            // Proofs from an unchanged epoch still hold: walk only the ranges they do not
-            // cover. A command buffer at a fresh address then no longer re-walks every
-            // render target it names.
-            let partial = self.epoch.is_some() && self.epoch == epoch;
-            let walk = if partial { self.uncovered(&requests) } else { requests };
-            let (mut covered, mut walked) = vm.covers_ranges_batch(walk.as_slice());
-            if covered && partial && walked != self.epoch {
-                // A mapping changed since the cached proofs were taken: walk everything.
-                (covered, walked) = vm.covers_ranges_batch(requests.as_slice());
-            }
-            if covered {
-                self.record(walked, requests);
-                return optimistic;
-            }
-            self.epoch = None;
         }
         // Preserve per-range validation's failure and concurrent-mutation behavior.
         payload.validate(window, variant, &Space::Checked(&range, vm))
     }
 }
 
-enum Space<'a> {
-    Record(&'a Range<u64>, &'a RefCell<Requests>),
+enum Space<'a, 'b> {
+    Record(&'a Range<u64>, &'a RefCell<&'b mut Requests>),
     Checked(&'a Range<u64>, &'a mmu::Vm),
 }
 
-impl AddressSpace for Space<'_> {
+impl AddressSpace for Space<'_, '_> {
     fn covers(&self, address: u64, size: u64, access: Access) -> bool {
         let range = match self {
             Self::Record(range, _) | Self::Checked(range, _) => range,
@@ -313,7 +425,7 @@ mod tests {
         next.insert((20 * PAGE, PAGE, 1));
         next.insert((4 * PAGE, 2 * PAGE, 1));
         let missing = proof.uncovered(&next);
-        assert_eq!(missing.as_slice(), &[(20 * PAGE, PAGE, 1), (4 * PAGE, 2 * PAGE, 1)]);
+        assert_eq!(missing.as_slice(), &[(4 * PAGE, 2 * PAGE, 1), (20 * PAGE, PAGE, 1)]);
 
         // Stronger access than proven is walked again.
         assert_eq!(proof.uncovered(&requests((PAGE, 8, 2))).count, 1);
@@ -351,5 +463,47 @@ mod tests {
         let mut proof = Proof::new();
         proof.record(Some(1), ranges);
         assert!(!proof.covers(Some(1), &requests((0, PAGE, 1))));
+    }
+
+    #[test]
+    fn sorted_requests_preserve_overlap_merge_and_subsumption() {
+        let mut ranges: Requests<48> = Requests::new();
+        ranges.insert((PAGE, 4 * PAGE, 1));
+        ranges.insert((2 * PAGE, PAGE, 2));
+        // Overlapping weaker Write range must not mask the wider Read range.
+        assert!(ranges.covers((3 * PAGE, PAGE, 1)));
+        assert!(ranges.covers((2 * PAGE, PAGE, 2)));
+        assert!(!ranges.covers((2 * PAGE, PAGE, 3)));
+        // Adjacent equal-permission merge across a gap.
+        ranges.insert((6 * PAGE, PAGE, 1));
+        ranges.insert((5 * PAGE, PAGE, 1));
+        assert!(ranges.covers((PAGE, 6 * PAGE, 1)));
+        // Partial overlap with a stronger ReadWrite range keeps the uncovered weaker range.
+        ranges.insert((PAGE, 2 * PAGE, 3));
+        assert!(ranges.covers((PAGE, 6 * PAGE, 1)));
+        assert!(ranges.covers((2 * PAGE, PAGE, 3)));
+        // Stronger ReadWrite range subsumes fully covered Read/Write ranges.
+        ranges.insert((PAGE, 6 * PAGE, 3));
+        assert_eq!(ranges.as_slice(), &[(PAGE, 6 * PAGE, 3)]);
+        assert!(ranges.covers((2 * PAGE, PAGE, 1)));
+        assert!(ranges.covers((2 * PAGE, PAGE, 2)));
+        assert!(ranges.covers((PAGE, 6 * PAGE, 3)));
+    }
+
+    #[test]
+    fn scratch_clear_resets_count_and_overflow_for_reuse() {
+        let mut ranges: Requests<48> = Requests::new();
+        for index in 0..=MAX_RANGES {
+            ranges.insert(((2 * index) as u64 * PAGE, PAGE, 1));
+        }
+        assert!(ranges.overflow);
+        ranges.clear();
+        assert!(!ranges.overflow);
+        assert_eq!(ranges.count, 0);
+        assert!(ranges.as_slice().is_empty());
+        assert!(!ranges.covers((0, PAGE, 1)));
+        ranges.insert((4 * PAGE, PAGE, 2));
+        assert_eq!(ranges.as_slice(), &[(4 * PAGE, PAGE, 2)]);
+        assert!(ranges.covers((4 * PAGE, PAGE, 2)));
     }
 }

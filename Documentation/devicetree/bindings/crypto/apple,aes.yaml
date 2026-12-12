@@ -33,6 +33,7 @@ select:
           - apple,t8132-aes
           - apple,t8140-aes
           - apple,t8142-aes
+          - apple,t8152-aes
   required:
     - compatible
 
@@ -129,6 +130,7 @@ allOf:
                       - apple,t8122-aes
                       - apple,t8140-aes
                       - apple,t8142-aes
+                      - apple,t8152-aes
                   - const: apple,aes
 
               reg:

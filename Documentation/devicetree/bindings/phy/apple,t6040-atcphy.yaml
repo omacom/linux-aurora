@@ -35,10 +35,14 @@ $defs:
 
 properties:
   compatible:
-    const: apple,t6040-atcphy
+    oneOf:
+      - const: apple,t6040-atcphy
+      - items:
+          - const: apple,t6032-atcphy
+          - const: apple,t6040-atcphy
 
   reg:
-    minItems: 10
+    minItems: 9
     items:
       - description: USB2 PHY controls
       - description: USB2 event counter controls
@@ -66,6 +70,19 @@ properties:
           - const: axi2af-lioa
           - const: fabric
           - const: common-cfg
+      - description: >
+          The T6032 PHY: one AXI window in place of the axi2af and
+          axi2af-lioa pair, and no common configuration window
+        items:
+          - const: bank0
+          - const: bank1
+          - const: pipehandler
+          - const: core
+          - const: cfg
+          - const: cpu
+          - const: cpu-data
+          - const: axi2af
+          - const: fabric
       - description: A fixed DisplayPort PHY without a USB controller
         items:
           - const: bank0
@@ -114,7 +131,8 @@ properties:
     description: >
       USB and DisplayPort lane connections to the Type-C connector, and the
       link to the USB3 controller, in place of port. Absent on a fixed
-      DisplayPort PHY.
+      DisplayPort PHY. A PHY wired to a fixed on-board USB hub has no
+      connector and only the controller link (port@1).
 
     properties:
       port@0:
@@ -125,8 +143,11 @@ properties:
         $ref: /schemas/graph.yaml#/properties/port
         description: The SuperSpeed (PIPE) link to the USB controller.
 
-    required:
-      - port@0
+    anyOf:
+      - required:
+          - port@0
+      - required:
+          - port@1
 
   apple,tunable-axi2af:
     $ref: "#/$defs/apple,tunable"
@@ -172,6 +193,16 @@ properties:
     $ref: "#/$defs/apple,tunable"
     description: USB2 host tunables, applied to the bank0 region.
 
+  apple,tunable-usb2-default:
+    $ref: "#/$defs/apple,tunable"
+    description:
+      USB2 default tunables, applied to the bank0 region before the device
+      tunables when the port runs as a USB device.
+
+  apple,tunable-usb2-device:
+    $ref: "#/$defs/apple,tunable"
+    description: USB2 device tunables, applied to the bank0 region.
+
 required:
   - compatible
   - reg
@@ -199,6 +230,25 @@ allOf:
         mode-switch: false
         port: false
         ports: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6032-atcphy
+    then:
+      properties:
+        reg:
+          maxItems: 9
+        reg-names:
+          contains:
+            const: pipehandler
+          not:
+            contains:
+              const: common-cfg
+    else:
+      properties:
+        reg:
+          minItems: 10
 
 additionalProperties: false
 

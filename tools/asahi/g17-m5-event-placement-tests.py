@@ -100,7 +100,7 @@ def build_harness(mutation=None):
             'self.events.enqueue_on::<Arc<Shared>, EVENT_WORK>(cpu, self.clone())',
             'self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone())')
     elif mutation == 'record-never':
-        note = replace_once(note, 'if self.submitter.load(Ordering::Relaxed) != cpu {', 'if false {')
+        note = replace_once(note, 'self.submitter.store(cpu.as_u32(), Ordering::Relaxed);', '')
 
     # Gpu::new() builds the queue from `m5`, the value the harness's `Shared::build()` passes.
     derive_ok = src.count(CONSTRUCT) == 1
@@ -114,7 +114,17 @@ use std::sync::Arc;
 
 type Result<T = (), E = ()> = core::result::Result<T, E>;
 
+// Every CPU at the highest capacity: which CPUs note_submitter() records is not what this test checks
+// (g17-submit-placement-tests.py does).
+fn cpu_capacity(_cpu: kernel::cpu::CpuId) -> u32 {{
+    kernel::bindings::SCHED_CAPACITY_SCALE
+}}
+
 mod kernel {{
+    pub mod bindings {{
+        pub const SCHED_CAPACITY_SCALE: u32 = 1024;
+    }}
+
     pub mod cpumask {{
         use std::cell::RefCell;
         thread_local! {{ pub static CLUSTERS: RefCell<Vec<u32>> = const {{ RefCell::new(Vec::new()) }}; }}
@@ -224,9 +234,12 @@ use workqueue::Call;
 
 const EVENT_WORK: u64 = 0;
 
+unsafe fn asahi_g17_rt_events_queue(_rt: *mut core::ffi::c_void) {{}}
+
 struct Shared {{
     submission_enabled: bool,
     events: Arc<workqueue::OwnedQueue>,
+    rt_events: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     submitter: AtomicU32,
 }}
 
@@ -247,6 +260,7 @@ impl Shared {{
         Arc::new(Shared {{
             submission_enabled: true,
             events,
+            rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             submitter: AtomicU32::new(u32::MAX),
         }})
     }}
@@ -457,6 +471,7 @@ fn test_disabled_submission() {{
     let shared = Arc::new(Shared {{
         submission_enabled: false,
         events: shared.events.clone(),
+        rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         submitter: AtomicU32::new(u32::MAX),
     }});
     shared.publish_on(16);

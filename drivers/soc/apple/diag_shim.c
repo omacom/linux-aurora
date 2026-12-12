@@ -63,6 +63,7 @@
 #define SEP_DIAG_TOUCHID_UNAVAILABLE	2
 #define SEP_DIAG_TOUCHID_STARTED	3
 #define SEP_DIAG_TOUCHID_FAILED		4
+#define SEP_DIAG_TOUCHID_ABSENT		5
 
 /* The SEP's endpoint numbers are one byte. */
 #define SEP_DIAG_MAX_EP			256
@@ -116,14 +117,33 @@ static struct {
 	atomic_t sse_events;
 	atomic_t hibe;
 	atomic_t skdl;
+	atomic_t srep;
 	atomic_t xarm_failures;
 	atomic_t unhandled;
+	/* Failure counts that cover one bind: they start at 0 when it registers. */
+	struct sep_diag_bind_counts {
+		atomic_t sensor_bringup_failures;
+		atomic_t capture_frame_errors;
+	} bind;
 	atomic_t sleeps;
 	atomic_t sleeping;
+	/* SEP_DIAG_TRUSTED_*, with the refusal status above it. */
+	atomic_t trusted;
 
 	struct kernfs_node *keystore_kn;
 	struct kernfs_node *touchid_kn;
 } sep_diag;
+
+static void sep_diag_bind_counts_reset(struct sep_diag_bind_counts *counts)
+{
+	atomic_set(&counts->sensor_bringup_failures, 0);
+	atomic_set(&counts->capture_frame_errors, 0);
+}
+
+static ssize_t sep_diag_count_emit(char *buf, const atomic_t *count)
+{
+	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(count));
+}
 
 static DEFINE_SPINLOCK(sep_diag_kn_lock);
 
@@ -358,6 +378,9 @@ static ssize_t touchid_show(struct device *dev, struct device_attribute *attr,
 	case SEP_DIAG_TOUCHID_FAILED:
 		state = "failed";
 		break;
+	case SEP_DIAG_TOUCHID_ABSENT:
+		state = "absent";
+		break;
 	default:
 		state = "unknown";
 		break;
@@ -403,6 +426,9 @@ static ssize_t restore_show(struct device *dev, struct device_attribute *attr,
 		break;
 	case SEP_DIAG_RESTORE_UNPROVEN:
 		state = "unproven";
+		break;
+	case SEP_DIAG_RESTORE_REFUSED:
+		state = "refused";
 		break;
 	default:
 		state = "unknown";
@@ -686,6 +712,13 @@ static ssize_t skdl_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(skdl);
 
+static ssize_t srep_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sep_diag_offer_emit(buf, &sep_diag.srep);
+}
+static DEVICE_ATTR_RO(srep);
+
 static ssize_t xarm_failures_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
@@ -702,6 +735,22 @@ static ssize_t unhandled_messages_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(unhandled_messages);
 
+static ssize_t sensor_bringup_failures_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	return sep_diag_count_emit(buf, &sep_diag.bind.sensor_bringup_failures);
+}
+static DEVICE_ATTR_RO(sensor_bringup_failures);
+
+static ssize_t capture_frame_errors_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	return sep_diag_count_emit(buf, &sep_diag.bind.capture_frame_errors);
+}
+static DEVICE_ATTR_RO(capture_frame_errors);
+
 static ssize_t sleeps_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
@@ -716,6 +765,23 @@ static ssize_t sleep_show(struct device *dev, struct device_attribute *attr,
 			  atomic_read(&sep_diag.sleeping) ? "held" : "awake");
 }
 static DEVICE_ATTR_RO(sleep);
+
+static ssize_t trusted_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	int word = atomic_read(&sep_diag.trusted);
+
+	switch (word & 0xff) {
+	case SEP_DIAG_TRUSTED_READY:
+		return sysfs_emit(buf, "ready\n");
+	case SEP_DIAG_TRUSTED_REFUSED:
+		/* One word, so the status is the one this refusal stored. */
+		return sysfs_emit(buf, "refused %d\n", (s8)(word >> 8));
+	default:
+		return sysfs_emit(buf, "unknown\n");
+	}
+}
+static DEVICE_ATTR_RO(trusted);
 
 static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_abi.attr,
@@ -749,10 +815,14 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_sse_events.attr,
 	&dev_attr_hibe.attr,
 	&dev_attr_skdl.attr,
+	&dev_attr_srep.attr,
 	&dev_attr_xarm_failures.attr,
 	&dev_attr_unhandled_messages.attr,
+	&dev_attr_sensor_bringup_failures.attr,
+	&dev_attr_capture_frame_errors.attr,
 	&dev_attr_sleeps.attr,
 	&dev_attr_sleep.attr,
+	&dev_attr_trusted.attr,
 	NULL
 };
 
@@ -779,6 +849,14 @@ int sep_diag_register(struct device *dev, const char *profile,
 	sep_diag.sepos13 = sepos13;
 	sep_diag.xart = xart;
 	sep_diag.probe_ns = ktime_get_boottime_ns();
+	/* A refusal belongs to the bind that saw it. */
+	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
+	/* So do the failure counts: they are documented as counts since probe. */
+	sep_diag_bind_counts_reset(&sep_diag.bind);
+	/* And the attach and bring-up times and the key store's state. */
+	atomic64_set(&sep_diag.attach_ns, 0);
+	atomic64_set(&sep_diag.ready_ns, 0);
+	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
@@ -868,6 +946,9 @@ void sep_diag_set_offer(u8 endpoint, int state)
 	case SEP_DIAG_EP_SKDL:
 		atomic_set(&sep_diag.skdl, state);
 		break;
+	case SEP_DIAG_EP_SREP:
+		atomic_set(&sep_diag.srep, state);
+		break;
 	}
 }
 
@@ -879,6 +960,16 @@ unsigned int sep_diag_sse_event(void)
 unsigned int sep_diag_unhandled(void)
 {
 	return (unsigned int)atomic_inc_return(&sep_diag.unhandled);
+}
+
+unsigned int sep_diag_sensor_bringup_failed(void)
+{
+	return (unsigned int)atomic_inc_return(&sep_diag.bind.sensor_bringup_failures);
+}
+
+unsigned int sep_diag_capture_frame_error(void)
+{
+	return (unsigned int)atomic_inc_return(&sep_diag.bind.capture_frame_errors);
 }
 
 /* From the PM notifier (pm_shim.c), which runs its calls one at a time. */
@@ -986,6 +1077,15 @@ void sep_diag_set_bio_published(void)
 		sep_diag_notify_kn(&sep_diag.touchid_kn);
 }
 
+/* No sensor on this machine: /dev/sep-bio is never published this boot. */
+void sep_diag_set_touchid_absent(void)
+{
+	if (atomic_cmpxchg(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING,
+			   SEP_DIAG_TOUCHID_ABSENT) ==
+	    SEP_DIAG_TOUCHID_PENDING)
+		sep_diag_notify_kn(&sep_diag.touchid_kn);
+}
+
 void sep_diag_set_touchid(bool started)
 {
 	int state = started ? SEP_DIAG_TOUCHID_STARTED : SEP_DIAG_TOUCHID_FAILED;
@@ -1015,6 +1115,40 @@ void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
 	WRITE_ONCE(sep_diag.xart_guard_list, list_loaded);
 	atomic_set(&sep_diag.xart_refusals, 0);
 	atomic_set(&sep_diag.matching, matching);
+}
+
+void sep_diag_set_trusted_atomic(atomic_t *word, int state, int status)
+{
+	atomic_set(word, (state & 0xff) | ((u8)status << 8));
+}
+
+/*
+ * The latest answer wins: a success after a refusal (or the reverse) is what
+ * the next seal or unseal can expect.
+ */
+void sep_diag_set_trusted(int state, int status)
+{
+	sep_diag_set_trusted_atomic(&sep_diag.trusted, state, status);
+}
+
+/*
+ * A validated identity unlock (for example through /dev/sep-key) clears any
+ * stale refusal so a loader re-run probes again, while leaving "ready" tied
+ * to a working trusted-key unseal.
+ */
+void sep_diag_clear_trusted_refusal_atomic(atomic_t *word)
+{
+	int old = atomic_read(word);
+
+	while ((old & 0xff) == SEP_DIAG_TRUSTED_REFUSED) {
+		if (atomic_try_cmpxchg(word, &old, SEP_DIAG_TRUSTED_UNKNOWN))
+			break;
+	}
+}
+
+void sep_diag_clear_trusted_refusal(void)
+{
+	sep_diag_clear_trusted_refusal_atomic(&sep_diag.trusted);
 }
 
 /* With matching as the refusal leaves it. */
@@ -1051,3 +1185,8 @@ void sep_diag_bringup_ended(void)
 	    SEP_DIAG_TOUCHID_PENDING)
 		sep_diag_notify_kn(&sep_diag.touchid_kn);
 }
+
+/* CONFIG_KUNIT=y and the (bool) SEP test option; plain defined() so host tests can build the file. */
+#if defined(CONFIG_KUNIT) && defined(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "diag_shim_test.c"
+#endif

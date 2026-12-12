@@ -623,6 +623,9 @@ static const struct usb_device_id usb_quirk_list[] = {
 	/* Alcor Link AK9563 SC Reader used in 2022 Lenovo ThinkPads */
 	{ USB_DEVICE(0x2ce3, 0x9563), .driver_info = USB_QUIRK_NO_LPM },
 
+	/* Insta360 Link: allow audio to initialize after the webcam restarts. */
+	{ USB_DEVICE(0x2e1a, 0x4c01), .driver_info = USB_QUIRK_DELAY_INIT },
+
 	/* ezcap401 - BOS descriptor fetch hangs at SuperSpeed Plus */
 	{ USB_DEVICE(0x32ed, 0x0401), .driver_info = USB_QUIRK_NO_BOS },
 

@@ -24,6 +24,9 @@ properties:
       - const: apple,t8142-usb4-nhi
       - const: apple,t8152-usb4-nhi
       - const: apple,t6040-usb4-nhi
+      - items:
+          - const: apple,t6032-usb4-nhi
+          - const: apple,t6040-usb4-nhi
       - const: apple,t6050-usb4-nhi
       - items:
           - enum:

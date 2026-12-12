@@ -34,6 +34,24 @@ nvkm_therm_temp_get(struct nvkm_therm *therm)
 	return -ENODEV;
 }
 
+bool
+nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm)
+{
+	if (!therm)
+		return true;
+	if (therm->func->fan_hw_controlled)
+		return therm->func->fan_hw_controlled(therm);
+	return nvkm_pmu_fan_controlled(therm->subdev.device);
+}
+
+bool
+nvkm_therm_fan_degraded(struct nvkm_therm *therm)
+{
+	if (!therm || !therm->func->fan_degraded)
+		return false;
+	return therm->func->fan_degraded(therm);
+}
+
 static int
 nvkm_therm_update_trip(struct nvkm_therm *therm)
 {
@@ -88,11 +106,63 @@ nvkm_therm_compute_linear_duty(struct nvkm_therm *therm, u8 linear_min_temp,
 }
 
 static int
+nvkm_therm_eval_policy_duty(const struct nvbios_therm_fan *bios, int temp,
+			    int crit_temp, int *eff_temp)
+{
+	const struct nvbios_therm_fan_policy *p = &bios->policy;
+	int hyst = max_t(int, p->hysteresis, 1);
+	int eff, duty;
+
+	/* Sensor failure or critical over-temperature: fail safe to max duty. */
+	if (temp < 0)
+		return bios->max_duty;
+	if (crit_temp > 0 && temp >= crit_temp) {
+		*eff_temp = temp;
+		return bios->max_duty;
+	}
+
+	/*
+	 * Asymmetric hysteresis: heating updates effective temperature
+	 * immediately so fan spin-up is never delayed; cooling only steps down
+	 * once temperature drops by at least `hyst` deg C.
+	 */
+	if (*eff_temp < 0 || temp > *eff_temp)
+		*eff_temp = temp;
+	else if (temp <= *eff_temp - hyst)
+		*eff_temp = temp;
+
+	eff = *eff_temp;
+	if (eff <= p->temp_min) {
+		duty = p->pwm_min;
+	} else if (eff <= p->temp_mid) {
+		duty = p->pwm_min +
+		       DIV_ROUND_UP((eff - p->temp_min) *
+				    (p->pwm_mid - p->pwm_min),
+				    p->temp_mid - p->temp_min);
+	} else if (eff < p->temp_max) {
+		duty = p->pwm_mid +
+		       DIV_ROUND_UP((eff - p->temp_mid) *
+				    (p->pwm_max - p->pwm_mid),
+				    p->temp_max - p->temp_mid);
+	} else {
+		duty = p->pwm_max;
+	}
+
+	return clamp_t(int, duty, bios->min_duty, bios->max_duty);
+}
+
+static int
 nvkm_therm_update_linear(struct nvkm_therm *therm)
 {
-	u8  min = therm->fan->bios.linear_min_temp;
-	u8  max = therm->fan->bios.linear_max_temp;
-	return nvkm_therm_compute_linear_duty(therm, min, max);
+	if (therm->fan->bios.policy.valid)
+		return nvkm_therm_eval_policy_duty(&therm->fan->bios,
+						   therm->func->temp_get(therm),
+						   therm->bios_sensor.thrs_critical.temp,
+						   &therm->last_eff_temp);
+
+	return nvkm_therm_compute_linear_duty(therm,
+					      therm->fan->bios.linear_min_temp,
+					      therm->fan->bios.linear_max_temp);
 }
 
 static int
@@ -150,13 +220,29 @@ nvkm_therm_update(struct nvkm_therm *therm, int mode)
 		poll = false;
 	}
 
-	if (poll)
-		nvkm_timer_alarm(tmr, 1000000000ULL, &therm->alarm);
+	if (poll) {
+		u64 poll_ns = 1000000000ULL;
+
+		if (therm->fan->bios.policy.valid &&
+		    therm->fan->bios.policy.sampling_ms)
+			poll_ns = (u64)clamp_t(u32,
+					       therm->fan->bios.policy.sampling_ms,
+					       200, 1000) * 1000000ULL;
+		nvkm_timer_alarm(tmr, poll_ns, &therm->alarm);
+	}
 	spin_unlock_irqrestore(&therm->lock, flags);
 
 	if (duty >= 0) {
+		int ret;
+
 		nvkm_debug(subdev, "FAN target request: %d%%\n", duty);
-		nvkm_therm_fan_set(therm, immd, duty);
+		ret = nvkm_therm_fan_set(therm, immd, duty);
+		if (ret == -EACCES || ret == -EROFS) {
+			spin_lock_irqsave(&therm->lock, flags);
+			nvkm_timer_alarm(tmr, 0, &therm->alarm);
+			therm->mode = NVKM_THERM_CTRL_NONE;
+			spin_unlock_irqrestore(&therm->lock, flags);
+		}
 	}
 }
 
@@ -185,16 +271,15 @@ int
 nvkm_therm_fan_mode(struct nvkm_therm *therm, int mode)
 {
 	struct nvkm_subdev *subdev = &therm->subdev;
-	struct nvkm_device *device = subdev->device;
 	static const char *name[] = {
 		"disabled",
 		"manual",
 		"automatic"
 	};
 
-	/* The default PPWR ucode on fermi interferes with fan management */
+	/* Firmware/hardware fan controllers interfere with SW fan management. */
 	if ((mode >= ARRAY_SIZE(name)) ||
-	    (mode != NVKM_THERM_CTRL_NONE && nvkm_pmu_fan_controlled(device)))
+	    (mode != NVKM_THERM_CTRL_NONE && nvkm_therm_fan_hw_controlled(therm)))
 		return -EINVAL;
 
 	/* do not allow automatic fan management if the thermal sensor is
@@ -420,11 +505,20 @@ nvkm_therm = {
 	.intr = nvkm_therm_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_therm_nointr = {
+	.dtor = nvkm_therm_dtor,
+	.oneinit = nvkm_therm_oneinit,
+	.init = nvkm_therm_init,
+	.fini = nvkm_therm_fini,
+};
+
 void
 nvkm_therm_ctor(struct nvkm_therm *therm, struct nvkm_device *device, enum nvkm_subdev_type type,
 		int inst, const struct nvkm_therm_func *func)
 {
-	nvkm_subdev_ctor(&nvkm_therm, device, type, inst, &therm->subdev);
+	nvkm_subdev_ctor(func->intr ? &nvkm_therm : &nvkm_therm_nointr,
+			 device, type, inst, &therm->subdev);
 	therm->func = func;
 
 	nvkm_alarm_init(&therm->alarm, nvkm_therm_alarm);
@@ -436,6 +530,7 @@ nvkm_therm_ctor(struct nvkm_therm *therm, struct nvkm_device *device, enum nvkm_
 	therm->attr_get = nvkm_therm_attr_get;
 	therm->attr_set = nvkm_therm_attr_set;
 	therm->mode = therm->suspend = -1; /* undefined */
+	therm->last_eff_temp = -1;
 
 	therm->clkgating_enabled = nvkm_boolopt(device->cfgopt,
 						"NvPmEnableGating", false);

@@ -33,8 +33,8 @@
 		atcphy4 = &atc4_phy;
 		atcphy5 = &atc1_phy_die1;
 		/* Aura's ACIO tunable copy fills rear port 4's router (/arm-io/acio3) through these. */
-		usb4-3-acio = &usb4_3_acio;
-		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-acio = &acio3;
+		usb4-3-nhi = &acio3_nhi;
 		/* asahi-bless and the boot loader's dt_set_nvram find the partition by this alias */
 		nvram = &nvram;
 	};
@@ -228,35 +228,7 @@
 	status = "okay";
 };
 
-/*
- * The Studio's DC input. PSTR and PDTR read 0 on the Studio; PD0R is its DC input (36.5 W at an
- * idle desktop).
- */
-&smc_hwmon {
-	power-PD0R {
-		apple,key-id = "PD0R";
-		label = "DC Input Power";
-	};
-};
-
-#include "hwmon-fan-dual.dtsi"
-
-/*
- * The Studio's SMC has F0Ac/F0Mn/F0Mx/F0Tg and F1*, but its mode keys are F0md/F1md (ui8, flags 0xd0:
- * readable, writable, a function key), not the F0Md/F1Md the dtsi names; with the dtsi's names fan
- * creation failed on the missing key. With the real keys the fans can be set by the kernel's
- * thermal policy (the M5 GPU governor, through macsmc_hwmon_fans_request()). No
- * apple,fan-manual-control: userspace still only reads them.
- */
-&smc_hwmon {
-	fan-F0Ac {
-		apple,fan-mode = "F0md";
-	};
-
-	fan-F1Ac {
-		apple,fan-mode = "F1md";
-	};
-};
+#include "t6050-j775-hwmon.dtsi"
 
 /*
  * The boot NOR's NVRAM: the loader fills the partition from ADT /arm-io/qspi/spinor/anvram reg
@@ -435,7 +407,7 @@
 	};
 };
 
-&usb4_3_acio {
+&acio3 {
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -506,9 +478,22 @@
 };
 
 #define T6050_J775D
+/* ADT /arm-io/acio0 and acio1: rear ports 1 and 2's USB4/Thunderbolt routers (end of file) */
+#define T6050_ATC0_USB4_ROUTER
+#define T6050_ATC1_USB4_ROUTER
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * The Mac Studio has no Touch ID sensor (ADT has no spi2/mesa node);
+ * run the SEP without biometrics for hwrng and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
 
 /*
  * The other three die-0 external display engines (dcpext1..3). The shared
@@ -543,3 +528,37 @@
 };
 
 #include "t6050-j775d-gpu.dtsi"
+
+/*
+ * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
+ * the debug port) itself, as on the Mac mini (J873s). The J775d ADT's acio0-3, acio-cpu0-3,
+ * dart-acio0-3 and apciec0-3 have the J775c's interrupts, and the T6050 boards' router, NHI, DART
+ * and tunnel tunables and host DROM body are the same on every board checked. Rear port 1's PHY
+ * gets its tables from the boot loader on a normal boot (aura#574). The CIO RX_TOP values are not
+ * in hand for this board and are left unset. Rear port 3's router waits for aura's dcpext0
+ * display handoff, which enables that port's USB chain; rear port 4's (acio3, hpm3) for its own
+ * port check.
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+
+&atc0_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+&atc1_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

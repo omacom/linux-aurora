@@ -1022,6 +1022,8 @@ static void drm_sched_free_job_work(struct work_struct *w)
  *
  * @w: run job work
  */
+#define DRM_SCHED_RUN_JOB_BUDGET 32
+
 static void drm_sched_run_job_work(struct work_struct *w)
 {
 	struct drm_gpu_scheduler *sched =
@@ -1030,54 +1032,61 @@ static void drm_sched_run_job_work(struct work_struct *w)
 	struct dma_fence *fence;
 	struct drm_sched_fence *s_fence;
 	struct drm_sched_job *sched_job;
-	int r;
+	int r, budget;
 
-	/* Find entity with a ready job */
-	entity = drm_sched_select_entity(sched);
-	if (!entity) {
+	for (budget = 0; budget < DRM_SCHED_RUN_JOB_BUDGET; budget++) {
+		if (drm_sched_is_stopped(sched))
+			return;
+
+		/* Find entity with a ready job */
+		entity = drm_sched_select_entity(sched);
+		if (!entity) {
+			/*
+			 * Either no more work to do, or the next ready job needs more
+			 * credits than the scheduler has currently available.
+			 */
+			return;
+		}
+
+		sched_job = drm_sched_entity_pop_job(entity);
+		if (!sched_job) {
+			complete_all(&entity->entity_idle);
+			continue;
+		}
+
+		s_fence = sched_job->s_fence;
+
+		atomic_add(sched_job->credits, &sched->credit_count);
+		drm_sched_job_begin(sched_job);
+
+		trace_drm_sched_job_run(sched_job, entity);
 		/*
-		 * Either no more work to do, or the next ready job needs more
-		 * credits than the scheduler has currently available.
+		 * The run_job() callback must by definition return a fence whose
+		 * refcount has been incremented for the scheduler already.
 		 */
-		return;
-	}
-
-	sched_job = drm_sched_entity_pop_job(entity);
-	if (!sched_job) {
+		fence = sched->ops->run_job(sched_job);
 		complete_all(&entity->entity_idle);
-		drm_sched_run_job_queue(sched);
-		return;
+		drm_sched_fence_scheduled(s_fence, fence);
+
+		if (!IS_ERR_OR_NULL(fence)) {
+			r = dma_fence_add_callback(fence, &sched_job->cb,
+						   drm_sched_job_done_cb);
+			if (r == -ENOENT)
+				drm_sched_job_done(sched_job, fence->error);
+			else if (r)
+				DRM_DEV_ERROR(sched->dev, "fence add callback failed (%d)\n", r);
+
+			dma_fence_put(fence);
+		} else {
+			drm_sched_job_done(sched_job, IS_ERR(fence) ?
+					   PTR_ERR(fence) : 0);
+		}
+
+		wake_up(&sched->job_scheduled);
+		if (need_resched())
+			break;
 	}
 
-	s_fence = sched_job->s_fence;
-
-	atomic_add(sched_job->credits, &sched->credit_count);
-	drm_sched_job_begin(sched_job);
-
-	trace_drm_sched_job_run(sched_job, entity);
-	/*
-	 * The run_job() callback must by definition return a fence whose
-	 * refcount has been incremented for the scheduler already.
-	 */
-	fence = sched->ops->run_job(sched_job);
-	complete_all(&entity->entity_idle);
-	drm_sched_fence_scheduled(s_fence, fence);
-
-	if (!IS_ERR_OR_NULL(fence)) {
-		r = dma_fence_add_callback(fence, &sched_job->cb,
-					   drm_sched_job_done_cb);
-		if (r == -ENOENT)
-			drm_sched_job_done(sched_job, fence->error);
-		else if (r)
-			DRM_DEV_ERROR(sched->dev, "fence add callback failed (%d)\n", r);
-
-		dma_fence_put(fence);
-	} else {
-		drm_sched_job_done(sched_job, IS_ERR(fence) ?
-				   PTR_ERR(fence) : 0);
-	}
-
-	wake_up(&sched->job_scheduled);
 	drm_sched_run_job_queue(sched);
 }
 

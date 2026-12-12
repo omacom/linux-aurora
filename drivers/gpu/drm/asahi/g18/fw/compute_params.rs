@@ -13,8 +13,7 @@ pub(crate) const COMPUTE_DESCRIPTOR_SIZE: usize = 0x4000;
 /// Registers a kick with no SCS scratch request emits.
 pub(crate) const COMPUTE_REGISTER_COUNT: usize = 40;
 /// One more slot for the SCS enable register `generateCLRegisterListG16Common`
-/// PREPENDS when the descriptor carries a non-zero scratch request
-/// (mac17p `0xfffffe0008a5fa90`..`0xfffffe0008a5fac8`).
+/// PREPENDS when the descriptor carries a non-zero scratch request.
 pub(crate) const COMPUTE_REGISTER_MAX: usize = COMPUTE_REGISTER_COUNT + 1;
 pub(crate) const COMPUTE_REGISTER_CAPACITY: usize = 128;
 pub(crate) const COMPUTE_REGISTER_SIZE: usize = 0x0c;
@@ -35,8 +34,7 @@ pub(crate) const COMPUTE_EVENT: usize = 0x6c00;
 /// Storage for the tag-14 `KsmKickQueueAddKicks` channel command.
 ///
 /// Native allocates this record from a firmware-owned pool
-/// (`AGXFirmware::requestChannelCommandKSMKickQueueAddKicks`,
-/// mac17p `0xfffffe0008a2d664`). Linux keeps one retained slot per queue graph,
+/// (`AGXFirmware::requestChannelCommandKSMKickQueueAddKicks`). Linux keeps one retained slot per queue graph,
 /// placed after the tag-16 window exactly as tags 15 and 16 are placed after the
 /// command-pointer ring. A000 `0xfffffc0000011710` cache-invalidates `0x18`
 /// bytes of the record before reading it, so the reserved window is zeroed as a
@@ -296,10 +294,10 @@ pub(crate) struct ScsRequestRegisters {
     /// 0x107a1: window and enable, or the disabled constant.
     pub(crate) window_word: u64,
     /// `AGXCLCommandDescriptor+0x5c8`, which `processComputeSetup` sets to
-    /// `pages != 0` (mac17p `0xfffffe0008a07ab8`..`0xfffffe0008a07ac0`).
+    /// `pages != 0`.
     /// `generateCLRegisterListG16Common` branches on it twice: once to prepend
-    /// register `0x17d9 = 1` (`0xfffffe0008a5fa90`) and once to choose the
-    /// 0x107a0 value (`0xfffffe0008a60280`).  The three request registers alone
+    /// register `0x17d9 = 1` and once to choose the
+    /// 0x107a0 value.  The three request registers alone
     /// do NOT tell the two arms apart, so carry the flag rather than inferring
     /// it from a value.
     pub(crate) enabled: bool,
@@ -481,27 +479,26 @@ pub(crate) fn build_compute_registers_with_scs(
         // times from the same accelerator constant, so the two emissions are
         // always equal; this driver's 0x132 was not:
         //
-        //   first emission  `0xfffffe0008a6030c`: reads
+        //   first emission : reads
         //     `AGXCLCommandDescriptor+0x548` and emits
         //     `CL[0x548] ? 0x0040_0020 | CL[0x548] << 32
-        //                : 0x0000_0060_0040_0020` (`0xfffffe0008a6032c`);
-        //   second emission `0xfffffe0008a60b4c`: reads the accelerator fields
+        //                : 0x0000_0060_0040_0020`;
+        //   second emission: reads the accelerator fields
         //     directly -- `accel[0x10790] ? (u32)accel[0x10790]
         //                                 : accel[0x10778]` -- and applies the
-        //     identical expression (`0xfffffe0008a60b7c`).
+        //     identical expression.
         //
         // `CL+0x548` is seeded from `AGXUMADataRec+0x88`
-        // (`AGXCLCommandDescriptor::prepare`, `0xfffffe00089fb85c`), which
+        // (`AGXCLCommandDescriptor::prepare`), which
         // `AGXUSCPrivMemPoolUMA::allocatePagesEnd` fills with that same
-        // `accel[0x10790] ?: accel[0x10778]` (`0xfffffe0008aa7688`..
-        // `0xfffffe0008aa76a0`).
+        // `accel[0x10790] ?: accel[0x10778]`.
         //
         // For G17P that constant is 0x60: `AGXAcceleratorG16::configureDevice`
         // stores `accel[0x10778] = 0x60` unconditionally
-        // (`0xfffffe0008a55688`: `mov w8, #0x60`; `0xfffffe0008a5568c`:
+        // (`mov w8, #0x60`;
         // `str w8, [x21, #0x1b8]`, x21 = accel+0x105c0), and
         // `AGXAcceleratorG17P::configureDevice` calls it as its first
-        // instruction (`0xfffffe0008a64df8`).  Nothing in com.apple.AGXG17P
+        // instruction.  Nothing in com.apple.AGXG17P
         // writes `accel[0x10790]`, so the `?:` selects `accel[0x10778]`, and
         // Apple's own zero-source fallback constant in the same expression is
         // literally `0x60` -- the two agree.  The render lists already emit
@@ -528,14 +525,14 @@ pub(crate) fn build_compute_registers_with_scs(
     // `generateCLRegisterListG16Common` writes its first register list entry
     // at buffer offset 0 only when `AGXCLCommandDescriptor+0x5c8` is clear.
     // When it is set the first entry is `0x17d9 = 1` and everything else moves
-    // up by one 12-byte entry (mac17p `0xfffffe0008a5fa90` takes the branch,
-    // `0xfffffe0008a5faa0` ORs the selector `0x17d9` into the entry word,
-    // `0xfffffe0008a5fab0` stores the value 1, `0xfffffe0008a5fac4` sets the
+    // up by one 12-byte entry (it takes the branch,
+    // ORs the selector `0x17d9` into the entry word,
+    // stores the value 1, sets the
     // cursor to 12 so `0x1a510` lands at entry 1; the clear arm at
-    // `0xfffffe0008a5facc` sets the cursor to 0 instead).  The TA and 3D list
+    // sets the cursor to 0 instead).  The TA and 3D list
     // builders do the same thing with the same selector and value, each gated
-    // on its own descriptor flag (`0xfffffe0008a585b8` on TA `+0x598`,
-    // `0xfffffe0008a5a84c` on 3D `+0xb70`).
+    // on its own descriptor flag (on TA `+0x598`,
+    // on 3D `+0xb70`).
     //
     // This driver had never emitted `0x17d9`, which is the only difference
     // left between its `g17p_compute_scs_pages=1` program and the kext's: that
@@ -1042,7 +1039,7 @@ pub(crate) fn build_compute_descriptor(
     // The count word follows the program, which grows by one entry when the
     // kick carries an SCS request -- exactly as the kext's own
     // `[sp,#0x58]`/`[sp,#0x5a]` byte-size and entry-count pair does
-    // (`0xfffffe0008a5fab4` seeds them with 12 and 1 on the request arm).
+    // (it seeds them with 12 and 1 on the request arm).
     put_u32(
         raw,
         COMPUTE_PRIMARY_COUNT,
@@ -1229,8 +1226,8 @@ mod tests {
     #[test]
     fn both_0xa599_emissions_carry_the_same_accelerator_constant() {
         // `generateCLRegisterListG16Common` reads one accelerator quantity for
-        // both 0xa598 emissions (`0xfffffe0008a6030c` through
-        // `AGXCLCommandDescriptor+0x548`, and `0xfffffe0008a60b4c` straight
+        // both 0xa598 emissions (one through
+        // `AGXCLCommandDescriptor+0x548`, and straight
         // from `accel[0x10790] ?: accel[0x10778]`), so they cannot disagree.
         // This driver's two writes did; the first carried 0x132.
         let program = build_compute_registers(register_parameters()).unwrap();
@@ -1238,7 +1235,7 @@ mod tests {
         let second = register_value(program.as_slice(), 0x0a599, 1);
         assert_eq!(first, second);
         // 0x60 is `AGXAcceleratorG16::configureDevice`'s
-        // `accel[0x10778] = 0x60` (`0xfffffe0008a5568c`), and also the kext's
+        // `accel[0x10778] = 0x60`, and also the kext's
         // own zero-source fallback constant in the same expression.
         assert_eq!(first, 0x0000_0060_0040_0020);
     }
@@ -1252,7 +1249,7 @@ mod tests {
         assert_eq!(program.len(), COMPUTE_REGISTER_MAX);
         // Entry 0 is the enable register, and the historical program follows
         // it unchanged -- the kext moves its cursor to 12 before writing
-        // 0x1a510 (`0xfffffe0008a5fac4`).
+        // 0x1a510.
         assert_eq!(program.as_slice()[0], ComputeRegister::new(0x17d9, 1));
         assert_eq!(
             program.as_slice()[1],

@@ -52,10 +52,27 @@
 			apple,boost-bit = <2>;
 		};
 
+		/*
+		 * Hold the SoC rail at its highest state (3) while media
+		 * engines run; nothing else raises the rail during
+		 * decode/encode.
+		 */
+		pmc_soc_max: floor-soc-max {
+			label = "soc-max";
+			#power-domain-cells = <0>;
+			apple,rail = <1>;
+			apple,level = <3>;
+		};
+
 		clpc: performance-controller@3 {
 			compatible = "apple,t8132-clpc";
 			reg = <3>;
 			apple,gpu-power-state = <&ps_gfx>;
+			apple,gpu-busy-memory-states = <1 2 4 5>, <0 0 0 3>;
+			apple,gpu-busy-permille = <160 500 800>;
+			/* Per-cluster CPM keep-alive registers (E-cluster, P-cluster). */
+			apple,cpg-keepalive-regs = /bits/ 64 <0x210e402f0 0x8
+							      0x211e402f0 0x8>;
 		};
 	};
 };

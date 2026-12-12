@@ -291,6 +291,22 @@ static const struct midr_range apple_cpus[] = {
 	{},
 };
 
+/*
+ * Apple cores that take the IMPDEF PMUv3 traps as M1/M2 do, but that aren't
+ * in apple_cpus, which also turns on the vGIC SEIS workaround.
+ */
+static const struct midr_range apple_impdef_pmuv3_cpus[] = {
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_P),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_P),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6031_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6031_P),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_P),
+	{},
+};
+
 static bool has_impdef_pmuv3(const struct arm64_cpu_capabilities *entry, int scope)
 {
 	u64 dfr0 = read_sanitised_ftr_reg(SYS_ID_AA64DFR0_EL1);
@@ -304,7 +320,8 @@ static bool has_impdef_pmuv3(const struct arm64_cpu_capabilities *entry, int sco
 	if (pmuver != ID_AA64DFR0_EL1_PMUVer_IMP_DEF)
 		return false;
 
-	return is_midr_in_range_list(apple_cpus);
+	return is_midr_in_range_list(apple_cpus) ||
+	       is_midr_in_range_list(apple_impdef_pmuv3_cpus);
 }
 
 /*
@@ -312,6 +329,8 @@ static bool has_impdef_pmuv3(const struct arm64_cpu_capabilities *entry, int sco
  * that list also turns on the IMPDEF PMUv3 traps, unverified here.
  */
 static const struct midr_range apple_broken_seis_cpus[] = {
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_E),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_E),
@@ -320,6 +339,10 @@ static const struct midr_range apple_broken_seis_cpus[] = {
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T8142_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_064),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_065),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_068),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_069),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06C),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06D),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_E),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_P),
 	{},
@@ -333,7 +356,7 @@ static bool has_broken_gic_v3_seis(const struct arm64_cpu_capabilities *entry, i
 		(read_sysreg_s(SYS_ICH_VTR_EL2) & ICH_VTR_EL2_SEIS));
 }
 
-static void cpu_enable_impdef_pmuv3_traps(const struct arm64_cpu_capabilities *__unused)
+void cpu_enable_impdef_pmuv3_traps(const struct arm64_cpu_capabilities *__unused)
 {
 	sysreg_clear_set_s(SYS_HACR_EL2, 0, BIT(56));
 }

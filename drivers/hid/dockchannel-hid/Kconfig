@@ -4,7 +4,7 @@ menu "DockChannel HID support"
 
 config HID_DOCKCHANNEL
 	tristate "HID over DockChannel transport layer for Apple Silicon SoCs"
-	depends on APPLE_DOCKCHANNEL && APPLE_RTKIT_HELPER && INPUT && OF && HID
+	depends on APPLE_DOCKCHANNEL && APPLE_RTKIT && APPLE_RTKIT_HELPER && INPUT && OF && HID
 	depends on MFD_MACSMC || !MFD_MACSMC
 	help
 	  Say Y here if you use an M2 or later Apple Silicon based laptop.

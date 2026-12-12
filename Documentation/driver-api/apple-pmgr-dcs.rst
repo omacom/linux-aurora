@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 Apple T600x DCS bandwidth votes
-==============================
+===============================
 
 The PMGR miscellaneous driver can provide one shared interconnect path for
 host-owned T600x DCS. Every client describes the path ``<&pmgr_misc 0>`` to
@@ -41,7 +41,7 @@ interface neither starts PMP nor reclaims a controller from running firmware.
 No module parameter supplies bandwidth data or changes ownership.
 
 Qualification before adding a board table
-----------------------------------------
+-----------------------------------------
 
 No board table is supplied here. A DRAM transfer-rate estimate or a PMP
 policy threshold does not establish sustainable client bandwidth. Before

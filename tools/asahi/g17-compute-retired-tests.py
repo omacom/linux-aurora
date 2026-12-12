@@ -167,7 +167,19 @@ impl Drop for Binding {
         log(format!("binding {}", self.0));
     }
 }
-mod compute { pub(super) use super::{Binding, Queue}; }
+mod compute { pub(super) use super::{Binding, Queue, Vacated}; }
+/// The backing a never-published queue gives back to its owner.
+struct Vacated(u8);
+impl Vacated {
+    fn drop_aliases(&mut self) {
+        assert!(!locked(), "aliases of qid {} dropped under the device mutex", self.0);
+    }
+}
+impl Drop for Vacated {
+    fn drop(&mut self) {
+        assert!(!locked(), "backing of qid {} freed under the device mutex", self.0);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Rollback { Cancel, Displace, Keep, Fail }
@@ -182,6 +194,7 @@ struct Queue {
 }
 impl Queue {
     fn owner(&self) -> Option<u64> { self.owner }
+    fn take_backing(&mut self) -> Vacated { Vacated(self.qid) }
     fn is_primary(&self) -> bool { self.primary }
     fn active_len(&self) -> u32 { self.active }
     fn has_replays(&self) -> bool { false }
@@ -260,6 +273,7 @@ impl Admission {
 
 struct Registry {
     compute: KVec<Option<ComputeEntry>>,
+    compute_occupied_mask: u128,
     identities: Identities,
     qids: Qids,
     admission: Admission,
@@ -270,6 +284,9 @@ impl Registry {
         if error == ENOSPC { EAGAIN } else { error }
     }
     fn note_build_room(&mut self) {}
+    fn keep_returned(&mut self, vacated: &mut Vacated) {
+        assert!(locked(), "backing of qid {} kept off the device mutex", vacated.0);
+    }
 ''' + '\n'.join([drain, rollback, reserve, reserved, cancel]) + r'''
 }
 
@@ -324,6 +341,7 @@ fn backend(channels: &[(Rollback, u32, bool)]) -> Backend {
         compute.push(None);
     }
     let queues = Registry {
+        compute_occupied_mask: compute.iter().enumerate().fold(0u128, |m, (i, e)| if e.is_some() { m | (1u128 << i) } else { m }),
         compute,
         identities: Identities(100),
         qids: Qids { next: 40, cancelled: Vec::new(), refuse: None },

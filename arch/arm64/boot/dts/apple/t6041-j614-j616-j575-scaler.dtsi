@@ -10,7 +10,6 @@
 		#reset-cells = <0>;
 		label = "msr0";
 		power-domains = <&ps_fab5_soc>;
-		status = "disabled";
 	};
 };
 
@@ -22,7 +21,6 @@
 		#reset-cells = <0>;
 		label = "msr0_ase_core";
 		power-domains = <&ps_msr0>;
-		status = "disabled";
 	};
 };
 
@@ -35,7 +33,6 @@
 		#reset-cells = <0>;
 		label = "msr1";
 		power-domains = <&ps_fab6_soc>;
-		status = "disabled";
 	};
 
 	ps_msr1_ase_core: power-controller@3b8 {
@@ -45,7 +42,6 @@
 		#reset-cells = <0>;
 		label = "msr1_ase_core";
 		power-domains = <&ps_msr1>;
-		status = "disabled";
 	};
 };
 
@@ -58,7 +54,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1548 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr0_dart>;
-		status = "disabled";
 	};
 
 	scaler1_dart: iommu@587260000 {
@@ -69,7 +64,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1554 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr1_dart>;
-		status = "disabled";
 	};
 
 	scaler0: scaler@521000000 {
@@ -85,7 +79,6 @@
 		resets = <&ps_msr0>;
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
 		clocks = <&max_scaler_clocks 417>;
-		status = "disabled";
 	};
 
 	scaler1: scaler@587000000 {
@@ -101,7 +94,6 @@
 		resets = <&ps_msr1>;
 		iommus = <&scaler1_dart 0>, <&scaler1_dart 1>;
 		clocks = <&max_scaler_clocks 418>;
-		status = "disabled";
 	};
 
 	max_scaler_clocks: clock-controller@502800000 {
@@ -171,6 +163,7 @@
 		      <0x5 0x022a0000 0x0 0x4000>;
 		#clock-cells = <1>;
 		apple,pmgr = <&pmgr>;
+		/* No Linux clock provider driver yet; enabling defers scalers. */
 		status = "disabled";
 	};
 };

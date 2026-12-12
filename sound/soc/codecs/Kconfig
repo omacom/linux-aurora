@@ -1005,8 +1005,9 @@ config SND_SOC_CS42L42_TEST
 	help
 	  This builds KUnit tests for the clock switching that the
 	  Cirrus Logic cs42l42 codec driver does when a stream is
-	  muted or unmuted, including PCM resume refusal and prepare recovery.
-	  These tests use built-in ALSA/ASoC entry points.
+	  muted or unmuted, including the unmute that a card resume holds
+	  until the host has triggered the stream again. These tests use
+	  built-in ALSA/ASoC entry points.
 
 	  For more information on KUnit and unit tests in general,
 	  please refer to the KUnit documentation in
@@ -1067,9 +1068,12 @@ config SND_SOC_CS42L84_TEST
 	help
 	  This builds KUnit tests for the clock switching that the
 	  Cirrus Logic cs42l84 codec driver does when a stream is
-	  muted or unmuted, and for how it writes its registers back
-	  after a firmware sleep. The tests are built into the cs42l84
-	  driver and run when it is loaded.
+	  muted or unmuted, for how it writes its registers back after
+	  a firmware sleep, for how it holds back headset remote
+	  buttons until the plug has stayed in, for how it finds
+	  which headset pin carries the microphone, and for its DCID
+	  headphone load measurement path. The tests are built into
+	  the cs42l84 driver and run when it is loaded.
 
 	  For more information on KUnit and unit tests in general,
 	  please refer to the KUnit documentation in

@@ -99,12 +99,22 @@ properties:
       - items:
           - const: apple,t8112-pciec
           - const: apple,t8103-pciec
+      - items:
+          - const: apple,t8122-pciec
+          - const: apple,t8103-pciec
       - const: apple,t6000-pciec
       - const: apple,t6050-pciec
       - const: apple,t8142-pciec
       - const: apple,t8152-pciec
       - items:
           - const: apple,t8132-pciec
+          - const: apple,t8122-pciec
+          - const: apple,t8103-pciec
+      - description:
+          T6032, whose bridges have the T8122 register windows and the
+          T6040 interrupt set
+        items:
+          - const: apple,t6032-pciec
           - const: apple,t8122-pciec
           - const: apple,t8103-pciec
       - const: apple,t6040-pciec
@@ -273,6 +283,13 @@ patternProperties:
           the port needs no PERST# line. A T6050 port that also names
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
+
+      apple,no-refclk-gating:
+        type: boolean
+        description:
+          Do not enable dynamic REFCLK gating on this root port. Set when the
+          endpoint requires a continuously running reference clock (matching
+          the ADT no-refclk-gating property).
 
       apple,tunable:
         $ref: '#/$defs/tunable'
@@ -492,10 +509,31 @@ allOf:
         compatible:
           contains:
             const: apple,t6020-pcie
+          not:
+            contains:
+              const: apple,t6020-pcie-ge
     then:
       properties:
         reg-names:
           minItems: 10
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6020-pcie-ge
+    then:
+      properties:
+        reg:
+          maxItems: 5
+        reg-names:
+          items:
+            - const: config
+            - const: rc
+            - const: port0
+            - const: phy0
+            - const: ltssm0
+        interrupts:
+          maxItems: 1
   - if:
       properties:
         compatible:
@@ -534,6 +572,15 @@ allOf:
                 - const: port0
                 - const: fabric
                 - const: debug
+                - const: ltssm
+                - const: oe-fabric
+                - const: intr2axi
+            - items:
+                - const: config
+                - const: rc
+                - const: port0
+                - const: fabric
+                - const: debug
                 - const: ioa
                 - const: ltssm
                 - const: intr2axi
@@ -556,8 +603,40 @@ allOf:
         - if:
             properties:
               compatible:
+                items:
+                  - const: apple,t8122-pciec
+                  - const: apple,t8103-pciec
+          then:
+            properties:
+              reg:
+                minItems: 8
+                maxItems: 8
+              reg-names:
+                items:
+                  - const: config
+                  - const: rc
+                  - const: port0
+                  - const: fabric
+                  - const: debug
+                  - const: ltssm
+                  - const: oe-fabric
+                  - const: intr2axi
+              apple,msi-vector-base:
+                description:
+                  The bridge's 32-vector slice of the shared MSI window,
+                  after the internal host's vectors 0..31. T8122 bridges
+                  name it; T6030 bridges, which share this compatible, are
+                  still described with the whole window.
+                minimum: 32
+                maximum: 224
+                multipleOf: 32
+        - if:
+            properties:
+              compatible:
                 contains:
-                  const: apple,t6040-pciec
+                  enum:
+                    - apple,t6032-pciec
+                    - apple,t6040-pciec
           then:
             properties:
               reg:
@@ -669,7 +748,7 @@ allOf:
                   properties:
                     reg:
                       minItems: 4
-                      maxItems: 9
+                      maxItems: 11
                     reg-names:
                       oneOf:
                         - minItems: 4
@@ -683,14 +762,21 @@ allOf:
                             - const: clkgen
                             - const: phy-block
                             - const: phy-ip
-                        # A board that uses the third port lists it instead.
-                        - items:
+                        # A board that uses the third port lists it before the
+                        # shared windows.
+                        - minItems: 6
+                          items:
                             - const: config
                             - const: rc
                             - const: port0
                             - const: phy0
                             - const: port2
                             - const: phy2
+                            - const: axi2af
+                            - const: cio3pll
+                            - const: clkgen
+                            - const: phy-block
+                            - const: phy-ip
                     interrupts:
                       maxItems: 3
                 else:
@@ -698,12 +784,12 @@ allOf:
                     properties:
                       compatible:
                         contains:
-                          const: apple,t6041-pcie
+                          const: apple,t6030-pcie
                   then:
                     properties:
                       reg:
                         minItems: 10
-                        maxItems: 15
+                        maxItems: 19
                       reg-names:
                         minItems: 10
                         items:
@@ -720,25 +806,89 @@ allOf:
                           - const: axi2af
                           - const: cio3pll
                           - const: clkgen
-                          - const: phy-block
+                          - const: phy-common
+                          - const: phy-shared
                           - const: phy-ip
+                          - const: intr2axi0
+                          - const: intr2axi1
+                          - const: phy-block
                   else:
-                    properties:
-                      reg:
-                        maxItems: 10
-                      reg-names:
-                        minItems: 3
-                        items:
-                          - const: config
-                          - const: rc
-                          - const: port0
-                          - const: port1
-                          - const: port2
-                          - const: port3
-                          - const: phy0
-                          - const: phy1
-                          - const: phy2
-                          - const: phy3
+                    if:
+                      properties:
+                        compatible:
+                          contains:
+                            const: apple,t6041-pcie
+                    then:
+                      properties:
+                        reg:
+                          minItems: 10
+                          maxItems: 15
+                        reg-names:
+                          minItems: 10
+                          items:
+                            - const: config
+                            - const: rc
+                            - const: port0
+                            - const: port1
+                            - const: port2
+                            - const: port3
+                            - const: phy0
+                            - const: phy1
+                            - const: phy2
+                            - const: phy3
+                            - const: axi2af
+                            - const: cio3pll
+                            - const: clkgen
+                            - const: phy-block
+                            - const: phy-ip
+                    else:
+                      if:
+                        properties:
+                          compatible:
+                            contains:
+                              const: apple,pcie
+                      then:
+                        properties:
+                          reg:
+                            minItems: 3
+                            maxItems: 7
+                          reg-names:
+                            minItems: 3
+                            items:
+                              - const: config
+                              - const: rc
+                              - const: port0
+                              - const: port1
+                              - const: port2
+                              - const: port3
+                              - const: axi2af
+                      else:
+                        if:
+                          properties:
+                            compatible:
+                              contains:
+                                const: apple,t6020-pcie-ge
+                        then:
+                          properties:
+                            reg:
+                              maxItems: 5
+                        else:
+                          properties:
+                            reg:
+                              maxItems: 10
+                            reg-names:
+                              minItems: 3
+                              items:
+                                - const: config
+                                - const: rc
+                                - const: port0
+                                - const: port1
+                                - const: port2
+                                - const: port3
+                                - const: phy0
+                                - const: phy1
+                                - const: phy2
+                                - const: phy3
       patternProperties:
         "^pci@":
           properties:

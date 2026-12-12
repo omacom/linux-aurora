@@ -62,11 +62,16 @@
 		             <AIC_IRQ 142 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 143 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 144 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	soc_events: event-log-handler@380700000 {
 		compatible = "apple,t8132-event-log", "apple,soc-event-log";
+		/*
+		 * Source 0 (AIC_IRQ 256) is the PMGR event-log source (reg 0,
+		 * 0x380700000): system sleep/wake latches it asserted until the
+		 * next sleep.
+		 */
+		apple,wake-latched-sources = <0>;
 		reg = <0x3 0x80700000 0x0 0xcc000>,
 		      <0x3 0x88280000 0x0 0x80000>,
 		      <0x3 0x80000000 0x0 0x70000>,
@@ -135,7 +140,70 @@
 		             <AIC_IRQ 268 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 77 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 932 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380ac>,
+				   <0 0 0x76000>,
+				   <1 1 0x3c260>,
+				   <2 2 0x6c004>,
+				   <3 3 0x78000>,
+				   <4 4 0x3ff0>,
+				   <5 5 0xff0>,
+				   <6 6 0x2a00>,
+				   <7 7 0xff0>,
+				   <8 8 0x400c>,
+				   <9 9 0x400c>,
+				   <10 10 0x22c>,
+				   <10 11 0x5c>,
+				   <10 11 0x45c>,
+				   <10 11 0x85c>,
+				   <10 11 0xc5c>,
+				   <10 11 0x105c>,
+				   <10 11 0x145c>,
+				   <10 11 0x185c>,
+				   <10 11 0x1c5c>,
+				   <10 12 0x24>,
+				   <10 13 0xac>,
+				   <10 14 0x10>,
+				   <10 15 0x24>,
+				   <10 16 0xac>,
+				   <10 17 0x10>,
+				   <10 18 0x24>,
+				   <10 19 0xac>,
+				   <10 20 0x10>,
+				   <10 21 0x24>,
+				   <10 22 0xac>,
+				   <10 23 0x10>,
+				   <10 24 0x24>,
+				   <10 25 0xac>,
+				   <10 26 0x10>,
+				   <10 27 0x24>,
+				   <10 28 0xac>,
+				   <10 29 0x10>,
+				   <10 30 0x24>,
+				   <10 31 0xac>,
+				   <10 32 0x10>,
+				   <10 33 0x24>,
+				   <10 34 0xac>,
+				   <10 35 0x10>,
+				   <10 36 0x24>,
+				   <10 37 0xac>,
+				   <10 38 0x10>,
+				   <10 39 0x24>,
+				   <10 40 0xac>,
+				   <10 41 0x10>,
+				   <10 42 0x24>,
+				   <10 43 0x24>,
+				   <10 44 0x24>,
+				   <10 45 0x24>,
+				   <10 46 0x24>,
+				   <10 47 0x24>,
+				   <10 48 0x24>,
+				   <10 49 0x24>,
+				   <11 50 0xa98c4>,
+				   <11 51 0x200>,
+				   <0 52 0x1800>,
+				   <0 53 0x480>,
+				   <0 54 0x3fe0>;
 	};
 
 };

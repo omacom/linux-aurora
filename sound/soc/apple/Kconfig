@@ -17,6 +17,7 @@ config SND_SOC_APPLE_AOP_AUDIO
 config SND_SOC_APPLE_T8152_AOP_AUDIO
 	tristate "Apple T8152 AOP audio driver"
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on INPUT
 	depends on RUST
 	select APPLE_AOP
 	select SND_DMAENGINE_PCM

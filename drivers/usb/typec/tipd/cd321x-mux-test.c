@@ -254,10 +254,7 @@ static void cd321x_mux_test_stop(void *data)
 {
 	struct cd321x *cd = data;
 
-	scoped_guard(mutex, &cd->tps.lock)
-		cd321x_pm_remove(&cd->pm);
-	cancel_delayed_work_sync(&cd->resume_work);
-	cancel_delayed_work_sync(&cd->update_work);
+	cd321x_stop_work(cd);
 	if (!IS_ERR_OR_NULL(cd->tps.partner))
 		typec_unregister_partner(cd->tps.partner);
 	cd->tps.partner = NULL;
@@ -1097,6 +1094,63 @@ static void cd321x_mux_boot_defer_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
 }
 
+/*
+ * A power-only USB-C charger sets DATA_CONNECTION without any USB, DP, TBT or
+ * USB4 link bits: keep the mux in SAFE while registering the partner, and
+ * enter USB mode if a USB link later appears.
+ */
+static void cd321x_mux_power_only_safe_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
+
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION |
+			 TPS_DATA_STATUS_UPSIDE_DOWN;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_NOT_NULL(test, t->cd.tps.partner);
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "s");
+
+	t->data_status |= TPS_DATA_STATUS_USB2_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+}
+
+/*
+ * A charger that briefly presents a USB link during initial PD negotiation
+ * returns the mux to SAFE once DATA_STATUS clears all link bits.
+ */
+static void cd321x_mux_charger_drops_to_safe_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
+
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION |
+			 TPS_DATA_STATUS_USB_DATA_ROLE;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT |
+			      APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "su");
+	cd321x_mux_test_expect_usb(test, t);
+
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
+	cd321x_mux_test_settle(test, t);
+
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_NOT_NULL(test, t->cd.tps.partner);
+	KUNIT_EXPECT_STREQ(test, t->phy.log, "sus");
+}
+
 static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_retries_test),
 	KUNIT_CASE(cd321x_mux_boot_ceiling_test),
@@ -1119,6 +1173,8 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_held_recovers_quietly_test),
 	KUNIT_CASE(cd321x_mux_held_gives_up_warns_once_test),
 	KUNIT_CASE(cd321x_mux_unretried_timeout_warns_test),
+	KUNIT_CASE(cd321x_mux_power_only_safe_test),
+	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),
 	{}
 };
 

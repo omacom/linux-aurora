@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Disabled resource descriptions for T6001. */
+/* Additional T6001 J375c hardware resources. */
 
 &{/soc} {
 	atc3_dpin0: displayport@1301e50000 {
@@ -7,7 +7,6 @@
 		reg = <0x13 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1450 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc3_dpin1: displayport@1301e58000 {
@@ -15,18 +14,30 @@
 		reg = <0x13 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1451 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
+};
 
-	apciec3_piodma: dma-controller@1322000000 {
-		compatible = "apple,t6000-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x13 0x22000000 0x0 0x4000>,
-		      <0x13 0x22004000 0x0 0x4000>,
-		      <0x13 0x22008000 0x0 0x4000>,
-		      <0x13 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1250 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec3_dart 15>;
-		status = "disabled";
-	};
+/*
+ * Wire disabled dcpext0 to the four rear Thunderbolt PHYs and display
+ * crossbars (selector 0), matching sibling T6001 boards and dcpext1.
+ * dcpext0 stays disabled; HDMI-A remains on dcp.
+ */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>, <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>, <&atcphy3_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>, <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec1-dpin0",
+			    "typec2-dpin0", "typec3-dpin0",
+			    "typec0-dpin1", "typec1-dpin1",
+			    "typec2-dpin1", "typec3-dpin1";
+	apple,typec-mux-indices = <0 0 0 0>;
+	apple,typec-dptx-phys = <0 1 2 3>;
 };

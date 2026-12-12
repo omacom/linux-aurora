@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J873g: Apple Video Encoder (AVE, described in t8152-peripherals.dtsi). */
+
+&ps_ave {
+	status = "okay";
+};
+
+&ave_dart {
+	status = "okay";
+};
+
+&ave {
+	status = "okay";
+};
