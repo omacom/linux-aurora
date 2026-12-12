@@ -3418,6 +3418,18 @@ bad:
 	return ret;
 }
 
+/*
+ * Each piece of a split read is decrypted as soon as it completes. If the block
+ * layer merged the pieces back into one request, no decryption could start
+ * before the whole request has completed. The clone inherits REQ_NOMERGE.
+ */
+static void crypt_accept_partial_bio(struct bio *bio, unsigned int n_sectors)
+{
+	dm_accept_partial_bio(bio, n_sectors);
+	if (bio_data_dir(bio) == READ)
+		bio->bi_opf |= REQ_NOMERGE;
+}
+
 static int crypt_map(struct dm_target *ti, struct bio *bio)
 {
 	struct dm_crypt_io *io;
@@ -3453,7 +3465,7 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 	if (unlikely(bio_sectors(bio) > max_sectors)) {
 		if (unlikely(no_split))
 			return DM_MAPIO_KILL;
-		dm_accept_partial_bio(bio, max_sectors);
+		crypt_accept_partial_bio(bio, max_sectors);
 	}
 
 	/*
@@ -3479,7 +3491,7 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 
 		if (unlikely(!io->integrity_metadata)) {
 			if (bio_sectors(bio) > cc->tag_pool_max_sectors)
-				dm_accept_partial_bio(bio, cc->tag_pool_max_sectors);
+				crypt_accept_partial_bio(bio, cc->tag_pool_max_sectors);
 			io->integrity_metadata = mempool_alloc(&cc->tag_pool, GFP_NOIO);
 			io->integrity_metadata_from_pool = true;
 		}

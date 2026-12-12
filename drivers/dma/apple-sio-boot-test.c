@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by apple-sio.c: exercise protocol-9 publication and ACK failures. */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 struct sio_boot_test {
@@ -196,6 +197,7 @@ static void sio_sleep_busy_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, chan);
 	KUNIT_ASSERT_NOT_NULL(test, tx);
 	spin_lock_init(&chan->vc.lock);
+	INIT_LIST_HEAD(&chan->vc.desc_issued);
 
 	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
 	chan->current_tx = tx;
@@ -207,7 +209,221 @@ static void sio_sleep_busy_test(struct kunit *test)
 	chan->ring = true;
 	KUNIT_EXPECT_TRUE(test, sio_chan_busy(chan));
 	chan->ring = false;
+	chan->tx_rpm_held = true;
+	KUNIT_EXPECT_TRUE(test, sio_chan_busy(chan));
+	chan->tx_rpm_held = false;
+	list_add_tail(&tx->vd.node, &chan->vc.desc_issued);
+	KUNIT_EXPECT_TRUE(test, sio_chan_busy(chan));
+	list_del_init(&tx->vd.node);
 	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+}
+
+static void sio_test_noop_desc_free(struct virt_dma_desc *vd)
+{
+}
+
+static void sio_test_pm_runtime_disable(void *dev)
+{
+	pm_runtime_disable(dev);
+}
+
+/*
+ * Issuing a descriptor after SIO runtime-suspends must not publish to stopped
+ * firmware; it stays queued until resume, and terminate/synchronize drains it
+ * and releases any held transfer runtime PM reference.
+ */
+static void sio_issue_pending_after_autosuspend_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-rpm-test");
+	struct sio_data *sio;
+	struct sio_chan *chan;
+	struct sio_tx *tx, *idle_tx;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, struct_size(sio, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	tx = kunit_kzalloc(test, sizeof(*tx), GFP_KERNEL);
+	idle_tx = kunit_kzalloc(test, sizeof(*idle_tx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tx);
+	KUNIT_ASSERT_NOT_NULL(test, idle_tx);
+
+	sio->dev = dev;
+	sio->nchannels = 1;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	INIT_LIST_HEAD(&sio->dma.channels);
+
+	chan = &sio->channels[0];
+	chan->host = sio;
+	chan->no = 0;
+	chan->configured = true;
+	chan->vc.desc_free = sio_test_noop_desc_free;
+	tx->vd.tx.chan = &chan->vc.chan;
+	idle_tx->vd.tx.chan = &chan->vc.chan;
+	INIT_WORK(&chan->issue_wq, sio_issue_work);
+	INIT_WORK(&chan->terminate_wq, sio_terminate_work);
+	INIT_LIST_HEAD(&chan->retired);
+	INIT_LIST_HEAD(&chan->dead);
+	init_waitqueue_head(&chan->drained);
+	mutex_init(&chan->sync_lock);
+	init_waitqueue_head(&chan->sync_wait);
+	vchan_init(&chan->vc, &sio->dma);
+
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_runtime_disable, dev),
+			0);
+
+	/* Queue a submitted descriptor and issue while firmware is stopped. */
+	list_add_tail(&tx->vd.node, &chan->vc.desc_submitted);
+	sio_issue_pending(&chan->vc.chan);
+	flush_work(&chan->issue_wq);
+
+	KUNIT_EXPECT_NULL(test, chan->current_tx);
+	KUNIT_EXPECT_FALSE(test, chan->tx_rpm_held);
+	KUNIT_EXPECT_TRUE(test, sio_chan_busy(chan));
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(sio->tags.allocated, SIO_NTAGS));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* Terminating drains the deferred descriptor cleanly. */
+	KUNIT_EXPECT_EQ(test, sio_terminate_all(&chan->vc.chan), 0);
+	sio_synchronize(&chan->vc.chan);
+	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* Ring handover to an idle transfer releases the active transfer PM ref. */
+	pm_runtime_get_noresume(dev);
+	chan->ring = true;
+	chan->idle = idle_tx;
+	chan->current_tx = tx;
+	chan->tx_rpm_held = true;
+	tx->vd.tx.cookie = DMA_MIN_COOKIE;
+	tx->terminated = false;
+	KUNIT_EXPECT_EQ(test, sio_terminate_all(&chan->vc.chan), 0);
+	KUNIT_EXPECT_NULL(test, chan->current_tx);
+	KUNIT_EXPECT_FALSE(test, chan->tx_rpm_held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+	chan->idle = NULL;
+	chan->ring = false;
+	INIT_LIST_HEAD(&chan->dead);
+	INIT_LIST_HEAD(&chan->retired);
+}
+
+/*
+ * When SIO is marked unavailable (e.g. after runtime suspend stop and immediate
+ * return both fail) while runtime PM remains RPM_ACTIVE, new cyclic prep is
+ * refused and already-submitted descriptors are aborted rather than issued.
+ */
+static void sio_rtk_unavailable_rejects_issue_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-unavail-test");
+	struct sio_data *sio;
+	struct sio_chan *chan;
+	struct sio_tx *tx;
+	struct dma_tx_state txstate = { 0 };
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, struct_size(sio, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	tx = kunit_kzalloc(test, sizeof(*tx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tx);
+
+	sio->dev = dev;
+	sio->nchannels = 1;
+	WRITE_ONCE(sio->rtk_unavailable, true);
+	INIT_LIST_HEAD(&sio->dma.channels);
+
+	chan = &sio->channels[0];
+	chan->host = sio;
+	chan->no = 0;
+	chan->configured = true;
+	chan->vc.desc_free = sio_test_noop_desc_free;
+	tx->vd.tx.chan = &chan->vc.chan;
+	tx->vd.tx.cookie = DMA_MIN_COOKIE;
+	tx->period_len = 0x1000;
+	tx->nperiods = 2;
+	chan->vc.chan.cookie = DMA_MIN_COOKIE;
+	INIT_WORK(&chan->issue_wq, sio_issue_work);
+	INIT_WORK(&chan->terminate_wq, sio_terminate_work);
+	INIT_LIST_HEAD(&chan->retired);
+	INIT_LIST_HEAD(&chan->dead);
+	init_waitqueue_head(&chan->drained);
+	mutex_init(&chan->sync_lock);
+	init_waitqueue_head(&chan->sync_wait);
+	vchan_init(&chan->vc, &sio->dma);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_runtime_disable, dev),
+			0);
+
+	KUNIT_EXPECT_NULL(test, sio_prep_dma_cyclic(&chan->vc.chan, 0x10000, 0x2000,
+						    0x1000, DMA_MEM_TO_DEV, 0));
+	list_add_tail(&tx->vd.node, &chan->vc.desc_submitted);
+	sio_issue_pending(&chan->vc.chan);
+	flush_work(&chan->issue_wq);
+
+	KUNIT_EXPECT_NULL(test, chan->current_tx);
+	KUNIT_EXPECT_FALSE(test, chan->tx_rpm_held);
+	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+	KUNIT_EXPECT_TRUE(test, list_empty(&chan->vc.desc_issued));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, sio_tx_status(&chan->vc.chan, DMA_MIN_COOKIE, &txstate),
+			DMA_ERROR);
+	KUNIT_EXPECT_EQ(test, txstate.residue, 0x2000U);
+
+	sio_synchronize(&chan->vc.chan);
+	KUNIT_EXPECT_FALSE(test, sio_chan_busy(chan));
+}
+
+static void sio_test_coproc_unregister(void *dev)
+{
+	apple_sleep_coproc_unregister(dev);
+}
+
+/*
+ * A runtime-suspended SIO entering sio_suspend_late() must mark its registered
+ * sleep coprocessor quiesced (passing pre-commit readiness while skipping
+ * commit-time MMIO) without flagging asleep, commit_used, or wakeup_path.
+ */
+static void sio_rpm_stopped_sleep_ready_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-rpm-sleep-test");
+	struct sio_data *sio;
+	int reg_ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	dev_set_drvdata(dev, sio);
+
+	reg_ret = apple_sleep_coproc_register(dev, (void __iomem *)0x1000, false,
+					      sio_commit_stop, sio);
+	if (!reg_ret) {
+		sio->commit_registered = true;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, sio_test_coproc_unregister, dev),
+				0);
+	}
+
+	WRITE_ONCE(sio->rpm_stopped, true);
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	KUNIT_EXPECT_FALSE(test, sio->commit_used);
+	KUNIT_EXPECT_FALSE(test, device_wakeup_path(dev));
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
+
+	/* Early resume leaves runtime-suspended SIO untouched. */
+	KUNIT_EXPECT_EQ(test, sio_resume_early(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
 }
 
 static struct kunit_case sio_boot_test_cases[] = {
@@ -217,6 +433,9 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_control_ack_failure_test),
 	KUNIT_CASE(sio_boot_dma_arrays_test),
 	KUNIT_CASE(sio_sleep_busy_test),
+	KUNIT_CASE(sio_issue_pending_after_autosuspend_test),
+	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
+	KUNIT_CASE(sio_rpm_stopped_sleep_ready_test),
 	{}
 };
 

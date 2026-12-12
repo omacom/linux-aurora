@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Wire protocol for the compact EPIC CEC service ("dcpav-cec-interface-epic",
- * unit 0) on RTKit endpoint 0x2b (AV_AUDIO_ENDPOINT_DESKTOP).
+ * Wire protocol for the EPIC CEC service ("dcpav-cec-interface-epic", unit 0),
+ * published on compact RTKit endpoint 0x2b (AV_AUDIO_ENDPOINT_DESKTOP) and as
+ * class "DCPDPCECInterface" on classic endpoint 0x29 (AV_ENDPOINT).
  *
- * The following layouts apply to endpoint 0x2b on T6041 (J616c, firmware
- * 27.2). Offsets are relative to the start of the message body.
+ * The following layouts apply to endpoint 0x2b (verified on T6041 J616c,
+ * firmware 27.2) and endpoint 0x29 (verified on T6030 J516s, firmware 27.2).
+ * Offsets are relative to the start of the message body.
  *
  * Group 0 calls:
  *   4  Open (0x20 B): u32 status at +0x00, u64 opened at +0x10.
@@ -21,8 +23,9 @@
  *   3  HPD (0x10 B): u8 connected at +0x00.
  *   4  EDID attributes (0x50 B): __le16 physical address at +0x00.
  *
- * The driver only decodes this layout on endpoint 0x2b. The report layout
- * on endpoint 0x29 (14.x firmware) still needs a hardware capture.
+ * On endpoint 0x29, the driver enables this layout only for firmware 27.2
+ * (DCP_FIRMWARE_V_27_0); 13.x/14.x/26.6 endpoint 0x29 layouts still need a
+ * hardware capture before widening the allow-list.
  */
 #ifndef __APPLE_DCP_CEC_PROTO_H__
 #define __APPLE_DCP_CEC_PROTO_H__

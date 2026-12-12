@@ -305,19 +305,19 @@ static void typec_altmode_put_partner(struct altmode *altmode)
  */
 void typec_altmode_update_active(struct typec_altmode *adev, bool active)
 {
+	struct altmode *alt = to_altmode(adev);
 	char dir[6];
 
-	if (adev->active == active)
+	spin_lock(&alt->lock);
+	if (adev->active == active) {
+		spin_unlock(&alt->lock);
 		return;
-
-	if (!is_typec_port(adev->dev.parent) && adev->dev.driver) {
-		if (!active)
-			module_put(adev->dev.driver->owner);
-		else
-			WARN_ON(!try_module_get(adev->dev.driver->owner));
 	}
 
 	adev->active = active;
+	typec_altmode_update_mod_ref(alt);
+	spin_unlock(&alt->lock);
+
 	snprintf(dir, sizeof(dir), "mode%d", adev->mode);
 	sysfs_notify(&adev->dev.kobj, dir, "active");
 	sysfs_notify(&adev->dev.kobj, NULL, "active");
@@ -658,6 +658,7 @@ typec_register_altmode(struct device *parent,
 		return ERR_PTR(-ENOMEM);
 	}
 
+	spin_lock_init(&alt->lock);
 	alt->adev.svid = desc->svid;
 	alt->adev.mode = desc->mode;
 	alt->adev.vdo = desc->vdo;

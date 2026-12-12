@@ -2,6 +2,11 @@
 /* Unclaimed T6030 peripheral buses. */
 
 &soc {
+	/*
+	 * Touch ID (J514s ADT /arm-io/spi2). iBoot leaves the pads muxed and
+	 * the controller uses its native chip select, so there is no pinctrl
+	 * here.
+	 */
 	spi2: spi@289108000 {
 		compatible = "apple,t6030-spi", "apple,t8103-spi";
 		reg = <0x2 0x89108000 0 0x4000>;
@@ -12,6 +17,14 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpha;
+			status = "disabled";
+		};
 	};
 
 	spi4: spi@289110000 {
@@ -38,6 +51,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-chapelF1 */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE2 */
+		pmic@8 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x8 SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi2: spmi@364814000 {
@@ -79,7 +106,27 @@
 		#interrupt-cells = <2>;
 		#address-cells = <2>;
 		#size-cells = <0>;
-		status = "disabled";
+		status = "okay";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi1>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
+};
+
+/*
+ * NFC controller (Stockholm): VEN is SMC GPIO gP0e with output template
+ * 0x00800000 (ADT /arm-io/aop-spmi1/stockholm-spmi/stockholm function-enable)
+ * on both J514s and J516s.
+ */
+&smc_gpio {
+	apple,output-templates = <0xe 0x00800000>;
 };

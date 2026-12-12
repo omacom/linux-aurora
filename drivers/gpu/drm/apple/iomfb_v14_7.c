@@ -36,7 +36,6 @@
 #include "afk.h"
 #include "dcp.h"
 #include "dcp-internal.h"
-#include "dcpext_scanout.h"
 #include "dcp-lifecycle.h"
 #include "iomfb_internal.h"
 #include "iomfb_v14_7.h"
@@ -77,7 +76,33 @@ static int dcp_v14_pmp_wait_ready(struct device_node *entry,
 	symbol_put(apple_pmp_report_wait_ready);
 	return ret;
 }
+/*
+ * Extra RTKit boots after a wake that timed out (-ETIME). Why the first
+ * handshake times out is not known (aurora-silicon/linux#2461); every retry
+ * that was needed is logged so the cause can be found and the loop dropped.
+ */
 #define DCP_V14_RTKIT_RETRIES	4
+
+/*
+ * Wake the coprocessor's RTKit session, retrying a handshake timeout with a
+ * fresh boot. Why the 14.7 firmware needs the retry is not known (#2461), so
+ * a timeout is always logged, with how it ended, to find out how often and
+ * on which machines it fires.
+ */
+static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
+			       const char *what)
+{
+	int ret, n;
+
+	ret = apple_rtkit_wake(rtk);
+	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
+		ret = apple_rtkit_boot(rtk);
+	if (n)
+		dev_warn(dev, "%s RTKit handshake timed out %d time(s); %s: %d\n",
+			 what, ret == -ETIME ? n + 1 : n,
+			 ret ? "gave up" : "the session started on a retry", ret);
+	return ret;
+}
 #define DCP_V14_MAX_PROPERTIES	256
 #define DCP_V14_MAX_RAW		32
 /*
@@ -104,6 +129,8 @@ static const struct dcp_v14_board dcp_v14_board_t6030 = {
 	.firmware_uuid = DCP_V14_FIRMWARE_UUID,
 	.handoff = "apple,t6030-handoff",
 	.promotion = true,
+	/* Without the swap timestamps this panel presents at 60 fps. */
+	.swap_timestamps = true,
 	.panel_nits = true,
 };
 
@@ -115,7 +142,7 @@ static const struct dcp_v14_board dcp_v14_board_j613 = {
 	.name = "J613",
 	.debugfs = "dcp-j613",
 	.dcp_compatible = "apple,t8122-dcp",
-	.machine = "apple,j613",
+	.panel = "apple,panel-j613",
 	.firmware_uuid = DCP_V14_J613_FIRMWARE_UUID,
 	.handoff = "apple,t8122-handoff",
 	.panel_width = 2560,
@@ -148,7 +175,8 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
  * The colour matrix methods are this image's, and so is the panel level
  * block the J613 qualified (brightness in nits, 500 at most here). Its swaps
- * keep zero timestamps as on the Airs. Every panel timing and the
+ * carry timestamps as on the other 14.7 ProMotion panels (T6030, J516C) so
+ * 120 Hz presentation does not cap at 60 fps. Every panel timing and the
  * display clock are logged for the first boots. Selected by the T8122 DCP
  * and the panel node the board device tree puts under it
  * (apple,panel-j504), not by the machine.
@@ -164,6 +192,7 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.panel_height = 1964,
 	.promotion = true,
 	.log_bringup = true,
+	.swap_timestamps = true,
 	.panel_nits = true,
 	.ctm_set = A(421),
 	.ctm_get = A(420),
@@ -178,13 +207,16 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
  * boots. Any other image is refused and the boot framebuffer stays. Every
  * panel timing and the display clock the firmware is told are logged: the
  * first boots on this board are read from the kernel log. The clock is the
- * T6030 rate (clk_disp0), unconfirmed on T6031.
+ * T6030 rate (clk_disp0), unconfirmed on T6031. The record follows the DCP
+ * (apple,t6031-dcp) and the panel (apple,panel-j516): another Mac with both,
+ * such as a T6034 J516M, gets it too, and its own DCP image is still checked
+ * against this one.
  */
 static const struct dcp_v14_board dcp_v14_board_j516c = {
 	.name = "J516C",
 	.debugfs = "dcp-j516c",
 	.dcp_compatible = "apple,t6031-dcp",
-	.machine = "apple,j516c",
+	.panel = "apple,panel-j516",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6031-handoff",
 	.panel_width = 3456,
@@ -205,13 +237,15 @@ static const struct dcp_v14_board dcp_v14_board_j516c = {
  * (the DCP image is the SoC's; its UUID is checked at probe), in the J514S
  * chassis, so the J514 panel: the board file names the J514S panel values,
  * not yet read from a J514C, and the panel size comes from the boot
- * framebuffer. Every panel timing and the display clock are logged.
+ * framebuffer. Every panel timing and the display clock are logged. Selected
+ * by the T6031 DCP and the J514 panel (apple,panel-j514), which a T6034 J514M
+ * has too.
  */
 static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.name = "J514C",
 	.debugfs = "dcp-j514c",
 	.dcp_compatible = "apple,t6031-dcp",
-	.machine = "apple,j514c",
+	.panel = "apple,panel-j514",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6031-handoff",
 	.promotion = true,
@@ -275,6 +309,28 @@ struct apple_dcp_v14 {
 	struct work_struct stopped_work;
 	bool failed;
 	bool started;
+	/*
+	 * J613 internal pipe with a Type-C route (iomfb_v14_7_clamshell_start()):
+	 * the lid state IOMFB was told (A475: 1 open, 2 closed, 0 not yet), the
+	 * panel's CRTC is off (panel_blank), and the panel was powered off
+	 * because the lid is closed (panel_off, A472(0)).
+	 */
+	bool clamshell;
+	u32 lid;
+	bool panel_blank;
+	bool panel_off;
+	/*
+	 * The pipe drives the display on its Type-C route (typec): its
+	 * description, mode and power state are kept as on an external
+	 * processor (described, mode_*, powered), and swaps are sized to its
+	 * mode (typec_width x typec_height), without the notch rows or the
+	 * panel's colour matrix. panel_mode is the panel's one mode, for its
+	 * connector again once the display let go.
+	 */
+	bool typec;
+	u32 typec_width, typec_height;
+	struct dcp_display_mode panel_modes[2];
+	unsigned int nr_panel_modes;
 
 	/*
 	 * An external processor: no panel. Its modes come from the
@@ -294,6 +350,12 @@ struct apple_dcp_v14 {
 	bool mode_live;
 	u32 mode_timing, mode_color;
 	u64 mode_swaps;
+	/*
+	 * Internal: the panel has the locked 60 Hz mode beside the
+	 * variable-refresh one, and swaps carry timing words unless the
+	 * locked mode is set.
+	 */
+	bool locked_mode, timed;
 	/* External: catalog generation when a chunked property started. */
 	u64 chunk_generation;
 	/* External: the parts of the display's description published now. */
@@ -1121,6 +1183,17 @@ property_reply:
 	return 0;
 }
 
+/*
+ * The callbacks that describe a display: on the J613 internal pipe they
+ * describe the display on its Type-C route while it drives one, and are
+ * handled as on an external processor then.
+ */
+static bool dcp_v14_description_tag(u32 tag)
+{
+	return tag == D(107) || tag == D(127) || tag == D(128) || tag == D(129) ||
+	       tag == D(413) || tag == D(552) || tag == D(561) || tag == D(567);
+}
+
 /* Runs on the thread that owns the RPC stream; the lock is held. */
 static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_size,
 			    void *output, u32 out_size)
@@ -1132,13 +1205,25 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	u32 count, offset, service, key_offset, id;
 	int ret;
 
-	if (v14->external) {
+	if (v14->external || (v14->typec && dcp_v14_description_tag(tag))) {
 		ret = dcp_v14_external_callback(v14, tag, in, in_size, out, out_size);
 		if (ret != -ENOENT)
 			return ret;
 	}
 
 #define SHAPE(i, o) (in_size == (i) && out_size == (o))
+	/*
+	 * J613: powering the panel off and on with the lid closed sends what an
+	 * external pipe's power changes send (see dcp_v14_external_callback()),
+	 * and D593 with four bytes once after power-on, whose meaning is not
+	 * known. Nothing to do for any of them.
+	 */
+	if (v14->clamshell &&
+	    ((tag == D(2) && SHAPE(0, 0)) || (tag == D(591) && SHAPE(20, 0)) ||
+	     (tag == D(593) && SHAPE(4, 0))))
+		return 0;
+	if (v14->clamshell && tag == D(574) && SHAPE(4, 4))
+		return in[0] > 1 ? -EINVAL : 0;
 	/*
 	 * Backlight correction notification: one signed 32-bit factor, no
 	 * reply payload. The firmware applies it when the colour matrix
@@ -1485,6 +1570,8 @@ static void dcp_v14_idle(struct work_struct *work)
 	if (ret && ret != -ETIMEDOUT && ret != -EAGAIN) {
 		v14->failed = true;
 		dev_err(v14->dev, "DCP notification failed: %d; recovery requires a reboot\n", ret);
+		/* Nothing pumps the link again: stop it queueing events. */
+		dcp_v14_link_fail(&v14->link);
 		dcp_v14_external_stopped(v14);
 	}
 	mutex_unlock(&v14->lock);
@@ -1500,8 +1587,6 @@ static void dcp_v14_crashed(void *cookie, const void *crashlog, size_t crashlog_
 		struct apple_connector *connector = READ_ONCE(dcp->connector);
 
 		WRITE_ONCE(dcp->crashed, true);
-		if (dcp->external)
-			dcpext_scanout_fault(dcp, -EIO);
 		/* The display it drove is gone until reboot. */
 		if (v14->external && connector && !READ_ONCE(dcp->external_detached)) {
 			WRITE_ONCE(connector->connected, false);
@@ -1666,10 +1751,9 @@ static int dcp_v14_cpu_running(struct device *dev, const char *name)
 
 /*
  * The board of an internal 14.x DCP node: NULL if the node is not one, an
- * error if it is but this machine has no board record.
+ * error if it is but no board record is for its panel.
  */
 const struct dcp_v14_board *dcp_v14_board_select(dcp_v14_compat_fn dcp_is,
-						 dcp_v14_compat_fn machine_is,
 						 dcp_v14_compat_fn panel_is,
 						 const void *ctx, bool *dcp_known)
 {
@@ -1682,8 +1766,6 @@ const struct dcp_v14_board *dcp_v14_board_select(dcp_v14_compat_fn dcp_is,
 		if (!dcp_is(ctx, board->dcp_compatible))
 			continue;
 		*dcp_known = true;
-		if (board->machine && !machine_is(ctx, board->machine))
-			continue;
 		if (board->panel && !panel_is(ctx, board->panel))
 			continue;
 		return board;
@@ -1701,11 +1783,6 @@ static bool dcp_v14_node_is(const void *np, const char *compat)
 	return of_device_is_compatible(np, compat);
 }
 
-static bool dcp_v14_machine_is(const void *np, const char *compat)
-{
-	return of_machine_is_compatible(compat);
-}
-
 /* The panel the board device tree puts under the DCP node. */
 static bool dcp_v14_panel_is(const void *np, const char *compat)
 {
@@ -1720,29 +1797,15 @@ const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev)
 	const struct dcp_v14_board *board;
 	bool dcp_known;
 
-	board = dcp_v14_board_select(dcp_v14_node_is, dcp_v14_machine_is, dcp_v14_panel_is,
-				     dev->of_node, &dcp_known);
+	board = dcp_v14_board_select(dcp_v14_node_is, dcp_v14_panel_is, dev->of_node,
+				     &dcp_known);
 	if (board)
 		return board;
 	if (dcp_known) {
-		dev_err(dev, "display not started: no board record for this machine\n");
+		dev_err(dev, "display not started: no board record for this panel\n");
 		return ERR_PTR(-ENODEV);
 	}
 	return NULL;
-}
-
-/*
- * A record selected by its panel node was matched to that panel, so its own
- * panel_nits decides; the records still selected by the machine keep their
- * machine list.
- */
-static bool dcp_v14_panel_nits_admit(const struct dcp_v14_board *board,
-				     dcp_v14_compat_fn machine_is, const void *ctx)
-{
-	return board && board->panel_nits &&
-		(board->panel ||
-		 machine_is(ctx, "apple,j514s") || machine_is(ctx, "apple,j516s") ||
-		 machine_is(ctx, "apple,j516c") || machine_is(ctx, "apple,j613"));
 }
 
 const char *iomfb_v14_7_board_name(const struct dcp_v14_board *board)
@@ -1803,7 +1866,7 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 		return -ENOMEM;
 	v14->dev = dev;
 	v14->board = board;
-	v14->panel_nits = dcp_v14_panel_nits_admit(board, dcp_v14_machine_is, np);
+	v14->panel_nits = board->panel_nits;
 	v14->dcp = dcp;
 	mutex_init(&v14->lock);
 	init_waitqueue_head(&v14->described_wait);
@@ -1814,16 +1877,16 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 	dcp->v14 = v14;
+	WRITE_ONCE(dcp->pmp_display_acked, true);
 	dev_info(dev, "PMP running with the display request acknowledged\n");
 	return 0;
 }
 
 /*
  * The boot framebuffer gives the stride and the panel size. The boot loader
- * either hides the notch rows from it (the default) or keeps them;
- * apple,notch-height is recorded either way. A board with a known panel
- * tells the two apart by the height; any other board is taken to have the
- * notch hidden.
+ * either hides the notch rows from it or keeps them and sets
+ * chosen.asahi,show-notch=1; apple,notch-height is recorded either way. A
+ * board with a known panel also tells the two apart by the height.
  */
 static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 {
@@ -1848,10 +1911,9 @@ static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 		return -EINVAL;
 	v14->notch_rows = notch;
 	v14->panel_width = v14->fb_width;
-	v14->panel_height = v14->fb_height + notch;
-	/* The boot loader kept the notch rows: the framebuffer is the whole panel. */
-	if (v14->board->panel_height && notch && v14->fb_height == v14->board->panel_height)
-		v14->panel_height = v14->fb_height;
+	v14->panel_height = dcp_boot_panel_height(v14->fb_height, notch,
+						 v14->board->panel_height,
+						 dcp_boot_show_notch(of_chosen));
 	/* A board with a known panel takes no other. */
 	if (v14->board->panel_width &&
 	    (v14->panel_width != v14->board->panel_width ||
@@ -1924,7 +1986,7 @@ static u64 dcpext_region_iova(struct device_node *np, struct device_node *mem, u
  * handoff, before touching the processor: each region is mapped linearly at
  * the address its iommu-addresses give this processor.
  */
-static int dcpext_verify_memory(struct apple_dcp *dcp)
+int dcpext_verify_memory(struct apple_dcp *dcp)
 {
 	static const char *const names[] = {"asc-firmware", "dcp_data", "heap"};
 	struct device *dev = dcp->dev;
@@ -2217,7 +2279,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 	struct resource *res;
 	struct apple_rtkit *rtk;
 	u32 control;
-	int ret, n;
+	int ret;
 
 	ret = dcpext_check_power(dcp);
 	if (ret) {
@@ -2288,9 +2350,7 @@ static int dcpext_boot(struct apple_dcp *dcp)
 		       dcp->coproc_reg + DCP_V14_CPU_CONTROL);
 		dev_info(dev, "dcpext CPU started\n");
 	}
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "dcpext");
 	if (ret) {
 		dev_err(dev, "dcpext RTKit did not wake: %d\n", ret);
 		return ret;
@@ -2390,6 +2450,11 @@ int iomfb_v14_7_external_open(struct apple_dcp *dcp)
 		v14->opened = true;
 	} else {
 		v14->failed = true;
+		/*
+		 * A refused open (-EPROTO) leaves the link running: nothing pumps
+		 * a failed session, so stop it queueing events.
+		 */
+		dcp_v14_link_fail(&v14->link);
 		dcp_v14_external_stopped(v14);
 	}
 	mutex_unlock(&v14->lock);
@@ -2413,7 +2478,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	struct apple_rtkit *rtk;
 	u32 control, status;
 	struct clk *clk;
-	int ret, n;
+	int ret;
 
 	/* Only an internal panel binds here, and it always has a board. */
 	if (!v14 || WARN_ON_ONCE(!v14->board))
@@ -2467,9 +2532,7 @@ int iomfb_v14_7_bind(struct apple_dcp *dcp)
 	dcp->rtk = rtk;
 	dcp_v14_panel_session = true;
 
-	ret = apple_rtkit_wake(rtk);
-	for (n = 0; ret == -ETIME && n < DCP_V14_RTKIT_RETRIES; n++)
-		ret = apple_rtkit_boot(rtk);
+	ret = dcp_v14_rtkit_start(dev, rtk, "DCP");
 	if (ret) {
 		v14->failed = true;
 		return dev_err_probe(dev, ret,
@@ -2601,6 +2664,7 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	struct dcp_display_mode *modes, *best = NULL, *selected;
 	struct dcp_parse_ctx ctx;
 	unsigned int count, i;
+	bool split;
 	void *blob = NULL;
 	u32 size = 0;
 	int ret;
@@ -2618,6 +2682,8 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	if (ret)
 		return ret;
 	ctx.dcp = dcp;
+	ctx.zero_vrr_range_fallback = v14->board->promotion &&
+		dcp_v14_board_stamps_swaps(v14->board, false);
 	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
 				dcp->notch_height, true, false);
 	if (IS_ERR(modes))
@@ -2647,14 +2713,40 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 		return -EINVAL;
 	}
 	best->mode.type |= DRM_MODE_TYPE_PREFERRED;
-	selected = kmemdup(best, sizeof(*best), GFP_KERNEL);
-	kfree(modes);
-	if (!selected)
+	/*
+	 * On a board whose swaps carry timing words, the panel's 120 Hz
+	 * ProMotion timing is offered twice, as the 26.6 path does: as the
+	 * variable-refresh mode, and as a locked 60 Hz mode whose swaps carry
+	 * none, which the firmware then shows at 60 Hz. The firmware keeps
+	 * its boot timing either way.
+	 */
+	split = v14->board->promotion && best->vrr &&
+		drm_mode_vrefresh(&best->mode) == 120 &&
+		dcp_v14_board_stamps_swaps(v14->board, false);
+	selected = kcalloc(split ? 2 : 1, sizeof(*selected), GFP_KERNEL);
+	if (!selected) {
+		kfree(modes);
 		return -ENOMEM;
+	}
+	selected[0] = *best;
+	kfree(modes);
+	if (split) {
+		selected[1] = selected[0];
+		selected[1].vrr = false;
+		selected[1].min_vrr = 0;
+		selected[1].max_vrr = 0;
+		selected[1].mode.clock = DIV_ROUND_CLOSEST(selected[1].mode.clock, 2);
+		selected[1].mode.type &= ~DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(&selected[1].mode);
+	}
+	v14->locked_mode = split;
+	v14->timed = true;
+	v14->nr_panel_modes = split ? 2 : 1;
+	memcpy(v14->panel_modes, selected, v14->nr_panel_modes * sizeof(*selected));
 	mutex_lock(&dcp->modes_lock);
 	kfree(dcp->modes);
 	dcp->modes = selected;
-	dcp->nr_modes = 1;
+	dcp->nr_modes = split ? 2 : 1;
 	dcp->modes_admitted = true;
 	mutex_unlock(&dcp->modes_lock);
 	return 0;
@@ -2719,6 +2811,8 @@ fail:
 	dev_err(dcp->dev,
 		"%s display not started: %s failed: %d; the boot framebuffer stays (reboot to retry)\n",
 		v14->board->name, step, ret);
+	/* Nothing pumps a failed session: stop the link queueing events. */
+	dcp_v14_link_fail(&v14->link);
 	return ret;
 }
 
@@ -2741,7 +2835,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	__le32 status = 0;
 	int i, ret;
 
-	if (!v14->board || !v14->board->ctm_set || !state || v14->ctm_disabled ||
+	if (!v14->board || !v14->board->ctm_set || !state || v14->ctm_disabled || v14->typec ||
 	    (v14->ctm_valid && !state->color_mgmt_changed &&
 	     !state->mode_changed && !state->active_changed))
 		return 0;
@@ -2787,6 +2881,18 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 
 static bool dcp_v14_external_described(struct apple_dcp_v14 *v14);
 
+/*
+ * J613: the panel takes no swaps while the lid is closed. Once IOMFB was
+ * told so (A475(2)) it treats the pipe as one for a second external display
+ * and swallows panel swaps, which then never complete and stop the DCP; a
+ * panel powered off with the lid closed shows nothing anyway.
+ */
+static bool dcp_v14_panel_dark(struct apple_dcp_v14 *v14)
+{
+	return !v14->external && !READ_ONCE(v14->typec) &&
+	       (READ_ONCE(v14->panel_off) || READ_ONCE(v14->lid) == 2);
+}
+
 struct dcp_v14_swap_admission {
 	struct apple_dcp_v14 *v14;
 	u64 generation;
@@ -2799,7 +2905,7 @@ static bool dcp_v14_swap_admit(void *cookie)
 	struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 	struct apple_connector *connector;
 
-	if (!v14->external)
+	if (!v14->external && !v14->typec)
 		return true;
 	if (!dcp || READ_ONCE(v14->failed) || !READ_ONCE(v14->powered) ||
 	    !READ_ONCE(v14->mode_live) ||
@@ -2863,18 +2969,30 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	__le32 start[4] = {}, started[2] = {}, result[3];
 	struct dcp_backlight_present present;
 	bool nits;
+	bool typec = READ_ONCE(v14->typec);
+	u32 max_width = typec ? v14->typec_width : v14->panel_width;
+	u32 max_height = typec ? v14->typec_height : v14->panel_height;
 	u8 *swap;
 	u32 id;
 	int ret;
 
 	lockdep_assert_held(&v14->lock);
-	if (surface && (!iova || !width || width > v14->panel_width || !height ||
-			dst_y > v14->panel_height || height > v14->panel_height - dst_y))
+	if (surface && (!iova || !width || width > max_width || !height ||
+			dst_y > max_height || height > max_height - dst_y))
 		return -EINVAL;
 	swap = kmalloc(DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	if (!swap)
 		return -ENOMEM;
 
+	/*
+	 * The lid closed since the caller looked (iomfb_v14_7_set_lid()): the
+	 * firmware takes no swap for the panel now, and one it swallows never
+	 * completes. Nothing is sent; the caller drops the frame.
+	 */
+	if (dcp_v14_panel_dark(v14)) {
+		kfree(swap);
+		return -EAGAIN;
+	}
 	admission.generation = v14->description_generation;
 	/*
 	 * A colour matrix the firmware refuses costs night light, not the
@@ -2891,7 +3009,8 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	if (!ret) {
 		dcp_v14_encode_swap(swap, id, DCP_V14_BLACK, surface, iova, width, height,
 				    dst_y, DCP_V14_LAYER);
-		if (dcp_v14_board_stamps_swaps(v14->board, v14->external))
+		if (dcp_v14_board_stamps_swaps(v14->board, v14->external || v14->typec) &&
+		    v14->timed)
 			dcp_v14_swap_timestamps(swap);
 		nits = dcp_v14_swap_nits(v14, swap, &present);
 		ret = dcp_v14_call_guarded(v14, A(407), swap, DCP_V14_SWAP_SIZE, result, sizeof(result),
@@ -2907,8 +3026,11 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	 * refuses it, which ends nothing. Link failures stop the session in
 	 * dcp_v14_call() either way.
 	 */
-	if (ret && !v14->external)
+	if (ret && !v14->external && !v14->typec) {
 		v14->failed = true;
+		/* Nothing pumps a failed session: stop the link queueing events. */
+		dcp_v14_link_fail(&v14->link);
+	}
 
 	kfree(swap);
 	return ret;
@@ -2937,6 +3059,26 @@ static struct drm_framebuffer *dcp_v14_publish_surface(struct apple_dcp_v14 *v14
 	return old;
 }
 
+/* The firmware format that scans out @format; 0: none does. */
+static u32 dcp_v14_format(u32 format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		return DCP_V14_FORMAT_BGRA;
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_ARGB2101010:
+		return DCP_V14_FORMAT_L10R;
+	default:
+		return 0;
+	}
+}
+
+static bool dcp_v14_format_opaque(u32 format)
+{
+	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XRGB2101010;
+}
+
 /*
  * Shows the top-left @width x @height of @fb (or only the black background),
  * after the colour matrix of @ctm_state if that is set,
@@ -2957,19 +3099,25 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, struct drm_framebu
 		return false;
 	if (fb) {
 		drm_framebuffer_get(fb);
-		dcp_v14_encode_surface(surface, fb->pitches[0], fb->width, fb->height,
-				       fb->format->format == DRM_FORMAT_XRGB8888);
+		dcp_v14_encode_surface(surface, dcp_v14_format(fb->format->format),
+				       fb->pitches[0], fb->width, fb->height,
+				       dcp_v14_format_opaque(fb->format->format));
 		iova = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr;
 	}
 	start = ktime_get_ns();
 	ret = dcp_v14_swap_locked(v14, fb ? surface : NULL, iova, fb ? width : 0,
 				  fb ? height : 0, dst_y, ctm_state);
 	elapsed = ktime_get_ns() - start;
-	if (ret && v14->external && !READ_ONCE(v14->failed)) {
+	if (ret && (v14->external || READ_ONCE(v14->typec)) && !READ_ONCE(v14->failed)) {
 		/* Refused before it was taken: the old framebuffer stays on screen. */
 		*retired = fb;
 		WRITE_ONCE(v14->mode_swaps, 0);
 		dev_warn_ratelimited(v14->dev, "display refused a swap: %d\n", ret);
+		return false;
+	}
+	/* Not sent, the lid is closed: the panel keeps what it showed. */
+	if (ret == -EAGAIN && !v14->external && !READ_ONCE(v14->failed)) {
+		*retired = fb;
 		return false;
 	}
 	if (ret) {
@@ -3102,6 +3250,7 @@ int iomfb_v14_7_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb;
 	u32 width, height;
+	bool ext;
 
 	if (dcp->external) {
 		/* An external pipe can always be switched off, started or not. */
@@ -3127,13 +3276,20 @@ int iomfb_v14_7_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	fb = p->fb;
 	width = crtc_state->mode.hdisplay;
 	height = crtc_state->mode.vdisplay;
-	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
-	    fb->format->format != DRM_FORMAT_ARGB8888)
+	if (!dcp_v14_format(fb->format->format))
+		return -EINVAL;
+	/* 10 bits were only tested on the internal panel. */
+	if (dcp->external && dcp_v14_format(fb->format->format) != DCP_V14_FORMAT_BGRA)
 		return -EINVAL;
 	if (fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||
 	    fb->pitches[0] < width * 4 || (fb->pitches[0] & 63))
 		return -EINVAL;
-	if (!dcp_v14_plane_fits_mode(p, width, height, dcp->external))
+	/*
+	 * An external pipe, or the J613 internal pipe driving a Type-C
+	 * display, may show the top-left of a larger framebuffer.
+	 */
+	ext = dcp->external || READ_ONCE(v14->typec);
+	if (!dcp_v14_plane_fits_mode(p, width, height, ext))
 		return -EINVAL;
 	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (!obj || !obj->dma_addr || (u64)fb->pitches[0] * height > obj->base.size)
@@ -3151,8 +3307,8 @@ static int dcp_v14_set_mode(struct apple_dcp_v14 *v14, u32 color, u32 timing)
 	return ret ?: (le32_to_cpu(status) ? -EIO : 0);
 }
 
-/* A472: the display's power state; its status sits at byte 4 of the reply. */
-static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
+/* A472: the power state; its status sits at byte 4 of the reply. */
+static int dcp_v14_power_call(struct apple_dcp_v14 *v14, bool on)
 {
 	u8 in[12] = {}, out[8] = {};
 	int ret;
@@ -3161,6 +3317,14 @@ static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
 	ret = dcp_v14_call(v14, A(472), in, sizeof(in), out, sizeof(out), 0);
 	if (!ret && get_unaligned_le32(out + 4))
 		ret = -EIO;
+	return ret;
+}
+
+/* The attached display's power state (A472). */
+static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
+{
+	int ret = dcp_v14_power_call(v14, on);
+
 	/* A refused power-down leaves nothing on: the display is gone already. */
 	if (!ret || (!on && !READ_ONCE(v14->failed)))
 		v14->powered = on;
@@ -3372,13 +3536,89 @@ out:
 	return 0;
 }
 
+/*
+ * The display on a panel pipe's Type-C route. As on an external processor,
+ * but this firmware wants the pipe powered before the mode is set (with A411
+ * alone the mode is set, the pipe not enabled): power off for a mode change,
+ * power on (A472(1)), then the mode (A411).
+ */
+static int dcp_v14_typec_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
+	int ret;
+
+	if (!mode)
+		return -ENOMEM;
+	ret = dcp_v14_external_settle(dcp, v14);
+	if (ret)
+		goto out;
+	if (!v14->typec || !lookup_mode(dcp, &crtc_state->mode, mode)) {
+		ret = v14->typec ? -EINVAL : -ENODEV;
+		mutex_unlock(&v14->lock);
+		goto out;
+	}
+	if (dcp_v14_external_mode_live(v14, mode)) {
+		mutex_unlock(&v14->lock);
+		dcp_mode_set_valid(&dcp->mode_state, true);
+		return 0;
+	}
+	if (v14->powered && dcp_v14_set_power(v14, false))
+		dev_warn(dcp->dev, "Type-C display did not power off before the mode change\n");
+	ret = v14->failed ? -EIO : dcp_v14_set_power(v14, true);
+	if (!ret)
+		ret = dcp_v14_set_mode(v14, mode->color_mode_id, mode->timing_mode_id);
+	if (!ret) {
+		v14->typec_width = mode->mode.hdisplay;
+		v14->typec_height = mode->mode.vdisplay;
+		v14->mode_timing = mode->timing_mode_id;
+		v14->mode_color = mode->color_mode_id;
+		v14->mode_swaps = 0;
+		v14->mode_live = true;
+	}
+	mutex_unlock(&v14->lock);
+out:
+	dev_info(dcp->dev, "internal pipe: Type-C display mode " DRM_MODE_FMT
+		 " (timing %u, color %u): %d\n", DRM_MODE_ARG(&crtc_state->mode),
+		 mode->timing_mode_id, mode->color_mode_id, ret);
+	if (!ret)
+		dcp_mode_set_valid(&dcp->mode_state, true);
+	return ret;
+}
+
+static void dcp_v14_panel_on_locked(struct apple_dcp_v14 *v14);
+
 int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
 {
+	struct dcp_display_mode mode;
+
 	if (dcp->external)
 		return dcp_v14_external_modeset(dcp, crtc_state);
-	/* The firmware keeps the timing it booted with, which is the only mode. */
-	if (!lookup_mode(dcp, &crtc_state->mode, NULL))
+	if (dcp->v14 && READ_ONCE(dcp->v14->typec))
+		return dcp_v14_typec_modeset(dcp, crtc_state);
+	/*
+	 * The firmware keeps the timing it booted with, which every mode
+	 * shares: the mode only decides whether swaps carry timing words.
+	 */
+	if (!lookup_mode(dcp, &crtc_state->mode, &mode))
 		return -EINVAL;
+	if (dcp->v14) {
+		guard(mutex)(&dcp->v14->lock);
+		dcp->v14->timed = !dcp->v14->locked_mode ||
+				  drm_mode_vrefresh(&mode.mode) != 60;
+	}
+	/*
+	 * A CRTC that the display on the Type-C route let go of can be given
+	 * to the panel without being switched off and on: power the panel on
+	 * here too, once the lid is open.
+	 */
+	if (dcp->v14 && READ_ONCE(dcp->v14->clamshell) && READ_ONCE(dcp->v14->panel_off)) {
+		mutex_lock(&dcp->v14->lock);
+		dcp->v14->panel_blank = false;
+		dcp_v14_panel_on_locked(dcp->v14);
+		mutex_unlock(&dcp->v14->lock);
+		dcp_clamshell_changed(dcp);
+	}
 	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock)
 		dcp->mode_state.valid = true;
 	return 0;
@@ -3390,6 +3630,8 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	struct drm_plane_state *p = drm_atomic_get_new_plane_state(state, crtc->primary);
 	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
 	struct drm_framebuffer *fb;
+	bool typec = dcp->v14 && READ_ONCE(dcp->v14->typec);
+	bool ext = dcp->external || typec;
 	u32 width = 0, height = 0;
 
 	if (!p)
@@ -3397,23 +3639,37 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	if (!cs)
 		cs = crtc->state;
 	fb = p && p->visible ? p->fb : NULL;
-	if (fb)
-		dcp_v14_plane_scanout_size(p, dcp->external, &width, &height);
 	/*
-	 * No swaps while an external display is off, unset, unplugged, or
-	 * being described again.
+	 * No swaps to the panel while the lid is closed (dcp_v14_panel_dark()).
+	 * The panel is powered off, so nothing reads the framebuffers earlier
+	 * commits displaced: release them here as a completed swap would, or
+	 * they pile up for as long as the compositor keeps the CRTC on.
 	 */
-	if (dcp->external && (!dcp->v14 || !READ_ONCE(dcp->v14->powered) ||
-			      !dcp_v14_external_described(dcp->v14) ||
-			      !READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
-			      !READ_ONCE(dcp->connector->connected))) {
+	if (!dcp->external && !typec && dcp->v14 && dcp_v14_panel_dark(dcp->v14)) {
+		dcp_release_all_retained_framebuffers(dcp);
+		dcp_drm_crtc_vblank(dcp->crtc);
+		return;
+	}
+	if (fb)
+		dcp_v14_plane_scanout_size(p, ext, &width, &height);
+	/*
+	 * No swaps while an external display, or the one on the J613 internal
+	 * pipe's Type-C route, is off, unset, unplugged, or being described
+	 * again.
+	 */
+	if ((dcp->external || typec) &&
+	    (!dcp->v14 || !READ_ONCE(dcp->v14->powered) ||
+	     !dcp_v14_external_described(dcp->v14) ||
+	     !READ_ONCE(dcp->mode_state.valid) || !dcp->connector ||
+	     !READ_ONCE(dcp->connector->connected))) {
 		dcp_drm_crtc_vblank(dcp->crtc);
 		return;
 	}
 	if (!dcp->external)
 		dcp_v14_configure_backlight(dcp);
 	dcp->swap_start = ktime_get();
-	if (dcp->v14 && dcp_v14_present(dcp->v14, fb, width, height, dcp->notch_height, cs)) {
+	if (dcp->v14 && dcp_v14_present(dcp->v14, fb, width, height,
+					typec ? 0 : dcp->notch_height, cs)) {
 		dcp_drm_crtc_page_flip(dcp, ktime_get());
 		/*
 		 * The swap completed: the framebuffers this commit and earlier
@@ -3426,11 +3682,257 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	}
 }
 
+/*
+ * J613, with the lid closed: power the panel off (A472(0)), whether or
+ * not its CRTC is still on. The panel's connector
+ * reads disconnected while the lid is closed (see dcp_lid_work_fn()), and a
+ * compositor switches the CRTC off in its own time; until then its frames
+ * are dropped (dcp_v14_panel_dark()). Called with the lock held.
+ */
+static void dcp_v14_panel_off_locked(struct apple_dcp_v14 *v14)
+{
+	int ret;
+
+	if (v14->lid != 2 || v14->typec || v14->panel_off || v14->failed)
+		return;
+	ret = dcp_v14_power_call(v14, false);
+	if (!ret)
+		v14->panel_off = true;
+	dev_info(v14->dev, "lid closed: panel off (A472(0)): %d\n", ret);
+}
+
+/*
+ * J613: power the panel on again (A472(1)), its colour matrix with it, once
+ * IOMFB knows the lid is open: with the lid closed IOMFB takes the pipe for
+ * a second external display at power-on and the panel gets no frame. Called
+ * with the lock held.
+ */
+static void dcp_v14_panel_on_locked(struct apple_dcp_v14 *v14)
+{
+	int ret;
+
+	if (v14->lid == 2 || v14->typec || !v14->panel_off || v14->failed)
+		return;
+	ret = dcp_v14_power_call(v14, true);
+	if (!ret) {
+		v14->panel_off = false;
+		v14->ctm_valid = false;
+	}
+	if (ret)
+		dev_warn(v14->dev, "panel on (A472(1)) refused: %d; it stays dark until its CRTC is switched on again\n",
+			 ret);
+	else
+		dev_info(v14->dev, "panel on (A472(1)): 0\n");
+}
+
+/*
+ * J613: the internal pipe has a Type-C route, which only a powered-off panel
+ * leaves free; from now on the lid state counts (iomfb_v14_7_set_lid()).
+ * The route needs the DPTX endpoint; the DPAV controller endpoint is started
+ * too, as for the T6030 external processors (in the tests the firmware only
+ * sent reports there, no call to answer).
+ */
+int iomfb_v14_7_clamshell_start(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+	int ret;
+
+	if (!v14 || !v14->started || READ_ONCE(v14->failed))
+		return -ENODEV;
+	if (!apple_rtkit_has_endpoint(v14->rtk, DPTX_ENDPOINT)) {
+		dev_warn(dcp->dev, "no DPTX endpoint: the Type-C route stays unused\n");
+		return -ENODEV;
+	}
+	if (apple_rtkit_has_endpoint(v14->rtk, DPAV_CTRL_ENDPOINT))
+		dpav_ctrl_init(dcp);
+	ret = dptxep_init(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "DPTX endpoint did not start (%d): the Type-C route stays unused\n",
+			ret);
+		return ret;
+	}
+	mutex_lock(&v14->lock);
+	v14->clamshell = true;
+	mutex_unlock(&v14->lock);
+	dev_info(dcp->dev, "Type-C route ready: with the lid closed and the panel off, the internal pipe can drive a display on it\n");
+	return 0;
+}
+
+/*
+ * The pipe is free for a Type-C display: the lid is closed, the panel off,
+ * and its CRTC off as well, so that the display that takes the pipe does
+ * not share the CRTC with a panel the compositor still drives.
+ */
+bool iomfb_v14_7_clamshell_panel_off(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+
+	return v14 && READ_ONCE(v14->clamshell) && READ_ONCE(v14->lid) == 2 &&
+	       READ_ONCE(v14->panel_off) && READ_ONCE(v14->panel_blank) &&
+	       !READ_ONCE(v14->failed);
+}
+
+bool iomfb_v14_7_lid_open(struct apple_dcp *dcp)
+{
+	return dcp->v14 && READ_ONCE(dcp->v14->lid) == 1;
+}
+
+void iomfb_v14_7_typec_attach(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+
+	if (!v14)
+		return;
+	mutex_lock(&v14->lock);
+	v14->typec = true;
+	v14->described = 0;
+	v14->description_generation++;
+	v14->mode_live = false;
+	mutex_unlock(&v14->lock);
+}
+
+/* Called with the lock held. */
+static void dcp_v14_typec_power_off_locked(struct apple_dcp_v14 *v14)
+{
+	int ret;
+
+	if (!v14->typec || !v14->powered || v14->failed)
+		return;
+	ret = dcp_v14_set_power(v14, false);
+	dev_info(v14->dev, "Type-C display on the internal pipe off (A472(0)): %d\n", ret);
+}
+
+void iomfb_v14_7_typec_power_off(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+
+	if (!v14)
+		return;
+	mutex_lock(&v14->lock);
+	dcp_v14_typec_power_off_locked(v14);
+	mutex_unlock(&v14->lock);
+}
+
+void iomfb_v14_7_typec_detach(struct apple_dcp *dcp)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+	struct drm_framebuffer *retired = NULL;
+	struct dcp_display_mode *panel;
+
+	if (!v14)
+		return;
+	panel = kmemdup_array(v14->panel_modes, v14->nr_panel_modes, sizeof(*panel),
+			      GFP_KERNEL);
+	mutex_lock(&v14->lock);
+	dcp_v14_typec_power_off_locked(v14);
+	/* Off, it shows nothing: its last frame is not presented to the panel. */
+	if (!v14->powered)
+		retired = dcp_v14_publish_surface(v14, NULL, NULL, 0, 0, 0, 0);
+	v14->typec = false;
+	v14->powered = false;
+	v14->mode_live = false;
+	v14->described = 0;
+	v14->description_generation++;
+	mutex_unlock(&v14->lock);
+	if (retired)
+		drm_framebuffer_put(retired);
+	dcp_mode_invalidate(&dcp->mode_state);
+	/* The panel's one mode, for its connector again, and not that display's size. */
+	guard(mutex)(&dcp->modes_lock);
+	dcp->width_mm = 0;
+	dcp->height_mm = 0;
+	WRITE_ONCE(dcp->ext_bl_min, 0);
+	WRITE_ONCE(dcp->ext_bl_max, 0);
+	dcp->modes_generation++;
+	dcp->modes_provisional = false;
+	dcp->modes_admitted = !!panel;
+	if (panel) {
+		kfree(dcp->modes);
+		dcp->modes = panel;
+		dcp->nr_modes = v14->nr_panel_modes;
+	}
+}
+
+/*
+ * Tells the panel's IOMFB the lid state (A475, one u32: 1
+ * open, 2 closed; no reply). IOMFB keeps the value and hands it to its DPTX
+ * power controller at every panel power-on, which refuses any other value,
+ * so the real state is sent from the start.
+ *
+ * With the lid closed the panel is powered off, its CRTC on or not, after a
+ * black frame while IOMFB still has the lid open; from A475(2) on no frame
+ * goes to the panel (dcp_v14_panel_dark()). With the lid open a panel whose
+ * CRTC is on is powered on again, after A475(1).
+ */
+void iomfb_v14_7_set_lid(struct apple_dcp *dcp, bool closed)
+{
+	struct apple_dcp_v14 *v14 = dcp->v14;
+	__le32 state = cpu_to_le32(closed ? 2 : 1);
+	struct drm_framebuffer *retired = NULL;
+	int ret;
+
+	if (!v14 || !READ_ONCE(v14->clamshell))
+		return;
+	mutex_lock(&v14->lock);
+	if (v14->failed)
+		goto out;
+	/* The black frame and the lid state under one lock: no swap between. */
+	if (closed && v14->lid != 2 && !v14->panel_off && !v14->panel_blank && !v14->typec)
+		dcp_v14_present_locked(v14, NULL, 0, 0, 0, NULL, &retired);
+	if (v14->lid != le32_to_cpu(state)) {
+		ret = dcp_v14_call(v14, A(475), &state, sizeof(state), NULL, 0, 0);
+		dev_info(dcp->dev, "lid %s: display firmware told (A475(%u)): %d\n",
+			 closed ? "closed" : "open", le32_to_cpu(state), ret);
+		if (ret)
+			goto out;
+		v14->lid = le32_to_cpu(state);
+	}
+	if (closed) {
+		dcp_v14_panel_off_locked(v14);
+		/*
+		 * A panel CRTC that was never switched on (the lid was closed
+		 * at boot, and the panel's connector has read disconnected
+		 * since) is as blank as one switched off: the pipe is free.
+		 */
+		if (!READ_ONCE(dcp->clamshell_crtc_on))
+			v14->panel_blank = true;
+	} else if (!v14->panel_blank) {
+		dcp_v14_panel_on_locked(v14);
+	}
+out:
+	mutex_unlock(&v14->lock);
+	if (retired)
+		drm_framebuffer_put(retired);
+}
+
 void iomfb_v14_7_poweron(struct apple_dcp *dcp)
 {
+	struct apple_dcp_v14 *v14 = dcp->v14;
+
 	/* The next present restores a level only after Linux has set one. */
-	if (dcp->v14 && dcp_v14_bl_dpms_applies(dcp->v14, dcp))
+	if (dcp->v14 && !READ_ONCE(dcp->v14->typec) && dcp_v14_bl_dpms_applies(dcp->v14, dcp))
 		dcp_backlight_dpms(dcp, true);
+
+	/*
+	 * The panel stays on; the next swap shows the plane again. A display
+	 * on the J613 internal pipe's Type-C route is powered by its mode set.
+	 */
+	if (dcp->external || !v14 || !v14->started || READ_ONCE(v14->typec))
+		return;
+	mutex_lock(&v14->lock);
+	v14->panel_blank = false;
+	/*
+	 * Powered off with the lid closed: on again once the lid is open. A
+	 * CRTC switched on while it is closed (the panel's connector reads
+	 * disconnected then) leaves the panel off and gets no frames; the lid
+	 * opening powers the panel on (iomfb_v14_7_set_lid()).
+	 */
+	if (v14->panel_off && v14->lid == 2)
+		dev_warn_once(dcp->dev, "panel CRTC on with the lid closed: the panel stays off until the lid opens\n");
+	dcp_v14_panel_on_locked(v14);
+	mutex_unlock(&v14->lock);
+	if (v14->clamshell)
+		dcp_clamshell_changed(dcp);
 }
 
 void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
@@ -3451,9 +3953,27 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 		dcp_mode_invalidate(&dcp->mode_state);
 		return;
 	}
-	/* Blank to black; the panel and the DCP stay powered. */
-	if (v14 && v14->started)
-		dcp_v14_blank(v14, dcp);
+	/* So is the display on the J613 internal pipe's Type-C route. */
+	if (v14 && READ_ONCE(v14->typec)) {
+		iomfb_v14_7_typec_power_off(dcp);
+		dcp_mode_invalidate(&dcp->mode_state);
+		return;
+	}
+	/*
+	 * Blank to black; the panel and the DCP stay powered, unless the lid
+	 * is closed (J613): then the panel is powered off.
+	 */
+	if (v14 && v14->started) {
+		if (!dcp_v14_panel_dark(v14))
+			dcp_v14_blank(v14, dcp);
+		mutex_lock(&v14->lock);
+		v14->panel_blank = true;
+		if (v14->clamshell)
+			dcp_v14_panel_off_locked(v14);
+		mutex_unlock(&v14->lock);
+		if (v14->clamshell)
+			dcp_clamshell_changed(dcp);
+	}
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
@@ -3461,4 +3981,5 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 #include "iomfb_v14_7_external_modeset_test.c"
 #include "iomfb_v14_7_backlight_test.c"
 #include "iomfb_v14_7_backlight_lifetime_test.c"
+#include "iomfb_v14_7_locked_mode_test.c"
 #endif

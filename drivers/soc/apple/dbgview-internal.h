@@ -3,6 +3,7 @@
 #define _DBGVIEW_INTERNAL_H
 
 #include <linux/ioport.h>
+#include <linux/mod_devicetable.h>
 #include <linux/seq_file.h>
 
 struct dbgview {
@@ -18,6 +19,7 @@ ssize_t dbgview_regs_read(struct file *file, char __user *ubuf,
 int dbgview_snapshot(struct seq_file *s, unsigned int bytes);
 extern const struct file_operations dbgview_regs_fops;
 const struct file_operations *dbgview_test_snapshot_fops(void);
+const struct of_device_id *dbgview_test_of_match(void);
 #endif
 
 #endif

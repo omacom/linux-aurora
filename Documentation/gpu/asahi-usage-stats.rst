@@ -98,7 +98,7 @@ and drains the statistics rings, as a read of ``agx_stats`` does, for the
 frequency keys.
 
 G16S and G17P device utilisation
-------------------------------
+--------------------------------
 
 The shared G17 backend also exposes device-wide utilisation through the existing
 ``agx_stats`` sysfs attribute. Both firmware graphs use the same decoder for
@@ -188,7 +188,7 @@ unsupported. ``busy_ns`` is device-wide, as on G13 and G14; it does not change
 fdinfo's per-client ``drm-engine-*`` counters.
 
 Deferred shared power telemetry
-------------------------------
+-------------------------------
 
 Current pstate and requested/achieved frequency remain unsupported on T6040
 (M4 Pro, V25G83), which is left on ``Protocol::NONE`` because it has not been

@@ -51,9 +51,9 @@ const fn agx3(
 }
 
 // G18 (M6 family). Family byte 0xc, variant 2: 26A428
-// `AGX·PI_400·G·A0·Accelerator::readChipInfo` @ 0xfffffe0008c3d3a0 compares
-// the family byte with 0xc @ 0xfffffe0008c3d49c and gives variant 2 the
-// 12-core G configuration @ 0xfffffe0008c3d4bc..0x4c8. Native J873 registry
+// `AGX·PI_400·G·A0·Accelerator::readChipInfo` compares
+// the family byte with 0xc and gives variant 2 the
+// 12-core G configuration. Native J873 registry
 // (AGXAcceleratorG18G): gpu_gen=18, gpu_var=G, usc_gen=3, is_sksm=1,
 // num_cores=12, num_gps=6, num_mgpus=2, core_mask_list=(63,63),
 // num_frags=12, kickid_qid_shift=40, kickid_qid_mask=127. The live ID

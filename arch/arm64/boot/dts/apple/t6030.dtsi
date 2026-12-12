@@ -13,6 +13,7 @@
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	#address-cells = <2>;
@@ -22,6 +23,19 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+	};
+
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6030-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+		apple,low-power-smc-notice;
 	};
 
 	cpus {
@@ -84,6 +98,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -98,6 +113,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e02: cpu@2 {
@@ -112,6 +128,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e03: cpu@3 {
@@ -126,6 +143,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e04: cpu@4 {
@@ -140,6 +158,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e05: cpu@5 {
@@ -154,6 +173,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <851>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -168,6 +188,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -182,6 +203,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -196,6 +218,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -210,6 +233,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p04: cpu@10104 {
@@ -224,6 +248,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p05: cpu@10105 {
@@ -238,6 +263,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -255,6 +281,23 @@
 		};
 	};
 
+	/*
+	 * opp-microwatt is the power one busy CPU adds at each state, measured
+	 * on a J514S (11-core M3 Pro) with the SMC's cluster power keys (PPMC
+	 * for the E cluster, PP0C for the P cluster): the cluster pinned to
+	 * the state, all of its CPUs busy minus the cluster idle, divided by
+	 * the number of CPUs, each state starting at 56-66 C. The values are
+	 * curves fitted to the measurements so that they rise monotonically,
+	 * ln(P/mW) = a + b ln f + c (ln f)^2 with f in GHz:
+	 * E: a = 4.760, b = 1.046, c = 0.946 (rms deviation 11 mW),
+	 * P: a = 5.591, b = 1.250, c = 0.499 (rms deviation 80 mW).
+	 *
+	 * From 3576 MHz up, the P cluster's power stops rising at about
+	 * 19.5 W with all five CPUs busy, and the E cluster's at 2748 MHz is
+	 * that of 2640 MHz: the hardware limits the top states by itself.
+	 * Their values are the fitted curves extrapolated, the power these
+	 * states would draw unlimited.
+	 */
 	sawtooth_opp: opp-table-0 {
 		compatible = "operating-points-v2";
 		opp-shared;
@@ -263,41 +306,49 @@
 			opp-hz = /bits/ 64 <744000000>;
 			opp-level = <1>;
 			clock-latency-ns = <7700>;
+			opp-microwatt = <93000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <1044000000>;
 			opp-level = <2>;
 			clock-latency-ns = <21200>;
+			opp-microwatt = <122000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1476000000>;
 			opp-level = <3>;
 			clock-latency-ns = <26400>;
+			opp-microwatt = <202000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <2004000000>;
 			opp-level = <4>;
 			clock-latency-ns = <40500>;
+			opp-microwatt = <381000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2268000000>;
 			opp-level = <5>;
 			clock-latency-ns = <44400>;
+			opp-microwatt = <518000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2448000000>;
 			opp-level = <6>;
 			clock-latency-ns = <47200>;
+			opp-microwatt = <635000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2640000000>;
 			opp-level = <7>;
 			clock-latency-ns = <52000>;
+			opp-microwatt = <785000>;
 		};
 		opp08 {
 			opp-hz = /bits/ 64 <2748000000>;
 			opp-level = <8>;
 			clock-latency-ns = <52000>;
+			opp-microwatt = <883000>;
 		};
 	};
 
@@ -309,101 +360,121 @@
 			opp-hz = /bits/ 64 <696000000>;
 			opp-level = <1>;
 			clock-latency-ns = <8600>;
+			opp-microwatt = <182000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <1092000000>;
 			opp-level = <2>;
 			clock-latency-ns = <18700>;
+			opp-microwatt = <300000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1356000000>;
 			opp-level = <3>;
 			clock-latency-ns = <20700>;
+			opp-microwatt = <411000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1596000000>;
 			opp-level = <4>;
 			clock-latency-ns = <24800>;
+			opp-microwatt = <536000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1884000000>;
 			opp-level = <5>;
 			clock-latency-ns = <30700>;
+			opp-microwatt = <723000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2172000000>;
 			opp-level = <6>;
 			clock-latency-ns = <34400>;
+			opp-microwatt = <954000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2424000000>;
 			opp-level = <7>;
 			clock-latency-ns = <39600>;
+			opp-microwatt = <1199000>;
 		};
 		opp08 {
 			opp-hz = /bits/ 64 <2616000000>;
 			opp-level = <8>;
 			clock-latency-ns = <40000>;
+			opp-microwatt = <1414000>;
 		};
 		opp09 {
 			opp-hz = /bits/ 64 <2808000000>;
 			opp-level = <9>;
 			clock-latency-ns = <41800>;
+			opp-microwatt = <1658000>;
 		};
 		opp10 {
 			opp-hz = /bits/ 64 <2988000000>;
 			opp-level = <10>;
 			clock-latency-ns = <45300>;
+			opp-microwatt = <1914000>;
 		};
 		opp11 {
 			opp-hz = /bits/ 64 <3144000000>;
 			opp-level = <11>;
 			clock-latency-ns = <46700>;
+			opp-microwatt = <2160000>;
 		};
 		opp12 {
 			opp-hz = /bits/ 64 <3288000000>;
 			opp-level = <12>;
 			clock-latency-ns = <49200>;
+			opp-microwatt = <2406000>;
 		};
 		opp13 {
 			opp-hz = /bits/ 64 <3420000000>;
 			opp-level = <13>;
 			clock-latency-ns = <53900>;
+			opp-microwatt = <2651000>;
 		};
 		opp14 {
 			opp-hz = /bits/ 64 <3576000000>;
 			opp-level = <14>;
 			clock-latency-ns = <53700>;
+			opp-microwatt = <2964000>;
 		};
 		opp15 {
 			opp-hz = /bits/ 64 <3624000000>;
 			opp-level = <15>;
 			clock-latency-ns = <54000>;
+			opp-microwatt = <3065000>;
 		};
 		opp16 {
 			opp-hz = /bits/ 64 <3708000000>;
 			opp-level = <16>;
 			clock-latency-ns = <54000>;
+			opp-microwatt = <3250000>;
 		};
 		opp17 {
 			opp-hz = /bits/ 64 <3780000000>;
 			opp-level = <17>;
 			clock-latency-ns = <54100>;
+			opp-microwatt = <3414000>;
 		};
 		opp18 {
 			opp-hz = /bits/ 64 <3864000000>;
 			opp-level = <18>;
 			clock-latency-ns = <54300>;
+			opp-microwatt = <3614000>;
 		};
 		opp19 {
 			opp-hz = /bits/ 64 <3960000000>;
 			opp-level = <19>;
 			clock-latency-ns = <58400>;
+			opp-microwatt = <3853000>;
 		};
 		opp20 {
 			opp-hz = /bits/ 64 <4056000000>;
 			opp-level = <20>;
 			clock-latency-ns = <58700>;
+			opp-microwatt = <4105000>;
 		};
 	};
 
@@ -415,6 +486,13 @@
 			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	cpu_pmu: pmu {
+		compatible = "apple,t6030-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	clkref: clock-ref {
@@ -689,6 +767,7 @@
 				<&ps_isp_cpu>, <&ps_isp_fe>, <&ps_dprx>,
 				<&ps_isp_secure>, <&ps_isp_be>, <&ps_isp_clr>;
 			apple,dart-vm-size = <0x0 0xa0000000>;
+			apple,ane = <&ane>;
 
 			status = "disabled";
 		};
@@ -723,7 +802,7 @@
 			status = "disabled";
 		};
 
-		avd: avd@30a000000 {
+		avd: avd@30b080000 {
 			compatible = "apple,t6030-avd", "apple,t8122-avd";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 788 IRQ_TYPE_LEVEL_HIGH>,
@@ -740,6 +819,11 @@
 				<0x3 0x0b100000 0x0 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			iommus = <&avd_dart 0>;
+			/*
+			 * The decoder snoops the CPU caches, as on T8103 and T8122:
+			 * frames are mapped cached and need no cache maintenance.
+			 */
+			dma-coherent;
 		};
 
 		avd_dart: iommu@30b010000 {
@@ -849,6 +933,8 @@
 
 		pmp_report: pmp_report@3503c0000 {
 			compatible = "apple,t6030-pmp-v2-report";
+			apple,pmp-tables = <&pmp>;
+			apple,cpu-memory-floor = <0x21 2 0x25 4>;
 			reg = <0x3 0x503c0000 0x0 0x20000>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
@@ -963,7 +1049,7 @@
 
 		pmp: pmp@350500000 {
 			compatible = "apple,t6030-pmp-v2", "apple,t6000-pmp-v2";
-			reg = <0x3 0x50500000 0x0 0x80000>,
+			reg = <0x3 0x50500000 0x0 0xc0000>,
 			      <0x3 0x50c00000 0x0 0x4000>;
 			reg-names = "pmp", "asc";
 			mboxes = <&pmp_mbox>;
@@ -1053,6 +1139,432 @@
 			interrupts = <AIC_IRQ 480 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		/* System sleep controller; enabled by qualified boards. */
+		t6030_sleep: sleep-controller@3642d4000 {
+			compatible = "apple,t6030-sleep";
+			reg = <0x3 0x642d4000 0x0 0x4>,
+			      <0x3 0x50724000 0x0 0x4000>,
+			      <0x3 0x50734000 0x0 0x10>,
+			      <0x3 0x50768000 0x0 0x40>,
+			      <0x3 0x50780000 0x0 0x8>,
+			      <0x3 0x50700000 0x0 0x18000>,
+			      <0x3 0x642b0000 0x0 0x30>,
+			      <0x3 0x64004000 0x0 0x48>,
+			      <0x3 0x64714000 0x0 0x100>,
+			      <0x3 0x64280000 0x0 0x4000>,
+			      <0x3 0x64908000 0x0 0x100>,
+			      <0x3 0x50040000 0x0 0x60>,
+			      <0x3 0x5005c000 0x0 0x4>,
+			      <0x2 0x90e80000 0x0 0x18000>,
+			      <0x2 0x20000000 0x0 0xc0000>,
+			      <0x2 0x22000000 0x0 0xc0000>,
+			      <0x2 0x20400000 0x0 0x4000>,
+			      <0x3 0x503c0000 0x0 0x20000>,
+			      <0x2 0x10e40000 0x0 0xc000>,
+			      <0x2 0x11e40000 0x0 0xc000>,
+			      <0x2 0x201c1c00 0x0 0x4>,
+			      <0x2 0x221c1c00 0x0 0x4>,
+			      <0x2 0x20600000 0x0 0x1000>,
+			      <0x2 0x20800000 0x0 0x1000>,
+			      <0x2 0x20a00000 0x0 0x1000>,
+			      <0x2 0x20c00000 0x0 0x1000>,
+			      <0x2 0x20e00000 0x0 0x1000>,
+			      <0x2 0x22400000 0x0 0x1000>,
+			      <0x2 0x22600000 0x0 0x1000>,
+			      <0x2 0x22800000 0x0 0x1000>,
+			      <0x2 0x22a00000 0x0 0x1000>,
+			      <0x2 0x22c00000 0x0 0x1000>,
+			      <0x2 0x22e00000 0x0 0x1000>,
+			      <0x3 0x50c08000 0x0 0x4000>,
+			      <0x3 0x500400c0 0x0 0x10>;
+			reg-names = "commit", "pwrgate", "cpu-start", "cllt", "cluster",
+				    "ps", "wdt", "wake", "spmi", "ps-aon", "spmi-a0",
+				    "clk-mux", "clk-perf", "ps-gpu", "amcc0", "amcc1",
+				    "dcs0", "ptd", "cpm-e", "cpm-p", "amcc0-mc", "amcc1-mc",
+				    "dcs0-ch1", "dcs0-ch2", "dcs0-ch3", "dcs0-ch4", "dcs0-ch5",
+				    "dcs1-ch0", "dcs1-ch1", "dcs1-ch2", "dcs1-ch3", "dcs1-ch4",
+				    "dcs1-ch5", "pmp-mbox", "mca-switch";
+			apple,display-coprocessors = <&dcp>, <&dcpext>, <&dcpext1>;
+			apple,display-darts = <&dcp_dart>, <&dcpext_dart>, <&dcpext1_dart>;
+			apple,pcie-host = <&pcie0>;
+			apple,pcie-darts = <&pcie0_dart_0>, <&pcie0_dart_1>;
+			apple,pinctrl = <&pinctrl_ap>;
+			/* From the T6030 ADT gpio0 no-restore-gpio-pins */
+			apple,pinctrl-skip-pins = <5 6 17>;
+			apple,sep-dart = <&sep_dart>;
+			apple,mtp-dart = <&mtp_dart>;
+			apple,i2c6 = <&i2c6>;
+			/* The ADT's pmgr ap-wake-sources */
+			apple,wake-enable = <3 51 74 83 87 88 89 90 91 92 93 94 104 111
+					     113 132 133 147 159 169 185 190 214>;
+			/*
+			 * SMC pmVC value followed by minimum spacings in us: sleep warning
+			 * to pmVC, pmVC to SLPA, SLPA to AP idle, AP idle to commit, and
+			 * wake notice to pmVC (0 on T6030).
+			 */
+			apple,smc-sleep-policy = <0x100 286300 4446000 560 9510 0>;
+			/*
+			 * macOS 27.2's entry sequences on J516s: PTD no-demand votes (64-bit),
+			 * then WD0 off, AMCC ways/planes, DCS, GPU PMGR, CPU power gates,
+			 * perf word, AFR=0, clusters, SIO, clock muxes, CLLT.
+			 */
+			apple,seq-prepare =
+				<8 17 0x10900 0x20000000>,
+				<8 17 0x10900 0x20000000>,
+				<8 17 0x10908 0x20000000>,
+				<8 17 0x10918 0x20000000>,
+				<8 17 0x10900 0x20000000>,
+				<8 17 0x10908 0x20000000>,
+				<8 17 0x10918 0x20000000>,
+				<0 17 0x18328 0x20000>;
+			apple,seq-notice =
+				<8 17 0x10900 0x20000000>,
+				<8 17 0x10908 0x20000000>,
+				<8 17 0x10918 0x20000000>;
+			apple,seq-commit =
+				/* WD0 off, then SLC off */
+				<0 6 0xc 0x0>,
+				<16 0 0x0 0x0>,
+				/* AMCC0's planes' ways, a bit at a time, in 64-bit accesses */
+				<17 14 0x24000 0x1>,
+				<17 14 0x24000 0x2>,
+				<17 14 0x24000 0x4>,
+				<17 14 0x24000 0x8>,
+				<17 14 0x24000 0x10>,
+				<17 14 0x24000 0x20>,
+				<17 14 0x24000 0x40>,
+				<17 14 0x24000 0x80>,
+				<17 14 0x24000 0x100>,
+				<17 14 0x24000 0x200>,
+				<17 14 0x24000 0x400>,
+				<17 14 0x24000 0x800>,
+				<17 14 0x24000 0x1000>,
+				<17 14 0x24000 0x2000>,
+				<17 14 0x24000 0x4000>,
+				<17 14 0x24000 0x8000>,
+				<17 14 0x64000 0x1>,
+				<17 14 0x64000 0x2>,
+				<17 14 0x64000 0x4>,
+				<17 14 0x64000 0x8>,
+				<17 14 0x64000 0x10>,
+				<17 14 0x64000 0x20>,
+				<17 14 0x64000 0x40>,
+				<17 14 0x64000 0x80>,
+				<17 14 0x64000 0x100>,
+				<17 14 0x64000 0x200>,
+				<17 14 0x64000 0x400>,
+				<17 14 0x64000 0x800>,
+				<17 14 0x64000 0x1000>,
+				<17 14 0x64000 0x2000>,
+				<17 14 0x64000 0x4000>,
+				<17 14 0x64000 0x8000>,
+				<17 14 0xa4000 0x1>,
+				<17 14 0xa4000 0x2>,
+				<17 14 0xa4000 0x4>,
+				<17 14 0xa4000 0x8>,
+				<17 14 0xa4000 0x10>,
+				<17 14 0xa4000 0x20>,
+				<17 14 0xa4000 0x40>,
+				<17 14 0xa4000 0x80>,
+				<17 14 0xa4000 0x100>,
+				<17 14 0xa4000 0x200>,
+				<17 14 0xa4000 0x400>,
+				<17 14 0xa4000 0x800>,
+				<17 14 0xa4000 0x1000>,
+				<17 14 0xa4000 0x2000>,
+				/* Each AMCC plane stage word, 3 to 2 to 0 */
+				<9 14 0x24800 0x1>,
+				<9 14 0x24800 0x2>,
+				<9 14 0x64800 0x1>,
+				<9 14 0x64800 0x2>,
+				<9 14 0xa4800 0x1>,
+				<9 14 0xa4800 0x2>,
+				<9 15 0x24800 0x1>,
+				<9 15 0x24800 0x2>,
+				<9 15 0x64800 0x1>,
+				<9 15 0x64800 0x2>,
+				<9 15 0xa4800 0x1>,
+				<9 15 0xa4800 0x2>,
+				/* DCS */
+				<3 16 0x584 0x1>,
+				<3 16 0x584 0x2>,
+				<3 16 0x584 0x4>,
+				<3 16 0x584 0x8>,
+				<3 16 0x584 0x10>,
+				<3 16 0x584 0x20>,
+				<3 16 0x584 0x40>,
+				<3 16 0x584 0x80>,
+				<3 16 0x584 0x100>,
+				<3 16 0x588 0x1>,
+				<3 16 0x588 0x10>,
+				/* Read both AMCC0 status words twice after the final DCS step */
+				<11 14 0x27068 0x0>,
+				<11 14 0x27068 0x0>,
+				<11 14 0x27070 0x0>,
+				<11 14 0x27070 0x0>,
+				/*
+				 * GPU PMGR, CPU power gates, perf, AFR=0, clusters, SIO, clk-
+				 * mux, CLLT
+				 */
+				<3 13 0x10000 0x1>,
+				<0 1 0xc0 0x80000000>,
+				<0 1 0xc8 0x80000000>,
+				<0 1 0xc0 0x80000000>,
+				<0 1 0xc8 0x80000000>,
+				<0 13 0x15000 0x0>,
+				<1 13 0x153e0 0x0>,
+				<0 13 0x14000 0x0>,
+				<1 13 0x143e0 0x0>,
+				<0 13 0x14400 0x0>,
+				<1 13 0x147e0 0x0>,
+				<0 13 0x14800 0x0>,
+				<1 13 0x14be0 0x0>,
+				<0 13 0x14c00 0x0>,
+				<1 13 0x14fe0 0x0>,
+				<4 12 0x0 0x0>,
+				<0 13 0x100 0x0>,
+				<0 4 0x0 0x0>,
+				<0 4 0x4 0x0>,
+				<3 5 0x1b8 0x10000000>,
+				<3 5 0x1d0 0x10000000>,
+				<0 11 0x48 0x80100000>,
+				<0 11 0x50 0x80100000>,
+				<0 11 0x4c 0x80100000>,
+				<0 11 0x40 0x80100000>,
+				<0 11 0x3c 0x80100000>,
+				<3 3 0x24 0x30000>;
+			/*
+			 * macOS 27.2's wake on J516s: each complex's word, waited on, and two CPU
+			 * power gates; after the power words, the other two gates, then
+			 * the AMCCs' ways and planes and the DCS back.
+			 */
+			apple,seq-wake-early =
+				/* Each complex on, waited on, and read again */
+				<1 4 0x0 0>, <0 4 0x0 0xf>, <6 4 0x0 0x10>, <1 4 0x0 0>,
+				<1 4 0x4 0>, <0 4 0x4 0xf>, <6 4 0x4 0x10>, <1 4 0x4 0>,
+				<2 1 0x0 0x80000000>, <2 1 0x60 0x80000000>;
+			apple,seq-wake =
+				<2 1 0xc0 0x80000000>, <2 1 0xc8 0x80000000>,
+				/* AMCC0's ways that were on, a bit at a time, after their words */
+				<0x4000f 14 0x24000 0x1>,
+				<13 14 0x24010 0>, <13 14 0x24018 0>,
+				<11 14 0x25000 0>, <10 14 0x24000 0x1>,
+				<0x4000f 14 0x24000 0x2>,
+				<13 14 0x24020 0>, <13 14 0x24028 0>,
+				<11 14 0x25008 0>, <10 14 0x24000 0x2>,
+				<0x4000f 14 0x24000 0x4>,
+				<13 14 0x24030 0>, <13 14 0x24038 0>,
+				<11 14 0x25010 0>, <10 14 0x24000 0x4>,
+				<0x4000f 14 0x24000 0x8>,
+				<13 14 0x24040 0>, <13 14 0x24048 0>,
+				<11 14 0x25018 0>, <10 14 0x24000 0x8>,
+				<0x4000f 14 0x24000 0x10>,
+				<13 14 0x24050 0>, <13 14 0x24058 0>,
+				<11 14 0x25020 0>, <10 14 0x24000 0x10>,
+				<0x4000f 14 0x24000 0x20>,
+				<13 14 0x24060 0>, <13 14 0x24068 0>,
+				<11 14 0x25028 0>, <10 14 0x24000 0x20>,
+				<0x4000f 14 0x24000 0x40>,
+				<13 14 0x24070 0>, <13 14 0x24078 0>,
+				<11 14 0x25030 0>, <10 14 0x24000 0x40>,
+				<0x4000f 14 0x24000 0x80>,
+				<13 14 0x24080 0>, <13 14 0x24088 0>,
+				<11 14 0x25038 0>, <10 14 0x24000 0x80>,
+				<0x4000f 14 0x24000 0x100>,
+				<13 14 0x24090 0>, <13 14 0x24098 0>,
+				<11 14 0x25040 0>, <10 14 0x24000 0x100>,
+				<0x4000f 14 0x24000 0x200>,
+				<13 14 0x240a0 0>, <13 14 0x240a8 0>,
+				<11 14 0x25048 0>, <10 14 0x24000 0x200>,
+				<0x4000f 14 0x24000 0x400>,
+				<13 14 0x240b0 0>, <13 14 0x240b8 0>,
+				<11 14 0x25050 0>, <10 14 0x24000 0x400>,
+				<0x4000f 14 0x24000 0x800>,
+				<13 14 0x240c0 0>, <13 14 0x240c8 0>,
+				<11 14 0x25058 0>, <10 14 0x24000 0x800>,
+				<0x4000f 14 0x24000 0x1000>,
+				<13 14 0x240d0 0>, <13 14 0x240d8 0>,
+				<11 14 0x25060 0>, <10 14 0x24000 0x1000>,
+				<0x4000f 14 0x24000 0x2000>,
+				<13 14 0x240e0 0>, <13 14 0x240e8 0>,
+				<11 14 0x25068 0>, <10 14 0x24000 0x2000>,
+				<0x4000f 14 0x24000 0x4000>,
+				<13 14 0x240f0 0>, <13 14 0x240f8 0>,
+				<11 14 0x25070 0>, <10 14 0x24000 0x4000>,
+				<0x4000f 14 0x24000 0x8000>,
+				<13 14 0x24100 0>, <13 14 0x24108 0>,
+				<11 14 0x25078 0>, <10 14 0x24000 0x8000>,
+				<0x4000f 14 0x64000 0x1>,
+				<13 14 0x64010 0>, <13 14 0x64018 0>,
+				<11 14 0x65000 0>, <10 14 0x64000 0x1>,
+				<0x4000f 14 0x64000 0x2>,
+				<13 14 0x64020 0>, <13 14 0x64028 0>,
+				<11 14 0x65008 0>, <10 14 0x64000 0x2>,
+				<0x4000f 14 0x64000 0x4>,
+				<13 14 0x64030 0>, <13 14 0x64038 0>,
+				<11 14 0x65010 0>, <10 14 0x64000 0x4>,
+				<0x4000f 14 0x64000 0x8>,
+				<13 14 0x64040 0>, <13 14 0x64048 0>,
+				<11 14 0x65018 0>, <10 14 0x64000 0x8>,
+				<0x4000f 14 0x64000 0x10>,
+				<13 14 0x64050 0>, <13 14 0x64058 0>,
+				<11 14 0x65020 0>, <10 14 0x64000 0x10>,
+				<0x4000f 14 0x64000 0x20>,
+				<13 14 0x64060 0>, <13 14 0x64068 0>,
+				<11 14 0x65028 0>, <10 14 0x64000 0x20>,
+				<0x4000f 14 0x64000 0x40>,
+				<13 14 0x64070 0>, <13 14 0x64078 0>,
+				<11 14 0x65030 0>, <10 14 0x64000 0x40>,
+				<0x4000f 14 0x64000 0x80>,
+				<13 14 0x64080 0>, <13 14 0x64088 0>,
+				<11 14 0x65038 0>, <10 14 0x64000 0x80>,
+				<0x4000f 14 0x64000 0x100>,
+				<13 14 0x64090 0>, <13 14 0x64098 0>,
+				<11 14 0x65040 0>, <10 14 0x64000 0x100>,
+				<0x4000f 14 0x64000 0x200>,
+				<13 14 0x640a0 0>, <13 14 0x640a8 0>,
+				<11 14 0x65048 0>, <10 14 0x64000 0x200>,
+				<0x4000f 14 0x64000 0x400>,
+				<13 14 0x640b0 0>, <13 14 0x640b8 0>,
+				<11 14 0x65050 0>, <10 14 0x64000 0x400>,
+				<0x4000f 14 0x64000 0x800>,
+				<13 14 0x640c0 0>, <13 14 0x640c8 0>,
+				<11 14 0x65058 0>, <10 14 0x64000 0x800>,
+				<0x4000f 14 0x64000 0x1000>,
+				<13 14 0x640d0 0>, <13 14 0x640d8 0>,
+				<11 14 0x65060 0>, <10 14 0x64000 0x1000>,
+				<0x4000f 14 0x64000 0x2000>,
+				<13 14 0x640e0 0>, <13 14 0x640e8 0>,
+				<11 14 0x65068 0>, <10 14 0x64000 0x2000>,
+				<0x4000f 14 0x64000 0x4000>,
+				<13 14 0x640f0 0>, <13 14 0x640f8 0>,
+				<11 14 0x65070 0>, <10 14 0x64000 0x4000>,
+				<0x4000f 14 0x64000 0x8000>,
+				<13 14 0x64100 0>, <13 14 0x64108 0>,
+				<11 14 0x65078 0>, <10 14 0x64000 0x8000>,
+				<0x4000f 14 0xa4000 0x1>,
+				<13 14 0xa4010 0>, <13 14 0xa4018 0>,
+				<11 14 0xa5000 0>, <10 14 0xa4000 0x1>,
+				<0x4000f 14 0xa4000 0x2>,
+				<13 14 0xa4020 0>, <13 14 0xa4028 0>,
+				<11 14 0xa5008 0>, <10 14 0xa4000 0x2>,
+				<0x4000f 14 0xa4000 0x4>,
+				<13 14 0xa4030 0>, <13 14 0xa4038 0>,
+				<11 14 0xa5010 0>, <10 14 0xa4000 0x4>,
+				<0x4000f 14 0xa4000 0x8>,
+				<13 14 0xa4040 0>, <13 14 0xa4048 0>,
+				<11 14 0xa5018 0>, <10 14 0xa4000 0x8>,
+				<0x4000f 14 0xa4000 0x10>,
+				<13 14 0xa4050 0>, <13 14 0xa4058 0>,
+				<11 14 0xa5020 0>, <10 14 0xa4000 0x10>,
+				<0x4000f 14 0xa4000 0x20>,
+				<13 14 0xa4060 0>, <13 14 0xa4068 0>,
+				<11 14 0xa5028 0>, <10 14 0xa4000 0x20>,
+				<0x4000f 14 0xa4000 0x40>,
+				<13 14 0xa4070 0>, <13 14 0xa4078 0>,
+				<11 14 0xa5030 0>, <10 14 0xa4000 0x40>,
+				<0x4000f 14 0xa4000 0x80>,
+				<13 14 0xa4080 0>, <13 14 0xa4088 0>,
+				<11 14 0xa5038 0>, <10 14 0xa4000 0x80>,
+				<0x4000f 14 0xa4000 0x100>,
+				<13 14 0xa4090 0>, <13 14 0xa4098 0>,
+				<11 14 0xa5040 0>, <10 14 0xa4000 0x100>,
+				<0x4000f 14 0xa4000 0x200>,
+				<13 14 0xa40a0 0>, <13 14 0xa40a8 0>,
+				<11 14 0xa5048 0>, <10 14 0xa4000 0x200>,
+				<0x4000f 14 0xa4000 0x400>,
+				<13 14 0xa40b0 0>, <13 14 0xa40b8 0>,
+				<11 14 0xa5050 0>, <10 14 0xa4000 0x400>,
+				<0x4000f 14 0xa4000 0x800>,
+				<13 14 0xa40c0 0>, <13 14 0xa40c8 0>,
+				<11 14 0xa5058 0>, <10 14 0xa4000 0x800>,
+				<0x4000f 14 0xa4000 0x1000>,
+				<13 14 0xa40d0 0>, <13 14 0xa40d8 0>,
+				<11 14 0xa5060 0>, <10 14 0xa4000 0x1000>,
+				<0x4000f 14 0xa4000 0x2000>,
+				<13 14 0xa40e0 0>, <13 14 0xa40e8 0>,
+				<11 14 0xa5068 0>, <10 14 0xa4000 0x2000>,
+				/* Stage bits that were on, 0 to 1 to 3, after their words */
+				<0x4000f 14 0x24800 0x1>,
+				<13 14 0x24858 0>, <13 14 0x24810 0>, <13 14 0x24860 0>,
+				<10 14 0x24800 0x1>,
+				<0x3000f 14 0x24800 0x2>,
+				<13 14 0x24868 0>, <13 14 0x24870 0>,
+				<10 14 0x24800 0x2>,
+				<0x4000f 14 0x64800 0x1>,
+				<13 14 0x64858 0>, <13 14 0x64810 0>, <13 14 0x64860 0>,
+				<10 14 0x64800 0x1>,
+				<0x3000f 14 0x64800 0x2>,
+				<13 14 0x64868 0>, <13 14 0x64870 0>,
+				<10 14 0x64800 0x2>,
+				<0x4000f 14 0xa4800 0x1>,
+				<13 14 0xa4858 0>, <13 14 0xa4810 0>, <13 14 0xa4860 0>,
+				<10 14 0xa4800 0x1>,
+				<0x3000f 14 0xa4800 0x2>,
+				<13 14 0xa4868 0>, <13 14 0xa4870 0>,
+				<10 14 0xa4800 0x2>,
+				<0x4000f 15 0x24800 0x1>,
+				<13 15 0x24858 0>, <13 15 0x24810 0>, <13 15 0x24860 0>,
+				<10 15 0x24800 0x1>,
+				<0x3000f 15 0x24800 0x2>,
+				<13 15 0x24868 0>, <13 15 0x24870 0>,
+				<10 15 0x24800 0x2>,
+				<0x4000f 15 0x64800 0x1>,
+				<13 15 0x64858 0>, <13 15 0x64810 0>, <13 15 0x64860 0>,
+				<10 15 0x64800 0x1>,
+				<0x3000f 15 0x64800 0x2>,
+				<13 15 0x64868 0>, <13 15 0x64870 0>,
+				<10 15 0x64800 0x2>,
+				<0x4000f 15 0xa4800 0x1>,
+				<13 15 0xa4858 0>, <13 15 0xa4810 0>, <13 15 0xa4860 0>,
+				<10 15 0xa4800 0x1>,
+				<0x3000f 15 0xa4800 0x2>,
+				<13 15 0xa4868 0>, <13 15 0xa4870 0>,
+				<10 15 0xa4800 0x2>,
+				/* The DCS's bits that were on, one at a time, after their words */
+				<0x7000e 16 0x584 0x1>,
+				<12 16 0x58c 0>, <12 16 0x590 0>, <12 16 0x594 0>,
+				<12 16 0x598 0>, <12 16 0x59c 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x1>,
+				<0x7000e 16 0x584 0x2>,
+				<12 16 0x5a0 0>, <12 16 0x5a4 0>, <12 16 0x5a8 0>,
+				<12 16 0x5ac 0>, <12 16 0x5b0 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x2>,
+				<0x7000e 16 0x584 0x4>,
+				<12 16 0x5b4 0>, <12 16 0x5b8 0>, <12 16 0x5bc 0>,
+				<12 16 0x5c0 0>, <12 16 0x5c4 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x4>,
+				<0x7000e 16 0x584 0x8>,
+				<12 16 0x5c8 0>, <12 16 0x5cc 0>, <12 16 0x5d0 0>,
+				<12 16 0x5d4 0>, <12 16 0x5d8 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x8>,
+				<0x7000e 16 0x584 0x10>,
+				<12 16 0x5dc 0>, <12 16 0x5e0 0>, <12 16 0x5e4 0>,
+				<12 16 0x5e8 0>, <12 16 0x5ec 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x10>,
+				<0x7000e 16 0x584 0x20>,
+				<12 16 0x5f0 0>, <12 16 0x5f4 0>, <12 16 0x5f8 0>,
+				<12 16 0x5fc 0>, <12 16 0x600 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x20>,
+				<0x7000e 16 0x584 0x40>,
+				<12 16 0x604 0>, <12 16 0x608 0>, <12 16 0x60c 0>,
+				<12 16 0x610 0>, <12 16 0x614 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x40>,
+				<0x7000e 16 0x584 0x80>,
+				<12 16 0x618 0>, <12 16 0x61c 0>, <12 16 0x620 0>,
+				<12 16 0x624 0>, <12 16 0x628 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x80>,
+				<0x7000e 16 0x584 0x100>,
+				<12 16 0x62c 0>, <12 16 0x630 0>, <12 16 0x634 0>,
+				<12 16 0x638 0>, <12 16 0x63c 0>,
+				<12 16 0x580 0>, <2 16 0x584 0x100>,
+				<0x2000e 16 0x588 0x1>,
+				<2 16 0x588 0x100>, <2 16 0x588 0x1>,
+				<0x2000e 16 0x588 0x10>,
+				<2 16 0x588 0x1000>, <2 16 0x588 0x10>;
+			status = "disabled";
+		};
+
 		nub_spmi: spmi@364714000 {
 			compatible = "apple,t6030-spmi", "apple,t8103-spmi";
 			reg = <0x3 0x64714000 0x0 0x100>;
@@ -1124,6 +1636,13 @@
 					};
 				};
 			};
+
+			/* ADT spmi-spitfireE1 */
+			pmic@9 {
+				compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+				reg = <0x9 SPMI_USID>;
+				read-only;
+			};
 		};
 
 		nub_spmi_a0: spmi@364908000 {
@@ -1170,13 +1689,13 @@
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
 
-			smc_gpio: gpio@67500000 {
+			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
 			};
 
-			smc_gpio_low: gpio@67700000 {
+			smc_gpio_low: gpio-low {
 				compatible = "apple,smc-low-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
@@ -1184,6 +1703,7 @@
 
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
+				#thermal-sensor-cells = <1>;
 			};
 
 			smc_reboot: reboot {
@@ -1287,6 +1807,14 @@
 			las {
 				compatible = "apple,t6030-aop-las", "apple,t6020-aop-las", "apple,aop-las";
 			};
+
+			aop_accel: accel {
+				compatible = "apple,t6030-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t6030-aop-gyro", "apple,aop-gyro";
+			};
 		};
 
 		pinctrl_aop: pinctrl@374824000 {
@@ -1365,7 +1893,7 @@
 			status = "disabled";
 		};
 
-		mtp_dockchannel: fifo@37ab30000 {
+		mtp_dockchannel: fifo@37ab14000 {
 			compatible = "apple,t6030-dockchannel", "apple,dockchannel";
 			reg = <0x3 0x7ab14000 0x0 0x4000>;
 			reg-names = "irq";
@@ -1466,10 +1994,22 @@
 				<0x5 0x9e020000 0x0 0x4000>,	/* phy0 */
 				<0x5 0x9e024000 0x0 0x4000>,	/* phy1 */
 				<0x5 0x9e028000 0x0 0x4000>,	/* phy2 */
-				<0x5 0x9e02c000 0x0 0x4000>;	/* phy3 */
+				<0x5 0x9e02c000 0x0 0x4000>,	/* phy3 */
+				<0x5 0x9c000000 0x0 0x8000>,	/* axi2af */
+				<0x5 0x9e08a200 0x0 0x4000>,	/* cio3pll */
+				<0x5 0x9e088000 0x0 0x4000>,	/* clkgen */
+				<0x5 0x9e008000 0x0 0x4000>,	/* phy-common */
+				<0x5 0x9e00c000 0x0 0x4000>,	/* phy-shared */
+				<0x5 0x9e040000 0x0 0x40000>,	/* phy-ip */
+				<0x5 0x9400c000 0x0 0x4000>,	/* intr2axi0 */
+				<0x5 0x9500c000 0x0 0x4000>,	/* intr2axi1 */
+				<0x5 0x9e004000 0x0 0xc000>;	/* phy-block */
 			reg-names = "config", "rc",
 				    "port0", "port1", "port2", "port3",
-				    "phy0", "phy1", "phy2", "phy3";
+				    "phy0", "phy1", "phy2", "phy3",
+				    "axi2af", "cio3pll", "clkgen",
+				    "phy-common", "phy-shared", "phy-ip",
+				    "intr2axi0", "intr2axi1", "phy-block";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1038 IRQ_TYPE_LEVEL_HIGH>,
@@ -1501,6 +2041,7 @@
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 167 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
@@ -1520,6 +2061,7 @@
 				device_type = "pci";
 				reg = <0x800 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 168 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
@@ -1781,6 +2323,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -1957,6 +2500,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
@@ -2133,6 +2677,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc2_usb>;
 		};
 
@@ -2155,6 +2700,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc3_common>;
 			status = "disabled";
 		};
@@ -2185,10 +2731,21 @@
 #include "t6030-misc-interfaces.dtsi"
 
 &smc_hwmon {
-	/* Not yet checked on hardware; absent firmware keys are skipped. */
-	apple,soc-die-keys = "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D",
-			     "Tf0E", "Tf14", "Tf18", "Tf19", "Tf1A",
-			     "Tf24", "Tf25", "Tf2A", "Tf2B";
+	/*
+	 * Hardware-verified on a 12-core J514S (MacBook Pro 14", M3 Pro):
+	 * - E-cluster (6 Sawtooth cores): Te05, Te0H, Te0P (+8-9 C under load).
+	 * - P-cores 0..5 (Everest, middle key of each SMC triplet, tracking
+	 *   the PMP hotspot ~7 C above the first key as on M3/M4):
+	 *   Tp0V (cpu_p00), Tp0b (cpu_p01), Tp1J (cpu_p02), Tp1R (cpu_p03),
+	 *   Tp0h (cpu_p04), Tp0n (cpu_p05, +24-28 C under single-core burn).
+	 * - Verified present GPU/fabric Tf keys (excluding Tf0x/Tf2A/Tf2B which
+	 *   are absent on J514S, and Tf1D/Tf2D which spike >135 C transiently).
+	 * Absent keys on binned 11-core SKUs are skipped at probe.
+	 */
+	apple,soc-die-keys = "Te05", "Te0H", "Te0P",
+			     "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			     "Tf14", "Tf18", "Tf19", "Tf1A",
+			     "Tf24", "Tf25", "Tf28", "Tf29", "Tf2E";
 	/*
 	 * SoC die limits from the ADT's /arm-io/pmp/iop-pmp-nub, the same in
 	 * the J514s and J516s device trees: the PMP's fast die control holds
@@ -2200,4 +2757,85 @@
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
 	apple,thermal-pressure-key = "mTPL";
+};
+
+/ {
+	/*
+	 * SoC die thermal backstop on the hottest SoC die sensor (MACSMC_SOC_DIE_SENSOR_ID,
+	 * 1000). The ADT (/arm-io/pmp/iop-pmp-nub temp-sensor and fast-die-ctrl-loop,
+	 * identical on J514s and J516s) sets 100 C average, 110 C hot-spot target, and
+	 * 125 C sochot critical maximum.
+	 *
+	 * - Sensor 1000 tracks the maximum of apple,soc-die-keys and automatically
+	 *   skips fused-off core keys on binned 11-core SKUs.
+	 * - sustainable-power (30 W) sits just above the 29.9 W full-speed CPU EM
+	 *   (5.3 W E-cluster + 24.6 W P-cluster) so the power allocator does not
+	 *   throttle CPUs below the 110 C hot-spot target while shedding CPU and GPU
+	 *   power cleanly above it; critical requires three consecutive 125 C samples.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			integral-time-constant-ms = <20000>;
+			critical-samples = <3>;
+			sustainable-power = <30000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_switch_on: soc-die-switch-on {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_passive: soc-die-passive {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				soc-die-hot {
+					temperature = <118000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				soc-die-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-gpu {
+					trip = <&soc_die_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };

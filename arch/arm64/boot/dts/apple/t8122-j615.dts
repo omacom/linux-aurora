@@ -27,12 +27,6 @@
 };
 
 &dcp {
-	/*
-	 * DRM owns swap slots 0 and 1 here. On this panel the indicator
-	 * shows in slot 3; in slot 2 it does not show under the desktop.
-	 */
-	apple,camera-indicator-surface = <3>;
-
 	panel: panel {
 		compatible = "apple,panel-j615", "apple,panel";
 		/* 2880x1864 at 224 ppi; 64 notch rows above the desktop. */
@@ -41,10 +35,6 @@
 		adj-height-mm = <204>;
 		apple,max-brightness = <500>;
 	};
-};
-
-&isp {
-	apple,camera-indicator = <&dcp>;
 };
 
 &wifi0 {
@@ -142,8 +132,11 @@
 	sound {
 		compatible = "apple,j615-macaudio", "apple,j415-macaudio", "apple,macaudio";
 		model = "MacBook Air J615";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -160,6 +153,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -192,39 +186,6 @@
 };
 
 /*
- * The J615 ADT puts the boot NOR and its nvram on QSPIMC, as on the J613.
- * No NVRAM write entry exists for this board yet: keep it read-only.
- */
-&nvram_qspi {
-	read-only;
-};
-
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
-
-/*
- * The Wi-Fi/Bluetooth module's CLKREQ# is wired to the SoC (the J615 ADT gives
- * the Wi-Fi bridge a CLKREQ function), so the link may use Clock PM and the L1
- * PM Substates.
- */
-&port00 {
-	supports-clkreq;
-};
-
-/*
  * The dcpext wiring is shared with the J613 (t8122-j613-j615.dtsi). fbdma is
  * the display DART stream the dcpext scans framebuffers through, with the
  * display subsystem's DVA window: on the J615 the gate must not add
@@ -240,3 +201,9 @@
 	};
 };
 
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
+};
+
+#include "macbook-air-15-camera-cutout.dtsi"

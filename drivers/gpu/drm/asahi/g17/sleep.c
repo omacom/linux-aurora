@@ -11,15 +11,18 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/suspend.h>
 
 #include "sleep.h"
 
@@ -308,6 +311,52 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 }
 
+/* The domain's word, and whether the domain is on. */
+int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
+{
+	struct regmap *regmap;
+	u32 offset;
+	int ret;
+
+	ret = asahi_g17_ps(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, offset, val);
+	if (ret)
+		return ret;
+	*active = FIELD_GET(PS_ACTUAL, *val) == PS_ACTIVE;
+	return 0;
+}
+
+/*
+ * Reset the coprocessor behind the GPU's mailbox. Its processors stopped, but a
+ * stopped processor resumes where it stopped: only a reset makes the next start
+ * boot the firmware from its vector. A mailbox without a reset has none to give.
+ */
+int asahi_g17_asc_reset(struct device *dev)
+{
+	struct reset_control *reset;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "mboxes", 0);
+	if (!np)
+		return -ENODEV;
+	reset = of_reset_control_get_optional_exclusive(np, NULL);
+	if (IS_ERR(reset)) {
+		of_node_put(np);
+		return PTR_ERR(reset);
+	}
+	if (!reset) {
+		of_node_put(np);
+		return -EOPNOTSUPP;
+	}
+	ret = reset_control_reset(reset);
+	reset_control_put(reset);
+	of_node_put(np);
+	return ret;
+}
+
 /* The target on, and wait for it. */
 int asahi_g17_power_raise(struct device *dev, u32 saved)
 {
@@ -369,6 +418,7 @@ struct asahi_g17_commit {
 	struct device_node *request;
 
 	bool ran, request_owned;
+	bool g16_sram_saved;
 	int idle[2];
 	unsigned int idle_us[2];
 	u32 status[2];
@@ -567,11 +617,19 @@ static void __iomem *asahi_g17_map(struct device_node *np, const char *name, int
 	    offset + size > resource_size(&res))
 		return NULL;
 
+	/* A posted write to a nonposted-mmio bus is not acknowledged as the bus requires. */
+	if (res.flags & IORESOURCE_MEM_NONPOSTED)
+		return ioremap_np(res.start + offset, size);
 	return ioremap(res.start + offset, size);
 }
 
+static size_t asahi_g16_sram_restore_len;
+static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, size_t restore_len);
+
 static void asahi_g17_commit_free(struct asahi_g17_commit *c)
 {
+	if (c->g16_sram_saved && !c->ran)
+		asahi_g16_sram_restore_len = 0;
 	if (c->request) {
 		if (c->request_owned)
 			apple_pmp_report_entry_commit_owned(c->request, false);
@@ -690,15 +748,15 @@ bool asahi_g17_commit_required(void)
 }
 
 /*
- * The same stop for G16: one firmware instance, whose control registers are the ASC's own, no
- * bridge and no PMP request to withdraw, as its vote stays through the sleep.
+ * What a G16 stop touches: one firmware instance, whose control registers are the ASC's own,
+ * no bridge, and the GFX word.
  */
-struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk)
+static struct asahi_g17_commit *asahi_g16_commit_alloc(struct device *dev,
+						       struct apple_rtkit *rtk)
 {
 	struct asahi_g17_commit *c;
 	struct device_node *np;
 	u32 offset;
-	int ret;
 
 	c = kzalloc_obj(*c);
 	if (!c)
@@ -708,18 +766,78 @@ struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct app
 	c->count = 1;
 	c->raise = asahi_g17_commit_raises(dev);
 
-	ret = -ENODEV;
 	c->cpu[0] = asahi_g17_map(dev->of_node, "asc", 0, ASC_CPU_CONTROL, 8);
 	np = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (!np)
-		goto err;
-	if (!of_property_read_u32(np, "reg", &offset) && np->parent)
+	if (np && !of_property_read_u32(np, "reg", &offset) && np->parent)
 		c->ps = asahi_g17_map(np->parent, NULL, 0, offset, 4);
 	of_node_put(np);
-	if (!c->cpu[0] || !c->ps)
-		goto err;
+	if (!c->cpu[0] || !c->ps) {
+		asahi_g17_commit_free(c);
+		return ERR_PTR(-ENODEV);
+	}
 
-	ret = apple_sleep_coproc_register_first(dev, asahi_g17_commit_stop, c);
+	return c;
+}
+
+/*
+ * G15S's stop at the commit, as far as Linux can make it (J516s, pm_test=devices): AP IDLE and
+ * IOP IDLE, the mailbox's receive off, the PMP request withdrawn. After the idle the ASC's own
+ * page doesn't answer, and every AP write taking GFX out of automatic power reset the SoC, so
+ * neither is touched; the sleep controller takes AFR, GFX's parent, down. An idled G15S
+ * firmware answers neither IOP INIT nor IOP ON without a reset, so only the commit, which
+ * only a real wake follows, may idle it.
+ */
+static int asahi_g16_commit_stop_quiet(void *data)
+{
+	struct asahi_g17_commit *c = data;
+
+	c->ran = true;
+	c->entry = readl(c->ps);
+	c->saved = c->entry;
+	c->idle[0] = apple_rtkit_sleep_idle_polled(c->rtk[0], NULL, &c->idle_us[0]);
+	apple_rtkit_mailbox_recv_off(c->rtk[0]);
+	c->words[0] = apple_rtkit_mailbox_status(c->rtk[0]);
+	c->request_ret = c->request ? apple_pmp_report_entry_withdraw_polled(c->request) : 0;
+	c->lowered = readl(c->ps);
+
+	/* Return which of the idle exchange and PMP request failed. */
+	return (c->idle[0] ? 1 : 0) | (c->request_ret ? 2 : 0);
+}
+
+/*
+ * The same stop for G16, made by the sleep's commit. @quiet: G15S's, which touches neither the
+ * ASC's page nor GFX. The mailbox's interrupt stays live until the commit, which turns its
+ * receive off (J516s: masked from .prepare instead, the firmware's messages went unanswered
+ * through the suspend and its stop failed at the commit, PMU +4 0xff).
+ */
+struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct apple_rtkit *rtk,
+						     bool quiet, u64 sram_offset,
+						     size_t save_len, size_t restore_len)
+{
+	struct asahi_g17_commit *c;
+	int ret;
+
+	c = asahi_g16_commit_alloc(dev, rtk);
+	if (IS_ERR(c))
+		return c;
+	if (save_len) {
+		ret = asahi_g16_sram_save(dev, sram_offset, save_len, restore_len);
+		if (ret)
+			goto err;
+		c->g16_sram_saved = true;
+	}
+	/* The default stop leaves the PMP vote held. */
+	if (quiet || save_len)
+		c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	if (c->request) {
+		ret = apple_pmp_report_entry_commit_owned(c->request, true);
+		if (ret)
+			goto err;
+		c->request_owned = true;
+	}
+
+	ret = apple_sleep_coproc_register_first(dev, quiet ? asahi_g16_commit_stop_quiet :
+							     asahi_g17_commit_stop, c);
 	if (ret)
 		goto err;
 	apple_sleep_coproc_set_ready(dev, true);
@@ -729,6 +847,135 @@ struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct app
 err:
 	asahi_g17_commit_free(c);
 	return ERR_PTR(ret);
+}
+
+struct asahi_g17_commit *asahi_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk)
+{
+	return asahi_g16_commit_prepare_ex(dev, rtk, false, 0, 0, 0);
+}
+
+/*
+ * The SRAM a G15S stop saves while its firmware still runs and its restart writes back before the
+ * run bit, as macOS does (lane A, mac-gpustop-1): one buffer, the GPU being one device.
+ */
+static u64 *asahi_g16_sram;
+static void __iomem *asahi_g16_sram_io;
+static size_t asahi_g16_sram_save_len;
+
+static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, size_t restore_len)
+{
+	size_t i;
+
+	if (!save_len || restore_len > save_len || (save_len | restore_len | offset) & 7)
+		return -EINVAL;
+	if (!asahi_g16_sram) {
+		asahi_g16_sram = kvmalloc(save_len, GFP_KERNEL);
+		asahi_g16_sram_io = asahi_g17_map(dev->of_node, "sgx", 0, offset, save_len);
+		if (!asahi_g16_sram || !asahi_g16_sram_io) {
+			kvfree(asahi_g16_sram);
+			if (asahi_g16_sram_io)
+				iounmap(asahi_g16_sram_io);
+			asahi_g16_sram = NULL;
+			asahi_g16_sram_io = NULL;
+			return -ENOMEM;
+		}
+		asahi_g16_sram_save_len = save_len;
+	}
+	if (save_len != asahi_g16_sram_save_len)
+		return -EINVAL;
+	/* In order, 64 bits at a time, as macOS reads it */
+	for (i = 0; i < save_len / 8; i++)
+		asahi_g16_sram[i] = readq(asahi_g16_sram_io + 8 * i);
+	asahi_g16_sram_restore_len = restore_len;
+	return 0;
+}
+
+/* The restart's write-back, with GFX on and before the run bit: the first @restore_len only. */
+int asahi_g16_sram_restore(void)
+{
+	size_t i;
+
+	if (!asahi_g16_sram || !asahi_g16_sram_restore_len)
+		return -ENODATA;
+	for (i = 0; i < asahi_g16_sram_restore_len / 8; i++)
+		writeq(asahi_g16_sram[i], asahi_g16_sram_io + 8 * i);
+	asahi_g16_sram_restore_len = 0;
+	return 0;
+}
+
+/* The mailbox +0x0 bit macOS waits for after the receive goes off (0x2c -> 0x2e) */
+#define G16_MBOX_STOPPED	BIT(1)
+
+/*
+ * The G15S stop as macOS 27.2 makes it on J516s, in its device sleep before any display request
+ * goes, about 4.2 s before the commit (lane A's mac-gpustop-1 with the ASC page and sgx hooked,
+ * s2r-trace ref/t6030-macos-gpu-stop-asc-sgx.tsv; ms before the commit):
+ *  1. -4398 to -4240: the SRAM in sgx reg[1] read in order, 64 bits at a time (@save_len at
+ *     @sram_offset in "sgx"), with the firmware running;
+ *  2. -4239.87: AP IDLE (0x201), echoed; IOP IDLE, acknowledged at -4239.58;
+ *  3. -4239.56: the mailbox's receive interrupt off (I2A control 0x22201 -> 0x22200), then its
+ *     +0x0 polled until bit 1 (0x2c -> 0x2e, 1.26 ms);
+ *  4. -4238.29: ASC CPU_CONTROL read (0x10), written 0, read, written 0; CPU_STATUS is never read;
+ *  5. -4238.27: the PMP's AGX request (PTD request bit 4) withdrawn;
+ *  6. -4238.04: the GFX word out of automatic power with its target on (0x0f0000ff), then its
+ *     target off (0x0f0003f0); it reads 0x0f000100.
+ * The restart is the reverse (asahi_g16_sram_restore() and the driver's warm restart): GFX on,
+ * automatic power, the AGX request, the SRAM's first @restore_len written back, the receive on, the
+ * run bit, and the firmware's own HELLO.
+ */
+struct asahi_g17_commit *asahi_g16_stop_now(struct device *dev, struct apple_rtkit *rtk,
+					    u64 sram_offset, size_t save_len, size_t restore_len)
+{
+	struct asahi_g17_commit *c;
+	unsigned int i;
+	u32 val;
+
+	c = asahi_g16_commit_alloc(dev, rtk);
+	if (IS_ERR(c))
+		return c;
+
+	c->ran = true;
+
+	c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	c->raise_ret = save_len ? asahi_g16_sram_save(dev, sram_offset, save_len, restore_len) : 0;
+
+	c->entry = readl(c->ps);
+	c->saved = c->entry;
+	c->idle[0] = apple_rtkit_sleep_idle_polled(c->rtk[0], NULL, &c->idle_us[0]);
+
+	apple_rtkit_mailbox_recv_off(c->rtk[0]);
+	for (i = 0; i < 1000; i++) {
+		c->words[0] = apple_rtkit_mailbox_status(c->rtk[0]);
+		if (c->words[0] & G16_MBOX_STOPPED)
+			break;
+		usleep_range(10, 20);
+	}
+	apple_rtkit_hold_rx(c->rtk[0]);
+
+	c->status[0] = readl(c->cpu[0]);
+	writel(0, c->cpu[0]);
+	readl(c->cpu[0]);
+	writel(0, c->cpu[0]);
+
+	c->request_ret = c->request ? apple_pmp_report_entry_request(c->request, false) : 0;
+
+	val = readl(c->ps);
+	writel(val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c->ps);
+	val = readl(c->ps);
+	c->words[1] = val;
+
+	writel((val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) | PS_FLAGS, c->ps);
+
+	c->lower_ret = readl_poll_timeout(c->ps, c->lowered,
+					  !FIELD_GET(PS_ACTUAL, c->lowered) &&
+					  !(c->lowered & PS_BUSY),
+					  10, PS_TIMEOUT_US);
+
+	dev_info(dev, "GPU stopped for the sleep: SRAM %d, idle %d in %u us, mailbox %#x, control %#x, PMP request %d, GFX %#x, %#x then %#x (%d)\n",
+		 c->raise_ret, c->idle[0], c->idle_us[0], c->words[0], c->status[0],
+		 c->request_ret, c->entry, c->words[1], c->lowered, c->lower_ret);
+
+	return c;
 }
 
 /*
@@ -756,4 +1003,46 @@ bool asahi_g17_commit_finish(struct asahi_g17_commit *c, u32 *saved)
 	asahi_g17_commit_free(c);
 
 	return stopped;
+}
+
+struct asahi_g16_pm_notify {
+	struct notifier_block nb;
+	struct device *dev;
+	void (*post_suspend)(struct device *dev);
+};
+
+static int asahi_g16_pm_notify_cb(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct asahi_g16_pm_notify *n =
+		container_of(nb, struct asahi_g16_pm_notify, nb);
+
+	if (action == PM_POST_SUSPEND)
+		n->post_suspend(n->dev);
+	return NOTIFY_DONE;
+}
+
+static void asahi_g16_pm_unregister(void *data)
+{
+	struct asahi_g16_pm_notify *n = data;
+
+	unregister_pm_notifier(&n->nb);
+}
+
+int asahi_g16_register_pm_notify(struct device *dev,
+				 void (*post_suspend)(struct device *dev))
+{
+	struct asahi_g16_pm_notify *n;
+	int ret;
+
+	n = devm_kzalloc(dev, sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->dev = dev;
+	n->post_suspend = post_suspend;
+	n->nb.notifier_call = asahi_g16_pm_notify_cb;
+	ret = register_pm_notifier(&n->nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, asahi_g16_pm_unregister, n);
 }

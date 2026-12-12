@@ -28,13 +28,6 @@ use kernel::{
 
 const PRIORITIES: usize = Policy::PRIORITIES as usize;
 
-/// Minimum utilization of the primary coprocessor's receive thread, which handles every
-/// completion, while the GPU itself is the bottleneck (see `Feed::gpu_bound`). Otherwise the
-/// thread keeps the scheduler's RT default, which takes its CPU cluster to the top frequency for
-/// each completion: the completion may be on the critical path, of a waiter, of an idle GPU or of
-/// work bound by host refills. While the GPU is the bottleneck the burst gains nothing, and at the
-/// SoC's thermal limit the power it takes comes out of the GPU's clock.
-const RX_UTIL_MIN_GPU_BOUND: u32 = 256;
 const RX_STATE_UNSET: u8 = 0;
 const RX_STATE_DEFAULT: u8 = 1;
 const RX_STATE_GPU_BOUND: u8 = 2;
@@ -128,6 +121,8 @@ pub(super) struct Port {
     /// history geometry/updates across direct compute publishers and device-mutex publishers.
     #[pin]
     m5_outer: Mutex<Option<(u32, u64, u64)>>,
+    /// Whether `G17_GATING_HOLD` is currently asserted for active M5 work (mutated under `m5_outer`).
+    m5_gating_held: AtomicBool,
     /// The accepted recovery generation, mirrored for publishers without the device mutex.
     generation: AtomicU64,
     /// Device publication order shared by compute and render commands.
@@ -141,10 +136,45 @@ pub(super) struct Port {
     /// Mirrored from `busy` and `qos` for a lock-free fast path in `note_gpu_activity()`.
     busy_window_start: AtomicU64,
     busy_below_top: AtomicBool,
+    busy_inactive_since: AtomicU64,
     oldest_in_flight_any: AtomicU64,
     statistics_epoch: AtomicU64,
     last_submission_ns: AtomicU64,
     submissions: AtomicU64,
+    /// Lockless direct publishers admitted past `effort_full` that have not yet
+    /// exposed their work to queue scans (or aborted).
+    direct_publishers: AtomicU32,
+    /// Completed or aborted direct publications; bumped before `direct_publishers`
+    /// decrements so an idle pass never misses the handoff.
+    direct_exits: AtomicU64,
+}
+
+/// Keeps [`Port::direct_publishers`] elevated while a lockless direct publisher
+/// is between admission and publication (or abort).
+pub(super) struct DirectSubmissionGuard<'a> {
+    port: &'a Port,
+    now: u64,
+}
+
+impl DirectSubmissionGuard<'_> {
+    pub(super) fn started_ns(&self) -> u64 {
+        self.now
+    }
+}
+
+/// Snapshot of lockless direct-submission state taken before scanning queues.
+#[derive(Clone, Copy)]
+pub(super) struct DirectSnapshot {
+    pub(super) submissions: u64,
+    pub(super) publishing: bool,
+    pub(super) exits: u64,
+}
+
+impl Drop for DirectSubmissionGuard<'_> {
+    fn drop(&mut self) {
+        self.port.direct_exits.fetch_add(1, Ordering::SeqCst);
+        self.port.direct_publishers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Room in both render work rings of one priority, observed under the render publication
@@ -163,8 +193,17 @@ impl RenderRoom {
     }
 }
 
-/// Room for two slots on M5's shared outer work ring of one priority, reserved under
-/// both the render publication lock and `m5_outer`.
+/// Room for one slot on M5's shared outer work ring of one priority, observed under
+/// `m5_outer` and consumed before releasing it.
+#[derive(Clone, Copy)]
+pub(super) struct M5ComputeRoom {
+    priority: u8,
+    producer: u32,
+    next: u32,
+}
+
+/// Room for two slots on M5's shared outer work ring of one priority, observed under
+/// both the render publication lock and `m5_outer` and consumed before releasing them.
 #[derive(Clone, Copy)]
 pub(super) struct M5RenderRoom {
     priority: u8,
@@ -212,6 +251,12 @@ impl Drop for OuterClaim<'_> {
 }
 
 impl Port {
+    /// Moves the memory-demand provider out, for the port that replaces this one.
+    pub(super) fn take_demand(&self) -> super::power::Demand {
+        self.demand.set_active(false);
+        self.demand.take()
+    }
+
     pub(super) fn new(
         demand: super::power::Demand,
         feed: Arc<super::feed::Feed>,
@@ -229,6 +274,7 @@ impl Port {
                 rx_state: AtomicU8::new(RX_STATE_UNSET),
                 render <- new_mutex!((), "g17::Port::render"),
                 m5_outer <- new_mutex!(None, "g17::Port::m5_outer"),
+                m5_gating_held: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 publications: AtomicU64::new(0),
                 effort_full: AtomicBool::new(false),
@@ -236,10 +282,13 @@ impl Port {
                 busy <- new_spinlock!(super::power::BusyShare::new(), "g17::Port::busy"),
                 busy_window_start: AtomicU64::new(0),
                 busy_below_top: AtomicBool::new(false),
+                busy_inactive_since: AtomicU64::new(0),
                 oldest_in_flight_any: AtomicU64::new(0),
                 statistics_epoch: AtomicU64::new(0),
                 last_submission_ns: AtomicU64::new(0),
                 submissions: AtomicU64::new(0),
+                direct_publishers: AtomicU32::new(0),
+                direct_exits: AtomicU64::new(0),
             }),
             GFP_KERNEL,
         )
@@ -251,16 +300,13 @@ impl Port {
         views: Views,
         regs: crate::regs::G17Resources,
         registration: super::fw::variant::QueueRegistration,
-        clamp_rx: bool,
     ) -> Result {
         // SAFETY: The session owns the mailbox and outlives every port user.
         let rx = unsafe { (*views.mailbox).rx_util_min_handle() };
-        // Without `clamp_rx` (M5) no handle is attached and the receive thread keeps its
-        // default; rx_update() then returns at once.
         if self.views.populate(views)
             && self.regs.populate(regs)
             && self.registration.populate(registration)
-            && (!clamp_rx || self.rx.populate(rx))
+            && self.rx.populate(rx)
         {
             Ok(())
         } else {
@@ -292,6 +338,12 @@ impl Port {
     fn ring(&self, priority: u8) -> Result<(usize, RingView)> {
         let index = usize::from(priority);
         Ok((index, *self.views()?.compute.get(index).ok_or(EINVAL)?))
+    }
+
+    /// The two firmware consumers and the host producer of the work ring of `priority`, for a
+    /// timeout report.
+    pub(super) fn work_ring_cursors(&self, priority: u8) -> Result<[u32; 3]> {
+        self.ring(priority)?.1.cursors()
     }
 
     /// Reserves one slot of the compute work ring of `priority`. EAGAIN while firmware has not
@@ -379,9 +431,35 @@ impl Port {
         })
     }
 
-    /// Clears the cached M5 submission-history geometry after firmware recovery restarts.
+    /// Clears the cached M5 submission-history geometry and gating hold after recovery restarts.
     pub(super) fn reset_m5_history(&self) {
-        *self.m5_outer.lock() = None;
+        let mut guard = self.m5_outer.lock();
+        *guard = None;
+        if self.m5_gating_held.swap(false, Ordering::AcqRel) {
+            if let Some(regs) = self.regs.as_ref() {
+                let _ = regs.release_m5_gating_synced();
+            }
+        }
+    }
+
+    /// Drops the cached M5 gating hold state after sleep/wake re-enables gating in hardware.
+    pub(super) fn clear_m5_gating_cached(&self) {
+        let _guard = self.m5_outer.lock();
+        self.m5_gating_held.store(false, Ordering::Release);
+    }
+
+    /// Releases the active M5 core-gating hold once the GPU is idle or entering sleep.
+    pub(super) fn release_m5_gating(&self) -> Result {
+        if !self.m5_gating_held.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.m5_outer.lock();
+        if !self.m5_gating_held.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let result = self.regs.as_ref().ok_or(ENODEV)?.release_m5_gating_synced();
+        self.m5_gating_held.store(false, Ordering::Release);
+        result
     }
 
     /// M5: the availability domain outer-ring claims wait on. None off M5 or before attach.
@@ -411,14 +489,64 @@ impl Port {
         credits.reserve(priority, count, cursors)
     }
 
-    /// Reserves one slot on M5's shared outer ring for a direct compute publisher without
-    /// taking the device mutex. Returns EBUSY if a device-mutex OuterScope is active or full.
-    pub(super) fn reserve_m5_compute(&self, priority: u8) -> Result<super::initdata::OuterClaim> {
-        self.reserve_m5_outer(priority, 1)
+    /// Observes one free slot on M5's shared outer ring for a direct compute publisher while
+    /// `m5_outer` is held continuously through publication. Returns EBUSY if a device-mutex
+    /// OuterScope is active or the ring is full.
+    pub(super) fn observe_m5_compute_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        priority: u8,
+    ) -> Result<M5ComputeRoom> {
+        let views = self.views()?;
+        let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
+        let (_, ring) = self.ring(priority)?;
+        let cursors = ring.cursors()?;
+        let producer = cursors[2];
+        let next = (producer + 1) % WORK_RING_SLOTS;
+        if next == cursors[0] || next == cursors[1] {
+            return Err(EBUSY);
+        }
+        credits.check_direct_locked(priority, 1, cursors)?;
+        Ok(M5ComputeRoom {
+            priority,
+            producer,
+            next,
+        })
+    }
+
+    /// Publishes one compute slot on M5's shared outer ring into a room observed under the
+    /// same unbroken `m5_outer` lock hold.
+    pub(super) fn publish_m5_compute_room_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        priority: u8,
+        room: M5ComputeRoom,
+        record: &WorkSlot,
+    ) -> Result<u32> {
+        if record.data_master != DataMaster::Compute as u32 || priority != room.priority {
+            return Err(EINVAL);
+        }
+        let (_, ring) = self.ring(room.priority)?;
+        // SAFETY: The ring view spans WORK_RING_SLOTS records, checked when the session built
+        // it; `room.producer` was validated by `observe_m5_compute_locked` and `m5_outer` has
+        // been held continuously since then, excluding every other host writer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(record).cast::<u8>(),
+                ring.slots
+                    .add(room.producer as usize * core::mem::size_of::<WorkSlot>()),
+                core::mem::size_of::<WorkSlot>(),
+            );
+        }
+        fence(Ordering::SeqCst);
+        // SAFETY: As for `RingView::cursors`.
+        unsafe { (*ring.producer).store(room.next, Ordering::Relaxed) };
+        fence(Ordering::SeqCst);
+        Ok(room.next)
     }
 
     /// Publishes one compute slot on M5's shared outer ring while the caller holds `m5_outer`,
-    /// consuming the caller's direct reservation.
+    /// consuming the caller's held reservation.
     pub(super) fn publish_m5_compute_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
@@ -456,13 +584,68 @@ impl Port {
         Ok(next)
     }
 
-    /// Issues an M5 host-port compute submission with gating held off while `m5_outer` is held.
+    fn submit_m5_work_held_inner(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        if !self.m5_gating_held.load(Ordering::Relaxed) {
+            regs.hold_m5_gating_synced()?;
+            self.m5_gating_held.store(true, Ordering::Release);
+        }
+        regs.submit_m5_work(submission)
+    }
+
+    /// Issues an M5 host-port submission with core gating held off while `m5_outer` is held.
     pub(super) fn submit_m5_work_held_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         submission: &super::fw::m5::queue::HardwareSubmission,
     ) -> Result {
-        self.regs.as_ref().ok_or(ENODEV)?.submit_m5_work_held(submission)
+        self.submit_m5_work_held_inner(submission)
+    }
+
+    /// Issues an M5 host-port submission for callers that already hold `m5_outer` externally.
+    pub(super) fn submit_m5_work_held_with_outer(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        self.submit_m5_work_held_inner(submission)
+    }
+
+    /// Issues an M5 host-port submission, taking `m5_outer` when the caller does not hold it.
+    pub(super) fn submit_m5_work_held(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let guard = self.m5_outer.lock();
+        self.submit_m5_work_held_locked(&guard, submission)
+    }
+
+    /// Issues a non-submitting M5 host-port transaction (such as cold compute queue
+    /// configuration) without acquiring a persistent gating hold that would outlive a
+    /// configure-only `EAGAIN` return. If the persistent hold is already active, reuses it
+    /// with no extra MMIO; otherwise balances the hold within the single transaction.
+    pub(super) fn submit_m5_work_transient_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        if self.m5_gating_held.load(Ordering::Relaxed) {
+            regs.submit_m5_work(submission)
+        } else {
+            regs.submit_m5_work_with_gating(submission)
+        }
+    }
+
+    /// Issues a non-submitting M5 host-port transaction, taking `m5_outer` when not held.
+    pub(super) fn submit_m5_work_transient(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let guard = self.m5_outer.lock();
+        self.submit_m5_work_transient_locked(&guard, submission)
     }
 
     /// Counts `submissions` in the M5 submission-history table without taking the device mutex,
@@ -527,35 +710,29 @@ impl Port {
         Err(EBUSY)
     }
 
-    /// Reserves two slots on M5's shared outer ring for a direct render pair while
-    /// `m5_outer` is already held. Returns EBUSY if a device-mutex OuterScope is active
-    /// or fewer than two slots are free.
-    pub(super) fn reserve_m5_render_locked(
+    /// Observes two free slots on M5's shared outer ring for a direct render pair while
+    /// `m5_outer` is held continuously through exposure. Returns EBUSY if a device-mutex
+    /// OuterScope is active or fewer than two slots are free.
+    pub(super) fn observe_m5_render_locked(
         &self,
         _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         priority: u8,
-    ) -> Result<(M5RenderRoom, super::initdata::OuterClaim)> {
+    ) -> Result<M5RenderRoom> {
         let views = self.views()?;
         let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
         let (_, ring) = self.ring(priority)?;
-        if credits.is_scoped() {
-            return Err(EBUSY);
-        }
         let cursors = ring.cursors()?;
         let start = cursors[2];
         let next = [(start + 1) % WORK_RING_SLOTS, (start + 2) % WORK_RING_SLOTS];
         if next.iter().any(|&p| p == cursors[0] || p == cursors[1]) {
             return Err(EBUSY);
         }
-        let claim = credits.reserve(priority, 2, cursors)?;
-        Ok((
-            M5RenderRoom {
-                priority,
-                start,
-                next,
-            },
-            claim,
-        ))
+        credits.check_direct_locked(priority, 2, cursors)?;
+        Ok(M5RenderRoom {
+            priority,
+            start,
+            next,
+        })
     }
 
     /// Copies an M5 render pair's fragment, then tiling record into the two reserved slots
@@ -568,7 +745,7 @@ impl Port {
     pub(super) fn write_m5_render_pair(
         &self,
         _render: &MutexGuard<'_, ()>,
-        _m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         room: &M5RenderRoom,
         fragment: &WorkSlot,
         tiling: &WorkSlot,
@@ -578,7 +755,6 @@ impl Port {
         if !matches!(fragment.data_master, 1 | 2) || !matches!(tiling.data_master, 0 | 2) {
             return Err(EINVAL);
         }
-        let regs = self.regs.as_ref().ok_or(ENODEV)?;
         let (_, ring) = self.ring(room.priority)?;
         let records = [
             WorkSlot::new(
@@ -619,36 +795,118 @@ impl Port {
             }
         }
         commit_accounting()?;
-        regs.submit_m5_work(&submission)?;
+        self.submit_m5_work_held_locked(m5_outer, &submission)?;
         publish_inner();
         Ok(room.next)
     }
 
+    /// Commits accounting and advances an installed M5 render pair directly through the
+    /// host command port. After the host-port transaction reaches SGX, confirms that the
+    /// GPU stayed powered and `previous_published` still had not completed on hardware;
+    /// otherwise prepares the two reserved outer work-ring slots (without repeating the
+    /// host-port write) and returns `Some(room.next)` so the caller exposes them and rings
+    /// the mailbox doorbell.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors write_m5_render_pair with the held M5 outer lock and previous ordinal."
+    )]
+    pub(super) fn advance_m5_render_pair(
+        &self,
+        _render: &MutexGuard<'_, ()>,
+        m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        room: &M5RenderRoom,
+        fragment: &WorkSlot,
+        tiling: &WorkSlot,
+        previous_published: u64,
+        commit_accounting: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        if !matches!(fragment.data_master, 1 | 2) || !matches!(tiling.data_master, 0 | 2) {
+            return Err(EINVAL);
+        }
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        let (_, ring) = self.ring(room.priority)?;
+        let records = [
+            WorkSlot::new(
+                DataMaster::Compute,
+                fragment.queue_va,
+                fragment.qid,
+                fragment.items_end,
+                fragment.first != 0,
+            )?,
+            WorkSlot::new(
+                DataMaster::Compute,
+                tiling.queue_va,
+                tiling.qid,
+                tiling.items_end,
+                tiling.first != 0,
+            )?,
+        ];
+        let submission = super::fw::m5::queue::HardwareSubmission::advance_pair(
+            fragment.qid,
+            tiling.qid,
+        )?;
+        // Validate the stamp mapping before committing accounting so the post-MMIO
+        // confirmation read cannot fail after the host-port advance has been issued.
+        let _ = self.stamp(fragment.qid)?;
+        let _ = self.stamp(tiling.qid)?;
+        commit_accounting()?;
+        fence(Ordering::SeqCst);
+        self.submit_m5_work_held_locked(m5_outer, &submission)?;
+        // Confirm via an ordered readback on the same SGX MMIO mapping that the GPU
+        // stayed powered when the advance landed, then re-read the hardware fragment
+        // stamp. If hardware remained active on `previous_published`, the active queue
+        // picks up the host-port advance without an outer-ring slot or mailbox doorbell.
+        let powered = regs.m5_host_powered()?;
+        fence(Ordering::SeqCst);
+        let frag_stamp = self.stamp(fragment.qid)?;
+        let til_stamp = self.stamp(tiling.qid)?;
+        if powered
+            && !super::queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !super::queue::render::retirement::stamp_covers(til_stamp, previous_published)
+        {
+            return Ok(None);
+        }
+        let destinations = [room.start, room.next[0]].map(|index| {
+            // SAFETY: The ring view spans WORK_RING_SLOTS records; `reserve_m5_render_locked`
+            // validated both indices are in range and host-owned while `m5_outer` stays held.
+            unsafe {
+                ring.slots
+                    .add(index as usize * core::mem::size_of::<WorkSlot>())
+            }
+        });
+        for (record, destination) in records.iter().zip(destinations) {
+            // SAFETY: Both slots are distinct, reserved, and protected by `m5_outer`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::from_ref(record).cast::<u8>(),
+                    destination,
+                    core::mem::size_of::<WorkSlot>(),
+                );
+            }
+        }
+        Ok(Some(room.next))
+    }
+
     /// Exposes a retained M5 render pair written by `write_m5_render_pair` with one
-    /// producer update and consumes its two direct outer-ring credits.
+    /// producer update under the same unbroken `m5_outer` lock hold.
     pub(super) fn expose_m5_render_pair(
         &self,
         _render: &MutexGuard<'_, ()>,
         _m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
         room: &M5RenderRoom,
-        claim: &mut super::initdata::OuterClaim,
         next: [u32; 2],
     ) -> Result {
         if next != room.next {
             return Err(EBUSY);
         }
-        let views = self.views()?;
-        let credits = views.m5_credits.as_ref().ok_or(EINVAL)?;
         let (_, ring) = self.ring(room.priority)?;
-        if ring.cursors()?[2] != room.start {
-            return Err(EBUSY);
-        }
         fence(Ordering::SeqCst);
         // SAFETY: As for `RingView::cursors`; `m5_outer` has been held continuously
-        // since `reserve_m5_render_locked` and `write_m5_render_pair`.
+        // since `observe_m5_render_locked` and `write_m5_render_pair`, so no other host
+        // writer could advance `ring.producer` in between.
         unsafe { (*ring.producer).store(room.next[1], Ordering::Relaxed) };
         fence(Ordering::SeqCst);
-        credits.consume_direct_count(claim, 2)
+        Ok(())
     }
 
     fn render_rings(&self, priority: u8) -> Result<(RingView, RingView)> {
@@ -785,7 +1043,7 @@ impl Port {
         let publication = {
             let mut qos = self.qos.lock();
             let publication =
-                qos.publish(&view, owner, scheduler, policy, qos::clock, super::now_ns())?;
+                qos.publish(&view, owner, scheduler, policy, qos::clock, super::now_ns)?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
             publication
@@ -810,7 +1068,7 @@ impl Port {
                 scheduler,
                 policy,
                 qos::clock,
-                super::now_ns(),
+                super::now_ns,
             )?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
@@ -843,7 +1101,7 @@ impl Port {
         let view = self.qos_view()?;
         {
             let mut qos = self.qos.lock();
-            qos.complete(&view, owners, super::now_ns())?;
+            qos.complete(&view, owners, super::now_ns)?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
         }
@@ -852,11 +1110,18 @@ impl Port {
     }
 
     /// Requests the receive thread's minimum utilization for the feed's current view of the GPU,
-    /// where the port clamps it (not on M5, see attach()). Called at every publication and
-    /// completion: the feed's state lingers for a few milliseconds, so after a pause the
-    /// publication that ends it restores the default before its completion arrives.
+    /// on generations whose feed policy sets one (`feed::Policy::gpu_bound_rx_util_min`).
+    /// The primary coprocessor's receive thread handles every completion. Otherwise it keeps the
+    /// scheduler's RT default, which takes its CPU cluster to the top frequency for each
+    /// completion: the completion may be on the critical path, of a waiter, of an idle GPU or of
+    /// work bound by host refills. While the GPU is the bottleneck the burst gains nothing, and at
+    /// the SoC's thermal limit the power it takes comes out of the GPU's clock.
+    /// Called at every publication and completion: the feed's state lingers for a few
+    /// milliseconds, so after a pause the publication that ends it restores the default before
+    /// its completion arrives.
     fn rx_update(&self) {
-        let Some(rx) = self.rx.as_ref() else {
+        let (Some(rx), Some(util_min)) = (self.rx.as_ref(), self.feed.gpu_bound_rx_util_min())
+        else {
             return;
         };
         let want_state = if self.feed.gpu_bound() {
@@ -873,7 +1138,7 @@ impl Port {
         // early against the stale mirrored value while this update is in flight.
         self.rx_state.store(RX_STATE_UNSET, Ordering::SeqCst);
         let gpu_bound = self.feed.gpu_bound();
-        let want = gpu_bound.then_some(RX_UTIL_MIN_GPU_BOUND);
+        let want = gpu_bound.then_some(util_min);
         let want_state = if gpu_bound {
             RX_STATE_GPU_BOUND
         } else {
@@ -924,30 +1189,119 @@ impl Port {
         self.publications.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// A publisher without the device mutex counts itself before it checks that full effort is
-    /// applied. The idle clear withdraws the flag before it rechecks the count, so either the
-    /// clear sees this submission or this submission sees the flag withdrawn.
-    pub(super) fn note_submission(&self) -> bool {
+    /// A publisher without the device mutex registers itself before checking that full effort is
+    /// applied. The idle clear withdraws the flag before rechecking `submissions` and
+    /// `direct_publishers`, so either the clear sees this publisher or this publisher sees the
+    /// flag withdrawn and falls back to the device-mutex path.
+    pub(super) fn begin_direct_submission(&self) -> Option<DirectSubmissionGuard<'_>> {
+        self.direct_publishers.fetch_add(1, Ordering::SeqCst);
         self.submissions.fetch_add(1, Ordering::SeqCst);
-        self.note_gpu_activity();
-        self.effort_full.load(Ordering::SeqCst)
+        if self.effort_full.load(Ordering::SeqCst) {
+            let now = super::now_ns();
+            self.note_gpu_activity_at(now);
+            Some(DirectSubmissionGuard { port: self, now })
+        } else {
+            self.direct_publishers.fetch_sub(1, Ordering::SeqCst);
+            None
+        }
     }
 
     pub(super) fn submissions(&self) -> u64 {
         self.submissions.load(Ordering::SeqCst)
     }
 
-    pub(super) fn set_effort_full(&self, full: bool) {
-        self.effort_full.store(full, Ordering::SeqCst);
-        if full {
-            self.demand.set_active(true);
-        } else {
-            let mut busy = self.busy.lock();
-            self.demand.set_active(false);
-            busy.clear_active();
+    /// Whether any lockless direct publisher is between admission and publication/abort.
+    pub(super) fn direct_publishing(&self) -> bool {
+        self.direct_publishers.load(Ordering::SeqCst) != 0
+    }
+
+    /// Pre-scan snapshot of lockless direct-submission state for `idle_check`.
+    /// Load order (`submissions`, `direct_publishers`, `direct_exits`, all SeqCst)
+    /// pairs with `begin_direct_submission` (`direct_publishers += 1`,
+    /// `submissions += 1`) and `DirectSubmissionGuard::drop` (`direct_exits += 1`,
+    /// `direct_publishers -= 1`) so every publisher either (a) advances
+    /// `submissions` past the snapshot, (b) is seen in `publishing`, or
+    /// (c) finished publishing before the subsequent queue scan.
+    pub(super) fn direct_snapshot(&self) -> DirectSnapshot {
+        let submissions = self.submissions.load(Ordering::SeqCst);
+        let publishing = self.direct_publishers.load(Ordering::SeqCst) != 0;
+        let exits = self.direct_exits.load(Ordering::SeqCst);
+        DirectSnapshot {
+            submissions,
+            publishing,
+            exits,
+        }
+    }
+
+    pub(super) fn direct_admission_open(&self) -> bool {
+        self.effort_full.load(Ordering::SeqCst)
+    }
+
+    /// Closes lockless direct admission without altering CLPC demand or the busy-share
+    /// window, so idle clear and hold release can validate against concurrent publishers
+    /// before committing any power-state transition.
+    pub(super) fn close_direct_admission(&self) {
+        self.effort_full.store(false, Ordering::SeqCst);
+    }
+
+    /// Reopens lockless direct admission after a deferred clear or hold release without
+    /// touching CLPC demand.
+    pub(super) fn reopen_direct_admission(&self) {
+        self.effort_full.store(true, Ordering::SeqCst);
+    }
+
+    /// Reports live GPU power draw in mW to the CLPC low-power loop.
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        self.demand.set_power_mw(power_mw);
+    }
+
+    /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.
+    pub(super) fn power_cap_mw(&self) -> u32 {
+        self.demand.power_cap_mw()
+    }
+
+    fn resume_busy_if_inactive(&self, now_ns: u64) {
+        if self.busy_inactive_since.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let now_ns = super::now_ns().max(now_ns);
+        let mut busy = self.busy.lock();
+        if busy.resume(now_ns) {
+            self.demand.clear_busy();
             self.busy_window_start.store(0, Ordering::Relaxed);
             self.busy_below_top.store(false, Ordering::Relaxed);
         }
+        self.busy_inactive_since.store(0, Ordering::Release);
+    }
+
+    pub(super) fn set_effort_full(&self, full: bool) {
+        self.effort_full.store(full, Ordering::SeqCst);
+        if full {
+            self.resume_busy_if_inactive(0);
+            self.demand.set_active(true);
+        } else {
+            let now = super::now_ns();
+            let mut busy = self.busy.lock();
+            self.demand.set_active(false);
+            if self.demand.has_provider() {
+                busy.note_inactive(now);
+                self.busy_inactive_since.store(
+                    busy.inactive_since().map_or(0, |s| s.max(1)),
+                    Ordering::Release,
+                );
+            }
+        }
+    }
+
+    pub(super) fn clear_effort_and_busy(&self) {
+        self.effort_full.store(false, Ordering::SeqCst);
+        let mut busy = self.busy.lock();
+        self.demand.set_active(false);
+        self.demand.clear_busy();
+        busy.clear_active();
+        self.busy_window_start.store(0, Ordering::Relaxed);
+        self.busy_below_top.store(false, Ordering::Relaxed);
+        self.busy_inactive_since.store(0, Ordering::Release);
     }
 
     /// The next statistics drain and reader discard what the decoder holds.
@@ -988,6 +1342,12 @@ impl Port {
         let oldest = self.qos.lock().oldest_in_flight();
         let now_ns = super::now_ns().max(now_ns);
         let mut busy = self.busy.lock();
+        if busy.inactive_since().is_some() {
+            if busy.resume(now_ns) {
+                self.demand.clear_busy();
+            }
+            self.busy_inactive_since.store(0, Ordering::Release);
+        }
         if let Some(permille) = busy.sample(now_ns, retired, oldest) {
             self.demand.set_busy(permille);
         }
@@ -1012,6 +1372,7 @@ impl Port {
         let mut busy = self.busy.lock();
         if let Some(permille) = busy.lift_saturated(now_ns, retired, oldest) {
             self.demand.set_busy(permille);
+            self.busy_inactive_since.store(0, Ordering::Release);
         }
         self.busy_window_start
             .store(busy.window_start().map_or(0, |s| s.max(1)), Ordering::Relaxed);
@@ -1030,7 +1391,10 @@ impl Port {
     }
 
     pub(super) fn note_gpu_activity(&self) {
-        let now = super::now_ns();
+        self.note_gpu_activity_at(super::now_ns());
+    }
+
+    pub(super) fn note_gpu_activity_at(&self, now: u64) {
         // The firmware gates the cores only after they idled for its idle-off delay, which
         // follows the last job, so a publication within that delay of the previous one cannot
         // follow a gating: skip the power register read (a few hundred ns) on back-to-back work.
@@ -1051,6 +1415,7 @@ impl Port {
             self.statistics_epoch.fetch_add(1, Ordering::Release);
         }
         self.last_submission_ns.store(now, Ordering::Relaxed);
+        self.resume_busy_if_inactive(now);
         self.demand.set_active(true);
         self.report_busy(now);
     }

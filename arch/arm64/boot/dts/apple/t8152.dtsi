@@ -16,6 +16,12 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		smc_firmware: smc-firmware@30de00000 {
+			reg = <3 0x0de00000 0 0x120000>;
+			no-map;
+			status = "disabled";
+		};
 	};
 
 	memory@10000000000 {
@@ -27,6 +33,59 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
+		/*
+		 * Three clusters: E (6 cores), P (2) and M (4); P and M share a
+		 * performance domain. capacity-dmips-mhz is single-thread work
+		 * per MHz relative to a P core, from integer, compression and
+		 * sort loops at each cluster's top P-state.
+		 */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+				core1 {
+					cpu = <&cpu1>;
+				};
+				core2 {
+					cpu = <&cpu2>;
+				};
+				core3 {
+					cpu = <&cpu3>;
+				};
+				core4 {
+					cpu = <&cpu4>;
+				};
+				core5 {
+					cpu = <&cpu5>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu6>;
+				};
+				core1 {
+					cpu = <&cpu7>;
+				};
+			};
+
+			cluster2 {
+				core0 {
+					cpu = <&cpu8>;
+				};
+				core1 {
+					cpu = <&cpu9>;
+				};
+				core2 {
+					cpu = <&cpu10>;
+				};
+				core3 {
+					cpu = <&cpu11>;
+				};
+			};
+		};
+
 		cpu0: cpu@0 {
 			status = "disabled";
 			compatible = "apple,t8152-e";
@@ -34,6 +93,10 @@
 			reg = <0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -43,6 +106,10 @@
 			reg = <0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -52,6 +119,10 @@
 			reg = <0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -61,6 +132,10 @@
 			reg = <0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu4: cpu@4 {
@@ -70,6 +145,10 @@
 			reg = <0 0x4>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu5: cpu@5 {
@@ -79,6 +158,10 @@
 			reg = <0 0x5>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
+			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu6: cpu@10100 {
@@ -88,6 +171,10 @@
 			reg = <0 0x10100>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <1024>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu7: cpu@10101 {
@@ -97,6 +184,10 @@
 			reg = <0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <1024>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu8: cpu@40102 {
@@ -106,6 +197,10 @@
 			reg = <0 0x40102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu9: cpu@40103 {
@@ -115,6 +210,10 @@
 			reg = <0 0x40103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu10: cpu@40104 {
@@ -124,6 +223,10 @@
 			reg = <0 0x40104>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu11: cpu@40105 {
@@ -133,6 +236,42 @@
 			reg = <0 0x40105>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
+			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
+		};
+	};
+
+	/*
+	 * The first two CPU performance states of each cluster, which the
+	 * driver may use without a thermal policy.
+	 */
+	m6_e_opp: opp-table-e {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-972000000 {
+			opp-hz = /bits/ 64 <972000000>;
+			opp-level = <2>;
+		};
+		opp-1152000000 {
+			opp-hz = /bits/ 64 <1152000000>;
+			opp-level = <3>;
+		};
+	};
+
+	m6_pm_opp: opp-table-pm {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-1440000000 {
+			opp-hz = /bits/ 64 <1440000000>;
+			opp-level = <2>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			opp-level = <3>;
 		};
 	};
 
@@ -150,6 +289,7 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
+		clock-output-names = "clkref";
 	};
 
 	soc {
@@ -169,15 +309,15 @@
 			reg-names = "core", "event";
 		};
 
-	uart0: serial@331200000 {
-		status = "disabled";
-		compatible = "apple,s5l-uart";
-		reg = <0x3 0x31200000 0 0x4000>;
-		reg-io-width = <4>;
-		interrupts = <AIC_IRQ 1397 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
-	};
+		uart0: serial@331200000 {
+			status = "disabled";
+			compatible = "apple,s5l-uart";
+			reg = <0x3 0x31200000 0 0x4000>;
+			reg-io-width = <4>;
+			interrupts = <AIC_IRQ 1397 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+		};
 
 		dockchannel: serial@30812c000 {
 			status = "disabled";
@@ -187,6 +327,120 @@
 			      <3 0x0810c000 0 0x1000>;
 			reg-names = "data", "config", "irq";
 			interrupts = <AIC_IRQ 662 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		m6_e_cpufreq: performance-controller@210e20000 {
+			compatible = "apple,t8152-cluster-cpufreq";
+			reg = <2 0x10e20000 0 0x1000>;
+			#performance-domain-cells = <0>;
+			status = "disabled";
+		};
+
+		m6_pm_cpufreq: performance-controller@211e20000 {
+			compatible = "apple,t8152-cluster-cpufreq";
+			reg = <2 0x11e20000 0 0x1000>;
+			#performance-domain-cells = <0>;
+			status = "disabled";
+		};
+
+		wdt: watchdog@3082b0000 {
+			compatible = "apple,t8152-wdt", "apple,t8103-wdt";
+			reg = <3 0x082b0000 0 0x4000>;
+			clocks = <&clkref>;
+			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		smc_mbox: mailbox@30c710080 {
+			compatible = "apple,t8152-smc-mailbox";
+			reg = <3 0x0c710080 0 0x80>;
+			interrupts = <AIC_IRQ 760 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 759 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		smc: smc@30c600000 {
+			compatible = "apple,t8152-smc";
+			reg = <3 0x0c600000 0 0x74000>,
+			      <3 0x0de00000 0 0x120000>;
+			reg-names = "smc", "sram";
+			mboxes = <&smc_mbox>;
+			status = "disabled";
+		};
+
+		mtp_mbox: mailbox@314710080 {
+			compatible = "apple,t8152-mtp-mailbox", "apple,t8152-smc-mailbox";
+			reg = <3 0x14710080 0 0x80>;
+			interrupts = <AIC_IRQ 1501 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1500 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		mtp_hid: input@314600000 {
+			compatible = "apple,t8152-mtp-hid";
+			reg = <3 0x14600000 0 0x4000>,
+			      <3 0x14c00000 0 0x140000>;
+			reg-names = "asc", "sram";
+			mboxes = <&mtp_mbox>;
+			iommus = <&sbr_dart 4>;
+			apple,dma-range = /bits/ 64 <0x10040000000 0x40000000>;
+			status = "disabled";
+		};
+
+		pinctrl_ap: pinctrl@31a000000 {
+			/*
+			 * Uncached (T8140 profile): a cache filled at probe would read
+			 * reserved pins, which fault on an AP read. Boards list their
+			 * inaccessible pins via gpio-reserved-ranges.
+			 */
+			compatible = "apple,t8152-pinctrl", "apple,t8140-pinctrl";
+			reg = <0x3 0x1a000000 0x0 0x100000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_ap 0 0 224>;
+			apple,npins = <224>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <AIC_IRQ 433 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 434 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 436 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 437 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 438 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 439 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@331014000 {
+			compatible = "apple,t8152-i2c", "apple,t8103-i2c";
+			reg = <3 0x31014000 0 0x4000>;
+			clocks = <&clkref>;
+			interrupts = <AIC_IRQ 1414 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c3: i2c@33101c000 {
+			compatible = "apple,t8152-i2c", "apple,t8103-i2c";
+			reg = <3 0x3101c000 0 0x4000>;
+			clocks = <&clkref>;
+			interrupts = <AIC_IRQ 1416 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		fpwm0: pwm@331040000 {
+			compatible = "apple,t8152-fpwm", "apple,s5l-fpwm";
+			reg = <3 0x31040000 0 0x4000>;
+			clocks = <&clkref>;
+			#pwm-cells = <2>;
+			status = "disabled";
 		};
 	};
 };
@@ -220,3 +474,51 @@
 };
 
 #include "t8152-peripherals.dtsi"
+
+/*
+ * SoC-invariant display and SBR DART structural wiring matching
+ * t8152-j873-dcp.dtsi, t8152-j873-dpaudio.dtsi, and t8152-j804.dts.
+ * Node status stays owned by each board; all newly decorated nodes
+ * remain disabled on J804 and J833ct (sbr_dart on J804 already sets
+ * apple,retain-translation).
+ */
+&sbr_dart {
+	apple,retain-translation;
+};
+
+&dcp_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&disp0_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};
+
+&dcpext0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext0_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};
+
+&dcpext1_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext1_dart {
+	reg-names = "dart", "dapf";
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext1_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};

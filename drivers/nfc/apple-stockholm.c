@@ -29,6 +29,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -77,8 +78,7 @@ struct stockholm_model {
 	u16 id_reg;		/* follower ID, side-effect-free read */
 	u16 irq_reg;		/* follower IRQ base, side-effect-free read */
 	u16 standby_reg;	/* follower virtual command register */
-	u8 follower_id;		/* expected value of id_reg */
-	u8 irq_base;		/* expected value of irq_reg */
+	u8 irq_base;		/* irq_reg value if the node lists no interrupts */
 	u8 standby_off;
 	u32 startup_delay_us;
 };
@@ -89,7 +89,6 @@ static const struct stockholm_model stockholm_model96 = {
 	.id_reg = 0x100,
 	.irq_reg = 0x105,
 	.standby_reg = 0x0,
-	.follower_id = 0x19,
 	.irq_base = 0xe0,
 	.standby_off = 0x14,
 	.startup_delay_us = 10000,
@@ -102,7 +101,6 @@ static const struct stockholm_model stockholm_model_b2 = {
 	.id_reg = 0x100,
 	.irq_reg = 0x105,
 	.standby_reg = 0x0,
-	.follower_id = 0x1c,
 	.irq_base = 0xa0,
 	.standby_off = 0x14,
 	/* Commands are not acknowledged until about 10 ms after VEN rises. */
@@ -112,6 +110,8 @@ static const struct stockholm_model stockholm_model_b2 = {
 struct stockholm {
 	struct spmi_device *sdev;
 	const struct stockholm_model *model;
+	u8 follower_id;		/* expected value of id_reg */
+	u8 irq_base;		/* expected value of irq_reg */
 	struct gpio_desc *enable_gpio;
 	int data_irq;
 	int error_irq;
@@ -427,6 +427,54 @@ static int stockholm_identify(struct stockholm *st)
 	return 0;
 }
 
+/*
+ * The follower's ID register reads 0x10 plus its SPMI USID (0x19 at USID 9,
+ * 0x1c at USID 0xc, 0x18 at USID 8 on the J473).
+ */
+static u8 stockholm_follower_id(u8 usid)
+{
+	return 0x10 | (usid & 0xf);
+}
+
+/*
+ * Its IRQ base register reads the first of its seven SPMI interrupts. Only
+ * the stockholm-spmi binding lists all seven from the base, in order; the
+ * nci binding lists three named ones (host-wake first), so keep the model
+ * value there.
+ */
+static u8 stockholm_irq_base(bool lists_all, bool have_first, u32 first,
+			     u8 model_base)
+{
+	if (lists_all && have_first && first <= U8_MAX)
+		return first;
+	return model_base;
+}
+
+static void stockholm_expect_ids(struct stockholm *st)
+{
+	struct device_node *np = st->sdev->dev.of_node;
+	struct of_phandle_args oirq;
+	bool have_first = false;
+	u32 first = 0;
+
+	/*
+	 * Parse the first interrupt rather than reading the "interrupts" cell:
+	 * a board that takes data-ready from a GPIO lists its interrupts with
+	 * interrupts-extended. The first one must still be an event of this
+	 * follower on its own SPMI controller.
+	 */
+	if (np && !of_irq_parse_one(np, 0, &oirq)) {
+		have_first = oirq.np == st->sdev->ctrl->dev.of_node &&
+			     oirq.args_count >= 1;
+		first = oirq.args[0];
+		of_node_put(oirq.np);
+	}
+	st->follower_id = stockholm_follower_id(st->sdev->usid);
+	st->irq_base = stockholm_irq_base(np &&
+					  of_device_is_compatible(np, "apple,stockholm-spmi"),
+					  have_first, first, st->model->irq_base);
+}
+
 static int stockholm_check_follower(struct stockholm *st)
 {
 	struct device *dev = &st->sdev->dev;
@@ -436,14 +484,14 @@ static int stockholm_check_follower(struct stockholm *st)
 	ret = spmi_ext_register_readl(st->sdev, st->model->id_reg, &value, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read follower ID\n");
-	if (value != st->model->follower_id)
+	if (value != st->follower_id)
 		return dev_err_probe(dev, -ENODEV,
 				     "unexpected follower ID %#04x\n", value);
 
 	ret = spmi_ext_register_readl(st->sdev, st->model->irq_reg, &value, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read IRQ base\n");
-	if (value != st->model->irq_base)
+	if (value != st->irq_base)
 		return dev_err_probe(dev, -ENODEV,
 				     "unexpected IRQ base %#04x\n", value);
 
@@ -1259,6 +1307,7 @@ static int stockholm_probe(struct spmi_device *sdev)
 	st->model = device_get_match_data(dev);
 	if (!st->model)
 		return -ENODEV;
+	stockholm_expect_ids(st);
 	mutex_init(&st->io_lock);
 	init_completion(&st->rx_done);
 	mutex_init(&st->se_lock);
@@ -1284,7 +1333,7 @@ static int stockholm_probe(struct spmi_device *sdev)
 			return dev_err_probe(dev, err, "failed to park VEN low\n");
 		if (!ret)
 			dev_info(dev, "follower %#04x present, no interrupt path; parked off\n",
-				 st->model->follower_id);
+				 st->follower_id);
 		return ret;
 	}
 
@@ -1324,7 +1373,9 @@ static int stockholm_probe(struct spmi_device *sdev)
 
 static const struct of_device_id stockholm_of_match[] = {
 	{ .compatible = "apple,stockholm-nci", .data = &stockholm_model96 },
+	{ .compatible = "apple,t8103-stockholm-spmi", .data = &stockholm_model_b2 },
 	{ .compatible = "apple,t6000-stockholm-spmi", .data = &stockholm_model_b2 },
+	{ .compatible = "apple,t6020-stockholm-spmi", .data = &stockholm_model_b2 },
 	{ .compatible = "apple,t8112-stockholm-spmi", .data = &stockholm_model_b2 },
 	{}
 };

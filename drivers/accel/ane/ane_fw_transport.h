@@ -13,9 +13,9 @@
 #define ANE_FW_SHAREDMALLOC 5
 #define ANE_FW_IO_T2H 6
 #define ANE_FW_DATA_CHAIN 7
-#define ANE_FW_SHARED_MAX 64
+#define ANE_FW_SHARED_MAX 256
 #define ANE_FW_SHARED_LIMIT SZ_1M
-#define ANE_FW_SHARED_TOTAL (12 * SZ_1M)
+#define ANE_FW_SHARED_TOTAL (384 * SZ_1M)
 #define ANE_FW_SHARED_EXPP 0x45585050U
 /* The firmware's text log, 0x80-byte records. */
 #define ANE_FW_SHARED_LOG 0x004c4f47U
@@ -103,6 +103,15 @@ struct ane_fw_transport_ops {
 	/* Optional: a shared allocation was freed ("FREE") or served again ("reuse"). */
 	void (*shared_note)(void *ctx, const char *event, u64 dva, u64 size, u32 tag);
 	/*
+	 * Optional: a peer coprocessor's surface, which the firmware names by
+	 * the ID the peer's firmware got for it (SHAREDMALLOC with zero DVA
+	 * and size). peer_map maps it and returns its DVA and size;
+	 * peer_unmap gives back a DVA peer_map returned, and -ENOENT means it
+	 * is not a peer surface (an ordinary FREE then).
+	 */
+	int (*peer_map)(void *ctx, u32 id, u64 *dva, u64 *size);
+	int (*peer_unmap)(void *ctx, u64 dva);
+	/*
 	 * Optional: true once the firmware's CPU no longer runs, so no reply can
 	 * come. A wait then ends at once with -ESHUTDOWN instead of at its
 	 * deadline.
@@ -152,7 +161,9 @@ struct ane_fw_transport {
 	size_t placed;
 	size_t placed_size;
 	size_t shared_bytes;
+	size_t shared_reserved_bytes;
 	u32 shared_count;
+	u32 shared_reserved_count;
 	u64 terminal_messages;
 	u64 terminal_bytes;
 	int error;
@@ -166,6 +177,8 @@ struct ane_fw_transport {
 	u32 control_ch;
 	/* relax() calls made by every wait so far; callers diff it. */
 	u64 polls;
+	/* Nonzero while a dma_fence signaling path forbids reclaim-capable SHAREDMALLOC. */
+	unsigned int no_reclaim;
 	bool armed;
 };
 
@@ -721,8 +734,8 @@ ane_fw_transport_free(struct ane_fw_transport *t, void *slot, u64 dva, u64 bytes
  * A retired allocation that can serve a new request of this tag and size, or
  * shared_count. Every program LOAD asks for a 2 MiB EXPP process pool and the
  * firmware frees it after UNLOAD (often only during a later program), but the
- * backing stays mapped until reset: without reuse the 12 MiB quota ran out at
- * the sixth program of a boot. Only memory the firmware itself gave back by
+ * backing stays mapped until reset: without reuse the shared quota eventually
+ * runs out across repeated loads. Only memory the firmware itself gave back by
  * FREE, or that the host reserved for the request
  * (ane_fw_transport_shared_reserve()), is served again, and only for the
  * same tag and size.
@@ -740,6 +753,34 @@ ane_fw_shared_reusable(const struct ane_fw_transport *t, size_t size, u64 tag)
 }
 
 /*
+ * Validate and record an already-allocated shared surface within the host's
+ * caps (ANE_FW_SHARED_MAX entries, ANE_FW_SHARED_TOTAL bytes).
+ */
+static inline int ane_fw_shared_register(struct ane_fw_transport *t, size_t size, u64 tag,
+					 const struct ane_fw_surface *s, bool retired,
+					 unsigned int *index)
+{
+	unsigned int i;
+
+	if (t->shared_count + t->shared_reserved_count >= ANE_FW_SHARED_MAX ||
+	    size > ANE_FW_SHARED_TOTAL - t->shared_bytes - t->shared_reserved_bytes)
+		return -ENOSPC;
+	if (!ane_fw_surface_valid(s) || !IS_ALIGNED(s->dva, SZ_16K) ||
+	    s->size != size || ane_fw_surfaces_overlap(s, &t->ipc) ||
+	    ane_fw_surfaces_overlap(s, &t->pool))
+		return -EPROTO;
+	for (i = 0; i < t->shared_count; i++)
+		if (ane_fw_surfaces_overlap(s, &t->shared[i]))
+			return -EPROTO;
+	*index = t->shared_count;
+	t->shared_tags[t->shared_count] = tag;
+	t->shared_retired[t->shared_count] = retired;
+	t->shared[t->shared_count++] = *s;
+	t->shared_bytes += size;
+	return 0;
+}
+
+/*
  * A new shared allocation of size bytes under tag, within the host's caps
  * (ANE_FW_SHARED_MAX entries, ANE_FW_SHARED_TOTAL bytes): its index, live.
  */
@@ -747,28 +788,17 @@ static inline int ane_fw_shared_add(struct ane_fw_transport *t, size_t size, u64
 				    unsigned int *index)
 {
 	struct ane_fw_surface s = {};
-	unsigned int i;
 	int ret;
 
-	if (t->shared_count == ANE_FW_SHARED_MAX || size > ANE_FW_SHARED_TOTAL -
-	    t->shared_bytes)
+	if (t->no_reclaim)
+		return -ENOMEM;
+	if (t->shared_count + t->shared_reserved_count >= ANE_FW_SHARED_MAX ||
+	    size > ANE_FW_SHARED_TOTAL - t->shared_bytes - t->shared_reserved_bytes)
 		return -ENOSPC;
 	ret = t->ops->alloc(t->ctx, size, tag, &s);
 	if (ret)
 		return ret;
-	if (!ane_fw_surface_valid(&s) || !IS_ALIGNED(s.dva, SZ_16K) ||
-	    s.size != size || ane_fw_surfaces_overlap(&s, &t->ipc) ||
-	    ane_fw_surfaces_overlap(&s, &t->pool))
-		return -EPROTO;
-	for (i = 0; i < t->shared_count; i++)
-		if (ane_fw_surfaces_overlap(&s, &t->shared[i]))
-			return -EPROTO;
-	*index = t->shared_count;
-	t->shared_tags[t->shared_count] = tag;
-	t->shared_retired[t->shared_count] = false;
-	t->shared[t->shared_count++] = s;
-	t->shared_bytes += size;
-	return 0;
+	return ane_fw_shared_register(t, size, tag, &s, false, index);
 }
 
 /*
@@ -811,6 +841,20 @@ static inline int ane_fw_transport_shared_reserve(struct ane_fw_transport *t, si
 
 static inline int ane_fw_transport_irq(struct ane_fw_transport *t, u32 *pending);
 
+/* Answer a peer surface map (DVA|1, size, ID) or unmap (1, 0, 0) in place. */
+static inline int ane_fw_transport_peer_reply(struct ane_fw_transport *t, void *slot,
+					      u64 word0, u64 word1, u64 word2)
+{
+	t->ops->store64(t->ctx, (u8 *)slot + 8, word1);
+	t->ops->store64(t->ctx, (u8 *)slot + 16, word2);
+	t->ops->write_barrier(t->ctx);
+	t->ops->store64(t->ctx, slot, word0);
+	t->ops->write_barrier(t->ctx);
+	ane_fw_transport_doorbell(t, ANE_FW_SHAREDMALLOC);
+	ane_fw_transport_advance(t, ANE_FW_SHAREDMALLOC);
+	return 0;
+}
+
 static inline int ane_fw_transport_shared(struct ane_fw_transport *t)
 {
 	u64 word0, word1, word2;
@@ -849,10 +893,27 @@ static inline int ane_fw_transport_shared(struct ane_fw_transport *t)
 	if (!word0 && !word1 && !word2)
 		return -EAGAIN;
 	if (word0) {
+		if (t->ops->peer_unmap && !word1 && !word2) {
+			ret = t->ops->peer_unmap(t->ctx, word0);
+			if (!ret)
+				return ane_fw_transport_peer_reply(t, p, 1, 0, 0);
+			if (ret != -ENOENT)
+				goto refused;
+		}
 		ret = ane_fw_transport_free(t, p, word0, word1, word2);
 		if (ret)
 			goto refused;
 		return 0;
+	}
+	if (!word1 && t->ops->peer_map) {
+		u64 dva, bytes;
+
+		ret = word2 > U32_MAX ? -E2BIG : t->ops->peer_map(t->ctx, word2, &dva, &bytes);
+		if (!ret && (!dva || (dva & 1) || !bytes))
+			ret = -EPROTO;
+		if (ret)
+			goto refused;
+		return ane_fw_transport_peer_reply(t, p, dva | 1, bytes, word2);
 	}
 	ret = ane_fw_shared_size(word0, word1, word2, &size);
 	if (ret)

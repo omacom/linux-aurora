@@ -8,3 +8,13 @@
 	compatible = "apple,j833ct", "apple,t8152", "apple,arm-platform";
 	chassis-type = "all-in-one";
 };
+
+/*
+ * Stockholm NFC is present on J833ct with the same SMC pcIO enable command
+ * (0x0016000000800000) as J873g and J804, but J833ct does not enable &smc
+ * yet so there is no smc_pcio provider for enable-gpios. Keep aop_spmi0
+ * enabled and disable only the follower until &smc is wired on J833ct.
+ */
+&stockholm {
+	status = "disabled";
+};

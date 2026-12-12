@@ -131,12 +131,16 @@ nouveau_exec_job_run(struct nouveau_job *job)
 	struct nouveau_exec_job *exec_job = to_nouveau_exec_job(job);
 	struct nouveau_channel *chan = exec_job->chan;
 	struct nouveau_fence *fence = exec_job->fence;
+	struct nvkm_fb *fb = nvxx_fb(job->cli->drm);
 	int i, ret;
+
+	if (fb)
+		nvkm_ram_fb_active_get(fb->ram);
 
 	ret = nvif_chan_gpfifo_wait(&chan->chan, exec_job->push.count + 1, 16);
 	if (ret) {
 		NV_PRINTK(err, job->cli, "nv50cal_space: %d\n", ret);
-		return ERR_PTR(ret);
+		goto out_put;
 	}
 
 	for (i = 0; i < exec_job->push.count; i++) {
@@ -153,15 +157,22 @@ nouveau_exec_job_run(struct nouveau_job *job)
 		nouveau_fence_unref(&exec_job->fence);
 		NV_PRINTK(err, job->cli, "error fencing pushbuf: %d\n", ret);
 		WIND_RING(chan);
-		return ERR_PTR(ret);
+		goto out_put;
 	}
 
 	/* The fence was emitted successfully, set the job's fence pointer to
 	 * NULL in order to avoid freeing it up when the job is cleaned up.
 	 */
 	exec_job->fence = NULL;
+	if (fb)
+		nvkm_ram_fb_active_put(fb->ram);
 
 	return &fence->base;
+
+out_put:
+	if (fb)
+		nvkm_ram_fb_active_put(fb->ram);
+	return ERR_PTR(ret);
 }
 
 static void
@@ -388,6 +399,9 @@ nouveau_exec_ioctl_exec(struct drm_device *dev,
 			  req->push_count, push_max);
 		return nouveau_abi16_put(abi16, -EINVAL);
 	}
+
+	if (nvxx_fb(cli->drm) && nvxx_fb(cli->drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(cli->drm)->ram);
 
 	ret = nouveau_exec_ucopy(&args, req);
 	if (ret)

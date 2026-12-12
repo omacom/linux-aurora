@@ -31,18 +31,26 @@ config TYPEC_SN201202X
 config TYPEC_TPS6598X_DEBUG_COMMANDS
 	bool "Debugfs command access to TPS6598x/CD321x controllers"
 	depends on TYPEC_TPS6598X_CORE && DEBUG_FS
+	default y if ARCH_APPLE
 	help
 	  Add a root-only debugfs file, usb/tipd/<device>/command, that sends
-	  a few controller commands (LOCK, DBMa, VDMs, DVEn and DISC) to the
-	  USB Power Delivery controller. Tools such as tuxvdmtool use it to
+	  a few controller commands (LOCK, DBMa, VDMs, DVEn, DISC and Gaid) to
+	  the USB Power Delivery controller. Tools such as tuxvdmtool use it to
 	  send Apple VDMs (reboot, DFU, serial, Debug USB) to a Mac connected
-	  to the port, or to enable the local end of a debug route.
+	  to the port, to enable the local end of a debug route, or to restart
+	  a stuck controller.
 
 	  These commands can disconnect the port or reboot the connected
 	  device. The read-only register file, usb/tipd/<device>/regs, is
 	  available with DEBUG_FS whether or not this is set.
 
-	  Say N unless you use the controller's debug mode for development.
+	  With kernel lockdown, in integrity or confidentiality mode, opening
+	  the command file (and usb/tipd/<device>/replug) fails with EPERM.
+	  The regs file can still be read.
+
+	  Say Y on Apple silicon, so that a hung Mac on a USB-C cable can be
+	  rebooted from this one. Say N elsewhere, unless you use the
+	  controller's debug mode for development.
 
 config TYPEC_TIPD_KUNIT_TEST
 	tristate "KUnit tests for CD321x" if !KUNIT_ALL_TESTS
@@ -55,7 +63,10 @@ config TYPEC_TIPD_KUNIT_TEST
 	  shared with the driver, including aborted and repeated sleep cycles.
 	  Also test that interrupt events which could not be read or cleared
 	  are still acknowledged, however long that keeps failing, so that the
-	  controller keeps raising its interrupt.
+	  controller keeps raising its interrupt. Also test that a polled
+	  controller whose plug changed without an event, or whose plug was
+	  never applied, has its port state read again, once for each plug
+	  state.
 	  Also test that a USB4/Thunderbolt router which has not registered its
 	  switch does not keep the port from probing.
 	  Also test that a Type-C state which a mux provider with transient
@@ -64,7 +75,8 @@ config TYPEC_TIPD_KUNIT_TEST
 	  nothing, and that other providers and errors keep the bounded
 	  retries.
 	  They also cover which DisplayPort hotplug event a cable update sends
-	  to the display connector.
+	  to the display connector, and the LOCK key derived from the board's
+	  number.
 	  These tests run without accessing a physical Type-C controller.
 
 config TYPEC_SN201202X_KUNIT_TEST
@@ -79,6 +91,11 @@ config TYPEC_SN201202X_KUNIT_TEST
 	  for system suspend. Also test which data status and status count as
 	  a link that wakes the system from suspend-to-idle. Liquid-detection
 	  coverage includes status decode and the ordering of controller
-	  mitigation, dry revalidation and connector-state reporting. These tests
-	  run on a simulated SPMI bus, without accessing a physical Type-C
-	  controller.
+	  mitigation, dry revalidation and connector-state reporting, and that
+	  a measurement without an earlier result does not force mitigation
+	  on, is made to start again after one bounded wait and enables the
+	  port only after a second one, never for a port known to be wet, and
+	  that mitigation is never removed from the suspend-to-idle busy-wait,
+	  nor put on a port reported dry for a single failed status read.
+	  These tests run on a simulated SPMI bus, without accessing a
+	  physical Type-C controller.

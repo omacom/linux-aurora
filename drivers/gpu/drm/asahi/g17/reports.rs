@@ -115,7 +115,7 @@ fn write_power(
     let core_power = firmware.bridge.regs.g17_core_power();
     writeln!(f, "power_management=firmware sampled_ns={} core_power={:#x} cores_powered={} host_hold={} idle_hold_ms={}",
         super::now_ns(), core_power, core_power & 0xf != 0, firmware.hold.active(),
-        super::power::IDLE_HOLD_MS.load(core::sync::atomic::Ordering::Relaxed))?;
+        super::power::idle_hold_ms())?;
     firmware.port.write_power(f)
 }
 

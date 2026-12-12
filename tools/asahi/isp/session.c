@@ -11,6 +11,7 @@
 
 typedef uint64_t u64;
 typedef uint32_t u32;
+typedef u64 dma_addr_t;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define cmpxchg(p, old, v) __sync_val_compare_and_swap(p, old, v)
@@ -65,16 +66,20 @@ struct delayed_work { unsigned int scheduled; };
 
 struct apple_isp {
 	int ipc_error, wait, fw_state, irq, vbq, buf_lock, video_lock;
+	int *active_vbq;
 	unsigned long state;
 	bool ipc_quiescing;
 	bool fw_idle;
 	struct delayed_work fw_idle_work;
+	struct delayed_work fw_recover_work;
+	bool fw_recovering;
 	struct isp_channel *chan_io, *chan_sm, *chan_tm, *chan_bt;
 	struct isp_channel *ipc_stale;
 	bool ipc_failed;
 	const struct hardware *hw;
 	struct { bool started; } fw;
 	void *dev, *wq, *cmd_virt, *dcp;
+	bool capture_indicator_asserted;
 	u64 cmd_iova;
 	unsigned int current_ch;
 };
@@ -279,6 +284,19 @@ static void flush_workqueue(void *wq)
 {
 }
 
+/* The ANE endpoint (isp-ane.c): these fixtures run without one. */
+static void isp_ane_unset(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_detach(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_firmware_failed(struct apple_isp *isp)
+{
+}
+
 static int pm_runtime_resume_and_get(void *dev)
 {
 	return 0;
@@ -289,7 +307,7 @@ static void pm_runtime_put_sync(void *dev)
 	halts++;
 }
 
-static void apple_isp_firmware_halt(struct apple_isp *isp);
+static bool apple_isp_firmware_halt(struct apple_isp *isp);
 
 static void disable_irq(int irq)
 {

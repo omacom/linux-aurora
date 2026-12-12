@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KUnit tests for the checks mt7932_bt_pcie applies to HCI packets and to the
- * board file before either reaches the controller or the HCI core. Built as
- * part of mt7932_bt_pcie.c, so the tests reach its static helpers.
+ * KUnit tests for mt7932_bt_pcie's HCI packet checks, board-file validation,
+ * and boot-state / FLR-scope / DMA-release helpers. Built as part of
+ * mt7932_bt_pcie.c, so the tests reach its static helpers.
  */
 #include <kunit/test.h>
 
@@ -116,12 +116,61 @@ static void bt7932_validate_ptx_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, bt7932_validate_ptx(data, BT7932_TEST_PTX_SIZE), -EINVAL);
 }
 
+static void bt7932_boot_state_test(struct kunit *test)
+{
+	/* Cold ROM states for B0 (rom=0) and B1 (rom=1) with Wi-Fi running. */
+	KUNIT_EXPECT_TRUE(test, bt7932_boot_cold(0x8002f000));
+	KUNIT_EXPECT_TRUE(test, bt7932_boot_cold(0x8002f010));
+	KUNIT_EXPECT_TRUE(test, bt7932_boot_cold(0x8002c810));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_stale(0x8002f000));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_stale(0x8002f010));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_stale(0x8002c810));
+
+	/* Firmware still loaded after a link-up restart (boot & 0xf == 2). */
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_cold(0x8002f012));
+	KUNIT_EXPECT_TRUE(test, bt7932_boot_stale(0x8002f012));
+	KUNIT_EXPECT_TRUE(test, bt7932_boot_stale(0x8002f001));
+
+	/* Unsupported ROM revision or bus error (all-ones) is neither cold nor resettable. */
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_cold(0x8002f020));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_stale(0x8002f022));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_cold(U32_MAX));
+	KUNIT_EXPECT_FALSE(test, bt7932_boot_stale(U32_MAX));
+}
+
+static void bt7932_flr_scope_test(struct kunit *test)
+{
+	/* Only Bluetooth nibble cleared: Wi-Fi nibble (bits 19:16) untouched. */
+	KUNIT_EXPECT_FALSE(test, bt7932_flr_wifi_changed(0x8002f012, 0x8002f010));
+	KUNIT_EXPECT_FALSE(test, bt7932_flr_wifi_changed(0x8000f010, 0x8000f010));
+	/* Wi-Fi nibble changed across function 1 FLR must trigger warning predicate. */
+	KUNIT_EXPECT_TRUE(test, bt7932_flr_wifi_changed(0x8002f012, 0x8000f010));
+	KUNIT_EXPECT_FALSE(test, bt7932_flr_wifi_changed(U32_MAX, 0x8002f010));
+	KUNIT_EXPECT_FALSE(test, bt7932_flr_wifi_changed(0x8002f012, U32_MAX));
+}
+
+static void bt7932_release_dma_test(struct kunit *test)
+{
+	/* Unretained allocations always release. */
+	KUNIT_EXPECT_TRUE(test, bt7932_release_dma(false, false, false));
+	KUNIT_EXPECT_TRUE(test, bt7932_release_dma(true, false, false));
+	/* Retained allocations release if FLR succeeded OR quiesced drain succeeded. */
+	KUNIT_EXPECT_TRUE(test, bt7932_release_dma(true, true, true));
+	KUNIT_EXPECT_TRUE(test, bt7932_release_dma(true, false, true));
+	KUNIT_EXPECT_TRUE(test, bt7932_release_dma(false, true, true));
+	/* Retain DMA only when both FLR and quiesced drain failed. */
+	KUNIT_EXPECT_FALSE(test, bt7932_release_dma(false, false, true));
+}
+
 static struct kunit_case bt7932_test_cases[] = {
 	KUNIT_CASE(bt7932_hci_length_command_test),
 	KUNIT_CASE(bt7932_hci_length_event_test),
 	KUNIT_CASE(bt7932_hci_length_data_test),
 	KUNIT_CASE(bt7932_hci_length_type_test),
 	KUNIT_CASE(bt7932_validate_ptx_test),
+	KUNIT_CASE(bt7932_boot_state_test),
+	KUNIT_CASE(bt7932_flr_scope_test),
+	KUNIT_CASE(bt7932_release_dma_test),
 	{}
 };
 

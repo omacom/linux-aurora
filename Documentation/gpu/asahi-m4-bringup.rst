@@ -10,7 +10,7 @@ interface and native AGX3 command streams. The common Apple display driver owns
 DCP and scanout; see :doc:`apple-dcp-m4`.
 
 Firmware admission and ownership
--------------------------------
+--------------------------------
 
 Startup accepts only a qualified board and firmware layout. It validates the
 preserved firmware image, original ADT performance tables and inherited memory
@@ -155,7 +155,7 @@ Machine-specific packaging, boot-menu changes, watchdog supervision and
 one-shot deployment are maintained outside the kernel source tree.
 
 Building on basic bring-up
--------------------------
+--------------------------
 
 This series is stacked on the basic J713 platform support. Like every other
 Apple machine, J713 builds from the shared configuration: ``make defconfig

@@ -146,6 +146,19 @@ pub(crate) struct RegisterV27_2 {
     pub(crate) install: Option<u64>,
 }
 
+/// What starting the GPU with firmware 27.2 needs to know of the SoC.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+#[derive(Debug)]
+pub(crate) struct HwConfigV27_2 {
+    /// The firmware register table: the windows outside SGX and the SGX layout differ per SoC.
+    pub(crate) registers: &'static [RegisterV27_2],
+    /// Slots of the register table whose mode is read-write, one bit per slot.
+    pub(crate) writable: u64,
+    /// The memory caches the GPU uses (one bit per MCC), where the firmware takes them from
+    /// the host.
+    pub(crate) active_mccs: Option<u64>,
+}
+
 /// An MMIO mapping used by the firmware.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IOMapping {
@@ -235,6 +248,9 @@ pub(crate) struct HwClusteringConfig {
 pub(crate) struct HwConfig {
     /// Chip ID in hex format (e.g. 0x8103 for t8103).
     pub(crate) chip_id: u32,
+    /// A firmware-driven system sleep takes the GPU's power, and its firmware can be parked
+    /// before the sleep and restarted from scratch after it, see `Gpu::sleep_suspend()`.
+    pub(crate) sleep_restart: bool,
     /// GPU generation.
     pub(crate) gpu_gen: GpuGen,
     /// GPU variant type.
@@ -326,6 +342,9 @@ pub(crate) struct HwConfig {
     pub(crate) sram_base: Option<usize>,
     /// SRAM size
     pub(crate) sram_size: Option<usize>,
+    /// What firmware 27.2 needs, on the SoCs the driver starts it on.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) v27_2: Option<HwConfigV27_2>,
 }
 
 /// Dynamic (fetched from hardware/DT) configuration.

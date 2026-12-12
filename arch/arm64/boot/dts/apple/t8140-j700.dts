@@ -624,6 +624,7 @@
 	 * stays hidden under an opaque primary such as GNOME's.
 	 */
 	apple,camera-indicator-surface = <1>;
+	apple,panel-camera-above-active-area;
 
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {
@@ -696,6 +697,8 @@
 	apple,platform-id = <0x70>;
 	apple,temporal-filter = <1>;
 	apple,camera-indicator = <&dcp>;
+	/* ADT isp function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 };
 
 &aop_dart {
@@ -722,6 +725,9 @@
 	apple,chassis-name = "J700";
 	apple,machine-kind = "MacBook Neo";
 	mic-supply = <&mic_array_supply>;
+	/* Neither microphone reaches userspace before the panel shows its indicator. */
+	apple,lpai-indicator = <&dcp>;
+	apple,hpai-indicator = <&dcp>;
 };
 
 &admac_leap_ns {
@@ -1913,6 +1919,7 @@
 		compatible = "apple,j700-multitouch";
 		firmware-name = "apple/tpmtfw-j700.bin";
 		apple,power-method = <2>;
+		apple,touch-states;
 	};
 
 	keyboard: keyboard {
@@ -1936,6 +1943,8 @@
 	hpm1: usb-pd@a {
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
+		apple,no-dp-sid-update;
+		apple,no-hpd-synthesis;
 		apple,sleep-ssps;
 		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
 			     <39 IRQ_TYPE_EDGE_RISING>,
@@ -1962,6 +1971,8 @@
 		compatible = "apple,sn201202x";
 		reg = <0xc SPMI_USID>;
 		apple,debug-lock-key = "007J";
+		apple,no-dp-sid-update;
+		apple,no-hpd-synthesis;
 		apple,sleep-ssps;
 		interrupts = <11 IRQ_TYPE_EDGE_RISING>,
 			     <13 IRQ_TYPE_EDGE_RISING>,
@@ -2248,4 +2259,16 @@
 
 &ane_dart2 {
 	status = "okay";
+};
+
+/*
+ * The low-power profile reads PPSM (SoC power, live under Linux; PHPC is
+ * absent and PZC0/PZC1 read 0 on J700) when the boot loader supplies
+ * apple,low-power-mw from the ADT.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PPSM";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };

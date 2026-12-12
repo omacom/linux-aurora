@@ -19,6 +19,8 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define GFP_KERNEL 0
 #define MEMREMAP_WB 0
 #define READ_ONCE(x) (x)
+/* Kernel options, all off on the host: KUnit-only hooks drop out. */
+#define IS_ENABLED(option) 0
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dma_wmb() ((void)0)
 #define IS_ALIGNED(x,a) (((x)&((a)-1))==0)
@@ -63,6 +65,8 @@ struct apple_dart {
 	u64 *locked_ttbr[2][4], *locked_owned[2][4];
 	struct apple_dart_fw_root *locked_fw[2][4];
 	struct apple_dart_fw_tree *locked_fw_tree[2];
+	phys_addr_t locked_phys[2][4];
+	struct io_pgtable_cfg *locked_cfg[2];
 	bool display_dark, display_tlb_stale;
 	DECLARE_BITMAP(display_tcr_four, 64);
 	int lock, locked_retire_err[2];
@@ -71,7 +75,7 @@ struct apple_dart {
 	bool cio_active;
 	/* A J714s display sleep's and its firmware 27 provider's, never set here. */
 	struct device *m5_sleep_owner;
-	bool v27_provider, v27_lost;
+	bool v27_provider, v27_lost, isp_host;
 };
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
@@ -129,6 +133,8 @@ static void pm_runtime_put(struct device*d){pm_puts++;}
 static void free_io_pgtable_ops(void*ops){assert(ops);pgtable_frees++;}
 /* No borrowed display roots here; the DCP paths are covered elsewhere. */
 static bool apple_dart_has_borrowed(struct apple_dart*d){return false;}
+/* No hibernation restore is pending in these controls. */
+static bool apple_dart_restore_deferred(struct apple_dart*d){return false;}
 static int apple_dart_dcp_invalidate_tlb_gated(struct apple_dart_stream_map*m){abort();}
 /* No J713 sleep owns these DARTs: releasing their state is always allowed. */
 static void apple_dart_sleep_release_failed(void)
@@ -340,13 +346,14 @@ int main(int argc,char**argv){
   assert(d.locked_retire_err[0]==(timeout?-ETIMEDOUT:0));
   assert(pgtable_frees==!timeout&&errors_logged==timeout&&warnings_logged==timeout);
  }
- else if(!strcmp(c,"mirror")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));assert(live[0]==0x1401&&owned[0]==0);}
- else if(!strcmp(c,"changed-leaf")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"wrong-permission")){firmware_leaf[0]|=4;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"wrong-physical")){firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"malformed-leaf")){firmware_leaf[0]|=BIT_ULL(60);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);}
- else if(!strcmp(c,"vacant")){ours[0]=0;ours[1]=0x801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2));assert(live[0]==0x1401&&live[1]==0x801&&owned[1]==0x801);}
- else if(!strcmp(c,"changed-owner")){live[0]=0x1801;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2)==-EBUSY);assert(!owned[0]);}
+ else if(!strcmp(c,"mirror")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));assert(live[0]==0x1401&&owned[0]==0);}
+ else if(!strcmp(c,"changed-leaf")){assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"wrong-permission")){firmware_leaf[0]|=4;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"wrong-physical")){firmware_leaf[0]=leaf(0xc000);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"malformed-leaf")){firmware_leaf[0]|=BIT_ULL(60);assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);}
+ else if(!strcmp(c,"vacant")){ours[0]=0;ours[1]=0x801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,false));assert(live[0]==0x1401&&live[1]==0x801&&owned[1]==0x801);}
+ else if(!strcmp(c,"changed-owner")){live[0]=0x1801;assert(apple_dart_publish_root(&d,live,owned,ours,&fw,2,false)==-EBUSY);assert(!owned[0]);}
+ else if(!strcmp(c,"adopt-foreign")){live[0]=0x1801;assert(!apple_dart_publish_root(&d,live,owned,ours,&fw,2,true));assert(live[0]==ours[0]&&owned[0]==ours[0]);}
  else if(!strcmp(c,"retire")){owned[1]=0x801;live[1]=0xc01;apple_dart_retire_root(live,owned,2);assert(live[0]==0x1401&&live[1]==0xc01&&!owned[1]);}
  else if(!strcmp(c,"subtree-free-partial")){
   /* A failed allocation leaves any of the four arrays missing: freeing must not touch them. */

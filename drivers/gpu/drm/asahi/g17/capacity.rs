@@ -59,9 +59,19 @@ impl kernel::debugfs::Writer for View {
             let Some(firmware) = state.as_deref() else { return writeln!(f, "online=0"); };
             writeln!(f, "online=1")?;
             let (converted, published) = super::sync_input::counters();
-            writeln!(f, "fw_inputs converted={} published={} native={} pending={}",
+            writeln!(f, "fw_inputs converted={} published={} native={} pending={} render={} multi={} partial={} chained={}",
                 converted, published, super::sync_input::native_count(),
-                super::sync_input::pending_count())?;
+                super::sync_input::pending_count(), super::sync_input::render_source_count(),
+                super::sync_input::multi_source_count(), super::sync_input::partial_count(),
+                super::sync_input::chained_count())?;
+            write!(f, "fw_inputs_refused")?;
+            for (name, count) in super::sync_input::Refusal::NAMES
+                .iter()
+                .zip(super::sync_input::refusals())
+            {
+                write!(f, " {}={}", name, count)?;
+            }
+            writeln!(f)?;
             writeln!(f, "compute_admission_demand={}", self.0.compute_demand.load(Ordering::Acquire))?;
             firmware.queues.write_capacity(f)?;
             firmware.pool.write_capacity(f)?;
@@ -76,6 +86,20 @@ impl kernel::debugfs::Writer for View {
         writeln!(f, "execution_contexts_fenced free_waiting={} overruns={}", fenced, overruns)?;
         let [kept, fallbacks] = super::completion::window_counters();
         writeln!(f, "timestamp_window firmware={} host_fallbacks={}", kept, fallbacks)?;
+        let [t_full, t_patched, t_verified, t_mismatched, t_unmapped] =
+            super::fw::render_template::counters();
+        writeln!(
+            f,
+            "g17_render_template full={} patched={} verified={} mismatched={} unmapped={}",
+            t_full, t_patched, t_verified, t_mismatched, t_unmapped
+        )?;
+        let [m_full, m_patched, m_verified, m_mismatched, m_unmapped] =
+            super::fw::m5::render_template::counters();
+        writeln!(
+            f,
+            "g17_m5_render_template full={} patched={} verified={} mismatched={} unmapped={}",
+            m_full, m_patched, m_verified, m_mismatched, m_unmapped
+        )?;
         let upper = uat.kernel_dynamic_range();
         for (name, vm, range) in [
             ("dynamic_lower_bytes", uat.kernel_lower_vm(), uat.kernel_lower_dynamic_range()),

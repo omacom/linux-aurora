@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J704 external displays over USB-C: DisplayPort alt mode on all three
+ * USB-C ports (ATC0 left-front, ATC1 left-rear, ATC3 right).
+ *
+ * DCPEXT1 is kept for the HDMI port, so DCPEXT0 serves all three USB-C
+ * ports, one at a time: it has a Type-C route to each, through the display
+ * crossbar behind each port's PHY (crossbar source 2 = twice the ADT
+ * dp-switch-ufp-endpoint 1).
+ *
+ * As on the J813/J815 (t8142-j813-dcpext.dtsi): iBoot preloads DCPEXT0 with the
+ * internal DCP's image and leaves it running idle; the boot loader hands it
+ * over (aura dt_set_t8142_dcpext(), result in /chosen/aurora,dcpext0-handoff)
+ * and enables the processor, its mailbox, DARTs and routes together. It also
+ * copies the ATC DP LIOA/common calibration into atcphy0/1/3 once they have a
+ * LIOA window. Until then everything stays disabled and the ports are USB.
+ *
+ * Values checked against this machine's ADT: dcpext0 IRQs 853-856, SID 23,
+ * dispext0 clock-ids 369/432, DISPEXT0_SYS/FE/CPU at PMGR 0x308/0x418/0x428,
+ * atc-phy0/1/3 AXI2AF windows 0x400000000/0x408000000/0x418000000 (LIOA at
+ * +0x20000).
+ */
+
+#include <dt-bindings/phy/phy.h>
+
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+		dispext0-piodma = &dispext0_piodma;
+	};
+};
+
+&pmgr {
+	/* Owned by the inherited firmware session, as the DISPEXT1 chain. */
+	ps_dispext0_sys: power-controller@308 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x308 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		apple,firmware-owned;
+		label = "dispext0-sys";
+	};
+
+	ps_dispext0_fe: power-controller@418 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x418 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext0_sys>;
+		apple,firmware-owned;
+		label = "dispext0-fe";
+	};
+
+	ps_dispext0_cpu: power-controller@428 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x428 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_dispext0_fe>;
+		apple,firmware-owned;
+		label = "dispext0-cpu";
+	};
+};
+
+&{/soc} {
+	/* /arm-io/pmgr bwr-agent DISP_EXT0 (3): 0x20000 + 3 * 0x4000 */
+	pmgr_dcpext0: power-management@38272c000 {
+		reg = <3 0x8272c000 0 0x8>, <3 0x827b0000 0 0x4>;
+		reg-names = "dcp-bw-scratch", "dcp-bw-doorbell";
+		#apple,bw-scratch-cells = <3>;
+		#apple,bw-doorbell-cells = <2>;
+	};
+
+	dcpext0_mbox: mailbox@506e08000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <5 0x06e08000 0 0x4000>;
+		interrupts = <AIC_IRQ 853 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 854 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 855 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 856 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		status = "disabled";
+	};
+
+	dcpext0: dcp@506e00000 {
+		compatible = "apple,t8142-dcpext", "apple,dcpext";
+		reg = <5 0x06e00000 0 0x4000>,
+		      <5 0x04000000 0 0xb1c000>,
+		      <5 0x06240000 0 0x10000>,
+		      <5 0x063ac000 0 0x4000>,
+		      <5 0x06800000 0 0x800000>,
+		      <3 0x82700000 0 0x114000>,
+		      <5 0x06850000 0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+			    "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcpext0_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext0_dart 23>;
+		apple,hdcp-channels = <7 8>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,pmp-report = <&pmp_report_dispext0>;
+		/* The firmware's clocks: /arm-io/dispext0 clock-ids, as on disp0. */
+		apple,clock-ids = <369 432>;
+		clocks = <&clkref>, <&dcpext_fw_clk369>, <&dcpext_fw_clk432>;
+		clock-names = "clock-154", "firmware-0", "firmware-1";
+		apple,bw-scratch = <&pmgr_dcpext0 0 5 0>;
+		apple,bw-doorbell = <&pmgr_dcpext0 1 6>;
+		apple,iomfb-surfaces = <0 0 1 0>;
+		apple,dcp-index = <1>;
+		apple,connector-type = "USB-C";
+		/* Per route: the ATC the DPTX drives, and the crossbar source. */
+		apple,typec-dptx-phys = <0 1 3>;
+		apple,typec-mux-indices = <2 2 2>;
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+		       <&atcphy3 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2";
+		mux-controls = <&dpxbar0 0>, <&dpxbar1 0>, <&dpxbar3 0>;
+		mux-control-names = "typec0", "typec1", "typec2";
+		/* Enabled by the boot loader once it has checked the session. */
+		status = "disabled";
+
+		dispext0_piodma: piodma {
+			iommus = <&dispext0_dart 16>;
+		};
+
+		typec-routes {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			route@0 {
+				reg = <0>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext0_typec0: endpoint {
+						remote-endpoint = <&typec0_display>;
+					};
+				};
+			};
+
+			route@1 {
+				reg = <1>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext0_typec1: endpoint {
+						remote-endpoint = <&typec1_display>;
+					};
+				};
+			};
+
+			route@2 {
+				reg = <2>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext0_typec2: endpoint {
+						remote-endpoint = <&typec3_display>;
+					};
+				};
+			};
+		};
+	};
+
+	/* Each ATC's display crossbar sits behind its PHY's core window. */
+	dpxbar0: mux-controller@40304c000 {
+		compatible = "apple,t8142-display-crossbar";
+		reg = <4 0x0304c000 0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	dpxbar1: mux-controller@40b04c000 {
+		compatible = "apple,t8142-display-crossbar";
+		reg = <4 0x0b04c000 0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+
+	dpxbar3: mux-controller@41b04c000 {
+		compatible = "apple,t8142-display-crossbar";
+		reg = <4 0x1b04c000 0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc3_usb>;
+	};
+};
+
+/*
+ * DisplayPort needs the LIOA bank (in the AXI2AF window) for the calibration
+ * the boot loader copies from the ADT. Without both, the PHY stays USB only.
+ */
+&atcphy0 {
+	reg = <4 0x03000000 0 0x4c000>,
+	      <4 0x03050000 0 0x8000>,
+	      <4 0x00000000 0 0x8000>,
+	      <4 0x02a90000 0 0x4000>,
+	      <4 0x02a84000 0 0x4000>,
+	      <4 0x00020000 0 0x4000>;
+	reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler", "lioa";
+};
+
+&atcphy1 {
+	reg = <4 0x0b000000 0 0x4c000>,
+	      <4 0x0b050000 0 0x8000>,
+	      <4 0x08000000 0 0x8000>,
+	      <4 0x0aa90000 0 0x4000>,
+	      <4 0x0aa84000 0 0x4000>,
+	      <4 0x08020000 0 0x4000>;
+	reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler", "lioa";
+};
+
+&atcphy3 {
+	reg = <4 0x1b000000 0 0x4c000>,
+	      <4 0x1b050000 0 0x8000>,
+	      <4 0x18000000 0 0x8000>,
+	      <4 0x1aa90000 0 0x4000>,
+	      <4 0x1aa84000 0 0x4000>,
+	      <4 0x18020000 0 0x4000>;
+	reg-names = "core", "lpdptx", "axi2af", "usb2phy", "pipehandler", "lioa";
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec0_display: endpoint {
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec1_display: endpoint {
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+		};
+	};
+};
+
+&typec3 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec3_display: endpoint {
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
+	};
+};
+
+/* Scanout and PIODMA share the first register window, as on disp0. */
+/*
+ * soc-device 9 (record 16, 0x10), DISPEXT0: requesting and waiting for PMP
+ * acknowledgment lets apple-dcp lift its 2 x firmware-0 (600 MHz) provider
+ * clock cap so PMP scales the display clock for high-bandwidth modes.
+ */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+};
+
+&dispext0_dart {
+	reg = <5 0x06300000 0 0xc000>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&dcpext0_dart {
+	reg = <5 0x06340000 0 0x20000>, <3 0x80717fe8 0 4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <15>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+/ {
+	/*
+	 * DCPEXT0 firmware clocks (/arm-io/dispext0 clock-ids 369 and 432):
+	 * /arm-io clock-frequencies entry 0x71 = 300 MHz; 432 has no entry.
+	 * Values from the J813/J815 tree (same SoC).
+	 */
+	dcpext_fw_clk369: clock-dcpext-firmware-369 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <300000000>;
+		clock-output-names = "dcpext_firmware_369";
+	};
+
+	dcpext_fw_clk432: clock-dcpext-firmware-432 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <0>;
+		clock-output-names = "dcpext_firmware_432";
+	};
+};

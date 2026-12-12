@@ -39,6 +39,7 @@ CHANNEL = f"{G15}/channel.rs"
 PSTATE = f"{G15}/power/pstate.rs"
 HW = f"{G15}/hw.rs"
 FW_CHANNELS = f"{G15}/fw/channels.rs"
+STATS_M3 = "drivers/gpu/drm/asahi/stats_m3.rs"
 OLD_REF = "9f09c85f8d3bae8512712686f5a91067fc4eb3de"
 
 # drain_rings() at OLD_REF (the stats ring consumed unread), verbatim.
@@ -68,6 +69,16 @@ MUTATIONS = {
     'no-wrap': (PSTATE, '(read + i) % STATS_SLOTS', 'read + i'),
     # Keep the oldest power-state record instead of the newest.
     'oldest-power-state': (PSTATE, 'if tag == TAG_POWER_STATE {', 'if tag == TAG_POWER_STATE && self.last.is_none() {'),
+    # Consume stats without feeding telemetry.
+    'no-telemetry': (CHANNEL, 'Some((&mut telemetry, now_ns))', 'None'),
+    # Flip suspended admission before draining queued records at a PM boundary.
+    'boundary-flip-first': (
+        CHANNEL,
+        '    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {\n',
+        '    pub(crate) fn stats_boundary(&mut self, suspended: bool, now_ns: u64) {\n        self.telemetry.suspend(suspended);\n',
+    ),
+    # Skip advancing the consumer on a faulted PM boundary drain.
+    'boundary-skip-fallback': (CHANNEL, '            let _ = Self::drain_one(&self.stats, 0);\n', ''),
 }
 
 
@@ -97,6 +108,32 @@ mod kernel { pub mod device { pub struct Device; } }
 mod power {
     #[path = "PSTATE_PATH"]
     pub mod pstate;
+}
+mod stats_m3 {
+STATS_M3_CONSTS
+    #[derive(Clone, Default, PartialEq, Eq, Debug)]
+    pub(crate) struct Telemetry {
+        pub(crate) accepted: Vec<[u32; 9]>,
+        pub(crate) dropped: u32,
+        pub(crate) suspended: bool,
+        pub(crate) invalidations: u32,
+    }
+    impl Telemetry {
+        pub(crate) fn record_words(&mut self, words: &[u32; 9], _host_ns: u64, _max_pstate: u32) {
+            if self.suspended {
+                self.dropped += 1;
+            } else {
+                self.accepted.push(*words);
+            }
+        }
+        pub(crate) fn invalidate(&mut self) {
+            self.invalidations += 1;
+        }
+        pub(crate) fn suspend(&mut self, suspended: bool) {
+            self.suspended = suspended;
+            self.invalidate();
+        }
+    }
 }
 use power::pstate::{self, StatsSeen};
 
@@ -183,7 +220,7 @@ fn world(read: u32, producers: &[u32], records: usize, recs: &dyn Fn(usize) -> (
     w
 }
 fn old(w: &World) -> OldChannels { OldChannels { event: w.event.clone(), log: w.log.clone(), trace: w.trace.clone(), stats: w.stats.clone() } }
-fn new(w: &World) -> Channels { Channels { event: w.event.clone(), log: w.log.clone(), trace: w.trace.clone(), stats: w.stats.clone(), stats_seen: StatsSeen::default() } }
+fn new(w: &World) -> Channels { Channels { event: w.event.clone(), log: w.log.clone(), trace: w.trace.clone(), stats: w.stats.clone(), stats_seen: StatsSeen::default(), telemetry: stats_m3::Telemetry::default() } }
 impl Clone for Ring { fn clone(&self) -> Self { Ring { state: self.state.clone(), ring: self.ring.clone() } } }
 
 /// What the firmware sees: stores and write barriers, in order.
@@ -204,11 +241,27 @@ fn expect(read: u32, write: u32, recs: &dyn Fn(usize) -> (u32, u32)) -> (StatsSe
         seen.records += 1;
         seen.tags[(tag as usize).min(pstate::TAGS - 1)] += 1;
         if tag == pstate::TAG_POWER_STATE { seen.last = Some(index); }
-        loads.push(s as usize * pstate::STATS_RECORD + pstate::STATS_TAG);
-        loads.push(s as usize * pstate::STATS_RECORD + pstate::POWER_STATE_INDEX);
+        let at = s as usize * pstate::STATS_RECORD;
+        loads.push(at + pstate::STATS_TAG);
+        loads.push(at + pstate::POWER_STATE_INDEX);
+        if tag == stats_m3::TAG_UTILIZATION || tag == stats_m3::TAG_POWER_STATE {
+            for off in (0x04..=0x1c).step_by(4) {
+                loads.push(at + off);
+            }
+        }
         s = (s + 1) % 256;
     }
     (seen, loads)
+}
+
+fn slot_range(read: u32, write: u32) -> Vec<u32> {
+    let mut slots = Vec::new();
+    let mut s = read;
+    while s != write {
+        slots.push(s);
+        s = (s + 1) % 256;
+    }
+    slots
 }
 
 fn main() {
@@ -231,7 +284,7 @@ fn main() {
         let lo = take_log();
         let wn = world(r, &[p], size, &pattern);
         let mut ch = new(&wn);
-        ch.drain_rings(&dev, &mut ev).unwrap();
+        ch.drain_rings(&dev, &mut ev, 0).unwrap();
         let ln = take_log();
         assert_eq!(visible(&lo), visible(&ln), "stores for read {r:#x} producer {p:#x}");
         assert_eq!(state(&wo), state(&wn), "state for read {r:#x} producer {p:#x}");
@@ -279,35 +332,39 @@ fn main() {
     }}
 
     // 2. A producer that moves between loads.
-    // Inside the ring: one producer load per drain, the same as the earlier drain's.
+    // Inside the ring: one producer load per drain, the same as the earlier drain's,
+    // and every slot handed back to firmware reaches telemetry exactly once.
     for (r, ps) in [(10u32, vec![20u32, 30]), (250, vec![3, 9]), (5, vec![5, 6])] {
         let wo = world(r, &ps, size, &pattern);
         let wn = world(r, &ps, size, &pattern);
         let (o, mut n) = (old(&wo), new(&wn));
         let mut ev = Events;
         take_log(); o.drain_rings(&dev, &mut ev).unwrap(); o.drain_rings(&dev, &mut ev).unwrap(); let lo = take_log();
-        n.drain_rings(&dev, &mut ev).unwrap(); let first = take_log();
-        n.drain_rings(&dev, &mut ev).unwrap(); let second = take_log();
+        n.drain_rings(&dev, &mut ev, 0).unwrap(); let first = take_log();
+        n.drain_rings(&dev, &mut ev, 0).unwrap(); let second = take_log();
         let both: Vec<Ev> = first.iter().chain(second.iter()).copied().collect();
         assert_eq!(visible(&lo), visible(&both), "moving producer {ps:?}");
         let (s1, l1) = expect(r, ps[0], &pattern);
         assert_eq!(record_loads(&first), l1);
-        let (_, l2) = expect(ps[0], ps[1], &pattern);
+        let (s2, l2) = expect(ps[0], ps[1], &pattern);
         assert_eq!(record_loads(&second), l2, "each record noted once");
-        assert_eq!(n.stats_seen.records, s1.records + l2.len() as u64 / 2);
+        assert_eq!(n.stats_seen.records, s1.records + s2.records);
+        let accepted_slots: Vec<u32> = n.telemetry.accepted.iter().map(|w| w[8] ^ 0x5a).collect();
+        assert_eq!(accepted_slots, slot_range(r, ps[1]), "every consumed slot reaches telemetry once");
     }
     // Outside the ring: the earlier drain_one() loads the producer again and stores that load.
     for (r, ps) in [(10u32, vec![300u32, 40]), (300, vec![40, 41]), (10, vec![u32::MAX, 10])] {
         let wn = world(r, &ps, size, &pattern);
         let mut n = new(&wn);
         let mut ev = Events;
-        take_log(); n.drain_rings(&dev, &mut ev).unwrap(); let ln = take_log();
+        take_log(); n.drain_rings(&dev, &mut ev, 0).unwrap(); let ln = take_log();
         // The earlier drain with the producer the fallback loads.
         let wo = world(r, &ps[1..], size, &pattern);
         old(&wo).drain_rings(&dev, &mut ev).unwrap(); let lo = take_log();
         assert_eq!(visible(&ln), visible(&lo), "fallback store for {ps:?}");
         assert_eq!(stats_index_loads(&ln), [(STATE_WRITE, ps[0]), (STATE_READ, r), (STATE_WRITE, ps[1]), (STATE_READ, r)]);
         assert_eq!(n.stats_seen, StatsSeen::default());
+        assert_eq!(n.telemetry.invalidations, 1);
     }
 
     // 3. Wrap, empty and full, with the parsing.
@@ -320,7 +377,7 @@ fn main() {
     };
     let wn = world(250, &[5], size, &recs);
     let mut n = new(&wn); let mut ev = Events;
-    n.drain_rings(&dev, &mut ev).unwrap(); take_log();
+    n.drain_rings(&dev, &mut ev, 0).unwrap(); take_log();
     assert_eq!(n.stats_seen.records, 11);
     assert_eq!(n.stats_seen.last, Some(7), "the newest power-state record, across the wrap");
     assert_eq!(n.stats_seen.tags[pstate::TAG_POWER_STATE as usize], 2);
@@ -331,7 +388,7 @@ fn main() {
     for (r, p, count) in [(0u32, 0u32, 0u64), (128, 128, 0), (255, 255, 0), (10, 9, 255), (0, 255, 255), (255, 254, 255), (255, 0, 1)] {
         let wn = world(r, &[p], size, &pattern);
         let mut n = new(&wn);
-        n.drain_rings(&dev, &mut ev).unwrap();
+        n.drain_rings(&dev, &mut ev, 0).unwrap();
         let l = take_log();
         assert_eq!(n.stats_seen.records, count, "{r}..{p}");
         assert_eq!(l.iter().filter(|e| matches!(e, Ev::Store(STATS, ..))).count(), (count != 0) as usize);
@@ -339,21 +396,64 @@ fn main() {
     // Notes accumulate across drains.
     let wn = world(0, &[100, 200, 200], size, &pattern);
     let mut n = new(&wn);
-    for _ in 0..3 { n.drain_rings(&dev, &mut ev).unwrap(); }
+    for _ in 0..3 { n.drain_rings(&dev, &mut ev, 0).unwrap(); }
     take_log();
     assert_eq!(n.stats_seen, expect(0, 200, &pattern).0);
 
     // 4. A record that cannot be loaded (not reachable in the kernel: see the size checks above).
-    // The drain then fails before its store and keeps its notes.
-    let wn = world(250, &[5], 0x3000, &pattern);
-    let mut n = new(&wn);
-    take_log();
-    assert_eq!(n.drain_rings(&dev, &mut ev), Err(EINVAL));
-    let l = take_log();
-    assert!(visible(&l).iter().all(|e| !matches!(e, Ev::Store(STATS, ..))));
-    assert_eq!(n.stats_seen, StatsSeen::default());
+    // The drain then fails before its store and keeps its notes and telemetry transactional.
+    for (r, p) in [(250u32, 5u32), (180, 200)] {
+        let wn = world(r, &[p], 0x3000, &pattern);
+        let mut n = new(&wn);
+        take_log();
+        assert_eq!(n.drain_rings(&dev, &mut ev, 0), Err(EINVAL));
+        let l = take_log();
+        assert!(visible(&l).iter().all(|e| !matches!(e, Ev::Store(STATS, ..))));
+        assert_eq!(n.stats_seen, StatsSeen::default());
+        assert_eq!(n.telemetry, stats_m3::Telemetry::default());
+    }
 
-    // 5. The HardwareDataA frequency single against the host's arithmetic.
+    // 5. PM suspend/resume boundaries: drain under old admission, then flip.
+    // Resume: records queued before resume are consumed without admission; post-resume records are admitted.
+    {
+        let wn = world(10, &[20, 25], size, &pattern);
+        let mut n = new(&wn);
+        n.telemetry.suspended = true;
+        take_log();
+        n.stats_boundary(false, 0);
+        let lb = take_log();
+        assert!(visible(&lb).contains(&Ev::Store(STATS, STATE_READ, 20)));
+        assert!(n.telemetry.accepted.is_empty(), "pre-resume queued records must not be admitted");
+        assert_eq!(n.telemetry.dropped, 10);
+        assert!(!n.telemetry.suspended);
+        n.drain_rings(&dev, &mut ev, 0).unwrap();
+        let accepted_slots: Vec<u32> = n.telemetry.accepted.iter().map(|w| w[8] ^ 0x5a).collect();
+        assert_eq!(accepted_slots, slot_range(20, 25), "only post-resume records are admitted");
+    }
+    // Suspend: genuine pre-suspend records are flushed into telemetry before suspending.
+    {
+        let wn = world(10, &[20], size, &pattern);
+        let mut n = new(&wn);
+        take_log();
+        n.stats_boundary(true, 0);
+        let accepted_slots: Vec<u32> = n.telemetry.accepted.iter().map(|w| w[8] ^ 0x5a).collect();
+        assert_eq!(accepted_slots, slot_range(10, 20), "pre-suspend records must flush before suspending");
+        assert!(n.telemetry.suspended);
+    }
+    // Faulted resume drain: fallback advances consumer so queued records are not admitted after resume.
+    {
+        let wn = world(250, &[5], 0x3000, &pattern);
+        let mut n = new(&wn);
+        n.telemetry.suspended = true;
+        take_log();
+        n.stats_boundary(false, 0);
+        let lb = take_log();
+        assert!(visible(&lb).contains(&Ev::Store(STATS, STATE_READ, 5)));
+        assert!(n.telemetry.accepted.is_empty());
+        assert!(!n.telemetry.suspended);
+    }
+
+    // 6. The HardwareDataA frequency single against the host's arithmetic.
     let mut singles = 0u32;
     for sign in [0u32, 1] { for exp in 0u32..=255 {
         for frac in [0u32, 1, 2, 0x3ff, 0x40_0000, 0x40_0001, 0x55_5555, 0x7f_fffe, 0x7f_ffff] {
@@ -371,6 +471,16 @@ fn main() {
     println!("PASS actual G15 drain bodies: {pairs} consumer/producer pairs, moving producers, wrap/empty/full parsing, peek, record fault, {singles} singles");
 }
 '''
+
+
+def git_version():
+    """(major, minor) of the git on PATH, (0, 0) when it cannot be read."""
+    try:
+        text = subprocess.check_output(['git', 'version'], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return (0, 0)
+    m = re.search(r'(\d+)\.(\d+)', text)
+    return (int(m[1]), int(m[2])) if m else (0, 0)
 
 
 def main():
@@ -397,7 +507,16 @@ def main():
 
     def read(path, ref=None):
         ref = ref or a.ref
-        return (subprocess.check_output(['git', 'show', f'{ref}:{path}'], cwd=ROOT, text=True,
+        # OLD_REF is only compared when it is already in the clone: the remote no longer serves it, and in a
+        # partial clone an on-demand fetch of it retries for hours at GBs of memory instead of failing.
+        env = None
+        if ref == OLD_REF:
+            # GIT_NO_LAZY_FETCH needs git 2.45. An older git (Ubuntu 24.04: 2.43, our CI runners) ignores it and
+            # spends ~3.5 GB for ~30 s per read retrying the dead ref, enough to OOM a CI VM: treat it as absent.
+            if git_version() < (2, 45):
+                raise subprocess.CalledProcessError(1, ['git', 'show', f'{ref}:{path}'])
+            env = dict(os.environ, GIT_NO_LAZY_FETCH='1')
+        return (subprocess.check_output(['git', 'show', f'{ref}:{path}'], cwd=ROOT, text=True, env=env,
                                         stderr=subprocess.DEVNULL)
                 if ref else (ROOT / path).read_text())
 
@@ -416,13 +535,16 @@ def main():
             if src[path].count(old) != 1:
                 raise SystemExit(f'mutation {mutation}: anchor not found once')
             src[path] = src[path].replace(old, new)
-        channel, hw, fw = src[CHANNEL], read(HW), read(FW_CHANNELS)
-        drain_one = item(channel, '    fn drain_one(ring: &Ring, offset: usize) -> Result {')
+        channel, hw, fw, sm3 = src[CHANNEL], read(HW), read(FW_CHANNELS), read(STATS_M3)
+        drain_one = item(channel, '    fn drain_one(')
         bodies = [item(channel, s) for s in (
-            '    fn note_stats(ring: &Ring, seen: &mut StatsSeen) -> Result<Option<u32>> {',
-            '    pub(crate) fn peek_stats(&self) -> Result<StatsSeen> {',
+            '    fn note_stats(',
+            '    pub(crate) fn peek_stats(',
+            '    pub(crate) fn drain_stats(',
+            '    pub(crate) fn stats_boundary(',
             '    pub(crate) fn drain_rings(')]
         ring_read = item(channel, '    pub(crate) fn read(&self) -> Result<u32> {')
+        sm3_consts = '\n'.join('    ' + const(sm3, n) for n in ('TAG_UTILIZATION', 'TAG_POWER_STATE'))
         consts = '\n'.join(const(fw, n) for n in ('STATE_READ', 'STATE_WRITE', 'RING_SLOTS'))
         consts += '\nmod rings {\n' + '\n'.join(
             const(hw, n) for n in ('STATE_SIZE', 'LOG_RINGS', 'LOG_STATE_SIZE', 'STATS_RING_SIZE')) + '\n}\n'
@@ -430,10 +552,12 @@ def main():
         dir = out / (mutation or 'actual')
         dir.mkdir(exist_ok=True)
         (dir / 'pstate.rs').write_text(src[PSTATE])
-        code = (PREFIX.replace('PSTATE_PATH', str(dir / 'pstate.rs')).replace('RING_READ', ring_read) + consts +
+        code = (PREFIX.replace('PSTATE_PATH', str(dir / 'pstate.rs'))
+                      .replace('STATS_M3_CONSTS', sm3_consts)
+                      .replace('RING_READ', ring_read) + consts +
                 'struct OldChannels { event: Ring, log: Ring, trace: Ring, stats: Ring }\n'
                 'impl OldChannels {\n' + drain_one + '\n' + OLD_DRAIN_RINGS + '\n}\n'
-                'struct Channels { event: Ring, log: Ring, trace: Ring, stats: Ring, stats_seen: StatsSeen }\n'
+                'struct Channels { event: Ring, log: Ring, trace: Ring, stats: Ring, stats_seen: StatsSeen, telemetry: stats_m3::Telemetry }\n'
                 'impl Channels {\n' + drain_one + '\n' + '\n'.join(bodies) + '\n}\n' + MAIN)
         path = dir / 'drain.rs'
         path.write_text(code)

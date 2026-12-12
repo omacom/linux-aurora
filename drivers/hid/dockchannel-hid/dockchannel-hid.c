@@ -12,6 +12,8 @@
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hid.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -19,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/soc/apple/dockchannel.h>
+#include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
@@ -29,8 +32,12 @@
 
 #define COMMAND_TIMEOUT_MS 1000
 #define START_TIMEOUT_MS 2000
+/* The MTP bootloader needs longer for a firmware image written over SPI. */
+#define PM2_CMD_TIMEOUT_MS 10000
+#define PM2_START_TIMEOUT_MS 10000
 
 #define MAX_INTERFACES 16
+#define MAX_IFACE_GPIOS 4
 
 /* Complete frame, including the largest aligned body and its checksum. */
 #define MAX_PKT_SIZE (8 + 0xfffc + 4)
@@ -40,6 +47,13 @@
 #define DCHID_CHANNEL_NOTIFY 0x00
 #define DCHID_CHANNEL_CMD 0x11
 #define DCHID_CHANNEL_REPORT 0x12
+
+#define APPLE_ASC_CPU_CONTROL		0x44
+#define APPLE_ASC_CPU_CONTROL_RUN	BIT(4)
+
+#define DCHID_SCM_OPP_RING_SIZE		SZ_4K
+#define DCHID_SCM_OPP_ALLOC_SIZE	SZ_16K
+#define DCHID_SCM_TX_RING_SIZE		SZ_2M
 
 struct dchid_hdr {
 	u8 hdr_len;
@@ -163,6 +177,7 @@ struct dchid_iface {
 	struct hid_device *hid;
 	struct workqueue_struct *wq;
 
+	/* Freezes the descriptor from queueing through successful registration. */
 	bool creating;
 	struct work_struct create_work;
 
@@ -178,10 +193,18 @@ struct dchid_iface {
 
 	void *hid_desc;
 	size_t hid_desc_len;
+	u8 *pad;	/* full-size report buffer, set when Report Size is clamped */
 
 	struct gpio_desc *gpio;
-	char gpio_name[MAX_GPIO_NAME];
-	int gpio_id;
+	/*
+	 * The MTP of the K114 boards announces several GPIOs per interface
+	 * (kiwi: clock_24MHz_enable, display_sync, power, reset). Track them all.
+	 */
+	struct gpio_desc *gpios[MAX_IFACE_GPIOS];
+	char gpio_names[MAX_IFACE_GPIOS][MAX_GPIO_NAME];
+	int gpio_ids[MAX_IFACE_GPIOS];
+	int gpio_count;
+	unsigned int gpios_requested;	/* entries of gpios[] already looked up */
 	bool gpio_announced;
 
 	struct mutex out_mutex;
@@ -202,6 +225,10 @@ struct dchid_iface {
 	u32 power_method;
 	bool pm_explicit;
 	bool firmware_managed_reset;
+
+	/* Power method 2: the line that resets this interface, and its optional supply. */
+	struct gpio_desc *reset;
+	struct gpio_desc *power;
 };
 
 struct dockchannel_hid {
@@ -210,6 +237,8 @@ struct dockchannel_hid {
 	struct device_link *helper_link;
 	struct apple_smc *afe_smc;
 	bool stopping;
+	/* Commands share the extended timeout during a power method 2 upload. */
+	bool slow_fw_loading;
 	bool inherited_mtp;
 	/* Between the system sleep suspend and resume callbacks */
 	bool suspended;
@@ -220,12 +249,22 @@ struct dockchannel_hid {
 	struct gpio_desc *afe_reset;
 
 	struct mutex ring_mutex;
+	/* The T8132 transport changes reset and GPIO handling as well as receives. */
 	bool use_ring;
+	/* Receive through a host-memory ring while keeping the local reset paths. */
+	bool use_rx_ring;
 	bool ring_registered;
 	int ring_error;
+	size_t ring_size;
 	void *ring;
 	dma_addr_t ring_dma;
 	u32 ring_read;
+	/*
+	 * Set by a restore from disk: until a ring frame has been read, the
+	 * firmware may carry on from the ring position of the boot kernel's
+	 * session instead of the image's.
+	 */
+	bool ring_resync;
 	bool id_ready;
 	struct dchid_stm_id device_id;
 	char serial[64];
@@ -240,6 +279,20 @@ struct dockchannel_hid {
 
 	/* Held while one frame is written to the shared TX FIFO */
 	struct mutex tx_mutex;
+
+	/* T8152 SCMMailbox transport over RTKit endpoint 0x20 (no DockChannel FIFO). */
+	bool use_scm_mailbox;
+	struct apple_rtkit *rtk;
+	void __iomem *asc_base;
+	struct resource *sram;
+	void __iomem *sram_base;
+	struct completion scm_enabled;
+	void *scm_opp_ring;
+	dma_addr_t scm_opp_dma;
+	u32 scm_opp_read;
+	void *scm_tx_ring;
+	dma_addr_t scm_tx_dma;
+	u32 scm_tx_write;
 };
 
 static ssize_t apple_layout_id_show(struct device *dev,
@@ -254,6 +307,8 @@ static ssize_t apple_layout_id_show(struct device *dev,
 
 static DEVICE_ATTR_RO(apple_layout_id);
 
+static void dchid_create_interface_work(struct work_struct *ws);
+
 static struct dchid_iface *
 dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 {
@@ -261,6 +316,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	bool pm_explicit = false;
 	bool firmware_managed_reset = false;
 	struct device_node *of_node = NULL;
+	struct gpio_desc *reset = NULL, *power = NULL;
 	struct dchid_iface *iface;
 
 	if (READ_ONCE(dchid->stopping))
@@ -303,11 +359,34 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 				power_method, name);
 			goto err_put_node;
 		}
-		if (power_method == DCHID_POWER_METHOD_2 &&
-		    !firmware_managed_reset && !dchid->afe_reset) {
-			dev_err(dchid->dev, "Power method 2 for %s needs the AFE reset line\n",
-				name);
-			goto err_put_node;
+		if (power_method == DCHID_POWER_METHOD_2 && !firmware_managed_reset) {
+			struct fwnode_handle *fwnode = of_fwnode_handle(of_node);
+
+			/* An interface with its own reset line (kiwi) skips the AFE one. */
+			reset = devm_fwnode_gpiod_get(dchid->dev, fwnode, "apple,reset",
+						      GPIOD_OUT_LOW, "dchid-reset");
+			if (IS_ERR(reset)) {
+				if (PTR_ERR(reset) != -ENOENT) {
+					dev_err(dchid->dev, "Reset line of %s: %pe\n", name, reset);
+					goto err_put_node;
+				}
+				reset = dchid->afe_reset;
+			}
+			if (!reset) {
+				dev_err(dchid->dev, "Power method 2 for %s needs a reset line\n",
+					name);
+				goto err_put_node;
+			}
+
+			power = devm_fwnode_gpiod_get(dchid->dev, fwnode, "apple,power",
+						      GPIOD_OUT_HIGH, "dchid-power");
+			if (IS_ERR(power)) {
+				if (PTR_ERR(power) != -ENOENT) {
+					dev_err(dchid->dev, "Power line of %s: %pe\n", name, power);
+					goto err_put_node;
+				}
+				power = NULL;
+			}
 		}
 	}
 
@@ -324,11 +403,14 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	iface->power_method = power_method;
 	iface->pm_explicit = pm_explicit;
 	iface->firmware_managed_reset = firmware_managed_reset;
+	iface->reset = reset;
+	iface->power = power;
 	iface->out_report = -1;
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
 	spin_lock_init(&iface->resp_lock);
+	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
 	if (!iface->wq)
 		goto err_put_node;
@@ -418,6 +500,112 @@ static int dchid_send_frame(struct dchid_iface *iface, u32 flags, void *msg, siz
 	return 0;
 }
 
+static void dchid_scm_ring_write(void *ring, size_t ring_size,
+				 u32 offset, const void *src, size_t length)
+{
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	size_t first = min_t(size_t, length, capacity - offset);
+	u8 *data = ring + DCHID_RING_HEADER_SIZE;
+
+	memcpy(data + offset, src, first);
+	if (length > first)
+		memcpy(data, src + first, length - first);
+}
+
+static int dchid_scm_send_frame(struct dchid_iface *iface, u32 flags,
+				void *msg, size_t size)
+{
+	struct dockchannel_hid *dchid = iface->dchid;
+	const u32 capacity = DCHID_SCM_TX_RING_SIZE - DCHID_RING_HEADER_SIZE;
+	u32 *indices = dchid->scm_tx_ring;
+	u32 checksum = 0xffffffff;
+	size_t wsize = round_down(size, 4);
+	size_t tsize = size - wsize;
+	size_t aligned = round_up(size, 4);
+	size_t frame_len;
+	u32 write_pos, consumer;
+	int free_space;
+	unsigned long deadline;
+	struct {
+		struct dchid_hdr hdr;
+		struct dchid_subhdr sub;
+	} __packed h;
+	u8 tail[4] = { 0, 0, 0, 0 };
+	__le32 cksum_le;
+
+	if (READ_ONCE(dchid->stopping) || !dchid->rtk)
+		return -ENODEV;
+
+	if (size > U16_MAX - sizeof(h.sub) - 3)
+		return -EMSGSIZE;
+
+	memset(&h, 0, sizeof(h));
+	h.hdr.hdr_len = sizeof(h.hdr);
+	h.hdr.channel = DCHID_CHANNEL_CMD;
+	h.hdr.length = aligned + sizeof(h.sub);
+	h.hdr.seq = iface->tx_seq;
+	h.hdr.iface = iface->index;
+	h.sub.flags = flags;
+	h.sub.length = size;
+
+	frame_len = sizeof(h) + aligned + sizeof(u32);
+	if (frame_len + 4 > capacity)
+		return -EMSGSIZE;
+
+	checksum -= dchid_checksum(&h, sizeof(h));
+	checksum -= dchid_checksum(msg, wsize);
+	if (tsize) {
+		memcpy(tail, msg + wsize, tsize);
+		checksum -= dchid_checksum(tail, sizeof(tail));
+	}
+	cksum_le = cpu_to_le32(checksum);
+
+	deadline = jiffies + msecs_to_jiffies(COMMAND_TIMEOUT_MS);
+	write_pos = dchid->scm_tx_write;
+	for (;;) {
+		if (READ_ONCE(dchid->stopping))
+			return -ENODEV;
+		consumer = READ_ONCE(indices[1]);
+		dma_rmb();
+		free_space = dchid_ring_free_space(write_pos, consumer, capacity);
+		if (free_space < 0)
+			return free_space;
+		if ((size_t)free_space >= frame_len)
+			break;
+		if (time_after(jiffies, deadline))
+			return -ETIMEDOUT;
+		usleep_range(500, 1000);
+	}
+
+	dchid_scm_ring_write(dchid->scm_tx_ring, DCHID_SCM_TX_RING_SIZE,
+			     write_pos, &h, sizeof(h));
+	write_pos = (write_pos + sizeof(h)) % capacity;
+
+	if (wsize) {
+		dchid_scm_ring_write(dchid->scm_tx_ring, DCHID_SCM_TX_RING_SIZE,
+				     write_pos, msg, wsize);
+		write_pos = (write_pos + wsize) % capacity;
+	}
+	if (tsize) {
+		dchid_scm_ring_write(dchid->scm_tx_ring, DCHID_SCM_TX_RING_SIZE,
+				     write_pos, tail, sizeof(tail));
+		write_pos = (write_pos + sizeof(tail)) % capacity;
+	}
+
+	dchid_scm_ring_write(dchid->scm_tx_ring, DCHID_SCM_TX_RING_SIZE,
+			     write_pos, &cksum_le, sizeof(cksum_le));
+	write_pos = (write_pos + sizeof(cksum_le)) % capacity;
+
+	dchid->scm_tx_write = write_pos;
+	/* Ensure frame bytes are visible to MTP before advancing producer. */
+	dma_wmb();
+	WRITE_ONCE(indices[0], write_pos);
+	dma_wmb();
+
+	return apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+					DCHID_SCM_TX_DOORBELL, NULL, false);
+}
+
 /*
  * A frame goes out as several FIFO writes, and each interface has its own
  * output lock, so frames for two interfaces could interleave in the shared
@@ -430,15 +618,31 @@ static int dchid_send(struct dchid_iface *iface, u32 flags, void *msg, size_t si
 	int ret;
 
 	mutex_lock(&dchid->tx_mutex);
-	ret = dchid_send_frame(iface, flags, msg, size);
+	if (dchid->use_scm_mailbox)
+		ret = dchid_scm_send_frame(iface, flags, msg, size);
+	else
+		ret = dchid_send_frame(iface, flags, msg, size);
 	mutex_unlock(&dchid->tx_mutex);
 	return ret;
+}
+
+static void dchid_retire_cmd(struct dchid_iface *iface)
+{
+	/* Serialize retirement with the ACK checks and response copy. */
+	spin_lock(&iface->resp_lock);
+	iface->tx_seq++;
+	iface->out_report = -1;
+	iface->out_flags = 0;
+	iface->resp_buf = NULL;
+	iface->resp_size = 0;
+	spin_unlock(&iface->resp_lock);
 }
 
 static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
 			     void *data, size_t size, void *resp_buf,
 			     size_t resp_size, u32 *retcode_out)
 {
+	unsigned int timeout_ms;
 	int ret;
 	int report_id = *(u8 *)data;
 	u32 fw_retcode = 0;
@@ -459,7 +663,9 @@ static int dchid_cmd_retcode(struct dchid_iface *iface, u32 type, u32 req,
 	if (ret < 0)
 		goto done;
 
-	if (!wait_for_completion_timeout(&iface->out_complete, msecs_to_jiffies(COMMAND_TIMEOUT_MS))) {
+	timeout_ms = READ_ONCE(iface->dchid->slow_fw_loading) ?
+		     PM2_CMD_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
+	if (!wait_for_completion_timeout(&iface->out_complete, msecs_to_jiffies(timeout_ms))) {
 		dev_err(iface->dchid->dev, "output report 0x%x to iface  %d (%s) timed out\n",
 			report_id, iface->index, iface->name);
 		ret = -ETIMEDOUT;
@@ -480,13 +686,7 @@ done:
 	 * Retire the command before the caller's buffer goes away: an
 	 * acknowledgment that arrives from now on no longer matches it.
 	 */
-	spin_lock(&iface->resp_lock);
-	iface->tx_seq++;
-	iface->out_report = -1;
-	iface->out_flags = 0;
-	iface->resp_buf = NULL;
-	iface->resp_size = 0;
-	spin_unlock(&iface->resp_lock);
+	dchid_retire_cmd(iface);
 	mutex_unlock(&iface->out_mutex);
 	if (retcode_out)
 		*retcode_out = fw_retcode;
@@ -595,38 +795,83 @@ static int dchid_register_ring(struct dockchannel_hid *dchid)
 	} __packed msg = {
 		.cmd = CMD_REGISTER_RING,
 		.addr = dchid->ring_dma,
-		.size = DCHID_RING_SIZE,
+		.size = dchid->ring_size,
 	};
 	/* Observed in both macOS and standalone T8132 bringup before 0x91. */
 	u8 prepare[] = { CMD_HOST_STATE, HOST_STATE_AWAKE };
-	int ret = 0;
+	int ret = 0, cmd_ret;
+	bool fifo_fallback = !dchid->use_ring;
+	bool prepared;
 
-	if (!dchid->use_ring)
+	if (!dchid->use_rx_ring)
 		return 0;
 
 	mutex_lock(&dchid->ring_mutex);
 	ret = dchid->ring_error;
 	if (!dchid->ring_registered) {
-		ret = dchid_comm_cmd(dchid, prepare, sizeof(prepare));
-		if (ret < 0) {
-			mutex_unlock(&dchid->ring_mutex);
-			return ret;
+		cmd_ret = dchid_comm_cmd(dchid, prepare, sizeof(prepare));
+		prepared = cmd_ret >= 0;
+		if (prepared) {
+			/* The registration ACK itself arrives through the ring. */
+			dma_wmb();
+			WRITE_ONCE(dchid->ring_registered, true);
+			cmd_ret = dchid_comm_cmd(dchid, &msg, sizeof(msg));
+			dchid->ring_error = cmd_ret;
 		}
-		/* The registration ACK itself arrives through the ring. */
-		dma_wmb();
-		WRITE_ONCE(dchid->ring_registered, true);
-		ret = dchid_comm_cmd(dchid, &msg, sizeof(msg));
-		dchid->ring_error = ret;
+		ret = cmd_ret;
+		if (dchid_ring_stays_on_fifo(prepared, cmd_ret, fifo_fallback)) {
+			/*
+			 * Stay on the FIFO. Keep the ring marked registered, so a
+			 * ring the firmware did accept still drains, and clear the
+			 * sticky error so later interface starts do not fail.
+			 */
+			WRITE_ONCE(dchid->ring_registered, true);
+			dchid->ring_error = 0;
+			dev_warn(dchid->dev,
+				 "receive ring refused (%d), staying on FIFO\n", cmd_ret);
+			ret = 0;
+		} else if (!prepared && fifo_fallback) {
+			/*
+			 * The preparation command failed and the ring was never asked for.
+			 * The FIFO still works, so the start goes on, but the ring stays
+			 * unregistered and the next interface start tries again.
+			 */
+			dev_warn(dchid->dev,
+				 "receive ring not registered, host state failed (%d); using the FIFO for now\n",
+				 cmd_ret);
+			ret = 0;
+		}
 	}
 	mutex_unlock(&dchid->ring_mutex);
 	return ret;
 }
 
+/* Drive an interface's own reset line, and its supply on the way up, to the OFF or ON state. */
+static int dchid_set_own_lines(struct dchid_iface *iface, u8 state)
+{
+	bool on = state == DCHID_POWER_STATE_ON;
+	int ret;
+
+	if (on && iface->power) {
+		ret = gpiod_direction_output(iface->power, 1);
+		if (ret < 0)
+			return ret;
+	}
+	/* The AFE reset is held as-is from probe; set its direction with the level. */
+	return gpiod_direction_output(iface->reset, !on);
+}
+
+static void dchid_enter_pm2_fallback(struct dchid_iface *iface)
+{
+	iface->power_method = DCHID_POWER_METHOD_2;
+	iface->reset = iface->dchid->afe_reset;
+}
+
 /*
- * Power method 2: announce the transition, drive the AFE reset line to the
- * new state and confirm the transition. The reset is asserted for a power-off
- * and held for 50 ms, and released for a power-on and given 50 ms to settle
- * before the transition is confirmed.
+ * Power method 2: announce the transition, drive the interface's reset line
+ * to the new state and confirm the transition. The reset is asserted for a
+ * power-off and held for 50 ms, and released for a power-on before the
+ * transition is confirmed.
  */
 static int dchid_pm2_set_power(struct dchid_iface *iface, u8 state)
 {
@@ -646,21 +891,19 @@ static int dchid_pm2_set_power(struct dchid_iface *iface, u8 state)
 	} else {
 		bool off = state == DCHID_POWER_STATE_OFF;
 
-		ret = gpiod_direction_output(dchid->afe_reset, off);
+		ret = dchid_set_own_lines(iface, state);
 		if (ret < 0) {
-			dev_err(dchid->dev, "%s: failed to %s the AFE reset: %d\n",
+			dev_err(dchid->dev, "%s: failed to %s the reset line: %d\n",
 				iface->name, off ? "assert" : "release", ret);
 			return ret;
 		}
-		dev_dbg(dchid->dev, "%s: AFE reset %s\n", iface->name,
-			off ? "asserted" : "released");
 		/*
-		 * The sequence validated on J716s (M5 Pro, MTP firmware
-		 * 6320.86.1, "Touch MT ready" on 3 of 3 boots) also waits
-		 * 50 ms after the release before HasChanged, as the
-		 * firmware-managed path above does.
+		 * The kiwi sequence was verified with a settle after power-off
+		 * only; the shared AFE reset (multi-touch, sequence validated
+		 * on J716s) settles after every transition.
 		 */
-		fsleep(50 * USEC_PER_MSEC);
+		if (off || iface->reset == dchid->afe_reset)
+			fsleep(50 * USEC_PER_MSEC);
 	}
 
 	dchid_pm2_command(iface->index, state, true, msg);
@@ -756,7 +999,7 @@ done:
 static int dchid_request_gpio(struct dchid_iface *iface)
 {
 	char prop_name[MAX_GPIO_NAME + 16];
-	int ret;
+	int ret, g;
 
 	if (iface->firmware_managed_reset)
 		return -EINVAL;
@@ -766,35 +1009,58 @@ static int dchid_request_gpio(struct dchid_iface *iface)
 		return -EOPNOTSUPP;
 	}
 
-	if (iface->gpio)
+	if (iface->gpio_count && iface->gpios_requested == iface->gpio_count)
+		return 0;
+	if (!iface->gpio_count && iface->gpio)
 		return 0;
 
-	dev_dbg(iface->dchid->dev, "Requesting GPIO %s#%d: %s\n",
-		iface->name, iface->gpio_id, iface->gpio_name);
+	for (g = iface->gpios_requested; g < iface->gpio_count; g++) {
+		const char *name = iface->gpio_names[g];
 
-	/* Reuse the AFE reset line held from probe on. */
-	if (iface->dchid->afe_reset &&
-	    !strcmp(iface->gpio_name, "afe-reset")) {
-		if (iface->power_method == DCHID_POWER_METHOD_1) {
-			ret = gpiod_direction_output(iface->dchid->afe_reset, 0);
-			if (ret < 0)
-				return ret;
+		dev_dbg(iface->dchid->dev, "Requesting GPIO %s#%d: %s\n",
+			iface->name, iface->gpio_ids[g], name);
+
+		/*
+		 * The multi-touch AFE reset line is held from
+		 * probe on and shared with this path.
+		 */
+		if (iface->dchid->afe_reset && !strcmp(name, "afe-reset")) {
+			if (iface->power_method == DCHID_POWER_METHOD_1) {
+				ret = gpiod_direction_output(iface->dchid->afe_reset, 0);
+				if (ret < 0)
+					return ret;
+			}
+			iface->gpios[g] = iface->dchid->afe_reset;
+			if (g == 0)
+				iface->gpio = iface->dchid->afe_reset;
+			continue;
 		}
-		iface->gpio = iface->dchid->afe_reset;
-		return 0;
+
+		if (iface->gpios[g])
+			continue;
+
+		snprintf(prop_name, sizeof(prop_name), "apple,%s", name);
+		iface->gpios[g] = devm_gpiod_get_index(iface->dchid->dev, prop_name,
+						       0, GPIOD_OUT_LOW);
+		if (IS_ERR(iface->gpios[g])) {
+			ret = PTR_ERR(iface->gpios[g]);
+			iface->gpios[g] = NULL;
+			/*
+			 * A line the device tree does not wire as a host GPIO (the
+			 * kiwi clock and display_sync pads are pad functions) is
+			 * left unset; a command for it is refused.
+			 */
+			if (ret == -ENOENT)
+				continue;
+			dev_err(iface->dchid->dev,
+				"Failed to request GPIO %s-gpios: %d\n",
+				prop_name, ret);
+			return ret;
+		}
+		if (g == 0)
+			iface->gpio = iface->gpios[g];
 	}
-
-	snprintf(prop_name, sizeof(prop_name), "apple,%s", iface->gpio_name);
-
-	iface->gpio = devm_gpiod_get_index(iface->dchid->dev, prop_name, 0, GPIOD_OUT_LOW);
-
-	if (IS_ERR(iface->gpio)) {
-		ret = PTR_ERR(iface->gpio);
-		iface->gpio = NULL;
-		dev_err(iface->dchid->dev, "Failed to request GPIO %s-gpios: %d\n",
-			prop_name, ret);
-		return ret;
-	}
+	iface->gpios_requested = iface->gpio_count;
 
 	return 0;
 }
@@ -803,12 +1069,18 @@ static int dchid_start_interface(struct dchid_iface *iface)
 {
 	void *fw;
 	size_t size;
+	bool own_lines;
 	int ret;
 
 	if (iface->starting) {
 		dev_warn(iface->dchid->dev, "Interface %s is already starting\n", iface->name);
 		return -EINPROGRESS;
 	}
+
+	/* Only an interface with its own reset line may power-cycle it. */
+	own_lines = iface->power_method == DCHID_POWER_METHOD_2 &&
+		    !iface->firmware_managed_reset &&
+		    iface->reset != iface->dchid->afe_reset;
 
 	dev_dbg(iface->dchid->dev, "Starting interface %s\n", iface->name);
 
@@ -829,13 +1101,30 @@ static int dchid_start_interface(struct dchid_iface *iface)
 			goto err;
 	}
 
-	/* Only multi-touch has firmware */
+	/* Only multi-touch and kiwi have firmware */
 	if (fw && size) {
+		/*
+		 * The kiwi chip needs a full power cycle with a reset pulse
+		 * before its firmware goes out (its reset line is active low
+		 * in the device tree).
+		 */
+		if (own_lines) {
+			WRITE_ONCE(iface->dchid->slow_fw_loading, true);
+			ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_OFF);
+			if (ret < 0)
+				goto err;
+			fsleep(50 * USEC_PER_MSEC);
+			ret = dchid_set_own_lines(iface, DCHID_POWER_STATE_ON);
+			if (ret < 0)
+				goto err;
+			fsleep(50 * USEC_PER_MSEC);
+		}
 
 		/* Send firmware to the device */
 		dev_dbg(iface->dchid->dev, "Sending firmware for %s\n", iface->name);
 		/* Retained MTP must see AFE reset throughout firmware upload. */
 		if (iface->dchid->inherited_mtp &&
+		    !own_lines &&
 		    iface->power_method == DCHID_POWER_METHOD_2) {
 			if (iface->firmware_managed_reset) {
 				ret = -EINVAL;
@@ -855,8 +1144,11 @@ static int dchid_start_interface(struct dchid_iface *iface)
 		/* After loading firmware, multi-touch needs a reset */
 		dev_dbg(iface->dchid->dev, "Resetting %s\n", iface->name);
 		if (iface->power_method == DCHID_POWER_METHOD_2) {
-			/* The retained session is already off while reset is asserted. */
-			if (!iface->dchid->inherited_mtp) {
+			/*
+			 * The retained session is already off while reset is asserted;
+			 * kiwi always power-cycles its own lines.
+			 */
+			if (!iface->dchid->inherited_mtp || own_lines) {
 				ret = dchid_pm2_set_power(iface, DCHID_POWER_STATE_OFF);
 				if (ret < 0)
 					goto err;
@@ -877,9 +1169,9 @@ static int dchid_start_interface(struct dchid_iface *iface)
 				dev_info(iface->dchid->dev,
 					 "%s: power method 1 rejected (0x%x); retrying with power method 2\n",
 					 iface->name, fw_retcode);
-				iface->power_method = DCHID_POWER_METHOD_2;
+				dchid_enter_pm2_fallback(iface);
 				if (iface->dchid->inherited_mtp) {
-					ret = gpiod_direction_output(iface->dchid->afe_reset, 1);
+					ret = gpiod_direction_output(iface->reset, 1);
 					if (ret < 0)
 						goto err;
 					fsleep(50 * USEC_PER_MSEC);
@@ -906,9 +1198,13 @@ static int dchid_start_interface(struct dchid_iface *iface)
 		}
 	}
 
+	if (own_lines)
+		WRITE_ONCE(iface->dchid->slow_fw_loading, false);
 	return 0;
 
 err:
+	if (own_lines)
+		WRITE_ONCE(iface->dchid->slow_fw_loading, false);
 	iface->starting = false;
 	return ret;
 }
@@ -936,9 +1232,21 @@ static void dchid_stop(struct hid_device *hdev)
 		device_remove_file(&hdev->dev, &dev_attr_apple_layout_id);
 }
 
+static int dchid_wait_ready(struct dchid_iface *iface, unsigned int timeout_ms)
+{
+	if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(timeout_ms))) {
+		iface->starting = false;
+		dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
+		return -ETIMEDOUT;
+	}
+	iface->starting = false;
+	return 0;
+}
+
 static int dchid_open(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
+	unsigned int timeout_ms;
 	int ret;
 
 	if (READ_ONCE(iface->dchid->stopping))
@@ -949,10 +1257,11 @@ static int dchid_open(struct hid_device *hdev)
 		if (ret < 0)
 			return ret;
 
-		if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(START_TIMEOUT_MS))) {
-			dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
-			return -ETIMEDOUT;
-		}
+		timeout_ms = iface->power_method == DCHID_POWER_METHOD_2 ?
+			     PM2_START_TIMEOUT_MS : START_TIMEOUT_MS;
+		ret = dchid_wait_ready(iface, timeout_ms);
+		if (ret < 0)
+			return ret;
 	}
 
 	/* Pairs with the acquire in dchid_handle_report(); publishes iface->hid. */
@@ -967,48 +1276,10 @@ static void dchid_close(struct hid_device *hdev)
 	WRITE_ONCE(iface->open, false);
 }
 
-/*
- * The K116s MTP firmware (AppleMTPFirmwareMac-6310.85.7) describes the
- * multi-touch interface's one input report with a 4-byte Report Size of
- * 0x80000 bits (64 KiB), which the HID core refuses (16384 bits at most), so
- * no driver can bind and the firmware upload a bind triggers never happens.
- * The report's size is not used by the transport: the MTP's reports arrive
- * through raw_event with their own framing. Clamp any such item to the
- * maximum the core accepts, in place, so the item layout stays the same.
- */
-static void dchid_clamp_report_size(struct hid_device *hdev, u8 *desc, size_t len)
-{
-	size_t i = 0;
-
-	while (i < len) {
-		u8 hdr = desc[i], size = hdr & 3, type = (hdr >> 2) & 3, tag = hdr >> 4;
-
-		if (hdr == 0xfe) { /* long item */
-			if (i + 2 >= len)
-				return;
-			i += 3 + desc[i + 1];
-			continue;
-		}
-		if (size == 3)
-			size = 4;
-		/* Global item, Report Size, 4-byte value */
-		if (type == 1 && tag == 7 && size == 4 && i + 4 < len) {
-			u32 val = get_unaligned_le32(&desc[i + 1]);
-
-			if (val > 16384) {
-				hid_info(hdev, "clamping report size %u to 16384 bits\n", val);
-				put_unaligned_le32(16384, &desc[i + 1]);
-			}
-		}
-		i += 1 + size;
-	}
-}
-
 static int dchid_parse(struct hid_device *hdev)
 {
 	struct dchid_iface *iface = hdev->driver_data;
 
-	dchid_clamp_report_size(hdev, iface->hid_desc, iface->hid_desc_len);
 	return hid_parse_report(hdev, iface->hid_desc, iface->hid_desc_len);
 }
 
@@ -1076,17 +1347,26 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	ret = dchid_enable_interface(iface);
 	if (ret < 0) {
 		dev_warn(dchid->dev, "Failed to enable %s: %d\n", iface->name, ret);
-		return;
+		goto failed;
 	}
 
 	iface->deferred = false;
 
 	hid = hid_allocate_device();
-	if (IS_ERR(hid))
-		return;
+	if (IS_ERR(hid)) {
+		dev_warn(dchid->dev, "Failed to allocate HID device %s: %ld\n",
+			 iface->name, PTR_ERR(hid));
+		goto failed;
+	}
 
 	snprintf(hid->name, sizeof(hid->name), "Apple MTP %s", iface->name);
-	snprintf(hid->phys, sizeof(hid->phys), "%s.%d (%s)",
+	/*
+	 * Use '-' rather than '.' before the interface index: libinput's
+	 * libinput-device-group strips from the last '.' when no '-' follows
+	 * it, which collapsed non-hyphenated interfaces like 'keyboard' and
+	 * 'kiwi' into one device group while leaving 'multi-touch' separate.
+	 */
+	snprintf(hid->phys, sizeof(hid->phys), "%s-%d (%s)",
 		 dev_name(dchid->dev), iface->index, iface->name);
 	strscpy(hid->uniq, dchid->serial, sizeof(hid->uniq));
 
@@ -1115,6 +1395,7 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	}
 
 	hid->dev.parent = iface->dchid->dev;
+	device_set_node(&hid->dev, of_fwnode_handle(iface->of_node));
 	hid->driver_data = iface;
 
 	iface->hid = hid;
@@ -1123,20 +1404,88 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	if (ret < 0) {
 		iface->hid = NULL;
 		hid_destroy_device(hid);
-		dev_warn(iface->dchid->dev, "Failed to register hid device %s\n", iface->name);
+		dev_warn(dchid->dev, "Failed to register HID device %s: %d\n", iface->name, ret);
+		goto failed;
 	}
+	return;
+
+failed:
+	/* Allow a later init to replace the descriptor only after cleanup. */
+	smp_store_release(&iface->creating, false);
 }
 
 static int dchid_create_interface(struct dchid_iface *iface)
 {
 	if (READ_ONCE(iface->dchid->stopping))
 		return -ESHUTDOWN;
-	if (iface->creating)
+	/* Pairs with the failed worker's release after descriptor cleanup. */
+	if (smp_load_acquire(&iface->creating))
 		return -EBUSY;
 
 	iface->creating = true;
-	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	return queue_work(iface->dchid->new_iface_wq, &iface->create_work);
+}
+
+/* hid-core rejects any Report Size above this (see hid_parser_global()). */
+#define DCHID_MAX_REPORT_SIZE	16384
+/*
+ * A short report is padded to the length hid-core expects. That length is
+ * the sum of every field and count in the report, not just the clamped
+ * item, and hid-core never asks for more than the transport's buffer limit
+ * (HID_MAX_BUFFER_SIZE here: dchid_ll sets no max_buffer_size), so pad to
+ * that limit and any report hid-core accepts fits.
+ */
+#define DCHID_REPORT_PAD_SIZE	HID_MAX_BUFFER_SIZE
+
+/*
+ * The T6050 multi-touch firmware declares its raw touch report as one item of
+ * 0x80000 bits. The magicmouse driver reads those reports in raw_event() and
+ * never looks at the field layout, so clamp every Report Size item to what
+ * hid-core accepts instead of failing the whole interface.
+ */
+static int dchid_clamp_report_sizes(struct dchid_iface *iface, u8 *desc, size_t len)
+{
+	size_t i = 0;
+
+	while (i < len) {
+		u8 prefix = desc[i];
+		size_t n = prefix & 3;
+		u32 val = 0;
+		size_t j;
+
+		if (prefix == 0xfe) {
+			if (i + 1 >= len)
+				return 0;
+			i += 3 + desc[i + 1];
+			continue;
+		}
+		if (n == 3)
+			n = 4;
+		if (i + 1 + n > len)
+			return 0;
+
+		if ((prefix & 0xfc) == 0x74 && n >= 2) {
+			for (j = 0; j < n; j++)
+				val |= (u32)desc[i + 1 + j] << (8 * j);
+			if (val > DCHID_MAX_REPORT_SIZE) {
+				dev_info(iface->dchid->dev,
+					 "%s: clamping Report Size %u to %u\n",
+					 iface->name, val, DCHID_MAX_REPORT_SIZE);
+				if (!iface->pad) {
+					iface->pad = devm_kzalloc(iface->dchid->dev,
+								  DCHID_REPORT_PAD_SIZE,
+								  GFP_KERNEL);
+					if (!iface->pad)
+						return -ENOMEM;
+				}
+				for (j = 0; j < n; j++)
+					desc[i + 1 + j] = (DCHID_MAX_REPORT_SIZE >> (8 * j)) & 0xff;
+			}
+		}
+		i += 1 + n;
+	}
+
+	return 0;
 }
 
 static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, size_t desc_len)
@@ -1145,9 +1494,11 @@ static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, s
 
 	/*
 	 * Once the interface is queued for creation the HID core may be
-	 * parsing its descriptor, which must then stay as it is.
+	 * parsing its descriptor, which must then stay as it is. A failed
+	 * worker releases it only after it has stopped using the descriptor.
 	 */
-	if (iface->hid || iface->creating) {
+	/* Pairs with the failed worker's release after descriptor cleanup. */
+	if (smp_load_acquire(&iface->creating) || iface->hid) {
 		dev_warn(iface->dchid->dev, "Tried to initialize already started interface %s!\n",
 			 iface->name);
 		return;
@@ -1162,6 +1513,13 @@ static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, s
 		devm_kfree(iface->dchid->dev, iface->hid_desc);
 	iface->hid_desc = desc;
 	iface->hid_desc_len = desc_len;
+	if (dchid_clamp_report_sizes(iface, iface->hid_desc, desc_len)) {
+		/* No padded-report buffer: leave no descriptor, as when its copy fails. */
+		dev_err(iface->dchid->dev, "%s: no memory for the report buffer\n", iface->name);
+		devm_kfree(iface->dchid->dev, iface->hid_desc);
+		iface->hid_desc = NULL;
+		iface->hid_desc_len = 0;
+	}
 }
 
 static void dchid_handle_ready(struct dockchannel_hid *dchid, void *data, size_t length)
@@ -1260,14 +1618,16 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 				break;
 			}
 
-			if (iface->gpio_announced) {
+			if (iface->gpio_count >= MAX_IFACE_GPIOS) {
 				dev_err(dchid->dev,
-					"Cannot request more than one GPIO per interface!\n");
+					"Too many GPIO requests for %s\n", iface->name);
 				break;
 			}
 
-			strscpy(iface->gpio_name, req->name, MAX_GPIO_NAME);
-			iface->gpio_id = req->id;
+			strscpy(iface->gpio_names[iface->gpio_count], req->name,
+				MAX_GPIO_NAME);
+			iface->gpio_ids[iface->gpio_count] = req->id;
+			iface->gpio_count++;
 			iface->gpio_announced = true;
 			break;
 		}
@@ -1314,6 +1674,9 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 
 static void dchid_handle_gpio(struct dockchannel_hid *dchid, void *data, size_t length)
 {
+	struct gpio_desc *cmd_gpio = NULL;
+	bool found = false;
+	unsigned int g;
 	struct dchid_gpio_cmd *cmd = data;
 	struct dchid_iface *iface;
 	u32 retcode = 0xe000f00d; /* Give it a random Apple-style error code */
@@ -1336,7 +1699,14 @@ static void dchid_handle_gpio(struct dockchannel_hid *dchid, void *data, size_t 
 	if (dchid_request_gpio(iface) < 0)
 		goto err;
 
-	if (!iface->gpio || cmd->gpio != iface->gpio_id) {
+	for (g = 0; g < iface->gpio_count; g++) {
+		if (iface->gpio_ids[g] == cmd->gpio) {
+			cmd_gpio = iface->gpios[g];
+			found = true;
+			break;
+		}
+	}
+	if (!found || !cmd_gpio) {
 		dev_err(dchid->dev, "Got GPIO command for bad GPIO %s#%d\n",
 			iface->name, cmd->gpio);
 		goto err;
@@ -1347,13 +1717,13 @@ static void dchid_handle_gpio(struct dockchannel_hid *dchid, void *data, size_t 
 	switch (cmd->cmd) {
 	case 3:
 		/* Pulse.  */
-		gpiod_set_value_cansleep(iface->gpio, 1);
+		gpiod_set_value_cansleep(cmd_gpio, 1);
 		msleep(10); /* Random guess... */
-		gpiod_set_value_cansleep(iface->gpio, 0);
+		gpiod_set_value_cansleep(cmd_gpio, 0);
 		retcode = 0;
 		break;
 	default:
-		dev_err(dchid->dev, "Unknown GPIO command %d\n", cmd->cmd	);
+		dev_err(dchid->dev, "Unknown GPIO command %d\n", cmd->cmd);
 		break;
 	}
 
@@ -1403,6 +1773,20 @@ static void dchid_handle_report(struct dchid_iface *iface, void *data, size_t le
 	if (!smp_load_acquire(&iface->open))
 		return;
 
+	/*
+	 * Include space for the report ID: hid-core counts the clamped field
+	 * size in payload bytes. raw_event() still sees the true frame length.
+	 * If hid-core also walks the opaque field, its scalar extractor warns
+	 * once and reads at most 32 bits from the padded payload.
+	 */
+	if (iface->pad && length < DCHID_REPORT_PAD_SIZE) {
+		memcpy(iface->pad, data, length);
+		memset(iface->pad + length, 0, DCHID_REPORT_PAD_SIZE - length);
+		hid_safe_input_report(iface->hid, HID_INPUT_REPORT, iface->pad,
+				      DCHID_REPORT_PAD_SIZE, length, 1);
+		return;
+	}
+
 	hid_input_report(iface->hid, HID_INPUT_REPORT, data, length, 1);
 }
 
@@ -1411,21 +1795,22 @@ static void dchid_packet_work(struct work_struct *ws)
 	struct dchid_work *work = container_of(ws, struct dchid_work, work);
 	struct dchid_subhdr *shdr = (void *)work->data;
 	struct dockchannel_hid *dchid = work->iface->dchid;
-	u8 *payload = work->data + sizeof(*shdr);
+	size_t ts_len = dchid_channel_ts_size(work->hdr.channel);
+	u8 *payload = work->data + sizeof(*shdr) + ts_len;
 	int type;
 
 	if (READ_ONCE(dchid->stopping))
 		goto out;
 
-	if (work->hdr.length < sizeof(*shdr)) {
+	if (work->hdr.length < sizeof(*shdr) + ts_len) {
 		dev_err(dchid->dev, "Short packet (%u bytes) for iface %d\n",
 			work->hdr.length, work->hdr.iface);
 		goto out;
 	}
 
-	if (shdr->length + sizeof(*shdr) > work->hdr.length) {
+	if (shdr->length + sizeof(*shdr) + ts_len > work->hdr.length) {
 		dev_err(dchid->dev, "Bad sub header length (%hu > %zu)\n",
-			shdr->length, work->hdr.length - sizeof(*shdr));
+			shdr->length, work->hdr.length - sizeof(*shdr) - ts_len);
 		goto out;
 	}
 
@@ -1466,24 +1851,26 @@ static void dchid_handle_ack(struct dchid_iface *iface, struct dchid_hdr *hdr, v
 	/* The command must not be retired between the checks and the copy. */
 	spin_lock(&iface->resp_lock);
 	if (shdr->flags != iface->out_flags) {
-		dev_err(iface->dchid->dev,
-			"Received unexpected flags 0x%x on ACK channel (expected 0x%x)\n",
-			shdr->flags, iface->out_flags);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received unexpected flags 0x%x on ACK channel (expected 0x%x)\n",
+				    shdr->flags, iface->out_flags);
 		goto out;
 	}
 
 	if (shdr->length < 1) {
-		dev_err(iface->dchid->dev, "Received length 0 output report ack\n");
+		dev_err_ratelimited(iface->dchid->dev, "Received length 0 output report ack\n");
 		goto out;
 	}
 	if (iface->tx_seq != hdr->seq) {
-		dev_err(iface->dchid->dev, "Received ACK with bad seq (expected %d, got %d)\n",
-			iface->tx_seq, hdr->seq);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received ACK with bad seq (expected %d, got %d)\n",
+				    iface->tx_seq, hdr->seq);
 		goto out;
 	}
 	if (iface->out_report != payload[0]) {
-		dev_err(iface->dchid->dev, "Received ACK with bad report (expected %d, got %d\n",
-			iface->out_report, payload[0]);
+		dev_err_ratelimited(iface->dchid->dev,
+				    "Received ACK with bad report (expected %d, got %d)\n",
+				    iface->out_report, payload[0]);
 		goto out;
 	}
 
@@ -1511,21 +1898,24 @@ out:
 
 /*
  * Whether a report should wake the system: any keyboard report, and a
- * multi-touch report only while the trackpad is clicked. Touches, the
- * accelerometer and the other interfaces do not wake it.
+ * multi-touch report only while the trackpad is clicked, in the MTP report or
+ * in a TP26 frame's button stream. Touches, the accelerometer and the other
+ * interfaces do not wake it.
  */
-static bool dchid_wake_report(struct dchid_iface *iface, void *data)
+static bool dchid_wake_report(struct dchid_iface *iface, void *data, size_t ts_len)
 {
 	struct dchid_subhdr *shdr = data;
-	u8 *payload = data + sizeof(*shdr);
+	u8 *payload = data + sizeof(*shdr) + ts_len;
 
 	if (FIELD_GET(FLAGS_GROUP, shdr->flags) != HID_INPUT_REPORT)
 		return false;
 	if (!strcmp(iface->name, "keyboard"))
 		return shdr->length > 0;
-	return !strcmp(iface->name, "multi-touch") &&
-	       shdr->length > MT_REPORT_BUTTON && payload[0] == MT_REPORT_ID &&
-	       (payload[MT_REPORT_BUTTON] & 1);
+	if (strcmp(iface->name, "multi-touch"))
+		return false;
+	if (shdr->length > MT_REPORT_BUTTON && payload[0] == MT_REPORT_ID)
+		return payload[MT_REPORT_BUTTON] & 1;
+	return dchid_tp26_clicked(payload, shdr->length);
 }
 
 /* Return the complete frame size, or reject a lost framing boundary. */
@@ -1555,7 +1945,7 @@ static int dchid_dispatch(struct dockchannel_hid *dchid, struct dchid_hdr *hdr,
 		return 0;
 	}
 
-	if (dchid->use_ring && hdr->channel == DCHID_CHANNEL_NOTIFY) {
+	if (dchid->use_rx_ring && hdr->channel == DCHID_CHANNEL_NOTIFY) {
 		/* A FIFO notification has no application subheader or report ID. */
 		return fifo && !hdr->length && hdr->iface == IFACE_COMM;
 	}
@@ -1573,13 +1963,17 @@ static int dchid_dispatch(struct dockchannel_hid *dchid, struct dchid_hdr *hdr,
 		dchid_handle_ack(iface, hdr, data);
 		return 0;
 	case DCHID_CHANNEL_REPORT:
+	case DCHID_CHANNEL_REPORT_TS: {
+		size_t ts_len = dchid_channel_ts_size(hdr->channel);
+
 		/* pm_wakeup_hard_event() does nothing while wakeup is disabled. */
 		if (READ_ONCE(dchid->suspended) &&
-		    hdr->length >= sizeof(struct dchid_subhdr) +
+		    hdr->length >= sizeof(struct dchid_subhdr) + ts_len +
 				   ((struct dchid_subhdr *)data)->length &&
-		    dchid_wake_report(iface, data))
+		    dchid_wake_report(iface, data, ts_len))
 			pm_wakeup_hard_event(dchid->dev);
 		break;
+	}
 	default:
 		dev_warn(dchid->dev, "Unknown channel 0x%x, treating as report...\n",
 			 hdr->channel);
@@ -1597,21 +1991,23 @@ static int dchid_dispatch(struct dockchannel_hid *dchid, struct dchid_hdr *hdr,
 	return 0;
 }
 
-static void dchid_ring_copy(struct dockchannel_hid *dchid, void *dst,
-			    u32 offset, size_t length)
+static void dchid_ring_copy_buf(void *ring, size_t ring_size, void *dst,
+				u32 offset, size_t length)
 {
 	size_t first = min_t(size_t, length,
-			     DCHID_RING_SIZE - DCHID_RING_HEADER_SIZE - offset);
-	void *data = dchid->ring + DCHID_RING_HEADER_SIZE;
+			     ring_size - DCHID_RING_HEADER_SIZE - offset);
+	void *data = ring + DCHID_RING_HEADER_SIZE;
 
 	memcpy(dst, data + offset, first);
-	memcpy(dst + first, data, length - first);
+	if (length > first)
+		memcpy(dst + first, data, length - first);
 }
 
-static int dchid_drain_ring(struct dockchannel_hid *dchid)
+static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
+				size_t ring_size, u32 *read_ptr)
 {
-	const u32 capacity = DCHID_RING_SIZE - DCHID_RING_HEADER_SIZE;
-	u32 *indices = dchid->ring;
+	const u32 capacity = ring_size - DCHID_RING_HEADER_SIZE;
+	u32 *indices = ring;
 	u32 producer, consumer, available;
 	int size;
 
@@ -1622,9 +2018,11 @@ static int dchid_drain_ring(struct dockchannel_hid *dchid)
 	}
 
 	while (1) {
+		if (READ_ONCE(dchid->stopping))
+			return 0;
 		producer = READ_ONCE(indices[0]);
 		consumer = READ_ONCE(indices[1]);
-		if (producer >= capacity || consumer != dchid->ring_read ||
+		if (producer >= capacity || consumer != *read_ptr ||
 		    !IS_ALIGNED(producer, 4))
 			return -EPROTO;
 		/* Read only the bytes published by this producer snapshot. */
@@ -1633,26 +2031,268 @@ static int dchid_drain_ring(struct dockchannel_hid *dchid)
 			    capacity - consumer + producer;
 		if (available < sizeof(struct dchid_hdr))
 			return 0;
-		dchid_ring_copy(dchid, dchid->pkt_buf, consumer,
-				sizeof(struct dchid_hdr));
+		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer,
+				    sizeof(struct dchid_hdr));
 		size = dchid_frame_size((void *)dchid->pkt_buf);
 		if (size < 0)
 			return size;
 		if (available < size)
 			return 0;
-		dchid_ring_copy(dchid, dchid->pkt_buf, consumer, size);
+		dchid_ring_copy_buf(ring, ring_size, dchid->pkt_buf, consumer, size);
 		dchid_dispatch(dchid, (void *)dchid->pkt_buf,
 			       dchid->pkt_buf + sizeof(struct dchid_hdr), false);
 		consumer += size;
 		if (consumer >= capacity)
 			consumer -= capacity;
-		dchid->ring_read = consumer;
+		*read_ptr = consumer;
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
+		WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
 	}
 	return 0;
+}
+
+/*
+ * The boot kernel of a resume from disk hands the running firmware to the
+ * image, but the ring indices in memory are the image's, while the firmware
+ * goes on writing from where the boot kernel's session left off. The first
+ * ring that does not add up after a restore is therefore skipped: everything
+ * up to the producer the firmware published last is dropped, and receiving
+ * goes on from there.
+ */
+static bool dchid_ring_resync(struct dockchannel_hid *dchid)
+{
+	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
+	u32 *indices = dchid->ring;
+	u32 producer = READ_ONCE(indices[0]);
+
+	if (!READ_ONCE(dchid->ring_resync) || producer >= capacity ||
+	    !IS_ALIGNED(producer, 4))
+		return false;
+	dev_dbg(dchid->dev, "receive ring resynchronised after a restore (consumer %#x read %#x producer %#x)\n",
+		READ_ONCE(indices[1]), dchid->ring_read, producer);
+	WRITE_ONCE(dchid->ring_resync, false);
+	dchid->ring_read = producer;
+	/* As in dchid_drain_ring(): order the reads before handing space back. */
+	mb();
+	WRITE_ONCE(indices[1], producer);
+	return true;
+}
+
+static int dchid_drain_ring(struct dockchannel_hid *dchid)
+{
+	return dchid_drain_ring_buf(dchid, dchid->ring, dchid->ring_size,
+				    &dchid->ring_read);
+}
+
+static int dchid_scm_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
+{
+	struct dockchannel_hid *dchid = cookie;
+	struct resource res = {
+		.start = bfr->iova,
+		.end = bfr->iova + bfr->size - 1,
+		.name = "rtkit_map",
+	};
+
+	if (!bfr->iova) {
+		bfr->buffer = dma_alloc_coherent(dchid->dev, bfr->size,
+						 &bfr->iova, GFP_KERNEL);
+		if (!bfr->buffer)
+			return -ENOMEM;
+		return 0;
+	}
+
+	if (!dchid->sram) {
+		dev_err(dchid->dev, "RTKit buffer request with no SRAM region: %pR\n", &res);
+		return -EFAULT;
+	}
+
+	res.flags = dchid->sram->flags;
+	if (res.end < res.start || !resource_contains(dchid->sram, &res)) {
+		dev_err(dchid->dev, "RTKit buffer request outside SRAM region: %pR\n", &res);
+		return -EFAULT;
+	}
+
+	bfr->iomem = dchid->sram_base + (res.start - dchid->sram->start);
+	bfr->is_mapped = true;
+	return 0;
+}
+
+static void dchid_scm_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
+{
+	struct dockchannel_hid *dchid = cookie;
+
+	if (!bfr->is_mapped && bfr->buffer)
+		dma_free_coherent(dchid->dev, bfr->size, bfr->buffer, bfr->iova);
+}
+
+static void dchid_scm_crashed(void *cookie, const void *crashlog, size_t size)
+{
+	struct dockchannel_hid *dchid = cookie;
+
+	dev_err(dchid->dev, "MTP coprocessor crashed\n");
+}
+
+static void dchid_scm_recv_msg(void *cookie, u8 endpoint, u64 message)
+{
+	struct dockchannel_hid *dchid = cookie;
+	int ret;
+
+	if (endpoint != DCHID_SCM_EP || READ_ONCE(dchid->stopping))
+		return;
+
+	if (message == DCHID_SCM_OP_ENABLE_ACK) {
+		complete(&dchid->scm_enabled);
+		return;
+	}
+
+	if (message & DCHID_SCM_DOORBELL_IMM) {
+		ret = dchid_drain_ring(dchid);
+		if (ret < 0)
+			dev_err(dchid->dev, "SCMMailbox immediate ring failed: %d\n", ret);
+	}
+	if (message & DCHID_SCM_DOORBELL_OPP) {
+		ret = dchid_drain_ring_buf(dchid, dchid->scm_opp_ring,
+					   DCHID_SCM_OPP_RING_SIZE,
+					   &dchid->scm_opp_read);
+		if (ret < 0)
+			dev_err(dchid->dev, "SCMMailbox opportunistic ring failed: %d\n", ret);
+	}
+}
+
+static const struct apple_rtkit_ops dchid_scm_rtkit_ops = {
+	.shmem_setup = dchid_scm_shmem_setup,
+	.shmem_destroy = dchid_scm_shmem_destroy,
+	.crashed = dchid_scm_crashed,
+	.recv_message = dchid_scm_recv_msg,
+};
+
+static void dchid_scm_stop(struct dockchannel_hid *dchid)
+{
+	struct apple_rtkit *rtk;
+
+	WRITE_ONCE(dchid->stopping, true);
+
+	/*
+	 * Block new transmissions and wait for any in-flight
+	 * dchid_scm_send_frame() before quiescing and freeing RTKit.
+	 */
+	mutex_lock(&dchid->tx_mutex);
+	rtk = dchid->rtk;
+	dchid->rtk = NULL;
+	mutex_unlock(&dchid->tx_mutex);
+
+	if (!rtk)
+		return;
+
+	if (apple_rtkit_is_running(rtk))
+		apple_rtkit_quiesce(rtk);
+	writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
+	/* Detaches mailbox RX and flushes RTKit's worker before consumers tear down. */
+	apple_rtkit_free(rtk);
+}
+
+static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid *dchid)
+{
+	struct device *dev = dchid->dev;
+	struct apple_rtkit *rtk;
+	int ret;
+
+	init_completion(&dchid->scm_enabled);
+
+	dchid->asc_base = devm_platform_ioremap_resource_byname(pdev, "asc");
+	if (IS_ERR(dchid->asc_base))
+		return PTR_ERR(dchid->asc_base);
+
+	dchid->sram = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sram");
+	if (dchid->sram) {
+		dchid->sram_base = devm_ioremap_resource(dev, dchid->sram);
+		if (IS_ERR(dchid->sram_base))
+			return dev_err_probe(dev, PTR_ERR(dchid->sram_base),
+					     "Failed to map SRAM region\n");
+	}
+
+	dchid->ring_size = DCHID_RING_SIZE;
+	dchid->ring = dmam_alloc_coherent(dev, dchid->ring_size, &dchid->ring_dma, GFP_KERNEL);
+	dchid->scm_opp_ring = dmam_alloc_coherent(dev, DCHID_SCM_OPP_ALLOC_SIZE,
+						  &dchid->scm_opp_dma, GFP_KERNEL);
+	dchid->scm_tx_ring = dmam_alloc_coherent(dev, DCHID_SCM_TX_RING_SIZE,
+						 &dchid->scm_tx_dma, GFP_KERNEL);
+	if (!dchid->ring || !dchid->scm_opp_ring || !dchid->scm_tx_ring)
+		return -ENOMEM;
+
+	memset(dchid->ring, 0, dchid->ring_size);
+	memset(dchid->scm_opp_ring, 0, DCHID_SCM_OPP_ALLOC_SIZE);
+	memset(dchid->scm_tx_ring, 0, DCHID_SCM_TX_RING_SIZE);
+	WRITE_ONCE(dchid->ring_registered, true);
+
+	rtk = apple_rtkit_init(dev, dchid, NULL, 0, &dchid_scm_rtkit_ops);
+	if (IS_ERR(rtk))
+		return dev_err_probe(dev, PTR_ERR(rtk), "Failed to initialize RTKit\n");
+	dchid->rtk = rtk;
+
+	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
+		       dchid->asc_base + APPLE_ASC_CPU_CONTROL);
+
+	ret = apple_rtkit_wake(dchid->rtk);
+	if (ret) {
+		dev_err_probe(dev, ret, "Failed to wake MTP coprocessor\n");
+		goto err_stop;
+	}
+
+	ret = apple_rtkit_start_ep(dchid->rtk, DCHID_SCM_EP);
+	if (ret) {
+		dev_err_probe(dev, ret, "Failed to start SCMMailbox endpoint\n");
+		goto err_stop;
+	}
+
+	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+				       dchid_scm_ring_init_msg(dchid->ring_dma,
+							       DCHID_SCM_OP_INIT_IOP2AP_IMM),
+				       NULL, false);
+	if (ret)
+		goto err_stop;
+	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+				       dchid_scm_ring_init_msg(dchid->scm_opp_dma,
+							       DCHID_SCM_OP_INIT_IOP2AP_OPP),
+				       NULL, false);
+	if (ret)
+		goto err_stop;
+	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+				       dchid_scm_ring_init_msg(dchid->scm_tx_dma,
+							       DCHID_SCM_OP_INIT_AP2IOP_TX),
+				       NULL, false);
+	if (ret)
+		goto err_stop;
+
+	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+				       DCHID_SCM_OP_ENABLE, NULL, false);
+	if (ret)
+		goto err_stop;
+
+	if (!wait_for_completion_timeout(&dchid->scm_enabled,
+					 msecs_to_jiffies(START_TIMEOUT_MS))) {
+		ret = dev_err_probe(dev, -ETIMEDOUT,
+				    "Timed out waiting for SCMMailbox enable ACK\n");
+		goto err_stop;
+	}
+
+	/* Let MTP finish queuing its boot-time interface initializations. */
+	msleep(50);
+
+	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
+				       DCHID_SCM_OP_START, NULL, false);
+	if (ret)
+		goto err_stop;
+
+	dev_info(dev, "SCMMailbox HID transport initialized\n");
+	return 0;
+
+err_stop:
+	dchid_scm_stop(dchid);
+	return ret;
 }
 
 static void dchid_handle_packet(void *cookie, size_t avail)
@@ -1664,8 +2304,16 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 	if (READ_ONCE(dchid->stopping))
 		return;
 
+	if (pm_hibernate_is_restored() && avail < sizeof(hdr)) {
+		dev_dbg(dchid->dev, "short receive wake (%zu bytes) after restore; re-arming\n",
+			avail);
+		goto done;
+	}
+
 	if (dockchannel_recv(dchid->dc, &hdr, sizeof(hdr)) != sizeof(hdr)) {
 		dev_err(dchid->dev, "Read failed (header)\n");
+		if (pm_hibernate_is_restored())
+			goto done;
 		return;
 	}
 	if (hdr.hdr_len != sizeof(hdr)) {
@@ -1679,6 +2327,8 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 
 	if (dchid_dispatch(dchid, &hdr, dchid->pkt_buf, true)) {
 		ret = dchid_drain_ring(dchid);
+		if (ret < 0 && dchid_ring_resync(dchid))
+			ret = dchid_drain_ring(dchid);
 		if (ret < 0)
 			dev_err(dchid->dev, "Receive ring failed: %d\n", ret);
 	}
@@ -1740,6 +2390,37 @@ static int dchid_bind_afe_smc(struct dockchannel_hid *dchid)
 #endif
 }
 
+static void dchid_teardown(struct dockchannel_hid *dchid)
+{
+	int i;
+
+	/*
+	 * Stop the receive path first: no new packets, no new work, and any
+	 * in-flight receive callback finishes before consumer queues go away.
+	 */
+	WRITE_ONCE(dchid->stopping, true);
+	if (dchid->dc)
+		dockchannel_await(dchid->dc, NULL, NULL, 0);
+	dchid_scm_stop(dchid);
+
+	/* Packet work can still queue interface creation; drain it first. */
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		if (dchid->ifaces[i])
+			destroy_workqueue(dchid->ifaces[i]->wq);
+	}
+	destroy_workqueue(dchid->new_iface_wq);
+
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		struct dchid_iface *iface = dchid->ifaces[i];
+
+		if (!iface)
+			continue;
+		if (iface->hid)
+			hid_destroy_device(iface->hid);
+		of_node_put(iface->of_node);
+	}
+}
+
 static int dockchannel_hid_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1750,7 +2431,10 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	struct property *prop;
 	int ret;
 
-	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	bool use_scm = of_device_is_compatible(dev->of_node, "apple,t8152-mtp-hid");
+
+	ret = dma_set_mask_and_coherent(&pdev->dev,
+					use_scm ? DMA_BIT_MASK(44) : DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
 
@@ -1760,6 +2444,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	}
 
 	dchid->dev = dev;
+	dchid->use_scm_mailbox = use_scm;
 	mutex_init(&dchid->tx_mutex);
 	stm = device_get_named_child_node(dev, "stm");
 	dchid->id_ready = !stm || !fwnode_device_is_available(stm);
@@ -1767,6 +2452,16 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	mutex_init(&dchid->ring_mutex);
 	/* The M4 Pro (J616s) MTP uses the same 26.6.2 firmware transport as T8132. */
 	dchid->use_ring = of_device_is_compatible(dev->of_node, "apple,t6041-dockchannel-hid");
+	/*
+	 * The T6050 MTP compatible keeps this platform's reset and GPIO paths
+	 * and uses the 20 MiB receive ring macOS gives its large touch reports.
+	 * The ring needs MTP DART streams 0 and 1. T6041 keeps its 2 MiB ring.
+	 * If T6050 firmware refuses the ring, fall back to the MMIO FIFO.
+	 */
+	dchid->use_rx_ring = dchid->use_ring ||
+			     of_device_is_compatible(dev->of_node, "apple,t6050-dockchannel-hid");
+	dchid->ring_size = of_device_is_compatible(dev->of_node, "apple,t6050-dockchannel-hid") ?
+		20 * SZ_1M : DCHID_RING_SIZE;
 
 	ret = dchid_bind_afe_smc(dchid);
 	if (ret)
@@ -1846,6 +2541,27 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (dchid->use_scm_mailbox) {
+		dchid->new_iface_wq = alloc_ordered_workqueue("dchid-new", WQ_FREEZABLE);
+		if (!dchid->new_iface_wq)
+			return -ENOMEM;
+
+		dchid->comm = dchid_get_interface(dchid, IFACE_COMM, "comm");
+		if (!dchid->comm) {
+			dev_err(dchid->dev, "Failed to initialize comm interface\n");
+			destroy_workqueue(dchid->new_iface_wq);
+			return -EIO;
+		}
+
+		platform_set_drvdata(pdev, dchid);
+		ret = dchid_scm_start(pdev, dchid);
+		if (ret) {
+			dchid_teardown(dchid);
+			return ret;
+		}
+		return 0;
+	}
+
 	/*
 	 * Make sure we also have the MTP coprocessor available, and
 	 * defer probe if the helper hasn't probed yet.
@@ -1893,8 +2609,8 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(dev, "Failed to set up wakeup: %d\n", ret);
 
-	if (dchid->use_ring) {
-		dchid->ring = dmam_alloc_coherent(dev, DCHID_RING_SIZE, &dchid->ring_dma,
+	if (dchid->use_rx_ring) {
+		dchid->ring = dmam_alloc_coherent(dev, dchid->ring_size, &dchid->ring_dma,
 						  GFP_KERNEL);
 		if (!dchid->ring)
 			return -ENOMEM;
@@ -1924,31 +2640,8 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 static void dockchannel_hid_remove(struct platform_device *pdev)
 {
 	struct dockchannel_hid *dchid = platform_get_drvdata(pdev);
-	int i;
 
-	/*
-	 * Stop the receive path first: no new packets, no new work, and a
-	 * receive callback that is still running does not re-arm itself.
-	 */
-	WRITE_ONCE(dchid->stopping, true);
-	dockchannel_await(dchid->dc, NULL, NULL, 0);
-
-	/* Packet work can still queue interface creation; drain it first. */
-	for (i = 0; i < MAX_INTERFACES; i++) {
-		if (dchid->ifaces[i])
-			destroy_workqueue(dchid->ifaces[i]->wq);
-	}
-	destroy_workqueue(dchid->new_iface_wq);
-
-	for (i = 0; i < MAX_INTERFACES; i++) {
-		struct dchid_iface *iface = dchid->ifaces[i];
-
-		if (!iface)
-			continue;
-		if (iface->hid)
-			hid_destroy_device(iface->hid);
-		of_node_put(iface->of_node);
-	}
+	dchid_teardown(dchid);
 }
 
 /* The feature report each interface's node gives for a firmware-driven sleep, if any. */
@@ -2050,11 +2743,28 @@ static int dockchannel_hid_resume(struct device *dev)
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dockchannel_hid_pm_ops, dockchannel_hid_suspend,
-				dockchannel_hid_resume);
+/* After a restore from disk, also resynchronise the receive ring. */
+static int dockchannel_hid_restore(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	if (dchid->use_rx_ring)
+		WRITE_ONCE(dchid->ring_resync, true);
+	return dockchannel_hid_resume(dev);
+}
+
+static const struct dev_pm_ops dockchannel_hid_pm_ops = {
+	.suspend = pm_sleep_ptr(dockchannel_hid_suspend),
+	.resume = pm_sleep_ptr(dockchannel_hid_resume),
+	.freeze = pm_sleep_ptr(dockchannel_hid_suspend),
+	.thaw = pm_sleep_ptr(dockchannel_hid_resume),
+	.poweroff = pm_sleep_ptr(dockchannel_hid_suspend),
+	.restore = pm_sleep_ptr(dockchannel_hid_restore),
+};
 
 static const struct of_device_id dockchannel_hid_of_match[] = {
 	{ .compatible = "apple,dockchannel-hid" },
+	{ .compatible = "apple,t8152-mtp-hid" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, dockchannel_hid_of_match);

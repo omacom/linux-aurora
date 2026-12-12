@@ -673,8 +673,8 @@ pub(crate) const fn g17_channel_descriptor_offset(
 // 2b. G17 host channel-reset images -- native AGX3 layout.
 //
 //     Grounded first-hand from byte-identical `AGXChannel::resetChannelState`
-//     implementations in the pinned G17P host at 0xfffffe00089f2a60, G17G at
-//     0xfffffe0008b225ac, and G17X at 0xfffffe0008ae6a6c. The host clears all
+//     implementations in the pinned G17P, G17G
+//     and G17X hosts. The host clears all
 //     0x80 bytes of `_AGFIChannelState`, then writes the fields below. Its
 //     separate `AGXUncachedFWChannelMem` reset touches only seven u32 fields
 //     through +0x63; bytes between them are deliberately preserved here.
@@ -812,7 +812,7 @@ pub(crate) struct M5ChannelStateResetValues {
 }
 
 /// Exact reset stores from M5 AGXChannel::resetChannelState at
-/// 0xfffffe000897d36c..0xfffffe000897d410 (AGXG17G 353.14, 25G76).
+/// (AGXG17G 353.14, 25G76).
 /// Uncached stores are separately shared with apply_g17_uncached_channel_reset.
 /// This codec alone does not admit M5 submission or a Linux GPU runtime.
 pub(crate) fn encode_m5_25g76_channel_state_reset(
@@ -854,7 +854,7 @@ pub(crate) fn apply_g17_uncached_channel_reset(
 //
 //     This is deliberately identity-scoped. The producer is the pinned G17P
 //     host `AGXChannel::writeChannelCommandPointer` at
-//     0xfffffe00089f5a88-0xfffffe00089f5b58. The matching firmware consumers
+//    . The matching firmware consumers
 //     are `armfw_g17p.a000` 0xfffffc0000012388-0xfffffc00000124f4 and the
 //     resume path 0xfffffc0000012514-0xfffffc0000012690. The matching b000
 //     and b100 channel blocks are byte-identical to each other and implement
@@ -2537,7 +2537,7 @@ pub(crate) const fn decode_kick_word(word: u64) -> Result<SksmKickWord, Submissi
 // 5. Host SKSM kick-queue producer transaction (AGX3-specific).
 //
 //    Grounded from G17S KSMKickQueue::encodeKickEntry at host text
-//    0xfffffe0008b51f74-0xfffffe0008b521c4. The current timestamp at queue
+//   . The current timestamp at queue
 //    +0x48 selects `entry_base + low8(timestamp) * entry_stride`; the current
 //    40-bit timestamp is returned for the doorbell, then the low-byte slot is
 //    advanced modulo runtime `num_stamps`. Wrapping the slot to zero increments
@@ -2707,10 +2707,10 @@ pub(crate) const fn prepare_kick_submission(
 // 5a. A18 Pro / G17P CL kick-entry body and host queue-state transition.
 //
 //     `AGXKSMKickQueueG16::encodeCLKickEntry` at
-//     0xfffffe0008a56848-0xfffffe0008a56a64 gathers the CL descriptor inputs.
-//     Its shared encoder at 0xfffffe0008a56a68-0xfffffe0008a56eb4 writes the
+//     gathers the CL descriptor inputs.
+//     Its shared encoder writes the
 //     complete 0x180-byte body described below. The recovered G17S encoder at
-//     0xfffffe0008b51f74-0xfffffe0008b521c4 independently confirms the slot,
+//     independently confirms the slot,
 //     timestamp, barrier, and counter tail; scratch tags remain target-specific.
 //
 //     The body is the first 0x180 bytes of each 0x200-spaced queue-context
@@ -3145,8 +3145,8 @@ pub(crate) fn prepare_g17p_compute_primary_event(
 
 /// Host-written extent of the tag-14 `KsmKickQueueAddKicks` channel command.
 ///
-/// `AGXCLChannelSKSM::submitBuffer` writes exactly these 0x15 bytes inline at
-/// mac17p `0xfffffe00089fa39c-0xfffffe00089fa3cc`, then publishes the record's
+/// `AGXCLChannelSKSM::submitBuffer` writes exactly these 0x15 bytes inline,
+/// then publishes the record's
 /// GPU address through `AGXChannel::writeChannelCommandPointer`.
 pub(crate) const G17P_KSM_ADD_KICKS_COMMAND_SIZE: usize = 0x15;
 /// Bytes the matched J700 A000 handler cache-invalidates before reading the
@@ -3166,7 +3166,7 @@ pub(crate) const G17P_KSM_ADD_KICKS_COMMAND_FETCH_SIZE: usize = 0x18;
 ///   This queue's value is the retained completion selector.
 /// * `entry_stamp`   = the queue's producer stamp **before** the CL entry
 ///   advanced it, returned by `AGXKSMKickQueueG16::encodeKickEntry`
-///   (`ldr x0, [x19, #0x48]` at `0xfffffe0008a56e00`). Its low byte is the ring
+///   (`ldr x0, [x19, #0x48]` at). Its low byte is the ring
 ///   entry index; A000 reads it only for its trace event.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct G17PKsmAddKicksCommand {
@@ -4087,7 +4087,7 @@ pub(crate) const fn g17p_cl_retained_submission_order(
 //    location and preserves the exact word-0 then word-1 order. The separate
 //    host diagnostic path may read word 1; word 0 must never be read.
 //    G17P `addKicks` performs `str x20` then `str x19` at
-//    0xfffffe0008a57b5c/0xfffffe0008a57b60; the earlier `mov w19,w1`
+//   ; the earlier `mov w19,w1`
 //    zero-extends the add count.
 // ---------------------------------------------------------------------------
 
@@ -4195,7 +4195,7 @@ pub(crate) const fn prepare_sksm_add_kicks_mmio(
 // 7. A18 Pro / G17P SKSM hardware bridge and completion descriptors.
 //
 //    Grounded from the pinned G17P host. `AGXKSMKickQueueG16::configureHardware`
-//    at 0xfffffe0008a56580-0xfffffe0008a5682c reads the runtime MMIO geometry
+//    reads the runtime MMIO geometry
 //    from accelerator-object fields +0x10730/+0x10734/+0x10738, writes a
 //    64-bit queue tag and 64-bit queue payload, then publishes the QID bit at
 //    MMIO +0x21068. The object fields contain base0=0x4000, base1=0x4008 and
@@ -4206,7 +4206,7 @@ pub(crate) const fn prepare_sksm_add_kicks_mmio(
 //    surface intentionally exposes no scratch read operation.
 //
 //    `AGXAcceleratorG16::populateKSMCompletionQueue` at
-//    0xfffffe0008a53034-0xfffffe0008a532b8 emits four 0x20-byte descriptors.
+//    emits four 0x20-byte descriptors.
 //    Each present queue has 0x40-byte entries and a fixed ordinal 0..3. The
 //    matched firmware consumes those queues. D93AP IRQ 1001 and RTBuddy AKF
 //    message type 2 converge on source 4 and drain the event rings that carry
@@ -4359,7 +4359,7 @@ pub(crate) const fn prepare_g17p_sksm_queue_config(
 /// setup path.
 ///
 /// `AGXCommandQueue::processComputeSetup` at
-/// `0xfffffe0008a077a4..0xfffffe0008a078d4` selects the queue from the CL
+/// selects the queue from the CL
 /// channel QID, prepares its mapping resource, obtains the channel completion
 /// selector, and writes the packed selector/data-master pair. The captured
 /// native CL2 queue uses QID 4, selector 2, and entry VA `0x70004d8000`.
@@ -6978,7 +6978,7 @@ mod tests {
         );
 
         // The tag-14 transport builder reproduces the same captured record.
-        // mac17p 0xfffffe00089fa39c writes type 14, QID 4, one kick, the queue
+        // writes type 14, QID 4, one kick, the queue
         // QoS priority 2, the pre-increment entry stamp 1, and data master 2.
         let add_kicks = prepare_g17p_ksm_add_kicks_command(G17PKsmAddKicksCommand {
             queue_id: 4,
@@ -8611,8 +8611,8 @@ mod tests {
 // performed it at all. Decoded from the 25G83 host kernelcache, which carries
 // both halves symbolised:
 //
-//   AGXAcceleratorG16::halLoadPBDesc  @ 0xfffffe0008a52890   before submit
-//   AGXAcceleratorG16::halStorePBDesc @ 0xfffffe0008a527f0   on completion
+//   AGXAcceleratorG16::halLoadPBDesc    before submit
+//   AGXAcceleratorG16::halStorePBDesc   on completion
 //
 // They are exact inverses, which is what makes the field map trustworthy: the
 // store reads back precisely the four quantities the load wrote. Confirmed on

@@ -1661,7 +1661,7 @@ static int genpd_finish_resume(struct device *dev,
 			return ret;
 	}
 
-	return pm_generic_resume_noirq(dev);
+	return resume_noirq(dev);
 }
 
 /**
@@ -2527,8 +2527,14 @@ static int genpd_remove(struct generic_pm_domain *genpd)
 	}
 
 	list_for_each_entry_safe(link, l, &genpd->child_links, child_node) {
+		struct generic_pm_domain *parent = link->parent;
+
+		genpd_lock_nested(parent, SINGLE_DEPTH_NESTING);
 		list_del(&link->parent_node);
 		list_del(&link->child_node);
+		if (genpd_status_on(genpd))
+			genpd_sd_counter_dec(parent);
+		genpd_unlock(parent);
 		kfree(link);
 	}
 
@@ -3203,6 +3209,98 @@ out:
 	return ret == -ENOENT ? -EPROBE_DEFER : ret;
 }
 EXPORT_SYMBOL_GPL(of_genpd_add_subdomain);
+
+/**
+ * of_genpd_add_subdomains - Add an initialized subdomain to all of its OF parents.
+ * @np: Device node carrying the power-domains property
+ * @subdomain: Unpublished subdomain initialized with pm_genpd_init()
+ *
+ * Parses @np's power-domains property, resolves every parent provider, and
+ * attaches @subdomain to each parent without requiring @subdomain to have
+ * registered an OF provider first. This lets drivers defer probe on missing
+ * parents before calling of_genpd_add_provider_simple(), avoiding the
+ * deferred-probe livelock caused by binding genpd_provider_drv before a
+ * probe defers.
+ *
+ * Uses all-or-nothing semantics: if any parent fails lookup or attachment, all
+ * links created by this call are removed with pm_genpd_remove_subdomain() before
+ * returning (@subdomain must not yet have attached devices or subdomains).
+ * Checks of_device_is_available() on the parent node itself (not ancestors)
+ * when no provider matches, returning -ENODEV for a disabled parent node and
+ * -EPROBE_DEFER otherwise. Because no consumer device is passed,
+ * driver_deferred_probe_check_state() is not consulted.
+ *
+ * Returns 0 on success (or when @np has no power-domains property), or a
+ * negative error code on failure.
+ */
+int of_genpd_add_subdomains(struct device_node *np,
+			    struct generic_pm_domain *subdomain)
+{
+	struct generic_pm_domain **parents;
+	struct of_phandle_args parent_args;
+	int count, i, ret = 0;
+
+	if (!np || !subdomain)
+		return -EINVAL;
+
+	count = of_count_phandle_with_args(np, "power-domains",
+					   "#power-domain-cells");
+	if (count == -ENOENT || count == 0)
+		return 0;
+	if (count < 0)
+		return count;
+
+	if (!genpd_present(subdomain))
+		return -EINVAL;
+
+	parents = kmalloc_objs(*parents, count);
+	if (!parents)
+		return -ENOMEM;
+
+	mutex_lock(&gpd_list_lock);
+
+	for (i = 0; i < count; i++) {
+		struct generic_pm_domain *parent;
+
+		ret = of_parse_phandle_with_args(np, "power-domains",
+						 "#power-domain-cells", i,
+						 &parent_args);
+		if (ret) {
+			mutex_unlock(&gpd_list_lock);
+			kfree(parents);
+			return ret == -ENOENT ? -EINVAL : ret;
+		}
+
+		parent = genpd_get_from_provider(&parent_args);
+		if (IS_ERR(parent)) {
+			ret = PTR_ERR(parent);
+			mutex_unlock(&gpd_list_lock);
+			if (ret == -ENOENT)
+				ret = of_device_is_available(parent_args.np) ?
+				      -EPROBE_DEFER : -ENODEV;
+			of_node_put(parent_args.np);
+			kfree(parents);
+			return ret;
+		}
+		of_node_put(parent_args.np);
+		parents[i] = parent;
+	}
+
+	for (i = 0; i < count; i++) {
+		ret = genpd_add_subdomain(parents[i], subdomain);
+		if (ret) {
+			while (i--)
+				WARN_ON(pm_genpd_remove_subdomain(parents[i],
+								  subdomain));
+			break;
+		}
+	}
+
+	mutex_unlock(&gpd_list_lock);
+	kfree(parents);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(of_genpd_add_subdomains);
 
 /**
  * of_genpd_remove_subdomain - Remove a subdomain from an I/O PM domain.

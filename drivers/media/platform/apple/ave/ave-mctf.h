@@ -21,16 +21,18 @@
 #define AVE_MCTF_INPUTS		5
 
 /*
- * Per-frame filter level, written raw to Process +0xad68. -1 (0xffffffff)
- * means "use the session strength", as the VideoToolbox filter sends it.
+ * Per-frame filter level, written raw to the layout's Process level word.
+ * -1 (0xffffffff) means "use the session strength", as the VideoToolbox
+ * filter sends it.
  */
 #define V4L2_CID_APPLE_AVE_MCTF_LEVEL	(V4L2_CID_USER_BASE + 0x1240)
 #define AVE_MCTF_LEVEL_MIN	-1
 #define AVE_MCTF_LEVEL_MAX	31
 #define AVE_MCTF_LEVEL_DEFAULT	-1
 /*
- * Session strength, Start +0x26f8: round(24 x strength) for the
- * VideoToolbox filter strength 0..1. Takes effect at the next STREAMON.
+ * Session strength, written to the layout's Start strength word:
+ * round(24 x strength) for the VideoToolbox filter strength 0..1. Takes
+ * effect at the next STREAMON.
  */
 #define V4L2_CID_APPLE_AVE_MCTF_STRENGTH	(V4L2_CID_USER_BASE + 0x1241)
 #define AVE_MCTF_STRENGTH_MAX	24
@@ -87,7 +89,7 @@ struct ave_mctf_layout {
 	u32 inputs;	/* input surfaces, used in turn */
 	u32 width, height;	/* input geometry */
 	u32 first_frame, first_value, next_value;
-	u32 slot, frame, level;
+	u32 slot, frame, frame2, level;	/* slot and frame2 are 0 if unused */
 	u32 strength;	/* Start offset */
 	/*
 	 * DART stream the MCTF engines use on both encoder DARTs. Unless it

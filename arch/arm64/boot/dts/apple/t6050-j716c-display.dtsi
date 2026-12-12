@@ -186,9 +186,4 @@
 		 <&dispext2_dart 0>, <&dispext3_dart 0>;
 };
 
-/* Keep the right router's suppliers enabled after the inventory include. */
-&ps_atc2_cio { status = "okay"; };
-&ps_atc2_cio_pcie { status = "okay"; };
-&ps_atc2_cio_usb { status = "okay"; };
-&ps_atc2_cio_auss { status = "okay"; };
-&ps_atc2_pcie { status = "okay"; };
+/* The right router's suppliers are enabled via t6050-max-atc2-router.dtsi. */

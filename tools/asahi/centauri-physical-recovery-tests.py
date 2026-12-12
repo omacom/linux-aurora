@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise N1 recovery with reset-hidden old PCI objects and retained DMA.
 
-Extract 15 production functions from this checkout; PCI core, provider hardware
+Extract 16 production functions from this checkout; PCI core, provider hardware
 and scheduling are mocks. Negative controls must compile and fail a C assertion.
 This tests teardown/worker ownership, not physical sleep or fresh firmware boot.
 """
@@ -33,7 +33,22 @@ OMISSIONS = {
     'missing-owner-descriptor': ('owner', 'rw->descriptor || '),
     'missing-owner-arena': ('owner', ' || rw->arena'),
 }
-MUTATIONS = ('bound-guard-reverted', 'owner-guard-reverted', *OMISSIONS)
+EDITS = {
+    'unordered-pm-notifier': ('.priority = -1,', '.priority = 0,'),
+    'host-reset-reused': ('force_recycle || reset_used ||',
+                          'force_recycle || (false && reset_used) ||'),
+    'host-reset-not-recorded': ('\tmutex_lock(&cen_recovery_lock);\n'
+                                '\trw->teardown_active = false;\n'
+                                '\trw->force_recycle = false;\n'
+                                '\trw->fault_only = false;\n'
+                                '\trw->host_reset_used = true;\n',
+                                '\tmutex_lock(&cen_recovery_lock);\n'
+                                '\trw->teardown_active = false;\n'
+                                '\trw->force_recycle = false;\n'
+                                '\trw->fault_only = false;\n'),
+    'sleep-keeps-reset-used': ('\t\trw->host_reset_used = false;\n', '\t\t(void)rw;\n'),
+}
+MUTATIONS = ('bound-guard-reverted', 'owner-guard-reverted', *OMISSIONS, *EDITS)
 
 
 def function(source, name):
@@ -52,7 +67,9 @@ def function(source, name):
 def mutate(source, mutation):
     if not mutation:
         return source
-    if mutation in OMISSIONS:
+    if mutation in EDITS:
+        guard, replacement = EDITS[mutation]
+    elif mutation in OMISSIONS:
         owner, term = OMISSIONS[mutation]
         guard = GUARDS[owner]
         replacement = guard.replace(term, '')
@@ -61,7 +78,7 @@ def mutate(source, mutation):
         replacement = ''
     # A stale mutation is a harness error, never a successful mutant kill.
     if source.count(guard) != 1:
-        raise ValueError(f'{mutation}: expected exactly one inventory guard')
+        raise ValueError(f'{mutation}: expected exactly one match')
     return source.replace(guard, replacement, 1)
 
 
@@ -78,7 +95,10 @@ def generate(sources, mutation):
         'centauri_t6050_free_boot', 'centauri_t6050_beta_call',
         'centauri_t6050_domain_fence', 'centauri_t6050_quiesce',
         'centauri_t6050_remove', 'centauri_t6050_rewake_teardown',
-        'centauri_t6050_link_active', 'centauri_t6050_rewake_worker')]
+        'centauri_t6050_link_active', 'centauri_t6050_rewake_worker',
+        'centauri_t6050_pm_notify')]
+    start = source.index('static struct notifier_block cen_pm_nb = {')
+    chunks.append(source[start:source.index('};', start) + 2])
     fixture = Path(__file__).with_suffix('.c').read_text()
     marker = '/* ACTUAL_FUNCTIONS */'
     if fixture.count(marker) != 1:
@@ -94,7 +114,7 @@ def run(args, out):
     c.write_text(generate(sources, args.mutation))
     command = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-        '-g0', '-O1', str(c), '-o', str(binary)]
+        '-Wno-unused-parameter', '-g0', '-O1', str(c), '-o', str(binary)]
     # Build/extraction errors propagate as Python tracebacks, which the runner
     # rejects for KILL jobs. Only an executed model assertion counts as a kill.
     subprocess.run(command, check=True, timeout=60)
@@ -102,7 +122,7 @@ def run(args, out):
     (out / 'model.log').write_text(result.stdout + result.stderr)
     (out / 'result.json').write_text(json.dumps({
         'mutation': args.mutation, 'exit': result.returncode,
-        'extracted_functions': 15, 'compiler_command': command,
+        'extracted_functions': 16, 'compiler_command': command,
         'sources': {path: hashlib.sha256(text.encode()).hexdigest()
                     for path, text in sources.items()},
     }, indent=2) + '\n')

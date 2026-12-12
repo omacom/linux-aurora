@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_dma.h>
@@ -105,16 +106,28 @@ struct sio_shmem_chan_config {
 struct sio_data;
 struct sio_tx;
 
+#define SIO_MAX_ERROR_COOKIES	16
+
+struct sio_error_cookie {
+	dma_cookie_t cookie;
+	u32 residue;
+};
+
 struct sio_chan {
 	unsigned int no;
 	struct sio_data *host;
 	struct virt_dma_chan vc;
+	struct work_struct issue_wq;
 	struct work_struct terminate_wq;
 
 	bool configured;
 	struct sio_shmem_chan_config cfg;
 
 	struct sio_tx *current_tx;
+	/* Holds a runtime PM reference across active or pending channel work. */
+	bool tx_rpm_held;
+	struct sio_error_cookie error_cookies[SIO_MAX_ERROR_COOKIES];
+	unsigned int error_head;
 
 	/*
 	 * Until a client sets an idle transfer, the channel keeps the old
@@ -136,6 +149,13 @@ struct sio_chan {
 	struct sio_tx *idle;
 	struct list_head retired;
 	wait_queue_head_t drained;
+	/*
+	 * Serializes synchronizing and setting or removing the idle transfer,
+	 * which may run concurrently: a synchronize that waits until the
+	 * channel stops runs without its client's locks (sio_sync_lock()).
+	 */
+	struct mutex sync_lock;
+	wait_queue_head_t sync_wait;
 	struct sio_tx *issued[SIO_MAX_NINFLIGHT];
 	unsigned int issued_head;
 	unsigned int nissued;
@@ -147,9 +167,35 @@ struct sio_chan {
 	 * callback can still be running (sio_free_dead()).
 	 */
 	struct list_head dead;
+	/*
+	 * The current transfer ended, but the firmware neither acknowledged a
+	 * TERMINATE nor reported its descriptors (sio_end_tx()): it keeps its
+	 * descriptors, nothing else is issued on the channel, and
+	 * sio_synchronize() does not return until the firmware stopped it.
+	 */
+	bool quarantined;
 };
 
+/* TERMINATEs sent to end a transfer, each followed by a wait for its descriptors */
+#define SIO_TERMINATE_TRIES	2
+#define SIO_DRAIN_TIMEOUT_MS	500
+/* Rounds between the reports of a channel still not stopped */
+#define SIO_HELD_REPORT_ROUNDS	30
+/*
+ * The longest a synchronize of a channel that stops takes: the terminate
+ * work's TERMINATE and drain wait, the retired transfers' drain wait, and a
+ * TERMINATE with a wait for its reports.
+ */
+#define SIO_SYNC_LOCK_TIMEOUT_MS	(3 * SIO_DRAIN_TIMEOUT_MS + 2 * SIO_CALL_TIMEOUT_MS)
+
 #define SIO_NTAGS		16
+/* Tag 0 is never handed out. */
+#define SIO_USABLE_TAGS		(SIO_NTAGS - 1)
+/*
+ * Calls are refused while half the tags are held for late replies, so that
+ * the other half stays for the ISSUEs of the running channels.
+ */
+#define SIO_MAX_STALE		(SIO_USABLE_TAGS / 2)
 
 typedef void (*sio_ack_callback)(struct sio_chan *, void *, bool);
 
@@ -173,6 +219,12 @@ struct sio_hw_data {
 	bool stop_at_commit;
 	/* Stopped by the sleep's commit, not in suspend_late */
 	bool commit_stop;
+	/* At commit, stop in firmware and let the power domain stop the ASC. */
+	bool commit_no_cpu_down;
+	/* Order the commit stop ahead of suppliers such as PMP. */
+	bool commit_early;
+	/* Acknowledge OSLog counters so pending logs do not stall AP idle. */
+	bool oslog_echo;
 	/* DMA arrays owned by the driver, if not protocol 9's */
 	const struct sio_dma_arrays *arrays;
 	int (*check_boot_tables)(struct device *dev);
@@ -188,11 +240,24 @@ struct sio_data {
 	struct apple_rtkit *rtk;
 	/* The firmware is stopped for a system sleep. */
 	bool asleep;
+	/* The firmware is stopped while runtime-suspended. */
+	bool rpm_stopped;
+	/* Runtime/sleep stop and immediate return both failed; closed until restart. */
+	bool rtk_unavailable;
+	bool removing;
+	bool rtk_stopped;
+	bool rtk_shutdown_failed;
+	/*
+	 * From a system sleep's prepare to its complete, with tasks frozen:
+	 * sio_synchronize() is bounded (sio_pm_prepare()).
+	 */
+	bool sleeping;
 	bool firmware_only;
 	/* Protocol 10 firmware given the earlier boot tables: no DMA, which would crash it */
 	bool tables_mismatch;
 	bool commit_registered;
 	bool commit_used;
+	bool rx_held;
 	u32 protocol;
 	/* The channel configuration's threshold and limit words */
 	u32 fifo_threshold;
@@ -205,13 +270,29 @@ struct sio_data {
 	struct sio_coproc_desc *shmem_desc_base;
 	unsigned long *desc_allocated;
 
+	/*
+	 * A reply names only a tag, which has no generation: the tag stays with
+	 * its request until the reply comes.
+	 */
 	struct sio_tagdata {
+		/* Orders a reply against the allocation and release of its tag */
+		spinlock_t lock;
 		DECLARE_BITMAP(allocated, SIO_NTAGS);
+		/* Calls that timed out: held until their reply or a firmware reset */
+		DECLARE_BITMAP(stale, SIO_NTAGS);
+		unsigned int nstale;
 		int last_tag;
 
 		struct completion completions[SIO_NTAGS];
 		bool atomic[SIO_NTAGS];
 		bool acked[SIO_NTAGS];
+		/* The endpoint the request named, which its reply names too */
+		u8 ep[SIO_NTAGS];
+		/* A START, which STARTED answers rather than ACK */
+		bool start[SIO_NTAGS];
+		/* Which allocation holds the tag, known to the host only */
+		unsigned long generation;
+		unsigned long held_by[SIO_NTAGS];
 
 		sio_ack_callback ack_callback[SIO_NTAGS];
 		void *cookie[SIO_NTAGS];
@@ -230,6 +311,11 @@ struct sio_tx {
 	size_t period_len;
 	int nperiods;
 	int ninflight;
+	/*
+	 * The old accounting: descriptors whose ISSUE was acknowledged after the
+	 * transfer ended, in flight after the others.
+	 */
+	int nlate;
 	int next;
 
 	struct sio_coproc_desc *siodesc[];
@@ -554,9 +640,10 @@ static int sio_t6041_check_node(struct device_node *np, u32 *addr, u32 *size)
 	nwindows = sio_t6030_windows(np, windows, ARRAY_SIZE(windows));
 	if (nwindows < 0)
 		return nwindows;
-	/* T6050's ADT has no ASC-wrapper tunables. */
+	/* T6050's and T8152's ADTs have no ASC-wrapper tunables. */
 	return sio_t6041_collect(params, nparams, windows, nwindows, addr, size,
-				 of_device_is_compatible(np, "apple,t6050-sio"));
+				 of_device_is_compatible(np, "apple,t6050-sio") ||
+				 of_device_is_compatible(np, "apple,t8152-sio"));
 }
 
 static int sio_t6041_check_boot_tables(struct device *dev)
@@ -565,8 +652,10 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140 still runs its firmware, and says so once it does. */
-		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio"))
+		/* T8140, T8142 and T8152 still run their firmware, and say so once they do. */
+		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
+		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio") &&
+		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
 	}
@@ -643,7 +732,21 @@ static const struct sio_hw_data sio_hw_generic = {
 	.cfg_word4 = 0x800,
 };
 
+/*
+ * The generic words, and stopped by the sleep's commit where the board has a sleep
+ * controller: idled any earlier, a sleep refused after that would leave it stopped.
+ */
+static const struct sio_hw_data sio_hw_t6000 = {
+	.stop_at_commit = true,
+	.fifo_threshold = 0x800,
+	.cfg_word4 = 0x800,
+};
+
 static const struct sio_hw_data sio_hw_t6030 = {
+	.stop_at_commit = true,
+	.commit_no_cpu_down = true,
+	.commit_early = true,
+	.oslog_echo = true,
 	.fifo_threshold = 0x600,
 	.cfg_word4 = 0x800,
 	.clear_period_desc = true,
@@ -712,13 +815,38 @@ static bool sio_t6050_board(void)
 static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,t6050-sio", .data = &sio_hw_t6050 },
 	{ .compatible = "apple,t6041-sio", .data = &sio_hw_t6041 },
+	/*
+	 * T6031 (M3 Max): the J516C boot loader passes the T6041 tables (the same
+	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
+	 * on 0x23 when they come in the generic order without the 0x2a scalar.
+	 */
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
+	 * (firmware remapped at 1 TiB, 48-byte ASC-wrapper tunables, 36-byte
+	 * DMA shim records).
+	 */
+	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
+	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
+	 * ASC-wrapper tunables.
+	 */
+	{ .compatible = "apple,t8152-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8132 (M4): the J773g ADT describes the SIO tables as T8140's and
 	 * its DisplayPort audio channels alike ([2, 0, 0x800, 0x800, 0x800, 0]).
 	 */
 	{ .compatible = "apple,t8132-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8122 (M3): the J615 ADT describes the SIO tables as T8140's (firmware
+	 * remapped at 1 TiB, 36-byte DMA shim records); its DisplayPort audio
+	 * channel refills at 0x800 too (ADT dp-audio1: [2, 0, 0x800, 0x800, 0, 0]).
+	 */
+	{ .compatible = "apple,t8122-sio", .data = &sio_hw_t8140 },
 	{ .compatible = "apple,t6030-sio", .data = &sio_hw_t6030 },
+	{ .compatible = "apple,t6000-sio", .data = &sio_hw_t6000 },
 	{ .compatible = "apple,sio", .data = &sio_hw_generic },
 	{ }
 };
@@ -734,19 +862,43 @@ static struct sio_tx *to_sio_tx(struct dma_async_tx_descriptor *tx)
 	return container_of(tx, struct sio_tx, vd.tx);
 }
 
-static int sio_alloc_tag(struct sio_data *sio)
+static void sio_init_tags(struct sio_data *sio)
+{
+	int i;
+
+	spin_lock_init(&sio->tags.lock);
+	for (i = 0; i < SIO_NTAGS; i++)
+		init_completion(&sio->tags.completions[i]);
+}
+
+/*
+ * Hands out the next free tag, bound to the request msg: the endpoint it
+ * names and the reply it takes, and for an atomic request what runs on that
+ * reply. A call is refused while SIO_MAX_STALE tags wait for late replies.
+ * *generation is this allocation's, for sio_cancel_tag().
+ */
+static int sio_alloc_tag(struct sio_data *sio, u64 msg, bool atomic,
+			 sio_ack_callback ack_callback, void *cookie,
+			 unsigned long *generation)
 {
 	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
 	int tag, i;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	if (!atomic && tags->nstale >= SIO_MAX_STALE) {
+		spin_unlock_irqrestore(&tags->lock, flags);
+		dev_err_ratelimited(sio->dev, "%d calls still unanswered, refusing calls\n",
+				    SIO_MAX_STALE);
+		return -EBUSY;
+	}
 
 	/*
 	 * Because tag number 0 is special, the usable tag range
 	 * is 1...(SIO_NTAGS - 1). So, to pick the next usable tag,
 	 * we do modulo (SIO_NTAGS - 1) *then* plus one.
 	 */
-
-#define SIO_USABLE_TAGS (SIO_NTAGS - 1)
-	tag = (READ_ONCE(tags->last_tag) % SIO_USABLE_TAGS) + 1;
+	tag = (tags->last_tag % SIO_USABLE_TAGS) + 1;
 
 	for (i = 0; i < SIO_USABLE_TAGS; i++) {
 		if (!test_and_set_bit(tag, tags->allocated))
@@ -755,37 +907,71 @@ static int sio_alloc_tag(struct sio_data *sio)
 		tag = (tag % SIO_USABLE_TAGS) + 1;
 	}
 
-	WRITE_ONCE(tags->last_tag, tag);
+	tags->last_tag = tag;
 
-	if (i < SIO_USABLE_TAGS)
-		return tag;
-	else
+	if (i == SIO_USABLE_TAGS) {
+		spin_unlock_irqrestore(&tags->lock, flags);
 		return -EBUSY;
-#undef SIO_USABLE_TAGS
+	}
+
+	tags->ep[tag] = FIELD_GET(SIOMSG_EP, msg);
+	tags->start[tag] = FIELD_GET(SIOMSG_TYPE, msg) == MSG_START;
+	tags->atomic[tag] = atomic;
+	tags->ack_callback[tag] = ack_callback;
+	tags->cookie[tag] = cookie;
+	tags->held_by[tag] = *generation = ++tags->generation;
+	if (!atomic)
+		reinit_completion(&tags->completions[tag]);
+	spin_unlock_irqrestore(&tags->lock, flags);
+
+	return tag;
 }
 
-static void sio_free_tag(struct sio_data *sio, int tag)
+static void sio_free_tag_locked(struct sio_data *sio, int tag)
 {
 	struct sio_tagdata *tags = &sio->tags;
 
+	lockdep_assert_held(&tags->lock);
 	if (WARN_ON(tag >= SIO_NTAGS))
 		return;
 
 	tags->atomic[tag] = false;
 	tags->ack_callback[tag] = NULL;
+	tags->cookie[tag] = NULL;
+	tags->ep[tag] = 0;
+	tags->start[tag] = false;
+	if (test_and_clear_bit(tag, tags->stale))
+		tags->nstale--;
 
 	WARN_ON(!test_and_clear_bit(tag, tags->allocated));
 }
 
-static void sio_set_tag_atomic(struct sio_data *sio, int tag,
-			       sio_ack_callback ack_callback,
-			       void *cookie)
+/*
+ * The tag of a request that was not sent. A reply naming it may have freed it
+ * already, and it may be another request's by now: then it is not freed.
+ */
+static void sio_cancel_tag(struct sio_data *sio, int tag, unsigned long generation)
 {
 	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
 
-	tags->atomic[tag] = true;
-	tags->ack_callback[tag] = ack_callback;
-	tags->cookie[tag] = cookie;
+	spin_lock_irqsave(&tags->lock, flags);
+	if (test_bit(tag, tags->allocated) && tags->held_by[tag] == generation)
+		sio_free_tag_locked(sio, tag);
+	spin_unlock_irqrestore(&tags->lock, flags);
+}
+
+/* A reset firmware answers nothing it was asked before: its held tags are free again. */
+static void sio_release_stale(struct sio_data *sio)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
+	int tag;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	for_each_set_bit(tag, tags->stale, SIO_NTAGS)
+		sio_free_tag_locked(sio, tag);
+	spin_unlock_irqrestore(&tags->lock, flags);
 }
 
 static struct sio_coproc_desc *sio_alloc_desc(struct sio_data *sio)
@@ -878,7 +1064,9 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 	struct sio_chan *siochan = to_sio_chan(chan);
 	struct sio_tx *siotx;
 
-	if (siochan->host->tables_mismatch ||
+	if (READ_ONCE(siochan->host->removing) ||
+	    READ_ONCE(siochan->host->rtk_unavailable) ||
+	    siochan->host->tables_mismatch ||
 	    direction != sio_chan_direction(siochan->no))
 		return NULL;
 
@@ -887,6 +1075,62 @@ static struct dma_async_tx_descriptor *sio_prep_dma_cyclic(
 		return NULL;
 
 	return vchan_tx_prep(&siochan->vc, &siotx->vd, flags);
+}
+
+static void sio_record_error_locked(struct sio_chan *siochan,
+				    dma_cookie_t cookie, u32 residue)
+{
+	unsigned int i;
+
+	if (cookie < DMA_MIN_COOKIE)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(siochan->error_cookies); i++) {
+		if (siochan->error_cookies[i].cookie == cookie) {
+			siochan->error_cookies[i].residue = residue;
+			return;
+		}
+	}
+
+	/* Bounded FIFO ring: evict the oldest recorded failure when full. */
+	siochan->error_cookies[siochan->error_head].cookie = cookie;
+	siochan->error_cookies[siochan->error_head].residue = residue;
+	siochan->error_head = (siochan->error_head + 1) %
+			      ARRAY_SIZE(siochan->error_cookies);
+}
+
+static void sio_clear_error_locked(struct sio_chan *siochan,
+				   dma_cookie_t cookie)
+{
+	unsigned int i;
+
+	if (cookie < DMA_MIN_COOKIE)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(siochan->error_cookies); i++) {
+		if (siochan->error_cookies[i].cookie == cookie) {
+			siochan->error_cookies[i].cookie = 0;
+			siochan->error_cookies[i].residue = 0;
+			return;
+		}
+	}
+}
+
+static bool sio_lookup_error_locked(const struct sio_chan *siochan,
+				    dma_cookie_t cookie, u32 *residue)
+{
+	unsigned int i;
+
+	if (cookie < DMA_MIN_COOKIE)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(siochan->error_cookies); i++) {
+		if (siochan->error_cookies[i].cookie == cookie) {
+			*residue = siochan->error_cookies[i].residue;
+			return true;
+		}
+	}
+	return false;
 }
 
 static enum dma_status sio_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
@@ -901,7 +1145,19 @@ static enum dma_status sio_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
 	size_t residue;
 
 	ret = dma_cookie_status(chan, cookie, txstate);
-	if (ret == DMA_COMPLETE || !txstate)
+	if (ret == DMA_COMPLETE) {
+		u32 err_residue;
+
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		if (sio_lookup_error_locked(siochan, cookie, &err_residue)) {
+			ret = DMA_ERROR;
+			if (txstate)
+				dma_set_residue(txstate, err_residue);
+		}
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		return ret;
+	}
+	if (!txstate)
 		return ret;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
@@ -1019,8 +1275,9 @@ static void sio_settle_locked(struct sio_chan *siochan, struct sio_tx *tx)
 		wake_up(&siochan->drained);
 		return;
 	}
-	/* sio_terminate_work() or sio_clear_idle() */
+	/* sio_stop_tx() or sio_clear_idle() */
 	complete(&tx->done);
+	wake_up(&siochan->drained);
 }
 
 /*
@@ -1035,14 +1292,19 @@ static void sio_old_issue_ack_locked(struct sio_chan *siochan, dma_cookie_t tx_c
 		siochan->pending--;
 	if (!ok) {
 		dev_err(siochan->host->dev, "nacked issue on chan %d\n", siochan->no);
-		return;
+	} else if (tx && tx_cookie == tx->vd.tx.cookie) {
+		/* An ended transfer's descriptor is in flight all the same. */
+		if (tx->terminated) {
+			tx->nlate++;
+		} else {
+			tx->next = (tx->next + 1) % tx->nperiods;
+			tx->ninflight++;
+			sio_fill_in_locked(siochan);
+		}
 	}
-	if (!tx || tx_cookie != tx->vd.tx.cookie || tx->terminated)
-		return;
-
-	tx->next = (tx->next + 1) % tx->nperiods;
-	tx->ninflight++;
-	sio_fill_in_locked(siochan);
+	/* sio_stop_tx() */
+	if (tx && tx->terminated)
+		wake_up(&siochan->drained);
 }
 
 /* The ring accounting: an ACK is the last issued descriptor's. */
@@ -1082,16 +1344,74 @@ static void sio_ring_issue_ack_locked(struct sio_chan *siochan, bool ok)
 	sio_fill_in_locked(siochan);
 }
 
+static bool sio_firmware_active(const struct sio_data *sio)
+{
+	return !READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&
+	       !READ_ONCE(sio->rtk_unavailable);
+}
+
+static bool sio_chan_tx_busy_locked(const struct sio_chan *siochan)
+{
+	return siochan->current_tx || !list_empty(&siochan->retired) ||
+	       (siochan->ring && !siochan->idle) || siochan->pending;
+}
+
+static int sio_try_get_tx_pm_locked(struct sio_chan *siochan)
+{
+	struct sio_data *sio = siochan->host;
+	int ret;
+
+	if (siochan->tx_rpm_held)
+		return sio_firmware_active(sio) ? 1 :
+		       (READ_ONCE(sio->rtk_unavailable) ? -EIO : 0);
+
+	ret = pm_runtime_get_if_active(sio->dev);
+	if (ret > 0) {
+		if (!sio_firmware_active(sio)) {
+			pm_runtime_put_noidle(sio->dev);
+			return READ_ONCE(sio->rtk_unavailable) ? -EIO : 0;
+		}
+		siochan->tx_rpm_held = true;
+		return 1;
+	}
+	if (ret < 0)
+		return (!IS_ENABLED(CONFIG_PM) && sio_firmware_active(sio)) ? 1 : ret;
+
+	return 0;
+}
+
+static bool sio_take_tx_pm_put_locked(struct sio_chan *siochan)
+{
+	if (!siochan->tx_rpm_held || sio_chan_tx_busy_locked(siochan))
+		return false;
+	siochan->tx_rpm_held = false;
+	return true;
+}
+
+static void sio_put_tx_pm(struct sio_chan *siochan, bool put)
+{
+	if (put) {
+		pm_runtime_mark_last_busy(siochan->host->dev);
+		pm_runtime_put_autosuspend(siochan->host->dev);
+	}
+}
+
 static void sio_handle_issue_ack(struct sio_chan *siochan, void *cookie, bool ok)
 {
 	unsigned long flags;
+	bool put_pm;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	if (siochan->ring)
+	if (siochan->ring) {
 		sio_ring_issue_ack_locked(siochan, ok);
-	else
+		sio_ring_leave_locked(siochan);
+	} else {
 		sio_old_issue_ack_locked(siochan, (unsigned long)cookie, ok);
+	}
+	put_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	sio_put_tx_pm(siochan, put_pm);
 }
 
 /* The old accounting: the current transfer's next descriptor */
@@ -1102,7 +1422,8 @@ static bool sio_fill_in_old_locked(struct sio_chan *siochan)
 	struct sio_coproc_desc *d = tx->siodesc[tx->next];
 	int ret;
 
-	if (tx->ninflight >= SIO_MAX_NINFLIGHT || tx->terminated)
+	if (!sio_firmware_active(sio) || tx->ninflight >= SIO_MAX_NINFLIGHT ||
+	    tx->terminated)
 		return false;
 
 	static_assert(sizeof(dma_cookie_t) <= sizeof(void *));
@@ -1126,8 +1447,8 @@ static bool sio_fill_in_ring_locked(struct sio_chan *siochan)
 	struct sio_coproc_desc *d;
 	int ret;
 
-	if (!tx || siochan->issuing || siochan->stopping ||
-	    siochan->nissued >= SIO_MAX_NINFLIGHT)
+	if (!sio_firmware_active(sio) || !tx || siochan->issuing ||
+	    siochan->stopping || siochan->nissued >= SIO_MAX_NINFLIGHT)
 		return false;
 
 	d = tx->siodesc[tx->next];
@@ -1157,22 +1478,112 @@ static void sio_update_current_tx_locked(struct sio_chan *siochan)
 {
 	struct virt_dma_desc *vd = vchan_next_desc(&siochan->vc);
 
-	if (vd && !siochan->current_tx) {
+	if (vd && !siochan->current_tx && !READ_ONCE(siochan->host->removing) &&
+	    sio_firmware_active(siochan->host)) {
 		list_del(&vd->node);
+		/* Retire any stale wrapped-around entry for this reused cookie. */
+		sio_clear_error_locked(siochan, vd->tx.cookie);
 		siochan->current_tx = to_sio_tx(&vd->tx);
 		sio_fill_in_locked(siochan);
 	}
+}
+
+static void sio_abort_issued_locked(struct sio_chan *siochan)
+{
+	struct virt_dma_desc *vd, *tmp;
+
+	list_for_each_entry_safe(vd, tmp, &siochan->vc.desc_issued, node) {
+		struct sio_tx *tx = to_sio_tx(&vd->tx);
+		u32 residue = tx->period_len * tx->nperiods;
+
+		list_del(&vd->node);
+		vd->tx_result.result = DMA_TRANS_ABORTED;
+		vd->tx_result.residue = residue;
+		sio_record_error_locked(siochan, vd->tx.cookie, residue);
+		vchan_cookie_complete(vd);
+	}
+}
+
+static void sio_issue_work(struct work_struct *wq)
+{
+	struct sio_chan *siochan = container_of(wq, struct sio_chan, issue_wq);
+	struct sio_data *sio = siochan->host;
+	unsigned long flags;
+	bool put_extra = false;
+	bool put_pm = false;
+	int ret;
+
+	if (READ_ONCE(sio->removing)) {
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		if (!siochan->current_tx)
+			sio_abort_issued_locked(siochan);
+		put_pm = sio_take_tx_pm_put_locked(siochan);
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		sio_put_tx_pm(siochan, put_pm);
+		return;
+	}
+
+	ret = pm_runtime_resume_and_get(sio->dev);
+	if (ret < 0) {
+		dev_err(sio->dev, "runtime resume before issue on chan %d failed: %d\n",
+			siochan->no, ret);
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		if (!siochan->current_tx)
+			sio_abort_issued_locked(siochan);
+		put_pm = sio_take_tx_pm_put_locked(siochan);
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		sio_put_tx_pm(siochan, put_pm);
+		return;
+	}
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	if (!READ_ONCE(sio->removing) && !siochan->current_tx &&
+	    vchan_next_desc(&siochan->vc) && sio_firmware_active(sio)) {
+		if (!siochan->tx_rpm_held)
+			siochan->tx_rpm_held = true;
+		else
+			put_extra = true;
+		sio_update_current_tx_locked(siochan);
+	} else {
+		if (!siochan->current_tx &&
+		    (READ_ONCE(sio->removing) || READ_ONCE(sio->asleep) ||
+		     READ_ONCE(sio->rtk_unavailable)))
+			sio_abort_issued_locked(siochan);
+		put_extra = true;
+	}
+	put_pm = sio_take_tx_pm_put_locked(siochan);
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	sio_put_tx_pm(siochan, put_extra);
+	sio_put_tx_pm(siochan, put_pm);
 }
 
 static void sio_issue_pending(struct dma_chan *chan)
 {
 	struct sio_chan *siochan = to_sio_chan(chan);
 	unsigned long flags;
+	bool put_pm;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
+	if (READ_ONCE(siochan->host->removing)) {
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		return;
+	}
 	vchan_issue_pending(&siochan->vc);
-	sio_update_current_tx_locked(siochan);
+	if (!siochan->current_tx && vchan_next_desc(&siochan->vc)) {
+		int ret = sio_try_get_tx_pm_locked(siochan);
+
+		if (ret > 0)
+			sio_update_current_tx_locked(siochan);
+		else if (ret == 0)
+			schedule_work(&siochan->issue_wq);
+		else
+			sio_abort_issued_locked(siochan);
+	}
+	put_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	sio_put_tx_pm(siochan, put_pm);
 }
 
 static int sio_terminate_all(struct dma_chan *chan)
@@ -1180,6 +1591,7 @@ static int sio_terminate_all(struct dma_chan *chan)
 	struct sio_chan *siochan = to_sio_chan(chan);
 	struct sio_tx *tx;
 	unsigned long flags;
+	bool put_pm;
 	LIST_HEAD(to_free);
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
@@ -1211,18 +1623,188 @@ static int sio_terminate_all(struct dma_chan *chan)
 		}
 	}
 	vchan_get_all_descriptors(&siochan->vc, &to_free);
+	put_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
+	sio_put_tx_pm(siochan, put_pm);
 	vchan_dma_desc_free_list(&siochan->vc, &to_free);
 
 	return 0;
 }
 
+/* No descriptor of tx, ended, is in flight or waits for its ISSUE's ACK. */
+static bool sio_tx_drained_locked(struct sio_chan *siochan, struct sio_tx *tx)
+{
+	if (siochan->ring)
+		return sio_tx_quiet_locked(siochan, tx);
+	return !tx->ninflight && !tx->nlate && !siochan->pending;
+}
+
+static bool sio_tx_drained(struct sio_chan *siochan, struct sio_tx *tx)
+{
+	unsigned long flags;
+	bool drained;
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	drained = sio_tx_drained_locked(siochan, tx);
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	return drained;
+}
+
+/*
+ * 1 on ACK, 0 on NACK, -ESHUTDOWN if the firmware crashed, other negative
+ * values without an answer
+ */
+static int sio_call_terminate(struct sio_chan *siochan)
+{
+	struct sio_data *sio = siochan->host;
+
+	if (apple_rtkit_is_crashed(sio->rtk))
+		return -ESHUTDOWN;
+	return sio_call(sio, FIELD_PREP(SIOMSG_EP, siochan->no) |
+			     FIELD_PREP(SIOMSG_TYPE, MSG_TERMINATE));
+}
+
+/*
+ * Whether the firmware no longer reads the descriptors of tx, the channel's
+ * current transfer, ended:
+ * - it acknowledged a TERMINATE, after which nothing it holds is played (as
+ *   in sio_stop_quiet());
+ * - it reported all of them;
+ * - or it crashed, and issues nothing more: the DMA it had started is done
+ *   once the descriptors had SIO_DRAIN_TIMEOUT_MS to drain.
+ * A TERMINATE refused or not answered is sent again once the descriptors had
+ * SIO_DRAIN_TIMEOUT_MS to drain, SIO_TERMINATE_TRIES times in all. Failures
+ * are logged if report.
+ */
+static bool sio_stop_tx(struct sio_chan *siochan, struct sio_tx *tx,
+			int (*terminate)(struct sio_chan *), bool report)
+{
+	struct device *dev = siochan->host->dev;
+	unsigned long timeout = msecs_to_jiffies(SIO_DRAIN_TIMEOUT_MS);
+	int i, ret;
+
+	for (i = 0; i < SIO_TERMINATE_TRIES; i++) {
+		ret = terminate(siochan);
+		if (ret == 1) {
+			if (!wait_for_completion_timeout(&tx->done, timeout))
+				dev_err(dev, "terminate descriptor wait timed out\n");
+			return true;
+		}
+		if (ret == -ESHUTDOWN) {
+			wait_event_timeout(siochan->drained, sio_tx_drained(siochan, tx), timeout);
+			return true;
+		}
+		if (report && ret < 0)
+			dev_err(dev, "terminate call on chan %d failed: %d\n", siochan->no, ret);
+		if (wait_event_timeout(siochan->drained, sio_tx_drained(siochan, tx), timeout))
+			return true;
+		if (report)
+			dev_err(dev, "chan %d: TERMINATE %s and descriptors still in flight\n",
+				siochan->no, ret ? "not answered" : "refused");
+	}
+	return false;
+}
+
+/*
+ * Frees tx, ended, once the firmware no longer reads it, and starts the next
+ * transfer. With no firmware to start it on (removal, or stopped), the issued
+ * descriptors are aborted instead of stranded. The channel's runtime PM
+ * reference goes with its last transfer.
+ */
+static void sio_release_tx(struct sio_chan *siochan, struct sio_tx *tx)
+{
+	struct sio_data *sio = siochan->host;
+	unsigned long flags;
+	bool put_tx_pm;
+
+	tasklet_kill(&siochan->vc.task);
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	WARN_ON(siochan->current_tx != tx);
+	siochan->current_tx = NULL;
+	siochan->quarantined = false;
+	sio_scrub_locked(siochan, tx);
+	sio_update_current_tx_locked(siochan);
+	if (!siochan->current_tx &&
+	    (READ_ONCE(sio->removing) || !sio_firmware_active(sio)))
+		sio_abort_issued_locked(siochan);
+	sio_ring_leave_locked(siochan);
+	put_tx_pm = sio_take_tx_pm_put_locked(siochan);
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	sio_put_tx_pm(siochan, put_tx_pm);
+	sio_tx_free(&tx->vd);
+}
+
+/*
+ * Ends tx, the channel's current transfer: freed once stopped, else held, its
+ * descriptors and the channel kept, for sio_synchronize() to stop.
+ */
+static void sio_end_tx(struct sio_chan *siochan, struct sio_tx *tx,
+		       int (*terminate)(struct sio_chan *))
+{
+	unsigned long flags;
+
+	if (sio_stop_tx(siochan, tx, terminate, true)) {
+		sio_release_tx(siochan, tx);
+		return;
+	}
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	siochan->quarantined = true;
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+	dev_err(siochan->host->dev,
+		"chan %d: not stopped, its transfer keeps its descriptors and the channel is held\n",
+		siochan->no);
+	/* No callback of the ended transfer runs after this. */
+	tasklet_kill(&siochan->vc.task);
+}
+
+/*
+ * Whether the channel holds no transfer, after freeing a held one once the
+ * firmware stopped it. A client that frees the buffer next relies on that:
+ * until then TERMINATE is sent again, and this does not return. Bounded, for a
+ * client that keeps its buffer, the channel is stopped once more at most, and
+ * a transfer still not stopped stays held.
+ */
+static bool sio_stop_held(struct sio_chan *siochan, int (*terminate)(struct sio_chan *),
+			  bool bounded)
+{
+	unsigned long flags;
+	unsigned int round;
+	struct sio_tx *tx;
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	tx = siochan->quarantined ? siochan->current_tx : NULL;
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+	if (!tx)
+		return true;
+
+	for (round = 0; ; round++) {
+		bool report = !(round % SIO_HELD_REPORT_ROUNDS);
+
+		if (sio_stop_tx(siochan, tx, terminate, report))
+			break;
+		if (bounded)
+			return false;
+		if (report)
+			dev_err(siochan->host->dev,
+				"chan %d: still not stopped, its buffer is kept until it is\n",
+				siochan->no);
+	}
+	sio_release_tx(siochan, tx);
+	return true;
+}
+
 static void sio_terminate_work(struct work_struct *wq)
 {
 	struct sio_chan *siochan = container_of(wq, struct sio_chan, terminate_wq);
+	struct sio_data *sio = siochan->host;
 	struct sio_tx *tx;
 	unsigned long flags;
+	bool resumed;
 	int ret;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
@@ -1232,27 +1814,32 @@ static void sio_terminate_work(struct work_struct *wq)
 	if (WARN_ON(!tx))
 		return;
 
-	ret = sio_call(siochan->host, FIELD_PREP(SIOMSG_EP, siochan->no) |
-				      FIELD_PREP(SIOMSG_TYPE, MSG_TERMINATE));
-	if (ret < 0)
-		dev_err(siochan->host->dev, "terminate call on chan %d failed: %d\n",
+	/*
+	 * TERMINATE needs the firmware up. If it cannot be resumed, sio_end_tx()
+	 * still frees tx only once the firmware is known to have stopped reading
+	 * it, and otherwise holds it with the channel.
+	 */
+	ret = pm_runtime_resume_and_get(sio->dev);
+	resumed = ret >= 0;
+	if (!resumed)
+		dev_err(sio->dev, "runtime resume before terminate on chan %d failed: %d\n",
 			siochan->no, ret);
 
-	ret = wait_for_completion_timeout(&tx->done, msecs_to_jiffies(500));
-	if (!ret)
-		dev_err(siochan->host->dev, "terminate descriptor wait timed out\n");
-
-	tasklet_kill(&siochan->vc.task);
+	sio_end_tx(siochan, tx, sio_call_terminate);
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	WARN_ON(siochan->current_tx != tx);
-	siochan->current_tx = NULL;
-	sio_scrub_locked(siochan, tx);
-	sio_update_current_tx_locked(siochan);
-	sio_ring_leave_locked(siochan);
+	/* A next transfer started without its own reference takes this one. */
+	if (resumed && siochan->current_tx && !siochan->tx_rpm_held &&
+	    IS_ENABLED(CONFIG_PM)) {
+		siochan->tx_rpm_held = true;
+		resumed = false;
+	}
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
-	sio_tx_free(&tx->vd);
+	if (resumed) {
+		pm_runtime_mark_last_busy(sio->dev);
+		pm_runtime_put_autosuspend(sio->dev);
+	}
 }
 
 static bool sio_drained(struct sio_chan *siochan)
@@ -1286,37 +1873,51 @@ static bool sio_ring_empty(struct sio_chan *siochan)
  * that acknowledged TERMINATE and still reports nothing is resynced: its ring
  * is emptied, as nothing it holds is played any more. A channel that refused
  * TERMINATE or did not answer cannot be known to have stopped: -EIO, and its
- * transfers stay as they are. Then the current or idle transfer is issued
- * again.
+ * transfers stay as they are. A crashed firmware issues nothing more, and is
+ * taken as stopped once the ring had SIO_DRAIN_TIMEOUT_MS to drain (as in
+ * sio_stop_tx()). Then the current or idle transfer is issued again. Failures
+ * are logged if report.
  */
-static int sio_stop_quiet(struct sio_chan *siochan)
+static int sio_stop_quiet(struct sio_chan *siochan, int (*terminate)(struct sio_chan *),
+			  bool report)
 {
 	struct device *dev = siochan->host->dev;
 	unsigned long flags;
 	struct sio_tx *tx;
 	unsigned int i;
+	bool put_tx_pm;
+	bool stopped;
 	int ret;
 
-	dev_err(dev, "chan %d: issued descriptors did not complete, stopping it\n", siochan->no);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		if (report)
+			dev_err(dev, "chan %d: runtime resume before stop failed: %d\n",
+				siochan->no, ret);
+		return ret;
+	}
+
+	if (report)
+		dev_err(dev, "chan %d: issued descriptors did not complete, stopping it\n",
+			siochan->no);
 	spin_lock_irqsave(&siochan->vc.lock, flags);
 	siochan->stopping = true;
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
-	/* 1 on ACK, 0 on NACK, negative without an answer */
-	ret = sio_call(siochan->host, FIELD_PREP(SIOMSG_EP, siochan->no) |
-				      FIELD_PREP(SIOMSG_TYPE, MSG_TERMINATE));
-	if (ret == 1)
+	ret = terminate(siochan);
+	stopped = ret == 1 || ret == -ESHUTDOWN;
+	if (stopped)
 		wait_event_timeout(siochan->drained, sio_ring_empty(siochan),
-				   msecs_to_jiffies(500));
-	else if (!ret)
+				   msecs_to_jiffies(SIO_DRAIN_TIMEOUT_MS));
+	else if (report && !ret)
 		dev_err(dev, "chan %d: TERMINATE refused, its buffers may still be read\n",
 			siochan->no);
-	else
+	else if (report)
 		dev_err(dev, "chan %d: not stopped (%d), its buffers may still be read\n",
 			siochan->no, ret);
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	if (ret == 1 && (siochan->nissued || siochan->issuing)) {
+	if (stopped && (siochan->nissued || siochan->issuing)) {
 		dev_err(dev, "chan %d: stopped with %u descriptors unreported, ring reset\n",
 			siochan->no, siochan->nissued);
 		for (i = 0; i < siochan->nissued; i++) {
@@ -1328,16 +1929,22 @@ static int sio_stop_quiet(struct sio_chan *siochan)
 		siochan->issuing = false;
 		siochan->issued_head = 0;
 	}
-	if (ret == 1) {
+	if (stopped) {
 		list_splice_tail_init(&siochan->retired, &siochan->dead);
 		if (siochan->idle && siochan->idle->terminated)
 			complete(&siochan->idle->done);
 	}
 	siochan->stopping = false;
 	sio_fill_in_locked(siochan);
+	sio_ring_leave_locked(siochan);
+	put_tx_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
-	return ret == 1 ? 0 : -EIO;
+	sio_put_tx_pm(siochan, put_tx_pm);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return stopped ? 0 : -EIO;
 }
 
 /* Frees the ended transfers once no completion callback can still use them. */
@@ -1361,23 +1968,136 @@ static void sio_free_dead(struct sio_chan *siochan)
 	}
 }
 
+/*
+ * The ring accounting: whether the transfers retired completed their
+ * descriptors, or the channel was stopped. A client that frees their buffers
+ * next relies on that: until then TERMINATE is sent again, and this does not
+ * return. Bounded, the channel is stopped once at most, and the transfers that
+ * did not complete stay retired.
+ */
+static bool sio_wait_retired(struct sio_chan *siochan, int (*terminate)(struct sio_chan *),
+			     bool bounded)
+{
+	unsigned long timeout = msecs_to_jiffies(SIO_DRAIN_TIMEOUT_MS);
+	bool drained = true;
+	unsigned int round;
+
+	for (round = 0; !wait_event_timeout(siochan->drained, sio_drained(siochan), timeout);
+	     round++) {
+		bool report = !(round % SIO_HELD_REPORT_ROUNDS);
+
+		if (!sio_stop_quiet(siochan, terminate, report))
+			break;
+		if (bounded) {
+			drained = false;
+			break;
+		}
+		if (report)
+			dev_err(siochan->host->dev,
+				"chan %d: still not stopped, its ended transfers' buffers are kept until it is\n",
+				siochan->no);
+	}
+	/* No callback of an ended transfer runs after this. */
+	tasklet_kill(&siochan->vc.task);
+	return drained;
+}
+
+/*
+ * Takes the channel's sync_lock. Bounded, it waits as long as a synchronize of
+ * a channel that stops takes, and fails if the lock is still held: by a
+ * synchronize waiting for a channel that does not stop.
+ */
+static bool sio_sync_lock(struct sio_chan *siochan, bool bounded)
+{
+	if (!bounded) {
+		mutex_lock(&siochan->sync_lock);
+		return true;
+	}
+	return wait_event_timeout(siochan->sync_wait, mutex_trylock(&siochan->sync_lock),
+				  msecs_to_jiffies(SIO_SYNC_LOCK_TIMEOUT_MS));
+}
+
+static void sio_sync_unlock(struct sio_chan *siochan)
+{
+	mutex_unlock(&siochan->sync_lock);
+	wake_up(&siochan->sync_wait);
+}
+
+/*
+ * Frees the transfers the channel ended once the firmware no longer reads
+ * their buffers: 0, or bounded, -EBUSY with some still held. The channel then
+ * stays busy, and a system sleep is refused (sio_suspend_late()).
+ */
+static int sio_sync(struct sio_chan *siochan, int (*terminate)(struct sio_chan *), bool bounded)
+{
+	int ret = 0;
+
+	if (!sio_sync_lock(siochan, bounded))
+		return -EBUSY;
+	/* A deferred issue may start a transfer: settle it before ending any. */
+	flush_work(&siochan->issue_wq);
+	flush_work(&siochan->terminate_wq);
+	if (!sio_stop_held(siochan, terminate, bounded))
+		ret = -EBUSY;
+	if (READ_ONCE(siochan->ring) && !sio_wait_retired(siochan, terminate, bounded))
+		ret = -EBUSY;
+	/*
+	 * Descriptors aborted without a transfer to end (a failed resume, or
+	 * removal) completed through the tasklet: their callbacks are done too.
+	 */
+	tasklet_kill(&siochan->vc.task);
+	sio_free_dead(siochan);
+	sio_sync_unlock(siochan);
+
+	return ret;
+}
+
+/*
+ * The client may free its buffers on return: this waits until the firmware
+ * stopped reading them. Only from a system sleep's prepare to its complete,
+ * with tasks frozen, where streams are suspended and nothing is freed, is it
+ * bounded, and the sleep refused instead (sio_pm_prepare()).
+ */
+static int sio_synchronize_chan(struct sio_chan *siochan, int (*terminate)(struct sio_chan *))
+{
+	return sio_sync(siochan, terminate, READ_ONCE(siochan->host->sleeping));
+}
+
 static void sio_synchronize(struct dma_chan *chan)
 {
-	struct sio_chan *siochan = to_sio_chan(chan);
+	sio_synchronize_chan(to_sio_chan(chan), sio_call_terminate);
+}
 
-	flush_work(&siochan->terminate_wq);
-	if (READ_ONCE(siochan->ring)) {
-		/* The caller frees the buffer on return; nothing can stop that. */
-		if (!wait_event_timeout(siochan->drained, sio_drained(siochan),
-					msecs_to_jiffies(500)) &&
-		    sio_stop_quiet(siochan))
-			dev_WARN_ONCE(siochan->host->dev, 1,
-				      "chan %d: synchronized without being stopped\n",
-				      siochan->no);
-		/* No callback of an ended transfer runs after this. */
-		tasklet_kill(&siochan->vc.task);
+/* See include/linux/dma/apple-sio.h */
+int apple_sio_synchronize_bounded(struct dma_chan *chan)
+{
+	if (chan->device->device_synchronize != sio_synchronize) {
+		dmaengine_synchronize(chan);
+		return 0;
 	}
-	sio_free_dead(siochan);
+	return sio_sync(to_sio_chan(chan), sio_call_terminate, true);
+}
+EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
+
+/*
+ * A system sleep's prepare runs with tasks frozen, and the SIO's before that
+ * of its DMA clients, which its device links order after it: a client that
+ * synchronizes from its own prepare on, until the SIO's complete, suspends
+ * streams and keeps their buffers.
+ */
+static __maybe_unused int sio_pm_prepare(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	WRITE_ONCE(sio->sleeping, true);
+	return 0;
+}
+
+static __maybe_unused void sio_pm_complete(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	WRITE_ONCE(sio->sleeping, false);
 }
 
 /*
@@ -1388,7 +2108,7 @@ static int sio_clear_idle(struct sio_chan *siochan)
 {
 	struct sio_tx *idle;
 	unsigned long flags;
-	bool quiet, stop;
+	bool quiet, stop, put_tx_pm;
 	int ret;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
@@ -1411,7 +2131,7 @@ static int sio_clear_idle(struct sio_chan *siochan)
 				siochan->no, ret);
 	}
 	if (!quiet && !wait_for_completion_timeout(&idle->done, msecs_to_jiffies(500))) {
-		ret = sio_stop_quiet(siochan);
+		ret = sio_stop_quiet(siochan, sio_call_terminate, true);
 		if (ret)
 			return ret;
 	}
@@ -1420,16 +2140,22 @@ static int sio_clear_idle(struct sio_chan *siochan)
 	siochan->idle = NULL;
 	sio_scrub_locked(siochan, idle);
 	sio_ring_leave_locked(siochan);
+	put_tx_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
 	sio_tx_free(&idle->vd);
 	sio_free_dead(siochan);
+
+	sio_put_tx_pm(siochan, put_tx_pm);
+	pm_runtime_mark_last_busy(siochan->host->dev);
+	pm_runtime_put_autosuspend(siochan->host->dev);
 	return 0;
 }
 
 /* See struct apple_sio_idle */
 static int sio_set_idle(struct sio_chan *siochan, const struct apple_sio_idle *config)
 {
+	struct device *dev = siochan->host->dev;
 	struct sio_tx *idle;
 	unsigned long flags;
 	int ret;
@@ -1443,12 +2169,21 @@ static int sio_set_idle(struct sio_chan *siochan, const struct apple_sio_idle *c
 	if (!idle)
 		return -ENOMEM;
 
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		sio_tx_free(&idle->vd);
+		return ret;
+	}
+
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	ret = siochan->idle ? -EBUSY : 0;
+	ret = READ_ONCE(siochan->host->rtk_unavailable) ? -EIO :
+	      (siochan->idle ? -EBUSY : 0);
 	if (!ret && !siochan->ring)
 		ret = sio_ring_enter_locked(siochan);
 	if (ret) {
 		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
 		sio_tx_free(&idle->vd);
 		return ret;
 	}
@@ -1461,10 +2196,21 @@ static int sio_set_idle(struct sio_chan *siochan, const struct apple_sio_idle *c
 
 static void sio_free_chan_resources(struct dma_chan *chan)
 {
+	struct sio_chan *siochan = to_sio_chan(chan);
+	unsigned long flags;
+
 	sio_terminate_all(chan);
 	sio_synchronize(chan);
-	sio_clear_idle(to_sio_chan(chan));
-	vchan_free_chan_resources(&to_sio_chan(chan)->vc);
+	sio_sync_lock(siochan, false);
+	sio_clear_idle(siochan);
+	sio_sync_unlock(siochan);
+
+	spin_lock_irqsave(&siochan->vc.lock, flags);
+	memset(siochan->error_cookies, 0, sizeof(siochan->error_cookies));
+	siochan->error_head = 0;
+	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	vchan_free_chan_resources(&siochan->vc);
 }
 
 static struct dma_chan *sio_dma_of_xlate(struct of_phandle_args *dma_spec,
@@ -1495,9 +2241,16 @@ static void sio_old_report_locked(struct sio_chan *siochan)
 		return;
 	if (tx->ninflight)
 		tx->ninflight--;
-	vchan_cyclic_callback(&tx->vd);
+	else if (tx->nlate)
+		tx->nlate--;
+	/* An ended transfer's client is not called back, as in the ring accounting. */
+	if (!tx->terminated)
+		vchan_cyclic_callback(&tx->vd);
 	if (!sio_fill_in_locked(siochan) && !tx->ninflight)
 		complete(&tx->done);
+	/* sio_stop_tx() */
+	if (tx->terminated)
+		wake_up(&siochan->drained);
 }
 
 /* The ring accounting: the oldest issued descriptor completed. */
@@ -1535,13 +2288,17 @@ static void sio_ring_report_locked(struct sio_chan *siochan)
 static void sio_process_report(struct sio_chan *siochan)
 {
 	unsigned long flags;
+	bool put_pm;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
 	if (siochan->ring)
 		sio_ring_report_locked(siochan);
 	else
 		sio_old_report_locked(siochan);
+	put_pm = sio_take_tx_pm_put_locked(siochan);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
+
+	sio_put_tx_pm(siochan, put_pm);
 }
 
 /*
@@ -1554,10 +2311,80 @@ static bool sio_tag_outstanding(struct sio_data *sio, u8 tag)
 	return tag && tag < SIO_NTAGS && test_bit(tag, sio->tags.allocated);
 }
 
+/*
+ * A reply answers the request of its tag only if it names the request's
+ * endpoint, and is STARTED for a START, an ACK for any other request, or a
+ * NACK, which refuses any.
+ */
+static bool sio_reply_answers(struct sio_tagdata *tags, u8 tag, u8 type, u8 sioep)
+{
+	if (sioep != tags->ep[tag])
+		return false;
+	if (type == MSG_NACK)
+		return true;
+	return (type == MSG_STARTED) == tags->start[tag];
+}
+
+/*
+ * An ACK, NACK or STARTED. One that does not answer the request of its tag
+ * is dropped, and the tag stays with that request. The reply of a call that
+ * timed out frees its tag, and nothing else.
+ */
+static void sio_recv_reply(struct sio_data *sio, u8 type, u8 tag, u8 sioep, u32 data)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	sio_ack_callback callback = NULL;
+	bool atomic = false, late = false;
+	void *cookie = NULL;
+	unsigned long flags;
+	u8 req_ep;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	if (!sio_tag_outstanding(sio, tag)) {
+		spin_unlock_irqrestore(&tags->lock, flags);
+		dev_warn_ratelimited(sio->dev, "ack for tag %u, which is not outstanding\n", tag);
+		return;
+	}
+	if (!sio_reply_answers(tags, tag, type, sioep)) {
+		req_ep = tags->ep[tag];
+		spin_unlock_irqrestore(&tags->lock, flags);
+		dev_warn_ratelimited(sio->dev,
+				     "reply %#x for tag %u on endpoint %u does not answer its request on endpoint %u, dropped\n",
+				     type, tag, sioep, req_ep);
+		return;
+	}
+
+	if (type == MSG_STARTED)
+		sio->protocol = data;
+	if (test_bit(tag, tags->stale)) {
+		late = true;
+		sio_free_tag_locked(sio, tag);
+	} else if (tags->atomic[tag]) {
+		atomic = true;
+		callback = tags->ack_callback[tag];
+		cookie = tags->cookie[tag];
+		sio_free_tag_locked(sio, tag);
+	} else {
+		tags->acked[tag] = type != MSG_NACK;
+		complete(&tags->completions[tag]);
+	}
+	spin_unlock_irqrestore(&tags->lock, flags);
+
+	if (type == MSG_STARTED)
+		dev_info(sio->dev, "SIO protocol v%u\n", data);
+	if (late)
+		dev_warn_ratelimited(sio->dev, "reply for tag %u after its call timed out, tag freed\n",
+				     tag);
+	/* The callback may issue again, which takes a tag: it runs unlocked. */
+	if (callback)
+		callback(&sio->channels[sioep], cookie, type != MSG_NACK);
+	if (atomic && type == MSG_NACK)
+		dev_err(sio->dev, "got a NACK on channel %d\n", sioep);
+}
+
 static void sio_recv_msg(void *cookie, u8 ep, u64 msg)
 {
 	struct sio_data *sio = cookie;
-	struct sio_tagdata *tags = &sio->tags;
 	u32 data;
 	u8 type, tag, sioep;
 
@@ -1572,36 +2399,9 @@ static void sio_recv_msg(void *cookie, u8 ep, u64 msg)
 
 	switch (type) {
 	case MSG_STARTED:
-		sio->protocol = data;
-		dev_info(sio->dev, "SIO protocol v%u\n", data);
-		type = MSG_ACK; /* Pretend this is an ACK */
-		fallthrough;
 	case MSG_ACK:
 	case MSG_NACK:
-		if (!sio_tag_outstanding(sio, tag)) {
-			dev_warn_ratelimited(sio->dev,
-					     "ack for tag %u, which is not outstanding\n",
-					     tag);
-			break;
-		}
-
-		if (tags->atomic[tag]) {
-			sio_ack_callback callback = tags->ack_callback[tag];
-
-			if (callback && sioep >= sio->nchannels)
-				dev_warn_ratelimited(sio->dev,
-						     "ack for channel %u of %d\n",
-						     sioep, sio->nchannels);
-			else if (callback)
-				callback(&sio->channels[sioep],
-					 tags->cookie[tag], type == MSG_ACK);
-			if (type == MSG_NACK)
-				dev_err(sio->dev, "got a NACK on channel %d\n", sioep);
-			sio_free_tag(sio, tag);
-		} else {
-			tags->acked[tag] = (type == MSG_ACK);
-			complete(&tags->completions[tag]);
-		}
+		sio_recv_reply(sio, type, tag, sioep, data);
 		break;
 
 	case MSG_REPORT:
@@ -1628,23 +2428,19 @@ unknown:
 static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 			    sio_ack_callback ack_callback, void *cookie)
 {
+	unsigned long generation;
 	int tag, ret;
 
-	tag = sio_alloc_tag(sio);
+	tag = sio_alloc_tag(sio, msg, atomic, ack_callback, cookie, &generation);
 	if (tag < 0)
 		return tag;
-
-	if (atomic)
-		sio_set_tag_atomic(sio, tag, ack_callback, cookie);
-	else
-		reinit_completion(&sio->tags.completions[tag]);
 
 	msg &= ~SIOMSG_TAG;
 	msg |= FIELD_PREP(SIOMSG_TAG, tag);
 	ret = apple_rtkit_send_message(sio->rtk, EP_SIO, msg, NULL,
 				       atomic);
 	if (ret < 0) {
-		sio_free_tag(sio, tag);
+		sio_cancel_tag(sio, tag, generation);
 		return ret;
 	}
 
@@ -1663,24 +2459,47 @@ static int sio_send_siomsg_atomic(struct sio_data *sio, u64 msg,
 	return _sio_send_siomsg(sio, msg, true, ack_callback, cookie);
 }
 
+/*
+ * The answer of a call once its wait ended, answered if the wait saw the
+ * reply: 1 on ACK, 0 on NACK. A call still unanswered keeps its tag, as its
+ * reply would otherwise be taken for that of the tag's next request: -ETIME.
+ */
+static int sio_call_result(struct sio_data *sio, int tag, bool answered)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	/* A reply between the timeout and the lock still answers the call. */
+	if (!answered && !try_wait_for_completion(&tags->completions[tag])) {
+		__set_bit(tag, tags->stale);
+		tags->nstale++;
+		spin_unlock_irqrestore(&tags->lock, flags);
+		return -ETIME;
+	}
+
+	ret = tags->acked[tag];
+	sio_free_tag_locked(sio, tag);
+	spin_unlock_irqrestore(&tags->lock, flags);
+
+	return ret;
+}
+
 static int sio_call(struct sio_data *sio, u64 msg)
 {
+	unsigned long left;
 	int tag, ret;
 
 	tag = sio_send_siomsg(sio, msg);
 	if (tag < 0)
 		return tag;
 
-	ret = wait_for_completion_timeout(&sio->tags.completions[tag],
-					  msecs_to_jiffies(SIO_CALL_TIMEOUT_MS));
-	if (!ret) {
-		dev_warn(sio->dev, "call %8llx timed out\n", msg);
-		sio_free_tag(sio, tag);
-		return -ETIME;
-	}
-
-	ret = sio->tags.acked[tag];
-	sio_free_tag(sio, tag);
+	left = wait_for_completion_timeout(&sio->tags.completions[tag],
+					   msecs_to_jiffies(SIO_CALL_TIMEOUT_MS));
+	ret = sio_call_result(sio, tag, left);
+	if (ret == -ETIME)
+		dev_warn(sio->dev, "call %8llx timed out, tag %d held for its reply\n", msg, tag);
 
 	return ret;
 }
@@ -1716,7 +2535,12 @@ static int sio_device_config(struct dma_chan *chan,
 	if (config->peripheral_config) {
 		if (config->peripheral_size != sizeof(struct apple_sio_idle))
 			return -EINVAL;
-		return sio_set_idle(siochan, config->peripheral_config);
+		/* Its client may hold a lock a display's unplug takes: bounded */
+		if (!sio_sync_lock(siochan, true))
+			return -EBUSY;
+		ret = sio_set_idle(siochan, config->peripheral_config);
+		sio_sync_unlock(siochan);
+		return ret;
 	}
 
 	switch (is_tx ? config->dst_addr_width : config->src_addr_width) {
@@ -1770,6 +2594,15 @@ static int sio_device_config(struct dma_chan *chan,
 	if (siochan->configured && memcmp(&siochan->cfg, &cfg, sizeof(cfg)))
 		return -EBUSY;
 
+	ret = pm_runtime_resume_and_get(sio->dev);
+	if (ret < 0)
+		return ret;
+
+	if (READ_ONCE(sio->rtk_unavailable)) {
+		ret = -EIO;
+		goto out_rpm_put;
+	}
+
 	sio_write_config(sio->hw, cfg_shmem, &cfg);
 	dma_wmb();
 
@@ -1785,6 +2618,10 @@ static int sio_device_config(struct dma_chan *chan,
 		siochan->configured = true;
 		siochan->cfg = cfg;
 	}
+
+out_rpm_put:
+	pm_runtime_mark_last_busy(sio->dev);
+	pm_runtime_put_autosuspend(sio->dev);
 
 	return ret;
 }
@@ -1871,11 +2708,15 @@ static void sio_free_v9_shmem(void *data)
 	struct sio_data *sio = data;
 	int err;
 
-	/* An acknowledged shutdown must precede releasing firmware DMA targets. */
-	err = apple_rtkit_shutdown(sio->rtk);
-	if (err) {
-		dev_err(sio->dev, "SIO shutdown failed: %d; retaining DMA buffers\n", err);
+	if (sio->rtk_shutdown_failed)
 		return;
+	if (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped) {
+		/* An acknowledged shutdown must precede releasing firmware DMA targets. */
+		err = apple_rtkit_shutdown(sio->rtk);
+		if (err) {
+			dev_err(sio->dev, "SIO shutdown failed: %d; retaining DMA buffers\n", err);
+			return;
+		}
 	}
 	dma_free_coherent(sio->dev, sio->arrays->responses * sio->arrays->response_size,
 			  sio->responses, sio->responses_iova);
@@ -2036,13 +2877,28 @@ badprop:
 static int sio_commit_stop(void *data)
 {
 	struct sio_data *sio = data;
+	void __iomem *control = NULL;
 	unsigned int us;
 	int ret;
 
-	ret = apple_rtkit_sleep_idle_polled(sio->rtk, sio->base + REG_CPU_CONTROL, &us);
+	if (READ_ONCE(sio->rpm_stopped))
+		return 0;
+
+	if (!sio->hw->commit_no_cpu_down)
+		control = sio->base + REG_CPU_CONTROL;
+	ret = apple_rtkit_sleep_idle_polled(sio->rtk, control, &us);
 	apple_rtkit_mailbox_recv_off(sio->rtk);
+	if (sio->hw->commit_no_cpu_down)
+		apple_rtkit_mailbox_status(sio->rtk);
 
 	return ret;
+}
+
+/* T6030's firmware doesn't come back from a runtime suspend. */
+static bool sio_can_runtime_suspend(const struct sio_data *sio)
+{
+	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	       !sio->hw->commit_no_cpu_down;
 }
 
 static int sio_probe(struct platform_device *pdev)
@@ -2104,18 +2960,20 @@ static int sio_probe(struct platform_device *pdev)
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
 	err = devm_pm_runtime_enable(&pdev->dev);
-	if (err < 0)
-		return dev_err_probe(&pdev->dev, err,
-				     "pm_runtime_enable failed: %d\n", err);
+	if (err < 0) {
+		dev_err_probe(&pdev->dev, err, "pm_runtime_enable failed: %d\n", err);
+		goto err_rpm_put;
+	}
 
 	sio->rtk = devm_apple_rtkit_init(&pdev->dev, sio, NULL, 0, &sio_rtkit_ops);
 	if (IS_ERR(sio->rtk)) {
 		err = PTR_ERR(sio->rtk);
 		dev_err(&pdev->dev, "couldn't initialize rtkit\n");
-		goto rpm_put;
+		goto err_rpm_put;
 	}
-	for (i = 0; i < SIO_NTAGS; i++)
-		init_completion(&sio->tags.completions[i]);
+	if (hw->oslog_echo)
+		apple_rtkit_set_oslog_echo(sio->rtk, true);
+	sio_init_tags(sio);
 
 	dma = &sio->dma;
 	dma_cap_set(DMA_PRIVATE, dma->cap_mask);
@@ -2143,18 +3001,23 @@ static int sio_probe(struct platform_device *pdev)
 		siochan->host = sio;
 		siochan->no = i;
 		siochan->vc.desc_free = sio_tx_free;
+		INIT_WORK(&siochan->issue_wq, sio_issue_work);
 		INIT_WORK(&siochan->terminate_wq, sio_terminate_work);
 		INIT_LIST_HEAD(&siochan->retired);
 		INIT_LIST_HEAD(&siochan->dead);
 		init_waitqueue_head(&siochan->drained);
+		mutex_init(&siochan->sync_lock);
+		init_waitqueue_head(&siochan->sync_wait);
 		vchan_init(&siochan->vc, dma);
 	}
 
 	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
 
 	err = apple_rtkit_boot(sio->rtk);
-	if (err)
-		return dev_err_probe(&pdev->dev, err, "SIO did not boot\n");
+	if (err) {
+		dev_err_probe(&pdev->dev, err, "SIO did not boot\n");
+		goto err_rpm_put;
+	}
 
 	if (sio->firmware_only) {
 		dev_info(&pdev->dev, "firmware running, no DMA service\n");
@@ -2162,23 +3025,30 @@ static int sio_probe(struct platform_device *pdev)
 	}
 
 	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
-	if (err)
-		return dev_err_probe(&pdev->dev, err, "starting SIO endpoint\n");
+	if (err) {
+		dev_err_probe(&pdev->dev, err, "starting SIO endpoint\n");
+		goto err_rpm_put;
+	}
 
 	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
 	if (err < 1) {
 		if (err == 0)
 			err = -ENXIO;
-		return dev_err_probe(&pdev->dev, err, "starting SIO service\n");
+		dev_err_probe(&pdev->dev, err, "starting SIO service\n");
+		goto err_rpm_put;
 	}
-	if (hw->protocol && sio->protocol != hw->protocol)
-		return dev_err_probe(&pdev->dev, -ENODEV,
-				     "SIO firmware protocol %u, this SoC's is %u\n",
-				     sio->protocol, hw->protocol);
+	if (hw->protocol && sio->protocol != hw->protocol) {
+		err = dev_err_probe(&pdev->dev, -ENODEV,
+				    "SIO firmware protocol %u, this SoC's is %u\n",
+				    sio->protocol, hw->protocol);
+		goto err_rpm_put;
+	}
 
 	err = sio_send_dt_params(sio);
-	if (err < 0)
-		return dev_err_probe(&pdev->dev, err, "failed to send boot-up parameters\n");
+	if (err < 0) {
+		dev_err_probe(&pdev->dev, err, "failed to send boot-up parameters\n");
+		goto err_rpm_put;
+	}
 	if (sio->tables_mismatch) {
 		sio->firmware_only = true;
 		goto rpm_put;
@@ -2186,63 +3056,129 @@ static int sio_probe(struct platform_device *pdev)
 
 	err = sio_alloc_shmem(sio);
 	if (err < 0)
-		return err;
+		goto err_rpm_put;
 
 	if (hw->commit_stop) {
 		err = apple_sleep_coproc_register(&pdev->dev, sio->base, false, sio_commit_stop, sio);
-		if (err)
-			return dev_err_probe(&pdev->dev, err, "registering the sleep's stop\n");
+		if (err) {
+			dev_err_probe(&pdev->dev, err, "registering the sleep's stop\n");
+			goto err_rpm_put;
+		}
 		apple_sleep_coproc_set_early(&pdev->dev);
 	}
 
 	err = dma_async_device_register(&sio->dma);
-	if (err)
-		return dev_err_probe(&pdev->dev, err, "failed to register DMA device\n");
+	if (err) {
+		dev_err_probe(&pdev->dev, err, "failed to register DMA device\n");
+		goto err_unregister_coproc;
+	}
 
 	err = of_dma_controller_register(pdev->dev.of_node, sio_dma_of_xlate, sio);
 	if (err) {
 		dma_async_device_unregister(&sio->dma);
-		return dev_err_probe(&pdev->dev, err, "failed to register with OF\n");
+		dev_err_probe(&pdev->dev, err, "failed to register with OF\n");
+		goto err_unregister_coproc;
 	}
 
 rpm_put:
-	if (!err && hw->stop_at_commit)
-		sio->commit_registered = !apple_sleep_coproc_register(&pdev->dev, sio->base, false,
-								      sio_commit_stop, sio);
-	/*
-	 * One stopped by the sleep's commit runs until then: a runtime suspend would let its domain
-	 * go off under the firmware.
-	 */
-	if (!hw->commit_stop)
-		pm_runtime_put(&pdev->dev);
+	if (!err && hw->stop_at_commit) {
+		void __iomem *base = hw->commit_no_cpu_down ? NULL : sio->base;
 
+		sio->commit_registered = !apple_sleep_coproc_register(&pdev->dev,
+								      base,
+								      false, sio_commit_stop, sio);
+	}
+	/* Stop SIO before its PMP supplier at sleep commit when the profile requires it. */
+	if (sio->commit_registered && hw->commit_early)
+		apple_sleep_coproc_set_early(&pdev->dev);
+	/*
+	 * Firmware stopped at the sleep commit without runtime PM stays active
+	 * at runtime so its domain cannot power down under live firmware.
+	 */
+	if (sio_can_runtime_suspend(sio)) {
+		pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
+		pm_runtime_use_autosuspend(&pdev->dev);
+		pm_runtime_mark_last_busy(&pdev->dev);
+		pm_runtime_put_autosuspend(&pdev->dev);
+	}
+
+	return 0;
+
+err_unregister_coproc:
+	if (hw->commit_stop)
+		apple_sleep_coproc_unregister(&pdev->dev);
+err_rpm_put:
+	pm_runtime_put_noidle(&pdev->dev);
 	return err;
 }
 
 static void sio_remove(struct platform_device *pdev)
 {
 	struct sio_data *sio = platform_get_drvdata(pdev);
+	int i;
 
+	WRITE_ONCE(sio->removing, true);
+	for (i = 0; i < sio->nchannels; i++) {
+		struct sio_chan *siochan = &sio->channels[i];
+		unsigned long flags;
+		bool put_pm;
+
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		cancel_work_sync(&siochan->issue_wq);
+		flush_work(&siochan->terminate_wq);
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		if (!siochan->current_tx)
+			sio_abort_issued_locked(siochan);
+		put_pm = sio_take_tx_pm_put_locked(siochan);
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		sio_put_tx_pm(siochan, put_pm);
+		tasklet_kill(&siochan->vc.task);
+	}
 	if (sio->commit_registered || sio->hw->commit_stop)
 		apple_sleep_coproc_unregister(&pdev->dev);
-	if (sio->firmware_only)
-		return;
+	if (!sio->firmware_only) {
+		of_dma_controller_free(pdev->dev.of_node);
+		dma_async_device_unregister(&sio->dma);
+	}
+	/* Quiesce terminate producers before runtime PM and RTKit teardown. */
+	for (i = 0; i < sio->nchannels; i++)
+		flush_work(&sio->channels[i].terminate_wq);
+	if (sio_can_runtime_suspend(sio)) {
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+		pm_runtime_barrier(&pdev->dev);
+	} else {
+		pm_runtime_put_noidle(&pdev->dev);
+	}
+	/* Quiesce RTKit report producers before the final drain and tasklet kill. */
+	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep)) {
+		if (sio->arrays) {
+			int err = apple_rtkit_shutdown(sio->rtk);
 
-	of_dma_controller_free(pdev->dev.of_node);
-	dma_async_device_unregister(&sio->dma);
-}
+			if (err) {
+				dev_err(sio->dev,
+					"SIO shutdown failed: %d; retaining DMA buffers\n",
+					err);
+				sio->rtk_shutdown_failed = true;
+			} else {
+				sio->rtk_stopped = true;
+			}
+		}
+		apple_rtkit_mailbox_off(sio->rtk);
+	}
+	for (i = 0; i < sio->nchannels; i++) {
+		struct sio_chan *siochan = &sio->channels[i];
+		unsigned long flags;
+		bool put_pm;
 
-static __maybe_unused int sio_suspend(struct device *dev)
-{
-	/*
-	 * TODO: SIO coproc sleep state
-	 */
-	return 0;
-}
-
-static __maybe_unused int sio_resume(struct device *dev)
-{
-	return 0;
+		spin_lock_irqsave(&siochan->vc.lock, flags);
+		if (!siochan->current_tx)
+			sio_abort_issued_locked(siochan);
+		put_pm = sio_take_tx_pm_put_locked(siochan);
+		spin_unlock_irqrestore(&siochan->vc.lock, flags);
+		sio_put_tx_pm(siochan, put_pm);
+		tasklet_kill(&siochan->vc.task);
+	}
 }
 
 /* A channel with a transfer can't be carried through a firmware restart. */
@@ -2252,25 +3188,131 @@ static bool sio_chan_busy(struct sio_chan *siochan)
 	bool busy;
 
 	spin_lock_irqsave(&siochan->vc.lock, flags);
-	busy = siochan->current_tx || siochan->idle || siochan->ring;
+	busy = siochan->current_tx || siochan->idle || siochan->ring ||
+	       siochan->pending || siochan->tx_rpm_held ||
+	       !list_empty(&siochan->vc.desc_issued);
 	spin_unlock_irqrestore(&siochan->vc.lock, flags);
 
 	return busy;
 }
 
-/* One stopped in the commit stays up through the system suspend. */
+static __maybe_unused void sio_halt_cpu(struct sio_data *sio)
+{
+	apple_rtkit_mailbox_off(sio->rtk);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+}
+
+/*
+ * Whether a tag still waits for its reply. One kept for a call that timed out
+ * (stale) does not: runtime suspend stops the firmware, and its resume
+ * restarts it from reset, after which no late reply comes.
+ */
+static bool sio_tags_live(struct sio_data *sio)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	unsigned long flags;
+	bool live;
+
+	spin_lock_irqsave(&tags->lock, flags);
+	live = !bitmap_subset(tags->allocated, tags->stale, SIO_NTAGS);
+	spin_unlock_irqrestore(&tags->lock, flags);
+
+	return live;
+}
+
+static __maybe_unused int sio_suspend(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped)
+		return 0;
+	if (READ_ONCE(sio->removing))
+		return -EBUSY;
+
+	for (i = 0; i < sio->nchannels; i++) {
+		if (sio_chan_busy(&sio->channels[i]))
+			return -EBUSY;
+	}
+	if (sio_tags_live(sio))
+		return -EBUSY;
+
+	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
+	if (ret) {
+		dev_err(dev, "firmware did not stop for runtime suspend: %d\n", ret);
+		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
+			dev_err(dev, "firmware did not come back\n");
+			/*
+			 * Runtime PM returns dev to RPM_ACTIVE on suspend error:
+			 * keep admission closed until RTKit restarts cleanly.
+			 */
+			WRITE_ONCE(sio->rtk_unavailable, true);
+		}
+		return ret;
+	}
+	WRITE_ONCE(sio->rpm_stopped, true);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_quiesced(dev);
+
+	return 0;
+}
+
+static __maybe_unused int sio_resume(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->rtk_unavailable))
+		return 0;
+
+	/*
+	 * A sibling domain (for example SPI or audio) can keep SIO's shared
+	 * power switch up across runtime suspend, leaving the idled firmware
+	 * in place where power_cycled_return() would time out after 1 s.
+	 * Pulse the PMGR engine reset first when available so resume finishes
+	 * cleanly regardless of whether the domain power-cycled.
+	 */
+	ret = apple_sleep_engine_reset(dev);
+	if (ret && ret != -ENODEV && ret != -EOPNOTSUPP) {
+		dev_err(dev, "engine reset before runtime resume failed: %d\n", ret);
+		return ret;
+	}
+	ret = apple_rtkit_power_cycled_return(sio->rtk, sio->base + REG_CPU_CONTROL);
+	if (ret) {
+		sio_halt_cpu(sio);
+		dev_err(dev, "firmware did not come back from runtime suspend: %d\n", ret);
+		return ret;
+	}
+	/* Restarted from reset: no late reply comes for a timed-out call. */
+	sio_release_stale(sio);
+	WRITE_ONCE(sio->rpm_stopped, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_ready(dev, false);
+
+	return 0;
+}
+
+/* One stopped at the sleep commit stays up through system suspend if active. */
 static __maybe_unused int sio_system_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
-	return sio->hw->commit_stop ? 0 : pm_runtime_force_suspend(dev);
+	if (sio->hw->stop_at_commit)
+		return 0;
+	return sio_can_runtime_suspend(sio) ? pm_runtime_force_suspend(dev) : 0;
 }
 
 static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
-	return sio->hw->commit_stop ? 0 : pm_runtime_force_resume(dev);
+	if (sio->hw->stop_at_commit)
+		return 0;
+	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
 }
 
 static __maybe_unused int sio_suspend_late(struct device *dev)
@@ -2278,8 +3320,17 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!pm_suspend_via_firmware() || sio->asleep)
+	if (sio->asleep || sio->rpm_stopped) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
 		return 0;
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		if (sio->hw->stop_at_commit)
+			device_set_wakeup_path(dev);
+		return 0;
+	}
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i])) {
@@ -2289,6 +3340,10 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	}
 
 	if (sio->commit_registered && apple_sleep_commit_stops_coprocs()) {
+		if (sio->hw->commit_no_cpu_down) {
+			apple_rtkit_hold_rx(sio->rtk);
+			sio->rx_held = true;
+		}
 		apple_sleep_coproc_set_ready(dev, true);
 		/*
 		 * The commit stops it, through its ASC and mailbox, after the noirq
@@ -2298,12 +3353,12 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 		 */
 		device_set_wakeup_path(dev);
 		sio->commit_used = true;
-		sio->asleep = true;
+		WRITE_ONCE(sio->asleep, true);
 		return 0;
 	}
 	if (sio->hw->commit_stop) {
 		apple_sleep_coproc_set_ready(dev, true);
-		sio->asleep = true;
+		WRITE_ONCE(sio->asleep, true);
 		return 0;
 	}
 
@@ -2313,14 +3368,20 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 		return -EBUSY;
 	}
 
+	/* A dry run ends before the commit: the firmware would be stopped for nothing. */
+	if (apple_sleep_dry_run())
+		return 0;
+
 	ret = apple_rtkit_sleep_stop(sio->rtk, sio->base + REG_CPU_CONTROL);
 	if (ret) {
 		dev_err(dev, "firmware did not stop for sleep: %d\n", ret);
-		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL))
+		if (apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
 			dev_err(dev, "firmware did not come back\n");
+			WRITE_ONCE(sio->rtk_unavailable, true);
+		}
 		return ret;
 	}
-	sio->asleep = true;
+	WRITE_ONCE(sio->asleep, true);
 
 	return 0;
 }
@@ -2340,11 +3401,15 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 		sio->commit_used = false;
 		apple_sleep_coproc_set_ready(dev, false);
 		if (!pm_resume_via_firmware() && !stopped) {
-			sio->asleep = false;
+			if (sio->rx_held) {
+				sio->rx_held = false;
+				apple_rtkit_resume_rx(sio->rtk);
+			}
+			WRITE_ONCE(sio->asleep, false);
 			return 0;
 		}
 	}
-	if (sio->hw->commit_stop)
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
 		apple_sleep_coproc_set_ready(dev, false);
 	/*
 	 * A refused sleep: an idled firmware doesn't wake with its power kept, and SIO_CPU shares
@@ -2352,8 +3417,12 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 	 * restarts it (S); if that fails it stays stopped until the next real sleep.
 	 */
 	if (!pm_resume_via_firmware()) {
+		if (sio->rx_held) {
+			sio->rx_held = false;
+			apple_rtkit_resume_rx(sio->rtk);
+		}
 		if (!apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL)) {
-			sio->asleep = false;
+			WRITE_ONCE(sio->asleep, false);
 			return 0;
 		}
 		ret = apple_sleep_engine_reset(dev);
@@ -2365,11 +3434,14 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 				 ret);
 			return 0;
 		}
-		sio->asleep = false;
+		sio_release_stale(sio);
+		WRITE_ONCE(sio->asleep, false);
+		WRITE_ONCE(sio->rtk_unavailable, false);
 		dev_info(dev, "sleep refused: firmware back after a reset\n");
 		return 0;
 	}
 	/* Endpoints and parameters stay with the firmware: nothing is sent again. */
+	sio->rx_held = false;
 	ret = apple_rtkit_sleep_return(sio->rtk, sio->base + REG_CPU_CONTROL);
 	t6050 = sio->hw == &sio_hw_t6050;
 	if (ret) {
@@ -2378,7 +3450,8 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 			t6050 ? "SIO: not restarted after the sleep: " : "", ret);
 		return 0;
 	}
-	sio->asleep = false;
+	WRITE_ONCE(sio->asleep, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
 	/* T6050: one line per wake: the start reply's line is the probe's alone. */
 	if (t6050)
 		dev_info(dev, "SIO: restarted after the sleep, firmware up, protocol v%u, CPU control 0x%x\n",
@@ -2389,8 +3462,139 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * After a hibernation restore the boot loader has staged the firmware anew and left it halted:
+ * boot it as probe does, on this kernel's buffers. The channels are idle: user space was frozen.
+ */
+static int sio_restart_after_restore(struct sio_data *sio)
+{
+	size_t size = SIO_SHMEM_SIZE;
+	int err;
+
+	err = apple_rtkit_reinit(sio->rtk);
+	if (err)
+		return err;
+	writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	err = apple_rtkit_boot(sio->rtk);
+	if (err)
+		return err;
+	if (sio->firmware_only)
+		return 0;
+
+	err = apple_rtkit_start_ep(sio->rtk, EP_SIO);
+	if (err)
+		return err;
+	err = sio_call(sio, FIELD_PREP(SIOMSG_TYPE, MSG_START));
+	if (err < 1)
+		return err ?: -ENXIO;
+	err = sio_send_dt_params(sio);
+	if (err < 0)
+		return err;
+
+	if (sio->arrays)
+		size = (size_t)sio->arrays->segments * sio->arrays->segment_size;
+	memset(sio->shmem, 0, size);
+	bitmap_zero(sio->desc_allocated, SIO_NO_DESC_SLOTS);
+	if (sio->arrays) {
+		memset(sio->responses, 0,
+		       (size_t)sio->arrays->responses * sio->arrays->response_size);
+		return sio_send_v9_shmem(sio, sio_set_param);
+	}
+	err = sio_set_param(sio, 1, sio->shmem_iova >> 12);
+	if (err)
+		return err;
+	return sio_set_param(sio, 2, SIO_SHMEM_SIZE);
+}
+
+/*
+ * Hibernation: nothing may be in flight when the image is taken, so a busy channel refuses it.
+ * On the hibernating kernel the firmware is left as runtime PM has it, and .thaw returns it the
+ * same way: the hibernation goes on in this kernel once the image is taken, written or not.
+ *
+ * A firmware that a kernel has started does not take a second boot before the next reboot: it
+ * answers the handshake and then refuses its parameters. A kernel that loads an image and has
+ * started the firmware idles it before the jump, so that it stops writing into memory the image
+ * overwrites, and leaves its run bit set, which tells the restored kernel that it cannot boot it.
+ */
+static __maybe_unused int sio_hib_freeze(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (sio->hw->commit_stop)
+		return sio_system_suspend(dev);
+	for (i = 0; i < sio->nchannels; i++) {
+		if (sio_chan_busy(&sio->channels[i])) {
+			dev_err(dev, "channel %d is busy, refusing the hibernation\n", i);
+			return -EBUSY;
+		}
+	}
+	if (!pm_hibernate_is_loading())
+		return sio_system_suspend(dev);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = apple_rtkit_idle(sio->rtk);
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		dev_err(dev, "firmware did not idle before the image: %d\n", ret);
+		return ret;
+	}
+	apple_rtkit_mailbox_off(sio->rtk);
+	pm_runtime_put_noidle(dev);
+
+	return 0;
+}
+
+/*
+ * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
+ * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
+ * off and runtime PM's stop is forgotten, so that the runtime resume doesn't start the firmware
+ * first. With the run bit set, the kernel that loaded the image started the firmware: it cannot
+ * boot again, and the SIO stays off until the next boot.
+ */
+static __maybe_unused int sio_restore(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	WRITE_ONCE(sio->rpm_stopped, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
+	ret = sio_system_resume(dev);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	apple_rtkit_mailbox_off(sio->rtk);
+	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		pm_runtime_put(dev);
+		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot\n");
+		return 0;
+	}
+	ret = sio_restart_after_restore(sio);
+	pm_runtime_put(dev);
+	if (ret) {
+		WRITE_ONCE(sio->rtk_unavailable, true);
+		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
+		return 0;
+	}
+	dev_info(dev, "firmware booted again after the hibernation restore\n");
+
+	return 0;
+}
+
 static const struct dev_pm_ops sio_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(sio_system_suspend, sio_system_resume)
+	.prepare = pm_sleep_ptr(sio_pm_prepare),
+	.complete = pm_sleep_ptr(sio_pm_complete),
+	.suspend = pm_sleep_ptr(sio_system_suspend),
+	.resume = pm_sleep_ptr(sio_system_resume),
+	.freeze = pm_sleep_ptr(sio_hib_freeze),
+	.thaw = pm_sleep_ptr(sio_system_resume),
+	.poweroff = pm_sleep_ptr(sio_hib_freeze),
+	.restore = pm_sleep_ptr(sio_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(sio_suspend_late, sio_resume_early)
 	RUNTIME_PM_OPS(sio_suspend, sio_resume, NULL)
 };

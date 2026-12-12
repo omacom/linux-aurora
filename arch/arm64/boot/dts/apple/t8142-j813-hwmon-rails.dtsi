@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T8142 J813 power, voltage and current channels published by the SMC.
+ *
+ * Every readable 4-byte float (flags 0x85) power, voltage and current key
+ * not already listed in hwmon-common.dtsi or hwmon-laptop.dtsi that the
+ * J813's SMC actively updates on Linux (mBoot-20457.41.3 live key sweep
+ * across 20 s idle and CPU load: moving power and current channels,
+ * regulated rail voltages >= 100 mV). Consumers beyond the common
+ * total/AC-input channels are not individually mapped yet, so they are
+ * labelled by family ("PMU <key>" for main PMU outputs, "Rail <key>" for
+ * the second regulator family and "SMC <key>" otherwise). A key the
+ * running SMC firmware does not offer is skipped by the driver. Linux
+ * only reads these keys.
+ */
+
+&smc_hwmon {
+	power-PBLR {
+		apple,key-id = "PBLR";
+		label = "SMC PBLR";
+	};
+
+	power-PIDR {
+		apple,key-id = "PIDR";
+		label = "SMC PIDR";
+	};
+
+	power-PKBC {
+		apple,key-id = "PKBC";
+		label = "SMC PKBC";
+	};
+
+	power-PMVC {
+		apple,key-id = "PMVC";
+		label = "SMC PMVC";
+	};
+
+	power-PO3R {
+		apple,key-id = "PO3R";
+		label = "SMC PO3R";
+	};
+
+	power-PO5R {
+		apple,key-id = "PO5R";
+		label = "SMC PO5R";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "PMU PP0b";
+	};
+
+	power-PP1b {
+		apple,key-id = "PP1b";
+		label = "PMU PP1b";
+	};
+
+	power-PP1l {
+		apple,key-id = "PP1l";
+		label = "PMU PP1l";
+	};
+
+	power-PP2b {
+		apple,key-id = "PP2b";
+		label = "PMU PP2b";
+	};
+
+	power-PP2l {
+		apple,key-id = "PP2l";
+		label = "PMU PP2l";
+	};
+
+	power-PP3b {
+		apple,key-id = "PP3b";
+		label = "PMU PP3b";
+	};
+
+	power-PP4b {
+		apple,key-id = "PP4b";
+		label = "PMU PP4b";
+	};
+
+	power-PP5l {
+		apple,key-id = "PP5l";
+		label = "PMU PP5l";
+	};
+
+	power-PP7b {
+		apple,key-id = "PP7b";
+		label = "PMU PP7b";
+	};
+
+	power-PP7l {
+		apple,key-id = "PP7l";
+		label = "PMU PP7l";
+	};
+
+	power-PP8l {
+		apple,key-id = "PP8l";
+		label = "PMU PP8l";
+	};
+
+	power-PP9b {
+		apple,key-id = "PP9b";
+		label = "PMU PP9b";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "PMU PPBR";
+	};
+
+	power-PPMR {
+		apple,key-id = "PPMR";
+		label = "PMU PPMR";
+	};
+
+	power-PPSM {
+		apple,key-id = "PPSM";
+		label = "PMU PPSM";
+	};
+
+	power-PPSR {
+		apple,key-id = "PPSR";
+		label = "PMU PPSR";
+	};
+
+	power-PPal {
+		apple,key-id = "PPal";
+		label = "PMU PPal";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "PMU PPbb";
+	};
+
+	power-PPbl {
+		apple,key-id = "PPbl";
+		label = "PMU PPbl";
+	};
+
+	power-PPdb {
+		apple,key-id = "PPdb";
+		label = "PMU PPdb";
+	};
+
+	power-PPeb {
+		apple,key-id = "PPeb";
+		label = "PMU PPeb";
+	};
+
+	power-PPkl {
+		apple,key-id = "PPkl";
+		label = "PMU PPkl";
+	};
+
+	power-PR4l {
+		apple,key-id = "PR4l";
+		label = "Rail PR4l";
+	};
+
+	power-PR5b {
+		apple,key-id = "PR5b";
+		label = "Rail PR5b";
+	};
+
+	power-PR8b {
+		apple,key-id = "PR8b";
+		label = "Rail PR8b";
+	};
+
+	power-PRab {
+		apple,key-id = "PRab";
+		label = "Rail PRab";
+	};
+
+	power-PRcb {
+		apple,key-id = "PRcb";
+		label = "Rail PRcb";
+	};
+
+	power-PReb {
+		apple,key-id = "PReb";
+		label = "Rail PReb";
+	};
+
+	power-PRfb {
+		apple,key-id = "PRfb";
+		label = "Rail PRfb";
+	};
+
+	power-PW3C {
+		apple,key-id = "PW3C";
+		label = "SMC PW3C";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "SMC Pb0f";
+	};
+
+	voltage-VMVC {
+		apple,key-id = "VMVC";
+		label = "SMC VMVC";
+	};
+
+	voltage-VP0R {
+		apple,key-id = "VP0R";
+		label = "PMU VP0R";
+	};
+
+	voltage-VP0b {
+		apple,key-id = "VP0b";
+		label = "PMU VP0b";
+	};
+
+	voltage-VP1l {
+		apple,key-id = "VP1l";
+		label = "PMU VP1l";
+	};
+
+	voltage-VP2b {
+		apple,key-id = "VP2b";
+		label = "PMU VP2b";
+	};
+
+	voltage-VP2l {
+		apple,key-id = "VP2l";
+		label = "PMU VP2l";
+	};
+
+	voltage-VP3b {
+		apple,key-id = "VP3b";
+		label = "PMU VP3b";
+	};
+
+	voltage-VP4b {
+		apple,key-id = "VP4b";
+		label = "PMU VP4b";
+	};
+
+	voltage-VP5l {
+		apple,key-id = "VP5l";
+		label = "PMU VP5l";
+	};
+
+	voltage-VP7b {
+		apple,key-id = "VP7b";
+		label = "PMU VP7b";
+	};
+
+	voltage-VP7l {
+		apple,key-id = "VP7l";
+		label = "PMU VP7l";
+	};
+
+	voltage-VP8l {
+		apple,key-id = "VP8l";
+		label = "PMU VP8l";
+	};
+
+	voltage-VP9b {
+		apple,key-id = "VP9b";
+		label = "PMU VP9b";
+	};
+
+	voltage-VP9l {
+		apple,key-id = "VP9l";
+		label = "PMU VP9l";
+	};
+
+	voltage-VPal {
+		apple,key-id = "VPal";
+		label = "PMU VPal";
+	};
+
+	voltage-VPbb {
+		apple,key-id = "VPbb";
+		label = "PMU VPbb";
+	};
+
+	voltage-VPbl {
+		apple,key-id = "VPbl";
+		label = "PMU VPbl";
+	};
+
+	voltage-VPdb {
+		apple,key-id = "VPdb";
+		label = "PMU VPdb";
+	};
+
+	voltage-VPeb {
+		apple,key-id = "VPeb";
+		label = "PMU VPeb";
+	};
+
+	voltage-VPkl {
+		apple,key-id = "VPkl";
+		label = "PMU VPkl";
+	};
+
+	voltage-VR4l {
+		apple,key-id = "VR4l";
+		label = "Rail VR4l";
+	};
+
+	voltage-VR5b {
+		apple,key-id = "VR5b";
+		label = "Rail VR5b";
+	};
+
+	voltage-VR6b {
+		apple,key-id = "VR6b";
+		label = "Rail VR6b";
+	};
+
+	voltage-VR8b {
+		apple,key-id = "VR8b";
+		label = "Rail VR8b";
+	};
+
+	voltage-VR9l {
+		apple,key-id = "VR9l";
+		label = "Rail VR9l";
+	};
+
+	voltage-VRab {
+		apple,key-id = "VRab";
+		label = "Rail VRab";
+	};
+
+	voltage-VRal {
+		apple,key-id = "VRal";
+		label = "Rail VRal";
+	};
+
+	voltage-VRcb {
+		apple,key-id = "VRcb";
+		label = "Rail VRcb";
+	};
+
+	voltage-VReb {
+		apple,key-id = "VReb";
+		label = "Rail VReb";
+	};
+
+	voltage-VRfb {
+		apple,key-id = "VRfb";
+		label = "Rail VRfb";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-IMVC {
+		apple,key-id = "IMVC";
+		label = "SMC IMVC";
+	};
+
+	current-IMVR {
+		apple,key-id = "IMVR";
+		label = "SMC IMVR";
+	};
+
+	current-IO5R {
+		apple,key-id = "IO5R";
+		label = "SMC IO5R";
+	};
+
+	current-IP0b {
+		apple,key-id = "IP0b";
+		label = "PMU IP0b";
+	};
+
+	current-IP1b {
+		apple,key-id = "IP1b";
+		label = "PMU IP1b";
+	};
+
+	current-IP2b {
+		apple,key-id = "IP2b";
+		label = "PMU IP2b";
+	};
+
+	current-IP2l {
+		apple,key-id = "IP2l";
+		label = "PMU IP2l";
+	};
+
+	current-IP3b {
+		apple,key-id = "IP3b";
+		label = "PMU IP3b";
+	};
+
+	current-IP4b {
+		apple,key-id = "IP4b";
+		label = "PMU IP4b";
+	};
+
+	current-IP7b {
+		apple,key-id = "IP7b";
+		label = "PMU IP7b";
+	};
+
+	current-IP7l {
+		apple,key-id = "IP7l";
+		label = "PMU IP7l";
+	};
+
+	current-IP8l {
+		apple,key-id = "IP8l";
+		label = "PMU IP8l";
+	};
+
+	current-IP9b {
+		apple,key-id = "IP9b";
+		label = "PMU IP9b";
+	};
+
+	current-IPBR {
+		apple,key-id = "IPBR";
+		label = "PMU IPBR";
+	};
+
+	current-IPMR {
+		apple,key-id = "IPMR";
+		label = "PMU IPMR";
+	};
+
+	current-IPbb {
+		apple,key-id = "IPbb";
+		label = "PMU IPbb";
+	};
+
+	current-IPbl {
+		apple,key-id = "IPbl";
+		label = "PMU IPbl";
+	};
+
+	current-IPdb {
+		apple,key-id = "IPdb";
+		label = "PMU IPdb";
+	};
+
+	current-IPeb {
+		apple,key-id = "IPeb";
+		label = "PMU IPeb";
+	};
+
+	current-IPkl {
+		apple,key-id = "IPkl";
+		label = "PMU IPkl";
+	};
+
+	current-IR4l {
+		apple,key-id = "IR4l";
+		label = "Rail IR4l";
+	};
+
+	current-IR8b {
+		apple,key-id = "IR8b";
+		label = "Rail IR8b";
+	};
+
+	current-IRcb {
+		apple,key-id = "IRcb";
+		label = "Rail IRcb";
+	};
+
+	current-IW3C {
+		apple,key-id = "IW3C";
+		label = "SMC IW3C";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	current-Ib8f {
+		apple,key-id = "Ib8f";
+		label = "SMC Ib8f";
+	};
+};

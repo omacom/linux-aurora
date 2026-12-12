@@ -75,6 +75,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5>;
+		apple,hdcp-channels = <5>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
 			    "disp-4", "disp-5", "iop-vbar";
 		reg = <0x2 0x8ec00000 0x0 0x4000>,
@@ -87,8 +88,9 @@
 		      <0x2 0x8e850000 0x0 0x4000>;
 		power-domains = <&ps_disp_cpu>;
 		clocks = <&clk_disp0>;
-		/* Display bandwidth request slot in the disp-5 window. */
+		/* PTD bandwidth request entry 305 in the disp-5 update window. */
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x988>;
+		apple,display-power = <&dcp_power>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -103,6 +105,17 @@
 		reg = <0x3 0x503d0000 0x0 0x4000>;
 		reg-names = "dcp-fw-pmgr";
 		#apple,bw-scratch-cells = <3>;
+	};
+
+	/*
+	 * Internal display power gates and PMGR power states for DCP sleep
+	 * (DISP_CPU, DISP_FE, DISP_SYS; HV recs 1394816..1394848).
+	 */
+	dcp_power: display-power@350724000 {
+		compatible = "apple,t6030-display-power";
+		reg = <0x3 0x50724000 0x0 0x1000>,
+		      <0x3 0x50700000 0x0 0x14000>;
+		reg-names = "pwrgate", "ps";
 	};
 
 	dcpext_dart: iommu@2d130c000 {
@@ -132,6 +145,18 @@
 		status = "disabled";
 	};
 
+	/*
+	 * DCPext power gates and CPU retention registers referenced by
+	 * apple,ext-idle-power.
+	 */
+	dispext_power: dispext-power@350725000 {
+		compatible = "apple,t6030-dispext-power";
+		reg = <0x3 0x50725000 0x0 0x1000>;
+		reg-names = "pwrgate";
+		apple,gate-words = <0x8d0 0x850 0x7d0 0x750 0x650 0x5d0
+				    0x550 0x4d0 0x450 0x3d0 0x2d0 0x250>;
+	};
+
 	dcpext: dcp@2d2c00000 {
 		compatible = "apple,t6030-dcpext", "apple,dcpext";
 		reg = <0x2 0xd2c00000 0x0 0x4000>;
@@ -139,8 +164,11 @@
 		mboxes = <&dcpext_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext_dart 5>;
+		apple,hdcp-channels = <7 8>;
 		power-domains = <&ps_dispext0_cpu>;
 		resets = <&ps_dispext0_cpu>;
+		apple,bw-scratch = <&pmgr_dcp 0 6 0x990>;
+		apple,ext-idle-power = <&dispext_power 0x36c>;
 		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 		       <&atcphy2 PHY_TYPE_DP>;
 		phy-names = "typec0", "typec1", "typec2";
@@ -157,6 +185,8 @@
 		apple,dcp-index = <1>;
 		apple,typec-dptx-phys = <0 1 2>;
 		apple,typec-mux-indices = <0 0 0>;
+		apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+		apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -239,8 +269,11 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 5>;
+		apple,hdcp-channels = <9 10>;
 		power-domains = <&ps_dispext1_cpu>;
 		resets = <&ps_dispext1_cpu>;
+		apple,bw-scratch = <&pmgr_dcp 0 6 0x998>;
+		apple,ext-idle-power = <&dispext_power 0x6ec>;
 		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 		       <&atcphy2 PHY_TYPE_DP>;
 		phy-names = "typec0", "typec1", "typec2";
@@ -257,6 +290,8 @@
 		apple,dcp-index = <2>;
 		apple,typec-dptx-phys = <0 1 2>;
 		apple,typec-mux-indices = <2 2 2>;
+		apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+		apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;

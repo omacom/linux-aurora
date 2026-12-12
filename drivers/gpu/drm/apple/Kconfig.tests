@@ -13,3 +13,13 @@ config DRM_APPLE_FABRIC_KUNIT_TEST
 	  output priority without DRM devices or Apple display hardware.
 	  The suite covers direct DisplayPort and USB4 tunnel combinations,
 	  immutable tunnel ownership and external display service readiness.
+
+config DRM_APPLE_M4_IOREPORT_KUNIT_TEST
+	tristate "KUnit tests for the Apple DCP RTKit IOReport buffer parser" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test parsing of the firmware IORb shared-memory buffer populated
+	  by Apple DCP firmware on APPLE_RTKIT_EP_IOREPORT, covering frame
+	  counts, scanout and swap subframe histograms, and bounds checks.
+	  No DRM device or Apple display hardware is needed.

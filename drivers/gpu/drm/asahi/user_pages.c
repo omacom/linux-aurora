@@ -13,9 +13,104 @@
 #include <linux/mm.h>
 #include <linux/mm_subpage.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/shmem_fs.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 
 #include "user_pages.h"
+
+u64 asahi_userptr_mem_available(void)
+{
+	return (u64)si_mem_available() << PAGE_SHIFT;
+}
+
+bool asahi_userptr_fatal_signal_pending(void)
+{
+	return fatal_signal_pending(current);
+}
+
+/*
+ * Sum bytes in [@addr, @addr + @size) covered by unlocked regular file-backed
+ * VMAs (non-shmem, non-VM_LOCKED). Pinning these with FOLL_LONGTERM either
+ * pins file-LRU pages in place (MAP_SHARED) or unshares into new anonymous
+ * copies (MAP_PRIVATE), reducing si_mem_available() by up to this amount.
+ * Returns 0 on success or -EINTR if interrupted waiting for mmap_lock.
+ */
+long asahi_userptr_range_file_lru_bytes(unsigned long addr, unsigned long size,
+					u64 *out_bytes)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long end = addr + size;
+	unsigned long cur = addr;
+	u64 total = 0;
+
+	*out_bytes = 0;
+	if (!mm || !size || end < addr)
+		return 0;
+	if (mmap_read_lock_killable(mm))
+		return -EINTR;
+	while (cur < end) {
+		struct vm_area_struct *vma = find_vma(mm, cur);
+		unsigned long seg_start, seg_end;
+
+		if (!vma || vma->vm_start >= end)
+			break;
+		seg_start = max(cur, vma->vm_start);
+		seg_end = min(end, vma->vm_end);
+		if (vma->vm_file && !(vma->vm_flags & VM_LOCKED) &&
+		    !shmem_mapping(vma->vm_file->f_mapping))
+			total += seg_end - seg_start;
+		cur = seg_end;
+	}
+	mmap_read_unlock(mm);
+	*out_bytes = total;
+	return 0;
+}
+
+/*
+ * Pages among @pages[0..@count) whose folios reside on the evictable file LRU
+ * (non-anonymous, non-swapbacked, non-unevictable/mlocked). `si_mem_available()`
+ * continues to count these unless accounted via `si_mem_account_pinned_file_pages()`.
+ */
+u64 asahi_count_file_lru_pages(struct page **pages, unsigned long count)
+{
+	unsigned long i, file_pages = 0;
+
+	for (i = 0; i < count; i++) {
+		struct folio *folio = page_folio(pages[i]);
+
+		if (!folio_test_anon(folio) && !folio_test_swapbacked(folio) &&
+		    !folio_test_unevictable(folio) && !folio_test_mlocked(folio))
+			file_pages++;
+	}
+	return file_pages;
+}
+
+void asahi_userptr_account_pinned_file_pages(s64 nr_pages)
+{
+	si_mem_account_pinned_file_pages((long)nr_pages);
+}
+
+/*
+ * Snapshot a GPU mapping that userspace or the GPU can write concurrently.
+ * Only individual aligned loads are atomic; the buffer is not a transaction.
+ */
+void asahi_copy_gpu_read_once(u8 *dst, const u8 *src, size_t len)
+{
+	while (len && !IS_ALIGNED((unsigned long)src, sizeof(u32))) {
+		*dst++ = READ_ONCE(*src++);
+		len--;
+	}
+	while (len >= sizeof(u32)) {
+		put_unaligned(READ_ONCE(*(const u32 *)src), (u32 *)dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+		len -= sizeof(u32);
+	}
+	while (len--)
+		*dst++ = READ_ONCE(*src++);
+}
 
 #ifdef CONFIG_MM_SUBPAGE
 /* Pinned fragments of a range; released only through asahi_unpin_user_fragments(). */
@@ -76,9 +171,15 @@ long asahi_pin_user_fragments(unsigned long start, unsigned long nr_pages,
 	if (!frags)
 		return -ENOMEM;
 	while (done < length) {
-		long n = pin_user_fragments_remote(mm, start + done, length - done,
-						   gup_flags, frags->records + frags->count,
-						   nr_pages * per_page - frags->count);
+		long n;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto fail;
+		}
+		n = pin_user_fragments_remote(mm, start + done, length - done,
+					      gup_flags, frags->records + frags->count,
+					      nr_pages * per_page - frags->count);
 
 		if (n <= 0) {
 			ret = n ?: -EFAULT;

@@ -75,7 +75,7 @@ r535_fb_new(const struct nvkm_fb_func *hw,
 		return -ENOMEM;
 
 	rm->dtor = r535_fb_dtor;
-	rm->sysmem.flush_page_init = hw->sysmem.flush_page_init;
+	rm->sysmem = hw->sysmem;
 	rm->vidmem.size = hw->vidmem.size;
 	rm->ram_new = r535_fb_ram_new;
 

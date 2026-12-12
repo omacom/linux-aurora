@@ -1188,7 +1188,7 @@ pub(crate) fn encode_main_config_for_profile(
                 put_u32(out, MAIN_PRIMARY_SCALAR_32C, 1);
                 put_u32(out, MAIN_PRIMARY_SCALAR_344, 0xabcd_abcd);
             }
-            // KEXT_PROVEN for G18G too (0xfffffe0008c31780: main+0x3e0=0xff).
+            // KEXT_PROVEN for G18G too (main+0x3e0=0xff).
             put_u32(out, MAIN_PRIMARY_MASK, MAIN_PRIMARY_MASK_VALUE);
             put_u32(out, MAIN_CONTROL_RING, profile.control_opening_opcode(role));
         }
@@ -1381,7 +1381,7 @@ pub(crate) const SECONDARY_ROOT_EXTRA_1_RUNS: &[(usize, &[u8])] = &[
 /// Root `+0x00`: u16 {0x04c0, 0x83a0, 0x4339, 0x0c8b}. FW_PROVEN: b000
 /// 0x2164c-0x21660 and b010 0x294f0-0x29504 compare root+0 with this word and
 /// abort with "Host and FW Interface is mismatched" otherwise. KEXT_PROVEN:
-/// AGXArmFirmware::initFirmwareData (0xfffffe0008c31f6c) writes it to both
+/// AGXArmFirmware::initFirmwareData writes it to both
 /// roots.
 pub(crate) const G18G_26A428_INITDATA_VERSION_WORD: u64 = 0x0c8b_4339_83a0_04c0;
 
@@ -1391,14 +1391,14 @@ pub(crate) const G18G_26A428_INITDATA_VERSION_WORD: u64 = 0x0c8b_4339_83a0_04c0;
 pub(crate) const G18G_26A428_ROOT_SIZE: usize = 0xc8;
 
 /// `AGXFirmware::allocFirmwareData` allocation-size table, 24 u64.
-/// KEXT_PROVEN: 25G76 __const 0xfffffe0007139820. Index names are the
+/// KEXT_PROVEN: 25G76 __const. Index names are the
 /// `KX_*` constants below.
 pub(crate) const KEXT_ALLOCATION_SIZES_25G76: [usize; 24] = [
     0x2708, 0x0c18, 0x1048, 0x0e10, 0x6a30, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
     0xe440, 0x06a8, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e78, 0x00e4,
 ];
 
-/// KEXT_PROVEN: 26A428 __const 0xfffffe000714f0d8. Only entries 0 (hw_data),
+/// KEXT_PROVEN: 26A428 __const. Only entries 0 (hw_data),
 /// 4 (perf/policy), 12 (status B), 13 (status config) and 22 (region C)
 /// differ from 25G76.
 pub(crate) const KEXT_ALLOCATION_SIZES_26A428: [usize; 24] = [
@@ -1430,8 +1430,7 @@ pub(crate) const KX_CONTROL_RING: usize = 10;
 
 pub(crate) const KX_REGION_C: usize = 22;
 
-/// `getSizeOfFWBRNTable` returns 0 in both kexts (KEXT_PROVEN
-/// 0xfffffe00089ee74c / 0xfffffe0008c507e4).
+/// `getSizeOfFWBRNTable` returns 0 in both kexts (KEXT_PROVEN).
 pub(crate) const KEXT_BRN_TABLE_SIZE: usize = 0;
 
 /// Both shared allocations are rounded to one 16 KiB page (allocateSharedData).
@@ -1443,7 +1442,7 @@ const fn round_up_usize(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
 
-/// The allocateSharedData packing rule (KEXT_PROVEN 0xfffffe0008c038d8):
+/// The allocateSharedData packing rule (KEXT_PROVEN):
 /// each next entry starts at `(previous offset + previous size + 0x3f) & !0x3f`.
 pub(crate) const fn next_packed_allocation(offset: usize, size: usize) -> usize {
     round_up_usize(offset + size, 0x40)

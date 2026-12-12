@@ -447,17 +447,20 @@ nvkm_pstate_new(struct nvkm_clk *clk, int idx)
 		u8  sver = ver, shdr = hdr;
 		u32 perfSe = nvbios_perfSp(bios, data, domain->bios,
 					  &sver, &shdr, cnt, len, &perfS);
-		if (perfSe == 0 || sver != 0x40)
+		if (perfSe == 0)
 			continue;
 
-		if (domain->flags & NVKM_CLK_DOM_FLAG_CORE) {
-			perfS.v40.freq = nvkm_clk_adjust(clk, false,
-							 pstate->pstate,
-							 domain->bios,
-							 perfS.v40.freq);
+		if (sver == 0x40) {
+			if (domain->flags & NVKM_CLK_DOM_FLAG_CORE) {
+				perfS.v40.freq = nvkm_clk_adjust(clk, false,
+								 pstate->pstate,
+								 domain->bios,
+								 perfS.v40.freq);
+			}
+			cstate->domain[domain->name] = perfS.v40.freq;
+		} else if (sver == 0x50) {
+			cstate->domain[domain->name] = perfS.v50.nom;
 		}
-
-		cstate->domain[domain->name] = perfS.v40.freq;
 	}
 
 	data = nvbios_cstepEm(bios, pstate->pstate, &ver, &hdr, &cstepE);
@@ -569,6 +572,18 @@ nvkm_clk_dstate(struct nvkm_clk *clk, int req, int rel)
 	return nvkm_pstate_calc(clk, true);
 }
 
+/*
+ * A fence somebody waits on (a scheduler callback or a blocked client) went
+ * outstanding (busy) or signalled (!busy). Calls nest; may be called from
+ * atomic context.
+ */
+void
+nvkm_clk_busy(struct nvkm_clk *clk, bool busy)
+{
+	if (clk && clk->func->busy)
+		clk->func->busy(clk, busy);
+}
+
 int
 nvkm_clk_pwrsrc(struct nvkm_device *device)
 {
@@ -655,14 +670,35 @@ nvkm_clk = {
 	.fini = nvkm_clk_fini,
 };
 
+void
+nvkm_clk_ustate_init(struct nvkm_clk *clk)
+{
+	struct nvkm_device *device = clk->subdev.device;
+	const char *mode;
+	int arglen;
+
+	mode = nvkm_stropt(device->cfgopt, "NvClkMode", &arglen);
+	if (mode) {
+		clk->ustate_ac = nvkm_clk_nstate(clk, mode, arglen);
+		clk->ustate_dc = nvkm_clk_nstate(clk, mode, arglen);
+	}
+
+	mode = nvkm_stropt(device->cfgopt, "NvClkModeAC", &arglen);
+	if (mode)
+		clk->ustate_ac = nvkm_clk_nstate(clk, mode, arglen);
+
+	mode = nvkm_stropt(device->cfgopt, "NvClkModeDC", &arglen);
+	if (mode)
+		clk->ustate_dc = nvkm_clk_nstate(clk, mode, arglen);
+}
+
 int
 nvkm_clk_ctor(const struct nvkm_clk_func *func, struct nvkm_device *device,
 	      enum nvkm_subdev_type type, int inst, bool allow_reclock, struct nvkm_clk *clk)
 {
 	struct nvkm_subdev *subdev = &clk->subdev;
 	struct nvkm_bios *bios = device->bios;
-	int ret, idx, arglen;
-	const char *mode;
+	int ret, idx;
 	struct nvbios_vpstate_header h;
 
 	nvkm_subdev_ctor(&nvkm_clk, device, type, inst, subdev);
@@ -698,19 +734,8 @@ nvkm_clk_ctor(const struct nvkm_clk_func *func, struct nvkm_device *device,
 		clk->state_nr = func->nr_pstates;
 	}
 
-	mode = nvkm_stropt(device->cfgopt, "NvClkMode", &arglen);
-	if (mode) {
-		clk->ustate_ac = nvkm_clk_nstate(clk, mode, arglen);
-		clk->ustate_dc = nvkm_clk_nstate(clk, mode, arglen);
-	}
-
-	mode = nvkm_stropt(device->cfgopt, "NvClkModeAC", &arglen);
-	if (mode)
-		clk->ustate_ac = nvkm_clk_nstate(clk, mode, arglen);
-
-	mode = nvkm_stropt(device->cfgopt, "NvClkModeDC", &arglen);
-	if (mode)
-		clk->ustate_dc = nvkm_clk_nstate(clk, mode, arglen);
+	if (allow_reclock)
+		nvkm_clk_ustate_init(clk);
 
 	clk->boost_mode = nvkm_longopt(device->cfgopt, "NvBoost",
 				       NVKM_CLK_BOOST_NONE);

@@ -108,7 +108,7 @@ pub(crate) const G17P_SKSM_QID_CONFIG_2700_OFFSET: usize = 0x2700;
 pub(crate) const G17P_SKSM_QID_CONFIG_2708_OFFSET: usize = 0x2708;
 pub(crate) const G17P_SKSM_QID_RESOURCE_OFFSET: usize = 0x27ac;
 /// Host->firmware transport selector, `initdata[0x26f8] = accel[0x4f8] & 1`
-/// (`AGXFirmware::initFirmwareData` @0xfffffe0008a20940). 1 = the host
+/// (`AGXFirmware::initFirmwareData` @). 1 = the host
 /// publishes channel commands; 0 = the host drives the MMIO kick bridge.
 const HW_DATA_TRANSPORT_SELECTOR_OFFSET: usize = 0x26f8;
 /// MEASURED, live 25G83 hardware-data block: native reads 0 here.
@@ -366,17 +366,17 @@ pub(crate) const CONTROL_OPENING_SECONDARY_CONTINUE_OPCODE: u32 = 0x22;
 pub(crate) const CONTROL_BOOTSTRAP_UMA_RELEASE_OPCODE: u32 = 0x2e;
 /// Scheduler-state (channel control) release.
 ///
-/// Decoded from AGXG17P 353.14 (25G83) `AGXArmFirmware::submitReleaseResource`
-/// at `0xfffffe00088a722c`: the record's first word is `0x14` on this image
+/// Decoded from AGXG17P 353.14 (25G83) `AGXArmFirmware::submitReleaseResource`:
+/// the record's first word is `0x14` on this image
 /// (the G17X image audited for the G17 native detach plan
-/// carries `0x13`; the G17P opcode route table at `0xfffffe0007136180` sends
+/// carries `0x13`; the G17P opcode route table sends
 /// `0x14` to ring 0, the same primary control ring as `0x2e`, and `0x13` to
-/// ring 1). `AGXCommandQueue::freeReclaimableResources` (`0xfffffe0008865354`)
+/// ring 1). `AGXCommandQueue::freeReclaimableResources`
 /// submits it with the four identity bytes read back from the live scheduler
 /// state page and then waits for the ring consumer to pass the record before
 /// it frees the work queues and their parameter management.
 pub(crate) const CONTROL_SCHEDULER_STATE_RELEASE_OPCODE: u32 = 0x14;
-/// `AGXCommandQueue::processExitTimeoutHandler` (@fffffe000886a494): kill
+/// `AGXCommandQueue::processExitTimeoutHandler`: kill
 /// the work of one scheduler-state page; acknowledged by firmware event 12
 /// (`kAGFIFirmwareEventTypeProcessExitComplete`) carrying the cookie.
 pub(crate) const CONTROL_CONTEXT_KILL_OPCODE: u32 = 0x29;
@@ -738,7 +738,7 @@ pub(crate) fn encode_bootstrap_uma_release_record(
 /// `+8`, `a` at `+9`, `b` at `+0xa`, `c` at `+0xb`, and the resource's
 /// firmware VA as an unaligned u64 at `+0xc`. `identity` is `[a, b, c, d]`,
 /// i.e. bytes `[0]`, `[1]`, `[4]` and `[0x26]` of the live scheduler-state
-/// page, as `freeReclaimableResources` loads them at `0xfffffe0008865398`.
+/// page, as `freeReclaimableResources` loads them.
 pub(crate) fn encode_scheduler_state_release_record(
     resource_va: u64,
     identity: [u8; 4],
@@ -1866,7 +1866,7 @@ pub(crate) fn encode_m5_25g76_register_map(out: &mut [u8]) -> Result<(), Initdat
 pub(crate) const M5_25G76_HW_DATA_SIZE: usize = 0x2708;
 
 /// Native sharedDataDescriptor sizes loaded at AGXFirmware::allocFirmwareData
-/// +0x8b8 onwards from 25G76 __const 0xfffffe0007139820. The allocator rounds
+/// +0x8b8 onwards from 25G76 __const. The allocator rounds
 /// each next object to 64 bytes. These are independent allocations, not the
 /// overlapping views used while investigating T8140.
 pub(crate) const M5_25G76_SHARED_ALLOCATIONS: [(usize, usize); 7] = [
@@ -1893,7 +1893,7 @@ pub(crate) fn encode_m5_25g76_aon_ptd(out: &mut [u8]) -> Result<(), InitdataErro
 }
 
 /// Native independent primary status/config allocation sizes, from the
-/// 25G76 descriptors at 0xfffffe0007139880 / 0xfffffe0007139888.
+/// 25G76 descriptors.
 pub(crate) const M5_25G76_STATUS_CONFIG_SIZE: usize = 0x6a8;
 const M5_25G76_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x010, 0x0000001f), (0x014, 0x3e0a3d71), (0x018, 0x401ae148),
@@ -2775,7 +2775,7 @@ pub(crate) fn encode_main_config_for_profile(
                 put_u32(out, MAIN_PRIMARY_SCALAR_32C, 1);
                 put_u32(out, MAIN_PRIMARY_SCALAR_344, 0xabcd_abcd);
             }
-            // KEXT_PROVEN for G18G too (0xfffffe0008c31780: main+0x3e0=0xff).
+            // KEXT_PROVEN for G18G too (main+0x3e0=0xff).
             put_u32(out, MAIN_PRIMARY_MASK, MAIN_PRIMARY_MASK_VALUE);
             put_u32(out, MAIN_CONTROL_RING, profile.control_opening_opcode(role));
         }
@@ -3001,7 +3001,7 @@ pub(crate) fn encode_hw_data(
     write_runs(out, HW_DATA_OPAQUE_RUNS);
     // The host->firmware transport selector.
     //
-    // `AGXFirmware::initFirmwareData` @0xfffffe0008a20940 exports
+    // `AGXFirmware::initFirmwareData` exports
     // `initdata[0x26f8] = accel[0x4f8] & 1`. That same bit decides, in
     // `AGX{TA,3D,CL}ChannelSKSM::submitBuffer`, whether the host publishes the
     // command record and the tag-14 AddKicks as CHANNEL COMMANDS through
@@ -3833,7 +3833,7 @@ pub(crate) const SECONDARY_ROOT_EXTRA_1_RUNS: &[(usize, &[u8])] = &[
 /// Root `+0x00`: u16 {0x04c0, 0x83a0, 0x4339, 0x0c8b}. FW_PROVEN: b000
 /// 0x2164c-0x21660 and b010 0x294f0-0x29504 compare root+0 with this word and
 /// abort with "Host and FW Interface is mismatched" otherwise. KEXT_PROVEN:
-/// AGXArmFirmware::initFirmwareData (0xfffffe0008c31f6c) writes it to both
+/// AGXArmFirmware::initFirmwareData writes it to both
 /// roots.
 pub(crate) const G18G_26A428_INITDATA_VERSION_WORD: u64 = 0x0c8b_4339_83a0_04c0;
 /// Both roots are 0xc8 bytes. FW_PROVEN: each image copies 0xc8 bytes of its
@@ -3854,13 +3854,13 @@ pub(crate) enum Evidence {
 // --- Kext allocation tables and the packing rule -----------------------------------
 
 /// `AGXFirmware::allocFirmwareData` allocation-size table, 24 u64.
-/// KEXT_PROVEN: 25G76 __const 0xfffffe0007139820. Index names are the
+/// KEXT_PROVEN: 25G76 __const. Index names are the
 /// `KX_*` constants below.
 pub(crate) const KEXT_ALLOCATION_SIZES_25G76: [usize; 24] = [
     0x2708, 0x0c18, 0x1048, 0x0e10, 0x6a30, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
     0xe440, 0x06a8, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e78, 0x00e4,
 ];
-/// KEXT_PROVEN: 26A428 __const 0xfffffe000714f0d8. Only entries 0 (hw_data),
+/// KEXT_PROVEN: 26A428 __const. Only entries 0 (hw_data),
 /// 4 (perf/policy), 12 (status B), 13 (status config) and 22 (region C)
 /// differ from 25G76.
 pub(crate) const KEXT_ALLOCATION_SIZES_26A428: [usize; 24] = [
@@ -3891,8 +3891,7 @@ pub(crate) const KX_SECONDARY_EXTRA_1: usize = 20;
 pub(crate) const KX_POLICY_STATE: usize = 21;
 pub(crate) const KX_REGION_C: usize = 22;
 pub(crate) const KX_AON_PTD: usize = 23;
-/// `getSizeOfFWBRNTable` returns 0 in both kexts (KEXT_PROVEN
-/// 0xfffffe00089ee74c / 0xfffffe0008c507e4).
+/// `getSizeOfFWBRNTable` returns 0 in both kexts (KEXT_PROVEN).
 pub(crate) const KEXT_BRN_TABLE_SIZE: usize = 0;
 /// Both shared allocations are rounded to one 16 KiB page (allocateSharedData).
 pub(crate) const KEXT_ALLOCATION_PAGE: usize = 0x4000;
@@ -3904,7 +3903,7 @@ const fn round_up_usize(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
 
-/// The allocateSharedData packing rule (KEXT_PROVEN 0xfffffe0008c038d8):
+/// The allocateSharedData packing rule (KEXT_PROVEN):
 /// each next entry starts at `(previous offset + previous size + 0x3f) & !0x3f`.
 pub(crate) const fn next_packed_allocation(offset: usize, size: usize) -> usize {
     round_up_usize(offset + size, 0x40)
@@ -4691,6 +4690,18 @@ pub(crate) const J873_GPU_PERF_STATES_SRAM_MV: [u32; 14] =
     [775, 775, 775, 775, 775, 775, 795, 810, 840, 875, 915, 960, 975, 990];
 /// J873 ADT gpu-num-perf-states. ADT_PROVEN.
 pub(crate) const J873_GPU_NUM_PERF_STATES: u32 = 13;
+/// Highest GPU core frequency in the J873 performance ladder, in kHz.
+pub(crate) const fn j873_max_frequency_khz() -> u32 {
+    let mut max_mhz = 0u32;
+    let mut i = 0usize;
+    while i <= J873_GPU_NUM_PERF_STATES as usize && i < J873_GPU_PERF_STATES.len() {
+        if J873_GPU_PERF_STATES[i].0 > max_mhz {
+            max_mhz = J873_GPU_PERF_STATES[i].0;
+        }
+        i += 1;
+    }
+    max_mhz * 1000
+}
 /// INFERRED: the J813 per-state scale word (1.02f), one per state.
 const G18G_26A428_PERF_SCALE_VALUE: u32 = 0x3f82_8f5c;
 /// Native 26A428 relative-performance ladders, identical in both roles of
@@ -4780,16 +4791,16 @@ pub(crate) const fn allocate_register_window_vas<const N: usize>(
 }
 
 /// The 22 mapped G18G windows, in slot order. Sources (26A428 kext):
-/// - AcceleratorG::configureDevice (0xfffffe0008c490ac): slot 3 MCache
+/// - AcceleratorG::configureDevice: slot 3 MCache
 ///   0x220104000 (0x140fb rounded, count = popcount(active-mcc-bit-vector),
 ///   absent on J873 -> 1), 9/10 telemetry at AON+0x3d0000/+0x3c0000, 14 PMS at
 ///   AON+0x280000 size 0x14f54 (25G76: 0x8000), 15 AONPTDSpace AON+0xc840000
 ///   0x24000, 29 DPEP 0x580001800/0x27f8 and 30 ADCLK 0x580ec2200/0xfc (both
 ///   new), 46 ThrtlStatCntrs GPU+0xe33800. Slots 10/14/29/30 get flags 0.
-/// - PI_400 Accelerator::configureDevice (0xfffffe0008c45428): slot 22
+/// - PI_400 Accelerator::configureDevice: slot 22
 ///   GPU+0x1000000/0x8000 and slot 44 MTR GPU+0xde0000, one 0x15000 instance
 ///   (25G76: GPU+0xe08000, two 0x8000 instances).
-/// - AGFPIOGFXHALRelativeOffsetTableG18G (0xfffffe0007152228, 12 records):
+/// - AGFPIOGFXHALRelativeOffsetTableG18G (12 records):
 ///   slot 17 GPU+0 size 0x36000 (25G76 0x21400), Fender slots 31..37/40 at the
 ///   25G76 offsets, new 35 (KSMFE, 0xd28000) and 49 (FenderRegsHWL, 0xe18000);
 ///   +0x18 is the table offset. 25G76 slot 50 (DpwrMXU, 0x14400) is gone.
@@ -4930,7 +4941,7 @@ pub(crate) fn encode_g18g_26a428_hw_data(
 
 // --- Perf/policy block and the blocks around it (plan step 1.6) -------------------
 
-/// KEXT_PROVEN (26A428 initPowerAndPerformanceData 0xfffffe0008c0807c): the
+/// KEXT_PROVEN (26A428 initPowerAndPerformanceData): the
 /// host bzeros 0x7800 bytes, memmoves a 0x160-byte host config to +0xb0 and
 /// stores mach_absolute_time() at +0x6c14 (25G76: +0x651c).
 pub(crate) const G18G_26A428_POLICY_BOOT_TIMESTAMP: usize = 0x6c14;

@@ -27,13 +27,14 @@ static void record_single(u64 arg)
 	struct kunit *test = kunit_get_current_test();
 	struct tlbi_test_state *state = test->priv;
 	u64 address = (arg & GENMASK_ULL(43, 0)) << 12;
+	u64 ttl = FIELD_GET(TLBI_TTL_MASK, arg);
 	u64 hint = 0;
 
 	if (alternative_has_cap_unlikely(ARM64_HAS_ARMv8_4_TTL) && state->level <= 3)
 		hint = (test_tg(state->shift) << 2) | state->level;
 	KUNIT_EXPECT_EQ(test, address, state->next);
 	KUNIT_EXPECT_EQ(test, arg >> 48, (u64)state->asid);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(TLBI_TTL_MASK, arg), hint);
+	KUNIT_EXPECT_EQ(test, ttl, hint);
 	state->next += state->stride;
 	state->single_ops++;
 	KUNIT_EXPECT_LE(test, state->next, state->end);
@@ -46,12 +47,13 @@ static void record_range(u64 arg)
 	u64 address = FIELD_GET(TLBIR_BADDR_MASK, arg) << (state->lpa2 ? 16 : state->shift);
 	u64 count = (FIELD_GET(TLBIR_NUM_MASK, arg) + 1) <<
 		    (5 * FIELD_GET(TLBIR_SCALE_MASK, arg) + 1);
+	u64 tg = FIELD_GET(TLBIR_TG_MASK, arg);
+	u64 ttl = FIELD_GET(TLBIR_TTL_MASK, arg);
 
 	KUNIT_EXPECT_EQ(test, address, state->next);
 	KUNIT_EXPECT_EQ(test, arg >> 48, (u64)state->asid);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(TLBIR_TG_MASK, arg), (u64)test_tg(state->shift));
-	KUNIT_EXPECT_EQ(test, FIELD_GET(TLBIR_TTL_MASK, arg),
-			state->level > 3 ? 0ULL : (u64)state->level);
+	KUNIT_EXPECT_EQ(test, tg, (u64)test_tg(state->shift));
+	KUNIT_EXPECT_EQ(test, ttl, state->level > 3 ? 0ULL : (u64)state->level);
 	if (state->lpa2)
 		KUNIT_EXPECT_TRUE(test, IS_ALIGNED(address, SZ_64K));
 	state->next += count << state->shift;

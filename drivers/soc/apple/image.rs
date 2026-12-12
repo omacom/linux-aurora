@@ -98,6 +98,15 @@ impl Body {
         Body { bytes: KVec::new() }
     }
 
+    /// A body with room for `capacity` bytes, for one holding a secret: it
+    /// is never reallocated (and an old copy left unwiped) while it stays
+    /// within that.
+    pub(crate) fn with_capacity(capacity: usize) -> Result<Body> {
+        Ok(Body {
+            bytes: KVec::with_capacity(capacity, GFP_KERNEL)?,
+        })
+    }
+
     pub(crate) fn put_u32(&mut self, v: u32) -> Result<()> {
         self.bytes.extend_from_slice(&v.to_le_bytes(), GFP_KERNEL)?;
         Ok(())

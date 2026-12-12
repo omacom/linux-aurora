@@ -22,6 +22,18 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t6031-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-smc-notice;
+	};
+
 	soc: soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -59,11 +71,39 @@
 
 #include "t6031-misc-interfaces.dtsi"
 
+#include "t6031-usb4.dtsi"
+
 &smc_hwmon {
-	/* M3 Max die keys; absent firmware keys are skipped. */
-	apple,soc-die-keys = "Tf04", "Tf06", "Tf09", "Tf0A", "Tf0B",
-			     "Tf14", "Tf16", "Tf19", "Tf1A", "Tf1B",
-			     "Tf24", "Tf26", "Tf29", "Tf2A", "Tf2B",
-			     "Tf34", "Tf36", "Tf39", "Tf3A", "Tf3B",
-			     "Tf44", "Tf46", "Tf49", "Tf4A", "Tf4B";
+	/*
+	 * Hardware-verified on a 16-core J516C (MacBook Pro 16", M3 Max):
+	 * - E-cluster (4 Sawtooth cores): Te05, Te0L, Te0P, Te0S (tracking
+	 *   E-cluster loads and cooling cleanly; excluding peak-latched
+	 *   Te06/Te0M/Te0Q/Te0T).
+	 * - P0-cores (cpu_p00..p05, middle key of each +7 C SMC triplet):
+	 *   Tp0V, Tp0b, Tp1J, Tp1R, Tp0h, Tp0n (+8.7 to +10.8 C single-core).
+	 * - P1-cores (cpu_p10..p15, middle key of each +7 C SMC triplet):
+	 *   Tp2A, Tp2I, Tp2Q, Tp2Y, Tp34, Tp3C (+8.0 to +10.1 C single-core).
+	 * - Verified live GPU/fabric Tf keys (+12.5 to +30.4 C under Vulkan GPU
+	 *   load, cooling cleanly afterward; excluding peak-latched Tf06, Tf16,
+	 *   Tf26, Tf36, Tf46 that froze macsmc_soc_die after load).
+	 * Absent or fused-off keys on binned 14-core T6034 SKUs are skipped at
+	 * probe or guarded by macsmc-hwmon die_seen until valid.
+	 */
+	apple,soc-die-keys = "Te05", "Te0L", "Te0P", "Te0S",
+			     "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			     "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C",
+			     "Tf04", "Tf09",
+			     "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+			     "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+			     "Tf34", "Tf44";
+	/*
+	 * SoC die limits from the J516c ADT /arm-io/pmp/iop-pmp-nub: the PMP's
+	 * fast die control holds the average die temperature at
+	 * fast-die-ctrl-ts-avg-temp (100 C) and the hottest die sensor at the
+	 * fast-die-ctrl-loop target (110 C). Power consumers shed performance
+	 * from the first and hold their lowest state at the second.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+	apple,thermal-pressure-key = "mTPL";
 };

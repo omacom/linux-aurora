@@ -563,8 +563,296 @@ static void unconfirmed_close(void)
 	free(ctx[1].sess);
 }
 
+static void set_dapf(u8 *regs, unsigned int idx, u32 ctrl, u64 start, u64 end)
+{
+	u8 *r = regs + idx * AVE_DAPF_STRIDE;
+
+	writel(ctrl, r + AVE_DAPF_CTRL);
+	writeq(start, r + AVE_DAPF_START);
+	writeq(end, r + AVE_DAPF_END);
+}
+
+/*
+ * Pre-start CPU DART filter guard rejects unmapped filters and zero, wrapping,
+ * excluded, or disabled ranges.
+ */
+static void cpu_dart_filter(void)
+{
+	static const struct ave_variant t8103_v = {
+		.regs = &regs,
+		.vcbar_mask = GENMASK_ULL(41, 11),
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID | AVE_COPROC_VCBAR_M1_LOADER,
+		.vcbar_text_phys = true,
+		.text_link_cell = 0x423c,
+	};
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
+	/* The M5 Pro/Max: no link cell, a filter of register windows only. */
+	static const struct ave_variant t6050_v = {
+		.regs = &regs,
+		.vcbar_mask = U64_MAX,
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	};
+#endif
+	const u64 text = 0x800a20000ULL, text_last = text + 0x114000 - 1;
+	const u64 alias = 0xf00114000ULL;
+	u8 dapf_regs[AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE] = {};
+	struct ave_dapf_entry e[AVE_DAPF_ENTRIES] = {};
+	u64 first = 0, last = 0;
+
+	init();
+	ave.variant = &t8103_v;
+	ave.text.phys = text;
+	ave.text.size = 0x114000;
+	ave.data.size = 0x128000;
+	ave.data_alias = alias;
+	ave.dapf = dapf_regs;
+	ave.dapf_phys = 0x267044000ULL;
+
+	set_dapf(dapf_regs, 0, 0x11, text, text_last);
+	set_dapf(dapf_regs, 1, 0x33, 0xf00000000ULL, 0xfffffffffULL);
+	ave_fw_read_dapf(&ave, e);
+	assert(!ave_fw_filter_gap(&ave, e, &first, &last));
+	assert(ave_fw_check_filter(&ave) == 0);
+
+	/* Required filter missing or unmapped is refused despite valid handoff. */
+	ave.dapf = NULL;
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+	ave.variant = &variant;
+	assert(ave_fw_check_filter(&ave) == 0);
+	ave.variant = &t8103_v;
+	ave.dapf = dapf_regs;
+
+	/* Mapped, unprogrammed filter (all-zero entries) is refused as TEXT. */
+	memset(dapf_regs, 0, sizeof(dapf_regs));
+	ave_fw_read_dapf(&ave, e);
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "TEXT"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+	set_dapf(dapf_regs, 0, 0x11, text, text_last);
+	set_dapf(dapf_regs, 1, 0x33, 0xf00000000ULL, 0xfffffffffULL);
+	ave_fw_read_dapf(&ave, e);
+
+	/* Unlinked handoff (zero DATA alias) is refused even with a TEXT-only filter. */
+	ave.data_alias = 0;
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "DATA"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+	set_dapf(dapf_regs, 1, 0, 0, 0);
+	ave_fw_read_dapf(&ave, e);
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "DATA"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+	/* Wrapping and excluded DATA alias (raw DART address, unprogrammed, sleep-cleared). */
+	ave.data_alias = U64_MAX - 0x1000ULL;
+	set_dapf(dapf_regs, 1, 0x33, 0xf00000000ULL, 0xfffffffffULL);
+	ave_fw_read_dapf(&ave, e);
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "DATA"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+	ave.data_alias = 0x114000ULL;
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "DATA"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+	ave.data_alias = alias;
+	set_dapf(dapf_regs, 1, 0, 0, 0);
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+	set_dapf(dapf_regs, 1, 0x30, 0xf00000000ULL, 0xfffffffffULL);
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+	/* Sleep-cleared TEXT entry is refused as TEXT. */
+	set_dapf(dapf_regs, 1, 0x33, 0xf00000000ULL, 0xfffffffffULL);
+	set_dapf(dapf_regs, 0, 0x10, text, text_last);
+	ave_fw_read_dapf(&ave, e);
+	assert(!strcmp(ave_fw_filter_gap(&ave, e, &first, &last), "TEXT"));
+	assert(ave_fw_check_filter(&ave) == -ENODEV);
+
+#ifdef TEST_AVE_DATA_ALIAS_HELPER
+	/* No DATA alias is demanded where the firmware has none, filter named or not. */
+	ave.variant = &t6050_v;
+	ave.data_alias = 0;
+	memset(dapf_regs, 0, sizeof(dapf_regs));
+	set_dapf(dapf_regs, 0, 0x31, 0x23a3e0c110ULL, 0x23a3e2881fULL);
+	set_dapf(dapf_regs, 1, 0x31, 0x23a3e58000ULL, 0x23a3e58003ULL);
+	ave_fw_read_dapf(&ave, e);
+	assert(!ave_fw_needs_data_alias(&ave));
+	assert(!ave_fw_filter_gap(&ave, e, &first, &last));
+	assert(ave_fw_check_filter(&ave) == 0);
+	ave.dapf = NULL;
+	assert(!ave_fw_needs_data_alias(&ave));
+	assert(ave_fw_check_filter(&ave) == 0);
+	ave.variant = &t8103_v;
+	assert(ave_fw_needs_data_alias(&ave));
+#endif
+}
+
+static unsigned int quarantined(void)
+{
+	unsigned int n = 0;
+
+	for (struct ave_session *s = ave.failed_sessions; s; s = s->failed_next)
+		n++;
+	return n;
+}
+
+/*
+ * One session stays open, so the coprocessor never powers off and every
+ * session stopped beside it stays quarantined. Starting and stopping
+ * another one in the free slot again and again must not keep all their
+ * memory: once AVE_MAX_SESSIONS stopped sessions wait for the power loss,
+ * attaching one more is refused before the firmware is given anything.
+ * Ending the last session and losing power gives all of it back.
+ */
+static void quarantine_churn(void)
+{
+	unsigned int started = 0, refused = 0;
+	int ret;
+
+	init();
+	owners();
+	/* Session 1 stops; session 0 keeps encoding. */
+	mutex_lock(&ave.hw_lock);
+	ave_session_close(&ctx[1], false);
+	mutex_unlock(&ave.hw_lock);
+	ctx[1].sess->hdr.cpu = NULL;
+	ave_sess_destroy(&ctx[1]);
+	assert(quarantined() == 1 && !halts);
+
+	for (unsigned int i = 0; i < 8; i++) {
+		ctx[1].sess = calloc(1, sizeof(*ctx[1].sess));
+		assert(ctx[1].sess);
+		ctx[1].sess->p.slots = 2;
+		ctx[1].sess->p.codec = AVE_CODEC_H264;
+		submit_ctx = &ctx[1];
+		mutex_lock(&ave.hw_lock);
+		ret = ave_session_attach(&ctx[1]);
+		if (!ret) {
+			started++;
+			assert(ctx[1].sess->handed && ave.sessions[1] == &ctx[1]);
+			ave_session_close(&ctx[1], false);
+		} else {
+			refused++;
+			assert(ret == -EBUSY && !ctx[1].sess->handed && !ave.sessions[1]);
+		}
+		mutex_unlock(&ave.hw_lock);
+		ave_sess_destroy(&ctx[1]);
+		/* What waits for the power loss stays bounded. */
+		assert(quarantined() <= AVE_MAX_SESSIONS);
+	}
+	assert(started == AVE_MAX_SESSIONS - 1 && refused == 8 - started);
+	assert(ave.failed_count == AVE_MAX_SESSIONS && !halts);
+
+	/* The last session ends; once the power is gone, everything goes back. */
+	mutex_lock(&ave.hw_lock);
+	ave_session_close(&ctx[0], false);
+	mutex_unlock(&ave.hw_lock);
+	assert(halts == 1);
+	ctx[0].sess->hdr.cpu = NULL;
+	ave_sess_destroy(&ctx[0]);
+	*(u32 *)((char *)coproc + regs.ctrl) = 0;
+	*(u32 *)((char *)coproc + regs.boot_arg) = 0;
+	stop_seen = power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave.failed_sessions && !ave.failed_count);
+
+	/* A new session is admitted again. */
+	ctx[1].sess = calloc(1, sizeof(*ctx[1].sess));
+	assert(ctx[1].sess);
+	ctx[1].sess->p.slots = 2;
+	ctx[1].sess->p.codec = AVE_CODEC_H264;
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_session_attach(&ctx[1]));
+	ave_session_close(&ctx[1], false);
+	mutex_unlock(&ave.hw_lock);
+	ave_sess_destroy(&ctx[1]);
+	assert(ave.failed_count == 1);
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave.failed_sessions && !ave.failed_count);
+}
+
+/*
+ * Without a reset proof the reap keeps every stopped session for the whole
+ * boot, so sessions started one at a time would pile up with none running
+ * beside them. There the limit holds with no session running too.
+ */
+static void quarantine_no_witness(void)
+{
+	unsigned int started = 0, refused = 0;
+	int ret;
+
+	init();
+	ave.fw_state = AVE_FW_HALTED;
+	ave.witness_unusable = true;
+	for (unsigned int i = 0; i < 8; i++) {
+		ctx[0].sess = calloc(1, sizeof(*ctx[0].sess));
+		assert(ctx[0].sess);
+		ctx[0].sess->p.slots = 2;
+		ctx[0].sess->p.codec = AVE_CODEC_H264;
+		submit_ctx = &ctx[0];
+		mutex_lock(&ave.hw_lock);
+		/* The restart's reap has no proof and keeps the list. */
+		ave_sess_reap(&ave);
+		ret = ave_session_attach(&ctx[0]);
+		if (!ret) {
+			started++;
+			ave_session_close(&ctx[0], false);	/* the last one: halt */
+		} else {
+			refused++;
+			assert(ret == -EBUSY && !ctx[0].sess->handed && !ave.sessions[0]);
+		}
+		mutex_unlock(&ave.hw_lock);
+		ave_sess_destroy(&ctx[0]);
+		assert(quarantined() <= AVE_MAX_SESSIONS && !ave_session_count(&ave));
+	}
+	assert(started == AVE_MAX_SESSIONS && refused == 8 - started);
+	assert(ave.failed_count == AVE_MAX_SESSIONS && halts == AVE_MAX_SESSIONS);
+
+	/* Test cleanup only: a proof this firmware never gives. */
+	ave.witness_unusable = false;
+	stop_seen = power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	ave_sess_reap(&ave);
+	mutex_unlock(&ave.hw_lock);
+	assert(!ave.failed_sessions && !ave.failed_count);
+}
+
+/* A stream outside the domain refuses the start before any mailbox write. */
+static void dart_audit_before_mailbox(void)
+{
+	static u32 bank[0x1800 / 4];
+	static u8 ipc[SZ_16K], cfg[SZ_16K], log[AVE_LOG_BYTES];
+
+	init();
+	memset(bank, 0, sizeof(bank));
+	ave.ipc = (struct ave_buf){ .cpu = ipc, .alloc = sizeof(ipc) };
+	ave.boot_cfg = (struct ave_buf){ .cpu = cfg, .alloc = sizeof(cfg) };
+	ave.log = (struct ave_buf){ .cpu = log, .alloc = sizeof(log), .size = sizeof(log) };
+	ave.dart_regs[0] = bank;
+	ave.n_darts = 1;
+	bank[AVE_DART_PARAMS4 / 4] = 2;
+	bank[AVE_DART_TCR(0) / 4] = AVE_DART_TCR_TRANSLATE;
+	bank[AVE_DART_TTBR(0) / 4] = 0x80001;
+	bank[AVE_DART_TCR(1) / 4] = AVE_DART_TCR_BYPASS;
+	/* A refused start leaves a state the next attempt accepts. */
+	for (unsigned int attempt = 0; attempt < 2; attempt++) {
+		assert(ave_fw_boot(&ave) == -EPERM);
+		assert(ave_fw_idle(&ave));
+		assert(!ave.fw_ever_ran && !ave.data_dirty);
+	}
+	/* Control: a clean DART goes on to publish the boot words and start. */
+	bank[AVE_DART_TCR(1) / 4] = 0;
+	assert(ave_fw_boot(&ave) == -ETIMEDOUT);
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	assert(ave.fw_ever_ran && ave.boot_unanswered);
+}
+
 int main(void)
 {
+	dart_audit_before_mailbox();
+	cpu_dart_filter();
+	quarantine_churn();
+	quarantine_no_witness();
 	session_lifetime();
 	unconfirmed_close();
 	unusable_witness();
@@ -580,6 +868,7 @@ int main(void)
 	restore_data();
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "
-	     "session and MCTF pool lifetime, canary, unconfirmed Close, unusable witness");
+	     "session and MCTF pool lifetime, canary, unconfirmed Close, unusable witness, "
+	     "bounded quarantine beside a running session and without a reset proof");
 	return 0;
 }

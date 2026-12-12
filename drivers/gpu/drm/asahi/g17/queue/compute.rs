@@ -6,6 +6,7 @@
 pub(crate) mod exit;
 mod activation;
 mod configuration;
+pub(crate) mod reserve;
 pub(crate) mod retirement;
 
 use crate::g17::{
@@ -27,9 +28,10 @@ use retirement::{Cursors, RECORD_SLOTS};
 
 use crate::g17::now_ns;
 
-/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick 32 slots later
-/// is published; with IN_FLIGHT kicks outstanding at most, that kick has completed by then.
-const DESCRIPTORS: usize = 32;
+/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick `DESCRIPTORS`
+/// slots later is published; with `IN_FLIGHT` kicks outstanding at most, that kick has
+/// completed by then.
+const DESCRIPTORS: usize = crate::hw::t8140::queues::COMPUTE_DEPTH;
 // Descriptors and cached records are reused by slot, so both must outlast the in-flight window.
 const _: () =
     assert!(retirement::IN_FLIGHT <= DESCRIPTORS && retirement::IN_FLIGHT <= RECORD_SLOTS);
@@ -73,13 +75,132 @@ static_assert!(core::mem::offset_of!(GraphLayout, items) == ITEMS);
 
 /// Aliases are destroyed before the logical root they name. Superseded bindings remain owned
 /// until the first exact successful publication under their replacement has retired.
-/// Backing of a vacated pool and descriptor ring, freed outside the device
-/// mutex. Field order drops each client alias before the storage it names.
+/// Backing of a vacated pool and descriptor ring, freed or returned to its owner outside the
+/// device mutex. Field order drops each client alias before the storage it names.
 pub(crate) struct Vacated {
     _alias: Option<mmu::KernelMapping>,
-    _pages: Option<crate::g17::freelist::Pages>,
+    pages: Option<crate::g17::freelist::Pages>,
     _descriptors: Option<mmu::KernelMapping>,
-    _ring: Option<DescriptorRing>,
+    ring: Option<DescriptorRing>,
+    /// The ring, when the firmware may still store through it: the caller parks it.
+    park: Option<ParkedRing>,
+    /// A spare kit freed with the rest.
+    _kit: Option<Kit>,
+    /// The owner whose backing the pages and ring are, which they go back to while it has
+    /// compute commands ([`reserve`]).
+    owner: Option<u64>,
+    /// The owner's spares, which the pages and ring return to when this is dropped.
+    returns: Option<Arc<reserve::Reserve>>,
+}
+
+impl Drop for Vacated {
+    fn drop(&mut self) {
+        let Some(reserve) = self.returns.take() else { return };
+        // The pages and ring map at the same client addresses again: their views go first.
+        self.drop_aliases();
+        reserve.give_back(self.pages.take(), self.ring.take());
+    }
+}
+
+impl Vacated {
+    /// Spare backing to free off the device mutex.
+    pub(crate) fn spares(pages: Option<crate::g17::freelist::Pages>, ring: Option<DescriptorRing>,
+        kit: Option<Kit>) -> Self {
+        Self { _alias: None, pages, _descriptors: None, ring, park: None, _kit: kit, owner: None, returns: None }
+    }
+    /// A parked ring the firmware is done with, to be dropped off-lock like any vacated backing.
+    pub(crate) fn parked(ring: ParkedRing) -> Self {
+        Self { _alias: None, pages: None, _descriptors: None, ring: None, park: Some(ring), _kit: None, owner: None,
+            returns: None }
+    }
+    pub(crate) fn take_park(&mut self) -> Option<ParkedRing> {
+        self.park.take()
+    }
+    /// The owner the pages and ring go back to.
+    pub(crate) fn returns_to(&self) -> Option<u64> {
+        self.owner
+    }
+    /// Returns the pages and ring to `reserve`, their owner's, when this is dropped.
+    pub(crate) fn return_to(&mut self, reserve: Arc<reserve::Reserve>) {
+        self.returns = Some(reserve);
+    }
+    /// Whether dropping this frees pool pages or a ring, rather than returning them to their
+    /// owner or freeing only client views.
+    pub(crate) fn frees_backing(&self) -> bool {
+        self.returns.is_none() && (self.pages.is_some() || self.ring.is_some())
+    }
+    /// Drops the client views of the backing now.
+    pub(crate) fn drop_aliases(&mut self) {
+        drop(self._alias.take());
+        drop(self._descriptors.take());
+    }
+}
+
+/// Vacated descriptor rings kept out of the pool at once, at most (`ParkedRing`): 16 MiB.
+pub(crate) const MAX_PARKED: usize = 32;
+
+/// The firmware may still store a stamp through a vacated ring: kicks were published into it
+/// (`newest`), and the queue's `stamp` does not cover the newest (or cannot be read), or the
+/// stamps of the newest kick's work-state node are not due (`stores_due`; None without a node).
+///
+/// The firmware stores an ioctl's stamps through each kick's own descriptor only once its node
+/// drained and no older node of its context is live (`WorkStateLease::stamps_due`), and every
+/// descriptor's stamp_va names the queue's one stamp word: a later kick can move the word past an
+/// older kick whose store is still to come. Stamps of a context come due in node order.
+fn stamp_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>) -> bool {
+    newest.is_some_and(|kick| {
+        !stamp.is_some_and(|stamp| retirement::stamp_covers(stamp, kick)) || stores_due == Some(false)
+    })
+}
+
+/// As `stamp_owed`, or kicks were published into the ring while the device holds work retired
+/// without its stamps (`withheld`): the firmware flushes the stamps it withheld behind such work
+/// only when it drains it, and the kick's own stamp and node may look settled before that
+/// (2026-11-24, m4.184 and m4.185: the crash stored a withheld stamp through a vacated ring
+/// that the pool had reused zero-filled, 5-16 ms after the vacancy, 60-140 ms after a render
+/// watchdog gave up).
+fn ring_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>, withheld: bool) -> bool {
+    stamp_owed(stamp, newest, stores_due) || (newest.is_some() && withheld)
+}
+
+/// A vacated descriptor ring the firmware may still store through. It stays mapped and keeps
+/// its content (the pool zero-fills an object only when it reuses it) until `releasable`. No
+/// VM has a view of it: the owner's client alias went at the vacancy, and the queue rearms a
+/// fresh ring for its next owner.
+///
+/// The late completion of an owed kick runs in the context that published it, so the ring also
+/// keeps that context's firmware pages (scheduler page, work storage, execution identity and
+/// QoS row), as a parked render pair keeps its scheduler page. The queue gives them up at its
+/// next owner's bind, and the newest kick's lease goes once its stamps come due. (On m4.197,
+/// 2026-11-27, the firmware's completion path cleaned 0x68 bytes of an unmapped kernel object
+/// 24 ms after a ring was parked.) The pages are kernel-only, as the ring is, and go with it.
+pub(crate) struct ParkedRing {
+    _ring: DescriptorRing,
+    _owner: Option<crate::g17::context::FirmwarePages>,
+    qid: u8,
+    newest_kick: u64,
+    work: Option<Arc<WorkStateLease>>,
+}
+
+impl ParkedRing {
+    pub(crate) fn qid(&self) -> u8 {
+        self.qid
+    }
+    /// Whether the firmware is done with it, given its QID's queue `stamp` now (None without a
+    /// queue for the QID any more: nothing reads that word then, and only the node and the
+    /// device decide) and whether the device still holds work retired without its stamps. A
+    /// node whose stamps came due is let go: a held node counts as live ahead of every newer node
+    /// of its context.
+    pub(crate) fn releasable(&mut self, stamp: Option<Option<u32>>, withheld: bool) -> bool {
+        let due = self.work.as_ref().map(|work| work.stamps_due().unwrap_or(false));
+        if due == Some(true) {
+            self.work = None;
+        }
+        match stamp {
+            Some(stamp) => !ring_owed(stamp, Some(self.newest_kick), due, withheld),
+            None => due != Some(false) && !withheld,
+        }
+    }
 }
 
 pub(crate) struct Binding {
@@ -114,8 +235,8 @@ impl DescriptorRing {
     /// does render descriptors: the host rewrites a slot only after the kick
     /// that last used it retired (at most `DESCRIPTORS` kicks are in flight),
     /// by when that kick's accounting store is in memory. The hardware reads
-    /// the same pages through an uncached canonical low alias; on M5 the
-    /// kernel mapping, in the upper half every execution context includes, is
+    /// the same pages through an uncached canonical low alias; the kernel
+    /// mapping, in the upper half every execution context includes, is
     /// firmware-only.
     pub(crate) fn new(alloc: &Allocator<'_>, objects: &Arc<Pool>) -> Result<Self> {
         let size = DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
@@ -124,16 +245,23 @@ impl DescriptorRing {
             Family::Descriptor,
             size,
             if alloc.uat.is_m5() { 0 } else { size },
-            if alloc.uat.is_m5() { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW },
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        let low = object.alias_in(
+        let low = object.alias_in_highest(
             alloc.uat.kernel_lower_vm(),
             alloc.uat.kernel_lower_dynamic_range(),
             mmu::UAT_PGSZ as u64,
             mmu::PROT_GPU_SHARED_RW,
         )?;
         Ok(Self { low, object })
+    }
+
+    /// Clears the ring for its owner's next queue, as the pool clears a reused object. The caller
+    /// has seen the firmware consume the release of the queue that held it.
+    pub(crate) fn clear(&mut self) {
+        self.object.bytes_mut().fill(0);
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -168,28 +296,42 @@ struct Graph {
     mcache: bool,
 }
 
-impl Graph {
+/// The firmware-shared objects of one compute QID but its descriptor ring, allocated before a
+/// QID is reserved for them. None names an owner yet.
+pub(crate) struct GraphObjects {
+    preempt: KernelObject,
+    usage: KernelObject,
+    operand: KernelObject,
+    support: KernelObject,
+    m5_timestamps: Option<Arc<KernelObject>>,
+    graph: KernelObject,
+    context_low: Option<KernelObject>,
+    context_high: Option<KernelObject>,
+    records: KernelObject,
+    cached_records: PooledObject,
+}
+
+impl GraphObjects {
     fn new(
         alloc: &Allocator<'_>,
         objects: &Arc<Pool>,
-        context: &Context,
-        pointers: PointerLayout,
         operand_state: &'static OperandState,
-        board: Option<&'static Board>,
-        program: ComputeProgram,
         m5: bool,
-        mcache: bool,
     ) -> Result<Self> {
         let page = mmu::UAT_PGSZ as u64;
-        let prot = mmu::PROT_GPU_FW_SHARED_RW;
+        // The kernel's mappings of the queue's records sit in the upper half, which every
+        // execution context includes: only the firmware reaches them there. The GPU reaches the
+        // preemption buffer and usage page through the aliases a binding maps into its VM.
+        let prot = mmu::PROT_FW_SHARED_RW;
+        // The kernel lower VM is context 0's alone.
+        let lower = mmu::PROT_GPU_FW_SHARED_RW;
         let cpu = CpuMap::WriteCombined;
-        let ring = DescriptorRing::new(alloc, objects)?;
         let preempt = alloc.kernel(0x4000, page, prot, cpu)?;
         let usage = alloc.kernel(mmu::UAT_PGSZ, page, prot, cpu)?;
-        let operand = alloc.lower(operand_state.size, page, prot, cpu)?;
-        // The M5 support page is firmware-only; the GPU has no access to it.
-        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { prot };
-        let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, support_prot, cpu)?;
+        let operand = alloc.lower(operand_state.size, page, lower, cpu)?;
+        // The support page holds the completion stamp the host retires commands on: it is
+        // firmware-only, as the queue's records are.
+        let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, prot, cpu)?;
         if !m5 {
             let support_va = support.gpu_va();
             support.write(0, support_va + page)?;
@@ -200,11 +342,39 @@ impl Graph {
         // Keep the compute graph uncached: the firmware writes runtime state
         // into the queue record while the host rewrites its owner fields on
         // rebind (`Graph::set_owner`) and wraps the item ring. Firmware-cached
-        // G17 mappings are non-coherent with host writes and cannot be flushed,
-        // so dirty firmware lines would revert host updates. An installed
+        // G17 mappings are non-coherent with host writes and have no targeted
+        // flush (only a scheduler release flushes the firmware data cache), so
+        // dirty firmware lines would revert host updates. An installed
         // compute graph lives until firmware stop and does not need the reuse
         // pool.
-        let mut graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;
+        let graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;
+        let (context_low, context_high) = if m5 { (None, None) } else {
+            (Some(alloc.lower(CONTEXT_SIZE, page, lower, cpu)?),
+             Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
+        };
+        let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
+        let m5_timestamps = if m5 {
+            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, mmu::PROT_GPU_FW_SHARED_RW, cpu)?,
+                GFP_KERNEL)?)
+        } else { None };
+        let cached_records = objects.allocate(
+            alloc,
+            Family::QueueConfig,
+            RECORD_SLOTS * CACHED_RECORD_STRIDE,
+            RECORD_SLOTS * CACHED_RECORD_STRIDE,
+            prot,
+            cpu,
+        )?;
+        Ok(Self {
+            preempt, usage, operand, support, m5_timestamps, graph, context_low, context_high,
+            records, cached_records,
+        })
+    }
+}
+
+impl Graph {
+    /// Writes `context`'s queue record into `objects`: stores only.
+    fn initialize(graph: &mut KernelObject, context: &Context, pointers: PointerLayout, m5: bool) -> Result {
         let graph_va = graph.gpu_va();
         graph.initialize::<GraphLayout>(0, |view| {
             view.pointers = PointerBlock::new(&pointers)?;
@@ -230,23 +400,24 @@ impl Graph {
         } else {
             graph.write(0, QueueRecord::new(&record))?;
         }
-        let (context_low, context_high) = if m5 { (None, None) } else {
-            (Some(alloc.lower(CONTEXT_SIZE, page, prot, cpu)?),
-             Some(alloc.kernel(CONTEXT_SIZE, page, prot, cpu)?))
-        };
-        let records = alloc.kernel(RECORD_SLOTS * RECORD_STRIDE, page, prot, cpu)?;
-        let m5_timestamps = if m5 {
-            Some(Arc::new(alloc.kernel(RECORD_SLOTS * 16, page, prot, cpu)?, GFP_KERNEL)?)
-        } else { None };
-        let cached_records = objects.allocate(
-            alloc,
-            Family::QueueConfig,
-            RECORD_SLOTS * CACHED_RECORD_STRIDE,
-            RECORD_SLOTS * CACHED_RECORD_STRIDE,
-            prot,
-            cpu,
-        )?;
-        Ok(Self {
+        Ok(())
+    }
+
+    fn new(
+        objects: GraphObjects,
+        ring: DescriptorRing,
+        pointers: PointerLayout,
+        operand_state: &'static OperandState,
+        board: Option<&'static Board>,
+        program: ComputeProgram,
+        m5: bool,
+        mcache: bool,
+    ) -> Self {
+        let GraphObjects {
+            preempt, usage, operand, support, m5_timestamps, graph, context_low, context_high,
+            records, cached_records,
+        } = objects;
+        Self {
             m5,
             ring: Some(ring),
             preempt,
@@ -266,7 +437,7 @@ impl Graph {
             board,
             program,
             mcache,
-        })
+        }
     }
 
     /// All fallible mapping work finishes before replacing a physical queue's logical owner.
@@ -276,23 +447,31 @@ impl Graph {
         kick_alias: mmu::KernelMapping,
         pool_alias: Option<mmu::KernelMapping>,
     ) -> Result<Binding> {
+        Self::map_binding(
+            self.m5, self.ring.as_ref().ok_or(EAGAIN)?, &self.preempt, &self.usage,
+            &self.operand, self.context_low.as_ref(), context, kick_alias, pool_alias,
+        )
+    }
+
+    fn map_binding(
+        m5: bool, ring: &DescriptorRing, preempt: &KernelObject, usage: &KernelObject,
+        operand: &KernelObject, context_low: Option<&KernelObject>, context: Arc<Context>,
+        kick_alias: mmu::KernelMapping, pool_alias: Option<mmu::KernelMapping>,
+    ) -> Result<Binding> {
         if !context.is_current() {
             return Err(EFAULT);
         }
         let vm = context.vm();
-        if !self.m5 { vm.install_job_context_aliases()?; }
-        let descriptors = self.descriptor_alias(vm)?;
-        let prot = if self.m5 { mmu::PROT_GPU_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
+        let descriptors = ring.object.map_alias(vm, ring.low.iova(), mmu::PROT_GPU_SHARED_RO)?;
+        let prot = if m5 { mmu::PROT_GPU_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
         let page = mmu::UAT_PGSZ as u64;
         let private = vm.client_private_range();
-        let preempt = self
-            .preempt
+        let preempt = preempt
             .alias_in(vm, private.clone(), page, prot)?;
-        let usage = self.usage.alias_in(vm, private.clone(), page, prot)?;
-        let operand = self
-            .operand
+        let usage = usage.alias_in(vm, private.clone(), page, prot)?;
+        let operand = operand
             .alias_in(vm, private.clone(), page, prot)?;
-        let queue_context = self.context_low.as_ref()
+        let queue_context = context_low
             .map(|context| context.alias_in(vm, private.clone(), page, prot)).transpose()?;
         Ok(Binding {
             _kick_alias: kick_alias,
@@ -590,39 +769,34 @@ struct ConfigIdentity {
     context: u32,
 }
 
-/// A private physical pool whose descriptor row is installed before allocating its kick ring.
-/// The QID remains unpublished throughout construction.
-pub(crate) struct PoolBacking {
-    pool: ComputePool,
-    id: kick::Id,
+/// Everything a fresh compute queue needs but its pool pages and descriptor ring: the pool's
+/// control and state, the kick ring and the graph's objects. Allocated before a QID is reserved
+/// for it; [`Queue::new_channel`] binds it to one with stores only. Device memory: an installed
+/// queue keeps it until processor stop, past its first owner.
+pub(crate) struct Kit {
+    pool: crate::g17::freelist::PoolObjects,
+    kick: kick::ComputeRing,
+    graph: GraphObjects,
 }
 
-impl PoolBacking {
-    pub(crate) fn new(alloc: &Allocator<'_>, id: kick::Id, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        let pool = ComputePool::new(alloc, id.qid(), required, client)?;
-        Ok(Self { pool, id })
-    }
-
-    /// Fresh page-pool row data, installed once while the QID is still unpublished.
-    pub(crate) fn pool_descriptor(&self) -> Result<PoolDescriptor> {
-        self.pool.descriptor()
+impl Kit {
+    pub(crate) fn new(
+        alloc: &Allocator<'_>,
+        objects: &Arc<Pool>,
+        operand_state: &'static OperandState,
+        m5: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            pool: crate::g17::freelist::PoolObjects::new(alloc)?,
+            kick: kick::ComputeRing::new(alloc)?,
+            graph: GraphObjects::new(alloc, objects, operand_state, m5)?,
+        })
     }
 }
 
-/// A physical pool and kick ring prepared before the device-global compute scheduler and
-/// descriptor graph. No logical VM aliases or firmware publication exist at this stage.
-pub(crate) struct Backing {
-    pool: ComputePool,
-    kick: kick::Queue,
-}
-
-impl Backing {
-    pub(crate) fn new(alloc: &Allocator<'_>, backing: PoolBacking) -> Result<Self> {
-        let PoolBacking { pool, id } = backing;
-        let kick = kick::Queue::compute(alloc, id)?;
-        Ok(Self { pool, kick })
-    }
+/// The page-pool row of a fresh queue's pool at QID `qid`, installed before the queue is built.
+pub(crate) fn pool_descriptor(pages: &crate::g17::freelist::Pages, qid: u8) -> Result<PoolDescriptor> {
+    pages.descriptor(ComputePool::slot(qid))
 }
 
 /// Installed graph and its exact logical owner. A released idle graph may change owners only
@@ -694,8 +868,18 @@ pub(crate) struct Queue {
     graph: Graph,
     active: Fifo<Active>,
     replays: Fifo<Arc<Packet>>,
+    /// Sequence and completion fence of failed commands whose
+    /// `Deferred::Retired(_, Err(_))` fence signal has not yet run outside the
+    /// device mutex; keeps consumers from bypassing them in the same event pass
+    /// without pinning `Packet`/`Context`/VM memory.
+    pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
     replay_retirement: bool,
     replay_error: Option<Error>,
+    /// The newest kick published into the current descriptor ring, and its ioctl's work-state
+    /// node: until both are settled the firmware may still store through the ring (`ring_owed`).
+    /// The lease goes at the first retirement pass that finds its stamps due.
+    newest_kick: Option<u64>,
+    newest_work: Option<Arc<WorkStateLease>>,
     replay_prepared: bool,
     /// Since when the replay front waits for its render consumers (see compute_replay).
     consumer_wait_since: Option<u64>,
@@ -707,6 +891,9 @@ pub(crate) struct Queue {
     /// The owner re-arming this vacant queue: only it builds the fresh backing, so concurrent
     /// waiters do not each build a pool for the same queue.
     rearm_for: Option<u64>,
+    /// The owner whose compute backing (pool pages, descriptor ring) this queue holds: it goes
+    /// back to that owner when the queue gives it back. None once the owner closed.
+    backing_owner: Option<u64>,
     configuration: Option<configuration::Configuration>,
     m5_install: Option<u32>,
     /// Bit `p` set once a work slot of priority class `p` named this queue.
@@ -723,6 +910,8 @@ pub(crate) struct Queue {
     /// A channel error of this queue waits for the firmware to consume its acknowledgement: the
     /// queue keeps its owner and backing until then.
     channel_error: bool,
+    /// The firmware this queue was installed on is gone.
+    outlived: bool,
     /// Prepared packets of the bound owner about to publish (see [`Self::claim`]).
     claims: u32,
     last_published: u64,
@@ -744,46 +933,35 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    /// The caller reserves a QID first, cancels it on construction failure, and retains every
-    /// successfully installed queue until processor stop. Shared VM apertures precede this call.
-    pub(crate) fn new(
-        alloc: &Allocator<'_>,
-        objects: &Arc<Pool>,
-        backing: Backing,
-        owner: u64,
-        context: Arc<Context>,
-        pointers: PointerLayout,
-        operand_state: &'static OperandState,
-        board: Option<&'static Board>,
-        program: ComputeProgram,
-        m5: bool,
-        mcache: bool,
-    ) -> Result<Self> {
-        Self::new_channel(
-            alloc,
-            objects,
-            backing,
-            owner,
-            context,
-            pointers,
-            operand_state,
-            board,
-            program,
-            m5,
-            mcache,
-            0,
-        )
+    /// The firmware booted cold: this pre-restore queue is dead. It must not
+    /// message the fresh firmware or be handed to a new client.
+    pub(crate) fn retire_for_cold_boot(&mut self) {
+        self.outlived = true;
+        self.forget_firmware();
     }
 
+
+    /// The firmware booted cold and knows nothing of this queue: its next command
+    /// installs it again, as the first one did.
+    pub(crate) fn forget_firmware(&mut self) {
+        self.installed = false;
+        self.ordinal = 0;
+        self.outer_started = 0;
+        self.published_config = None;
+        self.config_cache = None;
+        self.m5_install = None;
+    }
+
+    /// The caller reserves a QID first, cancels it on construction failure, and retains every
+    /// successfully installed queue until processor stop. Shared VM apertures precede this call.
     #[expect(
         clippy::too_many_arguments,
         reason = "A sibling compute queue takes the same physical graph inputs plus its channel \
                   identity."
     )]
     pub(crate) fn new_channel(
-        alloc: &Allocator<'_>,
-        objects: &Arc<Pool>,
-        backing: Backing,
+        backing: &mut Option<(Kit, crate::g17::freelist::Pages, DescriptorRing)>,
+        id: kick::Id,
         owner: u64,
         context: Arc<Context>,
         pointers: PointerLayout,
@@ -793,18 +971,33 @@ impl Queue {
         m5: bool,
         mcache: bool,
         channel_index: u8,
-    ) -> Result<Self> {
-        let Backing { mut pool, mut kick } = backing;
+        install_row: impl FnOnce(PoolDescriptor) -> Result,
+    ) -> Result<KBox<Self>> {
+        let (kit, pages, ring) = backing.as_mut().ok_or(ENOSPC)?;
+        if id.engine() != DataMaster::Compute { return Err(EINVAL); }
+        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (active, replays) = (Fifo::new()?, Fifo::new()?);
-        let mut graph =
-            Graph::new(alloc, objects, &context, pointers, operand_state, board, program, m5, mcache)?;
-        let kick_alias = kick.map_client(context.vm())?;
-        let pool_alias = Some(pool.map_client(context.vm())?);
-        let binding = graph.bind(context.clone(), kick_alias, pool_alias)?;
+        let pending_failed = KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?;
+        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
+        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;
+        Graph::initialize(&mut kit.graph.graph, &context, pointers, m5)?;
+        let kick_alias = kit.kick.map_client(context.vm())?;
+        let pool_alias = Some(pages.map_client(context.vm())?);
+        let binding = Graph::map_binding(
+            m5, ring, &kit.graph.preempt, &kit.graph.usage, &kit.graph.operand,
+            kit.graph.context_low.as_ref(), context.clone(), kick_alias, pool_alias,
+        )?;
+        // Until the row is visible a failure returns the original backing to
+        // its owner. Every remaining step is an infallible ownership transfer.
+        install_row(pool_descriptor(pages, id.qid())?)?;
+        let (kit, pages, ring) = backing.take().expect("borrowed fresh backing");
+        let pool = ComputePool::bind(kit.pool, id.qid(), pages, context.vm().id());
+        let kick = kick::Queue::compute(kit.kick, id);
+        let graph = Graph::new(kit.graph, ring, pointers, operand_state, board, program, m5, mcache);
         context.mark_published();
         context.note_compute_binding(true);
         crate::g17::trace::bind(crate::g17::trace::COMPUTE, kick.id().qid(), context.id(), 0);
-        Ok(Self {
+        Ok(boxed.write(Self {
             owner: Some(owner),
             channel_index,
             binding_noted: true,
@@ -826,14 +1019,18 @@ impl Queue {
             graph,
             active,
             replays,
+            pending_failed,
             replay_retirement: false,
             replay_error: None,
+            newest_kick: None,
+            newest_work: None,
             replay_prepared: false,
             consumer_wait_since: None,
             exit: None,
             kill_wait: None,
             installed: false,
             rearm_for: None,
+            backing_owner: Some(owner),
             configuration: None,
             m5_install: None,
             outer_started: 0,
@@ -843,6 +1040,7 @@ impl Queue {
             submitted: 0,
             fault_stamp: None,
             channel_error: false,
+            outlived: false,
             claims: 0,
             last_published: 0,
             last_end: 0,
@@ -858,9 +1056,9 @@ impl Queue {
             quarantine_error: None,
             failure_status_pending: false,
             retirement_proved: false,
-            source_readers: Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?,
+            source_readers,
             source_hint: crate::g17::sync_input::ReaderHint::new(),
-        })
+        }))
     }
     /// The firmware failed the command whose completion stamp is `stamp`. It writes a
     /// zero-duration completion record for it, which quarantines the queue, but stores no
@@ -963,6 +1161,7 @@ impl Queue {
         self.owner = None;
         self.channel_index = 0;
         self.heavy_run = 0;
+        self.pending_failed.clear();
         if stamp_released_at {
             self.released_at = now_ns();
         }
@@ -1042,7 +1241,22 @@ impl Queue {
             },
             failed: self.quarantined,
             excused: active.packet.within_allowance(crate::g17::now_ns()),
+            kill_pending: self.quarantined && active.packet.context.kill_pending(),
         })
+    }
+
+    /// Takes the rest of its allowance from the command at [`Self::timeout_head`] if that is
+    /// `head` ([`crate::g17::timeout::Verdict::forfeits`]). Returns whether it lost one. The
+    /// whole head is compared, so a command whose allowance ended since the verdict (its
+    /// `excused` changed) keeps nothing to lose and is skipped.
+    pub(crate) fn forfeit_head(&self, head: crate::g17::timeout::Head) -> bool {
+        if self.timeout_head() != Some(head) {
+            return false;
+        }
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .is_some_and(|active| active.packet.forfeit_allowance())
     }
 
     pub(crate) fn can_classify_timeout(&self, packet: &Arc<Packet>) -> bool {
@@ -1109,7 +1323,11 @@ impl Queue {
     /// A completion hint can require a second visibility/recordless pass even
     /// when firmware has no more events to send. Do not poll idle or failed queues.
     pub(crate) fn retirement_polling(&self) -> bool {
-        self.configuration.is_some() || (!self.quarantined && self.retire_pending)
+        self.configuration.is_some()
+            || (!self.quarantined
+                && (self.retire_pending
+                    || (!self.graph.m5
+                        && self.active.front().is_some_and(|a| a.observed.is_some()))))
     }
 
     /// A release has no completion event: keep observing the control consumer
@@ -1140,6 +1358,7 @@ impl Queue {
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
         self.retired_by_teardown
             || self.retire_pending
+            || self.active.front().is_some_and(|a| a.observed.is_some())
             || masks.is_none_or(|m| m[self.qid() as usize / 64] & (1 << (self.qid() % 64)) != 0)
     }
 
@@ -1197,13 +1416,24 @@ impl Queue {
     }
     fn front_finished(&self) -> bool {
         self.active.front().is_some_and(|active| {
-            active.observed.is_some()
-                || active.ticket.is_some_and(|ticket| {
+            if self.graph.m5 {
+                // M5 never retires on completion record alone (`record_aged && !m5`):
+                // only poll when the completion stamp already covers the front kick
+                // while its completion record or ring consumer cursor lags behind.
+                active.ticket.is_some_and(|ticket| {
                     self.graph
-                        .cursors()
-                        .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
-                        .unwrap_or(false)
+                        .stamp()
+                        .is_ok_and(|stamp| retirement::stamp_covers(stamp, ticket.kick))
                 })
+            } else {
+                active.observed.is_some()
+                    || active.ticket.is_some_and(|ticket| {
+                        self.graph
+                            .cursors()
+                            .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
+                            .unwrap_or(false)
+                    })
+            }
         })
     }
     fn valid_ticket(&self, active: &Active, ticket: &Ticket) -> Result {
@@ -1292,6 +1522,9 @@ impl Queue {
         defer: &mut impl FnMut(Deferred) -> Result,
     ) -> Result {
         if recovery_state == 0 { self.retire_configuration(epoch)?; }
+        if self.stores_due() == Some(true) {
+            self.newest_work = None;
+        }
         if self.quarantined || !self.selected(masks) {
             return Ok(());
         }
@@ -1401,7 +1634,7 @@ impl Queue {
                     // carries a synthesized envelope.
                     let execution = front.observed.map(|record| record.timestamps);
                     if let Some(ticket) = front.ticket {
-                        crate::g17::recovery::note_retired();
+                        crate::g17::recovery::note_retired(front.published);
                         crate::g17::trace::complete(
                             crate::g17::trace::COMPUTE,
                             ticket.qid,
@@ -1411,17 +1644,23 @@ impl Queue {
                         );
                     }
                     self.retire_pending = true;
-                    let completion = front.packet.completion.clone();
-                    let producers = front.packet.check_firmware_producers();
+                    let packet = front.packet.clone();
+                    let completion = packet.completion.clone();
+                    let observed = front.observed.map(|record| record.timestamps);
+                    let producers = packet.check_firmware_producers();
+                    let failed = producers.is_err();
                     defer(match producers {
                         Ok(()) if self.graph.m5 => Deferred::RetiredCompute(
                             completion,
                             [timestamps[0], timestamps[1], 0, 0],
-                            front.observed.map(|record| record.timestamps),
+                            observed,
                         ),
                         Ok(()) => Deferred::Retired(completion, Ok([timestamps[0], timestamps[1], 0, 0])),
                         Err(error) => Deferred::Retired(completion, Err(error)),
                     })?;
+                    if failed {
+                        self.note_pending_failed(&packet);
+                    }
                     self.retire_pending = false;
                     if let Some([start, end]) = execution {
                         self.heavy_run = crate::g17::pairs::heavy_run(self.heavy_run, start, end);
@@ -1487,7 +1726,11 @@ impl Queue {
         for active in self.active.iter_mut() {
             let completion = &active.packet.completion;
             // A command whose stamp is owed ran and has its result.
-            if active.stamps_owed || completion.spared() || completion.guilty() {
+            if active.stamps_owed
+                || completion.spared()
+                || completion.guilty()
+                || completion.forfeited()
+            {
                 continue;
             }
             if dropped {
@@ -1592,10 +1835,12 @@ impl Queue {
                 self.active.iter_mut().next().ok_or(EIO)?.qos_pending = false;
             }
             let front = self.active.front().ok_or(EIO)?;
-            let completion = front.packet.completion.clone();
+            let packet = front.packet.clone();
+            let completion = packet.completion.clone();
             if self.replay_retirement {
-                self.replays.push(front.packet.clone()).map_err(|_| EIO)?;
+                self.replays.push(packet).map_err(|_| EIO)?;
             } else if self.spared_deferred {
+                self.note_pending_failed(&packet);
                 defer(Deferred::Retired(completion, Err(ENODATA)))?;
             } else {
                 defer(Deferred::Release(completion))?;
@@ -1639,6 +1884,32 @@ impl Queue {
 
     pub(crate) fn replay_front(&self) -> Option<Arc<Packet>> {
         self.replays.front().cloned()
+    }
+
+    /// The oldest parked compute command precedes a consumer waiting through `through`.
+    pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
+        self.replays
+            .front()
+            .is_some_and(|packet| crate::g17::job::Order::contains(through, packet.order.sequence))
+    }
+
+    /// Record a failed compute command's sequence and completion fence while its
+    /// `Deferred::Retired` signal is still queued, so same-pass consumers defer
+    /// until the error status is visible on its fence without retaining `Packet`
+    /// or `Context`.
+    pub(crate) fn note_pending_failed(&mut self, packet: &Packet) {
+        let mut i = 0;
+        while i < self.pending_failed.len() {
+            if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {
+                self.pending_failed.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let _ = self.pending_failed.push(
+            (packet.order.sequence, packet.completion.fence()),
+            GFP_KERNEL,
+        );
     }
 
     /// Drop the witnessed owner only after either publication retained it or
@@ -1689,6 +1960,7 @@ impl Queue {
     /// Caller already stopped both processors. No firmware owner can access retained mappings.
     pub(crate) fn stopped(&mut self, defer: &mut impl FnMut(Deferred) -> Result) -> Result {
         if let Some(configuration) = self.configuration.take() { configuration.release(); }
+        self.pending_failed.clear();
         while let Some(packet) = self.replays.front() {
             defer(Deferred::Retired(packet.completion.clone(), Err(EIO)))?;
             drop(self.replays.pop());
@@ -1744,6 +2016,42 @@ fn retained_capacity(
 /// Exact retirement still owns the transition.
 fn release_pending(released: bool, quarantined: bool, active: usize, retiring: bool) -> bool {
     released && !quarantined && (active != 0 || retiring)
+}
+
+#[kunit_tests(asahi_g17_compute_parked_rings)]
+mod parked_ring_tests {
+    use super::{ring_owed, stamp_owed};
+
+    #[test]
+    fn a_ring_is_owed_until_its_stamp_covers_the_newest_kick() {
+        let due = Some(true);
+        // Nothing published; kicks 0x4e..=0x50 not stamped; covered, also by a newer stamp; an
+        // unreadable stamp keeps it.
+        assert!(!stamp_owed(Some(0), None, None));
+        assert!(stamp_owed(Some(0x4d00), Some(0x50), due));
+        assert!(!stamp_owed(Some(0x5000), Some(0x50), due));
+        assert!(!stamp_owed(Some(0x5100), Some(0x50), due));
+        assert!(stamp_owed(None, Some(0x50), due));
+    }
+
+    #[test]
+    fn a_ring_is_owed_while_its_newest_kicks_stamps_are_withheld() {
+        // 2026-11-24 05:05 UTC (m4.184): q70 vacated its ring with the stamp at its newest kick
+        // 681 (0x2a9); the firmware stored a withheld stamp through slot 1 of the reused ring.
+        assert!(stamp_owed(Some(0x2a900), Some(0x2a9), Some(false)));
+        assert!(!stamp_owed(Some(0x2a900), Some(0x2a9), Some(true)));
+    }
+
+    #[test]
+    fn a_ring_is_owed_while_the_device_holds_owed_stamps() {
+        // 2026-11-24 16:01 UTC (m4.185): q114 vacated with its stamp at its newest kick 440
+        // (0x1b8) and that kick's node stamps due; kick 439's stamp came through the reused ring
+        // 5 ms later, 62 ms after a render watchdog give-up left a render's stamps owed.
+        assert!(ring_owed(Some(0x1b800), Some(0x1b8), Some(true), true));
+        assert!(!ring_owed(Some(0x1b800), Some(0x1b8), Some(true), false));
+        // Nothing published into the ring: nothing to store through it.
+        assert!(!ring_owed(Some(0x1b800), None, None, true));
+    }
 }
 
 #[kunit_tests(asahi_g17_compute_admission)]
@@ -1984,9 +2292,58 @@ impl Queue {
             // Borrow acquisition is serialized by the device mutex. Avoid
             // touching the separate loan counter for an otherwise busy queue.
             && !self.source_hint.has_readers(&self.source_readers)
+            // A successor of the same VM would take this pool without a release while the
+            // firmware still walks the killed context's queues (see `vacate_candidate`).
+            && !self.kill_unfinished()
+    }
+    /// The context this queue's record names has a kill published that the firmware has not
+    /// finished, whether its owner is still bound or exited and left only its pages.
+    fn kill_unfinished(&self) -> bool {
+        self.context().is_some_and(|context| context.kill_unfinished())
+            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
     }
     pub(crate) fn bind_owner(&mut self, owner: u64, context: Arc<Context>) -> Result {
         self.bind_owner_channel(owner, context, 0)
+    }
+    /// The owner whose compute backing this queue holds.
+    pub(crate) fn backing_owner(&self) -> Option<u64> {
+        self.backing_owner
+    }
+    /// Only the provisioning owner can retain the charged pages and ring across a rebind.
+    pub(crate) fn backing_free_for(&self, owner: u64) -> bool {
+        self.backing_owner == Some(owner)
+    }
+    /// Whether the pool pages this queue holds, given back or not, serve `required`.
+    pub(crate) fn backing_fits(&self, required: ComputeCapacity) -> bool {
+        self.pool.fits_capacity(required)
+    }
+    /// `owner` closed: its backing here is no longer kept for it. Its pages stay charged to the
+    /// closed client's memory cgroup until the queue is vacated: once idle, at the latest after
+    /// `COMPUTE_WARM_EXPIRY_NS` (runtime.rs), sooner past the warm cap or while the lower range
+    /// is short.
+    pub(crate) fn untag_backing(&mut self, owner: u64) {
+        if self.backing_owner == Some(owner) {
+            self.backing_owner = None;
+        }
+    }
+    /// Takes the backing of a queue that was never published, before the queue is dropped, so
+    /// that it goes back to its owner.
+    pub(crate) fn take_backing(&mut self) -> Vacated {
+        let binding = self.binding.as_mut();
+        let (alias, descriptors) = match binding {
+            Some(binding) => (binding.pool_alias.take(), binding.descriptors.take()),
+            None => (None, None),
+        };
+        Vacated {
+            _alias: alias,
+            pages: self.pool.take_pages(),
+            _descriptors: descriptors,
+            ring: self.graph.vacate_ring(),
+            park: None,
+            _kit: None,
+            owner: self.backing_owner.take(),
+            returns: None,
+        }
     }
     /// Binds a reusable physical queue with its own dedicated compute pool as an additional
     /// compute channel of `owner`.
@@ -2007,7 +2364,7 @@ impl Queue {
         context: Arc<Context>,
         channel_index: u8,
     ) -> Result {
-        if !self.reusable() {
+        if !self.reusable() || !self.backing_free_for(owner) {
             return Err(EBUSY);
         }
         self.source_hint.reset_for_owner(&self.source_readers)?;
@@ -2166,12 +2523,17 @@ impl Queue {
         Some(binding)
     }
     /// A recycled vacant sibling queue whose descriptor ring still awaits off-lock release
-    /// before re-arming with fresh backing.
-    pub(crate) fn take_recycled_ring(&mut self) -> Option<Vacated> {
+    /// before re-arming with fresh backing. A ring the firmware may still store through is
+    /// parked as at a vacancy (`observe_vacancy`, with `withheld` and `park_room` as there).
+    pub(crate) fn take_recycled_ring(&mut self, withheld: bool, park_room: bool) -> Option<Vacated> {
         if !self.recycled_pending()
             || self.pool_phase != PoolPhase::Vacant
             || self.graph.ring.is_none()
         {
+            return None;
+        }
+        let owed = ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
             return None;
         }
         let descriptors = self
@@ -2179,19 +2541,48 @@ impl Queue {
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
+        let (ring, park) = self.park_if_owed(ring, owed);
         Some(Vacated {
             _alias: None,
-            _pages: None,
+            pages: None,
             _descriptors: descriptors,
-            _ring: ring,
+            ring,
+            park,
+            _kit: None,
+            owner: self.backing_owner.take(),
+            returns: None,
         })
     }
+    /// The ring that leaves this queue, parked when `owed`. Its kicks go with it: the next ring
+    /// starts without any (`newest_kick`, `newest_work`).
+    fn park_if_owed(&mut self, ring: Option<DescriptorRing>, owed: bool) -> (Option<DescriptorRing>, Option<ParkedRing>) {
+        let newest_kick = self.newest_kick.take();
+        let work = self.newest_work.take();
+        match (ring, newest_kick) {
+            (Some(ring), Some(newest_kick)) if owed => {
+                // The owner whose kicks the ring holds: bound, or exited and retained.
+                let owner = self.binding.as_ref()
+                    .map(|binding| binding.context.retain_firmware_pages())
+                    .or_else(|| self.retained_owner.clone());
+                (None, Some(ParkedRing { _ring: ring, _owner: owner, qid: self.qid(), newest_kick, work }))
+            }
+            (ring, _) => (ring, None),
+        }
+    }
     /// An idle retained queue whose USC backing may be given back.
+    ///
+    /// Never while the context this queue's record names has a kill published that the firmware
+    /// has not finished, whether its owner is still bound or exited and left only its pages. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile;
+    /// an idle one is no exit candidate, so no kill marks it. When its FreeListRelease went out
+    /// within about 2 ms of the kill, the M4 Pro firmware crashed in agx_scheduler handling the
+    /// kill (2026-11-29 and the earlier crashes on that path).
     pub(crate) fn vacate_candidate(&self) -> bool {
         self.pool_phase == PoolPhase::Populated
             && self.pool.populated()
             && (self.reusable() || self.recycled_pending())
             && !self.source_hint.has_readers(&self.source_readers)
+            && !self.kill_unfinished()
     }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
@@ -2338,10 +2729,26 @@ impl Queue {
     /// Detaches the USC backing once the firmware's control consumer passed the
     /// release. The caller frees the returned backing after releasing the
     /// device mutex.
+    /// The stamps of `newest_work`'s node are due; an unreadable node counts as not due.
+    fn stores_due(&self) -> Option<bool> {
+        self.newest_work.as_ref().map(|work| work.stamps_due().unwrap_or(false))
+    }
+    /// A command of this queue retired without its stamp, which the firmware still owes.
+    pub(crate) fn owes_stamps(&self) -> bool {
+        self.active.iter().any(|active| active.stamps_owed)
+    }
+    pub(crate) fn stamp(&self) -> Option<u32> {
+        self.graph.stamp().ok()
+    }
+    /// `withheld`: the device holds work retired without its stamps. A ring the firmware may
+    /// still store through (`ring_owed`) comes back as `Vacated::take_park`, and needs a free
+    /// parking place (`park_room`); without one the vacancy waits for the next pass.
     pub(crate) fn observe_vacancy(
         &mut self,
         consumer: u32,
         producer: u32,
+        withheld: bool,
+        park_room: bool,
     ) -> Result<Option<Vacated>> {
         if self.growing {
             return Ok(None);
@@ -2350,6 +2757,10 @@ impl Queue {
             return Ok(None);
         };
         if !crate::g17::freelist::control_consumed(consumer, producer, cursor)? {
+            return Ok(None);
+        }
+        let owed = ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
             return Ok(None);
         }
         // The retained owner binding's client alias pins the backing: detach it
@@ -2364,49 +2775,69 @@ impl Queue {
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
+        let (ring, park) = self.park_if_owed(ring, owed);
         self.pool_phase = PoolPhase::Vacant;
         self.release_sent_ns = None;
         Ok(Some(Vacated {
             _alias: alias,
-            _pages: pages,
+            pages,
             _descriptors: descriptors,
-            _ring: ring,
+            ring,
+            park,
+            _kit: None,
+            owner: self.backing_owner.take(),
+            returns: None,
         }))
     }
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
     /// the caller writes before binding an owner, plus any previous sibling descriptor
     /// ring to drop off-lock.
+    ///
+    /// A sibling's previous ring the firmware may still store through is parked as at a vacancy
+    /// (`observe_vacancy`, with `withheld` and `park_room` as there); without room the rearm
+    /// waits (EAGAIN) rather than drop it.
+    /// Takes `pages` and `ring` only on success: on failure the queue is unchanged and both stay
+    /// with the caller, to go back to their owner.
     pub(crate) fn rearm(
         &mut self,
-        pages: crate::g17::freelist::Pages,
-        ring: DescriptorRing,
+        owner: u64,
+        pages: &mut Option<crate::g17::freelist::Pages>,
+        ring: &mut Option<DescriptorRing>,
+        withheld: bool,
+        park_room: bool,
     ) -> Result<(PoolDescriptor, Option<Vacated>)> {
         if !self.can_rearm() {
             return Err(EAGAIN);
         }
+        if ring.is_none() {
+            return Err(EINVAL);
+        }
+        let owed = self.graph.ring.is_some()
+            && ring_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due(), withheld);
+        if owed && !park_room {
+            return Err(EAGAIN);
+        }
+        self.pool.rearm(pages)?;
         let descriptors = self
             .binding
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
-        let old_ring = self.graph.rearm_ring(ring);
-        if let Err(error) = self.pool.rearm(pages) {
-            if let Some(old) = old_ring {
-                let _ = self.graph.rearm_ring(old);
-            }
-            if let (Some(binding), Some(descriptors)) = (self.binding.as_mut(), descriptors) {
-                binding.descriptors = Some(descriptors);
-            }
-            return Err(error);
-        }
+        let old_ring = self.graph.rearm_ring(ring.take().ok_or(EINVAL)?);
         self.pool_phase = PoolPhase::Populated;
         self.release_sent_ns = None;
         self.needs_fresh_backing = false;
-        let vacated = (old_ring.is_some() || descriptors.is_some()).then_some(Vacated {
+        let (old_ring, park) = self.park_if_owed(old_ring, owed);
+        let vacated = (old_ring.is_some() || park.is_some() || descriptors.is_some()).then_some(Vacated {
             _alias: None,
-            _pages: None,
+            pages: None,
             _descriptors: descriptors,
-            _ring: old_ring,
+            ring: old_ring,
+            park,
+            _kit: None,
+            owner: self.backing_owner,
+            returns: None,
         });
+        self.backing_owner = Some(owner);
         Ok((self.pool.descriptor()?, vacated))
     }
     pub(crate) fn pool_fits(&self, required: ComputeCapacity) -> bool {
@@ -2481,11 +2912,17 @@ impl Queue {
         self.release_sent_ns = None;
         self.growing = false;
         self.growth = None;
+        let owner = self.backing_owner;
+        self.backing_owner = self.owner;
         Ok(Vacated {
             _alias: old_alias,
-            _pages: pages.take(),
+            pages: pages.take(),
             _descriptors: None,
-            _ring: None,
+            ring: None,
+            park: None,
+            _kit: None,
+            owner,
+            returns: None,
         })
     }
 
@@ -2660,6 +3097,18 @@ impl Queue {
         if through.is_none() || self.owner != Some(owner) {
             return Ok(None);
         }
+        // A covered compute command parked for replay (or failed with its
+        // deferred fence signal still pending in this pass) has left `active`
+        // without a replacement kick; ask the consumer to retry once it
+        // republishes or its terminal fence status is visible.
+        if self.replay_through(through)
+            || self.pending_failed.iter().any(|(sequence, fence)| {
+                crate::g17::job::Order::contains(through, *sequence)
+                    && crate::g17::job::fence_status(fence) == 0
+            })
+        {
+            return Err(EAGAIN);
+        }
         let mut newest = None;
         for active in self
             .active
@@ -2724,6 +3173,16 @@ impl Graph {
         window: usize,
         value: T,
     ) -> Result<u64> {
+        self.record_ref(slot, offset, window, &value)
+    }
+
+    fn record_ref<T: Copy>(
+        &mut self,
+        slot: Option<usize>,
+        offset: usize,
+        window: usize,
+        value: &T,
+    ) -> Result<u64> {
         let (object, start) = if let Some(slot) = slot {
             let (object, stride): (&mut KernelObject, usize) = if offset == ANNOUNCE {
                 (&mut self.records, RECORD_STRIDE)
@@ -2735,14 +3194,19 @@ impl Graph {
             let start = record_start(0, offset, window, GRAPH_SIZE - 0x6800)?;
             (&mut self.graph, 0x6800 + start)
         };
-        if core::mem::size_of::<T>() > window {
+        let len = core::mem::size_of::<T>();
+        if len > window {
             return Err(EINVAL);
         }
         let pointer = object.pointer(start, window)?;
         // SAFETY: The checked record window is not named by any unconsumed item pointer. The
-        // device mutex excludes other host publishers, and no Rust reference to it is formed.
-        unsafe { pointer.write_bytes(0, window) };
-        object.write(start, value)?;
+        // queue lock excludes other host publishers, and no Rust reference to it is formed.
+        unsafe {
+            core::ptr::copy_nonoverlapping(core::ptr::from_ref(value).cast::<u8>(), pointer, len);
+            if window > len {
+                pointer.add(len).write_bytes(0, window - len);
+            }
+        }
         fence(Ordering::SeqCst);
         Ok(object.gpu_va() + start as u64)
     }
@@ -2800,6 +3264,7 @@ pub(crate) trait Host {
     fn notify(&mut self, message: u64) -> Result;
     fn note_submission(&mut self) -> Result;
     fn submit_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
+    fn configure_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
 }
 
 impl Queue {
@@ -2837,9 +3302,8 @@ impl Queue {
             matrix_ops: requested_matrix_ops,
             cdm_auxiliary_allocation,
             plan,
-            m5_intersection,
+            intersections,
             m5_scratch,
-            intersection,
             scratch,
             usc_base,
             cdm_va,
@@ -2851,6 +3315,13 @@ impl Queue {
         } = &packet.command
         else {
             return Err(EINVAL);
+        };
+        let (intersection, m5_intersection) = match intersections.as_deref() {
+            Some(tables) => (&tables.g17p, &tables.m5),
+            None => (
+                &crate::g17::fw::compute::IntersectionTables::NONE,
+                &crate::g17::fw::m5::compute::IntersectionTables::NONE,
+            ),
         };
         let m5_scratch = *m5_scratch;
         if !self.graph.m5 && (*requested_matrix_ops || *cdm_auxiliary_allocation != 0) { return Err(EINVAL); }
@@ -2873,15 +3344,19 @@ impl Queue {
         let ordinal = self.ordinal.checked_add(1).ok_or(EOVERFLOW)?;
         let (descriptor_high, descriptor_low) =
             self.graph.descriptor_vas(kick_timestamp.slot() as u8)?;
-        // The kick names the buffers the dispatch writes in an MCache table, as a fragment
-        // kick names its attachments.
+        // The kick names the buffers the dispatch writes in an MCache table, which speeds up
+        // fills. Render kicks name none (`render::Pair::publish`).
         let mcache_writes = if self.graph.mcache && !self.graph.m5 {
             attachments.as_slice()
         } else {
             &[][..]
         };
         let mcache_context: u8 = packet.context.id().try_into()?;
-        let mcache = ComputeDescriptor::mcache_table(descriptor_low, mcache_writes.len())?;
+        let mcache = if self.graph.m5 {
+            None
+        } else {
+            ComputeDescriptor::mcache_table(descriptor_low, mcache_writes.len())?
+        };
         let first = self.ordinal == 0 && (self.graph.m5 || !self.installed);
         // The first prototype only waits on an installed consumer channel.
         // A retry without a published source falls back to completion on CPU.
@@ -2932,7 +3407,14 @@ impl Queue {
                 self.graph.m5_timestamps.as_ref().ok_or(EINVAL)?,
                 record_slot.ok_or(EINVAL)? * 16)?
         } else { packet.completion.compute_timestamp_va()? };
-        let args = ComputeArgs {
+        let context_id: u16 = packet.context.id().try_into()?;
+        let stamp_va = self.graph.support.gpu_va() + STAMP as u64;
+        let aux_stamp_va = stamp_va + 8;
+        let status_va = [
+            self.graph.support.gpu_va() + 0x310,
+            self.graph.support.gpu_va() + 0x318,
+        ];
+        let legacy_args = (!self.graph.m5).then(|| ComputeArgs {
             program: self.graph.program,
             intersection: *intersection,
             scratch: *scratch,
@@ -2942,7 +3424,7 @@ impl Queue {
             sampler_heap_va: *sampler_heap_va,
             sampler_count: *sampler_count,
             descriptor_va: descriptor_low,
-            context_id: packet.context.id().try_into()?,
+            context_id,
             context_generation: packet.context.generation(),
             work_state: work_word,
             work_state_va: work_node,
@@ -2956,14 +3438,11 @@ impl Queue {
             usage_fw_va: self.graph.usage.gpu_va(),
             free_list_slot: u32::from(self.pool.id()),
             free_list_control_va: self.pool.control_va(),
-            stamp_va: self.graph.support.gpu_va() + STAMP as u64,
-            aux_stamp_va: self.graph.support.gpu_va() + STAMP as u64 + 8,
-            status_va: [
-                self.graph.support.gpu_va() + 0x310,
-                self.graph.support.gpu_va() + 0x318,
-            ],
+            stamp_va,
+            aux_stamp_va,
+            status_va,
             timestamp_va,
-        };
+        });
         let identity = ConfigIdentity {
             scheduler: packet.context.scheduler_va(),
             qos: packet.context.qos_id(),
@@ -2973,15 +3452,43 @@ impl Queue {
         let policy = packet.context.policy();
         let activation = activation::Publication::new(
             self.outer_started, policy.priority(), self.graph.m5);
-        let config = self.queue_config(&identity, first, activation.refresh,
-            args.context_id, policy, &packet)?;
         let cached = self
             .config_cache
             .and_then(|(config, at)| (at == epoch).then_some(config));
-        let send_config = self.graph.m5 || first || super::render::publication::required(cached, config);
-        let announce =
-            KickAnnounce::new(qid, DataMaster::Compute, kick_timestamp, policy.priority())?;
-        let predecessor = KickPredecessor::new(qid, kick_parent)?;
+        let free_list_binding = FreeListBinding {
+            va: self.pool.control_va(),
+            generation: self.free_list_generation,
+            slot: u32::from(self.pool.id()),
+        };
+        let steady_config = !first
+            && !activation.refresh
+            && self.published_config == Some(identity)
+            && cached.as_ref().is_some_and(|c| {
+                c.matches_steady_compute(
+                    context_id,
+                    &free_list_binding,
+                    identity.scheduler,
+                    policy,
+                    identity.qos,
+                    packet.context.owner_pid(),
+                )
+            });
+        let built_config = if steady_config {
+            None
+        } else {
+            Some(self.queue_config(
+                &identity,
+                first,
+                activation.refresh,
+                context_id,
+                policy,
+                &packet,
+            )?)
+        };
+        let config_ref = built_config.as_ref().or(cached.as_ref()).ok_or(EIO)?;
+        let send_config = self.graph.m5
+            || first
+            || (!steady_config && super::render::publication::required(cached, *config_ref));
         let matrix_ops = self.graph.m5 && *requested_matrix_ops;
         let m5_board = if self.graph.m5 { Some(self.graph.board.ok_or(EINVAL)?) } else { None };
         // Each physical QID owns a single preemption/operand/usage/status/stamp set: only take the
@@ -3010,7 +3517,7 @@ impl Queue {
                 auxiliary_allocation: *cdm_auxiliary_allocation,
                 preempt_va: addresses.preempt, cdm_va: *cdm_va, operand_va: addresses.operand,
                 usage_va: addresses.usage, free_list_slot: u32::from(self.pool.id()),
-                context_id: args.context_id, work_state: work_word,
+                context_id, work_state: work_word,
                 object_ids: m5_object_ids,
                 resource_policy: plan.map_or(0xf5_0040_0020, |p| u64::from(p.pressure) << 32 | 0x0040_0020),
                 preempt_state_offset: tuple.preempt_state_offset,
@@ -3027,15 +3534,22 @@ impl Queue {
             common26_tail: board.graph.is_common26(),
             descriptor_va: descriptor_low,
             // M5 Pro's descriptors carry the shared context ordinal as both submit_sequence and
-            // completion_ordinal.
-            submit_sequence: if board.completion_inputs() { u64::from(m5_ordinal) } else { 0 },
+            // completion_ordinal. The J813 forms carry the queue's ordinal one-based, never zero,
+            // for their firmware cross waits (Board::firmware_cross_waits).
+            submit_sequence: if board.completion_inputs() {
+                u64::from(m5_ordinal)
+            } else if board.j813_forms() {
+                u64::from(m5_ordinal) + 1
+            } else {
+                0
+            },
             work_state_va: work_node,
-            cdm_end_va: *cdm_end_va, stamp_va: [args.stamp_va, args.aux_stamp_va],
+            cdm_end_va: *cdm_end_va, stamp_va: [stamp_va, aux_stamp_va],
             stamp_value: crate::g17::fw::stamp_value(kick_timestamp.get() as u32), qid: u32::from(qid),
             channel_index: if multi_channel { u32::from(self.channel_index) } else { 0 },
             kick_timestamp: kick_timestamp.get(),
             completion_ordinal: crate::g17::fw::m5::compute::completion_ordinal(board, m5_ordinal),
-            status_va: args.status_va, timestamp_va: [timestamp_va, timestamp_va + 8],
+            status_va, timestamp_va: [timestamp_va, timestamp_va + 8],
             shared_control_va: self.pool.control_va(),
             event_metadata: crate::g17::fw::m5::compute::completion_forms(board).1,
             usage_fw_va: self.graph.usage.gpu_va(),
@@ -3044,12 +3558,17 @@ impl Queue {
         // Explicit dependencies take the board's class
         // ([`crate::g17::fw::m5::compute::explicit_dependency`]); the implicit parent, last,
         // takes its own ([`crate::g17::fw::m5::compute::parent_dependency`]).
-        let mut m5_dependency_types = [m5_board.map_or(
-            crate::g17::fw::m5::compute::COMPUTE_PIPELINED_DEPENDENCY,
-            crate::g17::fw::m5::compute::explicit_dependency);
-            crate::g17::fw::kick::QID_MAX as usize + 1];
-        if let (Some(class), Some(parent)) = (parent_class, m5_dependency_types.get_mut(dependencies.len())) {
-            *parent = class;
+        let mut m5_dependency_types = [0u8; crate::g17::fw::kick::KICK_DEPENDENCIES];
+        let m5_dep_count = dependencies.len().checked_add(1).ok_or(EINVAL)?;
+        if let (Some(board), Some(class)) = (m5_board, parent_class) {
+            if m5_dep_count > m5_dependency_types.len() {
+                return Err(EINVAL);
+            }
+            if !dependencies.is_empty() {
+                m5_dependency_types[..dependencies.len()]
+                    .fill(crate::g17::fw::m5::compute::explicit_dependency(board));
+            }
+            m5_dependency_types[dependencies.len()] = class;
         }
         let kick_args = KickArgs {
             qid,
@@ -3080,6 +3599,7 @@ impl Queue {
         };
         let published = host.next_compute_publication()?;
         self.last_published = published;
+        packet.note_ordinal(published);
         self.active
             .push(Active {
                 packet: packet.clone(),
@@ -3104,14 +3624,18 @@ impl Queue {
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
             let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
-                object.initialize::<crate::g17::fw::m5::compute::Descriptor>(offset,
-                    |descriptor| descriptor.write_zeroed(m5_args))?;
+                object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
+                    |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
+                let args = legacy_args.as_ref().ok_or(EIO)?;
                 object.initialize::<ComputeDescriptor>(offset, |descriptor| {
-                    descriptor.write_zeroed(&args)?;
+                    descriptor.write_zeroed(args)?;
                     descriptor.write_mcache(mcache_writes, mcache_context)
                 })?;
             }
+            // From here the firmware may store through this descriptor (`ring_owed`).
+            self.newest_kick = Some(kick_timestamp.get());
+            self.newest_work = Some(work.clone());
             if !self.graph.m5 && first {
                 self.graph.context_high.as_mut().ok_or(EINVAL)?.write(
                     0x200,
@@ -3129,7 +3653,7 @@ impl Queue {
             }
             if let Some(cursors) = snapshot { self.graph.recycle(cursors)?; }
             let config_va = if send_config {
-                Some(self.graph.record(record_slot, CONFIG, 0xc0, config)?)
+                Some(self.graph.record_ref(record_slot, CONFIG, 0xc0, config_ref)?)
             } else {
                 None
             };
@@ -3263,9 +3787,13 @@ impl Queue {
             prepared_kick.commit();
             self.submitted = self.submitted.checked_add(1).ok_or(EOVERFLOW)?;
             let announce_va = if self.graph.m5 && !crate::g17::J813_FORMS.load(Ordering::Relaxed) {
-                self.graph.record(record_slot, ANNOUNCE, 0x40,
-                    crate::g17::fw::m5::queue::notification(qid, kick_timestamp)?)?
-            } else { self.graph.record(record_slot, ANNOUNCE, 0x40, announce)? };
+                let notification = crate::g17::fw::m5::queue::notification(qid, kick_timestamp)?;
+                self.graph.record_ref(record_slot, ANNOUNCE, 0x40, &notification)?
+            } else {
+                let announce =
+                    KickAnnounce::new(qid, DataMaster::Compute, kick_timestamp, policy.priority())?;
+                self.graph.record_ref(record_slot, ANNOUNCE, 0x40, &announce)?
+            };
             producer = match snapshot {
                 // The snapshot's consumer only lags the firmware's, and the free-room check
                 // above covered both M5 items; the producer is the one this publication set.
@@ -3277,9 +3805,10 @@ impl Queue {
             // Only the first kick installs a predecessor record. A later kick that names another
             // queue's kick depends on it through the kick entry alone.
             if first && !self.graph.m5 {
+                let predecessor = KickPredecessor::new(qid, kick_parent)?;
                 let predecessor_va =
                     self.graph
-                        .record(record_slot, PREDECESSOR, 0x400, predecessor)?;
+                        .record_ref(record_slot, PREDECESSOR, 0x400, &predecessor)?;
                 producer = self.graph.append(producer, predecessor_va, || {})?;
             }
             if let Some(slot) = record_slot {
@@ -3301,7 +3830,9 @@ impl Queue {
             self.installed = true;
             self.published_config = Some(identity);
             if send_config {
-                self.config_cache = Some((config, epoch));
+                if let Some(config) = built_config {
+                    self.config_cache = Some((config, epoch));
+                }
             }
             self.ordinal = ordinal;
             let (accepted, state) = host.epoch()?;
@@ -3353,7 +3884,10 @@ impl Queue {
                             epoch,
                             published,
                             dependency,
+                            stamp_va: self.graph.support.gpu_va() + STAMP as u64,
+                            execution_share: packet.context.execution_share_id(),
                             readers: self.source_readers.clone(),
+                            render: false,
                         },
                     );
                     if packet.cancel_requested() {
@@ -3459,7 +3993,7 @@ impl Queue {
             // doorbell alone installs the queue, as it did before.
             if let Err(error) = crate::g17::fw::m5::queue::HardwareSubmission::configure_compute(
                 self.qid(), self.kick.low_va(), policy.priority(),
-            ).and_then(|submission| host.submit_m5(&submission)) {
+            ).and_then(|submission| host.configure_m5(&submission)) {
                 pr_warn!("asahi: G17: M5 queue {} installs without its host-port configuration: {:?}\n",
                     self.qid(), error);
             }
@@ -3839,31 +4373,38 @@ impl Drop for Queue {
 }
 
 impl Queue {
-    /// Same immutable singleton identity and current physical epoch.
-    pub(crate) fn has_input_source(
+    /// Number of active compute commands of `source` (in `status`'s VM) published in `epoch`.
+    pub(crate) fn count_input_sources(
         &self,
         source: &Arc<crate::g17::fence::Submission>,
         status: &Arc<VmStatus>,
         epoch: u64,
-    ) -> bool {
-        !self.quarantined
-            && self.replays.len == 0
-            && self.active.iter().any(|active| {
-                active.ticket.is_some_and(|ticket| ticket.epoch == epoch)
+    ) -> usize {
+        if self.quarantined || self.replays.len != 0 {
+            return 0;
+        }
+        self.active
+            .iter()
+            .filter(|active| {
+                !active.stamps_owed
+                    && active.ticket.is_some_and(|ticket| ticket.epoch == epoch)
                     && Arc::ptr_eq(active.packet.completion.status(), status)
                     && active.packet.completion.is_input_source(source)
             })
+            .count()
     }
 
-    pub(crate) fn source_dependency(
+    pub(crate) fn source_dependency_counted(
         &mut self,
         source: &crate::g17::sync_input::Source,
         status: &Arc<VmStatus>,
         epoch: u64,
         consumer: &crate::g17::context::Context,
-    ) -> Result<Option<SourceDependency>> {
+    ) -> Result<Option<(usize, SourceDependency)>> {
+        let mut matched: usize = 0;
+        let mut newest: Option<(u64, u64, bool)> = None;
         for active in self.active.iter() {
-            if !active.packet.completion.is_input_source(&source.submission) {
+            if active.stamps_owed || !active.packet.completion.is_input_source(&source.submission) {
                 continue;
             }
             if !Arc::ptr_eq(active.packet.completion.status(), status) {
@@ -3881,22 +4422,35 @@ impl Queue {
                 return Err(ECANCELED);
             }
             source.submission.source_status()?;
-            let dependency = crate::g17::fw::kick::KickDependency::new(
-                self.qid(),
-                crate::g17::fw::kick::KickTimestamp::new(ticket.kick).ok_or(EIO)?,
-            )
-            .ok_or(EIO)?;
-            let hold = self.source_hint.hold(&self.source_readers)?;
-            return Ok(Some((
-                active.published,
+            matched += 1;
+            if newest.is_none_or(|(published, _, _)| active.published > published) {
+                newest = Some((
+                    active.published,
+                    ticket.kick,
+                    active.packet.context.shares_execution(consumer),
+                ));
+            }
+        }
+        let Some((published, kick, same_execution)) = newest else {
+            return Ok(None);
+        };
+        let dependency = crate::g17::fw::kick::KickDependency::new(
+            self.qid(),
+            crate::g17::fw::kick::KickTimestamp::new(kick).ok_or(EIO)?,
+        )
+        .ok_or(EIO)?;
+        let hold = self.source_hint.hold(&self.source_readers)?;
+        Ok(Some((
+            matched,
+            (
+                published,
                 dependency,
                 self.graph.support.gpu_va() + STAMP as u64,
                 u32::from(self.qid()),
                 hold,
-                active.packet.context.shares_execution(consumer),
-            )));
-        }
-        Ok(None)
+                same_execution,
+            ),
+        )))
     }
 
     /// Preparing a possible wait does not create a firmware consumer. Mark it
@@ -3905,7 +4459,6 @@ impl Queue {
         for active in self.active.iter() {
             if active.packet.completion.is_input_source(&source.submission) {
                 active.packet.completion.note_firmware_consumer();
-                break;
             }
         }
     }

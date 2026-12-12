@@ -2,15 +2,14 @@
 
 //! G18 (26A428) parameter buffer: PB state object, page list and PB-table row.
 //!
-//! G18 uses AGXParameterManagementVirtual (halNewParameterManager
-//! 0xfffffe0008c50c78). Each PB block is 0x80000 bytes (PM +0x70, constant
-//! 0xfffffe000714f800) of 32 KiB pages; the page list holds one u32 page
+//! G18 uses AGXParameterManagementVirtual (halNewParameterManager).
+//! Each PB block is 0x80000 bytes (PM +0x70, constant) of 32 KiB pages; the page list holds one u32 page
 //! number (user GPU VA >> 15) per page. The encoders below reproduce, byte for
 //! byte, the original writers executed by the native parameter-buffer audit:
-//! AGXHWParamBufferManager::resetHWParamBufferState (0xfffffe0008c5e06c),
-//! AGXParameterManagement::buildPageList (0xfffffe0008c5dc98) and
-//! AGXParameterManagement::loadPBDesc (0xfffffe0008c60918) with the HAL400
-//! halLoadPBDesc (0xfffffe0008c40b40).
+//! AGXHWParamBufferManager::resetHWParamBufferState,
+//! AGXParameterManagement::buildPageList and
+//! AGXParameterManagement::loadPBDesc with the HAL400
+//! halLoadPBDesc.
 //!
 //! Pure encoders only: nothing here allocates, maps or publishes. The kernel
 //! owner (G18ParameterBuffer) lives in g18_graphics_queues.rs, which is a
@@ -18,8 +17,8 @@
 
 #![allow(dead_code)]
 
-/// Native InternalResource size for the PB state (createNewHWPBManager
-/// 0xfffffe0008c5fd90). Firmware caches the first 0x90 bytes (b000 0x13764)
+/// Native InternalResource size for the PB state (createNewHWPBManager).
+/// Firmware caches the first 0x90 bytes (b000 0x13764)
 /// and writes the GPU context ID to +0x08.
 pub(crate) const G18_PB_STATE_BYTES: usize = 0xc0;
 pub(crate) const G18_PB_STATE_FIRMWARE_BYTES: usize = 0x90;

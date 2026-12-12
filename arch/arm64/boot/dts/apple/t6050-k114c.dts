@@ -16,10 +16,15 @@
 #include "t6050-soc-max.dtsi"
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
+#define T6050_ATC1_USB4_ROUTER
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k114c-ftab.bin"
 #define T6050_K_BOARD_ID	0x04
 #include "t6050-k114-k116.dtsi"
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	compatible = "apple,k114c", "apple,t6050", "apple,arm-platform";
@@ -31,121 +36,14 @@
 };
 
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
 
-/*
- * The speakers, through the AOP as on J813: the six SN012776 speaker amps on admac-base-ns
- * TX0, their voltage and current sense on RX0 (ADT iop-audio-controller). The jack, the
- * card and the AOP are the chassis' (t6050-k114.dtsi).
- *
- * The amps (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*) share
- * one shutdown line, AP pin 107 (function-reset of the first), and one fault
- * interrupt, pin 106. The ADT's speaker-config gives amp N playback slot N, its
- * voltage sense in slot 4N and current sense in 4N+2, in the order of the first
- * amp's speakerN: left woofer 1, right woofer 1, left woofer 2, right woofer 2,
- * left tweeter, right tweeter. The firmware's speaker frame is 250 BCLKs of 12 MHz
- * (ADT audio-speaker stream), which the amps' ratio detection rejects.
- */
-/ {
-	speaker_sdz: regulator-sn012776-sdz {
-		compatible = "regulator-fixed";
-		regulator-name = "sn012776-sdz";
-		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-	};
-};
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type. */
+#include "t6050-isp.dtsi"
 
-&i2c1 {
-	status = "okay";
-
-	speaker_left_woof1: codec@38 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x38>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <2>;
-		ti,vmon-slot-no = <0>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_woof2: codec@39 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x39>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <10>;
-		ti,vmon-slot-no = <8>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_tweet: codec@3a {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3a>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <18>;
-		ti,vmon-slot-no = <16>;
-		ti,bclk-ratio = <250>;
-	};
-};
-
-/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
-&ps_i2c3 {
-	/delete-property/ power-domains;
-	status = "okay";
-};
-
-&i2c3 {
-	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
-	clocks = <&clkref>;
-	status = "okay";
-
-	speaker_right_woof1: codec@3b {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3b>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <6>;
-		ti,vmon-slot-no = <4>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_woof2: codec@3c {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3c>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <14>;
-		ti,vmon-slot-no = <12>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_tweet: codec@3d {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3d>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <22>;
-		ti,vmon-slot-no = <20>;
-		ti,bclk-ratio = <250>;
-	};
+/* No camera indicator light: capture waits for the indicator on the panel. */
+&isp0 {
+	apple,camera-indicator = <&dcp>;
 };
 
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP */
@@ -155,55 +53,11 @@
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
-
-/*
- * The 14.2-inch 3024x1986 panel's active area (254 dpi, the notch rows included), for the
- * DPI only (the ADT carries none)
- */
-&panel {
-	compatible = "apple,panel-k114", "apple,panel";
-	width-mm = <302>;
-	height-mm = <199>;
-};
+#include "t6050-k114-display.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k114c.bin", "apple/msrk-k114c.bin"
 #include "t6050-touchid.dtsi"
-
-/*
- * The K114c keeps J714's card with its speakers, at the J714's safe level. The
- * chassis' K114 entry (t6050-k114.dtsi) has the jack only.
- */
-&{/sound} {
-	compatible = "apple,j714-macaudio", "apple,macaudio";
-
-	dai-link@1 {
-		reg = <1>;
-		link-name = "Speaker";
-		/*
-		 * Codecs in ADT speaker-config order, so that macaudio gives them
-		 * playback slots 0-5 as macOS does (left channels in slots 0, 2
-		 * and 4, right in 1, 3 and 5). The idle masks are the ADT
-		 * amp-tx-zd-config rows 0 and 1: left woofer 1 drives zeros in the
-		 * right amps' sense slots, right woofer 1 in the left amps'.
-		 */
-		dai-tdm-idle-mode-0 = "zero";
-		dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
-		dai-tdm-idle-mode-1 = "zero";
-		dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
-
-		cpu {
-			sound-dai = <&aop_audio 3>;
-		};
-
-		codec {
-			sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
-				    <&speaker_left_woof2>, <&speaker_right_woof2>,
-				    <&speaker_left_tweet>, <&speaker_right_tweet>;
-		};
-	};
-};
 
 /*
  * The USB-C ports ATC1 and ATC2, as on the other K boards (t6050-k114-k116-usb.dtsi), then the
@@ -212,3 +66,44 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+
+/*
+ * The touchscreen (kiwi). It sequences its own power: power method 2 with
+ * its own reset line (nub GPIO 25, active low) and supply enable (nub GPIO
+ * 26), not the shared multi-touch AFE reset. The GPIO numbers, pin values
+ * and polarities are those of a device tree that gave touch on this machine.
+ */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	status = "okay";
+
+	kiwi_clk24_pins: kiwi-clk24-pins {
+		pinmux = <APPLE_PINMUX(22, 1)>;
+	};
+};
+
+&pinctrl_ap {
+	kiwi_dsync_pins: kiwi-dsync-pins {
+		pinmux = <APPLE_PINMUX(11, 1)>;
+	};
+};
+
+&mtp_hid {
+	pinctrl-0 = <&kiwi_clk24_pins>, <&kiwi_dsync_pins>;
+	pinctrl-names = "default";
+};
+
+&kiwi {
+	firmware-name = "apple/tpkiwifw-k114c.bin";
+	apple,power-method = <2>;
+	apple,reset-gpios = <&nub_gpio0 25 GPIO_ACTIVE_LOW>;
+	apple,power-gpios = <&nub_gpio0 26 GPIO_ACTIVE_HIGH>;
+	touchscreen-size-x = <3024>;
+	touchscreen-size-y = <1986>;
+	touchscreen-x-mm = <302>;
+	touchscreen-y-mm = <199>;
+	status = "okay";
+};

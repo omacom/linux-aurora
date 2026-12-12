@@ -27,6 +27,7 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
@@ -130,8 +131,116 @@ static const struct ave_mctf_surface ave_mctf_surfaces_25g83[] = {
 	S(0x2180, 0x144000), S(0x2190, 0x8000),
 };
 
+static const struct ave_mctf_word ave_mctf_start_26b123[] = {
+	/* Internal surfaces, counts, sizes and strides */
+	{ 0x50, 0x13c000 }, { 0x90, 0x2 }, { 0x94, 0x3 }, { 0xa0, 0x1fe000 },
+	{ 0xb0, 0x20000 }, { 0xc0, 0xff000 }, { 0xd0, 0x8000 }, { 0xe0, 0x1fe000 },
+	{ 0xf0, 0x20000 }, { 0x100, 0xff000 }, { 0x110, 0x8000 },
+	{ 0x120, 0x1fe000 }, { 0x130, 0x20000 }, { 0x140, 0xff000 },
+	{ 0x150, 0x8000 }, { 0x918, 0x8 }, { 0x928, 0x2f8000 }, { 0x938, 0x2f8000 },
+	{ 0x948, 0x2f8000 }, { 0x958, 0x2f8000 }, { 0x968, 0x2f8000 },
+	{ 0x978, 0x2f8000 }, { 0x988, 0x2f8000 }, { 0x998, 0x2f8000 },
+	{ 0xb00, 0x8 }, { 0xb10, 0x10000 }, { 0xb20, 0x10000 }, { 0xb30, 0x10000 },
+	{ 0xb40, 0x10000 }, { 0xb50, 0x10000 }, { 0xb60, 0x10000 },
+	{ 0xb70, 0x10000 }, { 0xb80, 0x10000 }, { 0xdb8, 0x2 }, { 0xdbc, 0x3 },
+	{ 0xdc8, 0x20000 }, { 0xdd8, 0x20000 }, { 0xde8, 0x20000 }, { 0xfe0, 0x2 },
+	{ 0xfe4, 0x5 }, { 0xff0, 0x3fc00 }, { 0x1030, 0x3fc00 }, { 0x1070, 0x3fc00 },
+	{ 0x10b0, 0x3fc00 }, { 0x10f0, 0x3fc00 }, { 0x1868, 0x3 },
+	{ 0x1878, 0xa4000 }, { 0x1888, 0xa4000 }, { 0x1898, 0xa4000 },
+	{ 0x1910, 0x3 }, { 0x1920, 0x4c000 }, { 0x1930, 0x4c000 },
+	{ 0x1940, 0x4c000 }, { 0x19b8, 0x1 }, { 0x19c8, 0x4000 }, { 0x1a00, 0x1 },
+	{ 0x1a10, 0xc000 }, { 0x1a48, 0x1 }, { 0x1a58, 0x4000 }, { 0x1bb0, 0x4 },
+	{ 0x1bb4, 0x4 }, { 0x1bc0, 0x23dc00 }, { 0x1bd0, 0x480 },
+	{ 0x1be0, 0x23dc00 }, { 0x1bf0, 0x480 }, { 0x1dc0, 0x23dc00 },
+	{ 0x1dd0, 0x480 }, { 0x1de0, 0x23dc00 }, { 0x1df0, 0x480 }, { 0x24f0, 0x1 },
+	{ 0x2500, 0x78000 }, { 0x2700, 0x2 }, { 0x2704, 0x5 }, { 0x2710, 0x3fc00 },
+	{ 0x2730, 0x3fc00 }, { 0x2750, 0x3fc00 }, { 0x2770, 0x3fc00 },
+	{ 0x2790, 0x3fc00 }, { 0x2888, 0x3 }, { 0x2898, 0xa4000 },
+	{ 0x28a8, 0xa4000 }, { 0x28b8, 0xa4000 }, { 0x2930, 0x3 },
+	{ 0x2940, 0x4c000 }, { 0x2950, 0x4c000 }, { 0x2960, 0x4c000 },
+	{ 0x29e8, 0x2 }, { 0x29ec, 0x2 }, { 0x29f8, 0x27d800 }, { 0x29fc, 0xf000 },
+	{ 0x2a08, 0x20000 }, { 0x2a18, 0x13ec00 }, { 0x2a1c, 0x7800 },
+	{ 0x2a28, 0x8000 }, { 0x2a38, 0x27d800 }, { 0x2a3c, 0xf000 },
+	{ 0x2a48, 0x20000 }, { 0x2a58, 0x13ec00 }, { 0x2a5c, 0x7800 },
+	{ 0x2a68, 0x8000 }, { 0x2a78, 0x27d800 }, { 0x2a7c, 0xf000 },
+	{ 0x2a88, 0x20000 }, { 0x2a98, 0x13ec00 }, { 0x2a9c, 0x7800 },
+	{ 0x2aa8, 0x8000 }, { 0x2ab8, 0x27d800 }, { 0x2abc, 0xf000 },
+	{ 0x2ac8, 0x20000 }, { 0x2ad8, 0x13ec00 }, { 0x2adc, 0x7800 },
+	{ 0x2ae8, 0x8000 },
+	/* Session and work configuration */
+	{ 0x31f0, 0x1000 }, { 0x3200, 0x200 }, { 0x321c, 0x3c0 },
+	{ 0x322c, 0x780 }, { 0x3230, 0x438 }, { 0x3248, 0x2 }, { 0x3258, 0x1 },
+	{ 0x3298, 0x1 }, { 0x35e8, 0x10000 }, { 0x3600, 0x1e }, { 0x375c, 0x3 },
+	{ 0x3780, 0x1 }, { 0x3784, 0xffffffff }, { 0x37b8, 0x100 }, { 0x37bc, 0x1 },
+	{ 0x37c0, 0x8 }, { 0x37c4, 0x2 }, { 0x37cc, 0x101 }, { 0x37f8, 0x10 },
+	{ 0x37fc, 0x10 }, { 0x3800, 0x2 }, { 0x66b0, 0x1 }, { 0x815c, 0x100 },
+	{ 0xbf50, 0x1 },
+	/* Reference structure: delta POCs -1 .. -4 */
+	{ 0xe0d8, 0x4 }, { 0xe10c, 0x4 }, { 0xe134, 0x1010101 },
+	{ 0xe194, 0x4 }, { 0xe19c, 0x1010101 }, { 0xe1bc, 0xffffffff },
+	{ 0xe1c0, 0xfffffffe }, { 0xe1c4, 0xfffffffd }, { 0xe1c8, 0xfffffffc },
+	{ 0xe1fc, 0x1 }, { 0xe200, 0x2 }, { 0xe204, 0x3 }, { 0xe208, 0x4 },
+	{ 0xe23c, 0x4 }, { 0xe270, 0x1 }, { 0xe298, 0x1 }, { 0xe2f8, 0x1 },
+	{ 0xe300, 0x1 }, { 0xe320, 0xffffffff }, { 0xe360, 0x1 }, { 0xe3a0, 0x1 },
+	{ 0xe3d4, 0x2 }, { 0xe3fc, 0x101 }, { 0xe45c, 0x2 }, { 0xe464, 0x101 },
+	{ 0xe484, 0xffffffff }, { 0xe488, 0xfffffffe }, { 0xe4c4, 0x1 },
+	{ 0xe4c8, 0x2 }, { 0xe504, 0x2 }, { 0xe538, 0x3 }, { 0xe560, 0x10101 },
+	{ 0xe5c0, 0x3 }, { 0xe5c8, 0x10101 }, { 0xe5e8, 0xffffffff },
+	{ 0xe5ec, 0xfffffffe }, { 0xe5f0, 0xfffffffd }, { 0xe628, 0x1 },
+	{ 0xe62c, 0x2 }, { 0xe630, 0x3 }, { 0xe668, 0x3 },
+	/* Execution units */
+	{ 0x13eac, 0x1 }, { 0x13eb0, 0x1 }, { 0x13eb8, 0x1 },
+};
+
+static const struct ave_mctf_surface ave_mctf_surfaces_26b123[] = {
+	S(0x48, 0x140000), S(0x98, 0x200000), S(0xa8, 0x20000), S(0xb8, 0x108000),
+	S(0xc8, 0x8000), S(0xd8, 0x200000), S(0xe8, 0x20000), S(0xf8, 0x108000),
+	S(0x108, 0x8000), S(0x118, 0x200000), S(0x128, 0x20000), S(0x138, 0x108000),
+	S(0x148, 0x8000), S(0x920, 0x2fc000), S(0x930, 0x2fc000), S(0x940, 0x2fc000),
+	S(0x950, 0x2fc000), S(0x960, 0x2fc000), S(0x970, 0x2fc000),
+	S(0x980, 0x2fc000), S(0x990, 0x2fc000), S(0xb08, 0x14000), S(0xb18, 0x14000),
+	S(0xb28, 0x14000), S(0xb38, 0x14000), S(0xb48, 0x14000), S(0xb58, 0x14000),
+	S(0xb68, 0x14000), S(0xb78, 0x14000), S(0xdc0, 0x24000), S(0xdd0, 0x24000),
+	S(0xde0, 0x24000), S(0xfe8, 0x44000), ALIAS(0xff8, 0xfe8),
+	S(0x1028, 0x44000), ALIAS(0x1038, 0x1028), S(0x1068, 0x44000),
+	ALIAS(0x1078, 0x1068), S(0x10a8, 0x44000), ALIAS(0x10b8, 0x10a8),
+	S(0x10e8, 0x44000), ALIAS(0x10f8, 0x10e8), S(0x1870, 0xa8000),
+	S(0x1880, 0xa8000), S(0x1890, 0xa8000), S(0x1918, 0x50000),
+	S(0x1928, 0x50000), S(0x1938, 0x50000), S(0x19c0, 0x8000),
+	S(0x1a08, 0x10000), S(0x1a50, 0x8000), S(0x1bb8, 0x240000),
+	S(0x1bc8, 0x8000), S(0x1bd8, 0x240000), S(0x1be8, 0x8000),
+	S(0x1db8, 0x240000), S(0x1dc8, 0x8000), S(0x1dd8, 0x240000),
+	S(0x1de8, 0x8000), S(0x24f8, 0x7c000), S(0x2708, 0x44000),
+	ALIAS(0x2718, 0x2708), S(0x2728, 0x44000), ALIAS(0x2738, 0x2728),
+	S(0x2748, 0x44000), ALIAS(0x2758, 0x2748), S(0x2768, 0x44000),
+	ALIAS(0x2778, 0x2768), S(0x2788, 0x44000), ALIAS(0x2798, 0x2788),
+	S(0x2890, 0xa8000), S(0x28a0, 0xa8000), S(0x28b0, 0xa8000),
+	S(0x2938, 0x50000), S(0x2948, 0x50000), S(0x2958, 0x50000),
+	S(0x29f0, 0x280000), S(0x2a00, 0x20000), S(0x2a10, 0x148000),
+	S(0x2a20, 0x8000), ALIAS(0x2a30, 0x29f0), ALIAS(0x2a40, 0x2a00),
+	ALIAS(0x2a50, 0x2a10), ALIAS(0x2a60, 0x2a20), S(0x2a70, 0x280000),
+	S(0x2a80, 0x20000), S(0x2a90, 0x148000), S(0x2aa0, 0x8000),
+	ALIAS(0x2ab0, 0x2a70), ALIAS(0x2ac0, 0x2a80), ALIAS(0x2ad0, 0x2a90),
+	ALIAS(0x2ae0, 0x2aa0),
+};
+
 #undef S
 #undef ALIAS
+
+static const struct ave_mctf_word ave_mctf_process_26b123[] = {
+	{ 0xb38, 0x5 }, { 0xb3c, 0x5 }, { 0x1b80, 0x1 }, { 0x3184, 0xffffffff },
+	{ 0x3190, 0x10000 }, { 0x5df0, 0x780 }, { 0x5df4, 0x438 }, { 0x5e08, 0x5 },
+	{ 0x5f04, 0x403e0000 }, { 0x5f28, 0x1 }, { 0x5f54, 0x3ff00000 },
+	{ 0x5f70, 0x1fe000 }, { 0x5f74, 0xf000 }, { 0x5f80, 0x20000 },
+	{ 0x5f8c, 0x780 }, { 0x5f90, 0x438 }, { 0x5f9c, 0xf000 },
+	{ 0x5fb0, 0xff000 }, { 0x5fb4, 0x7800 }, { 0x5fc0, 0x8000 },
+	{ 0x5fcc, 0x3c0 }, { 0x5fd0, 0x21c }, { 0x5fdc, 0x7800 },
+	{ 0x6050, 0x2f8000 }, { 0x6060, 0x10000 }, { 0x71c8, 0x1fe000 },
+	{ 0x71cc, 0xf000 }, { 0x71d8, 0x20000 }, { 0x71e4, 0x780 },
+	{ 0x71e8, 0x438 }, { 0x71f4, 0xf000 }, { 0x7208, 0xff000 },
+	{ 0x720c, 0x7800 }, { 0x7218, 0x8000 }, { 0x7224, 0x3c0 }, { 0x7228, 0x21c },
+	{ 0x7234, 0x7800 },
+};
 
 /* Process words other than the header, the surface addresses and the frame fields */
 static const struct ave_mctf_word ave_mctf_process_25g83[] = {
@@ -180,13 +289,75 @@ static const struct ave_mctf_word ave_mctf_process_25g83[] = {
 		.qualified = (ok),					\
 	}
 
+#define AVE_MCTF_26B123(crc, sid, ok)					\
+	{								\
+		.text_crc = (crc),					\
+		.start_bytes = 0x13ee0, .process_bytes = 0x78c8,	\
+		.unit = AVE_MCTF_WORK_TYPE, .arg1 = 0x3c0,		\
+		.frame_arg0 = 0,					\
+		.subtype = 0x13, .slots = AVE_MCTF_SLOTS,		\
+		.start_words = ave_mctf_start_26b123,			\
+		.n_start_words = ARRAY_SIZE(ave_mctf_start_26b123),	\
+		.process_words = ave_mctf_process_26b123,		\
+		.n_process_words = ARRAY_SIZE(ave_mctf_process_26b123),	\
+		.surfaces = ave_mctf_surfaces_26b123,			\
+		.n_surfaces = ARRAY_SIZE(ave_mctf_surfaces_26b123),	\
+		.slot_refs = { { 0x6048, 0x920, 0x10 },			\
+			       { 0x6058, 0xb08, 0x10 } },		\
+		.input = { 0x5f68, 0x5f78, 0x5fa8, 0x5fb8 },		\
+		.output = { 0x71c0, 0x71d0, 0x7200, 0x7210 },		\
+		.form = { .y_hdr = 0x1fe000, .c = 0x21e000,		\
+			  .c_hdr = 0x31d000, .bytes = 0x325000 },	\
+		.inputs = AVE_MCTF_INPUTS,				\
+		.width = 0x5df0, .height = 0x5df4,			\
+		.first_frame = 0x1568, .first_value = 5,		\
+		.next_value = 4,					\
+		.frame = 0x5df8, .frame2 = 0x5f60, .level = 0x5f48,	\
+		.strength = 0x37f8,					\
+		.stream = (sid),					\
+		.qualified = (ok),					\
+	}
+
 static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	/* MacBook Neo (T8140), encoder firmware 9003.78.0: captured at 1080p */
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_9003_78_0, true),
-	/* M4 Pro (T6040): same carrier sizes, no capture yet */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, false),
+	/*
+	 * M4 Pro (T6040): the same encoder firmware version built for its
+	 * chip, whose H.264 and HEVC sessions use the Neo's command layout
+	 */
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, true),
 	/* M4 Max (J575c): same build, no capture yet */
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, false),
+	/* M4 (T8132), macOS 27.2 (26B123): captured at 1080p */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8132_26B123, 15, true),
+	/*
+	 * M3 (T8122), macOS 27.2 (26B123): runs on DART stream 0 (attaching
+	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8122_26B123, 0, true),
+	/*
+	 * M3 Pro (T6030), macOS 27.2 (26B123): runs on DART stream 0 (attaching
+	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6030_26B123, 0, true),
+	/* M4 Max (T6041), macOS 27.2 (26B123): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, false),
+	/*
+	 * M4 Pro (T6040), macOS 27.2 (26B123): stream 12, as on 26.6.2. On the
+	 * J616s 27.2 stub its output is byte-identical to the 26.6.2 build's.
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6040_26B123, 12, true),
+	/* M5 Pro (T6050, K114s), macOS 27.2 (26B8125): 26B123 layout, stream 12 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B8125, 12, true),
+	/* M5 Pro/Max (T6050), other 27.2+ builds: not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26B123, 12, false),
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6050_26C5035, 12, false),
+	/* M5 (T8142), macOS 27.2 (26B123): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8142_26B123, 12, false),
+	/* M6 (T8152, J873g), macOS 27.2 (26B123): 26B123 layout, stream 12 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B123, 12, true),
+	/* M6 (T8152, J804/J833ct), macOS 27.2 (26B7124): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8152_26B7124, 12, false),
 };
 
 const struct ave_mctf_layout *ave_mctf_layout_for_crc(u32 text_crc)
@@ -289,7 +460,8 @@ int ave_mctf_build_process(const struct ave_mctf_layout *l, u8 *cmd,
 	put_unaligned_le32(f->height, cmd + l->height);
 	put_unaligned_le32(f->frame ? l->next_value : l->first_value,
 			   cmd + l->first_frame);
-	put_unaligned_le32(f->slot, cmd + l->slot);
+	if (l->slot)
+		put_unaligned_le32(f->slot, cmd + l->slot);
 	for (unsigned int i = 0; i < ARRAY_SIZE(l->slot_refs); i++) {
 		const struct ave_mctf_slot_ref *r = &l->slot_refs[i];
 		int at = ave_mctf_surface_index(l, r->start + r->stride * f->slot);
@@ -299,6 +471,8 @@ int ave_mctf_build_process(const struct ave_mctf_layout *l, u8 *cmd,
 		put_unaligned_le64(surf[at], cmd + r->off);
 	}
 	put_unaligned_le32(f->frame, cmd + l->frame);
+	if (l->frame2)
+		put_unaligned_le32(f->frame, cmd + l->frame2);
 	put_unaligned_le32(f->level, cmd + l->level);
 	return 0;
 }
@@ -366,37 +540,41 @@ int ave_mctf_cmd_start(struct ave_ctx *ctx)
 }
 
 /*
- * Fill input surface @n from @src: a lossless picture as it is, an NV12
- * picture written with every tile raw. The
- * conversion runs in cached memory; the DMA surfaces see only bulk copies.
+ * Whether a picture of @bytes starting at @data_offset fits in a plane of
+ * @plane_size bytes. vb2 only keeps data_offset below bytesused, and both
+ * are u32, so their sum is taken without wrapping.
+ */
+bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes)
+{
+	size_t end;
+
+	return !check_add_overflow((size_t)data_offset, bytes, &end) &&
+	       end <= plane_size;
+}
+
+/* The bytes ave_mctf_put_picture() reads from an OUTPUT plane of format @f. */
+size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f)
+{
+	return f->plane_fmt[0].sizeimage;
+}
+
+/*
+ * Fill input surface @n from @src: the lossless picture is copied as it is.
  */
 static int ave_mctf_put_picture(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 				unsigned int n)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_cmp420_geom *g = &sess->mctf_geom;
-	const struct ave_params *p = &sess->p;
-	size_t luma = (size_t)p->stride * p->height;
+	u32 off = src->vb2_buf.planes[0].data_offset;
 	u8 *to = sess->mctf_in[n].cpu;
 	const u8 *from = vb2_plane_vaddr(&src->vb2_buf, 0);
 
-	if (!to || !from || !sess->mctf_surf || !sess->mctf_lin)
+	if (!to || !from)
 		return -EFAULT;
-	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
-		if (src->vb2_buf.planes[0].data_offset + g->bytes >
-		    vb2_plane_size(&src->vb2_buf, 0))
-			return -EINVAL;
-		memcpy(to, from + src->vb2_buf.planes[0].data_offset, g->bytes);
-		return 0;
-	}
-	if (src->vb2_buf.planes[0].data_offset + luma * 3 / 2 >
-	    vb2_plane_size(&src->vb2_buf, 0))
+	if (!ave_mctf_input_fits(vb2_plane_size(&src->vb2_buf, 0), off, g->bytes))
 		return -EINVAL;
-	from += src->vb2_buf.planes[0].data_offset;
-	memcpy(sess->mctf_lin, from, luma * 3 / 2);
-	ave_cmp420_pack(g, sess->mctf_surf, sess->mctf_lin, sess->mctf_lin + luma,
-			p->stride);
-	memcpy(to, sess->mctf_surf, g->bytes);
+	memcpy(to, from + off, g->bytes);
 	return 0;
 }
 
@@ -442,7 +620,6 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	 * keeps no reference to it (slot 0's surface is the firmware's own).
 	 */
 	s->mctf_direct = dst && slot == 1 &&
-			  ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_APPLE_L8V0 &&
 			  vb2_plane_size(&dst->vb2_buf, 0) >= sess->mctf_geom.bytes;
 	f.out = s->mctf_direct ? vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0) :
 				 sess->mctf_out[slot].dma;
@@ -465,6 +642,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	/* Pin both pictures before publishing the command. */
 	s->input_mem = dst ? ave_vb2_get(&src->vb2_buf) : NULL;
 	s->output_mem = dst ? ave_vb2_get(&dst->vb2_buf) : NULL;
+	s->dma_faults = apple_ave_dma_fault_count(ave->dma_faults);
+	s->dma_faulted = false;
 	ret = ave_ipc_submit(ave, buf, l->process_bytes,
 			     ave->layout->process_timeout_us, false);
 	dev_dbg(ave->dev,

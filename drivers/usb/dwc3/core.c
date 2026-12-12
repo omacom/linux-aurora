@@ -2018,7 +2018,18 @@ static struct extcon_dev *dwc3_get_extcon(struct dwc3 *dwc)
 	struct device *dev = dwc->dev;
 	struct device_node *np_phy;
 	struct extcon_dev *edev = NULL;
+	enum usb_dr_mode dr_mode;
 	const char *name;
+
+	/*
+	 * Extcon is only used for OTG role switching; a host- or peripheral-only
+	 * controller behind a Type-C PHY whose graph points at a connector must
+	 * not fail probe trying to treat that connector as an extcon.
+	 */
+	dr_mode = usb_get_dr_mode(dev);
+	if (!IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE) ||
+	    (dr_mode != USB_DR_MODE_OTG && dr_mode != USB_DR_MODE_UNKNOWN))
+		return NULL;
 
 	if (device_property_present(dev, "extcon"))
 		return extcon_get_edev_by_phandle(dev, 0);

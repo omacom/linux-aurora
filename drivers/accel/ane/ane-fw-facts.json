@@ -1,0 +1,119 @@
+{
+ "kind": "ane",
+ "comment": "ANE firmware facts per SoC and macOS build, computed from the restore image by fwabi (code pin = SHA-256 of TEXT with the env sections zeroed). tools/aurora-fwabi/ane-fw-gen.py turns this into C and checks it against ane_fw_platform.c.",
+ "builds": [
+  {
+   "soc": "t6050",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "9f3cc82b43c61680df6806471050c3d469d6947c6d7b9d845663ffe5891ac719",
+   "alt": {
+    "build": "26b8125",
+    "code_pin": "8d552dcd27c4f539e89a285c5af893849ab8ae2e3efffed0aba8944e44e431a8"
+   }
+  },
+  {
+   "soc": "t8140",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "41229f2ba4ce5a4bf1bd4adcfd6224b0533cd4ee3a2ac0f13e283548050ae1e5"
+  },
+  {
+   "soc": "t8142",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "9b57486790ff41458e1d334634ed3653a4b4d3cdf443e2177d956d111da7f4c2"
+  },
+  {
+   "soc": "t8152",
+   "build": "26a434",
+   "text_size": "0xc4000",
+   "data_size": "0x2ac000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xbcd00",
+     "0x4000"
+    ],
+    [
+     "0xc0d00",
+     "0x20"
+    ]
+   ],
+   "code_pin": "c1333551d2eb80a0ebe21847bc3450256b6f9c2b72b7ea33ef9e414a753e0a44"
+  },
+  {
+   "soc": "t8152",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xc0000",
+   "data_size": "0x2ac000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xba840",
+     "0x4000"
+    ],
+    [
+     "0xbe840",
+     "0x20"
+    ]
+   ],
+   "code_pin": "9966bec952431c88dd4aca12ee4d72917c4905f3563e6f740670db39e7fe822b",
+   "alt": {
+    "build": "26b7124",
+    "also": [
+     "26B7131"
+    ],
+    "code_pin": "a30bf780b6759b43f5fd628d07340c4bfa753ed2ce3b192603241696d03ffad7"
+   }
+  }
+ ]
+}

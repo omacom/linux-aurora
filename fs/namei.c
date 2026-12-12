@@ -5015,8 +5015,8 @@ static struct file *path_openat(struct nameidata *nd,
 	return ERR_PTR(error);
 }
 
-struct file *do_file_open(int dfd, struct filename *pathname,
-		const struct open_flags *op)
+static noinline __used struct file *do_filp_open(int dfd, struct filename *pathname,
+						 const struct open_flags *op)
 {
 	struct nameidata nd;
 	int flags = op->lookup_flags;
@@ -5032,6 +5032,12 @@ struct file *do_file_open(int dfd, struct filename *pathname,
 		filp = path_openat(&nd, op, flags | LOOKUP_REVAL);
 	restore_nameidata();
 	return filp;
+}
+
+noinline struct file *do_file_open(int dfd, struct filename *pathname,
+		const struct open_flags *op)
+{
+	return do_filp_open(dfd, pathname, op);
 }
 
 struct file *do_file_open_root(const struct path *root,
@@ -5423,7 +5429,7 @@ err:
 }
 EXPORT_SYMBOL(vfs_mkdir);
 
-int filename_mkdirat(int dfd, struct filename *name, umode_t mode)
+static noinline __used int do_mkdirat(int dfd, struct filename *name, umode_t mode)
 {
 	struct dentry *dentry;
 	struct path path;
@@ -5455,6 +5461,11 @@ retry:
 		goto retry;
 	}
 	return error;
+}
+
+noinline int filename_mkdirat(int dfd, struct filename *name, umode_t mode)
+{
+	return do_mkdirat(dfd, name, mode);
 }
 
 SYSCALL_DEFINE3(mkdirat, int, dfd, const char __user *, pathname, umode_t, mode)
@@ -5529,7 +5540,7 @@ out:
 }
 EXPORT_SYMBOL(vfs_rmdir);
 
-int filename_rmdir(int dfd, struct filename *name)
+static noinline __used int do_rmdir(int dfd, struct filename *name)
 {
 	int error;
 	struct dentry *dentry;
@@ -5586,6 +5597,11 @@ exit2:
 		goto retry;
 	}
 	return error;
+}
+
+noinline int filename_rmdir(int dfd, struct filename *name)
+{
+	return do_rmdir(dfd, name);
 }
 
 SYSCALL_DEFINE1(rmdir, const char __user *, pathname)
@@ -5673,7 +5689,7 @@ EXPORT_SYMBOL(vfs_unlink);
  * writeout happening, and we don't want to prevent access to the directory
  * while waiting on the I/O.
  */
-int filename_unlinkat(int dfd, struct filename *name)
+static noinline __used int do_unlinkat(int dfd, struct filename *name)
 {
 	int error;
 	struct dentry *dentry;
@@ -5734,6 +5750,11 @@ exit_path_put:
 		goto retry;
 	}
 	return error;
+}
+
+noinline int filename_unlinkat(int dfd, struct filename *name)
+{
+	return do_unlinkat(dfd, name);
 }
 
 SYSCALL_DEFINE3(unlinkat, int, dfd, const char __user *, pathname, int, flag)
@@ -5945,8 +5966,8 @@ EXPORT_SYMBOL(vfs_link);
  * with linux 2.0, and to avoid hard-linking to directories
  * and other special files.  --ADM
 */
-int filename_linkat(int olddfd, struct filename *old,
-		    int newdfd, struct filename *new, int flags)
+static noinline __used int do_linkat(int olddfd, struct filename *old,
+				     int newdfd, struct filename *new, int flags)
 {
 	struct mnt_idmap *idmap;
 	struct dentry *new_dentry;
@@ -6008,6 +6029,12 @@ out_dput:
 out_putpath:
 	path_put(&old_path);
 	return error;
+}
+
+noinline int filename_linkat(int olddfd, struct filename *old,
+		    int newdfd, struct filename *new, int flags)
+{
+	return do_linkat(olddfd, old, newdfd, new, flags);
 }
 
 SYSCALL_DEFINE5(linkat, int, olddfd, const char __user *, oldname,
@@ -6243,8 +6270,8 @@ out:
 }
 EXPORT_SYMBOL(vfs_rename);
 
-int filename_renameat2(int olddfd, struct filename *from,
-		       int newdfd, struct filename *to, unsigned int flags)
+static noinline __used int do_renameat2(int olddfd, struct filename *from,
+					int newdfd, struct filename *to, unsigned int flags)
 {
 	struct renamedata rd;
 	struct path old_path, new_path;
@@ -6344,6 +6371,12 @@ exit1:
 		goto retry;
 	}
 	return error;
+}
+
+noinline int filename_renameat2(int olddfd, struct filename *from,
+		       int newdfd, struct filename *to, unsigned int flags)
+{
+	return do_renameat2(olddfd, from, newdfd, to, flags);
 }
 
 SYSCALL_DEFINE5(renameat2, int, olddfd, const char __user *, oldname,

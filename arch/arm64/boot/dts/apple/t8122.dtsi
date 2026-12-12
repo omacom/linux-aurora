@@ -24,6 +24,21 @@
 		#ifdef APPLE_USE_PMP
 		pmp = &pmp;
 		#endif
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+	};
+
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t8122-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+		apple,low-power-smc-notice;
 	};
 
 	cpus {
@@ -390,6 +405,13 @@
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	cpu_pmu: pmu {
+		compatible = "apple,t8122-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -615,8 +637,24 @@
 				reg = <0>;
 				spi-max-frequency = <8000000>;
 				spi-cpha;
+				spi-cs-setup-delay-ns = <20>;
+				spi-cs-hold-delay-ns = <20>;
 				status = "disabled";
 			};
+		};
+
+		/*
+		 * ADT dockchannel-uart (every T8122 board): the same layout as T8132's,
+		 * config at the block base, data at +0x4000, then the IRQ window.
+		 */
+		dockchannel_uart: serial@2e412c000 {
+			compatible = "apple,dockchannel-uart";
+			reg = <0x2 0xe412c000 0x0 0x4000>,
+			      <0x2 0xe4128000 0x0 0x4000>,
+			      <0x2 0xe410c000 0x0 0x4000>;
+			reg-names = "data", "config", "irq";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 421 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		serial0: serial@2a1200000 {
@@ -695,12 +733,38 @@
 					<&ps_isp_set8>, <&ps_isp_set9>, <&ps_isp_set10>,
 					<&ps_isp_set11>, <&ps_isp_set12>;
 			apple,dart-vm-size = <0x0 0xa0000000>;
+			apple,ane = <&ane>;
 			status = "disabled";
 		};
 
+		/*
+		 * The address filter the loader programs from the ADT's dart-isp
+		 * dapf-instance-0. It admits the ISP firmware's MMIO (ISP PMU,
+		 * PMGR, AMCCs, clock/bandwidth scratch) and VM aperture. A deep
+		 * sleep clears it, after which ISP firmware boot times out on
+		 * OPCODE 0x001c (-62) until replayed. Entry 8's control word is
+		 * 0x33.
+		 */
 		isp_dart0: iommu@2a64a8000 {
 			compatible = "apple,t8122-dart", "apple,t8110-dart";
-			reg = <0x2 0xa64a8000 0x0 0x4000>;
+			reg = <0x2 0xa64a8000 0x0 0x4000>,
+			      <0x2 0xa64ac000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
+			apple,dapf-ranges = /bits/ 64 <0x2d07001e8 0x2d07001eb
+						     0x2d0704000 0x2d070405b
+						     0x2d0730000 0x2d0733fff
+						     0x2e42c80d4 0x2e42c80d7
+						     0x2d0c3c000 0x2d0c3c003
+						     0x2f442c000 0x2f442c003
+						     0x2f4448000 0x2f4448003
+						     0x311460000 0x311460003
+						     0x000000000 0x0a0000000
+						     0x2201c4000 0x2201d62fc
+						     0x2221c4000 0x2221d62fc
+						     0x2d03d0000 0x2d03d1000>;
+			apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31
+					   0x31 0x31 0x33 0x31 0x31 0x31>;
+			apple,restore-on-power-up;
 			#iommu-cells = <5>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 316 IRQ_TYPE_LEVEL_HIGH>;
@@ -743,18 +807,6 @@
 				<0x2 0xd1040000 0x0 0x4>;
 			reg-names = "core", "event";
 			power-domains = <&ps_aic>;
-
-			affinities {
-				e-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_E>;
-					cpus = <&cpu_e0 &cpu_e1 &cpu_e2 &cpu_e3>;
-				};
-
-				p-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_P>;
-					cpus = <&cpu_p0 &cpu_p1 &cpu_p2 &cpu_p3>;
-				};
-			};
 		};
 
 		pmp_dart: iommu@2d0300000 {
@@ -916,15 +968,18 @@
 			      <0x5 0x9e088000 0x0 0x3000>,
 			      <0x5 0x9e000000 0x0 0x10000>,
 			      <0x5 0x9e040000 0x0 0x10000>,
-			      <0x5 0x94008000 0x0 0x5000>;
+			      <0x5 0x94008000 0x0 0x5000>,
+			      <0x2 0xd0040000 0x0 0x1000>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt",
 				    "cluster", "commit", "wdt", "spmi",
 				    "spmi-hpm", "wake", "ps-aon",
 				    "mcc-a", "mcc-b", "mcc-c", "mcc-d",
 				    "apcie-axi", "apcie-rc", "apcie-clkgen",
-				    "apcie-phy", "apcie-phy-ip", "apcie-port0";
+				    "apcie-phy", "apcie-phy-ip", "apcie-port0",
+				    "clk-mux";
 			apple,wake-enable = <155>;
 			apple,display-coprocessors = <&dcp>;
+			apple,nco = <&nco>;
 			apple,pinctrl = <&pinctrl_ap>;
 			status = "disabled";
 		};
@@ -1165,6 +1220,13 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				/*
+				 * gP0d is the radio's REG_ON (the Wi-Fi port's PWREN), written as
+				 * /amfm function-reg_on describes it in the J613 and J615 ADTs,
+				 * pKW4('gP0d', 0x800000). A plain output command leaves the radio
+				 * unpowered through a deep sleep.
+				 */
+				apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 			};
 
 			smc_hwmon: hwmon {
@@ -1230,7 +1292,7 @@
 					"boot_error_count", "panic_count";
 			};
 
-			rtc {
+			smc_rtc: rtc {
 				compatible = "apple,smc-rtc";
 				nvmem-cells = <&rtc_offset>;
 				nvmem-cell-names = "rtc_offset";
@@ -1318,6 +1380,14 @@
 			las {
 				compatible = "apple,t8122-aop-las", "apple,aop-las";
 			};
+
+			aop_accel: accel {
+				compatible = "apple,t8122-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8122-aop-gyro", "apple,aop-gyro";
+			};
 		};
 
 		pinctrl_aop: pinctrl@2f4824000 {
@@ -1358,6 +1428,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};
@@ -1657,8 +1728,10 @@
 		usb4_0_acio: cio@701ac0000 {
 			compatible = "apple,t8122-usb4-acio", "apple,t8103-usb4-acio";
 			reg = <0x7 0x01ac0000 0x0 0xc000>,
-				<0x7 0x01080000 0x0 0x20000>;
-			reg-names = "rc", "sram";
+				<0x7 0x01080000 0x0 0x20000>,
+				<0x7 0x01e44000 0x0 0x4000>,
+				<0x7 0x01100000 0x0 0x4000>;
+			reg-names = "rc", "sram", "pcie-adapter", "cpu";
 
 			mboxes = <&usb4_0_mbox>;
 			resets = <&cio_reset 0>;
@@ -1805,6 +1878,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -1825,8 +1899,10 @@
 		usb4_1_acio: cio@b01ac0000 {
 			compatible = "apple,t8122-usb4-acio", "apple,t8103-usb4-acio";
 			reg = <0xb 0x01ac0000 0x0 0xc000>,
-				<0xb 0x01080000 0x0 0x20000>;
-			reg-names = "rc", "sram";
+				<0xb 0x01080000 0x0 0x20000>,
+				<0xb 0x01e44000 0x0 0x4000>,
+				<0xb 0x01100000 0x0 0x4000>;
+			reg-names = "rc", "sram", "pcie-adapter", "cpu";
 
 			mboxes = <&usb4_1_mbox>;
 			resets = <&cio_reset 1>;
@@ -1983,6 +2059,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
@@ -2008,3 +2085,5 @@
 #include "t8122-coprocessors.dtsi"
 
 #include "t8122-misc-interfaces.dtsi"
+
+#include "t8122-usb4.dtsi"

@@ -4,4 +4,6 @@
 #include <subdev/bios/therm.h>
 
 u32 nvbios_fan_parse(struct nvkm_bios *bios, struct nvbios_therm_fan *fan);
+u32 nvbios_fan_policy_parse(struct nvkm_bios *bios,
+			    struct nvbios_therm_fan *fan);
 #endif

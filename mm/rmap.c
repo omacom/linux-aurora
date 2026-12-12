@@ -1767,6 +1767,7 @@ static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area
 			    unsigned long address, bool new)
 {
 	struct folio *folio = mm_subpage_folio(subpage);
+	struct page *page = mm_subpage_page(subpage);
 	int ret;
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
@@ -1778,7 +1779,7 @@ static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area
 		if (mm_subpage_is_droppable(subpage) != !!(vma->vm_flags & VM_DROPPABLE))
 			return -EINVAL;
 		if (!folio_test_anon(folio) || folio_test_ksm(folio) ||
-		    PageAnonExclusive(&folio->page))
+		    PageAnonExclusive(page))
 			return -EINVAL;
 	} else {
 		bool was_anon = folio_test_anon(folio);
@@ -1786,7 +1787,7 @@ static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area
 		/* Swap-cache folios can retain a stale, unmapped anon pointer. */
 		if (folio_mapped(folio) || folio_test_ksm(folio) ||
 		    (folio->mapping && !was_anon) ||
-		    (was_anon && PageAnonExclusive(&folio->page)))
+		    (was_anon && PageAnonExclusive(page)))
 			return -EINVAL;
 		/* Slot references can survive the last VMA in this root. */
 		mm_subpage_hold_anon_root(subpage, vma->anon_vma->root,
@@ -1801,15 +1802,16 @@ static int __mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area
 		/* Neighboring slots may acquire different fork/COW relationships. */
 		__folio_set_anon(folio, vma, address, false);
 		if (!was_anon)
-			mod_mthp_stat(0, MTHP_STAT_NR_ANON, 1);
+			mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
 	}
-	ret = mm_subpage_bind_rmap(subpage, vma, address);
+	ret = mm_subpage_bind_rmap(subpage, vma, address,
+				   GFP_NOWAIT | __GFP_NOWARN);
 	if (ret)
 		return ret;
 	atomic_inc(&subpage->mapcount);
 	/* Identity was checked per slot, not against the folio's linear anchor. */
-	__folio_add_rmap(folio, &folio->page, 1, vma, PGTABLE_LEVEL_PTE);
-	if (!new)
+	__folio_add_rmap(folio, page, 1, vma, PGTABLE_LEVEL_PTE);
+	if (!new && !folio_test_large(folio))
 		mlock_vma_folio(folio, vma);
 	return 0;
 }
@@ -1827,19 +1829,58 @@ int mm_subpage_add_new_anon_rmap(struct mm_subpage *subpage, struct vm_area_stru
 	return __mm_subpage_add_anon_rmap(subpage, vma, address, true);
 }
 
+void mm_subpage_add_new_anon_rmap_large(struct folio *folio,
+		struct mm_subpage_owner **owners, unsigned int nr_owners,
+		struct vm_area_struct *vma, unsigned long address)
+{
+	unsigned int slots_per_page = PAGE_SIZE >> mm_page_shift(vma->vm_mm);
+	unsigned int k, s;
+
+	VM_WARN_ON_FOLIO(!folio_test_large(folio), folio);
+	VM_WARN_ON_FOLIO(folio_nr_pages(folio) != nr_owners, folio);
+	VM_WARN_ON_FOLIO(folio_test_pmd_mappable(folio), folio);
+	VM_WARN_ON_ONCE(address < vma->vm_start ||
+			address + folio_size(folio) > vma->vm_end);
+
+	if (!folio_test_swapbacked(folio) && !(vma->vm_flags & VM_DROPPABLE))
+		__folio_set_swapbacked(folio);
+	__folio_set_anon(folio, vma, address, false);
+
+	for (k = 0; k < nr_owners; k++) {
+		struct page *page = folio_page(folio, k);
+
+		mm_subpage_owner_set_anon_root(owners[k], vma->anon_vma->root,
+					       !!(vma->vm_flags & VM_DROPPABLE));
+		for (s = 0; s < slots_per_page; s++)
+			atomic_set(&mm_subpage_owner_slot(owners[k], s)->mapcount, 1);
+		if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
+			atomic_set(&page->_mapcount, slots_per_page - 1);
+	}
+
+	folio_set_large_mapcount(folio, nr_owners, vma);
+	for (s = 1; s < slots_per_page; s++)
+		folio_add_large_mapcount(folio, nr_owners, vma);
+	if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
+		atomic_set(&folio->_nr_pages_mapped, nr_owners);
+
+	__folio_mod_stat(folio, nr_owners, 0);
+	mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
+}
+
 void mm_subpage_remove_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma)
 {
 	struct folio *folio = mm_subpage_folio(subpage);
 
 	VM_BUG_ON_FOLIO(atomic_read(&subpage->mapcount) <= 0, folio);
 	atomic_dec(&subpage->mapcount);
-	folio_remove_rmap_pte(folio, &folio->page, vma);
+	folio_remove_rmap_pte(folio, mm_subpage_page(subpage), vma);
 }
 
 int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
 		struct vm_area_struct *dst, struct vm_area_struct *src, unsigned long address)
 {
 	struct folio *folio = mm_subpage_folio(subpage);
+	struct page *page = mm_subpage_page(subpage);
 	struct vm_page_offset pos;
 	int ret;
 
@@ -1848,7 +1889,7 @@ int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
 	if (mm_page_shift(src->vm_mm) != mm_subpage_shift(subpage) ||
 	    mm_page_shift(dst->vm_mm) != mm_subpage_shift(subpage) ||
 	    !src->anon_vma || !dst->anon_vma || !folio_test_anon(folio) ||
-	    folio_test_ksm(folio) || PageAnonExclusive(&folio->page) ||
+	    folio_test_ksm(folio) || PageAnonExclusive(page) ||
 	    address < dst->vm_start || address >= dst->vm_end ||
 	    address < src->vm_start || address >= src->vm_end)
 		return -EINVAL;
@@ -1861,7 +1902,7 @@ int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
 	/* A pin in a neighboring physical slot does not share this slot. */
 	if (!mm_subpage_try_share(subpage))
 		return -EBUSY;
-	ret = folio_try_dup_anon_rmap_pte(folio, &folio->page, dst, src);
+	ret = folio_try_dup_anon_rmap_pte(folio, page, dst, src);
 	if (!ret)
 		atomic_inc(&subpage->mapcount);
 	return ret;
@@ -2430,7 +2471,9 @@ static bool try_to_unmap_subpage(struct folio *folio, struct vm_area_struct *vma
 	}
 	if (!folio_test_swapcache(folio))
 		goto out;
-	entry = page_swap_entry(&folio->page);
+	if (WARN_ON_ONCE(folio_test_large(folio)))
+		goto out;
+	entry = page_swap_entry(mm_subpage_page(slot));
 	if (swap_subpage_dup(entry, mm_subpage_offset(slot)) < 0)
 		goto out;
 	flush_cache_range(vma, address, end);
@@ -2766,17 +2809,22 @@ static bool try_to_migrate_subpage(struct folio *folio, struct vm_area_struct *v
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long address = pvmw->address, end = address + mm_page_size(mm);
 	struct mm_subpage *slot;
+	struct page *page;
+	unsigned long pfn;
 	pte_t pte = ptep_get(pvmw->pte), migration;
 	swp_entry_t entry;
 	bool ret = false;
 
 	/* Other migration drivers must prepare ownership before removing PTEs. */
-	if (!pte_present(pte) || !mm_subpage_migrating(folio) ||
-	    folio_test_hwpoison(folio) || folio_is_zone_device(folio))
+	if (!pte_present(pte) || folio_test_hwpoison(folio) ||
+	    folio_is_zone_device(folio))
 		return false;
 	slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pte));
 	if (WARN_ON_ONCE(!slot))
 		return false;
+	page = mm_subpage_page(slot);
+	if (!mm_subpage_page_migrating(page))
+		goto out;
 	flush_cache_range(vma, address, end);
 	pte = ptep_get_and_clear(mm, address, pvmw->pte);
 	if (should_defer_flush(mm, flags))
@@ -2789,12 +2837,13 @@ static bool try_to_migrate_subpage(struct folio *folio, struct vm_area_struct *v
 		set_pte_at(mm, address, pvmw->pte, pte);
 		goto out;
 	}
+	pfn = page_to_pfn(page);
 	if (pte_write(pte))
-		entry = make_writable_migration_entry(folio_pfn(folio));
+		entry = make_writable_migration_entry(pfn);
 	else if (mm_subpage_is_exclusive(slot))
-		entry = make_readable_exclusive_migration_entry(folio_pfn(folio));
+		entry = make_readable_exclusive_migration_entry(pfn);
 	else
-		entry = make_readable_migration_entry(folio_pfn(folio));
+		entry = make_readable_migration_entry(pfn);
 	if (pte_young(pte))
 		entry = make_migration_entry_young(entry);
 	if (pte_dirty(pte))

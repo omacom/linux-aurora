@@ -178,6 +178,16 @@ properties:
       coprocessor's driver writes around a firmware restart, such as an
       apple,t8140-display-power or apple,t6041-display-power node.
 
+  apple,ext-idle-power:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: External display power gate provider.
+          - description: Byte offset of this coprocessor's retention register.
+    description:
+      Register window and retention word for an idle-only external
+      display coprocessor session on T6030.
+
   apple,bw-scratch:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     items:
@@ -190,6 +200,8 @@ properties:
       PMGR bandwidth scratch resource, display index and offset. On the T8132
       external DCPs it is the pipe's 8-byte realtime bandwidth request slot,
       which lies inside the display register window the index names (disp-4).
+      For the extended firmware-27 bandwidth reply, the slot is also
+      described by its offset from the named firmware display window.
 
   apple,bw-doorbell:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -216,9 +228,10 @@ properties:
     description: |
       Swap slot the kernel reserves for the software camera indicator, a
       kernel-owned overlay on the internal panel that the camera driver shows
-      while it streams, on a best-effort basis: the camera does not depend on
-      it. The slot must not be enabled in apple,iomfb-surfaces. Userspace cannot
-      use the slot. This is a software indicator, not a privacy guarantee.
+      while it streams. A camera whose apple,camera-indicator names this
+      display waits for the overlay before it captures. The slot must not be
+      enabled in apple,iomfb-surfaces. Userspace cannot use the slot. This is a
+      software indicator, not a privacy guarantee.
 
   apple,power-lut-data-x:
     $ref: /schemas/types.yaml#/definitions/uint8-array
@@ -358,6 +371,15 @@ properties:
       processor's full power ancestry is active. A powered processor must
       have protected inherited roots; this is not an RTKit readiness claim.
 
+  apple,t8122-handoff:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description:
+      Set by the boot loader on a T8122 internal display coprocessor once it
+      has verified and locked the inherited DART mappings for handoff. The
+      T8122 display gate enables the internal display nodes only when this
+      marker is present.
+
   apple,t8122-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [1, 2]
@@ -368,9 +390,26 @@ properties:
       because kernels that share the display DART unconditionally accept 1
       and nothing else.
 
+  apple,t6031-dcpext-firmware-ready:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [1, 2]
+    description:
+      Set by the boot loader on a T6031 external coprocessor whose firmware
+      it has reserved for the kernel's display gate.
+
   apple,pmp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Native PMP supplier, independent of the report request entry.
+
+  apple,t8132-dcp-firmware-ready:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description:
+      Set to 1 by the boot loader once it has handed a T8132 internal display
+      coprocessor over running, with its firmware memory reserved (and, on
+      firmware 27, its firmware clocks published). Without it the kernel falls
+      back to the 26.6.2 firmware-version check for older boot loaders; a value
+      of 0 leaves the coprocessor alone.
 
   apple,t8132-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -386,6 +425,19 @@ properties:
   apple,dcp-index:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Display coprocessor index on multi-DCP systems.
+
+  apple,hdcp-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maximum: 0x10e
+    description:
+      The Secure Enclave's HDCP interface channels assigned to this display
+      coprocessor, as the Apple Device Tree gives them. The first is the HDCP
+      2.2 transmitter channel of its external output. On multi-die SoCs bits 8
+      and up hold the die number. Absent when the coprocessor has no HDCP
+      transmitter.
 
   apple,sleep-host-stop:
     type: boolean
@@ -423,6 +475,28 @@ properties:
   apple,notch-height:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Height in pixels reserved for the display notch.
+
+  apple,panel-camera-above-active-area:
+    type: boolean
+    description:
+      The built-in camera opening is in the bezel above the active panel
+      area, which has no cutout.
+
+  apple,panel-cutout:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Native panel geometry and the outline of the camera housing, in pixels
+      measured from the upper left of the full panel. A housing attached to
+      the top edge has y and top radius set to zero.
+    items:
+      - description: Native panel width
+      - description: Native panel height including the notch rows
+      - description: Cutout left edge
+      - description: Cutout top edge
+      - description: Cutout width
+      - description: Cutout height
+      - description: Radius of the top corners
+      - description: Radius of the bottom corners
 
   apple,pmc-interface:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -517,10 +591,10 @@ properties:
     minItems: 1
     maxItems: 21
     description: |
-      T6030 and T8132 external DCPs may also name the two DP IN tunnel states
-      of each Type-C crossbar, in addition to the fixed output and Type-C
-      routes. T6050 has four DP IN states per crossbar and up to four
-      Type-C routes, plus a fixed output.
+      T602x, T6030 and T8132 external DCPs may also name the two DP IN tunnel
+      states of each Type-C crossbar, in addition to the fixed output and up
+      to four Type-C routes (up to 13 entries). T6050 has four DP IN states
+      per crossbar and up to four Type-C routes, plus a fixed output.
 
   mux-control-names:
     minItems: 1
@@ -613,6 +687,12 @@ properties:
       apple,max-brightness:
         $ref: /schemas/types.yaml#/definitions/uint32
         description: Maximum firmware backlight level.
+      apple,min-brightness:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        description:
+          Lowest level at which the panel shows a lit picture, in the unit
+          of apple,max-brightness.
     required:
       - compatible
     additionalProperties: false
@@ -692,9 +772,9 @@ allOf:
     then:
       properties:
         mux-controls:
-          maxItems: 10
+          maxItems: 13
         mux-control-names:
-          maxItems: 10
+          maxItems: 13
           items:
             pattern: '^(dp-xbar|typec[0-9]+(-dpin[01])?)$'
   - if:
@@ -703,7 +783,7 @@ allOf:
             properties:
               compatible:
                 contains:
-                  enum: ['apple,t6031-dcp', 'apple,t8132-dcp', 'apple,t8132-dcpext']
+                  enum: ['apple,t8132-dcp', 'apple,t8132-dcpext']
         - not:
             properties:
               status:
@@ -756,8 +836,32 @@ allOf:
           items:
             - const: clock-154
             - const: clock-194
-        apple,clock-ids: false
         apple,firmware-physical-regs: false
+  # The T8140 DCP's two clocks are its disp0 provider clocks 0x154 and 0x194
+  # (ADT /arm-io/disp0 clock-ids): firmware 27 asks for them by index in
+  # this order. Other DCPs with these clock names have no provider clocks.
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8140-dcp
+    then:
+      properties:
+        apple,clock-ids:
+          items:
+            - const: 0x154
+            - const: 0x194
+    else:
+      if:
+        not:
+          properties:
+            compatible:
+              contains:
+                enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
+                       'apple,t8142-dcp', 'apple,t8142-dcpext']
+      then:
+        properties:
+          apple,clock-ids: false
   # T8142 runs both 26.x and 27.0 DCP firmware. The 26.x paths use the first
   # clock; firmware 27 asks for the provider clocks of apple,clock-ids by
   # index, as firmware-0 and firmware-1.
@@ -783,7 +887,7 @@ allOf:
         properties:
           compatible:
             contains:
-              enum: ['apple,t6050-dcp', 'apple,t6050-dcpext']
+              enum: ['apple,t6050-dcp', 'apple,t6050-dcpext', 'apple,t8122-dcp']
     then:
       properties:
         apple,sleep-power-args: false
@@ -793,7 +897,7 @@ allOf:
         properties:
           compatible:
             contains:
-              const: apple,t6050-dcp
+              enum: ['apple,t6050-dcp', 'apple,t8122-dcp']
     then:
       properties:
         apple,sleep-display-power-args: false
@@ -834,11 +938,21 @@ allOf:
               - required: [route@2]
               - required: [route@3]
     then:
+      description:
+        An empty typec-routes container leaves the Type-C routes to the boot
+        loader. Only a fixed output (an HDMI port's DP PHY and its crossbar
+        output) may be named already; the loader writes the routes after it.
       properties:
-        phys: false
-        phy-names: false
-        mux-controls: false
-        mux-control-names: false
+        phys:
+          maxItems: 1
+        phy-names:
+          items:
+            - const: dp-phy
+        mux-controls:
+          maxItems: 1
+        mux-control-names:
+          items:
+            - const: dp-xbar
         apple,typec-mux-indices: false
         apple,typec-dptx-phys: false
         apple,dptx-die: false

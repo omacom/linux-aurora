@@ -81,3 +81,17 @@
 	compatible = "apple,j316-macaudio", "apple,macaudio";
 	model = "MacBook Pro J316";
 };
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
+&isp {
+};
+
+/* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
+&apciec3_piodma {
+	status = "disabled";
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

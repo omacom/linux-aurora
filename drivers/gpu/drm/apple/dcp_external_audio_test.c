@@ -78,9 +78,34 @@ static void dcp_ext_audio_start_gates(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_ext_audio_start_runs(dcp), 0U);
 }
 
+/*
+ * The audio endpoint answers for the endpoint it runs on: a T6050 external
+ * processor runs it on 0x2b, and nothing runs on AV_ENDPOINT there.
+ */
+static void dcp_ext_audio_endpoint_lookup(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, ep);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ep->dcp = dcp;
+	ep->endpoint = AV_AUDIO_ENDPOINT_DESKTOP;
+	dcp->avep = ep;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_afkep(dcp, AV_AUDIO_ENDPOINT_DESKTOP), ep);
+	KUNIT_EXPECT_NULL(test, dcp_afkep(dcp, AV_ENDPOINT));
+	KUNIT_EXPECT_FALSE(test, dcp_endpoint_routed(dcp, AV_ENDPOINT));
+
+	ep->endpoint = AV_ENDPOINT;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_afkep(dcp, AV_ENDPOINT), ep);
+	KUNIT_EXPECT_NULL(test, dcp_afkep(dcp, AV_AUDIO_ENDPOINT_DESKTOP));
+}
+
 static struct kunit_case dcp_ext_audio_cases[] = {
 	KUNIT_CASE(dcp_ext_audio_lifecycle),
 	KUNIT_CASE(dcp_ext_audio_start_gates),
+	KUNIT_CASE(dcp_ext_audio_endpoint_lookup),
 	{}
 };
 

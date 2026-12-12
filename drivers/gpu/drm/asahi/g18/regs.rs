@@ -31,9 +31,9 @@ const ID_CLUSTERS: usize = 0xd0401c;
 // (G15/G16/G17). The ID block at 0xd04000 is unchanged, and the per-cluster
 // core-enable masks are three u32 words at 0xe01500 (stride 4): AGXG17X
 // `readChipInfo` builds the offset (`mov w23,#0x1500; movk w23,#0xe0,lsl#16`
-// @ 0xfffffe0008b4b220) and reads [base], [base+4], [base+8]; the identical
+// @) and reads [base], [base+4], [base+8]; the identical
 // pattern appears in all eight AGX3 kexts of the pinned 26A5378n corpus
-// (e.g. AGXG15G @ 0xfffffe0008af22f0).
+// (e.g. AGXG15G @).
 const CORE_MASKS_G14X: usize = 0xe01500;
 
 /// Device resources for this GPU instance.
@@ -175,7 +175,7 @@ impl Resources {
             ),
         }
 
-        // Same count layout as the PI_400 decode (@ 0xfffffe0008c3d53c..0x554):
+        // Same count layout as the PI_400 decode (@):
         // dies [19:16], clusters per die [15:8], cores per cluster [7:0].
         let reg_cores = id_counts_1 & 0xff;
         let reg_clusters = ((id_counts_1 >> 8) & 0xff) * reg_dies;

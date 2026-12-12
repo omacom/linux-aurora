@@ -87,13 +87,17 @@ static void avd_hevc_sps_fmt_init_test(struct kunit *test)
 	sps.bit_depth_chroma_minus8 = 2;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
 
+	/* 10-bit 4:2:2 is admitted through the P210 capture path. */
+	sps.chroma_format_idc = 2;
+	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), 0);
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_sps_geometry(&sps), -EINVAL);
+	sps.chroma_format_idc = 1;
+
 	/* Oversized or unsupported formats remain rejected pre-streaming */
 	sps.pic_width_in_luma_samples = 1920;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
 	sps.pic_width_in_luma_samples = 1280;
 	sps.chroma_format_idc = 3;
-	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
-	sps.chroma_format_idc = 2;
 	KUNIT_EXPECT_EQ(test, avd_hevc_validate_sps_fmt(ctx, &sps), -EINVAL);
 	sps.chroma_format_idc = 1;
 	sps.bit_depth_luma_minus8 = 4;
@@ -370,6 +374,7 @@ static void avd_hevc_entry_points_sum_test(struct kunit *test)
 		.flags = V4L2_HEVC_PPS_FLAG_TILES_ENABLED |
 			 V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING,
 		.num_tile_columns_minus1 = 3,
+		.num_tile_rows_minus1 = 1,
 	};
 	u32 ep[6] = { 20, 20, 20, 20, 20, 20 };
 
@@ -414,6 +419,58 @@ static void avd_hevc_entry_points_sum_test(struct kunit *test)
 						    ep, 6, 200), -EINVAL);
 }
 
+struct avd_hevc_tile_slices_case {
+	const char *desc;
+	u32 num_slices;
+	u32 ep_per_slice;
+	u32 available_ep;
+	int ret;
+};
+
+static const struct avd_hevc_tile_slices_case avd_hevc_tile_slices_cases[] = {
+	{ "2x1 tiles, 1 slice, 1 entry point", 1, 1, 1, 0 },
+	{ "2x1 tiles, 1 slice, 2 entry points", 1, 2, 2, -EINVAL },
+	{ "0 slices", 0, 0, 0, -EINVAL },
+	{ "2x1 tiles, 2 slices sharing a tile", 2, 0, 0, 0 },
+	{ "2x1 tiles, 2 slices, 1 entry point each", 2, 1, 2, -EINVAL },
+};
+
+KUNIT_ARRAY_PARAM_DESC(avd_hevc_tile_slices, avd_hevc_tile_slices_cases, desc);
+
+static void avd_hevc_tile_slices_test(struct kunit *test)
+{
+	const struct avd_hevc_tile_slices_case *c = test->param_value;
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	struct v4l2_ctrl_hevc_sps sps;
+	struct v4l2_ctrl_hevc_pps pps = {
+		.flags = V4L2_HEVC_PPS_FLAG_TILES_ENABLED |
+			 V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING,
+		.num_tile_columns_minus1 = 1,
+	};
+	u32 ep[2] = { 20, 20 };
+	u32 i;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 2, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	avd_hevc_test_sps(&sps);
+	for (i = 0; i < 2; i++) {
+		sl[i].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+		sl[i].slice_segment_addr = i * 4;
+		sl[i].bit_size = 100 * 8;
+		sl[i].data_byte_offset = 10;
+		sl[i].num_entry_point_offsets = c->ep_per_slice;
+	}
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_check_slices(&sps, &pps, decode, sl,
+						    c->num_slices, ep,
+						    c->available_ep, 200),
+			c->ret);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -423,6 +480,8 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_slices_test, avd_hevc_slices_gen_params),
 	KUNIT_CASE(avd_hevc_two_slices_test),
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
+	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
+			 avd_hevc_tile_slices_gen_params),
 	{}
 };
 

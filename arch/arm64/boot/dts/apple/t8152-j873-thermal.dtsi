@@ -22,6 +22,23 @@
 #include <dt-bindings/thermal/thermal.h>
 
 &m6_smc_hwmon {
+	/*
+	 * SoC die hotspot zone (macsmc_soc_die) across the 30 CPU die sensors
+	 * and SMC thermal pressure (mTPL). Passive (100 C) and hot (110 C)
+	 * limits match sibling t8152-j804.dts and the J873g 110 C CPU die
+	 * sensor target.
+	 */
+	apple,soc-die-keys = "Te07", "Te08", "Te09", "Te0c", "Te0e",
+			     "Te0f", "Te0g", "Te0h", "Te0i",
+			     "Tp05", "Tp07", "Tp09", "Tp0A", "Tp0E",
+			     "Tp0G", "Tp0I", "Tp0L", "Tp0b", "Tp0d",
+			     "Tp0g", "Tp0j", "Tp0m", "Tp0o", "Tp0r",
+			     "Tp0t", "Tp0u", "Tp0w", "Tp0x", "Tp0y",
+			     "Tp0z";
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+	apple,thermal-pressure-key = "mTPL";
+
 	temperature-TCMb { apple,key-id = "TCMb"; label = "SMC TCMb"; };
 	temperature-TH0a { apple,key-id = "TH0a"; label = "SMC TH0a"; };
 	temperature-TH0b { apple,key-id = "TH0b"; label = "SMC TH0b"; };

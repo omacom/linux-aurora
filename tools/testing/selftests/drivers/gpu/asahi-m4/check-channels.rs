@@ -13,7 +13,7 @@ mod graph;
 mod fwid {
 @FWID_BUILD@
 }
-mod hw {pub enum GpuVariant {G, S}}
+mod hw {pub enum GpuVariant {G, S, C}}
 mod adt {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/adt/perf.rs"]
     pub mod perf;
@@ -21,6 +21,16 @@ mod adt {
 mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
+}
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
 }
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
@@ -41,12 +51,19 @@ fn main() {
     let expected=std::fs::read(&args[1]).unwrap();
     if let Some(off)=got.iter().zip(&expected).position(|(a,b)|a!=b){panic!("channel/graph differs at{off:#x}: C={:#x},Rust={:#x}",expected[off],got[off]);}
     assert_eq!(got.len(),expected.len());
-    assert_eq!((channels::devctl::NOP,channels::devctl::IMPORT_GLOBALS,channels::devctl::START),(0x1a,0x34,0x0a));
+    use channels::devctl::{IDLE_POWER_OFF, IMPORT_GLOBALS, NOP};
+    assert_eq!((NOP, IMPORT_GLOBALS, IDLE_POWER_OFF), (0x1a, 0x34, 0x0a));
     assert_eq!(backend_hw::engine::DEVCTL_DOORBELL,0x0084000000000011);
     assert_eq!((backend_hw::ep::FIRMWARE,backend_hw::ep::DOORBELL,backend_hw::ep::INITDATA),(0x20,0x21,0x0081000000000000));
-    for op in [channels::devctl::NOP,channels::devctl::IMPORT_GLOBALS,channels::devctl::START] {
+    for op in [NOP, IMPORT_GLOBALS, IDLE_POWER_OFF] {
         let record=channels::DevCtl::op(op);assert_eq!(record.opcode(),op);let bytes=record.to_bytes();
         assert_eq!(&bytes[..4],&op.to_le_bytes());assert!(bytes[4..].iter().all(|&v|v==0));
+    }
+    for allow in [false, true] {
+        let bytes = channels::DevCtl::idle_power_off(allow).to_bytes();
+        assert_eq!(&bytes[..4], &0x0au32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &u32::from(allow).to_le_bytes());
+        assert!(bytes[8..].iter().all(|&v| v == 0));
     }
     println!("1080 submit records/kicks and4queue/context/context-one notifier images / {} bytes match qualified C; initial device-control opcodes pass",got.len());
 }

@@ -15,6 +15,11 @@
  * Copyright The Asahi Linux Contributors
  */
 
+/* The node the DCPs live under: /soc on t6021, die 0 (&die0) on t6022. */
+#ifndef DISPLAY2_SOC
+#define DISPLAY2_SOC &{/soc}
+#endif
+
 / {
 	aliases {
 		dcpext2 = &dcpext2;
@@ -36,7 +41,7 @@
 	};
 };
 
-&{/soc} {
+DISPLAY2_SOC {
 
 	dispext2_dart: iommu@48d304000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
@@ -81,6 +86,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 5>;
+		apple,hdcp-channels = <11 12>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x4 0x8dc00000 0x0 0x4000>,
 			<0x4 0x8c000000 0x0 0x4000000>,
@@ -104,8 +110,6 @@
 		mux-control-names = "typec0", "typec1", "typec2";
 		apple,typec-mux-indices = <4 4 4>;
 		apple,typec-dptx-phys = <0 1 2>;
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&dispext2_dart 4>;
@@ -190,6 +194,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 5>;
+		apple,hdcp-channels = <13 14>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x5 0x0dc00000 0x0 0x4000>,
 			<0x5 0x0c000000 0x0 0x4000000>,
@@ -213,8 +218,6 @@
 		mux-control-names = "typec0", "typec1", "typec2";
 		apple,typec-mux-indices = <6 6 6>;
 		apple,typec-dptx-phys = <0 1 2>;
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&dispext3_dart 4>;
@@ -256,6 +259,25 @@
 		};
 	};
 };
+
+#ifdef APPLE_T602X_NON_ULTRA
+/* DISPEXT2/3 on the Max are in the south PMGR, not DISPEXT0/1's bank. */
+DISPLAY2_SOC {
+	dcpext_power_south: display-power@28e680000 {
+		compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e680000 0x0 0x8000>;
+		reg-names = "ps";
+	};
+};
+
+&dcpext2 {
+	apple,display-power = <&dcpext_power_south>;
+};
+
+&dcpext3 {
+	apple,display-power = <&dcpext_power_south>;
+};
+#endif
 
 &display {
 	iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>,

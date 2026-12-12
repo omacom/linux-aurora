@@ -24,7 +24,9 @@ config APPLE_PMGR_PWRSTATE_KUNIT_TEST
 	  is undone, and that other domains still do. The tests run the
 	  driver's power callbacks against an emulated power state register
 	  and need no Apple hardware. Also check the T6000 GFX missing-parent
-	  wait, its timeout, and the separate actual-state acknowledgment.
+	  wait, its timeout, and the separate actual-state acknowledgment,
+	  and that the read-only boot CLKGATE census classifies without
+	  touching a register.
 
 config APPLE_PMGR_PSD
 	bool "Apple T8152 PMGR service power domains"
@@ -72,9 +74,9 @@ config APPLE_PMP_REPORT
 	  driver does not check the SoC's power or temperature afterwards,
 	  and the display stays on the boot framebuffer. There is no safe
 	  way to stop the PMP short of a reboot, so reboot. To boot without starting the PMP, put
-	  apple_t8122_display.enable=0 (T8122) or nomodeset on the kernel
-	  command line; on T6031 it is only started with
-	  apple_t6031_display.enable=1. The start's state is in debugfs, in
+	  nomodeset on the kernel command line, or turn the boot loader's
+	  display handoff off (chosen.aurora,t8122-dcp=0, aurora,t6030-dcp=0
+	  or aurora,t6031-dcp=0 in its configuration). The start's state is in debugfs, in
 	  apple-pmp-report/<report device>.
 
 config APPLE_PMP_FLOOR_KUNIT_TEST

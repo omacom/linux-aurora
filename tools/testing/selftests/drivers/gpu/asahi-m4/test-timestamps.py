@@ -31,7 +31,7 @@ checked_offset = function(shared, 'fn checked_offset(')
 publish = function(shared, 'pub(crate) fn publish(&self, ticks: [u64; 4], frequency_hz: u64)')
 retire = function(poll, 'fn publish_timestamps(&self, flight: &Flight, claims: &super::slots::Claims)')
 compute_ticks = function(poll, 'fn compute_ticks(&self, unit: &super::slots::ComputeSlot)')
-compute_ticks_with = function(poll, 'fn compute_ticks_with(')
+unit_ticks = function(poll, 'fn unit_ticks(')
 fw_r64 = function(obj, 'pub(crate) fn r64(&self, offset: usize)')
 fw_read = function(obj, 'pub(crate) fn read(&self, offset: usize, out: &mut [u8])')
 source = r'''
@@ -223,7 +223,7 @@ mod backend {
         const EIO:i32=-5;
         impl Firmware{
             __COMPUTE_TICKS__
-            __COMPUTE_TICKS_WITH__
+            __UNIT_TICKS__
             __RETIRE__
         }
     }
@@ -307,14 +307,17 @@ fn resources()->Resources{Resources{
     let claims=slots::Claims{slot:[0;16],slot_count:1,pass:[0,0,0,0]};
     firmware().publish_timestamps(&flight,&claims).unwrap();
 }
-#[test]fn work_ticks_fallback_publishes_compute_timestamps_for_26b123(){
+#[test]fn compute_timestamps_come_from_the_uncached_its_pair_on_every_abi(){
+    // 26B123 also keeps its internal ticks in the ASC-cached work image, where the host can read
+    // 0/0 or an earlier command's ticks (#5487). The encoder routes them into the ITS pair, so
+    // publication reads only ITS, never the work image, whatever it holds.
     let c0=backing();let c1=backing();
     let mut fw=firmware();
     fw.init.abi.compute.work_ticks=Some((0x100,0x108));
     let res=Resources{
         compute:vec![
-            Compute{its:Cells::new([0,0,0,0]),work:Cells::new([0x1_0000_0070,0x1_0000_0090,0,0])},
-            Compute{its:Cells::new([0,0,0,0]),work:Cells::new([0x2_0000_0010,0x2_0000_0040,0,0])},
+            Compute{its:Cells::new([0x1_0000_0070,0x1_0000_0090,0,0]),work:Cells::new([0x7,0x8,0,0])},
+            Compute{its:Cells::new([0x2_0000_0010,0x2_0000_0040,0,0]),work:Cells::new([0,0,0,0])},
         ],
         passes:vec![],
     };
@@ -328,20 +331,17 @@ fn resources()->Resources{Resources{
     fw.publish_timestamps(&flight,&claims).unwrap();
     assert_eq!((c0.words[0].load(Ordering::Relaxed),c0.words[1].load(Ordering::Relaxed)),(expected(0x1_0000_0070),expected(0x1_0000_0090)));
     assert_eq!((c1.words[0].load(Ordering::Relaxed),c1.words[1].load(Ordering::Relaxed)),(expected(0x2_0000_0010),expected(0x2_0000_0040)));
-    // 26B123 work_ticks-first path invalidates cacheable FwCoherent work lines and skips ITS WC reads.
-    assert_eq!(flight.job.resources.compute[0].work.sync_calls.get(), 1);
-    assert_eq!(flight.job.resources.compute[1].work.sync_calls.get(), 1);
-    assert_eq!(flight.job.resources.compute[0].its.r64_calls.get(), 0);
-    assert_eq!(flight.job.resources.compute[1].its.r64_calls.get(), 0);
-    // When work_ticks holds no interval (0/0), fall back to ITS cleanly.
-    let fallback_unit = Compute {
-        its: Cells::new([0x300, 0x400, 0, 0]),
-        work: Cells::new([0, 0, 0, 0]),
-    };
-    assert_eq!(fw.compute_ticks(&fallback_unit), Ok((0x300, 0x400)));
-    assert_eq!(fallback_unit.work.sync_calls.get(), 1);
-    assert_eq!(fallback_unit.its.r64_calls.get(), 2);
-    // 25G83 (work_ticks = None) reads ITS directly with zero work reads or syncs.
+    for unit in &flight.job.resources.compute {
+        assert_eq!(unit.its.r64_calls.get(), 2);
+        assert_eq!(unit.work.r32_calls.get(), 0, "the ASC-cached work image is never read");
+        assert_eq!(unit.work.sync_calls.get(), 0);
+    }
+    // A command the firmware did not run leaves the scrubbed pair at 0/0, even when the work
+    // image still holds an earlier command's ticks.
+    let cancelled = Compute{its:Cells::new([0,0,0,0]),work:Cells::new([0x300,0x400,0,0])};
+    assert_eq!(fw.compute_ticks(&cancelled), Ok((0, 0)));
+    assert_eq!(cancelled.work.r32_calls.get(), 0);
+    // 25G83 (work_ticks = None) reads the same ITS pair.
     let fw25 = firmware();
     let unit25 = Compute {
         its: Cells::new([0x500, 0x600, 0, 0]),
@@ -476,7 +476,7 @@ mod r64_scope {
         assert_eq!(obj.read_calls.get(), 2);
     }
 }
-'''.replace('__CHECKED_OFFSET__', checked_offset).replace('__STORE__', store).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__PUBLISH__', publish).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__COMPUTE_TICKS_WITH__', compute_ticks_with).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
+'''.replace('__CHECKED_OFFSET__', checked_offset).replace('__STORE__', store).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__PUBLISH__', publish).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__UNIT_TICKS__', unit_ticks).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
 path = out / 'timestamps-host.rs'
 path.write_text(source)
 subprocess.run(rustc() + ['--edition=2021', '--test', str(path), '-o', str(out / 'timestamps-host')], check=True)

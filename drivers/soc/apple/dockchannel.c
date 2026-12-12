@@ -14,6 +14,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/soc/apple/dockchannel.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -51,6 +53,12 @@ struct dockchannel {
 	struct device *dev;
 	int tx_irq;
 	int rx_irq;
+	raw_spinlock_t irq_lock;
+	bool tx_irq_enabled;
+	bool rx_irq_enabled;
+	unsigned int rx_disarm_waiters;
+	unsigned int rx_rearm_waiters;
+	struct task_struct *rx_thread;
 
 	void __iomem *config_base;
 	void __iomem *data_base;
@@ -59,6 +67,10 @@ struct dockchannel {
 	bool awaiting;
 	struct completion tx_comp;
 	struct completion rx_comp;
+
+	/* Receive threshold last programmed, and below-threshold interrupts in a row. */
+	u32 rx_thresh;
+	unsigned int rx_spurious;
 
 	void *cookie;
 	void (*data_available)(void *cookie, size_t avail);
@@ -69,8 +81,12 @@ struct dockchannel_common {
 	struct irq_domain *domain;
 	int irq;
 
+	raw_spinlock_t lock;
 	void __iomem *irq_base;
 };
+
+/* Receive interrupts below the threshold in a row before they are handled anyway. */
+#define DOCKCHANNEL_RX_SPURIOUS_MAX	16
 
 /*
  * FIFO register accesses. They are functions so that the KUnit test can model
@@ -102,23 +118,96 @@ static void dockchannel_writeb(u8 val, void __iomem *addr)
 
 /* Dockchannel FIFO functions */
 
+static void dockchannel_enable_irq(struct dockchannel *dockchannel, int irq,
+				   bool *enabled)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (!*enabled) {
+		*enabled = true;
+		enable_irq(irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+}
+
+static void dockchannel_disable_irq_nosync(struct dockchannel *dockchannel,
+					   int irq, bool *enabled)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (*enabled) {
+		*enabled = false;
+		disable_irq_nosync(irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+}
+
+static void dockchannel_disable_irq(struct dockchannel *dockchannel, int irq,
+				    bool *enabled)
+{
+	dockchannel_disable_irq_nosync(dockchannel, irq, enabled);
+	synchronize_irq(irq);
+}
+
+static void dockchannel_disable_hardirq(struct dockchannel *dockchannel,
+					int irq, bool *enabled)
+{
+	dockchannel_disable_irq_nosync(dockchannel, irq, enabled);
+	synchronize_hardirq(irq);
+}
+
 static irqreturn_t dockchannel_tx_irq(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 
-	disable_irq_nosync(irq);
+	dockchannel_disable_irq_nosync(dockchannel, irq,
+				       &dockchannel->tx_irq_enabled);
 	complete(&dockchannel->tx_comp);
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * An interrupt with less data than the threshold that was programmed means
+ * that the FIFO does not hold that threshold: after a resume from disk the
+ * configuration registers hold what the boot loader or the boot kernel left,
+ * while the restored interrupt state says that receive is armed. Program it
+ * again and keep waiting (the interrupt stays enabled), instead of waking a
+ * client to read data that is not there. Only a kernel restored from an image
+ * is in that position: any other takes every receive interrupt as it comes.
+ */
+static bool dockchannel_rx_spurious(struct dockchannel *dockchannel)
+{
+	u32 thresh = READ_ONCE(dockchannel->rx_thresh);
+
+	if (!pm_hibernate_is_restored())
+		return false;
+	if (dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT) >= thresh)
+		goto real;
+	dockchannel_writel(thresh, dockchannel->config_base + CONFIG_RX_THRESH);
+	if (dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT) >= thresh)
+		goto real;
+	if (++dockchannel->rx_spurious <= DOCKCHANNEL_RX_SPURIOUS_MAX)
+		return true;
+	dev_warn_once(dockchannel->dev,
+		      "receive interrupt keeps firing below its threshold (%u)\n", thresh);
+real:
+	dockchannel->rx_spurious = 0;
+	return false;
 }
 
 static irqreturn_t dockchannel_rx_irq(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 
-	disable_irq_nosync(irq);
+	if (dockchannel_rx_spurious(dockchannel))
+		return IRQ_HANDLED;
+	dockchannel_disable_irq_nosync(dockchannel, irq,
+				       &dockchannel->rx_irq_enabled);
 
-	if (dockchannel->awaiting) {
+	if (READ_ONCE(dockchannel->awaiting)) {
 		return IRQ_WAKE_THREAD;
 	} else {
 		complete(&dockchannel->rx_comp);
@@ -130,9 +219,20 @@ static irqreturn_t dockchannel_rx_irq_thread(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 	size_t avail = dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT);
+	void (*cb)(void *cookie, size_t avail);
+	void *cookie;
+	unsigned long flags;
 
-	dockchannel->awaiting = false;
-	dockchannel->data_available(dockchannel->cookie, avail);
+	WRITE_ONCE(dockchannel->rx_thread, current);
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	WRITE_ONCE(dockchannel->awaiting, false);
+	cb = dockchannel->data_available;
+	cookie = dockchannel->cookie;
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+
+	if (cb)
+		cb(cookie, avail);
+	WRITE_ONCE(dockchannel->rx_thread, NULL);
 
 	return IRQ_HANDLED;
 }
@@ -151,11 +251,14 @@ int dockchannel_send(struct dockchannel *dockchannel, const void *buf, size_t co
 
 			dockchannel_writel(threshold, dockchannel->config_base + CONFIG_TX_THRESH);
 			reinit_completion(&dockchannel->tx_comp);
-			enable_irq(dockchannel->tx_irq);
+			dockchannel_enable_irq(dockchannel, dockchannel->tx_irq,
+					       &dockchannel->tx_irq_enabled);
 
 			if (!wait_for_completion_timeout(&dockchannel->tx_comp,
 						 msecs_to_jiffies(DOCKCHANNEL_TX_TIMEOUT_MS))) {
-				disable_irq(dockchannel->tx_irq);
+				dockchannel_disable_irq(dockchannel,
+							dockchannel->tx_irq,
+							&dockchannel->tx_irq_enabled);
 				return -ETIMEDOUT;
 			}
 
@@ -192,13 +295,23 @@ int dockchannel_recv(struct dockchannel *dockchannel, void *buf, size_t count)
 		if (avail == 0) {
 			size_t threshold = min((size_t)(dockchannel->fifo_size / 2), left);
 
+			WRITE_ONCE(dockchannel->rx_thresh, threshold);
 			dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
 			reinit_completion(&dockchannel->rx_comp);
-			enable_irq(dockchannel->rx_irq);
+			dockchannel_enable_irq(dockchannel, dockchannel->rx_irq,
+					       &dockchannel->rx_irq_enabled);
 
 			if (!wait_for_completion_timeout(&dockchannel->rx_comp,
 						 msecs_to_jiffies(DOCKCHANNEL_RX_TIMEOUT_MS))) {
-				disable_irq(dockchannel->rx_irq);
+				/*
+				 * Clients may call dockchannel_recv() from the
+				 * threaded RX IRQ callback. Wait only for the
+				 * hardirq handler so a timeout does not
+				 * deadlock waiting for our own IRQ thread.
+				 */
+				dockchannel_disable_hardirq(dockchannel,
+							    dockchannel->rx_irq,
+							    &dockchannel->rx_irq_enabled);
 				return -ETIMEDOUT;
 			}
 
@@ -228,18 +341,74 @@ int dockchannel_await(struct dockchannel *dockchannel,
 			    void *cookie, size_t count)
 {
 	size_t threshold = min((size_t)dockchannel->fifo_size, count);
+	bool in_rx_thread = READ_ONCE(dockchannel->rx_thread) == current;
+	unsigned long flags;
+	bool was_enabled;
 
 	if (!count) {
-		dockchannel->awaiting = false;
-		disable_irq(dockchannel->rx_irq);
+		raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+		dockchannel->rx_disarm_waiters++;
+		WRITE_ONCE(dockchannel->awaiting, false);
+		if (dockchannel->rx_irq_enabled) {
+			dockchannel->rx_irq_enabled = false;
+			disable_irq_nosync(dockchannel->rx_irq);
+		}
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+
+		if (in_rx_thread)
+			synchronize_hardirq(dockchannel->rx_irq);
+		else
+			synchronize_irq(dockchannel->rx_irq);
+
+		raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+		dockchannel->rx_disarm_waiters--;
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 		return 0;
 	}
 
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (dockchannel->rx_disarm_waiters ||
+	    (in_rx_thread && dockchannel->rx_rearm_waiters)) {
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+		return 0;
+	}
+	if (!in_rx_thread)
+		dockchannel->rx_rearm_waiters++;
+	was_enabled = dockchannel->rx_irq_enabled;
+	if (was_enabled) {
+		dockchannel->rx_irq_enabled = false;
+		disable_irq_nosync(dockchannel->rx_irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+
+	if (!in_rx_thread)
+		synchronize_irq(dockchannel->rx_irq);
+	else if (was_enabled)
+		synchronize_hardirq(dockchannel->rx_irq);
+
+	/*
+	 * Write CONFIG_RX_THRESH outside raw irq_lock while rx_irq is disabled
+	 * (KUnit static stubs take a regular spinlock inside dockchannel_writel).
+	 */
+	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (!in_rx_thread)
+		dockchannel->rx_rearm_waiters--;
+	if (dockchannel->rx_disarm_waiters ||
+	    (in_rx_thread && dockchannel->rx_rearm_waiters)) {
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+		return 0;
+	}
 	dockchannel->data_available = callback;
 	dockchannel->cookie = cookie;
-	dockchannel->awaiting = true;
-	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
-	enable_irq(dockchannel->rx_irq);
+	WRITE_ONCE(dockchannel->rx_thresh, threshold);
+	WRITE_ONCE(dockchannel->awaiting, true);
+	if (!dockchannel->rx_irq_enabled) {
+		dockchannel->rx_irq_enabled = true;
+		enable_irq(dockchannel->rx_irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 
 	return threshold;
 }
@@ -268,6 +437,7 @@ struct dockchannel *dockchannel_init(struct platform_device *pdev)
 	if (ret)
 		return ERR_PTR(dev_err_probe(dev, ret, "Missing apple,fifo-size property"));
 
+	raw_spin_lock_init(&dockchannel->irq_lock);
 	init_completion(&dockchannel->tx_comp);
 	init_completion(&dockchannel->rx_comp);
 
@@ -353,18 +523,26 @@ static void dockchannel_irq_mask(struct irq_data *data)
 {
 	struct dockchannel_common *dcc = irq_data_get_irq_chip_data(data);
 	unsigned int hwirq = data->hwirq;
-	u32 val = readl_relaxed(dcc->irq_base + IRQ_MASK);
+	unsigned long flags;
+	u32 val;
 
+	raw_spin_lock_irqsave(&dcc->lock, flags);
+	val = readl_relaxed(dcc->irq_base + IRQ_MASK);
 	writel_relaxed(val & ~BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcc->lock, flags);
 }
 
 static void dockchannel_irq_unmask(struct irq_data *data)
 {
 	struct dockchannel_common *dcc = irq_data_get_irq_chip_data(data);
 	unsigned int hwirq = data->hwirq;
-	u32 val = readl_relaxed(dcc->irq_base + IRQ_MASK);
+	unsigned long flags;
+	u32 val;
 
+	raw_spin_lock_irqsave(&dcc->lock, flags);
+	val = readl_relaxed(dcc->irq_base + IRQ_MASK);
 	writel_relaxed(val | BIT(hwirq), dcc->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcc->lock, flags);
 }
 
 /*
@@ -395,48 +573,12 @@ static const struct irq_domain_ops dockchannel_irq_domain_ops = {
 	.map	= dockchannel_irq_domain_map,
 };
 
-static int dockchannel_probe(struct platform_device *pdev)
+static void dockchannel_teardown(struct device *dev,
+				 struct dockchannel_common *dcc)
 {
-	struct device *dev = &pdev->dev;
-	struct dockchannel_common *dcc;
-
-	dcc = devm_kzalloc(dev, sizeof(*dcc), GFP_KERNEL);
-	if (!dcc)
-		return -ENOMEM;
-
-	dcc->dev = dev;
-	platform_set_drvdata(pdev, dcc);
-
-	dcc->irq_base = devm_platform_ioremap_resource_byname(pdev, "irq");
-	if (IS_ERR(dcc->irq_base))
-		return PTR_ERR(dcc->irq_base);
-
-	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
-	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
-
-	dcc->domain = irq_domain_create_linear(dev_fwnode(dev), DOCKCHANNEL_MAX_IRQ,
-					       &dockchannel_irq_domain_ops, dcc);
-	if (!dcc->domain)
-		return -ENOMEM;
-
-	dcc->irq = platform_get_irq(pdev, 0);
-	if (dcc->irq < 0)
-		return dev_err_probe(dev, dcc->irq, "Failed to get IRQ");
-
-	irq_set_handler_data(dcc->irq, dcc);
-	irq_set_chained_handler(dcc->irq, dockchannel_irq);
-
-	devm_of_platform_populate(dev);
-
-	return 0;
-}
-
-static void dockchannel_remove(struct platform_device *pdev)
-{
-	struct dockchannel_common *dcc = platform_get_drvdata(pdev);
 	int hwirq;
 
-	device_for_each_child(&pdev->dev, NULL, of_platform_device_destroy);
+	of_platform_depopulate(dev);
 
 	irq_set_chained_handler_and_data(dcc->irq, NULL, NULL);
 
@@ -449,6 +591,82 @@ static void dockchannel_remove(struct platform_device *pdev)
 	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
 }
 
+/*
+ * After a resume from disk the interrupt mask register holds what the boot
+ * kernel left in it (nothing, if it never loaded this driver), while the
+ * restored interrupt descriptors still describe the image's state. Write the
+ * image's state back before the channel clients restore; an unmasked receive
+ * interrupt that the hardware has masked would never fire.
+ */
+static int dockchannel_restore_noirq(struct device *dev)
+{
+	struct dockchannel_common *dcc = dev_get_drvdata(dev);
+	u32 mask = 0;
+	int hwirq;
+
+	for (hwirq = 0; hwirq < DOCKCHANNEL_MAX_IRQ; hwirq++) {
+		unsigned int virq = irq_find_mapping(dcc->domain, hwirq);
+
+		if (virq && !irqd_irq_masked(irq_get_irq_data(virq)))
+			mask |= BIT(hwirq);
+	}
+	writel_relaxed(mask, dcc->irq_base + IRQ_MASK);
+	return 0;
+}
+
+static const struct dev_pm_ops dockchannel_pm_ops = {
+	.restore_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
+};
+
+static int dockchannel_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct dockchannel_common *dcc;
+	int ret;
+
+	dcc = devm_kzalloc(dev, sizeof(*dcc), GFP_KERNEL);
+	if (!dcc)
+		return -ENOMEM;
+
+	dcc->dev = dev;
+	raw_spin_lock_init(&dcc->lock);
+	platform_set_drvdata(pdev, dcc);
+
+	dcc->irq_base = devm_platform_ioremap_resource_byname(pdev, "irq");
+	if (IS_ERR(dcc->irq_base))
+		return PTR_ERR(dcc->irq_base);
+
+	dcc->irq = platform_get_irq(pdev, 0);
+	if (dcc->irq < 0)
+		return dev_err_probe(dev, dcc->irq, "Failed to get IRQ");
+
+	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
+	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
+
+	dcc->domain = irq_domain_create_linear(dev_fwnode(dev), DOCKCHANNEL_MAX_IRQ,
+					       &dockchannel_irq_domain_ops, dcc);
+	if (!dcc->domain)
+		return -ENOMEM;
+
+	irq_set_handler_data(dcc->irq, dcc);
+	irq_set_chained_handler(dcc->irq, dockchannel_irq);
+
+	ret = devm_of_platform_populate(dev);
+	if (ret) {
+		dockchannel_teardown(dev, dcc);
+		return ret;
+	}
+
+	return 0;
+}
+
+static void dockchannel_remove(struct platform_device *pdev)
+{
+	struct dockchannel_common *dcc = platform_get_drvdata(pdev);
+
+	dockchannel_teardown(&pdev->dev, dcc);
+}
+
 static const struct of_device_id dockchannel_of_match[] = {
 	{ .compatible = "apple,dockchannel" },
 	{},
@@ -459,6 +677,7 @@ static struct platform_driver dockchannel_driver = {
 	.driver = {
 		.name = "dockchannel",
 		.of_match_table = dockchannel_of_match,
+		.pm = pm_sleep_ptr(&dockchannel_pm_ops),
 	},
 	.probe = dockchannel_probe,
 	.remove = dockchannel_remove,

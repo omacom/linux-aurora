@@ -316,6 +316,7 @@ mv() { echo "mv $*" >>"$CALLS"; }
         cases = [("options apple_sep xart_writes=0 provision_keybag=0\n", self.OLD_PARMS, True),
                  ("options apple-sep provision-keybag=0\n", self.OLD_PARMS, True),
                  ("options apple_sep xart_guard=0 xart_writes=00\n", self.OLD_PARMS, True),
+                 ("options apple_sep xart_writes=0\n", self.OLD_PARMS + 2000 * self.NEW_PARMS, True),
                  ("options apple_sep xart_writes=0 provision_keybag=0\n", self.NEW_PARMS, False),
                  ("options apple_sep xart_guard=0\n", self.OLD_PARMS, False),
                  ("options apple_sep xart_writes=1\n", self.OLD_PARMS, False),

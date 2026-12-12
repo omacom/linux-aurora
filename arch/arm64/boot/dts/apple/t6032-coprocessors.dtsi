@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6032 (M3 Ultra) SEP, SIO, PMP and SPMI buses that the J575d ADT (macOS
+ * 27.2 26B123) lists and the T6032 device tree did not describe. Each matches
+ * the T6031 node at the same address (die 1 nodes: same address on die 1,
+ * interrupt + 4096 in the ADT), so the T6031 descriptions are reused:
+ * sep + dart-sep (die 0), sio (die 0) and sio1 (die 1), nub-spmi1-4 on both
+ * dies, die1-nub-spmi0, aop-spmi0/1, pmp1 + dart-pmp1 (die 1). All stay
+ * disabled, as on T6031: the loader or a board enables what it uses.
+ */
+
+&die0 {
+	sep_dart: iommu@388ac0000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x3 0x88ac0000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 579 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		status = "disabled";
+	};
+
+	sep_mbox: mailbox@38a408000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x8a408000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 573 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 574 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 575 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 576 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_sep>;
+		status = "disabled";
+	};
+
+	sep: sep@38a400000 {
+		compatible = "apple,t6031-sep", "apple,sep";
+		reg = <0x3 0x8a400000 0x0 0x6c000>,
+			<0x3 0x8a050000 0x0 0x4000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		iommus = <&sep_dart 0>;
+		power-domains = <&ps_sep>;
+		status = "disabled";
+	};
+
+	sio_mbox: mailbox@391c08000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x91c08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1343 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 1344 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 1345 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 1346 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_sio_cpu>;
+		status = "disabled";
+	};
+
+	sio: dma-controller@391c00000 {
+		compatible = "apple,t6031-sio", "apple,sio";
+		reg = <0x3 0x91c00000 0x0 0x6c000>,
+			<0x3 0x91850000 0x0 0x4000>;
+		mboxes = <&sio_mbox>;
+		#dma-cells = <1>;
+		dma-channels = <128>;
+		iommus = <&sio_dart 0>;
+		power-domains = <&ps_sio_cpu>;
+		status = "disabled";
+	};
+
+	nub_spmi1: spmi@2a1054000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1054000 0x0 0x4000>,
+			<0x2 0xa1044000 0x0 0x4000>,
+			<0x2 0xa1040000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 728 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT spmi-chapelF1-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE1-9 */
+		pmic@9 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x9 SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi2: spmi@2a1094000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1094000 0x0 0x4000>,
+			<0x2 0xa1084000 0x0 0x4000>,
+			<0x2 0xa1080000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 733 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT spmi-sebringC1-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC4-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi3: spmi@2a10d4000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa10d4000 0x0 0x4000>,
+			<0x2 0xa10c4000 0x0 0x4000>,
+			<0x2 0xa10c0000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 738 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT spmi-sebringC2-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC3-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi4: spmi@2a1114000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1114000 0x0 0x4000>,
+			<0x2 0xa1104000 0x0 0x4000>,
+			<0x2 0xa1100000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 743 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT spmi-sebringC0-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	aop_spmi0: spmi@2a8894000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa8894000 0x0 0x4000>,
+			<0x2 0xa8884000 0x0 0x4000>,
+			<0x2 0xa8880000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 634 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	aop_spmi1: spmi@2a88d4000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa88d4000 0x0 0x4000>,
+			<0x2 0xa88c4000 0x0 0x4000>,
+			<0x2 0xa88c0000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 643 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+};
+
+&die1 {
+	/*
+	 * The die 1 PMP (ADT pmp1, dart-pmp1): the T6031 die 0 PMP of
+	 * t6031-die0.dtsi at the same die-relative addresses, interrupts
+	 * + 4096 (pmp1 5277/5276/5279/5278, dart-pmp1 5280), PMP and PMS_SRAM
+	 * power states of die 1. Nothing drives it, so it stays disabled.
+	 */
+	pmp_dart_die1: iommu@290300000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x2 0x90300000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 1184 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_pmp_die1>;
+		status = "disabled";
+	};
+
+	pmp_die1: pmp@290700000 {
+		compatible = "apple,t6031-pmp-v2", "apple,t6000-pmp-v2";
+		reg = <0x2 0x90700000 0x0 0x100000>,
+		      <0x2 0x90c00000 0x0 0x4000>;
+		reg-names = "pmp", "asc";
+		mboxes = <&pmp_mbox_die1>;
+		mbox-names = "mbox";
+		iommus = <&pmp_dart_die1 0>;
+		power-domains = <&ps_pmp_die1>;
+		status = "disabled";
+	};
+
+	pmp_mbox_die1: mbox@290c08000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x2 0x90c08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 1180 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1181 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1182 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1183 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_pmp_die1>, <&ps_pms_sram_die1>;
+		status = "disabled";
+	};
+
+	sio_mbox_die1: mailbox@391c08000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x91c08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 1343 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 1344 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 1345 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 1346 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_sio_cpu_die1>;
+		status = "disabled";
+	};
+
+	sio_die1: dma-controller@391c00000 {
+		compatible = "apple,t6031-sio", "apple,sio";
+		reg = <0x3 0x91c00000 0x0 0x6c000>,
+			<0x3 0x91850000 0x0 0x4000>;
+		mboxes = <&sio_mbox_die1>;
+		#dma-cells = <1>;
+		dma-channels = <128>;
+		iommus = <&sio_dart_die1 0>;
+		power-domains = <&ps_sio_cpu_die1>;
+		status = "disabled";
+	};
+
+	nub_spmi_die1: spmi@2a1014000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1014000 0x0 0x4000>,
+			<0x2 0xa1004000 0x0 0x4000>,
+			<0x2 0xa1000000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 723 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT die1-nub-spmi0/spmi-chapelL2-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi1_die1: spmi@2a1054000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1054000 0x0 0x4000>,
+			<0x2 0xa1044000 0x0 0x4000>,
+			<0x2 0xa1040000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 728 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT die1-nub-spmi1/spmi-chapelF2-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi2_die1: spmi@2a1094000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1094000 0x0 0x4000>,
+			<0x2 0xa1084000 0x0 0x4000>,
+			<0x2 0xa1080000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 733 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT die1-nub-spmi2/spmi-sebringD1-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT die1-nub-spmi2/spmi-sebringD4-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi3_die1: spmi@2a10d4000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa10d4000 0x0 0x4000>,
+			<0x2 0xa10c4000 0x0 0x4000>,
+			<0x2 0xa10c0000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 738 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT die1-nub-spmi3/spmi-sebringD2-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT die1-nub-spmi3/spmi-sebringD3-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi4_die1: spmi@2a1114000 {
+		compatible = "apple,t6031-spmi", "apple,t8103-spmi";
+		reg = <0x2 0xa1114000 0x0 0x4000>,
+			<0x2 0xa1104000 0x0 0x4000>,
+			<0x2 0xa1100000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 743 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/* ADT die1-nub-spmi4/spmi-sebringD0-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+};
+
+/*
+ * The die 1 PMP power state (ADT pmgr PMP, die 1). Only the disabled die 1
+ * PMP uses it, so it stays disabled too.
+ */
+&ps_pmp_die1 {
+	status = "disabled";
+};

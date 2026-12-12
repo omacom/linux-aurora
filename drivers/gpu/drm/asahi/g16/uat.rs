@@ -39,6 +39,10 @@ const IAS_MASK: u64 = (1 << 42) - 1;
 const VALID: u64 = 3;
 /// Root entry of the host window (2).
 const WINDOW_INDEX: usize = ((hw::HOST & IAS_MASK) >> 36) as usize;
+/// Words of the firmware kernel root tables.
+const TABLE_WORDS: usize = (hw::TABLES_SIZE / 8) as usize;
+/// Words of a cold admission snapshot: the root tables, then the shared L2.
+const COLD_WORDS: usize = TABLE_WORDS + ENTRIES;
 
 /// Root, L2 and L3 indices of `va`.
 const fn indices(va: u64) -> [usize; 3] {
@@ -124,32 +128,27 @@ pub(crate) fn read_leaf(root: u64, va: u64) -> Result<Option<u64>> {
 }
 
 /// Cleans every table of the context-0 lower tree (the kernel lower VM) to the point of
-/// coherency: its root, then each second-level and leaf table. Called before TTBAT context 0
-/// names the root and after every lower mapping.
+/// coherency: each leaf table, then the second-level table naming it, then the root. Called
+/// before TTBAT context 0 names the root and after every lower mapping. It walks the tree in
+/// place and never allocates: [`Window::bootstrap`] calls it under `Objects::window`.
 pub(crate) fn clean_lower(uat: &mmu::Uat) -> Result {
     let root = uat.kernel_lower_root();
-    let mut tables = KVec::new();
     for i in 0..ROOT_ENTRIES {
         let e = entry(root, i)?;
-        if e & VALID == VALID {
-            tables.push(e & hw::PA_MASK, GFP_KERNEL)?;
+        if e & VALID != VALID {
+            continue;
         }
-    }
-    let mut leaves = KVec::new();
-    for &l2 in tables.iter() {
+        let l2 = e & hw::PA_MASK;
         with_table(l2, ENTRIES, |entries| -> Result {
             for e in entries {
                 let e = e.load(Ordering::Acquire);
                 if e & VALID == VALID {
-                    leaves.push(e & hw::PA_MASK, GFP_KERNEL)?;
+                    clean_page(e & hw::PA_MASK)?;
                 }
             }
             Ok(())
         })??;
-    }
-    // Leaves first, then the tables naming them, then the root.
-    for &pa in Iterator::chain(leaves.iter(), tables.iter()) {
-        clean_page(pa)?;
+        clean_page(l2)?;
     }
     clean_page(root)?;
     mb();
@@ -176,6 +175,10 @@ pub(crate) struct Window {
     /// The shared L2 entries last written, and a snapshot buffer of the shadow L2.
     image: KVec<u64>,
     snapshot: KVec<u64>,
+    /// Snapshot buffer of the cold admission, allocated by [`Self::new`] and released by
+    /// [`Self::bootstrap`]. Bootstrap runs under `Objects::window`, which the poll worker
+    /// takes inside the dma-fence signalling section, so admission never allocates.
+    cold: KVec<u64>,
     /// No firmware-visible link is written until the explicit stopped bootstrap epoch.
     published: bool,
     /// Observed firmware-owned root words; only the exact qualified forward transition is
@@ -201,6 +204,7 @@ impl Window {
             shared_l2: Mapping::write_combined(adt.shared_l2.start, hw::SHARED_L2_SIZE as usize)?,
             image: KVec::from_elem(0u64, ENTRIES, GFP_KERNEL)?,
             snapshot: KVec::from_elem(0u64, ENTRIES, GFP_KERNEL)?,
+            cold: KVec::new(),
             published: false,
             firmware_root: [0; 2],
             abi: adt.layout.abi,
@@ -210,28 +214,32 @@ impl Window {
             leaves: adt.layout.leaves.ok_or(ENOTSUPP)?,
             ppl: adt.layout.ppl_magic.ok_or(ENOTSUPP)?,
         };
-        window.admit_cold()?;
+        let mut cold = KVec::with_capacity(COLD_WORDS, GFP_KERNEL)?;
+        window.admit_cold(&mut cold)?;
+        window.cold = cold;
         Ok(window)
     }
 
-    /// Copies only the admitted no-map reservations; snapshots are private diagnostics of the
-    /// stopped ownership epoch, never a replacement for the boot owner's RUN=0 check.
-    fn cold_snapshot(&self) -> Result<KVec<u64>> {
-        let words = (hw::TABLES_SIZE / 8) as usize + ENTRIES;
-        let mut image = KVec::with_capacity(words, GFP_KERNEL)?;
-        for index in 0..(hw::TABLES_SIZE / 8) as usize {
-            image.push(self.root.io().try_read64(index * 8)?, GFP_KERNEL)?;
+    /// Word `index` of the admitted no-map reservations: the root tables, then the shared L2.
+    fn cold_word(&self, index: usize) -> Result<u64> {
+        match index.checked_sub(TABLE_WORDS) {
+            None => self.root.io().try_read64(index * 8),
+            Some(index) => self.shared_l2.io().try_read64(index * 8),
         }
-        for index in 0..ENTRIES {
-            image.push(self.shared_l2.io().try_read64(index * 8)?, GFP_KERNEL)?;
-        }
-        Ok(image)
     }
 
     /// Read-only admission of the inherited firmware graph. Table addresses are resolved only
     /// within the fixed no-map pagetables reservation, never cast to arbitrary RAM pointers.
-    fn admit_cold(&mut self) -> Result {
-        let snapshot = self.cold_snapshot()?;
+    /// `snapshot` copies only the admitted reservations, within its capacity; it is a private
+    /// diagnostic of the stopped ownership epoch, never a replacement for the boot owner's
+    /// RUN=0 check.
+    fn admit_cold(&mut self, snapshot: &mut KVec<u64>) -> Result {
+        snapshot.clear();
+        for index in 0..COLD_WORDS {
+            snapshot
+                .push_within_capacity(self.cold_word(index)?)
+                .map_err(|_| ENOMEM)?;
+        }
         if !self.ttbat_is_clear()? {
             return Err(EBUSY);
         }
@@ -271,8 +279,10 @@ impl Window {
                 }
             }
         }
-        if snapshot.as_slice() != self.cold_snapshot()?.as_slice() {
-            return Err(EAGAIN);
+        for (index, &word) in snapshot.iter().enumerate() {
+            if self.cold_word(index)? != word {
+                return Err(EAGAIN);
+            }
         }
         self.firmware_root = [self.root.io().try_read64(0)?, self.root.io().try_read64(8)?];
         Ok(())
@@ -392,8 +402,10 @@ impl Window {
             return Err(EBUSY);
         }
         // Repeat admission immediately before the first write, after potentially slow GEM
-        // allocation. This does not reset or repair another owner's handoff.
-        self.admit_cold()?;
+        // allocation. This does not reset or repair another owner's handoff. The buffer is
+        // freed when this returns: bootstrap runs once.
+        let mut cold = core::mem::take(&mut self.cold);
+        self.admit_cold(&mut cold)?;
         clean_lower(uat)?;
         // Resolve immutable root addresses before taking the shared AP mutex: binding
         // locks precede that mutex throughout the shared MMU.

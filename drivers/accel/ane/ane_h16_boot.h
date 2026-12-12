@@ -6,6 +6,7 @@
 
 #include "ane_fw_platform.h"
 #include "ane_fw_transport.h"
+#include "ane_h16_protocol.h"
 
 enum ane_h16_stage {
 	ANE_H16_REFUSE,
@@ -101,7 +102,26 @@ struct ane_h16_build {
 	u32 template_value;
 	u32 max_channels;
 	u32 max_heap;
+	/*
+	 * Host RAM the firmware keeps state in after DATA, which the preload
+	 * does not cover: up to this offset from the TEXT DVA (0: config_span,
+	 * so the tail ends where the config span does). T8112 27.2 has its
+	 * sharedMemoryBase at TEXT + DATA, inside the span it is given, and
+	 * needs the tail beyond it.
+	 */
+	u32 tail_end;
+	/* A heap request below this is rounded up to it (0: taken as asked). */
+	u32 heap_floor;
+	/*
+	 * Init block words of the H14 contract: the TEXT DVA at +0x00, and
+	 * init_or_value ORed into the word at init_or_offset (0: none).
+	 */
+	bool init_text_dva;
+	u32 init_or_offset;
+	u32 init_or_value;
 	bool native_free;
+	/* FREE takes the DVA|1 reply (H14 27.2, as H17 25G83). */
+	bool dva_free;
 	bool c1ppt;
 	const struct ane_h16_tunables *tunables;
 	size_t tunable_count;
@@ -172,6 +192,8 @@ struct ane_h16_boot {
 	u64 pmu_base;
 	bool pmu_base_set;
 	u8 resource_info[100];
+	u32 peer_mcache;
+	bool peer_mcache_ready;
 	int error;
 	enum ane_h16_stage stage;
 	bool attempted;
@@ -185,6 +207,8 @@ struct ane_h16_boot {
 	/* Startup timeouts answered with a verified restart, and the budget. */
 	unsigned int restarts;
 	unsigned int max_restarts;
+	/* The restart under way, from 1 within its budget, for ops->restart. */
+	unsigned int restart_attempt;
 };
 
 static inline int ane_h16_stage_parse(const char *name)
@@ -588,6 +612,8 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	ipc_bytes = (u64)b->requests[1] + 1;
 	heap_bytes = b->requests[3];
 	/* Host policy. IPC cannot reach the fixed heap; no guessed firmware ceiling. */
+	if (heap_bytes && heap_bytes < f->heap_floor)
+		heap_bytes = f->heap_floor;
 	if (!b->requests[0] || b->requests[0] >= f->max_channels ||
 	    ipc_bytes < ANE_FW_TABLE_SIZE || ipc_bytes > f->heap_dva - f->ipc_dva ||
 	    heap_bytes > f->max_heap ||
@@ -604,6 +630,8 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	}
 	p = (u8 *)b->pool.cpu + f->init_offset;
 	memset(p, 0, f->init_size);
+	if (f->init_text_dva)
+		put_unaligned_le64(b->soc->preload_dva[0], p);
 	put_unaligned_le64(f->ipc_dva, p + 8);
 	put_unaligned_le64(f->config_span, p + 0x10);
 	put_unaligned_le64(f->config_window - f->config_span, p + 0x18);
@@ -614,6 +642,9 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	put_unaligned_le64(f->pool_size, p + 0x60);
 	put_unaligned_le32(f->template_count, p + 0x68);
 	put_unaligned_le32(f->template_value, p + f->template_word);
+	if (f->init_or_offset)
+		put_unaligned_le32(get_unaligned_le32(p + f->init_or_offset) | f->init_or_value,
+				   p + f->init_or_offset);
 	b->transport_ops->write_barrier(b->ctx);
 	ane_h16_write(b, 0, lower_32_bits(f->pool_dva + f->init_offset));
 	ane_h16_write(b, 1, upper_32_bits(f->pool_dva + f->init_offset));
@@ -627,6 +658,7 @@ static inline int ane_h16_scratch_boot(struct ane_h16_boot *b)
 	if (ret)
 		return ret;
 	b->transport.native_free = f->native_free;
+	b->transport.allow_free = f->dva_free;
 	b->ops->log(b->ctx, "table validated", f->ipc_dva, ANE_FW_CHANNELS);
 	ret = ane_fw_transport_arm(&b->transport);
 	if (ret)
@@ -681,11 +713,89 @@ static inline void ane_h16_startup_timeout(struct ane_h16_boot *b)
 		b->ops->log(b->ctx, "startup timeout scratch", i, ane_h16_read(b, i));
 }
 
+/*
+ * Configure the peer mcache spill DSID once per firmware boot, before any user
+ * program can be loaded or replayed. Sending MCACHE_DSID_SET a second time on
+ * the same firmware boot (or after a user process exists) stalls the firmware.
+ */
+static inline int ane_h16_startup_peer_mcache(struct ane_h16_boot *b)
+{
+	const struct ane_h16_build *f = b->build;
+	u8 command[0x20] = {};
+	u8 *reply;
+	u64 deadline;
+	int ret;
+
+	b->peer_mcache = 0;
+	b->peer_mcache_ready = false;
+	if (!b->soc->peer_spill_dsid)
+		return 0;
+
+	ane_fw_command_header(command, ANE_H16_MCACHE_SIZE_GET, true);
+	deadline = b->transport_ops->now_ns(b->ctx) + f->command_timeout_ns;
+	ret = ane_fw_transport_publish(&b->transport, ANE_FW_IO, command, 0xc,
+				       deadline);
+	if (ret)
+		return ret;
+	ret = ane_fw_transport_wait(&b->transport, ANE_FW_IO);
+	reply = (u8 *)b->pool.cpu +
+		(b->transport.pending[ANE_FW_IO].dva - b->pool.dva);
+	if (ret) {
+		if (ret == -ETIMEDOUT || ret == -ESHUTDOWN)
+			ane_h16_startup_timeout(b);
+		if (ret == -EREMOTEIO)
+			b->ops->log(b->ctx, "startup refusal ID/ack",
+				    ANE_H16_MCACHE_SIZE_GET,
+				    get_unaligned_le16(reply + 6));
+		return ret;
+	}
+	b->peer_mcache = get_unaligned_le32(reply + 8);
+	ret = ane_h16_faults(b, false);
+	if (ret)
+		return ret;
+
+	memset(command, 0, sizeof(command));
+	put_unaligned_le32(2, command + 0x08);
+	put_unaligned_le32(3, command + 0x10);
+	put_unaligned_le32(0, command + 0x14);
+	put_unaligned_le32(4, command + 0x18);
+	put_unaligned_le32(b->soc->peer_spill_dsid, command + 0x1c);
+	ane_fw_command_header(command, ANE_H16_MCACHE_DSID_SET, true);
+	deadline = b->transport_ops->now_ns(b->ctx) + f->command_timeout_ns;
+	ret = ane_fw_transport_publish(&b->transport, ANE_FW_IO, command, 0x20,
+				       deadline);
+	if (ret)
+		return ret;
+	ret = ane_fw_transport_wait(&b->transport, ANE_FW_IO);
+	reply = (u8 *)b->pool.cpu +
+		(b->transport.pending[ANE_FW_IO].dva - b->pool.dva);
+	if (ret) {
+		if (ret == -ETIMEDOUT || ret == -ESHUTDOWN)
+			ane_h16_startup_timeout(b);
+		if (ret == -EREMOTEIO)
+			b->ops->log(b->ctx, "startup refusal ID/ack",
+				    ANE_H16_MCACHE_DSID_SET,
+				    get_unaligned_le16(reply + 6));
+		return ret;
+	}
+	ret = ane_h16_faults(b, false);
+	if (ret)
+		return ret;
+
+	b->peer_mcache_ready = true;
+	b->ops->log(b->ctx, "peer mcache size/DSID", b->peer_mcache,
+		    b->soc->peer_spill_dsid);
+	return 0;
+}
+
 static inline int ane_h16_startup_commands(struct ane_h16_boot *b)
 {
 	const struct ane_h16_build *f = b->build;
 	unsigned int i;
 	int ret;
+
+	b->peer_mcache = 0;
+	b->peer_mcache_ready = false;
 
 	for (i = 0; i < ARRAY_SIZE(f->startup); i++) {
 		u8 command[100] = {};
@@ -733,6 +843,9 @@ static inline int ane_h16_startup_commands(struct ane_h16_boot *b)
 			b->pmu_base_set = true;
 		}
 	}
+	ret = ane_h16_startup_peer_mcache(b);
+	if (ret)
+		return ret;
 	/* How often a request body was seen before its notification and held. */
 	b->ops->log(b->ctx, "startup SHAREDMALLOC allocations/early polls held",
 		    b->transport.shared_count, b->transport.shared_early);
@@ -795,6 +908,7 @@ static inline int ane_h16_startup_restarting(struct ane_h16_boot *b,
 	while ((ret == -ETIMEDOUT || ret == -ESHUTDOWN) && b->ops->restart &&
 	       *used < b->max_restarts) {
 		(*used)++;
+		b->restart_attempt = *used;
 		b->ops->log(b->ctx, what, *used, b->max_restarts);
 		ret = ane_h16_restart(b);
 		if (!ret)

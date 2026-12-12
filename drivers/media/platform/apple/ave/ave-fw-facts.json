@@ -1,0 +1,182 @@
+{
+ "kind": "ave",
+ "comment": "AVE firmware facts per SoC and macOS build, computed from the restore image by fwabi: TEXT and DATA sizes and the TEXT CRC-32 (the per-boot word and DATA link cell are zero in the image). tools/aurora-fwabi/ave-fw-gen.py turns this into ave.h defines and ave-drv.c build rows and checks them against the hand tables.",
+ "builds": [
+  {
+   "soc": "t6000",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x13c000",
+   "data_size": "0x134000",
+   "text_crc": "0x24812842"
+  },
+  {
+   "soc": "t6030",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x12c000",
+   "text_crc": "0xbe797089"
+  },
+  {
+   "soc": "t6040",
+   "build": "25G83",
+   "text_size": "0x14c000",
+   "data_size": "0x12c000",
+   "text_crc": "0x68d5f9f6"
+  },
+  {
+   "soc": "t6040",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x12c000",
+   "text_crc": "0x416564e5"
+  },
+  {
+   "soc": "t6041",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x130000",
+   "text_crc": "0x05baded1"
+  },
+  {
+   "soc": "t6050",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x158000",
+   "data_size": "0x134000",
+   "text_crc": "0xd33ed3b4"
+  },
+  {
+   "soc": "t8103",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x114000",
+   "data_size": "0x128000",
+   "text_crc": "0xb6616340"
+  },
+  {
+   "soc": "t8112",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x11c000",
+   "data_size": "0x128000",
+   "text_crc": "0x077a3444"
+  },
+  {
+   "soc": "t8122",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x134000",
+   "data_size": "0x128000",
+   "text_crc": "0x918d70d3"
+  },
+  {
+   "soc": "t8132",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x12c000",
+   "text_crc": "0x99fc929a"
+  },
+  {
+   "soc": "t8140",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x130000",
+   "text_crc": "0xa945c267"
+  },
+  {
+   "soc": "t8142",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0x154000",
+   "data_size": "0x12c000",
+   "text_crc": "0x24eb4625"
+  },
+  {
+   "soc": "t6041",
+   "build": "25G83",
+   "text_size": "0x14c000",
+   "data_size": "0x130000",
+   "text_crc": "0x9a080cad"
+  },
+  {
+   "soc": "t6050",
+   "build": "26A428",
+   "text_size": "0x154000",
+   "data_size": "0x134000",
+   "text_crc": "0x87279429"
+  },
+  {
+   "soc": "t6050",
+   "build": "26B8125",
+   "text_size": "0x158000",
+   "data_size": "0x134000",
+   "text_crc": "0x1e27a926"
+  },
+  {
+   "soc": "t6050",
+   "build": "26C5035",
+   "text_size": "0x158000",
+   "data_size": "0x134000",
+   "text_crc": "0xc25b4ddb"
+  },
+  {
+   "soc": "t8132",
+   "build": "25G83",
+   "text_size": "0x148000",
+   "data_size": "0x12c000",
+   "text_crc": "0x9308d2ab"
+  },
+  {
+   "soc": "t8142",
+   "build": "26A428",
+   "text_size": "0x154000",
+   "data_size": "0x12c000",
+   "text_crc": "0x8a3784bd"
+  },
+  {
+   "soc": "t8152",
+   "build": "26B123",
+   "text_size": "0x14c000",
+   "data_size": "0x12c000",
+   "text_crc": "0x90325b61"
+  },
+  {
+   "soc": "t8152",
+   "build": "26B7124",
+   "also": [
+    "26B7131"
+   ],
+   "text_size": "0x14c000",
+   "data_size": "0x12c000",
+   "text_crc": "0x535c446a"
+  }
+ ]
+}

@@ -1,0 +1,85 @@
+What:		/sys/class/sound/pcmC<card>D<device>c/capture_privacy_indicator
+What:		/sys/class/video4linux/video<N>/capture_privacy_indicator
+Date:		December 2026
+Contact:	linux-sound@vger.kernel.org, linux-media@vger.kernel.org
+Description:
+		Read-only. Present on a capture device that reports whether
+		its driver provides a capture privacy indicator. Reads:
+
+		kernel
+			The device delivers no sample until the kernel has
+			confirmed its indicator on the built-in panel, and keeps
+			the indicator in every frame the panel shows for as long
+			as it captures: while the panel is powered down nothing
+			is shown at all, and the first frame after it lights
+			again carries the indicator. A new camera or microphone
+			capture with the built-in panel off is admitted only
+			while another display is active. With every display off,
+			a new capture is refused.
+		none
+			The device captures without the kernel's indicator.
+			This includes camera and microphone devices on a boot
+			with apple_privacy.dangerous_bypass=1, active camera
+			streams while the built-in indicator lacks confirmed
+			coverage, and an AOP microphone with no display
+			indicator route, which reports "none" continuously while
+			its capture activity remains available to userspace.
+
+		The file is created with the device, so it is visible to the
+		device's "add" uevent. For an idle camera, "kernel" reports
+		that the driver can provide the indicator; a camera whose
+		display turns out, once it binds, to have no way to confirm
+		the indicator reads "none" from then on. For an active
+		camera read the live value at stream start and on display
+		topology or power changes. The camera attribute supports
+		POLLPRI notifications on stream start and stop. After a
+		notification, seek to the start and read again.
+
+		A kernel-owned microphone reads "none" during a capture
+		admitted with the built-in panel powered down (its indicator
+		is then on no lit screen) and "kernel" again once that
+		capture stops. A microphone's ownership changes wake poll(2)
+		with POLLPRI. Read the value when a stream starts.
+
+		An absent file, or any value other than "kernel", means the
+		kernel makes no claim about this device. "kernel" covers the
+		built-in panel only. A desktop that shows its own camera or
+		microphone in-use indicator may leave it out on the built-in
+		panel for a device that reads "kernel", evaluated per device:
+		a filter or virtual source inherits ownership only from the
+		capture devices it actually reads from. On any other active
+		display (an external monitor, or while the built-in panel is
+		off) the kernel shows nothing, so the desktop keeps its own
+		indicator there.
+
+		To have udev record it as a device property, a rule such as:
+
+		  SUBSYSTEM=="sound|video4linux", KERNEL=="pcmC*D*c|video*", \
+		    ATTR{capture_privacy_indicator}=="?*", \
+		    ENV{CAPTURE_PRIVACY_INDICATOR}="$attr{capture_privacy_indicator}"
+
+		Apple silicon laptops: the built-in camera (apple-isp, both
+		the camera and Desk View nodes), the microphone array PCM and
+		the low-power microphone PCM of the AOP audio card, when the
+		device tree wires them to the internal display
+		(apple,camera-indicator, apple,hpai-indicator,
+		apple,lpai-indicator) and that display declares an indicator
+		surface. The microphone PCMs also expose the attributes
+		when their indicator routes are absent.
+
+What:		/sys/class/sound/pcmC<card>D<device>c/capture_active
+Date:		December 2026
+Contact:	linux-sound@vger.kernel.org
+Description:
+		Read-only. Present next to capture_privacy_indicator on the
+		Apple AOP microphone PCMs. Reads 1 from the moment the
+		microphone is admitted to capture until the firmware has
+		confirmed it stopped, and 0 otherwise, whichever client
+		opened the PCM (a sound server or raw ALSA). Use poll(2)
+		with POLLPRI to wait for changes, then seek to the start of
+		the file and read again.
+
+		The kernel draws its indicator on the built-in panel only. A
+		desktop that shows its own microphone indicator on other
+		displays can follow this file, so captures that bypass the
+		sound server are shown there too.

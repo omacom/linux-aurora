@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J716s internal panel and GPU (G17S), for the boot loader's display and GPU
+ * handoff: the chip-level nodes shared with the J714s, and this board's panel.
+ * The external display engines are in t6050-j716s.dts.
+ */
+
+#include "t6050-j714s-j716s-gpu.dtsi"
+
+&dcp {
+	/*
+	 * The 16.2-inch 3456x2234 mini-LED panel. width-mm and height-mm are
+	 * computed from its 254.6 ppi; adj-height-mm is the 2160 rows below the
+	 * 74-row notch.
+	 */
+	panel {
+		compatible = "apple,panel-j716", "apple,panel-mini-led", "apple,panel";
+		apple,max-brightness = <600>;
+		width-mm = <345>;
+		height-mm = <223>;
+		adj-height-mm = <216>;
+	};
+};
+
+/*
+ * Suspend-to-idle keeps the GPU firmware running (the driver stops it only for
+ * a firmware sleep), so GFX, the power domain of sgx and both GFX mailboxes,
+ * must stay on: power-cycled under running firmware in a noirq step, it crashed
+ * both coprocessors on a J716s. The J714s and K116s set the same in their sleep
+ * trees; the J716s has none.
+ */
+&ps_gfx {
+	apple,always-on;
+};

@@ -45,6 +45,18 @@ properties:
       - description: Index of the first 16-byte slot.
       - description: Number of slots.
 
+  apple,power-budget-record:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Directory row for the package thermal power budget in the fourth
+      (peek) register aperture. The identifier cell preserves the byte
+      order of the four characters in the directory ("2PCR" for RCP2).
+    items:
+      - const: 0x32504352
+      - const: 1
+      - description: Index of the first 16-byte slot.
+      - const: 1
+
 allOf:
   - if:
       properties:
@@ -75,6 +87,9 @@ allOf:
         '#interrupt-cells':
           const: 1
         interrupt-controller: true
+
+        apple,battery-record: true
+        apple,power-budget-record: true
 
       required:
         - compatible
@@ -154,6 +169,7 @@ allOf:
                 const: 0
 
               apple,battery-record: true
+              apple,power-budget-record: true
 
             required:
               - compatible

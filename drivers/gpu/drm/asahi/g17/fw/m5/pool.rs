@@ -186,22 +186,28 @@ fn private_range(address: u64, bytes: usize) -> Result<(), PoolError> {
     } else { Ok(()) }
 }
 
-fn validate_blocks(g: PoolGeometry, blocks: &[u64]) -> Result<(), PoolError> {
+/// `g.blocks` blocks back to back from `first`, as a pool's pages hold them after its tables.
+fn validate_blocks(g: PoolGeometry, first: u64) -> Result<(), PoolError> {
     if PoolGeometry::with_kind(g.blocks, g.directory_entries, g.g17s_render_blocks)? != g { return Err(PoolError::Geometry); }
-    if blocks.len() != g.blocks { return Err(PoolError::Geometry); }
-    for address in blocks { private_range(*address, g.block_bytes())?; }
-    Ok(())
+    private_range(first, g.blocks.checked_mul(g.block_bytes()).ok_or(PoolError::Geometry)?)
 }
 
-pub(crate) fn encode_directory(g: PoolGeometry, blocks: &[u64], out: &mut [u8])
+fn block_address(g: PoolGeometry, first: u64, block: usize) -> u64 {
+    first + (block * g.block_bytes()) as u64
+}
+
+/// Writes the directory without allocating: a given-back pool's tables are written again on the
+/// completion and publication workers.
+pub(crate) fn encode_directory(g: PoolGeometry, first: u64, out: &mut [u8])
     -> Result<(), PoolError>
 {
-    validate_blocks(g, blocks)?;
+    validate_blocks(g, first)?;
     if out.len() < g.directory_bytes { return Err(PoolError::Buffer); }
     out[..g.directory_bytes].fill(0);
 
     let pages_per_block = g.block_bytes() / 0x1000;
-    for (block, address) in blocks.iter().enumerate() {
+    for block in 0..g.blocks {
+        let address = block_address(g, first, block);
         for page in 0..pages_per_block {
             let offset = (block * pages_per_block + page) * 8;
             out[offset..offset + 8].copy_from_slice(&(address + page as u64 * 0x1000).to_le_bytes());
@@ -209,15 +215,15 @@ pub(crate) fn encode_directory(g: PoolGeometry, blocks: &[u64], out: &mut [u8])
     }
     Ok(())
 }
-
-pub(crate) fn encode_freelist(g: PoolGeometry, blocks: &[u64], out: &mut [u8])
+pub(crate) fn encode_freelist(g: PoolGeometry, first: u64, out: &mut [u8])
     -> Result<(), PoolError>
 {
-    validate_blocks(g, blocks)?;
+    validate_blocks(g, first)?;
     if out.len() < g.freelist_bytes { return Err(PoolError::Buffer); }
     out[..g.freelist_bytes].fill(0);
-    for (index, address) in blocks.iter().enumerate() {
-        let (offset, value) = if g.g17s_render_blocks { (index * 8, *address) }
+    for index in 0..g.blocks {
+        let address = block_address(g, first, index);
+        let (offset, value) = if g.g17s_render_blocks { (index * 8, address) }
             else { (index * 0x40, address | (1 << 61)) };
         out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
@@ -326,4 +332,43 @@ pub(crate) fn encode_g17s_compute_state(p: PoolLayout, submitted: u64, out: &mut
     out[0x7c..0x80].copy_from_slice(&1u32.to_le_bytes());
     out[0x80..0x84].copy_from_slice(&1u32.to_le_bytes());
     Ok(())
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_m5_pool_tables)]
+mod tables_tests {
+    use super::*;
+    use kernel::prelude::*;
+
+    fn word(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn tables_list_the_blocks_after_the_first() {
+        let g = PoolGeometry::new(2, 1024).unwrap();
+        let first = 0x1_0000_0000;
+        let mut directory = KVec::from_elem(0xffu8, g.directory_bytes, GFP_KERNEL).unwrap();
+        let mut freelist = KVec::from_elem(0xffu8, g.freelist_bytes, GFP_KERNEL).unwrap();
+        assert!(encode_directory(g, first, &mut directory).is_ok());
+        assert!(encode_freelist(g, first, &mut freelist).is_ok());
+        let pages = BLOCK_BYTES / 0x1000;
+        for block in 0..2 {
+            let address = first + (block * BLOCK_BYTES) as u64;
+            assert_eq!(word(&directory, block * pages * 8), address);
+            assert_eq!(word(&directory, (block * pages + pages - 1) * 8), address + (pages as u64 - 1) * 0x1000);
+            assert_eq!(word(&freelist, block * 0x40), address | 1 << 61);
+            assert_eq!(word(&freelist, block * 0x40 + 8), 0);
+        }
+        assert_eq!(word(&directory, 2 * pages * 8), 0);
+    }
+
+    #[test]
+    fn blocks_outside_private_memory_are_refused() {
+        let g = PoolGeometry::new(2, 1024).unwrap();
+        let mut directory = KVec::from_elem(0u8, g.directory_bytes, GFP_KERNEL).unwrap();
+        assert!(matches!(encode_directory(g, 0x1_0000_1000, &mut directory), Err(PoolError::Address)));
+        let last = PRIVATE_TOP - BLOCK_BYTES as u64;
+        assert!(matches!(encode_directory(g, last, &mut directory), Err(PoolError::Address)));
+        assert!(encode_directory(g, last - BLOCK_BYTES as u64, &mut directory).is_ok());
+    }
 }

@@ -21,6 +21,7 @@
 
 	aliases {
 		keyboard = &keyboard;
+		sep = &sep;
 	};
 
 	led-controller {
@@ -37,6 +38,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j504", "apple,panel-mini-led", "apple,panel";
 		/*
@@ -82,6 +85,10 @@
 	status = "okay";
 };
 
+&apcie1_piodma {
+	status = "okay";
+};
+
 /*
  * Provide labels for the USB type C ports.
  */
@@ -91,6 +98,20 @@
 
 &typec1 {
 	label = "USB-C Left-front";
+};
+
+&i2c0 {
+	/*
+	 * MagSafe port. Bus address and interrupt line (shared with hpm0 and
+	 * hpm1) from the board's ADT.
+	 */
+	hpm5: usb-pd@3a {
+		compatible = "apple,cd321x";
+		reg = <0x3a>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <11 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "irq";
+	};
 };
 
 &fpwm1 {
@@ -106,6 +127,10 @@
 };
 
 &mtp_dart {
+	status = "okay";
+};
+
+&dart_mtp_companion1 {
 	status = "okay";
 };
 
@@ -155,6 +180,11 @@
 &aop_audio {
 	apple,chassis-name = "J504";
 	apple,machine-kind = "MacBook Pro";
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 &i2c1 {
@@ -244,8 +274,11 @@
 	sound: sound {
 		compatible = "apple,j314-macaudio", "apple,j504-macaudio", "apple,macaudio";
 		model = "MacBook Pro J504";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -266,6 +299,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -284,6 +318,21 @@
 	apple,platform-id = <4>;
 };
 
+/* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	/* Sensor power is an AP GPIO here, not the Airs' nub GPIO 29. */
+	enable-gpios = <&pinctrl_ap 200 GPIO_ACTIVE_HIGH>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j504.bin";
+};
+
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
@@ -294,3 +343,5 @@
 		status = "disabled";
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

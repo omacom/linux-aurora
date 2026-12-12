@@ -81,6 +81,146 @@ static const struct platform_hibernation_ops *hibernation_ops;
 
 static atomic_t hibernate_atomic = ATOMIC_INIT(1);
 
+/* Set when swsusp_arch_suspend() returned in a kernel restored from an image. */
+static bool hibernate_restored;
+
+/**
+ * pm_hibernate_is_restored - Whether this kernel was just restored from an image.
+ *
+ * Devices get PMSG_RESTORE in the kernel restored from a hibernation image,
+ * whose hardware went through a boot, and PMSG_RECOVER in the kernel that
+ * hibernated when hibernation is aborted before the image is created (a device
+ * failed to freeze, a wakeup event).  True from the restore until the next
+ * hibernation starts (hibernation_snapshot()); meant for code that runs after
+ * the restore, such as the PM_POST_HIBERNATION notifiers.
+ */
+bool pm_hibernate_is_restored(void)
+{
+	return READ_ONCE(hibernate_restored);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_is_restored);
+
+/*
+ * What the kernel that loads an image leaves for the kernel restored from it.
+ * It lives in the no-save section, which the image neither saves nor
+ * overwrites, so the restored kernel reads what the loading kernel wrote, as
+ * long as both are the same build loaded at the same physical address (which
+ * the image's header requires).  The record carries its own physical address
+ * and a magic: a record from a kernel loaded elsewhere, or none, reads as
+ * absent.
+ */
+struct hibernate_load_record {
+	u32 magic;
+	u32 other_boot;
+	u64 self_phys;
+};
+
+#define HIBERNATE_LOAD_MAGIC	0x484c4452	/* "HLDR" */
+
+static struct hibernate_load_record hibernate_load_record __nosavedata;
+
+/* Set while hibernate() loads the image it has just written (test_resume). */
+static bool hibernate_loading_own_image;
+
+/* Whether the restore came from another boot, see pm_hibernate_restored_cold(). */
+static int hibernate_restored_cold = -ENODATA;
+
+/**
+ * pm_hibernate_restored_cold - Whether this kernel was restored by another boot.
+ *
+ * Meaningful once pm_hibernate_is_restored() is true, under the same lifetime.
+ * The kernel that loads an image tells the kernel restored from it whether it
+ * is the kernel that wrote the image (a test_resume load: the machine did not
+ * boot) or one that was started to resume it (the boot loader and the
+ * firmware have been through a boot).  Whether a particular device lost its
+ * state across that boot is for its driver to find out.
+ *
+ * Return: 1 if the image was loaded by another boot, 0 if this kernel loaded
+ * its own image or was not restored, -ENODATA if the record of the loading
+ * kernel is missing.
+ */
+int pm_hibernate_restored_cold(void)
+{
+	if (!READ_ONCE(hibernate_restored))
+		return 0;
+	return READ_ONCE(hibernate_restored_cold);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_restored_cold);
+
+/* Set while this kernel loads a hibernation image, see pm_hibernate_is_loading(). */
+static bool hibernate_loading;
+
+/**
+ * pm_hibernate_is_loading - Whether this kernel is loading a hibernation image.
+ *
+ * True from the PM_RESTORE_PREPARE notification, which starts the loading of an
+ * image (from the resume path or through the snapshot device), until the
+ * PM_POST_RESTORE notification that ends it when the image was not restored
+ * (or the notification chain refused it), and while hibernate() loads the
+ * image it has just written (test_resume).  The devices of the kernel that
+ * loads an image are quiesced for the jump into the image, not frozen for an
+ * image of their own; the flag lets drivers tell the two apart in their
+ * freeze callbacks.  The kernel restored from an image reads false: the image
+ * holds the state of the kernel that created it.
+ */
+bool pm_hibernate_is_loading(void)
+{
+	return READ_ONCE(hibernate_loading);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_is_loading);
+
+/**
+ * hibernate_set_loading - Record that an image is being loaded or no longer is.
+ * @loading: New value of the flag read by pm_hibernate_is_loading().
+ *
+ * Called from the PM notifier chain helpers around PM_RESTORE_PREPARE and
+ * PM_POST_RESTORE.
+ */
+void hibernate_set_loading(bool loading)
+{
+	WRITE_ONCE(hibernate_loading, loading);
+}
+
+/*
+ * Set while resume= (or a later /sys/power/resume write) has armed a
+ * resume-from-disk attempt that has not yet given up.  pm_hibernate_is_loading()
+ * is only true once an image has already been found, which is after a restore
+ * kernel may already have bound display firmware; this flag covers the earlier
+ * window so drivers can defer that bind.
+ */
+static bool hibernate_resume_pending;
+
+/**
+ * pm_hibernate_resume_pending - Whether a resume-from-disk attempt is outstanding.
+ *
+ * True from the resume= command-line parameter (or from a write to
+ * /sys/power/resume) until software_resume() has given up.  On a successful
+ * restore this kernel does not continue.  Drivers whose probe would start
+ * firmware or hardware that cannot safely be frozen around the restore jump
+ * should return -EPROBE_DEFER while this is true; software_resume() triggers
+ * deferred probing when it clears the flag after a failed attempt.  The flag
+ * stays set if the resume device is not ready at late_initcall time, so a
+ * later initramfs retry still sees it.
+ */
+bool pm_hibernate_resume_pending(void)
+{
+	return READ_ONCE(hibernate_resume_pending);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_resume_pending);
+
+static void hibernate_set_resume_pending(void)
+{
+	WRITE_ONCE(hibernate_resume_pending, true);
+}
+
+static void hibernate_clear_resume_pending(void)
+{
+	if (!READ_ONCE(hibernate_resume_pending))
+		return;
+	WRITE_ONCE(hibernate_resume_pending, false);
+	driver_deferred_probe_trigger();
+}
+
 #ifdef CONFIG_SUSPEND
 /**
  * pm_hibernation_mode_is_suspend - Check if hibernation has been set to suspend
@@ -107,22 +247,74 @@ bool hibernation_in_progress(void)
 	return !atomic_read(&hibernate_atomic);
 }
 
-/*
- * Apple silicon Macs run firmware on their coprocessors (storage, secure
- * enclave, display, always-on processor, system controller, GPU and more).
- * Restoring an image means a cold boot through the platform boot chain, which
- * restarts that firmware, but most of the Linux drivers have no
- * freeze/poweroff/restore path that rebuilds their mailbox, ring and DMA state
- * from a cold start. The restored kernel would keep using stale state, so
- * writing and restoring images stays disabled on these machines.
+static bool (*hibernation_platform_blocked_fn)(void);
+static const char *hibernation_platform_blocked_reason;
+
+/**
+ * hibernation_set_platform_check - Let platform code refuse hibernation.
+ * @blocked: Tells whether hibernation is refused on this platform at the time.
+ * @reason: Why it is refused, for the log.
+ *
+ * A platform whose drivers cannot yet restore their devices from an image
+ * registers a check that is true until the platform has what it needs.  While
+ * it is true, writing and restoring images stays disabled
+ * (hibernation_available() is false) and @reason is logged at the end of the
+ * boot.  Only one check can be registered.
  *
  * pm_test dry runs are allowed (see hibernate()): every pm_test level stops
  * before create_image() takes a snapshot, so no image is written or restored.
  * They exercise the freezer and the device freeze/thaw callbacks that a real
  * implementation needs.
  */
+void hibernation_set_platform_check(bool (*blocked)(void), const char *reason)
+{
+	if (WARN_ON_ONCE(hibernation_platform_blocked_fn))
+		return;
+	hibernation_platform_blocked_reason = reason;
+	hibernation_platform_blocked_fn = blocked;
+}
+
+static const struct hibernation_backstop *hibernation_backstop;
+
+/**
+ * hibernation_set_backstop - Register a hardware timer for hung hibernations.
+ * @backstop: The timer's operations, or NULL to remove them.
+ */
+void hibernation_set_backstop(const struct hibernation_backstop *backstop)
+{
+	WRITE_ONCE(hibernation_backstop, backstop);
+}
+EXPORT_SYMBOL_GPL(hibernation_set_backstop);
+
+static void hibernation_backstop_arm(const char *when)
+{
+	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
+	int error;
+
+	if (!backstop)
+		return;
+	error = backstop->arm();
+	if (error)
+		pr_err("%s backstop not armed (%d); continuing\n", when, error);
+}
+
+static void hibernation_backstop_disarm(void)
+{
+	const struct hibernation_backstop *backstop = READ_ONCE(hibernation_backstop);
+
+	if (backstop)
+		backstop->disarm();
+}
+
 static bool hibernation_platform_blocked(void)
 {
+	if (hibernation_platform_blocked_fn)
+		return hibernation_platform_blocked_fn();
+	/*
+	 * Apple silicon Macs run firmware on their coprocessors, which a
+	 * restore restarts; without platform code that says it is handled,
+	 * images stay refused there.
+	 */
 	return of_machine_is_compatible("apple,arm-platform");
 }
 
@@ -142,10 +334,12 @@ bool hibernation_available(void)
 static int __init hibernation_platform_report(void)
 {
 	if (hibernation_platform_blocked())
-		pr_info("disabled on this platform: coprocessor firmware state is not restored from an image\n");
+		pr_info("disabled on this platform: %s\n",
+			hibernation_platform_blocked_reason ?:
+			"coprocessor firmware state is not restored from an image");
 	return 0;
 }
-late_initcall(hibernation_platform_report);
+late_initcall_sync(hibernation_platform_report);
 
 /**
  * hibernation_set_ops - Set the global hibernate operations.
@@ -347,6 +541,25 @@ __weak int arch_resume_nosmt(void)
 }
 
 /**
+ * hibernate_resume_event - Pick the event that resumes the devices frozen for an image.
+ * @error: Result of the image creation so far.
+ *
+ * Called once the image is created, restored or given up on.  in_suspend is
+ * set only in the kernel that created the image, so a clear one means either
+ * that this kernel was restored from an image (devices get PMSG_RESTORE,
+ * their hardware went through a boot) or that the hibernation was aborted
+ * before the image existed (a device failed to freeze, a wakeup event, a
+ * pm_test level): the devices were only frozen, and the right event is
+ * PMSG_RECOVER, as after any other failed freeze.
+ */
+static pm_message_t hibernate_resume_event(int error)
+{
+	if (in_suspend)
+		return error ? PMSG_RECOVER : PMSG_THAW;
+	return pm_hibernate_is_restored() ? PMSG_RESTORE : PMSG_RECOVER;
+}
+
+/**
  * create_image - Create a hibernation image.
  * @platform_mode: Whether or not to use the platform driver.
  *
@@ -399,6 +612,13 @@ static int create_image(int platform_mode)
 	if (!in_suspend) {
 		events_check_enabled = false;
 		clear_or_poison_free_pages();
+		if (hibernate_load_record.magic == HIBERNATE_LOAD_MAGIC &&
+		    hibernate_load_record.self_phys == __pa_symbol(&hibernate_load_record))
+			WRITE_ONCE(hibernate_restored_cold, !!hibernate_load_record.other_boot);
+		else
+			WRITE_ONCE(hibernate_restored_cold, -ENODATA);
+		hibernate_load_record.magic = 0;
+		WRITE_ONCE(hibernate_restored, true);
 	}
 
 	platform_leave(platform_mode);
@@ -420,8 +640,7 @@ static int create_image(int platform_mode)
  Platform_finish:
 	platform_finish(platform_mode);
 
-	dpm_resume_start(in_suspend ?
-		(error ? PMSG_RECOVER : PMSG_THAW) : PMSG_RESTORE);
+	dpm_resume_start(hibernate_resume_event(error));
 
 	return error;
 }
@@ -438,6 +657,8 @@ int hibernation_snapshot(int platform_mode)
 	int error;
 
 	pm_suspend_clear_flags();
+	WRITE_ONCE(hibernate_restored, false);
+	WRITE_ONCE(hibernate_restored_cold, -ENODATA);
 	error = platform_begin(platform_mode);
 	if (error)
 		goto Close;
@@ -485,8 +706,17 @@ int hibernation_snapshot(int platform_mode)
 	if (error || !in_suspend)
 		swsusp_free();
 
-	msg = in_suspend ? (error ? PMSG_RECOVER : PMSG_THAW) : PMSG_RESTORE;
-	dpm_resume(msg);
+	msg = hibernate_resume_event(error);
+	if (!in_suspend) {
+		ktime_t devices_start = ktime_get();
+		s64 devices_ms;
+
+		dpm_resume(msg);
+		devices_ms = ktime_ms_delta(ktime_get(), devices_start);
+		pr_info("device restore took %lld ms\n", devices_ms);
+	} else {
+		dpm_resume(msg);
+	}
 
 	if (error || !in_suspend)
 		pm_restore_gfp_mask();
@@ -551,6 +781,9 @@ static int resume_target_kernel(bool platform_mode)
 	save_processor_state();
 	error = restore_highmem();
 	if (!error) {
+		hibernate_load_record.other_boot = !hibernate_loading_own_image;
+		hibernate_load_record.self_phys = __pa_symbol(&hibernate_load_record);
+		hibernate_load_record.magic = HIBERNATE_LOAD_MAGIC;
 		error = swsusp_arch_resume();
 		/*
 		 * The code below is only ever reached in case of a failure.
@@ -558,6 +791,7 @@ static int resume_target_kernel(bool platform_mode)
 		 * swsusp_arch_suspend() was called.
 		 */
 		BUG_ON(!error);
+		hibernate_load_record.magic = 0;
 		/*
 		 * This call to restore_highmem() reverts the changes made by
 		 * the previous one.
@@ -606,6 +840,13 @@ int hibernation_restore(int platform_mode)
 	console_suspend_all();
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
+		/*
+		 * Arm the backstop once the devices are quiesced (so no driver
+		 * callback stops it) and the image is in memory. It runs on
+		 * across the jump, so a hang in the restore then resets the
+		 * machine within its bound.
+		 */
+		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
@@ -615,6 +856,8 @@ int hibernation_restore(int platform_mode)
 		BUG_ON(!error);
 	}
 	dpm_resume_end(PMSG_RECOVER);
+	/* The image was not restored: this kernel goes on booting. */
+	hibernation_backstop_disarm();
 	console_resume_all();
 	pm_restore_console();
 	return error;
@@ -773,7 +1016,25 @@ static int load_image_and_restore(void)
 		goto Unlock;
 	}
 
-	error = swsusp_read(&flags);
+	{
+		ktime_t read_start = ktime_get();
+
+		error = swsusp_read(&flags);
+		pr_info("image read in %lld ms (ret %d)\n",
+			ktime_ms_delta(ktime_get(), read_start), error);
+	}
+	if (!error) {
+		/*
+		 * The image is in memory now. Clear its on-disk signature
+		 * before the device restore, so that a restore which hangs
+		 * (for example a co-processor that does not come back after
+		 * the cold boot) cannot leave a valid image for the next boot
+		 * to resume into the same hang. swsusp_close() releases the
+		 * resume device, so do it while that is still open.
+		 */
+		if (swsusp_invalidate_sig())
+			pr_warn("could not invalidate the image signature; a failed restore may repeat\n");
+	}
 	swsusp_close();
 	if (!error)
 		error = hibernation_restore(flags & SF_PLATFORM_MODE);
@@ -838,6 +1099,7 @@ int hibernate(void)
 	}
 
 	pr_info("hibernation entry\n");
+	hibernation_backstop_arm("entry");
 	pm_prepare_console();
 	error = pm_notifier_call_chain_robust(PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION);
 	if (error)
@@ -895,14 +1157,23 @@ int hibernate(void)
 				flags |= SF_COMPRESSION_ALG_LZO;
 		}
 
-		pm_pr_dbg("Writing hibernation image.\n");
-		error = swsusp_write(flags);
+		pr_info("writing hibernation image\n");
+		{
+			ktime_t write_start = ktime_get();
+
+			error = swsusp_write(flags);
+			pr_info("image written in %lld ms (ret %d)\n",
+				ktime_ms_delta(ktime_get(), write_start), error);
+		}
 		swsusp_free();
 		if (!error) {
+			pr_info("image written, powering down\n");
 			if (hibernation_mode == HIBERNATION_TEST_RESUME)
 				snapshot_test = true;
 			else
 				power_down();
+		} else {
+			pr_err("image write failed (%d)\n", error);
 		}
 		in_suspend = 0;
 		pm_restore_gfp_mask();
@@ -917,8 +1188,31 @@ int hibernate(void)
 	if (snapshot_test) {
 		pm_pr_dbg("Checking hibernation image\n");
 		error = swsusp_check(false);
-		if (!error)
+		if (!error) {
+			/*
+			 * The tasks are still frozen from the snapshot, so
+			 * nothing has cleared a wakeup that a wake IRQ latched
+			 * while the image was created and written.  Clear it as
+			 * freeze_processes() does on the resume path, or the
+			 * QUIESCE of the devices fails with -EBUSY.
+			 */
+			pm_wakeup_clear(0);
+			/*
+			 * This kernel loads the image now, as the resume path's
+			 * PM_RESTORE_PREPARE would mark it, so drivers quiesce
+			 * for the jump into it as they do there.
+			 */
+			hibernate_loading_own_image = true;
+			hibernate_set_loading(true);
 			error = load_image_and_restore();
+			hibernate_set_loading(false);
+			hibernate_loading_own_image = false;
+		}
+		/*
+		 * Still here, so the image was not restored, and the swap
+		 * pages that hold it are allocated in this kernel's swap map.
+		 */
+		swsusp_free_image_swap();
 	}
 	thaw_processes();
 
@@ -932,6 +1226,12 @@ int hibernate(void)
 	pm_restore_console();
 	hibernate_release();
  Unlock:
+	/*
+	 * Back in the running system: the image was not written or this is a
+	 * test resume. After a real restore the watchdog's restore callback
+	 * has already disarmed the backstop.
+	 */
+	hibernation_backstop_disarm();
 	unlock_system_sleep(sleep_flags);
 	pr_info("hibernation exit\n");
 
@@ -1142,6 +1442,7 @@ static int software_resume(void)
  Unlock:
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
+	hibernate_clear_resume_pending();
 	return error;
  Close_Finish:
 	swsusp_close();
@@ -1168,8 +1469,10 @@ static int __init software_resume_initcall(void)
 	/*
 	 * If the user said "noresume".. bail out early.
 	 */
-	if (noresume || !hibernation_available())
+	if (noresume || !hibernation_available()) {
+		hibernate_clear_resume_pending();
 		return 0;
+	}
 
 	if (!swsusp_resume_device) {
 		int error = find_resume_device();
@@ -1364,6 +1667,7 @@ static ssize_t resume_store(struct kobject *kobj, struct kobj_attribute *attr,
 	pm_pr_dbg("Configured hibernation resume from disk to %u\n",
 		  swsusp_resume_device);
 	noresume = 0;
+	hibernate_set_resume_pending();
 	software_resume();
 	return n;
 }
@@ -1465,6 +1769,7 @@ static int __init resume_setup(char *str)
 		return 1;
 
 	strscpy(resume_file, str);
+	hibernate_set_resume_pending();
 	return 1;
 }
 
@@ -1485,11 +1790,13 @@ static int __init hibernate_setup(char *str)
 {
 	if (!strncmp(str, "noresume", 8)) {
 		noresume = 1;
+		hibernate_clear_resume_pending();
 	} else if (!strncmp(str, "nocompress", 10)) {
 		nocompress = 1;
 	} else if (!strncmp(str, "no", 2)) {
 		noresume = 1;
 		nohibernate = 1;
+		hibernate_clear_resume_pending();
 	} else if (IS_ENABLED(CONFIG_STRICT_KERNEL_RWX)
 		   && !strncmp(str, "protect_image", 13)) {
 		enable_restore_image_protection();
@@ -1500,6 +1807,7 @@ static int __init hibernate_setup(char *str)
 static int __init noresume_setup(char *str)
 {
 	noresume = 1;
+	hibernate_clear_resume_pending();
 	return 1;
 }
 
@@ -1522,6 +1830,7 @@ static int __init nohibernate_setup(char *str)
 {
 	noresume = 1;
 	nohibernate = 1;
+	hibernate_clear_resume_pending();
 	return 1;
 }
 
@@ -1537,10 +1846,15 @@ static const char * const comp_alg_enabled[] = {
 static int hibernate_compressor_param_set(const char *compressor,
 		const struct kernel_param *kp)
 {
+	unsigned int sleep_flags;
 	int index, ret;
 
-	if (!mutex_trylock(&system_transition_mutex))
-		return -EBUSY;
+	/*
+	 * Wait for a holder of the transition lock (another sleep transition, or
+	 * a driver loading firmware under lock_system_sleep()) instead of
+	 * failing with -EBUSY, as the other hibernation knobs in sysfs do.
+	 */
+	sleep_flags = lock_system_sleep();
 
 	index = sysfs_match_string(comp_alg_enabled, compressor);
 	if (index >= 0) {
@@ -1551,7 +1865,7 @@ static int hibernate_compressor_param_set(const char *compressor,
 		ret = index;
 	}
 
-	mutex_unlock(&system_transition_mutex);
+	unlock_system_sleep(sleep_flags);
 
 	if (ret)
 		pr_debug("Cannot set specified compressor %s\n",

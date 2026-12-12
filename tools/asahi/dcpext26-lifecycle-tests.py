@@ -28,6 +28,7 @@ pre = r'''
 typedef uint32_t u32; typedef uint64_t u64; typedef uint8_t u8;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,y) ((x)=(y))
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define lockdep_assert_held(x) ((void)0)
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof(*(x)))
 #define IS_ERR_OR_NULL(x) (!(x))
@@ -56,11 +57,15 @@ struct drm_gem_object { int tag; };
 struct drm_framebuffer { struct drm_gem_object *obj[1]; };
 struct iomfb_scanout_h17p { struct drm_framebuffer *fb[4]; struct { struct iomfb_scanout_h17p *next; } link; };
 #define list_for_each_entry(pos,head,member) for ((pos)=(head)->first;(pos);(pos)=(pos)->member.next)
+struct completion { unsigned signaled; };
+static void complete_all(struct completion *c) { c->signaled++; }
+static void reinit_completion(struct completion *c) { c->signaled = 0; }
 struct apple_dcp {
  struct { int lock; } iomfb; struct { struct iomfb_scanout_h17p *first; } ext26_retained;
  bool external_suspended,ext26_pm_preparing,ext26_pm_work_off;u8 *coproc_reg;
  u64 external_generation; u32 afk_power_gen; int dev,external_error; bool external_stopped,external_power_attempted,external_running;
- bool external_stop_deferred,pipe_enabled_h17p,typec_crtc_off,ext26_normal,ext26_stopping;
+ bool external_stop_deferred,pipe_enabled_h17p,typec_crtc_off,typec_cable_connected,ext26_normal,ext26_stopping;
+ struct completion typec_iomfb_hpd_ready;
  unsigned external_stop_retries; int external_lock,hpd_mutex,external_stop_retry_wq,rtk,avep;
  struct port dptxport[1];
  struct apple_dcp_afkep *ext26_aux[3];
@@ -73,6 +78,8 @@ static u32 readl(const void *p) { u32 v;memcpy(&v,p,4);return v; }
 static unsigned discoveries;
 static void dcp_enable_typec_work(struct apple_dcp *d) { (void)d;discoveries++; }
 static bool dcp_is_ext26(struct apple_dcp *d) { (void)d;return true; }
+static bool dcp_is_retained_external(struct apple_dcp *d) { return dcp_is_ext26(d); }
+static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d;return true; }
 static char trace[128]; static unsigned used; static char fault; static unsigned settlements;
 static void note(char c) { assert(used<sizeof(trace)-1);trace[used++]=c;trace[used]=0; }
 static int result(char c) { note(c);return c==fault?-EIO:0; }
@@ -91,8 +98,6 @@ static void dcp_modes_begin_attachment(struct apple_dcp *d) { (void)d;note('M');
 static void av_service_disconnect(struct apple_dcp *d) { (void)d;note('A'); }
 static int system_dfl_wq;
 static void mod_delayed_work(int q,int *w,int t) { (void)q;(void)w;(void)t;note('D'); }
-struct completion { unsigned signaled; };
-static void complete_all(struct completion *c) { c->signaled++; }
 #define DCPEXT26_SUBMIT_BYTES 0x1bd8
 struct ext26_control { struct dcpext26_exchange exchange; struct completion done; u8 wire[DCPEXT26_SUBMIT_BYTES]; };
 '''
@@ -167,7 +172,7 @@ code = pre + '\n' + '\n'.join([
  body('drivers/gpu/drm/apple/dcp.c','dcp_external_stop_locked')]) + checks
 # dcp.c has a forward declaration; select the actual definition.
 s=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text();pos=s.index('static int dcp_external_stop_locked(struct apple_dcp *dcp, u64 generation)\n{');actual=s[pos:s.index('\n}',pos)+2]
-code=code[:code.index('static int dcp_external_stop_locked')] + actual + '\n' + body('drivers/gpu/drm/apple/dcp.c','dcp_external_start_locked') + checks
+code=code[:code.index('static int dcp_external_stop_locked')] + body('drivers/gpu/drm/apple/dcp.c','dcp_external_withdraw_dptx_locked') + '\n' + actual + '\n' + body('drivers/gpu/drm/apple/dcp.c','dcp_external_start_locked') + checks
 # Execute the native branches of the actual PM hooks, preserving their returns.
 def native_branch(name):
     pos=s.index('static '+('void' if name.endswith('complete') else 'int')+' '+name+'(')

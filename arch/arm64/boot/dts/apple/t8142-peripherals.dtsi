@@ -67,18 +67,21 @@
 		status = "disabled";
 	};
 
+	/* The boot tables sit in the window above the preloaded segments (ADT vm-base, vm-size). */
 	sio_dart: iommu@3a5060000 {
 		compatible = "apple,t8142-dart", "apple,t8110-dart";
 		reg = <0x3 0xa5060000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 1259 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_sio>;
-		status = "disabled";
+		apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
+		status = "okay";
 	};
 
 	/*
 	 * ADT /arm-io/aes (aes,s8000, aes-version 5): the engine, shared control
 	 * and auxiliary control windows; DART-SIO mapper-aes is stream 1.
+	 * Software keys only; registers below the CPU's aes-ce.
 	 */
 	aes: crypto@3a500c000 {
 		compatible = "apple,t8142-aes", "apple,aes";
@@ -88,6 +91,39 @@
 		interrupts = <AIC_IRQ 1246 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
+		status = "okay";
+	};
+
+	/* Enabled by the boot loader with its firmware, through its alias. */
+	sio: dma-controller@3a5e00000 {
+		compatible = "apple,t8142-sio", "apple,sio";
+		/* Split the ASC bank around the separately owned mailbox window. */
+		reg = <0x3 0xa5e00000 0x0 0x8000>,
+		      <0x3 0xa5850000 0x0 0x4000>,
+		      <0x3 0xa5e0c000 0x0 0x7c000>;
+		reg-names = "asc", "auxiliary", "asc-tail";
+		#dma-cells = <1>;
+		dma-channels = <128>;
+		mboxes = <&sio_mbox>;
+		iommus = <&sio_dart 0>;
+		power-domains = <&ps_sio_cpu>;
+		clocks = <&peripheral_clocks 416>, <&peripheral_clocks 414>,
+			 <&peripheral_clocks 415>;
+		status = "disabled";
+	};
+
+	sio_mbox: mailbox@3a5e08000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0xa5e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1263 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1264 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1265 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1266 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_sio_cpu>;
 		status = "disabled";
 	};
 
@@ -138,6 +174,34 @@
 		reg = <0x5 0x6180000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 895 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_dispext0_adma>;
+		status = "disabled";
+	};
+
+	/*
+	 * dispext0's own ADMAC, which feeds its DisplayPort audio (dp-audio1): one TX channel.
+	 * Its window is the DART's ADT vm-base and vm-size (1 TiB, 64 GiB). The boot loader
+	 * copies the control block's ADT tunables into admac_dispext0_ced_ssw (by a board's
+	 * admac-dispext0-control alias).
+	 */
+	admac_dispext0: dma-controller@506140000 {
+		compatible = "apple,t8142-display-admac", "apple,t6050-display-admac";
+		reg = <0x5 0x6140000 0x0 0x24000>;
+		dma-channels = <1>;
+		interrupts-extended = <&aic AIC_IRQ 894 IRQ_TYPE_LEVEL_HIGH>, <0>, <0>, <0>;
+		iommus = <&dispext0_isoc_dart 30>;
+		#dma-cells = <1>;
+		power-domains = <&ps_dispext0_adma>;
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+		apple,admac-control = <&admac_dispext0_ced_ssw>;
+		status = "disabled";
+	};
+
+	admac_dispext0_ced_ssw: dma-control@5062f4000 {
+		compatible = "apple,t8142-admac-control", "apple,admac-control";
+		reg = <0x5 0x62f4000 0x0 0x4000>,
+		      <0x5 0x61a0000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 896 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 
@@ -163,6 +227,29 @@
 		reg = <0x3 0xaa180000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 970 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_dispext1_adma>;
+		status = "disabled";
+	};
+
+	/* dispext1's own ADMAC, which feeds its DisplayPort audio (dp-audio2): one TX channel. */
+	admac_dispext1: dma-controller@3aa140000 {
+		compatible = "apple,t8142-display-admac", "apple,t6050-display-admac";
+		reg = <0x3 0xaa140000 0x0 0x24000>;
+		dma-channels = <1>;
+		interrupts-extended = <&aic AIC_IRQ 969 IRQ_TYPE_LEVEL_HIGH>, <0>, <0>, <0>;
+		iommus = <&dispext1_isoc_dart 30>;
+		#dma-cells = <1>;
+		power-domains = <&ps_dispext1_adma>;
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+		apple,admac-control = <&admac_dispext1_ced_ssw>;
+		status = "disabled";
+	};
+
+	admac_dispext1_ced_ssw: dma-control@3aa2f4000 {
+		compatible = "apple,t8142-admac-control", "apple,admac-control";
+		reg = <0x3 0xaa2f4000 0x0 0x4000>,
+		      <0x3 0xaa1a0000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 971 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
 	};
 
@@ -440,8 +527,6 @@
 		             <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 311 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 198 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	aop2_secure_mbox: mailbox@5e067c000 {
@@ -519,7 +604,11 @@
 		             <AIC_IRQ 134 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1056 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1142 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
+		/*
+		 * Source 0 (PMGR +0x38090/+0x76000) stays asserted at cold boot
+		 * after W1C acknowledge; keep disabled until its clear path is
+		 * qualified.
+		 */
 		status = "disabled";
 	};
 
@@ -590,6 +679,30 @@
 		reg = <0x5 0xd82b0000 0x0 0x4000>;
 		status = "disabled";
 	};
+
+	/* ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 532). */
+	aop_spmi0: spmi@390914000 {
+		compatible = "apple,t8142-spmi";
+		reg = <0x3 0x90914000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 532 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
+	};
 };
 
 &pmgr {
@@ -619,6 +732,28 @@
 		#reset-cells = <0>;
 		label = "sio";
 		apple,firmware-owned;
+		status = "okay";
+	};
+
+	/* ADT pmgr device SIO_CPU (id 81). */
+	ps_sio_cpu: power-controller@328 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x328 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sio_cpu";
+		power-domains = <&ps_sio>;
+		status = "disabled";
+	};
+
+	/* ADT pmgr device UART_P (id 95). */
+	ps_uart_p: power-controller@398 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x398 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "uart_p";
+		power-domains = <&ps_sio>;
 		status = "disabled";
 	};
 
@@ -630,6 +765,29 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
+		status = "okay";
+	};
+
+	/*
+	 * ADT pmgr devices DISPEXT1_ADMA (id 98, +0x3b0) and DISPEXT0_ADMA (id 112, +0x420).
+	 * Their parents (DISPEXT{1,0}_FE) belong to the external display engines handed over
+	 * powered by the boot loader and stay undescribed.
+	 */
+	ps_dispext1_adma: power-controller@3b0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x3b0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext1_adma";
+		status = "disabled";
+	};
+
+	ps_dispext0_adma: power-controller@420 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x420 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext0_adma";
 		status = "disabled";
 	};
 
@@ -944,6 +1102,25 @@
 		 */
 		aop_las: las {
 			compatible = "apple,t8142-aop-las", "apple,aop-las";
+		};
+
+		/*
+		 * The inertial sensor: ADT iop-aop-nub accel and gyro. The boot loader
+		 * copies their calibration from the ADT into these nodes; without it
+		 * the services stay off. devmotion6 gets a device only if the firmware
+		 * announces it.
+		 */
+		aop_accel: accel {
+			compatible = "apple,t8142-aop-accel", "apple,aop-accel";
+			label = "accel-base";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t8142-aop-gyro", "apple,aop-gyro";
+		};
+
+		aop_devmotion: devmotion6 {
+			compatible = "apple,t8142-aop-devmotion6", "apple,aop-devmotion6";
 		};
 	};
 };

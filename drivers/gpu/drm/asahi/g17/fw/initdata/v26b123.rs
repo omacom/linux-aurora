@@ -27,7 +27,9 @@ pub(crate) struct PowerState(pub(crate) [u8; 0x6d8]);
 unsafe impl Zeroable for PowerState {}
 
 impl PowerState {
-    pub(crate) fn init(&mut self, max_power_mw: u32) {
+    /// `overrides`: the SoC's words that differ from the T6041 values below
+    /// ([`Chip::power_state_words`]).
+    pub(crate) fn init(&mut self, max_power_mw: u32, overrides: &[(usize, u32)]) -> Result {
         self.0.fill(0);
         for (offset, value) in [
             (0x10, 31),
@@ -56,7 +58,19 @@ impl PowerState {
         ] {
             self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
+        override_words(&mut self.0, overrides)
     }
+}
+
+/// Writes each `(offset, value)` word of `words` over `bytes`; an offset outside it is refused.
+fn override_words(bytes: &mut [u8], words: &[(usize, u32)]) -> Result {
+    for &(offset, value) in words {
+        if offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > bytes.len()) {
+            return Err(EINVAL);
+        }
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// The first page of region C. Fields following `+0x38` shift by four bytes.
@@ -319,8 +333,10 @@ pub(crate) struct HardwareArgs {
     pub(crate) qos_va: u64,
     pub(crate) auxiliary_va: u64,
     /// Native relative-performance calibration words when preserving exact fractions;
-    /// `None` keeps the integer relative ladders encoded from `cfg.perf` in `legacy`.
+    /// `None` converts the integer relative ladders from `legacy` to IEEE-754 `f32` bits.
     pub(crate) relative_words: Option<([u32; 11], [u32; 11])>,
+    /// The SoC's startup words that differ from the T6041 values ([`Chip::hardware_words`]).
+    pub(crate) overrides: &'static [(usize, u32)],
 }
 
 /// The logical hardware-data object, excluding the aggregate allocation's peers.
@@ -369,7 +385,8 @@ impl HardwareData {
         self.0[0x27e8..0x2850].copy_from_slice(&old[0x26c0..0x2728]);
         self.word64(0xfa0, pointers.gptbat_va);
         self.word32(0xfa8, pointers.gptbat_size);
-        // T6041-specific native startup policy words.
+        // Native startup policy words measured on T6041; a SoC's differences are its
+        // `Chip::hardware_words`.
         for (offset, value) in [
             (0x1044, 12),
             (0x10c8, 0),
@@ -388,13 +405,24 @@ impl HardwareData {
         }
         self.word64(0x27d8, pointers.qos_va);
         self.word64(0x27e0, pointers.auxiliary_va);
-        if let Some((relative_a, relative_b)) = pointers.relative_words {
-            for index in 0..11 {
-                self.word32(0x19e4 + index * 4, relative_a[index]);
-                self.word32(0x1a24 + index * 4, relative_b[index]);
+        let (relative_a, relative_b) = match pointers.relative_words {
+            Some(words) => words,
+            None => {
+                // `HwData25G83` stores integer percent ladders, whereas 26B123
+                // reads IEEE-754 single-precision percentages at +0x19e4/+0x1a24.
+                let legacy_a = legacy.perf_a_relative;
+                let legacy_b = legacy.perf_b_relative;
+                (
+                    legacy_a.map(|v| crate::float::F32::from(v).to_bits()),
+                    legacy_b.map(|v| crate::float::F32::from(v).to_bits()),
+                )
             }
+        };
+        for index in 0..11 {
+            self.word32(0x19e4 + index * 4, relative_a[index]);
+            self.word32(0x1a24 + index * 4, relative_b[index]);
         }
-        Ok(())
+        override_words(&mut self.0, pointers.overrides)
     }
 
     fn word32(&mut self, offset: usize, value: u32) {
@@ -404,6 +432,30 @@ impl HardwareData {
     fn word64(&mut self, offset: usize, value: u64) {
         self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
+}
+
+/// What the 26B123 graph needs of a SoC beyond its 25G83 values
+/// ([`super::v25g83::Chip::v26b123`]).
+pub(crate) struct Chip {
+    /// GPU clusters [`Self::aon_sensors`] names a sensor for; the GPU must report as many.
+    pub(crate) clusters: u32,
+    /// The AON temperature-source rows: one per GPU cluster, then the SoC's.
+    pub(crate) aon_sensors: &'static [AonSensor],
+    /// Relative-performance calibration words measured on native boots, and the enabled core
+    /// count they belong to; other core counts keep the integer ladders of the SoC's
+    /// performance configuration.
+    pub(crate) relative: Option<RelativeCalibration>,
+    /// Hardware-data words this SoC's native 26B123 boots set differently from T6041.
+    pub(crate) hardware_words: &'static [(usize, u32)],
+    /// Power-state words this SoC's native 26B123 boots set differently from T6041.
+    pub(crate) power_state_words: &'static [(usize, u32)],
+}
+
+/// Relative-performance calibration words of one enabled core count ([`HardwareArgs`]).
+pub(crate) struct RelativeCalibration {
+    pub(crate) cores: u32,
+    pub(crate) a: [u32; 11],
+    pub(crate) b: [u32; 11],
 }
 
 pub(crate) struct AonSensor {

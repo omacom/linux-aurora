@@ -66,6 +66,14 @@ nvkm_devinit_post(struct nvkm_devinit *init)
 	return ret;
 }
 
+int
+nvkm_devinit_preos(struct nvkm_devinit *init)
+{
+	if (init && init->func->preos)
+		return init->func->preos(init);
+	return 0;
+}
+
 static int
 nvkm_devinit_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 {

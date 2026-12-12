@@ -5,7 +5,7 @@
 //! T8142/25G76 channel configuration, separate from Neo's HAL200 path.
 //!
 //! Native AGXCLChannelSKSM::submitBuffer inlines this packed 0x86-byte
-//! record at 0xfffffe000898488c..0x8984bd8. The controlled native sequence
+//! record. The controlled native sequence
 //! is a selector-3 register program, this tag-15 record, then a tag-14 kick.
 //! These builders do not map memory, install a queue or publish a producer.
 //! Every pointer and event identifier must belong to the retained session.

@@ -684,6 +684,7 @@ static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
 	{ .compatible = "apple,t8140-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t8132-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t6050-pinctrl", .data = &apple_gpio_uncached_hw },
+	{ .compatible = "apple,t6030-pinctrl", .data = &apple_gpio_uncached_hw },
 	{ .compatible = "apple,t8103-pinctrl", },
 	{ .compatible = "apple,pinctrl", },
 	{ }
@@ -695,14 +696,9 @@ MODULE_DEVICE_TABLE(of, apple_gpio_pinctrl_of_match);
  * a consumer sets a pin up again. Slots that fault aren't readable in the regmap,
  * so they stay out of this.
  */
-static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
+static void apple_gpio_pinctrl_save(struct apple_gpio_pinctrl *pctl)
 {
-	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i;
-
-	if (!pctl->saved || pm_suspend_target_state != PM_SUSPEND_MEM ||
-	    !pm_suspend_via_firmware())
-		return 0;
 
 	/*
 	 * Only the pins this driver configured. The others belong to the firmware or another
@@ -712,17 +708,11 @@ static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
 	for_each_set_bit(i, pctl->touched, pctl->pinctrl_desc.npins)
 		if (!regmap_read(pctl->map, REG_GPIO(i), &pctl->saved[i]))
 			set_bit(i, pctl->saved_valid);
-
-	return 0;
 }
 
-static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
+static void apple_gpio_pinctrl_put_back(struct device *dev, struct apple_gpio_pinctrl *pctl)
 {
-	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
 	unsigned int i, val, restored = 0;
-
-	if (!pctl->saved || !pm_resume_via_firmware())
-		return 0;
 
 	for_each_set_bit(i, pctl->saved_valid, pctl->pinctrl_desc.npins) {
 		if (!regmap_read(pctl->map, REG_GPIO(i), &val) && val == pctl->saved[i])
@@ -733,13 +723,77 @@ static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
 	dev_dbg(dev, "resume: %u of %u configured pins put back\n", restored,
 		bitmap_weight(pctl->saved_valid, pctl->pinctrl_desc.npins));
 	bitmap_zero(pctl->saved_valid, pctl->pinctrl_desc.npins);
+}
 
+static int apple_gpio_pinctrl_suspend_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (!pctl->saved || pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !pm_suspend_via_firmware())
+		return 0;
+
+	apple_gpio_pinctrl_save(pctl);
 	return 0;
 }
 
+static int apple_gpio_pinctrl_resume_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (!pctl->saved || !pm_resume_via_firmware())
+		return 0;
+
+	apple_gpio_pinctrl_put_back(dev, pctl);
+	return 0;
+}
+
+/*
+ * A hibernation image is restored after a reboot, with the pins as the boot
+ * firmware and the kernel that loaded the image left them: the image's own
+ * setup goes back. Without a cache it is saved when the image is made, as for
+ * a firmware-driven suspend; a thaw finds the block as it was and leaves it.
+ */
+static int apple_gpio_pinctrl_freeze_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved)
+		apple_gpio_pinctrl_save(pctl);
+	return 0;
+}
+
+static int apple_gpio_pinctrl_thaw_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved)
+		bitmap_zero(pctl->saved_valid, pctl->pinctrl_desc.npins);
+	return 0;
+}
+
+static int apple_gpio_pinctrl_restore_noirq(struct device *dev)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	if (pctl->saved) {
+		apple_gpio_pinctrl_put_back(dev, pctl);
+		return 0;
+	}
+	/*
+	 * The cache holds the image's setup and the pins differ from it: write
+	 * back what this kernel changed from the block as it found it at probe.
+	 */
+	regcache_mark_dirty(pctl->map);
+	return regcache_sync(pctl->map);
+}
+
 static const struct dev_pm_ops apple_gpio_pinctrl_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_gpio_pinctrl_suspend_noirq,
-				  apple_gpio_pinctrl_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_gpio_pinctrl_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_gpio_pinctrl_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_gpio_pinctrl_freeze_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_gpio_pinctrl_thaw_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_gpio_pinctrl_restore_noirq),
 };
 
 static struct platform_driver apple_gpio_pinctrl_driver = {

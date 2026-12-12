@@ -16,6 +16,8 @@
 /dts-v1/;
 
 #include <dt-bindings/leds/common.h>
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router (t6050-max.dtsi) */
+#define T6050_ATC2_USB4_ROUTER
 #include "t6050-max.dtsi"
 
 / {
@@ -46,37 +48,25 @@
 			status = "disabled";
 		};
 	};
-
-	/* Keyboard backlight: ADT pwm0/kbd-backlight, channel 0 at 25 kHz */
-	led-controller {
-		compatible = "pwm-leds";
-
-		led-0 {
-			pwms = <&fpwm0 0 40000>;
-			label = "kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
-			default-state = "keep";
-		};
-	};
 };
 
-/* The keyboard backlight PWM (ADT pwm0) */
-&fpwm0 {
-	status = "okay";
-};
+#include "t6050-kbd-backlight.dtsi"
 
 /* A block t6050-die0.dtsi does not describe yet: the third HPM bus */
 &die0 {
 	/*
-	 * ADT nub-spmi-a1, the right-hand port's HPM bus (hpm2). Polled like a0:
-	 * the generation 4 driver takes no interrupt. pmgr NUB_SPMI_A1 is
-	 * critical, as NUB_SPMI_A0, so no power-domains.
+	 * ADT nub-spmi-a1, the right-hand port's HPM bus (hpm2), with its fault-queue
+	 * window and AIC 763 interrupt. pmgr NUB_SPMI_A1 is critical, as NUB_SPMI_A0, so
+	 * no power-domains.
 	 */
 	nub_spmi_a1: spmi@28a1a8000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
-		reg = <0x2 0x8a1a8000 0x0 0x4000>;
+		reg = <0x2 0x8a1a8000 0x0 0x4000>,
+		      <0x2 0x8a1a4000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 	};
@@ -174,25 +164,37 @@
 };
 
 /*
- * Nothing here drives the SMC pcIO outputs (apple,smc-pcio-gpio), and the AFE
- * reset above uses gp1c, so the node goes. This board's templates,
- * pKW8('pcIO', lo, hi) as (hi << 32) | lo, are the J716c's:
- *   0 dp2hdmi_pwr_en (0x0, 0x1a0000)
- *   1 hdmi_pwr_en    (0x800000, 0xf0000)
- *   2 afe-reset      (0x10000, 0x11c0000)
+ * The SoC's pcIO node is named "gpio", which this board's gP bank (below) takes, so it goes and
+ * the pcIO outputs come back as "gpio-pcio" under the same label. Its templates,
+ * pKW8('pcIO', lo, hi) as (hi << 32) | lo, are the J716c's and the K114/K116's:
+ *   0 dp2hdmi_pwr_en (0x0, 0x1a0000)     the HDMI converter's power enables
+ *   1 hdmi_pwr_en    (0x800000, 0xf0000)  (t6050-atc3-hdmi.dtsi)
+ *   2 afe-reset      (0x10000, 0x11c0000) left out: the AFE reset above uses gp1c
  */
 /delete-node/ &smc_pcio;
+
+&smc {
+	smc_pcio: gpio-pcio {
+		compatible = "apple,smc-pcio-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000>;
+	};
+};
 
 /*
  * The SMC's first GPIO bank, the gP keys: the N1's power line is gP13.
  * gpio-macsmc drives it with the line's ADT template, pKW4("gP13",
- * 0x00800000): 0x00800000 | level, as m1n1 does.
+ * 0x00800000): 0x00800000 | level, as m1n1 does. No readback of the line
+ * is established, so it is write-only.
  */
 &smc {
 	smc_gpio: gpio {
 		compatible = "apple,smc-gpio";
 		#gpio-cells = <2>;
 		gpio-controller;
+		apple,output-templates = <0x13 0x00800000>;
+		apple,write-only-outputs = <0x13>;
 	};
 };
 
@@ -272,10 +274,10 @@
 
 /*
  * Type-C, from the ADT:
- *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port, not described)
+ *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port; t6050-atc0-enable.dtsi, end of file)
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c
- *   MagSafe                  hpm5 nub-spmi-a0 0x08 (not a USB-C connector)
+ *   MagSafe                  hpm5 nub-spmi-a0 0x08 (t6050-magsafe.dtsi, no connector node)
  * There is no usb-drd3 and no nub-spmi-a2, so ATC3's USB chain and that bus
  * stay off.
  */
@@ -341,6 +343,8 @@
 	};
 };
 
+#include "t6050-magsafe.dtsi"
+
 &usb_drd1 {
 	port {
 		usb_drd1_hs: endpoint {
@@ -359,9 +363,8 @@
 
 /*
  * Right port (ATC2), the same chain: the SN201202x hpm2 on nub_spmi_a1,
- * polled, and the connector graph into usb_drd2 and the combo PHY. Only the
- * USB route: dcpext0's DisplayPort route through ATC2 (atc2_xbar, the PHY's
- * DP lane, the connector's DP port) stays off. The addresses, interrupts and
+ * polled, and the connector graph into usb_drd2 and the combo PHY. The boot
+ * loader adds the port's DisplayPort routes. The addresses, interrupts and
  * power states in t6050-die0.dtsi match this board's ADT (atc-phy2,
  * acio-phy-cpu2, usb-drd2, dart-usb2, pmgr ATC2_*). The boot loader puts
  * hpm2 in S0, parks the PIPE and fills the PHY's tunables.
@@ -447,21 +450,15 @@
 	status = "okay";
 };
 
-/* Audio is not brought up: six sn012776 on i2c1/i2c3 and a cs42l84 on i2c2 */
-&i2c1 {
-	status = "disabled";
-};
-
-&i2c2 {
-	status = "disabled";
-};
-
 /*
  * Pin 112 takes an SError when read (as on the J716c), so only the pins a node
- * here names are exposed: 80 (PCIe port 0's PERST#).
+ * here names are exposed: 80 (PCIe port 0's PERST#), 106 and 107 (the speaker
+ * amps' fault interrupt and shutdown line), 134 and 139 (the jack codec's
+ * interrupt and reset), 136 and 137 (speaker ID) and 138 (the Touch ID sensor's
+ * data-ready line).
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 140>;
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 1>, <140 81>;
 };
 
 /*
@@ -484,21 +481,45 @@
 
 &smc_hwmon {
 	/delete-property/ apple,soc-die-keys;
+	/* Fan guard keys: see the fan nodes below. */
+	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
+	apple,fan-guard-millicelsius = <90000>;
+	/*
+	 * At the guard every fan runs at its maximum (the SMC holds them at
+	 * their minimum under Linux) until the hottest guard key is 10 C
+	 * below the limit. Hand-chosen, like the limit: the SMC and the ADT
+	 * carry no thermal margin the driver can read. 10 C: with both fans
+	 * near their maximum the combined CPU+GPU load held TCMb at or below
+	 * 82 C, so a release at 80 C ends the hold once the load eases; at
+	 * the SMC's minimum speeds the same load took 41 s from a cool start
+	 * to 100 C, so a hold and release cycle lasts tens of seconds, not a
+	 * 2 s watch tick.
+	 */
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
 	/delete-node/ temperature-TH0x;
 	/delete-node/ temperature-TB0T;
 	/delete-node/ temperature-TCHP;
 	/delete-node/ temperature-TW0P;
 
 	/*
-	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. No
-	 * apple,fan-manual-control: the SMC drives the fans.
+	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. The
+	 * SMC drives the fans; userspace may set a target speed for either, as
+	 * on the J714s, and writing 0 hands the fan back. A manual fan is not
+	 * under the SMC's thermal loop, so the driver ends a target after
+	 * fan_lease_s seconds without a rewrite, and runs both fans at their
+	 * maximum whenever the hottest of the guard keys reaches
+	 * apple,fan-guard-millicelsius: the CPU cluster maximum (TCMb) and the
+	 * TVD* die sensors. Keys this SMC lacks are skipped.
 	 */
 	fan-F0Ac {
 		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
 	};
 
 	fan-F1Ac {
 		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
 	};
 };
 
@@ -586,4 +607,434 @@
 };
 
 #define T6050_J716S
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
+/* The left-front port's USB4 router describes ATC1's PCIe tunnel DART (below) */
+#define T6050_ATC1_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+
+/*
+ * Sound through the AOP, as on J714s and J716c (the J716s ADT names the same amps,
+ * slots, pins and microphones): its audio service runs the serializers, the
+ * CS42L84 headphone jack on admac-base-ns TX2/RX2 and the six SN012776 speaker amps
+ * on TX0, their voltage and current sense on RX0 (ADT iop-audio-controller).
+ *
+ * The amps (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*) share
+ * one shutdown line, AP pin 107 (function-reset of the first), and one fault
+ * interrupt, pin 106. The ADT's speaker-config gives amp N playback slot N, its
+ * voltage sense in slot 4N and current sense in 4N+2, in the order of the first
+ * amp's speakerN: left woofer 1, right woofer 1, left woofer 2, right woofer 2,
+ * left tweeter, right tweeter. The firmware's speaker frame is 250 BCLKs of 12 MHz
+ * (ADT audio-speaker stream), which the amps' ratio detection rejects.
+ */
+/ {
+	speaker_sdz: regulator-sn012776-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "sn012776-sdz";
+		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+
+	speaker_left_woof1: codec@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 1";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <2>;
+		ti,vmon-slot-no = <0>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_woof2: codec@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <10>;
+		ti,vmon-slot-no = <8>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_tweet: codec@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <18>;
+		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
+&ps_i2c3 {
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&i2c3 {
+	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
+	clocks = <&clkref>;
+	status = "okay";
+
+	speaker_right_woof1: codec@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 1";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <6>;
+		ti,vmon-slot-no = <4>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woof2: codec@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <14>;
+		ti,vmon-slot-no = <12>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_tweet: codec@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <22>;
+		ti,vmon-slot-no = <20>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/*
+ * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output): its reset line
+ * is AP pin 139, driven high to run the codec, and its interrupt AP pin 134, level
+ * low.
+ */
+&i2c2 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/ {
+	sound {
+		compatible = "apple,j716-macaudio", "apple,macaudio";
+		model = "MacBook Pro J716";
+		/* ADT audio-speaker function-speaker-id0 and -id1 */
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Speaker";
+			/*
+			 * Codecs in ADT speaker-config order so macaudio assigns
+			 * playback slots 0-5 (left channels in slots 0, 2 and 4,
+			 * right in 1, 3 and 5). Each side's first amp drives zeros
+			 * on the opposite side's active sense byte slots (0..23)
+			 * and both include the unused upper bytes (24..31) of the
+			 * 32-byte TDM frame: left woofer 1 drives zeros on right
+			 * slots 4..7, 12..15, 20..23 and upper bytes 24..31
+			 * (0xfff0f0f0); right woofer 1 drives zeros on left slots
+			 * 0..3, 8..11, 16..19 and upper bytes 24..31 (0xff0f0f0f).
+			 * Active V/I slots 0..23 remain disjoint even without a
+			 * loader apple,amp-tx-zd-config override.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+
+			codec {
+				sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
+					    <&speaker_left_woof2>, <&speaker_right_woof2>,
+					    <&speaker_left_tweet>, <&speaker_right_tweet>;
+			};
+		};
+	};
+};
+
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "J716";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
+/*
+ * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
+ * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
+ * interrupts, LSTX pin (AOP 79) and tunables, and the same host DROM (UID 1), so the J714s's
+ * description is taken as it is, except for the PHY's CIO RX_TOP tunables.
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+
+/*
+ * The AOP GPIO controller for the router's LSTX pin. Only pin 79 of the AOP GPIO
+ * controller is exposed.
+ */
+&pinctrl_aop {
+	status = "okay";
+};
+
+/*
+ * The PHY's CIO RX_TOP tunables are this board's own, not the J714s's: leave them out. The
+ * boot loader is to supply this board's; until it does, the PHY driver skips the RX_TOP CIO
+ * step, as it does for any CIO tunable that is absent.
+ */
+&atc1_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/* Touch ID: the SEP and the Mesa sensor, wired as on the J714s and the J716c */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j716s.bin", "apple/msrk-j716s.bin"
+#include "t6050-touchid.dtsi"
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
+#include "t6050-isp.dtsi"
+
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
+
+/*
+ * The left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its PCIe and DP
+ * tunnels, as on the K boards. The J716s ADT has hpm0, atc-phy0, usb-drd0, acio0, acio-cpu0,
+ * dart-acio0, apciec0 and dart-apciec0 at the T6050 addresses (adt-coverage/t6050-j716s.txt).
+ */
+#include "t6050-atc0-enable.dtsi"
+
+/*
+ * The J716s's atc-phy0 CIO RX_TOP value is not known here (the 14-inch boards have 0x200, the
+ * 16-inch K116s and J716c 0x0) and the boot loader does not export it, so it is left out: the PHY
+ * driver skips an absent CIO80 tunable, as for this board's ATC1 (#3281).
+ */
+&atc0_phy {
+	/delete-property/ apple,tunable-lane0-rx-top-cio;
+	/delete-property/ apple,tunable-lane1-rx-top-cio;
+};
+
+/*
+ * The right port's USB4/Thunderbolt router (ADT acio2, acio-cpu2, dart-acio2, apciec2,
+ * dart-apciec2) and its PCIe tunnel and DP tunnels, as on the K114 boards
+ * (t6050-k114-usb.dtsi). The host DROM below is the K114s's: its body (all but the CRC and
+ * router UID in bytes 0..8) is the same on K114s, K116s, J714s and J716c, for acio0 and acio2,
+ * so it is the T6050 laptops'. No boot loader replaces it on the laptops (no usb4-N-nhi alias).
+ */
+#include "t6050-max-atc2-router.dtsi"
+#include "t6050-atc2-dp-tunnel.dtsi"
+
+&acio2_nhi {
+	apple,thunderbolt-drom = [fd 02 00 00 00 00 00 00 00 90 19 c3 8c 00 5c 00
+			00 00 00 00 00 00 08 81 82 02 82 00 00 00 08 82
+			92 01 82 00 00 00 03 83 20 08 84 00 00 00 00 00
+			00 08 85 00 00 00 00 00 00 05 86 09 01 00 08 87
+			00 00 00 00 00 00 05 88 09 01 00 05 89 09 01 00
+			05 8a 09 01 00 0e 01 41 70 70 6c 65 2c 20 49 6e
+			63 2e 00 06 02 69 4f 53 00 00 00 00];
+};
+
+&acio2_mbox {
+	status = "okay";
+};
+
+&acio2 {
+	status = "okay";
+	power-domains = <&ps_atc2_cio>, <&ps_atc2_cio_pcie>,
+			<&ps_atc2_cio_usb>, <&ps_atc2_cio_auss>, <&ps_atc2_pcie>;
+	apple,pcie-tunnel = <&acio2_pcie_tunnel>;
+};
+
+/*
+ * The AOP GPIO pins in use: the HDMI converter's hotplug (14) and the LSTX pins of the three
+ * routers, 77 (acio0), 79 (acio1) and 81 (acio2). Pin 15, the converter's force-dpfu, stays
+ * reserved.
+ */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+};
+
+/*
+ * The HDMI port (ATC3). The J716s ADT gives it to dcpext1 (dp-switch-ufp-endpoint 1, port 0:
+ * crossbar state 2), where the J714s and the K boards have dcpext0. Its converter's power enables
+ * are pcIO outputs 1 (hdmi_pwr_en) and 0 (dp2hdmi_pwr_en), as on the K114.
+ */
+#define T6050_HDMI_DCPEXT		dcpext1
+#define T6050_HDMI_MUX_INDEX		2
+#define T6050_HDMI_PWREN_LINE		1
+#define T6050_DP2HDMI_PWREN_LINE	0
+#include "t6050-atc3-hdmi.dtsi"
+
+/*
+ * The external display engines on the USB-C ports. As on the K boards
+ * (t6050-k114-k116-display.dtsi), each empty typec-routes container asks the boot loader to write
+ * the engine's routes from the ADT, for the ports whose PHY, crossbar and PD controller this tree
+ * describes. dcpext0's route through ATC2 in t6050-die0.dtsi goes, with the PHY, crossbar and DPTX
+ * die it names: the loader writes no routes for an engine that already has any. dcpext1 drives the
+ * HDMI port. apple,connector-type (dcpext0 has it from t6050-die0.dtsi) is needed with the routes:
+ * without it the loader leaves the engine's display DART out of the display subsystem's iommus,
+ * and the engine faults on its first frame.
+ */
+&dcpext0 {
+	/delete-property/ apple,typec-dptx-phys;
+	/delete-property/ apple,typec-mux-indices;
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	/delete-property/ mux-controls;
+	/delete-property/ mux-control-names;
+	/delete-property/ apple,dptx-die;
+
+	typec-routes {
+		/delete-node/ route@0;
+	};
+};
+
+&dcpext2 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&dcpext3 {
+	apple,connector-type = "USB-C";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+/*
+ * HDMI audio: macOS plays the HDMI port's sound through dp-audio2, dcpext1's (the J716s ADT:
+ * dp-audio2 -> dart-dispext1-isoc / admac-dispext1, power gate DISPEXT1_ADMA), fed by the
+ * engine's own ADMAC as in t6050-j714s-dpaudio.dtsi. The DCP side starts unless
+ * appledrm.hdmi_audio=0. The boot loader finds the ADMAC's control block by its alias and copies
+ * the block's ADT tunables into it.
+ */
+/ {
+	aliases {
+		admac-dispext1-control = &admac_dispext1_ced_ssw;
+	};
+
+	dpaudio2: audio-controller-2 {
+		compatible = "apple,t6050-dpaudio", "apple,dpaudio";
+		dmas = <&admac_dispext1 0>;
+		dma-names = "tx";
+		power-domains = <&ps_dispext1_adma>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio2_dcpext1: endpoint {
+					remote-endpoint = <&dcpext1_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext1 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext1_audio: endpoint {
+				remote-endpoint = <&dpaudio2_dcpext1>;
+			};
+		};
+	};
+};
+
+&ps_dispext1_adma {
+	status = "okay";
+};
+
+&dispext1_isoc_dart {
+	status = "okay";
+};
+
+&admac_dispext1 {
+	status = "okay";
+};
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
+};
+
+/* The GPU and the internal panel, for the boot loader's handoff */
+#include "t6050-j716s-gpu-panel.dtsi"
+
+&aop_accel {
+	label = "accel-base";
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

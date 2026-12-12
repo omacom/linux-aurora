@@ -58,6 +58,26 @@ enum dcp_colorspace {
 };
 
 /*
+ * The primaries an internal panel's SDR surface carries. A compositor's
+ * default SDR output is sRGB (BT.709 primaries); on firmware 27 the display
+ * coprocessor maps a BT.709-tagged surface into the panel's gamut, as macOS
+ * tags its SDR desktop on these panels. Older firmware keeps the panel's own
+ * primaries (P3-D65), which it shows unconverted. External displays and YCbCr
+ * surfaces keep their tag; the HDR paths re-tag what they encode later.
+ */
+static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv, u32 colorspace)
+{
+	if (!internal || yuv)
+		return colorspace;
+	if (fw27 && (colorspace == DCP_COLORSPACE_UNSPECIFIED ||
+		     colorspace == DCP_COLORSPACE_P3_D65))
+		return DCP_COLORSPACE_BT709;
+	if (colorspace == DCP_COLORSPACE_UNSPECIFIED)
+		return DCP_COLORSPACE_P3_D65;
+	return colorspace;
+}
+
+/*
  * Surface transfer function, the IOSurface transfer-function index the
  * firmware takes as is: 1 is the BT.709 (and BT.601) OETF, 2 means the gamma
  * is supplied separately, 8 is linear (extended-range FP16 EDR surfaces use

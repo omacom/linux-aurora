@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Host tests for the T8132 fixed-DP display gate (drivers/soc/apple/display-gate.c)."""
+"""Host tests for the T8132 external display gate (drivers/soc/apple/display-gate.c)."""
 import os
 from pathlib import Path
 import re
@@ -35,9 +35,8 @@ def main():
     gate_src = (ROOT / 'drivers/soc/apple/display-gate.c').read_text()
     disp_hdr = (ROOT / 'include/linux/soc/apple/display.h').read_text()
     t8132_hdr = (ROOT / 'include/linux/soc/apple/t8132.h').read_text()
-    dart_hdr = (ROOT / 'include/linux/soc/apple/dart.h').read_text()
 
-    # Enforce at source level that T8132 fixed-DP gate matches the SoC, not a board name,
+    # Enforce at source level that T8132 display gate matches the SoC, not a board name,
     # and carries no hard-coded board node paths.
     soc_block = extract_block(gate_src, r'^static const struct gate_soc gate_t8132\b')
     assert '.machine = "apple,t8132"' in soc_block, soc_block
@@ -46,24 +45,28 @@ def main():
 
     uuid_lines = '\n'.join(
         line for line in disp_hdr.splitlines()
-        if line.startswith('#define APPLE_T8132_DCP_26B123_UUID')
+        if line.startswith(('#define APPLE_T8132_DCP_26B123_UUID',
+                            '#define APPLE_T8132_DCP_26B131_UUID'))
     )
     helpers = '\n'.join([
         uuid_lines,
         extract_block(disp_hdr, r'^static inline bool apple_dcp_image_v27_2\('),
+        extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_any_v27_2\('),
+        extract_block(disp_hdr, r'^static inline bool apple_t8132_dcp_v27_2\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_fw_26_6_2\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcp_m4_ready\('),
+        extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcpext_m4_ready\('),
         extract_block(t8132_hdr, r'^static inline bool apple_t8132_dcpext_v27_2\('),
-        extract_block(dart_hdr, r'^static inline bool apple_dart_keeps_locked_roots\('),
-        extract_block(gate_src, r'^static int gate_iommus_append\('),
+        extract_block(gate_src, r'^static struct device_node \*__init gate_target\('),
         extract_block(gate_src, r'^static struct of_changeset \*__init gate_cs_alloc\('),
         extract_block(gate_src, r'^static void __init gate_cs_free\('),
-        extract_block(gate_src, r'^static int __init gate_iommus_set\('),
-        extract_block(gate_src, r'^enum \{\n\tT8132_HDMI_PHY,'),
-        extract_block(gate_src, r'^static bool __init staged_node_firmware_memory\('),
-        extract_block(gate_src, r'^static bool __init gate_t8132_dcp_v27_2\('),
-        extract_block(gate_src, r'^static void __init gate_t8132_put_nodes\('),
-        extract_block(gate_src, r'^static int __init gate_t8132_resolve_fixed_dp\('),
-        extract_block(gate_src, r'^static bool __init gate_t8132_fixed_dp_ready\('),
-        extract_block(gate_src, r'^static void __init gate_t8132_display_off\('),
+        extract_block(gate_src, r'^static int __init gate_ext_routes\('),
+        extract_block(gate_src, r'^static void __init gate_j713_dcpext_routes\('),
+        extract_block(gate_src, r'^static bool __init gate_t8132_v27_memory\('),
+        extract_block(gate_src, r'^static bool __init gate_has_typec_routes\('),
+        extract_block(gate_src, r'^static int __init gate_t8132_v27_display_iommus\('),
+        extract_block(gate_src, r'^static int __init gate_t8132_pipe\('),
+        extract_block(gate_src, r'^static int __init gate_t8132_prepare\('),
         extract_block(gate_src, r'^static void __init gate_t8132_run\('),
     ])
 
@@ -82,10 +85,12 @@ typedef uint32_t __be32;
 #define __initconst
 #define GFP_KERNEL 0
 #define CONFIG_VIDEO 1
+#define CONFIG_DRM_APPLE 1
+#define CONFIG_DRM_APPLE_DCP_T8132 1
 #define IS_ENABLED(x) (x)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define kzalloc_obj(x) calloc(1, sizeof(x))
-#define kmalloc(n, g) malloc(n)
+#define kmalloc_array(n, sz, g) calloc((n), (sz))
 #define kfree(p) free(p)
 
 static __be32 cpu_to_be32(u32 v) { return __builtin_bswap32(v); }
@@ -99,20 +104,24 @@ struct gate_soc {
 	const char *display_compat;
 };
 
-static const struct gate_soc test_soc = {
+static const struct gate_soc gate_t8132 = {
 	.machine = "apple,t8132",
 	.prefix = "apple-t8132-display: ",
 	.name = "T8132",
 	.dcp_compat = "apple,t8132-dcp",
 	.display_compat = "apple,t8132-display-subsystem",
 };
-static const struct gate_soc *gate_soc = &test_soc;
-static const char *staged_prefix;
 static bool nomodeset;
 static unsigned int err_count, info_count;
 
-#define staged_info(...) do { (void)staged_prefix; info_count++; } while (0)
-#define staged_err(...) do { (void)staged_prefix; err_count++; } while (0)
+static void count_log(unsigned int *cnt, const char *fmt, ...)
+{
+	(void)fmt;
+	(*cnt)++;
+}
+
+#define pr_info(fmt, ...) count_log(&info_count, fmt, ##__VA_ARGS__)
+#define pr_err(fmt, ...) count_log(&err_count, fmt, ##__VA_ARGS__)
 
 static bool video_firmware_drivers_only(void) { return nomodeset; }
 
@@ -127,6 +136,7 @@ struct device_node {
 	const char *alias;
 	const char *name;
 	const char *compatible;
+	const char *status;
 	u32 phandle;
 	bool available;
 	int refcount;
@@ -139,6 +149,10 @@ struct device_node {
 	u32 fw_compat[3];
 	int fw_compat_cells;
 	bool has_clock_ids;
+	bool has_dcp_ready;
+	u32 dcp_ready;
+	bool has_dcpext_ready;
+	u32 dcpext_ready;
 
 	/* Phandle references */
 	const char *phy_names[4];
@@ -158,6 +172,9 @@ struct device_node {
 	int mem_region_count;
 
 	struct device_node *piodma_child;
+	struct device_node *typec_routes_child;
+	struct device_node *children[4];
+	int child_count;
 };
 
 struct of_phandle_args {
@@ -173,17 +190,36 @@ struct cs_op {
 	struct property *prop;
 };
 
+struct list_head {
+	unsigned int *nops;
+};
+
 struct of_changeset {
-	struct cs_op ops[16];
+	struct list_head entries;
+	struct cs_op ops[32];
 	unsigned int nops;
 	bool applied;
 };
+
+static bool list_empty(const struct list_head *h)
+{
+	return !h->nops || *h->nops == 0;
+}
 
 #define MAX_NODES 32
 static struct device_node *all_nodes[MAX_NODES];
 static unsigned int nr_nodes;
 static struct of_changeset *applied_cs[8];
 static unsigned int nr_applied_cs;
+
+static const char *node_status(const struct device_node *np)
+{
+	if (!np)
+		return NULL;
+	if (np->status)
+		return np->status;
+	return np->available ? "okay" : "disabled";
+}
 
 static void sync_iommus_prop(struct device_node *np)
 {
@@ -219,6 +255,13 @@ static void of_node_put(struct device_node *np)
 	}
 }
 
+static void __free_device_node(struct device_node **p)
+{
+	of_node_put(*p);
+}
+
+#define __free(name) __attribute__((cleanup(__free_##name)))
+
 static bool of_device_is_compatible(const struct device_node *np, const char *compat)
 {
 	return np && np->compatible && !strcmp(np->compatible, compat);
@@ -237,7 +280,26 @@ static bool of_property_present(const struct device_node *np, const char *name)
 		return np->fw_compat_cells > 0;
 	if (!strcmp(name, "apple,clock-ids"))
 		return np->has_clock_ids;
+	if (!strcmp(name, "apple,t8132-dcp-firmware-ready"))
+		return np->has_dcp_ready;
+	if (!strcmp(name, "apple,t8132-dcpext-firmware-ready"))
+		return np->has_dcpext_ready;
 	return false;
+}
+
+static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
+{
+	if (!np)
+		return -EINVAL;
+	if (!strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
+		*out = np->dcp_ready;
+		return 0;
+	}
+	if (!strcmp(name, "apple,t8132-dcpext-firmware-ready") && np->has_dcpext_ready) {
+		*out = np->dcpext_ready;
+		return 0;
+	}
+	return -EINVAL;
 }
 
 static int of_property_count_strings(const struct device_node *np, const char *name)
@@ -248,11 +310,19 @@ static int of_property_count_strings(const struct device_node *np, const char *n
 
 static int of_property_read_string(const struct device_node *np, const char *name, const char **out)
 {
-	assert(!strcmp(name, "apple,firmware-uuid"));
-	if (!np || np->fw_uuid_count < 1 || !np->fw_uuid)
+	if (!np)
 		return -EINVAL;
-	*out = np->fw_uuid;
-	return 0;
+	if (!strcmp(name, "apple,firmware-uuid")) {
+		if (np->fw_uuid_count < 1 || !np->fw_uuid)
+			return -EINVAL;
+		*out = np->fw_uuid;
+		return 0;
+	}
+	if (!strcmp(name, "status")) {
+		*out = node_status(np);
+		return *out ? 0 : -EINVAL;
+	}
+	return -EINVAL;
 }
 
 static int of_property_count_u32_elems(const struct device_node *np, const char *name)
@@ -286,9 +356,11 @@ static int of_property_match_string(const struct device_node *np, const char *pr
 {
 	int i;
 
-	assert(!strcmp(prop, "phy-names"));
 	if (!np)
 		return -EINVAL;
+	if (!strcmp(prop, "status"))
+		return !strcmp(node_status(np), val) ? 0 : -ENODATA;
+	assert(!strcmp(prop, "phy-names"));
 	for (i = 0; i < np->phy_name_count; i++) {
 		if (np->phy_names[i] && !strcmp(np->phy_names[i], val))
 			return i;
@@ -316,6 +388,8 @@ static int of_count_phandle_with_args(const struct device_node *np, const char *
 		return np->mem_region_count;
 	if (!strcmp(list, "iommus"))
 		return np->iommu_count;
+	if (!strcmp(list, "mboxes"))
+		return np->mbox_count;
 	return -EINVAL;
 }
 
@@ -360,21 +434,42 @@ static int of_parse_phandle_with_args(const struct device_node *np, const char *
 
 static struct device_node *of_get_child_by_name(const struct device_node *np, const char *name)
 {
-	assert(!strcmp(name, "piodma"));
-	return (np && np->piodma_child) ? of_node_get(np->piodma_child) : NULL;
-}
-
-static struct device_node *of_find_node_by_path(const char *path)
-{
-	unsigned int i;
-
-	for (i = 0; i < nr_nodes; i++) {
-		if ((all_nodes[i]->path && !strcmp(all_nodes[i]->path, path)) ||
-		    (all_nodes[i]->alias && !strcmp(all_nodes[i]->alias, path)))
-			return of_node_get(all_nodes[i]);
-	}
+	if (!np)
+		return NULL;
+	if (!strcmp(name, "piodma"))
+		return np->piodma_child ? of_node_get(np->piodma_child) : NULL;
+	if (!strcmp(name, "typec-routes"))
+		return np->typec_routes_child ? of_node_get(np->typec_routes_child) : NULL;
 	return NULL;
 }
+
+static int of_get_child_count(const struct device_node *np)
+{
+	return np ? np->child_count : 0;
+}
+
+static struct device_node *of_get_next_child(const struct device_node *parent,
+					     struct device_node *prev)
+{
+	int i = 0;
+
+	if (prev) {
+		if (parent) {
+			while (i < parent->child_count && parent->children[i] != prev)
+				i++;
+			if (i < parent->child_count)
+				i++;
+		}
+		of_node_put(prev);
+	}
+	if (!parent || i >= parent->child_count || !parent->children[i])
+		return NULL;
+	return of_node_get(parent->children[i]);
+}
+
+#define for_each_child_of_node(parent, child) \
+	for (child = of_get_next_child(parent, NULL); child; \
+	     child = of_get_next_child(parent, child))
 
 static struct device_node *of_find_compatible_node(struct device_node *from,
 						   const char *type, const char *compat)
@@ -400,6 +495,11 @@ static struct device_node *of_find_compatible_node(struct device_node *from,
 	for (dn = of_find_compatible_node(NULL, type, compatible); dn; \
 	     dn = of_find_compatible_node(dn, type, compatible))
 
+#define for_each_compatible_node_scoped(dn, type, compatible) \
+	for (struct device_node *dn __free(device_node) = \
+	     of_find_compatible_node(NULL, type, compatible); dn; \
+	     dn = of_find_compatible_node(dn, type, compatible))
+
 static struct device_node *find_by_phandle(u32 phandle)
 {
 	unsigned int i;
@@ -414,6 +514,7 @@ static struct device_node *find_by_phandle(u32 phandle)
 static void of_changeset_init(struct of_changeset *cs)
 {
 	memset(cs, 0, sizeof(*cs));
+	cs->entries.nops = &cs->nops;
 }
 
 static void of_changeset_destroy(struct of_changeset *cs)
@@ -454,6 +555,7 @@ static int of_changeset_apply(struct of_changeset *cs)
 		struct cs_op *op = &cs->ops[i];
 
 		if (op->is_status) {
+			op->np->status = op->status;
 			op->np->available = !strcmp(op->status, "okay");
 		} else {
 			const __be32 *vals = op->prop->value;
@@ -477,18 +579,12 @@ static int of_changeset_apply(struct of_changeset *cs)
 	return 0;
 }
 ''' + helpers + r'''
-/*
- * A DART kind whose locked firmware roots apple-dart keeps
- * (apple_dart_keeps_locked_roots()). The J773g's own, apple,t8132-dart, is not
- * one in this tree: see j773g_darts().
- */
-#define KEPT_DART "apple,t6041-dart"
-
 struct fixture {
 	struct device_node display, disp0_dart, main_dcp;
 	struct device_node phy, fw_dart, disp_dart, mbox, piodma, dcpext0;
 	struct device_node mem_text, mem_data, mem_heap;
-	struct device_node dcpext1;
+	struct device_node tc_fw_dart, tc_disp_dart, tc_mbox, tc_piodma;
+	struct device_node tc_routes, tc_route0, tc_route1, dcpext1;
 };
 
 static void register_node(struct device_node *np)
@@ -526,6 +622,14 @@ static void set_v27_2(struct device_node *np)
 	np->fw_compat_cells = 3;
 }
 
+static void clear_fw(struct device_node *np)
+{
+	np->fw_uuid = NULL;
+	np->fw_uuid_count = 0;
+	np->fw_ver_cells = 0;
+	np->fw_compat_cells = 0;
+}
+
 static void init_fixture(struct fixture *f)
 {
 	cleanup_applied();
@@ -536,7 +640,8 @@ static void init_fixture(struct fixture *f)
 
 	/* Deliberately use non-J773g paths to prove resolution is phandle-driven. */
 	f->disp0_dart = (struct device_node){
-		.path = "/soc/iommu@111100000", .phandle = 10, .available = false,
+		.path = "/soc/iommu@111100000", .compatible = "apple,t8132-dart",
+		.phandle = 10, .available = false,
 	};
 	f->display = (struct device_node){
 		.path = "/soc/display-subsystem", .alias = "disp0",
@@ -555,11 +660,11 @@ static void init_fixture(struct fixture *f)
 		.path = "/soc/phy@999700000", .phandle = 20, .available = false,
 	};
 	f->fw_dart = (struct device_node){
-		.path = "/soc/iommu@999340000", .compatible = KEPT_DART,
+		.path = "/soc/iommu@999340000", .compatible = "apple,t8132-dart",
 		.phandle = 21, .available = false,
 	};
 	f->disp_dart = (struct device_node){
-		.path = "/soc/iommu@999300000", .compatible = KEPT_DART,
+		.path = "/soc/iommu@999300000", .compatible = "apple,t8132-dart",
 		.phandle = 22, .available = false,
 	};
 	f->mbox = (struct device_node){
@@ -584,7 +689,7 @@ static void init_fixture(struct fixture *f)
 
 	f->dcpext0 = (struct device_node){
 		.path = "/soc/dcp@999e00000", .compatible = "apple,t8132-dcpext",
-		.phandle = 25, .available = false,
+		.phandle = 25, .available = false, .has_clock_ids = true,
 		.phy_names = { "dp-phy" }, .phy_name_count = 1, .phys = { &f->phy },
 		.iommus = { &f->fw_dart }, .iommu_args = { 23 }, .iommu_count = 1,
 		.mboxes = { &f->mbox }, .mbox_count = 1,
@@ -595,13 +700,45 @@ static void init_fixture(struct fixture *f)
 	sync_iommus_prop(&f->dcpext0);
 	set_v27_2(&f->dcpext0);
 
-	/* Second dcpext without dp-phy (Type-C only): must stay untouched. */
+	/* Second dcpext on Type-C routes (not handed over by default). */
+	f->tc_fw_dart = (struct device_node){
+		.path = "/soc/iommu@888340000", .compatible = "apple,t8132-dart",
+		.phandle = 31, .available = false,
+	};
+	f->tc_disp_dart = (struct device_node){
+		.path = "/soc/iommu@888300000", .compatible = "apple,t8132-dart",
+		.phandle = 32, .available = false,
+	};
+	f->tc_mbox = (struct device_node){
+		.path = "/soc/mailbox@888e08000", .phandle = 33, .available = false,
+	};
+	f->tc_piodma = (struct device_node){
+		.path = "/soc/dcp@888e00000/piodma", .name = "piodma",
+		.phandle = 34, .available = false,
+		.iommus = { &f->tc_disp_dart }, .iommu_args = { 16 }, .iommu_count = 1,
+	};
+	sync_iommus_prop(&f->tc_piodma);
+	f->tc_route0 = (struct device_node){
+		.path = "/soc/dcp@888e00000/typec-routes/route@0", .available = false,
+	};
+	f->tc_route1 = (struct device_node){
+		.path = "/soc/dcp@888e00000/typec-routes/route@1", .available = false,
+	};
+	f->tc_routes = (struct device_node){
+		.path = "/soc/dcp@888e00000/typec-routes", .available = true,
+		.children = { &f->tc_route0, &f->tc_route1 }, .child_count = 2,
+	};
 	f->dcpext1 = (struct device_node){
 		.path = "/soc/dcp@888e00000", .compatible = "apple,t8132-dcpext",
-		.phandle = 30, .available = false,
-		.phy_names = { "typec0" }, .phy_name_count = 1, .phys = { &f->phy },
+		.phandle = 35, .available = false, .has_clock_ids = true,
+		.iommus = { &f->tc_fw_dart }, .iommu_args = { 23 }, .iommu_count = 1,
+		.mboxes = { &f->tc_mbox }, .mbox_count = 1,
+		.mem_regions = { &f->mem_text, &f->mem_data, &f->mem_heap },
+		.mem_region_count = 3,
+		.piodma_child = &f->tc_piodma,
+		.typec_routes_child = &f->tc_routes,
 	};
-	set_v27_2(&f->dcpext1);
+	sync_iommus_prop(&f->dcpext1);
 
 	register_node(&f->disp0_dart);
 	register_node(&f->display);
@@ -615,28 +752,21 @@ static void init_fixture(struct fixture *f)
 	register_node(&f->mem_data);
 	register_node(&f->mem_heap);
 	register_node(&f->dcpext0);
+	register_node(&f->tc_fw_dart);
+	register_node(&f->tc_disp_dart);
+	register_node(&f->tc_mbox);
+	register_node(&f->tc_piodma);
+	register_node(&f->tc_route0);
+	register_node(&f->tc_route1);
+	register_node(&f->tc_routes);
 	register_node(&f->dcpext1);
-}
-
-/* The J773g's dcpext0 DARTs, which this tree's apple-dart does not keep the locked roots of. */
-static void j773g_darts(struct fixture *f)
-{
-	f->fw_dart.compatible = "apple,t8132-dart";
-	f->disp_dart.compatible = "apple,t8132-dart";
 }
 
 /* Stage 2 published nothing for the dcpexts: no image, placeholders, no display. */
 static void no_handover(struct fixture *f)
 {
-	struct device_node *dcps[] = { &f->dcpext0, &f->dcpext1 };
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(dcps); i++) {
-		dcps[i]->fw_uuid = NULL;
-		dcps[i]->fw_uuid_count = 0;
-		dcps[i]->fw_ver_cells = 0;
-		dcps[i]->fw_compat_cells = 0;
-	}
+	clear_fw(&f->dcpext0);
+	clear_fw(&f->dcpext1);
 	f->mem_text.available = f->mem_data.available = f->mem_heap.available = false;
 	f->display.available = false;
 }
@@ -679,7 +809,7 @@ static void expect_gpu_on_boot_framebuffer(struct fixture *f)
 	assert(f->display.iommu_count == 1 && f->display.iommus[0] == &f->disp0_dart);
 }
 
-static void expect_chain(struct fixture *f, bool enabled)
+static void expect_fixed_chain(struct fixture *f, bool enabled)
 {
 	assert(f->phy.available == enabled);
 	assert(f->fw_dart.available == enabled);
@@ -687,7 +817,17 @@ static void expect_chain(struct fixture *f, bool enabled)
 	assert(f->mbox.available == enabled);
 	assert(f->piodma.available == enabled);
 	assert(f->dcpext0.available == enabled);
-	assert(!f->dcpext1.available);
+}
+
+static void expect_typec_chain(struct fixture *f, bool enabled)
+{
+	assert(f->tc_fw_dart.available == enabled);
+	assert(f->tc_disp_dart.available == enabled);
+	assert(f->tc_mbox.available == enabled);
+	assert(f->tc_piodma.available == enabled);
+	assert(f->tc_route0.available == enabled);
+	assert(f->tc_route1.available == enabled);
+	assert(f->dcpext1.available == enabled);
 }
 
 int main(void)
@@ -695,67 +835,135 @@ int main(void)
 	struct snapshot snap;
 	struct fixture f;
 
-	/* 1. Headless T8132 (J773g-like): phandle-derived chain enabled; disp0 iommus replaced. */
+	/* 1. Headless T8132 HDMI only: phandle-derived chain enabled; disp0 iommus replaced. */
 	init_fixture(&f);
 	gate_t8132_run();
-	expect_chain(&f, true);
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, false);
+	assert(f.display.available);
 	assert(f.display.iommu_count == 1);
 	assert(f.display.iommus[0] == &f.disp_dart && f.display.iommu_args[0] == 0);
+	assert(err_count == 0);
 	check_refs_zero();
 
-	/* 2. Laptop T8132 (14" MBP-like): main DCP handed over on 27.2 -> disp0 iommus appended. */
+	/* 2. Headless T8132 Type-C only: dcpext1 admitted without retiring display subsystem. */
+	init_fixture(&f);
+	clear_fw(&f.dcpext0);
+	set_v27_2(&f.dcpext1);
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 1);
+	assert(f.display.iommus[0] == &f.tc_disp_dart && f.display.iommu_args[0] == 0);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 3. Headless T8132 HDMI + Type-C: both chains enabled and both display DARTs mapped. */
+	init_fixture(&f);
+	set_v27_2(&f.dcpext1);
+	gate_t8132_run();
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 2);
+	assert(f.display.iommus[0] == &f.disp_dart && f.display.iommu_args[0] == 0);
+	assert(f.display.iommus[1] == &f.tc_disp_dart && f.display.iommu_args[1] == 0);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 4. Laptop T8132: main DCP available on 27.2 -> disp0 iommus appended. */
 	init_fixture(&f);
 	set_v27_2(&f.main_dcp);
 	f.main_dcp.has_clock_ids = true;
+	f.main_dcp.available = true;
+	f.disp0_dart.available = true;
 	gate_t8132_run();
-	expect_chain(&f, true);
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, false);
 	assert(f.display.iommu_count == 2);
 	assert(f.display.iommus[0] == &f.disp0_dart && f.display.iommu_args[0] == 0);
 	assert(f.display.iommus[1] == &f.disp_dart && f.display.iommu_args[1] == 0);
+	assert(err_count == 0);
 	check_refs_zero();
 
-	/* 3. Main DCP with 27.2 image but no apple,clock-ids (idle) -> replaced, not appended. */
+	/* 5. Main DCP with 27.2 image but no apple,clock-ids (idle) -> replaced, not appended. */
 	init_fixture(&f);
 	set_v27_2(&f.main_dcp);
 	f.main_dcp.has_clock_ids = false;
+	f.main_dcp.available = true;
 	gate_t8132_run();
-	expect_chain(&f, true);
+	expect_fixed_chain(&f, true);
 	assert(f.display.iommu_count == 1 && f.display.iommus[0] == &f.disp_dart);
+	assert(err_count == 0);
 	check_refs_zero();
 
 	/*
-	 * 4-7: a refused chain on a headless T8132 leaves the display subsystem the
+	 * 6-11: a refused chain on a headless T8132 leaves the display subsystem the
 	 * boot loader enabled, and its DART, disabled: the GPU starts on the boot
 	 * framebuffer.
 	 */
-	/* 4. Unapproved firmware UUID on dcpext0 -> chain stays disabled, disp0 unchanged. */
+	/* 6. Unapproved firmware UUID on dcpext0 -> chain stays disabled, disp0 disabled. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
 	f.dcpext0.fw_uuid = "00000000-0000-0000-0000-000000000000";
 	gate_t8132_run();
-	expect_chain(&f, false);
+	expect_fixed_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0);
 	check_refs_zero();
 
-	/* 5. Placeholder (disabled) memory-region -> refused whole. */
+	/* 7. Placeholder (disabled) memory-region -> refused whole. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
 	f.mem_heap.available = false;
 	gate_t8132_run();
-	expect_chain(&f, false);
+	expect_fixed_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
 	check_refs_zero();
 
-	/* 6. Missing phandle (e.g. no piodma child) -> refused whole. */
+	/* 8. Missing apple,clock-ids on dcpext0 -> refused whole. */
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	f.dcpext0.has_clock_ids = false;
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
+	check_refs_zero();
+
+	/* 9. Missing phandle (no piodma child) -> refused whole. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
 	f.dcpext0.piodma_child = NULL;
 	gate_t8132_run();
-	expect_chain(&f, false);
+	expect_fixed_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
 	check_refs_zero();
 
-	/* 7. Any chain node already enabled -> refused whole, DART not modified. */
+	/* 10. Wrong DART compatible or stream ID -> refused whole. */
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	f.fw_dart.compatible = "apple,t6041-dart";
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
+	check_refs_zero();
+
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	f.piodma.iommu_args[0] = 15;
+	sync_iommus_prop(&f.piodma);
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
+	check_refs_zero();
+
+	/* 11. Any fixed-DP chain node already enabled -> refused whole. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
 	f.phy.available = true;
@@ -764,96 +972,55 @@ int main(void)
 	assert(!f.fw_dart.available && !f.disp_dart.available && !f.mbox.available &&
 	       !f.piodma.available && !f.dcpext0.available);
 	expect_gpu_on_boot_framebuffer(&f);
-	check_refs_zero();
-
-	/* 8. Disabled display subsystem -> chain stays disabled. */
-	init_fixture(&f);
-	f.display.available = false;
-	gate_t8132_run();
-	expect_chain(&f, false);
-	assert(f.display.iommu_count == 1 && f.display.iommus[0] == &f.disp0_dart);
-	check_refs_zero();
-
-	/*
-	 * 9. No fixed dp-phy on any dcpext -> no chain, no error; the display
-	 * subsystem has nothing to bind and goes.
-	 */
-	init_fixture(&f);
-	f.disp0_dart.available = true;
-	f.dcpext0.phy_names[0] = "typec1";
-	gate_t8132_run();
-	expect_chain(&f, false);
-	expect_gpu_on_boot_framebuffer(&f);
 	assert(err_count == 0 && info_count == 1);
 	check_refs_zero();
 
-	/* 10. nomodeset -> no chain; drm/apple does not register, so neither does the display. */
+	/* 12. Disabled display subsystem -> chain stays disabled, no changeset. */
 	init_fixture(&f);
-	f.disp0_dart.available = true;
-	nomodeset = true;
-	gate_t8132_run();
-	expect_chain(&f, false);
-	expect_gpu_on_boot_framebuffer(&f);
-	check_refs_zero();
-
-	/*
-	 * 11. No handover (Stage 2 published nothing for the dcpexts): no change
-	 * from a tree without this gate. Nothing is enabled or disabled, disp0's
-	 * iommus stay, and nothing is logged.
-	 */
-	init_fixture(&f);
-	no_handover(&f);
+	f.display.available = false;
 	take_snapshot(&f, &snap);
 	gate_t8132_run();
 	expect_unchanged(&f, &snap);
 	assert(err_count == 0 && info_count == 0);
 	check_refs_zero();
 
-	/* 11b. The same with the J773g's DARTs, and under nomodeset. */
+	/* 13. No fixed dp-phy and no typec-routes -> incomplete handoff, display goes. */
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	f.dcpext0.phy_names[0] = "typec1";
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0 && info_count == 1);
+	check_refs_zero();
+
+	/* 14. nomodeset -> no chain; drm/apple does not register, so neither does display. */
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	set_v27_2(&f.dcpext1);
+	nomodeset = true;
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_typec_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 15. No handover (display already disabled) -> untouched, nothing logged. */
 	init_fixture(&f);
 	no_handover(&f);
-	j773g_darts(&f);
 	take_snapshot(&f, &snap);
 	gate_t8132_run();
 	expect_unchanged(&f, &snap);
 	nomodeset = true;
 	gate_t8132_run();
 	expect_unchanged(&f, &snap);
+	assert(err_count == 0 && info_count == 0);
 	check_refs_zero();
 
-	/*
-	 * 12. The J773g on 27.2 with this tree: Stage 2 handed dcpext0 over and
-	 * enabled the display subsystem and disp0's DART, but apple-dart keeps no
-	 * locked roots of a T8132 DART. The chain stays off and the display goes,
-	 * so the GPU starts on the boot framebuffer as without the handover.
-	 */
+	/* 16. Laptop with no external handoff: display subsystem and disp0 DART stay. */
 	init_fixture(&f);
-	j773g_darts(&f);
-	f.disp0_dart.available = true;
-	gate_t8132_run();
-	expect_chain(&f, false);
-	expect_gpu_on_boot_framebuffer(&f);
-	assert(err_count == 0);
-	check_refs_zero();
-
-	/* 13. Either DART of the chain alone not kept -> the same. */
-	init_fixture(&f);
-	f.disp0_dart.available = true;
-	f.fw_dart.compatible = "apple,t8132-dart";
-	gate_t8132_run();
-	expect_chain(&f, false);
-	expect_gpu_on_boot_framebuffer(&f);
-	init_fixture(&f);
-	f.disp0_dart.available = true;
-	f.disp_dart.compatible = "apple,t8132-dart";
-	gate_t8132_run();
-	expect_chain(&f, false);
-	expect_gpu_on_boot_framebuffer(&f);
-	check_refs_zero();
-
-	/* 14. Laptop: main DCP handed over on 27.2 -> its display subsystem and DART stay. */
-	init_fixture(&f);
-	j773g_darts(&f);
+	clear_fw(&f.dcpext0);
 	set_v27_2(&f.main_dcp);
 	f.main_dcp.has_clock_ids = true;
 	f.main_dcp.available = true;
@@ -861,21 +1028,125 @@ int main(void)
 	take_snapshot(&f, &snap);
 	gate_t8132_run();
 	expect_unchanged(&f, &snap);
+	assert(err_count == 0);
 	check_refs_zero();
 
-	/* 15. Headless, but the main DCP enabled: the display goes, disp0's DART (its piodma's) stays. */
+	/* 17. Headless, main DCP enabled (no 27.2): display goes, disp0 DART stays. */
 	init_fixture(&f);
-	j773g_darts(&f);
+	clear_fw(&f.dcpext0);
 	f.main_dcp.available = true;
 	f.disp0_dart.available = true;
 	gate_t8132_run();
-	expect_chain(&f, false);
+	expect_fixed_chain(&f, false);
 	assert(!f.display.available && f.disp0_dart.available);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/*
+	 * 18. Per-DCP M4 internal handoff (26.6.2 + ready=1) with pre-enabled
+	 * 27.2 Type-C dcpext: pre-enabled Type-C dcpext enables its disabled
+	 * piodma and routes and appends its display DART; disabled fixed
+	 * dcpext0 is skipped and display stays on.
+	 */
+	init_fixture(&f);
+	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 6;
+	f.main_dcp.fw_ver[2] = 2;
+	f.main_dcp.fw_ver_cells = 3;
+	f.main_dcp.has_dcp_ready = true;
+	f.main_dcp.dcp_ready = 1;
+	f.disp0_dart.available = true;
+	set_v27_2(&f.dcpext1);
+	f.dcpext1.available = true;
+	f.tc_fw_dart.available = true;
+	f.tc_disp_dart.available = true;
+	f.tc_mbox.available = true;
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 2);
+	assert(f.display.iommus[0] == &f.disp0_dart && f.display.iommu_args[0] == 0);
+	assert(f.display.iommus[1] == &f.tc_disp_dart && f.display.iommu_args[1] == 0);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/*
+	 * 18b. Clockless 26.5.1 with ready=1 does not qualify for the borrowed
+	 * 26.6.2 M4 layout: apple_t8132_dcp_m4_ready() refuses it and
+	 * gate_t8132_run() does not treat it as an M4 legacy internal handoff.
+	 */
+	init_fixture(&f);
+	clear_fw(&f.dcpext0);
+	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 5;
+	f.main_dcp.fw_ver[2] = 1;
+	f.main_dcp.fw_ver_cells = 3;
+	f.main_dcp.has_dcp_ready = true;
+	f.main_dcp.dcp_ready = 1;
+	f.disp0_dart.available = true;
+	assert(!apple_t8132_dcp_m4_ready(&f.main_dcp));
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	assert(!f.display.available && f.disp0_dart.available);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 19. Without T8132 Type-C driver: Type-C pipe is skipped and headless display retires. */
+	init_fixture(&f);
+	clear_fw(&f.dcpext0);
+	set_v27_2(&f.dcpext1);
+	f.disp0_dart.available = true;
+	{
+		struct of_changeset *cs = gate_cs_alloc();
+
+		assert(cs);
+		assert(gate_t8132_prepare(cs, &f.display, &f.main_dcp, false, true, false) == 0);
+		assert(!list_empty(&cs->entries));
+		assert(of_changeset_apply(cs) == 0);
+	}
+	expect_typec_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/* 20. Malformed display iommus on panel-less T8132 -> error logged, display retired. */
+	init_fixture(&f);
+	f.disp0_dart.available = true;
+	f.display.iommus_prop.length = 4;
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	expect_typec_chain(&f, false);
+	expect_gpu_on_boot_framebuffer(&f);
+	assert(err_count == 1);
+	check_refs_zero();
+
+	/* 21. macOS 27.2.1 (26B131) T8132 DCP UUID is admitted on internal and external pipes. */
+	init_fixture(&f);
+	f.main_dcp.available = true;
+	set_v27_2(&f.main_dcp);
+	f.main_dcp.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.main_dcp.has_clock_ids = true;
+	f.dcpext0.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	set_v27_2(&f.dcpext1);
+	f.dcpext1.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.disp0_dart.available = true;
+	assert(apple_t8132_dcp_v27_2(&f.main_dcp));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext0));
+	assert(apple_t8132_dcpext_v27_2(&f.dcpext1));
+	gate_t8132_run();
+	expect_fixed_chain(&f, true);
+	expect_typec_chain(&f, true);
+	assert(f.display.available);
+	assert(f.display.iommu_count == 3);
+	assert(err_count == 0);
 	check_refs_zero();
 
 	cleanup_applied();
-	puts("PASS T8132 fixed-DP display gate: phandle chain, replace vs append disp0 iommus, fail-closed controls");
-	puts("PASS T8132 display gate: no handover or no kept DART roots boots as without the gate, GPU on the boot framebuffer");
+	puts("PASS T8132 external display gate: fixed-DP and Type-C chains, scanout iommus, fail-closed controls");
+	puts("PASS T8132 display gate: legacy Air path, nomodeset, and headless boot-framebuffer fallback");
 	return 0;
 }
 '''

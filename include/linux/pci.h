@@ -438,6 +438,9 @@ struct pci_dev {
 	u16		l1ss;		/* L1SS Capability pointer */
 #ifdef CONFIG_PCIEASPM
 	struct pcie_link_state	*link_state;	/* ASPM link state */
+	struct work_struct	aspm_pm_work;	/* Deferred D0 ASPM recheck */
+	u8			aspm_pcipm_deferred; /* PCI-PM L1SS awaiting D0 */
+	u8			aspm_l1ss_resync; /* Hardware L1SS changed in atomic restore */
 	unsigned int	aspm_l0s_support:1;	/* ASPM L0s support */
 	unsigned int	aspm_l1_support:1;	/* ASPM L1 support */
 	unsigned int	ltr_path:1;	/* Latency Tolerance Reporting
@@ -654,6 +657,12 @@ struct pci_host_bridge {
 	int (*enable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	void (*disable_device)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	int (*reset_root_port)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+	/*
+	 * Called when a device reaches PCI_D0. May be invoked with pci_bus_sem
+	 * held or from PM resume paths, so implementations must not take PCI
+	 * core locks inline (schedule work instead).
+	 */
+	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
 	void		*release_data;
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */
@@ -1961,6 +1970,8 @@ int pci_disable_link_state(struct pci_dev *pdev, int state);
 int pci_disable_link_state_locked(struct pci_dev *pdev, int state);
 int pci_enable_link_state(struct pci_dev *pdev, int state);
 int pci_enable_link_state_locked(struct pci_dev *pdev, int state);
+int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state);
+void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state);
 void pcie_no_aspm(void);
 bool pcie_aspm_support_enabled(void);
 bool pcie_aspm_enabled(struct pci_dev *pdev);
@@ -1973,10 +1984,24 @@ static inline int pci_enable_link_state(struct pci_dev *pdev, int state)
 { return 0; }
 static inline int pci_enable_link_state_locked(struct pci_dev *pdev, int state)
 { return 0; }
+static inline int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state)
+{ return 0; }
+static inline void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state) { }
 static inline void pcie_no_aspm(void) { }
 static inline bool pcie_aspm_support_enabled(void) { return false; }
 static inline bool pcie_aspm_enabled(struct pci_dev *pdev) { return false; }
 #endif
+
+int pcie_aspm_l1ss_sleep_begin_locked(struct pci_dev *pdev,
+				      struct pci_dev *child,
+				      int (*disable_fn)(void *data,
+							bool core_managed),
+				      void *data);
+int pcie_aspm_l1ss_sleep_end(struct pci_dev *pdev, struct pci_dev *child,
+			     int (*restore_fn)(void *data, bool core_managed),
+			     void *data);
+int pcie_aspm_l1ss_hw_exec(struct pci_dev *child, bool save_state,
+			   int (*fn)(void *data), void *data);
 
 #ifdef CONFIG_HOTPLUG_PCI
 void pci_hp_ignore_link_change(struct pci_dev *pdev);

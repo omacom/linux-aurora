@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * Apple MacBook Pro (14-inch, M5) J704: sound through the AOP firmware, the
- * headphone jack and the microphone array only.
+ * headphone jack, the microphone array and the speakers.
  *
  * The J704 ADT matches J813's audio wiring: the AOP (ascwrap-v6, mailbox
  * IRQs 490-493), dart-aop, admac-base-ns (IRQ 549) and admac-leap-s
@@ -9,35 +9,109 @@
  * (IRQ AP pin 100, reset nub pin 18) and the three-microphone "audio-hp-mic"
  * LEAP stream. So this reuses J813's description, as J815 does.
  *
- * The speakers are six SN012776 on i2c3 (0x38-0x3d), but in a different
- * order than J815's (ADT: 0x39 left woofer 2, 0x3a left tweeter, 0x3c right
- * woofer 2, 0x3d right tweeter). Until their slots and a speaker protection
- * profile are verified, neither the amplifiers nor their i2c3 bus are
- * described: their driver never binds and Linux never configures them. Their
- * shutdown (SDZ) line is not described either, so they keep the state iBoot
- * left them in; with no speaker link there is no bit clock, so they cannot play.
+ * The speakers are six SN012776 on i2c3, two woofers and a tweeter per side:
+ * the speaker system of the 14-inch M5 Pro (J714s, t6050-sn012776-speakers.dtsi),
+ * with the same addresses, names, slots and order. The ADT
+ * (/arm-io/i2c3/audio-speaker*) has left woofer 1 at 0x38, left woofer 2 at
+ * 0x39, the left tweeter at 0x3a, right woofer 1 at 0x3b, right woofer 2 at
+ * 0x3c and the right tweeter at 0x3d. Its speaker-config gives amp N playback
+ * slot N, voltage sense in slot 4N and current sense in 4N+2, in the order of
+ * the first amp's speakerN: left woofer 1, right woofer 1, left woofer 2,
+ * right woofer 2, left tweeter, right tweeter. All six share J813's shutdown
+ * line (AP pin 151, function-reset of the first) and fault interrupt (AP pin
+ * 150), and the ADT amp-tx-zd-config has J813's TX idle masks.
  */
 
 #include "t8142-j813-audio.dtsi"
 
 &aop_audio {
-	/* The microphone card's name: AppleJ704HPAI. */
+	/* The microphone card's id: AppleJ704Mic. */
 	apple,chassis-name = "J704";
 	apple,machine-kind = "MacBook Pro";
+	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
+	apple,speaker-amps = <6>;
 };
 
-/delete-node/ &speaker_left_woofer;
+/* J813 has its tweeters at 0x39 and 0x3c, where the J704 has woofers. */
 /delete-node/ &speaker_left_tweeter;
-/delete-node/ &speaker_right_woofer;
 /delete-node/ &speaker_right_tweeter;
-/* Nothing else is on the speakers' bus. */
-/delete-node/ &i2c3;
+
+/* Names as on the J714s; slots from ADT speaker-config. */
+&speaker_left_woofer {
+	sound-name-prefix = "Left Woofer 1";
+};
+
+&speaker_right_woofer {
+	sound-name-prefix = "Right Woofer 1";
+};
+
+&i2c3 {
+	speaker_left_woofer_2: codec@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		ti,imon-slot-no = <10>;
+		ti,vmon-slot-no = <8>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_tweeter_j704: codec@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		ti,imon-slot-no = <18>;
+		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woofer_2: codec@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		ti,imon-slot-no = <14>;
+		ti,vmon-slot-no = <12>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_tweeter_j704: codec@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		shutdown-gpios = <&pinctrl_ap 151 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		ti,imon-slot-no = <22>;
+		ti,vmon-slot-no = <20>;
+		ti,bclk-ratio = <250>;
+	};
+};
 
 / {
 	sound {
 		compatible = "apple,j704-macaudio", "apple,macaudio";
 		model = "MacBook Pro J704";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-		/delete-node/ dai-link@1;
+		dai-link@1 {
+			reg = <1>;
+			/*
+			 * ADT speaker-config order: macaudio gives codec k playback
+			 * slot k (left in 0, 2, 4; right in 1, 3, 5) as macOS does.
+			 * The TX idle masks are J813's (ADT amp-tx-zd-config rows 0
+			 * and 1 are the same words).
+			 */
+			codec {
+				sound-dai = <&speaker_left_woofer>, <&speaker_right_woofer>,
+					    <&speaker_left_woofer_2>, <&speaker_right_woofer_2>,
+					    <&speaker_left_tweeter_j704>,
+					    <&speaker_right_tweeter_j704>;
+			};
+		};
 	};
 };
