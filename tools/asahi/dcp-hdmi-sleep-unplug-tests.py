@@ -6,8 +6,10 @@ A DCP whose firmware runs through a sleep keeps an attached HDMI display's
 link (dcp_platform_suspend()), so the display lights again on wake. Its HPD
 IRQ is masked through the sleep, so a display unplugged during it makes no
 edge anyone sees: dcp_hdmi_unplugged_in_sleep() releases it on resume, before
-the IRQ comes back. A T6030 native output still releases the link at suspend,
-because its resume sets the PHY and crossbar up again.
+the IRQ comes back, when the firmware runs: not after a 13.5 firmware that
+dcp_sleep_13_5_start() left stopped, which nothing may call. A T6030 native
+output still releases the link at suspend, because its resume sets the PHY
+and crossbar up again.
 
 The fixture compiles the HDMI block of dcp_platform_suspend() and the
 fabric's dcp_hdmi_release_unplugged_locked(), dcp_hdmi_suspend() and
@@ -27,7 +29,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DCP = 'drivers/gpu/drm/apple/dcp.c'
 FABRIC = 'drivers/gpu/drm/apple/dcp-fabric.c'
-RESUME_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'
+# Only for a firmware that runs after the resume: the release talks to it.
+RESUME_CALL = '\tif (dcp->hdmi_hpd_irq && fw_runs)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'
+UNGATED_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'
+# A restart of the 13.5 firmware jumps to the release with its firmware running.
+FW_RUNS_INIT = '\tbool fw_runs = true;\n'
+FW_RUNS_SET = '\tfw_runs = dcp_sleep_13_5_start(dcp);\n'
 
 # (target, old, new) where target is 'dcp', 'release', 'suspend', or 'resume'
 MUTATIONS = {
@@ -69,6 +76,12 @@ MUTATIONS = {
                                ''),
     # Never look for an unplug after the sleep.
     'no-resume-check': ('dcp', RESUME_CALL, ''),
+    # Release through a 13.5 firmware that did not start again (marked crashed).
+    'release-without-fw': ('dcp', RESUME_CALL, UNGATED_CALL),
+    # Skip the release after a 13.5 restart, whose firmware runs.
+    'no-release-after-restart': ('dcp', FW_RUNS_INIT, '\tbool fw_runs = false;\n'),
+    # Release whether or not the 13.5 firmware started again.
+    'ignore-fw-start': ('dcp', FW_RUNS_SET, '\t(void)dcp_sleep_13_5_start(dcp);\n'),
     # Never release an unplugged or native HDMI link at suspend.
     'no-suspend-check': ('dcp', '\t\tdcp_hdmi_suspend(dcp);\n', ''),
     # Leave a stale DPTX link connected when HPD is low without a DRM connector.
@@ -296,6 +309,12 @@ def main():
     if RESUME_CALL not in resume or \
        resume.index(RESUME_CALL) > resume.index('dcp_fabric_run_resume(&dcp_resume_ops, dcp)'):
         print('FAIL line 0 (resume: no unplugged-in-sleep release before the HPD IRQ comes back)')
+        sys.exit(1)
+    # fw_runs is true unless dcp_sleep_13_5_start() left the firmware stopped, also on
+    # the 13.5 restart's jump to the release; the release reads it after the start.
+    if resume.count(FW_RUNS_INIT) != 1 or resume.count(FW_RUNS_SET) != 1 or \
+       resume.index(FW_RUNS_SET) > resume.index(RESUME_CALL):
+        print('FAIL line 0 (resume: the release does not follow whether the 13.5 firmware runs)')
         sys.exit(1)
 
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
