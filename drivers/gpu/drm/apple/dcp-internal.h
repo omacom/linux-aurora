@@ -500,8 +500,9 @@ struct apple_dcp_hw_data {
 	bool s2r;
 	bool s2r_ext;
 	/*
-	 * Firmware 13.5: a firmware-driven sleep takes the internal processor's power. It is
-	 * stopped before the sleep and booted from scratch after it, see dcp_sleep_13_5_stop().
+	 * Firmware 13.5: a firmware-driven sleep takes the processor's power (on T6000 the
+	 * external ones' too). It is stopped before the sleep and booted from scratch after
+	 * it, see dcp_sleep_13_5_stop().
 	 */
 	bool sleep_13_5;
 	/* The DP-to-HDMI converter of this output is powered down for a firmware-driven sleep. */
@@ -1508,6 +1509,8 @@ struct apple_dcp {
 	bool sleep_cold_stopped;
 	/* The internal 13.5 firmware idled and stopped for a deep sleep: warm-restarted at resume. */
 	bool s2r_13_5_stopped;
+	/* hw.sleep_13_5 on an external processor: its link was released and its route parked. */
+	bool sleep_13_5_ext_released;
 	/* The 13.5 link sleep's answer; outlives a timed-out wait (a late ACK). */
 	struct completion s2r_13_5_a500_done;
 	/* The sleep engine stops it after its last refusal, see dcp_commit_stop_arm(). */

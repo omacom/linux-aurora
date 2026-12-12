@@ -781,7 +781,9 @@ ASAHI_TESTS = {
                                      'suspend-ignore-borrowed', 'no-fabric',
                                      'no-native-unplug-fabric', 'native-unplug-gpio-error',
                                      'no-fabric-lock', 'no-suspend-fabric-lock',
-                                     'no-resume-check', 'no-suspend-check',
+                                     'no-resume-check', 'release-without-fw',
+                                     'no-release-after-restart', 'ignore-fw-start',
+                                     'no-suspend-check',
                                      'no-stale-dptx-release'), []),
     # Non-retained firmware-27 s2r_ext link withdrawal before deep sleep.
     'dcp-s2r-ext-disconnect-tests.py': [([], PASS)]
