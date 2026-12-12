@@ -304,7 +304,7 @@ note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989
 
 [[carry]]
 pr = "aurora-silicon/linux#5628"
-commit = "c5b0579202cf1f987cac39bde9458ac92f130f5a"
+commit = "0fe8d4c3710707e6b13388f41ebdbedb06023655"
 commits = [
   "13264c04c5b851ced7db9a7743764d33027b05b0",
   "43a92001ee003a91e7d8f9ae82b59d9f2cb504b5",
@@ -312,6 +312,7 @@ commits = [
   "167eea2fc64e3850cb9dde14e79d95e52cef0bf9",
   "a2c1784420f2a4f3b55ec109ea919326346bbfa8",
   "c5b0579202cf1f987cac39bde9458ac92f130f5a",
+  "0fe8d4c3710707e6b13388f41ebdbedb06023655",
 ]
-why = "Improve sequential I/O on software-encrypted AES-XTS volumes through batched ARM64 crypto and worker placement on heterogeneous CPUs."
-note = "Six upstream commits at c5b0579202cf. The 7.3.0-11 replay is b843bbf6a372. Standalone carry. Pending omacom/linux-aurora#622, #624 and #650 overlap in drivers/md/dm-crypt.c and require reconciliation before combining."
+why = "Batch ARM64 AES-XTS and place eligible bulk reads on performance cores. Keep queued writes on the reclaim-capable crypto workqueue."
+note = "Seven upstream commits through 0fe8d4c37107. Earlier six-commit throughput results predate the queued-write change. Pending omacom/linux-aurora#622, #624 and #650 overlap in drivers/md/dm-crypt.c and require reconciliation before combining."
