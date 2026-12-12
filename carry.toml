@@ -301,3 +301,18 @@ commit = "bbbfc7960831c16ad5654ce5c406452360c1e6ba"
 commits = ["8833c907d6b35c451ed0e22b4311ea527d6f663e", "3001857af6da4cd64c5e4f4a504d98cd777064f2", "bbbfc7960831c16ad5654ce5c406452360c1e6ba"]
 why = "Apple NVMe (M1/M2/M3/M4 Pro ANS): send every flush to the drive (flush_interval default 0, no deferred acked-but-unsent flushes) and treat FUA as not durable on every ANS (NVME_QUIRK_BROKEN_FUA in the common quirk set), so a hard reset no longer loses writes that fsync had already confirmed or corrupts btrfs roots (aurora-silicon/linux#4469)"
 note = "4a42f3105002 cherry-pick of merged upstream PR aurora-silicon/linux#2989 (merge cc22dab9ed31, head bbbfc7960831, tag carry-input/2989-bbbfc7960831): the three non-merge fix commits only, skipping forward-merge 43da713b1d61; applies cleanly onto carry/aurora-7.3.0-10 (981d03b3f090) -> carry/aurora-7.3.0-11 (1a7ab9adbe32) touching only drivers/nvme/host/apple.c and drivers/nvme/host/apple-m5-sleep.h; retires automatically on the intake sync that includes #2989's merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#5721"
+commit = "6693d3ab9fea6b85963e5df2028dcf149ffef53a"
+commits = ["6693d3ab9fea6b85963e5df2028dcf149ffef53a"]
+why = "External HDMI 2.0 HDR (all Apple Silicon Macs): fall back to 12-bit YCbCr 4:2:2 HDMI PQ when no <= max_bpc mode exists and Wayland compositors cap max_bpc at 10 (or 11), keeping SDR, HLG, DisplayPort/generic 4:2:2, and max_bpc < 10 strictly capped"
+note = "applies cleanly onto carry/aurora-7.3.0-14 (post-#660 intake c0f2c875bcdd); retires automatically on the intake sync that includes #5721's merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#5748"
+commit = "20f21044bae85b33b704b83bbefee9edd25e43f3"
+commits = ["26c2b3e77563708edbc98693772350351d10778c", "318ab8f8b134a271aa451f12fa58d17f8f37417c", "20f21044bae85b33b704b83bbefee9edd25e43f3"]
+deps = ["aurora-silicon/linux#5675"]
+why = "M1 Pro / M1 Max / M2 Pro / M2 Max XDR MacBook Pros (DCP firmware 13.5): enable internal panel EDR (PQ + BT.2020) via binary64 swap EDR fields and inline non-blocking ColorManager block 0x33/0x32 sync with SDR restore"
+note = "requires post-#660 intake (carry/aurora-7.3.0-14) plus aurora-silicon/linux#5675; retires automatically on the intake sync that includes #5748's merge"
