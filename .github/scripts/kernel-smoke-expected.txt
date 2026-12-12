@@ -24,7 +24,6 @@ fail snd-soc-uda1342 its I2C driver name "uda1342" is already taken by the media
 fail nhc_ghc_*       6LoWPAN GHC compression claims the NHC IDs of the plain nhc_* modules loaded before it
 warn serial_ir       PC serial-port IR receiver requests a fixed legacy IRQ the virt machine does not have
 warn snd-mtpav       PC parallel-port MIDI driver requests a fixed legacy IRQ the virt machine does not have
-fail ubifs           init cannot get the zstd compressor (-ENOENT) in this initramfs; not yet triaged
 kunit arm-smmu-v3-kunit-test   arm_smmu_v3_invs_test trips UBSAN array-index-out-of-bounds in arm-smmu-v3.c; not yet triaged
 kunit amdv1_iommu_test         test_map_simple secondary page-table accounting mismatch; not yet triaged
 kunit amdgpu_dm_hdcp           dm_test_event_cpirq_schedules_property_validate fails; not yet triaged

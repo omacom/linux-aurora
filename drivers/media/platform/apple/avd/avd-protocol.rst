@@ -130,8 +130,9 @@ probability dependency is removed by choosing another engine.
 VP9 retains its two banks and producer-side backward-adaptation barrier from
 the VP-DONE implementation. Its tagged VP callback remains separate from full
 PP retirement. AV1 publishes per-bank coherent CDF output after its tagged VP callback,
-while updated segmentation maps and reference motion fields retain their PP
-barriers. Only PP retirement releases banks and saves CDFs into CAPTURE tails.
+and a reference motion field is consumed after the producer's VP DONE, since VP
+writes it. Updated segmentation maps retain their PP barriers. Only PP
+retirement releases banks and saves CDFs into CAPTURE tails.
 See tests/README.rst for the dependency matrix and hardware qualification limit.
 
 Pool counts live in the firmware image, not an additional host SoC table.

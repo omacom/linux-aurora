@@ -30,8 +30,10 @@ use detector::Detector;
 const POLL_MS: i64 = 2;
 #[cfg(CONFIG_CPU_FREQ)]
 const FLOOR_PERCENT: u64 = 100;
-const WAIT_UTIL_MIN: u32 = 512;
-const WAIT_HINT_MS: u32 = 8;
+/// Strictly above M3 Max T6031 E-core cpu_capacity=550 so util_fits_cpu() steers active
+/// waiters onto P-cores (cpu_capacity=1024).
+const WAIT_UTIL_MIN: u32 = 768;
+const WAIT_HINT_MS: u32 = 20;
 #[cfg(CONFIG_CPU_FREQ)]
 const MAX_POLICIES: usize = 8;
 
@@ -353,10 +355,18 @@ impl Feed {
         }
     }
 
+    /// Temporary capacity hint for blocking syncobj waits on active GPU streams.
+    ///
+    /// Host-refill-bound streams (`wanted`) require an applied cpufreq floor,
+    /// while GPU-bound streams (`bound`) return the hint without raising the
+    /// cpufreq floor so EAS keeps the waiter on a P-core across long passes.
     pub(crate) fn wait_hint(&self) -> Option<(u32, u32)> {
-        if cfg!(CONFIG_UCLAMP_TASK)
-            && self.detector.wanted(Self::now())
-            && self.applied.load(Ordering::Relaxed)
+        if !cfg!(CONFIG_UCLAMP_TASK) {
+            return None;
+        }
+        let now = Self::now();
+        if (self.detector.wanted(now) && self.applied.load(Ordering::Relaxed))
+            || self.detector.bound(now)
         {
             Some((WAIT_UTIL_MIN, WAIT_HINT_MS))
         } else {

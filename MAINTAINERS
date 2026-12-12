@@ -2057,12 +2057,23 @@ M:	Janne Grunau <j@jannau.net>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
+F:	Documentation/ABI/testing/sysfs-class-drm-apple-cutout
+F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
 F:	drivers/gpu/drm/apple/
 F:	drivers/gpu/drm/apple/dcp-fabric*
+F:	drivers/soc/apple/panel-notch*
+F:	include/linux/soc/apple/panel-notch.h
+F:	tools/asahi/afk-compact-start-tests.py
+F:	tools/asahi/dcp-tunnel-prepare-tests.py
 F:	tools/testing/selftests/drivers/gpu/apple-afkv2/
 F:	tools/testing/selftests/drivers/gpu/apple-dcp/
+
+APPLE MTP TOUCH SCREEN (KIWI) DRIVER
+M:	Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
+S:	Maintained
+F:	drivers/hid/hid-apple-mtp-kiwi.c
 
 APPLE PCIE CONTROLLER DRIVER
 M:	Marc Zyngier <maz@kernel.org>
@@ -2083,6 +2094,7 @@ APPLE T8140 SOC AND J700 (MACBOOK NEO) SUPPORT
 M:	Ryan Murray <ryan@aurorasilicon.org>
 W:	https://aurora-silicon.github.io
 S:	Maintained
+F:	Documentation/ABI/testing/dev-aop-voicetrigger
 F:	Documentation/devicetree/bindings/cpu/apple,t8140-cpuidle.yaml
 F:	Documentation/devicetree/bindings/cpufreq/apple,cluster-cpufreq.yaml
 F:	Documentation/devicetree/bindings/dma/apple,t8140-pcie-bootstrap.yaml
@@ -2094,7 +2106,9 @@ F:	include/linux/mt7932.h
 F:	include/linux/soc/apple/pmp-report.h
 F:	Documentation/devicetree/bindings/chosen/apple,dcp-rtkit-quiesced.yaml
 F:	Documentation/devicetree/bindings/chosen/apple,dcp-rtkit-running.yaml
+F:	Documentation/devicetree/bindings/chosen/aura,hibernate.yaml
 F:	Documentation/devicetree/bindings/chosen/aurora,ctxr-exec-window.yaml
+F:	Documentation/devicetree/bindings/chosen/aurora,s2r-mailbox.yaml
 F:	Documentation/devicetree/bindings/display/apple,dcp.yaml
 F:	Documentation/devicetree/bindings/display/apple,display-subsystem.yaml
 F:	Documentation/devicetree/bindings/display/apple,t8140-display-power.yaml
@@ -2111,6 +2125,8 @@ F:	Documentation/devicetree/bindings/rtc/apple,j700-pmu-rtc.yaml
 F:	Documentation/devicetree/bindings/serial/apple,dockchannel-uart.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,dockchannel.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,rtk-helper-asc4.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6020-sleep.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6040-sleep.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6041-aop.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t8140-aop.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t8140-mcc.yaml
@@ -2129,20 +2145,26 @@ F:	arch/arm64/include/asm/apple-idle.h
 F:	arch/arm64/kernel/idle-apple.S
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-parser-test.c
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-protocol*
+F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
 F:	drivers/phy/apple/atc-j700-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
+F:	drivers/soc/apple/aop_voicetrigger.rs
+F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
+F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
 F:	drivers/tty/serial/apple_dockchannel*
+F:	include/linux/soc/apple/aura-hibernate.h
 F:	include/linux/soc/apple/pci-apple-piodma.h
 F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
 F:	tools/testing/apple/
 F:	tools/testing/kunit/configs/apple_firmware.config
@@ -2709,12 +2731,14 @@ F:	Documentation/devicetree/bindings/dma/apple,sio.yaml
 F:	Documentation/devicetree/bindings/sound/apple,*
 F:	Documentation/devicetree/bindings/sound/cirrus,cs42l84.yaml
 F:	Documentation/devicetree/bindings/sound/trivial-codec.yaml
+F:	Documentation/sound/soc/apple-microphones.rst
 F:	drivers/dma/apple-sio-msg-test.c
 F:	drivers/dma/apple-sio-probe-test.c
 F:	drivers/dma/apple-sio-probe-test.dtso
 F:	drivers/dma/apple-sio-t6030-test.dtso
 F:	drivers/dma/apple-sio-test.c
 F:	drivers/dma/apple-sio.c
+F:	drivers/dma/apple-sio.kunitconfig
 F:	include/linux/dma/apple-sio.h
 F:	sound/soc/apple/*
 F:	sound/soc/codecs/cs42l83-i2c.c
@@ -2791,6 +2815,7 @@ F:	tools/asahi/bcm4377-sleep-config-tests.*
 F:	drivers/clk/clk-apple-nco.c
 F:	drivers/cpufreq/apple-soc-cpufreq.c
 F:	drivers/dma/apple-admac.c
+F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
@@ -2807,12 +2832,16 @@ F:	drivers/iommu/apple-dart-power.h
 F:	drivers/iommu/apple-dart-sleep.c
 F:	drivers/iommu/apple-dart-test.c
 F:	drivers/iommu/apple-dart.c
+F:	drivers/iommu/apple-dart.kunitconfig
+F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc*.c
 F:	drivers/nfc/.kunitconfig
 F:	drivers/nfc/apple-stockholm*.c
+F:	drivers/nvme/host/apple-kunit.c
 F:	drivers/nvme/host/apple.c
+F:	drivers/nvme/host/apple.kunitconfig
 F:	drivers/nvmem/apple-efuses.c
 F:	drivers/nvmem/apple-spmi-nvmem-test.c
 F:	drivers/nvmem/apple-spmi-nvmem.c
@@ -2830,6 +2859,7 @@ F:	drivers/rtc/rtc-macsmc.c
 F:	drivers/soc/apple/*
 F:	tools/asahi/isp-preview-flow-tests.py
 F:	tools/asahi/isp-preview-tests.py
+F:	tools/asahi/isp-privacy-owner-tests.py
 F:	tools/asahi/m3-uapi-*
 F:	drivers/soc/apple/clpc.kunitconfig
 F:	tools/asahi/pmp-bootargs-tests.rs
@@ -2850,9 +2880,11 @@ F:	drivers/video/backlight/apple_dwi_bl.c
 F:	drivers/watchdog/apple_wdt.c
 F:	include/dt-bindings/interrupt-controller/apple-aic.h
 F:	include/dt-bindings/pinctrl/apple.h
+F:	include/linux/apple-touchid.h
 F:	include/linux/irqchip/irq-apple-aic.h
 F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
+F:	include/linux/phy/apple-t6040-cio.h
 F:	include/linux/soc/apple/*
 F:	include/uapi/drm/asahi_drm.h
 F:	include/uapi/linux/apple-sep.h
@@ -4612,6 +4644,7 @@ L:	linux-wireless@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/net/wireless/apple,centauri.yaml
 F:	Documentation/devicetree/bindings/net/bluetooth/apple,centauri.yaml
+F:	Documentation/networking/device_drivers/wifi/apple/
 F:	drivers/bluetooth/btcentauri.c
 F:	include/linux/apple-centauri.h
 F:	drivers/net/wireless/apple/

@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The K114c, K114s, K116c and K116s USB-C ports ATC1 (left-front) and ATC2 (right):
- * USB 2/3 and the PD controllers. A board file includes this after
- * t6050-peripherals.dtsi, which describes nub-spmi-a1 for these boards.
+ * The K114c, K114s, K116c and K116s USB-C ports: USB 2/3 and the PD controllers of ATC1
+ * (left-front) and ATC2 (right) here, and the left-back port ATC0 in t6050-atc0-enable.dtsi
+ * (included at the end). A board file includes this after t6050-peripherals.dtsi, which
+ * describes nub-spmi-a1 for these boards.
  *
  * From the boards' ADT, the same on all four:
- *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the boot link's debug port, not described)
+ *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c, port-number 1, acio-parent acio0
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a, port-number 2, acio-parent acio1
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c, port-number 3, acio-parent acio2
  *   hpm5 nub-spmi-a0 0x08 (MagSafe, not a USB-C connector)
- * The PD controllers are SN201202x. The USB4/Thunderbolt routers (acio1, acio2) and the
- * DisplayPort routes are not described here; the PHYs run in USB mode. The combo PHY driver
- * leaves ATC0 alone on purpose (apple,port-index 0).
+ * The PD controllers are SN201202x. The ATC0 router (acio0) is in t6050-atc0-enable.dtsi;
+ * the K114c and K114s describe the ATC1 and ATC2 routers in t6050-k114-usb.dtsi. The
+ * DisplayPort routes are the boot loader's (t6050-k114-k116-display.dtsi).
  *
- * The boot loader fills the PHYs' tunables from the ADT through the atcphy aliases.
+ * The boot loader fills the PHYs' tunables from the ADT.
  */
 / {
 	aliases {
@@ -30,7 +31,7 @@
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
 
-		connector {
+		typec1: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Left-front";
 			power-role = "dual";
@@ -196,3 +197,5 @@
 	apple,firmware-owned;
 	status = "okay";
 };
+
+#include "t6050-atc0-enable.dtsi"

@@ -23,6 +23,7 @@
 #include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 
 #include <kunit/visibility.h>
@@ -280,6 +281,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  * @fourcc: V4L2 pixel format
  * @rgb: R'G'B' (else Y'CbCr or grey)
  * @grey: luma only
+ * @lossless: Apple lossless compressed 4:2:0 tile layout
  * @sub: chroma subsampling code (0 4:4:4, 1 4:2:2, 3 4:2:0)
  * @code: memory format code of plane 0 and of the chroma plane
  * @swizzle: component order (0 identity, else CbCr)
@@ -289,7 +291,7 @@ static const u32 msr23_dither[16] = { 0, 2, 0, 2, 3, 1, 3, 1, 0, 2, 0, 2, 3, 1, 
  */
 struct msr23_fmt {
 	u32 fourcc;
-	bool rgb, grey;
+	bool rgb, grey, lossless;
 	u8 sub;
 	u8 code[2];
 	u8 swizzle, hs, vs;
@@ -306,6 +308,8 @@ static const struct msr23_fmt msr23_fmts[] = {
 	{ V4L2_PIX_FMT_P010, .sub = 3, .code = { 2, 0x12 }, .swizzle = 2, .hs = 2, .vs = 2,
 	  .bits = { 10, 10, 10, 0 } },
 	{ V4L2_PIX_FMT_GREY, .grey = true, .code = { 1 }, .swizzle = 2 },
+	{ V4L2_PIX_FMT_APPLE_L8V0, .sub = 3, .code = { 0x78, 0x46 }, .swizzle = 2,
+	  .hs = 2, .vs = 2, .lossless = true },
 };
 
 static const struct msr23_fmt *msr23_fmt(u32 fourcc)
@@ -349,6 +353,11 @@ static void msr23_side(u32 *img, const struct msr23_pic *p, const struct v4l2_re
 
 	for (i = 0; i < 2; i++)
 		W(img, b + 4 + 4 * i, (dst ? 0x8000 : 0) | f->code[i]);
+	if (f->lossless) {
+		W(img, b + 0xc, (dst ? 0x8000 : 0) | 0x40);
+		if (!dst)
+			W(img, b + 0x10, 0x40);
+	}
 	W(img, b + so, p->stride[0]);
 	W(img, b + so + 4, chroma ? p->stride[1] : 0);
 	W(img, b + wo, r->width);
@@ -471,20 +480,50 @@ static int msr23_matrix(u32 *img, const struct msr23_job *job, bool to_yuv, bool
 	return 0;
 }
 
+static u32 msr23_ybpp(const struct msr23_fmt *f)
+{
+	return f->rgb ? 4 : msr23_bits(f, 0) > 8 ? 2 : 1;
+}
+
+static bool msr23_strides_ok(const struct msr23_pic *p, const struct msr23_fmt *f)
+{
+	u32 ybpp = msr23_ybpp(f);
+	u32 plane_bytes;
+
+	if (f->lossless) {
+		struct asc_lossless_geom g;
+
+		asc_lossless_geom(p->width, p->height, &g);
+		return p->stride[0] == g.y_pitch && p->stride[1] == g.c_pitch;
+	}
+	if (p->stride[0] < p->width * ybpp ||
+	    check_mul_overflow(p->height, p->stride[0], &plane_bytes))
+		return false;
+	if (!f->rgb && !f->grey) {
+		u32 min_cstride = (p->width / f->hs) * 2 * ybpp;
+
+		if (p->stride[1] < min_cstride ||
+		    check_mul_overflow(p->height / f->vs, p->stride[1], &plane_bytes))
+			return false;
+	}
+	return true;
+}
+
 static bool msr23_size_ok(const struct msr23_pic *p)
 {
 	return !((p->width | p->height) & 1) && min(p->width, p->height) >= MSR23_MIN_SIZE &&
-	       p->width <= MSR23_MAX_WIDTH && (u64)p->width * p->height <= MSR23_MAX_PIXELS;
+	       max(p->width, p->height) <= MSR23_MAX_WIDTH &&
+	       (u64)p->width * p->height <= MSR23_MAX_PIXELS;
 }
 
-/* A job's crop or compose rectangle: all of the picture when its width is 0. */
+/* A job's crop or compose rectangle: all of the picture when all fields are 0. */
 static void msr23_region(const struct msr23_pic *p, const struct v4l2_rect *r,
 			 struct v4l2_rect *out)
 {
-	if (r->width)
-		*out = *r;
-	else
+	if (!r->left && !r->top && !r->width && !r->height)
 		*out = (struct v4l2_rect){ 0, 0, p->width, p->height };
+	else
+		*out = *r;
 }
 
 /* Even, at least the minimum size, and inside the picture. */
@@ -536,12 +575,20 @@ static void msr23_turned(const struct msr23_job *job, const struct v4l2_rect *c,
  */
 int msr23_check(const struct msr23_job *job)
 {
-	const struct msr23_pic *sp = &job->src, *dp = &job->dst;
-	const struct msr23_fmt *s = msr23_fmt(sp->fourcc), *d = msr23_fmt(dp->fourcc);
+	const struct msr23_pic *sp, *dp;
+	const struct msr23_fmt *s, *d;
 	struct v4l2_rect c, o;
 	u32 sw, sh, dw, dh;
 
-	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey)
+	if (!job)
+		return -EINVAL;
+	sp = &job->src;
+	dp = &job->dst;
+	s = msr23_fmt(sp->fourcc);
+	d = msr23_fmt(dp->fourcc);
+
+	if (!s || !d || !msr23_size_ok(sp) || !msr23_size_ok(dp) || s->grey != d->grey ||
+	    !msr23_strides_ok(sp, s) || !msr23_strides_ok(dp, d))
 		return -EINVAL;
 	if (job->rotate % 90 || job->rotate > 270)
 		return -EINVAL;
@@ -551,6 +598,10 @@ int msr23_check(const struct msr23_job *job)
 	msr23_region(sp, &job->crop, &c);
 	msr23_region(dp, &job->compose, &o);
 	if (!msr23_region_ok(sp, &c) || !msr23_region_ok(dp, &o))
+		return -EINVAL;
+	/* Compressed tiles cannot be addressed at an arbitrary pixel compose offset. */
+	if (d->lossless &&
+	    (o.left || o.top || o.width != dp->width || o.height != dp->height))
 		return -EINVAL;
 	msr23_turned(job, &c, &sw, &sh);
 	dw = o.width;
@@ -565,6 +616,15 @@ int msr23_check(const struct msr23_job *job)
 	if (s->rgb != d->rgb && sw == dw && sh == dh && !(job->rotate % 180) &&
 	    (msr23_orient(job) & 0x70))
 		return -EINVAL;
+	if (s->rgb != d->rgb) {
+		struct asc_csc csc;
+
+		if (asc_csc_compute(job->enc,
+				    job->full ? V4L2_QUANTIZATION_FULL_RANGE :
+				    V4L2_QUANTIZATION_LIM_RANGE,
+				    !s->rgb, &csc))
+			return -EINVAL;
+	}
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_check);
@@ -582,8 +642,8 @@ EXPORT_SYMBOL_IF_KUNIT(msr23_check);
  */
 int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 {
-	const struct msr23_pic *sp = &job->src, *dp = &job->dst;
-	const struct msr23_fmt *s = msr23_fmt(sp->fourcc), *d = msr23_fmt(dp->fourcc);
+	const struct msr23_pic *sp, *dp;
+	const struct msr23_fmt *s, *d;
 	struct v4l2_rect c, o, whole;
 	struct msr23_pic sub;
 	u32 sw, sh, dw, dh, ybpp;
@@ -593,9 +653,15 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	unsigned int i;
 	int ret;
 
+	if (!job || !img || !out)
+		return -EINVAL;
 	ret = msr23_check(job);
 	if (ret)
 		return ret;
+	sp = &job->src;
+	dp = &job->dst;
+	s = msr23_fmt(sp->fourcc);
+	d = msr23_fmt(dp->fourcc);
 	/*
 	 * The source is read rotated: from the reader on, the pipe (scaler,
 	 * window) works in the destination's orientation.
@@ -655,10 +721,16 @@ int msr23_build(const struct msr23_job *job, u32 *img, struct msr23_built *out)
 	sub.height = o.height;
 	whole = (struct v4l2_rect){ 0, 0, o.width, o.height };
 	msr23_side(img, &sub, &whole, d, true);
-	ybpp = d->rgb ? 4 : msr23_bits(d, 0) > 8 ? 2 : 1;
-	out->dst_off[0] = (u32)o.top * dp->stride[0] + (u32)o.left * ybpp;
-	out->dst_off[1] = d->rgb || d->grey ? 0 :
-			  (u32)o.top / d->vs * dp->stride[1] + (u32)o.left / d->hs * 2 * ybpp;
+	ybpp = msr23_ybpp(d);
+	if (d->lossless) {
+		out->dst_off[0] = 0;
+		out->dst_off[1] = 0;
+	} else {
+		out->dst_off[0] = (u32)o.top * dp->stride[0] + (u32)o.left * ybpp;
+		out->dst_off[1] = d->rgb || d->grey ? 0 :
+				  (u32)o.top / d->vs * dp->stride[1] +
+				  (u32)o.left / d->hs * 2 * ybpp;
+	}
 
 	ret = msr23_axis(img, sh, dh, false, yuv_src);
 	if (!ret)

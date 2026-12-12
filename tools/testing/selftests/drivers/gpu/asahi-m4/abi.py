@@ -106,11 +106,15 @@ def c_layout(header, bindings, output, tag):
              '#include ' + json.dumps(str(header)), 'int main(void) {']
     if capacity_tail:
         lines[3:3] = [
-            '_Static_assert(sizeof(struct drm_asahi_params_global) == 616, "capacity reply size");',
+            '_Static_assert(sizeof(struct drm_asahi_params_global) == 624, "capacity reply size");',
             '_Static_assert(offsetof(struct drm_asahi_params_global, memory_limit) == 600, "capacity prefix");',
             '_Static_assert(offsetof(struct drm_asahi_params_global, client_memory_limit) == 608, "client capacity offset");',
             '_Static_assert(sizeof(((struct drm_asahi_params_global *)0)->memory_limit) == 8, "capacity width");',
             '_Static_assert(sizeof(((struct drm_asahi_params_global *)0)->client_memory_limit) == 8, "client capacity width");',
+            '_Static_assert(offsetof(struct drm_asahi_params_global, max_mesh_workgroups) == 616, "mesh workgroup bound offset");',
+            '_Static_assert(sizeof(((struct drm_asahi_params_global *)0)->max_mesh_workgroups) == 4, "mesh workgroup bound width");',
+            '_Static_assert(offsetof(struct drm_asahi_params_global, pad) == 620, "params pad offset");',
+            '_Static_assert(sizeof(((struct drm_asahi_params_global *)0)->pad) == 4, "params pad width");',
         ]
     if queue_tail:
         lines[3:3] = [

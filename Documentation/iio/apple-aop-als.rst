@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 Apple AOP ambient light reporting
-================================
+=================================
 
 The ALS driver consumes the payload of EPIC fake-HID reports, after the AOP
 transport has removed the EPIC headers. These offsets do not describe macOS

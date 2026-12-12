@@ -7,6 +7,7 @@
  * This includes the lid open/close and power button notifications.
  */
 
+#include <linux/apple-touchid.h>
 #include <linux/device.h>
 #include <linux/input.h>
 #include <linux/mfd/core.h>
@@ -37,6 +38,11 @@ MODULE_PARM_DESC(lid_wake_settle_ms,
  * @lid_settle_ms: Early lid-open confirmation window for affected boards
  * @wakeup_mode: Power/lid events are wake events during system sleep
  * @lid_held: A lid-open report was held until a full resume
+ * @power_wake_held: A waking power/Touch ID press was consumed during sleep;
+ *                   suppress its matching post-resume release
+ * @touchid_dropped: A power/Touch ID press came in while Touch ID was reading
+ *                   and was dropped; drop its release too
+ * @wake_end_ns: CLOCK_MONOTONIC timestamp when wakeup_mode last closed
  * @sleep_start: CLOCK_BOOTTIME at the start of the current sleep attempt
  * @dark: A dark wake must recheck the lid before sleeping again
  */
@@ -47,9 +53,16 @@ struct macsmc_input {
 	struct notifier_block nb;
 	struct notifier_block pm_nb;
 	unsigned int lid_settle_ms;
-	struct mutex lid_lock; /* protects wakeup_mode, lid_held, sleep_start and dark */
+	/*
+	 * protects wakeup_mode, lid_held, power_wake_held, touchid_dropped,
+	 * wake_end_ns, sleep_start and dark
+	 */
+	struct mutex lid_lock;
 	bool wakeup_mode;
 	bool lid_held;
+	bool power_wake_held;
+	bool touchid_dropped;
+	u64 wake_end_ns;
 	ktime_t sleep_start;
 	bool dark;
 };
@@ -62,26 +75,81 @@ struct macsmc_input {
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
 
-static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long event)
+static bool macsmc_input_is_wake_event(struct macsmc_input *smcin,
+				       const u64 *received_ns)
 {
-	bool wakeup_mode = READ_ONCE(smcin->wakeup_mode);
+	lockdep_assert_held(&smcin->lid_lock);
+
+	if (smcin->wakeup_mode)
+		return true;
+
+	/*
+	 * RTKit captures a CLOCK_MONOTONIC receive timestamp in mailbox RX
+	 * before deferring notifications to its worker (or passes 0 for
+	 * sleep-buffered notifications). Classify a notification that arrived
+	 * before wakeup_mode closed as part of the wake even if the worker
+	 * dispatched it after pm_complete().
+	 */
+	return received_ns && smcin->wake_end_ns &&
+	       *received_ns <= smcin->wake_end_ns;
+}
+
+static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long event,
+				      const u64 *received_ns)
+{
 	u8 button = (event >> 8) & 0xff;
 	u8 state = !!(event & 0xff);
 
 	switch (button) {
 	case BTN_POWER:
-	case BTN_TOUCHID:
-		pm_wakeup_dev_event(smcin->dev, 0, (wakeup_mode && state));
-		/*
-		 * Suppress KEY_POWER reports when suspended to avoid powering down
-		 * immediately after waking from s2idle.
-		 * */
-		if (wakeup_mode)
+	case BTN_TOUCHID: {
+		guard(mutex)(&smcin->lid_lock);
+
+		if (macsmc_input_is_wake_event(smcin, received_ns)) {
+			pm_wakeup_dev_event(smcin->dev, 0, state);
+			/*
+			 * Suppress KEY_POWER reports when suspended (or queued
+			 * before resume finished) to avoid powering down
+			 * immediately after waking from s2idle, and remember a
+			 * held wake press so its post-resume release is
+			 * consumed too.
+			 */
+			smcin->power_wake_held = state;
 			return;
+		}
+
+		if (smcin->power_wake_held) {
+			smcin->power_wake_held = false;
+			if (!state)
+				return;
+		}
+
+		pm_wakeup_dev_event(smcin->dev, 0, false);
+
+		/*
+		 * The Touch ID sensor is the power key's cap: like macOS,
+		 * ignore a press while it reads or just after, and that
+		 * press's release. A reported press always gets its release,
+		 * so the key is never left down.
+		 */
+		if (state) {
+			u64 at = received_ns && *received_ns ? *received_ns : ktime_get_ns();
+
+			smcin->touchid_dropped = apple_touchid_busy(at);
+			if (smcin->touchid_dropped) {
+				dev_info_ratelimited(smcin->dev,
+						     "power key pressed while Touch ID reads: ignored\n");
+				return;
+			}
+		} else if (smcin->touchid_dropped) {
+			smcin->touchid_dropped = false;
+			return;
+		}
 
 		input_report_key(smcin->input, KEY_POWER, state);
 		input_sync(smcin->input);
 		break;
+	}
 	case BTN_POWER_HELD_SHORT: /* power button held down; ignore */
 		break;
 	case BTN_POWER_HELD_LONG:
@@ -172,7 +240,7 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 
 	switch (type) {
 	case SMC_EV_BTN:
-		macsmc_input_event_button(smcin, event);
+		macsmc_input_event_button(smcin, event, data);
 		return NOTIFY_OK;
 	case SMC_EV_LID:
 		macsmc_input_event_lid(smcin, event);
@@ -196,11 +264,16 @@ static int macsmc_input_pm_notify(struct notifier_block *nb, unsigned long actio
 	if (action == PM_SUSPEND_PREPARE) {
 		smcin->sleep_start = ktime_get_boottime();
 		smcin->lid_held = false;
+		smcin->power_wake_held = false;
+		smcin->wake_end_ns = 0;
 		WRITE_ONCE(smcin->wakeup_mode, true);
 	} else if (action == PM_POST_SUSPEND) {
 		u8 val;
 
-		WRITE_ONCE(smcin->wakeup_mode, false);
+		if (smcin->wakeup_mode) {
+			smcin->wake_end_ns = ktime_get_ns();
+			WRITE_ONCE(smcin->wakeup_mode, false);
+		}
 		smcin->dark = false;
 		smcin->lid_held = false;
 		/* A suspend that ended before .prepare held its lid events back too. */
@@ -339,6 +412,10 @@ static int macsmc_input_pm_prepare(struct device *dev)
 	guard(mutex)(&smcin->lid_lock);
 	smcin->sleep_start = ktime_get_boottime();
 	smcin->lid_held = false;
+	if (!smcin->wakeup_mode) {
+		smcin->power_wake_held = false;
+		smcin->wake_end_ns = 0;
+	}
 	WRITE_ONCE(smcin->wakeup_mode, true);
 	/* A lid opened as the dark wake ended may have sent its event already. */
 	if (smcin->dark) {
@@ -365,7 +442,10 @@ static void macsmc_input_pm_complete(struct device *dev)
 		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 || lid;
 		return;
 	}
-	WRITE_ONCE(smcin->wakeup_mode, false);
+	if (smcin->wakeup_mode) {
+		smcin->wake_end_ns = ktime_get_ns();
+		WRITE_ONCE(smcin->wakeup_mode, false);
+	}
 	held = smcin->lid_held;
 	smcin->lid_held = false;
 

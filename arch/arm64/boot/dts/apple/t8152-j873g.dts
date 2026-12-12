@@ -8,6 +8,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -26,6 +27,10 @@
 
 	aliases {
 		serial0 = &dockchannel;
+		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
+		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
+		sio = &sio;
 	};
 
 	chosen {
@@ -413,11 +418,15 @@
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 0: EACC. */
+			apple,fast-die-effort = <&pmp_report 0>;
 		};
 		m6_pm_cpufreq: performance-controller@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 1: PACC_ANE. */
+			apple,fast-die-effort = <&pmp_report 1>;
 		};
 
 		/*
@@ -429,21 +438,39 @@
 		nub_spmi0: spmi@308714000 {
 			/*
 			 * Gen 4: FIFO registers at 0x200 (the block is 0x4000
-			 * long); polled, so no interrupts are described yet.
+			 * long); AIC IRQ 675 per the J873g ADT.
 			 */
 			compatible = "apple,t8152-spmi", "apple,t8142-spmi";
 			reg = <0x3 0x08714000 0x0 0x4000>;
 			#address-cells = <2>;
 			#size-cells = <0>;
+			#interrupt-cells = <2>;
+			interrupt-controller;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 675 IRQ_TYPE_LEVEL_HIGH>;
 
 			pmic@e {
 				compatible = "apple,woodcote-pmic", "apple,spmi-nvmem";
 				reg = <0xe SPMI_USID>;
 
+				pmu_rtc: rtc {
+					compatible = "apple,t8152-pmu-rtc", "apple,t6041-pmu-rtc";
+					interrupt-parent = <&nub_spmi0>;
+					interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+					wakeup-source;
+				};
+
 				nvmem-layout {
 					compatible = "fixed-layout";
 					#address-cells = <1>;
 					#size-cells = <1>;
+
+					/* ADT info-rtc_scrpad: 48-bit offset in 32768 Hz ticks. */
+					rtc_offset: rtc-offset@2100 {
+						reg = <0x2100 0x6>;
+					};
 
 					boot_stage: boot-stage@f801 {
 						reg = <0xf801 0x1>;
@@ -501,16 +528,42 @@
 						   "boot_error_count", "panic_count";
 			};
 
+			rtc {
+				compatible = "apple,smc-rtc";
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+			};
+
+			/*
+			 * pcIO outputs:
+			 *  0: Stockholm NFC VEN enable (ADT stockholm
+			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 */
+			smc_pcio: gpio {
+				compatible = "apple,smc-pcio-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+			};
+
 			m6_smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
 
+				/*
+				 * In automatic mode the SMC holds this fan at its F0Mn
+				 * minimum, even at 93 C under sustained full load
+				 * (t8152-j873-thermal.dtsi). It accepts a manual speed
+				 * from userspace and returns the fan to firmware control
+				 * when the request is dropped.
+				 */
 				fan-F0Ac {
 					apple,key-id = "F0Ac";
 					apple,fan-minimum = "F0Mn";
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
+					apple,fan-manual-control;
 					label = "Fan";
 				};
 			};
@@ -531,21 +584,9 @@
 #include "t8152-j873-n1.dtsi"
 
 #include "t8152-j873-pmc.dtsi"
-#include "t8152-j873-qspi.dtsi"
 
 #include "t8152-peripherals.dtsi"
-
-/* Retain the register view published by this board's live hardware capture. */
-&dwc3_0_dart {
-	reg = <0x4 0x3020000 0x0 0xc000>,
-	      <0x4 0x3040000 0x0 0xc000>;
-};
-
-/* Retain the register view published by this board's live hardware capture. */
-&dwc3_3_dart {
-	reg = <0x4 0x13020000 0x0 0xc000>,
-	      <0x4 0x13040000 0x0 0xc000>;
-};
+#include "t8152-j873-qspi.dtsi"
 
 /* Retain the register view published by this board's live hardware capture. */
 &error_handler {
@@ -672,6 +713,159 @@
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"
+#include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
+#include "t8152-j873-ave.dtsi"
+#include "t8152-j873-jpeg.dtsi"
+#include "t8152-j873-prores.dtsi"
+#include "t8152-j873-ane.dtsi"
+#include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
+#include "t8152-j873-hwmon-rails.dtsi"
 #include "t8152-j873-usb4.dtsi"
+#include "t8152-j873-sleep.dtsi"
+
+/*
+ * The low-power profile holds PHPC (Heatpipe Power, live under Linux on
+ * J873g; PZC0/PZC1 read 0) at the boot loader's apple,low-power-mw (9000 mW
+ * from the J873g ADT) with the CPU ceiling from apple,low-power-frequency-max-mhz
+ * (3504 MHz, rounded up to the 3696 MHz P/M OPP). Leave apple,low-power-gpu-cap
+ * unset until G18 implements a GPU power cap consumer.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PHPC";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+	/*
+	 * T8152 GPU busy-share memory-state ladder on J873g: DCS 1, 2, 5, 7
+	 * and fabric 0, 0, 1, 4 at 160, 500 and 800 permille. The top column
+	 * matches apple_clpc_hw_t8152's DCS 7 / fabric 4 GPU floor so
+	 * saturated GPU workloads keep full memory bandwidth while light
+	 * compositing drops to DCS 1 / fabric 0.
+	 */
+	apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+	apple,gpu-busy-permille = <160 500 800>;
+};
+
+&pmp_report {
+	status = "okay";
+
+	/*
+	 * AVE is soc-device record 19 (0x13), DVFS ordinal 9 -> SOC-DEV-DVFS
+	 * entry 0x40 (0x37 + 9). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@13 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_ave>;
+		apple,dvfs = <0x40 2>;
+	};
+
+	/*
+	 * AVD is soc-device record 20 (0x14), DVFS ordinal 10 -> SOC-DEV-DVFS
+	 * entry 0x41 (0x37 + 10). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent during demanding decode.
+	 */
+	pmp_report_avd: report@14 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x14>;
+		label = "pmp-avd";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_avd>;
+		apple,dvfs = <0x41 2>;
+	};
+
+	/*
+	 * MSR (scaler0) is soc-device record 21 (0x15), DVFS ordinal 11 ->
+	 * SOC-DEV-DVFS entry 0x42 (0x37 + 11). Its performance request votes
+	 * the SOC rail through the PMP's static PMC voter agent while scaling.
+	 */
+	pmp_report_msr: report@15 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x15>;
+		label = "pmp-msr";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_msr>;
+		apple,dvfs = <0x42 2>;
+	};
+
+	/*
+	 * Both JPEG engines share soc-device record 22 (0x16), DVFS ordinal 12
+	 * -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_jpg: report@16 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		apple,dvfs = <0x43 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 23 (0x17), DVFS ordinal 13 ->
+	 * SOC-DEV-DVFS entry 0x44 (0x37 + 13).
+	 */
+	pmp_report_prores: report@17 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x17>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x44 2>;
+	};
+};
+
+&ave {
+	power-domains = <&ps_ave>, <&pmp_report_ave>;
+	power-domain-names = "core", "perf";
+};
+
+&avd {
+	power-domains = <&ps_avd>, <&pmp_report_avd>;
+	power-domain-names = "core", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+	power-domain-names = "msr", "ase", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg0>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg1>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
+};
+
+/* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
+&stockholm {
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entries: "IFtb" (ver=1, start=0x62,
+ * slots=4) and "2PCR" (ver=1, start=0xbe, slots=1). Only the fourth (peek)
+ * aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x62 4>;
+	apple,power-budget-record = <0x32504352 1 0xbe 1>;
+	status = "okay";
+};

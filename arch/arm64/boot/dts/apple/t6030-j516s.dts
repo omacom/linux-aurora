@@ -11,6 +11,7 @@
 
 #include "t6030.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "spi1-nvram.dtsi"
 #include "t6030-j514s-j516s-audio.dtsi"
 #include "t603x-j514s-j516s-usb4.dtsi"
 #include "t603x-j514s-j516s-hdmi.dtsi"
@@ -19,7 +20,13 @@
 	compatible = "apple,j516s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
+		aurora,t6030-dispext = "1";
+		/* LEGACY-ASAHI(2027-02-28): keep for pre-aura#708 Stage 2 builds */
 		asahi,t6030-dispext = "1";
 	};
 };
@@ -43,11 +50,24 @@
 };
 
 &jack_codec {
+	cirrus,sleep-quiesce;
 	reset-gpios = <&pinctrl_nub 21 GPIO_ACTIVE_HIGH>;
 	interrupts-extended = <&pinctrl_ap 196 IRQ_TYPE_LEVEL_LOW>;
 };
 
 &dcp {
+	/*
+	 * Firmware 27.2's display sleep calls on J516s, as macOS sends them to the internal
+	 * DCP (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j516", "apple,panel-mini-led", "apple,panel";
 		width-mm = <346>;
@@ -67,10 +87,79 @@
 	model = "MacBook Pro J516";
 };
 
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
 &isp {
 	apple,platform-id = <16>;
 };
 
+&hpm0 {
+	apple,irq-status-update;
+	apple,cable-change-ssps;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+/delete-node/ &dart_isp_companion5;
+
+&isp_dart0 {
+	reg = <0x2 0xca4a8000 0x0 0x4000>,
+	      <0x2 0xca4ac000 0x0 0x4000>;
+	reg-names = "dart", "dapf";
+	/* J516s dart-isp dapf-instance-0 in ADT record order. */
+	apple,dapf-ranges = /bits/ 64 <0x350704000 0x35070402b
+				     0x350730000 0x350733fff
+				     0x350c3c000 0x350c3c003
+				     0x37442c000 0x37442c003
+				     0x374448000 0x374448003
+				     0x309460000 0x309460003
+				     0x000000000 0x0a0000000
+				     0x3503c0000 0x3503e0000>;
+	apple,dapf-ctrl = <0x31 0x31 0x31 0x31 0x31 0x31 0x33 0x31>;
+	apple,restore-on-power-up;
+};
 
 &i2c4 {
 	sd_card_control: card-control@20 {
@@ -81,9 +170,102 @@
 };
 
 &i2c8 {
+	status = "okay";
+
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6030-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
 };
+
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	/*
+	 * macOS 27.2's DART-SEP wake restore order (HV recs 1402240..1402320).
+	 */
+	apple,sleep-restore = <0x210 0x0>, <0x20c 0x9e0001ff>,
+			      <0x220 0xf0f0f>, <0x224 0x80808>,
+			      <0x300 0x1>, <0x308 0x10000000>,
+			      <0x310 0x3fffffff>, <0x318 0x1>,
+			      <0x320 0x1f00000>, <0x328 0x1f0bfff>;
+	apple,sleep-restore-late = <0x80 0x0>, <0x228 0x3f3f3f3f>,
+				   <0x22c 0x1010101>, <0x104 0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
+};
+
+&t6030_sleep {
+	apple,debug-port = <&hpm0>;
+	status = "okay";
+};
+
+&smc {
+	apple,sleep-wake-type;
+	/* The SMC PMU's event names (J516s ADT, smc-pmu event_name-bitN) */
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+};
+
+&smc_gpio {
+	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
+};
+
+&ps_spi2 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <200 IRQ_TYPE_EDGE_RISING>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j516s.bin";
+	status = "okay";
+};
+
+&nub_spmi {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a0 {
+	apple,keep-pending-irqs;
+};
+
+&nub_spmi_a1 {
+	apple,keep-pending-irqs;
+};
+
+&ps_atc0_usb {
+	apple,sleep-retained;
+};
+
+&ps_i2c6 {
+	apple,always-on;
+	apple,no-auto-pm;
+};
+
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

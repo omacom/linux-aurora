@@ -73,7 +73,7 @@ static int mt_runtime_rebuild(struct mt7932 *m)
 	}
 	for (i = 0; i < ARRAY_SIZE(m->tx); i++)
 		for (j = 0; j < m->tx[i].count; j++)
-			m->tx[i].desc[j].control &= cpu_to_le32(~DONE);
+			m->tx[i].desc[j].control &= ~cpu_to_le32(DONE);
 	for (i = 0; i < ARRAY_SIZE(m->rx); i++) {
 		struct mt7932_ring *q = &m->rx[i];
 

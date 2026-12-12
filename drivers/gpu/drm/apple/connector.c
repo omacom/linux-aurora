@@ -17,6 +17,7 @@
 
 #include "dcp-internal.h"
 #include "iomfb_m4.h"
+#include "iomfb_v27.h"
 
 void apple_connector_edid_init(struct apple_connector *connector)
 {
@@ -285,6 +286,19 @@ static void dcp_afk_debugfs_root(struct platform_device *pdev, int ep, struct de
 #endif
 }
 
+/* The panel's notch state (dcp-notch.h), for checking what is on screen. */
+static int notch_show(struct seq_file *m, void *v)
+{
+	struct apple_dcp *dcp = m->private;
+
+	seq_printf(m, "rows %u\npanel_rows %u\npolicy %s\nowned %u\nscanout_y %u\n",
+		   dcp->notch_rows, READ_ONCE(dcp->notch_panel_rows),
+		   READ_ONCE(dcp->notch_policy) == DCP_NOTCH_SHOWN ? "shown" : "hidden",
+		   READ_ONCE(dcp->notch_owned), READ_ONCE(dcp->notch_scanout_y));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(notch);
+
 void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry *root)
 {
 	struct apple_connector *apple_con = to_apple_connector(connector);
@@ -293,6 +307,10 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 	if (dcp && iomfb_is_m4(dcp))
 		iomfb_m4_debugfs_init(dcp, root);
+	if (dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->main_display)
+		iomfb_v27_debugfs_init(dcp, root);
+	if (dcp && dcp->notch_rows && dcp_notch_dynamic(dcp))
+		debugfs_create_file("notch", 0444, root, dcp, &notch_fops);
 
         debugfs_create_file("ColorElements", 0444, root, apple_con,
                             &chunk_color_fops);
@@ -333,6 +351,13 @@ static void dcp_connector_set_dict(struct apple_connector *connector,
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks)
 {
+	if (!connector) {
+		kvfree(chunks->data);
+		chunks->data = NULL;
+		chunks->length = 0;
+		return;
+	}
+
 	mutex_lock(&connector->chunk_lock);
 	if (!strcmp(key, "ColorElements"))
 		dcp_connector_set_dict(connector, &connector->color_elements, chunks);

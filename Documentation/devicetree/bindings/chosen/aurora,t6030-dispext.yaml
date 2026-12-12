@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/chosen/aurora,t6030-dispext.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6030 external display hand-off switch
+
+maintainers:
+  - Ryan Murray <ryan@aurorasilicon.org>
+
+description:
+  String flag in /chosen carried by Apple T6030 board device trees (or set via
+  the bootloader configuration) to request external display (dispext) hand-off
+  of the display DART and prerequisite memory from aura to Linux.
+
+select:
+  properties:
+    $nodename:
+      const: chosen
+  required:
+    - $nodename
+
+properties:
+  $nodename:
+    const: chosen
+
+  aurora,t6030-dispext:
+    $ref: /schemas/types.yaml#/definitions/string
+    enum:
+      - "0"
+      - "1"
+    description:
+      Set to "1" to enable T6030 external display hand-off from aura, or "0"
+      to keep external display hand-off disabled.
+
+additionalProperties: true
+...

@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T8132 J773g power, voltage, current and temperature channels published by the SMC.
+ *
+ * Every readable 4-byte float (flags 0x85) power, voltage, current and
+ * temperature key that the J773g's SMC actively updates on Linux (macOS 27.2
+ * mBoot-20457.41.3 live key sweep across 20 s idle and CPU load, 10-120 C
+ * for temperatures, >= 100 mV regulated rails for voltages) that the common
+ * mini and T8132 board files do not list. Consumers are not individually
+ * mapped yet, so keys are labelled by family ("PMU <key>" for main PMU
+ * outputs, "Rail <key>" for the second regulator family and "SMC <key>"
+ * otherwise). A key the running SMC firmware does not offer is skipped by
+ * the driver. Linux only reads these keys.
+ */
+
+&smc_hwmon {
+	power-PD0R {
+		apple,key-id = "PD0R";
+		label = "SMC PD0R";
+	};
+
+	power-PH2R {
+		apple,key-id = "PH2R";
+		label = "SMC PH2R";
+	};
+
+	power-PH3R {
+		apple,key-id = "PH3R";
+		label = "SMC PH3R";
+	};
+
+	power-PHPC {
+		apple,key-id = "PHPC";
+		label = "SMC PHPC";
+	};
+
+	power-PMVC {
+		apple,key-id = "PMVC";
+		label = "SMC PMVC";
+	};
+
+	power-PO5R {
+		apple,key-id = "PO5R";
+		label = "SMC PO5R";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "PMU PP0b";
+	};
+
+	power-PP1b {
+		apple,key-id = "PP1b";
+		label = "PMU PP1b";
+	};
+
+	power-PP1l {
+		apple,key-id = "PP1l";
+		label = "PMU PP1l";
+	};
+
+	power-PP2b {
+		apple,key-id = "PP2b";
+		label = "PMU PP2b";
+	};
+
+	power-PP2l {
+		apple,key-id = "PP2l";
+		label = "PMU PP2l";
+	};
+
+	power-PP3b {
+		apple,key-id = "PP3b";
+		label = "PMU PP3b";
+	};
+
+	power-PP4b {
+		apple,key-id = "PP4b";
+		label = "PMU PP4b";
+	};
+
+	power-PP5l {
+		apple,key-id = "PP5l";
+		label = "PMU PP5l";
+	};
+
+	power-PP7b {
+		apple,key-id = "PP7b";
+		label = "PMU PP7b";
+	};
+
+	power-PP7l {
+		apple,key-id = "PP7l";
+		label = "PMU PP7l";
+	};
+
+	power-PP8l {
+		apple,key-id = "PP8l";
+		label = "PMU PP8l";
+	};
+
+	power-PP9b {
+		apple,key-id = "PP9b";
+		label = "PMU PP9b";
+	};
+
+	power-PPMR {
+		apple,key-id = "PPMR";
+		label = "SMC PPMR";
+	};
+
+	power-PPSR {
+		apple,key-id = "PPSR";
+		label = "SMC PPSR";
+	};
+
+	power-PPal {
+		apple,key-id = "PPal";
+		label = "PMU PPal";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "PMU PPbb";
+	};
+
+	power-PPbl {
+		apple,key-id = "PPbl";
+		label = "PMU PPbl";
+	};
+
+	power-PPcl {
+		apple,key-id = "PPcl";
+		label = "PMU PPcl";
+	};
+
+	power-PPdb {
+		apple,key-id = "PPdb";
+		label = "PMU PPdb";
+	};
+
+	power-PPdl {
+		apple,key-id = "PPdl";
+		label = "PMU PPdl";
+	};
+
+	power-PPeb {
+		apple,key-id = "PPeb";
+		label = "PMU PPeb";
+	};
+
+	power-PPkl {
+		apple,key-id = "PPkl";
+		label = "PMU PPkl";
+	};
+
+	power-PR4l {
+		apple,key-id = "PR4l";
+		label = "Rail PR4l";
+	};
+
+	power-PR8b {
+		apple,key-id = "PR8b";
+		label = "Rail PR8b";
+	};
+
+	power-PUFC {
+		apple,key-id = "PUFC";
+		label = "SMC PUFC";
+	};
+
+	power-PURC {
+		apple,key-id = "PURC";
+		label = "SMC PURC";
+	};
+
+	power-PUTC {
+		apple,key-id = "PUTC";
+		label = "SMC PUTC";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "SMC Pb0f";
+	};
+
+	voltage-VMVC {
+		apple,key-id = "VMVC";
+		label = "SMC VMVC";
+	};
+
+	voltage-VP0b {
+		apple,key-id = "VP0b";
+		label = "PMU VP0b";
+	};
+
+	voltage-VP1l {
+		apple,key-id = "VP1l";
+		label = "PMU VP1l";
+	};
+
+	voltage-VP2b {
+		apple,key-id = "VP2b";
+		label = "PMU VP2b";
+	};
+
+	voltage-VP2l {
+		apple,key-id = "VP2l";
+		label = "PMU VP2l";
+	};
+
+	voltage-VP3b {
+		apple,key-id = "VP3b";
+		label = "PMU VP3b";
+	};
+
+	voltage-VP4b {
+		apple,key-id = "VP4b";
+		label = "PMU VP4b";
+	};
+
+	voltage-VP5l {
+		apple,key-id = "VP5l";
+		label = "PMU VP5l";
+	};
+
+	voltage-VP7b {
+		apple,key-id = "VP7b";
+		label = "PMU VP7b";
+	};
+
+	voltage-VP7l {
+		apple,key-id = "VP7l";
+		label = "PMU VP7l";
+	};
+
+	voltage-VP8l {
+		apple,key-id = "VP8l";
+		label = "PMU VP8l";
+	};
+
+	voltage-VP9b {
+		apple,key-id = "VP9b";
+		label = "PMU VP9b";
+	};
+
+	voltage-VP9l {
+		apple,key-id = "VP9l";
+		label = "PMU VP9l";
+	};
+
+	voltage-VPal {
+		apple,key-id = "VPal";
+		label = "PMU VPal";
+	};
+
+	voltage-VPbb {
+		apple,key-id = "VPbb";
+		label = "PMU VPbb";
+	};
+
+	voltage-VPbl {
+		apple,key-id = "VPbl";
+		label = "PMU VPbl";
+	};
+
+	voltage-VPcl {
+		apple,key-id = "VPcl";
+		label = "PMU VPcl";
+	};
+
+	voltage-VPdb {
+		apple,key-id = "VPdb";
+		label = "PMU VPdb";
+	};
+
+	voltage-VPdl {
+		apple,key-id = "VPdl";
+		label = "PMU VPdl";
+	};
+
+	voltage-VPeb {
+		apple,key-id = "VPeb";
+		label = "PMU VPeb";
+	};
+
+	voltage-VPkl {
+		apple,key-id = "VPkl";
+		label = "PMU VPkl";
+	};
+
+	voltage-VR4l {
+		apple,key-id = "VR4l";
+		label = "Rail VR4l";
+	};
+
+	voltage-VR8b {
+		apple,key-id = "VR8b";
+		label = "Rail VR8b";
+	};
+
+	voltage-VR9l {
+		apple,key-id = "VR9l";
+		label = "Rail VR9l";
+	};
+
+	voltage-VRTC {
+		apple,key-id = "VRTC";
+		label = "SMC VRTC";
+	};
+
+	voltage-VRal {
+		apple,key-id = "VRal";
+		label = "Rail VRal";
+	};
+
+	voltage-Vb0f {
+		apple,key-id = "Vb0f";
+		label = "SMC Vb0f";
+	};
+
+	voltage-Vb1f {
+		apple,key-id = "Vb1f";
+		label = "SMC Vb1f";
+	};
+
+	current-IH2R {
+		apple,key-id = "IH2R";
+		label = "SMC IH2R";
+	};
+
+	current-IH3R {
+		apple,key-id = "IH3R";
+		label = "SMC IH3R";
+	};
+
+	current-IMVC {
+		apple,key-id = "IMVC";
+		label = "SMC IMVC";
+	};
+
+	current-IO5R {
+		apple,key-id = "IO5R";
+		label = "SMC IO5R";
+	};
+
+	current-IP0b {
+		apple,key-id = "IP0b";
+		label = "PMU IP0b";
+	};
+
+	current-IP1b {
+		apple,key-id = "IP1b";
+		label = "PMU IP1b";
+	};
+
+	current-IP2b {
+		apple,key-id = "IP2b";
+		label = "PMU IP2b";
+	};
+
+	current-IP3b {
+		apple,key-id = "IP3b";
+		label = "PMU IP3b";
+	};
+
+	current-IP4b {
+		apple,key-id = "IP4b";
+		label = "PMU IP4b";
+	};
+
+	current-IP7b {
+		apple,key-id = "IP7b";
+		label = "PMU IP7b";
+	};
+
+	current-IP7l {
+		apple,key-id = "IP7l";
+		label = "PMU IP7l";
+	};
+
+	current-IP8l {
+		apple,key-id = "IP8l";
+		label = "PMU IP8l";
+	};
+
+	current-IP9b {
+		apple,key-id = "IP9b";
+		label = "PMU IP9b";
+	};
+
+	current-IPMR {
+		apple,key-id = "IPMR";
+		label = "SMC IPMR";
+	};
+
+	current-IPSR {
+		apple,key-id = "IPSR";
+		label = "SMC IPSR";
+	};
+
+	current-IPbb {
+		apple,key-id = "IPbb";
+		label = "PMU IPbb";
+	};
+
+	current-IPbl {
+		apple,key-id = "IPbl";
+		label = "PMU IPbl";
+	};
+
+	current-IPcl {
+		apple,key-id = "IPcl";
+		label = "PMU IPcl";
+	};
+
+	current-IPeb {
+		apple,key-id = "IPeb";
+		label = "PMU IPeb";
+	};
+
+	current-IPkl {
+		apple,key-id = "IPkl";
+		label = "PMU IPkl";
+	};
+
+	current-IR4l {
+		apple,key-id = "IR4l";
+		label = "Rail IR4l";
+	};
+
+	current-IRcb {
+		apple,key-id = "IRcb";
+		label = "Rail IRcb";
+	};
+
+	current-IRfb {
+		apple,key-id = "IRfb";
+		label = "Rail IRfb";
+	};
+
+	current-IUFC {
+		apple,key-id = "IUFC";
+		label = "SMC IUFC";
+	};
+
+	current-IURC {
+		apple,key-id = "IURC";
+		label = "SMC IURC";
+	};
+
+	current-Ib0f {
+		apple,key-id = "Ib0f";
+		label = "SMC Ib0f";
+	};
+
+	current-Ib8f {
+		apple,key-id = "Ib8f";
+		label = "SMC Ib8f";
+	};
+
+	temperature-TCMb {
+		apple,key-id = "TCMb";
+		label = "SMC TCMb";
+	};
+
+	temperature-TCMz {
+		apple,key-id = "TCMz";
+		label = "SMC TCMz";
+	};
+
+	temperature-TH0a {
+		apple,key-id = "TH0a";
+		label = "SMC TH0a";
+	};
+
+	temperature-TH0b {
+		apple,key-id = "TH0b";
+		label = "SMC TH0b";
+	};
+
+	temperature-TH0p {
+		apple,key-id = "TH0p";
+		label = "SMC TH0p";
+	};
+
+	temperature-TIED {
+		apple,key-id = "TIED";
+		label = "SMC TIED";
+	};
+
+	temperature-TMVR {
+		apple,key-id = "TMVR";
+		label = "SMC TMVR";
+	};
+
+	temperature-TPD0 {
+		apple,key-id = "TPD0";
+		label = "SMC TPD0";
+	};
+
+	temperature-TPD1 {
+		apple,key-id = "TPD1";
+		label = "SMC TPD1";
+	};
+
+	temperature-TPD2 {
+		apple,key-id = "TPD2";
+		label = "SMC TPD2";
+	};
+
+	temperature-TPD3 {
+		apple,key-id = "TPD3";
+		label = "SMC TPD3";
+	};
+
+	temperature-TPD4 {
+		apple,key-id = "TPD4";
+		label = "SMC TPD4";
+	};
+
+	temperature-TPD5 {
+		apple,key-id = "TPD5";
+		label = "SMC TPD5";
+	};
+
+	temperature-TPD6 {
+		apple,key-id = "TPD6";
+		label = "SMC TPD6";
+	};
+
+	temperature-TPD7 {
+		apple,key-id = "TPD7";
+		label = "SMC TPD7";
+	};
+
+	temperature-TPD8 {
+		apple,key-id = "TPD8";
+		label = "SMC TPD8";
+	};
+
+	temperature-TPD9 {
+		apple,key-id = "TPD9";
+		label = "SMC TPD9";
+	};
+
+	temperature-TPDA {
+		apple,key-id = "TPDA";
+		label = "SMC TPDA";
+	};
+
+	temperature-TPDB {
+		apple,key-id = "TPDB";
+		label = "SMC TPDB";
+	};
+
+	temperature-TPDC {
+		apple,key-id = "TPDC";
+		label = "SMC TPDC";
+	};
+
+	temperature-TPDD {
+		apple,key-id = "TPDD";
+		label = "SMC TPDD";
+	};
+
+	temperature-TPDE {
+		apple,key-id = "TPDE";
+		label = "SMC TPDE";
+	};
+
+	temperature-TPDF {
+		apple,key-id = "TPDF";
+		label = "SMC TPDF";
+	};
+
+	temperature-TPDX {
+		apple,key-id = "TPDX";
+		label = "SMC TPDX";
+	};
+
+	temperature-TPSD {
+		apple,key-id = "TPSD";
+		label = "SMC TPSD";
+	};
+
+	temperature-TPSP {
+		apple,key-id = "TPSP";
+		label = "SMC TPSP";
+	};
+
+	temperature-TRD0 {
+		apple,key-id = "TRD0";
+		label = "SMC TRD0";
+	};
+
+	temperature-TRD1 {
+		apple,key-id = "TRD1";
+		label = "SMC TRD1";
+	};
+
+	temperature-TRD2 {
+		apple,key-id = "TRD2";
+		label = "SMC TRD2";
+	};
+
+	temperature-TRD3 {
+		apple,key-id = "TRD3";
+		label = "SMC TRD3";
+	};
+
+	temperature-TRD4 {
+		apple,key-id = "TRD4";
+		label = "SMC TRD4";
+	};
+
+	temperature-TRD5 {
+		apple,key-id = "TRD5";
+		label = "SMC TRD5";
+	};
+
+	temperature-TRD6 {
+		apple,key-id = "TRD6";
+		label = "SMC TRD6";
+	};
+
+	temperature-TRD7 {
+		apple,key-id = "TRD7";
+		label = "SMC TRD7";
+	};
+
+	temperature-TRDX {
+		apple,key-id = "TRDX";
+		label = "SMC TRDX";
+	};
+
+	temperature-TSCD {
+		apple,key-id = "TSCD";
+		label = "SMC TSCD";
+	};
+
+	temperature-TT0P {
+		apple,key-id = "TT0P";
+		label = "SMC TT0P";
+	};
+
+	temperature-TUVR {
+		apple,key-id = "TUVR";
+		label = "SMC TUVR";
+	};
+
+	temperature-TVA0 {
+		apple,key-id = "TVA0";
+		label = "SMC TVA0";
+	};
+
+	temperature-TVD0 {
+		apple,key-id = "TVD0";
+		label = "SMC TVD0";
+	};
+
+	temperature-TVS0 {
+		apple,key-id = "TVS0";
+		label = "SMC TVS0";
+	};
+
+	temperature-TVS1 {
+		apple,key-id = "TVS1";
+		label = "SMC TVS1";
+	};
+
+	temperature-TVV0 {
+		apple,key-id = "TVV0";
+		label = "SMC TVV0";
+	};
+
+	temperature-Ta0p {
+		apple,key-id = "Ta0p";
+		label = "SMC Ta0p";
+	};
+
+	temperature-Te04 {
+		apple,key-id = "Te04";
+		label = "SMC Te04";
+	};
+
+	temperature-Te06 {
+		apple,key-id = "Te06";
+		label = "SMC Te06";
+	};
+
+	temperature-Te08 {
+		apple,key-id = "Te08";
+		label = "SMC Te08";
+	};
+
+	temperature-Te0A {
+		apple,key-id = "Te0A";
+		label = "SMC Te0A";
+	};
+
+	temperature-Te0G {
+		apple,key-id = "Te0G";
+		label = "SMC Te0G";
+	};
+
+	temperature-Te0I {
+		apple,key-id = "Te0I";
+		label = "SMC Te0I";
+	};
+
+	temperature-Te0R {
+		apple,key-id = "Te0R";
+		label = "SMC Te0R";
+	};
+
+	temperature-Te0T {
+		apple,key-id = "Te0T";
+		label = "SMC Te0T";
+	};
+
+	temperature-Te0U {
+		apple,key-id = "Te0U";
+		label = "SMC Te0U";
+	};
+
+	temperature-Te0V {
+		apple,key-id = "Te0V";
+		label = "SMC Te0V";
+	};
+
+	temperature-Te0W {
+		apple,key-id = "Te0W";
+		label = "SMC Te0W";
+	};
+
+	temperature-Te0X {
+		apple,key-id = "Te0X";
+		label = "SMC Te0X";
+	};
+
+	temperature-TfC0 {
+		apple,key-id = "TfC0";
+		label = "SMC TfC0";
+	};
+
+	temperature-TfC1 {
+		apple,key-id = "TfC1";
+		label = "SMC TfC1";
+	};
+
+	temperature-Tm0p {
+		apple,key-id = "Tm0p";
+		label = "SMC Tm0p";
+	};
+
+	temperature-Tm1p {
+		apple,key-id = "Tm1p";
+		label = "SMC Tm1p";
+	};
+
+	temperature-Tm2p {
+		apple,key-id = "Tm2p";
+		label = "SMC Tm2p";
+	};
+
+	temperature-Tp00 {
+		apple,key-id = "Tp00";
+		label = "SMC Tp00";
+	};
+
+	temperature-Tp02 {
+		apple,key-id = "Tp02";
+		label = "SMC Tp02";
+	};
+
+	temperature-Tp04 {
+		apple,key-id = "Tp04";
+		label = "SMC Tp04";
+	};
+
+	temperature-Tp06 {
+		apple,key-id = "Tp06";
+		label = "SMC Tp06";
+	};
+
+	temperature-Tp08 {
+		apple,key-id = "Tp08";
+		label = "SMC Tp08";
+	};
+
+	temperature-Tp0A {
+		apple,key-id = "Tp0A";
+		label = "SMC Tp0A";
+	};
+
+	temperature-Tp0C {
+		apple,key-id = "Tp0C";
+		label = "SMC Tp0C";
+	};
+
+	temperature-Tp0E {
+		apple,key-id = "Tp0E";
+		label = "SMC Tp0E";
+	};
+
+	temperature-Tp0U {
+		apple,key-id = "Tp0U";
+		label = "SMC Tp0U";
+	};
+
+	temperature-Tp0W {
+		apple,key-id = "Tp0W";
+		label = "SMC Tp0W";
+	};
+
+	temperature-Tp0X {
+		apple,key-id = "Tp0X";
+		label = "SMC Tp0X";
+	};
+
+	temperature-Tp0Z {
+		apple,key-id = "Tp0Z";
+		label = "SMC Tp0Z";
+	};
+
+	temperature-Tp0a {
+		apple,key-id = "Tp0a";
+		label = "SMC Tp0a";
+	};
+
+	temperature-Tp0c {
+		apple,key-id = "Tp0c";
+		label = "SMC Tp0c";
+	};
+
+	temperature-Tp0d {
+		apple,key-id = "Tp0d";
+		label = "SMC Tp0d";
+	};
+
+	temperature-Tp0f {
+		apple,key-id = "Tp0f";
+		label = "SMC Tp0f";
+	};
+
+	temperature-Tp1A {
+		apple,key-id = "Tp1A";
+		label = "SMC Tp1A";
+	};
+
+	temperature-Tp1C {
+		apple,key-id = "Tp1C";
+		label = "SMC Tp1C";
+	};
+
+	temperature-Tp1E {
+		apple,key-id = "Tp1E";
+		label = "SMC Tp1E";
+	};
+
+	temperature-Tp1G {
+		apple,key-id = "Tp1G";
+		label = "SMC Tp1G";
+	};
+
+	temperature-Tp1Q {
+		apple,key-id = "Tp1Q";
+		label = "SMC Tp1Q";
+	};
+
+	temperature-Tp1S {
+		apple,key-id = "Tp1S";
+		label = "SMC Tp1S";
+	};
+
+	temperature-Tp3O {
+		apple,key-id = "Tp3O";
+		label = "SMC Tp3O";
+	};
+
+	temperature-Tp3P {
+		apple,key-id = "Tp3P";
+		label = "SMC Tp3P";
+	};
+
+	temperature-Tp3S {
+		apple,key-id = "Tp3S";
+		label = "SMC Tp3S";
+	};
+
+	temperature-Tp3T {
+		apple,key-id = "Tp3T";
+		label = "SMC Tp3T";
+	};
+
+	temperature-Tp3W {
+		apple,key-id = "Tp3W";
+		label = "SMC Tp3W";
+	};
+
+	temperature-Tp3X {
+		apple,key-id = "Tp3X";
+		label = "SMC Tp3X";
+	};
+
+	temperature-Ts00 {
+		apple,key-id = "Ts00";
+		label = "SMC Ts00";
+	};
+
+	temperature-Ts01 {
+		apple,key-id = "Ts01";
+		label = "SMC Ts01";
+	};
+
+	temperature-Ts02 {
+		apple,key-id = "Ts02";
+		label = "SMC Ts02";
+	};
+
+	temperature-Ts04 {
+		apple,key-id = "Ts04";
+		label = "SMC Ts04";
+	};
+
+	temperature-Ts05 {
+		apple,key-id = "Ts05";
+		label = "SMC Ts05";
+	};
+
+	temperature-Ts06 {
+		apple,key-id = "Ts06";
+		label = "SMC Ts06";
+	};
+
+	temperature-Ts08 {
+		apple,key-id = "Ts08";
+		label = "SMC Ts08";
+	};
+
+	temperature-Ts09 {
+		apple,key-id = "Ts09";
+		label = "SMC Ts09";
+	};
+
+	temperature-Ts0A {
+		apple,key-id = "Ts0A";
+		label = "SMC Ts0A";
+	};
+
+	temperature-Ts0C {
+		apple,key-id = "Ts0C";
+		label = "SMC Ts0C";
+	};
+
+	temperature-Ts0D {
+		apple,key-id = "Ts0D";
+		label = "SMC Ts0D";
+	};
+
+	temperature-Ts0E {
+		apple,key-id = "Ts0E";
+		label = "SMC Ts0E";
+	};
+
+	temperature-Ts0G {
+		apple,key-id = "Ts0G";
+		label = "SMC Ts0G";
+	};
+
+	temperature-Ts0H {
+		apple,key-id = "Ts0H";
+		label = "SMC Ts0H";
+	};
+
+	temperature-Ts0I {
+		apple,key-id = "Ts0I";
+		label = "SMC Ts0I";
+	};
+
+	temperature-Ts0K {
+		apple,key-id = "Ts0K";
+		label = "SMC Ts0K";
+	};
+
+	temperature-Ts0L {
+		apple,key-id = "Ts0L";
+		label = "SMC Ts0L";
+	};
+
+	temperature-Ts0M {
+		apple,key-id = "Ts0M";
+		label = "SMC Ts0M";
+	};
+
+	temperature-Ts0O {
+		apple,key-id = "Ts0O";
+		label = "SMC Ts0O";
+	};
+
+	temperature-Ts0Q {
+		apple,key-id = "Ts0Q";
+		label = "SMC Ts0Q";
+	};
+
+	temperature-Ts0R {
+		apple,key-id = "Ts0R";
+		label = "SMC Ts0R";
+	};
+
+	temperature-Ts0S {
+		apple,key-id = "Ts0S";
+		label = "SMC Ts0S";
+	};
+
+	temperature-Ts0T {
+		apple,key-id = "Ts0T";
+		label = "SMC Ts0T";
+	};
+
+	temperature-Ts0U {
+		apple,key-id = "Ts0U";
+		label = "SMC Ts0U";
+	};
+
+	temperature-Ts0V {
+		apple,key-id = "Ts0V";
+		label = "SMC Ts0V";
+	};
+
+	temperature-Ts0W {
+		apple,key-id = "Ts0W";
+		label = "SMC Ts0W";
+	};
+
+	temperature-Ts0X {
+		apple,key-id = "Ts0X";
+		label = "SMC Ts0X";
+	};
+
+	temperature-Ts0h {
+		apple,key-id = "Ts0h";
+		label = "SMC Ts0h";
+	};
+
+	temperature-Ts0i {
+		apple,key-id = "Ts0i";
+		label = "SMC Ts0i";
+	};
+};

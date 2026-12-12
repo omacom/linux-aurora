@@ -22,6 +22,8 @@
 #include <linux/platform_device.h>
 #include <linux/sysfb.h>
 
+#include <kunit/visibility.h>
+
 #include "of_private.h"
 
 /**
@@ -138,6 +140,52 @@ struct platform_device *of_device_alloc(struct device_node *np,
 }
 EXPORT_SYMBOL(of_device_alloc);
 
+/*
+ * A platform or AMBA registration claims its node by setting OF_POPULATED
+ * and OF_POPULATING in one step, and only while both are clear. It clears
+ * OF_POPULATING once its device is added; if it fails, it clears
+ * OF_POPULATED first. OF_POPULATED without OF_POPULATING therefore never
+ * stands for one of these registrations while it is still under way or
+ * after it failed, whatever a concurrent removal does to OF_POPULATED.
+ */
+VISIBLE_IF_KUNIT bool of_platform_claim_node(struct device_node *np)
+{
+	unsigned long flags = READ_ONCE(np->_flags);
+
+	do {
+		if (flags & (BIT(OF_POPULATED) | BIT(OF_POPULATING)))
+			return false;
+	} while (!try_cmpxchg(&np->_flags, &flags,
+			      flags | BIT(OF_POPULATED) | BIT(OF_POPULATING)));
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(of_platform_claim_node);
+
+VISIBLE_IF_KUNIT void of_platform_claim_done(struct device_node *np)
+{
+	/* Release: whoever sees the claim done also sees the added device. */
+	clear_bit_unlock(OF_POPULATING, &np->_flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(of_platform_claim_done);
+
+VISIBLE_IF_KUNIT void of_platform_claim_drop(struct device_node *np)
+{
+	/* No one else claims the node until OF_POPULATING is clear. */
+	of_node_clear_flag(np, OF_POPULATED);
+	clear_bit_unlock(OF_POPULATING, &np->_flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(of_platform_claim_drop);
+
+/* @np is populated, and not by one of these registrations still under way. */
+VISIBLE_IF_KUNIT bool of_platform_node_held(const struct device_node *np)
+{
+	unsigned long flags = smp_load_acquire(&np->_flags);
+
+	return (flags & (BIT(OF_POPULATED) | BIT(OF_POPULATING))) ==
+	       BIT(OF_POPULATED);
+}
+EXPORT_SYMBOL_IF_KUNIT(of_platform_node_held);
+
 /**
  * of_platform_device_create_pdata - Alloc, initialize and register an of_device
  * @np: pointer to node to create device for
@@ -158,8 +206,7 @@ static struct platform_device *of_platform_device_create_pdata(
 
 	pr_debug("create platform device: %pOF\n", np);
 
-	if (!of_device_is_available(np) ||
-	    of_node_test_and_set_flag(np, OF_POPULATED))
+	if (!of_device_is_available(np) || !of_platform_claim_node(np))
 		return NULL;
 
 	dev = of_device_alloc(np, bus_id, parent);
@@ -178,10 +225,11 @@ static struct platform_device *of_platform_device_create_pdata(
 		goto err_clear_flag;
 	}
 
+	of_platform_claim_done(np);
 	return dev;
 
 err_clear_flag:
-	of_node_clear_flag(np, OF_POPULATED);
+	of_platform_claim_drop(np);
 	return NULL;
 }
 
@@ -213,8 +261,7 @@ static struct amba_device *of_amba_device_create(struct device_node *node,
 
 	pr_debug("Creating amba device %pOF\n", node);
 
-	if (!of_device_is_available(node) ||
-	    of_node_test_and_set_flag(node, OF_POPULATED))
+	if (!of_device_is_available(node) || !of_platform_claim_node(node))
 		return NULL;
 
 	dev = amba_device_alloc(NULL, 0, 0);
@@ -251,12 +298,13 @@ static struct amba_device *of_amba_device_create(struct device_node *node,
 		goto err_free;
 	}
 
+	of_platform_claim_done(node);
 	return dev;
 
 err_free:
 	amba_device_put(dev);
 err_clear_flag:
-	of_node_clear_flag(node, OF_POPULATED);
+	of_platform_claim_drop(node);
 	return NULL;
 }
 #else /* CONFIG_ARM_AMBA */
@@ -751,6 +799,12 @@ static int of_platform_notify(struct notifier_block *nb,
 		platform_device_put(pdev_parent);
 
 		if (pdev == NULL) {
+			/*
+			 * Another registration may have claimed the node after
+			 * the check above; it counts once its device is added.
+			 */
+			if (of_platform_node_held(rd->dn))
+				return NOTIFY_OK;
 			pr_err("%s: failed to create for '%pOF'\n",
 					__func__, rd->dn);
 			/* of_platform_device_create tosses the error code */

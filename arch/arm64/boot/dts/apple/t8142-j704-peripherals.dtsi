@@ -60,6 +60,7 @@
 		label = "pmp";
 		/* The PMP's SRAM, which the driver reads first. */
 		power-domains = <&ps_pms_sram>;
+		apple,always-on;
 	};
 
 	ps_pms_sram: power-controller@5a0 {
@@ -175,6 +176,11 @@
 		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/*
+		 * Told of a deep sleep after the other coprocessors stopped: ANS
+		 * fails its IDLE handshake when the SMC hears first.
+		 */
+		apple,sleep-late-notice;
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
@@ -184,6 +190,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 	};
 
@@ -243,10 +256,29 @@
 			multi-touch {
 				firmware-name = "apple/tpmtfw-j704.bin";
 				apple,power-method = <2>;
+				/* Touch states verified from J704 hid-recorder traces (#4850). */
+				apple,touch-states;
+				/*
+				 * Hand classes (6, 7, 8, 12) past 11 mm on two reports, any
+				 * contact past 22 mm at once: J704 fingers peak at 1033 (one
+				 * class-12 report at 950), flat thumbs peak at 1684 (class 1),
+				 * and resting palms report classes 6/7/12 at 828-2896.
+				 */
+				apple,palm-tool-area = <1100 2200>;
 			};
 
 			/* Layout is filled by the loader using this machine's own data. */
 			keyboard: keyboard { };
+
+			/*
+			 * The trackpad's haptic engine. The MTP firmware offers it
+			 * as interface 4 "actuator"; without this node the click
+			 * stays firmware-driven and there is no Force Touch stage.
+			 */
+			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };

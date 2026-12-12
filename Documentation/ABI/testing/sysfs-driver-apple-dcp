@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+What:		/sys/bus/platform/drivers/apple-dcp/*/panel_adaptation
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		(RW) Present on the internal panel platform device of an Apple
+		T8132 (M4) firmware 26.6.2 display coprocessor (apple,t8132-dcp).
+		Absent on external DCPs (apple,t8132-dcpext).
+
+		Exposes a 3x3 white-point adaptation colour matrix (True Tone)
+		formatted as nine space-separated decimal signed S31.32 two's
+		complement integers in row-major order, terminated by a newline.
+		The identity matrix is:
+
+			4294967296 0 0 0 4294967296 0 0 0 4294967296
+
+		Each written coefficient is clamped to [-4.0, +4.0]. Nothing is
+		sent to the firmware until a non-identity matrix is written;
+		writing the identity matrix clears a previously active
+		adaptation once. While the panel is blanked, power-gated, or
+		suspended, writes update the stored matrix without issuing an
+		RPC and the pending matrix is applied before the first swap on
+		wake.
+
+		The firmware takes one matrix at that location. When the CRTC
+		has a colour matrix (CTM) as well, the matrix sent is this
+		adaptation applied after the CTM (adaptation x CTM), with the
+		CTM's coefficients clamped to [-4.0, +4.0] too.

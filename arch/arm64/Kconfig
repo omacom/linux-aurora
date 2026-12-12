@@ -2487,6 +2487,23 @@ config ARM64_APPLE_AMX
 	  and its 5 KiB register file is saved and restored across context
 	  switches. Boot with apple_amx=off to keep AMX disabled.
 
+config ARM64_TPIDRRO_CPU
+	bool "Allow opt-in logical CPU index in TPIDRRO_EL0"
+	default y
+	help
+	  Allow native 64-bit EL0 processes to opt in via
+	  prctl(PR_GET_TPIDRRO_CPU) (Aurora-reserved 0x7F1DBB0) to having the
+	  current logical CPU index maintained in TPIDRRO_EL0. Tasks that have
+	  not opted in continue to observe 0 in TPIDRRO_EL0.
+
+	  This allows emulators such as FEX-Emu to read the CPU index with a
+	  single MRS instruction for x86 RDTSCP/RDPID and CPUID queries
+	  instead of issuing a getcpu() syscall, matching the Windows ARM64
+	  ABI.
+
+	  Compat 32-bit tasks continue to use TPIDRRO_EL0 for their TLS
+	  pointer and receive 0 from PR_GET_TPIDRRO_CPU.
+
 config RELOCATABLE
 	bool "Build a relocatable kernel image" if EXPERT
 	select ARCH_HAS_RELR
@@ -2686,6 +2703,10 @@ config ARCH_HIBERNATION_POSSIBLE
 	depends on CPU_PM
 
 config ARCH_HIBERNATION_HEADER
+	def_bool y
+	depends on HIBERNATION
+
+config ARCH_HIBERNATION_CLEAN_IMAGE
 	def_bool y
 	depends on HIBERNATION
 

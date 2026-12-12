@@ -22,7 +22,7 @@
 	};
 
 	/* CS and AFR clock domains; placeholders the boot loader replaces. */
-	gpu_cs_opp: opp-table-gpu-cs {
+	gpu_cs_opp: opp-table-gpucs {
 		compatible = "operating-points-v2";
 
 		opp00 {
@@ -31,7 +31,7 @@
 		};
 	};
 
-	gpu_afr_opp: opp-table-gpu-afr {
+	gpu_afr_opp: opp-table-gpuafr {
 		compatible = "operating-points-v2";
 
 		opp00 {

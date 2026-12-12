@@ -12,10 +12,12 @@ maintainers:
 description: |
   Apple laptops from the M2 generation on connect the built-in keyboard and
   trackpad to the MTP (multi-touch processor) coprocessor, which exposes them
-  as HID devices over a DockChannel FIFO pair. The coprocessor announces its
-  interfaces by name when it boots. Each interface that the operating system
-  should use has a child node of the same name; announced interfaces without
-  a node are ignored, and so are interfaces whose node is disabled.
+  as HID devices over a DockChannel FIFO pair or, on T8152, directly over an
+  RTKit SCMMailbox transport backed by three shared DMA rings. The coprocessor
+  announces its interfaces by name when it boots. Each interface that the
+  operating system should use has a child node of the same name; announced
+  interfaces without a node are ignored, and so are interfaces whose node is
+  disabled.
 
   The multi-touch interface may need firmware that the host sends after the
   coprocessor has booted, followed by a power cycle of the trackpad. Two
@@ -31,16 +33,20 @@ properties:
   compatible:
     oneOf:
       - const: apple,dockchannel-hid
+      - const: apple,t8152-mtp-hid
       - items:
-          - const: apple,t6041-dockchannel-hid
+          - enum:
+              - apple,t6041-dockchannel-hid
+              - apple,t6050-dockchannel-hid
           - const: apple,dockchannel-hid
 
   reg:
-    minItems: 4
+    minItems: 2
     maxItems: 4
     description:
-      Host and remote FIFO configuration and data windows, in the order
-      given by reg-names.
+      Host and remote FIFO configuration and data windows for DockChannel
+      variants, or ASC wrapper and SRAM regions for apple,t8152-mtp-hid, in
+      the order given by reg-names.
 
   reg-names:
     oneOf:
@@ -54,6 +60,23 @@ properties:
           - const: rmt-data
           - const: config
           - const: data
+      - items:
+          - const: asc
+          - const: sram
+
+  mboxes:
+    maxItems: 1
+    description:
+      RTKit mailbox of the MTP coprocessor when using the T8152 SCMMailbox
+      transport.
+
+  apple,dma-range:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Host DMA allocation window as a base and nonzero size inside the
+      coprocessor's DART stream for the T8152 SCMMailbox transport.
 
   interrupts:
     items:
@@ -171,13 +194,14 @@ properties:
       apple,touch-states:
         type: boolean
         description:
-          The first word of each contact record of the trackpad's standard
-          report (38-byte header) holds the contact's touch state in its
-          high byte (start in range, hover, make touch, touching, break
-          touch, linger, out of range) and in its low byte the path ID under
-          which the firmware tracks the contact until it leaves the pad.
-          Only contacts that make or keep touch are then reported, each in
-          the slot of its path ID.
+          The first word of each contact record of the trackpad's report
+          holds the contact's touch state in its high byte (start in range,
+          hover, make touch, touching, break touch, linger, out of range)
+          and in its low byte the path ID under which the firmware tracks
+          the contact until it leaves the pad. Only contacts that make or
+          keep touch are then reported, each in the slot of its path ID. On
+          the J700 layout, which has no force, they are then reported with
+          their touch and tool areas.
 
       apple,palm-debounce:
         type: boolean
@@ -206,6 +230,39 @@ properties:
               the surface at once.
             maximum: 32767
 
+      apple,palm-classes:
+        type: boolean
+        description:
+          The trackpad controller classes every contact it reports (thumb,
+          finger or palm). A contact it classes as a palm is a palm once its
+          tool area is larger than apple,palm-class-tool-major.
+
+      apple,palm-class-tool-major:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        maximum: 32767
+        description:
+          Tool area, in the units of the controller's reports, above which a
+          contact the controller classes as a palm is a palm. No smaller
+          than the largest tool area a finger reaches on this trackpad, so
+          that a finger the class flickers on while a hand lands is never
+          taken for a palm.
+          The driver reads it from this node; there is no default.
+
+      apple,palm-tool-major:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        minimum: 1
+        maximum: 32767
+        description:
+          Tool area, in the units of the controller's reports, above which a
+          contact is a palm whatever its class. Only for trackpads on which
+          no finger reaches this area.
+
+    dependentRequired:
+      apple,palm-classes: [ "apple,palm-class-tool-major" ]
+      apple,palm-class-tool-major: [ "apple,palm-classes" ]
+      apple,palm-tool-major: [ "apple,palm-classes" ]
+
     allOf:
       - if:
           required:
@@ -213,14 +270,24 @@ properties:
         then:
           properties:
             apple,palm-debounce: false
+      # One palm rule per pad.
+      - if:
+          required:
+            - apple,palm-classes
+        then:
+          properties:
+            apple,palm-debounce: false
+            apple,palm-tool-area: false
       - if:
           required:
             - compatible
         then:
           properties:
-            apple,touch-states: false
             apple,palm-debounce: false
             apple,palm-tool-area: false
+            apple,palm-classes: false
+            apple,palm-class-tool-major: false
+            apple,palm-tool-major: false
       - if:
           required:
             - apple,firmware-managed-reset
@@ -297,6 +364,43 @@ properties:
           Name of the touchscreen firmware that the host sends to the
           coprocessor when the interface is first opened.
 
+      apple,power-method:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [1, 2]
+        default: 1
+        description:
+          The power sequencing protocol of the coprocessor firmware, as
+          described above. With power method 2 the touchscreen owns its
+          lines, so apple,reset-gpios should be given. Without it the driver
+          falls back to the shared apple,afe-reset-gpios of the parent and
+          does not power-cycle the touchscreen itself.
+
+      apple,reset-gpios:
+        maxItems: 1
+        description:
+          Reset line of the touchscreen, described with the level that
+          asserts the reset as its active level. Unlike the multi-touch
+          analog front end reset the touchscreen owns the line, and with
+          power method 2 the host drives it itself during the start
+          sequence instead of using the shared reset of the parent.
+
+      apple,power-gpios:
+        maxItems: 1
+        description:
+          Optional supply enable line of the touchscreen, raised to power
+          the interface on and lowered to power it off during power
+          method 2 transitions.
+
+      touchscreen-size-x:
+        $ref: touchscreen/touchscreen.yaml#/properties/touchscreen-size-x
+
+      touchscreen-size-y:
+        $ref: touchscreen/touchscreen.yaml#/properties/touchscreen-size-y
+
+      touchscreen-x-mm: true
+
+      touchscreen-y-mm: true
+
   mtp:
     type: object
     additionalProperties: false
@@ -308,15 +412,56 @@ required:
   - compatible
   - reg
   - reg-names
-  - interrupts
-  - interrupt-names
   - iommus
-  - apple,fifo-size
-  - apple,helper-cpu
 
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8152-mtp-hid
+    then:
+      required:
+        - mboxes
+        - apple,dma-range
+      properties:
+        reg:
+          minItems: 2
+          maxItems: 2
+        reg-names:
+          items:
+            - const: asc
+            - const: sram
+        interrupts: false
+        interrupt-names: false
+        apple,fifo-size: false
+        apple,helper-cpu: false
+    else:
+      required:
+        - interrupts
+        - interrupt-names
+        - apple,fifo-size
+        - apple,helper-cpu
+      properties:
+        reg:
+          minItems: 4
+          maxItems: 4
+        reg-names:
+          oneOf:
+            - items:
+                - const: config
+                - const: data
+                - const: rmt-config
+                - const: rmt-data
+            - items:
+                - const: rmt-config
+                - const: rmt-data
+                - const: config
+                - const: data
+        mboxes: false
+        apple,dma-range: false
   - if:
       properties:
         compatible:
@@ -409,5 +554,38 @@ examples:
         keyboard {
             hid-country-code = <0>;
             apple,keyboard-layout-id = <0>;
+        };
+    };
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    // MacBook Pro (14-inch, M6, J804)
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        input@314600000 {
+            compatible = "apple,t8152-mtp-hid";
+            reg = <0x3 0x14600000 0x0 0x4000>,
+                  <0x3 0x14c00000 0x0 0x140000>;
+            reg-names = "asc", "sram";
+            mboxes = <&mtp_mbox>;
+            iommus = <&sbr_dart 4>;
+            apple,dma-range = /bits/ 64 <0x10040000000 0x40000000>;
+            apple,afe-reset-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+
+            multi-touch {
+                firmware-name = "apple/tpmtfw-j804.bin";
+                apple,power-method = <2>;
+            };
+
+            keyboard {
+            };
+
+            stm {
+            };
+
+            actuator {
+            };
         };
     };

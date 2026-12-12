@@ -15,6 +15,29 @@ pub(crate) const MAX_ALLOC_BYTES: u64 = 4 * MALLOC_SIZE_MAX;
 /// The highest register index a reply can carry: 16 bits, below the opcode.
 pub(crate) const IOREG_INDEX_MAX: usize = 0xffff;
 
+/// Maximum number of PIO entries in the PMP IOVA table passed to firmware.
+pub(crate) const IOVA_TABLE_MAX_ENTRIES: usize = 170;
+
+/// Virtual address spacing between consecutive PMP PIO mappings.
+pub(crate) const PIO_GRANULARITY: u64 = 0x1000000;
+
+/// Validate an `apple,pio-ranges` element count and return the entry count.
+pub(crate) fn iova_table_entries(n_elems: usize) -> Option<usize> {
+    if n_elems % 2 != 0 {
+        return None;
+    }
+    let entries = n_elems / 2;
+    (entries <= IOVA_TABLE_MAX_ENTRIES).then_some(entries)
+}
+
+/// Validate one PIO mapping range and return the next slot base address.
+pub(crate) fn pio_entry_next_base(pio_base: u64, size: u64) -> Option<u64> {
+    if size == 0 || size > PIO_GRANULARITY {
+        return None;
+    }
+    pio_base.checked_add(PIO_GRANULARITY)
+}
+
 /// The firmware's live allocations: how many, and their total size.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct AllocBudget {
@@ -110,5 +133,38 @@ mod tests {
         assert!(!ioreg_fits(usize::MAX));
         // The index of the last one admitted stays below the opcode.
         assert_eq!(((IOREG_INDEX_MAX as u64) << 32) >> 48, 0);
+    }
+
+    #[test]
+    fn iova_table_bounds_reject_odd_and_overflow() {
+        assert_eq!(iova_table_entries(0), Some(0));
+        assert_eq!(iova_table_entries(2), Some(1));
+        assert_eq!(
+            iova_table_entries(IOVA_TABLE_MAX_ENTRIES * 2),
+            Some(IOVA_TABLE_MAX_ENTRIES)
+        );
+        assert_eq!(iova_table_entries(1), None);
+        assert_eq!(iova_table_entries(3), None);
+        assert_eq!(iova_table_entries((IOVA_TABLE_MAX_ENTRIES + 1) * 2), None);
+        assert_eq!(iova_table_entries(usize::MAX), None);
+    }
+
+    #[test]
+    fn pio_entry_checks_size_and_wrap() {
+        assert_eq!(pio_entry_next_base(0xc000_0000, 0), None);
+        assert_eq!(pio_entry_next_base(0xc000_0000, PIO_GRANULARITY + 1), None);
+        assert_eq!(pio_entry_next_base(0xc000_0000, 0x90000), Some(0xc100_0000));
+        assert_eq!(
+            pio_entry_next_base(0xc000_0000, PIO_GRANULARITY),
+            Some(0xc100_0000)
+        );
+        assert_eq!(
+            pio_entry_next_base(u64::MAX - PIO_GRANULARITY, 0x4000),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            pio_entry_next_base(u64::MAX - PIO_GRANULARITY + 1, 0x4000),
+            None
+        );
     }
 }

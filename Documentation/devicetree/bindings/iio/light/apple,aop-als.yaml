@@ -19,10 +19,12 @@ select:
     compatible:
       contains:
         enum:
+          - apple,t6000-aop-als
           - apple,t6020-aop-als
           - apple,t6030-aop-als
           - apple,t6031-aop-als
           - apple,t6050-aop-als
+          - apple,t8103-aop-als
           - apple,t8112-aop-als
           - apple,t8122-aop-als
           - apple,t8142-aop-als
@@ -34,9 +36,11 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6000-aop-als
               - apple,t6020-aop-als
               - apple,t6031-aop-als
               - apple,t6050-aop-als
+              - apple,t8103-aop-als
               - apple,t8112-aop-als
               - apple,t8122-aop-als
               - apple,t8142-aop-als

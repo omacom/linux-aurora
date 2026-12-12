@@ -57,7 +57,11 @@
 		#interrupt-cells = <2>;
 		#address-cells = <2>;
 		#size-cells = <0>;
-		status = "disabled";
+
+		radio-pmu@e {
+			compatible = "apple,t8122-wifibt-pmu", "apple,radio-pmu";
+			reg = <0xe SPMI_USID>;
+		};
 	};
 
 	aop_spmi1: spmi@2f48d4000 {

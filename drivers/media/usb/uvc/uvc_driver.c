@@ -2183,6 +2183,114 @@ static int uvc_register_chains(struct uvc_device *dev)
 
 static const struct uvc_device_info uvc_quirk_none = { 0 };
 
+static const struct uvc_device_info uvc_insta360_link = {
+	.quirks = UVC_QUIRK_DISABLE_AUTOSUSPEND,
+};
+
+/*
+ * A USB reset leaves the gen-1 Link enumerated, but selecting its UAC
+ * streaming alternate setting makes every video bulk read fail with
+ * -EPROTO. Reselecting the current webcam mode restarts its USB function.
+ * Other values of this vendor control select different USB personalities.
+ */
+#define INSTA360_LINK_USB_MODE_CONTROL 17
+
+static struct uvc_entity *uvc_insta360_mode_unit(struct uvc_device *dev)
+{
+	static const u8 info_guid[16] = {
+		0x2d, 0x67, 0xf1, 0xfa, 0x1b, 0xb7, 0x93, 0x47,
+		0x8c, 0x91, 0x7b, 0x1c, 0x9b, 0x7f, 0x95, 0xf8,
+	};
+	const u8 selector = INSTA360_LINK_USB_MODE_CONTROL;
+	struct uvc_entity *unit;
+
+	if (dev->info != &uvc_insta360_link)
+		return NULL;
+
+	list_for_each_entry(unit, &dev->entities, list) {
+		if (UVC_ENTITY_TYPE(unit) != UVC_VC_EXTENSION_UNIT ||
+		    memcmp(unit->guid, info_guid, sizeof(info_guid)))
+			continue;
+
+		if (unit->extension.bControlSize <= (selector - 1) / 8 ||
+		    !(unit->extension.bmControls[(selector - 1) / 8] &
+		      BIT((selector - 1) % 8)))
+			return NULL;
+
+		return unit;
+	}
+
+	return NULL;
+}
+
+static bool uvc_insta360_restart_after_reset(struct uvc_device *dev)
+{
+	const u8 selector = INSTA360_LINK_USB_MODE_CONTROL;
+	const u8 request_type = USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+	struct uvc_entity *unit = uvc_insta360_mode_unit(dev);
+	__le16 length;
+	u16 index;
+	u8 mode;
+	int ret;
+
+	if (!unit)
+		return false;
+
+	index = unit->id << 8 | dev->intfnum;
+	ret = usb_control_msg_recv(dev->udev, 0, UVC_GET_LEN,
+				   request_type | USB_DIR_IN, selector << 8,
+				   index, &length, sizeof(length),
+				   UVC_CTRL_CONTROL_TIMEOUT, GFP_NOIO);
+	if (ret || le16_to_cpu(length) != sizeof(mode))
+		return false;
+
+	ret = usb_control_msg_recv(dev->udev, 0, UVC_GET_CUR,
+				   request_type | USB_DIR_IN, selector << 8,
+				   index, &mode, sizeof(mode),
+				   UVC_CTRL_CONTROL_TIMEOUT, GFP_NOIO);
+	if (ret || mode != 0)
+		return false;
+
+	ret = usb_control_msg_send(dev->udev, 0, UVC_SET_CUR, request_type,
+				   selector << 8, index, &mode, sizeof(mode),
+				   UVC_CTRL_CONTROL_TIMEOUT, GFP_NOIO);
+	if (ret)
+		return false;
+
+	dev_info(&dev->intf->dev, "Restarting webcam mode after USB reset\n");
+	return true;
+}
+
+/*
+ * A powered Link can also arrive in this state after another host owned it.
+ * Count all -EPROTO completions since the stream started, even when
+ * successful transfers occurred between them. Each error retires one URB.
+ * The count therefore reaches UVC_URBS only once per stream start, when
+ * the entire bulk queue has stopped. Recover if the mic endpoint is active.
+ */
+void uvc_insta360_bulk_error(struct uvc_streaming *stream)
+{
+	struct uvc_device *dev = stream->dev;
+	struct usb_device *udev = dev->udev;
+	unsigned int i;
+
+	if (dev->info != &uvc_insta360_link ||
+	    atomic_inc_return(&stream->bulk.protocol_errors) != UVC_URBS ||
+	    !uvc_insta360_mode_unit(dev))
+		return;
+
+	for (i = 1; i < ARRAY_SIZE(udev->ep_in); i++) {
+		struct usb_host_endpoint *ep = READ_ONCE(udev->ep_in[i]);
+
+		/* On the Link the microphone is the only isochronous input. */
+		if (ep && usb_endpoint_is_isoc_in(&ep->desc) &&
+		    READ_ONCE(udev->state) != USB_STATE_NOTATTACHED) {
+			usb_queue_reset_device(dev->intf);
+			return;
+		}
+	}
+}
+
 static int uvc_probe(struct usb_interface *intf,
 		     const struct usb_device_id *id)
 {
@@ -2262,6 +2370,12 @@ static int uvc_probe(struct usb_interface *intf,
 	ret = uvc_parse_control(dev);
 	if (ret < 0) {
 		uvc_dbg(dev, PROBE, "Unable to parse UVC descriptors\n");
+		goto error;
+	}
+
+	/* The Link disconnects and probes again on a new USB device. */
+	if (udev->reset_in_progress && uvc_insta360_restart_after_reset(dev)) {
+		ret = -ENODEV;
 		goto error;
 	}
 
@@ -2412,6 +2526,9 @@ static int __uvc_resume(struct usb_interface *intf, int reset)
 	if (intf->cur_altsetting->desc.bInterfaceSubClass ==
 	    UVC_SC_VIDEOCONTROL) {
 		if (reset) {
+			if (uvc_insta360_restart_after_reset(dev))
+				return 0;
+
 			ret = uvc_ctrl_restore_values(dev);
 			if (ret < 0)
 				return ret;
@@ -3170,7 +3287,7 @@ static const struct usb_device_id uvc_ids[] = {
 	  .bInterfaceClass	= USB_CLASS_VIDEO,
 	  .bInterfaceSubClass	= 1,
 	  .bInterfaceProtocol	= 0,
-	  .driver_info		= UVC_INFO_QUIRK(UVC_QUIRK_DISABLE_AUTOSUSPEND) },
+	  .driver_info		= (kernel_ulong_t)&uvc_insta360_link },
 	/* Intel Realsense D410/ASR depth camera */
 	{ .match_flags		= USB_DEVICE_ID_MATCH_DEVICE
 				| USB_DEVICE_ID_MATCH_INT_INFO,

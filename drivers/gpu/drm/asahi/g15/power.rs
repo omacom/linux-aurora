@@ -39,7 +39,7 @@ static_assert!(pstate::STATS_SLOTS == super::fw::channels::RING_SLOTS);
 
 impl Firmware {
     /// HardwareDataA's state words, as the firmware last wrote them.
-    fn pstate_words(&self) -> Result<pstate::HwWords> {
+    pub(crate) fn pstate_words(&self) -> Result<pstate::HwWords> {
         let hw = self.init.hwdata.as_ref().ok_or(ENODEV)?;
         let word = |offset: usize| hw.r32(hwdata::HWDATA_A + offset);
         Ok(pstate::HwWords {
@@ -63,5 +63,33 @@ impl Firmware {
             .unwrap_or(self.channels.stats_seen);
         let table = pstate::Table::from_mhz(board::table_a_mhz(&self.session.adt));
         pstate::write(f, &seen, &hw, &table)
+    }
+}
+
+/// The GPU busy edge last reported to the PMP CPU memory-floor governor
+/// (`apple,cpu-memory-floor`). Busy is reported before a publication can reach
+/// the firmware and idle only once all published flights retire, fail, or drop.
+pub(crate) struct PmpFloorBusy(bool);
+
+impl PmpFloorBusy {
+    pub(crate) const fn new() -> Self {
+        Self(false)
+    }
+
+    pub(crate) fn report(&mut self, busy: bool) {
+        if self.0 != busy {
+            self.0 = busy;
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: callable in any context except NMI; takes no GPU state.
+            unsafe {
+                kernel::bindings::apple_pmp_floor_gpu_activity(busy)
+            };
+        }
+    }
+}
+
+impl Drop for PmpFloorBusy {
+    fn drop(&mut self) {
+        self.report(false);
     }
 }

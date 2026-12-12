@@ -22,6 +22,7 @@
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -35,6 +36,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/refcount.h>
 #include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
@@ -42,6 +44,9 @@
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+
+#include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -1007,6 +1012,313 @@ struct apr_variant {
 	/* Optional per-machine APRI file that replaces the built-in rows. */
 	const char *firmware_name;
 	const struct apri_layout *apri;
+	/*
+	 * The same compatible's engine without the SCODEC windows, used for a
+	 * node whose reg-names lack one of this variant's windows.
+	 */
+	const struct apr_variant *standalone;
+};
+
+/*
+ * T8122 (M3) power-up rows: the SCODEC-system window (aux), the engine (core),
+ * and the AXI-to-fabric wrapper. Each row replaces the whole register with the
+ * value macOS 27.2 writes before its first ProRes job, observed across eight
+ * identical power-on cycles in an MMIO trace on a J615 (MacBook Air 15" M3).
+ */
+static const struct apr_tunable apr_t8122_aux_tunables[] = {
+	APR_ROW(0x008, 0x00000001),
+	APR_ROW(0x00c, 0x7f7f0001),
+	APR_ROW(0x014, 0x01100110),
+	APR_ROW(0x018, 0x7f007f00),
+	APR_ROW(0x01c, 0xa000004c),
+	APR_ROW(0x020, 0x001c0090),
+	APR_ROW(0x024, 0xa000004c),
+	APR_ROW(0x028, 0x08000002),
+	APR_ROW(0x1000, 0x00000000),
+	APR_ROW(0x1004, 0x00000000),
+	APR_ROW(0x1008, 0x00000000),
+	APR_ROW(0x100c, 0x00000000),
+	APR_ROW(0x1010, 0x00000000),
+	APR_ROW(0x1014, 0x00000000),
+	APR_ROW(0x1018, 0x00000000),
+	APR_ROW(0x101c, 0x00000000),
+	APR_ROW(0x1020, 0x00000000),
+	APR_ROW(0x1024, 0x00000000),
+	APR_ROW(0x1028, 0x00000000),
+	APR_ROW(0x102c, 0x00000000),
+	APR_ROW(0x1030, 0x00000000),
+	APR_ROW(0x1034, 0x00000000),
+	APR_ROW(0x1038, 0x00000000),
+	APR_ROW(0x103c, 0x00000000),
+	APR_ROW(0x1040, 0x00000000),
+	APR_ROW(0x1044, 0x00000000),
+	APR_ROW(0x1048, 0x00000000),
+	APR_ROW(0x104c, 0x00000000),
+	APR_ROW(0x1050, 0x00000000),
+	APR_ROW(0x1054, 0x00000000),
+	APR_ROW(0x1058, 0x00000000),
+	APR_ROW(0x105c, 0x00000000),
+	APR_ROW(0x1060, 0x00000000),
+	APR_ROW(0x1064, 0x00000000),
+	APR_ROW(0x1068, 0x00000000),
+	APR_ROW(0x106c, 0x00000000),
+	APR_ROW(0x1070, 0x00000000),
+	APR_ROW(0x1074, 0x00000000),
+	APR_ROW(0x1078, 0x00000000),
+	APR_ROW(0x107c, 0x00000000),
+	APR_ROW(0x1080, 0x00000000),
+	APR_ROW(0x1084, 0x00000000),
+	APR_ROW(0x1088, 0x00000000),
+	APR_ROW(0x108c, 0x00000000),
+	APR_ROW(0x1090, 0x00000000),
+	APR_ROW(0x1094, 0x00000000),
+	APR_ROW(0x1098, 0x00000000),
+	APR_ROW(0x109c, 0x00000000),
+	APR_ROW(0x10a0, 0x00000000),
+	APR_ROW(0x10a4, 0x00000000),
+	APR_ROW(0x10a8, 0x00000000),
+	APR_ROW(0x10ac, 0x00000000),
+};
+
+static const struct apr_tunable apr_t8122_engine_tunables[] = {
+	APR_ROW(0x008, 0x00000008),
+	APR_ROW(0x118, 0x00000600),
+	APR_ROW(0x11c, 0x00000600),
+	APR_ROW(0x148, 0x00000001),
+	APR_ROW(0x180, 0x800a0600),
+	APR_ROW(0x184, 0x00000001),
+	APR_ROW(0x188, 0x07c00040),
+	APR_ROW(0x1c0, 0x80040600),
+	APR_ROW(0x1c4, 0x00000003),
+	APR_ROW(0x1c8, 0x060000c0),
+	APR_ROW(0x200, 0x80050600),
+	APR_ROW(0x204, 0x00000002),
+	APR_ROW(0x208, 0x06c000c0),
+	APR_ROW(0x240, 0x80000600),
+	APR_ROW(0x244, 0x00000007),
+	APR_ROW(0x248, 0x00000040),
+	APR_ROW(0x280, 0x80010600),
+	APR_ROW(0x284, 0x00000006),
+	APR_ROW(0x288, 0x00000080),
+	APR_ROW(0x2c0, 0x80020600),
+	APR_ROW(0x2c4, 0x00000005),
+	APR_ROW(0x2c8, 0x00000040),
+	APR_ROW(0x300, 0x80030600),
+	APR_ROW(0x304, 0x00000004),
+	APR_ROW(0x308, 0x00000040),
+	APR_ROW(0x340, 0x81000047),
+	APR_ROW(0x344, 0x0b0a0908),
+	APR_ROW(0x348, 0x00000720),
+	APR_ROW(0x34c, 0x00000140),
+	APR_ROW(0x350, 0x00928170),
+	APR_ROW(0x380, 0x800b0a00),
+	APR_ROW(0x384, 0x0000000c),
+	APR_ROW(0x388, 0x07800040),
+	APR_ROW(0x394, 0x00180000),
+	APR_ROW(0x500, 0x80060580),
+	APR_ROW(0x504, 0x0000000d),
+	APR_ROW(0x508, 0x06c000a0),
+	APR_ROW(0x540, 0x80000580),
+	APR_ROW(0x544, 0x00000011),
+	APR_ROW(0x548, 0x00000080),
+	APR_ROW(0x580, 0x80010580),
+	APR_ROW(0x584, 0x00000010),
+	APR_ROW(0x588, 0x00000080),
+	APR_ROW(0x5c0, 0x80020580),
+	APR_ROW(0x5c4, 0x0000000f),
+	APR_ROW(0x5c8, 0x00000040),
+	APR_ROW(0x600, 0x80030580),
+	APR_ROW(0x604, 0x0000000e),
+	APR_ROW(0x608, 0x00000040),
+	APR_ROW(0x640, 0x80070051),
+	APR_ROW(0x644, 0x00071716),
+	APR_ROW(0x648, 0x07ff0003),
+	APR_ROW(0x650, 0x06000040),
+	APR_ROW(0x680, 0x80081051),
+	APR_ROW(0x684, 0x00071514),
+	APR_ROW(0x688, 0x07ff0003),
+	APR_ROW(0x690, 0x06400040),
+	APR_ROW(0x6c0, 0x80092051),
+	APR_ROW(0x6c4, 0x00071312),
+	APR_ROW(0x6c8, 0x07ff0003),
+	APR_ROW(0x6d0, 0x06800040),
+	APR_ROW(0x700, 0x800b0980),
+	APR_ROW(0x704, 0x00000018),
+	APR_ROW(0x708, 0x076000a0),
+	APR_ROW(0x714, 0x00180000),
+};
+
+static const struct apr_tunable apr_t8122_wrapper_tunables[] = {
+	APR_ROW(0x000, 0x00000211),
+	APR_ROW(0x00c, 0x00016800),
+	APR_ROW(0x010, 0x0000b400),
+	APR_ROW(0x040, 0x000000a0),
+	APR_ROW(0x044, 0x000000a0),
+	APR_ROW(0x048, 0x81000005),
+	APR_ROW(0x050, 0x00050020),
+	APR_ROW(0x054, 0x000a0020),
+	APR_ROW(0x108, 0x00100031),
+	APR_ROW(0x10c, 0x00016800),
+	APR_ROW(0x110, 0x0000b400),
+	APR_ROW(0x148, 0x01000005),
+	APR_ROW(0x200, 0x80000050),
+	APR_ROW(0x204, 0x80120012),
+	APR_ROW(0x208, 0x80120012),
+	APR_ROW(0x20c, 0x80120008),
+	APR_ROW(0x210, 0x80120008),
+	APR_ROW(0x214, 0x80120008),
+	APR_ROW(0x240, 0x8000001a),
+	APR_ROW(0x244, 0x80120000),
+	APR_ROW(0x248, 0x80140002),
+	APR_ROW(0x24c, 0x80140002),
+	APR_ROW(0x250, 0x80140002),
+	APR_ROW(0x254, 0x80140002),
+	APR_ROW(0x258, 0x8000003c),
+	APR_ROW(0x600, 0xc0100001),
+	APR_ROW(0xc00, 0x01ffffff),
+	APR_ROW(0xd48, 0x00200000),
+	APR_ROW(0xe58, 0x00200020),
+	APR_ROW(0xf68, 0x01400100),
+	APR_ROW(0x1078, 0x01000100),
+	APR_ROW(0x107c, 0x07ff07ff),
+	APR_ROW(0x1080, 0x0fff0000),
+	APR_ROW(0x1084, 0x07ff07ff),
+	APR_ROW(0x1088, 0x0fff0000),
+	APR_ROW(0x1200, 0x00000101),
+};
+
+static const struct apr_variant apr_t8122 = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.engine_tunables = apr_t8122_engine_tunables,
+	.num_engine_tunables = ARRAY_SIZE(apr_t8122_engine_tunables),
+	.wrapper_tunables = apr_t8122_wrapper_tunables,
+	.num_wrapper_tunables = ARRAY_SIZE(apr_t8122_wrapper_tunables),
+	.aux_tunables = apr_t8122_aux_tunables,
+	.num_aux_tunables = ARRAY_SIZE(apr_t8122_aux_tunables),
+	.reg_names = { "core", "wrapper", "aux" },
+	.num_regs = 3,
+	.num_irqs = 2,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+};
+
+/*
+ * T8112 (M2) power-up rows: the engine (core) and AXI-to-fabric wrapper.
+ * Each row replaces the whole register with the value macOS 27.2 writes
+ * before its first ProRes job, observed across seven power-on cycles in an
+ * MMIO trace of the core and wrapper windows on a J473 (Mac mini M2).
+ */
+static const struct apr_tunable apr_t8112_engine_tunables[] = {
+	{ 0x008, 0xffffffff, 0x00000008 },
+	{ 0x118, 0xffffffff, 0x00000600 },
+	{ 0x148, 0xffffffff, 0x00000001 },
+	{ 0x180, 0xffffffff, 0x800a04ff },
+	{ 0x184, 0xffffffff, 0x00000001 },
+	{ 0x188, 0xffffffff, 0x07c00040 },
+	{ 0x1c0, 0xffffffff, 0x800404ff },
+	{ 0x1c4, 0xffffffff, 0x00000003 },
+	{ 0x1c8, 0xffffffff, 0x060000c0 },
+	{ 0x200, 0xffffffff, 0x800504ff },
+	{ 0x204, 0xffffffff, 0x00000002 },
+	{ 0x208, 0xffffffff, 0x06c000c0 },
+	{ 0x240, 0xffffffff, 0x800004ff },
+	{ 0x244, 0xffffffff, 0x00000007 },
+	{ 0x248, 0xffffffff, 0x00000040 },
+	{ 0x280, 0xffffffff, 0x800104ff },
+	{ 0x284, 0xffffffff, 0x00000006 },
+	{ 0x288, 0xffffffff, 0x00000080 },
+	{ 0x2c0, 0xffffffff, 0x800204ff },
+	{ 0x2c4, 0xffffffff, 0x00000005 },
+	{ 0x2c8, 0xffffffff, 0x00000040 },
+	{ 0x300, 0xffffffff, 0x800304ff },
+	{ 0x304, 0xffffffff, 0x00000004 },
+	{ 0x308, 0xffffffff, 0x00000040 },
+	{ 0x340, 0xffffffff, 0x810707c7 },
+	{ 0x344, 0xffffffff, 0x0b0a0908 },
+	{ 0x348, 0xffffffff, 0x00000020 },
+	{ 0x34c, 0xffffffff, 0x000000ff },
+	{ 0x350, 0xffffffff, 0x00928170 },
+	{ 0x380, 0xffffffff, 0x800b08ff },
+	{ 0x384, 0xffffffff, 0x0000000c },
+	{ 0x388, 0xffffffff, 0x07800040 },
+	{ 0x394, 0xffffffff, 0x00180000 },
+	{ 0x500, 0xffffffff, 0x80060480 },
+	{ 0x504, 0xffffffff, 0x0000000d },
+	{ 0x508, 0xffffffff, 0x06c000a0 },
+	{ 0x540, 0xffffffff, 0x80000480 },
+	{ 0x544, 0xffffffff, 0x00000011 },
+	{ 0x548, 0xffffffff, 0x00000080 },
+	{ 0x580, 0xffffffff, 0x80010480 },
+	{ 0x584, 0xffffffff, 0x00000010 },
+	{ 0x588, 0xffffffff, 0x00000080 },
+	{ 0x5c0, 0xffffffff, 0x80020480 },
+	{ 0x5c4, 0xffffffff, 0x0000000f },
+	{ 0x5c8, 0xffffffff, 0x00000040 },
+	{ 0x600, 0xffffffff, 0x80030480 },
+	{ 0x604, 0xffffffff, 0x0000000e },
+	{ 0x608, 0xffffffff, 0x00000040 },
+	{ 0x640, 0xffffffff, 0x80070051 },
+	{ 0x644, 0xffffffff, 0x00001716 },
+	{ 0x648, 0xffffffff, 0x00ff0003 },
+	{ 0x650, 0xffffffff, 0x06000040 },
+	{ 0x680, 0xffffffff, 0x80081051 },
+	{ 0x684, 0xffffffff, 0x00001514 },
+	{ 0x688, 0xffffffff, 0x00ff0003 },
+	{ 0x690, 0xffffffff, 0x06400040 },
+	{ 0x6c0, 0xffffffff, 0x80092051 },
+	{ 0x6c4, 0xffffffff, 0x00001312 },
+	{ 0x6c8, 0xffffffff, 0x00ff0003 },
+	{ 0x6d0, 0xffffffff, 0x06800040 },
+	{ 0x700, 0xffffffff, 0x800b0880 },
+	{ 0x704, 0xffffffff, 0x00000018 },
+	{ 0x708, 0xffffffff, 0x076000a0 },
+	{ 0x714, 0xffffffff, 0x00180000 },
+};
+
+static const struct apr_tunable apr_t8112_wrapper_tunables[] = {
+	{ 0x000, 0xffffffff, 0x00000211 },
+	{ 0x00c, 0xffffffff, 0x00016800 },
+	{ 0x010, 0xffffffff, 0x0000b400 },
+	{ 0x040, 0xffffffff, 0x000000a0 },
+	{ 0x044, 0xffffffff, 0x000000a0 },
+	{ 0x048, 0xffffffff, 0x01000000 },
+	{ 0x050, 0xffffffff, 0x00150100 },
+	{ 0x054, 0xffffffff, 0x002a0080 },
+	{ 0x108, 0xffffffff, 0x00000011 },
+	{ 0x10c, 0xffffffff, 0x00016800 },
+	{ 0x110, 0xffffffff, 0x0000b400 },
+	{ 0x400, 0xffffffff, 0xc0000001 },
+	{ 0x600, 0xffffffff, 0x01ffffff },
+	{ 0x738, 0xffffffff, 0x0020000a },
+	{ 0x798, 0xffffffff, 0x00100020 },
+	{ 0x7f8, 0xffffffff, 0x01000080 },
+	{ 0x858, 0xffffffff, 0x01000080 },
+	{ 0x85c, 0xffffffff, 0x03ff0008 },
+	{ 0x864, 0xffffffff, 0x03ff03ff },
+	{ 0x868, 0xffffffff, 0x0fff0000 },
+	{ 0x900, 0xffffffff, 0x00000101 },
+	{ 0x860, 0xffffffff, 0x01750000 },
+};
+
+static const struct apr_variant apr_t8112 = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.engine_tunables = apr_t8112_engine_tunables,
+	.num_engine_tunables = ARRAY_SIZE(apr_t8112_engine_tunables),
+	.wrapper_tunables = apr_t8112_wrapper_tunables,
+	.num_wrapper_tunables = ARRAY_SIZE(apr_t8112_wrapper_tunables),
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 2,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_ENCODE_DESC_BYTES,
 };
 
 static const struct apr_variant apr_t8140 = {
@@ -1038,6 +1350,25 @@ static const struct apr_variant apr_t6000 = {
 	.desc_bytes = APR_ENCODE_DESC_BYTES,
 };
 
+/*
+ * T6041 apr1, outside the SCODEC block: core and wrapper windows only, its
+ * own wrapper rows and no built-in rows, so it runs only with its file.
+ */
+static const struct apr_variant apr_t6041_standalone = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6041_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6041_standalone,
+};
+
 static const struct apr_variant apr_t6041 = {
 	.build_desc = apr_build_desc,
 	.stats = {
@@ -1057,6 +1388,44 @@ static const struct apr_variant apr_t6041 = {
 	.desc_bytes = APR_DESC_BYTES,
 	.firmware_name = APRI_T6041_FIRMWARE_NAME,
 	.apri = &apri_t6041,
+	.standalone = &apr_t6041_standalone,
+};
+
+/* T6031 and T6032 apr1 (and T6032 apr3): the engine outside the SCODEC block. */
+static const struct apr_variant apr_t6031_standalone = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper" },
+	.num_regs = 2,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6031_STANDALONE_FIRMWARE_NAME,
+	.apri = &apri_t6031_standalone,
+};
+
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra): the SCODEC ProRes engine of T6030's
+ * generation, with the core, wrapper and aux windows and one interrupt. No
+ * built-in rows: the per-machine file carries all three blocks.
+ */
+static const struct apr_variant apr_t6031 = {
+	.build_desc = apr_build_desc_v0,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux" },
+	.num_regs = 3,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T6031_FIRMWARE_NAME,
+	.apri = &apri_t6031,
+	.standalone = &apr_t6031_standalone,
 };
 
 /* T6041's engine and windows, with T8132's own wrapper table; no built-in rows. */
@@ -1123,6 +1492,22 @@ static const struct apr_variant apr_t8142 = {
 	.apri = &apri_t8142,
 };
 
+/* T8142's engine and windows, with 0 EL1 wrapper rows; no built-in rows. */
+static const struct apr_variant apr_t8152 = {
+	.build_desc = apr_build_desc,
+	.stats = {
+		{ APR_REG_STATS0_LO, APR_REG_STATS0_HI, APR_REG_STATS0_SIZE },
+		{ APR_REG_STATS1_LO, APR_REG_STATS1_HI, APR_REG_STATS1_SIZE },
+	},
+	.reg_names = { "core", "wrapper", "aux", "ctrl" },
+	.num_regs = 4,
+	.num_irqs = 1,
+	.ring_bytes = APR_RING_BYTES,
+	.desc_bytes = APR_DESC_BYTES,
+	.firmware_name = APRI_T8152_FIRMWARE_NAME,
+	.apri = &apri_t8152,
+};
+
 struct apr_ctx;
 
 /*
@@ -1143,6 +1528,188 @@ static struct apr_buf *to_apr_buf(struct vb2_v4l2_buffer *vbuf)
 }
 
 /*
+ * Refcounted wrapper around vb2_dma_contig_memops so DMA backing, IOMMU
+ * mappings, dma_buf attachments, and device references can be quarantined
+ * independently of vb2 buffer completion if an engine reset fails.
+ */
+struct apr_vb2_mem {
+	refcount_t refs;
+	void *priv;
+	struct dma_buf *dbuf;
+	struct device *dev;
+	bool mapped;
+};
+
+static struct apr_vb2_mem *apr_vb2_get(struct vb2_buffer *vb)
+{
+	struct apr_vb2_mem *mem = vb ? vb->planes[0].mem_priv : NULL;
+
+	if (!mem)
+		return NULL;
+	refcount_inc(&mem->refs);
+	return mem;
+}
+
+static void apr_vb2_put(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	if (!mem || !refcount_dec_and_test(&mem->refs))
+		return;
+	if (mem->priv) {
+		if (mem->dbuf) {
+			if (mem->mapped)
+				vb2_dma_contig_memops.unmap_dmabuf(mem->priv);
+			vb2_dma_contig_memops.detach_dmabuf(mem->priv);
+			dma_buf_put(mem->dbuf);
+		} else {
+			vb2_dma_contig_memops.put(mem->priv);
+		}
+	}
+	if (mem->dev)
+		put_device(mem->dev);
+	kfree(mem);
+}
+
+static void *apr_vb2_alloc(struct vb2_buffer *vb, struct device *dev,
+			   unsigned long size)
+{
+	struct apr_vb2_mem *mem;
+
+	mem = kzalloc_obj(*mem);
+	if (!mem)
+		return ERR_PTR(-ENOMEM);
+	mem->priv = vb2_dma_contig_memops.alloc(vb, dev, size);
+	if (IS_ERR(mem->priv)) {
+		void *err = mem->priv;
+
+		kfree(mem);
+		return err;
+	}
+	mem->dev = get_device(dev);
+	refcount_set(&mem->refs, 1);
+	return mem;
+}
+
+static void *apr_vb2_attach(struct vb2_buffer *vb, struct device *dev,
+			    struct dma_buf *dbuf, unsigned long size)
+{
+	struct apr_vb2_mem *mem;
+
+	mem = kzalloc_obj(*mem);
+	if (!mem)
+		return ERR_PTR(-ENOMEM);
+	mem->priv = vb2_dma_contig_memops.attach_dmabuf(vb, dev, dbuf, size);
+	if (IS_ERR(mem->priv)) {
+		void *err = mem->priv;
+
+		kfree(mem);
+		return err;
+	}
+	/* vb2 may drop its dma_buf and device references while quarantined. */
+	get_dma_buf(dbuf);
+	mem->dbuf = dbuf;
+	mem->dev = get_device(dev);
+	refcount_set(&mem->refs, 1);
+	return mem;
+}
+
+static int apr_vb2_map(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+	int ret;
+
+	if (mem->mapped)
+		return 0;
+	ret = vb2_dma_contig_memops.map_dmabuf(mem->priv);
+	if (!ret)
+		mem->mapped = true;
+	return ret;
+}
+
+static void apr_vb2_unmap(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	/*
+	 * Normal completions release the job reference before returning the
+	 * buffer to vb2, so refs == 1 here. A quarantined buffer keeps
+	 * refs > 1 and stays mapped until hardware is isolated.
+	 */
+	if (!mem->mapped || refcount_read(&mem->refs) > 1)
+		return;
+	if (mem->priv)
+		vb2_dma_contig_memops.unmap_dmabuf(mem->priv);
+	mem->mapped = false;
+}
+
+static void *apr_vb2_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	return vb2_dma_contig_memops.cookie(vb, mem->priv);
+}
+
+static void *apr_vb2_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	return vb2_dma_contig_memops.vaddr(vb, mem->priv);
+}
+
+static int apr_vb2_mmap(void *buf_priv, struct vm_area_struct *vma)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	return vb2_dma_contig_memops.mmap(mem->priv, vma);
+}
+
+static struct dma_buf *apr_vb2_export(struct vb2_buffer *vb, void *buf_priv,
+				      unsigned long flags)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	return vb2_dma_contig_memops.get_dmabuf(vb, mem->priv, flags);
+}
+
+static unsigned int apr_vb2_num_users(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	return vb2_dma_contig_memops.num_users(mem->priv);
+}
+
+static void apr_vb2_prepare(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	vb2_dma_contig_memops.prepare(mem->priv);
+}
+
+static void apr_vb2_finish(void *buf_priv)
+{
+	struct apr_vb2_mem *mem = buf_priv;
+
+	vb2_dma_contig_memops.finish(mem->priv);
+}
+
+static const struct vb2_mem_ops apr_vb2_memops = {
+	.alloc = apr_vb2_alloc,
+	.put = apr_vb2_put,
+	.get_dmabuf = apr_vb2_export,
+	.cookie = apr_vb2_cookie,
+	.vaddr = apr_vb2_vaddr,
+	.mmap = apr_vb2_mmap,
+	.prepare = apr_vb2_prepare,
+	.finish = apr_vb2_finish,
+	.map_dmabuf = apr_vb2_map,
+	.unmap_dmabuf = apr_vb2_unmap,
+	.attach_dmabuf = apr_vb2_attach,
+	.detach_dmabuf = apr_vb2_put,
+	.num_users = apr_vb2_num_users,
+};
+
+/*
  * A driver-owned copy of one decoder source frame, the only input the engine
  * reads. The decode descriptor has no input length: the engine follows the
  * frame's in-band sizes, which are checked on this copy, out of userspace's
@@ -1154,16 +1721,34 @@ struct apr_bounce {
 	size_t size;
 };
 
+/* Retained DMA ownership for a job whose engine reset failed. */
+struct apr_quarantine_job {
+	struct apr_vb2_mem *src_mem;
+	struct apr_vb2_mem *dst_mem;
+	struct apr_bounce bounce;
+};
+
 /* A job in the ring; its buffers left the m2m queues when it was published. */
 struct apr_job {
 	struct apr_ctx *ctx;
 	struct vb2_v4l2_buffer *src;
 	struct vb2_v4l2_buffer *dst;
+	struct apr_vb2_mem *src_mem;	/* encode input DMA backing ref */
+	struct apr_vb2_mem *dst_mem;	/* output DMA backing ref */
 	u32 end;		/* ring pointer just past its descriptor */
 	u16 id;			/* decode job id in the descriptor */
 	u32 sequence;
 	u32 bytes;		/* decoded payload */
 	int err;		/* forced result: engine error or cancellation */
+};
+
+/*
+ * A job whose buffers stay queued, never given back to vb2, because the
+ * engine may still write them. The file keeps its context and queues.
+ */
+struct apr_parked {
+	struct apr_job job;
+	struct file *file;
 };
 
 struct apr_dev {
@@ -1213,8 +1798,13 @@ struct apr_dev {
 	u16 next_id;		/* id for the next decode job, never 0 */
 	bool ring_ready;	/* engine registers programmed since power-up */
 	bool broken;		/* timed out with no way to reset */
+	bool dma_quarantined;	/* unreset DMA backing/ring/stats retained */
 	bool hung;		/* ring state is inconsistent, reset now */
 	bool resetting;		/* the watchdog is resetting the engine */
+	struct apr_quarantine_job quarantine[APR_MAX_INFLIGHT];
+	unsigned int nquarantined;
+	struct apr_parked parked[APR_MAX_INFLIGHT];
+	unsigned int nparked;
 	unsigned long progress;	/* jiffies of the last start or completion */
 	struct delayed_work watchdog;
 
@@ -1231,11 +1821,15 @@ struct apr_ctx {
 	struct v4l2_pix_format_mplane dst_fmt;
 	const struct apr_fmt *raw;
 	bool decode;
+	bool raw_decode;
 	bool source_valid;
 	bool decode_444;
 	/* LAST went out for a resolution change: wait for CAPTURE to restart. */
 	bool drc_pending;
 	atomic_t inflight;	/* jobs in the ring not yet given back to vb2 */
+	struct file *file;
+	unsigned int parked;	/* jobs in apr_dev.parked, under hw_lock */
+	bool stopping;		/* STREAMOFF: publish no job, under hw_lock */
 	enum apr_profile stream_profile;	/* fixed while OUTPUT streams */
 	u32 sequence;
 };
@@ -1247,15 +1841,28 @@ static struct apr_ctx *apr_file_to_ctx(struct file *file)
 
 /* ---- hardware ---------------------------------------------------------- */
 
-static void apr_write(struct apr_dev *apr, u32 reg, u32 val)
+VISIBLE_IF_KUNIT void apr_write(struct apr_dev *apr, u32 reg, u32 val)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apr_write, apr, reg, val);
 	writel_relaxed(val, apr->regs + reg);
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_write);
 
-static u32 apr_read(struct apr_dev *apr, u32 reg)
+VISIBLE_IF_KUNIT u32 apr_read(struct apr_dev *apr, u32 reg)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apr_read, apr, reg);
 	return readl_relaxed(apr->regs + reg);
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_read);
+
+VISIBLE_IF_KUNIT int apr_hw_reset(struct apr_dev *apr)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apr_hw_reset, apr);
+	if (!apr->reset)
+		return -ENODEV;
+	return reset_control_reset(apr->reset);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_hw_reset);
 
 /*
  * Program the engine from power-up state. The ring must be installed before
@@ -1398,14 +2005,16 @@ static void apr_fill_frame(struct apr_ctx *ctx, struct vb2_v4l2_buffer *src,
 	};
 }
 
-static void apr_bounce_free(struct apr_dev *apr, struct apr_bounce *b)
+VISIBLE_IF_KUNIT void apr_bounce_free(struct apr_dev *apr, struct apr_bounce *b)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apr_bounce_free, apr, b);
 	if (!b->sgt)
 		return;
 	dma_vunmap_noncontiguous(apr->dev, b->vaddr);
 	dma_free_noncontiguous(apr->dev, b->size, b->sgt, DMA_TO_DEVICE);
 	*b = (struct apr_bounce){};
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_bounce_free);
 
 /* Called once no job is in the ring, from runtime suspend and removal. */
 static void apr_bounce_free_all(struct apr_dev *apr)
@@ -1506,17 +2115,107 @@ static int apr_fill_decode_frame(struct apr_ctx *ctx,
 	return 0;
 }
 
+static u32 apr_raw_bayer_plane_size(u32 stride, u32 height)
+{
+	return stride * ALIGN(height / 2, 16);
+}
+
+static int apr_fill_raw_decode_frame(struct apr_ctx *ctx,
+				     struct vb2_v4l2_buffer *src,
+				     struct vb2_v4l2_buffer *dst,
+				     struct apr_bounce *b,
+				     struct apr_raw_decode_frame *f)
+{
+	const struct v4l2_pix_format_mplane *d = &ctx->dst_fmt;
+	struct apr_dev *apr = ctx->apr;
+	struct apr_raw_info info;
+	u32 offset = src->vb2_buf.planes[0].data_offset;
+	u32 payload = vb2_get_plane_payload(&src->vb2_buf, 0);
+	u32 stride, plane_size;
+	dma_addr_t output;
+	u8 *data;
+	int ret;
+
+	ret = to_apr_buf(src)->parse_err;
+	if (ret)
+		return ret;
+	if (vb2_plane_size(&dst->vb2_buf, 0) < d->plane_fmt[0].sizeimage)
+		return -EINVAL;
+	data = vb2_plane_vaddr(&src->vb2_buf, 0);
+	if (!data || offset > payload)
+		return -EINVAL;
+	ret = apr_bounce_reserve(apr, b, payload - offset);
+	if (ret)
+		return ret;
+	memcpy(b->vaddr, data + offset, payload - offset);
+	ret = apr_parse_raw_frame(b->vaddr, payload - offset, &info);
+	if (ret)
+		return ret;
+	if (info.width != d->width || info.height != d->height)
+		return -EINVAL;
+	dma_sync_sgtable_for_device(apr->dev, b->sgt, DMA_TO_DEVICE);
+
+	stride = d->plane_fmt[0].bytesperline;
+	plane_size = apr_raw_bayer_plane_size(stride, d->height);
+	output = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+	*f = (struct apr_raw_decode_frame){
+		.width = info.width,
+		.height = info.height,
+		.stride = stride,
+		.input = sg_dma_address(b->sgt->sgl),
+		.planes = {
+			output,
+			output + (u64)plane_size,
+			output + (u64)plane_size * 2,
+			output + (u64)plane_size * 3,
+		},
+	};
+	return 0;
+}
+
+static const struct v4l2_event apr_eos = {
+	.type = V4L2_EVENT_EOS,
+};
+
+/*
+ * Prepare an empty CAPTURE buffer to end a drain or resolution change.
+ * Because the queues use V4L2_BUF_FLAG_TIMESTAMP_COPY, vb2 does not clear
+ * timestamp, copied_timestamp, timecode, field, or previous frame flags on a
+ * recycled buffer.
+ */
+void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst)
+{
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->vb2_buf.timestamp = 0;
+	dst->vb2_buf.copied_timestamp = 0;
+	memset(&dst->timecode, 0, sizeof(dst->timecode));
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_reset_empty_last_buf);
+
 /*
  * Give a job's buffers back to vb2. Safe in interrupt context. Not inlined,
  * so ftrace can time completions against apr_device_run and apr_irq.
  */
-static noinline void apr_complete(struct apr_dev *apr, struct apr_job *job)
+VISIBLE_IF_KUNIT noinline void apr_complete(struct apr_dev *apr,
+					    struct apr_job *job)
 {
-	struct apr_ctx *ctx = job->ctx;
-	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
-	struct vb2_v4l2_buffer *src = job->src, *dst = job->dst;
-	int err = job->err;
+	struct apr_ctx *ctx;
+	struct v4l2_m2m_ctx *m2m;
+	struct vb2_v4l2_buffer *src, *dst;
+	int err;
 	u32 bytes = 0;
+
+	KUNIT_STATIC_STUB_REDIRECT(apr_complete, apr, job);
+
+	ctx = job->ctx;
+	m2m = ctx->fh.m2m_ctx;
+	src = job->src;
+	dst = job->dst;
+	err = job->err;
 
 	if (!err && !ctx->decode) {
 		u8 *out = vb2_plane_vaddr(&dst->vb2_buf, 0);
@@ -1538,15 +2237,14 @@ static noinline void apr_complete(struct apr_dev *apr, struct apr_job *job)
 	dst->sequence = job->sequence;
 	dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
 	if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
-		static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
-
 		dst->flags |= V4L2_BUF_FLAG_LAST;
-		v4l2_event_queue_fh(&ctx->fh, &eos);
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 		v4l2_m2m_mark_stopped(m2m);
 	}
 	v4l2_m2m_buf_done(src, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 	v4l2_m2m_buf_done(dst, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_complete);
 
 /*
  * Give back jobs taken off the ring, in ring order. A context may be freed
@@ -1558,6 +2256,14 @@ static void apr_retire(struct apr_dev *apr, struct apr_job *jobs,
 	unsigned int i;
 
 	for (i = 0; i < n; i++) {
+		/*
+		 * vb2 keeps its reference until apr_complete() hands buffers
+		 * back, so dropping a non-quarantined job's reference here
+		 * never reaches zero (safe in IRQ context). Quarantined jobs
+		 * transferred their references to apr->quarantine[] first.
+		 */
+		apr_vb2_put(jobs[i].src_mem);
+		apr_vb2_put(jobs[i].dst_mem);
 		apr_complete(apr, &jobs[i]);
 		pm_runtime_mark_last_busy(apr->dev);
 		pm_runtime_put_autosuspend(apr->dev);
@@ -1633,8 +2339,7 @@ static bool apr_take_done(struct apr_dev *apr, struct apr_job *out,
 			  unsigned int *n)
 {
 	u32 ring_bytes = apr->variant->ring_bytes;
-	u32 status, tail, st0, st1, st2;
-	u32 detail[6];
+	u32 status, tail;
 	enum apr_done_id state;
 	unsigned int i;
 	u16 done_id;
@@ -1645,17 +2350,20 @@ static bool apr_take_done(struct apr_dev *apr, struct apr_job *out,
 	status = apr_read(apr, APR_REG_IRQ_STATUS);
 	if (!(status & (APR_IRQ_DONE | APR_IRQ_ERROR)))
 		return false;
-	/* Snapshot before the W1C, as for a single job. */
-	st0 = apr_read(apr, APR_REG_ST0);
-	st1 = apr_read(apr, APR_REG_ST1);
-	st2 = apr_read(apr, APR_REG_ST2);
-	detail[0] = apr_read(apr, APR_REG_DETAIL0);
-	detail[1] = apr_read(apr, APR_REG_DETAIL1_LO);
-	detail[2] = apr_read(apr, APR_REG_DETAIL1_HI);
-	detail[3] = apr_read(apr, APR_REG_DETAIL2_LO);
-	detail[4] = apr_read(apr, APR_REG_DETAIL2_HI);
-	detail[5] = apr_read(apr, APR_REG_DETAIL3);
-	if (status & APR_IRQ_ERROR) {
+	if (unlikely(status & APR_IRQ_ERROR)) {
+		/* Snapshot before the W1C, as for a single job. */
+		u32 st0 = apr_read(apr, APR_REG_ST0);
+		u32 st1 = apr_read(apr, APR_REG_ST1);
+		u32 st2 = apr_read(apr, APR_REG_ST2);
+		u32 detail[6] = {
+			apr_read(apr, APR_REG_DETAIL0),
+			apr_read(apr, APR_REG_DETAIL1_LO),
+			apr_read(apr, APR_REG_DETAIL1_HI),
+			apr_read(apr, APR_REG_DETAIL2_LO),
+			apr_read(apr, APR_REG_DETAIL2_HI),
+			apr_read(apr, APR_REG_DETAIL3),
+		};
+
 		dev_err_ratelimited(apr->dev,
 				    "job failed: irq %#x head %#x done %#x jobs %u st %#x/%#x/%#x detail %#x/%#x/%#x/%#x/%#x/%#x\n",
 				    status, apr->head, apr->done, apr->njobs,
@@ -1751,18 +2459,24 @@ static irqreturn_t apr_irq(int irq, void *data)
 }
 
 /*
- * Backstop for a lost interrupt and for hangs. When no job finishes for
- * APR_TIMEOUT_MS, every job in the ring fails. A hung engine is reset through its
- * power domain and reprogrammed; without a reset line the device refuses
- * further jobs rather than reuse memory it may still own.
+ * Backstop for a lost interrupt and for hangs. Jobs already acknowledged by
+ * hardware before recovery begins retire normally. Jobs still unacknowledged
+ * in the ring only release their DMA backing after an established reset fence;
+ * if reset fails or is absent, their DMA backing, mappings, bounce buffers,
+ * ring and statistics allocations stay quarantined, and the jobs of open
+ * files stay parked with their buffers queued.
  */
 static void apr_watchdog(struct work_struct *work)
 {
 	struct apr_dev *apr = container_of(work, struct apr_dev, watchdog.work);
-	struct apr_job done[APR_MAX_INFLIGHT];
+	struct apr_job acked[APR_MAX_INFLIGHT];
+	struct apr_job uncertain[APR_MAX_INFLIGHT];
+	struct apr_bounce uncertain_bounce[APR_MAX_INFLIGHT];
 	struct apr_ctx *held;
 	unsigned long flags;
-	unsigned int n = 0;
+	unsigned int n_acked = 0, n_uncertain = 0, n_retire = 0, i;
+	bool hw_active, fence_ok, first_quarantine = false;
+	int pm_ret = 0;
 
 	spin_lock_irqsave(&apr->hw_lock, flags);
 	/* A hung ring is reset even when no job is left in it. */
@@ -1770,7 +2484,17 @@ static void apr_watchdog(struct work_struct *work)
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		return;
 	}
-	if (!apr->hung && apr->ring_ready && apr_take_done(apr, done, &n) && n)
+	/*
+	 * Pin the power domain under hw_lock so we cannot observe a stale
+	 * RPM_SUSPENDED state before apr_device_run() powers the engine on and
+	 * submits a live job; pm_ret == 0 means runtime PM is suspending or
+	 * suspended, so the power domain transition resets the engine without
+	 * MMIO access.
+	 */
+	pm_ret = pm_runtime_get_if_active(apr->dev);
+	hw_active = apr->ring_ready && pm_ret != 0;
+	if (!apr->hung && hw_active && apr_take_done(apr, acked, &n_acked) &&
+	    n_acked)
 		dev_warn_once(apr->dev, "completion found without an interrupt\n");
 	if (!apr->hung && (!apr->njobs ||
 			   time_before(jiffies, apr->progress +
@@ -1780,23 +2504,43 @@ static void apr_watchdog(struct work_struct *work)
 			schedule_delayed_work(&apr->watchdog,
 					      msecs_to_jiffies(APR_POLL_MS));
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
-		apr_retire(apr, done, n);
+		apr_retire(apr, acked, n_acked);
 		if (held)
 			v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
-		return;
+		goto out_put_pm;
 	}
-	dev_err(apr->dev, "%s: head %#x done %#x tail %#x jobs %u st %#x/%#x\n",
-		apr->hung ? "ring state invalid" : "job timed out",
-		apr->head, apr->done, apr_read(apr, APR_REG_RING_TAIL),
-		apr->njobs, apr_read(apr, APR_REG_ST0), apr_read(apr, APR_REG_ST1));
-	/* Every job still in the ring fails; the engine may own none of them. */
+	if (hw_active) {
+		dev_err(apr->dev,
+			"%s: head %#x done %#x tail %#x jobs %u st %#x/%#x\n",
+			apr->hung ? "ring state invalid" : "job timed out",
+			apr->head, apr->done, apr_read(apr, APR_REG_RING_TAIL),
+			apr->njobs, apr_read(apr, APR_REG_ST0),
+			apr_read(apr, APR_REG_ST1));
+	} else {
+		dev_err(apr->dev,
+			"%s: head %#x done %#x jobs %u (engine powered off)\n",
+			apr->hung ? "ring state invalid" : "job timed out",
+			apr->head, apr->done, apr->njobs);
+	}
+	/*
+	 * Every job still in the ring is unacknowledged and may still be owned
+	 * by the engine. Detach decode bounce slots now so they cannot be
+	 * reused or freed before a reset fence is established.
+	 */
 	while (apr->njobs) {
-		struct apr_job *job = &apr->jobs[apr->job_first];
+		unsigned int slot = apr->job_first;
+		struct apr_job *job = &apr->jobs[slot];
 
-		done[n] = *job;
-		if (!done[n].err)
-			done[n].err = -ETIMEDOUT;
-		n++;
+		uncertain[n_uncertain] = *job;
+		if (!uncertain[n_uncertain].err)
+			uncertain[n_uncertain].err = -ETIMEDOUT;
+		if (job->ctx->decode) {
+			uncertain_bounce[n_uncertain] = apr->bounce[slot];
+			apr->bounce[slot] = (struct apr_bounce){};
+		} else {
+			uncertain_bounce[n_uncertain] = (struct apr_bounce){};
+		}
+		n_uncertain++;
 		apr->job_first = (apr->job_first + 1) % APR_MAX_INFLIGHT;
 		apr->njobs--;
 	}
@@ -1804,26 +2548,90 @@ static void apr_watchdog(struct work_struct *work)
 	apr->hung = false;
 	held = apr->held;
 	apr->held = NULL;
-	apr_write(apr, APR_REG_IRQ_ENABLE, 0);
-	apr_write(apr, APR_REG_MODE, APR_MODE_OFF);
 	apr->ring_ready = false;
-	/* device_run waits until the reset below is over. */
-	apr->resetting = true;
+	if (hw_active) {
+		apr_write(apr, APR_REG_IRQ_ENABLE, 0);
+		apr_write(apr, APR_REG_MODE, APR_MODE_OFF);
+		/* device_run waits until the reset below is over. */
+		apr->resetting = true;
+	}
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
-	if (!apr->reset || reset_control_reset(apr->reset)) {
-		dev_err(apr->dev, "engine cannot be reset, refusing further jobs\n");
+
+	if (hw_active)
+		fence_ok = apr_hw_reset(apr) == 0;
+	else
+		fence_ok = n_uncertain == 0;
+
+	if (!fence_ok) {
+		dev_err(apr->dev,
+			"engine cannot be reset, quarantining %u job(s) and refusing further jobs\n",
+			n_uncertain);
 		spin_lock_irqsave(&apr->hw_lock, flags);
 		apr->broken = true;
+		first_quarantine = !apr->dma_quarantined;
+		apr->dma_quarantined = true;
+		for (i = 0; i < n_uncertain; i++) {
+			struct apr_ctx *ctx = uncertain[i].ctx;
+			struct file *file;
+
+			if (!WARN_ON(apr->nquarantined >= APR_MAX_INFLIGHT))
+				apr->quarantine[apr->nquarantined++] = (struct apr_quarantine_job){
+					.src_mem = uncertain[i].src_mem,
+					.dst_mem = uncertain[i].dst_mem,
+					.bounce = uncertain_bounce[i],
+				};
+			uncertain[i].src_mem = NULL;
+			uncertain[i].dst_mem = NULL;
+			uncertain_bounce[i] = (struct apr_bounce){};
+			/*
+			 * While the file is open, a buffer given back could be
+			 * dequeued and reused under the engine: keep it queued.
+			 * Only a closing file, which nobody dequeues from, gets
+			 * its buffers back.
+			 */
+			file = get_file_active(&ctx->file);
+			if (!file) {
+				uncertain[n_retire++] = uncertain[i];
+				continue;
+			}
+			apr->parked[apr->nparked++] = (struct apr_parked){
+				.job = uncertain[i],
+				.file = file,
+			};
+			ctx->parked++;
+			/* Its runtime PM reference stays with it. */
+			atomic_dec(&ctx->inflight);
+			atomic_dec(&apr->outstanding);
+		}
+		apr->resetting = false;
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
+		if (first_quarantine) {
+			get_device(apr->dev);
+			if (pm_ret > 0)
+				pm_runtime_get_noresume(apr->dev);
+		}
+	} else {
+		if (hw_active) {
+			spin_lock_irqsave(&apr->hw_lock, flags);
+			apr->resetting = false;
+			spin_unlock_irqrestore(&apr->hw_lock, flags);
+		}
+		for (i = 0; i < n_uncertain; i++)
+			apr_bounce_free(apr, &uncertain_bounce[i]);
+		n_retire = n_uncertain;
 	}
-	spin_lock_irqsave(&apr->hw_lock, flags);
-	apr->resetting = false;
-	spin_unlock_irqrestore(&apr->hw_lock, flags);
-	apr_retire(apr, done, n);
+
+	apr_retire(apr, acked, n_acked);
+	apr_retire(apr, uncertain, n_retire);
 	/* apr_retire() woke idle_wq only if there was a job to give back. */
 	wake_up_all(&apr->idle_wq);
 	if (held)
 		v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
+out_put_pm:
+	if (pm_ret > 0) {
+		pm_runtime_mark_last_busy(apr->dev);
+		pm_runtime_put_autosuspend(apr->dev);
+	}
 }
 
 static const struct v4l2_event apr_source_change = {
@@ -1838,6 +2646,9 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 static bool apr_decode_differs(const struct apr_ctx *ctx,
 			       const struct apr_prores_info *info)
 {
+	if (ctx->raw_decode)
+		return info->width != ctx->dst_fmt.width ||
+		       info->height != ctx->dst_fmt.height;
 	return info->width != ctx->dst_fmt.width ||
 	       info->height != ctx->dst_fmt.height ||
 	       (info->chroma == 3) != ctx->raw->is444;
@@ -1870,8 +2681,7 @@ static void apr_decode_resolution_change(struct apr_ctx *ctx,
 	/* A query after the event sees the new format. */
 	v4l2_event_queue_fh(&ctx->fh, &apr_source_change);
 	if (!WARN_ON(!dst)) {
-		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-		dst->field = V4L2_FIELD_NONE;
+		apr_reset_empty_last_buf(dst);
 		dst->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 	}
@@ -1918,6 +2728,7 @@ static void apr_device_run(void *priv)
 	struct vb2_v4l2_buffer *src, *dst;
 	struct apr_frame f;
 	struct apr_decode_frame decode;
+	struct apr_raw_decode_frame raw_decode;
 	struct apr_job *job;
 	u8 desc[APR_ENCODE_DESC_BYTES];
 	u32 desc_bytes;
@@ -1946,14 +2757,33 @@ static void apr_device_run(void *priv)
 		apr_finish_job(apr, ctx, ret);
 		return;
 	}
-	/* device_run is entered with room in jobs[]; see apr_dev.bounce. */
+	/* Wait for any in-flight reset before picking or mutating a bounce slot. */
 	spin_lock_irqsave(&apr->hw_lock, flags);
+	while (apr->hung || apr->resetting) {
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
+		wait_event(apr->idle_wq, !READ_ONCE(apr->hung) &&
+			   !READ_ONCE(apr->resetting));
+		spin_lock_irqsave(&apr->hw_lock, flags);
+	}
+	if (apr->broken) {
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
+		apr_finish_job(apr, ctx, -EIO);
+		return;
+	}
 	slot = (apr->job_first + apr->njobs) % APR_MAX_INFLIGHT;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
 	if (ctx->decode) {
-		ret = apr_fill_decode_frame(ctx, src, dst, &apr->bounce[slot],
-					    &decode);
-		desc_bytes = APR_DECODE_DESC_BYTES;
+		if (ctx->raw_decode) {
+			ret = apr_fill_raw_decode_frame(ctx, src, dst,
+							&apr->bounce[slot],
+							&raw_decode);
+			desc_bytes = APR_RAW_DECODE_DESC_BYTES;
+		} else {
+			ret = apr_fill_decode_frame(ctx, src, dst,
+						    &apr->bounce[slot],
+						    &decode);
+			desc_bytes = APR_DECODE_DESC_BYTES;
+		}
 	} else {
 		apr_fill_frame(ctx, src, dst, &f);
 		ret = 0;
@@ -1983,9 +2813,10 @@ static void apr_device_run(void *priv)
 			   (ctx->decode || !READ_ONCE(apr->njobs)));
 		spin_lock_irqsave(&apr->hw_lock, flags);
 	}
-	if (apr->broken) {
+	if (apr->broken || ctx->stopping) {
+		ret = apr->broken ? -EIO : -ECANCELED;
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
-		apr_finish_job(apr, ctx, -EIO);
+		apr_finish_job(apr, ctx, ret);
 		return;
 	}
 	if (!apr->ring_ready && !WARN_ON(apr->njobs))
@@ -1996,10 +2827,17 @@ static void apr_device_run(void *priv)
 		apr_finish_job(apr, ctx, -EBUSY);
 		return;
 	}
-	if (ctx->decode)
-		decode.job_id = apr->next_id;
-	ret = ctx->decode ? apr_build_decode_desc(&decode, desc) :
-			    apr->variant->build_desc(&f, desc);
+	if (ctx->decode) {
+		if (ctx->raw_decode) {
+			raw_decode.job_id = apr->next_id;
+			ret = apr_build_raw_decode_desc(&raw_decode, desc);
+		} else {
+			decode.job_id = apr->next_id;
+			ret = apr_build_decode_desc(&decode, desc);
+		}
+	} else {
+		ret = apr->variant->build_desc(&f, desc);
+	}
 	if (ret) {
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		apr_finish_job(apr, ctx, ret);
@@ -2027,6 +2865,9 @@ static void apr_device_run(void *priv)
 		.bytes = ctx->dst_fmt.plane_fmt[0].sizeimage,
 	};
 	WARN_ON(job->src != src || job->dst != dst);
+	if (!ctx->decode)
+		job->src_mem = apr_vb2_get(&job->src->vb2_buf);
+	job->dst_mem = apr_vb2_get(&job->dst->vb2_buf);
 	if (!apr->njobs)
 		apr->progress = jiffies;
 	apr->njobs++;
@@ -2053,7 +2894,7 @@ static int apr_job_ready(void *priv)
 {
 	struct apr_ctx *ctx = priv;
 
-	return !READ_ONCE(ctx->drc_pending);
+	return !READ_ONCE(ctx->drc_pending) && !READ_ONCE(ctx->stopping);
 }
 
 static void apr_job_abort(void *priv)
@@ -2084,6 +2925,28 @@ static const struct v4l2_m2m_ops apr_m2m_ops = {
 	.job_ready = apr_job_ready,
 	.job_abort = apr_job_abort,
 };
+
+/*
+ * vb2 hands every queued buffer back on STREAMOFF. Wait until none of this
+ * context's jobs is in the ring, then refuse while any stays parked.
+ */
+VISIBLE_IF_KUNIT int apr_streamoff(struct file *file, void *priv,
+				   enum v4l2_buf_type type)
+{
+	struct apr_ctx *ctx = apr_file_to_ctx(file);
+	struct apr_dev *apr = ctx->apr;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &apr->hw_lock)
+		ctx->stopping = true;
+	wait_event(apr->idle_wq, !atomic_read(&ctx->inflight));
+	ret = READ_ONCE(ctx->parked) ? -EBUSY :
+	      v4l2_m2m_ioctl_streamoff(file, priv, type);
+	scoped_guard(spinlock_irqsave, &apr->hw_lock)
+		ctx->stopping = false;
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_streamoff);
 
 /* ---- formats ----------------------------------------------------------- */
 
@@ -2154,15 +3017,54 @@ static void apr_fill_coded(struct v4l2_pix_format_mplane *dst,
 	dst->plane_fmt[0].sizeimage = apr_coded_size(src->width, src->height, is444);
 }
 
+static void apr_fill_raw_bayer(struct v4l2_pix_format_mplane *pix)
+{
+	u32 width = clamp_t(u32, pix->width, APR_MIN_W, APR_MAX_W);
+	u32 height = clamp_t(u32, pix->height, APR_MIN_H, APR_MAX_H);
+	u32 min_stride, stride;
+
+	width = min_t(u32, ALIGN(width, 2), APR_MAX_W - 1);
+	height = min_t(u32, ALIGN(height, 2), APR_MAX_H - 1);
+	if ((u64)width * height > APR_MAX_PIXELS)
+		height = (APR_MAX_PIXELS / width) & ~1U;
+	min_stride = ALIGN(width, 64);
+	stride = ALIGN(pix->plane_fmt[0].bytesperline, 64);
+	if (stride < min_stride || stride > 2 * min_stride)
+		stride = min_stride;
+	pix->pixelformat = V4L2_PIX_FMT_SRGGB16P;
+	pix->width = width;
+	pix->height = height;
+	pix->field = V4L2_FIELD_NONE;
+	pix->num_planes = 1;
+	pix->flags = 0;
+	memset(pix->reserved, 0, sizeof(pix->reserved));
+	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
+	pix->plane_fmt[0].bytesperline = stride;
+	pix->plane_fmt[0].sizeimage = apr_raw_bayer_plane_size(stride, height) * 4;
+	pix->colorspace = V4L2_COLORSPACE_RAW;
+	pix->xfer_func = V4L2_XFER_FUNC_NONE;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+}
+
 static void apr_fill_decode_coded(struct v4l2_pix_format_mplane *pix)
 {
 	u32 size = pix->plane_fmt[0].sizeimage;
+	u32 fourcc = pix->pixelformat == V4L2_PIX_FMT_PRORES_RAW ?
+		     V4L2_PIX_FMT_PRORES_RAW : V4L2_PIX_FMT_PRORES;
 
 	pix->width = clamp_t(u32, pix->width, APR_MIN_W, APR_MAX_W);
 	pix->height = clamp_t(u32, pix->height, APR_MIN_H, APR_MAX_H);
-	if ((u64)pix->width * pix->height > APR_MAX_PIXELS)
+	if (fourcc == V4L2_PIX_FMT_PRORES_RAW) {
+		pix->width = min_t(u32, ALIGN(pix->width, 2), APR_MAX_W - 1);
+		pix->height = min_t(u32, ALIGN(pix->height, 2), APR_MAX_H - 1);
+	}
+	if ((u64)pix->width * pix->height > APR_MAX_PIXELS) {
 		pix->height = APR_MAX_PIXELS / pix->width;
-	pix->pixelformat = V4L2_PIX_FMT_PRORES;
+		if (fourcc == V4L2_PIX_FMT_PRORES_RAW)
+			pix->height &= ~1U;
+	}
+	pix->pixelformat = fourcc;
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
 	pix->flags = 0;
@@ -2204,9 +3106,12 @@ static int apr_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *
 	struct apr_ctx *ctx = apr_file_to_ctx(file);
 
 	if (ctx->decode) {
-		if (f->index)
+		if (f->index == 0)
+			f->pixelformat = V4L2_PIX_FMT_PRORES;
+		else if (f->index == 1)
+			f->pixelformat = V4L2_PIX_FMT_PRORES_RAW;
+		else
 			return -EINVAL;
-		f->pixelformat = V4L2_PIX_FMT_PRORES;
 		/* Size and chroma changes are reported with SOURCE_CHANGE. */
 		f->flags = V4L2_FMT_FLAG_COMPRESSED | V4L2_FMT_FLAG_DYN_RESOLUTION;
 		return 0;
@@ -2222,6 +3127,12 @@ static int apr_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc *
 	struct apr_ctx *ctx = apr_file_to_ctx(file);
 
 	if (ctx->decode) {
+		if (ctx->raw_decode) {
+			if (f->index)
+				return -EINVAL;
+			f->pixelformat = V4L2_PIX_FMT_SRGGB16P;
+			return 0;
+		}
 		if (f->index >= ARRAY_SIZE(apr_raw_fmts))
 			return -EINVAL;
 		f->pixelformat = apr_raw_fmts[f->index].fourcc;
@@ -2240,12 +3151,19 @@ static int apr_enum_framesizes(struct file *file, void *priv,
 	const struct apr_fmt *fmt = apr_find_raw(fs->pixel_format);
 
 	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_PRORES &&
+			  fs->pixel_format != V4L2_PIX_FMT_PRORES_RAW &&
+			  fs->pixel_format != V4L2_PIX_FMT_SRGGB16P &&
 			  !fmt))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
-		APR_MIN_W, APR_MAX_W, fmt && !fmt->is444 ? 2 : 1,
-		APR_MIN_H, APR_MAX_H, 1,
+		APR_MIN_W, APR_MAX_W,
+		(fs->pixel_format == V4L2_PIX_FMT_PRORES_RAW ||
+		 fs->pixel_format == V4L2_PIX_FMT_SRGGB16P ||
+		 (fmt && !fmt->is444)) ? 2 : 1,
+		APR_MIN_H, APR_MAX_H,
+		(fs->pixel_format == V4L2_PIX_FMT_PRORES_RAW ||
+		 fs->pixel_format == V4L2_PIX_FMT_SRGGB16P) ? 2 : 1,
 	};
 	return 0;
 }
@@ -2297,14 +3215,19 @@ static int apr_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (ctx->decode) {
 		unsigned long flags;
-		bool valid, is444;
+		bool valid, is444, is_raw;
 
 		spin_lock_irqsave(&ctx->apr->hw_lock, flags);
 		valid = ctx->source_valid;
 		is444 = ctx->decode_444;
+		is_raw = ctx->raw_decode;
 		f->fmt.pix_mp.width = ctx->src_fmt.width;
 		f->fmt.pix_mp.height = ctx->src_fmt.height;
 		spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+		if (is_raw) {
+			apr_fill_raw_bayer(&f->fmt.pix_mp);
+			return 0;
+		}
 		fmt = apr_find_raw(f->fmt.pix_mp.pixelformat);
 		if (!fmt || (valid && fmt->is444 != is444))
 			fmt = &apr_raw_fmts[is444 ? 3 : 1];
@@ -2325,8 +3248,19 @@ static int apr_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	apr_try_fmt_out(file, priv, f);
 	ctx->src_fmt = f->fmt.pix_mp;
-	if (ctx->decode)
+	if (ctx->decode) {
+		ctx->raw_decode = ctx->src_fmt.pixelformat ==
+				  V4L2_PIX_FMT_PRORES_RAW;
+		ctx->source_valid = false;
+		ctx->dst_fmt.width = ctx->src_fmt.width;
+		ctx->dst_fmt.height = ctx->src_fmt.height;
+		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
+		if (ctx->raw_decode)
+			apr_fill_raw_bayer(&ctx->dst_fmt);
+		else
+			apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 		return 0;
+	}
 	ctx->raw = apr_find_raw(ctx->src_fmt.pixelformat);
 	apr_fill_coded(&ctx->dst_fmt, &ctx->src_fmt, ctx->raw->is444);
 	/* Keep the profile consistent with the chroma format. */
@@ -2345,7 +3279,7 @@ static int apr_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	apr_try_fmt_cap(file, priv, f);
 	ctx->dst_fmt = f->fmt.pix_mp;
-	if (ctx->decode)
+	if (ctx->decode && !ctx->raw_decode)
 		ctx->raw = apr_find_raw(ctx->dst_fmt.pixelformat);
 	return 0;
 }
@@ -2371,7 +3305,9 @@ static int apr_stop_cmd(struct file *file, struct apr_ctx *ctx, void *cmd)
 {
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct apr_dev *apr = ctx->apr;
+	struct vb2_v4l2_buffer *dst;
 	unsigned long flags;
+	bool was_stopped, emit_eos;
 	int ret;
 
 	for (;;) {
@@ -2382,25 +3318,42 @@ static int apr_stop_cmd(struct file *file, struct apr_ctx *ctx, void *cmd)
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		wait_event(apr->idle_wq, !atomic_read(&ctx->inflight));
 	}
+	was_stopped = v4l2_m2m_has_stopped(m2m);
+	if (!was_stopped && !m2m->is_draining &&
+	    !v4l2_m2m_num_src_bufs_ready(m2m)) {
+		dst = v4l2_m2m_next_dst_buf(m2m);
+		if (dst)
+			apr_reset_empty_last_buf(dst);
+	}
 	ret = ctx->decode ? v4l2_m2m_decoder_cmd(file, m2m, cmd) :
 			    v4l2_m2m_encoder_cmd(file, m2m, cmd);
+	emit_eos = !ret && !was_stopped && v4l2_m2m_has_stopped(m2m);
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
+	if (emit_eos)
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 	return ret;
 }
 
-static int apr_encoder_cmd(struct file *file, void *priv,
-			   struct v4l2_encoder_cmd *ec)
+VISIBLE_IF_KUNIT int apr_encoder_cmd(struct file *file, void *priv,
+				     struct v4l2_encoder_cmd *ec)
 {
-	struct apr_ctx *ctx = apr_file_to_ctx(file);
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	int ret;
 
 	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, priv, ec);
 	if (ret)
 		return ret;
 	if (ec->cmd == V4L2_ENC_CMD_STOP)
-		return apr_stop_cmd(file, ctx, ec);
-	return v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+		return apr_stop_cmd(file, apr_file_to_ctx(file), ec);
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+	if (ret)
+		return ret;
+	/* START resumes after a drain: clear the previous LAST state and run. */
+	vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(fh->m2m_ctx));
+	v4l2_m2m_try_schedule(fh->m2m_ctx);
+	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_encoder_cmd);
 
 static int apr_decoder_cmd(struct file *file, void *priv,
 			   struct v4l2_decoder_cmd *dc)
@@ -2443,7 +3396,7 @@ static const struct v4l2_ioctl_ops apr_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
-	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_streamoff = apr_streamoff,
 
 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
 	.vidioc_encoder_cmd = apr_encoder_cmd,
@@ -2472,7 +3425,7 @@ static const struct v4l2_ioctl_ops apr_decoder_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
-	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_streamoff = apr_streamoff,
 
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 	.vidioc_decoder_cmd = apr_decoder_cmd,
@@ -2527,9 +3480,27 @@ static int apr_buf_prepare(struct vb2_buffer *vb)
 			if (payload < 28 || offset > payload)
 				return -EINVAL;
 			/* A frame that does not parse fails its job, not QBUF. */
-			buf->parse_err = data ?
-				apr_parse_frame(data + offset, payload - offset,
-						&buf->info) : -EINVAL;
+			if (ctx->raw_decode) {
+				struct apr_raw_info raw_info;
+
+				buf->parse_err = data ?
+					apr_parse_raw_frame(data + offset,
+							    payload - offset,
+							    &raw_info) : -EINVAL;
+				if (!buf->parse_err) {
+					buf->info = (struct apr_prores_info){
+						.frame_size = raw_info.frame_size,
+						.width = raw_info.width,
+						.height = raw_info.height,
+						.pictures = 1,
+					};
+				}
+			} else {
+				buf->parse_err = data ?
+					apr_parse_frame(data + offset,
+							payload - offset,
+							&buf->info) : -EINVAL;
+			}
 		} else {
 			/* The encoder always reads the whole padded surface. */
 			vb2_set_plane_payload(vb, 0, size);
@@ -2563,7 +3534,10 @@ static void apr_decode_set_source(struct apr_ctx *ctx,
 		ctx->dst_fmt.plane_fmt[0].bytesperline = 0;
 	ctx->dst_fmt.width = info->width;
 	ctx->dst_fmt.height = info->height;
-	apr_fill_raw(&ctx->dst_fmt, ctx->raw);
+	if (ctx->raw_decode)
+		apr_fill_raw_bayer(&ctx->dst_fmt);
+	else
+		apr_fill_raw(&ctx->dst_fmt, ctx->raw);
 }
 
 /*
@@ -2593,35 +3567,45 @@ static void apr_decode_source_change(struct apr_ctx *ctx,
 static void apr_buf_queue(struct vb2_buffer *vb)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	unsigned long flags;
+	bool emit_eos = false;
 
 	if (ctx->decode && V4L2_TYPE_IS_OUTPUT(vb->type))
 		apr_decode_source_change(ctx, vbuf);
+	spin_lock_irqsave(&ctx->apr->hw_lock, flags);
 	if (!V4L2_TYPE_IS_OUTPUT(vb->type) &&
 	    vb2_is_streaming(vb->vb2_queue) &&
-	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
-		vb2_set_plane_payload(vb, 0, 0);
-		vbuf->field = V4L2_FIELD_NONE;
-		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
-		return;
+	    v4l2_m2m_dst_buf_is_last(m2m)) {
+		apr_reset_empty_last_buf(vbuf);
+		v4l2_m2m_last_buffer_done(m2m, vbuf);
+		emit_eos = true;
+	} else {
+		v4l2_m2m_buf_queue(m2m, vbuf);
 	}
-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
+	spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+	if (emit_eos)
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 }
 
 static int apr_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
 
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && !ctx->decode) {
-		if (ctx->raw->is444 != apr_profile_is_444(v4l2_ctrl_g_ctrl(ctx->profile))) {
-			struct vb2_v4l2_buffer *vbuf;
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		if (!ctx->decode) {
+			if (ctx->raw->is444 !=
+			    apr_profile_is_444(v4l2_ctrl_g_ctrl(ctx->profile))) {
+				struct vb2_v4l2_buffer *vbuf;
 
-			while ((vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
-				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
-			return -EINVAL;
+				while ((vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
+					v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
+				return -EINVAL;
+			}
+			ctx->stream_profile = v4l2_ctrl_g_ctrl(ctx->profile);
+			v4l2_ctrl_grab(ctx->profile, true);
 		}
-		ctx->stream_profile = v4l2_ctrl_g_ctrl(ctx->profile);
-		v4l2_ctrl_grab(ctx->profile, true);
 		ctx->sequence = 0;
 	}
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
@@ -2631,7 +3615,9 @@ static int apr_start_streaming(struct vb2_queue *q, unsigned int count)
 static void apr_stop_streaming(struct vb2_queue *q)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
+	bool was_stopped;
 
 	/*
 	 * The engine still owns this context's jobs in the ring. The m2m core
@@ -2641,8 +3627,8 @@ static void apr_stop_streaming(struct vb2_queue *q)
 	wait_event(ctx->apr->idle_wq, !atomic_read(&ctx->inflight));
 	for (;;) {
 		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ?
-			v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
-			v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+			v4l2_m2m_src_buf_remove(m2m) :
+			v4l2_m2m_dst_buf_remove(m2m);
 		if (!vbuf)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
@@ -2650,14 +3636,18 @@ static void apr_stop_streaming(struct vb2_queue *q)
 	/* Restarting CAPTURE ends a resolution change. */
 	if (!V4L2_TYPE_IS_OUTPUT(q->type))
 		WRITE_ONCE(ctx->drc_pending, false);
-	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
+	was_stopped = v4l2_m2m_has_stopped(m2m);
+	if (V4L2_TYPE_IS_OUTPUT(q->type) && m2m->is_draining) {
+		vbuf = v4l2_m2m_next_dst_buf(m2m);
+		if (vbuf)
+			apr_reset_empty_last_buf(vbuf);
+	}
+	v4l2_m2m_update_stop_streaming_state(m2m, q);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && !ctx->decode)
 		v4l2_ctrl_grab(ctx->profile, false);
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
-		static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
-
-		v4l2_event_queue_fh(&ctx->fh, &eos);
-	}
+	if (V4L2_TYPE_IS_OUTPUT(q->type) && !was_stopped &&
+	    v4l2_m2m_has_stopped(m2m))
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 }
 
 static const struct vb2_ops apr_qops = {
@@ -2678,7 +3668,7 @@ static int apr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	src->drv_priv = ctx;
 	src->buf_struct_size = sizeof(struct apr_buf);
 	src->ops = &apr_qops;
-	src->mem_ops = &vb2_dma_contig_memops;
+	src->mem_ops = &apr_vb2_memops;
 	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src->lock = &ctx->apr->vdev_lock;
 	src->dev = ctx->apr->dev;
@@ -2691,7 +3681,7 @@ static int apr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	dst->drv_priv = ctx;
 	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	dst->ops = &apr_qops;
-	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->mem_ops = &apr_vb2_memops;
 	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst->lock = &ctx->apr->vdev_lock;
 	dst->dev = ctx->apr->dev;
@@ -2744,6 +3734,7 @@ static int apr_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->apr = apr;
+	ctx->file = file;
 	ctx->decode = video_devdata(file) == &apr->dec_vdev;
 	apr_reset_fmts(ctx);
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
@@ -2792,7 +3783,7 @@ static const struct v4l2_file_operations apr_fops = {
 
 /* ---- power management and probe ---------------------------------------- */
 
-static int apr_runtime_suspend(struct device *dev)
+VISIBLE_IF_KUNIT int apr_runtime_suspend(struct device *dev)
 {
 	struct apr_dev *apr = dev_get_drvdata(dev);
 	unsigned long flags;
@@ -2800,8 +3791,14 @@ static int apr_runtime_suspend(struct device *dev)
 	/*
 	 * Registers do not survive the power domain going off, which resets
 	 * the engine: a ring found hung with no job left needs nothing more.
+	 * If a reset already failed and DMA backing is quarantined, refuse to
+	 * power down or release bounce buffers while the engine may still DMA.
 	 */
 	spin_lock_irqsave(&apr->hw_lock, flags);
+	if (apr->dma_quarantined) {
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
+		return -EBUSY;
+	}
 	apr->ring_ready = false;
 	apr->hung = false;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
@@ -2809,21 +3806,56 @@ static int apr_runtime_suspend(struct device *dev)
 	apr_bounce_free_all(apr);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_runtime_suspend);
 
 static int apr_runtime_resume(struct device *dev)
 {
 	return 0;
 }
 
-static int apr_suspend(struct device *dev)
+VISIBLE_IF_KUNIT int apr_force_suspend(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apr_force_suspend, dev);
+	return pm_runtime_force_suspend(dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_force_suspend);
+
+VISIBLE_IF_KUNIT int apr_suspend(struct device *dev)
 {
 	struct apr_dev *apr = dev_get_drvdata(dev);
+	unsigned int i;
+	int ret;
 
 	v4l2_m2m_suspend(apr->m2m_dev);
 	/* No new job starts now; let the ring drain. */
 	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding));
-	return pm_runtime_force_suspend(dev);
+	/*
+	 * Wait for any in-flight IRQ before cancelling the watchdog so an IRQ
+	 * cannot re-arm the watchdog or touch registers after suspend powers
+	 * the engine down.
+	 */
+	for (i = 0; i < ARRAY_SIZE(apr->irq); i++) {
+		if (apr->irq[i] > 0)
+			synchronize_irq(apr->irq[i]);
+	}
+	cancel_delayed_work_sync(&apr->watchdog);
+	if (READ_ONCE(apr->dma_quarantined)) {
+		v4l2_m2m_resume(apr->m2m_dev);
+		return -EBUSY;
+	}
+	ret = apr_force_suspend(dev);
+	if (ret) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&apr->hw_lock, flags);
+		if (apr->hung)
+			schedule_delayed_work(&apr->watchdog, 0);
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
+		v4l2_m2m_resume(apr->m2m_dev);
+	}
+	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_suspend);
 
 static int apr_resume(struct device *dev)
 {
@@ -2842,16 +3874,68 @@ static const struct dev_pm_ops apr_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(apr_suspend, apr_resume)
 };
 
+static void apr_dma_cleanup(void *data)
+{
+	struct apr_dev *apr = data;
+
+	if (READ_ONCE(apr->dma_quarantined)) {
+		dev_warn(apr->dev,
+			 "keeping quarantined DMA buffers mapped after failed reset (%u job(s))\n",
+			 apr->nquarantined);
+		return;
+	}
+	if (apr->stats)
+		dma_free_coherent(apr->dev, apr->stats_size, apr->stats,
+				  apr->stats_dma);
+	if (apr->ring)
+		dma_free_coherent(apr->dev, apr->variant->ring_bytes,
+				  apr->ring, apr->ring_dma);
+}
+
 static void apr_cleanup(void *data)
 {
 	struct apr_dev *apr = data;
 
 	cancel_delayed_work_sync(&apr->watchdog);
-	if (apr->m2m_dev)
-		v4l2_m2m_release(apr->m2m_dev);
-	v4l2_device_unregister(&apr->v4l2_dev);
 	apr_bounce_free_all(apr);
 }
+
+/* The last reference: unbind's, or an open file's on a video node. */
+static void apr_free(struct v4l2_device *v4l2_dev)
+{
+	struct apr_dev *apr = container_of(v4l2_dev, struct apr_dev, v4l2_dev);
+
+	if (apr->m2m_dev)
+		v4l2_m2m_release(apr->m2m_dev);
+	kfree(apr);
+}
+
+static void apr_put(void *data)
+{
+	struct apr_dev *apr = data;
+
+	v4l2_device_unregister(&apr->v4l2_dev);
+	v4l2_device_put(&apr->v4l2_dev);
+}
+
+/*
+ * Stop new jobs and let the watchdog retire, reset or park every job in the
+ * ring before devm frees the IRQs, runtime PM, the ring and the statistics.
+ */
+VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
+{
+	video_unregister_device(&apr->dec_vdev);
+	video_unregister_device(&apr->enc_vdev);
+	/* Ioctls check registration under the lock, so this fences them. */
+	mutex_lock(&apr->vdev_lock);
+	mutex_unlock(&apr->vdev_lock);
+	v4l2_m2m_suspend(apr->m2m_dev);
+	mod_delayed_work(system_wq, &apr->watchdog, 0);
+	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding));
+	/* A hung ring with no job left still gets its reset. */
+	flush_delayed_work(&apr->watchdog);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_unbind);
 
 /*
  * Pick the power-up rows before touching the hardware. The built-in tables
@@ -2909,6 +3993,17 @@ static int apr_select_tunables(struct apr_dev *apr)
 	return 0;
 }
 
+static bool apr_has_windows(struct device *dev, const struct apr_variant *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < v->num_regs; i++)
+		if (of_property_match_string(dev->of_node, "reg-names",
+					     v->reg_names[i]) < 0)
+			return false;
+	return true;
+}
+
 static int apr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2918,13 +4013,40 @@ static int apr_probe(struct platform_device *pdev)
 	unsigned int i;
 	int ret;
 
-	apr = devm_kzalloc(dev, sizeof(*apr), GFP_KERNEL);
+	/* Open files and parked jobs can outlive unbind; apr_free() frees it. */
+	apr = kzalloc_obj(*apr);
 	if (!apr)
 		return -ENOMEM;
 	apr->dev = dev;
+	platform_set_drvdata(pdev, apr);
+	ret = v4l2_device_register(dev, &apr->v4l2_dev);
+	if (ret) {
+		kfree(apr);
+		return ret;
+	}
+	apr->v4l2_dev.release = apr_free;
+	ret = devm_add_action_or_reset(dev, apr_put, apr);
+	if (ret)
+		return ret;
 	apr->variant = of_device_get_match_data(dev);
 	if (!apr->variant)
 		return -ENODEV;
+	/*
+	 * One compatible can name engines with fewer windows than its variant
+	 * drives: T6031, T6032 and T6041 also have a ProRes engine outside the
+	 * SCODEC block, without its windows. Such an engine takes the
+	 * variant's standalone description, or is left alone without one.
+	 */
+	if (!apr_has_windows(dev, apr->variant) && apr->variant->standalone)
+		apr->variant = apr->variant->standalone;
+	for (i = 0; i < apr->variant->num_regs; i++) {
+		if (of_property_match_string(dev->of_node, "reg-names",
+					     apr->variant->reg_names[i]) < 0) {
+			dev_info(dev, "no \"%s\" window, engine not used\n",
+				 apr->variant->reg_names[i]);
+			return -ENODEV;
+		}
+	}
 	ret = apr_select_tunables(apr);
 	if (ret)
 		return ret;
@@ -2934,7 +4056,6 @@ static int apr_probe(struct platform_device *pdev)
 	init_waitqueue_head(&apr->idle_wq);
 	/* The ring always has room for every job the driver keeps in flight. */
 	BUILD_BUG_ON(APR_MAX_INFLIGHT * APR_ENCODE_DESC_BYTES >= APR_RING_BYTES);
-	platform_set_drvdata(pdev, apr);
 
 	for (i = 0; i < apr->variant->num_regs; i++) {
 		regs[i] = devm_platform_ioremap_resource_byname(pdev,
@@ -2972,12 +4093,16 @@ static int apr_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)
 		return ret;
-	apr->ring = dmam_alloc_coherent(dev, apr->variant->ring_bytes, &apr->ring_dma,
-					GFP_KERNEL);
+	ret = devm_add_action_or_reset(dev, apr_dma_cleanup, apr);
+	if (ret)
+		return ret;
+	apr->ring = dma_alloc_coherent(dev, apr->variant->ring_bytes,
+				       &apr->ring_dma, GFP_KERNEL);
 	if (!apr->ring)
 		return -ENOMEM;
 	apr->stats_size = APR_STATS_BYTES;
-	apr->stats = dmam_alloc_coherent(dev, apr->stats_size, &apr->stats_dma, GFP_KERNEL);
+	apr->stats = dma_alloc_coherent(dev, apr->stats_size, &apr->stats_dma,
+					GFP_KERNEL);
 	if (!apr->stats)
 		return -ENOMEM;
 
@@ -2987,15 +4112,8 @@ static int apr_probe(struct platform_device *pdev)
 			continue;
 		if (apr->irq[i] < 0)
 			return apr->irq[i];
-		ret = devm_request_irq(dev, apr->irq[i], apr_irq, 0,
-				       dev_name(dev), apr);
-		if (ret)
-			return ret;
 	}
 
-	ret = v4l2_device_register(dev, &apr->v4l2_dev);
-	if (ret)
-		return ret;
 	ret = devm_add_action_or_reset(dev, apr_cleanup, apr);
 	if (ret)
 		return ret;
@@ -3025,6 +4143,20 @@ static int apr_probe(struct platform_device *pdev)
 	}
 	dev_info(dev, "ProRes codec, id %#x\n", apr_read(apr, APR_REG_ID));
 	pm_runtime_put_autosuspend(dev);
+
+	/*
+	 * Request IRQs after apr_cleanup() and pm_runtime are registered so
+	 * devm LIFO teardown frees and synchronizes all IRQs before the
+	 * watchdog is cancelled and the last reference can release m2m_dev.
+	 */
+	for (i = 0; i < apr->variant->num_irqs; i++) {
+		if (apr->irq[i] <= 0)
+			continue;
+		ret = devm_request_irq(dev, apr->irq[i], apr_irq, 0,
+				       dev_name(dev), apr);
+		if (ret)
+			return ret;
+	}
 
 	vdev = &apr->enc_vdev;
 	strscpy(vdev->name, APR_NAME, sizeof(vdev->name));
@@ -3056,25 +4188,293 @@ static int apr_probe(struct platform_device *pdev)
 	video_set_drvdata(vdev, apr);
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
-		video_unregister_device(&apr->enc_vdev);
+		apr_unbind(apr);
 	return ret;
 }
 
 static void apr_remove(struct platform_device *pdev)
 {
-	struct apr_dev *apr = platform_get_drvdata(pdev);
-
-	video_unregister_device(&apr->dec_vdev);
-	video_unregister_device(&apr->enc_vdev);
+	apr_unbind(platform_get_drvdata(pdev));
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct apr_kunit_bundle {
+	struct apr_dev apr;
+	struct apr_ctx enc_ctx;
+	struct apr_ctx dec_ctx;
+};
+
+struct apr_dev *apr_kunit_alloc_dev(struct device *dev,
+				    struct v4l2_m2m_dev *m2m_dev)
+{
+	struct apr_kunit_bundle *b;
+	struct apr_dev *apr;
+
+	b = kzalloc_obj(*b, GFP_KERNEL);
+	if (!b)
+		return NULL;
+	apr = &b->apr;
+	apr->dev = dev;
+	apr->variant = &apr_t6031;
+	apr->m2m_dev = m2m_dev;
+	mutex_init(&apr->vdev_lock);
+	spin_lock_init(&apr->hw_lock);
+	INIT_DELAYED_WORK(&apr->watchdog, apr_watchdog);
+	init_waitqueue_head(&apr->idle_wq);
+	b->enc_ctx.apr = apr;
+	b->enc_ctx.decode = false;
+	b->dec_ctx.apr = apr;
+	b->dec_ctx.decode = true;
+	dev_set_drvdata(dev, apr);
+	return apr;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_alloc_dev);
+
+void apr_kunit_free_dev(struct apr_dev *apr)
+{
+	struct apr_kunit_bundle *b = container_of(apr, struct apr_kunit_bundle,
+						  apr);
+	unsigned int i;
+
+	cancel_delayed_work_sync(&apr->watchdog);
+	for (i = 0; i < apr->nparked; i++) {
+		fput(apr->parked[i].file);
+		pm_runtime_put_noidle(apr->dev);
+	}
+	apr->nparked = 0;
+	if (apr->dma_quarantined) {
+		for (i = 0; i < apr->nquarantined; i++) {
+			apr_vb2_put(apr->quarantine[i].src_mem);
+			apr_vb2_put(apr->quarantine[i].dst_mem);
+			apr->quarantine[i] = (struct apr_quarantine_job){};
+		}
+		apr->nquarantined = 0;
+		apr->dma_quarantined = false;
+		if (apr->dev)
+			put_device(apr->dev);
+	}
+	if (apr->dev)
+		dev_set_drvdata(apr->dev, NULL);
+	kfree(b);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_free_dev);
+
+void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
+				  bool hung, bool arm_watchdog)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	apr->ring_ready = ring_ready;
+	apr->hung = hung;
+	apr->broken = false;
+	apr->dma_quarantined = false;
+	apr->nquarantined = 0;
+	apr->resetting = false;
+	apr->njobs = 0;
+	apr->nencodes = 0;
+	apr->job_first = 0;
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+	if (arm_watchdog)
+		mod_delayed_work(system_wq, &apr->watchdog,
+				 msecs_to_jiffies(60000));
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_watchdog_state);
+
+void apr_kunit_set_ring_ptrs(struct apr_dev *apr, u32 head, u32 done,
+			     u16 next_id, unsigned long progress)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	apr->head = head;
+	apr->done = done;
+	apr->next_id = next_id;
+	apr->progress = progress;
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_ring_ptrs);
+
+struct apr_vb2_mem *apr_kunit_alloc_mem(bool dmabuf, bool mapped)
+{
+	struct apr_vb2_mem *mem;
+
+	mem = kzalloc_obj(*mem, GFP_KERNEL);
+	if (!mem)
+		return NULL;
+	mem->dbuf = dmabuf ? (struct dma_buf *)1 : NULL;
+	mem->mapped = mapped;
+	refcount_set(&mem->refs, 1);
+	return mem;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_alloc_mem);
+
+unsigned int apr_kunit_mem_refs(const struct apr_vb2_mem *mem)
+{
+	return mem ? refcount_read(&mem->refs) : 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_mem_refs);
+
+bool apr_kunit_mem_mapped(const struct apr_vb2_mem *mem)
+{
+	return mem ? mem->mapped : false;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_mem_mapped);
+
+void apr_kunit_vb2_release_mem(struct apr_vb2_mem *mem)
+{
+	if (!mem)
+		return;
+	if (mem->dbuf)
+		apr_vb2_unmap(mem);
+	apr_vb2_put(mem);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_vb2_release_mem);
+
+void apr_kunit_queue_job(struct apr_dev *apr, bool decode, u16 id, u32 end,
+			 struct apr_vb2_mem *src_mem,
+			 struct apr_vb2_mem *dst_mem,
+			 struct sg_table *bounce_sgt)
+{
+	struct apr_kunit_bundle *b = container_of(apr, struct apr_kunit_bundle,
+						  apr);
+	struct apr_ctx *ctx = decode ? &b->dec_ctx : &b->enc_ctx;
+	unsigned long flags;
+	unsigned int slot;
+
+	pm_runtime_get_noresume(apr->dev);
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	slot = (apr->job_first + apr->njobs) % APR_MAX_INFLIGHT;
+	if (src_mem)
+		refcount_inc(&src_mem->refs);
+	if (dst_mem)
+		refcount_inc(&dst_mem->refs);
+	apr->jobs[slot] = (struct apr_job){
+		.ctx = ctx,
+		.src_mem = src_mem,
+		.dst_mem = dst_mem,
+		.end = end,
+		.id = id,
+	};
+	if (decode && bounce_sgt) {
+		apr->bounce[slot].sgt = bounce_sgt;
+		apr->bounce[slot].size = SZ_1M;
+	}
+	apr->njobs++;
+	if (!decode)
+		apr->nencodes++;
+	atomic_inc(&ctx->inflight);
+	atomic_inc(&apr->outstanding);
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_queue_job);
+
+void apr_kunit_run_watchdog(struct apr_dev *apr)
+{
+	apr_watchdog(&apr->watchdog.work);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_run_watchdog);
+
+void apr_kunit_get_watchdog_state(struct apr_dev *apr, bool *hung,
+				  bool *broken, bool *resetting,
+				  bool *watchdog_pending)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	if (hung)
+		*hung = apr->hung;
+	if (broken)
+		*broken = apr->broken;
+	if (resetting)
+		*resetting = apr->resetting;
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+	if (watchdog_pending)
+		*watchdog_pending = delayed_work_pending(&apr->watchdog);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_get_watchdog_state);
+
+void apr_kunit_get_quarantine_state(struct apr_dev *apr,
+				    bool *dma_quarantined,
+				    unsigned int *nquarantined,
+				    unsigned int *njobs,
+				    int *outstanding,
+				    int *ctx_inflight,
+				    bool *slot_has_bounce,
+				    bool *quarantine_has_bounce,
+				    unsigned int idx)
+{
+	struct apr_kunit_bundle *b = container_of(apr, struct apr_kunit_bundle,
+						  apr);
+	unsigned long flags;
+
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	if (dma_quarantined)
+		*dma_quarantined = apr->dma_quarantined;
+	if (nquarantined)
+		*nquarantined = apr->nquarantined;
+	if (njobs)
+		*njobs = apr->njobs;
+	if (outstanding)
+		*outstanding = atomic_read(&apr->outstanding);
+	if (ctx_inflight)
+		*ctx_inflight = atomic_read(&b->enc_ctx.inflight) +
+				atomic_read(&b->dec_ctx.inflight);
+	if (slot_has_bounce)
+		*slot_has_bounce = idx < APR_MAX_INFLIGHT &&
+				   apr->bounce[idx].sgt;
+	if (quarantine_has_bounce)
+		*quarantine_has_bounce = idx < apr->nquarantined &&
+					 apr->quarantine[idx].bounce.sgt;
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_get_quarantine_state);
+
+int apr_kunit_job_err(const struct apr_job *job)
+{
+	return job->err;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_job_err);
+
+void apr_kunit_set_ctx_file(struct apr_dev *apr, bool decode, struct file *file)
+{
+	struct apr_kunit_bundle *b = container_of(apr, struct apr_kunit_bundle,
+						  apr);
+	struct apr_ctx *ctx = decode ? &b->dec_ctx : &b->enc_ctx;
+
+	ctx->file = file;
+	file->private_data = &ctx->fh;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_ctx_file);
+
+unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode)
+{
+	struct apr_kunit_bundle *b = container_of(apr, struct apr_kunit_bundle,
+						  apr);
+	unsigned long flags;
+	unsigned int n;
+
+	spin_lock_irqsave(&apr->hw_lock, flags);
+	n = decode ? b->dec_ctx.parked : b->enc_ctx.parked;
+	spin_unlock_irqrestore(&apr->hw_lock, flags);
+	return n;
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_kunit_parked);
+#endif
 
 static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t6000-prores", .data = &apr_t6000 },
+	{ .compatible = "apple,t6030-prores", .data = &apr_t8122 },
+	{ .compatible = "apple,t6031-prores", .data = &apr_t6031 },
+	{ .compatible = "apple,t6032-prores", .data = &apr_t6031 },
 	{ .compatible = "apple,t6041-prores", .data = &apr_t6041 },
 	{ .compatible = "apple,t6050-prores", .data = &apr_t6050 },
+	{ .compatible = "apple,t8112-prores", .data = &apr_t8112 },
+	{ .compatible = "apple,t8122-prores", .data = &apr_t8122 },
 	{ .compatible = "apple,t8132-prores", .data = &apr_t8132 },
 	{ .compatible = "apple,t8140-prores", .data = &apr_t8140 },
 	{ .compatible = "apple,t8142-prores", .data = &apr_t8142 },
+	{ .compatible = "apple,t8152-prores", .data = &apr_t8152 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apr_of_match);
@@ -3092,7 +4492,12 @@ module_platform_driver(apr_driver);
 
 MODULE_DESCRIPTION("Apple ProRes codec");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");
+MODULE_FIRMWARE(APRI_T6031_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6031_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6041_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T6041_STANDALONE_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T6050_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8132_FIRMWARE_NAME);
 MODULE_FIRMWARE(APRI_T8142_FIRMWARE_NAME);
+MODULE_FIRMWARE(APRI_T8152_FIRMWARE_NAME);

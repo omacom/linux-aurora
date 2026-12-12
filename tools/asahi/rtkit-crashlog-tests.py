@@ -32,16 +32,22 @@ HEADER = 'drivers/soc/apple/rtkit-internal.h'
 # Each mutation removes one bound; a test case must catch it.
 MUTATIONS = {
     'buffer-header': ('if (size < sizeof(header)) {', 'if (0) {'),
+    'header-min-size': ('if (header.size < sizeof(header)) {', 'if (0) {'),
     'section-header': ('if (size - offset < 16) {', 'if (0) {'),
     'section-size': ('if (section_size < 16 || section_size > size - offset) {', 'if (0) {'),
-    'footer-room': ('if (section_size > size - offset - 16)\n\t\t\tbreak;', ''),
+    'payload-size': ('apple_rtkit_crashlog_dump_str(rtk, bfr + offset + 16,\n\t\t\t\t\t\t      section_size - 16);',
+                     'apple_rtkit_crashlog_dump_str(rtk, bfr + offset + 16,\n\t\t\t\t\t\t      section_size);'),
+    'str-minimum': ('if (size < 4) {', 'if (0) {'),
+    'version-minimum': ('if (size < 16) {', 'if (0) {'),
+    'time-minimum': ('if (size < sizeof(crash_time)) {', 'if (0) {'),
     'mailbox-minimum': ('if (size < 28) {', 'if (0) {'),
-    'version-string': ('"RTKit: Version: %.*s", (int)(size - 16), bfr + 16', '"RTKit: Version: %s", bfr + 16'),
-    'message-string': ('%.*s", idx,\n\t\t\t\t (int)(end - ptr), ptr', '%s", idx,\n\t\t\t\t ptr'),
+    'version-string': ('"RTKit: Version: %.*s", (int)len, bfr + 16', '"RTKit: Version: %s", bfr + 16'),
+    'message-string': ('%.*s", idx,\n\t\t\t\t (int)len, ptr', '%s", idx,\n\t\t\t\t ptr'),
 }
 
 STUB = r'''
 #include <assert.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -288,7 +294,8 @@ static void test_dcp_log(void)
 	dcp_log(b);
 	put32(b, DCP_LOG + 8, 0x20 + 0x60);
 	dump("log cut after its first section", b, DCP_SIZE);
-	assert(printed("End of crashlog reached but no footer present") && !printed("Message"));
+	assert(printed("Message (id=1): crash message [0x87aa9a0]") &&
+	       printed("End of crashlog reached but no footer present") && !printed("Version:"));
 }
 
 /* A bare log: a header, then sections built by the caller, then optionally a footer. */
@@ -334,20 +341,34 @@ static void test_malformed(void)
 	finish("section, then the footer", off, true);
 	assert(printed("Crash time: 0") && ended() && n_lines == 2);
 
-	/* Without a footer the last section may not be decoded: its decoder reads 16 bytes on. */
+	/* Without a footer the last section is still decoded strictly in bounds. */
 	body = bare();
 	off = section(logbuf, body, "Cstr", 0x101, 0x40);
 	put32(logbuf, body + 16, 1);
 	memset(logbuf + body + 20, 'm', 0x40 - 20);
 	finish("section reaching the end of a log without a footer", off, false);
-	assert(printed("End of crashlog reached but no footer present") && n_lines == 1);
+	assert(!strcmp(lines[0], "RTKit: Message (id=1): mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm") &&
+	       printed("End of crashlog reached but no footer present") && n_lines == 2);
 
-	for (u32 size = 16; size < 28; size++) {
+	/* Short Cstr, Cver, Ctim, and Cmbx payloads are refused without reading past the section. */
+	off = section(logbuf, bare(), "Cstr", 0x101, 16);
+	finish("short message section", off, true);
+	assert(printed("Message section too small") && !printed("Message (id=") && ended());
+
+	off = section(logbuf, bare(), "Cver", 0x300, 24);
+	finish("short version section", off, true);
+	assert(printed("Version section too small") && !printed("Version: ") && ended());
+
+	off = section(logbuf, bare(), "Ctim", 0x100, 16);
+	finish("short time section", off, true);
+	assert(printed("Time section too small") && !printed("Crash time:") && ended());
+
+	for (u32 size = 16; size < 16 + 28; size++) {
 		off = section(logbuf, bare(), "Cmbx", 0x300, size);
 		finish("short mailbox section", off, true);
 		assert(printed("Mailbox section too small") && ended());
 	}
-	off = section(logbuf, bare(), "Cmbx", 0x300, 28 + 2 * 0x18);
+	off = section(logbuf, bare(), "Cmbx", 0x300, 16 + 28 + 2 * 0x18);
 	finish("two-entry mailbox section", off, true);
 	assert(printed("RTKit:  #001@") && !printed("#002") && ended());
 
@@ -387,7 +408,7 @@ static void test_malformed(void)
 	memset(logbuf + off + 4, 0x55, 12);
 	clhe(logbuf, 0, off + 16, 0);
 	dump("unterminated version", logbuf, off + 16);
-	assert(!strcmp(lines[0], "RTKit: Version: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvEHLCUUUUUUUUUUUU"));
+	assert(!strcmp(lines[0], "RTKit: Version: vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"));
 
 	body = bare();
 	off = section(logbuf, body, "Cstr", 0x101, 0x40);
@@ -397,7 +418,7 @@ static void test_malformed(void)
 	memset(logbuf + off + 4, 0x55, 12);
 	clhe(logbuf, 0, off + 16, 0);
 	dump("unterminated message", logbuf, off + 16);
-	assert(!strcmp(lines[0], "RTKit: Message (id=1): mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmEHLCUUUUUUUUUUUU"));
+	assert(!strcmp(lines[0], "RTKit: Message (id=1): mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"));
 
 	body = bare();
 	off = section(logbuf, body, "Cstr", 0x101, 0x40);
@@ -413,6 +434,9 @@ static void test_malformed(void)
 		dump("short buffer", logbuf, size);
 		assert(printed("Crashlog buffer too small"));
 	}
+	clhe(logbuf, 0, 0x10, 0);
+	dump("log smaller than its header", logbuf, 0x40);
+	assert(printed("Crashlog size (10) is too small"));
 	clhe(logbuf, 0, 0x40, 0);
 	dump("log larger than its buffer", logbuf, 0x20);
 	assert(printed("Crashlog size (40) is too large"));

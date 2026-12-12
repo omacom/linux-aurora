@@ -802,7 +802,10 @@ static int amdgpu_device_read_fb_via_bar0(struct amdgpu_device *adev,
 	map_base = aper_base + (offset & PAGE_MASK);
 	map_size = PAGE_ALIGN(map_offset + size);
 
-	vram = ioremap_wc(map_base, map_size);
+	if (flags & IORESOURCE_MEM_NONPOSTED)
+		vram = ioremap_np(map_base, map_size);
+	else
+		vram = ioremap_wc(map_base, map_size);
 	if (!vram)
 		return -ENOMEM;
 
@@ -1092,8 +1095,10 @@ int amdgpu_device_resize_fb_bar(struct amdgpu_device *adev)
 {
 	int rbar_size = pci_rebar_bytes_to_size(adev->gmc.real_vram_size);
 	struct pci_bus *root;
-	struct resource *res;
-	int max_size, r;
+	struct resource *res, *r_win;
+	resource_size_t root_win_size = 0, root_pref_size = 0;
+	u64 possible_sizes;
+	int cur_size, max_size, r;
 	unsigned int i;
 	u16 cmd;
 
@@ -1140,11 +1145,40 @@ int amdgpu_device_resize_fb_bar(struct amdgpu_device *adev)
 	if (!res)
 		return 0;
 
+	/* Find the largest 64-bit >4GB root bridge aperture (prefer prefetchable) */
+	pci_bus_for_each_resource(root, r_win, i) {
+		if (!r_win || !(r_win->flags & IORESOURCE_MEM) ||
+		    r_win->start <= 0x100000000ull)
+			continue;
+		if ((r_win->flags & (IORESOURCE_MEM_64 | IORESOURCE_PREFETCH)) ==
+		    (IORESOURCE_MEM_64 | IORESOURCE_PREFETCH))
+			root_pref_size = max(root_pref_size, resource_size(r_win));
+		else if (r_win->flags & IORESOURCE_MEM_64)
+			root_win_size = max(root_win_size, resource_size(r_win));
+	}
+	if (root_pref_size)
+		root_win_size = root_pref_size;
+	else if (!root_win_size)
+		root_win_size = resource_size(res);
+
 	/* Limit the BAR size to what is available */
 	max_size = pci_rebar_get_max_size(adev->pdev, 0);
 	if (max_size < 0)
 		return 0;
+	possible_sizes = pci_rebar_get_possible_sizes(adev->pdev, 0);
+	if (!possible_sizes)
+		return 0;
+	cur_size = pci_rebar_bytes_to_size(pci_resource_len(adev->pdev, 0));
 	rbar_size = min(max_size, rbar_size);
+
+	while (rbar_size > cur_size &&
+	       (!(possible_sizes & BIT_ULL(rbar_size)) ||
+		(root_win_size &&
+		 pci_rebar_size_to_bytes(rbar_size) > root_win_size)))
+		rbar_size--;
+
+	if (rbar_size <= cur_size)
+		return 0;
 
 	/* Disable memory decoding while we change the BAR addresses and size */
 	pci_read_config_word(adev->pdev, PCI_COMMAND, &cmd);
@@ -1154,9 +1188,16 @@ int amdgpu_device_resize_fb_bar(struct amdgpu_device *adev)
 	/* Tear down doorbell as resizing will release BARs */
 	amdgpu_doorbell_fini(adev);
 
-	r = pci_resize_resource(adev->pdev, 0, rbar_size,
-				(adev->asic_type >= CHIP_BONAIRE) ? 1 << 5
-								  : 1 << 2);
+	r = -ENOSPC;
+	for (; rbar_size > cur_size; rbar_size--) {
+		if (!(possible_sizes & BIT_ULL(rbar_size)))
+			continue;
+		r = pci_resize_resource(adev->pdev, 0, rbar_size,
+					(adev->asic_type >= CHIP_BONAIRE) ? 1 << 5
+									  : 1 << 2);
+		if (r != -ENOSPC)
+			break;
+	}
 	if (r == -ENOSPC)
 		dev_info(adev->dev,
 			 "Not enough PCI address space for a large BAR.");
@@ -2561,7 +2602,8 @@ init_failed:
  */
 static void amdgpu_device_fill_reset_magic(struct amdgpu_device *adev)
 {
-	memcpy(adev->reset_magic, adev->gart.ptr, AMDGPU_RESET_MAGIC_NUM);
+	amdgpu_bo_memcpy_from(adev->gart.bo, adev->reset_magic, adev->gart.ptr,
+			      AMDGPU_RESET_MAGIC_NUM);
 }
 
 /**
@@ -2576,8 +2618,11 @@ static void amdgpu_device_fill_reset_magic(struct amdgpu_device *adev)
  */
 static bool amdgpu_device_check_vram_lost(struct amdgpu_device *adev)
 {
-	if (memcmp(adev->gart.ptr, adev->reset_magic,
-			AMDGPU_RESET_MAGIC_NUM))
+	u8 magic[AMDGPU_RESET_MAGIC_NUM];
+
+	amdgpu_bo_memcpy_from(adev->gart.bo, magic, adev->gart.ptr,
+			      AMDGPU_RESET_MAGIC_NUM);
+	if (memcmp(magic, adev->reset_magic, AMDGPU_RESET_MAGIC_NUM))
 		return true;
 
 	if (!amdgpu_in_reset(adev))

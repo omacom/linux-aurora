@@ -119,15 +119,17 @@ def check(policy, board):
                 # An entry the SoC tree leaves unset must not enable it on other boards.
                 machine = prop(policy, policy_node, 'apple,policy-machine') \
                     if policy_node is not None else b''
-                if machine and machine != b'apple,j713\0':
+                machines = [m for m in machine.split(b'\0') if m]
+                if machine and (not machine.endswith(b'\0') or
+                                set(machines) != {b'apple,j713', b'apple,j715'}):
                     failures.append(path)
                 if machine:
                     scoped.add(path)
                 pending.append(provider)
     assert checked, 'No PMGR dependencies checked'
     assert not failures, 'USB4 providers disabled by policy: ' + ', '.join(sorted(set(failures)))
-    # The ACIO states the board enables itself are scoped to it in the policy.
-    assert len(scoped) == 8, 'J713-scoped ACIO policy entries: %d' % len(scoped)
+    # The ACIO states the board enables itself are scoped to J713/J715 in the policy.
+    assert len(scoped) == 8, 'J713/J715-scoped ACIO policy entries: %d' % len(scoped)
     return len(checked)
 
 

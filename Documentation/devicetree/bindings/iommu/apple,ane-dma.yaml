@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/iommu/apple,ane-dma.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple M1 Neural Engine auxiliary DMA aperture
+title: Apple Neural Engine auxiliary DMA aperture
 
 maintainers:
   - Ryan Murray <81541646+RyanTheTide@users.noreply.github.com>
@@ -20,6 +20,7 @@ properties:
     items:
       - enum:
           - apple,t6000-ane-dma
+          - apple,t6020-ane-dma
       - const: apple,ane-dma
 
   reg:

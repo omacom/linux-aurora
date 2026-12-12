@@ -96,14 +96,18 @@ def main():
     assert "depends on APPLE_DISPLAY_GATE" in section
     parts = [function(gate, "static struct device_node *__init gate_find_one("),
              function(gate, "static int __init gate_gpu_pmp_link("),
+             function(gate, "static int __init gate_gpu_auto_pm("),
              function(report, "static struct device_node *apple_pmp_report_t6030_entry("),
              function(report, "static int apple_pmp_report_wait_t6030_14("),
              function(report, "int apple_pmp_report_wait_supplier_ready("),
+             function(report, "static struct apple_pmp_report *apple_pmp_report_of_entry("),
+             function(report, "int apple_pmp_report_check_t6030_ack("),
              function(export, "int apple_pmp_link_device("),
              function(export, "int apple_pmp_set_device_power(")]
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', report, re.S)
-    assert offsets
-    code = offsets.group() + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
+    offsets_t8122 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = \{.*?\n\};', report, re.S)
+    assert offsets and offsets_t8122
+    code = offsets.group() + "\n" + offsets_t8122.group() + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
     # Existing managed-start consumers must remain byte-identical.
     consumers = ["int apple_pmp_report_wait_ready(", "static int apple_pmp_start_wait("]
     consumer_hashes = {name: digest(function(report, name)) for name in consumers}
@@ -147,6 +151,7 @@ def main():
             ("entry-reference", "\tof_node_put(entry);\n\tof_node_put(pmp);", "\tof_node_put(pmp);"),
             ("gate-config", "IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) && gate_soc == &gate_t6030", "gate_soc == &gate_t6030"),
             ("gate-phandle-shape", 'of_property_count_u32_elems(gpu, "apple,pmp") != 1', "false"),
+            ("gate-hold-once", "&& ce->prop == prop)", "&& false)"),
             ("serialized-command", "\tguard(mutex)(&pmp_lock);", "\t(void)&pmp_lock;"),
             ("gfx-check-error", "ret = apple_pmp_report_check_t6030_gfx(pmp_device);",
              "ret = (apple_pmp_report_check_t6030_gfx(pmp_device), 0);"),

@@ -483,15 +483,41 @@ static int flush_swap_writer(struct swap_map_handle *handle)
 static int swap_writer_finish(struct swap_map_handle *handle,
 		unsigned int flags, int error)
 {
+	bool marked = false;
+	int ret;
+
 	if (!error) {
 		pr_info("S");
 		error = mark_swapfiles(handle, flags);
+		marked = true;
 		pr_cont("|\n");
-		flush_swap_writer(handle);
+		ret = flush_swap_writer(handle);
+		if (!error)
+			error = ret;
+		/*
+		 * Make the image durable now: otherwise the device cache is
+		 * flushed only by the device shutdown in the power-off that
+		 * follows, and a platform whose power-off does not get that far
+		 * loses the image.
+		 */
+		ret = blkdev_issue_flush(file_bdev(hib_resume_bdev_file));
+		if (!error)
+			error = ret;
 	}
 
-	if (error)
-		free_all_swap_pages(root_swap);
+	/*
+	 * Once the header write was attempted, the signature may be on the
+	 * disk even though the image is not complete or not durable. Release
+	 * the image's swap pages only after the signature is durably gone:
+	 * otherwise swap can reuse them while a later boot still resumes from
+	 * them. If that fails, keep them reserved until the next boot.
+	 */
+	if (error) {
+		if (marked && swsusp_invalidate_sig())
+			pr_err("image not saved and its signature could not be cleared; its swap pages stay reserved\n");
+		else
+			free_all_swap_pages(root_swap);
+	}
 	release_swap_writer(handle);
 	swsusp_close();
 
@@ -1583,10 +1609,15 @@ int swsusp_check(bool exclusive)
 		if (!memcmp(HIBERNATE_SIG, swsusp_header->sig, 10)) {
 			memcpy(swsusp_header->sig, swsusp_header->orig_sig, 10);
 			swsusp_header_flags = swsusp_header->flags;
-			/* Reset swap signature now */
-			error = hib_submit_io_sync(REQ_OP_WRITE | REQ_SYNC,
-						swsusp_resume_block,
-						swsusp_header);
+			/*
+			 * Reset swap signature now. FUA: a REQ_SYNC write
+			 * can sit in a volatile device cache, and a hard
+			 * power-off of a hung restore then loses it and the
+			 * next boot resumes the same image again.
+			 */
+			error = hib_submit_io_sync(REQ_OP_WRITE | REQ_SYNC | REQ_FUA,
+						   swsusp_resume_block,
+						   swsusp_header);
 		} else {
 			error = -EINVAL;
 		}
@@ -1623,6 +1654,72 @@ void swsusp_close(void)
 	}
 
 	fput(hib_resume_bdev_file);
+}
+
+/*
+ * Clear the on-disk image signature without freeing the swap pages.
+ * Called on the resume path right after the image is read into memory and
+ * before the device restore, so a restore that hangs (a co-processor that does
+ * not come back after a cold boot) cannot leave a valid image that the next
+ * boot resumes into the same hang. Unlike swsusp_unmark() this keeps the swap
+ * pages: the resuming kernel is about to jump into the restored image, and
+ * freeing swap here would desync the restored kernel's swap accounting.
+ *
+ * Needs the resume device open. Returns 0 only when the header durably carries
+ * no image signature, whether this call or an earlier one cleared it.
+ */
+int swsusp_invalidate_sig(void)
+{
+	int error;
+
+	error = hib_submit_io_sync(REQ_OP_READ, swsusp_resume_block, swsusp_header);
+	if (error)
+		return error;
+	if (!memcmp(HIBERNATE_SIG, swsusp_header->sig, 10)) {
+		memcpy(swsusp_header->sig, swsusp_header->orig_sig, 10);
+		error = hib_submit_io_sync(REQ_OP_WRITE | REQ_SYNC | REQ_FUA,
+					   swsusp_resume_block, swsusp_header);
+		if (error)
+			return error;
+	}
+	/*
+	 * An earlier reset (swsusp_check()'s) may still sit in the device's
+	 * volatile cache, and a device may ignore FUA: flush either way.
+	 */
+	return blkdev_issue_flush(file_bdev(hib_resume_bdev_file));
+}
+
+/**
+ * swsusp_free_image_swap - Free the swap pages of an image that was not restored.
+ *
+ * The pages that hold an image written by this kernel are allocated in its own
+ * swap map. If this kernel goes on instead of the image (a test_resume restore
+ * that failed or never started), nothing frees them, and swapoff then waits
+ * for them forever.
+ *
+ * The signature that points at them may still be on the disk: the header read
+ * or the signature reset in swsusp_check() can fail. Free the pages only once
+ * the signature is durably gone, or a later boot resumes an image whose pages
+ * ordinary swap has reused. If it cannot be cleared, keep them reserved.
+ */
+void swsusp_free_image_swap(void)
+{
+	int error;
+
+	hib_resume_bdev_file = bdev_file_open_by_dev(swsusp_resume_device,
+						     BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(hib_resume_bdev_file)) {
+		error = PTR_ERR(hib_resume_bdev_file);
+	} else {
+		error = swsusp_invalidate_sig();
+		swsusp_close();
+	}
+	if (error) {
+		pr_err("image signature could not be cleared (%d); its swap pages stay reserved\n",
+		       error);
+		return;
+	}
+	free_all_swap_pages(root_swap);
 }
 
 /**

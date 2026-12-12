@@ -39,7 +39,7 @@ use kernel::{
 use crate::driver::AsahiDrmDevice;
 
 /// Format tag of the export. Bumped whenever the field set changes.
-pub(crate) const STATS_FORMAT: &str = "asahi_stats_v1";
+pub(crate) const STATS_FORMAT: &str = "aurora_stats_v1";
 
 /// The firmware statistics message kinds that are recorded.
 ///
@@ -414,7 +414,7 @@ pub(crate) fn monotonic_ns() -> u64 {
 /// Publish the firmware statistics of one device as a read-only debugfs file.
 ///
 /// The file is created in the DRM device's own debugfs directory
-/// (`/sys/kernel/debug/dri/<card>/asahi_stats`), so a card only ever exposes
+/// (`/sys/kernel/debug/dri/<card>/aurora_stats`), so a card only ever exposes
 /// its own statistics. The DRM core removes it when the device is
 /// unregistered, and the caller keeps the snapshot alive until after that
 /// registration is dropped, so the pointer stays valid for as long as the
@@ -432,7 +432,7 @@ pub(crate) fn register(drm: &AsahiDrmDevice, stats: &Arc<SpinLock<RawStatsSnapsh
     unsafe {
         bindings::drm_debugfs_add_file(
             raw,
-            c"asahi_stats".as_char_ptr(),
+            c"aurora_stats".as_char_ptr(),
             Some(show),
             Arc::as_ptr(stats).cast_mut().cast::<core::ffi::c_void>(),
         );

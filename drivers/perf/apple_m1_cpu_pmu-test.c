@@ -137,6 +137,7 @@ struct m1pmu_test_variant {
 			     struct perf_event *event);
 	int (*map_pmuv3_event)(unsigned int eventsel);
 	void (*enable)(struct perf_event *event);
+	void (*reset)(void *info);
 	const struct attribute_group *events;
 	const struct attribute_group *formats;
 	u32 evt_flag;
@@ -145,36 +146,57 @@ struct m1pmu_test_variant {
 static const struct m1pmu_test_variant m1pmu_test_variants[] = {
 	{ "apple,icestorm-pmu", "apple_icestorm_pmu", GENMASK(9, 0),
 	  m1_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_47BIT },
 	{ "apple,firestorm-pmu", "apple_firestorm_pmu", GENMASK(9, 0),
 	  m1_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_47BIT },
 	{ "apple,avalanche-pmu", "apple_avalanche_pmu", GENMASK(9, 0),
 	  m2_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,blizzard-pmu", "apple_blizzard_pmu", GENMASK(9, 0),
 	  m2_pmu_map_event, m1_pmu_get_event_idx, m1_pmu_map_pmuv3_event,
-	  m1_pmu_enable_event, &m1_pmu_events_attr_group,
+	  m1_pmu_enable_event, m1_pmu_reset, &m1_pmu_events_attr_group,
 	  &m1_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t6030-pmu", "apple_t6030_pmu", GENMASK(9, 0),
+	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t6031-pmu", "apple_t6031_pmu", GENMASK(9, 0),
+	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t8122-pmu", "apple_t8122_pmu", GENMASK(9, 0),
+	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, m1_pmu_reset, &m3_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t8132-pmu", "apple_t8132_pmu", GENMASK(7, 0),
+	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8140-pmu", "apple_t8140_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t6040-pmu", "apple_t6040_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
-	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  m4_pmu_enable_event, m1_pmu_reset, &m4_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t6050-pmu", "apple_t6050_pmu", GENMASK(9, 0),
 	  t6050_pmu_map_event, t6050_pmu_get_event_idx,
-	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, m1_pmu_reset,
 	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
 	  ARMPMU_EVT_63BIT },
 	{ "apple,t8142-pmu", "apple_t8142_pmu", GENMASK(9, 0),
 	  t6050_pmu_map_event, t6050_pmu_get_event_idx,
-	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, m1_pmu_reset,
+	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
+	  ARMPMU_EVT_63BIT },
+	{ "apple,t8152-pmu", "apple_t8152_pmu", GENMASK(7, 0),
+	  t6050_pmu_map_event, t8152_pmu_get_event_idx,
+	  t6050_pmu_map_pmuv3_event, m4_pmu_enable_event, t8152_pmu_reset,
 	  &t6050_pmu_events_attr_group, &m4_pmu_format_attr_group,
 	  ARMPMU_EVT_63BIT },
 };
@@ -228,7 +250,7 @@ static void m1pmu_test_variant_init(struct kunit *test)
 			    (void *)m1_pmu_set_event_filter);
 	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->disable,
 			    (void *)m1_pmu_disable_event);
-	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->reset, (void *)m1_pmu_reset);
+	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->reset, (void *)v->reset);
 	KUNIT_EXPECT_PTR_EQ(test, (void *)pmu->handle_irq,
 			    (void *)m1_pmu_handle_irq);
 	KUNIT_EXPECT_PTR_EQ(test, pmu->attr_groups[ARMPMU_ATTR_GROUP_EVENTS],
@@ -277,7 +299,7 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
 	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
 	DECLARE_BITMAP(used, ARMPMU_MAX_HWEVENTS);
-	unsigned int i, n;
+	unsigned int i, n, expected;
 	int idx;
 
 	/* Event 0xf0 has no special affinity on any variant. */
@@ -294,7 +316,8 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, idx, -EAGAIN);
 
 	/* Every counter the PMU exposes, minus the two fixed ones. */
-	KUNIT_EXPECT_EQ(test, n, hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0)));
+	expected = hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0));
+	KUNIT_EXPECT_EQ(test, n, expected);
 	for (i = 0; i < n; i++)
 		KUNIT_EXPECT_TRUE(test, test_bit(i + 2, used));
 }
@@ -610,6 +633,82 @@ static void m1pmu_test_clear_idx(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0xf0), 3);
 }
 
+/*
+ * M3: generic cycles and instructions only, each on its fixed counter.
+ * Raw events take 16-bit selectors and counters 2-9.
+ */
+static void m1pmu_test_m3(struct kunit *test)
+{
+	static const char *const compats[] = {
+		"apple,t6030-pmu",
+		"apple,t6031-pmu",
+		"apple,t8122-pmu",
+	};
+	size_t c;
+
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, compats[c]);
+		struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+		unsigned int i;
+
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_CPU_CYCLES),
+				0x002);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_INSTRUCTIONS),
+				0x08c);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_BRANCH_INSTRUCTIONS),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_BRANCH_MISSES),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_cache(test, pmu,
+						 M1PMU_CACHE(L1D, READ, MISS)),
+				-ENOENT);
+
+		/* L1D_CACHE_MISS_LD, 0xa3 on M1, is 0x5a3 here. */
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_map(test, pmu, PERF_TYPE_RAW,
+					       0x105a3),
+				0x5a3);
+
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
+				0);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
+				-EAGAIN);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
+				1);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
+				-EAGAIN);
+		for (i = 2; i <= 9; i++)
+			KUNIT_EXPECT_EQ(test,
+					m1pmu_test_raw(test, pmu, cpuc, 0x5a3),
+					i);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3),
+				-EAGAIN);
+
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
+				0x002);
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_INST_RETIRED),
+				0x08c);
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_RETIRED),
+				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test,
+				bitmap_weight(pmu->pmceid_bitmap,
+					      ARMV8_PMUV3_MAX_COMMON_EVENTS),
+				2);
+	}
+}
+
 /* M4: cycles only on 0, instructions on 1 or 2-7, the rest on 2-7. */
 static void m1pmu_test_m4_affinity(struct kunit *test)
 {
@@ -674,6 +773,33 @@ static void m1pmu_test_t6050_affinity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), -EAGAIN);
 	KUNIT_EXPECT_EQ(test, bitmap_weight(cpuc->used_mask,
 					    ARMPMU_MAX_HWEVENTS), 10);
+}
+
+/* T8152: T6050 event numbering and 2-7/7-only affinities, but only counters 0-7. */
+static void m1pmu_test_t8152_affinity(struct kunit *test)
+{
+	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t8152-pmu");
+	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 0);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), 2);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 1);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x008), 3);
+
+	/* Counter-7-only event takes 7 and refuses a second one. */
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x897), 7);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x8a4), -EAGAIN);
+
+	/* Remaining programmable slots 4, 5, 6 fill up, then 8 and 9 are never used. */
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x895), 4);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x022), 5);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), 6);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x011), -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, test_bit(8, cpuc->used_mask));
+	KUNIT_EXPECT_FALSE(test, test_bit(9, cpuc->used_mask));
+	KUNIT_EXPECT_EQ(test, bitmap_weight(cpuc->used_mask,
+					    ARMPMU_MAX_HWEVENTS), 8);
 }
 
 /* The 2-7 and 7-only lists must not overlap, or the order would matter. */
@@ -846,6 +972,10 @@ static void m1pmu_test_sysfs(struct kunit *test)
 			       "instructions", "event=0x008c\n");
 	m1pmu_test_expect_show(test, &m1_pmu_events_attr_group, "branches",
 			       "");
+	m1pmu_test_expect_show(test, &m3_pmu_events_attr_group,
+			       "instructions", "event=0x008c\n");
+	m1pmu_test_expect_show(test, &m3_pmu_events_attr_group, "branches",
+			       "");
 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
 			       "l1d-load-misses", "event=0x0003\n");
 	m1pmu_test_expect_show(test, &m4_pmu_events_attr_group,
@@ -911,8 +1041,10 @@ static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_m1_affinity),
 	KUNIT_CASE(m1pmu_test_m1_fixed_reserved),
 	KUNIT_CASE(m1pmu_test_clear_idx),
+	KUNIT_CASE(m1pmu_test_m3),
 	KUNIT_CASE(m1pmu_test_m4_affinity),
 	KUNIT_CASE(m1pmu_test_t6050_affinity),
+	KUNIT_CASE(m1pmu_test_t8152_affinity),
 	KUNIT_CASE(m1pmu_test_t6050_lists_disjoint),
 	KUNIT_CASE(m1pmu_test_hw_events_placeable),
 	KUNIT_CASE(m1pmu_test_pmuv3_map),

@@ -21,21 +21,21 @@
 		 * The loader replaces this placeholder with the internal DCP's
 		 * TEXT, which the external processors share, as on the M4 Pro.
 		 */
-		dcpext0_text: dcpext0-text {
+		dcpext0_text: dcpext0-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_data: dcpext0-data {
+		dcpext0_data: dcpext0-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_heap: dcpext0-heap {
+		dcpext0_heap: dcpext0-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;

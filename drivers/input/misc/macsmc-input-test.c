@@ -105,6 +105,12 @@ static int macsmc_input_test_event(struct macsmc_input_test *ctx, unsigned long 
 	return macsmc_input_event(&ctx->smcin.nb, event, NULL);
 }
 
+static int macsmc_input_test_event_timed(struct macsmc_input_test *ctx,
+					 unsigned long event, u64 received_ns)
+{
+	return macsmc_input_event(&ctx->smcin.nb, event, &received_ns);
+}
+
 static bool macsmc_input_test_key(struct macsmc_input_test *ctx)
 {
 	return test_bit(KEY_POWER, ctx->smcin.input->key);
@@ -382,6 +388,200 @@ static void macsmc_input_test_pm_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, smcin->wakeup_mode);
 }
 
+/*
+ * A waking press before pm_complete() followed by its release after
+ * pm_complete() and PM_POST_SUSPEND must be completely consumed without
+ * emitting KEY_POWER or an extra wakeup event, while a subsequent fresh
+ * press/release still reports KEY_POWER normally.
+ */
+static void macsmc_input_test_wake_press_release_across_resume(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+	struct macsmc_input *smcin = &ctx->smcin;
+	u64 wake_ns;
+	u64 after_ns;
+
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_prepare(smcin->dev), 0);
+
+	/* Waking press arrives in the sleep window, before pm_complete(). */
+	wake_ns = ktime_get_ns();
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), wake_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_TRUE(test, smcin->power_wake_held);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 1);
+
+	/* Resume finishes before the user lifts the key. */
+	macsmc_input_pm_complete(smcin->dev);
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_POST_SUSPEND, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, smcin->wakeup_mode);
+	KUNIT_EXPECT_TRUE(test, smcin->power_wake_held);
+
+	/* Matching post-resume release is eaten: no KEY_POWER and no extra wakeup. */
+	after_ns = smcin->wake_end_ns + 1;
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), after_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, smcin->power_wake_held);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 1);
+
+	/* A genuinely new awake press/release afterwards still reports KEY_POWER. */
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), after_ns + 1);
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), after_ns + 2);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 3);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
+}
+
+/*
+ * A waking press queued in mailbox RX before pm_complete() (or buffered during
+ * sleep with timestamp 0) whose RTKit worker runs after wakeup_mode clears is
+ * still classified as a wake event, along with its subsequent release.
+ */
+static void macsmc_input_test_delayed_wake_press_after_resume(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+	struct macsmc_input *smcin = &ctx->smcin;
+	u64 pre_complete_ns;
+	u64 after_ns;
+
+	pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_SUSPEND_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_prepare(smcin->dev), 0);
+
+	pre_complete_ns = ktime_get_ns();
+	macsmc_input_pm_complete(smcin->dev);
+	KUNIT_EXPECT_EQ(test, macsmc_input_pm_notify(&smcin->pm_nb, PM_POST_SUSPEND, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, smcin->wakeup_mode);
+
+	/* Delayed worker delivery of the press that arrived before pm_complete(). */
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), pre_complete_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_TRUE(test, smcin->power_wake_held);
+
+	/* Its release arrives after resume and is also suppressed. */
+	after_ns = smcin->wake_end_ns + 1;
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), after_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, smcin->power_wake_held);
+
+	/* Sleep-buffered press (received_ns == 0) is also suppressed as a wake event. */
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 1), 0);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_TRUE(test, smcin->power_wake_held);
+
+	/* If a release is missed, a fresh post-resume press is never swallowed. */
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 1), after_ns + 1);
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, smcin->power_wake_held);
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 0), after_ns + 2);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+}
+
+/* What the Touch ID busy check returns, and the time it was asked about. */
+static bool macsmc_input_test_touchid_busy_ret;
+static u64 macsmc_input_test_touchid_busy_at;
+
+static bool macsmc_input_test_touchid_busy(u64 at_ns)
+{
+	macsmc_input_test_touchid_busy_at = at_ns;
+	return macsmc_input_test_touchid_busy_ret;
+}
+
+static void macsmc_input_test_touchid(struct kunit *test, bool busy)
+{
+	macsmc_input_test_touchid_busy_ret = busy;
+	macsmc_input_test_touchid_busy_at = 0;
+	kunit_activate_static_stub(test, apple_touchid_busy, macsmc_input_test_touchid_busy);
+}
+
+/*
+ * A press while Touch ID reads is dropped, and so is its release, even once
+ * Touch ID is done; the next press is reported. The check is asked about the
+ * mailbox receive time.
+ */
+static void macsmc_input_test_touchid_drops_press(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), 1234);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_touchid_busy_at, 1234);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, ctx->smcin.touchid_dropped);
+
+	macsmc_input_test_touchid_busy_ret = false;
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), 5678);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, ctx->smcin.touchid_dropped);
+
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	/* No receive time: the check is asked about now. */
+	KUNIT_EXPECT_NE(test, macsmc_input_test_touchid_busy_at, 0);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+
+	/* The chassis power button code is guarded the same way. */
+	macsmc_input_test_touchid_busy_ret = true;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER, 1));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
+}
+
+/* A press reported before Touch ID started reading keeps its release. */
+static void macsmc_input_test_touchid_keeps_release(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, false);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+
+	macsmc_input_test_touchid_busy_ret = true;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+}
+
+/* A dropped press whose release never came does not swallow the next press. */
+static void macsmc_input_test_touchid_missed_release(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+
+	macsmc_input_test_touchid_busy_ret = false;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+}
+
+/* In the sleep window a press is a wake event whatever Touch ID is doing. */
+static void macsmc_input_test_touchid_in_sleep(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_sleep(ctx, 0, 100);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_FALSE(test, ctx->smcin.touchid_dropped);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_touchid_busy_at, 0);
+}
+
 static int macsmc_input_test_init(struct kunit *test)
 {
 	if (system_state == SYSTEM_RUNNING)
@@ -402,6 +602,12 @@ static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_pm_notify),
 	KUNIT_CASE(macsmc_input_test_pm_prepare_complete),
 	KUNIT_CASE(macsmc_input_test_pm_dark_wake),
+	KUNIT_CASE(macsmc_input_test_wake_press_release_across_resume),
+	KUNIT_CASE(macsmc_input_test_delayed_wake_press_after_resume),
+	KUNIT_CASE(macsmc_input_test_touchid_drops_press),
+	KUNIT_CASE(macsmc_input_test_touchid_keeps_release),
+	KUNIT_CASE(macsmc_input_test_touchid_missed_release),
+	KUNIT_CASE(macsmc_input_test_touchid_in_sleep),
 	{}
 };
 

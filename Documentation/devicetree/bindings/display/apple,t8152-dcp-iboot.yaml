@@ -101,6 +101,17 @@ properties:
           PHY resources are shared through apple,usb-c-ports.
       - items:
           - const: coproc
+          - const: coproc-psd
+          - const: dp-clock
+          - const: aux
+          - const: aux-ps
+        description:
+          Additional display controller with its PMGR2 PSD admission state
+          that also owns the shared ATC DisplayPort clock, AUX controller
+          and usb-c child nodes (on laptops where the main DCP drives an
+          internal panel).
+      - items:
+          - const: coproc
           - const: dp-clock
           - const: aux
           - const: aux-ps
@@ -132,6 +143,12 @@ properties:
     description:
       ATC PHY tunables (ADT ATC_FABRIC, DPPLL and AUX defaults), applied
       after the lane crossbar setup.
+
+  apple,connector-type:
+    enum: [HDMI-A, DP, USB-C]
+    description:
+      Physical external connector driven by this DCP (used to name the
+      associated ALSA display audio card and identify fixed HDMI ports).
 
   apple,hdmi:
     type: boolean
@@ -208,6 +225,19 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Die of the DPTX connection target, 0 if absent.
 
+  apple,hdcp-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maximum: 0x10e
+    description:
+      The Secure Enclave's HDCP interface channels assigned to this display
+      coprocessor, as the Apple Device Tree gives them. The first is the HDCP
+      2.2 transmitter channel of its external output. On multi-die SoCs bits 8
+      and up hold the die number. Absent when the coprocessor has no HDCP
+      transmitter.
+
   "#address-cells":
     const: 2
 
@@ -215,6 +245,13 @@ properties:
     const: 2
 
   ranges: true
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Connection to the DisplayPort/HDMI audio interface.
 
 patternProperties:
   "^usb-c@[0-9a-f]+$":

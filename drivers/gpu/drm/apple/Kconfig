@@ -8,17 +8,19 @@ config DRM_APPLE
 	depends on OF_ADDRESS
 	# The firmware-27 remote buffer path calls into the DART driver.
 	depends on APPLE_DART || !APPLE_DART
+	# The native audio links call into the SIO driver.
+	depends on APPLE_SIO || !APPLE_SIO
 	select APPLE_PMP_REPORT
 	select OF_DYNAMIC
 	select DRM_CLIENT_SELECTION
 	select DRM_KMS_HELPER
-	select DRM_KMS_DMA_HELPER
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_GEM_DMA_HELPER
 	select VIDEOMODE_HELPERS
 	# write-combined maps of firmware-placed carveouts (desktop 26.x)
 	select VMAP_PFN
 	depends on BACKLIGHT_CLASS_DEVICE
+	depends on INPUT
 	select MULTIPLEXER
 	select DRM_APPLE_FABRIC_CORE
 	select CEC_CORE if DRM_APPLE_CEC
@@ -35,6 +37,21 @@ config DRM_APPLE_CEC
 	  Silicon machines with a built-in HDMI port via the compact EPIC
 	  dcpav-cec-interface-epic service. Say Y here to expose a standard
 	  Linux /dev/cecX adapter bound to the built-in HDMI connector.
+
+config DRM_APPLE_HDCP
+	bool "HDCP 2.2 content protection on external outputs"
+	default y
+	depends on DRM_APPLE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_HDCP_HELPER
+	help
+	  Support the standard "Content Protection" and "HDCP Content Type"
+	  connector properties on external DisplayPort, HDMI and USB-C
+	  outputs. The SEP holds the transmitter's keys and does the HDCP 2.2
+	  cryptography; DCP carries the messages to the receiver. The
+	  property is attached on display processors whose device tree node
+	  has "apple,hdcp-channels", with the SEP HDCP service
+	  (APPLE_SEP_HDCP_INTERFACE) built in.
 
 config DRM_APPLE_AUDIO
 	bool "DisplayPort/HDMI Audio support"

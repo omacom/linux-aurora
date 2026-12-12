@@ -269,6 +269,10 @@ void isp_free_released_surfaces(struct apple_isp *isp)
 
 	mutex_lock(&isp->gc_lock);
 	list_splice_init(&isp->gc_released, &released);
+	/* A surface the ANE still maps stays until it lets go (isp-ane.c). */
+	list_for_each_entry_safe(surf, tmp, &released, head)
+		if (refcount_read(&surf->refcount) > 1)
+			list_move_tail(&surf->head, &isp->gc_released);
 	mutex_unlock(&isp->gc_lock);
 
 	list_for_each_entry_safe(surf, tmp, &released, head) {

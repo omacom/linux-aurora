@@ -37,7 +37,7 @@ struct spi_transfer { u32 speed_hz, bits_per_word, effective_speed_hz; };
 #define reg_write(s, r, v) ((s)->div = (v))
 #define reg_mask(s, r, m, v) ((void)0)
 """ + prep + r"""
-static unsigned long budget(u32 words, struct spi_transfer *t)
+static unsigned long budget(u32 words, unsigned int bits_per_word, struct spi_transfer *t)
 {
 """ + timeout + r"""
 return ms;
@@ -56,17 +56,22 @@ int main(void)
     for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         s.clk = cases[i].clk;
         t.speed_hz = cases[i].hz;
-        bool poll = apple_spi_prep_transfer(&s, &t);
+        bool poll = apple_spi_prep_transfer(&s, &t, t.bits_per_word);
         assert(s.div == cases[i].div);
         assert(t.effective_speed_hz == cases[i].rate);
-        assert(budget(29184, &t) == cases[i].ms);
+        assert(budget(29184, 8, &t) == cases[i].ms);
         assert(poll == (12800000U <= cases[i].rate));
+
+        /* 32-bit packed transfer has the same byte-level deadline and higher poll threshold. */
+        bool poll32 = apple_spi_prep_transfer(&s, &t, 32);
+        assert(budget(29184 / 4, 32, &t) == cases[i].ms);
+        assert(poll32 == (51200000U <= cases[i].rate));
     }
     /* A rounded divider must not receive the shorter requested-rate budget. */
     s.clk = 24000000; t.speed_hz = 7000000;
-    apple_spi_prep_transfer(&s, &t);
-    assert(budget(29184, &t) > 200 + DIV_ROUND_UP_ULL(29184ULL * 8000, 7000000));
-    puts("PASS: 5 divider/rate/deadline/poll cases and rounding regression");
+    apple_spi_prep_transfer(&s, &t, 8);
+    assert(budget(29184, 8, &t) > 200 + DIV_ROUND_UP_ULL(29184ULL * 8000, 7000000));
+    puts("PASS: 5 divider/rate/deadline/poll cases (8-bit and 32-bit packed) and rounding regression");
 }
 """
 with tempfile.TemporaryDirectory(prefix="apple-spi-clock-") as work:

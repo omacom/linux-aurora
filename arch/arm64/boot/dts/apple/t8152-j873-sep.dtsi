@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J873g: Secure Enclave (SEP).
+ *
+ * Resources from J873g ADT:
+ *  - sep at 0x28a600000 (iop-sep,ascwrap-v8), counted-FIFO mailbox at
+ *    0x28a710080 (IRQs 542 send-empty, 541 recv-not-empty);
+ *  - dart-sep (Gen3, vm-base-0 0x10000004000, size 0xffff0000) defined in
+ *    t8152-peripherals.dtsi; both stay disabled until apple_sep enables them.
+ *  - Mac mini has no built-in Touch ID sensor (apple,no-biometric-sensor).
+ */
+
+&pmgr {
+	ps_gpio: power-controller@b60 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xb60 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "gpio";
+		apple,always-on;
+	};
+
+	ps_sep: power-controller@c00 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xc00 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sep";
+		apple,always-on;
+	};
+};
+
+&sep_dart {
+	power-domains = <&ps_sep>;
+};
+
+&{/soc} {
+	sep_mbox: mailbox@28a710080 {
+		compatible = "apple,t8152-sep-mailbox", "apple,t8152-smc-mailbox";
+		reg = <0x2 0x8a710080 0x0 0x80>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 542 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 541 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	sep: sep@28a600000 {
+		compatible = "apple,sep";
+		reg = <0x2 0x8a600000 0x0 0x74000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		iommus = <&sep_dart 0>;
+		power-domains = <&ps_sep>, <&ps_gpio>;
+		apple,no-biometric-sensor;
+		status = "disabled";
+	};
+};

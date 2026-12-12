@@ -110,10 +110,6 @@
 	status = "okay";
 };
 
-&cpu_pmu {
-	status = "okay";
-};
-
 &dockchannel {
 	status = "okay";
 };
@@ -128,6 +124,16 @@
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+#include "t8142-j813-hwmon-rails.dtsi"
+
+/*
+ * J813 ADT (/arm-io/pmp/iop-pmp-nub): fast-die-ctrl-ts-avg-temp = 0x640000
+ * (100 C passive) and temp-sensor / lts-config target = 0x6e (110 C hot).
+ */
+&smc_hwmon {
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+};
 
 /*
  * N1 functions behind apcie port 0 (0000:00:00.0 -> 01:00.{0,1,2}), so the
@@ -161,6 +167,7 @@
 		n1_control: control@0,0 {
 			compatible = "apple,t8142-centauri-control", "pci106b,1900";
 			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			firmware-name = "apple/centauri/j813-ftab.bin";
 		};
 
 		n1_alpha: wifi@0,1 {
@@ -203,29 +210,7 @@
 #include "t8142-j813-j815-sleep.dtsi"
 
 #include "t8142-j813-dcpext.dtsi"
-
-&{/reserved-memory} {
-	/*
-	 * Both roles' __TEXT, contiguous (ADT gfx-asc and gfx1-asc segment-ranges),
-	 * which the driver identifies before it starts the firmware. Fixed at the
-	 * macOS 27.0 address like fw-data, until the bootloader fills it in; under
-	 * 27.2 (26B123) iBoot loads it at 0x100_00e5_4000 and the DATA at
-	 * 0x100_0245_8000.
-	 */
-	gpu_fw_text: fw-text {
-		reg = <0x100 0x00e44000 0x0 0x9c000>;
-		no-map;
-	};
-};
-
-&gpu {
-	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
-			<&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
-			<&gpu_fw_data>, <&gpu_fw_text>;
-	memory-region-names = "ttbs", "pagetables", "handoff",
-			      "shared-l2", "gfx-data", "gfx1-data", "fw-data",
-			      "fw-text";
-};
+#include "t8142-j813-dpaudio.dtsi"
 
 /* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
 &pmgr {
@@ -277,12 +262,119 @@
 	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59) and package thermal power budget ("2PCR" / RCP2, layout 1,
+ * slot 0xa8). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	apple,power-budget-record = <0x32504352 1 0xa8 1>;
+	status = "okay";
+};
+
+&pmp_report {
+	/*
+	 * AVE is soc-device record 18 (0x12), DVFS ordinal 8 -> SOC-DEV-DVFS
+	 * entry 0x3f (0x37 + 8). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@12 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x12>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_venc_sys>;
+		apple,dvfs = <0x3f 2>;
+	};
+
+	/*
+	 * MSR (scaler0) is soc-device record 20 (0x14), DVFS ordinal 10 ->
+	 * SOC-DEV-DVFS entry 0x41 (0x37 + 10). Its performance request votes
+	 * the SOC rail through the PMP's static PMC voter agent while scaling.
+	 */
+	pmp_report_msr: report@14 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x14>;
+		label = "pmp-msr";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_msr>;
+		apple,dvfs = <0x41 2>;
+	};
+
+	/*
+	 * Both JPEG engines share soc-device record 21 (0x15), DVFS ordinal 11
+	 * -> SOC-DEV-DVFS entry 0x42 (0x37 + 11).
+	 */
+	pmp_report_jpg: report@15 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x15>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_jpg>;
+		apple,dvfs = <0x42 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 22 (0x16), DVFS ordinal 12 ->
+	 * SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_prores: report@16 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x43 2>;
+	};
+};
+
+&ave {
+	power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
+			<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+			<&pmp_report_ave>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+	power-domain-names = "msr", "ase", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
+};
+
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;
 };
 
 &hpm1 {
+	apple,sleep-ssps-rules;
+};
+
+/*
+ * The MagSafe 3 port's PD controller (t8142-magsafe.dtsi) follows the system's sleep and
+ * its rules, as on hpm0/hpm1 and on the J815.
+ */
+&hpm5 {
+	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
 };
 
@@ -1275,4 +1367,42 @@
 	};
 };
 
+/*
+ * External display PMP reports (ADT iop-pmp-nub soc-device records 16 / 0x10 =
+ * DISPEXT0 and 17 / 0x11 = DISPEXT1, matching J704): requesting and waiting
+ * for PMP acknowledgment lets apple-dcp lift its 2 x firmware-0 provider clock
+ * cap so PMP scales the display clock for high-bandwidth external modes.
+ */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+
+	pmp_report_dispext1: report@11 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-dispext1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu>;
+		apple,always-on;
+	};
+};
+
+&dcpext0 {
+	apple,pmp-report = <&pmp_report_dispext0>;
+};
+
+&dcpext1 {
+	apple,pmp-report = <&pmp_report_dispext1>;
+};
+
 #include "t8142-j813-usb4.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

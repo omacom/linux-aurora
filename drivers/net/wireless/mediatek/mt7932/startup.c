@@ -943,8 +943,7 @@ int mt_register_regulatory_gate(struct mt7932 *m)
 			m->band6.bitrates = m->rates + 4;
 			m->band6.n_bitrates = ARRAY_SIZE(m->rates) - 4;
 			mt7932_he_6g_capabilities(&m->he6, &m->band5);
-			m->band6.iftype_data = &m->he6;
-			m->band6.n_iftype_data = 1;
+			_ieee80211_set_sband_iftype_data(&m->band6, &m->he6, 1);
 			m->wiphy->bands[NL80211_BAND_6GHZ] = &m->band6;
 			m->wiphy->flags |= WIPHY_FLAG_SPLIT_SCAN_6GHZ;
 		}

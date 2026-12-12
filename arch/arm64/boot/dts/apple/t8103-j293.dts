@@ -41,6 +41,9 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
+
 	panel: panel {
 		compatible = "apple,panel-j293", "apple,panel";
 		width-mm = <286>;
@@ -60,6 +63,18 @@
 
 &wifi0 {
 	brcm,board-type = "apple,honshu";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 21 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
 /*
@@ -98,8 +113,7 @@
 /*
  * Mesa fingerprint sensor on SPI2. The J293 platform device tree wires it the
  * same way as J313: controller at 0x235108000, 8 MHz, power on pin 108 with
- * argument 0x101, and an interrupt on pin 104. The interrupt is left out for
- * the same reason as on J313; the driver polls.
+ * argument 0x101, and data ready on pin 104.
  *
  * Do not add cs-gpios. The sensor needs the controller's native chip select,
  * otherwise the SPI core skips the hardware CS timing.
@@ -118,6 +132,9 @@
 	/delete-property/ spi-cpha;
 	spi-cpol;
 	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/*
@@ -247,6 +264,11 @@
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
+	apple,dphy-test = <1 0xad 0x02>,
+			  <2 0x72 0x00>,
+			  <2 0x6b 0x47>,
+			  <3 0x10 0x0e>,
+			  <5 0x0b 0x0e>;
 
 	dfr_panel: panel@0 {
 		compatible = "apple,j293-summit", "apple,summit";
@@ -265,22 +287,6 @@
 	status = "okay";
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
 };
@@ -294,8 +300,11 @@
 	sound {
 		compatible = "apple,j293-macaudio", "apple,macaudio";
 		model = "MacBook Pro J293";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "pulldown";
 			dai-tdm-idle-mode-2 = "pulldown";
@@ -310,6 +319,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {

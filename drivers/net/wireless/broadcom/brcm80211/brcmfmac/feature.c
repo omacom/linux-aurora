@@ -20,8 +20,6 @@
 #include "scan_param.h"
 #include "join_param.h"
 
-#define BRCMF_FW_UNSUPPORTED	23
-
 /* MIN branch version supporting join iovar versioning */
 #define MIN_JOINEXT_V1_FW_MAJOR 17u
 /* Branch/es supporting join iovar versioning prior to

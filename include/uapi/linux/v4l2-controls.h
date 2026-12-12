@@ -234,6 +234,34 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
+/*
+ * The base for the Apple AVD video decoder driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_AVD_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
+/*
+ * Read only, AV1: a CAPTURE buffer may be queued as the destination of a
+ * new picture while earlier queued pictures still read it as a reference.
+ * The driver holds the new picture until it can no longer overwrite data
+ * those pictures read, so userspace need not wait for them to complete.
+ * This holds only while the buffer keeps the same memory: queueing it with
+ * a different DMA-BUF or plane length still requires waiting for them.
+ */
+#define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_APPLE_AVD_BASE + 0)
+
+/*
+ * The base for the Apple ISP camera driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_ISP_BASE		(V4L2_CID_USER_BASE + 0x1250)
+
+/*
+ * Face detection: the ISP firmware finds faces in the stream and its auto
+ * exposure weighs them. On by default. Takes effect when a stream starts.
+ */
+#define V4L2_CID_APPLE_ISP_FACE_DETECTION	(V4L2_CID_USER_APPLE_ISP_BASE + 0)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */

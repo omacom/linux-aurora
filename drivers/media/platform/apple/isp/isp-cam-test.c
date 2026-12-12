@@ -413,6 +413,66 @@ static void isp_test_free_configs(void *ptr)
 	kfree(ptr);
 }
 
+/* Configuration 6 of the IMX958: two stacked 3040x2880 frames. */
+static int isp_test_stacked_config_reply(struct apple_isp *isp, void *args,
+					 u32 insize, u32 outsize, int timeout)
+{
+	struct cmd_ch_camera_config_h17 *reply = isp->cmd_virt;
+	struct cmd_ch_camera_config *config = &reply->config;
+
+	memcpy(reply, args, sizeof(*reply));
+	config->in_width = 3040;
+	config->in_height = 5760;
+	config->out_width = 3040;
+	config->out_height = 5760;
+	config->in_width2 = 3040;
+	config->in_height2 = 2880;
+	config->out_width2 = 2688;
+	config->out_height2 = 1738;
+	return 0;
+}
+
+/* P010 is offered for windows inside the frame a stacked config processes. */
+static void isp_test_stacked_config_p010(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_preset presets[] = {
+		/* centred 16:9 and 4:3 windows, as on the J614/J616 */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1512} },
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1280, 960},
+		  .crop_offset = {176, 432}, .crop_size = {2688, 2016} },
+		/* reaches into the second stacked frame */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 2000}, .crop_size = {2688, 1512} },
+		/* off the chroma grid */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {177, 684}, .crop_size = {2688, 1512} },
+		/* enlarged */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {0, 0}, .crop_size = {1280, 720} },
+		/* wrong aspect ratio */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1600} },
+	};
+	int err;
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x120, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	isp->presets = presets;
+	isp->num_presets = ARRAY_SIZE(presets);
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_stacked_config_reply);
+	KUNIT_ASSERT_EQ(test, isp_ch_cache_sensor_configs(isp, 0, 1), 0);
+	err = kunit_add_action_or_reset(test, isp_test_free_configs, isp->sensor_configs);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_EXPECT_FALSE(test, isp->sensor_configs[0].usable);
+	KUNIT_ASSERT_EQ(test, isp->num_presets, ARRAY_SIZE(presets));
+	KUNIT_EXPECT_TRUE(test, isp->presets[0].p010);
+	KUNIT_EXPECT_TRUE(test, isp->presets[1].p010);
+	for (unsigned int i = 2; i < ARRAY_SIZE(presets); i++)
+		KUNIT_EXPECT_FALSE(test, isp->presets[i].p010);
+}
+
 static void isp_test_sensor_config_list(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -818,10 +878,9 @@ static void isp_test_snf_radial(struct kunit *test)
 }
 
 /*
- * Camera indicator, best-effort: the DCP set(true) is requested before the
- * firmware stream, set(false) follows the stream and the watchdog, and the
- * camera streams whether or not the indicator came up. The DCP set wrapper
- * and the channel commands are stubbed; the real ones are never called.
+ * The DCP confirms set(true) before the firmware stream. A failed confirmation
+ * leaves the channel stopped, and set(false) follows channel stop. The DCP
+ * set wrapper and the channel commands are stubbed.
  */
 struct isp_test_indicator_trace {
 	unsigned int order;
@@ -885,49 +944,82 @@ static struct apple_isp *isp_test_indicator_alloc(struct kunit *test)
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 
 	isp->dcp = isp->dev;
+	isp->capture_indicator_required = true;
 	return isp;
 }
 
-static void isp_test_indicator_set_fails_still_streams(struct kunit *test)
+static void isp_test_indicator_refusal_keeps_channel_stopped(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
-	struct isp_test_indicator_trace trace = { .set_on_result = -EIO };
+	struct isp_test_indicator_trace trace = {};
+	const int refusals[] = { -EIO, -ENODEV, -EAGAIN, -ETIMEDOUT };
+	int i;
 
 	test->priv = &trace;
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	for (i = 0; i < ARRAY_SIZE(refusals); i++) {
+		trace.set_on_result = refusals[i];
+		KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), refusals[i]);
+		KUNIT_EXPECT_EQ(test, trace.set_on_at, i + 1);
+		KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+		KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);
+		KUNIT_EXPECT_FALSE(test, isp->wdt_running);
+	}
+}
+
+static bool isp_test_privacy_bypassed(void)
+{
+	return true;
+}
+
+static void isp_test_privacy_bypass_starts_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -ENODEV };
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	kunit_activate_static_stub(test, apple_isp_privacy_bypassed,
+				   isp_test_privacy_bypassed);
+
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
-	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
-	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
-	KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 }
 
 /*
  * The DCP may probe after the ISP: it is looked up when a stream starts. A DCP
- * that is not there yet means no indicator for that stream, and the next stream
- * finds it. A bound DCP is not looked up again.
+ * that is not there yet is unsupported for that stream. The next attempt
+ * can find it. A bound DCP is not looked up again.
  */
 static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	struct isp_test_indicator_trace trace = {};
-	struct device_node np = {};
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "dcp@0", .properties = &surface };
 
 	isp->dcp = NULL;
 	isp->dcp_np = &np;
+	isp->capture_indicator_required = true;
 	test->priv = &trace;
 	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 
-	/* The DCP has not probed: the stream runs without a dot. */
+	/* There is no DCP device: preserve capture without kernel indication. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 1);
 	KUNIT_EXPECT_NULL(test, isp->dcp);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
 
 	/* It probed since: the next stream binds it and asks for the dot first. */
 	trace.dcp_pdev = kunit_kzalloc(test, sizeof(*trace.dcp_pdev), GFP_KERNEL);
@@ -937,13 +1029,37 @@ static void isp_test_dcp_bound_at_stream_start(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, isp->dcp, &trace.dcp_pdev->dev);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 2);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 3);
+	KUNIT_EXPECT_TRUE(test, isp->capture_indicator_asserted);
 
 	/* Bound: no further lookup. */
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 2);
 }
 
-static void isp_test_no_indicator_still_streams(struct kunit *test)
+static void isp_test_non_dcp_route_refuses_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+	struct property surface = { .name = "apple,camera-indicator-surface" };
+	struct device_node np = { .full_name = "wdt@0", .properties = &surface };
+
+	isp->capture_indicator_required = true;
+	isp->dcp_np = &np;
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+
+	np.full_name = "dcp@0";
+	np.properties = NULL;
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+}
+
+static void isp_test_no_indicator_refuses_capture(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
@@ -951,9 +1067,68 @@ static void isp_test_no_indicator_still_streams(struct kunit *test)
 	isp->dcp = NULL;
 	test->priv = &trace;
 	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+}
+
+static void isp_test_unconfigured_indicator_preserves_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_lookup, isp_test_dcp_lookup);
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_EQ(test, trace.lookup_calls, 0);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 0);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
+static void isp_test_unsupported_indicator_preserves_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = { .set_on_result = -EOPNOTSUPP };
+
+	test->priv = &trace;
+	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
+				   isp_test_indicator_set);
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(isp_test_put_platform_device, platform_device_put,
+			    struct platform_device *);
+
+static void isp_test_unbound_dcp_preserves_capture(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_indicator_alloc(test);
+	struct isp_test_indicator_trace trace = {};
+	struct platform_device *pdev;
+
+	/* Allocate an initialized device without adding it to the driver core. */
+	pdev = platform_device_alloc("apple-isp-kunit-dcp", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_put_platform_device, pdev),
+			0);
+	isp->dcp = &pdev->dev;
+	KUNIT_ASSERT_NULL(test, isp->dcp->driver);
+	test->priv = &trace;
+	kunit_activate_static_stub(test, isp_cmd_ch_start, isp_test_fw_start);
+
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 1);
+	KUNIT_EXPECT_FALSE(test, isp->capture_indicator_asserted);
+	KUNIT_EXPECT_EQ(test,
+			apple_dcp_capture_indicator_set(isp->dcp, APPLE_DCP_CAPTURE_HQ_MIC, true),
+			-ENODEV);
 }
 
 static void isp_test_indicator_on_precedes_stream(struct kunit *test)
@@ -990,22 +1165,699 @@ static void isp_test_stream_failure_lights_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ETIME);
 	KUNIT_EXPECT_EQ(test, trace.set_on_at, 1);
 	KUNIT_EXPECT_EQ(test, trace.fw_start_at, 2);
+	KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);
+	isp->fw_state = ISP_FW_OFF;
+	apple_isp_stop_camera(isp);
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 3);
 }
 
-static void isp_test_failed_fw_stop_lights_off(struct kunit *test)
+struct isp_test_lsc_wire {
+	bool h17;
+	u8 info_calls;
+	u8 grid_calls;
+};
+
+static int isp_test_lsc_info_stub(struct apple_isp *isp, void *args,
+				  u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_lsc_wire *w = test->priv;
+
+	w->info_calls++;
+	if (w->h17) {
+		struct cmd_ch_sensor_lsc_info_h17 *r = isp->cmd_virt;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x14);
+		KUNIT_EXPECT_EQ(test, outsize, 0x14);
+		memcpy(r, args, sizeof(*r));
+		r->num_x = 3;
+		r->num_y = 3;
+		r->bit_depth = 10;
+		r->data_size = 3 * 3 * 4 * 2;
+	} else {
+		struct cmd_ch_sensor_lsc_info_legacy *r = isp->cmd_virt;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x10);
+		KUNIT_EXPECT_EQ(test, outsize, 0x10);
+		memcpy(r, args, sizeof(*r));
+		r->num_x = 3;
+		r->num_y = 3;
+		r->data_size = 3 * 3 * 4;
+	}
+	return 0;
+}
+
+static int isp_test_lsc_grid_stub(struct apple_isp *isp, void *args,
+				  u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_lsc_wire *w = test->priv;
+
+	w->grid_calls++;
+	if (w->h17) {
+		struct cmd_ch_sensor_lsc_grid_h17 *h = args;
+
+		KUNIT_EXPECT_EQ(test, insize, 0x114 + 72);
+		h->valid = 1;
+		h->x_coords[0] = 0x00000000;
+		h->x_coords[1] = 0x3f000000;
+		h->x_coords[2] = 0x3f800000;
+		h->y_coords[0] = 0x00000000;
+		h->y_coords[1] = 0x3f000000;
+		h->y_coords[2] = 0x3f800000;
+		memset((u8 *)args + sizeof(*h), 0x42, 72);
+	} else {
+		struct cmd_ch_sensor_lsc_grid_legacy *h = args;
+
+		KUNIT_EXPECT_EQ(test, insize, 0xb0 + 36);
+		h->valid = 1;
+		h->x_coords[0] = 0x00000000;
+		h->x_coords[1] = 0x3f000000;
+		h->x_coords[2] = 0x3f800000;
+		h->y_coords[0] = 0x00000000;
+		h->y_coords[1] = 0x3f000000;
+		h->y_coords[2] = 0x3f800000;
+		memset((u8 *)args + sizeof(*h), 0x55, 36);
+	}
+	return 0;
+}
+
+static void isp_test_permodule_lsc_wire(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.gen = ISP_GEN_T8112, .fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct apple_isp_hw hw_h17 = {
+		.gen = ISP_GEN_T6040, .fw_abi = ISP_FW_ABI_H17,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_test_lsc_wire w = {};
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	test->priv = &w;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_lsc_info_stub);
+	kunit_activate_static_stub(test, isp_cmd_send_data, isp_test_lsc_grid_stub);
+
+	isp->hw = &hw_legacy;
+	w.h17 = false;
+	isp_ch_cache_permodule_lsc(isp, 0);
+	KUNIT_EXPECT_TRUE(test, isp->lsc.valid);
+	KUNIT_EXPECT_EQ(test, isp->lsc.bit_depth, 8);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data_size, 36);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data[0], 0x55);
+
+	isp->hw = &hw_h17;
+	w.h17 = true;
+	isp_ch_cache_permodule_lsc(isp, 0);
+	KUNIT_EXPECT_TRUE(test, isp->lsc.valid);
+	KUNIT_EXPECT_EQ(test, isp->lsc.bit_depth, 10);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data_size, 72);
+	KUNIT_EXPECT_EQ(test, isp->lsc.data[0], 0x42);
+	KUNIT_EXPECT_EQ(test, w.info_calls, 2);
+	KUNIT_EXPECT_EQ(test, w.grid_calls, 2);
+}
+
+enum {
+	ISP_TEST_US_G = 5,
+	ISP_TEST_US_N = ISP_TEST_US_G * ISP_TEST_US_G,
+	ISP_TEST_US_LSC = 0x54 + 4 * ISP_TEST_US_N * 2,
+};
+
+/* Module shading of plane @t at grid point (@x, @y); @tilt shades plane 1. */
+static u32 isp_test_us_nvm(int t, int x, int y, int tilt)
+{
+	int r2 = (x - 2) * (x - 2) + (y - 2) * (y - 2);
+
+	return 200 - 12 * r2 - (t == 1 ? tilt * (4 - x) : 0) -
+	       (t == 2 ? 3 * y : 0);
+}
+
+/*
+ * A 1024x1024 setfile whose 5x5 tables sit on the 5x5 NVM points. The
+ * stock tables correct a typical module with half this module's tilt;
+ * @turned tables see the module turned by 180 degrees, so the NVM grid
+ * must be read turned to match them.
+ */
+static u8 *isp_test_us_setfile(struct kunit *test, size_t *len, bool turned)
+{
+	u8 *data, *sec;
+
+	*len = 0x14 + 12 + ISP_TEST_US_LSC;
+	data = kunit_kzalloc(test, *len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	sec = data + 0x14 + 12;
+	put_unaligned_le32(8 + ISP_TEST_US_LSC, sec - 12);
+	put_unaligned_le32(0xc003, sec - 4);
+	put_unaligned_le16(1024, sec + 6);
+	put_unaligned_le16(1024, sec + 8);
+	for (int t = 0; t < 4; t++) {
+		u8 *rec = sec + 0xa + 18 * t;
+
+		put_unaligned_le16(128, rec + 2);
+		put_unaligned_le16(128, rec + 4);
+		put_unaligned_le16(t * ISP_TEST_US_N, rec + 6);
+		put_unaligned_le16(ISP_TEST_US_G, rec + 14);
+		put_unaligned_le16(ISP_TEST_US_G, rec + 16);
+	}
+	for (int k = 0; k < ISP_TEST_US_N; k++) {
+		int x = k % ISP_TEST_US_G, y = k / ISP_TEST_US_G;
+		int nx = turned ? 4 - x : x, ny = turned ? 4 - y : y;
+		int r2 = (x - 2) * (x - 2) + (y - 2) * (y - 2);
+		u32 m[4], sum = 0;
+
+		for (int t = 0; t < 4; t++) {
+			m[t] = isp_test_us_nvm(t, nx, ny, 2);
+			sum += m[t];
+		}
+		for (int t = 0; t < 4; t++)
+			put_unaligned_le16((4096 + 512 * r2) * sum / (4 * m[t]),
+					   sec + 0x54 + 2 * (t * ISP_TEST_US_N + k));
+	}
+	return data;
+}
+
+/* Gain times module shading of plane @t at table point @k. */
+static u64 isp_test_us_out(const u8 *sec, int t, int k, bool turned)
+{
+	int x = k % ISP_TEST_US_G, y = k / ISP_TEST_US_G;
+
+	if (turned) {
+		x = 4 - x;
+		y = 4 - y;
+	}
+	return (u64)get_unaligned_le16(sec + 0x54 + 2 * (t * ISP_TEST_US_N + k)) *
+	       isp_test_us_nvm(t, x, y, 4);
+}
+
+static void isp_test_unit_shading(struct kunit *test)
+{
+	/* binary32 0.0, 0.25, 0.5, 0.75, 1.0 */
+	static const u32 coords[ISP_TEST_US_G] = {
+		0x00000000, 0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_permodule_lsc lsc = {
+		.valid = true, .num_x = ISP_TEST_US_G, .num_y = ISP_TEST_US_G,
+		.bit_depth = 10, .data_size = 4 * ISP_TEST_US_N * 2,
+	};
+	__le16 *nvm = kunit_kzalloc(test, lsc.data_size, GFP_KERNEL);
+	const int ref = 2 * ISP_TEST_US_G + 2;
+
+	KUNIT_ASSERT_NOT_NULL(test, nvm);
+	KUNIT_EXPECT_EQ(test, isp_lsc_coord(0x3e800000), LSC_ONE / 4);
+	KUNIT_EXPECT_EQ(test, isp_lsc_coord(0x3f800000), LSC_ONE);
+	KUNIT_EXPECT_EQ(test, isp_lsc_coord(0x00000001), 0);
+	KUNIT_EXPECT_LT(test, isp_lsc_coord(0xbf000000), 0);
+	KUNIT_EXPECT_LT(test, isp_lsc_coord(0x3f800001), 0);
+	KUNIT_EXPECT_LT(test, isp_lsc_coord(0x7fc00000), 0);
+
+	/* 10-bit samples, stored upright; garbage above bit 9 is masked. */
+	for (int t = 0; t < 4; t++)
+		for (int k = 0; k < ISP_TEST_US_N; k++)
+			nvm[t * ISP_TEST_US_N + k] = cpu_to_le16(0xfc00 |
+				4 * isp_test_us_nvm(t, k % ISP_TEST_US_G,
+						    k / ISP_TEST_US_G, 4));
+	lsc.data = (u8 *)nvm;
+	memcpy(lsc.x_coords, coords, sizeof(coords));
+	memcpy(lsc.y_coords, coords, sizeof(coords));
+
+	for (int turned = 0; turned < 2; turned++) {
+		size_t len;
+		u8 *data = isp_test_us_setfile(test, &len, turned);
+		u8 *sec = data + 0x14 + 12;
+		u16 stock_ref[4];
+		u32 stock_sum[ISP_TEST_US_N] = {};
+
+		for (int t = 0; t < 4; t++) {
+			stock_ref[t] = get_unaligned_le16(sec + 0x54 +
+					2 * (t * ISP_TEST_US_N + ref));
+			for (int k = 0; k < ISP_TEST_US_N; k++)
+				stock_sum[k] += get_unaligned_le16(sec + 0x54 +
+						2 * (t * ISP_TEST_US_N + k));
+		}
+		KUNIT_ASSERT_TRUE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+
+		for (int k = 0; k < ISP_TEST_US_N; k++) {
+			u32 sum = 0;
+
+			for (int t = 0; t < 4; t++)
+				sum += get_unaligned_le16(sec + 0x54 +
+						2 * (t * ISP_TEST_US_N + k));
+			KUNIT_EXPECT_EQ_MSG(test, sum, stock_sum[k],
+					    "turned %d point %d", turned, k);
+		}
+
+		for (int t = 0; t < 4; t++) {
+			u16 top = 0;
+
+			/* the centre keeps its stock gains */
+			KUNIT_EXPECT_EQ(test, get_unaligned_le16(sec + 0x54 +
+					2 * (t * ISP_TEST_US_N + ref)), stock_ref[t]);
+			for (int k = 0; k < ISP_TEST_US_N; k++) {
+				u64 a = isp_test_us_out(sec, t, k, turned) *
+					isp_test_us_out(sec, 0, ref, turned);
+				u64 b = isp_test_us_out(sec, 0, k, turned) *
+					isp_test_us_out(sec, t, ref, turned);
+
+				/* every plane leaves the same shape: grey stays grey */
+				KUNIT_EXPECT_LE_MSG(test, abs_diff(a, b), b / 200,
+						    "turned %d plane %d point %d", turned, t, k);
+				top = max(top, get_unaligned_le16(sec + 0x54 +
+						2 * (t * ISP_TEST_US_N + k)));
+			}
+			KUNIT_EXPECT_EQ(test, get_unaligned_le16(sec + 0xa + 18 * t), top);
+		}
+	}
+
+	/* Bad grids leave the stock tables alone. */
+	{
+		size_t len;
+		u8 *data = isp_test_us_setfile(test, &len, false);
+		u8 *copy = kunit_kmalloc(test, len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, copy);
+		memcpy(copy, data, len);
+		lsc.x_coords[2] = lsc.x_coords[1];
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		lsc.x_coords[2] = coords[2];
+		/* a shading centre below the frame */
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 600));
+		nvm[3 * ISP_TEST_US_N + 7] = cpu_to_le16(0xfc00);
+		KUNIT_EXPECT_FALSE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+		KUNIT_EXPECT_MEMEQ(test, data, copy, len);
+	}
+}
+
+static void isp_test_failed_fw_stop_leaves_indicator_until_halt(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_indicator_alloc(test);
 	struct isp_test_indicator_trace trace = {};
 
 	isp->ipc_failed = true;
+	isp->capture_indicator_asserted = true;
+	isp->fw_state = ISP_FW_RUNNING;
 	test->priv = &trace;
 	kunit_activate_static_stub(test, apple_isp_dcp_indicator_set,
 				   isp_test_indicator_set);
 	kunit_activate_static_stub(test, isp_cmd_ch_stop, isp_test_fw_stop);
 	apple_isp_stop_capture(isp);
 	KUNIT_EXPECT_EQ(test, trace.fw_stop_at, 0);
+	KUNIT_EXPECT_EQ(test, trace.set_off_at, 0);
+	isp->fw_state = ISP_FW_OFF;
+	apple_isp_stop_camera(isp);
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 1);
+}
+
+struct isp_test_mlvnr_cap {
+	unsigned int mlvnr_calls;
+	unsigned int sharpness_calls;
+	struct cmd_apple_ch_mlvnr_mode_config_set last_mlvnr;
+	struct cmd_ch_sharpness_set last_sharpness;
+};
+
+static int isp_test_mlvnr_cmd_stub(struct apple_isp *isp, void *args,
+				   u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_mlvnr_cap *cap = test->priv;
+	u64 opcode;
+
+	KUNIT_ASSERT_GE(test, insize, sizeof(opcode));
+	memcpy(&opcode, args, sizeof(opcode));
+
+	if (opcode == ((u64)CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET << 32)) {
+		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_mlvnr));
+		KUNIT_ASSERT_EQ(test, outsize, sizeof(cap->last_mlvnr));
+		memcpy(&cap->last_mlvnr, args, sizeof(cap->last_mlvnr));
+		cap->mlvnr_calls++;
+	} else if (opcode == ((u64)CISP_CMD_CH_SHARPNESS_SET << 32)) {
+		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_sharpness));
+		KUNIT_ASSERT_EQ(test, outsize, 0);
+		memcpy(&cap->last_sharpness, args, sizeof(cap->last_sharpness));
+		cap->sharpness_calls++;
+	} else {
+		KUNIT_FAIL(test, "unexpected ISP opcode 0x%llx", opcode);
+	}
+	return 0;
+}
+
+static void isp_test_mlvnr_config_switch(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_format *fmt = isp_get_format(isp, 0);
+	struct isp_preset binned = {
+		.index = 8,
+		.input_dim = { 1520, 1440 },
+		.output_dim = { 1920, 1080 },
+		.crop_offset = { 0, 292 },
+		.crop_size = { 1520, 856 },
+	};
+	struct isp_preset active;
+	struct isp_test_mlvnr_cap cap = {};
+
+	fmt->version = 0x958;
+	fmt->preset = &binned;
+	isp->frame_rate = 30;
+	test->priv = &cap;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_mlvnr_cmd_stub);
+
+	/* Without ANE endpoint, keep default binned config and skip MLVNR. */
+	isp->has_mlvnr_config = true;
+	isp->mlvnr_config_from = 8;
+	isp->mlvnr_config_to = 7;
+	isp->mlvnr_input_dim = (struct coord){ 3040, 2880 };
+	isp->ane_set = false;
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.y, 292);
+	KUNIT_EXPECT_EQ(test, active.crop_size.x, 1520);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 0);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 0);
+
+	/* With ANE endpoint up, switch config 8 -> 7 and scale crop 2x. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_TRUE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 7);
+	KUNIT_EXPECT_EQ(test, active.input_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, active.input_dim.y, 2880);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.x, 0);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.y, 584);
+	KUNIT_EXPECT_EQ(test, active.crop_size.x, 3040);
+	KUNIT_EXPECT_EQ(test, active.crop_size.y, 1712);
+
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+
+	/* Desk View passes its own frame rate to MLVNR rather than main's. */
+	isp->has_desk_view = true;
+	isp->desk_frame_rate = 25;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 25);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
+
+	/* After an endpoint failure, keep binned config and restore sharpness. */
+	isp->ane_failed = true;
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
+	isp->ane_failed = false;
+
+	/* Without valid target config geometry, keep binned config and disable MLVNR. */
+	isp->mlvnr_input_dim = (struct coord){};
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 4);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
+}
+
+static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
+				u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	unsigned int *enables = test->priv;
+	struct cmd_ch_face_detection cmd;
+
+	KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
+	KUNIT_ASSERT_EQ(test, outsize, 0);
+	memcpy(&cmd, args, sizeof(cmd));
+	KUNIT_EXPECT_EQ(test, cmd.opcode,
+			(u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32);
+	KUNIT_EXPECT_EQ(test, cmd.arg, 0);
+	(*enables)++;
+	return 0;
+}
+
+static void isp_test_free_ctrl_handler(void *ptr)
+{
+	v4l2_ctrl_handler_free(ptr);
+}
+
+static void isp_test_face_detection_gate(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct v4l2_ctrl_config cfg = {
+		.id = V4L2_CID_APPLE_ISP_FACE_DETECTION,
+		.name = "Face Detection",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1,
+		.step = 1,
+		.def = 1,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	unsigned int enables = 0;
+
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 1);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_free_ctrl_handler,
+							&isp->ctrl_handler), 0);
+	test->priv = &enables;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_fd_cmd_stub);
+
+	/* Without the control (no ANE link possible), it stays off. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler, &cfg, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->face_detect);
+
+	/* No ANE endpoint: the firmware has no networks to find faces with. */
+	isp->ane_set = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+
+	/* A failed endpoint ends it until reload, as for MLVNR. */
+	isp->ane_failed = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->ane_failed = false;
+
+	/* Turned off from userspace. */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 0), 0);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
+
+	/* Desk View skips face detection even when the control is enabled. */
+	isp->has_desk_view = true;
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->active_vbq = NULL;
+	isp->has_desk_view = false;
+
+	/* Older firmware is left as it was. */
+	isp->hw = &hw_legacy;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+}
+
+static void isp_test_setfile_platform_select(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct apple_isp_hw hw_h17 = {
+		.fw_abi = ISP_FW_ABI_H17,
+	};
+	static const struct {
+		const struct apple_isp_hw *hw;
+		u32 version;
+		u32 platform;
+		enum isp_sensor_id expected;
+	} cases[] = {
+		{ &hw_legacy, 0x558, 0x0e, ISP_IMX558_1922_02 },
+		{ &hw_legacy, 0x558, 0x12, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x03, ISP_IMX558_1921_01 },
+		{ &hw_legacy, 0x558, 0x0f, ISP_IMX558_1921_01 },
+		{ &hw_h17,    0x558, 0x70, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x558, 0x00, ISP_IMX558_1925_03 },
+		{ &hw_h17,    0x958, 0x05, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0x17, ISP_IMX958_2224_01 },
+		{ &hw_h17,    0x958, 0xba, ISP_IMX958_2226_01 },
+		{ &hw_h17,    0x958, 0xb9, ISP_IMX958_2224_01 },
+		{ &hw_legacy, 0x364, 0x03, ISP_IMX364_8720_01 },
+		{ &hw_legacy, 0x248, 0x01, ISP_IMX248_1820_01 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		isp->hw = cases[i].hw;
+		isp->platform_id = cases[i].platform;
+		isp_get_format(isp, 0)->version = cases[i].version;
+		KUNIT_EXPECT_EQ(test, isp_ch_get_sensor_id(isp, 0), 0);
+		KUNIT_EXPECT_EQ(test, isp_get_format(isp, 0)->id,
+				cases[i].expected);
+	}
+}
+
+static void isp_test_desk_view_preset(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_on = {
+		.fw_abi = ISP_FW_ABI_H17,
+		.desk_view = true,
+	};
+	static const struct apple_isp_hw hw_off = {
+		.fw_abi = ISP_FW_ABI_H17,
+		.desk_view = false,
+	};
+	struct isp_preset base = {
+		.index = 5,
+		.input_dim = { 1920, 2160 },
+		.crop_offset = { 0, 0 },
+		.crop_size = { 1920, 1080 },
+		.output_dim = { 1920, 1080 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+
+	isp->presets = &base;
+	isp->num_presets = 1;
+	isp->hw = &hw_on;
+	KUNIT_EXPECT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_FALSE(test, isp->has_desk_view);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.index, 6U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.x, 240U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.y, 960U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.x, 2560U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.y, 1920U);
+	/* 1920x1440 stays off the main camera's preset list. */
+	for (int i = 0; i < isp->num_presets; i++)
+		KUNIT_EXPECT_FALSE(test,
+				   isp->presets[i].output_dim.x == 1920 &&
+				   isp->presets[i].output_dim.y == 1440);
+
+	isp->hw = &hw_off;
+	KUNIT_EXPECT_FALSE(test, apple_isp_init_desk_view(isp));
+}
+
+static void isp_test_desk_view_commands(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.desk_view = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	isp->has_desk_view = true;
+	isp->desk_fmt.preset = &isp->desk_preset;
+	isp->desk_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	isp->desk_fmt.num_planes = 2;
+	isp->desk_fmt.strides[0] = 1920;
+	isp->desk_fmt.strides[1] = 1920;
+	isp->desk_fmt.plane_size[0] = 1920 * 1440;
+	isp->desk_fmt.plane_size[1] = 1920 * 1440 / 2;
+	isp->desk_fmt.total_size = 1920 * 1440 * 3 / 2;
+	isp->frame_rate = 30;
+	isp->desk_frame_rate = 25;
+
+	/* Desk View stream sends desk mode, tile GDC, and its own 25 fps rate. */
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->fw_desk_dirty);
+	i = isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_TILE_GDC_ENABLE), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_MAX_GDC_STRENGTH_GET), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_GDC_STRENGTH_SET), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 25U * ISP_FRAME_RATE_SCALE);
+
+	/* Main stream does not send desk view commands and uses its own 30 fps rate. */
+	memset(trace, 0, sizeof(*trace));
+	isp->active_vbq = &isp->vbq;
+	isp->fw_desk_dirty = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->fw_desk_dirty);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 30U * ISP_FRAME_RATE_SCALE);
+}
+
+static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.fps60 = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	struct isp_preset fast;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* 60 fps uses the same undistorted 2688x1512 crop as config 6 1080p. */
+	KUNIT_ASSERT_TRUE(test, isp_cut_fast(isp, (struct coord){ 1920, 1080 }, &fast));
+	KUNIT_EXPECT_EQ(test, fast.index, 7U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.x, 176U);
+	KUNIT_EXPECT_EQ(test, fast.crop_offset.y, 684U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.x, 2688U);
+	KUNIT_EXPECT_EQ(test, fast.crop_size.y, 1512U);
+
+	/* 60 fps disables MLVNR and keeps default sharpness even with ANE up. */
+	isp->ane_set = true;
+	isp->frame_rate = 60;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 0U);
+	i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
 }
 
 static struct kunit_case isp_cam_test_cases[] = {
@@ -1020,19 +1872,33 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_sensor_geometry),
 	KUNIT_CASE(isp_test_sensor_names),
 	KUNIT_CASE(isp_test_sensor_config_list),
+	KUNIT_CASE(isp_test_stacked_config_p010),
 	KUNIT_CASE(isp_test_sensor_config_failure),
 	KUNIT_CASE(isp_test_preview_stream),
 	KUNIT_CASE(isp_test_preview_command_failures),
 	KUNIT_CASE(isp_test_temporal_filter_band0),
 	KUNIT_CASE(isp_test_temporal_filter_off),
+	KUNIT_CASE(isp_test_mlvnr_config_switch),
+	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_snf_radial),
-	KUNIT_CASE(isp_test_indicator_set_fails_still_streams),
+	KUNIT_CASE(isp_test_setfile_platform_select),
+	KUNIT_CASE(isp_test_indicator_refusal_keeps_channel_stopped),
+	KUNIT_CASE(isp_test_privacy_bypass_starts_capture),
 	KUNIT_CASE(isp_test_dcp_bound_at_stream_start),
-	KUNIT_CASE(isp_test_no_indicator_still_streams),
+	KUNIT_CASE(isp_test_non_dcp_route_refuses_capture),
+	KUNIT_CASE(isp_test_no_indicator_refuses_capture),
+	KUNIT_CASE(isp_test_unconfigured_indicator_preserves_capture),
+	KUNIT_CASE(isp_test_unsupported_indicator_preserves_capture),
+	KUNIT_CASE(isp_test_unbound_dcp_preserves_capture),
 	KUNIT_CASE(isp_test_indicator_on_precedes_stream),
 	KUNIT_CASE(isp_test_stream_failure_lights_off),
-	KUNIT_CASE(isp_test_failed_fw_stop_lights_off),
+	KUNIT_CASE(isp_test_failed_fw_stop_leaves_indicator_until_halt),
+	KUNIT_CASE(isp_test_permodule_lsc_wire),
+	KUNIT_CASE(isp_test_unit_shading),
+	KUNIT_CASE(isp_test_desk_view_preset),
+	KUNIT_CASE(isp_test_desk_view_commands),
+	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
 	{}
 };
 

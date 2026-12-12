@@ -185,6 +185,7 @@ fn validate_compute_descriptor_inner(
     old: &[u8; compute::DESCRIPTOR_SIZE],
     submitted_before: u64,
     check_index: bool,
+    expected_work: u64,
 ) -> Result<u64, ComputeEncodeError> {
     fn read32(b: &[u8], off: usize) -> u32 {
         let mut v = [0; 4];
@@ -202,7 +203,7 @@ fn validate_compute_descriptor_inner(
         || r.uma_slot == 0
         || r.uma_slot > 32
         || (check_index && read32(old, manager::INDEX) != r.uma_slot)
-        || read64(old, manager::WORK) != r.work
+        || read64(old, manager::WORK) != expected_work
         || read64(old, manager::FREELIST) != r.pool_state_gva
         || read64(old, manager::POOL_TABLE) != r.page_list_gva
         || read64(old, manager::COUNTER) != r.counter_fw
@@ -221,7 +222,7 @@ pub(crate) fn validate_compute_descriptor(
     old: &[u8; compute::DESCRIPTOR_SIZE],
     submitted_before: u64,
 ) -> Result<u64, ComputeEncodeError> {
-    validate_compute_descriptor_inner(r, old, submitted_before, true)
+    validate_compute_descriptor_inner(r, old, submitted_before, true, r.work)
 }
 
 /// Restores the complete allocator descriptor into a newly encoded, unpublished work after
@@ -236,7 +237,7 @@ pub(crate) fn preserve_compute_descriptor(
     submitted_before: u64,
     w: &mut [u8; compute::WORK_SIZE],
 ) -> Result<u64, ComputeEncodeError> {
-    let next = validate_compute_descriptor_inner(r, old, submitted_before, false)?;
+    let next = validate_compute_descriptor_inner(r, old, submitted_before, false, r.work)?;
     w[compute::DESCRIPTOR..compute::DESCRIPTOR + compute::DESCRIPTOR_SIZE].copy_from_slice(old);
     put64(w, compute::DESCRIPTOR + manager::WORK, r.work);
     put32(w, compute::DESCRIPTOR + manager::INDEX, r.uma_slot);
@@ -326,6 +327,17 @@ pub(crate) fn encode_compute_rt(
     w: &mut [u8; compute::WORK_SIZE],
     q: &mut [u8; compute::SEQ_SIZE],
 ) -> Result<(), ComputeEncodeError> {
+    // 26B123 stores its internal compute ticks in the work image (`work_ticks`), which is
+    // ASC-cached: after the firmware served the command, the host can read 0/0 or an earlier
+    // command's ticks there until the ASC evicts the line. Without user timestamps, name the
+    // unit's uncached ITS pair as the Timestamp operations' destinations, so the firmware also
+    // writes the ticks where the host reads them, as 25G83 writes its internal ticks there.
+    let internal = [r.its, r.its + 8];
+    let ts_va = if layout.work_ticks.is_some() && *ts_va == [0; 2] {
+        &internal
+    } else {
+        ts_va
+    };
     // Whole 2-MiB pool rows within the freelist the manager reports, which is never smaller
     // than a base unit's.
     if rt.seeds == 0
@@ -408,9 +420,10 @@ pub(crate) fn encode_compute_rt(
             return Err(ComputeEncodeError::Attachment);
         }
     }
-    // Timestamp aliases are independent firmware-write mappings of held user BO slices.
+    // Timestamp aliases are independent firmware-write mappings of held user BO slices, or the
+    // unit's own ITS pair (above).
     for &va in ts_va {
-        if va != 0 && !range(va, 8, 8, FW_END, 0xfffffc3000000000) {
+        if va != 0 && *ts_va != internal && !range(va, 8, 8, FW_END, 0xfffffc3000000000) {
             return Err(ComputeEncodeError::Address);
         }
     }

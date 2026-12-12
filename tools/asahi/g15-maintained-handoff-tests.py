@@ -137,16 +137,27 @@ fn main() {
         OWNER_CALLS.set(0); let bytes = fixture(kind);
         assert!(parse(&dev, &Adt { data: &bytes }).is_err()); assert_eq!(OWNER_CALLS.get(), 0);
     }
-    assert_eq!(BUILDS.len(), 7, "maintained B0 firmware row must not require an absent profile symbol");
-    for (row, machine) in [(1, &b"apple,j516s"[..]), (2, &b"apple,j514s"[..])] {
-        assert_eq!(BUILDS[row].machine.unwrap().to_bytes(), machine);
+    assert_eq!(BUILDS.len(), 5, "maintained B0 firmware row must not require an absent profile symbol");
+    for row in [1] {
+        assert!(BUILDS[row].machine.is_none(), "the B0 build is the same on every T6030 board");
         assert_eq!((BUILDS[row].text_size, BUILDS[row].data_size, BUILDS[row].marker), (0x5c000, 0x114000, 0x58e88));
         assert_eq!(BUILDS[row].text_sha256, [0xda,0x26,0xec,0xca,0xb1,0xf8,0x59,0x8d,0xa8,0x0c,0x85,0x5e,0xca,0x91,0x65,0x20,0x40,0x6d,0x1d,0x06,0x70,0xf1,0xd4,0x70,0xe7,0x9b,0xb9,0xb0,0x22,0x09,0xdb,0x53]);
     }
-    assert_eq!(BUILDS[4].machine.unwrap().to_bytes(), b"apple,j516s");
+    // Issue #247: the cd05 and 4118 images are the same on the J514S and the J516S,
+    // so each has one board-independent row.
+    assert!(BUILDS[2].machine.is_none() && BUILDS[3].machine.is_none());
+    assert_eq!((BUILDS[2].text_size, BUILDS[2].data_size, BUILDS[2].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[2].text_sha256, [0xcd,0x05,0xaf,0x6a,0x82,0x8b,0x52,0xe4,0xc2,0xfe,0xd2,0x00,0x86,0xd3,0xd1,0x8a,0x7d,0xb4,0x2e,0x03,0xa8,0xfd,0x6f,0x83,0x54,0xf9,0xf0,0x6e,0x0a,0x61,0x36,0x3e]);
+    assert!(BUILDS[4].machine.is_none() && !BUILDS[4].boot_filled.is_empty());
     assert_eq!((BUILDS[4].text_size, BUILDS[4].data_size, BUILDS[4].marker), (0x5c000, 0x114000, 0x58e88));
-    assert_eq!(BUILDS[4].text_sha256, [0xcd,0x05,0xaf,0x6a,0x82,0x8b,0x52,0xe4,0xc2,0xfe,0xd2,0x00,0x86,0xd3,0xd1,0x8a,0x7d,0xb4,0x2e,0x03,0xa8,0xfd,0x6f,0x83,0x54,0xf9,0xf0,0x6e,0x0a,0x61,0x36,0x3e]);
-    // Issue #247: this J514S build must pin without the bring-up override.
+    assert_eq!(BUILDS[4].text_sha256, [0x8c,0xaf,0x5d,0x57,0x00,0xd8,0x94,0xf9,0x66,0x24,0x4b,0x85,0x10,0x3f,0x90,0x67,0x57,0xe7,0xbf,0xd2,0x21,0x56,0x72,0xb4,0xd9,0x4d,0xfd,0x61,0x8d,0xc0,0x32,0x69]);
+    for (i, a) in BUILDS.iter().enumerate() {
+        for b in &BUILDS[i + 1..] {
+            assert!(a.text_sha256 != b.text_sha256 || a.machine.is_some(),
+                    "a board-independent row must not be duplicated per board");
+        }
+    }
+    // The cd05 build must pin without the bring-up override.
     use identity::lookup::{Measured, Verdict, verdict};
     let measured = Measured {
         text_size: 0x5c000, data_size: 0x114000, marker: 0x58e88,
@@ -160,38 +171,31 @@ fn main() {
                    marker: b.marker, sha256: b.text_sha256 },
         b.machine.map_or(true, |board| board.to_bytes() == machine),
     )), 0);
-    assert!(matches!(identify(&measured, b"apple,j514s"), Verdict::Pinned(3)),
-            "J514S cd05 firmware must pin without a prefix override");
-    assert_eq!(identify(&measured, b"apple,j516s"), Verdict::Pinned(4));
-    let mut changed = measured;
-    changed.sha256[31] ^= 1;
-    assert_eq!(identify(&changed, b"apple,j514s"), Verdict::Refused);
-    changed = measured; changed.text_size += 0x1000;
-    assert_eq!(identify(&changed, b"apple,j514s"), Verdict::Refused);
-    changed = measured; changed.data_size += 0x1000;
-    assert_eq!(identify(&changed, b"apple,j514s"), Verdict::Refused);
-    changed = measured; changed.marker += 8;
-    assert_eq!(identify(&changed, b"apple,j514s"), Verdict::Refused);
-    // Issue #247: the 4118 build pins on the J514S and the J516S, each to
-    // its own row, without the bring-up override.
+    for machine in [&b"apple,j514s"[..], b"apple,j516s", b"apple,t6030"] {
+        assert_eq!(identify(&measured, machine), Verdict::Pinned(2),
+                   "cd05 firmware must pin without a prefix override");
+        let mut changed = measured;
+        changed.sha256[31] ^= 1;
+        assert_eq!(identify(&changed, machine), Verdict::Refused);
+        changed = measured; changed.text_size += 0x1000;
+        assert_eq!(identify(&changed, machine), Verdict::Refused);
+        changed = measured; changed.data_size += 0x1000;
+        assert_eq!(identify(&changed, machine), Verdict::Refused);
+        changed = measured; changed.marker += 8;
+        assert_eq!(identify(&changed, machine), Verdict::Refused);
+    }
+    // Issue #247: the 4118 build pins to its one row on any T6030 board,
+    // without the bring-up override.
     let digest = [0x41,0x18,0x33,0xa7,0xde,0xd7,0x73,0xfe,
                   0xea,0xc4,0xa1,0x81,0x55,0x2e,0x3f,0xf5,
                   0x58,0x2e,0xaf,0x44,0x35,0xf2,0xdd,0x8f,
                   0x62,0x0c,0x1e,0xd0,0xb3,0x1d,0xf1,0xb0];
-    for (row, machine) in [(5, &b"apple,j514s"[..]), (6, &b"apple,j516s"[..])] {
-        assert_eq!(BUILDS[row].machine.unwrap().to_bytes(), machine);
-        assert_eq!((BUILDS[row].text_size, BUILDS[row].data_size, BUILDS[row].marker), (0x5c000, 0x114000, 0x58e88));
-        assert_eq!(BUILDS[row].text_sha256, digest);
-    }
+    assert_eq!((BUILDS[3].text_size, BUILDS[3].data_size, BUILDS[3].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[3].text_sha256, digest);
     let measured = Measured { text_size: 0x5c000, data_size: 0x114000, marker: 0x58e88, sha256: digest };
-    assert_eq!(identify(&measured, b"apple,j514s"), Verdict::Pinned(5),
-               "J514S 4118 firmware must pin without a prefix override");
-    assert_eq!(identify(&measured, b"apple,j516s"), Verdict::Pinned(6),
-               "J516S 4118 firmware must pin without a prefix override");
-    for other in [&b"apple,j514c"[..], b"apple,j516c", b"apple,j514m", b"apple,j516m", b"apple,t6030"] {
-        assert_eq!(identify(&measured, other), Verdict::Refused);
-    }
-    for machine in [&b"apple,j514s"[..], b"apple,j516s"] {
+    for machine in [&b"apple,j514s"[..], b"apple,j516s", b"apple,t6030"] {
+        assert_eq!(identify(&measured, machine), Verdict::Pinned(3),
+                   "4118 firmware must pin without a prefix override");
         let mut changed = measured;
         changed.sha256[31] ^= 1;
         assert_eq!(identify(&changed, machine), Verdict::Refused);
@@ -222,9 +226,10 @@ def main():
     constants='\n'.join(re.search(r'pub\(crate\) const '+n+r':[^;]+;', hw).group(0) for n in ['PAGE','PA_MASK','TTBS_SIZE','TABLES_SIZE','HANDOFF_SIZE','SHARED_L2_SIZE','UPPER'])
     # GpuAdt carries the T6031 sensor rows, sized by the record builder's production constant.
     record_constants=re.search(r'pub\(crate\) const SENSOR_ROW_COUNT:[^;]+;', record).group(0)
+    bf_start=hw.index('pub(crate) const BOOT_FILLED_14_G15S_B000'); bf_end=hw.index('];',bf_start)+2
     start=hw.index('        firmware: &['); start=hw.index('[',start); end=start+1; depth=1
     while depth: depth+=(hw[end]=='[')-(hw[end]==']'); end+=1
-    firmware='static BUILDS: &[FirmwareBuild] = &'+hw[start:end]+';\n'+item(hw,'pub(crate) struct FirmwareBuild')
+    firmware=hw[bf_start:bf_end]+'\nstatic BUILDS: &[FirmwareBuild] = &'+hw[start:end]+';\n'+item(hw,'pub(crate) struct FirmwareBuild')
     constructor=item(boot,'    fn new(dev: &device::Device, shared: &Arc<Shared>)')
     identity='mod identity {\n'+''.join(f'#[path = "{G15 / "identity" / (name + ".rs")}"] pub(crate) mod {name};\n' for name in ['matching', 'lookup'])+'}\n'
     source=PREFIX+'\nmod hw {\n'+constants+'\n}\nmod record {\n'+record_constants+'\n}\n'+helpers+'\n'+firmware+'\nimpl Rtkit {\n'+constructor+'\n}\n'+identity+CASES
@@ -233,7 +238,7 @@ def main():
         variants['skip-owner-check']=source.replace('if !glue::reserved_uat(i as u32, r.start, r.end - r.start) {','if false {')
         variants['skip-fourth-owner']=source.replace('region[..4].iter().enumerate()', 'region[..3].iter().enumerate()')
         variants['drop-reserved-ram']=source.replace('Some(dram_base..dram_base + dram_size), true)?;', 'Some(dram_base..dram_base + dram_size), false)?;')
-        variants['require-obsolete-b0-profile']=source.replace('          FirmwareBuild {\n            name: "J516S B0', '          #[cfg(CONFIG_SILICONFOREST_NATIVE_GPU)]\n          FirmwareBuild {\n            name: "J516S B0')
+        variants['require-obsolete-b0-profile']=source.replace('          FirmwareBuild {\n            name: "T6030 B0', '          #[cfg(CONFIG_SILICONFOREST_NATIVE_GPU)]\n          FirmwareBuild {\n            name: "T6030 B0')
         variants['named-mailbox']=source.replace('cookie, core::ptr::null(), 0, &RTKIT_OPS', 'cookie, c"mbox".as_ptr(), 0, &RTKIT_OPS')
     receipt={'scope':__doc__,'sources':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in [('adt.rs',adt),('boot.rs',boot),('hw.rs',hw),('board/record.rs',record)]},'variants':{}}
     for name,text in variants.items():

@@ -13,6 +13,7 @@
 	aliases {
 		mtp = &mtp;
 		keyboard = &keyboard;
+		sio = &sio;
 	};
 
 	/* State 1 is 300 MHz; firmware SRAM OPP tables begin at state 2. */
@@ -167,7 +168,7 @@
 			opp-microwatt = <3841000>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 			opp-microwatt = <4520000>;
@@ -206,6 +207,23 @@
 };
 
 &{/soc} {
+	cpu_energy: power-monitor@210059000 {
+		compatible = "apple,t8142-acc-energy", "apple,acc-energy";
+		reg = <0x2 0x10059000 0x0 0x10>,
+		      <0x2 0x10159000 0x0 0x10>,
+		      <0x2 0x10259000 0x0 0x10>,
+		      <0x2 0x10359000 0x0 0x10>,
+		      <0x2 0x10459000 0x0 0x10>,
+		      <0x2 0x10559000 0x0 0x10>,
+		      <0x2 0x10e48000 0x0 0x10>,
+		      <0x2 0x11059000 0x0 0x10>,
+		      <0x2 0x11159000 0x0 0x10>,
+		      <0x2 0x11259000 0x0 0x10>,
+		      <0x2 0x11359000 0x0 0x10>,
+		      <0x2 0x11e48000 0x0 0x10>;
+		apple,picojoules-per-tick = <25>;
+	};
+
 	cpufreq_e: performance-controller@210e20000 {
 		compatible = "apple,t8142-cluster-cpufreq";
 		reg = <0x2 0x10e20000 0 0x1000>;
@@ -243,6 +261,33 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/*
+			 * The low-power profile holds PPSM, the SoC power the
+			 * SMC measures, at the boot loader's apple,low-power-mw.
+			 * PPSM updates once a second and stays live under Linux;
+			 * the SMC's package power keys (PZC0, PZC1) read 0 here.
+			 * A GPU load takes the limit on the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PPSM";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			apple,low-power-capacity-ceiling;
+			apple,energy-monitor = <&cpu_energy>;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
+			 * T8142 GPU busy-share memory-state ladder (shared by
+			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
+			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
+			 * column matches apple_clpc_hw_t8142's DCS 7 / fabric 4
+			 * GPU floor so saturated GPU workloads keep full memory
+			 * bandwidth while light desktop compositing drops to
+			 * DCS 1 / fabric 0.
+			 */
+			apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
 
@@ -262,6 +307,11 @@
 		reg = <3 0x8c600000 0 0x4000>, <3 0x8de00000 0 0x120000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/*
+		 * Told of a deep sleep after the other coprocessors stopped: ANS
+		 * fails its IDLE handshake when the SMC hears first.
+		 */
+		apple,sleep-late-notice;
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
@@ -271,6 +321,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 	};
 
@@ -343,70 +400,17 @@
 			 * stays firmware-driven and there is no Force Touch stage.
 			 */
 			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };
 
-#include "t8142-j813-psci-idle.dtsi"
 #include "t8142-j813-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 
-/*
- * CPU topology: DT cpu0-5 are the E cores (cluster 0), cpu6-9 (MPIDR
- * 0x10100-0x10103) the P cores (cluster 1). The scheduler then knows the
- * two clusters are asymmetric (SD_ASYM_CPUCAPACITY) and places heavy tasks
- * on the P cores. Linux boots on a P core, so logical cpu0 and 7-9 are P.
- * capacity-dmips-mhz (per MHz, scaled by each cluster's top OPP): E 671 /
- * P 1024, measured on J815 (boot 0f4c4bbd, pinned integer loop at the top
- * OPP of each cluster, best of 3: E 0.1045 / P 0.1597 per MHz). The T8132
- * (M4) ratio this replaces, 754, overstated the E cores by 12%; E capacity
- * at 2964 MHz is now ~445 of 1024 (4464 MHz P).
- */
-&{/cpus} {
-	cpu-map {
-		cluster0 {
-			core0 { cpu = <&cpu0>; };
-			core1 { cpu = <&cpu1>; };
-			core2 { cpu = <&cpu2>; };
-			core3 { cpu = <&cpu3>; };
-			core4 { cpu = <&cpu4>; };
-			core5 { cpu = <&cpu5>; };
-		};
-
-		cluster1 {
-			core0 { cpu = <&cpu6>; };
-			core1 { cpu = <&cpu7>; };
-			core2 { cpu = <&cpu8>; };
-			core3 { cpu = <&cpu9>; };
-		};
-	};
-};
-
-&cpu0 { capacity-dmips-mhz = <671>; };
-&cpu1 { capacity-dmips-mhz = <671>; };
-&cpu2 { capacity-dmips-mhz = <671>; };
-&cpu3 { capacity-dmips-mhz = <671>; };
-&cpu4 { capacity-dmips-mhz = <671>; };
-&cpu5 { capacity-dmips-mhz = <671>; };
-&cpu6 { capacity-dmips-mhz = <1024>; };
-&cpu7 { capacity-dmips-mhz = <1024>; };
-&cpu8 { capacity-dmips-mhz = <1024>; };
-&cpu9 { capacity-dmips-mhz = <1024>; };
-
 &{/soc} {
-	/*
-	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
-	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
-	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
-	 * boot core (P core 0) then never powers down in WFI. The PMGR is the
-	 * SoC's, so J815 has the same words.
-	 */
-	cluster_pwrgate: power-gate@380724000 {
-		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
-		reg = <0x3 0x80724000 0x0 0x4>,
-		      <0x3 0x80724060 0x0 0x4>;
-	};
-
 	/*
 	 * The internal display's power words for a DCP firmware stop (DPMS off):
 	 * /arm-io/pmgr reg[34] (pwrgate: DISP_CPU's retention words 0x11cc and
@@ -434,22 +438,22 @@
 	apple,ps-wr-dis-bit = <6>;
 };
 
-/*
- * SIO AES engine, software keys only. It registers below the CPU's aes-ce, so
- * it is used only when asked for by driver name.
- */
-&ps_sio {
+&ps_uart_p {
 	status = "okay";
 };
 
-&ps_aes {
+&ps_sio_cpu {
+	/*
+	 * The SIO firmware brings up its native SPI and UART DMA shims when it
+	 * takes its shim table, so their parent states must be on while it
+	 * runs. Sleep reads the SIO's run bit at commit, so it stays on until
+	 * then.
+	 */
+	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>;
+	apple,always-on;
 	status = "okay";
 };
 
-&sio_dart {
-	status = "okay";
-};
-
-&aes {
+&sio_mbox {
 	status = "okay";
 };

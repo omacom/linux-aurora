@@ -1,20 +1,35 @@
 name: SEP source checks
 
+# The SEP ioctl ABI and tools/aurora-sep tests, and the DWC3/ATC profile
+# compile. The SEP and AOP KUnit suites and the arm64 compile of
+# drivers/soc/apple run in apple-build-kunit.yml.
+
 on:
   pull_request:
     paths:
-      - 'Makefile'
-      - 'rust/**'
-      - 'tools/aurora-bindgen/**'
-      - 'drivers/soc/apple/**'
+      - 'drivers/soc/apple/*.rs'
+      - 'drivers/soc/apple/*shim*'
+      - 'drivers/soc/apple/sep*'
       - 'drivers/pmdomain/apple/pmp-report.c'
       - 'include/linux/apple-sep-hdcp.h'
       - 'include/uapi/linux/apple-sep.h'
       - 'tools/aurora-sep/**'
-      - 'Kconfig'
-      - '**/Kconfig*'
-      - 'arch/arm64/configs/defconfig'
       - 'drivers/usb/dwc3/**'
+      - 'drivers/phy/apple/**'
+      - 'include/linux/phy/apple-atc.h'
+      - 'scripts/ci/apple-dwc3-atc-compile.sh'
+      - '.github/workflows/sep-source.yml'
+  pull_request_target:
+    paths:
+      - 'drivers/soc/apple/*.rs'
+      - 'drivers/soc/apple/*shim*'
+      - 'drivers/soc/apple/sep*'
+      - 'drivers/pmdomain/apple/pmp-report.c'
+      - 'include/linux/apple-sep-hdcp.h'
+      - 'include/uapi/linux/apple-sep.h'
+      - 'tools/aurora-sep/**'
+      - 'drivers/usb/dwc3/**'
+      - 'drivers/phy/apple/**'
       - 'include/linux/phy/apple-atc.h'
       - 'scripts/ci/apple-dwc3-atc-compile.sh'
       - '.github/workflows/sep-source.yml'
@@ -23,15 +38,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: sep-source-${{ github.event.pull_request.number || github.ref }}
+  # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
+  group: sep-source-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   source:
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
           filter: blob:none
           sparse-checkout-cone-mode: false
@@ -40,6 +59,13 @@ jobs:
             include/linux/apple-sep-hdcp.h
             include/uapi/linux/apple-sep.h
             tools/aurora-sep/**
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Check biometric ioctl ABI sizes
         run: |
           cat > /tmp/sep-abi.c <<'EOF'
@@ -55,12 +81,22 @@ jobs:
         run: |
           rustup toolchain install 1.85.0 --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=1.85.0" >> "$GITHUB_ENV"
+      - name: Test read-only APFS diagnostics
+        run: |
+          python3 -m unittest discover -s tools/aurora-sep/tests -p test_xart_locator.py -v
+          python3 -m unittest discover -s tools/aurora-sep/tests -p test_extract_mesa_calibration.py -v
       - name: Test saved identity readers
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
           python3 -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
+      - name: Test the sensor-present condition
+        run: |
+          python3 -m unittest tools/aurora-sep/tests/test_sep_sensor_present.py -v
+          python3 -O -m unittest tools/aurora-sep/tests/test_sep_sensor_present.py -v
+      - name: Test sensor registration before capture
+        run: python3 -m unittest tools/aurora-sep/tests/test_verify_bringup.py -v
       - name: Test capture wiping on rejected reads
         run: |
           python3 -I tools/aurora-sep/tests/capture-error-wipe/run.py
@@ -68,6 +104,10 @@ jobs:
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_diag_policy.py tools/aurora-sep/tests/test_diag_sensor.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_diag_policy.py tools/aurora-sep/tests/test_diag_sensor.py -v
+      - name: Test trusted-key readiness and refkey seal admission
+        run: |
+          python3 -m unittest tools/aurora-sep/tests/test_trusted_readiness.py tools/aurora-sep/tests/test_refkey_seal_admission.py -v
+          python3 -O -m unittest tools/aurora-sep/tests/test_trusted_readiness.py tools/aurora-sep/tests/test_refkey_seal_admission.py -v
       - name: Test recovery utility and package sources
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_sep_bio_identities.py -v
@@ -86,116 +126,51 @@ jobs:
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_touchid_package.py -v
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_root_staging.py -v
 
-  rust-build:
-    runs-on: ubuntu-24.04
+  dwc3-atc-compile:
+    name: DWC3/ATC
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
-      - name: Install kernel build dependencies
-        run: |
-          # Avoid the hosted runner's Azure mirror after repeated DNS failures.
-          # Keep signed Ubuntu archive/security suites and fail on update errors.
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
-              sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          fi
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y clang lld llvm libclang-dev libelf-dev libssl-dev \
-            flex bison bc pkg-config make perl
-          rustup component add rust-src
-      - name: Prepare the layout-corrected bindgen
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
         env:
-          LIBCLANG_PATH: /usr/lib/llvm-18/lib
-        run: python3 tools/aurora-bindgen/build.py
-      - name: Compile Apple SEP module for arm64
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-18/lib
+          WANT: ${{ github.event.pull_request.head.sha }}
         run: |
-          make LLVM=1 ARCH=arm64 rustavailable
-          make LLVM=1 ARCH=arm64 defconfig
-          scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/asahi.config
-          scripts/config -e KUNIT -e APPLE_SEP_KUNIT_TEST
-          make LLVM=1 ARCH=arm64 olddefconfig
-          grep -qx 'CONFIG_APPLE_SEP=m' .config
-          grep -qx 'CONFIG_APPLE_SEP_KUNIT_TEST=y' .config
-          make -j2 LLVM=1 ARCH=arm64 modules_prepare
-          make -j2 LLVM=1 ARCH=arm64 drivers/soc/apple/apple-sep.o
-
-  kunit:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Install kernel build and QEMU dependencies
-        run: |
-          # Avoid the hosted runner's Azure mirror after repeated DNS failures.
-          # Keep signed Ubuntu archive/security suites and fail on update errors.
-          if [ -f /etc/apt/apt-mirrors.txt ]; then
-            printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
-              sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-          fi
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y clang lld llvm libclang-dev libelf-dev libssl-dev \
-            flex bison bc pkg-config make perl qemu-system-arm
-          rustup component add rust-src
-      - name: Prepare the layout-corrected bindgen
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-18/lib
-        run: python3 tools/aurora-bindgen/build.py
-      # rust-build only compiles the tests; this runs them.
-      - name: Run the Apple SEP KUnit suites on arm64 QEMU
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-18/lib
-        run: |
-          ./tools/testing/kunit/kunit.py run --arch=arm64 \
-            --make_options LLVM=1 \
-            --kunitconfig=drivers/soc/apple/sep.kunitconfig \
-            --jobs="$(nproc)" --timeout=900 'apple_sep*'
-      - name: Run the Apple AOP KUnit suites on arm64 QEMU
-        env:
-          LIBCLANG_PATH: /usr/lib/llvm-18/lib
-        run: |
-          ./tools/testing/kunit/kunit.py run --arch=arm64 \
-            --build_dir=.kunit-aop \
-            --make_options LLVM=1 \
-            --kunitconfig=drivers/soc/apple/aop.kunitconfig \
-            --jobs="$(nproc)" --timeout=900 'apple_aop*'
-
-  dwc3-atc-compile:
-    name: DWC3/ATC ${{ matrix.profile }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        profile: [builtin-no-atc, modular-no-atc, builtin-modular-atc]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install arm64 C build dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q clang-18 lld-18 llvm-18 libelf-dev libssl-dev \
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
+              sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -q -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 clang-18 lld-18 llvm-18 libelf-dev libssl-dev \
             flex bison bc pkg-config make perl
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
-      - name: Compile the Apple DWC3 object with the resolved PHY profile
+      - name: Compile the Apple DWC3 object with each resolved PHY profile
         env:
-          PROFILE: ${{ matrix.profile }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: scripts/ci/apple-dwc3-atc-compile.sh "$PROFILE"
+        run: |
+          rc=0
+          for profile in builtin-no-atc modular-no-atc builtin-modular-atc; do
+            scripts/ci/apple-dwc3-atc-compile.sh "$profile" || { echo "::error::DWC3/ATC $profile failed"; rc=1; }
+          done
+          exit "$rc"
       - name: Keep configuration and compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dwc3-atc-${{ matrix.profile }}
-          path: ${{ runner.temp }}/dwc3-atc-${{ matrix.profile }}/artifacts/
+          name: dwc3-atc
+          path: ${{ runner.temp }}/dwc3-atc-*/artifacts/
           retention-days: 14

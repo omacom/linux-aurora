@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+&dcp {
+	/* Geometry inferred from the 16-inch LCD notch at the same pixel density. */
+	apple,panel-cutout = <3024 1964 1328 0 368 63 0 20>;
+};

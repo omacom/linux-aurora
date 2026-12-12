@@ -273,7 +273,7 @@
 		opp-912000000 {
 			opp-hz = /bits/ 64 <912000000>;
 			opp-level = <1>;
-			opp-microwatt = <289000>;
+			opp-microwatt = <279000>;
 		};
 		opp-1260000000 {
 			opp-hz = /bits/ 64 <1260000000>;
@@ -300,7 +300,7 @@
 			opp-level = <6>;
 			opp-microwatt = <1014000>;
 		};
-		opp-2616000000 {
+		donan_p_opp_2616: opp-2616000000 {
 			opp-hz = /bits/ 64 <2616000000>;
 			opp-level = <7>;
 			opp-microwatt = <1188000>;
@@ -409,10 +409,16 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The PMP holds the clusters' die-temperature sensors at its
+		 * fast-die-ctrl-loop targets by publishing an effort per cluster,
+		 * which cpufreq enforces: EACC on lane 0, PACC on lane 1.
+		 */
 		cpufreq_e: performance-controller@210e20000 {
 			compatible = "apple,t8132-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			apple,fast-die-effort = <&pmp_report 0>;
 			status = "disabled";
 		};
 
@@ -420,6 +426,7 @@
 			compatible = "apple,t8132-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			apple,fast-die-effort = <&pmp_report 1>;
 			status = "disabled";
 		};
 
@@ -493,18 +500,6 @@
 			      <0x3 0x81040000 0x0 0x4000>;
 			reg-names = "core", "event";
 			power-domains = <&ps_aic>;
-
-			affinities {
-				e-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_E>;
-					cpus = <&cpu_e0 &cpu_e1 &cpu_e2 &cpu_e3 &cpu_e4 &cpu_e5>;
-				};
-
-				p-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_P>;
-					cpus = <&cpu_p0 &cpu_p1 &cpu_p2 &cpu_p3>;
-				};
-			};
 		};
 
 		nub_spmi: spmi@0 {
@@ -531,6 +526,13 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+			};
+
+			smc_gpio_low: gpio-low {
+				compatible = "apple,smc-low-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+				apple,output-templates = <0xe 0x00800000>;
 			};
 		};
 
@@ -581,16 +583,19 @@
 
 		/*
 		 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]:
-		 * cluster-id 0 (E) at +0x0, 1 (P) at +0x60. iBoot sets E's only; a
-		 * board that sleeps enables this.
+		 * cluster-id 0 (E) at +0x0, 1 (P) at +0x60. iBoot sets E's only, and
+		 * deep sleep needs both.
 		 */
 		cluster_pwrgate: power-gate@380724000 {
 			compatible = "apple,t8132-cluster-pwrgate", "apple,cluster-pwrgate";
 			reg = <0x3 0x80724000 0x0 0x4>,
 			      <0x3 0x80724060 0x0 0x4>;
-			status = "disabled";
 		};
 
+		/*
+		 * On every board. One whose tree leaves out a part every deep
+		 * sleep needs keeps s2idle the default, and the driver names it.
+		 */
 		sleep: sleep-controller@380700000 {
 			compatible = "apple,t8132-sleep";
 			reg = <0x3 0x80700000 0x0 0x18000>,
@@ -618,13 +623,18 @@
 			      <0x3 0x803d0bc8 0x0 0x10>,
 			      <0x3 0x80058000 0x0 0x10004>,
 			      <0x3 0x80780010 0x0 0x4>,
-			      <0x3 0x8079c000 0x0 0x4000>;
+			      <0x3 0x8079c000 0x0 0x4000>,
+			      <0x2 0x22024000 0x0 0x1000>,
+			      <0x2 0x22064000 0x0 0x1000>,
+			      <0x2 0x22400580 0x0 0x10>,
+			      <0x2 0x22800580 0x0 0x10>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
 				    "commit", "wdt", "aon-misc", "wake",
 				    "amcc0", "amcc1", "pmc-dcp",
 				    "dvfm-e", "dvfm-p", "spmi", "pmc-voters", "dcs",
 				    "ps-aon", "spmi-a0", "clk-mux", "mcc0", "mcc1",
-				    "ptd", "clk-perf", "cluster-dcs", "ps-prot";
+				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
+				    "amcc2", "amcc3", "mcc2", "mcc3";
 			/*
 			 * The same sources as T8140's, by name, from the J713 ADT's
 			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,
@@ -636,7 +646,6 @@
 			apple,apcie = <&pcie0>;
 			/* The ADT has no no-restore-gpio-pins here: every pin goes back. */
 			apple,pinctrl = <&pinctrl_ap>;
-			status = "disabled";
 		};
 
 		wdt: watchdog@3882b0000 {
@@ -817,16 +826,21 @@
 			#iommu-cells = <1>;
 			apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
 			apple,dma-offset = /bits/ 64 <0x0>;
-			status = "disabled";
 		};
 
+		/* The enclave must take the sleep request, so its driver has to bind. */
 		sep: sep@3aa600000 {
 			compatible = "apple,sep";
 			reg = <0x3 0xaa600000 0x0 0x88000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
-			status = "disabled";
+			/*
+			 * Without a domain the driver tells the enclave at .suspend,
+			 * and a sleep refused after that finds it gated with its
+			 * mailbox gone.
+			 */
+			power-domains = <&ps_sep>, <&ps_gpio>;
 		};
 
 		sep_mbox: mbox@3aa608000 {
@@ -987,6 +1001,13 @@
 		             <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
+
+	cpu_pmu: pmu {
+		compatible = "apple,t8132-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
 };
 
 #include "t8132-pmgr.dtsi"
@@ -1135,6 +1156,51 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/*
+		 * Media engine PMP power/performance reports (SOC-DEV-DVFS
+		 * entries 417..420). T8132 does not mirror these request bits
+		 * into the ack word, so set apple,no-ack.
+		 */
+		pmp_report_venc_sys: report@13 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-venc-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc_sys>, <&pmc_soc_max>;
+			apple,dvfs = <417 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_avd_sys: report@14 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-avd-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>, <&pmp_report_msr>, <&pmc_soc_max>;
+			apple,dvfs = <418 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_msr: report@15 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x15>;
+			label = "pmp-msr";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_msr>;
+			apple,dvfs = <419 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_jpg: report@16 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x16>;
+			label = "pmp-jpg";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_jpg>;
+			apple,dvfs = <420 2>;
+			apple,no-ack;
+		};
 	};
 
 	pmp: pmp@380500000 {
@@ -1436,6 +1502,61 @@
 };
 
 #include "t8132-memory.dtsi"
+
+/*
+ * Per-channel DCS_CTL registers for the four populated T8132 DRAM channels
+ * (slots 0 and 2 on each AMCC). Kept in a child node rather than &mcc's reg
+ * array so retained older kernels still see only the two cache apertures;
+ * here and not in t8132-memory.dtsi so the legacy-loader adapter is unchanged.
+ */
+&mcc {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+
+	dcs@220400020 {
+		reg = <0x2 0x20400020 0x0 0x4>,
+		      <0x2 0x20800020 0x0 0x4>,
+		      <0x2 0x22400020 0x0 0x4>,
+		      <0x2 0x22800020 0x0 0x4>;
+		reg-names = "dcs0", "dcs2", "dcs4", "dcs6";
+	};
+};
+
+/*
+ * The ANE engine speed follows the P cluster, with a plateau from 2.616 GHz.
+ * Here and not in t8132-memory.dtsi: the legacy-loader adapter shares that
+ * file without the CPU OPP tables.
+ */
+&clpc {
+	apple,ane-cpu-opp = <&donan_p_opp_2616>;
+};
+
+/*
+ * An external pipe's PMC enables follow its SYS state, before its FE. Here and
+ * not in t8132-memory.dtsi: the legacy-loader adapter deletes both interfaces.
+ */
+&ps_dispext0_fe {
+	power-domains = <&ps_dispext0_sys>, <&pmc_dispext0>;
+};
+
+&ps_dispext1_fe {
+	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
+};
+
+/*
+ * The T8132 PMC DVMR control/status block and active-agent popcount word.
+ * Here and not in t8132-memory.dtsi: the legacy-loader adapter deletes both
+ * external display interfaces, so DVMR tracking applies only to full trees
+ * that track all three display pipes.
+ */
+&pmc {
+	reg = <0x3 0x82800000 0x0 0x10000>,
+	      <0x3 0x828aa000 0x0 0x3000>,
+	      <0x3 0x828a4000 0x0 0x24>,
+	      <0x3 0x828a9c14 0x0 0x4>;
+	reg-names = "voters", "rails", "dvmr-ctl", "dvmr-pop";
+};
 
 #include "t8132-peripherals.dtsi"
 

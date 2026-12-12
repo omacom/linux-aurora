@@ -66,6 +66,20 @@ properties:
     $ref: /schemas/types.yaml#/definitions/string
     description: Machine family used for the sound card identity.
 
+  apple,hpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the microphone array begins capture. Without it the array
+      captures without a display indicator.
+
+  apple,lpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the low-power microphone begins capture. Without it the
+      low-power microphone captures without a display indicator.
+
   apple,no-beamforming:
     type: boolean
     description: Disable microphone array beamforming on boards without it.

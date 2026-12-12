@@ -36,6 +36,11 @@
 			<APPLE_PINMUX(101, 1)>;
 	};
 
+	i2c6_pins: i2c6-pins {
+		pinmux = <APPLE_PINMUX(102, 1)>,
+			<APPLE_PINMUX(103, 1)>;
+	};
+
 	spi1_pins: spi1-pins {
 		pinmux = <APPLE_PINMUX(10, 1)>,
 			<APPLE_PINMUX(11, 1)>,

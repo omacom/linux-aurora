@@ -46,7 +46,7 @@ def build_harness(mutation=None):
     mod_src = (G17 / 'mod.rs').read_text()
     sleep_src = (G17 / 'sleep.rs').read_text()
 
-    hk_const = 'const HOUSEKEEPING_NS: u64 = 1_000_000;'
+    hk_const = 'const HOUSEKEEPING_NS: u64 = 4_000_000;'
     assert hk_const in events_src
     hk_due = item(events_src, 'fn housekeeping_due(')
     hk_delay = item(events_src, 'fn deferred_housekeeping_delay(')
@@ -66,8 +66,8 @@ def build_harness(mutation=None):
         )
     elif mutation == 'hardcode-in-flight-true':
         turn = turn.replace(
-            'firmware.idle_check(now, in_flight)?',
-            'firmware.idle_check(now, true)?',
+            'firmware.idle_check(now, in_flight, direct)?',
+            'firmware.idle_check(now, true, direct)?',
             1,
         )
     elif mutation == 'skip-cadence-expiry':
@@ -78,8 +78,8 @@ def build_harness(mutation=None):
         )
 
     fast_idle_ok = (
-        'firmware.idle_check(now, in_flight)?' in turn
-        and 'firmware.idle_check(now, true)?' not in turn
+        'firmware.idle_check(now, in_flight, direct)?' in turn
+        and 'firmware.idle_check(now, true, direct)?' not in turn
     )
     fast_timer_ok = turn.count('self.queue_housekeeping(delay);') == 2
     no_idle_force_ok = (
@@ -196,10 +196,10 @@ fn main() {{
     assert_eq!(lp.counters.power_mmio_reads, 0, "sparse !in_flight completions must not read power MMIO");
     assert_eq!(lp.counters.idle_check_in_flight_false, 10);
     assert_eq!(lp.counters.deferred_timer_arms, 10, "deferred !in_flight must arm housekeeping timer");
-    assert_eq!(lp.counters.last_deferred_delay_ns, Some(200_000));
+    assert_eq!(lp.counters.last_deferred_delay_ns, Some(HOUSEKEEPING_NS - 800_000));
 
     // 2. Once HOUSEKEEPING_NS elapses, housekeeping runs and clears the deferred timer requirement.
-    lp.run_compute_completion(11_000_000, false, false, false, false, false, false);
+    lp.run_compute_completion(10_000_000 + HOUSEKEEPING_NS, false, false, false, false, false, false);
     assert_eq!(lp.counters.housekeeping_runs, 1);
     assert_eq!(lp.counters.power_mmio_reads, 3);
     assert_eq!(lp.counters.deferred_timer_arms, 10, "running housekeeping must not re-arm deferred timer");
@@ -223,7 +223,7 @@ fn main() {{
     assert_eq!(busy.counters.deferred_timer_arms, 0);
 
     // 5. Boundary: remaining delay is clamped to >= 1 ns even right at the threshold.
-    assert_eq!(deferred_housekeeping_delay(false, false, 21_000_000, 20_000_000), Some(1));
+    assert_eq!(deferred_housekeeping_delay(false, false, 20_000_000 + HOUSEKEEPING_NS, 20_000_000), Some(1));
     assert_eq!(deferred_housekeeping_delay(false, true, 20_100_000, 20_000_000), None);
     assert_eq!(deferred_housekeeping_delay(true, false, 20_100_000, 20_000_000), None);
 
@@ -232,7 +232,16 @@ fn main() {{
 '''
 
 
+def verify_j714_idle_standby():
+    initdata = (Path(__file__).resolve().parents[2] / "drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs").read_text()
+    start = initdata.index("pub(crate) const J714: Board = Board {")
+    end = initdata.index("};", start)
+    j714_block = initdata[start:end]
+    assert "idle_standby_us: Some(3500)," in j714_block, "J714 must set idle_standby_us: Some(3500)"
+
+
 def main():
+    verify_j714_idle_standby()
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['idle-forces-housekeeping',
                                                'no-deferred-timer',

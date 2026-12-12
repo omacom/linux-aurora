@@ -2,25 +2,107 @@
 #ifndef APPLE_DCP_M4_FRAME_H
 #define APPLE_DCP_M4_FRAME_H
 
+#include <drm/drm_fourcc.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
+#include <linux/log2.h>
+#include <linux/math.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #include "dcp-m4-profile.h"
 
 /* Qualified firmware-26.6.2 swap and physical panel dimensions. */
-#define DCP_M4_SWAP_SIZE		(dcp_m4_pf->swap_size)
+#define DCP_M4_SWAP_SIZE		(dcp_m4_abi->swap_size)
 #define DCP_M4_SURFACE_SIZE	0x22cU
-#define DCP_M4_PANEL_WIDTH	(dcp_m4_pf->panel_width)
-#define DCP_M4_PANEL_HEIGHT	(dcp_m4_pf->panel_height)
+#define DCP_M4_PANEL_WIDTH	(dcp_m4_panel->panel_width)
+#define DCP_M4_PANEL_HEIGHT	(dcp_m4_panel->panel_height)
 
 /* Used only after matching firmware-advertised preferred physical timing. */
 enum dcp_m4_frame_format {
 	DCP_M4_XRGB8888,
 	DCP_M4_ARGB8888,
 };
+
+/* Apple Interchange (DRM_FORMAT_MOD_APPLE_INTERCHANGE) 32-bit surface ABI. */
+#define DCP_M4_ADDR_FMT_LINEAR			0U
+#define DCP_M4_ADDR_FMT_INTERCHANGE_TILED	5U
+#define DCP_M4_COMPRESSION_INTERCHANGE		3U
+#define DCP_M4_IX_TILE_W			16U
+#define DCP_M4_IX_TILE_H			16U
+#define DCP_M4_IX_TILE_BYTES			(DCP_M4_IX_TILE_W * DCP_M4_IX_TILE_H * 4U)
+#define DCP_M4_IX_META_TILE_BYTES		8U
+#define DCP_M4_IX_CACHELINE			16U
+#define DCP_M4_IX_OFFSET_ALIGN			128U
+
+struct dcp_m4_ix_layout {
+	u32 tiles_w;
+	u32 tiles_h;
+	u32 row_stride;
+	u32 meta_offset;
+	u32 meta_size;
+	u32 size;
+};
+
+/*
+ * Single-plane 32-bit Apple Interchange layout (matches apple_get_ix_layout()
+ * in plane.c and UPPipe::verify_uc_surface() in firmware 26.6.2):
+ * 16x16 pixel tiles (1024 B each) followed by 8 B/tile compression metadata
+ * sized to the next power-of-two dimensions.
+ */
+static inline int dcp_m4_interchange_layout(u32 width, u32 height,
+					    struct dcp_m4_ix_layout *out)
+{
+	u32 tiles_w, tiles_h, row_stride, bytes, meta_offset;
+	u32 meta_tiles_w, meta_tiles_h, meta_tiles, meta_size, total;
+
+	if (!width || !height || width > BIT(31) || height > BIT(31))
+		return -EINVAL;
+
+	tiles_w = (width - 1) / DCP_M4_IX_TILE_W + 1;
+	tiles_h = (height - 1) / DCP_M4_IX_TILE_H + 1;
+	if (check_mul_overflow(tiles_w, DCP_M4_IX_TILE_BYTES, &row_stride) ||
+	    check_mul_overflow(row_stride, tiles_h, &bytes) ||
+	    check_add_overflow(bytes, DCP_M4_IX_CACHELINE - 1, &bytes))
+		return -EINVAL;
+	meta_offset = bytes & ~(DCP_M4_IX_CACHELINE - 1);
+	if (meta_offset & (DCP_M4_IX_OFFSET_ALIGN - 1))
+		return -EINVAL;
+
+	meta_tiles_w = DIV_ROUND_UP(roundup_pow_of_two(width), DCP_M4_IX_TILE_W);
+	meta_tiles_h = DIV_ROUND_UP(roundup_pow_of_two(height), DCP_M4_IX_TILE_H);
+	if (check_mul_overflow(meta_tiles_w, meta_tiles_h, &meta_tiles) ||
+	    check_mul_overflow(meta_tiles, DCP_M4_IX_META_TILE_BYTES, &bytes) ||
+	    check_add_overflow(bytes, DCP_M4_IX_CACHELINE - 1, &bytes))
+		return -EINVAL;
+	meta_size = bytes & ~(DCP_M4_IX_CACHELINE - 1);
+	if (check_add_overflow(meta_offset, meta_size, &total))
+		return -EINVAL;
+
+	*out = (struct dcp_m4_ix_layout){
+		.tiles_w = tiles_w,
+		.tiles_h = tiles_h,
+		.row_stride = row_stride,
+		.meta_offset = meta_offset,
+		.meta_size = meta_size,
+		.size = total,
+	};
+	return 0;
+}
+
+static inline bool dcp_m4_modifier_valid(u64 modifier, bool interchange_enabled)
+{
+	switch (modifier) {
+	case DRM_FORMAT_MOD_LINEAR:
+		return true;
+	case DRM_FORMAT_MOD_APPLE_INTERCHANGE:
+		return interchange_enabled;
+	default:
+		return false;
+	}
+}
 
 struct dcp_m4_frame {
 	u64 dva;
@@ -29,20 +111,61 @@ struct dcp_m4_frame {
 	u32 height;
 	u32 stride;
 	enum dcp_m4_frame_format format;
+	/* DRM_FORMAT_MOD_APPLE_INTERCHANGE (16x16 tiled + compression metadata) */
+	bool interchange;
+	/* Panel rows above the frame: a notch-free frame starts below the notch. */
+	u32 dst_y;
 };
 
-static inline int dcp_m4_frame_check(const struct dcp_m4_frame *frame)
-{
-	u64 size = (u64)frame->stride * frame->height;
+/* Most notch rows a panel frame may start below (as MAX_NOTCH_HEIGHT). */
+#define DCP_M4_MAX_DST_Y	160U
 
-	if (frame->width != DCP_M4_PANEL_WIDTH || frame->height != DCP_M4_PANEL_HEIGHT ||
-	    frame->stride < DCP_M4_PANEL_WIDTH * 4 || frame->stride % 64 ||
-	    !size || size > 0xffffffffULL || frame->backing_size < size ||
+static inline int dcp_m4_frame_size(const struct dcp_m4_frame *frame, u64 *size_out)
+{
+	if (!frame->width || !frame->height)
+		return -EINVAL;
+
+	if (frame->interchange) {
+		struct dcp_m4_ix_layout ix;
+		u32 min_stride;
+
+		if (dcp_m4_interchange_layout(frame->width, frame->height, &ix))
+			return -EINVAL;
+		min_stride = ix.row_stride / DCP_M4_IX_TILE_H;
+		if (frame->stride < min_stride || frame->stride % 64)
+			return -EINVAL;
+		*size_out = ix.size;
+		return 0;
+	}
+
+	if (frame->stride < frame->width * 4ULL || frame->stride % 64)
+		return -EINVAL;
+	*size_out = (u64)frame->stride * frame->height;
+	if (!*size_out || *size_out > 0xffffffffULL)
+		return -EINVAL;
+	return 0;
+}
+
+static inline int dcp_m4_frame_check_on(const struct dcp_m4_frame *frame,
+					u32 panel_w, u32 panel_h)
+{
+	u64 size;
+
+	if (frame->width != panel_w || frame->dst_y > DCP_M4_MAX_DST_Y ||
+	    frame->height + frame->dst_y != panel_h ||
+	    dcp_m4_frame_size(frame, &size) || frame->backing_size < size ||
 	    !frame->dva || frame->dva % 0x4000 || frame->dva >= (1ULL << 42) ||
 	    size > (1ULL << 42) - frame->dva ||
 	    (frame->format != DCP_M4_XRGB8888 && frame->format != DCP_M4_ARGB8888))
 		return -EINVAL;
 	return 0;
+}
+
+static inline int dcp_m4_frame_check(const struct dcp_m4_frame *frame)
+{
+	if (!dcp_m4_panel)
+		return -ENODEV;
+	return dcp_m4_frame_check_on(frame, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
 
 /* Display-consumer DMA aperture: the 64-GiB DART range at its 1-TiB alias. */
@@ -78,31 +201,81 @@ static inline int dcp_m4_direct_extent(u64 dva, u64 mapped, u64 needed)
 	return 0;
 }
 
-/* Describe a qualified client framebuffer at its SID0 DVA; no CPU access. */
-static inline int dcp_m4_direct_frame(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
-				      u32 width, u32 height, u32 pitch, bool alpha)
+/*
+ * Describe a qualified client framebuffer at its SID0 DVA, @dst_y rows down
+ * the panel; no CPU access.
+ */
+static inline int dcp_m4_direct_frame_on(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					 u32 width, u32 height, u32 pitch, bool alpha,
+					 u64 modifier, u32 dst_y, u32 panel_w, u32 panel_h)
 {
+	u64 needed;
+
+	if (!dcp_m4_modifier_valid(modifier, true))
+		return -EINVAL;
 	*frame = (struct dcp_m4_frame) {
 		.dva = dva, .backing_size = mapped, .width = width, .height = height,
 		.stride = pitch, .format = alpha ? DCP_M4_ARGB8888 : DCP_M4_XRGB8888,
+		.interchange = modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+		.dst_y = dst_y,
 	};
-	if (dcp_m4_direct_extent(dva, mapped, (u64)pitch * height))
+	if (dcp_m4_frame_size(frame, &needed))
+		return -EINVAL;
+	if (dcp_m4_direct_extent(dva, mapped, needed))
 		return -ERANGE;
-	return dcp_m4_frame_check(frame);
+	return dcp_m4_frame_check_on(frame, panel_w, panel_h);
 }
 
-/* Exact single-layer fixture, not an ABI for tiled or compressed surfaces. */
+static inline int dcp_m4_direct_frame_at_mod(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					     u32 width, u32 height, u32 pitch, bool alpha,
+					     u64 modifier, u32 dst_y)
+{
+	if (!dcp_m4_panel)
+		return -ENODEV;
+	return dcp_m4_direct_frame_on(frame, dva, mapped, width, height, pitch, alpha,
+				      modifier, dst_y, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
+}
+
+static inline int dcp_m4_direct_frame_at(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					 u32 width, u32 height, u32 pitch, bool alpha,
+					 u32 dst_y)
+{
+	return dcp_m4_direct_frame_at_mod(frame, dva, mapped, width, height, pitch, alpha,
+					  DRM_FORMAT_MOD_LINEAR, dst_y);
+}
+
+/* A full-panel client framebuffer. */
+static inline int dcp_m4_direct_frame(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+				      u32 width, u32 height, u32 pitch, bool alpha)
+{
+	return dcp_m4_direct_frame_at(frame, dva, mapped, width, height, pitch, alpha, 0);
+}
+
+/* A surface's primaries: those of the panel, Display P3 with a D65 white. */
+#define DCP_M4_SURFACE_COLORSPACE	0x14
+
+/* Single-layer surface record (struct dcp_surface + 47-byte tail = 0x22c). */
 static inline void dcp_m4_surface_encode(u8 *surface, const struct dcp_m4_frame *frame)
 {
-	u32 size = frame->stride * frame->height;
+	struct dcp_m4_ix_layout ix;
+	u32 plane_stride, size;
 
 	memset(surface, 0, DCP_M4_SURFACE_SIZE);
+	if (frame->interchange) {
+		if (dcp_m4_interchange_layout(frame->width, frame->height, &ix))
+			return;
+		plane_stride = ix.row_stride;
+		size = ix.size;
+	} else {
+		plane_stride = frame->stride;
+		size = frame->stride * frame->height;
+	}
 	surface[2] = frame->format == DCP_M4_XRGB8888;
 	put_unaligned_le32(1, surface + 3);
 	put_unaligned_le32(1, surface + 7);
 	put_unaligned_le32(0x42475241, surface + 0x0b);
 	surface[0x13] = 13;
-	surface[0x14] = 12;
+	surface[DCP_M4_SURFACE_COLORSPACE] = 12;
 	put_unaligned_le32(frame->stride, surface + 0x15);
 	put_unaligned_le16(1, surface + 0x19);
 	surface[0x1b] = 1;
@@ -114,12 +287,31 @@ static inline void dcp_m4_surface_encode(u8 *surface, const struct dcp_m4_frame 
 	put_unaligned_le64(1, surface + 0x51);
 	put_unaligned_le32(frame->width, surface + 0x59);
 	put_unaligned_le32(frame->height, surface + 0x5d);
-	put_unaligned_le32(frame->stride, surface + 0x69);
+	put_unaligned_le32(plane_stride, surface + 0x69);
 	put_unaligned_le32(size, surface + 0x6d);
-	put_unaligned_le16(4, surface + 0x71);
-	surface[0x73] = 1;
-	surface[0x74] = 1;
-	put_unaligned_le64(1, surface + 0x149);
+	if (frame->interchange) {
+		put_unaligned_le16(DCP_M4_IX_TILE_BYTES, surface + 0x71);
+		surface[0x73] = DCP_M4_IX_TILE_W;
+		surface[0x74] = DCP_M4_IX_TILE_H;
+		surface[0x82] = DCP_M4_ADDR_FMT_INTERCHANGE_TILED;
+		put_unaligned_le64(1, surface + 0x149);
+		put_unaligned_le32(DCP_M4_IX_TILE_W, surface + 0x151);
+		put_unaligned_le32(DCP_M4_IX_TILE_H, surface + 0x155);
+		put_unaligned_le32(ix.meta_offset, surface + 0x159);
+		put_unaligned_le32(0, surface + 0x15d);
+		put_unaligned_le32(DCP_M4_IX_META_TILE_BYTES, surface + 0x161);
+		put_unaligned_le32(ix.tiles_w, surface + 0x165);
+		put_unaligned_le32(ix.tiles_h, surface + 0x169);
+		put_unaligned_le32(DCP_M4_COMPRESSION_INTERCHANGE, surface + 0x171);
+		put_unaligned_le32(DCP_M4_IX_TILE_BYTES, surface + 0x17c);
+		put_unaligned_le32(ix.row_stride, surface + 0x180);
+		put_unaligned_le64(1, surface + 0x1ed);
+	} else {
+		put_unaligned_le16(4, surface + 0x71);
+		surface[0x73] = 1;
+		surface[0x74] = 1;
+		put_unaligned_le64(1, surface + 0x149);
+	}
 }
 
 /* Encode an integer development brightness without floating-point operations. */
@@ -134,15 +326,21 @@ static inline u64 dcp_m4_nits_binary64(u32 nits)
 	return ((u64)(1023 + bit) << 52) | ((u64)(nits - (1U << bit)) << (52 - bit));
 }
 
+/* Largest external linear XRGB/ARGB scanout (5120x2880x4 = 56.25 MiB <= 64 MiB). */
+#define DCP_M4_EXT_MAX_WIDTH	5120U
+#define DCP_M4_EXT_MAX_HEIGHT	2880U
+
 /*
- * External outputs: any qualified size up to 3840x2160, same surface layout.
+ * External outputs: any qualified size up to 5120x2880, same surface layout.
  * The frame must already be described at its wire DVA in an owned mapping.
  */
 static inline int dcp_m4_frame_check_ext(const struct dcp_m4_frame *frame)
 {
 	u64 size = (u64)frame->stride * frame->height;
 
-	if (!frame->width || !frame->height || frame->width > 3840 || frame->height > 2160 ||
+	if (frame->interchange || !frame->width || !frame->height ||
+	    frame->width > DCP_M4_EXT_MAX_WIDTH || frame->height > DCP_M4_EXT_MAX_HEIGHT ||
+	    frame->dst_y ||
 	    frame->stride < frame->width * 4 || frame->stride % 64 ||
 	    !size || size > 0xffffffffULL || frame->backing_size < size ||
 	    !frame->dva || frame->dva % 0x4000 || frame->dva >= (1ULL << 42) ||
@@ -175,7 +373,8 @@ static inline int dcp_m4_upper_check_on(const struct dcp_m4_upper *u, u32 width,
 		return 0;
 	size = (u64)f->stride * f->height;
 	/* Firmware rejects (or crashes on) visible surfaces below 32x32. */
-	if (f->width < 32 || f->height < 32 || f->width > 256 || f->height > 256 ||
+	if (f->interchange || f->width < 32 || f->height < 32 ||
+	    f->width > 256 || f->height > 256 ||
 	    f->stride < f->width * 4 || f->stride % 64 || f->backing_size < size ||
 	    !f->dva || f->dva % 0x4000 || f->dva >= (1ULL << 42) ||
 	    f->format != DCP_M4_ARGB8888 || f->width > width || f->height > height ||
@@ -186,6 +385,8 @@ static inline int dcp_m4_upper_check_on(const struct dcp_m4_upper *u, u32 width,
 
 static inline int dcp_m4_upper_check(const struct dcp_m4_upper *u)
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_upper_check_on(u, DCP_M4_PANEL_WIDTH, DCP_M4_PANEL_HEIGHT);
 }
 
@@ -207,7 +408,10 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	u8 *data = output;
 	u32 mask = 0;
 
-	if (length != DCP_M4_SWAP_SIZE || !swap_id || (brightness_change && nits > 500) ||
+	if (!dcp_m4_abi)
+		return -ENODEV;
+	if (length != DCP_M4_SWAP_SIZE || !swap_id ||
+	    (brightness_change && (!dcp_m4_panel || nits > dcp_m4_panel->brightness_max)) ||
 	    (!primary && !upper) || (keep & ~0xeU))
 		return -EINVAL;
 	if (primary && frame && check(frame))
@@ -222,24 +426,26 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	put_unaligned_le32(swap_id, data + 0x98);
 	put_unaligned_le32(mask, data + 0x14c);
 	put_unaligned_le32(mask, data + 0x150);
-	put_unaligned_le32(primary && !frame ? dcp_m4_pf->disabled_color : 0xff000000,
+	put_unaligned_le32(primary && !frame ? dcp_m4_abi->disabled_color : 0xff000000,
 			   data + 0x154);
-	memset(data + dcp_m4_pf->swap_nullable, 1, 10);
-	data[dcp_m4_pf->swap_tail] = 1;
-	data[dcp_m4_pf->swap_tail + 1] = 1;
+	memset(data + dcp_m4_abi->swap_nullable, 1, 10);
+	data[dcp_m4_abi->swap_tail] = 1;
+	data[dcp_m4_abi->swap_tail + 1] = 1;
 	if (brightness_change) {
 		data[0x354] = 1;
-		put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_pf->swap_nits);
+		put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_abi->swap_nits);
 	}
 	if (primary && frame) {
 		put_unaligned_le32(1, data + 0x9c);
 		put_unaligned_le32(frame->width, data + 0xb4);
 		put_unaligned_le32(frame->height, data + 0xb8);
+		/* Destination x, y, w, h: below the notch for a notch-free frame. */
+		put_unaligned_le32(frame->dst_y, data + 0x110);
 		put_unaligned_le32(frame->width, data + 0x114);
 		put_unaligned_le32(frame->height, data + 0x118);
-		dcp_m4_surface_encode(data + dcp_m4_pf->swap_surface, frame);
-		put_unaligned_le64(frame->dva, data + dcp_m4_pf->swap_dva);
-		data[dcp_m4_pf->swap_nullable] = 0;
+		dcp_m4_surface_encode(data + dcp_m4_abi->swap_surface, frame);
+		put_unaligned_le64(frame->dva, data + dcp_m4_abi->swap_dva);
+		data[dcp_m4_abi->swap_nullable] = 0;
 	}
 	if (upper && upper->frame) {
 		const struct dcp_m4_frame *f = upper->frame;
@@ -254,9 +460,9 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 		put_unaligned_le32(upper->y, data + 0x10c + 16 * i + 4);
 		put_unaligned_le32(f->width, data + 0x10c + 16 * i + 8);
 		put_unaligned_le32(f->height, data + 0x10c + 16 * i + 12);
-		dcp_m4_surface_encode(data + dcp_m4_pf->swap_surface + DCP_M4_SURFACE_SIZE * i, f);
-		put_unaligned_le64(f->dva, data + dcp_m4_pf->swap_dva + 8 * i);
-		data[dcp_m4_pf->swap_nullable + i] = 0;
+		dcp_m4_surface_encode(data + dcp_m4_abi->swap_surface + DCP_M4_SURFACE_SIZE * i, f);
+		put_unaligned_le64(f->dva, data + dcp_m4_abi->swap_dva + 8 * i);
+		data[dcp_m4_abi->swap_nullable + i] = 0;
 	}
 	return 0;
 }
@@ -268,6 +474,8 @@ static inline int dcp_m4_swap_encode_full(void *output, size_t length, u32 swap_
 					  bool brightness_change, u32 nits,
 					  int (*check)(const struct dcp_m4_frame *frame))
 {
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	return dcp_m4_swap_encode_on(output, length, swap_id, primary, frame, upper, keep,
 				     brightness_change, nits, check, DCP_M4_PANEL_WIDTH,
 				     DCP_M4_PANEL_HEIGHT);
@@ -285,8 +493,24 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
 {
 	u8 *data = output;
 
-	put_unaligned_le32(intent, data + dcp_m4_pf->swap_intent);
+	put_unaligned_le32(intent, data + dcp_m4_abi->swap_intent);
 	put_unaligned_le32(surface_id, data + 0x9c);
+}
+
+/*
+ * Give the surfaces of an encoded swap (surface 0 if it presents @primary, and
+ * @upper's) other primaries than the panel's.
+ */
+static inline void dcp_m4_swap_set_colorspace(void *output, bool primary,
+					      const struct dcp_m4_upper *upper, u8 colorspace)
+{
+	u8 *surfaces = (u8 *)output + dcp_m4_abi->swap_surface;
+
+	if (primary)
+		surfaces[DCP_M4_SURFACE_COLORSPACE] = colorspace;
+	if (upper && upper->frame)
+		surfaces[DCP_M4_SURFACE_SIZE * upper->index + DCP_M4_SURFACE_COLORSPACE] =
+			colorspace;
 }
 
 /*
@@ -302,6 +526,30 @@ static inline void dcp_m4_swap_set_deadline(void *output, u64 deadline)
 	put_unaligned_le64(deadline, data + 0x0);
 	put_unaligned_le64(deadline, data + 0x8);
 	put_unaligned_le64(deadline, data + 0x30);
+}
+
+/*
+ * Retarget surface 0 of an encoded external swap to a horizontal tile
+ * [src_x, src_x + tile_w) x [0, height) scanned onto [0, tile_w) x [0, height)
+ * of a dual-pipe merged output, keeping the full-frame surface descriptor.
+ */
+static inline int dcp_m4_swap_set_tile(void *output, size_t length, u32 full_width,
+				       u32 src_x, u32 tile_w, u32 height)
+{
+	u8 *data = output;
+
+	if (!output || length < 0x11c || !tile_w || !height ||
+	    tile_w > full_width || src_x > full_width - tile_w)
+		return -EINVAL;
+	put_unaligned_le32(src_x, data + 0xac);
+	put_unaligned_le32(0, data + 0xb0);
+	put_unaligned_le32(tile_w, data + 0xb4);
+	put_unaligned_le32(height, data + 0xb8);
+	put_unaligned_le32(0, data + 0x10c);
+	put_unaligned_le32(0, data + 0x110);
+	put_unaligned_le32(tile_w, data + 0x114);
+	put_unaligned_le32(height, data + 0x118);
+	return 0;
 }
 
 static inline int dcp_m4_swap_encode_checked(void *output, size_t length, u32 swap_id,
@@ -347,7 +595,7 @@ static inline int dcp_m4_swap_submit_reply(const void *input, size_t size)
 
 static inline int dcp_m4_swap_complete(const void *input, size_t size, u32 pending_id)
 {
-	if (size != dcp_m4_pf->done_size)
+	if (!dcp_m4_abi || size != dcp_m4_abi->done_size)
 		return -EMSGSIZE;
 	return pending_id && get_unaligned_le32(input) == pending_id ? 0 : -EPROTO;
 }

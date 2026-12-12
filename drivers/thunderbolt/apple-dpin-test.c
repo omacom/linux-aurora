@@ -2,7 +2,6 @@
 /* Trace oracle transcribed from the worker at a3828b73e0ef. */
 #include <kunit/test.h>
 #include <linux/errno.h>
-#include <linux/of.h>
 
 #include "apple-dpin-platform.h"
 #include "apple-dpin-state.h"
@@ -340,45 +339,56 @@ static void apple_dpin_readiness_budgets(struct kunit *test)
 static void apple_dpin_qualification_profiles(struct kunit *test)
 {
 	const struct {
-		const char *soc;
 		const struct apple_dpin_policy *hw;
 		bool routes;
 		const struct apple_dpin_policy *expected;
 	} cases[] = {
-		{ "apple,t8103", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6000", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6001", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6002", &apple_dpin_m1, true, &apple_dpin_disabled },
-		{ "apple,t8112", &apple_dpin_m1, true, &apple_dpin_m1 },
-		{ "apple,t8112", &apple_dpin_m1, false, &apple_dpin_m1 },
-		{ "apple,t6020", &apple_dpin_m2, true, &apple_dpin_m2 },
-		{ "apple,t6021", &apple_dpin_m2, true, &apple_dpin_m2 },
-		{ "apple,t6020", &apple_dpin_m2, false, &apple_dpin_disabled },
-		{ "apple,t6021", &apple_dpin_m2, false, &apple_dpin_disabled },
-		{ "apple,t6022", &apple_dpin_m2, true, &apple_dpin_disabled },
-		{ "apple,t6030", &apple_dpin_m3, true, &apple_dpin_m3 },
-		{ "apple,t6031", &apple_dpin_m3, true, &apple_dpin_disabled },
-		{ "apple,t8132", &apple_dpin_m4, true, &apple_dpin_m4 },
-		{ "apple,t8132", &apple_dpin_m4, false, &apple_dpin_m4 },
-		{ "apple,t6050", &apple_dpin_m5, true, &apple_dpin_m5 },
-		{ "apple,t6050", &apple_dpin_m5, false, &apple_dpin_m5 },
-		{ "apple,unknown", &apple_dpin_m1, true, &apple_dpin_disabled },
+		/* t8103, t8112, t600x: single-stream flow, wiring not needed */
+		{ &apple_dpin_m1, false, &apple_dpin_m1 },
+		{ &apple_dpin_m1, true, &apple_dpin_m1 },
+		{ &apple_dpin_m1_shared_rate, false, &apple_dpin_m1_shared_rate },
+		{ &apple_dpin_m1_shared_rate, true, &apple_dpin_m1_shared_rate },
+		/* t602x: two streams paired with two pipelines need both wired */
+		{ &apple_dpin_m2, true, &apple_dpin_m2 },
+		{ &apple_dpin_m2, false, &apple_dpin_disabled },
+		/* t6030, t8122 */
+		{ &apple_dpin_m3, true, &apple_dpin_m3 },
+		{ &apple_dpin_m3, false, &apple_dpin_m3 },
+		{ &apple_dpin_m4, false, &apple_dpin_m4 },
+		{ &apple_dpin_m5, true, &apple_dpin_m5 },
+		/* a router whose DP IN is not known to work */
+		{ &apple_dpin_disabled, true, &apple_dpin_disabled },
 	};
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].soc,
-			.length = strlen(cases[i].soc) + 1,
-		};
-		struct device_node root = { .properties = &compatible };
-		const struct apple_dpin_policy *policy;
-
-		policy = apple_dpin_policy_select(cases[i].hw, &root, cases[i].routes);
-		KUNIT_EXPECT_PTR_EQ(test, policy, cases[i].expected);
-	}
-	KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(&apple_dpin_m1, NULL, true),
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(cases[i].hw,
+								   cases[i].routes),
+				    cases[i].expected);
+	KUNIT_EXPECT_PTR_EQ(test, apple_dpin_policy_select(NULL, true),
 			    &apple_dpin_disabled);
+}
+
+/*
+ * M1 Pro/Max (T600x): the M1 policy in every field but the host policy,
+ * which adds one link rate for both DP IN streams.
+ */
+static void apple_dpin_m1_shared_rate_policy(struct kunit *test)
+{
+	const struct apple_dpin_policy *p = &apple_dpin_m1_shared_rate;
+	const struct apple_dpin_policy *m1 = &apple_dpin_m1;
+
+	KUNIT_EXPECT_EQ(test, p->flow, m1->flow);
+	KUNIT_EXPECT_EQ(test, p->capacity_retry, m1->capacity_retry);
+	KUNIT_EXPECT_EQ(test, p->setup_irqs, m1->setup_irqs);
+	KUNIT_EXPECT_EQ(test, p->t602x_handshake, m1->t602x_handshake);
+	KUNIT_EXPECT_EQ(test, p->defer_new_bringup, m1->defer_new_bringup);
+	KUNIT_EXPECT_EQ(test, p->lazy_idle, m1->lazy_idle);
+	KUNIT_EXPECT_EQ(test, p->settle_ms, m1->settle_ms);
+	KUNIT_EXPECT_EQ(test, p->host_policy, m1->host_policy | TB_HOST_DP_SHARED_RATE);
+	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, true), APPLE_DPIN_CHANGED);
+	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, false), APPLE_DPIN_DISABLED);
+	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, false, true), APPLE_DPIN_DISABLED);
 }
 
 /*
@@ -400,10 +410,84 @@ static void apple_dpin_m4_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, true), APPLE_DPIN_CHANGED);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, true, false), APPLE_DPIN_DISABLED);
 	KUNIT_EXPECT_EQ(test, apple_dpin_hooks(p, false, true), APPLE_DPIN_DISABLED);
-	/* No other Apple host shares one rate. */
+	/* Of the other Apple hosts, only M1 Pro/Max shares one rate. */
+	KUNIT_EXPECT_TRUE(test, apple_dpin_m1_shared_rate.host_policy & TB_HOST_DP_SHARED_RATE);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_m5.host_policy & TB_HOST_DP_SHARED_RATE);
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m3.host_policy & TB_HOST_DP_SHARED_RATE);
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m2.host_policy & TB_HOST_DP_SHARED_RATE);
 	KUNIT_EXPECT_FALSE(test, apple_dpin_m1.host_policy & TB_HOST_DP_SHARED_RATE);
+}
+
+/*
+ * M4: the connection manager may retire a request for a re-link only while
+ * it waits for a display pipeline with no attempt to hand it to a display
+ * admitted (apple_dpin_retirable()). A pipeline retry admitted for it keeps
+ * it, and DCP's Activate meets its binding; retired between two attempts,
+ * the next retry admits none. A replaced request has nothing left, a handed
+ * one is never retirable, and a refused call says which case it met.
+ */
+static void apple_dpin_m4_retire_waiting(struct kunit *test)
+{
+	const struct apple_dpin_policy *p = &apple_dpin_m4;
+	struct apple_dpin_tokens t = {};
+	struct apple_dpin_state s = {};
+
+	/* Tunnel 1: the first attempt is admitted, then refused a pipeline */
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 1, true));
+	apple_dpin_step(&s, p, APPLE_DPIN_UP, false, 0);
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_WORK, false, 0),
+			APPLE_DPIN_ATTACH);
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_admit(&t, 1));
+	apple_dpin_step(&s, p, APPLE_DPIN_ADMITTED, true, 0);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_retirable(&s, &t, p, 1));
+	apple_dpin_token_revoke(&t, 1);
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_RESULT, true, -EBUSY),
+			APPLE_DPIN_FIRST_WAIT | APPLE_DPIN_ARM_RETRY);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_awaits_display(&s, p));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_retirable(&s, &t, p, 1));
+
+	/* The retry: retirable until admitted, not while its attempt runs */
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_RETRY, true, 0),
+			APPLE_DPIN_QUEUE);
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_WORK, true, 0),
+			APPLE_DPIN_ATTACH);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_retirable(&s, &t, p, 1));
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_admit(&t, 1));
+	apple_dpin_step(&s, p, APPLE_DPIN_ADMITTED, true, 0);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_awaits_display(&s, p));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_retirable(&s, &t, p, 1));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_token_access(&t, 1));
+
+	/* Refused again: nothing in flight */
+	apple_dpin_token_revoke(&t, 1);
+	apple_dpin_step(&s, p, APPLE_DPIN_RESULT, true, -EBUSY);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_retirable(&s, &t, p, 1));
+	KUNIT_EXPECT_STREQ(test, apple_dpin_stale_binding(&t, 1), "not admitted");
+
+	/* Retired for the re-link: the next retry admits no attempt */
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 1, false));
+	apple_dpin_step(&s, p, APPLE_DPIN_DOWN, true, 0);
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_RETRY, true, 0), 0U);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_token_admit(&t, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_token_access(&t, 1));
+	KUNIT_EXPECT_TRUE(test, apple_dpin_retirable(&s, &t, p, 1));
+	KUNIT_EXPECT_STREQ(test, apple_dpin_stale_binding(&t, 1), "retired");
+	apple_dpin_step(&s, p, APPLE_DPIN_WORK, true, 0);
+	apple_dpin_step(&s, p, APPLE_DPIN_DROPPED, false, 0);
+
+	/* Tunnel 2, the re-link: tunnel 1 has nothing left, 2 is handed */
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_request(&t, 2, true));
+	apple_dpin_step(&s, p, APPLE_DPIN_UP, false, 0);
+	KUNIT_EXPECT_TRUE(test, apple_dpin_retirable(&s, &t, p, 1));
+	KUNIT_EXPECT_STREQ(test, apple_dpin_stale_binding(&t, 1), "replaced");
+	KUNIT_EXPECT_EQ(test, apple_dpin_step(&s, p, APPLE_DPIN_WORK, false, 0),
+			APPLE_DPIN_ATTACH);
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_admit(&t, 2));
+	apple_dpin_step(&s, p, APPLE_DPIN_ADMITTED, true, 0);
+	KUNIT_ASSERT_TRUE(test, apple_dpin_token_complete(&t, 2));
+	apple_dpin_step(&s, p, APPLE_DPIN_RESULT, true, 0);
+	KUNIT_EXPECT_FALSE(test, apple_dpin_awaits_display(&s, p));
+	KUNIT_EXPECT_FALSE(test, apple_dpin_retirable(&s, &t, p, 2));
 }
 
 static void apple_dpin_all_policy_fields(struct kunit *test)
@@ -1220,7 +1304,9 @@ static struct kunit_case apple_dpin_cases[] = {
 	KUNIT_CASE(apple_dpin_readiness_budgets),
 	KUNIT_CASE(apple_dpin_qualification_profiles),
 	KUNIT_CASE(apple_dpin_all_policy_fields),
+	KUNIT_CASE(apple_dpin_m1_shared_rate_policy),
 	KUNIT_CASE(apple_dpin_m4_policy),
+	KUNIT_CASE(apple_dpin_m4_retire_waiting),
 	KUNIT_CASE(apple_dpin_policy_independent_of_hooks),
 	{},
 };

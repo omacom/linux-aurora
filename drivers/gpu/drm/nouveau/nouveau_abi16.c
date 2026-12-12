@@ -172,7 +172,11 @@ static void
 nouveau_abi16_chan_fini(struct nouveau_abi16 *abi16,
 			struct nouveau_abi16_chan *chan)
 {
+	struct nvkm_fb *fb = nvxx_fb(abi16->cli->drm);
 	struct nouveau_abi16_ntfy *ntfy, *temp;
+
+	if (fb)
+		nvkm_ram_fb_active_get(fb->ram);
 
 	/* Cancel all jobs from the entity's queue. */
 	if (chan->sched)
@@ -203,6 +207,9 @@ nouveau_abi16_chan_fini(struct nouveau_abi16 *abi16,
 		nvif_object_dtor(&chan->ce);
 		nouveau_channel_del(&chan->chan);
 	}
+
+	if (fb)
+		nvkm_ram_fb_active_put(fb->ram);
 
 	list_del(&chan->head);
 	kfree(chan);
@@ -436,9 +443,19 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
 	INIT_LIST_HEAD(&chan->notifiers);
 	list_add(&chan->head, &abi16->channels);
 
+	/*
+	 * Pin FB active across userspace FIFO channel allocation so idle
+	 * MCLK park (PFIFO_FB_IFACE disable / FB_PAUSE) never collides with
+	 * VRAM instance memory setup or PFIFO runlist commit.
+	 */
+	if (nvxx_fb(drm))
+		nvkm_ram_fb_active_get(nvxx_fb(drm)->ram);
+
 	/* create channel object and initialise dma and fence management */
 	ret = nouveau_channel_new(cli, false, runm, init->fb_ctxdma_handle,
 				  init->tt_ctxdma_handle, &chan->chan);
+	if (nvxx_fb(drm))
+		nvkm_ram_fb_active_put(nvxx_fb(drm)->ram);
 	if (ret)
 		goto done;
 

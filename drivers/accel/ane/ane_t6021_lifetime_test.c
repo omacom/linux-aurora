@@ -465,6 +465,58 @@ static void progtab_failed_unload_holds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->gen, 1U);
 }
 
+/* A program a file still references goes HELD (failed eviction for room, or
+ * a LOAD or CREATE_PROCESS acked without an ID). The file keeps its
+ * reference: compacting keeps it, closing drops it without freeing the
+ * sections, and the next verified restart frees the slot.
+ */
+static void progtab_held_ref_dropped_at_close_test(struct kunit *test)
+{
+	struct fake_fw fw = {};
+	struct ane_t6021_progtab *t = new_table(test, &fw);
+	struct ane_t6021_fdprogs *a = new_fd(test), *b = new_fd(test);
+	struct ane_t6021_progtab_stats st;
+	struct ane_t6021_prog *p, *q;
+
+	p = open_run(test, t, &fw, a, 40);
+	fw.fail_unload = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_evict(t, p, &fake_ops, &fw),
+			-ETIMEDOUT);
+	fw.fail_unload = 0;
+	KUNIT_ASSERT_EQ(test, p->state, ANE_T6021_PROG_HELD);
+	KUNIT_EXPECT_EQ(test, p->users, 1U);
+	KUNIT_EXPECT_NULL(test, ane_t6021_progtab_by_id(t, 1040));
+	KUNIT_EXPECT_PTR_EQ(test, ane_t6021_progtab_ref_by_id(t, 1040), p);
+	ane_t6021_fdprogs_compact(t, a);
+	KUNIT_EXPECT_TRUE(test, ane_t6021_fdprogs_has(a, 1040));
+
+	/* HELD and not resident: a LOAD acked without an ID. */
+	q = open_run(test, t, &fw, b, 41);
+	q->state = ANE_T6021_PROG_HELD;
+	q->resident = false;
+
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_fd_close(t, a, &fake_ops, &fw), 1U);
+	KUNIT_EXPECT_EQ(test, ane_t6021_progtab_fd_close(t, b, &fake_ops, &fw), 1U);
+	KUNIT_EXPECT_EQ(test, p->users, 0U);
+	KUNIT_EXPECT_EQ(test, q->users, 0U);
+	KUNIT_EXPECT_EQ(test, p->state, ANE_T6021_PROG_HELD);
+	KUNIT_EXPECT_EQ(test, q->state, ANE_T6021_PROG_HELD);
+	/* The firmware may still read the sections: nothing is released. */
+	KUNIT_EXPECT_EQ(test, fw.releases, 0U);
+	KUNIT_EXPECT_EQ(test, fw.sec_refs, 4);
+
+	/* The restart frees both instead of bringing them back LIVE. */
+	KUNIT_ASSERT_EQ(test, fake_restart(&fw), 0);
+	KUNIT_EXPECT_EQ(test, p->state, ANE_T6021_PROG_FREE);
+	KUNIT_EXPECT_EQ(test, q->state, ANE_T6021_PROG_FREE);
+	KUNIT_EXPECT_EQ(test, fw.releases, 2U);
+	KUNIT_EXPECT_EQ(test, fw.sec_refs, 0);
+	KUNIT_EXPECT_EQ(test, t->hi, 0U);
+	ane_t6021_progtab_count(t, &st);
+	KUNIT_EXPECT_EQ(test, st.live, 0U);
+	KUNIT_EXPECT_EQ(test, st.held, 0U);
+}
+
 static void progtab_load_failure_test(struct kunit *test)
 {
 	struct fake_fw fw = {};
@@ -973,6 +1025,7 @@ static struct kunit_case lifetime_cases[] = {
 	KUNIT_CASE(progtab_shared_unload_test),
 	KUNIT_CASE(multitask_unloaded_at_close_test),
 	KUNIT_CASE(progtab_failed_unload_holds_test),
+	KUNIT_CASE(progtab_held_ref_dropped_at_close_test),
 	KUNIT_CASE(progtab_load_failure_test),
 	KUNIT_CASE(progtab_restart_keeps_ids_test),
 	KUNIT_CASE(budget_eviction_order_test),

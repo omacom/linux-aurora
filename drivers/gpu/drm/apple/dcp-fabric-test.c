@@ -8,6 +8,7 @@
 
 #include "dcp-fabric-core.h"
 #include "dcp-fabric-effects.h"
+#include "dcp-hdmi.h"
 #include "dcp-fabric-session.h"
 #include "dcp-relink.h"
 
@@ -609,6 +610,21 @@ static void fabric_unbound_and_mask_test(struct kunit *test)
 			(u32)(BIT(1) | BIT(2)));
 }
 
+static void fabric_dock_primary_mask_test(struct kunit *test)
+{
+	/* J414c: the hybrid is CRTC 4, the second tunnel can use only CRTC 1. */
+	u32 candidates = GENMASK(4, 1);
+
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), BIT(1)),
+			(u32)GENMASK(4, 2));
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(1), BIT(1)),
+			candidates);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), 0),
+			candidates);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), BIT(1) | BIT(2)),
+			candidates);
+}
+
 static void fabric_follow_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -986,6 +1002,8 @@ static const struct fabric_wiring_case wiring_cases[] = {
 	{ "M1_base", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M1_pro_j314_two_candidates", false, false, false, 2, false,
 	  DCP_FABRIC_SINGLE_STREAM, false },
+	{ "M1_pro_j314_j316_dual_named", true, true, false, 2, false,
+	  DCP_FABRIC_DUAL_NAMED, false },
 	{ "M1_ultra", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M2_base", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M2_desktop", false, false, false, 1, true, DCP_FABRIC_SINGLE_STREAM, false },
@@ -1956,17 +1974,29 @@ static void fabric_t6030_dual_policy_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, fabric_tunnel(&f.f, 0, 1), 0);
 	KUNIT_EXPECT_PTR_EQ(test, f.f.port[0].owner[1], &f.f.route[0][0]);
 	/* Both encoders expose candidates, then narrow to the actual owner. */
-	mask = dcp_fabric_port_crtc_mask(true, false, false, 0, BIT(1));
-	mask = dcp_fabric_port_crtc_mask(true, false, true, mask, BIT(2));
+	mask = dcp_fabric_port_crtc_mask(true, false, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
 	KUNIT_EXPECT_EQ(test, dcp_fabric_connector_mask(false, true, true, 1, mask), (u32)BIT(1));
 	KUNIT_EXPECT_EQ(test, dcp_fabric_connector_mask(false, true, true, 2, mask), (u32)BIT(2));
 	/* Ordered M2 secondary connectors retain the Type-C-only processor. */
-	mask = dcp_fabric_port_crtc_mask(true, true, false, 0, BIT(1));
-	mask = dcp_fabric_port_crtc_mask(true, true, true, mask, BIT(2));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)BIT(2));
-	mask = dcp_fabric_port_crtc_mask(false, true, false, mask, BIT(1));
+	mask = dcp_fabric_port_crtc_mask(false, true, BIT(1) | BIT(2), BIT(2), ~0U);
 	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
+	/* Every Type-C-only pipeline the second stream reaches, and only those. */
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2) | BIT(3),
+					 BIT(2) | BIT(3), ~0U);
+	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(2) | BIT(3)));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(1) | BIT(2), ~0U);
+	KUNIT_EXPECT_EQ(test, mask, (u32)(BIT(1) | BIT(2)));
+	mask = dcp_fabric_port_crtc_mask(true, true, BIT(1) | BIT(2), BIT(1) | BIT(2), BIT(2));
+	KUNIT_EXPECT_EQ(test, mask, (u32)BIT(2));
+	/* None reached: the Type-C-only set; none Type-C only leaves it none. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_port_crtc_mask(true, true, BIT(1), BIT(1), 0),
+			(u32)BIT(1));
+	KUNIT_EXPECT_EQ(test, dcp_fabric_port_crtc_mask(true, true, BIT(1), 0, ~0U), 0U);
+	/* Routed, a connector is offered the CRTC driving it alone. */
+	KUNIT_EXPECT_EQ(test, dcp_fabric_routed_crtc_mask(2), (u32)BIT(2));
 }
 
 static void fabric_t6030_clock_header_parity_test(struct kunit *test)
@@ -2113,6 +2143,28 @@ static void fabric_per_dpin_slot_test(struct kunit *test)
 	port.owner[0] = &route[0];
 	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_slot(&port, 2, true), -EBUSY);
 	KUNIT_EXPECT_EQ(test, dcp_fabric_tunnel_slot(&port, 3, true), -EBUSY);
+}
+
+/* A pipeline whose services are gone never takes a direct DP-alt stream. */
+static void fabric_direct_services_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	/* Pipeline 1 would win, also as the port's last one. */
+	fabric_init(&f, false);
+	f.port[0].preferred = &f.route[0][1];
+	f.pipeline[1].services_ready = false;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    &f.route[0][0]);
+	/* Its peer drives another display: the stream waits. */
+	f.pipeline[0].owned = true;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_fabric_free_route(&f.port[0], &f.policy),
+			    NULL);
+	/* A modeset does not move the stream there either. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][0], &f.route[0][1],
+					  NULL, NULL, false, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
 }
 
 /* A tunnel-only route never takes a direct DP-alt stream. */
@@ -2559,6 +2611,393 @@ static void relink_stamp_test(struct kunit *test)
 }
 
 /*
+ * A sink dropped long after link-up with HPD still high is handled as
+ * unplugged (preserving TV-standby behavior) and gets a bounded backoff
+ * sequence of recovery probes (2 s, 4 s, 8 s) before stopping.
+ */
+static void relink_dropped_auto_probe_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	struct dcp_relink_state s;
+
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 5, relink_ms(t, DCP_RELINK_LINKUP_MS + 5000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_FALSE(test, s.active);
+
+	/* Bounded auto-probes: 2 s, 4 s, 8 s, then stop. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_drop_schedule(&s, 5,
+						   relink_ms(t, DCP_RELINK_LINKUP_MS + 5000),
+						   &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 2000U);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+
+	/* Probe 1 advances generation via recover_irq; sink still absent. */
+	dcp_relink_probe_reattach(&s, 6);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_probe_end(&s, relink_ms(t, DCP_RELINK_LINKUP_MS + 7000),
+					       &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 4000U);
+
+	/* Probe 2 advances generation; sink still absent. */
+	dcp_relink_probe_reattach(&s, 7);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_probe_end(&s, relink_ms(t, DCP_RELINK_LINKUP_MS + 11000),
+					       &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 8000U);
+
+	/* Probe 3 finishes the automatic budget; no 4th auto-probe is queued. */
+	dcp_relink_probe_reattach(&s, 8);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_probe_end(&s, relink_ms(t, DCP_RELINK_LINKUP_MS + 19000),
+						&delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_EQ(test, s.generation, 8ULL);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_drop_schedule(&s, 8,
+						    relink_ms(t, DCP_RELINK_LINKUP_MS + 30000),
+						    &delay_ms));
+}
+
+/*
+ * After a late drop and exhausted auto-probes (e.g. a DP KVM switched away
+ * for hours with HPD held high), a forced DRM detect probe triggers recovery,
+ * respects the cooldown, and does not restart automatic retries.
+ */
+static void relink_dropped_forced_probe_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	struct dcp_relink_state s;
+
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 5, relink_ms(t, DCP_RELINK_LINKUP_MS + 5000)));
+	s.drop_probes = DCP_RELINK_DROP_PROBES;
+
+	/* Forced detect hours later probes immediately. */
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe(&s, 5, relink_ms(t, 3600000)));
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	/* Concurrent detect while probe runs is ignored. */
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 5, relink_ms(t, 3600500)));
+
+	/* Probe finds sink still absent: finishes without auto-retry. */
+	dcp_relink_probe_reattach(&s, 6);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 3600500),
+						      &delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+
+	/* Immediate second forced detect is rate-limited by cooldown. */
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 6, relink_ms(t, 3601000)));
+	/* After cooldown, forced detect probes again at the updated generation. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_probe(&s, 6,
+					   relink_ms(t, 3600000 + DCP_RELINK_PROBE_COOLDOWN_MS)));
+	dcp_relink_probe_reattach(&s, 7);
+	/*
+	 * Firmware reports the sink connected while a probe runs: clears
+	 * dropped, keeps ownership until the worker finishes.
+	 */
+	dcp_relink_link_up(&s, 7, relink_ms(t, 3603000));
+	dcp_relink_connected(&s, false);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 3603100),
+						      &delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 7, relink_ms(t, 3610000)));
+}
+
+/*
+ * Cancelling a queued dropped-sink probe before its worker runs clears
+ * probing so later HPD-high drops and forced detects recover; cancelling
+ * while a worker is already running preserves ownership until probe_end().
+ */
+static void relink_dropped_cancel_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	struct dcp_relink_state s;
+
+	/* Park / wake after cancelling a queued probe before worker start. */
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 5, relink_ms(t, DCP_RELINK_LINKUP_MS + 5000)));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_drop_schedule(&s, 5,
+						   relink_ms(t, DCP_RELINK_LINKUP_MS + 5000),
+						   &delay_ms));
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	dcp_relink_probe_cancel(&s, true);
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	dcp_relink_wake(&s, 6, relink_ms(t, 50000));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 6,
+					     relink_ms(t, 50000 + DCP_RELINK_LINKUP_MS + 1000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_drop_schedule(&s, 6,
+						   relink_ms(t,
+							     50000 + DCP_RELINK_LINKUP_MS + 1000),
+						   &delay_ms));
+
+	/* Re-attach after cancelling a queued probe before worker start. */
+	dcp_relink_probe_cancel(&s, true);
+	dcp_relink_attach(&s, 7);
+	dcp_relink_link_up(&s, 7, relink_ms(t, 90000));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 1000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_probe(&s, 7,
+					   relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 5000)));
+	KUNIT_EXPECT_TRUE(test, s.probing);
+
+	/* Cancel while worker is already running: preserve ownership, stop re-arm. */
+	dcp_relink_probe_cancel(&s, false);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 6000)));
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_probe_end(&s,
+						relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 6000),
+						&delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 7000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+}
+
+/* Real unplug/replug, DPMS wake, and disable clear dropped-sink tracking. */
+static void relink_dropped_clear_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_relink_state s;
+
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 5, relink_ms(t, DCP_RELINK_LINKUP_MS + 1000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+
+	/* New attachment generation clears dropped state. */
+	dcp_relink_attach(&s, 6);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 6, relink_ms(t, 60000)));
+
+	/* Disable clears dropped and probing state. */
+	dcp_relink_link_up(&s, 6, relink_ms(t, 70000));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 6,
+					     relink_ms(t, 70000 + DCP_RELINK_LINKUP_MS + 1)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	dcp_relink_enable(&s, false);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	dcp_relink_enable(&s, true);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 6, relink_ms(t, 120000)));
+}
+
+/* Stand-ins for the HDMI and Type-C connectors; only their identity counts. */
+static char hdmi_sink_obj, typec_sink_obj;
+#define HDMI_SINK ((struct apple_connector *)&hdmi_sink_obj)
+#define TYPEC_SINK ((struct apple_connector *)&typec_sink_obj)
+
+/* The DCP drives its HDMI display, attachment generation 4. */
+static const struct dcp_hdmi_attachment hdmi_on = { .sink = HDMI_SINK, .generation = 4 };
+
+/*
+ * J473 after DPMS on, in ms from dcp_poweron(): the converter's HPD falls at
+ * 590 and is back at 2205 (2706 debounced); DCP reports the display unplugged
+ * at 10730 and plugged again at 11236.
+ */
+static void hdmi_blink_open(struct dcp_hdmi_blink *b, unsigned long t)
+{
+	dcp_hdmi_blink_reset(b);
+	dcp_hdmi_blink_poweron(b, t);
+	dcp_hdmi_blink_hpd(b, false, relink_ms(t, 590));
+	dcp_hdmi_blink_hpd(b, true, relink_ms(t, 2706));
+}
+
+/* A blink shorter than the hold after power-on: no unplug is reported. */
+static void hdmi_blink_replug_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	/* HPD high one debounce later: keep holding. */
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_WAIT);
+	/* DCP's second unplug of the same bounce is the same hold. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11235), &hdmi_on));
+	/* Its replug ends it, once: the connector stayed connected. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11736), &hdmi_on),
+			DCP_HDMI_BLINK_NONE);
+	/* The window was used up: a later unplug is reported at once. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11800), &hdmi_on));
+}
+
+/* HPD that is low after the debounce interval: the unplug is reported. */
+static void hdmi_blink_unplug_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* HPD never came back after the power-on: nothing is held. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_poweron(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 590));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* Held, then unplugged for real: reported one debounce later. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0,
+						   relink_ms(t, 10730 + DCP_HDMI_HPD_DEBOUNCE_MS),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+
+	/* A failed HPD read cannot show the display is there. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, -EIO, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+
+	/* HPD high but DCP never plugs the display again: bounded by the hold. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1,
+						   relink_ms(t, 10730 + DCP_HDMI_HOLD_MS - 100),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_WAIT);
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1,
+						   relink_ms(t, 10730 + DCP_HDMI_HOLD_MS),
+						   &hdmi_on),
+			DCP_HDMI_BLINK_REPORT);
+}
+
+/* Outside the window after a power-on, DCP's unplugs are reported as before. */
+static void hdmi_blink_window_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* No power-on seen. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 590));
+	dcp_hdmi_blink_hpd(&b, true, relink_ms(t, 2706));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* A blink that starts the hold interval after the power-on or later. */
+	dcp_hdmi_blink_reset(&b);
+	dcp_hdmi_blink_poweron(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, DCP_HDMI_HOLD_MS));
+	dcp_hdmi_blink_hpd(&b, true, relink_ms(t, DCP_HDMI_HOLD_MS + 2000));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b,
+						       relink_ms(t, DCP_HDMI_HOLD_MS + 4000),
+						       &hdmi_on));
+
+	/* An unplug the hold interval after the blink ended. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b,
+						       relink_ms(t, 2706 + DCP_HDMI_HOLD_MS),
+						       &hdmi_on));
+
+	/* HPD fell again after the window opened: that one is real. */
+	hdmi_blink_open(&b, t);
+	dcp_hdmi_blink_hpd(&b, false, relink_ms(t, 12000));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 12100), &hdmi_on));
+
+	/* A later power-on keeps the window of the earlier blink open. */
+	hdmi_blink_open(&b, t);
+	dcp_hdmi_blink_poweron(&b, relink_ms(t, 5000));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+
+	/* Jiffies 0 still opens a window. */
+	hdmi_blink_open(&b, 0);
+	KUNIT_EXPECT_NE(test, b.poweron, 0UL);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(0, 10730), &hdmi_on));
+}
+
+/*
+ * A held unplug across a route handover: the HDMI display yields, a Type-C
+ * display takes the DCP. Neither the deferred check nor a later replug may
+ * touch the Type-C sink or end anything for it.
+ */
+static void hdmi_blink_handover_test(struct kunit *test)
+{
+	static const struct dcp_hdmi_attachment yielded = { };
+	static const struct dcp_hdmi_attachment typec = { .sink = TYPEC_SINK,
+							  .generation = 5 };
+	static const struct dcp_hdmi_attachment hdmi_again = { .sink = HDMI_SINK,
+							       .generation = 6 };
+	unsigned long t = 100000;
+	struct dcp_hdmi_blink b;
+
+	/* Held, then the HDMI display yields (no sink) and Type-C binds. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &yielded),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_EQ(test, b.held, 0UL);
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11730), &typec),
+			DCP_HDMI_BLINK_NONE);
+	/* The Type-C display's plug is its own, not the end of the hold. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+	/* Its unplug is reported at once: the window was the HDMI display's. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 12000), &typec));
+
+	/* Type-C binds straight away: the deferred check reports nothing. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11230), &typec),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+
+	/* The firmware's replug arrives after the handover: nothing retires. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &typec));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 1, relink_ms(t, 11230), &typec),
+			DCP_HDMI_BLINK_NONE);
+
+	/* HDMI back on a new attachment: the old hold does not carry over. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_again));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 11000), &hdmi_again));
+
+	/* The explicit drop on yield or rebind. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &hdmi_on));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_blink_drop(&b));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_drop(&b));
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_blink_check(&b, 0, relink_ms(t, 11230), &hdmi_on),
+			DCP_HDMI_BLINK_NONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_replug(&b, &hdmi_on));
+
+	/* No HDMI sink driven: nothing is held in the first place. */
+	hdmi_blink_open(&b, t);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_blink_unplug(&b, relink_ms(t, 10730), &yielded));
+}
+
+/*
  * T6050's limit on merged modes, on its four external engines (one of them an
  * unrouted peer): a display that needs a pair gets it alone and with one other
  * external display present, not with two, whichever order the three come in,
@@ -2661,12 +3100,21 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_budget_test),
 	KUNIT_CASE(relink_disabled_test),
 	KUNIT_CASE(relink_stamp_test),
+	KUNIT_CASE(relink_dropped_auto_probe_test),
+	KUNIT_CASE(relink_dropped_forced_probe_test),
+	KUNIT_CASE(relink_dropped_cancel_test),
+	KUNIT_CASE(relink_dropped_clear_test),
+	KUNIT_CASE(hdmi_blink_replug_test),
+	KUNIT_CASE(hdmi_blink_unplug_test),
+	KUNIT_CASE(hdmi_blink_window_test),
+	KUNIT_CASE(hdmi_blink_handover_test),
 	KUNIT_CASE(fabric_t6030_dual_policy_test),
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
+	KUNIT_CASE(fabric_direct_services_test),
 	KUNIT_CASE(fabric_tunnel_only_test),
 	KUNIT_CASE(fabric_tunnel_only_first_test),
 	KUNIT_CASE(fabric_reclaim_transaction_test),
@@ -2684,6 +3132,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_effect_failure_core_test),
 	KUNIT_CASE(fabric_deactivate_failure_test),
 	KUNIT_CASE(fabric_unbound_and_mask_test),
+	KUNIT_CASE(fabric_dock_primary_mask_test),
 	KUNIT_CASE(fabric_follow_test),
 	KUNIT_CASE(fabric_follow_arrival_test),
 	KUNIT_CASE(fabric_follow_recent_fixed),

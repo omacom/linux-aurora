@@ -19,6 +19,14 @@ enum dwc3_apple_state {
 	DWC3_APPLE_DEVICE, /* Cable connected, dwc3 in device mode */
 };
 
+enum dwc3_apple_sleep_phase {
+	DWC3_APPLE_SLEEP_IDLE,
+	DWC3_APPLE_SLEEP_PREPARING,
+	DWC3_APPLE_SLEEP_PREPARED,
+	DWC3_APPLE_SLEEP_FINISHING,
+	DWC3_APPLE_SLEEP_REMOVING,
+};
+
 /**
  * dwc3_apple_usb2_mode_before_reset() - USB2 PHY mode to select before dwc3 leaves reset
  * @target: the state the controller is brought up in
@@ -96,6 +104,36 @@ static inline enum dwc3_apple_state dwc3_apple_state_for_role(enum usb_role role
 	default:
 		return DWC3_APPLE_NO_CABLE;
 	}
+}
+
+/**
+ * dwc3_apple_sleep_can_cancel_start() - whether PM_SUSPEND_PREPARE may cancel
+ * a pending post-resume start work and keep the controller stopped
+ * @phase: current sleep epoch phase
+ * @shutting_down: controller shutdown is in progress
+ * @sleep_stopped: controller was stopped for the preceding sleep
+ * @core_busy: core is still active, exiting, or awaiting reset completion
+ * @finish_pending: in-place, tunnel, gadget-disconnect, or recovery finish owed
+ * @stop_busy: previous sleep's stop work is still pending or running
+ *
+ * A host stopped for deep sleep delays its restart by DWC3_APPLE_SLEEP_START_MS
+ * after PM_POST_SUSPEND. If a new suspend starts before that delayed work runs
+ * and no other finish or teardown work is owed, the notifier can cancel the
+ * pending delayed work non-blockingly and reuse the already-stopped state
+ * instead of refusing the suspend with -EBUSY.
+ *
+ * Return: true if cancelling sleep_start_work and keeping the controller
+ * stopped is safe, false otherwise.
+ */
+static inline bool dwc3_apple_sleep_can_cancel_start(enum dwc3_apple_sleep_phase phase,
+						     bool shutting_down,
+						     bool sleep_stopped,
+						     bool core_busy,
+						     bool finish_pending,
+						     bool stop_busy)
+{
+	return phase == DWC3_APPLE_SLEEP_FINISHING && !shutting_down &&
+	       sleep_stopped && !core_busy && !finish_pending && !stop_busy;
 }
 
 #endif /* __DWC3_APPLE_STATE_H */

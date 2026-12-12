@@ -81,13 +81,13 @@
 /arm-io/acio-phy-cpu3 0x38b148000 -> /soc@200000000/mailbox@38b148000
 /arm-io/acio-phy-cpu3/iop-aciophy3-nub - -> /soc@200000000/mailbox@38b148000
 /arm-io/aod2 - -> MISSING
-/arm-io/apciec0 0x1c50000000 -> MISSING
+/arm-io/apciec0 0x1c50000000 -> /pcie-tunnel-0/pcie@1c50000000
 /arm-io/apciec0/pcic0-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
-/arm-io/dart-apciec0 0x2a4000000 -> /soc/iommu@2a4000000
-/arm-io/dart-apciec0/mapper-apciec0-piodma - -> /soc/iommu@2a4000000
+/arm-io/dart-apciec0 0x2a4000000 -> /pcie-tunnel-0/iommu@2a4000000
+/arm-io/dart-apciec0/mapper-apciec0-piodma - -> /pcie-tunnel-0/iommu@2a4000000
 /arm-io/apciec0-piodma 0x2a4068000 -> /soc/dma-controller@2a4068000
-/arm-io/acio0 0x2a1f00000 -> MISSING
-/arm-io/dart-acio0 0x2a1a80000 -> MISSING
+/arm-io/acio0 0x2a1f00000 -> /soc@200000000/acio@2a1ac0000/nhi@f00000
+/arm-io/dart-acio0 0x2a1a80000 -> /soc@200000000/acio@2a1ac0000/iommu@a80000
 /arm-io/dart-acio0/mapper-acio0-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio0/mapper-acio0-tx-1 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio0/mapper-acio0-tx-2 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
@@ -112,15 +112,15 @@
 /arm-io/dart-acio0/mapper-acio0-rx-9 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio0/mapper-acio0-rx-10 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio0/mapper-acio0-rx-11 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
-/arm-io/acio-cpu0 0x2a1108000 -> MISSING
+/arm-io/acio-cpu0 0x2a1108000 -> /soc@200000000/mailbox@2a1108000
 /arm-io/acio-cpu0/iop-acio0-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
-/arm-io/apciec1 0x1c60000000 -> MISSING
+/arm-io/apciec1 0x1c60000000 -> /pcie-tunnel-1/pcie@1c60000000
 /arm-io/apciec1/pcic1-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
-/arm-io/dart-apciec1 0x2ac000000 -> /soc/iommu@2ac000000
-/arm-io/dart-apciec1/mapper-apciec1-piodma - -> /soc/iommu@2ac000000
+/arm-io/dart-apciec1 0x2ac000000 -> /pcie-tunnel-1/iommu@2ac000000
+/arm-io/dart-apciec1/mapper-apciec1-piodma - -> /pcie-tunnel-1/iommu@2ac000000
 /arm-io/apciec1-piodma 0x2ac068000 -> /soc/dma-controller@2ac068000
-/arm-io/acio1 0x2a9f00000 -> MISSING
-/arm-io/dart-acio1 0x2a9a80000 -> MISSING
+/arm-io/acio1 0x2a9f00000 -> /soc@200000000/acio@2a9ac0000/nhi@f00000
+/arm-io/dart-acio1 0x2a9a80000 -> /soc@200000000/acio@2a9ac0000/iommu@a80000
 /arm-io/dart-acio1/mapper-acio1-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio1/mapper-acio1-tx-1 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio1/mapper-acio1-tx-2 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
@@ -145,7 +145,7 @@
 /arm-io/dart-acio1/mapper-acio1-rx-9 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio1/mapper-acio1-rx-10 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
 /arm-io/dart-acio1/mapper-acio1-rx-11 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
-/arm-io/acio-cpu1 0x2a9108000 -> MISSING
+/arm-io/acio-cpu1 0x2a9108000 -> /soc@200000000/mailbox@2a9108000
 /arm-io/acio-cpu1/iop-acio1-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
 /arm-io/apciec2 0x1c70000000 -> MISSING
 /arm-io/apciec2/pcic2-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
@@ -1228,7 +1228,7 @@
 /arm-io/spi3/usb3hub-flash/usb3hub-fw - -> MISSING
 /arm-io/dp2hdmi-gpio0 - -> MISSING
 /arm-io/lpdptx-phy0 0x29c240000 -> /soc/phy@29c200000
-/arm-io/atc-phy0 0x2a2a90000 -> MISSING
+/arm-io/atc-phy0 0x2a2a90000 -> /soc@200000000/phy@2a3000000
 /arm-io/dart-usb0 0x2a2f00000 -> /soc/iommu@2a2f00000
 /arm-io/dart-usb0/mapper-usb0 - -> /soc/iommu@2a2f00000
 /arm-io/usb-drd0 0x2a2280000 -> /soc/usb@2a2280000
@@ -1267,8 +1267,8 @@
 /arm-io/nub-spmi3 0x28a0d4000 -> /soc/spmi@28a0d4000
 /arm-io/nub-spmi3/spmi-abbeyF2 /arm-io/nub-spmi3@0xe -> MISSING
 /arm-io/nub-spmi-a0 0x28a188000 -> /soc@200000000/spmi@28a188000
-/arm-io/nub-spmi-a0/hpm0 /arm-io/nub-spmi-a0@0xc -> MISSING
-/arm-io/nub-spmi-a0/hpm1 /arm-io/nub-spmi-a0@0xa -> MISSING
+/arm-io/nub-spmi-a0/hpm0 /arm-io/nub-spmi-a0@0xc -> /soc@200000000/spmi@28a188000/usb-pd@c
+/arm-io/nub-spmi-a0/hpm1 /arm-io/nub-spmi-a0@0xa -> /soc@200000000/spmi@28a188000/usb-pd@a
 /arm-io/nub-spmi-a0/hpm2 /arm-io/nub-spmi-a0@0x8 -> MISSING
 /arm-io/aop-spmi0 0x290914000 -> /soc/spmi@290914000
 /arm-io/aop-spmi0/stockholm-spmi /arm-io/aop-spmi0@0x9 -> MISSING

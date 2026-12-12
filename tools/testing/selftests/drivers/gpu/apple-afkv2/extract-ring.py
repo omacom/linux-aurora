@@ -2,12 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Check full AFKV2 frame size against the production ring-admission block."""
 import pathlib
+import re
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text()
-start = source.index("\ttotal_epic_size = sizeof(*ehdr) +", source.index("static int afk_send_epic_token", source.index("int afk_receive_message")))
+start = source.index("\ttotal_epic_size = sizeof(*ehdr) +", source.index("static int afk_epic_publish_locked", source.index("int afk_receive_message")))
 end = source.index("\n\thdr = hdr2 = NULL;", start)
 block = source[start:end]
+header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()
+
+
+def header_inline(name):
+    match = re.search(r"^static inline \w+ " + name + r"\([^;]*?\)\n\{", header, re.M)
+    if not match:
+        raise RuntimeError("production " + name + " not found in afk.h")
+    end, depth = match.end(), 1
+    while depth:
+        depth += (header[end] == "{") - (header[end] == "}")
+        end += 1
+    return header[match.start():end] + "\n"
+
+
 prefix = r'''
 #undef NDEBUG
 #include <assert.h>
@@ -21,6 +36,13 @@ struct epic_sub_hdr_h17p { u8 data[8]; };
 struct afk_qe { u8 data[16]; };
 struct ring { bool ready; u32 stride,bufsz; };
 struct ep { bool wire_v2; struct ring txbfr; };
+#ifndef U32_MAX
+#define U32_MAX 0xffffffffU
+#endif
+#ifndef roundup
+#define roundup(x,y) ((((x) + ((y) - 1)) / (y)) * (y))
+#endif
+@@RING_HELPERS@@
 static int check_ring(struct ep *ep,u32 rptr,u32 wptr,size_t payload_len,size_t *total)
 {
  struct epic_hdr *ehdr;struct epic_sub_hdr *eshdr;struct afk_qe *hdr;
@@ -47,4 +69,5 @@ int main(void)
  puts("PASS: full request 160 bytes / 192-byte aligned ring consumption; 256-byte empty ring accepted, smaller capacity rejected");
 }
 '''
+prefix = prefix.replace("@@RING_HELPERS@@", header_inline("afk_ring_tx_has_space"))
 pathlib.Path(sys.argv[2]).write_text(prefix + block + suffix)

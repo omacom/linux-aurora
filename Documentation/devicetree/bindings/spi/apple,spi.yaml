@@ -28,6 +28,7 @@ properties:
               - apple,t8132-spi
               - apple,t8140-spi
               - apple,t8142-spi
+              - apple,t8152-spi
           - const: apple,t8103-spi
       - items:
           - enum:

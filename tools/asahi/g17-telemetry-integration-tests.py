@@ -55,7 +55,7 @@ mod g17 {
     fn now_ns() -> u64 { NOW.with(|now| now.get()) }
     #[derive(Clone, Copy, Debug)]
     enum Role { Primary = 0, Secondary = 1 }
-    mod trace { pub fn report(_:u8, _:u8, _:&[u32;18]) {} pub fn message(_:u32,_:u64) {} pub const CONTROL:u32=0; }
+    mod trace { pub fn report_enabled()->bool { false } pub fn report(_:u8, _:u8, _:&[u32;18]) {} pub fn message(_:u32,_:u64) {} pub const CONTROL:u32=0; }
     mod fw {
         pub mod variant {
             #[derive(Clone, Copy, Debug)]
@@ -101,9 +101,10 @@ mod g17 {
             pub cursors:[[AtomicU32;2];2],
             pub slots:RefCell<[[[u32;18];8];2]>,
             pub m5:bool,
+            pub v26b123:bool,
         }
         impl InitData {
-            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false } }
+            pub fn new()->Self { Self { cursors:std::array::from_fn(|_|std::array::from_fn(|_|AtomicU32::new(0))), slots:RefCell::new([[[0;18];8];2]), m5:false, v26b123:false } }
             INITDATA_FAMILY
             pub fn push(&self,role:Role,words:[u32;18]) {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -632,6 +633,27 @@ RUST_TESTS = r'''
         rings.drain_statistics(&dev,&init,Primary);
         assert_eq!(rings.read_statistics(1).pstate_status,telemetry::UNAVAILABLE);
     }
+    #[test]
+    fn v26b123_admits_statistics_tag_32_without_quarantine() {
+        use {channel::Rings,fw::variant::InitGraph,Role::*};
+        let dev=crate::device::Device;
+        let tag32=[32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let util=[0x13,0,0,25,75,0,50,0,0,0,0,0,0,0,0,0,0,0];
+        let mut init=initdata::InitData::new();
+        let mut rings=Rings::new(InitGraph::V25G83,telemetry::Protocol::NONE,0).unwrap();
+        init.push(Primary,tag32);
+        rings.drain_statistics(&dev,&init,Primary);
+        assert!(report(&rings).contains("quarantine=[[false, true], [false, false]]"));
+
+        init=initdata::InitData::new();
+        init.v26b123=true;
+        rings=Rings::new(InitGraph::V25G83,telemetry::Protocol::NONE,0).unwrap();
+        init.push(Primary,tag32);
+        init.push(Primary,util);
+        rings.drain_statistics(&dev,&init,Primary);
+        assert!(report(&rings).contains("quarantine=[[false, false], [false, false]]"));
+        assert_eq!(rings.read_statistics(1).util_status,telemetry::VALID);
+    }
 }
 '''
 
@@ -648,6 +670,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define PAGE_SIZE 4096
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define container_of(ptr,type,member) ((type*)((char*)(ptr)-offsetof(type,member)))
 struct device {};
 struct device_attribute {
@@ -700,6 +723,8 @@ static int emit(char *buf,size_t size,const char *fmt,...) {
 #define sysfs_emit_at(buf,at,...) emit(buf+at,PAGE_SIZE-(at),__VA_ARGS__)
 static ssize_t gpu_memory_show(struct device *dev,struct device_attribute *attr,char *buf) { (void)dev;(void)attr;(void)buf;return 0; }
 static u32 *asahi_idle_word;
+#define ASAHI_IDLE_USER_OVERRIDE_BIT (1U << 31)
+#define ASAHI_IDLE_MS_MASK (~ASAHI_IDLE_USER_OVERRIDE_BIT)
 static struct device_attribute dev_attr_idle_off_delay_ms;
 '''
 C_TESTS = r'''
@@ -886,8 +911,8 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
         assert 'for &role in firmware.roles()' in stats_rs
         stats_rs = stats_rs.replace('for &role in firmware.roles()', 'for &role in &[]', 1)
     policy = '\n'.join(item(stats_rs, signature) for signature in
-                       ['pub(super) const fn max_age_ns', 'pub(super) const fn reports_pstate',
-                        'pub(super) fn qualify('])
+                       ['pub(super) const fn max_age_ns', 'pub(crate) const fn reports_pstate',
+                        'pub(crate) fn qualify('])
     # The rings take the family's statistics tags and control power rule from
     # InitData; build those production methods into the fixture's InitData.
     initdata = (DRIVER / 'g17/initdata.rs').read_text()

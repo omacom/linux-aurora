@@ -66,10 +66,13 @@ def fixture():
     # A stampless retirement defers its Retired before it keeps the group for its stamps.
     ordered(item(render, 'fn retire_front_command('), 'if stampless {\n            retirement::note_stampless(',
             'defer(Deferred::Retired(', 'front.stamps_owed = true;')
-    # The watchdog path retires and fails the pair in one hold; its batch finishes after it.
+    # The watchdog path reports, then retires and fails the pair in one hold; its batch finishes
+    # after it.
     ordered(item(settle, 'pub(in crate::g17) fn timeout_render('),
-            'firmware.fail_render_packet(packet, ETIMEDOUT, &mut deferred)', 'deferred.finish();')
-    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
+            'firmware.report_render_timeout_first(packet)',
+            'firmware.fail_render_packet_reported(packet, ETIMEDOUT, reported, &mut deferred)', 'deferred.finish();')
+    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'self.fail_render_packet_reported(packet, error, false, deferred)')
+    ordered(item(settle, 'fn fail_render_packet_reported('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
             'pair.retire(None, generation, state, host,', 'pair.fail_after_observation(packet, error, host,')
     # A first signal gives the lease back without ending a quarantine (the `complete` mock).
     ordered(item(completion, 'fn complete_with_compute('),
@@ -149,6 +152,7 @@ struct InFlight { owner: u64, sequence: u64, slot: Option<u8>, ticket: u64 }
 pub struct Pool { state: Mutex<State>, wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
+    fn notify_queue_waiters(&self) {}
 ''' + pool + '\n}\n' + item(admission, 'pub(crate) struct RenderLease {') + '\nimpl RenderLease {\n' + lease + '\n}\n' \
         + item(admission, 'impl Drop for RenderLease {') + r'''
 
@@ -192,6 +196,8 @@ impl Completion {
     fn status(&self) -> &Arc<Status> { &self.status }
     fn report(&self, _: Error) {}
     fn signal_terminal(&self, result: Result<[u64; 4]>) { *self.result.lock() = Some(result); }
+    /// The real one also notes a failure in the engine's failure log around the signals.
+    fn signal_result(&self, result: Result<[u64; 4]>) { self.signal_terminal(result); }
     /// The lease handling of the real complete_with_compute (checked against it above).
     fn complete(&self, result: Result<[u64; 4]>) -> bool { self.complete_with_compute(result, None) }
     fn complete_with_compute(&self, result: Result<[u64; 4]>, _: Option<[u64; 2]>) -> bool {
@@ -209,6 +215,7 @@ pub struct Ticket { ordinal: u64 }
 pub struct Active {
     packet: Arc<Packet>,
     ticket: Ticket,
+    context_update: bool,
     stamps_owed: bool,
     failed: bool,
     flist_completed: bool,
@@ -225,7 +232,10 @@ impl<T> Ring<T> {
     fn len(&self) -> usize { self.0.len() }
 }
 pub struct Memory { retired: Vec<u64> }
-impl Memory { fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) } }
+impl Memory {
+    fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) }
+    fn mark_auxiliary_dirty(&mut self) {}
+}
 /// The firmware state behind `Pair::firmware_drained`: cursors done == write, free-list
 /// blocks returned, and stamps covering the last publication or the context's kill acknowledged.
 pub trait Host {
@@ -250,6 +260,7 @@ impl Pair {
     // This fixture models no killed guilty context (`Pair::guilty_killed`).
     fn guilty_killed(&self, _generation: u64, _state: u32) -> bool { false }
     fn resync(&mut self) {}
+    fn note_retirement(&mut self, _ordinal: u64, _context_update: bool) {}
     // The cross-pair task-stage order is not modelled here (KUnit asahi_g17_render_cross_pair_order).
     fn release_task_order_if_held(&self) {}
 ''' + pair + r'''
@@ -287,9 +298,9 @@ fn pool() -> Arc<Pool> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
-    state.owners[19] = OWNER;
+    state.set_owner(19, OWNER);
     Arc::new(Pool { state: Mutex::new(state), wakes: AtomicUsize::new(0) })
 }
 fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {
@@ -314,7 +325,7 @@ fn firmware(pool: &Arc<Pool>, commands: &[(&Command, u64)]) -> Firmware {
     let active = commands.iter().map(|(command, ordinal)| Active {
         packet: Arc::new(Packet { completion: command.completion.clone() }),
         ticket: Ticket { ordinal: *ordinal },
-        stamps_owed: false, failed: false, flist_completed: false, drained_result: None,
+        context_update: false, stamps_owed: false, failed: false, flist_completed: false, drained_result: None,
     }).collect();
     let pair = Pair { quarantined: false, active: Ring(active), terminal: None, memory: Memory { retired: Vec::new() },
                       drain_failures: 0, drain_retry_at: 0, guilty_released: false,

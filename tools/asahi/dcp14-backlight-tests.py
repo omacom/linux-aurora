@@ -22,14 +22,14 @@ def check(source, directory, old=False):
 #include <stddef.h>
 #include <errno.h>
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
-struct apple_dcp_v14 { u32 backlight_factor; u64 backlight_factor_updates; };
+struct apple_dcp_v14 { u32 backlight_factor; u64 backlight_factor_updates; _Bool clamshell; };
 #define D(n) (((u32)'D' <<24)|((u32)('0'+(n)/100)<<16)|((u32)('0'+(n)/10%10)<<8)|(u32)('0'+(n)%10))
 static u32 get_unaligned_le32(const void *p) { const u8 *b=p;return b[0]|(u32)b[1]<<8|(u32)b[2]<<16|(u32)b[3]<<24; }
 static int callback(struct apple_dcp_v14 *v14, u32 tag, const u8 *in, u32 in_size, u32 out_size) {
 '''
     tests = '''
 int main(void) {
- struct apple_dcp_v14 v={0x55,0};u8 bytes[]={0,0xff,0x00,0x80,0xff};u8 *in=bytes+1;
+ struct apple_dcp_v14 v={0x55,0,0};u8 bytes[]={0,0xff,0x00,0x80,0xff};u8 *in=bytes+1;
  int got=callback(&v,D(208),in,4,0);
 #ifdef OLD
  assert(got==-EOPNOTSUPP);assert(v.backlight_factor==0x55 && v.backlight_factor_updates==0);

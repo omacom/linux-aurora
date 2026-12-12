@@ -81,6 +81,25 @@ fn uuid_from(bytes: &[u8]) -> [u8; 16] {
 pub(crate) struct Serviced {
     pub(crate) reply: Reply,
     pub(crate) reply_bytes: usize,
+    pub(crate) read_key: Option<Key>,
+}
+
+impl Serviced {
+    fn plain(reply: Reply, reply_bytes: usize) -> Self {
+        Self {
+            reply,
+            reply_bytes,
+            read_key: None,
+        }
+    }
+
+    fn read_ok(reply: Reply, reply_bytes: usize, key: Key) -> Self {
+        Self {
+            reply,
+            reply_bytes,
+            read_key: Some(key),
+        }
+    }
 }
 
 /// Requests that change the store: a refusal of one means the enclave's state
@@ -102,178 +121,98 @@ pub(crate) fn service(
             let key = root_key(&req.args);
             let value = match store.read(&key) {
                 Ok(v) => v,
-                Err(_) => {
-                    return Serviced {
-                        reply: Reply::fail(req, STATUS_FAILED),
-                        reply_bytes: 0,
-                    }
-                }
+                Err(_) => return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
             };
 
             let Some(value) = value else {
-                return Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::ok(req, 0), 0);
             };
             let total = ROOT_READ_PREFIX + value.len();
             if total > inbound.len() {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             inbound[..ROOT_READ_PREFIX].fill(0);
             inbound[ROOT_READ_PREFIX..total].copy_from_slice(&value);
 
-            Serviced {
-                reply: Reply::ok(req, total as u16),
-                reply_bytes: total,
-            }
+            Serviced::read_ok(Reply::ok(req, total as u16), total, key)
         }
 
         OP_ROOT_WRITE => {
             if (req.length as usize) > ROOT_WRITE_MAX || outbound.len() > MAX_VALUE {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             if crc16_ccitt_false(outbound) != expected_crc(&req.args) {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             match store.write(&root_key(&req.args), outbound) {
-                Ok(()) => Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                },
-                Err(_) => Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                },
+                Ok(()) => Serviced::plain(Reply::ok(req, 0), 0),
+                Err(_) => Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
             }
         }
 
         OP_SESSION_READ => {
             if outbound.len() != 16 {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             let key = Key::new(session_type(&req.args), uuid_from(outbound));
             match store.read(&key) {
                 Ok(Some(value)) => {
                     if value.len() > inbound.len() {
-                        return Serviced {
-                            reply: Reply::fail(req, STATUS_FAILED),
-                            reply_bytes: 0,
-                        };
+                        return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
                     }
                     inbound[..value.len()].copy_from_slice(&value);
-                    Serviced {
-                        reply: Reply::ok(req, value.len() as u16),
-                        reply_bytes: value.len(),
-                    }
+                    Serviced::read_ok(Reply::ok(req, value.len() as u16), value.len(), key)
                 }
-                Ok(None) => Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                },
-                Err(_) => Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                },
+                Ok(None) => Serviced::plain(Reply::ok(req, 0), 0),
+                Err(_) => Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
             }
         }
 
         OP_SESSION_WRITE => {
             if outbound.len() < 16 {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             if crc16_ccitt_false(outbound) != expected_crc(&req.args) {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             let key = Key::new(session_type(&req.args), uuid_from(outbound));
             match store.write(&key, &outbound[16..]) {
-                Ok(()) => Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                },
-                Err(_) => Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                },
+                Ok(()) => Serviced::plain(Reply::ok(req, 0), 0),
+                Err(_) => Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
             }
         }
 
         OP_SESSION_DELETE => {
             if outbound.len() < 16 {
-                return Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                };
+                return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
             }
             let key = Key::new(session_type(&req.args), uuid_from(outbound));
             match store.delete(&key) {
-                Ok(true) => Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                },
-                Ok(false) => Serviced {
-                    reply: Reply::ok(req, 0),
-                    reply_bytes: 0,
-                },
-                Err(_) => Serviced {
-                    reply: Reply::fail(req, STATUS_FAILED),
-                    reply_bytes: 0,
-                },
+                Ok(true) => Serviced::plain(Reply::ok(req, 0), 0),
+                Ok(false) => Serviced::plain(Reply::ok(req, 0), 0),
+                Err(_) => Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
             }
         }
 
         OP_QUERY_PROTECTED => {
             let mut reply = Reply::ok(req, 0);
             reply.args[0] = u8::from(protected_data);
-            Serviced {
-                reply,
-                reply_bytes: 0,
-            }
+            Serviced::plain(reply, 0)
         }
 
         OP_GET_OS_UUID => match os_uuid {
             Some(uuid) => {
                 if inbound.len() < 16 {
-                    return Serviced {
-                        reply: Reply::fail(req, STATUS_FAILED),
-                        reply_bytes: 0,
-                    };
+                    return Serviced::plain(Reply::fail(req, STATUS_FAILED), 0);
                 }
                 inbound[..16].copy_from_slice(&uuid);
                 // Reply length must echo the request, not the 16 flushed bytes; setting 16 is wrong.
-                Serviced {
-                    reply: Reply::ok(req, req.length),
-                    reply_bytes: 16,
-                }
+                Serviced::plain(Reply::ok(req, req.length), 16)
             }
-            None => Serviced {
-                reply: Reply::fail(req, STATUS_UNAVAILABLE),
-                reply_bytes: 0,
-            },
+            None => Serviced::plain(Reply::fail(req, STATUS_UNAVAILABLE), 0),
         },
 
-        _ => Serviced {
-            reply: Reply::fail(req, STATUS_FAILED),
-            reply_bytes: 0,
-        },
+        _ => Serviced::plain(Reply::fail(req, STATUS_FAILED), 0),
     }
 }
 

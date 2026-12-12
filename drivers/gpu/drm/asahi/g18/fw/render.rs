@@ -140,7 +140,9 @@ impl<'a, const N: usize> List<'a, N> {
 /// whereas the UAPI already names the halved utile.
 pub(crate) const G18_MSAA4_UTILE: (u8, u8) = (32, 16);
 pub(crate) const G18_MSAA4_UTILE_CONFIG: u64 = 0x6002;
-pub(crate) const G18_MSAA4_MULTISAMPLE_CONTROL: u64 = 0xeaa2_6e26;
+pub(crate) const G18_MULTISAMPLE_CONTROL_1X_MASK: u64 = 0xff;
+pub(crate) const G18_MULTISAMPLE_CONTROL_2X_MASK: u64 = 0xffff;
+pub(crate) const G18_MULTISAMPLE_CONTROL_4X_MASK: u64 = 0xffff_ffff;
 pub(crate) const G18_MSAA4_SAMPLES: u8 = 4;
 pub(crate) const G18_MSAA4_SAMPLE_SIZE: u8 = 8;
 /// Native331 RGBA32 two/four-sample renders use 16-byte samples, with the
@@ -153,15 +155,14 @@ pub(crate) const G18_MSAA4_SAMPLE_CONTROL: u64 = (G18_MSAA4_SAMPLES as u64) << 1
 /// Partial-load list 0x10039 bit 16: native 0x200280 at 1x, 0x210280 at 4x.
 pub(crate) const G18_MSAA4_LOAD_TILE_FLAG: u64 = 0x1_0000;
 
-/// Native326: two samples retain a 32x32 utile and use diagonal positions.
+/// Native326: two samples retain a 32x32 utile (default diagonal 0x44cc).
 pub(crate) const G18_MSAA2_UTILE: (u8, u8) = (32, 32);
 pub(crate) const G18_MSAA2_UTILE_CONFIG: u64 = 0xa001;
-pub(crate) const G18_MSAA2_MULTISAMPLE_CONTROL: u64 = 0x44cc;
 
 pub(crate) fn g18_msaa2(p: &G17pRenderParameters) -> bool {
     (p.utile_width, p.utile_height) == G18_MSAA2_UTILE
         && p.utile_config == G18_MSAA2_UTILE_CONFIG
-        && p.multisample_control == G18_MSAA2_MULTISAMPLE_CONTROL
+        && p.multisample_control & !G18_MULTISAMPLE_CONTROL_2X_MASK == 0
         && p.samples == 1
         // Native673 combines the two-sample positions and 32x32 utiles with
         // layered target metadata and all five complete register lists.
@@ -176,7 +177,7 @@ pub(crate) fn g18_multisample(p: &G17pRenderParameters) -> bool {
 pub(crate) fn g18_msaa4(p: &G17pRenderParameters) -> bool {
     (p.utile_width, p.utile_height) == G18_MSAA4_UTILE
         && p.utile_config == G18_MSAA4_UTILE_CONFIG
-        && p.multisample_control == G18_MSAA4_MULTISAMPLE_CONTROL
+        && p.multisample_control & !G18_MULTISAMPLE_CONTROL_4X_MASK == 0
         && p.samples == 1
         // Native618 compares layered 32x16 targets and all five register
         // lists with the same four-sample positions and partial-load mode.
@@ -221,7 +222,7 @@ fn validate(p: &G17pRenderParameters) -> Result<(), G18RenderError> {
         || (!g18_multisample(p)
             && ((p.utile_width, p.utile_height) != (32, 32)
                 || p.utile_config != 0xa000
-                || p.multisample_control != 0x88))
+                || p.multisample_control & !G18_MULTISAMPLE_CONTROL_1X_MASK != 0))
     {
         return Err(G18RenderError::UnsupportedGeometry);
     }

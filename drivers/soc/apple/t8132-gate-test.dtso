@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	t8132-gate-test {
+		status = "disabled";
+
+		display {
+			iommus = <&m4_internal_dart 0>;
+		};
+
+		panel {
+			compatible = "apple,t8132-dcp";
+			apple,clock-ids = <1>;
+			status = "disabled";
+		};
+
+		m4_internal_dart: internal-dart {
+			#iommu-cells = <1>;
+		};
+
+		m4_fixed_phy: fixed-phy {
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		m4_text: text { compatible = "apple,asc-mem"; };
+		m4_data: data { compatible = "apple,asc-mem"; };
+		m4_heap: heap { compatible = "apple,asc-mem"; };
+
+		m4_fixed_fw: fixed-fw {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		m4_fixed_dart: fixed-dart {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		m4_fixed_mailbox: fixed-mailbox {
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		hdmi {
+			compatible = "apple,t8132-dcpext";
+			mboxes = <&m4_fixed_mailbox>;
+			iommus = <&m4_fixed_fw 23>;
+			memory-region = <&m4_text>, <&m4_data>, <&m4_heap>;
+			apple,clock-ids = <2>;
+			phy-names = "dp-phy";
+			phys = <&m4_fixed_phy>;
+			status = "disabled";
+
+			piodma {
+				iommus = <&m4_fixed_dart 16>;
+				status = "disabled";
+			};
+		};
+
+		m4_typec_fw: typec-fw {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		m4_typec_dart: typec-dart {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		m4_typec_mailbox: typec-mailbox {
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		typec {
+			compatible = "apple,t8132-dcpext";
+			mboxes = <&m4_typec_mailbox>;
+			iommus = <&m4_typec_fw 23>;
+			memory-region = <&m4_text>, <&m4_data>, <&m4_heap>;
+			apple,clock-ids = <2>;
+			status = "disabled";
+
+			piodma {
+				iommus = <&m4_typec_dart 16>;
+				status = "disabled";
+			};
+
+			typec-routes {
+				route {
+					mode-switch;
+					status = "disabled";
+				};
+			};
+		};
+
+		/* Alternative wiring of the first external pipe on a laptop. */
+		typec0 {
+			compatible = "apple,t8132-dcpext";
+			mboxes = <&m4_fixed_mailbox>;
+			iommus = <&m4_fixed_fw 23>;
+			memory-region = <&m4_text>, <&m4_data>, <&m4_heap>;
+			apple,clock-ids = <2>;
+			status = "disabled";
+
+			piodma {
+				iommus = <&m4_fixed_dart 16>;
+				status = "disabled";
+			};
+
+			typec-routes {
+				route {
+					mode-switch;
+					status = "disabled";
+				};
+			};
+		};
+	};
+};

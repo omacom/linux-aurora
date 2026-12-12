@@ -18,13 +18,32 @@
 	};
 };
 
+&pmp_report {
+	/*
+	 * AVD is soc-device record 19 (0x13), DVFS ordinal 9 -> SOC-DEV-DVFS
+	 * entry 0x40 (0x37 + 9). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent; level 2 reaches full AVD
+	 * decode throughput on T8142 (levels 3 and 4 give no further speedup).
+	 */
+	pmp_report_avd: report@13 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-avd";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_avd_sys>;
+		apple,dvfs = <0x40 2>;
+	};
+};
+
 &{/soc} {
 	avd: avd@501080000 {
 		compatible = "apple,t8142-avd";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1077 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_avd_sys>;
+		power-domains = <&ps_avd_sys>, <&pmp_report_avd>;
+		power-domain-names = "core", "perf";
 		resets = <&ps_avd_sys>;
 		reg = <0x5 0x01080000 0x0 0x14000>,
 		      <0x5 0x01094000 0x0 0x14000>,
@@ -32,6 +51,7 @@
 		      <0x5 0x01100000 0x0 0x10000>;
 		reg-names = "code", "sram", "mbox", "ctrl";
 		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		dma-coherent;
 	};
 
 };

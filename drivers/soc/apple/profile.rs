@@ -185,9 +185,32 @@ pub(crate) struct PlatformProfile {
     pub(crate) key_store: KeyStore,
     /// Platforms with reboot-tested owner export and user-before-master saves.
     pub(crate) persistent_enrol: bool,
+    /// The enclave never answers a user-bag `DESIGNATE_KEYBAG`, and that
+    /// unanswered request condemns the SKS endpoint for the rest of the boot
+    /// (`sks_wedged`), taking the whole key store down. Measured on T8112
+    /// (J415, OS firmware 26.6.2): CREATE_KEYBAG returns a handle, then
+    /// DESIGNATE_KEYBAG gets no reply. Such an enclave refuses per-user key
+    /// bags with `EOPNOTSUPP` before any request is sent (see
+    /// [`PlatformProfile::per_user_keybags`]).
+    pub(crate) designate_unanswered: bool,
     /// The `xart_guard` level when the parameter is left at its default (see
     /// [`crate::xart_guard`]).
     pub(crate) xart_guard: u8,
+}
+
+impl PlatformProfile {
+    /// Whether the enclave can create and designate a NEW per-user key bag
+    /// (`userbag_ioctl`, linux#921): a rule of the key store, not of the SoC.
+    /// Both key stores have the user-bag requests, the variant-5 store's and
+    /// the 13.5 store's own shapes (`userbag_sepos13`, run on T8103). An
+    /// enclave with the measured unanswered-DESIGNATE defect is the only
+    /// exception, and a key store added later is refused until its requests
+    /// are written.
+    pub(crate) const fn per_user_keybags(&self) -> bool {
+        match self.key_store {
+            KeyStore::Variant5 | KeyStore::Sepos13 { .. } => !self.designate_unanswered,
+        }
+    }
 }
 
 pub(crate) const T8103: PlatformProfile = PlatformProfile {
@@ -222,6 +245,7 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
         cpx_encryption_mode: 2,
     },
     persistent_enrol: true,
+    designate_unanswered: false,
     nonce_session: false,
     // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
     // predates Linux, so the guard would only block it.
@@ -263,6 +287,7 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
         cpx_encryption_mode: 2,
     },
     persistent_enrol: true,
+    designate_unanswered: false,
     nonce_session: false,
     // As T8103. On J316s, creating the identity keybag also rewrites a
     // session record that predates Linux.
@@ -297,6 +322,8 @@ pub(crate) const T6020: PlatformProfile = PlatformProfile {
     },
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // Not measured: no M2 Pro/Max has run a user-bag DESIGNATE.
+    designate_unanswered: false,
     nonce_session: false,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
@@ -326,6 +353,8 @@ pub(crate) const T6020_SEPOS13: PlatformProfile = PlatformProfile {
 pub(crate) const T8140: PlatformProfile = PlatformProfile {
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // J700 answers the user-bag CREATE and DESIGNATE (variant-5 capture).
+    designate_unanswered: false,
     name: "T8140/J700",
     shmem_capacity: 0x4_0000,
     shmem_first_item: b"CINP",
@@ -398,6 +427,8 @@ pub(crate) const T8112: PlatformProfile = PlatformProfile {
     },
     key_store: KeyStore::Variant5,
     persistent_enrol: true,
+    // J415 never answers a user-bag DESIGNATE_KEYBAG (see the field).
+    designate_unanswered: true,
     nonce_session: false,
     // Guarded from its first Linux boot (2026-10-16): no record refused.
     xart_guard: 1,
@@ -427,7 +458,31 @@ pub(crate) const T8122: PlatformProfile = PlatformProfile {
     dart_window: &DART_HIGH_ALIAS,
     // A warm-attach enclave shared with macOS, as on T8112.
     xart_guard: 1,
+    // The unanswered DESIGNATE is a J415 measurement, not a property of the
+    // T8112 profile this one extends; no M3 (nor the M4/M5 Airs extending
+    // this) has run a user-bag DESIGNATE.
+    designate_unanswered: false,
     ..T8112
+};
+
+/// MacBook Pro 14" M3 Pro (J514s). The J514s ADT (system firmware 27.0) records
+/// a pre-booted SEP (`sepfw-load-at-boot`), an `iop-sep,ascwrap-v6` SEP and
+/// its DART at the same addresses as T8122's, with the same BIT(40) aperture
+/// (`vm-base` 0x10000004000, `vm-size` 0xffff0000). The Mesa sensor is the
+/// `0x3352` part T8122 carries, on spi2 at `0x289108000`, 8 MHz, chip select
+/// 0. Its power is NUB GPIO 33 and its data-ready line AP GPIO 200.
+/// `/defaults` carries `cpx-encryption-mode = 2`.
+///
+/// Otherwise T8122's warm-registration profile. J514s on system firmware 27.0
+/// attaches, provisions the keybag, enrols, matches, and still matches after a
+/// reboot and after suspend; macOS Touch ID keeps working alongside it.
+pub(crate) const T6030: PlatformProfile = PlatformProfile {
+    name: "T6030",
+    sensor: SensorProfile {
+        controller_base: 0x2_8910_8000,
+        ..T8122.sensor
+    },
+    ..T8122
 };
 
 /// MacBook Pro 16" M4 Pro (J616s). The J616s ADT (26.6.2, 25G83) records a
@@ -501,6 +556,19 @@ pub(crate) const T8132: PlatformProfile = PlatformProfile {
     ..T8122
 };
 
+/// T8132 board carrying an R3-generation Mesa sensor (such as J604, MacBook Pro
+/// 14" M4): same T8132 SEP and SPI2 bus at `0x3ad108000`, with J613's R3 sensor
+/// handling (`0x3352`, SPI mode 1, FSCl calibration, no nonce session or signed
+/// root key). Selected when the sensor node declares `apple,mesa-r3-fingerprint`.
+pub(crate) const T8132_R3: PlatformProfile = PlatformProfile {
+    name: "T8132/R3",
+    sensor: SensorProfile {
+        controller_base: 0x3_ad10_8000,
+        ..T8122.sensor
+    },
+    ..T8122
+};
+
 /// MacBook Air M5 (J813 and J815). Their ADTs (macOS 27.0 stub firmware) put
 /// the Mesa sensor (`V3`, the J700/J713/J714s generation) on spi2 at
 /// `0x3a5108000`, 8 MHz, chip select 0, with power on the NUB GPIO controller
@@ -519,6 +587,22 @@ pub(crate) const T8142: PlatformProfile = PlatformProfile {
     ..T8132
 };
 
+/// MacBook Pro 14" M6 (J804). The J804 ADT (macOS 27.2) puts the Mesa sensor
+/// (`V3`, `sensor-id` 0x3356) on spi2 at `0x331108000`, 8 MHz, chip select 0,
+/// with power on the NUB GPIO controller (pin 37) and data-ready on AP GPIO
+/// 164. The SEP is a pre-booted `iop-sep,ascwrap-v8` (`sepfw-booted`) behind
+/// a Gen3 DART whose input aperture is the BIT(40) alias (`vm-base-0`
+/// 0x10000004000, `vm-size-0` 0xffff0000): the same SoC side as T8142 with the
+/// sensor bus moved.
+pub(crate) const T8152: PlatformProfile = PlatformProfile {
+    name: "T8152/J804",
+    sensor: SensorProfile {
+        controller_base: 0x3_3110_8000,
+        ..T8142.sensor
+    },
+    ..T8142
+};
+
 static_assert!(T8103.shmem_capacity == 0x30000);
 static_assert!(T6020.shmem_capacity == 0x40000);
 static_assert!(T8140.shmem_capacity == 0x40000);
@@ -534,14 +618,23 @@ static_assert!(T8112.sensor.controller_base == T8103.sensor.controller_base);
 static_assert!(T8122.shmem_capacity == T8112.shmem_capacity);
 static_assert!(T8122.sensor.controller_base == 0x2a1108000);
 static_assert!(T8122.wide_dma_mask);
+static_assert!(T6030.sensor.controller_base == 0x289108000);
+static_assert!(T6030.sensor.expected_id == T8122.sensor.expected_id);
+static_assert!(T6030.wide_dma_mask);
 static_assert!(T6040.sensor.controller_base == 0x429108000);
 static_assert!(T6040.sensor.expected_id == T8140.sensor.expected_id);
 static_assert!(T8132.sensor.controller_base == 0x3ad108000);
 static_assert!(T8132.sensor.expected_id == T8140.sensor.expected_id);
 static_assert!(T8132.nonce_session && T8132.wide_dma_mask);
+static_assert!(T8132_R3.sensor.controller_base == T8132.sensor.controller_base);
+static_assert!(T8132_R3.sensor.expected_id == T8122.sensor.expected_id);
+static_assert!(!T8132_R3.nonce_session && T8132_R3.wide_dma_mask);
 static_assert!(T8142.sensor.controller_base == 0x3a5108000);
 static_assert!(T8142.sensor.expected_id == T8132.sensor.expected_id);
 static_assert!(T8142.nonce_session && T8142.wide_dma_mask);
+static_assert!(T8152.sensor.controller_base == 0x331108000);
+static_assert!(T8152.sensor.expected_id == T8142.sensor.expected_id);
+static_assert!(T8152.nonce_session && T8152.wide_dma_mask);
 
 /// Whether the machine root declares `compatible`.
 ///
@@ -611,8 +704,17 @@ fn t6020_uses_sepos13(iboot: Option<&[u8]>) -> bool {
         .is_some_and(|build| build < T6020_SEPOS13_BEFORE)
 }
 
-fn chosen_string(name: &CStr) -> Option<KVec<u8>> {
-    of::chosen()?.get_property::<KVec<u8>>(name).ok()
+/// `names` is the boot loader's `aurora,` name, then its old `asahi,` name.
+/// LEGACY-ASAHI(2027-02-28): drop the `asahi,` fallback once every supported
+/// aura writes the `aurora,` names.
+fn chosen_string(names: [&CStr; 2]) -> Option<KVec<u8>> {
+    let chosen = of::chosen()?;
+    names.iter().find_map(|name| {
+        chosen
+            .get_property::<KVec<u8>>(name)
+            .ok()
+            .filter(|v| v.first().is_some_and(|&b| b != 0))
+    })
 }
 
 /// A `/chosen` string for the log, without its NUL.
@@ -627,9 +729,9 @@ fn shown(raw: &Option<KVec<u8>>) -> &kernel::str::BStr {
 /// a missing property, keeps [`T6020`], so a machine that works today keeps
 /// the encoding it works with.
 fn t6020_profile() -> &'static PlatformProfile {
-    let iboot = chosen_string(c"asahi,iboot1-version");
-    let firmware = chosen_string(c"asahi,system-fw-version");
-    let os_firmware = chosen_string(c"asahi,os-fw-version");
+    let iboot = chosen_string([c"aurora,iboot1-version", c"asahi,iboot1-version"]);
+    let firmware = chosen_string([c"aurora,system-fw-version", c"asahi,system-fw-version"]);
+    let os_firmware = chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"]);
     let sepos13 = t6020_uses_sepos13(iboot.as_deref());
     let profile = if sepos13 { &T6020_SEPOS13 } else { &T6020 };
     pr_info_once!(
@@ -654,14 +756,16 @@ pub(crate) fn detect() -> Result<&'static PlatformProfile> {
     if crate::dt::sep_node().is_none() {
         return Err(ENODEV);
     }
-    select(&machine_has, &t6020_profile)
+    select(&machine_has, &t6020_profile, &crate::dt::has_r3_sensor)
 }
 
 /// The profile for a machine whose root `compatible` list `has` answers for,
-/// with `t6020` choosing the M2 Pro and Max key-store dialect.
+/// with `t6020` choosing the M2 Pro and Max key-store dialect and `r3_sensor`
+/// reporting whether the device tree describes an R3-generation Mesa sensor.
 fn select(
     has: &dyn Fn(&[u8]) -> bool,
     t6020: &dyn Fn() -> &'static PlatformProfile,
+    r3_sensor: &dyn Fn() -> bool,
 ) -> Result<&'static PlatformProfile> {
     if has(b"apple,t8103") {
         return Ok(&T8103);
@@ -710,6 +814,14 @@ fn select(
     if has(b"apple,t8122") {
         return Ok(&T8122);
     }
+    // Selected by the SoC. The SEP, its DART and spi2 are T6030 blocks at the
+    // same addresses on every T6030 Mac. Whether a board has the sensor wired
+    // is the board device tree's job: a board enables sep_mbox, spi2 and the
+    // mesa node only once its ADT has been read (J514s today); on the others
+    // they stay disabled and nothing binds.
+    if has(b"apple,t6030") {
+        return Ok(&T6030);
+    }
     if has(b"apple,t6040") {
         return Ok(&T6040);
     }
@@ -720,11 +832,18 @@ fn select(
         return Ok(&T6050);
     }
     if has(b"apple,t8132") {
+        if r3_sensor() {
+            return Ok(&T8132_R3);
+        }
         return Ok(&T8132);
     }
     // The J815 and J813 ADTs have the sensor (mesa) on spi2 at 0x3a5108000.
     if has(b"apple,t8142") {
         return Ok(&T8142);
+    }
+    // The J804 ADT has the V3 sensor (mesa) on spi2 at 0x331108000.
+    if has(b"apple,t8152") {
+        return Ok(&T8152);
     }
     Err(ENODEV)
 }
@@ -749,7 +868,7 @@ mod tests {
         ];
         for (soc, board, admitted) in cases {
             let has = |c: &[u8]| c == soc || c == board;
-            let selected = select(&has, &|| &T6020);
+            let selected = select(&has, &|| &T6020, &|| false);
             assert_eq!(
                 matches!(selected, Ok(profile) if profile.name == T8142.name),
                 admitted
@@ -806,10 +925,39 @@ mod tests {
         assert!(T6040.xart_guard == 1);
     }
 
-    /// The name of the profile `select` picks for a root `compatible` list.
+    #[test]
+    fn per_user_keybags_follow_the_key_store_and_the_designate_defect() {
+        // The 13.5 key store's own user-bag requests: run on T8103 (J293);
+        // T6000 and T6020 on the 13.5 store use the same requests.
+        for p in [&T8103, &T6000, &T6020_SEPOS13] {
+            assert!(matches!(p.key_store, KeyStore::Sepos13 { .. }));
+            assert!(!p.designate_unanswered);
+            assert!(p.per_user_keybags());
+        }
+        // The measured unanswered DESIGNATE.
+        assert!(T8112.designate_unanswered);
+        assert!(!T8112.per_user_keybags());
+        // Every other variant-5 enclave.
+        for p in [
+            &T6020, &T8140, &T8122, &T6040, &T6041, &T6050, &T8132, &T8142,
+        ] {
+            assert!(p.key_store == KeyStore::Variant5);
+            assert!(!p.designate_unanswered);
+            assert!(p.per_user_keybags());
+        }
+    }
+
+    /// The name of the profile `select` picks for a root `compatible` list
+    /// without an explicit R3 sensor node.
     fn picked(compatibles: &[&[u8]]) -> Option<&'static str> {
+        picked_with_r3(compatibles, false)
+    }
+
+    /// The name of the profile `select` picks for a root `compatible` list and
+    /// whether the device tree names an R3 Mesa sensor.
+    fn picked_with_r3(compatibles: &[&[u8]], r3_sensor: bool) -> Option<&'static str> {
         let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
-        select(&has, &|| &T6020).ok().map(|p| p.name)
+        select(&has, &|| &T6020, &|| r3_sensor).ok().map(|p| p.name)
     }
 
     /// The profile follows the SoC compatible alone; the board compatible
@@ -820,12 +968,14 @@ mod tests {
         assert_eq!(picked(&[b"apple,j715", b"apple,t8132"]), Some(T8132.name));
         assert_eq!(picked(&[b"apple,j604", b"apple,t8132"]), Some(T8132.name));
         assert_eq!(picked(&[b"apple,j773g", b"apple,t8132"]), Some(T8132.name));
-        assert_eq!(picked(&[b"apple,j613", b"apple,t8132"]), Some(T8132.name));
         assert_eq!(picked(&[b"apple,t8132"]), Some(T8132.name));
         assert_eq!(picked(&[b"apple,j713", b"apple,t8122"]), Some(T8122.name));
         assert_eq!(picked(&[b"apple,j613", b"apple,t8122"]), Some(T8122.name));
         assert_eq!(picked(&[b"apple,j504", b"apple,t8122"]), Some(T8122.name));
         assert_eq!(picked(&[b"apple,j700", b"apple,t8140"]), Some(T8140.name));
+        assert_eq!(picked(&[b"apple,j514s", b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,j516s", b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,j616s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j614s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j773s", b"apple,t6040"]), Some(T6040.name));
@@ -842,6 +992,8 @@ mod tests {
         assert_eq!(picked(&[b"apple,j813", b"apple,t8142"]), Some(T8142.name));
         assert_eq!(picked(&[b"apple,j815", b"apple,t8142"]), Some(T8142.name));
         assert_eq!(picked(&[b"apple,j704", b"apple,t8142"]), Some(T8142.name));
+        assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), Some(T8152.name));
+        assert_eq!(picked(&[b"apple,t8152"]), Some(T8152.name));
         assert_eq!(picked(&[b"apple,j316s", b"apple,t6000"]), Some(T6000.name));
         assert_eq!(picked(&[b"apple,j413", b"apple,t8112"]), Some(T8112.name));
         assert_eq!(picked(&[b"apple,j713"]), None);
@@ -853,7 +1005,6 @@ mod tests {
     fn unprofiled_socs_are_refused() {
         assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
         assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
-        assert_eq!(picked(&[b"apple,j804", b"apple,t8152"]), None);
         assert_eq!(picked(&[]), None);
     }
 
@@ -865,7 +1016,7 @@ mod tests {
     /// profile naming one of the known Mesa revisions.
     #[test]
     fn every_touch_id_mac_gets_a_sensor_the_shared_path_decodes() {
-        let macs: [&[&[u8]]; 25] = [
+        let macs: [&[&[u8]]; 27] = [
             &[b"apple,j313", b"apple,t8103"],
             &[b"apple,j316s", b"apple,t6000"],
             &[b"apple,j316c", b"apple,t6001"],
@@ -875,6 +1026,7 @@ mod tests {
             &[b"apple,j415", b"apple,t8112"],
             &[b"apple,j613", b"apple,t8122"],
             &[b"apple,j615", b"apple,t8122"],
+            &[b"apple,j514s", b"apple,t6030"],
             &[b"apple,j614s", b"apple,t6040"],
             &[b"apple,j616s", b"apple,t6040"],
             &[b"apple,j616c", b"apple,t6041"],
@@ -891,16 +1043,47 @@ mod tests {
             &[b"apple,j704", b"apple,t8142"],
             &[b"apple,j813", b"apple,t8142"],
             &[b"apple,j815", b"apple,t8142"],
+            &[b"apple,j804", b"apple,t8152"],
         ];
         for compatibles in macs {
             let has = |c: &[u8]| compatibles.iter().any(|x| *x == c);
-            let selected = select(&has, &|| &T6020);
+            let selected = select(&has, &|| &T6020, &|| false);
             assert!(selected.is_ok());
             if let Ok(profile) = selected {
                 assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&profile.sensor.expected_id));
             }
         }
         assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&T6020_SEPOS13.sensor.expected_id));
+        assert!(crate::sensor::KNOWN_IDENTIFIERS.contains(&T8132_R3.sensor.expected_id));
+    }
+
+    #[test]
+    fn t8132_r3_sensor_selects_no_nonce_profile() {
+        // Sensor generation drives the T8132 profile, never the board name.
+        assert_eq!(
+            picked_with_r3(&[b"apple,j604", b"apple,t8132"], true),
+            Some(T8132_R3.name)
+        );
+        assert_eq!(
+            picked_with_r3(&[b"apple,j713", b"apple,t8132"], true),
+            Some(T8132_R3.name)
+        );
+        assert_eq!(picked_with_r3(&[b"apple,t8132"], true), Some(T8132_R3.name));
+        assert_eq!(
+            picked_with_r3(&[b"apple,j713", b"apple,t8132"], false),
+            Some(T8132.name)
+        );
+        assert_eq!(
+            picked_with_r3(&[b"apple,j613", b"apple,t8122"], true),
+            Some(T8122.name)
+        );
+        assert!(T8132_R3.sensor.mode == SpiMode::Mode1);
+        assert!(T8132_R3.sensor.expected_id == T8122.sensor.expected_id);
+        assert!(T8132_R3.sensor.controller_base == T8132.sensor.controller_base);
+        assert!(!T8132_R3.nonce_session && T8132_R3.wide_dma_mask && T8132_R3.persistent_enrol);
+        assert!(T8132_R3.shmem_capacity == T8122.shmem_capacity);
+        assert!(T8132_R3.xart_guard == T8122.xart_guard);
+        assert!(core::ptr::eq(T8132_R3.dart_window, T8122.dart_window));
     }
 
     #[test]
@@ -963,7 +1146,7 @@ mod dart_window_tests {
 /// The owner-qualified J613 OS-firmware lane; system firmware may differ.
 pub(crate) fn j613_26_6_2() -> bool {
     machine_has(b"apple,j613")
-        && chosen_string(c"asahi,os-fw-version")
+        && chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"])
             .as_deref()
             .is_some_and(os_firmware_26_6_2)
 }

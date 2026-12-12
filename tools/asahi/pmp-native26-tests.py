@@ -44,21 +44,42 @@ static bool of_machine_is_compatible(const char *c) { (void)c; return board; }
 static bool of_device_is_compatible(struct device_node *p,const char *c) { (void)p;(void)c;return native; }
 static bool of_device_is_available(struct device_node *p) { return p->available; }
 static struct device_node *of_parse_phandle(struct device_node *p,const char *k,int i) { (void)k;(void)i;return p->report; }
+static const char *opt_aurora, *opt_asahi;
+static int opt_aurora_len, opt_asahi_len;
 static int of_property_read_string(struct device_node *p,const char *k,const char **s) {
- (void)p;(void)k;*s=baduuid?"bad":"EFD60284-7C58-33A9-8522-CB3366AF6040";return 0;
+ (void)p;
+ if (!strcmp(k,"aurora,j613-25g83-dcpext")) {
+  if (!opt_aurora || opt_aurora_len <= 0 || !memchr(opt_aurora,'\0',opt_aurora_len)) return -22;
+  *s=opt_aurora;return 0;
+ }
+ if (!strcmp(k,"asahi,j613-25g83-dcpext")) {
+  if (!opt_asahi || opt_asahi_len <= 0 || !memchr(opt_asahi,'\0',opt_asahi_len)) return -22;
+  *s=opt_asahi;return 0;
+ }
+ *s=baduuid?"bad":"EFD60284-7C58-33A9-8522-CB3366AF6040";return 0;
 }
 static const void *of_get_property(struct device_node *p,const char *k,int *len) {
  (void)p;
- if (!strcmp(k,"asahi,j613-25g83-dcpext")) { *len=2;return optin?"1":NULL; }
  if (!strcmp(k,"apple,tunable-soc-device")) { *len=nt;return table; }
  if (!strcmp(k,"apple,tunable-soc-device-ps-group")) { *len=ng;return group; }
  if (!strcmp(k,"apple,tunable-ptd-range")) { *len=nr;return ranges; }
  return NULL;
 }
+/* include/linux/soc/apple/chosen.h: aurora,<key> first, then asahi,<key>; skip degenerate. */
+static int aurora_chosen_read_string(struct device_node *p,const char *k,const char **out) {
+ char n[64]; const char *v=NULL;
+ if (!p) return -22;
+ snprintf(n,sizeof(n),"aurora,%s",k);
+ if (!of_property_read_string(p,n,&v) && v && v[0]) { *out=v; return 0; }
+ snprintf(n,sizeof(n),"asahi,%s",k);
+ if (!of_property_read_string(p,n,&v) && v && v[0]) { *out=v; return 0; }
+ return -22;
+}
 '''
 main = r'''
 static void reset(void) {
  board=native=optin=true;baduuid=false;nodes=1;nt=sizeof(table);ng=8;nr=64;
+ opt_aurora=NULL;opt_aurora_len=0;opt_asahi="1";opt_asahi_len=2;
  memset(table,0,sizeof(table));memset(group,0,sizeof(group));memset(ranges,0,sizeof(ranges));
  for(unsigned i=0;i<20;i++) put32(100+i,table+i*0x7c);
  put32(8,table+11*0x7c);put32(9,table+12*0x7c);put32(18,table+19*0x7c);
@@ -72,7 +93,13 @@ static void reset(void) {
 static int admit(void) { struct device d={.of_node=&report};struct apple_pmp_report r={.dev=&d};return apple_pmp_native_records(&r); }
 int main(void) {
  reset();assert(!admit());
- reset();optin=false;board=false;assert(!admit()); /* Off leaves the old path intact. */
+ reset();optin=false;opt_asahi=NULL;board=false;assert(!admit()); /* Off leaves the old path intact. */
+ /* aurora,j613-25g83-dcpext alone admits; empty/NUL/unterminated aurora falls back to asahi; "0" overrides. */
+ reset();opt_aurora="1";opt_aurora_len=2;opt_asahi=NULL;board=false;assert(admit());
+ reset();opt_aurora="";opt_aurora_len=0;board=false;assert(admit());
+ reset();opt_aurora="";opt_aurora_len=1;board=false;assert(admit());
+ reset();opt_aurora="0";opt_aurora_len=1;board=false;assert(admit());
+ reset();opt_aurora="0";opt_aurora_len=2;board=false;assert(!admit());
  reset();native=false;assert(!admit());
  reset();board=false;assert(admit());
  reset();nodes=0;assert(admit());

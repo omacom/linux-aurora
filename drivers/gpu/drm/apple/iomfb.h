@@ -220,6 +220,11 @@ enum dcpep_method {
 	dcpep_v27_peer_a372,
 	dcpep_v27_peer_a373,
 	dcpep_v27_peer_a449,
+	/*
+	 * Firmware 27.2 UPPipe colour manager mode (dcp_methods_27_2 only),
+	 * see dcp_v27_set_cm_mode(). No 27.0 ID, so it is never required.
+	 */
+	dcpep_v27_cm_mode_a007,
 	dcpep_num_methods
 };
 
@@ -242,9 +247,27 @@ struct dcp_method_entry {
 
 /* The IOMFB method table of a firmware 27.x build, by its compat string; NULL if unknown. */
 const struct dcp_method_entry *iomfb_v27_methods(const char *compat);
+/*
+ * Firmware 27 method numbering of a display processor generation, from its
+ * match data: the common one, or a generation that numbers some methods
+ * differently in the same build.
+ */
+enum dcp_v27_variant {
+	DCP_V27_VARIANT_COMMON = 0,
+	DCP_V27_VARIANT_H17P,
+	/* No firmware 27 interface known: a 27 or later build is not started. */
+	DCP_V27_VARIANT_NONE,
+};
+
+const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
+							 enum dcp_v27_variant variant);
 bool iomfb_v27_methods_renumbered(const struct dcp_method_entry *methods);
 int iomfb_v27_tag(const struct dcp_method_entry *methods, const char *tag, char *out);
 bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods);
+/* The A352 property id that makes XRGB's X byte opaque on a 27.x build, 0 if unknown. */
+u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods);
+/* Whether that id is verified on hardware for the build: XRGB is offered on its strength. */
+bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods);
 const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,
 						       const struct dcp_method_entry *methods);
 /* The first method of a firmware 27.x table that has no ID, NULL if none. */
@@ -256,6 +279,7 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 bool iomfb_validate_callback_h17p(int tag, u32 in_len, u32 out_len);
 struct apple_dcp;
 bool iomfb_channels_idle(struct apple_dcp *dcp);
+int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms);
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on);
 bool iomfb_v27_sleep_described(struct apple_dcp *dcp);
 void iomfb_v27_wake_present(struct apple_dcp *dcp);
@@ -501,7 +525,7 @@ struct dcp_get_mode_info_resp_v26_6 {
 	u8 opaque[0x74];
 } __packed;
 
-/* A469 abort_swaps_dcp takes the bare client identity. */
+/* Desktop 26.6 (A469), 27.0 (A479), and 27.2 (A529) take the bare client identity. */
 struct iomfb_abort_swaps_dcp_req_v26_6 {
 	u64 client;
 } __packed;

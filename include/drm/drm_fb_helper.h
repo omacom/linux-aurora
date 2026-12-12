@@ -155,6 +155,14 @@ struct drm_fb_helper {
 	struct work_struct resume_work;
 
 	/**
+	 * @damage_held:
+	 *
+	 * The damage worker has held damage in the current system sleep, so it
+	 * logs that once per sleep. Only the damage worker uses it.
+	 */
+	bool damage_held;
+
+	/**
 	 * @lock:
 	 *
 	 * Top-level FBDEV helper lock. This protects all internal data
@@ -263,6 +271,7 @@ void drm_fb_helper_deferred_io(struct fb_info *info, struct list_head *pagerefli
 void drm_fb_helper_set_suspend(struct drm_fb_helper *fb_helper, bool suspend);
 void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 					bool suspend);
+bool drm_fb_helper_in_system_sleep(struct drm_fb_helper *helper);
 
 int drm_fb_helper_setcmap(struct fb_cmap *cmap, struct fb_info *info);
 

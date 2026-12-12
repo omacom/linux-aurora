@@ -242,6 +242,9 @@ static const struct dart_test_bad_cfg dart_test_bad_cfgs[] = {
 	{ "pgsize-8k", APPLE_DART, SZ_8K, 32, 36 },
 	{ "pgsize-bitmap", APPLE_DART, SZ_4K | SZ_16K, 32, 36 },
 	{ "4k-ias42-too-deep", APPLE_DART2, SZ_4K, 42, 42 },
+	{ "ias-zero", APPLE_DART, SZ_4K, 0, 36 },
+	{ "4k-ias-eq-pgshift", APPLE_DART, SZ_4K, 12, 36 },
+	{ "16k-ias-eq-pgshift", APPLE_DART2, SZ_16K, 14, 42 },
 };
 
 static void dart_test_bad_cfg_desc(const struct dart_test_bad_cfg *b, char *desc)
@@ -765,6 +768,116 @@ static void dart_test_teardown_free(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dart_test_iommu_pages(), before);
 }
 
+/*
+ * IOVAs at or past 2^ias must never map, translate, or unmap valid mappings,
+ * including addresses whose top bits wrap past the root index mask to alias 0.
+ */
+static void dart_test_iova_bounds_no_alias(struct kunit *test)
+{
+	struct dart_test *t = test->priv;
+	size_t mapped;
+	long pages;
+	size_t unmapped;
+
+	/* 16 KiB DART2 (ias=36): BIT_ULL(47) wraps (iova >> 36) & 0x7ff to 0. */
+	dart_test_alloc(test, APPLE_DART2, SZ_16K, 36, 42);
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, 0, 0x10000000, 1, IOMMU_READ, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, BIT_ULL(47)), 0ULL);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, BIT_ULL(47), 0x20000000, 1, IOMMU_READ, &mapped),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	kunit_warning_suppress(test) {
+		unmapped = dart_test_unmap(t, BIT_ULL(47), 1, NULL);
+		KUNIT_EXPECT_EQ(test, unmapped, (size_t)0);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 1);
+	}
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 0), 0x10000000ULL);
+
+	/* 4 KiB DART1 (ias=32): BIT_ULL(39) wraps (iova >> 30) & 0x1ff to 0. */
+	dart_test_alloc(test, APPLE_DART, SZ_4K, 32, 36);
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, 0, 0x20000000, 1, IOMMU_READ, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, BIT_ULL(39)), 0ULL);
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, BIT_ULL(39), 0x30000000, 1, IOMMU_READ, &mapped),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	kunit_warning_suppress(test) {
+		unmapped = dart_test_unmap(t, BIT_ULL(39), 1, NULL);
+		KUNIT_EXPECT_EQ(test, unmapped, (size_t)0);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 1);
+	}
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 0), 0x20000000ULL);
+
+	/* 16 KiB DART1 (ias=32): BIT_ULL(32) is past 2^ias inside the 36-bit TTBR. */
+	dart_test_alloc(test, APPLE_DART, SZ_16K, 32, 36);
+	pages = dart_test_iommu_pages();
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, BIT_ULL(32), 0x30000000, 1, IOMMU_READ, &mapped),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, BIT_ULL(32)), 0ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_iommu_pages(), pages);
+
+	/* 16 KiB DART2 (ias=42): BIT_ULL(42) is past ias; BIT_ULL(58) wraps to 0. */
+	dart_test_alloc(test, APPLE_DART2, SZ_16K, 42, 42);
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, 0, 0x40000000, 1, IOMMU_READ, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, BIT_ULL(42), 0x50000000, 1, IOMMU_READ, NULL),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, BIT_ULL(42)), 0ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, BIT_ULL(58), 0x50000000, 1, IOMMU_READ, NULL),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, BIT_ULL(58)), 0ULL);
+	kunit_warning_suppress(test) {
+		unmapped = dart_test_unmap(t, BIT_ULL(58), 1, NULL);
+		KUNIT_EXPECT_EQ(test, unmapped, (size_t)0);
+		KUNIT_EXPECT_SUPPRESSED_WARNING_COUNT(test, 1);
+	}
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 0), 0x40000000ULL);
+
+	/* Sub-table ias (16 bits = 4x 16 KiB pages): multi-page map/unmap stops at 2^ias. */
+	dart_test_alloc(test, APPLE_DART2, SZ_16K, 16, 42);
+	mapped = 0;
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, 2 * SZ_16K, 0x60000000, 4, IOMMU_READ, &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)(2 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 3 * SZ_16K), 0x60004000ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 4 * SZ_16K), 0ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_unmap(t, 2 * SZ_16K, 4, NULL), (size_t)(2 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, 2 * SZ_16K), 0ULL);
+}
+
+/* 64-bit pgcount values with bit 31+ set must not truncate via signed int. */
+static void dart_test_unmap_large_pgcount(struct kunit *test)
+{
+	const unsigned long start = SZ_32M - 3 * SZ_16K;
+	struct dart_test *t = test->priv;
+
+	dart_test_alloc(test, APPLE_DART2, SZ_16K, 36, 42);
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, start, 0x10000000, 3, IOMMU_READ, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dart_test_unmap(t, start, BIT_ULL(31), NULL), (size_t)(3 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, start), 0ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, start + 2 * SZ_16K), 0ULL);
+
+	KUNIT_ASSERT_EQ(test, dart_test_map(t, start, 0x20000000, 3, IOMMU_READ, NULL), 0);
+	KUNIT_EXPECT_EQ(test, dart_test_unmap(t, start, BIT_ULL(32), NULL), (size_t)(3 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, start), 0ULL);
+	KUNIT_EXPECT_EQ(test, dart_test_phys(t, start + 2 * SZ_16K), 0ULL);
+}
+
+/* Mapping zero pages must not allocate intermediate page tables. */
+static void dart_test_map_zero_pgcount(struct kunit *test)
+{
+	struct dart_test *t = test->priv;
+	size_t mapped = 0;
+	long pages;
+
+	dart_test_alloc(test, APPLE_DART2, SZ_16K, 36, 42);
+	pages = dart_test_iommu_pages();
+	KUNIT_EXPECT_EQ(test, dart_test_map(t, 0, 0x4000, 0, IOMMU_READ, &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	KUNIT_EXPECT_EQ(test, dart_test_iommu_pages(), pages);
+}
+
 static struct kunit_case io_pgtable_dart_test_cases[] = {
 	KUNIT_CASE_PARAM(dart_test_alloc_layout, dart_test_layout_gen_params),
 	KUNIT_CASE_PARAM(dart_test_alloc_reject, dart_test_bad_cfg_gen_params),
@@ -781,6 +894,9 @@ static struct kunit_case io_pgtable_dart_test_cases[] = {
 	KUNIT_CASE(dart_test_unmap_partial),
 	KUNIT_CASE(dart_test_iova_to_phys_miss),
 	KUNIT_CASE_PARAM(dart_test_teardown_free, dart_test_teardown_gen_params),
+	KUNIT_CASE(dart_test_iova_bounds_no_alias),
+	KUNIT_CASE(dart_test_unmap_large_pgcount),
+	KUNIT_CASE(dart_test_map_zero_pgcount),
 	{}
 };
 

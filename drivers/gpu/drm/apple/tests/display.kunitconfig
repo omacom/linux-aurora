@@ -10,3 +10,16 @@ CONFIG_BACKLIGHT_CLASS_DEVICE=y
 CONFIG_DRM_APPLE=y
 CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST=y
 CONFIG_OF_OVERLAY=y
+# The audio cases in audio.c and av.c.
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_DMADEVICES=y
+CONFIG_DRM_APPLE_AUDIO=y
+CONFIG_DRM_APPLE_DCP_T6030_AUDIO=y
+# The firmware message parsers and the IOMFB callback dispatcher (iomfb-parser-test.c).
+CONFIG_DRM_APPLE_PARSER_KUNIT_TEST=y
+# The firmware 27 sleep cases in dcp-firmware-test.c.
+CONFIG_HOTPLUG_CPU=y
+CONFIG_SUSPEND=y
+CONFIG_APPLE_DART=y
+CONFIG_APPLE_SOC_SLEEP=y

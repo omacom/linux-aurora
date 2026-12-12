@@ -1,0 +1,85 @@
+What:		/dev/aop-voicetrigger
+Date:		December 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		The voice trigger of the Apple "Always-on" Processor (AOP): a
+		wake-word detector that runs on the AOP from a detection model
+		userspace supplies. It hears the built-in microphones through
+		the AOP's low-power input and sends the host a report for each
+		detection; no audio reaches the host. The device exists when
+		the AOP firmware offers the voice trigger.
+
+		One process opens it at a time; a second open() fails with
+		EBUSY. Nothing listens until a model is written, and listening
+		stops when the file is closed.
+
+		write()
+			The whole model in one write() of at most 40960
+			bytes (EFBIG beyond). The AOP starts listening with
+			it, replacing the model in use. The model is the AOP
+			engine's own format (a "CBLOB" detection network).
+			On any error nothing listens. Errors:
+
+			==========  ===========================================
+			EINVAL      empty, or the engine refused the model
+			EFBIG       larger than 40960 bytes
+			EFAULT      the buffer could not be read
+			ENOMEM      out of memory
+			EAGAIN      the system is entering or leaving a sleep
+			ETIMEDOUT   the AOP did not answer, or the engine did
+			            not reach the state it was asked for
+			EIO         the AOP refused a request
+			EBUSY       another AOP service is the wake source
+			ENODEV      the device was unbound, or the AOP has no
+			            audio service
+			==========  ===========================================
+
+		read()
+			Blocks until there is a detection (EAGAIN with
+			O_NONBLOCK), then returns as many whole 32-byte
+			records as fit (EINVAL if not one does; EFAULT if
+			not one could be copied; records that could not be
+			copied are read again next time, unless the queue
+			filled meanwhile). Each record,
+			little endian:
+
+			==  ===  ==================================================
+			0   u64  CLOCK_BOOTTIME (ns) when the report arrived
+			8   u64  the trigger time on the AOP's clock (us)
+			16  u64  the first sample of the phrase, in the AOP's 16 kHz
+			         input count
+			24  u32  the score the engine reports, an IEEE 754 single;
+			         informative only: on J414s the first report after
+			         the engine is set up (a model written, or the
+			         set-up after a resume) reads negative
+			28  u32  zero
+			==  ===  ==================================================
+
+			Up to 16 detections are kept; older ones are dropped
+			first. Once the device is unbound, read() and write()
+			fail with ENODEV. When the engine could not be set up
+			again after a resume (below), nothing listens and the
+			next read() fails once with EIO; writing the model
+			again starts listening again.
+
+		poll()
+			POLLIN when a detection can be read; POLLERR when the
+			engine could not be set up again after a resume;
+			POLLERR and POLLHUP once the device is unbound.
+
+		While it listens, the voice trigger is a wake source of its
+		platform device (/sys/bus/platform/devices/aop_voicetrigger.*):
+		with power/wakeup "enabled", the default, each detection is a
+		wakeup event, and the AOP keeps the voice trigger's endpoint
+		running through suspend-to-idle (not through a firmware-driven
+		suspend, in which the AOP did not hear on J414s). Write
+		"disabled" to power/wakeup to restore the usual sleep. Whether a
+		detection during a sleep wakes the system has not been shown
+		yet on any Mac; detections made before the sleep are read after
+		it. After every system resume the driver sets the engine up
+		again with the model it holds: on J414s it reported nothing
+		more after a 110 s suspend-to-idle otherwise.
+
+		On AOP firmware whose EPIC protocol carries no commands
+		(version 4: T8140, T8142, T8152, T6050) the device does not
+		exist.

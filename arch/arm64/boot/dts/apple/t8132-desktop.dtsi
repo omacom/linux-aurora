@@ -11,6 +11,7 @@
 
 #include "t8132-jxxx.dtsi"
 #include "t8132-apcie-port2.dtsi"
+#include <dt-bindings/gpio/gpio.h>
 
 / {
 	aliases {
@@ -25,4 +26,55 @@
 		/* To be filled by the loader */
 		local-mac-address = [00 10 18 00 00 00];
 	};
+};
+
+/*
+ * Explicit status = "okay" is required on both APCIE GP power domains so
+ * t8132_pmgr_policy() does not inject status = "disabled" against the J713
+ * baseline. Keep ps_apcie_sys_gp always-on while pcie0 has no explicit
+ * power-domains reference, and wire dart_apcie0 to it across all T8132
+ * desktops (J623, J624, J773g).
+ */
+&ps_apcie_gp {
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&dart_apcie0 {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+/*
+ * The radio's CLKREQ# is AP GPIO 160 across T8132 ADTs
+ * (/arm-io/apcie/pci-bridge0 function-clkreq).
+ */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
+/* The two shared Type-C ports support DisplayPort alt mode on all T8132 boards. */
+&atcphy0 {
+	apple,dp-alt-mode;
+};
+
+&atcphy1 {
+	apple,dp-alt-mode;
+};
+
+/* Match T8132 laptops: enable in-band PCIe MSI WoWLAN in s2idle. */
+&wifi0 {
+	wakeup-source;
+};
+
+/*
+ * T8132 desktops (Mac mini J773g, iMac J623/J624) have no built-in SPI
+ * Touch ID sensor; run the SEP without biometrics for hwrng, trusted keys,
+ * and HDCP.
+ */
+&sep {
+	apple,no-biometric-sensor;
 };

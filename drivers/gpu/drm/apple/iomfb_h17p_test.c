@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/unaligned.h>
 
+#include "dcp-internal.h"
 #include "iomfb_h17p.h"
 
 static void h17p_surface_wire_test(struct kunit *test)
@@ -204,8 +205,128 @@ static void h17p_present_retire_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_present_complete_h17p(&state, id));
 }
 
+static void h17p_interchange_surface_wire_test(struct kunit *test)
+{
+	struct dcp_swap_submit_req_h17p *request;
+	struct dcp_present_h17p *wire;
+	struct dcp_surface *surface;
+	const struct dcp_surface *wire_surf;
+
+	request = kunit_kzalloc(test, sizeof(*request), GFP_KERNEL);
+	wire = kunit_kmalloc(test, sizeof(*wire), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, request);
+	KUNIT_ASSERT_NOT_NULL(test, wire);
+	surface = &request->surf[0].base;
+	memset(wire, 0xa5, sizeof(*wire));
+
+	surface->plane_cnt = 2;
+	surface->plane_cnt2 = 2;
+	surface->format = DCP_FORMAT_P420;
+	surface->stride = 25600;
+	surface->pix_size = 4;
+	surface->pel_w = 3;
+	surface->pel_h = 1;
+	surface->width = 640;
+	surface->height = 360;
+	surface->buf_size = 481280;
+	surface->has_comp = 1;
+	surface->has_planes = 1;
+	surface->has_compr_info = 1;
+
+	surface->planes[0].width = 640;
+	surface->planes[0].height = 360;
+	surface->planes[0].stride = 25600;
+	surface->planes[0].size = 323584;
+	surface->planes[0].tile_size = 1280;
+	surface->planes[0].tile_w = 32;
+	surface->planes[0].tile_h = 32;
+	surface->planes[0].address_fmt = DCP_ADDR_FMT_INTERCHANGE_TILED;
+	surface->compression_info[0] = (struct dcp_compression_info){
+		.tile_w = 32,
+		.tile_h = 32,
+		.metadata_offset = 307200,
+		.data_offset = 0,
+		.meta_bytes = 32,
+		.tiles_w = 20,
+		.tiles_h = 12,
+		.compression_type = DCP_COMPRESSION_INTERCHANGE,
+		.tile_bytes = 1280,
+		.row_stride = 25600,
+	};
+
+	surface->planes[1].width = 320;
+	surface->planes[1].height = 180;
+	surface->planes[1].base = 323584;
+	surface->planes[1].offset = 323584;
+	surface->planes[1].stride = 12800;
+	surface->planes[1].size = 157696;
+	surface->planes[1].tile_size = 640;
+	surface->planes[1].tile_w = 16;
+	surface->planes[1].tile_h = 16;
+	surface->planes[1].address_fmt = DCP_ADDR_FMT_INTERCHANGE_TILED;
+	surface->compression_info[1] = (struct dcp_compression_info){
+		.tile_w = 16,
+		.tile_h = 16,
+		.metadata_offset = 477184,
+		.data_offset = 323584,
+		.meta_bytes = 8,
+		.tiles_w = 20,
+		.tiles_h = 12,
+		.compression_type = DCP_COMPRESSION_INTERCHANGE,
+		.tile_bytes = 640,
+		.row_stride = 12800,
+	};
+
+	request->surf_iova[0] = 0x100000000ULL;
+	request->surf_null[0] = false;
+	request->surf_null[1] = true;
+	request->surf_null[2] = true;
+	request->surf_null[3] = true;
+
+	iomfb_serialize_present_h17p(wire, request);
+
+	wire_surf = &wire->surf[0].base;
+	KUNIT_EXPECT_EQ(test, wire_surf->format, DCP_FORMAT_P420);
+	KUNIT_EXPECT_EQ(test, wire_surf->pix_size, (u16)4);
+	KUNIT_EXPECT_EQ(test, wire_surf->pel_w, (u8)3);
+	KUNIT_EXPECT_EQ(test, wire_surf->pel_h, (u8)1);
+	KUNIT_EXPECT_EQ(test, wire_surf->has_compr_info, 1ULL);
+	KUNIT_EXPECT_EQ(test, wire_surf->planes[0].address_fmt,
+			(u8)DCP_ADDR_FMT_INTERCHANGE_TILED);
+	KUNIT_EXPECT_EQ(test, wire_surf->planes[1].address_fmt,
+			(u8)DCP_ADDR_FMT_INTERCHANGE_TILED);
+	KUNIT_EXPECT_EQ(test, wire_surf->compression_info[0].compression_type,
+			(u32)DCP_COMPRESSION_INTERCHANGE);
+	KUNIT_EXPECT_EQ(test, wire_surf->compression_info[0].metadata_offset,
+			307200U);
+	KUNIT_EXPECT_EQ(test, wire_surf->compression_info[1].data_offset,
+			323584U);
+	KUNIT_EXPECT_EQ(test, wire_surf->compression_info[1].metadata_offset,
+			477184U);
+}
+
+static void h17p_surface_element_geometry_hw_data_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	KUNIT_EXPECT_FALSE(test, dcp_surface_element_geometry(dcp));
+
+	dcp->hw.surface_element_geometry = true;
+	KUNIT_EXPECT_TRUE(test, dcp_surface_element_geometry(dcp));
+
+	dcp->hw.surface_element_geometry = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_surface_element_geometry(dcp));
+}
+
 static struct kunit_case h17p_present_cases[] = {
 	KUNIT_CASE(h17p_surface_wire_test),
+	KUNIT_CASE(h17p_interchange_surface_wire_test),
+	KUNIT_CASE(h17p_surface_element_geometry_hw_data_test),
 	KUNIT_CASE(h17p_opaque_x_parameter_test),
 	KUNIT_CASE(h17p_callback_bounds_test),
 	KUNIT_CASE(h17p_present_abort_test),

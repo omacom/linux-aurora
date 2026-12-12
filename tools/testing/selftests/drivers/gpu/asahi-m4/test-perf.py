@@ -44,6 +44,18 @@ image_clpc = node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
 ])])
 blob_clpc = out / 'measured-perf-clpc.adt'
 blob_clpc.write_bytes(image_clpc)
+# One voltage table per cluster and the numbered firmware nub, as on T6031.
+sgx_tables = dict(properties)
+sgx_tables['perf-state-table-count'] = struct.pack('<I', 4)
+for name in ('perf-states', 'perf-states-sram'):
+    sgx_tables[name] = properties[name] * 4
+image_tables = node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
+    node({'name': b'sgx\0', **sgx_tables}),
+    node({'name': b'gfx-asc\0'}, [node({'name': b'iop-gfx-nub0\0',
+                                        'coredump-copy-buffer': struct.pack('<I', 0x8000)})]),
+])])
+blob_tables = out / 'measured-perf-tables.adt'
+blob_tables.write_bytes(image_tables)
 backend = root / 'drivers/gpu/drm/asahi/g16'
 source = r'''
 #![allow(dead_code)]
@@ -55,6 +67,7 @@ mod backend {
 use backend::{adt::perf, board::data, fw::initdata as wire};
 const MEASURED: &[u8] = include_bytes!("@FIXTURE@");
 const MEASURED_CLPC: &[u8] = include_bytes!("@FIXTURE_CLPC@");
+const MEASURED_TABLES: &[u8] = include_bytes!("@FIXTURE_TABLES@");
 fn put32(out: &mut [u8], at: usize, value: u32) { out[at..at+4].copy_from_slice(&value.to_le_bytes()); }
 fn property_offset(data: &[u8], name: &[u8]) -> usize {
     data.windows(32).position(|value| value.starts_with(name) && value[name.len()..].iter().all(|&x| x==0)).unwrap()
@@ -62,7 +75,7 @@ fn property_offset(data: &[u8], name: &[u8]) -> usize {
 fn set_cell(data: &mut [u8], name: &[u8], value: u32) {
     let at = property_offset(data, name) + 36; put32(data, at, value);
 }
-fn source() -> perf::Source { perf::parse(MEASURED, b"gpu,t8132").unwrap() }
+fn source() -> perf::Source { perf::parse(MEASURED, b"gpu,t8132", 1).unwrap() }
 fn tables() -> wire::Performance { data::select(&source()).unwrap() }
 fn input(performance: wire::Performance) -> wire::Input {
     const HOST: u64 = wire::HOST_START;
@@ -232,7 +245,7 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
             put32(&mut raw,at+i*8+4,mv+5);
         }
     }
-    let p=data::select(&perf::parse(&raw, b"gpu,t8132").unwrap()).unwrap();
+    let p=data::select(&perf::parse(&raw, b"gpu,t8132", 1).unwrap()).unwrap();
     let encoded=encode(p.clone()).unwrap();let main=&encoded[wire::id::MAIN];
     for i in 0..10 {
         assert_eq!(get32(main,0xfc8+i*4),p.frequency[i]);
@@ -245,35 +258,35 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     assert_eq!(p.frequency[9],1471);assert_eq!(p.voltage[9],975);
 }
 #[test] fn truncations_and_overflowing_tree_headers_reject_without_panic() {
-    for end in 0..MEASURED.len() {assert!(perf::parse(&MEASURED[..end], b"gpu,t8132").is_err());}
+    for end in 0..MEASURED.len() {assert!(perf::parse(&MEASURED[..end], b"gpu,t8132", 1).is_err());}
     for at in [0,4,40,property_offset(MEASURED,b"perf-states")+32,property_offset(MEASURED,b"compatible")+32] {
         let mut bad=MEASURED.to_vec();put32(&mut bad,at,u32::MAX);
-        assert!(perf::parse(&bad, b"gpu,t8132").is_err());
+        assert!(perf::parse(&bad, b"gpu,t8132", 1).is_err());
     }
-    assert!(perf::parse(&vec![0;0x20_0001], b"gpu,t8132").is_err());
+    assert!(perf::parse(&vec![0;0x20_0001], b"gpu,t8132", 1).is_err());
     let mut deep=Vec::new();
     for _ in 0..34 {deep.extend_from_slice(&0u32.to_le_bytes());deep.extend_from_slice(&1u32.to_le_bytes());}
-    deep.extend_from_slice(&[0;8]);assert!(perf::parse(&deep, b"gpu,t8132").is_err());
-    let mut padded=MEASURED.to_vec();padded.extend_from_slice(&[0;4096]);assert_eq!(perf::parse(&padded, b"gpu,t8132"),Ok(source()));
+    deep.extend_from_slice(&[0;8]);assert!(perf::parse(&deep, b"gpu,t8132", 1).is_err());
+    let mut padded=MEASURED.to_vec();padded.extend_from_slice(&[0;4096]);assert_eq!(perf::parse(&padded, b"gpu,t8132", 1),Ok(source()));
 }
 #[test] fn missing_wrong_identity_and_duplicate_required_properties_reject() {
     for name in [b"compatible".as_slice(),b"perf-state-count",b"perf-states",b"perf-states-sram"] {
         let mut bad=MEASURED.to_vec();let at=property_offset(&bad,name);bad[at]=b'X';
-        assert!(perf::parse(&bad, b"gpu,t8132").is_err());
+        assert!(perf::parse(&bad, b"gpu,t8132", 1).is_err());
     }
     let mut bad=MEASURED.to_vec();let at=property_offset(&bad,b"compatible")+36;bad[at]=b'X';
-    assert_eq!(perf::parse(&bad, b"gpu,t8132"),Err(perf::Error::Identity));
+    assert_eq!(perf::parse(&bad, b"gpu,t8132", 1),Err(perf::Error::Identity));
     let mut bad=MEASURED.to_vec();let at=property_offset(&bad,b"perf-states-sram");
     bad[at..at+32].fill(0);bad[at..at+11].copy_from_slice(b"perf-states");
-    assert_eq!(perf::parse(&bad, b"gpu,t8132"),Err(perf::Error::Duplicate));
+    assert_eq!(perf::parse(&bad, b"gpu,t8132", 1),Err(perf::Error::Duplicate));
 }
 #[test] fn metadata_shape_frequency_units_off_state_and_voltage_ranges_reject() {
     for (name,value) in [(b"perf-state-count".as_slice(),0),(b"perf-state-count",33),(b"perf-state-count",15),(b"perf-state-table-count",2),(b"gpu-num-perf-states",14)] {
-        let mut bad=MEASURED.to_vec();set_cell(&mut bad,name,value);assert!(perf::parse(&bad, b"gpu,t8132").is_err());
+        let mut bad=MEASURED.to_vec();set_cell(&mut bad,name,value);assert!(perf::parse(&bad, b"gpu,t8132", 1).is_err());
     }
     let at=property_offset(MEASURED,b"perf-states")+36;
     for (offset,value) in [(0,1),(8,0),(8,338_000_001),(8,3_001_000_000),(12,99),(12,1101)] {
-        let mut bad=MEASURED.to_vec();put32(&mut bad,at+offset,value);assert!(perf::parse(&bad, b"gpu,t8132").is_err());
+        let mut bad=MEASURED.to_vec();put32(&mut bad,at+offset,value);assert!(perf::parse(&bad, b"gpu,t8132", 1).is_err());
     }
 }
 #[test] fn unsupported_shape_pairs_and_ordering_reject_before_encoding() {
@@ -322,7 +335,7 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     let minimal = source();
     assert_eq!(minimal.avg_power_filter_tc_ms, None);
     assert_eq!(minimal.lowpeak_limiter_tc_ms, None);
-    let full = perf::parse(MEASURED_CLPC, b"gpu,t8132").unwrap();
+    let full = perf::parse(MEASURED_CLPC, b"gpu,t8132", 1).unwrap();
     assert_eq!(full.power_sample_clks, Some(200_000));
     assert_eq!(full.power_sample_period_ms, Some(8));
     assert_eq!(full.avg_power_filter_tc_ms, Some(248));
@@ -341,16 +354,32 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     ] {
         let mut bad = MEASURED_CLPC.to_vec();
         set_cell(&mut bad, name, 0);
-        assert_eq!(perf::parse(&bad, b"gpu,t8132"), Err(perf::Error::Range));
+        assert_eq!(perf::parse(&bad, b"gpu,t8132", 1), Err(perf::Error::Range));
     }
     let mut unaligned = MEASURED_CLPC.to_vec();
     set_cell(&mut unaligned, b"coredump-copy-buffer", 0x8001);
-    assert_eq!(perf::parse(&unaligned, b"gpu,t8132"), Err(perf::Error::Range));
+    assert_eq!(perf::parse(&unaligned, b"gpu,t8132", 1), Err(perf::Error::Range));
+}
+#[test] fn one_voltage_table_per_cluster_parses_and_is_not_selected() {
+    let s=perf::parse(MEASURED_TABLES, b"gpu,t8132", 4).unwrap();
+    assert_eq!((s.count,s.tables),(16,4));
+    // The first table is decoded; the numbered nub's crash copy buffer is found.
+    let one=source();
+    assert_eq!((s.frequency_mhz,s.core_mv,s.sram_mv),(one.frequency_mhz,one.core_mv,one.sram_mv));
+    assert_eq!(s.coredump_copy_size,Some(0x8000));
+    assert_eq!(data::select(&s),Err(perf::Error::Shape));
+    // The count the row expects, and nothing else.
+    for tables in [0,1,2,3,5,usize::MAX] {
+        assert!(perf::parse(MEASURED_TABLES, b"gpu,t8132", tables).is_err());
+    }
+    assert!(perf::parse(MEASURED, b"gpu,t8132", 4).is_err());
+    let mut bad=MEASURED_TABLES.to_vec();set_cell(&mut bad,b"perf-state-table-count",3);
+    assert!(perf::parse(&bad, b"gpu,t8132", 3).is_err());
 }
 '''
 for marker, value in {'PARSER': backend / 'adt/perf.rs', 'ENCODER': backend / 'fw/initdata.rs',
                       'SELECT': backend / 'board/data.rs', 'FIXTURE': blob,
-                      'FIXTURE_CLPC': blob_clpc}.items():
+                      'FIXTURE_CLPC': blob_clpc, 'FIXTURE_TABLES': blob_tables}.items():
     source = source.replace('@' + marker + '@', str(value))
 path = out / 'perf.rs'
 path.write_text(source)
@@ -360,7 +389,7 @@ run = subprocess.run([str(binary), '--test-threads=1'], text=True, capture_outpu
 print(run.stdout, end='')
 print(run.stderr, end='')
 run.check_returncode()
-report = {'passed': True, 'test_groups': 12, 'hardware_validated': False,
+report = {'passed': True, 'test_groups': 13, 'hardware_validated': False,
           'fixture_sha256': sha(fixture), 'original_adt_sha256': metadata['provenance']['source_sha256'],
           'production_sha256': {str(p.relative_to(root)): sha(p) for p in
               [backend / 'adt.rs', backend / 'adt/perf.rs', backend / 'board.rs', backend / 'board/data.rs', backend / 'initdata.rs', backend / 'fw/initdata.rs']}}

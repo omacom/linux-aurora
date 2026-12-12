@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /* Additional T8112 hardware resources. Keep unqualified blocks disabled. */
 
+/* NFC controller (Stockholm): identified once, then kept off, as on J413. */
 &aop_spmi1 {
-	interrupt-parent = <&aic>;
-	interrupts = <AIC_IRQ 357 IRQ_TYPE_LEVEL_HIGH>;
-	#address-cells = <2>;
-	#size-cells = <0>;
-	interrupt-controller;
-	#interrupt-cells = <2>;
-	status = "disabled";
+	status = "okay";
 
-	nfc@c {
-		compatible = "apple,t8112-spmi-nfc",
-			"apple,spmi-nfc";
+	stockholm: nfc@c {
+		compatible = "apple,t8112-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0xc SPMI_USID>;
 		interrupt-parent = <&aop_spmi1>;
-		interrupts = <160 IRQ_TYPE_LEVEL_HIGH>,
-			<161 IRQ_TYPE_LEVEL_HIGH>,
-			<162 IRQ_TYPE_LEVEL_HIGH>,
-			<163 IRQ_TYPE_LEVEL_HIGH>,
-			<164 IRQ_TYPE_LEVEL_HIGH>,
-			<165 IRQ_TYPE_LEVEL_HIGH>,
-			<166 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
+		interrupts = <160 IRQ_TYPE_NONE>,
+			     <161 IRQ_TYPE_NONE>,
+			     <162 IRQ_TYPE_NONE>,
+			     <163 IRQ_TYPE_NONE>,
+			     <164 IRQ_TYPE_NONE>,
+			     <165 IRQ_TYPE_NONE>,
+			     <166 IRQ_TYPE_NONE>;
+		interrupt-names = "event0", "event1", "event2", "error",
+				  "event4", "host-wake", "data-ready";
+		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 	};
 };
 

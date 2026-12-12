@@ -1,0 +1,673 @@
+{
+ "kind": "gpu",
+ "comment": "GPU InitData interface facts per firmware build and GPU, computed from the restore image (sizes, the root version word, the main secondary kind; a \"struct\" model GPU, whose kext builds InitData from fixed structures, has the version word only). Index names are the driver ALLOC_* constants (g17/fw/m5/initdata.rs).",
+ "allocation_index": [
+  "HW_DATA",
+  "BLOCK_C18",
+  "BLOCK_1048",
+  "BLOCK_E10",
+  "POLICY",
+  "BLOCK_68",
+  "BLOCK_800",
+  "BLOCK_88",
+  "DM_RING",
+  "MAIN_CONFIG",
+  "CONTROL_RING",
+  "RING_STATE",
+  "STATUS_B",
+  "STATUS_CONFIG",
+  "STATUS_A",
+  "LOG_STATE",
+  "RING_4800",
+  "BUFFER_28800",
+  "BUFFER_79800",
+  "RING_9000",
+  "SECONDARY_EXTRA_1",
+  "POLICY_STATE",
+  "REGION_C",
+  "AON_PTD"
+ ],
+ "clusters": {
+  "comment": "The shared allocations the macOS GPU driver makes for the init data: the objects of each in allocation order (allocation_index names; BRN_TABLE has no table entry), every object at the next 'align' boundary, the total rounded up to 'page'. 'fwctl' is the firmware-control state and its ring. Computed from the GPU kernel extension of each listed restore image; identical in all of them. Checked by tools/aurora-fwabi/gpu-cluster-check.py.",
+  "builds": [
+   "25G76 G17G",
+   "25G83 G17P",
+   "26A428 G18G",
+   "26B123 G18G"
+  ],
+  "align": "0x40",
+  "page": "0x4000",
+  "brn_table_size": "0x0",
+  "shared": [
+   "HW_DATA",
+   "BLOCK_C18",
+   "BLOCK_1048",
+   "BLOCK_E10",
+   "POLICY",
+   "BLOCK_68",
+   "BLOCK_800",
+   "BRN_TABLE",
+   "BLOCK_88",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "DM_RING",
+   "MAIN_CONFIG",
+   "CONTROL_RING",
+   "MAIN_CONFIG",
+   "CONTROL_RING"
+  ],
+  "private": [
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "STATUS_B",
+   "STATUS_CONFIG",
+   "STATUS_A",
+   "RING_STATE",
+   "LOG_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_4800",
+   "BUFFER_28800",
+   "BUFFER_79800",
+   "RING_9000",
+   "RING_4800",
+   "STATUS_A",
+   "RING_STATE",
+   "LOG_STATE",
+   "RING_STATE",
+   "RING_STATE",
+   "RING_4800",
+   "BUFFER_28800",
+   "BUFFER_79800",
+   "RING_9000",
+   "RING_4800",
+   "RING_STATE",
+   "SECONDARY_EXTRA_1",
+   "POLICY_STATE"
+  ],
+  "fwctl": [
+   "STATUS_A",
+   "DM_RING"
+  ]
+ },
+ "builds": [
+  {
+   "build": "26B123",
+   "release": "27.2",
+   "chips": {
+    "G15C": {
+     "model": "struct",
+     "models": [
+      "Mac15,8",
+      "Mac15,9",
+      "Mac15,10",
+      "Mac15,11",
+      "Mac15,14"
+     ],
+     "version_word": "0x0c8a836f049604b8"
+    },
+    "G15G": {
+     "model": "struct",
+     "models": [
+      "Mac15,3",
+      "Mac15,4",
+      "Mac15,5",
+      "Mac15,12",
+      "Mac15,13"
+     ],
+     "version_word": "0x0c8a836f039404b8"
+    },
+    "G15S": {
+     "model": "struct",
+     "models": [
+      "Mac15,6",
+      "Mac15,7"
+     ],
+     "version_word": "0x0c8a836f039404b8"
+    },
+    "G16G": {
+     "model": "struct",
+     "models": [
+      "Mac16,1",
+      "Mac16,2",
+      "Mac16,3",
+      "Mac16,10",
+      "Mac16,12",
+      "Mac16,13"
+     ],
+     "version_word": "0x0c8a836f039204b8"
+    },
+    "G16X": {
+     "models": [
+      "Mac16,5_6_7_8_9_11"
+     ],
+     "version_word": "0x0c8b6339839804c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2850",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x6c48",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe60",
+      "0xe4"
+     ]
+    },
+    "G17G": {
+     "models": [
+      "Mac17,2_3_4"
+     ],
+     "version_word": "0x0c8b633983a004c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x71c8",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe80",
+      "0xe4"
+     ]
+    },
+    "G17P": {
+     "models": [
+      "Mac17,5"
+     ],
+     "version_word": "0x0c8b6339839804c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x71c8",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe60"
+     ],
+     "fw_written_root_offsets": [
+      "0x32c",
+      "0x344"
+     ]
+    },
+    "G17X": {
+     "models": [
+      "Mac17,6_7_8_9_14_15_16"
+     ],
+     "version_word": "0x0c8e4339872804c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2850",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x12728",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x790",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0xa8",
+      "0x8",
+      "0x1ca0",
+      "0xe4"
+     ]
+    },
+    "G18G": {
+     "models": [
+      "Mac18,5"
+     ],
+     "version_word": "0x0c8b633983a004c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x7860",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe80",
+      "0xe4"
+     ]
+    }
+   }
+  },
+  {
+   "build": "26B131",
+   "release": "27.2.1",
+   "same_as": "26B123",
+   "comment": "GPU firmware and the InitData builder are unchanged from 26B123 (normalized firmware digests equal for every GPU)."
+  },
+  {
+   "build": "26B7124",
+   "release": "27.2",
+   "same_as": "26B123",
+   "comment": "The 27.2 build for Mac18,1 and Mac18,2 (J804, J833ct); it ships only G18G. The kernelcache gives the same G18G allocation sizes, root version word and secondary kind as 26B123, and the firmware is the same RTKit release (3514.41.1)."
+  },
+  {
+   "build": "26B7131",
+   "release": "27.2.1",
+   "same_as": "26B123",
+   "comment": "The 27.2.1 build for Mac18,1 and Mac18,2. GPU firmware and the InitData builder are unchanged from 26B7124, so equal to 26B123 (kernelcache scan)."
+  },
+  {
+   "build": "25G76",
+   "release": "26.6.1",
+   "chips": {
+    "G16G": {
+     "model": "struct",
+     "models": [
+      "Mac16,1",
+      "Mac16,2",
+      "Mac16,3",
+      "Mac16,10",
+      "Mac16,12",
+      "Mac16,13"
+     ],
+     "version_word": "0x0c89c357839204b8"
+    },
+    "G16X": {
+     "models": [
+      "Mac16,5_6_7_8_9_11"
+     ],
+     "version_word": "0x0c8aa322039604c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2718",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x6578",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe440",
+      "0x6a8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe58",
+      "0xe4"
+     ]
+    },
+    "G17G": {
+     "models": [
+      "Mac17,2_3_4"
+     ],
+     "version_word": "0x0c8aa322039e04c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2708",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x6a30",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe440",
+      "0x6a8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe78",
+      "0xe4"
+     ]
+    },
+    "G17P": {
+     "models": [
+      "Mac17,5"
+     ],
+     "version_word": "0x0c8aa322039604c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2708",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x6a30",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe440",
+      "0x6a8",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe58"
+     ]
+    },
+    "G17X": {
+     "models": [
+      "Mac17,6_7_8_9_14_15_16"
+     ],
+     "version_word": "0x0c8bc322072804c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2710",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x11dd0",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe440",
+      "0x6f0",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0xa8",
+      "0x8",
+      "0x1ca0",
+      "0xe4"
+     ]
+    }
+   }
+  },
+  {
+   "build": "26A428",
+   "release": "27.0",
+   "chips": {
+    "G16X": {
+     "models": [
+      "Mac16,5_6_7_8_9_11"
+     ],
+     "version_word": "0x0c8b4339839804c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2850",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x6c30",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d0",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe60",
+      "0xe4"
+     ]
+    },
+    "G17G": {
+     "models": [
+      "Mac17,2_3_4"
+     ],
+     "version_word": "0x0c8b433983a004c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x7168",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d0",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe80",
+      "0xe4"
+     ]
+    },
+    "G17P": {
+     "models": [
+      "Mac17,5"
+     ],
+     "version_word": "0x0c8b4339839804c0",
+     "main_secondary_kind": 4,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x7168",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d0",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe60"
+     ]
+    },
+    "G17X": {
+     "models": [
+      "Mac17,6_7_8_9_14_15_16"
+     ],
+     "version_word": "0x0c8e0339872804c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2850",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x126b0",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x780",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0xa8",
+      "0x8",
+      "0x1ca0",
+      "0xe4"
+     ]
+    },
+    "G18G": {
+     "models": [
+      "Mac18,5"
+     ],
+     "version_word": "0x0c8b433983a004c0",
+     "main_secondary_kind": 12,
+     "allocation_sizes": [
+      "0x2848",
+      "0xc18",
+      "0x1048",
+      "0xe10",
+      "0x7800",
+      "0x68",
+      "0x800",
+      "0x88",
+      "0x1800",
+      "0x4c0",
+      "0x4000",
+      "0x30",
+      "0xe730",
+      "0x6d0",
+      "0x20",
+      "0x1b0",
+      "0x4800",
+      "0x28800",
+      "0x79800",
+      "0x9000",
+      "0x60",
+      "0x8",
+      "0xe80",
+      "0xe4"
+     ]
+    }
+   }
+  },
+  {
+   "build": "25G83",
+   "same_as": "25G76",
+   "release": "26.6.2"
+  }
+ ]
+}

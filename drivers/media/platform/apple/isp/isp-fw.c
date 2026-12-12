@@ -18,6 +18,7 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
@@ -378,11 +379,37 @@ static int isp_check_coproc_t6040(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * Drain pending entries from a pre-T8140 coprocessor reset acknowledge word
+ * until it reads 0, bounded so a stuck register cannot hang reset. The
+ * 128-read bound and read sequence come from the original driver with no
+ * known source (aurora-silicon/linux#2318); the WFI poll that follows remains
+ * the hard gate for reset completion.
+ */
+#define ISP_COPROC_DRAIN_READS 128
+
+static void isp_drain_coproc_word(struct apple_isp *isp, u32 reg)
+{
+	unsigned int reads = 0;
+	u32 val;
+
+	do {
+		val = isp_coproc_read32(isp, reg);
+		reads++;
+	} while (val && reads < ISP_COPROC_DRAIN_READS);
+
+	if (val)
+		dev_warn_once(isp->dev,
+			      "coprocessor reset ack %#x still %#x after %u reads\n",
+			      reg, val, reads);
+	else
+		isp_dbg(isp, "coprocessor reset ack %#x drained in %u reads\n",
+			reg, reads);
+}
+
 static int isp_reset_coproc(struct apple_isp *isp)
 {
-	int retries;
 	u32 status;
-	u32 val;
 
 	if (isp->hw->gen == ISP_GEN_T8140)
 		return isp_reset_coproc_t8140(isp);
@@ -403,17 +430,8 @@ static int isp_reset_coproc(struct apple_isp *isp)
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_4, 0xffffffff);
 	isp_coproc_write32(isp, ISP_COPROC_IRQ_MASK_5, 0xffffffff);
 
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x818);
-		if (val == 0)
-			break;
-	}
-
-	for (retries = 0; retries < 128; retries++) {
-		val = isp_coproc_read32(isp, 0x81c);
-		if (val == 0)
-			break;
-	}
+	isp_drain_coproc_word(isp, ISP_COPROC_RESET_ACK_0);
+	isp_drain_coproc_word(isp, ISP_COPROC_RESET_ACK_1);
 
 	if (readl_poll_timeout(isp->coproc + ISP_COPROC_STATUS, status,
 			       status & ISP_COPROC_IN_WFI,
@@ -529,7 +547,6 @@ static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 static int isp_firmware_boot_stage1(struct apple_isp *isp)
 {
 	int err;
-	// u32 val;
 
 	isp_restore_fw_memory(isp);
 
@@ -546,16 +563,6 @@ static int isp_firmware_boot_stage1(struct apple_isp *isp)
 	/* ISP17a and T6040 have no clock enable word */
 	if (isp->hw->gen != ISP_GEN_T8140 && isp->hw->gen != ISP_GEN_T6040)
 		isp_gpio_write32(isp, ISP_GPIO_CLOCK_EN, 0x1);
-
-#if 0
-	/* This doesn't work well with system sleep */
-	val = isp_gpio_read32(isp, ISP_GPIO_1);
-	if (val == 0xfeedbabe) {
-		err = isp_reset_coproc(isp);
-		if (err < 0)
-			return err;
-	}
-#endif
 
 	err = isp_reset_coproc(isp);
 	if (err < 0)
@@ -1170,6 +1177,8 @@ static int isp_start_command_processor(struct apple_isp *isp)
 	if (err)
 		return err;
 
+	isp_ane_attach(isp);
+
 	/* Now we can access CISP_CMD_CH_* commands */
 
 	return 0;
@@ -1198,6 +1207,12 @@ static void isp_collect_gc_surface(struct apple_isp *isp)
  */
 static void isp_firmware_stop(struct apple_isp *isp)
 {
+	/*
+	 * The ANE lets go of the endpoint while the ISP is still powered, as
+	 * on macOS: the ANE firmware may ring the ISP's doorbell until then,
+	 * and an access to the powered-down block hangs the fabric.
+	 */
+	isp_ane_detach(isp);
 	isp_firmware_shutdown_stage1(isp);
 
 	isp_firmware_shutdown_stage3(isp);
@@ -1265,20 +1280,30 @@ stop:
 	return err;
 }
 
-static void isp_firmware_shutdown(struct apple_isp *isp)
+/* Returns true when the firmware did not stop and was forced off. */
+static bool isp_firmware_shutdown(struct apple_isp *isp)
 {
+	bool forced;
+
 	flush_workqueue(isp->wq);
+
+	if (!READ_ONCE(isp->ipc_error))
+		isp_ane_unset(isp);
 
 	/*
 	 * Stop the coprocessor before releasing any memory the firmware
 	 * uses, also when it did not acknowledge the stop request.
 	 */
-	if (isp_stop_command_processor(isp))
+	forced = isp_stop_command_processor(isp);
+	if (forced) {
 		dev_warn(isp->dev, "firmware did not stop, stopping the coprocessor\n");
+		isp_ane_firmware_failed(isp);
+	}
 	/* Also stop a receive thread whose producer never leaves a gap. */
 	cmpxchg(&isp->ipc_error, 0, -ESHUTDOWN);
 	isp_disable_irq(isp);
 	isp_firmware_stop(isp);
+	return forced;
 }
 
 /*
@@ -1424,37 +1449,80 @@ static void apple_isp_fw_idle_work(struct work_struct *work)
 	mutex_unlock(&isp->video_lock);
 }
 
+/*
+ * A firmware that did not stop was forced off (an ISP assert, 2026-11-21, or
+ * a stop command that timed out, "coproc not in WFI"), so it never sent the
+ * camera module its power-down: the sensor stayed powered and its green light
+ * on until the next camera use. Firmware that starts again (hw->fw_restart) is
+ * booted once more and stopped the normal way, which powers the module down.
+ * Only once: a second forced stop is left as it is.
+ */
+static void apple_isp_fw_recover_work(struct work_struct *work)
+{
+	struct apple_isp *isp = container_of(to_delayed_work(work),
+					     struct apple_isp, fw_recover_work);
+	int err;
+
+	mutex_lock(&isp->video_lock);
+	if (isp->fw_state == ISP_FW_OFF) {
+		isp->fw_recovering = true;
+		err = apple_isp_firmware_boot(isp);
+		/* A second forced stop powers nothing down either. */
+		if (!err && apple_isp_firmware_halt(isp))
+			err = -ETIMEDOUT;
+		isp->fw_recovering = false;
+		if (err)
+			dev_warn(isp->dev, "crashed firmware: restart to power the camera down failed (%d); the camera light may stay on until the next camera start\n",
+				 err);
+		else
+			dev_info(isp->dev, "crashed firmware: restarted and stopped it to power the camera down\n");
+	}
+	mutex_unlock(&isp->video_lock);
+}
+
 void apple_isp_firmware_init(struct apple_isp *isp)
 {
 	INIT_DELAYED_WORK(&isp->fw_idle_work, apple_isp_fw_idle_work);
+	INIT_DELAYED_WORK(&isp->fw_recover_work, apple_isp_fw_recover_work);
 }
 
 /* Stop idling firmware now, and wait for a stop that was due. */
 void apple_isp_firmware_flush(struct apple_isp *isp)
 {
-	if (!isp->hw->fw_idle_ms)
-		return;
-
-	cancel_delayed_work_sync(&isp->fw_idle_work);
-	mutex_lock(&isp->video_lock);
-	if (isp->fw_idle)
-		apple_isp_firmware_halt(isp);
-	mutex_unlock(&isp->video_lock);
+	if (isp->hw->fw_idle_ms) {
+		cancel_delayed_work_sync(&isp->fw_idle_work);
+		mutex_lock(&isp->video_lock);
+		if (isp->fw_idle)
+			apple_isp_firmware_halt(isp);
+		mutex_unlock(&isp->video_lock);
+	}
+	/* Last: the halt above may have scheduled it. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
 
-/* Stop the firmware; resident firmware without hw->fw_restart stays down. */
-void apple_isp_firmware_halt(struct apple_isp *isp)
+/*
+ * Stop the firmware; resident firmware without hw->fw_restart stays down.
+ * Returns true when it did not stop and was forced off.
+ */
+bool apple_isp_firmware_halt(struct apple_isp *isp)
 {
+	bool forced;
+
 	/* Only a capture services the watchdog, but be sure. */
 	apple_isp_wdt_stop(isp);
 
 	if (isp->fw_state != ISP_FW_RUNNING)
-		return;
+		return false;
 
-	isp_firmware_shutdown(isp);
+	/* After an IPC error the stop is forced too: the firmware takes no stop. */
+	forced = isp_firmware_shutdown(isp);
 	pm_runtime_put_sync(isp->dev);
 	isp->ipc_stale = NULL;
 	isp->fw_idle = false;
 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
 				ISP_FW_DEAD : ISP_FW_OFF;
+	if (forced && isp->hw->fw_restart && !isp->fw_recovering)
+		mod_delayed_work(system_dfl_wq, &isp->fw_recover_work,
+				 msecs_to_jiffies(500));
+	return forced;
 }

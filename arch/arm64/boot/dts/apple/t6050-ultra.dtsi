@@ -23,7 +23,7 @@
 
 / {
 	/*
-	 * Five cores in each cluster, die 0's first, so that nr_cpus= brings the CPUs up in that
+	 * Six cores in each cluster, die 0's first, so that nr_cpus= brings the CPUs up in that
 	 * order.
 	 */
 	cpus {
@@ -32,31 +32,37 @@
 		T6050_M_CPU(cpu2, 40002, cpufreq_mc0, l2_cache_mc0);
 		T6050_M_CPU(cpu3, 40003, cpufreq_mc0, l2_cache_mc0);
 		T6050_M_CPU(cpu4, 40004, cpufreq_mc0, l2_cache_mc0);
+		T6050_M_CPU(cpu5, 40005, cpufreq_mc0, l2_cache_mc0);
 		T6050_M_CPU(cpu6, 40100, cpufreq_mc1, l2_cache_mc1);
 		T6050_M_CPU(cpu7, 40101, cpufreq_mc1, l2_cache_mc1);
 		T6050_M_CPU(cpu8, 40102, cpufreq_mc1, l2_cache_mc1);
 		T6050_M_CPU(cpu9, 40103, cpufreq_mc1, l2_cache_mc1);
 		T6050_M_CPU(cpu10, 40104, cpufreq_mc1, l2_cache_mc1);
+		T6050_M_CPU(cpu11, 40105, cpufreq_mc1, l2_cache_mc1);
 		T6050_P_CPU(cpu12, 10200, cpufreq_pc, l2_cache_p0);
 		T6050_P_CPU(cpu13, 10201, cpufreq_pc, l2_cache_p1);
 		T6050_P_CPU(cpu14, 10202, cpufreq_pc, l2_cache_p2);
 		T6050_P_CPU(cpu15, 10203, cpufreq_pc, l2_cache_p3);
 		T6050_P_CPU(cpu16, 10204, cpufreq_pc, l2_cache_p4);
+		T6050_P_CPU(cpu17, 10205, cpufreq_pc, l2_cache_p5);
 		T6050_M_CPU(cpu18, 41000, cpufreq_mc0_die1, l2_cache_mc0_die1);
 		T6050_M_CPU(cpu19, 41001, cpufreq_mc0_die1, l2_cache_mc0_die1);
 		T6050_M_CPU(cpu20, 41002, cpufreq_mc0_die1, l2_cache_mc0_die1);
 		T6050_M_CPU(cpu21, 41003, cpufreq_mc0_die1, l2_cache_mc0_die1);
 		T6050_M_CPU(cpu22, 41004, cpufreq_mc0_die1, l2_cache_mc0_die1);
+		T6050_M_CPU(cpu23, 41005, cpufreq_mc0_die1, l2_cache_mc0_die1);
 		T6050_M_CPU(cpu24, 41100, cpufreq_mc1_die1, l2_cache_mc1_die1);
 		T6050_M_CPU(cpu25, 41101, cpufreq_mc1_die1, l2_cache_mc1_die1);
 		T6050_M_CPU(cpu26, 41102, cpufreq_mc1_die1, l2_cache_mc1_die1);
 		T6050_M_CPU(cpu27, 41103, cpufreq_mc1_die1, l2_cache_mc1_die1);
 		T6050_M_CPU(cpu28, 41104, cpufreq_mc1_die1, l2_cache_mc1_die1);
+		T6050_M_CPU(cpu29, 41105, cpufreq_mc1_die1, l2_cache_mc1_die1);
 		T6050_P_CPU(cpu30, 11200, cpufreq_pc_die1, l2_cache_p0_die1);
 		T6050_P_CPU(cpu31, 11201, cpufreq_pc_die1, l2_cache_p1_die1);
 		T6050_P_CPU(cpu32, 11202, cpufreq_pc_die1, l2_cache_p2_die1);
 		T6050_P_CPU(cpu33, 11203, cpufreq_pc_die1, l2_cache_p3_die1);
 		T6050_P_CPU(cpu34, 11204, cpufreq_pc_die1, l2_cache_p4_die1);
+		T6050_P_CPU(cpu35, 11205, cpufreq_pc_die1, l2_cache_p5_die1);
 
 		/*
 		 * The clusters are MPIDR Aff1 (die 0's M0, M1 and P, then die 1's), each with its
@@ -80,6 +86,9 @@
 				core4 {
 					cpu = <&cpu4>;
 				};
+				core5 {
+					cpu = <&cpu5>;
+				};
 			};
 
 			cluster1 {
@@ -97,6 +106,9 @@
 				};
 				core4 {
 					cpu = <&cpu10>;
+				};
+				core5 {
+					cpu = <&cpu11>;
 				};
 			};
 
@@ -116,6 +128,9 @@
 				core4 {
 					cpu = <&cpu16>;
 				};
+				core5 {
+					cpu = <&cpu17>;
+				};
 			};
 
 			cluster3 {
@@ -133,6 +148,9 @@
 				};
 				core4 {
 					cpu = <&cpu22>;
+				};
+				core5 {
+					cpu = <&cpu23>;
 				};
 			};
 
@@ -152,6 +170,9 @@
 				core4 {
 					cpu = <&cpu28>;
 				};
+				core5 {
+					cpu = <&cpu29>;
+				};
 			};
 
 			cluster5 {
@@ -170,6 +191,9 @@
 				core4 {
 					cpu = <&cpu34>;
 				};
+				core5 {
+					cpu = <&cpu35>;
+				};
 			};
 		};
 	};
@@ -183,6 +207,7 @@
 	T6050_P_L2(l2_cache_p2, l2-cache-pcore2, l3_cache_pc);
 	T6050_P_L2(l2_cache_p3, l2-cache-pcore3, l3_cache_pc);
 	T6050_P_L2(l2_cache_p4, l2-cache-pcore4, l3_cache_pc);
+	T6050_P_L2(l2_cache_p5, l2-cache-pcore5, l3_cache_pc);
 	T6050_M_L2(l2_cache_mc0_die1, l2-cache-mcluster0-die1);
 	T6050_M_L2(l2_cache_mc1_die1, l2-cache-mcluster1-die1);
 	T6050_P_L3(l3_cache_pc_die1, l3-cache-pcluster-die1);
@@ -191,6 +216,7 @@
 	T6050_P_L2(l2_cache_p2_die1, l2-cache-pcore2-die1, l3_cache_pc_die1);
 	T6050_P_L2(l2_cache_p3_die1, l2-cache-pcore3-die1, l3_cache_pc_die1);
 	T6050_P_L2(l2_cache_p4_die1, l2-cache-pcore4-die1, l3_cache_pc_die1);
+	T6050_P_L2(l2_cache_p5_die1, l2-cache-pcore5-die1, l3_cache_pc_die1);
 
 	/* Die 1 MMIO. The boot loader needs each die's bus. */
 	die1: soc@4200000000 {

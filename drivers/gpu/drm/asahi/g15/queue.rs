@@ -8,8 +8,9 @@
 //! execution context. The native ABI hardware-reservation wording remains a compatibility limit.
 //! QUEUE_CREATE validates
 //! `usc_exec_base` (4 GiB aligned, the window inside the user range) and refuses a failed VM or
-//! GPU (EIO); HIGH/REALTIME are refused by the shared `file.rs`. Ray-query scratch layouts are
-//! refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never advertised).
+//! GPU (EIO); REALTIME is refused by `file.rs` and HIGH requires authorization. Ray-query scratch
+//! layouts are refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never
+//! advertised).
 //!
 //! QUEUE_DESTROY (dropping the queue) drains: the scheduler entity is torn down first, which
 //! waits (killable) until every accepted job has been handed to the engine; the engine then runs
@@ -39,8 +40,8 @@ use crate::{file, mmu};
 
 /// Per-queue state the engine reads.
 pub(crate) struct QueueState {
-    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (MEDIUM 2,
-    /// LOW 3; `file.rs` refuses HIGH and REALTIME). Smaller is served first.
+    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (HIGH 1,
+    /// MEDIUM 2, LOW 3; `file.rs` refuses REALTIME). Smaller is served first.
     pub(crate) priority: u32,
     /// Completed stage time of the DRM file that created this queue.
     pub(crate) usage: Arc<crate::usage::Client>,
@@ -128,7 +129,7 @@ impl Queue {
             return Err(EIO);
         }
         let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
+        if vm_state.status.get() != 0 || vm_state.status.recovery_guilty() {
             return Err(EIO);
         }
         let credit = QueueCredit::acquire(&gpu.shared)?;
@@ -172,7 +173,7 @@ impl Queue {
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        if self.vm.status.get() != 0 {
+        if self.vm.status.get() != 0 || self.vm.status.recovery_guilty() {
             return Err(EIO);
         }
         let prepared = command::prepare(bytes, self.accepted, objects)?;
@@ -226,7 +227,11 @@ impl crate::queue::Queue for Queue {
             }
             Err(error) => {
                 // A refused submission leaves the VM usable unless the device is lost.
-                self.vm.status.record_if_device_loss(error);
+                // When recovery already marked this VM guilty, let its pending completion
+                // record the real recovery errno (e.g. ETIMEDOUT) first instead of racing EIO.
+                if !self.vm.status.recovery_guilty() {
+                    self.vm.status.record_if_device_loss(error);
+                }
                 syncs.refuse(&self.timeline, error);
                 Err(error)
             }

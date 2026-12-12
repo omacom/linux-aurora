@@ -333,6 +333,7 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges = <0x02 0x00000000 0x22 0x00000000 0x4 0x00000000>,
+			 <0x05 0x80000000 0x25 0x80000000 0x0 0x80000000>,
 			 <0x07 0x00000000 0x27 0x00000000 0xf 0x80000000>,
 			 <0x16 0x80000000 0x36 0x80000000 0x5 0x80000000>;
 		nonposted-mmio;
@@ -350,6 +351,7 @@
 #include "t6031-die0.dtsi"
 #include "t6031-dieX.dtsi"
 #include "t6031-pmgr.dtsi"
+#include "t6032-atcphy.dtsi"
 #include "t6031-gpio-pins.dtsi"
 
 #undef DIE
@@ -363,8 +365,7 @@
 #include "t6031-dieX.dtsi"
 #include "t6031-nvme.dtsi"
 #include "t6031-pmgr.dtsi"
-
-/delete-node/ &ps_pmp_die1;
+#include "t6032-atcphy.dtsi"
 
 #undef DIE
 #undef DIE_NO
@@ -464,4 +465,8 @@
 	status = "okay";
 };
 
+#include "t6032-atc3.dtsi"
 #include "t6032-peripherals.dtsi"
+#include "t6032-coprocessors.dtsi"
+#include "t6032-usb4.dtsi"
+#include "t6032-dpxbar.dtsi"

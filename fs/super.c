@@ -804,6 +804,91 @@ bool mount_capable(struct fs_context *fc)
 		return ns_capable(fc->user_ns, CAP_SYS_ADMIN);
 }
 
+/* Keep the filesystem type and mount flags available to superblock probes. */
+static noinline __used struct super_block *sget(struct file_system_type *type,
+		int (*test)(struct super_block *, struct fs_context *),
+		int (*set)(struct super_block *, struct fs_context *),
+		int flags, struct fs_context *fc)
+{
+	struct super_block *s = NULL;
+	struct super_block *old;
+	struct user_namespace *user_ns = fc->global ? &init_user_ns : fc->user_ns;
+	int err;
+
+	/*
+	 * Never allow s_user_ns != &init_user_ns when FS_USERNS_MOUNT or
+	 * FS_USERNS_DELEGATABLE is not set, as the filesystem is likely
+	 * unprepared to handle it. This can happen when fsconfig() is called
+	 * from init_user_ns with an fs_fd opened in another user namespace.
+	 */
+	if (user_ns != &init_user_ns &&
+	    !(type->fs_flags & (FS_USERNS_MOUNT | FS_USERNS_DELEGATABLE))) {
+		errorfc(fc, "VFS: Mounting from non-initial user namespace is not allowed");
+		return ERR_PTR(-EPERM);
+	}
+
+retry:
+	spin_lock(&sb_lock);
+	if (test) {
+		hlist_for_each_entry(old, &type->fs_supers, s_instances) {
+			/* Only unlinked at the last passive reference. */
+			if (super_flags(old, SB_DEAD))
+				continue;
+			if (test(old, fc))
+				goto share_extant_sb;
+		}
+	}
+	if (!s) {
+		spin_unlock(&sb_lock);
+
+		s = alloc_super(type, flags, user_ns);
+		if (!s)
+			return ERR_PTR(-ENOMEM);
+		goto retry;
+	}
+
+	s->s_fs_info = fc->s_fs_info;
+	err = set(s, fc);
+	if (err) {
+		VFS_WARN_ON_ONCE(s->s_super_dev->sd_dev);
+		s->s_fs_info = NULL;
+		spin_unlock(&sb_lock);
+		destroy_unused_super(s);
+		return ERR_PTR(err);
+	}
+	VFS_WARN_ON_ONCE(!s->s_super_dev->sd_dev);
+	fc->s_fs_info = NULL;
+	s->s_type = type;
+	s->s_iflags |= fc->s_iflags;
+	strscpy(s->s_id, s->s_type->name, sizeof(s->s_id));
+	/*
+	 * Make the superblock visible on @super_blocks and @fs_supers.
+	 * It's in a nascent state and users should wait on SB_BORN or
+	 * SB_DYING to be set.
+	 */
+	list_add_tail(&s->s_list, &super_blocks);
+	hlist_add_head(&s->s_instances, &s->s_type->fs_supers);
+	spin_unlock(&sb_lock);
+	get_filesystem(s->s_type);
+	shrinker_register(s->s_shrink);
+	return s;
+
+share_extant_sb:
+	if (user_ns != old->s_user_ns || fc->exclusive) {
+		spin_unlock(&sb_lock);
+		destroy_unused_super(s);
+		if (fc->exclusive)
+			warnfc(fc, "reusing existing filesystem not allowed");
+		else
+			warnfc(fc, "reusing existing filesystem in another namespace not allowed");
+		return ERR_PTR(-EBUSY);
+	}
+	if (!grab_super(old))
+		goto retry;
+	destroy_unused_super(s);
+	return old;
+}
+
 /**
  * sget_fc - Find or create a superblock
  * @fc:	Filesystem context.
@@ -836,87 +921,11 @@ bool mount_capable(struct fs_context *fc)
  * Return: On success, an extant or newly created superblock is
  *         returned. On failure an error pointer is returned.
  */
-struct super_block *sget_fc(struct fs_context *fc,
+noinline struct super_block *sget_fc(struct fs_context *fc,
 			    int (*test)(struct super_block *, struct fs_context *),
 			    int (*set)(struct super_block *, struct fs_context *))
 {
-	struct super_block *s = NULL;
-	struct super_block *old;
-	struct user_namespace *user_ns = fc->global ? &init_user_ns : fc->user_ns;
-	int err;
-
-	/*
-	 * Never allow s_user_ns != &init_user_ns when FS_USERNS_MOUNT or
-	 * FS_USERNS_DELEGATABLE is not set, as the filesystem is likely
-	 * unprepared to handle it. This can happen when fsconfig() is called
-	 * from init_user_ns with an fs_fd opened in another user namespace.
-	 */
-	if (user_ns != &init_user_ns &&
-	    !(fc->fs_type->fs_flags & (FS_USERNS_MOUNT | FS_USERNS_DELEGATABLE))) {
-		errorfc(fc, "VFS: Mounting from non-initial user namespace is not allowed");
-		return ERR_PTR(-EPERM);
-	}
-
-retry:
-	spin_lock(&sb_lock);
-	if (test) {
-		hlist_for_each_entry(old, &fc->fs_type->fs_supers, s_instances) {
-			/* Only unlinked at the last passive reference. */
-			if (super_flags(old, SB_DEAD))
-				continue;
-			if (test(old, fc))
-				goto share_extant_sb;
-		}
-	}
-	if (!s) {
-		spin_unlock(&sb_lock);
-
-		s = alloc_super(fc->fs_type, fc->sb_flags, user_ns);
-		if (!s)
-			return ERR_PTR(-ENOMEM);
-		goto retry;
-	}
-
-	s->s_fs_info = fc->s_fs_info;
-	err = set(s, fc);
-	if (err) {
-		VFS_WARN_ON_ONCE(s->s_super_dev->sd_dev);
-		s->s_fs_info = NULL;
-		spin_unlock(&sb_lock);
-		destroy_unused_super(s);
-		return ERR_PTR(err);
-	}
-	VFS_WARN_ON_ONCE(!s->s_super_dev->sd_dev);
-	fc->s_fs_info = NULL;
-	s->s_type = fc->fs_type;
-	s->s_iflags |= fc->s_iflags;
-	strscpy(s->s_id, s->s_type->name, sizeof(s->s_id));
-	/*
-	 * Make the superblock visible on @super_blocks and @fs_supers.
-	 * It's in a nascent state and users should wait on SB_BORN or
-	 * SB_DYING to be set.
-	 */
-	list_add_tail(&s->s_list, &super_blocks);
-	hlist_add_head(&s->s_instances, &s->s_type->fs_supers);
-	spin_unlock(&sb_lock);
-	get_filesystem(s->s_type);
-	shrinker_register(s->s_shrink);
-	return s;
-
-share_extant_sb:
-	if (user_ns != old->s_user_ns || fc->exclusive) {
-		spin_unlock(&sb_lock);
-		destroy_unused_super(s);
-		if (fc->exclusive)
-			warnfc(fc, "reusing existing filesystem not allowed");
-		else
-			warnfc(fc, "reusing existing filesystem in another namespace not allowed");
-		return ERR_PTR(-EBUSY);
-	}
-	if (!grab_super(old))
-		goto retry;
-	destroy_unused_super(s);
-	return old;
+	return sget(fc->fs_type, test, set, fc->sb_flags, fc);
 }
 EXPORT_SYMBOL(sget_fc);
 

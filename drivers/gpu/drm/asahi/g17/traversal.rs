@@ -11,7 +11,7 @@
 //!
 //! The same firmware loses or mixes up mesh output when two clients' renders with mesh shading
 //! run on the GPU together, so the scheduler admits those renders like commands that trace
-//! rays (`runtime/traversal.rs`, `aurora.g17_mesh_exclusion`).
+//! rays (`runtime/traversal.rs`).
 //!
 //! Other renders never wait. Only arrivals are ordered: a command already on its way to the GPU
 //! is not recalled. The state is plain data over job handles, so it builds on the host; the

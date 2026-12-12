@@ -34,14 +34,16 @@ properties:
 
   reg:
     minItems: 2
-    maxItems: 3
+    maxItems: 4
     description: |
       The perf-state floor words of the voter agents ("voters"), and the
       per-agent words holding the floor the PMC honours for each agent with
       the per-rail interface enable words ("rails"); on T8132 the rails
       block also holds the bandwidth request and boost interface enable
       words. Optionally, the cluster enable control word followed by its
-      status word ("clusters").
+      status word ("clusters"), or on T8132 the Display Voltage Margin
+      Reduction (DVMR) control/status block ("dvmr-ctl") and active-agent
+      popcount word ("dvmr-pop").
 
   reg-names:
     description: |
@@ -58,6 +60,16 @@ properties:
           - const: rails
           - const: voters
           - const: clusters
+      - items:
+          - const: voters
+          - const: rails
+          - const: dvmr-ctl
+          - const: dvmr-pop
+      - items:
+          - const: rails
+          - const: voters
+          - const: dvmr-ctl
+          - const: dvmr-pop
 
   nonposted-mmio: true
 
@@ -73,6 +85,15 @@ properties:
   apple,pmp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: PMP firmware owner that initializes the voter interface.
+
+  apple,pmp-voter:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 31
+    description:
+      Voter agent of the PMP named by apple,pmp, for a PMP whose board values
+      (apple,board-id and apple,dram-vendor-id) the boot loader fills in.
+      When it has not filled them in, the PMP never starts, so the PMC does
+      not wait for it and leaves this agent out of apple,static-voters.
 
   apple,static-voters:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -214,6 +235,13 @@ patternProperties:
         maximum: 31
         description: Bit of the pipe in the boost interface enable word.
 
+      apple,dvmr-bit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 2
+        description: |
+          Bit of the pipe in the DVMR control word. Defaults to
+          apple,boost-bit when omitted and within the PMC's DVMR bit count.
+
       apple,consumer-switched:
         type: boolean
         description: |
@@ -264,6 +292,13 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/phandle
         description: PMGR power state of the GPU, used as a demand input.
 
+      apple,ane-cpu-opp:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          An OPP in the table of the CPU cluster whose frequency sets the
+          Neural Engine's speed. While ANE work is in flight that cluster is
+          held at or above the OPP's frequency.
+
       apple,smc:
         $ref: /schemas/types.yaml#/definitions/phandle
         description:
@@ -284,6 +319,55 @@ patternProperties:
           MHz, as the ADT's cpu-low-power-frequency-max has it. The low-power
           platform profile holds the CPU clusters to it, up to the next
           frequency of their tables.
+
+      apple,low-power-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Optional power target in milliwatts for the low-power platform
+          profile, as the boot loader takes it from the ADT's
+          pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
+          apple,power-key-id reading at it with the CPU clusters' ceilings
+          (and, with apple,low-power-gpu-cap, the GPU's power budget).
+
+      apple,power-key-id:
+        $ref: /schemas/types.yaml#/definitions/string
+        pattern: "^[A-Za-z0-9#!]{4}$"
+        description:
+          The four-character SMC key of the power reading (a float in watts)
+          the low-power platform profile holds at apple,low-power-mw.
+          Defaults to PHPC.
+
+      apple,low-power-gpu-cap:
+        type: boolean
+        description:
+          The low-power profile's power limit also caps the GPU's power
+          budget, and takes its steps there first while the GPU is busy,
+          before the CPU clusters' ceilings.
+
+      apple,low-power-smc-notice:
+        type: boolean
+        description:
+          The low-power platform profile tells the SMC (apple,smc) that Low
+          Power Mode is on, in the record that carries High Power mode.
+
+      apple,low-power-capacity-ceiling:
+        type: boolean
+        description:
+          When the low-power profile holds a package power target, scale
+          each CPU cluster's initial frequency ceiling from
+          apple,low-power-frequency-max-mhz by the ratio of the fastest
+          cluster's capacity-dmips-mhz to that cluster's capacity-dmips-mhz.
+          Efficiency clusters then stay uncapped up to the same single-thread
+          performance level as the performance cluster at the ceiling, and
+          the power loop steps them down only when package power exceeds the
+          target.
+
+      apple,energy-monitor:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          Optional apple,acc-energy node providing hardware CPU and cluster
+          energy accumulators sampled alongside live GPU power every 100 ms
+          in the low-power profile, supplementing the slower SMC power key.
 
       apple,gpu-busy-memory-states:
         $ref: /schemas/types.yaml#/definitions/uint32-matrix
@@ -334,6 +418,25 @@ patternProperties:
           the SoC's table applies. Without the property, or while the
           low-power platform profile is active, the SoC's table applies.
 
+      apple,cpg-keepalive-regs:
+        $ref: /schemas/types.yaml#/definitions/uint64-matrix
+        minItems: 1
+        maxItems: 8
+        items:
+          items:
+            - description: 64-bit aligned non-zero physical address of the register
+              minimum: 8
+              multipleOf: 8
+            - description: register window size in bytes (at least 8)
+              minimum: 8
+        description: |
+          Optional pairs of 64-bit physical address and size identifying each
+          CPU cluster's CPM CPG keep-alive control register. While the CLPC
+          holds a non-zero DCS floor, bit 0 of each listed register is asserted
+          (preserving bits [63:1]) to avoid cluster-to-memory CPG latency
+          penalties under active load, and cleared again when the DCS floor
+          returns to 0 or across suspend.
+
     dependentRequired:
       apple,gpu-busy-memory-states:
         - apple,gpu-busy-permille
@@ -344,6 +447,10 @@ patternProperties:
       - compatible
       - reg
 
+dependentRequired:
+  apple,pmp-voter:
+    - apple,pmp
+
 required:
   - compatible
   - reg
@@ -353,10 +460,66 @@ allOf:
   - if:
       properties:
         compatible:
-          not:
-            contains:
-              const: apple,t8132-pmc
+          contains:
+            const: apple,t8132-pmc
     then:
+      oneOf:
+        - properties:
+            reg:
+              minItems: 2
+              maxItems: 2
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                - items:
+                    - const: rails
+                    - const: voters
+        - properties:
+            reg:
+              minItems: 4
+              maxItems: 4
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                    - const: dvmr-ctl
+                    - const: dvmr-pop
+                - items:
+                    - const: rails
+                    - const: voters
+                    - const: dvmr-ctl
+                    - const: dvmr-pop
+    else:
+      oneOf:
+        - properties:
+            reg:
+              minItems: 2
+              maxItems: 2
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                - items:
+                    - const: rails
+                    - const: voters
+        - properties:
+            reg:
+              minItems: 3
+              maxItems: 3
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                    - const: clusters
+                - items:
+                    - const: rails
+                    - const: voters
+                    - const: clusters
       patternProperties:
         '^interface-[a-z0-9-]+$': false
 
@@ -407,8 +570,10 @@ examples:
         power-management@382800000 {
             compatible = "apple,t8132-pmc";
             reg = <0x3 0x82800000 0x0 0x10000>,
-                  <0x3 0x828aa000 0x0 0x3000>;
-            reg-names = "voters", "rails";
+                  <0x3 0x828aa000 0x0 0x3000>,
+                  <0x3 0x828a4000 0x0 0x24>,
+                  <0x3 0x828a9c14 0x0 0x4>;
+            reg-names = "voters", "rails", "dvmr-ctl", "dvmr-pop";
             #address-cells = <1>;
             #size-cells = <0>;
             apple,static-voters = <3>;

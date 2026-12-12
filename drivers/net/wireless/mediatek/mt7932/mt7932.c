@@ -1289,6 +1289,7 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	INIT_WORK(&m->recover_work, mt_recover_work);
 	mutex_init(&m->command_mutex);
 	spin_lock_init(&m->response_lock);
+	spin_lock_init(&m->data_lock);
 	ret = mt_ownership(m);
 	if (ret)
 		goto retain;

@@ -16,6 +16,8 @@ Type=oneshot
 RemainAfterExit=yes
 ExecCondition=/usr/local/sbin/aurora-sep-sensor-present
 ExecStart=/usr/local/sbin/aurora-sep-ready
-# The script gives up after 50 s and fails the unit when Touch ID is not
-# ready; this only catches a hung open.
-TimeoutStartSec=60
+# The sensor check waits up to 40 s for the driver's verdict on the reader,
+# and the script gives up after 50 s more and fails the unit when Touch ID
+# is not ready; this only catches a hung open. JobTimeoutSec still bounds
+# the whole job.
+TimeoutStartSec=100

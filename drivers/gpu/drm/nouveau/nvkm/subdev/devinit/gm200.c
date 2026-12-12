@@ -23,6 +23,7 @@
  */
 #include "nv50.h"
 
+#include <subdev/acr.h>
 #include <subdev/bios.h>
 #include <subdev/bios/bit.h>
 #include <subdev/bios/pmu.h>
@@ -120,6 +121,45 @@ gm200_devinit_preos(struct nv50_devinit *init, bool post)
 	pmu_load(init, 0x01, post, NULL, NULL);
 }
 
+#define GM200_PMU_FALCON_MAILBOX0	0x10a040
+#define GM200_PMU_FALCON_CPUCTL		0x10a100
+#define GM200_PMU_FALCON_CPUCTL_HALTED	BIT(4)
+
+static int
+gm200_devinit_preos_restart(struct nvkm_devinit *base)
+{
+	struct nv50_devinit *init = nv50_devinit(base);
+	struct nvkm_subdev *subdev = &base->subdev;
+	struct nvkm_device *device = subdev->device;
+	u32 cpuctl, mbox0;
+	int ret;
+
+	/*
+	 * Discrete Pascal (GP100..GP108) runs gp102_acr_unload on PMU, which
+	 * overwrites and halts VBIOS PRE_OS (leaving fan PWM L2-locked and
+	 * fan frozen at 0 RPM). Exclude Tegra GP10B (0x13b) and any board with
+	 * an ACR-managed PMU RTOS.
+	 */
+	if (device->chipset < 0x130 || device->chipset > 0x138)
+		return 0;
+	if (!device->pmu || nvkm_acr_managed_falcon(device, NVKM_ACR_LSF_PMU))
+		return 0;
+	if (nvkm_rd32(device, 0x000000) == 0xffffffffU)
+		return -ENODEV;
+
+	cpuctl = nvkm_rd32(device, GM200_PMU_FALCON_CPUCTL);
+	if (cpuctl == 0xffffffffU || !(cpuctl & GM200_PMU_FALCON_CPUCTL_HALTED))
+		return 0;
+
+	mbox0 = nvkm_rd32(device, GM200_PMU_FALCON_MAILBOX0);
+	ret = pmu_load(init, 0x01, true, NULL, NULL);
+	if (!ret)
+		nvkm_info(subdev,
+			  "restarted VBIOS PRE_OS on halted PMU (cpuctl=0x%08x mbox0=0x%08x)\n",
+			  cpuctl, mbox0);
+	return ret;
+}
+
 int
 gm200_devinit_post(struct nvkm_devinit *base, bool post)
 {
@@ -171,7 +211,10 @@ gm200_devinit_post(struct nvkm_devinit *base, bool post)
 			return -ETIMEDOUT;
 	}
 
-	gm200_devinit_preos(init, post);
+	if (post)
+		gm200_devinit_preos(init, post);
+	else
+		gm200_devinit_preos_restart(base);
 	return 0;
 }
 
@@ -180,6 +223,7 @@ gm200_devinit = {
 	.preinit = gf100_devinit_preinit,
 	.init = nv50_devinit_init,
 	.post = gm200_devinit_post,
+	.preos = gm200_devinit_preos_restart,
 	.pll_set = gf100_devinit_pll_set,
 	.disable = gm107_devinit_disable,
 };

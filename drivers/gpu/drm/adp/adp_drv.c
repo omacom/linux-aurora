@@ -15,10 +15,15 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_of.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <video/mipi_display.h>
+
+#include "adp-mipi.h"
 
 #define ADP_INT_STATUS 0x34
 #define ADP_INT_STATUS_INT_MASK 0x7
@@ -123,6 +128,8 @@ struct adp_drv_private {
 	int be_irq;
 	int fe_irq;
 	struct drm_pending_vblank_event *event;
+	struct mipi_dsi_device *summit;
+	bool command_scanout;
 };
 
 #define to_adp(x) container_of(x, struct adp_drv_private, drm)
@@ -150,6 +157,67 @@ static int adp_plane_atomic_check(struct drm_plane *plane,
 						   true, true);
 }
 
+/*
+ * With the display pipe reset, send the composed primary plane directly
+ * to Summit's GRAM. The fixed panel is 60 columns by 2008 rows.
+ */
+#define SUMMIT_WIDTH 60
+#define SUMMIT_HEIGHT 2008
+#define SUMMIT_SCREEN_SIZE ((SUMMIT_HEIGHT << 16) | SUMMIT_WIDTH)
+
+static int adp_write_summit(struct adp_drv_private *adp, struct drm_plane_state *plane)
+{
+	struct drm_framebuffer *fb = plane ? plane->fb : NULL;
+	struct drm_shadow_plane_state *shadow;
+	u8 packet[1 + SUMMIT_WIDTH * 3];
+	u32 row[SUMMIT_WIDTH];
+	int x, y, width = 0, ret;
+
+	if (fb && plane->visible) {
+		shadow = to_drm_shadow_plane_state(plane);
+		width = drm_rect_width(&plane->dst);
+		if (plane->dst.x1 < 0 || plane->dst.x2 > SUMMIT_WIDTH ||
+		    plane->dst.y1 < 0 || plane->dst.y2 > SUMMIT_HEIGHT)
+			return -EINVAL;
+		ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
+		if (ret)
+			return ret;
+	}
+
+	ret = mipi_dsi_dcs_set_column_address(adp->summit, 0, SUMMIT_WIDTH - 1);
+	if (ret < 0)
+		goto out;
+	ret = mipi_dsi_dcs_set_page_address(adp->summit, 0, SUMMIT_HEIGHT - 1);
+	if (ret < 0)
+		goto out;
+
+	for (y = 0; y < SUMMIT_HEIGHT; y++) {
+		packet[0] = y ? MIPI_DCS_WRITE_MEMORY_CONTINUE : MIPI_DCS_WRITE_MEMORY_START;
+		memset(packet + 1, 0, sizeof(packet) - 1);
+		if (width && y >= plane->dst.y1 && y < plane->dst.y2) {
+			unsigned int src_y = (plane->src.y1 >> 16) + y - plane->dst.y1;
+			size_t off = src_y * fb->pitches[0] + (plane->src.x1 >> 16) * 4;
+			u8 *rgb = &packet[1 + 3 * plane->dst.x1];
+
+			iosys_map_memcpy_from(row, &shadow->data[0], off, width * sizeof(*row));
+			for (x = 0; x < width; x++) {
+				*rgb++ = row[x] >> 16;
+				*rgb++ = row[x] >> 8;
+				*rgb++ = row[x];
+			}
+		}
+
+		ret = mipi_dsi_dcs_write_buffer(adp->summit, packet, sizeof(packet));
+		if (ret < 0)
+			break;
+		cond_resched();
+	}
+out:
+	if (width)
+		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
+	return ret < 0 ? ret : 0;
+}
+
 static void adp_plane_atomic_update(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
@@ -167,6 +235,14 @@ static void adp_plane_atomic_update(struct drm_plane *plane,
 	if (!fb)
 		return;
 	adp = to_adp(plane->dev);
+
+	if (adp->command_scanout) {
+		int ret = adp_write_summit(adp, new_state);
+
+		if (ret)
+			drm_err_ratelimited(&adp->drm, "Summit frame transfer failed: %d\n", ret);
+		return;
+	}
 
 	drm_rect_fp_to_int(&src_rect, &new_state->src);
 	src_pos = src_rect.x1 << 16 | src_rect.y1;
@@ -196,6 +272,12 @@ static void adp_plane_atomic_disable(struct drm_plane *plane,
 				     struct drm_atomic_commit *state)
 {
 	struct adp_drv_private *adp = to_adp(plane->dev);
+
+	if (adp->command_scanout) {
+		if (adp->crtc.state->active && adp_write_summit(adp, NULL))
+			drm_err_ratelimited(&adp->drm, "Summit frame clear failed\n");
+		return;
+	}
 
 	writel(0x0, adp->be + ADBE_LAYER_EN1);
 	writel(0x0, adp->be + ADBE_LAYER_EN2);
@@ -256,6 +338,9 @@ static int adp_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct drm_device *dev = crtc->dev;
 	struct adp_drv_private *adp = to_adp(dev);
 
+	if (adp->command_scanout)
+		return drm_crtc_vblank_start_timer(crtc);
+
 	adp_enable_vblank(adp);
 
 	return 0;
@@ -275,7 +360,10 @@ static void adp_crtc_disable_vblank(struct drm_crtc *crtc)
 	struct drm_device *dev = crtc->dev;
 	struct adp_drv_private *adp = to_adp(dev);
 
-	adp_disable_vblank(adp);
+	if (adp->command_scanout)
+		drm_crtc_vblank_cancel_timer(crtc);
+	else
+		adp_disable_vblank(adp);
 }
 
 static void adp_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -283,11 +371,13 @@ static void adp_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct adp_drv_private *adp = crtc_to_adp(crtc);
 
-	writel(BIT(0), adp->be + ADBE_BLEND_EN2);
-	writel(BIT(4), adp->be + ADBE_BLEND_EN1);
-	writel(BIT(0), adp->be + ADBE_BLEND_EN3);
-	writel(BIT(0), adp->be + ADBE_BLEND_BYPASS);
-	writel(BIT(0), adp->be + ADBE_BLEND_EN4);
+	if (!adp->command_scanout) {
+		writel(BIT(0), adp->be + ADBE_BLEND_EN2);
+		writel(BIT(4), adp->be + ADBE_BLEND_EN1);
+		writel(BIT(0), adp->be + ADBE_BLEND_EN3);
+		writel(BIT(0), adp->be + ADBE_BLEND_BYPASS);
+		writel(BIT(0), adp->be + ADBE_BLEND_EN4);
+	}
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -299,11 +389,13 @@ static void adp_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	drm_atomic_helper_disable_planes_on_crtc(old_state, false);
 
-	writel(0x0, adp->be + ADBE_BLEND_EN2);
-	writel(0x0, adp->be + ADBE_BLEND_EN1);
-	writel(0x0, adp->be + ADBE_BLEND_EN3);
-	writel(0x0, adp->be + ADBE_BLEND_BYPASS);
-	writel(0x0, adp->be + ADBE_BLEND_EN4);
+	if (!adp->command_scanout) {
+		writel(0x0, adp->be + ADBE_BLEND_EN2);
+		writel(0x0, adp->be + ADBE_BLEND_EN1);
+		writel(0x0, adp->be + ADBE_BLEND_EN3);
+		writel(0x0, adp->be + ADBE_BLEND_BYPASS);
+		writel(0x0, adp->be + ADBE_BLEND_EN4);
+	}
 	drm_crtc_vblank_off(crtc);
 }
 
@@ -316,6 +408,16 @@ static void adp_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
 	u64 new_size = ALIGN(new_state->mode.hdisplay *
 			     new_state->mode.vdisplay * 4, PAGE_SIZE);
+
+	if (adp->command_scanout) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		if (new_state->event) {
+			drm_crtc_send_vblank_event(crtc, new_state->event);
+			new_state->event = NULL;
+		}
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
 
 	if (new_size != adp->mask_buf_size) {
 		if (adp->mask_buf)
@@ -411,6 +513,9 @@ static int adp_setup_mode_config(struct adp_drv_private *adp)
 	 * Any touchbar daemon is not limited by this small framebuffer size.
 	 */
 	size = readl(adp->fe + ADP_SCREEN_SIZE);
+
+	if (adp->command_scanout)
+		size = SUMMIT_SCREEN_SIZE;
 
 	drm->mode_config.min_width = 32;
 	drm->mode_config.min_height = 32;
@@ -515,7 +620,10 @@ static int adp_drm_bind(struct device *dev)
 	struct adp_drv_private *adp = to_adp(drm);
 	int err;
 
-	writel(ADP_CTRL_FIFO_ON, adp->fe + ADP_CTRL);
+	if (adp->summit && readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE)
+		adp->command_scanout = true;
+	if (!adp->command_scanout)
+		writel(ADP_CTRL_FIFO_ON, adp->fe + ADP_CTRL);
 
 	adp->next_bridge = drmm_of_get_bridge(&adp->drm, dev->of_node, 0, 0);
 	if (IS_ERR(adp->next_bridge)) {
@@ -558,6 +666,13 @@ static int compare_dev(struct device *dev, void *data)
 	return dev->of_node == data;
 }
 
+static void adp_put_summit(void *data)
+{
+	struct mipi_dsi_device *dsi = data;
+
+	put_device(&dsi->dev);
+}
+
 static int adp_probe(struct platform_device *pdev)
 {
 	struct device_node *port;
@@ -579,6 +694,29 @@ static int adp_probe(struct platform_device *pdev)
 	if (!port)
 		return -ENODEV;
 
+	{
+		struct device_node *panel = of_graph_get_remote_node(port, 1, 0);
+
+		if (of_device_is_compatible(panel, "apple,summit")) {
+			struct mipi_dsi_device *summit;
+
+			summit = of_find_mipi_dsi_device_by_node(panel);
+			if (!summit) {
+				err = -EPROBE_DEFER;
+			} else if (adp_mipi_can_resume(summit->host)) {
+				adp->summit = summit;
+				err = devm_add_action_or_reset(&pdev->dev,
+							       adp_put_summit, summit);
+			} else {
+				put_device(&summit->dev);
+			}
+		}
+		of_node_put(panel);
+		if (err) {
+			of_node_put(port);
+			return err;
+		}
+	}
 	drm_of_component_match_add(&pdev->dev, &match, compare_dev, port);
 	of_node_put(port);
 
@@ -597,9 +735,42 @@ static const struct of_device_id adp_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, adp_of_match);
 
+static int adp_suspend(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+
+	if (!drm || !drm->registered || !to_adp(drm)->summit)
+		return 0;
+	return drm_mode_config_helper_suspend(drm);
+}
+
+static void adp_complete(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct adp_drv_private *adp;
+	int ret;
+
+	if (!drm || !drm->registered || !drm->mode_config.suspend_state)
+		return;
+	adp = to_adp(drm);
+	if (readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE) {
+		adp->command_scanout = true;
+		drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
+	}
+	ret = drm_mode_config_helper_resume(drm);
+	if (ret)
+		drm_err(drm, "restoring Summit scanout failed: %d\n", ret);
+}
+
+static const struct dev_pm_ops adp_pm_ops = {
+	.suspend = pm_sleep_ptr(adp_suspend),
+	.complete = pm_sleep_ptr(adp_complete),
+};
+
 static struct platform_driver adp_platform_driver = {
 	.driver = {
 		.name = "adp",
+		.pm = pm_sleep_ptr(&adp_pm_ops),
 		.of_match_table = adp_of_match,
 	},
 	.probe = adp_probe,

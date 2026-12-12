@@ -68,6 +68,22 @@ static void pmp_ranges_t6031(struct kunit *test)
 							0x2000, 0x11000, 0x2080));
 }
 
+/* T8152 (J873g ADT): SOC-DEV-PS-REQ at 0x27, SOC-DEV-PS-ACK at 0x2f (same as T8142). */
+static void pmp_ranges_t8152(struct kunit *test)
+{
+	u8 table[3 * PMP_PTD_RANGE_SIZE];
+
+	pmp_range(table, 2, 0x1, 1);
+	pmp_range(table + PMP_PTD_RANGE_SIZE, PMP_PTD_RANGE_REQUEST, 0x27, 8);
+	pmp_range(table + 2 * PMP_PTD_RANGE_SIZE, PMP_PTD_RANGE_ACK, 0x2f, 8);
+	KUNIT_EXPECT_TRUE(test, apple_pmp_ranges_valid(table, sizeof(table),
+						       0x270, 0x10138, 0x2f0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_ranges_valid(table, sizeof(table),
+							0x1880, 0x10c40, 0x1900));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_ranges_valid(table, sizeof(table),
+							0x2000, 0x11000, 0x2080));
+}
+
 /*
  * T6031: 35 soc-device records in id order. DISPINT (id 17) and DISPEXT0-3
  * (ids 18-21) are acknowledged, ANS (id 34) is not. The T6031 overlay seeds
@@ -303,6 +319,7 @@ static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_request_word_replay),
 	KUNIT_CASE(pmp_ranges_t8122),
 	KUNIT_CASE(pmp_ranges_t6031),
+	KUNIT_CASE(pmp_ranges_t8152),
 	KUNIT_CASE(pmp_ranges_reject_bad_records),
 	KUNIT_CASE(pmp_ranges_reject_wrapped_base),
 	KUNIT_CASE(pmp_devices_seed_and_ack),

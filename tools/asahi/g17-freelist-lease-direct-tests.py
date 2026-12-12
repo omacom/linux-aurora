@@ -138,6 +138,7 @@ impl Pools {{
     fn new() -> Self {{
         Self {{ leases: vec![None; 256] }}
     }}
+    fn sync_masks(&mut self, _slot: usize) {{}}
     fn prepare(&mut self, slot: usize, owner: Owner) -> Result<Preparation> {{
         let snapshot = self.leases[slot];
         let next = Lease::acquire(snapshot.as_ref(), owner)?;

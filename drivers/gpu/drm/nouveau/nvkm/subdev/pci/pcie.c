@@ -38,11 +38,11 @@ nvkm_pcie_speed(enum pci_bus_speed speed)
 	case PCIE_SPEED_5_0GT:
 		return NVKM_PCIE_SPEED_5_0;
 	case PCIE_SPEED_8_0GT:
+	case PCIE_SPEED_16_0GT:
+	case PCIE_SPEED_32_0GT:
+	case PCIE_SPEED_64_0GT:
 		return NVKM_PCIE_SPEED_8_0;
 	default:
-		/* XXX 0x16 is 8_0, assume 0x17 will be 16_0 for now */
-		if (speed == 0x17)
-			return NVKM_PCIE_SPEED_8_0;
 		return -1;
 	}
 }

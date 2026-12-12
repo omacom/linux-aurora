@@ -244,7 +244,7 @@
 	};
 };
 
-&typec2 {
+&atc0_typec {
 	ports {
 		port@2 {
 			reg = <2>;
@@ -277,37 +277,9 @@
 	status = "okay";
 };
 
-&ps_atc2_common_dp_0 {
-	status = "okay";
-};
+#include "t6050-atc2-dp-tunnel.dtsi"
 
-&ps_atc2_common_dp_1 {
-	status = "okay";
-};
-
-&ps_atc2_common_dp_2 {
-	status = "okay";
-};
-
-&ps_atc2_common_dp_3 {
-	status = "okay";
-};
-
-&ps_atc1_common_dp_0 {
-	status = "okay";
-};
-
-&ps_atc1_common_dp_1 {
-	status = "okay";
-};
-
-&ps_atc1_common_dp_2 {
-	status = "okay";
-};
-
-&ps_atc1_common_dp_3 {
-	status = "okay";
-};
+#include "t6050-atc1-dp-tunnel.dtsi"
 
 /* The left-back crossbar (the inventory's, as atc1_dpxbar) and the PHY's tunnel clock gates */
 &atc0_dpxbar {
@@ -330,89 +302,10 @@
 	status = "disabled";
 };
 
-&atc2_phy {
-	reg = <0x3 0x83000000 0x0 0x2c000>,
-	      <0x3 0x82a90000 0x0 0x4000>,
-	      <0x3 0x82800000 0x0 0x4000>,
-	      <0x3 0x83200000 0x0 0x4000>,
-	      <0x3 0x83244000 0x0 0x4000>,
-	      <0x3 0x80000000 0x0 0x8000>,
-	      <0x3 0x80020000 0x0 0x4000>,
-	      <0x3 0x83250000 0x0 0x4000>,
-	      <0x3 0x83140000 0x0 0x4000>,
-	      <0x3 0x830c0000 0x0 0x10000>,
-	      <0x3 0x82a84000 0x0 0x4000>,
-	      <0x2 0x80000068 0x0 0x10>;
-	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
-		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
-		    "dp-clock-source";
-	power-domains = <&ps_atc2_usb_aon>, <&ps_atc2_common>, <&ps_atc2_phymxwrap>,
-			<&ps_atc2_usb>, <&ps_atc2_common_dp_0>, <&ps_atc2_common_dp_1>,
-			<&ps_atc2_common_dp_2>, <&ps_atc2_common_dp_3>;
-	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
-};
-
-&atc1_phy {
-	reg = <0x2 0xab000000 0x0 0x2c000>,
-	      <0x2 0xaaa90000 0x0 0x4000>,
-	      <0x2 0xaa800000 0x0 0x4000>,
-	      <0x2 0xab200000 0x0 0x4000>,
-	      <0x2 0xab244000 0x0 0x4000>,
-	      <0x2 0xa8000000 0x0 0x8000>,
-	      <0x2 0xa8020000 0x0 0x4000>,
-	      <0x2 0xab250000 0x0 0x4000>,
-	      <0x2 0xab140000 0x0 0x4000>,
-	      <0x2 0xab0c0000 0x0 0x10000>,
-	      <0x2 0xaaa84000 0x0 0x4000>,
-	      <0x2 0x80000058 0x0 0x10>;
-	reg-names = "core", "usb2phy", "usb2-digital", "reset", "fabric", "axi2af", "lioa",
-		    "common-cfg", "usb-control", "firmware-data", "pipehandler",
-		    "dp-clock-source";
-	power-domains = <&ps_atc1_usb_aon>, <&ps_atc1_common>, <&ps_atc1_phymxwrap>,
-			<&ps_atc1_usb>, <&ps_atc1_common_dp_0>, <&ps_atc1_common_dp_1>,
-			<&ps_atc1_common_dp_2>, <&ps_atc1_common_dp_3>;
-	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
-};
-
 /* The left-back PHY's tunnel clock gates, as the other ports' */
 &atc0_phy {
 	power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>, <&ps_atc0_phymxwrap>,
 			<&ps_atc0_usb>, <&ps_atc0_common_dp_0>, <&ps_atc0_common_dp_1>,
 			<&ps_atc0_common_dp_2>, <&ps_atc0_common_dp_3>;
 	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
-};
-
-/* The right router's DP IN interrupts (ADT atc2-dpin0..3) */
-&acio2 {
-	interrupts = <AIC_IRQ 0 1667 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1668 IRQ_TYPE_LEVEL_HIGH>,
-		     <AIC_IRQ 0 1673 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1674 IRQ_TYPE_LEVEL_HIGH>;
-	interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
-};
-
-/* The left-front router's DP IN interrupts (atc1-dpin0..3, as in the T6050 inventory and J716c) */
-&acio1 {
-	interrupts = <AIC_IRQ 0 1635 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1636 IRQ_TYPE_LEVEL_HIGH>,
-		     <AIC_IRQ 0 1641 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1642 IRQ_TYPE_LEVEL_HIGH>;
-	interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
-};
-
-/* The right router's suppliers, disabled in the inventory */
-&ps_atc2_cio {
-	status = "okay";
-};
-
-&ps_atc2_cio_pcie {
-	status = "okay";
-};
-
-&ps_atc2_cio_usb {
-	status = "okay";
-};
-
-&ps_atc2_cio_auss {
-	status = "okay";
-};
-
-&ps_atc2_pcie {
-	status = "okay";
 };

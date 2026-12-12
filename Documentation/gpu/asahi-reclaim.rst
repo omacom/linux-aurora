@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0
 
 Asahi backing reclaim and SG leases
-==================================
+===================================
 
 Ownership
 ---------
@@ -29,7 +29,7 @@ objects return their attachment's existing table and never get a Rust cleanup
 registration. Neither release nor purge may free an imported attachment table.
 
 Reclaim transaction and locking
-------------------------------
+-------------------------------
 
 Preparation acquires backing before taking BO or GPUVM reservation locks. The
 map callback uses the already leased segment copy; it cannot recursively acquire
@@ -71,7 +71,7 @@ ownership. Run the GPU KUnit configuration under arm64 QEMU with lockdep, plus
 the published J700 configuration build and W=1 for drm/asahi.
 
 Neo hardware test plan (not executed)
-------------------------------------
+-------------------------------------
 
 Submit any future test through the controller with explicit Neo device identity,
 policy approval and all session, source, resource and ownership gates satisfied.

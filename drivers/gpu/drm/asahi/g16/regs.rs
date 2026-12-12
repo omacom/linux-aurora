@@ -148,9 +148,12 @@ pub(crate) struct Identity {
     pub(crate) version: u32,
     pub(crate) counts: u32,
     /// Raw enabled-core mask and its per-cluster split (10 bits each).
-    pub(crate) cores: u32,
-    pub(crate) core_masks: [u32; 2],
+    pub(crate) cores: u64,
+    pub(crate) core_masks: [u32; MAX_CLUSTERS],
 }
+
+/// Most clusters of a supported GPU.
+const MAX_CLUSTERS: usize = 4;
 
 /// Maximum number of fault banks across the supported SGX status windows.
 const MAX_FAULT_BANKS: usize = 8;
@@ -177,6 +180,24 @@ impl EngineState {
     }
 }
 
+/// The enabled-core mask of each cluster in `cores`, [`super::hw::CLUSTER_BITS`] bits each.
+const fn cluster_masks(cores: u64) -> [u32; MAX_CLUSTERS] {
+    let bits = super::hw::CLUSTER_BITS;
+    let mut masks = [0; MAX_CLUSTERS];
+    let mut i = 0;
+    while i < MAX_CLUSTERS {
+        masks[i] = (cores >> (i as u32 * bits)) as u32 & ((1 << bits) - 1);
+        i += 1;
+    }
+    masks
+}
+// T6030, 9 and 10 cores; T6031, 40 cores.
+const _: () = assert!(matches!(cluster_masks(0xffdff), [0x1ff, 0x3ff, 0, 0]));
+const _: () = assert!(matches!(
+    cluster_masks(0xff_ffff_ffff),
+    [0x3ff, 0x3ff, 0x3ff, 0x3ff]
+));
+
 /// Fault-register snapshot taken while firmware is halted for recovery.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct FaultScan {
@@ -187,6 +208,8 @@ pub(crate) struct FaultScan {
     bank_count: usize,
     /// Raw status (`+0xd8c0`) and address (`+0xd8c8 << 6`) of each fault bank.
     banks: [EngineState; MAX_FAULT_BANKS],
+    /// The bank the firmware left selected, when it latched a fault and is not one of `banks`.
+    selected: Option<EngineState>,
 }
 
 impl FaultScan {
@@ -194,9 +217,14 @@ impl FaultScan {
         &self.banks[..self.bank_count]
     }
 
+    /// Every bank read: the scanned ones, then the firmware's selected one if it adds a fault.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &EngineState> {
+        Iterator::chain(self.banks().iter(), self.selected.as_ref())
+    }
+
     /// First bank whose latched fault bit (bit 0) is set.
     pub(crate) fn first_latched(&self) -> Option<&EngineState> {
-        self.banks().iter().find(|entry| entry.status & 1 != 0)
+        self.entries().find(|entry| entry.status & 1 != 0)
     }
 }
 
@@ -258,16 +286,18 @@ impl Regs {
     }
 
     /// Reads the identification words and the enabled-core mask (after the AGX vote on 25G83).
-    pub(crate) fn identity(&self) -> Result<Identity> {
+    pub(crate) fn identity(&self, cfg: &super::Config) -> Result<Identity> {
         let version = self.res.sgx_read32_at(SGX_ID)?;
         let counts = self.res.sgx_read32_at(SGX_ID + 0x10)?;
-        let cores = self.res.sgx_read32_at(SGX_CORE + 0x1500)?;
-        let mask = (1u32 << super::hw::CLUSTER_BITS) - 1;
+        let mut cores = u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1500)?);
+        if cfg.core_slots() > u32::BITS {
+            cores |= u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1504)?) << u32::BITS;
+        }
         Ok(Identity {
             version,
             counts,
             cores,
-            core_masks: [cores & mask, (cores >> super::hw::CLUSTER_BITS) & mask],
+            core_masks: cluster_masks(cores),
         })
     }
 
@@ -366,7 +396,9 @@ impl Regs {
 
     /// Engine receipts for a firmware halted for recovery and waiting on the host: reads all
     /// supported fault banks in order, capturing status and address for every
-    /// non-zero bank, and restores the saved selector.
+    /// non-zero bank, and restores the saved selector. The bank the selector already holds is
+    /// read first, without a selector write: the T8122 scans bank 0 alone, but its firmware can
+    /// report a fault with bank 4 selected (linux#5407).
     #[inline(never)]
     pub(crate) fn fault_scan(&self) -> Result<FaultScan> {
         let r = self.status.io();
@@ -377,7 +409,19 @@ impl Regs {
             saved_bank: saved,
             bank_count: self.fault_banks,
             banks: [EngineState::default(); MAX_FAULT_BANKS],
+            selected: None,
         };
+        if saved >= self.fault_banks as u64 {
+            let status = r.try_read64(0x18c0)?;
+            if status & 1 != 0 {
+                scan.selected = Some(EngineState {
+                    busy,
+                    bank: saved,
+                    status,
+                    address: r.try_read64(0x18c8)? << 6,
+                });
+            }
+        }
         let result = (|| -> Result {
             for (idx, entry) in scan.banks[..scan.bank_count].iter_mut().enumerate() {
                 let bank = idx as u64;

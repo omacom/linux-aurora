@@ -442,6 +442,32 @@ static void dbgview_test_fops_read_only(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, snapshot->write_iter);
 }
 
+static void dbgview_test_of_match_dwi(struct kunit *test)
+{
+	static const char *const expected[] = {
+		"apple,t6030-dwi",
+		"apple,t6031-dwi",
+		"apple,t8122-dwi",
+		"apple,t8132-dwi",
+	};
+	const struct of_device_id *table = dbgview_test_of_match();
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(expected); i++) {
+		const struct of_device_id *id;
+		bool found = false;
+
+		for (id = table; id->compatible[0]; id++) {
+			if (!strcmp(id->compatible, expected[i])) {
+				found = true;
+				break;
+			}
+		}
+		KUNIT_EXPECT_TRUE_MSG(test, found, "missing compatible %s",
+				      expected[i]);
+	}
+}
+
 static struct kunit_case dbgview_test_cases[] = {
 	KUNIT_CASE(dbgview_test_read_whole),
 	KUNIT_CASE(dbgview_test_read_offset),
@@ -459,6 +485,7 @@ static struct kunit_case dbgview_test_cases[] = {
 	KUNIT_CASE(dbgview_test_snapshot_sizes),
 	KUNIT_CASE(dbgview_test_snapshot_rpm_error),
 	KUNIT_CASE(dbgview_test_fops_read_only),
+	KUNIT_CASE(dbgview_test_of_match_dwi),
 	{}
 };
 

@@ -213,7 +213,7 @@ gf100_engn_mmu_fault_triggered(struct nvkm_engn *engn)
 	spin_lock(&fifo->lock);
 	nvkm_mask(device, 0x002a30 + (engn->id * 4), 0x00000100, 0x00000000);
 	if (atomic_dec_and_test(&runl->rc_triggered))
-		nvkm_mask(device, 0x002140, 0x00000100, 0x00000100);
+		gf100_fifo_intr_en_mask(fifo, 0x00000100, 0x00000100);
 	spin_unlock(&fifo->lock);
 	return true;
 }
@@ -228,7 +228,7 @@ gf100_engn_mmu_fault_trigger(struct nvkm_engn *engn)
 	ENGN_DEBUG(engn, "triggering mmu fault on 0x%02x", engn->fault);
 	spin_lock(&fifo->lock);
 	if (atomic_inc_return(&runl->rc_triggered) == 1)
-		nvkm_mask(device, 0x002140, 0x00000100, 0x00000000);
+		gf100_fifo_intr_en_mask(fifo, 0x00000100, 0x00000000);
 	nvkm_wr32(device, 0x002100, 0x00000100);
 	nvkm_wr32(device, 0x002a30 + (engn->id * 4), 0x00000100 | engn->fault);
 	spin_unlock(&fifo->lock);
@@ -436,6 +436,24 @@ gf100_runl = {
 	.preempt_pending = gf100_runl_preempt_pending,
 };
 
+void
+gf100_fifo_intr_en_mask(struct nvkm_fifo *fifo, u32 mask, u32 data)
+{
+	lockdep_assert_held(&fifo->lock);
+	fifo->intr_en = (fifo->intr_en & ~mask) | data;
+	nvkm_wr32(fifo->engine.subdev.device, 0x002140, fifo->intr_en);
+}
+
+void
+gf100_fifo_intr_en_init(struct nvkm_fifo *fifo, u32 data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&fifo->lock, flags);
+	gf100_fifo_intr_en_mask(fifo, 0xffffffff, data);
+	spin_unlock_irqrestore(&fifo->lock, flags);
+}
+
 static void
 gf100_fifo_nonstall_allow(struct nvkm_event *event, int type, int index)
 {
@@ -443,7 +461,7 @@ gf100_fifo_nonstall_allow(struct nvkm_event *event, int type, int index)
 	unsigned long flags;
 
 	spin_lock_irqsave(&fifo->lock, flags);
-	nvkm_mask(fifo->engine.subdev.device, 0x002140, 0x80000000, 0x80000000);
+	gf100_fifo_intr_en_mask(fifo, 0x80000000, 0x80000000);
 	spin_unlock_irqrestore(&fifo->lock, flags);
 }
 
@@ -454,7 +472,7 @@ gf100_fifo_nonstall_block(struct nvkm_event *event, int type, int index)
 	unsigned long flags;
 
 	spin_lock_irqsave(&fifo->lock, flags);
-	nvkm_mask(fifo->engine.subdev.device, 0x002140, 0x80000000, 0x00000000);
+	gf100_fifo_intr_en_mask(fifo, 0x80000000, 0x00000000);
 	spin_unlock_irqrestore(&fifo->lock, flags);
 }
 
@@ -808,7 +826,7 @@ gf100_fifo_intr(struct nvkm_inth *inth)
 	struct nvkm_fifo *fifo = container_of(inth, typeof(*fifo), engine.subdev.inth);
 	struct nvkm_subdev *subdev = &fifo->engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 mask = nvkm_rd32(device, 0x002140);
+	u32 mask = READ_ONCE(fifo->intr_en);
 	u32 stat = nvkm_rd32(device, 0x002100) & mask;
 
 	if (stat & 0x00000001) {
@@ -861,7 +879,7 @@ gf100_fifo_intr(struct nvkm_inth *inth)
 	if (stat) {
 		nvkm_error(subdev, "INTR %08x\n", stat);
 		spin_lock(&fifo->lock);
-		nvkm_mask(device, 0x002140, stat, 0x00000000);
+		gf100_fifo_intr_en_mask(fifo, stat, 0x00000000);
 		spin_unlock(&fifo->lock);
 		nvkm_wr32(device, 0x002100, stat);
 	}
@@ -900,7 +918,7 @@ gf100_fifo_init(struct nvkm_fifo *fifo)
 	nvkm_wr32(device, 0x002254, 0x10000000 | fifo->userd.bar1->addr >> 12);
 
 	nvkm_wr32(device, 0x002100, 0xffffffff);
-	nvkm_wr32(device, 0x002140, 0x7fffffff);
+	gf100_fifo_intr_en_init(fifo, 0x7fffffff);
 	nvkm_wr32(device, 0x002628, 0x00000001); /* ENGINE_INTR_EN */
 }
 

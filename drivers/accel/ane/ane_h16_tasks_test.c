@@ -2,7 +2,10 @@
 #include <kunit/test.h>
 #include <linux/module.h>
 
+#include <linux/sizes.h>
+
 #include "ane_h16_tasks.h"
+#include "ane_h14_streams_fixture.h"
 
 static void ane_h16_dense_task_test(struct kunit *test)
 {
@@ -741,13 +744,19 @@ static void ane_hx_dma_repeat_test(struct kunit *test)
  */
 static size_t dma_h15(u8 *text, u32 row, bool extra)
 {
+	/*
+	 * Real H15 common layout: 0x00 = Hin<<16|Win (16x16), 0x0c = Cin (128),
+	 * 0x10 = Cout (128), 0x14 = Hout<<16|Wout (16x16), 0x28 = groups (1).
+	 */
 	static const u32 tail[] = {
 		DMA_REC(0x4104, 1), DMA_REC(0x4108, 2), DMA_REC(0x410c, 1), 0,
-		DMA_REC(0x4, 7), 16, 16, 128, 0, 16, 16, 128,
+		DMA_REC(0x0, 1), 0x00100010,
+		DMA_REC(0xc, 3), 128, 128, 0x00100010,
 		DMA_REC(0x4d1c, 2), 0x400, 0, DMA_REC(0x4d68, 1), 0x1002031,
 		DMA_REC(0x5110, 2), 0x40, 0x400, DMA_REC(0x5138, 1), 0x1302031,
 		DMA_RELOC(0x4d10, 6), 0, 0, DMA_RELOC(0x5108, 7), 0, 0,
 		DMA_REC(0x4d00, 1) | BIT(29) | 4 << 23, 0x21,
+		DMA_REC(0x5100, 1) | BIT(29) | 4 << 23, 0x1000031,
 	};
 	size_t at = 16 + 8 * 4;
 	unsigned int i;
@@ -767,12 +776,29 @@ static size_t dma_h15(u8 *text, u32 row, bool extra)
 	return at;
 }
 
-/* The DMA bound walks a stream with its target's header words, as the structural gate does. */
+/*
+ * The DMA bound walks an H15 stream with 8-word headers and H15 packed common
+ * geometry (0x00/0x14 W|H<<16, 0x0c Cin, 0x10 Cout, 0x1c OCG, 0x28 groups).
+ */
 static void ane_hx_dma_h15_test(struct kunit *test)
 {
-	u64 bound[ANE_HX_DMA_SLOTS] = { [6] = 0x20000, [7] = 0x20000 };
+	/* 128 channels x 16x16 fp16 with row 0x40, plane 0x400 = 0x20000 bytes; LUT 0x80. */
+	static const u32 lut_task[] = {
+		DMA_REC(0x0, 1), 0x00100010,
+		DMA_REC(0xc, 3), 128, 128, 0x00100010,
+		DMA_REC(0x28, 1), 0x00014001,
+		DMA_REC(0x4d18, 2), 0x40, 0x400, DMA_REC(0x4d68, 1), 0x1002031,
+		DMA_REC(0x5110, 2), 0x40, 0x400, DMA_REC(0x5138, 1), 0x1302031,
+		DMA_REC(0x5610, 2), 0x21, 0x80,
+		DMA_RELOC(0x5618, 1), 0x80, 0,
+		DMA_RELOC(0x4d10, 6), 0, 0, DMA_RELOC(0x5108, 7), 0, 0,
+		DMA_REC(0x4d00, 1) | BIT(29) | 4 << 23, 0x21,
+		DMA_REC(0x5100, 1) | BIT(29) | 4 << 23, 0x1000031,
+	};
+	u64 bound[ANE_HX_DMA_SLOTS] = { [1] = 0x100, [6] = 0x20000, [7] = 0x20000 };
 	u8 text[256];
-	size_t size;
+	size_t size, at;
+	unsigned int i;
 	bool extra;
 
 	for (extra = false; ; extra = true) {
@@ -790,6 +816,17 @@ static void ane_hx_dma_h15_test(struct kunit *test)
 			break;
 	}
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 0, bound), -ENOEXEC);
+
+	/* H15 LUT at offset 0x80 + size 0x80 fits in 0x100, fails in 0xc0. */
+	memset(text, 0, sizeof(text));
+	at = 16 + 8 * 4;
+	for (i = 0; i < ARRAY_SIZE(lut_task); i++, at += 4)
+		put_unaligned_le32(lut_task[i], text + at);
+	put_unaligned_le32((at - 16) / 4 << 16, text + 16);
+	KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, at, 1, 0, 8, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound), 0);
+	bound[1] = 0xc0;
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, at, 8, bound), -ENOEXEC);
 }
 
 /*
@@ -838,6 +875,299 @@ static void ane_hx_dma_channel_default_and_dst_dep_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 9, bound), -ENOEXEC);
 }
 
+/* Copy H14 stream @words (@n words) and its slot sizes into @bound. */
+static u32 *h14_stream(struct kunit *test, const u32 *words, size_t n,
+		       const u64 (*slots)[2], size_t count, u64 *bound)
+{
+	u32 *text = kunit_kmalloc_array(test, n, sizeof(*text), GFP_KERNEL);
+	size_t i;
+
+	if (!text)
+		return NULL;
+	memcpy(text, words, n * sizeof(*text));
+	memset(bound, 0, ANE_HX_DMA_SLOTS * sizeof(*bound));
+	for (i = 0; i < count; i++)
+		bound[slots[i][0]] = slots[i][1];
+	return text;
+}
+
+/*
+ * The value word that task @task of an H14 stream writes at @addr, or the
+ * record header that writes it when @header, NULL when none does.
+ */
+static u32 *h14_find(u32 *text, size_t n, unsigned int task, u32 addr, bool header)
+{
+	const u8 *p = (const u8 *)text;
+	struct ane_hx_task t;
+	size_t pos = 16, rec;
+	u32 h, count, i;
+	int ret;
+
+	while (pos < n * 4) {
+		ret = ane_hx_task_frame(p, n * 4, pos, 8, &t);
+		if (ret < 0)
+			return NULL;
+		pos = t.next;
+		if (!ret || task--)
+			continue;
+		for (rec = t.rec; rec < t.end; rec += 4 + count * 4) {
+			h = get_unaligned_le32(p + rec);
+			count = ane_hx_record_count(h);
+			for (i = 0; i < count; i++)
+				if (ane_hx_record_addr(h, i) == addr)
+					return header ? &text[rec / 4] : &text[rec / 4 + 1 + i];
+		}
+		return NULL;
+	}
+	return NULL;
+}
+
+#define H14_STREAM(test, name, bound) \
+	h14_stream(test, name##_text, ARRAY_SIZE(name##_text), name##_slots, \
+		   ARRAY_SIZE(name##_slots), bound)
+#define H14_DMA(text, name, bound) \
+	ane_h14_task_stream_dma_validate(text, sizeof(name##_text), 8, bound)
+
+/*
+ * Our compiler's H14 mul, relu and 28-task MobileNetV1 ring streams pass the
+ * structural gate over the H14 image and the DMA bound with the buffers
+ * their operation sections bind. The MobileNet output and its last kernel
+ * read end exactly at their buffers' ends.
+ */
+static void ane_h14_dma_streams_test(struct kunit *test)
+{
+	u64 *bound = kunit_kcalloc(test, ANE_HX_DMA_SLOTS, sizeof(*bound), GFP_KERNEL);
+	u32 *mul, *relu, *mn;
+
+	KUNIT_ASSERT_NOT_NULL(test, bound);
+	mul = H14_STREAM(test, h14_mul, bound);
+	KUNIT_ASSERT_NOT_NULL(test, mul);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_check(mul, sizeof(h14_mul_text), 1, 0, 8,
+						       ane_h14_register_valid, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), 0);
+	/* The H16 bound does not read an H14 image. */
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(mul, sizeof(h14_mul_text), 8,
+							      bound), -ENOEXEC);
+
+	relu = H14_STREAM(test, h14_relu, bound);
+	KUNIT_ASSERT_NOT_NULL(test, relu);
+	KUNIT_EXPECT_EQ(test, H14_DMA(relu, h14_relu, bound), 0);
+
+	mn = H14_STREAM(test, h14_mobilenet, bound);
+	KUNIT_ASSERT_NOT_NULL(test, mn);
+	KUNIT_EXPECT_EQ(test, ane_hx_task_stream_check(mn, sizeof(h14_mobilenet_text), 28, 0, 8,
+						       ane_h14_register_valid, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), 0);
+	/* One 64-byte line less of the output, or of the constants, is refused. */
+	bound[5] -= 64;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	bound[5] += 64;
+	bound[1] -= 64;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	bound[1] += 64;
+	/* Without a binding for the scratch, the layers' DRAM edges are refused. */
+	bound[3] = 0;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+}
+
+/*
+ * Bases and strides: a base past its buffer, a base with its high word set, a
+ * plane stride that takes the transfer past the buffer, a base on a slot
+ * nothing binds, a relocated record on a word that is not a base, and a
+ * base written without a relocation are all refused.
+ */
+static void ane_h14_dma_base_test(struct kunit *test)
+{
+	u64 *bound = kunit_kcalloc(test, ANE_HX_DMA_SLOTS, sizeof(*bound), GFP_KERNEL);
+	const size_t n = ARRAY_SIZE(h14_mul_text);
+	u32 *text, *w, *h, saved;
+
+	KUNIT_ASSERT_NOT_NULL(test, bound);
+	text = H14_STREAM(test, h14_mul, bound);
+	KUNIT_ASSERT_NOT_NULL(test, text);
+	KUNIT_ASSERT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+
+	/* Source 2, destination: 64 bytes in, the 32 KiB transfer overruns. */
+	w = h14_find(text, n, 0, 0x1128, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w = 64;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*w = 0;
+	w = h14_find(text, n, 0, 0x150c, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w = 0xffffffff;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*w = 0;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+
+	/* A plane stride of 128 doubles the source; the largest one overflows. */
+	w = h14_find(text, n, 0, 0x111c, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w = 128;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*w = 0xffffffff;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*w = 64;
+	/* So do 513 channels of 64 bytes. */
+	w = h14_find(text, n, 0, 0x0c, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w = 513;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*w = 512;
+
+	/* The source 1 base on slot 7, which nothing binds; then bound. */
+	h = h14_find(text, n, 0, 0x1110, true);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	saved = *h;
+	KUNIT_ASSERT_EQ(test, (saved >> 23) & 0x3f, 4);
+	*h = (saved & ~(0x3fU << 23)) | 7 << 23;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	bound[7] = SZ_32K;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+	bound[7] = 0;
+	/* A relocation on the row stride pair, and a base written plain. */
+	*h = (saved & ~0x7fffU) | 0x1118 / 4;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*h = saved & ~(BIT(29) | 0x3fU << 23);
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), -ENOEXEC);
+	*h = saved;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+}
+
+/*
+ * Fields and words the model does not know are refused, not guessed:
+ * unknown configuration, extension, format, kernel and lane bits, an
+ * interleave other than 1 or 8, any other padding than 0xdead, and every
+ * DMA or common word the compiler does not write (a depth or group stride,
+ * lane 0's offset, the second kernel stream, an unnamed common word).
+ */
+static void ane_h14_dma_fields_test(struct kunit *test)
+{
+	static const struct { u32 addr, flip; } bits[] = {
+		{ 0x1100, BIT(1) }, { 0x1100, BIT(8) }, { 0x1100, BIT(24) },
+		{ 0x1100, BIT(9) }, { 0x1104, BIT(31) }, { 0x1108, BIT(0) },
+		{ 0x1108, BIT(2) }, { 0x1150, BIT(12) }, { 0x1150, BIT(4) },
+		{ 0x1150, 3U << 24 }, { 0x1154, BIT(20) }, { 0x1500, BIT(25) },
+		{ 0x1500, BIT(4) }, { 0x1520, BIT(20) }, { 0x1524, 1 },
+		{ 0x1900, BIT(0) },
+	};
+	u64 *bound = kunit_kcalloc(test, ANE_HX_DMA_SLOTS, sizeof(*bound), GFP_KERNEL);
+	const size_t n = ARRAY_SIZE(h14_mul_text);
+	u32 *text, *w, *mn;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, bound);
+	text = H14_STREAM(test, h14_mul, bound);
+	KUNIT_ASSERT_NOT_NULL(test, text);
+	for (i = 0; i < ARRAY_SIZE(bits); i++) {
+		w = h14_find(text, n, 0, bits[i].addr, false);
+		KUNIT_ASSERT_NOT_NULL(test, w);
+		*w ^= bits[i].flip;
+		KUNIT_EXPECT_EQ_MSG(test, H14_DMA(text, h14_mul, bound), -ENOEXEC,
+				    "%#x ^ %#x", bits[i].addr, bits[i].flip);
+		*w ^= bits[i].flip;
+	}
+	/* Interleave 8 is modelled: 512 channels in 64 planes of 64 bytes. */
+	w = h14_find(text, n, 0, 0x1150, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w ^= 9U << 24;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+	*w ^= 9U << 24;
+
+	/* The first record writes 0x1900 alone; aim it at unmodelled words. */
+	w = h14_find(text, n, 0, 0x1900, true);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, *w, 0x640);
+	for (i = 0; i < 8; i++) {
+		static const u16 addr[] = { 0x1120, 0x1124, 0x1138, 0x151c,
+					    0x1958, 0x19d8, 0x04, 0x40 };
+
+		*w = addr[i] / 4;
+		KUNIT_EXPECT_EQ_MSG(test, H14_DMA(text, h14_mul, bound), -ENOEXEC,
+				    "%#x", addr[i]);
+	}
+	/* Zero there is the reset value, which the model reads. */
+	w[1] = 0;
+	KUNIT_EXPECT_EQ(test, H14_DMA(text, h14_mul, bound), 0);
+	w[1] = 0x80;
+	*w = 0x640;
+
+	/* Kernel lanes: an unknown lane bit, and a config without bit 9. */
+	mn = H14_STREAM(test, h14_mobilenet, bound);
+	KUNIT_ASSERT_NOT_NULL(test, mn);
+	w = h14_find(mn, ARRAY_SIZE(h14_mobilenet_text), 5, 0x1930, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w ^= BIT(1);
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	*w ^= BIT(1);
+	w = h14_find(mn, ARRAY_SIZE(h14_mobilenet_text), 5, 0x1900, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w ^= BIT(9);
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	*w ^= BIT(9);
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), 0);
+}
+
+/*
+ * A stream a task writes it writes whole. The coefficient lane sizes are
+ * stateful on H14, so a task may not lean on an earlier one's: a zero lane
+ * size, a lane size or offset the task leaves out, a kernel record without
+ * a base, and a second row without a row stride are refused.
+ */
+static void ane_h14_dma_whole_test(struct kunit *test)
+{
+	u64 *bound = kunit_kcalloc(test, ANE_HX_DMA_SLOTS, sizeof(*bound), GFP_KERNEL);
+	const size_t n = ARRAY_SIZE(h14_mobilenet_text);
+	u32 *mn, *mul, *w, *h, saved;
+
+	KUNIT_ASSERT_NOT_NULL(test, bound);
+	mn = H14_STREAM(test, h14_mobilenet, bound);
+	KUNIT_ASSERT_NOT_NULL(test, mn);
+	w = h14_find(mn, n, 9, 0x19a0, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	saved = *w;
+	*w = 0;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	/* Lane 2's size larger than the constants. */
+	*w = 0x82a340;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	*w = saved;
+	/* The dense lane record of task 9 starts at lane 1's offset; drop it. */
+	h = h14_find(mn, n, 9, 0x195c, true);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	saved = *h;
+	*h = (saved & ~0x7fffU) | 0x1960 / 4;
+	h[31] = 0;	/* the last size now lands on 0x19d8, which must stay 0 */
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	h[31] = h14_mobilenet_text[h - mn + 31];
+	*h = saved;
+	/* Task 9's kernel base record, renamed to a lane config it repeats. */
+	h = h14_find(mn, n, 9, 0x1908, true);
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	saved = *h;
+	*h = 0x00008646;	/* dense, two words at 0x1918 */
+	h[1] = *h14_find(mn, n, 9, 0x1918, false);
+	h[2] = h[1];
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), -ENOEXEC);
+	*h = saved;
+	h[1] = h14_mobilenet_text[h - mn + 1];
+	h[2] = h14_mobilenet_text[h - mn + 2];
+	KUNIT_EXPECT_EQ(test, H14_DMA(mn, h14_mobilenet, bound), 0);
+
+	/* mul has one row; two rows need a row stride it does not write. */
+	mul = H14_STREAM(test, h14_mul, bound);
+	KUNIT_ASSERT_NOT_NULL(test, mul);
+	w = h14_find(mul, ARRAY_SIZE(h14_mul_text), 0, 0x00, false);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	*w = 0x20001;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), -ENOEXEC);
+	/* Zero width or channels are refused too. */
+	*w = 0x10000;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), -ENOEXEC);
+	*w = 0x10001;
+	KUNIT_EXPECT_EQ(test, H14_DMA(mul, h14_mul, bound), 0);
+}
+
 static struct kunit_case ane_h16_task_cases[] = {
 	KUNIT_CASE(ane_h16_prologue_test),
 	KUNIT_CASE(ane_h17_prologue_test),
@@ -857,6 +1187,10 @@ static struct kunit_case ane_h16_task_cases[] = {
 	KUNIT_CASE(ane_hx_dma_rewrite_test),
 	KUNIT_CASE(ane_hx_dma_strict_test),
 	KUNIT_CASE(ane_hx_dma_align_test),
+	KUNIT_CASE(ane_h14_dma_streams_test),
+	KUNIT_CASE(ane_h14_dma_base_test),
+	KUNIT_CASE(ane_h14_dma_fields_test),
+	KUNIT_CASE(ane_h14_dma_whole_test),
 	{}
 };
 

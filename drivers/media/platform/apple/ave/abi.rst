@@ -15,8 +15,9 @@ at 1920x1080 with B-frames enabled/disabled, and 3840x2160 with B-frames enabled
 They compare both deterministic synthetic DART addresses and masked images.
 The constant image tables in ave-image.c are unchanged by this refactor.
 
-6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c or T8112 TEXT CRC 25bfd039,
-with the corresponding SoC identity. Boot, seven-channel discovery, Config,
+6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c, the T6001 (M1 Max) build's
+65d16c38 under the same T6000 match, or T8112 TEXT CRC 25bfd039, with the
+corresponding SoC identity. Boot, seven-channel discovery, Config,
 Open, Close and scratch-confirmed Halt are implemented from the clean derived
 SPEC-6070-lifecycle.md ledger. Start and ordinary Process writers implement the
 clean revision-2/P1 field ledgers: fixed-capacity address banks, split output
@@ -34,6 +35,13 @@ them, the others are refused. No Priority command is sent. Complete is the
 normal drain barrier; Flush is reserved for cancellation before Stop and Close.
 KUnit checks the 1080p and 4K fields directly from the clean ledgers and embeds
 no Apple command image.
+
+H.264 P pictures are kept as references on 6070.11.1: the Process timescale
+word is written as zero for H.264 (with it nonzero every P slice had
+nal_ref_idc 0 and frame_num stayed at 1, which POC type 2 does not allow), and
+the Start motion lambdas at 0xff98 (full-pel search), 0xffa4 (inter mode
+decision) and 0xffa8 (intra mode decision) are 64, 256 and 64. HEVC keeps its
+timescale.
 
 Lifecycle-only validation
 -------------------------

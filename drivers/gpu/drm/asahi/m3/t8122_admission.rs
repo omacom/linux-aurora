@@ -171,15 +171,23 @@ pub(crate) fn read_identity_for(
 
     let gpu = pdev.as_ref().of_node().ok_or(ENODEV)?;
     let firmware_compat: KVec<u32> = gpu.get_property(c_str!("apple,firmware-compat"))?;
-    let path = c_str!("/chosen/asahi,t8122-gpu-powered-identity");
-    // SAFETY: `path` is a static NUL-terminated string. A non-null result is
-    // an owned OF reference released by `NodeRef`.
-    let raw = unsafe {
-        bindings::of_find_node_opts_by_path(path.as_char_ptr(), core::ptr::null_mut())
-    };
-    if raw.is_null() {
-        return Err(ENODEV);
-    }
+    // LEGACY-ASAHI(2027-02-28): older boot loaders name the node asahi,;
+    // drop that path once every supported aura writes the aurora, name.
+    let paths = [
+        c_str!("/chosen/aurora,t8122-gpu-powered-identity"),
+        c_str!("/chosen/asahi,t8122-gpu-powered-identity"),
+    ];
+    let raw = paths
+        .into_iter()
+        .map(|path| {
+            // SAFETY: `path` is a static NUL-terminated string. A non-null
+            // result is an owned OF reference released by `NodeRef`.
+            unsafe {
+                bindings::of_find_node_opts_by_path(path.as_char_ptr(), core::ptr::null_mut())
+            }
+        })
+        .find(|raw| !raw.is_null())
+        .ok_or(ENODEV)?;
     let observation = NodeRef(raw);
     let schema = observation.get_u32(c_str!("schema-version"))?;
     let result = observation.get_u32(c_str!("probe-result"))?;

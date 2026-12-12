@@ -37,6 +37,20 @@ select:
 properties:
   compatible: true
 
+  apple,pcie-host:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      PCIe host controller whose root port links must stay out of ASPM L1
+      substates while the PIODMA engine is active.
+
+  apple,address-bits:
+    minimum: 36
+    maximum: 42
+    default: 36
+    description:
+      Hardware DMA address width reported by the platform description
+      (ADT piodma-num-address-bits). Defaults to 36 when omitted.
+
 allOf:
   - if:
       properties:
@@ -96,6 +110,9 @@ allOf:
               iommus:
                 maxItems: 1
 
+              apple,pcie-host: true
+              apple,address-bits: true
+
             required:
               - compatible
               - reg
@@ -128,6 +145,9 @@ allOf:
 
               iommus:
                 maxItems: 1
+
+              apple,pcie-host: true
+              apple,address-bits: true
 
             required:
               - compatible

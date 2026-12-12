@@ -9,9 +9,12 @@
 
 /dts-v1/;
 
+#include <dt-bindings/phy/phy.h>
+
 #include "t8132.dtsi"
 #include "t8132-j623-j624.dtsi"
 #include "t8132-atc23.dtsi"
+#include "t8132-j624-usb4-port2.dtsi"
 
 / {
 	compatible = "apple,j624", "apple,t8132", "apple,arm-platform";
@@ -222,4 +225,32 @@
 
 &ps_atc3_usb {
 	status = "okay";
+};
+
+/*
+ * External USB-C display PHYs for dcpext0 over all four ATC ports; dcpext0
+ * stays disabled pending per-board bring-up.
+ */
+&dcpext0 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+};
+
+/* Only the J624 ADT describes DP-in for its third ATC port. */
+&soc {
+	atc2_dpin0: displayport@411e50000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x11e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1435 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc2_dpin1: displayport@411e58000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x11e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1436 IRQ_TYPE_LEVEL_HIGH>;
+	};
 };

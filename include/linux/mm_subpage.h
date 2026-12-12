@@ -18,6 +18,7 @@ struct folio;
 struct page;
 struct mm_struct;
 struct mm_subpage;
+struct mm_subpage_owner;
 struct mm_subpage_pool;
 struct page_ext_operations;
 struct vm_area_struct;
@@ -140,18 +141,46 @@ static inline void mm_subpage_file_map_del(struct vm_area_struct *vma, phys_addr
 
 /* Both folios locked; preallocate destination metadata before removing PTEs. */
 #ifdef CONFIG_MM_SUBPAGE
+unsigned int mm_subpage_contpte_order(const struct mm_struct *mm);
+bool mm_subpage_folio_has_owner(const struct folio *folio);
+int mm_subpage_alloc_large_owners(struct folio *folio, unsigned int shift,
+				  gfp_t gfp, struct mm_subpage_owner **owners);
+void mm_subpage_free_large_owners(struct folio *folio,
+				  struct mm_subpage_owner **owners,
+				  unsigned int nr_owners);
+int mm_subpage_split_prepare(struct folio *folio);
+void mm_subpage_split_finish(struct folio *folio, unsigned int old_order);
 int mm_subpage_migrate_prepare(struct folio *src, struct folio *dst);
 bool mm_subpage_migrating(struct folio *folio);
+bool mm_subpage_page_migrating(struct page *page);
 void mm_subpage_migrate_save_lazyfree(struct mm_subpage *subpage);
 /* Infallible metadata reuse after prepare; caller still holds the folio lock. */
 struct mm_subpage *mm_subpage_migrate_restore(struct folio *folio, unsigned int offset);
+struct mm_subpage *mm_subpage_migrate_restore_page(struct page *page, unsigned int offset);
 void mm_subpage_migrate_finish(struct folio *folio);
 #else
+static inline unsigned int mm_subpage_contpte_order(const struct mm_struct *mm)
+{
+	return 0;
+}
+static inline bool mm_subpage_folio_has_owner(const struct folio *folio)
+{
+	return false;
+}
+static inline int mm_subpage_split_prepare(struct folio *folio)
+{
+	return 0;
+}
+static inline void mm_subpage_split_finish(struct folio *folio, unsigned int old_order) { }
 static inline int mm_subpage_migrate_prepare(struct folio *src, struct folio *dst)
 {
 	return 0;
 }
 static inline bool mm_subpage_migrating(struct folio *folio)
+{
+	return false;
+}
+static inline bool mm_subpage_page_migrating(struct page *page)
 {
 	return false;
 }
@@ -224,6 +253,9 @@ int mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *
 			    unsigned long address);
 int mm_subpage_add_new_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma,
 			    unsigned long address);
+void mm_subpage_add_new_anon_rmap_large(struct folio *folio,
+		struct mm_subpage_owner **owners, unsigned int nr_owners,
+		struct vm_area_struct *vma, unsigned long address);
 void mm_subpage_remove_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma);
 /* Both PTE locks and source write_protect_seq held; both mappings become R/O. */
 int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
@@ -312,8 +344,9 @@ void release_user_fragments(struct user_page_fragment *fragments,
 #endif
 
 int mm_subpage_mapcount(const struct mm_subpage *subpage);
-/* Borrowed folio: a raw folio reference alone does not keep a slot occupied. */
+/* Borrowed folio/page: a raw folio reference alone does not keep a slot occupied. */
 struct folio *mm_subpage_folio(const struct mm_subpage *subpage);
+struct page *mm_subpage_page(const struct mm_subpage *subpage);
 unsigned int mm_subpage_shift(const struct mm_subpage *subpage);
 unsigned int mm_subpage_size(const struct mm_subpage *subpage);
 unsigned int mm_subpage_offset(const struct mm_subpage *subpage);

@@ -45,7 +45,9 @@ pub(crate) const START_SCS: usize = 0x40;
 pub(crate) const EVENT: u32 = 15;
 /// Firmware completion events for concurrent compute pipes `0..COMPUTE_PIPES`.
 /// All events reside in type-1 event word 1 (`15..32`) so event draining reads only words 1 and 4.
-pub(crate) const EVENTS: [u32; 8] = [EVENT, 16, 17, 18, 19, 20, 21, 22];
+pub(crate) const EVENTS: [u32; 16] = [
+    EVENT, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+];
 
 /// Resolves a firmware compute completion event back to its compute pipe index (`0..EVENTS.len()`).
 pub(crate) const fn pipe_of_event(event: u32) -> Option<usize> {
@@ -71,8 +73,10 @@ pub(crate) struct Layout {
     pub(crate) target: usize,
     /// Bytes of the work the firmware caches; the host's private parts lie beyond them.
     pub(crate) cached: usize,
-    /// Optional `(start, end)` u64 tick offsets inside the work object when the firmware writes
-    /// compute GPU timestamps into work rather than the unit's ITS pair.
+    /// Optional `(start, end)` u64 tick offsets inside the work object when the firmware keeps its
+    /// internal compute GPU timestamps in the (ASC-cached) work rather than the unit's ITS pair.
+    /// The host never reads them there: `Some` makes the encoder name the ITS pair as the
+    /// Timestamp operations' destinations, so the firmware also writes the ticks into ITS.
     pub(crate) work_ticks: Option<(usize, usize)>,
     /// Offset of the four preemption saved-state pointers (`0x1a4d0..0x1a4e8`) in the
     /// preemption buffer.

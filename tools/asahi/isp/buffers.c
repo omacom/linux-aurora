@@ -33,6 +33,7 @@ typedef u64 dma_addr_t;
 #define isp_num_capmeta(i) \
 	((i)->hw->capture_meta_size ? ISP_CAPMETA_BUFFERS : 0)
 #define isp_get_current_format(i) (&(i)->fmt)
+#define isp_get_stream_format(i) (&(i)->fmt)
 #define isp_fw_iova(i, x) ((x) & (i)->fw_iova_mask)
 static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int acquisitions;
@@ -209,6 +210,7 @@ struct hardware {
 
 struct apple_isp {
 	void *dcp;
+	bool capture_indicator_asserted;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
@@ -221,14 +223,21 @@ struct apple_isp {
 	int ipc_error, buf_lock, video_lock;
 	unsigned int current_ch;
 	struct vb2_queue vbq;
+	struct vb2_queue *active_vbq;
 	unsigned long state;
-	void *exposure_priority, *power_line_frequency;
+	unsigned int capture_notifications;
+	void *exposure_priority, *power_line_frequency, *face_detect;
 	bool ipc_failed;
 	int fw_state;
 	u64 buffer_tag;
 	unsigned long meta_returned;
 	unsigned int sequence;
 };
+
+static void apple_isp_capture_notify(struct apple_isp *isp)
+{
+	isp->capture_notifications++;
+}
 
 /* DRIVER STRUCTURES */
 static unsigned int sends, fail_at, sent_meta, sent_capmeta;
@@ -289,6 +298,15 @@ static int apple_isp_start_capture(struct apple_isp *isp)
 	return 0;
 }
 
+/* The ANE endpoint's fallback bookkeeping (isp-ane.c) has no part in these paths. */
+static void isp_ane_stream_failed(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_stream_started(struct apple_isp *isp)
+{
+}
+
 static int isp_cmd_ch_stop(struct apple_isp *isp, int channel)
 {
 	return isp->ipc_error;
@@ -328,7 +346,7 @@ static unsigned int isp_num_rendered(struct apple_isp *isp) { return ISP_MAX_BUF
 static int isp_ipc_resync(struct apple_isp *isp) { return 0; }
 static void isp_meta_read_exposure(struct apple_isp *isp, struct isp_surf *surf) { }
 static bool isp_p010_buffer_matches(struct isp_format *fmt, struct isp_buffer *buf, const struct isp_buflist_buffer *desc) { return false; }
-static void apple_isp_firmware_halt(struct apple_isp *isp) { quiescent = true; }
+static bool apple_isp_firmware_halt(struct apple_isp *isp) { quiescent = true; return false; }
 /* DRIVER FUNCTIONS */
 int main(void)
 {

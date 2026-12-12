@@ -2,12 +2,17 @@
 /* Copyright 2026 Dj */
 
 #include <linux/kernel.h>
+#include <linux/limits.h>
+#include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/scatterlist.h>
+#include <linux/vmalloc.h>
 #include <linux/crypto.h>
 #include <linux/random.h>
+#include <crypto/algapi.h>
 #include <crypto/hash.h>
 #include <crypto/sha2.h>
 #include <crypto/aead.h>
@@ -16,6 +21,10 @@
 #include "shim.h"
 
 #define SEP_GCM_TAG_LEN 16
+/* NIST SP 800-38D §5.2.1.1: 32-bit CTR wraps after (2^32 - 2) blocks. */
+#define SEP_GCM16_MAX_DATA (((1ULL << 32) - 2) * 16)
+/* Keep (u64)aadlen * 8 representable in the 64-bit GHASH length field. */
+#define SEP_GCM16_MAX_AAD (U64_MAX / 8)
 
 int sep_random_bytes(void *buf, size_t len)
 {
@@ -87,17 +96,39 @@ static void sep_inc32(u8 cb[16])
 	cb[15] = c;
 }
 
+/* Finalize GHASH over the length block and XOR with E_K(J0) to form the tag. */
+static void sep_gcm16_finish_tag(const u8 H[16], const u8 EJ0[16], u8 S[16],
+				 size_t aadlen, size_t datalen)
+{
+	u8 lb[16], t[16];
+	u64 aadbits = (u64)aadlen * 8;
+	u64 ctbits = (u64)datalen * 8;
+	size_t j;
+
+	for (j = 0; j < 8; j++)
+		lb[7 - j] = (u8)(aadbits >> (8 * j));
+	for (j = 0; j < 8; j++)
+		lb[15 - j] = (u8)(ctbits >> (8 * j));
+	for (j = 0; j < 16; j++)
+		S[j] ^= lb[j];
+	sep_gf_mult(S, H, t);
+	for (j = 0; j < 16; j++)
+		S[j] = t[j] ^ EJ0[j];
+	memzero_explicit(t, sizeof(t));
+}
+
 /*
  * AES-GCM in place over `buf` = [aadlen AAD][datalen payload][16 tag], 16-byte
- * IV, keylen 16 or 32. Returns 0, or -EBADMSG on a decrypt tag mismatch.
+ * IV, keylen 16 or 32. Returns 0, or -EBADMSG on a decrypt tag mismatch
+ * without modifying `buf`.
  */
 static int sep_gcm16(int encrypt, const void *key, size_t keylen,
-			    const u8 *iv, size_t aadlen, u8 *buf, size_t datalen)
+		     const u8 *iv, size_t aadlen, u8 *buf, size_t datalen)
 {
 	struct aes_enckey aes;
 	u8 H[16], J0[16], EJ0[16], S[16], cb[16], ks[16], lb[16], zero[16];
+	u8 t[16];
 	u8 *ct;
-	u64 aadbits, ctbits;
 	size_t i, n, j;
 	int rc;
 
@@ -116,21 +147,27 @@ static int sep_gcm16(int encrypt, const void *key, size_t keylen,
 	lb[15] = 0x80; /* 128 bits, big-endian in the low 64 bits */
 	for (j = 0; j < 16; j++)
 		J0[j] ^= lb[j];
-	{
-		u8 t[16];
-
-		sep_gf_mult(J0, H, t);
-		memcpy(J0, t, 16);
-	}
+	sep_gf_mult(J0, H, t);
+	memcpy(J0, t, 16);
 	aes_encrypt(&aes, EJ0, J0);
 
 	ct = buf + aadlen;
-
-	/* GHASH over AAD, then ciphertext (before CTR on decrypt). */
 	memset(S, 0, 16);
 	sep_ghash(H, S, buf, aadlen);
-	if (!encrypt)
+
+	if (!encrypt) {
+		/*
+		 * Verify the authentication tag over AAD and ciphertext before
+		 * running CTR so a forged input never leaks unauthenticated
+		 * plaintext into `buf`.
+		 */
 		sep_ghash(H, S, ct, datalen);
+		sep_gcm16_finish_tag(H, EJ0, S, aadlen, datalen);
+		if (crypto_memneq(S, ct + datalen, SEP_GCM_TAG_LEN)) {
+			rc = -EBADMSG;
+			goto out;
+		}
+	}
 
 	/* CTR keystream from inc32(J0). */
 	memcpy(cb, J0, 16);
@@ -143,39 +180,18 @@ static int sep_gcm16(int encrypt, const void *key, size_t keylen,
 		sep_inc32(cb);
 	}
 
-	if (encrypt)
-		sep_ghash(H, S, ct, datalen);
-
-	/* lengths block: (aadbits)_64 ‖ (ctbits)_64, big-endian. */
-	aadbits = (u64)aadlen * 8;
-	ctbits = (u64)datalen * 8;
-	memset(lb, 0, 16);
-	for (j = 0; j < 8; j++)
-		lb[7 - j] = (u8)(aadbits >> (8 * j));
-	for (j = 0; j < 8; j++)
-		lb[15 - j] = (u8)(ctbits >> (8 * j));
-	for (j = 0; j < 16; j++)
-		S[j] ^= lb[j];
-	{
-		u8 t[16];
-
-		sep_gf_mult(S, H, t);
-		memcpy(S, t, 16);
-	}
-	for (j = 0; j < 16; j++)
-		S[j] ^= EJ0[j]; /* S is now the computed tag */
-
 	if (encrypt) {
-		memcpy(ct + datalen, S, 16);
-		rc = 0;
-	} else {
-		u8 diff = 0;
-
-		for (j = 0; j < 16; j++)
-			diff |= S[j] ^ ct[datalen + j];
-		rc = diff ? -EBADMSG : 0;
+		sep_ghash(H, S, ct, datalen);
+		sep_gcm16_finish_tag(H, EJ0, S, aadlen, datalen);
+		memcpy(ct + datalen, S, SEP_GCM_TAG_LEN);
 	}
+	rc = 0;
 
+out:
+	memzero_explicit(t, sizeof(t));
+	memzero_explicit(S, sizeof(S));
+	memzero_explicit(cb, sizeof(cb));
+	memzero_explicit(J0, sizeof(J0));
 	memzero_explicit(ks, sizeof(ks));
 	memzero_explicit(EJ0, sizeof(EJ0));
 	memzero_explicit(H, sizeof(H));
@@ -185,11 +201,15 @@ static int sep_gcm16(int encrypt, const void *key, size_t keylen,
 
 /* HMAC-SHA256 over one message; writes 32 bytes to `out`, untouched on error. */
 int sep_hmac_sha256(const void *key, size_t keylen,
-			   const void *data, size_t datalen, u8 *out)
+		    const void *data, size_t datalen, u8 *out)
 {
 	struct crypto_shash *tfm;
 	struct shash_desc *desc;
 	int rc;
+
+	if (!out || (!key && keylen) || (!data && datalen) ||
+	    keylen > UINT_MAX || datalen > UINT_MAX)
+		return -EINVAL;
 
 	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
 	if (IS_ERR(tfm))
@@ -215,36 +235,113 @@ out_tfm:
 }
 
 /*
+ * Build a scatterlist covering [buf, buf + total) for the kernel AEAD API.
+ * Linear-mapped buffers use @inline_sg directly; vmalloc and vmap-stack
+ * buffers are mapped page-by-page into @sgt; any other non-linear buffer
+ * (such as static kernel data) is bounced through a kmalloc allocation.
+ */
+static int sep_gcm_map_buf(void *buf, size_t total,
+			   struct scatterlist *inline_sg,
+			   struct sg_table *sgt, void **bounce)
+{
+	*bounce = NULL;
+	memset(sgt, 0, sizeof(*sgt));
+
+	if (virt_addr_valid(buf)) {
+		sg_init_one(inline_sg, buf, total);
+		return 0;
+	}
+
+	if (is_vmalloc_addr(buf)) {
+		u8 *p = buf;
+		unsigned int off = offset_in_page(buf);
+		unsigned int nents = DIV_ROUND_UP_ULL((u64)off + total,
+						      PAGE_SIZE);
+		struct scatterlist *sg;
+		size_t rem = total;
+		int rc;
+
+		rc = sg_alloc_table(sgt, nents, GFP_KERNEL);
+		if (rc)
+			return rc;
+
+		sg = sgt->sgl;
+		while (rem) {
+			size_t chunk = min_t(size_t, rem, PAGE_SIZE - off);
+			struct page *page;
+
+			if (!is_vmalloc_addr(p)) {
+				sg_free_table(sgt);
+				return -EFAULT;
+			}
+			page = vmalloc_to_page(p);
+			if (!page) {
+				sg_free_table(sgt);
+				return -EFAULT;
+			}
+			sg_set_page(sg, page, chunk, off);
+			p += chunk;
+			rem -= chunk;
+			off = 0;
+			sg = sg_next(sg);
+		}
+		return 0;
+	}
+
+	*bounce = kmalloc(total, GFP_KERNEL);
+	if (!*bounce)
+		return -ENOMEM;
+	memcpy(*bounce, buf, total);
+	sg_init_one(inline_sg, *bounce, total);
+	return 0;
+}
+
+/*
  * AES-256-GCM in place over `buf` = [aadlen AAD][payload][tag]. Encrypt appends
  * the tag; decrypt expects it and leaves plaintext in the first `datalen` bytes
  * after the AAD. keylen 16 or 32, ivlen 12 or 16 (a 16-byte IV is routed to the
  * GHASH J0 derivation, not truncated).
  */
 int sep_gcm(int encrypt, const void *key, size_t keylen,
-		   const void *iv, size_t ivlen, size_t aadlen,
-		   void *buf, size_t buflen, size_t datalen)
+	    const void *iv, size_t ivlen, size_t aadlen,
+	    void *buf, size_t buflen, size_t datalen)
 {
 	struct crypto_aead *tfm;
 	struct aead_request *req;
-	struct scatterlist sg;
+	struct scatterlist src_sg, dst_sg, *src_sgl, *dst_sgl;
+	struct sg_table src_sgt = {}, dst_sgt = {};
 	DECLARE_CRYPTO_WAIT(wait);
-	size_t cryptlen;
+	size_t cryptlen, total;
+	void *src_bounce = NULL, *dst_buf = NULL, *dst_bounce = NULL;
 	u8 ivcopy[16];
 	int rc;
+
+	if (!key || !iv || !buf)
+		return -EINVAL;
 
 	if ((keylen != 16 && keylen != 32) ||
 	    (ivlen != 12 && ivlen != 16) || ivlen > sizeof(ivcopy))
 		return -EINVAL;
 
-	if (aadlen + datalen + SEP_GCM_TAG_LEN < aadlen ||
-	    aadlen + datalen + SEP_GCM_TAG_LEN > buflen)
+	if (check_add_overflow(aadlen, datalen, &total) ||
+	    check_add_overflow(total, (size_t)SEP_GCM_TAG_LEN, &total) ||
+	    total > buflen)
 		return -EINVAL;
 
-	/* A 16-byte IV needs the GHASH J0 derivation; gcm(aes) would silently
-	 * use only its first 12 bytes. */
-	if (ivlen == 16)
+	/*
+	 * A 16-byte IV needs the GHASH J0 derivation; gcm(aes) would silently
+	 * use only its first 12 bytes.
+	 */
+	if (ivlen == 16) {
+		if (aadlen > SEP_GCM16_MAX_AAD || datalen > SEP_GCM16_MAX_DATA)
+			return -EINVAL;
 		return sep_gcm16(encrypt, key, keylen, iv, aadlen, buf,
-					datalen);
+				 datalen);
+	}
+
+	/* sg_init_one() and the AEAD request helpers take unsigned int lengths. */
+	if (total > UINT_MAX)
+		return -EINVAL;
 
 	tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
 	if (IS_ERR(tfm))
@@ -263,10 +360,33 @@ int sep_gcm(int encrypt, const void *key, size_t keylen,
 		goto out_tfm;
 	}
 
+	rc = sep_gcm_map_buf(buf, total, &src_sg, &src_sgt, &src_bounce);
+	if (rc)
+		goto out_req;
+	src_sgl = src_sgt.sgl ?: &src_sg;
+
+	if (!encrypt) {
+		/*
+		 * Decrypt into a separate buffer so a forged tag or AAD never
+		 * writes unauthenticated plaintext into @buf before returning
+		 * -EBADMSG.
+		 */
+		dst_buf = kvmalloc(total, GFP_KERNEL);
+		if (!dst_buf) {
+			rc = -ENOMEM;
+			goto out_src;
+		}
+		rc = sep_gcm_map_buf(dst_buf, total, &dst_sg, &dst_sgt,
+				     &dst_bounce);
+		if (rc)
+			goto out_dst;
+		dst_sgl = dst_sgt.sgl ?: &dst_sg;
+	} else {
+		dst_sgl = src_sgl;
+	}
+
 	/* The API may modify the IV buffer, so it never sees the caller's. */
 	memcpy(ivcopy, iv, ivlen);
-
-	sg_init_one(&sg, buf, aadlen + datalen + SEP_GCM_TAG_LEN);
 
 	/* AEAD API quirk: cryptlen includes the tag on decrypt but not on encrypt. */
 	cryptlen = encrypt ? datalen : datalen + SEP_GCM_TAG_LEN;
@@ -274,14 +394,36 @@ int sep_gcm(int encrypt, const void *key, size_t keylen,
 	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
 				  crypto_req_done, &wait);
 	aead_request_set_ad(req, aadlen);
-	aead_request_set_crypt(req, &sg, &sg, cryptlen, ivcopy);
+	aead_request_set_crypt(req, src_sgl, dst_sgl, cryptlen, ivcopy);
 
 	rc = crypto_wait_req(encrypt ? crypto_aead_encrypt(req)
 				     : crypto_aead_decrypt(req), &wait);
+	if (!rc) {
+		if (!encrypt && datalen)
+			memcpy((u8 *)buf + aadlen,
+			       (u8 *)(dst_bounce ?: dst_buf) + aadlen,
+			       datalen);
+		else if (encrypt && src_bounce)
+			memcpy(buf, src_bounce, total);
+	}
 
-	aead_request_free(req);
 	memzero_explicit(ivcopy, sizeof(ivcopy));
+out_dst:
+	if (dst_sgt.sgl)
+		sg_free_table(&dst_sgt);
+	kfree_sensitive(dst_bounce);
+	kvfree_sensitive(dst_buf, total);
+out_src:
+	if (src_sgt.sgl)
+		sg_free_table(&src_sgt);
+	kfree_sensitive(src_bounce);
+out_req:
+	aead_request_free(req);
 out_tfm:
 	crypto_free_aead(tfm);
 	return rc;
 }
+
+#if IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include "crypto_shim_test.c"
+#endif

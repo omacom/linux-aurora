@@ -36,6 +36,10 @@ pub(crate) struct Footprint {
     spans: [Span; MAX_SPANS],
     count: usize,
     shared: bool,
+    /// True if shared-object tracking overflowed `MAX_SPANS` (or could not
+    /// record a binding on OOM), so cross-VM overlap checks must stay
+    /// conservative instead of silently dropping a dependency.
+    shared_overflow: bool,
     /// The render writes whole attachments: its tile stores reach no pixel
     /// outside its own render area.
     whole: bool,
@@ -52,6 +56,7 @@ impl Footprint {
             }; MAX_SPANS],
             count: 0,
             shared: false,
+            shared_overflow: false,
             whole,
         }
     }
@@ -69,9 +74,28 @@ impl Footprint {
 
     /// An aligned GEM object address is an identity, never dereferenced here.
     pub(crate) fn push_object(&mut self, object: usize, start: u64, end: u64) {
-        let before = self.count;
-        self.push(object as u64 | 1, start, end);
-        self.shared |= self.count != before;
+        if start >= end {
+            return;
+        }
+        self.shared = true;
+        if self.count < MAX_SPANS {
+            self.spans[self.count] = Span {
+                key: object as u64 | 1,
+                start,
+                end,
+            };
+            self.count += 1;
+        } else {
+            self.shared_overflow = true;
+        }
+    }
+
+    /// Marks this footprint as conservatively overlapping any cross-VM render
+    /// that touches a shared object (used if shared-binding metadata could not
+    /// be recorded on allocation failure).
+    pub(crate) fn mark_shared_overflow(&mut self) {
+        self.shared = true;
+        self.shared_overflow = true;
     }
 
     /// Whether a publication orders an overlap with `other` in firmware.
@@ -88,6 +112,9 @@ impl Footprint {
         // asked.
         if self.whole && other.whole {
             return false;
+        }
+        if self.vm != other.vm && (self.shared_overflow || other.shared_overflow) {
+            return true;
         }
         self.spans[..self.count].iter().any(|a| {
             other.spans[..other.count]
@@ -273,5 +300,32 @@ mod plan_tests {
         // No slot left: one pair's overlap stays on that pair; two pairs' wait.
         assert!(plan(7, None, None, &mine, entries(&near, &far, full, false)) == Plan::Pair(2));
         assert!(plan(7, None, None, &mine, entries(&near, &far, full, true)) == Plan::Wait);
+    }
+
+    #[test]
+    fn shared_footprint_overflow_stays_conservative_cross_vm() {
+        let mut a = Footprint::new(1, false);
+        a.push_vm(0x1000, 0x20000);
+        for i in 0..MAX_SPANS {
+            a.push_object((i + 1) * 0x100, 0, 0x1000);
+        }
+
+        // Cross-VM render touching the 24th (overflowed) shared object must overlap.
+        let mut b = Footprint::new(2, false);
+        b.push_vm(0x4000, 0x5000);
+        b.push_object(MAX_SPANS * 0x100, 0, 0x1000);
+        assert!(a.overlaps(&b));
+        assert!(b.overlaps(&a));
+
+        // Cross-VM render without any shared object still does not wait.
+        let mut unshared = Footprint::new(2, false);
+        unshared.push_vm(0x4000, 0x5000);
+        assert!(!a.overlaps(&unshared));
+        assert!(!unshared.overlaps(&a));
+
+        // Same-VM disjoint attachments stay unordered by shared overflow.
+        let mut same_vm = Footprint::new(1, false);
+        same_vm.push_vm(0x90000, 0x91000);
+        assert!(!a.overlaps(&same_vm));
     }
 }

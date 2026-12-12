@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * The 14.x IOMFB board records: which record a DCP gets on which machine,
+ * The 14.x IOMFB board records: which record a DCP gets with which panel node,
  * and which DCP firmware image a record admits. The J516C (T6031) record
  * admits only the T6030 image, whose IOMFB layouts were validated, and
- * refuses every other; the existing records are unchanged. Which DCPs stamp
- * their swaps: the internal panel of a T6031 record; the T6030 and T8122
- * panels and external processors keep zero timestamps, byte for byte.
+ * refuses every other. Which DCPs stamp their swaps: the internal panel of a
+ * T6030 board, the J516C record and the J504 ProMotion panel; the J514C and
+ * 60 Hz Air T8122 panels and external processors keep zero timestamps, byte
+ * for byte.
  */
 #include <kunit/test.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "dcp-internal.h"
 #include "iomfb_v14_7_board.h"
 #include "iomfb_v14_7_swap.h"
 
@@ -20,7 +22,6 @@
 
 struct board_ctx {
 	const char *dcp;
-	const char *const *machine;	/* NULL-terminated root compatibles */
 	const char *panel;		/* the DCP's panel node compatible; NULL: none */
 };
 
@@ -31,17 +32,6 @@ static bool board_ctx_dcp_is(const void *ctx, const char *compat)
 	return !strcmp(c->dcp, compat);
 }
 
-static bool board_ctx_machine_is(const void *ctx, const char *compat)
-{
-	const struct board_ctx *c = ctx;
-	const char *const *m;
-
-	for (m = c->machine; *m; m++)
-		if (!strcmp(*m, compat))
-			return true;
-	return false;
-}
-
 static bool board_ctx_panel_is(const void *ctx, const char *compat)
 {
 	const struct board_ctx *c = ctx;
@@ -49,40 +39,32 @@ static bool board_ctx_panel_is(const void *ctx, const char *compat)
 	return c->panel && !strcmp(c->panel, compat);
 }
 
-static const struct dcp_v14_board *board_for_panel(const char *dcp, const char *const *machine,
-						   const char *panel, bool *known)
+/* The record of a DCP with compatible @dcp and a panel node @panel (NULL: none). */
+static const struct dcp_v14_board *board_for(const char *dcp, const char *panel, bool *known)
 {
-	const struct board_ctx ctx = { .dcp = dcp, .machine = machine, .panel = panel };
+	const struct board_ctx ctx = { .dcp = dcp, .panel = panel };
 
-	return dcp_v14_board_select(board_ctx_dcp_is, board_ctx_machine_is, board_ctx_panel_is,
-				    &ctx, known);
+	return dcp_v14_board_select(board_ctx_dcp_is, board_ctx_panel_is, &ctx, known);
 }
 
-static const struct dcp_v14_board *board_for(const char *dcp, const char *const *machine,
-					     bool *known)
-{
-	return board_for_panel(dcp, machine, NULL, known);
-}
-
-static const char *const j516c[] = { "apple,j516c", "apple,t6031", "apple,arm-platform", NULL };
-static const char *const j514c[] = { "apple,j514c", "apple,t6031", "apple,arm-platform", NULL };
-static const char *const j516m[] = { "apple,j516m", "apple,t6034", "apple,arm-platform", NULL };
-static const char *const j516s[] = { "apple,j516s", "apple,t6030", "apple,arm-platform", NULL };
-static const char *const j613[] = { "apple,j613", "apple,t8122", "apple,arm-platform", NULL };
-static const char *const j504[] = { "apple,j504", "apple,t8122", "apple,arm-platform", NULL };
-static const char *const j433[] = { "apple,j433", "apple,t8122", "apple,arm-platform", NULL };
+/* The panel nodes the board device trees put under the DCP. */
+static const char j516[] = "apple,panel-j516";	/* J516S, J516C, J516M */
+static const char j514[] = "apple,panel-j514";	/* J514S, J514C, J514M */
+static const char j613[] = "apple,panel-j613";
+static const char j615[] = "apple,panel-j615";
+static const char j504[] = "apple,panel-j504";
 
 static void v14_board_j516c(struct kunit *test)
 {
 	const struct dcp_v14_board *b;
 	bool known;
 
-	b = board_for("apple,t6031-dcp", j516c, &known);
+	b = board_for("apple,t6031-dcp", j516, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	KUNIT_EXPECT_TRUE(test, known);
 	KUNIT_EXPECT_STREQ(test, b->name, "J516C");
 	KUNIT_EXPECT_STREQ(test, b->debugfs, "dcp-j516c");
-	KUNIT_EXPECT_STREQ(test, b->machine, "apple,j516c");
+	KUNIT_EXPECT_STREQ(test, b->panel, j516);
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6031-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J516C_DCP_IMAGE);
 	KUNIT_EXPECT_EQ(test, b->panel_width, 3456);
@@ -103,12 +85,12 @@ static void v14_board_j514c(struct kunit *test)
 	const struct dcp_v14_board *b;
 	bool known;
 
-	b = board_for("apple,t6031-dcp", j514c, &known);
+	b = board_for("apple,t6031-dcp", j514, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	KUNIT_EXPECT_TRUE(test, known);
 	KUNIT_EXPECT_STREQ(test, b->name, "J514C");
 	KUNIT_EXPECT_STREQ(test, b->debugfs, "dcp-j514c");
-	KUNIT_EXPECT_STREQ(test, b->machine, "apple,j514c");
+	KUNIT_EXPECT_STREQ(test, b->panel, j514);
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6031-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J516C_DCP_IMAGE);
 	KUNIT_EXPECT_EQ(test, b->panel_width, 0);
@@ -119,18 +101,26 @@ static void v14_board_j514c(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	/* Not the J516C record. */
-	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6031-dcp", j516c, &known));
+	KUNIT_EXPECT_PTR_NE(test, b, board_for("apple,t6031-dcp", j516, &known));
 }
 
-/* A T6031 DCP on a T6034 has no record: refused. */
+/*
+ * A T6031 DCP is matched by its panel node: a T6034 (J514M, J516M) with the
+ * J514 or J516 panel gets that panel's T6031 record (its DCP image is still
+ * checked against the record's); no panel node or another panel is refused.
+ */
 static void v14_board_t6031_other_boards(struct kunit *test)
 {
 	bool known;
 
-	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j516m, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", NULL, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", "apple,panel-j614", &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j613, &known));
 	KUNIT_EXPECT_TRUE(test, known);
 	/* Not a 14.x internal DCP at all. */
-	KUNIT_EXPECT_NULL(test, board_for("apple,t8112-dcp", j516c, &known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8112-dcp", j516, &known));
 	KUNIT_EXPECT_FALSE(test, known);
 }
 
@@ -140,7 +130,7 @@ static void v14_board_j516c_image(struct kunit *test)
 	const struct dcp_v14_board *b;
 	bool known;
 
-	b = board_for("apple,t6031-dcp", j516c, &known);
+	b = board_for("apple,t6031-dcp", j516, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, NULL));
@@ -156,17 +146,17 @@ static void v14_board_j516c_image(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, "00000000-0000-0000-0000-000000000000"));
 }
 
-/* The records that were there before are what they were. */
+/* The other fields of the records that were there before are unchanged. */
 static void v14_board_unchanged(struct kunit *test)
 {
 	const struct dcp_v14_board *b;
 	bool known;
 
-	b = board_for("apple,t6030-dcp", j516s, &known);
+	b = board_for("apple,t6030-dcp", j516, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	KUNIT_EXPECT_STREQ(test, b->name, "T6030");
 	KUNIT_EXPECT_STREQ(test, b->debugfs, "dcp-t6030");
-	KUNIT_EXPECT_NULL(test, b->machine);
+	KUNIT_EXPECT_NULL(test, b->panel);
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t6030-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, T6030_DCP_IMAGE);
 	KUNIT_EXPECT_EQ(test, b->panel_width, 0);
@@ -176,8 +166,9 @@ static void v14_board_unchanged(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->ctm_set, 0);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
-	/* The T6030 record serves a T6030 DCP on any machine, as before. */
-	KUNIT_EXPECT_PTR_EQ(test, board_for("apple,t6030-dcp", j516c, &known), b);
+	/* The T6030 record serves a T6030 DCP with any panel, as before. */
+	KUNIT_EXPECT_PTR_EQ(test, board_for("apple,t6030-dcp", j514, &known), b);
+	KUNIT_EXPECT_PTR_EQ(test, board_for("apple,t6030-dcp", NULL, &known), b);
 
 	b = board_for("apple,t8122-dcp", j613, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
@@ -190,34 +181,38 @@ static void v14_board_unchanged(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, b->log_bringup);
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 
-	/* A T8122 DCP on a T6031 machine has no record. */
-	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j516c, &known));
+	/* A T8122 DCP with a T6031 panel has no record. */
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j516, &known));
 	KUNIT_EXPECT_TRUE(test, known);
 }
 
-/* Only the internal panel of the J516C record stamps its swaps. */
+/* The T6030, J516C and J504 ProMotion internal panels stamp their swaps. */
 static void v14_board_swap_timestamps(struct kunit *test)
 {
-	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b;
+	const struct dcp_v14_board *j516c_b, *j514c_b, *t6030_b, *j613_b, *j504_b;
 	bool known;
 
-	j516c_b = board_for("apple,t6031-dcp", j516c, &known);
-	j514c_b = board_for("apple,t6031-dcp", j514c, &known);
-	t6030_b = board_for("apple,t6030-dcp", j516s, &known);
+	j516c_b = board_for("apple,t6031-dcp", j516, &known);
+	j514c_b = board_for("apple,t6031-dcp", j514, &known);
+	t6030_b = board_for("apple,t6030-dcp", j516, &known);
 	j613_b = board_for("apple,t8122-dcp", j613, &known);
-	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b);
+	j504_b = board_for("apple,t8122-dcp", j504, &known);
+	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j514c_b->swap_timestamps);
-	KUNIT_EXPECT_FALSE(test, t6030_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
-	/* The J514C, the external role, the T6030 (J514S, J516S) and T8122 panels, no record. */
+	/* The J514C, the external role, the 60 Hz Air panel, no record. */
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j516c_b, true));
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j504_b, false));
+	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j504_b, true));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(NULL, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(NULL, true));
 }
@@ -237,7 +232,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 	plain = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	stamped = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_TRUE(test, plain && stamped);
-	dcp_v14_encode_surface(surface, 3456 * 4, 3456, 2160, true);
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_BGRA, 3456 * 4, 3456, 2160, true);
 
 	for (pass = 0; pass < 2; pass++) {
 		const u8 *s = pass ? surface : NULL;
@@ -266,7 +261,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 
 /*
  * J504 (14" M3 MacBook Pro): the J613 image on the T8122 DCP, its own 3024x1964
- * ProMotion panel, the qualified level block (brightness) and unstamped swaps, selected by
+ * ProMotion panel, the qualified level block (brightness) and stamped swaps, selected by
  * the DCP's panel node (apple,panel-j504). The other T8122 Macs (J433, J434) have no record.
  */
 static void v14_board_j504(struct kunit *test)
@@ -274,14 +269,13 @@ static void v14_board_j504(struct kunit *test)
 	const struct dcp_v14_board *b, *air;
 	bool known;
 
-	b = board_for_panel("apple,t8122-dcp", j504, "apple,panel-j504", &known);
+	b = board_for("apple,t8122-dcp", j504, &known);
 	KUNIT_ASSERT_NOT_NULL(test, b);
 	air = board_for("apple,t8122-dcp", j613, &known);
 	KUNIT_ASSERT_NOT_NULL(test, air);
 	KUNIT_EXPECT_PTR_NE(test, b, air);
 	KUNIT_EXPECT_STREQ(test, b->name, "J504");
-	KUNIT_EXPECT_NULL(test, b->machine);
-	KUNIT_EXPECT_STREQ(test, b->panel, "apple,panel-j504");
+	KUNIT_EXPECT_STREQ(test, b->panel, j504);
 	KUNIT_EXPECT_STREQ(test, b->handoff, "apple,t8122-handoff");
 	KUNIT_EXPECT_STREQ(test, b->firmware_uuid, J613_DCP_IMAGE);
 	KUNIT_EXPECT_EQ(test, b->panel_width, 3024);
@@ -294,24 +288,63 @@ static void v14_board_j504(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(b, false));
 
-	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j433, &known));
+	/* The T8122 iMacs (J433, J434) have no panel node under the DCP: no record. */
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", NULL, &known));
 	KUNIT_EXPECT_TRUE(test, known);
-	/* The record follows the panel node, not the machine: none without it. */
-	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j504, &known));
-	KUNIT_EXPECT_TRUE(test, known);
-	KUNIT_EXPECT_NULL(test, board_for_panel("apple,t8122-dcp", j504, "apple,panel-j514",
-						&known));
-	/* The Airs keep their machine records whatever the panel node says. */
-	KUNIT_EXPECT_PTR_EQ(test, board_for_panel("apple,t8122-dcp", j613, "apple,panel-j504",
-						  &known), air);
+	KUNIT_EXPECT_NULL(test, board_for("apple,t8122-dcp", j514, &known));
+	/* Each Air gets its own record by its panel. */
+	b = board_for("apple,t8122-dcp", j615, &known);
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_EXPECT_STREQ(test, b->name, "J615");
+	KUNIT_EXPECT_PTR_NE(test, b, air);
 	/* Another SoC's DCP with the J504 panel gets no J504 record. */
-	KUNIT_EXPECT_NULL(test, board_for_panel("apple,t6031-dcp", j504, "apple,panel-j504",
-						&known));
+	KUNIT_EXPECT_NULL(test, board_for("apple,t6031-dcp", j504, &known));
+}
+
+static void v14_encode_surface_l10r(struct kunit *test)
+{
+	u8 opaque[DCP_V14_SURFACE_SIZE], alpha[DCP_V14_SURFACE_SIZE];
+
+	dcp_v14_encode_surface(opaque, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(opaque + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, opaque[DCP_V14_SURF_OPAQUE], 1);
+
+	dcp_v14_encode_surface(alpha, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(alpha + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, alpha[DCP_V14_SURF_OPAQUE], 0);
+}
+
+/*
+ * The panel behind the boot framebuffer. The T6030 record has no panel
+ * size, so a kept notch (aura chosen.asahi,show-notch=1) is known only from
+ * the boot loader: a 14" J514S boots with 3024x1964 and 74 notch rows either
+ * as 1890 rows (hidden) or 1964 (kept), and is 1964 rows high both ways.
+ */
+static void v14_boot_panel_height(struct kunit *test)
+{
+	/* Unsized board (T6030 J514S): hidden, kept. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 0, false), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 0, true), 1964);
+	/* Unsized board (T6030 J516S), kept. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(2234, 74, 0, true), 2234);
+	/* Sized board (J504): known by height with or without the chosen flag. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 1964, false), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1964, 74, 1964, true), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 1964, false), 1964);
+	/* Sized board with a contradictory chosen flag still derives from fb_height. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1890, 74, 1964, true), 1964);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1800, 64, 1864, true), 1864);
+	/* No notch: the framebuffer is the panel whatever the flag says. */
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1664, 0, 1664, true), 1664);
+	KUNIT_EXPECT_EQ(test, dcp_boot_panel_height(1080, 0, 0, false), 1080);
 }
 
 static struct kunit_case v14_board_cases[] = {
+	KUNIT_CASE(v14_boot_panel_height),
 	KUNIT_CASE(v14_board_j504),
 	KUNIT_CASE(v14_board_j516c),
 	KUNIT_CASE(v14_board_j514c),
@@ -320,6 +353,7 @@ static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_unchanged),
 	KUNIT_CASE(v14_board_swap_timestamps),
 	KUNIT_CASE(v14_swap_timestamps_encoding),
+	KUNIT_CASE(v14_encode_surface_l10r),
 	{}
 };
 

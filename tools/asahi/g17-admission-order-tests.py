@@ -47,7 +47,7 @@ def compute_order():
 #![allow(dead_code)]
 use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
 type Result<T=()> = std::result::Result<T,i32>;
-const ECANCELED:i32=-125;const EIO:i32=-5;const EFAULT:i32=-14;const EINVAL:i32=-22;
+const ECANCELED:i32=-125;const EIO:i32=-5;const EFAULT:i32=-14;const EINVAL:i32=-22;const ENOMEM:i32=-12;
 mod g17 {
 pub mod fw {
  pub mod compute_pool {
@@ -72,7 +72,7 @@ pub mod command {
 }
 pub mod runtime {
  use super::*;
- use crate::{Result,ECANCELED,EIO,EFAULT,EINVAL};
+ use crate::{Result,ECANCELED,EIO,EFAULT,EINVAL,ENOMEM};
  use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
  pub struct Status(pub i32);
  impl Status {fn get(&self)->i32{self.0}}
@@ -80,9 +80,10 @@ pub mod runtime {
  impl Context {fn status(&self)->&Status{&self.status} fn is_current(&self)->bool{true} fn is_m5(&self)->bool{self.m5}}
  pub struct Shared {pub compute_blocks:usize,pub active_cores:u32,pub crashed:AtomicBool}
  pub struct Admission;
- pub struct Backend {pub shared:Shared,pub physical:AtomicUsize,pub closed:AtomicBool,pub context:Context}
+ pub struct Backend {pub shared:Shared,pub physical:AtomicUsize,pub reserved:AtomicUsize,pub refuse:AtomicBool,pub closed:AtomicBool,pub context:Context}
  impl Backend {
   pub fn ensure_compute(&self,_:freelist::ComputeCapacity,_:&Admission)->Result {self.physical.fetch_add(1,Ordering::SeqCst);Ok(())}
+  pub fn provision_compute(&self,_:freelist::ComputeCapacity)->Result {if self.refuse.load(Ordering::SeqCst){return Err(ENOMEM);}self.reserved.fetch_add(1,Ordering::SeqCst);Ok(())}
 ''' + method('runtime.rs', 'pub(super) fn compute_capacity(').replace('pub(super) ', 'pub ', 1) + '\n' + method('runtime.rs', 'fn admission_open(').replace('fn ', 'pub fn ', 1) + r'''
  }
  pub trait Api {fn ensure_compute(&self,command:&command::Validated)->Result;}
@@ -94,7 +95,7 @@ pub mod runtime {
 use g17::{command::{ScratchRequest,Validated},freelist::ComputeCapacity,fw::m5::pool::PoolGeometry,render_resources::Plan,runtime::*};
 fn compute(pages:u16)->Validated {Validated::Compute{plan:None,scratch:ScratchRequest(pages)}}
 fn backend(cores:u32,m5:bool)->Backend {
- Backend{shared:Shared{compute_blocks:21,active_cores:cores,crashed:AtomicBool::new(false)},physical:AtomicUsize::new(0),closed:AtomicBool::new(false),context:Context{status:Status(0),m5}}
+ Backend{shared:Shared{compute_blocks:21,active_cores:cores,crashed:AtomicBool::new(false)},physical:AtomicUsize::new(0),reserved:AtomicUsize::new(0),refuse:AtomicBool::new(false),closed:AtomicBool::new(false),context:Context{status:Status(0),m5}}
 }
 fn main(){
  let backend=backend(10,false);
@@ -102,12 +103,18 @@ fn main(){
  // final host signal cannot be submitted if ioctl admission blocks on channels.
  for _client in 0..4 {for _queue in (0..9).rev() {<Backend as Api>::ensure_compute(&backend,&compute(0)).unwrap();}}
  assert_eq!(backend.physical.load(Ordering::SeqCst),0,"unsignalled work must not pin physical capacity");
+ assert_eq!(backend.reserved.load(Ordering::SeqCst),36,"each SUBMIT reserves what its publication needs");
+ // A reserve SUBMIT cannot fill is that SUBMIT's error.
+ backend.refuse.store(true,Ordering::SeqCst);
+ assert_eq!(<Backend as Api>::ensure_compute(&backend,&compute(0)),Err(ENOMEM),"a refused reserve must fail the SUBMIT");
+ backend.refuse.store(false,Ordering::SeqCst);
  assert_eq!(backend.compute_capacity(&compute(3)),Ok(ComputeCapacity::Blocks(24)));
  Backend::ensure_compute(&backend,backend.compute_capacity(&compute(0)).unwrap(),&Admission).unwrap();
  assert_eq!(backend.physical.load(Ordering::SeqCst),1);
  let invalid=self::backend(0,false);
  assert_eq!(<Backend as Api>::ensure_compute(&invalid,&compute(0)),Err(-22));
  assert_eq!(invalid.physical.load(Ordering::SeqCst),0);
+ assert_eq!(invalid.reserved.load(Ordering::SeqCst),0,"invalid sizing reserves nothing");
  assert_eq!(<Backend as Api>::ensure_compute(&backend,&Validated::Render),Err(EINVAL));
  // M5 sizes a compute pool by its plan's geometry; that, too, admits nothing physical.
  let m5=self::backend(0,true);
@@ -123,10 +130,10 @@ fn main(){
  println!("PASS closed builders cannot install after logical close; production ioctl sizing validates 36 reverse-order submissions without physical admission, on G17P and M5; invalid sizing consumes no channel");
 }
 '''
-    fixed = 'self.compute_capacity(command).map(|_| ())'
+    fixed = 'self.compute_capacity(command).and_then(|required| self.provision_compute(required))'
     assert code.count(fixed) == 1
     with tempfile.TemporaryDirectory(prefix='g17-admission-order-') as tmp:
-        for name, source in [('fixed', code), ('eager-physical-admission', code.replace(fixed, 'self.compute_capacity(command).and_then(|required| Backend::ensure_compute(self, required, &Admission))')), ('ignore-logical-close', code.replace('self.closed.load(Ordering::Acquire)', 'false'))]:
+        for name, source in [('fixed', code), ('eager-physical-admission', code.replace(fixed, 'self.compute_capacity(command).and_then(|required| Backend::ensure_compute(self, required, &Admission))')), ('skip-reserve', code.replace(fixed, 'self.compute_capacity(command).map(|_| ())')), ('ignore-logical-close', code.replace('self.closed.load(Ordering::Acquire)', 'false'))]:
             path = Path(tmp) / (name + '.rs')
             binary = path.with_suffix('')
             path.write_text(source)
@@ -136,7 +143,7 @@ fn main(){
                 assert result.returncode == 0, result.stderr
                 print(result.stdout.strip())
             else:
-                assert result.returncode != 0 and ('must not pin physical capacity' if name == 'eager-physical-admission' else 'closed constructor must not install') in result.stderr, result.stderr
+                assert result.returncode != 0 and {'eager-physical-admission': 'must not pin physical capacity', 'skip-reserve': 'each SUBMIT reserves', 'ignore-logical-close': 'closed constructor must not install'}[name] in result.stderr, result.stderr
                 print('PASS negative control:', name)
 
 
@@ -165,23 +172,31 @@ def held_fixture():
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
         'fn claim_sibling(', 'fn can_reassign_unused_spare(', 'fn reassign_unused_spare(',
-        'fn cancel_empty_slot(', 'fn can_pick(', 'fn can_pick_for(',
+        'fn release_unused_sibling(', 'fn cancel_empty_slot(', 'fn can_pick(', 'fn can_pick_for(',
         'fn wide(', 'fn mark_wide(', 'fn can_pick_render(', 'fn can_pick_render_for(',
         'fn pick(', 'fn pick_for(', 'fn usable(', 'fn join(', 'fn join_for(',
-        'fn release(', 'fn set_held(', 'fn retained(', 'fn used('])
+        'fn release(', 'fn set_held(', 'fn retained(', 'fn used(',
+        'fn rehabilitate(', 'fn pair_drained(', 'fn reclaim_sibling('])
     pool = '\n'.join(item(source, name) for name in [
-        'pub(crate) fn set_held(', 'pub(crate) fn release_retained_owners_after_processor_stop(',
+        'fn queue_generation(', 'fn queue_count(', 'fn pack_queues(',
+        'fn release_queue_count(',
+        'pub(crate) fn try_reserve_queue_reclaiming(',
+        'pub(crate) fn set_held(', 'pub(crate) fn release_owner(',
+        'pub(crate) fn pair_drained(', 'pub(crate) fn note_build_room(',
+        'pub(crate) fn release_exit_kill_hold(', 'pub(crate) fn release_killed_slots(',
+        'pub(crate) fn release_retained_owners_after_processor_stop(',
         'pub(crate) fn killed_pair_free('])
     return r'''
 #![allow(dead_code, unused_macros)]
-use std::sync::{Mutex, MutexGuard, atomic::{AtomicUsize, Ordering::SeqCst}};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, AtomicUsize, Ordering::{self, SeqCst}}};
 type Result<T = ()> = std::result::Result<T, i32>;
 const ENOSPC: i32 = -28;
 const EIO: i32 = -5;
 mod g17 {
+    pub fn now_ns() -> u64 { 1 }
     pub mod trace { pub fn teardown(_: u8, _: u64, _: u64, _: u64) {} }
     pub mod capacity {
-        pub enum Site { RenderSlots }
+        pub enum Site { RenderSlots, LogicalQueues }
         pub fn refused(_: Site) -> i32 { crate::ENOSPC }
     }
     pub mod pairs {
@@ -194,15 +209,23 @@ mod cfg {
 }
 type KVec<T> = Vec<T>;
 struct InFlight;
+struct QueueSlot { pool: Arc<Pool>, generation: u32 }
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        self.pool.release_queue_count(self.generation);
+        self.pool.notify_queue_waiters();
+    }
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Plan { Wait, Pair(u8), Join(u8), Any }
 ''' + item(source, 'struct State {') + '\nimpl State {\n' + re.search(r'    const MASK: u64 = .*;', source).group(0) + '\n' + state + r'''
 }
 struct Lock(Mutex<State>);
 impl Lock { fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap() } }
-struct Pool { state: Lock, wakes: AtomicUsize }
+struct Pool { state: Lock, queues: AtomicU64, max_queues: u32, wakes: AtomicUsize, queue_wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
+    fn notify_queue_waiters(&self) { self.queue_wakes.fetch_add(1, SeqCst); }
 ''' + pool + '\n}\n' + item(source, 'fn a_held_slot_goes_to_no_other_owner(') + r'''
 const SLOTS: usize = cfg::RENDER_SLOTS;
 fn bit(slot: usize) -> u64 { 1u64 << slot }
@@ -212,7 +235,7 @@ fn crowded(closed: &[usize]) -> State {
     // A full queue table: no new graph is built in an unowned slot.
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
     for (age, slot) in closed.iter().enumerate() {
         state.released |= bit(*slot);
@@ -220,7 +243,15 @@ fn crowded(closed: &[usize]) -> State {
     }
     state
 }
-fn pool(state: State) -> Pool { Pool { state: Lock(Mutex::new(state)), wakes: AtomicUsize::new(0) } }
+fn pool(state: State) -> Arc<Pool> {
+    Arc::new(Pool {
+        state: Lock(Mutex::new(state)),
+        queues: AtomicU64::new(0),
+        max_queues: (SLOTS - 1) as u32,
+        wakes: AtomicUsize::new(0),
+        queue_wakes: AtomicUsize::new(0),
+    })
+}
 
 fn new_owners() {
     // Slot 5 was released first: without the hold a new owner takes it before slot 9.
@@ -240,7 +271,7 @@ fn new_owners() {
     // released slot: slot 5 is the oldest release and stays held.
     let mut spare = crowded(&[5, 9, 2]);
     assert!(!spare.set_held(5, true));
-    spare.owners[9] = 1;
+    spare.set_owner(9, 1);
     spare.released &= !bit(9);
     spare.render_capacity = SLOTS;
     spare.claim_sibling(1, cfg::RENDER_PAIRS_MAX, 0);
@@ -254,8 +285,9 @@ fn new_owners() {
     assert!(!pool.killed_pair_free(), "a held killed pair is not free for a new owner");
     pool.set_held(5, false);
     assert_eq!(pool.wakes.load(SeqCst), 1, "clearing a hold wakes the waiters");
+    assert_eq!(pool.queue_wakes.load(SeqCst), 1, "clearing a hold wakes logical-queue waiters");
     assert!(pool.killed_pair_free());
-    let mut state = pool.state.0.into_inner().unwrap();
+    let mut state = Arc::try_unwrap(pool).ok().unwrap().state.0.into_inner().unwrap();
     assert_eq!(state.used() & bit(5), 0);
     assert_eq!(state.refusal(2), Ok(()));
     assert_eq!(state.acquire(2, 1), Some(5), "a cleared slot goes to a new owner again");
@@ -264,7 +296,7 @@ fn new_owners() {
 fn own_owner() {
     // An open owner whose idle pair owes stamps keeps rendering on it.
     let mut state = crowded(&[]);
-    state.owners[12] = 7;
+    state.set_owner(12, 7);
     state.set_held(12, true);
     assert_eq!(state.refusal(7), Ok(()));
     assert!(state.can_pick(7, Plan::Any), "the owner's own held pair stays usable");
@@ -278,13 +310,22 @@ fn own_owner() {
     }
     assert_eq!(state.active, 0);
     // An open owner gives up a spare only while it keeps another usable pair; a held one is not.
-    state.owners[13] = 7;
+    state.set_owner(13, 7);
     assert!(!state.reassign_unused_spare(13, Some(7), Some(4)), "a held pair is not the usable pair an open owner keeps");
     state.refs[12] = 1;
     assert!(!state.cancel_empty_slot(12, 7), "a held slot is not given back as unowned");
     state.refs[12] = 0;
+    // Detaching an idle installed sibling keeps owners[13] == 7 and sets released/detached
+    // for QID reuse, without marking the live owner closed.
+    let _ = state.set_held(12, false);
+    assert!(state.release_unused_sibling(13, Some(7), true), "an idle sibling detaches when the owner keeps another usable pair");
+    assert!(!state.owner_released(7), "a detached sibling must not mark its live owner released");
+    assert_eq!(state.acquire(7, 1), Some(12), "the live owner keeps using its remaining pair");
+    state.release(12);
+    state.set_held(12, true);
     // Once the owner closes, its held pair goes to no other owner.
     state.released |= bit(12) | bit(13);
+    state.detached &= !(bit(12) | bit(13));
     assert_eq!(state.acquire(8, 1), Some(13));
     assert_eq!(state.refusal(9), Err(ENOSPC));
     assert_eq!(state.acquire(9, 1), None, "a closed owner's held pair goes to no other owner");
@@ -311,11 +352,60 @@ fn holds_and_stop() {
     assert_eq!(pool.state.lock().held, 0, "a processor stop ends every hold");
 }
 
+fn logical_queue_waiters() {
+    // A refused LogicalQueues creator sleeps on `waiters` when released pairs are held,
+    // quarantined, or kill-held. Clearing any of those (or growing render_capacity) must
+    // wake it, while the refusal itself (even after reclaiming a sibling) must not self-wake.
+    let mut state = State::new();
+    state.set_owner(1, 10);
+    state.set_owner(2, 10); // reclaimable sibling
+    state.set_owner(3, 20);
+    state.released |= bit(3);
+    state.held |= bit(3);
+    state.set_owner(4, 30);
+    state.released |= bit(4);
+    state.quarantined |= bit(4);
+    state.set_owner(5, 40);
+    state.released |= bit(5);
+    state.kill_hold |= bit(5);
+    let pool = pool(state);
+    pool.queues.store(1, SeqCst);
+
+    // Capacity 3 cannot fit 1 open queue + 3 unavailable released pairs + 1 new queue,
+    // even after reclaiming owner 10's sibling in slot 2: must refuse without self-waking.
+    let before = pool.queue_wakes.load(SeqCst);
+    assert_eq!(pool.try_reserve_queue_reclaiming(3, State::MASK, 0).err(), Some(ENOSPC));
+    assert_eq!(pool.queue_wakes.load(SeqCst), before, "a refused queue reservation must not wake waiters");
+
+    // Clearing the teardown hold wakes logical-queue waiters.
+    pool.set_held(3, false);
+    assert_eq!(pool.queue_wakes.load(SeqCst), before + 1, "clearing held must wake logical-queue waiters");
+
+    // Ending quarantine via pair_drained wakes logical-queue waiters.
+    pool.pair_drained(4);
+    assert_eq!(pool.queue_wakes.load(SeqCst), before + 2, "pair_drained must wake logical-queue waiters");
+
+    // Releasing kill_hold wakes logical-queue waiters.
+    pool.release_killed_slots(bit(5));
+    assert_eq!(pool.queue_wakes.load(SeqCst), before + 3, "release_killed_slots must wake logical-queue waiters");
+
+    // Shrinking render_capacity must not wake queue waiters; growing it must.
+    pool.note_build_room(true, 2);
+    assert_eq!(pool.queue_wakes.load(SeqCst), before + 3, "shrinking capacity must not wake queue waiters");
+    pool.note_build_room(true, 4);
+    assert_eq!(pool.queue_wakes.load(SeqCst), before + 4, "growing capacity must wake queue waiters");
+
+    // Now the reservation succeeds.
+    let q = pool.try_reserve_queue_reclaiming(4, State::MASK, 0).unwrap();
+    drop(q);
+}
+
 fn main() {
     a_held_slot_goes_to_no_other_owner();
     new_owners();
     own_owner();
     holds_and_stop();
+    logical_queue_waiters();
     println!("PASS held render slots: no new owner, sibling claim, spare reassignment, scheduler admission or killed-pair reuse is given one; it counts as used and refuses for capacity; its own open owner keeps its pair; a cleared hold wakes waiters and returns the slot; a processor stop ends every hold");
 }
 '''
@@ -326,7 +416,8 @@ HELD_MUTATIONS = {
     'no-held-free': ('& !self.kill_hold & !self.held;\n        let eligible', '& !self.kill_hold;\n        let eligible'),
     'no-held-sibling': ('& !self.killed & !self.held;', '& !self.killed;'),
     'no-held-refusal': ('& !self.kill_hold\n                    & !self.held\n', '& !self.kill_hold\n'),
-    'no-held-pick': ('& !self.kill_hold & !self.held;\n                (0..cfg', '& !self.kill_hold;\n                (0..cfg'),
+    'no-held-pick': ('& !self.kill_hold & !self.held;\n                free & (self.released | !self.occupied) != 0',
+                     '& !self.kill_hold;\n                free & (self.released | !self.occupied) != 0'),
     'no-held-spare': ('(self.active | self.quarantined | self.kill_hold | self.held) & bit != 0',
                       '(self.active | self.quarantined | self.kill_hold) & bit != 0'),
     'no-held-other': ('(self.quarantined | self.kill_hold | self.held) & (1u64 << other) == 0',
@@ -336,12 +427,20 @@ HELD_MUTATIONS = {
     'no-held-killed': ('& !state.kill_hold & !state.held', '& !state.kill_hold'),
     'no-held-used': ('self.kill_hold | self.held | (self.retained()', 'self.kill_hold | (self.retained()'),
     'no-held-wake': ('if cleared {\n            self.returned();', 'if false {\n            self.returned();'),
+    'no-queue-wake-held': ('let cleared = self.state.lock().set_held(slot, held);\n        if cleared {\n            self.returned();\n            self.notify_queue_waiters();',
+                           'let cleared = self.state.lock().set_held(slot, held);\n        if cleared {\n            self.returned();'),
+    'no-queue-wake-drain': ('let ended = self.state.lock().pair_drained(slot);\n        if ended {\n            self.returned();\n            self.notify_queue_waiters();',
+                            'let ended = self.state.lock().pair_drained(slot);\n        if ended {\n            self.returned();'),
+    'queue-wake-on-refusal': ('if needed > cap {\n                drop(state);\n                if reclaimed {\n                    self.returned();',
+                              'if needed > cap {\n                drop(state);\n                if reclaimed {\n                    self.returned();\n                    self.notify_queue_waiters();'),
     'wake-on-every-clear': ('was && !held', '!held'),
     'no-held-stop': ('state.held = 0;', ''),
-    'released-owner-retakes': ('.any(|slot| self.owners[slot] == owner && self.released & (1u64 << slot) != 0)',
-                               '.any(|_| false)'),
-    'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH',
-                          '&& (self.quarantined | self.kill_hold | self.held) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH'),
+    'released-owner-retakes': ('if self.owners[slot] == owner && closed & (1u64 << slot) != 0 {',
+                               'if false {'),
+    'detached-sibling-cancels-owner': ('let closed = self.released & !self.detached;',
+                                       'let closed = self.released;'),
+    'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < self.render_depth',
+                          '&& (self.quarantined | self.kill_hold | self.held) & (1u64 << slot) == 0\n            && self.refs[slot] < self.render_depth'),
 }
 
 
@@ -377,7 +476,7 @@ def release_fixture():
     at = pairs.index('const SIBLING_BACKLOG')
     backlog = pairs[at:pairs.index('\n}\n', pairs.index('fn sibling_backlog', at)) + 3]
     state = '\n'.join(item(source, name) for name in [
-        'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn refusal(', 'fn advance(',
+        'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn owner_released(', 'fn refusal(', 'fn advance(',
         'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn live_owners(', 'fn live_siblings(',
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
@@ -450,6 +549,8 @@ mod g17 {
         impl Context {
             pub fn is_published(&self) -> bool { self.published }
             pub fn scheduler_va(&self) -> u64 { self.scheduler }
+            // The identities are not modelled; release_queue() returns them at close.
+            pub fn release_unpublished(&self) {}
             pub fn note_closed(&self, _generation: u64) {
                 self.closed.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -533,9 +634,13 @@ mod g17 {
             pub pending_timeout: bool,
             pub closed: bool,
         }
-        pub struct RenderState { pub entries: Vec<Option<Entry>> }
+        pub struct RenderState { pub entries: Vec<Option<Entry>>, pub populated_mask: u64 }
         impl RenderState {
             pub fn collect_retired(&mut self, _: usize) -> Result { Ok(()) }
+            pub fn take_entry(&mut self, slot: usize) -> Option<Entry> {
+                self.populated_mask &= !(1u64 << slot);
+                self.entries[slot].take()
+            }
 """ + render_state + r"""
         }
         pub struct Registry {
@@ -547,6 +652,7 @@ mod g17 {
         }
         impl Registry {
             pub fn release_compute(&mut self, _: u64) -> Result { Ok(()) }
+            pub fn close_reserve(&mut self, _: u64) -> Option<()> { None }
             pub fn note_build_room(&self) {}
 """ + item(render_teardown, 'pub(in crate::g17::runtime) fn release_render(') + '\n' + runtime + r"""
         }
@@ -610,6 +716,7 @@ impl Pool {
             self.raced.lock().unwrap().push(got);
         }
     }
+    fn notify_queue_waiters(&self) {}
 """ + pool + r"""
 }
 
@@ -628,7 +735,7 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = owner(slot);
+        state.set_owner(slot, owner(slot));
         state.epochs[slot] = 100 + slot as u64;
     }
     let admission = Arc::new(Pool {
@@ -662,7 +769,10 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
     }
     let queues = Registry {
         admission,
-        render: RenderState { entries },
+        render: RenderState {
+            populated_mask: entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() { m | (1u64 << i) } else { m }),
+            entries,
+        },
         teardown: g17::teardown::Pending::new().unwrap(),
         qids: Qids,
         buffers: Buffers,
@@ -870,7 +980,7 @@ fn spare_detach_keeps_exit_kill_ownership() {
     let old_owner = owner(1);
     with(&shared, |firmware| {
         let mut state = firmware.queues.admission.state.lock();
-        state.owners[2] = old_owner;
+        state.set_owner(2, old_owner);
         state.refs[1] = 1;
         state.active |= bit(1);
         state.published |= bit(1) | bit(2);
@@ -889,7 +999,9 @@ fn spare_detach_keeps_exit_kill_ownership() {
     let state = admission(&shared);
     assert_eq!(state.owners[2], old_owner);
     assert_ne!(state.released & bit(2), 0);
+    assert_ne!(state.detached & bit(2), 0);
     assert_eq!(state.published & bit(2), 0);
+    assert!(!state.owner_released(old_owner), "detaching an idle sibling must not mark its live owner released");
     with(&shared, |firmware| {
         {
             let mut state = firmware.queues.admission.state.lock();
@@ -905,6 +1017,7 @@ fn spare_detach_keeps_exit_kill_ownership() {
                 && firmware.queues.render.qids_for_slot(*slot) & qids != 0)
             .fold(0u64, |acc, slot| acc | bit(usize::from(slot)));
         firmware.queues.admission.release_owner(old_owner);
+        assert!(firmware.queues.admission.state.lock().owner_released(old_owner));
         assert!(firmware.queues.admission.hold_render_slots_for_exit_kill(old_owner, hold, 0));
     });
 }

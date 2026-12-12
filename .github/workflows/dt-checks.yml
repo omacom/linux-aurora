@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dt-checks-${{ github.event.pull_request.number || github.ref }}
+  group: dt-checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -36,11 +36,12 @@ env:
 
 jobs:
   dt-checks:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
           filter: tree:0
 
@@ -50,16 +51,26 @@ jobs:
 
       - name: Install the tools
         run: |
-          # Avoid the hosted runner's Azure mirror after repeated DNS failures.
-          # Keep signed Ubuntu archive/security suites and fail on update errors.
+          # Avoid the hosted runner's Azure mirror after repeated DNS failures,
+          # and drop third-party apt sources (e.g. packages.microsoft.com) so
+          # their transient 403/5xx errors do not abort APT::Update::Error-Mode=any.
           if [ -f /etc/apt/apt-mirrors.txt ]; then
             printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
               sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
-          sudo apt-get update -q -o APT::Update::Error-Mode=any
-          sudo apt-get install -y -q flex bison bc libyaml-dev clang-$CLANG_VERSION lld-$CLANG_VERSION llvm-$CLANG_VERSION swig device-tree-compiler
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -q -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 flex bison bc libyaml-dev clang-$CLANG_VERSION lld-$CLANG_VERSION llvm-$CLANG_VERSION swig device-tree-compiler
           echo "/usr/lib/llvm-$CLANG_VERSION/bin" >> "$GITHUB_PATH"
           pip install --quiet dtschema yamllint pylibfdt
+
+      - name: GPU binding compatibility and resource contracts
+        run: python3 scripts/dtc/apple-agx-binding-test.py
+
+      - name: Documented chosen warning filter
+        run: python3 scripts/dtc/apple-dt-check-test.py
 
       - name: CHECK_DTBS and dt_binding_check, base vs head
         id: dt

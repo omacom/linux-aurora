@@ -175,6 +175,26 @@ impl MappedObject {
         f(bytes)
     }
 
+    /// Return the cached kernel virtual address of `[offset..offset + len]`.
+    ///
+    /// The returned pointer stays valid as long as this object is retained
+    /// without calling [`Self::regrow_wc_at`].
+    pub(crate) fn kernel_ptr(&mut self, offset: usize, len: usize) -> Result<usize> {
+        let end = offset.checked_add(len).ok_or(EINVAL)?;
+        if end > self.logical_size {
+            return Err(EINVAL);
+        }
+        let abs_offset = self.object_offset.checked_add(offset).ok_or(EINVAL)?;
+        let abs_end = abs_offset.checked_add(len).ok_or(EINVAL)?;
+        if abs_end > self.object.size() {
+            return Err(EINVAL);
+        }
+        let vmap = self.object.vmap()?;
+        // SAFETY: `abs_offset..abs_end` is within the object's cached vmap.
+        let ptr = unsafe { vmap.addr.cast::<u8>().add(abs_offset) };
+        Ok(ptr as usize)
+    }
+
     pub(crate) fn read_u32(&mut self, address: u64) -> Result<u32> {
         let offset = address.checked_sub(self.iova()).ok_or(EINVAL)? as usize;
         let end = offset.checked_add(4).ok_or(EINVAL)?;

@@ -24,7 +24,8 @@ impl Backend {
             if firmware.queues.defer_render_timeout(packet, ETIMEDOUT) {
                 return Ok(());
             }
-            firmware.fail_render_packet(packet, ETIMEDOUT, &mut deferred)
+            let reported = firmware.report_render_timeout_first(packet);
+            firmware.fail_render_packet_reported(packet, ETIMEDOUT, reported, &mut deferred)
         };
         deferred.finish();
         result
@@ -56,11 +57,63 @@ impl Backend {
     }
 }
 
+/// Timeout reports per boot that take a second sample.
+const TIMEOUT_RESAMPLES: u32 = 2;
+/// How long after a timeout report its second sample is taken.
+const TIMEOUT_RESAMPLE_MS: u32 = 100;
+
 impl crate::g17::Firmware {
     pub(super) fn fail_render_packet(
         &mut self,
         packet: &Arc<Packet>,
         error: Error,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
+        self.fail_render_packet_reported(packet, error, false, deferred)
+    }
+
+    /// The timeout report of `packet` from the drm_sched timeout worker, taken before anything
+    /// acts on the failure: the resample's delay falls here, so every decision after it reads
+    /// the stamps and the recovery state fresh. Whether the packet was reported.
+    fn report_render_timeout_first(&self, packet: &Arc<Packet>) -> bool {
+        let Some(slot) = packet.completion.render_slot() else {
+            return false;
+        };
+        let slot = usize::from(slot);
+        let Some(pair) = self
+            .queues
+            .render
+            .entries
+            .get(slot)
+            .and_then(Option::as_ref)
+            .and_then(|entry| entry.pair.as_ref())
+        else {
+            return false;
+        };
+        if pair.replay_contains(packet) || !pair.contains_packet(packet) {
+            return false;
+        }
+        let Ok(state) = crate::g17::recovery::Memory::recovery_state(&self.init) else {
+            return false;
+        };
+        let qids = pair.qids();
+        let (Ok(tiling), Ok(fragment)) = (self.init.stamp(qids[0]), self.init.stamp(qids[1]))
+        else {
+            return false;
+        };
+        let stamps = [
+            tiling.load(core::sync::atomic::Ordering::Relaxed),
+            fragment.load(core::sync::atomic::Ordering::Relaxed),
+        ];
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        self.report_render_timeout(slot, packet, stamps, state, true)
+    }
+
+    fn fail_render_packet_reported(
+        &mut self,
+        packet: &Arc<Packet>,
+        error: Error,
+        mut reported: bool,
         deferred: &mut DeferredBatch,
     ) -> Result {
         let Some(slot) = packet.completion.render_slot() else {
@@ -76,7 +129,10 @@ impl crate::g17::Firmware {
                 .and_then(Option::as_ref)
                 .and_then(|entry| entry.pair.as_ref())
                 .ok_or(EIO)?;
-            if pair.replay_contains(packet) || !pair.contains_packet(packet) {
+            if pair.replay_contains(packet)
+                || !pair.contains_packet(packet)
+                || pair.retired_held(packet)
+            {
                 return Ok(());
             }
             let generation = self.recovery.generation();
@@ -88,15 +144,13 @@ impl crate::g17::Firmware {
                     self.init.stamp(qids[1])?.load(core::sync::atomic::Ordering::Relaxed),
                 ];
                 core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                if !reported {
+                    reported = self.report_render_timeout(slot, packet, stamps, state, false);
+                }
                 if let Some(pair) = self.queues.render.entries[slot]
                     .as_mut()
                     .and_then(|entry| entry.pair.as_mut())
                 {
-                    if !packet.completion.status().unobserved_teardown(ETIMEDOUT)
-                        || crate::debug::debug_enabled(crate::debug::DebugFlags::VerboseFaults)
-                    {
-                        pair.report_timeout(stamps, state);
-                    }
                     pair.expire_stamp_wait(packet, stamps, state)?;
                 }
             }
@@ -130,6 +184,98 @@ impl crate::g17::Firmware {
         Ok(())
     }
 
+    /// The timeout report of `packet` once it heads render slot `slot`: the pair's lines, then
+    /// the firmware-wide state; with `resample`, for the first reports of a boot, a second
+    /// sample of both after [`TIMEOUT_RESAMPLE_MS`], which shows whether anything still moves.
+    /// Only host reads of shared memory and one register. Only the drm_sched timeout worker
+    /// resamples, before anything acts on the failure. Whether the packet needs no further report.
+    fn report_render_timeout(
+        &self,
+        slot: usize,
+        packet: &Arc<Packet>,
+        stamps: [u32; 2],
+        state: u32,
+        resample: bool,
+    ) -> bool {
+        if packet.completion.status().unobserved_teardown(ETIMEDOUT)
+            && !crate::debug::debug_enabled(crate::debug::DebugFlags::VerboseFaults)
+        {
+            return true;
+        }
+        let init = &self.init;
+        let stamp_of = |qid: u8| {
+            init.stamp(qid)
+                .ok()
+                .map(|stamp| stamp.load(core::sync::atomic::Ordering::Relaxed))
+        };
+        let pair = || {
+            self.queues
+                .render
+                .entries
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|entry| entry.pair.as_ref())
+        };
+        // An older group still at the head is not the one that timed out; the caller reports
+        // again once it retired.
+        if !pair().is_some_and(|pair| pair.front_is(packet)) {
+            return false;
+        }
+        let Some(index) = pair().and_then(|pair| pair.report_timeout(stamps, state, &stamp_of))
+        else {
+            return true;
+        };
+        self.report_timeout_firmware(slot, 0);
+        if !resample || index >= TIMEOUT_RESAMPLES {
+            return true;
+        }
+        let Some(ordinal) = pair().and_then(|pair| pair.front_ordinal()) else {
+            return true;
+        };
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(
+            TIMEOUT_RESAMPLE_MS,
+        )));
+        let Some(pair) = pair() else {
+            return true;
+        };
+        let qids = pair.qids();
+        let now = [
+            stamp_of(qids[0]).unwrap_or(0),
+            stamp_of(qids[1]).unwrap_or(0),
+        ];
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        pair.report_timeout_resample(ordinal, TIMEOUT_RESAMPLE_MS, now, &stamp_of);
+        self.report_timeout_firmware(slot, TIMEOUT_RESAMPLE_MS);
+        true
+    }
+
+    /// Firmware-wide state beside a render timeout: both event rings, the control ring, pending
+    /// growth and release work, the work rings of every priority, and the GPU's power and
+    /// progress words.
+    fn report_timeout_firmware(&self, slot: usize, after_ms: u32) {
+        use crate::g17::{channel::Events, fw::queue::Policy};
+        let mut events = [None; 2];
+        for (cursors, &role) in events.iter_mut().zip(self.roles()) {
+            *cursors = Events::cursors(&self.init, role).ok();
+        }
+        let when = if after_ms == 0 { "" } else { " later" };
+        let rings: [Option<[u32; 3]>; Policy::PRIORITIES as usize] =
+            core::array::from_fn(|priority| self.port.work_ring_cursors(priority as u8).ok());
+        pr_warn!(
+            "G17: render timeout slot {} firmware{}: events {:?}, control {:?}, growth {:?}, work rings {:?}, core power {:#x}, progress {:?}, power hold {}, effort {}\n",
+            slot,
+            when,
+            events,
+            self.init.control_counters().ok(),
+            self.queues.render.grow.report(),
+            rings,
+            self.bridge.regs.g17_core_power(),
+            self.init.m5_progress().ok(),
+            self.hold.active(),
+            self.effort.applied()
+        );
+    }
+
     pub(in crate::g17) fn settle_blamed_render(
         &mut self,
         qid: u8,
@@ -144,12 +290,12 @@ impl crate::g17::Firmware {
             .flatten()
             .filter_map(|entry| entry.pair.as_ref())
             .find(|pair| pair.qids().contains(&qid))
-            .and_then(|pair| pair.oldest_packet());
+            .and_then(|pair| pair.oldest_unblamed_packet());
         if let Some(packet) = packet {
             // Unclassified work counts as innocent, and a blamed group must never be replayed.
-            // Work an earlier recovery spared is collateral here (classify() blames before its
-            // collateral check) and stays spared, so its failure stays non-sticky; the blame
-            // itself is recorded apart from the class, and refuses any replay of it.
+            // Collateral work stays spared: its failure stays non-sticky, and with ECANCELED
+            // (`recovery::classify`) its client is not told. The blame itself is recorded apart
+            // from the class, and refuses any replay of it.
             packet.completion.note_blamed();
             if !packet.completion.spared() {
                 packet.completion.classify(crate::g17::recovery::Class::Guilty);

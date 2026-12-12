@@ -70,9 +70,15 @@ enum tb_tunnel_state {
  * @host_dp_notified: The NHI glue was told this DP tunnel is up (Apple hosts)
  * @host_dp_activated: The NHI post-activation hook owns display-side state
  * @host_pci_activated: The NHI post-activation hook owns PCIe host state
+ * @host_usb3_activated: The NHI was told that this USB3 tunnel is up
  * @dprx_timeout: If set DPRX capabilities read poll work will timeout after this passes
  * @dprx_work: Worker that is scheduled to poll completion of DPRX capabilities read
  * @callback: Callback called when DP tunnel is fully activated
+ * @await_callback: Optional, called with @callback_data and the domain lock
+ *		    held each time the DPRX work finds the host waiting for a
+ *		    display pipeline for the tunnel (tb_dp_host_awaits_display()),
+ *		    an attempt to hand it to a display under way or not
+ *		    (tb_dp_tunnel_retirable())
  * @callback_data: Data for @callback
  * @paths: All paths required by the tunnel
  */
@@ -115,13 +121,15 @@ struct tb_tunnel {
 	 * one both adapters take without the policy. @host_relink: to be set
 	 * up again at a higher rate once the debounce is over (alone now);
 	 * @host_relinked_up: set up so, and set up at HBR2 again if it does
-	 * not come up.
+	 * not come up. @host_relink_kept: its DPRX read timed out while a
+	 * re-link of it was wanted, and it is kept for that re-link.
 	 */
 	u32 host_rate_limit;
 	u32 host_rate;
 	u32 host_max_rate;
 	bool host_relink;
 	bool host_relinked_up;
+	bool host_relink_kept;
 	bool dprx_started;
 	bool dprx_canceled;
 	bool sleep_paused, sleep_replay, sleep_changed;
@@ -131,9 +139,11 @@ struct tb_tunnel {
 	bool host_dp_notified;
 	bool host_dp_activated;
 	bool host_pci_activated;
+	bool host_usb3_activated;
 	ktime_t dprx_timeout;
 	struct delayed_work dprx_work;
 	void (*callback)(struct tb_tunnel *tunnel, void *data);
+	void (*await_callback)(struct tb_tunnel *tunnel, void *data);
 	void *callback_data;
 
 	struct tb_path *paths[] __counted_by(npaths);
@@ -145,6 +155,8 @@ struct tb_tunnel *tb_tunnel_alloc_pci(struct tb *tb, struct tb_port *up,
 				      struct tb_port *down);
 int tb_pci_tunnel_activate_host(struct tb_tunnel *tunnel);
 int tb_pci_tunnel_deactivate_host(struct tb_tunnel *tunnel);
+int tb_usb3_tunnel_activate_host(struct tb_tunnel *tunnel);
+void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *tunnel);
 bool tb_tunnel_reserved_pci(struct tb_port *port, int *reserved_up,
 			    int *reserved_down);
 struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
@@ -175,11 +187,15 @@ u32 tb_dp_host_shared_rate(const struct tb_tunnel *tunnel);
  * @TB_DP_RELINK_NONE: It is not
  * @TB_DP_RELINK_WAIT: Not now, it is decided again later
  * @TB_DP_RELINK_NOW: It is, now
+ * @TB_DP_RELINK_HOLD: Once the display the tunnel was handed to has read its
+ *		       DPRX through it, or no display is being handed it any
+ *		       more, when it is decided again (tb_dp_relink_settle())
  */
 enum tb_dp_relink {
 	TB_DP_RELINK_NONE,
 	TB_DP_RELINK_WAIT,
 	TB_DP_RELINK_NOW,
+	TB_DP_RELINK_HOLD,
 };
 
 /*
@@ -224,6 +240,10 @@ enum tb_dp_relink tb_dp_relink_up(bool marked, unsigned int tunnels, u32 rate, u
 				  unsigned long due);
 unsigned int tb_dp_relink_backoff(unsigned int delay_ms, bool flapping);
 enum tb_dp_relink tb_dp_relink_activation(bool relinked_up, bool active);
+enum tb_dp_relink tb_dp_relink_settle(enum tb_dp_relink action, bool dprx_pending);
+bool tb_dp_tunnel_dprx_pending(struct tb_tunnel *tunnel);
+bool tb_dp_tunnel_release_display(struct tb_tunnel *tunnel);
+bool tb_dp_tunnel_retirable(struct tb_tunnel *tunnel);
 bool tb_dp_host_drop_relink_up(struct tb_tunnel *tunnel);
 
 struct tb_tunnel *tb_tunnel_alloc_dp(struct tb *tb, struct tb_port *in,

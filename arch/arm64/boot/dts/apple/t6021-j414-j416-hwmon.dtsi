@@ -1,0 +1,948 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple MacBook Pro (14-inch and 16-inch, M2 Max, 2023)
+ *
+ * SMC temperature sensors and CPU thermal zones for the T6021 laptops
+ * (J414c / J416c). Measured on a 16-inch M2 Max (J416c, 30 GPU cores);
+ * shared with the 14-inch M2 Max (J414c, untested).
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include <dt-bindings/thermal/thermal.h>
+
+/*
+ * GPU temperatures. The SMC publishes them only while the GPU is powered:
+ * with the GPU off, Tg0W/Tg0e/Tg0i/Tg1g/Tg1k/Tg2W/Tg2e/Tg3Y read 0 C and
+ * their paired offset keys read 5.7-6.6 C. Those placeholders are no data.
+ */
+&smc_hwmon {
+	temperature-Tg0W {
+		apple,key-id = "Tg0W";
+		label = "GPU Tg0W";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0X {
+		apple,key-id = "Tg0X";
+		label = "GPU Tg0X";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg0e {
+		apple,key-id = "Tg0e";
+		label = "GPU Tg0e";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0f {
+		apple,key-id = "Tg0f";
+		label = "GPU Tg0f";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg0i {
+		apple,key-id = "Tg0i";
+		label = "GPU Tg0i";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg0j {
+		apple,key-id = "Tg0j";
+		label = "GPU Tg0j";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg1g {
+		apple,key-id = "Tg1g";
+		label = "GPU Tg1g";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg1h {
+		apple,key-id = "Tg1h";
+		label = "GPU Tg1h";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg1k {
+		apple,key-id = "Tg1k";
+		label = "GPU Tg1k";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg1l {
+		apple,key-id = "Tg1l";
+		label = "GPU Tg1l";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg2W {
+		apple,key-id = "Tg2W";
+		label = "GPU Tg2W";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg2X {
+		apple,key-id = "Tg2X";
+		label = "GPU Tg2X";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg2e {
+		apple,key-id = "Tg2e";
+		label = "GPU Tg2e";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg2f {
+		apple,key-id = "Tg2f";
+		label = "GPU Tg2f";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+
+	temperature-Tg3Y {
+		apple,key-id = "Tg3Y";
+		label = "GPU Tg3Y";
+		apple,no-data-below-millicelsius = <10000>;
+	};
+
+	temperature-Tg3Z {
+		apple,key-id = "Tg3Z";
+		label = "GPU Tg3Z";
+		apple,no-data-below-millicelsius = <15000>;
+	};
+};
+
+/*
+ * CPU temperatures, after hwmon-common (0: TH0x), hwmon-laptop (1-3: TB0T,
+ * TCHP, TW0P) and the GPU channels above (4-19). Each sensor site has three
+ * keys: the reading, the same plus a fixed offset (4.6-6.7 C), and a hotspot
+ * estimate above both. TCMz is the hottest of the hotspot keys. Under load on
+ * one cluster at a time on J416c, Te04-Te06 follow the E cluster (CPUs 0-3),
+ * Tp00-Tp0E and Tp0W-Tp0k follow the first P cluster (CPUs 4-7), and
+ * Tp1A-Tp1O and Tp1g-Tp1u follow the second P cluster (CPUs 8-11).
+ */
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+
+	temperature-TCMz {
+		apple,key-id = "TCMz";
+		label = "SoC Die Temperature";
+	};
+
+	temperature-Te04 {
+		apple,key-id = "Te04";
+		label = "E-cluster Te04";
+	};
+
+	temperature-Te05 {
+		apple,key-id = "Te05";
+		label = "E-cluster Te05";
+	};
+
+	temperature-Te06 {
+		apple,key-id = "Te06";
+		label = "E-cluster Te06";
+	};
+
+	temperature-Tp00 {
+		apple,key-id = "Tp00";
+		label = "P0-cluster Tp00";
+	};
+
+	temperature-Tp01 {
+		apple,key-id = "Tp01";
+		label = "P0-cluster Tp01";
+	};
+
+	temperature-Tp02 {
+		apple,key-id = "Tp02";
+		label = "P0-cluster Tp02";
+	};
+
+	temperature-Tp04 {
+		apple,key-id = "Tp04";
+		label = "P0-cluster Tp04";
+	};
+
+	temperature-Tp05 {
+		apple,key-id = "Tp05";
+		label = "P0-cluster Tp05";
+	};
+
+	temperature-Tp06 {
+		apple,key-id = "Tp06";
+		label = "P0-cluster Tp06";
+	};
+
+	temperature-Tp08 {
+		apple,key-id = "Tp08";
+		label = "P0-cluster Tp08";
+	};
+
+	temperature-Tp09 {
+		apple,key-id = "Tp09";
+		label = "P0-cluster Tp09";
+	};
+
+	temperature-Tp0A {
+		apple,key-id = "Tp0A";
+		label = "P0-cluster Tp0A";
+	};
+
+	temperature-Tp0C {
+		apple,key-id = "Tp0C";
+		label = "P0-cluster Tp0C";
+	};
+
+	temperature-Tp0D {
+		apple,key-id = "Tp0D";
+		label = "P0-cluster Tp0D";
+	};
+
+	temperature-Tp0E {
+		apple,key-id = "Tp0E";
+		label = "P0-cluster Tp0E";
+	};
+
+	temperature-Tp0W {
+		apple,key-id = "Tp0W";
+		label = "P0-cluster Tp0W";
+	};
+
+	temperature-Tp0X {
+		apple,key-id = "Tp0X";
+		label = "P0-cluster Tp0X";
+	};
+
+	temperature-Tp0Y {
+		apple,key-id = "Tp0Y";
+		label = "P0-cluster Tp0Y";
+	};
+
+	temperature-Tp0a {
+		apple,key-id = "Tp0a";
+		label = "P0-cluster Tp0a";
+	};
+
+	temperature-Tp0b {
+		apple,key-id = "Tp0b";
+		label = "P0-cluster Tp0b";
+	};
+
+	temperature-Tp0c {
+		apple,key-id = "Tp0c";
+		label = "P0-cluster Tp0c";
+	};
+
+	temperature-Tp0e {
+		apple,key-id = "Tp0e";
+		label = "P0-cluster Tp0e";
+	};
+
+	temperature-Tp0f {
+		apple,key-id = "Tp0f";
+		label = "P0-cluster Tp0f";
+	};
+
+	temperature-Tp0g {
+		apple,key-id = "Tp0g";
+		label = "P0-cluster Tp0g";
+	};
+
+	temperature-Tp0i {
+		apple,key-id = "Tp0i";
+		label = "P0-cluster Tp0i";
+	};
+
+	temperature-Tp0j {
+		apple,key-id = "Tp0j";
+		label = "P0-cluster Tp0j";
+	};
+
+	temperature-Tp0k {
+		apple,key-id = "Tp0k";
+		label = "P0-cluster Tp0k";
+	};
+
+	temperature-Tp1A {
+		apple,key-id = "Tp1A";
+		label = "P1-cluster Tp1A";
+	};
+
+	temperature-Tp1B {
+		apple,key-id = "Tp1B";
+		label = "P1-cluster Tp1B";
+	};
+
+	temperature-Tp1C {
+		apple,key-id = "Tp1C";
+		label = "P1-cluster Tp1C";
+	};
+
+	temperature-Tp1E {
+		apple,key-id = "Tp1E";
+		label = "P1-cluster Tp1E";
+	};
+
+	temperature-Tp1F {
+		apple,key-id = "Tp1F";
+		label = "P1-cluster Tp1F";
+	};
+
+	temperature-Tp1G {
+		apple,key-id = "Tp1G";
+		label = "P1-cluster Tp1G";
+	};
+
+	temperature-Tp1I {
+		apple,key-id = "Tp1I";
+		label = "P1-cluster Tp1I";
+	};
+
+	temperature-Tp1J {
+		apple,key-id = "Tp1J";
+		label = "P1-cluster Tp1J";
+	};
+
+	temperature-Tp1K {
+		apple,key-id = "Tp1K";
+		label = "P1-cluster Tp1K";
+	};
+
+	temperature-Tp1M {
+		apple,key-id = "Tp1M";
+		label = "P1-cluster Tp1M";
+	};
+
+	temperature-Tp1N {
+		apple,key-id = "Tp1N";
+		label = "P1-cluster Tp1N";
+	};
+
+	temperature-Tp1O {
+		apple,key-id = "Tp1O";
+		label = "P1-cluster Tp1O";
+	};
+
+	temperature-Tp1g {
+		apple,key-id = "Tp1g";
+		label = "P1-cluster Tp1g";
+	};
+
+	temperature-Tp1h {
+		apple,key-id = "Tp1h";
+		label = "P1-cluster Tp1h";
+	};
+
+	temperature-Tp1i {
+		apple,key-id = "Tp1i";
+		label = "P1-cluster Tp1i";
+	};
+
+	temperature-Tp1k {
+		apple,key-id = "Tp1k";
+		label = "P1-cluster Tp1k";
+	};
+
+	temperature-Tp1l {
+		apple,key-id = "Tp1l";
+		label = "P1-cluster Tp1l";
+	};
+
+	temperature-Tp1m {
+		apple,key-id = "Tp1m";
+		label = "P1-cluster Tp1m";
+	};
+
+	temperature-Tp1o {
+		apple,key-id = "Tp1o";
+		label = "P1-cluster Tp1o";
+	};
+
+	temperature-Tp1p {
+		apple,key-id = "Tp1p";
+		label = "P1-cluster Tp1p";
+	};
+
+	temperature-Tp1q {
+		apple,key-id = "Tp1q";
+		label = "P1-cluster Tp1q";
+	};
+
+	temperature-Tp1s {
+		apple,key-id = "Tp1s";
+		label = "P1-cluster Tp1s";
+	};
+
+	temperature-Tp1t {
+		apple,key-id = "Tp1t";
+		label = "P1-cluster Tp1t";
+	};
+
+	temperature-Tp1u {
+		apple,key-id = "Tp1u";
+		label = "P1-cluster Tp1u";
+	};
+};
+
+/ {
+	/*
+	 * One zone per sensor site on its hotspot key, throttling only the
+	 * cluster the site sits on. The power allocator starts at 75 C, above
+	 * the 41-49 C idle readings, and controls at 105 C. The E site also
+	 * warms during P-cluster-only load, so its zone starts at 85 C to avoid
+	 * intervening while the E cluster is only warming passively. There is
+	 * no hot or critical trip: the SMC drives the fans and keeps its own
+	 * protection. sustainable-power is the energy model's four cores at
+	 * 3264 MHz (highest non-turbo OPP, 4 * 2216 mW = 8864 mW) per P
+	 * cluster and four cores at full speed (2424 MHz, 4 * 331 mW =
+	 * 1324 mW) for E.
+	 */
+	thermal-zones {
+		cpu-e0-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <1324>;
+			thermal-sensors = <&smc_hwmon 23>;	/* Te06 */
+
+			trips {
+				cpu_e0_switch_on: trip-switch-on {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_e0_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_e0_control>;
+					cooling-device =
+						<&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p00-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 26>;	/* Tp02 */
+
+			trips {
+				cpu_p00_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p00_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p00_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p01-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 29>;	/* Tp06 */
+
+			trips {
+				cpu_p01_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p01_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p01_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p02-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 32>;	/* Tp0A */
+
+			trips {
+				cpu_p02_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p02_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p02_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p03-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 35>;	/* Tp0E */
+
+			trips {
+				cpu_p03_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p03_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p03_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p04-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 38>;	/* Tp0Y */
+
+			trips {
+				cpu_p04_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p04_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p04_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p05-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 41>;	/* Tp0c */
+
+			trips {
+				cpu_p05_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p05_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p05_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p06-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 44>;	/* Tp0g */
+
+			trips {
+				cpu_p06_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p06_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p06_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p07-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 47>;	/* Tp0k */
+
+			trips {
+				cpu_p07_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p07_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p07_control>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p10-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 50>;	/* Tp1C */
+
+			trips {
+				cpu_p10_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p10_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p10_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p11-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 53>;	/* Tp1G */
+
+			trips {
+				cpu_p11_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p11_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p11_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p12-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 56>;	/* Tp1K */
+
+			trips {
+				cpu_p12_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p12_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p12_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p13-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 59>;	/* Tp1O */
+
+			trips {
+				cpu_p13_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p13_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p13_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p14-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 62>;	/* Tp1i */
+
+			trips {
+				cpu_p14_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p14_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p14_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p15-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 65>;	/* Tp1m */
+
+			trips {
+				cpu_p15_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p15_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p15_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p16-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 68>;	/* Tp1q */
+
+			trips {
+				cpu_p16_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p16_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p16_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-p17-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			sustainable-power = <8864>;
+			thermal-sensors = <&smc_hwmon 71>;	/* Tp1u */
+
+			trips {
+				cpu_p17_switch_on: trip-switch-on {
+					temperature = <75000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_p17_control: trip-control {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_p17_control>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};

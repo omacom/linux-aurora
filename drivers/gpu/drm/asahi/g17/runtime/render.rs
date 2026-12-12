@@ -49,10 +49,16 @@ struct Entry {
     pending_owner_closed: bool,
     borrowed_active: bool,
     borrowed_dependencies: Option<crate::g17::queue::render::Dependencies>,
+    dependencies_scratch: Option<crate::g17::queue::render::Dependencies>,
+    /// Owner and oldest parked sequence of a borrowed pair, if any.
+    borrowed_replay: Option<(u64, u64)>,
     /// `Pair::switch_in_flight` of a borrowed pair. A borrowed pair publishes
     /// nothing, so the snapshot can only be stale towards an older switch.
     borrowed_switch: Option<u64>,
     event_masks: [u64; 2],
+    /// Monotonic timestamp (ns) when the fragment QID (`ids[1]`) was last latched into
+    /// `event_masks`; zero when no fragment completion is pending.
+    event_noted_ns: u64,
     /// A completion event for this pair arrived while it was borrowed. Event
     /// passes skip borrowed pairs, so the returning borrower requests another.
     missed_event: bool,
@@ -64,6 +70,30 @@ struct Entry {
     published: bool,
 }
 
+impl Entry {
+    fn snapshot_dependencies(&mut self) {
+        let Some(pair) = self.pair.as_ref() else {
+            return;
+        };
+        let Some(mut deps) = self
+            .dependencies_scratch
+            .take()
+            .or_else(|| self.borrowed_dependencies.take())
+        else {
+            return;
+        };
+        pair.snapshot_dependencies_into(&mut deps);
+        self.borrowed_dependencies = Some(deps);
+    }
+
+    fn clear_dependencies(&mut self) {
+        if let Some(mut deps) = self.borrowed_dependencies.take() {
+            deps.clear();
+            self.dependencies_scratch = Some(deps);
+        }
+    }
+}
+
 /// Unpublished objects removed together, then destroyed outside the device lock.
 pub(super) struct UnusedRenderSpare {
     _entry: Option<Entry>,
@@ -73,6 +103,8 @@ pub(super) struct UnusedRenderSpare {
 pub(super) struct RenderState {
     config: Config,
     entries: KVec<Option<Entry>>,
+    /// Bit `slot` is set while `entries[slot]` is `Some(_)`.
+    populated_mask: u64,
     pools: pools::Pools,
     grow: grow::Grow,
     retired: KVec<crate::g17::queue::render::RetiredBinding>,
@@ -83,6 +115,10 @@ pub(super) struct RenderState {
     /// kept, with their slots out of service, until the firmware stops.
     kept_pairs: KVec<crate::g17::queue::render::parked::ParkedPair>,
     next_pm_generation: u64,
+    /// Per slot: since when its render pool has been idle (0: not idle), and the pool's epoch
+    /// and the published ordinals of the pairs sharing it then
+    /// ([`Registry::vacate_idle_render_pools`]).
+    pool_idle: [(u64, u64, u64); RENDER_SLOTS],
 }
 
 impl RenderState {
@@ -105,12 +141,14 @@ impl RenderState {
                 descriptor_flags,
             },
             entries,
+            populated_mask: 0,
             pools: pools::Pools::new()?,
             grow: grow::Grow::new()?,
             retired: KVec::with_capacity(128, GFP_KERNEL)?,
             kept_graphs: KVec::new(),
             kept_pairs: KVec::new(),
             next_pm_generation: 1,
+            pool_idle: [(0, 0, 0); RENDER_SLOTS],
         })
     }
 
@@ -136,6 +174,26 @@ impl RenderState {
                 .push_within_capacity(retired)
                 .map_err(|_| EIO)?;
         }
+    }
+
+    fn insert_entry(&mut self, slot: usize, entry: Entry) {
+        self.entries[slot] = Some(entry);
+        self.populated_mask |= 1u64 << slot;
+    }
+
+    fn take_entry(&mut self, slot: usize) -> Option<Entry> {
+        self.populated_mask &= !(1u64 << slot);
+        self.entries[slot].take()
+    }
+
+    pub(super) fn populated_in(&self, start: usize, end: usize) -> u64 {
+        let end = end.min(self.entries.len());
+        if start >= end {
+            return 0;
+        }
+        let low = !0u64 << start;
+        let high = if end >= 64 { !0u64 } else { (1u64 << end) - 1 };
+        self.populated_mask & low & high
     }
 
     fn entry(&self, slot: u8) -> Result<&Entry> {
@@ -191,10 +249,16 @@ impl RenderState {
         if !pair.matches(owner, &packet.context)? {
             return Err(EIO);
         }
+        // Refuse to loan a pair with parked replay work so its parked frontier
+        // stays resident and ordered ahead of any new preparation on it.
+        if pair.replay_front().is_some() {
+            return Err(EBUSY);
+        }
         entry.borrowed_active = pair.published_in_flight();
-        entry.borrowed_dependencies = Some(pair.dependency_snapshot());
+        entry.borrowed_replay = pair.replay_frontier();
         entry.borrowed_switch = pair.switch_in_flight();
         entry.preparing = Some(packet.clone());
+        entry.snapshot_dependencies();
         entry.pair.take().ok_or(EIO)
     }
 
@@ -212,7 +276,8 @@ impl RenderState {
             return Err(EIO);
         }
         entry.pair = pair.take();
-        entry.borrowed_dependencies = None;
+        entry.clear_dependencies();
+        entry.borrowed_replay = None;
         entry.borrowed_switch = None;
         entry.preparing = None;
         Ok(())
@@ -234,6 +299,11 @@ impl RenderState {
         Ok(())
     }
 }
+
+/// A render pool whose owner published nothing for this long gives its USC backing back
+/// (98 MiB on a 32-core T6041) until its next render re-arms it. Long enough that a client
+/// redrawing every few seconds (a clock, a cursor blink) keeps its pool.
+const RENDER_POOL_IDLE_NS: u64 = 30_000_000_000;
 
 impl Registry {
     /// Whether at least one unused render entry holds unpublished QIDs that
@@ -382,7 +452,7 @@ impl Registry {
                     continue;
                 }
                 if owner.is_none() {
-                    let entry = self.render.entries[slot].take();
+                    let entry = self.render.take_entry(slot);
                     if let Some(entry) = entry.as_ref() {
                         for id in entry.reservation.ids {
                             self.qids.cancel_unpublished(id)?;
@@ -536,7 +606,7 @@ impl Registry {
                     continue;
                 }
                 if !keep_installed {
-                    let entry = self.render.entries[slot].take();
+                    let entry = self.render.take_entry(slot);
                     if let Some(entry) = entry.as_ref() {
                         for id in entry.reservation.ids {
                             self.qids.cancel_unpublished(id)?;
@@ -638,6 +708,7 @@ impl Registry {
 
     fn build_render_ids(&mut self, slot: u8, owner: u64) -> Result {
         {
+            let dependencies_scratch = crate::g17::queue::render::Dependencies::new()?;
             let identity = self.identities.reserve(2)?.start;
             let tiling = self.qids.reserve(identity, DataMaster::Tiling, None)?;
             let fragment = match self.qids.reserve(identity + 1, DataMaster::Fragment, None) {
@@ -647,7 +718,7 @@ impl Registry {
                     return Err(error);
                 }
             };
-            self.render.entries[usize::from(slot)] = Some(Entry {
+            self.render.insert_entry(usize::from(slot), Entry {
                 reservation: Reservation {
                     slot,
                     ids: [tiling, fragment],
@@ -663,8 +734,11 @@ impl Registry {
                 pending_owner_closed: false,
                 borrowed_active: false,
                 borrowed_dependencies: None,
+                dependencies_scratch: Some(dependencies_scratch),
+                borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
+                event_noted_ns: 0,
                 missed_event: false,
                 closed: false,
                 pending_error: None,
@@ -907,6 +981,10 @@ impl crate::g17::queue::render::Host for Host<'_> {
     fn generation(&self) -> u64 {
         self.firmware.recovery.generation()
     }
+    fn with_render_lock(&self, f: impl FnOnce()) {
+        let _render = self.firmware.port.render_lock();
+        f();
+    }
     fn epoch(&self) -> Result<(u64, u32)> {
         Ok((
             self.firmware.recovery.generation(),
@@ -1009,6 +1087,26 @@ impl crate::g17::queue::render::Host for Host<'_> {
             .init
             .publish_work_pair(priority, fragment, tiling, true, commit, late_tiling)
     }
+    fn advance_host_only_pair(
+        &mut self,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
+        commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        if !self.firmware.init.is_m5() || self.m5_registration.is_some() {
+            return Err(EINVAL);
+        }
+        let cursors = self.room_cursors(priority);
+        self.firmware.advance_m5_render_pair(
+            priority,
+            &[copy_slot(fragment), copy_slot(tiling)],
+            previous_published,
+            commit,
+            cursors,
+        )
+    }
     fn publish_configuration_pair(
         &mut self,
         priority: u8,
@@ -1075,8 +1173,24 @@ impl crate::g17::queue::render::Host for Host<'_> {
         }
         result
     }
+    fn finish_host_only_pair(&mut self) -> Result {
+        self.release_registration();
+        if !self.firmware.init.is_m5() {
+            return Err(EINVAL);
+        }
+        if let Err(error) = self.firmware.init.note_m5_submission_history(2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        Ok(())
+    }
     fn note_submission(&mut self) -> Result {
         self.firmware.note_submission()
+    }
+    fn note_render_sustained(&mut self, slot: u8, sustained: bool) {
+        self.firmware
+            .queues
+            .admission
+            .set_render_sustained(slot, sustained);
     }
     fn complete_render(
         &mut self,
@@ -1092,9 +1206,20 @@ impl crate::g17::queue::render::Host for Host<'_> {
         // reuses it. On an otherwise idle device the release is cheaper than
         // reusing a registration that went idle, so it is sent at once.
         // The pair retiring here is lent out of its entry meanwhile.
-        let linger = queues.render.entries.iter().flatten().any(|entry| {
-            entry.pair.as_ref().is_some_and(|pair| pair.published_in_flight())
-        });
+        let mut linger = false;
+        let mut mask = queues.render.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if queues.render.entries[slot]
+                .as_ref()
+                .and_then(|entry| entry.pair.as_ref())
+                .is_some_and(|pair| pair.published_in_flight())
+            {
+                linger = true;
+                break;
+            }
+        }
         let next = queues.render.pools.completed(pool_id, generation, linger)?;
         queues.buffers.can_release(buffer_id)?;
         if let Some(owners) = owners {
@@ -1334,9 +1459,87 @@ impl crate::g17::Firmware {
             }
         }
     }
+
 }
 
 impl Registry {
+    pub(in crate::g17) fn retire_for_cold_boot(&mut self) {
+        for slot in 0..self.render.entries.len() {
+            let Some(mut entry) = self.render.entries[slot].take() else {
+                continue;
+            };
+            if let Some(mut pair) = entry.pair.take() {
+                let ids = pair.kick_ids();
+                let buffer = pair.buffer_id();
+                pair.retire_for_cold_boot();
+                for id in ids {
+                    let _ = self.qids.release(id);
+                }
+                let _ = self.buffers.unreserve_owner(buffer);
+                drop(pair);
+            }
+            if let Some(mut parked) = entry.parked.take() {
+                let ids = parked.kick_ids();
+                parked.retire_for_cold_boot();
+                for id in ids {
+                    let _ = self.qids.release(id);
+                }
+                drop(parked);
+            }
+            for id in entry.reservation.ids {
+                let _ = self.qids.release(id);
+            }
+            if entry.reservation.buffer.0 != 0 {
+                let _ = self.buffers.unreserve_owner(entry.reservation.buffer.0);
+            }
+            drop(entry);
+        }
+        let kept = core::mem::replace(&mut self.render.kept_pairs, KVec::new());
+        for mut parked in kept {
+            let ids = parked.kick_ids();
+            parked.retire_for_cold_boot();
+            for id in ids {
+                let _ = self.qids.release(id);
+            }
+            drop(parked);
+        }
+        let _kept_graphs = core::mem::replace(&mut self.render.kept_graphs, KVec::new());
+        let _retired = core::mem::replace(&mut self.render.retired, KVec::new());
+        self.render.pools.abandon_for_cold_boot();
+        self.render.grow.abandon_for_cold_boot();
+        for slot in 0..self.compute.len() {
+            let Some(mut entry) = self.compute[slot].take() else {
+                continue;
+            };
+            let id = entry.reservation.id;
+            if let Some(mut queue) = entry.queue.take() {
+                queue.retire_for_cold_boot();
+                drop(queue);
+            }
+            let _ = self.qids.release(id);
+            drop(entry);
+        }
+        if let Err(error) = self.qids.reset_to_probe() {
+            pr_err!("Failed to reset GPU queue IDs for a firmware reboot: {:?}\n", error);
+        }
+        self.buffers.reset_to_probe();
+        self.render.next_pm_generation = 1;
+        self.admission.reset_occupancy_after_cold_boot();
+        self.teardown.abandon_for_cold_boot();
+        self.observations.clear();
+        self.completion_cursor = 0;
+        for word in self.completion_seen.iter_mut() {
+            *word = 0;
+        }
+        // The prepared compute aperture and scheduler (`prepared_shared`, `prepared_scheduler`) are
+        // not firmware state until installed: the rebuilt init data installs them as before.
+        self.replay_outer_wait = None;
+        self.replay_consumer_wait = None;
+        self.sync_render_holds();
+        self.note_build_room();
+    }
+
+
     pub(in crate::g17) fn render_oldest_spared(&self, qid: u8) -> Option<bool> {
         self.render
             .entries
@@ -1571,23 +1774,70 @@ impl Registry {
     }
 
     pub(in crate::g17) fn render_in_flight(&self) -> bool {
-        self.render.entries.iter().flatten().any(|entry| {
-            entry.pair.as_ref().map_or(
+        let mut mask = self.render.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(entry) = self.render.entries[slot].as_ref() else {
+                continue;
+            };
+            if entry.pair.as_ref().map_or(
                 (entry.preparing.is_some() || entry.growing) && entry.borrowed_active,
                 |pair| pair.published_in_flight(),
-            )
-        })
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+    /// A pair of `owner` other than `slot` holds a render that has not retired, or one parked
+    /// for replay, resident or lent out: a render published on `slot` can then wait for it
+    /// through a compute command or an attachment overlap.
+    pub(in crate::g17) fn sibling_render_in_flight(&self, slot: u8, owner: u64) -> bool {
+        let mut mask = self.render.populated_mask & !(1u64 << usize::from(slot));
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(entry) = self.render.entries[index].as_ref() else {
+                continue;
+            };
+            if entry.reservation.owner == owner
+                && entry.pair.as_ref().map_or(
+                    (entry.preparing.is_some() || entry.growing)
+                        && (entry.borrowed_active || entry.borrowed_replay.is_some()),
+                    |pair| pair.in_flight(),
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
     pub(in crate::g17) fn retain_render_completions(&mut self, masks: [u64; 2]) -> [u64; 2] {
         let mut matched = [0u64; 2];
-        for entry in self.render.entries.iter_mut().flatten() {
+        let mut mask = self.render.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(entry) = self.render.entries[slot].as_mut() else {
+                continue;
+            };
             let mut hit = false;
-            for id in entry.reservation.ids {
+            let mut frag_hit = false;
+            for (stage, id) in entry.reservation.ids.into_iter().enumerate() {
                 let qid = usize::from(id.qid());
                 let bit = masks[qid / 64] & (1u64 << (qid % 64));
                 entry.event_masks[qid / 64] |= bit;
                 matched[qid / 64] |= bit;
-                hit |= bit != 0;
+                if bit != 0 {
+                    hit = true;
+                    if stage == 1 {
+                        frag_hit = true;
+                    }
+                }
+            }
+            if frag_hit {
+                entry.event_noted_ns = crate::g17::now_ns().max(1);
             }
             // Event passes skip a pair while preparation, growth or an
             // observation has borrowed it. Without a record, a completion
@@ -1600,7 +1850,13 @@ impl Registry {
         matched
     }
     pub(in crate::g17) fn render_needs_rescan(&self) -> bool {
-        self.render.entries.iter().flatten().any(|entry| {
+        let mut mask = self.render.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(entry) = self.render.entries[slot].as_ref() else {
+                continue;
+            };
             // A completion that arrived while the pair was borrowed (`missed_event`) is owed to
             // its borrower, whose return observes the pair or requests an event pass: no
             // rescan waits for it.
@@ -1613,12 +1869,16 @@ impl Registry {
                         && !entry.missed_event,
                     |pair| pair.published_in_flight(),
                 );
-            active
+            if active
                 && (crate::g17::queue::render::completion_noted(
                     entry.reservation.ids.map(kick::Id::qid),
                     entry.event_masks,
                 ) || entry.pair.as_ref().is_some_and(|pair| pair.stamp_waiting()))
-        })
+            {
+                return true;
+            }
+        }
+        false
     }
     pub(in crate::g17) fn defer_render_timeout(
         &mut self,
@@ -1681,7 +1941,7 @@ impl Registry {
             .iter()
             .flatten()
             .filter_map(|entry| entry.pair.as_ref())
-            .find(|pair| pair.contains_packet(packet))
+            .find(|pair| pair.contains_packet(packet) && !pair.retired_held(packet))
             .and_then(|pair| pair.timeout_head());
         let computes = self
             .compute
@@ -1699,9 +1959,78 @@ impl Registry {
             )
         })
     }
+
+    /// Takes the rest of its allowance from the compute command a waiting job's `verdict`
+    /// charges ([`crate::g17::timeout::Verdict::forfeits`]; only compute commands have one),
+    /// given the job's excuse and the command it was first excused behind. Returns that
+    /// command if it lost its allowance here.
+    pub(in crate::g17) fn forfeit_blocker(
+        &self,
+        verdict: &crate::g17::timeout::Verdict,
+        excuse: crate::g17::timeout::Excuse,
+        first: u64,
+    ) -> Option<crate::g17::timeout::Head> {
+        let computes = self
+            .compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .filter_map(|queue| queue.timeout_head());
+        let blocker = verdict.forfeits(excuse, first,
+            Iterator::chain(self.render_timeout_heads(), computes))?;
+        self.compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.forfeit_head(blocker))
+            .then_some(blocker)
+    }
 }
 
 impl RenderState {
+    /// Total active render members of `source` (in `status`'s VM) published on resident render
+    /// pairs in `epoch`. Lent pairs are omitted here.
+    pub(in crate::g17) fn count_render_input_sources(
+        &self,
+        source: &Arc<crate::g17::fence::Submission>,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+    ) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref())
+            .map(|pair| pair.count_input_sources(source, status, epoch))
+            .sum()
+    }
+
+    /// Collects the newest fragment kick and reader hold from every resident render pair that
+    /// holds active members of `source`, returning the total number of matched render members.
+    pub(in crate::g17) fn render_source_dependencies(
+        &mut self,
+        source: &crate::g17::sync_input::Source,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+        consumer: &Context,
+        out: &mut KVec<crate::g17::queue::compute::SourceDependency>,
+    ) -> Result<usize> {
+        let mut total = 0usize;
+        for pair in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref_mut())
+        {
+            if let Some((matched, dep)) =
+                pair.source_dependency_counted(source, status, epoch, consumer)?
+            {
+                out.push(dep, GFP_KERNEL)?;
+                total += matched;
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         writeln!(f, "retired_render_bindings used={} total={}", self.retired.len(), self.retired.capacity())?;
         writeln!(f, "firmware_linked_render_graphs kept={} kept_guilty_pairs={} leaked={}", self.kept_graphs.len(), self.kept_pairs.len(),
@@ -1738,6 +2067,83 @@ impl Registry {
             let views = entry.parked.as_mut()?.take_closed_views();
             views.iter().any(Option::is_some).then_some(views)
         })
+    }
+
+    /// Gives back the USC backing of a render pool that no render has used for
+    /// [`RENDER_POOL_IDLE_NS`], with the checks of [`Self::reclaim_idle_render_pools`]: its
+    /// final free-list release consumed, its owner and every entry sharing it idle. That path
+    /// runs only under capacity pressure, so with memory to spare every client that ever
+    /// rendered kept its whole pool. The next render re-arms the same pool, as after pressure
+    /// reclaim.
+    ///
+    /// The wait is keyed on the pool, not the slot: it restarts when the pool is re-armed or a
+    /// render is published on any pair sharing it or its owner. It only advances on
+    /// housekeeping passes, which any render on the device runs; this asks for no wake of its
+    /// own, so a device that renders nothing at all keeps its pools until it renders again.
+    pub(in crate::g17) fn vacate_idle_render_pools(
+        &mut self,
+        init: &crate::g17::initdata::InitData,
+        now: u64,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
+        let render = &mut self.render;
+        render.pools.observe(init)?;
+        for slot in 0..render.entries.len() {
+            let Some(entry) = render.entries[slot].as_ref() else {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            };
+            let Some(pool) = entry.pool.as_ref() else {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            };
+            if pool.vacant()
+                || !render.pools.released(u32::from(pool.id()), pool.control_va())
+                || self.admission.owner_active(entry.reservation.owner)
+            {
+                render.pool_idle[slot] = (0, 0, 0);
+                continue;
+            }
+            let mut idle = true;
+            let mut published = 0u64;
+            for other in render.entries.iter().flatten().filter(|other| {
+                other.reservation.owner == entry.reservation.owner
+                    || other.pool.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, pool))
+            }) {
+                if other.constructing || other.growing || other.preparing.is_some()
+                    || other.pending_error.is_some() || other.pending_timeout {
+                    idle = false;
+                    break;
+                }
+                if let Some(pair) = other.pair.as_ref() {
+                    published = published.wrapping_add(pair.published_ordinal());
+                    if !pair.idle_for_context(pair.context())? {
+                        idle = false;
+                        break;
+                    }
+                }
+            }
+            let epoch = pool.epoch();
+            let (since, seen_epoch, seen_published) = render.pool_idle[slot];
+            // A re-arm or a render published since the last pass restarts the wait.
+            if !idle || since == 0 || seen_epoch != epoch || seen_published != published {
+                render.pool_idle[slot] = if idle {
+                    (now.max(1), epoch, published)
+                } else {
+                    (0, 0, 0)
+                };
+                continue;
+            }
+            if now.saturating_sub(since) < RENDER_POOL_IDLE_NS || !deferred.render_backing_room() {
+                continue;
+            }
+            // A claimed pool keeps its backing and is looked at again on the next pass.
+            if let Some(backing) = pool.vacate() {
+                deferred.defer_render_backing(backing);
+                render.pool_idle[slot] = (0, 0, 0);
+            }
+        }
+        Ok(())
     }
 
     /// Give idle private backing to another ready client under capacity pressure.

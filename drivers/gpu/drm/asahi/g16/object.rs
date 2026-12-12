@@ -20,6 +20,7 @@
 //! reboot; private NC arenas can unmap after full retirement and distinct displacement.
 
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::{
     new_mutex,
@@ -53,10 +54,13 @@ pub(crate) enum Class {
     /// teardown, so its owner is never dropped. A kernel GPU task lower alias stays uncached, as
     /// macOS maps its work items for the GPU; host stores to such an object are cleaned to the
     /// point of coherency for it ([`FwObject::write`]). Host readback of any firmware- or
-    /// GPU-written field inside a `FwCoherent` record (such as 26B123 compute `work_ticks`) must
-    /// call [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because
-    /// prior host stores were already cleaned to PoC before publication and no host store occurs
-    /// while in flight, clean+invalidate never overwrites firmware/GPU writes.
+    /// GPU-written field inside a `FwCoherent` record (such as the compute `fw_stamp`) must call
+    /// [`FwObject::sync_for_cpu`] first to clean+invalidate the CPU lines to PoC; because prior
+    /// host stores were already cleaned to PoC before publication and no host store occurs while
+    /// in flight, clean+invalidate never overwrites firmware/GPU writes. It does not reach the
+    /// ASC's own cache: a field the firmware stored can stay there, invisible to the host, until
+    /// the ASC evicts the line, so nothing the host must see promptly may live only here (26B123
+    /// compute ticks, #5487).
     FwCoherent,
     /// Firmware device mapping.
     #[allow(dead_code)]
@@ -184,7 +188,8 @@ impl FwObject {
 
     /// Invalidates CPU cache lines covering `len` bytes at `offset` when this object uses a
     /// cacheable host mapping (`Class::FwCoherent`), ensuring subsequent CPU reads observe
-    /// firmware- or GPU-written words (e.g. 26B123 compute `work_ticks`) after publication.
+    /// firmware- or GPU-written words that reached memory (e.g. the compute `fw_stamp`) after
+    /// publication. Words still held in the ASC's cache stay invisible (`Class::FwCoherent`).
     pub(crate) fn sync_for_cpu(&self, offset: usize, len: usize) -> Result {
         let p = self.ptr(offset, len)?;
         if self.cached_cpu {
@@ -394,8 +399,11 @@ pub(crate) struct Factory {
     uat: Arc<mmu::Uat>,
     window: Arc<Mutex<uat::Window>>,
     firmware: core::ops::Range<u64>,
+    fw_va_used: Arc<AtomicU64>,
     render_cmds: Arc<super::resources::RenderCmds>,
     compute_cmds: Arc<super::resources::ComputeCmds>,
+    render_uma_pool: Arc<super::resources::RenderUmaPool>,
+    pb_record_pool: Arc<super::resources::PbRecordPool>,
 }
 
 impl Factory {
@@ -418,7 +426,16 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            fw_va_bytes: 0,
+            fw_va_used: self.fw_va_used.clone(),
+            charges: KVec::new(),
         }
+    }
+
+    /// Initializes a private [`Objects`] set directly into `dst` so large callers never stage it
+    /// on the kernel stack.
+    pub(crate) fn objects_into(&self, vm: &mmu::Vm, dst: &mut core::mem::MaybeUninit<Objects>) {
+        dst.write(self.objects(vm));
     }
 
     /// Allocates firmware-only and context-0 lower-alias objects with no client VM binding.
@@ -441,6 +458,9 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            fw_va_bytes: 0,
+            fw_va_used: self.fw_va_used.clone(),
+            charges: KVec::new(),
         }
     }
 
@@ -466,6 +486,9 @@ impl Factory {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            fw_va_bytes: 0,
+            fw_va_used: self.fw_va_used.clone(),
+            charges: KVec::new(),
         }
     }
 
@@ -488,6 +511,29 @@ impl Factory {
     /// VM's [`super::slots::ComputeSlot`] bound to hardware unit `k`.
     pub(crate) fn compute_cmds(&self, k: usize) -> Result<super::slots::UnitCmds> {
         self.compute_cmds.get(self, k)
+    }
+
+    pub(crate) fn render_uma_pool(&self) -> &Arc<super::resources::RenderUmaPool> {
+        &self.render_uma_pool
+    }
+
+    pub(crate) fn pb_record_pool(&self) -> &Arc<super::resources::PbRecordPool> {
+        &self.pb_record_pool
+    }
+
+    /// Unallocated bytes remaining in the private [`hw::va::FW_ALLOC`] firmware aperture.
+    pub(crate) fn fw_va_remaining(&self) -> u64 {
+        let total = self.firmware.end.saturating_sub(self.firmware.start);
+        total.saturating_sub(self.fw_va_used.load(Ordering::Relaxed))
+    }
+
+    /// The device-lifetime UMA manager records of hardware compute UMA slot `k`, shared by every
+    /// VM whose shared compute UMA uses slot `k`.
+    pub(crate) fn compute_uma_records(
+        &self,
+        k: usize,
+    ) -> Result<[Arc<FwObject>; super::slots::UMA_RECORDS]> {
+        self.compute_cmds.uma_records(self, k)
     }
 }
 
@@ -517,6 +563,21 @@ pub(crate) struct Objects {
     error: Option<Error>,
     /// Host-window pages backed by objects.
     pages: usize,
+    /// Private `FW_ALLOC` VA bytes (including guard pages) currently owned by this arena.
+    fw_va_bytes: u64,
+    /// Device-wide private `FW_ALLOC` VA bytes across all live private arenas.
+    fw_va_used: Arc<AtomicU64>,
+    /// The charges of private objects sized by the VM's client, held as long as their backing.
+    charges: KVec<crate::memacct::Charge>,
+}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        if self.fw_va_bytes != 0 {
+            self.fw_va_used
+                .fetch_sub(self.fw_va_bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Objects {
@@ -539,6 +600,9 @@ impl Objects {
             mappings: KVec::new(),
             error: None,
             pages: 0,
+            fw_va_bytes: 0,
+            fw_va_used: Arc::new(AtomicU64::new(0), GFP_KERNEL)?,
+            charges: KVec::new(),
         })
     }
 
@@ -547,6 +611,8 @@ impl Objects {
         &mut self,
         render_cmds: Arc<super::resources::RenderCmds>,
         compute_cmds: Arc<super::resources::ComputeCmds>,
+        render_uma_pool: Arc<super::resources::RenderUmaPool>,
+        pb_record_pool: Arc<super::resources::PbRecordPool>,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -554,8 +620,11 @@ impl Objects {
             uat: self.uat.clone(),
             window: self.window.clone(),
             firmware: self.fw_next..hw::va::FW_ALLOC.end,
+            fw_va_used: self.fw_va_used.clone(),
             render_cmds,
             compute_cmds,
+            render_uma_pool,
+            pb_record_pool,
         }
     }
 
@@ -567,6 +636,7 @@ impl Objects {
         self.alloc_private_in(req, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn alloc_dynamic_client(&mut self, size: usize) -> Result<Arc<FwObject>> {
         self.alloc_private_in(
             Request {
@@ -580,6 +650,46 @@ impl Objects {
             },
             Some(hw::client::DYNAMIC),
         )
+    }
+
+    /// Maps an existing uncached firmware object into this arena's user VM at fixed `gva` inside
+    /// [`hw::client::DYNAMIC`] with a trailing guard page.
+    ///
+    /// Used by [`super::pools::PbEpoch`] to alias a persistent context-0 `Class::Shared` PB page
+    /// list at its record set's immutable `pages_gpu` address while the epoch owns the record set;
+    /// dropping this `Objects` unmaps the client alias before the record lease can be recycled.
+    pub(crate) fn map_client_at(&mut self, object: &Arc<FwObject>, gva: u64) -> Result {
+        if object.cached_cpu || object.offset != 0 {
+            return Err(EINVAL);
+        }
+        let bytes = object.bytes;
+        if bytes == 0 || bytes & (hw::PAGE as usize - 1) != 0 || gva & (hw::PAGE - 1) != 0 {
+            return Err(EINVAL);
+        }
+        let end = gva
+            .checked_add(bytes as u64)
+            .and_then(|end| end.checked_add(hw::PAGE))
+            .ok_or(EOVERFLOW)?;
+        if gva < hw::client::DYNAMIC.start || end > hw::client::DYNAMIC.end {
+            return Err(EINVAL);
+        }
+        let vm = self
+            .private
+            .as_ref()
+            .and_then(|private| private.vm.as_ref())
+            .ok_or(EINVAL)?
+            .clone();
+        self.mappings.reserve(1, GFP_KERNEL)?;
+        let mapping = vm.map_at(
+            gva,
+            bytes,
+            &object.gem(),
+            mmu::Prot::from_pte(pte::LEAF_NC),
+            true,
+        )?;
+        let _ = self.mappings.push_within_capacity(mapping);
+        wmb();
+        Ok(())
     }
 
     fn alloc_private_in(
@@ -628,8 +738,25 @@ impl Objects {
         // A firmware-cached record needs a cacheable host view of the same pages (the host and
         // firmware caches are coherent, as for G13-G15 private objects); every other private
         // class keeps its write-combined view.
+        // A client VM's arena is client memory: admitted against, and counted for, its client
+        // instead of the device's kernel total.
+        let client = self
+            .private
+            .as_ref()
+            .and_then(|private| private.vm.as_ref())
+            .and_then(|vm| vm.memory_client());
+        let charge = match client {
+            Some(client) => {
+                self.charges.reserve(1, GFP_KERNEL)?;
+                let commit = crate::memacct::LEDGER.admit(client, bytes as u64)?;
+                Some(crate::memacct::Charge::user(commit, None))
+            }
+            None => None,
+        };
         let mut backing = if req.class == Class::FwCoherent {
             gem::new_kernel_object(&self.dev, bytes)?
+        } else if charge.is_some() {
+            gem::new_kernel_object_wc_user_charged(&self.dev, bytes)?
         } else {
             gem::new_kernel_object_wc(&self.dev, bytes)?
         };
@@ -743,7 +870,17 @@ impl Objects {
             cached_cpu,
         }));
         let _ = self.retained.push_within_capacity(object.clone());
+        // Held only once nothing can fail any more: an earlier error frees the backing, and a
+        // held charge left behind in a container that lives on would count memory that is gone.
+        // `charges` has room reserved; a charge that could not be kept uncharges on drop.
+        if let Some(charge) = charge {
+            charge.set_held(true);
+            let _ = self.charges.push_within_capacity(charge);
+        }
         self.pages += bytes / hw::PAGE as usize;
+        let fw_span = bytes as u64 + hw::PAGE;
+        self.fw_va_bytes += fw_span;
+        self.fw_va_used.fetch_add(fw_span, Ordering::Relaxed);
         Ok(object)
     }
 

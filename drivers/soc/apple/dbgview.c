@@ -6,7 +6,8 @@
  *
  *  - apple,aic-timebase: the timebase aperture of the interrupt controller
  *  - apple,debug-dock: the debug dock connection status register
- *  - apple,t6000-dwi, apple,t6041-dwi, apple,t8112-dwi, apple,t8140-dwi:
+ *  - apple,t6000-dwi, apple,t6030-dwi, apple,t6031-dwi, apple,t6041-dwi,
+ *    apple,t8112-dwi, apple,t8122-dwi, apple,t8132-dwi, apple,t8140-dwi:
  *    the DWI serial backlight interface. The panel backlight of these
  *    machines is driven by the display coprocessor and does not use DWI, so
  *    these registers only hold their boot state
@@ -200,12 +201,24 @@ static const struct of_device_id dbgview_of_match[] = {
 	{ .compatible = "apple,aic-timebase" },
 	{ .compatible = "apple,debug-dock" },
 	{ .compatible = "apple,t6000-dwi" },
+	{ .compatible = "apple,t6030-dwi" },
+	{ .compatible = "apple,t6031-dwi" },
 	{ .compatible = "apple,t6041-dwi" },
 	{ .compatible = "apple,t8112-dwi" },
+	{ .compatible = "apple,t8122-dwi" },
+	{ .compatible = "apple,t8132-dwi" },
 	{ .compatible = "apple,t8140-dwi" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, dbgview_of_match);
+
+#if IS_ENABLED(CONFIG_APPLE_DBGVIEW_KUNIT_TEST)
+const struct of_device_id *dbgview_test_of_match(void)
+{
+	return dbgview_of_match;
+}
+EXPORT_SYMBOL_IF_KUNIT(dbgview_test_of_match);
+#endif
 
 static struct platform_driver dbgview_driver = {
 	.driver = {

@@ -8,9 +8,12 @@
 
 #include "ane_h16_boot.h"
 #include "ane_h16_program.h"
+#include "ane_h16_tasks.h"
 
 #include "ane_h16_hwx_test_fixture.h"
 #include "ane_h16_add128_fixture.h"
+#include "ane_h14_add_fixture.h"
+#include "ane_h14_chain_fixture.h"
 #include "ane_h17_mobilenet_fixture.h"
 
 #define FW_IPC_DVA 0x100003d0000ULL
@@ -34,6 +37,8 @@ enum fw_mode {
 	FW_REPORT_LATE,
 	/* Reports and the clock are driven by the test under the session mutex. */
 	FW_REPORT_PIPELINE,
+	/* IPC_ENDPOINT_SET2 answered with a nonzero status. */
+	FW_ENDPOINT_NAK,
 };
 
 /* A synchronous fake firmware that answers on each doorbell. */
@@ -76,6 +81,8 @@ struct prog_fw {
 	u64 last_sync_dva;
 	/* The EXECUTE failure trace lines, by step. */
 	u64 fail_step, fail_flags, fail_reports, fail_state, fail_other;
+	/* The reply header and ID words logged for a refused LOAD. */
+	u64 load_reply, load_reply_id;
 	/* EXECUTE of a program or process this firmware never created fails. */
 	bool strict;
 	unsigned int replay_failed;
@@ -301,6 +308,13 @@ static void fw_command(struct prog_fw *f, unsigned int ch)
 		f->exec_length = min_t(size_t, length, sizeof(f->exec));
 		memcpy(f->exec, cmd, f->exec_length);
 		break;
+	case ANE_H16_MCACHE_SIZE_GET:
+		put_unaligned_le32(0x300000, cmd + 8);
+		break;
+	case ANE_H16_IPC_ENDPOINT_SET2:
+		if (f->mode == FW_ENDPOINT_NAK)
+			put_unaligned_le16(1, cmd + 6);
+		break;
 	}
 	put_unaligned_le64(length, slot + 8);
 	put_unaligned_le64(0, slot + 16);
@@ -469,6 +483,9 @@ static void fw_log(void *ctx, const char *item, u64 a, u64 b)
 		f->fail_other = a;
 	} else if (!strcmp(item, "PROGRAM REPLAY FAILED")) {
 		f->replay_failed++;
+	} else if (!strcmp(item, "LOAD reply header, ID")) {
+		f->load_reply = a;
+		f->load_reply_id = b;
 	}
 }
 
@@ -545,7 +562,8 @@ static struct prog_fw *fw_create_family(struct kunit *test, unsigned int family)
 	f->test = test;
 	init_waitqueue_head(&f->pipeline_wake);
 	f->soc.chip_family = family;
-	f->soc.hwx_subtype = family == 17 ? ANE_HWX_SUBTYPE_H17 : ANE_HWX_SUBTYPE_H16;
+	f->soc.hwx_subtype = family == 17 ? ANE_HWX_SUBTYPE_H17 :
+			     family == 14 ? ANE_HWX_SUBTYPE_H14 : ANE_HWX_SUBTYPE_H16;
 	f->soc.doorbell = 0x1884000;
 	f->soc.irq_status = 0x188c000;
 	f->soc.irq_ack = 0x1890000;
@@ -961,6 +979,323 @@ static void program_add128_hwx_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
 }
 
+/* The H14 add program and the sections h16-sections.py builds for it. */
+static struct ane_h16_hwx_snapshot *h14_add(struct kunit *test, const void *aux[],
+					    size_t aux_size[])
+{
+	struct ane_h16_hwx_snapshot *snapshot;
+	u8 *hwx;
+
+	hwx = sparse_bytes(test, h14_add_hwx_runs, ARRAY_SIZE(h14_add_hwx_runs),
+			   H14_ADD_HWX_SIZE);
+	aux[0] = sparse_bytes(test, h14_add_generic_runs, ARRAY_SIZE(h14_add_generic_runs),
+			      H14_ADD_GENERIC_SIZE);
+	aux[1] = sparse_bytes(test, h14_add_operation_runs,
+			      ARRAY_SIZE(h14_add_operation_runs), H14_ADD_OPERATION_SIZE);
+	aux[2] = sparse_bytes(test, h14_add_procedure_runs,
+			      ARRAY_SIZE(h14_add_procedure_runs), H14_ADD_PROCEDURE_SIZE);
+	aux[3] = sparse_bytes(test, h14_add_properties_runs,
+			      ARRAY_SIZE(h14_add_properties_runs), H14_ADD_PROPERTIES_SIZE);
+	aux_size[0] = H14_ADD_GENERIC_SIZE;
+	aux_size[1] = H14_ADD_OPERATION_SIZE;
+	aux_size[2] = H14_ADD_PROCEDURE_SIZE;
+	aux_size[3] = H14_ADD_PROPERTIES_SIZE;
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	if (!hwx || !aux[0] || !aux[1] || !aux[2] || !aux[3] || !snapshot ||
+	    ane_h16_hwx_snapshot_create(hwx, H14_ADD_HWX_SIZE, snapshot) ||
+	    kunit_add_action_or_reset(test, snapshot_free, snapshot))
+		return NULL;
+	return snapshot;
+}
+
+/* Check the operation section of @snapshot against its generic section. */
+static int h14_operation(struct kunit *test, const struct ane_h16_hwx_snapshot *snapshot,
+			 const void *const aux[], const size_t aux_size[])
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch;
+	unsigned int count;
+	int ret;
+
+	ret = ane_h16_process_bindings(&snapshot->info, aux[ANE_H16_AUX_GENERIC],
+				       aux_size[ANE_H16_AUX_GENERIC], bindings, &count,
+				       &scratch);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	if (ret)
+		return ret;
+	return ane_h16_operation_validate(snapshot, &snapshot->info, aux[ANE_H16_AUX_OPERATION],
+					  aux_size[ANE_H16_AUX_OPERATION], bindings, count,
+					  &scratch);
+}
+
+/*
+ * The H14 container: a 0x890-byte descriptor whose BAR slot table names
+ * every region, eight-word task headers, segments a, b (inputs) then y
+ * (output). Slot 1 is the __TEXT/__const coefficients, slot 4 the first
+ * input, slot 5 the output and slot 6 the second input; slot 3 is empty
+ * without a scratch. A descriptor whose output slot is empty is refused.
+ * The operation section binds those slots, the H14 DMA bound admits the
+ * task, and the program loads and runs on the fake firmware: EXECUTE names
+ * a = 5, b = 6 and y = 4, and only y is device-writable. With the output
+ * base one 64-byte line in, LOAD stops before anything is mapped.
+ */
+static void program_h14_add_hwx_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 14);
+	static const u32 ids[3] = { 5, 6, 4 }, classes[3] = { 0, 0, 1 };
+	struct ane_h16_hwx_snapshot *snapshot, bad = {}, *moved;
+	struct ane_h16_program *p = NULL;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	const struct ane_h16_hwx *info;
+	const u8 *descriptor;
+	unsigned int i;
+	u8 *copy;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	snapshot = h14_add(test, aux, aux_size);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_MEMEQ(test, snapshot->digest, h14_add_hwx_sha256, SHA256_DIGEST_SIZE);
+	info = &snapshot->info;
+	KUNIT_EXPECT_EQ(test, info->subtype, ANE_HWX_SUBTYPE_H14);
+	KUNIT_EXPECT_EQ(test, info->task_header_words, 8);
+	KUNIT_EXPECT_TRUE(test, info->slot_table);
+	KUNIT_EXPECT_EQ(test, info->tasks, 1);
+	KUNIT_EXPECT_EQ(test, info->kernel.size, 0);
+	KUNIT_EXPECT_EQ(test, info->scratch.size, 0);
+	KUNIT_ASSERT_EQ(test, info->surface_count, 3);
+	KUNIT_EXPECT_EQ(test, info->surfaces[2].direction, 2);
+	descriptor = (const u8 *)snapshot->bytes + info->program_offset;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 0), info->text.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 1), info->constants.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 2), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 3), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 4),
+			info->surfaces[0].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 5),
+			info->surfaces[2].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 6),
+			info->surfaces[1].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 7), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, ANE_HWX_BAR_SLOTS), 0);
+
+	copy = kunit_kmalloc(test, H14_ADD_HWX_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	memcpy(copy, snapshot->bytes, H14_ADD_HWX_SIZE);
+	memset(copy + info->program_offset + 0x60, 0, 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_snapshot_create(copy, H14_ADD_HWX_SIZE, &bad), -ENOEXEC);
+
+	/* The output's BAR record is the task's last: [lo, hi] of 0x1508. */
+	memcpy(copy, snapshot->bytes, H14_ADD_HWX_SIZE);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(copy + info->text.offset + info->text.size - 12),
+			0x22808542);
+	put_unaligned_le32(64, copy + info->text.offset + info->text.size - 8);
+	moved = kunit_kzalloc(test, sizeof(*moved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, moved);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(copy, H14_ADD_HWX_SIZE, moved), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, moved), 0);
+	KUNIT_EXPECT_EQ(test, h14_operation(test, moved, aux, aux_size), -ENOEXEC);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, moved, aux, aux_size, &p), -ENOEXEC);
+	KUNIT_EXPECT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, f->maps, 0);
+	KUNIT_EXPECT_NULL(test, memchr_inv(f->load, 0, sizeof(f->load)));
+
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->hwx.surface_count, 3);
+	KUNIT_EXPECT_EQ(test, f->writable_maps, 1);
+	for (i = 0; i < 2; i++)
+		KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x28), 3);
+	for (i = 0; i < 3; i++) {
+		const u8 *d = f->exec + 0x60 + i * 0x30;
+
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(d + 4), ids[i]);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(d + 8), classes[i]);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(d + 0x18), p->surfaces[i]->dva);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le64(d + 0x20), SZ_32K);
+	}
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+}
+
+/*
+ * A two-layer H14 linked convolution: its kernel-DMA records name slot 1
+ * (the __TEXT/__const coefficients) and the layers meet in the __DATA
+ * scratch (slot 3), beside which __TEXT keeps flags 0. The validator takes
+ * both slots from the descriptor's table, and the operation section binds
+ * slot 1 to the kernel resource: the program has no __KERN_0, and LOAD slot
+ * 1 carries those constants. Any other tag on slot 1 is refused. The two
+ * tasks pass the H14 DMA bound, and the program loads and runs on the fake
+ * firmware with the scratch in private memory.
+ */
+static void program_h14_chain_hwx_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 14);
+	struct ane_h16_program *p = NULL;
+	struct ane_h16_hwx_snapshot *snapshot;
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	const struct ane_h16_hwx *info;
+	const u8 *descriptor, *o;
+	unsigned int i, refs;
+	u8 *hwx, *op;
+
+	hwx = sparse_bytes(test, h14_chain_hwx_runs, ARRAY_SIZE(h14_chain_hwx_runs),
+			   H14_CHAIN_HWX_SIZE);
+	aux[0] = sparse_bytes(test, h14_chain_generic_runs,
+			      ARRAY_SIZE(h14_chain_generic_runs), H14_CHAIN_GENERIC_SIZE);
+	aux[1] = sparse_bytes(test, h14_chain_operation_runs,
+			      ARRAY_SIZE(h14_chain_operation_runs), H14_CHAIN_OPERATION_SIZE);
+	aux[2] = sparse_bytes(test, h14_chain_procedure_runs,
+			      ARRAY_SIZE(h14_chain_procedure_runs), H14_CHAIN_PROCEDURE_SIZE);
+	aux[3] = sparse_bytes(test, h14_chain_properties_runs,
+			      ARRAY_SIZE(h14_chain_properties_runs), H14_CHAIN_PROPERTIES_SIZE);
+	aux_size[0] = H14_CHAIN_GENERIC_SIZE;
+	aux_size[1] = H14_CHAIN_OPERATION_SIZE;
+	aux_size[2] = H14_CHAIN_PROCEDURE_SIZE;
+	aux_size[3] = H14_CHAIN_PROPERTIES_SIZE;
+	snapshot = kunit_kzalloc(test, sizeof(*snapshot), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, hwx && aux[0] && aux[1] && aux[2] && aux[3] && snapshot);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, H14_CHAIN_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_MEMEQ(test, snapshot->digest, h14_chain_hwx_sha256, SHA256_DIGEST_SIZE);
+	info = &snapshot->info;
+	KUNIT_EXPECT_EQ(test, info->tasks, 2);
+	KUNIT_EXPECT_EQ(test, info->kernel.size, 0);
+	KUNIT_ASSERT_NE(test, info->scratch.size, 0);
+	KUNIT_ASSERT_EQ(test, info->surface_count, 2);
+	KUNIT_EXPECT_EQ(test, info->surfaces[1].direction, 2);
+	descriptor = (const u8 *)snapshot->bytes + info->program_offset;
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 1), info->constants.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 3), info->scratch.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 4),
+			info->surfaces[0].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 5),
+			info->surfaces[1].section.vm);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_slot_base(info, descriptor, 6), 0);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), 0);
+	/* The first operation record binds slot 1 to the kernel resource. */
+	o = aux[ANE_H16_AUX_OPERATION];
+	refs = get_unaligned_le32(o + 4 + 8);
+	for (i = 0; i < refs; i++)
+		if (get_unaligned_le32(o + 4 + 0xc + i * 8) == 1)
+			break;
+	KUNIT_ASSERT_LT(test, i, refs);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(o + 4 + 0x10 + i * 8),
+			ANE_H16_RESOURCE_KERNEL);
+	op = kunit_kmalloc(test, aux_size[1], GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, op);
+	memcpy(op, o, aux_size[1]);
+	put_unaligned_le32(ANE_H16_RESOURCE_TEXT, op + 4 + 0x10 + i * 8);
+	aux[1] = op;
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -ENOEXEC);
+
+	aux[1] = o;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+}
+
+/*
+ * The H14 program is refused where it does not fit: on an H16 session, with
+ * an operation section that binds slot 4 to the second input, with a BAR
+ * record that names a slot no region binds, with a slot table entry that
+ * names the wrong region, with a foreign trailer BAR, with a register
+ * outside the H14 image, and as an H16 object.
+ */
+static void program_h14_add_refused_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_hwx_snapshot *snapshot;
+	struct ane_h16_program *p = NULL;
+	struct ane_h16_hwx *info = kunit_kzalloc(test, sizeof(*info), GFP_KERNEL);
+	const void *aux[ANE_H16_AUX_COUNT];
+	size_t aux_size[ANE_H16_AUX_COUNT];
+	u8 *op, *hwx;
+	size_t text, desc;
+	u32 word;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	snapshot = h14_add(test, aux, aux_size);
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_load(&f->s, snapshot, aux, aux_size, &p),
+			-ENOEXEC);
+	KUNIT_EXPECT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, f->maps, 0);
+
+	/* The operation record pairs from +0x10: slot 4 -> ID 5, swapped to 6. */
+	op = kunit_kmalloc(test, aux_size[1], GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, op);
+	memcpy(op, aux[1], aux_size[1]);
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(op + 4 + 0xc), 4);
+	put_unaligned_le32(6, op + 4 + 0x10);
+	aux[1] = op;
+	KUNIT_EXPECT_EQ(test, h14_operation(test, snapshot, aux, aux_size), -ENOEXEC);
+
+	hwx = kunit_kmalloc(test, snapshot->size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	memcpy(hwx, snapshot->bytes, snapshot->size);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	text = info->text.offset;
+	desc = info->program_offset;
+	/* The task's last record is the slot 5 BAR record; name slot 7 instead. */
+	KUNIT_ASSERT_EQ(test, get_unaligned_le32(hwx + text + info->text.size - 12),
+			0x22808542);
+	put_unaligned_le32(0x23808542, hwx + text + info->text.size - 12);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	/* Slot 0, the text, binds no buffer a task may name. */
+	put_unaligned_le32(0x20008542, hwx + text + info->text.size - 12);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(0x22808542, hwx + text + info->text.size - 12);
+	/* Slot 4 naming the output segment instead of the first input. */
+	put_unaligned_le64(0x30010000, hwx + desc + 0x50);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le64(0x30000000, hwx + desc + 0x50);
+	put_unaligned_le32(4, hwx + desc + 0x868);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(3, hwx + desc + 0x868);
+	/* The stream opens with 0 on H14. */
+	put_unaligned_le32(1, hwx + text);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(0, hwx + text);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	/* The first record writes 0x1900; 0x4d00 lies in the H16 image only. */
+	word = get_unaligned_le32(hwx + text + 16 + 8 * 4);
+	KUNIT_ASSERT_EQ(test, word & 0x7fff, 0x1900 / 4);
+	put_unaligned_le32((word & ~0x7fffU) | 0x4d00 / 4, hwx + text + 16 + 8 * 4);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	put_unaligned_le32(word, hwx + text + 16 + 8 * 4);
+	KUNIT_EXPECT_TRUE(test, ane_h14_register_valid(0x1524 / 4));
+	KUNIT_EXPECT_FALSE(test, ane_h14_register_valid(0x1528 / 4));
+	KUNIT_EXPECT_FALSE(test, ane_h14_register_valid(0x4d00 / 4));
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), 0);
+	/* An H16 task header (nine words) is not an H14 one. */
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H16, hwx + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+	/* Nor is an H15 one, which has eight words but no slot table. */
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H15, hwx + 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_hwx_validate(hwx, snapshot->size, info), -ENOEXEC);
+}
+
+/* A refused LOAD logs the firmware's reply header and ID words. */
+static void program_load_reply_logged_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->mode = FW_LOAD_NAK;
+	KUNIT_EXPECT_EQ(test, fw_load_program(f, &p), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, f->load_reply >> 32, 0x10000 | ANE_H16_LOAD_PROGRAM);
+	KUNIT_EXPECT_EQ(test, f->load_reply_id & U32_MAX, ANE_H16_LOAD_ID_REQUEST);
+}
+
 /* Synthetic HWX with a kernel section: slot 1 is class 3 with index 1007. */
 static void program_kernel_slots_test(struct kunit *test)
 {
@@ -1081,6 +1416,435 @@ static void program_replies_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(request + 8), 0x61);
 	KUNIT_EXPECT_EQ(test, ane_h16_unload_encode(request, 0x10, 0x61), -EINVAL);
 	KUNIT_EXPECT_EQ(test, ane_h16_gate_encode(request, 0xc, 2), -EINVAL);
+}
+
+/*
+ * The ISP peer endpoint on the J616s: SET2 and UNSET2 share the packed body
+ * with u64s at the 4-byte aligned +0x0c and +0x24.
+ */
+static void program_endpoint_encode_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.index = 0,
+		.tx_dva = 0x100002000000,
+		.tx_size = 0x4000,
+		.rx_dva = 0x100002004000,
+		.rx_size = 0x4000,
+		.doorbell = 0x581668000,
+		.doorbell_value = 0x10,
+	};
+	u8 command[ANE_H16_ENDPOINT_SIZE];
+
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, &e), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2a);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 0U);
+	/* The ring the engine reads first, then the one it writes. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x0c), 0x100002004000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0x4000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x18), 0x100002000000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x20), 0x4000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x2c), 0x10U);
+	KUNIT_ASSERT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), false, &e), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2b);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x24), 0x581668000ULL);
+	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, 0x2c, true, &e), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_h16_endpoint_encode(command, sizeof(command), true, NULL),
+			-EINVAL);
+
+	memset(command, 0xa5, ANE_H16_MCACHE_SIZE);
+	KUNIT_ASSERT_EQ(test, ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x26);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 8), 0U);
+	KUNIT_EXPECT_EQ(test, ane_h16_mcache_encode(command, 0x10), -EINVAL);
+}
+
+/*
+ * The ISP peer endpoint: gating goes off, then MCACHE_SIZE_GET and SET2; it
+ * stays off while the endpoint is set, and goes back on after UNSET2.
+ */
+static void program_peer_endpoint_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, f->ids[0], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->values[0], 0U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_EXPECT_TRUE(test, f->s.peer);
+	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EBUSY);
+	/* No idle expiry closes the gate under the peer. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
+	KUNIT_EXPECT_TRUE(test, f->s.gate_held);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
+	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->values[4], 1U);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	/* A second unset sends nothing. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, 5U);
+}
+
+/*
+ * With the peer's networks, LOAD_AFPP goes between MCACHE_SIZE_GET and SET2,
+ * and UNLOAD_AFPP after UNSET2, both naming the same buffer.
+ */
+static void program_peer_afpp_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
+		.spill_dsid = 0xe,
+	};
+	struct prog_fw *f = fw_create(test);
+	u8 command[ANE_H16_AFPP_SIZE];
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_MCACHE_DSID_SET);
+	/* The pair count, as the first word after the header. */
+	KUNIT_EXPECT_EQ(test, f->values[2], 2U);
+	KUNIT_EXPECT_EQ(test, f->ids[3], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[4], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 8U);
+	KUNIT_EXPECT_EQ(test, f->ids[5], (u16)ANE_H16_IPC_ENDPOINT_UNSET2);
+	KUNIT_EXPECT_EQ(test, f->ids[6], (u16)ANE_H16_UNLOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[7], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true,
+						  0x100016fc000, 0x90a980), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x205);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x10), 0ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x20), 0x100016fc000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x28), 0x90a980ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(command + 0x30), 0ULL);
+	KUNIT_ASSERT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), false,
+						  0x100016fc000, 0x90a980), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x206);
+	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, sizeof(command), true, 0, 1), -EINVAL);
+
+	/* MCACHE_DSID_SET as the J616s camera start sends it: prefetch 0, spill 0xe. */
+	memset(command, 0xa5, sizeof(command));
+	KUNIT_ASSERT_EQ(test, ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, 0xe), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 4), (u16)0x2e);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(command + 6), (u16)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x08), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x0c), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x10), 3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x14), 0U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x18), 4U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x1c), 0xeU);
+	KUNIT_EXPECT_EQ(test, ane_h16_dsid_set_encode(command, 0x1c, 0, 0xe), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, 0x30, true, 1, 1), -EINVAL);
+}
+
+/*
+ * With mcache_ready set (MCACHE_SIZE_GET and MCACHE_DSID_SET already sent at
+ * firmware startup before any client process existed), peer_set skips them and
+ * sends only POWER_GATE, LOAD_AFPP and IPC_ENDPOINT_SET2.
+ */
+static void program_peer_mcache_ready_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x4a1668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0xc5a240,
+		.spill_dsid = 0x10,
+		.mcache_ready = true,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0x300000;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, f->ids[0], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_EXPECT_TRUE(test, f->s.peer);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
+ * Without startup mcache_ready, peer_set sends MCACHE_SIZE_GET and
+ * MCACHE_DSID_SET only once per firmware boot, skipping them on reopen until
+ * ane_h16_session_restart().
+ */
+static void program_peer_mcache_once_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
+		.spill_dsid = 0xe,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 8U);
+
+	/* Second attach on the same firmware epoch skips MCACHE_SIZE_GET and DSID_SET. */
+	mcache = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_ASSERT_EQ(test, f->count, 11U);
+	KUNIT_EXPECT_EQ(test, f->ids[8], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->ids[9], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[10], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+
+	/* After a cold restart, mcache state resets and is sent once again. */
+	ane_h16_session_restart(&f->s);
+	KUNIT_EXPECT_FALSE(test, f->s.mcache_ready);
+	KUNIT_EXPECT_FALSE(test, f->s.mcache_dsid_set);
+	f->count = 0;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 5U);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_MCACHE_SIZE_GET);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_MCACHE_DSID_SET);
+}
+
+/*
+ * A peer_set failure that quarantines clears gate_held even with gate_hold_ns
+ * enabled, so recovery sleep does not attempt a closing gate release.
+ */
+static void program_peer_quarantine_gate_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->s.gate_hold_ns = 2 * NSEC_PER_MSEC;
+	f->mode = FW_ENDPOINT_NAK;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EREMOTEIO);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+}
+
+/*
+ * With a peer endpoint set and no request waiting, the firmware's reports
+ * are still taken: each unread one holds a firmware command slot.
+ */
+static void program_peer_service_reports_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	for (i = 0; i < 3; i++)
+		fw_report(f, 0x1234 + i, 0x11, 0, 3);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	/* Taken and acknowledged: nothing is left to serve. */
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 3ULL);
+}
+
+/*
+ * Empty-IRQ circuit breaker: real work (channel/report, concurrent host
+ * EXECUTE report drain, or external mailbox service) resets the counter,
+ * while ANE_H16_PEER_EMPTY_IRQ_LIMIT consecutive empty IRQs quarantine the
+ * session so the level-triggered IRQ stays masked.
+ */
+static void program_peer_empty_irq_breaker_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	u32 mcache = 0, pending = 0;
+	bool serviced = false;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	/* Return the zeroed fixture TERMINAL slots so the transport starts idle. */
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_terminal(&f->t), 0);
+
+	/* Up to LIMIT - 1 empty IRQs keep the session serviceable. */
+	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+		KUNIT_EXPECT_EQ(test, pending, 0U);
+		KUNIT_EXPECT_FALSE(test, serviced);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+		KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	}
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1);
+
+	/* Real peer report resets the empty-IRQ streak to zero. */
+	fw_report(f, 0x4242, 0x11, 0, 3);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+	KUNIT_EXPECT_TRUE(test, serviced);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	/* External work (e.g. ASC mailbox traffic) also resets the streak. */
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, false), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 4U);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, true), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+
+	/* A host EXECUTE draining reports also resets the streak. */
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, false), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 4U);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+
+	/* LIMIT consecutive empty IRQs trip the breaker and quarantine the session. */
+	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+		KUNIT_EXPECT_FALSE(test, serviced);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+	}
+	KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+	KUNIT_EXPECT_FALSE(test, serviced);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), -EIO);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+}
+
+/*
+ * With a peer endpoint set the firmware runs the peer's programs in between:
+ * every request installs its own BAR context (queued), and after the unset the
+ * first one does again.
+ */
+static void program_peer_execute_queued_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), 0);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(f->exec + 0x30), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
+ * A firmware booted again (a recovery) knows no endpoint: unsetting it sends
+ * nothing to the new firmware, which would assert on it.
+ */
+static void program_peer_restart_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+	unsigned int count;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	ane_h16_session_restart(&f->s);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	count = f->count;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, count);
+}
+
+/* A refused SET2 fails the transport like any refused command: quarantine. */
+static void program_peer_endpoint_refused_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->mode = FW_ENDPOINT_NAK;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), -EREMOTEIO);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+	/* Nothing more goes to a quarantined firmware, the closing gate neither. */
+	KUNIT_EXPECT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_EQ(test, f->count, 3U);
 }
 
 static void program_deny_list_test(struct kunit *test)
@@ -1697,6 +2461,33 @@ static void program_pool_recycle_test(struct kunit *test)
 }
 
 /*
+ * Idle power-gating close (gate_hold_ns > 0) reclaims its 64-byte command slot
+ * once acknowledged so thousands of idle gate closes never exhaust the 256 KiB
+ * pool arena.
+ */
+static void program_gate_hold_pool_recycle_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	size_t mark;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->s.gate_hold_ns = 1000;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	mark = ane_fw_transport_mark(&f->t);
+	/* 5000 idle gate closes would leak 320 KiB (> 256 KiB pool) if unfreed. */
+	for (i = 0; i < 5000; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+		f->now += 1000;
+		KUNIT_ASSERT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_mark(&f->t), mark);
+	}
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
  * A surface mapped into a process outlives its program's teardown: it goes
  * back to the spares only after the last mapping reference is dropped, so a
  * later program never gets pages a process still maps.
@@ -1833,6 +2624,51 @@ static void program_add128_dma_test(struct kunit *test)
 	/* The base without its relocation: an absolute DVA. */
 	KUNIT_EXPECT_EQ(test, add128_dma_load(test, ADD128_SRC1 & ~(BIT(29) | 0x3f << 23), 0),
 			-ENOEXEC);
+}
+
+/*
+ * A kernel-less program that binds BAR slot 1 to ANE_H16_RESOURCE_KERNEL
+ * validates against __TEXT,__const (matching ane_h16_load_slots()), while
+ * a slot base that does not match constants.vm is still refused.
+ */
+static void program_const_slot_operation_test(struct kunit *test)
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
+							      GFP_KERNEL);
+	u8 *hwx = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
+			       ADD128_HWX_SIZE);
+	u8 *generic = sparse_bytes(test, add128_generic_runs, ARRAY_SIZE(add128_generic_runs),
+				   ADD128_GENERIC_SIZE);
+	u8 *operation = sparse_bytes(test, add128_operation_runs,
+				     ARRAY_SIZE(add128_operation_runs), ADD128_OPERATION_SIZE);
+	unsigned int count;
+	u32 refs;
+
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, snapshot->info.kernel.size, 0ULL);
+	KUNIT_ASSERT_GT(test, snapshot->info.constants.size, 0ULL);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       ADD128_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	/* Append (slot 1 -> RESOURCE_KERNEL) to the first operation record. */
+	refs = get_unaligned_le32(operation + 4 + 0x08);
+	put_unaligned_le32(refs + 1, operation + 4 + 0x08);
+	put_unaligned_le32(1, operation + 4 + 0x0c + refs * 8);
+	put_unaligned_le32(ANE_H16_RESOURCE_KERNEL, operation + 4 + 0x10 + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), 0);
+	/* Slot 2 does not hold constants.vm and must still be refused. */
+	put_unaligned_le32(2, operation + 4 + 0x0c + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
 }
 
 static u8 *fw_sparse_large(struct kunit *test, const struct ane_h16_sparse_run *runs,
@@ -2312,6 +3148,84 @@ static void program_h17_no_custom_bar_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/* Load the add128 HWX on @f with input 0's generic declared size set to @declared. */
+static int h14_load_declared(struct prog_fw *f, u64 declared, struct ane_h16_program **p)
+{
+	struct ane_h16_hwx_snapshot *snapshot = fw_snapshot(f->test, false, false);
+	struct ane_h16_hwx hwx;
+	u8 *e = test_aux[ANE_H16_AUX_GENERIC] + ANE_H16_GENERIC_HEADER;
+
+	if (!snapshot || ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &hwx))
+		return -ENOMEM;
+	test_aux_size[ANE_H16_AUX_GENERIC] =
+		generic_fill(test_aux[ANE_H16_AUX_GENERIC], &hwx, TEST_GENERIC_BASE);
+	put_unaligned_le64(declared, e + 0x20);
+	test_aux_size[ANE_H16_AUX_OPERATION] =
+		operation_fill(test_aux[ANE_H16_AUX_OPERATION], snapshot, &hwx,
+			       TEST_GENERIC_BASE);
+	fixed_fill(&hwx);
+	return ane_h16_session_load(&f->s, snapshot, test_aux_ptr, test_aux_size, p);
+}
+
+/*
+ * H14 (27.2) checks each EXECUTE buffer record against the size its generic
+ * descriptor declared, as H17 does: an input whose tensor span is smaller
+ * than its declared allocation is sent with the declared size, and the tail
+ * past the copied span is zeroed before the request. A declared size past
+ * the owned mapping is refused at LOAD. The H14 add fixture's exact-size
+ * records (program_h14_add_hwx_test) are the control.
+ */
+static void program_h14_declared_span_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create_family(test, 14), *g = fw_create_family(test, 16);
+	struct ane_h16_program *p = NULL, *q = NULL, *bad = NULL;
+	u64 span, declared;
+	u8 *cpu;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	/* The add128 fixture is an H16 HWX; let this H14 session take it. */
+	f->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	span = p->hwx.surfaces[0].span;
+	declared = p->hwx.surfaces[0].allocation;
+	KUNIT_ASSERT_GT(test, declared, span);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+
+	/* Past the owned mapping: refused before the firmware sees it. */
+	KUNIT_EXPECT_EQ(test, h14_load_declared(f, declared + SZ_16K, &bad), -ENOEXEC);
+	KUNIT_EXPECT_PTR_EQ(test, bad, NULL);
+
+	p = NULL;
+	KUNIT_ASSERT_EQ(test, h14_load_declared(f, declared, &p), 0);
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_EXPECT_EQ(test, p->declared[0], declared);
+	KUNIT_EXPECT_EQ(test, p->resources[0].buffer.size, span);
+	cpu = p->surfaces[0]->cpu;
+	memset(cpu, 0xa5, declared);
+	ane_h16_session_sync(&f->s, p, true);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, span));
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu + span, 0, declared - span));
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x60 + 0x20), declared);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x60 + 0x18), p->surfaces[0]->dva);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(f->exec + 0x90 + 0x20), p->declared[1]);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	/* H16 keeps the HWX section in the record and never pads. */
+	g->soc.hwx_subtype = ANE_HWX_SUBTYPE_H16;
+	KUNIT_ASSERT_EQ(test, h14_load_declared(g, declared, &q), 0);
+	cpu = q->surfaces[0]->cpu;
+	memset(cpu, 0xa5, declared);
+	ane_h16_session_sync(&g->s, q, true);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(cpu, 0xa5, declared));
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&g->s, q), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(g->exec + 0x60 + 0x20),
+			q->hwx.surfaces[0].section.size);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&g->s, q), 0);
+}
+
 /*
  * Cached program surfaces: LOAD writes back every mapping it filled, and
  * the per-request sync writes back every surface before the engine and
@@ -2742,11 +3656,86 @@ static void program_sleep_replay_test(struct kunit *test)
 	ane_h16_session_put(&f->s, p);
 }
 
+/*
+ * Exported surface regions (mmap or dma-buf) may hold live producer writes
+ * across runtime idle; cold replay must leave them untouched while restoring
+ * non-exported code, weight, and scratch regions from the snapshot.
+ */
+static void program_sleep_replay_preserves_exported_surface_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	struct ane_h16_export *exp = NULL;
+	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	unsigned int replayed, i, exported_idx;
+	u64 first;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, lock);
+	mutex_init(lock);
+	f->s.lock = lock;
+	f->strict = true;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_export(&f->s, p, 0, &exp), 0);
+	exported_idx = p->surfaces[0] - p->regions;
+
+	for (i = 0; i < p->plan.count; i++)
+		memset(p->regions[i].cpu, i == exported_idx ? 0x5a : 0xa5, p->regions[i].size);
+
+	ane_h16_session_sleep(&f->s, true);
+	fw_cold_boot(f);
+	ane_h16_session_restart(&f->s);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_replay(&f->s, &replayed, &first), 0);
+	ane_h16_session_sleep(&f->s, false);
+	KUNIT_EXPECT_EQ(test, replayed, 1U);
+
+	for (i = 0; i < p->plan.count; i++) {
+		const struct ane_h16_hwx_region *r = &p->plan.regions[i];
+
+		if (i == exported_idx) {
+			KUNIT_EXPECT_FALSE(test, memchr_inv(p->regions[i].cpu, 0x5a,
+							    p->regions[i].size));
+		} else {
+			KUNIT_EXPECT_EQ(test, memcmp(p->regions[i].cpu,
+						     (const u8 *)p->snapshot.bytes + r->file_offset,
+						     r->file_size), 0);
+			KUNIT_EXPECT_FALSE(test, memchr_inv((u8 *)p->regions[i].cpu + r->file_size,
+							    0, p->regions[i].size - r->file_size));
+		}
+	}
+
+	ane_h16_export_put(exp);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_close(&f->s, p), 0);
+	ane_h16_session_put(&f->s, p);
+	ane_h16_session_flush_exports(&f->s);
+}
+
+/* An O_NONBLOCK session entry run from another task. */
+struct prog_nonblock_enter {
+	struct ane_h16_session *s;
+	struct completion done;
+	int ret;
+};
+
+static int prog_nonblock_enter_thread(void *data)
+{
+	struct prog_nonblock_enter *e = data;
+
+	e->ret = ane_h16_session_enter(e->s, true);
+	if (!e->ret)
+		mutex_unlock(e->s->lock);
+	complete(&e->done);
+	return 0;
+}
+
 /* Requests during the cycle wait at the gate; O_NONBLOCK gets -EAGAIN. */
 static void program_sleep_nonblock_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
 	struct mutex *lock = kunit_kzalloc(test, sizeof(*lock), GFP_KERNEL);
+	struct prog_nonblock_enter *e;
+	struct task_struct *thread;
+	unsigned long waited;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, lock);
@@ -2756,7 +3745,26 @@ static void program_sleep_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_session_enter(&f->s, true), -EAGAIN);
 	ane_h16_session_sleep(&f->s, false);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, true), 0);
+	/*
+	 * With the lock held (as a sleep holds it across gate release), an
+	 * O_NONBLOCK entry from another task fails at once.
+	 */
+	e = kunit_kzalloc(test, sizeof(*e), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	e->s = &f->s;
+	init_completion(&e->done);
+	thread = kthread_run(prog_nonblock_enter_thread, e, "ane-prog-test-enter");
+	if (IS_ERR(thread)) {
+		mutex_unlock(lock);
+		KUNIT_FAIL(test, "kthread_run: %ld", PTR_ERR(thread));
+		return;
+	}
+	waited = wait_for_completion_timeout(&e->done, HZ * 2);
 	mutex_unlock(lock);
+	if (!waited)
+		wait_for_completion(&e->done);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, e->ret, -EAGAIN);
 	KUNIT_ASSERT_EQ(test, ane_h16_session_enter(&f->s, false), 0);
 	mutex_unlock(lock);
 }
@@ -3096,6 +4104,134 @@ static void program_pipeline_arena_pressure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->busy_off, 2U);
 }
 
+/* An acquire of a program's surfaces run from another task. */
+struct prog_acquirer {
+	struct ane_h16_session *s;
+	struct ane_h16_program *p;
+	struct completion done;
+	bool nonblock;
+	int ret;
+};
+
+static int prog_acquire_thread(void *data)
+{
+	struct prog_acquirer *t = data;
+
+	mutex_lock(t->s->lock);
+	t->ret = ane_h16_session_acquire(t->s, t->p, t->nonblock);
+	if (!t->ret)
+		ane_h16_session_release(t->s, t->p);
+	mutex_unlock(t->s->lock);
+	/* All: the test may wait for it more than once. */
+	complete_all(&t->done);
+	return 0;
+}
+
+/* Whether a task waits on the session's queue. */
+static bool prog_has_waiter(struct prog_fw *f)
+{
+	/* Unlocked peek: polled only until a worker has gone to sleep there. */
+	return waitqueue_active(&f->s.wake);
+}
+
+static bool prog_acquire_run(struct prog_acquirer *t, struct prog_fw *f,
+			     struct ane_h16_program *p, bool nonblock)
+{
+	t->s = &f->s;
+	t->p = p;
+	t->nonblock = nonblock;
+	init_completion(&t->done);
+	return !IS_ERR(kthread_run(prog_acquire_thread, t, "ane-h16-test-acquire"));
+}
+
+/* A system sleep closing the session, run from another task. */
+struct prog_sleeper {
+	struct ane_h16_session *s;
+	struct completion done;
+};
+
+static int prog_sleep_thread(void *data)
+{
+	struct prog_sleeper *z = data;
+
+	ane_h16_session_sleep(z->s, true);
+	complete_all(&z->done);
+	return 0;
+}
+
+/*
+ * A program's surfaces are owned. O_NONBLOCK acquire fails with -EAGAIN at
+ * once. A blocking acquire waits for them, but leaves with -EINPROGRESS when
+ * a system sleep closes the session, before the owner lets go, so its caller
+ * can wait out the sleep with no lock held.
+ */
+static void program_acquire_leaves_on_sleep_test(struct kunit *test)
+{
+	struct ane_h16_program *a, *b;
+	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
+	struct prog_acquirer *o = kunit_kzalloc(test, sizeof(*o), GFP_KERNEL);
+	struct prog_acquirer *w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	struct prog_sleeper *z = kunit_kzalloc(test, sizeof(*z), GFP_KERNEL);
+	bool ran_o, ran_w, ran_z = false;
+	unsigned int i;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, o);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, z);
+	z->s = &f->s;
+	init_completion(&z->done);
+	mutex_lock(f->s.lock);
+	ret = ane_h16_session_acquire(&f->s, a, false);
+	mutex_unlock(f->s.lock);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* No assertion from here on: every task started is joined below. */
+	ran_o = prog_acquire_run(o, f, a, true);
+	KUNIT_EXPECT_TRUE(test, ran_o);
+	if (ran_o)
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&o->done, HZ * 2), 0UL);
+
+	ran_w = prog_acquire_run(w, f, a, false);
+	KUNIT_EXPECT_TRUE(test, ran_w);
+	/* The only waiter on the session's queue: it waits for the owner. */
+	for (i = 0; ran_w && i < 2000 && !prog_has_waiter(f); i++)
+		usleep_range(1000, 2000);
+	KUNIT_EXPECT_TRUE(test, prog_has_waiter(f));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	/* The sleep closes the session, then waits for the owner to drain. */
+	if (ran_w && prog_has_waiter(f))
+		ran_z = !IS_ERR(kthread_run(prog_sleep_thread, z, "ane-h16-test-sleep"));
+	KUNIT_EXPECT_TRUE(test, ran_z);
+	if (ran_z) {
+		KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->done, HZ * 2), 0UL);
+		KUNIT_EXPECT_FALSE(test, completion_done(&z->done));
+	}
+
+	mutex_lock(f->s.lock);
+	ane_h16_session_release(&f->s, a);
+	mutex_unlock(f->s.lock);
+	if (ran_z) {
+		wait_for_completion(&z->done);
+		ane_h16_session_sleep(&f->s, false);
+	}
+	if (ran_o)
+		wait_for_completion(&o->done);
+	if (ran_w)
+		wait_for_completion(&w->done);
+	if (ran_o)
+		KUNIT_EXPECT_EQ(test, o->ret, -EAGAIN);
+	if (ran_z)
+		KUNIT_EXPECT_EQ(test, w->ret, -EINPROGRESS);
+	/* Nothing ran: no request owns anything, and the session is open. */
+	KUNIT_EXPECT_EQ(test, f->s.active, 0U);
+	KUNIT_EXPECT_EQ(test, f->s.running, 0U);
+	KUNIT_EXPECT_FALSE(test, a->executing);
+	KUNIT_EXPECT_FALSE(test, f->s.asleep);
+}
+
 /* Copy-out retains ownership after the terminal report and busy vote end. */
 static void program_pipeline_surface_owner_test(struct kunit *test)
 {
@@ -3107,7 +4243,7 @@ static void program_pipeline_surface_owner_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	/* Emulate the ioctl between its acquire and run, before copy-in. */
 	mutex_lock(f->s.lock);
-	ret = ane_h16_session_acquire(&f->s, a);
+	ret = ane_h16_session_acquire(&f->s, a, false);
 	mutex_unlock(f->s.lock);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	t = pipeline_start(test, f, a);
@@ -3941,17 +5077,18 @@ static void fw_boot_allocations(struct kunit *test, struct prog_fw *f)
 
 /*
  * Every live program holds a 2 MiB EXPP process pool, which the firmware
- * asks for during CREATE and waits for. Six programs at once on the Neo
- * went past the 12 MiB shared quota: the pool was refused, the CREATE
- * stalled, and the quarantine took the five other programs with it. Now
- * the LOAD past the quota fails with -ENOSPC before any traffic, the
- * engine stays up, the other programs keep running, and a closed
- * program's pool serves the next LOAD.
+ * asks for during CREATE and waits for. Going past the shared quota used to
+ * refuse the pool, stall CREATE, and quarantine the other programs with it.
+ * Now the LOAD past the quota fails with -ENOSPC before any traffic, the
+ * engine stays up, the other programs keep running, and a closed program's
+ * pool serves the next LOAD. Prior shared usage is pre-charged near the
+ * quota because the fake firmware holds 32 programs at most.
  */
 static void program_process_pool_quota_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
-	struct ane_h16_program *p[ANE_FW_SHARED_TOTAL / SZ_2M + 1] = {}, *q = NULL;
+	const unsigned int room = 6;
+	struct ane_h16_program *p[7] = {}, *q = NULL;
 	unsigned int i, n = 0, count, allocs;
 	int ret;
 
@@ -3959,6 +5096,7 @@ static void program_process_pool_quota_test(struct kunit *test)
 	f->s.ops = &fw_session_ops_hung;
 	f->t.native_free = true;
 	f->expp = true;
+	f->t.shared_bytes = ANE_FW_SHARED_TOTAL - room * SZ_2M;
 	fw_boot_allocations(test, f);
 	while (n < ARRAY_SIZE(p)) {
 		count = f->count;
@@ -3968,8 +5106,8 @@ static void program_process_pool_quota_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, f->count, count + 2);
 		n++;
 	}
-	/* 16 KiB of the quota is the firmware's: room for one pool less. */
-	KUNIT_EXPECT_EQ(test, n, (unsigned int)(ANE_FW_SHARED_TOTAL / SZ_2M - 1));
+	/* 16 KiB of the remaining quota is the firmware's: room for one pool less. */
+	KUNIT_EXPECT_EQ(test, n, room - 1);
 	KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
 	KUNIT_EXPECT_PTR_EQ(test, p[n], NULL);
 	KUNIT_EXPECT_EQ(test, f->count, count);
@@ -4033,13 +5171,15 @@ static void program_process_pool_nomem_test(struct kunit *test)
 static void program_process_pool_late_free_test(struct kunit *test)
 {
 	struct prog_fw *f = fw_create(test);
-	struct ane_h16_program *p[ANE_FW_SHARED_TOTAL / SZ_2M] = {}, *q = NULL;
+	const unsigned int room = 6;
+	struct ane_h16_program *p[6] = {}, *q = NULL;
 	unsigned int i, allocs;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->s.ops = &fw_session_ops_hung;
 	f->t.native_free = true;
 	f->expp = true;
+	f->t.shared_bytes = ANE_FW_SHARED_TOTAL - room * SZ_2M;
 	for (i = 0; i < ARRAY_SIZE(p); i++)
 		KUNIT_ASSERT_EQ(test, fw_load_program(f, &p[i]), 0);
 	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, (size_t)ANE_FW_SHARED_TOTAL);
@@ -4096,11 +5236,14 @@ static void program_process_pool_replay_nomem_test(struct kunit *test)
 
 static void fw_cold_boot(struct prog_fw *f);
 
-static int fw_rpm_wake(void *ctx)
+static int fw_rpm_wake(void *ctx, bool *held)
 {
 	struct prog_fw *f = ctx;
 	u64 first = 0;
 	int ret;
+
+	if (held)
+		*held = false;
 
 	if (!READ_ONCE(f->s.parked))
 		return 0;
@@ -4247,6 +5390,17 @@ static void program_rpm_s2r_while_parked_test(struct kunit *test)
 }
 
 static struct kunit_case program_cases[] = {
+	KUNIT_CASE(program_endpoint_encode_test),
+	KUNIT_CASE(program_peer_endpoint_test),
+	KUNIT_CASE(program_peer_endpoint_refused_test),
+	KUNIT_CASE(program_peer_afpp_test),
+	KUNIT_CASE(program_peer_mcache_ready_test),
+	KUNIT_CASE(program_peer_mcache_once_test),
+	KUNIT_CASE(program_peer_quarantine_gate_test),
+	KUNIT_CASE(program_peer_service_reports_test),
+	KUNIT_CASE(program_peer_empty_irq_breaker_test),
+	KUNIT_CASE(program_peer_execute_queued_test),
+	KUNIT_CASE(program_peer_restart_test),
 	KUNIT_CASE_SLOW(program_pool_rewind_test),
 	KUNIT_CASE_SLOW(program_pool_resident_test),
 	KUNIT_CASE_SLOW(program_pool_records_reuse_test),
@@ -4266,10 +5420,12 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_pipeline_bound_test),
 	KUNIT_CASE(program_pipeline_arena_pressure_test),
 	KUNIT_CASE(program_pipeline_surface_owner_test),
+	KUNIT_CASE(program_acquire_leaves_on_sleep_test),
 	KUNIT_CASE(program_pipeline_timeout_test),
 	KUNIT_CASE(program_pipeline_quarantine_test),
 	KUNIT_CASE(program_pipeline_sleep_test),
 	KUNIT_CASE(program_sleep_replay_test),
+	KUNIT_CASE(program_sleep_replay_preserves_exported_surface_test),
 	KUNIT_CASE(program_sleep_nonblock_test),
 	KUNIT_CASE(program_sleep_replay_failure_test),
 	KUNIT_CASE(program_sleep_replay_deferred_test),
@@ -4287,11 +5443,17 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_busy_test),
 	KUNIT_CASE(program_cached_sync_test),
 	KUNIT_CASE(program_h17_no_custom_bar_test),
+	KUNIT_CASE(program_h14_declared_span_test),
 	KUNIT_CASE(program_add128_slots_test),
 	KUNIT_CASE(program_kernel_slots_test),
 	KUNIT_CASE(program_add128_hwx_test),
+	KUNIT_CASE(program_h14_add_hwx_test),
+	KUNIT_CASE(program_h14_chain_hwx_test),
+	KUNIT_CASE(program_h14_add_refused_test),
 	KUNIT_CASE(program_add128_dma_test),
+	KUNIT_CASE(program_const_slot_operation_test),
 	KUNIT_CASE(program_sections_exact_test),
+	KUNIT_CASE(program_load_reply_logged_test),
 	KUNIT_CASE(program_replies_test),
 	KUNIT_CASE(program_deny_list_test),
 	KUNIT_CASE(program_custom_bar_test),
@@ -4309,6 +5471,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_shared_tag_test),
 	KUNIT_CASE(program_pool_test),
 	KUNIT_CASE(program_pool_recycle_test),
+	KUNIT_CASE(program_gate_hold_pool_recycle_test),
 	KUNIT_CASE(program_export_test),
 	KUNIT_CASE(program_h17_hwx_test),
 	KUNIT_CASE(program_h17_sections_test),

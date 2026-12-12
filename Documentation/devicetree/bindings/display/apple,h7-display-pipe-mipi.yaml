@@ -29,6 +29,20 @@ properties:
   power-domains:
     maxItems: 1
 
+  apple,dphy-test:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: D-PHY test bank index
+          maximum: 255
+        - description: D-PHY test register address
+          maximum: 255
+        - description: D-PHY test register value
+          maximum: 255
+    description:
+      MIPI D-PHY test register writes (from ADT phy-test entries), replayed
+      when restoring the D-PHY after display-pipe power loss.
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
 

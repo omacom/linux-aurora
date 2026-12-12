@@ -385,8 +385,9 @@
 };
 
 /*
- * The GPU's memory states by the busy share the GPU driver reports, measured
- * on a J616c: DCS 1, 2, 4 or 5 and fabric 0, 0, 0 or 3, split at 160, 500
+ * The GPU's memory states by the busy share the GPU driver reports on J616c:
+ * DCS 0, 2, 4 or 5 (DCS 0 for light work, keeping 309 ns latency) and fabric
+ * 0, 0, 0 or 3, split at 160, 500
  * and 800 permille, and the top column with no share reported. The top
  * column matches apple_clpc_hw_t6041's DCS 5 / fabric 3 floor (full memory
  * bandwidth), so busy GPU work keeps it; light work such as scrolling a
@@ -396,7 +397,7 @@
  */
 &clpc {
 	compatible = "apple,t6041-max-clpc", "apple,t6041-clpc";
-	apple,gpu-busy-memory-states = <1 2 4 5>, <0 0 0 3>;
+	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 3>;
 	apple,gpu-busy-permille = <160 500 800>;
 };
 
@@ -429,6 +430,173 @@
 		#mbox-cells = <0>;
 	};
 
+	/*
+	 * Blocks the T6041 shares with the T6040 at the same addresses, IRQs and
+	 * power gates (macOS 27.2 ADTs of J614c/J616c/J575c vs J614s/J616s), described
+	 * as in t6040.dtsi and t6040-peripherals.dtsi, with the same status.
+	 */
+	/* ADT /arm-io/dbgCPU. */
+	cpu_debug: cpu-debug@508700000 {
+		compatible = "apple,t6041-cpu-debug", "apple,cpu-debug";
+		reg = <0x5 0x08700000 0x0 0x28000>,
+		      <0x5 0x085c0000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 635 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc0-dpin0. */
+	atc0_dpin0: dpin@381e50000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x81e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc0-dpin1. */
+	atc0_dpin1: dpin@381e58000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x81e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc1-dpin0. */
+	atc1_dpin0: dpin@389e50000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x89e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc1-dpin1. */
+	atc1_dpin1: dpin@389e58000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x89e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1835 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc2-dpin0. */
+	atc2_dpin0: dpin@391e50000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x91e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1882 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	/* ADT /arm-io/atc2-dpin1. */
+	atc2_dpin1: dpin@391e58000 {
+		compatible = "apple,t6041-dpin", "apple,dpin";
+		reg = <0x3 0x91e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1883 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	pinctrl_smc: pinctrl@50c824000 {
+		compatible = "apple,t6041-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x5 0x0c824000 0x0 0x4000>;
+		clocks = <&clkref>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_smc 0 0 24>;
+		apple,npins = <24>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 985 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 986 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 987 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 988 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 989 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 990 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 991 IRQ_TYPE_LEVEL_HIGH>;
+		/* Coprocessor pins and interrupt groups need an ownership handoff. */
+		status = "disabled";
+	};
+
+	nub_spmi1: spmi@509054000 {
+		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
+		reg = <0x5 0x09054000 0x0 0x100>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		power-domains = <&ps_nub_spmi1>;
+		status = "okay";
+
+		/* ADT spmi-chapelF1-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE1-9 */
+		pmic@9 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x9 SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi2: spmi@509094000 {
+		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
+		reg = <0x5 0x09094000 0x0 0x100>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		power-domains = <&ps_nub_spmi2>;
+		status = "okay";
+
+		/* ADT spmi-portierC4-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-portierC2-a */
+		pmic@a {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi3: spmi@5090d4000 {
+		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
+		reg = <0x5 0x090d4000 0x0 0x100>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		power-domains = <&ps_nub_spmi3>;
+
+		/* ADT spmi-portierC3-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-portierC1-a */
+		pmic@a {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+	};
+
+	nub_spmi4: spmi@509114000 {
+		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
+		reg = <0x5 0x09114000 0x0 0x100>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		power-domains = <&ps_nub_spmi4>;
+
+		/* ADT spmi-portierC0-b */
+		pmic@b {
+			compatible = "apple,portier-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+	};
+
 	/* ADT aop-spmi0 (J575c, J616c), at the T6040's address and IRQ */
 	aop_spmi0: spmi@510914000 {
 		compatible = "apple,t6041-spmi", "apple,t8103-spmi";
@@ -439,7 +607,17 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 738 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	/* ADT /arm-io/aes */
@@ -452,7 +630,6 @@
 		interrupts = <AIC_IRQ 1574 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
-		status = "disabled";
 	};
 
 	/* ADT /arm-io/aon-ptd */
@@ -498,7 +675,6 @@
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		#address-cells = <0>;
-		status = "disabled";
 	};
 
 	pmgr_disp: power-management@502290000 {
@@ -523,9 +699,8 @@
 
 	/*
 	 * Suspend-to-RAM at EL2 through aura's S2R mailbox; without the mailbox
-	 * it stays out. Stays disabled at the SoC level so boards without
-	 * qualified deep sleep (such as J575c) remain on s2idle; qualified board
-	 * trees wire apple,apcie and apple,atc-phys and enable it.
+	 * it stays out. On for every T6041 board: each board tree wires its own
+	 * apple,apcie and apple,atc-phys.
 	 */
 	t6041_sleep: sleep-controller@508304000 {
 		compatible = "apple,t6041-sleep";
@@ -690,8 +865,10 @@
 				       <&ps_ans>, <&ps_avd_sys>, <&ps_venc0_sys>, <&ps_venc1_sys>,
 				       <&ps_jpg>, <&ps_apcie_sys_gp>;
 		apple,full-part-detect-domains = <&ps_amcc24>, <&ps_amcc28>;
-		status = "disabled";
 	};
+
+	/* The USB4 router CPUs' mailboxes, as on the M4 Pro (ADT acio-cpu0-2). */
+#include "t604x-usb4-mbox.dtsi"
 };
 
 &pmgr {
@@ -702,7 +879,6 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
-		status = "disabled";
 	};
 };
 
@@ -831,8 +1007,10 @@
 /*
  * The second video encoder (ADT ave1, soc-id t6041), unique to the M4 Max.
  * Its six PMGR power states (VENC1_SYS through VENC1_ME1) live in pmgr_aux
- * (0x5028002a0..0x5028002c8). All nodes stay disabled until a bootloader
- * handoff preloads and qualifies ave1's firmware.
+ * (0x5028002a0..0x5028002c8), and it shares the VENC1-SOC-VMAX performance
+ * vote (pmc_soc_max) like ave0. It has no board wiring, so it is enabled on
+ * every M4 Max board; the boot loader reserves its preloaded firmware, sets
+ * up dart-ave1's DAPF filter, and disables it if absent from the ADT.
  */
 &pmgr_aux {
 	ps_venc1_sys: power-controller@2a0 {
@@ -842,7 +1020,7 @@
 		#reset-cells = <0>;
 		label = "venc1_sys";
 		power-domains = <&ps_fab0_soc>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ps_venc1_dma: power-controller@2a8 {
@@ -852,7 +1030,7 @@
 		#reset-cells = <0>;
 		label = "venc1_dma";
 		power-domains = <&ps_venc1_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ps_venc1_pipe4: power-controller@2b0 {
@@ -862,7 +1040,7 @@
 		#reset-cells = <0>;
 		label = "venc1_pipe4";
 		power-domains = <&ps_venc1_dma>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ps_venc1_pipe5: power-controller@2b8 {
@@ -872,7 +1050,7 @@
 		#reset-cells = <0>;
 		label = "venc1_pipe5";
 		power-domains = <&ps_venc1_dma>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ps_venc1_me0: power-controller@2c0 {
@@ -882,7 +1060,7 @@
 		#reset-cells = <0>;
 		label = "venc1_me0";
 		power-domains = <&ps_venc1_dma>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ps_venc1_me1: power-controller@2c8 {
@@ -892,7 +1070,7 @@
 		#reset-cells = <0>;
 		label = "venc1_me1";
 		power-domains = <&ps_venc1_me0>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
@@ -905,7 +1083,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1473 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ave1_dart0: iommu@2850a0000 {
@@ -916,7 +1094,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1473 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ave1: video-codec@285100000 {
@@ -932,10 +1110,12 @@
 			     <AIC_IRQ 1472 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 1471 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
-				<&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>;
-		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&ave1_dart0 0>, <&ave1_dart1 0>;
-		status = "disabled";
+				<&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>,
+				<&pmc_soc_max>;
+		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+		iommus = <&ave1_dart0 0>, <&ave1_dart0 12>,
+			 <&ave1_dart1 0>, <&ave1_dart1 12>;
+		status = "okay";
 	};
 };
 
@@ -953,7 +1133,6 @@
 		#reset-cells = <0>;
 		label = "scodec";
 		power-domains = <&ps_fab1_soc>;
-		status = "disabled";
 	};
 
 	ps_scodec_streaming: power-controller@330 {
@@ -963,7 +1142,6 @@
 		#reset-cells = <0>;
 		label = "scodec_streaming";
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 };
 
@@ -979,7 +1157,6 @@
 		power-domains = <&ps_scodec_streaming>;
 		iommus = <&apr0_dart 1>;
 		resets = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	apr0_dart: iommu@301020000 {
@@ -990,7 +1167,34 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1959 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
+	};
+
+	/*
+	 * Second ProRes engine (ADT /arm-io/apr1), outside the SCODEC block:
+	 * engine and wrapper windows only, its own one-stream DART and the
+	 * PRORES power domain, which also resets it. The driver runs it only
+	 * with its per-machine apple/prores-t6041-standalone-init.bin.
+	 */
+	apr1: video-codec@585000000 {
+		compatible = "apple,t6041-prores", "apple,prores";
+		reg = <0x5 0x85000000 0x0 0x4000>,
+		      <0x5 0x84000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2010 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_prores>;
+		iommus = <&apr1_dart 0>;
+		resets = <&ps_prores>;
+	};
+
+	apr1_dart: iommu@585020000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x5 0x85020000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x300 0x0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 2007 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_prores>;
 	};
 };
 
@@ -998,8 +1202,7 @@
  * The first video encoder (ADT ave0, soc-id t6040), its DARTs and its power
  * domains. It has no board wiring, so it is enabled on every M4 Max board.
  * iBoot preloads its firmware; the driver refuses a firmware layout it does
- * not know at probe. The second encoder (ave1, soc-id t6041) is not
- * described.
+ * not know at probe.
  */
 &ps_venc0_sys {
 	status = "okay";
@@ -1040,10 +1243,22 @@
 #include "t6041-pmgr.dtsi"
 #include "t6041-sleep-pmgr.dtsi"
 
-/* The loader uses this alias to enable SIO after placing its firmware. */
+/* apr1 runs in the PRORES domain (sleep-pmgr has it disabled by default). */
+&ps_prores {
+	status = "okay";
+};
+
+/*
+ * The loader uses these aliases to enable SIO after placing its firmware
+ * and to program the encoder DAPF filters (dart-ave0, dart-ave1).
+ */
 / {
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		sio = &sio;
+		ave = &ave;
+		ave1 = &ave1;
 	};
 };
 
@@ -1051,11 +1266,38 @@
 	status = "okay";
 };
 
+&ps_uart0 {
+	status = "okay";
+};
+
+&serial0 {
+	power-domains = <&ps_uart0>;
+};
+
 &ps_dpa_p {
 	status = "okay";
 };
 
-/* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on. */
+/*
+ * The internal PCIe DARTs sit in APCIE_SYS_GP (matching t6040.dtsi): iBoot
+ * leaves APCIE_GP and APCIE_SYS_GP on, and the PCIe driver keeps internal
+ * links up through suspend-to-idle.
+ */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&pcie_dart {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
+/* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on while active. */
 &ps_sio_cpu {
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_dpa_p>;
 	status = "okay";
@@ -1066,5 +1308,22 @@
 };
 
 &sio_mbox {
+	status = "okay";
+};
+
+/* The USB4 routers and their PCIe tunnels, as on the M4 Pro: the J614c and J616c ADTs have the J616s's acio0-2, acio-cpu0-2, dart-acio0-2, apciec0-2 and dart-apciec0-2 (registers, interrupts, LSTX pins). They stay disabled until a board enables them. */
+#include "t6040-usb4.dtsi"
+#include "t6040-pciec.dtsi"
+
+/* The NUB SPMI buses 1 and 2 carry PMICs on every T6041 board. */
+&ps_nub_spmi_ahb {
+	status = "okay";
+};
+
+&ps_nub_spmi1 {
+	status = "okay";
+};
+
+&ps_nub_spmi2 {
 	status = "okay";
 };

@@ -488,6 +488,7 @@ struct uvc_streaming {
 
 	/* Context data used by the bulk completion handler. */
 	struct {
+		atomic_t protocol_errors;
 		u8 header[256];
 		unsigned int header_size;
 		int skip_payload;
@@ -692,6 +693,7 @@ do {									\
  * Internal functions.
  */
 
+void uvc_insta360_bulk_error(struct uvc_streaming *stream);
 struct uvc_entity *uvc_entity_by_id(struct uvc_device *dev, int id);
 
 /* Video buffers queue management. */

@@ -13,10 +13,31 @@ pub(super) const IDLE_HOLD_NS: u64 = 16_000_000;
 pub(crate) const FIRMWARE_IDLE_OFF_MS: u32 = 2;
 
 /// Idle policy initialized from the existing DT `apple,idle-off-delay-ms` property.
-/// The existing `idle_off_delay_ms` sysfs attribute may override it. Above
-/// [`FIRMWARE_IDLE_OFF_MS`] the driver keeps the GPU cores powered until it has been idle
-/// this long ([`Hold`]).
+/// The existing `idle_off_delay_ms` sysfs attribute may override it, setting bit 31
+/// ([`IDLE_HOLD_USER_OVERRIDE_BIT`]) in the same 32-bit atomic word so readers observe
+/// `(hold_ms, user_overridden)` as one coherent snapshot. Above [`FIRMWARE_IDLE_OFF_MS`]
+/// the driver keeps the GPU cores powered until it has been idle this long ([`Hold`]).
+pub(crate) const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
+pub(crate) const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 pub(crate) static IDLE_HOLD_MS: AtomicU32 = AtomicU32::new(FIRMWARE_IDLE_OFF_MS);
+
+/// Decode a single atomic [`IDLE_HOLD_MS`] snapshot into `(hold_ms, user_overridden)`.
+pub(super) const fn decode_idle_hold_policy(raw: u32) -> (u32, bool) {
+    (
+        raw & IDLE_HOLD_MS_MASK,
+        (raw & IDLE_HOLD_USER_OVERRIDE_BIT) != 0,
+    )
+}
+
+/// Read `(hold_ms, user_overridden)` as one coherent atomic snapshot.
+pub(super) fn idle_hold_policy() -> (u32, bool) {
+    decode_idle_hold_policy(IDLE_HOLD_MS.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Read the configured idle hold delay (ms) without the user-override flag bit.
+pub(super) fn idle_hold_ms() -> u32 {
+    idle_hold_policy().0
+}
 
 /// Use the same bounds as the existing idle-delay attribute. Missing DT policy
 /// preserves the native delay; malformed or out-of-range values fail probe.
@@ -26,6 +47,24 @@ pub(super) fn idle_delay(requested: Option<u32>) -> kernel::error::Result<u32> {
         return Err(kernel::error::code::EINVAL);
     }
     Ok(delay)
+}
+
+/// Effective host idle hold (ms). When `adaptive` is enabled (a coarse base OPP with no explicit
+/// `idle_off_delay_ms` sysfs override) and the configured `hold_ms` exceeds
+/// [`FIRMWARE_IDLE_OFF_MS`], light paced work (`!bound && !compute_waited`) drops back to
+/// [`FIRMWARE_IDLE_OFF_MS`] so the firmware can power-gate the GPU cores between frames, while
+/// `bound || compute_waited` work keeps the full `hold_ms`.
+pub(super) fn effective_idle_hold_ms(
+    hold_ms: u32,
+    adaptive: bool,
+    bound: bool,
+    compute_waited: bool,
+) -> u32 {
+    if adaptive && hold_ms > FIRMWARE_IDLE_OFF_MS && !bound && !compute_waited {
+        FIRMWARE_IDLE_OFF_MS
+    } else {
+        hold_ms
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -390,6 +429,52 @@ impl Hold {
     }
 }
 
+/// Tracks lockless direct-submission admissions and exits across `idle_check`
+/// passes so `Effort` and `Hold` neither leak unarmed after an already-retired
+/// direct submission nor clear while a direct publisher is still between
+/// admission and publication.
+pub(super) struct DirectIdle {
+    seen_submissions: u64,
+    seen_exits: u64,
+}
+
+impl DirectIdle {
+    pub(super) const fn new() -> Self {
+        Self {
+            seen_submissions: 0,
+            seen_exits: 0,
+        }
+    }
+
+    /// Consumes `submissions` and `exits` into `effort`, returning whether
+    /// `Effort::idle` and `Hold::step` should treat the GPU as actively busy.
+    /// Already-retired direct submissions (`!in_flight && !direct_publishing`)
+    /// clear `idle_since` via `effort.submit()` but return `false` so both
+    /// state machines still arm their recheck timers.
+    pub(super) fn observe(
+        &mut self,
+        effort: &mut Effort,
+        submissions: u64,
+        exits: u64,
+        in_flight: bool,
+        direct_publishing: bool,
+    ) -> bool {
+        let progressed = submissions != self.seen_submissions || exits != self.seen_exits;
+        self.seen_submissions = submissions;
+        self.seen_exits = exits;
+        if progressed {
+            effort.submit();
+        }
+        in_flight || direct_publishing
+    }
+
+    /// Bounded recheck delay while a direct publisher is between admission and
+    /// publication/abort, in case it aborts or retires without another wake.
+    pub(super) fn recheck_delay(direct_publishing: bool) -> Option<u64> {
+        direct_publishing.then_some(IDLE_HOLD_NS)
+    }
+}
+
 /// Single-producer control path under the device mutex. Event draining must not publish another
 /// control between `set_idle` and the exact three-counter retirement witness.
 pub(super) trait Control {
@@ -471,6 +556,11 @@ pub(super) const BUSY_WINDOW_NS: u64 = 200_000_000;
 /// A longer gap between reports with no long command in flight was idle: start over
 /// rather than average it in.
 pub(super) const BUSY_WINDOW_MAX_NS: u64 = 2_000_000_000;
+/// Inactive gap (after [`IDLE_HOLD_NS`] ends effort) long enough to forget the prior
+/// busy share so a new burst starts at the top CLPC column. Short enough to avoid
+/// diluting new bursts after real idle, yet longer than inter-frame gaps of paced
+/// low-fps workloads (e.g. 24-30 fps video or VRR, 25-42 ms).
+pub(super) const BUSY_IDLE_RESET_NS: u64 = 100_000_000;
 /// An unretired command that has been running continuously for this long saturates
 /// its engine and immediately lifts the busy share to 1000 permille, without waiting
 /// for it to retire or for the current window to end.
@@ -491,6 +581,7 @@ pub(super) const BUSY_LONG_COMMAND_NS: u64 = 50_000_000;
 /// stages retiring together, err toward a higher share, which is the safe direction.
 pub(super) struct BusyShare {
     start_ns: Option<u64>,
+    inactive_since: Option<u64>,
     retired_ns: [u64; crate::usage::NUM_ENGINES],
     in_flight_ns: [u64; crate::usage::NUM_ENGINES],
     below_top: bool,
@@ -500,20 +591,47 @@ impl BusyShare {
     pub(super) const fn new() -> Self {
         Self {
             start_ns: None,
+            inactive_since: None,
             retired_ns: [0; crate::usage::NUM_ENGINES],
             in_flight_ns: [0; crate::usage::NUM_ENGINES],
             below_top: false,
         }
     }
 
-    /// CLPC cleared GPU activity (forgetting its last share so a new burst starts
-    /// at the top column). Only called once the GPU is idle: restart the window so
-    /// the first report of the next burst re-baselines instead of closing a window
-    /// diluted by the idle gap, which would drop the burst off the top column.
+    /// Unconditionally resets the window and forgets any prior busy share (for
+    /// genuine idle expiry or teardown).
     pub(super) fn clear_active(&mut self) {
         self.start_ns = None;
+        self.inactive_since = None;
         self.in_flight_ns = [0; crate::usage::NUM_ENGINES];
         self.below_top = false;
+    }
+
+    /// Marks the GPU inactive after [`IDLE_HOLD_NS`] expires without wiping the
+    /// measurement window yet. Paced 24-30 fps streams resume well inside
+    /// [`BUSY_IDLE_RESET_NS`] and keep their window; longer idle gaps clear on
+    /// [`Self::resume`]. Idempotent while already inactive.
+    pub(super) fn note_inactive(&mut self, now_ns: u64) {
+        self.inactive_since.get_or_insert(now_ns);
+    }
+
+    pub(super) fn inactive_since(&self) -> Option<u64> {
+        self.inactive_since
+    }
+
+    /// Resumes activity at `now_ns` after [`Self::note_inactive`]. Returns `true`
+    /// when the inactive gap reached [`BUSY_IDLE_RESET_NS`] and the window was
+    /// cleared so the caller clears CLPC's cached share before reactivating.
+    pub(super) fn resume(&mut self, now_ns: u64) -> bool {
+        let Some(since) = self.inactive_since.take() else {
+            return false;
+        };
+        if now_ns.saturating_sub(since) >= BUSY_IDLE_RESET_NS {
+            self.clear_active();
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn below_top(&self) -> bool {
@@ -534,6 +652,7 @@ impl BusyShare {
         if !self.below_top {
             return None;
         }
+        self.inactive_since = None;
         self.start_ns = Some(now_ns);
         self.retired_ns = retired_ns;
         for (slot, &since) in self.in_flight_ns.iter_mut().zip(oldest_in_flight.iter()) {
@@ -577,6 +696,7 @@ impl BusyShare {
         retired_ns: [u64; crate::usage::NUM_ENGINES],
         oldest_in_flight: [u64; crate::usage::NUM_ENGINES],
     ) -> Option<u32> {
+        let _ = self.resume(now_ns);
         let long_in_flight = Self::is_long_in_flight(now_ns, oldest_in_flight);
         let Some(start) = self.start_ns else {
             self.start_ns = Some(now_ns);
@@ -786,6 +906,108 @@ mod tests {
     }
 
     #[test]
+    fn direct_idle_arms_recheck_for_retired_submission_and_guards_paused_publisher() {
+        const NS_MS: u64 = 1_000_000;
+        let mut direct = DirectIdle::new();
+        let mut effort = Effort::new();
+        let mut hold = Hold::new();
+
+        // 1. Direct submission starts and retires before idle_check() runs:
+        //    submissions=1, exits=1, in_flight=false, direct_publishing=false.
+        let active = direct.observe(&mut effort, 1, 1, false, false);
+        assert!(!active);
+        assert!(!effort.will_clear(10 * NS_MS, active));
+        assert_eq!(effort.idle(10 * NS_MS, active), IdleAction::Recheck(IDLE_HOLD_NS));
+        assert_eq!(DirectIdle::recheck_delay(false), None);
+        // On non-M5 Macs with hold_ms > 2, Hold asserts and immediately arms its recheck.
+        assert_eq!(hold.step(10 * NS_MS, active, effort.submissions(), 10), HoldAction::Assert);
+        hold.asserted();
+        assert_eq!(
+            hold.step(10 * NS_MS, active, effort.submissions(), 10),
+            HoldAction::Recheck(10 * NS_MS)
+        );
+        // After hold_ms (10 ms) Hold releases; after IDLE_HOLD_NS (16 ms) Effort clears.
+        let active = direct.observe(&mut effort, 1, 1, false, false);
+        assert_eq!(hold.step(20 * NS_MS, active, effort.submissions(), 10), HoldAction::Release);
+        hold.released();
+        assert!(!hold.active());
+        assert_eq!(effort.idle(20 * NS_MS, active), IdleAction::Recheck(6 * NS_MS));
+        assert_eq!(effort.idle(26 * NS_MS, active), IdleAction::Clear);
+        assert!(!effort.streaming());
+
+        // 2. Direct publisher is admitted (submissions=2, exits=1) and pauses before
+        //    publishing (in_flight=false, direct_publishing=true). Neither Effort nor
+        //    Hold may clear/release even far past the 16 ms deadline, and a bounded
+        //    recheck remains armed in case the publisher aborts without waking events.
+        let active = direct.observe(&mut effort, 2, 1, false, true);
+        assert!(active);
+        assert_eq!(effort.idle(30 * NS_MS, active), IdleAction::None);
+        assert_eq!(DirectIdle::recheck_delay(true), Some(IDLE_HOLD_NS));
+        assert_eq!(hold.step(30 * NS_MS, active, effort.submissions(), 10), HoldAction::Assert);
+        hold.asserted();
+        assert_eq!(hold.step(30 * NS_MS, active, effort.submissions(), 10), HoldAction::None);
+        // 100 ms later, still paused: still active, never clears or releases.
+        let active = direct.observe(&mut effort, 2, 1, false, true);
+        assert!(active);
+        assert_eq!(effort.idle(130 * NS_MS, active), IdleAction::None);
+        assert_eq!(hold.step(130 * NS_MS, active, effort.submissions(), 10), HoldAction::None);
+
+        // 3. Publisher finishes and retires (exits=2, direct_publishing=false):
+        //    exit progression restarts both hold windows cleanly from now_ns.
+        let active = direct.observe(&mut effort, 2, 2, false, false);
+        assert!(!active);
+        assert!(!effort.will_clear(140 * NS_MS, active));
+        assert_eq!(effort.idle(140 * NS_MS, active), IdleAction::Recheck(IDLE_HOLD_NS));
+        assert_eq!(
+            hold.step(140 * NS_MS, active, effort.submissions(), 10),
+            HoldAction::Recheck(10 * NS_MS)
+        );
+        let active = direct.observe(&mut effort, 2, 2, false, false);
+        assert_eq!(hold.step(150 * NS_MS, active, effort.submissions(), 10), HoldAction::Release);
+        hold.released();
+        assert_eq!(effort.idle(156 * NS_MS, active), IdleAction::Clear);
+        assert!(!effort.streaming());
+    }
+
+    #[test]
+    fn adaptive_idle_hold_uses_firmware_delay_for_light_paced_work() {
+        // Adaptive mode (T6041 without sysfs override) drops light paced work to 2 ms.
+        assert_eq!(
+            effective_idle_hold_ms(16, true, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // Bound or compute-waited work keeps the configured DT hold.
+        assert_eq!(effective_idle_hold_ms(16, true, true, false), 16);
+        assert_eq!(effective_idle_hold_ms(16, true, false, true), 16);
+        assert_eq!(effective_idle_hold_ms(16, true, true, true), 16);
+        // Small OPP gaps and explicit sysfs overrides keep hold_ms unchanged.
+        assert_eq!(effective_idle_hold_ms(16, false, false, false), 16);
+        // Hold at or below FIRMWARE_IDLE_OFF_MS stays unchanged.
+        assert_eq!(
+            effective_idle_hold_ms(FIRMWARE_IDLE_OFF_MS, true, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // Atomic snapshot decodes delay and explicit-override bit together so
+        // transitioning from DT 16 ms to sysfs 2 ms never tears into (16, true).
+        let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
+        assert_eq!((dt_ms, dt_ov), (16, false));
+        assert_eq!(
+            effective_idle_hold_ms(dt_ms, !dt_ov, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        let (usr2_ms, usr2_ov) =
+            decode_idle_hold_policy(FIRMWARE_IDLE_OFF_MS | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((usr2_ms, usr2_ov), (FIRMWARE_IDLE_OFF_MS, true));
+        assert_eq!(
+            effective_idle_hold_ms(usr2_ms, !usr2_ov, false, false),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        let (usr16_ms, usr16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert_eq!((usr16_ms, usr16_ov), (16, true));
+        assert_eq!(effective_idle_hold_ms(usr16_ms, !usr16_ov, false, false), 16);
+    }
+
+    #[test]
     fn long_in_flight_command_lifts_beside_light_submitter() {
         const NS_MS: u64 = 1_000_000;
         let mut share = BusyShare::new();
@@ -957,6 +1179,43 @@ mod tests {
     }
 
     #[test]
+    fn paced_low_fps_preserves_window_across_effort_clears() {
+        const NS_MS: u64 = 1_000_000;
+        let mut share = BusyShare::new();
+        let mut retired = 0u64;
+        let mut reported = None;
+
+        // 24 fps light video/compositor (~42 ms period, 0.5 ms fragment work/frame):
+        // Effort::idle fires 16 ms after each frame, leaving a ~26 ms inactive gap
+        // (< BUSY_IDLE_RESET_NS). The 200 ms window must survive and close cleanly.
+        for frame in 0..8u64 {
+            let t = 1000 * NS_MS + frame * 42 * NS_MS;
+            assert!(!share.resume(t));
+            if let Some(p) = share.sample(t, [0, retired, 0], [0, 0, 0]) {
+                reported = Some((frame, p));
+            }
+            retired += 500_000;
+            // Idempotent note_inactive (Effort::idle calls set_effort_full(false) twice).
+            share.note_inactive(t + 16 * NS_MS);
+            share.note_inactive(t + 20 * NS_MS);
+            assert_eq!(share.inactive_since(), Some(t + 16 * NS_MS));
+        }
+        // Frame 5 is at t = 1210 ms (210 ms elapsed, 2.5 ms retired -> 11 permille).
+        assert_eq!(reported, Some((5, 11)));
+        assert!(share.below_top());
+
+        // A genuine idle gap (>= BUSY_IDLE_RESET_NS) clears the window so the next
+        // burst starts fresh at the top CLPC column instead of diluting the window.
+        let last_inactive = 1000 * NS_MS + 7 * 42 * NS_MS + 16 * NS_MS;
+        let next_burst = last_inactive + BUSY_IDLE_RESET_NS;
+        assert!(share.resume(next_burst));
+        assert!(!share.below_top());
+        assert_eq!(share.window_start(), None);
+        assert_eq!(share.sample(next_burst, [0, retired, 0], [0, 0, 0]), None);
+        assert_eq!(share.window_start(), Some(next_burst));
+    }
+
+    #[test]
     fn compute_waiters_lift_immediately_and_expire_while_streaming() {
         const NS_MS: u64 = 1_000_000;
         let mut effort = Effort::new();
@@ -990,11 +1249,14 @@ unsafe extern "C" {
     fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_busy(gpu: *mut core::ffi::c_void, permille: core::ffi::c_uint);
+    fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
+    fn asahi_clpc_gpu_set_power_mw(gpu: *mut core::ffi::c_void, power_mw: core::ffi::c_uint);
+    fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
 }
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a
 /// detached provider; a device link orders supplier removal and suspend.
-pub(super) struct Demand(*mut core::ffi::c_void);
+pub(super) struct Demand(core::sync::atomic::AtomicPtr<core::ffi::c_void>);
 
 // SAFETY: the provider's leaf spinlock serializes all access; no GPU callback.
 unsafe impl Send for Demand {}
@@ -1009,28 +1271,62 @@ impl Demand {
         if ret < 0 {
             Err(kernel::error::Error::from_errno(ret))
         } else {
-            Ok(Self(out))
+            Ok(Self(core::sync::atomic::AtomicPtr::new(out)))
         }
     }
 
+    /// Moves the provider reference out, leaving this one without a provider. Taking a new
+    /// reference isn't possible while devices resume: it adds a device link.
+    pub(super) fn take(&self) -> Self {
+        Self(core::sync::atomic::AtomicPtr::new(
+            self.0.swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel),
+        ))
+    }
+
+    fn ptr(&self) -> *mut core::ffi::c_void {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub(super) fn has_provider(&self) -> bool {
-        !self.0.is_null()
+        !self.ptr().is_null()
     }
 
     pub(super) fn set_active(&self, active: bool) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
-        unsafe { asahi_clpc_gpu_set_active(self.0, active) };
+        unsafe { asahi_clpc_gpu_set_active(self.ptr().cast(), active) };
     }
 
     pub(super) fn set_busy(&self, permille: u32) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
-        unsafe { asahi_clpc_gpu_set_busy(self.0, permille.min(1000) as core::ffi::c_uint) };
+        unsafe {
+            asahi_clpc_gpu_set_busy(
+                self.ptr().cast(),
+                permille.min(1000) as core::ffi::c_uint,
+            )
+        };
+    }
+
+    pub(super) fn clear_busy(&self) {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_clear_busy(self.ptr()) };
+    }
+
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_set_power_mw(self.ptr(), power_mw as core::ffi::c_uint) };
+    }
+
+    /// The power in mW the low-power profile allows the GPU's own budget, 0 for no limit
+    /// (and without a provider).
+    pub(super) fn power_cap_mw(&self) -> u32 {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_power_cap(self.ptr()) }
     }
 }
 
 impl Drop for Demand {
     fn drop(&mut self) {
         // SAFETY: releases exactly the reference returned by get, clearing demand first.
-        unsafe { asahi_clpc_gpu_put(self.0) };
+        unsafe { asahi_clpc_gpu_put(self.ptr().cast()) };
     }
 }

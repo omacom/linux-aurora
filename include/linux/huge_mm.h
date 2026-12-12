@@ -360,12 +360,9 @@ struct thpsize {
  * Check whether THPs are explicitly disabled for this VMA, for example,
  * through madvise or prctl.
  */
-static inline bool vma_thp_disabled(struct vm_area_struct *vma,
+static inline bool __vma_thp_disabled(struct vm_area_struct *vma,
 		vm_flags_t vm_flags, bool forced_collapse)
 {
-	/* Native THP geometry and rmap cannot describe alternative user leaves. */
-	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
-		return true;
 	/* Are THPs disabled for this VMA? */
 	if (vm_flags & VM_NOHUGEPAGE)
 		return true;
@@ -385,6 +382,15 @@ static inline bool vma_thp_disabled(struct vm_area_struct *vma,
 	if (forced_collapse)
 		return false;
 	return mm_flags_test(MMF_DISABLE_THP_EXCEPT_ADVISED, vma->vm_mm);
+}
+
+static inline bool vma_thp_disabled(struct vm_area_struct *vma,
+		vm_flags_t vm_flags, bool forced_collapse)
+{
+	/* Native THP geometry and rmap cannot describe alternative user leaves. */
+	if (mm_page_size(vma->vm_mm) != PAGE_SIZE)
+		return true;
+	return __vma_thp_disabled(vma, vm_flags, forced_collapse);
 }
 
 static inline bool thp_disabled_by_hw(void)

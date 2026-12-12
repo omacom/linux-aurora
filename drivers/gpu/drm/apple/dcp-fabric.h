@@ -64,6 +64,7 @@ struct apple_dcp_typec_route {
 };
 
 int dcp_typec_phy_on(struct apple_dcp *dcp);
+bool dcp_typec_phy_release(struct apple_dcp *dcp);
 bool dcp_is_typec_output(struct apple_dcp *dcp);
 bool dcp_is_usb4_output(struct apple_dcp *dcp);
 bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *dcp);
@@ -80,6 +81,8 @@ bool dcp_has_typec_routes(struct platform_device *pdev);
 unsigned int dcp_typec_nr_ports(void);
 struct device_node *dcp_typec_port_of_node(unsigned int idx);
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev);
+bool dcp_typec_port_carries_stream(unsigned int idx, struct platform_device *pdev,
+				   unsigned int slot);
 #if IS_ENABLED(CONFIG_KUNIT)
 /* apple_drv.c: whether a native26 pipeline can drive Type-C port @port_idx */
 bool apple_typec_port_rgb8_only(struct platform_device **dcp, int num_dcp,
@@ -98,6 +101,9 @@ bool dcp_typec_fixed_crtcs(void);
 bool dcp_typec_dual_stream(void);
 bool dcp_typec_ordered_dual_stream(void);
 void dcp_typec_reorder(void);
+void dcp_typec_pipeline_changed(struct apple_dcp *dcp);
+void dcp_typec_handback_done(struct apple_dcp *dcp);
+bool dcp_typec_compositor(struct apple_dcp *dcp);
 bool dcp_typec_follows_crtc(struct apple_dcp *dcp);
 bool dcp_typec_follow_holder_off(struct drm_atomic_commit *state, struct drm_crtc *crtc,
 				 struct apple_connector *connector, struct apple_dcp *back);
@@ -130,11 +136,22 @@ int dcp_tunnel_dpin_activate(struct apple_dcp *dcp, u32 unit, bool active);
 
 /*
  * A T8132 dcpext adopted through the M4 26.6.2 backend (iomfb_m4.c,
- * t8132_ext_drm.c). A J773g dcpext on firmware 27.2 is an ordinary
- * firmware-27 pipe instead and is neither of these.
+ * t8132_ext_drm.c): its probe, teardown, sleep and DRM paths, and the
+ * firmware protocol they follow. A T8132 dcpext on firmware 27.2 is an
+ * ordinary firmware-27 pipe instead and is neither of these.
  */
 bool dcp_t8132_ext_m4_node(const struct device_node *np);
 bool dcp_is_t8132_ext(const struct apple_dcp *dcp);
+
+/*
+ * Any T8132 dcpext, whatever firmware backend drives it: its display
+ * crossbar, the DP IN tunnel pixel clocks it sources (2 or 4), the PHYs
+ * behind its Type-C routes and its Thunderbolt tunnel flow are hardware.
+ */
+bool dcp_t8132_ext_hw(const struct apple_dcp *dcp);
+
+/* A DPTX link report that belongs to an unanswered earlier release. */
+bool dcp_t8132_link_report_late(struct apple_dcp *dcp, const char *what);
 
 /* DCP probe, resume and endpoint teardown hooks. */
 static inline bool dcp_typec_routes_available(const struct device_node *routes)
@@ -148,6 +165,7 @@ void dcp_sleep_hold_phys(struct apple_dcp *dcp);
 void dcp_typec_route_park(struct apple_dcp *dcp);
 void dcp_typec_route_unpark(struct apple_dcp *dcp);
 int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2]);
 int dcp_fabric_sleep_withdraw(struct apple_dcp *dcp, s64 ms[2]);
 void dcp_fabric_sleep_done(struct apple_dcp *dcp);
 void dcp_typec_routes_disable(struct apple_dcp *dcp);
@@ -166,6 +184,8 @@ void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
+int dcp_ext_idle_wake(struct apple_dcp *dcp);
+void dcp_ext_idle_kick(struct apple_dcp *dcp);
 bool dcp_is_external_h17p(struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 

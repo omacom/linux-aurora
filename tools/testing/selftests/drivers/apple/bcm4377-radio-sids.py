@@ -114,7 +114,7 @@ struct apple_dart {
     bool locked, managed_failed, managed_lock, retained, retained_mtp, supports_bypass;
     bool four_level, per_stream, tunneled, fw_mirror, fw_handoff;
     bool pending, preserve_display;
-    bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale;
+    bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale, commands_gated;
     unsigned int display_writers, display_dark_writers;
     bool cold_gen3, cold_gen3_pcie;
     u32 cold_gen3_sids;
@@ -242,13 +242,14 @@ static void free_io_pgtable_ops(struct io_pgtable_ops *ops)
 }
 struct io_pgtable { struct io_pgtable_cfg cfg; };
 #define io_pgtable_ops_to_pgtable(p) (p)
-struct iommu_domain { int unused; };
+struct iommu_domain { const void *ops; int type; };
 struct apple_dart_domain {
     struct iommu_domain domain;
     struct io_pgtable *pgtbl_ops;
     struct apple_dart_atomic_stream_map stream_maps[2];
     void *dcp;
     u64 dma_offset;
+    bool finalized;
 };
 static struct apple_dart_domain *to_dart_domain(struct iommu_domain *p)
 { return (struct apple_dart_domain *)p; }
@@ -289,6 +290,10 @@ static int apple_dart_sleep_writer_get(struct apple_dart *d) { (void)d; writer_r
 static void apple_dart_sleep_writer_put(struct apple_dart *d, int gate)
 { (void)d; assert(gate==writer_gate && writer_refs>0); writer_refs--; }
 static void apple_dart_sleep_release_failed(void) { abort(); }
+/* Attach and map flushes: nothing is retired, so no retirement record. */
+struct apple_dart_retire;
+static void apple_dart_retire_fail(struct apple_dart_retire *retire,
+    struct apple_dart_stream_map *stream, int ret, bool reachable) { if (retire) abort(); }
 static u32 readl(const void *p) { (void)p; abort(); }
 static int apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *p,
         int op, bool range, unsigned long a, unsigned long b)
@@ -311,8 +316,9 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *d, struct apple_
 { (void)d; (void)c; return finalize_result; }
 static int apple_dart_setup_translation_locked(struct apple_dart_domain *d, struct apple_dart_stream_map *m)
 { (void)d; (void)m; abort(); }
-static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b)
-{ (void)c; (void)m; (void)b; abort(); }
+static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b, bool adopt)
+{ (void)c; (void)m; (void)b; (void)adopt; abort(); }
+static bool apple_dart_restore_deferred(struct apple_dart *d) { (void)d; return false; }
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *m, u64 a, u64 b)
 { (void)m; (void)a; (void)b; abort(); }
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *d)
@@ -330,6 +336,7 @@ struct apple_pcie_port {
     int sid_map_sz;
     u32 entries[16];
     void *base, *domain, *np;
+    struct device_node *commit_perst_np;
     bool started, needs_stop;
     unsigned long adopted_slots;
     unsigned irq;
@@ -349,6 +356,7 @@ static void apple_pcie_port_writel(struct apple_pcie_port *p, u32 v, unsigned o)
 static void apple_pcie_tunnel_stop(struct apple_pcie_port *p) { (void)p; pci_tunnel_stops++; }
 static void apple_pcie_rid2sid_write(struct apple_pcie_port *p, int slot, u32 v) { (void)p; (void)slot; (void)v; abort(); }
 static void apple_pcie_port_unregister_irqs(struct apple_pcie_port *p) { (void)p; }
+static void apple_pcie_port_storm_cancel(struct apple_pcie_port *p) { (void)p; }
 static void irq_set_chained_handler(unsigned i, void *f) { (void)i; (void)f; }
 static void synchronize_rcu(void) {}
 static void irq_dispose_mapping(unsigned i) { (void)i; }
@@ -410,6 +418,10 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *p, unsigned o)
                  'apple_dart_mod_streams(',
                  'static int apple_dart_domain_add_streams(',
                  'apple_dart_setup_translation(',
+                 'static void apple_dart_attach_paging_undo(',
+                 'static void apple_dart_attach_paging_drop_streams(',
+                 'static int apple_dart_cfg_pm_get(',
+                 'static void apple_dart_cfg_pm_put(',
                  'static int apple_dart_attach_dev_paging_unguarded(',
                  'static int apple_dart_attach_dev_paging_v27(',
                  'static int apple_dart_attach_dev_paging(',
@@ -836,7 +848,7 @@ int main(void)
     /* Later map/unmap synchronization also fails closed on a TLB timeout. */
     d.managed_failed=false;
     d.regs[DART_TCR(&d,1)/4]=1; d.regs[DART_TCR(&d,2)/4]=1;
-    assert(apple_dart_domain_flush_tlb_range(&attach,false,0,0)==-ETIMEDOUT);
+    assert(apple_dart_domain_flush_tlb_range(&attach,false,0,0,NULL)==-ETIMEDOUT);
     assert(d.managed_failed && !d.managed_lock && !pm_refs);
     assert(!d.regs[DART_TCR(&d,1)/4] && !d.regs[DART_TCR(&d,2)/4]);
     for (unsigned sid=3; sid<64; sid++) {

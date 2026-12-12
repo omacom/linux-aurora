@@ -2,8 +2,8 @@
 
 //! Admission and firmware start to READY.
 //!
-//! Admission (no firmware-visible writes): machine check (the T6030 board check
-//! `apple_pmp_t6030_board`, or the SoC's machine compatible), the PMP supplier on a SoC with
+//! Admission (no firmware-visible writes): machine check (the configuration's machine
+//! compatible: the SoC on T6030, the J516C on T6031), the PMP supplier on a SoC with
 //! the PMP AGX vote (`apple_pmp_j514s_gpu_prepare`, may return EPROBE_DEFER), the GPU regions and
 //! segments ([`super::adt`]: the ADT export, or the GPU device tree node), exact firmware TEXT
 //! identity ([`super::identity`]), MMIO windows, runtime-PM hold of the GFX domain.
@@ -57,7 +57,13 @@ pub(crate) mod glue {
 
     extern "C" {
         fn asahi_g15_sha256(data: *const u8, len: usize, out: *mut u8);
-        fn asahi_g15_board() -> bool;
+        fn asahi_g15_sha256_update(sctx: *mut core::ffi::c_void, data: *const u8, len: usize);
+        fn asahi_g15_sha256_stream(
+            feed: extern "C" fn(sctx: *mut core::ffi::c_void, arg: *mut core::ffi::c_void),
+            arg: *mut core::ffi::c_void,
+            out: *mut u8,
+        );
+        fn asahi_g15_current_comm(buf: *mut core::ffi::c_char, len: usize);
         fn asahi_g15_machine(compatible: *const core::ffi::c_char) -> bool;
         fn asahi_g15_hold_power(dev: *mut core::ffi::c_void);
         fn asahi_g15_release_power(dev: *mut core::ffi::c_void);
@@ -85,10 +91,40 @@ pub(crate) mod glue {
         out
     }
 
-    /// A J514S/J516S T6030 board (`apple_pmp_t6030_board()`).
-    pub(crate) fn board() -> bool {
-        // SAFETY: Reads the machine compatible strings only.
-        unsafe { asahi_g15_board() }
+    /// Streaming SHA-256 (`sha256_init`/`sha256_update`/`sha256_final`) without heap allocation.
+    pub(crate) fn sha256_stream<F: FnMut(&mut dyn FnMut(&[u8]))>(mut feed: F) -> [u8; 32] {
+        extern "C" fn trampoline<F: FnMut(&mut dyn FnMut(&[u8]))>(
+            sctx: *mut core::ffi::c_void,
+            arg: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: `arg` points to `feed` on `sha256_stream`'s stack for the duration of this
+            // synchronous callback, and `sctx` is valid until `trampoline` returns.
+            let feed = unsafe { &mut *(arg as *mut F) };
+            let mut update = |chunk: &[u8]| {
+                // SAFETY: `sctx` is active for this callback and `chunk` is valid for its length.
+                unsafe { asahi_g15_sha256_update(sctx, chunk.as_ptr(), chunk.len()) };
+            };
+            feed(&mut update);
+        }
+        let mut out = [0u8; 32];
+        // SAFETY: `trampoline` is invoked synchronously before `asahi_g15_sha256_stream` returns,
+        // `arg` points to `feed`, and `out` holds the 32-byte digest.
+        unsafe {
+            asahi_g15_sha256_stream(
+                trampoline::<F>,
+                (&mut feed as *mut F).cast(),
+                out.as_mut_ptr(),
+            );
+        }
+        out
+    }
+
+    /// Snapshot of `current->group_leader->comm` via `get_task_comm()`.
+    pub(crate) fn current_comm() -> [u8; 16] {
+        let mut buf = [0u8; 16];
+        // SAFETY: `buf` is valid for a 16-byte NUL-terminated write.
+        unsafe { asahi_g15_current_comm(buf.as_mut_ptr().cast(), buf.len()) };
+        buf
     }
 
     /// Exact enabled UAT reservation from the maintained boot-loader handoff.
@@ -448,7 +484,7 @@ impl Orphan {
     /// Drains the receive rings, if they exist.
     pub(crate) fn drain(&mut self) -> Result {
         if let Some(channels) = &mut self.channels {
-            channels.drain_rings(&self.session.dev, &mut self.events)?;
+            channels.drain_rings(&self.session.dev, &mut self.events, super::engine::now_ns())?;
         }
         Ok(())
     }
@@ -462,10 +498,13 @@ pub(crate) fn admit(
 ) -> Result<Admitted> {
     let dev = pdev.as_ref();
     let pmp = cfg.platform == hw::Platform::AdtWithPmp;
+    // The SoC (T6031: the board its reference words belong to). The firmware identity below
+    // is what admits a build; no board list is involved on T6030.
+    if !glue::machine(cfg.machine) {
+        dev_err!(dev, "G15: not a {} machine\n", cfg.name);
+        return Err(ENODEV);
+    }
     if pmp {
-        if !glue::board() {
-            return Err(ENODEV);
-        }
         // Retain the PMP supplier (and its AGX bridge) before any vote.
         // SAFETY: `dev` is the bound GPU device.
         let ret = unsafe { glue::asahi_g15_pmp_prepare(dev.as_raw().cast()) };
@@ -476,9 +515,6 @@ pub(crate) fn admit(
             }
             return Err(err);
         }
-    } else if !glue::machine(cfg.machine) {
-        dev_err!(dev, "G15: not a {} machine\n", cfg.name);
-        return Err(ENODEV);
     } else {
         // No PMP vote here, but the first start follows the native display all the same.
         // SAFETY: `dev` is the bound GPU device.
@@ -573,7 +609,7 @@ fn run(
         if magic == runtime::READY_MAGIC && ready == 1 {
             break;
         }
-        channels.drain_rings(&dev, events)?;
+        channels.drain_rings(&dev, events, super::engine::now_ns())?;
         session.check()?;
         if start.elapsed() > Delta::from_millis(2000) {
             let (magic, ready) = init.readiness()?;
@@ -595,7 +631,7 @@ fn run(
         ready
     );
     devctl_op(session, channels, events, init, devctl::IMPORT_GLOBALS)?;
-    channels.drain_rings(&dev, events)?;
+    channels.drain_rings(&dev, events, super::engine::now_ns())?;
     dev_info!(
         dev,
         "M3: firmware accepted owned initdata and device controls\n"

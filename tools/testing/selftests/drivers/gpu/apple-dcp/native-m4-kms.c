@@ -24,12 +24,15 @@ static void require(int ok, const char *what)
 	}
 }
 
+static unsigned int completed_sequence;
+
 static void complete(int fd, unsigned sequence, unsigned sec, unsigned usec, void *data)
 {
-	(void)fd; (void)sequence; (void)sec; (void)usec;
+	(void)fd; (void)sec; (void)usec;
 	unsigned *seen = data;
 	require(seen && !*seen, "no duplicate or foreign flip completion");
 	++*seen;
+	completed_sequence = sequence;
 }
 
 static void wait_flip(int fd, unsigned *seen)
@@ -126,9 +129,12 @@ int main(int argc, char **argv)
 	require(!drmModeSetCrtc(fd, crtc, fbs[0], 0, 0, &connector, 1, &mode), "initial native modeset");
 	/* Distinct cookies remain alive for every request, including late replies. */
 	unsigned seen[61] = {0};
+	unsigned int sequence = 0;
 	for (unsigned i = 0; i < 60; ++i) {
 		require(!drmModePageFlip(fd, crtc, fbs[(i + 1) & 1], DRM_MODE_PAGE_FLIP_EVENT, &seen[i]), "page flip");
 		wait_flip(fd, &seen[i]);
+		require(completed_sequence > sequence, "page flip sequence advances");
+		sequence = completed_sequence;
 		if (i % 10 == 9)
 			printf("KMS completed flips=%u\n", i + 1);
 	}
@@ -147,6 +153,9 @@ int main(int argc, char **argv)
 	require(request && drmModeAtomicAddProperty(request, crtc, active, 1) >= 0, "CRTC-only request");
 	require(!drmModeAtomicCommit(fd, request, DRM_MODE_PAGE_FLIP_EVENT, &seen[60]), "CRTC-only atomic commit");
 	wait_flip(fd, &seen[60]);
+	/* No swap went out: the sequence may count the refreshes since, never back. */
+	require(completed_sequence >= sequence, "CRTC-only commit keeps the flip sequence");
+	printf("KMS flip sequence last=%u crtc-only=%u\n", sequence, completed_sequence);
 	drmModeAtomicFree(request);
 	drmModeFreeObjectProperties(props);
 	for (unsigned i = 0; i < 20; i++) {

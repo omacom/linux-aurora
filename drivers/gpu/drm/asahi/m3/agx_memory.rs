@@ -10,3 +10,9 @@ pub(crate) fn publish() {
     // SAFETY: Orders preceding WC buffer stores before a device doorbell.
     unsafe { core::arch::asm!("dsb oshst", options(nostack, preserves_flags)) };
 }
+
+/// Orders preceding receive-ring slot loads before the consumer-index store
+/// that hands those slots back to the firmware DMA master.
+pub(crate) fn release_slots() {
+    kernel::sync::barrier::dma_mb(kernel::sync::barrier::Full);
+}

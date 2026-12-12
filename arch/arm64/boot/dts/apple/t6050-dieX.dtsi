@@ -163,6 +163,7 @@
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dart_dcpext0) 23>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 		/* The bandwidth request (BIRQ 0x36) on the die's PMC */
 		apple,bw-scratch = <&DIE_NODE(dcpext0_pmc) 0 5 0x2c000>;
 		/*

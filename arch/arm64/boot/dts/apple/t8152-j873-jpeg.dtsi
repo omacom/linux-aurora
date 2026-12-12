@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J873g: Apple JPEG engines (jpeg0 and jpeg1, described in t8152-peripherals.dtsi). */
+
+&ps_jpg0 {
+	status = "okay";
+};
+
+&ps_jpg1 {
+	status = "okay";
+};
+
+&jpeg_dart {
+	status = "okay";
+};
+
+&jpeg0 {
+	status = "okay";
+};
+
+&jpeg1 {
+	status = "okay";
+};

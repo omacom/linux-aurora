@@ -12,14 +12,36 @@
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "qspi-nvram.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)";
+
+	aliases {
+		dcpext0 = &dcpext0;
+	};
 };
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516c.bin";
+	/* Palm classes flicker onto fingers for single reports. */
+	apple,palm-debounce;
+};
+
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j516c.bin";
+};
+
+&port00 {
+	/* CLKREQ# routed on AP GPIO 0 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&port01 {
+	/* CLKREQ# routed on AP GPIO 1 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
 };
 
 &wifi0 {
@@ -66,9 +88,193 @@
 };
 
 &i2c8 {
+	status = "okay";
+
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6031-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
 };
+
+&smc {
+	apple,sleep-wake-type;
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+};
+
+&jack_codec {
+	cirrus,sleep-quiesce;
+};
+
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&hpm0 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};
+
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+/*
+ * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
+ * of each ATC and its DPTX target is the ATC index. The display gate enables it
+ * and the routes once the boot loader has readied its firmware.
+ */
+&dcpext0 {
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec0_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec1_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec2_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
+	};
+};
+
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
+ * loader leaves it off; let genpd keep it off instead of forcing it on.
+ */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
+};
+
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
+/*
+ * The T6031 video decoder snoops the CPU caches. Set here, not in
+ * t6031.dtsi, because the T6034 boards share that file and are untested.
+ */
+&avd {
+	dma-coherent;
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

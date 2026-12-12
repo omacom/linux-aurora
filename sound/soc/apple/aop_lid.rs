@@ -461,7 +461,9 @@ unsafe extern "C" fn lid_disconnect(handle: *mut bindings::input_handle) {
     data.forget(&lid);
 }
 
-/// The lid bookkeeping behind the microphone jack.
+/// The lid bookkeeping behind the microphone jack.  Run once, from
+/// snd-soc-aop: the other modules that build this file in set `aop_lid_shared`.
+#[cfg(not(aop_lid_shared))]
 #[kunit_tests(snd_soc_apple_aop_lid)]
 mod lid_tests {
     use super::*;

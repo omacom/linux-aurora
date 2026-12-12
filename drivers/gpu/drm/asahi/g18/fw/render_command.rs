@@ -4,11 +4,11 @@
 //! channel configuration, SKSM kick-entry operands and tag14 kicks.
 //!
 //! Every byte follows the original AGXTAChannelSKSM::submitBuffer
-//! (0xfffffe0008c837ac) and AGX3DChannelSKSM::submitBuffer (0xfffffe0008bbb500)
+//! and AGX3DChannelSKSM::submitBuffer
 //! field writers, the register-list placement of the HAL400 generators
-//! (TAChannelSKSM::generateRegisterList 0xfffffe0008c4e1b4,
-//! 3DChannelSKSM::generateRegisterListFor3D 0xfffffe0008c3abe8) and the
-//! KSMKickQueue TA/3D wrappers (0xfffffe0008c4a9e4 / 0xfffffe0008c4a794).
+//! (TAChannelSKSM::generateRegisterList,
+//! 3DChannelSKSM::generateRegisterListFor3D) and the
+//! KSMKickQueue TA/3D wrappers.
 //! Parity is established by a native render-command audit,
 //! which executes those functions unmodified.
 //!
@@ -52,14 +52,14 @@ const PROGRAM_AREA: usize = 0x700;
 const REGISTER_BYTES: usize = 12;
 pub(crate) const G18_PROGRAM_CAPACITY: usize = PROGRAM_AREA / REGISTER_BYTES;
 /// The TA generator mirrors the first 0x1c898 value into command +0x85e and
-/// later emits 0x1c899 with bit 0 set (0xfffffe0008c4f690 / 0x8c4fff0).
+/// later emits 0x1c899 with bit 0 set.
 const TA_DISPATCH_REGISTER: u32 = 0x1c898;
 /// generateRegisterListFor3D mirrors its 0x10038 value (appended as the
 /// 64-bit entry 0x10039) into command +0x1f58 (0x8c3bfe8), then clears +0x1f60
 /// (0x8c3c0d0). Register numbers are matched without the width bit 0.
 const FRAGMENT_TILE_REGISTER: u32 = 0x10038;
 
-/// Native KSMKickQueue QoS class table 0xfffffe00071524d8, index 3/4/5 for
+/// Native KSMKickQueue QoS class table, index 3/4/5 for
 /// TA/3D/CL when the scheduler has no override (+0xc68 == 0).
 pub(crate) const G18_TA_QOS_CLASS: u8 = 12;
 pub(crate) const G18_3D_QOS_CLASS: u8 = 24;

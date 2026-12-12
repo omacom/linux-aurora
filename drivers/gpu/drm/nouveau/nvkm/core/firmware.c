@@ -245,6 +245,7 @@ nvkm_firmware_ctor(const struct nvkm_firmware_func *func, const char *name,
 						GFP_KERNEL);
 		if (fw->img) {
 			memcpy(fw->img, src, fw->len);
+			dma_sync_single_for_device(fw->device->dev, addr, len, DMA_TO_DEVICE);
 			fw->phys = addr;
 		}
 

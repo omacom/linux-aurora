@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * KUnit tests for the Apple SMC GPIO driver: the gPxx key names, the output
- * command words, the board-specific lines (J700 pcIO outputs, the J713 radio
- * line) with their cached levels, the DT command templates and the
+ * command words, the board-specific lines (J700 pcIO outputs, the built-in
+ * gP13 radio template) with their cached levels, the DT command templates and the
  * pcIO output-command variant.
  *
  * SMC writes go to a static stub on apple_smc_write() (see
@@ -106,7 +106,7 @@ static struct macsmc_gpio_test *macsmc_gpio_test_alloc(struct kunit *test,
 	ctx->smcgp = &ctx->gpio;
 	ctx->smcgp->dev = ctx->dev;
 	ctx->smcgp->smc = &ctx->smc;
-	mutex_init(&ctx->smcgp->j713_reg_on_lock);
+	mutex_init(&ctx->smcgp->output_lock);
 
 	kunit_activate_static_stub(test, apple_smc_write, macsmc_gpio_test_write);
 	return ctx;
@@ -114,13 +114,12 @@ static struct macsmc_gpio_test *macsmc_gpio_test_alloc(struct kunit *test,
 
 /* The chip macsmc_gpio_probe() registers, on an SMC without GPIO keys. */
 static void macsmc_gpio_test_register(struct kunit *test, struct macsmc_gpio_test *ctx,
-				      smc_key base_key, bool j700, bool j713)
+				      smc_key base_key, bool j700)
 {
 	struct macsmc_gpio *smcgp = ctx->smcgp;
 
 	smcgp->base_key = base_key;
 	smcgp->j700_pcio = j700;
-	smcgp->j713 = j713;
 	KUNIT_ASSERT_EQ(test, macsmc_gpio_parse_templates(smcgp), 0);
 
 	smcgp->gc.label = "macsmc-gpio-test";
@@ -182,7 +181,7 @@ static void macsmc_gpio_test_set_plain(struct kunit *test)
 	struct macsmc_gpio_test *ctx = macsmc_gpio_test_alloc(test, "gpio", NULL);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false, false);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 5, 1), 0);
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 0x2c, 0), 0);
 	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 2);
@@ -193,14 +192,27 @@ static void macsmc_gpio_test_set_plain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 5, 1), -EIO);
 }
 
-/* On the J713 family gP13 is the radio's reg_on: template | level, cached. */
-static void macsmc_gpio_test_j713_reg_on(struct kunit *test)
+/*
+ * The built-in gP13 radio template that probe falls back to when the device
+ * tree lists none: a write-only templated output.
+ */
+static void macsmc_gpio_test_legacy_radio(struct macsmc_gpio *smcgp)
+{
+	smcgp->output_template[MACSMC_LEGACY_RADIO_REG_ON_GPIO] =
+		MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE;
+	set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_template_valid);
+	set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_write_only);
+}
+
+/* The fallback gP13 is the radio's reg_on: template | level, cached. */
+static void macsmc_gpio_test_legacy_radio_reg_on(struct kunit *test)
 {
 	struct macsmc_gpio_test *ctx = macsmc_gpio_test_alloc(test, "gpio", NULL);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
-	const unsigned int pin = MACSMC_J713_RADIO_REG_ON_GPIO;
+	const unsigned int pin = MACSMC_LEGACY_RADIO_REG_ON_GPIO;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false, true);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
+	macsmc_gpio_test_legacy_radio(ctx->smcgp);
 	KUNIT_EXPECT_EQ(test, gc->get_direction(gc, pin), GPIO_LINE_DIRECTION_OUT);
 	/* No readback: nothing is known before the first write. */
 	KUNIT_EXPECT_EQ(test, gc->get(gc, pin), -EOPNOTSUPP);
@@ -211,9 +223,9 @@ static void macsmc_gpio_test_j713_reg_on(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gc->get(gc, pin), 0);
 	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 2);
 	macsmc_gpio_test_expect_write(test, ctx, 0, _SMC_KEY("gP13"), 4,
-				      MACSMC_J713_RADIO_REG_ON_TEMPLATE | 1);
+				      MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE | 1);
 	macsmc_gpio_test_expect_write(test, ctx, 1, _SMC_KEY("gP13"), 4,
-				      MACSMC_J713_RADIO_REG_ON_TEMPLATE);
+				      MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE);
 
 	/* A failed write does not change the reported level. */
 	ctx->write_ret = -ETIMEDOUT;
@@ -221,24 +233,19 @@ static void macsmc_gpio_test_j713_reg_on(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gc->get(gc, pin), 0);
 }
 
-/* The radio line is gP13 only: not gp13, not another gP pin. */
-static void macsmc_gpio_test_j713_other_lines(struct kunit *test)
+/* Without the template gP13 is a plain line; with it, other pins stay plain. */
+static void macsmc_gpio_test_legacy_radio_other_lines(struct kunit *test)
 {
 	struct macsmc_gpio_test *ctx = macsmc_gpio_test_alloc(test, "gpio", NULL);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GPL, false, true);
-	KUNIT_EXPECT_EQ(test, gc->set(gc, MACSMC_J713_RADIO_REG_ON_GPIO, 1), 0);
-	macsmc_gpio_test_expect_write(test, ctx, 0, _SMC_KEY("gp13"), 4, CMD_OUTPUT | 1);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
+	KUNIT_EXPECT_EQ(test, gc->set(gc, MACSMC_LEGACY_RADIO_REG_ON_GPIO, 1), 0);
+	macsmc_gpio_test_expect_write(test, ctx, 0, _SMC_KEY("gP13"), 4, CMD_OUTPUT | 1);
 
-	ctx->smcgp->base_key = GPIO_TEST_GP;
-	KUNIT_EXPECT_EQ(test, gc->set(gc, MACSMC_J713_RADIO_REG_ON_GPIO - 1, 1), 0);
+	macsmc_gpio_test_legacy_radio(ctx->smcgp);
+	KUNIT_EXPECT_EQ(test, gc->set(gc, MACSMC_LEGACY_RADIO_REG_ON_GPIO - 1, 1), 0);
 	macsmc_gpio_test_expect_write(test, ctx, 1, _SMC_KEY("gP12"), 4, CMD_OUTPUT | 1);
-
-	/* Without the J713 flag gP13 is a plain line too. */
-	ctx->smcgp->j713 = false;
-	KUNIT_EXPECT_EQ(test, gc->set(gc, MACSMC_J713_RADIO_REG_ON_GPIO, 0), 0);
-	macsmc_gpio_test_expect_write(test, ctx, 2, _SMC_KEY("gP13"), 4, CMD_OUTPUT);
 }
 
 static const u32 macsmc_gpio_test_out_tmpl[] = { 5, 0x00a00000, 0x3e, 0x00300000 };
@@ -255,7 +262,7 @@ static void macsmc_gpio_test_output_template(struct kunit *test)
 		macsmc_gpio_test_alloc(test, "gpio", macsmc_gpio_test_out_props);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false, false);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
 	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 5));
 	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 0x3e));
 	KUNIT_EXPECT_FALSE(test, gpiochip_line_is_valid(gc, 6));
@@ -289,7 +296,7 @@ static void macsmc_gpio_test_j700_pcio(struct kunit *test)
 		macsmc_gpio_test_alloc(test, "gpio", macsmc_gpio_test_pcio_props);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, true, false);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, true);
 	KUNIT_EXPECT_EQ(test, gc->get_direction(gc, MACSMC_J700_AFE_RESET_GPIO),
 			GPIO_LINE_DIRECTION_OUT);
 
@@ -333,7 +340,7 @@ static void macsmc_gpio_test_valid_mask(struct kunit *test)
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 	unsigned int i, valid = 0;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, true, false);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, true);
 	for (i = 0; i < MAX_GPIO; i++)
 		valid += gpiochip_line_is_valid(gc, i);
 	KUNIT_EXPECT_EQ(test, valid, 5);
@@ -352,7 +359,7 @@ static void macsmc_gpio_test_pcio_template_not_j700(struct kunit *test)
 		macsmc_gpio_test_alloc(test, "gpio", macsmc_gpio_test_pcio_props);
 	struct gpio_chip *gc = &ctx->smcgp->gc;
 
-	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false, false);
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
 	KUNIT_EXPECT_FALSE(test, gpiochip_line_is_valid(gc, 21));
 	KUNIT_EXPECT_FALSE(test, gpiochip_line_is_valid(gc, MACSMC_J700_AFE_RESET_GPIO));
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 21, 1), 0);
@@ -444,15 +451,53 @@ static void macsmc_gpio_test_pcio_outputs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, gc->set(gc, 0, 0), -EBUSY);
 }
 
+static int macsmc_gpio_test_trailing_key(struct apple_smc *smc, int index,
+					 smc_key *key)
+{
+	if (index < 0 || index >= smc->key_count)
+		return -EINVAL;
+
+	if (index == 8) {
+		*key = _SMC_KEY("gP00");
+		return 0;
+	}
+	if (index == 9) {
+		*key = _SMC_KEY("gP01");
+		return 0;
+	}
+	return -ENOENT;
+}
+
+/* GPIO keys at the end of the SMC key table must not query past key_count. */
+static void macsmc_gpio_test_valid_mask_trailing_keys(struct kunit *test)
+{
+	struct macsmc_gpio_test *ctx = macsmc_gpio_test_alloc(test, "gpio", NULL);
+	struct gpio_chip *gc = &ctx->smcgp->gc;
+	unsigned int i, valid = 0;
+
+	kunit_activate_static_stub(test, macsmc_gpio_get_key_by_index,
+				   macsmc_gpio_test_trailing_key);
+	ctx->smc.key_count = 10;
+	ctx->smcgp->first_index = 8;
+
+	macsmc_gpio_test_register(test, ctx, GPIO_TEST_GP, false);
+	for (i = 0; i < MAX_GPIO; i++)
+		valid += gpiochip_line_is_valid(gc, i);
+	KUNIT_EXPECT_EQ(test, valid, 2);
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 0));
+	KUNIT_EXPECT_TRUE(test, gpiochip_line_is_valid(gc, 1));
+}
+
 static struct kunit_case macsmc_gpio_test_cases[] = {
 	KUNIT_CASE(macsmc_gpio_test_key_name),
 	KUNIT_CASE(macsmc_gpio_test_key_nr),
 	KUNIT_CASE(macsmc_gpio_test_set_plain),
-	KUNIT_CASE(macsmc_gpio_test_j713_reg_on),
-	KUNIT_CASE(macsmc_gpio_test_j713_other_lines),
+	KUNIT_CASE(macsmc_gpio_test_legacy_radio_reg_on),
+	KUNIT_CASE(macsmc_gpio_test_legacy_radio_other_lines),
 	KUNIT_CASE(macsmc_gpio_test_output_template),
 	KUNIT_CASE(macsmc_gpio_test_j700_pcio),
 	KUNIT_CASE(macsmc_gpio_test_valid_mask),
+	KUNIT_CASE(macsmc_gpio_test_valid_mask_trailing_keys),
 	KUNIT_CASE(macsmc_gpio_test_pcio_template_not_j700),
 	KUNIT_CASE(macsmc_gpio_test_template_errors),
 	KUNIT_CASE(macsmc_gpio_test_pcio_outputs),

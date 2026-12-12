@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,t6020-sleep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6020 and T6021 system sleep controls
+
+maintainers:
+  - Diljit Singh <hey@djdev.me>
+
+description: |
+  The registers a kernel running directly at EL2 on the Apple T6020 (M2 Pro)
+  and T6021 (M2 Max) writes to enter and return from suspend-to-RAM and to power its secondary
+  CPUs off. They belong to several hardware blocks, some of which other drivers
+  also use, so this node overlaps those drivers' register ranges and the driver
+  does not claim them. Every range comes from the ADT's /arm-io/pmgr, wdt,
+  nub-spmi0 and nub-spmi1 nodes.
+
+properties:
+  compatible:
+    oneOf:
+      - const: apple,t6020-sleep
+      - items:
+          - const: apple,t6021-sleep
+          - const: apple,t6020-sleep
+
+  reg:
+    minItems: 15
+    items:
+      - description: PMGR power states, west block
+      - description: PMGR power states, east block
+      - description: PMGR_MINI (always-on) power states
+      - description: GPU-side PMGR power states
+      - description: power gates of the CPU complexes' CPMs
+      - description: CPU start/stop block
+      - description: control words of the CPU, ANE, display and AVE complexes
+      - description: S2R commit word
+      - description: AON watchdog
+      - description: SPMI controller of the PMU (nub-spmi0)
+      - description: second nub SPMI controller (nub-spmi1)
+      - description: wake controller masks and status
+      - description: SoC clock generator words parked for the sleep
+      - description: PLL off-mode control
+      - description: always-on configuration word that keeps AFR powered
+      - description: PMGR power states, south block (T6021)
+
+  reg-names:
+    minItems: 15
+    items:
+      - const: ps
+      - const: ps-east
+      - const: ps-aon
+      - const: ps-gfx
+      - const: pwrgate
+      - const: cpu-start
+      - const: cluster
+      - const: commit
+      - const: wdt
+      - const: spmi
+      - const: spmi1
+      - const: wake
+      - const: clk-mux
+      - const: pll
+      - const: aon-cfg
+      - const: ps-south
+
+  apple,pinctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The AP pin controller, whose pins a deep sleep resets.
+
+  apple,pinctrl-skip-pins:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Pins neither saved nor restored.
+
+  apple,wake-enable:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 32
+    description:
+      The wake controller sources left enabled across a sleep, by number, as
+      the ADT's /arm-io/pmgr ap-wake-sources lists them for the board. The
+      PMU's RTC alarm (54) must be among them.
+
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - apple,wake-enable
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6021-sleep
+    then:
+      properties:
+        reg:
+          minItems: 16
+        reg-names:
+          minItems: 16
+    else:
+      properties:
+        reg:
+          maxItems: 15
+        reg-names:
+          maxItems: 15
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        sleep-controller@28e080000 {
+            compatible = "apple,t6020-sleep";
+            reg = <0x2 0x8e080000 0x0 0xc000>,
+                  <0x2 0x90280000 0x0 0xc000>,
+                  <0x2 0x9e280000 0x0 0x4000>,
+                  <0x4 0x04e80000 0x0 0x4000>,
+                  <0x2 0x8e08c000 0x0 0x100>,
+                  <0x2 0x8e0a8000 0x0 0x18>,
+                  <0x2 0x8e088000 0x0 0x40>,
+                  <0x2 0x9e5c4000 0x0 0x4>,
+                  <0x2 0x9e2c4000 0x0 0x100>,
+                  <0x2 0x9e114000 0x0 0x100>,
+                  <0x2 0x9e154000 0x0 0x100>,
+                  <0x2 0x9e004000 0x0 0x100>,
+                  <0x2 0x8e038000 0x0 0x200>,
+                  <0x2 0x8e224000 0x0 0x4>,
+                  <0x2 0x9e2cd010 0x0 0x4>;
+            reg-names = "ps", "ps-east", "ps-aon", "ps-gfx", "pwrgate",
+                        "cpu-start", "cluster", "commit", "wdt", "spmi",
+                        "spmi1", "wake", "clk-mux", "pll", "aon-cfg";
+            apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
+                                 126 127 128 129 130 131 132 133 223>;
+        };
+    };

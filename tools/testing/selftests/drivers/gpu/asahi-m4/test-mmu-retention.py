@@ -55,7 +55,9 @@ fn uat(m4:bool,firmware:UatFirmware)->Rc<UatInner>{uat_with(m4,firmware,false,fa
 fn uat_with(m4:bool,firmware:UatFirmware,clean_poc:bool,clean_tables:bool)->Rc<UatInner>{Rc::new(UatInner{firmware,m4_adopted:m4,clean_poc,failed:AtomicBool::new(false),shared:Mutex::new(UatShared{handoff:Handoff::new(),ttbs:std::array::from_fn(|_|SlotTTBS{ttb0:AtomicU64::new(0),ttb1:AtomicU64::new(0)}),map_kernel_to_user:!m4,kernel_ttb1:0x800000000,binding_generations:[0;64],binding_published:[false;64],owned_user_roots:[0;64],clean_poc,quirks:Quirks{handoff_lock:true,clean_tables}})})}
 #[derive(Clone,Copy)]struct Prot{cached:bool}impl Prot{fn is_cached_noncoherent(&self)->bool{self.cached}}
 struct Mutation;impl Drop for Mutation{fn drop(&mut self){MUTATIONS.fetch_sub(1,Ordering::Relaxed);}}
-struct MapTable{fail:bool}impl MapTable{fn unmap_pages(&mut self,_r:Range<u64>)->Result{LEAF_CLEARS.fetch_add(1,Ordering::Relaxed);if self.fail{Err(EIO)}else{Ok(())}}}
+struct MapTable{fail:bool}impl MapTable{fn unmap_pages(&mut self,_r:Range<u64>)->Result{LEAF_CLEARS.fetch_add(1,Ordering::Relaxed);if self.fail{Err(EIO)}else{Ok(())}}
+// A failed unmap leaves the range's leaves live.
+fn first_live_leaf(&mut self,r:Range<u64>)->Result<Option<(u64,u64)>>{Ok(if self.fail{Some((r.start,r.end))}else{None})}}
 struct OwnerState{dev:(),is_kernel:bool,page_table:MapTable}impl OwnerState{fn mapping_mutation(&mut self)->Mutation{MUTATIONS.fetch_add(1,Ordering::Relaxed);Mutation}fn slot(&self)->Option<u32>{Some(0)}fn tlbi_range(&self,_a:u8,_v:u64,_s:usize){}fn tlbi_contexts_naming_root(&self,_v:u64,_s:usize){}}
 struct Owner(RefCell<OwnerState>);impl Owner{fn lock_inner(&self)->std::cell::RefMut<'_,OwnerState>{self.0.borrow_mut()}}
 struct PinBo;struct KernelMappingInner{owner:Rc<Owner>,uat_inner:Rc<UatInner>,prot:Prot,mapped_size:usize,_bo:Rc<PinBo>,private:Option<std::sync::Arc<AtomicU64>>}
@@ -65,10 +67,10 @@ struct KernelMapping(ManuallyDrop<Node>);impl KernelMapping{fn iova(&self)->u64{
 '''
 map_drop=body(mm,'impl Drop for KernelMapping {')
 # The actual PageTable Drop chooses whether to visit/free physical pages; the mock records those effects.
-pages=r'''
+pages='#[derive(Clone,Copy)]\n'+body(pt,'enum Missing {')+r'''
 struct Page;impl Page{unsafe fn from_phys(_p:u64){ROOT_FREES.fetch_add(1,Ordering::Relaxed);}}
 struct UatPageTable{retained:bool,ttb_owned:bool,ttb:u64,va_range:Range<u64>}
-impl UatPageTable{fn new()->Self{Self{retained:false,ttb_owned:true,ttb:0x804000000,va_range:0..0x4000}}fn with_pages<F>(&mut self,_r:Range<u64>,_a:bool,_f:bool,mut f:F)->Result where F:FnMut(u64,&[AtomicU64])->Result{TREE_FREES.fetch_add(1,Ordering::Relaxed);f(0,&[AtomicU64::new(0)])}
+impl UatPageTable{fn new()->Self{Self{retained:false,ttb_owned:true,ttb:0x804000000,va_range:0..0x4000}}fn with_pages<F>(&mut self,_r:Range<u64>,_a:Missing,_f:bool,mut f:F)->Result where F:FnMut(u64,&[AtomicU64])->Result{TREE_FREES.fetch_add(1,Ordering::Relaxed);f(0,&[AtomicU64::new(0)])}
 '''+body(pt,'pub(crate) fn retain(')+'}\n'+body(pt,'impl Drop for UatPageTable {')
 bindings=r'''
 #[derive(Clone,Copy)]struct Token(u32);impl Token{fn last_slot(&self)->u32{self.0}}

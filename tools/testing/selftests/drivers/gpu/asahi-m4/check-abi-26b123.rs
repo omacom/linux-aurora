@@ -7,7 +7,7 @@ extern crate self as kernel;
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const E2BIG:i32=7; }
 mod uapi {include!("public-uapi.rs");}
 mod hw {
-    pub enum GpuVariant {G, S}
+    pub enum GpuVariant {G, S, C}
     pub mod engine {pub const COMPUTE_SEED:u32=0x100;}
     pub mod client {pub const PB_HEAP_SIZE:u64=0x10000000;}
     pub(crate) use super::backend_hw::FwAbi;
@@ -22,6 +22,16 @@ mod adt {
 mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
+}
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
 }
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
@@ -126,12 +136,12 @@ fn render(out: &std::path::Path) {
     u.stencil.comp_stride = 2 << 14;
     u.bg.usc = 0x10000; u.eot.usc = 0x20000;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         parameter_id: 3, generation: 254, activity: [f + 0x900004, f + 0xa00008],
-        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40,
+        counter: [4, 3], uma_submitted: 4, uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71],
         ..Default::default()
     };
     let p = encode::PassRefs {
@@ -281,9 +291,9 @@ fn compute_work(out: &std::path::Path) {
     assert!(w[0x89b..0x8ab].iter().all(|&b| b == 0));
     assert!(w[0x8e0..compute::SEQ_EMBEDDED].iter().all(|&b| b == 0), "beyond the cached prefix");
     assert_eq!(&w[compute::SEQ_EMBEDDED..compute::SEQ_EMBEDDED + compute::SEQ_SIZE], &q[..]);
-    // Separate uncached descriptor_fw: work+0x86a and seq+0x160 point to descriptor_fw,
+    // Separate descriptor_fw: work+0x86a and seq+0x160 point to descriptor_fw,
     // compute_uma_manager_image matches the embedded descriptor layout, and displaced-reuse
-    // validation checks manager::INDEX against r.uma_slot.
+    // validation of private descriptors checks manager::INDEX against r.uma_slot.
     let r_sep = encode::ComputeRefs { descriptor_fw: f + 0x580000, ..r };
     let (mut w_sep, mut q_sep) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
     encode::encode_compute_for(
@@ -306,6 +316,65 @@ fn compute_work(out: &std::path::Path) {
     bad_idx[fw::graph::manager::INDEX..fw::graph::manager::INDEX + 4]
         .copy_from_slice(&(r_sep.uma_slot + 1).to_le_bytes());
     assert!(encode::validate_compute_descriptor(&r_sep, &bad_idx, r_sep.submitted - 1).is_err());
+    // A VM-shared manager is a slot record the host fills before publication
+    // (`SharedComputeUmaInner::init_record`) and never reads back: WORK anchored to the record's
+    // own VA, the physical slot, the counter pointer, the allocator cursors and total at their
+    // seed, then COMPLETED at the host's submission count.
+    let mut shared_desc = fw::buffer::compute_uma_manager_image(
+        r_sep.descriptor_fw, r_sep.uma_slot, r_sep.pool_state_gva, r_sep.page_list_gva,
+        r_sep.counter_fw, 8192, fw::graph::manager::UNK_1C_VALUE,
+    );
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    assert_eq!(r64(&shared_desc, fw::graph::manager::WORK), r_sep.descriptor_fw, "self VA");
+    assert_eq!(word(&shared_desc, fw::graph::manager::INDEX), r_sep.uma_slot, "physical slot");
+    assert_eq!(r64(&shared_desc, fw::graph::manager::COUNTER), r_sep.counter_fw, "counter pointer");
+    assert_eq!(
+        (
+            word(&shared_desc, 0x20),
+            word(&shared_desc, 0x24),
+            word(&shared_desc, 0x28),
+            word(&shared_desc, 0x2c),
+        ),
+        (0, 8192, 0, 8192),
+        "head, tail, flag and total at their seed",
+    );
+    assert_eq!(r64(&shared_desc, fw::graph::manager::COMPLETED), 0);
+    shared_desc[fw::graph::manager::COMPLETED..fw::graph::manager::COMPLETED + 8]
+        .copy_from_slice(&(r_sep.submitted - 1).to_le_bytes());
+    assert_eq!(
+        r64(&shared_desc, fw::graph::manager::COMPLETED),
+        r_sep.submitted - 1,
+        "initial completion ordinal"
+    );
+    assert_ne!(
+        &shared_desc[..8],
+        &desc[..8],
+        "a shared record is self-anchored, not work-anchored"
+    );
+    // Without user timestamps, 26B123's Timestamp operations name the unit's uncached ITS pair as
+    // their destinations (its internal ticks in the ASC-cached work image can stay invisible to
+    // the host, #5487); 25G83, which writes ITS itself, leaves the pair empty.
+    for (layout, internal) in [(&compute::V25G83, false), (&compute::V26B123, true)] {
+        let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+        encode::encode_compute_for(layout, &r, &c, &att, &[0; 2], 1, 1, 1, &mut w, &mut q).unwrap();
+        let pair = if internal { [r.its, r.its + 8] } else { [0, 0] };
+        assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], pair, "destination pair");
+        for record in [compute::TS_START, compute::TS_END] {
+            assert_eq!(r64(&q, record + 0x24), if internal { r.work + 0x844 } else { 0 });
+            assert_eq!(r64(&q, record + 0xc), r.work + 0x834, "internal ITS pointers unchanged");
+        }
+    }
+    // User timestamps keep their own destinations on either ABI.
+    let (mut w, mut q) = ([0xa5; compute::WORK_SIZE], [0xa5; compute::SEQ_SIZE]);
+    encode::encode_compute_for(&compute::V26B123, &r, &c, &att, &ts, 1, 1, 1, &mut w, &mut q)
+        .unwrap();
+    assert_eq!([r64(&w, 0x844), r64(&w, 0x84c)], ts);
+    // Only the unit's own ITS pair may stand in for a timestamp alias.
+    let other = [r.its + 0x40, r.its + 0x48];
+    let alias = encode::encode_compute_for(
+        &compute::V26B123, &r, &c, &att, &other, 1, 1, 1, &mut w, &mut q,
+    );
+    assert!(alias.is_err());
     for (name, (w, q)) in ["25g83", "26b123"].iter().zip(&images) {
         let mut all = w.to_vec(); all.extend(q);
         std::fs::write(out.join(format!("compute-{name}.bin")), all).unwrap();
@@ -391,13 +460,13 @@ fn g15s_26b123() {
     u.isp_merge_upper_x = 0x3b213cfb;
     u.isp_merge_upper_y = 0x3ba13cfb;
     let r = encode::RenderRefs {
-        notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
+        notifier: f + 0x800000, fs_notifier: f + 0x800000, qinfo: [f + 0xf00000, f + 0x1000000],
         user_stamp: [f + 0x800620, f + 0x800630], fw_stamp: [f + 0x4000000, f + 0x4004000],
         uma_mgr: [f + 0x300000, f + 0x300000], uma_aux: [f + 0x300100, f + 0x300200],
         uma_gpu: g + 0x6000000, pb_mgr: f + 0x3000000, scene_list: g + 0x500000,
         pb_init_blocks: 512, parameter_id: 6, generation: 254,
         activity: [f + 0x900004, f + 0xa00008], counter: [4, 3], uma_submitted: 4,
-        uuid: 0x123401, usc_base: 1 << 40, ..Default::default()
+        uuid: 0x123401, usc_base: 1 << 40, event: [0x70, 0x71], ..Default::default()
     };
     let p = encode::PassRefs {
         ta_work: f + 0xb00000, ta_work_gva: g + 0x7000000, fs_work: f + 0xc00000,
@@ -503,10 +572,17 @@ fn catalog() {
     assert_eq!(FW_26B123.leaves.map(|l| l.len()), Some(0));
     // Device control.
     let (a, b) = (FwAbi::V25G83.devctl(), FwAbi::V26B123.devctl());
-    assert_eq!((a.import_globals, a.start, a.nop, a.grow_reply), (0x34, 0x0a, 0x1a, 7));
-    assert_eq!((b.import_globals, b.start, b.nop, b.grow_reply), (0x35, 0x0a, 0x19, 7));
+    assert_eq!((a.import_globals, a.nop, a.grow_reply), (0x34, 0x1a, 7));
+    assert_eq!((b.import_globals, b.nop, b.grow_reply), (0x35, 0x19, 7));
+    for layout in [&wire::V26B123, &wire::G15S_26B123] {
+        let mut globals = vec![0u8; layout.object_size[wire::id::GLOBALS]];
+        wire::set_runtime_idle_delays(layout, &mut globals).unwrap();
+        assert_eq!(&globals[0x9bc..0x9c0], &40u32.to_le_bytes());
+        assert_eq!(&globals[0x9c0..0x9c4], &2u32.to_le_bytes());
+        assert_eq!(&globals[0x30..0x34], &[0; 4]);
+    }
     // FirmwareData, selectors, register map.
-    let (v25, v26) = (FW_25G83.initdata, FW_26B123.initdata);
+    let (v25, v26) = (FW_25G83.initdata.unwrap(), FW_26B123.initdata.unwrap());
     let (d25, d26) = (&v25.firmware_data, &v26.firmware_data);
     assert_eq!((d25.fwctl, d25.generation, d25.phase, d25.scheduler, d25.snapshot), (0x4f88, 0x4fa0, 0x4fb0, 0x4fd4, 0x40b8));
     assert_eq!((d26.fwctl, d26.generation, d26.phase, d26.scheduler, d26.snapshot), (0x5168, 0x5180, 0x5190, 0x51b4, 0x4298));
@@ -593,6 +669,32 @@ fn catalog() {
     assert!(!wire::layout_fits(&bad_main));
 }
 
+/// T6031 is admitted by its handoff and image and refused before a start; every other row starts.
+fn t6031_is_refused() {
+    use backend_hw::{t6030, t6031, t8122, t8132};
+    let cfg = &t6031::CONFIG;
+    assert_eq!(cfg.core_slots(), 40);
+    assert!(cfg.needs_handoff_marker);
+    assert_eq!(cfg.firmware_compat, &[[27, 2, 0]]);
+    assert_eq!(cfg.handoff_property, t6030::CONFIG.handoff_property);
+    let [layout] = cfg.layouts else {
+        panic!("one T6031 layout");
+    };
+    // The same three segments as G15S, in aura's version-2 handoff.
+    assert!(layout.matches(2, &[UPPER, UPPER + 0x60000, UPPER + 0x18c000], &[1, 0x10, 0]));
+    assert!(!layout.matches(1, &[UPPER, UPPER + 0x60000], &[1, 0]));
+    assert_eq!(layout.segment_vas, t6030::CONFIG.layouts[0].segment_vas);
+    assert!(layout.initdata.is_none());
+    assert!(layout.unknown().next().unwrap().starts_with("the InitData"));
+    assert_eq!(layout.unknown().count(), 1 + layout.unmeasured.len());
+    for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
+        assert_eq!(cfg.perf_tables, 1);
+        for layout in cfg.layouts {
+            assert_eq!(layout.unknown().count(), 0);
+        }
+    }
+}
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     catalog();
@@ -633,12 +735,13 @@ fn main() {
     compute_work(&out);
     queues(&out);
     for layout in backend_hw::t8132::CONFIG.layouts {
-        ring_test::check(layout.initdata.tx, 7, 7);
+        ring_test::check(layout.initdata.unwrap().tx, 7, 7);
         let pb = fw::buffer::pb_manager_image_for(layout.abi.pb_manager(), 3, 0, 0, 0, 0, 0, 1);
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
-    assert!(!backend_hw::t6030::CONFIG.supports_render_scs);
+    assert!(backend_hw::t6030::CONFIG.supports_render_scs);
+    t6031_is_refused();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();
     println!("26B123 layout catalog, InitData ({} / {} bytes), TA/FS/compute work and queue info encode; 25G83 entry points equal the 25G83 layouts", v25.len(), v26.len());

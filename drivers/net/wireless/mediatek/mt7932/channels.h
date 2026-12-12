@@ -68,7 +68,7 @@ static inline bool mt7932_channel_from_rx(u8 encoded, enum nl80211_band *band,
 		if (encoded > 239)
 			return false;
 		*band = NL80211_BAND_6GHZ;
-		*channel = 1 + 4 * (encoded - 181);
+		*channel = (1 + 4 * (encoded - 181)) & 0xff;
 	} else {
 		*band = encoded <= 14 ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
 		*channel = encoded;

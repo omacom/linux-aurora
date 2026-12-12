@@ -9,6 +9,7 @@ use super::fw::{
     render_rt::RayQueryStage,
 };
 use crate::util::{AnyBitPattern, Reader};
+use core::mem::MaybeUninit;
 use core::ops::Range;
 use kernel::{prelude::*, sync::Arc, uapi};
 use super::render_resources::{ComputePrograms, Programs};
@@ -16,7 +17,7 @@ use super::render_resources::{ComputePrograms, Programs};
 const _: () = assert!(uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_AS_BUILD == 1 << 2);
 
 /// The vertex, fragment and compute attachment lists a [`Parser`] keeps.
-const ATTACHMENT_KINDS: usize = 3;
+pub(crate) const ATTACHMENT_KINDS: usize = 3;
 /// What a stream sets for the work commands after it: the attachment lists, the render
 /// resources (either version) and the compute resources.
 const SET_KINDS: usize = ATTACHMENT_KINDS + 2;
@@ -51,6 +52,8 @@ const ZLS_METADATA_STRIDE: u64 = 0x80;
 const MAX_DIMENSION: u16 = 16384;
 const MAX_LAYERS: u16 = 2048;
 pub(crate) const MAX_TILE_BUFFER: u64 = 32768;
+// 24 B/sample at 4x MSAA fits 32x16 utiles in 48 KiB, halving the tile count.
+pub(crate) const TILE_BUFFER_48K: u64 = 48 * 1024;
 // Eight RGBA8 render targets take 64 bytes a pixel across a 32x32 tile.
 pub(crate) const M5_MAX_TILE_BUFFER: u64 = 65536;
 const PROCESS_EMPTY: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
@@ -76,23 +79,48 @@ pub(crate) struct Attachments {
 }
 
 impl Attachments {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         ranges: [WriteRange { va: 0, size: 0 }; MAX_ATTACHMENTS],
         count: 0,
     };
+
+    /// Initializes the queue's persistent attachment scratch lists in place so the
+    /// array never sits on the stack during queue creation.
+    pub(crate) fn init_array() -> impl Init<[Self; ATTACHMENT_KINDS]> {
+        // SAFETY: Every element is initialized in place; `slot` is valid for writes per
+        // `pin_init::init_from_closure`'s contract.
+        unsafe {
+            pin_init::init_from_closure(|slot: *mut [Self; ATTACHMENT_KINDS]| {
+                let ptr = slot.cast::<Self>();
+                for kind in 0..ATTACHMENT_KINDS {
+                    let list = ptr.add(kind);
+                    let ranges = core::ptr::addr_of_mut!((*list).ranges).cast::<WriteRange>();
+                    for index in 0..MAX_ATTACHMENTS {
+                        ranges.add(index).write(WriteRange { va: 0, size: 0 });
+                    }
+                    core::ptr::addr_of_mut!((*list).count).write(0);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.count = 0;
+    }
 
     pub(crate) fn as_slice(&self) -> &[WriteRange] {
         &self.ranges[..self.count]
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    fn parse_into(&mut self, bytes: &[u8]) -> Result {
         let size = size_of::<uapi::drm_asahi_attachment>();
         if bytes.len() % size != 0 || bytes.len() / size > MAX_ATTACHMENTS {
             return Err(EINVAL);
         }
-        let mut list = Self::EMPTY;
+        let count = bytes.len() / size;
         let mut reader = Reader::new(bytes);
-        for range in &mut list.ranges[..bytes.len() / size] {
+        for range in &mut self.ranges[..count] {
             let item: uapi::drm_asahi_attachment = reader.read()?;
             if item.flags != 0 || item.pad != 0 {
                 return Err(EINVAL);
@@ -101,9 +129,9 @@ impl Attachments {
                 va: item.pointer,
                 size: item.size,
             };
-            list.count += 1;
         }
-        Ok(list)
+        self.count = count;
+        Ok(())
     }
 
     fn validate(&self, space: &impl AddressSpace) -> Result {
@@ -134,6 +162,48 @@ impl Attachments {
     }
 }
 
+/// Inline storage for the common case of a compute dispatch with at most four output
+/// attachments; larger lists spill to a boxed [`Attachments`] so [`Validated`] stays compact.
+const INLINE_COMPUTE_ATTACHMENTS: usize = 4;
+
+pub(crate) enum ComputeAttachments {
+    Inline {
+        ranges: [WriteRange; INLINE_COMPUTE_ATTACHMENTS],
+        count: u8,
+    },
+    Spilled(KBox<Attachments>),
+}
+
+impl ComputeAttachments {
+    pub(crate) fn from_attachments(attachments: &Attachments) -> Result<Self> {
+        let slice = attachments.as_slice();
+        if slice.len() <= INLINE_COMPUTE_ATTACHMENTS {
+            let mut ranges = [WriteRange { va: 0, size: 0 }; INLINE_COMPUTE_ATTACHMENTS];
+            ranges[..slice.len()].copy_from_slice(slice);
+            Ok(Self::Inline {
+                ranges,
+                count: slice.len() as u8,
+            })
+        } else {
+            Ok(Self::Spilled(KBox::new(*attachments, GFP_KERNEL_ACCOUNT)?))
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[WriteRange] {
+        match self {
+            Self::Inline { ranges, count } => &ranges[..usize::from(*count)],
+            Self::Spilled(list) => list.as_slice(),
+        }
+    }
+}
+
+/// Rare ray-tracing intersection tables for a compute dispatch, boxed out of [`Validated`]
+/// so non-RT dispatches do not carry them inline.
+pub(crate) struct ComputeIntersections {
+    pub(crate) g17p: IntersectionTables,
+    pub(crate) m5: super::fw::m5::compute::IntersectionTables,
+}
+
 /// What a render's attachment lists must prove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttachmentRule {
@@ -150,79 +220,190 @@ const _: () = {
     assert!(RENDER_STAGE_PREFIXES == size_of::<uapi::drm_asahi_cmd_render>());
     assert!(size_of::<uapi::drm_asahi_cmd_render>() == 448);
     assert!(size_of::<uapi::drm_asahi_cmd_render_m5>() == 480);
+    assert!(RENDER_STAGE_PREFIXES % align_of::<uapi::drm_asahi_render_stage_prefixes>() == 0);
+    assert!(
+        align_of::<uapi::drm_asahi_cmd_render>()
+            >= align_of::<uapi::drm_asahi_render_stage_prefixes>()
+    );
 };
 
 // SAFETY: Every field is an integer or a `repr(C)` UAPI struct of integers.
 unsafe impl AnyBitPattern for uapi::drm_asahi_cmd_render_m5 {}
+// SAFETY: Every field is an integer.
+unsafe impl AnyBitPattern for uapi::drm_asahi_render_stage_prefixes {}
 
-/// A render command. With DRM_ASAHI_RENDER_STAGE_PREFIXES it is the complete
-/// struct drm_asahi_cmd_render_m5, with its reserved fields zero; without it the
-/// stage prefixes are absent or zero.
-fn render_payload(
+union PayloadScratch {
+    render: uapi::drm_asahi_cmd_render_m5,
+    compute: uapi::drm_asahi_cmd_compute,
+}
+
+union RtScratch {
+    render: [RayQueryStage; 2],
+    compute: IntersectionTables,
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    chunks
+        .into_iter()
+        .all(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()) == 0)
+        && rem.iter().all(|&b| b == 0)
+}
+
+fn validate_stage_prefixes(
+    cmd: &uapi::drm_asahi_cmd_render,
+    prefixes: Option<&uapi::drm_asahi_render_stage_prefixes>,
     bytes: &[u8],
-) -> Result<(uapi::drm_asahi_cmd_render, Option<uapi::drm_asahi_render_stage_prefixes>)> {
-    let full: uapi::drm_asahi_cmd_render_m5 = payload(bytes)?;
-    let (cmd, prefixes) = (full.legacy, full.stage_prefixes);
+) -> Result<bool> {
     let staged = cmd.flags & STAGE_PREFIXES != 0;
     let valid = if staged {
         bytes.len() == size_of::<uapi::drm_asahi_cmd_render_m5>()
             && cmd.flags & FRAGMENT_BARRIERS == 0
-            && prefixes.reserved0 == 0
-            && prefixes.reserved1 == 0
-            && prefixes.reserved2 == 0
-            && prefixes.reserved3 == 0
+            && prefixes.is_some_and(|p| {
+                p.reserved0 == 0 && p.reserved1 == 0 && p.reserved2 == 0 && p.reserved3 == 0
+            })
     } else {
-        !bytes.get(RENDER_STAGE_PREFIXES..).is_some_and(|tail| tail.iter().any(|&b| b != 0))
+        bytes.get(RENDER_STAGE_PREFIXES..).is_none_or(is_all_zero)
     };
     if !valid {
         return Err(EINVAL);
     }
-    Ok((cmd, staged.then_some(prefixes)))
+    Ok(staged)
 }
 
-// Commands stay inline in the submission plan, avoiding an allocation per render pass.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum Payload {
+/// A render command, borrowed directly from the aligned command stream when complete, or
+/// zero-extended into `scratch` for short or unaligned payloads. With
+/// DRM_ASAHI_RENDER_STAGE_PREFIXES it is the complete `drm_asahi_cmd_render_m5`, with its
+/// reserved fields zero; without it the stage prefixes are absent or zero.
+fn render_payload_ref<'b>(
+    bytes: &'b [u8],
+    scratch: &'b mut MaybeUninit<PayloadScratch>,
+) -> Result<(
+    &'b uapi::drm_asahi_cmd_render,
+    Option<&'b uapi::drm_asahi_render_stage_prefixes>,
+)> {
+    if bytes.len() >= size_of::<uapi::drm_asahi_cmd_render>()
+        && (bytes.as_ptr() as usize) % align_of::<uapi::drm_asahi_cmd_render>() == 0
+    {
+        if bytes
+            .get(size_of::<uapi::drm_asahi_cmd_render_m5>()..)
+            .is_some_and(|tail| !is_all_zero(tail))
+        {
+            return Err(EINVAL);
+        }
+        // SAFETY: `bytes` is initialized, has at least `size_of::<drm_asahi_cmd_render>()`
+        // bytes, is properly aligned, and `drm_asahi_cmd_render` is `AnyBitPattern`.
+        let cmd = unsafe { &*bytes.as_ptr().cast::<uapi::drm_asahi_cmd_render>() };
+        let prefixes = if bytes.len() >= size_of::<uapi::drm_asahi_cmd_render_m5>() {
+            // SAFETY: `bytes` covers `drm_asahi_cmd_render_m5`, `RENDER_STAGE_PREFIXES` is
+            // aligned to `drm_asahi_render_stage_prefixes` (asserted above), `bytes` is at least
+            // that aligned, and `drm_asahi_render_stage_prefixes` is `AnyBitPattern`.
+            Some(unsafe {
+                &*bytes
+                    .as_ptr()
+                    .add(RENDER_STAGE_PREFIXES)
+                    .cast::<uapi::drm_asahi_render_stage_prefixes>()
+            })
+        } else {
+            None
+        };
+        let staged = validate_stage_prefixes(cmd, prefixes, bytes)?;
+        return Ok((cmd, staged.then_some(prefixes).flatten()));
+    }
+    let slot = scratch.write(PayloadScratch {
+        render: payload(bytes)?,
+    });
+    // SAFETY: `PayloadScratch::render` was just initialized above.
+    let full = unsafe { &slot.render };
+    let staged = validate_stage_prefixes(&full.legacy, Some(&full.stage_prefixes), bytes)?;
+    Ok((&full.legacy, staged.then_some(&full.stage_prefixes)))
+}
+
+/// A compute command, borrowed directly from the aligned command stream when complete, or
+/// zero-extended into `scratch` for short or unaligned payloads.
+fn compute_payload_ref<'b>(
+    bytes: &'b [u8],
+    scratch: &'b mut MaybeUninit<PayloadScratch>,
+) -> Result<&'b uapi::drm_asahi_cmd_compute> {
+    if bytes.len() >= size_of::<uapi::drm_asahi_cmd_compute>()
+        && (bytes.as_ptr() as usize) % align_of::<uapi::drm_asahi_cmd_compute>() == 0
+    {
+        if bytes
+            .get(size_of::<uapi::drm_asahi_cmd_compute>()..)
+            .is_some_and(|tail| !is_all_zero(tail))
+        {
+            return Err(EINVAL);
+        }
+        // SAFETY: `bytes` is initialized, has at least `size_of::<drm_asahi_cmd_compute>()`
+        // bytes, is properly aligned, and `drm_asahi_cmd_compute` is `AnyBitPattern`.
+        return Ok(unsafe { &*bytes.as_ptr().cast::<uapi::drm_asahi_cmd_compute>() });
+    }
+    let slot = scratch.write(PayloadScratch {
+        compute: payload(bytes)?,
+    });
+    // SAFETY: `PayloadScratch::compute` was just initialized above.
+    Ok(unsafe { &slot.compute })
+}
+
+pub(crate) enum Payload<'a> {
     Render(
-        uapi::drm_asahi_cmd_render,
-        Option<uapi::drm_asahi_render_stage_prefixes>,
-        [Attachments; 2],
-        [RayQueryStage; 2],
-        Option<Arc<Programs>>,
+        &'a uapi::drm_asahi_cmd_render,
+        Option<&'a uapi::drm_asahi_render_stage_prefixes>,
+        [&'a Attachments; 2],
+        Option<&'a [RayQueryStage; 2]>,
+        Option<&'a Arc<Programs>>,
     ),
-    Compute(uapi::drm_asahi_cmd_compute, Attachments, IntersectionTables, Option<Arc<ComputePrograms>>),
+    Compute(
+        &'a uapi::drm_asahi_cmd_compute,
+        &'a Attachments,
+        Option<&'a IntersectionTables>,
+        Option<&'a Arc<ComputePrograms>>,
+    ),
 }
 
-pub(crate) struct Command {
+pub(crate) struct Command<'a> {
     /// Render and compute prefix indices, before this command.
     pub(crate) barriers: [u16; 2],
-    pub(crate) payload: Payload,
+    pub(crate) payload: Payload<'a>,
 }
+
+const _: () = assert!(size_of::<Command<'_>>() <= 80);
 
 /// Parser over the single userspace snapshot taken by the submit ioctl.
 /// Call `finish` after consuming it to reject submissions with no hardware work.
 pub(crate) struct Parser<'a> {
     bytes: &'a [u8],
     counts: [u16; 2],
-    attachments: [Attachments; ATTACHMENT_KINDS],
+    attachments: &'a mut [Attachments; ATTACHMENT_KINDS],
     render_resources: Option<Arc<Programs>>,
     compute_resources: Option<Arc<ComputePrograms>>,
+    payload_scratch: MaybeUninit<PayloadScratch>,
+    rt_scratch: MaybeUninit<RtScratch>,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        attachments: &'a mut [Attachments; ATTACHMENT_KINDS],
+    ) -> Self {
+        for list in attachments.iter_mut() {
+            list.clear();
+        }
         Self {
             bytes,
             counts: [0; 2],
-            attachments: [Attachments::EMPTY; ATTACHMENT_KINDS],
+            attachments,
             render_resources: None,
             compute_resources: None,
+            payload_scratch: MaybeUninit::uninit(),
+            rt_scratch: MaybeUninit::uninit(),
         }
     }
 
     /// A refused submission reaches userspace as EINVAL alone, which names neither the command
     /// the parser stopped at nor what it holds. Name both, for the first few of a boot.
-    pub(crate) fn next(&mut self) -> Result<Option<Command>> {
+    pub(crate) fn next(&mut self) -> Result<Option<Command<'_>>> {
         let head = self.bytes;
         let result = self.next_parsed();
         if let Err(error) = &result {
@@ -247,7 +428,7 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn next_parsed(&mut self) -> Result<Option<Command>> {
+    fn next_parsed(&mut self) -> Result<Option<Command<'_>>> {
         while !self.bytes.is_empty() {
             let mut reader = Reader::new(self.bytes);
             let header: uapi::drm_asahi_cmd_header = reader.read()?;
@@ -272,25 +453,45 @@ impl<'a> Parser<'a> {
                         self.counts[0] += 1;
                         no_timestamp_copies(bytes, RENDER_TIMESTAMP_COPIES)?;
                         // The ray-query stages follow prior_cdm, and the stage-prefix fields follow them.
-                        let ray_query = bytes
+                        let ray_query_bytes = bytes
                             .get(RENDER_BASE_SIZE..bytes.len().min(RENDER_STAGE_PREFIXES))
                             .unwrap_or(&[]);
-                        let (cmd, stage_prefixes) = render_payload(bytes)?;
+                        let (cmd, stage_prefixes) =
+                            render_payload_ref(bytes, &mut self.payload_scratch)?;
+                        let ray_query = if let Some(stages) =
+                            RayQueryStage::parse_pair_opt(ray_query_bytes)?
+                        {
+                            let slot = self.rt_scratch.write(RtScratch { render: stages });
+                            // SAFETY: `RtScratch::render` was just initialized above.
+                            Some(unsafe { &slot.render })
+                        } else {
+                            None
+                        };
                         Payload::Render(
                             cmd,
                             stage_prefixes,
-                            [self.attachments[0], self.attachments[1]],
-                            RayQueryStage::parse_pair(ray_query)?,
-                            self.render_resources.clone(),
+                            [&self.attachments[0], &self.attachments[1]],
+                            ray_query,
+                            self.render_resources.as_ref(),
                         )
                     } else {
                         self.counts[1] += 1;
                         no_timestamp_copies(bytes, COMPUTE_TIMESTAMP_COPIES)?;
+                        let cmd = compute_payload_ref(bytes, &mut self.payload_scratch)?;
+                        let intersection = if let Some(tables) = IntersectionTables::parse_opt(
+                            bytes.get(COMPUTE_BASE_SIZE..).unwrap_or(&[]),
+                        )? {
+                            let slot = self.rt_scratch.write(RtScratch { compute: tables });
+                            // SAFETY: `RtScratch::compute` was just initialized above.
+                            Some(unsafe { &slot.compute })
+                        } else {
+                            None
+                        };
                         Payload::Compute(
-                            payload(bytes)?,
-                            self.attachments[2],
-                            IntersectionTables::parse(bytes.get(COMPUTE_BASE_SIZE..).unwrap_or(&[]))?,
-                            self.compute_resources.clone(),
+                            cmd,
+                            &self.attachments[2],
+                            intersection,
+                            self.compute_resources.as_ref(),
                         )
                     };
                     return Ok(Some(Command { barriers, payload }));
@@ -303,7 +504,7 @@ impl<'a> Parser<'a> {
                     }
                     let slot = header.cmd_type as usize
                         - uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS as usize;
-                    self.attachments[slot] = Attachments::parse(bytes)?;
+                    self.attachments[slot].parse_into(bytes)?;
                 }
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_RENDER_RESOURCES => {
                     if barriers != [uapi::DRM_ASAHI_BARRIER_NONE as u16; 2] {
@@ -351,17 +552,14 @@ impl<'a> Parser<'a> {
 fn no_timestamp_copies(bytes: &[u8], copies: Range<usize>) -> Result {
     let end = copies.end.min(bytes.len());
     let start = copies.start.min(end);
-    if bytes[start..end].iter().any(|&b| b != 0) {
+    if !is_all_zero(&bytes[start..end]) {
         return Err(EINVAL);
     }
     Ok(())
 }
 
 fn payload<T: AnyBitPattern>(bytes: &[u8]) -> Result<T> {
-    if bytes
-        .get(size_of::<T>()..)
-        .is_some_and(|tail| tail.iter().any(|&b| b != 0))
-    {
+    if bytes.get(size_of::<T>()..).is_some_and(|tail| !is_all_zero(tail)) {
         return Err(EINVAL);
     }
     Reader::new(bytes).read_up_to(bytes.len())
@@ -479,24 +677,20 @@ fn surface(
     })
 }
 
-// As with Payload, retain the bounded attachment lists inside the submission plan.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Validated {
     Render {
         long_job: bool,
         pass: RenderPass,
-        ray_query: [RayQueryStage; 2],
+        ray_query: Option<KBox<[RayQueryStage; 2]>>,
         resources: Option<Arc<Programs>>,
         plan: Option<super::render_resources::Plan>,
         /// Bytes of the client's M5 compact window that each render pair built for this render
         /// reserves, from the layout SUBMIT derives with the plan (`None` without an M5 plan).
         pair_window: Option<usize>,
-        attachments: [Attachments; 2],
-        timestamps: [uapi::drm_asahi_timestamps; 2],
     },
     Compute {
         long_job: bool,
-        intersection: IntersectionTables,
+        intersections: Option<KBox<ComputeIntersections>>,
         matrix_ops: bool,
         /// The command may read or write a timestamp or availability word whose
         /// host publication for an earlier command is still pending, so it must
@@ -508,9 +702,6 @@ pub(crate) enum Validated {
         plan: Option<super::render_resources::Plan>,
         scratch: ScratchRequest,
         cdm_auxiliary_allocation: u32,
-        /// The M5 intersection-table binding (dj's `intersection`; that name is the G17P
-        /// tables' above).
-        m5_intersection: super::fw::m5::compute::IntersectionTables,
         /// The M5 shader-context scratch request (`scratch` is G17P's).
         m5_scratch: super::fw::m5::compute::ScratchRequest,
         usc_base: u64,
@@ -518,11 +709,12 @@ pub(crate) enum Validated {
         cdm_end_va: u64,
         sampler_heap_va: u64,
         sampler_count: u32,
-        timestamps: uapi::drm_asahi_timestamps,
         /// The buffers the dispatch writes, from the compute attachment list.
-        attachments: Attachments,
+        attachments: ComputeAttachments,
     },
 }
+
+const _: () = assert!(size_of::<Validated>() <= 448);
 
 impl Validated {
     /// A render with mesh shading: flagged DRM_ASAHI_RENDER_MESH_OUTPUT, or an M5 render whose
@@ -554,23 +746,45 @@ impl Validated {
     pub(crate) fn traces_rays(&self) -> bool {
         match self {
             Self::Render { ray_query, .. } => ray_query
-                .iter()
-                .any(|stage| stage.intersection.enabled() || stage.scratch.enabled()),
-            Self::Compute { intersection, scratch, m5_intersection, m5_scratch, .. } => {
-                intersection.enabled()
+                .as_deref()
+                .is_some_and(|stages| stages.iter().any(RayQueryStage::enabled)),
+            Self::Compute { intersections, scratch, m5_scratch, .. } => {
+                intersections
+                    .as_deref()
+                    .is_some_and(|tables| tables.g17p.enabled() || tables.m5.enabled())
                     || scratch.enabled()
-                    || m5_intersection.enabled()
                     || m5_scratch.enabled()
             }
         }
     }
 }
 
-impl Payload {
+impl Payload<'_> {
     pub(crate) fn prior(&self) -> [u64; 2] {
         match self {
             Self::Render(cmd, ..) => [cmd.prior_vdm, cmd.prior_cdm],
             Self::Compute(cmd, ..) => [cmd.prior_vdm, cmd.prior_cdm],
+        }
+    }
+
+    pub(crate) fn fragment_attachments(&self) -> Option<&Attachments> {
+        match self {
+            Self::Render(_, _, attachments, ..) => Some(attachments[1]),
+            Self::Compute(..) => None,
+        }
+    }
+
+    pub(crate) fn resolve_timestamps(
+        &self,
+        objects: Pin<&kernel::xarray::XArray<KBox<crate::file::Object>>>,
+    ) -> Result<super::completion::Destinations> {
+        match self {
+            Self::Render(cmd, ..) => {
+                super::completion::Destinations::resolve(objects, &[cmd.ts_vtx, cmd.ts_frag])
+            }
+            Self::Compute(cmd, ..) => {
+                super::completion::Destinations::resolve(objects, core::slice::from_ref(&cmd.ts))
+            }
         }
     }
 
@@ -622,7 +836,7 @@ impl Payload {
     ) -> Result<Validated> {
         // Everything M5 accepts beyond the G17P command set is gated on this.
         let m5 = variant.m5_commands;
-        let max_tile_buffer = if m5 { M5_MAX_TILE_BUFFER } else { MAX_TILE_BUFFER };
+        let max_tile_buffer = variant.max_tile_buffer;
         let attachment_rule = if m5 { AttachmentRule::Hint } else { AttachmentRule::Mapped };
         match self {
             Self::Render(cmd, _, attachments, ray_query, resources) => {
@@ -740,22 +954,24 @@ impl Payload {
                         | (u64::from(cmd.bg_eot_partial_rsrc_spec_hi) << 32),
                     rsrc_spec_hi: cmd.flags & RSRC_SPEC_HI != 0,
                 };
-                for stage in ray_query {
-                    if (stage.intersection.enabled() || stage.scratch.enabled())
-                        && !(variant.ray_traversal && variant.render_ray_query)
-                    {
-                        return Err(refuse_ray_traversal());
-                    }
-                    if stage.intersection.enabled() {
-                        require_range(space, stage.intersection.pool, stage.intersection.pool_bytes, Access::Read)?;
-                        let code = stage.intersection.default_program & 0x0000_ffff_ffff_ffff;
-                        if code != 0 { require_range(space, code, 64, Access::Read)?; }
+                let mut rt_tables = [false; 2];
+                if let Some(stages) = ray_query {
+                    for (index, stage) in stages.iter().enumerate() {
+                        if stage.enabled() && !(variant.ray_traversal && variant.render_ray_query) {
+                            return Err(refuse_ray_traversal());
+                        }
+                        if stage.intersection.enabled() {
+                            require_range(space, stage.intersection.pool, stage.intersection.pool_bytes, Access::Read)?;
+                            let code = stage.intersection.default_program & 0x0000_ffff_ffff_ffff;
+                            if code != 0 { require_range(space, code, 64, Access::Read)?; }
+                            rt_tables[index] = true;
+                        }
                     }
                 }
                 // M5's per-stage intersection tables, from the render's programs.
                 let mut m5_tables = [false; 2];
-                if let Some(programs) = resources {
-                    for (index, stage) in programs.stage_scs()?.into_iter().enumerate() {
+                if let Some(stages) = resources.and_then(|programs| programs.stage_scs_ref()) {
+                    for (index, stage) in stages.iter().enumerate() {
                         let intersection = stage.intersection;
                         if intersection.enabled() {
                             require_range(space, intersection.pool, intersection.pool_bytes, Access::Read)?;
@@ -765,16 +981,18 @@ impl Payload {
                         }
                     }
                 }
+                let boxed_ray_query = match ray_query {
+                    Some(stages) => Some(KBox::new(**stages, GFP_KERNEL_ACCOUNT)?),
+                    None => None,
+                };
                 Ok(Validated::Render {
                     long_job: super::timeout::select(false,
-                        [0, 1].map(|i| ray_query[i].intersection.enabled() || m5_tables[i]), false),
+                        [0, 1].map(|i| rt_tables[i] || m5_tables[i]), false),
                     pass,
-                    ray_query: *ray_query,
-                    resources: resources.clone(),
+                    ray_query: boxed_ray_query,
+                    resources: resources.cloned(),
                     plan: None,
                     pair_window: None,
-                    attachments: *attachments,
-                    timestamps: [cmd.ts_vtx, cmd.ts_frag],
                 })
             }
             Self::Compute(cmd, attachments, intersection, resources) => {
@@ -816,7 +1034,8 @@ impl Payload {
                 } else {
                     super::fw::m5::compute::ScratchRequest::NONE
                 };
-                if (scratch.enabled() || intersection.enabled()) && !variant.ray_traversal {
+                let g17p_intersection = intersection.copied().unwrap_or(IntersectionTables::NONE);
+                if (scratch.enabled() || g17p_intersection.enabled()) && !variant.ray_traversal {
                     return Err(refuse_ray_traversal());
                 }
                 // The auxiliary allocation is the per-USC page count of the dispatch's SCS
@@ -825,9 +1044,9 @@ impl Payload {
                 if !m5_scratch.enabled() && cmd.cdm_auxiliary_allocation != 0 {
                     return Err(EINVAL);
                 }
-                if intersection.enabled() {
-                    require_range(space, intersection.pool, intersection.pool_bytes, Access::Read)?;
-                    let code = intersection.default_program & 0x0000_ffff_ffff_ffff;
+                if g17p_intersection.enabled() {
+                    require_range(space, g17p_intersection.pool, g17p_intersection.pool_bytes, Access::Read)?;
+                    let code = g17p_intersection.default_program & 0x0000_ffff_ffff_ffff;
                     if code != 0 { require_range(space, code, 64, Access::Read)?; }
                 }
                 let m5_intersection = if m5 {
@@ -843,26 +1062,38 @@ impl Payload {
                     let code = m5_intersection.default_program & 0x0000_ffff_ffff_ffff;
                     if code != 0 { require_range(space, code, 64, Access::Read)?; }
                 }
+                let intersections = if g17p_intersection.enabled() || m5_intersection.enabled() {
+                    Some(KBox::new(
+                        ComputeIntersections {
+                            g17p: g17p_intersection,
+                            m5: m5_intersection,
+                        },
+                        GFP_KERNEL_ACCOUNT,
+                    )?)
+                } else {
+                    None
+                };
                 Ok(Validated::Compute {
-                    long_job: super::timeout::select(intersection.enabled() || m5_intersection.enabled(),
-                        [false; 2], as_build),
-                    intersection: *intersection,
+                    long_job: super::timeout::select(
+                        g17p_intersection.enabled() || m5_intersection.enabled(),
+                        [false; 2],
+                        as_build,
+                    ),
+                    intersections,
                     matrix_ops: cmd.flags & crate::file::DRM_ASAHI_COMPUTE_USES_MATRIX != 0,
                     query_access: cmd.flags & crate::file::DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS == 0,
                     visible_completion: m5
                         && cmd.flags & crate::file::DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION != 0,
-                    resources: resources.clone(), plan: None,
+                    resources: resources.cloned(), plan: None,
                     scratch,
                     m5_scratch,
                     cdm_auxiliary_allocation: cmd.cdm_auxiliary_allocation,
-                    m5_intersection,
                     usc_base: window.base,
                     cdm_va: cmd.cdm_ctrl_stream_base,
                     cdm_end_va: cmd.cdm_ctrl_stream_end - 4,
                     sampler_heap_va: cmd.sampler_heap,
                     sampler_count: cmd.sampler_count,
-                    timestamps: cmd.ts,
-                    attachments: *attachments,
+                    attachments: ComputeAttachments::from_attachments(attachments)?,
                 })
             }
         }
@@ -931,7 +1162,8 @@ mod stream_tests {
     }
 
     fn parsed(stream: &[u8]) -> Result<usize> {
-        let mut parser = Parser::new(stream);
+        let mut attachments = [Attachments::EMPTY; ATTACHMENT_KINDS];
+        let mut parser = Parser::new(stream, &mut attachments);
         let mut count = 0;
         while parser.next()?.is_some() {
             count += 1;
@@ -952,5 +1184,178 @@ mod stream_tests {
         // One more work command is refused, so the bound counts every command it may hold.
         push_render(&mut stream, size_of::<uapi::drm_asahi_cmd_render>() as u16);
         assert_eq!(parsed(&stream), Err(EINVAL));
+    }
+
+    #[test]
+    fn parser_clears_reused_attachments_between_submissions() {
+        let mut attachments = [Attachments::EMPTY; ATTACHMENT_KINDS];
+        attachments[0].ranges[0] = WriteRange { va: 0x1_0000_0000, size: 0x4000 };
+        attachments[0].count = 1;
+        attachments[1].ranges[0] = WriteRange { va: 0x2_0000_0000, size: 0x4000 };
+        attachments[1].count = 1;
+        attachments[2].ranges[0] = WriteRange { va: 0x3_0000_0000, size: 0x4000 };
+        attachments[2].count = 1;
+
+        let mut stream = KVVec::new();
+        push_render(&mut stream, size_of::<uapi::drm_asahi_cmd_render>() as u16);
+        let mut parser = Parser::new(&stream, &mut attachments);
+        let cmd = parser.next().unwrap().unwrap();
+        match cmd.payload {
+            Payload::Render(_, _, lists, ..) => {
+                assert!(lists[0].as_slice().is_empty());
+                assert!(lists[1].as_slice().is_empty());
+            }
+            Payload::Compute(..) => panic!("expected render command"),
+        }
+        assert!(parser.next().unwrap().is_none());
+        assert!(parser.finish().is_ok());
+        assert!(attachments[2].as_slice().is_empty());
+    }
+
+    #[test]
+    fn compute_attachments_inline_and_spill_preserve_ranges() {
+        let mut small = Attachments::EMPTY;
+        for index in 0..INLINE_COMPUTE_ATTACHMENTS {
+            small.ranges[index] = WriteRange {
+                va: 0x1_0000_0000 + (index as u64) * 0x4000,
+                size: 0x4000,
+            };
+        }
+        small.count = INLINE_COMPUTE_ATTACHMENTS;
+        let inline = ComputeAttachments::from_attachments(&small).unwrap();
+        assert!(matches!(inline, ComputeAttachments::Inline { .. }));
+        assert_eq!(inline.as_slice().len(), INLINE_COMPUTE_ATTACHMENTS);
+        assert_eq!(inline.as_slice()[3].va, 0x1_0000_c000);
+
+        let mut large = small;
+        large.ranges[INLINE_COMPUTE_ATTACHMENTS] = WriteRange {
+            va: 0x2_0000_0000,
+            size: 0x8000,
+        };
+        large.count = INLINE_COMPUTE_ATTACHMENTS + 1;
+        let spilled = ComputeAttachments::from_attachments(&large).unwrap();
+        assert!(matches!(spilled, ComputeAttachments::Spilled(_)));
+        assert_eq!(spilled.as_slice().len(), INLINE_COMPUTE_ATTACHMENTS + 1);
+        assert_eq!(spilled.as_slice()[INLINE_COMPUTE_ATTACHMENTS].va, 0x2_0000_0000);
+    }
+
+    #[test]
+    fn parser_handles_aligned_unaligned_and_short_render_streams() {
+        let mut aligned = KVVec::new();
+        push_render(&mut aligned, size_of::<uapi::drm_asahi_cmd_render>() as u16);
+        // Set width_px = 1280 at offset 0 of the render payload (after the 8-byte header).
+        let width_off = size_of::<uapi::drm_asahi_cmd_header>()
+            + core::mem::offset_of!(uapi::drm_asahi_cmd_render, width_px);
+        aligned[width_off..width_off + 2].copy_from_slice(&1280u16.to_le_bytes());
+
+        let mut attachments = [Attachments::EMPTY; ATTACHMENT_KINDS];
+        {
+            let mut parser = Parser::new(&aligned, &mut attachments);
+            let cmd = parser.next().unwrap().unwrap();
+            match cmd.payload {
+                Payload::Render(render, prefixes, _, ray_query, _) => {
+                    assert_eq!(render.width_px, 1280);
+                    assert!(prefixes.is_none());
+                    assert!(ray_query.is_none());
+                    assert_eq!(
+                        core::ptr::from_ref(render).cast::<u8>(),
+                        aligned.as_ptr().wrapping_add(size_of::<uapi::drm_asahi_cmd_header>())
+                    );
+                }
+                Payload::Compute(..) => panic!("expected render command"),
+            }
+            assert!(parser.next().unwrap().is_none());
+            assert!(parser.finish().is_ok());
+        }
+
+        // Shift by 1 byte to force the unaligned fallback path.
+        let mut unaligned = KVVec::new();
+        unaligned.push(0u8, GFP_KERNEL).unwrap();
+        unaligned.extend_from_slice(&aligned, GFP_KERNEL).unwrap();
+        {
+            let mut parser = Parser::new(&unaligned[1..], &mut attachments);
+            let cmd = parser.next().unwrap().unwrap();
+            match cmd.payload {
+                Payload::Render(render, prefixes, _, ray_query, _) => {
+                    assert_eq!(render.width_px, 1280);
+                    assert!(prefixes.is_none());
+                    assert!(ray_query.is_none());
+                }
+                Payload::Compute(..) => panic!("expected render command"),
+            }
+            assert!(parser.next().unwrap().is_none());
+            assert!(parser.finish().is_ok());
+        }
+
+        // Truncated (older UAPI) render payload exercises the short zero-extended fallback.
+        let short_size = (core::mem::offset_of!(uapi::drm_asahi_cmd_render, width_px) + 4) as u16;
+        let mut short = KVVec::new();
+        push_render(&mut short, short_size);
+        short[width_off..width_off + 2].copy_from_slice(&640u16.to_le_bytes());
+        {
+            let mut parser = Parser::new(&short, &mut attachments);
+            let cmd = parser.next().unwrap().unwrap();
+            match cmd.payload {
+                Payload::Render(render, prefixes, _, ray_query, _) => {
+                    assert_eq!(render.width_px, 640);
+                    assert!(prefixes.is_none());
+                    assert!(ray_query.is_none());
+                }
+                Payload::Compute(..) => panic!("expected render command"),
+            }
+            assert!(parser.next().unwrap().is_none());
+            assert!(parser.finish().is_ok());
+        }
+    }
+
+    #[test]
+    fn variant_tile_buffer_limits() {
+        use super::super::fw::variant::{V25F84, V25G83, V26A428, V26A428_M5, V26B123};
+
+        struct Mapped;
+        impl AddressSpace for Mapped {
+            fn covers(&self, _address: u64, _size: u64, _access: Access) -> bool {
+                true
+            }
+        }
+
+        const USER_BASE: u64 = 0x10_0000_0000;
+        let window = UscWindow { base: USER_BASE };
+        let mut cmd: uapi::drm_asahi_cmd_render =
+            // SAFETY: uapi::drm_asahi_cmd_render is a plain C struct; zero is valid.
+            unsafe { core::mem::zeroed() };
+        cmd.width_px = 64;
+        cmd.height_px = 64;
+        cmd.layers = 1;
+        cmd.utile_width_px = 32;
+        cmd.utile_height_px = 16;
+        cmd.samples = 4;
+        cmd.vdm_ctrl_stream_base = USER_BASE + 0x4000;
+        cmd.isp_scissor_base = USER_BASE + 0x8000;
+        cmd.bg.usc = 0x100;
+        cmd.eot.usc = 0x200;
+        cmd.partial_bg.usc = 0x300;
+        cmd.partial_eot.usc = 0x400;
+
+        // 24 B/sample * 32 * 16 * 4 = 49152 (48 KiB): accepted on A18 Pro (V26A428) and M5,
+        // rejected on unmeasured M4 Pro/Max variants.
+        cmd.sample_size_B = 24;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V26A428, &Mapped).is_ok());
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+        assert_eq!(payload.validate(&window, &V25G83, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25F84, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V26B123, &Mapped).err(), Some(EINVAL));
+
+        // 32 B/sample * 32 * 16 * 4 = 65536 (64 KiB): rejected on A18 Pro, accepted on M5.
+        cmd.sample_size_B = 32;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert_eq!(payload.validate(&window, &V26A428, &Mapped).err(), Some(EINVAL));
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+
+        // 16 B/sample * 32 * 16 * 4 = 32768 (32 KiB): accepted everywhere.
+        cmd.sample_size_B = 16;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V25G83, &Mapped).is_ok());
     }
 }

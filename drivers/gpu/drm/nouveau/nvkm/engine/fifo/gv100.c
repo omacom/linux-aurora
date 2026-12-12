@@ -170,6 +170,7 @@ gv100_runq = {
 	.intr_0_names = gk104_runq_intr_0_names,
 	.intr_1_ctxnotvalid = gv100_runq_intr_1_ctxnotvalid,
 	.idle = gk104_runq_idle,
+	.busy = gk104_runq_busy,
 };
 
 void

@@ -10,8 +10,8 @@ def build(root, out, source):
     shim = out / 'thermal-host-include' / 'linux'
     shim.mkdir(parents=True, exist_ok=True)
     headers = {
-        'types.h': '#pragma once\n#include <stdbool.h>\n#include <stdint.h>\n'
-                   'typedef uint8_t u8; typedef uint32_t u32;\n'
+        'types.h': '#pragma once\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n'
+                   'typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;\n'
                    'typedef int32_t s32; typedef int64_t s64;\n',
         'io.h': '#pragma once\n#include <stdint.h>\n#include <string.h>\n#define __iomem\n'
                 '#define memcpy_fromio memcpy\n'

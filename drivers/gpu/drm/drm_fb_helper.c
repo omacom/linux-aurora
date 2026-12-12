@@ -355,12 +355,43 @@ err:
 	spin_unlock_irqrestore(&helper->damage_lock, flags);
 }
 
+/**
+ * drm_fb_helper_in_system_sleep - check whether the fbdev's device is in a system sleep
+ * @helper: driver-allocated fbdev helper
+ *
+ * From the device's PM prepare until its own resume, its memory may be
+ * unreachable. Examples are a PCIe link or a USB4 tunnel that is down until
+ * the noirq or early resume of the bridges above the device. A CPU write to
+ * it then is lost at best, and an asynchronous SError on some SoCs.
+ *
+ * Returns:
+ * True while the PM core has the device prepared for a system sleep.
+ */
+bool drm_fb_helper_in_system_sleep(struct drm_fb_helper *helper)
+{
+	struct device *dev = helper->dev->dev;
+
+	/* A bit-field the PM core owns: READ_ONCE() can't take it. */
+	return dev && dev->power.is_prepared;
+}
+EXPORT_SYMBOL(drm_fb_helper_in_system_sleep);
+
 static void drm_fb_helper_damage_work(struct work_struct *work)
 {
 	struct drm_fb_helper *helper = container_of(work, struct drm_fb_helper, damage_work);
 
 	if (helper->info->state != FBINFO_STATE_RUNNING)
 		return;
+
+	/* The damage stays accumulated: the first damage after the resume blits it. */
+	if (drm_fb_helper_in_system_sleep(helper)) {
+		/* Once per sleep: on a debug console each message would queue this worker again. */
+		if (!helper->damage_held)
+			drm_dbg(helper->dev, "fbdev damage held in a system sleep\n");
+		helper->damage_held = true;
+		return;
+	}
+	helper->damage_held = false;
 
 	drm_fb_helper_fb_dirty(helper);
 }
@@ -708,14 +739,21 @@ void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 			return;
 
 		/*
-		 * Cancel pending damage work. During GPU reset, VBlank
-		 * interrupts are disabled and drm_fb_helper_fb_dirty()
-		 * would wait for VBlank timeout otherwise.
+		 * Mark the fbdev suspended before cancelling the damage
+		 * work. Damage queued after the cancel would otherwise
+		 * start a blit that nothing waits for, still writing to
+		 * the device's memory as the device suspends. The worker
+		 * checks the state before it blits, and cancel_work_sync()
+		 * waits for a blit that is already running. Cancelling
+		 * also keeps drm_fb_helper_fb_dirty() from waiting for a
+		 * VBlank timeout during a GPU reset, when VBlank interrupts
+		 * are disabled.
 		 */
-		cancel_work_sync(&fb_helper->damage_work);
-
 		console_lock();
-
+		drm_fb_helper_set_suspend(fb_helper, suspend);
+		console_unlock();
+		cancel_work_sync(&fb_helper->damage_work);
+		return;
 	} else {
 		if (fb_helper->info->state == FBINFO_STATE_RUNNING)
 			return;

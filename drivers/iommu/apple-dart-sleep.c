@@ -119,8 +119,7 @@ int apple_dart_sleep_bind(struct device *backend, struct device *client,
 	struct apple_dart *dart;
 	int ret;
 
-	if (!of_machine_is_compatible("apple,j713") || !cfg || !cfg->stream_maps[0].dart ||
-	    cfg->stream_maps[1].dart)
+	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
 		return -ENODEV;
 	dart = cfg->stream_maps[0].dart;
 	if ((!dart->managed_sids) || dart->hw->type != DART_T8110 || !READ_ONCE(dart->iommu.ready))

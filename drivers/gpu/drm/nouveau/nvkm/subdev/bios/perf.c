@@ -39,6 +39,13 @@ nvbios_perf_table(struct nvkm_bios *bios, u8 *ver, u8 *hdr,
 			if (perf) {
 				*ver = nvbios_rd08(bios, perf + 0);
 				*hdr = nvbios_rd08(bios, perf + 1);
+				if (*ver >= 0x50 && *ver < 0x51) {
+					*len = nvbios_rd08(bios, perf + 2);
+					*cnt = nvbios_rd08(bios, perf + 3);
+					*ssz = nvbios_rd08(bios, perf + 4);
+					*snr = nvbios_rd08(bios, perf + 5);
+					return perf;
+				}
 				if (*ver >= 0x40 && *ver < 0x41) {
 					*cnt = nvbios_rd08(bios, perf + 5);
 					*len = nvbios_rd08(bios, perf + 2);
@@ -163,6 +170,10 @@ nvbios_perfEp(struct nvkm_bios *bios, int idx,
 		}
 		info->pcie_width = 0xff;
 		break;
+	case 0x50:
+		info->pcie_speed = NVKM_PCIE_SPEED_8_0;
+		info->pcie_width = 0xff;
+		break;
 	default:
 		return 0;
 	}
@@ -192,6 +203,15 @@ nvbios_perfSp(struct nvkm_bios *bios, u32 perfE, int idx,
 	case 0x40:
 		info->v40.freq = (nvbios_rd16(bios, data + 0x00) & 0x3fff) * 1000;
 		break;
+	case 0x50: {
+		u16 param0 = nvbios_rd16(bios, data + 0x00);
+		u32 param1 = nvbios_rd32(bios, data + 0x02);
+
+		info->v50.nom = (param0 & 0x3fff) * 1000;
+		info->v50.min = (param1 & 0x3fff) * 1000;
+		info->v50.max = ((param1 >> 14) & 0x3fff) * 1000;
+		break;
+	}
 	default:
 		break;
 	}

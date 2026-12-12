@@ -418,6 +418,73 @@ static void apple_pmc_test_interface_consumer_stuck(struct kunit *test)
 	test->priv = NULL;
 }
 
+struct apple_pmc_test_consumer_on_stuck {
+	u32 bwr_offset;
+	u32 boost_offset;
+	bool latch_boost;
+	bool boost_latched;
+};
+
+static u32 apple_pmc_test_consumer_on_stuck_read(struct apple_pmc *pmc, u32 offset)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_pmc_test_consumer_on_stuck *stuck = test->priv;
+	u32 val;
+
+	if (offset == stuck->bwr_offset)
+		writel(0, pmc->rails + offset);
+	val = readl(pmc->rails + offset);
+	if (offset == stuck->boost_offset && stuck->latch_boost) {
+		if (stuck->boost_latched) {
+			val |= BIT(0);
+			writel(val, pmc->rails + offset);
+		} else if (val & BIT(0)) {
+			stuck->boost_latched = true;
+		}
+	}
+	return val;
+}
+
+/*
+ * On power-on, a BWR failure puts the boost enable back off; if that rollback
+ * also fails, the state check must not report -EALREADY ("confirmed off").
+ */
+static void apple_pmc_test_interface_consumer_on_stuck(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain dom = {
+		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.consumer_switched = true,
+	};
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct apple_pmc_test_consumer_on_stuck stuck = {
+		.bwr_offset = hw->bwr_enable,
+		.boost_offset = hw->boost_enable,
+	};
+
+	pmc->hw = hw;
+	writel(BIT(0), pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EALREADY);
+
+	test->priv = &stuck;
+	kunit_activate_static_stub(test, apple_pmc_interface_read,
+				   apple_pmc_test_consumer_on_stuck_read);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EALREADY);
+
+	stuck.latch_boost = true;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), -EIO);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EIO);
+	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
+	test->priv = NULL;
+}
+
 static void apple_pmc_test_genpd_remove(void *genpd)
 {
 	pm_genpd_remove(genpd);
@@ -549,6 +616,87 @@ static void apple_pmc_test_interface_boot_state(struct kunit *test)
 }
 
 /*
+ * Deep sleep clears the display interface enables while genpd still tracks
+ * powered domains as on. Restore puts back only powered genpd interface
+ * domains, leaving off domains and consumer-switched interfaces alone.
+ */
+static void apple_pmc_test_interface_resume(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct apple_pmc_domain *dom0, *dom1, *boot_on, *cons;
+	unsigned long flags;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	pmc->saved_boost = BIT(0);
+
+	dom0 = apple_pmc_test_interface_dom(test, pmc, "apple-pmc-test-ext0");
+	list_add_tail(&dom0->list, &pmc->domains);
+
+	dom1 = kunit_kzalloc(test, sizeof(*dom1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom1);
+	dom1->pmc = pmc;
+	dom1->interface = true;
+	dom1->bwr_bit = 4;
+	dom1->boost_bit = 2;
+	dom1->genpd.name = "apple-pmc-test-ext1";
+	apple_pmc_test_genpd(test, &dom1->genpd, apple_pmc_interface_init(pmc, dom1));
+	list_add_tail(&dom1->list, &pmc->domains);
+
+	cons = kunit_kzalloc(test, sizeof(*cons), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cons);
+	cons->pmc = pmc;
+	cons->interface = true;
+	cons->bwr_bit = 0;
+	cons->boost_bit = 0;
+	cons->consumer_switched = true;
+	cons->on = true;
+	list_add_tail(&cons->list, &pmc->domains);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_on(&dom0->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, dom0->on);
+	KUNIT_EXPECT_FALSE(test, dom1->on);
+
+	/* Deep sleep wipes BWR to 0 and resets boost to BIT(0). */
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(3));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0) | BIT(1));
+
+	/* A domain already on at boot is also tracked and restored. */
+	pmc->saved_bwr = BIT(5);
+	pmc->saved_boost = BIT(0) | BIT(6);
+	boot_on = kunit_kzalloc(test, sizeof(*boot_on), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, boot_on);
+	boot_on->pmc = pmc;
+	boot_on->interface = true;
+	boot_on->bwr_bit = 5;
+	boot_on->boost_bit = 6;
+	boot_on->genpd.name = "apple-pmc-test-boot-on";
+	apple_pmc_test_genpd(test, &boot_on->genpd, apple_pmc_interface_init(pmc, boot_on));
+	list_add_tail(&boot_on->list, &pmc->domains);
+	KUNIT_EXPECT_TRUE(test, boot_on->on);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_off(&dom0->genpd), 0);
+	KUNIT_EXPECT_FALSE(test, dom0->on);
+
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(5));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0) | BIT(6));
+}
+
+/*
  * The AP's DCS vote waits for the PMC to take the previous vote, as other
  * floor writes do, instead of writing over it.
  */
@@ -614,6 +762,545 @@ static void apple_pmc_test_dcs_limit_release_pending(struct kunit *test)
 	cancel_delayed_work_sync(&pmc->dcs_work);
 }
 
+static struct apple_pmc *apple_pmc_test_alloc_t8132_dvmr(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+
+	pmc->hw = &apple_pmc_hw_t8132;
+	INIT_LIST_HEAD(&pmc->domains);
+	INIT_DELAYED_WORK(&pmc->dcs_work, apple_pmc_dcs_work);
+	pmc->dvmr_ctl = (void __iomem *)kunit_kzalloc(test,
+						      APPLE_PMC_DVMR_CTL_SIZE,
+						      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void __force *)pmc->dvmr_ctl);
+	pmc->dvmr_pop = (void __iomem *)kunit_kzalloc(test,
+						      APPLE_PMC_DVMR_POP_SIZE,
+						      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, (void __force *)pmc->dvmr_pop);
+
+	return pmc;
+}
+
+static struct apple_pmc_domain *
+apple_pmc_test_add_dvmr_dom(struct kunit *test, struct apple_pmc *pmc,
+			    unsigned int bwr_bit, unsigned int boost_bit,
+			    unsigned int dvmr_bit, bool consumer_switched,
+			    bool consumer_off, bool dvmr_on)
+{
+	struct apple_pmc_domain *dom;
+
+	dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	dom->pmc = pmc;
+	dom->interface = true;
+	dom->bwr_bit = bwr_bit;
+	dom->boost_bit = boost_bit;
+	dom->consumer_switched = consumer_switched;
+	dom->consumer_off = consumer_off;
+	dom->has_dvmr = true;
+	dom->dvmr_bit = dvmr_bit;
+	dom->dvmr_on = dvmr_on;
+	list_add_tail(&dom->list, &pmc->domains);
+
+	return dom;
+}
+
+/*
+ * T8132 DVMR boot probe: disp0 ON and dispext0/1 OFF programs ctl=0x1, pop=1;
+ * driver teardown restores saved boot values cleanly.
+ */
+static void apple_pmc_test_dvmr_boot_probe(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+
+	pmc->saved_boost = BIT(0);
+	pmc->saved_dvmr_ctl = 0;
+	pmc->saved_dvmr_pop = 0;
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, false, false);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 4, 2, 2, false, false, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Re-running init with unchanged active mask is an idempotent no-op. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Release restores saved boot DVMR registers (list emptied for kunit mem). */
+	INIT_LIST_HEAD(&pmc->domains);
+	apple_pmc_release(pmc);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
+}
+
+/*
+ * External display attach/detach updates DVMR BIT(1) (consumer-switched) and
+ * BIT(2) (genpd) and keeps popcount synchronized.
+ */
+static void apple_pmc_test_dvmr_ext_attach_detach(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *ext0, *ext1;
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
+	ext1 = apple_pmc_test_add_dvmr_dom(test, pmc, 4, 2, 2, false, false, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Attach dispext0 (consumer-switched): ctl=0x3, pop=2. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+
+	/* Attach dispext1 (genpd): ctl=0x7, pop=3. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_on(&ext1->genpd), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x7U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 3U);
+
+	/* Detach dispext0: ctl=0x5, pop=2. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, false), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+
+	/* Detach dispext1: back to disp0 only (ctl=0x1, pop=1). */
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_off(&ext1->genpd), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+}
+
+/*
+ * DPMS off/on clears BIT(0) (ctl=0x0, pop=0 when no external display is on,
+ * or keeps external bits set) and restores BIT(0) on wake.
+ */
+static void apple_pmc_test_dvmr_dpms_off_on(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *disp0, *ext0;
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	disp0 = apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Internal panel only: DPMS off -> 0x0/0, wake -> 0x1/1. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x0U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* With dispext0 active, DPMS off of disp0 leaves BIT(1) active. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x2U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(disp0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+}
+
+/* Deep-sleep resume_early forces DVMR ctl and popcount back after HW reset. */
+static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *ext0;
+	unsigned long flags;
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Simulate deep-sleep register loss. */
+	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(0, pmc->dvmr_pop);
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* Repeat with external display attached (ctl=0x3, pop=2). */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
+	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(0, pmc->dvmr_pop);
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+}
+
+struct apple_pmc_test_dvmr_busy {
+	bool active;
+	u32 busy_on_ctl;
+};
+
+static u32 apple_pmc_test_dvmr_status_stub(struct apple_pmc *pmc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_pmc_test_dvmr_busy *st = test->priv;
+
+	if (st->active &&
+	    readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL) == st->busy_on_ctl)
+		return APPLE_PMC_DVMR_BUSY;
+
+	return readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+}
+
+/*
+ * Busy-stuck DVMR status BIT(0) before write returns -ETIMEDOUT without
+ * modifying ctl or popcount and without failing DPMS, then recovers once clear.
+ */
+static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *disp0;
+	unsigned long flags;
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	disp0 = apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+
+	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+	writel(0xaa, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(0x55, pmc->dvmr_pop);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(pmc), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0xaaU);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0x55U);
+
+	/* Clearing busy allows init to complete cleanly. */
+	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/* DPMS off succeeds even if DVMR is busy, and recovers once clear. */
+	writel(APPLE_PMC_DVMR_BUSY, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(disp0, false), 0);
+	KUNIT_EXPECT_TRUE(test, disp0->consumer_off);
+	KUNIT_EXPECT_FALSE(test, disp0->dvmr_on);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0U);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 0U);
+}
+
+/*
+ * Post-write busy timeout leaves the new mask latched in DVMR_CTL with the old
+ * popcount. Verify that a subsequent detach back to the old shadow mask still
+ * reconciles both registers instead of skipping on shadow equality.
+ */
+static void apple_pmc_test_dvmr_post_write_timeout(struct kunit *test)
+{
+	struct apple_pmc_test_dvmr_busy st = {};
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *ext0;
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
+				   apple_pmc_test_dvmr_status_stub);
+
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, pmc, 3, 1, 1, true, true, false);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_dvmr_init(pmc), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+
+	/*
+	 * Attach ext0: pre-write poll sees idle, ctl is written to 0x3, then
+	 * post-write busy poll times out leaving ctl=0x3, pop=1, shadow=0x1.
+	 */
+	st.active = true;
+	st.busy_on_ctl = 0x3U;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(ext0, true), 0);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_dirty);
+
+	/*
+	 * Once busy clears, detaching ext0 wants mask 0x1 (matching the old
+	 * shadow), but must still rewrite ctl and popcount because dvmr_dirty
+	 * is set.
+	 */
+	st.active = false;
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(ext0, false), 0);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
+}
+
+/*
+ * Post-write busy timeout on the very first DVMR write still marks DVMR active
+ * and dirty so driver release restores the saved boot mask and popcount.
+ */
+static void apple_pmc_test_dvmr_first_write_timeout_release(struct kunit *test)
+{
+	struct apple_pmc_test_dvmr_busy st = {};
+	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
+
+	test->priv = &st;
+	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
+				   apple_pmc_test_dvmr_status_stub);
+
+	pmc->saved_boost = BIT(0);
+	pmc->saved_dvmr_ctl = 0x6U;
+	pmc->saved_dvmr_pop = 2U;
+	writel(0x6U, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(2U, pmc->dvmr_pop);
+	apple_pmc_test_add_dvmr_dom(test, pmc, 0, 0, 0, true, false, true);
+
+	st.active = true;
+	st.busy_on_ctl = 0x1U;
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(pmc), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_TRUE(test, pmc->dvmr_dirty);
+
+	st.active = false;
+	INIT_LIST_HEAD(&pmc->domains);
+	apple_pmc_release(pmc);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_active);
+	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x6U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
+}
+
+/* Non-T8132 PMC without DVMR registers is a clean no-op. */
+static void apple_pmc_test_dvmr_non_t8132(struct kunit *test)
+{
+	struct apple_pmc *t8140 = apple_pmc_test_alloc(test);
+	unsigned long flags;
+
+	INIT_LIST_HEAD(&t8140->domains);
+	INIT_DELAYED_WORK(&t8140->dcs_work, apple_pmc_dcs_work);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(t8140), 0);
+	KUNIT_EXPECT_FALSE(test, t8140->dvmr_active);
+
+	raw_spin_lock_irqsave(&t8140->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(t8140), 0);
+	raw_spin_unlock_irqrestore(&t8140->lock, flags);
+
+	apple_pmc_release(t8140);
+	KUNIT_EXPECT_FALSE(test, t8140->dvmr_active);
+}
+
+/*
+ * Headless T8132 (no active displays at boot) leaves DVMR untouched across
+ * probe, resume, and release, and tracks an external display if hot-plugged.
+ */
+static void apple_pmc_test_dvmr_headless(struct kunit *test)
+{
+	struct apple_pmc *headless = apple_pmc_test_alloc_t8132_dvmr(test);
+	struct apple_pmc_domain *ext0;
+	unsigned long flags;
+
+	headless->saved_bwr = 0;
+	headless->saved_boost = 0;
+	headless->saved_dvmr_ctl = 0x5a;
+	headless->saved_dvmr_pop = 0x5a;
+	writel(0x5a, headless->dvmr_ctl + APPLE_PMC_DVMR_CTL);
+	writel(0x5a, headless->dvmr_pop);
+	apple_pmc_test_add_dvmr_dom(test, headless, 0, 0, 0, true, false, false);
+	ext0 = apple_pmc_test_add_dvmr_dom(test, headless, 3, 1, 1, false, false, false);
+	apple_pmc_test_add_dvmr_dom(test, headless, 4, 2, 2, false, false, false);
+
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_init(headless), 0);
+	KUNIT_EXPECT_FALSE(test, headless->dvmr_active);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
+
+	raw_spin_lock_irqsave(&headless->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(headless), 0);
+	raw_spin_unlock_irqrestore(&headless->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
+
+	/* Hot-plugging dispext0 activates DVMR, and release restores 0x5a. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_on(&ext0->genpd), 0);
+	KUNIT_EXPECT_TRUE(test, headless->dvmr_active);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x2U);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 1U);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_domain_power_off(&ext0->genpd), 0);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x0U);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0U);
+
+	INIT_LIST_HEAD(&headless->domains);
+	apple_pmc_release(headless);
+	KUNIT_EXPECT_FALSE(test, headless->dvmr_active);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
+	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
+}
+
+/*
+ * T8132 disp0 BWR probe init: sets bwr_enable BIT(0) when boost_enable BIT(0)
+ * was handed over set, leaves saved_bwr untouched, preserves BWR across DPMS
+ * consumer off/on, skips unpowered/non-T8132 pipes, and reports -EIO if stuck.
+ */
+static void apple_pmc_test_disp0_bwr_init_and_dpms(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct apple_pmc_domain dom = {
+		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.consumer_switched = true,
+	};
+	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable, .value = 0 };
+
+	INIT_LIST_HEAD(&pmc->domains);
+	list_add_tail(&dom.list, &pmc->domains);
+	pmc->hw = hw;
+	pmc->saved_bwr = 0;
+	pmc->saved_boost = BIT(0);
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
+	KUNIT_EXPECT_TRUE(test, dom.disp0_bwr);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, pmc->saved_bwr, 0U);
+
+	/* DPMS power-gate saves BWR=1 and power-ungate restores BWR=1. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_bwr);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_boost);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
+	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+
+	/* Unpowered internal pipe (saved_boost BIT(0) clear) is left untouched. */
+	dom.disp0_bwr = false;
+	pmc->saved_boost = 0;
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(0, pmc->rails + hw->boost_enable);
+	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
+	KUNIT_EXPECT_FALSE(test, dom.disp0_bwr);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
+
+	/* Stuck BWR register reports -EIO without marking disp0_bwr or touching boost. */
+	pmc->saved_boost = BIT(0);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	test->priv = &stuck;
+	kunit_activate_static_stub(test, apple_pmc_interface_read,
+				   apple_pmc_test_stuck_read);
+	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_init_bwr(pmc), -EIO);
+	KUNIT_EXPECT_FALSE(test, dom.disp0_bwr);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable), BIT(0));
+	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
+	test->priv = NULL;
+
+	/* Non-T8132 PMC without interface enable words is a no-op. */
+	pmc->hw = &apple_pmc_hw_t8140;
+	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
+	KUNIT_EXPECT_FALSE(test, dom.disp0_bwr);
+}
+
+/*
+ * Deep-sleep resume restores disp0 bwr_enable BIT(0) when enabled at probe and
+ * not consumer-gated, leaves BWR clear while consumer_off, and lets the later
+ * consumer_on restore both bits.
+ */
+static void apple_pmc_test_disp0_bwr_resume(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct apple_pmc_domain dom = {
+		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.consumer_switched = true,
+	};
+	unsigned long flags;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	list_add_tail(&dom.list, &pmc->domains);
+	pmc->hw = hw;
+	pmc->saved_bwr = 0;
+	pmc->saved_boost = BIT(0);
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_disp0_init_bwr(pmc), 0);
+	KUNIT_EXPECT_TRUE(test, dom.disp0_bwr);
+
+	/* Deep sleep clears BWR to 0 and resets boost to BIT(0). */
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+
+	/* Consumer-gated before deep sleep: resume must not set BWR while gated. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
+	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
+	writel(0, pmc->rails + hw->bwr_enable);
+	writel(BIT(0), pmc->rails + hw->boost_enable);
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
+
+	/* Consumer wake restores both BWR and boost BIT(0). */
+	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), 0);
+	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
+	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+}
+
 static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dcs_floor),
 	KUNIT_CASE(apple_pmc_test_partial_enable),
@@ -630,8 +1317,21 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_interface_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_consumer),
 	KUNIT_CASE(apple_pmc_test_interface_consumer_stuck),
+	KUNIT_CASE(apple_pmc_test_interface_consumer_on_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_genpd),
 	KUNIT_CASE(apple_pmc_test_interface_boot_state),
+	KUNIT_CASE(apple_pmc_test_interface_resume),
+	KUNIT_CASE(apple_pmc_test_disp0_bwr_init_and_dpms),
+	KUNIT_CASE(apple_pmc_test_disp0_bwr_resume),
+	KUNIT_CASE(apple_pmc_test_dvmr_boot_probe),
+	KUNIT_CASE(apple_pmc_test_dvmr_ext_attach_detach),
+	KUNIT_CASE(apple_pmc_test_dvmr_dpms_off_on),
+	KUNIT_CASE(apple_pmc_test_dvmr_resume_early),
+	KUNIT_CASE(apple_pmc_test_dvmr_busy_timeout),
+	KUNIT_CASE(apple_pmc_test_dvmr_post_write_timeout),
+	KUNIT_CASE(apple_pmc_test_dvmr_first_write_timeout_release),
+	KUNIT_CASE(apple_pmc_test_dvmr_non_t8132),
+	KUNIT_CASE(apple_pmc_test_dvmr_headless),
 	{}
 };
 

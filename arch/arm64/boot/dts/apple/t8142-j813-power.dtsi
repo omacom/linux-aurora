@@ -28,10 +28,34 @@
 		reg = <0x3 0x88714000 0x0 0x4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 584 IRQ_TYPE_LEVEL_HIGH>;
 
 		pmic@e {
 			compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
 			reg = <0xe SPMI_USID>;
+
+			pmu_rtc: rtc {
+				compatible = "apple,t8142-pmu-rtc", "apple,t6041-pmu-rtc";
+				interrupt-parent = <&nub_spmi0>;
+				interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+				wakeup-source;
+			};
+
+			/*
+			 * ADT /arm-io/nub-spmi0/btm (btm,phone, USID 0xe):
+			 * battery-monitor function of the primary PMIC with
+			 * AON-PTD telemetry source IDs 'btm0' and 'btm1'.
+			 */
+			battery_monitor: battery-monitor {
+				compatible = "apple,t8142-battery-monitor", "apple,battery-monitor";
+				interrupt-parent = <&aon_ptd>;
+				interrupts = <0x62746d30>, <0x62746d31>;
+			};
 
 			nvmem-layout {
 				compatible = "fixed-layout";
@@ -63,6 +87,28 @@
 					bits = <3 1>;
 				};
 			};
+		};
+	};
+
+	/*
+	 * ADT /arm-io/nub-spmi1 (gen 4) and its auxiliary PMU, pmu-aux
+	 * ("club", slave 0xe). Marked read-only so Linux exposes it without
+	 * taking write ownership from firmware.
+	 */
+	nub_spmi1: spmi@388614000 {
+		compatible = "apple,t8142-spmi";
+		reg = <0x3 0x88614000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 589 IRQ_TYPE_LEVEL_HIGH>;
+
+		pmu_aux: pmic@e {
+			compatible = "apple,club-pmic", "apple,spmi-nvmem";
+			reg = <0xe SPMI_USID>;
+			read-only;
 		};
 	};
 };

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /* Shared SoC resources; firmware ownership and enables need qualification. */
 
+#include <dt-bindings/spmi/spmi.h>
+
 / {
 	/*
 	 * As on T8140, the OS cannot request core power-down on T8152 (no
@@ -12,9 +14,41 @@
 	cpuidle {
 		compatible = "apple,t8152-cpuidle", "apple,t8140-cpuidle";
 	};
+
+	cpu_pmu: pmu {
+		compatible = "apple,t8152-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises every cluster's PMU FIQ as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
 };
 
 &{/soc} {
+	/*
+	 * System level cache planes: ADT mcc,t8152 reg[1] (amcc-reg-idx 1,
+	 * one AMCC, amcc-plane-enable-mask 0xf), four planes 0x40000 apart,
+	 * T8140's register layout (ways 0x2800, power 0x2804, allocation
+	 * disable 0x82c, flush 0x2844).
+	 */
+	mcc: memory-controller@220000000 {
+		compatible = "apple,t8152-mcc", "apple,t8140-mcc";
+		reg = <0x2 0x20000000 0x0 0x4000>,
+		      <0x2 0x20040000 0x0 0x4000>,
+		      <0x2 0x20080000 0x0 0x4000>,
+		      <0x2 0x200c0000 0x0 0x4000>;
+	};
+
+	/*
+	 * The CPU clusters' power-gate enables in /arm-io/pmgr-child
+	 * reg[34]: EACC at +0x0 and PACC0 at +0x60.
+	 */
+	cluster_pwrgate: power-gate@300724000 {
+		compatible = "apple,t8152-cluster-pwrgate",
+			     "apple,cluster-pwrgate";
+		reg = <0x3 0x00724000 0x0 0x4>,
+		      <0x3 0x00724060 0x0 0x4>;
+	};
+
 	pcie2_dart: iommu@38a000000 {
 		compatible = "apple,t8152-dart", "apple,t8110-dart";
 		reg = <0x3 0x8a000000 0x0 0x20000>;
@@ -72,27 +106,150 @@
 	};
 
 	sep_dart: iommu@288c80000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x2 0x88c80000 0x0 0x20000>;
+		compatible = "apple,t8152-sep-dart";
+		reg = <0x2 0x88c80000 0x0 0x20000>,
+		      <0x2 0x00000880 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 547 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
+		apple,dma-offset = /bits/ 64 <0x0>;
+		apple,tunable = <
+			0x20c 0x80000021 0x80000021
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x4600 0x2 0x2
+		>;
 		status = "disabled";
+	};
+
+	pmgr: power-management@300700000 {
+		compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
+			     "syscon", "simple-mfd";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		/* ADT pmgr reg[32]: power states up to DISP_CPU at 0x14000 */
+		reg = <0x3 0x700000 0x0 0x1c000>;
+
+		/* On at handoff; covers the SIO fabric, I2C, and SIO DART. */
+		ps_sio: power-controller@840 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x840 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "sio";
+			apple,always-on;
+		};
+
+		ps_msr_ase_core: power-controller@ee0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0xee0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "msr_ase_core";
+			power-domains = <&ps_msr>;
+		};
+	};
+
+	/* SIO coprocessor: PSD service 28 (0x1c), Gen3 SIO DART stream 0. */
+	ps_sio_cpu: power-controller@303a11c00 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a11c00 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "sio_cpu";
+	};
+
+	/* SIO AES engine: PSD service 29 (0x1d), Gen3 SIO DART stream 1. */
+	ps_aes: power-controller@303a11d00 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a11d00 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "aes";
+	};
+
+	/*
+	 * ADT /arm-io/sio: iop,ascwrap-v8, post-office mailbox 4 with alias
+	 * (0x316020000 + 2 * 4 * 0x80 = 0x316020400), IRQs 303 (send-empty)
+	 * and 263 (recv-not-empty).
+	 */
+	sio_mbox: mailbox@316020400 {
+		compatible = "apple,t8152-ascwrap-v8-mailbox";
+		reg = <0x3 0x16020400 0x0 0x80>;
+		interrupts = <AIC_IRQ 303 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 263 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
 	};
 
 	sio_dart: iommu@331060000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0x31060000 0x0 0x20000>;
+		compatible = "apple,t8152-sio-dart";
+		reg = <0x3 0x31060000 0x0 0x20000>, <0x2 0x900 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1425 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_sio>;
+		/* 42-bit SIO DART window from ADT vm-base/vm-size (1..4 TiB). */
+		apple,dma-range = <0x100 0x20000 0x2ff 0xfffe0000>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x330 0x1f31 0x1
+			0x338 0x3ffffffc 0x1fc000
+			0x340 0x3ffffffc 0x1ffffc
+			0x4600 0x2 0x2
+		>;
+	};
+
+	/* Enabled by the boot loader with its firmware, through its alias. */
+	sio: dma-controller@331e00000 {
+		compatible = "apple,t8152-sio", "apple,sio";
+		reg = <0x3 0x31e00000 0x0 0x74000>,
+		      <0x3 0x31850000 0x0 0x4000>;
+		reg-names = "asc", "auxiliary";
+		#dma-cells = <1>;
+		dma-channels = <128>;
+		mboxes = <&sio_mbox>;
+		iommus = <&sio_dart 0>;
+		power-domains = <&ps_sio_cpu>;
 		status = "disabled";
 	};
 
+	/*
+	 * ADT /arm-io/aes (aes,s8000, aes-version 6): the engine, shared control
+	 * and auxiliary control windows; DART-SIO mapper-aes is stream 1.
+	 * Software keys only; registers below the CPU's aes-ce.
+	 */
+	aes: crypto@33100c000 {
+		compatible = "apple,t8152-aes", "apple,aes";
+		reg = <0x3 0x3100c000 0x0 0x4000>,
+		      <0x3 0x082dc000 0x0 0x8000>,
+		      <0x3 0x08078000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1412 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_aes>;
+		iommus = <&sio_dart 1>;
+	};
+
+	/*
+	 * ADT dart-sbr: shared by AOP (stream 0), MTP (stream 4), PMP
+	 * (stream 6), and admac-base-ns (stream 42). iBoot leaves pre-boot
+	 * streams translating (root slot 16 owned by firmware) without
+	 * setting the lock bit.
+	 */
 	sbr_dart: iommu@318100000 {
 		compatible = "apple,t8152-dart", "apple,t8110-dart";
 		reg = <0x3 0x18100000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 207 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
-		status = "disabled";
+		apple,retain-translation;
 	};
 
 	dwc3_0_dart: iommu@403020000 {
@@ -143,8 +300,10 @@
 	};
 
 	disp0_isoc_dart: iommu@2861c0000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x2 0x861c0000 0x0 0x20000>;
+		compatible = "apple,t8152-disp-isoc-dart";
+		reg = <0x2 0x861c0000 0x0 0x20000>,
+		      <0x2 0x00000400 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 907 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
@@ -171,8 +330,10 @@
 	};
 
 	dispext0_isoc_dart: iommu@32a1c0000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0x2a1c0000 0x0 0x20000>;
+		compatible = "apple,t8152-disp-isoc-dart";
+		reg = <0x3 0x2a1c0000 0x0 0x20000>,
+		      <0x2 0x00000480 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1045 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
@@ -196,36 +357,184 @@
 	};
 
 	dispext1_isoc_dart: iommu@5021c0000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x5 0x21c0000 0x0 0x20000>;
+		compatible = "apple,t8152-disp-isoc-dart";
+		reg = <0x5 0x21c0000 0x0 0x20000>,
+		      <0x2 0x00000500 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1121 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
+	/* Image scaler (MSR26): PSD service 49, Gen3 DART streams 0..1. */
+	ps_msr: power-controller@303a13100 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13100 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "msr";
+	};
+
 	scaler0_dart: iommu@3a7260000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa7260000 0x0 0x20000>;
+		compatible = "apple,t8152-scaler-dart";
+		reg = <0x3 0xa7260000 0x0 0x20000>, <0x2 0x680 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1360 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
-		/* A dedicated scaler-DART gate mapping is not published by this ADT. */
+		power-domains = <&ps_msr>;
+		/* 2-GiB window at 1 << 40 matching MSR23/MSR26 24-bit block offsets. */
+		apple,dma-range = <0x100 0x0 0x0 0x80000000>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x240 0x3f00 0xa00
+			0x250 0x7 0x1
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0xf0000
+			0x804 0xf007f 0xf0000
+			0x808 0xf007f 0xf0000
+			0x80c 0xf007f 0xf0000
+			0x810 0xf007f 0xf0000
+			0x814 0xf007f 0xf0000
+			0x818 0xf007f 0xf0000
+			0x81c 0xf007f 0xf0000
+			0x820 0xf007f 0xf0000
+			0x824 0xf007f 0xf0000
+			0x828 0xf007f 0xf0000
+			0x82c 0xf007f 0xf0000
+			0x830 0xf007f 0xf0000
+			0x834 0xf007f 0xf0000
+			0x838 0xf007f 0xf0000
+			0x83c 0xf007f 0xf0000
+			0x840 0xf007f 0xf0000
+			0x844 0xf007f 0xf0000
+			0x4600 0x2 0x2
+			0x260 0x3f00 0x1400
+		>;
+	};
+
+	/* JPEG engines: PSD services 48 (jpeg0) and 83 (jpeg1), Gen3 DART streams 0..1. */
+	ps_jpg0: power-controller@303a13000 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13000 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg0";
+		status = "disabled";
+	};
+
+	ps_jpg1: power-controller@303a15300 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a15300 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg1";
 		status = "disabled";
 	};
 
 	jpeg_dart: iommu@3a5020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa5020000 0x0 0xc000>;
+		compatible = "apple,t8152-jpeg-dart";
+		reg = <0x3 0xa5020000 0x0 0xc000>, <0x2 0x600 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1352 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_jpg0>;
+		/* A 64-GiB window within the ADT's 1..4-TiB DMA aperture. */
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,tunable = <
+			0x20c 0x80000021 0x80000021
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf001f 0x40000
+			0x804 0xf001f 0x40010
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	jpeg0: jpeg@3a5000000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5000000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1351 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 0>;
+		power-domains = <&ps_jpg0>;
+		status = "disabled";
+	};
+
+	jpeg1: jpeg@3a5060000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5060000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1354 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 1>;
+		power-domains = <&ps_jpg1>;
+		status = "disabled";
+	};
+
+	/* Apple Video Encoder: PSD service 51, Gen3 DART streams 0..15. */
+	ps_ave: power-controller@303a13300 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13300 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "ave";
 		status = "disabled";
 	};
 
 	ave_dart: iommu@283020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		compatible = "apple,t8152-ave-dart";
 		reg = <0x2 0x83020000 0x0 0x20000>,
+		      <0x2 0x380 0x0 0x10>,
 		      <0x2 0x83030000 0x0 0x4000>;
+		reg-names = "dart", "tlbi", "dapf";
 		interrupts = <AIC_IRQ 1278 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_ave>;
+		/* 4-GiB AVE DMA aperture matching T8132/T8142. */
+		apple,dma-range = <0x100 0x00004000 0x0 0xffffc000>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf00ff 0x50000
+			0x804 0xf00ff 0x50000
+			0x808 0xf00ff 0x50020
+			0x80c 0xf00ff 0x50020
+			0x810 0xf00ff 0x20040
+			0x814 0xf00ff 0x30044
+			0x818 0xf00ff 0x30044
+			0x81c 0xf00ff 0x3004c
+			0x820 0xf00ff 0x40054
+			0x824 0xf00ff 0x30064
+			0x828 0xf00ff 0x30064
+			0x82c 0xf00ff 0x2006c
+			0x830 0xf00ff 0x30070
+			0x834 0xf00ff 0x30070
+			0x838 0xf00ff 0x10078
+			0x83c 0xf00ff 0x5007a
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	ave: video-codec@283064000 {
+		compatible = "apple,t8152-ave";
+		reg = <0x2 0x83064000 0x0 0x4000>,
+		      <0x2 0x83050000 0x0 0x4000>,
+		      <0x2 0x81000000 0x0 0x7f4000>;
+		reg-names = "codec", "mailbox", "coproc";
+		interrupts = <AIC_IRQ 1279 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1273 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1272 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ave>;
+		iommus = <&ave_dart 0>, <&ave_dart 1>, <&ave_dart 2>, <&ave_dart 3>,
+			 <&ave_dart 4>, <&ave_dart 5>, <&ave_dart 6>, <&ave_dart 7>,
+			 <&ave_dart 8>, <&ave_dart 9>, <&ave_dart 10>, <&ave_dart 11>,
+			 <&ave_dart 12>, <&ave_dart 13>, <&ave_dart 14>, <&ave_dart 15>;
 		status = "disabled";
 	};
 
@@ -285,14 +594,68 @@
 		reg-names = "code", "mbox", "ctrl", "wrap", "dma";
 		power-domains = <&ps_avd>;
 		iommus = <&avd_dart 0>, <&avd_dart 1>, <&avd_dart 2>;
+		dma-coherent;
+		status = "disabled";
+	};
+
+	/* Apple ProRes codec (APR): PSD service 53 (SCODEC), Gen3 DART stream 1. */
+	ps_scodec: power-controller@303a13500 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13500 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "scodec";
 		status = "disabled";
 	};
 
 	apr_dart: iommu@3a1020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa1020000 0x0 0xc000>;
+		compatible = "apple,t8152-apr-dart";
+		reg = <0x3 0xa1020000 0x0 0xc000>, <0x2 0x800 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1513 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_scodec>;
+		/* ADT vm-base 0x100_0000_0000, vm-size 0x10_0000_0000 (64 GiB). */
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,tunable = <
+			0x20c 0x80002021 0x80002021
+			0x220 0xf0f0f 0xf0f0f
+			0x224 0xffffff 0x90909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0x60000
+			0x804 0xf007f 0x60000
+			0x808 0xf007f 0x60000
+			0x80c 0xf007f 0x60000
+			0x810 0xf007f 0x60000
+			0x814 0xf007f 0x60000
+			0x818 0xf007f 0x60000
+			0x81c 0xf007f 0x20040
+			0x820 0xf007f 0x20040
+			0x824 0xf007f 0x20040
+			0x828 0xf007f 0x20040
+			0x82c 0xf007f 0x20040
+			0x830 0xf007f 0x20040
+			0x834 0xf007f 0x20040
+			0x838 0xf007f 0x20040
+			0x83c 0xf007f 0x20040
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	apr: prores@3a1000000 {
+		compatible = "apple,t8152-prores", "apple,prores";
+		reg = <0x3 0xa1000000 0x0 0x4000>,
+		      <0x3 0xa0000000 0x0 0x1000000>,
+		      <0x3 0xa10c0000 0x0 0x4000>,
+		      <0x3 0xa1070000 0x0 0x4000>,
+		      <0x3 0xa1071000 0x0 0x4000>;
+		reg-names = "core", "wrapper", "aux", "ctrl", "ctrl1";
+		interrupts = <AIC_IRQ 1514 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1551 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apr_dart 1>;
+		power-domains = <&ps_scodec>;
 		status = "disabled";
 	};
 
@@ -573,8 +936,6 @@
 		             <AIC_IRQ 1427 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1512 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	event_log_handler: event-log@308200000 {
@@ -645,8 +1006,6 @@
 		             <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1212 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		/* Shared status windows do not grant AP ownership. */
-		status = "disabled";
 	};
 
 	esm: esm@4ca710000 {
@@ -747,6 +1106,183 @@
 		iommus = <&pciec2_dart 254>;
 		status = "disabled";
 	};
+
+	/* Apple Neural Engine 0 (H18G): PSD service 30, four Gen3 DARTs (SID0). */
+	ps_ane0: power-controller@303a11e00 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a11e00 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "ane0";
+		status = "disabled";
+	};
+
+	ane0_dart0: iommu@419800000 {
+		compatible = "apple,t8152-ane-dart";
+		reg = <0x4 0x19800000 0x0 0xc000>, <0x2 0x0 0x0 0x10>;
+		reg-names = "dart", "tlbi";
+		interrupts = <AIC_IRQ 789 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_ane0>;
+		/* Firmware DVAs reach 0x100_xxxx_xxxx (4-level 42-bit tables). */
+		apple,dma-range = <0x0 0x0 0x400 0x0>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	ane0_dart1: iommu@419820000 {
+		compatible = "apple,t8152-ane-dart";
+		reg = <0x4 0x19820000 0x0 0xc000>, <0x2 0x0 0x0 0x10>;
+		reg-names = "dart", "tlbi";
+		interrupts = <AIC_IRQ 789 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_ane0>;
+		apple,dma-range = <0x0 0x0 0x400 0x0>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0x50000
+			0x804 0xf007f 0x50000
+			0x808 0xf007f 0x50020
+			0x80c 0xf007f 0x50020
+			0x810 0xf007f 0x10040
+			0x814 0xf007f 0x10040
+			0x818 0xf007f 0x10042
+			0x81c 0xf007f 0x10042
+			0x820 0xf007f 0x10042
+			0x824 0xf007f 0x10042
+			0x828 0xf007f 0x10042
+			0x82c 0xf007f 0x10042
+			0x830 0xf007f 0x10042
+			0x834 0xf007f 0x10042
+			0x838 0xf007f 0x10042
+			0x83c 0xf007f 0x10042
+			0x4600 0x2 0x2
+			0x4708 0x3ffffffc 0x104d8020
+			0x4718 0x3ffffffc 0x3a8ba840
+			0x4728 0x3ffffffc 0x1af34080
+			0x4738 0x3ffffffc 0x1985d100
+			0x4748 0x3ffffffc 0x3cefea00
+			0x4758 0x3ffffffc 0x2123400
+		>;
+		status = "disabled";
+	};
+
+	ane0_dart2: iommu@419840000 {
+		compatible = "apple,t8152-ane-dart";
+		reg = <0x4 0x19840000 0x0 0xc000>, <0x2 0x0 0x0 0x10>;
+		reg-names = "dart", "tlbi";
+		interrupts = <AIC_IRQ 789 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_ane0>;
+		apple,dma-range = <0x0 0x0 0x400 0x0>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf007f 0x50000
+			0x804 0xf007f 0x50000
+			0x808 0xf007f 0x50020
+			0x80c 0xf007f 0x50020
+			0x810 0xf007f 0x10040
+			0x814 0xf007f 0x10040
+			0x818 0xf007f 0x10042
+			0x81c 0xf007f 0x10042
+			0x820 0xf007f 0x10042
+			0x824 0xf007f 0x10042
+			0x828 0xf007f 0x10042
+			0x82c 0xf007f 0x10042
+			0x830 0xf007f 0x10042
+			0x834 0xf007f 0x10042
+			0x838 0xf007f 0x10042
+			0x83c 0xf007f 0x10042
+			0x4600 0x2 0x2
+			0x4708 0x3ffffffc 0x104d8020
+			0x4718 0x3ffffffc 0x3a8ba840
+			0x4728 0x3ffffffc 0x1af34080
+			0x4738 0x3ffffffc 0x1985d100
+			0x4748 0x3ffffffc 0x3cefea00
+			0x4758 0x3ffffffc 0x2123400
+		>;
+		status = "disabled";
+	};
+
+	ane0_dart3: iommu@419860000 {
+		compatible = "apple,t8152-ane-dart";
+		reg = <0x4 0x19860000 0x0 0xc000>, <0x2 0x0 0x0 0x10>;
+		reg-names = "dart", "tlbi";
+		interrupts = <AIC_IRQ 789 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_ane0>;
+		apple,dma-range = <0x0 0x0 0x400 0x0>;
+		apple,tunable = <
+			0x20c 0x80000121 0x80000121
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf003f 0x50000
+			0x804 0xf003f 0x50000
+			0x808 0xf003f 0x10020
+			0x80c 0xf003f 0x10020
+			0x810 0xf003f 0x10020
+			0x814 0xf003f 0x10020
+			0x818 0xf003f 0x10020
+			0x81c 0xf003f 0x10020
+			0x820 0xf003f 0x10020
+			0x824 0xf003f 0x10020
+			0x828 0xf003f 0x10020
+			0x82c 0xf003f 0x10020
+			0x830 0xf003f 0x10020
+			0x834 0xf003f 0x10020
+			0x838 0xf003f 0x10020
+			0x83c 0xf003f 0x10020
+			0x4600 0x2 0x2
+			0x4708 0x3ffffffc 0x104d8020
+			0x4718 0x3ffffffc 0x3a8ba840
+			0x4728 0x3ffffffc 0x1af34080
+			0x4738 0x3ffffffc 0x1985d100
+			0x4748 0x3ffffffc 0x3cefea00
+		>;
+		status = "disabled";
+	};
+
+	ane0: neural-processor@418000000 {
+		compatible = "apple,t8152-ane";
+		reg = <0x4 0x18000000 0x0 0x2000000>,
+		      <0x3 0x00700000 0x0 0x1c000>,
+		      <0x3 0x00727960 0x0 0x34>,
+		      <0x3 0x16010c00 0x0 0x80>;
+		reg-names = "engine", "pmgr", "pwgate", "mailbox";
+		interrupts = <AIC_IRQ 788 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 801 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ane0_dart0 0>, <&ane0_dart1 0>,
+			 <&ane0_dart2 0>, <&ane0_dart3 0>;
+		power-domains = <&ps_ane0>;
+		apple,ane-type = <0x310>;
+		apple,firmware-preloaded;
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c4000>;
+		/* Inclusive SID0 identity windows from ADT dart-ane dapf-instance-0. */
+		apple,dapf-ranges = /bits/ 64 <0x32d618000 0x32d618003>,
+				    /bits/ 64 <0x3007009e0 0x3007009e3>,
+				    /bits/ 64 <0x30070c020 0x30070c043>;
+		status = "disabled";
+	};
 };
 
 &{/soc} {
@@ -779,8 +1315,85 @@
 		             <AIC_IRQ 269 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 309 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 229 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
 		iommus = <&scaler0_dart 0>, <&scaler0_dart 1>;
-		/* PMGR2 clock, power and reset providers need qualification. */
+	};
+
+	/*
+	 * Power Management Processor (PMP, ADT /arm-io/pmp):
+	 *  - post-office mailbox 0 at 0x316020000 (ADT interrupts [299, 259, 219])
+	 *  - SRAM at 0x300500000 (0xd0000), ASC at 0x300e00000, dart-sbr stream 6
+	 *    (slot 17 via apple,dma-range, leaving firmware-owned slot 16 untouched)
+	 *  - aura's dt_set_pmp_t8152() populates apple,board-id, apple,dram-vendor-id,
+	 *    apple,dram-capacity, and apple,tunable-* from /arm-io/pmp/iop-pmp-nub.
+	 */
+	pmp_mbox: mailbox@316020000 {
+		compatible = "apple,t8152-ascwrap-v8-mailbox";
+		reg = <0x3 0x16020000 0x0 0x80>;
+		interrupts = <AIC_IRQ 299 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	pmp: pmp@300500000 {
+		compatible = "apple,t8152-pmp-v2";
+		reg = <0x3 0x00500000 0x0 0xd0000>,
+		      <0x3 0x00e00000 0x0 0x4000>;
+		reg-names = "pmp", "asc";
+		mboxes = <&pmp_mbox>;
+		mbox-names = "mbox";
+		iommus = <&sbr_dart 6>;
+		apple,dma-range = /bits/ 64 <0x11000000000 0x1000000000>;
+		apple,pmc = <1>;
+		apple,pmc-pmgr = <31>;
+		apple,sram-keep = <0x3a000 0x79000>;
+	};
+
+	/*
+	 * PMP report aperture (ADT /arm-io/pmp reg[4] ptd-update at 0x3003d0000,
+	 * read window at 0x3003c0000). Boards enable it where apple_pmp runs.
+	 */
+	pmp_report: pmp-report@3003c0000 {
+		compatible = "apple,t8152-pmp-v2-report";
+		reg = <0x3 0x003c0000 0x0 0x20000>;
+		apple,pmp = <&pmp>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 		status = "disabled";
+	};
+
+	/*
+	 * ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 609, as T8142's at 532 and
+	 * T6050's at 620). Present on every T8152 board; boards supply the
+	 * SMC pcIO enable-gpios on &stockholm.
+	 */
+	aop_spmi0: spmi@310914000 {
+		compatible = "apple,t8152-spmi", "apple,t8142-spmi";
+		reg = <0x3 0x10914000 0x0 0x4000>,
+		      <0x3 0x10904000 0x0 0x4000>,
+		      <0x3 0x10900000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 609 IRQ_TYPE_LEVEL_HIGH>;
+
+		/*
+		 * ADT aop-spmi0/stockholm-spmi: nfccModel 96 at follower 9,
+		 * follower interrupts 224-230, as on T8142 and T6050. Every
+		 * T8152 boot ADT lists the same VEN enable command
+		 * pKW8('pcIO', 0x800000, 0x160000).
+		 */
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+		};
 	};
 };

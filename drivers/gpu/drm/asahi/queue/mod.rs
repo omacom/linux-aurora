@@ -63,7 +63,10 @@ const WQ_SIZE: u32 = 0x500;
 
 mod common;
 mod compute;
+pub(crate) mod preempt_pool;
 mod render;
+
+pub(crate) use compute::PreemptBuf;
 
 fn can_submit_inline(dependencies_ready: bool, previous_status: Option<i32>) -> bool {
     dependencies_ready && previous_status.is_none_or(|status| status != 0)
@@ -170,6 +173,14 @@ struct TvbUser {
     seen: TvbUse,
 }
 
+/// What a submission to a full queue sleeps on until the queue has room ([`Queue::admission`]).
+pub(crate) trait Room: Send + Sync {
+    fn must_wait(&self) -> bool;
+    fn close(&self);
+    /// Sleeps, interruptibly, until the queue has room: ERESTARTSYS on a signal.
+    fn wait(&self) -> Result;
+}
+
 /// Trait implemented by all versioned queues.
 pub(crate) trait Queue: Send + Sync {
     /// Sets the watchdog allowance of the queue's compute commands to `requested_ms`
@@ -184,6 +195,13 @@ pub(crate) trait Queue: Send + Sync {
     /// DRM_ASAHI_FEATURE_ASYNC_SUBMIT take it.
     fn set_async_submit(&mut self) -> Result {
         Err(EINVAL)
+    }
+
+    /// The firmware booted afresh and kept this queue's VM, but nothing of the queue itself:
+    /// the file builds it again, with the arguments it was created with, before its next
+    /// submission.
+    fn needs_rebuild(&self) -> bool {
+        false
     }
 
     fn reserve_render_scs(&mut self, layouts: [u64; 2]) -> Result {
@@ -203,6 +221,17 @@ pub(crate) trait Queue: Send + Sync {
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
     ) -> Result;
 
+    /// The room a submitter waits for and queue destruction closes, taken from the live queue
+    /// under its lock: a rebuild replaces it. Unbounded queues have none.
+    fn admission(&self) -> Option<Arc<dyn Room>> {
+        None
+    }
+
+    /// Fails a submission whose wait for [`Self::admission`] failed after its output syncobjs
+    /// were resolved: they carry `error`, as for any failure past that point, unless it leaves
+    /// them untouched (ERESTARTSYS). Queues without an admission never wait.
+    fn fail_admission(&mut self, _syncs: KVVec<file::SyncItem>, _in_sync_count: usize, _error: Error) {}
+
     /// Waits for the work submitted so far to finish, before the mappings of a closing
     /// client go. Queues whose VMs keep user mappings for accepted jobs need not wait.
     fn drain(&mut self) {}
@@ -215,9 +244,16 @@ struct SubQueue {
 
 #[versions(AGX)]
 impl SubQueue::ver {
-    fn new_job(&mut self, fence: dma_fence::Fence) -> SubQueueJob::ver {
+    fn new_job(
+        &mut self,
+        fence: dma_fence::Fence,
+        vm_job: Arc<mmu::VmJobGuard>,
+        vm_bind: Arc<mmu::VmBind>,
+    ) -> SubQueueJob::ver {
         SubQueueJob::ver {
             wq: self.wq.clone(),
+            vm_job,
+            vm_bind,
             fence: Some(fence),
             job: None,
         }
@@ -227,6 +263,8 @@ impl SubQueue::ver {
 #[versions(AGX)]
 struct SubQueueJob {
     wq: Arc<workqueue::WorkQueue::ver>,
+    vm_job: Arc<mmu::VmJobGuard>,
+    vm_bind: Arc<mmu::VmBind>,
     job: Option<workqueue::Job::ver>,
     fence: Option<dma_fence::Fence>,
 }
@@ -236,8 +274,13 @@ impl SubQueueJob::ver {
     fn get(&mut self) -> Result<&mut workqueue::Job::ver> {
         if self.job.is_none() {
             mod_pr_debug!("SubQueueJob: Creating {:?} job\n", self.wq.pipe_type());
-            self.job
-                .replace(self.wq.new_job(self.fence.take().unwrap())?);
+            self.job.replace(
+                self.wq.new_job(
+                    self.fence.take().unwrap(),
+                    self.vm_job.clone(),
+                    self.vm_bind.clone(),
+                )?,
+            );
         }
         Ok(self.job.as_mut().expect("expected a Job"))
     }
@@ -246,6 +289,12 @@ impl SubQueueJob::ver {
         match self.job.as_mut() {
             Some(job) => job.commit(),
             None => Ok(()),
+        }
+    }
+
+    fn uncommit(&mut self) {
+        if let Some(job) = self.job.as_mut() {
+            job.uncommit();
         }
     }
 
@@ -291,6 +340,9 @@ pub(crate) struct Queue {
 pub(crate) struct QueueInner {
     dev: AsahiDevRef,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    preempt_pool: Arc<compute::PreemptPool>,
+    aux_fb_pool: Arc<compute::PreemptPool>,
+    scene_pool: Arc<buffer::SceneScratchPool>,
     buffer: buffer::Buffer::ver,
     gpu_context: Arc<workqueue::GpuContext>,
     notifier_list: Arc<GpuObject<fw::event::NotifierList>>,
@@ -347,7 +399,9 @@ impl dma_fence::FenceOps for JobFence::ver {
 #[versions(AGX)]
 pub(crate) struct QueueJob {
     dev: AsahiDevRef,
-    vm_bind: mmu::VmBind,
+    vm_bind: Arc<mmu::VmBind>,
+    // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
+    _vm_job: Arc<mmu::VmJobGuard>,
     op_guard: Option<gpu::OpGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
@@ -360,6 +414,12 @@ pub(crate) struct QueueJob {
     inline_result: i32,
     /// For a job with a render: the TVB slot init it relies on and whether it reached the firmware.
     tvb: Option<Arc<TvbJob>>,
+    /// Highest prior-submission fragment/compute `event_seq` that an explicit
+    /// barrier in this job waits on. If that submission aborted before
+    /// publishing, `run()` cancels this job instead of hanging on a stamp that
+    /// will never be written.
+    wait_frag_seq: Option<u64>,
+    wait_comp_seq: Option<u64>,
     id: u64,
 }
 
@@ -402,11 +462,55 @@ impl QueueJob::ver {
         mod_dev_dbg!(self.dev, "QueueJob {}: Committing\n", self.id);
 
         self.sj_vtx.as_mut().map(|a| a.commit()).unwrap_or(Ok(()))?;
-        self.sj_frag
-            .as_mut()
-            .map(|a| a.commit())
-            .unwrap_or(Ok(()))?;
-        self.sj_comp.as_mut().map(|a| a.commit()).unwrap_or(Ok(()))
+        if let Err(err) = self.sj_frag.as_mut().map(|a| a.commit()).unwrap_or(Ok(())) {
+            if let Some(sj) = self.sj_vtx.as_mut() {
+                sj.uncommit();
+            }
+            return Err(err);
+        }
+        if let Err(err) = self.sj_comp.as_mut().map(|a| a.commit()).unwrap_or(Ok(())) {
+            if let Some(sj) = self.sj_frag.as_mut() {
+                sj.uncommit();
+            }
+            if let Some(sj) = self.sj_vtx.as_mut() {
+                sj.uncommit();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn record_barrier_wait(&mut self, queue_idx: usize, event_seq: u64) {
+        let slot = match queue_idx {
+            SQ_RENDER => &mut self.wait_frag_seq,
+            SQ_COMPUTE => &mut self.wait_comp_seq,
+            _ => return,
+        };
+        *slot = Some(slot.map_or(event_seq, |cur| cur.max(event_seq)));
+    }
+
+    fn barrier_dependency_lost(&self) -> bool {
+        let frag_lost = self.wait_frag_seq.is_some_and(|seq| {
+            !self
+                .sj_frag
+                .as_ref()
+                .is_some_and(|sj| sj.wq.has_published(seq))
+        });
+        let comp_lost = self.wait_comp_seq.is_some_and(|seq| {
+            !self
+                .sj_comp
+                .as_ref()
+                .is_some_and(|sj| sj.wq.has_published(seq))
+        });
+        frag_lost || comp_lost
+    }
+
+    /// Synchronously drop every remaining subqueue job so their `submit_seq`
+    /// counters advance together when `run()` aborts before publishing.
+    fn abort_subqueues(&mut self) {
+        let _ = self.sj_comp.as_mut().and_then(|sj| sj.job.take());
+        let _ = self.sj_vtx.as_mut().and_then(|sj| sj.job.take());
+        let _ = self.sj_frag.as_mut().and_then(|sj| sj.job.take());
     }
 
     fn can_submit_inline(&self) -> bool {
@@ -491,6 +595,22 @@ impl sched::JobImpl for QueueJob::ver {
                 "QueueJob {}: Cancelled, its TVB slot init never reached the firmware\n",
                 job.id
             );
+            job.abort_subqueues();
+            return Err(ECANCELED);
+        }
+
+        // A job whose explicit barrier waits on an earlier submission that aborted before
+        // publishing would hang waiting on a firmware stamp that will never be written.
+        if job.barrier_dependency_lost() {
+            cls_pr_debug!(
+                Errors,
+                "QueueJob {}: Cancelled, an earlier command its barrier waits on never reached the firmware\n",
+                job.id
+            );
+            job.abort_subqueues();
+            if let Some(tvb) = job.tvb.as_ref() {
+                tvb.note_run_failed();
+            }
             return Err(ECANCELED);
         }
 
@@ -542,6 +662,7 @@ impl sched::JobImpl for QueueJob::ver {
         // above. Deferring the increment to submit solves the race.
         let dev = job.dev.clone();
         let Some(guard) = dev.registration_guard() else {
+            job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
             }
@@ -566,37 +687,34 @@ impl sched::JobImpl for QueueJob::ver {
                 job.op_guard = Some(gpu.start_op()?);
             }
 
+            // Take all subqueue jobs together before calling any fallible
+            // submit(), so an early error aborts every subqueue synchronously
+            // instead of splitting cleanup between run() and QueueJob::drop().
+            let mut frag_job = job.sj_frag.as_mut().and_then(|sj| sj.job.take());
+            let mut vtx_job = job.sj_vtx.as_mut().and_then(|sj| sj.job.take());
+            let mut comp_job = job.sj_comp.as_mut().and_then(|sj| sj.job.take());
+
             // First submit all the commands for each queue. This can fail.
+            let frag_sub = if let Some(wqjob) = frag_job.as_mut() {
+                mod_dev_dbg!(job.dev, "QueueJob {}: Submit fragment\n", job.id);
+                Some(wqjob.submit()?)
+            } else {
+                None
+            };
 
-            let mut frag_job = None;
-            let mut frag_sub = None;
-            if let Some(sj) = job.sj_frag.as_mut() {
-                frag_job = sj.job.take();
-                if let Some(wqjob) = frag_job.as_mut() {
-                    mod_dev_dbg!(job.dev, "QueueJob {}: Submit fragment\n", job.id);
-                    frag_sub = Some(wqjob.submit()?);
-                }
-            }
+            let vtx_sub = if let Some(wqjob) = vtx_job.as_mut() {
+                mod_dev_dbg!(job.dev, "QueueJob {}: Submit vertex\n", job.id);
+                Some(wqjob.submit()?)
+            } else {
+                None
+            };
 
-            let mut vtx_job = None;
-            let mut vtx_sub = None;
-            if let Some(sj) = job.sj_vtx.as_mut() {
-                vtx_job = sj.job.take();
-                if let Some(wqjob) = vtx_job.as_mut() {
-                    mod_dev_dbg!(job.dev, "QueueJob {}: Submit vertex\n", job.id);
-                    vtx_sub = Some(wqjob.submit()?);
-                }
-            }
-
-            let mut comp_job = None;
-            let mut comp_sub = None;
-            if let Some(sj) = job.sj_comp.as_mut() {
-                comp_job = sj.job.take();
-                if let Some(wqjob) = comp_job.as_mut() {
-                    mod_dev_dbg!(job.dev, "QueueJob {}: Submit compute\n", job.id);
-                    comp_sub = Some(wqjob.submit()?);
-                }
-            }
+            let comp_sub = if let Some(wqjob) = comp_job.as_mut() {
+                mod_dev_dbg!(job.dev, "QueueJob {}: Submit compute\n", job.id);
+                Some(wqjob.submit()?)
+            } else {
+                None
+            };
 
             // Prepared submissions still hold their workqueue locks and have not
             // published cpu_wptr. Only count them after every fallible submit()
@@ -629,6 +747,7 @@ impl sched::JobImpl for QueueJob::ver {
             Ok(Some(Fence::from_fence(&job.fence)))
         });
         if ret.is_err() {
+            job.abort_subqueues();
             if let Some(tvb) = job.tvb.as_ref() {
                 tvb.note_run_failed();
             }
@@ -761,6 +880,9 @@ impl Queue::ver {
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
+                preempt_pool: compute::PreemptPool::new()?,
+                aux_fb_pool: compute::PreemptPool::new()?,
+                scene_pool: buffer::SceneScratchPool::new()?,
                 gpu_context,
                 buffer,
                 notifier_list: Arc::new(notifier_list, GFP_KERNEL)?,
@@ -851,13 +973,27 @@ unsafe impl AnyBitPattern for uapi::drm_asahi_cmd_compute {}
 // SAFETY: This UAPI record consists of integer fields and nested integer records.
 unsafe impl AnyBitPattern for uapi::drm_asahi_attachment {}
 
-fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::Attachments> {
+/// Returns the number of attachment records in a `SET_*_ATTACHMENTS` payload of `size` bytes.
+///
+/// The payload must hold whole records: both passes over the command buffer advance by the
+/// header's size, so a remainder would be skipped by one and parsed as a header by the other.
+fn attachment_count(size: usize) -> Result<usize> {
     const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
-    let count = size / STRIDE;
 
+    if size % STRIDE != 0 {
+        return Err(EINVAL);
+    }
+
+    let count = size / STRIDE;
     if count > microseq::MAX_ATTACHMENTS {
         return Err(EINVAL);
     }
+
+    Ok(count)
+}
+
+fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::Attachments> {
+    let count = attachment_count(size)?;
 
     let mut attachments = microseq::Attachments {
         count: count as u32,
@@ -1081,6 +1217,12 @@ impl Queue for Queue::ver {
                         return Err(EINVAL);
                     }
                 }
+                uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+                | uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS => {
+                    attachment_count(payload_size)?;
+                    cmdbuf.skip(payload_size);
+                }
                 _ => cmdbuf.skip(payload_size),
             }
             nr_commands += 1;
@@ -1160,8 +1302,10 @@ impl Queue for Queue::ver {
             None
         };
 
-        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] =
-            Default::default();
+        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
+            KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
+            KVec::with_capacity(1 + nr_compute as usize, GFP_KERNEL)?,
+        ];
 
         events[SQ_RENDER].push(
             self.q_frag.as_ref().and_then(|a| a.wq.event_info()),
@@ -1172,7 +1316,8 @@ impl Queue for Queue::ver {
             GFP_KERNEL,
         )?;
 
-        let vm_bind = gpu.bind_vm(&self.vm)?;
+        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
+        let vm_bind = Arc::new(gpu.bind_vm(&self.vm)?, GFP_KERNEL)?;
         let vm_slot = vm_bind.slot();
 
         mod_dev_dbg!(self.dev, "[Submission {}] Creating job\n", id);
@@ -1195,40 +1340,27 @@ impl Queue for Queue::ver {
             )?
             .into();
 
-        let mut init_slot = self.tvb_init_pending;
-        let tvb = if nr_render > 0 {
-            let seq = self.tvb_seq + 1;
-            Some(Arc::new(
-                TvbJob {
-                    shared: self.tvb_shared.clone(),
-                    seq,
-                    init_seq: if init_slot { seq } else { self.tvb_init_seq },
-                    published: AtomicBool::new(false),
-                },
-                GFP_KERNEL,
-            )?)
-        } else {
-            None
-        };
+        let mut carried_init = false;
 
         let mut job = self.entity.new_job(
             1,
             QueueJob::ver {
                 dev: self.dev.clone(),
-                vm_bind,
+                vm_bind: vm_bind.clone(),
+                _vm_job: vm_job.clone(),
                 op_guard,
                 sj_vtx: self
                     .q_vtx
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence))),
+                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
                 sj_frag: self
                     .q_frag
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence))),
+                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
                 sj_comp: self
                     .q_comp
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence))),
+                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
                 fence,
                 notifier: self.inner.notifier.clone(),
 
@@ -1240,7 +1372,9 @@ impl Queue for Queue::ver {
 
                 inline_result: 0,
 
-                tvb: tvb.clone(),
+                tvb: None,
+                wait_frag_seq: None,
+                wait_comp_seq: None,
 
                 id,
             },
@@ -1264,6 +1398,17 @@ impl Queue for Queue::ver {
         }
 
         cmdbuf.rewind();
+
+        // Pre-reserve sub-queue job pending vectors so per-command add()/add_cb()
+        // calls do not trigger KVec reallocs.  Each render adds up to 2 entries
+        // to the vertex job and 3 to the fragment job; each compute adds up to 2.
+        if nr_render > 0 {
+            job.get_vtx()?.reserve(2 * nr_render as usize)?;
+            job.get_frag()?.reserve(3 * nr_render as usize)?;
+        }
+        if nr_compute > 0 {
+            job.get_comp()?.reserve(2 * nr_compute as usize)?;
+        }
 
         let mut command_index = 0;
         let mut vertex_attachments: microseq::Attachments = Default::default();
@@ -1295,7 +1440,7 @@ impl Queue for Queue::ver {
                     EINVAL
                 })? {
                     if is_render && queue_idx == SQ_RENDER {
-                        render_wait = Some(*event);
+                        render_wait = Some((*event, *index == 0));
                         continue;
                     }
                     let queue_job = match u32::from(header.cmd_type) {
@@ -1304,6 +1449,9 @@ impl Queue for Queue::ver {
                         _ => return Err(EINVAL),
                     };
                     Self::add_explicit_barrier(&self.dev, &gpu, queue_job, event, vm_slot, id)?;
+                    if *index == 0 {
+                        job.record_barrier_wait(queue_idx, event.event_seq);
+                    }
                 } else {
                     assert!(*index == 0);
                 }
@@ -1325,7 +1473,7 @@ impl Queue for Queue::ver {
                     let fragment_only = render.flags
                         & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
                         != 0;
-                    if let Some(event) = render_wait.take() {
+                    if let Some((event, from_prev)) = render_wait.take() {
                         let queue_job = if fragment_only {
                             job.get_frag()?
                         } else {
@@ -1334,9 +1482,13 @@ impl Queue for Queue::ver {
                         Self::add_explicit_barrier(
                             &self.dev, &gpu, queue_job, &event, vm_slot, id,
                         )?;
+                        if from_prev {
+                            job.record_barrier_wait(SQ_RENDER, event.event_seq);
+                        }
                     }
 
-                    self.inner.submit_render(
+                    let init_slot = !carried_init && self.tvb_init_pending;
+                    if self.inner.submit_render(
                         &gpu,
                         &mut job,
                         &render,
@@ -1345,8 +1497,11 @@ impl Queue for Queue::ver {
                         objects,
                         id,
                         command_index == last_render,
-                        core::mem::take(&mut init_slot),
-                    )?;
+                        init_slot,
+                        &mut self.tvb_init_pending,
+                    )? {
+                        carried_init = true;
+                    }
                     events[SQ_RENDER].push(
                         Some(
                             job.sj_frag
@@ -1404,6 +1559,23 @@ impl Queue for Queue::ver {
                 }
             }
         }
+
+        let tvb = if nr_render > 0 {
+            let seq = self.tvb_seq + 1;
+            let tvb = Arc::new(
+                TvbJob {
+                    shared: self.tvb_shared.clone(),
+                    seq,
+                    init_seq: if carried_init { seq } else { self.tvb_init_seq },
+                    published: AtomicBool::new(false),
+                },
+                GFP_KERNEL,
+            )?;
+            job.tvb = Some(tvb.clone());
+            Some(tvb)
+        } else {
+            None
+        };
 
         mod_dev_dbg!(
             self.dev,
@@ -1480,8 +1652,13 @@ impl Queue for Queue::ver {
 
 #[kunit_tests(asahi_legacy_inline_queue)]
 mod tests {
-    use super::{can_submit_inline, init_was_lost, prune_tvb_uses, TvbUse};
+    use super::{
+        attachment_count, build_attachments, can_submit_inline, init_was_lost, prune_tvb_uses,
+        TvbUse,
+    };
+    use crate::util::Reader;
     use kernel::prelude::*;
+    use kernel::uapi;
 
     use TvbUse::{Done, FailedPublished as FailPub, FailedUnpublished as FailUnpub, Pending};
 
@@ -1492,6 +1669,35 @@ mod tests {
         }
         prune_tvb_uses(&mut v, |u| *u);
         v
+    }
+
+    const ATTACHMENT: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
+
+    #[test]
+    fn attachment_payload_must_hold_whole_records() {
+        assert_eq!(attachment_count(0).ok(), Some(0));
+        assert_eq!(attachment_count(2 * ATTACHMENT).ok(), Some(2));
+        assert!(attachment_count(8).is_err());
+        assert!(attachment_count(ATTACHMENT + 8).is_err());
+        assert!(attachment_count(17 * ATTACHMENT).is_err());
+    }
+
+    #[test]
+    fn attachment_parse_consumes_the_declared_size() {
+        let raw = [0u8; 3 * ATTACHMENT];
+
+        // A remainder after the last record is refused, not left for the next header.
+        let mut reader = Reader::new(&raw);
+        assert!(build_attachments(&mut reader, ATTACHMENT + 8).is_err());
+        let mut reader = Reader::new(&raw);
+        assert!(build_attachments(&mut reader, 8).is_err());
+
+        // Whole records are consumed exactly, so the next header starts after them.
+        let mut reader = Reader::new(&raw);
+        let list = build_attachments(&mut reader, 2 * ATTACHMENT).expect("two records");
+        assert_eq!(list.count, 2);
+        reader.skip(ATTACHMENT);
+        assert!(reader.is_empty());
     }
 
     #[test]
@@ -1583,6 +1789,9 @@ impl Drop for Queue::ver {
         // dropping one unmaps the user range at once, and the firmware then faults on the
         // next access of the running job and times out. Let the submitted work finish first.
         self.wait_submitted();
+        self.inner.preempt_pool.close();
+        self.inner.aux_fb_pool.close();
+        self.inner.scene_pool.close();
     }
 }
 

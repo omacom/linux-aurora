@@ -20,7 +20,7 @@
 #include "class.h"
 #include "mux.h"
 
-#define TYPEC_MUX_MAX_DEVS	3
+#define TYPEC_MUX_MAX_DEVS	8
 
 struct typec_switch {
 	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
@@ -505,10 +505,24 @@ struct typec_mux *fwnode_typec_mux_get(struct fwnode_handle *fwnode)
 				module_put(mux_devs[i]->owner);
 			goto put_mux_devs;
 		}
-		mux->mux_devs[i] = mux_devs[i];
 	}
 
-	mux->num_mux_devs = count;
+	/*
+	 * Order non-transactional PHY/lane muxes (no ->prepare) before
+	 * transactional consumers (such as display routes) so PHY lane
+	 * setup completes before display HPD/link-enable runs during
+	 * typec_mux_apply(), regardless of DT child node ordering (e.g.
+	 * when a DTB overlay prepends a new port node).
+	 */
+	for (i = 0; i < count; i++) {
+		if (!mux_devs[i]->prepare)
+			mux->mux_devs[mux->num_mux_devs++] = mux_devs[i];
+	}
+	for (i = 0; i < count; i++) {
+		if (mux_devs[i]->prepare)
+			mux->mux_devs[mux->num_mux_devs++] = mux_devs[i];
+	}
+
 	mux->context = typec_mux_context_get(fwnode);
 	if (IS_ERR(mux->context)) {
 		err = PTR_ERR(mux->context);
@@ -921,6 +935,45 @@ bool typec_thunderbolt_switch_is_live(struct typec_thunderbolt_switch *sw)
 EXPORT_SYMBOL_GPL(typec_thunderbolt_switch_is_live);
 
 /**
+ * typec_thunderbolt_switch_pd_ordered_stop - Whether the port driver stops the switch
+ * @sw: USB4/Thunderbolt switch
+ *
+ * Returns true if the bound provider asked the Type-C port driver to stop
+ * it before tasks freeze and at shutdown (see struct
+ * typec_thunderbolt_switch_desc), false for any other or no provider.
+ */
+bool typec_thunderbolt_switch_pd_ordered_stop(struct typec_thunderbolt_switch *sw)
+{
+	if (IS_ERR_OR_NULL(sw))
+		return false;
+
+	guard(rwsem_read)(&sw->sw_dev->set_lock);
+	return sw->sw_dev->set && sw->sw_dev->pd_ordered_stop;
+}
+EXPORT_SYMBOL_GPL(typec_thunderbolt_switch_pd_ordered_stop);
+
+/**
+ * typec_thunderbolt_switch_sleep_stop - Whether the port driver stops the switch for this sleep
+ * @sw: USB4/Thunderbolt switch
+ *
+ * Asked at PM_SUSPEND_PREPARE. Returns true if the bound provider is stopped
+ * by the Type-C port driver (typec_thunderbolt_switch_pd_ordered_stop()) and
+ * the sleep being entered powers it off, false otherwise: a sleep that keeps
+ * the switch up leaves it to its provider's own policy.
+ */
+bool typec_thunderbolt_switch_sleep_stop(struct typec_thunderbolt_switch *sw)
+{
+	if (IS_ERR_OR_NULL(sw))
+		return false;
+
+	guard(rwsem_read)(&sw->sw_dev->set_lock);
+	if (!sw->sw_dev->set || !sw->sw_dev->pd_ordered_stop)
+		return false;
+	return !sw->sw_dev->sleep_stop || sw->sw_dev->sleep_stop(sw->sw_dev);
+}
+EXPORT_SYMBOL_GPL(typec_thunderbolt_switch_sleep_stop);
+
+/**
  * typec_thunderbolt_switch_set - Forward cable details to USB4/Thunderbolt switch
  * @sw: USB4/Thunderbolt switch
  * @data: Cable state and details
@@ -1086,6 +1139,8 @@ typec_thunderbolt_switch_register(struct device *parent,
 	init_rwsem(&sw_dev->set_lock);
 	sw_dev->owner = parent->driver ? parent->driver->owner : NULL;
 	sw_dev->set = desc->set;
+	sw_dev->pd_ordered_stop = desc->pd_ordered_stop;
+	sw_dev->sleep_stop = desc->sleep_stop;
 
 	device_initialize(&sw_dev->dev);
 	sw_dev->dev.parent = parent;

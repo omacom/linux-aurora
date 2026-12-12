@@ -6,3 +6,16 @@ CONFIG_ARCH_APPLE=y
 CONFIG_ARM64_16K_PAGES=y
 CONFIG_DRM=y
 CONFIG_DRM_ASAHI=y
+# The G16 backend and its test cases, with the display it needs.
+CONFIG_APPLE_DART=y
+CONFIG_APPLE_DART_J713_DCP=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+CONFIG_DRM_APPLE=y
+CONFIG_DRM_APPLE_DCP_T8132=y
+CONFIG_THERMAL=y
+CONFIG_DRM_ASAHI_G16=y
+# The G18 (M6) backend, for its topology test cases.
+CONFIG_CPU_FREQ=y
+CONFIG_DRM_ASAHI_G18=y
+# The M5 (G17G) backend, for its completion and compute descriptor test cases.
+CONFIG_DRM_ASAHI_M5=y

@@ -75,6 +75,30 @@
 #define CS42L84_PLL_DIV_INT			0x0807
 #define CS42L84_PLL_DIVOUT			0x0808
 
+/* DC impedance detection (DCID) block */
+#define CS42L84_HS_IF_DCID_CTRL1		0x1200
+#define CS42L84_HS_IF_DCID_CTRL1_RANGE		GENMASK(2, 0)
+#define CS42L84_DCID_RANGE_2			2
+#define CS42L84_HS_IF_DCID_CTRL2		0x1201
+#define CS42L84_HS_IF_DCID_CTRL2_GND_SEL	GENMASK(6, 4)
+#define CS42L84_DCID_GND_NONE			0
+#define CS42L84_DCID_GND_HS3			1
+#define CS42L84_DCID_GND_HS4			2
+#define CS42L84_HS_IF_DCID_CTRL3		0x1202
+#define CS42L84_HS_IF_DCID_CTRL3_TRIG_START	BIT(0)
+#define CS42L84_HS_IF_DCID_OFF_TRIM		0x1207
+#define CS42L84_HS_IF_DCID_GAIN_TRIM		0x120a
+#define CS42L84_HS_IF_HP_PULLDOWN_MEAS		0x120b
+#define CS42L84_HS_IF_DCID_STAT1		0x120c
+#define CS42L84_HS_IF_DCID_STAT2		0x120d
+#define CS42L84_HS_IF_DCID_STAT2_DONE		BIT(2)
+#define CS42L84_HS_IF_DCID_STAT3		0x120e
+#define CS42L84_HS_IF_DCID_STAT4		0x120f
+#define CS42L84_HS_IF_DCID_FRC_CTRL		0x1215
+#define CS42L84_HS_IF_DCID_FRC_CTRL_MASK	GENMASK(1, 0)
+#define CS42L84_HS_IF_DCID_FRC_CTRL_MAN		BIT(0)
+#define CS42L84_HS_IF_DCID_FRC_CTRL_ANALOG_EN	BIT(1)
+
 #define CS42L84_RING_SENSE_CTL			0x1282
 #define CS42L84_RING_SENSE_CTL_INV		BIT(7)
 #define CS42L84_RING_SENSE_CTL_UNK1		BIT(6)
@@ -86,6 +110,17 @@
 #define CS42L84_TIP_SENSE_CTL_RISETIME		GENMASK(2, 0)
 
 #define CS42L84_TSRS_PLUG_STATUS		0x1288
+
+/*
+ * No public reference describes 0x1470 and 0x1471. They take the names of
+ * the CS42L42/CS42L83 registers at the same offsets of that codec's headset
+ * interface page (0x1b70 and 0x1b71), the page whose 0x1b73 to 0x1b75 line
+ * up with TIP_SENSE_CTL2, MISC_DET_CTL and MIC_DET_CTL1 here. Their bits
+ * have not been checked against the CS42L42 layout.
+ */
+#define CS42L84_HSBIAS_SC_AUTOCTL		0x1470
+#define CS42L84_HSBIAS_SC_AUTOCTL_TIP_SENSE_EN	BIT(5)
+#define CS42L84_WAKE_CTL			0x1471
 
 #define CS42L84_TIP_SENSE_CTL2			0x1473
 #define CS42L84_TIP_SENSE_CTL2_MODE		GENMASK(7, 6)
@@ -116,6 +151,15 @@
 #define CS42L84_HS_DET_STATUS2_SHORT_TRUE	BIT(0)
 
 /*
+ * Detect interrupt masks, undocumented. A set bit in DET_INT1_MASK masks its
+ * source: bits 5 and 6 gate the sources that latch in REMOTE_BUTTON_STATUS1
+ * (see cs42l84_irq_thread()). Named after the CS42L42 DET_INT1_MASK and
+ * DET_INT2_MASK; the addresses and the other bits are this codec's own.
+ */
+#define CS42L84_DET_INT1_MASK			0x1480
+#define CS42L84_DET_INT2_MASK			0x1481
+
+/*
  * Undocumented, empirically-discovered register that pulses a bit when the
  * Apple remote's volume buttons are pressed, one bit per direction. Found by
  * polling raw I2C reads while pressing physical buttons on wired Apple
@@ -132,8 +176,10 @@
 #define CS42L84_MSM_BLOCK_EN2_ASP_SHIFT		6
 #define CS42L84_MSM_BLOCK_EN2_BUS_SHIFT		5
 #define CS42L84_MSM_BLOCK_EN2_DAC_SHIFT		4
+#define CS42L84_MSM_BLOCK_EN2_DAC		BIT(CS42L84_MSM_BLOCK_EN2_DAC_SHIFT)
 #define CS42L84_MSM_BLOCK_EN2_ADC_SHIFT		3
 #define CS42L84_MSM_BLOCK_EN3			0x1802
+#define CS42L84_MSM_BLOCK_EN3_DCID_EN		BIT(4)
 #define CS42L84_MSM_BLOCK_EN3_TR_SENSE		BIT(3)
 
 #define CS42L84_HS_DET_CTL2			0x1811
@@ -152,7 +198,37 @@
 #define CS42L84_HS_SWITCH_CTL_GNDHS_HS3		BIT(1)
 #define CS42L84_HS_SWITCH_CTL_GNDHS_HS4		BIT(0)
 
+/*
+ * Switch settings for the two pins of a 4-pole plug that carry the headset
+ * ground and microphone. Which pin is which depends on the plug (CTIA or
+ * OMTP) and on how the board wires the jack, so detection tries both. With
+ * no microphone on either, both pins are grounded, as when nothing is
+ * plugged in. These are the CS42L42 TYPE1, TYPE2 and TYPE3 switch settings.
+ */
+#define CS42L84_HS_SWITCH_GND_HS3	(CS42L84_HS_SWITCH_CTL_REF_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_HS4)
+#define CS42L84_HS_SWITCH_GND_HS4	(CS42L84_HS_SWITCH_CTL_REF_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_HS3)
+#define CS42L84_HS_SWITCH_GND_BOTH	(CS42L84_HS_SWITCH_CTL_REF_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_REF_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS4)
+
 #define CS42L84_HS_CLAMP_DISABLE		0x1813
+
+/*
+ * Undocumented. Named for its one known use: macOS writes 0x01 here as its
+ * last transaction before it holds the codec in reset for a sleep (see
+ * cs42l84_sleep_seq[]). The value reads back, so it is not a self-clearing
+ * command; what the bit does is not known.
+ */
+#define CS42L84_SLEEP_CTL			0x181c
 
 #define CS42L84_ADC_CTL1			0x2000
 #define CS42L84_ADC_CTL1_PREAMP_GAIN_SHIFT	6
@@ -164,10 +240,14 @@
 #define CS42L84_ADC_CTL4_HPF_EN_SHIFT		0
 
 #define CS42L84_DAC_CTL1			0x3000
+#define CS42L84_DAC_CTL1_HP_LOAD_SEL		GENMASK(6, 5)
+#define CS42L84_DAC_CTL1_HP_CLOAD		BIT(4)
+#define CS42L84_DAC_CTL1_HP_HIGHV_EN		BIT(2)
 #define CS42L84_DAC_CTL1_UNMUTE			BIT(0)
 //#define CS42L84_DAC_CTL1_DACB_INV_SHIFT 1
 //#define CS42L84_DAC_CTL1_DACA_INV_SHIFT 0
 #define CS42L84_DAC_CTL2			0x3001
+#define CS42L84_DAC_CTL2_DCID_PD_1K1		0x0c
 
 #define CS42L84_DAC_CHA_VOL_LSB			0x3004
 #define CS42L84_DAC_CHA_VOL_MSB			0x3005
@@ -176,6 +256,13 @@
 #define CS42L84_HP_VOL_CTL			0x3020
 #define CS42L84_HP_VOL_CTL_ZERO_CROSS		BIT(1)
 #define CS42L84_HP_VOL_CTL_SOFT			BIT(0)
+#define CS42L84_HPOUT_HP_FORCE_CTRL		0x3068
+#define CS42L84_HPOUT_HP_FORCE_CTRL_EN		BIT(4)
+#define CS42L84_HPOUT_FULLSC_COMP		0x30d4
+#define CS42L84_HPOUT_FULLSC_COMP_EN		BIT(0)
+#define CS42L84_HPOUT_FULLSC_COMP_3P5VRMS_EN	BIT(1)
+#define CS42L84_HPOUT_HP_CLAMP_CTRL		0x3123
+#define CS42L84_HPOUT_HP_CLAMP_CTRL_OVERRIDE	BIT(0)
 
 #define CS42L84_SRC_ASP_RX_CH1			0b1101
 #define CS42L84_SRC_ASP_RX_CH2			0b1110
@@ -222,12 +309,38 @@
 #define CS42L84_DEBOUNCE_TIME_125MS		0b001
 #define CS42L84_DEBOUNCE_TIME_500MS		0b011
 
+/* The fall debounce cs42l84_setup_plug_detect() programs on tip and ring sense. */
+#define CS42L84_SENSE_FALL_DEBOUNCE		CS42L84_DEBOUNCE_TIME_125MS
+#define CS42L84_SENSE_FALL_DEBOUNCE_MS		125
+
 #define CS42L84_BOOT_TIME_US			3000
 #define CS42L84_CLOCK_SWITCH_DELAY_US		150
 #define CS42L84_PLL_LOCK_POLL_US		250
 #define CS42L84_PLL_LOCK_TIMEOUT_US		1250
+#define CS42L84_HP_ADC_EN_TIME_US		20000
+#define CS42L84_MUTE_RAMP_TIME_US		20000
 
 /* Poll interval while a mic-equipped headset is attached, looking for remote button pulses. */
 #define CS42L84_REMOTE_POLL_MS			30
+/*
+ * How long a remote button edge is held back before it is reported. Pulling
+ * the plug out shorts the microphone ring (the play/pause signal) before the
+ * plug sense has debounced the removal; a press is only reported once the
+ * plug has stayed in for twice the sense fall debounce after it.
+ */
+#define CS42L84_REMOTE_HOLD_MS			(2 * CS42L84_SENSE_FALL_DEBOUNCE_MS)
+/*
+ * Edges that can be held back at once. A button needs a released poll between
+ * two rises, so each of the three rises at most every 2 polls: within one hold
+ * that is 3 * DIV_ROUND_UP(250, 2 * 30) = 15 edges.
+ */
+#define CS42L84_REMOTE_HELD_MAX			16
+
+/* DCID polling and discharge timing */
+#define CS42L84_DCID_RING_POLL_US		1000
+#define CS42L84_DCID_RING_TIMEOUT_US		1000000
+#define CS42L84_DCID_DONE_POLL_US		1000
+#define CS42L84_DCID_DONE_TIMEOUT_US		350000
+#define CS42L84_DCID_SHUTDOWN_SETTLE_MS		100
 
 #endif /* __CS42L84_H__ */

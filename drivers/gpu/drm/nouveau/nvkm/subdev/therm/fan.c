@@ -126,43 +126,53 @@ nvkm_therm_fan_sense(struct nvkm_therm *therm)
 	struct nvkm_device *device = therm->subdev.device;
 	struct nvkm_timer *tmr = device->timer;
 	struct nvkm_gpio *gpio = device->gpio;
-	u32 cycles, cur, prev;
-	u64 start, end, tach;
+	u32 cycles;
+	int cur, prev;
+	u64 timeout_start, first_edge = 0, end, tach;
 
-	if (therm->func->fan_sense)
-		return therm->func->fan_sense(therm);
+	if (therm->func->fan_sense) {
+		int ret = therm->func->fan_sense(therm);
 
-	if (therm->fan->tach.func == DCB_GPIO_UNUSED)
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
+
+	if (!therm->fan || therm->fan->tach.func == DCB_GPIO_UNUSED)
 		return -ENODEV;
 
 	/* Time a complete rotation and extrapolate to RPM:
 	 * When the fan spins, it changes the value of GPIO FAN_SENSE.
 	 * We get 4 changes (0 -> 1 -> 0 -> 1) per complete rotation.
 	 */
-	start = nvkm_timer_read(tmr);
+	timeout_start = nvkm_timer_read(tmr);
 	prev = nvkm_gpio_get(gpio, 0, therm->fan->tach.func,
 				      therm->fan->tach.line);
+	if (prev < 0)
+		return prev;
 	cycles = 0;
 	do {
 		usleep_range(500, 1000); /* supports 0 < rpm < 7500 */
 
 		cur = nvkm_gpio_get(gpio, 0, therm->fan->tach.func,
 					     therm->fan->tach.line);
+		if (cur < 0)
+			return cur;
 		if (prev != cur) {
-			if (!start)
-				start = nvkm_timer_read(tmr);
+			if (!cycles)
+				first_edge = nvkm_timer_read(tmr);
 			cycles++;
 			prev = cur;
 		}
-	} while (cycles < 5 && nvkm_timer_read(tmr) - start < 250000000);
+	} while (cycles < 5 && nvkm_timer_read(tmr) - timeout_start < 250000000);
 	end = nvkm_timer_read(tmr);
 
-	if (cycles == 5) {
+	if (cycles == 5 && end > first_edge) {
 		tach = (u64)60000000000ULL;
-		do_div(tach, (end - start));
+		do_div(tach, (end - first_edge));
 		return tach;
-	} else
-		return 0;
+	}
+
+	return 0;
 }
 
 int
@@ -195,13 +205,28 @@ nvkm_therm_fan_set_defaults(struct nvkm_therm *therm)
 static void
 nvkm_therm_fan_safety_checks(struct nvkm_therm *therm)
 {
-	if (therm->fan->bios.min_duty > 100)
-		therm->fan->bios.min_duty = 100;
-	if (therm->fan->bios.max_duty > 100)
-		therm->fan->bios.max_duty = 100;
+	struct nvbios_therm_fan *bios = &therm->fan->bios;
 
-	if (therm->fan->bios.min_duty > therm->fan->bios.max_duty)
-		therm->fan->bios.min_duty = therm->fan->bios.max_duty;
+	if (bios->min_duty > 100)
+		bios->min_duty = 100;
+	if (bios->max_duty > 100)
+		bios->max_duty = 100;
+
+	if (bios->min_duty > bios->max_duty)
+		bios->min_duty = bios->max_duty;
+
+	if (bios->policy.valid) {
+		bios->policy.pwm_min = clamp_t(u8, bios->policy.pwm_min,
+					       bios->min_duty, bios->max_duty);
+		bios->policy.pwm_mid = clamp_t(u8, bios->policy.pwm_mid,
+					       bios->policy.pwm_min,
+					       bios->max_duty);
+		bios->policy.pwm_max = clamp_t(u8, bios->policy.pwm_max,
+					       bios->policy.pwm_mid,
+					       bios->max_duty);
+		if (!bios->policy.hysteresis)
+			bios->policy.hysteresis = 2;
+	}
 }
 
 int

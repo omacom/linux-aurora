@@ -49,6 +49,10 @@ T6000 (M1 Pro) and T8112 (M2) have probe-only support in this driver. Their
 device tree nodes and both encoder DARTs remain disabled. The firmware
 handoff must reserve their preloaded TEXT (0xd0000 bytes) and DATA
 (0x128000 bytes), preserve the ADT remap addresses and export both CRCs.
+The M1 Max (T6001) encoder matches as T6000 but gets its own build of the
+firmware, with TEXT 0xec000 and DATA 0x134000 bytes and TEXT CRC
+``65d16c38``; the segment sizes select the build and only that CRC is
+admitted with them.
 An enabled node with a valid handoff may bind, but encoding is refused with
 an informational message until per-SoC command constants, MCC DSID and the
 firmware CRCs have been qualified. The T8140 command constants are never a
@@ -66,6 +70,28 @@ and preserve the live reservations and both pre-start CRCs before enabling
 those nodes. A probe with a valid handoff reports the verified CRCs without
 starting the coprocessor. An unknown layout refuses stream start before
 allocating session buffers or acquiring runtime power.
+
+T8103 (M1) with the macOS 27.2 firmware (TEXT 0x114000, DATA 0x128000)
+encodes H.264 and HEVC. The bootloader fills the 64-bit cell at TEXT 0x423c
+with the firmware's alias of DATA, as it does for the 6070 builds; with the cell
+zeroed the TEXT CRC is ``b6616340``. The firmware boots on the
+boot configuration handshake as device 7 with handshake type 7 and speaks the
+26B123 command layout; the coprocessor registers and their start are the
+T8112 ones. TEXT starts the encoder's DART window at address 0, as on every
+M1-family encoder. The encoder and both of its DARTs are enabled in the T8103
+device tree; without the firmware handoff the driver declines to bind.
+
+The M1 bootloader points the coprocessor's code base at TEXT's physical
+address, and the firmware reaches DATA through its own alias, the address in
+the TEXT link cell. Both pass through the address filter of the encoder's CPU
+DART, which the device tree names as that DART's ``dapf`` window and which only
+the bootloader programs, from the ADT. Before every start the driver reads the
+filter and refuses to start the coprocessor, with the filter's entries in the
+log, unless it admits TEXT and the DATA alias. The ``dart_audit`` debugfs file
+shows the filter and that verdict without starting anything. A deep sleep clears
+the filter's enable bits and keeps its ranges; the DART driver keeps the
+entries the bootloader programmed and writes them back on resume, so encoding
+continues after a wake.
 
 T8122 (M3) with the macOS 27.2 firmware (TEXT 0x134000, DATA 0x128000, TEXT
 CRC ``918d70d3``) encodes H.264 and HEVC: the firmware boots on the boot

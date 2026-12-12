@@ -102,7 +102,7 @@ nvkm_therm_sensor_event(struct nvkm_therm *therm, enum nvkm_therm_thrs thrs,
 	active = (dir == NVKM_THERM_THRS_RISING);
 	switch (thrs) {
 	case NVKM_THERM_THRS_FANBOOST:
-		if (active) {
+		if (active && !nvkm_therm_fan_hw_controlled(therm)) {
 			nvkm_therm_fan_set(therm, true, 100);
 			nvkm_therm_fan_mode(therm, NVKM_THERM_CTRL_AUTO);
 		}

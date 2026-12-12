@@ -109,9 +109,103 @@ static void dcp_handoff_boot_notch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_handoff_notch(unterminated, sizeof(unterminated)));
 }
 
+/* aura's aurora,show-notch; asahi,show-notch only when it is absent. */
+static void dcp_handoff_boot_notch_names(struct kunit *test)
+{
+	struct property legacy = {
+		.name = "asahi,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct property renamed = {
+		.name = "aurora,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct device_node chosen = { .properties = &renamed };
+
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	/* Both present: the aurora, value wins. */
+	renamed.next = &legacy;
+	renamed.value = "0";
+	KUNIT_EXPECT_FALSE(test, dcp_boot_show_notch(&chosen));
+	/* Empty, NUL-only, or unterminated aurora, falls back to asahi,. */
+	renamed.value = "";
+	renamed.length = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.value = "0";
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+}
+
+static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)
+{
+	/* Firmware-placed (is_mapped == 1) uses RTKit's 4 KiB granularity. */
+	KUNIT_EXPECT_TRUE(test, dcp_rtkit_live_buf_valid(1, 0x276000, SZ_64K, 1));
+	KUNIT_EXPECT_TRUE(test, dcp_rtkit_live_buf_valid(8, 0x277000, SZ_4K, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, 0x276800, SZ_64K, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, 0x276000, 0x800, 1));
+
+	/* A firmware-placed OSLog buffer gives its size in bytes (T6050 dcpext). */
+	KUNIT_EXPECT_TRUE(test, dcp_rtkit_live_buf_valid(8, 0x100039b4000ULL, 0x5ff8, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(8, 0x100039b4800ULL, 0x5ff8, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(2, 0x100039b4000ULL, 0x5ff8, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(8, 0x100039b4000ULL, 0x5ff8, 0));
+
+	/* Loader-allocated (is_mapped == 0) must be host page-aligned. */
+	KUNIT_EXPECT_TRUE(test, dcp_rtkit_live_buf_valid(2, 0xf10004000ULL, PAGE_SIZE, 0));
+	KUNIT_EXPECT_TRUE(test, dcp_rtkit_live_buf_valid(4, 0xf10000000ULL, PAGE_SIZE, 0));
+	if (PAGE_SIZE > SZ_4K) {
+		KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(2, 0xf10001000ULL, PAGE_SIZE, 0));
+		KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(2, 0xf10004000ULL, SZ_4K, 0));
+	}
+
+	/* Endpoint, flag, size and wraparound bounds. */
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(0, 0x276000, SZ_64K, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(3, 0x276000, SZ_64K, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, 0x276000, SZ_64K, 2));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, 0x276000, 0, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, 0x276000, SZ_16M + SZ_4K, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_rtkit_live_buf_valid(1, U64_MAX - SZ_4K + 1, SZ_4K, 1));
+}
+
+/*
+ * Where dcp_start() releases a display handed over running: after
+ * iomfb_start_rtkit() only on a Type-C output, before it on a fixed port.
+ */
+static void dcp_handoff_adopted_release_order(struct kunit *test)
+{
+	struct apple_dcp_typec_route route = {};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* A USB-C connector (T8103 dcpext): after IOMFB has started. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
+
+	/* A fixed HDMI or DP port wired to the DPTX PHY: before. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_DisplayPort;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_Unknown;
+	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
+
+	/* A hybrid whose Type-C route is already bound: after. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	dcp->active_typec_route = &route;
+	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
+}
+
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
+	KUNIT_CASE(dcp_handoff_boot_notch_names),
+	KUNIT_CASE(dcp_handoff_live_rtkit_buf_valid),
+	KUNIT_CASE(dcp_handoff_adopted_release_order),
 	{}
 };
 

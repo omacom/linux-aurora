@@ -19,6 +19,10 @@
 #include "t6050-soc-max.dtsi"
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC1_USB4_ROUTER
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (end of file) */
+#define T6050_ATC0_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
 #include "t6050-max.dtsi"
 
@@ -28,10 +32,18 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
+		disp0 = &display;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
+	};
+
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		status = "disabled"; /* The loader enables it with the DCP. */
 	};
 
 	chosen {
@@ -46,6 +58,8 @@
 			/* Scanned out by the internal DCP, handed off or not. */
 			display = <&dcp>;
 			status = "disabled";
+			panel = <&panel>;
+			post-init-providers = <&panel>;
 		};
 	};
 };
@@ -149,8 +163,8 @@
  * 0 left woofer 1, 1 right woofer 1, 2 left woofer 2, 3 right woofer 2, 4 left tweeter,
  * 5 right tweeter.
  *
- * There is no sound card yet: the AOP audio driver is not on this branch, and the jack codec
- * (i2c2) is not described. The amps stay in shutdown until a stream asks for them.
+ * There is no sound card yet: the jack codec (i2c2) is not described. The amps stay in
+ * shutdown until a stream asks for them.
  */
 / {
 	speaker_sdz: regulator-sn012776-sdz {
@@ -211,7 +225,8 @@
  * 107 their shutdown line.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 113>;
+	/* AP pin 138 is the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). */
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 30>, <139 82>;
 };
 
 /*
@@ -328,7 +343,41 @@
 	};
 };
 
+/*
+ * J714c ADT pcIO outputs, in GPIO order: the SD power line (unused here),
+ * the DP-to-HDMI converter's power, and HDMI power. Keep the SD line at
+ * index 0 as on J714s; no SD reader is enabled here.
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
+};
+
 #include "t6050-peripherals.dtsi"
+
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
+#include "t6050-touchid.dtsi"
+#include "t6050-media.dtsi"
+
+/* ADT dart-dcp and dart-disp0: 1 TiB vm-base, 3 TiB vm-size. */
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x300 0x0>;
+};
+
+&dcp {
+	/* Physical dimensions from the 14.2-inch J714s panel. */
+	panel: panel {
+		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+	};
+};
 
 /*
  * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s. iBoot loads its firmware and the
@@ -384,6 +433,8 @@
 #include "t6050-max-pmp-tunables.dtsi"
 
 #include "t6050-max-atc2.dtsi"
+
+#include "t6050-magsafe.dtsi"
 
 /* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
 &ps_i2c3 {
@@ -475,7 +526,7 @@
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
 
-		connector {
+		typec1: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Left Front";
 			power-role = "dual";
@@ -514,23 +565,69 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-/* The video decoder, its DART and power states. */
-&pmgr4 {
-	status = "okay";
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
+#include "t6050-isp.dtsi"
+
+&isp0 {
+	/delete-property/ apple,camera-indicator;
 };
 
-&ps_fab1_soc {
-	status = "okay";
+/*
+ * The left-front port's USB4/Thunderbolt router (acio1) with its PCIe and DP tunnels, and the
+ * left-back port (ATC0: USB 2/3, hpm0, router, tunnels), as on the K114c: the J714cAP ADT's
+ * acio0-1, acio-cpu0-1, dart-acio0-1, apciec0-1, dart-apciec0-1, atc0/1-dpin0..3, atc-phy0-1 and
+ * usb-drd0-1 have the K114cAP's interrupts, and its PD controllers sit as on the K boards (hpm0
+ * 0xc and hpm1 0xa on nub-spmi-a0). The ATC0 PHY's tables come from the boot loader (aura#574) on
+ * a normal boot; the CIO RX_TOP values are the 14-inch boards' (J714s, K114s).
+ */
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+
+/* HDMI HPD on pin 14, and router LSTX on 77 (acio0), 79 (acio1), 81 (acio2). */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
 };
 
-&ps_avd_sys {
-	status = "okay";
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
 };
 
-&avd_dart {
-	status = "okay";
+&aop_accel {
+	label = "accel-base";
 };
 
-&avd {
-	status = "okay";
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "J714";
 };
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/*
+ * The J714c ADT routes dcpext0 (crossbar source 0) to the HDMI converter
+ * through atc3-dpphy. Its dp2hdmi-gpio0 supplies HPD (AOP GPIO 14) and
+ * the converter power enables (SMC pcIO lines 2 and 1).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE		1
+#include "t6050-atc3-hdmi.dtsi"
+
+/* With no Type-C routes on this engine, aura hands off the fixed output. */
+&dcpext0 {
+	/delete-property/ apple,typec-dptx-phys;
+	/delete-property/ apple,typec-mux-indices;
+	/delete-node/ typec-routes;
+};
+
+/* This endpoint only connected to the removed dcpext0 route. */
+/delete-node/ &hpm2_dp;

@@ -67,10 +67,12 @@ const EBUSY: i32 = 16; const EINVAL: i32 = 22; const EOVERFLOW: i32 = 75; const 
 const ENOENT: i32 = 2;
 #[derive(Clone, Copy)] struct Flags;
 const GFP_KERNEL: Flags = Flags;
+const GFP_NOWAIT: Flags = Flags;
 type KBox<T> = Box<T>;
 struct KVec<T>(Vec<T>);
 impl<T> KVec<T> {
     fn new() -> Self { KVec(Vec::new()) }
+    fn with_capacity(n: usize, _: Flags) -> Result<Self> { Ok(KVec(Vec::with_capacity(n))) }
     fn push(&mut self, v: T, _: Flags) -> Result { self.0.push(v); Ok(()) }
     fn clear(&mut self) { self.0.clear() }
     fn len(&self) -> usize { self.0.len() }

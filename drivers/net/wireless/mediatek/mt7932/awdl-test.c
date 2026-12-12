@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <kunit/test.h>
 #include <kunit/static_stub.h>
+#include <net/sch_generic.h>
 
 #include "mt7932.h"
 
@@ -201,10 +202,29 @@ struct mt_awdl_control_test {
 	struct mt7932 m;
 	unsigned int requests;
 	unsigned int fail_request;
+	unsigned int slot_open_on_request;
+	bool slot_open_enable_sync;
 	unsigned long station_owned, wtbl_owned, wmm_owned;
 	u8 own_mac[2][ETH_ALEN];
 	u8 fail_cid;
+	int fail_errno;
 };
+
+static void mt_awdl_test_deliver_event(struct mt7932 *m, u32 subtype)
+{
+	u8 packet[52] = {};
+	struct mt7932_event event = {
+		.eid = 0xf7,
+		.packet = packet,
+		.length = sizeof(packet),
+	};
+	unsigned long flags;
+
+	put_unaligned_le32(subtype, packet + 40);
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_awdl_event(m, &event);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
 
 static int mt_awdl_test_request(struct mt7932 *m, u8 cid, bool runtime,
 				bool set, bool wait, const void *payload,
@@ -271,7 +291,14 @@ static int mt_awdl_test_request(struct mt7932 *m, u8 cid, bool runtime,
 	default:
 		KUNIT_FAIL(test, "unexpected AWDL CID %02x", cid);
 	}
-	return cid == ctx->fail_cid || ctx->requests == ctx->fail_request ? -ENOSPC : 0;
+	if (ctx->slot_open_on_request &&
+	    ctx->requests == ctx->slot_open_on_request) {
+		if (ctx->slot_open_enable_sync)
+			WRITE_ONCE(m->awdl.sync_enabled, true);
+		mt_awdl_test_deliver_event(m, 0);
+	}
+	return cid == ctx->fail_cid || ctx->requests == ctx->fail_request ?
+		(ctx->fail_errno ?: -ENOSPC) : 0;
 }
 
 static void mt_awdl_test_free_wiphy(void *data)
@@ -299,15 +326,19 @@ static struct mt_awdl_control_test *mt_awdl_control_init(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, mt_awdl_test_free_wiphy, m->wiphy);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	*(struct mt7932 **)wiphy_priv(m->wiphy) = m;
-	m->awdl.netdev = alloc_etherdev(0);
+	m->awdl.netdev = alloc_etherdev(sizeof(m));
 	KUNIT_ASSERT_NOT_NULL(test, m->awdl.netdev);
 	ret = kunit_add_action_or_reset(test, mt_awdl_test_free_netdev, m->awdl.netdev);
 	KUNIT_ASSERT_EQ(test, ret, 0);
+	*(struct mt7932 **)netdev_priv(m->awdl.netdev) = m;
+	rcu_assign_pointer(netdev_get_tx_queue(m->awdl.netdev, 0)->qdisc,
+			   &noop_qdisc);
 	eth_hw_addr_set(m->awdl.netdev, test_mac);
 	m->wdev.iftype = NL80211_IFTYPE_STATION;
 	m->awdl.wdev.iftype = NL80211_IFTYPE_STATION;
 	mutex_init(&m->command_mutex);
 	spin_lock_init(&m->response_lock);
+	spin_lock_init(&m->data_lock);
 	m->phy_cap[4] = 2;
 	/* Synthetic infrastructure ownership must survive all AWDL operations. */
 	m->peer_ids.station[0] = 1;
@@ -333,9 +364,16 @@ static void mt7932_awdl_routing_test(struct kunit *test)
 {
 	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
 	struct mt7932 *m = &ctx->m;
-	struct wireless_dev other = { .iftype = NL80211_IFTYPE_STATION };
-	struct wireless_dev *wdevs[] = { &m->wdev, &other, &m->awdl.wdev };
+	struct wireless_dev *other = kunit_kzalloc(test, sizeof(*other),
+						   GFP_KERNEL);
+	struct wireless_dev *wdevs[3];
 	unsigned int state, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	other->iftype = NL80211_IFTYPE_STATION;
+	wdevs[0] = &m->wdev;
+	wdevs[1] = other;
+	wdevs[2] = &m->awdl.wdev;
 
 	for (state = 0; state < 4; state++) {
 		m->awdl.interface_up = state & 1;
@@ -473,12 +511,313 @@ static void mt7932_awdl_exhaustion_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->requests, 0U);
 }
 
+static void mt7932_awdl_xmit_nonlinear_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+	struct net_device *netdev;
+	struct mt7932_desc *descs;
+	u8 *payloads, *headers, *bar;
+	struct sk_buff *skb;
+	struct page *page;
+	u8 expected[32];
+	u8 *hdr;
+
+	netdev = alloc_etherdev(sizeof(m));
+	KUNIT_ASSERT_NOT_NULL(test, netdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mt_awdl_test_free_netdev, netdev),
+			0);
+	*(struct mt7932 **)netdev_priv(netdev) = m;
+	eth_hw_addr_set(netdev, test_mac);
+	m->awdl.netdev = netdev;
+
+	descs = kunit_kcalloc(test, 4, sizeof(*descs), GFP_KERNEL);
+	payloads = kunit_kzalloc(test, 4 * 4096, GFP_KERNEL);
+	headers = kunit_kzalloc(test, 4 * 64, GFP_KERNEL);
+	bar = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, descs);
+	KUNIT_ASSERT_NOT_NULL(test, payloads);
+	KUNIT_ASSERT_NOT_NULL(test, headers);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+
+	spin_lock_init(&m->data_lock);
+	m->bar = (__force void __iomem *)bar;
+	m->tx[0].desc = descs;
+	m->tx[0].count = 4;
+	m->data_payloads = payloads;
+	m->data_headers = headers;
+	m->data_ready = true;
+	m->awdl.active = true;
+	m->awdl.sync_enabled = true;
+	m->awdl.slot_open = true;
+	m->awdl.bmc_wtbl = 7;
+
+	skb = alloc_skb(ETH_HLEN + 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, skb);
+	hdr = skb_put(skb, ETH_HLEN);
+	memcpy(hdr, "\x33\x33\x00\x00\x00\xfb", ETH_ALEN);
+	memcpy(hdr + ETH_ALEN, test_mac, ETH_ALEN);
+	put_unaligned_be16(ETH_P_IPV6, hdr + 12);
+	/* Poison tailroom past linear headlen so an OOB read produces 0xee. */
+	memset(skb_tail_pointer(skb), 0xee, 32);
+
+	page = alloc_page(GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	memset(expected, 0x5a, sizeof(expected));
+	memcpy(page_address(page), expected, sizeof(expected));
+	skb_add_rx_frag(skb, 0, page, 0, sizeof(expected), PAGE_SIZE);
+	KUNIT_ASSERT_TRUE(test, skb_is_nonlinear(skb));
+
+	KUNIT_ASSERT_EQ(test, mt_awdl_xmit(skb, netdev), NETDEV_TX_OK);
+	KUNIT_EXPECT_EQ(test, netdev->stats.tx_packets, 1UL);
+	KUNIT_EXPECT_EQ(test, m->tx[0].queued, 1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_be16(payloads + 28), ETH_P_IPV6);
+	KUNIT_EXPECT_MEMEQ(test, payloads + 30, expected, sizeof(expected));
+}
+
+static void mt7932_awdl_peer_remove_failure_test(struct kunit *test)
+{
+	static const u8 mac1[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+	struct station_parameters params = {};
+	struct station_del_parameters del = { .mac = mac1 };
+	unsigned long station = m->station_alloc, wtbl = m->wtbl_alloc;
+	unsigned int before;
+
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac1, &params), 0);
+
+	/* Failing CID 0x13 must still send 0x6b and release the peer slot/IDs. */
+	ctx->fail_cid = 0x13;
+	before = ctx->requests;
+	KUNIT_EXPECT_EQ(test, mt_awdl_del_station(m->wiphy, &m->awdl.wdev, &del),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, ctx->requests, before + 2);
+	KUNIT_EXPECT_EQ(test, m->station_alloc, station);
+	KUNIT_EXPECT_EQ(test, m->wtbl_alloc, wtbl | BIT(m->awdl.bmc_wtbl));
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[0].addr));
+
+	/* Re-adding the same MAC reuses slot 0 with no zombie duplicate. */
+	ctx->fail_cid = 0;
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac1, &params), 0);
+	KUNIT_EXPECT_TRUE(test, ether_addr_equal(m->awdl.peers[0].addr, mac1));
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[1].addr));
+}
+
+static void mt7932_awdl_deactivate_failure_test(struct kunit *test)
+{
+	static const u8 mac1[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 };
+	static const u8 mac2[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 };
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+	struct station_parameters params = {};
+	unsigned long station = m->station_alloc, wtbl = m->wtbl_alloc;
+	unsigned int before;
+
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac1, &params), 0);
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac2, &params), 0);
+	m->awdl.sync_enabled = true;
+	m->awdl.slot_open = true;
+
+	/* Failing CID 0x13 must still tear down both peers, BSS 1, and local state. */
+	ctx->fail_cid = 0x13;
+	before = ctx->requests;
+	KUNIT_EXPECT_EQ(test, mt_awdl_deactivate(m), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, ctx->requests, before + 8);
+	KUNIT_EXPECT_FALSE(test, m->awdl.active);
+	KUNIT_EXPECT_FALSE(test, m->awdl.sync_enabled);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_EQ(test, m->station_alloc, station);
+	KUNIT_EXPECT_EQ(test, m->wtbl_alloc, wtbl);
+	KUNIT_EXPECT_EQ(test, m->wmm_alloc, ctx->wmm_owned);
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[0].addr));
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[1].addr));
+}
+
+static void mt7932_awdl_activate_bssid_einval_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	/* -EINVAL from mandatory BSSID TLV (request 6) must fail and roll back. */
+	ctx->fail_request = 6;
+	ctx->fail_errno = -EINVAL;
+	m->awdl.interface_up = true;
+	KUNIT_EXPECT_EQ(test, mt_awdl_activate(m), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, m->awdl.active);
+	KUNIT_EXPECT_EQ(test, m->wtbl_alloc, ctx->wtbl_owned);
+	KUNIT_EXPECT_EQ(test, m->wmm_alloc, ctx->wmm_owned);
+}
+
+static void mt7932_awdl_flush_stations_failure_test(struct kunit *test)
+{
+	static const u8 mac1[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x11 };
+	static const u8 mac2[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x12 };
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+	struct station_parameters params = {};
+	struct station_del_parameters flush = {};
+	unsigned long station = m->station_alloc, wtbl = m->wtbl_alloc;
+	unsigned int before;
+
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac1, &params), 0);
+	KUNIT_ASSERT_EQ(test, mt_awdl_add_station(m->wiphy, &m->awdl.wdev,
+						  mac2, &params), 0);
+
+	/* Flush-all must continue removing remaining peers after an error. */
+	ctx->fail_cid = 0x13;
+	before = ctx->requests;
+	KUNIT_EXPECT_EQ(test, mt_awdl_del_station(m->wiphy, &m->awdl.wdev, &flush),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, ctx->requests, before + 4);
+	KUNIT_EXPECT_EQ(test, m->station_alloc, station);
+	KUNIT_EXPECT_EQ(test, m->wtbl_alloc, wtbl | BIT(m->awdl.bmc_wtbl));
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[0].addr));
+	KUNIT_EXPECT_FALSE(test, is_valid_ether_addr(m->awdl.peers[1].addr));
+}
+
+static void mt7932_awdl_bounds_test(struct kunit *test)
+{
+	u8 out[64];
+	u8 eth[ETH_HLEN] = {};
+
+	KUNIT_EXPECT_EQ(test, mt7932_awdl_encap(out, sizeof(out), eth, SIZE_MAX, 0),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, mt7932_awdl_encap(out, sizeof(out), eth,
+						SIZE_MAX - MT7932_AWDL_ENCAP_LEN + 1, 0),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, mt7932_awdl_build_tlv(out, SIZE_MAX, 0x00, eth,
+						    SIZE_MAX),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, mt7932_awdl_build_tlv(out, SIZE_MAX, 0x00, eth,
+						    (size_t)INT_MAX - 11),
+			-EINVAL);
+}
+
+static void mt_awdl_test_init_tx_ring(struct kunit *test, struct mt7932 *m)
+{
+	struct mt7932_desc *descs;
+	u8 *bar;
+
+	descs = kunit_kcalloc(test, 4, sizeof(*descs), GFP_KERNEL);
+	bar = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, descs);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+	m->bar = (__force void __iomem *)bar;
+	m->tx[0].desc = descs;
+	m->tx[0].count = 4;
+	m->data_ready = true;
+}
+
+static void mt7932_awdl_open_early_slot_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->rf_ready = true;
+	/* Firmware raises availability slot start during activation. */
+	ctx->slot_open_on_request = 6;
+	ctx->slot_open_enable_sync = true;
+
+	KUNIT_ASSERT_EQ(test, mt_awdl_net_open(m->awdl.netdev), 0);
+	KUNIT_EXPECT_TRUE(test, m->awdl.active);
+	KUNIT_EXPECT_TRUE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+}
+
+static void mt7932_awdl_deactivate_event_race_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	WRITE_ONCE(m->awdl.sync_enabled, true);
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_ASSERT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* An in-flight slot-open event arriving during teardown must be ignored. */
+	ctx->slot_open_on_request = ctx->requests + 1;
+	KUNIT_ASSERT_EQ(test, mt_awdl_deactivate(m), 0);
+	KUNIT_EXPECT_FALSE(test, m->awdl.active);
+	KUNIT_EXPECT_FALSE(test, m->awdl.sync_enabled);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+}
+
+static void mt7932_awdl_event_ring_and_kick_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	WRITE_ONCE(m->awdl.sync_enabled, true);
+
+	/* Slot start with a full TX0 ring must not wake the TX queue. */
+	netif_stop_queue(m->awdl.netdev);
+	m->tx[0].queued = m->tx[0].count - 1;
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_EXPECT_TRUE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* Freeing ring space and delivering slot start wakes the TX queue. */
+	m->tx[0].queued = 0;
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* Slot end stops the queue and kicks batched TX0 descriptors. */
+	m->data_unkicked = 1;
+	mt_awdl_test_deliver_event(m, 1);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+	KUNIT_EXPECT_EQ(test, m->data_unkicked, 0U);
+
+	/* Suspend event drops carrier, stops queue, and kicks pending TX0. */
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	m->data_unkicked = 1;
+	mt_awdl_test_deliver_event(m, 9);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+	KUNIT_EXPECT_EQ(test, m->data_unkicked, 0U);
+}
+
 static struct kunit_case mt7932_awdl_cases[] = {
 	KUNIT_CASE(mt7932_awdl_routing_test),
 	KUNIT_CASE(mt7932_awdl_lifecycle_test),
 	KUNIT_CASE(mt7932_awdl_rollback_test),
 	KUNIT_CASE(mt7932_awdl_exhaustion_test),
 	KUNIT_CASE(mt7932_awdl_peer_routing_test),
+	KUNIT_CASE(mt7932_awdl_xmit_nonlinear_test),
+	KUNIT_CASE(mt7932_awdl_peer_remove_failure_test),
+	KUNIT_CASE(mt7932_awdl_deactivate_failure_test),
+	KUNIT_CASE(mt7932_awdl_activate_bssid_einval_test),
+	KUNIT_CASE(mt7932_awdl_flush_stations_failure_test),
+	KUNIT_CASE(mt7932_awdl_bounds_test),
+	KUNIT_CASE(mt7932_awdl_open_early_slot_test),
+	KUNIT_CASE(mt7932_awdl_deactivate_event_race_test),
+	KUNIT_CASE(mt7932_awdl_event_ring_and_kick_test),
 	KUNIT_CASE(mt7932_awdl_queue_test),
 	KUNIT_CASE(mt7932_awdl_active_test),
 	KUNIT_CASE(mt7932_awdl_bss_test),

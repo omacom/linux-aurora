@@ -212,30 +212,14 @@
 	status = "okay";
 };
 
-/* The keyboard backlight: ADT pwm0/kbd-backlight, channel 0 at 25 kHz */
 / {
 	aliases {
 		/* The loader fills the keyboard layout from the ADT's keyboard node */
 		keyboard = &keyboard;
 	};
-
-	led-controller {
-		compatible = "pwm-leds";
-
-		led-0 {
-			pwms = <&fpwm0 0 40000>;
-			label = "kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
-			default-state = "keep";
-		};
-	};
 };
 
-&fpwm0 {
-	status = "okay";
-};
+#include "t6050-kbd-backlight.dtsi"
 
 /* The MTP and its DockChannel FIFO, which carry the keyboard and trackpad */
 &mtp_mbox {
@@ -374,19 +358,9 @@
 			};
 		};
 	};
-
-	/*
-	 * The MagSafe 3 port's PD controller (ADT hpm5, port-type 0x11). It has no USB data
-	 * path, so it gets no connector node; tipd registers a Type-C port and a power supply
-	 * for it, as on J616s. Its ADT features-supported is <3>, "Power In" only: no liquid
-	 * detection (LDCM, feature 2 of the USB-C ports' <1 2 3>).
-	 */
-	hpm5: usb-pd@8 {
-		compatible = "apple,sn201202x";
-		reg = <0x8 SPMI_USID>;
-		apple,no-liquid-detection;
-	};
 };
+
+#include "t6050-magsafe.dtsi"
 
 &usb_drd1 {
 	port {
@@ -488,26 +462,6 @@
 	status = "okay";
 };
 
-/*
- * The PMP runs a control loop on the die's hot-spot sensors and publishes an effort for each
- * cluster in its FAST-DIE-CE range, in the order of the ADT's fast-die-ctrl-ce-map: MACC0, MACC1
- * and PACC_ANE (the P cluster). The OS enforces it as a frequency limit; the ADT's CLPC node lists
- * the same range among its ptd-ranges. Without the limit the clusters keep their top state while
- * the effort sits at its maximum under a sustained all-core load. Until the PMP reports that it
- * runs (also on a boot without the PMP driver), cpufreq holds each cluster at its fallback limit.
- */
-&cpufreq_mc0 {
-	apple,fast-die-effort = <&pmp0_report 0>;
-};
-
-&cpufreq_mc1 {
-	apple,fast-die-effort = <&pmp0_report 1>;
-};
-
-&cpufreq_pc {
-	apple,fast-die-effort = <&pmp0_report 2>;
-};
-
 &pmc {
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
@@ -517,6 +471,9 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
+	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
+	apple,cpu-busy-floor = <6 2>;
 };
 
 &sgx {
@@ -527,47 +484,7 @@
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714s.bin", "apple/msrk-j714s.bin"
 #include "t6050-touchid.dtsi"
 
-/*
- * The ProRes engine (apr0) and its DART, in the SCODEC power state. Its
- * parent fab7-soc also feeds the display pipeline, so it is left to the
- * firmware, as fab0-piogw is.
- */
-&ps_fab7_soc {
-	apple,firmware-owned;
-	status = "okay";
-};
-
-&ps_scodec {
-	status = "okay";
-};
-
-&apr0_dart {
-	status = "okay";
-};
-
-&apr0 {
-	status = "okay";
-};
-
-/*
- * Both JPEG engines and their shared DART, under the media fabric that the
- * video encoder above already enables.
- */
-&ps_jpg {
-	status = "okay";
-};
-
-&jpeg0_dart {
-	status = "okay";
-};
-
-&jpeg0 {
-	status = "okay";
-};
-
-&jpeg1 {
-	status = "okay";
-};
+#include "t6050-media.dtsi"
 
 #include "t6050-j714s-pmp-tunables.dtsi"
 
@@ -578,16 +495,25 @@
  * name. A key this SMC lacks only drops its channel.
  *
  * Discovery refuses to run once any temperature channel exists, so the shared
- * temperature nodes go (their keys are discovered anyway), and so does
- * apple,soc-die-keys, whose channel would also count. Only the macsmc_soc_die
- * thermal zone is lost.
+ * temperature nodes go (their keys are discovered anyway). apple,soc-die-keys
+ * ("TCMb") stays from t6050-die0.dtsi: the discovered TCMb channel supplies the
+ * macsmc_soc_die thermal zone, the GPU thermal governor's hotspot input.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
+	/*
+	 * SoC die limits from the J714sAP ADT's PMP nub (iop-pmp0-nub): the PMP's
+	 * fast die control holds the average die temperature at
+	 * fast-die-ctrl-ts-avg-temp (100 C), and its lts-config carries the 110 C
+	 * limit that T6030 and T8132 give as the fast-die-ctrl-loop target. The GPU
+	 * thermal governor settles the hotspot at the passive trip.
+	 */
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+
 	/delete-node/ temperature-TH0x;
 	/delete-node/ temperature-TB0T;
 	/delete-node/ temperature-TCHP;
@@ -611,7 +537,7 @@
 };
 
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
-#include "t6050-j716c-isp.dtsi"
+#include "t6050-isp.dtsi"
 
 /*
  * The J714s camera sizes: sensor config 8 (the 3040x2880 frame binned 2x2 to 1520x1440)
@@ -624,6 +550,7 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -702,8 +629,6 @@
 /* DisplayPort audio of dcpext0's displays */
 #include "t6050-j714s-dpaudio.dtsi"
 
-/* The Neural Engine, started only after the boot loader's preload hand-off */
-#include "t6050-j714s-ane.dtsi"
 /*
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
@@ -764,123 +689,15 @@
 	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "charger", "wifibt",
 				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
 				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+	/* Woken for one of these alone, the system sleeps again without user space */
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
 /*
  * Sound through the AOP, as on J813: its audio service runs the serializers, the
  * CS42L84 headphone jack on admac-base-ns TX2/RX2 and the six SN012776 speaker amps
- * on TX0, their voltage and current sense on RX0 (ADT iop-audio-controller).
- *
- * The amps (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*) share
- * one shutdown line, AP pin 107 (function-reset of the first), and one fault
- * interrupt, pin 106. The ADT's speaker-config gives amp N playback slot N, its
- * voltage sense in slot 4N and current sense in 4N+2, in the order of the first
- * amp's speakerN: left woofer 1, right woofer 1, left woofer 2, right woofer 2,
- * left tweeter, right tweeter. The firmware's speaker frame is 250 BCLKs of 12 MHz
- * (ADT audio-speaker stream), which the amps' ratio detection rejects.
+ * (t6050-sn012776-speakers.dtsi, included after the card).
  */
-/ {
-	speaker_sdz: regulator-sn012776-sdz {
-		compatible = "regulator-fixed";
-		regulator-name = "sn012776-sdz";
-		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-	};
-};
-
-&i2c1 {
-	status = "okay";
-
-	speaker_left_woof1: codec@38 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x38>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <2>;
-		ti,vmon-slot-no = <0>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_woof2: codec@39 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x39>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <10>;
-		ti,vmon-slot-no = <8>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_tweet: codec@3a {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3a>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <18>;
-		ti,vmon-slot-no = <16>;
-		ti,bclk-ratio = <250>;
-	};
-};
-
-/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
-&ps_i2c3 {
-	/delete-property/ power-domains;
-	status = "okay";
-};
-
-&i2c3 {
-	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
-	clocks = <&clkref>;
-	status = "okay";
-
-	speaker_right_woof1: codec@3b {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3b>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <6>;
-		ti,vmon-slot-no = <4>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_woof2: codec@3c {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3c>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <14>;
-		ti,vmon-slot-no = <12>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_tweet: codec@3d {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3d>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <22>;
-		ti,vmon-slot-no = <20>;
-		ti,bclk-ratio = <250>;
-	};
-};
 
 /*
  * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output): its reset line
@@ -901,7 +718,7 @@
 };
 
 / {
-	sound {
+	sound: sound {
 		compatible = "apple,j714-macaudio", "apple,macaudio";
 		model = "MacBook Pro J714";
 		/* ADT audio-speaker function-speaker-id0 and -id1 */
@@ -922,143 +739,41 @@
 				sound-dai = <&jack_codec>;
 			};
 		};
-
-		dai-link@1 {
-			reg = <1>;
-			link-name = "Speaker";
-			/*
-			 * Codecs in ADT speaker-config order, so that macaudio gives them
-			 * playback slots 0-5 as macOS does (left channels in slots 0, 2
-			 * and 4, right in 1, 3 and 5). The idle masks are the ADT
-			 * amp-tx-zd-config rows 0 and 1: left woofer 1 drives zeros in the
-			 * right amps' sense slots, right woofer 1 in the left amps'.
-			 */
-			dai-tdm-idle-mode-0 = "zero";
-			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
-			dai-tdm-idle-mode-1 = "zero";
-			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
-
-			cpu {
-				sound-dai = <&aop_audio 3>;
-			};
-
-			codec {
-				sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
-					    <&speaker_left_woof2>, <&speaker_right_woof2>,
-					    <&speaker_left_tweet>, <&speaker_right_tweet>;
-			};
-		};
 	};
 };
 
-/* The AOP, booted through its setup port, with its sensor and audio services. */
-&aop_mbox {
-	status = "okay";
-};
+#include "t6050-sn012776-speakers.dtsi"
 
-&aop_setup_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
-/*
- * The microphone array: ADT audio-hp-mic, three microphones on leap-s RX0 through the
- * proxy ADMAC (Linux channel 1, as on J813), captured by the AOP audio service's own card.
- */
-&admac_base_ns {
-	status = "okay";
-};
-
-&admac_ec_proxy {
-	status = "okay";
-};
-
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
 &aop_audio {
 	apple,chassis-name = "J714";
-	apple,machine-kind = "MacBook Pro";
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
-	       <&admac_base_ns 0>, <&admac_base_ns 1>,
-	       <&admac_ec_proxy 1>;
-	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
 
-/* The video decoder (J714sAP ADT avd0, as on the J714c), its DART and power states. */
-&pmgr4 {
-	status = "okay";
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
 };
 
-/* macOS turns FAB1_SOC on once at boot and never gates it. */
-&ps_fab1_soc {
-	apple,always-on;
-	status = "okay";
+&aop_accel {
+	label = "accel-base";
 };
 
-&ps_avd_sys {
-	status = "okay";
-};
-
-&avd_dart {
-	status = "okay";
-};
-
-&avd {
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
 	status = "okay";
 };
 
 /*
- * The video encoder (J714sAP ADT ave0), its DARTs and the VENC0 power states. Like
- * FAB1_SOC, macOS sets FAB0_SOC active once at boot and never gates it; the PIO
- * gateway above it is left to the firmware.
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7) and package thermal budget record ("2PCR", layout 1,
+ * slot 0x100). Only the peek aperture is read.
  */
-&ps_fab1_piogw {
-	apple,firmware-owned;
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	apple,power-budget-record = <0x32504352 1 0x100 1>;
 	status = "okay";
 };
 
-&ps_fab0_soc {
-	apple,always-on;
-	status = "okay";
-};
-
-&ps_venc0_sys {
-	status = "okay";
-};
-
-&ps_venc0_dma {
-	status = "okay";
-};
-
-&ps_venc0_pipe4 {
-	status = "okay";
-};
-
-&ps_venc0_pipe5 {
-	status = "okay";
-};
-
-&ps_venc0_me0 {
-	status = "okay";
-};
-
-&ps_venc0_me1 {
-	status = "okay";
-};
-
-&ave0_dart {
-	status = "okay";
-};
-
-&ave0_dart1 {
-	status = "okay";
-};
-
-&ave0 {
-	status = "okay";
-};
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

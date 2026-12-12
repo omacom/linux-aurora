@@ -24,10 +24,15 @@ properties:
           - apple,blizzard-pmu
           - apple,firestorm-pmu
           - apple,icestorm-pmu
+          - apple,t6030-pmu
+          - apple,t6031-pmu
           - apple,t6040-pmu
           - apple,t6050-pmu
+          - apple,t8122-pmu
+          - apple,t8132-pmu
           - apple,t8140-pmu
           - apple,t8142-pmu
+          - apple,t8152-pmu
           - arm,armv8-pmuv3 # Only for s/w models
           - arm,arm1136-pmu
           - arm,arm1176-pmu

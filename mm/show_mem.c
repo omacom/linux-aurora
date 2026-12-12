@@ -23,6 +23,20 @@ atomic_long_t _totalram_pages __read_mostly;
 EXPORT_SYMBOL(_totalram_pages);
 unsigned long totalreserve_pages __read_mostly;
 unsigned long totalcma_pages __read_mostly;
+static atomic_long_t pinned_file_pages;
+
+/*
+ * Account file-LRU pages pinned long-term by device drivers (e.g. GPU
+ * GEM_USERPTR). Such pages remain on NR_ACTIVE_FILE / NR_INACTIVE_FILE but
+ * cannot be evicted by reclaim, so si_mem_available() subtracts them from
+ * reclaimable pagecache. Duplicate long-term pins of the same folio are
+ * counted per pin and bounded safely by min(pagecache, pinned).
+ */
+void si_mem_account_pinned_file_pages(long nr_pages)
+{
+	atomic_long_add(nr_pages, &pinned_file_pages);
+}
+EXPORT_SYMBOL_GPL(si_mem_account_pinned_file_pages);
 
 static inline void show_node(struct zone *zone)
 {
@@ -33,6 +47,7 @@ static inline void show_node(struct zone *zone)
 long si_mem_available(void)
 {
 	long available;
+	long pinned;
 	unsigned long pagecache;
 	unsigned long wmark_low = 0;
 	unsigned long reclaimable;
@@ -49,11 +64,17 @@ long si_mem_available(void)
 
 	/*
 	 * Not all the page cache can be freed, otherwise the system will
-	 * start swapping or thrashing. Assume at least half of the page
-	 * cache, or the low watermark worth of cache, needs to stay.
+	 * start swapping or thrashing. Exclude long-term DMA-pinned file pages
+	 * that remain on the file LRU, then assume at least half of the
+	 * remaining page cache, or the low watermark worth of cache, stays.
 	 */
 	pagecache = global_node_page_state(NR_ACTIVE_FILE) +
 		global_node_page_state(NR_INACTIVE_FILE);
+	pinned = atomic_long_read(&pinned_file_pages);
+	if (WARN_ON_ONCE(pinned < 0))
+		pinned = 0;
+	if (pinned > 0)
+		pagecache -= min_t(unsigned long, pagecache, (unsigned long)pinned);
 	pagecache -= min(pagecache / 2, wmark_low);
 	available += pagecache;
 

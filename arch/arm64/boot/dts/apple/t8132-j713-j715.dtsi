@@ -13,31 +13,6 @@
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>
 
-/* The J713 loader tree has these placeholders. */
-&gpu_ttbs {
-	reg = <0 0 0 0>;
-};
-
-&gpu_pagetables {
-	reg = <0 0 0 0>;
-};
-
-&gpu_handoff {
-	reg = <0 0 0 0>;
-};
-
-&gpu_shared_l2 {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_text {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_data {
-	reg = <0 0 0 0>;
-};
-
 &framebuffer0 {
 	/delete-property/ power-domains;
 };
@@ -60,13 +35,12 @@
 	brcm,board-type = "apple,garden";
 };
 
-/* An external pipe's PMC enables follow its SYS state, before its FE. */
-&ps_dispext0_fe {
-	power-domains = <&ps_dispext0_sys>, <&pmc_dispext0>;
-};
-
-&ps_dispext1_fe {
-	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
+/* The SMC's wake reasons (J713/J715 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "ipd", "wifibt",
+				  "acattach", "acdetach", "USB-C_plug", "USB2_plug",
+				  "USB2_wake", "aupo", "rtc";
 };
 
 &smc_hwmon {
@@ -145,8 +119,6 @@
 &dcp {
 	apple,panel-width-mm = <290>;
 	apple,panel-height-mm = <188>;
-	#address-cells = <2>;
-	#size-cells = <2>;
 };
 
 /* External displays: both pipes, routed to either USB-C port. */
@@ -184,11 +156,13 @@
 
 /*
  * dcpext0's Type-C routes, UFP mux selector 2 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both ports on the J713 and J715); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext0 {
 	apple,connector-type = "USB-C";
@@ -237,11 +211,13 @@
 
 /*
  * dcpext1's Type-C routes, UFP mux selector 4 on both ATC crossbars
- * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The ATC PHYs have no DP alt mode:
- * the routes are for DisplayPort tunnels, and DP alt mode is refused. The
- * routes are disabled here; the display gate enables them only for a dcpext
- * the boot loader handed over, since a USB-C port controller waits for every
- * available route.
+ * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
+ * and DP alt mode only on a port whose ATC PHY the board marks
+ * apple,dp-alt-mode (both ports on the J713 and J715); elsewhere DP alt mode
+ * is refused. The routes are disabled here; the display gate enables them
+ * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
+ * 27.2: its firmware memory filled), since a USB-C port controller waits for
+ * every available route.
  */
 &dcpext1 {
 	apple,connector-type = "USB-C";
@@ -331,6 +307,7 @@
 #include "t8132-j713-atcphy-tunables.dtsi"
 #include "t8132-j713-usb4.dtsi"
 #include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j713-j715-dpaudio.dtsi"
 
 &avd_dart {
 	status = "okay";
@@ -366,20 +343,6 @@
 	power-domains = <&ps_dispext1_cpu>;
 };
 
-/*
- * t8132-j713-pmgr.dtsi disables SCODEC, and its engines with it. Their DARTs,
- * which name those states in t8132-peripherals.dtsi, would wait for them
- * forever if anything enabled them, so drop the reference here. VENC is
- * enabled there: the video encoder and its DARTs below.
- */
-&dart_ave2 {
-	/delete-property/ power-domains;
-};
-
-&dart_apr0 {
-	/delete-property/ power-domains;
-};
-
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */
 &dart_ave0 {
 	status = "okay";
@@ -391,4 +354,142 @@
 
 &ave {
 	status = "okay";
+};
+
+/*
+ * The display, dock and radio wiring of the deep sleep, brought up on the
+ * J713. The J713 and J715 ADTs give the same clock protection slices for
+ * every DART below (dart-* clock-protection-slice-index) and the same radio
+ * port GPIOs.
+ *
+ * The DCP powers its display domains down while blanked
+ * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
+ * ADT has them, and the internal pipe's PMC interface.
+ */
+&dcp_dart {
+	apple,clock-protection = <&ps_prot 42>;
+};
+
+&disp0_dart {
+	apple,clock-protection = <&ps_prot 8>;
+};
+
+/*
+ * The words the firmware-27 stop of the internal DCP writes (by default, see
+ * dcp_s2r_layout_from_dt()), the same ones the deep sleep lowers: pmc-dcp, the PMGR
+ * power states and its power gate block.
+ */
+&soc {
+	dcp_power: display-power@3828a9c14 {
+		compatible = "apple,t8132-display-power";
+		reg = <0x3 0x828a9c14 0x0 0x4>,
+		      <0x3 0x80700000 0x0 0x14000>,
+		      <0x3 0x80724000 0x0 0x2000>;
+		reg-names = "pmc-dcp", "ps", "pwrgate";
+	};
+};
+
+/* Clock-protection slice 42 (ADT dart-dcp): it guards DISP_CPU's power state. */
+&dcp_dart {
+	reg = <0x3 0x0a340000 0x0 0x20000>,
+	      <0x3 0x8079cb80 0x0 0x4>;
+	reg-names = "dart", "gapf";
+};
+
+&dcp {
+	apple,pmc-interface = <&pmc_disp0>;
+	apple,display-power = <&dcp_power>;
+};
+
+/*
+ * Each external DCP powers its CPU, front-end and system domains off around
+ * a deep sleep. The system domains have a bus bridge in front of their
+ * block: its link words are 0x800104 past the start of the block's disp-3
+ * registers (reg 4 of the external DCP).
+ */
+&ps_dispext0_sys {
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext0 4 0x800104>;
+};
+
+&ps_dispext0_fe {
+	apple,consumer-switched;
+};
+
+&ps_dispext0_cpu {
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
+};
+
+&ps_dispext1_sys {
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext1 4 0x800104>;
+};
+
+&ps_dispext1_fe {
+	apple,consumer-switched;
+};
+
+&ps_dispext1_cpu {
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
+};
+
+/*
+ * A deep sleep with a dock attached powers these off: their hosts (the ACIO
+ * NHIs, the tunneled PCIe ports and the external DCPs) take them down and
+ * restore them, with these clock protection slices.
+ */
+&usb4_0_dart {
+	apple,clock-protection = <&ps_prot 15>;
+};
+
+&usb4_1_dart {
+	apple,clock-protection = <&ps_prot 19>;
+};
+
+&usb4_0_pcie_dart {
+	apple,clock-protection = <&ps_prot 14>;
+};
+
+&usb4_1_pcie_dart {
+	apple,clock-protection = <&ps_prot 18>;
+};
+
+&dcpext0_dart {
+	apple,clock-protection = <&ps_prot 5>;
+};
+
+&dispext0_dart {
+	apple,clock-protection = <&ps_prot 4>;
+};
+
+&dcpext1_dart {
+	apple,clock-protection = <&ps_prot 30>;
+};
+
+&dispext1_dart {
+	apple,clock-protection = <&ps_prot 29>;
+};
+
+/*
+ * The radio's CLKREQ# (ADT /arm-io/apcie/pci-bridge0 function-clkreq, AP
+ * GPIO 160 on both boards): its host recovers the radio after a deep sleep
+ * with it.
+ */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
+/* Each ACIO host powers its Type-C PHY down and up around a deep sleep with a dock. */
+&usb4_0_acio {
+	phys = <&atcphy0 PHY_TYPE_USB3>;
+	phy-names = "cio";
+};
+
+&usb4_1_acio {
+	phys = <&atcphy1 PHY_TYPE_USB3>;
+	phy-names = "cio";
 };

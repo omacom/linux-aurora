@@ -80,7 +80,8 @@ static int tas2770_codec_suspend(struct snd_soc_component *component)
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 
-	regulator_disable(tas2770->sdz_reg);
+	if (tas2770->sdz_reg)
+		regulator_disable(tas2770->sdz_reg);
 
 	regcache_cache_only(tas2770->regmap, true);
 	regcache_mark_dirty(tas2770->regmap);
@@ -95,7 +96,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 	int ret;
 
-	ret = regulator_enable(tas2770->sdz_reg);
+	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
 
 	if (ret) {
 		dev_err(tas2770->dev, "Failed to enable regulator\n");
@@ -168,20 +169,36 @@ static int sense_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
+	int ret;
 
 	/*
 	 * Powering up ISENSE/VSENSE requires a trip through the shutdown state.
 	 * Do that here to ensure that our changes are applied properly, otherwise
 	 * we might end up with non-functional IVSENSE if playback started earlier,
 	 * which would break software speaker protection.
+	 *
+	 * The TAS2770 datasheet lists 4.7 ms typical shutdown-to-Hi-Z and
+	 * 5.3 ms typical turn-on times with volume ramping enabled. Match the
+	 * 6-7 ms settle delay already used in tas2770_codec_suspend(), which
+	 * makes back-to-back sense-switch toggles apply reliably on J313.
 	 */
 	switch (event) {
 	case SND_SOC_DAPM_PRE_REG:
-		return snd_soc_component_update_bits(component, TAS2770_PWR_CTRL,
+		ret = snd_soc_component_update_bits(component, TAS2770_PWR_CTRL,
 						    TAS2770_PWR_CTRL_MASK,
 						    TAS2770_PWR_CTRL_SHUTDOWN);
+		if (ret < 0)
+			return ret;
+		if (ret > 0)
+			usleep_range(6000, 7000);
+		return 0;
 	case SND_SOC_DAPM_POST_REG:
-		return tas2770_update_pwr_ctrl(tas2770);
+		ret = tas2770_update_pwr_ctrl(tas2770);
+		if (ret < 0)
+			return ret;
+		if (tas2770->dac_powered)
+			usleep_range(6000, 7000);
+		return 0;
 	default:
 		return 0;
 	}
@@ -656,8 +673,11 @@ static int tas2770_hwmon_is_fault(struct tas2770_priv *tas2770, long *result)
 		*result = true;
 		return 0;
 	}
+	if (ret)
+		return ret;
 
-	return ret;
+	*result = false;
+	return 0;
 }
 
 static umode_t tas2770_hwmon_is_visible(const void *data,
@@ -725,7 +745,7 @@ static int tas2770_codec_probe(struct snd_soc_component *component)
 
 	tas2770->component = component;
 
-	ret = regulator_enable(tas2770->sdz_reg);
+	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
 	if (ret != 0) {
 		dev_err(tas2770->dev, "Failed to enable regulator: %d\n", ret);
 		return ret;
@@ -762,17 +782,21 @@ static void tas2770_codec_remove(struct snd_soc_component *component)
 {
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 
-	regulator_disable(tas2770->sdz_reg);
+	if (tas2770->sdz_reg)
+		regulator_disable(tas2770->sdz_reg);
 }
 
 static DECLARE_TLV_DB_SCALE(tas2770_digital_tlv, 1100, 50, 0);
 static DECLARE_TLV_DB_SCALE(tas2770_playback_volume, -10050, 50, 0);
 
+enum { TAS2770_AMP_GAIN_CONTROL = 1 };
+
 static const struct snd_kcontrol_new tas2770_snd_controls[] = {
 	SOC_SINGLE_TLV("Speaker Playback Volume", TAS2770_PLAY_CFG_REG2,
 		       0, TAS2770_PLAY_CFG_REG2_VMAX, 1, tas2770_playback_volume),
-	SOC_SINGLE_TLV("Amp Gain Volume", TAS2770_PLAY_CFG_REG0, 0, 0x14, 0,
-		       tas2770_digital_tlv),
+	[TAS2770_AMP_GAIN_CONTROL] = SOC_SINGLE_TLV("Amp Gain Volume", TAS2770_PLAY_CFG_REG0,
+						 0, TAS2770_AMP_GAIN_MAX, 0,
+						 tas2770_digital_tlv),
 };
 
 static const struct snd_soc_component_driver soc_component_driver_tas2770 = {
@@ -792,9 +816,28 @@ static const struct snd_soc_component_driver soc_component_driver_tas2770 = {
 
 static int tas2770_register_codec(struct tas2770_priv *tas2770)
 {
-	return devm_snd_soc_register_component(tas2770->dev,
-		&soc_component_driver_tas2770,
-		tas2770_dai_driver, ARRAY_SIZE(tas2770_dai_driver));
+	struct {
+		struct snd_soc_component_driver driver;
+		struct snd_kcontrol_new controls[ARRAY_SIZE(tas2770_snd_controls)];
+		struct soc_mixer_control amp_gain;
+	} *instance;
+	struct snd_kcontrol_new *gain;
+
+	instance = devm_kmalloc(tas2770->dev, sizeof(*instance), GFP_KERNEL);
+	if (!instance)
+		return -ENOMEM;
+
+	instance->driver = soc_component_driver_tas2770;
+	memcpy(instance->controls, tas2770_snd_controls, sizeof(instance->controls));
+	gain = &instance->controls[TAS2770_AMP_GAIN_CONTROL];
+
+	/* ASoC writes platform_max through private_value when limiting gain. */
+	instance->amp_gain = *(const struct soc_mixer_control *)gain->private_value;
+	gain->private_value = (unsigned long)&instance->amp_gain;
+	instance->driver.controls = instance->controls;
+
+	return devm_snd_soc_register_component(tas2770->dev, &instance->driver,
+					       tas2770_dai_driver, ARRAY_SIZE(tas2770_dai_driver));
 }
 
 static const struct reg_default tas2770_reg_defaults[] = {
@@ -907,10 +950,19 @@ static int tas2770_parse_dt(struct device *dev, struct tas2770_priv *tas2770)
 	if (rc)
 		tas2770->pdm_slot = -1;
 
-	tas2770->sdz_reg = devm_regulator_get(dev, "SDZ");
-	if (IS_ERR(tas2770->sdz_reg))
-		return dev_err_probe(dev, PTR_ERR(tas2770->sdz_reg),
-				     "Failed to get SDZ supply\n");
+	/*
+	 * The SDZ supply is optional: Apple M1 boards drive SDZ from a shared
+	 * GPIO (shutdown-gpios) rather than a regulator, and the binding does
+	 * not require SDZ-supply. A dummy regulator in its place does nothing
+	 * but warn on every probe attempt.
+	 */
+	tas2770->sdz_reg = devm_regulator_get_optional(dev, "SDZ");
+	if (IS_ERR(tas2770->sdz_reg)) {
+		if (PTR_ERR(tas2770->sdz_reg) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(tas2770->sdz_reg),
+					     "Failed to get SDZ supply\n");
+		tas2770->sdz_reg = NULL;
+	}
 
 	tas2770->sdz_gpio = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_LOW);
 	if (IS_ERR(tas2770->sdz_gpio)) {

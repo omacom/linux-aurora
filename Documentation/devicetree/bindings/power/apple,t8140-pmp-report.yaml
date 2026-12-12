@@ -55,6 +55,7 @@ properties:
           - apple,t8122-pmp-v2-report
           - apple,t8140-pmp-v2-report
           - apple,t8142-pmp-v2-report
+          - apple,t8152-pmp-v2-report
       - items:
           - const: apple,t6031-pmp-v2-report
           - const: apple,t6020-pmp-v2-report
@@ -111,7 +112,9 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       The PMP that publishes this report, on SoCs where the host starts the
-      PMP after a display handoff.
+      PMP after a display handoff, or where the boot loader fills in the
+      PMP's board values (apple,board-id and apple,dram-vendor-id). The
+      report does not wait for an enabled PMP without those values.
 
   apple,pmp-tables:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -167,10 +170,18 @@ patternProperties:
                   - apple,t8112-pmp-v2-report-entry
                   - apple,t8122-pmp-v2-report-entry
               - const: apple,t6000-pmp-v2-report-entry
+          - items:
+              - enum:
+                  - apple,t8142-pmp-v2-report-entry
+                  - apple,t8152-pmp-v2-report-entry
+              - const: apple,t8140-pmp-v2-report-entry
 
       reg:
         maxItems: 1
-        description: PMP soc-device index of the device.
+        description:
+          PMP soc-device index of the device. On T8142 and T8152 this is the
+          index of the soc-device record (apple,tunable-soc-device on the PMP)
+          that holds the device.
 
       label:
         description: Name of the power domain.
@@ -249,6 +260,15 @@ patternProperties:
           The entry is the parent of IRQ-safe PMGR power states and is
           switched with interrupts disabled. Setting the state takes a
           spinlock and polls the acknowledgment atomically.
+
+      apple,sleep-wakeup-path:
+        type: boolean
+        description:
+          The consumer of this entry can keep its firmware running through a
+          system sleep and is then on the wakeup path. The OS keeps the entry,
+          and the power states it is a child of, on through system sleep while
+          its consumer is on the wakeup path, as apple,sleep-wakeup-path does
+          for a PMGR power state.
 
     required:
       - compatible

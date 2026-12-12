@@ -34,6 +34,25 @@ static unsigned int selector(unsigned int configured, unsigned int cap,
 	return result ? result : 1;
 }
 
+static bool startup_observations(void)
+{
+	struct apple_pmp_cooling state;
+	unsigned int i;
+
+	apple_pmp_cooling_init(&state);
+	if (!apple_pmp_cooling_startup_pending(&state, 50000, 0, 0) ||
+	    apple_pmp_cooling_startup_pending(&state, 50000, -1, 0) ||
+	    apple_pmp_cooling_startup_pending(&state, APPLE_PMP_RELEASE_MC, 0, 0))
+		return false;
+
+	for (i = 1; i <= 20 && apple_pmp_cooling_startup_pending(&state, 50000, 0, 0); i++)
+		apple_pmp_cooling_sample(&state, i * 250000000ULL, 50000, 0);
+	if (state.hard || state.level)
+		return false;
+	apple_pmp_cooling_observe(&state, i * 250000000ULL, 3);
+	return !apple_pmp_cooling_startup_pending(&state, 50000, 0, 3);
+}
+
 int main(void)
 {
 	struct apple_pmp_cooling p;
@@ -43,6 +62,8 @@ int main(void)
 	int error;
 	unsigned int governor, power, configured, cap, user;
 
+	if (!startup_observations())
+		return 1;
 	apple_pmp_cooling_init(&p);
 	while (scanf(" %c %llu %ld %d %u %u %u %u %u %llu", &op, &now, &mc,
 		     &error, &governor, &power, &configured, &cap, &user, &query) == 10) {

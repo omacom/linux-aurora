@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //! T8152 / 26A428 HAL400 UMA hardware descriptor serialization.
 //!
-//! Native `halLoadUMADesc` at 0xfffffe0008c40980 writes sixteen u64s per
+//! Native `halLoadUMADesc` writes sixteen u64s per
 //! hardware slot (0x80 bytes). This differs from M5's four-word format.
 //! The caller must supply the owned firmware pool state and the four
 //! device configuration words, and validate all addresses and lifetimes.
@@ -34,8 +34,8 @@ pub(crate) struct G18UmaPoolState {
     pub(crate) policy_value: u32,
 }
 
-/// Native state initialization at 0xfffffe0008c8d404 and serialization at
-/// 0xfffffe0008c8c004. This is the 0xa0-byte firmware state, not the 0x80-byte
+/// Native state initialization and serialization.
+/// This is the 0xa0-byte firmware state, not the 0x80-byte
 /// hardware UMA descriptor. Zero padding matches a fresh native allocation.
 pub(crate) fn encode_g18_pool_state(state: &G18UmaPoolState) -> [u8; G18_POOL_STATE_BYTES] {
     let mut out = [0; G18_POOL_STATE_BYTES];
@@ -175,7 +175,7 @@ pub(crate) fn g18_uma_sparse_directory(
     })
 }
 
-/// Native `halInitSMAEnableMask` at 0xfffffe0008c41bdc splits the active
+/// Native `halInitSMAEnableMask` splits the active
 /// 128-bit mask into sixteen groups, each stored in a 16-bit output lane.
 /// The primary mask is accelerator+0x470; +0x480 is used only when it is zero.
 /// `group_width` is accelerator+0x4ec. This helper admits widths fitting the

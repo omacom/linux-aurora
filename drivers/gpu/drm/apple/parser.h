@@ -26,7 +26,10 @@ struct dcp_parse_ctx {
 	/* External H17P candidates require separate publication/lookup proof. */
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
-	/* Desktop 26.6 uses zero placeholders for an unreported VRR range. */
+	/*
+	 * The firmware reports an unreported VRR range of the internal panel
+	 * as zero placeholders (dcp_fw_vrr_live()).
+	 */
 	bool zero_vrr_range_fallback;
 	/* Desktop 26.6 internal panels take a deadline at every timing. */
 	bool internal_present_deadline;
@@ -184,6 +187,13 @@ struct dcp_display_mode {
 	 * only, outside the external SDR path
 	 */
 	bool sdr_unsafe;
+	/*
+	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
+	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
+	 * colors[] keeps only the best DCP_MAX_COLOR_ENTRIES and can drop either.
+	 */
+	bool color_mode_dsc;
+	bool pq_dsc;
 	/* The firmware score of the timing */
 	s64 score;
 	/* The sync polarity flags of the timing, if it reports them */
@@ -198,6 +208,10 @@ struct dcp_display_mode {
 	u64 automatic_catalog_sequence;
 	bool automatic_service_pending;
 	bool has_bootstrap;
+	/* The notch-free twin of a full-panel timing (dcp-notch.h). */
+	bool notch_free;
+	/* A full-panel timing that has one. */
+	bool notch_twin;
 	/* Immutable receipt provenance; never retag a cached exception. */
 	struct dcp_metadata_ticket unsafe_rgb8_ticket;
 	u64 unsafe_rgb8_service_epoch;
@@ -268,7 +282,8 @@ int parse_panel_metadata(struct dcp_parse_ctx *handle, struct dcp_display_metada
 int parse_panel_product_metadata(struct dcp_parse_ctx *handle,
 				 struct dcp_display_metadata *out);
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control);
+			     int *height_mm, bool *backlight_control,
+			     u32 *bl_min, u32 *bl_max);
 int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			    const char **class, s64 *unit, bool h17p_keys,
 			    bool epic_unit_first);

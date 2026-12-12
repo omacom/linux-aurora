@@ -42,13 +42,42 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/printk.h>
+#include <linux/syscore_ops.h>
 
 #define CLUSTER_PWRGATE_EN	BIT(31)
+#define CLUSTER_PWRGATE_MAX	64
 
 static const struct of_device_id apple_cluster_pwrgate_of_match[] __initconst = {
 	{ .compatible = "apple,cluster-pwrgate" },
 	{ }
 };
+
+#ifdef CONFIG_PM_SLEEP
+static void __iomem *apple_cluster_pwrgates[CLUSTER_PWRGATE_MAX];
+static unsigned int apple_cluster_pwrgate_count;
+
+/*
+ * After a cold hibernation restore the boot ROM starts CPU 0 with its power
+ * gate word clear again. Restore every gate before secondary CPUs online and
+ * before any subsequent suspend-to-RAM enters the sleep sequencer.
+ */
+static void apple_cluster_pwrgate_resume(void *data)
+{
+	unsigned int i;
+
+	for (i = 0; i < apple_cluster_pwrgate_count; i++)
+		writel(readl(apple_cluster_pwrgates[i]) | CLUSTER_PWRGATE_EN,
+		       apple_cluster_pwrgates[i]);
+}
+
+static const struct syscore_ops apple_cluster_pwrgate_syscore_ops = {
+	.resume = apple_cluster_pwrgate_resume,
+};
+
+static struct syscore apple_cluster_pwrgate_syscore = {
+	.ops = &apple_cluster_pwrgate_syscore_ops,
+};
+#endif
 
 /* Before the secondaries start. A core picks the word up at its next WFI. */
 static int __init apple_cluster_pwrgate_init(void)
@@ -69,9 +98,20 @@ static int __init apple_cluster_pwrgate_init(void)
 			writel(was | CLUSTER_PWRGATE_EN, gate);
 			pr_debug("%pOF: power gate %d %#x, now %#x\n", np, i, was,
 				 readl(gate));
+#ifdef CONFIG_PM_SLEEP
+			if (apple_cluster_pwrgate_count < CLUSTER_PWRGATE_MAX) {
+				apple_cluster_pwrgates[apple_cluster_pwrgate_count++] = gate;
+				continue;
+			}
+#endif
 			iounmap(gate);
 		}
 	}
+
+#ifdef CONFIG_PM_SLEEP
+	if (apple_cluster_pwrgate_count)
+		register_syscore(&apple_cluster_pwrgate_syscore);
+#endif
 
 	return 0;
 }

@@ -158,6 +158,7 @@
 		mboxes = <&DIE_NODE(dcpext3_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext3_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 13) (DIE_NO * 0x100 + 14)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x2 0xcac00000 0x0 0x4000>,
@@ -183,15 +184,15 @@
 		};
 	};
 
-	DIE_NODE(avd): avd@2cc000000 {
+	DIE_NODE(avd): avd@2cd080000 {
 		compatible = "apple,t6031-avd", "apple,t8122-avd";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1185 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ DIE_NO 1186 IRQ_TYPE_LEVEL_HIGH>;
-		#if defined(APPLE_USE_PMP)
+		#if defined(APPLE_USE_PMP) && DIE_NO == 0
 		power-domains = <&pmp_report_avd_sys>;
 		#else
-		power-domains = <&ps_avd_sys>;
+		power-domains = <&DIE_NODE(ps_avd_sys)>;
 		#endif
 		resets = <&DIE_NODE(ps_avd_sys)>;
 		reg = <0x2 0xcd080000 0x0 0x12000>,
@@ -252,6 +253,7 @@
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext0_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 7) (DIE_NO * 0x100 + 8)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x3 0x6c00000 0x0 0x4000>,
@@ -360,6 +362,7 @@
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext1_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 9) (DIE_NO * 0x100 + 10)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x4 0x4ac00000 0x0 0x4000>,
@@ -426,6 +429,7 @@
 		mboxes = <&DIE_NODE(dcpext2_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext2_dart) 5 0x100 0x0 0x10 0x0>;
+		apple,hdcp-channels = <(DIE_NO * 0x100 + 11) (DIE_NO * 0x100 + 12)>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x4 0x4ec00000 0x0 0x4000>,

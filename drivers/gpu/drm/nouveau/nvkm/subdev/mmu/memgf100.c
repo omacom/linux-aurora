@@ -20,6 +20,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 #include "mem.h"
+#include "vmm.h"
 
 #include <core/memory.h>
 #include <subdev/bar.h>
@@ -29,6 +30,37 @@
 #include <nvif/if900b.h>
 #include <nvif/if900d.h>
 #include <nvif/unpack.h>
+
+/*
+ * Mappable memory is allocated in at least CPU pages (nvkm_umem_new()). With
+ * 16 KiB CPU pages BAR1 may have no page of that size (GP100+ have 4 KiB and
+ * 64 KiB pages), so map with the largest BAR1 page that fits and can map the
+ * memory's target, aligned to the memory's page so the CPU can map it.
+ */
+static int
+gf100_mem_map_get(struct nvkm_vmm *bar, struct nvkm_memory *memory,
+		  struct nvkm_vma **pvma)
+{
+	const u8 type = nvkm_memory_target(memory) == NVKM_MEM_TARGET_VRAM ?
+			NVKM_VMM_PAGE_VRAM : NVKM_VMM_PAGE_HOST;
+	const u8 align = nvkm_memory_page(memory);
+	const struct nvkm_vmm_page *page;
+	int ret;
+
+	for (page = bar->func->page; page->shift; page++) {
+		if (page->shift <= align && (page->type & type))
+			break;
+	}
+
+	if (!page->shift)
+		return -EINVAL;
+
+	mutex_lock(&bar->mutex.vmm);
+	ret = nvkm_vmm_get_locked(bar, false, true, false, page->shift, align,
+				  nvkm_memory_size(memory), pvma);
+	mutex_unlock(&bar->mutex.vmm);
+	return ret;
+}
 
 int
 gf100_mem_map(struct nvkm_mmu *mmu, struct nvkm_memory *memory, void *argv,
@@ -51,8 +83,7 @@ gf100_mem_map(struct nvkm_mmu *mmu, struct nvkm_memory *memory, void *argv,
 	} else
 		return ret;
 
-	ret = nvkm_vmm_get(bar, nvkm_memory_page(memory),
-				nvkm_memory_size(memory), pvma);
+	ret = gf100_mem_map_get(bar, memory, pvma);
 	if (ret)
 		return ret;
 

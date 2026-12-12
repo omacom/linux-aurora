@@ -12,11 +12,8 @@ use super::*;
 use kernel::device;
 use crate::g14_v27_2_abi::{self, EventKind, GrowRequest, QueueError};
 use crate::g17::fw::m5::initdata as abi;
-use crate::hw::{RegisterBaseV27_2, RegisterV27_2};
+use crate::hw::RegisterBaseV27_2;
 use crate::m3::m3_init_26 as directory26;
-
-/// The firmware build word this root carries in its version field.
-const FIRMWARE_WORD: u64 = 0x0c8a_8342_8392_04c8;
 
 /// Kick message for the compute submission ring the root uses (group 2, compute).
 pub(crate) const COMPUTE_KICK: u64 = MSG_TX_DOORBELL | (4 * PRIORITY_GROUP + COMPUTE) as u64;
@@ -40,21 +37,23 @@ const STATISTICS_RING: usize = 16;
 /// Ring geometries: the trace ring has 512 records of 0x48 bytes, the others 256.
 const TRACE_RECORDS: u32 = 512;
 const RING_RECORDS: u32 = 256;
-use crate::g14_v27_2_abi::{
-    RECOVERY_GENERATION as CONTROL_RECOVERY_GENERATION, RECOVERY_PHASE as CONTROL_RECOVERY_PHASE,
-    RECOVERY_SNAPSHOT as CONTROL_RECOVERY_SNAPSHOT,
-};
 pub(crate) use crate::g14_v27_2_abi::{stopped_tiler, RECOVERY_SNAPSHOT_ENTRIES};
 /// Queue capacity at position block +0x50 (16 x the 0x50 channels).
 const QUEUE_CAPACITY: u32 = 0x500;
+/// Offset of the firmware's per-command records in a queue (the queue header's +0x18 names
+/// them): 128 records of 0x58 bytes, one per stamp sequence (stamp value bits 14:8).
+const QUEUE_RECORDS: usize = 0x90;
+const QUEUE_RECORD_BYTES: usize = 0x58;
 /// Globals offsets of the 13.5 shared power tables (HwDataShared1 and HwDataShared2): the 27.2
 /// Globals carries them at these places, laid out field for field as in the 13.5 InitData.
 const GLOBALS_SHARED1: usize = 0xec;
 const GLOBALS_SHARED2: usize = 0x1b4;
 const SHARED1_BYTES: usize = 0xa8;
 const SHARED2_BYTES: usize = 0x510;
-/// Power-record offset of the 13.5 HwDataShared3 (0x50 bytes).
+/// Offsets of the 13.5 HwDataShared3 in the 27.2 power and controller records.
 const POWER_SHARED3: usize = 0x4f0;
+const CONTROLLER_SHARED3: usize = 0x62ac;
+const CONTROLLER_BYTES: usize = 0x6c48;
 const _: () = {
     assert!(core::mem::size_of::<fw::initdata::raw::HwDataShared1>() == SHARED1_BYTES);
     assert!(core::mem::size_of::<fw::initdata::raw::HwDataShared2>() == SHARED2_BYTES);
@@ -77,7 +76,9 @@ const _: () = {
     assert!(offset_of!(B13, num_frags) + offset_of!(B27, chip_id) - offset_of!(B13, chip_id) == 0x10a4);
     use fw::initdata::raw::HwDataShared3 as S3;
     assert!(core::mem::size_of::<S3>() == 0x50 && offset_of!(S3, table) == 0xc && offset_of!(S3, unk_4c) == 0x4c);
-    assert!(POWER_SHARED3 + 0x50 <= 0x6a0);
+    assert!(POWER_SHARED3 + core::mem::size_of::<S3>() <= 0x6a0);
+    assert!(CONTROLLER_SHARED3 + offset_of!(S3, table) == 0x62b8);
+    assert!(CONTROLLER_SHARED3 + core::mem::size_of::<S3>() <= CONTROLLER_BYTES);
 };
 
 /// Board facts the root needs, read from the device tree at probe.
@@ -87,10 +88,12 @@ pub(crate) struct BoardV27_2 {
     pub(crate) sgx_size: u64,
     /// Bytes of the firmware's crash copy buffer (`apple,coredump-copy-buffer`).
     pub(crate) copy_bytes: u32,
-    /// The chip's 27.2 register table.
-    pub(crate) registers: &'static [RegisterV27_2],
-    /// Slots whose stock mode is read-write (bit per slot).
-    pub(crate) writable: u64,
+    /// The SoC's 27.2 register table and memory caches.
+    pub(crate) chip: &'static hw::HwConfigV27_2,
+    /// The family's record layout.
+    pub(crate) layout: &'static g14_v27_2_abi::Layout,
+    /// ID register +0x18 (G14X engine counts).
+    pub(crate) id_unk18: u32,
 }
 
 /// Firmware-visible facts of the root's queue that every compute command names.
@@ -184,84 +187,103 @@ fn put_shared2(b: &mut [u8], at: usize, s: &fw::initdata::raw::HwDataShared2) {
     }
 }
 
+/// Writes an auxiliary operating-point table at `at`: the highest index as both index and cap,
+/// the frequencies in MHz, and each voltage lane with its SRAM voltage (at least the SRAM
+/// floor), as the 13.5 auxiliary tables hold them.
+fn put_aux_pstates(hw: &mut [u8], at: usize, states: &[crate::hw::PState], min_sram_uv: u32) -> Result {
+    use g14_v27_2_abi::{
+        AUX_PSTATE_BYTES, AUX_PSTATE_CAP, AUX_PSTATE_FREQUENCY, AUX_PSTATE_LANES, AUX_PSTATE_ROWS,
+        AUX_PSTATE_SRAM_VOLTAGE, AUX_PSTATE_TOP, AUX_PSTATE_VOLTAGE,
+    };
+    if states.is_empty() || states.len() > AUX_PSTATE_ROWS || at + AUX_PSTATE_BYTES > hw.len() {
+        return Err(EINVAL);
+    }
+    let top = u32::try_from(states.len() - 1)?;
+    put32(hw, at + AUX_PSTATE_TOP, top);
+    put32(hw, at + AUX_PSTATE_CAP, top);
+    for (row, state) in states.iter().enumerate() {
+        if state.volt_mv.len() > AUX_PSTATE_LANES {
+            return Err(EINVAL);
+        }
+        put32(hw, at + AUX_PSTATE_FREQUENCY + 4 * row, state.freq_hz / 1_000_000);
+        for (lane, &mv) in state.volt_mv.iter().enumerate() {
+            let cell = 4 * (AUX_PSTATE_LANES * row + lane);
+            put32(hw, at + AUX_PSTATE_VOLTAGE + cell, mv);
+            put32(hw, at + AUX_PSTATE_SRAM_VOLTAGE + cell, mv.max(min_sram_uv / 1000));
+        }
+    }
+    Ok(())
+}
+
+/// Sets up a firmware queue's scheduler context: no previous slot, one reference and the
+/// family's set-up marker.
+fn init_scheduler_context(ctx: &mut [u8], layout: &g14_v27_2_abi::Layout) {
+    ctx[..2].copy_from_slice(&u16::MAX.to_le_bytes());
+    ctx[5] = 1;
+    ctx[layout.scheduler_marker] = 0xff;
+}
+
+/// Writes a kernel-owned firmware queue's header at the family's offsets: the positions,
+/// pointers, stamps, first command slot and scheduler context (`pointers`, in that order), the
+/// priority row and the all-ones sentinels.
+fn put_queue_header(q: &mut [u8], layout: &g14_v27_2_abi::Layout, pointers: [u64; 5],
+                    priority: usize) {
+    let [positions, commands, stamps, first, scheduler] = pointers;
+    for (offset, value) in [(0, positions), (8, commands), (0x10, stamps), (0x18, first),
+                            (layout.queue_scheduler, scheduler)] {
+        put64(q, offset, value);
+    }
+    for &offset in layout.queue_sentinels {
+        put32(q, offset, u32::MAX);
+    }
+    let row = crate::fw::workqueue::raw::PRIORITY[priority];
+    put32(q, 0x30, row.0);
+    put32(q, 0x34, row.1);
+    put64(q, 0x38, row.2.0);
+    put32(q, 0x40, row.3);
+    put32(q, 0x44, row.4);
+}
+
 fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Encodes a type-3 compute command (0x358 bytes, the 13.5 G14 job parameters inside the
-/// 27.2 wrapper) and its start/finish stream. Both buffers must be zeroed.
+/// Encodes a type-3 compute command and its start/finish stream in the family's layout
+/// (`g14_v27_2_abi::encode_compute`: on G14G the 13.5 G14 job parameters inside the 27.2
+/// wrapper, on G14X a register list). Both buffers must be zeroed.
 #[allow(clippy::too_many_arguments)]
 fn encode_compute(
-    cmd: &mut [u8], cmd_va: u64, stream: &mut [u8], stream_va: u64, tracking: u64,
-    timestamps: u64, preempt1: u64, q: &QueueInfo, stamp_value: u32, job: &ComputeJob,
-) {
-    put32(cmd, 0, 3);
-    put64(cmd, 4, job.sequence);
-    put32(cmd, 0xc, job.context);
-    put64(cmd, 0x10, tracking);
-    // 13.5 JobParameters1 at +0x68.
-    let p2 = job.preempt + preempt1;
-    for (at, v) in [(0x00, job.preempt), (0x08, job.cdm_base), (0x10, p2), (0x18, p2 + 8),
-                    (0x20, p2 + 16), (0x28, p2 + 24), (0x30, job.usc_base), (0x38, 0x8c60), (0x58, 1)] {
-        put64(cmd, 0x68 + at, v);
+    layout: &g14_v27_2_abi::ComputeLayout, cmd: &mut [u8], cmd_va: u64, stream: &mut [u8],
+    stream_va: u64, tracking: u64, timestamps: u64, preempt1: u64, q: &QueueInfo,
+    stamp_value: u32, job: &ComputeJob,
+) -> Result {
+    let command = g14_v27_2_abi::ComputeCommand {
+        cmd_va, stream_va, tracking, timestamps,
+        queue: q.queue, slot: q.slot, stamp: q.stamp, fw_stamp: q.fw_stamp,
+        compute_state: q.compute_state, stamp_value,
+        context: job.context, sequence: job.sequence, cdm_base: job.cdm_base,
+        cdm_end: job.cdm_end, usc_base: job.usc_base, preempt: job.preempt, preempt1,
+        user_timestamps: job.timestamps, helper_binary: job.helper.binary,
+        helper_data: job.helper.data, helper_config: job.helper.config,
+        sampler_heap: job.sampler_heap, sampler_count: job.sampler_count,
+    };
+    if g14_v27_2_abi::encode_compute(layout, cmd, stream, &command) {
+        Ok(())
+    } else {
+        Err(EINVAL)
     }
-    put64(cmd, 0x1e8, stream_va);
-    put32(cmd, 0x1f0, 0x2c0);
-    // 13.5 JobParameters2: preemption buffer and CDM end; EncoderParams mask.
-    put64(cmd, 0x220, job.preempt);
-    put64(cmd, 0x228, job.cdm_end);
-    put32(cmd, 0x270, u32::MAX);
-    put64(cmd, 0x298, q.stamp);
-    put64(cmd, 0x2a0, q.fw_stamp);
-    put32(cmd, 0x2a8, stamp_value);
-    put32(cmd, 0x2b0, q.slot);
-    // flush_stamps, as the render commands and the M3 27.2 compute command set it.
-    put32(cmd, g14_v27_2_abi::COMPUTE_FLUSH_STAMPS, 1);
-    put64(cmd, 0x2cc, timestamps);
-    put64(cmd, 0x2d4, timestamps + 8);
-    // Command-local dependency latch, enabled with seed 0; the firmware clears 0x10 bytes
-    // through the pointer at +0x334.
-    put32(cmd, 0x33c, 1);
-    put64(cmd, 0x334, timestamps + 0x20);
-    let user = g14_v27_2_abi::encode_compute_timestamps(cmd, cmd_va, job.timestamps);
-    g14_v27_2_abi::encode_compute_helper(cmd, job.helper.binary, job.helper.data, job.helper.config);
-    g14_v27_2_abi::encode_compute_samplers(cmd, job.sampler_heap, job.sampler_count);
+}
 
-    put32(stream, 0, 11);
-    // 13.5 StartCompute.unk_28, at the same place in this layout (the 13.5 G14 path writes 1).
-    put32(stream, 0x28, 1);
-    put64(stream, 0x160, job.sequence);
-    put64(stream, 0x04, cmd_va + 0x18);
-    put64(stream, 0x0c, cmd_va + 0x68);
-    put64(stream, 0x14, q.compute_state);
-    put64(stream, 0x1c, q.queue);
-    put32(stream, 0x24, job.context);
-    put32(stream, 0x34, q.slot);
-    put64(stream, 0x3c, cmd_va + 0x1f4);
-    put64(stream, 0x158, cmd_va + 0x340);
-    for (at, op, selected) in [(0x16c, 0x8000_0003u32, 0x2ccu64), (0x1bc, 3, 0x2d4)] {
-        put32(stream, at, op);
-        put64(stream, at + 0x04, cmd_va + 0x2c4);
-        put64(stream, at + 0x0c, cmd_va + 0x2cc);
-        put64(stream, at + 0x14, cmd_va + selected);
-        put64(stream, at + 0x1c, q.queue);
-        put64(stream, at + 0x24, user);
-        put64(stream, at + 0x2c, cmd_va + 0x314);
-        put64(stream, at + 0x34, cmd_va + 0x264);
+/// Allocates `bytes` of command buffers for `layout`'s family: firmware read-write and GPU
+/// read-only where the GPU fetches the register lists the commands carry
+/// ([`g14_v27_2_abi::Layout::commands_read_by_gpu`]), firmware-private otherwise.
+fn command_buffers(alloc: &mut KernelAllocators, layout: &g14_v27_2_abi::Layout, bytes: usize)
+    -> Result<fw::types::GpuArray<u8>> {
+    if layout.commands_read_by_gpu() {
+        alloc.gpu_ro.array_empty::<u8>(bytes)
+    } else {
+        alloc.private.array_empty::<u8>(bytes)
     }
-    put32(stream, 0x1b8, 0x0080_0000);
-    let finish = 0x208;
-    put32(stream, finish, 12);
-    put64(stream, finish + 4, q.compute_state);
-    put64(stream, finish + 0x0c, q.queue);
-    put32(stream, finish + 0x14, job.context);
-    put64(stream, finish + 0x18, cmd_va + 0x1f4);
-    put64(stream, finish + 0x2c, q.fw_stamp);
-    put32(stream, finish + 0x34, stamp_value);
-    put32(stream, finish + 0x5c, (-(finish as i32)) as u32);
-    put64(stream, finish + 0x71, cmd_va + 0x340);
-    put64(stream, finish + 0x79, cmd_va + 0x304);
-    put32(stream, finish + 0x84, 0x4000_0002);
 }
 
 /// A persistent firmware queue with a separate scheduler context and stamp slot per data master.
@@ -276,7 +298,8 @@ struct DmQueue {
 }
 
 impl DmQueue {
-    fn new(alloc: &mut KernelAllocators, event: event::Event, priority: usize) -> Result<Self> {
+    fn new(alloc: &mut KernelAllocators, event: event::Event, priority: usize,
+           layout: &g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
         let pointers = alloc.private.array_empty::<u8>(0x2860)?;
@@ -284,29 +307,12 @@ impl DmQueue {
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
         let queue_stamps_va = queue_stamps.gpu_va().get();
         put64(queue_stamps.as_mut_slice(), 8, queue_stamps_va);
-        let ctx = scheduler.as_mut_slice();
-        ctx[..2].copy_from_slice(&u16::MAX.to_le_bytes());
-        ctx[5] = 1;
-        ctx[0x27] = 0xff;
+        init_scheduler_context(scheduler.as_mut_slice(), layout);
         let queue_va = queue.gpu_va().get();
-        let q = queue.as_mut_slice();
-        for (offset, value) in [(0, positions.gpu_va().get()), (8, pointers.gpu_va().get()),
-                                (0x10, queue_stamps_va), (0x18, queue_va + 0x90),
-                                (0x7c, scheduler.gpu_va().get())] {
-            put64(q, offset, value);
-        }
-        // The kernel-owned queue has no owning process.
-        for offset in [0x2c, 0x4c, 0x50] {
-            put32(q, offset, u32::MAX);
-        }
-        let row = crate::fw::workqueue::raw::PRIORITY[priority];
-        put32(q, 0x30, row.0);
-        put32(q, 0x34, row.1);
-        put64(q, 0x38, row.2.0);
-        put32(q, 0x40, row.3);
-        put32(q, 0x44, row.4);
-        // The current lane stays at the all-ones sentinel; the firmware assigns it.
-        put32(q, 0x48, u32::MAX);
+        put_queue_header(queue.as_mut_slice(), layout,
+                         [positions.gpu_va().get(), pointers.gpu_va().get(), queue_stamps_va,
+                          queue_va + 0x90, scheduler.gpu_va().get()], priority);
+        let q = queue.as_slice();
         crate::pgtable::clean_poc(q.as_ptr(), q.len());
         put32(positions.as_mut_slice(), 0x50, QUEUE_CAPACITY);
         for mapping in [&positions, &pointers, &scheduler, &queue_stamps] {
@@ -372,18 +378,19 @@ struct BootJob {
     _client: (mmu::KernelMapping, gem::ObjectRef),
     client_va: u64,
     preempt1: u64,
+    layout: &'static g14_v27_2_abi::Layout,
 }
 
 impl BootJob {
     fn new(alloc: &mut KernelAllocators, event: event::Event, uat: &mmu::Uat, dev: &AsahiDevice,
-           cfg: &'static hw::HwConfig) -> Result<Self> {
+           cfg: &'static hw::HwConfig, layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
         let pointers = alloc.private.array_empty::<u8>(0x2860)?;
         let mut scheduler = alloc.private.array_empty::<u8>(0x40)?;
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
-        let command = alloc.private.array_empty::<u8>(0x400)?;
-        let stream = alloc.private.array_empty::<u8>(0x400)?;
+        let command = command_buffers(alloc, layout, layout.compute.command_buffer_bytes())?;
+        let stream = alloc.private.array_empty::<u8>(STREAM_STRIDE)?;
         // A command-buffer tracking slot (0x100 stride, 0xc8 bytes kept by the firmware)
         // whose first word names its own cleared retirement cursor.
         let mut tracking = alloc.private.array_empty::<u8>(0x100)?;
@@ -393,29 +400,12 @@ impl BootJob {
 
         let queue_stamps_va = queue_stamps.gpu_va().get();
         put64(queue_stamps.as_mut_slice(), 8, queue_stamps_va);
-        let ctx = scheduler.as_mut_slice();
-        ctx[..2].copy_from_slice(&u16::MAX.to_le_bytes());
-        ctx[5] = 1;
-        ctx[0x27] = 0xff;
+        init_scheduler_context(scheduler.as_mut_slice(), layout);
         let queue_va = queue.gpu_va().get();
-        let q = queue.as_mut_slice();
-        for (offset, value) in [(0, positions.gpu_va().get()), (8, pointers.gpu_va().get()),
-                                (0x10, queue_stamps_va), (0x18, queue_va + 0x90),
-                                (0x7c, scheduler.gpu_va().get())] {
-            put64(q, offset, value);
-        }
-        // The kernel-owned queue has no owning process.
-        for offset in [0x2c, 0x4c, 0x50] {
-            put32(q, offset, u32::MAX);
-        }
-        let row = crate::fw::workqueue::raw::PRIORITY[PRIORITY_ROW];
-        put32(q, 0x30, row.0);
-        put32(q, 0x34, row.1);
-        put64(q, 0x38, row.2.0);
-        put32(q, 0x40, row.3);
-        put32(q, 0x44, row.4);
-        // The current lane stays at the all-ones sentinel; the firmware assigns it.
-        put32(q, 0x48, u32::MAX);
+        put_queue_header(queue.as_mut_slice(), layout,
+                         [positions.gpu_va().get(), pointers.gpu_va().get(), queue_stamps_va,
+                          queue_va + 0x90, scheduler.gpu_va().get()], PRIORITY_ROW);
+        let q = queue.as_slice();
         crate::pgtable::clean_poc(q.as_ptr(), q.len());
         put32(positions.as_mut_slice(), 0x50, QUEUE_CAPACITY);
 
@@ -430,12 +420,13 @@ impl BootJob {
             for off in (0..size).step_by(8) { map.try_write64(0, off)?; }
             // CDM control stream: one Stream Terminate block (block type 2 in bits 31:29).
             map.try_write32(0x4000_0000, preempt1 + 0x2000)?;
+            crate::pgtable::clean_poc(map.addr.cast(), size);
         }
         let mapping = object.map_at(uat.kernel_lower_vm(), client_va, mmu::PROT_GPU_SHARED_RW, false)?;
         let timestamps = alloc.shared.array_empty::<u8>(0x80)?;
 
         let mut owners = KVec::new();
-        for owner in [&queue_stamps, &pointers, &scheduler] {
+        for owner in [&positions, &queue_stamps, &pointers, &scheduler, &cursor, &timestamps] {
             crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
         }
         for owner in [queue_stamps, scheduler, cursor] {
@@ -444,7 +435,7 @@ impl BootJob {
         let expected_stamp = event.current_noncoherent().next().raw();
         Ok(Self { queue, positions, pointers, command, stream, tracking, timestamps, event,
                   expected_stamp, _owners: owners, _client: (mapping, object),
-                  client_va, preempt1: preempt1 as u64 })
+                  client_va, preempt1: preempt1 as u64, layout })
     }
 
     fn info(&self, compute_state: u64) -> QueueInfo {
@@ -458,7 +449,7 @@ impl BootJob {
     }
 
     /// Encodes the boot command and names it at queue position 0.
-    fn encode(&mut self, q: &QueueInfo) {
+    fn encode(&mut self, q: &QueueInfo) -> Result {
         let cdm = self.client_va + self.preempt1 + 0x2000;
         let job = ComputeJob {
             context: 0, sequence: 0, cdm_base: cdm, cdm_end: cdm + 8,
@@ -467,14 +458,17 @@ impl BootJob {
             sampler_heap: 0, sampler_count: 0,
         };
         let (cmd_va, stream_va) = (self.command.gpu_va().get(), self.stream.gpu_va().get());
-        encode_compute(self.command.as_mut_slice(), cmd_va, self.stream.as_mut_slice(), stream_va,
-                       self.tracking.gpu_va().get(), self.timestamps.gpu_va().get(), self.preempt1,
-                       q, self.expected_stamp, &job);
+        let layout = self.layout;
+        encode_compute(&layout.compute, self.command.as_mut_slice(), cmd_va,
+                       self.stream.as_mut_slice(), stream_va, self.tracking.gpu_va().get(),
+                       self.timestamps.gpu_va().get(), self.preempt1, q, self.expected_stamp,
+                       &job)?;
         crate::pgtable::clean_poc(self.stream.as_slice().as_ptr(), self.stream.as_slice().len());
         crate::pgtable::clean_poc(self.command.as_slice().as_ptr(), self.command.as_slice().len());
         put64(self.pointers.as_mut_slice(), 0, cmd_va);
         crate::pgtable::clean_poc(self.pointers.as_slice().as_ptr(), 8);
         crate::pgtable::poc_barrier();
+        Ok(())
     }
 }
 
@@ -485,6 +479,15 @@ pub(crate) const POOL_SLOTS: usize = 48;
 
 const COMMAND_STRIDE: usize = 0x1000;
 const STREAM_STRIDE: usize = 0x400;
+// Every family's compute command fits a pool slot and the boot job's buffer, and its stream a
+// stream slot.
+const _: () = {
+    use g14_v27_2_abi::{LAYOUT_G14G, LAYOUT_G14X};
+    assert!(LAYOUT_G14G.compute.command_buffer_bytes() <= COMMAND_STRIDE);
+    assert!(LAYOUT_G14X.compute.command_buffer_bytes() <= COMMAND_STRIDE);
+    assert!(LAYOUT_G14G.compute.stream_bytes() <= STREAM_STRIDE);
+    assert!(LAYOUT_G14X.compute.stream_bytes() <= STREAM_STRIDE);
+};
 
 pub(crate) struct CommandPool {
     /// Two command buffers per slot, used in turn (`g14_v27_2_abi::pool_command`).
@@ -496,11 +499,13 @@ pub(crate) struct CommandPool {
     cursors: fw::types::GpuArray<u8>,
     stamps: fw::types::GpuArray<u8>,
     preempt1: u64,
+    layout: &'static g14_v27_2_abi::Layout,
 }
 
 impl CommandPool {
-    pub(crate) fn new(alloc: &mut KernelAllocators, cfg: &'static hw::HwConfig) -> Result<Self> {
-        let commands = alloc.private.array_empty::<u8>(2 * POOL_SLOTS * COMMAND_STRIDE)?;
+    pub(crate) fn new(alloc: &mut KernelAllocators, cfg: &'static hw::HwConfig,
+                      layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
+        let commands = command_buffers(alloc, layout, 2 * POOL_SLOTS * COMMAND_STRIDE)?;
         let streams = alloc.private.array_empty::<u8>(POOL_SLOTS * STREAM_STRIDE)?;
         let mut tracking = alloc.private.array_empty::<u8>(POOL_SLOTS * 0x100)?;
         // One 64-byte line per retirement cursor, so no firmware write can reach a neighbour.
@@ -512,16 +517,15 @@ impl CommandPool {
         }
         crate::pgtable::clean_poc(tracking.as_slice().as_ptr(), tracking.as_slice().len());
         Ok(Self { commands, published: 0, streams, tracking, cursors, stamps,
-                  preempt1: cfg.compute_preempt1_size as u64 })
+                  preempt1: cfg.compute_preempt1_size as u64, layout })
     }
 
     /// Builds slot `i` for `job` and returns the command's firmware VA.
     pub(crate) fn encode(&mut self, i: usize, q: &QueueInfo, stamp_value: u32, job: &ComputeJob) -> Result<u64> {
-        let preempt1 = self.preempt1;
+        let (preempt1, layout) = (self.preempt1, self.layout);
         self.encode_with(i, job.context, job.sequence, stamp_value, |cmd, stream, common| {
-            encode_compute(cmd, common.cmd_va, stream, common.stream_va, common.tracking,
-                           common.timestamps, preempt1, q, stamp_value, job);
-            Ok(())
+            encode_compute(&layout.compute, cmd, common.cmd_va, stream, common.stream_va,
+                           common.tracking, common.timestamps, preempt1, q, stamp_value, job)
         })
     }
 
@@ -611,8 +615,9 @@ impl CommandPool {
 pub(crate) enum FirmwareEvent {
     /// Kind 0: the firmware stopped on a GPU fault and halted for recovery.
     Fault,
-    /// Kind 4: the firmware timed out a command (the slot it names at +0xc) and halted for
-    /// recovery.
+    /// Kind 4: the firmware stopped work and halted for recovery: a command its progress check
+    /// stopped or a GPU page fault. `slot` is the completion stamp slot of the command it
+    /// attributed the stop to, -1 for none.
     Timeout { slot: i32 },
     Grow(GrowRequest),
     ChannelError,
@@ -644,14 +649,22 @@ impl ControlReply<'_> {
 /// The firmware 27.2 root and every record it names.
 pub(crate) struct RootV27_2 {
     graph: Arc<GpuManagerG14V13_5>,
+    layout: &'static g14_v27_2_abi::Layout,
     boot: BootJob,
     compute_state: u64,
+    /// The compute engine record (directory +0x264) among `_owners`.
+    compute_record: usize,
+    /// The TA and 3D engine records (directory +0x254, +0x25c) and the recovery record
+    /// (directory +0x26c) among `_owners`.
+    render_records: [usize; 3],
     render_states: [u64; 2],
     render_queues: [DmQueue; 2],
     channels: KVec<fw::types::GpuArray<u8>>,
     _owners: KVec<fw::types::GpuArray<u8>>,
     _register_mappings: KVec<mmu::KernelMapping>,
-    _controller: fw::types::GpuArray<u8>,
+    /// The power and thermal controller (directory `Layout::controller_pointer`), which the
+    /// firmware's power thread writes back to memory at every tick (`perf_snapshot`).
+    controller: fw::types::GpuArray<u8>,
     _directory: fw::types::GpuArray<u8>,
     boot_page: fw::types::GpuArray<u8>,
     globals: fw::types::GpuArray<u8>,
@@ -659,6 +672,7 @@ pub(crate) struct RootV27_2 {
     control: fw::types::GpuArray<u8>,
     power: fw::types::GpuArray<u8>,
     extra: fw::types::GpuArray<u8>,
+    log_payloads: fw::types::GpuArray<u8>,
 }
 
 impl fw::types::GpuStruct for RootV27_2 {
@@ -677,9 +691,31 @@ impl GpuManagerG14V13_5 {
     }
 }
 
+/// Validated ring and queue positions ready for [`RootV27_2::stage_work`] to populate.
+struct StagedRing<'a> {
+    head: &'a core::sync::atomic::AtomicU32,
+    old: u32,
+    capacity: u32,
+    target: u32,
+    first: bool,
+    producer: &'a core::sync::atomic::AtomicU32,
+    indices: &'a fw::types::GpuArray<u8>,
+    ring: &'a fw::types::GpuArray<u8>,
+    w: u32,
+    next: u32,
+}
+
 impl RootV27_2 {
     fn word(a: &fw::types::GpuArray<u8>, at: usize) -> Result<u32> {
         Ok(a.shared_index(at)?.load(Ordering::Acquire))
+    }
+
+    /// Fetches a firmware-written word through the CPU-cached mapping.
+    fn firmware_word(a: &fw::types::GpuArray<u8>, at: usize) -> Result<u32> {
+        let word = a.shared_index(at)?;
+        crate::pgtable::clean_invalidate_poc(core::ptr::from_ref(word).cast(), 4);
+        crate::pgtable::poc_barrier();
+        Ok(word.load(Ordering::Acquire))
     }
 
     /// The queue's identity for client commands, and the stamp value it last reached.
@@ -709,16 +745,18 @@ impl RootV27_2 {
     /// the firmware stopped for recovery leaves the queue without writing its stamp.
     pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
         let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
+        let positions = &queue.positions;
+        crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
         crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target)
+        let retired = Self::word(positions, 0)?;
+        let head = Self::word(positions, 0x40)?;
+        let capacity = Self::word(positions, 0x50)?;
+        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
-        crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target && queue.event.current_noncoherent() >= stamp)
+        Ok(self.render_retired(dm, target)?
+            && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
     fn log_queue(
@@ -733,6 +771,84 @@ impl RootV27_2 {
             Self::word(positions, 0), Self::word(queue, 0x74), stamp.current_noncoherent().raw());
     }
 
+    /// The non-zero words of `a` in `from..to` as the firmware left them (invalidated first),
+    /// as (offset, value): at most `max` of them, and how many there were. Logging only.
+    fn nonzero_words(a: &fw::types::GpuArray<u8>, from: usize, to: usize, max: usize)
+        -> (KVec<(usize, u32)>, usize) {
+        let to = to.min(a.len()) & !3;
+        let mut words = KVec::new();
+        let mut count = 0;
+        if from >= to {
+            return (words, 0);
+        }
+        crate::pgtable::clean_invalidate_poc(a.as_slice()[from..].as_ptr(), to - from);
+        crate::pgtable::poc_barrier();
+        for at in (from..to).step_by(4) {
+            match Self::word(a, at) {
+                Ok(0) | Err(_) => {}
+                Ok(value) => {
+                    count += 1;
+                    if words.len() < max {
+                        let _ = words.push((at, value), GFP_KERNEL);
+                    }
+                }
+            }
+        }
+        (words, count)
+    }
+
+    /// For a failed boot job only, to show where it stopped: the submission ring (consumer,
+    /// target, producer); the queue's positions (retired +0x0, fetched +0x30, head +0x40,
+    /// capacity +0x50) and header; the stamp; the event and statistics rings; and the non-zero
+    /// words in the command, its stream, its tracking record and retirement cursor, the
+    /// scheduler context and the timestamps.
+    pub(crate) fn log_boot_job(&self, dev: &device::Device) {
+        let job = &self.boot;
+        let prefix = "GPU firmware 27.2: boot job:";
+        let submission = &self.channels[2 * SUBMISSION_RING];
+        let (submission, _) = Self::nonzero_words(submission, 0, 0x30, 12);
+        dev_err!(dev, "{} submission ring (consumer +0, target +0x10, producer +0x20) {:x?}\n",
+                 prefix, &submission[..]);
+        let (positions, _) = Self::nonzero_words(&job.positions, 0, 0x60, 24);
+        dev_err!(dev, "{} positions {:x?}\n", prefix, &positions[..]);
+        let (header, _) = Self::nonzero_words(&job.queue, 0, 0x90, 36);
+        dev_err!(dev, "{} queue header {:x?}\n", prefix, &header[..]);
+        dev_err!(dev, "{} stamp {:#x}, expected {:#x}, event slot {}\n", prefix,
+                 job.event.current_noncoherent().raw(), job.expected_stamp, job.event.slot());
+        let events = &self.channels[2 * EVENT_RING];
+        let (read, write) = (Self::word(events, 0), Self::word(events, 0x20));
+        dev_err!(dev, "{} event ring read {:?} write {:?}\n", prefix, read, write);
+        if let (Ok(read), Ok(write)) = (read, write) {
+            let ring = &self.channels[2 * EVENT_RING + 1];
+            let mut index = read;
+            while index != write && index < RING_RECORDS && (index + RING_RECORDS - read) % RING_RECORDS < 4 {
+                let at = index as usize * directory26::RX_BYTES;
+                let (record, _) = Self::nonzero_words(ring, at, at + directory26::RX_BYTES, 18);
+                dev_err!(dev, "{} event record {} {:x?}\n", prefix, index, &record[..]);
+                index = (index + 1) % RING_RECORDS;
+            }
+        }
+        let statistics = &self.channels[2 * STATISTICS_RING];
+        if let Ok(producer) = Self::word(statistics, 0x20) {
+            let records = (producer as usize).clamp(1, 4);
+            let (stats, count) = Self::nonzero_words(&self.channels[2 * STATISTICS_RING + 1], 0,
+                                                     records * directory26::RX_BYTES, 72);
+            dev_err!(dev, "{} statistics producer {}, records 0..{} ({} non-zero words) {:x?}\n",
+                     prefix, producer, records, count, &stats[..]);
+        }
+        for (name, array) in [("command", &job.command), ("stream", &job.stream),
+                              ("tracking", &job.tracking), ("timestamps", &job.timestamps)] {
+            let (words, count) = Self::nonzero_words(array, 0, array.len(), 96);
+            dev_err!(dev, "{} {} ({} non-zero words) {:x?}\n", prefix, name, count, &words[..]);
+        }
+        for (name, owner) in ["queue stamps", "scheduler context", "retirement cursor"]
+            .into_iter().zip(job._owners.iter())
+        {
+            let (words, count) = Self::nonzero_words(owner, 0, owner.len(), 40);
+            dev_err!(dev, "{} {} ({} non-zero words) {:x?}\n", prefix, name, count, &words[..]);
+        }
+    }
+
     pub(crate) fn log_timeout(&self, dev: &device::Device) {
         Self::log_queue(dev, "compute", &self.boot.positions, &self.boot.queue, &self.boot.event);
         for (name, queue) in ["tiler", "fragment"].into_iter().zip(&self.render_queues) {
@@ -742,6 +858,114 @@ impl RootV27_2 {
         let (snapshot, entries) = self.recovery_snapshot();
         dev_err!(dev, "GPU: recovery generation={:?} phase={:?} snapshot ({} entries) {:x?}\n",
                  generation, phase, entries, &snapshot[..entries.min(snapshot.len())]);
+        self.log_perf(dev);
+    }
+
+    /// One word of `a` as the firmware last wrote it back to memory.
+    fn fresh_word(a: &fw::types::GpuArray<u8>, at: usize) -> Result<u32> {
+        let word = a.as_slice().get(at..at + 4).ok_or(EINVAL)?;
+        crate::pgtable::clean_invalidate_poc(word.as_ptr(), word.len());
+        crate::pgtable::poc_barrier();
+        Self::word(a, at)
+    }
+
+    /// The firmware's last operating-point decision (`g14_v27_2_abi::PERF_WORDS`, in the
+    /// family's controller layout) and the power record's sequence count, limit loss and
+    /// average power, from memory only. The power tick keeps the sequence odd while it updates
+    /// the controller: a read that saw it odd or changed is retried, and after the last try the
+    /// result says it may mix two ticks (`false`).
+    fn perf_snapshot(&self)
+        -> Result<([u32; g14_v27_2_abi::PERF_WORDS.len()], [u32; 3], bool)> {
+        use g14_v27_2_abi::{PERF_WORDS, POWER_AVERAGE_MW, POWER_LIMIT_LOSS, POWER_SEQUENCE};
+        const TRIES: usize = 4;
+        let mut words = [0; PERF_WORDS.len()];
+        let mut power = [0; 3];
+        for _ in 0..TRIES {
+            let before = Self::fresh_word(&self.power, POWER_SEQUENCE)?;
+            for (word, value) in PERF_WORDS.iter().zip(words.iter_mut()) {
+                let at = self.layout.controller_at(word.offset).ok_or(EINVAL)?;
+                *value = Self::fresh_word(&self.controller, at)?;
+            }
+            power = [before, Self::fresh_word(&self.power, POWER_LIMIT_LOSS)?,
+                     Self::fresh_word(&self.power, POWER_AVERAGE_MW)?];
+            if before & 1 == 0 && Self::fresh_word(&self.power, POWER_SEQUENCE)? == before {
+                return Ok((words, power, true));
+            }
+        }
+        Ok((words, power, false))
+    }
+
+    /// Logs the firmware's last operating-point decision (`perf_snapshot`), from memory only.
+    fn log_perf(&self, dev: &device::Device) {
+        use g14_v27_2_abi::{perf_index, perf_reason};
+        const MODE: usize = perf_index("mode");
+        const FLOOR: usize = perf_index("floor");
+        const CEILING: usize = perf_index("ceiling");
+        const STATE: usize = perf_index("state");
+        const UTIL_REASON: usize = perf_index("util_reason");
+        const UTIL_VALUE: usize = perf_index("util_value");
+        const CAP_REASON: usize = perf_index("cap_reason");
+        const CAP_VALUE: usize = perf_index("cap_value");
+        const REASON: usize = perf_index("reason");
+        const TARGET: usize = perf_index("target");
+        const CS_STATE: usize = perf_index("cs_state");
+        const POWER_MW: usize = perf_index("power_mw");
+        const POWER_CAP: usize = perf_index("power_cap");
+        const PPM_CAP: usize = perf_index("ppm_cap");
+        const PTD_CAP: usize = perf_index("ptd_cap");
+        const GOVERNOR_PI: usize = perf_index("governor_pi");
+        const GOVERNOR: usize = perf_index("governor");
+        const BUSY_PCT: usize = perf_index("busy_pct");
+        let (w, power, settled) = match self.perf_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                dev_err!(dev, "GPU perf: controller not readable ({:?})\n", err);
+                return;
+            }
+        };
+        dev_err!(dev,
+            "GPU perf: state {} cs {} mode {} floor {} ceiling {} target {} ({} {}) util {} ({} {}) cap {} ({} {}) governor {} pi {:#x} busy {}% power {} mW avg {} mW caps power {} ppm {} ptd {} loss {}% seq {}{}\n",
+            w[STATE], w[CS_STATE], w[MODE], w[FLOOR], w[CEILING], w[TARGET], w[REASON],
+            perf_reason(w[REASON]), w[UTIL_VALUE], w[UTIL_REASON], perf_reason(w[UTIL_REASON]),
+            w[CAP_VALUE], w[CAP_REASON], perf_reason(w[CAP_REASON]), w[GOVERNOR],
+            w[GOVERNOR_PI], w[BUSY_PCT], w[POWER_MW], power[2], w[POWER_CAP], w[PPM_CAP],
+            w[PTD_CAP], power[1] as i32, power[0], if settled { "" } else { " (mid-tick)" });
+    }
+
+    /// For a recovery that stopped a render, what the firmware left in host memory (no MMIO):
+    /// - each render queue's per-command record for the pair's stamp sequence (queue +0x90 +
+    ///   0x58 * ((stamp >> 8) & 0x7f); +0x30 the microsequence position, +0x44 the kick slot,
+    ///   +0x45 the completion flags), with its host stamp and its firmware stamp: the fragment
+    ///   queue's own barrier (type 4) waits until the tiler's firmware stamp reaches the TA's
+    ///   value (checked in the firmware's queue scan), which the firmware writes only when a
+    ///   command ends normally;
+    /// - the TA and 3D engine records (directory +0x254: active kick slots at +0x4 + 0x18 * slot,
+    ///   stop words from +0x614; +0x25c: kick slots at +0x8 + 0x30 * slot, stop words from
+    ///   +0xc40), and the recovery record (directory +0x26c: +0x0 state, +0x20..+0x2c the
+    ///   attribution {valid, kick slot, flag, data master}, +0x40 the reason).
+    pub(crate) fn log_render_recovery(&self, dev: &device::Device, stamps: [u32; 2]) {
+        for (dm, name) in [(TILER, "tiler"), (FRAGMENT, "fragment")] {
+            let queue = &self.render_queues[dm];
+            let index = ((stamps[dm] >> 8) & 0x7f) as usize;
+            let at = QUEUE_RECORDS + index * QUEUE_RECORD_BYTES;
+            let (record, _) = Self::nonzero_words(&queue.queue, at, at + QUEUE_RECORD_BYTES, 22);
+            dev_err!(dev, "GPU: render recovery: {} queue record {} {:x?}; stamp {:#x}, firmware \
+                           stamp {:#x}, awaited {:#x}\n",
+                     name, index, &record[..], queue.event.current_noncoherent().raw(),
+                     queue.event.current_fw_noncoherent().raw(), stamps[dm]);
+        }
+        let [ta, three_d, recovery] = self.render_records;
+        for (name, owner, from, to) in [
+            ("TA kick slots", ta, 0, 0x614), ("TA stop words", ta, 0x614, usize::MAX),
+            ("3D kick slots", three_d, 0, 0xc40), ("3D stop words", three_d, 0xc40, usize::MAX),
+            ("recovery record", recovery, 0, usize::MAX),
+        ] {
+            if let Some(record) = self._owners.get(owner) {
+                let (words, count) = Self::nonzero_words(record, from, to, 32);
+                dev_err!(dev, "GPU: render recovery: {} ({} non-zero words) {:x?}\n", name, count,
+                         &words[..]);
+            }
+        }
     }
 
     /// The first valid recovery snapshot entries, {flags, target} in hex, and how many valid
@@ -769,6 +993,24 @@ impl RootV27_2 {
         self.render_queues[dm].announced.load(Ordering::Acquire)
     }
 
+    /// Checks that both render submission rings and queues have room before preparing a scene
+    /// (one TA entry, plus the barrier and run entry on the fragment queue).
+    pub(crate) fn check_render(&self) -> Result {
+        for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
+            let queue = &self.render_queues[dm];
+            self.check_work(&queue.positions, &queue.pointers, Some(&queue.announced),
+                            RENDER_GROUP, dm, count)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the compute submission ring and queue have room for one command.
+    pub(crate) fn check_compute(&self) -> Result {
+        self.check_work(&self.boot.positions, &self.boot.pointers, None,
+                        PRIORITY_GROUP, COMPUTE, 1)?;
+        Ok(())
+    }
+
     pub(crate) fn stage_render(&self, dm: usize, commands: &[u64]) -> Result<Submission<'_>> {
         let queue = self.render_queues.get(dm).ok_or(EINVAL)?;
         self.stage_work(&queue.positions, &queue.pointers, queue.info(0),
@@ -780,12 +1022,11 @@ impl RootV27_2 {
                         None, PRIORITY_GROUP, COMPUTE, &[command])
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage_work<'a>(
+    fn check_work<'a>(
         &'a self, positions: &'a fw::types::GpuArray<u8>, pointers: &fw::types::GpuArray<u8>,
-        queue: QueueInfo, announced: Option<&'a core::sync::atomic::AtomicBool>,
-        group: usize, dm: usize, commands: &[u64],
-    ) -> Result<Submission<'a>> {
+        announced: Option<&'a core::sync::atomic::AtomicBool>,
+        group: usize, dm: usize, count: u32,
+    ) -> Result<StagedRing<'a>> {
         let ring_index = 3 * group + dm;
         let indices = &self.channels[2 * ring_index];
         let ring = &self.channels[2 * ring_index + 1];
@@ -801,7 +1042,6 @@ impl RootV27_2 {
         if capacity as usize > pointers.len() / 8 || (first && old != retired) {
             return Err(EIO);
         }
-        let count = u32::try_from(commands.len()).map_err(|_| EINVAL)?;
         let target = g14_v27_2_abi::queue_head(capacity, old, retired, count).map_err(|error| {
             match error {
                 QueueError::Geometry => EIO,
@@ -815,24 +1055,38 @@ impl RootV27_2 {
         if w >= RING_RECORDS || r >= RING_RECORDS { return Err(EIO); }
         let next = (w + 1) % RING_RECORDS;
         if next == r { return Err(EBUSY); }
+        Ok(StagedRing { head, old, capacity, target, first, producer, indices, ring, w, next })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_work<'a>(
+        &'a self, positions: &'a fw::types::GpuArray<u8>, pointers: &fw::types::GpuArray<u8>,
+        queue: QueueInfo, announced: Option<&'a core::sync::atomic::AtomicBool>,
+        group: usize, dm: usize, commands: &[u64],
+    ) -> Result<Submission<'a>> {
+        let count = u32::try_from(commands.len()).map_err(|_| EINVAL)?;
+        let staged = self.check_work(positions, pointers, announced, group, dm, count)?;
         let slot = u8::try_from(queue.slot).map_err(|_| EINVAL)?;
-        let entry = crate::m3::submission_entry(dm as u32, queue.queue,
-            u16::try_from(target).map_err(|_| EINVAL)?, slot, first).map_err(|_| EINVAL)?;
-        let base = w as usize * entry.len();
+        let entry = crate::m3::submission_entry(
+            dm as u32, queue.queue, u16::try_from(staged.target).map_err(|_| EINVAL)?,
+            slot, staged.first,
+        ).map_err(|_| EINVAL)?;
+        let base = staged.w as usize * entry.len();
         for (index, &command) in commands.iter().enumerate() {
-            let at = ((old as usize + index) % capacity as usize) * 8;
+            let at = ((staged.old as usize + index) % staged.capacity as usize) * 8;
             pointers.shared_index(at)?.store(command as u32, Ordering::Relaxed);
             pointers.shared_index(at + 4)?.store((command >> 32) as u32, Ordering::Relaxed);
             crate::pgtable::clean_poc(pointers.as_slice()[at..].as_ptr(), 8);
         }
         for (index, word) in entry.chunks_exact(4).enumerate() {
-            ring.shared_index(base + 4 * index)?.store(
+            staged.ring.shared_index(base + 4 * index)?.store(
                 u32::from_le_bytes([word[0], word[1], word[2], word[3]]), Ordering::Relaxed);
         }
-        crate::pgtable::clean_poc(ring.as_slice()[base..].as_ptr(), entry.len());
+        crate::pgtable::clean_poc(staged.ring.as_slice()[base..].as_ptr(), entry.len());
         crate::pgtable::poc_barrier();
-        Ok(Submission { head, positions: positions.as_slice(), target, producer,
-            indices: indices.as_slice(), next, announced })
+        Ok(Submission { head: staged.head, positions: positions.as_slice(), target: staged.target,
+            producer: staged.producer, indices: staged.indices.as_slice(), next: staged.next,
+            announced })
     }
 
     /// Publishes the boot job, whose command and ring entry the root already holds. The GPU
@@ -843,20 +1097,26 @@ impl RootV27_2 {
         let index = operating_point & 0xf;
         if operating_point & 0x10 != 0 || index == 0 || index > self.graph.dyncfg.pwr.perf_max_pstate
             || self.idle_progress()? != [1; 3]
-            || self.idle_acknowledgement()? != Self::word(&self.globals, 0xe40)?
+            || self.idle_acknowledgement()? != Self::word(&self.globals, self.layout.idle_generation)?
             || !self.commands_installed()? {
             return Err(EAGAIN);
         }
-        let producer = self.channels[2 * SUBMISSION_RING].shared_index(0x20)?;
+        let indices = &self.channels[2 * SUBMISSION_RING];
+        crate::pgtable::clean_invalidate_poc(indices.as_slice().as_ptr(), 0x30);
+        crate::pgtable::clean_invalidate_poc(job.positions.as_slice().as_ptr(), 0x60);
+        crate::pgtable::poc_barrier();
+        let producer = indices.shared_index(0x20)?;
         let head = job.positions.shared_index(0x40)?;
-        if Self::word(&self.status, 0x14)? != 1 || producer.load(Ordering::Acquire) != 0
+        if !self.initialized()? || producer.load(Ordering::Acquire) != 0
             || head.load(Ordering::Acquire) != 0 {
             return Err(EAGAIN);
         }
         crate::pgtable::poc_barrier();
         head.store(1, Ordering::Release);
+        crate::pgtable::clean_poc(job.positions.as_slice()[0x40..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         producer.store(1, Ordering::Release);
+        crate::pgtable::clean_poc(indices.as_slice()[0x20..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         Ok(())
     }
@@ -865,10 +1125,39 @@ impl RootV27_2 {
     pub(crate) fn boot_job_complete(&self) -> Result<bool> {
         self.drain()?;
         let job = &self.boot;
-        Ok(Self::word(&self.channels[2 * SUBMISSION_RING], 0)? == 1
+        crate::pgtable::clean_invalidate_poc(job.positions.as_slice().as_ptr(), 0x60);
+        crate::pgtable::poc_barrier();
+        Ok(Self::firmware_word(&self.channels[2 * SUBMISSION_RING], 0)? == 1
             && Self::word(&job.positions, 0x30)? == 1
             && Self::word(&job.positions, 0)? == 1
             && job.event.current_noncoherent().raw() == job.expected_stamp)
+    }
+
+    /// For a failed boot job: what the firmware left in host memory for the boot command (no
+    /// MMIO), to show where its dispatch stopped.
+    /// - The queue's record for the job's stamp sequence, which the firmware's queue scan fills
+    ///   and the dispatch advances: +0x0 1 once dispatched, +0x4 flags (bit 23 sequence
+    ///   accepted, bit 22 pre-processing done, the event slot in bits 20:14), +0x10 the command
+    ///   | data master | priority, +0x20 the queue position, +0x28 the stream VA and +0x30 the
+    ///   microsequence position the interpreter saved when it last yielded (the stream VA plus
+    ///   the operation's offset, on G14X: 0 StartCompute, 0x174 and 0x1c4 the Timestamps, 0x1c0
+    ///   the wait for the CDM, 0x210 FinishCompute, 0x294 the end), +0x44 the kick slot (0xff
+    ///   none) and +0x45 its completion flags.
+    /// - The compute engine record's non-zero words: StartCompute stores {+0x0 0, +0xc 1, +0x10
+    ///   queue} at 0x20 * kick slot and FinishCompute clears them; the post-processing callback
+    ///   counts commands at +0x804; +0x808 + 0x18 * kick slot stops the slot.
+    pub(crate) fn log_dispatch_state(&self, dev: &device::Device) {
+        let job = &self.boot;
+        let index = ((job.expected_stamp >> 8) & 0x7f) as usize;
+        let at = QUEUE_RECORDS + index * QUEUE_RECORD_BYTES;
+        let (record, _) = Self::nonzero_words(&job.queue, at, at + QUEUE_RECORD_BYTES, 22);
+        dev_err!(dev, "GPU firmware 27.2: boot job: queue record {} (stream {:#x}) {:x?}\n",
+                 index, job.stream.gpu_va().get(), &record[..]);
+        if let Some(engine) = self._owners.get(self.compute_record) {
+            let (words, count) = Self::nonzero_words(engine, 0, engine.len(), 32);
+            dev_err!(dev, "GPU firmware 27.2: boot job: compute engine record ({} non-zero words) \
+                           {:x?}\n", count, &words[..]);
+        }
     }
 
     /// The record at the head of the event ring: its cursor, its raw kind word and its decoding.
@@ -941,13 +1230,13 @@ impl RootV27_2 {
     /// timeout and stopped every queue; it runs nothing until the host's answers.
     pub(crate) fn recovery_phase(&self) -> Result<u32> {
         let mut word = [0u32];
-        self.control_snapshot(CONTROL_RECOVERY_PHASE, &mut word)?;
+        self.control_snapshot(self.layout.recovery_phase, &mut word)?;
         Ok(word[0])
     }
 
     /// Answers a recovery phase (2 at phase 1, 0 at phase 3).
     pub(crate) fn answer_recovery(&self, phase: u32) -> Result {
-        self.control_store(CONTROL_RECOVERY_PHASE, phase)
+        self.control_store(self.layout.recovery_phase, phase)
     }
 
     /// Snapshot entry `i` of the stopped work: (flags, target). Bit 0 of flags marks a valid
@@ -955,17 +1244,18 @@ impl RootV27_2 {
     pub(crate) fn recovery_entry(&self, i: usize) -> Result<(u32, u32)> {
         if i >= RECOVERY_SNAPSHOT_ENTRIES { return Err(EINVAL); }
         let mut words = [0u32; 2];
-        self.control_snapshot(CONTROL_RECOVERY_SNAPSHOT + 8 * i, &mut words)?;
+        self.control_snapshot(self.layout.recovery_snapshot + 8 * i, &mut words)?;
         Ok((words[0], words[1]))
     }
 
     /// The recovery generation (u64). Growth requests carry the value current when sent.
     pub(crate) fn halt_count(&self) -> Result<u64> {
-        const OFFSET: usize = CONTROL_RECOVERY_GENERATION;
-        crate::pgtable::clean_invalidate_poc(self.control.as_slice()[OFFSET..].as_ptr(), 8);
+        let offset = self.layout.recovery_generation;
+        Self::control_range(&self.control, offset, 8)?;
+        crate::pgtable::clean_invalidate_poc(self.control.as_slice()[offset..].as_ptr(), 8);
         crate::pgtable::poc_barrier();
-        Ok(u64::from(Self::word(&self.control, OFFSET)?)
-            | (u64::from(Self::word(&self.control, OFFSET + 4)?) << 32))
+        Ok(u64::from(Self::word(&self.control, offset)?)
+            | (u64::from(Self::word(&self.control, offset + 4)?) << 32))
     }
 
     pub(crate) fn reserve_control_reply(&self) -> Result<Option<ControlReply<'_>>> {
@@ -986,10 +1276,13 @@ impl RootV27_2 {
     /// Drain the telemetry rings. The event ring is consumed separately after servicing each event.
     pub(crate) fn drain(&self) -> Result {
         let consume = |state: &fw::types::GpuArray<u8>, base: usize, records: u32| -> Result {
+            crate::pgtable::clean_invalidate_poc(state.as_slice()[base..].as_ptr(), 0x30);
+            crate::pgtable::poc_barrier();
             let write = Self::word(state, base + 0x20)?;
             let read = state.shared_index(base)?;
             if write < records && read.load(Ordering::Acquire) != write {
                 read.store(write, Ordering::Release);
+                crate::pgtable::clean_poc(state.as_slice()[base..].as_ptr(), 4);
                 crate::pgtable::poc_barrier();
             }
             Ok(())
@@ -1004,12 +1297,12 @@ impl RootV27_2 {
 
     /// Shared status +0x14: the firmware sets it to 1 once it has initialized.
     pub(crate) fn initialized(&self) -> Result<bool> {
-        Ok(Self::word(&self.status, 0x14)? == 1)
+        Ok(Self::firmware_word(&self.status, 0x14)? == 1)
     }
 
     /// Shared status +0x10: nonzero while the firmware reports itself running.
     pub(crate) fn firmware_running(&self) -> Result<u32> {
-        Self::word(&self.status, 0x10)
+        Self::firmware_word(&self.status, 0x10)
     }
 
     /// Whether the machine's DT/ADT supplied the GPU power-controller tuning parameters.
@@ -1017,30 +1310,128 @@ impl RootV27_2 {
         self.graph.dyncfg.pwr.pwr_controller_from_dt
     }
 
+    /// The board's top performance state: the root starts every Globals performance ceiling
+    /// there.
+    pub(crate) fn top_pstate(&self) -> u32 {
+        self.graph.dyncfg.pwr.perf_max_pstate
+    }
+
+    /// Sets every Globals performance ceiling (`g14_v27_2_abi::GLOBALS_PERF_CEILINGS`) to
+    /// `state`, in the hundredths of a state the root wrote them in. The firmware's arbiter
+    /// reads them from memory at its next decision.
+    pub(crate) fn set_perf_ceiling(&self, state: u32) -> Result {
+        let value = state.min(self.top_pstate()).checked_mul(100).ok_or(EINVAL)?;
+        let mut words = [0; g14_v27_2_abi::GLOBALS_PERF_CEILINGS.len()];
+        for (word, offset) in words.iter_mut().zip(g14_v27_2_abi::GLOBALS_PERF_CEILINGS) {
+            *word = self.layout.globals_at(offset).ok_or(EINVAL)?;
+            self.globals.shared_index(*word)?;
+        }
+        for at in words {
+            self.globals.shared_index(at)?.store(value, Ordering::Release);
+            crate::pgtable::clean_poc(self.globals.as_slice()[at..].as_ptr(), 4);
+        }
+        crate::pgtable::poc_barrier();
+        Ok(())
+    }
+
     /// Whether the firmware has installed its command handlers: it clears the installation
-    /// request (+0x4c24), which the root sets, once powered initialization has copied them.
-    /// Engine entries may be published only after that.
+    /// request (G14G +0x4c24), which the root sets, once powered initialization has copied
+    /// them. Engine entries may be published only after that.
     pub(crate) fn commands_installed(&self) -> Result<bool> {
-        Ok(Self::word(&self.control, 0x4c24)? == 0)
+        Ok(Self::firmware_word(&self.control, self.layout.install_request)? == 0)
     }
 
     pub(crate) fn idle_acknowledgement(&self) -> Result<u32> {
-        Self::word(&self.control, 0xe838)
+        Self::firmware_word(&self.control, self.layout.idle_acknowledgement)
+    }
+
+    /// The shared status record's eight words (+0x10 running, +0x14 initialized).
+    pub(crate) fn status_words(&self) -> Result<[u32; 8]> {
+        let mut words = [0; 8];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = Self::firmware_word(&self.status, i * 4)?;
+        }
+        Ok(words)
+    }
+
+    /// The producer indices of the log rings, the statistics ring and the trace ring, which
+    /// advance while the firmware runs.
+    pub(crate) fn ring_producers(&self) -> Result<([u32; directory26::LOG_THREADS], u32, u32)> {
+        let mut log = [0; directory26::LOG_THREADS];
+        for (thread, word) in log.iter_mut().enumerate() {
+            *word = Self::firmware_word(&self.channels[2 * LOG_RINGS], thread * 0x30 + 0x20)?;
+        }
+        Ok((log, Self::firmware_word(&self.channels[2 * STATISTICS_RING], 0x20)?,
+            Self::firmware_word(&self.channels[2 * TRACE_RING], 0x20)?))
+    }
+
+    /// Passes the newest `count` records of each firmware log thread to `line` (thread, sequence
+    /// number, text), oldest first. The ring keeps records in place after the host consumes them.
+    /// A record names its payload slot at +0x8; a payload holds its sequence number at +0x4 and
+    /// NUL-terminated text from +0x10, as G16 27.2 reads them. `EOPNOTSUPP` where the family's
+    /// root leaves the firmware log off ([`g14_v27_2_abi::Layout::firmware_log`]).
+    pub(crate) fn recent_log(&self, count: u32, mut line: impl FnMut(usize, u32, &str)) -> Result {
+        const TEXT: usize = 0x10;
+        if !self.layout.firmware_log {
+            return Err(EOPNOTSUPP);
+        }
+        let records = &self.channels[2 * LOG_RINGS + 1];
+        for thread in 0..directory26::LOG_THREADS {
+            let producer = Self::firmware_word(&self.channels[2 * LOG_RINGS], thread * 0x30 + 0x20)?;
+            if producer >= RING_RECORDS { continue; }
+            for back in (1..=count.min(RING_RECORDS)).rev() {
+                let index = (producer + RING_RECORDS - back) % RING_RECORDS;
+                let record = (thread * RING_RECORDS as usize + index as usize) * directory26::RX_BYTES;
+                // The firmware sets a record's kind (+0x0) when it writes one.
+                if Self::firmware_word(records, record)? == 0 { continue; }
+                let slot = Self::firmware_word(records, record + 8)? % RING_RECORDS;
+                let payload = (thread * RING_RECORDS as usize + slot as usize)
+                    * directory26::LOG_PAYLOAD_BYTES;
+                let sequence = Self::firmware_word(&self.log_payloads, payload + 4)?;
+                let mut text = [0u8; directory26::LOG_PAYLOAD_BYTES - TEXT];
+                for (i, bytes) in text.chunks_exact_mut(4).enumerate() {
+                    bytes.copy_from_slice(
+                        &Self::firmware_word(&self.log_payloads, payload + TEXT + i * 4)?.to_le_bytes());
+                }
+                let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+                match core::str::from_utf8(&text[..len]) {
+                    Ok(message) if !message.trim().is_empty() => {
+                        line(thread, sequence, message.trim_end());
+                    }
+                    Ok(_) => {}
+                    Err(_) => line(thread, sequence, "(not text)"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// For a failed startup's log line: the device-control consumer, target and producer, the
+    /// firmware's idle acknowledgement, the host idle-policy generation and the
+    /// handler-installation request, read without draining.
+    pub(crate) fn startup_words(&self) -> Result<([u32; 3], u32, u32, u32)> {
+        let ring = &self.channels[2 * crate::m3::DEVICE_CONTROL];
+        Ok(([Self::firmware_word(ring, 0)?, Self::firmware_word(ring, 0x10)?, Self::firmware_word(ring, 0x20)?],
+            self.idle_acknowledgement()?, Self::firmware_word(&self.globals, self.layout.idle_generation)?,
+            Self::firmware_word(&self.control, self.layout.install_request)?))
     }
 
     /// Device-control ring consumer, target and producer.
     pub(crate) fn idle_progress(&self) -> Result<[u32; 3]> {
         self.drain()?;
         let ring = &self.channels[2 * crate::m3::DEVICE_CONTROL];
+        crate::pgtable::clean_invalidate_poc(ring.as_slice().as_ptr(), 0x30);
+        crate::pgtable::poc_barrier();
         Ok([Self::word(ring, 0)?, Self::word(ring, 0x10)?, Self::word(ring, 0x20)?])
     }
 
     /// Publishes an idle action and its acknowledged generation on an idle control channel.
     pub(crate) fn publish_idle_policy(&self, allow_off: bool) -> Result<(u32, u32)> {
-        let host = self.globals.shared_index(0xe40)?;
+        let host = self.globals.shared_index(self.layout.idle_generation)?;
         let firmware = self.idle_acknowledgement()?;
-        let producer = self.channels[2 * crate::m3::DEVICE_CONTROL].shared_index(0x20)?;
-        if Self::word(&self.status, 0x14)? != 1 { return Err(EAGAIN); }
+        let state = &self.channels[2 * crate::m3::DEVICE_CONTROL];
+        let producer = state.shared_index(0x20)?;
+        if !self.initialized()? { return Err(EAGAIN); }
         let cursor = crate::m3::idle_cursor(self.idle_progress()?).map_err(|_| EBUSY)?;
         let action = crate::m3::Action::Idle { enabled: allow_off };
         let generation = action.generation(host.load(Ordering::Acquire), firmware).map_err(|_| EOVERFLOW)?;
@@ -1054,9 +1445,11 @@ impl RootV27_2 {
         }
         crate::pgtable::clean_poc(ring.as_slice()[at..].as_ptr(), record.len());
         host.store(generation, Ordering::Release);
+        crate::pgtable::clean_poc(self.globals.as_slice()[self.layout.idle_generation..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         let next = (cursor + 1) % RING_RECORDS;
         producer.store(next, Ordering::Release);
+        crate::pgtable::clean_poc(state.as_slice()[0x20..].as_ptr(), 4);
         crate::pgtable::poc_barrier();
         Ok((next, generation))
     }
@@ -1064,12 +1457,24 @@ impl RootV27_2 {
     /// Builds the root, the boot job and every record they name.
     pub(crate) fn build(graph: &Arc<GpuManagerG14V13_5>, board: &BoardV27_2) -> Result<fw::types::GpuObject<Self>> {
         let cfg = graph.cfg;
+        let layout = board.layout;
         let g13 = cfg.gpu_gen == hw::GpuGen::G13;
         let pwr = &graph.dyncfg.pwr;
         let states = &pwr.perf_states;
         let id = &graph.dyncfg.id;
-        // Inputs the controller below is built from, all from the DT and the ID registers.
-        let [core_mask] = id.core_masks.as_slice() else { return Err(EINVAL); };
+        // Inputs the controller below is built from, all from the DT and the ID registers. The
+        // G13G/G14G layout has room for one cluster's 64-bit core mask; G14X for the 128-bit
+        // CORE_MASKS_G14X value.
+        let core_masks = id.core_masks.as_slice();
+        let active: u32 = core_masks.iter().map(|mask| mask.count_ones()).sum();
+        let wide_mask = id.core_masks_packed.iter().enumerate()
+            .try_fold(0u128, |mask, (i, &word)| (i < 4).then(|| mask | (u128::from(word) << (32 * i))));
+        if core_masks.is_empty() || core_masks.len() != id.num_clusters as usize
+            || active != id.total_active_cores
+            || (!layout.wide_core_mask && core_masks.len() != 1)
+            || (layout.wide_core_mask && wide_mask.map(u128::count_ones) != Some(active)) {
+            return Err(EINVAL);
+        }
         if (!g13 && !pwr.power_zones.is_empty()) || pwr.power_zones.len() > 5
             || pwr.max_power_mw == 0 || pwr.max_power_mw > i32::MAX as u32
             || states.last().map(|s| s.pwr_mw) != Some(pwr.max_power_mw)
@@ -1081,18 +1486,25 @@ impl RootV27_2 {
             || !(2..=abi::COMMON26_HW_PERF_ROWS).contains(&states.len())
             || states.windows(2).any(|s| s[1].pwr_mw <= s[0].pwr_mw || s[1].freq_hz <= s[0].freq_hz)
             || pwr.perf_base_pstate == 0 || pwr.perf_base_pstate as usize >= states.len()
-            || core_mask.count_ones() != id.total_active_cores || id.total_active_cores == 0
+            || id.total_active_cores == 0
+            || states.iter().any(|s| s.volt_mv.is_empty() || s.volt_mv.len() > abi::COMMON26_HW_PERF_LANES)
             || (!g13 && cfg.shared3_tab.len() != 16)
             || board.copy_bytes == 0 || board.sgx_size < 0xe14000 {
             return Err(EINVAL);
         }
-        // Alarm sensors: the chip's fast-die selection, also its sensor inventory.
-        let sensors = cfg.fast_sensor_mask[0];
-        if sensors == 0 || sensors >> 32 != 0 || cfg.fast_sensor_mask_alt[0] != sensors {
+        // Alarm sensors: the chip's fast-die selection per die, inside its sensor inventory (the
+        // 13.5 fast_sensor_mask_alt; a selection outside it is refused). The
+        // G13G/G14G layout holds one die of at most 32 sensors.
+        let sensors = cfg.fast_sensor_mask;
+        let inventory = cfg.fast_sensor_mask_alt;
+        if sensors[0] == 0 || (0..2).any(|die| (sensors[die] & !inventory[die]) != 0)
+            || (layout.die1_words.is_none()
+                && ((sensors[1] | inventory[1]) != 0 || ((sensors[0] | inventory[0]) >> 32) != 0)) {
             return Err(EINVAL);
         }
-        // The SRAM voltage of each operating point: published by the loader from the ADT on G14,
-        // or derived from apple,min-sram-microvolt on G13 where the ADT has no perf-states-sram.
+        // The SRAM voltage of each operating point and voltage lane: published by the loader
+        // from the ADT on G14 (one perf-states-sram table per perf-state table, the lanes in
+        // order), or derived from apple,min-sram-microvolt on G13 where the ADT has none.
         let sram_table = Self::sram_table(states.len())?;
         if !g13 && sram_table.is_none() {
             return Err(EINVAL);
@@ -1105,7 +1517,13 @@ impl RootV27_2 {
         let mut alloc = graph.alloc();
         graph.event_manager.sync_initial_stamps();
         let mut boot = BootJob::new(&mut alloc, graph.event_manager.try_get_polled()?,
-                                    graph.kernel_uat(), &graph.dev, cfg)?;
+                                    graph.kernel_uat(), &graph.dev, cfg, layout)?;
+        let kick_masks = layout.wide_core_mask.then(|| g14_v27_2_abi::g14x_kick_masks(board.id_unk18));
+        if kick_masks.is_some_and(|masks| masks.contains(&0)) {
+            dev_err!((*graph.dev).as_ref(), "GPU: no engines in ID register +0x18 ({:#x})\n",
+                     board.id_unk18);
+            return Err(EINVAL);
+        }
         // The 0x60-byte root child and the eight-byte temperature generation occupy
         // consecutive, 64-byte-aligned shared suballocations.
         let extra = alloc.shared.array_empty::<u8>(0x80 + 8)?;
@@ -1142,16 +1560,16 @@ impl RootV27_2 {
         // Hardware data: the 27.2 inline block.
         use fw::initdata::raw::HwDataBG14V27_2 as Hw;
         use crate::m3::m3_mmio_26::{write_record, RECORD_BYTES, TABLE_OFFSET};
-        let mut hardware = alloc.private.array_empty::<u8>(0x2788)?;
+        let mut hardware = alloc.private.array_empty::<u8>(layout.hardware_bytes)?;
         let hw = hardware.as_mut_slice();
-        let mode = |slot: usize| if board.writable & (1 << slot) != 0 { 2 } else { 0 };
+        let mode = |slot: usize| if board.chip.writable & (1 << slot) != 0 { 2 } else { 0 };
         for slot in 0..60 {
             write_record(&mut hw[TABLE_OFFSET + RECORD_BYTES * slot..], 0, 0, 0, 0, 0, mode(slot))
                 .map_err(|_| EINVAL)?;
         }
         let mut register_mappings = KVec::new();
         let mut io_va = IOVA_KERN_MMIO_RANGE.start;
-        for reg in board.registers {
+        for reg in board.chip.registers {
             let physical = match reg.base {
                 RegisterBaseV27_2::Physical(pa) => pa,
                 RegisterBaseV27_2::Sgx(offset) => board.sgx + offset,
@@ -1181,6 +1599,24 @@ impl RootV27_2 {
             }
             register_mappings.push(page, GFP_KERNEL)?;
         }
+        // The Fender SRAM the hardware block names (sgx_sram_ptr), in a mapping of its own,
+        // apart from its register-table slot.
+        if let Some((offset, size)) = layout.sram {
+            if offset + size as u64 > board.sgx_size || ((offset as usize | size) & mmu::UAT_PGMSK) != 0 {
+                return Err(EINVAL);
+            }
+            let page = graph.uat.kernel_vm().map_io(
+                graph.dev.as_ref().as_ref(), io_va, (board.sgx + offset) as usize, size,
+                mmu::PROT_FW_MMIO_RW,
+            )?;
+            if page.translate_offset(0)? != board.sgx + offset
+                || page.translate_offset(size - 1)? != board.sgx + offset + size as u64 - 1 {
+                return Err(EINVAL);
+            }
+            put64(hw, core::mem::offset_of!(Hw, sgx_sram_ptr), page.iova());
+            register_mappings.push(page, GFP_KERNEL)?;
+        }
+        const _: () = assert!(core::mem::offset_of!(Hw, sgx_sram_ptr) == 0xfa0);
         const _: () = assert!(core::mem::offset_of!(Hw, coredump_copy_buffer_size) + 8 <= 0xfc0);
         const _: () = assert!(core::mem::offset_of!(Hw, chip_id) + 16 <= 0xfc0);
         let dump = core::mem::offset_of!(Hw, coredump_copy_buffer_size);
@@ -1194,7 +1630,13 @@ impl RootV27_2 {
             ] {
                 put64(hw, offset, value);
             }
-            for (offset, value) in [(0x10d4, old.gpu_core_id), (0x10d8, old.gpu_rev_id),
+            // T602x B1 parts run the B0 firmware configuration, as the 13.5 G14X data has it.
+            let rev_id = if layout.wide_core_mask && old.gpu_rev_id == hw::GpuRevisionID::B1 as u32 {
+                hw::GpuRevisionID::B0 as u32
+            } else {
+                old.gpu_rev_id
+            };
+            for (offset, value) in [(0x10d4, old.gpu_core_id), (0x10d8, rev_id),
                                     (0x10dc, id.total_active_cores), (0x10e0, old.max_pstate)] {
                 put32(hw, offset, value);
             }
@@ -1241,27 +1683,64 @@ impl RootV27_2 {
             }
             hw[0x26d0..0x2700].fill(0xff);
         } else {
+            // G14G offsets, mapped to the family's block.
+            let at = |offset: usize| layout.hardware_at(offset).ok_or(EINVAL);
             // Inline words the stock host producer fixes for a gpu,t8112 node without model-slow.
-            for (offset, value) in [(0xfc8u32, 0u32), (0xfd8, 1), (0xfec, 24000), (0xff0, 1),
+            for (offset, value) in [(0xfc8usize, 0u32), (0xfd8, 1), (0xfec, 24000), (0xff0, 1),
                                     (0xffc, 1), (0x2724, 1), (0x2754, 1),
                                     (0xfc4, 1), (0xfdc, 1), (0xfe0, 0), (0x1028, 0),
                                     (0x109c, 0), (0x1064, 0), (0x2728, 0)] {
-                put32(hw, offset as usize, value);
+                put32(hw, at(offset)?, value);
             }
             // Per-engine kick masks. The firmware gives an engine a kick slot only for bits set
-            // here, so an engine whose mask is left zero is never scheduled. The tiler takes one
-            // bit per cluster; the fragment and compute engines take one bit per configured core.
-            let low_bits = |n: u32| if n < 32 { (1u32 << n) - 1 } else { u32::MAX };
-            put32(hw, 0x2668, low_bits(id.num_clusters));
-            for offset in [0x266c, 0x2670] {
-                put32(hw, offset, low_bits(id.total_active_cores));
+            // here, so an engine whose mask is left zero is never scheduled. On G14G the tiler
+            // takes one bit per cluster and the fragment and compute engines one bit per
+            // configured core; on G14X the engine counts come from ID +0x18.
+            let masks = kick_masks.unwrap_or([
+                g14_v27_2_abi::engine_mask(id.num_clusters),
+                g14_v27_2_abi::engine_mask(id.total_active_cores),
+                g14_v27_2_abi::engine_mask(id.total_active_cores),
+            ]);
+            for (offset, mask) in [0x2668, 0x266c, 0x2670].into_iter().zip(masks) {
+                put32(hw, at(offset)?, mask);
             }
-            // Firmware-managed operating points, CRE and event-assisted operating-point completion.
-            for offset in [0xfc0, 0x26b8, 0x1054] {
-                put32(hw, offset, 1);
+            // Firmware-managed operating points and CRE, and event-assisted operating-point
+            // completion where the family enables it.
+            for offset in [0xfc0, 0x26b8] {
+                put32(hw, at(offset)?, 1);
             }
-            put64(hw, 0x267c, u64::from(*core_mask));
-            put32(hw, 0x2684, id.total_active_cores);
+            // Event-assisted operating-point completion, set only where the family sets it
+            // (`Layout::assisted_completion`): the 13.5 word copied to +0x1054 (unk_4f4, 1) would
+            // otherwise turn it on. Set, the firmware takes its host-assisted power-up path
+            // (SGX +0x5958 and the GPC host interrupt enables), which G14X leaves off.
+            put32(hw, at(0x1054)?, u32::from(layout.assisted_completion));
+            for &(offset, value) in layout.hardware_words {
+                put32(hw, offset, value);
+            }
+            // The CS and AFR operating points, for GPUs with those clock domains. The firmware
+            // caps its first operating-point request at the CS table's cap: left zero, it asks
+            // for none and the clusters never power up.
+            if let Some(csafr) = pwr.csafr.as_ref() {
+                for (table, states) in [(g14_v27_2_abi::AUX_PSTATES_CS, &csafr.perf_states_cs),
+                                        (g14_v27_2_abi::AUX_PSTATES_AFR, &csafr.perf_states_afr)] {
+                    put_aux_pstates(hw, at(table)?, states, csafr.min_sram_microvolt)?;
+                }
+            }
+            // The memory caches the MCW uses: the firmware programs MCW +0x8 from this word
+            // when it powers the GPU up, so a zero leaves the MCW without memory caches.
+            if let Some(mask) = board.chip.active_mccs {
+                put64(hw, at(0x10a8)?, mask);
+            }
+            // The core mask at +0x267c: G14G one cluster's 64-bit mask, G14X the 128-bit
+            // CORE_MASKS_G14X value. The active core count follows it.
+            match wide_mask.filter(|_| layout.wide_core_mask) {
+                Some(mask) => {
+                    put64(hw, 0x267c, mask as u64);
+                    put64(hw, 0x2684, (mask >> 64) as u64);
+                }
+                None => put64(hw, 0x267c, u64::from(core_masks[0])),
+            }
+            put32(hw, at(0x2684)?, id.total_active_cores);
         }
         // Operating points, in the 13.5 HwDataB order the 27.2 block keeps: power above the
         // lowest state and frequency above the base state as f32 percentages, MHz, the per-lane
@@ -1282,27 +1761,38 @@ impl RootV27_2 {
             let relative = crate::float::F32::from(state.freq_hz - base_hz) * crate::f32!(100.0) / span;
             put32(hw, abi::COMMON26_HW_PERF_RELATIVE_B + 4 * i, relative.to_bits());
         }
+        // Voltage lanes: one per DT voltage (one per perf-state table: T6020 has two rails),
+        // the lanes past them repeating the first, as the 13.5 initdata.rs fills them.
         for (i, state) in states.iter().enumerate() {
-            let [mv] = state.volt_mv.as_slice() else { return Err(EINVAL); };
-            let sram_mv = if let Some(table) = sram_table.as_ref() {
-                let (freq, voltage) = table[i * 8..i * 8 + 8].split_at(4);
-                let value = u32::from_le_bytes(voltage.try_into().map_err(|_| EINVAL)?);
-                if u32::from_le_bytes(freq.try_into().map_err(|_| EINVAL)?) != state.freq_hz || value < *mv || value == 0 {
-                    return Err(EINVAL);
+            let rails = state.volt_mv.as_slice();
+            let sram = |rail: usize| -> Result<u32> {
+                let mv = rails[rail];
+                match sram_table.as_ref() {
+                    Some((table, tables)) if rail < *tables => {
+                        let at = (rail * states.len() + i) * 8;
+                        let (freq, voltage) = table.get(at..at + 8).ok_or(EINVAL)?.split_at(4);
+                        let value = u32::from_le_bytes(voltage.try_into().map_err(|_| EINVAL)?);
+                        if u32::from_le_bytes(freq.try_into().map_err(|_| EINVAL)?) != state.freq_hz
+                            || value < mv || value == 0 {
+                            return Err(EINVAL);
+                        }
+                        Ok(value)
+                    }
+                    // A rail without its own table: the 13.5 rule.
+                    Some(_) if min_sram_mv == 0 => Err(EINVAL),
+                    _ => Ok(mv.max(min_sram_mv)),
                 }
-                value
-            } else {
-                (*mv).max(min_sram_mv)
             };
             let mhz = state.freq_hz / 1_000_000;
             put32(hw, abi::COMMON26_HW_PERF_FREQUENCY + i * 4, mhz);
             put32(hw, abi::COMMON26_HW_PERF_SCALE + i * 4, cfg.sram_k.to_bits());
             let sram_lanes = if g13 { 1 } else { abi::COMMON26_HW_PERF_LANES };
             for lane in 0..abi::COMMON26_HW_PERF_LANES {
+                let rail = if lane < rails.len() { lane } else { 0 };
                 let row = i * abi::COMMON26_HW_PERF_ROW_STRIDE + lane * 4;
-                put32(hw, abi::COMMON26_HW_PERF_CORE_VOLTAGE + row, *mv);
+                put32(hw, abi::COMMON26_HW_PERF_CORE_VOLTAGE + row, rails[rail]);
                 if lane < sram_lanes {
-                    put32(hw, abi::COMMON26_HW_PERF_SRAM_VOLTAGE + row, sram_mv);
+                    put32(hw, abi::COMMON26_HW_PERF_SRAM_VOLTAGE + row, sram(rail)?);
                 }
             }
         }
@@ -1313,16 +1803,20 @@ impl RootV27_2 {
         put64(bytes, 0, hardware.gpu_va().get());
         channels.push(hardware, GFP_KERNEL)?;
 
-        // The directory's other records; +0x485 is the power controller.
+        // The directory's other records; the last is the power controller (G14G +0x485).
         let mut owners = KVec::new();
         let mut controller = None;
         let mut compute_state = 0;
+        let mut compute_record = None;
+        let mut render_records = [None; 3];
         let mut render_states = [0; 2];
-        for (offset, size) in [(0x10, 0x88), (0x254, 0x678), (0x25c, 0x760),
-                               (0x264, 0x6d0), (0x26c, 0x60), (0x485, 0x6c48)] {
+        let mut records = KVec::new();
+        records.extend_from_slice(&layout.records, GFP_KERNEL)?;
+        records.push((layout.controller_pointer, layout.controller_bytes), GFP_KERNEL)?;
+        for (offset, size) in records {
             let mut owner = alloc.private.array_empty::<u8>(size)?;
-            if offset == 0x485 {
-                Self::controller(owner.as_mut_slice(), graph, &extra, sensors)?;
+            if offset == layout.controller_pointer {
+                Self::controller(owner.as_mut_slice(), graph, &extra, layout)?;
             }
             let address = owner.gpu_va().get();
             put64(bytes, offset, address);
@@ -1335,28 +1829,61 @@ impl RootV27_2 {
                 // The compute engine state the start and finish records name.
                 compute_state = address;
             }
-            if offset == 0x485 {
+            if offset == layout.controller_pointer {
                 controller = Some(owner);
             } else {
+                if offset == 0x264 {
+                    compute_record = Some(owners.len());
+                }
+                for (index, record) in [0x254, 0x25c, 0x26c].into_iter().enumerate() {
+                    if offset == record {
+                        render_records[index] = Some(owners.len());
+                    }
+                }
                 owners.push(owner, GFP_KERNEL)?;
             }
         }
         let controller = controller.ok_or(EINVAL)?;
-        let ids = alloc.private.array_empty::<u8>(0x134c)?;
-        for (slot, offset) in [(0x2c8, 0), (0x2d0, 0x1000), (0x2d8, 0x1300)] {
-            put64(bytes, slot, ids.gpu_va().get() + offset);
+        let compute_record = compute_record.ok_or(EINVAL)?;
+        let render_records = [render_records[0].ok_or(EINVAL)?, render_records[1].ok_or(EINVAL)?,
+                              render_records[2].ok_or(EINVAL)?];
+        let ids = alloc.private.array_empty::<u8>(layout.ids_bytes)?;
+        put64(bytes, 0x2c8, ids.gpu_va().get());
+        if layout.pb_descriptor {
+            // The parameter-buffer descriptor page ([`g14_v27_2_abi::Layout::pb_descriptor`]):
+            // one zeroed GPU page that the GPU reads and writes and the firmware names, at one
+            // address for both.
+            let page = alloc.gpu.alloc_generic::<u8>(mmu::UAT_PGSZ, mmu::UAT_PGSZ, None)?;
+            let descriptor = fw::types::GpuArray::empty(page, mmu::UAT_PGSZ)?;
+            crate::pgtable::clean_poc(descriptor.as_slice().as_ptr(), descriptor.len());
+            for slot in [0x2d0, 0x2d8] {
+                put64(bytes, slot, descriptor.gpu_va().get());
+            }
+            owners.push(descriptor, GFP_KERNEL)?;
+        } else {
+            for (slot, offset) in [(0x2d0, 0x1000), (0x2d8, 0x1300)] {
+                put64(bytes, slot, ids.gpu_va().get() + offset);
+            }
         }
         owners.push(ids, GFP_KERNEL)?;
         let low = base.buffer_mgr_ctl_low_mapping.as_ref().ok_or(EINVAL)?;
         let high = base.buffer_mgr_ctl_high_mapping.as_ref().ok_or(EINVAL)?;
         if low.translate_offset(0)? != high.translate_offset(0)? { return Err(EINVAL); }
+        // The legacy graph zeroed this shared backing through a CPU-cached GEM mapping.
+        // Both directory aliases must see those zeros before the parameter manager starts.
+        let buffer_control = base.buffer_mgr_ctl.gem.vmap::<0>()?;
+        crate::pgtable::clean_poc(buffer_control.addr.cast(), base.buffer_mgr_ctl.size());
         put64(bytes, 0x2e0, low.iova());
         put64(bytes, 0x2e8, high.iova());
-        bytes[0x3e4] = 0xff;
-        let payload = alloc.shared.array_empty::<u8>(
+        bytes[layout.directory_marker] = 0xff;
+        // Firmware log records reach the log rings only while +0x250 is set
+        // (`Layout::firmware_log`).
+        if layout.firmware_log {
+            put32(bytes, 0x250, 1);
+        }
+        let log_payloads = alloc.shared.array_empty::<u8>(
             directory26::LOG_THREADS * RING_RECORDS as usize * directory26::LOG_PAYLOAD_BYTES)?;
-        put64(bytes, 0x200, payload.gpu_va().get());
-        owners.push(payload, GFP_KERNEL)?;
+        put64(bytes, 0x200, log_payloads.gpu_va().get());
         crate::pgtable::clean_poc(bytes.as_ptr(), bytes.len());
 
         let status = alloc.shared.array_empty::<u8>(0x20)?;
@@ -1364,25 +1891,27 @@ impl RootV27_2 {
             let page = alloc.shared_ro.alloc_generic::<u8>(mmu::UAT_PGSZ, mmu::UAT_PGSZ, None)?;
             fw::types::GpuArray::empty(page, mmu::UAT_PGSZ)?
         };
-        let mut globals = alloc.shared_ro.array_empty::<u8>(g14_v27_2_abi::GLOBALS_BYTES)?;
+        let mut globals = alloc.shared_ro.array_empty::<u8>(layout.globals_bytes)?;
         {
             let data = globals.as_mut_slice();
-            for (offset, value) in [(0x58, 0xffffu16), (0x5a, 0x28), (0x5c, 0xffff)] {
+            let at = |offset: usize| layout.globals_at(offset).ok_or(EINVAL);
+            // The 13.5 GlobalsSub unk_54/unk_56/unk_58 (0xffff on T8103 and T8112).
+            for (offset, value) in [(0x58, cfg.global_unk_54), (0x5a, 0x28), (0x5c, 0xffff)] {
+                let offset = at(offset)?;
                 data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
             }
-            put32(data, 0x6e, 1);
+            put32(data, at(0x6e)?, 1);
             let ceiling = pwr.perf_max_pstate * 100;
             if g13 {
                 for (at, value) in [
-                    (0x24, 3000u32), (0x30, 1), (0x38, 1), (0x40, 120),
-                    (0x60, 0x1_0000), (0x64, 0x1_0000), (0x68, 0x3_0000), (0x78, 1),
+                    (0x30, 1u32), (0x38, 1), (0x40, 120),
+                    (0x60, 0x1_0000), (0x64, 0x1_0000), (0x68, 0x3_0000),
                     (0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling), (0x98, ceiling),
                     (0x128, u32::MAX), (0x18c, 0xffff), (0x1b4, 0x800), (0x1b8, 0x1555),
                     (0x1d0, u32::MAX), (0x1e8, u32::MAX), (0x6bc, 0xc0_0007),
                     (0x7ec, 1), (0x7f0, 1), (0x7f4, 100), (0x7f8, 100),
-                    (0x990, 400_000), (0x998, 40), (0x99c, 10), (0x9a0, 250), (0x9a4, 1),
-                    (0x9b8, 2), (0x9bc, 40), (0x9c0, 5), (0x9c8, 40), (0x9cc, 50),
-                    (0x9d0, 1), (0x9d8, 50), (0xe08, 250), (0xe28, 3), (0xe2c, 1),
+                    (0x990, 400_000), (0x9a4, 1), (0x9d0, 1), (0x9d8, 50),
+                    (0xe08, 250), (0xe2c, 1),
                 ] {
                     put32(data, at, value);
                 }
@@ -1390,40 +1919,60 @@ impl RootV27_2 {
                 data[0x1bc..0x1d0].fill(0xff);
                 data[0x1dc..0x1e8].fill(0xff);
             } else {
-                for (at, value) in [(0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling), (0x98, ceiling)] {
-                    put32(data, at, value);
+                for (offset, value) in [(0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling),
+                                        (0x98, ceiling)] {
+                    put32(data, at(offset)?, value);
                 }
                 // The shared power tables the 13.5 InitData built from the chip configuration and
                 // the DT operating points (the G14 curves scale with each state's frequency and
-                // voltage). Left zero, the firmware runs the upper states without them.
-                base.hwdata_a.with(|a, _| {
-                    put_shared1(data, GLOBALS_SHARED1, &a.hws1);
-                    put_shared2(data, GLOBALS_SHARED2, &a.hws2);
-                });
-                // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
-                for (at, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
-                    put32(data, at, value);
+                // voltage). Left zero, the firmware runs the upper states without them; G14X
+                // keeps them in the controller's DPE peak-power configuration, below.
+                if layout.globals_shared_tables {
+                    base.hwdata_a.with(|a, _| {
+                        put_shared1(data, GLOBALS_SHARED1, &a.hws1);
+                        put_shared2(data, GLOBALS_SHARED2, &a.hws2);
+                    });
+                }
+                // The DPE peak-power configuration the controller holds, mirrored from its
+                // byte 4 on (`Layout::dpe_ppt`).
+                if let Some((_, mirror)) = layout.dpe_ppt {
+                    let image = Self::dpe_ppt(base)?;
+                    data.get_mut(mirror + g14_v27_2_abi::DPE_PPT_SHARED1..mirror + image.len())
+                        .ok_or(EINVAL)?
+                        .copy_from_slice(&image[g14_v27_2_abi::DPE_PPT_SHARED1..]);
+                }
+                // The fabric performance-state monitor's tunables, from the chip's table.
+                if let (Some(at), Some(table)) = (layout.fwutil_tunables, cfg.global_tab) {
+                    let tunables = g14_v27_2_abi::fwutil_tunables(table).ok_or(EINVAL)?;
+                    data.get_mut(at..at + tunables.len()).ok_or(EINVAL)?.copy_from_slice(&tunables);
+                }
+            }
+            // The firmware's progress checks and compute watchdog, as M3 and M4 27.2 set them.
+            // Shared across G13 and G14 so G13 keeps the same 100-poll TA interval (0x99c).
+            // A word without a known place in the family's Globals stays zero.
+            for (offset, value) in g14_v27_2_abi::GLOBALS_PROGRESS {
+                if let Some(offset) = layout.globals_at(offset) {
+                    put32(data, offset, value);
                 }
             }
             crate::pgtable::clean_poc(data.as_ptr(), data.len());
         }
-        let mut control = alloc.shared.array_empty::<u8>(0xe850)?;
+        let mut control = alloc.shared.array_empty::<u8>(layout.control_bytes)?;
         {
             // One shared backing: 0x20 bytes of indices, followed at +0x40 by 256 cache-flush
             // requests. An empty ring still needs both VAs.
             let flush = alloc.shared.array_empty::<u8>(0x40 + 256 * 0x18)?;
             let state = flush.gpu_va().get();
-            directory26::write_flush_ring(control.as_mut_slice(), 0x4be0, state, state + 0x40)
-                .map_err(|_| EINVAL)?;
+            directory26::write_flush_ring(control.as_mut_slice(), layout.flush_ring, state,
+                                          state + 0x40).map_err(|_| EINVAL)?;
             // Request command-handler installation during powered initialization.
-            put32(control.as_mut_slice(), 0x4c24, 1);
+            put32(control.as_mut_slice(), layout.install_request, 1);
             owners.push(flush, GFP_KERNEL)?;
         }
-        // The firmware window mirrors only the kernel page tables that exist when it is
-        // installed. Keep one allocation of the GPU read-write range alive from here, so the
-        // tables that later hold the parameter-buffer lists are already visible to the firmware.
+        // Keep one allocation of the GPU read-write range alive from boot so its first L2
+        // table is present in the initial mirror; subsequent L2 tables are mirrored dynamically.
         owners.push(alloc.gpu.array_empty::<u8>(0x4000)?, GFP_KERNEL)?;
-        let mut power = alloc.shared.array_empty::<u8>(0x6a0)?;
+        let mut power = alloc.shared.array_empty::<u8>(g14_v27_2_abi::POWER_RECORD_BYTES)?;
         {
             let data = power.as_mut_slice();
             if g13 {
@@ -1478,6 +2027,7 @@ impl RootV27_2 {
                 let initial = controller.as_slice();
                 for (dst, src) in [(0xc8, 0x22d4), (0xcc, 0x2280), (0xd0, 0x2284),
                                    (0xd4, 0x22cc), (0xd8, 0x22b4), (0xdc, 0x22a4)] {
+                    let src = layout.controller_at(src).ok_or(EINVAL)?;
                     data[dst..dst + 4].copy_from_slice(&initial[src..src + 4]);
                 }
             }
@@ -1485,23 +2035,25 @@ impl RootV27_2 {
         }
 
         let render_queues = [
-            DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP)?,
-            DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP)?,
+            DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP, layout)?,
+            DmQueue::new(&mut alloc, graph.event_manager.try_get_polled()?, RENDER_GROUP, layout)?,
         ];
-        boot.encode(&boot.info(compute_state));
+        boot.encode(&boot.info(compute_state))?;
         let (page_size, page_bits, levels, descriptors) = graph.initdata.with(|r, _|
             (r.uat_page_size, r.uat_page_bits, r.uat_num_levels, r.uat_level_info));
         let root = alloc.shared_ro.alloc_generic::<Self>(mmu::UAT_PGSZ, mmu::UAT_PGSZ, None)?;
         core::mem::drop(alloc);
         let root = fw::types::GpuObject::<Self>::new_init_prealloc(root,
             |_| try_init!(Self {
-                graph: graph.clone(), boot, compute_state, render_states, render_queues, channels, _owners: owners,
-                _register_mappings: register_mappings, _controller: controller, _directory: directory,
-                boot_page, globals, status, control, power, extra,
+                graph: graph.clone(), layout, boot, compute_state, compute_record, render_records,
+                render_states,
+                render_queues, channels, _owners: owners,
+                _register_mappings: register_mappings, controller, _directory: directory,
+                boot_page, globals, status, control, power, extra, log_payloads,
             }),
             |owners, _| {
                 try_init!(fw::initdata::raw::InitDataG14V27_2 {
-                    ver_info: fw::types::Array::new(core::array::from_fn(|i| (FIRMWARE_WORD >> (16 * i)) as u16)),
+                    ver_info: fw::types::Array::new(core::array::from_fn(|i| (layout.firmware_word >> (16 * i)) as u16)),
                     unk_buf: owners.boot_page.gpu_pointer(),
                     unk_8: 0,
                     unk_c: 0,
@@ -1522,12 +2074,22 @@ impl RootV27_2 {
             },
         )?;
         root.with(|r, _| crate::pgtable::clean_poc(core::ptr::from_ref(r).cast(), core::mem::size_of_val(r)));
+        // Publish all initialized and zero-filled children before the coprocessor starts.
+        // Cleaning only the root pointers leaves dirty CPU lines hiding their contents.
+        for owner in [&root.control, &root.status, &root.boot_page, &root.extra] {
+            crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
+        }
+        for owner in Iterator::chain(root.channels.iter(), root._owners.iter()) {
+            crate::pgtable::clean_poc(owner.as_slice().as_ptr(), owner.as_slice().len());
+        }
+        crate::pgtable::poc_barrier();
         Ok(root)
     }
 
     /// The loader's `adt-perf-states-sram` table under `/chosen/aurora-gpu-resources/sgx`
-    /// (frequency and SRAM millivolts per state), if present.
-    fn sram_table(states: usize) -> Result<Option<KVec<u8>>> {
+    /// (frequency and SRAM millivolts per state), if present, and how many perf-state tables it
+    /// holds: the ADT carries one per voltage rail back to back (T6020: two).
+    fn sram_table(states: usize) -> Result<Option<(KVec<u8>, usize)>> {
         let chosen = kernel::of::chosen().ok_or(ENODEV)?;
         let is = |name: Option<KVec<u8>>, want: &[u8]| {
             name.as_deref().is_some_and(|n| n.strip_suffix(b"\0").unwrap_or(n) == want)
@@ -1539,18 +2101,94 @@ impl RootV27_2 {
                     let Some(table) = child.get_opt_property::<KVec<u8>>(c"adt-perf-states-sram")? else {
                         return Ok(None);
                     };
-                    if table.len() != states * 8 { return Err(EINVAL); }
-                    return Ok(Some(table));
+                    let row = states * 8;
+                    if table.is_empty() || table.len() % row != 0
+                        || table.len() / row > abi::COMMON26_HW_PERF_LANES {
+                        return Err(EINVAL);
+                    }
+                    let tables = table.len() / row;
+                    return Ok(Some((table, tables)));
                 }
             }
         }
         Ok(None)
     }
 
-    /// The power and thermal controller (directory +0x485): the 13.5 calibrated values of the
-    /// hardware data A, moved to the 27.2 layout.
+    /// The DPE peak-power configuration ([`g14_v27_2_abi::DPE_PPT_BYTES`]): a zero word, then the
+    /// 13.5 hardware data A's HwDataShared1, the DC-condition budgets (half of each curve-2 Imax
+    /// budget, as the 13.5 G14X data fills unk_hws2) and HwDataShared2, all built from the chip
+    /// configuration and the DT operating points.
+    fn dpe_ppt(base: &fw::initdata::RuntimePointersG14V13_5) -> Result<KVec<u8>> {
+        use g14_v27_2_abi::{dpe_dc_cond_budgets, DPE_PPT_DC_BUDGETS, DPE_PPT_SHARED1, DPE_PPT_SHARED2};
+        let mut image = KVec::from_elem(0u8, g14_v27_2_abi::DPE_PPT_BYTES, GFP_KERNEL)?;
+        base.hwdata_a.with(|a, _| {
+            put_shared1(&mut image, DPE_PPT_SHARED1, &a.hws1);
+            let budgets = dpe_dc_cond_budgets(&(*a.hws2.g14.curve2.t1)[..]);
+            for (i, budget) in budgets.iter().enumerate() {
+                let at = DPE_PPT_DC_BUDGETS + 2 * i;
+                image[at..at + 2].copy_from_slice(&budget.to_le_bytes());
+            }
+            put_shared2(&mut image, DPE_PPT_SHARED2, &a.hws2);
+        });
+        Ok(image)
+    }
+
+    /// The power and thermal controller (directory +0x485 on G14G): the 13.5 calibrated values
+    /// of the hardware data A, moved to the 27.2 layout.
     fn controller(policy: &mut [u8], graph: &GpuManagerG14V13_5, extra: &fw::types::GpuArray<u8>,
-                  sensors: u64) -> Result {
+                  layout: &g14_v27_2_abi::Layout) -> Result {
+        let cfg = graph.cfg;
+        let (sensors, inventory) = (cfg.fast_sensor_mask, cfg.fast_sensor_mask_alt);
+        if policy.len() != layout.controller_bytes {
+            return Err(EINVAL);
+        }
+        // The controller is written in the G14G layout and moved to the family's: every word
+        // the G14G writer sets lies in a run the layout maps.
+        let mut g14g = KVec::from_elem(0u8, CONTROLLER_BYTES, GFP_KERNEL)?;
+        Self::controller_g14g(&mut g14g, graph, extra, sensors[0], inventory[0])?;
+        for run in layout.controller {
+            let to = run.start + run.delta..run.end + run.delta;
+            policy.get_mut(to).ok_or(EINVAL)?
+                .copy_from_slice(g14g.get(run.start..run.end).ok_or(EINVAL)?);
+        }
+        // The DPE peak-power configuration the firmware programs the GPU's DPE from at every
+        // power-up, where the family's controller holds it.
+        if let Some((at, _)) = layout.dpe_ppt {
+            let image = Self::dpe_ppt(&graph.initdata.runtime_pointers)?;
+            policy.get_mut(at..at + image.len()).ok_or(EINVAL)?.copy_from_slice(&image);
+        }
+        // Per-sensor corrections from the chip's coefficient tables (13.5 unk_coef_a/unk_coef_b,
+        // one row per cluster), indexed by fast-die sensor id (die 1 from 64). G13 carries no
+        // per-sensor coefficient tables; on chips that do, a sensor without a coefficient refuses.
+        let (coef_a, coef_b) = (cfg.unk_coef_a, cfg.unk_coef_b);
+        if !coef_a.is_empty() && !coef_b.is_empty() {
+            let [a1, a2, b1, b2] = layout.coefficients;
+            for (at, coef) in [(a1, coef_a), (a2, coef_a), (b1, coef_b), (b2, coef_b)] {
+                for sid in 0..layout.sensor_entries.min(128) {
+                    if sensors[sid / 64] & (1u64 << (sid % 64)) == 0 {
+                        continue;
+                    }
+                    let value = g14_v27_2_abi::sensor_coefficient(coef, sid).ok_or(EINVAL)?;
+                    put32(policy, at + 4 * sid, value.to_bits());
+                }
+            }
+        } else if cfg.gpu_gen != hw::GpuGen::G13 {
+            return Err(EINVAL);
+        }
+        // The second die's fast-die mask, alarm mask and sensor inventory.
+        if let Some([mask, alarm, present]) = layout.die1_words {
+            put64(policy, mask, sensors[1]);
+            put64(policy, alarm, sensors[1]);
+            put64(policy, present, inventory[1]);
+        }
+        crate::pgtable::clean_poc(policy.as_ptr(), policy.len());
+        Ok(())
+    }
+
+    /// The controller in the G14G layout: `sensors` is the fast-die sensor selection,
+    /// `inventory` the chip's sensor inventory (the 13.5 fast_sensor_mask_alt).
+    fn controller_g14g(policy: &mut [u8], graph: &GpuManagerG14V13_5, extra: &fw::types::GpuArray<u8>,
+                       sensors: u64, inventory: u64) -> Result {
         let pwr = &graph.dyncfg.pwr;
         let cfg = graph.cfg;
         let base = &graph.initdata.runtime_pointers;
@@ -1564,7 +2202,7 @@ impl RootV27_2 {
         }
         put64(policy, 0x3b98, generation);
         // Secure metrology sensor set, and the fast-die release temperature, mask and gains.
-        put64(policy, 0x3ba0, sensors);
+        put64(policy, 0x3ba0, inventory);
         let (release, mask, integral, proportional) = base.hwdata_a.with(|old, _|
             (old.fast_die0_release_temp_cc, old.fast_die0_sensor_mask.0,
              old.fast_die0_ki_dt.to_bits(), old.fast_die0_kp.to_bits()));
@@ -1586,26 +2224,12 @@ impl RootV27_2 {
                             (0x2f34, ALARM_ENABLE)] {
             put32(policy, at, value);
         }
-        // Per-sensor corrections from the chip's coefficient tables (13.5 unk_coef_a/unk_coef_b),
-        // indexed from the first fast-die sensor id. G13 carries no per-sensor coefficient tables;
-        // on chips that do, a sensor without a coefficient refuses.
-        const FIRST_SENSOR: usize = 7;
-        if let (Some(coef_a), Some(coef_b)) = (cfg.unk_coef_a.first(), cfg.unk_coef_b.first()) {
-            for (at, coef) in [(0x2320, coef_a), (0x2420, coef_a), (0x2f38, coef_b), (0x3038, coef_b)] {
-                for sid in (0..64usize).filter(|sid| sensors & (1u64 << sid) != 0) {
-                    let value = sid.checked_sub(FIRST_SENSOR).and_then(|index| coef.get(index))
-                        .ok_or(EINVAL)?;
-                    put32(policy, at + 4 * sid, value.to_bits());
-                }
-            }
-        } else if cfg.gpu_gen != hw::GpuGen::G13 {
-            return Err(EINVAL);
-        }
+        // The per-sensor coefficient tables are written by `controller`, in the family's layout.
         put64(policy, 0x2f28, sensors);
         put32(policy, 0x3ba8, 1);
-        for (word, value) in policy[0x62b8..0x62f8].chunks_exact_mut(4).zip(cfg.shared3_tab) {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
+        // Keep the controller's per-state table and the words that control its use
+        // together, as in the power record.
+        base.hwdata_a.with(|a, _| put_shared3(policy, CONTROLLER_SHARED3, &a.hws3));
         // Warm-restart operands: base operating point and wake flags.
         for (at, value) in [
             (0x9c, 1),
@@ -1663,7 +2287,9 @@ impl RootV27_2 {
             (0xad8, samples), (0x2200, a.unk_6fc.to_bits()),
             (0xa48, max_state),
             (0xb38, a.perf_tgt_utilization), (0xb40, a.perf_boost_min_util),
-            (0xb44, a.perf_boost_ce_step), (0xb58, a.perf_filter_drop_threshold),
+            (0xb44, a.perf_boost_ce_step), (0xb48, a.perf_reset_iters),
+            (0xb4c, 1), (0xb50, a.unk_774), (0xb54, a.unk_778),
+            (0xb58, a.perf_filter_drop_threshold),
             (0xb5c, a.perf_filter_a_neg.to_bits()), (0xb60, a.perf_filter_a2_neg.to_bits()),
             (0xb64, a.perf_filter_a.to_bits()), (0xb68, a.perf_filter_a2.to_bits()),
             (0xb74, a.perf_integral_min_clamp.to_bits()), (0xb78, a.unk_79c.to_bits()),
@@ -1703,7 +2329,6 @@ impl RootV27_2 {
             put32(policy, at, value);
         }
         put64(policy, 0xae0, u64::from(samples) * u64::from(pwr.pwr_sample_period_aic_clks));
-        crate::pgtable::clean_poc(policy.as_ptr(), policy.len());
         Ok(())
     }
 }

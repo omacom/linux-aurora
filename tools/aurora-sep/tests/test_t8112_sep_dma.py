@@ -270,7 +270,10 @@ int main(int argc, char **argv)
                                     check=True, capture_output=True, text=True).stdout.split()
         self.assertIn("spi-cpha", properties)
         self.assertNotIn("spi-cpol", properties)
-        self.assertNotIn("interrupts", properties)
+        self.assertEqual([int(value, 16) for value in self.prop(dtb, sensor, "interrupt-parent")],
+                         [gpio])
+        self.assertEqual([int(value, 16) for value in self.prop(dtb, sensor, "interrupts")],
+                         [177, 1])
         self.assertNotIn("interrupts-extended", properties)
         bus_properties = subprocess.run(["fdtget", "-p", str(dtb), bus],
                                         check=True, capture_output=True, text=True).stdout.split()

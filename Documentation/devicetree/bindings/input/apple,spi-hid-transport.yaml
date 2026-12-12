@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/apple,spi-hid-transport.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SPI HID transport
+
+maintainers:
+  - Ryan Murray <ryan@aurorasilicon.org>
+
+description: |
+  Apple M1-generation laptops connect their built-in keyboard and trackpad
+  over an SPI HID transport controller. The host resets and powers the
+  controller through an enable GPIO and handles packets on a dedicated
+  interrupt line.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: apple,spi-hid-transport
+
+  reg:
+    maxItems: 1
+
+  spien-gpios:
+    maxItems: 1
+    description: Enable and reset line for the SPI HID controller.
+
+  interrupts:
+    maxItems: 1
+    description: Interrupt line asserted by the SPI HID controller.
+
+required:
+  - compatible
+  - reg
+  - spien-gpios
+  - interrupts
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        hid-transport@0 {
+            compatible = "apple,spi-hid-transport";
+            reg = <0>;
+            spi-max-frequency = <8000000>;
+            spi-cs-setup-delay-ns = <65000>;
+            spi-cs-hold-delay-ns = <65000>;
+            spi-cs-inactive-delay-ns = <250000>;
+            spien-gpios = <&pinctrl_ap 195 0>;
+            interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+        };
+    };

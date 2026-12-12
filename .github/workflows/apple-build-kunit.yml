@@ -1,23 +1,41 @@
 name: Apple build and KUnit
 
 # Compiles every Apple driver directory with the configuration a Mac runs
-# (arm64 defconfig plus asahi.config, LLVM=1 and Rust), and runs each Apple
-# KUnit suite on arm64 QEMU. The suites use synthetic devices and stubbed
-# firmware, so no Apple hardware is needed. Suites that have their own
-# workflow are not repeated here: sep.kunitconfig (sep-source.yml),
-# mt7932.kunitconfig (mt7932-kunit.yml), display.kunitconfig
-# (apple-drm-kunit.yml) and .kunitconfig.pmgr-pwrstate
-# (pmgr-pwrstate-kunit.yml).
+# (arm64 defconfig plus asahi.config, LLVM=1 and Rust), and runs the Apple
+# KUnit suites on arm64 QEMU. The suites use synthetic devices and stubbed
+# firmware, so no Apple hardware is needed. scripts/ci/apple-kunit.py holds
+# the suite table. A pull request runs the suites its files touch (shared
+# headers and build files: a two-suite smoke set), up to four per job in one
+# build dir. Pushes, dispatches and PRs labelled kunit-full run every suite,
+# one job each (the merge train adds kunit-full and reads those job names).
 
 on:
   pull_request:
     branches: [main, integration/aurora, aurora-wip]
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
+      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
@@ -37,6 +55,68 @@ on:
       - 'tools/testing/selftests/drivers/ane/**'
       - '**/Kconfig*'
       - '**/Makefile'
+      - 'drivers/net/wireless/mediatek/mt7932/**'
+      - 'drivers/pmdomain/apple/**'
+      - 'net/wireless/**'
+      - 'sound/core/control.c'
+      - 'sound/soc/apple/**'
+      - 'tools/aurora-bindgen/**'
+      - 'tools/testing/kunit/**'
+      - 'scripts/ci/apple-kunit.py'
+      - '.github/workflows/apple-build-kunit.yml'
+  pull_request_target:
+    branches: [main, integration/aurora, aurora-wip]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'arch/arm64/configs/**'
+      - 'drivers/accel/ane/**'
+      - 'drivers/dma/apple-sio*'
+      - 'drivers/gpu/drm/apple/**'
+      - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
+      - 'drivers/iommu/**'
+      - 'drivers/media/platform/apple/**'
+      - 'drivers/mfd/**'
+      - 'drivers/net/wireless/apple/**'
+      - 'drivers/nvme/host/**'
+      - 'drivers/nvmem/**'
+      - 'drivers/pci/controller/**'
+      - 'drivers/power/**'
+      - 'drivers/soc/apple/**'
+      - 'drivers/thunderbolt/**'
+      - 'fs/splice.c'
+      - 'include/**'
+      - 'kernel/sys.c'
+      - 'mm/**'
+      - 'rust/**'
+      - 'security/keys/**'
+      - 'tools/testing/selftests/drivers/ane/**'
+      - '**/Kconfig*'
+      - '**/Makefile'
+      - 'drivers/net/wireless/mediatek/mt7932/**'
+      - 'drivers/pmdomain/apple/**'
+      - 'net/wireless/**'
+      - 'sound/core/control.c'
+      - 'sound/soc/apple/**'
+      - 'tools/aurora-bindgen/**'
+      - 'tools/testing/kunit/**'
+      - 'scripts/ci/apple-kunit.py'
       - '.github/workflows/apple-build-kunit.yml'
   # Same paths as pull_request, so an unrelated merge does not start the jobs.
   push:
@@ -44,9 +124,26 @@ on:
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
+      - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
       - 'drivers/hid/spi-hid/**'
+      - 'drivers/hid/dockchannel-hid/**'
+      - 'drivers/hid/hid-apple*'
+      - 'drivers/hid/hid-magicmouse*'
+      - 'drivers/input/misc/macsmc-input*'
+      - 'drivers/input/touchscreen/apple_z2*'
+      - 'drivers/cpufreq/apple-soc-cpufreq*'
+      - 'drivers/edac/apple_soc_edac*'
+      - 'drivers/gpio/gpio-macsmc*'
+      - 'drivers/nfc/apple-stockholm*'
+      - 'drivers/perf/apple_m1_cpu_pmu*'
+      - 'drivers/phy/apple/**'
+      - 'drivers/reset/reset-apple-cio*'
+      - 'drivers/rtc/rtc-macsmc*'
+      - 'drivers/tty/serial/apple_dockchannel_uart*'
+      - 'drivers/video/backlight/apple_dwi_bl*'
+      - 'drivers/watchdog/apple_wdt*'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
       - 'drivers/mfd/**'
@@ -66,14 +163,30 @@ on:
       - 'tools/testing/selftests/drivers/ane/**'
       - '**/Kconfig*'
       - '**/Makefile'
+      - 'drivers/net/wireless/mediatek/mt7932/**'
+      - 'drivers/pmdomain/apple/**'
+      - 'net/wireless/**'
+      - 'sound/core/control.c'
+      - 'sound/soc/apple/**'
+      - 'tools/aurora-bindgen/**'
+      - 'tools/testing/kunit/**'
+      - 'scripts/ci/apple-kunit.py'
       - '.github/workflows/apple-build-kunit.yml'
   workflow_dispatch:
+    inputs:
+      suites:
+        description: Suites to run in one job (empty = every suite, one job each)
+        required: false
 
 permissions:
   contents: read
 
+# One group per PR for the event whose jobs run (pull_request or
+# pull_request_target, per the routing below), so a push supersedes the run of
+# either event. The skipped twin and other label events get a group of their
+# own and cancel nothing.
 concurrency:
-  group: apple-build-kunit-${{ github.event.pull_request.number || github.ref }}
+  group: apple-build-kunit-${{ ((github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target'))) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -82,12 +195,22 @@ env:
 
 jobs:
   apple-build:
-    runs-on: ubuntu-24.04
+    if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build dependencies
         run: |
           # Avoid the hosted runner's Azure mirror after repeated DNS failures.
@@ -96,8 +219,11 @@ jobs:
             printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
               sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y clang lld llvm libclang-dev libelf-dev libssl-dev \
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
@@ -113,7 +239,10 @@ jobs:
           for opt in RUST=y DRM_ASAHI=m DRM_APPLE=m DRM_ACCEL_ANE=m VIDEO_APPLE_AVD=m \
                      NVME_APPLE=m APPLE_DART=y PCIE_APPLE=y USB4=m USB4_APPLE_SOC=m \
                      SPI_HID_APPLE_OF=m MFD_MACSMC=y MACSMC_POWER=m POWER_RESET_MACSMC=m \
-                     APPLE_SEP=m KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y; do
+                     APPLE_SEP=m APPLE_SIO=m MT7932_FULLMAC=m SND_SOC_APPLE_MACAUDIO=m \
+                     APPLE_PMGR_PWRSTATE=y KSM=y MM_SUBPAGE=y APPLE_CENTAURI_T6050_WIFI=y \
+                     HID_APPLE=m HID_MAGICMOUSE=m HID_APPLE_MTP_HAPTIC=m HID_APPLE_MTP_KIWI=m \
+                     HID_DOCKCHANNEL=m TOUCHSCREEN_APPLE_Z2=m INPUT_MACSMC_INPUT=m; do
             grep -qx "CONFIG_$opt" .config || { echo "::error::CONFIG_$opt is not set"; exit 1; }
           done
       - name: Compile the Apple drivers
@@ -121,55 +250,88 @@ jobs:
           make -j"$(nproc)" LLVM=1 ARCH=arm64 modules_prepare
           make -j"$(nproc)" LLVM=1 ARCH=arm64 \
             drivers/accel/ane/ \
+            drivers/dma/apple-sio.o \
             drivers/gpu/drm/apple/ \
             drivers/gpu/drm/asahi/ \
             drivers/hid/spi-hid/ \
+            drivers/hid/dockchannel-hid/ \
+            drivers/hid/hid-apple.o drivers/hid/hid-apple-mtp-haptic.o \
+            drivers/hid/hid-apple-mtp-kiwi.o drivers/hid/hid-magicmouse.o \
+            drivers/input/misc/macsmc-input.o drivers/input/touchscreen/apple_z2.o \
             drivers/iommu/ \
             drivers/media/platform/apple/ \
             drivers/mfd/ \
             drivers/net/wireless/apple/ \
+            drivers/net/wireless/mediatek/mt7932/ \
             drivers/nvme/host/ \
             drivers/nvmem/ \
             drivers/pci/controller/ \
+            drivers/pmdomain/apple/ \
             drivers/power/ \
             drivers/soc/apple/ \
             drivers/thunderbolt/ \
+            sound/soc/apple/ \
             fs/splice.o kernel/sys.o mm/ksm.o mm/madvise.o mm/vma_exec.o
 
-  kunit:
-    name: KUnit ${{ matrix.suite }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        include:
-          # boot.kunitconfig runs the same ANE suites as transport.kunitconfig.
-          # It also sets UBSAN_SHIFT, and KASAN_INLINE is the default, so it
-          # covers both.
-          - { suite: ane-boot, kunitconfig: drivers/accel/ane/boot.kunitconfig }
-          - { suite: ane-pm, kunitconfig: tools/testing/selftests/drivers/ane/pm.kunitconfig }
-          - { suite: dcp-fabric, kunitconfig: drivers/gpu/drm/apple/tests/.kunitconfig }
-          - { suite: dcp-topology, kunitconfig: drivers/gpu/drm/apple/tests/topology.kunitconfig }
-          - { suite: asahi, kunitconfig: drivers/gpu/drm/asahi/.kunitconfig, rust: true }
-          - { suite: spi-hid-apple, kunitconfig: drivers/hid/spi-hid/.kunitconfig }
-          # avd-pm.kunitconfig runs the same AVD suites. PM_SLEEP, which it
-          # adds, is already on by default on arm64.
-          - { suite: avd, kunitconfig: drivers/media/platform/apple/avd/tests/.kunitconfig }
-          - { suite: ave, kunitconfig: drivers/media/platform/apple/ave/.kunitconfig }
-          - { suite: isp, kunitconfig: drivers/media/platform/apple/isp/.kunitconfig }
-          - { suite: jpeg, kunitconfig: drivers/media/platform/apple/jpeg/.kunitconfig }
-          - { suite: prores, kunitconfig: drivers/media/platform/apple/prores/.kunitconfig }
-          - { suite: scaler, kunitconfig: drivers/media/platform/apple/scaler/.kunitconfig }
-          - { suite: macsmc, kunitconfig: drivers/mfd/macsmc.kunitconfig }
-          - { suite: clpc, kunitconfig: drivers/soc/apple/clpc.kunitconfig }
-          - { suite: apple-spmi-nvmem, kunitconfig: drivers/nvmem/apple-spmi-nvmem.kunitconfig }
-          - { suite: trusted-keys, kunitconfig: security/keys/trusted-keys/tests/.kunitconfig }
+  plan:
+    # The merge train looks for this name: keep it.
+    name: KUnit plan
+    if: ${{ (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+      - name: Pick the KUnit suites
+        id: plan
+        env:
+          FULL: ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && inputs.suites == '') || contains(github.event.pull_request.labels.*.name, 'kunit-full') }}
+          SUITES: ${{ inputs.suites }}
+        run: |
+          args=()
+          if [ "$FULL" = true ]; then args+=(--full); fi
+          if [ -n "$SUITES" ]; then args+=(--suites "$SUITES"); fi
+          m=$(python3 -I scripts/ci/apple-kunit.py plan "${args[@]}")
+          n=$(printf '%s' "$m" | grep -o '"suite"' | wc -l)
+          { echo "matrix=$m"; echo "count=$n"; } >> "$GITHUB_OUTPUT"
+          echo "KUnit plan: $n job(s), full=$FULL: $m" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  kunit:
+    name: KUnit ${{ matrix.suite }}
+    needs: plan
+    if: ${{ needs.plan.outputs.count != '0' && (github.event.action != 'labeled' || github.event.label.name == 'kunit-full') && ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
           fetch-depth: 1
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install kernel build and QEMU dependencies
         run: |
           # As sep-source.yml: avoid the hosted runner's Azure mirror.
@@ -177,8 +339,11 @@ jobs:
             printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
               sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           fi
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y clang lld llvm libclang-dev libelf-dev libssl-dev \
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+          fi
+          sudo apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 clang lld llvm libclang-dev libelf-dev libssl-dev \
             flex bison bc pkg-config make perl qemu-system-arm
       - name: Pin the Rust toolchain and prepare bindgen
         if: ${{ matrix.rust }}
@@ -186,11 +351,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src --no-self-update
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
           python3 tools/aurora-bindgen/build.py
-      - name: Run ${{ matrix.kunitconfig }} on arm64 QEMU
+      - name: Run ${{ matrix.suite }} on arm64 QEMU
         env:
-          KUNITCONFIG: ${{ matrix.kunitconfig }}
-        run: |
-          ./tools/testing/kunit/kunit.py run --arch=arm64 \
-            --make_options LLVM=1 \
-            --kunitconfig="$KUNITCONFIG" \
-            --jobs="$(nproc)" --timeout=900
+          SUITES: ${{ matrix.suite }}
+        run: python3 -I scripts/ci/apple-kunit.py run "$SUITES"

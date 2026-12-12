@@ -2,18 +2,25 @@
 //! Bounded M3 compute and graphics submissions through the common DRM scheduler/syncobjs.
 use kernel::{c_str,dma_fence::*,drm::sched,prelude::*,sync::{Arc,Mutex},new_mutex,xarray};
 use crate::{file,m3::agx_uapi,mmu,queue};
+use crate::m3::agx_attachments::Attachments;
 #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
 use crate::m3::m3_drm::Shared;
 use crate::alloc::Allocator as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::{cell::RefCell, sync::atomic::{AtomicBool, AtomicU8, Ordering}};
 #[derive(Default)]
 pub(crate) struct Completion;
 #[vtable]
 impl FenceOps for Completion {
-    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("asahi")}
+    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("aurora")}
     fn get_timeline_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("m3-native")}
 }
-pub(crate) struct Destination { _buffer: Arc<crate::timestamp::Bound>, iova: u64 }
+pub(crate) struct Destination {
+    buffer: Arc<crate::timestamp::Bound>,
+    iova: u64,
+    /// The destination's object offset, for a host write through the buffer's CPU mapping.
+    #[cfg_attr(not(CONFIG_DRM_ASAHI_G14_V27_2), allow(dead_code))]
+    offset: usize,
+}
 impl Destination {
     fn resolve(objects: Pin<&xarray::XArray<KBox<file::Object>>>,
         timestamp: agx_uapi::UapiTimestamp) -> Result<Option<Self>> {
@@ -28,11 +35,20 @@ impl Destination {
                     return Err(EINVAL);
                 }
                 let iova = mapping.iova() + offset as u64;
-                Ok(Some(Self { _buffer: buffer.clone(), iova }))
+                Ok(Some(Self { buffer: buffer.clone(), iova, offset }))
             }
         }
     }
     fn firmware_address(&self) -> u64 { self.iova }
+    /// Writes a stamp the firmware recorded elsewhere, through the buffer's CPU mapping.
+    /// The offset was validated against the binding by `resolve`; it is converted here so
+    /// that submissions on other runtimes resolve exactly as before.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    fn publish(&self, value: u64) {
+        if let Ok(offset) = self.buffer.timestamp_offset(self.offset) {
+            self.buffer.write_timestamp(offset, value);
+        }
+    }
 }
 
 #[derive(Copy,Clone)]
@@ -40,13 +56,17 @@ pub(crate) enum Command {
     Compute(crate::m3::agx_compute::Control),
     Render{command:agx_uapi::UapiRenderCommand,usc:u64},
 }
+
+struct CommandResources {
+    timestamps: [Option<Destination>; 4],
+    attachments: [Attachments; 2],
+    wide_visibility: bool,
+}
+
 pub(crate) struct Packet {
     pub(crate) vm:mmu::Vm,
     pub(crate) commands:KVec<Command>,
-    timestamps:KVec<[Option<Destination>;4]>,
-    pub(crate) attachments:KVec<crate::m3::agx_attachments::Attachments>,
-    pub(crate) wide_visibility:KVec<bool>,
-    pub(crate) render_attachments:KVec<[crate::m3::agx_attachments::Attachments;2]>,
+    resources: KVec<CommandResources>,
     completion:UserFence<Completion>,
     finish_state: AtomicU8,
     /// Set once a terminal fault (`fail_vm == true`) quarantines `vm_job`;
@@ -107,11 +127,33 @@ pub(crate) fn task_comm(task: &kernel::task::Task) -> [u8; 16] {
 impl Packet {
     pub(crate) fn profile_id(&self)->usize {self as *const Self as usize}
     pub(crate) fn timestamp_addresses(&self,index:usize)->[u64;2] {
-        core::array::from_fn(|i|self.timestamps[index][i].as_ref().map_or(0,Destination::firmware_address))
+        core::array::from_fn(|i|self.resources[index].timestamps[i].as_ref().map_or(0,Destination::firmware_address))
     }
     pub(crate) fn render_timestamp_addresses(&self,index:usize)->[[u64;2];2] {
         core::array::from_fn(|stage| core::array::from_fn(|i|
-            self.timestamps[index][stage*2+i].as_ref().map_or(0,Destination::firmware_address)))
+            self.resources[index].timestamps[stage*2+i].as_ref().map_or(0,Destination::firmware_address)))
+    }
+    /// Publishes a render stage's retirement stamps (`g14_v27_2_abi::retired_render_stamps`)
+    /// to command `index`'s user destinations, before the packet's fence can signal.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn publish_render_timestamps(&self,index:usize,stage:usize,stamps:[Option<u64>;2]) {
+        let Some(resources)=self.resources.get(index) else {return;};
+        for (i,stamp) in stamps.into_iter().enumerate() {
+            if let (Some(stamp),Some(Some(destination)))=(stamp,resources.timestamps.get(stage*2+i)) {
+                destination.publish(stamp);
+            }
+        }
+    }
+    pub(crate) fn render_attachments(&self, index: usize) -> &[Attachments; 2] {
+        &self.resources[index].attachments
+    }
+    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    pub(crate) fn compute_attachments(&self, index: usize) -> &Attachments {
+        &self.resources[index].attachments[0]
+    }
+    #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+    pub(crate) fn wide_visibility(&self, index: usize) -> bool {
+        self.resources[index].wide_visibility
     }
     /// Called only after all published commands retired or before any publication.
     /// Never drops a guard that was pinned by a terminal fault quarantine.
@@ -122,8 +164,12 @@ impl Packet {
         }
         drop(guard_slot.take());
     }
-    /// Called before the first firmware-visible change of a batch that includes this packet.
+    /// Called before the first firmware-visible change of a batch that includes this packet: once
+    /// the batch's commands are encoded, or before encoding behind a batch that is still running.
     pub(crate) fn mark_published(&self) {self.published.store(true,Ordering::Relaxed);}
+    /// Undo `mark_published` for a packet whose first command was in a batch that failed before
+    /// any firmware-visible change.
+    pub(crate) fn clear_published(&self) {self.published.store(false,Ordering::Relaxed);}
     /// Whether the firmware may have seen any of this packet's commands.
     pub(crate) fn may_be_published(&self)->bool {self.published.load(Ordering::Relaxed)}
     pub(crate) fn retired(&self) {self.release_guard();self.finish(Ok(()));}
@@ -237,7 +283,9 @@ impl sched::JobImpl for Job {
             Sink::G14V27_2(runtime)=>runtime.submit(job.packet.clone()),
         };
         if let Err(e)=submitted {
-            pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            if e != EAGAIN {
+                pr_err!("M3 scheduler: submission failed {:?}\n",e);
+            }
             // submit() failed before this packet could be published.
             job.packet.release_guard();job.packet.fail_packet(e);
         }
@@ -294,14 +342,34 @@ impl Job {
         sched::Status::NoDevice
     }
 }
-struct AddressSpace<'a>(&'a mmu::Vm);
+struct AddressSpace<'a> {
+    vm: &'a mmu::Vm,
+    guard: Option<RefCell<mmu::VmReadGuard<'a>>>,
+}
+
+impl<'a> AddressSpace<'a> {
+    fn new(vm: &'a mmu::Vm) -> Self {
+        Self { vm, guard: None }
+    }
+
+    fn locked(vm: &'a mmu::Vm) -> Result<Self> {
+        Ok(Self { vm, guard: Some(RefCell::new(vm.read_lock()?)) })
+    }
+}
+
 impl agx_uapi::GpuAddressSpace for AddressSpace<'_> {
     fn covers(&self,address:u64,size:u64,access:agx_uapi::GpuAccess)->bool {
         let Some(end)=address.checked_add(size) else {return false;};
         let (r,w)=match access {agx_uapi::GpuAccess::Read=>(true,false),
             agx_uapi::GpuAccess::Write=>(false,true),agx_uapi::GpuAccess::ReadWrite=>(true,true)};
-        address>=0x4000 && end<=(1u64<<42)-0x8000
-            && !self.0.driver_range_overlaps(address..end) && self.0.covers_range(address,size,r,w)
+        if address < 0x4000 || end > (1u64 << 42) - 0x8000
+            || self.vm.driver_range_overlaps(address..end) {
+            return false;
+        }
+        match &self.guard {
+            Some(guard) => guard.borrow_mut().covers_range(address, size, r, w),
+            None => self.vm.covers_range(address, size, r, w),
+        }
     }
 }
 pub(crate) struct Queue {
@@ -314,6 +382,7 @@ pub(crate) struct Queue {
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     render_queue: Option<Arc<crate::g14_v27_2_render::QueueRender>>,
     early_tiling:bool,
+    fragment_barriers: bool,
     wide_visibility:bool,
     /// Whether this queue's render command builder encodes depth and stencil compression
     /// for every sample count and layer count. Otherwise only the single-sample,
@@ -335,8 +404,8 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_m3_queue"),kernel::static_lock_class!())?,
-            early_tiling,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
+            shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_m3_queue"),kernel::static_lock_class!())?,
+            early_tiling,fragment_barriers:false,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: None})
     }
@@ -350,8 +419,8 @@ impl Queue {
         let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
-            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_g14_queue"),kernel::static_lock_class!())?,
-            early_tiling:false,wide_visibility:false,
+            shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_g14_queue"),kernel::static_lock_class!())?,
+            early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
             // compression words in every layout (g14_v27_2_render.rs).
             zls_compression_all_layouts:true,
@@ -375,24 +444,32 @@ impl queue::Queue for Queue {
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
     ) -> Result {
         let vm_job=self.vm.retain_job()?;
-        let mut parser=agx_uapi::UapiCommandParser::new(raw);let mut commands=KVec::new();let mut timestamps=KVec::new();let mut flushes=KVec::new();let mut visibility=KVec::new();let mut render_attachments=KVec::new();
+        let mut parser = agx_uapi::UapiCommandParser::new(raw);
+        let mut commands = KVec::new();
+        let mut resources = KVec::new();
         while let Some(command)=parser.next_hardware().map_err(|_|EINVAL)? {
             if let agx_uapi::ParsedHardwareCommand::Render{payload,vertex_attachments,fragment_attachments,..}=command {
-                if let Err(e)=validate_render(payload,self.usc,&AddressSpace(&self.vm),self.early_tiling,
-                    self.zls_compression_all_layouts,self.samplers_and_helpers) {
+                // Resolve timestamps and allocate packet storage after dropping the VM lock.
+                let space = AddressSpace::locked(&self.vm)?;
+                if let Err(e)=validate_render(payload,self.usc,&space,self.early_tiling,
+                    self.fragment_barriers,self.zls_compression_all_layouts,self.samplers_and_helpers) {
                     pr_err!("M3 render rejected {:?}: flags={:#x} size={}x{} layers={} samples={} utile={}x{} sample_size={} depth={:#x} stencil={:#x} zls={:#x} samplers={} heap={:#x}\n",e,payload.flags,payload.width,payload.height,payload.layers,payload.samples,payload.utile_width,payload.utile_height,payload.sample_size,payload.depth.base,payload.stencil.base,payload.zls_control,payload.sampler_count,payload.sampler_heap);
                     return Err(e);
                 }
-                agx_uapi::validate_attachments(&AddressSpace(&self.vm),&vertex_attachments).map_err(|_|EINVAL)?;
-                agx_uapi::validate_attachments(&AddressSpace(&self.vm),&fragment_attachments).map_err(|_|EINVAL)?;
+                agx_uapi::validate_attachments(&space,&vertex_attachments).map_err(|_|EINVAL)?;
+                agx_uapi::validate_attachments(&space,&fragment_attachments).map_err(|_|EINVAL)?;
+                let attachments = [encode_attachments(&space, &vertex_attachments)?,
+                                   encode_attachments(&space, &fragment_attachments)?];
+                drop(space);
                 commands.push(Command::Render{command:payload,usc:self.usc},GFP_KERNEL)?;
-                timestamps.push([Destination::resolve(objects,payload.vertex_timestamps.start)?,
-                    Destination::resolve(objects,payload.vertex_timestamps.end)?,
-                    Destination::resolve(objects,payload.fragment_timestamps.start)?,
-                    Destination::resolve(objects,payload.fragment_timestamps.end)?],GFP_KERNEL)?;
-                flushes.push(crate::m3::agx_attachments::Attachments::EMPTY,GFP_KERNEL)?;
-                render_attachments.push([encode_attachments(&self.vm,&vertex_attachments)?,encode_attachments(&self.vm,&fragment_attachments)?],GFP_KERNEL)?;
-                visibility.push(false,GFP_KERNEL)?;
+                resources.push(CommandResources {
+                    timestamps: [Destination::resolve(objects, payload.vertex_timestamps.start)?,
+                                 Destination::resolve(objects, payload.vertex_timestamps.end)?,
+                                 Destination::resolve(objects, payload.fragment_timestamps.start)?,
+                                 Destination::resolve(objects, payload.fragment_timestamps.end)?],
+                    attachments,
+                    wide_visibility: false,
+                }, GFP_KERNEL)?;
                 continue;
             }
             let agx_uapi::ParsedHardwareCommand::Compute{mut payload,attachments,..}=command else {return Err(ENOTSUPP);};
@@ -403,7 +480,7 @@ impl queue::Queue for Queue {
                 pr_err!("M3 compute rejected: flags={:#x} samplers={} heap={:#x} attachments={} timestamps={}/{}\n",payload.flags,payload.sampler_count,payload.sampler_heap,attachments.as_slice().len(),payload.timestamps.start.handle,payload.timestamps.end.handle);
                 return Err(ENOTSUPP);
             }
-            visibility.push(payload.flags & wide !=0,GFP_KERNEL)?;
+            let wide_visibility = payload.flags & wide != 0;
             // The common translator validates the original command/attachment
             // addresses; this M3 scheduling hint changes none of them.
             payload.flags &= !wide;
@@ -412,27 +489,38 @@ impl queue::Queue for Queue {
             let empty=agx_uapi::UapiHelperProgram{binary:0,config:0,data:0};
             let helper=if self.samplers_and_helpers {
                 agx_uapi::validate_helper(agx_uapi::QueueUscWindow{base:self.usc,user_start:0x4000,user_end:(1u64<<42)-0x8000},
-                    &AddressSpace(&self.vm),payload.helper).map_err(|e| {
+                    &AddressSpace::new(&self.vm),payload.helper).map_err(|e| {
                         pr_err!("M3 compute helper rejected {:?}: helper={:?}\n",e,payload.helper);
                         EINVAL
                     })?;
                 core::mem::replace(&mut payload.helper,empty)
             } else {empty};
-            render_attachments.push([crate::m3::agx_attachments::Attachments::EMPTY;2],GFP_KERNEL)?;
-            flushes.push(encode_attachments(&self.vm,&attachments)?,GFP_KERNEL)?;
+            let flushes = encode_attachments(&AddressSpace::new(&self.vm), &attachments)?;
             let c=agx_uapi::translate_compute_command(payload,attachments,
                 agx_uapi::QueueUscWindow{base:self.usc,user_start:0x4000,user_end:(1u64<<42)-0x8000},
-                &AddressSpace(&self.vm)).map_err(|e| {
+                &AddressSpace::new(&self.vm)).map_err(|e| {
                     pr_err!("M3 compute translation rejected {:?}: stream={:#x}..{:#x} helper={:?} samplers={} heap={:#x}\n",e,payload.control_stream_base,payload.control_stream_end,payload.helper,payload.sampler_count,payload.sampler_heap);
                     EINVAL
                 })?;
+            let timestamps = [Destination::resolve(objects, payload.timestamps.start)?,
+                              Destination::resolve(objects, payload.timestamps.end)?, None, None];
+            // A zero-length compute control stream has no CDM work to submit to firmware.
+            if c.is_empty() {
+                if timestamps[0].is_some() || timestamps[1].is_some() {
+                    return Err(EINVAL);
+                }
+                continue;
+            }
             // The launch check decodes the 26.x G15 CDM launch format; G14 streams differ.
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             if self.preempt_alloc.is_none() {
-                crate::m3::m3_client::check_compute_launches(&self.vm,&AddressSpace(&self.vm),c.control_stream_base,c.control_stream_end)?;
+                crate::m3::m3_client::check_compute_launches(&self.vm,&AddressSpace::new(&self.vm),c.control_stream_base,c.control_stream_end)?;
             }
-            timestamps.push([Destination::resolve(objects,payload.timestamps.start)?,
-                Destination::resolve(objects,payload.timestamps.end)?,None,None],GFP_KERNEL)?;
+            resources.push(CommandResources {
+                timestamps,
+                attachments: [flushes, Attachments::EMPTY],
+                wide_visibility,
+            }, GFP_KERNEL)?;
             // The translator checked the heap: at most 1024 samplers, both fields set or both zero,
             // 8-byte aligned and readable in this VM. Only a queue that encodes it admits one.
             commands.push(Command::Compute(crate::m3::agx_compute::Control{base:c.control_stream_base,end:c.control_stream_end,usc_base:self.usc,helper,
@@ -446,13 +534,19 @@ impl queue::Queue for Queue {
         };
         let packet=Arc::new(Packet{preempt,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            render_queue: self.render_queue.clone(),vm:self.vm.clone(),commands,timestamps,attachments:flushes,wide_visibility:visibility,render_attachments,
+            render_queue: self.render_queue.clone(),vm:self.vm.clone(),commands,resources,
             completion:self.fences.new_fence(0,Completion)?.into(),
             finish_state:AtomicU8::new(0),guard_pinned:AtomicBool::new(false),published:AtomicBool::new(false),urgency:self.urgency,owner:Owner::current(),
             vm_job:KBox::pin_init(new_mutex!(Some(vm_job)),GFP_KERNEL)?},GFP_KERNEL)?;
         let mut job=self.entity.new_job(1,Job{shared:self.shared.clone(),packet})?;
         for sync in syncs.drain(0..in_sync_count) {if let Some(f)=sync.fence {job.add_dependency(f)?;}}
-        let mut job=job.arm();let finished=job.fences().finished();job.push();
+        let mut job=job.arm();
+        let finished={
+            let mut fences=job.fences();
+            fences.set_dont_pipeline();
+            fences.finished()
+        };
+        job.push();
         for mut sync in syncs {if let Some(chain)=sync.chain_fence.take() {
             sync.syncobj.add_point(chain,&finished,sync.timeline_value);
         } else {sync.syncobj.replace_fence(Some(&finished));}}
@@ -460,7 +554,7 @@ impl queue::Queue for Queue {
     }
 }
 
-fn encode_attachments(vm: &mmu::Vm, list: &agx_uapi::UapiAttachmentList)
+fn encode_attachments(space: &AddressSpace<'_>, list: &agx_uapi::UapiAttachmentList)
     -> Result<crate::m3::agx_attachments::Attachments> {
     use crate::m3::agx_attachments::{Attachments, CAPACITY};
     use agx_uapi::{GpuAddressSpace, GpuAccess};
@@ -468,7 +562,7 @@ fn encode_attachments(vm: &mmu::Vm, list: &agx_uapi::UapiAttachmentList)
     let mut ranges = [(0, 0); CAPACITY];
     for (range, entry) in ranges.iter_mut().zip(list.as_slice()) {
         *range = Attachments::range(entry.address, entry.size).map_err(|_| EINVAL)?;
-        if !AddressSpace(vm).covers(range.0, range.1, GpuAccess::Write) {
+        if !space.covers(range.0, range.1, GpuAccess::Write) {
             return Err(EINVAL);
         }
     }
@@ -480,7 +574,8 @@ fn encode_attachments(vm: &mmu::Vm, list: &agx_uapi::UapiAttachmentList)
 }
 
 fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpace<'_>,
-    early_tiling: bool, zls_compression_all_layouts: bool, samplers_and_helpers: bool) -> Result {
+    early_tiling: bool, fragment_barriers: bool, zls_compression_all_layouts: bool,
+    samplers_and_helpers: bool) -> Result {
     use agx_uapi::{GpuAddressSpace, GpuAccess};
     if r.sample_size % 8 != 0 {return Err(ENOTSUPP);}
     let empty = agx_uapi::UapiHelperProgram { binary:0, config:0, data:0 };
@@ -489,7 +584,12 @@ fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpac
     let stage_scope=if early_tiling && crate::m3::m3_params::early_tiling() {1<<5} else {0};
     #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
     let stage_scope = { let _ = early_tiling; 0 };
-    if r.flags & !(2|16|(1<<18)|stage_scope) != 0 || !matches!(r.samples, 1 | 2 | 4)
+    let vertex_scratch = if samplers_and_helpers { 1 } else { 0 };
+    let fragment_scope = if fragment_barriers {
+        kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+    } else { 0 };
+    if r.flags & !(vertex_scratch | 2 | 16 | (1 << 18) | stage_scope | fragment_scope) != 0
+        || !matches!(r.samples, 1 | 2 | 4)
         || (!samplers_and_helpers && (r.sampler_count != 0 || r.sampler_heap != 0
             || r.vertex_helper != empty || r.fragment_helper != empty))
         || (!zls_compression_all_layouts

@@ -91,7 +91,7 @@ impl<T: Send + 'static> Deferred<T> {
         let item = KBox::pin_init(
             pin_init!(Item {
                 value,
-                work <- new_work!("Asahi timestamp cleanup"),
+                work <- new_work!("Aurora timestamp cleanup"),
             }),
             GFP_KERNEL,
         )?;

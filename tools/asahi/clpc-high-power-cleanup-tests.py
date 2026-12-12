@@ -20,7 +20,7 @@ DRIVER = 'drivers/soc/apple/clpc.c'
 
 
 def function(source, name):
-    match = re.search(r'^static (?:int|void) ' + name + r'\([^;]*?\n\{', source, re.M)
+    match = re.search(r'^static (?:int|void|bool) ' + name + r'\([^;]*?\n\{', source, re.M)
     if not match:
         raise ValueError('missing production function: ' + name)
     end = source.index('\n}', match.end()) + 2
@@ -63,9 +63,9 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; };
 struct apple_clpc_ane { struct delayed_work *wake; };
-struct cluster { struct freq_qos_request max_qos; };
+struct cluster { struct freq_qos_request max_qos; unsigned max_khz; };
 struct vote { unsigned state; };
 struct apple_clpc {
     struct device *dev;
@@ -79,20 +79,30 @@ struct apple_clpc {
     struct hlist_node cpuhp_node;
     atomic_t idle_armed;
     bool has_pmc, stopped, high_power, high_power_sent, policy_nb_added, low_power, cpuhp_added;
-    u8 high_power_seq;
+    bool low_power_notice, low_power_sent;
+    bool cpg_keepalive_synced;
+    /* the record counter: high_power_seq before the Low Power notice, zetm_seq after */
+    u8 high_power_seq, zetm_seq;
     enum platform_profile_option profile;
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
+    unsigned nr_energy_regs;
+    /* the SMC's last power reading, -1 = none yet (reset on a low-power profile change) */
+    int smc_power_mw;
     struct freq_qos_request ane_qos;
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
     void *pmc, *debugfs, *covered;
-    int policy_nb;
+    int policy_nb, power_mw;
 };
 static void __attribute__((unused)) *cpu_possible_mask;
 static bool __attribute__((unused)) cpumask_equal(void *a, void *b) { return a == b; }
 static void __attribute__((unused)) apple_clpc_find_clusters(struct apple_clpc *c) { (void)c; }
 static void __attribute__((unused)) apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
+static void __attribute__((unused)) apple_clpc_cpg_keepalive_set(struct apple_clpc *c,
+                                                                 bool active, bool force) {
+    (void)c; (void)active; (void)force;
+}
 static struct mutex apple_clpc_clients_lock;
 static unsigned long jiffies = 123;
 static int system_freezable_power_efficient_wq;
@@ -184,13 +194,15 @@ static void reset(void) {
     detached = debug_removed = floor_restored = notifier_removed = node_put = freed = cleanup = false;
     smc_result = 0; memset(last_record, 0xff, sizeof(last_record));
 }
-static void record(bool on, unsigned seq) {
+static void record2(bool low, bool on, unsigned seq) {
     for (unsigned i = 0; i < sizeof(last_record); i++) {
         unsigned expected = i == 0 ? 0x1d : i == 1 ? 1 : i == 2 ? seq :
-                            on && i == 114 ? 0x80 : on && i == 115 ? 0x3f : 0;
+                            on && i == 114 ? 0x80 : on && i == 115 ? 0x3f :
+                            low && i == 78 ? 0x80 : low && i == 79 ? 0x3f : 0;
         assert(last_record[i] == expected);
     }
 }
+static void record(bool on, unsigned seq) { record2(false, on, seq); }
 static void stop(void) {
     cleanup = true; apple_clpc_stop(&c);
     assert(freed && notifier_removed && qos_removed == 3);
@@ -231,11 +243,44 @@ int main(void) {
     smc_result = -EIO; stop();
     assert(smc_writes == 2 && c.high_power_sent && warnings == 1); record(false, 2);
     reset(); c.high_power_sent = true; c.smc = NULL;
-    stop(); assert(!smc_writes && c.high_power_sent && !c.high_power_seq);
+    stop(); assert(!smc_writes && c.high_power_sent && !c.SEQ);
     /* The record sequence is an eight-bit counter, including during cleanup. */
-    reset(); c.high_power_sent = true; c.high_power_seq = 255;
+    reset(); c.high_power_sent = true; c.SEQ = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
-    puts("CLPC High Power: profile state, cleanup ordering, zETM off and SMC failures passed");
+    /* The GPU's reference outlives the device: stop drops a held low-power cap. */
+    reset(); c.low_power = true; gpu.cap_mw = 1250; gpu.cap_level = 6;
+    stop(); assert(gpu.cap_mw == 0);
+#ifdef GPU_CAP_LEVEL
+    assert(gpu.cap_level == 0);
+#endif
+#ifdef LOW_POWER_NOTICE
+    /* The Low Power notice: byte 76 in the same record, advisory, and cleared on removal. */
+    reset(); c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(c.low_power_sent && !c.high_power_sent && c.low_power); record2(true, false, 1);
+    /* Low power straight to performance: one record, low off and High Power on. */
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!c.low_power_sent && c.high_power_sent && smc_writes == 2); record2(false, true, 2);
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); record2(true, false, 3);
+    stop(); assert(smc_writes == 4 && !c.low_power_sent); record(false, 4);
+    /* A failed notice still applies the profile and leaves nothing to withdraw. */
+    reset(); c.low_power_notice = true; c.low_power_khz = 2220000; smc_result = -EIO;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(c.low_power && c.profile == PLATFORM_PROFILE_LOW_POWER && !c.low_power_sent);
+    assert(warnings == 1 && queued == 1);
+    stop(); assert(smc_writes == 1);
+    /* A failed off-notice still leaves low power; the SMC keeps the flag, so removal withdraws it. */
+    reset(); c.low_power_notice = true; c.low_power_khz = 2220000;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER)); smc_result = -EIO;
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED));
+    assert(!c.low_power && c.profile == PLATFORM_PROFILE_BALANCED && c.low_power_sent && warnings == 1);
+    smc_result = 0; stop(); assert(smc_writes == 3 && !c.low_power_sent); record(false, 3);
+    /* Without the DT opt-in, the low-power profile writes nothing. */
+    reset(); assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(!smc_writes && c.low_power);
+    stop(); assert(!smc_writes);
+#endif
+    puts("CLPC High Power: profile state, cleanup ordering, zETM off, SMC failures and GPU cap passed");
     return 0;
 }
 '''
@@ -252,9 +297,20 @@ def main():
     # This is the action whose callback runs after devres removes the profile.
     assert source.index('devm_add_action_or_reset(dev, apple_clpc_stop, clpc)') < source.index(
         'devm_platform_profile_register(dev,')
-    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE)\s+[^\n]+', source, re.M))
-    body = '\n\n'.join(function(source, n) for n in (
-        'apple_clpc_send_high_power', 'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop'))
+    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE|IDLE_OFF)\s+[^\n]+', source, re.M))
+    # Older sources have one High Power writer; newer ones one writer for the whole mode.
+    notice = 'static int apple_clpc_send_mode(' in source
+    if notice:
+        defines += '\n#define LOW_POWER_NOTICE 1\n#define SEQ zetm_seq'
+    else:
+        defines += '\n#define SEQ high_power_seq'
+    if 'apple_clpc_gpu_power_cap_level(' in source:
+        defines += '\n#define GPU_CAP_LEVEL 1'
+    # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
+    names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
+        'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',
+        'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop']
+    body = '\n\n'.join(function(source, n) for n in names)
     with tempfile.TemporaryDirectory(prefix='clpc-high-power-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)

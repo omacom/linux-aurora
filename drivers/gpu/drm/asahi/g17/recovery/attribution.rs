@@ -73,6 +73,12 @@ pub(crate) enum Attribution {
     /// like the firmware's blame.
     Suspects(u128),
     NoCulprit,
+    /// The blamed pair's oldest fresh render reads unstarted, with sequence `.0` (its ordinal
+    /// plus one, 24 bits, as recovery records name it), and no render runs. On G17P a render
+    /// whose vertex stage hangs reads so too: both pass stamps are written when that stage
+    /// completes. The firmware's blame stands, unconfirmed, when its guilty record on the
+    /// blamed queue names this render; otherwise nobody is named (`recovery::classify`).
+    Unstarted(u32),
 }
 
 impl Sources {
@@ -223,8 +229,9 @@ impl Sources {
     }
 
     /// When slot identity cannot check a timeout's blame (25G83 reads every key as 0, and a
-    /// single-slot mask has no peer), the host's own pass records still can: a blamed render
-    /// that never started was starved, not hung. `culprit` gives their attribution
+    /// single-slot mask has no peer), the host's own pass records still can: a render running
+    /// before the blamed one is suspected, and a blamed render that reads unstarted is left to
+    /// the firmware's guilty record. `culprit` gives their attribution
     /// (`Queues::render_culprit`); without one the firmware's blame stands.
     pub(super) fn host_fallback(
         &self,

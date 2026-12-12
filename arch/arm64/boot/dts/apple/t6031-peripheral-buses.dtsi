@@ -2,6 +2,12 @@
 /* Unclaimed T6031 peripheral buses. */
 
 &soc {
+	/*
+	 * Touch ID (M3 Max ADT /arm-io/spi2/mesa, sensor-id 0x3352): power on
+	 * NUB GPIO 53 (active high), data-ready IRQ on AP GPIO 34 (rising edge),
+	 * native chip select only. iBoot leaves the pads muxed, so there is no
+	 * pinctrl here. Kept disabled until T6031/T6034 SEP enablement lands.
+	 */
 	spi2: spi@391108000 {
 		compatible = "apple,t6031-spi", "apple,t8103-spi";
 		reg = <0x3 0x91108000 0 0x4000>;
@@ -12,6 +18,19 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpha;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+			enable-gpios = <&pinctrl_nub 53 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <34 IRQ_TYPE_EDGE_RISING>;
+			status = "disabled";
+		};
 	};
 
 	spi4: spi@391110000 {
@@ -50,6 +69,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-chapelF1-b */
+		pmic@b {
+			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-spitfireE1-9 */
+		pmic@9 {
+			compatible = "apple,spitfire-pmic", "apple,spmi-nvmem";
+			reg = <0x9 SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi2: spmi@2a1094000 {
@@ -64,6 +97,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC1-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC4-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi3: spmi@2a10d4000 {
@@ -78,6 +125,20 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC2-a */
+		pmic@a {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xa SPMI_USID>;
+			read-only;
+		};
+
+		/* ADT spmi-sebringC3-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	nub_spmi4: spmi@2a1114000 {
@@ -92,6 +153,13 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/* ADT spmi-sebringC0-b */
+		pmic@b {
+			compatible = "apple,sebring-pmic", "apple,spmi-nvmem";
+			reg = <0xb SPMI_USID>;
+			read-only;
+		};
 	};
 
 	aop_spmi0: spmi@2a8894000 {
@@ -119,7 +187,18 @@
 		#interrupt-cells = <2>;
 		#address-cells = <2>;
 		#size-cells = <0>;
-		status = "disabled";
+		status = "okay";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi1>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	atcphy3: phy@1303000000 {
@@ -159,4 +238,13 @@
 		#size-cells = <0>;
 		status = "disabled";
 	};
+};
+
+/*
+ * NFC controller (Stockholm): VEN is SMC GPIO gP0e with output template
+ * 0x00800000 (ADT /arm-io/aop-spmi1/stockholm-spmi/stockholm function-enable)
+ * across all four M3 Max MacBook Pros (J514c, J516c, J514m, J516m).
+ */
+&smc_gpio {
+	apple,output-templates = <0xe 0x00800000>;
 };

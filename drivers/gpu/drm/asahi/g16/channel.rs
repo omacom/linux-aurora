@@ -357,6 +357,18 @@ impl Channels {
         Ok(())
     }
 
+    pub(crate) fn drain_statistics(
+        &self,
+        dev: &kernel::device::Device,
+        events: &mut Events,
+    ) -> Result {
+        events.drain_statistics(dev, &self.stats)
+    }
+
+    pub(crate) fn stats_ring(&self) -> &Ring {
+        &self.stats
+    }
+
     /// Drains the event and statistics receive rings, which carry completion notifications and
     /// firmware recovery announcements. Hot retirement passes use this to avoid polling the
     /// auxiliary log and trace rings on every flight; periodic housekeeping drains the rest.
@@ -548,6 +560,9 @@ impl Firmware {
 
     /// Drains the receive rings and decodes events. Called on full housekeeping and idle passes.
     pub(crate) fn drain_rings(&mut self) -> Result {
+        if !self.events.stats_powered {
+            self.observe_statistics_power();
+        }
         let dev = self.session.dev.clone();
         let mut result = self.channels.drain_events_and_stats(&dev, &mut self.events);
         let aux = self.drain_auxiliary_rings();
@@ -559,8 +574,17 @@ impl Firmware {
 
     /// Drains only the event and statistics rings on the hot retirement path.
     pub(crate) fn drain_events_and_stats(&mut self) -> Result {
+        if !self.events.stats_powered {
+            self.observe_statistics_power();
+        }
         let dev = self.session.dev.clone();
         self.channels.drain_events_and_stats(&dev, &mut self.events)
+    }
+
+    /// Drains only the statistics ring, for on-demand sysfs/fdinfo telemetry reads.
+    pub(crate) fn drain_statistics_only(&mut self) -> Result {
+        let dev = self.session.dev.clone();
+        self.channels.drain_statistics(&dev, &mut self.events)
     }
 
     /// Drains the auxiliary log and trace rings on periodic housekeeping passes. Prints firmware

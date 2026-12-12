@@ -253,3 +253,153 @@ int main(void)
 }
 '''
     return unit
+
+
+def v27_ideal_screen_space(root):
+    """Firmware 27 ideal screen space: DT override precedence and ADT gamut fallback."""
+    def adt_node(props, children=()):
+        data = bytearray(struct.pack('<II', len(props), len(children)))
+        for name, value in props:
+            data += name.encode().ljust(32, b'\0') + struct.pack('<I', len(value)) + value
+            data += b'\0' * (-len(data) % 4)
+        return bytes(data) + b''.join(children)
+
+    def target_adt(name, coefficients):
+        matrix = struct.pack('<I9i', 1, *coefficients)
+        product = adt_node((('name', b'product\0'),
+                            ('artwork-display-gamut', name.encode() + b'\0'),
+                            ('primary-calibration-matrix', matrix)))
+        return adt_node((('name', b'device-tree\0'),), (product,))
+
+    base = root / 'drivers/gpu/drm/apple'
+    dcp_read_adt = block((base / 'dcp.c').read_text(), 'static void dcp_panel_read_adt(')
+    assert 'dcp->panel.gamut = ret ? DCP_PANEL_GAMUT_UNSPECIFIED : panel.gamut;' in dcp_read_adt
+
+    q24 = 1 << 24
+    p3_adt = target_adt('P3', (q24 + q24 // 16, -q24 // 16, 0,
+                               0, q24, 0, 0, 0, q24))
+    srgb_adt = target_adt('sRGB', (q24, 0, 0,
+                                   -q24 // 32, q24 + q24 // 32, 0, 0, 0, q24))
+    empty_adt = adt_node((('name', b'device-tree\0'),))
+
+    meta_h = (base / 'dcp-display-metadata.h').read_text()
+    iomfb_v27 = (base / 'iomfb_v27.c').read_text()
+    unit = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef int64_t s64;
+typedef uint32_t __le32;
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define ALIGN(x, n) (((x) + (n) - 1) & ~((n) - 1))
+#define SZ_16M (16U << 20)
+#define U16_MAX 0xffffU
+#define ERR_PTR(err) ((void *)(intptr_t)(err))
+#define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095)
+#define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
+#define cpu_to_le32(x) ((__le32)(x))
+
+static u32 get_unaligned_le32(const void *p)
+{
+    u32 n;
+
+    memcpy(&n, p, 4);
+    return n;
+}
+'''
+    unit += block(meta_h, 'struct dcp_display_metadata {') + ';\n'
+    unit += block(meta_h, 'enum dcp_panel_gamut {') + ';\n'
+    unit += block((base / 'dcp-panel-adt.h').read_text(), 'struct dcp_panel_adt {') + ';\n'
+    unit += '\n'.join(line for line in (base / 'dcp-panel-adt.c').read_text().splitlines()
+                      if not line.startswith('#include')) + '\n'
+    unit += r'''
+struct device_node {
+    const char *gamut;
+    int err;
+};
+struct device {
+    struct device_node *of_node;
+};
+struct apple_dcp {
+    struct device *dev;
+    struct {
+        enum dcp_panel_gamut gamut;
+    } panel;
+};
+
+static int of_property_read_string(const struct device_node *np,
+                                   const char *propname, const char **out)
+{
+    assert(!strcmp(propname, "apple,artwork-display-gamut"));
+    if (!np || np->err) {
+        *out = "P3";
+        return np ? np->err : -EINVAL;
+    }
+    *out = np->gamut;
+    return 0;
+}
+'''
+    unit += block(iomfb_v27, 'static u32 dcp_v27_ideal_screen_space(') + '\n'
+    unit += block(iomfb_v27, 'static bool trampoline_ideal_screen_space_v27(') + '\n'
+    unit += 'static const u8 p3_adt[] = {%s};\n' % ','.join(map(str, p3_adt))
+    unit += 'static const u8 srgb_adt[] = {%s};\n' % ','.join(map(str, srgb_adt))
+    unit += 'static const u8 empty_adt[] = {%s};\n' % ','.join(map(str, empty_adt))
+    unit += r'''
+static u32 query_space(const char *dt_gamut, int dt_err,
+                       enum dcp_panel_gamut adt_gamut)
+{
+    struct device_node node = { .gamut = dt_gamut, .err = dt_err };
+    struct device dev = { .of_node = &node };
+    struct apple_dcp dcp = { .dev = &dev, .panel = { .gamut = adt_gamut } };
+    __le32 out = 0xffffffffU;
+
+    assert(trampoline_ideal_screen_space_v27(&dcp, 0, &out, NULL));
+    return (u32)out;
+}
+
+int main(void)
+{
+    struct dcp_panel_adt p3 = { 0 };
+    struct dcp_panel_adt srgb = { 0 };
+    struct dcp_panel_adt absent = { 0 };
+
+    assert(!dcp_panel_adt_parse(p3_adt, sizeof(p3_adt), &p3));
+    assert(p3.gamut == DCP_PANEL_GAMUT_DISPLAY_P3);
+    assert(!dcp_panel_adt_parse(srgb_adt, sizeof(srgb_adt), &srgb));
+    assert(srgb.gamut == DCP_PANEL_GAMUT_SRGB);
+    assert(!dcp_panel_adt_parse(empty_adt, sizeof(empty_adt), &absent));
+    assert(absent.gamut == DCP_PANEL_GAMUT_UNSPECIFIED);
+
+    /* Explicit DT property always overrides ADT panel gamut. */
+    assert(query_space("sRGB", 0, p3.gamut) == 1);
+    assert(query_space("P3", 0, srgb.gamut) == 2);
+    assert(query_space("P3", 0, absent.gamut) == 2);
+    assert(query_space("AdobeRGB", 0, p3.gamut) == 3);
+    assert(query_space("AdobeRGB", 0, absent.gamut) == 3);
+    assert(query_space("Rec2020", 0, p3.gamut) == 1);
+
+    /* Absent DT property falls back to parsed ADT gamut. */
+    assert(query_space(NULL, -EINVAL, p3.gamut) == 2);
+    assert(query_space(NULL, -EINVAL, srgb.gamut) == 1);
+    assert(query_space(NULL, -EINVAL, absent.gamut) == 1);
+
+    /* Direct helper boundary checks. */
+    assert(dcp_v27_ideal_screen_space("sRGB", DCP_PANEL_GAMUT_DISPLAY_P3) == 1);
+    assert(dcp_v27_ideal_screen_space("P3", DCP_PANEL_GAMUT_SRGB) == 2);
+    assert(dcp_v27_ideal_screen_space("AdobeRGB", DCP_PANEL_GAMUT_UNSPECIFIED) == 3);
+    assert(dcp_v27_ideal_screen_space(NULL, DCP_PANEL_GAMUT_DISPLAY_P3) == 2);
+    assert(dcp_v27_ideal_screen_space(NULL, DCP_PANEL_GAMUT_SRGB) == 1);
+    assert(dcp_v27_ideal_screen_space(NULL, DCP_PANEL_GAMUT_UNSPECIFIED) == 1);
+    return 0;
+}
+'''
+    return unit

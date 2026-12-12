@@ -131,9 +131,9 @@ pub(crate) fn decode_gpu_identity(family: u8, variant: u8, num_dies: u8) -> Opti
         (0xb, 4) => (G17, C, 3, Hal300),
 
         // G18 (M6). 26A428 `AGX·PI_400·G·A0·Accelerator::readChipInfo`
-        // @ 0xfffffe0008c3d3a0 accepts only family 0xc (`lsr w8,w23,#24;
-        // cmp w8,#0xc` @ 0xfffffe0008c3d498) and decodes variants 0, 2 and 5
-        // (@ 0xfffffe0008c3d4a4..0x4b8). Variant 2 stores 12 at +0x78, which
+        // accepts only family 0xc (`lsr w8,w23,#24;
+        // cmp w8,#0xc` @) and decodes variants 0, 2 and 5
+        // (@). Variant 2 stores 12 at +0x78, which
         // matches the J873 AGXAcceleratorG18G registry (num_cores=12,
         // gpu_var=G, usc_gen=3). Variants 0 and 5 have no named target here
         // and stay undecoded.

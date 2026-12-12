@@ -35,4 +35,20 @@ struct nvbios_volt_entry {
 u32 nvbios_volt_entry(struct nvkm_bios *, int idx, u8 *ver, u8 *len);
 u32 nvbios_volt_entry_parse(struct nvkm_bios *, int idx, u8 *ver, u8 *len,
 			    struct nvbios_volt_entry *);
+
+struct nvbios_volt_psv {
+	u32 freq_hz;
+	u16 settle_us;
+	u32 min_uv;
+	u32 max_uv;
+	s32 base_uv;
+	s32 scale_uv;
+	u32 boot_uv;
+	u32 rel_min_uv;
+	u32 rel_max_uv;
+	u32 vmin_uv;
+	u8 rel_vfe_idx;
+};
+
+int nvbios_volt_psv_parse(struct nvkm_bios *bios, struct nvbios_volt_psv *info);
 #endif

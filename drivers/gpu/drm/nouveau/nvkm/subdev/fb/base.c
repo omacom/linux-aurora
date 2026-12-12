@@ -62,7 +62,7 @@ nvkm_fb_sysmem_flush_page_init(struct nvkm_device *device)
 {
 	struct nvkm_fb *fb = device->fb;
 
-	if (fb->func->sysmem.flush_page_init)
+	if (fb->func->sysmem.flush_page_init && fb->sysmem.flush_page)
 		fb->func->sysmem.flush_page_init(fb);
 }
 
@@ -222,8 +222,60 @@ nvkm_fb_init(struct nvkm_subdev *subdev)
 }
 
 static int
+nvkm_fb_sysmem_flush_page_alloc(struct nvkm_fb *fb)
+{
+	struct device *dev = fb->subdev.device->dev;
+	const u8 bits = fb->func->sysmem.flush_page_bits ?: 40;
+	const u64 limit = DMA_BIT_MASK(bits);
+	struct page *page;
+	dma_addr_t addr;
+	u64 saved_mask;
+	bool clamped = false;
+
+	if (!fb->func->sysmem.flush_page_init || fb->sysmem.flush_page)
+		return 0;
+
+	page = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
+	if (!page)
+		return -ENOMEM;
+
+	saved_mask = dma_get_mask(dev);
+	if (saved_mask > limit && !dma_set_mask(dev, limit))
+		clamped = true;
+
+	addr = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+
+	if (clamped)
+		dma_set_mask(dev, saved_mask);
+
+	if (dma_mapping_error(dev, addr)) {
+		__free_page(page);
+		return -EFAULT;
+	}
+	if (addr > limit) {
+		nvkm_error(&fb->subdev,
+			   "sysmem flush page %pad exceeds %u-bit limit\n",
+			   &addr, bits);
+		dma_unmap_page(dev, addr, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		__free_page(page);
+		return -EFAULT;
+	}
+
+	fb->sysmem.flush_page = page;
+	fb->sysmem.flush_page_addr = addr;
+	return 0;
+}
+
+static int
 nvkm_fb_preinit(struct nvkm_subdev *subdev)
 {
+	struct nvkm_fb *fb = nvkm_fb(subdev);
+	int ret;
+
+	ret = nvkm_fb_sysmem_flush_page_alloc(fb);
+	if (ret)
+		return ret;
+
 	nvkm_fb_sysmem_flush_page_init(subdev->device);
 	return 0;
 }
@@ -268,26 +320,24 @@ nvkm_fb = {
 	.intr = nvkm_fb_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_fb_nointr = {
+	.dtor = nvkm_fb_dtor,
+	.preinit = nvkm_fb_preinit,
+	.oneinit = nvkm_fb_oneinit,
+	.init = nvkm_fb_init,
+};
+
 int
 nvkm_fb_ctor(const struct nvkm_fb_func *func, struct nvkm_device *device,
 	     enum nvkm_subdev_type type, int inst, struct nvkm_fb *fb)
 {
-	nvkm_subdev_ctor(&nvkm_fb, device, type, inst, &fb->subdev);
+	nvkm_subdev_ctor(func->intr ? &nvkm_fb : &nvkm_fb_nointr,
+			 device, type, inst, &fb->subdev);
 	fb->func = func;
 	fb->tile.regions = fb->func->tile.regions;
 	fb->page = nvkm_longopt(device->cfgopt, "NvFbBigPage", fb->func->default_bigpage);
 	mutex_init(&fb->tags.mutex);
-
-	if (func->sysmem.flush_page_init) {
-		fb->sysmem.flush_page = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
-		if (!fb->sysmem.flush_page)
-			return -ENOMEM;
-
-		fb->sysmem.flush_page_addr = dma_map_page(device->dev, fb->sysmem.flush_page,
-							  0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-		if (dma_mapping_error(device->dev, fb->sysmem.flush_page_addr))
-			return -EFAULT;
-	}
 
 	return 0;
 }

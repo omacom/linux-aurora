@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 T8132 PMP temperature ownership and policy status
-================================================
+=================================================
 
 The PMP driver owns its firmware, SRAM mapping and temperature records.
 Consumers must use ``apple_pmp_telemetry_get_hotspot()`` with a retained PMP

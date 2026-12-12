@@ -12,9 +12,10 @@ maintainers:
 description: |
   The APR is a directly programmed ProRes engine with its own DART. Jobs are
   descriptors in a DMA ring; the engine signals completion with an
-  interrupt. On T8132, T6041 and T6050 a per-machine initialization table,
-  apple/prores-t8132-init.bin, apple/prores-t6041-init.bin or
-  apple/prores-t6050-init.bin, takes the place of any rows built into the
+  interrupt. On T8132, T6031, T6032, T6041 and T6050 a per-machine
+  initialization table, apple/prores-t8132-init.bin,
+  apple/prores-t6031-init.bin (T6031 and T6032), apple/prores-t6041-init.bin
+  or apple/prores-t6050-init.bin, takes the place of any rows built into the
   driver. Other supported variants have no
   firmware.
   The engine's power domain also resets it.
@@ -38,6 +39,7 @@ select:
           - apple,t6050-prores
           - apple,t8140-prores
           - apple,t8142-prores
+          - apple,t8152-prores
   required:
     - compatible
 
@@ -63,6 +65,7 @@ allOf:
               - apple,t8132-prores
               - apple,t6050-prores
               - apple,t8142-prores
+              - apple,t8152-prores
       required:
         - compatible
     then:
@@ -73,6 +76,7 @@ allOf:
                 - apple,t8132-prores
                 - apple,t6050-prores
                 - apple,t8142-prores
+                - apple,t8152-prores
             - const: apple,prores
 
         reg:
@@ -92,7 +96,16 @@ allOf:
           maxItems: 2
 
         power-domains:
-          maxItems: 1
+          minItems: 1
+          items:
+            - description: The engine's power domain
+            - description: Performance request held while the engine works
+
+        power-domain-names:
+          minItems: 1
+          items:
+            - const: core
+            - const: perf
 
         resets:
           maxItems: 1
@@ -251,12 +264,15 @@ allOf:
                         enum:
                           - apple,t6041-prores
                 then:
+                  description:
+                    apr0 has the core, wrapper and aux windows; apr1, outside
+                    the SCODEC block, has only core and wrapper.
                   properties:
                     reg:
-                      minItems: 3
+                      minItems: 2
                       maxItems: 3
                     reg-names:
-                      minItems: 3
+                      minItems: 2
                       maxItems: 3
                     interrupts:
                       maxItems: 1

@@ -59,6 +59,15 @@ properties:
     description:
       The SEP firmware carveout, added by the bootloader.
 
+  apple,sep-boot-timeout-ms:
+    description:
+      How long, in milliseconds, the enclave may take to finish booting its
+      firmware before the operating system gives up and leaves it unused. It
+      bounds both the first boot and a re-boot after a hibernation resume.
+      Depends on the SoC and the signed firmware; when absent the driver uses
+      a built-in default.
+    default: 5000
+
   iboot-manifest:
     $ref: /schemas/types.yaml#/definitions/uint8-array
     description:
@@ -70,6 +79,13 @@ properties:
     description:
       The signed local boot policy of the running boot, added by the
       bootloader, for the same purpose.
+
+  apple,no-biometric-sensor:
+    type: boolean
+    description:
+      The machine has no fingerprint sensor for the SEP, though the SoC has
+      the sensor's SPI bus (a desktop without built-in Touch ID). The SEP
+      runs without biometrics.
 
   status: true
 

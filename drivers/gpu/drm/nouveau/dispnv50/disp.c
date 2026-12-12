@@ -261,6 +261,7 @@ nv50_dmac_create(struct nouveau_drm *drm,
 	dmac->push.bgn = dmac->push.mem.object.map.ptr;
 	dmac->push.cur = dmac->push.bgn;
 	dmac->push.end = dmac->push.bgn;
+	dmac->push.is_iomem = !!(dmac->push.mem.type & NVIF_MEM_VRAM);
 	dmac->max = 0x1000/4 - 1;
 
 	/* EVO channels are affected by a HW bug where the last 12 DWORDs
@@ -2189,6 +2190,17 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_dp_mst_atomic_wait_for_dependencies(state);
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_atomic_helper_calc_timestamping_constants(state);
+
+	/* Unpark idle MCLK before enabling any CRTC scanout. */
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (!old_crtc_state->active && new_crtc_state->active) {
+			struct nvkm_fb *fb = nvxx_fb(drm);
+
+			if (fb && fb->ram)
+				gp100_ram_idle_touch(fb->ram);
+			break;
+		}
+	}
 
 	if (atom->lock_core)
 		mutex_lock(&disp->mutex);

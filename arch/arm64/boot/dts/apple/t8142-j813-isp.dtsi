@@ -146,6 +146,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 443 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_isp_sys>;
+		/*
+		 * It keeps Linux's values through a wake that kept DRAM up,
+		 * but its address filter works again only once written.
+		 */
+		apple,restore-on-power-up;
 		/* As on the Neo: 3-level tables, the ISP fetches at vm-base
 		 * 0x10000000000 and the walk ignores the high bits. */
 		apple,dma-range = <0x0 0x0 0x8 0x0>;
@@ -199,6 +204,8 @@
 		apple,dart-vm-size = <0x0 0xe0000000>;
 		apple,platform-id = <0x71>;
 		apple,temporal-filter = <1>;
+		/* ADT isp function-ane_ep_control/data_param_set/get */
+		apple,ane = <&ane>;
 	};
 };
 
@@ -212,15 +219,22 @@
 
 &isp {
 	apple,temporal-filter = <1>;
+	apple,center-stage;
+	/*
+	 * When the ANE peer endpoint comes up with ispane-j813.afpp, switch
+	 * binned config 8 (1520x1440) presets to full-resolution config 7
+	 * (3040x2880) for MLVNR. Without the .afpp file, keep binned config 8.
+	 */
+	apple,mlvnr-sensor-config = <8 7>;
 
 	/*
 	 * All presets scale from the binned sensor mode config 8 (3040x2880
 	 * binned 2x2 to 1520x1440), with centred crops. Binning averages four
 	 * pixels: indoors it shows about half the colour noise of the
-	 * full-resolution config 7, for some fine detail. In the other binned
-	 * mode, config 10, the firmware's AWB keeps the setfile's default
-	 * white point and the picture is magenta; in configs 7 and 8 it
-	 * converges.
+	 * full-resolution config 7 without MLVNR, for some fine detail. In
+	 * the other binned mode, config 10, the firmware's AWB keeps the
+	 * setfile's default white point and the picture is magenta; in
+	 * configs 7 and 8 it converges.
 	 *
 	 * The driver derives the other call sizes from these crops only
 	 * without upscaling. The binned crops are too small for the portrait

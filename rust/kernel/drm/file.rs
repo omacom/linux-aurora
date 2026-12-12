@@ -233,3 +233,9 @@ impl<T: DriverFile> File<T> {
 }
 
 impl<T: DriverFile> super::private::Sealed for File<T> {}
+
+/// Returns whether the calling task holds DRM master on an active KMS display device.
+pub fn current_is_kms_master() -> bool {
+    // SAFETY: `drm_current_is_kms_master()` inspects `current->files` under its own lock.
+    unsafe { bindings::drm_current_is_kms_master() }
+}

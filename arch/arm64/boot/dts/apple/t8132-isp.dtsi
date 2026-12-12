@@ -29,27 +29,14 @@
 };
 
 &isp {
+	/* ADT isp0 function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
-
-	/* The 12 MP front camera, an IMX958: configuration 5, as on the J616s. */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720: the same window as 1920x1080, scaled down */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
+	apple,center-stage;
 };
+
+#include "isp-imx958.dtsi"
 
 /* The camera powers the ISP from its first stream until it is unbound. */
 &ps_isp_sys {
@@ -116,11 +103,6 @@
 	status = "okay";
 };
 
-/* The ISP companion DARTs sit in the ISP block, as the ISP DARTs do. */
-&dart_isp_companion3 {
-	power-domains = <&ps_isp_sys>;
-};
-
-&dart_isp_companion4 {
-	power-domains = <&ps_isp_sys>;
+&dart_isp_companion5 {
+	status = "okay";
 };

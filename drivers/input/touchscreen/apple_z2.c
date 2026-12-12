@@ -5,6 +5,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/input.h>
@@ -12,6 +13,7 @@
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -35,7 +37,10 @@ struct apple_z2 {
 	struct gpio_desc *reset_gpio;
 	struct input_dev *input_dev;
 	struct completion boot_irq;
+	/* Serializes packet reads and shared tx_buf/rx_buf access */
+	struct mutex io_lock;
 	bool booted;
+	bool irq_enabled;
 	int index_parity;
 	struct touchscreen_properties props;
 	const char *fw_name;
@@ -118,7 +123,7 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 		input_report_abs(z2->input_dev, ABS_MT_WIDTH_MINOR,
 				 le16_to_cpu(fingers[i].tool_minor));
 		input_report_abs(z2->input_dev, ABS_MT_ORIENTATION,
-				 le16_to_cpu(fingers[i].orientation));
+				 (s16)le16_to_cpu(fingers[i].orientation));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MAJOR,
 				 le16_to_cpu(fingers[i].touch_major));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MINOR,
@@ -134,6 +139,8 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	struct spi_transfer xfer;
 	int error;
 	size_t pkt_len;
+
+	guard(mutex)(&z2->io_lock);
 
 	memset(&xfer, 0, sizeof(xfer));
 	len_cmd->cmd = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
@@ -178,7 +185,8 @@ static irqreturn_t apple_z2_irq(int irq, void *data)
 {
 	struct apple_z2 *z2 = data;
 
-	if (unlikely(!z2->booted))
+	/* Pairs with smp_store_release() in apple_z2_load_firmware() */
+	if (unlikely(!smp_load_acquire(&z2->booted)))
 		complete(&z2->boot_irq);
 	else
 		apple_z2_read_packet(z2);
@@ -192,6 +200,7 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 {
 	u8 *cal_data;
 	int cal_size;
+	size_t padded_size;
 	size_t blob_size;
 	u32 checksum;
 	u16 checksum_hdr;
@@ -205,15 +214,18 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 	cal_size = device_property_count_u8(&z2->spidev->dev, CAL_PROP_NAME);
 	if (cal_size < 0)
 		return ERR_PTR(cal_size);
+	if (!cal_size || (size_t)cal_size > (size_t)U16_MAX * 4)
+		return ERR_PTR(-EINVAL);
 
-	blob_size = sizeof(struct apple_z2_hbpp_blob_hdr) + cal_size + sizeof(__le32);
+	padded_size = round_up((size_t)cal_size, 4);
+	blob_size = sizeof(struct apple_z2_hbpp_blob_hdr) + padded_size + sizeof(__le32);
 	u8 *blob_data __free(kfree) = kzalloc(blob_size, GFP_KERNEL);
 	if (!blob_data)
 		return ERR_PTR(-ENOMEM);
 
 	hdr = (struct apple_z2_hbpp_blob_hdr *)blob_data;
 	hdr->cmd = cpu_to_le16(APPLE_Z2_HBPP_CMD_BLOB);
-	hdr->len = cpu_to_le16(round_up(cal_size, 4) / 4);
+	hdr->len = cpu_to_le16(padded_size / 4);
 	hdr->addr = cpu_to_le32(address);
 
 	checksum_hdr = 0;
@@ -230,7 +242,7 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 	checksum = 0;
 	for (i = 0; i < cal_size; i++)
 		checksum += cal_data[i];
-	put_unaligned_le32(checksum, cal_data + cal_size);
+	put_unaligned_le32(checksum, cal_data + padded_size);
 
 	*size = blob_size;
 	return no_free_ptr(blob_data);
@@ -336,7 +348,8 @@ static int apple_z2_load_firmware(struct apple_z2 *z2,
 	}
 
 
-	z2->booted = true;
+	/* Publish booted state before the IRQ thread may call read_packet() */
+	smp_store_release(&z2->booted, true);
 	apple_z2_read_packet(z2);
 	return 0;
 }
@@ -359,20 +372,32 @@ static int apple_z2_boot(struct apple_z2 *z2)
 {
 	int error;
 
+	WRITE_ONCE(z2->booted, false);
 	reinit_completion(&z2->boot_irq);
-	enable_irq(z2->spidev->irq);
-	gpiod_set_value(z2->reset_gpio, 0);
-	if (!wait_for_completion_timeout(&z2->boot_irq, msecs_to_jiffies(20)))
-		return -ETIMEDOUT;
-
-	error = apple_z2_upload_firmware(z2);
-	if (error) {
-		gpiod_set_value(z2->reset_gpio, 1);
-		disable_irq(z2->spidev->irq);
-		return error;
+	if (!z2->irq_enabled) {
+		enable_irq(z2->spidev->irq);
+		z2->irq_enabled = true;
+	}
+	gpiod_set_value_cansleep(z2->reset_gpio, 0);
+	if (!wait_for_completion_timeout(&z2->boot_irq, msecs_to_jiffies(20))) {
+		error = -ETIMEDOUT;
+		goto err_reset;
 	}
 
+	error = apple_z2_upload_firmware(z2);
+	if (error)
+		goto err_reset;
+
 	return 0;
+
+err_reset:
+	if (z2->irq_enabled) {
+		disable_irq(z2->spidev->irq);
+		z2->irq_enabled = false;
+	}
+	WRITE_ONCE(z2->booted, false);
+	gpiod_set_value_cansleep(z2->reset_gpio, 1);
+	return error;
 }
 
 static int apple_z2_probe(struct spi_device *spi)
@@ -395,6 +420,9 @@ static int apple_z2_probe(struct spi_device *spi)
 
 	z2->spidev = spi;
 	init_completion(&z2->boot_irq);
+	error = devm_mutex_init(dev, &z2->io_lock);
+	if (error)
+		return error;
 	spi_set_drvdata(spi, z2);
 
 	/* Reset the device on boot */
@@ -453,9 +481,12 @@ static void apple_z2_shutdown(struct spi_device *spi)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(spi);
 
-	disable_irq(z2->spidev->irq);
+	if (z2->irq_enabled) {
+		disable_irq(z2->spidev->irq);
+		z2->irq_enabled = false;
+	}
 	gpiod_direction_output(z2->reset_gpio, 1);
-	z2->booted = false;
+	WRITE_ONCE(z2->booted, false);
 }
 
 static int apple_z2_suspend(struct device *dev)

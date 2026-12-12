@@ -12,13 +12,27 @@
  * Until the boot loader fills them, the router, NHI, PHY CIO and DART tunables and the host
  * DROM are this board's, from its ADT (the DROM's router UUID from an earlier boot).
  */
-/* ATC2_CIO_AUSS's other parent; kept as the boot loader leaves it */
-&ps_auss {
+/*
+ * The right router's suppliers, disabled in t6050-peripherals.dtsi and
+ * required by acio2, acio2_dart, acio2_pcie_tunnel and apciec2_dart.
+ */
+&ps_atc2_cio {
 	status = "okay";
 };
 
-/* The CIO reconfig request, port 2 (clock gate CIO2_RECONFIG_V) */
-&cio_reconfig0 {
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
+&ps_atc2_cio_auss {
+	status = "okay";
+};
+
+&ps_atc2_pcie {
 	status = "okay";
 };
 

@@ -609,6 +609,38 @@ static size_t admac_cyclic_pos_at_period_end(const struct admac_tx *adtx,
 }
 
 /*
+ * A display ADMAC posts a period's report once the display engine has
+ * played that period, a FIFO's worth after the channel fetched the
+ * period's last bytes and loaded the next descriptor. In between, the
+ * residue is the next period's while the reports still count the
+ * fetched one as in progress, so admac_cyclic_pos() reads a whole period
+ * behind: at the period's end the position steps back to the period's
+ * start, and the PCM core takes that for a wrap of the whole buffer and
+ * stops the stream for an underrun (at every period's end; seen on the
+ * J815 with an HDMI TV). A position behind the last one reported is such
+ * a read: the period whose report is pending is done, provided the
+ * period after it was submitted. That is counted in descriptors, not
+ * compared with submitted_pos: with a buffer of a few periods the
+ * descriptors in flight can span more than a buffer, beyond what
+ * admac_cyclic_pos_after() can order. Never behind the last position.
+ */
+static size_t admac_display_pos(const struct admac_tx *adtx,
+				const struct admac_residue_read *r, size_t pos)
+{
+	size_t ahead;
+
+	if (pos == adtx->reported_pos ||
+	    admac_cyclic_pos_after(adtx, adtx->reported_pos, pos))
+		return pos;
+
+	if (admac_read_reports(r) + 2 > adtx->nperiods_outstanding)
+		return adtx->reported_pos;
+	ahead = (pos + adtx->period_len) % (2 * adtx->buf_len);
+	return admac_cyclic_pos_after(adtx, adtx->reported_pos, ahead) ?
+	       ahead : adtx->reported_pos;
+}
+
+/*
  * Read from hardware the residue of a cyclic dmaengine transaction.
  *
  * The read is repeated while it is caught in a period's end (see
@@ -640,6 +672,8 @@ static u32 admac_cyclic_read_residue(struct admac_data *ad, int channo,
 	}
 	if (i == ADMAC_RESIDUE_READS)
 		pos = admac_cyclic_pos_at_period_end(adtx, &r);
+	else if (ad->display)
+		pos = admac_display_pos(adtx, &r, pos);
 	adtx->reported_pos = pos;
 
 	return adtx->buf_len - pos % adtx->buf_len;
@@ -1598,14 +1632,10 @@ static int admac_runtime_resume(struct device *dev)
  * client still holds (genpd gates the domain at noirq), and its client won't
  * configure it again: only a new hw_params does that.
  */
-static int __maybe_unused admac_resume_early(struct device *dev)
+static void admac_mark_lost(struct admac_data *ad)
 {
-	struct admac_data *ad = dev_get_drvdata(dev);
 	unsigned long flags;
 	int i;
-
-	if (!pm_suspend_via_firmware())
-		return 0;
 
 	mutex_lock(&ad->cache_alloc_lock);
 	ad->ctl_programmed = false;
@@ -1616,13 +1646,39 @@ static int __maybe_unused admac_resume_early(struct device *dev)
 		ad->channels[i].lost = true;
 		spin_unlock_irqrestore(&ad->channels[i].lock, flags);
 	}
+}
 
+static int admac_resume_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	admac_mark_lost(ad);
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+static int admac_restore_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (pm_hibernate_restored_cold())
+		admac_mark_lost(ad);
+	return 0;
+}
+#endif
+
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(NULL, admac_resume_early)
+	.resume_early = pm_sleep_ptr(admac_resume_early),
+	.thaw_early = pm_sleep_ptr(admac_resume_early),
+#ifdef CONFIG_HIBERNATION
+	.restore_early = admac_restore_early,
+#else
+	.restore_early = pm_sleep_ptr(admac_resume_early),
+#endif
 	RUNTIME_PM_OPS(admac_runtime_suspend, admac_runtime_resume, NULL)
 };
 
@@ -1832,7 +1888,14 @@ static const struct admac_hw admac_t8152_hw = {
 	.t8152_layout = true,
 };
 
+/* The T8152 display ADMACs: T8152's 0x40000 channel layout with the display profile */
+static const struct admac_hw admac_t8152_display_hw = {
+	.t8152_layout = true,
+	.display = true,
+};
+
 static const struct of_device_id admac_of_match[] = {
+	{ .compatible = "apple,t8152-display-admac", .data = &admac_t8152_display_hw },
 	{ .compatible = "apple,t6050-display-admac", .data = &admac_t6050_display_hw },
 	{ .compatible = "apple,t8152-admac", .data = &admac_t8152_hw },
 	{ .compatible = "apple,t8140-admac", .data = &admac_t8140_hw },

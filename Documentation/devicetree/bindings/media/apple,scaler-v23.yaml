@@ -21,8 +21,8 @@ description: |
   gate belongs to that DART, rather than the scaler functional domains.
   Keep the device disabled until its firmware handoff, clocks,
   power and reset ownership have been qualified. They have been on
-  T8142, whose firmware core the OS starts from the image the boot
-  loader pre-loads.
+  T8142, T6050 and T8152, whose firmware cores the OS starts from the
+  image the boot loader pre-loads.
 
 properties:
   compatible:
@@ -55,8 +55,17 @@ properties:
 
   power-domains:
     minItems: 1
-    maxItems: 2
-    description: Functional MSR and ASE core domains where their providers are qualified.
+    maxItems: 3
+    description: |
+      Functional MSR and ASE core domains where their providers are qualified,
+      plus an optional PMP performance domain ("perf") that raises the SoC rail
+      while scaling jobs run.
+
+  power-domain-names:
+    items:
+      - const: msr
+      - const: ase
+      - const: perf
 
   resets:
     maxItems: 1
@@ -93,9 +102,7 @@ allOf:
       properties:
         compatible:
           contains:
-            enum:
-              - apple,t6050-scaler
-              - apple,t8142-scaler
+            const: apple,t6050-scaler
     then:
       properties:
         power-domains:
@@ -110,14 +117,28 @@ allOf:
       properties:
         compatible:
           contains:
-            enum:
-              - apple,t6050-scaler
-              - apple,t8152-scaler
+            const: apple,t8142-scaler
     then:
       properties:
-        status:
-          const: disabled
+        power-domains:
+          minItems: 2
+          maxItems: 3
       required:
-        - status
+        - clocks
+        - power-domains
+        - resets
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8152-scaler
+    then:
+      properties:
+        power-domains:
+          minItems: 2
+          maxItems: 3
+      required:
+        - power-domains
 
 additionalProperties: false

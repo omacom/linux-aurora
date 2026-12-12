@@ -167,7 +167,13 @@
 			label = "pmp-jpg";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_jpg>;
-			status = "disabled";
+			/*
+			 * soc-device 27 (JPEG0/JPEG): ACK flag clear, DVFS slot 0x220,
+			 * JPG0/1-FAB-VMAX = class 0x21 level 2 in J516C 14.7 & 27.2 ADTs.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x220 0>;
+			apple,dvfs-request-levels = <0x21 2>;
 		};
 
 		pmp_report_scodec: report@1b {
@@ -247,6 +253,8 @@
 		#size-cells = <0>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 723 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
 
 		pmic1: pmic@b {
 			compatible = "apple,chapel-pmic", "apple,spmi-nvmem";
@@ -257,8 +265,20 @@
 				#address-cells = <1>;
 				#size-cells = <1>;
 
+				rtc_ctrl: rtc-ctrl@2000 {
+					reg = <0x2000 0x1>;
+				};
+
 				pm_setting: pm-setting@2001 {
 					reg = <0x2001 0x1>;
+				};
+
+				rtc_alarm: rtc-alarm@2008 {
+					reg = <0x2008 0x4>;
+				};
+
+				rtc_alarm_mask: rtc-alarm-mask@200e {
+					reg = <0x200e 0x1>;
 				};
 
 				rtc_offset: rtc-offset@2100 {
@@ -345,13 +365,13 @@
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
 
-		smc_gpio: gpio@67500000 {
+		smc_gpio: gpio {
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
 		};
 
-		smc_gpio_low: gpio@67700000 {
+		smc_gpio_low: gpio-low {
 			compatible = "apple,smc-low-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -359,6 +379,7 @@
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
+			#thermal-sensor-cells = <1>;
 		};
 
 		smc_reboot: reboot {
@@ -371,8 +392,13 @@
 
 		rtc {
 			compatible = "apple,smc-rtc";
-			nvmem-cells = <&rtc_offset>;
-			nvmem-cell-names = "rtc_offset";
+			nvmem-cells = <&rtc_offset>, <&rtc_ctrl>, <&rtc_alarm>,
+				<&rtc_alarm_mask>;
+			nvmem-cell-names = "rtc_offset", "rtc_ctrl", "rtc_alarm",
+				"rtc_alarm_mask";
+			/* The PMIC's RTC alarm, peripheral interrupt 2 of nub-spmi0 */
+			interrupts-extended = <&nub_spmi 2 IRQ_TYPE_EDGE_RISING>;
+			wakeup-source;
 		};
 	};
 
@@ -456,6 +482,14 @@
 
 		las {
 			compatible = "apple,t6031-aop-las", "apple,aop-las";
+		};
+
+		aop_accel: accel {
+			compatible = "apple,t6031-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6031-aop-gyro", "apple,aop-gyro";
 		};
 	};
 

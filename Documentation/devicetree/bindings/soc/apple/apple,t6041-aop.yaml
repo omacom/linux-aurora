@@ -23,6 +23,7 @@ description:
 properties:
   compatible:
     enum:
+      - apple,t6040-aop
       - apple,t6041-aop
       - apple,t8132-aop
 

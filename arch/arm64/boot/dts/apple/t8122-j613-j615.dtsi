@@ -55,6 +55,11 @@
 	apple,machine-kind = "MacBook Air";
 };
 
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
+};
+
 &i2c3 {
 	jack_codec: codec@4b {
 		compatible = "cirrus,cs42l84";
@@ -79,6 +84,10 @@
 };
 
 &mtp_dart {
+	status = "okay";
+};
+
+&dart_mtp_companion1 {
 	status = "okay";
 };
 
@@ -110,6 +119,24 @@
 
 #include "isp-imx558-cfg0.dtsi"
 
+/*
+ * The Wi-Fi/Bluetooth module's CLKREQ# is wired to the SoC (both J613 and J615
+ * ADTs give the Wi-Fi bridge a CLKREQ function), so the link may use Clock PM
+ * and the L1 PM Substates.
+ */
+&port00 {
+	supports-clkreq;
+};
+
+/*
+ * With WoWLAN armed for a deep sleep the SMC relays, the radio keeps running
+ * through it and its first BAR0 read after the link comes back completes (25 of
+ * 25 relayed deep sleeps on J613), so brcmfmac may keep WoWLAN across it.
+ */
+&wifi0 {
+	apple,wowl-deep-hot-resume;
+};
+
 &isp {
 	apple,platform-id = <18>;
 	apple,temporal-filter = <1>;
@@ -134,9 +161,12 @@
 / {
 	/*
 	 * Fanless, same die and the same six CPU die sensors on both: every
-	 * die sensor throttles both clusters, E weighted 3:1 and capped at
-	 * state 3. Trips as on the J700; sustainable-power from J613 and J615
-	 * load tests.
+	 * die sensor throttles both CPU clusters and the GPU as power actors,
+	 * E weighted 3:1 against P and GPU and capped at state 3. Trips and
+	 * 500 ms polling match the J413/J700 fanless layouts; sustainable-power
+	 * (6 W) comes from J613 and J615 load tests. Keeping switch-on at 58 C
+	 * with 500 ms idle polling prevents cold-start bursts from overshooting
+	 * during a 2 s blind window or resetting the governor on a 60 C dip.
 	 */
 	thermal-zones {
 		cpu-e0-thermal {
@@ -184,6 +214,12 @@
 						<&cpu_e2 THERMAL_NO_LIMIT 3>,
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
+				};
+
+				map2 {
+					trip = <&cpu_e0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};
@@ -234,6 +270,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_e1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -282,6 +324,12 @@
 						<&cpu_e2 THERMAL_NO_LIMIT 3>,
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
+				};
+
+				map2 {
+					trip = <&cpu_p0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};
@@ -332,6 +380,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -380,6 +434,12 @@
 						<&cpu_e2 THERMAL_NO_LIMIT 3>,
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
+				};
+
+				map2 {
+					trip = <&cpu_p2_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};
@@ -430,17 +490,70 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p3_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 	};
 };
 
 &mcc {
-	apple,boot-dma-devices = <&pmp>;
 	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls on J613/J615, matching the 27.2.0
+	 * internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+	/*
+	 * DRM owns swap slots 0 and 1 here (no apple,iomfb-surfaces), so
+	 * the software camera indicator takes slot 3, as verified on J615.
+	 */
+	apple,camera-indicator-surface = <3>;
+};
+
+/* The SMC's wake reasons (J613 and J615 ADTs, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 11 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "charger", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
 &sleep {
 	apple,debug-port = <&hpm0>;
+	apple,wake-enable = <155 208>;
 	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aop-spmi1/stockholm-spmi (USID 9): Stockholm NFC controller.
+ * Interrupts 224-230 sit on aop-spmi1 (error 227, host-wake 229,
+ * data-ready 230) and VEN is SMC GPIO gP0f (template 0x00800000 in t8122.dtsi).
+ */
+&aop_spmi1 {
+	status = "okay";
+
+	stockholm: nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi1>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio 0xf GPIO_ACTIVE_HIGH>;
+	};
 };

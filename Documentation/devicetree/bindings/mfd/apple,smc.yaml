@@ -16,7 +16,9 @@ description:
 properties:
   compatible:
     oneOf:
-      - description: T8152 SMC with read-only hardware monitoring.
+      - description:
+          T8152 SMC. Telemetry and DT-described outputs by default; adds
+          notifications, power supply and input when apple,notifications is set.
         const: apple,t8152-smc
       - const: apple,t6050-smc
       - items:
@@ -51,6 +53,13 @@ properties:
   mboxes:
     maxItems: 1
 
+  apple,notifications:
+    type: boolean
+    description:
+      Enable SMC notifications (NTAP), wakeup source, power supply and input
+      sub-devices on SoCs that default to the telemetry-only profile (such as
+      apple,t8152-smc).
+
   apple,sleep-wake-type:
     type: boolean
     description:
@@ -69,6 +78,19 @@ properties:
       what the SoC's sleep sequence powers on itself. Without the property
       pmVC is not written.
 
+  apple,sleep-low-pins:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 4
+    items:
+      maximum: 0xff
+    description:
+      SMC GPIO numbers (the number in the GPIO's gPxx key) that are driven
+      low before the SMC is told of a suspend-to-RAM and high again after the
+      wake, for a supply that has to be off while the machine sleeps and that
+      no driver switches at that point. On the J314s this is GPIO 26, the SD
+      card reader's power enable.
+
   gpio:
     oneOf:
       - $ref: /schemas/gpio/apple,smc-gpio.yaml
@@ -76,6 +98,11 @@ properties:
 
   gpio-low:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
+
+  gpio-pcio:
+    description:
+      The pcIO outputs beside a gP bank in "gpio" (a board that has both).
+    $ref: /schemas/gpio/apple,smc-pcio-gpio.yaml
 
   reboot:
     $ref: /schemas/power/reset/apple,smc-reboot.yaml
@@ -85,6 +112,14 @@ properties:
 
   hwmon:
     $ref: /schemas/hwmon/apple,smc-hwmon.yaml
+
+  apple,sleep-late-notice:
+    type: boolean
+    description:
+      The SMC is told of a deep sleep last, after SEP and the other
+      coprocessors have stopped, over the bounded, interrupt-independent
+      transport for the SMC's saved state. Without the property the SMC is
+      told when the sleep controller's SoC sequence says so.
 
   apple,wake-reasons:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -101,6 +136,15 @@ properties:
     minItems: 1
     maxItems: 64
     description: The names of the bits in apple,wake-reasons, in the same order.
+
+  apple,dark-wake-reasons:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 64
+    description: |
+      Names from apple,wake-reason-names whose wake, when it is the only bit in
+      the wake record, needs nothing from user space: the system goes back to
+      sleep with user space frozen and the outputs off.
 
 additionalProperties: false
 

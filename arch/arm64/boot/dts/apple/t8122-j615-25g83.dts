@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Experimental J615 with the J613 25G83 DCP and PMP profile. m1n1 hands the
- * display over only with chosen.asahi,j615-25g83-experimental=1.
+ * Experimental J615 with the J613 25G83 DCP and PMP profile. aura hands the
+ * display over only with chosen.aurora,j615-25g83-experimental=1.
  */
 #include "t8122-j615.dts"
 #include "t8122-j613-dcp-25g83.dtsi"
@@ -20,3 +20,10 @@
 &mtp_mt {
 	apple,power-method = <2>;
 };
+
+/* Deep sleep has been through full sleeps and wakes on the 27.2 J615 only. */
+&sleep {
+	/delete-property/ apple,sleep-tested;
+};
+
+#include "macbook-air-15-camera-cutout.dtsi"

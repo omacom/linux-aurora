@@ -234,6 +234,11 @@ struct vif_saved_ie {
  * @saved_ie: saved IE info for a vif.
  * @list: linked list.
  * @mgmt_tx: completion for management frame transmit.
+ * @link_down: completion for the link down event a disconnect before a suspend waits for.
+ * @join_cancel_done: completion signaled when a cancelled join ends.
+ * @join_canceling: true while waiting for a cancelled join to end.
+ * @join_reset: the firmware was reset during that wait; the next connect
+ *	admits a replacement once no firmware event is still queued.
  * @mgmt_tx_status: status of last management frame sent to firmware.
  * @mgmt_tx_id:
  * @mgmt_rx_reg: registered rx mgmt frame types.
@@ -251,6 +256,10 @@ struct brcmf_cfg80211_vif {
 	struct vif_saved_ie saved_ie;
 	struct list_head list;
 	struct completion mgmt_tx;
+	struct completion link_down;
+	struct completion join_cancel_done;
+	bool join_canceling;
+	bool join_reset;
 	unsigned long mgmt_tx_status;
 	u32 mgmt_tx_id;
 	u16 mgmt_rx_reg;
@@ -370,6 +379,39 @@ struct brcmf_cfg80211_wowl {
 };
 
 /**
+ * struct brcmf_ps_nap - load-adaptive PM2 sleep return of the primary interface
+ *
+ * @work: deferrable sampler of the frame counters.
+ * @lock: serialises the fields below and the sampler's firmware writes with
+ *	power-save changes, interface up/down and resume.
+ * @frames: rx + tx packets at the last sample.
+ * @stamp: jiffies at the last sample.
+ * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
+ * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
+ * @applied_dtim: last bcn_li_dtim value written to firmware.
+ * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+ * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
+ * @dtim_prd_valid: AP DTIM period was queried for the current association.
+ * @armed: power save is on with no user timeout, so the sampler runs. Kept
+ *	while the primary interface is down.
+ * @up: the primary interface is up.
+ */
+struct brcmf_ps_nap {
+	struct delayed_work work;
+	struct mutex lock;
+	unsigned long frames;
+	unsigned long stamp;
+	u32 applied_ret_ms;
+	u32 applied_bcn_ret_ms;
+	u8 applied_dtim;
+	u8 idle_ticks;
+	bool dtim_unsupported;
+	bool dtim_prd_valid;
+	bool armed;
+	bool up;
+};
+
+/**
  * struct brcmf_cfg80211_info - dongle private data of cfg80211 interface
  *
  * @wiphy: wiphy object for cfg80211 interface.
@@ -404,6 +446,7 @@ struct brcmf_cfg80211_wowl {
  * @vif_event: vif event signalling.
  * @wowl: wowl related information.
  * @pno: information of pno module.
+ * @ps_nap: load-adaptive PM2 sleep return.
  */
 struct brcmf_cfg80211_info {
 	struct wiphy *wiphy;
@@ -448,7 +491,9 @@ struct brcmf_cfg80211_info {
 	struct brcmu_d11inf d11inf;
 	struct brcmf_assoclist_le assoclist;
 	struct brcmf_cfg80211_wowl wowl;
+	bool radio_downed;
 	struct brcmf_pno_info *pno;
+	struct brcmf_ps_nap ps_nap;
 	u8 ac_priority[MAX_8021D_PRIO];
 };
 

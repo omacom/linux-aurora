@@ -37,32 +37,9 @@
 	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
 };
 
-&smc_gpio_low {
-	apple,output-templates = <0xe 0x00800000>;
-};
-
 /* The 16-inch M4 Max chassis has High Power mode, as on the J616s */
 &clpc {
 	apple,high-power-mode;
-};
-
-/*
- * ADT aop-spmi0/stockholm-spmi: the Stockholm NFC controller at SPMI 9, its
- * interrupts in 224-230 and its enable on SMC gp0e, as on the J616s.
- */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &panel {
@@ -169,3 +146,5 @@
 &scaler1 {
 	status = "okay";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

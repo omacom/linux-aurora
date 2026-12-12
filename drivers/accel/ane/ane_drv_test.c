@@ -352,12 +352,114 @@ static void ane_dart_scratch_in_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &b));
 }
 
+static void ane_dart_scratch_slot_bounds_test(struct kunit *test)
+{
+	struct ane_device *ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	struct drm_mm_node *unmapped, *host;
+	struct drm_mm *mm;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+	ane->shift = 14;
+	mm = &ane->mm;
+
+	/* One page above zero up to 64 pages: page 0 is the NULL guard page. */
+	drm_mm_init(mm, ANE_TEST_PG, 63 * ANE_TEST_PG);
+	unmapped = ane_test_node(test, mm, 5, 3, ANE_MM_BO_UNMAPPED);
+
+	/* Below allocator start (NULL guard page) and straddling bounds. */
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 0, ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, ANE_TEST_PG / 2,
+						    ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 63 * ANE_TEST_PG,
+						    2 * ANE_TEST_PG, &host),
+			-ERANGE);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Zero-size and wrapping requests must be rejected. */
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 0, 0, &host), -EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 10 * ANE_TEST_PG,
+						    0, &host), -EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, U64_MAX - ANE_TEST_PG + 1,
+						    ANE_TEST_PG, &host),
+			-EINVAL);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Partial overlap with an active scratch page must be rejected. */
+	ane->scratch[0].iova = 5 * ANE_TEST_PG;
+	ane->scratch[0].host = unmapped;
+	ane->scratch_pages = 1;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 5 * ANE_TEST_PG + SZ_4K,
+						    ANE_TEST_PG, &host),
+			-EBUSY);
+	KUNIT_EXPECT_NULL(test, host);
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 5 * ANE_TEST_PG - SZ_4K,
+						    ANE_TEST_PG, &host),
+			-EBUSY);
+	KUNIT_EXPECT_NULL(test, host);
+
+	/* Full scratch table and invalid counts must not overrun scratch[]. */
+	for (i = 0; i < ANE_DART_SCRATCH_MAX; i++) {
+		ane->scratch[i].iova = (20 + i) * ANE_TEST_PG;
+		ane->scratch[i].host = NULL;
+	}
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX + 2;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	ane->scratch_pages = -1;
+	KUNIT_EXPECT_EQ(test, ane_dart_scratch_slot(ane, 40 * ANE_TEST_PG,
+						    ANE_TEST_PG, &host),
+			-ENOSPC);
+	KUNIT_EXPECT_NULL(test, host);
+
+	drm_mm_remove_node(unmapped);
+	drm_mm_takedown(mm);
+}
+
+static void ane_dart_scratch_in_bounds_test(struct kunit *test)
+{
+	struct ane_device *ane = kunit_kzalloc(test, sizeof(*ane), GFP_KERNEL);
+	struct drm_mm_node a = {}, b = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ane);
+
+	ane->scratch[0].host = &a;
+	ane->scratch[ANE_DART_SCRATCH_MAX - 1].host = &b;
+
+	ane->scratch_pages = -1;
+	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, &a));
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX;
+	KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &b));
+
+	ane->scratch_pages = ANE_DART_SCRATCH_MAX + 4;
+	KUNIT_EXPECT_TRUE(test, ane_dart_scratch_in(ane, &b));
+	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, NULL));
+}
+
 static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_bo_iova_size_test),
 	KUNIT_CASE_PARAM(ane_bo_check_size_test, ane_bo_size_gen_params),
 	KUNIT_CASE(ane_dart_scratch_page_zeroed_test),
 	KUNIT_CASE(ane_dart_scratch_slot_test),
 	KUNIT_CASE(ane_dart_scratch_in_test),
+	KUNIT_CASE(ane_dart_scratch_slot_bounds_test),
+	KUNIT_CASE(ane_dart_scratch_in_bounds_test),
 	{}
 };
 

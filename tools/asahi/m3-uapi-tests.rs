@@ -875,6 +875,179 @@ fn unsupported_firmware_cannot_reach_the_existing_profile() {
 }
 
 #[test]
+fn empty_compute_streams_translate_as_no_ops_while_keeping_validation() {
+    let queue = QueueUscWindow {
+        base: USC_WINDOW_SIZE,
+        user_start: 0x4000,
+        user_end: 2 * USC_WINDOW_SIZE,
+    };
+    let region = Region {
+        start: 0x4000,
+        end: 0x8000,
+        writable: false,
+    };
+    let base_cmd = UapiComputeCommand {
+        flags: 0,
+        sampler_count: 0,
+        control_stream_base: 0x2d_ffe5_c000,
+        control_stream_end: 0x2d_ffe5_c000,
+        sampler_heap: 0,
+        helper: UapiHelperProgram {
+            binary: 0,
+            config: 0,
+            data: 0,
+        },
+        timestamps: UapiTimestamps {
+            start: UapiTimestamp { handle: 0, offset: 0 },
+            end: UapiTimestamp { handle: 0, offset: 0 },
+        },
+    };
+    // Both non-zero and zero empty streams translate without reading GPU memory.
+    for addr in [0x2d_ffe5_c000, 0] {
+        let cmd = UapiComputeCommand {
+            control_stream_base: addr,
+            control_stream_end: addr,
+            ..base_cmd
+        };
+        let translated =
+            translate_compute_command(cmd, UapiAttachmentList::EMPTY, queue, &region).unwrap();
+        assert!(translated.is_empty());
+        assert_eq!(translated.control_stream_base, addr);
+        assert_eq!(translated.control_stream_end, addr);
+        assert_eq!(translated.control_stream_terminator, 0);
+    }
+    // Misaligned empty and reversed streams remain rejected.
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                control_stream_base: 0x4002,
+                control_stream_end: 0x4002,
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::AddressAlignment)
+    );
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                control_stream_base: 0x4008,
+                control_stream_end: 0x4004,
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::AddressAlignment)
+    );
+    // Flags, sampler, and helper validation still apply to empty streams.
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand { flags: 1, ..base_cmd },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::FlagsUnknownBits)
+    );
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                sampler_count: 1,
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::SamplerPair)
+    );
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                helper: UapiHelperProgram {
+                    binary: 9,
+                    config: 0,
+                    data: 0x4000,
+                },
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::HelperProgram)
+    );
+    // Empty compute streams requesting timestamps are rejected instead of
+    // silently leaving timestamp destinations untouched.
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                timestamps: UapiTimestamps {
+                    start: UapiTimestamp { handle: 1, offset: 0 },
+                    end: UapiTimestamp { handle: 0, offset: 0 },
+                },
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::EmptyStreamTimestamps)
+    );
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                timestamps: UapiTimestamps {
+                    start: UapiTimestamp { handle: 0, offset: 0 },
+                    end: UapiTimestamp { handle: 2, offset: 8 },
+                },
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::EmptyStreamTimestamps)
+    );
+    // Non-empty streams still check readability, accept timestamps, and
+    // compute terminator = end - 4.
+    let non_empty = translate_compute_command(
+        UapiComputeCommand {
+            control_stream_base: 0x4000,
+            control_stream_end: 0x4010,
+            timestamps: UapiTimestamps {
+                start: UapiTimestamp { handle: 1, offset: 0 },
+                end: UapiTimestamp { handle: 2, offset: 8 },
+            },
+            ..base_cmd
+        },
+        UapiAttachmentList::EMPTY,
+        queue,
+        &region,
+    )
+    .unwrap();
+    assert!(!non_empty.is_empty());
+    assert_eq!(non_empty.control_stream_terminator, 0x400c);
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                control_stream_base: 0x8000,
+                control_stream_end: 0x8010,
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::AddressRange)
+    );
+}
+
+#[test]
 fn firmware_profile_agrees_with_the_actual_c_header() {
     assert_eq!(
         layout()["profile.params_required"].0 as u64,

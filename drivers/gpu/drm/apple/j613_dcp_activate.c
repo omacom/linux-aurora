@@ -7,6 +7,7 @@
 #include <linux/sizes.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/j613-display.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -33,8 +34,8 @@ bool apple_t8122_25g83_board(void)
 	int len = 0;
 	bool ok;
 
-	if (chosen)
-		optin = of_get_property(chosen, J615_25G83_OPT_IN, &len);
+	if (chosen && !aurora_chosen_read_string(chosen, J615_25G83_OPT_IN, &optin))
+		len = strlen(optin) + 1;
 	ok = t8122_25g83_board(of_machine_is_compatible("apple,j613"),
 			       of_machine_is_compatible("apple,j615"), optin, len);
 	of_node_put(chosen);
@@ -152,7 +153,7 @@ out:
 
 static int j613_pmp_values(struct device_node *pmp)
 {
-	struct device_node *values = of_find_node_by_path("/chosen/asahi,t8122-pmp");
+	struct device_node *values = aurora_chosen_find_node("t8122-pmp");
 	struct property *prop, *copy;
 	const char *uuid;
 	const u8 *table;
@@ -344,13 +345,12 @@ static int __init j613_external_gate(struct device_node *display)
 	int len, ret = -EINVAL, i, count = 0;
 
 	chosen = of_find_node_by_path("/chosen");
-	opt = chosen ? of_get_property(chosen, "asahi,j613-25g83-dcpext", &len) : NULL;
-	if (!opt || len != 2 || opt[0] != '1' || opt[1]) {
+	if (aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) ||
+	    strcmp(opt, "1")) {
 		of_node_put(chosen);
 		return 0;
 	}
-	loader_result = of_get_property(chosen, "asahi,j613-25g83-dcpext-result", &len);
-	if (loader_result && len > 0 && loader_result[len - 1] == 0)
+	if (!aurora_chosen_read_string(chosen, "j613-25g83-dcpext-result", &loader_result))
 		pr_info("J613 native26 external loader result: %s\n", loader_result);
 	else
 		pr_info("J613 native26 external loader result: absent or malformed\n");
@@ -515,8 +515,8 @@ int __init apple_j613_25g83_coldplug(void)
 	}
 	/* A J615 25G83 device tree alone is not consent: the owner's opt-in is. */
 	if (!apple_t8122_25g83_board()) {
-		pr_info("J615/25G83 display handoff not admitted: no /chosen/%s = \"1\"\n",
-			J615_25G83_OPT_IN);
+		pr_info("J615/25G83 display handoff not admitted: no /chosen/aurora,%s (or asahi,%s) = \"1\"\n",
+			J615_25G83_OPT_IN, J615_25G83_OPT_IN);
 		ret = -EPERM;
 		goto out;
 	}

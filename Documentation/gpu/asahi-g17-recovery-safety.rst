@@ -1,5 +1,5 @@
 G17 repeated-timeout containment
-===============================
+================================
 
 The 73f audit found workload-reachable host-liveness hazards. The journal
 alone cannot attribute the observed machine reset to one of them; no hardware

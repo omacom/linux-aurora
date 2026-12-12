@@ -12,9 +12,9 @@ use crate::shim;
 use kernel::prelude::*;
 
 /// The raw-extent owner opens this whole partition (the iBoot system container,
-/// where the gigalocker lives) and serves the gigalocker window directly. The
-/// name is only a hint: the opened device must be on the internal NVMe disk.
-pub(crate) const OWNER_PATH: &CStr = c"/dev/disk/by-partlabel/iBootSystemContainer";
+/// where the gigalocker lives) on the internal ANS NVMe disk and serves the
+/// gigalocker window directly.
+pub(crate) const OWNER_LABEL: &CStr = c"iBootSystemContainer";
 
 const BLOCK_SIZE: usize = 0x1000;
 const SLOT_SIZE: usize = 0x9000;
@@ -89,6 +89,10 @@ pub(crate) struct Store {
     repaired_records: usize,
     /// Set with `xart_guard`: refuses writes to records Linux did not create.
     guard: Option<crate::xart_guard::Guard>,
+    /// Live keys whose reads were delivered to the enclave while this store is
+    /// read-only (initrd bring-up or read-only retry before `finish_attach()`).
+    /// Writable stores leave this empty and forward directly to `guard`.
+    delivered_reads: crate::xart_guard::DeliveredReads,
 }
 
 fn le32(bytes: &[u8], off: usize) -> u32 {
@@ -119,7 +123,7 @@ impl Store {
     /// an override of it. Writes additionally require a single-owner extent
     /// with no snapshots or pending revert, checked on the same block handle.
     pub(crate) fn open_owner(writes_enabled: bool, start_sector: u64) -> Result<Store> {
-        let file = shim::StoreFile::open_internal_block(OWNER_PATH, writes_enabled)?;
+        let file = shim::StoreFile::open_internal_block(OWNER_LABEL, writes_enabled)?;
         let base = crate::xart_apfs::locate(&file, writes_enabled)?;
         if start_sector != 0 {
             if start_sector.checked_mul(512).ok_or(EINVAL)? != base {
@@ -184,6 +188,7 @@ impl Store {
             duplicate_records: 0,
             repaired_records: 0,
             guard: None,
+            delivered_reads: crate::xart_guard::DeliveredReads::new(),
         };
         store.scan()?;
         // Serving an empty or unrelated 6 MiB mapping is the failure mode that
@@ -310,7 +315,7 @@ impl Store {
         self.file.sync()
     }
 
-    pub(crate) fn read(&mut self, key: &Key) -> Result<Option<KVec<u8>>> {
+    fn read_record(&self, key: &Key) -> Result<Option<KVec<u8>>> {
         if !valid_key(key) {
             return Err(EINVAL);
         }
@@ -342,6 +347,36 @@ impl Store {
         let mut value = KVec::with_capacity(len, GFP_KERNEL)?;
         value.extend_from_slice(&raw[PAYLOAD..PAYLOAD + len], GFP_KERNEL)?;
         Ok(Some(value))
+    }
+
+    pub(crate) fn read(&self, key: &Key) -> Result<Option<KVec<u8>>> {
+        self.read_record(key)
+    }
+
+    pub(crate) fn note_read_delivered(&mut self, key: &Key) {
+        if !self.writes_enabled {
+            let live = self.find(key).is_some();
+            self.delivered_reads.record(key, live);
+        }
+        if let Some(guard) = self.guard.as_mut() {
+            guard.note_read(key);
+        }
+    }
+
+    /// Returns and clears the keys whose reads were delivered through this
+    /// read-only store, so `finish_attach()` can hand them to the reopened store.
+    pub(crate) fn take_delivered_reads(&mut self) -> crate::xart_guard::DeliveredReads {
+        self.delivered_reads.take()
+    }
+
+    /// Replays keys whose reads were delivered before this store was reopened.
+    /// Writable stores forward directly to `guard` (no-op when unguarded) and
+    /// never populate `delivered_reads`; read-only fallback stores retain live
+    /// keys for a later `finish_attach()` retry.
+    pub(crate) fn replay_delivered_reads(&mut self, prior: &crate::xart_guard::DeliveredReads) {
+        for key in prior.as_slice() {
+            self.note_read_delivered(key);
+        }
     }
 
     pub(crate) fn write(&mut self, key: &Key, value: &[u8]) -> Result<()> {
@@ -399,7 +434,7 @@ impl Store {
     /// Saves the current value of `key` before the guard lets the enclave
     /// rewrite it, and logs the rewrite. Refuses it when that fails.
     fn save_previous(&mut self, key: &Key, why: crate::xart_guard::Rewrite) -> Result<()> {
-        let saved = match self.read(key) {
+        let saved = match self.read_record(key) {
             Ok(Some(value)) => crate::xart_guard::save_previous(key, &value),
             Ok(None) => Err(ENOENT),
             Err(e) => Err(e),
@@ -463,7 +498,10 @@ impl Store {
     /// create. See [`crate::xart_guard`].
     pub(crate) fn set_guard(&mut self, level: u8) -> Result<()> {
         let keys = self.live_keys()?;
-        self.guard = Some(crate::xart_guard::Guard::open(level, keys));
+        let mut guard = crate::xart_guard::Guard::open(level, keys);
+        let prior = self.delivered_reads.take();
+        guard.note_reads(prior.as_slice());
+        self.guard = Some(guard);
         Ok(())
     }
 

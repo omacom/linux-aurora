@@ -23,11 +23,12 @@
 //! ```
 //!
 //! The mailbox word carries no operation: `data` is the request length, and
-//! in the reply `type` is the status and `data` the reply length. Nothing
-//! here is reachable from userspace except the digest itself, read-only for
-//! root in `diag/local_policy_digest`. No operation that changes policy or
-//! nonce state is sent, and a message the driver did not ask for is counted
-//! as unhandled.
+//! in the reply `type` is the status and `data` the reply length. The digest
+//! is read-only for root in `diag/local_policy_digest`. Beyond that, root can
+//! send the requests in [`USER_OPS`] through `/dev/sep-pnon` (see
+//! `pnon_dev`), which is how Linux creates the LocalPolicy of a new volume
+//! group; any other operation is refused before it reaches the enclave. A
+//! message the driver did not ask for is counted as unhandled.
 
 use super::*;
 use crate::proto::*;
@@ -118,6 +119,13 @@ static_assert!(HEADER_LEN <= 2 * SEP_PAGE && DIGEST_REPLY_LEN <= 2 * SEP_PAGE);
 /// recording.
 pub(crate) const PNON_TIMEOUT_MS: u32 = 2000;
 
+/// How long a request that rewrites the policy record gets: each rewrite is
+/// a saved previous value plus a flushed xART write on the host. The
+/// keystore's 6 s floor, plus 30 s for a host stall: an answer within that
+/// is the request's own, and a slow commit simply finishes inside its
+/// window.
+pub(crate) const PNON_REWRITE_TIMEOUT_MS: u32 = 36_000;
+
 /// The request word for `len` out-of-line bytes.
 pub(crate) const fn request_message(len: u32) -> Message {
     Message {
@@ -170,6 +178,87 @@ pub(crate) enum Outcome {
     Malformed,
     /// No answer within [`PNON_TIMEOUT_MS`].
     NoReply,
+    /// A whole reply was kept for the caller (see [`check_full`]); this is
+    /// the service's result word from its header.
+    Reply { result: u32 },
+}
+
+/// The operations root may send through `/dev/sep-pnon`, each answered with
+/// result 0 by an enclave when Linux sent it: the nonce reads, the pairing
+/// check, a local-policy nonce transaction (begin, reset; the commit is
+/// checked on its own, see [`commit_frame_ok`]), creating the paired recovery
+/// policy of a new volume group, re-signing an existing policy under the
+/// proposed nonce, the policy check before a commit, and a named digest of a
+/// policy.
+pub(crate) const USER_OPS: [u32; 15] = [
+    0x0b,
+    0x0d,
+    0x0e,
+    0x0f,
+    0x10,
+    0x2d,
+    0x3e, // nonce and state reads
+    0x44, // is this recovery policy paired to this main policy
+    OP_BEGIN_LOCAL,
+    OP_RESET_LOCAL,
+    0x52, // create the paired recovery policy of a volume group
+    0x13, // re-sign one policy under the proposed local nonce
+    0x50, // check a policy against its manifest
+    0x3d, // a named digest of a policy
+    OP_COMMIT_LOCAL,
+];
+pub(crate) const OP_BEGIN_LOCAL: u32 = 0x02;
+pub(crate) const OP_COMMIT_LOCAL: u32 = 0x03;
+pub(crate) const OP_RESET_LOCAL: u32 = 0x04;
+/// The fixed frame of the transaction operations: the header, a 16-bit
+/// owner-context length and room for the context.
+pub(crate) const TXN_REQUEST_LEN: usize = 0x124;
+
+/// The operations during which the enclave rewrites its policy record on
+/// the xART volume: the transaction steps and the policy creates and
+/// re-signs.
+pub(crate) const fn rewrites_policy_record(op: u32) -> bool {
+    matches!(
+        op,
+        OP_BEGIN_LOCAL | OP_COMMIT_LOCAL | OP_RESET_LOCAL | 0x52 | 0x13 | 0x50
+    )
+}
+
+/// The operation of a request from userspace, if it is one root may send.
+pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
+    if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([req[at], req[at + 1], req[at + 2], req[at + 3]]);
+    if word(0) != REQUEST_SIGNATURE {
+        return None;
+    }
+    let op = word(4);
+    USER_OPS.contains(&op).then_some(op)
+}
+
+/// A commit is the exact transaction frame with no owner context: it carries
+/// nothing but the operation.
+pub(crate) fn commit_frame_ok(req: &[u8]) -> bool {
+    req.len() == TXN_REQUEST_LEN && req[8..].iter().all(|&b| b == 0)
+}
+
+/// Checks a reply kept whole: `status` and `len` from the mailbox word,
+/// `bytes` the `len` bytes the enclave wrote.
+pub(crate) fn check_full(status: u8, len: u32, bytes: &[u8]) -> Outcome {
+    if status != 0 {
+        return Outcome::Refused(u32::from(status));
+    }
+    let len = len as usize;
+    if len < HEADER_LEN || bytes.len() != len {
+        return Outcome::Malformed;
+    }
+    let word =
+        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    if word(0) != REPLY_SIGNATURE {
+        return Outcome::Malformed;
+    }
+    Outcome::Reply { result: word(4) }
 }
 
 /// Checks a digest reply: `status` and `len` from the mailbox word, `bytes`
@@ -205,6 +294,13 @@ pub(crate) struct Exchange {
     waiting: bool,
     generation: u64,
     outcome: Option<Outcome>,
+    /// The caller wants the whole reply, kept in `reply`.
+    full: bool,
+    reply: KVec<u8>,
+    /// A request went unanswered and may still be answered. The reply
+    /// header carries no operation, so until its answer comes no other
+    /// request is sent: a late answer would be taken as that one's.
+    stray: bool,
 }
 
 impl Exchange {
@@ -213,15 +309,65 @@ impl Exchange {
             waiting: false,
             generation: 0,
             outcome: None,
+            full: false,
+            reply: KVec::new(),
+            stray: false,
         }
     }
 
-    /// Starts an exchange; returns its number.
-    pub(crate) fn begin(&mut self) -> u64 {
+    /// Gives up waiting on the exchange. Its answer may still come, and no
+    /// other exchange starts until it does: if the enclave never answers,
+    /// the endpoint stays closed until the driver is bound again.
+    pub(crate) fn abandon(&mut self) {
+        self.end();
+        self.stray = true;
+    }
+
+    /// Whether an abandoned exchange may still be answered.
+    pub(crate) fn stray_pending(&self) -> bool {
+        self.stray
+    }
+
+    /// Takes a late answer to the abandoned exchange: `true` if one was
+    /// pending, and it no longer is.
+    pub(crate) fn drain_stray(&mut self) -> bool {
+        core::mem::replace(&mut self.stray, false)
+    }
+
+    /// Starts an exchange; returns its number. With `full`, the answer's
+    /// whole reply is kept for [`Exchange::take_reply`].
+    pub(crate) fn begin(&mut self, full: bool) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.waiting = true;
         self.outcome = None;
+        self.full = full;
+        self.reply = KVec::new();
         self.generation
+    }
+
+    /// Whether the exchange waiting now wants its whole reply.
+    pub(crate) fn wants_full(&self) -> bool {
+        self.full
+    }
+
+    /// Records the whole reply of exchange `generation` together with its
+    /// outcome. `false` as for [`Exchange::answer`].
+    pub(crate) fn answer_full(
+        &mut self,
+        generation: u64,
+        outcome: Outcome,
+        reply: KVec<u8>,
+    ) -> bool {
+        if !self.answer(generation, outcome) {
+            return false;
+        }
+        self.reply = reply;
+        true
+    }
+
+    /// The whole reply of the last exchange, once.
+    pub(crate) fn take_reply(&mut self) -> KVec<u8> {
+        core::mem::replace(&mut self.reply, KVec::new())
     }
 
     /// The exchange a message arriving now can answer, if one is waiting.
@@ -344,18 +490,55 @@ impl SepData {
     }
 
     fn pnon_read_digest(&self) -> Result<Outcome> {
-        self.pnon_rx.lock().begin();
+        self.pnon_call(&digest_request(), false)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Sends one request and waits for its answer. With `full`, a reply that
+    /// checks out is [`Outcome::Reply`] and comes back with its bytes;
+    /// without, the reply must be a digest.
+    ///
+    /// One request at a time: the endpoint has one reply buffer. After a
+    /// request goes unanswered, none is sent (EBUSY) until its late answer
+    /// has arrived; if it never does, until the driver is bound again.
+    ///
+    /// A request that makes the enclave rewrite its policy record (see
+    /// [`rewrites_policy_record`]) waits [`PNON_REWRITE_TIMEOUT_MS`] and, for
+    /// all of it, holds the keystore's exchange lock and the xART guard's
+    /// boot-policy window, so a slow request finishes inside its own window
+    /// and no keystore request runs in it.
+    pub(crate) fn pnon_call(&self, req: &[u8], full: bool) -> Result<(Outcome, KVec<u8>)> {
+        if req.len() < HEADER_LEN || req.len() > OOL_SIZE_PNON {
+            return Err(EINVAL);
+        }
+        let op = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        let rewrites = full && rewrites_policy_record(op);
+        let _one = self.pnon_serial.lock();
+        if !self.ool_registered(&self.ool_pnon) {
+            return Err(ENODEV);
+        }
+        if self.pnon_rx.lock().stray_pending() {
+            return Err(EBUSY);
+        }
+        let timeout_ms = if rewrites {
+            PNON_REWRITE_TIMEOUT_MS
+        } else {
+            PNON_TIMEOUT_MS
+        };
+        let _keystore = rewrites.then(|| self.sks_exchange_lock.lock());
+        let _window = rewrites.then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms));
+        self.pnon_rx.lock().begin(full);
         // The last answer must not be taken for this one's.
-        self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
+        self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
         let sent = self
-            .ool_write(&self.ool_pnon, 0, &digest_request())
-            .and_then(|()| self.send(request_message(HEADER_LEN as u32)));
+            .ool_write(&self.ool_pnon, 0, req)
+            .and_then(|()| self.send(request_message(req.len() as u32)));
         if let Err(e) = sent {
             self.pnon_rx.lock().end();
             return Err(e);
         }
 
-        let mut remaining = time::msecs_to_jiffies(PNON_TIMEOUT_MS);
+        let mut remaining = time::msecs_to_jiffies(timeout_ms);
         let mut guard = self.pnon_rx.lock();
         loop {
             if self.shutting_down.load(Relaxed) {
@@ -363,11 +546,11 @@ impl SepData {
                 return Err(ENODEV);
             }
             if let Some(outcome) = guard.take() {
-                return Ok(outcome);
+                return Ok((outcome, guard.take_reply()));
             }
             if remaining == 0 {
-                guard.end();
-                return Ok(Outcome::NoReply);
+                guard.abandon();
+                return Ok((Outcome::NoReply, KVec::new()));
             }
             // Uninterruptible, as the other reply waits.
             match self.pnon_wq.wait_timeout(&mut guard, remaining) {
@@ -385,10 +568,32 @@ impl SepData {
         };
         // Sampled before the buffer is read: an exchange that times out
         // meanwhile and is followed by another must not take this answer.
-        let Some(generation) = self.pnon_rx.lock().current() else {
-            self.pnon_unexpected(&msg);
-            return;
+        let (generation, full) = {
+            let mut rx = self.pnon_rx.lock();
+            let Some(generation) = rx.current() else {
+                // The late answer to a request given up on: nothing waits
+                // for it, and the endpoint may take requests again.
+                let late = rx.drain_stray();
+                drop(rx);
+                if late {
+                    self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
+                    dev_dbg!(
+                        self.dev,
+                        "pnon: a late answer arrived (status {}, {} bytes)\n",
+                        status,
+                        len
+                    );
+                } else {
+                    self.pnon_unexpected(&msg);
+                }
+                return;
+            };
+            (generation, rx.wants_full())
         };
+        if full {
+            self.on_pnon_full(generation, status, len);
+            return;
+        }
         let outcome = if status != 0 {
             check_reply(status, len, &[])
         } else if !(HEADER_LEN..=DIGEST_REPLY_LEN).contains(&(len as usize))
@@ -406,6 +611,39 @@ impl SepData {
         }
         self.ool_repoison(&self.ool_pnon, 0, DIGEST_REPLY_LEN);
         if self.pnon_rx.lock().answer(generation, outcome) {
+            self.pnon_wq.notify_all();
+        }
+    }
+
+    /// The size of the receive buffer registered for the endpoint: the
+    /// longest reply it can deliver.
+    pub(crate) fn pnon_receive_len(&self) -> usize {
+        self.pnon_offered().map_or(0, |(_, receive)| receive)
+    }
+
+    /// Keeps the whole reply of a request from `/dev/sep-pnon`.
+    fn on_pnon_full(&self, generation: u64, status: u8, len: u32) {
+        let mut bytes = KVec::new();
+        let outcome = if status != 0 {
+            check_full(status, len, &[])
+        } else if !(HEADER_LEN..=self.pnon_receive_len()).contains(&(len as usize))
+            || !self.ool_await_written(&self.ool_pnon, 0, len as usize)
+        {
+            Outcome::Malformed
+        } else {
+            match self.ool_read(&self.ool_pnon, 0, len as usize) {
+                Ok(b) => {
+                    bytes = b;
+                    check_full(status, len, &bytes)
+                }
+                Err(_) => Outcome::Malformed,
+            }
+        };
+        if !matches!(outcome, Outcome::Reply { .. }) {
+            bytes = KVec::new();
+        }
+        self.ool_repoison(&self.ool_pnon, 0, OOL_SIZE_PNON);
+        if self.pnon_rx.lock().answer_full(generation, outcome, bytes) {
             self.pnon_wq.notify_all();
         }
     }
@@ -602,13 +840,44 @@ mod tests {
     #[test]
     fn a_late_answer_does_not_complete_a_later_exchange() {
         let mut x = Exchange::new();
-        let first = x.begin();
+        let first = x.begin(false);
         x.end();
-        let second = x.begin();
+        let second = x.begin(false);
         assert!(!x.answer(first, Outcome::Digest([1; DIGEST_LEN])));
         assert!(x.answer(second, Outcome::NoReply));
         assert!(!x.answer(second, Outcome::Malformed));
         assert_eq!(x.take(), Some(Outcome::NoReply));
         assert_eq!(x.current(), None);
+    }
+
+    #[test]
+    fn an_abandoned_exchange_holds_the_endpoint_until_answered() {
+        let mut x = Exchange::new();
+        let _ = x.begin(true);
+        x.abandon();
+        // Nothing is waiting, so a late answer cannot complete anything...
+        assert_eq!(x.current(), None);
+        // ...and the endpoint is held until it comes, however long that is.
+        assert!(x.stray_pending());
+        assert!(x.stray_pending());
+        assert!(x.drain_stray());
+        assert!(!x.stray_pending());
+        assert!(!x.drain_stray());
+    }
+
+    #[test]
+    fn a_full_reply_is_checked_and_kept_whole() {
+        let mut r = [0u8; HEADER_LEN + 4];
+        r[0..4].copy_from_slice(&REPLY_SIGNATURE.to_le_bytes());
+        r[4] = 11;
+        assert_eq!(
+            check_full(0, r.len() as u32, &r),
+            Outcome::Reply { result: 11 }
+        );
+        assert_eq!(check_full(5, 0, &[]), Outcome::Refused(5));
+        assert_eq!(check_full(0, r.len() as u32 + 1, &r), Outcome::Malformed);
+        assert_eq!(check_full(0, 8, &r[..8]), Outcome::Malformed);
+        r[0] ^= 1;
+        assert_eq!(check_full(0, r.len() as u32, &r), Outcome::Malformed);
     }
 }

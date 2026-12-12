@@ -119,11 +119,15 @@ for sources without the handover remain.
 The standalone plane-layout.py test executes the production atomic check and
 update, the DRM block-format descriptors, and the surface structs with synthetic
 GEM sizes. It checks RGB8/RGB10/FP16 and semiplanar YUV layouts, tile padding,
-metadata, offsets, GEM boundaries, arithmetic overflow and invisible planes.
-Packed P030/P230 remain supported for LINEAR; INTERCHANGE is refused and omitted
-from per-format modifier advertisement until its packed tile layout is known.
-DRM's three-pixel block descriptor establishes linear storage, not how those
-blocks cross the interchange tile and compression-subtile boundaries.
+metadata, offsets, plane order, GEM boundaries, arithmetic overflow and
+invisible planes, on surfaces with and without element geometry. Packed P030
+and P230 are supported for LINEAR. P030 INTERCHANGE takes the dense tiles AVD
+writes for V4L2 AX03, 10 bits per Y sample and 20 bits per CbCr pair in
+128-byte aligned regions: 128x64, 3840x2160 and 7680x4320 images end at 15744,
+16322560 and 64829440 bytes, and plane offsets or DMA addresses off a 128-byte
+boundary are refused. It is advertised and admitted only on planes whose DCP
+surface carries element geometry. P230 INTERCHANGE stays refused and omitted
+from per-format modifier advertisement, as its packing is not known.
 Run `./plane-layout.py --mutations --ref <old-public-revision> --output <dir>`
 to retain the compiled before/after controls, baseline reproducer and runtime
 mutation results. A compile failure never counts as a mutation kill. DRM
@@ -159,12 +163,31 @@ changed value, a missing or duplicated ID 2, a second preferred element and
 more elements than the profile allows. This does not show what the firmware
 reports on hardware.
 
+The m4-panel-ctm case runs the actual colour-matrix, present and blank
+functions with a mock set_matrix transport. Nothing is sent until the CRTC
+first has a matrix, and an unchanged one is not sent again. A matrix goes out
+as set_matrix (A423, location 9, two's complement Q32.32) before the swap of
+its commit's frame, or before the frame on screen presented again for a
+commit without one; while blanked it waits for the frame that powers the
+display up. A refused matrix leaves frames going; a failed transport fails the
+session before any swap. With a panel adaptation (True Tone) as well, the one
+matrix sent is the adaptation applied after the CRTC's matrix, and with the
+CRTC's matrix back to none the adaptation alone. Whether the firmware applies
+the matrix is a hardware question.
+
+The m4-no-swap-seq case runs the actual page-flip and no-swap event helpers.
+An M4 commit that sends no swap (a CRTC-only one) completes with the flip
+sequence as it stands, plus the whole refresh periods since the last flip,
+not 0, and without moving the flip clock: flips one refresh apart stay one
+step apart around it, and the next flip never counts below it.
+
 run-native-m4-kms.py defaults to dry run; --compile-only needs libdrm development
 headers and never opens DRM. Explicit --execute requires root, an exact fresh
 source/Image/boot identity, the common appledrm module, a stopped display
 manager and the independent unqualified-candidate rollback guard. It resolves
 the internal CRTC through the eDP encoder mask, performs 60 bounded flips, a
-CRTC-only atomic commit, then 20 blank/unblank cycles. The operator owns desktop stop
+CRTC-only atomic commit, then 20 blank/unblank cycles. Each flip must advance
+the event sequence, and the CRTC-only commit must not take it back. The operator owns desktop stop
 and restart plus kernel health monitoring; the runner never disarms rollback.
 This hardware runner is excluded from ordinary selftest execution.
 

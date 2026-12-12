@@ -15,6 +15,8 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -34,24 +36,91 @@
 #define MCC_CACHE_FLUSH		0x2844
 #define MCC_CACHE_FLUSH_BUSY	BIT(0)
 
+/*
+ * T8103 MCC broadcast and per-channel DCS low-power gating controls.
+ * Boot firmware leaves DCS_CTL_PWR_GATE clear on all eight channels, keeping
+ * the ps_dcs0..7 PMGR domains permanently active at idle.
+ */
+#define T8103_MCC_BCAST_LP	0x004
+#define T8103_MCC_BCAST_LP_EN	(BIT(29) | BIT(28))
+#define T8103_DCS_NCHAN		8
+#define T8103_DCS_STRIDE	0x40000
+#define T8103_DCS_CTL		0x00c
+#define T8103_DCS_CTL_CLK_GATE	BIT(8)
+#define T8103_DCS_CTL_PWR_GATE	BIT(12)
+#define T8103_DCS_CTL_LP	(T8103_DCS_CTL_PWR_GATE | T8103_DCS_CTL_CLK_GATE)
+
+/*
+ * T8132 per-channel DCS_CTL dynamic power gating.
+ * Boot firmware enables dynamic clock gating (BIT(8)) but leaves dynamic
+ * power gating (BIT(12)) clear on populated channels, keeping DCS0..7
+ * powered on across idle and suspend-to-idle.
+ */
+#define MCC_MAX_DCS_CH		8
+#define T8132_DCS_CTL_PWR_GATE	BIT(12)
+
 /* T6050: eight AMCCs of four planes on each die, 64 planes on two dies. */
 #define MCC_MAX_PLANES		64
 #define MCC_FLUSH_TIMEOUT_US	100000
+
+/* What sets an SoC's cache controller apart. */
+struct apple_mcc_hw {
+	/* T8122, T8132, T6030: the enabled cache is retained until a dirty-data drain qualifies. */
+	bool retained;
+	/* Retained: the cache planes behind each multicast aperture, 0x40000 apart. */
+	unsigned int amcc_planes;
+	/* A deep sleep also turns the ways off, and the wake puts the boot's way count back. */
+	bool ways_off;
+	/* T8103: no cache control here, only DCS dynamic clock and power gating. */
+	bool dcs_lp;
+	/* T8132: enable per-channel DCS_CTL dynamic power gating from optional DT windows. */
+	bool dcs_pg;
+	/* T8132: flush and power off the retained SLC planes across suspend-to-idle. */
+	bool s2idle_slc_off;
+};
+
+static const struct apple_mcc_hw apple_mcc_t8103_hw = { .dcs_lp = true };
+static const struct apple_mcc_hw apple_mcc_t8122_hw = { .retained = true, .amcc_planes = 2 };
+/* T6030: two AMCCs of three planes each (the ADT's plane-count-per-amcc). */
+static const struct apple_mcc_hw apple_mcc_t6030_hw = { .retained = true, .amcc_planes = 3 };
+static const struct apple_mcc_hw apple_mcc_t8132_hw = {
+	.retained = true,
+	.amcc_planes = 2,
+	.dcs_pg = true,
+	.s2idle_slc_off = true,
+};
+static const struct apple_mcc_hw apple_mcc_t8140_hw = { };
+/* T8142 and T6041 have no skip-mcc-off-to-s2r: the ways go off for a deep sleep. */
+static const struct apple_mcc_hw apple_mcc_ways_off_hw = { .ways_off = true };
 
 struct apple_mcc {
 	struct device *dev;
 	void __iomem *planes[MCC_MAX_PLANES];
 	unsigned int nr_planes;
+	void __iomem *bcast;
+	void __iomem *dcs;
+	resource_size_t dcs_stride;
+	u32 bcast_lp_saved;
+	u32 dcs_ctl_saved[T8103_DCS_NCHAN];
+	bool dcs_lp;
+	void __iomem *dcs_ctl[MCC_MAX_DCS_CH];
+	u32 dcs_ctl_boot[MCC_MAX_DCS_CH];
+	unsigned int nr_dcs_ctl;
+	bool dcs_pg_active;
+	bool dcs_pg_sleep_restored;
 	bool enabled;
 	bool retained;
+	unsigned int amcc_planes;
+	bool s2idle_slc_off;
 	/*
-	 * T8142: a deep sleep also turns the cache's ways off, as AppleT8142MCC's sleep action
-	 * does, and the wake puts the boot's way count back.
+	 * T8142 and T6041: a deep sleep also turns the cache's ways off, where no
+	 * skip-mcc-off-to-s2r is set, and the wake puts the boot's way count back.
 	 */
 	bool ways_off;
 	u32 ways;
-	/* Turned off for a deep sleep, to be turned back on after it. */
+	/* Turned off for a sleep, to be turned back on after it. */
 	bool sleep_disabled;
+	bool s2idle_disabled;
 	struct apple_mcc_boot_dma_consumer boot_dma;
 };
 
@@ -64,6 +133,70 @@ static void apple_mcc_writel(struct apple_mcc *mcc, unsigned int plane,
 	writel(value, mcc->planes[plane] + offset);
 }
 
+static u32 apple_mcc_dcs_ctl_readl(struct apple_mcc *mcc, unsigned int ch)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dcs_ctl_readl, mcc, ch);
+#endif
+	return readl(mcc->dcs_ctl[ch]);
+}
+
+static void apple_mcc_dcs_ctl_writel(struct apple_mcc *mcc, unsigned int ch,
+				     u32 value)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_dcs_ctl_writel, mcc, ch, value);
+#endif
+	writel(value, mcc->dcs_ctl[ch]);
+}
+
+static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save)
+{
+	unsigned int ch;
+
+	if (!mcc->nr_dcs_ctl)
+		return;
+
+	for (ch = 0; ch < mcc->nr_dcs_ctl; ch++) {
+		u32 val = apple_mcc_dcs_ctl_readl(mcc, ch);
+
+		if (save)
+			mcc->dcs_ctl_boot[ch] = val;
+		if (!(val & T8132_DCS_CTL_PWR_GATE))
+			apple_mcc_dcs_ctl_writel(mcc, ch,
+						 val | T8132_DCS_CTL_PWR_GATE);
+	}
+	/* Ensure per-channel power-gating writes complete before returning. */
+	wmb();
+	mcc->dcs_pg_active = true;
+}
+
+static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc)
+{
+	unsigned int ch;
+
+	if (!mcc->dcs_pg_active)
+		return;
+
+	for (ch = 0; ch < mcc->nr_dcs_ctl; ch++) {
+		u32 cur = apple_mcc_dcs_ctl_readl(mcc, ch);
+		u32 next = (cur & ~T8132_DCS_CTL_PWR_GATE) |
+			   (mcc->dcs_ctl_boot[ch] & T8132_DCS_CTL_PWR_GATE);
+
+		if (next != cur)
+			apple_mcc_dcs_ctl_writel(mcc, ch, next);
+	}
+	/* Ensure restored DCS_CTL bits complete before sleep or teardown. */
+	wmb();
+	mcc->dcs_pg_active = false;
+}
+
+/* Plane @p of a retained cache, counting the planes of every multicast aperture in turn. */
+static void __iomem *apple_mcc_retained_plane(struct apple_mcc *mcc, unsigned int p)
+{
+	return mcc->planes[p / mcc->amcc_planes] + (p % mcc->amcc_planes) * 0x40000;
+}
+
 /*
  * As traced on macOS: both multicast apertures to 0, then each plane's status counts down to 0
  * while it writes back. Nothing allocates from here on, so whatever runs after this goes straight
@@ -73,16 +206,19 @@ static int apple_mcc_disable_t8132(struct apple_mcc *mcc)
 {
 	u32 first, status;
 	ktime_t start;
-	unsigned int p;
+	unsigned int a, p;
 
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_disable_t8132, mcc);
+#endif
 	start = ktime_get();
 	first = readl(mcc->planes[0] + 0x1c04);
-	writel(0, mcc->planes[0] + 0x1c1c00);
-	writel(0, mcc->planes[1] + 0x1c1c00);
-	/* Complete both multicast requests before observing per-plane status. */
+	for (a = 0; a < mcc->nr_planes; a++)
+		writel(0, mcc->planes[a] + 0x1c1c00);
+	/* Complete the multicast requests before observing per-plane status. */
 	mb();
-	for (p = 0; p < 4; p++) {
-		void __iomem *plane = mcc->planes[p / 2] + (p % 2) * 0x40000;
+	for (p = 0; p < mcc->nr_planes * mcc->amcc_planes; p++) {
+		void __iomem *plane = apple_mcc_retained_plane(mcc, p);
 
 		if (readl_poll_timeout_atomic(plane + 0x1c04, status, !status, 10,
 					      MCC_FLUSH_TIMEOUT_US)) {
@@ -101,34 +237,35 @@ static int apple_mcc_disable_t8132(struct apple_mcc *mcc)
  */
 static int apple_mcc_enable_t8132(struct apple_mcc *mcc)
 {
-	u32 control[4], status[4];
+	u32 control, status;
 	bool off = true, on = true;
-	unsigned int p;
+	unsigned int a, p;
 	int ret;
 
-	if (mcc->nr_planes != 2)
-		return -EINVAL;
-	for (p = 0; p < 4; p++) {
-		void __iomem *plane = mcc->planes[p / 2] + (p % 2) * 0x40000;
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_enable_t8132, mcc);
+#endif
+	for (p = 0; p < mcc->nr_planes * mcc->amcc_planes; p++) {
+		void __iomem *plane = apple_mcc_retained_plane(mcc, p);
 
-		control[p] = readl(plane + 0x1c00);
-		status[p] = readl(plane + 0x1c04);
-		off &= !control[p] && !status[p];
-		on &= control[p] == 1 && (status[p] & 0x3ff0) == 0x2100;
+		control = readl(plane + 0x1c00);
+		status = readl(plane + 0x1c04);
+		off &= !control && !status;
+		on &= control == 1 && (status & 0x3ff0) == 0x2100;
 	}
 	if (on)
 		return 0;
 	if (!off)
 		return -EBUSY;
-	writel(1, mcc->planes[0] + 0x1c1c00);
-	writel(1, mcc->planes[1] + 0x1c1c00);
-	/* Complete both multicast requests before observing per-plane status. */
+	for (a = 0; a < mcc->nr_planes; a++)
+		writel(1, mcc->planes[a] + 0x1c1c00);
+	/* Complete the multicast requests before observing per-plane status. */
 	mb();
-	for (p = 0; p < 4; p++) {
-		void __iomem *plane = mcc->planes[p / 2] + (p % 2) * 0x40000;
+	for (p = 0; p < mcc->nr_planes * mcc->amcc_planes; p++) {
+		void __iomem *plane = apple_mcc_retained_plane(mcc, p);
 
-		ret = readl_poll_timeout(plane + 0x1c04, status[p],
-					(status[p] & 0x3ff0) == 0x2100, 100, 10000);
+		ret = readl_poll_timeout(plane + 0x1c04, status,
+					 (status & 0x3ff0) == 0x2100, 100, 10000);
 		if (ret) {
 			/* Not confirmed on: off again, so that no sleep finds it allocating. */
 			apple_mcc_disable_t8132(mcc);
@@ -340,6 +477,8 @@ static void apple_mcc_quiesce(struct apple_mcc *mcc)
 /* Turn allocation off for good: removal, or a boot DMA node detached. */
 static void apple_mcc_turn_off(struct apple_mcc *mcc)
 {
+	apple_mcc_dcs_pg_restore(mcc);
+	mcc->dcs_pg_sleep_restored = false;
 	/* Without this driver nothing writes T8132's cache back before a deep sleep. */
 	if (mcc->retained) {
 		apple_mcc_disable_t8132(mcc);
@@ -363,9 +502,113 @@ static void apple_mcc_boot_dma_lost(struct apple_mcc_boot_dma_consumer *consumer
 	mcc->sleep_disabled = false;
 }
 
+static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save)
+{
+	unsigned int ch;
+	u32 val;
+
+	val = readl(mcc->bcast + T8103_MCC_BCAST_LP);
+	if (save)
+		mcc->bcast_lp_saved = val;
+	writel(val | T8103_MCC_BCAST_LP_EN, mcc->bcast + T8103_MCC_BCAST_LP);
+
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
+
+		val = readl(reg);
+		if (save)
+			mcc->dcs_ctl_saved[ch] = val;
+		writel(val | T8103_DCS_CTL_LP, reg);
+	}
+	/* Ensure broadcast and per-channel low-power writes complete before returning. */
+	wmb();
+}
+
+static void apple_mcc_t8103_restore_lp(struct apple_mcc *mcc)
+{
+	unsigned int ch;
+
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *reg = mcc->dcs + ch * mcc->dcs_stride + T8103_DCS_CTL;
+
+		writel(mcc->dcs_ctl_saved[ch], reg);
+	}
+	writel(mcc->bcast_lp_saved, mcc->bcast + T8103_MCC_BCAST_LP);
+	/* Ensure restored DCS and broadcast control writes complete before unbind/shutdown. */
+	wmb();
+}
+
+static int apple_mcc_probe_t8103(struct platform_device *pdev,
+				 struct apple_mcc *mcc)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *bcast_res, *dcs_res;
+	resource_size_t min_dcs_size;
+
+	bcast_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	dcs_res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
+	min_dcs_size = (resource_size_t)(T8103_DCS_NCHAN - 1) * T8103_DCS_STRIDE +
+		       T8103_DCS_CTL + sizeof(u32);
+	if (!bcast_res || resource_size(bcast_res) < T8103_MCC_BCAST_LP + sizeof(u32))
+		return dev_err_probe(dev, -EINVAL, "MCC broadcast aperture too small\n");
+	if (!dcs_res || resource_size(dcs_res) < min_dcs_size)
+		return dev_err_probe(dev, -EINVAL, "DCS channel aperture too small\n");
+
+	mcc->bcast = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(mcc->bcast))
+		return PTR_ERR(mcc->bcast);
+	mcc->dcs = devm_platform_ioremap_resource(pdev, 2);
+	if (IS_ERR(mcc->dcs))
+		return PTR_ERR(mcc->dcs);
+
+	mcc->dcs_stride = T8103_DCS_STRIDE;
+	mcc->dcs_lp = true;
+	platform_set_drvdata(pdev, mcc);
+	apple_mcc_t8103_enable_lp(mcc, true);
+	dev_info(dev, "DCS dynamic clock and power gating enabled on %u channels\n",
+		 T8103_DCS_NCHAN);
+	return 0;
+}
+
+static int apple_mcc_map_dcs_ctl(struct device *dev,
+				 const struct apple_mcc_hw *hw,
+				 struct apple_mcc *mcc)
+{
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		struct resource res;
+		unsigned int idx;
+
+		if (!of_node_name_eq(child, "dcs"))
+			continue;
+		if (!hw->dcs_pg)
+			return dev_err_probe(dev, -EINVAL,
+					     "unexpected DCS child node %pOFn\n", child);
+
+		for (idx = 0; !of_address_to_resource(child, idx, &res); idx++) {
+			if (mcc->nr_dcs_ctl == MCC_MAX_DCS_CH)
+				return dev_err_probe(dev, -EINVAL,
+						     "too many DCS channels\n");
+			if (resource_size(&res) < sizeof(u32))
+				return dev_err_probe(dev, -EINVAL,
+						     "DCS register aperture too small\n");
+			mcc->dcs_ctl[mcc->nr_dcs_ctl] =
+				devm_ioremap_resource(dev, &res);
+			if (IS_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]))
+				return PTR_ERR(mcc->dcs_ctl[mcc->nr_dcs_ctl]);
+			mcc->nr_dcs_ctl++;
+		}
+		if (!idx)
+			return dev_err_probe(dev, -EINVAL,
+					     "no DCS register apertures in %pOFn\n", child);
+	}
+
+	return 0;
+}
+
 static int apple_mcc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct apple_mcc_hw *hw;
 	struct apple_mcc *mcc;
 	int ret;
 
@@ -373,13 +616,21 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	if (!mcc)
 		return -ENOMEM;
 
+	hw = of_device_get_match_data(dev);
+	if (!hw)
+		return -ENODEV;
+
 	mcc->dev = dev;
+	if (hw->dcs_lp)
+		return apple_mcc_probe_t8103(pdev, mcc);
+
 	INIT_LIST_HEAD(&mcc->boot_dma.link);
 	mcc->boot_dma.dev = dev;
 	mcc->boot_dma.lost = apple_mcc_boot_dma_lost;
-	mcc->retained = of_device_is_compatible(dev->of_node, "apple,t8122-mcc") ||
-			of_device_is_compatible(dev->of_node, "apple,t8132-mcc");
-	mcc->ways_off = of_device_is_compatible(dev->of_node, "apple,t8142-mcc");
+	mcc->retained = hw->retained;
+	mcc->amcc_planes = hw->amcc_planes;
+	mcc->s2idle_slc_off = hw->s2idle_slc_off;
+	mcc->ways_off = hw->ways_off;
 	while (platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes)) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes);
 
@@ -394,6 +645,10 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	}
 	if (!mcc->nr_planes)
 		return dev_err_probe(dev, -EINVAL, "no planes\n");
+
+	ret = apple_mcc_map_dcs_ctl(dev, hw, mcc);
+	if (ret)
+		return ret;
 
 	ret = apple_mcc_wait_boot_dma(dev);
 	if (ret)
@@ -417,6 +672,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
 	if (!ret) {
 		mcc->enabled = true;
+		apple_mcc_dcs_pg_enable(mcc, true);
 		apple_mcc_boot_dma_register_locked(&mcc->boot_dma);
 	}
 	apple_mcc_boot_dma_unlock();
@@ -429,6 +685,9 @@ static int apple_mcc_probe(struct platform_device *pdev)
 		mcc->ways = FIELD_GET(MCC_CACHE_WAYS_ENABLED,
 				      readl(mcc->planes[0] + MCC_CACHE_WAYS));
 	dev_info(dev, "system level cache allocation enabled on %u planes\n", mcc->nr_planes);
+	if (mcc->nr_dcs_ctl)
+		dev_info(dev, "DCS dynamic power gating enabled on %u channels\n",
+			 mcc->nr_dcs_ctl);
 	return 0;
 }
 
@@ -436,6 +695,10 @@ static void apple_mcc_remove(struct platform_device *pdev)
 {
 	struct apple_mcc *mcc = platform_get_drvdata(pdev);
 
+	if (mcc->dcs_lp) {
+		apple_mcc_t8103_restore_lp(mcc);
+		return;
+	}
 	/* After this, the detach notifier no longer reaches this controller. */
 	apple_mcc_boot_dma_unregister(&mcc->boot_dma);
 	apple_mcc_turn_off(mcc);
@@ -447,28 +710,50 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 
 	if (!mcc)
 		return;
+	if (mcc->dcs_lp) {
+		apple_mcc_t8103_restore_lp(mcc);
+		return;
+	}
 	apple_mcc_boot_dma_lock();
+	apple_mcc_dcs_pg_restore(mcc);
 	apple_mcc_quiesce(mcc);
 	apple_mcc_boot_dma_unlock();
 }
 
 /*
  * A deep sleep takes the cache's power with the rest of the SoC: stop allocating and write it
- * back first, as at shutdown, and allocate again after. Suspend-to-idle keeps it.
+ * back first, as at shutdown, and allocate again after. T8132 also flushes and powers off its
+ * SLC planes across suspend-to-idle while keeping DCS dynamic power gating active.
  */
 static int apple_mcc_suspend_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	bool via_fw = pm_suspend_via_firmware();
+	bool s2idle_slc;
 	int ret;
 
-	if (!pm_suspend_via_firmware())
+	if (mcc->dcs_lp)
+		return 0;
+	s2idle_slc = !via_fw && mcc->retained && mcc->s2idle_slc_off &&
+		     mcc->enabled &&
+		     pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	if (!via_fw && !s2idle_slc)
 		return 0;
 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
 	if (mcc->retained) {
+		bool dcs_was_active = via_fw && mcc->dcs_pg_active;
+
+		if (dcs_was_active)
+			apple_mcc_dcs_pg_restore(mcc);
 		ret = apple_mcc_disable_t8132(mcc);
-		if (ret)
+		if (ret) {
+			if (dcs_was_active)
+				apple_mcc_dcs_pg_enable(mcc, false);
 			return ret;
+		}
+		mcc->dcs_pg_sleep_restored = dcs_was_active;
 		mcc->sleep_disabled = mcc->enabled;
+		mcc->s2idle_disabled = s2idle_slc;
 		mcc->enabled = false;
 		return 0;
 	}
@@ -476,7 +761,7 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		return 0;
 	apple_mcc_quiesce(mcc);
 	/*
-	 * T8142 has no skip-mcc-off-to-s2r (only T8140's J700 does), so macOS turns the ways
+	 * T8142 and T6041 have no skip-mcc-off-to-s2r (T8140's J700 does), so the ways are turned
 	 * off before the sleep: way count 0. The flush above (the kext's own cacheFlush) has
 	 * written everything back already, so a timeout here loses nothing and only leaves
 	 * the ways as they were.
@@ -491,10 +776,17 @@ static int apple_mcc_suspend_locked(struct device *dev)
 static int apple_mcc_resume_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	bool was_s2idle = mcc->s2idle_disabled;
 	int ret;
 
-	if (!mcc->sleep_disabled)
+	mcc->s2idle_disabled = false;
+	if (mcc->dcs_lp) {
+		if (pm_suspend_via_firmware())
+			apple_mcc_t8103_enable_lp(mcc, false);
 		return 0;
+	}
+	if (!mcc->sleep_disabled)
+		goto restore_dcs;
 	mcc->sleep_disabled = false;
 	/* The way count the boot set, back (it reads 0 after the power loss, or after the above). */
 	if (mcc->ways_off && mcc->ways &&
@@ -505,6 +797,11 @@ static int apple_mcc_resume_locked(struct device *dev)
 	mcc->enabled = !ret;
 	if (ret)
 		dev_warn(dev, "system level cache allocation stays off after the sleep: %d\n", ret);
+restore_dcs:
+	if (mcc->dcs_pg_sleep_restored || (was_s2idle && mcc->dcs_pg_active)) {
+		mcc->dcs_pg_sleep_restored = false;
+		apple_mcc_dcs_pg_enable(mcc, false);
+	}
 
 	return 0;
 }
@@ -534,16 +831,62 @@ static int apple_mcc_resume_noirq(struct device *dev)
 	return ret;
 }
 
+#ifdef CONFIG_HIBERNATION
+static int apple_mcc_restore_noirq(struct device *dev)
+{
+	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	apple_mcc_boot_dma_lock();
+	if (mcc->dcs_lp) {
+		apple_mcc_t8103_enable_lp(mcc, false);
+		apple_mcc_boot_dma_unlock();
+		return 0;
+	}
+	if (!mcc->enabled) {
+		apple_mcc_boot_dma_unlock();
+		return 0;
+	}
+	if (mcc->ways_off && mcc->ways &&
+	    FIELD_GET(MCC_CACHE_WAYS_ENABLED,
+		      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+		apple_mcc_set_ways(mcc, mcc->ways);
+	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+	mcc->enabled = !ret;
+	if (ret)
+		dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
+			 ret);
+	apple_mcc_boot_dma_unlock();
+	return 0;
+}
+#endif
+
 static const struct dev_pm_ops apple_mcc_pm_ops = {
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_mcc_suspend_noirq, apple_mcc_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_mcc_suspend_noirq),
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = apple_mcc_restore_noirq,
+#else
+	.restore_noirq = pm_sleep_ptr(apple_mcc_resume_noirq),
+#endif
 };
 
 static const struct of_device_id apple_mcc_of_match[] = {
-	{ .compatible = "apple,t8122-mcc" },
-	{ .compatible = "apple,t8132-mcc" },
-	{ .compatible = "apple,t8140-mcc" },
-	{ .compatible = "apple,t8142-mcc" },
-	{ .compatible = "apple,t6050-mcc" },
+	{ .compatible = "apple,t8103-mcc", .data = &apple_mcc_t8103_hw },
+	{ .compatible = "apple,t8122-mcc", .data = &apple_mcc_t8122_hw },
+	{ .compatible = "apple,t6030-mcc", .data = &apple_mcc_t6030_hw },
+	{ .compatible = "apple,t8132-mcc", .data = &apple_mcc_t8132_hw },
+	{ .compatible = "apple,t8142-mcc", .data = &apple_mcc_ways_off_hw },
+	{ .compatible = "apple,t8152-mcc", .data = &apple_mcc_ways_off_hw },
+	{ .compatible = "apple,t6041-mcc", .data = &apple_mcc_ways_off_hw },
+	{ .compatible = "apple,t8140-mcc", .data = &apple_mcc_t8140_hw },
+	{ .compatible = "apple,t6050-mcc", .data = &apple_mcc_t8140_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_mcc_of_match);

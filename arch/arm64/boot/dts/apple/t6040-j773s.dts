@@ -23,8 +23,6 @@
 	aliases {
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		ethernet0 = &ethernet0;
@@ -160,29 +158,6 @@
 
 &smc {
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
-};
-
-/* The Stockholm NFC controller (ADT aop-spmi0 stockholm-spmi), as on the J616s. */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &smc_mbox {
@@ -191,6 +166,11 @@
 
 &nub_spmi0 {
 	status = "okay";
+};
+
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
 };
 
 &pinctrl {
@@ -262,7 +242,6 @@
 };
 
 &apcie2_dart {
-	power-domains = <&ps_apcie_sys_gp>;
 	status = "okay";
 };
 
@@ -917,3 +896,17 @@
  * driver. The SEP stays off: its driver only runs on boards whose Touch ID
  * wiring was read.
  */
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};
+
+/*
+ * USB4/Thunderbolt on the three back ports: typec0 (back middle, hpm0, ACIO0), typec1 (back left,
+ * hpm1, ACIO1) and typec2 (back right, hpm2, ACIO2). The J773s ADT has acio0-2, dart-acio0-2,
+ * acio-cpu0-2 and apciec0-2, with hpm0-2's acio-parent and acio0-2's atc-phy-parent pairing them
+ * this way. The PCIe tunnels are already described (t6040-usb4.dtsi); without the routers they
+ * cannot come up.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

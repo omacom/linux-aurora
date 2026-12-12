@@ -6,7 +6,7 @@
  * dispatch and completion on the host timeline.
  */
 #undef TRACE_SYSTEM
-#define TRACE_SYSTEM asahi_g17
+#define TRACE_SYSTEM aurora_g17
 
 #if !defined(ASAHI_G17_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
 #define ASAHI_G17_TRACE_H
@@ -14,7 +14,7 @@
 #include <linux/tracepoint.h>
 
 /* Submit lifecycle: 0 ioctl entry, 1 output fence installed, 2 ioctl return. */
-TRACE_EVENT(asahi_g17_submit,
+TRACE_EVENT(aurora_g17_submit,
 	TP_PROTO(u8 phase, u64 submit_id, u32 ctx, u32 inputs, u32 outputs,
 		 s32 result, u64 fence_context, u64 fence_seqno, u64 counter),
 	TP_ARGS(phase, submit_id, ctx, inputs, outputs, result, fence_context,
@@ -48,7 +48,7 @@ TRACE_EVENT(asahi_g17_submit,
 );
 
 /* Terminal aggregate output, joined to submit by fence context and sequence. */
-TRACE_EVENT(asahi_g17_output,
+TRACE_EVENT(aurora_g17_output,
 	TP_PROTO(s32 result, u64 fence_context, u64 fence_seqno, u64 counter),
 	TP_ARGS(result, fence_context, fence_seqno, counter),
 	TP_STRUCT__entry(
@@ -67,7 +67,7 @@ TRACE_EVENT(asahi_g17_output,
 		  __entry->fence_context, __entry->fence_seqno, __entry->counter)
 );
 
-TRACE_EVENT(asahi_g17_publish,
+TRACE_EVENT(aurora_g17_publish,
 	TP_PROTO(u8 engine, u8 qid, u32 ordinal, u32 ctx, u64 seq,
 		 u64 fence_context, u64 fence_seqno, u64 counter),
 	TP_ARGS(engine, qid, ordinal, ctx, seq, fence_context, fence_seqno, counter),
@@ -97,7 +97,7 @@ TRACE_EVENT(asahi_g17_publish,
 		  __entry->counter)
 );
 
-TRACE_EVENT(asahi_g17_complete,
+TRACE_EVENT(aurora_g17_complete,
 	TP_PROTO(u8 engine, u8 qid, u32 ordinal, u32 ctx, u64 seq,
 		 u64 gpu_start, u64 gpu_end, u64 counter),
 	TP_ARGS(engine, qid, ordinal, ctx, seq, gpu_start, gpu_end, counter),
@@ -126,7 +126,7 @@ TRACE_EVENT(asahi_g17_complete,
 		  __entry->seq, __entry->gpu_start, __entry->gpu_end, __entry->counter)
 );
 
-TRACE_EVENT(asahi_g17_bind,
+TRACE_EVENT(aurora_g17_bind,
 	TP_PROTO(u8 engine, u8 qid, u32 ctx, u8 kind),
 	TP_ARGS(engine, qid, ctx, kind),
 	TP_STRUCT__entry(
@@ -145,7 +145,7 @@ TRACE_EVENT(asahi_g17_bind,
 		  __entry->engine, __entry->qid, __entry->ctx, __entry->kind)
 );
 
-TRACE_EVENT(asahi_g17_doorbell,
+TRACE_EVENT(aurora_g17_doorbell,
 	TP_PROTO(u8 engine, u32 power, u64 counter),
 	TP_ARGS(engine, power, counter),
 	TP_STRUCT__entry(
@@ -162,7 +162,7 @@ TRACE_EVENT(asahi_g17_doorbell,
 		  __entry->counter)
 );
 
-TRACE_EVENT(asahi_g17_message,
+TRACE_EVENT(aurora_g17_message,
 	TP_PROTO(u8 kind, u64 value, u64 counter),
 	TP_ARGS(kind, value, counter),
 	TP_STRUCT__entry(
@@ -180,7 +180,7 @@ TRACE_EVENT(asahi_g17_message,
 );
 
 /* Failed-context teardown and render slot reuse (kind: see g17/trace.rs teardown()). */
-TRACE_EVENT(asahi_g17_teardown,
+TRACE_EVENT(aurora_g17_teardown,
 	TP_PROTO(u8 kind, u64 a, u64 b, u64 c),
 	TP_ARGS(kind, a, b, c),
 	TP_STRUCT__entry(
@@ -198,7 +198,7 @@ TRACE_EVENT(asahi_g17_teardown,
 	TP_printk("kind=%u a=%#llx b=%#llx c=%#llx", __entry->kind, __entry->a, __entry->b, __entry->c)
 );
 
-TRACE_EVENT(asahi_g17_event,
+TRACE_EVENT(aurora_g17_event,
 	TP_PROTO(u8 phase, u64 counter),
 	TP_ARGS(phase, counter),
 	TP_STRUCT__entry(
@@ -213,7 +213,7 @@ TRACE_EVENT(asahi_g17_event,
 );
 
 /* Input conversion: phase 0 entry, 1 result. converted=0 also covers no live input. */
-TRACE_EVENT(asahi_g17_inputs,
+TRACE_EVENT(aurora_g17_inputs,
     TP_PROTO(u32 ctx, u64 seq, u8 phase, u32 inputs, u32 sources, u32 waits,
 	     bool converted, u64 counter),
     TP_ARGS(ctx, seq, phase, inputs, sources, waits, converted, counter),
@@ -245,7 +245,7 @@ TRACE_EVENT(asahi_g17_inputs,
 /* phase: 0 enqueue, 1 inline published, 2 queued, 3 run begin, 4 run end,
  * 5 prepare begin, 6 prepare end. For phase 2, detail is 2 dependency,
  * 3 inline capacity fallback; otherwise it is a count/error/wait. */
-TRACE_EVENT(asahi_g17_schedule,
+TRACE_EVENT(aurora_g17_schedule,
     TP_PROTO(u8 engine, u32 ctx, u64 seq, u8 phase, s32 detail, u64 counter),
     TP_ARGS(engine, ctx, seq, phase, detail, counter),
     TP_STRUCT__entry(
@@ -270,7 +270,7 @@ TRACE_EVENT(asahi_g17_schedule,
 );
 
 /* Raw 18-word records: trace=0, statistics=1, event=2. No unit inference. */
-TRACE_EVENT(asahi_g17_report,
+TRACE_EVENT(aurora_g17_report,
 	TP_PROTO(u8 role, u8 ring, const u32 *words, u64 counter),
 	TP_ARGS(role, ring, words, counter),
 	TP_STRUCT__entry(

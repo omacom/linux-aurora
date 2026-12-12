@@ -53,6 +53,9 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	fifo = AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx);
 	f->fifo_iova = ctx->job_fifo ?: ctx->inst.addr;
 	ctx->job_fifo = 0;
+	if ((avd->variant->quirks & AVD_QUIRK_LSR) &&
+	    !avd_addr_fits_bits(f->fifo_iova, AVD_LSR_ADDR_BITS))
+		return -EOVERFLOW;
 	words = f->prog->cpu;
 	words[pos++] = AVD_OP_EXEC | mask | start | fifo;
 	for (i = 0; i <= job->num; i++) {

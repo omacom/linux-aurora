@@ -243,6 +243,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "fpwm0";
+		power-domains = <&ps_sio>;
 	};
 
 	ps_fpwm1: power-controller@1e0 {
@@ -251,6 +252,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "fpwm1";
+		power-domains = <&ps_sio>;
 	};
 
 	ps_fpwm2: power-controller@1e8 {
@@ -259,6 +261,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "fpwm2";
+		power-domains = <&ps_sio>;
 	};
 
 	ps_i2c0: power-controller@1f0 {
@@ -864,7 +867,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc0_pcie";
-		apple,always-on;
 		power-domains = <&ps_atc0_common>;
 	};
 
@@ -909,7 +911,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc1_pcie";
-		apple,always-on;
 		power-domains = <&ps_atc1_common>;
 	};
 
@@ -1281,7 +1282,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "msg";
-		apple,always-on; /* Core AON device? */
 	};
 
 	ps_atc0_usb_aon: power-controller@88 {

@@ -88,6 +88,7 @@
 			reg = <0xa80000 0x20000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1314 IRQ_TYPE_LEVEL_HIGH>;
+			apple,clock-protection = <&ps_prot 15>;
 			#iommu-cells = <5>;
 		};
 
@@ -210,6 +211,7 @@
 			reg = <0xa80000 0x20000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1376 IRQ_TYPE_LEVEL_HIGH>;
+			apple,clock-protection = <&ps_prot 19>;
 			#iommu-cells = <5>;
 		};
 
@@ -307,6 +309,7 @@
 			interrupts = <AIC_IRQ 1268 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_atc0_cio_pcie>;
+			apple,clock-protection = <&ps_prot 14>;
 			/* The port's own writes, MSIs included, use these streams. */
 			apple,bypass-sids = <253 255>;
 			/* No bootloader fills this one; the tunnel's cold init needs it. */
@@ -381,6 +384,17 @@
 						<0 0 0 4 &usb4_0_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec0_piodma: dma@404068000 {
+			compatible = "apple,t8132-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x4 0x04068000 0x0 0x4000>,
+			      <0x4 0x0406c000 0x0 0x4000>,
+			      <0x4 0x04070000 0x0 0x4000>,
+			      <0x4 0x0403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1269 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_0_pcie_dart 254>;
+		};
 	};
 
 	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
@@ -398,6 +412,7 @@
 			interrupts = <AIC_IRQ 1330 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_atc1_cio_pcie>;
+			apple,clock-protection = <&ps_prot 18>;
 			/* The port's own writes, MSIs included, use these streams. */
 			apple,bypass-sids = <253 255>;
 			/* No bootloader fills this one; the tunnel's cold init needs it. */
@@ -472,17 +487,32 @@
 						<0 0 0 4 &usb4_1_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec1_piodma: dma@40c068000 {
+			compatible = "apple,t8132-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x4 0x0c068000 0x0 0x4000>,
+			      <0x4 0x0c06c000 0x0 0x4000>,
+			      <0x4 0x0c070000 0x0 0x4000>,
+			      <0x4 0x0c03c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1331 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_1_pcie_dart 254>;
+		};
 	};
 };
 
 &usb4_0_acio {
 	power-domains = <&ps_atc0_cio>, <&ps_atc0_cio_pcie>,
 			<&ps_atc0_cio_usb>, <&ps_atc0_pcie>;
+	phys = <&atcphy0 PHY_TYPE_USB3>;
+	phy-names = "cio";
 	apple,pcie-tunnel = <&usb4_0_pcie_tunnel>;
 };
 
 &usb4_1_acio {
 	power-domains = <&ps_atc1_cio>, <&ps_atc1_cio_pcie>,
 			<&ps_atc1_cio_usb>, <&ps_atc1_pcie>;
+	phys = <&atcphy1 PHY_TYPE_USB3>;
+	phy-names = "cio";
 	apple,pcie-tunnel = <&usb4_1_pcie_tunnel>;
 };

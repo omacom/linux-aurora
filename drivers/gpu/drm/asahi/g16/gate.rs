@@ -17,10 +17,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::prelude::*;
 
-use super::{
-    command::{cover_locked, SpanProof, USC_WINDOW},
-    params,
-};
+use super::command::{cover_locked, SpanProof, USC_WINDOW};
 use crate::mmu;
 
 const VDM_ROOT: u32 = 0x21000960;
@@ -130,34 +127,28 @@ fn program(
 
 /// VDM admission for a batch of root streams under an already-held VM read lock.
 /// Each root stream opens with the G16 barrier, with or without the USC cache invalidate.
-/// Reads only the 4-byte root word for a single pass to minimize PoC cache maintenance,
-/// and caches up to 256 intra-page bytes across multi-pass batches. Each normal root stream
-/// opens with the G16 barrier, with or without the USC cache invalidate.
+/// Batches 4-byte root reads through [`mmu::VmReadGuard::read_user_u32_batch`] so multi-pass
+/// submits clean/invalidate only the minimal cache line(s) covering each 4-byte root word
+/// with a single `poc_barrier()` across the batch.
 pub(crate) fn vdm_batch_locked(guard: &mut mmu::VmReadGuard<'_>, vas: &[u64]) -> Result {
-    if vas.is_empty() || !params::stream_gate() {
+    if vas.is_empty() {
         return Ok(());
     }
-    let mut win_va = 0u64;
-    let mut win_len = 0usize;
-    let mut buf = [0u8; 256];
-    let max_read = if vas.len() == 1 { 4 } else { buf.len() };
     for &va in vas {
-        let end = va.checked_add(4).ok_or(EINVAL)?;
-        let cached = win_len != 0 && va >= win_va && end <= win_va + win_len as u64;
-        if !cached {
-            let in_page = mmu::UAT_PGSZ - (va as usize & mmu::UAT_PGMSK);
-            let len = max_read.min(in_page);
-            if len < 4 {
-                return Err(EINVAL);
-            }
-            guard.read_user(va, &mut buf[..len]).map_err(|_| EFAULT)?;
-            win_va = va;
-            win_len = len;
+        let _ = va.checked_add(4).ok_or(EINVAL)?;
+        let in_page = mmu::UAT_PGSZ - (va as usize & mmu::UAT_PGMSK);
+        if in_page < 4 {
+            return Err(EINVAL);
         }
-        let off = (va - win_va) as usize;
-        let word = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        if word & !VDM_ROOT_USC_INVAL != VDM_ROOT {
-            return Err(reject("VDM root", va, &[word]));
+    }
+    let mut words = [0u32; 64];
+    for chunk in vas.chunks(words.len()) {
+        let out = &mut words[..chunk.len()];
+        guard.read_user_u32_batch(chunk, out).map_err(|_| EFAULT)?;
+        for (&va, &word) in chunk.iter().zip(out.iter()) {
+            if word & !VDM_ROOT_USC_INVAL != VDM_ROOT {
+                return Err(reject("VDM root", va, &[word]));
+            }
         }
     }
     Ok(())
@@ -179,9 +170,6 @@ pub(crate) fn cdm_locked<'a>(
     end: u64,
     mut proof: Option<&mut SpanProof>,
 ) -> Result {
-    if !params::stream_gate() {
-        return Ok(());
-    }
     if base & 3 != 0 || end <= base || end & 3 != 0 {
         return Err(EINVAL);
     }

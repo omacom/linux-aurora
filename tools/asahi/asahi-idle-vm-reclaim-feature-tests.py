@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+"""DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM is reported exactly where idle reclaim runs.
+
+A backend's user VMs reclaim idle backing when they carry a residency gate:
+Vm::with_status() gives them one, VM_CREATE then registers their shrinkers,
+and a bind past the held-memory ceiling evicts through them (evict_idle).
+Every backend whose new_vm reaches with_status() must report the feature from
+its get_params, through mmu::idle_vm_reclaim_feature() (which reports it only
+while the ceiling is set), and no other backend may report it.
+
+--mutation drop-g17 / drop-m5 / report-g16 inject each fault and must be
+caught.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+ASAHI = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi'
+REPORT = 'crate::mmu::idle_vm_reclaim_feature()'
+
+
+def item(source, signature):
+    start = source.index(signature)
+    begin = source.index('{', start)
+    depth, end = 1, begin + 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+
+def backends(mutation):
+    files = {}
+    for path in sorted(ASAHI.rglob('*.rs')):
+        text = path.read_text()
+        if 'fn get_params(&self, params: &mut uapi::drm_asahi_params_global)' in text and 'fn new_vm(' in text:
+            files[str(path.relative_to(ASAHI))] = text
+    if mutation == 'drop-g17':
+        files['g17/mod.rs'] = files['g17/mod.rs'].replace('                | ' + REPORT + '\n', '', 1)
+    elif mutation == 'drop-m5':
+        files['m5/drm.rs'] = files['m5/drm.rs'].replace('params.features |= ' + REPORT + ';', '', 1)
+    elif mutation == 'report-g16':
+        files['g16/mod.rs'] = files['g16/mod.rs'].replace(
+            'fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {',
+            'fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {\n'
+            '        params.features |= ' + REPORT + ';', 1)
+    return files
+
+
+def reclaims(name, text):
+    vm = item(text, 'fn new_vm(')
+    if '.with_status()' in vm:
+        return True
+    # A backend may build its user VMs in a helper of its own directory.
+    if 'new_user_vm(' in vm:
+        for path in (ASAHI / name).parent.rglob('*.rs'):
+            src = path.read_text()
+            if 'fn new_user_vm(' in src and '.with_status()' in item(src, 'fn new_user_vm('):
+                return True
+    return False
+
+
+def check(files):
+    failures = []
+    seen = 0
+    for name, text in files.items():
+        reports = REPORT in item(text, 'fn get_params(&self, params: &mut uapi::drm_asahi_params_global)')
+        if reclaims(name, text) != reports:
+            failures.append(f'FAIL line 1: {name}: idle reclaim {reclaims(name, text)}, reported {reports}')
+        seen += reports
+    if seen < 2:
+        failures.append(f'FAIL line 2: only {seen} backends report the feature; the scan is broken')
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mutation', choices=['drop-g17', 'drop-m5', 'report-g16'])
+    args = parser.parse_args()
+    failures = check(backends(args.mutation))
+    for f in failures:
+        print(f)
+    if failures:
+        sys.exit(1)
+    print('ok: IDLE_VM_RECLAIM is reported exactly by the backends whose user VMs reclaim')
+
+
+if __name__ == '__main__':
+    main()

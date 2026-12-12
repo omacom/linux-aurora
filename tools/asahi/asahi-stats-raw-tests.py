@@ -47,7 +47,7 @@ fn render(snap: &RawStatsSnapshot) -> String {
 }
 
 const EMPTY: &str = "\
-asahi_stats_v1
+aurora_stats_v1
 device=testdev
 now_ns=1000
 messages count=0
@@ -101,7 +101,7 @@ fn raw_samples_are_preserved_verbatim() {
     snap.set_temp_sensor(2, 30000, 1000, 0, 100000, 20);
 
     assert_eq!(render(&snap), "\
-asahi_stats_v1
+aurora_stats_v1
 device=testdev
 now_ns=1000
 messages count=10

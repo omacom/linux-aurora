@@ -267,6 +267,20 @@ static const u32 t8103_aon_commit_off[] = {
 	0x78,		/* 7: msg */
 };
 
+/*
+ * Domains that may remain powered at sleep entry because an enabled but unbound
+ * peripheral node (aes, jpeg0/1, ave_dma) keeps PMGR sync_state() pending.
+ * Children precede parents so lowering turns children off first and reverse
+ * restore raises parents first. fpwm0 is in t8103_cg_commit_off and dwi is
+ * always-on, so neither is listed here.
+ */
+static const struct apple_sleep_word t8103_stray[] = {
+	{ "aes", 0x238 }, { "jpg", 0x3c0 }, { "venc_me1", 0x8020 }, { "venc_me0", 0x8018 },
+	{ "venc_pipe5", 0x8010 }, { "venc_pipe4", 0x8008 }, { "venc_dma", 0x8000 },
+	{ "venc_sys", 0x408 },
+	{ "mipi_dsi", 0x3b8 }, { "dispdfr_be", 0x3b0 }, { "dispdfr_fe", 0x3a8 },
+};
+
 /* Clock-gated ps domains (0x244) Linux leaves at actual 4, lowered to 0 as macOS has them */
 static const u32 t8103_cg_commit_off[] = {
 	0x118,		/* 0: soc_spmi0 */
@@ -411,8 +425,6 @@ static struct t8103_sleep {
 	u32 wake_mask[T8103_WAKE_WORDS];
 	u32 wake_slp_ddr;
 	bool wake_slp_ddr_changed;
-	/* The AOP's driver is bound: DRAM stays up for it through the sleep (SLP_DDR) */
-	bool aop_slp_ddr;
 	u32 mux[ARRAY_SIZE(t8103_mux_park)];
 	void __iomem *dcs_perf;
 	u32 dcs_perf_saved;
@@ -429,7 +441,7 @@ static struct t8103_sleep {
 	int sep_ps_gated;
 	u32 sep_ps;
 	u32 wake_entry[T8103_WAKE_WORDS];
-	u8 mux_timeouts, cluster_timeouts;
+	u8 mux_timeouts;
 	int cluster_wake_ret[ARRAY_SIZE(t8103_cluster)];
 	u8 mux_wake_timeouts;
 	/* Every interrupt line masked once for this commit (E14 before the timer) */
@@ -661,7 +673,7 @@ void t8103_resume_stub(void);
  * Saved here right before the commit; t8103_resume_stub puts them back, MMU off, before
  * cpu_resume. [2] says they're valid.
  */
-u64 t8103_pac_saved[3] __aligned(64);
+static __used u64 t8103_pac_saved[3] __aligned(64);
 
 /* Right before the timer: the PAC controls, and this stack to the point of coherency */
 static void t8103_pre_commit(struct apple_sleep *s)
@@ -784,8 +796,10 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 
 	np = of_find_compatible_node(NULL, NULL, "apple,agx-t8103");
 	if (np) {
+		if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
+			return -ENOMEM;
+		s->gpu_np = np;
 		t->gpu = of_find_device_by_node(np);
-		of_node_put(np);
 	}
 	if (t->gpu &&
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->gpu->dev))
@@ -811,23 +825,6 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	return 0;
 }
 
-/*
- * The AOP runs through the sleep and reaches DRAM: with its driver bound, the sleep keeps DRAM
- * up for it (SLP_DDR), as for the USB host's vote. With it unbound, or after a coprocessor
- * crash, or when this sleep was asked to go deep, DRAM goes down with the rest.
- */
-static bool t8103_aop_bound(void)
-{
-	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t8103-aop");
-	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
-	bool bound = pdev && device_is_bound(&pdev->dev);
-
-	if (pdev)
-		put_device(&pdev->dev);
-	of_node_put(np);
-	return bound;
-}
-
 static int t8103_sleep_begin(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -838,14 +835,10 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->aic_masked = false;
 	t->sep_pg_cleared = false;
 	t->mux_timeouts = 0;
-	t->cluster_timeouts = 0;
 	t->mux_wake_timeouts = 0;
 	t->gfx_wake_err = 0;
 	t->nco_forced = 0;
 	memset(t->cluster_wake_ret, 0, sizeof(t->cluster_wake_ret));
-	t->aop_slp_ddr = t8103_aop_bound();
-	if (t->aop_slp_ddr)
-		dev_info(s->dev, "T8103: AOP bound: DRAM stays up for it\n");
 	return 0;
 }
 
@@ -1402,13 +1395,16 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	t8103_slc_off(s);
 
 	/*
-	 * E1: DRAM kept up through the sleep for the AOP (SLP_DDR), unless it crashed or this
-	 * sleep goes deep; else its vote cleared. Then every valid source masked but the wanted
-	 * ones and those the platform always leaves on.
+	 * E1: keep DRAM up through the sleep (SLP_DDR), unless a live
+	 * coprocessor crashed or this sleep goes deep. The T8103 wake path
+	 * assumes DRAM stayed live, so boards without a bound AOP (such as
+	 * J274 Mac mini) still need SLP_DDR set or the commit resets
+	 * immediately. Then every valid source masked but the wanted ones and
+	 * those the platform always leaves on.
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (t->aop_slp_ddr && !sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once) {
+	if (!sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
 		t->wake_slp_ddr_changed = true;
 	} else if (t->wake_slp_ddr & T8103_WAKE_SLP_DDR_ON) {
@@ -1460,9 +1456,6 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	/* E6, E7: E cluster to 0 first, then P cluster to 0 */
 	writel(readl(s->ps + T8103_CLUSTER_E) & ~PS_TARGET, s->ps + T8103_CLUSTER_E);
 	writel(readl(s->ps + T8103_CLUSTER_P) & ~PS_TARGET, s->ps + T8103_CLUSTER_P);
-	if (readl_poll_timeout_atomic(s->ps + T8103_CLUSTER_P, v, !(v & T8103_CLUSTER_BUSY), 1,
-				      CLUSTER_TIMEOUT_US))
-		t->cluster_timeouts++;
 	/* E8: AUTO_ENABLE off on the always-on words */
 	for (i = 0; i < ARRAY_SIZE(t8103_auto_off); i++)
 		writel(readl(s->ps + t8103_auto_off[i]) & ~PS_AUTO_ENABLE,
@@ -1671,9 +1664,9 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 	t->attempt = false;
 	if (!t->committed)
 		return;
-	dev_info(s->dev, "T8103: commit: wake status at entry %08x %08x %08x %08x %08x, mux timeouts %u, cluster timeouts %u, SEP wait %s\n",
+	dev_info(s->dev, "T8103: commit: wake status at entry %08x %08x %08x %08x %08x, mux timeouts %u, SEP wait %s\n",
 		 t->wake_entry[0], t->wake_entry[1], t->wake_entry[2], t->wake_entry[3],
-		 t->wake_entry[4], t->mux_timeouts, t->cluster_timeouts,
+		 t->wake_entry[4], t->mux_timeouts,
 		 t->sep_pg_cleared ? "cleared" : "kept");
 	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d)\n", t->sep_ps,
 		 t->sep_ps_gated);
@@ -1702,6 +1695,19 @@ static const struct apple_sleep_wake_name t8103_wake_names[] = {
 	{ 54, "NUB.SPMI0Sw3IRQ" },
 	{ 76, "SMC.CPUWakeupAP" }, { 81, "SMC.OutboxNotEmpty" },
 	{ 133, "ATC0.USBWakeup" }, { 134, "ATC1.USBWakeup" },
+};
+
+/*
+ * SEP must be bound (and have registered its sleep stop) for T8103 S2R entry;
+ * committing with it missing stalls until the 60 s WD1 watchdog resets the
+ * SoC. AOP must also be bound when iBoot started it (laptops), while desktop
+ * Macs (J274 Mac mini) leave AOP unstarted (RUN=0) and disabled in DT.
+ */
+static const struct apple_sleep_gate_coproc t8103_gate_coprocs[] = {
+	{ .compatible = "apple,sep", .strict_unbound = true },
+	{ .compatible = "apple,t8103-aop", .run_index = 1,
+	  .explicit_run_index = true, .allow_unstarted = true,
+	  .strict_unbound = true },
 };
 
 static const struct apple_sleep_ops t8103_sleep_ops = {
@@ -1734,6 +1740,9 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.strict_gate_inventory = true,
+	.gate_coprocs = t8103_gate_coprocs,
+	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/* MPIDR affinity 2 is the cluster: E 0.0.n, P 1.1.n; start bits 4 * cluster + core */
@@ -1745,6 +1754,9 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.cluster_cpu = { T8103_CLUSTER_E, T8103_CLUSTER_P },
 	.ncluster_cpu = 2,
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
+	.stray = t8103_stray,
+	.nstray = ARRAY_SIZE(t8103_stray),
 	.pmu_usid = T8103_PMU_USID,
 	.wake_mask = T8103_WAKE_MASK,
 	.wake_status = T8103_WAKE_STATUS,

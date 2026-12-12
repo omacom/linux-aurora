@@ -9,9 +9,11 @@
  */
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/io.h>
+#include <linux/limits.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -22,6 +24,7 @@
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/unaligned.h>
@@ -40,21 +43,26 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
+#include <linux/soc/apple/t8132.h>
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-display-metadata.h"
 #include "dcp-sdr-edid.h"
+#include "dptx-service.h"
 #include "dptxep.h"
 #include "epic/dpavservep.h"
 #include "iomfb_m4.h"
 
 #include "dcp-m4-profile.h"
+#include "dcp-m4-ioreport.h"
 #include "dcp-m4-protocol.h"
 #include "dcp-m4-transaction.h"
 #include "dcp-m4-timing.h"
@@ -62,17 +70,43 @@
 #include "dcp-m4-callback.h"
 #include "dcp-m4-property.h"
 #include "dcp-m4-frame.h"
+#include "dcp-m4-peer.h"
 #include "dcp-refresh.h"
+#include "iomfb_plane.h"
 #include "parser.h"
 #include "t8132_ext_drm.h"
 
-const struct dcp_m4_profile *dcp_m4_pf = &dcp_m4_profile_j713;
+const struct dcp_m4_abi *dcp_m4_abi = &dcp_m4_abi_26_6_2;
+const struct dcp_m4_panel *dcp_m4_panel;
 
-static const struct dcp_m4_profile *dcp_m4_machine_profile(void)
+static const struct dcp_m4_panel *dcp_m4_panel_from_dt(struct device_node *dcp_np)
 {
-	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_m4_profiles); i++)
-		if (of_machine_is_compatible(dcp_m4_profiles[i]->machine))
-			return dcp_m4_profiles[i];
+	struct device_node *panel_np;
+	const struct dcp_m4_panel *panel = NULL;
+	u32 width_mm, height_mm;
+	unsigned int i;
+
+	panel_np = of_get_child_by_name(dcp_np, "panel");
+	if (panel_np) {
+		for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++) {
+			if (of_device_is_compatible(panel_np, dcp_m4_panels[i]->compatible)) {
+				panel = dcp_m4_panels[i];
+				break;
+			}
+		}
+		of_node_put(panel_np);
+		return panel;
+	}
+
+	/*
+	 * Preserve admission for previously shipped T8132 DTBs (J715, J604)
+	 * that describe the internal panel with apple,panel-{width,height}-mm
+	 * directly on &dcp without a panel child node.
+	 */
+	if (!of_property_read_u32(dcp_np, "apple,panel-width-mm", &width_mm) &&
+	    !of_property_read_u32(dcp_np, "apple,panel-height-mm", &height_mm))
+		return dcp_m4_panel_for_dimensions(width_mm, height_mm);
+
 	return NULL;
 }
 
@@ -139,9 +173,15 @@ struct iomfb_m4_ext_mode {
  * sent with its swap's D590. At depth 2 a frame's flip event can be sent
  * before the firmware confirms that the frame replaced the previous one, so a
  * compositor may draw into a buffer that is still on screen.
+ *
+ * Depth 1 by default: a direct swap takes well under a millisecond once its
+ * DCP is qualified (dcp_m4_runtime_live()), so a frame a compositor commits
+ * for the next refresh makes it, and every flip event is the frame's own. At
+ * depth 2 nearly every flip event then comes with the previous frame's D590,
+ * a refresh before its own frame is shown.
  */
 #define DCP_M4_EXT_INFLIGHT	2
-static unsigned int t8132_ext_swap_depth = DCP_M4_EXT_INFLIGHT;
+static unsigned int t8132_ext_swap_depth = 1;
 
 static int t8132_ext_swap_depth_set(const char *val, const struct kernel_param *kp)
 {
@@ -155,7 +195,7 @@ static const struct kernel_param_ops t8132_ext_swap_depth_ops = {
 
 module_param_cb(t8132_ext_swap_depth, &t8132_ext_swap_depth_ops, &t8132_ext_swap_depth, 0644);
 MODULE_PARM_DESC(t8132_ext_swap_depth,
-		 "J713 external direct swaps in flight at most, 2 (default) or 1, from the next frame. At 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen; at 1 every flip event comes with its swap's completion");
+		 "J713 external direct swaps in flight at most, 1 (default) or 2, from the next frame. At 1 every flip event comes with its swap's completion; at 2 a flip event can come before the firmware confirms the frame replaced the previous one, so a compositor may draw into a buffer still on screen");
 
 struct iomfb_m4 {
 	struct apple_dcp *owner;
@@ -166,7 +206,9 @@ struct iomfb_m4 {
 	size_t coproc_size;
 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
 	u64 bw_mailbox;
-	struct work_struct backlight_work;
+	struct delayed_work backlight_work;
+	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
+	ktime_t last_flip;
 	void __iomem *coproc;
 	struct apple_rtkit *rtkit;
 	struct mutex lock;
@@ -207,9 +249,19 @@ struct iomfb_m4 {
 	 */
 	bool gate_capable;
 	bool gated;
-	/* External: its firmware (0) and display (1) DARTs, and stopped for a deep sleep. */
+	/* External: its firmware (0) and display (1) DARTs, and stopped for sleep or idle. */
 	struct apple_dart_cio *ext_darts[2];
 	bool ext_stopped;
+	struct delayed_work ext_idle_work;
+	bool ext_idle_capable;
+	bool ext_idle_armed;
+	bool ext_idle_held;
+	bool ext_idle_stopping;
+	bool ext_idle_stopped;
+	bool ext_dptx_live;
+	bool ext_route_ready;
+	bool ext_idle_closed;
+	unsigned int ext_idle_delay_ms;
 	struct delayed_work gate_work;
 	u64 gate_cycles;
 	s64 gate_off_us, gate_on_us;
@@ -218,6 +270,19 @@ struct iomfb_m4 {
 	struct drm_framebuffer *uncertain_fb;
 	struct dcp_m4_frame active_frame;
 	u64 flips, blanks, brightness_swaps;
+	/*
+	 * The two matrices the panel's set_matrix (A423, location 9) carries as
+	 * one: the CRTC's colour matrix in the firmware's two's complement
+	 * Q32.32 and whether the CRTC ever asked for one (until then the
+	 * firmware keeps its own), and the white-point adaptation (True Tone)
+	 * in S31.32 two's complement and whether it differs from identity, all
+	 * row-major; and whether a change to either is still to be sent.
+	 */
+	u64 ctm[9];
+	bool ctm_set, ctm_pending;
+	struct work_struct adapt_work;
+	s64 adapt[9];
+	bool adapt_active, adapt_pending;
 	struct delayed_work idle_cache;
 	/*
 	 * Framebuffer references a window let go of, put
@@ -281,6 +346,8 @@ struct iomfb_m4 {
 	const struct drm_edid *ext_edid;
 	int ext_edid_link_gen;
 	unsigned int ext_edid_avserv_gen;
+	/* The primaries its frames carry, see iomfb_m4_ext_edid_published() */
+	u8 ext_colorspace;
 	/*
 	 * The sink generation, which a released route moves on (words received
 	 * before carry the old one and publish nothing); whether a
@@ -300,7 +367,37 @@ struct iomfb_m4 {
 	/* what iomfb_m4_ext_get_modes() last logged */
 	unsigned int ext_logged_modes, ext_logged_link;
 	int ext_logged_pick;
+	/* Dual-pipe peer bonding (all under dcp_m4_peer_lock). */
+	struct kref refcount;
+	struct list_head ext_peer_node;
+	struct iomfb_m4 *peer_reserved;
+	struct iomfb_m4 *peer_owner;
+	struct dcp_peer_tiling peer_tiling;
+	bool peer_active;
+	bool peer_failed;
+	bool peer_unbinding;
+	u32 peer_mode_timing, peer_mode_color;
+	struct work_struct peer_stop_work;
+	struct work_struct peer_idle_work;
 };
+
+static DEFINE_MUTEX(dcp_m4_peer_lock);
+static LIST_HEAD(dcp_m4_ext_list);
+
+static bool dcp_m4_peer_tiling_state(struct iomfb_m4 *dcp, bool write,
+				     u32 event, u32 param, u32 *value);
+static void dcp_m4_peer_display_ids(struct iomfb_m4 *dcp, u32 own, u32 related);
+static bool dcp_m4_peer_is_paired(struct iomfb_m4 *dcp);
+static void dcp_m4_peer_release(struct iomfb_m4 *dcp);
+static void dcp_m4_peer_schedule_stop(struct iomfb_m4 *dcp);
+static void dcp_m4_peer_stop_work(struct work_struct *work);
+static void dcp_m4_peer_idle_work(struct work_struct *work);
+static void dcp_m4_peer_forget(struct iomfb_m4 *dcp);
+static void dcp_m4_peer_put_locked(struct iomfb_m4 *peer);
+
+/* Power down an unused external DCP after this long with no active route. */
+#define DCP_M4_EXT_IDLE_DELAY_MS	5000
+#define DCP_M4_EXT_IDLE_MAX_DELAY_MS	60000
 
 static void dcp_m4_runtime_wake(struct iomfb_m4 *dcp);
 struct dcp_m4_runtime;
@@ -309,6 +406,9 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on);
 static int iomfb_m4_power_gate(struct iomfb_m4 *dcp);
 static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
+static void iomfb_m4_ext_idle_work(struct work_struct *work);
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms);
+static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime);
 static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word);
 
 static int dcp_m4_dart_check(struct device *dev)
@@ -366,6 +466,8 @@ static bool dcp_m4_reserved(struct iomfb_m4 *dcp, u64 pa, size_t size, bool oslo
 	return found;
 }
 
+static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count);
+
 static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 {
 	unsigned long flags;
@@ -376,8 +478,14 @@ static void dcp_m4_failed(struct iomfb_m4 *dcp, int error)
 	if (first)
 		dcp->error = error;
 	dcp->ready = false;
+	spin_lock(&dcp->owner->afk_tx_lock);
 	WRITE_ONCE(dcp->owner->crashed, true);
+	dcp->owner->afk_tx_closed = true;
+	spin_unlock(&dcp->owner->afk_tx_lock);
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (dcp->external)
+		iomfb_m4_ext_afk_block_tx(dcp,
+					  ARRAY_SIZE(dcp->probe_ep) + 1);
 	if (first)
 		dev_err(dcp->dev, "Retained DCP session quarantined: %d\n", error);
 	complete_all(&dcp->reply);
@@ -466,7 +574,12 @@ static void dcp_m4_crashed(void *cookie, const void *log, size_t size)
 	dcp_m4_failed(dcp, -EIO);
 }
 
-static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
+/*
+ * Handle all application endpoints synchronously in RTKit's early receive path
+ * into pre-allocated rings so RTKit never allocates per-message receive work
+ * (which could silently drop an AFK or IOMFB word under GFP_ATOMIC pressure).
+ */
+static bool dcp_m4_receive_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct iomfb_m4 *dcp = cookie;
 	unsigned long flags;
@@ -476,20 +589,25 @@ static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
 	if (endpoint != DCP_M4_ENDPOINT) {
 		struct apple_dcp_afkep *ep = NULL;
 
-		if (dcp->external && endpoint == DPTX_ENDPOINT)
-			ep = READ_ONCE(dcp->owner->dptxep);
-		else if (dcp->external && endpoint >= 0x20 && endpoint < 0x40)
-			ep = READ_ONCE(dcp->probe_ep[endpoint - 0x20]);
+		if (dcp->external && endpoint == DPTX_ENDPOINT) {
+			/* Pairs with smp_store_release() in dptxep_init_desktop(). */
+			ep = smp_load_acquire(&dcp->owner->dptxep);
+		} else if (dcp->external && endpoint >= 0x20 && endpoint < 0x40) {
+			/* Pairs with smp_store_release() in dcp_m4_probe_endpoints(). */
+			ep = smp_load_acquire(&dcp->probe_ep[endpoint - 0x20]);
+		}
 		if (ep) {
-			afk_receive_message(ep, message);
-			return;
+			ret = afk_receive_message_early(ep, message);
+			if (ret && ret != -ESHUTDOWN)
+				dcp_m4_failed(dcp, ret);
+			return true;
 		}
 		dcp_m4_failed(dcp, -EPROTO);
-		return;
+		return true;
 	}
 	if (READ_ONCE(dcp->runtime)) {
 		dcp_m4_runtime_receive(dcp, message);
-		return;
+		return true;
 	}
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	ret = dcp_m4_ready_notification(message, dcp->init_sent, dcp->ready_word);
@@ -500,10 +618,17 @@ static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
 		dcp_m4_failed(dcp, ret);
 	else if (ret == 1)
 		complete_all(&dcp->reply);
+	return true;
+}
+
+static void dcp_m4_receive(void *cookie, u8 endpoint, u64 message)
+{
+	dcp_m4_receive_early(cookie, endpoint, message);
 }
 
 static const struct apple_rtkit_ops dcp_m4_rtkit_ops = {
 	.recv_message = dcp_m4_receive,
+	.recv_message_early = dcp_m4_receive_early,
 	.crashed = dcp_m4_crashed,
 	.shmem_setup = dcp_m4_shmem_setup,
 	.shmem_destroy = dcp_m4_shmem_destroy,
@@ -848,9 +973,10 @@ out:
  * confirmed swap shows it (given-up swaps that may still show it are in
  * ext_lost_swap); pinned: its unmap failed, kept until reboot.
  */
-#define DCP_M4_EXT_WINDOWS	6
+#define DCP_M4_EXT_WINDOWS	8
 struct dcp_m4_ext_window {
 	u64 dva;
+	size_t cap;
 	void *key;
 	void (*put)(void *key);
 	unsigned int count;
@@ -913,9 +1039,14 @@ struct dcp_m4_runtime {
 	int queue_gen[32];
 	/* ... and the PM epoch it was received in (ext_pm_epoch) */
 	int queue_pm[32];
+	/* ... and the monotonic arrival timestamp of each queued word */
+	ktime_t queue_ts[32];
 	/* ... of the word last taken, and of the callback being handled */
 	int word_gen, cb_gen;
 	int word_pm, cb_pm;
+	ktime_t word_ts, cb_ts;
+	/* When the last panel swap's D590 came in; iomfb_m4_swap() clears it first */
+	ktime_t swap_done_ts;
 	/*
 	 * Host calls of our own (not remote: not made inside an async callback)
 	 * outstanding, and the PM epoch the innermost one was sent in
@@ -948,7 +1079,7 @@ struct dcp_m4_runtime {
 	u32 background_id;
 	bool power_started, power_done;
 	bool scanout_started, scanout_done;
-	bool qualified; /* KMS startup qualification passed; see dcp_m4_runtime_live() */
+	bool qualified; /* full checks passed; see dcp_m4_runtime_live() */
 	void *scanout_cpu;
 	struct dcp_m4_frame scanout_frame;
 	/*
@@ -983,6 +1114,13 @@ struct dcp_m4_runtime {
 	struct dcp_m4_frame ext_buf[2];
 	bool ext_buf_stale[2];
 	bool ext_buf_pending; /* the mode is set, its surfaces are not yet */
+	/* Dual-pipe peer SID0 mappings of primary's ext_buf[0..1] (same physical pages). */
+	u64 ext_peer_buf_dva[2];
+	u64 ext_peer_buf_src[2];
+	bool ext_peer_buf_pending;
+	bool ext_peer_buf_ready; /* set on peer runtime once copy fallback slices are mapped */
+	struct dcp_m4_peer_dsc *peer_dsc;
+	bool peer_dsc_trigger;
 	unsigned int ext_back;
 	struct drm_rect ext_prev_damage;
 	/*
@@ -1044,6 +1182,8 @@ struct dcp_m4_runtime {
 	u32 ext_buf_lost[2];
 };
 
+static void dcp_m4_peer_read_dsc_oob(struct dcp_m4_runtime *r);
+
 static void dcp_m4_ext_async_done(struct dcp_m4_runtime *r, int i, enum dcp_m4_ext_end end);
 static void dcp_m4_ext_shown(struct dcp_m4_runtime *r, u32 id, int win, int older,
 			     enum dcp_m4_ext_end end);
@@ -1070,11 +1210,13 @@ static void dcp_m4_runtime_receive(struct iomfb_m4 *dcp, u64 word)
 		dcp->error = ret = -ENOSPC;
 		dcp->ready = false;
 	} else {
-		r->queue_pm[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_pm_epoch);
-		r->queue_gen[(r->head + r->count) % ARRAY_SIZE(r->queue)] =
-			atomic_read(&dcp->ext_sink_gen);
-		r->queue[(r->head + r->count++) % ARRAY_SIZE(r->queue)] = word;
+		unsigned int tail = (r->head + r->count) % ARRAY_SIZE(r->queue);
+
+		r->queue_pm[tail] = atomic_read(&dcp->ext_pm_epoch);
+		r->queue_gen[tail] = atomic_read(&dcp->ext_sink_gen);
+		r->queue_ts[tail] = ktime_get();
+		r->queue[tail] = word;
+		r->count++;
 		complete(&r->received);
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1104,9 +1246,13 @@ static int dcp_m4_runtime_next(struct dcp_m4_runtime *r, u64 *word, bool wait)
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	ret = dcp->error ? dcp->error : !r->count ? -EPROTO : 0;
 	if (!ret) {
-		r->word_gen = r->queue_gen[r->head % ARRAY_SIZE(r->queue)];
-		r->word_pm = r->queue_pm[r->head % ARRAY_SIZE(r->queue)];
-		*word = r->queue[r->head++ % ARRAY_SIZE(r->queue)];
+		unsigned int idx = r->head % ARRAY_SIZE(r->queue);
+
+		r->word_gen = r->queue_gen[idx];
+		r->word_pm = r->queue_pm[idx];
+		r->word_ts = r->queue_ts[idx];
+		*word = r->queue[idx];
+		r->head++;
 		r->count--;
 	}
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
@@ -1137,12 +1283,26 @@ static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
  * that, per-message, per-swap and per-frame checks are only the failure latch;
  * RTKit crashes and protocol errors still latch it asynchronously. The full
  * checks remain available on demand through scanout_probe/pmp_vote reads.
+ *
+ * An external DCP has no KMS activation: it is qualified by the first full
+ * check that passes once its startup is complete, while it runs (neither
+ * stopped nor gated), and again after each stop (iomfb_m4_ext_stop() takes the
+ * qualification away with its DARTs). Otherwise every word sent to it would
+ * walk its firmware DART, a few milliseconds each, three or four times a frame.
  */
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r)
 {
+	struct iomfb_m4 *dcp = r->dcp;
+	int ret;
+
 	if (READ_ONCE(r->qualified))
-		return READ_ONCE(r->dcp->error);
-	return dcp_m4_runtime_health(r);
+		return READ_ONCE(dcp->error);
+	ret = dcp_m4_runtime_health(r);
+	/* Pairs with the release store of r->done in startup. */
+	if (!ret && dcp->external && smp_load_acquire(&r->done) &&
+	    !READ_ONCE(dcp->gated) && !READ_ONCE(dcp->ext_stopped))
+		WRITE_ONCE(r->qualified, true);
+	return ret;
 }
 
 static int dcp_m4_runtime_send(struct dcp_m4_runtime *r, u64 word)
@@ -1348,8 +1508,12 @@ static int dcp_m4_runtime_swap_done(void *cookie, u32 id)
 	struct dcp_m4_ext_done done = r->ext_done;
 	int ret, i, slot;
 
-	if (!r->dcp->external)
-		return dcp_m4_swap_record_done(&r->swap, id);
+	if (!r->dcp->external) {
+		ret = dcp_m4_swap_record_done(&r->swap, id);
+		if (!ret)
+			r->swap_done_ts = r->cb_ts;
+		return ret;
+	}
 	r->ext_done.valid = false;
 	/* Its payload unread: shown, and no earlier swap named. */
 	if (!done.valid)
@@ -1655,7 +1819,7 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 	 * +0x5, with +0x1d set (and +0x72c, no completion data, clear). Kept for
 	 * its swap_done hook, which the shared dispatcher calls next.
 	 */
-	if (method == 590 && input_size == dcp_m4_pf->done_size) {
+	if (method == dcp_m4_abi->done_method && input_size == dcp_m4_abi->done_size) {
 		struct dcp_m4_ext_done *d = &r->ext_done;
 		u32 count = get_unaligned_le32(input + 0x19);
 
@@ -1729,8 +1893,14 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 			WRITE_ONCE(r->ext_restore_dart, on);
 		WRITE_ONCE(r->dcp->ext_dart_down, !on);
 		/* A sleep's preparation may wait for it (iomfb_m4_ext_sleep_prepare()). */
-		if (!on)
+		if (!on) {
 			wake_up_all(&r->dcp->ext_settle_wq);
+			if (!r->ext_sleeping && !r->dcp->ext_idle_armed &&
+			    !r->dcp->ext_idle_stopping) {
+				r->dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(r->dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			}
+		}
 		if (on)
 			r->dcp->ext_dart_since_sleep = false;
 		dev_dbg(r->dcp->dev, "D572 powerUpDART(%u)\n", on);
@@ -1757,9 +1927,35 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 
 		if (cb && dcp_m4_ext_size(cb->input, input_size) &&
 		    dcp_m4_ext_size(cb->output, output_size)) {
-			if (cb->answer == DCP_M4_EXT_TILING) {
-				put_unaligned_le32(0, output);
+			if (method == 115) {
+				u32 event = get_unaligned_le32(input);
+				u32 param = get_unaligned_le32(input + 4);
+				u32 value = get_unaligned_le32(input + 8);
+				bool handled = dcp_m4_peer_tiling_state(r->dcp, false,
+									event, param, &value);
+
+				put_unaligned_le32(handled ? value : 0, output);
 				put_unaligned_le32(1, (u8 *)output + 4);
+				dev_dbg(r->dcp->dev, "D115 tiling get event=%u param=%u val=%u handled=%d\n",
+					event, param, handled ? value : 0, handled);
+				return 0;
+			}
+			if (method == 116) {
+				u32 event = get_unaligned_le32(input);
+				u32 param = get_unaligned_le32(input + 4);
+				u32 value = get_unaligned_le32(input + 8);
+				bool null_val = input[12] & 1;
+				bool handled = !null_val &&
+					dcp_m4_peer_tiling_state(r->dcp, true,
+								 event, param, &value);
+
+				put_unaligned_le32(handled, output);
+				if (handled && event == 1 && param == 10 && value >= 2 &&
+				    r->peer_dsc)
+					r->peer_dsc_trigger = true;
+				dev_dbg(r->dcp->dev, "D116 tiling set event=%u param=%u val=%u null=%u handled=%d\n",
+					event, param, value, null_val, handled);
+				return 0;
 			}
 			if (cb->answer == DCP_M4_EXT_MEMDESC)
 				dcp_m4_ext_memdesc(r, method, input, output);
@@ -1827,19 +2023,33 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 	 * pipes do: zeros, and 0xffffffff at 0x47 while connected.
 	 */
 	if (method == 575) {
+		const u8 *tiled = (const u8 *)input + 8;
+		bool tiled_valid, paired;
 		u64 connected;
 
 		if (input_size != 88 || output_size != 76)
 			return -EMSGSIZE;
 		connected = get_unaligned_le64(input);
-		dev_dbg(r->dcp->dev, "D575 hotplug: connected %llu, record %s\n",
-			connected, (input[84] & 1) ? "absent" : "present");
+		tiled_valid = !(input[84] & 1);
+		paired = dcp_m4_peer_is_paired(r->dcp);
+		dev_dbg(r->dcp->dev, "D575 hotplug: connected %llu, record %s, paired %u\n",
+			connected, tiled_valid ? "present" : "absent", paired);
+		if (paired && tiled_valid && connected &&
+		    !(get_unaligned_le32(tiled + 0xc) & BIT(3))) {
+			u32 own = get_unaligned_le32(tiled + 0x3b);
+			u32 related = get_unaligned_le32(tiled + 0x47);
+
+			dcp_m4_peer_display_ids(r->dcp, own, related);
+		}
 		memset(output, 0, 76);
-		if (connected)
+		if (paired && tiled_valid)
+			memcpy(output, tiled, 76);
+		else if (connected)
 			put_unaligned_le32(0xffffffff, (u8 *)output + 0x47);
 		r->ext_connected = !!connected;
 		/* A sink that went takes a new power-on and mode. */
 		if (!connected) {
+			dcp_m4_peer_schedule_stop(r->dcp);
 			atomic_inc(&r->ext_link_gen);
 			/* The direct swaps in flight are given up now. */
 			if (r->ext_qn)
@@ -1896,6 +2106,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 	u64 ack;
 	const char *stage = "offset";
 	int ret, offset, gen, pm;
+	ktime_t ts;
 
 	dma_rmb();
 	ret = dcp_m4_callback_begin(&dcp->transaction, dcp->rpc, DCP_M4_RPC_SIZE, word, &packet);
@@ -1936,11 +2147,13 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 		dev_dbg(dcp->dev, "Flagged D006 header=%12ph null-byte=%02x; ACK route=342\n",
 			 (u8 *)dcp->rpc + offset, input[80]);
 	stage = "dispatch";
-	/* This callback's word's sink generation, across nested calls. */
+	/* This callback's word's metadata, across nested calls. */
 	gen = r->cb_gen;
 	pm = r->cb_pm;
+	ts = r->cb_ts;
 	r->cb_gen = r->word_gen;
 	r->cb_pm = r->word_pm;
+	r->cb_ts = r->word_ts;
 	ret = -ENOENT;
 	if (dcp->external)
 		ret = dcp_m4_external_callback(r, packet.tag, packet.remote, snapshot,
@@ -1952,6 +2165,7 @@ static int dcp_m4_runtime_callback(struct dcp_m4_runtime *r, u64 word)
 					       input + packet.input_size, packet.output_size);
 	r->cb_gen = gen;
 	r->cb_pm = pm;
+	r->cb_ts = ts;
 	kfree(snapshot);
 	if (ret)
 		goto failed;
@@ -2019,6 +2233,10 @@ static int dcp_m4_runtime_call_stream(struct dcp_m4_runtime *r, unsigned int met
 			break;
 		}
 		ret = dcp_m4_runtime_callback(r, word);
+		if (!ret && r->peer_dsc_trigger && !dcp->transaction.callbacks) {
+			r->peer_dsc_trigger = false;
+			dcp_m4_peer_read_dsc_oob(r);
+		}
 	}
 finished:
 	r->deadline = previous;
@@ -2107,7 +2325,8 @@ static int dcp_m4_ext_swap_wait(struct dcp_m4_runtime *r, int link_gen, u64 *wor
 	int ret;
 
 	for (;;) {
-		if (!r->ext_connected || atomic_read(&r->ext_link_gen) != link_gen)
+		if ((!READ_ONCE(r->dcp->peer_owner) && !r->ext_connected) ||
+		    atomic_read(&r->ext_link_gen) != link_gen)
 			return -ENOLINK;
 		if (time_before(jiffies + msecs_to_jiffies(50), deadline))
 			r->deadline = jiffies + msecs_to_jiffies(50);
@@ -2208,7 +2427,7 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	     !r->power_done || !r->background_done || !dcp->scanout))
 		return -EINVAL;
 	if ((primary && frame && (check(frame) || frame->width != width ||
-				  frame->height != height)) ||
+				  frame->height + frame->dst_y != height)) ||
 	    (upper && dcp_m4_upper_check_on(upper, width, height)))
 		return -EINVAL;
 	/*
@@ -2262,6 +2481,9 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, brightness_change, nits, check, width, height);
+	if (!ret && ext)
+		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
+					   READ_ONCE(dcp->ext_colorspace));
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
@@ -2385,6 +2607,8 @@ static int dcp_m4_boot_framebuffer_check(void)
 	u32 width, height, stride;
 	int ret = -ENODEV, found = 0;
 
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	for_each_compatible_node(np, NULL, "simple-framebuffer") {
 		if (!of_device_is_available(np))
 			continue;
@@ -2393,9 +2617,9 @@ static int dcp_m4_boot_framebuffer_check(void)
 		if (of_property_read_u32(np, "width", &width) ||
 		    of_property_read_u32(np, "height", &height) ||
 		    of_property_read_u32(np, "stride", &stride) ||
-		    width != dcp_m4_pf->panel_width || stride != dcp_m4_pf->boot_stride ||
-		    (height != dcp_m4_pf->panel_height &&
-		     height != dcp_m4_pf->panel_height - dcp_m4_pf->notch_rows)) {
+		    width != dcp_m4_panel->panel_width || stride != dcp_m4_panel->boot_stride ||
+		    (height != dcp_m4_panel->panel_height &&
+		     height != dcp_m4_panel->panel_height - dcp_m4_panel->notch_rows)) {
 			of_node_put(np);
 			return -EINVAL;
 		}
@@ -2430,7 +2654,7 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	}
 	/* An external firmware's D451 requests are not qualified as such. */
 	dcp->memory->relaxed = dcp->external;
-	dcp->memory->page_align = !dcp->external && dcp_m4_pf->alloc_page_align;
+	dcp->memory->page_align = !dcp->external && dcp_m4_panel && dcp_m4_panel->alloc_page_align;
 	/* An external display DART counts as off until a D572(1). */
 	WRITE_ONCE(dcp->ext_dart_down, dcp->external);
 	r->properties = kzalloc(sizeof(*r->properties), GFP_KERNEL);
@@ -2463,12 +2687,19 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 	/* An external DCP's callbacks may use streams 0..3. */
 	dcp->transaction.external = dcp->external;
-	/* Fresh session only: A401, then the first client open A457. */
+	/*
+	 * Fresh session only: A401, then the first client open A457.
+	 * ProMotion mini-LED panels (such as J604) load APT M3 firmware and
+	 * run >300 callbacks during A401, taking ~4.9-5.1 s — right on the
+	 * edge of the default 5 s RPC deadline. Give startup A401 15 s.
+	 */
+	r->deadline = jiffies + msecs_to_jiffies(15000);
 	ret = dcp_m4_runtime_call(r, 401, false, NULL, 0, output, sizeof(output));
+	r->deadline = 0;
 	if (!ret && get_unaligned_le32(output) != 1)
 		ret = -EPROTO;
 	if (!ret)
-		ret = dcp_m4_runtime_call(r, dcp_m4_pf->open_method, false, NULL, 0, NULL, 0);
+		ret = dcp_m4_runtime_call(r, dcp_m4_abi->open_method, false, NULL, 0, NULL, 0);
 	/* A reply may be followed by property callbacks queued for this owner. */
 	if (!ret)
 		ret = dcp_m4_runtime_drain(r, 256);
@@ -2576,16 +2807,38 @@ static int dcp_m4_initial_scanout(struct iomfb_m4 *dcp)
  */
 static int iomfb_m4_check_frame(const struct dcp_m4_frame *frame)
 {
+	u64 needed;
 	int ret;
 
-	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size,
-				   (u64)frame->stride * frame->height);
+	ret = dcp_m4_frame_size(frame, &needed);
+	if (ret)
+		return ret;
+	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size, needed);
 	return ret ?: dcp_m4_frame_check(frame);
 }
 
 static void iomfb_m4_backlight_work(struct work_struct *work);
+static void iomfb_m4_adapt_work(struct work_struct *work);
+static const struct attribute_group iomfb_m4_adapt_group;
 static void iomfb_m4_idle_cache_work(struct work_struct *work);
 static void iomfb_m4_ext_put_work(struct work_struct *work);
+
+static void iomfb_m4_free(struct kref *ref)
+{
+	struct iomfb_m4 *dcp = container_of(ref, struct iomfb_m4, refcount);
+
+	kfree(dcp);
+}
+
+static inline void iomfb_m4_get(struct iomfb_m4 *dcp)
+{
+	kref_get(&dcp->refcount);
+}
+
+static inline void iomfb_m4_put(struct iomfb_m4 *dcp)
+{
+	kref_put(&dcp->refcount, iomfb_m4_free);
+}
 
 /* Once adopted, even driver unbind must preserve the callback cookie and DMA. */
 static void iomfb_m4_release(void *cookie)
@@ -2600,17 +2853,23 @@ static void iomfb_m4_release(void *cookie)
 		iounmap(dcp->coproc);
 	if (dcp->coproc_size)
 		release_mem_region(dcp->coproc_phys, dcp->coproc_size);
-	kfree(dcp);
+	iomfb_m4_put(dcp);
 }
 
-/* A UUID identifies the image; both loader version claims must agree with it. */
-static bool iomfb_m4_firmware_property(struct device_node *np, const char *name)
+/* A UUID identifies the image; both loader version claims must match a qualified ABI. */
+static const struct dcp_m4_abi *iomfb_m4_firmware_abi(struct device_node *np)
 {
-	u32 version[3];
+	u32 version[3], compat[3];
 
-	return of_property_count_u32_elems(np, name) == ARRAY_SIZE(version) &&
-	       !of_property_read_u32_array(np, name, version, ARRAY_SIZE(version)) &&
-	       version[0] == 26 && version[1] == 6 && version[2] == 2;
+	if (of_property_count_u32_elems(np, "apple,firmware-version") != ARRAY_SIZE(version) ||
+	    of_property_read_u32_array(np, "apple,firmware-version", version,
+				       ARRAY_SIZE(version)) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != ARRAY_SIZE(compat) ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", compat,
+				       ARRAY_SIZE(compat)) ||
+	    memcmp(version, compat, sizeof(version)))
+		return NULL;
+	return dcp_m4_abi_for_version(version);
 }
 
 /*
@@ -2686,25 +2945,30 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	struct device *dev = owner->dev;
 	struct iomfb_m4 *dcp;
 	struct resource *res;
-	const struct dcp_m4_profile *pf = dcp_m4_machine_profile();
-	u32 ready = 0;
+	const struct dcp_m4_abi *abi;
+	const struct dcp_m4_panel *panel = NULL;
+	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
-	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
+	bool external = owner->hw.external_processor;
 
-	if (external &&
-	    (of_property_read_u32(dev->of_node, "apple,t8132-dcpext-firmware-ready", &ready) ||
-	     ready != 1))
+	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
-	if (!pf ||
-	    (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")) ||
-	    !iomfb_m4_firmware_property(dev->of_node, "apple,firmware-version") ||
-	    !iomfb_m4_firmware_property(dev->of_node, "apple,firmware-compat"))
+	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
+		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
+	abi = iomfb_m4_firmware_abi(dev->of_node);
+	if (!abi)
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");
-	/* Refuse before any message, so the boot framebuffer stays. */
-	if (!external && !pf->timing)
-		return dev_err_probe(dev, -ENODEV, "no qualified %s panel timing\n", pf->name);
-	dcp_m4_pf = pf;
+	if (!external) {
+		panel = dcp_m4_panel_from_dt(dev->of_node);
+		/* Refuse before any message, so the boot framebuffer stays. */
+		if (!panel || !panel->timing)
+			return dev_err_probe(dev, -ENODEV, "no qualified %s panel timing\n",
+					     panel ? panel->name : "internal");
+	}
+	dcp_m4_abi = abi;
+	if (!external)
+		dcp_m4_panel = panel;
 	ret = dcp_m4_dart_check(dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "inherited SID23 domain not qualified\n");
@@ -2723,6 +2987,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	dcp = kzalloc(sizeof(*dcp), GFP_KERNEL);
 	if (!dcp)
 		return -ENOMEM;
+	kref_init(&dcp->refcount);
 	dcp->owner = owner;
 	dcp->dev = dev;
 	/*
@@ -2735,13 +3000,20 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	mutex_init(&dcp->ext_modes_lock);
 	spin_lock_init(&dcp->state_lock);
 	init_completion(&dcp->reply);
-	INIT_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
+	INIT_DELAYED_WORK(&dcp->backlight_work, iomfb_m4_backlight_work);
+	INIT_WORK(&dcp->adapt_work, iomfb_m4_adapt_work);
+	for (i = 0; i < ARRAY_SIZE(dcp->adapt); i++)
+		dcp->adapt[i] = (i % 4 == 0) ? (1LL << 32) : 0;
 	spin_lock_init(&dcp->ext_put_lock);
 	INIT_LIST_HEAD(&dcp->ext_puts);
+	INIT_LIST_HEAD(&dcp->ext_peer_node);
+	INIT_WORK(&dcp->peer_stop_work, dcp_m4_peer_stop_work);
+	INIT_WORK(&dcp->peer_idle_work, dcp_m4_peer_idle_work);
 	INIT_WORK(&dcp->ext_put_work, iomfb_m4_ext_put_work);
 	init_waitqueue_head(&dcp->ext_settle_wq);
 	INIT_DELAYED_WORK(&dcp->idle_cache, iomfb_m4_idle_cache_work);
 	INIT_DELAYED_WORK(&dcp->gate_work, iomfb_m4_gate_work);
+	INIT_DELAYED_WORK(&dcp->ext_idle_work, iomfb_m4_ext_idle_work);
 	INIT_DELAYED_WORK(&dcp->ext_edid_retry, iomfb_m4_ext_edid_retry_work);
 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
 		ret = -EBUSY;
@@ -2779,6 +3051,8 @@ int iomfb_m4_init(struct apple_dcp *owner)
 		if (ret)
 			dev_info(dev, "deep sleep with an external display not supported here: %d\n",
 				 ret);
+		dcp->ext_idle_capable = dcp->ext_darts[0] && dcp->ext_darts[1] &&
+					!apple_pmgr_ps_consumer_check(dev);
 	}
 	/* The internal display's power-down: its PMC interface names the rest. */
 	dcp->gate_capable = !external && apple_pmp_j713_board() &&
@@ -2786,6 +3060,12 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	owner->v26_6 = dcp;
 	owner->rtk = dcp->rtkit;
 	owner->coproc_reg = dcp->coproc;
+	/* Added after iomfb_m4_release(), so sysfs unwinds before dcp is freed. */
+	if (!external) {
+		ret = devm_device_add_group(dev, &iomfb_m4_adapt_group);
+		if (ret)
+			dev_warn(dev, "panel_adaptation: %d\n", ret);
+	}
 	pm_runtime_get_noresume(dev);
 	dev_info(dev, "firmware 26.6.2 retained DCP backend prepared\n");
 	return 0;
@@ -2881,7 +3161,8 @@ static void dcp_m4_probe_endpoints(struct iomfb_m4 *dcp)
 				 PTR_ERR(ep));
 			continue;
 		}
-		WRITE_ONCE(dcp->probe_ep[eps[i] - 0x20], ep);
+		/* Pairs with smp_load_acquire() in early RX dispatch. */
+		smp_store_release(&dcp->probe_ep[eps[i] - 0x20], ep);
 		ret = afk_start(ep);
 		if (ret)
 			dev_warn(dcp->dev, "endpoint %02x start failed: %d\n", eps[i], ret);
@@ -2889,8 +3170,13 @@ static void dcp_m4_probe_endpoints(struct iomfb_m4 *dcp)
 
 	/* The DPTX port services live on EP 0x2a on this firmware. */
 	ret = dptxep_init_desktop(dcp->owner, DPTX_ENDPOINT);
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "DPTX ports on EP %#x: %d\n", DPTX_ENDPOINT, ret);
+	} else {
+		dcp->ext_dptx_live = true;
+		/* Pairs with smp_load_acquire() in iomfb_m4_ext_route_ready(). */
+		smp_store_release(&dcp->ext_route_ready, true);
+	}
 	dev_dbg(dcp->dev, "DPTX port0 %s, port1 %s\n",
 		dcp->owner->dptxport[0].service ? "bound" : "absent",
 		dcp->owner->dptxport[1].service ? "bound" : "absent");
@@ -2922,6 +3208,10 @@ int iomfb_m4_adopt_external(struct apple_dcp *owner)
 		mutex_lock(&dcp->lock);
 		dcp_m4_startup(dcp);
 		mutex_unlock(&dcp->lock);
+		mutex_lock(&dcp_m4_peer_lock);
+		if (!dcp->peer_unbinding && list_empty(&dcp->ext_peer_node))
+			list_add_tail(&dcp->ext_peer_node, &dcp_m4_ext_list);
+		mutex_unlock(&dcp_m4_peer_lock);
 	}
 	return ret;
 }
@@ -3077,8 +3367,10 @@ void iomfb_m4_external_link_gone(struct apple_dcp *owner)
 		WRITE_ONCE(r->ext_cur_timing, 0);
 	}
 	/* The next sink's timing catalog is its own, nothing received before. */
-	if (dcp && dcp->external)
+	if (dcp && dcp->external) {
+		dcp_m4_peer_schedule_stop(dcp);
 		dcp_m4_ext_sink_gone(dcp, true);
+	}
 	/* No sink until the next D575 reports one. */
 	if (dcp && dcp->external && READ_ONCE(dcp->ext_sink)) {
 		WRITE_ONCE(dcp->ext_sink, false);
@@ -3333,10 +3625,10 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 }
 
 /*
- * The EDID the connector publishes, as native26's (dcp_edid_sdr()): this
- * scanout is 8-bpc RGB SDR, so the sink's colour capabilities, deep colour
- * and 4:2:0 timings go. The last would otherwise make the probe helper prune
- * the catalog's mode of a timing the sink lists as 4:2:0 only.
+ * The EDID the connector publishes (dcp_edid_sdr_native()): this scanout is
+ * 8-bpc RGB SDR, so the sink's colour capabilities, deep colour and 4:2:0
+ * timings go. The last would otherwise make the probe helper prune the
+ * catalog's mode of a timing the sink lists as 4:2:0 only. Its primaries stay.
  */
 static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 {
@@ -3351,7 +3643,7 @@ static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 	copy = kmemdup(raw, size, GFP_KERNEL);
 	if (!copy)
 		return ERR_PTR(-ENOMEM);
-	size = dcp_edid_sdr(copy, size);
+	size = dcp_edid_sdr_native(copy, size);
 	sdr = size ? drm_edid_alloc(copy, size) : ERR_PTR(-EPROTO);
 	kfree(copy);
 	return sdr ?: ERR_PTR(-ENOMEM);
@@ -3449,6 +3741,22 @@ const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *owner)
 	mutex_unlock(&dcp->ext_modes_lock);
 	drm_edid_free(old);
 	return edid;
+}
+
+/*
+ * The firmware converts a frame from the primaries it is tagged with to the
+ * sink's, and reads an untagged frame as sRGB. A compositor draws in the gamut
+ * of the EDID the connector publishes, so a Display P3 one's frames are tagged
+ * Display P3, as the panel's are, and any other's stay untagged.
+ */
+void iomfb_m4_ext_edid_published(struct apple_dcp *owner, const struct edid *edid)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool p3 = edid && dcp_edid_has_color_space(edid, dcp_color_space_lookup("display-p3"));
+
+	if (dcp && dcp->external)
+		WRITE_ONCE(dcp->ext_colorspace,
+			   p3 ? DCP_COLORSPACE_P3_D65 : DCP_COLORSPACE_UNSPECIFIED);
 }
 
 /*
@@ -3562,6 +3870,8 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
+	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
+	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
 					    !prepared, present.nits);
 	if (!prepared)
@@ -3569,8 +3879,282 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	return ret;
 }
 
-int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
-		     dma_addr_t dva, size_t mapped)
+static s64 iomfb_m4_adapt_clamp(s64 v)
+{
+	return clamp_t(s64, v, -(4LL << 32), 4LL << 32);
+}
+
+/* The firmware may have lost the panel's matrix: the next send carries it again. */
+static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
+{
+	if (dcp->ctm_set)
+		dcp->ctm_pending = true;
+	if (dcp->adapt_active)
+		dcp->adapt_pending = true;
+}
+
+/*
+ * The one matrix the panel takes: the white-point adaptation applied after the
+ * CRTC's colour matrix, adapt x ctm. The colour matrix is clamped to [-4.0,
+ * +4.0] as the adaptation is, so that each Q32.32 product, taken as a high and
+ * a low half, stays within s64; with either matrix the identity, the other one
+ * goes out unchanged.
+ */
+static void iomfb_m4_matrix(const struct iomfb_m4 *dcp, u64 out[9])
+{
+	s64 c[9];
+	unsigned int i, j, k;
+
+	for (i = 0; i < 9; i++)
+		c[i] = dcp->ctm_set ? iomfb_m4_adapt_clamp((s64)dcp->ctm[i]) :
+				      (i % 4 == 0) ? 1LL << 32 : 0;
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 3; j++) {
+			s64 sum = 0;
+
+			for (k = 0; k < 3; k++) {
+				s64 a = dcp->adapt[3 * i + k], v = c[3 * k + j];
+
+				sum += ((a * (v >> 16)) >> 16) + ((a * (v & 0xffff)) >> 32);
+			}
+			out[3 * i + j] = (u64)sum;
+		}
+	}
+}
+
+/*
+ * Send the panel's pending matrix: set_matrix (A423) at location 9, as
+ * iomfb_v26_6.c does, before the swap that is to show it or, for an adaptation
+ * alone, live. A refused matrix leaves the previous one in place and frames go
+ * on; only a transport failure, which has failed the session, is returned.
+ */
+static int iomfb_m4_send_matrix(struct iomfb_m4 *dcp)
+{
+	struct iomfb_set_matrix_req req = { .location = 9 };
+	struct iomfb_set_matrix_resp resp = {};
+	int ret;
+
+	lockdep_assert_held(&dcp->lock);
+	if (!dcp->ctm_pending && !dcp->adapt_pending)
+		return 0;
+	iomfb_m4_matrix(dcp, req.matrix);
+	ret = dcp_m4_runtime_call(dcp->runtime, 423, false, &req, sizeof(req),
+				  &resp, sizeof(resp));
+	if (ret)
+		return ret;
+	dcp->ctm_pending = false;
+	dcp->adapt_pending = false;
+	if (resp.ret)
+		dev_warn_ratelimited(dcp->dev, "colour matrix not applied (status %u)\n",
+				     resp.ret);
+	return 0;
+}
+
+bool iomfb_m4_has_ctm(struct apple_dcp *owner)
+{
+	return owner->v26_6 && !owner->v26_6->external;
+}
+
+/*
+ * The CRTC's colour matrix as of a commit (NULL: none), for the commit's own
+ * frame or, with @present, for the frame on screen presented again. Nothing is
+ * sent until the CRTC first has a matrix, nor for an unchanged one. When it
+ * presents the frame again, *@presented (if given) gets the time that swap
+ * completed (its D590); it is left as it is when no swap is sent or it fails.
+ */
+int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
+		     bool present, ktime_t *presented)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	u64 fw[9];
+	int ret = 0;
+
+	if (!dcp || dcp->external || !dcp->runtime)
+		return 0;
+	dcp_ctm_to_fw(fw, ctm);
+	mutex_lock(&dcp->lock);
+	if (!ctm && !dcp->ctm_set)
+		goto out;
+	if (!dcp->ctm_set || memcmp(fw, dcp->ctm, sizeof(fw))) {
+		memcpy(dcp->ctm, fw, sizeof(fw));
+		dcp->ctm_set = true;
+		dcp->ctm_pending = true;
+	}
+	/* Blanked or powered down: the frame that powers it up sends it. */
+	if (!present || !dcp->ctm_pending || !dcp->active_frame.dva || dcp->display_off ||
+	    dcp->gated || dcp->powered_off)
+		goto out;
+	ret = dcp_m4_runtime_live(dcp->runtime);
+	if (!ret)
+		ret = iomfb_m4_send_matrix(dcp);
+	if (!ret)
+		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
+	if (ret) {
+		dcp_m4_failed(dcp, ret);
+	} else {
+		dcp->last_flip = ktime_get();
+		if (presented)
+			*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
+		iomfb_m4_idle_cache_kick(dcp);
+	}
+out:
+	mutex_unlock(&dcp->lock);
+	return ret;
+}
+
+static void iomfb_m4_adapt_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, adapt_work);
+	int ret;
+
+	mutex_lock(&dcp->lock);
+	/*
+	 * Never send A423 while blanked, power-gated, or suspended: the matrix
+	 * stays pending and is sent before the first swap on wake.
+	 */
+	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime || dcp->external ||
+	    dcp->powered_off || dcp->gated || dcp->display_off ||
+	    !dcp->adapt_pending)
+		goto out;
+	ret = dcp_m4_runtime_live(dcp->runtime);
+	if (!ret)
+		iomfb_m4_send_matrix(dcp);
+out:
+	mutex_unlock(&dcp->lock);
+}
+
+/*
+ * panel_adaptation: the internal panel's white-point adaptation (True Tone),
+ * nine S31.32 fixed-point values in decimal, two's complement, row-major;
+ * identity (4294967296 0 0 0 4294967296 0 0 0 4294967296) clears it.
+ * Each coefficient is clamped to [-4.0, +4.0]. Nothing is sent until a
+ * non-identity matrix is written; identity is sent once to clear it.
+ */
+static ssize_t panel_adaptation_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct apple_dcp *owner = dev_get_drvdata(dev);
+	struct iomfb_m4 *dcp = owner ? owner->v26_6 : NULL;
+	s64 m[9];
+
+	if (!dcp || dcp->external)
+		return -ENODEV;
+	mutex_lock(&dcp->lock);
+	memcpy(m, dcp->adapt, sizeof(m));
+	mutex_unlock(&dcp->lock);
+	return sysfs_emit(buf, "%lld %lld %lld %lld %lld %lld %lld %lld %lld\n",
+			  (long long)m[0], (long long)m[1], (long long)m[2],
+			  (long long)m[3], (long long)m[4], (long long)m[5],
+			  (long long)m[6], (long long)m[7], (long long)m[8]);
+}
+
+static int iomfb_m4_parse_adaptation(const char *buf, size_t count, s64 out[9])
+{
+	const char *p = buf;
+	const char *end = buf + count;
+	unsigned int i;
+
+	if (memchr(buf, '\0', count))
+		return -EINVAL;
+
+	for (i = 0; i < 9; i++) {
+		const char *digits;
+		bool neg = false;
+		u64 mag = 0;
+		u64 limit;
+
+		if (i == 0) {
+			while (p < end && isspace((unsigned char)*p))
+				p++;
+		} else {
+			if (p >= end || !isspace((unsigned char)*p))
+				return -EINVAL;
+			while (p < end && isspace((unsigned char)*p))
+				p++;
+		}
+		if (p >= end)
+			return -EINVAL;
+		if (*p == '-') {
+			neg = true;
+			p++;
+		} else if (*p == '+') {
+			p++;
+		}
+		digits = p;
+		limit = neg ? (u64)S64_MAX + 1ULL : (u64)S64_MAX;
+		while (p < end && isdigit((unsigned char)*p)) {
+			u64 d = *p - '0';
+
+			if (mag > (limit - d) / 10ULL)
+				return -EINVAL;
+			mag = mag * 10ULL + d;
+			p++;
+		}
+		if (p == digits)
+			return -EINVAL;
+		out[i] = neg ? (s64)(0ULL - mag) : (s64)mag;
+	}
+
+	while (p < end && isspace((unsigned char)*p))
+		p++;
+	if (p != end)
+		return -EINVAL;
+
+	return 0;
+}
+
+static ssize_t panel_adaptation_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct apple_dcp *owner = dev_get_drvdata(dev);
+	struct iomfb_m4 *dcp = owner ? owner->v26_6 : NULL;
+	s64 raw[9];
+	s64 m[9];
+	unsigned int i;
+	bool active = false;
+
+	if (!dcp || dcp->external)
+		return -ENODEV;
+	if (iomfb_m4_parse_adaptation(buf, count, raw))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(m); i++) {
+		m[i] = iomfb_m4_adapt_clamp(raw[i]);
+		active |= m[i] != ((i % 4 == 0) ? (1LL << 32) : 0);
+	}
+	mutex_lock(&dcp->lock);
+	if (!memcmp(m, dcp->adapt, sizeof(m)))
+		goto out;
+	memcpy(dcp->adapt, m, sizeof(m));
+	if (active || dcp->adapt_active)
+		dcp->adapt_pending = true;
+	dcp->adapt_active = active;
+	if (dcp->adapt_pending && dcp->runtime && !dcp->powered_off &&
+	    !dcp->gated && !dcp->display_off &&
+	    !READ_ONCE(dcp->owner->quiescing))
+		queue_work(dcp->runtime->wq, &dcp->adapt_work);
+out:
+	mutex_unlock(&dcp->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(panel_adaptation);
+
+static struct attribute *iomfb_m4_adapt_attrs[] = {
+	&dev_attr_panel_adaptation.attr,
+	NULL
+};
+
+static const struct attribute_group iomfb_m4_adapt_group = {
+	.attrs = iomfb_m4_adapt_attrs,
+};
+
+/*
+ * As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. *@presented
+ * (if given) gets the time the frame's swap completed (its D590); it is left as
+ * it is when the frame is not shown.
+ */
+int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
+			dma_addr_t dva, size_t mapped, u32 dst_y, ktime_t *presented)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
@@ -3578,12 +4162,14 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	int ret;
 
 	if (!dcp || !dcp->runtime || !fb || fb->format->num_planes != 1 ||
-	    fb->offsets[0] || fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+	    fb->offsets[0] || !dcp_m4_modifier_valid(fb->modifier, !dcp->external) ||
 	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
 	     fb->format->format != DRM_FORMAT_ARGB8888))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame(&frame, dva, mapped, fb->width, fb->height,
-				  fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888);
+	ret = dcp_m4_direct_frame_at_mod(&frame, dva, mapped, fb->width, fb->height,
+					 fb->pitches[0],
+					 fb->format->format == DRM_FORMAT_ARGB8888,
+					 fb->modifier, dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -3610,6 +4196,10 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	}
 	if (ret)
 		goto out;
+	/* The panel's matrix goes out before the frame it is to be seen with. */
+	ret = iomfb_m4_send_matrix(dcp);
+	if (ret)
+		goto out;
 	/* Keep the source before the first work descriptor can become visible. */
 	drm_framebuffer_get(fb);
 	ret = iomfb_m4_swap(dcp, &frame);
@@ -3619,6 +4209,9 @@ int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
 		dcp_m4_failed(dcp, ret);
 		goto out;
 	}
+	dcp->last_flip = ktime_get();
+	if (presented)
+		*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
 	retire = dcp->active_fb;
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
@@ -3629,6 +4222,12 @@ out:
 	if (retire)
 		drm_framebuffer_put(retire);
 	return ret;
+}
+
+int iomfb_m4_present(struct apple_dcp *owner, struct drm_framebuffer *fb,
+		     dma_addr_t dva, size_t mapped)
+{
+	return iomfb_m4_present_at(owner, fb, dva, mapped, 0, NULL);
 }
 
 int iomfb_m4_blank(struct apple_dcp *owner)
@@ -3654,6 +4253,7 @@ int iomfb_m4_blank(struct apple_dcp *owner)
 		retire = dcp->active_fb;
 		dcp->active_fb = NULL;
 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+		cancel_delayed_work(&dcp->backlight_work);
 		dcp->blanks++;
 		/*
 		 * Nothing is scanned out until the next frame: power the display
@@ -3714,6 +4314,9 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		ret = -EIO;
 		dcp_m4_failed(dcp, ret);
 	}
+	/* The firmware may lose the panel's matrix with the display off. */
+	if (!ret && !on)
+		iomfb_m4_matrix_lost(dcp);
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
@@ -3900,6 +4503,7 @@ static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp)
 	if (ret)
 		goto fail;
 	WRITE_ONCE(dcp->gated, false);
+	iomfb_m4_matrix_lost(dcp);
 
 	step = "A414";
 	ret = dcp_m4_runtime_call(r, 414, false, prepare, sizeof(prepare),
@@ -3957,8 +4561,9 @@ static_assert(sizeof(struct dcp_m4_mode_info_req) == 0x7c);
  * The colour element of a timing: RGB with the SDR gamma EOTF, not virtual,
  * not unsafe for the timing, at 8 bpc if the timing lists it as needing DSC;
  * the lowest depth offered (8 bpc if there is one); at that depth one that
- * needs no DSC over one that does, then sRGB/BT.709 colorimetry and full
- * range over others, then the higher score. Never PQ or HLG.
+ * needs no DSC over one that does, then Default RGB colorimetry (the sink's
+ * native gamut) over sRGB/BT.709 over others, then full range, then the higher
+ * score. Never PQ or HLG.
  */
 struct dcp_m4_ext_pick {
 	struct dcp_color_element best;
@@ -3967,9 +4572,14 @@ struct dcp_m4_ext_pick {
 
 static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
 {
-	return (e->colorimetry == DCP_COLORIMETRY_SRGB ||
-		e->colorimetry == DCP_COLORIMETRY_BT709 ? 2 : 0) +
-	       (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
+	unsigned int space = 0;
+
+	if (e->colorimetry == DCP_COLORIMETRY_RGB)
+		space = 4;
+	else if (e->colorimetry == DCP_COLORIMETRY_SRGB ||
+		 e->colorimetry == DCP_COLORIMETRY_BT709)
+		space = 2;
+	return space + (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
 }
 
 static void dcp_m4_ext_pick_color(void *data, const struct dcp_color_element *e)
@@ -4041,12 +4651,16 @@ static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 s
 	}
 	for (unsigned int i = 0; !ret && i < count; i++) {
 		const struct dcp_display_mode *m = &modes[i];
-		struct dcp_color_element color;
+		struct dcp_color_element color = {};
 
 		if ((m->mode.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLCLK)) ||
 		    !dcp_m4_ext_timing_color(blob, size, m->timing_mode_id, &color) ||
-		    color.depth != 8)
+		    color.depth != 8) {
+			dev_dbg(dcp->dev, "skipped timing %u %ux%u@%d: flags=%#x depth=%lld\n",
+				m->timing_mode_id, m->mode.hdisplay, m->mode.vdisplay,
+				drm_mode_vrefresh(&m->mode), m->mode.flags, color.depth);
 			continue;
+		}
 		drm_mode_copy(&list[kept].mode, &m->mode);
 		/* The connector's preferred mode is chosen at get_modes. */
 		list[kept].mode.type &= ~DRM_MODE_TYPE_PREFERRED;
@@ -4201,6 +4815,13 @@ static int dcp_m4_ext_set_mode(struct dcp_m4_runtime *r, const char *what, u32 t
 			 what, timing, color, ret);
 		return ret;
 	}
+	dev_dbg(dcp->dev, "%s: A364 timing=%u color=%u requires_merge=%u success=%u\n",
+		what, timing, color, reply[0x70] & 1, reply[0x71] & 1);
+	if (reply[0x70] & 1) {
+		dev_warn(dcp->dev, "%s: timing %u color %u requires dual-pipe merge (no peer reserved)\n",
+			 what, timing, color);
+		return -EOPNOTSUPP;
+	}
 	memset(out, 0, sizeof(out));
 	/* The firmware itself gives a modeset about 8 s. */
 	ret = dcp_m4_ext_call(r, 413, 0, &mode, sizeof(mode), out, sizeof(out), 10000);
@@ -4290,20 +4911,25 @@ static int dcp_m4_ext_scanout_gate(struct iomfb_m4 *dcp)
 }
 
 /*
- * Two host-written XRGB8888 surfaces in the display DART's SID0, each allocated
- * once for the largest mode (3840x2160) and reused for every mode, so that
- * mode changes never use up the SID0 arena. Both are stale: the next two
- * frames are copied whole.
+ * Two host-written XRGB8888 surfaces in the display DART's SID0: sized once
+ * for 3840x2160 (one 32-MiB slice) for modes up to 4K, or 5120x2880 (two
+ * contiguous 32-MiB slices) once a larger mode is requested, and reused for
+ * every smaller mode so that mode changes do not exhaust the SID0 arena. Both
+ * are stale: the next two frames are copied whole.
  */
 static int dcp_m4_ext_drm_buffers(struct dcp_m4_runtime *r)
 {
 	struct iomfb_m4 *dcp = r->dcp;
 	u32 width = r->ext_width, height = r->ext_height;
 	u32 stride = ALIGN(width * 4, 64);
-	size_t size = PAGE_ALIGN((size_t)ALIGN(3840 * 4, 64) * 2160);
+	size_t need = PAGE_ALIGN((size_t)stride * height);
+	size_t tier1 = PAGE_ALIGN((size_t)ALIGN(3840 * 4, 64) * 2160);
+	size_t tier2 = PAGE_ALIGN((size_t)ALIGN(DCP_M4_EXT_MAX_WIDTH * 4, 64) *
+				  DCP_M4_EXT_MAX_HEIGHT);
+	size_t size = need > tier1 ? tier2 : tier1;
 	int ret;
 
-	if (!width || !height || width > 3840 || height > 2160)
+	if (!width || !height || width > DCP_M4_EXT_MAX_WIDTH || height > DCP_M4_EXT_MAX_HEIGHT)
 		return -EINVAL;
 	ret = dcp_m4_ext_scanout_ok(dcp, "DRM buffers");
 	if (ret)
@@ -4398,6 +5024,8 @@ static int dcp_m4_ext_settle(struct iomfb_m4 *dcp, struct dcp_m4_runtime *r, con
 	return 0;
 }
 
+#include "dcp-m4-peer.inc"
+
 /*
  * A DRM modeset of an external output: the display power-on (A414, A473 1,
  * A411) once per link, the mode (A364/A413, the bootstrap colour first if
@@ -4407,11 +5035,12 @@ static int dcp_m4_ext_settle(struct iomfb_m4 *dcp, struct dcp_m4_runtime *r, con
 int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *ids,
 			u32 width, u32 height)
 {
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
+	struct iomfb_m4 *dcp = owner->v26_6, *peer = NULL;
+	struct dcp_m4_runtime *r, *peer_r = NULL;
 	const char *why = "";
 	int link_gen, sink_gen;
 	u32 status = 0;
+	bool paired_kept = false, merged = false;
 	int ret = -ENOLINK;
 
 	if (!dcp || !dcp->external)
@@ -4457,29 +5086,78 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 		why = "the mode is not one of the current sink's";
 		goto out;
 	}
-	ret = 0;
-	if (!READ_ONCE(r->ext_powered)) {
-		ret = dcp_m4_ext_power_on(r);
+	peer = dcp_m4_peer_get_awake(dcp, &peer_r);
+	if (peer) {
+		ret = dcp_m4_ext_settle(peer, peer_r, "enable-peer");
 		if (ret)
 			goto out;
-		WRITE_ONCE(r->ext_powered, true);
+		mutex_lock(&dcp_m4_peer_lock);
+		paired_kept = dcp->peer_tiling.modeset_complete &&
+			      peer->peer_tiling.modeset_complete && !dcp->peer_failed &&
+			      dcp->peer_mode_timing == ids->timing &&
+			      dcp->peer_mode_color == ids->color;
+		merged = dcp->peer_tiling.vftg || dcp->peer_tiling.member || dcp->peer_active ||
+			 peer->peer_tiling.vftg || peer->peer_tiling.member;
+		if (paired_kept)
+			dcp->peer_active = true;
+		else
+			dcp->peer_active = false;
+		mutex_unlock(&dcp_m4_peer_lock);
 	}
-	if (READ_ONCE(r->ext_cur_timing) != ids->timing || r->ext_cur_color != ids->color) {
-		WRITE_ONCE(r->ext_cur_timing, 0);
-		if (ids->bootstrap) {
-			ret = dcp_m4_ext_set_mode(r, "DRM bootstrap", ids->timing, ids->bootstrap,
-						  &status);
-			if (!ret && status)
-				ret = -EIO;
-		}
-		if (!ret)
-			ret = dcp_m4_ext_set_mode(r, "DRM mode", ids->timing, ids->color, &status);
-		if (!ret && status)
-			ret = -EIO;
-		if (ret)
-			goto out;
+	ret = 0;
+	if (paired_kept) {
 		r->ext_cur_color = ids->color;
 		WRITE_ONCE(r->ext_cur_timing, ids->timing);
+		dev_info(dcp->dev, "paired DRM modeset %ux%u timing %u color %u: kept\n",
+			 width, height, ids->timing, ids->color);
+	} else {
+		if (peer && merged) {
+			ret = dcp_m4_peer_unpair(r, peer_r);
+			if (ret)
+				goto out;
+			WRITE_ONCE(r->ext_cur_timing, 0);
+		}
+		if (!READ_ONCE(r->ext_powered)) {
+			ret = dcp_m4_ext_power_on(r);
+			if (ret)
+				goto out;
+			WRITE_ONCE(r->ext_powered, true);
+		}
+		if (READ_ONCE(r->ext_cur_timing) != ids->timing || r->ext_cur_color != ids->color) {
+			int pret = -EOPNOTSUPP;
+
+			WRITE_ONCE(r->ext_cur_timing, 0);
+			if (peer) {
+				pret = dcp_m4_peer_install_video(r, peer_r, ids->timing, ids->color,
+								 width, height);
+				if (pret && pret != -EOPNOTSUPP) {
+					mutex_lock(&dcp_m4_peer_lock);
+					merged = dcp->peer_tiling.vftg || peer->peer_tiling.vftg;
+					mutex_unlock(&dcp_m4_peer_lock);
+					if (merged)
+						dcp_m4_peer_unpair(r, peer_r);
+					ret = pret;
+					goto out;
+				}
+			}
+			if (pret == -EOPNOTSUPP) {
+				if (ids->bootstrap) {
+					ret = dcp_m4_ext_set_mode(r, "DRM bootstrap", ids->timing,
+								  ids->bootstrap, &status);
+					if (!ret && status)
+						ret = -EIO;
+				}
+				if (!ret)
+					ret = dcp_m4_ext_set_mode(r, "DRM mode", ids->timing,
+								  ids->color, &status);
+				if (!ret && status)
+					ret = -EIO;
+				if (ret)
+					goto out;
+			}
+			r->ext_cur_color = ids->color;
+			WRITE_ONCE(r->ext_cur_timing, ids->timing);
+		}
 	}
 	r->ext_width = width;
 	r->ext_height = height;
@@ -4495,7 +5173,21 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 		r->ext_buf_pending = false;
 	else if (dcp_m4_ext_scanout_gate(dcp))
 		ret = 0;
+	if (!ret && peer && READ_ONCE(dcp->peer_active)) {
+		r->ext_peer_buf_pending = true;
+		if (!r->ext_buf_pending) {
+			ret = dcp_m4_peer_drm_buffers(r, peer_r);
+			if (!ret)
+				r->ext_peer_buf_pending = false;
+			else if (dcp_m4_ext_scanout_gate(peer))
+				ret = 0;
+		}
+	} else {
+		r->ext_peer_buf_pending = false;
+	}
 out:
+	if (peer)
+		dcp_m4_peer_put_locked(peer);
 	/*
 	 * DRM takes the mode as set whatever this returns: after a
 	 * failure no frame goes out (with the old mode) until an enable works.
@@ -4582,11 +5274,12 @@ static u64 dcp_m4_ext_copy(void *dst, u32 stride, const struct iosys_map *src, u
 int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u32 pitch,
 			 const struct drm_rect *damage)
 {
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
+	struct iomfb_m4 *dcp = owner->v26_6, *peer = NULL;
+	struct dcp_m4_runtime *r, *peer_r = NULL;
 	struct drm_rect full, rect, cur;
-	struct dcp_m4_frame *f;
+	struct dcp_m4_frame *f, pf;
 	unsigned int back;
+	u32 tile_w = 0;
 	void *cpu;
 	int ret = -ENOLINK;
 
@@ -4598,6 +5291,13 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	if (!r || !smp_load_acquire(&r->done) || READ_ONCE(dcp->error) || !r->ext_connected ||
 	    !READ_ONCE(r->ext_cur_timing))
 		goto out;
+	if (READ_ONCE(dcp->peer_active)) {
+		peer = dcp_m4_peer_get_locked(dcp, &peer_r, true, &tile_w);
+		if (!peer) {
+			ret = -EIO;
+			goto out;
+		}
+	}
 	/*
 	 * Surfaces an enable could not prepare (D572(0) then): now, once the
 	 * display DART is on, PIODMA included. Only a DART still off retries.
@@ -4612,6 +5312,19 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	ret = dcp_m4_ext_scanout_gate(dcp);
 	if (ret)
 		goto out;
+	if (peer) {
+		if (r->ext_peer_buf_pending) {
+			ret = READ_ONCE(peer->ext_dart_down) ? -EAGAIN :
+				dcp_m4_peer_drm_buffers(r, peer_r);
+			if (ret != -EAGAIN || !READ_ONCE(peer->ext_dart_down))
+				r->ext_peer_buf_pending = false;
+			if (ret)
+				goto out;
+		}
+		ret = dcp_m4_ext_scanout_gate(peer);
+		if (ret)
+			goto out;
+	}
 	/*
 	 * After a swap given up on a live link, nothing until its D590,
 	 * except the one probe a DRM enable allows; a confirmed swap ends the
@@ -4623,7 +5336,8 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 		goto out;
 	ret = -EBUSY;
 	if ((r->ext_hold_id && !r->ext_hold_probe) || r->ext_orphan_start ||
-	    r->ext_qn || r->ext_sleeping)
+	    r->ext_qn || r->ext_sleeping ||
+	    (peer && (peer_r->ext_hold_id || peer_r->ext_orphan_start || peer_r->ext_qn)))
 		goto out;
 	r->ext_hold_probe = false;
 	/*
@@ -4638,7 +5352,8 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	}
 	if (back == r->ext_front || r->ext_buf_lost[back]) {
 		r->ext_swap_surface = -1;
-		ret = dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0, 0);
+		ret = peer ? dcp_m4_peer_swap(r, peer_r, NULL, NULL, -1, -1, 0, tile_w) :
+			dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0, 0);
 		dev_dbg(dcp->dev, "no free copy surface (on screen %d, uncertain swaps %u/%u): surfaceless swap first: %d\n",
 			back ^ 1, r->ext_buf_lost[0], r->ext_buf_lost[1], ret);
 		if (ret)
@@ -4648,6 +5363,8 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 		if (!dcp_m4_ext_sync_shown(r, "copy"))
 			goto out;
 		dcp_m4_ext_retired(r, -1);
+		if (peer)
+			dcp_m4_ext_retired(peer_r, -1);
 		r->ext_buf_stale[0] = true;
 		r->ext_buf_stale[1] = true;
 		back = r->ext_back;
@@ -4656,7 +5373,7 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	cpu = r->ext_buf_cpu[back];
 	ret = -ENODEV;
 	if (!cpu || f->width != r->ext_width || f->height != r->ext_height ||
-	    pitch < f->width * 4)
+	    pitch < f->width * 4 || (peer && !r->ext_peer_buf_dva[back]))
 		goto out;
 	full = DRM_RECT_INIT(0, 0, f->width, f->height);
 	cur = *damage;
@@ -4694,7 +5411,13 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 	/* Only through the Normal-NC view; nothing else maps these pages. */
 	dma_wmb();
 	r->ext_swap_surface = back;
-	ret = dcp_m4_runtime_swap_full(r, true, f, NULL, 0, false, 0, 0, 0);
+	if (peer) {
+		pf = *f;
+		pf.dva = r->ext_peer_buf_dva[back];
+		ret = dcp_m4_peer_swap(r, peer_r, f, &pf, -1, -1, 0, tile_w);
+	} else {
+		ret = dcp_m4_runtime_swap_full(r, true, f, NULL, 0, false, 0, 0, 0);
+	}
 	r->ext_swap_surface = -1;
 	if (ret) {
 		r->ext_buf_stale[back] = true;
@@ -4711,10 +5434,14 @@ int iomfb_m4_ext_present(struct apple_dcp *owner, const struct iosys_map *src, u
 		goto out;
 	}
 	dcp_m4_ext_retired(r, back);
+	if (peer)
+		dcp_m4_ext_retired(peer_r, -1);
 	/* A frame shown, for the replay after a sleep. */
 	if (r->ext_restore_pending)
 		WRITE_ONCE(r->ext_restore_frame, true);
 out:
+	if (peer)
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
@@ -4847,56 +5574,71 @@ static int dcp_m4_ext_win_get(struct dcp_m4_runtime *r, const struct iomfb_m4_ex
 	struct dcp_m4_ext_window *w;
 	phys_addr_t *phys = NULL;
 	unsigned int count = 0;
+	size_t bytes, want;
 	int pick = -1, ret;
 
 	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
 		if (r->ext_win[i].key == fb->key) {
+			if ((size_t)r->ext_win[i].count * SZ_16K < need)
+				return -EOPNOTSUPP;
 			r->ext_win[i].used = jiffies;
 			return i;
 		}
-	for (int i = 0; pick < 0 && i < DCP_M4_EXT_WINDOWS; i++)
-		if (r->ext_win[i].dva && !r->ext_win[i].key && !r->ext_win[i].pinned)
+	ret = fb->pages(fb->key, &phys, &count);
+	if (ret)
+		return -EOPNOTSUPP;
+	bytes = (size_t)count * SZ_16K;
+	if (bytes < need || bytes > SZ_64M) {
+		kfree(phys);
+		return -EOPNOTSUPP;
+	}
+	want = bytes > SZ_32M ? SZ_64M : SZ_32M;
+	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
+		if (r->ext_win[i].dva && !r->ext_win[i].key && !r->ext_win[i].pinned &&
+		    r->ext_win[i].cap >= want &&
+		    (pick < 0 || r->ext_win[i].cap < r->ext_win[pick].cap))
 			pick = i;
 	/*
 	 * A new slice only once the copy surfaces have theirs: the copy
 	 * fallback must never find the arena used up by windows.
 	 */
-	for (int i = 0; pick < 0 && r->ext_buf_cpu[0] && r->ext_buf_cpu[1] &&
+	for (int i = 0; pick < 0 && ((r->ext_buf_cpu[0] && r->ext_buf_cpu[1]) ||
+				     r->ext_peer_buf_ready) &&
 	     i < DCP_M4_EXT_WINDOWS; i++) {
 		u64 dva;
 
 		if (r->ext_win[i].dva)
 			continue;
-		ret = apple_dart_dcp_dispext_window_claim(piodma, &dva);
+		ret = apple_dart_dcp_dispext_window_claim(piodma, want, &dva);
 		/* Not confirmed since sleep: the frame waits (no window, no copy). */
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN) {
+			kfree(phys);
 			return ret;
+		}
 		if (ret)
 			break;
 		r->ext_win[i].dva = dva;
-		dev_dbg(dcp->dev, "window %d claimed at DVA %#llx\n", i, dva);
+		r->ext_win[i].cap = want;
+		dev_dbg(dcp->dev, "window %d (%zu MiB) claimed at DVA %#llx\n", i, want >> 20, dva);
 		pick = i;
 	}
 	if (pick < 0) {
 		for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
-			if (dcp_m4_ext_win_idle(r, i) &&
+			if (dcp_m4_ext_win_idle(r, i) && r->ext_win[i].cap >= want &&
 			    (pick < 0 || time_before(r->ext_win[i].used, r->ext_win[pick].used)))
 				pick = i;
-		if (pick < 0)
+		if (pick < 0) {
+			kfree(phys);
 			return -ENOSPC;
+		}
 		/* A failed unmap is a hardware error, not a reason to copy. */
 		ret = dcp_m4_ext_win_release(r, pick);
-		if (ret)
+		if (ret) {
+			kfree(phys);
 			return ret;
+		}
 	}
 	w = &r->ext_win[pick];
-	ret = fb->pages(fb->key, &phys, &count);
-	if (ret)
-		return -EOPNOTSUPP;
-	if ((size_t)count * SZ_16K < need || count > SZ_32M / SZ_16K) {
-		kfree(phys);
-		return -EOPNOTSUPP;
-	}
 	/* The reference first: a failed mapping keeps the pages until reboot. */
 	fb->get(fb->key);
 	w->key = fb->key;
@@ -4943,7 +5685,7 @@ static void dcp_m4_ext_flip_after(struct dcp_m4_runtime *r, const struct dcp_m4_
 		r->ext_q[0].flip_held = false;
 		send = true;
 	}
-	if (send)
+	if (send && !READ_ONCE(r->dcp->peer_owner))
 		t8132_ext_drm_flip_done(r->dcp->dev);
 }
 
@@ -5014,7 +5756,8 @@ static bool dcp_m4_ext_async_due(struct dcp_m4_runtime *r, bool *went)
 {
 	const struct dcp_m4_ext_inflight *e = &r->ext_q[0];
 
-	*went = !r->ext_connected || atomic_read(&r->ext_link_gen) != e->gen;
+	*went = (!READ_ONCE(r->dcp->peer_owner) && !r->ext_connected) ||
+		atomic_read(&r->ext_link_gen) != e->gen;
 	return *went || !time_before(jiffies, e->deadline);
 }
 
@@ -5091,11 +5834,12 @@ static void dcp_m4_ext_async_work(struct work_struct *work)
  */
 int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_ext_fb *fb)
 {
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
-	struct dcp_m4_frame f;
-	int ret = -ENOLINK, w;
-	unsigned int depth, free;
+	struct iomfb_m4 *dcp = owner->v26_6, *peer = NULL;
+	struct dcp_m4_runtime *r, *peer_r = NULL;
+	struct dcp_m4_frame f, pf;
+	int ret = -ENOLINK, w, pw = -1;
+	unsigned int depth, free, peer_free;
+	u32 tile_w = 0;
 	size_t need;
 
 	if (!dcp || !dcp->external)
@@ -5106,6 +5850,13 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 	if (!r || !smp_load_acquire(&r->done) || READ_ONCE(dcp->error) || !r->ext_connected ||
 	    !READ_ONCE(r->ext_cur_timing))
 		goto out;
+	if (READ_ONCE(dcp->peer_active)) {
+		peer = dcp_m4_peer_get_locked(dcp, &peer_r, true, &tile_w);
+		if (!peer) {
+			ret = -EIO;
+			goto out;
+		}
+	}
 	/* After a failed enable, never a frame with the old mode. */
 	ret = -ESTALE;
 	if (r->ext_mode_stale)
@@ -5113,7 +5864,9 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 	ret = -EBUSY;
 	depth = clamp_val(READ_ONCE(t8132_ext_swap_depth), 1, DCP_M4_EXT_INFLIGHT);
 	if ((r->ext_hold_id && !r->ext_hold_probe) || r->ext_orphan_start ||
-	    r->ext_qn >= depth || r->ext_sleeping)
+	    r->ext_qn >= depth || r->ext_sleeping ||
+	    (peer && (peer_r->ext_hold_id || peer_r->ext_orphan_start ||
+		      peer_r->ext_qn >= depth)))
 		goto out;
 	/*
 	 * A slot for each swap in flight, this one included, that a later D590
@@ -5128,15 +5881,27 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 				     (unsigned int)ARRAY_SIZE(r->ext_early) - free);
 		goto out;
 	}
+	if (peer) {
+		peer_free = 0;
+		for (unsigned int i = 0; i < ARRAY_SIZE(peer_r->ext_early); i++)
+			peer_free += !peer_r->ext_early[i];
+		if (peer_free <= peer_r->ext_qn)
+			goto out;
+	}
 	ret = -EOPNOTSUPP;
 	need = PAGE_ALIGN((size_t)fb->pitch * fb->height);
 	if (fb->width != r->ext_width || fb->height != r->ext_height ||
-	    fb->pitch < fb->width * 4 || fb->pitch % 64 || need > SZ_32M)
+	    fb->pitch < fb->width * 4 || fb->pitch % 64 || need > SZ_64M)
 		goto out;
 	/* Last before the DART is touched; no callback is handled until the swap. */
 	ret = dcp_m4_ext_scanout_gate(dcp);
 	if (ret)
 		goto out;
+	if (peer) {
+		ret = dcp_m4_ext_scanout_gate(peer);
+		if (ret)
+			goto out;
+	}
 	/*
 	 * The copy surfaces an enable deferred (D572(0) then), before any
 	 * window takes a slice: the copy fallback keeps its own.
@@ -5147,13 +5912,31 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 		if (ret)
 			goto out;
 	}
+	if (peer && r->ext_peer_buf_pending) {
+		ret = dcp_m4_peer_drm_buffers(r, peer_r);
+		r->ext_peer_buf_pending = !!ret;
+		if (ret)
+			goto out;
+	}
 	ret = dcp_m4_ext_win_release_idle(r, 2 * HZ);
 	if (ret)
 		goto out;
+	if (peer) {
+		ret = dcp_m4_ext_win_release_idle(peer_r, 2 * HZ);
+		if (ret)
+			goto out;
+	}
 	w = dcp_m4_ext_win_get(r, fb, need);
 	if (w < 0) {
 		ret = w;
 		goto out;
+	}
+	if (peer) {
+		pw = dcp_m4_ext_win_get(peer_r, fb, need);
+		if (pw < 0) {
+			ret = pw;
+			goto out;
+		}
 	}
 	f = (struct dcp_m4_frame) {
 		.dva = r->ext_win[w].dva, .backing_size = (u64)r->ext_win[w].count * SZ_16K,
@@ -5165,12 +5948,24 @@ int iomfb_m4_ext_present_direct(struct apple_dcp *owner, const struct iomfb_m4_e
 	r->ext_swap_win = w;
 	r->ext_swap_async = depth;
 	r->ext_swap_now = false;
-	ret = dcp_m4_runtime_swap_full(r, true, &f, NULL, 0, false, 0, 0, 0);
+	if (peer) {
+		pf = (struct dcp_m4_frame) {
+			.dva = peer_r->ext_win[pw].dva,
+			.backing_size = (u64)peer_r->ext_win[pw].count * SZ_16K,
+			.width = fb->width, .height = fb->height, .stride = fb->pitch,
+			.format = DCP_M4_XRGB8888,
+		};
+		ret = dcp_m4_peer_swap(r, peer_r, &f, &pf, w, pw, depth, tile_w);
+	} else {
+		ret = dcp_m4_runtime_swap_full(r, true, &f, NULL, 0, false, 0, 0, 0);
+	}
 	r->ext_swap_async = 0;
 	r->ext_swap_win = -1;
 	if (!ret && r->ext_swap_now)
 		ret = 1;
 out:
+	if (peer)
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
 	return ret;
 }
@@ -5182,8 +5977,9 @@ out:
  */
 int iomfb_m4_ext_blank(struct apple_dcp *owner)
 {
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
+	struct iomfb_m4 *dcp = owner->v26_6, *peer = NULL;
+	struct dcp_m4_runtime *r, *peer_r = NULL;
+	u32 tile_w = 0;
 	int ret = 0;
 
 	if (!dcp || !dcp->external)
@@ -5218,22 +6014,37 @@ int iomfb_m4_ext_blank(struct apple_dcp *owner)
 	/* Pairs with the release store of r->done in startup. */
 	if (r && !ret && smp_load_acquire(&r->done) && dcp_m4_ext_route_ready(dcp, r) &&
 	    READ_ONCE(r->ext_cur_timing)) {
+		if (READ_ONCE(dcp->peer_active))
+			peer = dcp_m4_peer_get_locked(dcp, &peer_r, true, &tile_w);
+		if (peer)
+			ret = dcp_m4_ext_settle(peer, peer_r, "disable-peer");
 		/* Not into a pipe that holds swaps; its surfaces stay as they are. */
 		r->ext_swap_surface = -1;
-		ret = r->ext_hold_id || r->ext_orphan_start ? -EBUSY :
-			dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0, 0);
+		if (!ret)
+			ret = (r->ext_hold_id || r->ext_orphan_start ||
+			       (peer && (peer_r->ext_hold_id || peer_r->ext_orphan_start))) ?
+			      -EBUSY :
+			      (peer ? dcp_m4_peer_swap(r, peer_r, NULL, NULL, -1, -1, 0, tile_w) :
+				      dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0,
+							       0));
 		if (ret == -EBUSY)
 			dev_info(dcp->dev, "disable: swaps held or a start orphaned: the last frame stays\n");
 		/* Only a displayed blank takes the windows off screen. */
 		if (!ret && dcp_m4_ext_sync_shown(r, "disable")) {
 			dcp_m4_ext_retired(r, -1);
+			if (peer)
+				dcp_m4_ext_retired(peer_r, -1);
 			/* The windows are off screen: let them go. */
 			if (dcp_m4_ext_win_release_idle(r, 0))
 				dev_dbg(dcp->dev, "disable: idle windows not let go of\n");
+			if (peer && dcp_m4_ext_win_release_idle(peer_r, 0))
+				dev_dbg(peer->dev, "disable: peer idle windows not let go of\n");
 		}
 		r->ext_buf_stale[0] = true;
 		r->ext_buf_stale[1] = true;
 		dev_dbg(dcp->dev, "disable: surfaceless swap: %d\n", ret);
+		if (peer)
+			dcp_m4_peer_put_locked(peer);
 	}
 	mutex_unlock(&dcp->lock);
 	return ret;
@@ -5280,8 +6091,10 @@ void iomfb_m4_ext_sleep_down(struct apple_dcp *owner)
 {
 	struct dcp_m4_power_state_req req = { .state = cpu_to_le64(0) };
 	struct dcp_m4_power_state_reply reply = {};
-	struct iomfb_m4 *dcp = owner->v26_6;
-	struct dcp_m4_runtime *r;
+	struct iomfb_m4 *dcp = owner->v26_6, *peer = NULL;
+	struct dcp_m4_runtime *r, *peer_r = NULL;
+	bool peer_merged = false, peer_active = false;
+	u32 tile_w = 0;
 	int ret = 0, mapped = 0, left = 0;
 
 	if (!dcp || !dcp->external)
@@ -5297,19 +6110,39 @@ void iomfb_m4_ext_sleep_down(struct apple_dcp *owner)
 		r->ext_qn ? r->ext_q[0].swap.id : 0);
 	/* The workers run: the swaps in flight complete or are given up as ever. */
 	ret = dcp_m4_ext_settle(dcp, r, "sleep");
+	peer = dcp_m4_peer_get_locked(dcp, &peer_r, false, &tile_w);
+	if (peer) {
+		if (!ret)
+			ret = dcp_m4_ext_settle(peer, peer_r, "sleep-peer");
+		mutex_lock(&dcp_m4_peer_lock);
+		peer_active = dcp->peer_active && !dcp->peer_failed &&
+			      dcp->peer_tiling.modeset_complete &&
+			      peer->peer_tiling.modeset_complete;
+		peer_merged = peer_active || dcp->peer_tiling.vftg || dcp->peer_tiling.member ||
+			      peer->peer_tiling.vftg || peer->peer_tiling.member;
+		mutex_unlock(&dcp_m4_peer_lock);
+	}
 	if (!ret && dcp_m4_ext_route_ready(dcp, r) && READ_ONCE(r->ext_cur_timing)) {
 		r->ext_swap_surface = -1;
-		ret = r->ext_hold_id || r->ext_orphan_start ? -EBUSY :
-			dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0, 0);
+		ret = (r->ext_hold_id || r->ext_orphan_start ||
+		       (peer_active && (peer_r->ext_hold_id || peer_r->ext_orphan_start))) ?
+		      -EBUSY :
+		      (peer_active ? dcp_m4_peer_swap(r, peer_r, NULL, NULL, -1, -1, 0, tile_w) :
+				     dcp_m4_runtime_swap_full(r, true, NULL, NULL, 0, false, 0, 0,
+							      0));
 		if (ret)
 			dev_warn(dcp->dev, "sleep: surfaceless swap failed: %d\n", ret);
 		/* Only a displayed blank takes the windows off screen. */
 		if (!ret && dcp_m4_ext_sync_shown(r, "sleep")) {
 			dcp_m4_ext_retired(r, -1);
+			if (peer)
+				dcp_m4_ext_retired(peer_r, -1);
 			for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
 				mapped += !!r->ext_win[i].key;
 			if (dcp_m4_ext_win_release_idle(r, 0))
 				dev_dbg(dcp->dev, "sleep: idle windows not let go of\n");
+			if (peer && dcp_m4_ext_win_release_idle(peer_r, 0))
+				dev_dbg(peer->dev, "sleep: peer idle windows not let go of\n");
 			for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
 				left += !!r->ext_win[i].key;
 			dev_dbg(dcp->dev, "sleep: windows released: %d of %d\n",
@@ -5318,17 +6151,41 @@ void iomfb_m4_ext_sleep_down(struct apple_dcp *owner)
 		r->ext_buf_stale[0] = true;
 		r->ext_buf_stale[1] = true;
 	}
-	if (!ret && READ_ONCE(r->ext_powered) && r->ext_connected) {
+	if (!ret && peer && peer_merged) {
+		/* Never send single-pipe A473(0) against a merged pair: quiesce both. */
+		ret = dcp_m4_peer_quiesce(r, peer_r);
+		dev_info(dcp->dev, "sleep: paired quiesce: %d (primary DART %s, peer DART %s)\n",
+			 ret, READ_ONCE(dcp->ext_dart_down) ? "off" : "on",
+			 READ_ONCE(peer->ext_dart_down) ? "off" : "on");
+		if (!ret && (!READ_ONCE(dcp->ext_dart_down) || !READ_ONCE(peer->ext_dart_down))) {
+			mutex_unlock(&peer->lock);
+			mutex_unlock(&dcp->lock);
+			wait_event_timeout(dcp->ext_settle_wq,
+					   READ_ONCE(dcp->ext_dart_down) || READ_ONCE(dcp->error),
+					   msecs_to_jiffies(1000));
+			wait_event_timeout(peer->ext_settle_wq,
+					   READ_ONCE(peer->ext_dart_down) || READ_ONCE(peer->error),
+					   msecs_to_jiffies(1000));
+			mutex_lock(&dcp->lock);
+			mutex_lock_nested(&peer->lock, SINGLE_DEPTH_NESTING);
+		}
+		if (!READ_ONCE(dcp->ext_dart_down) || !READ_ONCE(peer->ext_dart_down))
+			dev_warn(dcp->dev, "sleep: paired display DART(s) still on after quiesce\n");
+	} else if (!ret && READ_ONCE(r->ext_powered) && r->ext_connected) {
 		ret = dcp_m4_ext_call(r, 473, 1, &req, sizeof(req), &reply, sizeof(reply), 5000);
 		dev_dbg(dcp->dev, "sleep: A473 power state 0: %d, value %u, status %#x\n",
 			ret, le32_to_cpu(reply.value), le32_to_cpu(reply.status));
 		/* Its D572(0), nested in it or after it (the idle worker), 1 s at most. */
 		if (!ret && !READ_ONCE(dcp->ext_dart_down)) {
+			if (peer)
+				mutex_unlock(&peer->lock);
 			mutex_unlock(&dcp->lock);
 			wait_event_timeout(dcp->ext_settle_wq,
 					   READ_ONCE(dcp->ext_dart_down) || READ_ONCE(dcp->error),
 					   msecs_to_jiffies(1000));
 			mutex_lock(&dcp->lock);
+			if (peer)
+				mutex_lock_nested(&peer->lock, SINGLE_DEPTH_NESTING);
 		}
 		if (!READ_ONCE(dcp->ext_dart_down))
 			dev_warn(dcp->dev, "sleep: the display DART not powered down within 1 s of the power-off (%d): the DCP refuses to suspend\n",
@@ -5337,7 +6194,10 @@ void iomfb_m4_ext_sleep_down(struct apple_dcp *owner)
 	/* After the sleep the display is powered on and its mode set from scratch. */
 	WRITE_ONCE(r->ext_powered, false);
 	WRITE_ONCE(r->ext_cur_timing, 0);
+	if (peer)
+		dcp_m4_peer_put_locked(peer);
 	mutex_unlock(&dcp->lock);
+	dcp_m4_peer_release(dcp);
 }
 
 /*
@@ -5370,6 +6230,10 @@ void iomfb_m4_ext_sleep_wake(struct apple_dcp *owner)
 		r->ext_restore_sink_gen = atomic_read(&dcp->ext_sink_gen);
 		if (kept)
 			dev_dbg(dcp->dev, "sleep: no suspend since it began: the display DART stays confirmed\n");
+	}
+	if (!dcp->ext_idle_armed) {
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+		iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
 	}
 	mutex_unlock(&dcp->lock);
 }
@@ -5651,10 +6515,190 @@ static int iomfb_m4_ext_dart_off(struct apple_dart_cio *dart)
  * refusal before RTKit idles changes nothing, and a failure after the CPU
  * stopped is undone in reverse. Either way the sleep is refused.
  */
-static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
+#define DCP_M4_EXT_AFK_SLOTS	(ARRAY_SIZE(((struct iomfb_m4 *)0)->probe_ep) + 1)
+
+static struct apple_dcp_afkep *iomfb_m4_ext_afk_ep(struct iomfb_m4 *dcp, unsigned int idx)
+{
+	if (idx < ARRAY_SIZE(dcp->probe_ep))
+		return READ_ONCE(dcp->probe_ep[idx]);
+	if (idx == ARRAY_SIZE(dcp->probe_ep)) {
+		if (!dcp->ext_dptx_live)
+			return NULL;
+		/* Pairs with smp_store_release() in dptxep_init_desktop(). */
+		return smp_load_acquire(&dcp->owner->dptxep);
+	}
+	return NULL;
+}
+
+static void iomfb_m4_ext_afk_block_tx(struct iomfb_m4 *dcp, unsigned int count)
+{
+	for (unsigned int i = 0; i < count; i++)
+		afk_block_tx(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
+static int iomfb_m4_ext_afk_resume_tx(struct iomfb_m4 *dcp, unsigned int count)
+{
+	for (unsigned int i = 0; i < count; i++) {
+		int ret = afk_resume_tx(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret) {
+			iomfb_m4_ext_afk_block_tx(dcp, i);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *dcp, unsigned int afk_count,
+				    bool clear_gated)
+{
+	unsigned long flags;
+	int ret;
+
+	/*
+	 * Keep the session-wide afk_tx_closed fence closed while reopening each
+	 * endpoint, then atomically check the failure latches and reopen under
+	 * state_lock -> afk_tx_lock so neither early RX overflow nor TX commit
+	 * can race across endpoints.
+	 */
+	ret = iomfb_m4_ext_afk_resume_tx(dcp, afk_count);
+	if (ret)
+		return READ_ONCE(dcp->error) ?: ret;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	spin_lock(&dcp->owner->afk_tx_lock);
+	ret = dcp->error ?: (dcp->owner->afk_rx_failed ? -ENOSPC :
+			     READ_ONCE(dcp->owner->crashed) ? -EIO : 0);
+	if (!ret) {
+		if (clear_gated)
+			WRITE_ONCE(dcp->gated, false);
+		dcp->owner->afk_tx_closed = false;
+	}
+	spin_unlock(&dcp->owner->afk_tx_lock);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (ret) {
+		iomfb_m4_ext_afk_block_tx(dcp, afk_count);
+		return ret;
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *dcp, unsigned int *paused)
+{
+	unsigned long flags;
+	int ret;
+
+	*paused = 0;
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	spin_lock(&dcp->owner->afk_tx_lock);
+	ret = dcp->error ?: (dcp->owner->afk_rx_failed ? -ENOSPC :
+			     READ_ONCE(dcp->owner->crashed) ? -EIO : 0);
+	if (!ret)
+		dcp->owner->afk_tx_closed = true;
+	spin_unlock(&dcp->owner->afk_tx_lock);
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	if (ret)
+		return ret;
+
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		ret = afk_pause_tx(iomfb_m4_ext_afk_ep(dcp, i));
+		if (ret) {
+			iomfb_m4_ext_afk_open_tx(dcp, *paused, false);
+			*paused = 0;
+			return ret;
+		}
+		*paused = i + 1;
+	}
+	return 0;
+}
+
+static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		int ret = afk_pause_recheck(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_pause_rx(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
+		int ret = afk_pause_rx_check(iomfb_m4_ext_afk_ep(dcp, i));
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *dcp, bool replay)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_resume_rx(iomfb_m4_ext_afk_ep(dcp, i), replay);
+}
+
+static void dcp_m4_ext_reset_swap_state(struct dcp_m4_runtime *r)
+{
+	if (!r)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(r->ext_lost_swap); i++)
+		r->ext_lost_swap[i] = (struct dcp_m4_ext_lost){ .win = -1 };
+	memset(r->ext_early, 0, sizeof(r->ext_early));
+	r->ext_hold_id = 0;
+	r->ext_hold_probe = false;
+	r->ext_orphan_start = 0;
+	r->ext_buf_lost[0] = 0;
+	r->ext_buf_lost[1] = 0;
+	r->ext_front = -1;
+	r->ext_buf_stale[0] = true;
+	r->ext_buf_stale[1] = true;
+	r->ext_done = (struct dcp_m4_ext_done){};
+	r->ext_swap_shown = false;
+	for (int i = 0; i < DCP_M4_EXT_WINDOWS; i++)
+		r->ext_win[i].on_screen = false;
+}
+
+/*
+ * The CPU came from reset, but its firmware goes on with the image it kept:
+ * the AFK endpoints and the DPTX port services on them are as they were, and
+ * are not announced again. A sink's AV service is, once its link is back.
+ */
+static int iomfb_m4_ext_reset_finish(struct iomfb_m4 *dcp)
+{
+	struct apple_dcp_afkep *dptxep =
+		iomfb_m4_ext_afk_ep(dcp, ARRAY_SIZE(dcp->probe_ep));
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->state_lock, flags);
+	dcp->ext_avserv = NULL;
+	spin_unlock_irqrestore(&dcp->state_lock, flags);
+	dcp_m4_ext_reset_swap_state(dcp->runtime);
+	if (dptxep)
+		afk_compact_orphans_drop(dptxep);
+	WRITE_ONCE(dcp->owner->t8132_release_late, false);
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_compact_rx_reset(iomfb_m4_ext_afk_ep(dcp, i));
+	/* Replay AFK words deferred during retained wake once RTKit is ON. */
+	iomfb_m4_ext_afk_resume_rx(dcp, true);
+	afk_flush_rx(dptxep);
+	return READ_ONCE(dcp->error);
+}
+
+static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 {
 	struct dcp_m4_runtime *r = dcp->runtime;
+	ktime_t start = ktime_get();
 	bool prepared[2] = {}, rx_held = false, cpu_off = false, cpu_reset;
+	unsigned int afk_paused = 0;
 	unsigned long flags;
 	__le32 zero = 0;
 	const char *step = "DART owner";
@@ -5665,7 +6709,8 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 		return -EALREADY;
 	if (!r || r->ext_qn || dcp->transaction.calls || !READ_ONCE(dcp->ext_dart_down))
 		return -EBUSY;
-	ret = dcp_m4_runtime_live(r);
+	/* The full checks, qualified or not: its DARTs are about to go off. */
+	ret = dcp_m4_runtime_health(r);
 	if (ret)
 		return ret;
 	/* Bound at probe: a device link cannot be added from a PM callback. */
@@ -5674,9 +6719,14 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 		step = "PMGR";
 		ret = apple_pmgr_ps_consumer_check(dcp->dev);
 	}
+	if (!ret) {
+		step = "AFK pause";
+		ret = iomfb_m4_ext_afk_pause_tx(dcp, &afk_paused);
+	}
 	for (unsigned int i = 0; !ret && i < 2; i++) {
 		step = "DART owner";
-		ret = apple_dart_cio_prepare(dcp->ext_darts[i]);
+		ret = runtime ? apple_dart_cio_prepare_runtime(dcp->ext_darts[i]) :
+				apple_dart_cio_prepare(dcp->ext_darts[i]);
 		prepared[i] = !ret;
 	}
 	if (ret)
@@ -5690,7 +6740,36 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 		if (ret > 0 || (!ret && r->count))
 			ret = -EBUSY;
 	}
-	/* Nothing has changed yet: the session stays, the sleep is refused. */
+	/*
+	 * Callbacks drained above (such as D572(1) or an error) can invalidate
+	 * stop preconditions before RTKit idles: recheck while still recoverable.
+	 */
+	if (!ret) {
+		step = "precondition";
+		if (r->ext_qn || dcp->transaction.calls ||
+		    !READ_ONCE(dcp->ext_dart_down))
+			ret = -EBUSY;
+		else
+			ret = dcp_m4_runtime_health(r);
+	}
+	if (!ret) {
+		step = "AFK drain";
+		ret = iomfb_m4_ext_afk_recheck(dcp);
+	}
+	if (!ret) {
+		/*
+		 * Defer incoming AFK RX and let admitted endpoint workers finish
+		 * before RTKit idles so no queued reply or GETBUF runs after the
+		 * DCP stops accepting doorbells. If anything arrived in the
+		 * window, replay it and back out cleanly.
+		 */
+		step = "AFK RX pause";
+		iomfb_m4_ext_afk_pause_rx(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		if (ret)
+			iomfb_m4_ext_afk_resume_rx(dcp, true);
+	}
+	/* Nothing has changed yet: the session stays, the stop is refused. */
 	if (ret)
 		goto unprepare;
 	step = "RTKit idle";
@@ -5707,15 +6786,26 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 	ret = apple_rtkit_poll(dcp->rtkit);
 	if (ret >= 0) {
 		apple_rtkit_flush_rx(dcp->rtkit);
+		ret = READ_ONCE(dcp->error);
+		if (ret)
+			goto fail;
 		spin_lock_irqsave(&dcp->state_lock, flags);
 		ret = r->count ? -EBUSY : 0;
 		spin_unlock_irqrestore(&dcp->state_lock, flags);
+	} else {
+		goto fail;
+	}
+	if (!ret) {
+		step = "late AFK";
+		ret = iomfb_m4_ext_afk_rx_check(dcp);
 	}
 	if (ret)
-		goto fail;
+		goto unwind;
 	/* From here on nothing may use the DCP's or its DARTs' registers. */
 	WRITE_ONCE(dcp->gated, true);
 	dcp->ext_stopped = true;
+	/* Stopped or unwound, it runs again only after a full check. */
+	WRITE_ONCE(r->qualified, false);
 	step = "display DART";
 	ret = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
 	if (!ret) {
@@ -5730,21 +6820,38 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp)
 	}
 	if (ret)
 		goto unwind;
+	WRITE_ONCE(dcp->ext_idle_stopped, runtime);
 	/* The restarted firmware announces the sink's AV service anew. */
 	spin_lock_irqsave(&dcp->state_lock, flags);
 	dcp->ext_avserv = NULL;
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
-	dev_info(dcp->dev, "external DCP stopped for sleep\n");
+	dcp->gate_cycles++;
+	dcp->gate_off_us = ktime_us_delta(ktime_get(), start);
+	if (runtime) {
+		if (dcp->owner->dptxep)
+			afk_compact_orphans_drop(dcp->owner->dptxep);
+		WRITE_ONCE(dcp->owner->t8132_release_late, false);
+		dev_dbg(dcp->dev, "external DCP powered down while idle (%lld us)\n",
+			dcp->gate_off_us);
+	} else {
+		dev_info(dcp->dev, "external DCP stopped for sleep\n");
+	}
 	return 0;
 unwind:
-	dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n", step, ret);
+	if (runtime && ret == -EBUSY && !cpu_off)
+		dev_dbg(dcp->dev, "external DCP idle stop interrupted at %s: %d; resuming it\n",
+			step, ret);
+	else
+		dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n",
+			step, ret);
 	/* Only a CPU whose own domain went off starts from reset. */
 	cpu_reset = cpu_off && apple_pmgr_ps_consumer_is_off(dcp->dev);
 	recover = cpu_off ? apple_pmgr_ps_consumer_on(dcp->dev) : 0;
 	recover = recover ?: apple_dart_cio_on(dcp->ext_darts[0]) ?:
 		  apple_dart_cio_on(dcp->ext_darts[1]);
 	if (!recover && cpu_reset) {
-		/* Start it as after the sleep. */
+		/* Start it as after the sleep; keep AFK RX deferred until RTKit is ON. */
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		recover = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	} else if (!recover) {
 		/* A CPU only stopped resumes where it idled. */
@@ -5754,15 +6861,28 @@ unwind:
 	}
 	for (unsigned int i = 0; i < 2; i++)
 		recover = apple_dart_cio_finish(dcp->ext_darts[i]) ?: recover;
+	if (!recover) {
+		apple_rtkit_flush_rx(dcp->rtkit);
+		recover = READ_ONCE(dcp->error);
+	}
 	dcp->ext_stopped = false;
+	if (!recover) {
+		if (cpu_reset)
+			recover = iomfb_m4_ext_reset_finish(dcp);
+		else
+			iomfb_m4_ext_afk_resume_rx(dcp, true);
+	}
+	if (!recover)
+		recover = iomfb_m4_ext_afk_open_tx(dcp, afk_paused, true);
 	if (recover) {
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed: %d\n", recover);
 		dcp_m4_failed(dcp, recover);
 		return ret;
 	}
-	WRITE_ONCE(dcp->gated, false);
 	return ret;
 fail:
+	iomfb_m4_ext_afk_pause_rx(dcp);
 	dev_err(dcp->dev, "external DCP stop failed at %s: %d\n", step, ret);
 	dcp_m4_failed(dcp, ret);
 	/* Its CPU still runs, or was never left: the DARTs were not touched. */
@@ -5772,22 +6892,29 @@ fail:
 		apple_dart_cio_finish(dcp->ext_darts[i]);
 	return ret;
 unprepare:
-	dev_warn(dcp->dev, "external DCP stop refused at %s: %d\n", step, ret);
+	iomfb_m4_ext_afk_open_tx(dcp, afk_paused, false);
+	if (runtime && (ret == -EBUSY || ret == -EAGAIN))
+		dev_dbg(dcp->dev, "external DCP idle stop refused at %s: %d\n", step, ret);
+	else
+		dev_warn(dcp->dev, "external DCP stop refused at %s: %d\n", step, ret);
 	for (unsigned int i = 0; i < 2; i++)
 		if (prepared[i])
 			apple_dart_cio_finish(dcp->ext_darts[i]);
-	return -EBUSY;
+	if (!runtime)
+		return -EBUSY;
+	return ret == -EAGAIN ? -EBUSY : ret;
 }
 
 /*
- * After the sleep: the firmware DART and the display DART as they were, then
- * the CPU from its reset vector on the firmware image it kept, through
- * RTKit's retained wake. The display comes back with its next enable. The
- * DART transactions end whatever happens; a DART that did not come back
- * stays closed, and the session is failed.
+ * After the sleep or on route activation: the firmware DART and the display
+ * DART as they were, then the CPU from its reset vector on the firmware image
+ * it kept, through RTKit's retained wake. The display comes back with its next
+ * enable. The DART transactions end whatever happens; a DART that did not come
+ * back stays closed, and the session is failed.
  */
-static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
+static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 {
+	ktime_t start = ktime_get();
 	const char *step = "CPU domain";
 	int ret, finish;
 
@@ -5807,6 +6934,8 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
 	}
 	if (!ret) {
 		step = "RTKit wake";
+		/* Keep AFK RX deferred through the management handshake until RTKit is ON. */
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		ret = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	}
 	for (unsigned int i = 0; i < 2; i++) {
@@ -5816,15 +6945,219 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp)
 			ret = finish;
 		}
 	}
+	if (!ret) {
+		apple_rtkit_flush_rx(dcp->rtkit);
+		ret = READ_ONCE(dcp->error);
+		if (ret)
+			step = "RX";
+	}
 	dcp->ext_stopped = false;
+	if (!ret) {
+		step = "AFK resume";
+		ret = iomfb_m4_ext_reset_finish(dcp);
+	}
+	if (!ret) {
+		step = "TX commit";
+		ret = iomfb_m4_ext_afk_open_tx(dcp, DCP_M4_EXT_AFK_SLOTS, true);
+	}
 	if (ret) {
+		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed at %s: %d\n", step, ret);
 		dcp_m4_failed(dcp, ret);
+		WRITE_ONCE(dcp->ext_idle_stopped, false);
 		return ret;
 	}
-	WRITE_ONCE(dcp->gated, false);
-	dev_info(dcp->dev, "external DCP restarted after sleep\n");
+	WRITE_ONCE(dcp->ext_idle_stopped, false);
+	dcp->gate_on_us = ktime_us_delta(ktime_get(), start);
+	if (runtime)
+		dev_dbg(dcp->dev, "external DCP powered up on demand (%lld us)\n",
+			dcp->gate_on_us);
+	else
+		dev_info(dcp->dev, "external DCP restarted after sleep\n");
 	return 0;
+}
+
+static void iomfb_m4_ext_idle_arm_locked(struct iomfb_m4 *dcp, unsigned int delay_ms)
+{
+	/*
+	 * A dual-pipe bond holds both its DCPs. This comes first: a paired
+	 * call's callbacks can run on a worker, its waiter holding the lock.
+	 */
+	if (dcp_m4_peer_is_paired(dcp))
+		return;
+	lockdep_assert_held(&dcp->lock);
+	if (!dcp->external || !dcp->ext_idle_capable || dcp->ext_idle_closed ||
+	    dcp->ext_idle_held || dcp->ext_idle_stopping || dcp->ext_stopped ||
+	    READ_ONCE(dcp->error) || READ_ONCE(dcp->owner->quiescing) || !dcp->runtime)
+		return;
+	if (!dcp->ext_dptx_live || !dptx_service_available(&dcp->owner->dptxport[0]))
+		return;
+	/* Pairs with the release store of r->done in startup. */
+	if (!smp_load_acquire(&dcp->runtime->done))
+		return;
+	dcp->ext_idle_armed = true;
+	mod_delayed_work(system_freezable_wq, &dcp->ext_idle_work,
+			 msecs_to_jiffies(delay_ms ?: DCP_M4_EXT_IDLE_DELAY_MS));
+}
+
+static void iomfb_m4_ext_idle_retry_locked(struct iomfb_m4 *dcp)
+{
+	unsigned int delay_ms;
+
+	lockdep_assert_held(&dcp->lock);
+	delay_ms = clamp(dcp->ext_idle_delay_ms, (unsigned int)DCP_M4_EXT_IDLE_DELAY_MS,
+			 (unsigned int)DCP_M4_EXT_IDLE_MAX_DELAY_MS);
+	dcp->ext_idle_delay_ms = min(delay_ms * 2, (unsigned int)DCP_M4_EXT_IDLE_MAX_DELAY_MS);
+	iomfb_m4_ext_idle_arm_locked(dcp, delay_ms);
+}
+
+static void iomfb_m4_ext_idle_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4,
+					    ext_idle_work);
+	struct apple_dcp *owner = dcp->owner;
+	struct dcp_m4_runtime *r;
+	int ret;
+
+	mutex_lock(&dcp->lock);
+	if (!dcp->ext_idle_armed || dcp->ext_idle_closed || dcp->ext_idle_held ||
+	    dcp->ext_stopped || READ_ONCE(dcp->error) || READ_ONCE(owner->quiescing) ||
+	    dcp_m4_peer_is_paired(dcp)) {
+		dcp->ext_idle_armed = false;
+		goto out;
+	}
+	r = dcp->runtime;
+	/* Pairs with the release store of r->done in startup. */
+	if (!r || !smp_load_acquire(&r->done) || r->ext_sleeping ||
+	    READ_ONCE(owner->active_typec_route) ||
+	    READ_ONCE(owner->typec_cable_connected) ||
+	    READ_ONCE(owner->dptxport[0].connected)) {
+		dcp->ext_idle_armed = false;
+		goto out;
+	}
+	if (work_busy(&owner->typec_reconnect_wq.work) ||
+	    work_busy(&owner->tb_event_work) ||
+	    r->ext_qn || dcp->transaction.calls) {
+		iomfb_m4_ext_idle_retry_locked(dcp);
+		goto out;
+	}
+	if (!READ_ONCE(dcp->ext_dart_down)) {
+		/* Wait for the firmware's D572(0) callback to re-arm. */
+		dcp->ext_idle_armed = false;
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+		goto out;
+	}
+	dcp->ext_idle_armed = false;
+	dcp->ext_idle_stopping = true;
+	ret = iomfb_m4_ext_stop(dcp, true);
+	dcp->ext_idle_stopping = false;
+	if (!ret) {
+		dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	} else if (ret == -EBUSY && !READ_ONCE(dcp->error)) {
+		if (READ_ONCE(dcp->ext_dart_down))
+			iomfb_m4_ext_idle_retry_locked(dcp);
+		else
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	}
+out:
+	mutex_unlock(&dcp->lock);
+}
+
+void iomfb_m4_ext_idle_kick(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	mutex_unlock(&dcp->lock);
+}
+
+/* An external DCP whose session was quarantined: no display until a reboot. */
+bool iomfb_m4_ext_failed(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	return dcp && dcp->external && READ_ONCE(dcp->error);
+}
+
+bool iomfb_m4_ext_route_ready(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external || READ_ONCE(dcp->error) ||
+	    READ_ONCE(dcp->ext_idle_closed) ||
+	    READ_ONCE(owner->dptxport[0].closed))
+		return false;
+	/* Pairs with smp_store_release() after initial DPTX startup succeeds. */
+	return smp_load_acquire(&dcp->ext_route_ready);
+}
+
+int iomfb_m4_ext_idle_wake(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int ret = 0;
+
+	if (!dcp || !dcp->external)
+		return 0;
+	mutex_lock(&dcp->lock);
+	if (dcp->ext_idle_closed) {
+		mutex_unlock(&dcp->lock);
+		return -ENODEV;
+	}
+	ret = READ_ONCE(dcp->error);
+	if (ret) {
+		mutex_unlock(&dcp->lock);
+		return ret;
+	}
+	dcp->ext_idle_armed = false;
+	cancel_delayed_work(&dcp->ext_idle_work);
+	dcp->ext_idle_held = true;
+	if (dcp->ext_stopped) {
+		ret = iomfb_m4_ext_start(dcp, true);
+		if (ret)
+			dcp->ext_idle_held = false;
+	}
+	if (!ret && !dptx_service_available(&owner->dptxport[0])) {
+		dcp->ext_idle_held = false;
+		ret = -ENODEV;
+	}
+	mutex_unlock(&dcp->lock);
+	return ret;
+}
+
+void iomfb_m4_ext_idle_release(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	dcp->ext_idle_held = false;
+	dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+	iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+	mutex_unlock(&dcp->lock);
+}
+
+void iomfb_m4_ext_idle_close(struct apple_dcp *owner, bool wake)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->lock);
+	WRITE_ONCE(dcp->ext_idle_closed, true);
+	dcp->ext_idle_armed = false;
+	mutex_unlock(&dcp->lock);
+	cancel_delayed_work_sync(&dcp->ext_idle_work);
+	if (!wake)
+		return;
+	mutex_lock(&dcp->lock);
+	if (dcp->ext_stopped)
+		iomfb_m4_ext_start(dcp, true);
+	mutex_unlock(&dcp->lock);
 }
 
 /* An external DCP stopped for a deep sleep, its CPU to start from reset after it. */
@@ -5869,27 +7202,36 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 	 * off (the firmware's last D572 was 0) and nothing in flight; else the
 	 * sleep is refused, and the outputs are restored after it.
 	 */
-	if (dcp && dcp->external && dcp->runtime && smp_load_acquire(&dcp->runtime->done)) {
-		const char *why = NULL;
-
-		mutex_lock(&dcp->lock);
-		if (!READ_ONCE(dcp->ext_dart_down))
-			why = "the display DART is on (last D572 was 1)";
-		else if (dcp->runtime->ext_qn)
-			why = "a swap is under way";
-		mutex_unlock(&dcp->lock);
-		if (why) {
-			dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
-			return -EBUSY;
-		}
-	}
 	if (dcp && dcp->external) {
+		bool stopped;
+
+		cancel_delayed_work_sync(&dcp->ext_idle_work);
+		mutex_lock(&dcp->lock);
+		dcp->ext_idle_armed = false;
+		stopped = dcp->ext_stopped;
+		/* Pairs with the release store of r->done in startup. */
+		if (!stopped && dcp->runtime && smp_load_acquire(&dcp->runtime->done)) {
+			const char *why = NULL;
+
+			if (!READ_ONCE(dcp->ext_dart_down))
+				why = "the display DART is on (last D572 was 1)";
+			else if (dcp->runtime->ext_qn)
+				why = "a swap is under way";
+			if (why) {
+				dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+				mutex_unlock(&dcp->lock);
+				dev_warn(dcp->dev, "refusing system sleep: %s\n", why);
+				return -EBUSY;
+			}
+		}
+		mutex_unlock(&dcp->lock);
 		/*
 		 * Every message RTKit received so far is dispatched, and stamped
 		 * with the old epoch, before the epoch moves on: its receive work
 		 * takes no lock held here (only state_lock, then queue_work).
 		 */
-		if (dcp->rtkit)
+		if (!stopped && dcp->rtkit)
 			apple_rtkit_flush_rx(dcp->rtkit);
 		mutex_lock(&dcp->lock);
 		atomic_inc(&dcp->ext_pm_epoch);
@@ -5897,12 +7239,17 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		dcp->ext_dart_since_sleep = true;
 		ret = 0;
 		/* A deep sleep powers it off: stop it first, if it has a session. */
-		if (pm_suspend_target_state == PM_SUSPEND_MEM && dcp->runtime) {
+		if (!dcp->ext_stopped && pm_suspend_target_state == PM_SUSPEND_MEM &&
+		    dcp->runtime) {
 			/* Pairs with the release store of r->done in startup. */
 			bool session = smp_load_acquire(&dcp->runtime->done);
 
 			if (session)
-				ret = iomfb_m4_ext_stop(dcp);
+				ret = iomfb_m4_ext_stop(dcp, false);
+		}
+		if (ret) {
+			dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+			iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
 		}
 		mutex_unlock(&dcp->lock);
 		/*
@@ -5911,7 +7258,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		 * counts as fresh and the output stays dark.
 		 */
 		if (ret) {
-			if (dcp->rtkit)
+			if (!stopped && dcp->rtkit)
 				apple_rtkit_flush_rx(dcp->rtkit);
 			atomic_inc(&dcp->ext_pm_epoch);
 		}
@@ -5945,6 +7292,8 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 			dcp->powered_off = true;
 	}
 	mutex_unlock(&dcp->lock);
+	if (!ret)
+		cancel_delayed_work_sync(&dcp->backlight_work);
 	return ret;
 }
 
@@ -5958,10 +7307,22 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	 * every one RTKit received before is dispatched with the old one first.
 	 */
 	if (dcp && dcp->external) {
+		bool stopped;
+
 		mutex_lock(&dcp->lock);
-		ret = iomfb_m4_ext_start(dcp);
+		if (dcp->ext_stopped && dcp->ext_idle_stopped) {
+			/* Powered down while idle already: stays down until a route needs it. */
+			ret = 0;
+		} else {
+			ret = iomfb_m4_ext_start(dcp, false);
+			if (!ret) {
+				dcp->ext_idle_delay_ms = DCP_M4_EXT_IDLE_DELAY_MS;
+				iomfb_m4_ext_idle_arm_locked(dcp, DCP_M4_EXT_IDLE_DELAY_MS);
+			}
+		}
+		stopped = dcp->ext_stopped;
 		mutex_unlock(&dcp->lock);
-		if (dcp->rtkit)
+		if (!stopped && dcp->rtkit)
 			apple_rtkit_flush_rx(dcp->rtkit);
 		atomic_inc(&dcp->ext_pm_epoch);
 		return ret;
@@ -5974,8 +7335,10 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 		ret = 0;
 	} else if (dcp->powered_off) {
 		ret = dcp_m4_set_power_state(dcp, true);
-		if (!ret)
+		if (!ret) {
 			dcp->powered_off = false;
+			iomfb_m4_matrix_lost(dcp);
+		}
 	} else {
 		ret = dcp_m4_runtime_health(dcp->runtime);
 		if (ret)
@@ -5985,15 +7348,36 @@ int iomfb_m4_resume(struct apple_dcp *owner)
 	return ret;
 }
 
+/*
+ * Wait for a normal frame swap to carry a pending brightness update before
+ * sending a brightness-only swap (which holds dcp->lock across a refresh and
+ * stalls an active compositor). 25 ms covers a 60 Hz frame plus scheduling
+ * jitter while remaining imperceptible on a static screen, matching
+ * iomfb_v26_6.c's DCP_V26_BL_FLIP_WAIT.
+ */
+#define DCP_M4_BL_FLIP_WAIT_MS	25U
+
 static void iomfb_m4_backlight_work(struct work_struct *work)
 {
-	struct iomfb_m4 *dcp = container_of(work, struct iomfb_m4, backlight_work);
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work),
+					    struct iomfb_m4, backlight_work);
 	int ret;
 
 	mutex_lock(&dcp->lock);
 	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime ||
+	    dcp->powered_off || dcp->display_off || dcp->gated ||
 	    !dcp_backlight_pending(dcp->owner) || !dcp->active_frame.dva)
 		goto out;
+	if (dcp->last_flip) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(), dcp->last_flip);
+
+		if (elapsed_ms >= 0 && elapsed_ms < DCP_M4_BL_FLIP_WAIT_MS) {
+			mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+					 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS -
+							  elapsed_ms));
+			goto out;
+		}
+	}
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
 		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
@@ -6012,16 +7396,18 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	struct iomfb_m4 *dcp = owner->v26_6;
 
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
-		queue_work(dcp->runtime->wq, &dcp->backlight_work);
+		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)
 {
 	int ret;
 
-	if (dcp_backlight_active(owner))
+	if (!dcp_m4_panel || dcp_backlight_active(owner))
 		return;
-	ret = dcp_backlight_configure(owner, 500, false, 0, true, 120,
+	ret = dcp_backlight_configure(owner, dcp_m4_panel->brightness_max, false, 0,
+				      true, dcp_m4_panel->brightness_default,
 				      iomfb_m4_backlight_kick);
 	if (ret && ret != -EBUSY)
 		dev_err(owner->dev, "firmware 26.6.2 backlight unavailable: %d\n", ret);
@@ -6033,14 +7419,19 @@ void iomfb_m4_quiesce(struct apple_dcp *owner)
 
 	if (!dcp)
 		return;
+	dcp_m4_peer_forget(dcp);
 	/* Wake any RPC waiter before waiting for workers; never recycle its DMA. */
 	dcp_m4_failed(dcp, -ENODEV);
-	cancel_work_sync(&dcp->backlight_work);
+	disable_work_sync(&dcp->peer_stop_work);
+	disable_work_sync(&dcp->peer_idle_work);
+	disable_delayed_work_sync(&dcp->backlight_work);
+	cancel_work_sync(&dcp->adapt_work);
 	if (dcp->runtime)
 		flush_workqueue(dcp->runtime->wq);
 	/* After the flush, as drained callbacks can queue it. */
 	cancel_delayed_work_sync(&dcp->idle_cache);
 	cancel_delayed_work_sync(&dcp->gate_work);
+	iomfb_m4_ext_idle_close(owner, false);
 	cancel_delayed_work_sync(&dcp->ext_edid_retry);
 }
 
@@ -6063,8 +7454,8 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 		   !dcp->gated && !!(readl(dcp->coproc + DCP_M4_CPU_CONTROL) & DCP_M4_CPU_RUN),
 		   health);
 	seq_printf(s, "gate_capable=%u gated=%u gate_cycles=%llu gate_off_us=%lld gate_on_us=%lld\n",
-		   dcp->gate_capable, dcp->gated, dcp->gate_cycles, dcp->gate_off_us,
-		   dcp->gate_on_us);
+		   dcp->gate_capable || dcp->ext_idle_capable, dcp->gated, dcp->gate_cycles,
+		   dcp->gate_off_us, dcp->gate_on_us);
 	seq_printf(s, "startup=%u background=%u power=%u scanout=%u callbacks=%u\n",
 		   r && r->done, r && r->background_done, r && r->power_done,
 		   r && r->scanout_done, r ? r->callbacks : 0);
@@ -6079,12 +7470,73 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu\n",
 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
 			   r->idle_fences, r->idle_registered, r->idle_entries);
+	if (!dcp->external)
+		seq_printf(s, "interchange active=%u\n", dcp->active_frame.interchange);
 	mutex_unlock(&dcp->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_m4_status);
 
+static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
+{
+	struct apple_dcp *owner = m->private;
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct dcp_m4_ioreport_sample sample;
+	void *buf;
+	size_t size, len = 0;
+	unsigned int i;
+	int ret;
+
+	if (!dcp || !dcp->rtkit)
+		return -ENODEV;
+
+	mutex_lock(&dcp->lock);
+	if (dcp->gated || dcp->display_off || dcp->powered_off ||
+	    READ_ONCE(dcp->error)) {
+		mutex_unlock(&dcp->lock);
+		return -EAGAIN;
+	}
+
+	size = apple_rtkit_ioreport_size(dcp->rtkit);
+	if (size < DCP_M4_IOREPORT_HDR_SIZE || size > SZ_1M) {
+		mutex_unlock(&dcp->lock);
+		return -ENODEV;
+	}
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&dcp->lock);
+		return -ENOMEM;
+	}
+
+	ret = apple_rtkit_ioreport_snapshot(dcp->rtkit, buf, size, &len);
+	mutex_unlock(&dcp->lock);
+
+	if (!ret)
+		ret = dcp_m4_ioreport_parse(buf, len, &sample);
+	kvfree(buf);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
+	seq_printf(m, "channels=%u\n", sample.channels);
+	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample.scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample.swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(iomfb_m4_ioreport);
+
 void iomfb_m4_debugfs_init(struct apple_dcp *owner, struct dentry *root)
 {
 	debugfs_create_file("iomfb_m4", 0400, root, owner, &iomfb_m4_status_fops);
+	debugfs_create_file("dcp_ioreport", 0444, root, owner, &iomfb_m4_ioreport_fops);
 }

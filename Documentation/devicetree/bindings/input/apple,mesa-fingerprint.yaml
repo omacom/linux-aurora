@@ -24,7 +24,15 @@ allOf:
 
 properties:
   compatible:
-    const: apple,mesa-fingerprint
+    oneOf:
+      - items:
+          - const: apple,mesa-r3-fingerprint
+          - const: apple,mesa-fingerprint
+        description:
+          R3-generation Mesa sensor (0x3352, SPI mode 1, FSCl calibration, no
+          nonce session or signed root key), used when a board carries an R3
+          sensor on a SoC whose default sensor generation differs.
+      - const: apple,mesa-fingerprint
 
   reg:
     maxItems: 1
@@ -65,9 +73,9 @@ properties:
           Signed root-key container, for sensors whose enclave session needs
           one.
     description:
-      Per-device factory data written at manufacture, so neither
-      redistributable nor derivable from the compatible; the board
-      description has to name it.
+      Optional per-device factory data written at manufacture, so neither
+      redistributable nor derivable from the compatible. When omitted, the
+      driver falls back to its default blob names.
 
   spi-cpha: true
 
@@ -76,7 +84,6 @@ properties:
 required:
   - compatible
   - reg
-  - firmware-name
 
 oneOf:
   - required:

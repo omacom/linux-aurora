@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/backlight.h>
+#include <linux/delay.h>
 #include <linux/property.h>
 #include <drm/drm_device.h>
 #include <drm/drm_mipi_dsi.h>
@@ -108,8 +109,42 @@ static int summit_suspend(struct device *dev)
 	return mipi_dsi_dcs_set_display_brightness(s_data->dsi, 0);
 }
 
+static int summit_resume(struct device *dev)
+{
+	struct summit_data *s_data = dev_get_drvdata(dev);
+	u8 mode = 0;
+	u8 ctrl = 0x20;
+	int ret;
+
+	ret = mipi_dsi_dcs_get_power_mode(s_data->dsi, &mode);
+	if (ret < 0 || !(mode & BIT(4))) {
+		ret = mipi_dsi_dcs_exit_sleep_mode(s_data->dsi);
+		if (ret < 0)
+			dev_warn(dev, "SLPOUT failed: %d\n", ret);
+		msleep(120);
+
+		ret = mipi_dsi_dcs_set_tear_on(s_data->dsi,
+					       MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+		if (ret < 0)
+			dev_warn(dev, "TEON failed: %d\n", ret);
+
+		ret = mipi_dsi_dcs_set_display_on(s_data->dsi);
+		if (ret < 0)
+			dev_warn(dev, "DISPON failed: %d\n", ret);
+		msleep(20);
+
+		ret = mipi_dsi_dcs_write(s_data->dsi,
+					 MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					 &ctrl, sizeof(ctrl));
+		if (ret < 0)
+			dev_warn(dev, "WRCTRLD failed: %d\n", ret);
+	}
+
+	return summit_set_brightness(dev);
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(summit_pm_ops, summit_suspend,
-				summit_set_brightness);
+				summit_resume);
 
 static const struct of_device_id summit_of_match[] = {
 	{ .compatible = "apple,summit" },

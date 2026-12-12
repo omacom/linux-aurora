@@ -15,6 +15,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
@@ -30,6 +31,7 @@ extern "C" {
     fn sep_pm_register(
         dev: *mut c_void,
         event: unsafe extern "C" fn(bool),
+        hib: unsafe extern "C" fn(c_int),
         sleep: unsafe extern "C" fn() -> c_int,
         wake: unsafe extern "C" fn(),
         told: unsafe extern "C" fn() -> bool,
@@ -50,6 +52,7 @@ extern "C" {
         mask: u64,
     ) -> c_int;
     fn sep_pm_commit_finish(dev: *mut c_void) -> c_int;
+    fn sep_pm_rebind(dev: *mut c_void) -> c_int;
     pub(crate) static sep_pm_ops: kernel::bindings::dev_pm_ops;
 }
 
@@ -278,6 +281,35 @@ unsafe extern "C" fn pm_told() -> bool {
     with_sep(false, |sep| sep.sleep_gate() == SleepGate::Told)
 }
 
+/// # Safety
+/// Called by `pm_shim.c` from the PM notifier chain, in process context.
+/// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
+/// from a saved image (the enclave was re-booted by the boot loader).
+unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    let ptr = SEP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: as in `pm_event`.
+    let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    match phase {
+        0 => sep.hibe_flow_enter(),
+        2 => {
+            sep.hibe_flow_leave();
+            SepData::resume_after_hibernation(sep.into());
+        }
+        _ => sep.hibe_flow_leave(),
+    }
+}
+
+/// Bind the driver to the enclave's device again, from a thread of its own:
+/// the unbind waits for this driver's work, and the caller may be the PM
+/// notifier.
+pub(crate) fn rebind(dev: &kernel::device::Device) -> Result<()> {
+    // SAFETY: `dev` is a live device; the shim takes its own reference.
+    to_result(unsafe { sep_pm_rebind(dev.as_raw().cast()) })
+}
+
 pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
     let dev: *mut c_void = sep.dev.as_raw().cast();
     let ptr = sep.into_foreign();
@@ -298,7 +330,7 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
 
     // SAFETY: the shim stores the callback and registers a notifier block
     // that lives for the module's lifetime.
-    let rc = unsafe { sep_pm_register(dev, pm_event, pm_sleep, pm_wake, pm_told) };
+    let rc = unsafe { sep_pm_register(dev, pm_event, pm_hibernation, pm_sleep, pm_wake, pm_told) };
     if rc != 0 {
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {

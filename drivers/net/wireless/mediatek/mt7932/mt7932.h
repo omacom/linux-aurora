@@ -359,6 +359,9 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame);
 extern const struct ethtool_ops mt_ethtool_ops;
 int mt_data_prepare(struct mt7932 *m);
 struct mt7932 *mt_from_wiphy(struct wiphy *wiphy);
+void mt_scan_complete(struct cfg80211_scan_request *request,
+		      struct cfg80211_scan_info *info);
+void mt_scan_finish_work(struct work_struct *work);
 void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev);
 int mt_scan_quiesce(struct mt7932 *m);

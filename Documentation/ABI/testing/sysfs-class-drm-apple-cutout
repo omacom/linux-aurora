@@ -1,0 +1,38 @@
+What:		/sys/class/drm/cardN-eDP-M/cutout_geometry
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only geometry of the built-in display's camera cutout.
+		Present only when the panel describes its cutout. The file
+		contains nine space-separated unsigned integers, in native
+		panel pixels:
+
+		panel_width panel_height x y width height top_radius bottom_radius notch_rows
+
+		The origin is the upper-left corner of the full panel. The
+		x, y, width and height fields are the cutout's bounding box.
+		A cutout attached to the top edge has y and top_radius zero.
+		The notch_rows field is the number of rows omitted when the
+		panel uses its notch-free timing. The coordinates are always
+		in the full-panel coordinate space.
+
+What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Present and reads 1 when the panel describes a built-in camera
+		in the bezel above the active pixels and has no cutout. An
+		absent file means the connector does not describe such a camera.
+
+What:		/sys/class/drm/cardN-eDP-M/capture_privacy_indicator
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Present and reads "kernel" when the kernel itself draws the
+		camera and microphone capture indicator on this built-in panel,
+		above the planes userspace commits, for every built-in capture
+		device. A desktop that draws its own
+		capture indicator should not draw it on such a connector. An
+		absent file only means the kernel does not cover every built-in
+		capture device there: it may still draw the indicator for some
+		of them, such as the camera alone.

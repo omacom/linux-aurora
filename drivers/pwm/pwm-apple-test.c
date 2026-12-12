@@ -235,7 +235,8 @@ static void apple_pwm_test_apply_cycles(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_ON_CYCLES), c->on_cycles);
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_OFF_CYCLES), c->off_cycles);
-	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), APPLE_PWM_TEST_CTRL_ON);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL),
+			c->on_cycles ? APPLE_PWM_TEST_CTRL_ON : 0);
 }
 
 /*
@@ -269,7 +270,8 @@ static void apple_pwm_test_readback(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_pwm_apply(ctx->chip, ctx->pwm, &hw), 0);
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_ON_CYCLES), c->on_cycles);
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_OFF_CYCLES), c->off_cycles);
-	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), APPLE_PWM_TEST_CTRL_ON);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL),
+			c->on_cycles ? APPLE_PWM_TEST_CTRL_ON : 0);
 }
 
 /* Readback rounds up to the next nanosecond, duty and period separately. */
@@ -469,6 +471,12 @@ static void apple_pwm_test_enable_holds_power(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 250000, true), 0);
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage + 1);
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->enabled);
+
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 250000, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage + 1);
 	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 250000, false), 0);
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage);
 }
@@ -504,6 +512,104 @@ static void apple_pwm_test_runtime_pm_keeps_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_OFF_CYCLES), 0x9abcdef0);
 }
 
+/*
+ * An enabled zero-duty state (or a duty that rounds down to zero cycles)
+ * releases the output power hold while preserving readback across register loss.
+ */
+static void apple_pwm_test_zero_duty_runtime_pm_readback(struct kunit *test)
+{
+	struct apple_pwm_test *ctx = test->priv;
+	struct pwm_state hw;
+	int usage = apple_pwm_test_usage(ctx);
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "needs CONFIG_PM");
+
+	/* Explicit zero duty */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->enabled);
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_suspend(ctx->dev), 0);
+	apple_pwm_test_set_regs(ctx, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_resume(ctx->dev), 0);
+	KUNIT_ASSERT_EQ(test, pwm_get_state_hw(ctx->pwm, &hw), 0);
+	KUNIT_EXPECT_TRUE(test, hw.enabled);
+	KUNIT_EXPECT_EQ(test, hw.duty_cycle, 0);
+	KUNIT_EXPECT_EQ(test, hw.period, 1000000);
+
+	/* Non-zero duty that rounds down to 0 cycles at 24 MHz (1 cycle = 41.67 ns) */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 1000000, 10, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->enabled);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_suspend(ctx->dev), 0);
+	apple_pwm_test_set_regs(ctx, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_resume(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), 0);
+	KUNIT_ASSERT_EQ(test, pwm_get_state_hw(ctx->pwm, &hw), 0);
+	KUNIT_EXPECT_TRUE(test, hw.enabled);
+	KUNIT_EXPECT_EQ(test, hw.duty_cycle, 0);
+	KUNIT_EXPECT_EQ(test, hw.period, 1000000);
+}
+
+/*
+ * Direct full-duty to zero-duty transition (e.g. kbd_backlight max -> 0) must
+ * clear APPLE_PWM_CTRL to 0 before runtime PM suspends so the output is forced
+ * constant low immediately instead of staying latched high, while preserving
+ * enabled zero-duty readback and re-enabling cleanly on subsequent non-zero
+ * or disabled transitions.
+ */
+static void apple_pwm_test_full_to_zero_clears_ctrl(struct kunit *test)
+{
+	struct apple_pwm_test *ctx = test->priv;
+	struct pwm_state hw;
+	int usage = apple_pwm_test_usage(ctx);
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "needs CONFIG_PM");
+
+	/* Full 100% duty at 25 kHz (40000 ns -> 960 on, 0 off). */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 40000, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage + 1);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_ON_CYCLES), 960);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_OFF_CYCLES), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL),
+			APPLE_PWM_TEST_CTRL_ON);
+
+	/* Direct full -> 0 while enabled: CTRL must clear to 0 before suspend. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->enabled);
+	KUNIT_EXPECT_TRUE(test, ctx->fpwm->zero_duty);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_ON_CYCLES), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_OFF_CYCLES), 960);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), 0);
+
+	/* Across register loss, CTRL stays 0 while get_state stays enabled/0. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_suspend(ctx->dev), 0);
+	apple_pwm_test_set_regs(ctx, 0, 0, 0);
+	KUNIT_ASSERT_EQ(test, apple_pwm_runtime_resume(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL), 0);
+	KUNIT_ASSERT_EQ(test, pwm_get_state_hw(ctx->pwm, &hw), 0);
+	KUNIT_EXPECT_TRUE(test, hw.enabled);
+	KUNIT_EXPECT_EQ(test, hw.duty_cycle, 0);
+	KUNIT_EXPECT_EQ(test, hw.period, 40000);
+
+	/* Disabling clears zero_duty so get_state reports disabled. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 0, false), 0);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->zero_duty);
+	KUNIT_ASSERT_EQ(test, pwm_get_state_hw(ctx->pwm, &hw), 0);
+	KUNIT_EXPECT_FALSE(test, hw.enabled);
+
+	/* Re-enabling with non-zero duty restores CTRL and runtime PM hold. */
+	KUNIT_ASSERT_EQ(test, apple_pwm_test_apply(ctx, 40000, 20000, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_usage(ctx), usage + 1);
+	KUNIT_EXPECT_TRUE(test, ctx->fpwm->enabled);
+	KUNIT_EXPECT_FALSE(test, ctx->fpwm->zero_duty);
+	KUNIT_EXPECT_EQ(test, apple_pwm_test_reg(ctx, APPLE_PWM_CTRL),
+			APPLE_PWM_TEST_CTRL_ON);
+}
+
 static struct kunit_case apple_pwm_test_cases[] = {
 	KUNIT_CASE_PARAM(apple_pwm_test_apply_cycles, apple_pwm_test_conv_gen_params),
 	KUNIT_CASE_PARAM(apple_pwm_test_readback, apple_pwm_test_conv_gen_params),
@@ -518,6 +624,8 @@ static struct kunit_case apple_pwm_test_cases[] = {
 	KUNIT_CASE(apple_pwm_test_enable_holds_power),
 	KUNIT_CASE(apple_pwm_test_get_state_power_balanced),
 	KUNIT_CASE(apple_pwm_test_runtime_pm_keeps_registers),
+	KUNIT_CASE(apple_pwm_test_zero_duty_runtime_pm_readback),
+	KUNIT_CASE(apple_pwm_test_full_to_zero_clears_ctrl),
 	{}
 };
 

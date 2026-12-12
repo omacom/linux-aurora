@@ -3,19 +3,18 @@
 //! Qualified V25G83/V26A428 statistics, decoded from complete copied records.
 //! No record of these firmwares measures power or temperature.
 //!
-//! The 26A428 firmware (the A18 Pro's, and the M5's) and T6041's 25G83
-//! firmware report the performance state the GPU runs at (tags 0x19 and 0x1b),
-//! and their utilisation records carry their own timestamps, from which busy
-//! time is integrated ([`Protocol`]). T6040's 25G83 is left on `Protocol::NONE`
-//! because it has not been measured yet.
+//! The 26A428 firmware (the A18 Pro's, and the M5's) and the 25G83 firmware
+//! (T6040 and T6041) report the performance state the GPU runs at (tags 0x19
+//! and 0x1b), and their utilisation records carry their own timestamps, from
+//! which busy time is integrated ([`Protocol`]).
 //! All state is protected by the device mutex.
 
-pub(super) const UNAVAILABLE: u32 = 0;
-pub(super) const VALID: u32 = 1;
-pub(super) const STALE: u32 = 2;
+pub(crate) const UNAVAILABLE: u32 = 0;
+pub(crate) const VALID: u32 = 1;
+pub(crate) const STALE: u32 = 2;
 /// The firmware never emits the record, so the capability cannot become
 /// valid. Chosen from the firmware match data, never from missing packets.
-pub(super) const UNSUPPORTED: u32 = 3;
+pub(crate) const UNSUPPORTED: u32 = 3;
 
 /// C read callback result; independent capabilities never imply one another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +37,9 @@ pub(crate) struct Readout {
     /// state ([`super::stats::Reader`]); zero for state 0 or where it is unknown.
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
-    pub(crate) _pad: u32,
+    /// Utilisation source selector for `sysfs.c`: 0 = tag 0x13 (G16S/G17P),
+    /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported.
+    pub(crate) util_source: u32,
 }
 
 const _: () = {
@@ -107,17 +108,17 @@ impl Protocol {
 }
 
 #[derive(Default)]
-pub(super) struct Telemetry {
+pub(crate) struct Telemetry {
     view: Readout,
     sums: [u64; 3],
     window_ns: u64,
     timestamp: Option<u64>,
     /// Diagnostic interval only, never used as busy time.
-    pub(super) delta_ticks: Option<u64>,
+    pub(crate) delta_ticks: Option<u64>,
     /// Host receive time of the newest utilisation delivery in this epoch.
     delivery_ns: Option<u64>,
     /// The last two intervals between utilisation deliveries in this epoch.
-    pub(super) delivery_intervals: [Option<u64>; 2],
+    pub(crate) delivery_intervals: [Option<u64>; 2],
     /// The GPU cores were power-gated at the last observation. The firmware
     /// gates them a few milliseconds after the last work completes and emits no
     /// utilisation record while gated, so a gated GPU is idle, not unknown.
@@ -139,7 +140,7 @@ pub(super) struct Telemetry {
 impl Telemetry {
     /// Decoder for a firmware that also sends `protocol`'s records, bounding 0x1b performance
     /// state indices to `1..=max_pstate`.
-    pub(super) fn new(protocol: Protocol, max_pstate: u32) -> Self {
+    pub(crate) fn new(protocol: Protocol, max_pstate: u32) -> Self {
         Self {
             protocol,
             max_pstate,
@@ -149,7 +150,7 @@ impl Telemetry {
 
     /// End an epoch. Preserve the reason that formerly valid data is stale,
     /// but never carry an average or a timestamp baseline into a new epoch.
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         if self.view.util_status != UNAVAILABLE {
             self.view.util_status = STALE;
         }
@@ -170,7 +171,7 @@ impl Telemetry {
     /// any other boundary does, but keep the last published utilisation until
     /// it ages out: it describes the work that ran just before the gate. After
     /// that the GPU reads as idle (0%) for as long as it stays gated.
-    pub(super) fn gate(&mut self) {
+    pub(crate) fn gate(&mut self) {
         let view = self.view;
         self.invalidate();
         self.view.util_status = view.util_status;
@@ -204,7 +205,7 @@ impl Telemetry {
     /// `max_age_ns` is a host policy (two nominal periods), not a packet duration.
     /// Every role contributes one equally weighted sample to the same bounded
     /// collection window. Reads do not consume samples or change the mean.
-    pub(super) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
+    pub(crate) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
         match words[0] {
             0x13 => {
                 let values = [words[3], words[4], words[6]];
@@ -282,7 +283,7 @@ impl Telemetry {
     /// the boundary, so it describes powered time, which its own timestamp places. Only busy
     /// time takes it; the average, the delivery cadence and the performance state are left
     /// as they are.
-    pub(super) fn record_busy(&mut self, words: &[u32; 18]) {
+    pub(crate) fn record_busy(&mut self, words: &[u32; 18]) {
         if !self.protocol.integrates_busy()
             || words[0] != 0x13
             || [words[3], words[4], words[6]].iter().any(|&v| v > 100)
@@ -320,7 +321,7 @@ impl Telemetry {
         self.busy_mark = Some(timestamp);
     }
 
-    pub(super) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
+    pub(crate) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
         let mut view = self.view;
         let limit = max_age_ns.saturating_add(self.delivery_slack());
         let expired = |received| now_ns < received || now_ns - received >= limit;
@@ -571,7 +572,7 @@ mod tests {
         busy_ns: 0,
         achieved_frequency_hz: 0,
         busy_status: UNSUPPORTED,
-        _pad: 0,
+        util_source: 0,
     };
 
     fn ticks_ns(ticks: u64) -> u64 {

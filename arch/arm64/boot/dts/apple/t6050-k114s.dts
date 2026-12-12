@@ -14,10 +14,15 @@
 #define T6050_K114S
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
+#define T6050_ATC1_USB4_ROUTER
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k114s-ftab.bin"
 #define T6050_K_BOARD_ID	0x14
 #include "t6050-k114-k116.dtsi"
+#include <dt-bindings/pinctrl/apple.h>
 
 / {
 	compatible = "apple,k114s", "apple,t6050", "apple,arm-platform";
@@ -29,6 +34,15 @@
 };
 
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0xba). */
+#include "t6050-isp.dtsi"
+
+/* No camera indicator light: capture waits for the indicator on the panel. */
+&isp0 {
+	apple,camera-indicator = <&dcp>;
+};
 
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP; no speakers */
 #include "t6050-k114.dtsi"
@@ -37,16 +51,10 @@
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
+#include "t6050-k114-display.dtsi"
 
-/*
- * The 14.2-inch 3024x1986 panel's active area (254 dpi, the notch rows included), for the
- * DPI only (the ADT carries none)
- */
 &panel {
-	compatible = "apple,panel-k114", "apple,panel";
-	width-mm = <302>;
-	height-mm = <199>;
+	apple,min-brightness = <10>;
 };
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
@@ -60,3 +68,109 @@
  */
 #include "t6050-k114-k116-usb.dtsi"
 #include "t6050-k114-usb.dtsi"
+
+/*
+ * The touchscreen (kiwi), as on the K114c: the ADT kiwi node names the same
+ * lines on this board (power nub-gpio0 0x1a, reset 0x19, 24 MHz clock 0x16,
+ * display_sync gpio0 0xb). Power method 2 with its own reset and supply.
+ * The panel is 3024x1986 (302 x 199 mm), as the DCP reports it.
+ */
+&ps_nub_gpio {
+	status = "okay";
+};
+
+&nub_gpio0 {
+	status = "okay";
+
+	kiwi_clk24_pins: kiwi-clk24-pins {
+		pinmux = <APPLE_PINMUX(22, 1)>;
+	};
+};
+
+&pinctrl_ap {
+	kiwi_dsync_pins: kiwi-dsync-pins {
+		pinmux = <APPLE_PINMUX(11, 1)>;
+	};
+};
+
+&mtp_hid {
+	pinctrl-0 = <&kiwi_clk24_pins>, <&kiwi_dsync_pins>;
+	pinctrl-names = "default";
+};
+
+&kiwi {
+	firmware-name = "apple/tpkiwifw-k114s.bin";
+	apple,power-method = <2>;
+	apple,reset-gpios = <&nub_gpio0 25 GPIO_ACTIVE_LOW>;
+	apple,power-gpios = <&nub_gpio0 26 GPIO_ACTIVE_HIGH>;
+	touchscreen-size-x = <3024>;
+	touchscreen-size-y = <1986>;
+	touchscreen-x-mm = <302>;
+	touchscreen-y-mm = <199>;
+	status = "okay";
+};
+
+/*
+ * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the K116s and the J714s: iBoot loads its
+ * firmware and the driver starts it with these boot arguments and the firmware properties in
+ * the tunables file. Its report tells it which devices are on; the PMC honours its votes next
+ * to the CLPC.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	/* ADT /chosen board-id, dram-vendor-id */
+	apple,board-id = <20>;
+	apple,dram-vendor-id = <1>;
+	/* ADT /arm-io/pmgr pmc, pmc-pmgr */
+	apple,pmc = <1>;
+	apple,pmc-pmgr = <63>;
+	status = "okay";
+};
+
+&pmp0_report {
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+};
+
+#include "t6050-k114s-pmp-tunables.dtsi"
+
+/*
+ * As on t6050-j714s.dts and t6050-k116s.dts: put the GPU on the PMP's GFX
+ * report entry (report@f, on ps_gfx), so the PMP is told the GPU is on only
+ * while it is powered.
+ */
+&sgx {
+	power-domains = <&pmp0_gfx>;
+};
+
+/* Deep sleep, as on the K116s */
+#include "t6050-k114-k116-sleep.dtsi"
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

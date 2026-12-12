@@ -59,7 +59,7 @@ use logic::{Failure, HangAction, HangInputs};
 use super::fw::channels::{devctl, DevCtl, RING_SLOTS};
 use super::fw::initdata::{control, globals};
 use super::hw::{sizes, tuning};
-use super::job::{Completions, Job};
+use super::job::{Completions, Job, OwnerOf};
 use super::{params, Firmware};
 
 static_assert!(logic::COMPUTE_KILL == globals::COMPUTE_KILL);
@@ -128,8 +128,9 @@ pub(crate) struct Recovery {
     /// it publishes renders.
     pub(crate) fs_resync: bool,
     pub(crate) reinit: bool,
-    /// Firmware error events already answered.
+    /// Firmware error and fault events already answered.
     pub(crate) errors_seen: u32,
+    pub(crate) faults_seen: u32,
     /// The retirement check of this poll pass saw a fault; set by the poll pass, consumed by
     /// [`Firmware::check_hangs`].
     pub(crate) receipt_fault: bool,
@@ -138,6 +139,19 @@ pub(crate) struct Recovery {
     /// Statistics (debugfs keys `recoveries`, `hang_kills`).
     pub(crate) recoveries: u64,
     pub(crate) hang_kills: u64,
+    /// Statistics (debugfs line `failstops ...`): fail-stops, and handshakes that ended
+    /// because the firmware did not halt, did not consume resume, or did not drain.
+    pub(crate) failstops: u64,
+    pub(crate) halt_timeouts: u64,
+    pub(crate) resume_timeouts: u64,
+    pub(crate) drain_timeouts: u64,
+    /// The last recovery answered a further halt: the firmware state after it is suspect, so a
+    /// timeout of the next prefix blames nobody permanently. Cleared by any good retirement.
+    pub(crate) probation: bool,
+    /// Further halts answered by the current handshake.
+    halts: u32,
+    /// Statistics: prefixes failed as collateral under probation.
+    pub(crate) collateral: u64,
 }
 
 impl Recovery {
@@ -150,10 +164,18 @@ impl Recovery {
             fs_resync: false,
             reinit: false,
             errors_seen: 0,
+            faults_seen: 0,
             receipt_fault: false,
             failed: None,
             recoveries: 0,
             hang_kills: 0,
+            failstops: 0,
+            halt_timeouts: 0,
+            resume_timeouts: 0,
+            drain_timeouts: 0,
+            probation: false,
+            halts: 0,
+            collateral: 0,
         }
     }
 
@@ -213,18 +235,38 @@ impl Firmware {
         let doomed = self.engine.flights.first().is_some_and(|f| f.doomed);
         let offset = match self.recovery.armed {
             Some((offset, _)) if !self.recovery.kill_ended => offset,
-            _ => return if doomed { Err(EIO) } else { Ok(()) },
+            _ => {
+                if doomed {
+                    if let Some(flight) = self.engine.flights.first() {
+                        flight.job.vm.status.note_recovery_guilty();
+                        for job in flight.group.iter() {
+                            job.vm.status.note_recovery_guilty();
+                        }
+                    }
+                    return Err(EIO);
+                }
+                return Ok(());
+            }
         };
         self.recovery.kill_ended = true;
+        self.recovery.probation = false;
         self.recovery.hang_kills += 1;
         if self.receipts(0).renders != 0 && offset == logic::FRAGMENT_KILL {
             // Aborted scene: PB state untrusted.
             self.recovery.reinit = true;
+            self.pools.rebuild_swap_pending = true;
+        }
+        if let Some(flight) = self.engine.flights.first() {
+            flight.job.vm.status.note_recovery_guilty();
+            for job in flight.group.iter() {
+                job.vm.status.note_recovery_guilty();
+            }
         }
         for flight in self.engine.flights.iter_mut().skip(1) {
             flight.doomed = true;
         }
         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
+        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
         let kind = if offset == logic::FRAGMENT_KILL {
             "fragment"
         } else {
@@ -232,8 +274,9 @@ impl Firmware {
         };
         dev_warn!(
             self.dev(),
-            "hung submission of ctx {} ended by the firmware's {} request\n",
+            "hung submission of ctx {} ({}) ended by the firmware's {} request\n",
             ctx,
+            owner,
             kind
         );
         Err(ETIMEDOUT)
@@ -282,11 +325,13 @@ impl Firmware {
             self.report("compute hang");
         }
         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
+        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
         if decision.class0_hang {
             dev_warn!(
                 self.dev(),
-                "class-0 compute hang of ctx {} (not preemptible): failing\n",
-                ctx
+                "class-0 compute hang of ctx {} ({}) (not preemptible): failing\n",
+                ctx,
+                owner
             );
             // Take the fail-stop branch.
             self.recovery.deadline_ns = logic::EXPIRED;
@@ -298,8 +343,9 @@ impl Firmware {
                 // event: ask the firmware to end it; publication stays frozen.
                 dev_warn!(
                     self.dev(),
-                    "compute of ctx {} made no progress for {} ms: asking the firmware to end it\n",
+                    "compute of ctx {} ({}) made no progress for {} ms: asking the firmware to end it\n",
                     ctx,
+                    owner,
                     params::compute_deadline_ms()
                 );
                 let _ = self.kill_arm(logic::COMPUTE_KILL);
@@ -324,29 +370,66 @@ impl Firmware {
     fn fail_or_recover(&mut self, recover: bool, fault: bool, done: &mut Completions) -> Result {
         let flight = !self.engine.flights.is_empty();
         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
+        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
         self.report(if flight {
             "prefix FAILED"
         } else {
             "firmware error with no prefix published"
         });
         let render = (0..self.engine.flights.len()).any(|i| self.receipts(i).renders != 0);
+        let probation = core::mem::take(&mut self.recovery.probation);
         if recover {
-            let (error, mut recovered) = self.recover();
+            let (mut error, mut recovered) = self.recover();
             if recovered && self.preempt_disarm().is_err() {
                 recovered = false;
             }
             if recovered {
+                let _ = self.drain_rings();
+                if fault || self.saw_fault() {
+                    error = EIO;
+                }
                 self.recovery.errors_seen = self.events.errors;
+                self.recovery.faults_seen = self.events.faults;
                 self.recovery.recoveries += 1;
                 if render {
                     self.recovery.fs_resync = true;
                     self.recovery.reinit = true;
+                    self.pools.rebuild_swap_pending = true;
                 }
+                // A timeout right after a recovery that answered a further halt is blamed on
+                // the suspect firmware state, not on the client that happened to run next.
+                let collateral = probation && error == ETIMEDOUT;
+                if collateral {
+                    self.recovery.collateral += 1;
+                    for flight in self.engine.flights.iter() {
+                        flight.job.mark_collateral();
+                        for job in flight.group.iter() {
+                            job.mark_collateral();
+                        }
+                    }
+                } else {
+                    // Latch recovery guilt under the engine lock before this same poll pass
+                    // runs publish(), so pending jobs of the failing VM are never published
+                    // before complete_all() records the sticky error after unlock.
+                    for flight in self.engine.flights.iter() {
+                        flight.job.vm.status.note_recovery_guilty();
+                        for job in flight.group.iter() {
+                            job.vm.status.note_recovery_guilty();
+                        }
+                    }
+                }
+                self.recovery.probation = self.recovery.halts != 0;
                 dev_warn!(
                     self.dev(),
-                    "recovered: ctx {} submission failed with {}\n",
+                    "recovered: ctx {} ({}) submission failed with {}{}\n",
                     ctx,
-                    error.to_errno()
+                    owner,
+                    error.to_errno(),
+                    if collateral {
+                        " (collateral of the previous recovery: VM kept)"
+                    } else {
+                        ""
+                    }
                 );
                 // The failing client's VM is lost; other clients continue.
                 while !self.engine.flights.is_empty() {
@@ -374,6 +457,13 @@ impl Firmware {
         let _ = self.preempt_disarm();
         if self.recovery.failed.is_none() {
             self.recovery.failed = Some(error);
+            self.recovery.failstops += 1;
+            dev_err!(
+                self.dev(),
+                "fail-stop: oldest published ctx {} ({})\n",
+                self.engine.flights.first().map_or(0, |f| f.job.slot()),
+                OwnerOf(self.engine.flights.first().map(|f| f.job.owner))
+            );
         }
         // Published and uncertain: never release their owners.
         self.fail_flights(error, done);
@@ -394,6 +484,7 @@ impl Firmware {
     /// the flights are leaked.
     pub(crate) fn fail_flights(&mut self, error: Error, done: &mut Completions) {
         let flights = core::mem::take(&mut self.engine.flights);
+        self.engine.pmp_floor.report(false);
         for flight in flights.iter() {
             for job in Iterator::chain(core::iter::once(&flight.job), flight.group.iter()) {
                 push_completion(done, job, Err(error));
@@ -583,6 +674,12 @@ impl Firmware {
         Ok((self.control_r32(control::RESUME)? == 0, t))
     }
 
+    /// True if any unanswered type-0 fault event or non-zero firmware fault word was seen.
+    fn saw_fault(&mut self) -> bool {
+        self.events.faults != self.recovery.faults_seen
+            || self.engine_state().is_ok_and(|state| state.fault != 0)
+    }
+
     /// The firmware recovery handshake, with a published prefix active (or a firmware error
     /// with nothing published) and a firmware error event seen (or a receipt fault). Returns
     /// the error for the failed prefixes and whether the firmware halted, consumed the host's
@@ -598,8 +695,9 @@ impl Firmware {
             Failure::Fault => EIO,
             Failure::Timeout => ETIMEDOUT,
         };
+        let mut saw_fault = error == EIO || self.saw_fault();
         let (kind, slot, raw) = last.map_or((0, -1, [0; 14]), |e| (e.kind, e.slot, e.raw));
-        let what = if error == EIO { "fault" } else { "timeout" };
+        let what = if saw_fault { "fault" } else { "timeout" };
         dev_warn!(
             self.dev(),
             "GPU {}: event type {} slot {} raw {:08x?}; recovering\n",
@@ -609,7 +707,7 @@ impl Firmware {
             raw
         );
         self.recover_snapshot("error");
-        let recovered = match self.handshake() {
+        let recovered = match self.handshake(&mut saw_fault) {
             Ok(recovered) => recovered,
             Err(e) => {
                 dev_err!(
@@ -620,26 +718,148 @@ impl Firmware {
                 false
             }
         };
+        let error = if saw_fault { EIO } else { error };
         (error, recovered)
     }
 
+    /// Deadline-bounded PB backing refill for the recovery drain so post-resume growth cannot
+    /// stall permanently on reserve exhaustion while still honoring `deadline_ns`.
+    fn refill_backing_until(&mut self, deadline_ns: u64) {
+        let render = (0..self.engine.flights.len()).any(|i| self.receipts(i).renders != 0);
+        if self.recovery.reinit && !render {
+            return;
+        }
+        while self.pools.ledger.refill_due() && super::engine::now_ns() < deadline_ns {
+            let result = (|| -> Result {
+                let gem = self.pools.back_one_chunk()?;
+                let i = self.pools.chunk_count() - 1;
+                for flight in self.engine.flights.iter() {
+                    flight.job.vm.map_chunk(i, gem.clone())?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    self.pools.ledger.back_chunk();
+                    self.pools.stats.refills += 1;
+                }
+                Err(e) => {
+                    let backed = self.pools.backed_chunks();
+                    if self.pools.chunk_count() > backed {
+                        for flight in self.engine.flights.iter() {
+                            flight.job.vm.unmap_heap_above(backed);
+                        }
+                        self.pools.truncate_chunks(backed);
+                    }
+                    dev_warn!(
+                        self.dev(),
+                        "PB heap: drain backing chunk {} failed: {} ({} of {} blocks posted)\n",
+                        backed,
+                        e.to_errno(),
+                        self.pools.ledger.posted,
+                        self.pools.ledger.backed
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Bounded PB growth answer loop for the recovery drain: stops before posting once
+    /// `deadline_ns` has elapsed, the firmware halted, the transport failed, or the DEVCTL ring
+    /// has an unconsumed record, bounds every DEVCTL 7 wait and backing refill to `deadline_ns`,
+    /// and returns `(acknowledged_replies, devctl_failed)`.
+    fn answer_growth_drain(&mut self, deadline_ns: u64) -> (u64, bool) {
+        let before = self.pools.stats.replies_ok;
+        let mut devctl_failed = false;
+        let mut waited = false;
+        let queued = self.events.grow.len();
+        for _ in 0..queued {
+            if super::engine::now_ns() >= deadline_ns
+                || self.transport_error().is_some()
+                || self.init.halted().unwrap_or(true)
+                || !self.channels.devctl_ready().unwrap_or(false)
+            {
+                break;
+            }
+            let Ok(request) = self.events.grow.remove(0) else {
+                break;
+            };
+            let ok_before = self.pools.stats.replies_ok;
+            let bad_before = self.pools.stats.bad;
+            self.channels.devctl_deadline_ns = Some(deadline_ns);
+            let answered = self.answer_one_growth_request(&request);
+            self.channels.devctl_deadline_ns = None;
+            match answered {
+                Ok(true) => {
+                    self.pools.stats.requests += 1;
+                    // Stop answering further requests if DEVCTL 7 failed or timed out
+                    // (admitted reply did not complete and was not rejected as bad).
+                    if self.pools.stats.replies_ok == ok_before
+                        && self.pools.stats.bad == bad_before
+                    {
+                        devctl_failed = true;
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    self.pools.stats.waits += 1;
+                    if self.events.grow.insert_within_capacity(0, request).is_err() {
+                        self.pools.stats.bad += 1;
+                    }
+                    waited = true;
+                    self.refill_backing_until(deadline_ns);
+                    break;
+                }
+                Err(e) => {
+                    self.pools.stats.requests += 1;
+                    self.pools.stats.bad += 1;
+                    dev_err!(
+                        self.dev(),
+                        "PB growth request {} ctx {} not answered: {}\n",
+                        request[super::fw::buffer::grow_request::COUNTER],
+                        request[super::fw::buffer::grow_request::CONTEXT],
+                        e.to_errno()
+                    );
+                }
+            }
+        }
+        if !devctl_failed
+            && !waited
+            && super::engine::now_ns() < deadline_ns
+            && self.transport_error().is_none()
+            && !self.init.halted().unwrap_or(true)
+        {
+            self.refill_backing_until(deadline_ns);
+        }
+        (self.pools.stats.replies_ok.saturating_sub(before), devctl_failed)
+    }
+
     /// The halt, resume and drain steps of [`Self::recover`].
-    fn handshake(&mut self) -> Result<bool> {
+    fn handshake(&mut self, saw_fault: &mut bool) -> Result<bool> {
         // The event precedes the halt publication: wait for the real halt.
         let mut t = 0;
         while t < logic::HALT_POLLS && self.control_r32(control::HALTED)? != 1 {
             let _ = self.drain_rings();
+            if self.saw_fault() {
+                *saw_fault = true;
+            }
             poll_sleep();
             t += 1;
         }
+        if self.saw_fault() {
+            *saw_fault = true;
+        }
         if self.control_r32(control::HALTED)? != 1 || self.transport_error().is_some() {
             dev_err!(self.dev(), "recovery: firmware did not halt ({} ms)\n", t);
+            self.recovery.halt_timeouts += 1;
             return Ok(false);
         }
         self.recover_snapshot("halted");
         let (resumed, t) = self.acknowledge_halt()?;
         if !resumed || self.transport_error().is_some() {
             dev_err!(self.dev(), "recovery: resume not consumed ({} ms)\n", t);
+            self.recovery.resume_timeouts += 1;
             return Ok(false);
         }
         // The firmware clears resume before finishing: wait for the queues to drain. Work of
@@ -647,30 +867,74 @@ impl Firmware {
         // waited on the aborted FS hitting a firmware compute timeout): its own halt is
         // answered the same way, a bounded number of times, and the drain continues.
         let mut halts = 0;
+        self.recovery.halts = 0;
         let mut t = 0;
-        while t < logic::DRAIN_POLLS && !self.drained() {
+        let drain_budget_ns = logic::DRAIN_POLLS as u64 * 1_000_000;
+        let mut drain_deadline = super::engine::now_ns().saturating_add(drain_budget_ns);
+        let mut grown: u64 = 0;
+        let mut grow_failed = false;
+        while t < logic::DRAIN_POLLS
+            && super::engine::now_ns() < drain_deadline
+            && !self.drained()
+        {
             let _ = self.drain_rings();
-            if self.control_r32(control::HALTED)? == 1
+            if self.saw_fault() {
+                *saw_fault = true;
+            }
+            let halted = self.control_r32(control::HALTED)? == 1;
+            if halted
                 && self.transport_error().is_none()
                 && halts < logic::FURTHER_HALTS
             {
                 halts += 1;
+                self.recovery.halts = halts;
                 self.recover_snapshot("halted again");
                 if !self.acknowledge_halt()?.0 {
                     dev_err!(
                         self.dev(),
                         "recovery: resume after a further halt not consumed\n"
                     );
+                    self.recovery.resume_timeouts += 1;
                     return Ok(false);
                 }
                 // Restart the drain wait, counting this poll.
                 t = 1;
+                grow_failed = false;
+                drain_deadline = super::engine::now_ns().saturating_add(drain_budget_ns);
                 continue;
+            }
+            // Renders of the failed prefixes that run after the resume can ask for PB growth;
+            // the poll pass that normally answers is not running, and an unanswered request
+            // leaves the TA waiting on the host with no firmware timeout (busy, no halt) until
+            // the drain gives up. Requests from before the halt were dropped above (epoch gate),
+            // so only post-resume ones are answered here while the firmware is running cleanly
+            // and within the drain wall-clock budget.
+            if !halted
+                && !grow_failed
+                && self.transport_error().is_none()
+                && !self.events.grow.is_empty()
+                && super::engine::now_ns() < drain_deadline
+            {
+                let (acked, failed) = self.answer_growth_drain(drain_deadline);
+                grown += acked;
+                if failed {
+                    grow_failed = true;
+                }
             }
             poll_sleep();
             t += 1;
         }
+        if self.saw_fault() {
+            *saw_fault = true;
+        }
         self.recover_snapshot("resumed");
+        if grown != 0 {
+            dev_info!(
+                self.dev(),
+                "recovery: answered {} PB growth request(s) during the drain\n",
+                grown
+            );
+        }
         self.report("recovery");
         if !self.drained()
             || self.control_r32(control::HALTED)? != 0
@@ -681,6 +945,7 @@ impl Firmware {
                 "recovery: failed prefix not drained ({} ms)\n",
                 t
             );
+            self.recovery.drain_timeouts += 1;
             return Ok(false);
         }
         Ok(true)

@@ -2861,8 +2861,10 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	mutex_lock(&dwc->connect_mutex);
 	if (!is_on)
 		ret = dwc3_gadget_soft_disconnect(dwc);
-	else
+	else if (!dwc->gadget_suspended)
 		ret = dwc3_gadget_soft_connect(dwc);
+	else
+		ret = 0;
 	mutex_unlock(&dwc->connect_mutex);
 
 	pm_runtime_put(dwc->dev);
@@ -4800,7 +4802,7 @@ static void dwc3_err_recovery_work(struct work_struct *work)
 	if (ret)
 		goto err_unrecoverable;
 
-	if (dwc->softconnect) {
+	if (dwc->softconnect && !dwc->gadget_suspended) {
 		u32 count;
 		/*
 		 * Wait irq to finish before soft_connect resets evt->lpos and
@@ -4880,6 +4882,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	init_completion(&dwc->ep0_in_setup);
 	INIT_WORK(&dwc->err_recovery_work, dwc3_err_recovery_work);
 	mutex_init(&dwc->connect_mutex);
+	dwc->gadget_suspended = false;
 	dwc->gadget = kzalloc_obj(struct usb_gadget);
 	if (!dwc->gadget) {
 		ret = -ENOMEM;
@@ -5009,6 +5012,7 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(dwc3_gadget_suspend);
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
@@ -5017,3 +5021,4 @@ int dwc3_gadget_resume(struct dwc3 *dwc)
 
 	return dwc3_gadget_soft_connect(dwc);
 }
+EXPORT_SYMBOL_GPL(dwc3_gadget_resume);

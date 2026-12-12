@@ -9,11 +9,15 @@
 //! Policy creation and the initial snapshot take the policy rwsem before the
 //! requests mutex. Removal callbacks and the worker take only requests;
 //! notifier unregistration joins callbacks without holding that mutex.
-//! M5 requests full CPU capacity only while refill pressure keeps the detector
-//! active. Sustained demand can renew its deadline indefinitely; withdrawal
-//! occurs on a later worker poll, not at an exact twenty-millisecond boundary.
+//! The floor and the hints it drives are one [`Policy`] per GPU generation.
+//! Sustained demand can renew the deadline indefinitely; withdrawal occurs on a
+//! later worker poll, not at an exact boundary.
+//!
+//! Pass intervals are firmware command timestamps, which count the system time
+//! base at the firmware's own 24 MHz (not CNTFRQ_EL0, which is 1 GHz on T6040
+//! and T8140); the detector takes that rate at creation and keeps its
+//! thresholds in time.
 
-use crate::hw::t8140::qos::CLOCK_HZ;
 use core::{
     pin::Pin,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -36,21 +40,101 @@ unsafe extern "C" {
     fn asahi_g17_firmware_clock(hz: u64) -> u64;
 }
 
-const MAX_REFILL_TICKS: u64 = CLOCK_HZ / 500;
-const _: () = assert!(CLOCK_HZ == crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ);
+/// The longest gap between one pass's end and the next one's start that still counts as a
+/// refill is 1/500 s (2 ms).
+const MAX_REFILL_PER_SEC: u64 = 500;
+/// The idle and busy sums lose 1/EWMA_WINDOW per pass, so a steady stream's busy sum settles
+/// at EWMA_WINDOW passes.
+const EWMA_WINDOW: u64 = 8;
 const STREAK_ON: u32 = 8;
 const STREAK_MAX: u32 = 64;
 const LINGER_NS: u64 = 20_000_000;
+/// Passes of up to 1/250 s (4 ms) are short enough for the host's turnaround between them to
+/// matter: a steady busy sum of [`EWMA_WINDOW`] such passes or less engages the floor at a
+/// smaller refill share than a quarter, and longer multi-millisecond GPU frames stay
+/// GPU-bound.
+const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
+/// Refill-gap share that engages (1/16 = 6.25 %) and holds (1/48 = 2.08 %, still above the
+/// 2 % gap of a GPU-bound stream) the floor on such short passes, so the smaller gap the floor
+/// itself produces keeps it applied.
+const TURNAROUND_ENTER_DIV: u64 = 16;
+const TURNAROUND_HOLD_DIV: u64 = TURNAROUND_ENTER_DIV * 3;
+/// Per-context pass ends, so staggered concurrent depth-1 queues still show each queue's own
+/// host refill gap instead of hiding it behind a sibling queue's overlapping pass. Used only
+/// while passes of distinct contexts overlap by at least 1/OVERLAP_CONCURRENT_DIV of a pass,
+/// so serial multi-queue streams taking turns on a saturated GPU stay GPU-bound.
+const CONTEXT_TRACKS: usize = 16;
+const OVERLAP_CONCURRENT_DIV: u64 = 4;
 const POLL_MS: i64 = 2;
-#[cfg(CONFIG_CPU_FREQ)]
-const FLOOR_PERCENT: u64 = 50;
-const WAIT_UTIL_MIN: u32 = 512;
-const WAIT_HINT_MS: u32 = 20;
 #[cfg(CONFIG_CPU_FREQ)]
 const MAX_POLICIES: usize = 8;
 
+/// What the feed does on one GPU generation. Every value cites where it was measured; a
+/// generation without its own measurement of a value takes [`Policy::DEFAULT`]'s.
+pub(crate) struct Policy {
+    /// CPU frequency floor while host refills bound the GPU, in percent of each cpufreq
+    /// policy's top frequency.
+    floor_percent: u64,
+    /// Capacity hint for the submitter's syncobj waits while the floor is applied or the GPU
+    /// is the bottleneck, and how long it stays valid after each submission
+    /// (`Gpu::syncobj_wait_hint`).
+    wait_util_min: u32,
+    wait_hint_ms: u32,
+    /// Minimum utilization of the completion receive thread while the GPU itself is the
+    /// bottleneck (`Feed::gpu_bound`), or None to keep the thread at the RT default.
+    gpu_bound_rx_util_min: Option<u32>,
+}
+
+impl Policy {
+    /// The G17P policy. Measured on the A18 Pro (J700); every other G17P SoC (the M4 family)
+    /// has no measurement of its own and uses it unchanged.
+    pub(crate) const DEFAULT: Self = Self {
+        // Half of each cluster's top frequency: the original feed policy, developed on J700
+        // (commit "drm/asahi: request temporary CPU capacity for sustained GPU feeds").
+        floor_percent: 50,
+        // Half of the capacity scale, from the same commit; on G13/G14 the same hint was
+        // measured on an M2 (commit "drm/asahi: hint CPU capacity for G13/G14 syncobj
+        // waits"). Held 20 ms since GPU-bound streams take the hint too (commit "drm/asahi:
+        // g17: provide syncobj wait hint on GPU-bound streams").
+        wait_util_min: 512,
+        wait_hint_ms: 20,
+        // Measured on J700 (commit "drm/asahi: g17: drop the completion thread's frequency
+        // boost while the GPU is the bottleneck"): heavy render/compute rows 1.7-3.3% faster,
+        // 0.4-0.5 W less; 512 left idle.wake 5% slower after a pause and 0 cost one
+        // completion per 250 ms on single-submit heavy compute.
+        gpu_bound_rx_util_min: Some(256),
+    };
+
+    /// The M5 policy (M5 protocol firmware, J714/J716C/J775D/J813).
+    pub(crate) const M5: Self = Self {
+        // The full refill floor, carried from the M5 bring-up (commit "drm/asahi: g17: M5:
+        // submit compute on M5 queues").
+        floor_percent: 100,
+        // Above the M5 M-core capacity (794) and below P-core capacity (1024),
+        // so util_fits_cpu() (which compares uclamp_min directly against
+        // capacity_orig_thermal) wakes unpinned GPU fence waiters on P-cores
+        // rather than M-cores (verified on J716c M5 Max).
+        wait_util_min: 896,
+        // The receive thread keeps its default: on the M5 Ultra (J775D) completions handled
+        // at a lowered clock were slow (commit "drm/asahi: g17: M5: Fix M5 GPU completions
+        // being handled at a lowered CPU clock").
+        gpu_bound_rx_util_min: None,
+        ..Self::DEFAULT
+    };
+}
+
 struct Detector {
+    /// [`MAX_REFILL_PER_SEC`] in counter ticks; 0 (no counter rate) never detects a refill.
+    max_refill_ticks: u64,
+    /// The busy sum of [`EWMA_WINDOW`] passes of [`TURNAROUND_MAX_PASS_PER_SEC`], in counter
+    /// ticks.
+    turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
+    /// Each context's latest pass end, by context id modulo [`CONTEXT_TRACKS`]. Two contexts
+    /// sharing a slot fall back to the GPU-wide `last_end`; they never cause a boost.
+    context_end: [AtomicU64; CONTEXT_TRACKS],
+    /// Until when passes of distinct contexts count as concurrent.
+    overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
     streak: AtomicU32,
@@ -63,9 +147,13 @@ struct Detector {
 }
 
 impl Detector {
-    const fn new() -> Self {
+    const fn new(counter_hz: u64) -> Self {
         Self {
+            max_refill_ticks: counter_hz / MAX_REFILL_PER_SEC,
+            turnaround_busy_sum_ticks: counter_hz / TURNAROUND_MAX_PASS_PER_SEC * EWMA_WINDOW,
             last_end: AtomicU64::new(0),
+            context_end: [const { AtomicU64::new(0) }; CONTEXT_TRACKS],
+            overlap_until: AtomicU64::new(0),
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             streak: AtomicU32::new(0),
@@ -80,33 +168,62 @@ impl Detector {
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
         let mut next = 0;
         let _ = sum.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-            next = value - value / 8 + add;
+            next = value - value / EWMA_WINDOW + add;
             Some(next)
         });
         next
     }
 
-    fn note(&self, start: u64, end: u64, now: u64) {
+    fn note(&self, context: u32, start: u64, end: u64, now: u64) {
         if start == 0 || end <= start {
             return;
         }
-        let previous = self.last_end.fetch_max(end, Ordering::AcqRel);
-        let (idle, busy, paced) = if previous == 0 {
-            (0, end - start, true)
-        } else if start >= previous {
-            let gap = start - previous;
-            if gap < MAX_REFILL_TICKS {
-                (gap, end - start, false)
-            } else {
-                (0, end - start, true)
-            }
-        } else if end > previous {
-            (0, end - previous, false)
+        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        let ctx_prev = self.context_end[(context as usize) % CONTEXT_TRACKS]
+            .fetch_max(end, Ordering::AcqRel);
+        let paced = global_prev == 0
+            || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let pass = end - start;
+        let overlap = if global_prev > ctx_prev && start < global_prev {
+            end.min(global_prev) - start
         } else {
-            (0, 0, false)
+            0
         };
-        let idle_sum = Self::decay_add(&self.idle, idle);
-        let busy_sum = Self::decay_add(&self.busy, busy);
+        if overlap.saturating_mul(OVERLAP_CONCURRENT_DIV) >= pass {
+            self.overlap_until.store(now + LINGER_NS, Ordering::Release);
+        }
+        let prev = if start < global_prev && now < self.overlap_until.load(Ordering::Acquire) {
+            ctx_prev
+        } else {
+            global_prev
+        };
+        let (idle, busy) = if prev == 0 {
+            (0, pass)
+        } else if start >= prev {
+            let gap = start - prev;
+            if gap < self.max_refill_ticks {
+                (gap, pass)
+            } else {
+                (0, pass)
+            }
+        } else if end > prev {
+            (0, end - prev)
+        } else {
+            (0, 0)
+        };
+        // A pass that ends before the last end already noted adds no busy time: leave the sums
+        // as they are instead of decaying them.
+        let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
+            (
+                self.idle.load(Ordering::Acquire),
+                self.busy.load(Ordering::Acquire),
+            )
+        } else {
+            (
+                Self::decay_add(&self.idle, idle),
+                Self::decay_add(&self.busy, busy),
+            )
+        };
         let streak = if paced {
             self.streak.store(0, Ordering::Release);
             0
@@ -125,7 +242,15 @@ impl Detector {
         if streak < STREAK_ON {
             return;
         }
-        if idle_sum.saturating_mul(4) >= busy_sum {
+        let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
+        let turnaround_div = if self.active.load(Ordering::Acquire) {
+            TURNAROUND_HOLD_DIV
+        } else {
+            TURNAROUND_ENTER_DIV
+        };
+        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+            && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        if refill_bound || turnaround_exposed {
             self.until.store(now + LINGER_NS, Ordering::Release);
             if !self.active.swap(true, Ordering::AcqRel) {
                 self.pending.store(true, Ordering::Release);
@@ -152,7 +277,7 @@ struct Requests {
     policies: [*mut bindings::cpufreq_policy; MAX_POLICIES],
     maxima: [u32; MAX_POLICIES],
     applied: [u32; MAX_POLICIES],
-    /// Full CPU capacity for M5 refill pressure; other profiles retain their floor.
+    /// [`Policy::floor_percent`].
     floor_percent: u64,
 }
 
@@ -163,13 +288,13 @@ unsafe impl Send for Requests {}
 
 #[cfg(CONFIG_CPU_FREQ)]
 impl Requests {
-    fn new(m5: bool) -> Self {
+    fn new(floor_percent: u64) -> Self {
         Self {
             requests: Opaque::zeroed(),
             policies: [ptr::null_mut(); MAX_POLICIES],
             maxima: [0; MAX_POLICIES],
             applied: [0; MAX_POLICIES],
-            floor_percent: if m5 { 100 } else { FLOOR_PERCENT },
+            floor_percent,
         }
     }
 
@@ -301,6 +426,9 @@ unsafe impl Sync for PolicyNotifier {}
 
 #[pin_data(PinnedDrop)]
 pub(crate) struct Feed {
+    policy: &'static Policy,
+    /// The rate of the firmware command timestamps, in Hz; 0 if unknown.
+    counter_hz: u64,
     detector: Detector,
     /// Every command's execution per client, for the performance effort
     /// ([`super::power::BusyRuns`]).
@@ -318,15 +446,16 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
-    pub(crate) fn new(m5: bool) -> Result<Arc<Self>> {
-        #[cfg(not(CONFIG_CPU_FREQ))]
-        let _ = m5;
+    /// `counter_hz` is the rate of the firmware command timestamps passed to [`Feed::note_pass`].
+    pub(crate) fn new(policy: &'static Policy, counter_hz: u64) -> Result<Arc<Self>> {
         let feed = Arc::pin_init(
             pin_init!(Self {
-                detector: Detector::new(),
+                policy,
+                detector: Detector::new(counter_hz),
+                counter_hz,
                 runs <- new_spinlock!(super::power::BusyRuns::new(), "G17 busy runs"),
                 #[cfg(CONFIG_CPU_FREQ)]
-                requests <- new_mutex!(Requests::new(m5), "G17 CPU feed"),
+                requests <- new_mutex!(Requests::new(policy.floor_percent), "G17 CPU feed"),
                 #[cfg(CONFIG_CPU_FREQ)]
                 notifier <- pin_init!(PolicyNotifier {
                     block: Opaque::new(bindings::notifier_block {
@@ -447,11 +576,12 @@ impl Feed {
         Monotonic::ktime_get() as u64
     }
 
-    /// Firmware execution intervals in the device's 24 MHz timestamp domain.
+    /// Firmware execution intervals in system counter ticks, of the pass `context` (its context
+    /// id) submitted.
     /// Missing, unexecuted and wrapped intervals must not affect the detector.
-    pub(crate) fn note_pass(&self, start: u64, end: u64) {
+    pub(crate) fn note_pass(&self, context: u32, start: u64, end: u64) {
         if cfg!(CONFIG_CPU_FREQ) {
-            self.detector.note(start, end, Self::now());
+            self.detector.note(context, start, end, Self::now());
         }
     }
 
@@ -459,17 +589,22 @@ impl Feed {
     /// timestamp domain, for the performance effort's busy runs. A gap of the firmware's idle
     /// power-off delay between the client's commands ends its run.
     pub(crate) fn note_work(&self, client: u32, start: u64, end: u64) {
-        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (CLOCK_HZ / 1000);
+        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (self.counter_hz / 1000);
         self.runs.lock().note(client, start, end, idle_ticks);
     }
 
     /// Whether a client that is still running has kept the GPU running without going idle for
     /// longer than the effort is held after work stops ([`super::power::BusyRuns`]).
+    /// Without a counter rate no run is ever long enough.
     pub(crate) fn busy_run(&self) -> bool {
-        let hold_ticks = super::power::IDLE_HOLD_NS * CLOCK_HZ / 1_000_000_000;
-        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (CLOCK_HZ / 1000);
+        let hz = self.counter_hz;
+        if hz == 0 {
+            return false;
+        }
+        let hold_ticks = super::power::IDLE_HOLD_NS * hz / 1_000_000_000;
+        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (hz / 1000);
         // SAFETY: Reads the system counter; plain value in and out.
-        let now = unsafe { asahi_g17_firmware_clock(CLOCK_HZ) };
+        let now = unsafe { asahi_g17_firmware_clock(hz) };
         self.runs.lock().bound(now, hold_ticks, idle_ticks)
     }
 
@@ -481,6 +616,12 @@ impl Feed {
     /// Whether the GPU itself is the bottleneck: passes follow each other with refill gaps
     /// under a quarter of their busy time, and the feed does not see host-refill-bound work.
     /// Lingers like streaming, so a pause of more than a few milliseconds ends it.
+    /// The receive thread's minimum utilization while [`Feed::gpu_bound`], if this generation
+    /// sets one.
+    pub(crate) fn gpu_bound_rx_util_min(&self) -> Option<u32> {
+        self.policy.gpu_bound_rx_util_min
+    }
+
     pub(crate) fn gpu_bound(&self) -> bool {
         if !cfg!(CONFIG_CPU_FREQ) {
             return false;
@@ -539,7 +680,7 @@ impl Feed {
         if (self.detector.wanted(now) && self.applied.load(Ordering::Relaxed))
             || self.detector.bound(now)
         {
-            Some((WAIT_UTIL_MIN, WAIT_HINT_MS))
+            Some((self.policy.wait_util_min, self.policy.wait_hint_ms))
         } else {
             None
         }
@@ -584,12 +725,16 @@ impl PinnedDrop for Feed {
 mod detector_tests {
     use super::*;
 
+    /// The 24 MHz system counter of the Apple SoCs.
+    const CLOCK_HZ: u64 = 24_000_000;
+    const MAX_REFILL_TICKS: u64 = CLOCK_HZ / MAX_REFILL_PER_SEC;
+
     /// Notes `passes` passes of `busy` ticks, each `gap` ticks after the previous, 1 ms apart.
     fn run(detector: &Detector, passes: u64, busy: u64, gap: u64) -> u64 {
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..passes {
-            detector.note(start, start + busy, now);
+            detector.note(0, start, start + busy, now);
             start += busy + gap;
             now += 1_000_000;
         }
@@ -598,7 +743,7 @@ mod detector_tests {
 
     #[test]
     fn back_to_back_long_passes_are_gpu_bound() {
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         // 2 ms passes with 40 us refill gaps, as a deep heavy queue or a heavy row at depth 1.
         let now = run(&detector, 16, CLOCK_HZ / 500, CLOCK_HZ / 25_000);
         assert!(detector.bound(now));
@@ -610,7 +755,7 @@ mod detector_tests {
 
     #[test]
     fn gpu_bound_long_pass_lingers_for_full_frame() {
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         // 8 ms GPU passes with 1.7 ms host gaps stay GPU-bound without requesting a CPU floor,
         // and linger across a 16 ms frame until the 20 ms boundary.
         let busy = CLOCK_HZ / 125;
@@ -619,7 +764,7 @@ mod detector_tests {
         let mut start = 1000;
         let mut now = 1_000_000;
         for _ in 0..16 {
-            detector.note(start, start + busy, now);
+            detector.note(0, start, start + busy, now);
             start += busy + gap;
             now += step_ns;
         }
@@ -633,7 +778,7 @@ mod detector_tests {
 
     #[test]
     fn refill_gaps_stream_instead() {
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         // 20 us passes with 60 us refill gaps: bound by host refills.
         let now = run(&detector, 16, CLOCK_HZ / 50_000, CLOCK_HZ / 16_667);
         assert!(detector.wanted(now));
@@ -642,17 +787,147 @@ mod detector_tests {
 
     #[test]
     fn paced_or_short_runs_are_neither() {
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         // Each pass starts after a pause of at least the refill limit.
         let now = run(&detector, 16, CLOCK_HZ / 500, MAX_REFILL_TICKS);
         assert!(!detector.bound(now) && !detector.wanted(now));
         // 60 Hz paced frames (16.6 ms gap) keep resetting the streak.
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         let now = run(&detector, 16, CLOCK_HZ / 500, CLOCK_HZ * 166 / 10_000);
         assert!(!detector.bound(now) && !detector.wanted(now));
         // Fewer back-to-back passes than the streak needs.
-        let detector = Detector::new();
+        let detector = Detector::new(CLOCK_HZ);
         let now = run(&detector, u64::from(STREAK_ON) - 1, CLOCK_HZ / 500, 0);
         assert!(!detector.bound(now) && !detector.wanted(now));
+    }
+
+    #[test]
+    fn medium_depth1_turnaround_requests_and_holds_floor() {
+        let detector = Detector::new(CLOCK_HZ);
+        // Unboosted 1.35 ms pass with 195 us host refill gap (~14.4% >= 1/16).
+        let busy = CLOCK_HZ * 1350 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 195 / 1_000_000;
+        let gap_boosted = CLOCK_HZ * 78 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            detector.note(1, start, start + busy, now);
+            start += busy + gap_unboosted;
+            now += 1_550_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+        // Once boosted, the refill gap shrinks to 78 us (~5.8%) and must hold.
+        for _ in 0..32 {
+            detector.note(1, start, start + busy, now);
+            start += busy + gap_boosted;
+            now += 1_430_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn staggered_two_queue_depth1_holds_floor_without_masking() {
+        let detector = Detector::new(CLOCK_HZ);
+        let busy = CLOCK_HZ * 2280 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 165 / 1_000_000;
+        let gap_boosted = CLOCK_HZ * 72 / 1_000_000;
+        let stagger = CLOCK_HZ * 180 / 1_000_000;
+        let mut s0 = 1000;
+        let mut s1 = s0 + stagger;
+        let mut now = 1_000_000;
+        // Two depth-1 queues staggered by 180 us: GPU-wide gap is 0, but each
+        // queue has a 165 us unboosted -> 72 us boosted host refill gap.
+        for _ in 0..12 {
+            detector.note(3, s0, s0 + busy, now);
+            detector.note(4, s1, s1 + busy, now + 180_000);
+            s0 += busy + gap_unboosted;
+            s1 += busy + gap_unboosted;
+            now += 2_450_000;
+        }
+        assert!(detector.wanted(now));
+        for _ in 0..40 {
+            detector.note(3, s0, s0 + busy, now);
+            detector.note(4, s1, s1 + busy, now + 180_000);
+            s0 += busy + gap_boosted;
+            s1 += busy + gap_boosted;
+            now += 2_350_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn pipelined_stream_drops_turnaround_floor_cleanly() {
+        let detector = Detector::new(CLOCK_HZ);
+        let busy = CLOCK_HZ * 1150 / 1_000_000;
+        let gap_unboosted = CLOCK_HZ * 180 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            detector.note(2, start, start + busy, now);
+            start += busy + gap_unboosted;
+            now += 1_330_000;
+        }
+        assert!(detector.wanted(now));
+        // Transition to zero-gap pipelined submissions: idle_sum decays below
+        // the hold threshold and the floor expires after LINGER_NS.
+        for _ in 0..48 {
+            detector.note(2, start, start + busy, now);
+            start += busy;
+            now += 1_150_000;
+        }
+        assert!(detector.bound(now));
+        assert!(!detector.wanted(now));
+    }
+
+    #[test]
+    fn alternating_multi_queue_back_to_back_stays_gpu_bound() {
+        for &(contexts, pass_us) in &[
+            (2u32, 1000u64),
+            (2, 400),
+            (3, 500),
+            (2, 1900),
+            (2, 2100),
+        ] {
+            let detector = Detector::new(CLOCK_HZ);
+            let pass = CLOCK_HZ * pass_us / 1_000_000;
+            let (mut start, mut now) = (1000u64, 1_000_000u64);
+            for _ in 0..32 {
+                for c in 0..contexts {
+                    detector.note(c + 1, start, start + pass, now);
+                    start += pass;
+                    now += pass_us * 1000;
+                }
+            }
+            assert!(detector.bound(now));
+            assert!(!detector.wanted(now));
+        }
+    }
+
+    #[test]
+    fn turnaround_thresholds_follow_the_counter_rate() {
+        // The medium depth-1 stream above, counted at 1 GHz, still engages and holds the floor:
+        // the turnaround cap is a time, not a tick count.
+        const HZ: u64 = 1_000_000_000;
+        let detector = Detector::new(HZ);
+        let busy = HZ * 1350 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for gap_us in Iterator::chain([195; 16].into_iter(), [78; 32]) {
+            detector.note(1, start, start + busy, now);
+            start += busy + HZ * gap_us / 1_000_000;
+            now += 1_350_000 + gap_us * 1000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn m5_wait_util_min_exceeds_m_core_capacity() {
+        assert_eq!(Policy::M5.wait_util_min, 896);
+        assert!(Policy::M5.wait_util_min > 794);
+        assert!(Policy::M5.wait_util_min < 1024);
     }
 }

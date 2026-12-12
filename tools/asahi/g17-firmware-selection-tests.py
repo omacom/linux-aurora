@@ -33,6 +33,8 @@ macro_rules! dev_err { ($dev:expr, $($t:tt)*) => { { let _ = format!($($t)*); } 
 struct AsahiDrmDevice {
     version: Option<[u32; 3]>,
     image: u32,
+    // Whether the boot loader described a fw-text region (older loaders give none).
+    fw_text: bool,
     checked: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
 }
 struct CoreLayout {
@@ -76,12 +78,22 @@ mod fw {
             pub variant: &'static Variant,
             pub config: Option<&'static crate::Config>,
         }
-        pub enum Firmware { Fixed(&'static Variant), Identified(&'static [Build]) }
+        pub enum Firmware {
+            Fixed(&'static Variant),
+            Identified(&'static [Build]),
+            IdentifiedOrUnmeasured { builds: &'static [Build], unmeasured: &'static Build },
+        }
     }
+}
+thread_local! {
+    // The release /chosen names for this boot.
+    static CHOSEN: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
 }
 struct Gpu;
 impl Gpu {
     fn os_firmware_version(dev: &AsahiDrmDevice) -> Option<[u32; 3]> { dev.version }
+    fn fw_text_described(dev: &AsahiDrmDevice) -> bool { dev.fw_text }
+    fn chosen_os_version() -> Option<[u32; 3]> { CHOSEN.with(|c| c.get()) }
     fn measure_text(dev: &AsahiDrmDevice) -> Result<fwid::Measured> {
         Ok(fwid::Measured { image: dev.image, checked: dev.checked.clone() })
     }
@@ -111,7 +123,11 @@ static SHARED: [fw::variant::Build; 3] = [
 ];
 const CORES: (u32, u32) = (4, 40);
 fn device(version: Option<[u32; 3]>, image: u32) -> AsahiDrmDevice {
-    AsahiDrmDevice { version, image, checked: Default::default() }
+    AsahiDrmDevice { version, image, fw_text: true, checked: Default::default() }
+}
+fn old_loader(version: Option<[u32; 3]>, image: u32, chosen: Option<[u32; 3]>) -> AsahiDrmDevice {
+    CHOSEN.with(|c| c.set(chosen));
+    AsahiDrmDevice { fw_text: false, ..device(version, image) }
 }
 fn main() {
     use fw::variant::Firmware;
@@ -149,8 +165,31 @@ fn main() {
         Gpu::firmware_variant(&dev, &Firmware::Identified(&SHARED), (4, 32)).unwrap();
     assert_eq!(variant.0, 1);
     assert!(config.is_none(), "the core layout does not change which image is admitted");
+    // T8140: only the 26.6.2 build may run unmeasured, and only on a loader that gives no
+    // fw-text region at that release (from the GPU node, else /chosen).
+    let either = Firmware::IdentifiedOrUnmeasured { builds: &BUILDS, unmeasured: &BUILDS[0] };
+    for (version, chosen) in [(None, Some([26,6,2])), (Some([26,6,2]), None), (Some([26,6,2]), Some([27,2,0]))] {
+        let dev = old_loader(version, 9, chosen);
+        let (variant, config) = Gpu::firmware_variant(&dev, &either, CORES).unwrap();
+        assert_eq!((variant.0, config.map(|c| c.id)), (1, None));
+        assert!(dev.checked.borrow().is_empty(), "nothing to measure without a fw-text region");
+    }
+    for chosen in [None, Some([27,2,0])] {
+        let dev = old_loader(None, 9, chosen);
+        assert!(Gpu::firmware_variant(&dev, &either, CORES).is_err(), "another release is measured");
+        assert_eq!(*dev.checked.borrow(), [1,2]);
+    }
+    let dev = old_loader(None, 2, Some([27,0,0]));
+    assert_eq!(Gpu::firmware_variant(&dev, &either, CORES).unwrap().0.0, 2);
+    let dev = device(Some([26,6,2]), 9);
+    assert!(Gpu::firmware_variant(&dev, &either, CORES).is_err(), "a described region is always measured");
+    let dev = old_loader(Some([26,6,2]), 9, None);
+    assert!(Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).is_err(),
+            "builds without an unmeasured entry always measure");
+    CHOSEN.with(|c| c.set(None));
     println!("PASS G17 selection: exact image required, OS hint optional, build configuration \
-              follows the image and the probed core layout, fixed Neo unchanged");
+              follows the image and the probed core layout, fixed Neo unchanged, T8140 26.6.2 \
+              unmeasured only without a fw-text region");
 }
 '''
 

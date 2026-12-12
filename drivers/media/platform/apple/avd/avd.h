@@ -18,6 +18,7 @@
 #include <linux/firmware.h>
 #include <linux/iommu.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
 
 #include "avd-pm.h"
 #include <linux/workqueue.h>
@@ -153,8 +154,21 @@ struct avd_decoded_buffer {
 	bool grey_chroma_10bit;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
+	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
+	unsigned int pins;
+	/* Changes whenever the buffer loses its memory, under avd_ctx.ref_lock */
+	u32 gen;
+	/*
+	 * The picture this buffer holds, found by avd_find_ref() while
+	 * published, under avd_ctx.ref_lock. ref_node is on avd_ctx.refs only
+	 * while published is set.
+	 */
+	bool published;
+	u64 ref_ts;
+	struct list_head ref_node;
 
 	union {
+		bool h264_intra;
 		struct avd_vp9_decoded_buffer_info vp9;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;
@@ -167,8 +181,19 @@ vb2_to_avd_decoded_buf(struct vb2_buffer *buf)
 	return container_of(buf, struct avd_decoded_buffer, base.vb.vb2_buf);
 }
 
+struct vb2_buffer *avd_find_ref_gen(struct avd_ctx *ctx, u64 timestamp,
+				    u32 *gen);
+struct vb2_buffer *avd_find_ref(struct avd_ctx *ctx, u64 timestamp);
+void avd_ref_publish(struct avd_ctx *ctx, struct avd_decoded_buffer *buf,
+		     u64 timestamp);
+void avd_ref_forget(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+void avd_ref_withdraw(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+void avd_ref_withdraw_all(struct avd_ctx *ctx);
+u32 avd_ref_buf_gen(struct avd_ctx *ctx, struct avd_decoded_buffer *buf);
+bool avd_dst_reuse_waits(struct avd_ctx *ctx, struct vb2_v4l2_buffer *vbuf);
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp);
+void avd_frame_put_refs(struct avd_frame *f);
 
 struct avd_coded_fmt_ops {
 	void (*adjust_decoded_fmt)(struct avd_ctx *ctx,
@@ -178,6 +203,20 @@ struct avd_coded_fmt_ops {
 	unsigned int (*pp_kicks)(struct avd_ctx *ctx);
 	int (*start)(struct avd_ctx *ctx);
 	void (*stop)(struct avd_ctx *ctx);
+	/* CAPTURE stopped, queue_mutex held: drop an unfinished held picture. */
+	void (*cap_stop)(struct avd_ctx *ctx);
+	/*
+	 * FLUSH without OUTPUT, queue_mutex held: m2m is about to return the
+	 * held @dst. True when @dst holds no decoded picture; the codec has
+	 * dropped that picture and the buffer is returned as ERROR.
+	 */
+	bool (*flush_held)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst);
+	/*
+	 * queue_mutex held: true when the codec orders the next picture's writes
+	 * to @dst after the frames in flight that still read it as a reference.
+	 */
+	bool (*dst_reuse_ordered)(struct avd_ctx *ctx,
+				  const struct avd_decoded_buffer *dst);
 	int (*run)(struct avd_ctx *ctx);
 	void (*done)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,
@@ -239,6 +278,12 @@ struct avd_variant {
 	u32 submit_queue_max_offset;
 	u32 submit_queue_status_offset;
 	unsigned int quirks;
+	/*
+	 * The Interchange (AX12, AX03) tile and metadata sizes in fill_ix_comp()
+	 * were measured on this decoder. Other decoders do not offer the formats
+	 * until a capture there confirms the layout.
+	 */
+	bool interchange;
 };
 
 struct avd_dev {
@@ -262,6 +307,8 @@ struct avd_dev {
 	struct dev_pm_domain_list *pd_list;
 
 	struct mutex vdev_lock;
+	/* Set under both req_queue_mutex and vdev_lock after registration. */
+	bool ready;
 
 	/* queue_lock protects slot state/tag and job_ready observations. */
 	spinlock_t queue_lock;
@@ -373,6 +420,14 @@ struct avd_ctx {
 	dma_addr_t job_fifo;
 	struct avd_job job;
 	struct avd_buf inst;
+	/* Size of every VP to PP FIFO of this stream, set at STREAMON. */
+	u32 fifo_size;
+
+	/* Reference pins of the CAPTURE buffers, see avd_find_ref(). */
+	spinlock_t ref_lock;
+	wait_queue_head_t ref_wait;
+	/* Published CAPTURE pictures, under ref_lock */
+	struct list_head refs;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
@@ -421,6 +476,12 @@ struct v4l2_ctrl_av1_tile_group_entry *
 avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries);
 int avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame,
 			     u32 width, u32 height);
+int avd_av1_check_tile_info(struct device *dev,
+			    const struct v4l2_ctrl_av1_sequence *seq,
+			    const struct v4l2_ctrl_av1_frame *frame);
+int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
+				 dma_addr_t *color, dma_addr_t *probs_out,
+				 dma_addr_t *seg);
 int avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_h264_sps *sps);
 int avd_h264_validate_sps(struct avd_ctx *ctx,
@@ -438,6 +499,24 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+u32 avd_vp9_seg_map_size(u32 width, u32 height);
+int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs);
+int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
+					    bool *seg_reset_preserved,
+					    bool *done_updates_last);
+int avd_vp9_kunit_bad_tiles_preserves_state(int *run_ret,
+					    bool *fctx_preserved,
+					    bool *seg_preserved);
+bool avd_vp9_ref_scale_valid(u32 ref_w, u32 ref_h, u32 dst_w, u32 dst_h);
+int avd_vp9_kunit_bad_ref_preserves_state(u32 ref_w, u32 ref_h,
+					  u32 dst_w, u32 dst_h,
+					  int *run_ret,
+					  bool *fctx_preserved,
+					  bool *seg_preserved);
+const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
+							 u32 fourcc);
+enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,
+					const struct avd_coded_fmt_desc *desc);
 #endif
 
 extern const struct avd_coded_fmt_ops avd_h264_fmt_ops;
@@ -460,6 +539,18 @@ static inline u32 fmt_width(struct avd_ctx *ctx)
 
 void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt,
 		u32 width, u32 height);
+void fill_ix_comp(struct avd_comp *comp, u32 depth, u32 width, u32 height);
+
+static inline bool avd_fmt_is_interchange(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_APPLE_AX12 ||
+	       fourcc == V4L2_PIX_FMT_APPLE_AX03;
+}
+
+/* Luma tile size of an Interchange image, in pixels. */
+#define AVD_IX_TILE	32
+
+int avd_check_ix_grid(struct avd_ctx *ctx, u32 width, u32 height);
 
 static inline struct avd_ctx *file_to_ctx(struct file *filp)
 {

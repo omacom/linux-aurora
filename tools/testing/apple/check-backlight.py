@@ -87,7 +87,7 @@ static const int dcp_backlight_ops;
 static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp->panel; }
 static void schedule_work(int *work) { (void)work;schedule_count++; }
 static void iomfb_backlight_kick(struct apple_dcp *dcp) { (void)dcp; }
-static void iomfb_scanout_complete_h17p(struct apple_dcp *dcp) { (void)dcp;retire_count++; }
+static void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown) { (void)shown; (void)dcp;retire_count++; }
 static u32 calculate_dac(struct apple_dcp *dcp,u32 nits) { (void)dcp;dac_count++;return nits; }
 static struct backlight_device *devm_backlight_device_register(struct device *dev,const char *name,
     struct device *parent,struct apple_dcp *dcp,const int *ops,const struct backlight_properties *props) {
@@ -196,7 +196,7 @@ int main(int argc,char **argv) {
     assert(transaction.backlight_reserved);
     assert(!dcp_backlight_complete(&dcp,transaction.backlight.sequence+1,true));
     assert(dcp_bl_request(&dcp.backlight.state,140,false,false)==0);
-    assert(!iomfb_present_complete_h17p(&dcp));
+    assert(!iomfb_present_complete_h17p(&dcp, true));
     assert(dcp.backlight.state.actual==400 && dcp.backlight.state.dirty && !retire_count);
     assert(dcp.iomfb.opaque_x_state==IOMFB_OPAQUE_X_WAITING);
     assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
@@ -204,29 +204,29 @@ int main(int argc,char **argv) {
     iomfb_present_failed_h17p(&dcp);
     assert(dcp.backlight.state.actual==400 && dcp.backlight.state.dirty);
     assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
-    assert(!iomfb_present_complete_h17p(&dcp));
+    assert(!iomfb_present_complete_h17p(&dcp, true));
     assert(dcp.backlight.state.actual==140 && !retire_count);
     for(int i=0;i<20;i++) {
         assert(dcp_bl_dpms(&dcp.backlight.state,false)==0);
         assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
         assert(level(&wire)==0 && wire.swap[0x354]==1);
-        assert(!iomfb_present_complete_h17p(&dcp));
+        assert(!iomfb_present_complete_h17p(&dcp, true));
         assert(dcp.backlight.state.actual==0 && dcp.backlight.state.target==140);
         assert(dcp_bl_dpms(&dcp.backlight.state,true)==0);
         assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
         assert(level(&wire)==140);
-        assert(!iomfb_present_complete_h17p(&dcp));
+        assert(!iomfb_present_complete_h17p(&dcp, true));
     }
     assert(!retire_count);
     assert(dcp_bl_dpms(&dcp.backlight.state,false)==0);
     assert(dcp_bl_request(&dcp.backlight.state,400,false,false)==0);
     assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
     assert(level(&wire)==0 && dcp.backlight.state.target==400);
-    assert(!iomfb_present_complete_h17p(&dcp));
+    assert(!iomfb_present_complete_h17p(&dcp, true));
     assert(dcp_bl_dpms(&dcp.backlight.state,true)==0);
     assert(iomfb_apply_backlight_h17p(&dcp,&request,&wire));
     assert(level(&wire)==400);
-    assert(!iomfb_present_complete_h17p(&dcp));
+    assert(!iomfb_present_complete_h17p(&dcp, true));
     assert(dcp_bl_request(&dcp.backlight.state,36,false,false)==0);
     memset(request.surf_null,1,sizeof(request.surf_null));
     memset(&wire,0xa5,sizeof(wire));
@@ -245,7 +245,7 @@ int main(int argc,char **argv) {
     transaction = (struct iomfb_transaction){.brightness_only=false};
     dcp.iomfb.active = &transaction;
     dcp.iomfb.opaque_x_state = IOMFB_OPAQUE_X_WAITING;
-    assert(iomfb_present_complete_h17p(&dcp));
+    assert(iomfb_present_complete_h17p(&dcp, true));
     assert(dcp.iomfb.opaque_x_state == IOMFB_OPAQUE_X_NEEDED);
 
     puts("Actual takeover/registration/reservation/accepted completion/rejection/20 DPMS cycles passed");

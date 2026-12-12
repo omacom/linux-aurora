@@ -19,7 +19,6 @@
 		interrupts = <AIC_IRQ 861 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_msr>;
-		status = "disabled";
 	};
 
 	dart_jpeg0: iommu@299004000 {
@@ -49,7 +48,7 @@
 		interrupts = <AIC_IRQ 807 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ave1: iommu@2cd040000 {
@@ -59,20 +58,19 @@
 		interrupts = <AIC_IRQ 807 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_venc_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ave2: iommu@2cd020000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xcd020000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc_sys>;
+		status = "disabled";
 	};
 
 	dart_ave3: filter@2cd044000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x2 0xcd044000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_apr0: iommu@30d028000 {
@@ -82,7 +80,6 @@
 		interrupts = <AIC_IRQ 971 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	dart_apr1: iommu@30d02c000 {
@@ -92,66 +89,61 @@
 		interrupts = <AIC_IRQ 971 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
 	};
 
 	dart_aop_companion1: filter@37481c000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x3 0x7481c000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_mtp_companion1: filter@37a80c000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x3 0x7a80c000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_disp0_companion1: iommu@28d300000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x8d300000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_disp_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext0_companion1: iommu@2d1300000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xd1300000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_dispext0_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@2d5300000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xd5300000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_dispext1_cpu>;
+		status = "disabled";
 	};
 
 	dart_isp_companion3: iommu@2ca4b0000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xca4b0000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp_companion4: iommu@2ca4b8000 {
 		compatible = "apple,t6030-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xca4b8000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp_companion5: filter@2ca4ac000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x2 0xca4ac000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_ane_companion3: filter@309804000 {
 		compatible = "apple,t6030-dapf", "apple,dapf";
 		reg = <0x3 0x09804000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	apcie1_piodma: dma-controller@595010000 {
@@ -165,6 +157,7 @@
 		status = "disabled";
 	};
 
+	/* Keep disabled: internal PCIe PIODMA stalls under ASPM L1.2 (#3345). */
 	apcie0_piodma: dma-controller@594010000 {
 		compatible = "apple,t6030-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x94010000 0x0 0x4000>,
@@ -176,24 +169,11 @@
 		status = "disabled";
 	};
 
-	apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_0_pcie_dart 15>;
-		status = "disabled";
-	};
-
 	atc0_dpin0: displayport@701e50000 {
 		compatible = "apple,t6030-dpin", "apple,dpin";
 		reg = <0x7 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1123 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin1: displayport@701e58000 {
@@ -201,7 +181,6 @@
 		reg = <0x7 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1124 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	apciec1_piodma: dma-controller@b22000000 {
@@ -212,7 +191,7 @@
 		      <0xb 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1136 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec1_dart 15>;
+		iommus = <&usb4_1_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -221,7 +200,6 @@
 		reg = <0xb 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1181 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin1: displayport@b01e58000 {
@@ -229,7 +207,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1182 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	apciec2_piodma: dma-controller@f22000000 {
@@ -240,7 +217,7 @@
 		      <0xf 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1194 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec2_dart 15>;
+		iommus = <&usb4_2_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -249,7 +226,6 @@
 		reg = <0xf 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1239 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin1: displayport@f01e58000 {
@@ -257,17 +233,12 @@
 		reg = <0xf 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1240 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
-	mcc: memory-controller@3503c0000 {
+	mcc: memory-controller@220000000 {
 		compatible = "apple,t6030-mcc", "apple,mcc";
-		reg = <0x3 0x503c0000 0x0 0x20000>,
-		      <0x3 0x50478000 0x0 0x149c>,
-		      <0x3 0x50780000 0x0 0x4000>,
-		      <0x2 0x20000000 0x0 0x2000000>,
+		reg = <0x2 0x20000000 0x0 0x2000000>,
 		      <0x2 0x22000000 0x0 0x2000000>;
-		status = "disabled";
 	};
 
 	error_handler: error-handler@29cc40000 {
@@ -353,7 +324,6 @@
 		             <AIC_IRQ 929 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 922 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 923 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	dwi: dwi@350200000 {
@@ -362,7 +332,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 16 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dwi>;
-		status = "disabled";
 	};
 
 	aes: crypto@28900c000 {
@@ -373,11 +342,38 @@
 		interrupts = <AIC_IRQ 887 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&sio_dart 1>;
-		status = "disabled";
 	};
 
 	event_log_handler: event-log@350700000 {
 		compatible = "apple,t6030-event-log", "apple,soc-event-log";
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380b8>,
+				   <0 0 0x76000>,
+				   <1 1 0x3c240>,
+				   <2 2 0x6c004>,
+				   <3 3 0x78000>,
+				   <4 4 0x3ff0>,
+				   <5 5 0x3ff0>,
+				   <6 6 0x3ff0>,
+				   <7 7 0x3ff0>,
+				   <8 8 0x3ff0>,
+				   <9 9 0xff0>,
+				   <10 10 0x2a00>,
+				   <11 11 0xff0>,
+				   <12 12 0x400c>,
+				   <13 13 0x400c>,
+				   <14 14 0x400c>,
+				   <15 15 0x3040>,
+				   <16 16 0x3040>,
+				   <17 17 0x3040>,
+				   <18 18 0x3fe0>,
+				   <19 19 0x3fe0>,
+				   <20 20 0x3fe0>,
+				   <21 21 0x1bfd0>,
+				   <22 22 0x3fe0>,
+				   <23 23 0xc25c>,
+				   <24 24 0xe00>,
+				   <25 25 0x1800>;
 		reg = <0x3 0x50700000 0x0 0xcc000>,
 		      <0x3 0x64280000 0x0 0x80000>,
 		      <0x3 0x50000000 0x0 0x70000>,
@@ -431,7 +427,6 @@
 		             <AIC_IRQ 716 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 720 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 718 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	rsm: rsm@364325000 {
@@ -468,7 +463,6 @@
 		             <AIC_IRQ 862 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
 		iommus = <&dart_scaler 0>, <&dart_scaler 1>;
-		status = "disabled";
 	};
 
 	jpeg0: jpeg@299000000 {
@@ -509,7 +503,7 @@
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
 		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	apr: video-codec@30d000000 {
@@ -524,7 +518,104 @@
 		power-domains = <&ps_scodec>;
 		resets = <&ps_scodec>;
 		iommus = <&dart_apr0 1>, <&dart_apr1 1>;
+	};
+
+	ane_dart0: iommu@309800000 {
+		compatible = "apple,t6030-dart", "apple,t8110-dart";
+		reg = <0x3 0x09800000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "okay";
+	};
+
+	ane_dart1: iommu@309810000 {
+		compatible = "apple,t6030-dart", "apple,t8110-dart";
+		reg = <0x3 0x09810000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "okay";
+	};
+
+	ane_dart2: iommu@309820000 {
+		compatible = "apple,t6030-dart", "apple,t8110-dart";
+		reg = <0x3 0x09820000 0x0 0x4000>;
+		#iommu-cells = <1>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_ane_sys>;
+		status = "okay";
+	};
+
+	/*
+	 * The ANE's ASC (ADT "iop,ascwrap-v6": engine + 0x1400000, 0x6c000) has
+	 * its mailbox at the ASC + 0x8000, as on the SIO of the same wrapper
+	 * revision. The ADT lists the four mailbox interrupts in the SIO's order.
+	 */
+	ane_mbox: mailbox@309408000 {
+		compatible = "apple,t6030-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x09408000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 558 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 559 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 560 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 561 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_ane_cpu>;
 		status = "disabled";
 	};
 
+	/*
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6030 the way
+	 * it does on T8122; the loader supplies per-boot physical reservations
+	 * and /chosen/apple,ane-cold-boot, while the ASC mailbox stays disabled
+	 * for the AP-direct backend.
+	 */
+	ane: ane@308000000 {
+		compatible = "apple,t6030-ane";
+		reg = <0x3 0x08000000 0x0 0x2000000>,
+		      <0x3 0x50700000 0x0 0x18000>,
+		      <0x3 0x50724000 0x0 0x4000>,
+		      <0x3 0x503c0000 0x0 0x24000>,
+		      <0x2 0x11000000 0x0 0xf74000>,
+		      <0x3 0x642c8000 0x0 0x4000>;
+		reg-names = "engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
+		dma-coherent;
+		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_mpm>,
+				<&ps_ane_td>, <&ps_ane_base>;
+		mboxes = <&ane_mbox>;
+		apple,ane-type = <0xc0>;
+		apple,firmware-preloaded;
+		/* ADT dapf-instance-0: inclusive CPU addresses, in record order. */
+		apple,dapf-ranges = /bits/ 64 <0x350700498 0x35070049b>,
+				    /bits/ 64 <0x35070c000 0x35070c01b>,
+				    /bits/ 64 <0x350726c6c 0x350726c6f>,
+				    /bits/ 64 <0x2c9468000 0x2c9468003>,
+				    /bits/ 64 <0x292468000 0x292468003>;
+		/* Default layout; the loader supplies per-boot physical reservations. */
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
+		status = "okay";
+	};
+};
+
+&usb4_0_pcie_tunnel {
+	apciec0_piodma: dma@722000000 {
+		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
+		reg = <0x7 0x22000000 0x0 0x4000>,
+		      <0x7 0x22004000 0x0 0x4000>,
+		      <0x7 0x22008000 0x0 0x4000>,
+		      <0x7 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&usb4_0_pcie_dart 15>;
+	};
 };

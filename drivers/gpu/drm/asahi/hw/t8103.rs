@@ -7,6 +7,7 @@ use crate::f32;
 use super::*;
 
 pub(crate) const HWCONFIG: super::HwConfig = HwConfig {
+    sleep_restart: false,
     chip_id: 0x8103,
     gpu_gen: GpuGen::G13,
     gpu_variant: GpuVariant::G,
@@ -90,6 +91,12 @@ pub(crate) const HWCONFIG: super::HwConfig = HwConfig {
     ],
     sram_base: None,
     sram_size: None,
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    v27_2: Some(HwConfigV27_2 {
+        registers: REGISTERS_V27_2,
+        writable: WRITABLE_V27_2,
+        active_mccs: None,
+    }),
 };
 
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -112,7 +119,7 @@ const fn reg(
 /// The firmware 27.2 register table for T8103 (G13G). Writable windows outside SGX and the
 /// PMP/PMGR telemetry apertures (slots 2 and 5) are left unmapped.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-pub(crate) const REGISTERS_V27_2: &[RegisterV27_2] = {
+const REGISTERS_V27_2: &[RegisterV27_2] = {
     use RegisterBaseV27_2::{Physical, Sgx};
     &[
         reg(0, Physical(0x23b104000), 0x4000, 0, None), // AIC software interrupt
@@ -134,7 +141,7 @@ pub(crate) const REGISTERS_V27_2: &[RegisterV27_2] = {
 
 /// Slots of the T8103 27.2 register table whose stock mode is read-write (no slot 9 telemetry).
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-pub(crate) const WRITABLE_V27_2: u64 = {
+const WRITABLE_V27_2: u64 = {
     let mut mask = 0u64;
     let mut slot = 0;
     while slot < 60 {

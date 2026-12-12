@@ -35,6 +35,7 @@ select:
           - apple,t8132-mcc
           - apple,t8140-mcc
           - apple,t8142-mcc
+          - apple,t8152-mcc
   required:
     - compatible
 
@@ -94,6 +95,7 @@ allOf:
                 - enum:
                     - apple,t6041-mcc
                     - apple,t8142-mcc
+                    - apple,t8152-mcc
                 - const: apple,t8140-mcc
 
         reg:
@@ -102,6 +104,14 @@ allOf:
             T6050 lists both dies' planes.
           minItems: 1
           maxItems: 64
+
+        "#address-cells":
+          const: 2
+
+        "#size-cells":
+          const: 2
+
+        ranges: true
 
         nonposted-mmio: true
 
@@ -115,6 +125,31 @@ allOf:
             that an enabled simple-framebuffer names as its display is scanning out
             that boot framebuffer, enabled or not, and is waited for until a
             displayed swap of its own has replaced it.
+
+      patternProperties:
+        "^dcs@[0-9a-f]+$":
+          type: object
+          additionalProperties: false
+          description:
+            Optional T8132 per-channel DCS_CTL register windows kept separate
+            from the parent reg array so older kernels still see only the
+            multicast cache apertures.
+          properties:
+            reg:
+              minItems: 1
+              maxItems: 8
+              description:
+                Per-channel DCS_CTL control register words for populated DRAM
+                channels.
+
+            reg-names:
+              minItems: 1
+              maxItems: 8
+              items:
+                pattern: '^dcs[0-7]$'
+
+          required:
+            - reg
 
       required:
         - compatible
@@ -140,5 +175,27 @@ examples:
                   <0x2 0x20080000 0x0 0x4000>,
                   <0x2 0x200c0000 0x0 0x4000>;
             apple,boot-dma-devices = <&display>;
+        };
+    };
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        memory-controller@220000000 {
+            compatible = "apple,t8132-mcc";
+            reg = <0x2 0x20000000 0x0 0x1c1c04>,
+                  <0x2 0x22000000 0x0 0x1c1c04>;
+            #address-cells = <2>;
+            #size-cells = <2>;
+            ranges;
+
+            dcs@220400020 {
+                reg = <0x2 0x20400020 0x0 0x4>,
+                      <0x2 0x20800020 0x0 0x4>,
+                      <0x2 0x22400020 0x0 0x4>,
+                      <0x2 0x22800020 0x0 0x4>;
+                reg-names = "dcs0", "dcs2", "dcs4", "dcs6";
+            };
         };
     };

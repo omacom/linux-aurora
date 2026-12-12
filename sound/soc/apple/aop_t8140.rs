@@ -42,11 +42,13 @@
 //! Copyright (C) 2026 The Aurora Silicon Contributors
 
 use core::{
+    ffi::c_void,
     mem,
     ptr,
     slice, //
 };
 
+use crate::aop_mic as mic;
 use kernel::{
     bindings,
     c_str,
@@ -85,6 +87,7 @@ use kernel::{
         },
         Arc,
         ArcBorrow,
+        Completion,
         Mutex,
         SpinLock, //
     },
@@ -98,7 +101,19 @@ use kernel::{
     }, //
 };
 
+use crate::aop_capture_gate::CaptureGate;
 use crate::aop_lid::MicLid;
+
+unsafe extern "C" {
+    fn apple_aop_lpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_hpai_indicator_set(dev: *mut c_void, on: bool) -> i32;
+    fn apple_aop_lpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+    fn apple_aop_hpai_pcm_owner(dev: *mut c_void, pcm: *mut c_void) -> i32;
+}
+
+/// Marks a capture PCM of the unregistered card as shown by the kernel's
+/// indicator when its microphone's gate is wired (aop-capture-indicator.c).
+type PcmOwner = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 
 const EPIC_SUBTYPE_WRAPPED_CALL: u16 = 0x20;
 const EPIC_SUBTYPE_PRODUCER_REPORT: u16 = 0x20;
@@ -130,18 +145,12 @@ const AUDIO_RET_BUSY: u32 = 0xe00002d5;
 const SPKR_POWER_STATE_PW0: u32 = from_fourcc(b"pw0 ");
 const SPKR_POWER_STATE_PWRD: u32 = from_fourcc(b"pwrd");
 
-/// Leaf power-up attempts with the fabric raised (see `PowerDomain::get`): a
-/// fallback, since the low-power microphone's first report already proves
-/// the fabric up.  Any retry is logged with the attempts it took.
-const PD_GET_RAISED_ATTEMPTS: u32 = 60;
-const PD_GET_RETRY_MS: i64 = 10;
 /// The fabric comes up some tens to hundreds of milliseconds after the
 /// low-power microphone is asked to run (45–200 ms measured at boot); its
-/// first report proves the stream, and so the fabric, is up. Poll for it
+/// first report proves the stream, and so the fabric, is up. Wait for it
 /// before the first leaf request so that request does not time out, and
 /// log, in the PMGR driver.
-const FABRIC_RAISE_POLL_MS: i64 = 5;
-const FABRIC_RAISE_POLLS: u32 = 100;
+const FABRIC_RAISE_TIMEOUT_MS: u32 = 500;
 
 /// The low-power microphone stream: 16 kHz stereo S32 in a 512 KiB ring
 /// reported every 3,200 frames.
@@ -352,40 +361,31 @@ impl PowerDomain {
         Ok(ptr::NonNull::new(pd).map(|dev| PowerDomain { dev, name }))
     }
 
-    /// Takes a runtime-PM reference and waits for the domain to be on.
+    /// Takes a runtime-PM reference on the domain.
     ///
-    /// The firmware brings the audio fabric back asynchronously after the
-    /// service's `pw0 ` request, so the first leaf request under it can miss
-    /// the PMGR driver's poll window with the parent still coming up. A
-    /// failed resume leaves the virtual domain device in the runtime-PM error
-    /// state, where every later request fails with EINVAL; clear that state
-    /// and retry a bounded number of times before giving up.  Returns the
-    /// attempts the domain took.
-    fn get(&self, attempts: u32) -> Result<u32> {
-        let mut rc = 0;
-        for attempt in 0..attempts {
-            // SAFETY: the domain device stays attached for the lifetime of `self`.
-            rc = unsafe { bindings::pm_runtime_get_sync(self.dev.as_ptr()) };
-            if rc >= 0 {
-                return Ok(attempt + 1);
-            }
-            // SAFETY: as above; a failed resume still took the usage count.
-            unsafe { bindings::pm_runtime_put_noidle(self.dev.as_ptr()) };
-            // SAFETY: as above; the device is suspended from runtime PM's point
-            // of view once the failed resume has been undone. Clearing the
-            // error state also lets a later open try again after a final
-            // failure here.
-            unsafe {
-                bindings::__pm_runtime_set_status(
-                    self.dev.as_ptr(),
-                    bindings::rpm_status_RPM_SUSPENDED as u32,
-                )
-            };
-            if Error::from_errno(rc) != ETIMEDOUT || attempt + 1 == attempts {
-                break;
-            }
-            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(PD_GET_RETRY_MS));
+    /// Every caller runs inside [`AopT8140::with_fabric_raised`], after the
+    /// low-power microphone's first report has proven the audio fabric up, so a
+    /// single request suffices. A failed resume leaves the virtual domain
+    /// device in the runtime-PM error state, where every later request fails
+    /// with EINVAL; balance the usage count and clear that state so a later
+    /// open can try again.
+    fn get(&self) -> Result<()> {
+        // SAFETY: the domain device stays attached for the lifetime of `self`.
+        let rc = unsafe { bindings::pm_runtime_get_sync(self.dev.as_ptr()) };
+        if rc >= 0 {
+            return Ok(());
         }
+        // SAFETY: as above; a failed resume still took the usage count.
+        unsafe { bindings::pm_runtime_put_noidle(self.dev.as_ptr()) };
+        // SAFETY: as above; the device is suspended from runtime PM's point
+        // of view once the failed resume has been undone. Clearing the error
+        // state lets a later open try again after a failure here.
+        unsafe {
+            bindings::__pm_runtime_set_status(
+                self.dev.as_ptr(),
+                bindings::rpm_status_RPM_SUSPENDED as u32,
+            )
+        };
         Err(Error::from_errno(rc))
     }
 
@@ -468,6 +468,10 @@ struct SndSocT8140AopData {
     powered: AtomicFlag,
     /// A low-power microphone report arrived since the last run request.
     reported: AtomicFlag,
+    /// Completed by the first report after a run request, see
+    /// [`SndSocT8140AopData::with_fabric_raised`].
+    #[pin]
+    first_report: Completion,
     /// The low-power microphone stream is triggered (set and cleared under
     /// the ALSA stream lock, read by the report path).
     running: AtomicFlag,
@@ -497,6 +501,9 @@ struct SndSocT8140AopData {
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
     hpai_want_run: AtomicFlag,
+    /// The microphones' admission through the display indicator.
+    lpai_gate: CaptureGate,
+    hpai_gate: CaptureGate,
     /// The array's rail (ADT function-input_power_enable), held while its
     /// service runs.
     #[pin]
@@ -734,6 +741,8 @@ impl SndSocT8140AopData {
         let mut run = self.lpai_run.lock();
         if !run.running {
             self.reported.store(false, Relaxed);
+            // A first report of an earlier run that nobody waited for.
+            while self.first_report.try_wait_for_completion() {}
             self.set_power(POWER_STATE_RUN)?;
             run.running = true;
         }
@@ -752,6 +761,16 @@ impl SndSocT8140AopData {
             run.running = false;
         }
         Ok(())
+    }
+
+    /// Retries the `idle` a failed [`Self::lpai_run_put`] left undone,
+    /// returning whether lpai is idle now.
+    fn lpai_idle(&self) -> bool {
+        let mut run = self.lpai_run.lock();
+        if run.running && run.users == 0 && self.set_power(POWER_STATE_IDLE).is_ok() {
+            run.running = false;
+        }
+        !run.running
     }
 
     // ---- the back-end services ----
@@ -797,37 +816,23 @@ impl SndSocT8140AopData {
     /// Runtime-power serializer leaves, parents first.  A leaf that fails to
     /// power up fails the stream; recovering a domain from that state is the
     /// power-domain driver's business, not a consumer's.
-    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>], attempts: u32) -> Result<()> {
+    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
         for (i, slot) in pds.iter().enumerate() {
             let Some(pd) = slot else {
                 dev_err!(self.dev, "{}: power domain not attached\n", name);
                 self.power_down(&pds[..i]);
                 return Err(ENODEV);
             };
-            match pd.get(attempts) {
-                Ok(1) => {}
-                Ok(n) => {
-                    // The fabric was not up after the low-power
-                    // microphone's report: the retry hid a slow fabric.
-                    dev_warn!(
-                        self.dev,
-                        "{}: power domain {} up after {} attempts\n",
-                        name,
-                        pd.name,
-                        n
-                    );
-                }
-                Err(e) => {
-                    dev_err!(
-                        self.dev,
-                        "{}: power domain {} did not power up: {:?}\n",
-                        name,
-                        pd.name,
-                        e
-                    );
-                    self.power_down(&pds[..i]);
-                    return Err(e);
-                }
+            if let Err(e) = pd.get() {
+                dev_err!(
+                    self.dev,
+                    "{}: power domain {} did not power up: {:?}\n",
+                    name,
+                    pd.name,
+                    e
+                );
+                self.power_down(&pds[..i]);
+                return Err(e);
             }
         }
         Ok(())
@@ -864,7 +869,7 @@ impl SndSocT8140AopData {
     /// driver, so always go through the raised path; with the fabric up it
     /// costs one brief low-power microphone run.
     fn power_up_raising(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
-        self.with_fabric_raised(|| self.power_up(name, pds, PD_GET_RAISED_ATTEMPTS))
+        self.with_fabric_raised(|| self.power_up(name, pds))
     }
 
     /// Raise the audio fabric the firmware gated. A service's `pw0 ` request
@@ -875,13 +880,15 @@ impl SndSocT8140AopData {
     /// `runn` around `f`, once its first report has arrived.
     fn with_fabric_raised<R>(&self, f: impl FnOnce() -> Result<R>) -> Result<R> {
         self.lpai_run_get()?;
-        let mut polls = 0;
-        while !self.reported.load(Relaxed) && polls < FABRIC_RAISE_POLLS {
-            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(FABRIC_RAISE_POLL_MS));
-            polls += 1;
-        }
-        if polls == FABRIC_RAISE_POLLS {
-            dev_warn!(self.dev, "lpai: no report while raising the fabric\n");
+        if !self.reported.load(Relaxed) {
+            let timeout = kernel::time::msecs_to_jiffies(FABRIC_RAISE_TIMEOUT_MS);
+            if self.first_report.wait_for_completion_timeout(timeout) {
+                // Hand the report on to a raise waiting beside this one; the
+                // next run request drops it.
+                self.first_report.complete();
+            } else {
+                dev_warn!(self.dev, "lpai: no report while raising the fabric\n");
+            }
         }
         let ret = f();
         if let Err(e) = self.lpai_run_put() {
@@ -979,6 +986,9 @@ impl SndSocT8140AopData {
         if !self.hpai_want_run.load(Relaxed) || self.hpai.running.load(Relaxed) {
             return Ok(());
         }
+        if !self.hpai_gate.admitted() {
+            return Err(EPERM);
+        }
         // As macOS does: the rail, then the stream. A failed start drops it again.
         let supply = Regulator::<regulator::Enabled>::get(&self.dev, c"mic")?;
         self.service_run(&self.hpai)?;
@@ -995,11 +1005,31 @@ impl SndSocT8140AopData {
         unsafe { bindings::flush_work(Work::raw_get(&self.hpai_start_work)) };
     }
 
+    /// `pw0 ` if running.  Unlike [`Self::service_stop`], a failed stop
+    /// leaves the service marked running, so the indicator stays.
+    fn hpai_stop(&self) -> bool {
+        if !self.hpai.running.load(Relaxed) {
+            return true;
+        }
+        match self.service_set_power(&self.hpai, SPKR_POWER_STATE_PW0) {
+            Ok(()) => {
+                self.hpai.running.store(false, Relaxed);
+                true
+            }
+            Err(e) => {
+                dev_err!(self.dev, "hpai: pw0 failed: {:?}\n", e);
+                false
+            }
+        }
+    }
+
     fn hpai_shutdown(&self) {
         self.flush_hpai_start();
+        let stopped = self.hpai_stop();
         self.service_shutdown(&self.hpai, &self.hpai_domains());
         // As macOS does: the stream's stop, then the rail.
         *self.hpai_supply.lock() = None;
+        self.hpai_gate.release(&self.dev, stopped);
     }
 
     // ---- internal speakers: the spkr service on LEAP TX0 (leap-ns ADMAC
@@ -1078,13 +1108,18 @@ impl SndSocT8140AopData {
     /// the sleep. Each one's next prepare or start asks for it again.
     fn sleep_stop(&self) {
         if self.powered.xchg(false, Relaxed) {
-            if let Err(e) = self.lpai_run_put() {
+            let stopped = self.lpai_run_put();
+            if let Err(e) = &stopped {
                 dev_err!(self.dev, "unable to return lpai to idle: {:?}\n", e);
             }
+            self.lpai_gate.release(&self.dev, stopped.is_ok());
         }
         self.flush_hpai_start();
-        self.service_stop(&self.hpai);
+        // Not service_stop(): a failed `pw0 ` must leave the array marked
+        // running, so its next prepare retries the stop before readmission.
+        let stopped = self.hpai_stop();
         *self.hpai_supply.lock() = None;
+        self.hpai_gate.release(&self.dev, stopped);
         if let Err(e) = self.spkr_prepare() {
             dev_err!(self.dev, "spkr: stop failed: {:?}\n", e);
         }
@@ -1191,7 +1226,9 @@ impl ReportListener for SndSocT8140AopData {
             }
         };
         let frames = absolute / LPAI_FRAME_BYTES as u64;
-        self.reported.store(true, Relaxed);
+        if !self.reported.xchg(true, Relaxed) {
+            self.first_report.complete();
+        }
         let ring_bytes = self.ring_bytes.load(Relaxed) as usize;
         if !producer_cursor_matches(absolute, cursor, ring_bytes) {
             if !self.report_warnings[2].xchg(true, Relaxed) {
@@ -1265,8 +1302,8 @@ impl ReportListener for SndSocT8140AopData {
     }
 }
 
-// ---- the driver's own card: the low-power microphone (PCM 0) and the
-// microphone array (PCM 1) ----
+// ---- the driver's own card: the microphone array (PCM 0) and the
+// low-power microphone (PCM 1) ----
 
 /// The driver data behind one of this card's PCMs.
 ///
@@ -1335,7 +1372,9 @@ unsafe extern "C" fn lpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
         st.substream = ptr::null_mut();
     }
     if data.powered.xchg(false, Relaxed) {
-        if let Err(e) = data.lpai_run_put() {
+        let stopped = data.lpai_run_put();
+        data.lpai_gate.release(&data.dev, stopped.is_ok());
+        if let Err(e) = stopped {
             dev_err!(data.dev, "unable to return lpai to idle\n");
             return e.to_errno();
         }
@@ -1362,8 +1401,13 @@ unsafe extern "C" fn lpai_pcm_prepare(substream: *mut bindings::snd_pcm_substrea
         data.hw_ptr_frames.store(0, Release);
     }
     if !data.powered.load(Relaxed) {
+        // Refused: the stream stays set up and trigger START refuses it.
+        if !data.lpai_gate.admit_at_prepare(&data.dev, || data.lpai_idle()) {
+            return 0;
+        }
         if let Err(e) = data.lpai_run_get() {
             dev_err!(data.dev, "unable to run lpai\n");
+            data.lpai_gate.release(&data.dev, true);
             return e.to_errno();
         }
         data.powered.store(true, Relaxed);
@@ -1386,6 +1430,9 @@ unsafe extern "C" fn lpai_pcm_trigger(
     let data = unsafe { pcm_data(substream) };
     match cmd as u32 {
         bindings::SNDRV_PCM_TRIGGER_START | bindings::SNDRV_PCM_TRIGGER_RESUME => {
+            if !data.lpai_gate.admitted() {
+                return EPERM.to_errno();
+            }
             data.running.store(true, Relaxed);
             0
         }
@@ -1489,15 +1536,32 @@ unsafe extern "C" fn hpai_pcm_close(substream: *mut bindings::snd_pcm_substream)
     ret
 }
 
-/// Nothing to arm before the trigger: the dmaengine runtime was set up at
-/// open, and the DMA start followed by the queued firmware run belong to
-/// trigger.  ALSA calls the prepare op unconditionally, so it must exist:
-/// without it the first hpai prepare jumped to address 0.
+/// The trigger commands that let the stream move samples.
+fn starts(cmd: i32) -> bool {
+    matches!(
+        cmd as u32,
+        bindings::SNDRV_PCM_TRIGGER_START
+            | bindings::SNDRV_PCM_TRIGGER_RESUME
+            | bindings::SNDRV_PCM_TRIGGER_PAUSE_RELEASE
+    )
+}
+
+/// Admission through the display indicator, which may sleep: the dmaengine
+/// runtime was set up at open, and the DMA start followed by the queued
+/// firmware run belong to trigger.  (ALSA calls the prepare op
+/// unconditionally, so it must exist: without it the first hpai prepare
+/// jumped to address 0.)
 ///
 /// # Safety
 ///
-/// Called by ALSA with a live substream of this card's PCM.
-unsafe extern "C" fn hpai_pcm_prepare(_substream: *mut bindings::snd_pcm_substream) -> i32 {
+/// Called by ALSA with a live substream of this card's PCM, whose private
+/// data is the driver's `Arc`.
+unsafe extern "C" fn hpai_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
+    let data = unsafe { pcm_data(substream) };
+    // The array runs only after its first trigger START: admit it first.  A
+    // refusal leaves the stream set up; trigger START refuses it.
+    data.hpai_gate.admit_at_prepare(&data.dev, || data.hpai_stop());
     0
 }
 
@@ -1514,6 +1578,9 @@ unsafe extern "C" fn hpai_pcm_trigger(
 ) -> i32 {
     // SAFETY: ALSA calls this op with a live substream of the HPAI PCM.
     let data = unsafe { pcm_data(substream) };
+    if starts(cmd) && !data.hpai_gate.admitted() {
+        return EPERM.to_errno();
+    }
     // SAFETY: the substream is live and its dmaengine runtime was set up by
     // `snd_dmaengine_pcm_open` in `hpai_pcm_open`.
     let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
@@ -2756,23 +2823,21 @@ impl SndSocT8140AopDriver {
             dev_err!(data.dev, "unable to allocate the sound card\n");
             return Err(Error::from_errno(ret));
         }
-        // Named like the other AOP audio cards: Apple<chassis><interface>.
+        // The built-in microphone card: the same names on every Mac.
         let chassis = fwnode
             .property_read::<CString>(c_str!("apple,chassis-name"))
             .required_by(&data.dev)?;
         let machine_kind = fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
-        let id_str = CString::try_from_fmt(fmt!("Apple{}AOP", *chassis))?;
-        let shortname = CString::try_from_fmt(fmt!("{} {} AOP", *machine_kind, *chassis))?;
-        let longname = CString::try_from_fmt(fmt!("{} {} AOP Audio", *machine_kind, *chassis))?;
+        let names = mic::CardNames::new(&machine_kind, &chassis)?;
         // SAFETY: `card` was created by `snd_card_new` above and is not
         // registered yet, so nothing else accesses it.
         let card = unsafe { &mut *this.card };
-        let named = copy_str(&mut card.driver, c"t8140-aop-audio".to_bytes_with_nul())
-            .and_then(|()| copy_str(&mut card.id, id_str.to_bytes_with_nul()))
-            .and_then(|()| copy_str(&mut card.shortname, shortname.to_bytes_with_nul()))
-            .and_then(|()| copy_str(&mut card.longname, longname.to_bytes_with_nul()));
+        let named = copy_str(&mut card.driver, mic::CARD_DRIVER.to_bytes_with_nul())
+            .and_then(|()| copy_str(&mut card.id, names.id.to_bytes_with_nul()))
+            .and_then(|()| copy_str(&mut card.shortname, names.name.to_bytes_with_nul()))
+            .and_then(|()| copy_str(&mut card.longname, names.name.to_bytes_with_nul()));
         if let Err(e) = named {
             dev_err!(
                 data.dev,
@@ -2781,8 +2846,24 @@ impl SndSocT8140AopDriver {
             return Err(e);
         }
 
-        this.new_pcm(0, c"lpai", c"Low-Power Microphone", &Self::LPAI_OPS)?;
-        this.new_pcm(1, c"hpai", c"High-Quality Microphone", &Self::HPAI_OPS)?;
+        this.new_pcm(
+            mic::HQAI_DEVICE,
+            mic::HQAI_PCM_ID,
+            mic::HQAI_PCM_NAME,
+            &Self::HPAI_OPS,
+            HPAI_CHANNELS,
+            HPAI_RATE,
+            apple_aop_hpai_pcm_owner,
+        )?;
+        this.new_pcm(
+            mic::LPMIC_DEVICE,
+            mic::LPMIC_PCM_ID,
+            mic::LPMIC_PCM_NAME,
+            &Self::LPAI_OPS,
+            LPAI_CHANNELS,
+            LPAI_RATE,
+            apple_aop_lpai_pcm_owner,
+        )?;
 
         // Both microphones' jack: unplugged while a lid is closed.
         data.mic.attach(&data.dev, this.card)?;
@@ -2822,6 +2903,9 @@ impl SndSocT8140AopDriver {
         id: &'static core::ffi::CStr,
         name: &'static core::ffi::CStr,
         ops: &'static bindings::snd_pcm_ops,
+        channels: u32,
+        rate: u32,
+        owner: PcmOwner,
     ) -> Result<()> {
         let mut pcm = ptr::null_mut();
         // SAFETY: `card` was created by `snd_card_new`; `pcm` receives the new PCM.
@@ -2830,6 +2914,16 @@ impl SndSocT8140AopDriver {
         if ret < 0 {
             dev_err!(self.data.dev, "unable to allocate PCM {}\n", device);
             return Err(Error::from_errno(ret));
+        }
+        // SAFETY: the card is not registered yet and `pcm` is live.
+        let ret = unsafe { owner(self.data.dev.as_raw().cast(), pcm.cast()) };
+        if ret < 0 {
+            dev_warn!(
+                self.data.dev,
+                "PCM {}: indicator ownership not advertised: {}\n",
+                device,
+                ret
+            );
         }
         // SAFETY: `pcm` was created by `snd_pcm_new` above; the ops are static and the private
         // data is an `Arc` released by `pcm_free_private`.
@@ -2842,7 +2936,7 @@ impl SndSocT8140AopDriver {
         self.pcms[device as usize] = pcm;
         // SAFETY: as above.
         copy_str(unsafe { &mut (*pcm).name }, name.to_bytes_with_nul())?;
-        if device == 0 {
+        if device == mic::LPMIC_DEVICE {
             // The low-power microphone's buffer is filled by the driver from
             // the source ring; the array's is set up on its DMA device at
             // open.
@@ -2857,7 +2951,8 @@ impl SndSocT8140AopDriver {
                 );
             }
         }
-        Ok(())
+        // SAFETY: `card` is live and not registered yet.
+        unsafe { mic::add_component(self.card, device, channels, rate) }
     }
 
     /// A system sleep: stop the card's own streams, then whatever the firmware runs for them
@@ -3006,6 +3101,7 @@ impl SndSocT8140AopDriver {
                 sequence: Atomic::new(0),
                 powered: AtomicFlag::new(false),
                 reported: AtomicFlag::new(false),
+                first_report <- Completion::new(),
                 running: AtomicFlag::new(false),
                 hw_ptr_frames: Atomic::new(0),
                 report_warnings: [const { AtomicFlag::new(false) }; 5],
@@ -3021,6 +3117,8 @@ impl SndSocT8140AopDriver {
                 pd_rx0,
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
+                lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),
+                hpai_gate: CaptureGate::new("hpai", apple_aop_hpai_indicator_set),
                 hpai_supply <- new_mutex!(None),
                 spkr_volume: Atomic::new(SPKR_VOLUME_MAX),
                 spkr_full_scale: AtomicFlag::new(false),
@@ -3176,14 +3274,14 @@ mod name_tests {
     #[test]
     fn a_name_that_fits_is_copied_with_its_nul() {
         let mut field = [0xffu8; 16];
-        assert!(copy_str(&mut field, c"AppleJ700AOP".to_bytes_with_nul()).is_ok());
-        assert_eq!(&field[..13], b"AppleJ700AOP\0");
+        assert!(copy_str(&mut field, c"AppleJ700Mic".to_bytes_with_nul()).is_ok());
+        assert_eq!(&field[..13], b"AppleJ700Mic\0");
     }
 
     #[test]
     fn a_name_longer_than_its_field_is_refused() {
         let mut field = [0u8; 16];
-        let long = c"AppleJ700LongerChassisAOP".to_bytes_with_nul();
+        let long = c"AppleJ700LongerChassisMic".to_bytes_with_nul();
         assert!(copy_str(&mut field, long).is_err());
         assert_eq!(field, [0u8; 16]);
     }

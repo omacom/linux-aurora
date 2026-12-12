@@ -6,6 +6,8 @@
  * on apple,t6031 machines, so they stay disabled on T6034.
  */
 
+#include <dt-bindings/phy/phy.h>
+
 / {
 	aliases {
 		/* The boot loader finds the display nodes through these. */
@@ -27,6 +29,8 @@
 	display: display-subsystem {
 		compatible = "apple,t6031-display-subsystem";
 		iommus = <&disp0_dart 0>;
+		/* Keep the inherited scanout alias when adding external streams. */
+		apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
 		status = "disabled";
 	};
 };
@@ -75,11 +79,11 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5>;
+		apple,hdcp-channels = <5>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
-			    "disp-4", "disp-5", "iop-vbar";
+			    "disp-4", "iop-vbar";
 		reg = <0x3 0x86c00000 0x0 0x4000>,
-		      <0x3 0x84000000 0x0 0x690000>,
-		      <0x3 0x84800000 0x0 0x690000>,
+		      <0x3 0x84000000 0x0 0x4000000>,
 		      <0x3 0x85320000 0x0 0x4000>,
 		      <0x3 0x85344000 0x0 0x4000>,
 		      <0x3 0x86800000 0x0 0x800000>,
@@ -87,7 +91,9 @@
 		      <0x3 0x86850000 0x0 0x4000>;
 		power-domains = <&ps_disp_fe>;
 		clocks = <&clk_disp0>;
-		/* The 14.x firmware runs once the PMP acknowledges this request. */
+		/* PTD bandwidth request entry 577 in the disp-4 update window. */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x1208>;
+		/* The 14.x/27.2 firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -116,4 +122,56 @@
 /* The PMP that reports here; started only after a display handoff. */
 &pmp_report {
 	apple,pmp = <&pmp>;
+};
+
+/*
+ * External display processor 0 (dcpext0): the boot loader reserves its
+ * firmware, and the display gate enables it and its routes once ready.
+ */
+&dispext0_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dcpext0_dart {
+	#iommu-cells = <1>;
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dcpext0_mbox {
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dcpext0 {
+	iommus = <&dcpext0_dart 5>;
+	reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+	reg = <0x3 0x6c00000 0x0 0x4000>,
+	      <0x3 0x4000000 0x0 0x4000000>,
+	      <0x3 0x5320000 0x0 0x4000>,
+	      <0x3 0x5344000 0x0 0x4000>,
+	      <0x3 0x6800000 0x0 0x800000>;
+	power-domains = <&ps_dispext0_fe>;
+	resets = <&ps_dispext0_cpu>;
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1210>;
+	apple,pmp-report = <&pmp_report_dispext0>;
+	apple,dcp-index = <1>;
+	/*
+	 * External display on any of the three USB-C ports: dcpext0 is
+	 * crossbar state 0 of each ATC and its DPTX target is the ATC index.
+	 */
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <0 0 0>;
+	apple,typec-dptx-phys = <0 1 2>;
+
+	piodma {
+		iommus = <&dispext0_dart 4>;
+	};
 };

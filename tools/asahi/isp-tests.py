@@ -14,10 +14,10 @@ DRIVER = ROOT / 'drivers/media/platform/apple/isp'
 
 
 def function(source, name):
-    match = re.search(r'^[\w *]+\b' + name + r'\(', source, re.M)
+    match = re.search(r'^[\w *]+\b' + name + r'\([^;{]*\)\s*\{', source, re.M)
     if match is None:
         raise RuntimeError('missing function: ' + name)
-    start = source.index('{', match.end())
+    start = match.end() - 1
     depth, end = 1, start + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')
@@ -53,6 +53,9 @@ def main():
     # #1445 sends through a per-channel helper; the latch guards it too.
     if 'static int isp_cmd_send_chan(' in inputs['isp-cmd.c']:
         groups['isp-cmd.c'] = ['isp_cmd_send_chan'] + groups['isp-cmd.c']
+    # The per-channel helper may wrap a buffer-level sender that owns the latch.
+    if 'static int isp_cmd_send_buf(' in inputs['isp-cmd.c']:
+        groups['isp-cmd.c'] = ['isp_cmd_send_buf'] + groups['isp-cmd.c']
     if args.suite == 'session':
         groups['isp-ipc.c'] += ['chan_rx_done', 'ipc_chan_handle']
         groups['isp-fw.c'] += ['apple_isp_isr_thread']
@@ -69,15 +72,20 @@ def main():
         guard = 'if (READ_ONCE(isp->ipc_error))\n\t\treturn READ_ONCE(isp->ipc_error);'
         if guard not in bodies['isp_cmd_send']:
             raise RuntimeError('overwrite negative control no longer matches its guard')
-        for name in ('isp_cmd_send', 'isp_cmd_send_chan'):
+        # The lowest sender holds the latch; a wrapper above it may not.
+        sender = next(n for n in ('isp_cmd_send_buf', 'isp_cmd_send_chan',
+                                  'isp_cmd_send') if n in bodies)
+        if guard not in bodies[sender]:
+            raise RuntimeError('overwrite negative control no longer matches ' + sender)
+        for name in ('isp_cmd_send', 'isp_cmd_send_chan', 'isp_cmd_send_buf'):
             if name in bodies:
-                if guard not in bodies[name]:
-                    raise RuntimeError('overwrite negative control no longer matches ' + name)
                 bodies[name] = bodies[name].replace(guard, '')
     elif args.control == 'stop':
+        guard = '!isp_cmd_ch_stop(isp, 0)'
+        if guard not in bodies['apple_isp_stop_capture']:
+            raise RuntimeError('stop negative control no longer matches its guard')
         bodies['apple_isp_stop_capture'] = bodies['apple_isp_stop_capture'].replace(
-            'if (!isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */',
-            'isp_cmd_ch_stop(isp, 0);')
+            guard, '((void)isp_cmd_ch_stop(isp, 0), true)', 1)
     elif args.control == 'reset':
         body = bodies['isp_firmware_boot']
         body = body.replace('WRITE_ONCE(isp->ipc_error, 0);', '')
@@ -127,7 +135,7 @@ def main():
                    'apple_isp_start_streaming', 'apple_isp_video_error']}
         if args.control == 'queue-error':
             bodies['isp_vb2_buf_queue'] = bodies['isp_vb2_buf_queue'].replace(
-                'vb2_queue_error(&isp->vbq);', '(void)0;')
+                'vb2_queue_error(vb->vb2_queue);', '(void)0;')
     if args.suite == 'receive':
         bodies = {n: function(inputs[f], n) for f, n in [
             ('isp-ipc.c', 'chan_rx_done'), ('isp-ipc.c', 'ipc_chan_handle'),
@@ -138,6 +146,9 @@ def main():
         if args.control == 'drain':
             bodies['ipc_chan_handle'] = bodies['ipc_chan_handle'].replace(
                 'for (u32 i = 0; i < chan->num; i++)', 'while (1)')
+    if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
+        end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
+        bodies = {'apple_isp_indicator_end': end_indicator, **bodies}
     code = (ROOT / ('tools/asahi/isp/' + args.suite + '.c')).read_text()
     if args.suite in ['returns', 'queue']:
         prefix = (ROOT / 'tools/asahi/isp/buffers.c').read_text()

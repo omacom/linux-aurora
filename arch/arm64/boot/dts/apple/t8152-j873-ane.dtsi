@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J873g: Apple Neural Engine 0 (H18G, described in t8152-peripherals.dtsi).
+ * iBoot preloads the personalized firmware (ADT /arm-io/ane segment-ranges,
+ * TEXT 0xc4000 and DATA 0x2ac000 bytes). The boot loader fills the two
+ * reservations from that boot's ADT, renames them to their physical addresses
+ * and enables them; without that hand-off the ANE driver leaves the engine
+ * untouched.
+ */
+
+/ {
+	reserved-memory {
+		ane_fw_text: ane-firmware-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0 0 0 0>;
+			no-map;
+			status = "disabled";
+		};
+
+		ane_fw_data: ane-firmware-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0 0 0 0>;
+			no-map;
+			status = "disabled";
+		};
+	};
+};
+
+&ps_ane0 {
+	status = "okay";
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0_dart3 {
+	status = "okay";
+};
+
+&ane0 {
+	memory-region = <&ane_fw_text>, <&ane_fw_data>;
+	memory-region-names = "firmware-text", "firmware-data";
+	apple,clpc = <&clpc>;
+	status = "okay";
+};

@@ -67,6 +67,7 @@ static inline void apple_pmp_temp_map_default(struct apple_pmp_temp_map *map)
 
 /* Distance between consecutive records in the 25G83 firmware's array. */
 #define PMP_TEMP_RECORD_STRIDE	0xa4
+#define PMP_TEMP_OFFSET_NONE	(~(u32)0)
 
 /* A record with this name and a validity word of 0 or 1. */
 static inline bool apple_pmp_temp_record_plausible(const u8 *record, const char *name)
@@ -76,22 +77,25 @@ static inline bool apple_pmp_temp_record_plausible(const u8 *record, const char 
 }
 
 /**
- * apple_pmp_temp_locate() - find the temperature records of the running firmware
+ * apple_pmp_temp_locate_count() - find a prefix of firmware temperature records
  * @sram: the PMP SRAM
  * @start: first byte to search, 4-byte aligned
  * @end: end of the search, at most the size of the SRAM mapping
- * @map: filled with the offsets found
+ * @records: number of leading entries of apple_pmp_temp_records[] to locate
+ * @map: filled with the offsets found; trailing slots are PMP_TEMP_OFFSET_NONE
  *
- * Every record starts with its NUL-terminated name. Each name must appear at
- * exactly one plausible record; where it appears at several, the one in step
- * with a unique first record (PMP_TEMP_RECORD_STRIDE apart) is taken.
+ * Every record starts with its NUL-terminated name. Each requested name must
+ * appear at exactly one plausible record; where it appears at several, the one
+ * in step with a unique first record (PMP_TEMP_RECORD_STRIDE apart) is taken.
  *
  * Context: process context; reads up to @end - @start bytes of SRAM.
  * Return: 0 with @map filled, -ENOENT if a record is missing, -EEXIST if one
- * is ambiguous, -EINVAL for a bad range. @map is written only on success.
+ * is ambiguous, -EINVAL for a bad range or record count. @map is written only
+ * on success.
  */
-static inline int apple_pmp_temp_locate(void __iomem *sram, size_t start, size_t end,
-					struct apple_pmp_temp_map *map)
+static inline int apple_pmp_temp_locate_count(void __iomem *sram, size_t start,
+					      size_t end, unsigned int records,
+					      struct apple_pmp_temp_map *map)
 {
 	u32 found[PMP_TEMP_CHANNELS][4];
 	unsigned int count[PMP_TEMP_CHANNELS] = {};
@@ -100,12 +104,13 @@ static inline int apple_pmp_temp_locate(void __iomem *sram, size_t start, size_t
 	unsigned int i, j;
 	size_t off;
 
-	if ((start & 3) || end < PMP_TEMP_RECORD_SIZE || start > end - PMP_TEMP_RECORD_SIZE)
+	if (!records || records > PMP_TEMP_CHANNELS || (start & 3) ||
+	    end < PMP_TEMP_RECORD_SIZE || start > end - PMP_TEMP_RECORD_SIZE)
 		return -EINVAL;
 	for (off = start; off <= end - PMP_TEMP_RECORD_SIZE; off += 4) {
 		u32 word = readl_relaxed(sram + off);
 
-		for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+		for (i = 0; i < records; i++) {
 			const char *name = apple_pmp_temp_records[i].name;
 
 			if (word != get_unaligned_le32(name))
@@ -116,7 +121,7 @@ static inline int apple_pmp_temp_locate(void __iomem *sram, size_t start, size_t
 				found[i][count[i]++] = off;
 		}
 	}
-	for (i = 0; i < PMP_TEMP_CHANNELS; i++) {
+	for (i = 0; i < records; i++) {
 		if (!count[i])
 			return -ENOENT;
 		if (count[i] == 1) {
@@ -132,8 +137,27 @@ static inline int apple_pmp_temp_locate(void __iomem *sram, size_t start, size_t
 			return -EEXIST;
 		result.offset[i] = found[i][j];
 	}
+	for (; i < PMP_TEMP_CHANNELS; i++)
+		result.offset[i] = PMP_TEMP_OFFSET_NONE;
 	*map = result;
 	return 0;
+}
+
+/**
+ * apple_pmp_temp_locate() - find the temperature records of the running firmware
+ * @sram: the PMP SRAM
+ * @start: first byte to search, 4-byte aligned
+ * @end: end of the search, at most the size of the SRAM mapping
+ * @map: filled with the offsets found
+ *
+ * Context: process context; reads up to @end - @start bytes of SRAM.
+ * Return: 0 with @map filled, -ENOENT if a record is missing, -EEXIST if one
+ * is ambiguous, -EINVAL for a bad range. @map is written only on success.
+ */
+static inline int apple_pmp_temp_locate(void __iomem *sram, size_t start, size_t end,
+					struct apple_pmp_temp_map *map)
+{
+	return apple_pmp_temp_locate_count(sram, start, end, PMP_TEMP_CHANNELS, map);
 }
 
 static inline int apple_pmp_temp_sample_map(void __iomem *sram,
@@ -145,6 +169,8 @@ static inline int apple_pmp_temp_sample_map(void __iomem *sram,
 	u8 first[PMP_TEMP_RECORD_SIZE], second[PMP_TEMP_RECORD_SIZE];
 	unsigned int attempt;
 
+	if (offset == PMP_TEMP_OFFSET_NONE)
+		return -ENODATA;
 	for (attempt = 0; attempt < PMP_TEMP_READ_ATTEMPTS; attempt++) {
 		memcpy_fromio(first, sram + offset, sizeof(first));
 		memcpy_fromio(second, sram + offset, sizeof(second));

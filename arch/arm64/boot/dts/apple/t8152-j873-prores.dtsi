@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J873g: Apple ProRes codec (APR, described in t8152-peripherals.dtsi). */
+
+&ps_scodec {
+	status = "okay";
+};
+
+&apr_dart {
+	status = "okay";
+};
+
+&apr {
+	status = "okay";
+};

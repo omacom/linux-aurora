@@ -222,6 +222,23 @@ static int simplefb_get_panel_height_mm_of(struct drm_device *dev,
 }
 
 /*
+ * The driver of enabled display hardware creates its own connector for the
+ * panel before it removes simpledrm's, and userspace can hold the removed
+ * device open. An eDP connector in simpledrm would then push the panel's
+ * name from eDP-1 to eDP-2. With the display hardware disabled, simpledrm's
+ * connector is the only one the panel gets.
+ */
+static bool simplefb_display_disabled_of(struct device_node *of_node)
+{
+	struct device_node *display_node = of_parse_phandle(of_node, "display", 0);
+	bool disabled = display_node && !of_device_is_available(display_node);
+
+	of_node_put(display_node);
+
+	return disabled;
+}
+
+/*
  * Simple Framebuffer device
  */
 
@@ -632,6 +649,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	struct drm_crtc *crtc;
 	struct drm_encoder *encoder;
 	struct drm_connector *connector;
+	int connector_type = DRM_MODE_CONNECTOR_Unknown;
 	unsigned long max_width, max_height;
 	size_t nformats;
 	int ret;
@@ -688,6 +706,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_CAST(mem);
 		panel_node = of_parse_phandle(of_node, "panel", 0);
 		if (panel_node) {
+			if (simplefb_display_disabled_of(of_node))
+				connector_type = DRM_MODE_CONNECTOR_eDP;
 			/*
 			 * Ignore errors from parsing the physical panel
 			 * size. Using the pre-initialized sizes of 0 will
@@ -865,7 +885,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 	connector = &sdev->connector;
 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
-				 DRM_MODE_CONNECTOR_Unknown);
+				 connector_type);
 	if (ret)
 		return ERR_PTR(ret);
 	drm_connector_helper_add(connector, &simpledrm_connector_helper_funcs);

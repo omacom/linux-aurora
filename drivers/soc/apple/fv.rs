@@ -13,6 +13,9 @@ const NO_KEYBAG_HANDLE: i32 = -1;
 const WRAPPED_KEY_FLAG: i32 = 1 << 1;
 const VOLUME_KEY_FLAG: i32 = 1;
 const SECRET_MAX_LEN: usize = 1024;
+/// Also `APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE` in `<linux/apple-sep-fv.h>`:
+/// the C wrappers size their buffers by it and `kernel_new_volume_key` refuses
+/// a smaller one, so the two must stay equal.
 const RECORD_MAX_LEN: usize = 528;
 const FILE_KEY_MAX_LEN: usize = 168;
 const EPHEMERAL_KEY_MAX_LEN: usize = 64;
@@ -38,6 +41,34 @@ const PFK_NEW_OPTIONS: u32 = 0x102;
 const PFK_NEW_KEY_FLAG: i32 = 1 << 1;
 const PFK_FS_CONTEXT_LEN: usize = 28;
 const FV_LOAD_CLASS_KEYS: u32 = 0x12;
+/// `SET_PROTECTION` action that registers a new volume's key with the
+/// enclave; macOS sends it right after `FV_NEW_VEK` when it adds a volume.
+const FV_PROTECT_NEW_VOLUME: u32 = 5;
+/// `SET_PROTECTION` action that retires a volume's key; sent when the volume
+/// is deleted.
+const FV_PROTECT_RETIRE_VOLUME: u32 = 6;
+/// The protection class of a container's media key.
+const MEDIA_KEY_CLASS: u32 = 14;
+
+/// The class-wrapped key of a `NEW_PFK` reply made for [`MEDIA_KEY_CLASS`]:
+/// version, key, IV key, ephemeral key, two wrapped copies (the second is the
+/// one wrapped for the class), flags with the new-key bit, and the class.
+fn media_key_from_reply(body: &[u8]) -> Option<[u8; WRAPPED_KEY_LEN]> {
+    let mut fields = proto::FieldCursor::new(body);
+    if fields.i32()? != PFK_NEW_VERSION as i32 {
+        return None;
+    }
+    for _ in 0..4 {
+        fields.blob()?;
+    }
+    let wrapped = fields.blob()?;
+    let flags = fields.i32()?;
+    let class = fields.i32()?;
+    if flags & PFK_NEW_KEY_FLAG == 0 || class != MEDIA_KEY_CLASS as i32 {
+        return None;
+    }
+    wrapped.try_into().ok()
+}
 const FV_UNLOAD_CLASS_KEYS: u32 = 0x13;
 const FV_SYSTEM_VOLUME_OPTION: u64 = 4;
 const FV_MAX_VOLUME_MAPS: usize = 32;
@@ -101,6 +132,9 @@ struct KernelOps {
     ) -> c_int,
     new_file_key:
         unsafe extern "C" fn(*mut c_void, *const u8, u32, u64, u16, *mut KernelNewFileKey) -> c_int,
+    new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
+    retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> c_int,
+    new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
 }
 
 extern "C" {
@@ -115,6 +149,9 @@ static KERNEL_OPS: KernelOps = KernelOps {
     unload_class_keys: kernel_unload_class_keys,
     unwrap_file_key: kernel_unwrap_file_key,
     new_file_key: kernel_new_file_key,
+    new_volume_key: kernel_new_volume_key,
+    retire_volume_key: kernel_retire_volume_key,
+    new_media_key: kernel_new_media_key,
 };
 
 const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
@@ -122,7 +159,9 @@ const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
 ];
 const PFK_VOLUME_PARAMS_LEN: usize = PFK_VOLUME_PARAMS_PREFIX.len() + 16;
 
-const FV_PARAMS_DER: [u8; 35] = [
+/// The unwrap's parameter set: keychain class 0, options 0. The owner proof
+/// of `/dev/sep-pnon` sends the same.
+pub(crate) const FV_PARAMS_DER: [u8; 35] = [
     0x31, 0x21, 0x30, 0x0a, 0x0c, 0x02, b'k', b'c', 0x04, 0x04, 0, 0, 0, 0, 0x30, 0x13, 0x0c, 0x07,
     b'o', b'p', b't', b'i', b'o', b'n', b's', 0x04, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
@@ -178,17 +217,36 @@ fn fv_new_kek_body(secret: &[u8]) -> Result<image::Body> {
     Ok(body)
 }
 
-fn fv_new_vek_body(secret: &[u8], kek: &[u8]) -> Result<image::Body> {
+fn fv_new_vek_body(secret: &[u8], kek: &[u8], binding: &[u8; 16]) -> Result<image::Body> {
     let mut body = image::Body::new();
     body.put_u32(FV_UNWRAP_VERSION)?;
     body.put_u64(SYSTEM_CLIENT)?;
     body.put_blob(&FV_PARAMS_DER)?;
     // FV_NEW_VEK takes the same credential used for NEW_KEK first, and that
-    // operation's returned KEK record second. The final fixed-size blob is
-    // the same FV domain identifier used by NEW_KEK.
+    // operation's returned KEK record second. The final fixed-size blob names
+    // what the key is for: the FV domain identifier used by NEW_KEK for the
+    // re-arm pair, or the APFS volume's UUID for a volume's own key, which
+    // takes neither a credential nor a KEK.
     body.put_blob(secret)?;
     body.put_blob(kek)?;
-    body.put_blob(&FV_REARM_BINDING)?;
+    body.put_blob(binding)?;
+    Ok(body)
+}
+
+/// `SET_PROTECTION` (0x47) for a volume's own key, with no credential and no
+/// unlock record: `action` [`FV_PROTECT_NEW_VOLUME`] registers a key fresh
+/// from `FV_NEW_VEK` for its volume, [`FV_PROTECT_RETIRE_VOLUME`] undoes that
+/// when the volume is deleted.
+fn fv_volume_protection_body(action: u32, volume_key: &[u8]) -> Result<image::Body> {
+    let mut body = image::Body::new();
+    body.put_u32(0)?;
+    body.put_u64(SYSTEM_CLIENT)?;
+    body.put_blob(&FV_PARAMS_DER)?;
+    body.put_u32(action)?;
+    body.put_u64(0)?;
+    body.put_blob(&[])?;
+    body.put_blob(&[])?;
+    body.put_blob(volume_key)?;
     Ok(body)
 }
 
@@ -299,6 +357,121 @@ impl UnwrapReplyShape {
     }
 }
 
+/// Volume key records whose registration (SET_PROTECTION 5) got no answer
+/// are kept here, since the enclave may hold them and no caller has them.
+const FV_MAX_UNSETTLED: usize = 4;
+
+/// A volume key record whose registration got no answer.
+pub(crate) struct Unsettled {
+    uuid: [u8; 16],
+    record: KVec<u8>,
+}
+
+/// What one attempt to settle an [`Unsettled`] record found.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// GET_BLOB_STATE answered for it and action 6 retired it.
+    Retired,
+    /// The enclave answered that it does not know the record.
+    Gone,
+    /// No answer yet (or the retire failed): keep it.
+    Pending,
+}
+
+/// Settle one record from the answer of GET_BLOB_STATE (`blob`), sending
+/// action 6 through `retire` when the enclave still knows it. A nonzero
+/// status (`EACCES`) is an answer; anything else (a lost reply, a wedged
+/// keystore) decides nothing.
+fn settle_one(blob: Result<[u8; 16]>, retire: impl FnOnce() -> Result<()>) -> Settled {
+    match blob {
+        Ok(_) if retire().is_ok() => Settled::Retired,
+        Ok(_) => Settled::Pending,
+        Err(e) if e == EACCES => Settled::Gone,
+        Err(_) => Settled::Pending,
+    }
+}
+
+/// Settle every record in `list`, dropping the decided ones. Returns how many
+/// were retired.
+fn settle_all(
+    list: &mut KVec<Unsettled>,
+    mut blob: impl FnMut(&Unsettled) -> Result<[u8; 16]>,
+    mut retire: impl FnMut(&Unsettled) -> Result<()>,
+) -> usize {
+    let mut retired = 0;
+    let mut i = 0;
+    while i < list.len() {
+        match settle_one(blob(&list[i]), || retire(&list[i])) {
+            Settled::Pending => i += 1,
+            done => {
+                if done == Settled::Retired {
+                    retired += 1;
+                }
+                list.swap_remove(i);
+            }
+        }
+    }
+    retired
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_fv_unsettled)]
+mod unsettled_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn one(uuid: u8) -> KVec<Unsettled> {
+        let mut list = KVec::new();
+        let mut record = KVec::new();
+        record.extend_from_slice(&[uuid; 346], GFP_KERNEL).unwrap();
+        list.push(
+            Unsettled {
+                uuid: [uuid; 16],
+                record,
+            },
+            GFP_KERNEL,
+        )
+        .unwrap();
+        list
+    }
+
+    #[test]
+    fn lost_registration_reply_is_kept_then_retired() {
+        // Registration landed but its reply was lost: the keystore is wedged,
+        // so GET_BLOB_STATE has no answer either. The record must stay.
+        let mut list = one(1);
+        let wedged = Cell::new(true);
+        let retires = Cell::new(0);
+        let blob = |u: &Unsettled| if wedged.get() { Err(EIO) } else { Ok(u.uuid) };
+        let retire = |_: &Unsettled| {
+            retires.set(retires.get() + 1);
+            Ok(())
+        };
+        assert_eq!(settle_all(&mut list, blob, retire), 0);
+        assert_eq!(list.len(), 1);
+        assert_eq!(retires.get(), 0);
+        // The late answer lifts the wedge; the next call retires the record.
+        wedged.set(false);
+        assert_eq!(settle_all(&mut list, blob, retire), 1);
+        assert_eq!(list.len(), 0);
+        assert_eq!(retires.get(), 1);
+    }
+
+    #[test]
+    fn a_record_the_enclave_does_not_know_is_dropped() {
+        let mut list = one(2);
+        assert_eq!(settle_all(&mut list, |_| Err(EACCES), |_| Ok(())), 0);
+        assert_eq!(list.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_retire_keeps_the_record() {
+        let mut list = one(3);
+        assert_eq!(settle_all(&mut list, |u| Ok(u.uuid), |_| Err(EIO)), 0);
+        assert_eq!(list.len(), 1);
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_fv_rearm)]
 mod rearm_tests {
@@ -333,7 +506,7 @@ mod rearm_tests {
 
     #[test]
     fn new_vek_layout_uses_secret_then_kek() {
-        let body = fv_new_vek_body(b"secret", b"kk").unwrap();
+        let body = fv_new_vek_body(b"secret", b"kk", &FV_REARM_BINDING).unwrap();
         let bytes = common(&body);
         assert_eq!(le32(bytes, 52), 6);
         assert_eq!(&bytes[56..62], b"secret");
@@ -344,6 +517,37 @@ mod rearm_tests {
         assert_eq!(le32(bytes, 72), FV_REARM_BINDING.len() as u32);
         assert_eq!(&bytes[76..92], &FV_REARM_BINDING);
         assert_eq!(bytes.len(), 92);
+    }
+
+    #[test]
+    fn volume_vek_layout_has_no_credential_and_binds_the_uuid() {
+        let uuid = [0x5a; 16];
+        let body = fv_new_vek_body(&[], &[], &uuid).unwrap();
+        let bytes = common(&body);
+        assert_eq!(le32(bytes, 52), 0);
+        assert_eq!(le32(bytes, 56), 0);
+        assert_eq!(le32(bytes, 60), 16);
+        assert_eq!(&bytes[64..80], &uuid);
+        // 0x54-byte image header + 80 = the 164-byte request.
+        assert_eq!(bytes.len(), 80);
+    }
+
+    #[test]
+    fn volume_protection_layout_carries_action_and_record_only() {
+        let record = [0x30u8; 346];
+        for action in [FV_PROTECT_NEW_VOLUME, FV_PROTECT_RETIRE_VOLUME] {
+            let body = fv_volume_protection_body(action, &record).unwrap();
+            let bytes = common(&body);
+            assert_eq!(le32(bytes, 52), action);
+            assert_eq!(&bytes[56..64], &[0; 8]);
+            assert_eq!(le32(bytes, 64), 0);
+            assert_eq!(le32(bytes, 68), 0);
+            assert_eq!(le32(bytes, 72), 346);
+            assert_eq!(&bytes[76..422], &record);
+            assert_eq!(&bytes[422..424], &[0, 0]);
+            // 0x54-byte image header + 424 = the 508-byte request.
+            assert_eq!(bytes.len(), 424);
+        }
     }
 
     #[test]
@@ -373,6 +577,51 @@ mod rearm_tests {
         bytes.extend_from_slice(body.as_slice(), GFP_KERNEL).unwrap();
         bytes.resize(bytes.len() + extra, 0, GFP_KERNEL).unwrap();
         bytes
+    }
+
+    fn new_key_reply(lens: [usize; 5], flags: i32, class: i32) -> KVec<u8> {
+        let mut body = image::Body::new();
+        body.put_i32(PFK_NEW_VERSION as i32).unwrap();
+        for (i, len) in lens.into_iter().enumerate() {
+            let mut field = KVec::new();
+            field.resize(len, i as u8 + 1, GFP_KERNEL).unwrap();
+            body.put_blob(&field).unwrap();
+        }
+        body.put_i32(flags).unwrap();
+        body.put_i32(class).unwrap();
+        let mut bytes = KVec::new();
+        bytes
+            .extend_from_slice(body.as_slice(), GFP_KERNEL)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn media_key_is_the_class_wrapped_copy() {
+        // Lengths as the J413 enclave answered: key, IV key, ephemeral, the
+        // two wrapped copies.
+        let body = new_key_reply(
+            [64, 16, 40, 40, 40],
+            PFK_NEW_KEY_FLAG,
+            MEDIA_KEY_CLASS as i32,
+        );
+        let wrapped = media_key_from_reply(&body).unwrap();
+        assert!(wrapped.iter().all(|&b| b == 5));
+    }
+
+    #[test]
+    fn media_key_reply_refuses_bad_shapes() {
+        let ok = [64, 16, 40, 40, 40];
+        assert!(media_key_from_reply(&new_key_reply(ok, 0, MEDIA_KEY_CLASS as i32)).is_none());
+        assert!(media_key_from_reply(&new_key_reply(ok, PFK_NEW_KEY_FLAG, 3)).is_none());
+        assert!(media_key_from_reply(&new_key_reply(
+            [64, 16, 40, 40, 48],
+            PFK_NEW_KEY_FLAG,
+            MEDIA_KEY_CLASS as i32
+        ))
+        .is_none());
+        let body = new_key_reply(ok, PFK_NEW_KEY_FLAG, MEDIA_KEY_CLASS as i32);
+        assert!(media_key_from_reply(&body[..body.len() - 4]).is_none());
     }
 
     #[test]
@@ -770,8 +1019,199 @@ impl SepData {
         })
     }
 
+    fn sks_req_new_volume_vek(&self, volume_uuid: &[u8; 16]) -> Result<SksRequest> {
+        let body = fv_new_vek_body(&[], &[], volume_uuid)?;
+        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
+        let len = self.sks_image_len(&img)?;
+        Ok(SksRequest {
+            name: crate::sks::SKS_NEW_VEK_NAME,
+            msg: crate::sks::encode_sks_new_vek(self.sks_next_seq(), len),
+            img,
+        })
+    }
+
+    fn sks_req_volume_protection(&self, action: u32, volume_key: &[u8]) -> Result<SksRequest> {
+        let body = fv_volume_protection_body(action, volume_key)?;
+        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
+        let len = self.sks_image_len(&img)?;
+        Ok(SksRequest {
+            name: crate::sks::SKS_SET_PROTECTION_NAME,
+            msg: crate::sks::encode_sks_set_protection(self.sks_next_seq(), len),
+            img,
+        })
+    }
+
+    fn volume_protection(&self, action: u32, volume_key: &[u8]) -> Result<()> {
+        let out = self
+            .sks_send(self.sks_req_volume_protection(action, volume_key))
+            .ok_or(EIO)?;
+        if out.reply.status != 0 {
+            let status: i32 = out.reply.status.into();
+            dev_err_ratelimited!(
+                self.dev,
+                "fv: SET_PROTECTION action {} failed with status {}\n",
+                action,
+                status
+            );
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
+    /// Making or retiring a volume key makes the enclave rewrite a shared
+    /// xART root record. `xart_guard=2` would refuse that write only after
+    /// the enclave has started the change, so refuse the call before it.
+    fn volume_key_change_allowed(&self) -> Result<()> {
+        let guard = self.with_store(|store| store.guard_state()).flatten();
+        if guard.is_some_and(|(level, _)| level >= 2) {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    /// Makes the key of a new APFS volume that has no FileVault user: an
+    /// `FV_NEW_VEK` bound to the volume's UUID with no credential, then the
+    /// `SET_PROTECTION` that registers it, as macOS does when it adds a
+    /// volume to an Apple-silicon container. Returns the wrapped key record,
+    /// which belongs in the container keybag under the volume's UUID.
+    ///
+    /// If the registration fails, the enclave may still have registered the
+    /// record and the caller never sees it. It is retired here when
+    /// GET_BLOB_STATE still answers for it; when that cannot be decided (a
+    /// lost reply wedges the keystore until its late answer comes), the
+    /// record is kept and retired by the next volume key call that finds the
+    /// keystore answering. While [`FV_MAX_UNSETTLED`] records are kept, new
+    /// volume keys are refused (`EBUSY`).
+    pub(crate) fn new_volume_key(&self, volume_uuid: &[u8; 16]) -> Result<KVec<u8>> {
+        self.fv_ready()?;
+        self.volume_key_change_allowed()?;
+        self.settle_unsettled();
+        {
+            // Room to keep this record if its registration goes unanswered;
+            // no new record while the earlier ones are still undecided.
+            let mut list = self.fv_unsettled.lock();
+            if list.len() >= FV_MAX_UNSETTLED {
+                return Err(EBUSY);
+            }
+            list.reserve(1, GFP_KERNEL)?;
+        }
+        let out = self
+            .sks_send(self.sks_req_new_volume_vek(volume_uuid))
+            .ok_or(EIO)?;
+        let record = self.fv_record_from_reply(crate::sks::SKS_NEW_VEK_NAME, out)?;
+        if let Err(e) = self.volume_protection(FV_PROTECT_NEW_VOLUME, &record) {
+            let blob = self.fv_blob_uuid(volume_uuid, &record);
+            let retire = || self.volume_protection(FV_PROTECT_RETIRE_VOLUME, &record);
+            if settle_one(blob, retire) == Settled::Pending {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "fv: a new volume key's registration is undecided; kept for retirement\n"
+                );
+                // Room was reserved above, under the fv call lock, so this
+                // needs no allocation and cannot fail.
+                let kept = self.fv_unsettled.lock().push_within_capacity(Unsettled {
+                    uuid: *volume_uuid,
+                    record,
+                });
+                if kept.is_err() {
+                    dev_err_ratelimited!(self.dev, "fv: no room to keep an undecided volume key\n");
+                }
+            }
+            return Err(e);
+        }
+        Ok(record)
+    }
+
+    /// Retire the kept records whose registration went unanswered, now that
+    /// the keystore may answer again; keep those it still cannot decide.
+    fn settle_unsettled(&self) {
+        // Settled in place, so keeping a record never needs an allocation.
+        // Every caller holds the fv call lock, and nothing else takes this
+        // mutex, so holding it across the keystore requests blocks nothing.
+        let mut list = self.fv_unsettled.lock();
+        if list.is_empty() {
+            return;
+        }
+        let retired = settle_all(
+            &mut list,
+            |u| self.fv_blob_uuid(&u.uuid, &u.record),
+            |u| self.volume_protection(FV_PROTECT_RETIRE_VOLUME, &u.record),
+        );
+        if retired > 0 {
+            dev_info_ratelimited!(
+                self.dev,
+                "fv: retired {} undecided volume key(s)\n",
+                retired
+            );
+        }
+    }
+
+    /// Retires the key of volume `volume_uuid` made by
+    /// [`Self::new_volume_key`] (or by macOS) when the volume is deleted.
+    ///
+    /// The enclave must still answer GET_BLOB_STATE for the record (else
+    /// `ENOENT`: nothing to retire), and neither the volume nor the key bag
+    /// the enclave names for the record may be in use by a mount (`EBUSY`):
+    /// retiring a mounted volume's key would orphan it.
+    pub(crate) fn retire_volume_key(
+        &self,
+        volume_uuid: &[u8; 16],
+        volume_key: &[u8],
+    ) -> Result<()> {
+        self.fv_ready()?;
+        self.volume_key_change_allowed()?;
+        self.settle_unsettled();
+        // A nonzero status (-25 for a retired record) means no record.
+        let gone = |e| if e == EACCES { ENOENT } else { e };
+        let bag_uuid = self.fv_blob_uuid(volume_uuid, volume_key).map_err(gone)?;
+        // The mount check and the retire below cannot race a mount: every
+        // fv export, load_class_keys on the mount path included, runs under
+        // the fv call lock (apple_sep_fv_call()).
+        let mounted = self
+            .fv_volumes
+            .lock()
+            .iter()
+            .any(|v| v.apfs_uuid == *volume_uuid || v.bag_uuid == bag_uuid);
+        if mounted {
+            return Err(EBUSY);
+        }
+        self.volume_protection(FV_PROTECT_RETIRE_VOLUME, volume_key)
+    }
+
+    /// Makes the media key of a new APFS container: a key for the media
+    /// class, wrapped the way the container's media keybag keeps it. The
+    /// enclave answers as for a new file key; the copy wrapped for the class
+    /// is the one the media keybag stores, and unwrapping it for that class
+    /// gives the key back. The unwrapped key in the reply is not kept.
+    pub(crate) fn new_media_key(&self, container_uuid: &[u8; 16]) -> Result<[u8; WRAPPED_KEY_LEN]> {
+        self.fv_ready()?;
+        let out = self
+            .sks_send(self.sks_req_new_key_for_class_raw(container_uuid, MEDIA_KEY_CLASS))
+            .ok_or(EIO)?;
+        if out.reply.status != 0 {
+            let status: i32 = out.reply.status.into();
+            dev_err_ratelimited!(
+                self.dev,
+                "fv: new media key failed with status {}\n",
+                status
+            );
+            return Err(EACCES);
+        }
+        let body = self
+            .sks_report_response(crate::sks::SKS_NEW_PFK_NAME, &out)
+            .ok_or(EMSGSIZE)?;
+        media_key_from_reply(body).ok_or_else(|| {
+            dev_err_ratelimited!(
+                self.dev,
+                "fv: new media key: malformed reply ({} bytes)\n",
+                body.len()
+            );
+            EMSGSIZE
+        })
+    }
+
     fn sks_req_new_rearm_vek(&self, secret: &[u8], kek: &[u8]) -> Result<SksRequest> {
-        let body = fv_new_vek_body(secret, kek)?;
+        let body = fv_new_vek_body(secret, kek, &FV_REARM_BINDING)?;
         let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
         let len = self.sks_image_len(&img)?;
         Ok(SksRequest {
@@ -1036,10 +1476,20 @@ impl SepData {
         protection_class: u32,
     ) -> Result<SksRequest> {
         let class = Self::pfk_class(protection_class)?;
-        let bag_uuid = self.resolve_fv_uuid(volume_uuid);
-        let params = Self::pfk_params(&bag_uuid);
+        self.sks_req_new_key_for_class(volume_uuid, class)
+    }
+
+    /// `NEW_PFK` for an already-resolved protection class.
+    fn sks_req_new_key_for_class(&self, volume_uuid: &[u8; 16], class: u32) -> Result<SksRequest> {
+        self.sks_req_new_key_for_class_raw(&self.resolve_fv_uuid(volume_uuid), class)
+    }
+
+    /// As [`Self::sks_req_new_key_for_class`], for key bag UUID `bag_uuid`
+    /// as it is (a new container's UUID names no mounted volume).
+    fn sks_req_new_key_for_class_raw(&self, bag_uuid: &[u8; 16], class: u32) -> Result<SksRequest> {
+        let params = Self::pfk_params(bag_uuid);
         let mut context = [0u8; PFK_FS_CONTEXT_LEN];
-        context[10..26].copy_from_slice(&bag_uuid);
+        context[10..26].copy_from_slice(bag_uuid);
         let mut body = image::Body::new();
         body.put_u32(PFK_NEW_VERSION)?;
         body.put_u64(SYSTEM_CLIENT)?;
@@ -1588,6 +2038,107 @@ unsafe extern "C" fn kernel_new_file_key(
         key.wrapped_ek.copy_from_slice(&generated.wrapped_ek);
         key.wrapped_ekwk_len = generated.wrapped_ekwk_len;
         key.wrapped_ek_len = generated.wrapped_ek_len;
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `volume_uuid` points to 16 readable bytes;
+/// `record_len` points to a writable `usize` holding the capacity of
+/// `record`, which is valid for writes of that many bytes.
+unsafe extern "C" fn kernel_new_volume_key(
+    context: *mut c_void,
+    volume_uuid: *const u8,
+    record: *mut u8,
+    record_len: *mut usize,
+) -> c_int {
+    let result: Result<()> = (|| {
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `volume_uuid` points to 16
+        // readable bytes for the duration of the call.
+        let volume_uuid = unsafe { input(volume_uuid, 16, 16)? };
+        let volume_uuid: &[u8; 16] = volume_uuid.try_into().map_err(|_| EINVAL)?;
+        if record.is_null() || record_len.is_null() {
+            return Err(EINVAL);
+        }
+        // SAFETY: `record_len` is non-null and, per this function's contract,
+        // a writable `usize` for the duration of the call.
+        let capacity = unsafe { *record_len };
+        if capacity < RECORD_MAX_LEN {
+            return Err(EINVAL);
+        }
+        let made = this.new_volume_key(volume_uuid)?;
+        // SAFETY: `record` is non-null and valid for writes of `capacity`
+        // bytes per this function's contract; `made.len()` is at most
+        // RECORD_MAX_LEN, which is no more than `capacity`.
+        let out = unsafe { core::slice::from_raw_parts_mut(record, made.len()) };
+        out.copy_from_slice(&made);
+        // SAFETY: as above, `record_len` is a writable `usize`.
+        unsafe { *record_len = made.len() };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `record` is valid for reads of `record_len` bytes.
+unsafe extern "C" fn kernel_retire_volume_key(
+    context: *mut c_void,
+    volume_uuid: *const u8,
+    record: *const u8,
+    record_len: usize,
+) -> c_int {
+    let result: Result<()> = (|| {
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `volume_uuid` points to 16
+        // readable bytes for the duration of the call.
+        let volume_uuid = unsafe { input(volume_uuid, 16, 16)? };
+        let volume_uuid: &[u8; 16] = volume_uuid.try_into().map_err(|_| EINVAL)?;
+        // SAFETY: per this function's contract `record` is readable for
+        // `record_len` bytes for the duration of the call.
+        let record = unsafe { input(record, record_len, RECORD_MAX_LEN)? };
+        this.retire_volume_key(volume_uuid, record)
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `container_uuid` points to 16 readable bytes; and
+/// `wrapped` is valid for writes of `WRAPPED_KEY_LEN` bytes.
+unsafe extern "C" fn kernel_new_media_key(
+    context: *mut c_void,
+    container_uuid: *const u8,
+    wrapped: *mut u8,
+) -> c_int {
+    let result: Result<()> = (|| {
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `container_uuid` points to 16
+        // readable bytes for the duration of the call.
+        let uuid = unsafe { input(container_uuid, 16, 16)? };
+        let uuid: &[u8; 16] = uuid.try_into().map_err(|_| EINVAL)?;
+        if wrapped.is_null() {
+            return Err(EINVAL);
+        }
+        let made = this.new_media_key(uuid)?;
+        // SAFETY: `wrapped` is non-null and valid for writes of
+        // `WRAPPED_KEY_LEN` bytes per this function's contract.
+        unsafe { core::ptr::copy_nonoverlapping(made.as_ptr(), wrapped, WRAPPED_KEY_LEN) };
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)

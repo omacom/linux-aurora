@@ -35,6 +35,7 @@ ARM64 Architecture
     sve
     tagged-address-abi
     tagged-pointers
+    tpidrro-cpu
     user4k
 
     features

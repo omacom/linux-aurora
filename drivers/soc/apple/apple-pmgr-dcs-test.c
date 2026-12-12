@@ -17,7 +17,8 @@ static void apple_pmgr_dcs_fake_command(u32 word, void __iomem *reg)
 	struct apple_pmgr_dcs_fixture *f = test->priv;
 	u32 actual = word;
 
-	KUNIT_ASSERT_PTR_EQ(test, reg, f->misc.devices[DEV_DCS].base);
+	KUNIT_ASSERT_PTR_EQ(test, (__force const void *)reg,
+			    (__force const void *)f->misc.devices[DEV_DCS].base);
 	KUNIT_ASSERT_LT(test, f->num_commands, ARRAY_SIZE(f->commands));
 	f->commands[f->num_commands++] = word;
 	if (f->fail_states & BIT(word))
@@ -43,11 +44,11 @@ static int apple_pmgr_dcs_test_init(struct kunit *test)
 	if (IS_ERR(misc->dev))
 		return PTR_ERR(misc->dev);
 	mutex_init(&misc->lock);
-	misc->devices[DEV_DCS].base = (void __iomem *)reg;
+	misc->devices[DEV_DCS].base = (__force void __iomem *)reg;
 	misc->devices[DEV_DCS].active_state = 9;
 	misc->devices[DEV_DCS].suspend_state = DCS_DEV_PSTATE_MIN_T600X;
 	misc->dcs_valid_states = DCS_VALID_STATES_T600X;
-	misc->devices[DEV_FABRIC].base = (void __iomem *)(reg + sizeof(u32));
+	misc->devices[DEV_FABRIC].base = (__force void __iomem *)(reg + sizeof(u32));
 	writel(0xa5000077, misc->devices[DEV_FABRIC].base);
 	misc->fabric_now = 7;
 	misc->devices[DEV_FABRIC].active_state = 7;

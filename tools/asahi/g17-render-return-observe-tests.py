@@ -10,6 +10,9 @@ for the end of the owner's run of publications against host stubs:
 
 - `retain_render_completions()`, `render_needs_rescan()`, `take_missed_event()`, `take_pair()`
   and `return_pair()` from drivers/gpu/drm/asahi/g17/runtime/render.rs;
+- `entry_parked_through()`, `owner_parked_through()`, `owner_parked_other_through()` and
+  `replay_parked()` from runtime/render/replay.rs, with the pair's `replay_front()`,
+  `replay_through()` and `replay_frontier()` and `Order::contains()`;
 - `next_render_observation()`, `next_render_observation_in()`, `try_fast_observe_render()`,
   `observe_returned_render()` and `fast_observe_renders()` from runtime/render/observe.rs,
   with the production `FastRenderOutcome` and `completion_noted()`.
@@ -31,7 +34,10 @@ d. structurally, that `render_direct()` returns the missed flag from `return_ren
    recovery, takes the collector with `try_lock()`, finishes it after the device mutex and
    otherwise requests the event pass or, for a rescan, the poll; and that `runtime_event_turn()`
    ends in its first hold a pass whose render completions are owed to borrowers or that leaves
-   only a rescan, arming the poll for it.
+   only a rescan, arming the poll for it;
+e. a pair with groups parked for replay is not lent for a preparation and stays visible to the
+   owner's later commands; the frontier recorded for a borrowed pair is the parked work other
+   slots' commands wait behind, until the pair returns.
 
 Each mutation restores the old behaviour or drops one part of the rule, and must fail an
 assertion of the compiled harness.
@@ -107,6 +113,16 @@ MUTATIONS = {
     'rescan-no-poll': [('direct', 'FastRenderOutcome::Rescan => self.shared.queue_poll(),', 'FastRenderOutcome::Rescan => {}')],
     'worker-rescan-slow-path': [('events', '                            rescan = true;\n                            true\n',
                                  '                            rescan = true;\n                            false\n')],
+    # (e) A pair with parked replays is lent, a borrowed pair's frontier is ignored, outlives the
+    # loan, or is not told apart by owner, or a command's own slot counts as a sibling.
+    'lend-parked': [('render', '        if pair.replay_front().is_some() {\n            return Err(EBUSY);\n        }\n', '')],
+    'borrowed-frontier-ignored': [('replay', 'borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)', 'false')],
+    'borrowed-frontier-any-owner': [('replay', 'borrowed_owner == owner && ', '')],
+    'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
+    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
+                               '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
+    'own-slot-is-sibling': [('replay', '        let mut mask = self.populated_mask & !(1u64 << slot);\n', '        let mut mask = self.populated_mask;\n')],
+    'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
                         'if render_clean && (compute_scan.is_some() || render_changed) {')],
 }
@@ -119,11 +135,14 @@ def build(mutation=None):
         'direct': (G17 / 'runtime/render/direct.rs').read_text(),
         'events': (G17 / 'runtime/events.rs').read_text(),
         'queue': (G17 / 'queue/render.rs').read_text(),
+        'replay': (G17 / 'runtime/render/replay.rs').read_text(),
     }
+    job = (G17 / 'job.rs').read_text()
     for name, old, new in MUTATIONS.get(mutation, []):
         assert files[name].count(old) == 1, (mutation, old)
         files[name] = files[name].replace(old, new)
-    render, observe, direct, events, queue = (files[k] for k in ('render', 'observe', 'direct', 'events', 'queue'))
+    render, observe, direct, events, queue, replay = (
+        files[k] for k in ('render', 'observe', 'direct', 'events', 'queue', 'replay'))
 
     def host(code):
         return (code.replace('pub(in crate::g17::runtime) ', '').replace('pub(in crate::g17) ', '')
@@ -132,13 +151,23 @@ def build(mutation=None):
                 .replace('crate::g17::queue::render::completion_noted', 'completion_noted')
                 .replace('crate::hw::t8140::queues::RENDER_SLOTS', 'RENDER_SLOTS')
                 .replace('crate::g17::now_ns()', 'now_ns()').replace('kick::Id::qid', 'Id::qid')
+                .replace('crate::g17::job::Order', 'Order').replace('super::Entry', 'Entry')
                 .replace('KBox<Pair>', 'Box<Pair>'))
 
-    outcome = host(item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome'))
+    outcome = host(item(observe, 'pub(in crate::g17::runtime) enum FastRenderOutcome') + "\nconst RENDER_EVENT_MASK_GRACE_NS: u64 = 500_000;\n" + item(observe, 'pub(in crate::g17::runtime) fn should_clear_render_event_masks('))
     noted = host(item(queue, 'pub(crate) fn completion_noted('))
     state_fns = host('\n'.join(item(render, signature) for signature in [
         '    fn entry(&self, slot: u8)', '    fn entry_mut(&mut self, slot: u8)', 'fn take_missed_event(',
         'fn take_pair(&mut self, slot: u8', 'fn return_pair(&mut self, slot: u8',
+    ]))
+    state_fns += host('\n'.join(item(replay, signature) for signature in [
+        'fn entry_parked_through(', 'pub(in crate::g17) fn owner_parked_through(',
+        'pub(in crate::g17) fn owner_parked_other_through(', 'pub(in crate::g17) fn replay_parked(',
+    ]))
+    order_fns = host(item(job, 'pub(crate) fn contains('))
+    parked_replay = item(queue, 'struct ParkedReplay {')
+    pair_fns = host('\n'.join(item(queue, signature) for signature in [
+        'pub(crate) fn replay_front(', 'pub(crate) fn replay_through(', 'pub(crate) fn replay_frontier(',
     ]))
     registry_fns = host('\n'.join(item(render, signature) for signature in [
         'pub(in crate::g17) fn render_needs_rescan(', 'pub(in crate::g17) fn retain_render_completions(',
@@ -168,7 +197,7 @@ def build(mutation=None):
             'None => Ok(FastRenderOutcome::Fallback),',
             'FastRenderOutcome::Fallback => self.shared.queue_event_records(),',
             'FastRenderOutcome::Rescan => self.shared.queue_poll(),',
-            'FastRenderOutcome::Done | FastRenderOutcome::Idle => {}', 'Ok(false) => Ok(()),',
+            'FastRenderOutcome::Done => {', 'if !firmware.queues.render_in_flight() {', 'self.shared.queue_idle(0);', 'FastRenderOutcome::Idle => {}', 'Ok(false) => Ok(()),',
             'Err(error) => Err(error),', 'drop(state);', 'batch.finish();', 'drop(collector);',
             'self.shared.note_changed();', 'drop(lease);', 'if let Err(error) = returned {',
             'self.shared.lose_device_quietly();'),
@@ -182,7 +211,8 @@ def build(mutation=None):
     }
     checks = '\n'.join(f'    assert!({str(ok).lower()}, "structure: {name}");' for name, ok in structure.items())
     return (TEMPLATE.replace('@@OUTCOME@@', outcome).replace('@@NOTED@@', noted).replace('@@STATE@@', state_fns)
-            .replace('@@REGISTRY@@', registry_fns).replace('@@FIRMWARE@@', firmware_fns)
+            .replace('@@ORDER@@', order_fns).replace('@@PAIR@@', pair_fns)
+            .replace('@@PARKED_REPLAY@@', parked_replay).replace('@@REGISTRY@@', registry_fns).replace('@@FIRMWARE@@', firmware_fns)
             .replace('@@STRUCTURE@@', checks))
 
 
@@ -209,7 +239,11 @@ fn now_ns() -> u64 { 1 }
 pub struct Id(u8);
 impl Id { fn qid(self) -> u8 { self.0 } }
 pub struct Context;
-pub struct Packet { context: Arc<Context>, ordinal: u64 }
+pub struct Order { sequence: u64 }
+impl Order {
+@@ORDER@@
+}
+pub struct Packet { context: Arc<Context>, ordinal: u64, order: Order }
 pub struct VmStatus;
 #[derive(Clone, Copy)]
 pub struct Dependencies;
@@ -234,20 +268,23 @@ impl DeferredBatch {
 
 pub struct Observed { ordinal: u64 }
 pub struct Host;
+@@PARKED_REPLAY@@
 /// A render pair: its published commands in order and the fragment stamp the GPU writes.
 pub struct Pair {
-    slot: u8, qids: [u8; 2], owner: u64, active: VecDeque<u64>, retired: Vec<u64>,
+    slot: u8, qids: [u8; 2], owner: Option<u64>, active: VecDeque<u64>, retired: Vec<u64>,
+    replay: VecDeque<ParkedReplay>,
     quarantined: bool, terminal: Option<(Arc<VmStatus>, i32)>, fault_at: Option<u64>,
 }
 impl Pair {
     fn slot(&self) -> u8 { self.slot }
     fn qids(&self) -> [u8; 2] { self.qids }
-    fn owner(&self) -> Option<u64> { Some(self.owner) }
-    fn matches(&self, owner: u64, _: &Arc<Context>) -> Result<bool> { Ok(owner == self.owner) }
+    fn owner(&self) -> Option<u64> { self.owner }
+    fn matches(&self, owner: u64, _: &Arc<Context>) -> Result<bool> { Ok(self.owner == Some(owner)) }
+@@PAIR@@
     fn published_in_flight(&self) -> bool { !self.quarantined && !self.active.is_empty() }
     fn in_flight(&self) -> bool { !self.active.is_empty() }
     fn stamp_waiting(&self) -> bool { false }
-    fn dependency_snapshot(&self) -> Dependencies { Dependencies }
+    fn snapshot_dependencies_into(&self, _out: &mut Dependencies) {}
     fn switch_in_flight(&self) -> Option<u64> { None }
     /// The front is done once both stamps cover it.
     fn observation_packet(&self, _masks: [u64; 2], stamps: [u32; 2], state: u32) -> Result<Option<u64>> {
@@ -277,13 +314,24 @@ impl Pair {
 struct Entry {
     reservation: Reservation, pair: Option<Box<Pair>>, preparing: Option<Arc<Packet>>,
     borrowed_active: bool, borrowed_dependencies: Option<Dependencies>, borrowed_switch: Option<u64>,
-    event_masks: [u64; 2], missed_event: bool, closed: bool,
+    borrowed_replay: Option<(u64, u64)>,
+    event_masks: [u64; 2], event_noted_ns: u64, missed_event: bool, closed: bool,
     pending_error: Option<(Arc<VmStatus>, i32)>, pending_timeout: bool, growing: bool,
 }
-pub struct RenderState { entries: Vec<Option<Entry>>, replay: bool }
+impl Entry {
+    fn snapshot_dependencies(&mut self) { self.borrowed_dependencies = Some(Dependencies); }
+    fn clear_dependencies(&mut self) { self.borrowed_dependencies = None; }
+}
+pub struct RenderState { entries: Vec<Option<Entry>>, populated_mask: u64 }
 impl RenderState {
 @@STATE@@
-    fn replay_parked(&self) -> bool { self.replay }
+    fn populated_in(&self, start: usize, end: usize) -> u64 {
+        let end = end.min(self.entries.len());
+        if start >= end { return 0; }
+        let low = !0u64 << start;
+        let high = if end >= 64 { !0u64 } else { (1u64 << end) - 1 };
+        self.populated_mask & low & high
+    }
     fn collect_retired(&mut self, _slot: usize) -> Result { Ok(()) }
 }
 pub struct Registry { render: RenderState }
@@ -323,17 +371,19 @@ const OWNER: u64 = 3;
 const FRAGMENT_QID: u8 = 21;
 
 fn pair(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Box<Pair> {
-    Box::new(Pair { slot, qids, owner: OWNER, active: ordinals.iter().copied().collect(), retired: Vec::new(),
+    Box::new(Pair { slot, qids, owner: Some(OWNER), active: ordinals.iter().copied().collect(), retired: Vec::new(),
+        replay: VecDeque::new(),
         quarantined: false, terminal: None, fault_at: None })
 }
 fn entry(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Entry {
     Entry { reservation: Reservation { slot, ids: [Id(qids[0]), Id(qids[1])], owner: OWNER },
         pair: Some(pair(slot, qids, ordinals)), preparing: None, borrowed_active: false,
-        borrowed_dependencies: None, borrowed_switch: None, event_masks: [0; 2], missed_event: false,
+        borrowed_dependencies: None, borrowed_replay: None, borrowed_switch: None, event_masks: [0; 2], event_noted_ns: 0, missed_event: false,
         closed: false, pending_error: None, pending_timeout: false, growing: false }
 }
 fn firmware(entries: Vec<Option<Entry>>) -> Firmware {
-    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries, replay: false } },
+    let populated_mask = entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() { m | (1u64 << i) } else { m });
+    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries, populated_mask } },
         init: Init { stamps: (0..128).map(|_| AtomicU32::new(0)).collect(), recovery_state: AtomicU32::new(0) },
         primary: Primary { state: StateStub { shared: SharedStub { event_records: AtomicUsize::new(0) } } },
         grow: false, settled: Vec::new() }
@@ -350,7 +400,9 @@ fn mask(qid: u8) -> [u64; 2] {
 fn retired(batch: &mut DeferredBatch) -> Vec<u64> {
     batch.finish().into_iter().map(|d| match d { Deferred::Retired(o) => o, Deferred::Failed(o) => 1000 + o }).collect()
 }
-fn packet(ordinal: u64) -> Arc<Packet> { Arc::new(Packet { context: Arc::new(Context), ordinal }) }
+fn packet(ordinal: u64) -> Arc<Packet> {
+    Arc::new(Packet { context: Arc::new(Context), ordinal, order: Order { sequence: ordinal } })
+}
 /// The direct path's loan: the production take_pair(), a publication, the production return_pair().
 fn lend(fw: &mut Firmware, slot: u8, ordinal: u64) -> Box<Pair> {
     fw.queues.render.take_pair(slot, OWNER, &packet(ordinal)).unwrap()
@@ -447,7 +499,7 @@ fn main() {
                 1 => e2.pending_timeout = true,
                 2 => e2.closed = true,
                 3 => e2.growing = true,
-                4 => fw.queues.render.replay = true,
+                4 => e2.pair.as_mut().unwrap().replay.push_back(ParkedReplay { packet: packet(1) }),
                 5 => fw.recovery.pending = true,
                 _ => room = 1,
             }
@@ -468,6 +520,47 @@ fn main() {
     assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Fallback));
     assert_eq!(fw.settled, vec![1], "the terminal is settled, not dropped");
     assert_eq!(retired(&mut collector), vec![1000, 1001]);
+
+    // (e) Groups 5 and 6 of slot 1 are parked for replay.
+    const OTHER: u64 = 4;
+    let mut fw = firmware(vec![None, Some(entry(1, qids, &[])), Some(entry(2, other, &[]))]);
+    for ordinal in [5, 6] {
+        fw.queues.render.entries[1].as_mut().unwrap().pair.as_mut().unwrap().replay.push_back(ParkedReplay { packet: packet(ordinal) });
+    }
+    assert!(matches!(fw.queues.render.take_pair(1, OWNER, &packet(7)), Err(EBUSY)),
+        "a pair with parked replays is not lent");
+    {
+        let e1 = fw.queues.render.entries[1].as_ref().unwrap();
+        assert!(e1.pair.is_some() && e1.preparing.is_none() && e1.borrowed_dependencies.is_none()
+            && e1.borrowed_replay.is_none(), "a refused loan leaves the pair resident");
+    }
+    let parked = |render: &RenderState| {
+        (render.replay_parked(),
+            [None, Some(4), Some(5), Some(9)].map(|through| render.owner_parked_through(OWNER, through)),
+            render.owner_parked_through(OTHER, Some(9)),
+            [(1, Some(9), None), (2, Some(9), None), (2, None, Some(9)), (2, Some(4), Some(4))].map(
+                |(slot, through, tiling)| render.owner_parked_other_through(OWNER, slot, through, tiling)))
+    };
+    let expected = (true, [false, false, true, true], false, [false, true, true, false]);
+    assert_eq!(parked(&fw.queues.render), expected, "resident parked work precedes what waits through it");
+    // Growth and rebinding borrow such a pair, recording its frontier first.
+    {
+        let e1 = fw.queues.render.entries[1].as_mut().unwrap();
+        let pair = e1.pair.as_ref().unwrap();
+        e1.borrowed_replay = pair.replay_frontier();
+        assert_eq!(e1.borrowed_replay, Some((OWNER, 5)));
+        e1.preparing = Some(packet(7));
+    }
+    let lent = fw.queues.render.entries[1].as_mut().unwrap().pair.take().unwrap();
+    assert_eq!(parked(&fw.queues.render), expected, "a borrowed pair's parked work still precedes it");
+    put_back(&mut fw, 1, lent);
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().borrowed_replay, None,
+        "the returned pair answers for itself");
+    fw.queues.render.entries[1].as_mut().unwrap().pair.as_mut().unwrap().replay.clear();
+    assert_eq!(parked(&fw.queues.render), (false, [false; 4], false, [false; 4]));
+    let lent = lend(&mut fw, 1, 8);
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().borrowed_replay, None);
+    put_back(&mut fw, 1, lent);
 
     // (c) Three threads: a publisher lending and returning slot 1, the event worker, the GPU.
     const PASSES: u64 = 4000;

@@ -1,5 +1,5 @@
 G17 capacity diagnostics
-=======================
+========================
 
 The read-only ``/sys/kernel/debug/aurora-g17/capacity`` file samples the live
 firmware session. It does not wake firmware or reclaim resources. An absent

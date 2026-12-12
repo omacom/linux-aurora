@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T8112 with macOS 27 system firmware (27.2 stub): the boot loader may hand
+ * the ANE firmware iBoot preloaded over, and the driver then starts it cold
+ * on the shared AP-direct backend, whose private firmware surfaces need a
+ * cache-coherent client. The 13.5 legacy path keeps its own description.
+ */
+
+&ane {
+	dma-coherent;
+};

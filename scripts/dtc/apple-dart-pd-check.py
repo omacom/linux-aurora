@@ -13,8 +13,10 @@ wait for its state forever. A disabled DART that no enabled device uses (a
 device is enabled when it and every node above it are okay) is skipped: the
 block is off as a whole, which is consistent.
 
-Exempt: the DARTs of the SEP and of the AOP. Those coprocessors run from
-before the handoff on states the AP never switches off. Also exempt: a DART
+Exempt: the DARTs of the SEP, the AOP, and the T8152 MTP (which shares the
+always-on SBR DART with AOP/PMP and has no AP power-gates in the ADT). Those
+coprocessors run from before the handoff on states the AP never switches off.
+Also exempt: a DART
 that is a child of a device node (not a bus) with power-domains of its own,
 such as a USB4 router's. Its parent's driver populates it after powering the
 parent's domains, so it is covered by them; the parent's domains must then be
@@ -44,6 +46,7 @@ BUSES = ("simple-bus", "simple-pm-bus", "simple-mfd", "isa")
 EXEMPT = (
     (re.compile(r"apple,sep$"), "SEP"),
     (re.compile(r"apple,(t\d+-)?aop$"), "AOP"),
+    (re.compile(r"apple,t8152-mtp-hid$"), "MTP"),
 )
 
 

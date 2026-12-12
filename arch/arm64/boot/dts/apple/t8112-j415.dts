@@ -21,8 +21,6 @@
 	aliases {
 		bluetooth0 = &bluetooth0;
 		keyboard = &keyboard;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		sep = &sep;
 		wifi0 = &wifi0;
 	};
@@ -41,6 +39,14 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j415", "apple,panel";
 		width-mm = <327>;
@@ -193,20 +199,14 @@
 	status = "okay";
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
 &aop {
-	status = "okay";
+	accel {
+		compatible = "apple,t8112-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t8112-aop-gyro", "apple,aop-gyro";
+	};
 };
 
 &aop_audio {
@@ -218,8 +218,11 @@
 	sound {
 		compatible = "apple,j415-macaudio", "apple,macaudio";
 		model = "MacBook Air J415";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -240,6 +243,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -270,6 +274,15 @@
 
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j415.bin";
+		/* Touch states and path IDs verified from J415 hid-recorder traces (#3565). */
+		apple,touch-states;
+		/*
+		 * Hand classes (6, 7, 8, 12) past 12 mm on two reports, any
+		 * contact past 22 mm at once: J415 fingers peak at 1098 (with
+		 * brief class-12 flickers at 952-975), flat thumbs peak at
+		 * 1865 (class 1), and resting palms report class 7 at 1438-2562.
+		 */
+		apple,palm-tool-area = <1200 2200>;
 	};
 
 	keyboard: keyboard {
@@ -322,3 +335,6 @@
 
 
 #include "t8112-j415-peripherals.dtsi"
+#include "t8112-j413-j415-j493-sleep.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"

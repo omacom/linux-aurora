@@ -387,6 +387,257 @@ static void pmp_start_t6030_external_first_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/*
+ * A report that defers requests until an independently started PMP runs:
+ * apple_pmp_report_defer_ready() returns -EIO until the PMP reports ready,
+ * deferred requests have been flushed, and both tgt_read and actual hold the
+ * entry's bit.
+ */
+static void pmp_defer_wait_ready_test(struct kunit *test)
+{
+	struct apple_pmp_report_offsets offs = {
+		.tgt_read = 0x00,
+		.tgt_write = 0x08,
+		.actual = 0x10,
+		.status = 0x18,
+		.defer_requests = true,
+	};
+	struct device *dev;
+	struct device_node node = {};
+	struct apple_pmp_report rep = {};
+	u64 regs[4] = {};
+
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->of_node = &node;
+	rep.dev = dev;
+	rep.offsets = &offs;
+	rep.base = (__force void __iomem *)regs;
+	rep.defer = true;
+
+	/* PMP not running yet. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* PMP running, but deferred requests not flushed yet. */
+	regs[offs.status / sizeof(u64)] = PMP_REPORT_READY;
+	regs[offs.tgt_read / sizeof(u64)] = BIT_ULL(9);
+	regs[offs.actual / sizeof(u64)] = BIT_ULL(9);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* Flushed, but request bit not set or not yet acknowledged. */
+	rep.defer = false;
+	regs[offs.tgt_read / sizeof(u64)] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+	regs[offs.tgt_read / sizeof(u64)] = BIT_ULL(9);
+	regs[offs.actual / sizeof(u64)] = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+
+	/* Running, flushed, requested, and acknowledged. */
+	regs[offs.actual / sizeof(u64)] = BIT_ULL(9);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), 0);
+	/* Another bit still unacknowledged returns -EIO. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 10), -EIO);
+}
+
+#define PST_NONSEED_ID		26U
+#define PST_DVFS_UPDATE		0x20U
+#define PST_DVFS_FIRST		4U
+#define PST_DVFS_COUNT		4U
+#define PST_DVFS_ENTRY		5U
+#define PST_DVFS_SLOT		(PST_DVFS_ENTRY - PST_DVFS_FIRST)
+#define PST_DVFS_MMIO_IDX	((PST_DVFS_UPDATE + 8U * PST_DVFS_ENTRY) / sizeof(u64))
+#define PST_DVFS_ON		0x2000000200000000ULL
+#define PST_DVFS_OFF		0x2000000000000000ULL
+
+static const struct apple_pmp_report_offsets pst_dvfs_offsets = {
+	.tgt_read = 0x00,
+	.tgt_write = 0x08,
+	.actual = 0x10,
+	.status = 0x18,
+	.update = PST_DVFS_UPDATE,
+	.dvfs_first = PST_DVFS_FIRST,
+	.dvfs_count = PST_DVFS_COUNT,
+	.starts_pmp = true,
+	.name = "TEST",
+	.fallback = "test.enable=0",
+};
+
+static void pst_report_unregister(void *data)
+{
+	struct pst *t = data;
+
+	t->rep.dev->of_node = NULL;
+	mutex_lock(&apple_pmp_reports_lock);
+	list_del_rcu(&t->rep.list);
+	mutex_unlock(&apple_pmp_reports_lock);
+	synchronize_rcu();
+}
+
+static struct pst *pst_new_dvfs(struct kunit *test,
+				struct apple_pmp_report_entry **ent_out, bool no_ack)
+{
+	struct device_node *rep_node;
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new(test);
+
+	rep_node = kunit_kzalloc(test, sizeof(*rep_node), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rep_node);
+	ent = kunit_kzalloc(test, sizeof(*ent), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ent);
+	t->regs = kunit_kzalloc(test, 16 * sizeof(u64), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->regs);
+	t->rep.dvfs_shadow = kunit_kcalloc(test, PST_DVFS_COUNT,
+					   sizeof(*t->rep.dvfs_shadow), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->rep.dvfs_shadow);
+
+	t->rep.offsets = &pst_dvfs_offsets;
+	t->rep.base = (__force void __iomem *)t->regs;
+	t->rep.dev->of_node = rep_node;
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED);
+
+	ent->report_node = rep_node;
+	ent->id = PST_NONSEED_ID;
+	ent->no_ack = no_ack;
+	ent->dvfs = true;
+	ent->dvfs_entry = PST_DVFS_ENTRY;
+	ent->dvfs_on = PST_DVFS_ON;
+	ent->dvfs_off = PST_DVFS_OFF;
+	if (no_ack)
+		t->rep.no_ack |= BIT_ULL(PST_NONSEED_ID);
+
+	mutex_lock(&apple_pmp_reports_lock);
+	list_add_tail_rcu(&t->rep.list, &apple_pmp_reports);
+	mutex_unlock(&apple_pmp_reports_lock);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pst_report_unregister, t), 0);
+	*ent_out = ent;
+	return t;
+}
+
+/*
+ * A non-seed request before PMP startup must leave the MMIO request word equal
+ * to the seed so startup succeeds; once READY, both request bit and DVFS level
+ * are programmed in MMIO.
+ */
+static void pmp_start_nonseed_deferred_replay_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_read / sizeof(u64)], PST_SEED);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, t->rep.dvfs_shadow[PST_DVFS_SLOT], PST_DVFS_ON);
+
+	KUNIT_ASSERT_EQ(test, pst_wait(t, 0, 5000), 0);
+	KUNIT_EXPECT_TRUE(test, t->st.ready);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)],
+			PST_SEED | BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+
+	/* Post-READY release drops DVFS first and clears the request bit. */
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED | BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_off(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_OFF);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], PST_SEED);
+	pst_drain(t);
+}
+
+/*
+ * A non-seed request raised and withdrawn before PMP startup coalesces in the
+ * shadow and leaves both request bit and DVFS entry unprogrammed on replay.
+ */
+static void pmp_start_nonseed_cleared_before_start_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_off(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->rep.dvfs_shadow[PST_DVFS_SLOT], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], 0ULL);
+
+	KUNIT_ASSERT_EQ(test, pst_wait(t, 0, 5000), 0);
+	KUNIT_EXPECT_TRUE(test, t->st.ready);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], 0ULL);
+	pst_drain(t);
+}
+
+/* Seeded (e.g. DISP/DISPEXT) requests before startup are written immediately. */
+static void pmp_start_seed_not_deferred_test(struct kunit *test)
+{
+	struct pst *t = pst_new(test);
+
+	pst_write(t, pst_offsets.tgt_read, 0);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 0, true, false), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_offsets.tgt_write / sizeof(u64)], BIT_ULL(0));
+
+	/* Non-seed bit stays deferred and cannot pollute the seed word. */
+	pst_write(t, pst_offsets.tgt_read, BIT_ULL(0));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, PST_NONSEED_ID, true, true), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_offsets.tgt_write / sizeof(u64)], BIT_ULL(0));
+
+	/* Second seed bit is still written immediately. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 5, true, true), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_offsets.tgt_write / sizeof(u64)], PST_SEED);
+	pst_drain(t);
+}
+
+/* Failed startup leaves non-seed requests unprogrammed and tears down cleanly. */
+static void pmp_start_nonseed_failed_start_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+
+	t->pmp.ack = 0;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, pst_wait(t, 0, 5000), -EIO);
+	KUNIT_EXPECT_FALSE(test, t->st.ready);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], 0ULL);
+
+	/* Subsequent non-seed requests after failed start remain held. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)], 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], 0ULL);
+	pst_drain(t);
+}
+
+/* A non-seed apple,no-ack entry skips ACK polling on replay and runtime toggles. */
+static void pmp_start_nonseed_no_ack_skips_poll_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+	unsigned long start_jiffies;
+
+	/* Hardware never sets PST_NONSEED_ID in actual. */
+	t->pmp.ack = PST_ACK;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+
+	start_jiffies = jiffies;
+	KUNIT_ASSERT_EQ(test, pst_wait(t, 0, 5000), 0);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start_jiffies), 500U);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)],
+			PST_SEED | BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+
+	/* Runtime off/on with actual missing the bit must skip the 50 ms poll. */
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED | BIT_ULL(PST_NONSEED_ID));
+	start_jiffies = jiffies;
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_off(&ent->genpd), 0);
+	pst_write(t, pst_dvfs_offsets.tgt_read, PST_SEED);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start_jiffies), 40U);
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)],
+			PST_SEED | BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+	pst_drain(t);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -402,6 +653,12 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_teardown_while_waiting_test),
 	KUNIT_CASE(pmp_start_teardown_idle_test),
 	KUNIT_CASE(pmp_start_entry_teardown_test),
+	KUNIT_CASE(pmp_defer_wait_ready_test),
+	KUNIT_CASE(pmp_start_nonseed_deferred_replay_test),
+	KUNIT_CASE(pmp_start_nonseed_cleared_before_start_test),
+	KUNIT_CASE(pmp_start_seed_not_deferred_test),
+	KUNIT_CASE(pmp_start_nonseed_failed_start_test),
+	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
 	{}
 };
 
@@ -565,6 +822,60 @@ static void pmp_fast_die_lookup_test(struct kunit *test)
  * SOC-DEV-DVFS 55 to 70. An entry is read in 16 bytes from the base and
  * written in 8 bytes from the update aperture.
  */
+/*
+ * The T6030 report as its PMP's table of PTD entries gives it: PMP-STATUS 0x1,
+ * SOC-DEV-PS-REQ 0x118, SOC-DEV-PS-ACK 0x11c, SOC-DEV-DVFS 0x120 to 0x12f, and
+ * FAST-DIE-CE 0x151 (E, P). An entry is read in 16 bytes from the base and
+ * written in 8 bytes from the update aperture.
+ */
+static void pmp_fast_die_t6030_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6030-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 0x151 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0x118 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0x118 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 0x11c * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 0x120);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x12f);
+}
+
+/*
+ * The T8132 report as its PMP's table of PTD entries gives it: PMP-STATUS 1,
+ * SOC-DEV-PS-REQ 392, SOC-DEV-PS-ACK 400, SOC-DEV-DVFS 408 to 431, and
+ * FAST-DIE-CE 465 (E, P). An entry is read in 16 bytes from the base and
+ * written in 8 bytes from the update aperture.
+ */
+static void pmp_fast_die_t8132_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8132-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 465 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 392 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 392 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 400 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 408);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 431);
+}
+
 static void pmp_fast_die_t8142_test(struct kunit *test)
 {
 	const struct apple_pmp_report_offsets *offs = NULL;
@@ -589,11 +900,115 @@ static void pmp_fast_die_t8142_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
 }
 
+static void pmp_fast_die_t8152_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8152-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die, 15 * 16);
+	KUNIT_EXPECT_EQ(test, offs->fast_die_lanes, 2);
+	KUNIT_EXPECT_TRUE(test, offs->fast_die_wide);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 39 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 39 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 47 * 16);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 55);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 70);
+	KUNIT_EXPECT_TRUE(test, offs->running_any);
+	KUNIT_EXPECT_TRUE(test, offs->defer_requests);
+	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
+}
+
+/*
+ * After apple_pmp_report_mark_crashed_list() marks a report crashed on an
+ * isolated list, apple_pmp_report_running() returns false even while the SRAM
+ * status word still reads ready, and apple_pmp_report_set_state() returns
+ * without polling the unacknowledged actual word. Keep the live global
+ * apple_pmp_reports list untouched so running KUnit on live hardware cannot
+ * mark a real report crashed.
+ */
+static void pmp_report_mark_crashed_test(struct kunit *test)
+{
+	struct apple_pmp_report_offsets offs = {
+		.tgt_read = 0x00,
+		.tgt_write = 0x00,
+		.status = 0x08,
+		.actual = 0x18,
+	};
+	struct {
+		struct device rep_dev;
+		struct device pmp_dev;
+		struct device_node rep_node;
+		struct apple_pmp_report rep;
+		u64 regs[4];
+	} *ctx;
+	LIST_HEAD(reports);
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	ctx->rep_dev.of_node = &ctx->rep_node;
+	ctx->rep.dev = &ctx->rep_dev;
+	ctx->rep.offsets = &offs;
+	ctx->rep.base = (__force void __iomem *)ctx->regs;
+	spin_lock_init(&ctx->rep.lock);
+	ctx->regs[offs.status / sizeof(u64)] = PMP_REPORT_READY;
+	list_add_tail_rcu(&ctx->rep.list, &reports);
+
+	KUNIT_EXPECT_TRUE(test, apple_pmp_report_running(&ctx->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&ctx->rep, 9), -EIO);
+
+	/* Mark the isolated report crashed while SRAM status still reads ready. */
+	apple_pmp_report_mark_crashed_list(&reports, &ctx->pmp_dev);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_running(&ctx->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&ctx->rep, 9), -EIO);
+
+	/* Votes update shadow/request and return 0 without waiting for ack. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&ctx->rep, 9, true, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->rep.shadow, BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, ctx->regs[0], BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&ctx->rep, 9, false, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->rep.shadow, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->regs[0], 0ULL);
+}
+
+static void pmp_fast_die_t6031_test(struct kunit *test)
+{
+	const struct apple_pmp_report_offsets *offs = NULL;
+	const struct of_device_id *id;
+
+	for (id = apple_pmp_report_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t6031-pmp-v2-report"))
+			offs = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, offs);
+
+	KUNIT_EXPECT_EQ(test, offs->status, 0x1 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_read, 0x200 * 16);
+	KUNIT_EXPECT_EQ(test, offs->tgt_write, offs->update + 0x200 * 8);
+	KUNIT_EXPECT_EQ(test, offs->actual, 0x208 * 16);
+	KUNIT_EXPECT_EQ(test, offs->update, 0x10000);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first, 0x210);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_count, 48);
+	KUNIT_EXPECT_EQ(test, offs->dvfs_first + offs->dvfs_count - 1, 0x23f);
+	KUNIT_EXPECT_TRUE(test, offs->starts_pmp);
+	KUNIT_EXPECT_TRUE(test, offs->devices_ordered);
+}
+
 static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lanes_test),
 	KUNIT_CASE(pmp_fast_die_running_test),
 	KUNIT_CASE(pmp_fast_die_lookup_test),
+	KUNIT_CASE(pmp_fast_die_t6030_test),
+	KUNIT_CASE(pmp_fast_die_t6031_test),
+	KUNIT_CASE(pmp_fast_die_t8132_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
+	KUNIT_CASE(pmp_fast_die_t8152_test),
+	KUNIT_CASE(pmp_report_mark_crashed_test),
 	{}
 };
 

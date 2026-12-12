@@ -46,7 +46,7 @@ pub(crate) fn refuse_probe(pdev: &platform::Device<Core<'_>>, chip: Chip) -> Err
 /// Whether the M3 runtime may start on this T8122 (M3, G15G), whose GPU the boot loader handed
 /// over: its identity gate passes (only DT properties are read) and the backend selection allows
 /// the board. The runtime then admits the boot loader's description, and refuses the SoC unless
-/// `asahi.t8122_start=1` arms the start ([`t8122_start`]).
+/// `aurora.t8122_start=1` arms the start ([`t8122_start`]).
 #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
 pub(crate) fn t8122_admitted(pdev: &platform::Device<Core<'_>>) -> Result<&'static m3_soc::Soc> {
     let identity = t8122_admission::read_identity(pdev).map_err(|error| {
@@ -123,6 +123,8 @@ mod m3_resources;
 mod m3_rtkit;
 #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
 mod m3_runtime;
+#[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+pub(crate) mod m3_stats;
 #[cfg(any(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_DRM_ASAHI_G14_V27_2))]
 pub(crate) mod m3_submit;
 #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
@@ -201,6 +203,8 @@ mod t8122_hwdata;
 pub(crate) mod m3_init_26;
 mod m3_profile;
 mod m3_recovery;
+#[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
+mod m3_sleep_steps;
 pub(crate) mod m3_mmio_26;
 
 #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]

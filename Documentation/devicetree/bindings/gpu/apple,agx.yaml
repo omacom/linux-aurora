@@ -24,11 +24,19 @@ properties:
           - apple,agx-t8132
           - apple,agx-t8140
           - apple,agx-t8142
+          - apple,agx-t8152
       - items:
           - enum:
               - apple,agx-g17c
               - apple,agx-g17d
           - const: apple,agx-g17s
+      - description:
+          G17C firmware handoff with the SoC fallback required by installed
+          boot loaders when filling operating points and firmware resources.
+        items:
+          - const: apple,agx-g17c
+          - const: apple,agx-g17s
+          - const: apple,agx-t6050
       - items:
           - const: apple,agx-t8103
           - const: apple,agx-g13g
@@ -48,11 +56,11 @@ properties:
 
   reg:
     minItems: 1
-    maxItems: 2
+    maxItems: 4
 
   reg-names:
     minItems: 1
-    maxItems: 2
+    maxItems: 4
 
   power-domains:
     maxItems: 1
@@ -140,6 +148,9 @@ properties:
 
   operating-points-v2: true
 
+  "#cooling-cells":
+    const: 2
+
   apple,csafr-min-sram-microvolt:
     maxItems: 1
     description: Loader-filled SRAM voltage floor for the CS and AFR domains.
@@ -221,6 +232,22 @@ properties:
       Relative frequency of the populated A ladder above the base state,
       in percent, followed by zeros for the five unused selectors.
 
+  apple,pwr-filter-time-constant:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Time constant of the GPU power controller's input filter, from the ADT
+
+  apple,pwr-integral-gain:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Integral gain of the GPU power controller, an IEEE 754 single from the ADT
+
+  apple,pwr-integral-min-clamp:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Lower clamp of the GPU power controller's integral term, from the ADT
+
+  apple,pwr-proportional-gain:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Proportional gain of the GPU power controller, an IEEE 754 single from the ADT
+
   apple,core-leak-coef:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:
@@ -276,8 +303,12 @@ allOf:
     then:
       description:
         The M5 Pro and M5 Ultra GPUs use one MMIO range and two firmware
-        mailbox roles. Their firmware graph supplies the performance tables,
-        so they have no operating-point table in the board DT.
+        mailbox roles. The driver has each board's performance states. A boot
+        loader may fill operating-point tables (operating-points-v2 with one
+        core and one SRAM cell per voltage table, apple,afr-opp and
+        apple,cs-opp, apple,csafr-min-sram-microvolt) with the part's own
+        voltages from the ADT; the driver takes those voltages when every
+        state's frequency is the board's.
       properties:
         reg:
           maxItems: 1
@@ -378,8 +409,19 @@ allOf:
         - apple,aon-ptd
     else:
       properties:
-        apple,csafr-min-sram-microvolt: false
         apple,aon-ptd: false
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              enum:
+                - apple,agx-g17s
+                - apple,agx-g17c
+                - apple,agx-g17d
+    then:
+      properties:
+        apple,csafr-min-sram-microvolt: false
   - if:
       properties:
         compatible:
@@ -445,6 +487,9 @@ allOf:
             - description:
                 Data segments of both GPU firmware roles, where each keeps
                 its crash log
+            - description:
+                Text segments of both GPU firmware roles, back to back,
+                identifying the loaded GPU firmware
         memory-region-names:
           minItems: 3
           items:
@@ -452,6 +497,7 @@ allOf:
             - const: pagetables
             - const: handoff
             - const: fw-data
+            - const: fw-text
       required:
         - power-domains
         - operating-points-v2
@@ -556,6 +602,7 @@ allOf:
                 - apple,agx-t8132
                 - apple,agx-t8140
                 - apple,agx-t8142
+                - apple,agx-t8152
     then:
       properties:
         reg:
@@ -640,7 +687,65 @@ allOf:
         - memory-region-names
         - power-domains
         - operating-points-v2
-    else:
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,agx-t8152
+    then:
+      properties:
+        reg:
+          items:
+            - description: GPU block MMIO registers
+            - description: SGX PSD service block
+            - description: GFX ASC PSD service block
+            - description: GFX1 ASC PSD service block
+        reg-names:
+          items:
+            - const: sgx
+            - const: psd-sgx
+            - const: psd-gfx-asc
+            - const: psd-gfx1-asc
+        mboxes:
+          items:
+            - description: GFX coprocessor mailbox
+            - description: GFX1 coprocessor mailbox
+        memory-region:
+          items:
+            - description: GPU MMU TTBs
+            - description: GPU MMU page tables
+            - description: Shared GPU MMU handoff structure
+            - description: Shared L2 page tables
+            - description: GFX firmware data
+            - description: GFX1 firmware data
+            - description: GFX firmware shared read-only data
+            - description: GFX1 firmware shared read-only data
+        memory-region-names:
+          items:
+            - const: ttbs
+            - const: pagetables
+            - const: handoff
+            - const: shared-l2
+            - const: gfx-data
+            - const: gfx1-data
+            - const: gfx-data-shared-ro
+            - const: gfx1-data-shared-ro
+      required:
+        - reg-names
+        - mboxes
+        - memory-region
+        - memory-region-names
+
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum:
+                - apple,agx-t8142
+                - apple,agx-t8152
+    then:
       properties:
         memory-region:
           maxItems: 6

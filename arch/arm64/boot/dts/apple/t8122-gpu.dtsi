@@ -41,6 +41,7 @@
 		power-domains = <&ps_gfx>;
 		/* Do not hold back ps_gfx sync_state() if the GPU never probes. */
 		post-init-providers = <&ps_gfx>;
+		apple,clpc = <&clpc>;
 		mboxes = <&agx_mbox>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>,
 				<&uat_handoff>, <&uat_pagetables_l2>;
@@ -53,6 +54,7 @@
 		apple,firmware-compat = <0 0 0>;
 
 		operating-points-v2 = <&gpu_opp>;
+		#cooling-cells = <2>;
 
 		/* The boot loader sets "okay" as its last step. */
 		status = "disabled";
@@ -65,6 +67,8 @@
 	agx_mbox: mbox@292408000 {
 		compatible = "apple,t8122-agx-asc-mailbox";
 		reg = <0x2 0x92408000 0x0 0x4000>;
+		/* The firmware's idle event notifications need not wake the system. */
+		apple,hold-rx-in-sleep;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 723 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 724 IRQ_TYPE_LEVEL_HIGH>,

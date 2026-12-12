@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The left-back port's (ATC0) USB4 DisplayPort tunnel clocks on T6050, as the left-front and
+ * right ports' (t6050-atc1-dp-tunnel.dtsi, t6050-atc2-dp-tunnel.dtsi): the PHY's dp0..dp3 power
+ * domains. t6050-atc0.dtsi already gives the PHY its DP IN pixel clock source register and the
+ * router its DP IN interrupts (ADT atc0-dpin0..3). For boards that enable the ATC0 router.
+ */
+
+&ps_atc0_common_dp_0 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_1 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_2 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_3 {
+	status = "okay";
+};
+
+&atc0_phy {
+	power-domains = <&ps_atc0_usb_aon>, <&ps_atc0_common>, <&ps_atc0_phymxwrap>,
+			<&ps_atc0_usb>, <&ps_atc0_common_dp_0>, <&ps_atc0_common_dp_1>,
+			<&ps_atc0_common_dp_2>, <&ps_atc0_common_dp_3>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
+};

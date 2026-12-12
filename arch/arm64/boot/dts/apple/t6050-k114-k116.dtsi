@@ -51,20 +51,21 @@
 			/* Format properties will be added by the loader */
 			/* Scanned out by the internal DCP, handed off or not. */
 			display = <&dcp>;
+			panel = <&panel>;
+			post-init-providers = <&panel>;
 			status = "disabled";
 		};
 	};
+};
 
+#include "t6050-kbd-backlight.dtsi"
+
+/ {
 	led-controller {
-		compatible = "pwm-leds";
-
-		/* ADT /arm-io/pwm0/kbd-backlight: default-hz 25000 */
+		/* Here the keyboard light keeps its "apple::" name and no boot state */
 		led-0 {
-			pwms = <&fpwm0 0 40000>;
 			label = "apple::kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
+			/delete-property/ default-state;
 		};
 
 		/*
@@ -72,13 +73,16 @@
 		 * Keep whatever state the boot loader left it in. The ADT's brightness
 		 * mapping (nits-to-pwm-percentage, calibrated per device through syscfg
 		 * CGBl) is policy for user space, and its use-enable-pulse is not
-		 * handled yet.
+		 * handled yet. As on macOS, it is lit only while the built-in panel is:
+		 * appledrm's "apple-panel" trigger turns it off with the panel (lid
+		 * closed, DPMS off) and back on at the level it was bound with.
 		 */
 		led-1 {
 			pwms = <&fpwm1 0 40000>;
 			label = "apple::logo";
 			max-brightness = <255>;
 			default-state = "keep";
+			linux,default-trigger = "apple-panel";
 		};
 	};
 };
@@ -293,25 +297,34 @@
 };
 
 /*
- * The PMU's RTC and its alarm. The four boards' ADTs (27.2) give the PMU
- * (nub-spmi0/spmi-abbeyL1) the same registers: info-rtc (0x2002),
- * info-rtc_alarm_offset (0x2008), info-rtc_irq_mask_offset (0x200e),
- * info-rtc_alarm_ctrl (0x2000) and info-rtc_scrpad (0x2100), the registers of
- * the T6041 PMU. It raises no interrupt on this SoC: an armed alarm can only
- * wake the machine from a firmware sleep, not from s2idle.
+ * SMC sensors, as on J714s: the shared fan, power, voltage and current keys,
+ * plus every readable float T* key through apple,discover-temperatures in
+ * t6050-die0.dtsi. A key this SMC lacks only drops its channel. Discovery
+ * refuses to run once any temperature channel exists, so the shared
+ * temperature nodes and apple,soc-die-keys go.
+ *
+ * The four boards' ADTs carry the same SMC node; all four are dual-fan
+ * MacBook Pros like J714s and J716s. The T6050 SMC spells the fan mode keys
+ * F0md/F1md and drives the fans itself (no apple,fan-manual-control). The
+ * keys are read on K116s; on K114c, K114s and K116c they are assumed the same.
  */
-&pmu {
-	pmu_rtc: rtc {
-		compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
-		nvmem-cells = <&rtc_offset>;
-		nvmem-cell-names = "rtc_offset";
-		wakeup-source;
-	};
-};
+#include "hwmon-common.dtsi"
+#include "hwmon-fan-dual.dtsi"
+#include "hwmon-laptop.dtsi"
 
-/* These boards' SMC fan and power keys are not yet checked */
 &smc_hwmon {
-	status = "disabled";
+	status = "okay";
+	/delete-property/ apple,soc-die-keys;
+	/delete-node/ temperature-TH0x;
+	/delete-node/ temperature-TB0T;
+	/delete-node/ temperature-TCHP;
+	/delete-node/ temperature-TW0P;
+	fan-F0Ac {
+		apple,fan-mode = "F0md";
+	};
+	fan-F1Ac {
+		apple,fan-mode = "F1md";
+	};
 };
 
 /*
@@ -320,10 +333,6 @@
  */
 &dockchannel {
 	apple,tx-never-wait;
-	status = "okay";
-};
-
-&fpwm0 {
 	status = "okay";
 };
 
@@ -366,7 +375,7 @@
 	status = "okay";
 
 	mtp_hid: input@8000 {
-		compatible = "apple,dockchannel-hid";
+		compatible = "apple,t6050-dockchannel-hid", "apple,dockchannel-hid";
 		reg = <0x8000 0x1000>, <0xc000 0x1000>,
 		      <0x0 0x1000>, <0x4000 0x1000>;
 		reg-names = "config", "data", "rmt-config", "rmt-data";
@@ -395,13 +404,21 @@
 		};
 
 		/*
+		 * The trackpad's haptic engine (ADT mtp-transport/actuator). The
+		 * ADT gives it no click strength, so the firmware's is kept.
+		 */
+		actuator {
+		};
+
+		/*
 		 * The touchscreen (ADT mtp-transport/kiwi, image-tag "fsat"). macOS
 		 * sends it firmware through the same CBOR bootloader as the trackpad.
-		 * Its power, reset, 24 MHz clock and display-sync lines are SoC GPIOs
-		 * (nub-gpio0 0x1a, 0x19, 0x16; gpio0 0xb), with an SMC power reference
-		 * (pKW4('rCIO', 0x20000)) and the TSRC clock source. How that load and
-		 * the report format map onto this transport is still being worked
-		 * out, so the interface stays off until it has been tested.
+		 * Its power (nub-gpio0 0x1a) and reset (0x19) lines are GPIOs; the 24
+		 * MHz clock (nub-gpio0 0x16) and display-sync (gpio0 0xb) pads are pad
+		 * functions, muxed by the transport node's pinctrl-0. The ADT also
+		 * names an SMC power reference (pKW4('rCIO', 0x20000)) and the TSRC
+		 * clock source. A board enables the interface once its settings have
+		 * been tested (the K114c so far).
 		 */
 		kiwi: kiwi {
 			status = "disabled";
@@ -470,4 +487,14 @@
 			};
 		};
 	};
+};
+
+/* macOS offers High Power mode on all 14- and 16-inch M5 Pro/Max MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

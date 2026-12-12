@@ -1,0 +1,9 @@
+What:		/sys/bus/platform/drivers/apple-isp/<device>/capture_active
+Date:		December 2026
+Contact:	linux-media@vger.kernel.org
+Description:
+		Read-only status of the built-in Apple ISP capture stream.
+		Returns 1 while the ISP is streaming and 0 otherwise. Use
+		poll(2) with POLLPRI to wait for changes, then seek to the
+		start of the file and read again. Opening a V4L2 node to
+		enumerate its formats does not start capture.

@@ -7,12 +7,16 @@ static void apple_pcie_cio_set_changed(struct apple_pcie *pcie, bool changed)
 		WRITE_ONCE(pcie->cio_changed, changed);
 }
 
+/*
+ * Asked by the NHI for a sleep its CIO transaction covers: every deep sleep, and a
+ * suspend-to-idle with this tunnel up, which would otherwise keep the link.
+ */
 int apple_pcie_tunnel_cio_prepare(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	int ret;
 
-	if (!pcie || !pcie->cio_dart || pm_suspend_target_state != PM_SUSPEND_MEM)
+	if (!pcie || !pcie->cio_dart || pm_suspend_target_state == PM_SUSPEND_ON)
 		return -EOPNOTSUPP;
 	if (pcie->cio_prepared || !list_is_singular(&pcie->ports) ||
 	    pcie->bus_stopped || pcie->resume_failed ||
@@ -193,17 +197,11 @@ static void apple_pcie_cio_t6050_reset(struct apple_pcie *pcie, struct apple_pci
 }
 
 /*
- * J714s: the tunnel's root port takes PME_Turn_Off at its own register. Through the other
- * one nothing is sent: the send bit reads clear at once, no PME_TO_Ack is waited for, the
- * link never reaches L2, and it is stopped and reset from L0 before its routers are told
- * to sleep. Other boards keep the register they had; no trace of theirs has been read.
+ * T6050 PCIe-C (apple,t6050-pciec): the tunnel's root port takes PME_Turn_Off at
+ * PORT_T6050_PCIEC_PME_TURN_OFF (+0x8c). Through PORT_PME_TURN_OFF (+0x88) nothing is
+ * sent: the send bit reads clear at once, no PME_TO_Ack is waited for, the link never
+ * reaches L2, and it is stopped and reset from L0 before its routers are told to sleep.
  */
-static u32 apple_pcie_cio_t6050_pme_reg(void)
-{
-	return (of_machine_is_compatible("apple,j714s") ||
-		of_machine_is_compatible("apple,j716c")) ? PORT_T6050_PCIEC_PME_TURN_OFF :
-							 PORT_PME_TURN_OFF;
-}
 
 /*
  * TEST (sv6t9, J714s): what decides L2 on the tunnel's link. The power state of each
@@ -272,7 +270,8 @@ static int apple_pcie_cio_suspend_t6050(struct apple_pcie *pcie)
 	ktime_t start = ktime_get(), sent;
 	const char *step;
 	bool idle;
-	u32 stat, link, fabric[2] = {}, i2a = 0, pme_reg = apple_pcie_cio_t6050_pme_reg();
+	u32 stat, link, fabric[2] = {}, i2a = 0;
+	const u32 pme_reg = PORT_T6050_PCIEC_PME_TURN_OFF;
 	u32 pme_first = 0, pme_last = 0;	/* TEST */
 	int i, ret, recover, perst, ready, l2 = -ENODATA;
 	s64 pme_us = 0;
@@ -388,8 +387,7 @@ static int apple_pcie_cio_suspend(struct apple_pcie *pcie)
 	u32 stat;
 	int i, ret, recover;
 
-	if (pcie->hw == &t6050_pciec_hw && (of_machine_is_compatible("apple,j714s") ||
-					    of_machine_is_compatible("apple,j716c")))
+	if (pcie->hw == &t6050_pciec_hw && apple_t6050_sleep_described())
 		return apple_pcie_cio_suspend_t6050(pcie);
 	port = list_first_entry(&pcie->ports, struct apple_pcie_port, entry);
 	dev_info(pcie->dev, "CIO PCIe-C drain and reset\n");
@@ -441,7 +439,18 @@ static int apple_pcie_cio_suspend(struct apple_pcie *pcie)
 unwind:
 	/* PM does not resume a device whose own suspend callback failed. */
 	recover = apple_pcie_cio_resume(pcie);
-	if (recover)
-		panic("Apple PCIe-C: suspend %d, recovery %d; DMA remains closed", ret, recover);
+	if (recover) {
+		/*
+		 * A dock that left during the stop does not come back for the undo
+		 * either. Retire the port as after a surprise removal before the
+		 * functions below resume: they are marked disconnected, config
+		 * space stays closed, the port is stopped when the tunnel goes,
+		 * and the sleep is refused.
+		 */
+		dev_err(pcie->dev, "CIO PCIe-C not back after the failed stop (%d, undo %d): retired as after an unplug\n",
+			ret, recover);
+		pcie->resume_failed = true;
+		apple_pcie_tunnel_hierarchy_gone(pcie->dev);
+	}
 	return ret;
 }

@@ -33,16 +33,24 @@ pub(crate) const CONFIG: Config = Config {
     reserved_slots: &[],
     perf: None,
     opps: 0,
-    // The M5 Max and Ultra's UAT policy, for the same firmware family.
-    uat_quirks: CONFIG_ULTRA.uat_quirks,
+    // The M5 Max and Ultra's UAT policy, for the same firmware family, with ranges invalidated
+    // by range TLBI operations (`tlbi rvae1os`, ARMv8.4) instead of one `tlbi vae1os` per page
+    // and a whole-ASID flush past 2048 pages. Table writes are still cleaned to the point of
+    // coherency: no M4 or M5 SoC has run with a walker assumed to snoop the CPU caches.
+    uat_quirks: crate::mmu::UatQuirks {
+        page_tlbi: false,
+        ..CONFIG_ULTRA.uat_quirks
+    },
     region_c: None,
     chip: None,
     m5: Some(&crate::g17::fw::m5::initdata::J714),
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // The firmware in `fw-text` must be one of these builds. iBoot loads the G17S build of both
     // roles back to back: the primary's text at 0x50000 of `fw-text`, then the secondary's at
     // 0x54000, with the same entropy records and boot-filled ranges as the M5 Max (27.2 moves the
@@ -173,15 +181,75 @@ pub(crate) const CONFIG_MAX: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // As on the M5 Ultra, the firmware in `fw-text` must be one of these builds. The boot loader
     // loads the G17C build of both roles back to back: the primary's TEXT 0x50000, then the
     // secondary's 0x54000. The digest is that of the firmware's TEXT with the boot-filled ranges
     // zeroed.
     firmware: crate::g17::fw::variant::Firmware::Identified(&[
+        // The 27.3 beta 1 (26C5035r) G17C images, measured from the M5 Max text.
+        crate::g17::fw::variant::Build {
+            os_version: [27, 3, 0],
+            name: "27.3 (26C5035r), G17C",
+            images: &[crate::fwid::FirmwareBuild {
+                name: "26C5035r for T6050 G17C, primary then secondary",
+                text_size: 0xa4000,
+                data_size: 0x184000,
+                entropy: &[[0x49eac, 0x49f8f], [0x9d92c, 0x9da0f]],
+                boot_filled: &[
+                    (0x224, 4),
+                    (0x23c, 8),
+                    (0x4976c, 0x740),
+                    (0x49eac, 0x231),
+                    (0x50224, 4),
+                    (0x5023c, 8),
+                    (0x9d1ec, 0x740),
+                    (0x9d92c, 0x231),
+                ],
+                text_sha256: [
+                    0x54, 0x3f, 0x7c, 0xf9, 0xbd, 0xa3, 0x72, 0xd9, 0xbc, 0x24, 0xb3, 0x40, 0x13,
+                    0xb0, 0x58, 0x54, 0x40, 0x9e, 0xce, 0xd9, 0xf8, 0x01, 0x93, 0x34, 0xf5, 0x09,
+                    0xce, 0x64, 0x72, 0xc9, 0xe9, 0x12,
+                ],
+            }],
+            variant: &crate::g17::fw::variant::V26C5035_M5,
+            config: None,
+        },
         // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
         // build's do. The digest is that of the stock images with those ranges zeroed.
+        // The 27.2 build of the Mac17,10 to Mac17,13 restore image (K114, K116), which iBoot
+        // loads on the K114c and K116c: the a000 images of both roles. Its records and sections
+        // sit where 26B123's do; only the text differs. Computed from the 26B8125 restore image.
+        crate::g17::fw::variant::Build {
+            os_version: [27, 2, 0],
+            name: "27.2 (26B8125), G17C",
+            images: &[crate::fwid::FirmwareBuild {
+                name: "26B8125 for T6050 G17C, primary then secondary",
+                text_size: 0xa4000,
+                data_size: 0x184000,
+                entropy: &[[0x49ea4, 0x49f87], [0x9d92c, 0x9da0f]],
+                boot_filled: &[
+                    (0x224, 4),
+                    (0x23c, 8),
+                    (0x49764, 0x740),
+                    (0x49ea4, 0x231),
+                    (0x50224, 4),
+                    (0x5023c, 8),
+                    (0x9d1ec, 0x740),
+                    (0x9d92c, 0x231),
+                ],
+                text_sha256: [
+                    0x38, 0xff, 0xcb, 0xc0, 0xa2, 0x35, 0xd6, 0x62, 0x0c, 0x7e, 0xfd, 0x35, 0xe2,
+                    0x82, 0x2b, 0x6b, 0xd9, 0x28, 0xbb, 0x1d, 0x47, 0x81, 0xb8, 0x93, 0x41, 0x6d,
+                    0xe6, 0x66, 0x2b, 0x41, 0x82, 0x6c,
+                ],
+            }],
+            variant: &crate::g17::fw::variant::V26B123_M5,
+            config: None,
+        },
         crate::g17::fw::variant::Build {
             os_version: [27, 2, 0],
             name: "27.2 (26B123), G17C",
@@ -287,37 +355,65 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
+    max_mesh_workgroups: 0,
     // On bare metal nothing vouches for the firmware the boot loader left in `fw-text`: it
-    // must be this build, or the GPU is refused before anything is written to it.
-    firmware: crate::g17::fw::variant::Firmware::Identified(&[crate::g17::fw::variant::Build {
-        os_version: [27, 0, 0],
-        name: "27.0 (26A428)",
-        images: &[crate::fwid::FirmwareBuild {
-            // The boot loader loads both roles' TEXT back to back into `fw-text`: the primary's
-            // 0x50000, then the secondary's 0x58000, each with its own GKTS/ECAP entropy
-            // records. The digest is that of the firmware's TEXT with the boot-filled ranges
-            // zeroed, so a loaded copy normalizes to it on every boot.
-            name: "26A428 for T6050, primary then secondary",
-            text_size: 0xa8000,
-            data_size: 0x184000,
-            entropy: &[[0x49e60, 0x49f43], [0xa1918, 0xa19fb]],
-            // Per role: two load fields of the image header, then the two sections the boot
-            // loader fills with the boot arguments (the entropy included).
-            boot_filled: &[
-                (0x224, 4), (0x23c, 8), (0x49720, 0x740), (0x49e60, 0x231),
-                (0x50224, 4), (0x5023c, 8), (0xa11d8, 0x740), (0xa1918, 0x231),
-            ],
-            text_sha256: [
-                0xc3, 0x53, 0x54, 0x40, 0x76, 0x02, 0x48, 0x44, 0x04, 0xaa, 0x6f, 0xc9, 0x46,
-                0xcd, 0xd2, 0x4c, 0xb8, 0x2c, 0x64, 0xa8, 0xbb, 0xd1, 0x07, 0xa4, 0x94, 0x79,
-                0xa0, 0x8c, 0xe9, 0xcc, 0x82, 0x51,
-            ],
-        }],
-        variant: &crate::g17::fw::variant::V26A428_M5,
-        config: None,
-    }]),
+    // must be one of these builds, or the GPU is refused before anything is written to it.
+    // Newest first.
+    firmware: crate::g17::fw::variant::Firmware::Identified(&[
+        // The G17D build of the 27.2 boot stub, loaded as 26A428's is. Its digest and record
+        // offsets are validated compatible with the 27.2 firmware on the J775D.
+        crate::g17::fw::variant::Build {
+            os_version: [27, 2, 0],
+            name: "27.2 (26B123)",
+            images: &[crate::fwid::FirmwareBuild {
+                name: "26B123 for T6050, primary then secondary",
+                text_size: 0xa8000,
+                data_size: 0x184000,
+                entropy: &[[0x49ea4, 0x49f87], [0xa192c, 0xa1a0f]],
+                boot_filled: &[
+                    (0x224, 4), (0x23c, 8), (0x49764, 0x740), (0x49ea4, 0x231),
+                    (0x50224, 4), (0x5023c, 8), (0xa11ec, 0x740), (0xa192c, 0x231),
+                ],
+                text_sha256: [
+                    0x54, 0xc5, 0x28, 0x19, 0x97, 0x10, 0x71, 0x1b, 0x27, 0x11, 0x9b, 0xd0, 0x6d,
+                    0xb0, 0x16, 0xec, 0xee, 0x42, 0x32, 0xff, 0x1a, 0x0b, 0x6e, 0xd8, 0x02, 0x5a,
+                    0x61, 0x46, 0x64, 0x6e, 0x3b, 0x03,
+                ],
+            }],
+            variant: &crate::g17::fw::variant::V26B123_M5,
+            config: None,
+        },
+        crate::g17::fw::variant::Build {
+            os_version: [27, 0, 0],
+            name: "27.0 (26A428)",
+            images: &[crate::fwid::FirmwareBuild {
+                // The boot loader loads both roles' TEXT back to back into `fw-text`: the primary's
+                // 0x50000, then the secondary's 0x58000, each with its own GKTS/ECAP entropy
+                // records. The digest is that of the firmware's TEXT with the boot-filled ranges
+                // zeroed, so a loaded copy normalizes to it on every boot.
+                name: "26A428 for T6050, primary then secondary",
+                text_size: 0xa8000,
+                data_size: 0x184000,
+                entropy: &[[0x49e60, 0x49f43], [0xa1918, 0xa19fb]],
+                // Per role: two load fields of the image header, then the two sections the boot
+                // loader fills with the boot arguments (the entropy included).
+                boot_filled: &[
+                    (0x224, 4), (0x23c, 8), (0x49720, 0x740), (0x49e60, 0x231),
+                    (0x50224, 4), (0x5023c, 8), (0xa11d8, 0x740), (0xa1918, 0x231),
+                ],
+                text_sha256: [
+                    0xc3, 0x53, 0x54, 0x40, 0x76, 0x02, 0x48, 0x44, 0x04, 0xaa, 0x6f, 0xc9, 0x46,
+                    0xcd, 0xd2, 0x4c, 0xb8, 0x2c, 0x64, 0xa8, 0xbb, 0xd1, 0x07, 0xa4, 0x94, 0x79,
+                    0xa0, 0x8c, 0xe9, 0xcc, 0x82, 0x51,
+                ],
+            }],
+            variant: &crate::g17::fw::variant::V26A428_M5,
+            config: None,
+        },
+    ]),
     // Eight clusters of ten cores. M5 renders lay out their tiler context store themselves
     // (`fw::m5::render_registers`), so the deflake layout is the M5 Pro's. As on the M5 Pro, the
     // buffers are sized for all 80 core slots and the board admits the GPU by clusters and slots:

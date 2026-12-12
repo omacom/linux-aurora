@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_NOUVEAU_GALAX_LED_CORE
+	tristate
+
+config DRM_NOUVEAU_GALAX_LED_KUNIT_TEST
+	tristate "KUnit tests for Nouveau GALAX RGB LED protocol" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	select DRM_NOUVEAU_GALAX_LED_CORE
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the GALAX I2C 0x45 RGB LED controller protocol and
+	  DCB GPIO 0x6b output-enable state machine. Covers read-only device
+	  identification, register write ordering, off-mode handling, error
+	  paths without premature GPIO activation, and resume coordination.

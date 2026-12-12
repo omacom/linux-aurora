@@ -6,7 +6,12 @@ use crate::f32;
 
 use super::*;
 
-const fn iomaps(mcc_count: usize, has_die1: bool) -> [Option<IOMapping>; 20] {
+/// The analog temperature sensor controller the GPU firmware reads on T6001 and T6002 (per die).
+const ANALOG_TEMP_T6001: usize = 0x28e494000;
+/// The analog temperature sensor controller on T6000, which sits lower than on T6001/T6002.
+const ANALOG_TEMP_T6000: usize = 0x28e488000;
+
+const fn iomaps(mcc_count: usize, has_die1: bool, analog_temp: usize) -> [Option<IOMapping>; 20] {
     [
         Some(IOMapping::new(0x404d00000, false, 1, 0x1c000, 0, true)), // Fender
         Some(IOMapping::new(0x20e100000, false, 1, 0x4000, 0, false)), // AICTimer
@@ -15,7 +20,7 @@ const fn iomaps(mcc_count: usize, has_die1: bool) -> [Option<IOMapping>; 20] {
         None,                                                          // UVD
         None,                                                          // unused
         None,                                                          // DisplayUnderrunWA
-        Some(IOMapping::new(0x28e494000, true, 1, 0x4000, 0, false)), // AnalogTempSensorControllerRegs
+        Some(IOMapping::new(analog_temp, true, 1, 0x4000, 0, false)), // AnalogTempSensorControllerRegs
         None,                                                         // PMPDoorbell
         Some(IOMapping::new(0x404d80000, false, 1, 0x8000, 0, true)), // MetrologySensorRegs
         Some(IOMapping::new(0x204d61000, false, 1, 0x1000, 0, true)), // GMGIFAFRegs
@@ -44,6 +49,7 @@ const fn iomaps(mcc_count: usize, has_die1: bool) -> [Option<IOMapping>; 20] {
 }
 
 pub(crate) const HWCONFIG_T6002: super::HwConfig = HwConfig {
+    sleep_restart: false,
     chip_id: 0x6002,
     gpu_gen: GpuGen::G13,
     gpu_variant: GpuVariant::D,
@@ -129,9 +135,11 @@ pub(crate) const HWCONFIG_T6002: super::HwConfig = HwConfig {
     fast_sensor_mask: [0x8080808080808080, 0],
     fast_sensor_mask_alt: [0x9090909090909090, 0],
     fast_die0_sensor_present: 0xff,
-    io_mappings: &iomaps(8, true),
+    io_mappings: &iomaps(8, true, ANALOG_TEMP_T6001),
     sram_base: None,
     sram_size: None,
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    v27_2: None,
 };
 
 pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
@@ -144,12 +152,14 @@ pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
     fast_sensor_mask: [0x80808080, 0],
     fast_sensor_mask_alt: [0x90909090, 0],
     fast_die0_sensor_present: 0x0f,
-    io_mappings: &iomaps(8, false),
+    io_mappings: &iomaps(8, false, ANALOG_TEMP_T6001),
     ..HWCONFIG_T6002
 };
 
 pub(crate) const HWCONFIG_T6000: super::HwConfig = HwConfig {
     chip_id: 0x6000,
+    // Qualified on the M1 Pro alone; T6001 and T6002 have no sleep controller.
+    sleep_restart: true,
     gpu_variant: GpuVariant::S,
     gpu_core: GpuCore::G13S,
 
@@ -157,6 +167,6 @@ pub(crate) const HWCONFIG_T6000: super::HwConfig = HwConfig {
     fast_sensor_mask: [0x8080, 0],
     fast_sensor_mask_alt: [0x9090, 0],
     fast_die0_sensor_present: 0x03,
-    io_mappings: &iomaps(4, false),
+    io_mappings: &iomaps(4, false, ANALOG_TEMP_T6000),
     ..HWCONFIG_T6001
 };

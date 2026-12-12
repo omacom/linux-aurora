@@ -54,6 +54,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <11 12>;
 		power-domains = <&ps_dispext2_cpu0>;
 		resets = <&ps_dispext2_cpu0>;
 		apple,dcp-index = <3>;
@@ -118,6 +119,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <13 14>;
 		power-domains = <&ps_dispext3_cpu0>;
 		resets = <&ps_dispext3_cpu0>;
 		apple,dcp-index = <4>;

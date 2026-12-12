@@ -9,8 +9,10 @@
 #include <linux/sizes.h>
 #include <linux/types.h>
 
-/* DAPF records: four on T6041 and T8140, five on T6050 and T8132. */
+/* DAPF records: four on T6041, T8112 and T8140, five on T6050 and T8132. */
 #define ANE_FW_DAPF_MAX 5
+/* ANE power domains of the H16 backend: five on H15/H16, seven on T8112. */
+#define ANE_FW_DOMAINS_MAX 7
 
 struct device_node;
 struct platform_device;
@@ -25,6 +27,11 @@ enum ane_fw_owner {
 enum ane_fw_irq_role {
 	ANE_FW_IRQ_UNKNOWN,
 	ANE_FW_IRQ_CHANNELS,
+	/*
+	 * The line is the ASC mailbox's receive interrupt, which the mailbox
+	 * node's driver owns (T8112): the backend polls and never requests it.
+	 */
+	ANE_FW_IRQ_MAILBOX,
 };
 
 struct ane_fw_bridge_op {
@@ -43,6 +50,13 @@ struct ane_fw_platform {
 	/* Engine AXI2AF bridge register updates applied after CE bring-up at every power-up. */
 	const struct ane_fw_bridge_op *bridge_ops;
 	unsigned int bridge_op_count;
+	/*
+	 * The same for the optional "xl" window after the reg_count required
+	 * ones (T6050), applied after bridge_ops; xl_reg_size 0: no such window.
+	 */
+	const struct ane_fw_bridge_op *xl_bridge_ops;
+	unsigned int xl_bridge_op_count;
+	u32 xl_reg_size;
 	/* DART PARAMS3, the one DART register read before a table is chosen. */
 	u32 dart_params;
 	/* The DAPF bank: iommus entry that owns it, offset from its reg, size. */
@@ -64,10 +78,42 @@ struct ane_fw_platform {
 	u32 mailbox;
 	u32 scratch;
 	u32 doorbell;
+	/*
+	 * The doorbell a peer coprocessor's firmware rings (the ISP, see
+	 * <linux/soc/apple/ane.h>), in the engine window, and the value it
+	 * writes there. Zero without a peer endpoint.
+	 */
+	u32 peer_doorbell;
+	u32 peer_doorbell_value;
+	/* The mcache DSID for the peer networks' intermediate spill; 0 for none. */
+	u32 peer_spill_dsid;
 	u32 irq_status;
 	u32 irq_ack;
 	const u32 *power_words;
 	u32 power_count;
+	/*
+	 * The ANE power domains the H16 backend attaches, in power-domains
+	 * order; 0 means five. With sys_parent, power-domains[0] is the CPU
+	 * domain and its parent (ANE_SYS, which the DARTs sit in) is the one
+	 * power cycled on its own; otherwise power-domains[0] is ANE_SYS.
+	 */
+	u8 domain_count;
+	bool sys_parent;
+	/*
+	 * A power gate word (T8112: "set" + 0x8b8, bits 29:28 set = closed)
+	 * that must be open before power-domains[0] turns on and closed again
+	 * after it turns off. NULL: none.
+	 */
+	const char *pwgate_window;
+	u32 pwgate_offset;
+	u8 pwgate_domain;
+	/*
+	 * The ANE DARTs lose SID0's translation registers when the engine
+	 * powers off, and their own runtime resume runs before the ANE domains
+	 * are back (T8112: DART1 faulted NO TTBR after an idle power
+	 * cycle). The backend attaches its domain again after every power-up.
+	 */
+	bool dart_reattach;
 	u64 preload_dva[2];
 	u64 preload_size[2];
 	u16 stream_mask;
@@ -75,6 +121,13 @@ struct ane_fw_platform {
 	bool boot_qualified;
 	bool firmware_preloaded;
 	bool safe_reset;
+	/*
+	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
+	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * handoff can populate preload reservations and IOVAs without cold-boot
+	 * ownership).
+	 */
+	bool require_cold_boot;
 	/*
 	 * System sleep first takes the firmware out of Exclave mode
 	 * (EXCLAVE_MODE_STOP on the control ring) so that SUSPEND can run.
@@ -103,14 +156,22 @@ struct ane_fw_platform {
 	 */
 	const char *pmp_report;
 	/*
-	 * Staged (H17) backend: the power state words in the "pmgr" window
+	 * Staged (H17/H18) backend: the power state words in the "pmgr" window
 	 * (ANE_SYS, which genpd owns, then the CPU and the sub-block, which the
-	 * backend switches), the ANE DART compatible and revision, the DAPF
-	 * record count and the pinned TEXT digest.
+	 * backend switches), the ANE DART compatible, revision and count (0
+	 * means three), whether host-side CE bring-up is absent (H18 firmware
+	 * initializes IPCE itself), the push-telemetry register offset (0 means
+	 * 0x196c000), the DAPF record count and the pinned TEXT digest.
 	 */
 	u32 pmgr_sys, pmgr_cpu, pmgr_subblock;
 	const char *dart_compatible;
 	u16 dart_revision;
+	u8 dart_count;
+	bool no_ce;
+	bool cpu_with_sys;
+	bool postoffice_mbox;
+	u32 cold_status;
+	u32 telemetry_offset;
 	u8 dapf_count;
 	const u8 *text_pin;
 	/* H16: an aux-3 window, which the build's XL tunables go to. */
@@ -123,6 +184,11 @@ struct ane_fw_platform {
 	 * so unlike text_pin this is computed from the image.
 	 */
 	const u8 *text_code_pin;
+	/*
+	 * Another build with this layout and these environment sections, its
+	 * code pin computed the same way (T6050: 27.2 26B8125, the K boards').
+	 */
+	const u8 *text_code_pin_alt;
 	struct ane_fw_text_env {
 		u32 offset, size;
 	} text_env[2];
@@ -133,6 +199,21 @@ struct ane_fw_platform {
 	const struct ane_fw_platform *next_build;
 	const char *build_name;
 };
+
+static inline unsigned int ane_fw_dart_count(const struct ane_fw_platform *soc)
+{
+	return soc->dart_count ?: 3;
+}
+
+static inline u32 ane_fw_cold_status(const struct ane_fw_platform *soc)
+{
+	return soc->cold_status ?: 0x6a;
+}
+
+static inline u32 ane_fw_telemetry_offset(const struct ane_fw_platform *soc)
+{
+	return soc->telemetry_offset ?: 0x196c000;
+}
 
 static inline u32 ane_fw_bridge_op_apply(u32 current_val,
 					 const struct ane_fw_bridge_op *op)
@@ -185,8 +266,10 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 }
 
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
-				    ane_t8142_platform;
+				    ane_t8142_platform, ane_t8152_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
+extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
+extern const struct ane_fw_platform ane_t8112_platform;
 extern const struct ane_fw_platform ane_t8132_platform;
 int ane_fw_platform_preflight(struct platform_device *pdev,
 			      const struct ane_fw_platform *soc);
@@ -201,6 +284,7 @@ int ane_fw_platform_runtime_resume(struct device *dev);
 int ane_fw_preload_range(struct device_node *np, unsigned int index, u64 *phys, u64 *size);
 const struct ane_fw_platform *ane_fw_platform_build(struct device_node *np,
 						    const struct ane_fw_platform *soc);
+bool ane_fw_preload_handoff(struct device_node *np);
 int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_platform *soc);
 void ane_h16_backend_remove(struct platform_device *pdev);
 int ane_h16_backend_suspend(struct device *dev);

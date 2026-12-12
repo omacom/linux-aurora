@@ -124,7 +124,7 @@ struct ave_start_layout {
 	struct ave_surface_layout ref_e, ref_f;
 	struct ave_surface_layout hevc_transcoded;
 	struct ave_surface_layout mb, coded, meta, row_a, row_b, fixed,
-		neighbour_fw, hevc_extra;
+		neighbour_fw, hevc_extra, lrs_neighbor_mv;
 	struct ave_surface_layout tiles[8];
 	struct ave_address_bank_layout recon, colocated, lfs, lfs_result;
 	struct ave_entropy_layout entropy;
@@ -170,6 +170,7 @@ struct ave_start_layout {
 	u32 codec_2588;
 	u32 bit_depth;
 	u32 ref_compression;
+	u32 pixel_packing; /* u8: 6070 unpacked 16-bit/sample 10-bit input (P010) */
 	u32 coded_h2;
 	u32 h264_profile;
 	u32 h264_level;
@@ -207,9 +208,12 @@ struct ave_start_layout {
 	/* 6070 AVC first-picture setup. */
 	u32 h264_max_mvs_per_2mb;
 	u32 h264_adapt_b;
-	u32 h264_pixel_packing;
 	u32 h264_transform_mode;
 	u32 h264_skip_mode;
+	/* H.264 motion lambdas. Zero leaves inter mode decision unweighted. */
+	u32 h264_me_fullpel_lambda;
+	u32 h264_md_inter_lambda;
+	u32 h264_md_intra_lambda;
 	u32 h264_input_bit_depth;
 	u32 h264_parameter_set_count;
 	u32 h264_slice_map_count;
@@ -235,6 +239,7 @@ struct ave_start_layout {
 	u32 hevc_rc_270c;
 	u32 hevc_rc_9604;
 	u32 hevc_rc_9608;
+	u32 hevc_rc_960c;
 	u32 hevc_profile_a;
 	u32 hevc_compat_a;
 	u32 hevc_8bit_a;
@@ -290,6 +295,7 @@ struct ave_start_layout {
 	u32 hevc_sps_scaling_enabled;
 	u32 hevc_sps_sao;
 	u32 hevc_sps_tmvp;
+	u32 hevc_vui;
 	u32 hevc_sps_fw_header;
 	u32 hevc_sps_header_len;
 	u32 hevc_pps_extra_slice_bits;
@@ -382,6 +388,14 @@ struct ave_fw_layout {
 	u8 process_subtype, max_slots, mcc_dsid;
 	u8 max_sessions;
 	u32 codec_state_bytes[2];
+	/*
+	 * Encode settings of this firmware, checked on one SoC; abi.rst says
+	 * which and against what.
+	 */
+	/* H.264 P pictures are references; inter decisions are weighted. */
+	bool h264_inter;
+	/* CBR and VBR run the 6070 firmware rate controller (mode 1). */
+	bool rate_control;
 	bool counted;
 	/*
 	 * A counted layout normally runs only 30 fps sessions with B-frames
@@ -396,6 +410,7 @@ extern const struct ave_fw_layout ave_layout_9003_78_0;
 extern const struct ave_fw_layout ave_layout_6070_11_1;
 /* Not selectable until its loader TEXT CRC is measured and qualified. */
 extern const struct ave_fw_layout ave_layout_26a428, ave_layout_26b123;
+extern const struct ave_fw_layout ave_layout_t6050_26b123;
 const struct ave_fw_layout *ave_layout_for_crc(u32 crc);
 
 #endif

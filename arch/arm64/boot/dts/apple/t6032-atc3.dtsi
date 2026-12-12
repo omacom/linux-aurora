@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The fourth Type-C/USB4 port (ATC3) of T6032 die 0. T6031 boards wire only
+ * ATC0-2, so t6031-dieX.dtsi stops at port 2; the J575d ADT (macOS 27.2
+ * 26B123) has acio3, dart-acio3, acio-cpu3, usb-drd3, dart-usb3 and
+ * atc-phy3 on die 0. Addresses are ATC2's + 0x4_0000_0000, interrupts are
+ * the ADT's for those nodes.
+ */
+
+&pinctrl_aop {
+	acio3_pins: acio3-pins {
+		pinmux = <APPLE_PINMUX(61, 1)>;	/* ADT acio3 gpio-lstx */
+	};
+};
+
+&die0 {
+	usb4_3_mbox: mailbox@1301108000 {
+		compatible = "apple,t6031-asc-mailbox",
+			"apple,asc-mailbox-v4";
+		reg = <0x13 0x01108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 883 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 884 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 886 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	usb4_3_acio: cio@1301ac0000 {
+		compatible = "apple,t6031-usb4-acio", "apple,t8103-usb4-acio";
+		reg = <0x13 0x01ac0000 0x0 0xc000>,
+			<0x13 0x01080000 0x0 0x20000>;
+		reg-names = "rc", "sram";
+
+		mboxes = <&usb4_3_mbox>;
+		resets = <&cio_reset 3>;
+
+		power-domains = <&ps_atc3_cio>,
+				<&ps_atc3_cio_pcie>,
+				<&ps_atc3_cio_usb>;
+
+		thunderbolt-switch;
+
+		pinctrl-0 = <&acio3_pins>;
+		pinctrl-names = "default";
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x13 0x01000000 0x1000000>;
+		nonposted-mmio;
+
+		usb4_3_dart: iommu@a80000 {
+			compatible = "apple,t6031-dart", "apple,t8110-dart";
+			reg = <0xa80000 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1711 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <5>;
+			power-domains = <&ps_atc3_cio>;
+		};
+
+		usb4_3_nhi: nhi@f00000 {
+			reg = <0xf00000 0x100000>,
+				<0xdb0000 0x30004>;
+			reg-names = "nhi", "pdf";
+			compatible = "apple,t6031-usb4-nhi",
+				"apple,t8103-usb4-nhi";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1684 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1685 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1686 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1687 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1688 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1689 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1690 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1691 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1692 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1693 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1694 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1695 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1696 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1697 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1698 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1699 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1700 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1701 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1702 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1703 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1704 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1705 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1706 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 0 1707 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names =
+				"txring0", "txring1", "txring2",
+				"txring3", "txring4", "txring5",
+				"txring6", "txring7", "txring8",
+				"txring9", "txring10", "txring11",
+				"rxring0", "rxring1", "rxring2",
+				"rxring3", "rxring4", "rxring5",
+				"rxring6", "rxring7", "rxring8",
+				"rxring9", "rxring10", "rxring11";
+			iommus = <&usb4_3_dart 0 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 1 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 2 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 3 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 4 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 5 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 6 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 7 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 8 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 9 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 10 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 11 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 16 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 17 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 18 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 19 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 20 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 21 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 22 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 23 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 24 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 25 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 26 0x100 0x0 0x10 0x0>,
+				<&usb4_3_dart 27 0x100 0x0 0x10 0x0>;
+			/* To be filled by the loader */
+			apple,thunderbolt-drom = [00];
+		};
+	};
+
+	dwc3_3: usb@1302280000 {
+		compatible = "apple,t6031-dwc3", "apple,t8103-dwc3";
+		reg = <0x13 0x02280000 0x0 0xcd00>, <0x13 0x0228cd00 0x0 0x3200>;
+		reg-names = "dwc3-core", "dwc3-apple";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1446 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "otg";
+		usb-role-switch;
+		role-switch-default-mode = "host";
+		iommus = <&dwc3_3_dart_0 0>,
+			<&dwc3_3_dart_1 1>;
+		power-domains = <&ps_atc3_usb>;
+		resets = <&atcphy3>;
+		phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
+		phy-names = "usb2-phy", "usb3-phy";
+	};
+
+	dwc3_3_dart_0: iommu@1302f00000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x13 0x02f00000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1450 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_atc3_usb>;
+		#iommu-cells = <1>;
+	};
+
+	dwc3_3_dart_1: iommu@1302f80000 {
+		compatible = "apple,t6031-dart", "apple,t8110-dart";
+		reg = <0x13 0x02f80000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1450 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_atc3_usb>;
+		#iommu-cells = <1>;
+	};
+
+	atcphy3_mbox: mailbox@1303148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x13 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 887 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 888 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 889 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 0 890 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc3_phymxwrap>;
+	};
+
+	/* The Thunderbolt 5 PHY layout of t6032-atcphy.dtsi (ADT acio-phy-cpu3) */
+	atcphy3: phy@1302a90000 {
+		compatible = "apple,t6032-atcphy", "apple,t6040-atcphy";
+		reg = <0x13 0x02a90000 0x0 0x4000>,
+			<0x13 0x02800000 0x0 0x4000>,
+			<0x13 0x02a84000 0x0 0x4000>,
+			<0x13 0x03000000 0x0 0x30000>,
+			<0x13 0x03200000 0x0 0x4000>,
+			<0x13 0x03140000 0x0 0x4000>,
+			<0x13 0x030c0000 0x0 0xc000>,
+			<0x13 0x00000000 0x0 0x1000000>,
+			<0x13 0x03244000 0x0 0x4000>;
+		reg-names = "bank0", "bank1", "pipehandler", "core", "cfg", "cpu",
+			"cpu-data", "axi2af", "fabric";
+
+		#phy-cells = <1>;
+		#reset-cells = <0>;
+
+		orientation-switch;
+		mode-switch;
+		power-domains = <&ps_atc3_common_dp>;
+		mboxes = <&atcphy3_mbox>;
+		mbox-names = "phy-cpu";
+		nonposted-mmio;
+	};
+};
+
+/*
+ * The PHY coprocessor mailbox of die 1 ATC3 (ADT acio-phy-cpu7): the ADT
+ * lists acio-phy-cpu0-7, one per ATC position on both dies, but atc-phy,
+ * usb-drd and acio only for the six wired ports (die 0 ATC0-3, die 1
+ * ATC0-1). acio-phy-cpu6 is die 1 ATC2, described with that port in
+ * t6032-atcphy.dtsi and disabled by the board; acio-phy-cpu7 is die 1 ATC3,
+ * the die 1 copy of atcphy3_mbox above (interrupts + 4096: 4983-4986).
+ * Die 1 ATC3 has no PHY, controller or router on J575d, so it stays
+ * disabled.
+ */
+&die1 {
+	atcphy3_mbox_die1: mailbox@1303148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x13 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 887 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 888 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 889 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ 1 890 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc3_phymxwrap_die1>;
+		status = "disabled";
+	};
+};

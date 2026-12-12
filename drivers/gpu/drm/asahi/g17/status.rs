@@ -23,6 +23,10 @@ pub(crate) struct VmStatus {
     reported_error: AtomicI32,
     /// The client's VM handle is gone: no client can see a lost device any more.
     client_closed: AtomicBool,
+    #[pin]
+    budget_wait_lock: Mutex<()>,
+    #[pin]
+    budget_wait: kernel::sync::CondVar,
     /// A queue of this VM went away while its work was still in the GPU, and the wait for that
     /// work ended. Never cleared.
     teardown_expired: AtomicBool,
@@ -77,6 +81,8 @@ impl VmStatus {
             error: AtomicI32::new(0),
             reported_error: AtomicI32::new(0),
             client_closed: AtomicBool::new(false),
+            budget_wait_lock <- new_mutex!((), "G17 VM queue budget"),
+            budget_wait <- kernel::new_condvar!("G17 VM queue budget"),
             teardown_expired: AtomicBool::new(false),
             warned: AtomicBool::new(false),
             recovery_guilty: AtomicBool::new(false),
@@ -85,7 +91,7 @@ impl VmStatus {
             failures_finished: AtomicU64::new(0),
             tgid,
             comm,
-            mirror <- new_mutex!(None, "Asahi VM status mirror"),
+            mirror <- new_mutex!(None, "Aurora VM status mirror"),
         })
     }
 
@@ -152,16 +158,33 @@ impl VmStatus {
         self.client_closed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn wait_for_budget(&self, full: impl Fn() -> bool, closed: impl Fn() -> bool) -> Result {
+        let mut guard = self.budget_wait_lock.lock();
+        loop {
+            if closed() || self.client_closed() { return Err(ENOENT) }
+            if self.get() != 0 { return Err(EIO) }
+            if !full() { return Ok(()) }
+            if self.budget_wait.wait_interruptible(&mut guard) { return Err(ERESTARTSYS) }
+        }
+    }
+
+    pub(crate) fn wake_budget_waiters(&self) {
+        let _guard = self.budget_wait_lock.lock();
+        self.budget_wait.notify_all();
+    }
+
     /// Record permanent admission failure and report it to the client.
     #[track_caller]
     pub(crate) fn record(&self, error: Error) {
         self.report_failure(error);
-        let _ = self.error.compare_exchange(
+        if self.error.compare_exchange(
             0,
             error.to_errno(),
             Ordering::SeqCst,
             Ordering::SeqCst,
-        );
+        ).is_ok() {
+            self.wake_budget_waiters();
+        }
     }
 
     pub(crate) fn reported_error(&self) -> i32 {
@@ -275,6 +298,7 @@ impl VmStatus {
     /// more, even before its VM handle goes (the file drops its queues first).
     pub(crate) fn mark_client_closed(&self) {
         self.client_closed.store(true, Ordering::Release);
+        self.wake_budget_waiters();
     }
 
     /// The client's VM handle is gone and nobody reads the mirror any more. The

@@ -11,6 +11,7 @@
 
 #include "t6030.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "spi1-nvram.dtsi"
 #include "t6030-j514s-j516s-audio.dtsi"
 #include "t603x-j514s-j516s-usb4.dtsi"
 #include "t603x-j514s-j516s-hdmi.dtsi"
@@ -19,7 +20,13 @@
 	compatible = "apple,j514s", "apple,t6030", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Pro, Nov 2023)";
 
+	aliases {
+		sep = &sep;
+	};
+
 	chosen {
+		aurora,t6030-dispext = "1";
+		/* LEGACY-ASAHI(2027-02-28): keep for pre-aura#708 Stage 2 builds */
 		asahi,t6030-dispext = "1";
 	};
 };
@@ -80,9 +87,37 @@
 };
 
 &i2c8 {
+	status = "okay";
+
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6030-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
-		status = "disabled";
 	};
 };
+
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+/*
+ * Touch ID sensor (Mesa 0x3352, J514s ADT /arm-io/spi2/mesa): power on
+ * NUB GPIO 33 (active high), data-ready IRQ on AP GPIO 200 (rising edge),
+ * native chip select only.
+ */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	enable-gpios = <&pinctrl_nub 33 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <200 IRQ_TYPE_EDGE_RISING>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j514s.bin";
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

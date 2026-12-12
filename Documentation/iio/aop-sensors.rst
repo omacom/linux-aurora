@@ -28,8 +28,11 @@ the first sample; a raw read before the first valid sample returns
 leave the last valid reading unchanged.
 
 Report 1 carries a 9-bit little-endian value following the report ID.
-The remaining bits in the last byte are padding. Reads return the cached
-unsolicited report, rather than issuing a synchronous HID feature request.
+The remaining bits in the last byte are padding. When the service supports
+reading and clearing its report interval, reports are stopped at probe and
+started on demand for direct ``in_angl_raw`` reads, stopping again after an
+idle window so the AOP does not wake the application processor at idle. Services
+whose interval cannot be read or cleared fall back to passive cached reads.
 
 Accelerometer and gyroscope
 ===========================
@@ -95,13 +98,15 @@ holds, and keeps refreshing it until the client is closed. The driver
 therefore paces itself: ``sampling_frequency`` (default 50 Hz, 1 to 200 Hz)
 sets how often it polls the buffer, and the client is open only while samples
 are consumed. Enabling the buffer opens the client and disabling it closes it
-with command 26 after writing a zero interval. A direct read without an
-enabled buffer opens the client, waits up to 500 ms for the first sample and
-closes it again. After the AOP starts the fusion engine, the service publishes
-the exact identity quaternion until the filter has its first estimate (about
-140 ms on the M4 Pro); the driver does not report those placeholders. Around system sleep an open client is closed and reopened
-after resume. A failed or timed-out close retains the DMA mapping because the
-firmware may still hold its address. This fused stream needs no separate
+with command 26 after writing a zero interval. A direct read without an enabled
+buffer opens the client and waits up to 500 ms for the first sample. Later reads
+reuse the client, which closes after two seconds without reads unless the buffer
+takes it over. System sleep closes the client, and resume opens it only when the
+buffer remains enabled. After the AOP starts the fusion engine, the service
+publishes the exact identity quaternion until the filter has its first estimate
+(about 140 ms on the M4 Pro). The driver discards those placeholders. If
+a client open or close cannot be confirmed, the driver keeps the DMA mapping
+and refuses new starts on that binding. This fused stream needs no separate
 calibration blob.
 
 Board temperature
@@ -116,16 +121,21 @@ degrees Celsius at offset 2; the driver timestamps it on receipt.
 The bootloader may provide ``apple,temp-offset-calibration``,
 ``apple,absolute-temp-offset-cal``, ``apple,absolute-temp-offset-fcm-cal`` and
 ``apple,absolute-temp-offset-bcm-cal`` containers. Location-zero packets are
-sent unchanged before the one-hertz interval. If none are present the driver
-warns and selects the firmware's default calibration state; otherwise it
-selects the calibrated state. A missing optional calibration therefore does
-not hide an otherwise usable sensor.
+sent once per AOP boot (and conservatively again after firmware sleep or
+hibernation) before enabling the one-hertz interval. Reports stay off while
+nobody reads them: enabling the kfifo buffer starts them and disabling it stops
+them, while direct ``in_temp_input`` reads start them on demand and stop them
+again once reads go quiet. If no calibration containers are present the driver
+selects the firmware's default calibration state; otherwise it selects the
+calibrated state. A missing optional calibration therefore does not hide an
+otherwise usable sensor.
 
 
 Host regression tests require Python 3 and a Rust compiler::
 
   tools/testing/selftests/drivers/apple/aop-las.py
   tools/testing/selftests/drivers/apple/aop-motion.py
+  tools/testing/selftests/drivers/apple/aop-temp.py
 
 The tests compile the production decoder and shared IIO read callback
 against host mocks. They cover all 16-bit payloads (including padding),

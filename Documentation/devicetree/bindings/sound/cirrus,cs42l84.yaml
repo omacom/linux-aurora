@@ -39,6 +39,11 @@ properties:
       Without it, plug detection uses tip sense.
     type: boolean
 
+  cirrus,sleep-quiesce:
+    type: boolean
+    description:
+      Quiesce the codec paths before asserting reset for firmware sleep.
+
 required:
   - compatible
   - reg

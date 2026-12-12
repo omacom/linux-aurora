@@ -139,9 +139,34 @@ static void apple_spmi_nvmem_cell_write_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->regs[0xf802], 0x35);
 }
 
+/*
+ * Raw kernel writes through nvmem_device_write() must honor nvmem->read_only
+ * even when the provider supplies a reg_write callback.
+ */
+static void apple_spmi_nvmem_device_write_read_only_test(struct kunit *test)
+{
+	u8 payload[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+	struct apple_spmi_nvmem_test *t;
+	struct nvmem_device *nvmem;
+
+	nvmem = apple_spmi_nvmem_test_register(test, &t);
+	t->regs[0x2100] = 0x5a;
+
+	nvmem->read_only = true;
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0x2100, sizeof(payload), payload),
+			-EROFS);
+	KUNIT_EXPECT_EQ(test, t->regs[0x2100], 0x5a);
+
+	nvmem->read_only = false;
+	KUNIT_EXPECT_EQ(test, nvmem_device_write(nvmem, 0x2100, sizeof(payload), payload),
+			(int)sizeof(payload));
+	KUNIT_EXPECT_MEMEQ(test, &t->regs[0x2100], payload, sizeof(payload));
+}
+
 static struct kunit_case apple_spmi_nvmem_test_cases[] = {
 	KUNIT_CASE(apple_spmi_nvmem_sysfs_read_only_test),
 	KUNIT_CASE(apple_spmi_nvmem_cell_write_test),
+	KUNIT_CASE(apple_spmi_nvmem_device_write_read_only_test),
 	{}
 };
 

@@ -1,18 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/component.h>
+#include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/limits.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_mipi_dsi.h>
 
+#include "adp-mipi.h"
+
+#define DSI_PWR_UP 0x04
 #define DSI_GEN_HDR 0x6c
 #define DSI_GEN_PLD_DATA 0x70
 
 #define DSI_CMD_PKT_STATUS 0x74
+#define DSI_PHY_RSTZ 0xa0
+#define DSI_PHY_STATUS 0xb0
+#define DSI_PHY_TST_CTRL0 0xb4
+#define DSI_PHY_TST_CTRL1 0xb8
+
+#define ADP_MIPI_TOP_OFFSET 0x80000
+#define ADP_MIPI_TOP_WORDS 24
+
+static const u16 adp_mipi_save_offs[] = {
+	0x08, 0x10, 0x2c, 0x34, 0x38, 0x3c, 0x48, 0x4c,
+	0x50, 0x54, 0x58, 0x5c, 0x60, 0x64, 0x68, 0x80,
+	0x8c, 0x94, 0x98, 0x9c, 0xa4, 0xec,
+};
+
+struct adp_dphy_test_entry {
+	u8 bank;
+	u8 reg;
+	u8 val;
+};
 
 #define GEN_PLD_R_EMPTY BIT(4)
 #define GEN_PLD_W_FULL BIT(3)
@@ -24,9 +49,16 @@
 
 struct adp_mipi_drv_private {
 	struct mipi_dsi_host dsi;
+	struct mutex transfer_lock;
 	struct drm_bridge bridge;
 	struct drm_bridge *next_bridge;
 	void __iomem *mipi;
+	resource_size_t mipi_size;
+	u32 saved_dsi[ARRAY_SIZE(adp_mipi_save_offs)];
+	u32 saved_top[ADP_MIPI_TOP_WORDS];
+	struct adp_dphy_test_entry *dphy_test;
+	size_t dphy_test_len;
+	bool has_saved_state;
 };
 
 #define mipi_to_adp(x) container_of(x, struct adp_mipi_drv_private, dsi)
@@ -47,6 +79,10 @@ static int adp_dsi_gen_pkt_hdr_write(struct adp_mipi_drv_private *adp, u32 hdr_v
 	writel(hdr_val, adp->mipi + DSI_GEN_HDR);
 
 	mask = GEN_CMD_EMPTY | GEN_PLD_W_EMPTY;
+	/* Summit frame updates send one short scanline packet at a time. */
+	if (!readl_poll_timeout_atomic(adp->mipi + DSI_CMD_PKT_STATUS, val,
+				       (val & mask) == mask, 1, 25))
+		return 0;
 	ret = readl_poll_timeout(adp->mipi + DSI_CMD_PKT_STATUS,
 				 val, (val & mask) == mask,
 				 1000, CMD_PKT_STATUS_TIMEOUT_US);
@@ -135,6 +171,7 @@ static ssize_t adp_dsi_host_transfer(struct mipi_dsi_host *host,
 	struct mipi_dsi_packet packet;
 	int ret, nb_bytes;
 
+	guard(mutex)(&adp->transfer_lock);
 	ret = mipi_dsi_create_packet(&packet, msg);
 	if (ret) {
 		dev_err(adp->dsi.dev, "failed to create packet: %d\n", ret);
@@ -229,21 +266,161 @@ static const struct drm_bridge_funcs adp_dsi_bridge_funcs = {
 	.attach	= adp_dsi_bridge_attach,
 };
 
+static void adp_mipi_dphy_write(struct adp_mipi_drv_private *adp, u8 addr, u8 val)
+{
+	writel(0x0, adp->mipi + DSI_PHY_TST_CTRL0);
+	writel(BIT(16) | addr, adp->mipi + DSI_PHY_TST_CTRL1);
+	writel(0x2, adp->mipi + DSI_PHY_TST_CTRL0);
+	writel(0x0, adp->mipi + DSI_PHY_TST_CTRL0);
+	writel(val, adp->mipi + DSI_PHY_TST_CTRL1);
+	writel(0x2, adp->mipi + DSI_PHY_TST_CTRL0);
+	writel(0x0, adp->mipi + DSI_PHY_TST_CTRL0);
+}
+
+static int adp_mipi_parse_dphy_test(struct device *dev,
+				    struct adp_mipi_drv_private *adp)
+{
+	struct device_node *np = dev->of_node;
+	int count, i, ret;
+
+	if (!of_property_present(np, "apple,dphy-test"))
+		return 0;
+
+	count = of_property_count_u32_elems(np, "apple,dphy-test");
+	if (count <= 0 || count % 3) {
+		dev_warn(dev, "ignoring invalid apple,dphy-test property\n");
+		return 0;
+	}
+
+	adp->dphy_test = devm_kcalloc(dev, count / 3, sizeof(*adp->dphy_test),
+				      GFP_KERNEL);
+	if (!adp->dphy_test)
+		return -ENOMEM;
+
+	for (i = 0; i < count / 3; i++) {
+		u32 bank, reg, val;
+
+		ret = of_property_read_u32_index(np, "apple,dphy-test",
+						 i * 3, &bank);
+		if (!ret)
+			ret = of_property_read_u32_index(np, "apple,dphy-test",
+							 i * 3 + 1, &reg);
+		if (!ret)
+			ret = of_property_read_u32_index(np, "apple,dphy-test",
+							 i * 3 + 2, &val);
+		if (ret || bank > U8_MAX || reg > U8_MAX || val > U8_MAX) {
+			dev_warn(dev, "ignoring out-of-range apple,dphy-test entry %d\n", i);
+			adp->dphy_test_len = 0;
+			return 0;
+		}
+		adp->dphy_test[i].bank = bank;
+		adp->dphy_test[i].reg = reg;
+		adp->dphy_test[i].val = val;
+	}
+
+	adp->dphy_test_len = count / 3;
+	return 0;
+}
+
+static void adp_mipi_save_boot_state(struct adp_mipi_drv_private *adp)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++)
+		adp->saved_dsi[i] = readl(adp->mipi + adp_mipi_save_offs[i]);
+
+	if (adp->mipi_size >= ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_WORDS * sizeof(u32)) {
+		for (i = 0; i < ADP_MIPI_TOP_WORDS; i++)
+			adp->saved_top[i] = readl(adp->mipi + ADP_MIPI_TOP_OFFSET + i * 4);
+		adp->has_saved_state = true;
+	}
+}
+
+bool adp_mipi_can_resume(struct mipi_dsi_host *host)
+{
+	if (!host || host->ops != &adp_dsi_host_ops)
+		return false;
+
+	return mipi_to_adp(host)->has_saved_state;
+}
+EXPORT_SYMBOL_GPL(adp_mipi_can_resume);
+
+static int adp_mipi_resume(struct device *dev)
+{
+	struct adp_mipi_drv_private *adp = dev_get_drvdata(dev);
+	static const u32 rstz_steps[] = { 0x01, 0x03, 0x07, 0x0f };
+	unsigned int i;
+	u32 status;
+
+	if (!adp || !adp->has_saved_state)
+		return 0;
+
+	/* Skip if the block never lost power (e.g., s2idle). */
+	if (readl(adp->mipi + DSI_PWR_UP) & BIT(0))
+		return 0;
+
+	for (i = 0; i < ADP_MIPI_TOP_WORDS; i++)
+		writel(adp->saved_top[i], adp->mipi + ADP_MIPI_TOP_OFFSET + i * 4);
+	usleep_range(2000, 3000);
+
+	writel(0, adp->mipi + DSI_PWR_UP);
+	writel(0, adp->mipi + DSI_PHY_RSTZ);
+	writel(0x1, adp->mipi + DSI_PHY_TST_CTRL0);
+	usleep_range(1000, 2000);
+	writel(0x0, adp->mipi + DSI_PHY_TST_CTRL0);
+
+	for (i = 0; i < adp->dphy_test_len; i++) {
+		adp_mipi_dphy_write(adp, 0x00, adp->dphy_test[i].bank);
+		adp_mipi_dphy_write(adp, adp->dphy_test[i].reg,
+				    adp->dphy_test[i].val);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++)
+		writel(adp->saved_dsi[i], adp->mipi + adp_mipi_save_offs[i]);
+
+	for (i = 0; i < ARRAY_SIZE(rstz_steps); i++) {
+		writel(rstz_steps[i], adp->mipi + DSI_PHY_RSTZ);
+		usleep_range(5000, 6000);
+	}
+
+	writel(BIT(0), adp->mipi + DSI_PWR_UP);
+	usleep_range(5000, 6000);
+
+	status = readl(adp->mipi + DSI_PHY_STATUS);
+	if ((status & (BIT(0) | BIT(4))) != (BIT(0) | BIT(4)))
+		dev_warn(dev, "MIPI D-PHY resume status 0x%08x\n", status);
+	else
+		dev_info(dev, "MIPI D-PHY resumed (PHY_STATUS=0x%08x)\n", status);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(adp_mipi_pm_ops, NULL, adp_mipi_resume);
+
 static int adp_mipi_probe(struct platform_device *pdev)
 {
 	struct adp_mipi_drv_private *adp;
+	struct resource *res;
+	int ret;
 
 	adp = devm_drm_bridge_alloc(&pdev->dev, struct adp_mipi_drv_private,
 				    bridge, &adp_dsi_bridge_funcs);
 	if (IS_ERR(adp))
 		return PTR_ERR(adp);
 
-	adp->mipi = devm_platform_ioremap_resource(pdev, 0);
+	adp->mipi = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(adp->mipi)) {
 		dev_err(&pdev->dev, "failed to map mipi mmio");
 		return PTR_ERR(adp->mipi);
 	}
+	adp->mipi_size = resource_size(res);
+	ret = adp_mipi_parse_dphy_test(&pdev->dev, adp);
+	if (ret)
+		return ret;
+	if (adp->dphy_test_len)
+		adp_mipi_save_boot_state(adp);
 
+	mutex_init(&adp->transfer_lock);
 	adp->dsi.dev = &pdev->dev;
 	adp->dsi.ops = &adp_dsi_host_ops;
 	adp->bridge.of_node = pdev->dev.of_node;
@@ -270,6 +447,7 @@ static struct platform_driver adp_mipi_platform_driver = {
 	.driver = {
 		.name = "adp-mipi",
 		.of_match_table = adp_mipi_of_match,
+		.pm = pm_sleep_ptr(&adp_mipi_pm_ops),
 	},
 	.probe = adp_mipi_probe,
 	.remove = adp_mipi_remove,

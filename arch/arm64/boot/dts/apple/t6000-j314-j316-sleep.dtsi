@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Suspend-to-RAM wiring shared by the T6000 MacBook Pro 14-inch (J314s) and
+ * 16-inch (J316s). Kept separate from t600x-j314-j316.dtsi because the T6001
+ * (J314c/J316c) boards include that file too.
+ */
+
+&sleep {
+	/*
+	 * Left alone across a sleep, as in the boards' ADT no-restore-gpio-pins.
+	 */
+	apple,pinctrl-skip-pins = <114 115 119>;
+	status = "okay";
+};
+
+&smc {
+	/* VDD_CIO rail mask before the sleep notice: no port's rail kept up */
+	apple,sleep-pmvc = <0x100>;
+	/* The SD card reader's power enable (port01's pwren), off while asleep */
+	apple,sleep-low-pins = <26>;
+};
+
+&pmp {
+	/* The sleep takes the firmware's SRAM: all of it is kept and written back */
+	apple,sram-keep = <0x0 0x100000>;
+};
+
+/* macOS moves each port controller to S3 before the sleep and to S0 after it. */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+};

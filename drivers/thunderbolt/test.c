@@ -6,11 +6,15 @@
  * Author: Mika Westerberg <mika.westerberg@linux.intel.com>
  */
 
+#include <linux/crc32.h>
 #include <linux/delay.h>
+#include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/idr.h>
+#include <linux/property.h>
 #include <linux/suspend.h>
+#include <linux/unaligned.h>
 
 #include "tb.h"
 #include "tunnel.h"
@@ -3035,6 +3039,23 @@ static void tb_test_property_parse_zero_length(struct kunit *test)
 	tb_property_free_dir(dir);
 }
 
+/* A block shorter than the root directory header is not read past. */
+static void tb_test_property_parse_short_block(struct kunit *test)
+{
+	size_t len;
+
+	for (len = 0; len < 2; len++) {
+		/* Exactly the block, so a read past it is caught */
+		u32 *block = kunit_kzalloc(test, max_t(size_t, len, 1) * sizeof(u32),
+					   GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, block);
+		block[0] = 0x55584401;	/* rootdir magic */
+		KUNIT_EXPECT_NULL_MSG(test, tb_property_parse_dir(block, len),
+				      "%zu dwords", len);
+	}
+}
+
 static void tb_test_property_parse_rootdir_overflow(struct kunit *test)
 {
 	u32 *block = kunit_kzalloc(test, 4 * sizeof(u32), GFP_KERNEL);
@@ -3263,6 +3284,91 @@ static void tb_test_pci_host_daisy_chain(struct kunit *test)
 	host->result = 0;
 	KUNIT_EXPECT_EQ(test, tb_pci_tunnel_deactivate_host(root_tunnel), 0);
 	KUNIT_EXPECT_EQ(test, host->disconnects, 2U);
+
+	tb_tunnel_put(downstream_tunnel);
+	tb_tunnel_put(root_tunnel);
+}
+
+struct tb_test_usb3_host {
+	struct tb_nhi nhi;
+	unsigned int ups;
+	unsigned int downs;
+	int result;
+};
+
+static int tb_test_usb3_host_changed(struct tb_nhi *nhi, bool active)
+{
+	struct tb_test_usb3_host *host = container_of(nhi, struct tb_test_usb3_host, nhi);
+
+	if (active)
+		host->ups++;
+	else
+		host->downs++;
+	return host->result;
+}
+
+static void tb_test_usb3_host_daisy_chain(struct kunit *test)
+{
+	static const struct tb_nhi_ops ops = {
+		.usb3_tunnel_changed = tb_test_usb3_host_changed,
+	};
+	struct tb_tunnel *root_tunnel, *downstream_tunnel;
+	struct tb_switch *root, *dev1, *dev2;
+	struct tb_test_usb3_host *host;
+	struct tb *tb;
+
+	host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	host->nhi.ops = &ops;
+	tb->nhi = &host->nhi;
+	root = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	dev1 = alloc_dev_default(test, root, 0x1, true);
+	KUNIT_ASSERT_NOT_NULL(test, dev1);
+	dev2 = alloc_dev_default(test, dev1, 0x701, true);
+	KUNIT_ASSERT_NOT_NULL(test, dev2);
+	root_tunnel = tb_tunnel_alloc_usb3(tb, &dev1->ports[16], &root->ports[12], 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, root_tunnel);
+	downstream_tunnel = tb_tunnel_alloc_usb3(tb, &dev2->ports[16], &dev1->ports[17], 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, downstream_tunnel);
+
+	/* Nothing to take back from a tunnel the host was never told about. */
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), 0);
+	KUNIT_EXPECT_TRUE(test, root_tunnel->host_usb3_activated);
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+
+	/* The tunnel to a second dock does not carry the host's controller. */
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(downstream_tunnel), 0);
+	KUNIT_EXPECT_FALSE(test, downstream_tunnel->host_usb3_activated);
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+	tb_usb3_tunnel_deactivate_host(downstream_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	/* A tunnel kept through a sleep is neither announced nor taken back again. */
+	root_tunnel->sleep_replay = true;
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), 0);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	root_tunnel->sleep_replay = false;
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	/* Taken back exactly once. */
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 1U);
+	KUNIT_EXPECT_FALSE(test, root_tunnel->host_usb3_activated);
+
+	/* A change the host refused is still taken back. */
+	host->result = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, root_tunnel->host_usb3_activated);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 2U);
 
 	tb_tunnel_put(downstream_tunnel);
 	tb_tunnel_put(root_tunnel);
@@ -4072,6 +4178,10 @@ struct tb_test_cm {
 	struct tb *tb;
 	struct tb_switch *host, *dev;
 	u32 regs[2][20][16];
+	/* The host's display side (tb_test_cm_nhi_ops) */
+	bool awaits, retirable;
+	unsigned int retires, asked;
+	u64 retired;
 };
 
 #define TB_TEST_CM_CAP		0x10
@@ -4228,6 +4338,19 @@ static void tb_test_dp_shared_rate_counted(struct kunit *test)
 }
 
 /*
+ * tb_dp_host_rate_limit() for a pairing pass that is not part of a re-link:
+ * it holds no system sleep admission once it returns.
+ */
+static u32 tb_test_cm_rate_limit(struct kunit *test, struct tb *tb)
+{
+	bool relinking;
+	u32 rate = tb_dp_host_rate_limit(tb, &relinking);
+
+	KUNIT_EXPECT_FALSE(test, relinking);
+	return rate;
+}
+
+/*
  * TB_HOST_DP_SHARED_RATE, through the connection manager: A (host DP IN 5 to
  * device DP OUT 13) is left alone at HBR2 when B (DP IN 6 to DP OUT 14) goes,
  * and C is plugged into DP OUT 14 during the debounce. Pairing drops A's
@@ -4270,7 +4393,7 @@ static void tb_test_dp_shared_rate_arrival(struct kunit *test, bool bw_mode, boo
 
 	/* C comes on DP OUT 14: pairing takes HBR2 for it, A's re-link dropped */
 	list_add_tail(&cm->dev->ports[14].list, resources);
-	KUNIT_EXPECT_EQ(test, tb_dp_host_rate_limit(cm->tb), 5400U);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
 	KUNIT_EXPECT_FALSE(test, a->host_relink);
 	KUNIT_EXPECT_EQ(test, a->host_rate_limit, 5400U);
 	KUNIT_EXPECT_EQ(test, a->max_rate, 5400U);
@@ -4314,6 +4437,331 @@ static void tb_test_dp_shared_rate_debounce(struct kunit *test)
 static void tb_test_dp_shared_rate_debounce_deferred(struct kunit *test)
 {
 	tb_test_dp_shared_rate_arrival(test, false, true);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: a re-link that would be made now while the
+ * tunnel's display reads its DPRX through it is held until that is over;
+ * the other decisions stand.
+ */
+static void tb_test_dp_shared_rate_settle(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NOW, true), TB_DP_RELINK_HOLD);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NOW, false), TB_DP_RELINK_NOW);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_WAIT, true), TB_DP_RELINK_WAIT);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NONE, true), TB_DP_RELINK_NONE);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_WAIT, false), TB_DP_RELINK_WAIT);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NONE, false), TB_DP_RELINK_NONE);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE, through the connection manager: A (host DP IN 5 to
+ * device DP OUT 13) came up alone at HBR3 and its display is reading its
+ * DPRX when a second display shows up on DP OUT 14 (a dock that reports
+ * its displays one at a time). Pairing does not re-link A under its
+ * display's Activate: A stays listed at HBR3 with its DPRX read going, no
+ * host DP IN is paired, and the pairing waits for A's activation. Once A's
+ * DPRX read is canceled the hold no longer applies.
+ */
+static void tb_test_dp_shared_rate_dprx_hold(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_port *in = &cm->host->ports[5];
+	struct tb_tunnel *a;
+
+	a = tb_test_cm_dp_tunnel(test, cm, in, &cm->dev->ports[13], 8100, 8100);
+	a->host_max_rate = 8100;
+	/* Activated, its DPRX not done: tb_dp_dprx_start() */
+	a->state = TB_TUNNEL_ACTIVATING;
+	a->dprx_started = true;
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_dprx_pending(a));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	/* Not re-linked: the same tunnel, its rate and DPRX read as they were */
+	KUNIT_EXPECT_PTR_EQ(test, list_first_entry(tb_test_cm_tunnels(cm->tb),
+						   struct tb_tunnel, list), a);
+	KUNIT_EXPECT_EQ(test, a->host_rate, 8100U);
+	KUNIT_EXPECT_EQ(test, a->host_rate_limit, 8100U);
+	KUNIT_EXPECT_TRUE(test, a->dprx_started);
+	KUNIT_EXPECT_FALSE(test, a->dprx_canceled);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_armed(cm->tb));
+
+	/* Its DPRX read given up (torn down by whoever canceled it): no hold */
+	a->dprx_canceled = true;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_dprx_pending(a));
+	a->dprx_canceled = false;
+	/* DPRX done: not pending any more either */
+	a->state = TB_TUNNEL_ACTIVE;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_dprx_pending(a));
+	a->dprx_started = false;
+	mutex_unlock(&cm->tb->lock);
+
+	INIT_LIST_HEAD(resources);
+	tb_test_cm_dp_tunnel_put(a);
+	put_device(&cm->tb->dev);
+}
+
+/* The host's display side, as the Apple glue reports it */
+static bool tb_test_cm_awaits_display(struct tb_nhi *nhi, struct tb_port *in)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	return cm->awaits;
+}
+
+static bool tb_test_cm_retirable(struct tb_nhi *nhi, struct tb_port *in, u64 generation)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	cm->asked++;
+	return cm->retirable;
+}
+
+static bool tb_test_cm_retire_waiting(struct tb_nhi *nhi, struct tb_port *in, u64 generation)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	cm->retires++;
+	if (cm->retirable)
+		cm->retired = generation;
+	return cm->retirable;
+}
+
+static const struct tb_nhi_ops tb_test_cm_nhi_ops = {
+	.dp_tunnel_awaits_display = tb_test_cm_awaits_display,
+	.dp_tunnel_retirable = tb_test_cm_retirable,
+	.dp_tunnel_retire_waiting = tb_test_cm_retire_waiting,
+};
+
+/*
+ * TB_HOST_DP_SHARED_RATE: A (host DP IN 5 to device DP OUT 13) is up alone
+ * at HBR3, announced to the host's display side as handoff 7, its DPRX read
+ * started with the connection manager's callbacks, and a second display
+ * shows up on DP OUT 14. The DPRX work is the real one, on the domain queue,
+ * holding the references tb_dp_dprx_start() takes.
+ */
+static struct tb_tunnel *tb_test_cm_held_pair(struct kunit *test, struct tb_test_cm *cm)
+{
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_tunnel *a;
+
+	cm->nhi.ops = &tb_test_cm_nhi_ops;
+	cm->tb->wq = alloc_ordered_workqueue("tb-cm-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, cm->tb->wq);
+	a = tb_test_cm_dp_tunnel(test, cm, &cm->host->ports[5], &cm->dev->ports[13],
+				 8100, 8100);
+	a->host_max_rate = 8100;
+	a->state = TB_TUNNEL_ACTIVATING;
+	a->host_dp_notified = true;
+	a->host_dp_generation = 7;
+	tb_test_cm_dp_callbacks(a);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+	kref_get(&a->kref);
+	tb_domain_get(cm->tb);
+	a->dprx_started = true;
+	a->dprx_timeout = ktime_sub_ms(ktime_get(), 1000);
+	/* Not before the test runs it (mod_delayed_work()) */
+	queue_delayed_work(cm->tb->wq, &a->dprx_work, 60 * HZ);
+	return a;
+}
+
+/* Stop A's DPRX work, drain the queue, and take A down as the test made it. */
+static void tb_test_cm_held_pair_put(struct kunit *test, struct tb_test_cm *cm,
+				     struct tb_tunnel *a)
+{
+	mutex_lock(&cm->tb->lock);
+	tb_dp_tunnel_cancel_dprx(a);
+	tb_test_cm_set_state(cm->tb, false, true);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+	tb_test_cm_stop(cm->tb);
+	destroy_workqueue(cm->tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&a->kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&cm->tb->dev.kobj.kref), 1U);
+	INIT_LIST_HEAD(tb_test_cm_dp_resources(cm->tb));
+	tb_test_cm_dp_tunnel_put(a);
+	put_device(&cm->tb->dev);
+}
+
+/*
+ * The display side has A's DP IN and reads its DPRX: the host does not let
+ * it go, and pairing holds A's re-link. Then the display side refuses A a
+ * pipeline after all: A waits for one, with no display reading its DPRX.
+ * The real DPRX work, finding that, keeps waiting (its deadline renewed, no
+ * callback) and has pairing decide again, which lets A go now. Hotplug runs.
+ */
+static void tb_test_dp_shared_rate_hold_pipeline_wait(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	KUNIT_EXPECT_EQ(test, cm->retired, 0ULL);
+	KUNIT_EXPECT_TRUE(test, a->host_dp_notified);
+
+	cm->awaits = true;
+	cm->retirable = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, a->state, TB_TUNNEL_ACTIVATING);
+	KUNIT_EXPECT_TRUE(test, a->dprx_started);
+	KUNIT_EXPECT_TRUE(test, ktime_after(a->dprx_timeout, ktime_get()));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	/* What pairing finds now: A may go, its handoff retired */
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_release_display(a));
+	KUNIT_EXPECT_EQ(test, cm->retired, 7ULL);
+	KUNIT_EXPECT_FALSE(test, a->host_dp_notified);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A was refused a pipeline before and its retry is admitted when the second
+ * display shows up: pairing holds A's re-link. The real DPRX work finds the
+ * host waiting for a pipeline (the attempt is under way): it renews the
+ * DPRX deadline, so the retry keeps the tunnel however long it takes to
+ * reach the display, and does not have pairing ask again while the attempt
+ * runs. Once the attempt is refused, it does.
+ */
+static void tb_test_dp_shared_rate_hold_retry_admitted(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+	cm->awaits = true;
+	cm->retirable = false;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, a->state, TB_TUNNEL_ACTIVATING);
+	KUNIT_EXPECT_TRUE(test, ktime_after(a->dprx_timeout, ktime_get()));
+	KUNIT_EXPECT_EQ(test, cm->asked, 1U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+
+	/* The attempt is refused: no display reads A's DPRX */
+	cm->retirable = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, cm->asked, 2U);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retired, 0ULL);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A waits for a display pipeline, but an attempt to hand it to a display is
+ * under way when the second display shows up: the host does not let A go
+ * (a display may be woken from that attempt), and pairing holds A's re-link
+ * instead of taking it. A host without the hook never lets a tunnel go
+ * while its DPRX read runs; one whose DPRX read is done always does.
+ */
+static void tb_test_dp_shared_rate_hold_handoff(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	cm->awaits = true;
+	cm->retirable = false;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	KUNIT_EXPECT_TRUE(test, a->host_dp_notified);
+	KUNIT_EXPECT_PTR_EQ(test, list_first_entry(tb_test_cm_tunnels(cm->tb),
+						   struct tb_tunnel, list), a);
+	KUNIT_EXPECT_EQ(test, a->host_rate, 8100U);
+
+	cm->nhi.ops = NULL;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_release_display(a));
+	a->state = TB_TUNNEL_ACTIVE;
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_release_display(a));
+	a->state = TB_TUNNEL_ACTIVATING;
+	cm->nhi.ops = &tb_test_cm_nhi_ops;
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A's re-link is held and its DPRX read ends (given up here) through the
+ * real DPRX work and callback while hotplug is stopped for system sleep:
+ * the pairing request is recorded for thaw, resume or complete to replay.
+ * Once the domain is stopping, nothing is recorded.
+ */
+static void tb_test_dp_shared_rate_hold_frozen(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	/* tb_freeze_noirq() */
+	tb_test_cm_set_state(cm->tb, false, false);
+	a->dprx_canceled = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	/* The work's references are gone with its callback */
+	KUNIT_EXPECT_EQ(test, kref_read(&a->kref), 1U);
+
+	/* Held again, and the domain is stopping when it ends */
+	a->dprx_canceled = false;
+	tb_test_cm_set_state(cm->tb, true, false);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	tb_test_cm_set_state(cm->tb, false, true);
+	kref_get(&a->kref);
+	tb_domain_get(cm->tb);
+	a->dprx_canceled = true;
+	queue_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
 }
 
 /*
@@ -4647,6 +5095,466 @@ static void tb_test_noirq_xdomain_filter(struct kunit *test)
 	}
 }
 
+/*
+ * A DROM as the device tree hands it to the host router: @size bytes, of which
+ * the DROM is the first @drom_size. Returns what tb_drom_read() returns.
+ */
+static int tb_test_drom_read(struct kunit *test, struct tb_switch *sw,
+			     const u8 *drom, size_t drom_size, size_t size)
+{
+	struct property_entry props[2] = {};
+	struct tb_nhi *nhi;
+	struct device *dev;
+	struct tb *tb;
+	u8 *buf;
+	int ret;
+
+	buf = kunit_kzalloc(test, size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	memcpy(buf, drom, drom_size);
+	/* The data length covers everything after the CRC32 */
+	buf[14] = drom_size - 13;
+	buf[15] = (drom_size - 13) >> 8;
+	put_unaligned_le32(~crc32c(~0, buf + 13, drom_size - 13), buf + 9);
+
+	dev = kunit_device_register(test, "tb-test-drom");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	props[0] = PROPERTY_ENTRY_U8_ARRAY_LEN("apple,thunderbolt-drom", buf, size);
+	KUNIT_ASSERT_EQ(test, device_create_managed_software_node(dev, props, NULL), 0);
+
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	nhi->dev = dev;
+	tb->nhi = nhi;
+	sw->tb = tb;
+
+	ret = tb_drom_read(sw);
+	kfree(sw->drom);
+	sw->drom = NULL;
+	kunit_device_unregister(test, dev);
+	return ret;
+}
+
+static void tb_test_drom_free_names(void *data)
+{
+	struct tb_switch *sw = data;
+
+	kfree(sw->vendor_name);
+	kfree(sw->device_name);
+}
+
+static struct tb_switch *tb_test_drom_switch(struct kunit *test)
+{
+	struct tb_switch *sw = alloc_host(test);
+
+	KUNIT_ASSERT_NOT_NULL(test, sw);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, tb_test_drom_free_names, sw), 0);
+	return sw;
+}
+
+/* USB4 DROM header: revision 3, the entries follow at byte 16 */
+#define TB_TEST_DROM_V3		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0
+/* Generic entry @index of @len bytes, header included */
+#define TB_TEST_DROM_GENERIC(len, index)	(len), (index)
+/* The vendor name "Aurora" */
+#define TB_TEST_DROM_VENDOR	TB_TEST_DROM_GENERIC(9, 1), 'A', 'u', 'r', 'o', 'r', 'a', 0
+
+/* An entry is at least its two-byte header, and fits in the DROM. */
+static void tb_test_drom_entry_lengths(struct kunit *test)
+{
+	static const u8 valid[] = { TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR };
+	/* A name entry of one byte, the last two bytes of the DROM */
+	static const u8 one[] = { TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR,
+				  TB_TEST_DROM_GENERIC(1, 2) };
+	static const u8 zero[] = { TB_TEST_DROM_V3, TB_TEST_DROM_GENERIC(0, 2),
+				   TB_TEST_DROM_VENDOR };
+	/* Only one byte left for the next entry's header */
+	static const u8 tail[] = { TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR, 5 };
+	static const u8 header_only[] = { TB_TEST_DROM_V3, TB_TEST_DROM_GENERIC(2, 2),
+					  TB_TEST_DROM_VENDOR };
+	static const u8 overrun[] = { TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR,
+				      TB_TEST_DROM_GENERIC(4, 2), 'x' };
+	struct tb_switch *sw;
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, valid, sizeof(valid), sizeof(valid)), 0);
+	KUNIT_EXPECT_STREQ(test, sw->vendor_name, "Aurora");
+	KUNIT_EXPECT_NULL(test, sw->device_name);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, one, sizeof(one), sizeof(one)), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->device_name);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, zero, sizeof(zero), sizeof(zero)), -EIO);
+	KUNIT_EXPECT_NULL(test, sw->vendor_name);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, tail, sizeof(tail), sizeof(tail)), -EIO);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, header_only, sizeof(header_only),
+						sizeof(header_only)), 0);
+	KUNIT_EXPECT_STREQ(test, sw->device_name, "");
+	KUNIT_EXPECT_STREQ(test, sw->vendor_name, "Aurora");
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, overrun, sizeof(overrun),
+						sizeof(overrun)), -EIO);
+}
+
+/* The product descriptor is used only if it holds both IDs. */
+static void tb_test_drom_product_descriptor(struct kunit *test)
+{
+	static const u8 full[] = {
+		TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR,
+		TB_TEST_DROM_GENERIC(15, 9), 0x00, 0x04, 0xac, 0x05, 0x34, 0x12,
+		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+	};
+	/* Ends inside the product ID, at the end of the DROM */
+	static const u8 short_desc[] = {
+		TB_TEST_DROM_V3, TB_TEST_DROM_VENDOR,
+		TB_TEST_DROM_GENERIC(7, 9), 0x00, 0x04, 0xac, 0x05, 0x34,
+	};
+	struct tb_switch *sw;
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, full, sizeof(full), sizeof(full)), 0);
+	KUNIT_EXPECT_EQ(test, sw->vendor, 0x05ac);
+	KUNIT_EXPECT_EQ(test, sw->device, 0x1234);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, short_desc, sizeof(short_desc),
+						sizeof(short_desc)), 0);
+	KUNIT_EXPECT_EQ(test, sw->vendor, 0);
+	KUNIT_EXPECT_EQ(test, sw->device, 0);
+	KUNIT_EXPECT_STREQ(test, sw->vendor_name, "Aurora");
+}
+
+static u8 tb_test_crc8(const u8 *data, int len)
+{
+	u8 val = 0xff;
+	int i, j;
+
+	for (i = 0; i < len; i++) {
+		val ^= data[i];
+		for (j = 0; j < 8; j++)
+			val = (val << 1) ^ ((val & 0x80) ? 7 : 0);
+	}
+	return val;
+}
+
+/* The header is read only from a DROM that holds it. */
+static void tb_test_drom_header_size(struct kunit *test)
+{
+	/* A revision 1 DROM as long as a USB4 header: 6 bytes short of its own */
+	u8 v1[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 1 };
+	/* No room for the revision and data length */
+	static const u8 tiny[13] = {};
+	struct tb_switch *sw;
+
+	v1[0] = tb_test_crc8(v1 + 1, 8);
+
+	/* The device tree property is always at least the full header */
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, v1, sizeof(v1), 22), -EIO);
+	KUNIT_EXPECT_EQ(test, sw->vendor, 0);
+
+	sw = tb_test_drom_switch(test);
+	KUNIT_EXPECT_EQ(test, tb_test_drom_read(test, sw, tiny, sizeof(tiny), 22), -EIO);
+}
+
+/*
+ * A DP bandwidth notification names an adapter of its router: one the router
+ * does not have, or that is no DP IN adapter, is refused without using it.
+ */
+static void tb_test_dp_bandwidth_request_port(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_switch *host = cm->host;
+	static const u8 ports[] = { 14, 63, 0, 1, 7, 5 };
+	unsigned int refs;
+	int i;
+
+	cm->tb->root_switch = host;
+	refs = kref_read(&host->dev.kobj.kref);
+	for (i = 0; i < ARRAY_SIZE(ports); i++) {
+		tb_test_cm_dp_bandwidth_request(cm->tb, 0, ports[i]);
+		KUNIT_EXPECT_EQ_MSG(test, kref_read(&host->dev.kobj.kref), refs,
+				    "request for adapter %u", ports[i]);
+	}
+	/* Nothing was tunneled or changed for any of them */
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	cm->tb->root_switch = NULL;
+}
+
+/* A remote host answering XDomain properties requests from a fixed block. */
+struct tb_test_xdp_props {
+	unsigned int requests;
+	u16 data_length;
+	unsigned int words;
+};
+
+static struct tb_cfg_result tb_test_xdp_props_sync(struct tb_ctl *ctl,
+						   struct tb_cfg_request *req,
+						   int timeout_msec)
+{
+	struct tb_test_xdp_props *peer = kunit_get_current_test()->priv;
+	const struct tb_xdp_properties *request = req->request;
+	struct tb_xdp_properties_response *res = req->response;
+	struct tb_cfg_result result = {};
+	unsigned int i;
+
+	/* Give up after a few, as a remote host that stops answering */
+	if (++peer->requests > 4) {
+		result.err = -ETIMEDOUT;
+		return result;
+	}
+
+	memset(res, 0, req->response_size);
+	res->hdr.xd_hdr.length_sn = (sizeof(*res) - sizeof(res->hdr.xd_hdr)) / 4 + peer->words;
+	res->hdr.type = PROPERTIES_RESPONSE;
+	res->offset = request->offset;
+	res->data_length = peer->data_length;
+	res->generation = 7;
+	for (i = 0; i < peer->words; i++)
+		res->data[i] = request->offset + i + 1;
+	return result;
+}
+
+static int tb_test_xdp_props_request(struct kunit *test, u32 **block, u32 *generation)
+{
+	kunit_activate_static_stub(test, tb_cfg_request_sync, tb_test_xdp_props_sync);
+	return tb_xdp_properties_request(NULL, 0x1, &tb_test_xdp_uuid, &tb_test_service_uuid,
+					 0, block, generation);
+}
+
+/* Each response moves the request on, and an empty block ends it. */
+static void tb_test_xdp_properties_progress(struct kunit *test)
+{
+	struct tb_test_xdp_props *peer;
+	u32 *block = NULL;
+	u32 generation = 0;
+	int ret, i;
+
+	peer = kunit_kzalloc(test, sizeof(*peer), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, peer);
+	test->priv = peer;
+
+	/* An empty block: refused at the first response, not asked for again */
+	peer->words = 3;
+	ret = tb_test_xdp_props_request(test, &block, &generation);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_EQ(test, peer->requests, 1U);
+	if (ret >= 0)
+		kfree(block);
+
+	/* Five dwords in two responses, the second one clamped to the block */
+	peer->requests = 0;
+	peer->data_length = 5;
+	block = NULL;
+	ret = tb_test_xdp_props_request(test, &block, &generation);
+	KUNIT_ASSERT_EQ(test, ret, 5);
+	KUNIT_EXPECT_EQ(test, peer->requests, 2U);
+	KUNIT_EXPECT_EQ(test, generation, 7U);
+	for (i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, block[i], (u32)i + 1);
+	kfree(block);
+}
+
+/* Routers whose hop entries go out of the adapters listed, one per read. */
+struct tb_test_hops {
+	unsigned int reads, count;
+	u8 out_port[4];
+	bool disabled[4];
+};
+
+static int tb_test_hops_cfg_read(struct tb_ctl *ctl, void *buffer, u64 route, u32 port,
+				 enum tb_cfg_space space, u32 offset, u32 length)
+{
+	struct tb_test_hops *hops = kunit_get_current_test()->priv;
+	struct tb_regs_hop hop = { .enable = true, .next_hop = 8 };
+	unsigned int n = min_t(unsigned int, hops->reads++, hops->count - 1);
+
+	if (space != TB_CFG_HOPS || length * 4 > sizeof(hop))
+		return -EIO;
+	hop.out_port = hops->out_port[n];
+	hop.enable = !hops->disabled[n];
+	memcpy(buffer, &hop, length * 4);
+	return 0;
+}
+
+static struct tb_test_hops *tb_test_hops_alloc(struct kunit *test, struct tb_switch **host)
+{
+	struct tb_test_hops *hops;
+	struct tb_nhi *nhi;
+	struct tb *tb;
+
+	hops = kunit_kzalloc(test, sizeof(*hops), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hops);
+	nhi = kunit_kzalloc(test, sizeof(*nhi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, nhi);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	*host = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, *host);
+	tb->nhi = nhi;
+	(*host)->tb = tb;
+
+	test->priv = hops;
+	kunit_activate_static_stub(test, tb_cfg_read, tb_test_hops_cfg_read);
+	return hops;
+}
+
+static void tb_test_hops_set(struct tb_test_hops *hops, u8 first, u8 again)
+{
+	hops->reads = 0;
+	hops->count = 2;
+	hops->out_port[0] = first;
+	hops->out_port[1] = again;
+	memset(hops->disabled, 0, sizeof(hops->disabled));
+}
+
+/*
+ * Path discovery follows the adapters the routers report in their hop
+ * entries, and stops at one the router does not have.
+ */
+static void tb_test_path_discover_out_port(struct kunit *test)
+{
+	struct tb_switch *host;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *lane = &host->ports[1];
+	u8 last_port = host->config.max_port_number;
+	struct tb_port *last = NULL;
+	struct tb_path *path;
+
+	/* DP IN HopID 8 out of lane adapter 1, where the path ends */
+	tb_test_hops_set(hops, 1, 1);
+	path = tb_path_discover(in, 8, NULL, -1, &last, "Video", true);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_EXPECT_EQ(test, path->path_length, 1);
+	KUNIT_EXPECT_PTR_EQ(test, path->hops[0].out_port, lane);
+	KUNIT_EXPECT_PTR_EQ(test, last, lane);
+	tb_path_free(path);
+
+	/* An adapter past the router's last one, and the largest the entry holds */
+	tb_test_hops_set(hops, last_port + 1, last_port + 1);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	tb_test_hops_set(hops, 63, 63);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+
+	/* Valid while the hops are counted, not when they are read again */
+	tb_test_hops_set(hops, 1, last_port + 1);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 2U);
+
+	/* Looking for the source HopID of a path that ends on the lane adapter */
+	tb_test_hops_set(hops, last_port + 1, last_port + 1);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, -1, lane, 8, NULL, "Video", false));
+	tb_test_hops_set(hops, 1, 1);
+	path = tb_path_discover(in, -1, lane, 8, NULL, "Video", false);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_EXPECT_EQ(test, path->hops[0].in_hop_index, 8);
+	tb_path_free(path);
+
+	/* No HopID is left allocated by the refused paths */
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
+	tb_port_release_out_hopid(lane, 8);
+}
+
+/*
+ * Adapter 0 is the control adapter: a hop entry naming it is refused, on
+ * either read, and leaves no HopID allocated.
+ */
+static void tb_test_path_discover_out_port_zero(struct kunit *test)
+{
+	struct tb_switch *host;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *lane = &host->ports[1];
+
+	tb_test_hops_set(hops, 0, 0);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 1U);
+
+	tb_test_hops_set(hops, 1, 0);
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 2U);
+
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
+	tb_port_release_out_hopid(lane, 8);
+}
+
+/*
+ * A hop enabled while the hops are counted but disabled when it is read
+ * again fails discovery instead of being used as a live hop.
+ */
+static void tb_test_path_discover_hop_disabled(struct kunit *test)
+{
+	struct tb_switch *host;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *lane = &host->ports[1];
+
+	tb_test_hops_set(hops, 1, 1);
+	hops->disabled[1] = true;
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 2U);
+
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(lane, 8, 8), 8);
+	tb_port_release_out_hopid(lane, 8);
+}
+
+/*
+ * Read again, a path can change shape: here it reaches a device router
+ * through lane adapter 1 and ends on the device's adapter 3, then goes out
+ * of the host's unlinked adapter 3 instead. Discovery fails instead of
+ * following a link that is not there.
+ */
+static void tb_test_path_discover_shorter(struct kunit *test)
+{
+	struct tb_switch *host, *dev;
+	struct tb_test_hops *hops = tb_test_hops_alloc(test, &host);
+	struct tb_port *in = &host->ports[5], *unlinked = &host->ports[3];
+	struct tb_path *path;
+
+	dev = alloc_dev_default(test, host, 0x1, true);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->tb = host->tb;
+
+	/* Both reads the same: two hops, the second on the device router */
+	hops->reads = 0;
+	hops->count = 4;
+	hops->out_port[0] = 1;
+	hops->out_port[1] = 3;
+	hops->out_port[2] = 1;
+	hops->out_port[3] = 3;
+	path = tb_path_discover(in, 8, NULL, -1, NULL, "Video", true);
+	KUNIT_ASSERT_NOT_NULL(test, path);
+	KUNIT_EXPECT_EQ(test, path->path_length, 2);
+	KUNIT_EXPECT_PTR_EQ(test, path->hops[1].in_port, &dev->ports[1]);
+	KUNIT_EXPECT_PTR_EQ(test, path->hops[1].out_port, &dev->ports[3]);
+	tb_path_free(path);
+
+	/* The host's entry names its unlinked adapter 3 on the second read */
+	hops->reads = 0;
+	hops->out_port[2] = 3;
+	KUNIT_EXPECT_NULL(test, tb_path_discover(in, 8, NULL, -1, NULL, "Video", true));
+	KUNIT_EXPECT_EQ(test, hops->reads, 3U);
+
+	/* The HopIDs taken for the first hop were given back */
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_in_hopid(in, 8, 8), 8);
+	tb_port_release_in_hopid(in, 8);
+	KUNIT_EXPECT_EQ(test, tb_port_alloc_out_hopid(unlinked, 8, 8), 8);
+	tb_port_release_out_hopid(unlinked, 8);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -4659,6 +5567,12 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_leave),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce_deferred),
+	KUNIT_CASE(tb_test_dp_shared_rate_settle),
+	KUNIT_CASE(tb_test_dp_shared_rate_dprx_hold),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_pipeline_wait),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_retry_admitted),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_handoff),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_frozen),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),
@@ -4676,6 +5590,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_noirq_xdomain_filter),
 	KUNIT_CASE(tb_test_pci_host_teardown),
 	KUNIT_CASE(tb_test_pci_host_daisy_chain),
+	KUNIT_CASE(tb_test_usb3_host_daisy_chain),
 	KUNIT_CASE(tb_test_tunnel_dp_host_credits),
 	KUNIT_CASE(tb_test_dp_host_teardown_once),
 	KUNIT_CASE(tb_test_dp_host_teardown_unannounced),
@@ -4720,7 +5635,17 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_property_copy),
 	KUNIT_CASE(tb_test_property_parse_zero_length),
 	KUNIT_CASE(tb_test_property_parse_rootdir_overflow),
+	KUNIT_CASE(tb_test_property_parse_short_block),
 	KUNIT_CASE(tb_test_property_merge),
+	KUNIT_CASE(tb_test_drom_entry_lengths),
+	KUNIT_CASE(tb_test_drom_product_descriptor),
+	KUNIT_CASE(tb_test_drom_header_size),
+	KUNIT_CASE(tb_test_dp_bandwidth_request_port),
+	KUNIT_CASE(tb_test_xdp_properties_progress),
+	KUNIT_CASE(tb_test_path_discover_out_port),
+	KUNIT_CASE(tb_test_path_discover_shorter),
+	KUNIT_CASE(tb_test_path_discover_out_port_zero),
+	KUNIT_CASE(tb_test_path_discover_hop_disabled),
 	{ }
 };
 

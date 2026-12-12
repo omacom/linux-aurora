@@ -77,7 +77,7 @@ fn check(select: fn(&Config, PipeType, u32)->Result<raw::Priority,i32>, g14x: bo
             unsafe { module_parameters::PARAM=param; }
             for debug in [false,true] {
                 DEBUG.store(debug,Ordering::Relaxed);
-                let preempt=if param == -1 { (g14x && chip==0x6021)||debug } else { param!=0 };
+                let preempt=if param == -1 { g14x || debug } else { param!=0 };
                 for pipe in [PipeType::Vertex,PipeType::Fragment,PipeType::Compute] {
                     for priority in [0,1,2,3,4,u32::MAX] {
                         let actual=select(&Config{chip_id:chip},pipe,priority);
@@ -114,7 +114,7 @@ fn main() {
     if args.old_ref:
         sources['original'] = policy(read('drivers/gpu/drm/asahi/workqueue.rs', args.old_ref))
     changes = {
-        'all-g14x-auto': ('cfg.chip_id == 0x6021', 'true'),
+        'm2-max-only-gate': ('let preempt_auto = true;', 'let preempt_auto = cfg.chip_id == 0x6021;'),
         'ignore-debug': ('preempt_auto || debug_enabled(DebugFlags::Debug0)', 'preempt_auto'),
         'debug-overrides-zero': ('value => value != 0,', 'value => value != 0 || debug_enabled(DebugFlags::Debug0),'),
         'fragment-priority': ('pipe_type == PipeType::Compute && !preempt', 'pipe_type != PipeType::Vertex && !preempt'),

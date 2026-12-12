@@ -372,6 +372,25 @@ ane_t6021_progtab_by_id(struct ane_t6021_progtab *t, u32 prog_id)
 	return NULL;
 }
 
+/*
+ * The LIVE or HELD program PROG_ID: what a file reference names. A file keeps
+ * its reference across a HELD spell, so a restart can tell a held program
+ * some file still uses from one it may free.
+ */
+static inline struct ane_t6021_prog *
+ane_t6021_progtab_ref_by_id(struct ane_t6021_progtab *t, u32 prog_id)
+{
+	unsigned int i;
+
+	if (prog_id == ANE_T6021_NO_ID)
+		return NULL;
+	for (i = 0; i < t->hi; i++)
+		if (t->progs[i].state != ANE_T6021_PROG_FREE &&
+		    t->progs[i].prog_id == prog_id)
+			return &t->progs[i];
+	return NULL;
+}
+
 /* Programs that hold firmware state now: resident, or HELD (uncertain). */
 static inline unsigned int
 ane_t6021_progtab_resident(const struct ane_t6021_progtab *t)
@@ -455,7 +474,7 @@ static inline void ane_t6021_fdprogs_compact(struct ane_t6021_progtab *t,
 	u32 i, n = 0;
 
 	for (i = 0; i < f->n; i++)
-		if (ane_t6021_progtab_by_id(t, f->ids[i]))
+		if (ane_t6021_progtab_ref_by_id(t, f->ids[i]))
 			f->ids[n++] = f->ids[i];
 	f->n = n;
 }
@@ -551,8 +570,8 @@ static inline int ane_t6021_progtab_evict(struct ane_t6021_progtab *t,
 
 /*
  * The file is closing: drop its references. A program whose last reference
- * this was is unloaded if resident and freed. Returns how many programs
- * ended HELD.
+ * this was is unloaded if resident and freed. A HELD one keeps its sections
+ * until a verified restart frees it. Returns how many programs ended HELD.
  */
 static inline unsigned int
 ane_t6021_progtab_fd_close(struct ane_t6021_progtab *t,
@@ -563,13 +582,15 @@ ane_t6021_progtab_fd_close(struct ane_t6021_progtab *t,
 	u32 i;
 
 	for (i = 0; i < f->n; i++) {
-		struct ane_t6021_prog *p = ane_t6021_progtab_by_id(t, f->ids[i]);
+		struct ane_t6021_prog *p = ane_t6021_progtab_ref_by_id(t, f->ids[i]);
 
 		if (!p || !p->users)
 			continue;
 		if (--p->users)
 			continue;
-		if (!p->resident)
+		if (p->state == ANE_T6021_PROG_HELD)
+			held++;
+		else if (!p->resident)
 			ane_t6021_progtab_free(p, ops, ctx);
 		else if (ane_t6021_progtab_evict(t, p, ops, ctx) &&
 			 p->state == ANE_T6021_PROG_HELD)

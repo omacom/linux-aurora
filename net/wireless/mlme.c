@@ -566,6 +566,8 @@ int cfg80211_mlme_deauth(struct cfg80211_registered_device *rdev,
 		.local_state_change = local_state_change,
 	};
 
+	int err;
+
 	lockdep_assert_wiphy(wdev->wiphy);
 
 	if (local_state_change &&
@@ -573,12 +575,25 @@ int cfg80211_mlme_deauth(struct cfg80211_registered_device *rdev,
 	     !ether_addr_equal(wdev->u.client.connected_addr, bssid)))
 		return 0;
 
-	if (ether_addr_equal(wdev->disconnect_bssid, bssid) ||
-	    (wdev->connected &&
-	     ether_addr_equal(wdev->u.client.connected_addr, bssid)))
+	if (!rdev->ops->connect &&
+	    (ether_addr_equal(wdev->disconnect_bssid, bssid) ||
+	     (wdev->connected &&
+	      ether_addr_equal(wdev->u.client.connected_addr, bssid))))
 		wdev->conn_owner_nlportid = 0;
 
-	return rdev_deauth(rdev, dev, &req);
+	err = rdev_deauth(rdev, dev, &req);
+	/*
+	 * FullMAC drivers that implement .deauth (e.g. to cancel an in-flight
+	 * NL80211_CMD_CONNECT from iwd) report the cancelled connect or
+	 * disconnect via wdev->event_list. Drain those events before returning
+	 * so they are delivered before the DEAUTHENTICATE ACK and cannot race
+	 * with an immediate follow-up NL80211_CMD_CONNECT, and let those
+	 * events clear conn_owner_nlportid rather than stripping ownership on
+	 * a rejected request.
+	 */
+	if (rdev->ops->connect)
+		cfg80211_process_wdev_events(wdev);
+	return err;
 }
 
 int cfg80211_mlme_disassoc(struct cfg80211_registered_device *rdev,

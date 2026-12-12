@@ -229,6 +229,13 @@ Description:
 				ended without publishing /dev/sep-bio, or
 				activation failed. Neither is retried before
 				the next boot.
+		absent		The device tree says the machine has no
+				fingerprint sensor (apple,no-biometric-sensor
+				on the SEP node, or a J700 firmware handoff
+				that left the sensor SPI controller disabled):
+				/dev/sep-bio is not published. The keybag,
+				trusted keys and /dev/sep-bio-rearm work as
+				elsewhere.
 		=========	============================================
 
 		There is no read-only install: the xart_writes and
@@ -286,6 +293,9 @@ Description:
 		unproven	The enclave lists fingerprints, but their
 				restore could not be proven. Matching is
 				refused this boot.
+		refused		The enclave refused the stored enrolment and
+				lists no enrolled fingerprint. It cannot be
+				restored; Touch ID can enrol again.
 		========	============================================
 
 		A tool deciding whether Touch ID is ready to match at boot
@@ -451,7 +461,7 @@ Description:
 		when keystore is decided. Each reads "0" until its decision
 		is made. A large ready_ms with keystore "open" is an enclave
 		that was slow to advertise the key store; the driver waits
-		up to 90 s for it.
+		for it until the enclave has been quiet for 15 s.
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/endpoint_names
 Date:		November 2026
@@ -547,8 +557,10 @@ Description:
 		Three enclave services Linux has no consumer for: Secure
 		Enclave to Secure Element sharing (endpoint sse), secure
 		hibernation (hibe) and the CoreKDL kernel deny-list (skdl).
-		As macOS at boot, the driver checks that each is offered and
-		sends it nothing.
+		The driver checks that each is offered with its known layout
+		and sends it nothing (`sse` and `hibe` send nothing at boot on
+		macOS either; `skdl` has no Linux signed kext receipt or
+		Apple Pay/FairPlay consumer).
 		(RO) sse, hibe and skdl read "pending" until the bring-up
 		ends, then "idle" (offered with its name and the buffer layout
 		the driver knows) or "absent" (not offered, or with another
@@ -556,6 +568,20 @@ Description:
 		(RO) sse_events counts the events the secure-element sharing
 		service announced on its own since probe, as an unsigned
 		decimal. They are not answered.
+
+What:		/sys/bus/platform/devices/<unit>.sep/diag/srep
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		The enclave's secure-repair service (endpoint srep), offered
+		by the M5 Pro's SEP and not by earlier ones. Linux has no
+		consumer for it: the driver checks that it is offered with its
+		known layout (two pages each way) and sends it nothing.
+		(RO) srep reads "pending" until the bring-up ends, then
+		"idle" (offered with its name and the buffer layout the driver
+		knows) or "absent" (not offered, or with another name or
+		layout).
 
 What:		/sys/bus/platform/devices/<unit>.sep/diag/xarm_failures
 Date:		November 2026
@@ -580,6 +606,31 @@ Description:
 		no handler for, as an unsigned decimal. The first few are
 		logged. Normally 0.
 
+What:		/sys/bus/platform/devices/<unit>.sep/diag/sensor_bringup_failures
+Date:		November 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		(RO) How many Touch ID sensor bring-up attempts have failed
+		since probe, as an unsigned decimal: attach-time, late,
+		verify-time and restore attempts alike, whether or not a
+		later attempt brought the sensor up. Each failure is logged
+		with the step that failed. sensor_attach says whether the
+		sensor came up in the end; this says how often it took more
+		than one attempt. Normally 0.
+
+What:		/sys/bus/platform/devices/<unit>.sep/diag/capture_frame_errors
+Date:		November 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		(RO) How many Touch ID captures since probe returned a frame
+		the driver refused, for a checksum that did not match or a
+		length the sensor advertised that cannot be a frame, as an
+		unsigned decimal. Each such capture ends with a request to
+		touch again; nothing from the frame reaches the enclave.
+		Normally 0.
+
 What:		/sys/bus/platform/devices/<unit>.sep/diag/sleep
 What:		/sys/bus/platform/devices/<unit>.sep/diag/sleeps
 Date:		November 2026
@@ -594,3 +645,32 @@ Description:
 		power domains stay on across sleep, so every other attribute
 		keeps its value over a suspend; a reader checking that the
 		enclave still answers after a resume reads the hwrng.
+
+What:		/sys/bus/platform/devices/<unit>.sep/diag/trusted
+Date:		November 2026
+KernelVersion:	7.3
+Contact:	Erik Bourget <erik@ebourget.net>
+Description:
+		(RO) What the next trusted-key seal or unseal can expect of
+		the enclave, from the latest one this bind sent.
+
+		============== ==============================================
+		unknown	       No trusted-key unseal has worked and the
+			       enclave has refused no identity unlock yet.
+		ready	       The latest trusted-key unseal worked. A seal
+			       unseals its new blob before returning it, so
+			       a working seal also reads "ready".
+		refused <n>    The enclave answered the identity key-bag
+			       unlock, which every seal and unseal on the
+			       13.5 key store needs first, with status <n>
+			       (a signed decimal). Trusted keys fail until
+			       an unlock works.
+		============== ==============================================
+
+		A refusal is the enclave's answer for this key bag, not a
+		lost reply, and a test or loader stops on it rather than
+		asking again. An xART guard refusal (xart_guard_refusals)
+		can cause one: check that first. A later identity unlock that
+		works clears a stale refusal back to "unknown", and a later
+		unseal that works changes the value to "ready". The value
+		resets to "unknown" when the driver binds.

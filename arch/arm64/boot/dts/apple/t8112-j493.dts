@@ -25,8 +25,6 @@
 	aliases {
 		bluetooth0 = &bluetooth0;
 		keyboard = &keyboard;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		sep = &sep;
 		touchbar0 = &touchbar0;
 		wifi0 = &wifi0;
@@ -56,6 +54,15 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
+
 	panel: panel {
 		compatible = "apple,panel-j493", "apple,panel";
 		width-mm = <286>;
@@ -224,20 +231,14 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
 &aop {
-	status = "okay";
+	accel {
+		compatible = "apple,t8112-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t8112-aop-gyro", "apple,aop-gyro";
+	};
 };
 
 &aop_audio {
@@ -249,11 +250,14 @@
 	sound {
 		compatible = "apple,j493-macaudio", "apple,macaudio";
 		model = "MacBook Pro J493";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
-			dai-tdm-slot-tx-idle-mode-0 = "zero";
-			dai-tdm-slot-tx-idle-mode-2 = "zero";
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-2 = "zero";
 			dai-tdm-slot-tx-idle-mask-0 = <0xf0f0>;
 			dai-tdm-slot-tx-idle-mask-2 = <0x0f0f>;
 
@@ -267,6 +271,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -318,7 +323,9 @@
 #include "hwmon-fan.dtsi"
 /*
  * SPI2 uses native chip select. The sensor power line is AP GPIO 178,
- * active high; the data-ready line is omitted so captures use polling.
+ * active high, and the data-ready line is AP GPIO 177. The data-ready edge
+ * only wakes the capture early; every frame is still gated on the sensor's
+ * SPI status.
  */
 &spi2 {
 	status = "okay";
@@ -327,6 +334,8 @@
 &mesa {
 	status = "okay";
 	enable-gpios = <&pinctrl_ap 178 GPIO_ACTIVE_HIGH>;
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <177 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Factory calibration is extracted from this Mac's iBoot container. */
@@ -345,3 +354,4 @@
 
 
 #include "t8112-j493-peripherals.dtsi"
+#include "t8112-j413-j415-j493-sleep.dtsi"

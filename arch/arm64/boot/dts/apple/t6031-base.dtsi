@@ -92,6 +92,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <870>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -106,6 +107,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <870>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e02: cpu@2 {
@@ -120,6 +122,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <870>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e03: cpu@3 {
@@ -134,6 +137,7 @@
 			operating-points-v2 = <&sawtooth_opp>;
 			capacity-dmips-mhz = <870>;
 			performance-domains = <&cpufreq_e>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -148,6 +152,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -162,6 +167,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -176,6 +182,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -190,6 +197,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p04: cpu@10104 {
@@ -204,6 +212,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p05: cpu@10105 {
@@ -218,6 +227,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p10: cpu@10200 {
@@ -232,6 +242,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p11: cpu@10201 {
@@ -246,6 +257,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p12: cpu@10202 {
@@ -260,6 +272,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p13: cpu@10203 {
@@ -274,6 +287,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p14: cpu@10204 {
@@ -288,6 +302,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p15: cpu@10205 {
@@ -302,6 +317,7 @@
 			operating-points-v2 = <&everest_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -326,6 +342,24 @@
 		};
 	};
 
+	/*
+	 * opp-microwatt is the power one busy CPU adds at each state, measured
+	 * on a J516C (16-inch, 16-core M3 Max) through the SMC's cluster power
+	 * keys (PPMC for the 4-core E cluster, PC02+PC03 for the 6-core P0
+	 * cluster, cross-checked against P1's PC42+PC43 within 1-3%): the
+	 * cluster pinned to each state, all of its CPUs busy minus cluster
+	 * idle, divided by the core count, each state starting cool. Values
+	 * are monotonic curves fitted to ln(P/mW) = a + b ln f + c (ln f)^2
+	 * with f in GHz:
+	 * E: a = 4.733, b = 1.244, c = 0.710 (rms 4.9 mW, 1020-2484 MHz),
+	 * P: a = 6.029, b = 1.020, c = 0.690 (rms 40.2 mW on 2172-3420 MHz
+	 *    above the PC03 rail sensor floor; 41.0 mW across 1092-3420 MHz;
+	 *    constrained to b >= 1 so dynamic power per MHz rises strictly).
+	 *
+	 * With all six P cores busy, PMP caps the P cluster around 25.5 W from
+	 * 3516 MHz up, and the E cluster at 2568 MHz draws what 2484 MHz does;
+	 * those states take the extrapolated curve.
+	 */
 	sawtooth_opp: opp-table-0 {
 		compatible = "operating-points-v2";
 		opp-shared;
@@ -334,31 +368,37 @@
 			opp-hz = /bits/ 64 <1020000000>;
 			opp-level = <1>;
 			clock-latency-ns = <7200>;
+			opp-microwatt = <116000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <1320000000>;
 			opp-level = <2>;
 			clock-latency-ns = <22000>;
+			opp-microwatt = <169000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1704000000>;
 			opp-level = <3>;
 			clock-latency-ns = <28000>;
+			opp-microwatt = <270000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <2088000000>;
 			opp-level = <4>;
 			clock-latency-ns = <38000>;
+			opp-microwatt = <417000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2484000000>;
 			opp-level = <5>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <634000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2568000000>;
 			opp-level = <6>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <691000>;
 		};
 	};
 
@@ -371,101 +411,121 @@
 			opp-hz = /bits/ 64 <1092000000>;
 			opp-level = <2>;
 			clock-latency-ns = <7200>;
+			opp-microwatt = <457000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1356000000>;
 			opp-level = <3>;
 			clock-latency-ns = <19000>;
+			opp-microwatt = <604000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1596000000>;
 			opp-level = <4>;
 			clock-latency-ns = <20000>;
+			opp-microwatt = <778000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1884000000>;
 			opp-level = <5>;
 			clock-latency-ns = <22000>;
+			opp-microwatt = <1045000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2172000000>;
 			opp-level = <6>;
 			clock-latency-ns = <30000>;
+			opp-microwatt = <1387000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2424000000>;
 			opp-level = <7>;
 			clock-latency-ns = <34000>;
+			opp-microwatt = <1759000>;
 		};
 		opp08 {
 			opp-hz = /bits/ 64 <2616000000>;
 			opp-level = <8>;
 			clock-latency-ns = <37000>;
+			opp-microwatt = <2095000>;
 		};
 		opp09 {
 			opp-hz = /bits/ 64 <2808000000>;
 			opp-level = <9>;
 			clock-latency-ns = <38000>;
+			opp-microwatt = <2483000>;
 		};
 		opp10 {
 			opp-hz = /bits/ 64 <2988000000>;
 			opp-level = <10>;
 			clock-latency-ns = <40000>;
+			opp-microwatt = <2898000>;
 		};
 		opp11 {
 			opp-hz = /bits/ 64 <3144000000>;
 			opp-level = <11>;
 			clock-latency-ns = <41000>;
+			opp-microwatt = <3302000>;
 		};
 		opp12 {
 			opp-hz = /bits/ 64 <3288000000>;
 			opp-level = <12>;
 			clock-latency-ns = <43000>;
+			opp-microwatt = <3714000>;
 		};
 		opp13 {
 			opp-hz = /bits/ 64 <3420000000>;
 			opp-level = <13>;
 			clock-latency-ns = <44000>;
+			opp-microwatt = <4129000>;
 		};
 		opp14 {
 			opp-hz = /bits/ 64 <3516000000>;
 			opp-level = <14>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <4454000>;
 		};
 		opp15 {
 			opp-hz = /bits/ 64 <3576000000>;
 			opp-level = <15>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <4667000>;
 		};
 		opp16 {
 			opp-hz = /bits/ 64 <3624000000>;
 			opp-level = <16>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <4844000>;
 		};
 		opp17 {
 			opp-hz = /bits/ 64 <3708000000>;
 			opp-level = <17>;
 			clock-latency-ns = <46000>;
+			opp-microwatt = <5166000>;
 		};
 		opp18 {
 			opp-hz = /bits/ 64 <3780000000>;
 			opp-level = <18>;
 			clock-latency-ns = <45000>;
+			opp-microwatt = <5457000>;
 		};
 		opp19 {
 			opp-hz = /bits/ 64 <3864000000>;
 			opp-level = <19>;
 			clock-latency-ns = <45000>;
+			opp-microwatt = <5812000>;
 		};
 		opp20 {
 			opp-hz = /bits/ 64 <3960000000>;
 			opp-level = <20>;
 			clock-latency-ns = <54000>;
+			opp-microwatt = <6241000>;
 		};
 		opp21 {
 			opp-hz = /bits/ 64 <4056000000>;
 			opp-level = <21>;
 			clock-latency-ns = <54000>;
+			opp-microwatt = <6695000>;
 		};
 	};
 
@@ -477,6 +537,13 @@
 			     <AIC_FIQ 0 AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_FIQ 0 AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_FIQ 0 AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	cpu_pmu: pmu {
+		compatible = "apple,t6031-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ 0 AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	clkref: clock-ref {

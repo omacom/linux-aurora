@@ -21,6 +21,7 @@
 #include <asm/perf_event.h>
 
 #define M1_PMU_NR_COUNTERS		10
+#define T8152_PMU_NR_COUNTERS		8
 
 #define M1_PMU_CFG_EVENT		GENMASK(7, 0)
 
@@ -215,6 +216,49 @@ static unsigned long m4_pmu_event_affinity(unsigned int event)
 }
 
 /*
+ * The M3 generation cores (Sawtooth, Everest) select events with the M4
+ * layout above: 16-bit fields, PMESR0 for counters 2-5 and PMESR1 for 6-9
+ * (XNU's H15 configuration sets CPMU_16BIT_EVENTS). XNU's CPC event list
+ * gives their numbers, one list for the T6030, T6031 and T8122: the M1
+ * numbers in the low byte, with a prefix above it for many of them.
+ *
+ * Counter 0 counts cycles and counter 1 instructions, as before. That list
+ * does not say which of counters 2-9 count which event, so only the two
+ * fixed counters back generic events. Raw events can use counters 2-9.
+ */
+enum m3_pmu_events {
+	M3_PMU_PERFCTR_CORE_ACTIVE_CYCLE		= 0x002,
+	M3_PMU_PERFCTR_INST_ALL				= 0x08c,
+};
+
+#define M3_PMU_CNTR_MASK		GENMASK(9, 0)
+#define M3_PMU_CNTR_EVT			GENMASK(9, 2)
+
+static unsigned long m3_pmu_event_affinity(unsigned int event)
+{
+	switch (event) {
+	case M3_PMU_PERFCTR_CORE_ACTIVE_CYCLE:
+		return BIT(0);
+	case M3_PMU_PERFCTR_INST_ALL:
+		return BIT(1);
+	default:
+		return M3_PMU_CNTR_EVT;
+	}
+}
+
+static const unsigned int m3_pmu_perf_map[PERF_COUNT_HW_MAX] = {
+	PERF_MAP_ALL_UNSUPPORTED,
+	[PERF_COUNT_HW_CPU_CYCLES]		= M3_PMU_PERFCTR_CORE_ACTIVE_CYCLE,
+	[PERF_COUNT_HW_INSTRUCTIONS]		= M3_PMU_PERFCTR_INST_ALL,
+};
+
+static const unsigned int m3_pmu_cache_map[PERF_COUNT_HW_CACHE_MAX]
+					  [PERF_COUNT_HW_CACHE_OP_MAX]
+					  [PERF_COUNT_HW_CACHE_RESULT_MAX] = {
+	PERF_CACHE_MAP_ALL_UNSUPPORTED,
+};
+
+/*
  * The T6050 (M5 Pro and M5 Max) cores use the M4 counter layout and 16-bit
  * event fields, with their own event numbers, which macOS's event database
  * for the CPU lists. Counters 2-9 all count; the retired-instruction events
@@ -353,6 +397,15 @@ static const u16 t6050_pmu_pmceid_map[ARMV8_PMUV3_MAX_COMMON_EVENTS] = {
 	T6050_PMUV3_EVENT_MAP(BR_MIS_PRED_RETIRED,	BRANCH_MISPRED_NONSPEC),
 };
 
+#define M3_PMUV3_EVENT_MAP(pmuv3_event, m3_event)				\
+	[ARMV8_PMUV3_PERFCTR_##pmuv3_event]	= M3_PMU_PERFCTR_##m3_event
+
+static const u16 m3_pmu_pmceid_map[ARMV8_PMUV3_MAX_COMMON_EVENTS] = {
+	[0 ... ARMV8_PMUV3_MAX_COMMON_EVENTS - 1]	= HW_OP_UNSUPPORTED,
+	M3_PMUV3_EVENT_MAP(INST_RETIRED,	INST_ALL),
+	M3_PMUV3_EVENT_MAP(CPU_CYCLES,		CORE_ACTIVE_CYCLE),
+};
+
 /* sysfs definitions */
 static ssize_t m1_pmu_events_sysfs_show(struct device *dev,
 					struct device_attribute *attr,
@@ -407,6 +460,17 @@ static struct attribute *t6050_pmu_event_attrs[] = {
 static const struct attribute_group t6050_pmu_events_attr_group = {
 	.name = "events",
 	.attrs = t6050_pmu_event_attrs,
+};
+
+static struct attribute *m3_pmu_event_attrs[] = {
+	M1_PMU_EVENT_ATTR(cycles, M3_PMU_PERFCTR_CORE_ACTIVE_CYCLE),
+	M1_PMU_EVENT_ATTR(instructions, M3_PMU_PERFCTR_INST_ALL),
+	NULL,
+};
+
+static const struct attribute_group m3_pmu_events_attr_group = {
+	.name = "events",
+	.attrs = m3_pmu_event_attrs,
 };
 
 PMU_FORMAT_ATTR(event, "config:0-7");
@@ -657,13 +721,6 @@ static void m1_pmu_configure_counter(unsigned int index, unsigned long config_ba
 /* arm_pmu backend */
 static void m1_pmu_enable_event(struct perf_event *event)
 {
-	bool user, kernel;
-	u8 evt;
-
-	evt = event->hw.config_base & M1_PMU_CFG_EVENT;
-	user = event->hw.config_base & M1_PMU_CFG_COUNT_USER;
-	kernel = event->hw.config_base & M1_PMU_CFG_COUNT_KERNEL;
-
 	m1_pmu_configure_counter(event->hw.idx, event->hw.config_base);
 	m1_pmu_enable_counter(event->hw.idx);
 	m1_pmu_enable_counter_interrupt(event->hw.idx);
@@ -785,6 +842,24 @@ static int t6050_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 	return __m1_pmu_get_event_idx(cpuc, t6050_pmu_event_affinity(evtype));
 }
 
+static int t8152_pmu_get_event_idx(struct pmu_hw_events *cpuc,
+				   struct perf_event *event)
+{
+	unsigned int evtype = event->hw.config_base & M4_PMU_CFG_EVENT;
+
+	return __m1_pmu_get_event_idx(cpuc,
+				      t6050_pmu_event_affinity(evtype) &
+				      M4_PMU_CNTR_MASK);
+}
+
+static int m3_pmu_get_event_idx(struct pmu_hw_events *cpuc,
+				struct perf_event *event)
+{
+	unsigned int evtype = event->hw.config_base & M4_PMU_CFG_EVENT;
+
+	return __m1_pmu_get_event_idx(cpuc, m3_pmu_event_affinity(evtype));
+}
+
 static void m1_pmu_clear_event_idx(struct pmu_hw_events *cpuc,
 				   struct perf_event *event)
 {
@@ -861,6 +936,14 @@ static int t6050_pmu_map_event(struct perf_event *event)
 				M4_PMU_CFG_EVENT);
 }
 
+static int m3_pmu_map_event(struct perf_event *event)
+{
+	/* 64bit counters (XNU's CPMU_64BIT_PMCS), as on M2. */
+	event->hw.flags |= ARMPMU_EVT_63BIT;
+	return armpmu_map_event(event, &m3_pmu_perf_map, &m3_pmu_cache_map,
+				M4_PMU_CFG_EVENT);
+}
+
 static int __m1_pmu_map_pmuv3_event(const u16 *map, unsigned int eventsel)
 {
 	u16 event = HW_OP_UNSUPPORTED;
@@ -886,6 +969,11 @@ static int t6050_pmu_map_pmuv3_event(unsigned int eventsel)
 	return __m1_pmu_map_pmuv3_event(t6050_pmu_pmceid_map, eventsel);
 }
 
+static int m3_pmu_map_pmuv3_event(unsigned int eventsel)
+{
+	return __m1_pmu_map_pmuv3_event(m3_pmu_pmceid_map, eventsel);
+}
+
 static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
 {
 	unsigned int event;
@@ -897,20 +985,30 @@ static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
 	}
 }
 
-static void m1_pmu_reset(void *info)
+static void __m1_pmu_reset(unsigned int nr_counters)
 {
 	int i;
 
 	__m1_pmu_set_mode(PMCR0_IMODE_OFF);
 	apple_pmu_wfi_freeze_set(false);
 
-	for (i = 0; i < M1_PMU_NR_COUNTERS; i++) {
+	for (i = 0; i < nr_counters; i++) {
 		m1_pmu_disable_counter(i);
 		m1_pmu_disable_counter_interrupt(i);
 		m1_pmu_write_hw_counter(0, i);
 	}
 
 	isb();
+}
+
+static void m1_pmu_reset(void *info)
+{
+	__m1_pmu_reset(M1_PMU_NR_COUNTERS);
+}
+
+static void t8152_pmu_reset(void *info)
+{
+	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
 }
 
 static int m1_pmu_set_event_filter(struct hw_perf_event *event,
@@ -1019,6 +1117,58 @@ static int m4_pmu_t6040_init(struct arm_pmu *cpu_pmu)
 	return m4_pmu_init(cpu_pmu);
 }
 
+/*
+ * One PMU for both clusters, as from M4 on: XNU programs the same event
+ * list on both core types. A KVM guest's counters, which are perf events
+ * on this PMU, then keep counting when its vCPU moves between clusters.
+ */
+static int m3_pmu_init(struct arm_pmu *cpu_pmu)
+{
+	int ret;
+
+	ret = m4_pmu_init(cpu_pmu);
+	if (ret)
+		return ret;
+
+	cpu_pmu->map_event	  = m3_pmu_map_event;
+	cpu_pmu->get_event_idx	  = m3_pmu_get_event_idx;
+	cpu_pmu->map_pmuv3_event  = m3_pmu_map_pmuv3_event;
+	m1_pmu_init_pmceid(cpu_pmu);
+
+	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
+	bitmap_from_u64(cpu_pmu->cntr_mask, M3_PMU_CNTR_MASK);
+	cpu_pmu->attr_groups[ARMPMU_ATTR_GROUP_EVENTS] = &m3_pmu_events_attr_group;
+	return 0;
+}
+
+static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6030_pmu";
+	return ret;
+}
+
+/* The M3 Max (T6031) has the M3 Pro's Everest and Sawtooth cores. */
+static int m3_pmu_t6031_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6031_pmu";
+	return ret;
+}
+
+static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t8122_pmu";
+	return ret;
+}
+
 static int t6050_pmu_init(struct arm_pmu *cpu_pmu)
 {
 	int ret;
@@ -1053,6 +1203,36 @@ static int t8142_pmu_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/*
+ * The M6 (T8152) cores share the T6050/T8142 16-bit event numbering and
+ * counter-7 / counter-2..7 affinities on both E and P clusters, but only
+ * expose counters 0-7: PMC8 stays at zero for every event tried and PMC9
+ * raises an undefined instruction exception. Restrict the counter mask,
+ * allocator, and reset callback to counters 0-7 so neither counter is
+ * touched, while leaving m1_pmu_reset() untouched for older variants.
+ */
+static int t8152_pmu_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = t6050_pmu_init(cpu_pmu);
+
+	if (ret)
+		return ret;
+
+	cpu_pmu->name		= "apple_t8152_pmu";
+	cpu_pmu->get_event_idx	= t8152_pmu_get_event_idx;
+	cpu_pmu->reset		= t8152_pmu_reset;
+
+	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
+	bitmap_from_u64(cpu_pmu->cntr_mask, M4_PMU_CNTR_MASK);
+	return 0;
+}
+
+static int m4_pmu_t8132_init(struct arm_pmu *cpu_pmu)
+{
+	cpu_pmu->name = "apple_t8132_pmu";
+	return m4_pmu_init(cpu_pmu);
+}
+
 static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 {
 	cpu_pmu->name = "apple_t8140_pmu";
@@ -1060,10 +1240,15 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 }
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
+	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t6031-pmu",	.data = m3_pmu_t6031_init, },
+	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
+	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },
 	{ .compatible = "apple,t6040-pmu",	.data = m4_pmu_t6040_init, },
 	{ .compatible = "apple,t6050-pmu",	.data = t6050_pmu_init, },
 	{ .compatible = "apple,t8142-pmu",	.data = t8142_pmu_init, },
+	{ .compatible = "apple,t8152-pmu",	.data = t8152_pmu_init, },
 	{ .compatible = "apple,avalanche-pmu",	.data = m2_pmu_avalanche_init, },
 	{ .compatible = "apple,blizzard-pmu",	.data = m2_pmu_blizzard_init, },
 	{ .compatible = "apple,icestorm-pmu",	.data = m1_pmu_ice_init, },

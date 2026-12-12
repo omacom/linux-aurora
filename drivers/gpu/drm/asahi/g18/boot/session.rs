@@ -167,7 +167,8 @@ impl G18DrmRuntime for ApplicationOwner {
     }
     fn new_user_vm(&self,id:u64,kernel_range:Range<u64>)->Result<mmu::Vm> {
         if self.failed.load(Ordering::Acquire) {return Err(EIO);}
-        self.session.lock().0.as_ref().ok_or(EIO)?.uat.new_vm(id,kernel_range)?.with_t8152_lifetime()
+        let uat=self.session.lock().0.as_ref().ok_or(EIO)?.uat.clone();
+        uat.new_vm(id,kernel_range)?.with_t8152_lifetime()
     }
 }
 impl G18RenderJobSink for ApplicationOwner {
@@ -187,7 +188,12 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     let session=Arc::pin_init(kernel::new_mutex!(retained,"G18 application session"),GFP_KERNEL)?;
     let owner=Arc::new(ApplicationOwner {session,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
         quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?},GFP_KERNEL)?;
-    owner.work(|session|Ok(session.run()?)).map_err(|failure| match failure {
+    owner.work(|session| {
+        session.run()?;
+        session.init_application_job()?;
+        session.set_idle_power_off(true)?;
+        Ok(())
+    }).map_err(|failure| match failure {
         Failure::Fatal(error) => error,
         Failure::Job(_) => EIO,
     })?;
@@ -216,12 +222,17 @@ fn log_job_failure(session:&G18Session,failure:&JobFailure) {
 }
 
 impl G18Session {
+    fn init_application_job(&mut self) -> Result {
+        if self.application_job.is_none() {
+            let render_job = self.render_job.take().ok_or(EIO)?;
+            self.application_job = Some(ApplicationJob::new(render_job, &self.uat)?);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<(),Failure> {
         self.poll_idle_faults("application prepare")?;
-        if self.application_job.is_none() {
-            self.application_job=Some(ApplicationJob::new(self.render_job.take().ok_or(EIO)?)?);
-        }
         let job=self.application_job.as_mut().ok_or(EIO)?;
         if let Err(error)=job.prepare(&self.dev,&self.uat,vm,render) {
             // Nothing is published before prepare() commits the frame: a

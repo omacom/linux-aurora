@@ -42,7 +42,17 @@ properties:
       - description: Auxiliary data stream
 
   power-domains:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: Core decoder power domain
+      - description: Optional performance request domain (for example a PMP report entry)
+
+  power-domain-names:
+    items:
+      - const: core
+      - const: perf
+
+  dma-coherent: true
 
 required:
   - compatible

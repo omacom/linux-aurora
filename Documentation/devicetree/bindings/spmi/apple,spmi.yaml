@@ -89,6 +89,13 @@ properties:
       controllers). Not applicable to generation 4 controllers
       ("apple,t8142-spmi").
 
+  apple,keep-pending-irqs:
+    type: boolean
+    description:
+      Preserve masked pending peripheral interrupt bits at probe and across
+      dispatches on buses where the firmware sleep path owns peripheral
+      interrupt status bits.
+
   power-domains:
     maxItems: 1
 

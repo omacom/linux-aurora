@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The T6032 (M3 Ultra) USB4/Thunderbolt routers on all six Type-C ports: die 0
+ * ACIO0-3 and die 1 ACIO0-1 (t6032-usb4.dtsi), as t6040-usb4-routers.dtsi does
+ * for the T6040: the CIO power domains each router names, and the routers with
+ * their DARTs and NHIs. For the J575d, whose ADT has acio0-5, dart-acio0-5 and
+ * acio-cpu0-5. The CIO power managers and router mailboxes come enabled from
+ * the T6031 dies. The loader hands each router its tuning and DROM from this
+ * machine's ADT (usb4-N aliases). The PCIe tunnels stay disabled: each router
+ * owns its tunnel through apple,pcie-tunnel.
+ */
+
+&ps_atc0_cio {
+	status = "okay";
+};
+
+&ps_atc0_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc0_cio_usb {
+	status = "okay";
+};
+
+&ps_atc0_pcie {
+	status = "okay";
+};
+
+&usb4_0_acio {
+	status = "okay";
+};
+
+&ps_atc1_cio {
+	status = "okay";
+};
+
+&ps_atc1_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc1_cio_usb {
+	status = "okay";
+};
+
+&ps_atc1_pcie {
+	status = "okay";
+};
+
+&usb4_1_acio {
+	status = "okay";
+};
+
+&ps_atc2_cio {
+	status = "okay";
+};
+
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
+&ps_atc2_pcie {
+	status = "okay";
+};
+
+&usb4_2_acio {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+};
+
+&ps_atc0_cio_die1 {
+	status = "okay";
+};
+
+&ps_atc0_cio_pcie_die1 {
+	status = "okay";
+};
+
+&ps_atc0_cio_usb_die1 {
+	status = "okay";
+};
+
+&ps_atc0_pcie_die1 {
+	status = "okay";
+};
+
+&usb4_0_acio_die1 {
+	status = "okay";
+};
+
+&ps_atc1_cio_die1 {
+	status = "okay";
+};
+
+&ps_atc1_cio_pcie_die1 {
+	status = "okay";
+};
+
+&ps_atc1_cio_usb_die1 {
+	status = "okay";
+};
+
+&ps_atc1_pcie_die1 {
+	status = "okay";
+};
+
+&usb4_1_acio_die1 {
+	status = "okay";
+};

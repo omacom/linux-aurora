@@ -28,6 +28,7 @@
 #include "priv.h"
 
 #include <core/ramht.h>
+#include <subdev/fb.h>
 #include <subdev/mmu.h>
 #include <engine/dma.h>
 
@@ -136,13 +137,18 @@ int
 nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait)
 {
 	struct nvkm_runl *runl = chan->cgrp->runl;
+	struct nvkm_device *device = runl->fifo->engine.subdev.device;
+	struct nvkm_ram *ram = device->fb ? device->fb->ram : NULL;
+	int ret = 0;
 
+	nvkm_ram_fb_active_get(ram);
 	CHAN_TRACE(chan, "preempt");
 	chan->func->preempt(chan);
-	if (!wait)
-		return 0;
+	if (wait)
+		ret = nvkm_runl_preempt_wait(runl);
+	nvkm_ram_fb_active_put(ram);
 
-	return nvkm_runl_preempt_wait(runl);
+	return ret;
 }
 
 int

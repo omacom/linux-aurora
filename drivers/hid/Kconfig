@@ -156,6 +156,18 @@ config HID_APPLE_MTP_HAPTIC
 	  This driver can also be built as a module. If so, it will be called
 	  hid-apple-mtp-haptic.
 
+config HID_APPLE_MTP_KIWI
+	tristate "Apple MTP touch screen (kiwi) support"
+	depends on HID
+	help
+	  Support for the touch screen of the 14 inch M5 Max MacBook Pro
+	  (K114c). The driver turns the raw capacitance image of the touch
+	  interface into multi-touch contacts. The sensor grid and the panel
+	  size are fixed in the driver, and it ignores frames of any other size.
+
+	  This driver can also be built as a module. If so, it will be called
+	  hid-apple-mtp-kiwi.
+
 config HID_APPLEIR
 	tristate "Apple infrared receiver"
 	depends on (USB_HID)
@@ -782,6 +794,16 @@ config HID_MAGICMOUSE
 	Say Y here if you want support for the multi-touch features of the
 	Apple Wireless "Magic" Mouse, the Apple Wireless "Magic" Trackpad and
 	force touch Trackpads in Macbooks starting from 2015.
+
+config HID_MAGICMOUSE_KUNIT_TEST
+	tristate "KUnit tests for Apple Force Touch haptics and MTP parsing in hid-magicmouse" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for Apple Force Touch click filtering, click-level scaling,
+	  deep-click derivation, tone shaping, threshold scaling, and MTP report
+	  and palm-rule parsing in hid-magicmouse. The tests use synthetic
+	  frames and waveforms and do not touch hardware.
 
 config HID_MALTRON
 	tristate "Maltron L90 keyboard"

@@ -24,6 +24,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j457", "apple,panel";
 		width-mm = <522>;
@@ -98,22 +100,6 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
 };
@@ -128,8 +114,11 @@
 	sound {
 		compatible = "apple,j457-macaudio", "apple,macaudio";
 		model = "iMac J457";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {

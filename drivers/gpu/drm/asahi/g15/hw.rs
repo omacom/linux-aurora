@@ -27,6 +27,9 @@ pub(crate) struct FirmwareBuild {
     pub(crate) data_size: u64,
     /// Offset of the GKTS marker in TEXT; the 8 entropy bytes after it are zeroed before hashing.
     pub(crate) marker: u32,
+    /// Optional `(offset, len)` ranges of TEXT populated by iBoot at load time, zeroed before
+    /// hashing. Empty means only the 8 GKTS entropy bytes are zeroed.
+    pub(crate) boot_filled: &'static [(u32, u32)],
     pub(crate) text_sha256: [u8; 32],
 }
 
@@ -119,6 +122,56 @@ pub(crate) mod t6030 {
         fresh: false,
     };
 
+    /// What iBoot writes into the macOS 14.x G15S b000 TEXT (RTKit-2419.140.12, LC_UUID
+    /// dbf37c40-ead5-3760-9441-995018782955) at load time, in TEXT order:
+    /// - the ImageInfo boot word at 0x4224 and the __DATA physical address at 0x423c;
+    /// - the values of the 34 patchbay TLV records in 0x58e88..0x59070 (tags and lengths stay
+    ///   hashed);
+    /// - the entry count and 0x2d4-byte body of the two tunable tables at 0x59070 and 0x59348
+    ///   (the 3-byte table headers stay hashed).
+    pub(crate) const BOOT_FILLED_14_G15S_B000: &[(u32, u32)] = &[
+        (0x4224, 4),
+        (0x423c, 8),
+        (0x58e90, 8),
+        (0x58ea0, 8),
+        (0x58eb0, 8),
+        (0x58ec0, 4),
+        (0x58ecc, 1),
+        (0x58ed5, 8),
+        (0x58ee5, 8),
+        (0x58ef5, 4),
+        (0x58f01, 8),
+        (0x58f11, 1),
+        (0x58f1a, 1),
+        (0x58f23, 8),
+        (0x58f33, 8),
+        (0x58f43, 8),
+        (0x58f53, 8),
+        (0x58f63, 8),
+        (0x58f73, 8),
+        (0x58f83, 8),
+        (0x58f93, 8),
+        (0x58fa3, 8),
+        (0x58fb3, 8),
+        (0x58fc3, 8),
+        (0x58fd3, 8),
+        (0x58fe3, 8),
+        (0x58ff3, 4),
+        (0x58fff, 8),
+        (0x5900f, 4),
+        (0x5901b, 4),
+        (0x59027, 4),
+        (0x59033, 8),
+        (0x59043, 8),
+        (0x59053, 1),
+        (0x5905c, 8),
+        (0x5906c, 4),
+        (0x59073, 1),
+        (0x59074, 0x2d4),
+        (0x5934b, 1),
+        (0x5934c, 0x2d4),
+    ];
+
     pub(crate) const CONFIG: Config = Config {
         name: "T6030 G15S",
         chip_id: 0x6030,
@@ -139,6 +192,7 @@ pub(crate) mod t6030 {
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
+            boot_filled: &[],
             text_sha256: [
                 0x11, 0xe4, 0x9f, 0x75, 0x0b, 0x67, 0x1a, 0x2b, 0x13, 0xd0, 0x92, 0xdb, 0x1c, 0xbc,
                 0xa3, 0xa8, 0x77, 0x55, 0x86, 0xd6, 0xb1, 0xe3, 0xaa, 0xe8, 0xa6, 0xa4, 0x64, 0xa7,
@@ -149,12 +203,15 @@ pub(crate) mod t6030 {
           // UUID dbf37c40-ead5-3760-9441-995018782955 and uses the same
           // 0x0c08e21e83800490 InitData ABI. Pin its complete measured TEXT
           // digest here, rather than enabling the bring-up prefix override.
+          // The J514S boot chain loads the same image (identical sizes,
+          // marker and digest), so the build does not name a board.
           FirmwareBuild {
-            name: "J516S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
-            machine: Some(kernel::c_str!("apple,j516s")),
+            name: "T6030 B0 RTKit-2419.140.12 (maintained 14.x handoff)",
+            machine: None,
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
+            boot_filled: &[],
             text_sha256: [
                 0xda, 0x26, 0xec, 0xca, 0xb1, 0xf8, 0x59, 0x8d,
                 0xa8, 0x0c, 0x85, 0x5e, 0xca, 0x91, 0x65, 0x20,
@@ -162,29 +219,17 @@ pub(crate) mod t6030 {
                 0xe7, 0x9b, 0xb9, 0xb0, 0x22, 0x09, 0xdb, 0x53,
             ],
           },
-          // The J514S (14-inch) boot chain loads the same B0 image: its
-          // measured TEXT digest, sizes and marker match the J516S row above.
+          // B0 TEXT image measured on the 14.7 boot chain on both the J514S
+          // and the J516S; desktop rendering was verified with the bring-up
+          // prefix override (issue #247). The image is not board-specific, so
+          // it pins on any T6030.
           FirmwareBuild {
-            name: "J514S B0 RTKit-2419.140.12 (maintained 14.x handoff)",
-            machine: Some(kernel::c_str!("apple,j514s")),
+            name: "cd05 firmware (14.7 boot chain)",
+            machine: None,
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
-            text_sha256: [
-                0xda, 0x26, 0xec, 0xca, 0xb1, 0xf8, 0x59, 0x8d,
-                0xa8, 0x0c, 0x85, 0x5e, 0xca, 0x91, 0x65, 0x20,
-                0x40, 0x6d, 0x1d, 0x06, 0x70, 0xf1, 0xd4, 0x70,
-                0xe7, 0x9b, 0xb9, 0xb0, 0x22, 0x09, 0xdb, 0x53,
-            ],
-          },
-          // J514S firmware measured on the 14.7 boot chain; desktop rendering
-          // was verified with the bring-up prefix override (issue #247).
-          FirmwareBuild {
-            name: "J514S cd05 firmware (14.7 boot chain)",
-            machine: Some(kernel::c_str!("apple,j514s")),
-            text_size: 0x5c000,
-            data_size: 0x114000,
-            marker: 0x58e88,
+            boot_filled: &[],
             text_sha256: [
                 0xcd, 0x05, 0xaf, 0x6a, 0x82, 0x8b, 0x52, 0xe4,
                 0xc2, 0xfe, 0xd2, 0x00, 0x86, 0xd3, 0xd1, 0x8a,
@@ -192,31 +237,16 @@ pub(crate) mod t6030 {
                 0x54, 0xf9, 0xf0, 0x6e, 0x0a, 0x61, 0x36, 0x3e,
             ],
           },
-          // Some J516S units on the same 14.7 boot chain load a different B0
-          // TEXT image with identical sizes and marker. Pin its complete
-          // measured digest for the J516S only.
+          // B0 TEXT image measured on the 14.7 boot chain with system firmware
+          // 26.6.2 on both the J514S and the J516S; the GPU reached READY with
+          // the bring-up prefix override (issue #247). It pins on any T6030.
           FirmwareBuild {
-            name: "J516S cd05 firmware (14.7 boot chain)",
-            machine: Some(kernel::c_str!("apple,j516s")),
+            name: "4118 firmware (14.7 boot chain)",
+            machine: None,
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
-            text_sha256: [
-                0xcd, 0x05, 0xaf, 0x6a, 0x82, 0x8b, 0x52, 0xe4,
-                0xc2, 0xfe, 0xd2, 0x00, 0x86, 0xd3, 0xd1, 0x8a,
-                0x7d, 0xb4, 0x2e, 0x03, 0xa8, 0xfd, 0x6f, 0x83,
-                0x54, 0xf9, 0xf0, 0x6e, 0x0a, 0x61, 0x36, 0x3e,
-            ],
-          },
-          // J514S (14-inch) firmware measured on the 14.7 boot chain with
-          // system firmware 26.6.2; the GPU reached READY with the bring-up
-          // prefix override (issue #247).
-          FirmwareBuild {
-            name: "J514S 4118 firmware (14.7 boot chain)",
-            machine: Some(kernel::c_str!("apple,j514s")),
-            text_size: 0x5c000,
-            data_size: 0x114000,
-            marker: 0x58e88,
+            boot_filled: &[],
             text_sha256: [
                 0x41, 0x18, 0x33, 0xa7, 0xde, 0xd7, 0x73, 0xfe,
                 0xea, 0xc4, 0xa1, 0x81, 0x55, 0x2e, 0x3f, 0xf5,
@@ -224,20 +254,21 @@ pub(crate) mod t6030 {
                 0x62, 0x0c, 0x1e, 0xd0, 0xb3, 0x1d, 0xf1, 0xb0,
             ],
           },
-          // J516S (16-inch) firmware measured on the 14.7 boot chain with
-          // system firmware 26.6.2; the GPU reached READY with the bring-up
-          // prefix override (issue #247).
+          // macOS 14.x G15S b000 image (LC_UUID dbf37c40-ead5-3760-9441-995018782955) with every
+          // range iBoot fills zeroed (`BOOT_FILLED_14_G15S_B000`), so all T6030 boards and memory
+          // sizes share one digest independent of DRAM carveouts, revision words and tunables.
           FirmwareBuild {
-            name: "J516S 4118 firmware (14.7 boot chain)",
-            machine: Some(kernel::c_str!("apple,j516s")),
+            name: "macOS 14.x G15S b000 firmware (RTKit-2419.140.12, boot-filled normalized)",
+            machine: None,
             text_size: 0x5c000,
             data_size: 0x114000,
             marker: 0x58e88,
+            boot_filled: BOOT_FILLED_14_G15S_B000,
             text_sha256: [
-                0x41, 0x18, 0x33, 0xa7, 0xde, 0xd7, 0x73, 0xfe,
-                0xea, 0xc4, 0xa1, 0x81, 0x55, 0x2e, 0x3f, 0xf5,
-                0x58, 0x2e, 0xaf, 0x44, 0x35, 0xf2, 0xdd, 0x8f,
-                0x62, 0x0c, 0x1e, 0xd0, 0xb3, 0x1d, 0xf1, 0xb0,
+                0x8c, 0xaf, 0x5d, 0x57, 0x00, 0xd8, 0x94, 0xf9,
+                0x66, 0x24, 0x4b, 0x85, 0x10, 0x3f, 0x90, 0x67,
+                0x57, 0xe7, 0xbf, 0xd2, 0x21, 0x56, 0x72, 0xb4,
+                0xd9, 0x4d, 0xfd, 0x61, 0x8d, 0xc0, 0x32, 0x69,
             ],
           },
         ],

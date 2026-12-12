@@ -17,6 +17,7 @@
 #include <linux/mutex.h>
 #include <linux/types.h>
 
+#include "afk-ticket.h"
 #include "dcp.h"
 
 #define AFK_MAX_CHANNEL 16
@@ -43,10 +44,23 @@ struct epic_cmd_info {
 	size_t reply_len;
 	bool reply_len_valid;
 
+	/* Where its TX ring entry ends, as tx_published; 0 before it is published. */
+	u64 tx_end;
+
 	u32 retcode;
 	bool done;
 	bool free_on_ack;
+	bool keep_on_abort;
+	bool *aborted;
 	struct completion *completion;
+	/* The ticket following this command, and its number there (afk_ticket_set()) */
+	struct afk_ticket *ticket;
+	u32 ticket_seq;
+	/* Standard service call envelope expected on a late ticketed reply */
+	bool service_call;
+	bool require_full_reply;
+	u16 service_group;
+	u32 service_command;
 };
 
 struct apple_epic_service {
@@ -57,6 +71,11 @@ struct apple_epic_service {
 	DECLARE_BITMAP(cmd_map, MAX_PENDING_CMDS);
 	/* Legacy EPIC sequence; AFKV2 history belongs to the interface. */
 	u8 cmd_tag;
+	/*
+	 * Slot of the command queued last (lock). It names none once that slot
+	 * is free, so none of an earlier instance either: reuse needs all free.
+	 */
+	u8 last_slot;
 	spinlock_t lock;
 	/* Pins held by owners and synchronous callers; protected by lock. */
 	unsigned int users;
@@ -123,7 +142,16 @@ struct apple_epic_service_ops {
 	bool singleton;
 	/* AFKV2: the provider sends this service's OPEN itself, afk_service_open(). */
 	bool open_later;
+	/* Compact EPIC: do not send compact start (0x12) on announcement. */
+	bool defer_start;
 
+	/*
+	 * A singleton instance its owner still holds open in the firmware,
+	 * which keeps such an instance after announcing its successor until
+	 * the owner closes it: the successor leaves it to the owner, which
+	 * closes and retires it. Called from the receive path.
+	 */
+	bool (*held)(struct apple_epic_service *service);
 	/*
 	 * Optional admission, before OPEN/publication. Must not retain service
 	 * on failure; teardown must accept a failed/partial preparation.
@@ -173,6 +201,26 @@ static inline u32 afk_ring_advance(u32 ptr, u32 bytes, u32 bufsz,
 	u32 next = roundup(ptr + bytes, stride);
 
 	return next == bufsz ? 0 : next;
+}
+
+static inline bool afk_ring_tx_has_space(u32 rptr, u32 wptr,
+					 size_t total_size, size_t bufsz,
+					 u32 stride)
+{
+	size_t available, needed, tail;
+
+	if (!stride || !bufsz || bufsz > U32_MAX || total_size >= bufsz ||
+	    rptr >= bufsz || wptr >= bufsz ||
+	    rptr % stride || wptr % stride || bufsz % stride)
+		return false;
+
+	available = rptr > wptr ? rptr - wptr : bufsz - wptr + rptr;
+	needed = roundup(total_size, (size_t)stride);
+	tail = bufsz - wptr;
+	if (total_size > tail)
+		needed += tail;
+
+	return needed < available;
 }
 static inline struct apple_epic_service *afk_service_get(struct apple_epic_service *service)
 {
@@ -259,6 +307,41 @@ static inline void afk_service_retire_channel(struct apple_epic_service *service
 }
 
 /*
+ * Wake any caller waiting on an unanswered command of @service without
+ * releasing its slot or DMA buffers: the firmware may still touch them until
+ * a late reply (free_on_ack) or endpoint shutdown. The caller holds
+ * service->lock.
+ */
+static inline void afk_service_abort_waiters_locked(struct apple_epic_service *service)
+{
+	unsigned int idx;
+
+	for (idx = 0; idx < MAX_PENDING_CMDS; idx++) {
+		if (!test_bit(idx, service->cmd_map) || service->cmds[idx].done ||
+		    !service->cmds[idx].completion)
+			continue;
+		if (service->cmds[idx].aborted) {
+			*service->cmds[idx].aborted = true;
+			service->cmds[idx].aborted = NULL;
+		}
+		service->cmds[idx].free_on_ack = !service->cmds[idx].keep_on_abort;
+		complete(service->cmds[idx].completion);
+		service->cmds[idx].completion = NULL;
+	}
+}
+
+static inline void afk_service_abort_waiters(struct apple_epic_service *service)
+{
+	unsigned long flags;
+
+	if (!service)
+		return;
+	spin_lock_irqsave(&service->lock, flags);
+	afk_service_abort_waiters_locked(service);
+	spin_unlock_irqrestore(&service->lock, flags);
+}
+
+/*
  * A singleton service has one live instance per endpoint. The firmware
  * announces it again on a fresh channel when the display is attached again,
  * without closing the previous channel (as for compact services, see
@@ -283,9 +366,25 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	if (superseded) {
 		service->enabled = false;
 		service->torndown = true;
+		afk_service_abort_waiters_locked(service);
 	}
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;
+}
+
+/* Whether @service, a live instance of @ops, is still held open by its owner. */
+static inline bool afk_service_held(struct apple_epic_service *service,
+				    const struct apple_epic_service_ops *ops)
+{
+	unsigned long flags;
+	bool live;
+
+	if (!ops->singleton || !ops->held)
+		return false;
+	spin_lock_irqsave(&service->lock, flags);
+	live = service->ops == ops && service->enabled && !service->torndown;
+	spin_unlock_irqrestore(&service->lock, flags);
+	return live && ops->held(service);
 }
 
 static inline bool afk_service_matches(struct apple_epic_service *service,
@@ -356,13 +455,17 @@ static inline void afk_service_discard(struct apple_epic_service *service)
 {
 	unsigned long flags;
 
-	if (service->ops->teardown)
+	if (service->ops && service->ops->teardown)
 		service->ops->teardown(service);
 	spin_lock_irqsave(&service->lock, flags);
 	service->enabled = false;
 	service->torndown = true;
-	service->cookie = NULL;
-	service->ops = NULL;
+	service->defer_start = false;
+	service->started = false;
+	if (!WARN_ON(service->users)) {
+		service->cookie = NULL;
+		service->ops = NULL;
+	}
 	spin_unlock_irqrestore(&service->lock, flags);
 }
 
@@ -549,6 +652,8 @@ struct afk_ringbuffer {
 };
 
 
+#define AFK_RX_RING_SIZE	128
+
 struct apple_dcp_afkep {
 	struct apple_dcp *dcp;
 
@@ -561,6 +666,7 @@ struct apple_dcp_afkep {
 	u8 *command_tags;
 	struct workqueue_struct *wq;
 	struct work_struct service_work;
+	struct work_struct rx_work;
 
 	struct completion started;
 	struct completion stopped;
@@ -587,7 +693,19 @@ struct apple_dcp_afkep {
 	/* Serializes TX ring writes and mailbox doorbells outside ep->lock. */
 	struct mutex tx_lock;
 	u16 qe_seq;
+	/* lock: bytes the host has advanced the TX write pointer by, ever. */
+	u64 tx_published;
 	bool stopping; /* lock: no new receive work after shutdown. */
+	bool tx_paused; /* lock: no new host commands while stopping/stopped. */
+	bool rx_paused; /* lock: defer incoming RX words while stopping/stopped. */
+	bool late_rx; /* lock: RX message arrived while rx_paused. */
+	unsigned int tx_active; /* lock: host commands in flight. */
+	u64 rx_ring[AFK_RX_RING_SIZE]; /* lock: allocation-free early RX ring. */
+	u32 rx_head; /* lock */
+	u32 rx_count; /* lock */
+	u32 rx_admitted; /* lock: prefix of rx_ring admitted before rx_paused. */
+	bool rx_work_queued; /* lock */
+	bool rx_failed; /* lock: early RX ring overflowed; never reopen TX. */
 
 	/* Compact EPIC, detected from the first compact message (desktop 26.x). */
 	bool compact;
@@ -601,6 +719,8 @@ struct apple_dcp_afkep {
 	bool compact_keep_orphans;
 	unsigned int compact_orphans;	/* lock */
 	wait_queue_head_t compact_orphan_wq;
+	/* Queued, if set, when a timed-out V2 command's late reply comes. */
+	struct work_struct *late_reply_work;
 	/* A message went out in part; no further sends (lock). */
 	bool compact_tx_desync;
 	/* Replies to firmware calls, see afk_compact_reply_worker(). */
@@ -628,6 +748,7 @@ struct apple_dcp_afkep {
 	bool match_epic_name;
 	/* Firmware 27: this endpoint's services end with the firmware's closed report. */
 	bool v27_closed_teardown;
+	bool j516s_panel_service;
 };
 
 /*
@@ -666,15 +787,29 @@ void afk_cancel_commands(struct apple_dcp_afkep *ep);
 /* A sampled host boundary, never a remote-producer or DMA fence. */
 bool afk_host_idle(struct apple_dcp_afkep *ep);
 
-bool afk_compact_orphans_wait(struct apple_dcp_afkep *ep, unsigned long timeout);
 unsigned int afk_compact_orphans_drop(struct apple_dcp_afkep *ep);
 bool afk_compact_orphans_pending(struct apple_dcp_afkep *ep);
+/* dcp.c: queue a V2 command (@enqueue) as a tunnel connect's admission allows. */
+int dcp_dptx_send_gated(struct apple_dcp_afkep *ep, int (*enqueue)(void *arg), void *arg);
+void afk_late_replies_wake(struct apple_dcp_afkep *ep);
 void afk_shutdown(struct apple_dcp_afkep *ep);
 void afk_quiesce(struct apple_dcp_afkep *ep);
+int afk_pause_tx(struct apple_dcp_afkep *ep);
+int afk_pause_recheck(struct apple_dcp_afkep *ep);
+void afk_pause_rx(struct apple_dcp_afkep *ep);
+int afk_pause_rx_check(struct apple_dcp_afkep *ep);
+void afk_compact_rx_reset(struct apple_dcp_afkep *ep);
+void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay);
+int afk_resume_tx(struct apple_dcp_afkep *ep);
+void afk_block_tx(struct apple_dcp_afkep *ep);
+void afk_flush_rx(struct apple_dcp_afkep *ep);
 int afk_receive_message(struct apple_dcp_afkep *ep, u64 message);
+int afk_receive_message_early(struct apple_dcp_afkep *ep, u64 message);
 int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 		  enum epic_type etype, enum epic_category ecat, u8 stype,
 		  const void *payload, size_t payload_len);
+int afk_service_report(struct apple_epic_service *service, u8 stype,
+		       const void *payload, size_t payload_len);
 int afk_send_command(struct apple_epic_service *service, u8 type,
 		     const void *payload, size_t payload_len, void *output,
 		     size_t output_len, u32 *retcode);
@@ -689,6 +824,7 @@ int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
 int afk_send_command_len(struct apple_epic_service *service, u8 type,
 			 const void *payload, size_t payload_len, void *output,
 			 size_t output_len, u32 *retcode, size_t *received);
+unsigned int afk_service_timeout_ms(struct apple_epic_service *service);
 int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 		     const void *data, size_t data_len, size_t data_pad,
 		     void *output, size_t output_len, size_t output_pad);
@@ -710,6 +846,18 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t data_pad, void *output, size_t output_len,
 				 size_t output_pad, unsigned int timeout_ms,
 				 size_t *received);
+bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
+				  u32 command, const void *data, size_t data_len);
+int afk_service_call_nowait(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, size_t output_pad);
+
+/* As afk_service_call_timeout_len(), the command followed by @ticket if set. */
+int afk_service_call_ticket(struct apple_epic_service *service, u16 group,
+			    u32 command, const void *data, size_t data_len,
+			    size_t data_pad, void *output, size_t output_len,
+			    size_t output_pad, unsigned int timeout_ms,
+			    size_t *received, struct afk_ticket *ticket);
 
 /* Strict variants return only firmware-reported bytes; legacy callers unchanged. */
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,

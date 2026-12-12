@@ -251,6 +251,7 @@ static int dct_init(struct kunit *test)
 	ctx->dc.config_base = (void __force __iomem *)ctx->cfg;
 	ctx->dc.data_base = (void __force __iomem *)ctx->data;
 	ctx->dc.fifo_size = DCT_FIFO_SIZE;
+	raw_spin_lock_init(&ctx->dc.irq_lock);
 	init_completion(&ctx->dc.tx_comp);
 	init_completion(&ctx->dc.rx_comp);
 	init_completion(&ctx->cb_done);
@@ -799,6 +800,116 @@ static void dct_recv_after_await(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->cb_calls), 0);
 }
 
+static void dct_await_disarm_after_callback(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	u8 buf[4];
+
+	/*
+	 * After a callback fires without re-arming (e.g. a client error path
+	 * followed by teardown), disarming with count=0 must not double-disable
+	 * rx_irq and wedge subsequent receives.
+	 */
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	dct_set_reg(ctx, DATA_RX_COUNT, 4);
+	dct_fire_now(test, ctx->dc.rx_irq);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&ctx->cb_done,
+							    msecs_to_jiffies(2000)));
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+
+	dct_queue_rx(ctx, 4, 0);
+	ctx->rx_refill[0] = 4;
+	ctx->rx_nrefill = 1;
+	KUNIT_EXPECT_EQ(test, dockchannel_recv(&ctx->dc, buf, 4), 4);
+	KUNIT_EXPECT_MEMEQ(test, buf, ctx->rx_q, 4);
+}
+
+static void dct_await_double_disarm(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+
+	/* Re-arming after repeated disarms must re-enable rx_irq immediately. */
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	KUNIT_EXPECT_TRUE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+}
+
+static void dct_await_rearm_while_armed(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 8), 8);
+	KUNIT_EXPECT_TRUE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	KUNIT_ASSERT_EQ(test, ctx->rx_nthresh, 2);
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh[1], 8);
+
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+}
+
+static void dct_await_recv_timeout_in_callback(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	u8 buf[4];
+
+	/*
+	 * Clients call dockchannel_recv() from the threaded RX IRQ callback.
+	 * A timeout there must not call synchronize_irq() and self-deadlock on
+	 * its own IRQ thread, and must leave rx_irq usable afterwards.
+	 */
+	ctx->cb_recv = true;
+	KUNIT_ASSERT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	dct_fire_now(test, ctx->dc.rx_irq);
+
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&ctx->cb_done,
+							    msecs_to_jiffies(3000)));
+	KUNIT_EXPECT_EQ(test, ctx->cb_ret, -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+
+	dct_queue_rx(ctx, 4, 0);
+	ctx->rx_refill[0] = 4;
+	ctx->rx_nrefill = 1;
+	KUNIT_EXPECT_EQ(test, dockchannel_recv(&ctx->dc, buf, 4), 4);
+	KUNIT_EXPECT_MEMEQ(test, buf, ctx->rx_q, 4);
+}
+
+static void dct_send_irq_disable_idempotent(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	u8 buf[4] = { 0x11, 0x22, 0x33, 0x44 };
+
+	/*
+	 * Simulate the timeout race where the TX hardirq disables tx_irq right
+	 * before the timeout path calls dockchannel_disable_irq(). Disable
+	 * depth must stay 1 so the next dockchannel_send() still unmasks tx_irq.
+	 */
+	dockchannel_enable_irq(&ctx->dc, ctx->dc.tx_irq,
+			       &ctx->dc.tx_irq_enabled);
+	KUNIT_ASSERT_TRUE(test, dct_irq_enabled(ctx->dc.tx_irq));
+	dct_fire_now(test, ctx->dc.tx_irq);
+	KUNIT_ASSERT_TRUE(test, wait_for_completion_timeout(&ctx->dc.tx_comp,
+							    msecs_to_jiffies(2000)));
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.tx_irq));
+
+	dockchannel_disable_irq(&ctx->dc, ctx->dc.tx_irq,
+				&ctx->dc.tx_irq_enabled);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.tx_irq));
+
+	ctx->tx_refill[0] = 4;
+	ctx->tx_nrefill = 1;
+	KUNIT_EXPECT_EQ(test, dockchannel_send(&ctx->dc, buf, sizeof(buf)), 4);
+	KUNIT_EXPECT_MEMEQ(test, ctx->tx_log, buf, sizeof(buf));
+}
+
 /* Interrupt controller */
 
 static void dct_irqchip_mask_unmask(struct kunit *test)
@@ -811,6 +922,7 @@ static void dct_irqchip_mask_unmask(struct kunit *test)
 	u32 *mask = (u32 *)(ctx->irqregs + IRQ_MASK);
 	u32 *flag = (u32 *)(ctx->irqregs + IRQ_FLAG);
 
+	raw_spin_lock_init(&dcc.lock);
 	WRITE_ONCE(*mask, 0xa5a5a5a5);
 	WRITE_ONCE(*flag, 0x12345678);
 
@@ -841,6 +953,7 @@ static void dct_irqchip_ack(struct kunit *test)
 	u32 *mask = (u32 *)(ctx->irqregs + IRQ_MASK);
 	u32 *flag = (u32 *)(ctx->irqregs + IRQ_FLAG);
 
+	raw_spin_lock_init(&dcc.lock);
 	WRITE_ONCE(*mask, 0xffffffff);
 	WRITE_ONCE(*flag, 0);
 
@@ -851,6 +964,298 @@ static void dct_irqchip_ack(struct kunit *test)
 	dockchannel_irq_ack(&d);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(*flag), BIT(31));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(*mask), 0xffffffff);
+}
+
+struct dct_mask_race_arg {
+	struct dockchannel_common *dcc;
+	u32 *mask;
+	unsigned int hwirq;
+	unsigned int iters;
+	atomic_t *start;
+	atomic_t *lost;
+	struct completion done;
+};
+
+static int dct_mask_race_worker(void *arg)
+{
+	struct dct_mask_race_arg *w = arg;
+	struct irq_data d = { .chip_data = w->dcc, .hwirq = w->hwirq };
+	u32 bit = BIT(w->hwirq);
+	unsigned int i;
+
+	while (!atomic_read(w->start))
+		cpu_relax();
+
+	for (i = 0; i < w->iters; i++) {
+		dockchannel_irq_unmask(&d);
+		if (!(READ_ONCE(*w->mask) & bit))
+			atomic_inc(w->lost);
+		dockchannel_irq_mask(&d);
+		if (READ_ONCE(*w->mask) & bit)
+			atomic_inc(w->lost);
+	}
+
+	complete(&w->done);
+	return 0;
+}
+
+static void dct_irqchip_concurrent_mask_unmask(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	struct dockchannel_common dcc = {
+		.irq_base = (void __force __iomem *)ctx->irqregs,
+	};
+	u32 *mask = (u32 *)(ctx->irqregs + IRQ_MASK);
+	atomic_t start = ATOMIC_INIT(0);
+	atomic_t lost = ATOMIC_INIT(0);
+	struct dct_mask_race_arg w0 = {
+		.dcc = &dcc,
+		.mask = mask,
+		.hwirq = 0,
+		.iters = 50000,
+		.start = &start,
+		.lost = &lost,
+	};
+	struct dct_mask_race_arg w1 = {
+		.dcc = &dcc,
+		.mask = mask,
+		.hwirq = 1,
+		.iters = 50000,
+		.start = &start,
+		.lost = &lost,
+	};
+	struct task_struct *t0, *t1;
+
+	raw_spin_lock_init(&dcc.lock);
+	WRITE_ONCE(*mask, 0);
+	init_completion(&w0.done);
+	init_completion(&w1.done);
+
+	t0 = kthread_run(dct_mask_race_worker, &w0, "dct-mask-0");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t0));
+	t1 = kthread_run(dct_mask_race_worker, &w1, "dct-mask-1");
+	if (IS_ERR(t1)) {
+		atomic_set(&start, 1);
+		wait_for_completion(&w0.done);
+		KUNIT_FAIL_AND_ABORT(test, "failed to start second worker");
+	}
+
+	atomic_set(&start, 1);
+	wait_for_completion(&w0.done);
+	wait_for_completion(&w1.done);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&lost), 0);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*mask), 0U);
+}
+
+struct dct_disarm_race_arg {
+	struct dockchannel *dc;
+	struct completion entered;
+	struct completion release;
+	struct completion cb_done;
+	struct completion disarm_done;
+	int rearm_ret;
+};
+
+static void dct_disarm_race_cb(void *cookie, size_t avail)
+{
+	struct dct_disarm_race_arg *arg = cookie;
+
+	complete(&arg->entered);
+	wait_for_completion(&arg->release);
+	arg->rearm_ret = dockchannel_await(arg->dc, dct_disarm_race_cb, arg, 8);
+	complete(&arg->cb_done);
+}
+
+static int dct_disarm_worker(void *data)
+{
+	struct dct_disarm_race_arg *arg = data;
+
+	dockchannel_await(arg->dc, NULL, NULL, 0);
+	complete(&arg->disarm_done);
+	return 0;
+}
+
+/*
+ * Regression test: dockchannel_await(..., 0) racing with an in-flight RX
+ * callback that attempts to re-arm must never return with RX armed, and must
+ * allow subsequent re-arming once teardown completes.
+ */
+static void dct_await_disarm_races_callback_rearm(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	struct dct_disarm_race_arg arg = {
+		.dc = &ctx->dc,
+		.rearm_ret = -1,
+	};
+	struct task_struct *disarm_task;
+	const char *fail_msg = NULL;
+	bool disarm_started = false;
+	unsigned long deadline;
+
+	init_completion(&arg.entered);
+	init_completion(&arg.release);
+	init_completion(&arg.cb_done);
+	init_completion(&arg.disarm_done);
+
+	dct_set_reg(ctx, DATA_RX_COUNT, 4);
+	KUNIT_ASSERT_EQ(test,
+			dockchannel_await(&ctx->dc, dct_disarm_race_cb, &arg, 4),
+			4);
+	dct_fire_now(test, ctx->dc.rx_irq);
+	if (!wait_for_completion_timeout(&arg.entered, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for RX callback entry";
+		goto fail;
+	}
+
+	disarm_task = kthread_run(dct_disarm_worker, &arg, "dct-disarm");
+	if (IS_ERR(disarm_task)) {
+		fail_msg = "failed to start disarm worker";
+		goto fail;
+	}
+	disarm_started = true;
+
+	/* Wait until disarm enters rx_disarm_waiters before releasing callback. */
+	deadline = jiffies + msecs_to_jiffies(2000);
+	while (!READ_ONCE(ctx->dc.rx_disarm_waiters) &&
+	       time_before(jiffies, deadline))
+		usleep_range(500, 1000);
+	if (!READ_ONCE(ctx->dc.rx_disarm_waiters)) {
+		fail_msg = "disarm worker did not enter disarm wait";
+		goto fail;
+	}
+
+	complete(&arg.release);
+	if (!wait_for_completion_timeout(&arg.cb_done, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for RX callback";
+		goto fail;
+	}
+	if (!wait_for_completion_timeout(&arg.disarm_done, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for disarm worker";
+		goto fail;
+	}
+
+	KUNIT_EXPECT_EQ(test, arg.rearm_ret, 0);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dc.awaiting));
+
+	/* Subsequent arm/disarm after teardown must succeed cleanly. */
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	KUNIT_EXPECT_TRUE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	return;
+
+fail:
+	complete(&arg.release);
+	dockchannel_await(&ctx->dc, NULL, NULL, 0);
+	if (disarm_started)
+		wait_for_completion(&arg.disarm_done);
+	KUNIT_FAIL_AND_ABORT(test, "%s", fail_msg);
+}
+
+struct dct_rearm_worker_arg {
+	struct dockchannel *dc;
+	struct dct_ctx *ctx;
+	struct completion done;
+	int ret;
+};
+
+static int dct_rearm_worker(void *data)
+{
+	struct dct_rearm_worker_arg *w = data;
+
+	w->ret = dockchannel_await(w->dc, dct_callback, w->ctx, 8);
+	complete(&w->done);
+	return 0;
+}
+
+/*
+ * Regression test: an external dockchannel_await(count > 0) racing with an
+ * in-flight RX callback that attempts to re-arm must suppress the old
+ * callback's re-arm, install the new callback cleanly, and deliver the next
+ * RX interrupt to the replacement callback.
+ */
+static void dct_await_external_rearm_suppresses_callback(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	struct dct_disarm_race_arg cb_arg = {
+		.dc = &ctx->dc,
+		.rearm_ret = -1,
+	};
+	struct dct_rearm_worker_arg w_arg = {
+		.dc = &ctx->dc,
+		.ctx = ctx,
+		.ret = -1,
+	};
+	struct task_struct *rearm_task;
+	const char *fail_msg = NULL;
+	bool worker_started = false;
+	unsigned long deadline;
+
+	init_completion(&cb_arg.entered);
+	init_completion(&cb_arg.release);
+	init_completion(&cb_arg.cb_done);
+	init_completion(&w_arg.done);
+
+	dct_set_reg(ctx, DATA_RX_COUNT, 4);
+	KUNIT_ASSERT_EQ(test,
+			dockchannel_await(&ctx->dc, dct_disarm_race_cb, &cb_arg, 4),
+			4);
+	dct_fire_now(test, ctx->dc.rx_irq);
+	if (!wait_for_completion_timeout(&cb_arg.entered, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for RX callback entry";
+		goto fail;
+	}
+
+	rearm_task = kthread_run(dct_rearm_worker, &w_arg, "dct-rearm");
+	if (IS_ERR(rearm_task)) {
+		fail_msg = "failed to start external rearm worker";
+		goto fail;
+	}
+	worker_started = true;
+
+	deadline = jiffies + msecs_to_jiffies(2000);
+	while (!READ_ONCE(ctx->dc.rx_rearm_waiters) &&
+	       time_before(jiffies, deadline))
+		usleep_range(500, 1000);
+	if (!READ_ONCE(ctx->dc.rx_rearm_waiters)) {
+		fail_msg = "external rearm worker did not enter rearm wait";
+		goto fail;
+	}
+
+	complete(&cb_arg.release);
+	if (!wait_for_completion_timeout(&cb_arg.cb_done, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for old RX callback";
+		goto fail;
+	}
+	if (!wait_for_completion_timeout(&w_arg.done, msecs_to_jiffies(2000))) {
+		fail_msg = "timed out waiting for external rearm worker";
+		goto fail;
+	}
+
+	KUNIT_EXPECT_EQ(test, cb_arg.rearm_ret, 0);
+	KUNIT_EXPECT_EQ(test, w_arg.ret, 8);
+	KUNIT_EXPECT_TRUE(test, dct_irq_enabled(ctx->dc.rx_irq));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dc.awaiting));
+
+	/* Next RX interrupt must invoke the replacement callback cleanly. */
+	dct_set_reg(ctx, DATA_RX_COUNT, 8);
+	dct_fire_now(test, ctx->dc.rx_irq);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&ctx->cb_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->cb_calls), 1);
+	KUNIT_EXPECT_EQ(test, ctx->cb_avail, (size_t)8);
+	return;
+
+fail:
+	complete(&cb_arg.release);
+	dockchannel_await(&ctx->dc, NULL, NULL, 0);
+	if (worker_started)
+		wait_for_completion(&w_arg.done);
+	KUNIT_FAIL_AND_ABORT(test, "%s", fail_msg);
 }
 
 static struct kunit_case dockchannel_test_cases[] = {
@@ -879,8 +1284,16 @@ static struct kunit_case dockchannel_test_cases[] = {
 	KUNIT_CASE(dct_await_recv_in_callback),
 	KUNIT_CASE(dct_await_rearm),
 	KUNIT_CASE(dct_recv_after_await),
+	KUNIT_CASE(dct_await_disarm_after_callback),
+	KUNIT_CASE(dct_await_double_disarm),
+	KUNIT_CASE(dct_await_rearm_while_armed),
+	KUNIT_CASE(dct_await_recv_timeout_in_callback),
+	KUNIT_CASE(dct_await_disarm_races_callback_rearm),
+	KUNIT_CASE(dct_await_external_rearm_suppresses_callback),
+	KUNIT_CASE(dct_send_irq_disable_idempotent),
 	KUNIT_CASE(dct_irqchip_mask_unmask),
 	KUNIT_CASE(dct_irqchip_ack),
+	KUNIT_CASE(dct_irqchip_concurrent_mask_unmask),
 	{}
 };
 

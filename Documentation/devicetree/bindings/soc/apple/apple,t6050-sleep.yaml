@@ -106,6 +106,18 @@ properties:
       maxItems: 1
     description: SEP's, PMP0's, SIO's and the DCP's DART, stopped in the sleep's last steps.
 
+  apple,entry-off-domains:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 4
+    items:
+      maxItems: 1
+    description: |
+      PMGR power domains the boot loader can leave on with no user while the
+      sleep's last phase waits for their power gates (the video encoders'
+      system domains). Each one found on is lowered at the entry and must go
+      off, or the sleep is refused.
+
   apple,radio-pcie:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |

@@ -1,7 +1,7 @@
 .. SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 Apple DCP sleep transition logging
-=================================
+==================================
 
 The H17P external display pipe can report routine run-mode transitions on the
 RTKit syslog endpoint. In particular, ``set_run_mode_safe: deferring`` and

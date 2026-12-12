@@ -20,10 +20,12 @@
 //! own would leave the firmware stopped after any later refusal, until the next real sleep.
 
 use super::{Firmware, Role, Shared};
+use crate::mmu;
 use core::sync::atomic::Ordering;
 use kernel::{
-    bindings,
+    bindings, device,
     prelude::*,
+    pr_warn_once,
     sync::Arc,
     time::{delay::fsleep, Delta},
     workqueue::{DelayedWork, Work},
@@ -40,6 +42,12 @@ unsafe extern "C" {
     fn asahi_g17_pmp_request(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
     fn asahi_g17_power_auto_off(dev: *mut core::ffi::c_void, saved: *mut u32) -> core::ffi::c_int;
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_g17_power_word(
+        dev: *mut core::ffi::c_void,
+        val: *mut u32,
+        active: *mut bool,
+    ) -> core::ffi::c_int;
+    fn asahi_g17_asc_reset(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_commit_prepare(
@@ -52,6 +60,72 @@ unsafe extern "C" {
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_commit_finish(commit: *mut core::ffi::c_void, saved: *mut u32) -> bool;
     fn asahi_g17_commit_stops_firmware() -> bool;
+}
+
+kernel::sync::global_lock! {
+    // SAFETY: Module initialization initializes this lock before registering adapters.
+    unsafe(uninit) static HANDED_OVER_POWER: Mutex<KVec<(usize, u32)>> = KVec::new();
+}
+
+/// # Safety
+///
+/// Called exactly once per module instance, before any device probes.
+pub(super) unsafe fn init() {
+    // SAFETY: The module initializer establishes the single-call ordering above.
+    unsafe { HANDED_OVER_POWER.init() };
+}
+
+/// Before a probe boots the firmware. The device's first probe keeps the domain's word as the
+/// boot loader left it; a later one finds the domain as the last unbind left it, off, and
+/// brings it back with that word, as a wake does.
+pub(super) fn power_for_probe(dev: &device::Device) -> Result {
+    let raw = dev.as_raw().cast();
+    let (mut word, mut active) = (0, false);
+    // SAFETY: `dev` is the live GPU device and both pointers are writable.
+    kernel::error::to_result(unsafe { asahi_g17_power_word(raw, &mut word, &mut active) })?;
+    let key = dev.as_raw() as usize;
+    let saved = {
+        let mut handed_over = HANDED_OVER_POWER.lock();
+        match handed_over.iter().find(|(k, _)| *k == key) {
+            Some((_, saved)) => *saved,
+            None => {
+                handed_over.push((key, word), GFP_KERNEL)?;
+                return Ok(());
+            }
+        }
+    };
+    if active {
+        return Ok(());
+    }
+    dev_dbg!(dev, "GPU domain off before the boot: {:#x}\n", word);
+    // SAFETY: `dev` is the live GPU device.
+    kernel::error::to_result(unsafe { asahi_g17_power_raise(raw, saved) })?;
+    // SAFETY: As above.
+    kernel::error::to_result(unsafe { asahi_g17_power_auto_on(raw, saved) })?;
+    // SAFETY: As above.
+    let request = kernel::error::to_result(unsafe { asahi_g17_pmp_request(raw, true) });
+    if let Err(error) = request {
+        dev_warn!(dev, "PMP request for the GPU, true: {:?}\n", error);
+    }
+    Ok(())
+}
+
+impl Shared {
+    /// After an unbind stopped the firmware and dropped its session: the domain goes off, so
+    /// the next boot of the firmware starts from reset.
+    pub(super) fn power_off_after_stop(&self) {
+        // SAFETY: `dev` is the live GPU device.
+        let reset = unsafe { asahi_g17_asc_reset(self.dev.as_raw().cast()) };
+        if reset != 0 && reset != -(bindings::EOPNOTSUPP as i32) {
+            dev_warn!(self.dev.as_ref(), "GPU coprocessor reset: {}\n", reset);
+        }
+        if reset == 0 {
+            crate::boot_memory::put_back(self.dev.as_ref());
+        }
+        self.pmp_request(false);
+        let _ = self.power_auto_off();
+        let _ = self.power_lower();
+    }
 }
 
 /// What `.complete` does after a sleep whose stop was left to the commit.
@@ -136,7 +210,11 @@ impl Hardware for Firmware {
         // A target without the bridge (the M5): its core gating, written once at probe, is
         // lost when a real sleep powers the domain off. Written again before the run bit.
         if enable && !self.bridge.enabled {
+            self.port.clear_m5_gating_cached();
             return self.bridge.regs.enable_g17_gating();
+        }
+        if !enable && !self.bridge.enabled {
+            let _ = self.port.release_m5_gating();
         }
         self.bridge.set_gating(enable)
     }
@@ -339,6 +417,7 @@ impl Shared {
                     let _ = firmware.release_registration_power();
                 }
                 if firmware.sleep_quiet(now)? {
+                    let _ = firmware.port.release_m5_gating();
                     return Ok(());
                 }
             }
@@ -503,7 +582,12 @@ impl Shared {
         self.sleep_gate.store(true, Ordering::Release);
         self.preparations.close();
         let result = self.preparations.wait_drained_until(deadline).map_err(|_| EBUSY)
-            .and_then(|_| self.wait_quiet(deadline))
+            .and_then(|_| {
+                if let Some(firmware) = (*self.state.lock()).as_deref_mut() {
+                    let _ = firmware.port.release_m5_gating();
+                }
+                self.wait_quiet(deadline)
+            })
             .and_then(|_| {
                 self.sleeping.store(true, Ordering::Release);
                 self.join_event_workers();
@@ -512,6 +596,7 @@ impl Shared {
                 if !firmware.sleep_quiet(super::now_ns())? {
                     return Err(EBUSY);
                 }
+                firmware.port.release_m5_gating()?;
                 self.sleep_leave_for_commit(firmware)
             });
         match result {
@@ -563,6 +648,7 @@ impl Shared {
                         }
                         firmware.rings.invalidate_statistics();
                         firmware.port.statistics_epoch_bump();
+                        firmware.port.clear_effort_and_busy();
                     }
                     result
                 }
@@ -620,6 +706,12 @@ impl super::Gpu {
         if !self.shared.sleeping() {
             return;
         }
+        // A restored image boots the firmware once every device resumed: the power and
+        // performance controllers it asks for are only back then.
+        if self.shared.hib_carried() {
+            self.shared.hib_restore(self.cfg);
+            return;
+        }
         // SAFETY: Reads a global flag word.
         let real = unsafe { bindings::pm_resume_via_firmware() };
         if let Some(stopped) = self.shared.sleep_commit_finish() {
@@ -642,6 +734,417 @@ impl super::Gpu {
             return;
         }
         let _ = self.shared.sleep_up();
+    }
+}
+
+impl Firmware {
+    /// On the restored kernel, before the cold boot: the boot that loaded the image left the
+    /// firmware halted, while the image holds the books of the firmware that ran when it was
+    /// taken. Each mailbox goes off and each CPU is marked stopped, without a register write
+    /// to the CPU.
+    fn hib_forget_running(&mut self) {
+        for role in [Role::Secondary, Role::Primary] {
+            let Ok(coprocessor) = self.coprocessor(role) else {
+                continue;
+            };
+            // SAFETY: Nothing runs on this instance; a cold boot follows.
+            coprocessor
+                .rtkit
+                .with(|rtkit| unsafe { bindings::apple_rtkit_mailbox_off(rtkit.as_raw()) });
+            coprocessor.stopped_at_commit();
+        }
+    }
+
+    /// Boots the firmware cold on this session's objects, on a restored image. The boot that
+    /// restored it handed the firmware's memory over afresh, so it gets everything a probe gives
+    /// it: the host's translation memory as the image left it, new initialization data and a new
+    /// port. Pre-image queues are not carried over. Where the SoC keeps the clients
+    /// (`hib_keep_clients`), their VMs are, and each queue is built again on its VM before its
+    /// next submission; elsewhere post-restore clients allocate both fresh.
+    fn hib_cold_boot(&mut self, cfg: &'static super::Config, tables: &mmu::ReservedCopy) -> Result {
+        let shared = self.primary.state.shared.clone();
+        let dev = shared.dev.clone();
+        let at = |step: &'static str| {
+            let dev = dev.clone();
+            move |e: &Error| dev_err!(dev.as_ref(), "GPU cold boot failed at {}: {:?}\n", step, e)
+        };
+        let drm = (*shared.drm.lock()).clone().ok_or(ENODEV)?;
+        let t0 = super::now_ns();
+
+        // Everything that can fail without the hardware first.
+        let rings = super::channel::Rings::new(
+            shared.variant.graph,
+            shared.variant.telemetry_protocol,
+            shared.max_pstate,
+        ).inspect_err(at("rings"))?;
+        let port = super::port::Port::new(
+            self.port.take_demand(),
+            shared.feed.clone(),
+        ).inspect_err(at("port"))?;
+        self.uat.restore_reserved(tables).inspect_err(at("tables"))?;
+        let tables_ns = super::now_ns().saturating_sub(t0);
+
+
+        // Work-ring cursors and outer-credit accounting in objects the rebuild
+        // will keep must match a fresh probe before the firmware starts, or it
+        // samples pre-image producers/consumers against a boot that starts at 0.
+        self.init.reset_publication_to_probe().inspect_err(at("reset publication"))?;
+        self.recovery = super::recovery::State::new();
+        self.hold = super::power::Hold::new();
+        self.registration_power_release_pending = false;
+        // Nothing the firmware held before the image is in flight any more.
+        self.finish_stopped_queues();
+        // Pre-restore queues must not talk to the fresh firmware: their kick-ring
+        // VAs would be written into table[qid]+8 by QueueConfig (command 0xf).
+        // Vacate slots and free QIDs so post-restore clients allocate them fresh.
+        self.queues.retire_for_cold_boot();
+        // Dropping the retired pairs only returns their rings to the stock, where
+        // written rings stay mapped in the kernel-lower window. Release that
+        // storage locally (no firmware teardown command) so a new Queue::render
+        // does not hit EBUSY on the occupied aliases.
+        self.render_rings.release_for_cold_boot();
+        let retire_ns = super::now_ns().saturating_sub(t0);
+
+        if cfg.hib_keep_clients {
+            // The clients' VMs are host memory the image held: they carry over. Their
+            // contexts and queues do not; each queue is built again on its VM before
+            // its next submission.
+            self.uat.outlive_client_contexts();
+        } else {
+            // As a firmware restart does, pre-image clients are not carried over:
+            // each sees a lost device and starts again, on new VMs.
+            self.uat.outlive_client_vms();
+        }
+        // Physical render-ID claims from the pre-image session are not a
+        // firmware release the new boot can honour. Wipe the namespace so a
+        // new client can pin.
+        self.render_ids.reset_to_probe();
+        shared.renders.notify();
+
+        shared.forget_port();
+        // The earlier port and rings go once the firmware runs again: before its boot, the
+        // translation tables they are mapped through aren't all in place.
+        let _earlier = (
+            core::mem::replace(&mut self.port, port),
+            core::mem::replace(&mut self.rings, rings),
+        );
+        self.init.prepare_rebuild();
+
+        // The firmware samples the kernel lower-root and the context table when
+        // it starts. Clear the outlived clients' TTB slots, clean the table and
+        // the handoff, and flush the GPU TLB before that boot, so it does not
+        // snapshot a stale or empty slot.
+        self.uat.reset_outlived_contexts();
+        let contexts_ns = super::now_ns().saturating_sub(t0);
+
+        self.direct_idle = super::power::DirectIdle::new();
+        // The firmware starts at its own effort, as at probe.
+        self.effort = super::power::Effort::new();
+        shared.set_full_effort_published(false);
+        for role in [Role::Secondary, Role::Primary] {
+            if let Ok(coprocessor) = self.coprocessor(role) {
+                coprocessor.rtkit.with(|rtkit| rtkit.reinit()).inspect_err(at("rtkit reinit"))?;
+            }
+        }
+
+        // Do not wipe inventoried kernel-window objects here: a blanket
+        // zero would clear pool backing, metrics, PB headers and other
+        // objects that are still reused. Only the targeted firmware-visible
+        // resets belong here: retire, publication cursors, and stamps.
+        let rtkit_ns = super::now_ns().saturating_sub(t0);
+        self.raise().inspect_err(at("raise"))?;
+        self.bridge(true).inspect_err(at("bridge"))?;
+        self.auto_on().inspect_err(at("auto on"))?;
+        self.request(true);
+        self.gating(true).inspect_err(at("gating"))?;
+        self.primary.boot().inspect_err(at("boot"))?;
+
+        if let Some(secondary) = self.secondary.as_mut() {
+            secondary.boot()?;
+        }
+        self.uat.invalidate_reserved_tables();
+        let merged = self.uat.merge_reserved(tables).inspect_err(at("merge"))?;
+        // After the firmware starts it builds its kernel-window tables in the
+        // reserved no-map l2-pagetables region (translation memory the image does
+        // not hold). The rebuilt entries already match the freeze copy, so merge
+        // reports nothing as restored, and live leaves sit in VA holes whose
+        // drm_mm nodes were already freed. Unmap those leaves and TLBI before
+        // init.build allocates new objects.
+        self.uat.kernel_dynamic_holes(true).inspect_err(at("holes after merge"))?;
+        dev_info!(
+            shared.dev.as_ref(),
+            "GPU tables after the cold boot: {:?}, application contexts were cleared before the firmware started\n",
+            merged
+        );
+        let root_entries = match cfg.adopt_root_entries {
+            true => Some(self.uat.adopt_firmware_root_entries().inspect_err(at("adopt"))?),
+            false => None,
+        };
+        self.init.build(
+            &drm,
+            cfg,
+            &self.uat,
+            &self._render_global,
+            &self._pm_metrics,
+            shared.clusters,
+            shared.active_cores,
+            shared.variant,
+        ).inspect_err(at("build"))?;
+        if let Some(root_entries) = root_entries {
+            self.uat.confirm_firmware_root_entries(root_entries).inspect_err(at("confirm"))?;
+        }
+        self.init.reseed_stamps().inspect_err(at("stamps"))?;
+
+        let mailbox: *const super::Mailbox = &*self.primary.rtkit;
+        self.port.attach(
+            self.init.port_views(mailbox)?,
+            self.bridge.regs.clone(),
+            shared.variant.registration,
+        ).inspect_err(at("attach"))?;
+
+        self.uat.mirror_secondary_root().inspect_err(at("mirror"))?;
+        if cfg.fabric_bridge {
+            self.bridge.regs.enable_g17_gating()?;
+        }
+        let ack = shared.variant.init_ack;
+        self.primary.init(self.init.root_va(Role::Primary)?, ack).inspect_err(at("init"))?;
+        let boot_ns = super::now_ns().saturating_sub(t0);
+
+        if ack == super::fw::variant::InitAck::Status {
+            super::Gpu::wait_for_init_accepted(
+                &drm,
+                &self.init,
+                &self.primary,
+            ).inspect_err(at("accepted"))?;
+        }
+        let accepted_ns = super::now_ns().saturating_sub(t0);
+        if let Some(secondary) = self.secondary.as_mut() {
+            secondary.init(self.init.root_va(Role::Secondary)?, ack)?;
+        }
+        self.power_on_done().inspect_err(at("power on done"))?;
+
+        if shared.variant.opening_record {
+            super::Gpu::wait_for_opening(
+                &drm,
+                &self.init,
+                &self.primary,
+                self.secondary.as_ref(),
+            ).inspect_err(at("opening"))?;
+        }
+        let opening_ns = super::now_ns().saturating_sub(t0);
+        self.uat.activate_render_context(&self._render_global).inspect_err(at("render context"))?;
+
+        shared
+            .port
+            .store(Arc::as_ptr(&self.port).cast_mut(), Ordering::Release);
+
+        // Validation only: after init.build, holes should already be clean.
+        let (cleared, first) = self
+            .uat
+            .kernel_dynamic_holes(true)
+            .inspect_err(at("holes after init"))?;
+        if cleared != 0 {
+            pr_warn_once!(
+                "asahi: untracked kernel-dynamic leaves remained after init data was rebuilt ({} at {:?})\n",
+                cleared,
+                first
+            );
+        }
+        dev_info!(
+            shared.dev.as_ref(),
+            "GPU cold-boot steps: tables {} us, retire {} us, contexts {} us, rtkit {} us, firmware up {} us, init accepted {} us, opening {} us\n",
+            tables_ns / 1000,
+            retire_ns.saturating_sub(tables_ns) / 1000,
+            contexts_ns.saturating_sub(retire_ns) / 1000,
+            rtkit_ns.saturating_sub(contexts_ns) / 1000,
+            boot_ns.saturating_sub(rtkit_ns) / 1000,
+            accepted_ns.saturating_sub(boot_ns) / 1000,
+            opening_ns.saturating_sub(accepted_ns) / 1000
+        );
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Whether the image carries what the firmware needs to boot again (from `.freeze` on).
+    fn hib_carried(&self) -> bool {
+        (*self.state.lock())
+            .as_deref()
+            .is_some_and(|firmware| firmware.hib.is_some())
+    }
+
+    /// Closes publication and waits for quiet; `tables` is filled at the last step before the
+    /// image. The firmware stays running, idle: once a kernel started it, it doesn't start again
+    /// before a reboot, and every hibernation goes on in this kernel after the image is taken.
+    /// A refusal changes nothing; a device already lost has nothing to carry and doesn't refuse.
+    fn hib_freeze(self: &Arc<Self>, tables: mmu::ReservedCopy) -> Result {
+        if self.sleeping() {
+            return Err(EBUSY);
+        }
+        let deadline = super::now_ns().saturating_add(DRAIN_NS);
+        self.sleep_gate.store(true, Ordering::Release);
+        self.preparations.close();
+        let result = self
+            .preparations
+            .wait_drained_until(deadline)
+            .map_err(|_| EBUSY)
+            .and_then(|_| self.wait_quiet(deadline))
+            .and_then(|_| {
+                self.sleeping.store(true, Ordering::Release);
+                self.join_event_workers();
+                let mut state = self.state.lock();
+                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
+                if !firmware.sleep_quiet(super::now_ns())? {
+                    return Err(EBUSY);
+                }
+                firmware.hib = Some(tables);
+                Ok(())
+            });
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let lost = error == ENODEV || self.crashed.load(Ordering::Acquire);
+                self.sleep_cancel(false);
+                if lost {
+                    return Ok(());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The last step before the image: nothing maps, binds or runs on the GPU any more.
+    fn hib_freeze_late(&self) {
+        let mut state = self.state.lock();
+        if let Some(firmware) = (*state).as_deref_mut() {
+            if let Some(mut tables) = firmware.hib.take() {
+                firmware.uat.save_reserved(&mut tables);
+                firmware.hib = Some(tables);
+            }
+        }
+    }
+
+    /// The image is taken, written or not: the firmware never stopped, so publication reopens.
+    fn hib_thaw(self: &Arc<Self>) {
+        let carried = match (*self.state.lock()).as_deref_mut() {
+            Some(firmware) => firmware.hib.take().is_some(),
+            None => false,
+        };
+        if carried && self.sleeping() {
+            self.sleep_cancel(false);
+        }
+    }
+
+    /// On the restored kernel: boots the firmware cold and reopens publication. Any failure
+    /// loses the device.
+    fn hib_restore(self: &Arc<Self>, cfg: &'static super::Config) {
+        if !self.sleeping() {
+            return;
+        }
+        let started = super::now_ns();
+        let result = match (*self.state.lock()).as_deref_mut() {
+            Some(firmware) if !self.crashed.load(Ordering::Acquire) => match firmware.hib.take() {
+                Some(tables) => {
+                    firmware.hib_forget_running();
+                    firmware.hib_cold_boot(cfg, &tables).inspect_err(|_| {
+                        // Leave nothing running for a device that is lost. The domain stays as
+                        // it is: the PMP runs, and reads the GPU's registers.
+                        if let Some(secondary) = firmware.secondary.as_mut() {
+                            secondary.stop();
+                        }
+                        firmware.primary.stop();
+                    })
+                }
+                None => Err(ENODATA),
+            },
+            _ => Err(ENODEV),
+        };
+        self.sleeping.store(false, Ordering::Release);
+        self.sleep_gate.store(false, Ordering::Release);
+        match result {
+            Ok(()) => {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "GPU firmware booted again after the hibernation in {} us\n",
+                    super::now_ns().saturating_sub(started) / 1000
+                );
+                if !self.preparations.reopen() {
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "GPU publication did not reopen after the firmware reboot\n"
+                    );
+                }
+                self.rearm_after_cold_boot();
+            }
+            Err(error) => {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "GPU firmware did not boot again after the hibernation: {:?}\n",
+                    error
+                );
+                self.lose_device_quietly();
+            }
+        }
+    }
+}
+
+impl super::Gpu {
+    /// Whether the firmware boots again after a hibernation restore: on a chip whose firmware
+    /// restarts after a sleep, where the stop isn't left to the sleep's last steps.
+    fn hib_boots_again(&self) -> bool {
+        // SAFETY: Reads the sleep driver's state: true where the commit stops the firmware.
+        self.cfg.sleep_restart
+            && !self.cfg.profile.is_m5()
+            && !unsafe { asahi_g17_commit_stops_firmware() }
+    }
+}
+
+impl crate::gpu::HibRestoreContain for super::Gpu {
+    /// Mark the device lost before the runtime touches the firmware the resuming kernel's image
+    /// describes, unless the image carries what boots it again. The boot loader reset the ASC,
+    /// so that firmware is gone; a failed GPU restore then leaves the GPU unusable until reboot
+    /// while the system stays alive -- never a mailbox poke, a warm restart or a page-table
+    /// teardown against stale firmware state. Only a hibernation restore reaches here (a
+    /// suspend resume and a hibernating kernel's own thaw do not).
+    fn hib_restore_contain(&self) {
+        if !self.shared.hib_carried() {
+            self.shared.lose_device_quietly();
+        }
+    }
+
+    fn hib_freeze(&self) -> Result {
+        if !self.hib_boots_again() {
+            return Ok(());
+        }
+        // Everything that can fail to allocate does so before the firmware stops.
+        let tables = match (*self.shared.state.lock()).as_deref() {
+            Some(firmware) => firmware.uat.reserved_copy(),
+            None => return Ok(()),
+        };
+        let tables = match tables {
+            Ok(tables) => tables,
+            Err(error) => {
+                dev_warn!(
+                    self.shared.dev.as_ref(),
+                    "GPU firmware will not boot again after the hibernation: {:?}\n",
+                    error
+                );
+                return Ok(());
+            }
+        };
+        let result = self.shared.hib_freeze(tables);
+        if let Err(error) = result {
+            dev_warn!(self.shared.dev.as_ref(), "GPU refused hibernation: {:?}\n", error);
+        }
+        result
+    }
+
+    fn hib_freeze_late(&self) {
+        self.shared.hib_freeze_late();
+    }
+
+    fn hib_thaw(&self) {
+        self.shared.hib_thaw();
     }
 }
 

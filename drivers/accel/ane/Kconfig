@@ -11,6 +11,7 @@ config DRM_ACCEL_ANE
 	select INTERCONNECT
 	select PM_OPP
 	select CRYPTO_LIB_SHA256
+	select SYNC_FILE
 	select DRM_ACCEL_ANE_H16_VALIDATION
 	help
 	  Choose this option if you have an Apple SoC with a Neural Engine:
@@ -54,6 +55,7 @@ config DRM_ACCEL_ANE_FW_KUNIT_TEST
 	depends on DRM_ACCEL && KUNIT
 	select DRM_ACCEL_ANE_H16_VALIDATION
 	select DRM_KUNIT_TEST_HELPERS
+	select SYNC_FILE
 	default KUNIT_ALL_TESTS
 	help
 	  Check preload identity/ranges, 27.x channel and reply validation,

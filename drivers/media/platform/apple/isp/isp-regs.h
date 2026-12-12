@@ -25,6 +25,17 @@
 #define ISP_COPROC_IRQ_MASK_4  0x1400a10
 #define ISP_COPROC_IRQ_MASK_5  0x1400a14
 
+/*
+ * Coprocessor reset acknowledge words on pre-T8140 ISPs, matching T8140's
+ * 0x1600818 and 0x160081c. On T6030 reset, 0x1400818 pops ten pending entries
+ * (0x40001..0x40013) before reading 0 (observed alongside bit 2 of
+ * ISP_COPROC_STATUS flipping 0x300022 -> 0x300026, though ISP_COPROC_IN_WFI
+ * is 0x3 and does not check bit 2). 0x140081c reads 0 on the first read on
+ * T6030 and its exact purpose is not known.
+ */
+#define ISP_COPROC_RESET_ACK_0 0x1400818
+#define ISP_COPROC_RESET_ACK_1 0x140081c
+
 #define ISP_COPROC_CONTROL_T8140 0x1600044
 #define ISP_COPROC_STATUS_T8140	 0x1600048
 #define ISP_COPROC_QUIESCE_T8140 0x1600040

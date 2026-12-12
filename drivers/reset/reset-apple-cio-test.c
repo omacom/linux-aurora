@@ -33,6 +33,7 @@ struct cio_model {
 	u32 next, next2;
 	bool stuck;		/* the current value never changes */
 	void (*respond)(struct cio_model *m, u32 req);
+	int read_err;
 	int write_err;
 	unsigned int busy_reads;	/* settle delay the response uses */
 	unsigned int reads, writes, stray;
@@ -49,6 +50,8 @@ static int cio_model_read(void *ctx, unsigned int reg, unsigned int *val)
 		*val = 0;
 		return 0;
 	}
+	if (m->read_err)
+		return m->read_err;
 	m->reads++;
 	*val = m->val;
 	if (m->stuck || !m->left)
@@ -334,6 +337,19 @@ static void cio_t6000_write_error_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->priv.lock));
 }
 
+static void cio_t6000_read_error_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+
+	cio_test_setup(t, &apple_t6000_cio_reset, CIO_TEST_T6000_REG, CIO_TEST_T6000_REG,
+		       cio_t6000_respond);
+	/* Advisory pre-poll warns on read error, write succeeds, post-poll returns -EIO. */
+	t->m.read_err = -EIO;
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 1), -EIO);
+	KUNIT_EXPECT_EQ(test, t->m.writes, 1U);
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&t->priv.lock));
+}
+
 static void cio_t8142_ports_test(struct kunit *test)
 {
 	struct cio_test *t = test->priv;
@@ -378,6 +394,23 @@ static void cio_t8142_refuses_busy_test(struct kunit *test)
 	t->m.val = BIT(2 * 1);
 	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 2), 0);
 	KUNIT_EXPECT_EQ(test, t->m.last_write, (u32)BIT(2 * 2));
+}
+
+static void cio_t8142_timeout_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+
+	cio_test_setup(t, &apple_t8142_cio_reset, 0, T8142_CIO_CTRL, cio_t8142_respond);
+	t->m.busy_reads = 0;
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 1), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->m.writes, 1U);
+	KUNIT_EXPECT_EQ(test, t->m.val, (u32)(BIT(2) | BIT(3)));
+
+	/* Non-timeout regmap read error stops before writing and propagates directly. */
+	t->m.writes = 0;
+	t->m.read_err = -EIO;
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 1), -EIO);
+	KUNIT_EXPECT_EQ(test, t->m.writes, 0U);
 }
 
 static void cio_t6050_sequence_test(struct kunit *test)
@@ -430,12 +463,150 @@ static void cio_t6050_no_done_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->m.val, (u32)BIT(0));
 }
 
+static void cio_t6050_clear_timeout_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+
+	/* Pre-poll sees idle and advances to done; request and done then stay set. */
+	cio_test_setup(t, &apple_t6050_cio_reset, 0, 0x60, NULL);
+	t->m.val = 0;
+	t->m.left = 1;
+	t->m.next = BIT(0) | BIT(1);
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->m.writes, 1U);
+	KUNIT_EXPECT_EQ(test, t->m.val, (u32)(BIT(0) | BIT(1)));
+}
+
+struct cio_t8152_model {
+	u32 req;
+	u32 done;
+	unsigned int req_clear_reads;
+	unsigned int done_set_reads;
+	bool done_stuck;
+	unsigned int req_writes;
+	unsigned int done_writes;
+	unsigned int stray;
+	u32 last_req;
+	u32 last_done;
+};
+
+static int cio_t8152_read(void *ctx, unsigned int reg, unsigned int *val)
+{
+	struct cio_t8152_model *m = ctx;
+
+	if (reg == T8152_CIO_INIT_REQ) {
+		*val = m->req;
+		if (m->req_clear_reads && --m->req_clear_reads == 0)
+			m->req = 0;
+		return 0;
+	}
+	if (reg == T8152_CIO_INIT_DONE) {
+		*val = m->done;
+		if (!m->done_stuck && m->done_set_reads && --m->done_set_reads == 0) {
+			m->done |= m->last_req;
+			m->req &= ~m->last_req;
+		}
+		return 0;
+	}
+	m->stray++;
+	*val = 0;
+	return 0;
+}
+
+static int cio_t8152_write(void *ctx, unsigned int reg, unsigned int val)
+{
+	struct cio_t8152_model *m = ctx;
+
+	if (reg == T8152_CIO_INIT_REQ) {
+		m->req |= val;
+		m->last_req = val;
+		m->req_writes++;
+		return 0;
+	}
+	if (reg == T8152_CIO_INIT_DONE) {
+		m->done &= ~val;
+		m->last_done = val;
+		m->done_writes++;
+		return 0;
+	}
+	m->stray++;
+	return 0;
+}
+
+static const struct regmap_config cio_t8152_regmap_config = {
+	.reg_bits = 32,
+	.reg_stride = 4,
+	.val_bits = 32,
+	.reg_read = cio_t8152_read,
+	.reg_write = cio_t8152_write,
+};
+
+static struct cio_t8152_model *cio_t8152_setup(struct kunit *test, struct cio_test *t)
+{
+	struct cio_t8152_model *m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, m);
+	t->priv.regmap = devm_regmap_init(t->dev, NULL, m, &cio_t8152_regmap_config);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t->priv.regmap));
+	t->priv.variant = &apple_t8152_cio_reset;
+	t->priv.rcdev.nr_resets = apple_t8152_cio_reset.nr_resets;
+	return m;
+}
+
+static void cio_t8152_sequence_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+	struct cio_t8152_model *m = cio_t8152_setup(test, t);
+	unsigned long id;
+
+	for (id = 0; id < apple_t8152_cio_reset.nr_resets; id++) {
+		m->done_set_reads = 2;
+		KUNIT_EXPECT_EQ(test, cio_test_deassert(t, id), 0);
+		KUNIT_EXPECT_EQ(test, m->last_req, (u32)BIT(id));
+		KUNIT_EXPECT_EQ(test, m->last_done, (u32)BIT(id));
+		KUNIT_EXPECT_EQ(test, m->req, 0U);
+		KUNIT_EXPECT_EQ(test, m->done, 0U);
+	}
+	KUNIT_EXPECT_EQ(test, m->req_writes, 4U);
+	KUNIT_EXPECT_EQ(test, m->done_writes, 4U);
+	KUNIT_EXPECT_EQ(test, m->stray, 0U);
+}
+
+static void cio_t8152_pair_busy_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+	struct cio_t8152_model *m = cio_t8152_setup(test, t);
+
+	m->req = BIT(1);
+	/* Port 1 blocks port 0 (same pair), until it clears. */
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, m->req_writes, 0U);
+
+	/* Port 2 is in the other pair (2-3) and proceeds immediately. */
+	m->done_set_reads = 2;
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 2), 0);
+	KUNIT_EXPECT_EQ(test, m->req_writes, 1U);
+	KUNIT_EXPECT_EQ(test, m->done_writes, 1U);
+}
+
+static void cio_t8152_done_timeout_test(struct kunit *test)
+{
+	struct cio_test *t = test->priv;
+	struct cio_t8152_model *m = cio_t8152_setup(test, t);
+
+	m->done_stuck = true;
+	KUNIT_EXPECT_EQ(test, cio_test_deassert(t, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, m->req_writes, 1U);
+	KUNIT_EXPECT_EQ(test, m->done_writes, 0U);
+}
+
 static void cio_match_table_test(struct kunit *test)
 {
 	static const struct {
 		const char *compatible;
 		const struct apple_cio_reset_variant *v;
 	} rows[] = {
+		{ "apple,t8152-cio-reset", &apple_t8152_cio_reset },
 		{ "apple,t6050-cio-reset", &apple_t6050_cio_reset },
 		{ "apple,t8142-cio-reset", &apple_t8142_cio_reset },
 		{ "apple,t8103-cio-reset", &apple_t8103_cio_reset },
@@ -630,12 +801,18 @@ static struct kunit_case apple_cio_reset_test_cases[] = {
 	KUNIT_CASE(cio_t6000_other_busy_test),
 	KUNIT_CASE(cio_t6000_timeout_test),
 	KUNIT_CASE(cio_t6000_write_error_test),
+	KUNIT_CASE(cio_t6000_read_error_test),
 	KUNIT_CASE(cio_t8142_ports_test),
 	KUNIT_CASE(cio_t8142_serializes_test),
 	KUNIT_CASE(cio_t8142_refuses_busy_test),
+	KUNIT_CASE(cio_t8142_timeout_test),
 	KUNIT_CASE(cio_t6050_sequence_test),
 	KUNIT_CASE(cio_t6050_port_mask_test),
 	KUNIT_CASE(cio_t6050_no_done_test),
+	KUNIT_CASE(cio_t6050_clear_timeout_test),
+	KUNIT_CASE(cio_t8152_sequence_test),
+	KUNIT_CASE(cio_t8152_pair_busy_test),
+	KUNIT_CASE(cio_t8152_done_timeout_test),
 	KUNIT_CASE(cio_match_table_test),
 	KUNIT_CASE(cio_core_xlate_test),
 	KUNIT_CASE(cio_probe_pmgr_child_test),

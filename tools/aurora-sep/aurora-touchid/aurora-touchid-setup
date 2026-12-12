@@ -11,26 +11,44 @@
 set -euo pipefail
 
 gate="auth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed"
+fprint_line="auth      sufficient pam_fprintd.so"
+# Marks a /etc/pam.d/polkit-1 that this script wrote; --remove deletes it only
+# while the file still matches what setup installed.
+created_prefix="# Created by aurora-touchid-setup; sha256="
 sudo=""
 (( EUID == 0 )) || sudo=sudo
 
 say() { printf '\033[1;32m%s\033[0m\n' "$*"; }
 die() { printf '\033[1;31m%s\033[0m\n' "$*" >&2; exit 1; }
 
+polkit_base_stack() {
+  if [[ -f /usr/lib/pam.d/polkit-1 ]]; then
+    cat /usr/lib/pam.d/polkit-1
+  else
+    cat <<'EOF'
+#%PAM-1.0
+auth       include      system-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+EOF
+  fi
+}
+
 configure_pam() {
-  local file
+  local file base_hash
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     if [[ ! -f $file && $file == */polkit-1 ]]; then
-      $sudo tee "$file" >/dev/null <<EOF
-auth      sufficient pam_fprintd.so
-auth      required pam_unix.so
-
-account   required pam_unix.so
-password  required pam_unix.so
-session   required pam_unix.so
-EOF
+      # Without an /etc copy, polkit uses the packaged stack in /usr/lib/pam.d.
+      # Keep it (faillock, the account checks), so that only the fingerprint
+      # line below is added; Arch's own polkit-1 stack is the fallback.
+      base_hash=$(polkit_base_stack | sha256sum | cut -d' ' -f1)
+      {
+        printf '%s%s\n' "$created_prefix" "$base_hash"
+        polkit_base_stack
+      } | $sudo tee "$file" >/dev/null
     fi
-    grep -q pam_fprintd.so "$file" || $sudo sed -i '1i auth      sufficient pam_fprintd.so' "$file"
+    grep -q pam_fprintd.so "$file" || $sudo sed -i "1i $fprint_line" "$file"
     # The gate needs omarchy-hw-laptop-closed; without Omarchy's helper, skip it.
     if [[ -x /usr/bin/omarchy-hw-laptop-closed ]] && ! grep -q omarchy-hw-laptop-closed "$file"; then
       $sudo sed -i "/pam_fprintd\.so/i $gate" "$file"
@@ -45,9 +63,25 @@ EOF
 }
 
 remove_pam() {
-  local file
+  local file marker_line recorded_hash current_hash
   for file in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
     [[ -f $file ]] || continue
+    # A polkit-1 this script wrote goes only while it still matches what setup
+    # installed; if an administrator edited it, keep their changes and strip
+    # only our managed lines.
+    if [[ $file == */polkit-1 ]]; then
+      marker_line=$(grep -m1 -F -- "$created_prefix" "$file" || true)
+      if [[ -n $marker_line && $marker_line == "${created_prefix}"* ]]; then
+        recorded_hash=${marker_line#"$created_prefix"}
+        current_hash=$(grep -v -F -x -e "$fprint_line" -e "$gate" -e "$marker_line" "$file" | sha256sum | cut -d' ' -f1)
+        if [[ $current_hash == "$recorded_hash" ]]; then
+          $sudo rm -f "$file"
+          continue
+        fi
+        $sudo sed -i -e '/pam_fprintd\.so/d' -e '/omarchy-hw-laptop-closed/d' -e '/^# Created by aurora-touchid-setup;/d' "$file"
+        continue
+      fi
+    fi
     $sudo sed -i -e '/pam_fprintd\.so/d' -e '/omarchy-hw-laptop-closed/d' "$file"
   done
   $sudo rm -f /etc/pam.d/omarchy-lock-fingerprint

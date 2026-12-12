@@ -64,7 +64,7 @@ static const struct fb_ops drm_fbdev_ttm_fb_ops = {
 	.fb_destroy	= drm_fbdev_ttm_fb_destroy,
 };
 
-static void drm_fbdev_ttm_damage_blit_real(struct drm_fb_helper *fb_helper,
+static bool drm_fbdev_ttm_damage_blit_real(struct drm_fb_helper *fb_helper,
 					   struct drm_clip_rect *clip,
 					   struct iosys_map *dst)
 {
@@ -97,10 +97,15 @@ static void drm_fbdev_ttm_damage_blit_real(struct drm_fb_helper *fb_helper,
 	iosys_map_incr(dst, offset); /* go to first pixel within clip rect */
 
 	for (y = clip->y1; y < clip->y2; y++) {
+		/* A blit that a system sleep overtakes stops before its next line. */
+		if (drm_fb_helper_in_system_sleep(fb_helper))
+			return false;
 		iosys_map_memcpy_to(dst, 0, src, len);
 		iosys_map_incr(dst, fb->pitches[0]);
 		src += fb->pitches[0];
 	}
+
+	return true;
 }
 
 static int drm_fbdev_ttm_damage_blit(struct drm_fb_helper *fb_helper,
@@ -128,7 +133,9 @@ static int drm_fbdev_ttm_damage_blit(struct drm_fb_helper *fb_helper,
 		goto out;
 
 	dst = map;
-	drm_fbdev_ttm_damage_blit_real(fb_helper, clip, &dst);
+	/* Stopped by a system sleep: the error keeps the clip for the next blit. */
+	if (!drm_fbdev_ttm_damage_blit_real(fb_helper, clip, &dst))
+		ret = -EAGAIN;
 
 	drm_client_buffer_vunmap_local(buffer);
 
@@ -149,6 +156,9 @@ static int drm_fbdev_ttm_helper_fb_dirty(struct drm_fb_helper *helper,
 		return 0;
 
 	ret = drm_fbdev_ttm_damage_blit(helper, clip);
+	/* -EAGAIN: a system sleep stopped the blit; drm_fb_helper_fb_dirty() keeps the clip. */
+	if (ret == -EAGAIN)
+		return ret;
 	if (drm_WARN_ONCE(dev, ret, "Damage blitter failed: ret=%d\n", ret))
 		return ret;
 

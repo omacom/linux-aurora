@@ -22,6 +22,7 @@
 		mbox-names = "mbox";
 		/* First mapper in the measured ADT iommu-parent list. */
 		iommus = <&dcpext0_dart 23>;
+		apple,hdcp-channels = <7>;
 		power-domains = <&ps_dispext0_cpu>;
 		/* DISPEXT0's words and pmc-dcp, for the restart after a sleep */
 		apple,display-power = <&dcp_power>;

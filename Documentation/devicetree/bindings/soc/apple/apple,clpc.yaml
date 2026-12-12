@@ -21,7 +21,12 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6020-clpc
+              - apple,t6022-clpc
+              - apple,t6030-clpc
+              - apple,t6031-clpc
               - apple,t8112-clpc
+              - apple,t8122-clpc
           - const: apple,clpc
       - const: apple,clpc
 
@@ -50,8 +55,47 @@ properties:
   apple,low-power-mw:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
-      Optional package power target in milliwatts (measured from SMC PHPC)
-      for the low-power platform profile.
+      Optional power target in milliwatts for the low-power platform
+      profile, as the boot loader takes it from the ADT's
+      pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
+      apple,power-key-id reading at it with the CPU clusters' ceilings (and,
+      with apple,low-power-gpu-cap, the GPU's power budget).
+
+  apple,power-key-id:
+    $ref: /schemas/types.yaml#/definitions/string
+    pattern: "^[A-Za-z0-9#!]{4}$"
+    description:
+      The four-character SMC key of the power reading (a float in watts)
+      the low-power platform profile holds at apple,low-power-mw. Defaults
+      to PHPC.
+
+  apple,low-power-gpu-cap:
+    type: boolean
+    description:
+      The low-power profile's power limit also caps the GPU's power budget,
+      and takes its steps there first while the GPU is busy, before the CPU
+      clusters' ceilings.
+
+  apple,low-power-smc-notice:
+    type: boolean
+    description:
+      The low-power platform profile tells the SMC (apple,smc) that Low Power
+      Mode is on, in the record that carries High Power mode.
+
+  apple,low-power-capacity-ceiling:
+    type: boolean
+    description:
+      When the low-power profile holds a package power target, scale each
+      CPU cluster's initial frequency ceiling from
+      apple,low-power-frequency-max-mhz by the ratio of the fastest
+      cluster's capacity-dmips-mhz to that cluster's capacity-dmips-mhz.
+
+  apple,energy-monitor:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional apple,acc-energy node providing hardware CPU and cluster
+      energy accumulators sampled alongside live GPU power every 100 ms in
+      the low-power profile, supplementing the slower SMC power key.
 
 required:
   - compatible

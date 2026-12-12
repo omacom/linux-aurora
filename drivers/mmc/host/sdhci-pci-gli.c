@@ -793,9 +793,48 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 	gl9755_set_pll(pdev, 0x1, 0x244, 0x3);
 }
 
+/*
+ * SDR104 runs the card at 205 MHz with spread spectrum by default. Some cards
+ * cannot take that clock: every data transfer fails, while the same card works
+ * with the plain 200 MHz the host's base clock gives. Such a card is noticed
+ * by tuning that fails at 205 MHz, or by read/write commands that keep failing
+ * there (CRC errors or timeouts, even across a re-tune); the slot then runs
+ * SDR104 at 200 MHz without SSC until the card leaves the slot.
+ */
+#define GL9755_SDR104_SSC_CLOCK		205000000
+#define GL9755_SDR104_SSC_MAX_ERRS	2
+
+struct gl9755_host {
+	unsigned int	sdr104_ssc_errs;	/* failed transfers in a row at 205 MHz */
+	bool		sdr104_no_ssc;		/* run SDR104 at 200 MHz flat */
+};
+
+static struct gl9755_host *gl9755_priv(struct sdhci_host *host)
+{
+	return sdhci_pci_priv(sdhci_priv(host));
+}
+
+static bool gl9755_at_ssc_clock(struct sdhci_host *host)
+{
+	return host->mmc->actual_clock == GL9755_SDR104_SSC_CLOCK;
+}
+
+static void gl9755_drop_ssc_clock(struct sdhci_host *host, const char *why)
+{
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+
+	if (gl9755->sdr104_no_ssc)
+		return;
+
+	gl9755->sdr104_no_ssc = true;
+	pr_warn("%s: %s at 205 MHz SSC, running SDR104 at 200 MHz without SSC\n",
+		mmc_hostname(host->mmc), why);
+}
+
 static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 {
 	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_host *gl9755 = sdhci_pci_priv(slot);
 	struct mmc_ios *ios = &host->mmc->ios;
 	struct pci_dev *pdev;
 	u16 clk;
@@ -811,8 +850,11 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 
 	clk = sdhci_calc_clk(host, clock, &host->mmc->actual_clock);
 	if (clock == 200000000 && ios->timing == MMC_TIMING_UHS_SDR104) {
-		host->mmc->actual_clock = 205000000;
-		gl9755_set_ssc_pll_205mhz(pdev);
+		/* Without the PLL setup the base clock gives 200 MHz flat */
+		if (!gl9755->sdr104_no_ssc) {
+			host->mmc->actual_clock = GL9755_SDR104_SSC_CLOCK;
+			gl9755_set_ssc_pll_205mhz(pdev);
+		}
 	} else if (clock == 100000000) {
 		gl9755_set_ssc_pll_100mhz(pdev);
 	} else if (clock == 50000000) {
@@ -820,6 +862,64 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 	}
 
 	sdhci_enable_clk(host, clk);
+}
+
+static int gl9755_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	int err;
+
+	/* Move off 205 MHz SSC before tuning if transfer errors asked for it */
+	if (gl9755_at_ssc_clock(host) && gl9755_priv(host)->sdr104_no_ssc)
+		sdhci_gl9755_set_clock(host, host->clock);
+
+	err = sdhci_execute_tuning(mmc, opcode);
+	if (err || !host->tuning_err || !gl9755_at_ssc_clock(host))
+		return err;
+
+	/*
+	 * Tuning failed at 205 MHz SSC (no sampling point, or the card did not
+	 * answer the tuning command) and sdhci fell back to a fixed sampling
+	 * clock, which such a card cannot work with: try 200 MHz.
+	 */
+	gl9755_drop_ssc_clock(host, "tuning failed");
+	sdhci_gl9755_set_clock(host, host->clock);
+
+	return sdhci_execute_tuning(mmc, opcode);
+}
+
+/* A CRC error or a timeout: what a clock the card cannot follow gives */
+static bool gl9755_clock_error(int err)
+{
+	return err == -EILSEQ || err == -ETIMEDOUT;
+}
+
+static void gl9755_request_done(struct sdhci_host *host,
+				struct mmc_request *mrq)
+{
+	struct gl9755_host *gl9755 = gl9755_priv(host);
+	struct mmc_data *data = mrq->data;
+
+	if (data && !mmc_op_tuning(mrq->cmd->opcode) &&
+	    gl9755_at_ssc_clock(host)) {
+		if (gl9755_clock_error(mrq->cmd->error) ||
+		    gl9755_clock_error(data->error) ||
+		    (mrq->sbc && gl9755_clock_error(mrq->sbc->error))) {
+			/*
+			 * The core re-tunes and retries after a CRC error. If
+			 * the next transfer fails too, have the next re-tune
+			 * (or card reset) move the card to 200 MHz.
+			 */
+			if (++gl9755->sdr104_ssc_errs >= GL9755_SDR104_SSC_MAX_ERRS) {
+				gl9755_drop_ssc_clock(host, "repeated transfer errors");
+				mmc_retune_needed(host->mmc);
+			}
+		} else if (!mrq->cmd->error && !data->error) {
+			gl9755->sdr104_ssc_errs = 0;
+		}
+	}
+
+	mmc_request_done(host->mmc, mrq);
 }
 
 static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
@@ -952,7 +1052,18 @@ static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool ena
 static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
+	struct gl9755_host *gl9755 = gl9755_priv(host);
 	u8 pwr = 0;
+
+	/*
+	 * Power off with no card attached: the card left, so the next one
+	 * starts at the default clock again. Power cycles of an attached card
+	 * (reset, suspend) keep what was learned about it.
+	 */
+	if (mode == MMC_POWER_OFF && !host->mmc->card) {
+		gl9755->sdr104_no_ssc = false;
+		gl9755->sdr104_ssc_errs = 0;
+	}
 
 	if (mode != MMC_POWER_OFF) {
 		pwr = sdhci_get_vdd_value(vdd);
@@ -1588,6 +1699,7 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
+	host->mmc_host_ops.execute_tuning = gl9755_execute_tuning;
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
 
@@ -1927,6 +2039,39 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 	return sdhci_pci_resume_host(chip);
 }
 
+static int gl9755_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct sdhci_host *host = slot->host;
+	u32 val;
+	int ret;
+
+	/*
+	 * A sleep that takes the reader's power resets its vendor configuration,
+	 * which the PCI core's state restore does not cover: set it up again as
+	 * at probe before the host resumes.
+	 */
+	gl9755_hw_setting(slot);
+	gl9755_vendor_init(host);
+
+	ret = sdhci_pci_gli_resume(chip);
+	if (ret)
+		return ret;
+
+	/*
+	 * After such a power cut the chip reports an empty slot, with the
+	 * card state stable, for most of a second. The detect the core runs
+	 * right after resume would take the card that sat in the slot for
+	 * removed. Wait for that card to show up again.
+	 */
+	if (host->mmc->card)
+		read_poll_timeout(sdhci_readl, val, val & SDHCI_CARD_PRESENT,
+				  10000, 1500000, false, host,
+				  SDHCI_PRESENT_STATE);
+
+	return 0;
+}
+
 static int gl9763e_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2033,6 +2178,7 @@ static const struct sdhci_ops sdhci_gl9755_ops = {
 	.read_b			= sdhci_gli_readb,
 	.set_clock		= sdhci_gl9755_set_clock,
 	.set_power		= gl9755_set_power,
+	.request_done		= gl9755_request_done,
 	.enable_dma		= sdhci_pci_enable_dma,
 	.set_bus_width		= sdhci_set_bus_width,
 	.reset			= sdhci_gl9755_reset,
@@ -2051,8 +2197,9 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.add_host	= sdhci_pci_uhs2_add_host,
 	.remove_host	= sdhci_pci_uhs2_remove_host,
 	.ops            = &sdhci_gl9755_ops,
+	.priv_size	= sizeof(struct gl9755_host),
 #ifdef CONFIG_PM_SLEEP
-	.resume         = sdhci_pci_gli_resume,
+	.resume         = gl9755_resume,
 #endif
 };
 

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The T6040/T6041 USB4 router CPUs' mailboxes (ADT acio-cpu0-2), shared by the M4 Pro and M4 Max:
+ * the same registers, interrupts and ATCn_CIO power domains on both. Included inside the SoC's
+ * root node (t6040.dtsi, t6041.dtsi).
+ */
+	/* ACIO 0 remains disabled until its host-router handoff is supported. */
+	usb4_0_mbox: mailbox@381108000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x81108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 934 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 935 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 936 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 937 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc0_cio>;
+		status = "disabled";
+	};
+
+	/* ACIO 1 remains disabled until its host-router handoff is supported. */
+	usb4_1_mbox: mailbox@389108000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x89108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 944 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 945 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 946 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 947 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc1_cio>;
+		status = "disabled";
+	};
+
+	/* ACIO 2 remains disabled until its host-router handoff is supported. */
+	usb4_2_mbox: mailbox@391108000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0x91108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 954 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 955 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 956 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 957 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_atc2_cio>;
+		status = "disabled";
+	};

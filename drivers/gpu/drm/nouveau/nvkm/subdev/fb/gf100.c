@@ -111,10 +111,15 @@ gf100_fb_new_(const struct nvkm_fb_func *func, struct nvkm_device *device,
 	      enum nvkm_subdev_type type, int inst, struct nvkm_fb **pfb)
 {
 	struct gf100_fb *fb;
+	int ret;
 
 	if (!(fb = kzalloc_obj(*fb)))
 		return -ENOMEM;
-	nvkm_fb_ctor(func, device, type, inst, &fb->base);
+	ret = nvkm_fb_ctor(func, device, type, inst, &fb->base);
+	if (ret) {
+		kfree(fb);
+		return ret;
+	}
 	*pfb = &fb->base;
 
 	return 0;

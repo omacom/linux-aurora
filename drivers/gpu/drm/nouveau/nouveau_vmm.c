@@ -97,8 +97,8 @@ nouveau_vma_new(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm,
 	list_add_tail(&vma->head, &nvbo->vma_list);
 
 	if (nvbo->bo.resource->mem_type != TTM_PL_SYSTEM &&
-	    mem->mem.page == nvbo->page) {
-		ret = nvif_vmm_get(&vmm->vmm, LAZY, false, mem->mem.page, 0,
+	    nouveau_mem_vmm_page(mem, &vmm->vmm) == nvbo->page) {
+		ret = nvif_vmm_get(&vmm->vmm, LAZY, false, nvbo->page, 0,
 				   mem->mem.size, &tmp);
 		if (ret)
 			goto done;
@@ -106,7 +106,7 @@ nouveau_vma_new(struct nouveau_bo *nvbo, struct nouveau_vmm *vmm,
 		vma->addr = tmp.addr;
 		ret = nouveau_vma_map(vma, mem);
 	} else {
-		ret = nvif_vmm_get(&vmm->vmm, PTES, false, mem->mem.page, 0,
+		ret = nvif_vmm_get(&vmm->vmm, PTES, false, nvbo->page, 0,
 				   mem->mem.size, &tmp);
 		if (ret)
 			goto done;

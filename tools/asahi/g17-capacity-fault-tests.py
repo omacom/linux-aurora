@@ -31,7 +31,8 @@ def fixture():
     methods = '\n'.join(item(source, sig) for sig in [
         'fn witness_stamp(', 'pub(crate) fn release_owner(', 'pub(crate) fn reusable(',
         'pub(crate) fn recycle_quarantined_idle(', 'pub(crate) fn recycle_killed(',
-        'fn recycle_settled(', 'fn release_witnessed_inner(', 'pub(crate) fn share_idle(', 'pub(crate) fn shareable(', 'pub(crate) fn can_rearm(', 'pub(crate) fn recycled_pending('])
+        'fn recycle_settled(', 'fn release_witnessed_inner(', 'pub(crate) fn note_pending_failed(',
+        'fn clear_owner(', 'pub(crate) fn share_idle(', 'pub(crate) fn shareable(', 'pub(crate) fn can_rearm(', 'pub(crate) fn recycled_pending('])
     exit_source = (ROOT / 'queue/compute/exit.rs').read_text()
     methods += '\n' + (item(exit_source, 'pub(crate) fn settle_exit(').replace('super::Previous', 'Previous')
                         .replace('crate::g17::qos::Owner', 'qos::Owner').replace('super::retirement::', 'retirement::'))
@@ -43,7 +44,7 @@ def fixture():
     proof += '\n' + item(retirement, 'pub(crate) fn unexecuted(')
     return r'''
 #![allow(dead_code)]
-use std::sync::{Arc, atomic::{AtomicUsize, AtomicU32, Ordering}};
+use std::sync::{Arc, atomic::{AtomicI32, AtomicUsize, AtomicU32, Ordering}};
 type Error = i32;
 type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
@@ -52,6 +53,17 @@ const EINVAL: Error = -22;
 const ENODATA: Error = -61;
 const ECANCELED: Error = -125;
 fn now_ns() -> u64 { 123 }
+/// A completion fence: 0 until it signals, then 1 or a negative error.
+#[derive(Clone)] struct CompletionFence(Arc<AtomicI32>);
+mod g17 { pub(crate) mod job {
+    pub(crate) fn fence_status(fence: &crate::CompletionFence) -> i32 { fence.0.load(std::sync::atomic::Ordering::SeqCst) }
+} }
+struct Gfp;
+const GFP_KERNEL: Gfp = Gfp;
+struct KVec<T>(Vec<T>);
+impl<T> KVec<T> { fn push(&mut self, value: T, _: Gfp) -> Result { self.0.push(value); Ok(()) } }
+impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
 struct Context { id: u64, live: Arc<AtomicUsize>, killed: AtomicU32 }
 impl Context {
     fn note_compute_binding(&self, _: bool) {}
@@ -87,14 +99,20 @@ struct Exit { phase: Phase }
 impl Exit { fn released(&self) -> bool { self.phase == Phase::Released } }
 struct State { killed: u32 }
 impl State { fn read(context: &Context) -> Result<Self> { Ok(Self { killed: context.killed.load(Ordering::SeqCst) }) } }
-struct Completion;
+struct Completion { fence: CompletionFence }
 impl Completion {
+    fn fence(&self) -> CompletionFence { self.fence.clone() }
     fn has_firmware_consumer(&self) -> bool { false }
     fn compute_words(&self) -> Result<[u32; 2]> { Ok([0, 0]) }
     fn replay_witness_words(&self) -> Option<[u32; 2]> { Some([0, 0]) }
     fn signalled(&self) -> bool { false }
 }
-struct Packet { completion: Arc<Completion> }
+struct Order { sequence: u64 }
+struct Packet { completion: Arc<Completion>, order: Order }
+fn command(sequence: u64) -> Arc<Packet> {
+    Arc::new(Packet { completion: Arc::new(Completion { fence: CompletionFence(Arc::new(AtomicI32::new(0))) }),
+        order: Order { sequence } })
+}
 struct Active { packet: Arc<Packet>, ticket: Option<Ticket>, observed: Option<Observation>, qos_pending: bool, stamps_owed: bool }
 struct Fifo<T> { entries: Vec<T>, len: usize }
 impl<T> Fifo<T> {
@@ -121,9 +139,11 @@ struct Queue {
     config_cache: Option<()>, source_hint: ReaderHint, source_readers: AtomicU32, claims: u32, fault_stamp: Option<u32>,
     configuration: Option<()>, retained_owner: Option<()>, timed_out_at: u64,
     m5_install: Option<()>, published_config: Option<()>, outer_started: u32, ordinal: u64,
-    channel_error: bool,
+    channel_error: bool, heavy_run: u8, pending_failed: KVec<(u64, CompletionFence)>,
 }
 impl Queue {
+    // No context of these cases has a kill pending (`Queue::kill_unfinished`).
+    fn kill_unfinished(&self) -> bool { false }
     fn valid_ticket(&self, _: &Active, _: &Ticket) -> Result { Ok(()) }
     fn qos_owner(&self) -> u64 { 1 }
     fn context(&self) -> Option<&Arc<Context>> { self.binding.as_ref().map(|binding| &binding.context) }
@@ -132,12 +152,6 @@ impl Queue {
             if let Some(binding) = &self.binding { binding.context.note_compute_binding(false); }
             self.binding_noted = false;
         }
-    }
-    fn clear_owner(&mut self, stamp_released_at: bool) {
-        self.clear_binding_note();
-        self.owner = None;
-        self.channel_index = 0;
-        if stamp_released_at { self.released_at = now_ns(); }
     }
 ''' + methods + r'''
 }
@@ -155,7 +169,7 @@ fn idle(live: &Arc<AtomicUsize>) -> Queue {
         retire_pending: false, retirement_proved: false, replay_retirement: false,
         replay_error: None, replay_prepared: false, submitted: 0, kick: Kick,
         fault_stamp: None, config_cache: None, source_hint: ReaderHint { possible: false }, source_readers: AtomicU32::new(0), claims: 0,
-        configuration: None, retained_owner: None, timed_out_at: 0,
+        configuration: None, retained_owner: None, timed_out_at: 0, heavy_run: 0, pending_failed: KVec(vec![]),
         m5_install: None, published_config: None, outer_started: 0, ordinal: 0,
     }
 }
@@ -163,7 +177,7 @@ fn fault(live: &Arc<AtomicUsize>) -> Queue {
     let mut queue = idle(live);
     let old = Context::new(1, live);
     queue.previous = Some(Previous { binding: Some(Binding { context: old.clone() }), context: old, publication: Some((11, 3)), moved: false });
-    queue.active.push(Active { packet: Arc::new(Packet { completion: Arc::new(Completion) }),
+    queue.active.push(Active { packet: command(7),
         ticket: Some(Ticket { owner: 2, item_count: 1280, descriptor: 0x1000, item_producer: 4, kick: 7 }), observed: None, qos_pending: true, stamps_owed: false }).unwrap();
     queue.quarantined = true;
     queue.awaiting_witness = true;
@@ -284,6 +298,31 @@ fn main() {
         drop(queue);
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }
+    // Spared work whose replay is refused fails with ENODATA. Its command stays noted, so that no
+    // consumer overtakes it, until that fence signals: the next failure, or a new owner, drops it.
+    let mut queue = fault(&live);
+    queue.spared_deferred = true;
+    let mut queued = Vec::new();
+    assert_eq!(queue.release_witnessed_inner(0, true, |_| Ok(()), &mut |_| Err(EBUSY)), Err(EBUSY));
+    assert_eq!(queue.active.len, 1);
+    queue.pending_failed.clear(); // Noted by the refused attempt, which stays retained.
+    queue.release_witnessed_inner(0, true, |_| Ok(()), &mut |event| { queued.push(event); Ok(()) }).unwrap();
+    assert!(matches!(queued.pop(), Some(Deferred::Retired(_, Err(ENODATA)))));
+    assert_eq!((queue.active.len, queue.replays.len), (0, 0));
+    let pending = |queue: &Queue| queue.pending_failed.iter().map(|(sequence, _)| *sequence).collect::<Vec<_>>();
+    assert_eq!(pending(&queue), vec![7], "a spared failure is noted until its fence signals");
+    queue.pending_failed[0].1.0.store(ENODATA, Ordering::SeqCst);
+    let second = command(8);
+    queue.note_pending_failed(&second);
+    assert_eq!(pending(&queue), vec![8], "a signalled failure is dropped");
+    queue.note_pending_failed(&command(9));
+    assert_eq!(pending(&queue), vec![8, 9]);
+    queue.clear_owner(true);
+    assert_eq!(pending(&queue), Vec::<u64>::new(), "a new owner has no pending failures");
+    assert_eq!(Arc::strong_count(&second), 1, "the note keeps the fence, not the packet");
+    drop(queue);
+    drop(queued);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
     let mut queue = idle(&live);
     let old = Context::new(1, &live);
     queue.previous = Some(Previous { binding: Some(Binding { context: old.clone() }), context: old, publication: None, moved: false });
@@ -315,11 +354,15 @@ def main():
                 ('missing-idle-close', source.replace(idle_fix, ''), False),
                 ('missing-fault-release', source.replace(fault_fix, '', 1), False),
                 ('missing-kill-release', source.replace('Previous::retire_witnessed(&mut self.previous);\n        self.exit', 'self.exit'), False),
+                ('spared-failure-unnoted', source.replace('self.note_pending_failed(&packet);', ''), False),
+                ('signalled-failure-kept', source.replace('if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {', 'if false {'), False),
+                ('owner-keeps-failures', source.replace('        self.pending_failed.clear();\n        if stamp', '        if stamp'), False),
                 ('missing-reclaim-wake', source.replace('self.queue_events();', ''), False),
                 ('share-before-retirement', mutate(r'(&&\s*self\.owner\.is_some\(\))\s*&&\s*self\.retirement_ready', r'\1'), False),
                 ('share-during-kill', mutate(r'&&\s*self\.exit\.is_none\(\)\s*(?=&&\s*self\.active\.len)', ''), False)]
     with tempfile.TemporaryDirectory(prefix='g17-capacity-') as tmp:
         for name, rust, passes in controls:
+            assert passes or rust != source, f'vacuous control: {name}'
             path = Path(tmp) / (name + '.rs')
             binary = Path(tmp) / name
             path.write_text(rust)

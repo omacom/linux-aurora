@@ -25,7 +25,8 @@ impl Status {fn get(&self)->i32{0}}
 impl Completion {fn status(&self)->Status{Status} fn fail_unpublished(&self,_:i32){} fn scheduler_fence(&self)->Fence{0}}
 impl Packet {fn is_published(&self)->bool{false} fn engine(&self)->Engine{Engine::Compute}}
 struct DeferredBatch;
-impl DeferredBatch {fn finish(&mut self){}}
+type PublicationBatch<'a> = DeferredBatch;
+impl DeferredBatch {fn finish_batch(&mut self){}}
 mod job {pub trait Backend{fn fail_vm(&self,error:i32);}}
 struct Backend {q:std::cell::RefCell<Queue>,owner:u64,context:Arc<Context>}
 impl job::Backend for Backend {fn fail_vm(&self,_:i32){panic!("nonfatal first submit must leave logical owner open")}}
@@ -50,7 +51,7 @@ fn main(){
    }
    channels.push(Backend{q:std::cell::RefCell::new(q),owner,context});
   }
-  let packet=Arc::new(Packet{completion:Arc::new(Completion)});
+  let packet=command(1);
   for b in &channels {
    assert_eq!(b.finish_publication(&packet,Err(ENOMEM),&mut DeferredBatch),Err(ENOMEM));
    let q=b.q.borrow();assert!(q.reusable(),"failed open-owner first submit must return channel");
@@ -64,8 +65,8 @@ fn main(){
   match guard {
    0=>q.unpublished_binding=false,
    1=>q.exit=Some(Exit{phase:Phase::Acknowledged}),
-   2=>q.active.push(Active{packet:Arc::new(Packet{completion:Arc::new(Completion)}),ticket:None,observed:None,qos_pending:false,stamps_owed:false}).unwrap(),
-   3=>q.replays.push(Arc::new(Packet{completion:Arc::new(Completion)})).unwrap(),
+   2=>q.active.push(Active{packet:command(1),ticket:None,observed:None,qos_pending:false,stamps_owed:false}).unwrap(),
+   3=>q.replays.push(command(1)).unwrap(),
    4=>q.growing=true,
    5=>q.quarantined=true,
    6=>q.awaiting_witness=true,

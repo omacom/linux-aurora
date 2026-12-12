@@ -85,6 +85,79 @@ pub(crate) struct G18ComputePlan {
 }
 
 impl G18ComputePlan {
+    /// Whether a pool sized to `self` satisfies `other` without replacement.
+    /// Every backing, launch-pair, chunk-counter, and reserved-SMA dimension
+    /// must be at least as large as `other`.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        self.ideal.block_count >= other.ideal.block_count
+            && self.ideal.bytes >= other.ideal.bytes
+            && self.ideal.register_pair[0] >= other.ideal.register_pair[0]
+            && self.ideal.register_pair[1] >= other.ideal.register_pair[1]
+            && self.ideal.chunk_counters[0] >= other.ideal.chunk_counters[0]
+            && self.ideal.chunk_counters[1] >= other.ideal.chunk_counters[1]
+            && self.ideal.chunks_per_usc >= other.ideal.chunks_per_usc
+            && self.sma_units >= other.sma_units
+    }
+
+    /// Monotonic high-water-mark union of two compute plans. Never shrinks any
+    /// dimension, and rounds `chunks_per_usc`/`bytes`/`block_count` up so pool
+    /// backing continues to cover the combined `chunk_counters[1] + sma_units +
+    /// header`. Returns `None` if the combined plan exceeds
+    /// `G18_COMPUTE_MAX_BYTES`.
+    pub(crate) fn union(&self, other: &Self) -> Option<Self> {
+        let sma_units = self.sma_units.max(other.sma_units);
+        Some(Self {
+            ideal: Self::union_allocation(self.ideal, other.ideal, sma_units)?,
+            minimum: Self::union_allocation(self.minimum, other.minimum, sma_units)?,
+            sma_units,
+        })
+    }
+
+    fn union_allocation(
+        a: G18ComputeAllocation,
+        b: G18ComputeAllocation,
+        sma_units: u32,
+    ) -> Option<G18ComputeAllocation> {
+        let register_pair = [
+            a.register_pair[0].max(b.register_pair[0]),
+            a.register_pair[1].max(b.register_pair[1]),
+        ];
+        let chunk_counters = [
+            a.chunk_counters[0].max(b.chunk_counters[0]),
+            a.chunk_counters[1].max(b.chunk_counters[1]),
+        ];
+        let combined_chunks = u64::from(chunk_counters[1])
+            .checked_add(u64::from(sma_units))?
+            .checked_add(u64::from(register_pair[1]))?
+            .checked_add(3 + 63)?
+            & !63;
+        let chunks = u64::from(a.chunks_per_usc.max(b.chunks_per_usc)).max(combined_chunks);
+        if chunks > CHUNKS_PER_USC {
+            return None;
+        }
+        let min_bytes = chunks
+            .checked_mul(USCS * 1024)?
+            .checked_add(G18_COMPUTE_BLOCK_BYTES - 1)?
+            & !(G18_COMPUTE_BLOCK_BYTES - 1);
+        let max_blocks = a.block_count.max(b.block_count);
+        let bytes = min_bytes
+            .max(a.bytes)
+            .max(b.bytes)
+            .max(u64::from(max_blocks).checked_mul(G18_COMPUTE_BLOCK_BYTES)?);
+        if bytes == 0 || bytes > G18_COMPUTE_MAX_BYTES || bytes % G18_COMPUTE_BLOCK_BYTES != 0 {
+            return None;
+        }
+        let block_count = u32::try_from(bytes / G18_COMPUTE_BLOCK_BYTES).ok()?;
+        G18ComputeDirectory::for_blocks(block_count)?;
+        Some(G18ComputeAllocation {
+            bytes,
+            block_count,
+            register_pair,
+            chunk_counters,
+            chunks_per_usc: u32::try_from(chunks).ok()?,
+        })
+    }
+
     /// Serialize the ideal plan only after its backing and aliases are owned.
     /// Ownership, address-space validity and retirement are enforced by the
     /// pool owner, not this arithmetic helper. The initial hardware slot is

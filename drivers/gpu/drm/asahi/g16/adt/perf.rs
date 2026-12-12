@@ -20,6 +20,8 @@ pub(crate) enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Source {
     pub(crate) count: usize,
+    /// Voltage tables of `count` states each. Only the first is decoded.
+    pub(crate) tables: usize,
     pub(crate) frequency_mhz: [u32; MAX_STATES],
     pub(crate) core_mv: [u32; MAX_STATES],
     pub(crate) sram_frequency_mhz: [u32; MAX_STATES],
@@ -42,8 +44,8 @@ pub(crate) struct Source {
     /// `/arm-io/pmgr/clpc` `cpu-lowpeak-limiter-kp`: low-peak power limiter proportional gain
     /// in Q16.16 fixed point, where the tree has it.
     pub(crate) lowpeak_limiter_kp_q16: Option<u32>,
-    /// `/arm-io/gfx-asc/iop-gfx-nub` `coredump-copy-buffer`: size in bytes of the host crash
-    /// copy buffer, where the tree has it.
+    /// `/arm-io/gfx-asc/iop-gfx-nub` (`iop-gfx-nub0` where the tree numbers it)
+    /// `coredump-copy-buffer`: size in bytes of the host crash copy buffer, where the tree has it.
     pub(crate) coredump_copy_size: Option<u32>,
 }
 
@@ -175,8 +177,9 @@ fn decode_record(data: &[u8], state: usize) -> Result<(u32, u32), Error> {
 }
 
 /// Copying and physical reservation admission are the caller's responsibility. No reference to
-/// `data` escapes. Padding after the root is permitted because phram exports whole pages.
-pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8]) -> Result<Source, Error> {
+/// `data` escapes. Padding after the root is permitted because phram exports whole pages. The tree
+/// must have exactly `tables` voltage tables.
+pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8], tables: usize) -> Result<Source, Error> {
     if data.is_empty() || data.len() > 0x20_0000 {
         return Err(Error::Malformed);
     }
@@ -194,14 +197,14 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8]) -> Result<Source, Error>
     }
     let count = tree.cell(sgx, b"perf-state-count")? as usize;
     if !(2..=MAX_STATES).contains(&count)
-        || tree.cell(sgx, b"perf-state-table-count")? != 1
+        || tree.cell(sgx, b"perf-state-table-count")? as usize != tables
         || tree.cell(sgx, b"gpu-num-perf-states")? != count as u32 - 1
     {
         return Err(Error::Shape);
     }
     let core = tree.property(sgx, b"perf-states")?;
     let sram = tree.property(sgx, b"perf-states-sram")?;
-    if core.len() != count * 8 || sram.len() != count * 8 {
+    if core.len() != count * tables * 8 || sram.len() != count * tables * 8 {
         return Err(Error::Shape);
     }
     let power_sample_clks = tree.opt_nonzero_cell(sgx, b"gpu-pwr-sample-period-aic-clks")?;
@@ -230,8 +233,12 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8]) -> Result<Source, Error>
     } else {
         (None, None, None, None)
     };
+    let nub = |asc| match tree.child(asc, b"iop-gfx-nub") {
+        Err(Error::Missing) => tree.child(asc, b"iop-gfx-nub0"),
+        found => found,
+    };
     let coredump_copy_size = match tree.child(armio, b"gfx-asc") {
-        Ok(asc) => match tree.child(asc, b"iop-gfx-nub") {
+        Ok(asc) => match nub(asc) {
             Ok(nub) => match tree.opt_nonzero_cell(nub, b"coredump-copy-buffer")? {
                 Some(bytes) if bytes & 0xfff != 0 || bytes > 0x10_0000 => {
                     return Err(Error::Range);
@@ -246,6 +253,7 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8]) -> Result<Source, Error>
     };
     let mut source = Source {
         count,
+        tables,
         frequency_mhz: [0; MAX_STATES],
         core_mv: [0; MAX_STATES],
         sram_frequency_mhz: [0; MAX_STATES],

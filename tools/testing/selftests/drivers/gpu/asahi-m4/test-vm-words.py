@@ -97,7 +97,7 @@ impl Uat{
 }
 struct Table{uat:Rc<Uat>,rolled_back:Cell<bool>,busy:bool}
 impl Table{
-    fn prepare_map(&mut self,_r:Range<u64>)->Result{assert!(!self.uat.held.get(),"allocation under PPL");Ok(())}
+    fn prepare_driver_map(&mut self,_r:Range<u64>)->Result{assert!(!self.uat.held.get(),"allocation under PPL");Ok(())}
     fn discard_partial_map(&mut self,_r:Range<u64>)->Result{assert!(self.uat.held.get(),"rollback outside PPL");self.rolled_back.set(true);Ok(())}
     // Another mapping's live leaves in the range refuse the map before any store.
     fn ensure_unmapped(&mut self,_r:Range<u64>)->Result{assert!(self.uat.held.get(),"live-leaf check outside PPL");if self.busy{Err(EBUSY)}else{Ok(())}}

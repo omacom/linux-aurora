@@ -17,7 +17,13 @@ root = Path(__file__).resolve().parents[2]
 source = (root / "drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c").read_text()
 actual = "\n".join(
     function(source, name)
-    for name in ("brcmf_pcie_sleep_finish", "brcmf_pcie_pm_enter_D3")
+    for name in (
+        "brcmf_pcie_unblock_reset",
+        "brcmf_pcie_sleep_finish",
+        "brcmf_pcie_pm_enter_D3",
+        "brcmf_pcie_pm_complete",
+        "brcmf_pcie_pm_post_suspend_cb",
+    )
 )
 fixture = Path(__file__).with_suffix(".c").read_text()
 variants = {
@@ -36,6 +42,9 @@ variants = {
     ),
     "dropped-sleep-reset": actual.replace(
         "if (READ_ONCE(devinfo->reset_wanted))", "if (false)"
+    ),
+    "stuck-dark-hot-resume-reset": actual.replace(
+        "else if (!apple_radio_sleep_owned(dev))", "else if (false)"
     ),
 }
 with tempfile.TemporaryDirectory(prefix="brcmf-sleep-lifetime-") as tmp:

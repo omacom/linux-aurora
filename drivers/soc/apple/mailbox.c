@@ -34,13 +34,18 @@
 #include <linux/soc/apple/mailbox.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
-#include <linux/workqueue.h>
 #include <uapi/linux/sched/types.h>
 
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
 
 #define APPLE_ASC_MBOX_A2I_CONTROL 0x110
+/*
+ * The co-processor's inbox enable. The J314s (T6000) ADT gives SEP's ASC v4
+ * mailbox inbox-ctrl-offset 0x8110 (A2I_CONTROL of the block at 0x8000) with
+ * inbox-ctrl-enable-mask 0x1. Not known for the other layouts.
+ */
+#define APPLE_ASC_MBOX_A2I_CONTROL_ENABLE BIT(0)
 #define APPLE_ASC_MBOX_A2I_SEND0 0x800
 #define APPLE_ASC_MBOX_A2I_SEND1 0x808
 #define APPLE_ASC_MBOX_A2I_RECV0 0x810
@@ -87,15 +92,10 @@
  * (implicit services 81/82 at 0x303a15100/0x303a15200: state +0x80, ack
  * +0xbc). The provider never writes PSD registers.
  *
- * Receive side. ASCWrap v8 has no mailbox-level interrupt control, so
- * has_irq_controls is false and a level interrupt can only be masked at the
- * AIC. By default the provider therefore never enables either GPU mailbox
- * interrupt: apple_mbox_start() starts a one-jiffy receive poller, and a
- * full TX FIFO is waited out by sleeping polls. Only ascwrap_v8_rx_irq=1
- * uses the recv-not-empty line; even then a line that keeps firing with
- * nothing to read is disabled and receive falls back to the poller. Every
- * post-office receive poll is preceded by the same PSD check as the wrapper
- * accesses.
+ * ASCWrap v8 has no mailbox-level interrupt control (has_irq_controls is
+ * false): like the other ASC mailboxes, its level interrupts are masked at
+ * the AIC. Every post-office receive is preceded by the same PSD check as
+ * the wrapper accesses.
  */
 #define APPLE_ASCWRAP_V8_WRAPPER_SIZE 0x74000
 #define APPLE_ASCWRAP_V8_IOP_VBAR_SIZE 0x8
@@ -111,10 +111,6 @@
 #define APPLE_T8152_GPU_ASC_PSD_ACTIVE 2
 /* apple_mbox_ascwrap_v6_lifecycle.missing bit: CPU control not enabled. */
 #define APPLE_ASCWRAP_V8_MISSING_CPU_CONTROL_APPROVAL BIT(0)
-/* Receive poll period (poll-only mode, or after the storm guard tripped). */
-#define APPLE_ASCWRAP_V8_RX_POLL_JIFFIES 1
-/* Consecutive recv interrupts that drained nothing before the line is cut. */
-#define APPLE_ASCWRAP_V8_RX_STORM_LIMIT 1000
 
 #define APPLE_T8152_GFX_WRAPPER_BASE 0x582600000ULL
 #define APPLE_T8152_GFX_IOP_VBAR_BASE 0x582050000ULL
@@ -126,25 +122,17 @@
 #define APPLE_T8152_GFX1_PSD_BASE 0x303a15200ULL
 
 /*
- * Starting or stopping the ASC CPU of a T8152 GPU wrapper changes the GPU's
- * state and is not qualified as a default. Every v8 CPU start/stop request
- * is refused (-EPERM) unless this is set; lifecycle reads are always allowed.
+ * Allow starting or stopping the ASC CPU of a T8152 GPU wrapper by default
+ * once the loader has enabled the GFX/GFX1 mailbox nodes; the provider still
+ * verifies the role's PSD block is powered before touching wrapper MMIO.
+ * Set ascwrap_v8_cpu_control=0 to refuse v8 CPU start/stop writes (-EPERM);
+ * lifecycle reads are always allowed.
  */
-static bool ascwrap_v8_cpu_control;
+static bool ascwrap_v8_cpu_control = true;
 module_param(ascwrap_v8_cpu_control, bool, 0444);
 MODULE_PARM_DESC(ascwrap_v8_cpu_control,
-		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: refuse)");
+		 "Allow T8152 GPU ASCWrap v8 CPU start/stop writes (default: allow)");
 
-/*
- * The GFX/GFX1 interrupt assignment has not been observed on hardware, and a
- * wrongly wired level line would storm with interrupts that the handler
- * cannot mask. The default services receive by polling and never enables a
- * GPU mailbox interrupt.
- */
-static bool ascwrap_v8_rx_irq;
-module_param(ascwrap_v8_rx_irq, bool, 0444);
-MODULE_PARM_DESC(ascwrap_v8_rx_irq,
-		 "Service T8152 GPU ASCWrap v8 receive with the recv-not-empty interrupt (default: poll, no GPU mailbox interrupt is enabled)");
 /* Physical T6050 GPU windows, shared by J775D and J716c. */
 #define APPLE_J775D_GFX_WRAPPER_BASE 0x2302600000ULL
 #define APPLE_J775D_GFX_IOP_VBAR_BASE 0x2302050000ULL
@@ -236,6 +224,8 @@ struct apple_mbox_hw {
 	unsigned int control_empty;
 
 	unsigned int a2i_control;
+	/* The inbox enable bit in a2i_control where it is known, else 0. */
+	unsigned int a2i_enable;
 	unsigned int a2i_send0;
 	unsigned int a2i_send1;
 
@@ -259,26 +249,13 @@ struct apple_mbox_priv {
 	struct apple_mbox mbox;
 	/* ASCWrap v8 only: the provider's PMGR2 PSD service block (read-only). */
 	void __iomem *psd_regs;
-	/* ASCWrap v8 only: receive by polling; fixed at probe. */
-	bool rx_poll_only;
-	/* rx_lock: recv interrupt enabled and not yet disabled again. */
-	bool rx_irq_live;
-	/* rx_lock: consecutive recv interrupts that drained nothing. */
-	unsigned int rx_irq_empty_run;
 	/* rx_lock: an unpowered-PSD receive skip was logged this activation. */
 	bool rx_psd_skip_logged;
-	struct delayed_work rx_poll_work;
 };
 
 static struct apple_mbox_priv *apple_mbox_to_priv(struct apple_mbox *mbox)
 {
 	return container_of(mbox, struct apple_mbox_priv, mbox);
-}
-
-/* Only providers allocated by apple_mbox_probe() have a receive poller. */
-static bool apple_mbox_has_rx_poller(const struct apple_mbox *mbox)
-{
-	return mbox->hw->is_ascwrap_v8;
 }
 
 /* Both ASCWrap generations share the consumer lifecycle API below. */
@@ -649,6 +626,41 @@ static struct apple_mbox_msg apple_mbox_read_msg(struct apple_mbox *mbox)
 	return msg;
 }
 
+static bool apple_mbox_pop_fifo(struct apple_mbox *mbox,
+				struct apple_mbox_msg *msg)
+{
+	u32 mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+
+	if (apple_mbox_rx_empty(mbox, mbox_ctrl))
+		return false;
+
+	*msg = apple_mbox_read_msg(mbox);
+	return true;
+}
+
+static bool apple_mbox_pop_hw_locked(struct apple_mbox *mbox,
+				     struct apple_mbox_msg *msg)
+{
+	if (mbox->rx_deferred_valid) {
+		*msg = mbox->rx_deferred;
+		mbox->rx_deferred_valid = false;
+		return true;
+	}
+	return apple_mbox_pop_fifo(mbox, msg);
+}
+
+/*
+ * Ordinary non-threaded mailboxes without mailbox-level IRQ controls
+ * (including ASC v4) never register apple_mbox_recv_hardirq() and never
+ * populate rx_deferred_valid. Every RX reader, poller, callback swap, and
+ * teardown already holds rx_lock, so per-pop rx_hw_lock pairs are redundant.
+ */
+static bool apple_mbox_rx_uses_outer_lock(const struct apple_mbox *mbox)
+{
+	return !mbox->rx_threaded && !apple_mbox_is_g17(mbox) &&
+	       !mbox->hw->has_irq_controls;
+}
+
 /* Opt-in primitives: do not inherit the normal sender/poller's wait budgets. */
 int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg)
 {
@@ -688,15 +700,19 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 		ret = -ENODEV;
 	else if (mbox->hw->is_ascwrap_v8)
 		ret = -EOPNOTSUPP;
-	else {
-		if (!apple_mbox_rx_empty(mbox,
-		    readl_relaxed(mbox->regs + mbox->hw->i2a_control))) {
-			*msg = apple_mbox_read_msg(mbox);
+	else if (apple_mbox_rx_uses_outer_lock(mbox)) {
+		if (apple_mbox_pop_fifo(mbox, msg))
 			ret = 1;
-		}
+	} else {
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		if (apple_mbox_pop_hw_locked(mbox, msg))
+			ret = 1;
 		if (mbox->hw->has_irq_controls)
 			writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 				       mbox->regs + mbox->hw->irq_ack);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 	return ret;
@@ -735,23 +751,6 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 			return -ETIMEDOUT;
 		}
 		remaining = deadline - now;
-		if (!atomic && apple_mbox_has_rx_poller(mbox) &&
-		    apple_mbox_to_priv(mbox)->rx_poll_only) {
-			/*
-			 * Poll-only v8: never enable the send-empty line.
-			 * Sleep-poll the TX status, touching MMIO only under
-			 * tx_lock so that removal cannot unmap it underneath.
-			 */
-			spin_unlock_irqrestore(&mbox->tx_lock, flags);
-			usleep_range(100, 200);
-			spin_lock_irqsave(&mbox->tx_lock, flags);
-			if (unlikely(READ_ONCE(mbox->removing))) {
-				spin_unlock_irqrestore(&mbox->tx_lock, flags);
-				return -ENODEV;
-			}
-			mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
-			continue;
-		}
 		if (apple_mbox_is_g17(mbox) && !atomic && mbox->irq_send_empty < 0) {
 			/* The GPU has no send-empty IRQ. Do not busy wait with IRQs
 			 * off while dead firmware keeps its FIFO full. Recheck both
@@ -864,8 +863,10 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 {
 	struct apple_mbox_msg msg;
 	int ret = 0;
-	u32 mbox_ctrl;
 	u32 budget = apple_mbox_is_g17(mbox) ? APPLE_G17_MBOX_RX_BUDGET : U32_MAX;
+	bool outer_only = apple_mbox_rx_uses_outer_lock(mbox);
+
+	lockdep_assert_held(&mbox->rx_lock);
 
 	/* A stopped receiver may still have firmware traffic in its FIFO. */
 	if (!mbox->rx)
@@ -879,20 +880,31 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 		if (ret) {
 			if (!priv->rx_psd_skip_logged)
 				dev_info(mbox->dev,
-					 "ASCWrap v8 PSD state=%#x ack=%#x is not powered; receive poll skipped\n",
+					 "ASCWrap v8 PSD state=%#x ack=%#x is not powered; receive skipped\n",
 					 state, ack);
 			priv->rx_psd_skip_logged = true;
 			return ret;
 		}
 	}
-	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	if (outer_only) {
+		while (budget-- && apple_mbox_pop_fifo(mbox, &msg)) {
+			mbox->rx(mbox, msg, mbox->cookie);
+			ret++;
+		}
+		return ret;
+	}
+	while (budget--) {
+		unsigned long hw_flags;
+		bool got;
 
-	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
-		msg = apple_mbox_read_msg(mbox);
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		got = apple_mbox_pop_hw_locked(mbox, &msg);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+		if (!got)
+			break;
 
 		mbox->rx(mbox, msg, mbox->cookie);
 		ret++;
-		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	}
 
 	/*
@@ -904,17 +916,21 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 	 * ack since it's level triggered.
 	 */
 	if (mbox->hw->has_irq_controls) {
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 
 	return ret;
 }
 
 /*
- * Threaded receive handler only (woken on G17 budget saturation): apply the
- * consumer's minimum utilization to this thread so flood throttling does not
- * leave schedutil raising its CPU cluster to the top RT default frequency.
+ * Threaded receive handler only: apply the consumer's minimum utilization to
+ * this thread. As an RT thread it otherwise runs with the RT default, which
+ * makes schedutil raise its CPU cluster to the top frequency on every message.
  */
 static void apple_mbox_apply_rx_util_min(struct apple_mbox *mbox)
 {
@@ -935,7 +951,7 @@ static void apple_mbox_apply_rx_util_min(struct apple_mbox *mbox)
 
 int apple_mbox_set_rx_util_min(struct apple_mbox *mbox, int util_min)
 {
-	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || !apple_mbox_is_g17(mbox))
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || !mbox->rx_threaded)
 		return -EOPNOTSUPP;
 	if (util_min < -1 || util_min > SCHED_CAPACITY_SCALE)
 		return -EINVAL;
@@ -944,30 +960,60 @@ int apple_mbox_set_rx_util_min(struct apple_mbox *mbox, int util_min)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_rx_util_min);
 
-/*
- * ASCWrap v8 storm guard, rx_lock held. The handler cannot mask the line at
- * the mailbox (no irq controls), so a line that keeps firing with nothing to
- * read (for example a send-empty line wired as recv-not-empty) would lock up
- * the CPU while always returning IRQ_HANDLED. Cut it at the AIC and poll.
- */
-static void apple_mbox_v8_rx_irq_guard(struct apple_mbox *mbox, int drained)
+static irqreturn_t apple_mbox_recv_hardirq(int irq, void *data)
 {
-	struct apple_mbox_priv *priv = apple_mbox_to_priv(mbox);
+	struct apple_mbox *mbox = data;
+	struct apple_mbox_msg msg;
+	unsigned long flags;
+	u32 mbox_ctrl;
+	u32 budget = APPLE_G17_MBOX_RX_BUDGET;
+	int consumed = 0;
+	bool need_thread = false;
 
-	if (drained > 0) {
-		priv->rx_irq_empty_run = 0;
-		return;
+	if (READ_ONCE(mbox->rx_util_min) != mbox->rx_util_min_applied)
+		return IRQ_WAKE_THREAD;
+
+	raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+	if (unlikely(READ_ONCE(mbox->removing)) || !mbox->rx_fast ||
+	    mbox->rx_deferred_valid || mbox->rx_flooded) {
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
 	}
-	if (!priv->rx_irq_live ||
-	    ++priv->rx_irq_empty_run < APPLE_ASCWRAP_V8_RX_STORM_LIMIT)
-		return;
 
-	priv->rx_irq_live = false;
-	disable_irq_nosync(mbox->irq_recv_not_empty);
-	dev_err(mbox->dev,
-		"ASCWrap v8 recv-not-empty IRQ %d fired %u times without a message; disabled, receive falls back to polling\n",
-		mbox->irq_recv_not_empty, priv->rx_irq_empty_run);
-	queue_delayed_work(system_highpri_wq, &priv->rx_poll_work, 0);
+	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
+		msg = apple_mbox_read_msg(mbox);
+		if (!mbox->rx_fast(mbox, msg, mbox->cookie)) {
+			mbox->rx_deferred = msg;
+			mbox->rx_deferred_valid = true;
+			need_thread = true;
+			break;
+		}
+		consumed++;
+		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	}
+
+	if (need_thread) {
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
+	}
+
+	if (consumed == APPLE_G17_MBOX_RX_BUDGET) {
+		mbox->rx_flooded = true;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
+	}
+
+	if (mbox->hw->has_irq_controls)
+		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
+			       mbox->regs + mbox->hw->irq_ack);
+	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+
+	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
+	    !mbox->hw->has_irq_controls && consumed <= 0)
+		return IRQ_NONE;
+
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
@@ -975,52 +1021,61 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	struct apple_mbox *mbox = data;
 	unsigned long flags;
 	int consumed = 0;
+	bool flooded = false;
+	bool applied = false;
+
+	/* Only the G17 receive handler is threaded (see apple_mbox_probe()). */
+	if (mbox->rx_threaded) {
+		if (READ_ONCE(mbox->rx_util_min) != mbox->rx_util_min_applied) {
+			apple_mbox_apply_rx_util_min(mbox);
+			applied = true;
+		}
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+		if (mbox->rx_flooded && !mbox->rx_deferred_valid) {
+			mbox->rx_flooded = false;
+			flooded = true;
+		}
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		if (flooded) {
+			/*
+			 * The primary handler already drained a full budget:
+			 * back off immediately so the per-cycle flood bound is
+			 * not doubled. The level IRQ stays masked during sleep.
+			 */
+			usleep_range(1000, 2000);
+			return IRQ_HANDLED;
+		}
+	}
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	if (likely(!READ_ONCE(mbox->removing)))
 		consumed = apple_mbox_poll_locked(mbox);
-	if (mbox->hw->is_ascwrap_v8)
-		apple_mbox_v8_rx_irq_guard(mbox, consumed);
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t apple_mbox_g17_recv_irq(int irq, void *data)
-{
-	struct apple_mbox *mbox = data;
-	unsigned long flags;
-	int consumed = 0;
-
-	spin_lock_irqsave(&mbox->rx_lock, flags);
-	if (likely(!READ_ONCE(mbox->removing)))
-		consumed = apple_mbox_poll_locked(mbox);
-	spin_unlock_irqrestore(&mbox->rx_lock, flags);
+	/* G17 uses a oneshot threaded IRQ. Leave it masked during this sleep
+	 * so a firmware flood cannot monopolize a CPU at IRQ-thread priority.
+	 * The level condition retriggers after return; no message is discarded.
+	 */
+	if (apple_mbox_is_g17(mbox) && consumed == APPLE_G17_MBOX_RX_BUDGET)
+		usleep_range(1000, 2000);
 
 	/*
-	 * Normal completions drain completely in hard IRQ without waking the
-	 * IRQ thread. Only a saturated budget hands off to the oneshot thread
-	 * to sleep with the level line masked so a firmware flood cannot
-	 * monopolize a CPU.
+	 * An ASCWrap mailbox without IRQ controls cannot acknowledge a
+	 * receive at the mailbox, so a level line that fires with nothing
+	 * read (PSD not powered, or an empty FIFO) fires again at once.
+	 * Report it unhandled, so that the IRQ core disables a line that
+	 * keeps doing that.
 	 */
-	if (unlikely(consumed == APPLE_G17_MBOX_RX_BUDGET))
-		return IRQ_WAKE_THREAD;
+	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
+	    !mbox->hw->has_irq_controls && consumed <= 0 && !applied)
+		return IRQ_NONE;
 
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t apple_mbox_g17_recv_thread(int irq, void *data)
-{
-	struct apple_mbox *mbox = data;
-
-	apple_mbox_apply_rx_util_min(mbox);
-	usleep_range(1000, 2000);
 	return IRQ_HANDLED;
 }
 
 bool apple_mbox_send_ready(struct apple_mbox *mbox)
 {
-	return !(readl_relaxed(mbox->regs + mbox->hw->a2i_control) & mbox->hw->control_full);
+	return !apple_mbox_tx_full(mbox, readl_relaxed(mbox->regs + mbox->hw->a2i_control));
 }
 EXPORT_SYMBOL(apple_mbox_send_ready);
 
@@ -1043,21 +1098,20 @@ EXPORT_SYMBOL(apple_mbox_poll);
 /* RAM-only capability check, before a client sends an irreversible request. */
 bool apple_mbox_poll_one_supported(struct apple_mbox *mbox)
 {
-	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->counted_fifo &&
-	       !mbox->hw->has_irq_controls;
+	return !mbox->hw->is_ascwrap_v8 && !mbox->hw->has_irq_controls;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_poll_one_supported);
 
 /*
  * One message with the receive IRQ held. No MMIO follows its callback, including
  * a status reread or IRQ ACK. 0 means empty, 1 consumed, <0 error. This narrow
- * primitive is not a receive protocol for ACK/counting/PSD-based transports.
+ * primitive is not a receive protocol for ACK/PSD-based transports.
  */
 int apple_mbox_poll_one(struct apple_mbox *mbox)
 {
 	struct apple_mbox_msg msg;
 	unsigned long flags;
-	u32 control;
+	bool got;
 	int ret = 0;
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
@@ -1071,9 +1125,16 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 	}
 	if (!mbox->rx)
 		goto out;
-	control = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-	if (!apple_mbox_rx_empty(mbox, control)) {
-		msg = apple_mbox_read_msg(mbox);
+	if (apple_mbox_rx_uses_outer_lock(mbox)) {
+		got = apple_mbox_pop_fifo(mbox, &msg);
+	} else {
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		got = apple_mbox_pop_hw_locked(mbox, &msg);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+	}
+	if (got) {
 		mbox->rx(mbox, msg, mbox->cookie);
 		ret = 1;
 	}
@@ -1082,61 +1143,6 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_poll_one);
-
-/* ASCWrap v8 receive poller: poll-only mode, or after the storm guard. */
-static void apple_mbox_v8_rx_poll_work(struct work_struct *work)
-{
-	struct apple_mbox_priv *priv = container_of(to_delayed_work(work),
-						    struct apple_mbox_priv,
-						    rx_poll_work);
-	struct apple_mbox *mbox = &priv->mbox;
-
-	if (!READ_ONCE(mbox->active) || READ_ONCE(mbox->removing))
-		return;
-	apple_mbox_poll(mbox);
-	queue_delayed_work(system_highpri_wq, &priv->rx_poll_work,
-			   APPLE_ASCWRAP_V8_RX_POLL_JIFFIES);
-}
-
-/* lifecycle_lock held, mbox->active already set. */
-static void apple_mbox_v8_rx_start(struct apple_mbox *mbox)
-{
-	struct apple_mbox_priv *priv = apple_mbox_to_priv(mbox);
-	unsigned long flags;
-
-	spin_lock_irqsave(&mbox->rx_lock, flags);
-	priv->rx_irq_empty_run = 0;
-	priv->rx_psd_skip_logged = false;
-	priv->rx_irq_live = !priv->rx_poll_only;
-	spin_unlock_irqrestore(&mbox->rx_lock, flags);
-
-	if (priv->rx_poll_only)
-		queue_delayed_work(system_highpri_wq, &priv->rx_poll_work, 0);
-	else
-		enable_irq(mbox->irq_recv_not_empty);
-}
-
-/*
- * lifecycle_lock held (or removal), mbox->active already cleared. The storm
- * guard and this path each claim rx_irq_live under rx_lock, so exactly one
- * of them balances the enable_irq(). The poller re-queues itself, which
- * cancel_delayed_work_sync() handles; it never takes lifecycle_lock.
- */
-static void apple_mbox_v8_rx_stop(struct apple_mbox *mbox)
-{
-	struct apple_mbox_priv *priv = apple_mbox_to_priv(mbox);
-	unsigned long flags;
-	bool live;
-
-	spin_lock_irqsave(&mbox->rx_lock, flags);
-	live = priv->rx_irq_live;
-	priv->rx_irq_live = false;
-	spin_unlock_irqrestore(&mbox->rx_lock, flags);
-
-	if (live)
-		disable_irq(mbox->irq_recv_not_empty);
-	cancel_delayed_work_sync(&priv->rx_poll_work);
-}
 
 /* The mailbox-level enables, which the mailbox's power domain does not keep. */
 static void apple_mbox_enable_hw(struct apple_mbox *mbox)
@@ -1185,15 +1191,18 @@ int apple_mbox_start(struct apple_mbox *mbox)
 
 	apple_mbox_enable_hw(mbox);
 
-	if (apple_mbox_has_rx_poller(mbox)) {
-		WRITE_ONCE(mbox->active, true);
-		apple_mbox_v8_rx_start(mbox);
-		goto out_unlock;
+	if (mbox->hw->is_ascwrap_v8) {
+		unsigned long flags;
+
+		/* Log one unpowered-PSD receive skip per activation. */
+		spin_lock_irqsave(&mbox->rx_lock, flags);
+		apple_mbox_to_priv(mbox)->rx_psd_skip_logged = false;
+		spin_unlock_irqrestore(&mbox->rx_lock, flags);
 	}
 
 	if (mbox->irq_recv_not_empty >= 0)
 		enable_irq(mbox->irq_recv_not_empty);
-	mbox->active = true;
+	WRITE_ONCE(mbox->active, true);
 
 out_unlock:
 	mutex_unlock(&mbox->lifecycle_lock);
@@ -1206,14 +1215,9 @@ static void apple_mbox_stop_locked(struct apple_mbox *mbox)
 	if (!mbox->active)
 		return;
 
-	if (apple_mbox_has_rx_poller(mbox)) {
-		WRITE_ONCE(mbox->active, false);
-		apple_mbox_v8_rx_stop(mbox);
-	} else {
-		mbox->active = false;
-		if (mbox->irq_recv_not_empty >= 0)
-			disable_irq(mbox->irq_recv_not_empty);
-	}
+	WRITE_ONCE(mbox->active, false);
+	if (mbox->irq_recv_not_empty >= 0)
+		disable_irq(mbox->irq_recv_not_empty);
 	pm_runtime_mark_last_busy(mbox->dev);
 	pm_runtime_put_autosuspend(mbox->dev);
 }
@@ -1245,6 +1249,39 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
 
+/**
+ * apple_mbox_set_send_enabled() - Set or clear the inbox enable in the send control word
+ * @mbox: the mailbox
+ * @enabled: whether the co-processor's inbox is enabled
+ *
+ * A client whose co-processor lost its power, and the mailbox's control words
+ * with it, sets the enable again before the co-processor starts, as macOS does
+ * when it starts the processor. The word is written only if the bit reads
+ * otherwise, under the send lock, as the send path reads the same word.
+ *
+ * Context: Any context. Takes the send lock with interrupts saved.
+ * Return: 0, or -EOPNOTSUPP on a mailbox layout where the bit is not known.
+ */
+int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled)
+{
+	u32 bit = mbox->hw->a2i_enable;
+	unsigned long flags;
+	u32 val;
+
+	if (!bit)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&mbox->tx_lock, flags);
+	val = readl_relaxed(mbox->regs + mbox->hw->a2i_control);
+	if (!!(val & bit) != enabled)
+		writel_relaxed(enabled ? val | bit : val & ~bit,
+			       mbox->regs + mbox->hw->a2i_control);
+	spin_unlock_irqrestore(&mbox->tx_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_set_send_enabled);
+
 int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 {
 	if (!of_device_is_compatible(mbox->dev->of_node, "apple,t6050-asc-mailbox"))
@@ -1253,6 +1290,12 @@ int apple_mbox_ans_idle_status(struct apple_mbox *mbox, u32 *status)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ans_idle_status);
+
+u32 apple_mbox_read_status(struct apple_mbox *mbox)
+{
+	return readl(mbox->regs);
+}
+EXPORT_SYMBOL_GPL(apple_mbox_read_status);
 
 /*
  * The mailbox's power domain was off while it stayed started (its consumer
@@ -1322,16 +1365,11 @@ static void apple_mbox_quiesce(void *data)
 	WRITE_ONCE(mbox->active, false);
 	mutex_unlock(&mbox->lifecycle_lock);
 	if (was_active) {
-		if (apple_mbox_has_rx_poller(mbox))
-			apple_mbox_v8_rx_stop(mbox);
-		else if (mbox->irq_recv_not_empty >= 0)
+		if (mbox->irq_recv_not_empty >= 0)
 			disable_irq(mbox->irq_recv_not_empty);
 		pm_runtime_mark_last_busy(mbox->dev);
 		pm_runtime_put_autosuspend(mbox->dev);
 	}
-	/* The v8 poller also stops on the removal fence; make sure it is gone. */
-	if (apple_mbox_has_rx_poller(mbox))
-		cancel_delayed_work_sync(&apple_mbox_to_priv(mbox)->rx_poll_work);
 
 	/* Serialize once-only masking with the IRQ and send-error paths. */
 	spin_lock_irqsave(&mbox->tx_lock, flags);
@@ -1348,9 +1386,18 @@ static void apple_mbox_quiesce(void *data)
 		synchronize_irq(mbox->irq_recv_not_empty);
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
-	had_rx = mbox->rx;
-	mbox->rx = NULL;
-	mbox->cookie = NULL;
+	{
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		had_rx = mbox->rx;
+		mbox->rx = NULL;
+		mbox->rx_fast = NULL;
+		mbox->rx_deferred_valid = false;
+		mbox->rx_flooded = false;
+		mbox->cookie = NULL;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
 	if (WARN_ON_ONCE(had_rx))
@@ -1488,8 +1535,6 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 	mbox->ascwrap_v6.iop_vbar_size = resource_size(iop_vbar);
 	mbox->ascwrap_v6.missing = ascwrap_v8_cpu_control ?
 		0 : APPLE_ASCWRAP_V8_MISSING_CPU_CONTROL_APPROVAL;
-	priv->rx_poll_only = !ascwrap_v8_rx_irq;
-	INIT_DELAYED_WORK(&priv->rx_poll_work, apple_mbox_v8_rx_poll_work);
 
 	mbox->wrapper_regs = devm_platform_ioremap_resource_byname(pdev, "wrapper");
 	if (IS_ERR(mbox->wrapper_regs))
@@ -1521,11 +1566,9 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 		return ret;
 
 	dev_info(dev,
-		 "%s ASCWrap v8 provider: wrapper %pR, post-office window %pR, PSD %pR; CPU control %s; receive %s\n",
+		 "%s ASCWrap v8 provider: wrapper %pR, post-office window %pR, PSD %pR; CPU control %s\n",
 		 firmware_role, wrapper, window, psd,
-		 ascwrap_v8_cpu_control ? "allowed" : "refused (default)",
-		 ascwrap_v8_rx_irq ? "recv-not-empty IRQ" :
-				     "polled, no IRQ enabled (default)");
+		 ascwrap_v8_cpu_control ? "allowed (default)" : "refused");
 	return 0;
 }
 
@@ -1648,6 +1691,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	mbox->rx_util_min = -1;
 	mbox->rx_util_min_applied = -1;
 	spin_lock_init(&mbox->rx_lock);
+	raw_spin_lock_init(&mbox->rx_hw_lock);
 	spin_lock_init(&mbox->tx_lock);
 	mutex_init(&mbox->lifecycle_lock);
 	init_completion(&mbox->tx_empty);
@@ -1657,17 +1701,33 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		if (!irqname)
 			return -ENOMEM;
 
-		if (apple_mbox_is_g17(mbox))
+		/*
+		 * The G17 GPU coprocessors can flood the receive FIFO; their
+		 * receive handler runs in a oneshot IRQ thread and sleeps after
+		 * a saturated batch (see apple_mbox_recv_irq()), the thread a
+		 * clamp applies to.
+		 */
+		mbox->rx_threaded = apple_mbox_is_g17(mbox);
+		if (mbox->rx_threaded) {
 			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty,
-							apple_mbox_g17_recv_irq,
-							apple_mbox_g17_recv_thread,
+							apple_mbox_recv_hardirq,
+							apple_mbox_recv_irq,
 							IRQF_ONESHOT | IRQF_NO_AUTOEN |
 							IRQF_NO_SUSPEND,
 							irqname, mbox);
-		else
+		} else {
+			/*
+			 * T8152 GPU ASCWrap v8 mailboxes are not wake sources
+			 * and must be masked across s2idle so idle firmware
+			 * telemetry does not wake the CPUs.
+			 */
+			unsigned long irqflags = IRQF_NO_AUTOEN |
+				(mbox->hw->is_ascwrap_v8 ? 0 : IRQF_NO_SUSPEND);
+
 			ret = devm_request_irq(dev, mbox->irq_recv_not_empty,
 					       apple_mbox_recv_irq,
-					       IRQF_NO_AUTOEN | IRQF_NO_SUSPEND, irqname, mbox);
+					       irqflags, irqname, mbox);
+		}
 		if (ret)
 			return ret;
 	}
@@ -1726,6 +1786,7 @@ static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
 	.a2i_control = APPLE_ASC_MBOX_A2I_CONTROL,
+	.a2i_enable = APPLE_ASC_MBOX_A2I_CONTROL_ENABLE,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
 

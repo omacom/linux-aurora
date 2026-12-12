@@ -67,6 +67,7 @@
 		mboxes = <&dcpext0_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext0_dart 23>;
+		apple,hdcp-channels = <7 8>;
 		/* The firmware's clocks: /arm-io/dispext0 clock-ids, as on disp0. */
 		apple,clock-ids = <369 432>;
 		clocks = <&clkref>, <&dcpext_fw_clk369>, <&dcpext_fw_clk432>;
@@ -134,6 +135,7 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
+		apple,hdcp-channels = <9 10>;
 		/* The firmware's clocks: /arm-io/dispext1 clock-ids, as on disp0. */
 		apple,clock-ids = <372 433>;
 		clocks = <&clkref>, <&dcpext_fw_clk372>, <&dcpext_fw_clk433>;

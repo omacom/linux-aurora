@@ -27,6 +27,7 @@
 &wifi0 {
 	compatible = "pci14e4,4434";
 	brcm,board-type = "apple,tasmania";
+	wakeup-source;
 };
 
 &bluetooth0 {

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6032 (M3 Ultra) Type-C PHYs of one die, included once per die.
+ *
+ * The J575d ADT (macOS 27.2 26B123) gives the T6032 Type-C PHY the
+ * Thunderbolt 5 generation of the T6040, not the T6031/T8122 one that
+ * t6031-dieX.dtsi describes: atc-phy,t6032 has the T6040 window set (36 of
+ * 42 windows equal to the J575c T6040 PHY, 40 differ from T6031), a PHY
+ * coprocessor (acio-phy-cpuN, iop,mxwrap) and ATCn_PHYMXWRAP power states.
+ * Two windows differ from the T6040: the coprocessor data memory is 48 KiB,
+ * and one 16 MiB AXI window replaces the T6040's axi2af + axi2af-lioa pair.
+ * There is no separate common configuration window. The USB controller and
+ * its DARTs stay T6031-type; the USB4 router is the T6040 type
+ * (t6032-usb4.dtsi).
+ *
+ * The PHY has no axi2af-lioa or common-cfg window. Those two only carry
+ * tunables on the T6040, so when reg-names leaves them out the PHY driver
+ * skips their tunables instead of holding the ports at USB2. The loader
+ * exports this machine's PHY tunables from the ADT by data.
+ *
+ * Power: ATCn_PHYMXWRAP depends on ATCn_USB_AON and ATCn_COMMON in the ADT.
+ * As on the T6040, the PHY sits in ATCn_COMMON_DP, below PHYMXWRAP.
+ */
+
+&DIE_NODE(pmgr_mini) {
+	DIE_NODE(ps_atc0_phymxwrap): power-controller@160 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x160 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = DIE_LABEL(atc0_phymxwrap);
+		power-domains = <&DIE_NODE(ps_atc0_common)>, <&DIE_NODE(ps_atc0_usb_aon)>;
+	};
+
+	DIE_NODE(ps_atc1_phymxwrap): power-controller@168 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x168 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = DIE_LABEL(atc1_phymxwrap);
+		power-domains = <&DIE_NODE(ps_atc1_common)>, <&DIE_NODE(ps_atc1_usb_aon)>;
+	};
+
+	DIE_NODE(ps_atc2_phymxwrap): power-controller@170 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x170 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = DIE_LABEL(atc2_phymxwrap);
+		power-domains = <&DIE_NODE(ps_atc2_common)>, <&DIE_NODE(ps_atc2_usb_aon)>;
+	};
+
+	DIE_NODE(ps_atc3_phymxwrap): power-controller@178 {
+		compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x178 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = DIE_LABEL(atc3_phymxwrap);
+		power-domains = <&DIE_NODE(ps_atc3_common)>, <&DIE_NODE(ps_atc3_usb_aon)>;
+	};
+};
+
+&DIE_NODE(ps_atc0_common_dp) {
+	power-domains = <&DIE_NODE(ps_atc0_phymxwrap)>;
+};
+
+&DIE_NODE(ps_atc1_common_dp) {
+	power-domains = <&DIE_NODE(ps_atc1_phymxwrap)>;
+};
+
+&DIE_NODE(ps_atc2_common_dp) {
+	power-domains = <&DIE_NODE(ps_atc2_phymxwrap)>;
+};
+
+&DIE_NODE(ps_atc3_common_dp) {
+	power-domains = <&DIE_NODE(ps_atc3_phymxwrap)>;
+};
+
+/* Replace the T8122-layout PHY nodes of t6031-dieX.dtsi */
+/delete-node/ &DIE_NODE(atcphy0);
+/delete-node/ &DIE_NODE(atcphy1);
+/delete-node/ &DIE_NODE(atcphy2);
+
+&SOC_NODE {
+	DIE_NODE(atcphy0_mbox): mailbox@703148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x7 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ DIE_NO 863 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 864 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 865 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 866 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&DIE_NODE(ps_atc0_phymxwrap)>;
+	};
+
+	DIE_NODE(atcphy1_mbox): mailbox@b03148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0xb 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ DIE_NO 871 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 872 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 873 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 874 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&DIE_NODE(ps_atc1_phymxwrap)>;
+	};
+
+	DIE_NODE(atcphy2_mbox): mailbox@f03148000 {
+		compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0xf 0x03148000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ DIE_NO 879 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 880 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 881 IRQ_TYPE_LEVEL_HIGH>,
+			<AIC_IRQ DIE_NO 882 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+			"recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&DIE_NODE(ps_atc2_phymxwrap)>;
+	};
+
+	DIE_NODE(atcphy0): phy@702a90000 {
+		compatible = "apple,t6032-atcphy", "apple,t6040-atcphy";
+		reg = <0x7 0x02a90000 0x0 0x4000>,
+			<0x7 0x02800000 0x0 0x4000>,
+			<0x7 0x02a84000 0x0 0x4000>,
+			<0x7 0x03000000 0x0 0x30000>,
+			<0x7 0x03200000 0x0 0x4000>,
+			<0x7 0x03140000 0x0 0x4000>,
+			<0x7 0x030c0000 0x0 0xc000>,
+			<0x7 0x00000000 0x0 0x1000000>,
+			<0x7 0x03244000 0x0 0x4000>;
+		reg-names = "bank0", "bank1", "pipehandler", "core", "cfg", "cpu",
+			"cpu-data", "axi2af", "fabric";
+
+		#phy-cells = <1>;
+		#reset-cells = <0>;
+
+		orientation-switch;
+		mode-switch;
+		power-domains = <&DIE_NODE(ps_atc0_common_dp)>;
+		mboxes = <&DIE_NODE(atcphy0_mbox)>;
+		mbox-names = "phy-cpu";
+		nonposted-mmio;
+	};
+
+	DIE_NODE(atcphy1): phy@b02a90000 {
+		compatible = "apple,t6032-atcphy", "apple,t6040-atcphy";
+		reg = <0xb 0x02a90000 0x0 0x4000>,
+			<0xb 0x02800000 0x0 0x4000>,
+			<0xb 0x02a84000 0x0 0x4000>,
+			<0xb 0x03000000 0x0 0x30000>,
+			<0xb 0x03200000 0x0 0x4000>,
+			<0xb 0x03140000 0x0 0x4000>,
+			<0xb 0x030c0000 0x0 0xc000>,
+			<0xb 0x00000000 0x0 0x1000000>,
+			<0xb 0x03244000 0x0 0x4000>;
+		reg-names = "bank0", "bank1", "pipehandler", "core", "cfg", "cpu",
+			"cpu-data", "axi2af", "fabric";
+
+		#phy-cells = <1>;
+		#reset-cells = <0>;
+
+		orientation-switch;
+		mode-switch;
+		power-domains = <&DIE_NODE(ps_atc1_common_dp)>;
+		mboxes = <&DIE_NODE(atcphy1_mbox)>;
+		mbox-names = "phy-cpu";
+		nonposted-mmio;
+	};
+
+	DIE_NODE(atcphy2): phy@f02a90000 {
+		compatible = "apple,t6032-atcphy", "apple,t6040-atcphy";
+		reg = <0xf 0x02a90000 0x0 0x4000>,
+			<0xf 0x02800000 0x0 0x4000>,
+			<0xf 0x02a84000 0x0 0x4000>,
+			<0xf 0x03000000 0x0 0x30000>,
+			<0xf 0x03200000 0x0 0x4000>,
+			<0xf 0x03140000 0x0 0x4000>,
+			<0xf 0x030c0000 0x0 0xc000>,
+			<0xf 0x00000000 0x0 0x1000000>,
+			<0xf 0x03244000 0x0 0x4000>;
+		reg-names = "bank0", "bank1", "pipehandler", "core", "cfg", "cpu",
+			"cpu-data", "axi2af", "fabric";
+
+		#phy-cells = <1>;
+		#reset-cells = <0>;
+
+		orientation-switch;
+		mode-switch;
+		power-domains = <&DIE_NODE(ps_atc2_common_dp)>;
+		mboxes = <&DIE_NODE(atcphy2_mbox)>;
+		mbox-names = "phy-cpu";
+		nonposted-mmio;
+	};
+};

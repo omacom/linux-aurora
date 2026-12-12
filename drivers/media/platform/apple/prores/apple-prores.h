@@ -64,6 +64,7 @@
 #define APR_RING_BYTES		SZ_128K
 #define APR_ENCODE_DESC_BYTES	0x180
 #define APR_DECODE_DESC_BYTES	0x100
+#define APR_RAW_DECODE_DESC_BYTES 0x80
 /* Kept for the encode descriptor tests and callers. */
 #define APR_DESC_BYTES		APR_ENCODE_DESC_BYTES
 
@@ -82,35 +83,61 @@
  */
 #define APR_ENCODE_MAX_INFLIGHT	1
 
+#define APRI_T6031_FIRMWARE_NAME	"apple/prores-t6031-init.bin"
+#define APRI_T6031_FIRMWARE_SIZE	2128
 #define APRI_T6041_FIRMWARE_NAME	"apple/prores-t6041-init.bin"
 #define APRI_T6041_FIRMWARE_SIZE	2728
+/*
+ * The ProRes engine outside the SCODEC block (T6031/T6032 apr1 and apr3,
+ * T6041 apr1) has only its core and wrapper windows. Its own container keeps
+ * the three-block layout with an empty system block, the core rows of the
+ * SCODEC engine and the rows of its own AXI-to-fabric wrapper.
+ */
+#define APRI_T6031_STANDALONE_FIRMWARE_NAME	"apple/prores-t6031-standalone-init.bin"
+#define APRI_T6031_STANDALONE_FIRMWARE_SIZE	1240
+#define APRI_T6041_STANDALONE_FIRMWARE_NAME	"apple/prores-t6041-standalone-init.bin"
+#define APRI_T6041_STANDALONE_FIRMWARE_SIZE	1564
 #define APRI_T6050_FIRMWARE_NAME	"apple/prores-t6050-init.bin"
 #define APRI_T6050_FIRMWARE_SIZE	2880
 #define APRI_T8132_FIRMWARE_NAME	"apple/prores-t8132-init.bin"
 #define APRI_T8132_FIRMWARE_SIZE	2560
 #define APRI_T8142_FIRMWARE_NAME	"apple/prores-t8142-init.bin"
 #define APRI_T8142_FIRMWARE_SIZE	2592
+#define APRI_T8152_FIRMWARE_NAME	"apple/prores-t8152-init.bin"
+#define APRI_T8152_FIRMWARE_SIZE	2136
 #define APRI_SYSTEM_COUNT	82
 #define APRI_CORE_COUNT		80
 #define APRI_WRAPPER_COUNT	62
 #define APRI_CONTROL_COUNT	12
+/*
+ * T6031 and T6032 (M3 Max, M3 Ultra) have T6041's three blocks with fewer
+ * rows in each: 52 system, 65 core and 57 wrapper.
+ */
+#define APRI_T6031_SYSTEM_COUNT		52
+#define APRI_T6031_CORE_COUNT		65
+#define APRI_T6031_WRAPPER_COUNT	57
+#define APRI_T6031_STANDALONE_WRAPPER_COUNT	35
+#define APRI_T6041_STANDALONE_WRAPPER_COUNT	47
 /* T8132 brings up its AXI wrapper with fewer rows than T6041 */
 #define APRI_T8132_WRAPPER_COUNT	48
 /* T8142's AXI-to-fabric wrapper takes 38 rows where T6041 and T6050 take 62. */
 #define APRI_T8142_WRAPPER_COUNT	38
+/* T8152's AXI-to-fabric wrapper is managed by PMGR2 PSD firmware; 0 EL1 rows. */
+#define APRI_T8152_WRAPPER_COUNT	0
 #define APRI_MAX_COUNT		APRI_SYSTEM_COUNT
 
 enum apri_block_index {
 	APRI_SYSTEM_BLOCK,
 	APRI_CORE_BLOCK,
 	APRI_WRAPPER_BLOCK,
-	APRI_CONTROL_BLOCK,	/* T6050 and T8142 */
+	APRI_CONTROL_BLOCK,	/* T6050, T8142 and T8152 */
 	APRI_MAX_BLOCKS,
 };
 
 #define APRI_T6041_BLOCKS	3
 #define APRI_T6050_BLOCKS	4
 #define APRI_T8142_BLOCKS	4
+#define APRI_T8152_BLOCKS	4
 
 /* The fixed shape of one SoC's APRI container. */
 struct apri_layout {
@@ -200,6 +227,15 @@ struct apr_decode_frame {
 	bool bottom_field_first;
 };
 
+struct apr_raw_decode_frame {
+	u32 width;
+	u32 height;
+	u32 stride;		/* bytes per half-res u16 plane, multiple of 64 */
+	u64 input;
+	u64 planes[4];		/* R, Gr, Gb, B plane DMA addresses */
+	u16 job_id;
+};
+
 struct apr_prores_info {
 	u32 frame_size;
 	u32 width;
@@ -214,6 +250,26 @@ struct apr_prores_info {
 	u8 primaries;
 	u8 transfer;
 	u8 matrix;
+};
+
+struct apr_raw_info {
+	u32 frame_size;
+	u32 header_size;
+	u32 width;
+	u32 height;
+	u32 nb_tw;
+	u32 nb_th;
+	u32 nb_tiles;
+	u32 tile_table_offset;
+	u32 tiles_offset;
+	u32 tiles_end;
+	u16 flags;
+	u16 sensel_range;
+	u16 lin_curve[8];
+	u8 qmat[64];
+	u8 version;
+	u8 bayer_pattern;
+	u8 tile_align;
 };
 
 /* Matrices are 8x8 in raster order, as carried in the ProRes frame header. */
@@ -231,12 +287,18 @@ u32 apr_slice_count(u32 width, u32 height, u32 log2_slice);
 int apr_build_desc(const struct apr_frame *f, u8 *desc);
 int apr_build_desc_v0(const struct apr_frame *f, u8 *desc);
 int apr_build_decode_desc(const struct apr_decode_frame *f, u8 *desc);
+int apr_build_raw_decode_desc(const struct apr_raw_decode_frame *f, u8 *desc);
 int apr_parse_frame(const u8 *data, size_t bytes, struct apr_prores_info *info);
 int apr_check_output(const u8 *out, size_t capacity, u32 *frame_bytes);
+int apr_parse_raw_frame(const u8 *data, size_t bytes, struct apr_raw_info *info);
+extern const struct apri_layout apri_t6031;
+extern const struct apri_layout apri_t6031_standalone;
 extern const struct apri_layout apri_t6041;
+extern const struct apri_layout apri_t6041_standalone;
 extern const struct apri_layout apri_t6050;
 extern const struct apri_layout apri_t8132;
 extern const struct apri_layout apri_t8142;
+extern const struct apri_layout apri_t8152;
 int apr_parse_init(const struct apri_layout *layout, const u8 *data,
 		   size_t size, struct apr_init_data *init);
 
@@ -263,5 +325,65 @@ enum apr_done_id apr_job_id_check(u16 done_id, u16 next_id);
 bool apr_jobs_full(unsigned int jobs, unsigned int encodes);
 void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 		    u32 desc_bytes);
+
+struct vb2_v4l2_buffer;
+void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct apr_bounce;
+struct apr_dev;
+struct apr_job;
+struct apr_vb2_mem;
+struct device;
+struct file;
+struct sg_table;
+struct v4l2_encoder_cmd;
+struct v4l2_m2m_dev;
+enum v4l2_buf_type;
+int apr_encoder_cmd(struct file *file, void *priv,
+		    struct v4l2_encoder_cmd *ec);
+void apr_write(struct apr_dev *apr, u32 reg, u32 val);
+u32 apr_read(struct apr_dev *apr, u32 reg);
+int apr_hw_reset(struct apr_dev *apr);
+void apr_bounce_free(struct apr_dev *apr, struct apr_bounce *b);
+void apr_complete(struct apr_dev *apr, struct apr_job *job);
+int apr_force_suspend(struct device *dev);
+int apr_runtime_suspend(struct device *dev);
+int apr_suspend(struct device *dev);
+int apr_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
+void apr_unbind(struct apr_dev *apr);
+
+struct apr_dev *apr_kunit_alloc_dev(struct device *dev,
+				    struct v4l2_m2m_dev *m2m_dev);
+void apr_kunit_free_dev(struct apr_dev *apr);
+void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
+				  bool hung, bool arm_watchdog);
+void apr_kunit_set_ring_ptrs(struct apr_dev *apr, u32 head, u32 done,
+			     u16 next_id, unsigned long progress);
+struct apr_vb2_mem *apr_kunit_alloc_mem(bool dmabuf, bool mapped);
+unsigned int apr_kunit_mem_refs(const struct apr_vb2_mem *mem);
+bool apr_kunit_mem_mapped(const struct apr_vb2_mem *mem);
+void apr_kunit_vb2_release_mem(struct apr_vb2_mem *mem);
+void apr_kunit_queue_job(struct apr_dev *apr, bool decode, u16 id, u32 end,
+			 struct apr_vb2_mem *src_mem,
+			 struct apr_vb2_mem *dst_mem,
+			 struct sg_table *bounce_sgt);
+void apr_kunit_run_watchdog(struct apr_dev *apr);
+void apr_kunit_get_watchdog_state(struct apr_dev *apr, bool *hung,
+				  bool *broken, bool *resetting,
+				  bool *watchdog_pending);
+void apr_kunit_get_quarantine_state(struct apr_dev *apr,
+				    bool *dma_quarantined,
+				    unsigned int *nquarantined,
+				    unsigned int *njobs,
+				    int *outstanding,
+				    int *ctx_inflight,
+				    bool *slot_has_bounce,
+				    bool *quarantine_has_bounce,
+				    unsigned int idx);
+int apr_kunit_job_err(const struct apr_job *job);
+void apr_kunit_set_ctx_file(struct apr_dev *apr, bool decode, struct file *file);
+unsigned int apr_kunit_parked(struct apr_dev *apr, bool decode);
+#endif
 
 #endif

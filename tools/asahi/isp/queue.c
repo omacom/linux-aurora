@@ -75,12 +75,15 @@ int main(void)
 	CHECK(isp.vbq.error && !completed && sends == 1);
 	isp_vb2_stop_streaming(&isp.vbq);
 	CHECK(quiescent && stopped == 1 && completed == 3);
+	CHECK(isp.capture_notifications == 1);
 	CHECK(list_empty(&isp.bufs_pending) && list_empty(&isp.bufs_submitted));
 	isp_vb2_stop_streaming(&isp.vbq);
 	CHECK(completed == 3 && stopped == 1);
+	CHECK(isp.capture_notifications == 1);
 	/* A receive error before or during startup must not poison vb2. */
 	for (unsigned int when = 0; when < 3; when++) {
 		isp.state = 0;
+		isp.capture_notifications = 0;
 		isp.vbq.error = false;
 		isp.ipc_error = 0;
 		transition_error = when == 1 ? receive_error : NULL;
@@ -96,6 +99,7 @@ int main(void)
 		CHECK(err == (when == 1 ? -EIO : 0));
 		CHECK(!isp.vbq.error);
 		CHECK(test_bit(ISP_STATE_STREAMING, &isp.state) == (when != 1));
+		CHECK(isp.capture_notifications == (when != 1));
 		if (when == 2) {
 			receive_error(&isp);
 			CHECK(isp.vbq.error);

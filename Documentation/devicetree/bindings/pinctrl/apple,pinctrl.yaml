@@ -36,6 +36,13 @@ properties:
       - items:
           - const: apple,t6050-pinctrl
           - const: apple,t8132-pinctrl
+      - description:
+          The T8152 application-processor GPIO bank uses uncached T8140
+          register access. Board-specific reservations describe inaccessible pins.
+          The separate AOP GPIO bank retains its T8103-compatible access.
+        items:
+          - const: apple,t8152-pinctrl
+          - const: apple,t8140-pinctrl
       - items:
           # Do not add additional SoC to this list.
           - enum:

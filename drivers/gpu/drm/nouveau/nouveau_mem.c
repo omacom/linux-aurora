@@ -33,6 +33,31 @@
 #include <nvif/if900b.h>
 #include <nvif/if900d.h>
 
+/*
+ * GPU page shift to map @mem with in @vmm: the largest GPU page that can map
+ * its memory type and fits in the page @mem was allocated with. That is
+ * mem->mem.page itself with 4 KiB CPU pages. Host memory is allocated in CPU
+ * pages, and mappable VRAM in at least CPU pages (nvkm_umem_new()), so with
+ * 16 KiB CPU pages no GPU page may match (GP100+ have 4 KiB and 64 KiB pages,
+ * and map host memory with 4 KiB pages only). nvkm maps such memory with any
+ * smaller GPU page.
+ */
+u8
+nouveau_mem_vmm_page(struct nouveau_mem *mem, struct nvif_vmm *vmm)
+{
+	bool vram = mem->mem.type & NVIF_MEM_VRAM;
+	int i;
+
+	for (i = 0; i < vmm->page_nr; i++) {
+		if (vmm->page[i].shift > mem->mem.page)
+			continue;
+		if (vram ? vmm->page[i].vram : vmm->page[i].host)
+			return vmm->page[i].shift;
+	}
+
+	return mem->mem.page;
+}
+
 int
 nouveau_mem_map(struct nouveau_mem *mem,
 		struct nvif_vmm *vmm, struct nvif_vma *vma)

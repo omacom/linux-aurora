@@ -107,7 +107,7 @@ struct apple_cio_reset {
 static int t8103_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 {
 	u32 offset = priv->offset + id * T8103_CIO_CTRL_STRIDE;
-	u32 val;
+	u32 val = 0;
 	int ret;
 
 	/*
@@ -129,22 +129,32 @@ static int t8103_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 				       !(val & T8103_CIO_CTRL_INIT_BUSY),
 				       APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_TIMEOUT_US);
-	if (ret)
-		dev_warn(priv->dev, "CIO %lu still busy before reconfigure request\n", id);
+	if (ret == -ETIMEDOUT)
+		dev_warn(priv->dev,
+			 "CIO %lu still busy before reconfigure request (val %#x)\n",
+			 id, val);
+	else if (ret)
+		dev_warn(priv->dev,
+			 "CIO %lu pre-reconfigure poll failed: %d\n", id, ret);
 
 	ret = regmap_write(priv->regmap, offset, T8103_CIO_CTRL_INIT_REQ);
 	if (ret)
 		return ret;
 
-	return regmap_read_poll_timeout(priv->regmap, offset, val,
-					val == T8103_CIO_CTRL_INIT_DONE,
-					APPLE_CIO_RESET_POLL_US,
-					APPLE_CIO_RESET_TIMEOUT_US);
+	ret = regmap_read_poll_timeout(priv->regmap, offset, val,
+				       val == T8103_CIO_CTRL_INIT_DONE,
+				       APPLE_CIO_RESET_POLL_US,
+				       APPLE_CIO_RESET_TIMEOUT_US);
+	if (ret == -ETIMEDOUT)
+		dev_err(priv->dev,
+			"CIO %lu reconfigure timed out waiting for done (val %#x)\n",
+			id, val);
+	return ret;
 }
 
 static int t6000_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 {
-	u32 val;
+	u32 val = 0;
 	int ret;
 
 	/*
@@ -170,22 +180,32 @@ static int t6000_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 				       !(val & T6000_CIO_CTRL_INIT_BUSY(id)),
 				       APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_TIMEOUT_US);
-	if (ret)
-		dev_warn(priv->dev, "CIO %lu still busy before reconfigure request\n", id);
+	if (ret == -ETIMEDOUT)
+		dev_warn(priv->dev,
+			 "CIO %lu still busy before reconfigure request (val %#x)\n",
+			 id, val);
+	else if (ret)
+		dev_warn(priv->dev,
+			 "CIO %lu pre-reconfigure poll failed: %d\n", id, ret);
 
 	ret = regmap_write(priv->regmap, priv->offset, T6000_CIO_CTRL_INIT_REQ(id));
 	if (ret)
 		return ret;
 
-	return regmap_read_poll_timeout(priv->regmap, priv->offset, val,
-					!(val & T6000_CIO_CTRL_INIT_BUSY(id)),
-					APPLE_CIO_RESET_POLL_US,
-					APPLE_CIO_RESET_TIMEOUT_US);
+	ret = regmap_read_poll_timeout(priv->regmap, priv->offset, val,
+				       !(val & T6000_CIO_CTRL_INIT_BUSY(id)),
+				       APPLE_CIO_RESET_POLL_US,
+				       APPLE_CIO_RESET_TIMEOUT_US);
+	if (ret == -ETIMEDOUT)
+		dev_err(priv->dev,
+			"CIO %lu reconfigure timed out waiting for busy to clear (val %#x)\n",
+			id, val);
+	return ret;
 }
 
 static int t8142_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 {
-	u32 val;
+	u32 val = 0;
 	int ret;
 
 	guard(mutex)(&priv->lock);
@@ -195,39 +215,59 @@ static int t8142_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 				       !(val & T8142_CIO_CTRL_BUSY_MASK),
 				       APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			dev_err(priv->dev,
+				"CIO %lu busy before reconfigure request (val %#x)\n",
+				id, val);
 		return ret;
+	}
 
 	ret = regmap_write(priv->regmap, priv->variant->ctrl,
 			   T8142_CIO_CTRL_INIT_REQ(id));
 	if (ret)
 		return ret;
 
-	return regmap_read_poll_timeout(priv->regmap, priv->variant->ctrl, val,
+	ret = regmap_read_poll_timeout(priv->regmap, priv->variant->ctrl, val,
 				       !(val & T8142_CIO_CTRL_INIT_BUSY(id)),
 				       APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_TIMEOUT_US);
+	if (ret == -ETIMEDOUT)
+		dev_err(priv->dev,
+			"CIO %lu reconfigure timed out waiting for busy to clear (val %#x)\n",
+			id, val);
+	return ret;
 }
 
 static int t8152_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 {
-	u32 val;
+	u32 val = 0;
 	int ret;
 
 	guard(mutex)(&priv->lock);
 	ret = regmap_read_poll_timeout(priv->regmap, T8152_CIO_INIT_REQ, val,
 				       !(val & T8152_CIO_INIT_PAIR_MASK(id)),
 				       T8152_CIO_POLL_US, T8152_CIO_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			dev_err(priv->dev,
+				"CIO %lu pair busy before reconfigure request (req %#x)\n",
+				id, val);
 		return ret;
+	}
 	ret = regmap_write(priv->regmap, T8152_CIO_INIT_REQ, BIT(id));
 	if (ret)
 		return ret;
 	ret = regmap_read_poll_timeout(priv->regmap, T8152_CIO_INIT_DONE, val,
 				       val & BIT(id), T8152_CIO_POLL_US,
 				       T8152_CIO_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			dev_err(priv->dev,
+				"CIO %lu reconfigure timed out waiting for done (done %#x)\n",
+				id, val);
 		return ret;
+	}
 	/* Acknowledge the completion. */
 	return regmap_write(priv->regmap, T8152_CIO_INIT_DONE, BIT(id));
 }
@@ -246,7 +286,7 @@ static const struct apple_cio_reset_variant apple_t8142_cio_reset = {
 static int t6050_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 {
 	u32 mask = T8142_CIO_CTRL_INIT_REQ(id) | T8142_CIO_CTRL_INIT_BUSY(id);
-	u32 val;
+	u32 val = 0;
 	int ret;
 
 	guard(mutex)(&priv->lock);
@@ -255,8 +295,13 @@ static int t6050_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 	ret = regmap_read_poll_timeout(priv->regmap, priv->variant->ctrl, val,
 				       !(val & mask), APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_T6050_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			dev_err(priv->dev,
+				"CIO %lu busy before reconfigure request (val %#x)\n",
+				id, val);
 		return ret;
+	}
 
 	ret = regmap_write(priv->regmap, priv->variant->ctrl,
 			   T8142_CIO_CTRL_INIT_REQ(id));
@@ -267,17 +312,27 @@ static int t6050_cio_deassert(struct apple_cio_reset *priv, unsigned long id)
 				       val & T8142_CIO_CTRL_INIT_BUSY(id),
 				       APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_T6050_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		if (ret == -ETIMEDOUT)
+			dev_err(priv->dev,
+				"CIO %lu reconfigure timed out waiting for done (val %#x)\n",
+				id, val);
 		return ret;
+	}
 
 	/*
 	 * The CPU wrapper is usable only once the reconfiguration is over, when
 	 * the request and done bits clear again, a few ms later. An access
 	 * before that takes an SError.
 	 */
-	return regmap_read_poll_timeout(priv->regmap, priv->variant->ctrl, val,
+	ret = regmap_read_poll_timeout(priv->regmap, priv->variant->ctrl, val,
 				       !(val & mask), APPLE_CIO_RESET_POLL_US,
 				       APPLE_CIO_RESET_T6050_TIMEOUT_US);
+	if (ret == -ETIMEDOUT)
+		dev_err(priv->dev,
+			"CIO %lu reconfigure timed out waiting for clear (val %#x)\n",
+			id, val);
+	return ret;
 }
 
 /* The t8142 bit layout in a register mapped on its own, with a done flag. */

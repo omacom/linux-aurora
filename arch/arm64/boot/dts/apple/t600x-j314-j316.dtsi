@@ -136,8 +136,14 @@
 	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "dp-phy", "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
-		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
-	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2";
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1";
 	mux-index = <0>;
 	apple,dptx-phy = <3>;
 
@@ -227,8 +233,14 @@
 	       <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2";
 	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
-		       <&atcphy2_xbar 0>;
-	mux-control-names = "typec0", "typec1", "typec2";
+		       <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy0_xbar 2>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1";
 	apple,typec-mux-indices = <2 2 2>;
 	apple,typec-dptx-phys = <0 1 2>;
 
@@ -847,15 +859,38 @@
        status = "okay";
 };
 
+
 &aop {
-       status = "okay";
+	status = "okay";
+
+	/*
+	 * Every 14" and 16" M1 Pro/Max MacBook Pro has the same AOP-hosted
+	 * inertial sensor. The child only binds once the AOP firmware announces
+	 * the service, and the sensor starts only with the calibration that the
+	 * bootloader copies in from the Apple device tree.
+	 */
+	accel {
+		compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+	};
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-3 = "zero";
@@ -876,6 +911,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -993,6 +1029,7 @@
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
+#ifndef NO_T600X_HWMON
 /*
  * GPU temperatures. The SMC publishes them only while the GPU is powered:
  * with the GPU off, Tg04/Tg0C read 0 C and Tg05/Tg0D read 9.2 C (they
@@ -1613,6 +1650,7 @@
 		};
 	};
 };
+#endif
 
 #include "isp-imx558.dtsi"
 

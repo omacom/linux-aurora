@@ -6,9 +6,10 @@ Compiles production `new_ordered_highpri_reclaim()` / `ordered_flags()` from
 `rust/kernel/workqueue.rs` and verifies:
 1. `new_ordered_highpri_reclaim()` sets both `WQ_MEM_RECLAIM` and `WQ_HIGHPRI`
    and records `highpri: true` so `restrict()` preserves high priority.
-2. `g17/job.rs::Scheduler::new()` allocates `new_ordered_highpri_reclaim()`
-   unconditionally (both single-die and multi-die) and calls `queue.restrict()`
-   only when `backend.creator_cluster_scheduling()` is true.
+2. `g17/job.rs::Scheduler::new_submit_queue()` allocates
+   `new_unbound_reclaim(c_str!("aurora_g17_submit"), true)` unconditionally
+   (high-priority, reclaim-safe, non-ordered unbound) and calls `queue.restrict()`
+   only when `backend.creator_cluster_scheduling()` is true (to the most capable CPUs).
 """
 import argparse
 import os
@@ -41,7 +42,10 @@ def build_harness(mutation=None):
 
     hp_fn = item(wq_src, 'pub fn new_ordered_highpri_reclaim(')
     ord_fn = item(wq_src, 'fn ordered_flags(')
-    sched_fn = item(job_src, 'pub(crate) fn new(dev: &AsahiDrmDevice,')
+    ub_fn = item(wq_src, 'pub fn new_unbound_reclaim(')
+    fl_fn = item(wq_src, 'fn flags(')
+    sched_fn = item(job_src, 'pub(crate) fn new_submit_queue(')
+    sched_new_fn = item(job_src, 'pub(crate) fn new(\n        dev: &AsahiDrmDevice,')
 
     if mutation == 'drop-highpri':
         old = 'bindings::wq_flags_WQ_MEM_RECLAIM | bindings::wq_flags_WQ_HIGHPRI'
@@ -57,10 +61,11 @@ def build_harness(mutation=None):
         hp_fn = hp_fn.replace(old, 'false,\n        )', 1)
 
     job_uses_hp = (
-        'let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;' in sched_fn
+        'let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;' in sched_fn
         and 'if backend.creator_cluster_scheduling() {' in sched_fn
-        and 'queue.restrict(cluster)?;' in sched_fn
-        and 'let submit = Some(queue);' in sched_fn
+        and 'queue.restrict(&cpus)?;' in sched_fn
+        and 'Ok(Arc::new(queue, GFP_KERNEL)?)' in sched_fn
+        and 'Some(submit_wq)' in sched_new_fn
     )
 
     return f'''
@@ -82,6 +87,10 @@ thread_local! {{
 mod bindings {{
     use super::LAST_FLAGS;
     #[allow(non_upper_case_globals)]
+    pub const wq_flags_WQ_UNBOUND: u32 = 1 << 1;
+    #[allow(non_upper_case_globals)]
+    pub const wq_flags_WQ_PERCPU: u32 = 1 << 2;
+    #[allow(non_upper_case_globals)]
     pub const wq_flags_WQ_MEM_RECLAIM: u32 = 1 << 3;
     #[allow(non_upper_case_globals)]
     pub const wq_flags_WQ_HIGHPRI: u32 = 1 << 4;
@@ -89,6 +98,10 @@ mod bindings {{
     pub unsafe fn alloc_ordered_workqueue(_name: *const u8, flags: u32) -> *mut u8 {{
         LAST_FLAGS.with(|f| f.set(flags));
         0x1000 as *mut u8
+    }}
+    pub unsafe fn alloc_workqueue_flags(_name: *const u8, flags: u32) -> *mut u8 {{
+        LAST_FLAGS.with(|f| f.set(flags));
+        0x2000 as *mut u8
     }}
 }}
 
@@ -103,16 +116,24 @@ struct OwnedQueue {{
 impl OwnedQueue {{
     {hp_fn}
     {ord_fn}
+    {ub_fn}
+    {fl_fn}
 }}
 
 fn main() {{
-    assert!({str(job_uses_hp).lower()}, "g17 Scheduler::new must allocate highpri ordered reclaim queue");
+    assert!({str(job_uses_hp).lower()}, "g17 Scheduler::new_submit_queue must allocate highpri unbound reclaim queue");
     let q = OwnedQueue::new_ordered_highpri_reclaim(&CStr).unwrap();
     let flags = LAST_FLAGS.with(|f| f.get());
     assert!(flags & bindings::wq_flags_WQ_MEM_RECLAIM != 0, "must set WQ_MEM_RECLAIM");
     assert!(flags & bindings::wq_flags_WQ_HIGHPRI != 0, "must set WQ_HIGHPRI");
     assert!(q.ordered && q.unbound, "must stay ordered and unbound");
     assert!(q.highpri, "must record highpri=true for workqueue_restrict()");
+    let u = OwnedQueue::new_unbound_reclaim(&CStr, true).unwrap();
+    let uflags = LAST_FLAGS.with(|f| f.get());
+    assert!(uflags & bindings::wq_flags_WQ_MEM_RECLAIM != 0, "unbound submit_wq must set WQ_MEM_RECLAIM");
+    assert!(uflags & bindings::wq_flags_WQ_HIGHPRI != 0, "unbound submit_wq must set WQ_HIGHPRI");
+    assert!(uflags & bindings::wq_flags_WQ_UNBOUND != 0, "unbound submit_wq must set WQ_UNBOUND");
+    assert!(!u.ordered && u.unbound && u.highpri, "unbound submit_wq must be non-ordered, unbound, highpri");
     println!("PASS g17 highpri sched wq");
 }}
 '''

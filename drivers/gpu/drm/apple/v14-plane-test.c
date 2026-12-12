@@ -117,8 +117,8 @@ static void v14_plane_fits_mode(struct kunit *test)
 	};
 	/* As apple_plane_atomic_check() runs it, before the CRTC is checked. */
 	ret = drm_atomic_helper_check_plane_state(&p, crtc_state,
-						  DRM_PLANE_NO_SCALING / 2,
-						  DRM_PLANE_NO_SCALING * 4,
+						  DRM_PLANE_NO_SCALING / 4,
+						  DRM_PLANE_NO_SCALING * 2,
 						  true, true);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_TRUE(test, p.visible);

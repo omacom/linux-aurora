@@ -70,42 +70,25 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j713.bin";
+		/* Touch states and path IDs verified against live 0x75 captures. */
+		apple,touch-states;
+		/*
+		 * Hand classes past 12 mm on two reports, any contact past 22 mm
+		 * at once (fingers reach 11.1 mm on Linux, typing palms start at 12.3 mm).
+		 */
+		apple,palm-tool-area = <1200 2200>;
 	};
 };
 
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
-};
-
-/* Deep sleep has been brought up and tested on this machine only. */
-&sleep {
-	status = "okay";
-};
-
-/* Deep sleep needs both CPU clusters' power gates; iBoot enables E's only. */
-&cluster_pwrgate {
-	status = "okay";
-};
-
-/* The enclave must take the sleep request, so its driver has to bind. */
-&sep_dart {
-	status = "okay";
-};
-
-/* Only named: the sleep's last refusal reads its state to see the enclave gate. */
-&ps_sep {
-	apple,firmware-owned;
-	status = "okay";
-};
-
-&sep {
 	/*
-	 * Without a domain the driver tells the enclave at .suspend, and a sleep
-	 * refused after that finds it gated with its mailbox gone.
+	 * The low-power microphone ring: the stream of the ADT's
+	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
+	 * with admac1).
 	 */
-	power-domains = <&ps_sep>, <&ps_gpio>;
-	status = "okay";
+	iommus = <&aop_dart 8>;
 };
 
 /*
@@ -180,45 +163,7 @@
 	firmware-name = "apple/mesacal-j713.bin", "apple/msrk-j713.bin";
 };
 
-/*
- * The DCP powers its display domains down while blanked
- * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
- * ADT has them, and the internal pipe's PMC interface.
- */
-&dcp_dart {
-	apple,clock-protection = <&ps_prot 42>;
-};
-
-&disp0_dart {
-	apple,clock-protection = <&ps_prot 8>;
-};
-
-/*
- * The words the firmware-27 stop of the internal DCP writes (by default, see
- * dcp_s2r_layout_from_dt()), the same ones the deep sleep lowers: pmc-dcp, the PMGR
- * power states and its power gate block.
- */
-&soc {
-	dcp_power: display-power@3828a9c14 {
-		compatible = "apple,t8132-display-power";
-		reg = <0x3 0x828a9c14 0x0 0x4>,
-		      <0x3 0x80700000 0x0 0x14000>,
-		      <0x3 0x80724000 0x0 0x2000>;
-		reg-names = "pmc-dcp", "ps", "pwrgate";
-	};
-};
-
-/* Clock-protection slice 42 (ADT dart-dcp): it guards DISP_CPU's power state. */
-&dcp_dart {
-	reg = <0x3 0x0a340000 0x0 0x20000>,
-	      <0x3 0x8079cb80 0x0 0x4>;
-	reg-names = "dart", "gapf";
-};
-
 &dcp {
-	apple,pmc-interface = <&pmc_disp0>;
-	apple,display-power = <&dcp_power>;
-
 	panel: panel {
 		compatible = "apple,panel-j713", "apple,panel";
 		/* 2560x1664 at 224 ppi; 64 notch rows above the desktop. */
@@ -230,114 +175,109 @@
 };
 
 /*
- * Each external DCP powers its CPU, front-end and system domains off around
- * a deep sleep. The system domains have a bus bridge in front of their
- * block: its link words are 0x800104 past the start of the block's disp-3
- * registers (reg 4 of the external DCP).
+ * The DCPEXTs' DARTs also name their GAPF words (ADT dart-dcpext0 and
+ * dart-dcpext1): the DCPEXT's own stop and start release and restore
+ * clock-protection slices 5 and 30 (t8132-j713-j715.dtsi) through them, as
+ * the internal DCP's do.
  */
-&ps_dispext0_sys {
-	apple,consumer-switched;
-	apple,bridge-link = <&dcpext0 4 0x800104>;
-};
-
-&ps_dispext0_fe {
-	apple,consumer-switched;
-};
-
-&ps_dispext0_cpu {
-	apple,consumer-switched;
-	/* Power-gate retention workaround, as macOS sets it while off. */
-	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
-};
-
-&ps_dispext1_sys {
-	apple,consumer-switched;
-	apple,bridge-link = <&dcpext1 4 0x800104>;
-};
-
-&ps_dispext1_fe {
-	apple,consumer-switched;
-};
-
-&ps_dispext1_cpu {
-	apple,consumer-switched;
-	/* Power-gate retention workaround, as macOS sets it while off. */
-	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
-};
-
-/*
- * A deep sleep with a dock attached powers these off: their hosts (the ACIO
- * NHIs, the tunneled PCIe ports and the external DCPs) take them down and
- * restore them, with these clock protection slices.
- */
-&usb4_0_dart {
-	apple,clock-protection = <&ps_prot 15>;
-};
-
-&usb4_1_dart {
-	apple,clock-protection = <&ps_prot 19>;
-};
-
-&usb4_0_pcie_dart {
-	apple,clock-protection = <&ps_prot 14>;
-};
-
-&usb4_1_pcie_dart {
-	apple,clock-protection = <&ps_prot 18>;
-};
-
 &dcpext0_dart {
-	apple,clock-protection = <&ps_prot 5>;
-};
-
-&dispext0_dart {
-	apple,clock-protection = <&ps_prot 4>;
+	reg = <0x2 0x86340000 0x0 0x20000>,
+	      <0x3 0x8079c240 0x0 0x4>;
+	reg-names = "dart", "gapf";
 };
 
 &dcpext1_dart {
-	apple,clock-protection = <&ps_prot 30>;
+	reg = <0x4 0x8a340000 0x0 0x20000>,
+	      <0x3 0x8079c880 0x0 0x4>;
+	reg-names = "dart", "gapf";
 };
 
-&dispext1_dart {
-	apple,clock-protection = <&ps_prot 29>;
+/*
+ * Both USB-C ports are wired for DisplayPort alt mode (the ADT's dcpext0/1
+ * dp-switch-ufp-port and the ATC crossbars): a partner entering it keeps four
+ * DP lanes (pin assignments C and E) or two beside USB3 (D) instead of falling
+ * back to USB2. The PHYs take the usb3-dp calibration from the boot loader.
+ */
+&atcphy0 {
+	apple,dp-alt-mode;
 };
 
-/* Native radio recovery is required before admitting system sleep. */
-&pcie0 {
-	status = "okay";
+&atcphy1 {
+	apple,dp-alt-mode;
 };
 
-&dart_apcie0 {
-	status = "okay";
+/*
+ * On macOS 27.2 iBoot leaves dcpext0 and dcpext1 running the internal DCP's
+ * 26B123 image; the boot loader fills these with their firmware memory, as
+ * the J773g's, and the display gate then enables their Type-C routes.
+ */
+/ {
+	reserved-memory {
+		dcpext0_text: dcpext0-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext0_data: dcpext0-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext0_heap: dcpext0-heap@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_text: dcpext1-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_data: dcpext1-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext1_heap: dcpext1-heap@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+	};
 };
 
-&port00 {
-	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+&dcpext0 {
+	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
+	memory-region-names = "text", "data", "heap";
 };
 
-/* Each ACIO host powers its Type-C PHY down and up around a deep sleep with a dock. */
-&usb4_0_acio {
-	phys = <&atcphy0 PHY_TYPE_USB3>;
-	phy-names = "cio";
+&dcpext1 {
+	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
+	memory-region-names = "text", "data", "heap";
 };
 
-&usb4_1_acio {
-	phys = <&atcphy1 PHY_TYPE_USB3>;
-	phy-names = "cio";
+/*
+ * SWDF/SWUF can stay busy without end in CMD1 on the J713's SN201202x
+ * controllers (reproduced against a dual-role PD partner), wedging
+ * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ */
+&hpm0 {
+	apple,no-data-role-swap;
 };
 
-&ane_dart0 {
-	status = "okay";
+&hpm1 {
+	apple,no-data-role-swap;
 };
 
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
+#include "macbook-air-13-camera-cutout.dtsi"

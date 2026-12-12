@@ -261,6 +261,23 @@ brcmf_fweh_dequeue_event(struct brcmf_fweh_info *fweh)
 }
 
 /**
+ * brcmf_fweh_idle() - no firmware event is queued or being handled.
+ *
+ * @drvr: driver information object.
+ */
+bool brcmf_fweh_idle(struct brcmf_pub *drvr)
+{
+	struct brcmf_fweh_info *fweh = drvr->fweh;
+	unsigned long flags;
+	bool empty;
+
+	spin_lock_irqsave(&fweh->evt_q_lock, flags);
+	empty = list_empty(&fweh->event_q);
+	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
+	return empty && !work_busy(&fweh->event_work);
+}
+
+/**
  * brcmf_fweh_event_worker() - firmware event worker.
  *
  * @work: worker object.

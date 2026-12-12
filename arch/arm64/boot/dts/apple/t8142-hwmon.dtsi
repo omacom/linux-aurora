@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * SMC sensors shared by J704 and J813. J815 keeps its own
- * apple,discover-temperatures block (with a duplicate soc-die-keys/mTPL
- * copy) until it is verified on hardware.
+ * SMC sensors shared by J704, J813 and J815.
  */
 
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
+	#thermal-sensor-cells = <1>;
+
 	/*
 	 * CPU sensors respond to loads pinned to each cluster. The GPU keys
 	 * follow the M5 macOS sensor group; numbers identify sensors, not cores.

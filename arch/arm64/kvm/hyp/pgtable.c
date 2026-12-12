@@ -891,11 +891,19 @@ static bool stage2_unmap_defer_tlb_flush(struct kvm_pgtable *pgt)
 	return system_supports_tlb_range() && cpus_have_final_cap(ARM64_HAS_STAGE2_FWB);
 }
 
+struct stage2_unmap_data {
+	struct kvm_pgtable		*pgt;
+
+	/* IPA span of the leaves whose TLB invalidation was deferred */
+	u64				flush_start;
+	u64				flush_end;
+};
+
 static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 				struct kvm_s2_mmu *mmu,
 				struct kvm_pgtable_mm_ops *mm_ops)
 {
-	struct kvm_pgtable *pgt = ctx->arg;
+	struct stage2_unmap_data *data = ctx->arg;
 
 	/*
 	 * Clear the existing PTE, and perform break-before-make if it was
@@ -908,9 +916,15 @@ static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 		if (kvm_pte_table(ctx->old, ctx->level)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
 				     TLBI_TTL_UNKNOWN);
-		} else if (!stage2_unmap_defer_tlb_flush(pgt)) {
+		} else if (!stage2_unmap_defer_tlb_flush(data->pgt)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
 				     ctx->level);
+		} else {
+			u64 granule = kvm_granule_size(ctx->level);
+			u64 start = ALIGN_DOWN(ctx->addr, granule);
+
+			data->flush_start = min(data->flush_start, start);
+			data->flush_end = max(data->flush_end, start + granule);
 		}
 	}
 
@@ -921,6 +935,11 @@ static bool stage2_pte_cacheable(struct kvm_pgtable *pgt, kvm_pte_t pte)
 {
 	u64 memattr = pte & KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR;
 	return kvm_pte_valid(pte) && memattr == KVM_S2_MEMATTR(pgt, NORMAL);
+}
+
+bool kvm_pgtable_stage2_pte_is_normal(struct kvm_pgtable *pgt, kvm_pte_t pte)
+{
+	return stage2_pte_cacheable(pgt, pte);
 }
 
 static bool stage2_pte_executable(kvm_pte_t pte)
@@ -1155,7 +1174,8 @@ int kvm_pgtable_stage2_annotate(struct kvm_pgtable *pgt, u64 addr, u64 size,
 static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 			       enum kvm_pgtable_walk_flags visit)
 {
-	struct kvm_pgtable *pgt = ctx->arg;
+	struct stage2_unmap_data *data = ctx->arg;
+	struct kvm_pgtable *pgt = data->pgt;
 	struct kvm_s2_mmu *mmu = pgt->mmu;
 	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
 	kvm_pte_t *childp = NULL;
@@ -1198,16 +1218,27 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 int kvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 addr, u64 size)
 {
 	int ret;
+	struct stage2_unmap_data data = {
+		.pgt		= pgt,
+		.flush_start	= U64_MAX,
+	};
 	struct kvm_pgtable_walker walker = {
 		.cb	= stage2_unmap_walker,
-		.arg	= pgt,
+		.arg	= &data,
 		.flags	= KVM_PGTABLE_WALK_LEAF | KVM_PGTABLE_WALK_TABLE_POST,
 	};
 
 	ret = kvm_pgtable_walk(pgt, addr, size, &walker);
-	if (stage2_unmap_defer_tlb_flush(pgt))
-		/* Perform the deferred TLB invalidations */
-		kvm_tlb_flush_vmid_range(pgt->mmu, addr, size);
+
+	/*
+	 * Perform the deferred TLB invalidations, for the leaves the walk
+	 * actually cleared: a walk over an unmapped range, such as the
+	 * whole-IPA-space unmap of a sparse nested stage 2 on every MMU
+	 * notifier event, needs none.
+	 */
+	if (data.flush_end > data.flush_start)
+		kvm_tlb_flush_vmid_range(pgt->mmu, data.flush_start,
+					 data.flush_end - data.flush_start);
 
 	return ret;
 }
@@ -1489,6 +1520,26 @@ static int stage2_block_get_nr_page_tables(s8 level)
 	};
 }
 
+/*
+ * The memory type of a leaf, as the protection flags that
+ * stage2_set_prot_attr() turns back into it.
+ */
+static enum kvm_pgtable_prot stage2_pte_memattr_prot(struct kvm_pgtable *pgt,
+						     kvm_pte_t pte)
+{
+	kvm_pte_t memattr = pte & KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR;
+
+	if ((pgt->flags & KVM_PGTABLE_S2_AS_S1) ||
+	    memattr == KVM_S2_MEMATTR(pgt, NORMAL))
+		return 0;
+
+	if (memattr == KVM_S2_MEMATTR(pgt, NORMAL_NC))
+		return KVM_PGTABLE_PROT_NORMAL_NC;
+
+	/* The only other type stage2_set_prot_attr() installs is Device. */
+	return KVM_PGTABLE_PROT_DEVICE;
+}
+
 static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 			       enum kvm_pgtable_walk_flags visit)
 {
@@ -1535,7 +1586,9 @@ static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 
 	mmu = container_of(mc, struct kvm_s2_mmu, split_page_cache);
 	phys = kvm_pte_to_phys(pte);
-	prot = kvm_pgtable_stage2_pte_prot(pte);
+	/* The child entries keep the memory type of the block. */
+	prot = kvm_pgtable_stage2_pte_prot(pte) |
+	       stage2_pte_memattr_prot(mmu->pgt, pte);
 
 	childp = kvm_pgtable_stage2_create_unlinked(mmu->pgt, phys,
 						    level, prot, mc, force_pte);

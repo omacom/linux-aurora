@@ -11,6 +11,7 @@ int apple_pmp_link_device(struct device *consumer);
 int apple_pmp_set_device_power(u8 command, u16 device_id, u32 enabled);
 /* After the acknowledged AGX vote and successful GPU firmware startup. */
 int apple_pmp_t6030_gpu_ready(void);
+int apple_pmp_t602x_agx_vote(bool enable);
 #else
 static inline int apple_pmp_link_device(struct device *consumer)
 {
@@ -21,6 +22,11 @@ static inline int apple_pmp_set_device_power(u8 command, u16 device_id, u32 enab
 	return -ENODEV;
 }
 static inline int apple_pmp_t6030_gpu_ready(void)
+{
+	return -ENODEV;
+}
+
+static inline int apple_pmp_t602x_agx_vote(bool enable)
 {
 	return -ENODEV;
 }
@@ -49,4 +55,6 @@ struct apple_pmp_commit_stop {
 };
 
 int apple_pmp_sleep_prepare(const void *data, struct apple_pmp_commit_stop *stop);
+/* Rebuild the firmware session after a resume from disk (PM_POST_HIBERNATION). */
+int apple_pmp_restore(const void *data);
 #endif

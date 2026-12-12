@@ -9954,6 +9954,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
  * not hold up its wakee for longer than that; and only a waker alone on its
  * CPU, so at most one wakee is stacked on it. Tasks that wake many others are
  * spread by wake_wide() before this is considered.
+ *
+ * A workqueue worker never qualifies. A worker pool wakes an idle worker
+ * because it has work that no running worker has taken yet, and an unbound
+ * pool wakes the next one as each worker starts an item, so that items queued
+ * together run side by side. Stacked on the waking CPU, the woken workers take
+ * the items one after another instead.
  */
 static bool wake_short_local(struct task_struct *p, int cpu)
 {
@@ -9964,6 +9970,8 @@ static bool wake_short_local(struct task_struct *p, int cpu)
 	bool brief = false;
 
 	if (!in_task() || waker->sched_class != &fair_sched_class)
+		return false;
+	if (p->flags & PF_WQ_WORKER)
 		return false;
 	if (p->se.burst_avg > limit || waker->se.burst_avg > limit)
 		return false;
@@ -14463,7 +14471,8 @@ static inline int on_null_domain(struct rq *rq)
 static inline int find_new_ilb(void)
 {
 	struct cpumask *ilb_cpus;
-	int ilb_cpu, fallback = -1;
+	int ilb_cpu, best_cpu = -1, fallback = -1;
+	unsigned long best_cap = ULONG_MAX, fallback_cap = ULONG_MAX;
 
 	lockdep_assert_irqs_disabled();
 
@@ -14476,12 +14485,20 @@ static inline int find_new_ilb(void)
 		    housekeeping_cpumask(HK_TYPE_KERNEL_NOISE));
 
 	for_each_cpu(ilb_cpu, ilb_cpus) {
+		unsigned long cap;
+
 		if (!idle_cpu(ilb_cpu)) {
 			/*
-			 * Once an idle fallback exists, a busy CPU proves that
-			 * this core cannot be fully idle. Skip its siblings.
+			 * Once a fully idle core exists, or an idle fallback
+			 * with equal or lower capacity already exists, a busy
+			 * CPU proves that this core cannot yield a better
+			 * candidate. Skip its siblings.
 			 */
-			if (sched_smt_active() && fallback >= 0)
+			if (sched_smt_active() &&
+			    (best_cpu >= 0 ||
+			     (fallback >= 0 &&
+			      (!sched_asym_cpucap_active() ||
+			       fallback_cap <= arch_scale_cpu_capacity(ilb_cpu)))))
 				cpumask_andnot(ilb_cpus, ilb_cpus, cpu_smt_mask(ilb_cpu));
 			continue;
 		}
@@ -14489,13 +14506,23 @@ static inline int find_new_ilb(void)
 		/*
 		 * Running the idle load balancer on an idle sibling of a busy
 		 * SMT core can reduce the capacity available to its sibling. Prefer
-		 * a CPU whose entire core is idle, but retain the first idle CPU as
+		 * a CPU whose entire core is idle, but retain the first idle CPU
+		 * (or lowest-capacity idle CPU on asymmetric capacity systems) as
 		 * a fallback so idle balancing can still make progress when no fully
 		 * idle core exists.
 		 */
 		if (sched_smt_active() && !is_core_idle(ilb_cpu)) {
-			if (fallback < 0)
+			if (fallback < 0) {
 				fallback = ilb_cpu;
+				if (sched_asym_cpucap_active())
+					fallback_cap = arch_scale_cpu_capacity(ilb_cpu);
+			} else if (sched_asym_cpucap_active()) {
+				cap = arch_scale_cpu_capacity(ilb_cpu);
+				if (cap < fallback_cap) {
+					fallback = ilb_cpu;
+					fallback_cap = cap;
+				}
+			}
 
 			/*
 			 * The core is not idle, so there is no need to check
@@ -14506,18 +14533,31 @@ static inline int find_new_ilb(void)
 			continue;
 		}
 
-		return ilb_cpu;
+		if (!sched_asym_cpucap_active())
+			return ilb_cpu;
+
+		/*
+		 * On asymmetric CPU capacity systems, prefer a lower-capacity
+		 * idle CPU so higher-capacity cores can remain in deep idle
+		 * when smaller cores are available for NOHZ idle balancing.
+		 */
+		cap = arch_scale_cpu_capacity(ilb_cpu);
+		if (cap < best_cap) {
+			best_cpu = ilb_cpu;
+			best_cap = cap;
+		}
 	}
 
-	return fallback;
+	return best_cpu >= 0 ? best_cpu : fallback;
 }
 
 /*
  * Kick a CPU to do the NOHZ balancing, if it is time for it, via a cross-CPU
  * SMP function call (IPI).
  *
- * Prefer a CPU on a fully idle core in the HK_TYPE_KERNEL_NOISE housekeeping
- * set. Fall back to the first idle CPU when no fully idle core exists.
+ * Prefer a CPU on a fully idle core (and lower capacity on asymmetric CPU
+ * capacity systems) in the HK_TYPE_KERNEL_NOISE housekeeping set. Fall back
+ * to the first (or lowest-capacity) idle CPU when no fully idle core exists.
  */
 static void kick_ilb(unsigned int flags)
 {

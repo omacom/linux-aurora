@@ -39,6 +39,7 @@ struct nvkm_fifo_func {
 
 	void (*pause)(struct nvkm_fifo *, unsigned long *);
 	void (*start)(struct nvkm_fifo *, unsigned long *);
+	bool (*sched_idle)(struct nvkm_fifo *fifo);
 
 	int (*nonstall_ctor)(struct nvkm_fifo *);
 	void (*nonstall_dtor)(struct nvkm_fifo *);
@@ -115,6 +116,8 @@ void gf100_fifo_intr_ctxsw_timeout(struct nvkm_fifo *, u32);
 void gf100_fifo_mmu_fault_recover(struct nvkm_fifo *, struct nvkm_fault_data *);
 extern const struct nvkm_enum gf100_fifo_mmu_fault_access[];
 extern const struct nvkm_event_func gf100_fifo_nonstall;
+void gf100_fifo_intr_en_mask(struct nvkm_fifo *, u32 mask, u32 data);
+void gf100_fifo_intr_en_init(struct nvkm_fifo *, u32 data);
 bool gf100_runl_preempt_pending(struct nvkm_runl *);
 void gf100_runq_init(struct nvkm_runq *);
 bool gf100_runq_intr(struct nvkm_runq *, struct nvkm_runl *);
@@ -129,6 +132,7 @@ int gk104_fifo_chid_nr(struct nvkm_fifo *);
 int gk104_fifo_runl_ctor(struct nvkm_fifo *);
 void gk104_fifo_init(struct nvkm_fifo *);
 void gk104_fifo_init_pbdmas(struct nvkm_fifo *, u32);
+bool gk104_fifo_sched_idle(struct nvkm_fifo *fifo);
 irqreturn_t gk104_fifo_intr(struct nvkm_inth *);
 void gk104_fifo_intr_runlist(struct nvkm_fifo *);
 void gk104_fifo_intr_chsw(struct nvkm_fifo *);
@@ -148,8 +152,10 @@ void gk104_runq_init(struct nvkm_runq *);
 bool gk104_runq_intr(struct nvkm_runq *, struct nvkm_runl *);
 extern const struct nvkm_bitfield gk104_runq_intr_0_names[];
 bool gk104_runq_idle(struct nvkm_runq *);
+bool gk104_runq_busy(struct nvkm_runq *runq);
 extern const struct nvkm_engn_func gk104_engn;
 bool gk104_engn_chsw(struct nvkm_engn *);
+bool gk104_engn_idle(struct nvkm_engn *engn);
 int gk104_engn_cxid(struct nvkm_engn *, bool *cgid);
 int gk104_ectx_ctor(struct nvkm_engn *, struct nvkm_vctx *);
 extern const struct nvkm_engn_func gk104_engn_ce;

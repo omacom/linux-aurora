@@ -41,6 +41,18 @@ harness = r'''
         receipt.job_failed(affected)
     }
 
+    // The same policy for render pass slots: a passed abort abandons them until a later
+    // publication retires.
+    fn finish_render<const N: usize>(owners: &mut Lifetime<N>, unit: usize, receipt: Retirement, affected: bool) -> bool {
+        assert!(receipt.complete());
+        if receipt.owner_retired() {
+            assert!(owners.retire(unit));
+        } else {
+            owners.abandon(unit);
+        }
+        receipt.job_failed(affected)
+    }
+
     #[test]
     fn ten_thousand_affected_full_receipts_preserve_displacement() {
         let mut owners = Lifetime::<2>::new(false);
@@ -135,6 +147,32 @@ harness = r'''
     }
 
     #[test]
+    fn render_capacity_returns_after_every_recovery() {
+        // linux#5523: a client keeps every pass slot it may in flight, a recovery aborts them
+        // all, and another client's next render brings them back, ten thousand times.
+        let mut owners = Lifetime::<48>::new(true).ordered().reserve(2);
+        for recovery in 0..10_000u32 {
+            let pair = (recovery % 7) as u8;
+            let mut flight = 0u64;
+            while owners.admits(0) {
+                let Some(unit) = (0..48).find(|&k| owners.available(k)) else { break };
+                assert!(owners.claim(unit) && owners.publish_on(unit, pair));
+                flight |= 1 << unit;
+            }
+            for unit in (0..48).filter(|&k| flight & (1 << k) != 0) {
+                assert!(finish_render(&mut owners, unit, Retirement::Aborted, true));
+            }
+            assert!(!owners.exhausted());
+            let unit = (0..48).find(|&k| owners.available(k)).unwrap();
+            assert!(owners.claim(unit) && owners.publish_on(unit, 7));
+            assert!(!finish_render(&mut owners, unit, Retirement::Full, false));
+            assert_eq!(owners.take_released(), flight);
+            assert_eq!(owners.counts().abandoned, 0);
+            assert_eq!(owners.counts().quarantined, 0);
+        }
+    }
+
+    #[test]
     fn cross_vm_render_abort_isolates_innocent_flight_and_quarantines_only_aborted_slot() {
         let mut owners = Lifetime::<6>::new(true);
         // Client A claims slot 0; Client B concurrently claims slot 1.
@@ -172,7 +210,7 @@ tests = int(re.search(r'test result: ok\. (\d+) passed;', log)[1])
     'result': 'pass',
     'tests': tests,
     'scope': 'Production recovery decisions and owner ledger; CPU-only tests, no hardware recovery qualification.',
-    'known_limit': 'A genuine aborted owner remains quarantined until reboot; two-owner class capacity is bounded.',
+    'known_limit': 'A genuine aborted compute owner remains quarantined until reboot; an aborted render pass slot returns only after a later render fully retires; two-owner class capacity is bounded.',
     'source': {
         name: hashlib.sha256((production / name).read_bytes()).hexdigest()
         for name in ['recovery/logic.rs', 'pools/lifetime.rs', 'poll.rs', 'recovery.rs']

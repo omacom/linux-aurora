@@ -517,12 +517,175 @@ static void isp_test_exposure_control_gate(struct kunit *test)
 	v4l2_ctrl_handler_free(&isp->ctrl_handler);
 }
 
+static void isp_test_card_name(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	char card[32];
+
+	/* Older FaceTime HD Macs (and MacBook Neo) keep "FaceTime HD Camera". */
+	apple_isp_format_card_name("Apple MacBook Air (13-inch, M2, 2022)",
+				   false, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	apple_isp_format_card_name("Apple MacBook Neo (A18 Pro, 2026)",
+				   false, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	/* Center Stage Macs derive "<Mac model> Camera" from DT root /model. */
+	apple_isp_format_card_name("Apple MacBook Pro (14-inch, M5 Pro, 2026)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "MacBook Pro Camera");
+
+	apple_isp_format_card_name("Apple MacBook Air (13-inch, M4, 2025)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "MacBook Air Camera");
+
+	apple_isp_format_card_name("Apple iMac (24-inch, M4, 2024)",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "iMac Camera");
+
+	/* Missing, empty, or over-long model falls back safely. */
+	apple_isp_format_card_name(NULL, true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple ", true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple (2025)", true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+	apple_isp_format_card_name("Apple VeryLongModelNameThatExceedsCard",
+				   true, card, sizeof(card));
+	KUNIT_EXPECT_STREQ(test, card, "FaceTime HD Camera");
+
+	/* Both DT apple,center-stage and detected IMX958 trigger Center Stage. */
+	KUNIT_EXPECT_FALSE(test, apple_isp_is_center_stage(isp));
+	isp->center_stage = true;
+	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
+	isp->center_stage = false;
+	isp_get_current_format(isp)->version = 0x958;
+	KUNIT_EXPECT_FALSE(test, apple_isp_is_center_stage(isp));
+	isp->camera_detected = true;
+	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
+}
+
+static void isp_test_select_preset_large_dims(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_preset presets[] = {
+		{ .index = 0, .output_dim = { 320, 180 } },
+		{ .index = 1, .output_dim = { 640, 480 } },
+		{ .index = 2, .output_dim = { 1280, 720 } },
+	};
+
+	isp->presets = presets;
+	isp->num_presets = ARRAY_SIZE(presets);
+
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 320, 180, V4L2_PIX_FMT_NV12),
+			    &presets[0]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 640, 480, V4L2_PIX_FMT_NV12),
+			    &presets[1]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 1280, 720, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+
+	/* U32_MAX must pick the largest preset, not wrap to -1 near 320x180. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, U32_MAX, U32_MAX, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	/* Sum of two >0x40000000 deltas must not overflow signed int. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x40000500U, 0x40000500U,
+						    V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	/* Difference of 0x80000000 must not hit abs(INT_MIN) undefined behaviour. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x80000000U + 320,
+						    0x80000000U + 180, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x80000000U + 1280,
+						    0x80000000U + 720, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+}
+
+static void isp_test_desk_view_queue(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *main_fmt = isp_get_current_format(isp);
+	struct isp_preset main_preset = { .output_dim = { 640, 480 } };
+	unsigned int sizes[VB2_MAX_PLANES] = {};
+	unsigned int nbuffers = VB2_MAX_FRAME, num_planes = 0;
+
+	isp->dev = kunit_device_register(test, "apple-isp-desk-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	isp->hw = &isp_test_t6040;
+	isp->has_desk_view = true;
+	isp->desk_preset = (struct isp_preset){
+		.index = 6,
+		.input_dim = { 3040, 5760 },
+		.crop_offset = { 240, 960 },
+		.crop_size = { 2560, 1920 },
+		.output_dim = { 1920, 1440 },
+	};
+	isp->frame_rate = 30;
+	isp->desk_frame_rate = 25;
+
+	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, main_fmt, &main_preset,
+					     V4L2_PIX_FMT_NV12), 0);
+	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, &isp->desk_fmt,
+					     &isp->desk_preset,
+					     V4L2_PIX_FMT_NV12), 0);
+	KUNIT_ASSERT_EQ(test, isp_vb2_queue_init(isp), 0);
+	KUNIT_ASSERT_EQ(test, isp_vb2_init_queue(isp, &isp->desk_vbq), 0);
+
+	/* Desk queue uses its own 1920x1440 NV12 format without touching main. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->vbq), main_fmt);
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->desk_vbq),
+			    &isp->desk_fmt);
+	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->vbq), &isp->desk_vbq);
+	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->desk_vbq), &isp->vbq);
+
+	KUNIT_ASSERT_EQ(test, isp_vb2_queue_setup(&isp->desk_vbq, &nbuffers,
+						  &num_planes, sizes, NULL), 0);
+	KUNIT_EXPECT_EQ(test, nbuffers, ISP_MAX_BUFFERS);
+	KUNIT_EXPECT_EQ(test, num_planes, 1);
+	KUNIT_EXPECT_EQ(test, sizes[0], 1920U * 1440U * 3U / 2U);
+	KUNIT_EXPECT_EQ(test, main_fmt->total_size, (size_t)(640U * 480U * 3U / 2U));
+
+	/* Active queue selects stream format/rate and excludes the other node. */
+	isp->active_vbq = &isp->vbq;
+	KUNIT_EXPECT_FALSE(test, isp_stream_is_desk(isp));
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), main_fmt);
+	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 30U);
+	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->desk_vbq, 2), -EBUSY);
+
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_TRUE(test, isp_stream_is_desk(isp));
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), &isp->desk_fmt);
+	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 25U);
+	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), -EBUSY);
+
+	isp->active_vbq = NULL;
+	vb2_queue_release(&isp->desk_vbq);
+	vb2_queue_release(&isp->vbq);
+}
+
+static void isp_test_frame_rate_order(struct kunit *test)
+{
+	static const unsigned int expected[] = { 30, 25, 24, 20, 15, 60 };
+	struct v4l2_fract tpf;
+
+	KUNIT_ASSERT_EQ(test, isp_num_rates(60), ARRAY_SIZE(expected));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ(test, isp_rate_at(60, i), expected[i]);
+
+	tpf = (struct v4l2_fract){ 1, 30 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 30U);
+	tpf = (struct v4l2_fract){ 1, 60 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 60U);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
+	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),
+	KUNIT_CASE(isp_test_select_preset_large_dims),
 	KUNIT_CASE(isp_test_p010_format),
 	KUNIT_CASE(isp_test_p010_admission),
 	KUNIT_CASE(isp_test_p010_completion_identity),
@@ -532,6 +695,8 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_queue_init),
 	KUNIT_CASE(isp_test_reqbufs_limit),
 	KUNIT_CASE(isp_test_create_bufs_limit),
+	KUNIT_CASE(isp_test_desk_view_queue),
+	KUNIT_CASE(isp_test_frame_rate_order),
 	{}
 };
 

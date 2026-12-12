@@ -43,6 +43,12 @@ Each build signs its modules with a key generated for that build and deletes
 the private key afterwards. Our lab fleet kits are signed separately and are
 not published here.
 
+Edge builds include the source abbreviation, workflow run ID and attempt in
+`kernel.release`. This gives each signed build its own module directory and
+allows a boot trial to keep the saved build available for rollback. Consumers
+read the release string from `kernel.release`. The Arch package version keeps
+the channel name and uses the source commit time for its package release.
+
 ## Cutting a stable release
 
 Stable releases are time-boxed. On the release cadence:

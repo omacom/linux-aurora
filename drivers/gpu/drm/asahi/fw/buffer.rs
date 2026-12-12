@@ -146,15 +146,59 @@ pub(crate) struct ClusterBuffers {
     pub(crate) meta: GpuArray<u8>,
 }
 
-#[versions(AGX)]
-pub(crate) struct Scene {
+pub(crate) struct SceneScratch {
     pub(crate) user_buffer: GpuArray<u8>,
-    pub(crate) buffer: crate::buffer::Buffer::ver,
     pub(crate) tvb_heapmeta: GpuArray<u8>,
     pub(crate) tvb_tilemap: GpuArray<u8>,
-    pub(crate) tpc: Arc<GpuArray<u8>>,
-    pub(crate) clustering: Option<ClusterBuffers>,
     pub(crate) preempt_buf: GpuArray<u8>,
+    pub(crate) clustering: Option<ClusterBuffers>,
+}
+
+impl SceneScratch {
+    pub(crate) fn byte_len(&self) -> usize {
+        let mut total = self.user_buffer.len()
+            + self.tvb_heapmeta.len()
+            + self.tvb_tilemap.len()
+            + self.preempt_buf.len();
+        if let Some(c) = &self.clustering {
+            total += c.tilemaps.len() + c.meta.len();
+        }
+        total
+    }
+
+    pub(crate) fn scrub(&mut self) {
+        self.user_buffer.as_mut_slice().fill(0);
+        self.tvb_heapmeta.as_mut_slice().fill(0);
+        self.tvb_tilemap.as_mut_slice().fill(0);
+        self.preempt_buf.as_mut_slice().fill(0);
+        if let Some(c) = &mut self.clustering {
+            c.tilemaps.as_mut_slice().fill(0);
+            c.meta.as_mut_slice().fill(0);
+        }
+    }
+}
+
+pub(crate) enum SceneScratchHolder {
+    Unpooled(SceneScratch),
+    Pooled(crate::buffer::PooledSceneScratch),
+}
+
+impl core::ops::Deref for SceneScratchHolder {
+    type Target = SceneScratch;
+
+    fn deref(&self) -> &SceneScratch {
+        match self {
+            Self::Unpooled(s) => s,
+            Self::Pooled(p) => p,
+        }
+    }
+}
+
+#[versions(AGX)]
+pub(crate) struct Scene {
+    pub(crate) scratch: SceneScratchHolder,
+    pub(crate) buffer: crate::buffer::Buffer::ver,
+    pub(crate) tpc: Arc<GpuArray<u8>>,
     #[ver(G >= G14X)]
     pub(crate) control_word: GpuArray<u32>,
 }

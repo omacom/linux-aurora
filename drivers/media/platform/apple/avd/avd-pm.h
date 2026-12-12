@@ -8,16 +8,16 @@
 
 #include "avd-queue.h"
 
-#define AVD_PERF_FRAME_PIXELS		2200000ULL
+#define AVD_PERF_FRAME_PIXELS		9000000ULL
 #define AVD_PERF_WINDOW_MS		250ULL
-#define AVD_PERF_ENTER_PX_PER_MS	180000ULL
-#define AVD_PERF_EXIT_PX_PER_MS		135000ULL
+#define AVD_PERF_ENTER_PX_PER_MS	450000ULL
+#define AVD_PERF_EXIT_PX_PER_MS		350000ULL
 #define AVD_PERF_HOLD_MS		500ULL
 /*
- * Tier-1 backends expose 15 FIFO slots (7 on tier-0) and single-stream 1080p
- * players often decode-ahead 2-3 frames; engage on >= 4 frames in flight.
+ * Tier-1 backends expose 15 FIFO slots (7 on tier-0) and single-stream
+ * players can decode-ahead several B-frames; engage on >= 8 frames in flight.
  */
-#define AVD_PERF_INFLIGHT_HIGH		4U
+#define AVD_PERF_INFLIGHT_HIGH		8U
 
 struct avd_dma_release;
 

@@ -4,10 +4,12 @@
  * charge suite replaces apple_smc_read() and apple_smc_write() with a model
  * of the charge keys that can fail any one access.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 
 struct macsmc_power_test_context {
 	struct macsmc_power power;
@@ -52,8 +54,160 @@ static void macsmc_power_short_chte_test(struct kunit *test)
 			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 }
 
+static void macsmc_log_test_noop_work(struct work_struct *wrk)
+{
+}
+
+struct macsmc_log_test_ctx {
+	struct apple_smc smc1;
+	struct apple_smc smc2;
+	struct platform_device pdev1;
+	struct platform_device pdev2;
+	struct macsmc_power power1;
+	struct macsmc_power power2;
+	struct device *dev1;
+	struct device *dev2;
+	struct macsmc_power *saved_g_power;
+	bool saved_log_power;
+	struct task_struct *toggler;
+	atomic_t stop;
+	atomic_t dbg_reads;
+	atomic_t disable_during_dbg;
+};
+
+static int macsmc_log_test_read(struct apple_smc *smc, smc_key key,
+				void *buf, size_t size)
+{
+	struct macsmc_log_test_ctx *lctx =
+		container_of(smc, struct macsmc_log_test_ctx, smc1);
+	struct kernel_param kp = { .arg = &log_power };
+
+	atomic_inc(&lctx->dbg_reads);
+	if (atomic_xchg(&lctx->disable_during_dbg, 0))
+		macsmc_log_power_set("0", &kp);
+	return -ENOENT;
+}
+
+static int macsmc_log_toggler_fn(void *data)
+{
+	struct macsmc_log_test_ctx *lctx = data;
+	struct kernel_param kp = { .arg = &log_power };
+
+	while (!kthread_should_stop() && !atomic_read(&lctx->stop)) {
+		macsmc_log_power_set("1", &kp);
+		macsmc_log_power_set("0", &kp);
+		cond_resched();
+	}
+	return 0;
+}
+
+static void macsmc_log_test_cleanup(void *data)
+{
+	struct macsmc_log_test_ctx *lctx = data;
+
+	atomic_set(&lctx->stop, 1);
+	if (lctx->toggler) {
+		kthread_stop_put(lctx->toggler);
+		lctx->toggler = NULL;
+	}
+	disable_delayed_work_sync(&lctx->power1.dbg_log_work);
+	disable_delayed_work_sync(&lctx->power2.dbg_log_work);
+	cancel_work_sync(&lctx->power1.critical_work);
+	cancel_work_sync(&lctx->power2.critical_work);
+	mutex_lock(&macsmc_power_dbg_lock);
+	g_power = lctx->saved_g_power;
+	WRITE_ONCE(log_power, lctx->saved_log_power);
+	mutex_unlock(&macsmc_power_dbg_lock);
+}
+
+static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
+{
+	struct kernel_param kp = { .arg = &log_power };
+	struct macsmc_log_test_ctx *lctx;
+	struct task_struct *task;
+
+	lctx = kunit_kzalloc(test, sizeof(*lctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lctx);
+	lctx->dev1 = kunit_device_register(test, "macsmc-pwr1");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, lctx->dev1);
+	lctx->dev2 = kunit_device_register(test, "macsmc-pwr2");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, lctx->dev2);
+
+	BLOCKING_INIT_NOTIFIER_HEAD(&lctx->smc1.event_handlers);
+	BLOCKING_INIT_NOTIFIER_HEAD(&lctx->smc2.event_handlers);
+	lctx->power1.dev = lctx->dev1;
+	lctx->power1.smc = &lctx->smc1;
+	INIT_WORK(&lctx->power1.critical_work, macsmc_power_critical_work);
+	INIT_DELAYED_WORK(&lctx->power1.dbg_log_work, macsmc_log_test_noop_work);
+	dev_set_drvdata(&lctx->pdev1.dev, &lctx->power1);
+
+	lctx->power2.dev = lctx->dev2;
+	lctx->power2.smc = &lctx->smc2;
+	INIT_WORK(&lctx->power2.critical_work, macsmc_power_critical_work);
+	INIT_DELAYED_WORK(&lctx->power2.dbg_log_work, macsmc_log_test_noop_work);
+	dev_set_drvdata(&lctx->pdev2.dev, &lctx->power2);
+
+	lctx->saved_g_power = g_power;
+	lctx->saved_log_power = log_power;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, macsmc_log_test_cleanup, lctx));
+
+	/* Turning log_power off must cancel any pending delayed debug work. */
+	g_power = &lctx->power1;
+	WRITE_ONCE(log_power, true);
+	schedule_delayed_work(&lctx->power1.dbg_log_work, 10 * HZ);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+	KUNIT_EXPECT_EQ(test, macsmc_log_power_set("0", &kp), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	/*
+	 * macsmc_dbg_work() must skip macsmc_do_dbg() when log_power is off,
+	 * serialize self-requeue against an in-flight off transition so no
+	 * follow-up poll is left queued, and re-arm normally while enabled.
+	 */
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_log_test_read);
+	atomic_set(&lctx->dbg_reads, 0);
+	atomic_set(&lctx->disable_during_dbg, 0);
+	WRITE_ONCE(log_power, false);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	WRITE_ONCE(log_power, true);
+	atomic_set(&lctx->disable_during_dbg, 1);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_GT(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(log_power));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	WRITE_ONCE(log_power, true);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+	KUNIT_EXPECT_EQ(test, macsmc_log_power_set("0", &kp), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+	kunit_deactivate_static_stub(test, apple_smc_read);
+
+	/* Removing a non-active instance must not clear another instance's g_power. */
+	g_power = &lctx->power2;
+	macsmc_power_remove(&lctx->pdev1);
+	KUNIT_EXPECT_PTR_EQ(test, g_power, &lctx->power2);
+
+	/* Concurrent parameter toggling must serialize cleanly against remove(). */
+	task = kthread_create(macsmc_log_toggler_fn, lctx, "macsmc-log-test");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	get_task_struct(task);
+	lctx->toggler = task;
+	wake_up_process(task);
+
+	msleep(20);
+	macsmc_power_remove(&lctx->pdev2);
+	KUNIT_EXPECT_NULL(test, g_power);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power2.dbg_log_work));
+}
+
 static struct kunit_case macsmc_power_test_cases[] = {
 	KUNIT_CASE(macsmc_power_short_chte_test),
+	KUNIT_CASE(macsmc_power_log_param_lifecycle_test),
 	{}
 };
 
@@ -87,6 +241,7 @@ struct macsmc_charge_test {
 	u8 ch0c;
 	u32 chte;
 	u8 ch0j;
+	u8 chie;
 	u32 ch0r;
 	u8 buic;
 
@@ -117,7 +272,8 @@ static bool charge_test_key_is_charge_setting(smc_key key)
 {
 	return key == SMC_KEY(CHLS) || key == SMC_KEY(CH0I) ||
 	       key == SMC_KEY(CH0C) || key == SMC_KEY(CHTE) ||
-	       key == SMC_KEY(CH0J) || key == SMC_KEY(CH0R) || key == SMC_KEY(BUIC);
+	       key == SMC_KEY(CH0J) || key == SMC_KEY(CHIE) ||
+	       key == SMC_KEY(CH0R) || key == SMC_KEY(BUIC);
 }
 
 static void charge_test_log(struct macsmc_charge_test *t, smc_key key, bool write,
@@ -159,6 +315,8 @@ static int charge_test_read(struct apple_smc *smc, smc_key key, void *buf, size_
 		value = t->chte;
 	} else if (key == SMC_KEY(CH0R) && size == sizeof(u32)) {
 		value = t->ch0r;
+	} else if (key == SMC_KEY(CHIE) && size == sizeof(u8)) {
+		value = t->chie;
 	} else if (key == SMC_KEY(BUIC) && size == sizeof(u8)) {
 		value = t->buic;
 	} else {
@@ -203,7 +361,9 @@ static int charge_test_write(struct apple_smc *smc, smc_key key, const void *buf
 			t->ch0r |= CH0R_NOAC_CH0J;
 		else
 			t->ch0r &= ~CH0R_NOAC_CH0J;
-	} else
+	} else if (key == SMC_KEY(CHIE) && size == sizeof(u8))
+		t->chie = value;
+	else
 		KUNIT_FAIL(t->test, "unexpected write of %08x, %zu bytes", key, size);
 	/* An SMC write reply may echo the request length; it is not an error. */
 	return size;
@@ -276,7 +436,7 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 	struct macsmc_power *p = &t->power;
 	unsigned int combo;
 
-	for (combo = 0; combo < 64; combo++) {
+	for (combo = 0; combo < 128; combo++) {
 		unsigned int got;
 
 		p->has_ch0i = combo & BIT(0);
@@ -285,14 +445,16 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 		p->has_chls = combo & BIT(3);
 		p->has_chwa = combo & BIT(4);
 		p->has_ch0j = combo & BIT(5);
+		p->has_chie = combo & BIT(6);
 		got = macsmc_battery_charge_behaviours(p);
 
 		KUNIT_EXPECT_EQ_MSG(test, !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)),
-				    p->has_ch0i || p->has_ch0c || p->has_chte || p->has_chls,
+				    p->has_ch0i || p->has_ch0c || p->has_chte ||
+				    p->has_chls || p->has_chie,
 				    "combo %u", combo);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)),
-				    p->has_ch0i || p->has_ch0j, "combo %u", combo);
+				    p->has_ch0i || p->has_ch0j || p->has_chie, "combo %u", combo);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)),
 				    p->has_chte || p->has_ch0c || p->has_chls, "combo %u", combo);
@@ -305,6 +467,7 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 	}
 
 	/* CHWA alone offers no behaviour, as before; CHLS alone offers both autos and the hold */
+	p->has_chie = false;
 	p->has_ch0j = false;
 	p->has_ch0i = false;
 	p->has_ch0c = false;
@@ -415,14 +578,12 @@ static void macsmc_charge_auto_discharge_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE);
 
 	/* The threshold reads past the bit */
-	t->expect_locked = false;
 	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 					      &value), 0);
 	KUNIT_EXPECT_EQ(test, value, 80);
 	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 					      &value), 0);
 	KUNIT_EXPECT_EQ(test, value, 75);
-	t->expect_locked = true;
 
 	/* auto clears it again and keeps the limit */
 	t->nops = 0;
@@ -696,11 +857,9 @@ static void macsmc_charge_hold_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 
 	/* The threshold still reads, and is set as, the user's own */
-	t->expect_locked = false;
 	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 					      &value), 0);
 	KUNIT_EXPECT_EQ(test, value, 80);
-	t->expect_locked = true;
 	t->nops = 0;
 	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 					      70), 0);
@@ -783,10 +942,418 @@ static void macsmc_charge_inflow_off_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 }
 
+/* Where CHIE exists, force-discharge automatically uses CHIE=0x08 and clears cleanly. */
+static void macsmc_charge_chie_inflow_off_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	int value;
+
+	t->power.has_ch0j = true;
+	t->power.has_chie = true;
+	t->power.has_chls = true;
+	t->chls = 0x0050;
+	t->ch0j = CH0J_INFLOW_OFF;
+	t->ch0r = CH0R_NOAC_CH0J;
+
+	/* With CHIE present alongside CH0J: clears stale CH0J and writes CHIE=0x08 */
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
+
+	/* Hold clears CHIE before setting CHLS_HOLD */
+	t->buic = 50;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 50));
+
+	/* Auto clears CHIE and restores the CHLS limit */
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, 0x0050);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+
+	/* With CHIE present alongside CH0I: clears stale CH0I and writes CHIE=0x08 */
+	t->power.has_ch0j = false;
+	t->power.has_ch0i = true;
+	t->ch0i = 1;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0i, 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+
+	/* CHIE alone (without CH0I or CH0J) works for force-discharge and auto */
+	t->power.has_ch0i = false;
+	t->power.has_chls = false;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
+}
+
+/*
+ * Switching from force-discharge to inhibit-charge must turn external power
+ * back on across all inhibit backends (CHTE, CH0C, CHLS) and inflow-off keys
+ * (CHIE, CH0J, CH0I), and unsupported inhibit-charge must not touch CHIE.
+ */
+static void macsmc_charge_inhibit_clears_inflow_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	int value;
+
+	/* CHIE + CH0J + CHTE: auto <-> force-discharge <-> inhibit-charge */
+	t->power.has_chie = true;
+	t->power.has_ch0j = true;
+	t->power.has_chte = true;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
+
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 1U);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
+
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 0U);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
+
+	/* CHIE + CH0C */
+	t->nops = 0;
+	t->power.has_chte = false;
+	t->power.has_ch0j = false;
+	t->power.has_ch0c = true;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0c, 1);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0c, 0);
+
+	/* CH0J + CH0C (no CHIE) */
+	t->nops = 0;
+	t->power.has_chie = false;
+	t->power.has_ch0j = true;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, CH0J_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0r, 0U);
+	KUNIT_EXPECT_EQ(test, t->ch0c, 1);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0c, 0);
+
+	/* CH0I + CHTE (older SMC without CHIE) */
+	t->nops = 0;
+	t->power.has_ch0j = false;
+	t->power.has_ch0c = false;
+	t->power.has_ch0i = true;
+	t->power.has_chte = true;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0i, 1);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0i, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 1U);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->ch0i, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 0U);
+
+	/* CHIE + CH0J + CHLS: auto-discharge and hold transitions */
+	t->nops = 0;
+	t->power.has_ch0i = false;
+	t->power.has_chte = false;
+	t->power.has_chie = true;
+	t->power.has_ch0j = true;
+	t->power.has_chls = true;
+	t->chls = 0x0050;
+	t->buic = 60;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(0x0050 | CHLS_FORCE_DISCHARGE));
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &value), 0);
+	KUNIT_EXPECT_EQ(test, value, POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, (u16)(CHLS_HOLD | 60));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), 0);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, 0x0050);
+
+	/* CHIE alone: unsupported inhibit-charge returns -EOPNOTSUPP without clearing CHIE */
+	t->power.has_ch0j = false;
+	t->power.has_chls = false;
+	t->chie = CHIE_INFLOW_OFF;
+	t->nops = 0;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, charge_test_writes(t), 0U);
+}
+
+/*
+ * Turning inflow back on clears CHIE first and tries every inflow-off key
+ * even if one write fails, so a single SMC fault never leaves power cut.
+ */
+static void macsmc_charge_inflow_on_fault_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+
+	/* auto: CHIE=0x08 and failing CH0J write still clears CHIE first */
+	t->power.has_chie = true;
+	t->power.has_ch0j = true;
+	t->power.has_chls = true;
+	t->chls = 0x0050;
+	t->chie = CHIE_INFLOW_OFF;
+	t->fail_key = SMC_KEY(CH0J);
+	t->fail_write = true;
+	t->fail_err = -EIO;
+	t->nops = 0;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), -EIO);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	charge_test_expect_op(test, t, 1, SMC_KEY(CHIE), true, 0);
+	charge_test_expect_op(test, t, 2, SMC_KEY(CH0J), true, 0);
+
+	/* auto-discharge: same CH0J fault still clears CHIE and leaves CHLS untouched */
+	t->nops = 0;
+	t->chie = CHIE_INFLOW_OFF;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE), -EIO);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chls, 0x0050);
+
+	/* auto: failing CHIE write still clears stale CH0J and reports -EIO */
+	t->nops = 0;
+	t->chie = CHIE_INFLOW_OFF;
+	t->ch0j = CH0J_INFLOW_OFF;
+	t->ch0r = CH0R_NOAC_CH0J;
+	t->fail_key = SMC_KEY(CHIE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO), -EIO);
+	KUNIT_EXPECT_EQ(test, t->chie, CHIE_INFLOW_OFF);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0r, 0U);
+
+	/* inhibit-charge with CHTE: failing CH0J write still clears CHIE and skips CHTE */
+	t->nops = 0;
+	t->power.has_chls = false;
+	t->power.has_chte = true;
+	t->chie = CHIE_INFLOW_OFF;
+	t->chte = 0;
+	t->fail_key = SMC_KEY(CH0J);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), -EIO);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 0U);
+
+	/* inhibit-charge with CHTE: failing CHIE write still clears CH0J and skips CHTE */
+	t->nops = 0;
+	t->chie = CHIE_INFLOW_OFF;
+	t->ch0j = CH0J_INFLOW_OFF;
+	t->ch0r = CH0R_NOAC_CH0J;
+	t->fail_key = SMC_KEY(CHIE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), -EIO);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+	KUNIT_EXPECT_EQ(test, t->chte, 0U);
+
+	/* force-discharge: failing CHIE write leaves external power on */
+	t->nops = 0;
+	t->chie = 0;
+	t->ch0j = 0;
+	t->ch0r = 0;
+	t->fail_key = SMC_KEY(CHIE);
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE), -EIO);
+	KUNIT_EXPECT_EQ(test, t->chie, 0);
+	KUNIT_EXPECT_EQ(test, t->ch0j, 0);
+}
+
+/* CHIE is only usable when SMC metadata reports a 1-byte readable+writable key. */
+static void macsmc_charge_chie_key_info_test(struct kunit *test)
+{
+	static const struct {
+		struct apple_smc_key_info info;
+		bool usable;
+	} cases[] = {
+		{ { .size = 1, .flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE }, true },
+		{ { .size = 1, .flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE |
+					APPLE_SMC_FUNCTION }, true },
+		{ { .size = 1, .flags = APPLE_SMC_READABLE }, false },
+		{ { .size = 1, .flags = APPLE_SMC_WRITABLE }, false },
+		{ { .size = 1, .flags = 0 }, false },
+		{ { .size = 0, .flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE }, false },
+		{ { .size = 2, .flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE }, false },
+		{ { .size = 4, .flags = APPLE_SMC_READABLE | APPLE_SMC_WRITABLE }, false },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		KUNIT_EXPECT_EQ_MSG(test, macsmc_chie_key_usable(&cases[i].info),
+				    cases[i].usable, "case %u", i);
+}
+
+struct charge_test_reader {
+	struct macsmc_charge_test *t;
+	struct task_struct *task;
+	struct completion done;
+	int ret;
+	int value;
+};
+
+static int charge_test_reader_fn(void *data)
+{
+	struct charge_test_reader *r = data;
+
+	current->kunit_test = r->t->test;
+	r->ret = charge_test_get(r->t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+				 &r->value);
+	current->kunit_test = NULL;
+	complete_all(&r->done);
+	return 0;
+}
+
+static struct charge_test_reader *charge_test_active_reader;
+
+static void charge_test_reader_cleanup(void *data)
+{
+	struct charge_test_reader *r = data;
+
+	if (r->task) {
+		kthread_stop_put(r->task);
+		r->task = NULL;
+	}
+	charge_test_active_reader = NULL;
+}
+
+static void charge_test_start_reader(struct macsmc_charge_test *t)
+{
+	struct charge_test_reader *r = charge_test_active_reader;
+	struct task_struct *task;
+
+	task = kthread_create(charge_test_reader_fn, r, "macsmc-charge-rd");
+	if (IS_ERR(task)) {
+		KUNIT_FAIL(t->test, "no reader thread: %ld", PTR_ERR(task));
+		r->ret = PTR_ERR(task);
+		complete(&r->done);
+		return;
+	}
+	get_task_struct(task);
+	r->task = task;
+	wake_up_process(task);
+	/* Serialized, the threshold reader cannot complete while charge_lock is held. */
+	t->writer_early = wait_for_completion_timeout(&r->done, msecs_to_jiffies(100));
+}
+
+/*
+ * Reading CHARGE_CONTROL_{START,END}_THRESHOLD accesses CHLS and
+ * chls_user_limit and must serialize under charge_lock with writers.
+ */
+static void macsmc_charge_threshold_read_serialized_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	struct charge_test_reader *r;
+	int value;
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	r->t = t;
+	init_completion(&r->done);
+	charge_test_active_reader = r;
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, charge_test_reader_cleanup, r));
+
+	t->power.has_chls = true;
+	t->chls = 0x0050;
+	t->buic = 63;
+
+	/* Direct reads must hold charge_lock. */
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+					      &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 80);
+	KUNIT_EXPECT_EQ(test, charge_test_get(t, POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+					      &value), 0);
+	KUNIT_EXPECT_EQ(test, value, 75);
+
+	/* Concurrent reader started mid-hold must wait for charge_lock. */
+	t->on_chls_read = charge_test_start_reader;
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&r->done, msecs_to_jiffies(1000)), 0UL);
+	charge_test_active_reader = NULL;
+
+	KUNIT_EXPECT_FALSE(test, t->writer_early);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->writer_unlocked), 0);
+	KUNIT_EXPECT_EQ(test, r->ret, 0);
+	KUNIT_EXPECT_EQ(test, r->value, 80);
+}
+
 static struct kunit_case macsmc_charge_test_cases[] = {
 	KUNIT_CASE(macsmc_charge_hold_test),
 	KUNIT_CASE(macsmc_charge_hold_not_used_with_chte_test),
 	KUNIT_CASE(macsmc_charge_inflow_off_test),
+	KUNIT_CASE(macsmc_charge_chie_inflow_off_test),
+	KUNIT_CASE(macsmc_charge_inhibit_clears_inflow_test),
+	KUNIT_CASE(macsmc_charge_inflow_on_fault_test),
+	KUNIT_CASE(macsmc_charge_chie_key_info_test),
 	KUNIT_CASE(macsmc_charge_behaviours_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_fault_test),
@@ -797,6 +1364,7 @@ static struct kunit_case macsmc_charge_test_cases[] = {
 	KUNIT_CASE(macsmc_charge_auto_partial_failure_test),
 	KUNIT_CASE(macsmc_charge_get_precedence_test),
 	KUNIT_CASE(macsmc_charge_serialized_test),
+	KUNIT_CASE(macsmc_charge_threshold_read_serialized_test),
 	KUNIT_CASE(macsmc_charge_clear_stray_discharge_test),
 	{}
 };
@@ -812,6 +1380,7 @@ struct macsmc_ac_test {
 	struct apple_smc smc;
 	struct macsmc_power power;
 	u32 pdtr;
+	s64 baac;
 	int err;
 };
 
@@ -819,12 +1388,17 @@ static int ac_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t si
 {
 	struct macsmc_ac_test *t = container_of(smc, struct macsmc_ac_test, smc);
 
-	if (key != SMC_KEY(PDTR) || size != sizeof(u32))
-		return -EINVAL;
 	if (t->err)
 		return t->err;
-	memcpy(buf, &t->pdtr, size);
-	return size;
+	if (key == SMC_KEY(PDTR) && size == sizeof(u32)) {
+		memcpy(buf, &t->pdtr, size);
+		return size;
+	}
+	if (key == SMC_KEY(BAAC) && size == sizeof(s64)) {
+		memcpy(buf, &t->baac, size);
+		return size;
+	}
+	return -EINVAL;
 }
 
 static int macsmc_ac_test_init(struct kunit *test)
@@ -861,8 +1435,147 @@ static void macsmc_ac_power_now_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), -EIO);
 }
 
+static void macsmc_battery_charge_counter_test(struct kunit *test)
+{
+	struct macsmc_ac_test *t = test->priv;
+	int uah = 12345;
+
+	/* Exact mAh boundaries: 3600 mA*s == 1000 uAh */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(0), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(3600), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-3600), -1000);
+
+	/* Remainder symmetry around 18 mA*s == 5 uAh */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(17), 4);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-17), -4);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(18), 5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-18), -5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(19), 5);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-19), -5);
+
+	/* Clamping without signed 64-bit multiplication overflow */
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(S64_MAX), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(S64_MIN), INT_MIN);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941129LL), INT_MAX - 1);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941130LL), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(7730941133LL), INT_MAX);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941130LL), INT_MIN + 1);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941133LL), INT_MIN);
+	KUNIT_EXPECT_EQ(test, macsmc_baac_to_uah(-7730941137LL), INT_MIN);
+
+	/* End-to-end SMC BAAC read and error handling */
+	t->baac = -53721;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), 0);
+	KUNIT_EXPECT_EQ(test, uah, -14922);
+
+	t->baac = 8490;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), 0);
+	KUNIT_EXPECT_EQ(test, uah, 2358);
+
+	t->err = -EIO;
+	uah = 777;
+	KUNIT_EXPECT_EQ(test, macsmc_battery_read_charge_counter(&t->power, &uah), -EIO);
+	KUNIT_EXPECT_EQ(test, uah, 777);
+}
+
+/* NaN and Infinity floats must fail with -ENODATA without clobbering *uw. */
+static void macsmc_ac_power_now_ieee754_specials_test(struct kunit *test)
+{
+	static const u32 specials[] = {
+		0x7f800000, /* +Inf */
+		0xff800000, /* -Inf */
+		0x7fc00000, /* +qNaN */
+		0xffc00000, /* -qNaN */
+		0x7f800001, /* +sNaN */
+	};
+	struct macsmc_ac_test *t = test->priv;
+	unsigned int i;
+	int uw;
+
+	for (i = 0; i < ARRAY_SIZE(specials); i++) {
+		t->pdtr = specials[i];
+		uw = 777;
+		KUNIT_EXPECT_EQ_MSG(test, macsmc_ac_read_power_now(&t->power, &uw),
+				    -ENODATA, "special %#x", specials[i]);
+		KUNIT_EXPECT_EQ_MSG(test, uw, 777, "special %#x", specials[i]);
+	}
+
+	/* Negative zero, subnormal, and normal negative values still decode. */
+	t->pdtr = 0x80000000;
+	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), 0);
+	KUNIT_EXPECT_EQ(test, uw, 0);
+
+	t->pdtr = 0x00000001;
+	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), 0);
+	KUNIT_EXPECT_EQ(test, uw, 0);
+
+	t->pdtr = 0xc1480000; /* -12.5 W */
+	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), 0);
+	KUNIT_EXPECT_EQ(test, uw, -12500000);
+}
+
+/* Failed SMC reads must not overwrite val->intval with uninitialized data. */
+static void macsmc_power_get_property_error_preserves_val_test(struct kunit *test)
+{
+	static const enum power_supply_property batt_props[] = {
+		POWER_SUPPLY_PROP_CAPACITY,
+		POWER_SUPPLY_PROP_VOLTAGE_NOW,
+		POWER_SUPPLY_PROP_CURRENT_NOW,
+		POWER_SUPPLY_PROP_POWER_NOW,
+		POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+		POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+		POWER_SUPPLY_PROP_VOLTAGE_MIN,
+		POWER_SUPPLY_PROP_VOLTAGE_MAX,
+		POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+		POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+		POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+		POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+		POWER_SUPPLY_PROP_CHARGE_FULL,
+		POWER_SUPPLY_PROP_CHARGE_NOW,
+		POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+		POWER_SUPPLY_PROP_ENERGY_FULL,
+		POWER_SUPPLY_PROP_ENERGY_NOW,
+		POWER_SUPPLY_PROP_TEMP,
+		POWER_SUPPLY_PROP_CYCLE_COUNT,
+		POWER_SUPPLY_PROP_HEALTH,
+	};
+	static const enum power_supply_property ac_props[] = {
+		POWER_SUPPLY_PROP_ONLINE,
+		POWER_SUPPLY_PROP_VOLTAGE_NOW,
+		POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+		POWER_SUPPLY_PROP_INPUT_POWER_LIMIT,
+	};
+	struct macsmc_ac_test *t = test->priv;
+	struct power_supply psy = { .drv_data = &t->power };
+	union power_supply_propval val;
+	unsigned int i;
+
+	t->err = -EIO;
+	t->power.num_cells = 3;
+	t->power.nominal_voltage_mv = 11400;
+
+	for (i = 0; i < ARRAY_SIZE(batt_props); i++) {
+		val.intval = 0x12345678;
+		KUNIT_EXPECT_EQ_MSG(test, macsmc_battery_get_property(&psy, batt_props[i], &val),
+				    -EIO, "batt prop %d", batt_props[i]);
+		KUNIT_EXPECT_EQ_MSG(test, val.intval, 0x12345678,
+				    "batt prop %d clobbered val", batt_props[i]);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ac_props); i++) {
+		val.intval = 0x12345678;
+		KUNIT_EXPECT_EQ_MSG(test, macsmc_ac_get_property(&psy, ac_props[i], &val),
+				    -EIO, "ac prop %d", ac_props[i]);
+		KUNIT_EXPECT_EQ_MSG(test, val.intval, 0x12345678,
+				    "ac prop %d clobbered val", ac_props[i]);
+	}
+}
+
 static struct kunit_case macsmc_ac_test_cases[] = {
 	KUNIT_CASE(macsmc_ac_power_now_test),
+	KUNIT_CASE(macsmc_ac_power_now_ieee754_specials_test),
+	KUNIT_CASE(macsmc_battery_charge_counter_test),
+	KUNIT_CASE(macsmc_power_get_property_error_preserves_val_test),
 	{}
 };
 

@@ -163,6 +163,24 @@ void ave_stamp_command(const struct ave_fw_abi *abi, u8 *cmd, u64 timeout,
 	ave_put64(cmd, abi->created_offset, created);
 }
 
+/* 6070.11.1 firmware rate-control mode for both CBR and VBR. */
+#define AVE_6070_RC_ON 1
+
+/*
+ * With rate_control the 6070 firmware takes fps_int / 1 in Start and spends
+ * bitrate / fps_int on each frame. Scale a target rate for negotiated
+ * fps_num / fps_den so bits per frame match the requested cadence.
+ */
+static u32 ave_scale_rate(u32 rate, u32 fps_int, u32 fps_num, u32 fps_den)
+{
+	if (!fps_num || !fps_den || (u64)fps_int * fps_den == fps_num)
+		return rate;
+	return min_t(u64,
+		     mul_u64_u64_div_u64((u64)rate * fps_int, fps_den,
+					 fps_num),
+		     U32_MAX);
+}
+
 /* Throughput modes: 3 codes for quality, 5 prioritizes speed (as macOS) */
 #define AVE_THROUGHPUT_QUALITY 3
 #define AVE_THROUGHPUT_SPEED 5
@@ -357,10 +375,11 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 			    sess->ref_a[i].size);
 		ave_put_buf(fw, cmd, &l->ref_b, i, &sess->ref_b[i],
 			    sess->ref_b[i].size);
-		ave_put_buf(fw, cmd, &l->ref_c, i, &sess->ref_c[i],
-			    sess->ref_c[i].size);
+		ave_write_surface(fw, cmd, &l->ref_c, i,
+				  sess->ref_c[i].dma + sess->ref_c_meta,
+				  sess->ref_c[i].size);
 		ave_write_surface(fw, cmd, &l->ref_c_alias, i,
-				  sess->ref_c[i].dma, 0);
+				  sess->ref_c[i].dma, sess->ref_c_meta);
 		ave_put_buf(fw, cmd, &l->ref_d, i, &sess->ref_d[i],
 			    sess->ref_d[i].size);
 	}
@@ -370,8 +389,10 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 		ave_put32(cmd, l->lfs_count, p->refs);
 		ave_put32(cmd, l->slots_count, p->slots);
 		ave_put32(cmd, l->meta_count, p->slots);
-		ave_put32(cmd, l->mb_count, p->rc_mode == 3 ? 3 : 1);
-		if (p->rc_mode == 3)
+		bool three_mb = p->rc_mode == 3 || p->gen19;
+
+		ave_put32(cmd, l->mb_count, three_mb ? 3 : 1);
+		if (three_mb)
 			for (unsigned int i = 0; i < 2; i++)
 				ave_put_buf(fw, cmd, &l->mb, i + 1,
 					    &sess->mb_extra[i],
@@ -405,6 +426,9 @@ static int ave_start_surfaces(struct ave_session *sess, u8 *cmd,
 			ave_write_surface(fw, cmd, &l->tiles[i], 1, 0, 0);
 		}
 	}
+	if (l->lrs_neighbor_mv.address && sess->lrs_neighbor_mv.dma)
+		ave_put_buf(fw, cmd, &l->lrs_neighbor_mv, 0,
+			    &sess->lrs_neighbor_mv, sess->lrs_neighbor_mv.size);
 	if (hevc)
 		for (unsigned int i = 0; i < 2; i++)
 			ave_put_buf(fw, cmd, &l->hevc_extra, i,
@@ -526,6 +550,17 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
 /* IPPP selects 0..3; IbP selects 0..6 and has a possible index-7 arm. */
 #define AVE_6070_HEVC_RPS_SETS_LOW_DELAY	4
 #define AVE_6070_HEVC_RPS_SETS_REORDER	8
+/* HEVC SPS VUI fields relative to l->hevc_vui (ITU-T H.265 Annex E). */
+#define AVE_HEVC_VUI_PRESENT			0x00	/* u8 */
+#define AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT	0x11	/* u8 */
+#define AVE_HEVC_VUI_VIDEO_FORMAT		0x14	/* u32 */
+#define AVE_HEVC_VUI_FULL_RANGE			0x18	/* u32 */
+#define AVE_HEVC_VUI_COLOUR_DESC_PRESENT	0x1c	/* u8 */
+#define AVE_HEVC_VUI_COLOUR_PRIMARIES		0x20	/* u32 */
+#define AVE_HEVC_VUI_TRANSFER_CHAR		0x24	/* u32 */
+#define AVE_HEVC_VUI_MATRIX_COEFFS		0x28	/* u32 */
+#define AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED	5
+
 /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
 #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
 #define AVE_6070_HEVC_CHROMA_420		1  /* H.265 chroma_format_idc */
@@ -773,13 +808,23 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		hevc ? depth == 8 :
 		       0);
 	ave_start_put32(cmd, l->geometry_mode,
-			(hevc ? 0x40 : 0) | (cq ? 0 : 2));
+			(hevc ? 0x40 : 0) | (cq || p->gen19 ? 0 : 2));
 	ave_start_put32(cmd, l->geometry_depth, depth);
 	ave_start_put32(cmd, l->const_214, 0x39d);
 	ave_start_put32(cmd, l->const_218, 0x18);
 	if (l->fps.denominator) {
-		ave_put32(cmd, l->fps.denominator, p->fps_den);
-		ave_put32(cmd, l->fps.numerator, p->fps_num);
+		if (p->rate_control && !cq) {
+			/*
+			 * The 6070 rate controller divides the bit rate by the
+			 * frame-rate numerator alone, so pass fps_int / 1 in
+			 * Start and scale bit rates against fps_int.
+			 */
+			ave_put32(cmd, l->fps.denominator, 1);
+			ave_put32(cmd, l->fps.numerator, p->fps_int);
+		} else {
+			ave_put32(cmd, l->fps.denominator, p->fps_den);
+			ave_put32(cmd, l->fps.numerator, p->fps_num);
+		}
 	} else {
 		ave_start_put32(cmd, l->fps.numerator, p->fps_int);
 	}
@@ -790,20 +835,32 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	/*
 	 * Constant QP is mode 3 on 9003 and mode 2 on 6070. With 3 the 6070
 	 * firmware accepts Start but has no rate control for the session and
-	 * stops on the first Process.
+	 * stops on the first Process. 6070 CBR and VBR are both mode 1: the
+	 * 9003 CBR value, 2, would select constant QP there.
 	 */
-	rc_mode = cq && l->rc_mode_fixed_qp ? l->rc_mode_fixed_qp : p->rc_mode;
+	if (p->rate_control && !cq)
+		rc_mode = AVE_6070_RC_ON;
+	else
+		rc_mode = cq && l->rc_mode_fixed_qp ? l->rc_mode_fixed_qp : p->rc_mode;
 	ave_start_put32(cmd, l->rc_mode, rc_mode);
 	ave_start_put32(cmd, l->bitrate,
-			cq && fw->kind == AVE_LAYOUT_6070 ? 0 : p->bitrate);
+			cq && fw->kind == AVE_LAYOUT_6070 ? 0 :
+			p->rate_control ?
+				ave_scale_rate(p->bitrate, p->fps_int,
+					       p->fps_num, p->fps_den) :
+				p->bitrate);
 	for (unsigned int i = 0; i < (unsigned int)(l->init_qp_words ?: 3); i++)
 		ave_put32(cmd, (l->init_qp + 4 * i),
 			  cq ? p->initial_qp : AVE_START_INIT_QP_VALUE);
 	ave_start_put32(cmd, l->limits, p->limit_bytes ? 1 : 0);
 	if (l->limit_bytes && p->limit_bytes) {
+		u64 limit = p->rate_control && !cq ?
+			ave_scale_rate(p->limit_bytes, p->fps_int,
+				       p->fps_num, p->fps_den) :
+			p->limit_bytes;
+
 		ave_put64(cmd, l->limit_bytes,
-			  ave_f64((u64)p->limit_bytes * (fw->counted ? 8 : 1),
-				  1));
+			  ave_f64(limit * (fw->counted ? 8 : 1), 1));
 		ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
 	}
 	ave_start_put64(cmd, l->f64_288, ave_f64(1, 1));
@@ -811,7 +868,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put64(cmd, l->f64_2c0, AVE_F64_NEG | ave_f64(1, 1));
 	ave_start_put64(cmd, l->f64_2c8, AVE_F64_NEG | ave_f64(1, 1));
 	if (cq && fw->kind == AVE_LAYOUT_6070) {
-		min_qp = 0;
+		min_qp = depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
 		max_qp = 51;
 	}
 	ave_start_put32(cmd, l->min_qp, min_qp);
@@ -845,6 +902,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
 	ave_start_put32(cmd, l->bit_depth, depth);
 	ave_start_put8(cmd, l->ref_compression, 1);
+	/* Select unpacked 16-bit-per-sample 10-bit input (P010) on 6070. */
+	ave_start_put8(cmd, l->pixel_packing, 1);
 	/* A reordered 6070 picture has two active references and needs both MEs. */
 	ave_start_put16(cmd, l->multi_me,
 			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
@@ -862,10 +921,19 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		/* Explicit P/B types make the adaptive type selector unnecessary. */
 		ave_start_put8(cmd, l->h264_adapt_b,
 			       fw->kind == AVE_LAYOUT_6070 ? 0 : p->bframes);
-		ave_start_put8(cmd, l->h264_pixel_packing, 1);
 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
 		if (l->h264_skip_mode)
 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
+		/*
+		 * With these left zero, most of each P picture is coded as
+		 * 8x8 partitions. They weight the full-pel search and the
+		 * inter and intra decisions.
+		 */
+		if (p->h264_inter) {
+			ave_start_put32(cmd, l->h264_me_fullpel_lambda, 64);
+			ave_start_put32(cmd, l->h264_md_inter_lambda, 256);
+			ave_start_put32(cmd, l->h264_md_intra_lambda, 64);
+		}
 		ave_start_put32(cmd, l->h264_input_bit_depth, depth);
 		ave_start_put32(cmd, l->h264_parameter_set_count, 1);
 		ave_start_put32(cmd, l->h264_slice_map_count, 1);
@@ -973,9 +1041,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
 	if (fw->kind == AVE_LAYOUT_6070) {
-		cmd[l->hevc_compat_a + 1] = 1;
+		cmd[l->hevc_compat_a + 1] = depth == 8;
 		cmd[l->hevc_compat_a + 2] = 1;
-		cmd[l->hevc_compat_b + 1] = 1;
+		cmd[l->hevc_compat_b + 1] = depth == 8;
 		cmd[l->hevc_compat_b + 2] = 1;
 		cmd[l->hevc_8bit_a] = 1;
 		cmd[l->hevc_8bit_a + 2] = 1;
@@ -999,6 +1067,12 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_rc_270c, 2);
 	ave_start_put32(cmd, l->hevc_rc_9604, cq ? 2 : 0);
 	ave_start_put32(cmd, l->hevc_rc_9608, cq ? 0 : 0x10000);
+	/*
+	 * PPS diff_cu_qp_delta_depth: keep the 8x8 quantization-group
+	 * granularity when Gen 19 widens the HEVC CTB from 32x32 (log2=5,
+	 * depth=2) to 64x64 (log2=6, depth=3).
+	 */
+	ave_start_put32(cmd, l->hevc_rc_960c, p->gen19 ? 3 : 2);
 	ave_start_put32(cmd, l->hevc_level_a,
 			fw->kind == AVE_LAYOUT_6070 ? ave_hevc_level_idc(p->level) :
 							 p->level);
@@ -1007,8 +1081,10 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 							 p->level);
 	ave_start_put32(cmd, l->hevc_width, p->cw);
 	ave_start_put32(cmd, l->hevc_height, p->ch);
-	ave_start_put32(cmd, l->hevc_width_ctb, DIV_ROUND_UP(p->cw, 32));
-	ave_start_put32(cmd, l->hevc_height_ctb, DIV_ROUND_UP(p->ch, 32));
+	ave_start_put32(cmd, l->hevc_width_ctb,
+			DIV_ROUND_UP(p->cw, p->gen19 ? 64 : 32));
+	ave_start_put32(cmd, l->hevc_height_ctb,
+			DIV_ROUND_UP(p->ch, p->gen19 ? 64 : 32));
 	ave_start_put32(cmd, l->hevc_conf, crop);
 	ave_start_put32(cmd, l->hevc_conf_left, 0);
 	ave_start_put32(cmd, l->hevc_conf_right, crop_r);
@@ -1053,7 +1129,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put8(cmd, l->hevc_sps_sublayer_info, 1);
 	ave_start_put32(cmd, l->hevc_sps_max_latency, 0);
 	ave_start_put32(cmd, l->hevc_sps_log2_min_cb, 0);
-	ave_start_put32(cmd, l->hevc_sps_log2_diff_cb, 2);
+	ave_start_put32(cmd, l->hevc_sps_log2_diff_cb, p->gen19 ? 3 : 2);
 	ave_start_put32(cmd, l->hevc_sps_log2_min_tb, 0);
 	ave_start_put32(cmd, l->hevc_sps_log2_diff_tb, 3);
 	ave_start_put32(cmd, l->hevc_sps_depth_inter, 1);
@@ -1061,6 +1137,21 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put8(cmd, l->hevc_sps_scaling_enabled, 0);
 	ave_start_put8(cmd, l->hevc_sps_sao, 1);
 	ave_start_put8(cmd, l->hevc_sps_tmvp, 0);
+	if (l->hevc_vui && p->vui_color) {
+		cmd[l->hevc_vui + AVE_HEVC_VUI_PRESENT] = 1;
+		cmd[l->hevc_vui + AVE_HEVC_VUI_VIDEO_SIGNAL_PRESENT] = 1;
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_VIDEO_FORMAT,
+			  AVE_HEVC_VUI_VIDEO_FORMAT_UNSPECIFIED);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_FULL_RANGE,
+			  p->vui_full_range);
+		cmd[l->hevc_vui + AVE_HEVC_VUI_COLOUR_DESC_PRESENT] = 1;
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_COLOUR_PRIMARIES,
+			  p->vui_primaries);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_TRANSFER_CHAR,
+			  p->vui_transfer);
+		ave_put32(cmd, l->hevc_vui + AVE_HEVC_VUI_MATRIX_COEFFS,
+			  p->vui_matrix);
+	}
 	ave_start_put8(cmd, l->hevc_sps_fw_header, 1);
 	ave_start_put32(cmd, l->hevc_sps_header_len, 0);
 	ave_start_put32(cmd, l->hevc_pps_extra_slice_bits, 0);
@@ -1107,6 +1198,22 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
 #define AVE_PROC_SHDR_STRIDE 0x400
 #define AVE_PROC_FORCED_TYPE 2
 #define AVE_PROC_LOW_DELAY 3
+
+/*
+ * With rate_control the firmware keeps fps_int from Start and spends
+ * bitrate / fps_int on each frame. Scale against the negotiated live
+ * frame-rate fraction so bits per frame match the current cadence.
+ */
+static u32 ave_live_rate(const struct ave_ctx *ctx, u32 rate)
+{
+	const struct ave_params *p = &ctx->sess->p;
+	u32 fps_num, fps_den;
+
+	if (!p->rate_control)
+		return rate;
+	ave_live_fps(ctx, &fps_num, &fps_den);
+	return ave_scale_rate(rate, p->fps_int, fps_num, fps_den);
+}
 
 int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		      unsigned int slot, dma_addr_t input, u32 bitrate,
@@ -1180,9 +1287,9 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			}
 		}
 		ave_put32(cmd, l->pic_size, 0xf68);
-		if (p->bit_depth == 8) {
+		if (!p->bit_depth || p->bit_depth == 8 || p->bit_depth == 10) {
 			recon = ave_6070_recon_layout(p->width, p->height,
-						      p->bit_depth);
+						      p->bit_depth ?: 8);
 			ave_write_recon_selection(cmd, &l->current_recon,
 						  &sess->ref_a[pic.current_ref], &recon);
 			ave_put64(cmd, l->current_colocated,
@@ -1249,19 +1356,51 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	/* The bit rate may change while streaming; it takes effect here. */
 	if (l->bitrate)
 		ave_put32(cmd, l->bitrate,
-			  p->rc_mode == 3 && fw->kind == AVE_LAYOUT_6070 ? 0 : bitrate);
-	if (l->limits)
-		ave_put32(cmd, l->limits, p->limit_bytes ? 1 : 0);
-	if (l->limit_bytes && p->limit_bytes) {
-		ave_put64(cmd, l->limit_bytes, ave_f64(p->limit_bytes, 1));
-		ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+			  p->rc_mode == 3 && fw->kind == AVE_LAYOUT_6070 ? 0 :
+			  ave_live_rate(ctx, bitrate));
+	if (p->rate_control && p->rc_mode == AVE_RC_VBR) {
+		/* VBR's data-rate limit follows the bit rate too. */
+		u32 peak = READ_ONCE(ctx->bitrate_peak);
+		u64 limit = (peak ? max(peak, bitrate) : 2ULL * bitrate) / 8;
+
+		if (l->limits)
+			ave_put32(cmd, l->limits, 1);
+		if (l->limit_bytes) {
+			ave_put64(cmd, l->limit_bytes,
+				  ave_f64(ave_live_rate(ctx, min_t(u64, limit, U32_MAX)), 1));
+			ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+		}
+	} else {
+		u32 limit_bytes = p->limit_bytes;
+
+		if (fw->counted && p->rc_mode == AVE_RC_VBR && limit_bytes &&
+		    bitrate != p->bitrate)
+			limit_bytes = (p->bitrate_peak ?
+				       max(p->bitrate_peak, bitrate) :
+				       2ULL * bitrate) / 8;
+		if (l->limits)
+			ave_put32(cmd, l->limits, limit_bytes ? 1 : 0);
+		if (l->limit_bytes && limit_bytes) {
+			ave_put64(cmd, l->limit_bytes,
+				  ave_f64((u64)limit_bytes *
+					  (fw->counted ? 8 : 1), 1));
+			ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+		}
 	}
 	if (l->frame_type)
 		ave_put32(cmd, l->frame_type, pic.type);
 	else
 		ave_put32(cmd, l->const5, 5);
 	ave_put64(cmd, l->fps, ave_f64(p->fps_num, p->fps_den));
-	ave_put64(cmd, l->timescale, AVE_PROC_TIMESCALE);
+	/*
+	 * With a nonzero timescale every H.264 P picture is coded with
+	 * nal_ref_idc 0. Zero keeps them references; the PTS below still
+	 * counts in AVE_PROC_TIMESCALE.
+	 */
+	if (p->h264_inter && p->codec == AVE_CODEC_H264)
+		ave_put64(cmd, l->timescale, 0);
+	else
+		ave_put64(cmd, l->timescale, AVE_PROC_TIMESCALE);
 	if (l->crop)
 		ave_put32(cmd, l->crop,
 			  p->cw != p->width || p->ch != p->height);

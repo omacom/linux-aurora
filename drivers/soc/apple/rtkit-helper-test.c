@@ -431,6 +431,7 @@ static void rtkh_inherit_one_sram(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, b[0].shmem.buffer);
 	KUNIT_EXPECT_PTR_EQ(test, (__force void *)b[0].shmem.iomem,
 			    ctx->sram_mem + 0x1000);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.dram_buffers);
 }
 
 static void rtkh_inherit_max(struct kunit *test)
@@ -459,6 +460,7 @@ static void rtkh_inherit_max(struct kunit *test)
 		KUNIT_EXPECT_PTR_EQ(test, (__force void *)b[i].shmem.iomem,
 				    ctx->sram_mem + (b[i].shmem.iova - s));
 	}
+	KUNIT_EXPECT_FALSE(test, ctx->helper.dram_buffers);
 }
 
 static void rtkh_inherit_bad_count(struct kunit *test)
@@ -567,6 +569,67 @@ static void rtkh_inherit_dma_mask_edge(struct kunit *test)
 	rtkh_node(ctx, "apple,t8132-mtp");
 	rtkh_inventory(ctx, over, ARRAY_SIZE(over));
 	KUNIT_EXPECT_EQ(test, rtkh_inherit(ctx, b), -EINVAL);
+}
+
+#define RTKH_TEST_DRAM_START	0x9f0000000ULL
+#define RTKH_TEST_DRAM_SIZE	0x10000
+
+static void __iomem *rtkh_stub_map_dram(struct apple_rtkit_helper *helper,
+					const struct resource *res)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	if (res->start >= RTKH_TEST_DRAM_START &&
+	    res->end < RTKH_TEST_DRAM_START + RTKH_TEST_DRAM_SIZE)
+		return (__force void __iomem *)(ctx->sram_mem + (res->start - RTKH_TEST_DRAM_START));
+	return ERR_PTR(-EINVAL);
+}
+
+static void rtkh_inherit_dram_buffers(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct apple_rtkit_inherited_buffer b[APPLE_RTKIT_HELPER_MAX_BUFFERS];
+	const u64 s = RTKH_TEST_SRAM_START;
+	const u64 d = RTKH_TEST_DRAM_START;
+	const u32 dram_only[] = { 2, RTKH_HI(d + 0x1000), RTKH_LO(d + 0x1000), 0x2000, 0 };
+	const u32 mixed[] = {
+		1, RTKH_HI(s), RTKH_LO(s), 0x1000, 0,
+		2, RTKH_HI(d + 0x2000), RTKH_LO(d + 0x2000), 0x1000, 0,
+	};
+	const u32 dram_then_bad[] = {
+		2, RTKH_HI(d), RTKH_LO(d), 0x1000, 0,
+		4, RTKH_HI(s), RTKH_LO(s), 0x1000, 3,
+	};
+	const u32 sram_only[] = { 1, RTKH_HI(s), RTKH_LO(s), 0x1000, 0 };
+
+	kunit_activate_static_stub(test, apple_rtkit_helper_map_dram, rtkh_stub_map_dram);
+
+	/* A DRAM buffer followed by a bad tuple fails without setting dram_buffers. */
+	rtkh_node(ctx, "apple,t8112-mtp");
+	rtkh_inventory(ctx, dram_then_bad, ARRAY_SIZE(dram_then_bad));
+	KUNIT_EXPECT_EQ(test, rtkh_inherit(ctx, b), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.dram_buffers);
+
+	/* A valid reserved DRAM buffer records dram_buffers. */
+	rtkh_node(ctx, "apple,t8112-mtp");
+	rtkh_inventory(ctx, dram_only, ARRAY_SIZE(dram_only));
+	KUNIT_ASSERT_EQ(test, rtkh_inherit(ctx, b), 1);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.dram_buffers);
+	KUNIT_EXPECT_PTR_EQ(test, (__force void *)b[0].shmem.iomem,
+			    ctx->sram_mem + 0x1000);
+
+	/* Mixed SRAM and DRAM buffers also record dram_buffers. */
+	rtkh_node(ctx, "apple,t8112-mtp");
+	rtkh_inventory(ctx, mixed, ARRAY_SIZE(mixed));
+	KUNIT_ASSERT_EQ(test, rtkh_inherit(ctx, b), 2);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.dram_buffers);
+
+	/* A subsequent SRAM-only inventory clears dram_buffers. */
+	rtkh_node(ctx, "apple,t8112-mtp");
+	rtkh_inventory(ctx, sram_only, ARRAY_SIZE(sram_only));
+	KUNIT_ASSERT_EQ(test, rtkh_inherit(ctx, b), 1);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.dram_buffers);
 }
 
 /* Sleep: the AP power notices */
@@ -839,7 +902,11 @@ static void rtkh_pm_adopted_refuses(struct kunit *test)
 
 	ctx->helper.adopted = true;
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), -EBUSY);
-	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), -EBUSY);
+	/*
+	 * Hibernation no longer refuses an adopted session: the boot kernel of
+	 * a resume from disk hands it over and .restore adopts it again.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
 
 	/* Not adopted: a stopped CPU does not matter on resume. */
 	ctx->helper.adopted = false;
@@ -891,6 +958,7 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_inherit_bad_tuple),
 	KUNIT_CASE(rtkh_inherit_bad_second),
 	KUNIT_CASE(rtkh_inherit_dma_mask_edge),
+	KUNIT_CASE(rtkh_inherit_dram_buffers),
 	KUNIT_CASE(rtkh_pm_fw_sleep_cycle),
 	KUNIT_CASE(rtkh_pm_idle_late),
 	KUNIT_CASE(rtkh_pm_no_fw_no_notice),

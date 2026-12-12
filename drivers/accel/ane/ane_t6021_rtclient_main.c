@@ -104,6 +104,7 @@
 #include "ane_stats.h"
 #include "ane_pm.h"
 #include "ane_fw_ids.h"
+#include "ane_mem.h"
 #include "ane_t6021.h"
 #include "ane_t6021_boot.h"
 #include "ane_t6021_lifetime.h"
@@ -1516,9 +1517,9 @@ static int ane_t6021_unload_cmd(void *ctx, u16 opcode, u32 fw_prog, u32 fw_proc)
 	if (!command || atomic_read(&ane_t6021_quarantined))
 		return -ENODEV;
 	memset(command->cpu, 0, SZ_16K);
-	*(u32 *)((u8 *)command->cpu + 0x08) = cpu_to_le32(fw_prog);
+	*(__le32 *)((u8 *)command->cpu + 0x08) = cpu_to_le32(fw_prog);
 	if (opcode == ANE_T6021_CMD_TERMINATE_PROCESS)
-		*(u32 *)((u8 *)command->cpu + 0x0c) = cpu_to_le32(fw_proc);
+		*(__le32 *)((u8 *)command->cpu + 0x0c) = cpu_to_le32(fw_proc);
 	/* A failed command has already quarantined and tried a restart. */
 	ret = ane_rtclient_command(ane, command, length, opcode, 1, 3000);
 	if (ret)
@@ -1706,7 +1707,7 @@ static int ane_rtclient_send_load(struct ane_rtclient *ane,
 	cmd = command->cpu;
 	memset(cmd, 0, SZ_16K);
 	ane_t6021_load_records(cmd, p);
-	*(u32 *)(cmd + 0x1b8) = cpu_to_le32(U32_MAX);
+	*(__le32 *)(cmd + 0x1b8) = cpu_to_le32(U32_MAX);
 	/* The LOAD command is 0x1C0 bytes: the nine 0x30 records end at
 	 * 0x1b8, ProgramId at +0x1b8, 8 bytes of zero tail.
 	 */
@@ -1715,7 +1716,7 @@ static int ane_rtclient_send_load(struct ane_rtclient *ane,
 				   1, 5000);
 	if (ret)
 		return ret;
-	fw_prog = le32_to_cpu(*(u32 *)(cmd + 0x1b8));
+	fw_prog = le32_to_cpu(*(__le32 *)(cmd + 0x1b8));
 	/* A LOAD acked without an id leaves the program HELD. */
 	if (fw_prog == U32_MAX)
 		return -EPROTO;
@@ -1748,13 +1749,13 @@ static int ane_t6021_prog_create_op(void *ctx, struct ane_t6021_prog *p)
 		return -ENODEV;
 	cmd = command->cpu;
 	memset(cmd, 0, SZ_16K);
-	*(u32 *)(cmd + 0x08) = cpu_to_le32(p->fw_prog_id);
-	*(u32 *)(cmd + 0x0c) = cpu_to_le32(U32_MAX);
+	*(__le32 *)(cmd + 0x08) = cpu_to_le32(p->fw_prog_id);
+	*(__le32 *)(cmd + 0x0c) = cpu_to_le32(U32_MAX);
 	ret = ane_rtclient_command(ane, command, 0x10, CSNE_CMD_CREATE_PROCESS,
 				   1, 3000);
 	if (ret)
 		return ret;
-	fw_proc = le32_to_cpu(*(u32 *)(cmd + 0x0c));
+	fw_proc = le32_to_cpu(*(__le32 *)(cmd + 0x0c));
 	if (fw_proc == U32_MAX)
 		return -EPROTO;
 	p->fw_proc_id = fw_proc;
@@ -2269,12 +2270,12 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 	{
 		u8 *cmd = command->cpu;
 
-		*(u32 *)(cmd + 0x08) = cpu_to_le32(program->fw_prog_id);
-		*(u32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
-		*(u64 *)(cmd + 0x10) = cpu_to_le64(0);
-		*(u32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
-		*(u64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
-		*(u32 *)(cmd + 0x28) = cpu_to_le32(user->count);
+		*(__le32 *)(cmd + 0x08) = cpu_to_le32(program->fw_prog_id);
+		*(__le32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
+		*(__le64 *)(cmd + 0x10) = cpu_to_le64(0);
+		*(__le32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
+		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
+		*(__le32 *)(cmd + 0x28) = cpu_to_le32(user->count);
 		for (i = 0; i < user->count; i++) {
 			struct ane_t6021_bo *bo = NULL, *b;
 			u64 slot_base = 0x60 + (u64)i * 0x30;
@@ -2298,14 +2299,14 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 			ane_t6021_bo_publish(bo);
 			iova = bo->dma;
 			mutex_unlock(&ane_t6021_bo_lock);
-			*(u32 *)(cmd + slot_base + 0x00) = cpu_to_le32(1);
-			*(u32 *)(cmd + slot_base + 0x04) =
+			*(__le32 *)(cmd + slot_base + 0x00) = cpu_to_le32(1);
+			*(__le32 *)(cmd + slot_base + 0x04) =
 				cpu_to_le32(ios[i].buffer_id);
-			*(u32 *)(cmd + slot_base + 0x08) =
+			*(__le32 *)(cmd + slot_base + 0x08) =
 				cpu_to_le32(ios[i].type);
-			*(u64 *)(cmd + slot_base + 0x18) =
+			*(__le64 *)(cmd + slot_base + 0x18) =
 				cpu_to_le64(iova);
-			*(u64 *)(cmd + slot_base + 0x20) =
+			*(__le64 *)(cmd + slot_base + 0x20) =
 				cpu_to_le64(ios[i].size);
 		}
 		/* Drain the CPU write buffers so the input BOs the user
@@ -2376,13 +2377,17 @@ static int ane_t6021_bo_init_locked(struct drm_device *drm, void *data,
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOSPC;
 	}
+	if (!ane_mem_has_headroom(PAGE_ALIGN(args->size))) {
+		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
+		return -ENOMEM;
+	}
 	bo = kzalloc_obj(*bo);
 	if (!bo) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		return -ENOMEM;
 	}
 	bo->cpu = dma_alloc_coherent(drm->dev, args->size, &bo->dma,
-				     GFP_KERNEL);
+				     GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 	if (!bo->cpu) {
 		atomic64_sub(PAGE_ALIGN(args->size), &ane_t6021_bo_total_bytes);
 		kfree(bo);
@@ -3934,21 +3939,41 @@ static struct ane_t6021_pm *ane_rtclient_get_sleep_pm(struct device *dev)
 }
 
 /*
+ * The shared firmware platform a matched ANE binds through, or NULL for the
+ * H13/H14 rtclient: the SoC's own platform, or (T8112) the one the boot
+ * loader's preload hand-off selects. Decided from the DT alone, so probe,
+ * sleep, remove and sysfs always agree.
+ */
+static const struct ane_fw_platform *
+ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc)
+{
+	if (!soc)
+		return NULL;
+	if (soc->platform)
+		return soc->platform;
+	if (soc->handoff_platform && ane_fw_preload_handoff(np))
+		return soc->handoff_platform;
+	return NULL;
+}
+
+/*
  * One platform driver binds the H13/H14 rtclient and, through the shared
  * firmware platform, the H16 backend, each with its own drvdata. Dispatch by
  * generation: the rtclient sleep path must never see an H16 device.
  */
 static bool ane_rtclient_is_platform(struct device *dev)
 {
-	const struct ane_t602x_soc *soc = of_device_get_match_data(dev);
-
-	return soc && ane_fw_sleep_path(soc->platform) == ANE_SLEEP_FW_BACKEND;
+	return ane_fw_sleep_path(ane_rtclient_platform(dev->of_node,
+						       of_device_get_match_data(dev))) ==
+	       ANE_SLEEP_FW_BACKEND;
 }
 
 static int __maybe_unused ane_rtclient_sleep_pm_suspend(struct device *dev)
 {
 	if (ane_rtclient_is_platform(dev))
 		return ane_fw_platform_suspend(dev);
+	if (!dev_get_drvdata(dev))
+		return 0;
 	return ane_t6021_pm_suspend(ane_rtclient_get_sleep_pm(dev));
 }
 
@@ -3956,6 +3981,8 @@ static int __maybe_unused ane_rtclient_sleep_pm_resume(struct device *dev)
 {
 	if (ane_rtclient_is_platform(dev))
 		return ane_fw_platform_resume(dev);
+	if (!dev_get_drvdata(dev))
+		return 0;
 	return ane_t6021_pm_resume(ane_rtclient_get_sleep_pm(dev));
 }
 
@@ -4012,6 +4039,15 @@ static int ane_rtclient_probe_inner(struct platform_device *pdev,
 	}
 	if (fw_start && ane_t6021_fwload_requested()) {
 		ret = ane_t6021_fwload_check(dev);
+		/*
+		 * Missing firmware is normal before omarchy-ane-firmware-fetch
+		 * has run. ane_t6021_fwload_check() already logged an info
+		 * note and touched no hardware; bind quietly with NULL drvdata
+		 * so fw_devlink lets our PMGR power-domain suppliers reach
+		 * sync_state() instead of keeping boot-on domains pinned on.
+		 */
+		if (ret == -ENODEV)
+			return 0;
 		if (ret)
 			return dev_err_probe(dev, ret, "firmware preflight failed\n");
 	}
@@ -4457,14 +4493,15 @@ err_pm_or_hold:
 static int ane_rtclient_probe(struct platform_device *pdev)
 {
 	const struct ane_t602x_soc *soc = of_device_get_match_data(&pdev->dev);
+	const struct ane_fw_platform *platform = ane_rtclient_platform(pdev->dev.of_node, soc);
 	bool hardware_touched = false;
 	int ret;
 
 	if (!soc)
 		return -ENODEV;
-	/* Later generations cannot enter H14 boot or parameter paths. */
-	if (soc->platform)
-		return ane_fw_platform_probe(pdev, soc->platform);
+	/* Later generations, and a handed-over preload, cannot enter H14 boot paths. */
+	if (platform)
+		return ane_fw_platform_probe(pdev, platform);
 
 	mutex_lock(&ane_rtclient_probe_guard_lock);
 	if (ane_rtclient_probe_failed_dirty || ane_rtclient_active) {
@@ -4499,10 +4536,12 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 	const struct ane_t602x_soc *soc = of_device_get_match_data(&pdev->dev);
 	struct ane_rtclient *ane = platform_get_drvdata(pdev);
 
-	if (soc->platform) {
+	if (ane_rtclient_platform(pdev->dev.of_node, soc)) {
 		ane_fw_platform_remove(pdev);
 		return;
 	}
+	if (!ane)
+		return;
 
 	if (READ_ONCE(ane_t6021_perf_ane) == ane)
 		WRITE_ONCE(ane_t6021_perf_ane, NULL);
@@ -4517,6 +4556,14 @@ static void ane_rtclient_remove(struct platform_device *pdev)
 
 static const struct ane_t602x_soc ane_t8122_soc = {
 	.platform = &ane_t8122_platform,
+};
+
+static const struct ane_t602x_soc ane_t6030_soc = {
+	.platform = &ane_t6030_platform,
+};
+
+static const struct ane_t602x_soc ane_t6031_soc = {
+	.platform = &ane_t6031_platform,
 };
 
 static const struct ane_t602x_soc ane_h16_soc = {
@@ -4539,6 +4586,10 @@ static const struct ane_t602x_soc ane_t8142_soc = {
 	.platform = &ane_t8142_platform,
 };
 
+static const struct ane_t602x_soc ane_t8152_soc = {
+	.platform = &ane_t8152_platform,
+};
+
 static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t6020-ane", .data = &ane_t6020_soc },
 	{ .compatible = "apple,t6021-ane", .data = &ane_t6021_soc },
@@ -4550,6 +4601,9 @@ static const struct of_device_id ane_rtclient_of_match[] = {
 	{ .compatible = "apple,t8140-ane", .data = &ane_h17_soc },
 	{ .compatible = "apple,t6050-ane", .data = &ane_t6050_soc },
 	{ .compatible = "apple,t8142-ane", .data = &ane_t8142_soc },
+	{ .compatible = "apple,t8152-ane", .data = &ane_t8152_soc },
+	{ .compatible = "apple,t6030-ane", .data = &ane_t6030_soc },
+	{ .compatible = "apple,t6031-ane", .data = &ane_t6031_soc },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ane_rtclient_of_match);
@@ -4612,7 +4666,7 @@ static umode_t ane_t6021_stats_is_visible(struct kobject *kobj,
 	const struct ane_t602x_soc *soc = of_device_get_match_data(dev);
 	struct ane_rtclient *ane = dev_get_drvdata(dev);
 
-	if (soc->platform)
+	if (ane_rtclient_platform(dev->of_node, soc) || !ane)
 		return 0;
 	if (attr == &dev_attr_ane_stats.attr && !ane->stats_slots)
 		return 0;
@@ -4655,9 +4709,10 @@ static int __init ane_rtclient_init(void)
 	 */
 	for_each_matching_node_and_match(np, ane_rtclient_of_match, &match) {
 		const struct ane_t602x_soc *soc = match->data;
+		const struct ane_fw_platform *platform = ane_rtclient_platform(np, soc);
 		struct platform_device *pdev;
 
-		if (!soc->platform)
+		if (!platform)
 			continue;
 		if (!of_device_is_available(np))
 			continue;
@@ -4667,13 +4722,13 @@ static int __init ane_rtclient_init(void)
 			pr_info("ane: H16 ANE: firmware transport unvalidated; keeping disabled\n");
 			return -EOPNOTSUPP;
 		}
-		if (ane_fw_platform_staged(soc->platform)) {
-			ret = ane_fw_staged_init(pdev, soc->platform);
+		if (ane_fw_platform_staged(platform)) {
+			ret = ane_fw_staged_init(pdev, platform);
 			/* No loader hand-off: the probe below refuses quietly. */
 			if (ret == -ENODEV)
 				ret = 0;
 		} else {
-			ret = ane_fw_platform_preflight(pdev, soc->platform);
+			ret = ane_fw_platform_preflight(pdev, platform);
 		}
 		put_device(&pdev->dev);
 		if (ret)

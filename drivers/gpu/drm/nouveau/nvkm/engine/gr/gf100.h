@@ -29,6 +29,7 @@
 #include <core/gpuobj.h>
 #include <subdev/ltc.h>
 #include <subdev/mmu.h>
+#include <subdev/therm.h>
 #include <engine/falcon.h>
 
 struct nvkm_acr_lsfw;
@@ -254,6 +255,7 @@ extern const struct gf100_gr_func_zbc gp100_gr_zbc;
 
 void gp102_gr_init_swdx_pes_mask(struct gf100_gr *);
 extern const struct gf100_gr_func_zbc gp102_gr_zbc;
+extern const struct nvkm_therm_clkgate_pack gp102_gr_clkgate_pack[];
 int gp102_gr_zbc_stencil_get(struct gf100_gr *, int, const u32, const u32);
 void gp102_gr_zbc_clear_stencil(struct gf100_gr *, int);
 

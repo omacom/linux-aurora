@@ -9,9 +9,12 @@
 #include "cec-proto.h"
 
 struct apple_dcp;
+struct drm_connector;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_CEC)
 int dcp_cec_register(struct apple_dcp *dcp);
+int dcp_cec_register_connector(struct apple_dcp *dcp,
+			       struct drm_connector *conn);
 void dcp_cec_unregister(struct apple_dcp *dcp);
 int dcp_cec_init_avep(struct apple_dcp *dcp);
 void dcp_cec_close_port(struct apple_dcp *dcp,
@@ -27,6 +30,12 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 void dcp_cec_service_teardown(struct apple_epic_service *service);
 #else
 static inline int dcp_cec_register(struct apple_dcp *dcp)
+{
+	return 0;
+}
+
+static inline int dcp_cec_register_connector(struct apple_dcp *dcp,
+					     struct drm_connector *conn)
 {
 	return 0;
 }
@@ -80,6 +89,19 @@ static inline void dcp_cec_service_teardown(struct apple_epic_service *service)
 #define DCP_CEC_COMPACT_SERVICE_OPS { \
 	.name = "dcpav-cec-interface-epic", \
 	.compact_full = "dcpav-cec-interface-epic:0", \
+	.singleton = true, \
+	.init = dcp_cec_service_init, \
+	.report = dcp_cec_service_report, \
+	.teardown = dcp_cec_service_teardown, \
+}
+
+/*
+ * Shared classic EPIC service entry for "DCPDPCECInterface"
+ * ("dcpav-cec-interface-epic", unit 0) on endpoint 0x29 (AV_ENDPOINT).
+ */
+#define DCP_CEC_CLASSIC_SERVICE_OPS { \
+	.name = "DCPDPCECInterface", \
+	.reusable = true, \
 	.singleton = true, \
 	.init = dcp_cec_service_init, \
 	.report = dcp_cec_service_report, \

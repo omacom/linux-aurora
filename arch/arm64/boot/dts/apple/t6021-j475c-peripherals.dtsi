@@ -9,6 +9,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1022 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dispext2_cpu0>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -19,6 +20,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1022 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dispext2_cpu0>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -34,6 +36,8 @@
 		interrupt-names = "send-empty", "send-not-empty",
 			"recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
+		power-domains = <&ps_dispext2_cpu0>;
+		resets = <&ps_dispext2_cpu0>;
 		status = "disabled";
 	};
 
@@ -47,21 +51,11 @@
 			<0x4 0x8d320000 0 0x4000>,
 			<0x4 0x8d344000 0 0x4000>,
 			<0x4 0x8d800000 0 0x800000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1013 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1012 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1013 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1014 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1015 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1016 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1017 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1018 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1019 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1020 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1021 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1032 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_dcpext2 5>;
+		apple,hdcp-channels = <11 12>;
 		power-domains = <&ps_dispext2_cpu0>;
+		resets = <&ps_dispext2_cpu0>;
+		apple,dcp-index = <3>;
 		status = "disabled";
 
 		piodma {
@@ -75,6 +69,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1058 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dispext3_cpu0>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -85,6 +80,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1058 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dispext3_cpu0>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -100,6 +96,8 @@
 		interrupt-names = "send-empty", "send-not-empty",
 			"recv-empty", "recv-not-empty";
 		#mbox-cells = <0>;
+		power-domains = <&ps_dispext3_cpu0>;
+		resets = <&ps_dispext3_cpu0>;
 		status = "disabled";
 	};
 
@@ -113,21 +111,11 @@
 			<0x5 0xd320000 0 0x4000>,
 			<0x5 0xd344000 0 0x4000>,
 			<0x5 0xd800000 0 0x800000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1049 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1048 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1049 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1050 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1051 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1052 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1053 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1054 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1055 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1056 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1057 IRQ_TYPE_LEVEL_HIGH>,
-			<AIC_IRQ 0 1068 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_dcpext3 5>;
+		apple,hdcp-channels = <13 14>;
 		power-domains = <&ps_dispext3_cpu0>;
+		resets = <&ps_dispext3_cpu0>;
+		apple,dcp-index = <4>;
 		status = "disabled";
 
 		piodma {
@@ -162,7 +150,6 @@
 		reg = <0x13 0x1e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1528 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	m2_atc3_dpin1: displayport-input@1301e58000 {
@@ -170,10 +157,11 @@
 		reg = <0x13 0x1e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1529 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
+};
 
-	m2_apciec3_piodma: dma-controller@1322000000 {
+&usb4_3_pcie_tunnel {
+	m2_apciec3_piodma: dma@1322000000 {
 		compatible = "apple,t6021-pciec-piodma", "apple,pciec-piodma";
 		reg = <0x13 0x22000000 0x0 0x4000>,
 			<0x13 0x22004000 0x0 0x4000>,
@@ -182,6 +170,5 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1320 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&apciec3_dart 15>;
-		status = "disabled";
 	};
 };

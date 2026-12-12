@@ -29,7 +29,7 @@
 		             <AIC_IRQ 949 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&avd_dart 0>;
 		dma-coherent;
-		power-domains = <&ps_avd_sys>;
+		power-domains = <&pmp_report_avd_sys>;
 		resets = <&ps_avd_sys>;
 		status = "disabled";
 	};

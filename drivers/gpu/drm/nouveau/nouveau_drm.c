@@ -329,6 +329,14 @@ static void
 nouveau_accel_ce_fini(struct nouveau_drm *drm)
 {
 	nouveau_channel_idle(drm->cechan);
+	/*
+	 * TTM copies run on drm->ttm.chan, which is the CE channel or the
+	 * kernel GR channel; both are deleted from here on. nouveau_ttm_fini()
+	 * still evicts the BOs left in VRAM afterwards, so fall back to CPU
+	 * copies rather than leave TTM a freed channel.
+	 */
+	drm->ttm.move = NULL;
+	drm->ttm.chan = NULL;
 	nvif_object_dtor(&drm->ttm.copy);
 	nouveau_channel_del(&drm->cechan);
 }
@@ -576,6 +584,28 @@ nouveau_parent = {
 	.errorf = nouveau_drm_errorf,
 };
 
+/*
+ * Channels of clients whose files are still open must go while the fence
+ * context exists: idling and deleting a channel emits a fence and calls the
+ * fence context's hooks, which nouveau_accel_fini() frees along with
+ * drm->fence. A hot-unplug with a GPU client still running gets here with
+ * such channels.
+ */
+static void
+nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
+{
+	struct nouveau_cli *cli;
+
+	mutex_lock(&drm->clients_lock);
+	list_for_each_entry(cli, &drm->clients, head) {
+		mutex_lock(&cli->mutex);
+		if (cli->abi16)
+			nouveau_abi16_fini(cli->abi16);
+		mutex_unlock(&cli->mutex);
+	}
+	mutex_unlock(&drm->clients_lock);
+}
+
 static void
 nouveau_drm_device_fini(struct nouveau_drm *drm)
 {
@@ -598,6 +628,7 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 		nouveau_display_fini(dev, false, false);
 	nouveau_display_destroy(dev);
 
+	nouveau_drm_clients_abi16_fini(drm);
 	nouveau_accel_fini(drm);
 	nouveau_bios_takedown(dev);
 
@@ -613,10 +644,6 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	mutex_lock(&drm->clients_lock);
 	list_for_each_entry_safe(cli, temp_cli, &drm->clients, head) {
 		list_del(&cli->head);
-		mutex_lock(&cli->mutex);
-		if (cli->abi16)
-			nouveau_abi16_fini(cli->abi16);
-		mutex_unlock(&cli->mutex);
 		nouveau_cli_fini(cli);
 		kfree(cli);
 	}
@@ -959,6 +986,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 	}
 
 	NV_DEBUG(drm, "evicting buffers...\n");
+
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
 
 	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
 	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);

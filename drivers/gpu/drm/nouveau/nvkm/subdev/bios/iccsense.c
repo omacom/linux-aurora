@@ -81,11 +81,12 @@ nvbios_iccsense_parse(struct nvkm_bios *bios, struct nvbios_iccsense *iccsense)
 		struct nvbios_extdev_func extdev;
 		struct pwr_rail_t *rail = &iccsense->rail[i];
 		u8 res_start = 0;
+		bool use_fxp8_8 = false;
 		int r;
 
 		entry = table + hdr + i * len;
 
-		switch(ver) {
+		switch (ver) {
 		case 0x10:
 			if ((nvbios_rd08(bios, entry + 0x1) & 0xf8) == 0xf8)
 				rail->mode = 1;
@@ -95,8 +96,9 @@ nvbios_iccsense_parse(struct nvkm_bios *bios, struct nvbios_iccsense *iccsense)
 			res_start = 0x3;
 			break;
 		case 0x20:
-			rail->mode = nvbios_rd08(bios, entry);
+			rail->mode = nvbios_rd08(bios, entry) & 0x0f;
 			rail->extdev_id = nvbios_rd08(bios, entry + 0x1);
+			use_fxp8_8 = !!(nvbios_rd32(bios, entry + 0x1) & BIT(8));
 			res_start = 0x5;
 			break;
 		}
@@ -117,11 +119,27 @@ nvbios_iccsense_parse(struct nvkm_bios *bios, struct nvbios_iccsense *iccsense)
 			break;
 		}
 
-		for (r = 0; r < rail->resistor_count; ++r) {
-			rail->resistors[r].mohm = nvbios_rd08(bios, entry + res_start + r * 2);
-			rail->resistors[r].enabled = !(nvbios_rd08(bios, entry + res_start + r * 2 + 1) & 0x40);
-		}
 		rail->config = nvbios_rd16(bios, entry + res_start + rail->resistor_count * 2);
+		for (r = 0; r < rail->resistor_count; ++r) {
+			u32 roff = entry + res_start + r * 2;
+
+			if (use_fxp8_8) {
+				u16 raw = nvbios_rd16(bios, roff);
+
+				rail->resistors[r].uohm = raw ?
+					(u32)DIV_ROUND_CLOSEST_ULL((u64)raw * 1000ULL, 256ULL) : 0;
+				if (extdev.type == NVBIOS_EXTDEV_INA3221)
+					rail->resistors[r].enabled =
+						raw != 0 && !!(rail->config & BIT(14 - r));
+				else
+					rail->resistors[r].enabled = raw != 0;
+			} else {
+				rail->resistors[r].uohm =
+					(u32)nvbios_rd08(bios, roff) * 1000U;
+				rail->resistors[r].enabled =
+					!(nvbios_rd08(bios, roff + 1) & 0x40);
+			}
+		}
 	}
 
 	return 0;

@@ -86,13 +86,15 @@ An argument (slots, addr, name or once) runs a single case.
 MCTF streaming tool
 -------------------
 
-On a machine with the MCTF video device, python3 mctf-stream.py streams
-NV12 1920x1080 frames through it (synthetic noise with a moving square, or
--i a raw NV12 file), and prints per-frame latency, the standard deviation of
-the frame-to-frame luma difference in a static region for input and output,
-and whether the OUTPUT timestamps came back on CAPTURE. -l sets the MCTF
-Level, -o keeps the filtered frames. It needs only the Python 3 standard
-library. The apple-ave-mctf KUnit suite covers the command images.
+On a machine with the MCTF video device and a lossless-capable platform
+scaler, python3 mctf-stream.py streams NV12 1920x1080 frames through
+scaler -> MCTF (V4L2_PIX_FMT_APPLE_L8V0) -> scaler with dmabufs (synthetic
+noise with a moving square, or -i a raw NV12 file), and prints per-frame
+latency, the standard deviation of the frame-to-frame luma difference in a
+static region for input and output, and whether the OUTPUT timestamps came
+back on CAPTURE. -l sets the MCTF Level, -o keeps the filtered frames. It
+needs only the Python 3 standard library. The apple-ave-mctf KUnit suite
+covers the command images and format negotiation.
 
 Hardware procedure (requires a qualified firmware/SoC and an approved lane)
 -------------------------------------------------------------------------

@@ -99,6 +99,7 @@ impl Identities {
 }
 struct Registry {
     compute: Vec<Option<ComputeEntry>>,
+    compute_occupied_mask: u128,
     identities: Identities,
     qids: QueueIds,
     admission: Admission,
@@ -121,7 +122,7 @@ fn state(phase: PoolPhase, free: bool) -> Registry {
         }));
     }
     entries.push(None);
-    Registry { compute: entries, identities: Identities { next: 100 }, qids: QueueIds { free, fail: None }, admission: Admission }
+    Registry { compute_occupied_mask: 0b1111, compute: entries, identities: Identities { next: 100 }, qids: QueueIds { free, fail: None }, admission: Admission }
 }
 fn main() {
     // Captured failure: four idle released queues, full physical namespace,

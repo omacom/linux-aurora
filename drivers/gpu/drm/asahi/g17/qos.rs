@@ -127,7 +127,8 @@ impl Accounting {
     }
 
     /// Called under the device publication lock immediately before exposing
-    /// the work record. The clock is sampled only when its engine becomes busy.
+    /// the work record. The clock is sampled only when its engine becomes busy,
+    /// and `now_ns` only when the queue becomes active.
     /// The row's class and the owner's share come from the owner's `policy`.
     pub(crate) fn publish(
         &mut self,
@@ -136,7 +137,7 @@ impl Accounting {
         scheduler: u64,
         policy: Policy,
         clock: impl FnOnce() -> (u64, u64),
-        now_ns: u64,
+        now_ns: impl FnOnce() -> u64,
     ) -> Result<Publication> {
         let [publication] = self.publish_owners(view, [owner], scheduler, policy, clock, now_ns)?;
         Ok(publication)
@@ -154,7 +155,7 @@ impl Accounting {
         scheduler: u64,
         policy: Policy,
         clock: impl FnOnce() -> (u64, u64),
-        now_ns: u64,
+        now_ns: impl FnOnce() -> u64,
     ) -> Result<[Publication; N]> {
         if scheduler == 0 {
             return Err(EINVAL);
@@ -207,6 +208,7 @@ impl Accounting {
         if first {
             fence(Ordering::SeqCst);
         }
+        let now_ns = if first { now_ns().max(1) } else { 0 };
         let mut publications = [Publication {
             record: [0; 8],
             owner: owners[0],
@@ -239,7 +241,7 @@ impl Accounting {
             record[0] = owner.qos;
             record[1] = class;
             if self.in_flight[qid] == 0 {
-                self.qid_since_ns[qid] = now_ns.max(1);
+                self.qid_since_ns[qid] = now_ns;
                 self.active_qids |= 1u128 << qid;
             }
             self.in_flight[qid] += 1;
@@ -266,7 +268,7 @@ impl Accounting {
         {
             return Err(EIO);
         }
-        self.complete_inner(view, &[ticket.owner], 0, true)
+        self.complete_inner(view, &[ticket.owner], || 0, true)
     }
 
     /// Clears the scheduler and share rows of the QoS IDs in `ids`, which no context holds: a
@@ -294,7 +296,12 @@ impl Accounting {
 
     /// Preflights the entire set before clearing any final row. QID membership,
     /// scheduler mappings and monotonically increasing counts remain intact.
-    pub(crate) fn complete(&mut self, view: &View<'_>, owners: &[Owner], now_ns: u64) -> Result {
+    pub(crate) fn complete(
+        &mut self,
+        view: &View<'_>,
+        owners: &[Owner],
+        now_ns: impl FnOnce() -> u64,
+    ) -> Result {
         self.complete_inner(view, owners, now_ns, false)
     }
 
@@ -302,7 +309,7 @@ impl Accounting {
         &mut self,
         view: &View<'_>,
         owners: &[Owner],
-        now_ns: u64,
+        now_ns: impl FnOnce() -> u64,
         cancelled: bool,
     ) -> Result {
         let mut completed = [0u64; fw::DATA_MASTERS];
@@ -332,6 +339,8 @@ impl Accounting {
                 self.rows[qid][..2].copy_from_slice(&[0xff, 0]);
             }
         }
+        let mut now_ns = Some(now_ns);
+        let mut sampled_now = 0u64;
         for owner in owners {
             let qid = usize::from(owner.qid);
             self.in_flight[qid] -= 1;
@@ -339,7 +348,10 @@ impl Accounting {
                 self.qid_since_ns[qid] = 0;
                 self.active_qids &= !(1u128 << qid);
             } else if !cancelled {
-                self.qid_since_ns[qid] = now_ns.max(1);
+                if let Some(sample) = now_ns.take() {
+                    sampled_now = sample().max(1);
+                }
+                self.qid_since_ns[qid] = sampled_now;
             }
         }
         for (dm, count) in completed.iter().enumerate() {
@@ -397,4 +409,146 @@ pub(crate) fn clock() -> (u64, u64) {
         counter=out(reg)counter, frequency=out(reg)frequency, options(nomem,nostack,preserves_flags));
     }
     (counter, frequency)
+}
+
+#[kunit_tests(asahi_g17_qos_lazy_clock)]
+mod tests {
+    use super::*;
+
+    fn zeroed_qos() -> KBox<fw::Qos> {
+        let mut table = KBox::<fw::Qos>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `fw::Qos` implements `Zeroable` and all-zero bytes are valid.
+        unsafe { core::ptr::write_bytes(table.as_mut_ptr(), 0, 1) };
+        // SAFETY: `table` was zero-initialized above.
+        unsafe { table.assume_init() }
+    }
+
+    #[test]
+    fn samples_now_ns_only_when_queue_transitions_or_stays_active() {
+        let mut table = zeroed_qos();
+        // SAFETY: `table` owns a complete aligned `fw::Qos` for the lifetime of `view`.
+        let view = unsafe { View::from_raw((&mut *table as *mut fw::Qos).cast()) }.unwrap();
+        let mut acc = KBox::new(Accounting::new(), GFP_KERNEL).unwrap();
+        let owner = Owner { qid: 3, qos: 5, data_master: 2 };
+
+        let mut clock_calls = 0usize;
+        let mut now_calls = 0usize;
+        let first = acc
+            .publish(
+                &view,
+                owner,
+                0x1000,
+                Policy::new(1, 0, 20, 8192),
+                || {
+                    clock_calls += 1;
+                    (24, 24)
+                },
+                || {
+                    now_calls += 1;
+                    100
+                },
+            )
+            .unwrap();
+        assert_eq!(clock_calls, 1);
+        assert_eq!(now_calls, 1);
+        assert_eq!(acc.oldest_in_flight_any(), 100);
+
+        // Steady-state publish on an active queue must skip both clock and now_ns.
+        let _second = acc
+            .publish(
+                &view,
+                owner,
+                0x1000,
+                Policy::new(1, 0, 20, 8192),
+                || {
+                    clock_calls += 1;
+                    (48, 24)
+                },
+                || {
+                    now_calls += 1;
+                    200
+                },
+            )
+            .unwrap();
+        assert_eq!(clock_calls, 1);
+        assert_eq!(now_calls, 1);
+        assert_eq!(acc.oldest_in_flight_any(), 100);
+
+        // Completing while another kick remains in flight advances oldest_in_flight.
+        acc.complete(&view, &[owner], || {
+            now_calls += 1;
+            300
+        })
+        .unwrap();
+        assert_eq!(now_calls, 2);
+        assert_eq!(acc.oldest_in_flight_any(), 300);
+
+        // Final completion draining to idle must skip now_ns.
+        acc.complete(&view, &[owner], || {
+            now_calls += 1;
+            400
+        })
+        .unwrap();
+        assert_eq!(now_calls, 2);
+        assert_eq!(acc.oldest_in_flight_any(), 0);
+        let _ = first;
+    }
+
+    #[test]
+    fn pair_publish_and_complete_sample_now_ns_at_most_once() {
+        let mut table = zeroed_qos();
+        // SAFETY: `table` owns a complete aligned `fw::Qos` for the lifetime of `view`.
+        let view = unsafe { View::from_raw((&mut *table as *mut fw::Qos).cast()) }.unwrap();
+        let mut acc = KBox::new(Accounting::new(), GFP_KERNEL).unwrap();
+        let owners = [
+            Owner { qid: 1, qos: 2, data_master: 1 },
+            Owner { qid: 2, qos: 2, data_master: 0 },
+        ];
+
+        let mut now_calls = 0usize;
+        acc.publish_owners(
+            &view,
+            owners,
+            0x2000,
+            Policy::new(1, 0, 20, 8192),
+            || (24, 24),
+            || {
+                now_calls += 1;
+                500
+            },
+        )
+        .unwrap();
+        assert_eq!(now_calls, 1);
+
+        acc.publish_owners(
+            &view,
+            owners,
+            0x2000,
+            Policy::new(1, 0, 20, 8192),
+            || (48, 24),
+            || {
+                now_calls += 1;
+                600
+            },
+        )
+        .unwrap();
+        assert_eq!(now_calls, 1);
+
+        acc.complete(&view, &owners, || {
+            now_calls += 1;
+            700
+        })
+        .unwrap();
+        assert_eq!(now_calls, 2);
+        assert_eq!(acc.oldest_in_flight()[0], 700);
+        assert_eq!(acc.oldest_in_flight()[1], 700);
+
+        acc.complete(&view, &owners, || {
+            now_calls += 1;
+            800
+        })
+        .unwrap();
+        assert_eq!(now_calls, 2);
+        assert_eq!(acc.oldest_in_flight_any(), 0);
+    }
 }

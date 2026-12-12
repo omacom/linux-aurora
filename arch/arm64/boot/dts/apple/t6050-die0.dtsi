@@ -222,7 +222,8 @@
 	};
 
 	/*
-	 * /arm-io/nub-spmi0: reg[0] 0x8a014000 +0x4000, generation 4 (no IRQ: the driver refuses one).
+	 * /arm-io/nub-spmi0: reg[0] 0x8a014000 +0x4000, generation 4.
+	 * ADT interrupts[1] is 726, the line the peripheral sources arrive on.
 	 * No power-domains: NUB_SPMI0 is critical and on (Aura talks to the PMU here every boot), and
 	 * binding the pwrstate driver would write the PS register at probe.
 	 */
@@ -231,11 +232,28 @@
 		reg = <0x2 0x8a014000 0x0 0x4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		interrupts = <AIC_IRQ 0 726 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
 
 		/* spmi-abbeyL1, is-primary: USID 0xe. Read-only use: cells, never a whole-device read. */
 		pmu: pmic@e {
 			compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
 			reg = <0xe SPMI_USID>;
+
+			/*
+			 * Abbey PMIC RTC counter (0x2002) and alarm (0x2000/0x2008/0x200e),
+			 * peripheral interrupt 2 on nub-spmi0. Owned exclusively here so
+			 * macsmc-rtc does not race on the same alarm registers.
+			 */
+			pmu_rtc: rtc {
+				compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
+				interrupt-parent = <&nub_spmi0>;
+				interrupts = <2 IRQ_TYPE_EDGE_RISING>;
+				nvmem-cells = <&rtc_offset>;
+				nvmem-cell-names = "rtc_offset";
+				wakeup-source;
+			};
 
 			nvmem-layout {
 				compatible = "fixed-layout";
@@ -294,6 +312,23 @@
 			compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 			reg = <1>;
 			apple,smc = <&smc>;
+			/*
+			 * The ANE engine speed follows the P cluster (PACC_ANE),
+			 * plateauing from 3.648 GHz (higher OPPs add power with
+			 * no further ANE speedup).
+			 */
+			apple,ane-cpu-opp = <&t6050_p_opp_3648>;
+			/*
+			 * T6050 GPU busy-share memory-state ladder (common across
+			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric
+			 * 0, 0, 0, 3 at 160, 500 and 800 permille. The top
+			 * column uses T6050's top DCS 6 / fabric 3 states;
+			 * lower columns keep light compositing below the CPU
+			 * floor while long/saturated bursts lift to the top
+			 * column. Validated on J716c (16-inch M5 Max).
+			 */
+			apple,gpu-busy-memory-states = <1 2 4 6>, <0 0 0 3>;
+			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
 
@@ -306,7 +341,6 @@
 		compatible = "apple,t6050-cio-reset";
 		reg = <0x2 0x80620000 0x0 0x4000>;
 		#reset-cells = <1>;
-		status = "disabled";
 	};
 
 	/* /arm-io/acio-phy-cpu2 reg[0]: the PHY firmware's mailbox (it runs, pre-loaded by iBoot) */
@@ -363,12 +397,17 @@
 	};
 
 	/*
-	 * /arm-io/nub-spmi-a0: reg[0] 0x8a188000, generation 4, a bus of the USB-C PD controllers
-	 * (HPMs, the board's). They are polled (no interrupts), so the bus needs none either.
+	 * /arm-io/nub-spmi-a0: reg[0] 0x8a188000, reg[1] 0x8a184000 (fault queue), generation 4,
+	 * interrupt 761, a bus of the USB-C PD controllers (HPMs, the board's).
 	 */
 	nub_spmi_a0: spmi@28a188000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
-		reg = <0x2 0x8a188000 0x0 0x4000>;
+		reg = <0x2 0x8a188000 0x0 0x4000>,
+		      <0x2 0x8a184000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 761 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 	};
@@ -433,133 +472,6 @@
 	 * ATC3: its combo PHY, usb-drd3 and dart-usb3, as ATC1's (ADT /arm-io/atc-phy3,
 	 * acio-phy-cpu3, usb-drd3, dart-usb3), and its USB4/Thunderbolt router.
 	 */
-	/*
-	 * ATC3's USB4/Thunderbolt router (/arm-io/acio3: rid 3, compatible acio,v2): the router
-	 * coprocessor's mailbox, /arm-io/acio-cpu3 reg[0]. Its ADT interrupts
-	 * are [868, 867, 870, 869]: send-empty is index 1 and recv-not-empty index 2, as for the
-	 * PHY mailboxes. Disabled until the router driver is in.
-	 */
-	usb4_3_mbox: mailbox@389108000 {
-		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <0x3 0x89108000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 867 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 0 868 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 0 869 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 0 870 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-		status = "disabled";
-	};
-
-	/*
-	 * /arm-io/acio3 reg[1..3] (RC 0x389ac0000, HBW and LBW fabric: one 0xc000 window),
-	 * the coprocessor's data SRAM (iop-acio3-nub segment __DATA at 0x389080000, firmware
-	 * address 0x10000000, 0x26000) and its MxWrap wrapper (acio-cpu3 reg[1]); the 16 MiB
-	 * window at 0x389000000 holds the children. Power: power-gates [122, 85, 120, 121] in
-	 * the order the coprocessor's start powers them. The loader fills apple,tunable-rc
-	 * (top, HBW and LBW tables) through the usb4-3-acio alias.
-	 */
-	usb4_3_acio: cio@389ac0000 {
-		compatible = "apple,t6050-usb4-acio";
-		reg = <0x3 0x89ac0000 0x0 0xc000>,
-		      <0x3 0x89080000 0x0 0x26000>,
-		      <0x3 0x89100000 0x0 0x4000>;
-		reg-names = "rc", "sram", "cpu";
-		mboxes = <&usb4_3_mbox>;
-		resets = <&cio_reconfig0 3>;
-		power-domains = <&ps_atc3_cio>, <&ps_atc3_cio_pcie>, <&ps_atc3_cio_usb>,
-				<&ps_atc3_cio_auss>;
-		thunderbolt-switch;
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges = <0x0 0x3 0x89000000 0x1000000>;
-		nonposted-mmio;
-		status = "disabled";
-
-		/*
-		 * /arm-io/dart-acio3 reg[0] (0x389a80000), interrupt 1702, sid-count 28, page-size
-		 * 16384. The loader fills apple,tunable (dart-tunables-instance-0, 22 records).
-		 */
-		usb4_3_dart: iommu@a80000 {
-			compatible = "apple,t6050-dart", "apple,t8110-dart";
-			reg = <0xa80000 0xc000>;
-			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1702 IRQ_TYPE_LEVEL_HIGH>;
-			#iommu-cells = <5>;
-		};
-
-		/*
-		 * /arm-io/acio3 reg[0] (0x389f00000). Its ADT interrupts list RX rings 1687-1698,
-		 * then TX 1675-1686 (ring indices number TX first), then 1704, which is not a
-		 * ring. Streams: TX 0-11, RX 16-27 (dart-acio3 sid), each in the DART's vm-base
-		 * 0x10000000000 + vm-size 0x30000000000. The loader fills apple,tunable-nhi
-		 * (hi_up/hi_dn merge and fw_int_ctl_management tables) and the DROM through the
-		 * usb4-3-nhi alias.
-		 */
-		usb4_3_nhi: nhi@f00000 {
-			compatible = "apple,t6050-usb4-nhi";
-			reg = <0xf00000 0x100000>;
-			reg-names = "nhi";
-			interrupt-parent = <&aic>;
-			interrupts = <AIC_IRQ 0 1675 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1676 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1677 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1678 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1679 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1680 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1681 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1682 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1683 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1684 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1685 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1686 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1687 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1688 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1689 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1690 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1691 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1692 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1693 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1694 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1695 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1696 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1697 IRQ_TYPE_LEVEL_HIGH>,
-				     <AIC_IRQ 0 1698 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "txring0", "txring1", "txring2", "txring3",
-					  "txring4", "txring5", "txring6", "txring7",
-					  "txring8", "txring9", "txring10", "txring11",
-					  "rxring0", "rxring1", "rxring2", "rxring3",
-					  "rxring4", "rxring5", "rxring6", "rxring7",
-					  "rxring8", "rxring9", "rxring10", "rxring11";
-			iommus = <&usb4_3_dart 0 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 1 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 2 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 3 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 4 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 5 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 6 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 7 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 8 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 9 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 10 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 11 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 16 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 17 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 18 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 19 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 20 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 21 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 22 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 23 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 24 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 25 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 26 0x100 0x0 0x300 0x0>,
-				 <&usb4_3_dart 27 0x100 0x0 0x300 0x0>;
-			/* To be filled by the loader */
-			apple,thunderbolt-drom = [00];
-		};
-	};
-
 	/* /arm-io/acio-phy-cpu3 reg[0]: the PHY firmware's mailbox */
 	atc3_phy_mbox: mailbox@38b148000 {
 		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
@@ -840,6 +752,19 @@
 		aop_las: las {
 			compatible = "apple,t6050-aop-las", "apple,aop-las";
 		};
+
+		/*
+		 * Inertial sensors (ADT /arm-io/aop/iop-aop-nub/{accel,gyro}): the boot loader
+		 * copies their calibration from the ADT into these nodes; without it the
+		 * services stay off.
+		 */
+		aop_accel: accel {
+			compatible = "apple,t6050-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6050-aop-gyro", "apple,aop-gyro";
+		};
 	};
 };
 
@@ -879,7 +804,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		apple,always-on;
-		status = "disabled";
 	};
 
 	/*
@@ -1110,3 +1034,12 @@
 			 <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>;
 	};
 };
+
+/ {
+	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
+	};
+};
+
+#include "t6050-acio.dtsi"

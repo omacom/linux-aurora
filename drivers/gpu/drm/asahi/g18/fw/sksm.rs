@@ -125,8 +125,8 @@ fn put(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-/// Recovered from M5 encodeKickEntry at 25G76 0xfffffe00089e750c and its
-/// encodeDependencyList at 0xfffffe00089e781c. Geometry is deliberately fixed
+/// Recovered from M5 encodeKickEntry at 25G76 and its
+/// encodeDependencyList. Geometry is deliberately fixed
 /// to the independently captured 256 x 512-byte M5 queues.
 pub(crate) fn prepare_m5_sksm_entry(
     queue: M5SksmQueue,

@@ -7,6 +7,8 @@
 / {
 	aliases {
 		usb4_0_pcie = &usb4_0_pcie;
+		usb4-1-pcie = &usb4_1_pcie;
+		usb4-2-pcie = &usb4_2_pcie;
 		usb4_0_pcie_adapter = &usb4_0_acio;
 		usb4_1_pcie_adapter = &usb4_1_acio;
 		usb4_2_pcie_adapter = &usb4_2_acio;

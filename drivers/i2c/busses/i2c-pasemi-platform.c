@@ -51,9 +51,12 @@ static int pasemi_platform_i2c_runtime_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(pasemi_platform_i2c_pm_ops,
-				 pasemi_platform_i2c_runtime_suspend,
-				 pasemi_platform_i2c_runtime_resume, NULL);
+static const struct dev_pm_ops pasemi_platform_i2c_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
+	RUNTIME_PM_OPS(pasemi_platform_i2c_runtime_suspend,
+		       pasemi_platform_i2c_runtime_resume, NULL)
+};
 
 static void pasemi_platform_i2c_disable_pm(void *arg)
 {

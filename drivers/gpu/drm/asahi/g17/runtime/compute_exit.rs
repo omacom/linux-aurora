@@ -23,6 +23,16 @@ const KILL_WAIT_BOUNDS_NS: [u64; 4] = [10_000_000, 100_000_000, 1_000_000_000, 5
 /// A failed context's kill waiting this long is reported, once per kill and at most once per
 /// this interval across kills.
 const SLOW_KILL_WAIT_NS: u64 = 5_000_000_000;
+/// A failed context's kill waits at most this long for a moment without other contexts'
+/// compute ([`kill_beside`]). Its held commands never retire, and work of other VMs queued behind
+/// them is renewed only up to `MAX_RENEWALS` polls after its allowance before it fails too.
+const KILL_WAIT_LIMIT_NS: u64 = 5_000_000_000;
+const _: () = assert!(
+    KILL_WAIT_LIMIT_NS
+        < (crate::g17::timeout::DEFAULT_ALLOWANCE_MS as u64
+            + crate::g17::timeout::MAX_RENEWALS as u64 * crate::g17::timeout::POLL_MS as u64)
+            * 1_000_000
+);
 /// How often a closed context whose kill waits is looked at again ([`Firmware::kill_retry_delay`]).
 const KILL_RETRY_NS: u64 = 100_000_000;
 static SLOW_KILL_WARNED_NS: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +40,8 @@ static SLOW_KILL_WARNED_NS: AtomicU64 = AtomicU64::new(0);
 /// and when the last one was: at most one per [`PRESSED_KILL_INTERVAL_NS`], so the memory of
 /// one is freed before another is considered.
 static PRESSED_KILLS: AtomicU32 = AtomicU32::new(0);
+/// Failed contexts' kills published beside other contexts' compute after [`KILL_WAIT_LIMIT_NS`].
+static WAITED_OUT_KILLS: AtomicU32 = AtomicU32::new(0);
 static PRESSED_KILL_NS: AtomicU64 = AtomicU64::new(0);
 const PRESSED_KILL_INTERVAL_NS: u64 = 250_000_000;
 
@@ -72,6 +84,16 @@ fn render_kill_eligible(age: u64, killed: bool, executed: bool, guilty: bool, co
 /// that nothing else releases (`releases_pairs`, `Firmware::kill_releases_render`).
 fn waits_as_failed(compute_failed: bool, releases_pairs: bool) -> bool {
     compute_failed || releases_pairs
+}
+
+/// Whether a failed context's kill that finds other contexts' compute running, and has waited
+/// `waited` for a moment without it, is published beside it now. At most one such kill per
+/// [`PRESSED_KILL_INTERVAL_NS`] (`token`). It goes when GPU memory is pressed, or once it has
+/// waited [`KILL_WAIT_LIMIT_NS`]: under a steady compute load from other clients (dq-fast
+/// at -j 10) that moment never comes, and the failed context's held work stays at the head of
+/// the GPU until every client behind it times out. The kill beside may cost a GPU recovery.
+fn kill_beside(token: bool, memory_pressed: bool, waited: u64) -> bool {
+    token && (memory_pressed || waited >= KILL_WAIT_LIMIT_NS)
 }
 
 /// How a closed context whose render pairs are idle for a kill (`teardown_idle`) is killed.
@@ -147,6 +169,20 @@ fn memory_pressed() -> bool {
             > limit - limit / 8
 }
 
+/// A failed context's kill was published beside other contexts' compute ([`kill_beside`]): it
+/// takes this interval's token.
+fn note_beside_kill(context: u32, waited_out: bool, now: u64, token: &mut bool) {
+    *token = false;
+    if waited_out {
+        WAITED_OUT_KILLS.fetch_add(1, Ordering::Relaxed);
+        pr_warn!("G17: scheduler {} killed beside other contexts' compute after waiting {} ms for it to pause\n",
+            context, KILL_WAIT_LIMIT_NS / 1_000_000);
+    } else {
+        PRESSED_KILLS.fetch_add(1, Ordering::Relaxed);
+    }
+    PRESSED_KILL_NS.store(now.max(1), Ordering::Relaxed);
+}
+
 fn record_kill_wait(waited: u64) {
     let bucket = KILL_WAIT_BOUNDS_NS.iter().position(|bound| waited < *bound).unwrap_or(4);
     KILL_WAITS[bucket].fetch_add(1, Ordering::Relaxed);
@@ -157,9 +193,10 @@ pub(in crate::g17) fn write_kill_waits(f: &mut kernel::fmt::Formatter<'_>, waiti
     -> kernel::fmt::Result
 {
     let count = |bucket: usize| KILL_WAITS[bucket].load(Ordering::Relaxed);
-    writeln!(f, "failed_kill_waits under_10ms={} under_100ms={} under_1s={} under_5s={} longer={} max_ms={} memory_pressed={}",
+    writeln!(f, "failed_kill_waits under_10ms={} under_100ms={} under_1s={} under_5s={} longer={} max_ms={} memory_pressed={} waited_out={}",
              count(0), count(1), count(2), count(3), count(4),
-             KILL_WAIT_MAX_NS.load(Ordering::Relaxed) / 1_000_000, PRESSED_KILLS.load(Ordering::Relaxed))?;
+             KILL_WAIT_MAX_NS.load(Ordering::Relaxed) / 1_000_000, PRESSED_KILLS.load(Ordering::Relaxed),
+             WAITED_OUT_KILLS.load(Ordering::Relaxed))?;
     writeln!(f, "failed_kills waiting={} longest_wait_ms={}", waiting, longest / 1_000_000)
 }
 
@@ -179,6 +216,7 @@ impl super::Registry {
         let mut matched = false;
         for entry in self.compute.iter_mut().flatten() {
             if let Some(mut queue) = entry.queue.as_deref_mut() {
+                queue.acknowledge_context_kill(cookie);
                 matched |= queue.acknowledge_exit(cookie);
             }
         }
@@ -222,10 +260,9 @@ impl Firmware {
         }
         let primary = &mut self.primary;
         self.queues.teardown.announce_render_kills(|| primary.notify(MSG_CONTROL_NOTIFY));
-        // Under memory pressure one kill skips the wait, at most one per interval.
+        // At most one kill per interval goes beside other contexts' compute (`kill_beside`).
         let last = PRESSED_KILL_NS.load(Ordering::Relaxed);
-        let mut pressed =
-            (last == 0 || now.saturating_sub(last) >= PRESSED_KILL_INTERVAL_NS) && memory_pressed();
+        let mut token = last == 0 || now.saturating_sub(last) >= PRESSED_KILL_INTERVAL_NS;
         for index in 0..self.queues.teardown.len() {
             let Some((context, age)) = self.queues.teardown.closed(index, now) else {
                 continue;
@@ -239,9 +276,9 @@ impl Firmware {
                     // Only a render-only kill's wait lives on the entry; a compute kill keeps
                     // its own on the queue.
                     self.queues.teardown.clear_kill_wait(index);
-                    self.publish_compute_exit(&context, age, now, &mut pressed)
+                    self.publish_compute_exit(&context, age, now, &mut token)
                 }
-                KillRoute::Render => self.publish_render_kill(index, &context, now, &mut pressed),
+                KillRoute::Render => self.publish_render_kill(index, &context, now, &mut token),
                 KillRoute::None => {
                     self.queues.teardown.clear_kill_wait(index);
                     Ok(())
@@ -269,7 +306,7 @@ impl Firmware {
             if !self.queues.render.teardown_idle(&context, self.recovery.generation())? {
                 continue;
             }
-            if let Err(error) = self.publish_compute_exit(&context, age, now, &mut pressed) {
+            if let Err(error) = self.publish_compute_exit(&context, age, now, &mut token) {
                 dev_err!(
                     self.primary.state.shared.dev.as_ref(),
                     "Scheduler {} exit request failed: {:?}\n",
@@ -281,7 +318,7 @@ impl Firmware {
         Ok(())
     }
 
-    fn publish_compute_exit(&mut self, context: &Arc<Context>, age: u64, now: u64, pressed: &mut bool) -> Result {
+    fn publish_compute_exit(&mut self, context: &Arc<Context>, age: u64, now: u64, token: &mut bool) -> Result {
         // A context is killed at most once: a multi-channel context records the single kill
         // cookie across all of its exiting channels below.
         if context.kill_published() {
@@ -300,13 +337,20 @@ impl Firmware {
             return Ok(());
         }
         let beside = failed && self.foreign_compute_running(context, now);
+        let mut waited_out = false;
         if failed {
-            if beside && !*pressed {
+            if beside {
                 let queue = self.queues.compute[index]
                     .as_mut()
                     .and_then(|entry| entry.queue.as_deref_mut());
-                if let Some(mut queue) = queue {
-                    let (waited, crossed) = queue.note_kill_wait(now, SLOW_KILL_WAIT_NS);
+                let Some(mut queue) = queue else {
+                    return Ok(());
+                };
+                let (waited, crossed) = queue.note_kill_wait(now, SLOW_KILL_WAIT_NS);
+                let memory = memory_pressed();
+                if kill_beside(*token, memory, waited) {
+                    waited_out = !memory;
+                } else {
                     let last = SLOW_KILL_WARNED_NS.load(Ordering::Relaxed);
                     if crossed
                         && (last == 0 || now.saturating_sub(last) >= SLOW_KILL_WAIT_NS)
@@ -321,8 +365,8 @@ impl Firmware {
                             waited / 1_000_000
                         );
                     }
+                    return Ok(());
                 }
-                return Ok(());
             }
         } else if self.kill_unsafe(context, age, now) {
             return Ok(());
@@ -376,7 +420,7 @@ impl Firmware {
         // killed before anything below can fail. Keep the killed graph until processor
         // stop, and the held render identities until this context's scheduler release
         // is consumed or processors stop.
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "compute exit");
         let mut queue = self.queues.compute[index]
             .as_mut()
@@ -388,9 +432,7 @@ impl Firmware {
             record_kill_wait(queue.take_kill_wait(now));
         }
         if beside {
-            *pressed = false;
-            PRESSED_KILLS.fetch_add(1, Ordering::Relaxed);
-            PRESSED_KILL_NS.store(now.max(1), Ordering::Relaxed);
+            note_beside_kill(context.id(), waited_out, now, token);
         }
         queue.record_exit(cookie, now);
         drop(queue);
@@ -444,13 +486,15 @@ impl Firmware {
         !self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0
     }
 
-    /// Closes, on its client's behalf, each queue whose VM a GPU recovery failed as guilty
-    /// (`Pair::failed_guilty`), as its client's close (`release_queue`) would. Nothing of that
-    /// VM can run again: its status refuses every later submission and publication. But a client
-    /// that keeps the queue open after the lost device (a process that ignores it, or waits in an
-    /// error dialog) would keep its guilty work published, and that work hangs the GPU again after
-    /// every restart until the storm limit stops the GPU for every client: a guilty pair is killed
-    /// only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
+    /// Closes, on its client's behalf, each queue whose VM failed as its own (`Pair::failed_vm`):
+    /// a GPU recovery found it guilty, or the host watchdog failed its command. This is what its
+    /// client's close (`release_queue`) would do. Nothing of that VM can run again: its status
+    /// refuses every later submission and publication. But a client that keeps the queue open
+    /// after the lost device (a process that ignores it, or waits in an error dialog) would keep
+    /// its failed work published. A guilty pair's work hangs the GPU again after every restart
+    /// until the storm limit stops the GPU for every client. A hung command the watchdog failed
+    /// holds the GPU with no restart at all, and every other VM's work waits behind it. Such a
+    /// pair is killed only once its owner closed (`Pair::guilty_unretired`). Closed here, its context takes the
     /// same kill, release and detach as an exited client's. The client's own close later finds the
     /// queue closed (`Context::note_closed`) and leaves the teardown entry alone; the scheduler
     /// release waits for that close (`Context::held_by_open_client`). Not on M5, which
@@ -459,33 +503,49 @@ impl Firmware {
         if self.init.is_m5() {
             return Ok(());
         }
-        let generation = self.recovery.generation();
         for slot in 0..crate::hw::t8140::queues::RENDER_SLOTS {
-            let Some((owner, context)) = self.queues.render.failed_open_owner(slot) else {
-                continue;
-            };
-            if context.is_closed() {
-                continue;
+            if let Some((owner, context)) = self.queues.render.failed_open_owner(slot) {
+                self.close_for_open_client(owner, &context, now)?;
             }
-            // In the order of the client's own close (`release_queue`): the context counts as
-            // closed only once its teardown entry is reserved. A close that could not reserve it
-            // closed nothing, and the next service pass retries it.
-            if let Err(error) = self.queues.teardown.close(&context, now) {
-                pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
-                continue;
-            }
-            context.note_closed(generation);
-            context.note_open_client(true);
-            // Closed now, so no later close releases the owner: an error from here fails the
-            // event service, which stops the device, as the client's own close does.
-            self.queues.release_compute(owner)?;
-            self.queues.release_render(owner)?;
-            // As at a client's close: hold the owner's pairs before admission releases it.
-            self.queues.sync_render_holds();
-            self.queues.admission.release_owner(owner);
-            pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: a GPU recovery failed its VM as guilty\n",
-                context.id(), generation);
         }
+        // A failed VM with compute queues only has no pair to find it by.
+        for index in 0..self.queues.compute.len() {
+            let failed = self.queues.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+                .and_then(|queue| queue.failed_open_owner());
+            if let Some((owner, context)) = failed {
+                self.close_for_open_client(owner, &context, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of [`Self::close_failed_owners`]: closes `owner`'s queues of `context`, unless
+    /// that context is closed already (through another of its queues, or by its client).
+    fn close_for_open_client(&mut self, owner: u64, context: &Arc<Context>, now: u64) -> Result {
+        if context.is_closed() {
+            return Ok(());
+        }
+        let generation = self.recovery.generation();
+        // In the order of the client's own close (`release_queue`): the context counts as
+        // closed only once its teardown entry is reserved. A close that could not reserve it
+        // closed nothing, and the next service pass retries it.
+        if let Err(error) = self.queues.teardown.close(context, now) {
+            pr_err!("G17: scheduler {} close for its open client failed: {:?}\n", context.id(), error);
+            return Ok(());
+        }
+        context.note_closed(generation);
+        context.note_open_client(true);
+        // Closed now, so no later close releases the owner: an error from here fails the
+        // event service, which stops the device, as the client's own close does.
+        self.queues.release_compute(owner)?;
+        self.queues.release_render(owner)?;
+        // As at a client's close: hold the owner's pairs before admission releases it.
+        self.queues.sync_render_holds();
+        self.queues.admission.release_owner(owner);
+        pr_warn!("G17: scheduler {} closed for its open client at recovery gen {}: its VM failed as its own\n",
+            context.id(), generation);
         Ok(())
     }
 
@@ -536,29 +596,35 @@ impl Firmware {
     /// Kill a render-only candidate (`render_kill_candidate`). The rules of a failed
     /// context's kill apply: the pairs are held for the kill and their memory is released only
     /// once the scheduler page reports it, the kill waits for a moment without other contexts'
-    /// compute unless GPU memory is pressed, and it names only queues of this context.
-    fn publish_render_kill(&mut self, index: usize, context: &Arc<Context>, now: u64, pressed: &mut bool) -> Result {
+    /// compute unless `kill_beside` lets it go now, and it names only queues of this context.
+    fn publish_render_kill(&mut self, index: usize, context: &Arc<Context>, now: u64, token: &mut bool) -> Result {
         if self.render_control_backpressured() {
             return Ok(());
         }
         let beside = self.foreign_compute_running(context, now);
-        if beside && !*pressed {
+        let mut waited_out = false;
+        if beside {
             let (waited, crossed) = self.queues.teardown.note_kill_wait(index, now, SLOW_KILL_WAIT_NS);
-            let last = SLOW_KILL_WARNED_NS.load(Ordering::Relaxed);
-            if crossed
-                && (last == 0 || now.saturating_sub(last) >= SLOW_KILL_WAIT_NS)
-                && SLOW_KILL_WARNED_NS
-                    .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                dev_warn!(
-                    self.primary.state.shared.dev.as_ref(),
-                    "Scheduler {} kill has waited {} ms for other contexts' compute to pause\n",
-                    context.id(),
-                    waited / 1_000_000
-                );
+            let memory = memory_pressed();
+            if kill_beside(*token, memory, waited) {
+                waited_out = !memory;
+            } else {
+                let last = SLOW_KILL_WARNED_NS.load(Ordering::Relaxed);
+                if crossed
+                    && (last == 0 || now.saturating_sub(last) >= SLOW_KILL_WAIT_NS)
+                    && SLOW_KILL_WARNED_NS
+                        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    dev_warn!(
+                        self.primary.state.shared.dev.as_ref(),
+                        "Scheduler {} kill has waited {} ms for other contexts' compute to pause\n",
+                        context.id(),
+                        waited / 1_000_000
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let (mut own, mut foreign, slots) = self.queues.render.exit_scope(context);
         for entry in self.queues.compute.iter().flatten() {
@@ -603,14 +669,12 @@ impl Firmware {
         // Publication is irrevocable, so mark the context killed before anything below
         // can fail. The held pairs stay held until this context's scheduler release is
         // consumed (`release_killed_slots` at detach).
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "render kill");
         self.queues.teardown.record_render_kill(index, cookie, now)?;
         record_kill_wait(self.queues.teardown.take_kill_wait(index, now));
         if beside {
-            *pressed = false;
-            PRESSED_KILLS.fetch_add(1, Ordering::Relaxed);
-            PRESSED_KILL_NS.store(now.max(1), Ordering::Relaxed);
+            note_beside_kill(context.id(), waited_out, now, token);
         }
         RENDER_KILLS[RENDER_KILL_PUBLISHED].fetch_add(1, Ordering::Relaxed);
         crate::g17::trace::teardown(7, cookie, u64::from(context.id()), hold | u64::from(beside));
@@ -629,7 +693,9 @@ impl Firmware {
     ///
     /// A closed owner's queue whose commands all retired without their stamps runs nothing and
     /// is itself waiting for a kill (`Queue::running_commands`). It is not waited for: two
-    /// closed contexts left that way would otherwise wait for each other's kill.
+    /// closed contexts left that way would otherwise wait for each other's kill. A quarantined
+    /// queue whose commands the firmware still holds is waited for; two failed contexts whose
+    /// commands never retire then wait for each other until `kill_beside` lets one go.
     fn foreign_compute_running(&self, context: &Arc<Context>, now: u64) -> bool {
         if self.init.is_m5() {
             return false;
@@ -745,8 +811,8 @@ impl Firmware {
 #[kernel::macros::kunit_tests(asahi_g17_render_kill_target)]
 mod render_kill_target_tests {
     use super::{
-        hold_owner, kill_route, render_kill_eligible, render_kill_target, waits_as_failed, KillRoute,
-        RENDER_KILL_DELAY_NS,
+        hold_owner, kill_beside, kill_route, render_kill_eligible, render_kill_target, waits_as_failed, KillRoute,
+        KILL_RETRY_NS, KILL_WAIT_LIMIT_NS, RENDER_KILL_DELAY_NS,
     };
 
     #[test]
@@ -803,6 +869,23 @@ mod render_kill_target_tests {
         assert!(!render_kill_eligible(RENDER_KILL_DELAY_NS * 4, false, false, false, true));
         assert_eq!(kill_route(false, false, false, false, false), KillRoute::None);
         assert_eq!(kill_route(false, true, false, true, false), KillRoute::Compute);
+    }
+
+    #[test]
+    fn a_failed_kill_waits_for_foreign_compute_only_so_long() {
+        // 2026-11-24 00:19:44 UTC (m4.182, dq-fast synchronization2 -j 10): deqp's VM failed and
+        // its kill waited for other contexts' compute, which never paused. Every other VM's render
+        // was deferred behind its held work and failed after 47 s, until the guard rebooted.
+        let mut waited = 0;
+        while !kill_beside(true, false, waited) {
+            assert!(waited < KILL_WAIT_LIMIT_NS);
+            waited += KILL_RETRY_NS;
+        }
+        assert_eq!(waited, KILL_WAIT_LIMIT_NS);
+        // Memory pressure still skips the wait, and either way one such kill per interval.
+        assert!(kill_beside(true, true, 0));
+        assert!(!kill_beside(false, true, KILL_WAIT_LIMIT_NS));
+        assert!(!kill_beside(false, false, u64::MAX));
     }
 
     #[test]

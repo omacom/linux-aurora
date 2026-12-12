@@ -5,8 +5,24 @@
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 
+struct device;
 struct module;
 struct pci_dev;
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE)
+/* Hold a PCIe host's active links out of ASPM L1 substates while PIODMA runs. */
+int apple_pcie_piodma_link_get(struct device *host_dev);
+void apple_pcie_piodma_link_put(struct device *host_dev);
+#else
+static inline int apple_pcie_piodma_link_get(struct device *host_dev)
+{
+	return 0;
+}
+
+static inline void apple_pcie_piodma_link_put(struct device *host_dev)
+{
+}
+#endif
 
 #if IS_ENABLED(CONFIG_PCIE_APPLE_T8140_BOOTSTRAP)
 /* Require completed Neo admission and permanent retained-DMA protection. */

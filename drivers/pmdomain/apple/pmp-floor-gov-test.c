@@ -191,6 +191,79 @@ static void floor_shared_release(struct kunit *test)
 		pmp_floor_drop_timeout(2000 * MS, 1000 * MS, 2001 * MS, false, 1000));
 }
 
+static void floor_busy_large_counters(struct kunit *test)
+{
+	const unsigned long long max_wall = ~0ULL;
+	const unsigned long long q100 = max_wall / 100;
+
+	/* Values above ULLONG_MAX / 100 must not overflow busy * 100. */
+	KUNIT_EXPECT_EQ(test, pmp_floor_busy_pct(max_wall - 1, max_wall), 99U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_busy_pct(q100 * 100, max_wall), 99U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_busy_pct(q100 + 1, q100 + 2), 99U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_busy_pct(max_wall / 2, max_wall), 49U);
+	KUNIT_EXPECT_EQ(test, pmp_floor_busy_pct(max_wall / 2 + 1, max_wall), 50U);
+	KUNIT_EXPECT_EQ(test,
+			pmp_floor_busy_pct(198000000000000000ULL,
+					   200000000000000000ULL),
+			99U);
+	KUNIT_EXPECT_EQ(test,
+			pmp_floor_busy_pct(197999999999999999ULL,
+					   200000000000000000ULL),
+			98U);
+}
+
+static void floor_backwards_time_no_underflow(struct kunit *test)
+{
+	struct pmp_floor_gov_cfg c = defaults;
+	struct pmp_floor_gov g = {};
+
+	/* now < last_transition_ns must not underflow and bypass rate-limiting. */
+	c.raise_samples = 1;
+	c.hold_ms = 100;
+	c.min_interval_ms = 300;
+	pmp_floor_gov_reset(&g, 1000 * MS);
+	KUNIT_EXPECT_FALSE(test, pmp_floor_rate_ok(&g, &c, 900 * MS));
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &c, 900 * MS, true), PMP_FLOOR_KEEP);
+	KUNIT_EXPECT_FALSE(test, g.raised);
+	KUNIT_EXPECT_EQ(test, g.rate_limited, 1ULL);
+
+	/* now < last_demand_ns must not underflow and drop the floor early. */
+	memset(&g, 0, sizeof(g));
+	c.min_interval_ms = 0;
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &c, 1000 * MS, true), PMP_FLOOR_RAISE);
+	KUNIT_EXPECT_TRUE(test, g.raised);
+	KUNIT_EXPECT_EQ(test, pmp_floor_gov_step(&g, &c, 900 * MS, false), PMP_FLOOR_KEEP);
+	KUNIT_EXPECT_TRUE(test, g.raised);
+}
+
+static void floor_tables_duplicate_pacc1(struct kunit *test)
+{
+	static unsigned char dev[10 * PMP_FLOOR_REC_SIZE], rng[2 * PMP_FLOOR_RANGE_SIZE];
+	struct pmp_floor_layout l = { .cpu_first = 0x42, .state_first = 0x7, .clients = 9 };
+
+	memset(dev, 0, sizeof(dev));
+	memset(rng, 0, sizeof(rng));
+	memcpy(dev + 6 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5);
+	memcpy(dev + 7 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC0", 5);
+	memcpy(dev + 8 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	rng[0] = PMP_FLOOR_STATE_RANGE;
+	rng[PMP_FLOOR_RANGE_BASE] = 0x8;
+	rng[PMP_FLOOR_RANGE_COUNT] = 4;
+	memcpy(rng + PMP_FLOOR_RANGE_NAME, "DVFS-STATE", 10);
+	rng[PMP_FLOOR_RANGE_SIZE] = PMP_FLOOR_CPU_RANGE;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE] = 0x08;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_BASE + 1] = 0x01;
+	rng[PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_COUNT] = 0x28;
+	memcpy(rng + PMP_FLOOR_RANGE_SIZE + PMP_FLOOR_RANGE_NAME, "SOC-DEV-DVFS", 12);
+
+	/* Duplicate PACC1 must be refused, not silently downgraded to 2 clients. */
+	KUNIT_EXPECT_NOT_NULL(test, pmp_floor_tables_check(dev, sizeof(dev), rng, sizeof(rng), &l));
+	KUNIT_EXPECT_EQ(test, l.cpu_first, 0x42U);
+	KUNIT_EXPECT_EQ(test, l.state_first, 0x7U);
+	KUNIT_EXPECT_EQ(test, l.clients, 9U);
+}
+
 static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_levels),
 	KUNIT_CASE(floor_shared_release),
@@ -199,6 +272,9 @@ static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_busy),
 	KUNIT_CASE(floor_raise_hold_drop),
 	KUNIT_CASE(floor_rate_limit),
+	KUNIT_CASE(floor_busy_large_counters),
+	KUNIT_CASE(floor_backwards_time_no_underflow),
+	KUNIT_CASE(floor_tables_duplicate_pacc1),
 	{}
 };
 

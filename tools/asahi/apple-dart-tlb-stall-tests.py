@@ -35,7 +35,8 @@ DEFINES = ('DART_T8110_TLB_CMD', 'DART_T8110_TLB_CMD_BUSY', 'DART_T8110_TLB_CMD_
            'DART_T8110_TLB_CMD_STREAM', 'DART_T8110_CTC_FLUSH')
 OPTIONAL_DEFINES = {'DART_T8110_FLUSH_STALL_TIMEOUT', 'DART_T8110_FLUSH_STALL_POLL'}
 CASES = ('fast', 'stall-after', 'stall-before', 'stuck', 'no-handoff', 'not-scanout',
-         'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'two-streams')
+         'not-range', 'ctc-flush', 'sleep-listed', 'superseded', 'gated', 'pmp-gated',
+         'two-streams')
 J700 = 'arch/arm64/boot/dts/apple/t8140-j700.dts'
 # What the J700 display subsystem scans out through: disp0 and dispext0.
 SCANOUT = {'/soc/iommu@412300000', '/soc/iommu@416300000'}
@@ -70,7 +71,7 @@ struct apple_dart {
 	int num_streams;
 	unsigned int version;
 	unsigned long pgsize;
-	bool commands_gated, fw_handoff, display_scanout, ctc_flush;
+	bool commands_gated, pmp_wake_gated, fw_handoff, display_scanout, ctc_flush;
 	struct { unsigned int count; } sleep_restore;
 	unsigned long tlb_commands;
 	void *dev;
@@ -302,6 +303,13 @@ static void other_gates(void)
 	dart.lock = 0;
 }
 
+static void pmp_wake_fails(void)
+{
+	dart.lock = 1;
+	dart.pmp_wake_gated = true;
+	dart.lock = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *c = argc > 1 ? argv[1] : "";
@@ -429,14 +437,18 @@ int main(int argc, char **argv)
 		assert(ret == 0 && !errors_logged);
 		assert(commands == 2);
 		assert(now < 31000);
-	} else if (!strcmp(c, "gated")) {
+	} else if (!strcmp(c, "gated") || !strcmp(c, "pmp-gated")) {
 		/* Gated while waiting to write: nothing is written. */
 		busy_until = 30000;
 		other_at = 10000;
-		other = other_gates;
+		other = !strcmp(c, "gated") ? other_gates : pmp_wake_fails;
 		ret = range();
 		assert(ret == -EHOSTDOWN && commands == 0 && !errors_logged);
 		assert(!dart.lock);
+		/* Already gated: nothing is written either. */
+		busy_until = 0;
+		other = NULL;
+		assert(range() == -EHOSTDOWN && commands == 0 && !dart.lock);
 	} else if (!strcmp(c, "two-streams")) {
 		/* Each stream of the map, in order, each after the last finished. */
 		stream.sidmap[0] = BIT(0) | BIT(16);

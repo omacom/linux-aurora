@@ -7,9 +7,16 @@ mod prelude {
     pub type KVec<T> = Vec<T>;
 }
 mod g17 {
+    pub mod telemetry {
+        pub struct Readout;
+    }
     pub mod stats {
         pub struct Reader;
         impl Reader {
+            pub fn read(&self) -> super::telemetry::Readout {
+                super::telemetry::Readout
+            }
+            pub fn suspend(&self, _suspended: bool) {}
             pub fn frequency(&self) -> Option<(Option<u64>, u64)> {
                 Some((None, 1_620_000_000))
             }
@@ -34,10 +41,10 @@ fn firmware_order_zero_and_invalid_indices() {
 }
 
 #[test]
-fn engine_frequency_needs_the_g17_reader() {
+fn engine_frequency_needs_the_qualified_reader() {
     assert_eq!(stats::StatsSnapshot::default().engine_frequency(), None);
     let snapshot = stats::StatsSnapshot {
-        g17_reader: Some(g17::stats::Reader),
+        qualified_reader: Some(stats::QualifiedReader::G17(g17::stats::Reader)),
         ..Default::default()
     };
     assert_eq!(snapshot.engine_frequency(), Some((None, 1_620_000_000)));

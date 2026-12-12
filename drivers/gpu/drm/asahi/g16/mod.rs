@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 //! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123).
+//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -15,9 +15,10 @@
 //!
 //! # Plugging into the shared driver
 //!
-//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030` and `apple,agx-t8122`. T6030 and
-//!   T8122 select this backend through the boot loader's handoff (marker, layout and, on
-//!   T8122, `apple,firmware-compat` 27.2; see [`adt::claims`]). Probe links a handed-over
+//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030`, `apple,agx-t6031` and
+//!   `apple,agx-t8122`. T6030, T6031 and T8122 select this backend through the boot loader's
+//!   handoff (marker, layout and, on T6031 and T8122, `apple,firmware-compat` 27.2; see
+//!   [`adt::claims`]). Probe links a handed-over
 //!   native display and, on T8132, the PMP supplier before booting firmware. It calls
 //!   [`crate::driver::AsahiPlatformDriver::probe_g16`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
@@ -74,6 +75,7 @@ mod resources;
 mod rt;
 mod sleep;
 mod slots;
+pub(crate) mod stats;
 mod timestamp;
 mod uat;
 mod vm;
@@ -103,7 +105,7 @@ pub(crate) const DRIVER_NAME: &CStr = c_str!("aurora-g16");
 pub(crate) use hw::Config;
 
 /// OF match table of the G16 platform driver.
-const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
+const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 4> =
     kernel::device_id::IdArray::new([
         (
             of::DeviceId::new(c_str!("apple,agx-t8132")),
@@ -112,6 +114,10 @@ const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
         (
             of::DeviceId::new(c_str!("apple,agx-t6030")),
             &&hw::t6030::CONFIG,
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,agx-t6031")),
+            &&hw::t6031::CONFIG,
         ),
         (
             of::DeviceId::new(c_str!("apple,agx-t8122")),
@@ -127,6 +133,7 @@ kernel::of_device_table!(
     [
         of::DeviceId::new(c_str!("apple,agx-t8132")),
         of::DeviceId::new(c_str!("apple,agx-t6030")),
+        of::DeviceId::new(c_str!("apple,agx-t6031")),
         of::DeviceId::new(c_str!("apple,agx-t8122")),
     ]
 );
@@ -203,8 +210,11 @@ const SCRUB_WORK: u64 = 2;
 const FEED_WORK: u64 = 3;
 /// Work item ID of the unbound fast event poll work used when pipelined (`active_flights >= 2`).
 const UNBOUND_POLL_WORK: u64 = 4;
-/// Capacity hint for `drm_syncobj_wait` during active submit bursts (mirroring G17's wait hint).
-const WAIT_UTIL_MIN: u32 = 512;
+/// Work item ID of the idle render UMA pool shrink work (`5000` ms).
+const UMA_SHRINK_WORK: u64 = 5;
+/// Capacity hint for `drm_syncobj_wait` during active submit bursts (strictly above M3 Max
+/// T6031 E-core cpu_capacity=550 so `util_fits_cpu()` steers active waiters onto P-cores).
+const WAIT_UTIL_MIN: u32 = 768;
 const WAIT_HINT_MS: u32 = 8;
 const WAIT_HINT_GAP_NS: u64 = 4_000_000;
 const WAIT_HINT_STREAK_ON: u32 = 8;
@@ -293,14 +303,22 @@ pub(crate) struct Shared {
     /// From a system sleep's `.prepare` until the firmware restarted: nothing reads its
     /// registers and nothing is published.
     pub(crate) sleeping: AtomicBool,
+    /// Kept stopped after a real dark wake while the system suspends again.
+    sleep_dark_held: AtomicBool,
     /// Firmware recovery is active under `Shared::state` (may sleep up to 1000 ms).
     pub(crate) recovering: AtomicBool,
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: AtomicU32,
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
-    pub(crate) base_render_quarantined: AtomicBool,
+    pub(crate) quarantined_compute_mask: AtomicU64,
+    /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
+    pub(crate) quarantined_compute_uma_mask: AtomicU32,
+    /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
+    pub(crate) next_compute_uma_slot: AtomicU32,
+    /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
+    pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) quarantined_render_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: AtomicU32,
     /// Round-robin cursor assigning each rendering VM a `[home, alt]` pair in `0..WARM_PB_SLOTS`.
@@ -309,6 +327,8 @@ pub(crate) struct Shared {
     pub(crate) active_render_vms: Arc<AtomicU32>,
     /// The GFX power state word from before a system sleep.
     sleep_ps: AtomicU32,
+    /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
+    pub(crate) sleep_epoch: AtomicU64,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -317,14 +337,22 @@ pub(crate) struct Shared {
     pub(crate) events_unbound: OwnedQueue,
     /// Dedicated unbound workqueue for asynchronous off-lock pass-slot WC scrubbing.
     pub(crate) scrub_wq: OwnedQueue,
+    /// Dedicated unbound workqueue that grows a VM's render memory again
+    /// (`resources::Cache::grow_ext`). Sleep drains it.
+    pub(crate) grow_wq: OwnedQueue,
     /// Host-refill CPU frequency floor actuator (mirroring G17's feed worker).
     pub(crate) feed: Arc<feed::Feed>,
     /// Dedicated unbound workqueue for cpufreq `FREQ_QOS_MIN` updates outside `Shared::state`.
     pub(crate) feed_wq: OwnedQueue,
+    /// Live VM registry, published once at probe so VM create/lookup/close and idle UMA
+    /// shrink never contend on `Shared::state`.
+    pub(crate) vms: Arc<vm::Registry>,
     #[pin]
     pub(crate) orphan: Mutex<Option<Retained>>,
     #[pin]
     pub(crate) poll: DelayedWork<Shared, POLL_WORK>,
+    #[pin]
+    pub(crate) uma_shrink: DelayedWork<Shared, UMA_SHRINK_WORK>,
     #[pin]
     pub(crate) fast_poll: Work<Shared, FAST_POLL_WORK>,
     #[pin]
@@ -348,6 +376,7 @@ pub(crate) struct Shared {
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Shared, POLL_WORK> for Shared { self.poll }
+    impl HasDelayedWork<Shared, UMA_SHRINK_WORK> for Shared { self.uma_shrink }
 }
 
 impl_has_work! {
@@ -413,7 +442,100 @@ impl WorkItem<UNBOUND_POLL_WORK> for Shared {
     }
 }
 
+impl WorkItem<UMA_SHRINK_WORK> for Shared {
+    type Pointer = Arc<Shared>;
+    fn run(this: Arc<Shared>) {
+        this.run_uma_shrink();
+    }
+}
+
 impl Shared {
+    /// Runs `f` under `self.state` if the device is healthy and firmware can't reach `unit`'s
+    /// render UMA descriptor (`Pools::uma_slot_fw_safe()`). The lock keeps every publication out
+    /// until `f` is done. `Ok(None)`, without running `f`, otherwise.
+    pub(crate) fn with_uma_fw_safe<T>(
+        &self,
+        unit: &pools::Allocator,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let state = self.state.lock();
+        let Some(fw) = state.as_deref() else {
+            return Ok(None);
+        };
+        if self.crashed.load(Ordering::Acquire) || fw.recovery.failed().is_some() {
+            return Ok(None);
+        }
+        let (slot, lease) = (unit.id() as usize, unit.uma_lease());
+        if !fw.pools.uma_slot_fw_safe(slot, &lease, unit.published()) {
+            return Ok(None);
+        }
+        f().map(Some)
+    }
+
+    /// Runs `f` under `self.state` if the device is healthy and no render slot was ever
+    /// quarantined. The lock keeps every publication out until `f` is done.
+    pub(crate) fn with_unharmed_firmware<T>(
+        &self,
+        f: impl FnOnce(&mut Firmware) -> T,
+    ) -> Option<T> {
+        let mut state = self.state.lock();
+        let fw = state.as_deref_mut()?;
+        if self.crashed.load(Ordering::Acquire)
+            || fw.recovery.failed().is_some()
+            || fw.slots.quarantined_render_mask() != 0
+            || fw.pools.quarantined_mask() != 0
+        {
+            return None;
+        }
+        Some(f(fw))
+    }
+
+    /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
+    /// (no-op if already pending, keeping the earlier expiry).
+    pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
+        if delay_ms == 0
+            || self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
+        let _ = kernel::workqueue::system_dfl()
+            .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
+    }
+
+    /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
+    /// can't reach, and releases its demand-grown render memory. Re-arms only for VMs still
+    /// counting those 5 s down; later GPU work re-arms it for the rest, so an idle GPU runs it at
+    /// most once more.
+    #[inline(never)]
+    fn run_uma_shrink(self: Arc<Self>) {
+        let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
+        if self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Ok(vms) = self.vms.snapshot() else {
+            return;
+        };
+        let now = engine::now_ns();
+        let mut next_ms: Option<u32> = None;
+        for vm in vms.iter() {
+            let Some(cache) = vm.resources.as_ref() else {
+                continue;
+            };
+            if let Some(ms) = cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
+                next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
+            }
+        }
+        if let Some(delay_ms) = next_ms {
+            self.arm_uma_shrink(delay_ms);
+        }
+    }
     /// Records the submitting CPU and burst cadence for completion placement and wait hints.
     /// Runs in process context during SUBMIT; keeps `events_unbound` pinned to the submitter's
     /// CPU cluster so pipelined completion polls stay on the same cluster (avoiding E-core
@@ -421,8 +543,11 @@ impl Shared {
     pub(crate) fn note_submitter(&self) {
         let cpu = kernel::cpu::CpuId::current();
         self.submitter.store(cpu.as_u32(), Ordering::Relaxed);
+        // `events_unbound` is only queued when pipelined (`active_flights >= 2`). Avoid taking
+        // global `wq_pool_mutex` via `apply_workqueue_attrs()` on idle/depth-1 SUBMIT ioctls.
         let pinned = self.unbound_cluster_cpu.load(Ordering::Acquire);
-        if pinned != cpu.as_u32()
+        if self.active_flights.load(Ordering::Relaxed) >= 1
+            && pinned != cpu.as_u32()
             && !kernel::cpu::CpuId::from_u32(pinned)
                 .is_some_and(|p| kernel::cpumask::Cpumask::cluster_of(p).test(cpu))
             && self
@@ -584,7 +709,6 @@ pub(crate) struct Firmware {
     pub(crate) init: initdata::InitData,
     /// Firmware objects: the firmware VA allocator and the retained objects.
     pub(crate) objects: object::Objects,
-    pub(crate) private_factory: object::Factory,
     /// Submit channels, the device-control ring and the receive rings.
     pub(crate) channels: channel::Channels,
     /// Decoded firmware events (stage counters, last error, growth requests).
@@ -612,6 +736,8 @@ pub(crate) struct Firmware {
 /// A G16 GPU.
 pub(crate) struct Gpu {
     cfg: &'static Config,
+    /// The firmware interface of the running firmware.
+    abi: hw::FwAbi,
     /// Identification read at boot.
     pub(crate) id: regs::Identity,
     /// Highest firmware performance state, kHz.
@@ -620,9 +746,12 @@ pub(crate) struct Gpu {
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
     pub(crate) uat: Arc<mmu::Uat>,
-    /// Live VM registry, kept directly on `Gpu` so `vm_closed()` still breaks resource-cache
-    /// cycles even if `shared.state` is absent (fail-stop or teardown).
-    vms: Arc<vm::Registry>,
+    /// Immutable private firmware-object factory published once at probe for queue/VM binding.
+    pub(crate) private_factory: object::Factory,
+    /// Immutable validated client aliases mapped into every new user VM without locking `Shared::state`.
+    pub(crate) client_aliases: KVec<vm::ClientAlias>,
+    /// Qualified statistics snapshot exported via `agx_stats` and DRM fdinfo.
+    stats: Arc<crate::stats::StatsSnapshot>,
 }
 
 impl Gpu {
@@ -637,8 +766,26 @@ impl Gpu {
         res: shared_regs::G16Resources,
     ) -> Result<Arc<Gpu>> {
         // Admission (probe-time checks), then the firmware start to READY.
-        let power = power::Power::new(dev.as_ref().as_ref())?;
+        let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let (performance, _) = board::data::select_named(&admitted.adt.performance).map_err(|e| {
+            dev_err!(
+                dev.as_ref(),
+                "GPU original ADT performance layout rejected: {:?}\n",
+                e
+            );
+            EINVAL
+        })?;
+        power.bind_cooling(
+            dev.as_ref().as_ref(),
+            &performance.frequency[..performance.count],
+        )?;
+        let state_frequencies = crate::g17::stats::StateFrequencies::new(
+            performance.frequency[..performance.count].iter().copied(),
+        );
+        let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
+        let sample_at_startup =
+            admitted.adt.layout.idle_power_off && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -647,9 +794,16 @@ impl Gpu {
         let events_unbound =
             OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_events_unbound"), true)?;
         let scrub_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_scrub"), false)?;
+        let grow_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_grow"), false)?;
         let feed = feed::Feed::new()?;
         let feed_wq = OwnedQueue::new_unbound_reclaim(c_str!("aurora_g16_feed"), false)?;
         let active_render_vms = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let compute_uma_slot_users = Arc::new(
+            [const { AtomicU32::new(0) }; hw::sizes::COMPUTE_UMA_SLOTS],
+            GFP_KERNEL,
+        )?;
+        let vms = vm::Registry::new()?;
+        let vms_shared = vms.clone();
         let scrub_queue = slots::ScrubQueue::new_boxed()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -677,22 +831,30 @@ impl Gpu {
                 rtkit_buffer: AtomicU64::new(0),
                 orphaned: AtomicBool::new(false),
                 sleeping: AtomicBool::new(false),
+                sleep_dark_held: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
-                quarantined_compute_mask: AtomicU32::new(0),
-                base_render_quarantined: AtomicBool::new(false),
+                quarantined_compute_mask: AtomicU64::new(0),
+                quarantined_compute_uma_mask: AtomicU32::new(0),
+                next_compute_uma_slot: AtomicU32::new(0),
+                compute_uma_slot_users,
+                quarantined_render_mask: AtomicU64::new(0),
                 quarantined_pb_mask: AtomicU32::new(0),
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
+                sleep_epoch: AtomicU64::new(0),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,
                 scrub_wq,
+                grow_wq,
                 feed,
                 feed_wq,
+                vms: vms_shared,
                 orphan <- new_mutex!(None, "g16::Shared::orphan"),
                 poll <- new_delayed_work!("g16::Shared::poll"),
+                uma_shrink <- new_delayed_work!("g16::Shared::uma_shrink"),
                 fast_poll <- new_work!("g16::Shared::fast_poll"),
                 fast_poll_unbound <- new_work!("g16::Shared::fast_poll_unbound"),
                 scrub_queue <- new_spinlock!(scrub_queue, "g16::Shared::scrub_queue"),
@@ -707,27 +869,56 @@ impl Gpu {
         let booted = boot::start(admitted, dev, cfg, &shared)?;
         let uat = booted.session.uat();
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
+        let abi = booted.init.abi;
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
-        let firmware = Firmware::start_backend(dev, cfg, booted, &shared, power)?;
-        let vms = firmware.vms.clone();
+        let (mut firmware, private_factory, client_aliases) =
+            Firmware::start_backend(dev, cfg, booted, &shared, power, vms)?;
+        firmware
+            .events
+            .configure_telemetry(cfg.telemetry_protocol, max_pstate, stats::MAX_AGE_NS);
         *shared.state.lock() = Some(firmware);
+        // The PMP's request for the GPU while its firmware runs, where the device tree names
+        // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
+        shared.pmp_request(true);
         // The engine's statistics file (a debugfs failure does not fail the probe).
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
         }
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::G16(stats::Reader(
+                    shared.clone(),
+                    cfg,
+                    state_frequencies,
+                ))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let gpu = Arc::new(
             Gpu {
                 cfg,
+                abi,
                 id,
                 max_frequency_khz,
                 ids: Default::default(),
                 shared,
                 uat,
-                vms,
+                private_factory,
+                client_aliases,
+                stats,
             },
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if sample_at_startup {
+            gpu.shared.poll_now();
+        }
+        if cfg.deep_sleep {
+            if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
+                dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
+            }
+        }
         Ok(gpu)
     }
 
@@ -742,6 +933,20 @@ impl Gpu {
 }
 
 impl Firmware {
+    /// Observes the GPU power state (safely guarded by the PPL handoff lock) and advances
+    /// the statistics telemetry epoch/cutoff if the GPU gated, un-gated, or resumed from sleep.
+    pub(crate) fn observe_statistics_power(&mut self) {
+        if self.events.statistics_suspended()
+            || self.session.shared.sleeping.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let powered = self.session.gpu_powered().unwrap_or(false);
+        let epoch = self.session.shared.sleep_epoch.load(Ordering::Acquire);
+        self.events
+            .observe_statistics_power(self.channels.stats_ring(), powered, epoch);
+    }
+
     /// Builds the graphs and the engine after READY. On failure the firmware stays at READY,
     /// retained as an orphan of `shared`.
     ///
@@ -754,7 +959,8 @@ impl Firmware {
         mut booted: KBox<boot::Booted>,
         shared: &Arc<Shared>,
         mut power: power::Power,
-    ) -> Result<KBox<Firmware>> {
+        vms: Arc<vm::Registry>,
+    ) -> Result<(KBox<Firmware>, object::Factory, KVec<vm::ClientAlias>)> {
         dev_info!(
             dev.as_ref(),
             "G16: firmware at READY, starting the backend\n"
@@ -762,19 +968,37 @@ impl Firmware {
         power.set_table(booted.init.rows);
         let backend = (|| -> Result<_> {
             let graph_session = graph::Graphs::prepare(&mut booted.objects)?;
+            let mut client_aliases = KVec::with_capacity(hw::sizes::MAX_CLIENT, GFP_KERNEL)?;
+            vm::ClientAlias::collect(&booted.objects, &mut client_aliases)?;
             let slots = slots::Slots::new()?;
             let pools = pools::Pools::new_boxed(dev)?;
-            let vms = vm::Registry::new()?;
             let engine = engine::Engine::new()?;
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
             let compute_cmds = resources::ComputeCmds::new()?;
-            let private_factory = booted.objects.private_factory(render_cmds, compute_cmds);
+            let render_uma_pool = resources::RenderUmaPool::new()?;
+            let pb_record_pool = resources::PbRecordPool::new()?;
+            let private_factory = booted.objects.private_factory(
+                render_cmds,
+                compute_cmds,
+                render_uma_pool,
+                pb_record_pool,
+            );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
-            Ok((graph, private_factory, slots, pools, vms, engine, recovery, slot))
+            Ok((
+                graph,
+                private_factory,
+                client_aliases,
+                slots,
+                pools,
+                engine,
+                recovery,
+                slot,
+            ))
         })();
-        let (graph, private_factory, slots, pools, vms, engine, recovery, slot) = match backend {
+        let (graph, private_factory, client_aliases, slots, pools, engine, recovery, slot) =
+            match backend {
             Ok(backend) => backend,
             Err(error) => {
                 dev_err!(
@@ -799,7 +1023,6 @@ impl Firmware {
                 cfg,
                 session,
                 init,
-                private_factory,
                 objects,
                 channels,
                 events,
@@ -823,11 +1046,15 @@ impl Firmware {
             shared.retain_failed(Retained::Firmware(firmware));
             return Err(error);
         }
-        Ok(firmware)
+        Ok((firmware, private_factory, client_aliases))
     }
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         self.shared.syncobj_wait_hint()
     }
@@ -837,7 +1064,7 @@ impl gpu::Gpu for Gpu {
     }
 
     fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
-        None
+        Some(self.stats.clone())
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -897,6 +1124,11 @@ impl gpu::Gpu for Gpu {
         true
     }
 
+    // params::fill() reports DRM_ASAHI_FEATURE_SPARSE_TILES.
+    fn sparse_tiles(&self) -> bool {
+        true
+    }
+
     /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
     /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
     fn soft_faults(&self) -> bool {
@@ -913,13 +1145,18 @@ impl gpu::Gpu for Gpu {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
-        vm::new_vm(self, kernel_range, 0)
+        vm::new_vm(self, kernel_range, 0, None)
     }
-    fn new_vm_for_file(&self, kernel_range: Range<u64>, file_id: u64) -> Result<mmu::Vm> {
-        vm::new_vm(self, kernel_range, file_id)
+    fn new_vm_for_file(
+        &self,
+        kernel_range: Range<u64>,
+        file_id: u64,
+        memory: &Arc<crate::memacct::Client>,
+    ) -> Result<mmu::Vm> {
+        vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {
-        self.vms.close(vm.id());
+        self.shared.vms.close(vm.id());
         self.shared.wake_closed_vm_reclaim();
     }
 

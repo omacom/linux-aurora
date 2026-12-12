@@ -63,6 +63,13 @@ static void afk_ring_ptrs_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0x20, 0x1000, 0x40));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x10, 0, 0x1000, 0x40));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x40, 0x80, 0x1000, 0x80));
+	/* Non-power-of-two strides accepted by afk_ring_stride() must work. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_ptrs_valid(0, 0xc0, 0xc00, 0xc0));
+	KUNIT_EXPECT_TRUE(test, afk_ring_ptrs_valid(0xc0, 0xb40, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x40, 0, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0x80, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0xc00, 0, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0xc00, 0xc00, 0xc0));
 	/* An uninitialised ring has no valid pointers. */
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0, 0x1000, 0));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0, 0, 0x40));
@@ -98,11 +105,52 @@ static void afk_ring_drain_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, afk_ring_drain_budget(0, 0), 1U);
 }
 
+static void afk_ring_tx_has_space_test(struct kunit *test)
+{
+	/* Empty ring keeps one free stride slot so wptr never equals rptr. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0, 0, 0xfc0, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, 0xfc1, 0x1000, 0x40));
+
+	/* wptr < rptr: rounding up to rptr must be rejected. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0x200, 0x100, 0xc0, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x200, 0x100, 0xc1, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x200, 0x100, 0x100, 0x1000, 0x40));
+
+	/* Wrap: total_size > tail needs roundup(total_size, stride) < rptr. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0x100, 0xf80, 0xc0, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x100, 0xf80, 0xc1, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x100, 0xf80, 0x100, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0xf80, 0xc0, 0x1000, 0x40));
+
+	/* Exact end-of-ring non-wrap: wraps wptr to 0, so rptr == 0 collides. */
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0xf80, 0x80, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0xf80, 0x50, 0x1000, 0x40));
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0x40, 0xf80, 0x80, 0x1000, 0x40));
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0, 0xf80, 0x40, 0x1000, 0x40));
+
+	/* Non-power-of-two stride (e.g. 0xc0) must work cleanly. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_tx_has_space(0x180, 0xb40, 0xc0, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x180, 0xb40, 0xc1, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0xb40, 0xc0, 0xc00, 0xc0));
+
+	/* Invalid ring geometry, alignment, or overflowing sizes fail safely. */
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, 0x40, 0x1000, 0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, 0x40, 0, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, 0x1000, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x1000, 0, 0x40, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0x1000, 0x40, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0x20, 0, 0x40, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0x20, 0x40, 0x1000, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, 0x40, 0x1020, 0x40));
+	KUNIT_EXPECT_FALSE(test, afk_ring_tx_has_space(0, 0, SIZE_MAX, 0x1000, 0x40));
+}
+
 static struct kunit_case afk_ring_cases[] = {
 	KUNIT_CASE(afk_ring_ptrs_test),
 	KUNIT_CASE(afk_ring_drain_test),
 	KUNIT_CASE(afk_ring_stride_test),
 	KUNIT_CASE(afk_ring_payload_fits_test),
+	KUNIT_CASE(afk_ring_tx_has_space_test),
 	{}
 };
 

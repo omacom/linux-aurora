@@ -47,7 +47,7 @@ struct KBox<T>(Box<T>);impl<T>KBox<T>{fn new(v:T,_:())->Result<Self>{if failure(
 struct Trace{counter:StdArc<AtomicU32>,drains:Mutex<Vec<u32>>,prunes:AtomicU32}
 struct Device{trace:StdArc<Trace>}
 struct Shared{logical_queues:StdArc<AtomicU32>,crashed:AtomicBool,dev:Device}
-struct Status(AtomicI32);impl Status{fn get(&self)->i32{self.0.load(Ordering::SeqCst)}}
+struct Status(AtomicI32,AtomicBool);impl Status{fn get(&self)->i32{self.0.load(Ordering::SeqCst)}fn recovery_guilty(&self)->bool{self.1.load(Ordering::SeqCst)}}
 struct VmState{status:Status,trace:StdArc<Trace>}impl VmState{fn prune_registry(&self){self.trace.prunes.fetch_add(1,Ordering::SeqCst);}}
 mod mmu{use super::*;pub struct Vm{pub state:Arc<VmState>}}
 mod vm{use super::*;pub fn lookup(_:&Gpu,vm:&mmu::Vm)->Result<Arc<VmState>>{if failure(1){Err(ENOMEM)}else{Ok(vm.state.clone())}}}
@@ -70,7 +70,7 @@ fn setup()->Gpu{
  let counter=StdArc::new(AtomicU32::new(0));let trace=StdArc::new(Trace{counter:counter.clone(),drains:Mutex::new(Vec::new()),prunes:AtomicU32::new(0)});
  Gpu{shared:Arc::wrap(Shared{logical_queues:counter,crashed:AtomicBool::new(false),dev:Device{trace}})}
 }
-fn vm(gpu:&Gpu,status:i32)->mmu::Vm{mmu::Vm{state:Arc::wrap(VmState{status:Status(AtomicI32::new(status)),trace:gpu.shared.dev.trace.clone()})}}
+fn vm(gpu:&Gpu,status:i32)->mmu::Vm{mmu::Vm{state:Arc::wrap(VmState{status:Status(AtomicI32::new(status),AtomicBool::new(false)),trace:gpu.shared.dev.trace.clone()})}}
 fn new(gpu:&Gpu,status:i32,priority:u32,base:u64)->Result<KBox<Queue>>{KBox::new(Queue::new(gpu,vm(gpu,status),priority,base,Arc::wrap(usage::Client::new()))?,GFP_KERNEL)}
 fn count(gpu:&Gpu)->u32{gpu.shared.logical_queues.load(Ordering::SeqCst)}
 fn main(){
@@ -96,6 +96,9 @@ fn main(){
   let gpu=setup();assert!(new(&gpu,status,priority,base).is_err());assert_eq!(count(&gpu),0);
  }
  let gpu=setup();gpu.shared.crashed.store(true,Ordering::SeqCst);assert!(new(&gpu,0,2,0x100000000).is_err());assert_eq!(count(&gpu),0);
+ // Recovery-guilty VM refusal before sticky status is recorded must not consume capacity.
+ let gpu=setup();let guilty=mmu::Vm{state:Arc::wrap(VmState{status:Status(AtomicI32::new(0),AtomicBool::new(true)),trace:gpu.shared.dev.trace.clone()})};
+ assert!(Queue::new(&gpu,guilty,2,0x100000000,Arc::wrap(usage::Client::new())).is_err());assert_eq!(count(&gpu),0);
  // CAS contention:128 acquisitions across16threads, held until all have attempted.
  let gpu=setup();let ready=StdArc::new(Barrier::new(17));let release=StdArc::new(Barrier::new(17));let successes=StdArc::new(AtomicU32::new(0));let mut threads=Vec::new();
  for _ in 0..16{let shared=gpu.shared.clone();let ready=ready.clone();let release=release.clone();let successes=successes.clone();threads.push(std::thread::spawn(move||{

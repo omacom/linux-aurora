@@ -32,13 +32,20 @@ pub(crate) struct ApplicationJob {
 }
 
 impl ApplicationJob {
-    pub(crate) fn new(mut job: KBox<G18GraphicsJob>) -> Result<KBox<Self>> {
+    pub(crate) fn new(mut job: KBox<G18GraphicsJob>, uat: &mmu::Uat) -> Result<KBox<Self>> {
         let storage=job.vm().clone();
         let scene=job.parameter_buffer.application_scene(None)?;
         // Remove the fixture-only aliases before target growth. The original
         // payload and PB backing stay retained but no capture bytes execute.
         job.aliases.clear();
-        Ok(KBox::new(Self {job,storage,user_aliases:KVec::new(),pool_aliases:KVec::new(),
+        // Install the one-time kernel-lower graph alias and pre-reserve alias
+        // storage before any DRM submission fence can be published.
+        let alias=job.graph.map_alias_at(uat.kernel_lower_vm(),va::GRAPHICS_JOB_LOW,
+            mmu::PROT_GPU_SHARED_RW)?;
+        job.aliases.push(alias,GFP_KERNEL)?;
+        let user_aliases=KVec::with_capacity(64,GFP_KERNEL)?;
+        let pool_aliases=KVec::with_capacity(64,GFP_KERNEL)?;
+        Ok(KBox::new(Self {job,storage,user_aliases,pool_aliases,
             guard:None,scene,generation:0,retired:true,client_frames:0,scratch:None,walked:None},GFP_KERNEL)?)
     }
     pub(crate) fn frame(&self) -> Frame {Frame::new(self.generation).expect("admitted frame")}
@@ -50,7 +57,7 @@ impl ApplicationJob {
         use crate::g18::uapi::render_policy::{PB_GROW_BLOCKS,PB_MAX_BLOCKS};
         if self.retired || buffer_slot!=self.job.parameter_buffer.command_fields().pb_slot
             || vm_slot!=u32::from(self.job.context_id()) {return Err(ENOENT);}
-        self.user_aliases.reserve(2,GFP_KERNEL)?;
+        self.user_aliases.reserve(2,GFP_NOWAIT)?;
         let vm=self.job.vm().clone();
         let client=vm.memory_client().cloned();
         let (added,aliases)=self.job.parameter_buffer.grow(dev,&self.storage,&vm,client.as_ref(),
@@ -101,7 +108,7 @@ impl ApplicationJob {
         if self.generation==0 && self.job.aliases.is_empty() {
             let alias=self.job.graph.map_alias_at(uat.kernel_lower_vm(),va::GRAPHICS_JOB_LOW,
                 mmu::PROT_GPU_SHARED_RW)?;
-            self.job.aliases.push(alias,GFP_KERNEL)?;
+            self.job.aliases.push(alias,GFP_NOWAIT)?;
         }
         for (index,target) in self.job.targets.iter_mut().enumerate() {
             let address=target.iova();
@@ -113,7 +120,8 @@ impl ApplicationJob {
             })?;
             if remap {
                 for alias in [address,va::COMPACT_BIAS+address] {
-                    self.user_aliases.push(target.map_alias_at(vm,alias,mmu::PROT_GPU_SHARED_RW)?,GFP_KERNEL)?;
+                    let map=target.map_alias_at(vm,alias,mmu::PROT_GPU_SHARED_RW)?;
+                    self.user_aliases.push(map,GFP_NOWAIT)?;
                 }
             }
         }
@@ -124,9 +132,9 @@ impl ApplicationJob {
             // as g17 maps M5 command storage, so the client's own GPU work
             // cannot rewrite commands after the kernel encoded and audited them.
             self.user_aliases.push(self.job.graph.map_alias_at(vm,va::GRAPHICS_JOB_LOW,
-                mmu::PROT_GPU_SHARED_RO)?,GFP_KERNEL)?;
+                mmu::PROT_GPU_SHARED_RO)?,GFP_NOWAIT)?;
             let aliases=self.job.parameter_buffer.application_aliases(vm)?;
-            for alias in aliases {self.user_aliases.push(alias,GFP_KERNEL)?;}
+            for alias in aliases {self.user_aliases.push(alias,GFP_NOWAIT)?;}
         }
         // Retract even an unchanged root before publish_h1's fresh lease
         // publication. Retain the mappings when the actual VM is unchanged.
@@ -147,11 +155,12 @@ impl ApplicationJob {
         self.job.parameters.record_index=self.job.parameter_buffer.metrics_record()|1;
         self.job.parameters.ta_hardware_buffer_id=self.job.parameter_buffer.command_fields().pb_slot;
         self.job.parameters.usc_flist_hardware_buffer_id=0;
-        let p=&self.job.parameters;
-        for address in [render.vdm_base,p.scissor_array,p.depth_bias_array,p.depth_buffer,p.depth_aux_buffer,
-            p.load_pipeline,p.store_pipeline,p.partial_load_pipeline,p.partial_store_pipeline] {
-            if address!=0 {vm.translate_iova(address)?;}
-        }
+        // Every user address in `render` (VDM, scissor, depth-bias, ZLS, and
+        // BG/EOT/partial USC pipelines) was validated against `vm` during
+        // pre-publication admission (`G18Queue::admit_render`) while the job's
+        // `VmJobGuard` pins `vm`'s mappings. Re-translating them here would
+        // take `dma_resv_lock` on every frame inside the fence-signalling
+        // worker.
         self.job.signals.with_bytes_mut(|out| {out[0xc000..0xc020].fill(0);Ok(())})?;
         self.job.encoded=None;
         self.encode_application(dev,frame)?;
@@ -164,18 +173,23 @@ impl ApplicationJob {
 
     #[inline(never)]
     fn encode_application(&mut self, dev: &AsahiDrmDevice, frame: Frame) -> Result {
-        let inputs=self.application_policy(frame)?;
-        self.job.encode(dev,&inputs)
+        self.application_policy(frame)?;
+        self.job.encode_scratch_inputs(dev)
     }
 
-    // Return the heap owner before entering the register builders. Otherwise
-    // LLVM keeps the ~3.6 KiB command-input construction frame beneath them.
+    // Populate the preallocated scratch inputs and return before entering the
+    // register builders. Otherwise LLVM keeps the ~3.6 KiB command-input
+    // construction frame beneath them.
     #[inline(never)]
-    fn application_policy(&mut self, frame: Frame) -> Result<KBox<cmd::G18RenderCommandInputs>> {
+    fn application_policy(&mut self, frame: Frame) -> Result {
         let context=u32::from(self.job.context_id());
         let scratch=self.scratch;
+        let pb=self.job.parameter_buffer.command_fields();
+        let scheduler_record=self.job.scheduler_record()?;
         let job=&mut *self.job;
-        let mut inputs=KBox::new(g18_application_runtime::inputs(&mut job.parameters,&mut job.controls,context,frame),GFP_KERNEL)?;
+        *job.encode_scratch.inputs = g18_application_runtime::inputs(
+            &mut job.parameters, &mut job.controls, context, frame,
+        );
         // A render whose programs carry a thread-private frame takes both
         // launch pairs from its own plan; the TA/3D pool stays the owned one.
         // The adapter admitted it only at one sample, so no 4x override exists.
@@ -184,13 +198,13 @@ impl ApplicationJob {
             job.controls.ta.resource_word=selection.stages[0].resource_word();
             job.controls.fragment.resource_word=selection.stages[1].resource_word();
         }
-        let pb=self.job.parameter_buffer.command_fields();
+        let inputs=&mut *job.encode_scratch.inputs;
         inputs.ta.pb_slot=pb.pb_slot;inputs.ta.pm_1d4=pb.pm_1d4;
         inputs.ta.pb_state=pb.pb_state;inputs.fragment.pm_state=pb.pb_state;
         inputs.ta.pm_scene=pb.pm_scene;inputs.fragment.pm_scene=pb.pm_scene;
         inputs.ta.pm_b8=pb.pm_b8;inputs.fragment.pm_b8=pb.pm_b8;
-        inputs.scheduler_record=self.job.scheduler_record()?;
-        Ok(inputs)
+        inputs.scheduler_record=scheduler_record;
+        Ok(())
     }
 
     pub(crate) fn pass(&self) -> Result<G18QueuedPass> {
@@ -219,34 +233,42 @@ impl ApplicationJob {
             || scheduler.linked!=0 || self.job.stamps()?!=[frame.previous_stamp();2] {return Err(EBUSY);}
         if walk {
         for target in &self.job.targets {
-            let pa=self.storage.translate_pages(target.iova(),target.logical_size)?;
-            if self.job.vm().translate_pages(target.iova(),target.logical_size)?!=pa
-                || self.job.vm().translate_pages(target.iova()+va::COMPACT_BIAS,target.logical_size)?!=pa {return Err(EFAULT);}
-            pages+=pa.len();
+            let count = self.storage.verify_pages_match(
+                target.iova(), self.job.vm(), target.iova(), target.logical_size,
+            )?;
+            self.storage.verify_pages_match(
+                target.iova(), self.job.vm(),
+                target.iova() + va::COMPACT_BIAS, target.logical_size,
+            )?;
+            pages += count;
         }
         pages+=self.job.parameter_buffer.audit_job_mappings(uat,self.job.vm(),va::COMPACT_BIAS)?;
-        let pa=uat.kernel_vm().translate_pages(va::GRAPHICS_JOB_HIGH,va::GRAPHICS_JOB_BYTES)?;
-        for vm in [uat.kernel_lower_vm(),self.job.vm()] {
-            if vm.translate_pages(va::GRAPHICS_JOB_LOW,va::GRAPHICS_JOB_BYTES)?!=pa {return Err(EFAULT);}
-        }
-        pages+=pa.len();
+        let job_pages = uat.kernel_vm().verify_pages_match(
+            va::GRAPHICS_JOB_HIGH, uat.kernel_lower_vm(),
+            va::GRAPHICS_JOB_LOW, va::GRAPHICS_JOB_BYTES,
+        )?;
+        uat.kernel_vm().verify_pages_match(
+            va::GRAPHICS_JOB_HIGH, self.job.vm(),
+            va::GRAPHICS_JOB_LOW, va::GRAPHICS_JOB_BYTES,
+        )?;
+        pages += job_pages;
         for (address,bytes) in [(va::GRAPHICS_SIGNALS,va::GRAPHICS_SIGNALS_BYTES),
             (va::GRAPHICS_SCHEDULER_START,0x8000),(va::PB_TABLE,0x4000),(va::UMA_TABLE,0x8000)] {
-            pages+=uat.kernel_vm().translate_pages(address,bytes)?.len();
+            pages+=uat.kernel_vm().verify_pages_mapped(address,bytes)?;
         }
         }
         // Compared byte for byte with the encoder's cached copy, which reads
         // the write-combined graph in wide loads; hashing both every frame
         // cost about 100 us between two jobs.
         let job=&mut *self.job;
-        let encoded=job.encoded.as_ref().ok_or(EINVAL)?;
-        let (ta,fragment)=encoded.commands();
+        if job.encoded.is_none() { return Err(EINVAL); }
+        let (ta,fragment)=job.encode_scratch.commands();
         job.graph.with_bytes_mut(|out| {
             if out[..cmd::G18_TA_COMMAND_BYTES]!=*ta
                 || out[assembly::FRAGMENT_OFFSET..assembly::FRAGMENT_OFFSET+cmd::G18_3D_COMMAND_BYTES]!=*fragment {return Err(EIO);}Ok(())
         })?;
         if frame.generation<=3 {
-            for (name,digest) in assembly::DIGEST_NAMES.iter().zip(encoded.digests()) {
+            for (name,digest) in assembly::DIGEST_NAMES.iter().zip(job.encoded_digests()?) {
                 dev_info!(dev.as_ref(),"G18_APP_DIGEST frame={} name={} fnv={:#018x}\n",frame.generation,name,digest);
             }
             dev_info!(dev.as_ref(),"G18_APP_AUDIT frame={} pb=resident uma=match translations={} previous_stamp={:#x}\n",frame.generation,pages,frame.previous_stamp());

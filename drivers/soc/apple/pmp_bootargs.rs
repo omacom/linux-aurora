@@ -177,4 +177,12 @@ mod tests {
         assert!(patch(&mut bytes, &[(BDID, 7)]));
         assert_eq!(bytes, expected);
     }
+
+    #[test]
+    fn t8112_sram_backup_ranges_fit_sram() {
+        // 26.x (__DATA at 0x2f000) and 27.2 (__DATA at 0x37000) within 512 KiB SRAM.
+        assert!(word_range_valid(0x2f000, 0x46000, 0x80000));
+        assert!(word_range_valid(0x37000, 0x46000, 0x80000));
+        assert!(!word_range_valid(0x3b000, 0x46000, 0x80000));
+    }
 }

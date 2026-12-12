@@ -42,7 +42,7 @@ def main():
                   'static const struct ave_fw_transport ave_transport_6070 =')
     text = (src / 'ave-ipc.c').read_text()
     code += block(text, 'static const struct {\n\tconst char *name;\n\tu32 dir;')
-    for name in ('ave_fw_offset', 'ave_ring_id', 'ave_rings_overlap',
+    for name in ('ave_fw_offset', 'ave_ring_id', 'ave_spans_overlap',
                  'ave_ipc_parse_channels'):
         code += function(text, name)
     code += (here / 'ipc-test.c').read_text()

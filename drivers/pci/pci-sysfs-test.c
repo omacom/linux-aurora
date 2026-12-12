@@ -113,6 +113,43 @@ static void pci_sysfs_reset_independent_host_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pci_sysfs_reset_check(h->grandchild), 0);
 }
 
+static void pci_sysfs_rescan_default_test(struct kunit *test)
+{
+	struct pci_sysfs_test_hierarchy *h = test->priv;
+
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->root_bus), 0);
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->child_bus), 0);
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->grandchild_bus), 0);
+}
+
+static void pci_sysfs_rescan_retained_test(struct kunit *test)
+{
+	struct pci_sysfs_test_hierarchy *h = test->priv;
+
+	h->bridge->reset_sensitive = true;
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->root_bus), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->child_bus), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->grandchild_bus), -EOPNOTSUPP);
+	/* Rescan gating follows reset_sensitive, independent of no_user_remove. */
+	h->bridge->reset_sensitive = false;
+	h->bridge->no_user_remove = true;
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->grandchild_bus), 0);
+}
+
+static void pci_sysfs_rescan_independent_host_test(struct kunit *test)
+{
+	struct pci_sysfs_test_hierarchy *h = test->priv;
+	struct pci_host_bridge *other;
+
+	other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	h->bridge->reset_sensitive = true;
+	KUNIT_ASSERT_EQ(test, pci_sysfs_rescan_check(h->grandchild_bus), -EOPNOTSUPP);
+	/* Global rescan skips reset_sensitive hosts while still scanning other hosts. */
+	h->root_bus->bridge = &other->dev;
+	KUNIT_EXPECT_EQ(test, pci_sysfs_rescan_check(h->grandchild_bus), 0);
+}
+
 static struct kunit_case pci_sysfs_test_cases[] = {
 	KUNIT_CASE(pci_sysfs_remove_default_test),
 	KUNIT_CASE(pci_sysfs_remove_retained_test),
@@ -120,6 +157,9 @@ static struct kunit_case pci_sysfs_test_cases[] = {
 	KUNIT_CASE(pci_sysfs_reset_default_test),
 	KUNIT_CASE(pci_sysfs_reset_retained_test),
 	KUNIT_CASE(pci_sysfs_reset_independent_host_test),
+	KUNIT_CASE(pci_sysfs_rescan_default_test),
+	KUNIT_CASE(pci_sysfs_rescan_retained_test),
+	KUNIT_CASE(pci_sysfs_rescan_independent_host_test),
 	{}
 };
 

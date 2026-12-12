@@ -45,10 +45,27 @@ patternProperties:
         const: 0
       power-domains:
         minItems: 1
-        maxItems: 2
+        maxItems: 3
+      apple,dvfs:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description: SOC-DEV-DVFS entry holding the device's request.
+          - description:
+              Main-field performance level requested while powered (0-31).
+            maximum: 31
+        description:
+          The device also has a performance request. While the domain is
+          powered, the host writes the complete request word (with the valid
+          bit) to the entry once; before clearing the device request it writes
+          level 0.
       apple,always-on:
         type: boolean
         description: Report the device as on from probe.
+      apple,no-ack:
+        type: boolean
+        description:
+          The PMP does not acknowledge this entry's requests; the host sets
+          and clears the request bit without waiting for an acknowledgment.
       apple,release-for-sleep:
         type: boolean
         description: Release the request while the system is suspended.

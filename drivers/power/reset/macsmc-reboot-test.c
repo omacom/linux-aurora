@@ -406,8 +406,9 @@ static void macsmc_reboot_test_ac_mode_visible(struct kunit *test)
 
 /*
  * off1 and phra are atomic writes. On a booted SMC that has not entered
- * atomic mode they are refused, and the handlers return at once instead of
- * waiting for the power to go (mdelay(100), then a warning).
+ * atomic mode they are refused. The restart handler returns at once; the
+ * power-off handler retries a refused off1 three times, 100 ms apart, and
+ * then returns. Neither waits for the power to go (5 s, then a warning).
  */
 static void macsmc_reboot_test_atomic_refused(struct kunit *test)
 {
@@ -423,13 +424,80 @@ static void macsmc_reboot_test_atomic_refused(struct kunit *test)
 
 	start = ktime_get();
 	KUNIT_EXPECT_EQ(test, macsmc_power_off(&data), NOTIFY_OK);
-	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 50);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), start), 300);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 1000);
 	start = ktime_get();
 	KUNIT_EXPECT_EQ(test, macsmc_restart(&data), NOTIFY_OK);
 	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 50);
 }
 
+struct macsmc_shutdown_test {
+	struct apple_smc smc;
+	struct apple_smc_key_info info;
+	u8 cause;
+	int read_ret;
+	int reads;
+};
+
+static int macsmc_shutdown_test_info(struct apple_smc *smc, smc_key key,
+				     struct apple_smc_key_info *info)
+{
+	struct macsmc_shutdown_test *ctx = container_of(smc, struct macsmc_shutdown_test, smc);
+
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), key, SMC_KEY(MESS));
+	if (!ctx->info.type_code)
+		return -ENOENT;
+	*info = ctx->info;
+	return 0;
+}
+
+static int macsmc_shutdown_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct macsmc_shutdown_test *ctx = container_of(smc, struct macsmc_shutdown_test, smc);
+
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), key, SMC_KEY(MESS));
+	KUNIT_EXPECT_EQ(kunit_get_current_test(), size, sizeof(ctx->cause));
+	ctx->reads++;
+	*(u8 *)buf = ctx->cause;
+	return ctx->read_ret;
+}
+
+static void macsmc_reboot_test_shutdown_cause(struct kunit *test)
+{
+	struct macsmc_shutdown_test *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_get_key_info, macsmc_shutdown_test_info);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_shutdown_test_read);
+
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	ctx->info.flags = APPLE_SMC_READABLE;
+	ctx->info.size = 1;
+	ctx->info.type_code = _SMC_KEY("si8 ");
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	ctx->info.type_code = _SMC_KEY("ui8 ");
+	ctx->info.size = 2;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	ctx->info.size = 1;
+	ctx->info.flags = APPLE_SMC_WRITABLE;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->reads, 0);
+
+	ctx->info.flags = APPLE_SMC_READABLE;
+	ctx->read_ret = 1;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	ctx->cause = 0xfe;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0xfe);
+	ctx->read_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	ctx->read_ret = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_last_shutdown_cause(&ctx->smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->reads, 4);
+}
+
 static struct kunit_case macsmc_reboot_test_cases[] = {
+	KUNIT_CASE(macsmc_reboot_test_shutdown_cause),
 	KUNIT_CASE(macsmc_reboot_test_notify_restart),
 	KUNIT_CASE(macsmc_reboot_test_notify_power_off),
 	KUNIT_CASE(macsmc_reboot_test_notify_other),

@@ -30,6 +30,7 @@ mod g16;
 mod g18;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 mod m5;
+mod boot_memory;
 mod gpu;
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 mod g14_v27_2;
@@ -51,13 +52,16 @@ mod queue;
 mod queue_share;
 mod regs;
 mod retain;
+mod rt_scs;
 mod slotalloc;
 mod stats;
 mod stats_busy;
+mod stats_m3;
 mod stats_raw;
 mod sysfs_exports;
 mod timestamp;
 mod usage;
+mod wait_hint;
 mod util;
 mod workqueue;
 
@@ -110,7 +114,11 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { binding::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { boot_memory::init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { mmu::residency_init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::exec_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
@@ -147,12 +155,8 @@ module! {
             description: "M5 mesh rendering buffer bound to API task (object-stage) render kicks only, in 64 KiB chunks; 0 disables the binding and the task feature",
         },
         m5_thermal_governor: u32 {
-            default: 0,
-            description: "M5 thermal flags: bit 0 enables the host GPU power budget controller, bit 2 lets the controller lower the CPU frequency ceiling while the GPU is budget-bound, bit 3 runs the fans at their maximum while it governs; default 0 preserves the existing policy",
-        },
-        m5_thermal_target_mc: u32 {
-            default: 90000,
-            description: "M5 GPU power budget governor target for the SoC hotspot temperature computed by the SMC, in milli-degrees C (70000..104000)",
+            default: 9,
+            description: "M5 thermal flags: bit 0 enables the host GPU power budget controller, bit 2 lets the controller lower the CPU frequency ceiling while the GPU is budget-bound, bit 3 runs the fans at their maximum while it governs; default 9 (controller and fans, no CPU ceiling); the controller settles the hotspot at the SoC die zone's passive trip and stays off without one",
         },
         m5_depth_msaa_compression: u32 {
             default: 1,
@@ -165,7 +169,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: M2 Max or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -248,12 +252,12 @@ module! {
             description: "Export AGX firmware stats to sysfs (1 = on, 0 = off)",
         },
         mem_limit_pct: u32 {
-            default: 67,
-            description: "Device-wide GPU memory limit in percent of RAM (0 or >= 100: none)",
+            default: 0,
+            description: "GPU-held memory in percent of RAM past which idle GPU backing is reclaimed first; never refuses (0: half of RAM, >= 100: never)",
         },
         client_mem_limit_pct: u32 {
-            default: 50,
-            description: "Per-client GPU memory limit in percent of RAM (0: the device limit)",
+            default: 0,
+            description: "Per-client GPU memory limit in % of RAM (0: 50, unreclaimable only)",
         },
         oom_attribution: u8 {
             default: 1,
@@ -282,10 +286,6 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
-        },
-        g16_stream_gate: u32 {
-            default: 1,
-            description: "G16: validate CDM/VDM stream records",
         },
     },
 }

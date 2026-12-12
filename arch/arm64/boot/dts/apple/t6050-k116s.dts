@@ -9,6 +9,10 @@
  * Copyright The Asahi Linux Contributors
  */
 
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
+#define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
+#define T6050_ATC1_USB4_ROUTER
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116s-ftab.bin"
 #define T6050_K_BOARD_ID	0x16
@@ -24,7 +28,10 @@
 };
 
 #define T6050_K116S
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
 
 &pinctrl_ap {
 	/*
@@ -38,35 +45,10 @@
 
 /*
  * PCIe port 0 (the N1) and port 1 (the SD card reader) are in t6050-k114-k116.dtsi.
- * This board drives one SMC pcIO output (below), so the reader's power is output 0.
+ * The reader's power is SMC pcIO output 2 (below).
  */
 &port01 {
-	pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
-};
-
-/*
- * SMC sensors, as on J714s: every readable float T* key is discovered through
- * apple,discover-temperatures in t6050-die0.dtsi, so the shared temperature
- * nodes and apple,soc-die-keys go. The T6050 SMC spells the fan mode keys
- * F0md/F1md and drives the fans itself.
- */
-#include "hwmon-common.dtsi"
-#include "hwmon-fan-dual.dtsi"
-#include "hwmon-laptop.dtsi"
-
-&smc_hwmon {
-	status = "okay";
-	/delete-property/ apple,soc-die-keys;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
-	fan-F0Ac {
-		apple,fan-mode = "F0md";
-	};
-	fan-F1Ac {
-		apple,fan-mode = "F1md";
-	};
+	pwren-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;
 };
 
 /*
@@ -76,14 +58,17 @@
  * As on J714s: gp1c. The keyboard alias lets the loader fill the layout from
  * the ADT.
  *
- * The one SMC pcIO output this board drives, as a pKW8('pcIO', lo, hi) template
+ * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates
  * written (hi << 32) | lo with the level in the low bits; this replaces the
- * three of t6050-k114-k116.dtsi:
- *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en (and
+ * list of t6050-k114-k116.dtsi, without its trackpad AFE reset:
+ *   0 dp2hdmi_pwr_en (0x0, 0x1a0000) and 1 hdmi_pwr_en (0x800000, 0xf0000):
+ *     the HDMI converter's, as t6050-k114-usb.dtsi expects
+ *   2 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en (and
  *     /pcie-sdreader-helper), the SD reader's power on PCIe port 1
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x0019000000000000>;
+	apple,output-commands = /bits/ 64 <0x001a000000000000 0x000f000000800000
+					   0x0019000000000000>;
 };
 
 &mtp_hid {
@@ -108,24 +93,14 @@
 	};
 };
 
-/* The USB-C ports ATC1 and ATC2, as on the other K boards */
-#include "t6050-k114-k116-usb.dtsi"
-
-/*
- * Right port (ATC2): nub-spmi-a1 takes the first register window only, as on
- * J714s.
- */
-&nub_spmi_a1 {
-	reg = <0x2 0x8a1a8000 0x0 0x4000>;
-};
-
 /*
  * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s: iBoot loads its firmware and
  * the driver starts it with these boot arguments and the firmware properties in the tunables
  * file. Its report tells it which devices are on; the PMC honours its votes next to the CLPC.
  * The AOP's audio firmware needs it too: its LEAP cluster enable goes through PMP-managed
  * power domains (every AOP and AUDIO domain of this ADT is "no_ps"), and without the PMP it
- * fails, the audio controller never reaches systemReady and no AOP service is announced.
+ * fails and the audio controller never reaches systemReady, so the audio service is not
+ * announced. The sensor services do not wait for it (the K114c announced its ALS without the PMP).
  */
 &ps_pms {
 	status = "okay";
@@ -312,20 +287,15 @@
 	};
 };
 
-/* ADT admac-base-ns: 0x293800000, IRQ 637, 13 TX + 13 RX channels, dart-aop stream 8 */
-&admac_base_ns {
-	status = "okay";
-};
-
 /*
- * The AOP audio service (apple,t6050-aop-audio, t6050-die0.dtsi: dmas cout/cin/spkr/sense =
- * base-ns 4/5/0/1). The chassis name is the microphone card's identity (AppleK116HPAI), the
- * machine kind the card's long name.
+ * The AOP, its sensors and the microphone array (t6050-aop.dtsi). The chassis name is the
+ * microphone card's identity (AppleK116Mic).
  */
 &aop_audio {
 	apple,chassis-name = "K116";
-	apple,machine-kind = "MacBook Pro";
 };
+
+#include "t6050-aop.dtsi"
 
 /*
  * The sound card. "apple,k116-macaudio" needs its macaudio.c entry (patches/0001-ASoC-apple-
@@ -386,63 +356,11 @@
 	};
 };
 
-/*
- * The AOP, booted through its setup port (ADT aop-exclave-mailbox at 0x2d067c000, dart-aop
- * stream 1), with its RTKit mailbox (ADT aop interrupts 578-581), dart-aop (0x290fc0000,
- * IRQ 616, 17 streams, locked tables on the ADT l1-tt-0 root) and the AOP itself
- * (0x290c00000 SRAM window, ASC 0x290600000). All four nodes are in t6050-die0.dtsi /
- * t6050-peripherals.dtsi of the PR tree, disabled.
- */
-&aop_mbox {
-	status = "okay";
-};
-
-&aop_setup_mbox {
-	status = "okay";
-};
-
-&aop_dart {
-	status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
-/*
- * The microphone array: ADT audio-hp-mic ("Digital Mic", three microphones imi1/imi2/imi3,
- * 48 kHz float32) on leap-s ADMAC RX0, which the AP reaches through the proxy aperture ADT
- * admac-hp-mic-ec-proxy: reg 0x2d3200000 size 0x34000 (not behind the arm-io translation,
- * like the AOP setup port), dma-channel 0, admac-leap-s interrupt 638, dart-aop
- * mapper-admac-leap-s stream 11 (vm-base-11 0x10040000000, vm-size-11 0xffff0000). The K116s
- * ADT has the J714s values in each of these. The AOP audio service captures the array on a
- * card of its own (AppleK116HPAI). The LEAP leaves have no AP power state: the firmware
- * raises them with the hpai service's "pw0 " when the capture opens, and the ADMAC's
- * registers are first touched after that, when the capture requests its channel.
- */
-&admac_ec_proxy {
-	status = "okay";
-};
-
-&aop_audio {
-	/* hpai: leap-s RX0 is Linux channel 1 of the proxy ADMAC (2N for TX N, 2N+1 for RX N) */
-	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
-	       <&admac_base_ns 0>, <&admac_base_ns 1>,
-	       <&admac_ec_proxy 1>;
-	dma-names = "cout", "cin", "spkr", "sense", "hpai";
-};
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
-
-/* The 16.2-inch 3456x2234 panel's active area, for the DPI only (the ADT carries none) */
-&panel {
-	compatible = "apple,panel-k116", "apple,panel";
-	width-mm = <345>;
-	height-mm = <223>;
-};
+#include "t6050-k116-display.dtsi"
 
 /*
  * As t6050-j714s.dts: the GPU on the PMP's GFX report entry (report@f, on ps_gfx), so the PMP
@@ -452,6 +370,8 @@
 &sgx {
 	power-domains = <&pmp0_gfx>;
 };
+
+#include "t6050-g17s-gpu-opp.dtsi"
 
 /*
  * The camera: the T6050 ISP as J716c and J714s describe it. From the K116sAP ADT (27.2):
@@ -470,7 +390,18 @@
  * J714s's sensor. The sensor type is 0xbc and the connection scheme 0x10; the loader passes
  * both. Everything stays disabled until the loader has reserved the firmware.
  */
-#include "t6050-j716c-isp.dtsi"
+#include "t6050-isp.dtsi"
+
+/*
+ * The ISP firmware runs MLVNR and face detection on the ANE. The K116s ADT's isp0
+ * names ane0 as its peer (function-ane_ep_control, ane_data_param_set and
+ * ane_data_param_get).
+ */
+&isp0 {
+	apple,ane = <&ane0>;
+	/* No camera indicator light: capture waits for the indicator on the panel. */
+	apple,camera-indicator = <&dcp>;
+};
 
 /*
  * The CPU PMU the shared T6050 files turn on for every board (t6050-base.dtsi, measured on
@@ -481,126 +412,40 @@
 	status = "disabled";
 };
 
-/* macOS offers High Power mode on this machine */
-&clpc {
-	apple,high-power-mode;
-};
-
-/*
- * The video decoder (K116sAP ADT avd0), its DART and power states, as on the J714s.
- * ADT: avd0 reg[0] 0x2108000000 + 0x1404000, interrupts 2417/2418; dart-avd0 at
- * 0x2109020000, interrupt 2424; FAB1_SOC at offset 0x1b0 and AVD_SYS at 0x1d8 of
- * the pmgr's reg[46] (0x2180600000).
- */
-&pmgr4 {
-	status = "okay";
-};
-
-/* macOS turns FAB1_SOC on once at boot and never gates it. */
-&ps_fab1_soc {
-	apple,always-on;
-	status = "okay";
-};
-
-&ps_avd_sys {
-	status = "okay";
-};
-
-&avd_dart {
-	status = "okay";
-};
-
-&avd {
-	status = "okay";
-};
-
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116s.bin", "apple/msrk-k116s.bin"
 #include "t6050-touchid.dtsi"
 
 /*
- * The video encoder's power states, as on the J714s. iBoot leaves VENC0_SYS on, and the SoC does
- * not enter the firmware-driven sleep with it on. Enabled and unused, genpd turns it off at
- * boot. No encoder is described yet.
+ * The USB-C ports ATC1 and ATC2, the USB4 routers and the HDMI port (ATC3 on dcpext0), as on
+ * the other K boards. Included after t6050-k114-k116-display.dtsi so its cleanup of
+ * t6050-die0.dtsi's static Type-C route runs before t6050-atc3-hdmi.dtsi attaches the fixed
+ * HDMI PHY and crossbar to dcpext0.
  */
-&ps_fab1_piogw {
-	apple,firmware-owned;
-	status = "okay";
-};
+#include "t6050-k114-k116-usb.dtsi"
+#include "t6050-k114-usb.dtsi"
 
-&ps_fab0_soc {
-	apple,always-on;
-	status = "okay";
-};
-
-&ps_venc0_sys {
-	status = "okay";
-};
-
-&ps_venc0_dma {
-	status = "okay";
-};
-
-&ps_venc0_pipe4 {
-	status = "okay";
-};
-
-&ps_venc0_pipe5 {
-	status = "okay";
-};
-
-&ps_venc0_me0 {
-	status = "okay";
-};
-
-&ps_venc0_me1 {
-	status = "okay";
+/*
+ * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ */
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
 };
 
 /*
- * Deep sleep: the sleep controller's description and the J714s's SoC values, then what differs
- * on this board (firmware 27.2).
+ * Right port (ATC2): nub-spmi-a1 takes the first register window only, as on
+ * J714s.
  */
-#include "t6050-k116s-sleep.dtsi"
-/* No USB4 router is described on this board: without the J714s's CIO sleep part. */
-#define T6050_SLEEP_SOC_NO_CIO
-#include "t6050-j714s-sleep-soc.dtsi"
-
-/*
- * macOS on this board parks the four clock words with 0x80100000 in the last 0.5 ms before its
- * commit (traced as an aura guest); the J714s's values have bit 10 set.
- */
-&sleep {
-	apple,seq-commit-sio =
-		<0x0 17 0x290 0x400024f>,
-		<0x0 17 0x2a0 0x400024f>,
-		<0x1 51 0xa0 0x0>,
-		<0x0 51 0xa0 0x80100000>,
-		<0x1 51 0xa0 0x0>,
-		<0x1 51 0xa4 0x0>,
-		<0x0 51 0xa4 0x80100000>,
-		<0x1 51 0xa4 0x0>,
-		<0x1 51 0x94 0x0>,
-		<0x0 51 0x94 0x80100000>,
-		<0x1 51 0x94 0x0>,
-		<0x1 51 0x90 0x0>,
-		<0x0 51 0x90 0x80100000>,
-		<0x1 51 0x90 0x0>;
+&nub_spmi_a1 {
+	reg = <0x2 0x8a1a8000 0x0 0x4000>;
 };
 
-/*
- * The PMP firmware's __DATA starts at 0x56000 on 27.2 (ADT pmp0 segment-ranges: __TEXT 0x56000
- * bytes, __DATA 0x9b000 bytes), not at the J714s's 0x58000. With the wrong range kept over the
- * sleep the PMP does not come back (endpoint discovery -62).
- */
-&pmp0 {
-	apple,sram-keep = <0x56000 0x9b000>;
-};
+/* Deep sleep, as on the K114s */
+#include "t6050-k114-k116-sleep.dtsi"
 
-/*
- * t6050-j714s-sleep-soc.dtsi, included above, sets the J714s's 2500 us; keep the K boards'
- * 10000 us (t6050-k114-k116-display.dtsi).
- */
-&dcp {
-	apple,panel-video-open-delay-us = <10000>;
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
 };

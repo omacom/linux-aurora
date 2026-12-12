@@ -1,0 +1,9 @@
+{
+ "kind": "ane-legacy",
+ "comment": "The ANE firmware images a 13.5 boot stub preloads (the T602x and T8112 staged loader, ane_fw_validate.h), computed from the macOS restore image: payload size and SHA-256, the Mach-O header and segments, the addresses of the five __rtk_patch records and of the ASC tunables block. Images without those symbols (27.x) are not listed: the staged loader cannot patch them.",
+ "images": [
+  {"image": "h14_ane_fw_bia_j4xx", "build": "22G74", "size": "0x4b5b38", "sha256": "af587dfa96b1e01d2b2e0f9f776e5dbefebb44c7968b86fff7d2b19c4cbef0dd", "ncmds": 5, "sizeofcmds": "0x960", "flags": "0x1", "segs": [["__TEXT", "0x0", "0xb4000", "0x4000", "0xb4000"], ["__DATA", "0xb4000", "0x438000", "0xb8000", "0x3e8000"]], "rtk_patches": ["0xba688", "0xba7f3", "0xba7ff", "0xba80b", "0xba81b"], "tunables": "0xccbb8"},
+  {"image": "t602x_ane0_fw_selene_rc4x", "build": "22G74", "size": "0x4c5b28", "sha256": "a9c4b771294a6b115624d9480a6248d0899a1681a575e865070b87a3248427bc", "ncmds": 5, "sizeofcmds": "0x960", "flags": "0x1", "segs": [["__TEXT", "0x0", "0xc4000", "0x4000", "0xc4000"], ["__DATA", "0xc4000", "0x438000", "0xc8000", "0x3e8000"]], "rtk_patches": ["0xca848", "0xca9b3", "0xca9bf", "0xca9cb", "0xca9db"], "tunables": "0xdcd78"},
+  {"image": "t602x_ane1_fw_selene_rc4x", "build": "22G74", "size": "0x4c5b28", "sha256": "b1ad015eaff8243976bcfc434ebd469538732b55aa452606b5e72b6cfb46c6c7", "ncmds": 5, "sizeofcmds": "0x960", "flags": "0x1", "segs": [["__TEXT", "0x0", "0xc4000", "0x4000", "0xc4000"], ["__DATA", "0xc4000", "0x438000", "0xc8000", "0x3e8000"]], "rtk_patches": ["0xca848", "0xca9b3", "0xca9bf", "0xca9cb", "0xca9db"], "tunables": "0xdcd78"}
+ ]
+}

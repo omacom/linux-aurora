@@ -24,6 +24,7 @@
 #include <core/firmware.h>
 #include <core/memory.h>
 #include <subdev/mmu.h>
+#include <subdev/devinit.h>
 #include <subdev/gsp.h>
 #include <subdev/pmu.h>
 #include <engine/sec2.h>
@@ -75,6 +76,9 @@ static void
 nvkm_acr_unload(struct nvkm_acr *acr)
 {
 	if (acr->done) {
+		struct nvkm_device *device = acr->subdev.device;
+		struct nvkm_acr_hsfw *unload = nvkm_acr_hsfw_find(acr, "unload");
+
 		if (acr->rtos) {
 			nvkm_subdev_unref(acr->rtos->falcon->owner);
 			acr->rtos = NULL;
@@ -82,6 +86,15 @@ nvkm_acr_unload(struct nvkm_acr *acr)
 
 		nvkm_acr_hsfw_boot(acr, "unload");
 		acr->done = false;
+
+		/*
+		 * Running ACR unload on PMU overwrites and halts VBIOS PRE_OS,
+		 * freezing fan control on boards with L2-locked fan PWM.
+		 * Hand PMU back to VBIOS PRE_OS while the device is still live.
+		 */
+		if (unload && unload->falcon_id == NVKM_ACR_HSF_PMU &&
+		    nvkm_rd32(device, 0x000000) != 0xffffffffU)
+			nvkm_devinit_preos(device->devinit);
 	}
 }
 

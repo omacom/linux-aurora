@@ -333,6 +333,8 @@ CREATE_BUFS capabilities before S_FMT, and checks format switches remove
 stale HOLD support. Pictures with 1, 3, 4, 9, 10, 12 and 20 slices each reach
 the transport exactly once. Intermediate slices use the core HOLD helper:
 only OUTPUT completes, CAPTURE and its bank remain owned by the builder.
+An intermediate slice prepared for the next picture waits for the previous
+picture to retire before returning OUTPUT to userspace.
 The final slice uses ``v4l2_m2m_job_finish_detach()``: both buffers leave the
 scheduler atomically, neither completes early, and the bank remains owned
 until tagged PP retirement. Advertising HOLD does not prevent that final

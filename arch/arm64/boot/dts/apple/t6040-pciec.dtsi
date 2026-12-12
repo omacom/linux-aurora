@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6040 PCIe-C (tunneled PCIe) on the three Thunderbolt ports, e.g. a
+ * Studio Display's xHCI. No boot loader hands the ports over: the kernel
+ * cold-initializes them. The tunnels are part of the SoC and have no board
+ * wiring, so they are enabled on every T6040 (the ADT of every T6040 Mac
+ * lists apciec0-2 and dart-apciec0-2), with the ATC PCIe power domain their
+ * DARTs sit in. The controller only comes up when its USB4 router, which the
+ * board enables, asks for a PCIe tunnel.
+ *
+ * From the ADT (/arm-io/apciec0-2, dart-apciec0-2), identical for the three
+ * ports and between the J614s and J616s:
+ * - bypass-253 and bypass-255: the port's own writes (MSIs turned into AIC
+ *   writes) use those reserved streams, which must bypass, as on T6050.
+ * Omit apple,dma-range (as on T6050's PCIe-C DART) so the 42-bit DART serves
+ * its full IOVA window rather than macOS's 1 TiB + 2 GiB slice, which breaks
+ * PCIe endpoints with 32-bit or 40-bit DMA address limits.
+ * Full error reporting, CTC flush and the ATC PCIe power domain as on
+ * T6050's PCIe-C DART.
+ *
+ * The tunables are not in this file: the boot loader copies them from this
+ * Mac's ADT at boot, the DART's into its apple,tunable, the controller's
+ * debug, rc and fabric tables into apple,tunable-debug, -rc and -fabric
+ * (by the usb4-N-pcie alias), and the port's config table into the port's
+ * apple,tunable. The kernel cold-initializes a port only once its DART has
+ * a table.
+ */
+
+#define T6040_PCIEC(n)								\
+&ps_atc##n##_pcie {								\
+	status = "okay";							\
+};										\
+										\
+&usb4_##n##_pcie_tunnel {							\
+	status = "okay";							\
+};										\
+										\
+&apciec##n##_dart {								\
+	power-domains = <&ps_atc##n##_pcie>;					\
+	apple,bypass-sids = <253 255>;						\
+	apple,full-error-reporting;						\
+	apple,ctc-flush;							\
+	status = "okay";							\
+};										\
+										\
+&usb4_##n##_pcie {								\
+	apple,pciec-kernel-init;						\
+	status = "okay";							\
+};										\
+										\
+&apciec##n##_piodma {								\
+	status = "okay";							\
+};
+
+T6040_PCIEC(0)
+T6040_PCIEC(1)
+T6040_PCIEC(2)
+
+#undef T6040_PCIEC

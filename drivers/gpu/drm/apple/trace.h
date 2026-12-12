@@ -247,6 +247,27 @@ TRACE_EVENT(iomfb_push,
 		      __get_str(devname), __get_str(name), __entry->context,
 		      __entry->offset, __entry->depth));
 
+TRACE_EVENT(dcp_capture_indicator,
+	TP_PROTO(struct apple_dcp *dcp, unsigned int generation, unsigned int mask,
+		 bool presented),
+	TP_ARGS(dcp, generation, mask, presented),
+	TP_STRUCT__entry(
+		__string(devname, dev_name(dcp->dev))
+		__field(unsigned int, generation)
+		__field(unsigned int, mask)
+		__field(bool, presented)
+	),
+	TP_fast_assign(
+		__assign_str(devname);
+		__entry->generation = generation;
+		__entry->mask = mask;
+		__entry->presented = presented;
+	),
+	TP_printk("%s: %s generation=%u mask=%#x", __get_str(devname),
+		  __entry->presented ? "present" : "request", __entry->generation,
+		  __entry->mask)
+);
+
 TRACE_EVENT(iomfb_swap_submit,
 	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
 	    TP_ARGS(dcp, swap_id),
@@ -299,6 +320,83 @@ TRACE_EVENT(iomfb_swap_complete,
 		      __entry->dcp,
 		      __entry->swap_id
 	    )
+);
+
+/*
+ * Firmware 27: the presentation timestamps a swap goes out with, in the
+ * firmware's 24 MHz continuous time, and that clock when it went out.
+ */
+TRACE_EVENT(iomfb_swap_stamps_v27,
+	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id, u64 now, const u64 *ts),
+	    TP_ARGS(dcp, swap_id, now, ts),
+	    TP_STRUCT__entry(
+			     __string(devname, dcp ? dev_name(dcp->dev) : "none")
+			     __field(u32, swap_id)
+			     __field(u64, now)
+			     __array(u64, ts, 7)
+	    ),
+	    TP_fast_assign(
+			__assign_str(devname);
+			__entry->swap_id = swap_id;
+			__entry->now = now;
+			if (ts)
+				memcpy(__entry->ts, ts, sizeof(__entry->ts));
+			else
+				memset(__entry->ts, 0, sizeof(__entry->ts));
+	    ),
+	    TP_printk("dcp=%s swap_id=%u now=%llu ts=%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+		      __get_str(devname), __entry->swap_id, __entry->now,
+		      __entry->ts[0], __entry->ts[1], __entry->ts[2],
+		      __entry->ts[3], __entry->ts[4], __entry->ts[5],
+		      __entry->ts[6])
+);
+
+/*
+ * The firmware 27 swap_complete record beyond its swap id, with the 24 MHz
+ * clock at its arrival: which of these words carries the scanout time is
+ * not known yet.  displayed and notify are 0 unless data says the firmware
+ * sent SwapCompleteData, and info, the start of the first SwapInfoBlob, is
+ * zero unless the caller passes it for a count of 1 to 8.
+ */
+TRACE_EVENT(iomfb_swap_complete_v27,
+	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id, u64 now, bool shown,
+		     bool data, u64 displayed_data, u8 notify_displayed,
+		     u32 info_count, u8 completion_flag, const u8 *info),
+	    TP_ARGS(dcp, swap_id, now, shown, data, displayed_data,
+		    notify_displayed, info_count, completion_flag, info),
+	    TP_STRUCT__entry(
+			     __string(devname, dcp ? dev_name(dcp->dev) : "none")
+			     __field(u32, swap_id)
+			     __field(u64, now)
+			     __field(bool, shown)
+			     __field(bool, data)
+			     __field(u64, displayed_data)
+			     __field(u8, notify_displayed)
+			     __field(u32, info_count)
+			     __field(u8, completion_flag)
+			     __array(u8, info, 0x60)
+	    ),
+	    TP_fast_assign(
+			__assign_str(devname);
+			__entry->swap_id = swap_id;
+			__entry->now = now;
+			__entry->shown = shown;
+			__entry->data = data;
+			__entry->displayed_data = data ? displayed_data : 0;
+			__entry->notify_displayed = data ? notify_displayed : 0;
+			__entry->info_count = info_count;
+			__entry->completion_flag = completion_flag;
+			if (info)
+				memcpy(__entry->info, info, sizeof(__entry->info));
+			else
+				memset(__entry->info, 0, sizeof(__entry->info));
+	    ),
+	    TP_printk("dcp=%s swap_id=%u now=%llu shown=%u data=%u displayed=%#llx notify=%u count=%u flag=%u info=%s",
+		      __get_str(devname), __entry->swap_id, __entry->now,
+		      __entry->shown, __entry->data, __entry->displayed_data,
+		      __entry->notify_displayed, __entry->info_count,
+		      __entry->completion_flag,
+		      __print_hex(__entry->info, sizeof(__entry->info)))
 );
 
 TRACE_EVENT(iomfb_swap_complete_intent_gated,

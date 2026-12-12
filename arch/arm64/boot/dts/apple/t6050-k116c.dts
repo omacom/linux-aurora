@@ -9,6 +9,10 @@
  * Copyright The Asahi Linux Contributors
  */
 
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
+#define T6050_ATC2_USB4_ROUTER
+/* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
+#define T6050_ATC1_USB4_ROUTER
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k116c-ftab.bin"
 #define T6050_K_BOARD_ID	0x06
@@ -24,22 +28,26 @@
 };
 
 #define T6050_K116C
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
+#define T6050_ATC0_USB4_ROUTER
 /* The M5 Max die-0 blocks (nub-spmi1, nub-spmi4) */
 #include "t6050-soc-max.dtsi"
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0xbb). */
+#include "t6050-isp.dtsi"
+
+/* No camera indicator light: capture waits for the indicator on the panel. */
+&isp0 {
+	apple,camera-indicator = <&dcp>;
+};
 
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
-
-/* The 16.2-inch 3456x2234 panel's active area, for the DPI only (the ADT carries none) */
-&panel {
-	compatible = "apple,panel-k116", "apple,panel";
-	width-mm = <345>;
-	height-mm = <223>;
-};
+#include "t6050-k116-display.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116c.bin", "apple/msrk-k116c.bin"
@@ -47,3 +55,20 @@
 
 /* The USB-C ports ATC1 and ATC2, as on the other K boards */
 #include "t6050-k114-k116-usb.dtsi"
+#include "t6050-k114-usb.dtsi"
+
+/*
+ * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ */
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "K116";
+};
+
+#include "t6050-aop.dtsi"
