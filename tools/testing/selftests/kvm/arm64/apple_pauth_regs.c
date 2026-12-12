@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <sched.h>
+#include <string.h>
 
 #include "kvm_util.h"
 #include "processor.h"
@@ -31,17 +32,27 @@ static void guest_code(void)
 	GUEST_DONE();
 }
 
+struct pac_samples {
+	u64 values[4];
+};
+
 static void guest_pac(void)
 {
-	register u64 ptr asm("x17") = PAC_PTR;
-	register u64 modifier asm("x16") = PAC_MODIFIER;
+	struct pac_samples pac;
 
 	write_sysreg_s(PAC_KEY_LO, SYS_APIAKEYLO_EL1);
 	write_sysreg_s(PAC_KEY_HI, SYS_APIAKEYHI_EL1);
 	write_sysreg(read_sysreg(sctlr_el1) | SCTLR_ELx_ENIA, sctlr_el1);
 	isb();
-	asm volatile("hint #8" : "+r"(ptr) : "r"(modifier));
-	GUEST_SYNC(ptr);
+
+	for (int i = 0; i < ARRAY_SIZE(pac.values); i++) {
+		register u64 ptr asm("x17") = PAC_PTR;
+		register u64 modifier asm("x16") = PAC_MODIFIER + i;
+
+		asm volatile("hint #8" : "+r"(ptr) : "r"(modifier));
+		pac.values[i] = ptr;
+	}
+	GUEST_SYNC4(pac.values[0], pac.values[1], pac.values[2], pac.values[3]);
 }
 
 static bool reg_listed(const struct kvm_reg_list *list, u64 id)
@@ -120,13 +131,13 @@ static void test_enable_refused(struct kvm_vm *vm, const char *name)
 	ksft_test_result_pass("%s\n", name);
 }
 
-static u64 run_pac(bool apple_pauth, u64 apctl)
+static struct pac_samples run_pac(bool apple_pauth, u64 apctl)
 {
 	struct kvm_vcpu_init init;
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm;
 	struct ucall uc;
-	u64 pac = 0;
+	struct pac_samples pac = {};
 
 	vm = vm_create(1);
 	if (apple_pauth)
@@ -146,7 +157,7 @@ static u64 run_pac(bool apple_pauth, u64 apctl)
 	vcpu_run(vcpu);
 	switch (get_ucall(vcpu, &uc)) {
 	case UCALL_SYNC:
-		pac = uc.args[1];
+		memcpy(pac.values, uc.args, sizeof(pac.values));
 		break;
 	case UCALL_ABORT:
 		REPORT_GUEST_ASSERT(uc);
@@ -161,11 +172,12 @@ static u64 run_pac(bool apple_pauth, u64 apctl)
 
 static void test_pac(void)
 {
-	u64 plain, apple_on, plain_after, apple_off;
+	struct pac_samples plain, apple_on, apple_second, plain_after, apple_off;
 
 	if (!kvm_has_cap(KVM_CAP_ARM_PTRAUTH_ADDRESS) ||
 	    !kvm_has_cap(KVM_CAP_ARM_PTRAUTH_GENERIC)) {
 		ksft_test_result_skip("apple_mode_changes_pac (no ptrauth)\n");
+		ksft_test_result_skip("distinct_apple_vm_keys (no ptrauth)\n");
 		ksft_test_result_skip("no_leak_to_plain_vm (no ptrauth)\n");
 		ksft_test_result_skip("apctl_off_matches_plain (no ptrauth)\n");
 		return;
@@ -174,24 +186,25 @@ static void test_pac(void)
 	pin_self_to_cpu(sched_getcpu());
 	plain = run_pac(false, 0);
 	apple_on = run_pac(true, 1);
+	apple_second = run_pac(true, 1);
 	plain_after = run_pac(false, 0);
 	apple_off = run_pac(true, 0);
 
-	ksft_print_msg("PACIA plain 0x%lx, APCTL 1 0x%lx, plain after 0x%lx, APCTL 0 0x%lx\n",
-		       plain, apple_on, plain_after, apple_off);
-
-	TEST_ASSERT(apple_on != plain,
-		    "PACIA 0x%lx with APCTL 1 matches the plain VM", apple_on);
+	/* A single truncated PAC can collide even with distinct VM keys. */
+	TEST_ASSERT(memcmp(apple_on.values, plain.values, sizeof(plain.values)),
+		    "All Apple PACs match the plain VM");
 	ksft_test_result_pass("apple_mode_changes_pac\n");
 
-	TEST_ASSERT(plain_after == plain,
-		    "plain VM PACIA 0x%lx after an Apple PAuth VM, 0x%lx before",
-		    plain_after, plain);
+	TEST_ASSERT(memcmp(apple_on.values, apple_second.values, sizeof(apple_on.values)),
+		    "All PACs match across two Apple-enabled VMs");
+	ksft_test_result_pass("distinct_apple_vm_keys\n");
+
+	for (int i = 0; i < ARRAY_SIZE(plain.values); i++)
+		TEST_ASSERT_EQ(plain_after.values[i], plain.values[i]);
 	ksft_test_result_pass("no_leak_to_plain_vm\n");
 
-	TEST_ASSERT(apple_off == plain,
-		    "PACIA 0x%lx with APCTL 0, 0x%lx in a plain VM",
-		    apple_off, plain);
+	for (int i = 0; i < ARRAY_SIZE(plain.values); i++)
+		TEST_ASSERT_EQ(apple_off.values[i], plain.values[i]);
 	ksft_test_result_pass("apctl_off_matches_plain\n");
 }
 
@@ -204,7 +217,7 @@ int main(void)
 	supported = kvm_has_cap(KVM_CAP_ARM_APPLE_PAUTH);
 
 	ksft_print_header();
-	ksft_set_plan(supported ? 9 : 3);
+	ksft_set_plan(supported ? 10 : 3);
 	ksft_print_msg("KVM_CAP_ARM_APPLE_PAUTH %s\n",
 		       supported ? "supported" : "not supported");
 
