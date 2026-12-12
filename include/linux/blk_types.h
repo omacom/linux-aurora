@@ -327,7 +327,7 @@ enum {
 	BIO_ZONE_WRITE_PLUGGING, /* bio handled through zone write plugging */
 	BIO_EMULATES_ZONE_APPEND, /* bio emulates a zone append operation */
 	BIO_COMPLETE_IN_TASK, /* complete bi_end_io() in task context */
-	BIO_CRYPT_INLINE_WRITE, /* latency-sensitive last piece of a write */
+	BIO_CRYPT_INLINE_HINT, /* latency-sensitive read or write piece */
 	BIO_FLAG_LAST
 };
 

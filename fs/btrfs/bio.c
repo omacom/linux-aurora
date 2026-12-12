@@ -4,6 +4,7 @@
  * Copyright (C) 2022 Christoph Hellwig.
  */
 
+#include <linux/blk-bdev-poll.h>
 #include <linux/blk_types.h>
 #include <linux/bio.h>
 #include <linux/crc32.h>
@@ -19,8 +20,8 @@
 #include "raid-stripe-tree.h"
 
 /*
- * Split large single-stripe verified reads into 112 KiB chunks with up to a
- * 128 KiB tail (9 16 KiB-aligned pieces for a 1 MiB read) so multi-core
+ * By default, split verified single-stripe reads into 112 KiB chunks with
+ * up to a 128 KiB tail (nine pieces for a 1 MiB read) so multi-core
  * decryption and CRC32C verification run in parallel across cores with only
  * one extent-map and one checksum-tree lookup for the entire bio.
  */
@@ -995,6 +996,9 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 {
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+	const bool lead_large = part_bytes == SZ_64K && tail_bytes == SZ_64K &&
+				length >= SZ_512K;
+	const bool hint = lead_large && length % SZ_64K == 0;
 	bool defer = bbio->sync_direct_read && bbio->deferred_csum_slot &&
 		     !*bbio->deferred_csum_slot &&
 		     !btrfs_is_data_reloc_root(inode->root);
@@ -1022,12 +1026,30 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 		bbio->csum = NULL;
 	}
 
+	/*
+	 * Repeated reads spanning mappings on M1 Pro slow down with a
+	 * separate 32 KiB tail. Keep it with the preceding 64 KiB piece
+	 * without changing the two leading requests.
+	 */
+	if (lead_large && length % SZ_64K == SZ_32K)
+		tail_bytes += SZ_32K;
+
 	while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 		struct btrfs_bio *split;
-		size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
-				    fs_info->csum_size;
+		u64 piece = part_bytes;
+		size_t slice_csum;
 
-		split = btrfs_split_bio(fs_info, bbio, part_bytes);
+		/*
+		 * Lead the fine-grained layout with two larger pieces.
+		 * When queue merging is enabled, blk-mq can flush the
+		 * plug as soon as the next request follows a 128 KiB head.
+		 */
+		if (lead_large && length - bbio->bio.bi_iter.bi_size < SZ_256K)
+			piece = SZ_128K;
+		slice_csum = (piece >> fs_info->sectorsize_bits) *
+			     fs_info->csum_size;
+
+		split = btrfs_split_bio(fs_info, bbio, piece);
 		if (IS_ERR(split))
 			break;
 		if (defer) {
@@ -1040,19 +1062,23 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 				split->csum = kmalloc(slice_csum, GFP_NOFS);
 				if (!split->csum) {
 					btrfs_bio_end_io(split, BLK_STS_RESOURCE);
-					smap->physical += part_bytes;
+					smap->physical += piece;
 					csum_off += slice_csum;
 					break;
 				}
 			}
 			memcpy(split->csum, all_csum + csum_off, slice_csum);
 		}
+		/* The parent has already advanced past this split. */
+		if (hint && piece == SZ_64K &&
+		    bbio->bio.bi_iter.bi_size == SZ_64K)
+			bio_set_flag(&split->bio, BIO_CRYPT_INLINE_HINT);
 		split->sync_direct_read = bbio->sync_direct_read;
 		split->saved_iter = split->bio.bi_iter;
 		split->bio.bi_opf |= REQ_NOMERGE;
-		btrfs_bio_counter_inc_blocked(fs_info);
+		btrfs_bio_counter_inc_split(fs_info);
 		btrfs_submit_bio(&split->bio, NULL, smap, mirror_num);
-		smap->physical += part_bytes;
+		smap->physical += piece;
 		csum_off += slice_csum;
 	}
 
@@ -1075,6 +1101,8 @@ static int btrfs_submit_split_verified_read(struct btrfs_bio *bbio,
 			bbio->csum = all_csum;
 		}
 	}
+	if (hint && bbio->bio.bi_iter.bi_size == SZ_64K)
+		bio_set_flag(&bbio->bio, BIO_CRYPT_INLINE_HINT);
 	bbio->saved_iter = bbio->bio.bi_iter;
 	bbio->bio.bi_opf |= REQ_NOMERGE;
 	btrfs_submit_bio(&bbio->bio, NULL, smap, mirror_num);
@@ -1134,6 +1162,23 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 		    part_bytes >= fs_info->sectorsize &&
 		    map_length > tail_bytes) {
+			/*
+			 * On shared-CQ devices, smaller pieces let decryption
+			 * and verification start earlier. Keep the old split
+			 * when the inode already has parallel direct I/O.
+			 * This is a sizing hint, not an exclusion guarantee.
+			 * Limit the extra work to 32 pieces per mapped range.
+			 */
+			if (length >= SZ_512K && length <= SZ_2M &&
+			    fs_info->sectorsize <= SZ_16K &&
+			    atomic_read(&inode->vfs_inode.i_dio_count) == 1 &&
+			    READ_ONCE(fs_info->fs_devices->num_devices) == 1 &&
+			    READ_ONCE(fs_info->fs_devices->total_devices) == 1 &&
+			    blk_bdev_can_poll_direct(smap.dev->bdev)) {
+				part_bytes = SZ_64K;
+				tail_bytes = SZ_64K;
+			}
+
 			ret = btrfs_submit_split_verified_read(bbio, &smap,
 					logical, length, part_bytes,
 					tail_bytes, mirror_num);

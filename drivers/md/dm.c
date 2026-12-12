@@ -32,6 +32,7 @@
 #include <linux/part_stat.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
+#include <linux/blk-bdev-poll.h>
 
 #define DM_MSG_PREFIX "core"
 
@@ -265,6 +266,64 @@ static void (*_exits[])(void) = {
 	dm_interface_exit,
 	dm_statistics_exit,
 };
+
+static const struct block_device_operations dm_blk_dops;
+
+static struct block_device *dm_table_single_bdev(struct dm_table *map)
+{
+	struct list_head *devs;
+	struct dm_dev_internal *dd;
+
+	if (!map || map->num_targets != 1)
+		return NULL;
+	devs = dm_table_get_devices(map);
+	if (!list_is_singular(devs))
+		return NULL;
+	dd = list_first_entry(devs, struct dm_dev_internal, list);
+	return dd->dm_dev->bdev;
+}
+
+static bool dm_can_poll_bdev(struct block_device *bdev)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct block_device *single;
+	int srcu_idx;
+	bool can_poll = false;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return false;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return false;
+	map = dm_get_live_table(md, &srcu_idx);
+	single = dm_table_single_bdev(map);
+	if (single)
+		can_poll = blk_bdev_can_poll_direct(single);
+	dm_put_live_table(md, srcu_idx);
+	return can_poll;
+}
+
+static void dm_poll_bdev_wait(struct block_device *bdev,
+			      struct task_struct *const *waiter,
+			      ktime_t deadline)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct block_device *single;
+	int srcu_idx;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return;
+	map = dm_get_live_table(md, &srcu_idx);
+	single = dm_table_single_bdev(map);
+	if (single)
+		blk_bdev_poll_wait(single, waiter, deadline);
+	dm_put_live_table(md, srcu_idx);
+}
 
 static int __init dm_init(void)
 {
@@ -1343,7 +1402,7 @@ void dm_accept_partial_bio(struct bio *bio, unsigned int n_sectors)
 	}
 
 	if (n_sectors < bio_sectors)
-		bio_clear_flag(bio, BIO_CRYPT_INLINE_WRITE);
+		bio_clear_flag(bio, BIO_CRYPT_INLINE_HINT);
 	*tio->len_ptr -= bio_sectors - n_sectors;
 	bio->bi_iter.bi_size = n_sectors << SECTOR_SHIFT;
 
@@ -1768,9 +1827,9 @@ static blk_status_t __split_and_process_bio(struct clone_info *ci)
 	} else {
 		clone = alloc_tio(ci, ti, 0, &len, GFP_NOIO);
 	}
-	/* Only the final target extent can carry the upper write's hint. */
-	if (bio_flagged(ci->bio, BIO_CRYPT_INLINE_WRITE) && len == ci->sector_count)
-		bio_set_flag(clone, BIO_CRYPT_INLINE_WRITE);
+	/* Only the final target extent can carry the upper bio's hint. */
+	if (bio_flagged(ci->bio, BIO_CRYPT_INLINE_HINT) && len == ci->sector_count)
+		bio_set_flag(clone, BIO_CRYPT_INLINE_HINT);
 	__map_bio(clone);
 
 	ci->sector += len;
@@ -3808,6 +3867,8 @@ static const struct pr_ops dm_pr_ops = {
 static const struct block_device_operations dm_blk_dops = {
 	.submit_bio = dm_submit_bio,
 	.poll_bio = dm_poll_bio,
+	.can_poll_direct = dm_can_poll_bdev,
+	.poll_bdev_wait = dm_poll_bdev_wait,
 	.open = dm_blk_open,
 	.release = dm_blk_close,
 	.ioctl = dm_blk_ioctl,

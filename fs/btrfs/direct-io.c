@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/file.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
 #include "ctree.h"
@@ -11,6 +12,7 @@
 #include "transaction.h"
 #include "volumes.h"
 #include "bio.h"
+#include "dev-replace.h"
 #include "ordered-data.h"
 
 struct btrfs_dio_data {
@@ -888,7 +890,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 			if (dio_data->sync_direct_write &&
 			    file_offset + dip->bytes == bbio->ordered->file_offset +
 							bbio->ordered->num_bytes)
-				bio_set_flag(bio, BIO_CRYPT_INLINE_WRITE);
+				bio_set_flag(bio, BIO_CRYPT_INLINE_HINT);
 		} else {
 			int ret;
 
@@ -913,6 +915,62 @@ static DEFINE_IOMAP_ITER_NEXT_END(btrfs_dio_iomap_next, btrfs_dio_iomap_begin,
 static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
+
+/*
+ * Hybrid-poll synchronous direct reads and writes >= 64 KiB on single-device
+ * filesystems when the underlying device supports direct polling. Small (4 KiB)
+ * random I/Os stay interrupt-driven to avoid burning CPU on high-concurrency
+ * IOPS workloads. The 1 ms budget bounds spin time strictly while
+ * need_resched() yields immediately under CPU contention, and
+ * btrfs_bio_counter_inc_blocked() pins the device lifetime across the poll.
+ */
+#define BTRFS_DIO_POLL_MIN_SIZE		SZ_64K
+#define BTRFS_DIO_POLL_MAX_US		1000
+
+static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
+			       bool is_write, struct iomap_dio_poll_cfg *cfg)
+{
+	struct btrfs_fs_info *fs_info;
+	struct btrfs_fs_devices *fs_devices;
+	struct btrfs_device *dev;
+	struct file *bdev_file = NULL;
+
+	if (size < BTRFS_DIO_POLL_MIN_SIZE)
+		return false;
+	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	fs_devices = fs_info->fs_devices;
+	btrfs_bio_counter_inc_blocked(fs_info);
+	if (READ_ONCE(fs_devices->num_devices) == 1 &&
+	    READ_ONCE(fs_devices->total_devices) == 1 &&
+	    !READ_ONCE(fs_devices->seeding) &&
+	    list_empty(&fs_devices->seed_list)) {
+		rcu_read_lock();
+		dev = READ_ONCE(fs_devices->latest_dev);
+		if (dev)
+			bdev_file = get_file_active(&dev->bdev_file);
+		rcu_read_unlock();
+	}
+	if (!bdev_file) {
+		btrfs_bio_counter_dec(fs_info);
+		return false;
+	}
+
+	cfg->bdev = file_bdev(bdev_file);
+	cfg->priv = bdev_file;
+	cfg->max_us = BTRFS_DIO_POLL_MAX_US;
+	return true;
+}
+
+static void btrfs_dio_poll_done(const struct kiocb *iocb, void *priv)
+{
+	struct btrfs_fs_info *fs_info =
+		BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	struct file *bdev_file = priv;
+
+	if (bdev_file)
+		fput(bdev_file);
+	btrfs_bio_counter_dec(fs_info);
+}
 
 /*
  * Chunk >= 512 KiB bounced synchronous direct writes into 256 KiB bios flushed
@@ -947,6 +1005,8 @@ static void btrfs_dio_after_submit(const struct kiocb *iocb, void *private)
 }
 
 static const struct iomap_dio_ops btrfs_dio_ops = {
+	.poll_cfg		= btrfs_dio_poll_cfg,
+	.poll_done		= btrfs_dio_poll_done,
 	.pipeline_write_size	= btrfs_pipeline_write_size,
 	.after_submit		= btrfs_dio_after_submit,
 	.submit_io		= btrfs_dio_submit_io,
