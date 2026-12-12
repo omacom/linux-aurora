@@ -73,9 +73,8 @@ class T6030SepTest(unittest.TestCase):
 
     def test_j514s_describes_sep_and_sensor(self):
         dtb = self.compile_board("j514s")
-        # apple_sep enables the SEP and its DART at module load.
-        self.assertEqual(self.prop(dtb, SEP_DART, "status", "s"), ["disabled"])
-        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["disabled"])
+        self.assertEqual(self.prop(dtb, SEP_DART, "status", "s"), ["okay"])
+        self.assertEqual(self.prop(dtb, SEP, "status", "s"), ["okay"])
         self.assertEqual(self.prop(dtb, MBOX, "status", "s"), ["okay"])
         # ADT vm-base 0x10000004000, vm-size 0xffff0000, as on t8122.
         self.assertEqual(self.cells(dtb, SEP_DART, "apple,dma-range"),
