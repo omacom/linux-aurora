@@ -184,6 +184,7 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	struct workqueue_struct *bulk_write_queue;
 	struct kcryptd_pcore_worker *pcore_workers;
 	struct hlist_node pcore_cpuhp_node;
 	unsigned int nr_pcores;
@@ -2603,6 +2604,21 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	queue_work(cc->crypt_queue, &io->work);
 }
 
+static bool crypt_can_dispatch_fast(struct bio *bio)
+{
+	return in_task() && !irqs_disabled() && !(bio->bi_opf & REQ_SWAP) &&
+		!current_is_kswapd() && !(current->flags & PF_MEMALLOC);
+}
+
+/* crypt_map() splits ordinary writes before dispatch. Match full pieces. */
+static bool crypt_is_bulk_write(struct bio *bio)
+{
+	return bio_op(bio) == REQ_OP_WRITE &&
+		bio->bi_iter.bi_size >= DM_CRYPT_DEFAULT_MAX_WRITE_SIZE &&
+		!(bio->bi_opf & (REQ_FUA | REQ_PREFLUSH | REQ_ATOMIC | REQ_META |
+				 REQ_NOWAIT)) && crypt_can_dispatch_fast(bio);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2637,19 +2653,22 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		return;
 	}
 
-	if (cc->fast_xts && in_task() && !irqs_disabled() &&
+	if (cc->fast_xts && crypt_can_dispatch_fast(io->base_bio) &&
 	    (io->base_bio->bi_iter.bi_size <= SZ_16K ||
 	     (bio_op(io->base_bio) == REQ_OP_WRITE &&
 	      io->base_bio->bi_iter.bi_size <= SZ_256K &&
-	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT))) &&
-	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
-	    !(current->flags & PF_MEMALLOC)) {
+	      bio_flagged(io->base_bio, BIO_CRYPT_INLINE_HINT)))) {
 		if (bio_data_dir(io->base_bio) == READ) {
 			kcryptd_crypt_read_convert_atomic(io);
 			return;
 		}
 		if (kcryptd_crypt_write_convert_nowait(io))
 			return;
+		/* Failed inline allocations retry on the shared queue. */
+	} else if (cc->bulk_write_queue && crypt_is_bulk_write(io->base_bio)) {
+		INIT_WORK(&io->work, kcryptd_crypt);
+		queue_work(cc->bulk_write_queue, &io->work);
+		return;
 	}
 
 	kcryptd_queue_crypt_now(io);
@@ -3155,6 +3174,8 @@ static void crypt_dtr(struct dm_target *ti)
 
 	if (cc->io_queue)
 		destroy_workqueue(cc->io_queue);
+	if (cc->bulk_write_queue)
+		destroy_workqueue(cc->bulk_write_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
 	crypt_destroy_pcore_workers(cc);
@@ -3662,11 +3683,12 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
  * Sub-block XTS repeats IV setup within each device block. On fast ANS2
  * storage, slow encryption workers can delay the whole direct write.
  * Reuse the capacity selection from the read pool, including intermediate
- * tiers. Writes still allocate on the reclaim-capable unbound queue, which
- * also handles small reads and fallback work.
+ * tiers. Keep the shared queue's placement for small I/O and fallback.
+ * Both queues need a rescuer since writes can block allocating buffers.
  */
-static void crypt_prefer_pcore_queue(struct crypt_config *cc)
+static void crypt_init_bulk_write_queue(struct crypt_config *cc)
 {
+	struct workqueue_struct *wq;
 	struct device *dev;
 	cpumask_var_t mask;
 	unsigned int i;
@@ -3687,9 +3709,20 @@ static void crypt_prefer_pcore_queue(struct crypt_config *cc)
 	for (i = 0; i < cc->nr_pcores; i++)
 		cpumask_set_cpu(cc->pcore_workers[i].cpu, mask);
 
-	ret = workqueue_set_default_cpumask(cc->crypt_queue, mask);
-	if (ret)
-		DMDEBUG("Keeping existing crypto queue placement (%d)", ret);
+	wq = alloc_workqueue("kcryptd-bulk-%d",
+			     WQ_MEM_RECLAIM | WQ_SYSFS | WQ_UNBOUND,
+			     num_online_cpus(), cc->workqueue_id);
+	if (!wq)
+		goto out_free_mask;
+
+	ret = workqueue_set_default_cpumask(wq, mask);
+	if (ret) {
+		DMDEBUG("Keeping shared crypto queue (%d)", ret);
+		destroy_workqueue(wq);
+	} else {
+		cc->bulk_write_queue = wq;
+	}
+out_free_mask:
 	free_cpumask_var(mask);
 }
 
@@ -4017,7 +4050,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
-	crypt_prefer_pcore_queue(cc);
+	crypt_init_bulk_write_queue(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
