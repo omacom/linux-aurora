@@ -92,3 +92,10 @@ pr = "aurora-silicon/linux#5856"
 commit = "a238a6b130473380259abbd52b62b8c5d470459e"
 commits = ["a238a6b130473380259abbd52b62b8c5d470459e"]
 why = "T6030 (M3 Pro, J514s/J516s): attach DP-only HDMI PHY atcphy3 to ps_atc3_usb and guard legacy DTBs so runtime-suspending atcphy3_xbar (130304c000.mux) does not power-gate ps_atc3_usb under atcphy3 core MMIO (0x1303007000) and hang boot"
+
+[[carry]]
+pr = "aurora-silicon/linux#4624"
+commit = "ea6a6a523584e29b06c8fac9d700ef183cdb39ab"
+commits = ["ea6a6a523584e29b06c8fac9d700ef183cdb39ab"]
+why = "M5 Air (T8142: J813, J815): boot the N1 Wi-Fi and Bluetooth firmware automatically on apple_centauri probe instead of leaving the radio stopped until manual debugfs rom_boot 1->2->3 writes (fixes aurora-silicon/linux#4616)"
+note = "single commit ea6a6a523584 (tag carry-input/4624-ea6a6a523584); applies cleanly onto carry/aurora-7.3.0-14 (508e6329d3ba) touching only drivers/net/wireless/apple/centauri/{centauri.h,centauri_pci.c,centauri_pci_test.c}; cold-boot verified on J815; retires automatically on the intake sync that includes #4624's merge"
