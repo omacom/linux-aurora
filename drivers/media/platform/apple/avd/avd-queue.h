@@ -9,8 +9,11 @@
 struct avd_dev;
 struct avd_ctx;
 struct avd_buf;	/* avd.h: { void *cpu; dma_addr_t addr; size_t size; } */
+struct avd_decoded_buffer;
 
 #define AVD_MAX_FRAMES		16	/* SPEC 4.1: 16 frame-param slots */
+/* Distinct reference pictures of one frame: the H.264 and HEVC DPB size. */
+#define AVD_MAX_REFS		16
 
 enum avd_frame_state {
 	AVD_FRAME_FREE = 0,	/* SPEC: slot state 0 */
@@ -57,6 +60,17 @@ struct avd_frame {
 	bool vp_retired;
 	/* VP to PP instruction FIFO for this frame (open backends). */
 	dma_addr_t fifo_iova;
+	/*
+	 * Reference timestamps this frame resolved, each once, and the CAPTURE
+	 * buffer (NULL: missing) and generation found. Found buffers stay
+	 * pinned until retire.
+	 */
+	struct avd_frame_ref {
+		u64 ts;
+		u32 gen;
+		struct avd_decoded_buffer *buf;
+	} refs[AVD_MAX_REFS];
+	unsigned int num_refs;
 };
 
 struct avd_backend_ops {

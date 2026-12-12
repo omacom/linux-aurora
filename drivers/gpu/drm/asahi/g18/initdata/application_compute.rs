@@ -77,6 +77,7 @@ pub(crate) struct ApplicationComputeKnobs {
     sma_units: u32,
     metadata_plan: bool,
     preempt_mode: u32,
+    fastpath_active: bool,
     d62a_mode: u32,
     preempt: u64,
     preempt_bytes: u64,
@@ -95,6 +96,7 @@ impl ApplicationComputeKnobs {
             sma_units: knob_sma_units::VALUE.load(Ordering::Relaxed),
             metadata_plan: false,
             preempt_mode: knob_preempt_mode::VALUE.load(Ordering::Relaxed),
+            fastpath_active: false,
             d62a_mode: knob_d62a::VALUE.load(Ordering::Relaxed),
             preempt: 0, preempt_bytes: 0, pool_slot: 0,
             texture_state: false, d62a: 0,
@@ -159,19 +161,25 @@ impl ApplicationComputeKnobs {
 impl kernel::fmt::Display for ApplicationComputeKnobs {
     fn fmt(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let [d550, d558] = self.pair();
-        write!(f, "d514={:#x} a731={} sma_pair=({},{}) reg_a5e1={:#x} sma_units={:#x} reg_10241={:#x} preempt_mode={} preempt={:#x}+{:#x} texture_state={} d62a_mode={} d62a={} metadata_plan={}",
+        write!(f, "d514={:#x} a731={} sma_pair=({},{}) reg_a5e1={:#x} sma_units={:#x} reg_10241={:#x} preempt_mode={} preempt={:#x}+{:#x} texture_state={} d62a_mode={} d62a={} metadata_plan={} fastpath={}",
             self.d514, self.a731, d550, d558, d550 | d558 << 16, self.sma_units,
             (self.pool_slot as i32 as i64 as u64) | u64::from(self.sma_units) << 16,
             self.preempt_mode, self.preempt, self.preempt_bytes,
-            u8::from(self.texture_state), self.d62a_mode, self.d62a, u8::from(self.metadata_plan))
+            u8::from(self.texture_state), self.d62a_mode, self.d62a, u8::from(self.metadata_plan),
+            u8::from(self.fastpath_active))
     }
 }
 
 pub(super) struct ApplicationCompute {
     guard: Option<mmu::T8140VmJobGuard>,
     aliases: KVec<mmu::KernelMapping>,
+    // Cache identity for retained `aliases` and `driver_preempt` across retired
+    // jobs on the same client VM, pool binding generation and preempt mode.
+    aliases_vm_id: Option<u64>,
+    aliases_pool_gen: u64,
+    aliases_preempt_mode: u32,
     // g18_app_preempt_mode=1 object, mapped only in the submitting job VM.
-    // Replaced only after the previous generation retired.
+    // Replaced on VM/mode/pool change or recovery; zeroed in place on reuse.
     driver_preempt: Option<MappedObject>,
     pool: G18UmaPoolMemory,
     binding: G18UmaPoolBinding,
@@ -237,7 +245,8 @@ impl G18FirmwareMemory {
                 0x70_5000_0000..0x70_5100_0000, 0x4000, 0x4000,
                 mmu::PROT_GPU_FW_SHARED_RW)?;
             let mut owner = KBox::new(ApplicationCompute {
-                guard: None, aliases: KVec::new(), driver_preempt: None, pool, binding,
+                guard: None, aliases: KVec::new(), aliases_vm_id: None, aliases_pool_gen: 0,
+                aliases_preempt_mode: 0, driver_preempt: None, pool, binding,
                 previous_pool: None, previous_binding: None, bound_context: 0,
                 successful_retirement: true,
                 metadata_pool: metadata_plan.is_some(),
@@ -276,11 +285,37 @@ impl G18FirmwareMemory {
             }
             job.pool.verify_replacement_rollback(dev, &self.uat, pool_plan.ok_or(EINVAL)?)?;
         }
+        knobs.fastpath_active = diagnostic == 0 && pool_test == 0;
         let replacement = if let Some(plan) = metadata_plan {
             let job = self.application_compute.as_ref().ok_or(EIO)?;
-            (job.pool.shared_compute_plan() != Some(plan)).then_some(plan)
-        } else if pool_test > 1 { pool_plan } else { None };
-        let prepared = self.prepare_application_compute_attempt(dev, vm, command, knobs, 0, replacement)?;
+            if knobs.fastpath_active {
+                match job.pool.shared_compute_plan() {
+                    Some(cur) if cur.covers(&plan) => None,
+                    Some(cur) => Some(cur.union(&plan).unwrap_or(plan)),
+                    None => Some(plan),
+                }
+            } else {
+                (job.pool.shared_compute_plan() != Some(plan)).then_some(plan)
+            }
+        } else if pool_test > 1 {
+            pool_plan
+        } else {
+            None
+        };
+        // A monotonic union replacement asks for a fresh backing where the
+        // command's exact plan would still reuse the retired scratch objects.
+        // If that allocation fails and nothing was published, retry once with
+        // the exact plan rather than refuse a dispatch the base driver admits.
+        let prepared = match self.prepare_application_compute_attempt(dev, vm,
+            command, knobs, 0, replacement) {
+            Err(error) if (error == ENOMEM || error == ENOSPC) && knobs.fastpath_active
+                && replacement.is_some() && replacement != metadata_plan
+                && self.application_compute_unpublished() => {
+                self.prepare_application_compute_attempt(dev, vm, command, knobs, 0,
+                    metadata_plan)?
+            }
+            result => result?,
+        };
         if pool_test != 0 && pool_test < 4 {
             let _ = knob_pool_test::VALUE.compare_exchange(0, pool_test + 1,
                 Ordering::Relaxed, Ordering::Relaxed);
@@ -328,7 +363,13 @@ impl G18FirmwareMemory {
         if let Some(expected) = command.g18_resource_descriptor.as_ref() {
             let expected = crate::g18::uapi::compute_plan::G18ComputePlan::from_descriptor(expected)
                 .ok_or(EINVAL)?;
-            if pool.shared_compute_plan() != Some(expected)
+            let plan_ok = if knobs.fastpath_active && fail_checkpoint == 0 {
+                pool.shared_compute_plan()
+                    .is_some_and(|cur| cur.covers(&expected))
+            } else {
+                pool.shared_compute_plan() == Some(expected)
+            };
+            if !plan_ok
                 || pair != expected.ideal.register_pair.map(u64::from)
                 || knobs.sma_units != expected.sma_units || !knobs.metadata_plan {
                 return Err(EIO);
@@ -369,41 +410,76 @@ impl G18FirmwareMemory {
                 reserved.start, reserved.end, driver_range.start, driver_range.end);
             return Err(EINVAL);
         }
+        let vm_id = vm.id();
+        let driver_preempt_ok = knobs.preempt_mode == 0
+            || job.driver_preempt.as_ref().is_some_and(|dp| {
+                dp.iova() == driver && dp.logical_size == driver_bytes as usize
+            });
+        let reuse_vm_cache = knobs.fastpath_active
+            && fail_checkpoint == 0
+            && replacement.is_none()
+            && job.successful_retirement
+            && job.aliases_vm_id == Some(vm_id)
+            && job.aliases_pool_gen == binding.generation
+            && job.aliases_preempt_mode == knobs.preempt_mode
+            && !job.aliases.is_empty()
+            && driver_preempt_ok;
+
         let guard = vm.retain_t8140_job()?;
-        job.aliases.clear();
-        job.driver_preempt = None;
+        if !reuse_vm_cache {
+            job.aliases.clear();
+            job.driver_preempt = None;
+            job.aliases_vm_id = None;
+            job.aliases_pool_gen = 0;
+        }
         let attempt = (|| {
             if fail_checkpoint == 1 { return Err(ENOMEM); }
             let context = self.compute.bind_process(dev, &self.uat, vm)?;
             if fail_checkpoint == 2 { return Err(ENOMEM); }
-            let mut aliases = pool.compute_application_aliases(dev, &self.uat, vm)?;
-            if fail_checkpoint == 3 { return Err(ENOMEM); }
-            let mut driver_preempt = None;
-            let preempt = if knobs.preempt_mode == 0 {
-                let preempt = job.preempt.iova();
-                job.preempt.with_bytes_mut(|bytes| { bytes.fill(0); Ok(()) })?;
-                let alias = job.preempt.map_alias_at(vm, preempt, mmu::PROT_GPU_SHARED_RW)?;
-                aliases.push(alias, GFP_KERNEL)?;
-                if vm.translate_iova(preempt)? != self.uat.kernel_lower_vm().translate_iova(preempt)? {
-                    return Err(EFAULT);
-                }
-                knobs.preempt_bytes = 0x4000;
-                preempt
+            let (new_aliases, new_driver_preempt, preempt) = if reuse_vm_cache {
+                let preempt = if knobs.preempt_mode == 0 {
+                    let preempt = job.preempt.iova();
+                    job.preempt.with_bytes_mut(|bytes| { bytes.fill(0); Ok(()) })?;
+                    knobs.preempt_bytes = 0x4000;
+                    preempt
+                } else {
+                    let dp = job.driver_preempt.as_mut().ok_or(EIO)?;
+                    dp.with_bytes_mut(|bytes| { bytes.fill(0); Ok(()) })?;
+                    knobs.preempt_bytes = driver_bytes;
+                    dp.iova()
+                };
+                (None, None, preempt)
             } else {
-                // Native keeps this object in the process VM only (0x100_003f_0000,
-                // 48 KiB). The driver arena is refused to userspace binds, and the
-                // range admits exactly one placement: the object plus one guard.
-                let object = MappedObject::new_wc_in_range_with_guards(dev, vm, driver_range,
-                    driver_bytes as usize, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW, 1)?;
-                let preempt = object.iova();
-                driver_preempt = Some(object);
-                if preempt != driver { return Err(EFAULT); }
-                for offset in (0..driver_bytes).step_by(mmu::UAT_PGSZ) {
-                    vm.translate_iova(preempt + offset)?;
-                }
-                if vm.translate_iova(preempt + driver_bytes).is_ok() { return Err(EFAULT); }
-                knobs.preempt_bytes = driver_bytes;
-                preempt
+                let mut aliases = pool.compute_application_aliases(dev, &self.uat, vm)?;
+                if fail_checkpoint == 3 { return Err(ENOMEM); }
+                let mut driver_preempt = None;
+                let preempt = if knobs.preempt_mode == 0 {
+                    let preempt = job.preempt.iova();
+                    job.preempt.with_bytes_mut(|bytes| { bytes.fill(0); Ok(()) })?;
+                    let alias = job.preempt.map_alias_at(vm, preempt, mmu::PROT_GPU_SHARED_RW)?;
+                    aliases.push(alias, GFP_KERNEL)?;
+                    if vm.translate_iova(preempt)? != self.uat.kernel_lower_vm().translate_iova(preempt)? {
+                        return Err(EFAULT);
+                    }
+                    knobs.preempt_bytes = 0x4000;
+                    preempt
+                } else {
+                    // Native keeps this object in the process VM only (0x100_003f_0000,
+                    // 48 KiB). The driver arena is refused to userspace binds, and the
+                    // range admits exactly one placement: the object plus one guard.
+                    let object = MappedObject::new_wc_in_range_with_guards(dev, vm, driver_range,
+                        driver_bytes as usize, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW, 1)?;
+                    let preempt = object.iova();
+                    driver_preempt = Some(object);
+                    if preempt != driver { return Err(EFAULT); }
+                    for offset in (0..driver_bytes).step_by(mmu::UAT_PGSZ) {
+                        vm.translate_iova(preempt + offset)?;
+                    }
+                    if vm.translate_iova(preempt + driver_bytes).is_ok() { return Err(EFAULT); }
+                    knobs.preempt_bytes = driver_bytes;
+                    preempt
+                };
+                (Some(aliases), driver_preempt, preempt)
             };
             knobs.preempt = preempt;
             if fail_checkpoint == 4 { return Err(ENOMEM); }
@@ -416,7 +492,7 @@ impl G18FirmwareMemory {
                 ..Default::default()
             };
             // G18 preemption pointers are +0x1b80..+0x1b98 (native gallery),
-            // not the M5 +0x1480 layout. These are fresh driver-owned zero pages.
+            // not the M5 +0x1480 layout. These are fresh/re-zeroed driver-owned pages.
             let registers = G18ComputeRegisterInputs {
                 program: [preempt, command.control_stream_base, preempt + 0x1b80,
                     preempt + 0x1b88, preempt + 0x1b90, preempt + 0x1b98],
@@ -429,20 +505,31 @@ impl G18FirmwareMemory {
                 ..Default::default()
             };
             let prepared = self.compute.prepare(self.scheduler.binding(0)?, &inputs, &registers)?;
-            Ok((prepared, aliases, driver_preempt, knobs))
+            Ok((prepared, new_aliases, new_driver_preempt, knobs))
         })();
-        let (prepared, aliases, driver_preempt, knobs) = match attempt {
+        let (prepared, new_aliases, new_driver_preempt, knobs) = match attempt {
             Ok(value) => value,
             Err(error) => {
                 // The local VM guard outlives process/alias cleanup. A cleanup
                 // failure remains fatal; it is never called a clean rollback.
+                if reuse_vm_cache {
+                    job.aliases.clear();
+                    job.driver_preempt = None;
+                    job.aliases_vm_id = None;
+                    job.aliases_pool_gen = 0;
+                }
                 self.compute.abort_unpublished_process()?;
                 return Err(error);
             }
         };
         job.guard = Some(guard);
-        job.aliases = aliases;
-        job.driver_preempt = driver_preempt;
+        if let Some(aliases) = new_aliases {
+            job.aliases = aliases;
+            job.driver_preempt = new_driver_preempt;
+            job.aliases_vm_id = Some(vm_id);
+            job.aliases_pool_gen = binding.generation;
+            job.aliases_preempt_mode = knobs.preempt_mode;
+        }
         job.retired = false;
         job.generation = generation;
         if command.g18_resource_descriptor.is_some() { job.metadata_pool = true; }
@@ -457,11 +544,13 @@ impl G18FirmwareMemory {
 
     /// Whether the compute owner is as the last retirement left it, with no
     /// process, command or context published: a failed preparation that
-    /// leaves this true changed nothing the firmware uses. Before the owner
-    /// exists, its scheduler record must not be armed yet.
+    /// leaves this true changed nothing the firmware uses. A retired job's
+    /// retained aliases and preempt object are kernel-owned reuse state, not
+    /// a publication — same as `ApplicationJob::unpublished()` for render.
+    /// Before the owner exists, its scheduler record must not be armed yet.
     pub(crate) fn application_compute_unpublished(&self) -> bool {
         self.compute.unpublished_idle() && match self.application_compute.as_ref() {
-            Some(job) => job.retired && job.guard.is_none() && job.aliases.is_empty()
+            Some(job) => job.retired && job.guard.is_none()
                 && job.previous_pool.is_none() && job.previous_binding.is_none(),
             None => self.scheduler.binding(0).is_err(),
         }
@@ -522,13 +611,19 @@ impl G18FirmwareMemory {
         self.compute.retire_recovered()?;
         job.successful_retirement = false;
         job.retired = true;
+        job.aliases.clear();
+        job.driver_preempt = None;
+        job.aliases_vm_id = None;
+        job.aliases_pool_gen = 0;
         job.guard = None;
         Ok(())
     }
 
     pub(crate) fn quarantine_application_compute(&mut self) {
-        if let Some(job) = &self.application_compute {
+        if let Some(job) = &mut self.application_compute {
             if let Some(guard) = &job.guard { guard.quarantine(); }
+            job.aliases_vm_id = None;
+            job.aliases_pool_gen = 0;
         }
     }
 }

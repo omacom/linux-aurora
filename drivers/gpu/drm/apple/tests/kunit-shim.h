@@ -27,6 +27,18 @@ struct drm_plane_state {
 };
 struct drm_crtc_state { bool active; };
 
+static inline unsigned long int_sqrt(unsigned long value)
+{
+	unsigned long root = value;
+	unsigned long next = root / 2 + 1;
+
+	while (next < root) {
+		root = next;
+		next = (root + value / root) / 2;
+	}
+	return root;
+}
+
 struct kunit { int fail; };
 struct kunit_case { void (*run)(struct kunit *test); const char *name; };
 struct kunit_suite { const char *name; struct kunit_case *test_cases; };
@@ -39,6 +51,7 @@ struct kunit_suite { const char *name; struct kunit_case *test_cases; };
 	}								\
 } while (0)
 #define KUNIT_ASSERT_EQ(t, a, b) KUNIT_EXPECT_EQ(t, a, b)
+#define KUNIT_EXPECT_PTR_EQ(t, a, b) KUNIT_EXPECT_EQ(t, (uintptr_t)(a), (uintptr_t)(b))
 #define KUNIT_EXPECT_TRUE(t, a) KUNIT_EXPECT_EQ(t, !!(a), 1)
 #define KUNIT_EXPECT_FALSE(t, a) KUNIT_EXPECT_EQ(t, !!(a), 0)
 #define KUNIT_SHIM_MAIN(s) int main(void)				\

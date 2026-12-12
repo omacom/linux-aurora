@@ -75,6 +75,13 @@ struct nvkm_fifo {
 		u32 chan_msec;
 	} timeout;
 
+	/* Host copy of PFIFO_INTR_EN (0x002140, GF100-TU10x), protected by
+	 * lock.  The register is only ever written by the host, so keeping a
+	 * copy saves a read-back on every interrupt and on every non-stall
+	 * event allow/block.
+	 */
+	u32 intr_en;
+
 	struct {
 		struct nvkm_memory *mem;
 		struct nvkm_vma *bar1;
@@ -92,6 +99,7 @@ void nvkm_fifo_fault(struct nvkm_fifo *, struct nvkm_fault_data *);
 void nvkm_fifo_pause(struct nvkm_fifo *, unsigned long *);
 void nvkm_fifo_start(struct nvkm_fifo *, unsigned long *);
 bool nvkm_fifo_ctxsw_in_progress(struct nvkm_engine *);
+bool nvkm_fifo_idle(struct nvkm_fifo *fifo);
 
 int nv04_fifo_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_fifo **);
 int nv10_fifo_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_fifo **);

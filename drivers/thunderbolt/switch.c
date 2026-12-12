@@ -16,6 +16,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/string_helpers.h>
 
 #include "tb.h"
@@ -1835,14 +1836,46 @@ static int disapprove_switch(struct device *dev, void *not_used)
 	return 0;
 }
 
+/* Whether withdrawing @sw's authorization lets the host act first (see below). */
+static bool tb_switch_disapprove_hooked(struct tb_switch *sw, unsigned int val)
+{
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+
+	return !val && tb_route(sw) && ops && ops->pci_tunnel_disapprove_begin;
+}
+
 static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 {
+	const struct tb_nhi_ops *ops = sw->tb->nhi->ops;
+	bool hooked = tb_switch_disapprove_hooked(sw, val), begun = false;
 	char envp_string[13];
-	int ret = -EINVAL;
+	int ret = -EINVAL, err;
 	char *envp[] = { envp_string, NULL };
 
-	if (!mutex_trylock(&sw->tb->lock))
+	/*
+	 * Withdrawing the authorization takes the router's PCIe tunnel down.
+	 * Let the host drop what it enumerated behind it first, while the
+	 * tunnel is still up, and without tb->lock: that runs PCI function
+	 * drivers' remove callbacks. authorized_store() has left the
+	 * attribute's active protection, so the router's removal under tb->lock
+	 * does not wait for this: take tb->lock without trylock, and check that
+	 * the router is still there. Both a hotplug and the domain's stop
+	 * unregister it under tb->lock.
+	 */
+	if (hooked) {
+		begun = ops->pci_tunnel_disapprove_begin(sw->tb->nhi, sw);
+		err = mutex_lock_interruptible(&sw->tb->lock);
+		if (err) {
+			ret = err;
+			goto end;
+		}
+		if (sw->is_unplugged || !device_is_registered(&sw->dev)) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+	} else if (!mutex_trylock(&sw->tb->lock)) {
 		return restart_syscall();
+	}
 
 	if (!!sw->authorized == !!val)
 		goto unlock;
@@ -1886,6 +1919,9 @@ static int tb_switch_set_authorized(struct tb_switch *sw, unsigned int val)
 
 unlock:
 	mutex_unlock(&sw->tb->lock);
+end:
+	if (begun)
+		ops->pci_tunnel_disapprove_end(sw->tb->nhi, sw);
 	return ret;
 }
 
@@ -1894,6 +1930,8 @@ static ssize_t authorized_store(struct device *dev,
 				const char *buf, size_t count)
 {
 	struct tb_switch *sw = tb_to_switch(dev);
+	struct kernfs_node *kn = NULL;
+	struct tb *tb = NULL;
 	unsigned int val;
 	ssize_t ret;
 
@@ -1903,11 +1941,35 @@ static ssize_t authorized_store(struct device *dev,
 	if (val > 2)
 		return -EINVAL;
 
+	/*
+	 * The router's removal runs under tb->lock and waits for this store
+	 * to return. A host that drops its PCI functions before a
+	 * deauthorization waits for their drivers here, and those can wait for
+	 * tb->lock (a network driver takes rtnl_mutex, which thunderbolt_net
+	 * holds while it takes tb->lock): leave the active protection, as
+	 * sdev_store_delete() does. That keeps the router's struct only: hold
+	 * the domain too, which the NHI's removal waits for, so that tb->lock,
+	 * the NHI and its ops stay until this returns.
+	 */
+	if (tb_switch_disapprove_hooked(sw, val)) {
+		tb = tb_domain_get(sw->tb);
+		kn = sysfs_break_active_protection(&dev->kobj, &attr->attr);
+		if (!kn) {
+			tb_domain_put(tb);
+			return -ENODEV;
+		}
+	}
+
 	pm_runtime_get_sync(&sw->dev);
 	ret = tb_switch_set_authorized(sw, val);
 	pm_runtime_mark_last_busy(&sw->dev);
 	pm_runtime_put_autosuspend(&sw->dev);
 
+	if (kn) {
+		/* The last put may release the domain: not under kn->active. */
+		tb_domain_put(tb);
+		sysfs_unbreak_active_protection(kn);
+	}
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(authorized);
@@ -3819,8 +3881,7 @@ static int tb_switch_sleep_cio_frames(struct tb_switch *sw)
 	ret = usb4_switch_set_sleep(sw);
 	tb_cio_test_dock.ready = ktime_get();
 	tb_cio_test_dock.ret = ret;
-	if (!ret && (of_machine_is_compatible("apple,j714s") ||
-		     of_machine_is_compatible("apple,j716c")))
+	if (!ret && apple_t6050_sleep_described())
 		msleep(TB_CIO_MACOS_HOST_AFTER_DOCK_MS);
 	return ret;
 }
@@ -4102,8 +4163,7 @@ int tb_switch_cio_pm_roles(struct tb_switch *sw)
 
 	if (!parent || tb_route(parent) || !(parent->quirks & QUIRK_NO_CLX) ||
 	    !(sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) || !tb_switch_is_usb4(parent) ||
-	    !tb_switch_is_usb4(sw) || !(of_machine_is_compatible("apple,j714s") ||
-					of_machine_is_compatible("apple,j716c")))
+	    !tb_switch_is_usb4(sw) || !apple_t6050_sleep_described())
 		return 0;
 	/* TEST (sv6u3) */
 	tb_cio_test_roles_words(sw, &tb_cio_test_roles.down_was, &tb_cio_test_roles.up_was);
@@ -4141,8 +4201,7 @@ int tb_switch_suspend_cio(struct tb_switch *sw)
 	if (ret)
 		return ret;
 	if ((sw->tb->nhi->quirks & QUIRK_CIO_MACOS_FRAMES) && tb_switch_is_usb4(sw) &&
-	    !tb_route(sw) && (of_machine_is_compatible("apple,j714s") ||
-			      of_machine_is_compatible("apple,j716c"))) {
+	    !tb_route(sw) && apple_t6050_sleep_described()) {
 		ret = tb_switch_cio_macos_host_state(sw);
 		tb_cio_test_host.ret = ret;	/* TEST */
 		if (ret)

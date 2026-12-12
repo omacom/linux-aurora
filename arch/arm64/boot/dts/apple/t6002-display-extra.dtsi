@@ -54,6 +54,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <11 12>;
 		power-domains = <&ps_dispext2_cpu0>;
 		resets = <&ps_dispext2_cpu0>;
 		apple,dcp-index = <3>;
@@ -118,6 +119,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <13 14>;
 		power-domains = <&ps_dispext3_cpu0>;
 		resets = <&ps_dispext3_cpu0>;
 		apple,dcp-index = <4>;
@@ -184,6 +186,7 @@
 		mboxes = <&dcpext6_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext6_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <0x10b 0x10c>;
 		power-domains = <&ps_dispext2_cpu0_die1>;
 		resets = <&ps_dispext2_cpu0_die1>;
 		apple,dcp-index = <3>;
@@ -248,6 +251,7 @@
 		mboxes = <&dcpext7_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext7_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <0x10d 0x10e>;
 		power-domains = <&ps_dispext3_cpu0_die1>;
 		resets = <&ps_dispext3_cpu0_die1>;
 		apple,dcp-index = <4>;

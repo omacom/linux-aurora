@@ -12,6 +12,28 @@ config APPLE_J613_DISPLAY_SYNC
 	  Built-in arbitration between the J613 display handoff and USB PD.
 	  State survives an absent, failed or later-loaded display module.
 
+config APPLE_PANEL_NOTCH
+	bool
+	default DRM_APPLE != n
+	help
+	  Built-in record of the notch geometry the built-in panel scans
+	  out. The display driver publishes it; drivers whose coordinates
+	  span the whole panel, such as the touch screen, map onto the
+	  picture with it. Without a publisher it reads as the whole panel.
+
+config APPLE_PANEL_NOTCH_KUNIT_TEST
+	tristate "KUnit tests for the Apple panel notch geometry" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	select APPLE_PANEL_NOTCH
+	default KUNIT_ALL_TESTS
+	help
+	  Pack and unpack the panel notch record, and map a touch axis
+	  that spans the whole panel onto the picture below a hidden notch:
+	  the band is dropped, the edges stay the axis's edges. The tests
+	  touch no hardware.
+
+	  If unsure, say N.
+
 config APPLE_DBGVIEW
 	tristate "Apple SoC read-only debug register views"
 	depends on ARCH_APPLE || COMPILE_TEST
@@ -159,8 +181,12 @@ config APPLE_SOC_SLEEP
 	  /chosen/aurora,s2r-mailbox.
 
 	  Only SoCs whose sleep has been measured and tested are supported,
-	  each by its match data: today T8140, T8132, T6050 and T8103. On every other
+	  each by its match data: today T8140, T8132, T6030, T6050 and T8103. On every other
 	  SoC the driver doesn't bind, and s2idle stays the only system sleep.
+
+	  T8112 (M2) and T6020 (M2 Pro) have untested profiles: deep sleep is
+	  offered there only with apple_sleep.deep=1, and a sleep is a dry run
+	  that refuses before the commit unless apple_sleep.untested_commit=1.
 
 	  T6041 (M4 Max) has a driver of its own, t6041-sleep, which binds
 	  to an "apple,t6041-sleep" node and uses this driver's coprocessor
@@ -315,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 
@@ -323,6 +361,25 @@ config APPLE_SEP_HDCP_INTERFACE
 	help
 	  The kernel interface through which the display driver runs HDCP 2.2
 	  authentication on the SEP. Selected by the SEP driver.
+
+config APPLE_TOUCHID_BUSY
+	bool
+	help
+	  Whether the Touch ID sensor is reading, shared by the SEP driver and
+	  the SMC input driver so that a power key press during a Touch ID
+	  match (the sensor is the power key on MacBooks) does not lock,
+	  suspend or power off the system. Selected by the SEP driver.
+
+config APPLE_TOUCHID_BUSY_KUNIT_TEST
+	bool "KUnit tests for the Touch ID busy window" if !KUNIT_ALL_TESTS
+	depends on APPLE_TOUCHID_BUSY && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the window in which a power key press is ignored:
+	  received while a Touch ID capture runs or within a second after it
+	  ends, never received before it started. They check the arithmetic only,
+	  touch no global state and need no Apple hardware, so they are safe
+	  to run at any time.
 
 config APPLE_SEP
 	tristate "Apple SEP (Secure Enclave Processor)"
@@ -345,6 +402,7 @@ config APPLE_SEP
 	select CRYPTO_ECDH
 	select APPLE_SEP_FV_INTERFACE
 	select APPLE_SEP_HDCP_INTERFACE
+	select APPLE_TOUCHID_BUSY
 	select RUST_FW_LOADER_ABSTRACTIONS
 	help
 	  Driver for the Apple SEP (Secure Enclave Processor) on Apple silicon.
@@ -459,7 +517,7 @@ config APPLE_CLPC
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on (APPLE_PMC || !APPLE_PMC) && CPU_FREQ
 	depends on MFD_MACSMC || !MFD_MACSMC
-	select ACPI_PLATFORM_PROFILE if ACPI
+	select ACPI_PLATFORM_PROFILE
 	default ARCH_APPLE
 	help
 	  Raises the DRAM controller and SoC fabric performance floors of the
@@ -469,9 +527,23 @@ config APPLE_CLPC
 
 	  Say 'y' or 'm' here if you have an Apple SoC.
 
+config APPLE_AURA_HIBERNATE
+	def_bool y
+	depends on ARCH_APPLE && HIBERNATION && OF_EARLY_FLATTREE
+	help
+	  Under aura, the boot loader and the firmware keep memory alive
+	  below Linux's allocations, and on Apple M4 Pro boots the boot
+	  firmware places it at a different address every time. With
+	  aura's fixed layout (/chosen/aura,hibernate-layout) this keeps
+	  every reserved range out of the hibernation image; without it,
+	  hibernation and resume are refused instead of overwriting the
+	  running boot loader. The refusal is part of the hibernation
+	  support of these machines, so the option cannot be turned off.
+
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
-	depends on ARCH_APPLE && OF_DYNAMIC && OF_OVERLAY
+	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
+	depends on OF_DYNAMIC && OF_OVERLAY
 	default ARCH_APPLE
 	help
 	  The T6030 device tree keeps the internal display nodes disabled so
@@ -481,8 +553,9 @@ config APPLE_DISPLAY_GATE
 	  handoff as validated, and adds the power management processor
 	  from a built-in overlay, with the values the boot loader passes
 	  for this Mac (or, on a J516S whose boot loader passes none,
-	  built-in ones). Without them it does nothing.
-	  apple_t6030_display.enable=0 keeps the boot framebuffer.
+	  built-in ones). Without them it does nothing. There is no
+	  command-line switch: a boot loader that does not hand the display
+	  over, or nomodeset, keeps the boot framebuffer.
 
 	  The same gate serves T8122 (M3) device trees with
 	  apple,t8122-handoff. There it adds no overlay: it completes the PMP,
@@ -493,14 +566,13 @@ config APPLE_DISPLAY_GATE
 	  nomodeset.
 
 	  It also serves T6031 (M3 Max) device trees with apple,t6031-handoff,
-	  in the same way and only with the PMP values the boot loader passes.
-	  There the native display is on by default on the J516C, unless
-	  apple_t6031_display.enable=0; the other T6031 boards need
-	  apple_t6031_display.enable=1 on the kernel command line. The T6031
-	  GPU driver starts its firmware only after this native display is
-	  up, so apple_t6031_display.enable=0, or a native display that does
-	  not come up, also keeps the GPU off for that boot. It is not a
-	  display-only switch.
+	  in the same way and only with the PMP values the boot loader passes,
+	  on every T6031 board whose boot loader marks the handoff. There is
+	  no command-line switch: a boot loader that does not hand the display
+	  over leaves the display on the boot framebuffer. The T6031 GPU
+	  driver starts its firmware only after this native display is up, so
+	  a native display that is not handed over or does not come up also
+	  keeps the GPU off for that boot.
 
 	  On T6041 (M4 Pro) device trees it enables the internal display nodes
 	  only when the boot loader has handed the running display coprocessor
@@ -541,18 +613,44 @@ config APPLE_DISPLAY_GATE_KUNIT_TEST
 	default KUNIT_ALL_TESTS
 	help
 	  Runs the display gate on test device trees with the T6030, T6031
-	  and T8122 display nodes, without Apple hardware. On T6031: on by
-	  default only on the default board (the J516C), otherwise only with
-	  apple_t6031_display.enable=1, off with apple_t6031_display.enable=0,
-	  only with the boot loader's handoff marker and this Mac's PMP values,
-	  and with nothing changed when a check fails. On T6030: on by default, as
-	  before, whatever the T6031 option says. On T8122: on by default,
-	  and nothing changed when the handoff or the device tree's own PMP
-	  topology does not check out. On T6041: a power management processor
+	  and T8122 display nodes, without Apple hardware. On T6031: on with
+	  the boot loader's handoff marker and this Mac's PMP values on any
+	  board, whatever the T6030 and T8122 options say, and with nothing
+	  changed when a check fails. On T6030: on by default. On T8122: on
+	  by default, and nothing changed when the handoff or the device
+	  tree's own PMP topology does not check out. On T6041: a power management processor
 	  that binds late still powers the external displays up. On the
 	  J616c: each external display chain is enabled without a PMP once
 	  its processor has firmware memory, and the display subsystem's
-	  status is never written.
+	  status is never written. On T8132: keep the scanout DARTs of just the
+	  admitted HDMI, Type-C and internal display pipes.
+
+config APPLE_ADT_SYSFS
+	tristate "Export the Apple Device Tree read-only under /sys/firmware/apple/adt"
+	depends on OF && SYSFS
+	default y if ARCH_APPLE
+	help
+	  aura/m1n1 preserves the original Apple Device Tree (ADT) in a
+	  /reserved-memory node labelled "adt" (compatible = "phram").
+	  This driver maps that region directly and exposes it read-only to
+	  root at /sys/firmware/apple/adt without depending on the writable
+	  phram MTD driver (which is a loadable module and is blocked under
+	  kernel lockdown). It first zeroes /chosen/random-seed, which the
+	  boot loader used to seed the kernel RNG and KASLR, and skips the
+	  export if the tree is malformed before /chosen.
+
+config APPLE_ADT_SYSFS_KUNIT_TEST
+	tristate "KUnit tests for the Apple ADT sysfs export" if !KUNIT_ALL_TESTS
+	depends on KUNIT && APPLE_ADT_SYSFS
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the Apple ADT sysfs export, run on ADTs built in
+	  memory: the size and root header checks, reads through a root-only
+	  read-only binary attribute, and that /chosen/random-seed is zeroed
+	  while every other byte stays the same, with truncated or too-deep
+	  trees refused. Touches no hardware.
+
+	  If unsure, say N.
 
 config APPLE_AURORA_BOOT_SECURITY
 	tristate "Report how the boot chain verified this boot"
@@ -583,10 +681,32 @@ config APPLE_AURORA_BOOT_SECURITY_LOCKDOWN
 	  locked down by this option; lockdown= on the command line still
 	  applies.
 
+config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
+	tristate "KUnit tests for the Aurora boot security record" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURORA_BOOT_SECURITY=y && KUNIT && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Build boot records in the live device tree and check what the
+	  driver decides from them: which Stage 1 measurement makes the
+	  chain enforced, when a claimed "verified" state is demoted, which
+	  records are ignored, and what every file in
+	  /sys/firmware/aurora/boot_security/ shows for absent, empty,
+	  unterminated, short, long and oversized properties. The built-in
+	  init suite adds and removes a test /chosen/aurora,boot-security
+	  and skips when APPLE_AURORA_BOOT_SECURITY_LOCKDOWN is set. Both
+	  suites skip while the boot-security state is in use. The IMA
+	  submission case skips when IMA is enabled. No hardware is touched.
+
+	  The suites need the driver built in: a modular driver without a
+	  boot record does not load, and with one its state is in use.
+
+	  If unsure, say N.
+
 endmenu
 
 endif
 
+# Kept: configs that still set APPLE_T8140_SLEEP=y keep APPLE_SOC_SLEEP after olddefconfig.
 config APPLE_T8140_SLEEP
 	bool
 	transitional

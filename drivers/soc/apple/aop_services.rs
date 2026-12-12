@@ -12,7 +12,10 @@ use kernel::{prelude::*, soc::apple::aop::EPICService};
 
 /// The announced names of the services that get a device, and the device's
 /// name. Each device name appears once.
-const DEVICES: [(&[u8], &CStr); 7] = [
+///
+/// The voice trigger's device has no device-tree node: its driver binds by
+/// name, on every Mac whose firmware announces the service.
+const DEVICES: [(&[u8], &CStr); 8] = [
     (b"aop-audio", c"audio"),
     (b"las", c"las"),
     (b"als", c"als"),
@@ -20,6 +23,7 @@ const DEVICES: [(&[u8], &CStr); 7] = [
     (b"gyro", c"gyro"),
     (b"devmotion6", c"devmotion6"),
     (b"als-temp", c"als-temp"),
+    (b"aop-voicetrigger", c"aop_voicetrigger"),
 ];
 
 /// The services that have a device, registered or queued for registration,
@@ -57,6 +61,15 @@ impl Claims {
         Ok(Some(DEVICES[index].1))
     }
 
+    /// The service announced as `name`, if it has a device.
+    pub(super) fn service(&self, name: &[u8]) -> Option<EPICService> {
+        let index = DEVICES.iter().position(|&(known, _)| known == name)?;
+        self.0
+            .iter()
+            .find(|&&(_, claimed_index)| claimed_index == index)
+            .map(|&(service, _)| service)
+    }
+
     /// Gives up the claim of a service whose device could not be registered,
     /// so that the next announcement of the service tries again.
     pub(super) fn release(&mut self, service: EPICService) {
@@ -78,6 +91,18 @@ mod tests {
         assert_eq!(claims.claim(svc(0x21, 1), b"aop-audio")?, Some(c"audio"));
         assert_eq!(claims.claim(svc(0x23, 1), b"als")?, Some(c"als"));
         assert_eq!(claims.claim(svc(0x23, 2), b"als-temp")?, Some(c"als-temp"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_with_a_device_is_found_by_name() -> Result {
+        let mut claims = Claims::new()?;
+        assert!(claims.service(b"aop-audio").is_none());
+        assert_eq!(claims.claim(svc(0x27, 15), b"aop-audio")?, Some(c"audio"));
+        assert!(claims.service(b"aop-audio") == Some(svc(0x27, 15)));
+        assert!(claims.service(b"misc").is_none());
+        claims.release(svc(0x27, 15));
+        assert!(claims.service(b"aop-audio").is_none());
         Ok(())
     }
 

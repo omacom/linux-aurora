@@ -267,9 +267,23 @@ gk104_engn_chsw(struct nvkm_engn *engn)
 	return false;
 }
 
+bool
+gk104_engn_idle(struct nvkm_engn *engn)
+{
+	u32 stat = nvkm_rd32(engn->runl->fifo->engine.subdev.device,
+			     0x002640 + (engn->id * 0x08));
+
+	/*
+	 * ENGINE_BUSY (31) | FAULTED (30) | ENG_RELOAD (29) |
+	 * CTXSW_IN_PROGRESS (15); resident idle CTX_STATUS_VALID (13) is OK.
+	 */
+	return stat != 0xffffffffU && !(stat & 0xe0008000U);
+}
+
 const struct nvkm_engn_func
 gk104_engn = {
 	.chsw = gk104_engn_chsw,
+	.idle = gk104_engn_idle,
 	.cxid = gk104_engn_cxid,
 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
@@ -280,6 +294,7 @@ gk104_engn = {
 const struct nvkm_engn_func
 gk104_engn_ce = {
 	.chsw = gk104_engn_chsw,
+	.idle = gk104_engn_idle,
 	.cxid = gk104_engn_cxid,
 	.mmu_fault_trigger = gf100_engn_mmu_fault_trigger,
 	.mmu_fault_triggered = gf100_engn_mmu_fault_triggered,
@@ -291,6 +306,43 @@ gk104_runq_idle(struct nvkm_runq *runq)
 	struct nvkm_device *device = runq->fifo->engine.subdev.device;
 
 	return !(nvkm_rd32(device, 0x003080 + (runq->id * 4)) & 0x0000e000);
+}
+
+bool
+gk104_runq_busy(struct nvkm_runq *runq)
+{
+	struct nvkm_device *device = runq->fifo->engine.subdev.device;
+	u32 stat = nvkm_rd32(device, 0x003080 + (runq->id * 4));
+	u32 pbdma;
+
+	if (stat == 0xffffffffU)
+		return true;
+
+	/*
+	 * Per NVIDIA open-gpu-doc (dev_fifo.ref.txt / dev_pbdma.ref.txt):
+	 * NV_PFIFO_PBDMA_STATUS(i) (0x003080 + i * 4) bits 15:13 = CHAN_STATUS:
+	 *   0 = INVALID (no channel bound)
+	 *   1 = VALID   (resident channel; remains set while idle)
+	 *   5/6/7 = CHSW_LOAD / CHSW_SAVE / CHSW_SWITCH (bit 15 set)
+	 * Unlike gk104_runq_idle() (used after preempt to wait for INVALID),
+	 * a live idle GPU keeps kernel/client channels resident (VALID).
+	 * When VALID, read NV_PPBDMA_STATUS(i) (0x040100 + i * 0x2000:
+	 * GPF[3:0], GPP[7:4], PBP[11:8], MP[15:12], SEM[19:16], PBDMA[31:28]):
+	 *   0 = EMPTY, 1 = SUSPENDED (idle/scheduler-suspended; live idle
+	 *   GP104 reads 0x10011111), 2 = BLOCKED, 8 = BUSY.
+	 * Check every 4-bit nibble (0xeeeeeeeeU) so any non-EMPTY/non-SUSPENDED
+	 * stage (including SEM[19:16] and bits 27:20) or 0xffffffffU blocks
+	 * idle park.
+	 */
+	if (stat & 0x00008000U)
+		return true;
+	if (!(stat & 0x00006000U))
+		return false;
+	if ((stat & 0x0000e000U) != 0x00002000U)
+		return true;
+
+	pbdma = nvkm_rd32(device, 0x040100 + (runq->id * 0x2000));
+	return pbdma == 0xffffffffU || (pbdma & 0xeeeeeeeeU) != 0U;
 }
 
 static const struct nvkm_bitfield
@@ -398,6 +450,7 @@ gk104_runq = {
 	.intr = gk104_runq_intr,
 	.intr_0_names = gk104_runq_intr_0_names,
 	.idle = gk104_runq_idle,
+	.busy = gk104_runq_busy,
 };
 
 void
@@ -654,7 +707,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	struct nvkm_fifo *fifo = container_of(inth, typeof(*fifo), engine.subdev.inth);
 	struct nvkm_subdev *subdev = &fifo->engine.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 mask = nvkm_rd32(device, 0x002140);
+	u32 mask = READ_ONCE(fifo->intr_en);
 	u32 stat = nvkm_rd32(device, 0x002100) & mask;
 
 	if (stat & 0x00000001) {
@@ -723,7 +776,7 @@ gk104_fifo_intr(struct nvkm_inth *inth)
 	if (stat) {
 		nvkm_error(subdev, "INTR %08x\n", stat);
 		spin_lock(&fifo->lock);
-		nvkm_mask(device, 0x002140, stat, 0x00000000);
+		gf100_fifo_intr_en_mask(fifo, stat, 0x00000000);
 		spin_unlock(&fifo->lock);
 		nvkm_wr32(device, 0x002100, stat);
 	}
@@ -749,7 +802,7 @@ gk104_fifo_init(struct nvkm_fifo *fifo)
 		nvkm_wr32(device, 0x002254, 0x10000000 | fifo->userd.bar1->addr >> 12);
 
 	nvkm_wr32(device, 0x002100, 0xffffffff);
-	nvkm_wr32(device, 0x002140, 0x7fffffff);
+	gf100_fifo_intr_en_init(fifo, 0x7fffffff);
 }
 
 int
@@ -798,6 +851,15 @@ gk104_fifo_runl_ctor(struct nvkm_fifo *fifo)
 	return 0;
 }
 
+bool
+gk104_fifo_sched_idle(struct nvkm_fifo *fifo)
+{
+	u32 stat = nvkm_rd32(fifo->engine.subdev.device, 0x00263c);
+
+	/* NV_PFIFO_SCHED_STATUS: CHSW (bit 1) | RUNLIST_FETCH (bit 2). */
+	return stat != 0xffffffffU && !(stat & (BIT(1) | BIT(2)));
+}
+
 int
 gk104_fifo_chid_nr(struct nvkm_fifo *fifo)
 {
@@ -812,6 +874,7 @@ gk104_fifo = {
 	.runl_ctor = gk104_fifo_runl_ctor,
 	.init = gk104_fifo_init,
 	.init_pbdmas = gk104_fifo_init_pbdmas,
+	.sched_idle = gk104_fifo_sched_idle,
 	.intr = gk104_fifo_intr,
 	.intr_mmu_fault_unit = gf100_fifo_intr_mmu_fault_unit,
 	.intr_ctxsw_timeout = gf100_fifo_intr_ctxsw_timeout,

@@ -19,7 +19,7 @@ const INITDATA_ADDRESS_PREFIX: u64 = 0xffff_f000_0000_0000;
 /// `AGXArmFirmware::powerTransitionEnd(AGFIFirmwareRole, bool)` closes the GPU
 /// power-on transition by sending this note to EACH firmware role.
 ///
-/// KEXT_PROVEN, 25G83 @0xfffffe00088936a4. Both send sites are identical:
+/// KEXT_PROVEN, 25G83. Both send sites are identical:
 ///
 ///     ldr   x0, [x19, #6616]  /  [x19, #6672]   ; the two role objects
 ///     ldr   x8, [obj + 0x8a8]                   ; sendAsyncNoteToFirmware

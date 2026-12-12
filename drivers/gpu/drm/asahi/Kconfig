@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0
 
+# The Rust DRM scheduler bindings are part of the built-in kernel crate,
+# so DRM_SCHED must be built in, not modular like DRM_ASAHI.
 config RUST_DRM_SCHED
 	bool
 	select DRM_SCHED
-
-config RUST_DRM_GPUVM
-	bool
-	select DRM_GPUVM
 
 config DRM_ASAHI
 	tristate "Aurora (DRM support for Apple AGX GPUs)"
@@ -43,7 +41,8 @@ config DRM_ASAHI_G16
 	  leaves the firmware loaded and publishes its handoff. A native
 	  display, if handed over, starts before the GPU. T8132 also
 	  retains its PMP supplier. The firmware session is retained until
-	  reboot and stays running across suspend-to-idle.
+	  reboot and stays running across suspend-to-idle. The M3 Max
+	  (T6031) GPU is checked on 26B123 and not started yet.
 	  A rendering VM pins about 0.7 GiB. An aborted receipt disables
 	  that command class until reboot.
 
@@ -51,6 +50,8 @@ config DRM_ASAHI_G18
 	bool "Apple M6 (G18G, T8152) support (experimental)"
 	depends on DRM_ASAHI && ARM64
 	depends on APPLE_CLPC=y || APPLE_CLPC=DRM_ASAHI || APPLE_CLPC=n
+	depends on CPU_FREQ
+	select RUST_FW_LOADER_ABSTRACTIONS
 	select WANT_DEV_COREDUMP
 	help
 	  Backend for the Mac mini M6 (J873) GPU and its 26A428 firmware.
@@ -87,7 +88,7 @@ config DRM_ASAHI_UAT_ADOPTION
 	  T8122 runtime (g15/uat.rs, g15/regs.rs).
 
 config DRM_ASAHI_M3_T8122
-	bool "M3 MacBook Air GPU runtime (T8122, 14.8.3 firmware)"
+	bool "M3 MacBook Air GPU runtime (T8122, 14.8.3 / 26.6.2 firmware)"
 	depends on DRM_ASAHI
 	# The runtime adopts the firmware's UAT as the G15 backend does, without
 	# needing that backend: M3 Pro/Max keep their own setting.
@@ -99,24 +100,28 @@ config DRM_ASAHI_M3_T8122
 	default n
 	help
 	  Build the M3 runtime that starts the GPU of the M3 MacBook Air
-	  (J613, J615) on the 14.8.3 GPU firmware the boot loader leaves
-	  loaded. On the listed Air boards it starts after the boot loader
-	  handed the GPU over and resource/firmware identity checks pass.
-	  asahi.t8122_start=0 keeps startup disabled for recovery. Unknown
-	  boards and firmware do not gain automatic admission. Other GPUs
-	  are not affected.
+	  (J613, J615) on legacy 14.8.3 or J613 26.6.2 GPU firmware left
+	  loaded by the boot loader. On firmware 27.2 (26B123), T8122 runs
+	  on the shared G16 backend instead and does not require this
+	  option. aurora.t8122_start=0 keeps startup disabled for recovery.
+	  Unknown boards and firmware do not gain automatic admission.
+	  Other GPUs are not affected.
 
 config DRM_ASAHI_G14_V27_2
-	bool "Apple G14G on GPU firmware 27.2"
+	bool "Apple G13G/G14G/G14S on GPU firmware 27.2"
 	depends on DRM_ASAHI
-	# The firmware's UAT is adopted through the G15 backend's handoff helpers.
-	depends on DRM_ASAHI_G15
+	# The G14S start votes AGX with apple-pmp directly (g14_v27_2.rs), which a built-in
+	# driver cannot do with a modular apple-pmp. M1 and M2 do not need apple-pmp.
+	depends on APPLE_PMP!=m || DRM_ASAHI=m
+	# The firmware's UAT is adopted through the shared handoff helpers,
+	# as the T8122 runtime does, without needing the G15 backend.
+	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Start an M2 GPU (G14G) whose boot loader reports GPU firmware
-	  27.2, and register a DRM device on it. Clients use
-	  the shared submission interface for compute and rendering.
-	  Other GPUs and firmware versions are not affected.
+	  Start an M1 (G13G), M2 (G14G) or M2 Pro (G14S) GPU whose boot
+	  loader reports GPU firmware 27.2, and register a DRM device on
+	  it. Clients use the shared submission interface for compute and
+	  rendering. Other GPUs and firmware versions are not affected.
 
 config DRM_ASAHI_G15
 	bool "Apple M3 Pro/Max (G15) support"

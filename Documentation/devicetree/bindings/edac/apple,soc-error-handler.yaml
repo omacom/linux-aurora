@@ -59,6 +59,27 @@ select:
 properties:
   compatible: true
 
+  apple,wake-latched-sources:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Interrupt indices of the sources that a wake from system sleep latches. Such a line is
+      raised once by the wake and stays asserted until the next sleep. The assertion after a
+      wake is counted rather than reported, until the line is seen to clear.
+
+  apple,event-logs:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description: |
+      Per-source event-log status words from the ADT event-logs property. Each
+      entry is a triple of <interrupt-index reg-index offset>, naming a 32-bit
+      status word inside the referenced reg aperture for that interrupt line. A
+      source may list more than one word; non-zero bits are acknowledged by
+      writing them back.
+    items:
+      items:
+        - description: Interrupt index in the interrupts property.
+        - description: Aperture index in the reg property.
+        - description: Byte offset of the 32-bit status word in that aperture.
+
 allOf:
   - if:
       properties:
@@ -84,6 +105,9 @@ allOf:
           minItems: 23
           maxItems: 55
           description: Status apertures in hardware-description order.
+
+        apple,wake-latched-sources: true
+        apple,event-logs: true
 
         interrupts:
           minItems: 12
@@ -158,6 +182,9 @@ allOf:
                     - apple,t8142-event-log
                     - apple,t8152-event-log
                 - const: apple,soc-event-log
+
+        apple,wake-latched-sources: true
+        apple,event-logs: true
 
         power-domains:
           maxItems: 1

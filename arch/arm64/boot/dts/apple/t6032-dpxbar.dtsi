@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6032 (M3 Ultra) display crossbars, one per Type-C port: die 0 ATC0-3 and
+ * die 1 ATC0-1 (die 1 has no third port).
+ *
+ * From the J575d ADT (macOS 27.2 26B123, /arm-io/atcN-dpxbar): the T6040
+ * crossbar (atc-dpxbar,t604x, as on the J575c), 16 KiB at +0x324c000 in
+ * each ATC window. The ADT gives the crossbars no power gate; as on the
+ * T6040 they sit in their ATC's USB domain.
+ */
+
+&die0 {
+	atcphy0_xbar: mux@70324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0x7 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	atcphy1_xbar: mux@b0324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0xb 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+
+	atcphy2_xbar: mux@f0324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0xf 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc2_usb>;
+	};
+
+	atcphy3_xbar: mux@130324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0x13 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc3_usb>;
+	};
+};
+
+&die1 {
+	atcphy0_xbar_die1: mux@70324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0x7 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc0_usb_die1>;
+	};
+
+	atcphy1_xbar_die1: mux@b0324c000 {
+		compatible = "apple,t6032-display-crossbar",
+			     "apple,t6041-display-crossbar";
+		reg = <0xb 0x0324c000 0x0 0x4000>;
+		#mux-control-cells = <1>;
+		power-domains = <&ps_atc1_usb_die1>;
+	};
+};

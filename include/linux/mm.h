@@ -4206,6 +4206,7 @@ static inline void show_mem(void)
 	__show_mem(0, NULL, MAX_NR_ZONES - 1);
 }
 extern long si_mem_available(void);
+extern void si_mem_account_pinned_file_pages(long nr_pages);
 extern void si_meminfo(struct sysinfo * val);
 extern void si_meminfo_node(struct sysinfo *val, int nid);
 

@@ -55,9 +55,26 @@ pub(crate) struct Prepared {
     pub(crate) resume_authorization: [u8; RESUME_AUTH_LEN],
 }
 
+impl Prepared {
+    /// Scrubs the wrapped key and resume authorisation in place so sensitive
+    /// material does not outlive a hibernation attempt or abort.
+    #[allow(dead_code)]
+    pub(crate) fn wipe(&mut self) {
+        image::wipe(&mut self.wrapped_image_key);
+        // SAFETY: `boot_word` is uniquely borrowed and valid.
+        unsafe { core::ptr::write_volatile(&mut self.boot_word, 0) };
+        image::wipe(&mut self.resume_authorization);
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// Splits a prepare reply at its fixed boundaries. `None` unless `bytes` is
 /// exactly one reply long: the layout has no length field to trust.
-#[allow(dead_code)]
 pub(crate) fn split_prepare_reply(bytes: &[u8]) -> Option<Prepared> {
     if bytes.len() != PREPARE_REPLY_LEN {
         return None;
@@ -73,6 +90,49 @@ pub(crate) fn split_prepare_reply(bytes: &[u8]) -> Option<Prepared> {
         boot_word,
         resume_authorization,
     })
+}
+
+
+/// The endpoint's two exchanges, named by the opcode the enclave reads from
+/// `ty` (byte 2 of `msg0`). A reply carries its status in the same field;
+/// `0` is success. The prepare opcode is `0`, the resume opcode `1`.
+pub(crate) const HIBE_OP_PREPARE: u8 = 0x00;
+pub(crate) const HIBE_OP_RESUME: u8 = 0x01;
+pub(crate) const HIBE_STATUS_OK: u8 = 0x00;
+
+/// One page each way, as the layout word advertises: the prepare reply is
+/// read from the inbound buffer, the resume authorisation written to the
+/// outbound one. Same size as the enclave's other per-endpoint buffers.
+pub(crate) const HIBE_OOL_INBOUND: usize = 0x4000;
+pub(crate) const HIBE_OOL_OUTBOUND: usize = 0x4000;
+static_assert!(PREPARE_REPLY_LEN <= HIBE_OOL_INBOUND && RESUME_AUTH_LEN <= HIBE_OOL_OUTBOUND);
+
+/// Builds a request to the endpoint: the endpoint in `ep`, the opcode in
+/// `ty`, nothing inline. The payload, when there is one, travels in the
+/// outbound buffer and the reply in the inbound one.
+const fn hibe_request(op: u8) -> Message {
+    Message {
+        msg0: (EP_HIBE as u64) | ((op as u64) << MSG_TYPE_SHIFT),
+        msg1: 0,
+    }
+}
+
+/// Prepare (op0): asked before the image is committed; the reply fills the
+/// inbound buffer with one [`PREPARE_REPLY_LEN`] reply. Carries no payload.
+pub(crate) fn prepare_request() -> Message {
+    hibe_request(HIBE_OP_PREPARE)
+}
+
+/// Resume (op1): asked on the cold boot that resumes the image, after the
+/// [`RESUME_AUTH_LEN`] authorisation has been written to the outbound buffer.
+pub(crate) fn resume_request() -> Message {
+    hibe_request(HIBE_OP_RESUME)
+}
+
+/// A reply on the endpoint is for us only when it names the endpoint and its
+/// status field is clear.
+pub(crate) fn hibe_reply_ok(f: &Fields) -> bool {
+    f.ep == EP_HIBE && f.ty == HIBE_STATUS_OK
 }
 
 impl SepData {
@@ -103,11 +163,28 @@ impl SepData {
                 layout
             );
         }
+        // Size the held buffers to the advertised one-page-each-way layout
+        // so a future prepare/resume can register them without re-sizing.
+        // Registering and sending happen only when a hibernation image is
+        // actually prepared, in the op0/op1 writer.
+        if offer != diag::Offer::Absent && layout == HIBE_LAYOUT {
+            let _ = self.size_ool(&self.ool_hibe, (HIBE_OOL_INBOUND, HIBE_OOL_OUTBOUND));
+        }
         diag::hibe(offer);
     }
 
-    /// Nothing is asked of the service, so nothing it says is expected.
+    /// A reply is taken only while an exchange is waiting; anything else on
+    /// the endpoint is counted as unhandled.
     pub(crate) fn on_hibe(&self, msg: Message) {
+        let mut rx = self.hibe_rx.lock();
+        if let Some(generation) = rx.current() {
+            if rx.answer(generation, msg.msg0) {
+                drop(rx);
+                self.hibe_wq.notify_all();
+                return;
+            }
+        }
+        drop(rx);
         if diag::unhandled() <= UNHANDLED_LOG_LIMIT {
             dev_info_ratelimited!(
                 self.dev,
@@ -115,6 +192,151 @@ impl SepData {
                 msg.msg0
             );
         }
+    }
+
+    /// Whether the enclave offers the endpoint as the driver knows it.
+    fn hibe_offered(&self) -> bool {
+        self.endpoint_present(EP_HIBE)
+            && self.hibe_named.load(Relaxed)
+            && self.hibe_layout.load(Relaxed) == HIBE_LAYOUT
+    }
+
+    /// Registers the endpoint's buffers, once per enclave boot.
+    fn hibe_register(&self) -> Result<()> {
+        if self.sep_unusable.load(Relaxed) {
+            return Err(ENODEV);
+        }
+        if !self.hibe_offered() {
+            return Err(ENODEV);
+        }
+        let registered = self.ool_hibe.lock().as_ref().map(|p| p.registered);
+        if registered == Some(true) {
+            return Ok(());
+        }
+        self.size_ool(&self.ool_hibe, (HIBE_OOL_INBOUND, HIBE_OOL_OUTBOUND))
+            .and_then(|()| self.register_ool(&self.ool_hibe))
+    }
+
+    /// Sends one request and waits for its reply word. `Ok(None)` when the
+    /// enclave did not answer within the device-tree boot timeout.
+    fn hibe_exchange(&self, request: Message) -> Result<Option<u64>> {
+        self.hibe_rx.lock().begin();
+        if let Err(e) = self.send(request) {
+            self.hibe_rx.lock().end();
+            return Err(e);
+        }
+        let timeout_ms = crate::dt::sep_node()
+            .map_or(crate::dt::DEFAULT_BOOT_TIMEOUT_MS, |n| crate::dt::boot_timeout_ms(&n));
+        let mut remaining = time::msecs_to_jiffies(timeout_ms);
+        let mut guard = self.hibe_rx.lock();
+        loop {
+            if self.shutting_down.load(Relaxed) {
+                guard.end();
+                return Err(ENODEV);
+            }
+            if let Some(word) = guard.take() {
+                return Ok(Some(word));
+            }
+            if remaining == 0 {
+                guard.end();
+                return Ok(None);
+            }
+            match self.hibe_wq.wait_timeout(&mut guard, remaining) {
+                CondVarTimeoutResult::Woken { jiffies } => remaining = jiffies,
+                CondVarTimeoutResult::Signal { .. } => remaining = 0,
+                CondVarTimeoutResult::Timeout => remaining = 0,
+            }
+        }
+    }
+
+    /// Prepare (op0): the enclave's wrapped image key, boot word and resume
+    /// authorisation for an image about to be committed.
+    // The in-flow production entry a hibernation image writer calls; no such
+    // writer is upstream yet, so it has no in-tree caller.
+    #[allow(dead_code)]
+    pub(crate) fn hibe_prepare(&self) -> Result<(u64, Prepared)> {
+        // The enclave powers its hibernation service up only when it is told
+        // the hibernation sleep-type; a prepare asked outside that flow is
+        // not serviced and wedges the endpoint. Drive it in-flow only.
+        if !self.hibernating.load(Relaxed) {
+            dev_warn_ratelimited!(self.dev, "hibe: prepare refused outside a hibernation flow\n");
+            return Err(EAGAIN);
+        }
+        self.hibe_register()?;
+        self.ool_repoison(&self.ool_hibe, 0, PREPARE_REPLY_LEN);
+        let word = self.hibe_exchange(prepare_request())?.ok_or(ETIMEDOUT)?;
+        let f = decode(&Message { msg0: word, msg1: 0 });
+        if !hibe_reply_ok(&f) {
+            dev_warn_ratelimited!(self.dev, "hibe: prepare refused (msg0 {:#018x})\n", word);
+            return Err(EIO);
+        }
+        if !self.ool_await_written(&self.ool_hibe, 0, PREPARE_REPLY_LEN) {
+            dev_warn_ratelimited!(self.dev, "hibe: prepare reply not written (msg0 {:#018x})\n", word);
+            return Err(EIO);
+        }
+        let mut bytes = self.ool_read(&self.ool_hibe, 0, PREPARE_REPLY_LEN)?;
+        let prepared = split_prepare_reply(&bytes).ok_or(EIO);
+        bytes.iter_mut().for_each(|b| *b = 0);
+        self.ool_repoison(&self.ool_hibe, 0, PREPARE_REPLY_LEN);
+        Ok((word, prepared?))
+    }
+
+    /// Resume (op1): hands the enclave back the authorisation it gave at
+    /// prepare. Success is a clear status in the reply word.
+    #[allow(dead_code)]
+    pub(crate) fn hibe_resume(&self, auth: &[u8; RESUME_AUTH_LEN]) -> Result<u64> {
+        self.hibe_register()?;
+        self.ool_write(&self.ool_hibe, 0, auth)?;
+        let word = self.hibe_exchange(resume_request());
+        let _ = self.ool_write(&self.ool_hibe, 0, &[0u8; RESUME_AUTH_LEN]);
+        let word = word?.ok_or(ETIMEDOUT)?;
+        if !hibe_reply_ok(&decode(&Message { msg0: word, msg1: 0 })) {
+            dev_warn_ratelimited!(self.dev, "hibe: resume refused (msg0 {:#018x})\n", word);
+            return Err(EIO);
+        }
+        Ok(word)
+    }
+
+}
+
+/// The single exchange the endpoint can have in flight; the answer is the
+/// reply word, its payload stays in the buffers.
+pub(crate) struct Exchange {
+    waiting: bool,
+    generation: u64,
+    reply: Option<u64>,
+}
+
+impl Exchange {
+    pub(crate) fn new() -> Exchange {
+        Exchange { waiting: false, generation: 0, reply: None }
+    }
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.waiting = true;
+        self.reply = None;
+        self.generation
+    }
+    pub(crate) fn current(&self) -> Option<u64> {
+        if self.waiting { Some(self.generation) } else { None }
+    }
+    pub(crate) fn answer(&mut self, generation: u64, word: u64) -> bool {
+        if !self.waiting || generation != self.generation || self.reply.is_some() {
+            return false;
+        }
+        self.reply = Some(word);
+        true
+    }
+    pub(crate) fn take(&mut self) -> Option<u64> {
+        let r = self.reply.take();
+        if r.is_some() {
+            self.waiting = false;
+        }
+        r
+    }
+    pub(crate) fn end(&mut self) {
+        self.waiting = false;
+        self.reply = None;
     }
 }
 
@@ -170,5 +392,51 @@ mod tests {
         let mut long = [0u8; PREPARE_REPLY_LEN + 1];
         long[..PREPARE_REPLY_LEN].copy_from_slice(&r);
         assert!(split_prepare_reply(&long).is_none());
+    }
+
+    #[test]
+    fn the_request_words_carry_the_endpoint_and_opcode() {
+        // Prepare: endpoint in ep, opcode 0 in ty, nothing else.
+        let p = decode(&prepare_request());
+        assert_eq!(p.ep, EP_HIBE);
+        assert_eq!(p.ty, HIBE_OP_PREPARE);
+        assert_eq!(prepare_request().msg0, EP_HIBE as u64);
+        assert_eq!(prepare_request().msg1, 0);
+
+        // Resume: endpoint in ep, opcode 1 in ty. The opcode sits in byte 2
+        // (0x1_0000 before the endpoint byte is added).
+        let r = decode(&resume_request());
+        assert_eq!(r.ep, EP_HIBE);
+        assert_eq!(r.ty, HIBE_OP_RESUME);
+        assert_eq!(resume_request().msg0, (EP_HIBE as u64) | (1u64 << MSG_TYPE_SHIFT));
+        assert_eq!(resume_request().msg0 & !0xff, 0x1_0000);
+    }
+
+    #[test]
+    fn a_reply_is_ours_only_when_named_and_clear() {
+        let ok = decode(&Message { msg0: EP_HIBE as u64, msg1: 0 });
+        assert!(hibe_reply_ok(&ok));
+        // A non-zero status is an error, not for us to accept.
+        let err = decode(&Message {
+            msg0: (EP_HIBE as u64) | (1u64 << MSG_TYPE_SHIFT),
+            msg1: 0,
+        });
+        assert!(!hibe_reply_ok(&err));
+        // A reply naming another endpoint is not ours.
+        let other = decode(&Message { msg0: EP_SKS as u64, msg1: 0 });
+        assert!(!hibe_reply_ok(&other));
+    }
+
+    #[test]
+    fn prepared_material_is_wiped() {
+        let mut r = [0u8; PREPARE_REPLY_LEN];
+        r[..WRAPPED_KEY_LEN].fill(0xaa);
+        r[WRAPPED_KEY_LEN..WRAPPED_KEY_LEN + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        r[WRAPPED_KEY_LEN + 4..].fill(0x55);
+        let mut p = split_prepare_reply(&r).unwrap();
+        p.wipe();
+        assert_eq!(p.wrapped_image_key, [0u8; WRAPPED_KEY_LEN]);
+        assert_eq!(p.boot_word, 0);
+        assert_eq!(p.resume_authorization, [0u8; RESUME_AUTH_LEN]);
     }
 }

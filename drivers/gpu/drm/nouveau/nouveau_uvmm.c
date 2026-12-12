@@ -507,7 +507,7 @@ select_page_shift(struct nouveau_uvmm *uvmm, struct drm_gpuva_op_map *op)
 	 */
 	drm_WARN_ONCE(op->gem.obj->dev, 1, "Could not find an appropriate page size.\n");
 
-	return PAGE_SHIFT;
+	return vmm->page_nr ? vmm->page[vmm->page_nr - 1].shift : PAGE_SHIFT;
 }
 
 static void
@@ -1526,8 +1526,12 @@ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
 {
 	struct nouveau_uvmm_bind_job *bind_job = to_uvmm_bind_job(job);
 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(job->cli);
+	struct nvkm_fb *fb = nvxx_fb(job->cli->drm);
 	struct bind_job_op *op;
 	int ret = 0;
+
+	if (fb)
+		nvkm_ram_fb_active_get(fb->ram);
 
 	list_for_each_op(op, &bind_job->ops) {
 		switch (op->op) {
@@ -1550,6 +1554,8 @@ nouveau_uvmm_bind_job_run(struct nouveau_job *job)
 	}
 
 out:
+	if (fb)
+		nvkm_ram_fb_active_put(fb->ram);
 	if (ret)
 		NV_PRINTK(err, job->cli, "bind job failed: %d\n", ret);
 	return ERR_PTR(ret);
@@ -1827,7 +1833,11 @@ nouveau_uvmm_ioctl_vm_bind(struct drm_device *dev,
 	args.sched = cli->sched;
 	args.file_priv = file_priv;
 
+	if (nvxx_fb(cli->drm))
+		nvkm_ram_fb_active_get(nvxx_fb(cli->drm)->ram);
 	ret = nouveau_uvmm_vm_bind(&args);
+	if (nvxx_fb(cli->drm))
+		nvkm_ram_fb_active_put(nvxx_fb(cli->drm)->ram);
 	if (ret)
 		goto out_free_args;
 

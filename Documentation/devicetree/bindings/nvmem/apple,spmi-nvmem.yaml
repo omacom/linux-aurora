@@ -25,8 +25,11 @@ properties:
           - apple,maverick-pmic
           - apple,mirabeau-pmic
           - apple,monaco-pmic
+          - apple,portier-pmic
+          - apple,sebring-pmic
           - apple,sera-pmic
           - apple,simetra-pmic
+          - apple,spitfire-pmic
           - apple,stowe-pmic
           - apple,vale-pmic
           - apple,woodcote-pmic

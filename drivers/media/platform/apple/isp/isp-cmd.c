@@ -21,10 +21,10 @@
 #define CISP_POST_IN(x, a)    (isp_cmd_send((x), &(a), sizeof(a), 0, 0))
 #define CISP_POST_INOUT(x, a)    (isp_cmd_send((x), &(a), sizeof(a), sizeof(a), 0))
 
-/* Send through the command area on a command channel. */
-static int isp_cmd_send_chan(struct apple_isp *isp, struct isp_channel *chan,
-			     void *args, u32 insize, u32 outsize,
-			     unsigned long timeout)
+/* Send through a caller-supplied DMA command buffer on a command channel. */
+static int isp_cmd_send_buf(struct apple_isp *isp, struct isp_channel *chan,
+			    dma_addr_t iova, void *virt, void *args,
+			    u32 insize, u32 outsize, unsigned long timeout)
 {
 	struct isp_message *req;
 	int err;
@@ -39,11 +39,11 @@ static int isp_cmd_send_chan(struct apple_isp *isp, struct isp_channel *chan,
 		return err;
 	req = &chan->req;
 
-	req->arg0 = isp->cmd_iova;
+	req->arg0 = iova;
 	req->arg1 = insize;
 	req->arg2 = outsize;
 
-	memcpy(isp->cmd_virt, args, insize);
+	memcpy(virt, args, insize);
 	err = ipc_chan_send(isp, chan, timeout);
 	/*
 	 * An answered request leaves the ring in step, so a malformed answer
@@ -55,7 +55,7 @@ static int isp_cmd_send_chan(struct apple_isp *isp, struct isp_channel *chan,
 		if (!err && timeout &&
 		    (rsp->arg1 != outsize || rsp->arg2 || rsp->arg3 ||
 		     rsp->arg4 || rsp->arg5 || rsp->arg6 || rsp->arg7 ||
-		     get_unaligned_le64(isp->cmd_virt) != get_unaligned_le64(args)))
+		     get_unaligned_le64(virt) != get_unaligned_le64(args)))
 			err = -EIO;
 	}
 	if (err) {
@@ -70,6 +70,15 @@ static int isp_cmd_send_chan(struct apple_isp *isp, struct isp_channel *chan,
 	return err;
 }
 
+/* Send through the command area on a command channel. */
+static int isp_cmd_send_chan(struct apple_isp *isp, struct isp_channel *chan,
+			     void *args, u32 insize, u32 outsize,
+			     unsigned long timeout)
+{
+	return isp_cmd_send_buf(isp, chan, isp->cmd_iova, isp->cmd_virt, args,
+				insize, outsize, timeout);
+}
+
 int isp_cmd_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize, int timeout)
 {
 	if (READ_ONCE(isp->ipc_error))
@@ -78,6 +87,33 @@ int isp_cmd_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize, int
 	KUNIT_STATIC_STUB_REDIRECT(isp_cmd_send, isp, args, insize, outsize, timeout);
 	return isp_cmd_send_chan(isp, isp->chan_io, args, insize, outsize,
 				 timeout);
+}
+
+/*
+ * Send a command whose payload exceeds the IPC command area through the
+ * data surface, copying the reply back into @args. Callers must not overlap
+ * another user of @isp->data_surf.
+ */
+int isp_cmd_send_data(struct apple_isp *isp, void *args, u32 insize,
+		      u32 outsize, int timeout)
+{
+	int err;
+
+	if (READ_ONCE(isp->ipc_error))
+		return READ_ONCE(isp->ipc_error);
+
+	KUNIT_STATIC_STUB_REDIRECT(isp_cmd_send_data, isp, args, insize,
+				   outsize, timeout);
+	if (!isp->data_surf || insize > isp->data_surf->size ||
+	    outsize > isp->data_surf->size)
+		return -ENOSPC;
+
+	err = isp_cmd_send_buf(isp, isp->chan_io, isp->data_surf->iova,
+			       isp->data_surf->virt, args, insize, outsize,
+			       timeout);
+	if (!err && outsize)
+		memcpy(args, isp->data_surf->virt, outsize);
+	return err;
 }
 
 static int cisp_send_read(struct apple_isp *isp, void *args, u32 insize,
@@ -312,6 +348,24 @@ int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode)
 	return CISP_SEND_INOUT(isp, args);
 }
 
+int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
+			      u64 write_ring, u32 ring_size, u64 doorbell,
+			      u32 doorbell_value)
+{
+	struct cmd_ipc_endpoint_set2 args = {
+		.opcode = CISP_OPCODE(set ? CISP_CMD_IPC_ENDPOINT_SET2 :
+					    CISP_CMD_IPC_ENDPOINT_UNSET2),
+		.index = 0,
+		.read_ring = read_ring,
+		.read_size = ring_size,
+		.write_ring = write_ring,
+		.write_size = ring_size,
+		.doorbell = doorbell,
+		.doorbell_value = doorbell_value,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_ch_info_get(struct apple_isp *isp, u32 chan,
 			struct cmd_ch_info *args)
 {
@@ -500,6 +554,24 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma)
 {
@@ -598,6 +670,24 @@ int isp_cmd_ch_buffer_pool_return(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+					   u32 mode, u32 enter_gain,
+					   u32 exit_gain, u32 fps,
+					   u32 ramp_frames)
+{
+	struct cmd_apple_ch_mlvnr_mode_config_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET),
+		.chan = chan,
+		.mode = mode,
+		.enter_gain = enter_gain,
+		.exit_gain = exit_gain,
+		.enter_fps = fps,
+		.exit_fps = fps,
+		.ramp_frames = ramp_frames,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg)
 {
 	struct cmd_apple_ch_temporal_filter_start args = {
@@ -641,6 +731,16 @@ int isp_cmd_apple_ch_temporal_filter_enable(struct apple_isp *isp, u32 chan)
 	struct cmd_apple_ch_temporal_filter_enable args = {
 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_ENABLE),
 		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength)
+{
+	struct cmd_ch_sharpness_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_SHARPNESS_SET),
+		.chan = chan,
+		.strength = strength,
 	};
 	return CISP_SEND_IN(isp, args);
 }
@@ -715,6 +815,17 @@ int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET),
 		.chan = chan,
 		.stability = stability,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate)
+{
+	struct cmd_ch_max_frame_rate_allow_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_FRAME_RATE_ALLOW),
+		.chan = chan,
+		.framerate = framerate,
 	};
 	return CISP_SEND_IN(isp, args);
 }
@@ -845,4 +956,135 @@ int isp_cmd_ch_property_read(struct apple_isp *isp, u32 chan, u32 prop, u32 *val
 	*val = args.val;
 
 	return ret;
+}
+
+int isp_cmd_ch_sensor_lsc_info_get(struct apple_isp *isp, u32 chan,
+				   u8 *num_x, u8 *num_y, u16 *data_size,
+				   u8 *bit_depth)
+{
+	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
+	struct cmd_ch_sensor_lsc_info_h17 args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_SENSOR_PERMODULE_LSC_INFO_GET),
+		.chan = chan,
+	};
+	u32 wire_size = h17 ? sizeof(struct cmd_ch_sensor_lsc_info_h17) :
+			      sizeof(struct cmd_ch_sensor_lsc_info_legacy);
+	u8 max_x = h17 ? ISP_LSC_MAX_GRID_X : ISP_LSC_LEGACY_MAX_GRID_X;
+	u8 max_y = h17 ? ISP_LSC_MAX_GRID_Y : ISP_LSC_LEGACY_MAX_GRID_Y;
+	u16 max_sz = h17 ? ISP_LSC_MAX_DATA_SIZE : ISP_LSC_LEGACY_MAX_DATA_SIZE;
+	u8 bd;
+	int err;
+
+	err = cisp_send_read(isp, &args, wire_size, wire_size);
+	if (err)
+		return err;
+
+	bd = h17 ? args.bit_depth : 8;
+	if (args.num_x < 2 || args.num_x > max_x ||
+	    args.num_y < 2 || args.num_y > max_y ||
+	    bd < 8 || bd > 16 || args.data_size > max_sz ||
+	    args.data_size < (size_t)args.num_x * args.num_y * 4 * (bd >= 9 ? 2 : 1))
+		return -EINVAL;
+
+	*num_x = args.num_x;
+	*num_y = args.num_y;
+	*data_size = args.data_size;
+	*bit_depth = bd;
+	return 0;
+}
+
+int isp_cmd_ch_sensor_lsc_grid_get(struct apple_isp *isp, u32 chan,
+				   struct isp_permodule_lsc *lsc)
+{
+	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
+	size_t hdr_size = h17 ? sizeof(struct cmd_ch_sensor_lsc_grid_h17) :
+				sizeof(struct cmd_ch_sensor_lsc_grid_legacy);
+	size_t cmd_size = hdr_size + lsc->data_size;
+	struct cmd_ch_sensor_lsc_grid_legacy *leg;
+	struct cmd_ch_sensor_lsc_grid_h17 *ext;
+	void *buf;
+	u8 *data;
+	int err;
+
+	buf = kzalloc(cmd_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	leg = buf;
+	ext = buf;
+	leg->opcode = CISP_OPCODE(CISP_CMD_CH_SENSOR_PERMODULE_LSC_GRID_GET);
+	leg->chan = chan;
+
+	err = isp_cmd_send_data(isp, buf, cmd_size, cmd_size, CISP_TIMEOUT);
+	if (err)
+		goto out;
+
+	if (!leg->valid) {
+		err = -ENODATA;
+		goto out;
+	}
+
+	data = devm_kmemdup(isp->dev, buf + hdr_size, lsc->data_size, GFP_KERNEL);
+	if (!data) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	memcpy(lsc->x_coords, h17 ? ext->x_coords : leg->x_coords,
+	       lsc->num_x * sizeof(u32));
+	memcpy(lsc->y_coords, h17 ? ext->y_coords : leg->y_coords,
+	       lsc->num_y * sizeof(u32));
+	lsc->data = data;
+	lsc->valid = true;
+
+out:
+	kfree(buf);
+	return err;
+}
+
+int isp_cmd_ch_deskview_mode_set(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_deskview_mode_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_DESKVIEW_MODE_SET),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_tile_gdc_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_tile_gdc_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_TILE_GDC_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_OUT(isp, &args);
+}
+
+int isp_cmd_ch_max_gdc_strength_get(struct apple_isp *isp, u32 chan,
+				    u32 strength[2])
+{
+	struct cmd_ch_gdc_strength args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_GDC_STRENGTH_GET),
+		.chan = chan,
+	};
+	int err = CISP_SEND_OUT(isp, &args);
+
+	if (err)
+		return err;
+	strength[0] = args.strength[0];
+	strength[1] = args.strength[1];
+	return 0;
+}
+
+int isp_cmd_ch_gdc_strength_set(struct apple_isp *isp, u32 chan,
+				const u32 strength[2])
+{
+	struct cmd_ch_gdc_strength args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_GDC_STRENGTH_SET),
+		.chan = chan,
+		.strength = { strength[0], strength[1] },
+	};
+	return CISP_SEND_OUT(isp, &args);
 }

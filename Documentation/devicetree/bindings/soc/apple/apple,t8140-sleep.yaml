@@ -19,11 +19,14 @@ description: |
 properties:
   compatible:
     enum:
+      - apple,t6000-sleep
       - apple,t8103-sleep
+      - apple,t8112-sleep
       - apple,t8122-sleep
       - apple,t8132-sleep
       - apple,t8140-sleep
       - apple,t8142-sleep
+      - apple,t8152-sleep
 
   reg:
     minItems: 7
@@ -100,6 +103,23 @@ properties:
       The DCP and the external DCPs, which must be off before a commit, in that
       order.
 
+  apple,nco:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The NCO clock block feeding the audio clock muxes. Its channels are kept
+      running across the commit and restored on wake, so the muxes can switch
+      back to them.
+
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
 required:
   - compatible
   - reg
@@ -107,6 +127,42 @@ required:
   - apple,display-coprocessors
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6000-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 22
+          maxItems: 22
+        reg-names:
+          items:
+            - const: ps
+            - const: ps-east
+            - const: ps-aon
+            - const: cpu-start
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: wake
+            - const: sep-pg
+            - const: acc0
+            - const: acc1
+            - const: acc2
+            - const: clkgen
+            - const: pll0
+            - const: dcs
+            - const: apcie-q
+            - const: amcc0
+            - const: amcc1
+            - const: amcc2
+            - const: amcc3
+            - const: ptd
+            - const: spmi
   - if:
       properties:
         compatible:
@@ -133,14 +189,14 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8122-sleep
+            const: apple,t8112-sleep
     then:
       required:
-        - apple,wake-enable
+        - apple,pinctrl
       properties:
         reg:
-          minItems: 21
-          maxItems: 21
+          minItems: 17
+          maxItems: 17
         reg-names:
           items:
             - const: ps
@@ -151,19 +207,86 @@ allOf:
             - const: commit
             - const: wdt
             - const: spmi
-            - const: spmi-hpm
             - const: wake
             - const: ps-aon
+            - const: clk-mux
+            - const: mcc-ctl
             - const: mcc-a
             - const: mcc-b
             - const: mcc-c
             - const: mcc-d
-            - const: apcie-axi
-            - const: apcie-rc
-            - const: apcie-clkgen
-            - const: apcie-phy
-            - const: apcie-phy-ip
-            - const: apcie-port0
+            - const: mcc-e
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8122-sleep
+    then:
+      required:
+        - apple,wake-enable
+      properties:
+        reg:
+          minItems: 21
+          maxItems: 25
+        reg-names:
+          oneOf:
+            - description: USB-C port controllers on SPMI
+              minItems: 21
+              items:
+                - const: ps
+                - const: pwrgate
+                - const: cpu-start
+                - const: cllt
+                - const: cluster
+                - const: commit
+                - const: wdt
+                - const: spmi
+                - const: spmi-hpm
+                - const: wake
+                - const: ps-aon
+                - const: mcc-a
+                - const: mcc-b
+                - const: mcc-c
+                - const: mcc-d
+                - const: apcie-axi
+                - const: apcie-rc
+                - const: apcie-clkgen
+                - const: apcie-phy
+                - const: apcie-phy-ip
+                - const: apcie-port0
+                - const: clk-mux
+            - description:
+                USB-C port controllers on I2C, which leave out their SPMI bus.
+                apcie-portN and apcie-phyN are those of a PCIe port past port
+                0, its registers and its PHY lane's. Deep sleep is refused on
+                a board that enables such a port without them.
+              minItems: 21
+              items:
+                - const: ps
+                - const: pwrgate
+                - const: cpu-start
+                - const: cllt
+                - const: cluster
+                - const: commit
+                - const: wdt
+                - const: spmi
+                - const: wake
+                - const: ps-aon
+                - const: mcc-a
+                - const: mcc-b
+                - const: mcc-c
+                - const: mcc-d
+                - const: apcie-axi
+                - const: apcie-rc
+                - const: apcie-clkgen
+                - const: apcie-phy
+                - const: apcie-phy-ip
+                - const: apcie-port0
+                - const: clk-mux
+                - const: apcie-port1
+                - const: apcie-phy1
+                - const: apcie-port2
+                - const: apcie-phy2
   - if:
       properties:
         compatible:
@@ -215,7 +338,7 @@ allOf:
       properties:
         reg:
           minItems: 25
-          maxItems: 26
+          maxItems: 30
         reg-names:
           minItems: 25
           items:
@@ -245,11 +368,17 @@ allOf:
             - const: clk-perf
             - const: cluster-dcs
             - const: ps-prot
+            - const: amcc2
+            - const: amcc3
+            - const: mcc2
+            - const: mcc3
   - if:
       properties:
         compatible:
           contains:
-            const: apple,t8142-sleep
+            enum:
+              - apple,t8142-sleep
+              - apple,t8152-sleep
     then:
       required:
         - apple,wake-enable
@@ -306,7 +435,9 @@ allOf:
         properties:
           compatible:
             contains:
-              const: apple,t8142-sleep
+              enum:
+                - apple,t8142-sleep
+                - apple,t8152-sleep
     then:
       properties:
         apple,radio-host: false

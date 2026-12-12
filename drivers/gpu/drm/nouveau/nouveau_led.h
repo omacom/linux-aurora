@@ -26,13 +26,34 @@
 #define __NOUVEAU_LED_H__
 
 #include "nouveau_drv.h"
+#include "nouveau_galax_led.h"
 
 #include <linux/leds.h>
+#include <linux/led-class-multicolor.h>
+#include <linux/mutex.h>
+
+struct nvkm_i2c_bus;
 
 struct nouveau_led {
 	struct drm_device *dev;
 
 	struct led_classdev led;
+	bool has_logo;
+
+	/* output enable of a board-level RGB LED controller (DCB GPIO 0x6b) */
+	struct led_classdev ext_enable;
+	u8 ext_enable_line;
+	bool has_ext_enable;
+
+#if IS_REACHABLE(CONFIG_LEDS_CLASS_MULTICOLOR)
+	/* GALAX/KFA2 I2C 0x45 RGB LED controller paired with GPIO 0x6b */
+	struct mutex galax_lock;
+	struct nvkm_i2c_bus *galax_bus;
+	struct nouveau_galax_led_state galax;
+	struct led_classdev_mc galax_mc;
+	struct mc_subled galax_subleds[3];
+	bool has_galax_rgb;
+#endif
 };
 
 static inline struct nouveau_led *

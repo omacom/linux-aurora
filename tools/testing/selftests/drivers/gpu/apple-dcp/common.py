@@ -52,11 +52,14 @@ def tipd_pm_header(root):
     # Host integer types; a repeated identical typedef is valid C11.
     header = header.replace('#include <linux/types.h>',
         '#include <stdint.h>\ntypedef uint32_t u32;')
-    # Units that model probe, not DP status updates, leave cd321x_dp_send() unused.
+    # Units that model probe, not DP status updates, leave DP helpers unused.
     header = header.replace('static inline enum cd321x_dp_send cd321x_dp_send(',
         'static inline __attribute__((unused)) enum cd321x_dp_send cd321x_dp_send(')
-    # The host units need the status bit, not kernel USB declarations.
+    header = header.replace('static inline bool cd321x_dp_sid_coalesced_hpd_low(',
+        'static inline __attribute__((unused)) bool cd321x_dp_sid_coalesced_hpd_low(')
+    # The host units need the status bits, not kernel USB declarations.
     header = header.replace('#include <linux/usb/typec_dp.h>',
+        '#ifndef DP_STATUS_HPD_STATE\n#define DP_STATUS_HPD_STATE (1U << 7)\n#endif\n'
         '#ifndef DP_STATUS_IRQ_HPD\n#define DP_STATUS_IRQ_HPD (1U << 8)\n#endif')
     # Single line: probe-mux-pm-dispatch filters duplicate definitions per line.
     return header.replace('#include <linux/minmax.h>',
@@ -99,7 +102,7 @@ def classic_unit(unit):
             unit = 'struct apple_dcp_afkep { void *wq; };\n' + unit
         for name, expression in (('afk_host_idle', '1'), ('iomfb_ext26_retain_epoch', '0'),
                 ('apple_rtkit_flush_rx', '((void)0)'), ('flush_workqueue', '((void)0)'),
-                ('flush_work', '((void)0)'), ('queue_work', '0'),
+                ('flush_work', '((void)0)'), ('queue_work', '((void)0)'),
                 ('dcp_modes_begin_attachment', '((void)0)')):
             if name + '(' in unit and not re.search(r'^(?:static )?[^\n;]+\b' + name + r'\([^;]*\)\s*\{', unit, re.M):
                 unit = '#define ' + name + '(...) ' + expression + '\n' + unit
@@ -172,30 +175,35 @@ def atc_function(source, name):
 # The runtime PM wrappers of a PHY that powers down while idle (T8132 idle_power_off).
 # Fixture PHYs leave idle_rpm false, so the wrappers must not reach runtime PM; older
 # sources have none and atc_function() then yields ''.
-ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync', 'atcphy_rpm_put')
+ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync_locked', 'atcphy_rpm_sync', 'atcphy_rpm_put')
 
 
 def atc_cio_helpers(source):
     """The PIPE backend of a mode, which T8132 CIO keeps on the dummy one,
-    whether a T8132 port is wired for DP alt mode, and the T8132 device-role
-    mode mapping.
+    whether a T8132 port is wired for DP alt mode, and the USB2 mode of a
+    device role without SuperSpeed device mode.
 
     The mux and PIPE functions call these; older sources have none: ''.
     """
     result = ''
     for name in ('atcphy_mode_is_cio', 'atcphy_pipe_state_for',
-                 'atcphy_usb2_sig_host', 'atcphy_t8132_dp_on',
-                 'atcphy_t8132_device_mode'):
+                 'atcphy_usb2_sig_host', 'atcphy_t8132_dp_on', 'atcphy_usb2_device_mode'):
         marker = re.search(r'^static [^;{}()]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
         if marker:
             helper = block(source, marker.start())
             if name == 'atcphy_usb2_sig_host':
                 helper = helper.replace('static u32',
                                         'static __attribute__((unused)) u32', 1)
-            elif name == 'atcphy_t8132_device_mode':
+            elif name == 'atcphy_usb2_device_mode':
+                # Only units with the mux mapping or the USB3 set_mode call it.
                 helper = helper.replace('static enum atcphy_mode',
                                         'static __attribute__((unused)) enum atcphy_mode', 1)
             result += helper + '\n'
+    # atcphy_usb3_set_mode() serves a no-SuperSpeed-device role on USB2 through
+    # atcphy_mux_switch(), which the source defines further down.
+    prototype = re.search(r'^static int atcphy_mux_switch\([^;{}]*\);', source, re.M)
+    if prototype:
+        result += prototype.group() + '\n'
     return result
 
 
@@ -246,10 +254,24 @@ def atc_set_mode_prototypes(source):
     It moves a T8132 device role to USB2 and restores SuperSpeed on a host swap
     through atcphy_mux_switch(), which atc_mux_without_pm() emits with the mux,
     after the role functions in some fixtures.
+
+    A fixed-hub host that starts with its PIPE handoff owed queues a retry, which
+    runs from a work item once the controller runs. The fixtures leave it out:
+    tools/asahi/atc-usb3-tests.py checks the queueing, the KUnit tests the work.
     """
-    if 'atcphy_mux_switch(' not in block(source, 'static int atcphy_usb3_set_mode('):
-        return ''
-    return 'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+    set_mode = block(source, 'static int atcphy_usb3_set_mode(')
+    result = ''
+    if 'atcphy_mux_switch(' in set_mode:
+        result += (
+            'static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\n'
+            'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+        )
+    if 'atcphy_pipe_retry_queue(' in set_mode:
+        result += (
+            'static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy)\n'
+            '{\n\t(void)atcphy;\n}\n'
+        )
+    return result
 
 
 def atc_mux_without_pm(source):

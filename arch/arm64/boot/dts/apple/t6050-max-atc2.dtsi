@@ -35,6 +35,11 @@
 	status = "okay";
 };
 
+/*
+ * The right router's suppliers are enabled via t6050-max-atc2-router.dtsi
+ * below.
+ */
+
 &atc2_phy_mbox {
 	status = "okay";
 };

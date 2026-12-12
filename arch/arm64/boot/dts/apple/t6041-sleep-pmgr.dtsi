@@ -91,7 +91,6 @@
 		#reset-cells = <0>;
 		label = "dpa_p";
 		power-domains = <&ps_sio>;
-		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1676,6 +1675,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "nub_spmi_ahb";
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1686,6 +1686,7 @@
 		#reset-cells = <0>;
 		label = "nub_spmi0";
 		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1732,6 +1733,7 @@
 		#reset-cells = <0>;
 		label = "nub_spmi1";
 		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1742,6 +1744,7 @@
 		#reset-cells = <0>;
 		label = "nub_spmi2";
 		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1752,6 +1755,7 @@
 		#reset-cells = <0>;
 		label = "nub_spmi3";
 		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1762,6 +1766,7 @@
 		#reset-cells = <0>;
 		label = "nub_spmi4";
 		power-domains = <&ps_nub_spmi_ahb>;
+		apple,always-on;
 		status = "disabled";
 	};
 
@@ -1847,4 +1852,12 @@
 
 &ps_venc1_sys {
 	power-domains = <&ps_fab0_soc>;
+};
+
+/*
+ * T6041 sleep stops the internal DCP from the host side, matching
+ * t6041-j614c-j616c.dtsi; dcp stays disabled on desktop J575c.
+ */
+&dcp {
+	apple,sleep-host-stop;
 };

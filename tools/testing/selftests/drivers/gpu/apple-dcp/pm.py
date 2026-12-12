@@ -56,7 +56,10 @@ struct lock_guard { int *lock; };
 static struct lock_guard lock_take(int *lock) { assert(!*lock); *lock=1; return (struct lock_guard){lock}; }
 static void lock_release(struct lock_guard *g) { if(g->lock) { assert(*g->lock==1); *g->lock=0; } }
 #define guard(kind) struct lock_guard __attribute__((cleanup(lock_release))) _guard = lock_take
-#define scoped_guard(kind, ptr) for (struct lock_guard __attribute__((cleanup(lock_release))) _scope = lock_take(ptr); _scope.lock; lock_release(&_scope), _scope.lock=NULL)
+#define scoped_guard(kind, ptr) \
+    for (bool once = true; once; once = false) \
+        for (struct lock_guard _scope __attribute__((cleanup(lock_release))) = lock_take(ptr); \
+             once; once = false)
 ''')
     # Basic USB/device APIs are modeled, but get/put/wrapper and all parking/
     # restoration bodies are extracted verbatim from the chosen public source.
@@ -110,6 +113,7 @@ static void node_put(struct device_node **n) { if(*n) node_refs--; }
 #define __free(x) __attribute__((cleanup(node_put)))
 static struct device_node *of_graph_get_endpoint_by_regs(struct device_node *n,int p,int e) { (void)n; assert(p==1&&e==-1); if(graph_missing)return NULL;node_refs++;return &ep_node; }
 static struct device_node *of_graph_get_remote_port_parent(struct device_node *n) { assert(n==&ep_node);node_refs++;return &ctrl_node; }
+static __attribute__((unused)) struct device_node *atcphy_find_usb3_controller(struct apple_atcphy *a) { struct device_node *ep __free(device_node)=of_graph_get_endpoint_by_regs(a->np,1,-1); return ep?of_graph_get_remote_port_parent(ep):NULL; }
 static struct platform_device *of_find_device_by_node(struct device_node *n) { assert(n==&ctrl_node);if(controller_missing)return NULL;controller.dev.refs++;return &controller; }
 static struct device *get_device(struct device *d) { assert(d);d->refs++;return d; }
 static void device_lock(struct device *d) {
@@ -431,7 +435,8 @@ int main(void)
      helpers+=''.join(atc_function(s,name) for name in
        ('atcphy_park_retry_delay','atcphy_park_retry','atcphy_park_due','atcphy_mux_change'))
      # The mux callback's body, split out so the wake can set the mode it had.
-     helpers+=''.join(atc_function(s,name) for name in ('atcphy_mux_done','atcphy_mux_update_to'))
+     helpers+=''.join(atc_function(s,name) for name in
+       ('atcphy_mux_done','__atcphy_mux_update_to','atcphy_mux_update_to'))
      helpers+=ns['function'](s,'atcphy_mux_update')+'\n'
      # Lane fixtures provide the target mapping and locked body; use the real callback here.
      # The mux callback powers an idle-power-off PHY first; this PHY is not one.
@@ -511,7 +516,8 @@ struct cd321x {
 static struct fwnode_handle connector;
 static int mux_error, notifier_error, switch_error;
 static bool mux_transient;
-static int ports,altmodes,muxes,switches,notifiers,stop_calls;
+static int ports,altmodes,muxes,switches,notifiers;
+static int stop_calls __attribute__((unused));
 struct typec_thunderbolt_switch;
 static bool keep_waiting=true;
 static bool cd321x_tbt_switch_keep_waiting(struct device *d) { (void)d;return keep_waiting; }
@@ -525,8 +531,6 @@ static void *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;muxes++;ret
 static struct fwnode_handle *fwnode_find_reference(struct fwnode_handle *f,const char *s,int n) {
  (void)f;(void)s;(void)n;connector.refs++;return &connector;
 }
-static bool fwnode_property_present(struct fwnode_handle *f,const char *s) { (void)f;(void)s;return true; }
-static struct fwnode_handle *fwnode_handle_get(struct fwnode_handle *f) { assert(!"connector is a displayport reference");return f; }
 static void __attribute__((unused)) fwnode_handle_put(struct fwnode_handle *f) {
  if(f){assert(f->refs>0);f->refs--;}
 }
@@ -610,7 +614,7 @@ int main(void) {
  cd321x_pm_snapshot_ready(&budget);cd321x_pm_complete(&budget);
  assert(cd321x_pm_can_update(&budget));cd321x_pm_prepare(&budget);
  assert(!cd321x_pm_can_update(&budget)&&cd321x_pm_resume(&budget));
- assert(cd321x_pm_link_event(&budget));
+ assert(cd321x_pm_link_event(&budget, 0));
  puts("PASS actual retry budget becomes stale without a fresh event");
  struct cd321x_pm_state lost={0};
  cd321x_pm_init(&lost);assert(!cd321x_pm_event_lost(&lost)&&cd321x_pm_ready(&lost));

@@ -20,6 +20,129 @@ const RESTORE_BACKOFF_FACTOR: u64 = 16;
 /// would restore whatever reclaim released, synchronously in its next job.
 const RECLAIM_QUIET_NS: u64 = 2000000000;
 
+kernel::sync::global_lock! {
+    // SAFETY: Module initialization initializes this lock before registering adapters.
+    unsafe(uninit) static IDLE_VMS: Mutex<KVec<usize>> = KVec::new();
+}
+
+/// Initializes the list of VMs whose idle backing [`evict_idle`] may release.
+///
+/// # Safety
+///
+/// Called exactly once per module instance, before any VM is created.
+pub(crate) unsafe fn init() {
+    // SAFETY: The module initializer establishes the single-call ordering above.
+    unsafe { IDLE_VMS.init() };
+}
+
+/// When [`evict_idle`] looks for idle backing again (monotonic nanoseconds).
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// When to look again after a look at `now` that left `missing` of the pages it was asked for.
+///
+/// A look visits every mapping of every user VM and holds a VM's reservation meanwhile. While
+/// everything held is in use, the binds of a client past the ceiling would each repeat it for
+/// nothing. A VM in use is not idle before [`RECLAIM_QUIET_NS`] after its last job, so binds that
+/// follow within that time populate right away.
+fn next_look(now: u64, missing: usize) -> u64 {
+    match missing {
+        0 => 0,
+        _ => now.saturating_add(RECLAIM_QUIET_NS),
+    }
+}
+
+/// Releases up to `bytes` of the idle backing of every user VM, as the first of a VM's
+/// shrinkers would under memory pressure: for population past the ceiling on held memory
+/// (`memacct::Ledger::populate`). Objects userspace asked to keep resident stay: the ceiling
+/// only starts eviction, and only reclaim that nothing else relieves releases those.
+pub(crate) fn evict_idle(bytes: u64) {
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut target =
+        usize::try_from(bytes.div_ceil(kernel::page::PAGE_SIZE as u64)).unwrap_or(usize::MAX);
+    let Some(owners) = IDLE_VMS.try_lock() else { return };
+    // The check above keeps a bind within the quiet time off the lock. It can be stale by now:
+    // another bind may have looked, come up short and set the time under the lock meanwhile.
+    if now_ns() < NEXT_LOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    for &owner in owners.iter() {
+        if target == 0 {
+            break;
+        }
+        // SAFETY: A shrinker owner leaves the list, under this lock, before it is freed.
+        let owner = unsafe { &*(owner as *const VmShrinker) };
+        target = target.saturating_sub(owner.vm.reclaim_idle_pages(target, false));
+    }
+    NEXT_LOOK.store(next_look(now_ns(), target), Ordering::Relaxed);
+}
+
+/// `DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM` for a backend whose user VMs have idle reclaim (a
+/// residency gate and shrinkers): a user VM bind that populates past the ceiling on held memory
+/// evicts idle backing first ([`evict_idle`]). Without a ceiling (`held_limit` 0) it never does.
+pub(crate) fn idle_vm_reclaim_feature() -> u64 {
+    idle_vm_reclaim_feature_for(
+        crate::memacct::LEDGER
+            .held_limit
+            .load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn idle_vm_reclaim_feature_for(held_limit: u64) -> u64 {
+    if held_limit != 0 {
+        kernel::uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64
+    } else {
+        0
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_idle_vm_reclaim_feature)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_came_up_short_is_not_repeated_at_once() {
+        assert_eq!(next_look(5, 0), 0);
+        assert_eq!(next_look(5, 1), 5 + RECLAIM_QUIET_NS);
+        assert_eq!(next_look(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn reported_only_with_a_ceiling() {
+        assert_eq!(idle_vm_reclaim_feature_for(1 << 30), 1 << 49);
+        assert_eq!(idle_vm_reclaim_feature_for(0), 0);
+    }
+
+    #[test]
+    fn slow_enter_mirrors_evicted_and_closed_transitions() {
+        let gate = Gate::new().unwrap();
+        assert!(!gate.needs_slow_enter());
+
+        let lease = Gate::enter(&gate, || Ok(())).unwrap();
+        assert!(!gate.needs_slow_enter());
+
+        gate.note_evicted();
+        assert!(gate.needs_slow_enter());
+        drop(lease);
+        assert!(gate.needs_slow_enter());
+
+        let mut restored = 0usize;
+        let lease = Gate::enter(&gate, || {
+            restored += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, 1);
+        assert!(!gate.needs_slow_enter());
+        drop(lease);
+
+        gate.close();
+        assert!(gate.needs_slow_enter());
+        assert!(matches!(Gate::enter(&gate, || Ok(())), Err(ENOENT)));
+    }
+}
+
 fn now_ns() -> u64 {
     <kernel::time::Monotonic as kernel::time::ClockSource>::ktime_get() as u64
 }
@@ -59,6 +182,9 @@ impl State {
 pub(crate) struct Gate {
     #[pin]
     state: Mutex<State>,
+    /// Lock-free mirror of `state.closed || state.busy || state.evicted`, updated
+    /// under `state` so active jobs can fast-path without locking the gate.
+    slow_enter: AtomicBool,
     #[pin]
     ready: CondVar,
 }
@@ -78,12 +204,25 @@ impl Gate {
             pin_init!(Self {
                 state <- new_mutex!(
                     State { last_active: now_ns(), ..State::default() },
-                    "Asahi residency"
+                    "Aurora residency"
                 ),
-                ready <- new_condvar!("Asahi residency ready"),
+                slow_enter: AtomicBool::new(false),
+                ready <- new_condvar!("Aurora residency ready"),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn update_slow_enter(&self, state: &State) {
+        self.slow_enter.store(
+            state.closed || state.busy || state.evicted,
+            Ordering::Release,
+        );
+    }
+
+    /// Returns whether entering residency requires the gate lock (closed, busy, or evicted).
+    pub(super) fn needs_slow_enter(&self) -> bool {
+        self.slow_enter.load(Ordering::Acquire)
     }
 
     /// Only a previous pressure eviction can cause restoration or waiting.
@@ -116,6 +255,7 @@ impl Gate {
             }
             // No new reader can enter until every retained mapping is restored.
             state.busy = true;
+            gate.update_slow_enter(&state);
             drop(state);
             let started = now_ns();
             let result = restore();
@@ -127,6 +267,7 @@ impl Gate {
                 state.restored_at = now;
                 state.restore_cost = now.saturating_sub(started);
             }
+            gate.update_slow_enter(&state);
             drop(state);
             gate.ready.notify_all();
             result?;
@@ -172,6 +313,7 @@ impl Gate {
             return None;
         }
         state.busy = true;
+        gate.update_slow_enter(&state);
         Some(Reclaim {
             gate: gate.clone(),
             changed: false,
@@ -181,6 +323,7 @@ impl Gate {
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
+        self.update_slow_enter(&state);
         while state.busy {
             self.ready.wait(&mut state);
         }
@@ -207,7 +350,9 @@ impl Gate {
     /// A page-table mutation happened outside a `Reclaim` (the purge path runs
     /// on busy VMs). The next `enter` restores every INVALIDATED mapping.
     pub(crate) fn note_evicted(&self) {
-        self.state.lock().evicted = true;
+        let mut state = self.state.lock();
+        state.evicted = true;
+        self.update_slow_enter(&state);
     }
 }
 
@@ -223,6 +368,7 @@ impl Drop for Reclaim {
         let mut state = self.gate.state.lock();
         state.evicted |= self.changed;
         state.busy = false;
+        self.gate.update_slow_enter(&state);
         drop(state);
         self.gate.ready.notify_all();
     }
@@ -233,8 +379,8 @@ impl Drop for Lease {
         let mut state = self.gate.state.lock();
         debug_assert!(state.users != 0);
         state.users -= 1;
-        state.last_active = now_ns();
         if state.users == 0 {
+            state.last_active = now_ns();
             drop(state);
             self.gate.ready.notify_all();
         }
@@ -331,6 +477,9 @@ impl VmShrinker {
             kernel::bindings::shrinker_register(raw);
             kernel::bindings::shrinker_register(kept);
         }
+        IDLE_VMS
+            .lock()
+            .push(core::ptr::from_ref(&*owner) as usize, GFP_KERNEL)?;
         Ok(owner)
     }
 
@@ -400,6 +549,8 @@ impl VmShrinker {
 
 impl Drop for VmShrinker {
     fn drop(&mut self) {
+        let this = core::ptr::from_ref(&*self) as usize;
+        IDLE_VMS.lock().retain(|owner| *owner != this);
         for raw in [self.kept, self.raw] {
             if !raw.is_null() {
                 // SAFETY: This owns the sole registration; free drains callbacks
@@ -408,6 +559,41 @@ impl Drop for VmShrinker {
             }
         }
     }
+}
+
+/// Only uncached aliases can use reclaim's direct leaf removal. The private
+/// reservation excludes mapping changes until backing release. The GEM mutex
+/// protects the alias list and must not block a pressure scan.
+fn reclaimable_aliases(
+    _reservation: &gpuvm::PrivateGpuVmGuard<'_, VmInner>,
+    bo: &gpuvm::GpuVmBo<VmInner>,
+) -> bool {
+    use kernel::bindings;
+
+    // SAFETY: The private BO and its GEM object are retained by the linked VAs.
+    let (list, mutex) = unsafe {
+        let raw = bo.as_raw();
+        (
+            &raw const (*raw).list.gpuva,
+            &raw mut (*(*raw).obj).gpuva.lock,
+        )
+    };
+    // SAFETY: This is the initialized GEM GPUVA mutex and holds no Rust data.
+    let Some(_lock) = (unsafe { kernel::sync::Mutex::<()>::from_raw(mutex) }).try_lock() else {
+        return false;
+    };
+    // SAFETY: The mutex protects the list links, and the reservation protects flags.
+    unsafe {
+        let mut node = (*list).next;
+        while node != list.cast_mut() {
+            let va = kernel::container_of!(node, bindings::drm_gpuva, gem.entry);
+            if (*va).flags & GPUVA_CACHED != 0 {
+                return false;
+            }
+            node = (*node).next;
+        }
+    }
+    true
 }
 
 impl Vm {
@@ -461,25 +647,34 @@ impl Vm {
         let mut pages = 0usize;
         // SAFETY: Counting changes no logical mapping/list. Private BOs share
         // this reservation; linked aliases retain their borrowed BO and GEM.
-        let _ = unsafe { inner.for_each_private_bo(|_, bo| {
+        let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             let object = bo.obj();
-            // Count retained backing on idle VMs, and purgeable contents even if idle
-            // reclaim already released the table. Never wait on the BO mutex under resv.
+            // Count retained backing on idle VMs, including pages that CPU faults populated
+            // after idle reclaim released the table, and purgeable contents even if it did.
+            // Never wait on the BO mutex under resv.
             let Some(segments) = bo.data().segments.try_lock() else { return Ok(true); };
             let advised = object.madv_locked() > 0;
+            let resident = object.resident_pages_locked();
             let releasable = if segments.is_some() {
                 object.sole_sg_lease_releasable_locked()
             } else {
-                (advised || object.has_sg_table_locked())
-                    && object.unleased_pages_releasable_locked()
+                (advised || resident != 0) && object.unleased_pages_releasable_locked()
             };
             let counted = if advised {
                 !kept
             } else {
                 idle && object.keep_resident() == kept
             };
-            if object.idle_reclaim_candidate() && counted && releasable {
-                pages = pages.saturating_add(object.size() / kernel::page::PAGE_SIZE);
+            if object.idle_reclaim_candidate()
+                && counted
+                && releasable
+                && reclaimable_aliases(inner, bo)
+            {
+                pages = pages.saturating_add(if advised {
+                    object.size() / kernel::page::PAGE_SIZE
+                } else {
+                    resident
+                });
             }
             Ok(true)
         }) };
@@ -516,7 +711,10 @@ impl Vm {
         let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
             if purged >= target { return Ok(false); }
             let object = bo.obj();
-            if !object.idle_reclaim_candidate() || object.madv_locked() <= 0 {
+            if !object.idle_reclaim_candidate()
+                || object.madv_locked() <= 0
+                || !reclaimable_aliases(inner, bo)
+            {
                 return Ok(true);
             }
             {
@@ -555,7 +753,6 @@ impl Vm {
                 *segments = None;
             }
             if object.purge_locked().is_ok() {
-                crate::gem::set_mapping_held(object, false);
                 purged = purged.saturating_add(object.size() / kernel::page::PAGE_SIZE);
             } else {
                 gate.note_evicted();
@@ -612,7 +809,10 @@ impl Vm {
             let _ = unsafe { inner.for_each_private_bo(|inner, bo| {
                 if unpinned >= target { return Ok(false); }
                 let object = bo.obj();
-                if !object.idle_reclaim_candidate() || object.keep_resident() != keep_pass {
+                if !object.idle_reclaim_candidate()
+                    || object.keep_resident() != keep_pass
+                    || !reclaimable_aliases(inner, bo)
+                {
                     return Ok(true);
                 }
                 {
@@ -622,8 +822,10 @@ impl Vm {
                         object.sole_sg_lease_releasable_locked()
                     } else {
                         // A competing lease may have made the previous release fail after we
-                        // dropped our segments. Retry that table, but do not count empty backing.
-                        object.has_sg_table_locked() && object.unleased_pages_releasable_locked()
+                        // dropped our segments: retry that table. Or CPU faults populated pages
+                        // after an earlier release: revoke them. Do not count empty backing.
+                        object.resident_pages_locked() != 0
+                            && object.unleased_pages_releasable_locked()
                     };
                     if !releasable { return Ok(true); }
                 }
@@ -648,9 +850,9 @@ impl Vm {
                 // Every private GPUVA alias was removed from the device page
                 // tables above. Kernel mappings and other SG owners are excluded;
                 // the C/Rust backing helper rechecks exclusion before release.
+                let resident = object.resident_pages_locked();
                 if object.release_idle_pages_locked().is_ok() {
-                    crate::gem::set_mapping_held(object, false);
-                    unpinned = unpinned.saturating_add(object.size() / kernel::page::PAGE_SIZE);
+                    unpinned = unpinned.saturating_add(resident);
                 }
                 Ok(unpinned < target)
             }) };

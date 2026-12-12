@@ -17,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 
 #define APPLE_SPI_CTRL			0x000
 #define APPLE_SPI_CTRL_RUN		BIT(0)
@@ -153,12 +154,15 @@ struct apple_spi {
 	spinlock_t        lock;         /* protects the state below and IE */
 	bool              active;
 	bool              threaded_tx; /* transmit-only fallback */
+	bool              pack_be;      /* 8-bit stream packed into BE words */
 	const void        *tx_ptr;
 	void              *rx_ptr;
 	u32               remaining_tx;
 	u32               remaining_rx;
 	u32               xfer_flags;   /* completions still awaited */
 	unsigned int      bytes_per_word;
+	u32               mode_cfg;     /* CPHA/CPOL/LSB_FIRST cached for re-init */
+	bool              needs_init;   /* re-init once after system sleep/hibernation */
 };
 
 static inline void reg_write(struct apple_spi *spi, int offset, u32 value)
@@ -190,15 +194,18 @@ static void apple_spi_init(struct apple_spi *spi)
 	/* Reset FIFOs */
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
 
-	/* Configure defaults */
+	/* Configure defaults, keeping any active bus mode (e.g. Mode 2 CPOL=1) */
 	reg_write(spi, APPLE_SPI_CFG,
 		  FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
 		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
-		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B));
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  spi->mode_cfg);
 
-	/* Disable IRQs */
+	/* Disable and clear IRQs */
 	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
 	reg_write(spi, APPLE_SPI_IE_XFER, 0);
+	reg_write(spi, APPLE_SPI_IF_FIFO, ~0U);
+	reg_write(spi, APPLE_SPI_IF_XFER, ~0U);
 
 	/* Disable delays */
 	reg_write(spi, APPLE_SPI_DELAY_PRE, 0);
@@ -303,6 +310,7 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
 		   (device->mode & SPI_LSB_FIRST ? APPLE_SPI_CFG_LSB_FIRST : 0));
 
 	/* Update core config */
+	spi->mode_cfg = cfg;
 	reg_mask(spi, APPLE_SPI_CFG,
 		 APPLE_SPI_CFG_CPHA | APPLE_SPI_CFG_CPOL | APPLE_SPI_CFG_LSB_FIRST, cfg);
 
@@ -320,7 +328,29 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
 	return 0;
 }
 
-static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *t)
+/*
+ * Pack an 8-bit MSB-first transfer longer than one FIFO into wider hardware
+ * words (32-bit or 16-bit) so each 8-entry FIFO threshold services 32 or 16
+ * bytes instead of 8. Because APPLE_SPI_WORD_DELAY is zero, shifting a
+ * big-endian packed word MSB-first produces the same wire bit order as
+ * shifting its constituent bytes individually.
+ */
+static unsigned int apple_spi_pack_bytes(const struct spi_device *device,
+					 const struct spi_transfer *t)
+{
+	if (t->bits_per_word != 8 || (device->mode & SPI_LSB_FIRST))
+		return 0;
+	if (t->len <= APPLE_SPI_FIFO_DEPTH)
+		return 0;
+	if (!(t->len % 4))
+		return 4;
+	if (!(t->len % 2))
+		return 2;
+	return 0;
+}
+
+static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *t,
+				    unsigned int bits_per_word)
 {
 	u32 cr, fifo_threshold;
 
@@ -333,7 +363,7 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
 
 	/* Update bits per word */
 	reg_mask(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_BITS,
-		 FIELD_PREP(APPLE_SPI_SHIFTCFG_BITS, t->bits_per_word));
+		 FIELD_PREP(APPLE_SPI_SHIFTCFG_BITS, bits_per_word));
 
 	/* We will want to poll if the time we need to wait is
 	 * less than the context switching time.
@@ -342,7 +372,7 @@ static bool apple_spi_prep_transfer(struct apple_spi *spi, struct spi_transfer *
 	 *    200000 * bits_per_word * fifo_threshold <= hz
 	 */
 	fifo_threshold = APPLE_SPI_FIFO_DEPTH / 2;
-	return (200000 * t->bits_per_word * fifo_threshold) <= t->effective_speed_hz;
+	return (200000U * bits_per_word * fifo_threshold) <= t->effective_speed_hz;
 }
 
 static int apple_spi_poll(struct apple_spi *spi, u32 fifo_bit, u32 xfer_bit)
@@ -369,6 +399,8 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 		return;
 
 	inuse = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_TX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (inuse >= APPLE_SPI_FIFO_DEPTH)
+		return;
 	words = wrote = min_t(u32, *left, APPLE_SPI_FIFO_DEPTH - inuse);
 
 	if (!words)
@@ -384,20 +416,36 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 			reg_write(spi, APPLE_SPI_TXDATA, *p++);
 		break;
 	}
-	case 2: {
-		const u16 *p = *tx_ptr;
+	case 2:
+		if (spi->pack_be) {
+			const u8 *p = *tx_ptr;
 
-		while (words--)
-			reg_write(spi, APPLE_SPI_TXDATA, *p++);
-		break;
-	}
-	case 4: {
-		const u32 *p = *tx_ptr;
+			while (words--) {
+				reg_write(spi, APPLE_SPI_TXDATA, get_unaligned_be16(p));
+				p += 2;
+			}
+		} else {
+			const u16 *p = *tx_ptr;
 
-		while (words--)
-			reg_write(spi, APPLE_SPI_TXDATA, *p++);
+			while (words--)
+				reg_write(spi, APPLE_SPI_TXDATA, *p++);
+		}
 		break;
-	}
+	case 4:
+		if (spi->pack_be) {
+			const u8 *p = *tx_ptr;
+
+			while (words--) {
+				reg_write(spi, APPLE_SPI_TXDATA, get_unaligned_be32(p));
+				p += 4;
+			}
+		} else {
+			const u32 *p = *tx_ptr;
+
+			while (words--)
+				reg_write(spi, APPLE_SPI_TXDATA, *p++);
+		}
+		break;
 	default:
 		WARN_ON(1);
 	}
@@ -408,46 +456,72 @@ static void apple_spi_tx(struct apple_spi *spi, const void **tx_ptr, u32 *left,
 static void apple_spi_rx(struct apple_spi *spi, void **rx_ptr, u32 *left,
 			 unsigned int bytes_per_word)
 {
-	u32 words, read;
+	u32 avail, words, read, excess;
 
 	if (!*rx_ptr)
 		return;
 
-	words = read = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
-	WARN_ON(words > *left);
-
-	if (!words)
+	avail = FIELD_GET(APPLE_SPI_FIFOSTAT_LEVEL_RX, reg_read(spi, APPLE_SPI_FIFOSTAT));
+	if (!avail)
 		return;
 
-	*left -= min_t(u32, *left, words);
+	if (avail > *left)
+		pr_warn_ratelimited("apple-spi: RX FIFO level %u exceeds remaining %u words\n",
+				    avail, *left);
 
-	switch (bytes_per_word) {
-	case 1: {
-		u8 *p = *rx_ptr;
+	read = min_t(u32, avail, *left);
+	words = read;
+	excess = avail - read;
+	*left -= read;
 
-		while (words--)
-			*p++ = reg_read(spi, APPLE_SPI_RXDATA);
-		break;
+	if (words) {
+		switch (bytes_per_word) {
+		case 1: {
+			u8 *p = *rx_ptr;
+
+			while (words--)
+				*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			break;
+		}
+		case 2:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
+
+				while (words--) {
+					put_unaligned_be16(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 2;
+				}
+			} else {
+				u16 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			}
+			break;
+		case 4:
+			if (spi->pack_be) {
+				u8 *p = *rx_ptr;
+
+				while (words--) {
+					put_unaligned_be32(reg_read(spi, APPLE_SPI_RXDATA), p);
+					p += 4;
+				}
+			} else {
+				u32 *p = *rx_ptr;
+
+				while (words--)
+					*p++ = reg_read(spi, APPLE_SPI_RXDATA);
+			}
+			break;
+		default:
+			WARN_ON(1);
+		}
+
+		*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
 	}
-	case 2: {
-		u16 *p = *rx_ptr;
 
-		while (words--)
-			*p++ = reg_read(spi, APPLE_SPI_RXDATA);
-		break;
-	}
-	case 4: {
-		u32 *p = *rx_ptr;
-
-		while (words--)
-			*p++ = reg_read(spi, APPLE_SPI_RXDATA);
-		break;
-	}
-	default:
-		WARN_ON(1);
-	}
-
-	*rx_ptr = ((u8 *)*rx_ptr) + bytes_per_word * read;
+	while (excess--)
+		(void)reg_read(spi, APPLE_SPI_RXDATA);
 }
 
 static u32 apple_spi_fifo_flags(struct apple_spi *spi)
@@ -526,16 +600,18 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 				  struct spi_transfer *t)
 {
 	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
-	bool poll = apple_spi_prep_transfer(spi, t);
+	unsigned int pack_bytes = apple_spi_pack_bytes(device, t);
+	unsigned int bits_per_word = pack_bytes ? pack_bytes * 8 : t->bits_per_word;
+	bool poll = apple_spi_prep_transfer(spi, t, bits_per_word);
 	unsigned int bytes_per_word;
 	unsigned long flags;
 	u32 words, fifo_flags;
 	int retries = 100;
 	int ret = 0;
 
-	if (t->bits_per_word > 16)
+	if (bits_per_word > 16)
 		bytes_per_word = 4;
-	else if (t->bits_per_word > 8)
+	else if (bits_per_word > 8)
 		bytes_per_word = 2;
 	else
 		bytes_per_word = 1;
@@ -546,6 +622,7 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	spi->remaining_tx = t->tx_buf ? words : 0;
 	spi->remaining_rx = t->rx_buf ? words : 0;
 	spi->bytes_per_word = bytes_per_word;
+	spi->pack_be = pack_bytes != 0;
 	spi->threaded_tx = t->tx_buf && !t->rx_buf;
 
 	/* Reset FIFOs */
@@ -617,7 +694,7 @@ static int apple_spi_transfer_one(struct spi_controller *ctlr, struct spi_device
 	} else {
 		/* Allow for the transfer itself on top of the usual timeout. */
 		unsigned long ms = APPLE_SPI_TIMEOUT_MS +
-			DIV_ROUND_UP_ULL((u64)words * t->bits_per_word * 1000,
+			DIV_ROUND_UP_ULL((u64)words * bits_per_word * 1000,
 					 max(t->effective_speed_hz, 1U));
 
 		reinit_completion(&spi->done);
@@ -697,6 +774,8 @@ static int apple_spi_probe(struct platform_device *pdev)
 		return irq;
 	spi->irq = irq;
 
+	apple_spi_init(spi);
+
 	ret = devm_request_irq(&pdev->dev, irq, apple_spi_irq, 0,
 			       dev_name(&pdev->dev), spi);
 	if (ret)
@@ -724,12 +803,12 @@ static int apple_spi_probe(struct platform_device *pdev)
 	ctlr->use_gpio_descriptors = true;
 	ctlr->auto_runtime_pm = true;
 
+	platform_set_drvdata(pdev, ctlr);
+
 	pm_runtime_set_active(&pdev->dev);
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret < 0)
 		return ret;
-
-	apple_spi_init(spi);
 
 	ret = devm_spi_register_controller(&pdev->dev, ctlr);
 	if (ret < 0)
@@ -737,6 +816,71 @@ static int apple_spi_probe(struct platform_device *pdev)
 
 	return 0;
 }
+
+/*
+ * Re-initialize controller registers after system sleep/hibernation (needs_init)
+ * or when a genpd-backed power domain powered off at runtime idle (CFG reset to
+ * non-IRQ mode). Skip unnecessary re-init when registers are still intact so
+ * normal runtime PM does not disturb Mode 2 (CPOL=1) Mesa Touch ID sensors; when
+ * re-init does run, apple_spi_init() preserves spi->mode_cfg (CPOL/CPHA/LSB).
+ */
+static void apple_spi_runtime_resume_reinit(struct apple_spi *spi)
+{
+	u32 cfg = reg_read(spi, APPLE_SPI_CFG);
+
+	if (!spi->needs_init &&
+	    FIELD_GET(APPLE_SPI_CFG_MODE, cfg) == APPLE_SPI_CFG_MODE_IRQ)
+		return;
+
+	apple_spi_init(spi);
+	spi->needs_init = false;
+}
+
+static int apple_spi_runtime_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+
+	apple_spi_runtime_resume_reinit(spi);
+	return 0;
+}
+
+static int apple_spi_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+	int ret;
+
+	ret = spi_controller_suspend(ctlr);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		spi_controller_resume(ctlr);
+		return ret;
+	}
+
+	spi->needs_init = true;
+	return 0;
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	return spi_controller_resume(ctlr);
+}
+
+static const struct dev_pm_ops apple_spi_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_spi_suspend, apple_spi_resume)
+	RUNTIME_PM_OPS(NULL, apple_spi_runtime_resume, NULL)
+};
 
 static const struct of_device_id apple_spi_of_match[] = {
 	{ .compatible = "apple,t8103-spi", },
@@ -750,6 +894,7 @@ static struct platform_driver apple_spi_driver = {
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);

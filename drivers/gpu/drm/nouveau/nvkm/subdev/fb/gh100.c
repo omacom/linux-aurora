@@ -23,6 +23,7 @@ gh100_fb_sysmem_flush_page_init(struct nvkm_fb *fb)
 static const struct nvkm_fb_func
 gh100_fb = {
 	.sysmem.flush_page_init = gh100_fb_sysmem_flush_page_init,
+	.sysmem.flush_page_bits = 52,
 	.vidmem.size = ga102_fb_vidmem_size,
 };
 

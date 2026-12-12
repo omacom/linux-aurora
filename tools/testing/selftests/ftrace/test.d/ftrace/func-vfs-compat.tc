@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# description: ftrace - trace VFS operations through both sets of function names
+# requires: set_ftrace_pid set_ftrace_filter options/function-fork function:tracer
+# flags: instance
+
+# Limit the trace to this shell and the utilities it starts.
+echo 0 > tracing_on
+read -r pid rest < /proc/self/stat
+echo "$pid" > set_ftrace_pid
+echo 1 > options/function-fork
+
+functions="do_file_open do_filp_open filename_mkdirat do_mkdirat
+	filename_linkat do_linkat filename_renameat2 do_renameat2
+	filename_unlinkat do_unlinkat filename_rmdir do_rmdir"
+for func in $functions; do
+	echo "$func" >> set_ftrace_filter
+done
+
+echo function > current_tracer
+echo > trace
+echo 1 > tracing_on
+mkdir "$TMPDIR/vfs"
+echo test > "$TMPDIR/vfs/a"
+ln "$TMPDIR/vfs/a" "$TMPDIR/vfs/b"
+mv "$TMPDIR/vfs/a" "$TMPDIR/vfs/c"
+rm "$TMPDIR/vfs/b" "$TMPDIR/vfs/c"
+rmdir "$TMPDIR/vfs"
+echo 0 > tracing_on
+
+for func in $functions; do
+	grep -Eq "[[:space:]]$func([[:space:]]|$)" trace
+done

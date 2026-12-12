@@ -70,6 +70,13 @@ properties:
           - const: sense
           - const: cout
           - const: cin
+      - description:
+          The speakers without V/I sense and the headset jack, on a Mac without
+          microphones
+        items:
+          - const: spkr
+          - const: cout
+          - const: cin
       - description: The microphones and the headset jack
         items:
           - const: dma
@@ -94,6 +101,19 @@ properties:
       The DART stream of the firmware's low-power microphone I/O buffer. The
       host allocates the ring the low-power microphone is produced into
       through it; a node without it has no low-power microphone stream.
+
+  apple,lpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the low-power microphone begins capture.
+
+  apple,hpai-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Internal display controller that confirms the kernel-owned indicator
+      before the microphone array begins capture. Without it the array
+      captures without a display indicator.
 
   "#sound-dai-cells":
     const: 1

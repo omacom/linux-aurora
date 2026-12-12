@@ -411,6 +411,8 @@ pub(crate) struct Engine {
     pub(crate) chan_wait: bool,
     /// A ready job waits for an ASID held by a completing failed job.
     pub(crate) slot_wait: bool,
+    /// Busy/idle edge tracking reported to the PMP CPU memory-floor governor.
+    pub(crate) pmp_floor: super::power::PmpFloorBusy,
     /// Progress tracking of the oldest prefix.
     pub(crate) progress_flight: u64,
     pub(crate) progress: [Option<u32>; 3],
@@ -455,6 +457,7 @@ impl Engine {
             rebuild_live: false,
             chan_wait: false,
             slot_wait: false,
+            pmp_floor: super::power::PmpFloorBusy::new(),
             progress_flight: 0,
             progress: [None; 3],
             stats: Stats::default(),
@@ -633,6 +636,32 @@ impl Firmware {
             let affine = self.engine.pick_affine(rr, max_inflight, now);
             let behind = !self.engine.flights.is_empty();
             let job = self.engine.pending[affine.unwrap_or(rr)].clone();
+            // A job of a VM that already failed or was found guilty during recovery is never
+            // published: it would run the same broken work again. Wait if an earlier prefix of
+            // this job is still in flight, or if recovery marked the VM guilty but its own
+            // deferred completion has not recorded the sticky errno yet (so we never race EIO
+            // ahead of ETIMEDOUT in the VM error mirror); otherwise unpend and fail it cleanly.
+            if job.vm.status.get() != 0 || job.vm.status.recovery_guilty() {
+                let in_flight = self.engine.flights.iter().any(|f| {
+                    Arc::ptr_eq(&f.job, &job) || f.group.iter().any(|g| Arc::ptr_eq(g, &job))
+                });
+                if in_flight {
+                    break;
+                }
+                if job.vm.status.get() == 0 {
+                    self.engine.slot_wait = true;
+                    break;
+                }
+                dev_info!(
+                    self.graph.dev.as_ref(),
+                    "G15: not publishing job {} ({}) of a failed VM\n",
+                    job.id,
+                    job.owner
+                );
+                self.engine.unpend(&job);
+                complete(done, &job, Err(EIO));
+                continue;
+            }
             // Inside a renumbering margin nothing is published behind a flight: the flights
             // drain and the next publication renumbers the stamps while idle (once every ~8.7M
             // renders or ~4.0M computes with margins of 100000).
@@ -1202,6 +1231,9 @@ impl Firmware {
         }
         // Compute on channel 2, then FS on channel 1, then TA on channel 0.
         let mut posted = writes;
+        if posted.is_ok() && (computes != 0 || renders != 0) {
+            self.engine.pmp_floor.report(true);
+        }
         if posted.is_ok() && computes != 0 {
             let rec = SubmitRecord {
                 qinfo: self.graph.compute.qinfo.va,

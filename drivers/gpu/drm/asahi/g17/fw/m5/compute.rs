@@ -403,6 +403,7 @@ pub(crate) fn main(args: &RegisterArgs) -> Result<[RegisterWrite; MAIN_COUNT]> {
 ])
 }
 
+#[cfg(CONFIG_KUNIT)]
 fn program(args: &RegisterArgs) -> Result<([RegisterWrite; MAIN_COUNT + 4], usize)> {
     let main = main(args)?;
     let mut writes = [RegisterWrite::new(0, 0); MAIN_COUNT + 4];
@@ -544,55 +545,179 @@ static_assert!(core::mem::offset_of!(Descriptor, tail) == 0xfac);
 
 // SAFETY: Every field consists only of integer values and their arrays.
 unsafe impl Zeroable for Descriptor {}
+// SAFETY: Every field consists only of integer values and their arrays, with no interior
+// mutability and all bit patterns valid.
+unsafe impl kernel::transmute::FromBytes for Descriptor {}
 
 impl Descriptor {
     /// Fill the entire prefix; no address or register becomes visible before
     /// validation completes. The owner publishes only after this returns.
     pub(crate) fn write(&mut self, args: &DescriptorArgs) -> Result {
-        self.populate::<true>(args)
+        self.populate::<true, false>(args)
     }
 
     /// Populate a prefix already cleared by `KernelObject::initialize`.
     /// The caller must provide all-zero storage so reserved bytes stay zero.
     pub(crate) fn write_zeroed(&mut self, args: &DescriptorArgs) -> Result {
-        self.populate::<false>(args)
+        self.populate::<false, false>(args)
     }
 
-    fn populate<const CLEAR: bool>(&mut self, args: &DescriptorArgs) -> Result {
-        if args.cdm_end_va < args.registers.cdm_va || args.qid >= 128 {
+    /// Populate a prefix in place in a ring slot that started zero-initialized and has only been
+    /// written by earlier `Descriptor` publications or firmware execution.
+    ///
+    /// Overwrites every live field directly and clears only the bounded ranges that a prior
+    /// publication or firmware execution may have dirtied (trailing main register slots,
+    /// `firmware_timestamps`, and unused bytes of `tail`), avoiding a full 4 KiB clear and
+    /// intermediate stack copies of the register programs.
+    pub(crate) fn write_in_place(&mut self, args: &DescriptorArgs) -> Result {
+        self.populate::<false, true>(args)
+    }
+
+    fn populate<const CLEAR_ALL: bool, const CLEAR_STALE: bool>(
+        &mut self,
+        args: &DescriptorArgs,
+    ) -> Result {
+        let r = &args.registers;
+        if args.cdm_end_va < r.cdm_va || args.qid >= 128 {
             return Err(EINVAL);
         }
-        let (main, count) = program(&args.registers)?;
-        let alternate = alternate(&args.registers)?;
+        r.validate()?;
         let main_va = offset_va(args.descriptor_va, 0x40)?;
         let alternate_va = offset_va(args.descriptor_va, 0x760)?;
-        // Also validate the kick's encodable addresses before mutating storage.
-        bindings(args.descriptor_va, args.registers.scratch, args.registers.matrix_ops)?;
-        if CLEAR {
+        // Validate the kick's encodable addresses and every derived register address before
+        // mutating storage.
+        bindings(args.descriptor_va, r.scratch, r.matrix_ops)?;
+
+        let preempt = r.preempt_va;
+        let state = u64::from(r.preempt_state_offset);
+        let preempt_0 = offset_va(preempt, state)?;
+        let preempt_8 = offset_va(preempt, state + 8)?;
+        let preempt_16 = offset_va(preempt, state + 16)?;
+        let preempt_24 = offset_va(preempt, state + 24)?;
+
+        let operand = r.operand_va;
+        let region = u64::from(r.operand_region_bytes);
+        let operand_2r_800 = offset_va(operand, region * 2 + 0x800)?;
+        let operand_aux = offset_va(operand, r.operand_aux_offset.into())?;
+        let operand_r_405 = offset_va(operand, region + 0x405)?;
+        let operand_2r_400 = offset_va(operand, region * 2 + 0x400)?;
+        let operand_5 = offset_va(operand, 5)?;
+        let operand_r = offset_va(operand, region)?;
+
+        if CLEAR_ALL {
             super::super::clear(self);
         }
+
+        let ids = r.object_ids;
+        let intersection = r.intersection.words();
+        let key = work_key(r.context_id, r.work_state);
+        let scratch_enabled = r.scratch.enabled();
+
         self.tag = 3;
         self.submit_sequence = args.submit_sequence;
-        self.context_id = args.registers.context_id.into();
+        self.context_id = r.context_id.into();
         self.work_state_va = args.work_state_va;
-        self.checkpoints = args.registers.scratch.checkpoints().map(|n| n + if args.registers.matrix_ops { 2 } else { 0 });
-        super::set_register_array(&mut self.registers, main_va, &main[..count])?;
-        super::set_register_array(&mut self.alternate, alternate_va, &alternate)?;
-        self.preempt_va = args.registers.preempt_va;
+        self.checkpoints = r
+            .scratch
+            .checkpoints()
+            .map(|n| n + if r.matrix_ops { 2 } else { 0 });
+
+        let entries = &mut self.registers.entries;
+        let mut count = 0usize;
+        macro_rules! emit {
+            ($reg:expr, $val:expr) => {{
+                entries[count] = RegisterWrite::new($reg, $val);
+                count += 1;
+            }};
+        }
+        if scratch_enabled {
+            emit!(0x17e1, 1);
+        }
+        if r.matrix_ops {
+            emit!(0x17f1, 1);
+        }
+        emit!(0x1a510, preempt);
+        emit!(0x1a420, r.cdm_va);
+        emit!(0x1a4d0, preempt_0);
+        emit!(0x1a4d8, preempt_8);
+        emit!(0x1a4e0, preempt_16);
+        emit!(0x1a4e8, preempt_24);
+        emit!(0x1a440, 0x154024201);
+        emit!(0x0d4a1, r.resource_control);
+        emit!(0x0d411, 0x200000001);
+        emit!(0x0a599, r.resource_policy);
+        emit!(0x1a458, r.dispatch_control);
+        emit!(0x101d9, 0x1c);
+        emit!(0x1a089, intersection[0]);
+        emit!(0x1a091, intersection[1]);
+        emit!(0x1a059, intersection[2]);
+        emit!(0x1a061, intersection[3]);
+        emit!(0x1a0b9, intersection[4]);
+        emit!(0x1a0c1, intersection[5]);
+        emit!(0x101d1, r.scratch.size_word());
+        emit!(0x0d479, u64::from(r.auxiliary_allocation));
+        emit!(0x1a0e9, r.scratch.stack_word());
+        emit!(0x1a141, r.scratch.driver_word());
+        emit!(0x107a1, r.scratch.window_word() | (u64::from(r.matrix_ops) << 25));
+        emit!(0x1a540, ids);
+        emit!(0x014a9, ids);
+        emit!(0x0a351, ids);
+        emit!(0x0a731, r.auxiliary_control);
+        emit!(0x10201, key);
+        emit!(0x10428, key);
+        emit!(0x14028, r.free_list_slot.into());
+        emit!(0x14070, r.usage_va | 1);
+        emit!(0x10229, operand_2r_800);
+        emit!(0x140a8, operand_aux);
+        if scratch_enabled {
+            emit!(0x17d9, 1);
+        }
+        if r.matrix_ops {
+            emit!(0x17e9, 1);
+        }
+        emit!(0x10099, operand_r_405);
+        emit!(0x10091, operand_2r_400);
+        emit!(0x0a5c1, operand_5);
+        emit!(0x0a5c9, operand_r);
+        emit!(0x0a731, 0);
+        emit!(0x1a440, 0x154024209);
+        emit!(0x0a599, 0x6000400020);
+        if CLEAR_STALE {
+            entries[count..MAIN_COUNT + 4].fill(RegisterWrite::new(0, 0));
+        }
+        self.registers.self_va = main_va;
+        self.registers.size = count as u32;
+
+        self.alternate.entries[0] = RegisterWrite::new(0x10099, operand_5);
+        self.alternate.entries[1] = RegisterWrite::new(0x10091, operand_r);
+        self.alternate.entries[2] = RegisterWrite::new(0x0a5c1, operand_r_405);
+        self.alternate.entries[3] = RegisterWrite::new(0x0a5c9, operand_2r_400);
+        self.alternate.self_va = alternate_va;
+        self.alternate.size = ALTERNATE_COUNT as u32;
+
+        self.preempt_va = preempt;
         self.cdm_end_va = args.cdm_end_va;
         self.control = 0x154024201;
-        self.predecessor_id = (args.registers.object_ids >> 32) as u32;
+        self.predecessor_id = (ids >> 32) as u32;
         self.unk_f28 = u32::MAX;
+        if CLEAR_STALE {
+            self.firmware_timestamps = [0; 2];
+        }
         self.stamp_va = args.stamp_va;
         self.stamp_value = args.stamp_value;
         self.qid = args.qid;
         self.channel_index = args.channel_index;
         self.kick_timestamp = args.kick_timestamp;
-        self.current_id = args.registers.object_ids as u32 as u64;
+        self.current_id = ids as u32 as u64;
         self.completion_ordinal = args.completion_ordinal;
         self.status_va = args.status_va;
         self.timestamp_va = args.timestamp_va;
-        let mut at = if args.common26_tail { COMMON26_TAIL_INSERT } else { 0 };
+
+        let start = if args.common26_tail { COMMON26_TAIL_INSERT } else { 0 };
+        if CLEAR_STALE && start != 0 {
+            self.tail[..start].fill(0);
+        }
+        let mut at = start;
         for field in [&args.shared_control_va.to_le_bytes()[..],
             &[u8::from(args.shared_control_va != 0)], &args.event_metadata,
             &args.usage_fw_va.to_le_bytes(), &args.completion_identity.to_le_bytes()]
@@ -600,6 +725,148 @@ impl Descriptor {
             self.tail[at..at + field.len()].copy_from_slice(field);
             at += field.len();
         }
+        if CLEAR_STALE {
+            self.tail[at..].fill(0);
+        }
         Ok(())
+    }
+}
+
+#[kunit_tests(asahi_g17_m5_compute_descriptor)]
+mod tests {
+    use super::*;
+
+    fn zeroed_descriptor() -> KBox<Descriptor> {
+        let mut desc = KBox::<Descriptor>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: `Descriptor` implements `Zeroable` and all-zero bytes are valid.
+        unsafe { core::ptr::write_bytes(desc.as_mut_ptr(), 0, 1) };
+        // SAFETY: `desc` was zero-initialized above.
+        unsafe { desc.assume_init() }
+    }
+
+    fn as_bytes(desc: &Descriptor) -> &[u8] {
+        // SAFETY: `Descriptor` is `#[repr(C, packed)]` of integer fields with no padding.
+        unsafe { core::slice::from_raw_parts((desc as *const Descriptor).cast(), size_of::<Descriptor>()) }
+    }
+
+    fn fixture(scratch_on: bool, matrix_ops: bool, common26_tail: bool, seq: u64) -> DescriptorArgs {
+        let scratch = ScratchRequest::new(if scratch_on { (1 << 32) | (1 << 24) | 8 } else { 0 }).unwrap();
+        let intersection = if scratch_on {
+            IntersectionTables::new(0x10_0004_0000, 0x4000, 0, 4, 0, 0).unwrap()
+        } else {
+            IntersectionTables::NONE
+        };
+        DescriptorArgs {
+            registers: RegisterArgs {
+                matrix_ops,
+                scratch,
+                intersection,
+                auxiliary_allocation: if scratch_on { 0x1234 } else { 0 },
+                preempt_va: 0x10_0001_0000,
+                cdm_va: 0x10_0002_0000,
+                operand_va: 0x10_0008_0000,
+                usage_va: 0x10_0006_0000,
+                free_list_slot: (seq as u32) & 7,
+                context_id: 3,
+                work_state: seq as u32,
+                object_ids: (seq << 32) | (seq + 1),
+                resource_policy: 0x6000400020,
+                preempt_state_offset: 0x40,
+                operand_region_bytes: 0x1000,
+                operand_aux_offset: 0x100,
+                operand_bytes: 0x4000,
+                resource_control: 0x100,
+                dispatch_control: 0x14c0_8afc,
+                auxiliary_control: u64::from(seq & 1),
+            },
+            descriptor_va: 0x10_0010_0000,
+            submit_sequence: seq,
+            work_state_va: 0x10_0007_0000,
+            cdm_end_va: 0x10_0002_0100,
+            stamp_va: [0x10_0009_0000, 0x10_0009_0008],
+            stamp_value: seq as u32 + 10,
+            qid: 7,
+            channel_index: (seq as u32) % 3,
+            kick_timestamp: 0x100 + seq,
+            completion_ordinal: seq as u32,
+            status_va: [0x10_000a_0000, 0x10_000a_0008],
+            timestamp_va: [0x10_000b_0000, 0x10_000b_0008],
+            shared_control_va: if common26_tail { 0x10_000c_0000 } else { 0 },
+            event_metadata: [seq as u8; 16],
+            usage_fw_va: 0x10_0006_0000,
+            completion_identity: 0x0400_0000_0000_0002,
+            common26_tail,
+        }
+    }
+
+    #[test]
+    fn write_in_place_matches_write_zeroed_from_dirty_slot() {
+        let mut reused = zeroed_descriptor();
+        // Start with the widest possible slot (scratch + matrix_ops + common26_tail).
+        reused.write_zeroed(&fixture(true, true, true, 1)).unwrap();
+
+        let mut seq = 2u64;
+        for scratch_on in [false, true] {
+            for matrix_ops in [false, true] {
+                for common26_tail in [false, true] {
+                    // Simulate firmware writing timestamps and common26 tail counter bytes.
+                    reused.firmware_timestamps = [0xdead_beef_cafe_0001, 0xdead_beef_cafe_0002];
+                    reused.tail[..COMMON26_TAIL_INSERT].copy_from_slice(&[0x55; COMMON26_TAIL_INSERT]);
+
+                    let args = fixture(scratch_on, matrix_ops, common26_tail, seq);
+                    reused.write_in_place(&args).unwrap();
+
+                    let mut fresh = zeroed_descriptor();
+                    fresh.write_zeroed(&args).unwrap();
+                    assert_eq!(as_bytes(&reused), as_bytes(&fresh));
+                    seq += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_in_place_matches_legacy_program_and_alternate() {
+        for scratch_on in [false, true] {
+            for matrix_ops in [false, true] {
+                let args = fixture(scratch_on, matrix_ops, false, 7);
+                let (expected_main, expected_count) = program(&args.registers).unwrap();
+                let expected_alt = alternate(&args.registers).unwrap();
+
+                let mut desc = zeroed_descriptor();
+                desc.write_in_place(&args).unwrap();
+                assert_eq!({ desc.registers.size }, expected_count as u32);
+                for i in 0..expected_count {
+                    assert_eq!({ desc.registers.entries[i].reg }, { expected_main[i].reg });
+                    assert_eq!({ desc.registers.entries[i].value }, { expected_main[i].value });
+                }
+                assert_eq!({ desc.alternate.size }, ALTERNATE_COUNT as u32);
+                for i in 0..ALTERNATE_COUNT {
+                    assert_eq!({ desc.alternate.entries[i].reg }, { expected_alt[i].reg });
+                    assert_eq!({ desc.alternate.entries[i].value }, { expected_alt[i].value });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_in_place_error_leaves_slot_untouched() {
+        let mut desc = zeroed_descriptor();
+        desc.write_zeroed(&fixture(true, false, false, 1)).unwrap();
+        let before = {
+            let mut copy = zeroed_descriptor();
+            copy.write_zeroed(&fixture(true, false, false, 1)).unwrap();
+            copy
+        };
+
+        let mut bad = fixture(false, false, false, 9);
+        bad.qid = 128;
+        assert!(desc.write_in_place(&bad).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&before));
+
+        let mut bad2 = fixture(false, false, false, 10);
+        bad2.registers.operand_va = 0x10_0008_0001; // unaligned
+        assert!(desc.write_in_place(&bad2).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&before));
     }
 }

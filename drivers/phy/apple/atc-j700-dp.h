@@ -475,6 +475,21 @@ static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_
 	int rate = -1, ret;
 
 	guard(mutex)(&p->lock);
+	if (((o->set_rate && !o->link_rate) || (o->set_lanes && !o->lanes)) &&
+	    p->hw->restore_after_pd_off && !p->cio_sleep.prepared &&
+	    READ_ONCE(p->pd_was_off) &&
+	    (!READ_ONCE(p->pd_state_forgotten) ||
+	     (!p->dp_owned_pmas && !p->dp_idle_pmas))) {
+		if (o->set_voltages)
+			return -EINVAL;
+		p->dp_link_rate = -1;
+		p->dp_owned_pmas = 0;
+		p->dp_idle_pmas = 0;
+		return 0;
+	}
+	ret = atcphy_restore_after_pd_off(p);
+	if (ret)
+		return ret;
 	if ((o->set_rate && !o->link_rate) || (o->set_lanes && !o->lanes))
 		return o->set_voltages ? -EINVAL : j700_dp_stop(p);
 	/* The last completed mode cannot describe a partially changed lane route. */

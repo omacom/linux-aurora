@@ -13469,6 +13469,8 @@ scan_all_maps:
 		 * Map pointer is not known at this call site (e.g. different
 		 * maps on merged paths).  Conservatively return the largest
 		 * key_size or value_size across all maps used by the program.
+		 * This upper bound can model a read, but cannot establish a
+		 * definite write or kill the previous contents of a stack slot.
 		 */
 		val = 0;
 		for (i = 0; i < env->used_map_cnt; i++) {
@@ -13486,8 +13488,7 @@ scan_all_maps:
 		}
 		if (!val)
 			return S64_MIN;
-		size = val;
-		goto out;
+		return val;
 	}
 	case ARG_PTR_TO_MEM:
 		if (at & MEM_FIXED_SIZE) {

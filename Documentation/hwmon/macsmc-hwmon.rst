@@ -37,6 +37,26 @@ The driver leaves fan policy to the SMC until userspace writes a nonzero
 shutdown and removal release only fans taken over by such a request; resume
 does not reapply it. A new target write is required after resume.
 
+A userspace target is a lease. It lapses ``fan_lease_s`` seconds (module
+parameter, 10 to 3600, default 120) after the last nonzero write, and the fan
+goes back to the SMC, so a fan tool that exits or crashes cannot leave a fan
+at a fixed speed. A tool that wants to keep a speed writes it again within the
+lease. The lease cannot be turned off.
+
+The SMC does no thermal management of a fan in manual mode. When the
+Devicetree gives ``apple,fan-guard-keys``, the driver watches those
+temperature channels every 2 s while userspace holds a fan. When the hottest
+of them reaches ``apple,fan-guard-millicelsius``, or cannot be read, every fan
+the driver may set runs at its maximum. Until the hottest is
+``apple,fan-guard-hysteresis-millicelsius`` below the limit, writes to
+``fanX_target`` (including 0) fail with -EAGAIN. Then the fans go back to the
+SMC. The driver has no built-in limit or margin: guard keys without both
+properties, or with none of the keys present, refuse manual control. The
+guard channels show the limit as ``tempX_crit`` and the release temperature
+as ``tempX_crit_hyst``. The module parameter ``fan_guard_c`` (degrees Celsius)
+can lower the limit, never raise it. Without ``apple,fan-guard-keys`` there is
+no temperature guard and only the lease applies.
+
 A kernel thermal policy (the M5 GPU governor) sets the fans through
 macsmc_hwmon_fans_request() (every fan whose node names its mode, target,
 minimum and maximum keys, with or without apple,fan-manual-control) or

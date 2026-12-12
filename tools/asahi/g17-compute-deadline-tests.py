@@ -5,7 +5,10 @@
 Firmware/allocation/locking boundaries are mocks. Binding theft is the review's
 legal interleaving: every successful build loses its idle binding before publish.
 The oracle measures one total budget, including nested waits, rather than a
-fresh timeout per attempt. Mutants must fail at the named assertion.
+fresh timeout per attempt. A publication attempt replays parked commands first;
+a predecessor that fails there has its fence signalled from the attempt's batch,
+off the device mutex, before any retry or wait, and then fails the packet.
+Mutants must fail at the named assertion.
 """
 from pathlib import Path
 import os
@@ -60,6 +63,12 @@ static NOW:AtomicU64=AtomicU64::new(0);static CALLS:AtomicUsize=AtomicUsize::new
 static MODE:AtomicUsize=AtomicUsize::new(0);static CANCEL:AtomicU64=AtomicU64::new(u64::MAX);
 static STATUS:AtomicU64=AtomicU64::new(u64::MAX);static CLOSED:AtomicBool=AtomicBool::new(false);
 static REPORTED:AtomicUsize=AtomicUsize::new(usize::MAX);
+// The refusal a failed predecessor meets, and whether its fence signalled.
+static REFUSAL:AtomicUsize=AtomicUsize::new(NONE);static SIGNALLED:AtomicBool=AtomicBool::new(false);
+// Where an attempt is refused with a failed predecessor queued in its batch.
+const NONE:usize=0;const UNBOUND:usize=1;const SIBLING:usize=2;const OUTER:usize=3;const PUBLICATION:usize=4;
+fn refusal()->usize{REFUSAL.load(Ordering::SeqCst)}
+thread_local!{static STATE_HELD:Cell<bool>=const{Cell::new(false)};}
 fn now_ns()->u64{NOW.load(Ordering::SeqCst)}
 fn advance(ns:u64){NOW.fetch_add(ns,Ordering::SeqCst);assert!(now_ns()<=PUBLICATION_WAIT_NS+4_000_000_000,"admission budget exceeded");}
 mod kernel{pub mod time{
@@ -82,35 +91,58 @@ impl Gate{
 struct Scratch;impl Scratch{fn pages(&self)->u16{0}}
 enum Validated{Compute{scratch:Scratch}}
 struct Status;impl Status{fn get(&self)->i32{if now_ns()>=STATUS.load(Ordering::SeqCst){-5}else{0}}}
-mod g17{pub mod job{#[derive(Clone,Copy,Debug,PartialEq)]pub enum Engine{Render,Compute}}}
+mod g17{pub mod job{#[derive(Clone,Copy,Debug,PartialEq)]pub enum Engine{Render,Compute}}pub mod context{#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum WorkStateBusy{Order,Full}}}
+use g17::context;
 // A work-state node is taken per engine: compute admission must ask for a compute one.
-struct Work;impl Work{fn acquire(&self,engine:g17::job::Engine)->Result<u32>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");if MODE.load(Ordering::SeqCst)==4{Err(EBUSY)}else{Ok(1)}}}
+static WORK_AVAIL:Available=Available;
+struct Work;impl Work{
+ fn acquire_detailed(&self,engine:g17::job::Engine)->Result<std::result::Result<u32,context::WorkStateBusy>>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");if MODE.load(Ordering::SeqCst)==4{Ok(Err(context::WorkStateBusy::Full))}else{Ok(Ok(1))}}
+ fn acquire(&self,engine:g17::job::Engine)->Result<u32>{match self.acquire_detailed(engine)?{Ok(w)=>Ok(w),Err(_)=>Err(EBUSY)}}
+ fn returns(&self)->&Available{&WORK_AVAIL}
+ fn turn_domain(&self)->&Available{&WORK_AVAIL}
+}
 struct Completion;impl Completion{fn status(&self)->Status{Status}fn work_state(&self)->Result<Work>{Ok(Work)}}
 struct Order{wait_through:[Option<u64>;2]}
-struct Packet{command:Validated,completion:Completion,order:Order}
-impl Packet{fn check_dependencies(&self)->Result{Ok(())}fn cancel_requested(&self)->bool{now_ns()>=CANCEL.load(Ordering::SeqCst)}fn is_published(&self)->bool{false}}
-struct DeferredBatch;impl DeferredBatch{fn publication()->Result<Self>{Ok(Self)}fn finish(&mut self){}}
+struct Packet{command:Validated,completion:Completion,order:Order,context:Context}
+impl Packet{fn check_dependencies(&self)->Result{if SIGNALLED.load(Ordering::SeqCst){Err(PRODUCER_FAILED)}else{Ok(())}}fn cancel_requested(&self)->bool{now_ns()>=CANCEL.load(Ordering::SeqCst)}fn is_published(&self)->bool{false}}
+const PRODUCER_FAILED:i32=ECANCELED;
+#[derive(Default)]struct DeferredBatch{failed:usize}
+type PublicationBatch<'a>=DeferredBatch;
+impl DeferredBatch{
+ fn publication()->Result<Self>{Ok(Self::default())}
+ fn ensure(&mut self)->Result<&mut DeferredBatch>{Ok(self)}
+ fn is_idle(&self)->bool{self.failed==0}
+ fn finish(&mut self){
+  assert!(!STATE_HELD.with(Cell::get),"fences signal off the device mutex");
+  if self.failed!=0{self.failed=0;SIGNALLED.store(true,Ordering::SeqCst);}
+ }
+}
 struct Recovery;impl Recovery{fn pending(&self)->bool{MODE.load(Ordering::SeqCst)==1}}
 struct Init;impl Init{fn compute_vm_cached(&self,_:&())->bool{true}}
-struct Context;impl Context{fn vm(&self)->&(){&()}}
+struct Context;impl Context{fn vm(&self)->&(){&()} fn outlived_firmware(&self)->bool{false}}
 struct Memory;impl Memory{fn recovery_state(_:&Init)->Result<u32>{Ok(0)}}
 struct Queues;
 impl Queues{
- fn compute_bound(&self,_:u64,_:&Context,_:usize)->Result<bool>{Ok(MODE.load(Ordering::SeqCst)!=0)}
+ fn compute_bound(&self,_:u64,_:&Context,_:usize)->Result<bool>{Ok(MODE.load(Ordering::SeqCst)!=0&&refusal()!=UNBOUND)}
  fn compute(&self,_:u64)->Option<()>{if MODE.load(Ordering::SeqCst)==0{None}else{Some(())}}
  fn render_prefix(&self,_:u64,_:&Arc<Packet>)->Result<Vec<()>>{Ok(vec![])}
  fn release_compute_witness(&self,_:&Init,_:&(),_:u64,_:&mut DeferredBatch)->Result<bool>{Ok(MODE.load(Ordering::SeqCst)==2)}
- fn wants_compute_sibling(&self,_:u64,_:&Context,_:u8,_:usize)->bool{false}
+ fn wants_compute_sibling(&self,_:u64,_:&Context,_:u8,_:usize)->bool{refusal()==SIBLING}
  fn has_compute_sibling_headroom(&self,_:u64,_:&Context,_:usize)->bool{true}
- fn bind_reusable_sibling(&mut self,_:u64,_:&Context,_:u8,_:usize)->Result<Option<bool>>{Ok(None)}
- fn compute_primary(&self,_:u64)->Option<Primary>{None}
+ fn bind_reusable_sibling(&mut self,_:u64,_:&Context,_:u8,_:usize)->Result<Option<bool>>{Ok(if refusal()==SIBLING{Some(false)}else{None})}
+ fn compute_primary(&self,_:u64)->Option<Primary>{if refusal()==SIBLING{Some(Primary)}else{None}}
 }
-struct Primary;impl Primary{fn sustained(&self)->bool{false}}
+struct Primary;impl Primary{fn sustained(&self)->bool{true}}
 const SIBLING_HEADROOM_BACKOFF_NS:u64=10_000_000;
 struct Firmware{recovery:Recovery,init:Init,queues:Queues,port:()}
 // Mode 6: the publication itself refuses with EBUSY (no recovery): an immediate error, not a spent budget.
-impl Firmware{fn replay_compute(&mut self,_:&mut DeferredBatch)->Result{Ok(())}fn publish_compute(&mut self,_:u64,_:Arc<Packet>,_:&[()],_:&mut DeferredBatch)->Result{if MODE.load(Ordering::SeqCst)==6{advance(5_000_000);Err(EBUSY)}else{Err(EAGAIN)}}}
-struct State(Mutex<Option<Box<Firmware>>>);impl State{fn lock(&self)->MutexGuard<'_,Option<Box<Firmware>>>{self.0.lock().unwrap()}}
+// A parked predecessor whose replay fails queues its error in the attempt's batch, once.
+impl Firmware{fn replay_compute(&mut self,deferred:&mut DeferredBatch)->Result{if refusal()!=NONE&&!SIGNALLED.load(Ordering::SeqCst){deferred.failed+=1;}Ok(())}fn publish_compute(&mut self,_:u64,_:Arc<Packet>,_:&[()],_:&mut DeferredBatch)->Result{if MODE.load(Ordering::SeqCst)==6{advance(5_000_000);Err(EBUSY)}else{Err(EAGAIN)}}}
+struct Held<'a>(MutexGuard<'a,Option<Box<Firmware>>>);
+impl Drop for Held<'_>{fn drop(&mut self){STATE_HELD.with(|held|held.set(false));}}
+impl std::ops::Deref for Held<'_>{type Target=Option<Box<Firmware>>;fn deref(&self)->&Self::Target{&self.0}}
+impl std::ops::DerefMut for Held<'_>{fn deref_mut(&mut self)->&mut Self::Target{&mut self.0}}
+struct State(Mutex<Option<Box<Firmware>>>);impl State{fn lock(&self)->Held<'_>{let held=self.0.lock().unwrap();STATE_HELD.with(|flag|flag.set(true));Held(held)}}
 struct Available;impl Available{fn observe(&self)->u64{now_ns()}}
 struct Shared{preparations:Arc<Gate>,state:State,crashed:AtomicBool,compute_blocks:usize,active_cores:u32,progress:Available}impl Shared{fn queue_events(&self){}}
 struct ComputeDemand;impl ComputeDemand{fn new(_:&Shared)->Self{Self}}
@@ -120,15 +152,16 @@ type ComputeCapacity=usize;
 impl Backend{
  fn compute_capacity(&self,command:&Validated)->Result<ComputeCapacity>{let Validated::Compute{scratch}=command;required_blocks(self.shared.compute_blocks,self.shared.active_cores,scratch.pages())}
  // Off M5 there is no shared work ring: no outer domain, and a claim always holds.
- fn outer_domain(&self)->Option<Arc<Available>>{None}
- fn claim_outer(&self,_:&Firmware,engine:g17::job::Engine)->Result<bool>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");Ok(true)}
+ fn outer_domain(&self)->Option<Arc<Available>>{if refusal()==OUTER{Some(Arc::new(Available))}else{None}}
+ fn claim_outer(&self,_:&Firmware,engine:g17::job::Engine)->Result<bool>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");Ok(refusal()!=OUTER)}
  fn publish_claimed(&self,firmware:&mut Firmware,packet:&Arc<Packet>,dependencies:&[()],deferred:&mut DeferredBatch)->Result{firmware.publish_compute(self.owner,packet.clone(),dependencies,deferred)}
  fn compute_direct(&self,_:&Arc<Packet>,_:usize,_:&mut DeferredBatch)->Option<Result>{None}
  fn sources_published(&self,_:&Arc<Packet>)->Result<bool>{Ok(true)}
  fn remember_direct(&self,_:&Queues){}
- fn try_add_compute_sibling(&self,_:usize,_:&Admission<'_>)->Result<bool>{Ok(false)}
+ fn try_add_compute_sibling(&self,_:usize,_:&Admission<'_>)->Result<bool>{assert!(SIGNALLED.load(Ordering::SeqCst),"a failed predecessor ends the retry");Ok(false)}
  fn fans_out(&self,_:&Packet,primary_sustained:impl FnOnce()->bool)->bool{self.compute_channels>1&&primary_sustained()}
  fn wait_release(&self,_:&Available,_:u64,admission:&Admission<'_>)->Result{
+  assert!(refusal()==NONE||SIGNALLED.load(Ordering::SeqCst),"no wait while a failed predecessor's fence is unsignalled");
   let _=admission.slice_ms()?;
   advance(1_000_000);
   admission.check()
@@ -149,12 +182,15 @@ impl Backend{
  }
 ''' + ensure + '\n' + packet + r'''
 }
+fn backend()->Backend{
+ Backend{owner:1,context:Context,compute_channels:1,sibling_backoff_until:AtomicU64::new(0),shared:Shared{compute_blocks:21,active_cores:1,progress:Available,preparations:Arc::new(Gate{wait:Wait,changed:Changed}),state:State(Mutex::new(Some(Box::new(Firmware{recovery:Recovery,init:Init,queues:Queues,port:()})))),crashed:AtomicBool::new(false)}}
+}
 fn main(){
- let b=Backend{owner:1,context:Context,compute_channels:1,sibling_backoff_until:AtomicU64::new(0),shared:Shared{compute_blocks:21,active_cores:1,progress:Available,preparations:Arc::new(Gate{wait:Wait,changed:Changed}),state:State(Mutex::new(Some(Box::new(Firmware{recovery:Recovery,init:Init,queues:Queues,port:()})))),crashed:AtomicBool::new(false)}};
- let p=Arc::new(Packet{command:Validated::Compute{scratch:Scratch},completion:Completion,order:Order{wait_through:[None,None]}});
+ let b=backend();
+ let p=Arc::new(Packet{context:Context,command:Validated::Compute{scratch:Scratch},completion:Completion,order:Order{wait_through:[None,None]}});
  for mode in 0..4 {
   MODE.store(mode,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);CALLS.store(0,Ordering::SeqCst);REPORTED.store(usize::MAX,Ordering::SeqCst);
-  let r=b.compute_packet(&p,&mut DeferredBatch);
+  let r=b.compute_packet(&p,&mut DeferredBatch::default());
   assert_eq!(r,Err(EBUSY),"one admission budget covers binding theft/recovery/publication");
   let named=[AdmissionWait::Channel,AdmissionWait::Recovery,AdmissionWait::Publication,AdmissionWait::Publication][mode];
   assert_eq!(REPORTED.load(Ordering::SeqCst),named as usize,"the report names the wait the budget went to");
@@ -166,14 +202,14 @@ fn main(){
  // A context without a free work state waits for one under the admission
  // deadline instead of failing the packet at once.
  MODE.store(4,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);CALLS.store(0,Ordering::SeqCst);REPORTED.store(usize::MAX,Ordering::SeqCst);
- let r=b.compute_packet(&p,&mut DeferredBatch);
+ let r=b.compute_packet(&p,&mut DeferredBatch::default());
  assert_eq!(r,Err(EBUSY),"a busy work state ends at the admission deadline");
  assert_eq!(REPORTED.load(Ordering::SeqCst),AdmissionWait::WorkState as usize,"the report names the wait the budget went to");
  assert!(now_ns()>=QUEUE_WAIT_NS&&now_ns()<=QUEUE_WAIT_NS+10_000_000,"a busy work state waits for the admission deadline");
  println!("PASS busy work state waits elapsed_ms={}",now_ns()/1_000_000);
  // An EBUSY refusal before the deadline is returned as before and is not a spent budget.
  MODE.store(6,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);REPORTED.store(usize::MAX,Ordering::SeqCst);
- let r=b.compute_packet(&p,&mut DeferredBatch);
+ let r=b.compute_packet(&p,&mut DeferredBatch::default());
  assert_eq!(r,Err(EBUSY),"a refusal is returned at once");
  assert!(now_ns()<QUEUE_WAIT_NS,"a refusal is returned at once");
  assert_eq!(REPORTED.load(Ordering::SeqCst),usize::MAX,"only a spent budget is reported");
@@ -182,12 +218,25 @@ fn main(){
   MODE.store(2,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);CALLS.store(0,Ordering::SeqCst);
   if status{STATUS.store(10_000_000,Ordering::SeqCst);}else{CANCEL.store(10_000_000,Ordering::SeqCst);}
   REPORTED.store(usize::MAX,Ordering::SeqCst);
-  let r=b.compute_packet(&p,&mut DeferredBatch);
+  let r=b.compute_packet(&p,&mut DeferredBatch::default());
   assert_eq!(r,Err(if status{EIO}else{ECANCELED}),"nested unavailable-capacity wait must check packet");
   assert_eq!(REPORTED.load(Ordering::SeqCst),usize::MAX,"only a spent budget is reported");
   assert_eq!(now_ns(),10_000_000,"nested unavailable-capacity cancellation/status must be prompt");assert_eq!(CALLS.load(Ordering::SeqCst),0);
   STATUS.store(u64::MAX,Ordering::SeqCst);CANCEL.store(u64::MAX,Ordering::SeqCst);
  }
+ // A predecessor that fails in an attempt fails the packet at once, wherever that attempt is
+ // refused: its fence is signalled off the device mutex, and the dependencies are read again.
+ let wide=Backend{compute_channels:2,..backend()};
+ for at in [UNBOUND,SIBLING,OUTER,PUBLICATION] {
+  MODE.store(2,Ordering::SeqCst);NOW.store(0,Ordering::SeqCst);CALLS.store(0,Ordering::SeqCst);REPORTED.store(usize::MAX,Ordering::SeqCst);
+  SIGNALLED.store(false,Ordering::SeqCst);REFUSAL.store(at,Ordering::SeqCst);
+  let mut deferred=DeferredBatch::default();
+  let r=wide.compute_packet(&p,&mut deferred);
+  assert_eq!(r,Err(PRODUCER_FAILED),"a failed predecessor ends the retry");
+  assert!(deferred.is_idle()&&SIGNALLED.load(Ordering::SeqCst),"its fence signalled");
+  assert_eq!(now_ns(),0,"a failed predecessor is met before any wait");
+ }
+ REFUSAL.store(NONE,Ordering::SeqCst);SIGNALLED.store(false,Ordering::SeqCst);
  let check=||Ok(());NOW.store(WORK_RING_WAIT_NS,Ordering::SeqCst);
  let admission=Admission::new(WORK_RING_WAIT_NS,&check);
  assert!(matches!(b.shared.preparations.enter_until(&admission),Err(EBUSY)),"spent budget before available gate");
@@ -209,17 +258,46 @@ fn main(){
 '''
 
 
+# The batch checks of `compute_packet`, one per refusal, and what the mutants put there instead.
+IDLE = 'if !deferred.is_idle() {'
+NO_DRAIN = 'if false {'
+DRAIN_UNBOUND = '''                    bound = false;
+                    drop(state);
+                    drop(lease);
+                    if !deferred.is_idle() {'''
+DRAIN_SIBLING = '''                                drop(state);
+                                drop(lease);
+                                if !deferred.is_idle() {'''
+DRAIN_OUTER = '''                    // free it.
+                    drop(state);
+                    drop(lease);
+                    if !deferred.is_idle() {'''
+DRAIN_PUBLICATION = '''                    if !deferred.is_idle() {
+                        // Inline `replay_compute` above may have queued a failed'''
+CHECK_PUBLICATION = '''deferred.finish();
+                        packet.check_dependencies()?;
+                        continue;'''
+
+
 def main():
     source = fixture()
     mutants = [
         ('fixed', source, ''),
         ('renew-on-binding-loss', source.replace('            loop {\n                admission.check()?;', '            loop {\n                let admission = Admission::new(now_ns().saturating_add(QUEUE_WAIT_NS), &check);\n                admission.check()?;'), 'admission budget exceeded'),
         ('ignore-deadline', source.replace('if now_ns() >= self.deadline.get()', 'if false'), 'admission budget exceeded'),
-        ('render-work-state', source.replace('acquire(crate::g17::job::Engine::Compute)', 'acquire(crate::g17::job::Engine::Render)'), 'compute admission takes a compute work state'),
+        ('render-work-state', source.replace('acquire_detailed(crate::g17::job::Engine::Compute)', 'acquire_detailed(crate::g17::job::Engine::Render)'), 'compute admission takes a compute work state'),
         ('omit-gate-check', source.replace('            admission.check()?;\n            match self.try_enter()', '            match self.try_enter()').replace('admission.slice_ms()?', '10'), 'gate wake storm'),
         ('no-recovery-extension', source.replace('admission.extend_for_recovery();', ''), 'recovery extension'),
         ('report-every-error', source.replace('if matches!(result, Err(error) if error == EBUSY) && !packet.is_published() && admission.expired() {', 'if result.is_err() {'), 'only a spent budget is reported'),
         ('report-without-expiry', source.replace(' && admission.expired() {', ' {'), 'only a spent budget is reported'),
+        # The failed predecessor's fence is signalled under the device mutex, or not before the
+        # retry or the wait of each refusal.
+        ('finish-under-mutex', source.replace(DRAIN_UNBOUND, '                    deferred.finish();\n' + DRAIN_UNBOUND), 'fences signal off the device mutex'),
+        ('unbound-keeps-batch', source.replace(DRAIN_UNBOUND, NO_DRAIN.join(DRAIN_UNBOUND.split(IDLE))), 'failed predecessor'),
+        ('sibling-keeps-batch', source.replace(DRAIN_SIBLING, NO_DRAIN.join(DRAIN_SIBLING.split(IDLE))), 'failed predecessor'),
+        ('outer-keeps-batch', source.replace(DRAIN_OUTER, NO_DRAIN.join(DRAIN_OUTER.split(IDLE))), 'failed predecessor'),
+        ('publication-keeps-batch', source.replace(DRAIN_PUBLICATION, NO_DRAIN.join(DRAIN_PUBLICATION.split(IDLE))), 'failed predecessor'),
+        ('publication-unchecked', source.replace(CHECK_PUBLICATION, 'deferred.finish();'), 'failed predecessor'),
         ('untimed-publication', source.replace('admission.timed(wait, || self.wait_release(progress, observed, &admission))?;', 'self.wait_release(progress, observed, &admission)?;'), 'the report names the wait'),
     ]
     # Bind the old unbounded mutant with the review's eventual cancellation.

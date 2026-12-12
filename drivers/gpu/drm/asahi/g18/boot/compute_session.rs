@@ -95,15 +95,17 @@ impl G18Session {
         let mut gpu_ticks = 0u64;
         let mut pool_pending_reported = false;
         let end = self.wait_job("application compute completion", |session, ms, recovered, report| {
-            let inner = session.queue_probe.as_mut().ok_or(EIO)?.counters()?;
-            let pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
-            let pool_bound = G18QueueProbe::pool_bound_for_context(
-                pool_words, pool, command.context_id);
             let memory = session.memory.as_mut().ok_or(EIO)?;
             let outer = memory.compute_outer_counters()?;
             let completed = memory.compute().completion_snapshot()?;
             let scheduler = memory.scheduler().snapshot(0)?;
             let masks = memory.completion_masks();
+            let inner = session.queue_probe.as_mut().ok_or(EIO)?.counters()?;
+            // Sample the pool table after observing completion state so a fast
+            // dispatch does not read a stale pre-completion binding first.
+            let pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
+            let pool_bound = G18QueueProbe::pool_bound_for_context(
+                pool_words, pool, command.context_id);
             // What the firmware owns: the queue consumed and the scheduler
             // retired. After a recovery the dispatch never completes, so its
             // stamp, timestamps and completion event are not required.
@@ -124,7 +126,7 @@ impl G18Session {
             // update. Keep both owners until the full binding is visible,
             // within the same bounded wait as command retirement.
             if consumed && finished && !pool_bound && !pool_pending_reported {
-                dev_info!(session.device(),
+                crate::g18_kick_info!(session.device(),
                     "G18_APP_COMPUTE_POOL_PENDING generation={} binding={:?} observed={:x?}; owners retained\n",
                     generation, pool, pool_words);
                 pool_pending_reported = true;

@@ -1595,7 +1595,7 @@ nvkm_gsp_sg(struct nvkm_device *device, u64 size, struct sg_table *sgt)
 		return ret;
 
 	for_each_sgtable_sg(sgt, sgl, i) {
-		struct page *page = alloc_page(GFP_KERNEL);
+		struct page *page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 
 		if (!page) {
 			nvkm_gsp_sg_free(device, sgt);
@@ -1657,11 +1657,10 @@ static int
 nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 		   struct nvkm_gsp_radix3 *rx3)
 {
-	struct sg_dma_page_iter sg_dma_iter;
-	struct scatterlist *sg;
+	struct scatterlist *sg, *dst_sg;
 	size_t bufsize;
-	u64 *pte;
-	int ret, i, page_idx = 0;
+	u64 *pte, *dst_end;
+	int ret, i;
 
 	ret = nvkm_gsp_mem_ctor(gsp, GSP_PAGE_SIZE, &rx3->lvl0);
 	if (ret)
@@ -1672,7 +1671,8 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 		goto lvl1_fail;
 
 	// Allocate level 2
-	bufsize = ALIGN((size / GSP_PAGE_SIZE) * sizeof(u64), GSP_PAGE_SIZE);
+	bufsize = ALIGN(DIV_ROUND_UP_ULL(ALIGN(size, PAGE_SIZE), GSP_PAGE_SIZE) * sizeof(u64),
+			GSP_PAGE_SIZE);
 	ret = nvkm_gsp_sg(gsp->subdev.device, bufsize, &rx3->lvl2);
 	if (ret)
 		goto lvl2_fail;
@@ -1681,27 +1681,39 @@ nvkm_gsp_radix3_sg(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size,
 	pte = rx3->lvl0.data;
 	*pte = rx3->lvl1.addr;
 
-	// Write the bus address of each page in level 2 to level 1
+	// Write the bus address of each GSP_PAGE_SIZE chunk in level 2 to level 1
 	pte = rx3->lvl1.data;
-	for_each_sgtable_dma_page(&rx3->lvl2, &sg_dma_iter, 0)
-		*pte++ = sg_page_iter_dma_address(&sg_dma_iter);
+	for_each_sgtable_dma_sg(&rx3->lvl2, sg, i) {
+		u64 addr = sg_dma_address(sg);
+		u64 len = sg_dma_len(sg);
 
-	// Finally, write the bus address of each page in sgt to level 2
-	for_each_sgtable_sg(&rx3->lvl2, sg, i) {
-		void *sgl_end;
-
-		pte = sg_virt(sg);
-		sgl_end = (void *)pte + sg->length;
-
-		for_each_sgtable_dma_page(sgt, &sg_dma_iter, page_idx) {
-			*pte++ = sg_page_iter_dma_address(&sg_dma_iter);
-			page_idx++;
-
-			// Go to the next scatterlist for level 2 if we've reached the end
-			if ((void *)pte >= sgl_end)
-				break;
-		}
+		for (u64 off = 0; off < len; off += GSP_PAGE_SIZE)
+			*pte++ = addr + off;
 	}
+
+	// Finally, write the bus address of each GSP_PAGE_SIZE chunk in sgt to level 2
+	dst_sg = rx3->lvl2.sgl;
+	pte = sg_virt(dst_sg);
+	dst_end = (u64 *)((u8 *)pte + dst_sg->length);
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 addr = sg_dma_address(sg);
+		u64 len = sg_dma_len(sg);
+
+		for (u64 off = 0; off < len; off += GSP_PAGE_SIZE) {
+			if (pte >= dst_end) {
+				dst_sg = sg_next(dst_sg);
+				if (!dst_sg)
+					break;
+				pte = sg_virt(dst_sg);
+				dst_end = (u64 *)((u8 *)pte + dst_sg->length);
+			}
+			*pte++ = addr + off;
+		}
+		if (!dst_sg)
+			break;
+	}
+
+	dma_sync_sgtable_for_device(gsp->subdev.device->dev, &rx3->lvl2, DMA_BIDIRECTIONAL);
 
 	if (ret) {
 lvl2_fail:

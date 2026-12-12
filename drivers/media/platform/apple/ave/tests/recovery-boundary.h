@@ -7,6 +7,7 @@
 #define dev_err_ratelimited(...) test_log(__VA_ARGS__)
 #define lockdep_assert_held(p) assert((p)->held)
 #define MEMREMAP_WC 0
+#define __iomem
 /* Host memory is coherent; the production write barrier is simulated. */
 #define wmb() ((void)0)
 #define msecs_to_jiffies(x) (x)
@@ -74,18 +75,31 @@ struct ave_ctx {
 
 struct ave_dev {
 	struct device *dev;
+	struct apple_ave_dma_faults *dma_faults;
 	struct mutex hw_lock;
 	enum ave_fw_state fw_state;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
 	struct ave_session *failed_sessions;
+	unsigned int failed_count;
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	bool inject_wedge, data_dirty;
+	bool boot_unanswered, module_pinned, fw_ever_ran;
+	struct ave_buf ipc, boot_cfg, config_shared, heap, log;
+	u8 fw_log_level, want[AVE_OP_COUNT];
+	u32 unacked, scalar_next;
+	int reply_err;
+	unsigned int n_darts;
+	void *dart_regs[2];
+	u32 dart_sid[2], dart_sid_mask[2];
 	void *wq, *m2m_dev, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;
 	u32 data_crc;
 	struct ave_fw_segment text, data;
+	u64 data_alias;
+	void *dapf;
+	phys_addr_t dapf_phys;
 	void *data_pristine;
 	struct ave_ring ring[2];
 	u64 ipc_fw_base;
@@ -101,8 +115,30 @@ struct ave_dev {
 	u32 mctf_pool_changed;
 };
 
+/* ave_session_attach(): the firmware is running; Open is answered. */
+int ave_cmd_start(struct ave_ctx *ctx);
+static int ave_fw_ensure_running(struct ave_dev *ave)
+{
+	ave->fw_state = AVE_FW_RUNNING;
+	return 0;
+}
+static int ave_cmd_open(struct ave_ctx *ctx)
+{
+	ctx->sess->fw_open = true;
+	return 0;
+}
+static int ave_sess_mctf_borrow(struct ave_ctx *ctx)
+{
+	return 0;
+}
+static int ave_mctf_cmd_start(struct ave_ctx *ctx)
+{
+	return 0;
+}
+
 static void *test_ctrl_addr;
 static void ave_ipc_dump(struct ave_dev *ave, const char *why) {}
+static void ave_fw_dump_log(struct ave_dev *ave) {}
 static int halt_result, close_result;
 static unsigned int halts, closes, freed, suspends, resumes, schedules, barriers;
 static unsigned int polls, sleep_ms;
@@ -156,6 +192,11 @@ static void writel(u32 v, void *p)
 		if (p == test_ctrl_addr)
 			stop_seen = !v;
 	}
+}
+
+static void writeq(u64 v, void *p)
+{
+	*(u64 *)p = v;
 }
 
 static void *memremap(phys_addr_t p, size_t size, unsigned int mode)
@@ -345,4 +386,62 @@ static int ave_fw_crc(const struct ave_fw_segment *segment, u32 *crc, void *copy
 static void ave_fw_release_boot(struct ave_dev *ave)
 {
  assert(!"6070 boot teardown reached a 9003 recovery fixture");
+}
+
+/* ave_fw_boot(): preallocated buffers; nothing past the start may run. */
+typedef u32 __le32;
+#define cpu_to_le32(x) (x)
+#define lower_32_bits(x) ((u32)(x))
+#define upper_32_bits(x) ((u32)((u64)(x) >> 32))
+#define dma_wmb() ((void)0)
+#define dma_rmb() ((void)0)
+#define THIS_MODULE NULL
+#ifndef SZ_64K
+#define SZ_64K 0x10000
+#endif
+#include <stdarg.h>
+static inline int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (!size)
+		return 0;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, size, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return 0;
+	return (size_t)n >= size ? (int)(size - 1) : n;
+}
+
+static bool try_module_get(void *module)
+{
+	abort();
+}
+
+static int ave_alloc(struct ave_dev *ave, struct ave_buf *buf, size_t size,
+		     unsigned long attrs)
+{
+	return buf->cpu && buf->alloc >= size ? 0 : -ENOMEM;
+}
+
+static int ave_fw_map_extra0(struct ave_dev *ave)
+{
+	return 0;
+}
+
+static int ave_fw_check_mapping(struct ave_dev *ave, const struct ave_fw_segment *seg)
+{
+	return 0;
+}
+
+static int ave_ipc_negotiate(struct ave_dev *ave, u32 hello[4])
+{
+	abort();
+}
+
+static int ave_cmd_config(struct ave_dev *ave)
+{
+	abort();
 }

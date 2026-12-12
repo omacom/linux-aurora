@@ -35,6 +35,13 @@
 use crate::debug::*;
 use crate::fw::buffer;
 use crate::fw::types::*;
+use crate::queue::preempt_pool::{
+    self,
+    Outcome,
+    Recycler,
+    SceneLayout,
+    Scrub, //
+};
 use crate::util::*;
 use crate::{
     alloc,
@@ -44,12 +51,17 @@ use crate::{
     mmu,
     slotalloc, //
 };
-use core::sync::atomic::Ordering;
+use core::ops::Deref;
+use core::sync::atomic::{
+    AtomicBool,
+    Ordering, //
+};
 use kernel::new_mutex;
 use kernel::prelude::*;
 use kernel::sync::{
     Arc,
-    Mutex, //
+    Mutex,
+    UniqueArc, //
 };
 use kernel::{
     c_str,
@@ -180,17 +192,17 @@ impl Scene::ver {
 
     /// Returns the GPU pointer to the TVB heap metadata buffer.
     pub(crate) fn tvb_heapmeta_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
-        self.object.tvb_heapmeta.gpu_pointer()
+        self.object.scratch.tvb_heapmeta.gpu_pointer()
     }
 
     /// Returns the GPU pointer to the layer metadata buffer.
     pub(crate) fn tvb_layermeta_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
-        self.object.tvb_heapmeta.gpu_offset_pointer(0x200)
+        self.object.scratch.tvb_heapmeta.gpu_offset_pointer(0x200)
     }
 
     /// Returns the GPU pointer to the top-level TVB tilemap buffer.
     pub(crate) fn tvb_tilemap_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
-        self.object.tvb_tilemap.gpu_pointer()
+        self.object.scratch.tvb_tilemap.gpu_pointer()
     }
 
     /// Returns the GPU pointer to the Tail Pointer Cache buffer.
@@ -200,12 +212,13 @@ impl Scene::ver {
 
     /// Returns the GPU pointer to the first preemption scratch buffer.
     pub(crate) fn preempt_buf_1_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
-        self.object.preempt_buf.gpu_pointer()
+        self.object.scratch.preempt_buf.gpu_pointer()
     }
 
     /// Returns the GPU pointer to the second preemption scratch buffer.
     pub(crate) fn preempt_buf_2_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
         self.object
+            .scratch
             .preempt_buf
             .gpu_offset_pointer(self.preempt2_off)
     }
@@ -213,6 +226,7 @@ impl Scene::ver {
     /// Returns the GPU pointer to the third preemption scratch buffer.
     pub(crate) fn preempt_buf_3_pointer(&self) -> GpuPointer<'_, &'_ [u8]> {
         self.object
+            .scratch
             .preempt_buf
             .gpu_offset_pointer(self.preempt3_off)
     }
@@ -221,6 +235,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn cluster_tilemaps_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.tilemaps.gpu_pointer())
@@ -230,6 +245,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn tvb_cluster_layermeta_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.meta.gpu_pointer())
@@ -239,6 +255,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn meta_1_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.meta.gpu_offset_pointer(self.meta1_off))
@@ -248,6 +265,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn meta_2_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.meta.gpu_offset_pointer(self.meta2_off))
@@ -257,6 +275,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn meta_3_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.meta.gpu_offset_pointer(self.meta3_off))
@@ -266,6 +285,7 @@ impl Scene::ver {
     #[allow(dead_code)]
     pub(crate) fn meta_4_pointer(&self) -> Option<GpuPointer<'_, &'_ [u8]>> {
         self.object
+            .scratch
             .clustering
             .as_ref()
             .map(|c| c.meta.gpu_offset_pointer(self.meta4_off))
@@ -384,10 +404,255 @@ pub(crate) struct Buffer {
 }
 
 /// Address space in which the parameter-buffer lists are visible to their consumers.
+#[derive(Copy, Clone)]
 pub(crate) enum ParameterListPlacement {
     VmPrivate,
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     KernelGpu,
+}
+
+impl ParameterListPlacement {
+    /// Whether the legacy 13.5 `buffer::Info` descriptor is exposed to firmware in
+    /// `alloc.private`. G14 firmware 27.2 (`KernelGpu`) builds its own 27.2 record in
+    /// `alloc.shared` and never reads `buffer::Info`, so placing the unused wrapper in
+    /// uncached `alloc.shared` prevents queue create/destroy cycles from accumulating
+    /// unreclaimable cached `alloc.private` garbage.
+    pub(crate) const fn info_in_private(self) -> bool {
+        match self {
+            Self::VmPrivate => true,
+            #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+            Self::KernelGpu => false,
+        }
+    }
+}
+
+/// Shared state for a pooled render scene scratch set, referenced by the scene itself and by the
+/// vertex and fragment completion callbacks of the render submission.
+pub(crate) struct SceneScratchShared {
+    scratch: buffer::SceneScratch,
+    vtx_completed: AtomicBool,
+    frag_completed: AtomicBool,
+}
+
+impl Scrub for Pin<UniqueArc<SceneScratchShared>> {
+    fn scrub(&mut self) {
+        let this = &mut **self;
+        this.scratch.scrub();
+        *this.vtx_completed.get_mut() = false;
+        *this.frag_completed.get_mut() = false;
+    }
+}
+
+fn alloc_scene_scratch(
+    ualloc: &Mutex<alloc::DefaultAllocator>,
+    layout: SceneLayout,
+) -> Result<buffer::SceneScratch> {
+    let mut alloc = ualloc.lock();
+    let user_buffer = alloc.array_empty_tagged(layout.user_buffer, b"UBUF")?;
+    let tvb_heapmeta = alloc.array_empty_tagged(layout.tvb_heapmeta, b"HMTA")?;
+    let tvb_tilemap = alloc.array_empty_tagged(layout.tvb_tilemap, b"TMAP")?;
+    let preempt_buf = alloc.array_empty_tagged(layout.preempt_buf, b"PRMT")?;
+    let clustering = match layout.clustering {
+        Some((tm_sz, cm_sz)) => Some(buffer::ClusterBuffers {
+            tilemaps: alloc.array_empty_tagged(tm_sz, b"CTMP")?,
+            meta: alloc.array_empty_tagged(cm_sz, b"CMTA")?,
+        }),
+        None => None,
+    };
+    Ok(buffer::SceneScratch {
+        user_buffer,
+        tvb_heapmeta,
+        tvb_tilemap,
+        preempt_buf,
+        clustering,
+    })
+}
+
+fn scene_scratch_matches(scratch: &buffer::SceneScratch, layout: SceneLayout) -> bool {
+    scratch.user_buffer.len() == layout.user_buffer
+        && scratch.tvb_heapmeta.len() == layout.tvb_heapmeta
+        && scratch.tvb_tilemap.len() == layout.tvb_tilemap
+        && scratch.preempt_buf.len() == layout.preempt_buf
+        && match (&scratch.clustering, layout.clustering) {
+            (None, None) => true,
+            (Some(c), Some((tm_sz, cm_sz))) => c.tilemaps.len() == tm_sz && c.meta.len() == cm_sz,
+            _ => false,
+        }
+}
+
+/// Retired render scene scratch sets a queue keeps for reuse.
+#[pin_data]
+pub(crate) struct SceneScratchPool {
+    #[pin]
+    free: Mutex<Recycler<Pin<UniqueArc<SceneScratchShared>>, { preempt_pool::DEPTH }>>,
+}
+
+impl SceneScratchPool {
+    pub(crate) fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                free <- new_mutex!(Recycler::new(), "SceneScratchPool::free"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Returns all-zero scene scratch buffers matching `layout` from `ualloc`, reusing a retired
+    /// set (or its size-matching sub-buffers) when possible, and the vertex/fragment completion
+    /// handles that mark the buffers safe to recycle once retired.
+    fn get(
+        self: &Arc<Self>,
+        ualloc: &Mutex<alloc::DefaultAllocator>,
+        layout: SceneLayout,
+    ) -> Result<(SceneScratchVtxDone, SceneScratchFragDone, PooledSceneScratch)> {
+        let reused = self.free.lock().take();
+        let shared: Arc<SceneScratchShared> = match reused {
+            Some(buf) if scene_scratch_matches(&buf.scratch, layout) => buf.into(),
+            Some(mut buf) => {
+                let old_ubuf;
+                let old_hmta;
+                let old_tmap;
+                let old_prmt;
+                let old_cl;
+                {
+                    let mut alloc = ualloc.lock();
+                    let s = &mut buf.scratch;
+                    let gpu_len = |b: &GpuArray<u8>| b.len();
+                    old_ubuf = preempt_pool::replace_if_resized(
+                        &mut s.user_buffer,
+                        layout.user_buffer,
+                        gpu_len,
+                        |n| alloc.array_empty_tagged(n, b"UBUF"),
+                    )?;
+                    old_hmta = preempt_pool::replace_if_resized(
+                        &mut s.tvb_heapmeta,
+                        layout.tvb_heapmeta,
+                        gpu_len,
+                        |n| alloc.array_empty_tagged(n, b"HMTA"),
+                    )?;
+                    old_tmap = preempt_pool::replace_if_resized(
+                        &mut s.tvb_tilemap,
+                        layout.tvb_tilemap,
+                        gpu_len,
+                        |n| alloc.array_empty_tagged(n, b"TMAP"),
+                    )?;
+                    old_prmt = preempt_pool::replace_if_resized(
+                        &mut s.preempt_buf,
+                        layout.preempt_buf,
+                        gpu_len,
+                        |n| alloc.array_empty_tagged(n, b"PRMT"),
+                    )?;
+                    old_cl = match (&mut s.clustering, layout.clustering) {
+                        (Some(c), Some((tm_sz, cm_sz))) => {
+                            let old_tm = preempt_pool::replace_if_resized(
+                                &mut c.tilemaps,
+                                tm_sz,
+                                gpu_len,
+                                |n| alloc.array_empty_tagged(n, b"CTMP"),
+                            )?;
+                            let old_cm = preempt_pool::replace_if_resized(
+                                &mut c.meta,
+                                cm_sz,
+                                gpu_len,
+                                |n| alloc.array_empty_tagged(n, b"CMTA"),
+                            )?;
+                            (old_tm, old_cm, None)
+                        }
+                        (slot, Some((tm_sz, cm_sz))) => {
+                            let tilemaps = alloc.array_empty_tagged(tm_sz, b"CTMP")?;
+                            let meta = alloc.array_empty_tagged(cm_sz, b"CMTA")?;
+                            let prev = slot.replace(buffer::ClusterBuffers { tilemaps, meta });
+                            (None, None, prev)
+                        }
+                        (slot, None) => (None, None, slot.take()),
+                    };
+                }
+                drop((old_ubuf, old_hmta, old_tmap, old_prmt, old_cl));
+                buf.into()
+            }
+            None => Arc::new(
+                SceneScratchShared {
+                    scratch: alloc_scene_scratch(ualloc, layout)?,
+                    vtx_completed: AtomicBool::new(false),
+                    frag_completed: AtomicBool::new(false),
+                },
+                GFP_KERNEL,
+            )?,
+        };
+        let vtx_done = SceneScratchVtxDone(shared.clone());
+        let frag_done = SceneScratchFragDone(shared.clone());
+        Ok((
+            vtx_done,
+            frag_done,
+            PooledSceneScratch {
+                shared: Some(shared),
+                pool: self.clone(),
+            },
+        ))
+    }
+
+    /// Frees kept scene scratch sets and stops reuse, for queue teardown.
+    pub(crate) fn close(&self) {
+        let kept = self.free.lock().close();
+        drop(kept);
+    }
+}
+
+/// Pooled render scene scratch buffers, returned to their queue's [`SceneScratchPool`] when the
+/// scene drops after both its vertex and fragment commands have retired without error.
+pub(crate) struct PooledSceneScratch {
+    shared: Option<Arc<SceneScratchShared>>,
+    pool: Arc<SceneScratchPool>,
+}
+
+impl Deref for PooledSceneScratch {
+    type Target = buffer::SceneScratch;
+
+    fn deref(&self) -> &buffer::SceneScratch {
+        &self
+            .shared
+            .as_ref()
+            .expect("PooledSceneScratch without buffer")
+            .scratch
+    }
+}
+
+impl Drop for PooledSceneScratch {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let Some(buf) = Arc::into_unique_or_drop(shared) else {
+            return;
+        };
+        let outcome = if buf.vtx_completed.load(Ordering::Acquire)
+            && buf.frag_completed.load(Ordering::Acquire)
+        {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        let keep = buf.scratch.byte_len() <= preempt_pool::MAX_POOLED_SCENE_BYTES;
+        preempt_pool::give_back_if(|| self.pool.free.lock(), buf, outcome, keep);
+    }
+}
+
+/// Reports to a [`PooledSceneScratch`] that its vertex command completed without error.
+pub(crate) struct SceneScratchVtxDone(Arc<SceneScratchShared>);
+
+impl SceneScratchVtxDone {
+    pub(crate) fn completed(self) {
+        self.0.vtx_completed.store(true, Ordering::Release);
+    }
+}
+
+/// Reports to a [`PooledSceneScratch`] that its fragment command completed without error.
+pub(crate) struct SceneScratchFragDone(Arc<SceneScratchShared>);
+
+impl SceneScratchFragDone {
+    pub(crate) fn completed(self) {
+        self.0.frag_completed.store(true, Ordering::Release);
+    }
 }
 
 #[versions(AGX)]
@@ -441,11 +706,17 @@ impl Buffer::ver {
                 lists.array_empty_tagged(max_blocks * 2, b"BLST")?,
             )
         };
-        let shared = &mut alloc.shared;
-        let info = alloc.private.new_init(
+        let block_ctl = alloc.shared.new_default::<buffer::BlockControl>()?;
+        let counter = alloc.shared.new_default::<buffer::Counter>()?;
+        let info_alloc = if list_placement.info_in_private() {
+            &mut alloc.private
+        } else {
+            &mut alloc.shared
+        };
+        let info = info_alloc.new_init(
             try_init!(buffer::Info::ver {
-                block_ctl: shared.new_default::<buffer::BlockControl>()?,
-                counter: shared.new_default::<buffer::Counter>()?,
+                block_ctl,
+                counter,
                 page_list,
                 block_list,
             }),
@@ -490,12 +761,36 @@ impl Buffer::ver {
 
         // Technically similar to Scene below, let's play it safe.
         let kernel_buffer = alloc.shared.array_empty_tagged(0x40, b"KBUF")?;
-        let stats = alloc
+        let stats: GpuObject<buffer::Stats> = alloc
             .shared
             .new_object(Default::default(), |_inner| buffer::raw::Stats {
                 reset: AtomicU32::from(1),
                 ..Default::default()
             })?;
+
+        #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+        if matches!(list_placement, ParameterListPlacement::KernelGpu) {
+            // The firmware/GPU mappings bypass CPU caches. Publish the initial lists,
+            // controls and stats before the parameter manager or render engines use them.
+            for list in [&info.page_list, &info.block_list] {
+                let data = list.as_slice();
+                crate::pgtable::clean_poc(data.as_ptr().cast(), core::mem::size_of_val(data));
+            }
+            info.block_ctl.with(|raw, _| {
+                crate::pgtable::clean_poc(
+                    core::ptr::from_ref(raw).cast(), core::mem::size_of_val(raw));
+            });
+            info.counter.with(|raw, _| {
+                crate::pgtable::clean_poc(
+                    core::ptr::from_ref(raw).cast(), core::mem::size_of_val(raw));
+            });
+            stats.with(|raw, _| {
+                crate::pgtable::clean_poc(
+                    core::ptr::from_ref(raw).cast(), core::mem::size_of_val(raw));
+            });
+            crate::pgtable::clean_poc(kernel_buffer.as_slice().as_ptr(), kernel_buffer.len());
+            crate::pgtable::poc_barrier();
+        }
 
         Ok(Buffer::ver {
             inner: Arc::pin_init(
@@ -653,11 +948,15 @@ impl Buffer::ver {
     }
 
     /// Create a new [`Scene::ver`] (render pass) using this buffer.
+    ///
+    /// When `pool` is `Some`, GPU-mapped scene scratch buffers are reused from `pool` and the
+    /// returned completion handles must be signalled once vertex and fragment commands succeed.
     pub(crate) fn new_scene(
         &self,
         alloc: &mut gpu::KernelAllocators,
         tile_info: &TileInfo,
-    ) -> Result<Scene::ver> {
+        pool: Option<&Arc<SceneScratchPool>>,
+    ) -> Result<(Option<(SceneScratchVtxDone, SceneScratchFragDone)>, Scene::ver)> {
         let mut inner = self.inner.lock();
 
         let tilemap_size = tile_info.tilemap_size;
@@ -671,29 +970,58 @@ impl Buffer::ver {
         // On M1 Ultra, it can grow and usually doesn't exceed 64 entries.
         // macOS allocates a whole 64K * 0x80 for this, so let's go with
         // that to be safe...
-        let user_buffer = inner.ualloc.lock().array_empty_tagged(
-            if inner.num_clusters > 1 {
-                0x10080
-            } else {
-                0x80
-            },
-            b"UBUF",
-        )?;
+        let user_buffer_size = if inner.num_clusters > 1 {
+            0x10080
+        } else {
+            0x80
+        };
+        let tvb_heapmeta_size = 0x200 + tile_info.layermeta_size;
+        let preempt_size = inner.preempt1_size + inner.preempt2_size + inner.preempt3_size;
 
-        let tvb_heapmeta = inner
-            .ualloc
-            .lock()
-            .array_empty_tagged(0x200 + tile_info.layermeta_size, b"HMTA")?;
-        let tvb_tilemap = inner
-            .ualloc
-            .lock()
-            .array_empty_tagged(tilemap_size, b"TMAP")?;
+        let mut clmeta_size = 0;
+        let mut meta1_size = 0;
+        let mut meta2_size = 0;
+        let mut meta3_size = 0;
 
-        mod_pr_debug!("Buffer: Allocating misc buffers\n");
-        let preempt_buf = inner.ualloc.lock().array_empty_tagged(
-            inner.preempt1_size + inner.preempt2_size + inner.preempt3_size,
-            b"PRMT",
-        )?;
+        let clustering_sizes = if inner.num_clusters > 1 {
+            let cfg = inner.cfg.clustering.as_ref().unwrap();
+
+            clmeta_size = tile_info.layermeta_size * cfg.max_splits;
+            // Maybe: (4x4 macro tiles + 1 global page)*n, 32bit each (17*4*n)
+            // Unused on t602x?
+            meta1_size = align(tile_info.meta1_blocks as usize * cfg.meta1_blocksize, 0x80);
+            meta2_size = align(cfg.meta2_size, 0x80);
+            meta3_size = align(cfg.meta3_size, 0x80);
+            let meta4_size = cfg.meta4_size;
+
+            let meta_size = clmeta_size + meta1_size + meta2_size + meta3_size + meta4_size;
+
+            Some((cfg.max_splits * tilemap_size, meta_size))
+        } else {
+            None
+        };
+
+        let layout = SceneLayout {
+            user_buffer: user_buffer_size,
+            tvb_heapmeta: tvb_heapmeta_size,
+            tvb_tilemap: tilemap_size,
+            preempt_buf: preempt_size,
+            clustering: clustering_sizes,
+        };
+
+        let (done, scratch) = match pool {
+            Some(pool) => {
+                let (vtx_done, frag_done, pooled) = pool.get(&inner.ualloc, layout)?;
+                (
+                    Some((vtx_done, frag_done)),
+                    buffer::SceneScratchHolder::Pooled(pooled),
+                )
+            }
+            None => (
+                None,
+                buffer::SceneScratchHolder::Unpooled(alloc_scene_scratch(&inner.ualloc, layout)?),
+            ),
+        };
 
         let tpc = match inner.tpc.as_ref() {
             Some(buf) if buf.len() >= tpc_size => buf.clone(),
@@ -714,35 +1042,6 @@ impl Buffer::ver {
             }
         };
 
-        let mut clmeta_size = 0;
-        let mut meta1_size = 0;
-        let mut meta2_size = 0;
-        let mut meta3_size = 0;
-
-        let clustering = if inner.num_clusters > 1 {
-            let cfg = inner.cfg.clustering.as_ref().unwrap();
-
-            clmeta_size = tile_info.layermeta_size * cfg.max_splits;
-            // Maybe: (4x4 macro tiles + 1 global page)*n, 32bit each (17*4*n)
-            // Unused on t602x?
-            meta1_size = align(tile_info.meta1_blocks as usize * cfg.meta1_blocksize, 0x80);
-            meta2_size = align(cfg.meta2_size, 0x80);
-            meta3_size = align(cfg.meta3_size, 0x80);
-            let meta4_size = cfg.meta4_size;
-
-            let meta_size = clmeta_size + meta1_size + meta2_size + meta3_size + meta4_size;
-
-            mod_pr_debug!("Buffer: Allocating clustering buffers\n");
-            let tilemaps = inner
-                .ualloc
-                .lock()
-                .array_empty_tagged(cfg.max_splits * tilemap_size, b"CTMP")?;
-            let meta = inner.ualloc.lock().array_empty_tagged(meta_size, b"CMTA")?;
-            Some(buffer::ClusterBuffers { tilemaps, meta })
-        } else {
-            None
-        };
-
         // Could be made strong, but we wind up with a deadlock if we try to grab the
         // pointer through the inner.buffer path inside the closure.
         let stats_pointer = inner.stats.weak_pointer();
@@ -757,13 +1056,9 @@ impl Buffer::ver {
         // already initialized. Just mark this shared for now.
         let scene = alloc.shared.new_init(
             try_init!(buffer::Scene::ver {
-                user_buffer: user_buffer,
+                scratch: scratch,
                 buffer: self.clone(),
-                tvb_heapmeta: tvb_heapmeta,
-                tvb_tilemap: tvb_tilemap,
                 tpc: tpc,
-                clustering: clustering,
-                preempt_buf: preempt_buf,
                 #[ver(G >= G14X)]
                 control_word: _gpu.array_empty_tagged(1, b"CWRD")?,
             }),
@@ -777,7 +1072,7 @@ impl Buffer::ver {
                     unk_4: 0,
                     unk_8: U64(0),
                     unk_10: U64(0),
-                    user_buffer: inner.user_buffer.gpu_pointer(),
+                    user_buffer: inner.scratch.user_buffer.gpu_pointer(),
                     unk_20: 0,
                     #[ver(V >= V13_3)]
                     unk_28: U64(0),
@@ -810,17 +1105,20 @@ impl Buffer::ver {
 
         inner.active_scenes += 1;
 
-        Ok(Scene::ver {
-            object: scene,
-            slot: inner.active_slot.as_ref().unwrap().slot(),
-            rebind,
-            preempt2_off: inner.preempt1_size,
-            preempt3_off: inner.preempt1_size + inner.preempt2_size,
-            meta1_off: clmeta_size,
-            meta2_off: clmeta_size + meta1_size,
-            meta3_off: clmeta_size + meta1_size + meta2_size,
-            meta4_off: clmeta_size + meta1_size + meta2_size + meta3_size,
-        })
+        Ok((
+            done,
+            Scene::ver {
+                object: scene,
+                slot: inner.active_slot.as_ref().unwrap().slot(),
+                rebind,
+                preempt2_off: inner.preempt1_size,
+                preempt3_off: inner.preempt1_size + inner.preempt2_size,
+                meta1_off: clmeta_size,
+                meta2_off: clmeta_size + meta1_size,
+                meta3_off: clmeta_size + meta1_size + meta2_size,
+                meta4_off: clmeta_size + meta1_size + meta2_size + meta3_size,
+            },
+        ))
     }
 
     /// Increment the buffer manager usage count. Should we done once we know the Scene is ready
@@ -894,7 +1192,7 @@ impl BufferManager::ver {
     pub(crate) fn grow(&self, slot: u32) {
         match self
             .0
-            .with_inner(|inner| inner.owners[slot as usize].as_ref().cloned())
+            .with_inner(|inner| crate::event::slot_owner(&inner.owners, slot))
         {
             Some(owner) => {
                 pr_err!(

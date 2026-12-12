@@ -30,6 +30,7 @@ struct apple_dpin_policy {
 
 extern const struct apple_dpin_policy apple_dpin_disabled;
 extern const struct apple_dpin_policy apple_dpin_m1;
+extern const struct apple_dpin_policy apple_dpin_m1_shared_rate;
 extern const struct apple_dpin_policy apple_dpin_m2;
 extern const struct apple_dpin_policy apple_dpin_m3;
 extern const struct apple_dpin_policy apple_dpin_m4;
@@ -73,6 +74,7 @@ bool apple_dpin_token_admit(struct apple_dpin_tokens *tokens, u64 generation);
 bool apple_dpin_token_complete(struct apple_dpin_tokens *tokens, u64 generation);
 void apple_dpin_token_revoke(struct apple_dpin_tokens *tokens, u64 generation);
 bool apple_dpin_token_access(const struct apple_dpin_tokens *tokens, u64 generation);
+const char *apple_dpin_stale_binding(const struct apple_dpin_tokens *tokens, u64 generation);
 
 enum apple_dpin_event {
 	APPLE_DPIN_UP,
@@ -115,5 +117,8 @@ bool apple_dpin_admission_blocked(const struct apple_dpin_state *state,
 				  const struct apple_dpin_policy *policy, bool admitted);
 bool apple_dpin_awaits_display(const struct apple_dpin_state *state,
 			       const struct apple_dpin_policy *policy);
+bool apple_dpin_retirable(const struct apple_dpin_state *state,
+			  const struct apple_dpin_tokens *tokens,
+			  const struct apple_dpin_policy *policy, u64 generation);
 
 #endif

@@ -8,15 +8,19 @@
  *	       executed as a whole under the driver's lock. Only a small set
  *	       of commands used to talk to a connected Apple device (as
  *	       tuxvdmtool does) is accepted.
+ *	       "Gaid" restarts the controller, which detaches the partner, and
+ *	       returns once its firmware runs again; the driver then sets the
+ *	       port up. It is refused with -EBUSY in "DBMa".
  *	read:  the 64 bytes of DATA1 that the last completed command of this
- *	       open file left behind.
+ *	       open file left behind. There is none after a "Gaid".
  *
  * /sys/kernel/debug/usb/tipd/<device>/regs
  *	read-only register access: pread() with the register as offset
  *	(0x00..0x7f) and the length (1..64 bytes) as count.
  * /sys/kernel/debug/usb/tipd/<device>/replug
- *	Only on a port tipd can replug its partner on (an SN201202x whose DT
- *	gives apple,debug-lock-key, with a USB role switch).
+ *	Only on a port tipd can replug its partner on (an SN201202x or CD321x
+ *	with a connector, whose LOCK key is known from apple,debug-lock-key
+ *	or from the board number in the machine's compatible).
  *	write: the seconds (1..10) the partner is disconnected for. One replug,
  *	       queued as the driver queues its own after a sleep (see
  *	       tipd_port_replug()); -EBUSY while one is queued and not yet
@@ -68,6 +72,7 @@ static const struct tipd_debugfs_cmd tipd_debugfs_cmds[] = {
 	{ "VDMs", 5, 29, 200 },		/* SOP type/count + 1..7 VDOs */
 	{ "DVEn", 4, 28, 1000 },	/* local end of a serial/debug route */
 	{ "DISC", 0, 1, 1000 },		/* simulated disconnect */
+	{ "Gaid", 0, 0, 0 },		/* cold reset, see cd321x_cold_reset() */
 };
 
 struct tipd_debugfs_file {
@@ -193,6 +198,12 @@ static ssize_t tipd_debugfs_command_write(struct file *file,
 	     (tps->dbma_at_probe || tps->debugfs->dbma_holders)))
 		return -EBUSY;
 
+	if (!memcmp(cmd->cmd, "Gaid", 4)) {
+		f->have_result = false;
+		ret = cd321x_cold_reset(tps);
+		return ret ?: count;
+	}
+
 	ret = tps6598x_exec_cmd_tmo(tps, cmd->cmd, len, len ? &buf[4] : NULL,
 				    sizeof(out), out, cmd->timeout_ms, 0);
 
@@ -316,7 +327,7 @@ void tipd_debugfs_register(struct tps6598x *tps)
 				    &tipd_debugfs_command_fops);
 	debugfs_create_file("regs", 0400, dbg->dentry, tps,
 			    &tipd_debugfs_regs_fops);
-	if (tipd_replug_supported(tps) && tps->role_sw)
+	if (tipd_replug_supported(tps))
 		debugfs_create_file("replug", 0200, dbg->dentry, tps,
 				    &tipd_debugfs_replug_fops);
 }

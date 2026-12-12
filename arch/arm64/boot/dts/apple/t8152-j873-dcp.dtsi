@@ -290,6 +290,7 @@
 			 */
 			dma-coherent;
 			apple,dp-source = <0>;
+			apple,hdcp-channels = <5 6>;
 
 			/*
 			 * The display pipe's own stream: a separate device, so
@@ -681,7 +682,9 @@
 			power-domains = <&ps_dispext0_cpu>;
 			dma-coherent;
 			apple,dp-source = <1>;
+			apple,hdcp-channels = <7 8>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "HDMI-A";
 			apple,hdmi;
 			/* ADT dp2hdmi-gpio0 function-hdmi_hpd */
 			hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
@@ -745,7 +748,9 @@
 			power-domains = <&ps_dispext1_cpu>;
 			dma-coherent;
 			apple,dp-source = <2>;
+			apple,hdcp-channels = <9 10>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "USB-C";
 
 			scanout {
 				iommus = <&dispext1_dart 0>;

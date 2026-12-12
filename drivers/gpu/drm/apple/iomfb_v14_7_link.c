@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
+#include <kunit/static_stub.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -30,6 +31,36 @@ struct dcp_v14_event {
 	u64 message;
 	u8 data[];
 };
+
+static void *dcp_v14_link_dma_alloc(struct device *dev, size_t size,
+				    dma_addr_t *dma_handle, gfp_t gfp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v14_link_dma_alloc, dev, size,
+				   dma_handle, gfp);
+	return dma_alloc_coherent(dev, size, dma_handle, gfp);
+}
+
+static void dcp_v14_link_dma_free(struct device *dev, size_t size,
+				  void *cpu_addr, dma_addr_t dma_handle)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v14_link_dma_free, dev, size,
+				   cpu_addr, dma_handle);
+	dma_free_coherent(dev, size, cpu_addr, dma_handle);
+}
+
+static int dcp_v14_link_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v14_link_rtkit_start_ep, rtk, endpoint);
+	return apple_rtkit_start_ep(rtk, endpoint);
+}
+
+static int dcp_v14_link_rtkit_send(struct apple_rtkit *rtk, u8 endpoint,
+				   u64 message)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v14_link_rtkit_send, rtk, endpoint,
+				   message);
+	return apple_rtkit_send_message(rtk, endpoint, message, NULL, false);
+}
 
 /* Called with the lock held. */
 static void link_fail(struct dcp_v14_link *link)
@@ -104,7 +135,7 @@ void dcp_v14_link_set_idle_work(struct dcp_v14_link *link, struct work_struct *w
 {
 	mutex_lock(&link->lock);
 	link->idle_work = work;
-	if (link->event_count)
+	if (work && link->event_count)
 		queue_work(system_dfl_wq, work);
 	mutex_unlock(&link->lock);
 }
@@ -116,8 +147,8 @@ int dcp_v14_link_start(struct dcp_v14_link *link)
 	u64 message;
 	int ret;
 
-	link->rpc = dma_alloc_coherent(link->dev, APPLE_DCP_LINK_RPC_MEMORY_SIZE,
-				       &link->rpc_dva, GFP_KERNEL);
+	link->rpc = dcp_v14_link_dma_alloc(link->dev, APPLE_DCP_LINK_RPC_MEMORY_SIZE,
+					   &link->rpc_dva, GFP_KERNEL);
 	if (!link->rpc)
 		return -ENOMEM;
 	memset(link->rpc, 0, APPLE_DCP_LINK_RPC_MEMORY_SIZE);
@@ -127,27 +158,43 @@ int dcp_v14_link_start(struct dcp_v14_link *link)
 	desc->version = cpu_to_le32(DCP_V14_LINK_ALIGNMENT);
 	ret = apple_dcp_link_init_message(link->rpc_dva, &message);
 	if (ret)
-		return ret;
+		goto err_free_rpc;
 
 	link->ready_result = -ETIMEDOUT;
-	ret = apple_rtkit_start_ep(link->rtk, APPLE_DCP_LINK_ENDPOINT);
+	ret = dcp_v14_link_rtkit_start_ep(link->rtk, APPLE_DCP_LINK_ENDPOINT);
 	if (ret)
-		return ret;
+		goto err_free_rpc;
 	dma_wmb();
-	ret = apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT, message,
-				       NULL, false);
+	ret = dcp_v14_link_rtkit_send(link->rtk, APPLE_DCP_LINK_ENDPOINT, message);
 	if (ret)
-		return ret;
-	if (!wait_for_completion_timeout(&link->ready, DCP_V14_READY_TIMEOUT))
-		return -ETIMEDOUT;
+		goto err_fail_link;
+	if (!wait_for_completion_timeout(&link->ready, DCP_V14_READY_TIMEOUT)) {
+		ret = -ETIMEDOUT;
+		goto err_fail_link;
+	}
 
 	mutex_lock(&link->lock);
 	ret = link->failed ? -EIO : link->ready_result;
 	if (!ret)
 		link->enabled = true;
+	else
+		link_fail(link);
 	mutex_unlock(&link->lock);
 	if (!ret)
 		dev_info(link->dev, "DCPLink ready, RPC alignment %d\n", DCP_V14_LINK_ALIGNMENT);
+	return ret;
+
+err_fail_link:
+	mutex_lock(&link->lock);
+	link_fail(link);
+	mutex_unlock(&link->lock);
+	return ret;
+
+err_free_rpc:
+	dcp_v14_link_dma_free(link->dev, APPLE_DCP_LINK_RPC_MEMORY_SIZE,
+			      link->rpc, link->rpc_dva);
+	link->rpc = NULL;
+	link->rpc_dva = 0;
 	return ret;
 }
 
@@ -270,13 +317,20 @@ static int link_submit(struct dcp_v14_link *link, const struct apple_dcp_link_rp
 	ret = apple_dcp_link_stream_layout(APPLE_DCP_LINK_SIDE_AP, 0, remote, &layout);
 	if (ret)
 		goto out;
-	if (offset + size > layout.capacity) {
+	if (offset > layout.capacity || size > layout.capacity - offset) {
 		ret = -EMSGSIZE;
 		goto out;
 	}
+	ret = apple_dcp_link_rpc_message(offset, size, false, &message);
+	if (ret)
+		goto out;
+	ret = apple_dcp_link_stream_message(message, 0, remote, &message);
+	if (ret)
+		goto out;
 	/* No callback can run or enter the queue between this check and send. */
 	if (admit && !admit(admit_cookie)) {
-		*vetoed = true;
+		if (vetoed)
+			*vetoed = true;
 		ret = -EAGAIN;
 		goto out;
 	}
@@ -288,12 +342,12 @@ static int link_submit(struct dcp_v14_link *link, const struct apple_dcp_link_rp
 	link->calls[nested].offset = offset;
 	link->calls[nested].remote = remote;
 	link->calls[nested].active = true;
-	apple_dcp_link_rpc_message(offset, size, false, &message);
-	apple_dcp_link_stream_message(message, 0, remote, &message);
 	dma_wmb();
-	ret = apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT, message, NULL, false);
-	if (ret)
+	ret = dcp_v14_link_rtkit_send(link->rtk, APPLE_DCP_LINK_ENDPOINT, message);
+	if (ret) {
+		link->calls[nested].active = false;
 		link_fail(link);
+	}
 out:
 	mutex_unlock(&link->lock);
 	return ret;
@@ -325,8 +379,8 @@ static int link_reply(struct dcp_v14_link *link, u64 message, const void *output
 	i--;
 	memcpy(link->callbacks[i].output, output, size);
 	dma_wmb();
-	ret = apple_rtkit_send_message(link->rtk, APPLE_DCP_LINK_ENDPOINT,
-				       apple_dcp_link_rpc_reply(message), NULL, false);
+	ret = dcp_v14_link_rtkit_send(link->rtk, APPLE_DCP_LINK_ENDPOINT,
+				      apple_dcp_link_rpc_reply(message));
 	if (ret) {
 		link_fail(link);
 	} else {
@@ -421,7 +475,8 @@ int dcp_v14_link_call_guarded(struct dcp_v14_link *link, u32 tag, const void *in
 	bool nested, replied = false;
 	int ret;
 
-	*vetoed = false;
+	if (vetoed)
+		*vetoed = false;
 	ret = apple_dcp_link_rpc_payload_size(input_size, output_size, &size);
 	if (ret || size > APPLE_DCP_LINK_STREAM_BUFFER_SIZE)
 		return -EMSGSIZE;
@@ -523,3 +578,7 @@ int dcp_v14_link_call(struct dcp_v14_link *link, u32 tag, const void *input,
 	return dcp_v14_link_call_guarded(link, tag, input, input_size, output,
 		output_size, completion_id, callback, cookie, NULL, NULL, &vetoed);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include "iomfb_v14_7_link_test.c"
+#endif

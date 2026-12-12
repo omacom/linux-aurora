@@ -23,7 +23,7 @@
 
 		__overlay__ {
 			chosen {
-				asahi,t8122-pmp {
+				aurora,t8122-pmp {
 					apple,board-id = <0x30>;
 					apple,dram-vendor-id = <0x6>;
 					apple,tunable-uuid = "3B18C886-4C70-349B-B1C4-70F35DE2C5CD";
@@ -98,6 +98,21 @@
 						#power-domain-cells = <0>;
 						label = "dispext_cpu";
 						apple,min-state = <4>;
+					};
+
+					t8122_ps_atc0_common: power-controller@400 {
+						compatible = "apple,t8122-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x400 4>;
+						#power-domain-cells = <0>;
+						label = "atc0_common";
+					};
+
+					t8122_ps_atc0_usb: power-controller@408 {
+						compatible = "apple,t8122-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x408 4>;
+						#power-domain-cells = <0>;
+						label = "atc0_usb";
+						power-domains = <&t8122_ps_atc0_common>;
 					};
 				};
 
@@ -215,6 +230,18 @@
 					apple,t8122-handoff = <1>;
 					apple,firmware-compat = <14 7 0>;
 					apple,firmware-uuid = "90F849E1-B422-367E-B389-50246F8DEC47";
+					/* A board that lends the panel's pipe to a Type-C port (J613). */
+					mux-controls = <&t8122_xbar0 0>;
+
+					typec-routes {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						route@0 {
+							reg = <0>;
+							status = "disabled";
+						};
+					};
 
 					piodma {
 						iommus = <&t8122_disp0_dart 4>;
@@ -260,6 +287,15 @@
 				t8122_dcpext_mem: dcpext-firmware {
 				};
 
+				t8122_xbar0: mux@70304c000 {
+					compatible = "apple,t8122-display-crossbar",
+						     "apple,t6020-display-crossbar";
+					reg = <0x7 0x0304c000 0x0 0x4000>;
+					#mux-control-cells = <1>;
+					power-domains = <&t8122_ps_atc0_usb>;
+					status = "disabled";
+				};
+
 				dcp@31ac00000 {
 					compatible = "apple,t8122-dcpext", "apple,dcpext";
 					mboxes = <&t8122_dcpext_mbox>;
@@ -268,6 +304,7 @@
 					reg-names = "coproc";
 					reg = <0x3 0x1ac00000 0x0 0x4000>;
 					power-domains = <&t8122_ps_dispext_cpu>;
+					mux-controls = <&t8122_xbar0 0>;
 					apple,pmp-report = <&t8122_report_dispext>;
 					memory-region = <&t8122_dcpext_mem>;
 					status = "disabled";

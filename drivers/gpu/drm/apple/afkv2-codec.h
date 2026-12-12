@@ -295,6 +295,16 @@ static inline int afkv2_check_inline_response(const struct afkv2_frame *frame,
 	return 0;
 }
 
+/* Validate the 64-byte standard service envelope header (magic, group, command). */
+static inline bool afkv2_service_header_ok(const void *body, size_t received,
+					   u16 group, u32 command)
+{
+	const u8 *p = body;
+
+	return body && received >= 64 && afkv2_get32(p + 12) == 0x69706378 &&
+	       afkv2_get16(p + 2) == group && afkv2_get32(p + 4) == command;
+}
+
 /* The standard service envelope precedes the actual, possibly short reply. */
 static inline int afkv2_service_reply_size(const void *body, size_t received,
 					   u16 group, u32 command, size_t capacity,
@@ -303,8 +313,7 @@ static inline int afkv2_service_reply_size(const void *body, size_t received,
 	const u8 *p = body;
 	u32 length;
 
-	if (!body || !size || received < 64 || afkv2_get32(p + 12) != 0x69706378 ||
-	    afkv2_get16(p + 2) != group || afkv2_get32(p + 4) != command)
+	if (!size || !afkv2_service_header_ok(body, received, group, command))
 		return -EPROTO;
 	length = afkv2_get32(p + 8);
 	if (length > received - 64 || length > capacity)

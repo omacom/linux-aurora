@@ -1,0 +1,71 @@
+{
+ "kind": "ane-h16-preload",
+ "comment": "H16 ANE preload identity rules computed from the restore image by fwabi: per SoC and macOS build, the TEXT range the bootloader fills (the environment sections), the DATA patchbay block whose record values it fills, the DATA range it rewrites (the tunables section), and the SHA-256 of TEXT || DATA with those normalized to zero. tools/aurora-fwabi/ane-preload-gen.py --check binds each entry to its rule in ane_h16_boot_data.h.",
+ "rules": [
+  {
+   "soc": "t8132",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t8132",
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_zero": ["0xb5000", "0xb9020"],
+   "patchbay": ["0x5a08", "0x5c69"],
+   "records": 42,
+   "data_zero": ["0x17c70", "0x18310"],
+   "digest": "78451ba02a17026940ad3934421a47e035fd41d839be3825d8f0d85ed6b6c433"
+  },
+  {
+   "soc": "t604x",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t604x",
+   "text_size": "0xc0000",
+   "data_size": "0x2ac000",
+   "text_zero": ["0xb9040", "0xbd060"],
+   "patchbay": ["0x5a18", "0x5c79"],
+   "records": 42,
+   "data_zero": ["0x17c80", "0x18320"],
+   "digest": "c738fd71cf2e6624dc9925a4ce5cc8567f12d0004d374713770dd649975de20f"
+  },
+  {
+   "soc": "t8122",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t8122",
+   "text_size": "0xc8000",
+   "data_size": "0x2a4000",
+   "text_zero": ["0xc5707", "0xc5727"],
+   "patchbay": ["0x6848", "0x6a89"],
+   "records": 40,
+   "data_zero": ["0x18a90", "0x19040"],
+   "digest": "92b3463cb49abfccd83b5a4b7fbc39e8ecbc3e3e97587108030c51d55bf30e17"
+  },
+  {
+   "soc": "t6030",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h16_preload_26b123_t6030",
+   "text_size": "0xc8000",
+   "data_size": "0x2a4000",
+   "text_zero": ["0xc573a", "0xc575a"],
+   "patchbay": ["0x65e8", "0x6829"],
+   "records": 40,
+   "data_zero": ["0x18830", "0x18de0"],
+   "digest": "1b2ad7eac6842a18851be966a7d166bd737e43c2dec3f90ddc6b6f0e82585b75"
+  },
+  {
+   "soc": "t8112",
+   "build": "26b123",
+   "also": ["26B131"],
+   "rule": "ane_h14_preload_26b123_t8112",
+   "text_size": "0xd8000",
+   "data_size": "0x614000",
+   "text_zero": ["0xd524d", "0xd526d"],
+   "patchbay": ["0x6328", "0x6569"],
+   "records": 40,
+   "data_zero": ["0x18570", "0x18b20"],
+   "digest": "9ffcc4ee405d105ae2645cc7ae1b16ef3be6c234d6b4b7b8d7f71cf137533b98"
+  }
+ ]
+}

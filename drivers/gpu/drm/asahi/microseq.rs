@@ -29,9 +29,10 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    /// Create a new Builder object
-    pub(crate) fn new() -> Builder {
-        Builder { ops: KVec::new() }
+    /// Create a new Builder with pre-allocated capacity in bytes.
+    pub(crate) fn with_capacity(bytes: usize) -> Result<Self> {
+        let ops = KVec::with_capacity(bytes, GFP_KERNEL)?;
+        Ok(Self { ops })
     }
 
     /// Get the relative offset from the current pointer to a given target offset.
@@ -59,5 +60,27 @@ impl Builder {
 
         array.as_mut_slice().clone_from_slice(self.ops.as_slice());
         Ok(array)
+    }
+}
+
+#[kunit_tests(asahi_microseq_builder)]
+mod tests {
+    use super::Builder;
+    use kernel::prelude::*;
+
+    #[test]
+    fn with_capacity_does_not_reallocate_within_budget() {
+        let mut b = Builder::with_capacity(128).expect("alloc");
+        let raw = [0u8; 32];
+        for _ in 0..4 {
+            b.ops.extend_from_slice(&raw, GFP_KERNEL).expect("extend");
+        }
+        assert_eq!(b.ops.len(), 128);
+    }
+
+    #[test]
+    fn with_capacity_zero_starts_empty() {
+        let b = Builder::with_capacity(0).expect("alloc");
+        assert_eq!(b.ops.len(), 0);
     }
 }

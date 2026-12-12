@@ -130,6 +130,7 @@ void dcp_180hz_notify(struct apple_dcp *dcp)
 {
 	struct apple_connector *con = READ_ONCE(dcp->connector);
 	unsigned long flags;
+	u32 rate_val = 0, lanes_val = 0;
 	bool ready;
 
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -139,11 +140,18 @@ void dcp_180hz_notify(struct apple_dcp *dcp)
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate) &&
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes) &&
 		dcp_180hz_payload(dcp->rate_proof.rate.value, dcp->rate_proof.lanes.value, 414090);
+	if (ready) {
+		rate_val = dcp->rate_proof.rate.value;
+		lanes_val = dcp->rate_proof.lanes.value;
+	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (ready && con && READ_ONCE(con->connected) && READ_ONCE(dcp->dptxport[0].connected) &&
 	    READ_ONCE(con->dcp) == to_platform_device(dcp->dev) &&
-	    READ_ONCE(con->base.registration_state) == DRM_CONNECTOR_REGISTERED)
+	    READ_ONCE(con->base.registration_state) == DRM_CONNECTOR_REGISTERED) {
+		dev_dbg(dcp->dev, "180 Hz proof ready: queueing re-probe (rate %#x, lanes %u)\n",
+			rate_val, lanes_val);
 		schedule_work(&con->hotplug_wq);
+	}
 }
 
 /*
@@ -220,6 +228,9 @@ static bool dcp_catalog_current(struct apple_dcp *dcp)
  * catalogue retained from an earlier connection never counts.
  *
  * Caller holds hpd_mutex.
+ *
+ * Return: true if the external mode catalogue, EDID service, and any
+ * 180 Hz exception mode proof are current; false otherwise.
  */
 bool dcp_external_modes_ready(struct apple_dcp *dcp)
 {
@@ -266,26 +277,56 @@ bool dcp_180hz_pending(struct apple_dcp *dcp, const struct dcp_display_mode *mod
 	return raw && raw->extensions == 1 && dcp_180hz_edid((const u8 *)raw, 256, &mode->mode);
 }
 
+/*
+ * Probes again while an exception mode waits for the rest of its proof.
+ * Each input already has an event that probes again (the link facts and
+ * the announcement through dcp_180hz_notify(), the AV service through its
+ * publication, a new catalog through dcp_180hz_catalog_changed()); this
+ * bounded re-probe is kept until every one of them is shown to cover all
+ * orders of arrival, and says so when it runs out. The budget counts the
+ * re-probes that ran: a request while one is pending only moves its timer.
+ * See
+ * https://github.com/aurora-silicon/linux/issues/2346
+ */
+#define DCP_180HZ_PROBE_RETRIES		8
+#define DCP_180HZ_PROBE_DELAY_MS	300
+
 static void dcp_180hz_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp, rate_retry_wq);
 	unsigned long flags;
-	bool current_generation;
+	unsigned int retries = 0;
+	bool owner, queued = false;
 
 	guard(mutex)(&dcp->hpd_mutex);
+	owner = dcp->connector &&
+		READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev);
+	/*
+	 * One section for the generation check, the re-probe and its count, so
+	 * a proof that starts over in between is never charged for this timer.
+	 * The budget counts re-probes this queued: none when the hotplug work
+	 * was already pending, and none at all once it is spent.
+	 */
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
-	current_generation = dcp->typec_cable_connected && !dcp->quiescing &&
-		dcp->rate_proof.retry_generation == dcp->typec_generation;
+	if (owner && dcp->typec_cable_connected && !dcp->quiescing &&
+	    dcp->rate_proof.retry_generation == dcp->typec_generation &&
+	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES &&
+	    schedule_work(&dcp->connector->hotplug_wq)) {
+		dcp->rate_proof.retries++;
+		retries = dcp->rate_proof.retries;
+		queued = true;
+	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
-	if (current_generation && dcp->connector &&
-	    READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev))
-		schedule_work(&dcp->connector->hotplug_wq);
+	if (queued)
+		dev_dbg(dcp->dev, "180 Hz bounded re-probe %u/%u queued\n",
+			retries, DCP_180HZ_PROBE_RETRIES);
 }
+
 
 void dcp_180hz_retry(struct apple_dcp *dcp)
 {
+	bool retry = false, gave_up = false, rate = false, lanes = false;
 	unsigned long flags;
-	bool retry = false;
 
 	if (!dcp->rate_retry_initialized || READ_ONCE(dcp->quiescing))
 		return;
@@ -294,13 +335,27 @@ void dcp_180hz_retry(struct apple_dcp *dcp)
 		dcp->rate_proof.retry_generation = READ_ONCE(dcp->typec_generation);
 		dcp->rate_proof.retries = 0;
 	}
-	if (READ_ONCE(dcp->typec_cable_connected) && dcp->rate_proof.retries < 8) {
-		dcp->rate_proof.retries++;
-		retry = true;
+	if (READ_ONCE(dcp->typec_cable_connected) &&
+	    dcp->rate_proof.retries <= DCP_180HZ_PROBE_RETRIES) {
+		/*
+		 * Every re-probe of the budget ran and the mode is still not
+		 * offered: said once, until the proof starts over.
+		 */
+		gave_up = dcp->rate_proof.retries == DCP_180HZ_PROBE_RETRIES;
+		if (gave_up)
+			dcp->rate_proof.retries++;
+		retry = !gave_up;
+		rate = dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate);
+		lanes = dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes);
 	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (retry)
-		mod_delayed_work(system_freezable_wq, &dcp->rate_retry_wq, msecs_to_jiffies(300));
+		mod_delayed_work(system_freezable_wq, &dcp->rate_retry_wq,
+				 msecs_to_jiffies(DCP_180HZ_PROBE_DELAY_MS));
+	else if (gave_up)
+		dev_warn(dcp->dev, "180 Hz exception mode still not offered after %u probes (link rate %s, lane count %s)\n",
+			 DCP_180HZ_PROBE_RETRIES, rate ? "proven" : "missing",
+			 lanes ? "proven" : "missing");
 }
 
 static void dcp_180hz_cancel(void *data)

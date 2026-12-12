@@ -8,12 +8,15 @@
 
 #include <kunit/static_stub.h>
 #include <kunit/visibility.h>
+#include <linux/ctype.h>
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
+#include <linux/suspend.h>
 #include <linux/acpi.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
 #include <linux/soc/apple/j613-display.h>
+#include <linux/pm_runtime.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/reboot.h>
@@ -27,6 +30,7 @@
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_tbt.h>
 #include <linux/usb/role.h>
+#include <linux/usb/tipd.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
 #include <drm/drm_connector.h>
@@ -127,6 +131,8 @@ static const char *const modes[] = {
 
 /* Unrecognized commands will be replaced with "!CMD" */
 #define INVALID_CMD(_cmd_)		(_cmd_ == 0x444d4321)
+
+#define TPS_CMD_IDLE_POLL_US		10000
 
 static enum power_supply_property tps6598x_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
@@ -369,15 +375,19 @@ static bool tipd_sleep_ssps_rules(struct tps6598x *tps)
  * time a quarter of a gap after the command was written, and the caller may sleep. Without one
  * it is read back to back, as before.
  */
-static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
-				 size_t in_len, const u8 *in_data,
-				 size_t out_len, u8 *out_data,
-				 u32 cmd_timeout_ms, u32 res_delay_ms, u32 read_gap_us)
+static int __tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				   size_t in_len, const u8 *in_data,
+				   size_t out_len, u8 *out_data,
+				   u32 cmd_timeout_ms, u32 res_delay_ms,
+				   u32 read_gap_us, bool *cmd_timed_out)
 {
 	unsigned long timeout, note;
 	bool first = true;
 	u32 val;
 	int ret;
+
+	if (cmd_timed_out)
+		*cmd_timed_out = false;
 
 	ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
 	if (ret)
@@ -413,12 +423,15 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 			return -EINVAL;
 
 		/*
-		 * Under the sleep's rules a command that has ended has ended, whatever the time
-		 * its last read was made at. Elsewhere a read made past the limit is a timeout,
-		 * as before.
+		 * A command that has already cleared CMD1 has completed, even
+		 * if the read landed past the deadline; continue to check
+		 * DATA1 instead of reporting a false timeout.
 		 */
-		if ((val || !tipd_sleep_ssps_rules(tps)) && time_is_before_jiffies(timeout))
+		if (val && time_is_before_jiffies(timeout)) {
+			if (cmd_timed_out)
+				*cmd_timed_out = true;
 			return -ETIMEDOUT;
+		}
 		/* A command with a long limit is not waited for in silence: a line each second */
 		if (val && cmd_timeout_ms > 1000 && time_is_before_jiffies(note) &&
 		    tipd_sleep_ssps_rules(tps)) {
@@ -446,6 +459,8 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 
 	switch (val) {
 	case TPS_TASK_TIMEOUT:
+		if (cmd_timed_out)
+			*cmd_timed_out = true;
 		return -ETIMEDOUT;
 	case TPS_TASK_REJECTED:
 		return -EPERM;
@@ -454,6 +469,17 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 	}
 
 	return 0;
+}
+
+static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				 size_t in_len, const u8 *in_data,
+				 size_t out_len, u8 *out_data,
+				 u32 cmd_timeout_ms, u32 res_delay_ms,
+				 u32 read_gap_us)
+{
+	return __tps6598x_exec_cmd_gap(tps, cmd, in_len, in_data, out_len,
+				       out_data, cmd_timeout_ms, res_delay_ms,
+				       read_gap_us, NULL);
 }
 
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
@@ -474,6 +500,56 @@ static int tps6598x_exec_cmd(struct tps6598x *tps, const char *cmd,
 				     out_len, out_data, 1000, 0);
 }
 
+/**
+ * tipd_cmd_wait_idle - wait for the controller to end the command it is running
+ * @tps: the controller
+ * @timeout_ms: how long to wait
+ * @busy: if not NULL, set to the command still running at the end, or 0
+ *
+ * The command register holds a command's 4CC until the controller has ended it, and then
+ * reads 0, or "!CMD" for a command it did not know. That is the controller's only report of a
+ * command's end. A command that this driver gave up waiting for, or that a reboot cut short,
+ * keeps running, and the next command written meanwhile is refused (-EBUSY). A read that
+ * fails is taken as the controller still being busy, as a bus with a busy controller on it can
+ * fail reads.
+ *
+ * Return: 0 once the controller is idle, -ETIMEDOUT if a command is still running at the end,
+ * or the error of the last read if the register could not be read until then.
+ */
+int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 val = 0;
+	int ret;
+
+	if (busy)
+		*busy = 0;
+	for (;;) {
+		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
+		if (!ret && (!val || INVALID_CMD(val)))
+			return 0;
+		if (time_is_before_jiffies(timeout))
+			break;
+		usleep_range(TPS_CMD_IDLE_POLL_US, TPS_CMD_IDLE_POLL_US + TPS_CMD_IDLE_POLL_US / 4);
+	}
+	if (ret)
+		return ret;
+	if (busy)
+		*busy = val;
+	return -ETIMEDOUT;
+}
+EXPORT_SYMBOL_GPL(tipd_cmd_wait_idle);
+
+/*
+ * Write a command without the check that the controller has ended the last one. Only for a
+ * reset of a controller whose last command does not end (see tipd_cmd_wait_idle()).
+ */
+int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd)
+{
+	return tps6598x_write_4cc(tps, TPS_REG_CMD1, cmd);
+}
+EXPORT_SYMBOL_GPL(tipd_cmd_write_busy);
+
 static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 {
 	const char *cmd = (role == TYPEC_DEVICE) ? "SWUF" : "SWDF";
@@ -482,11 +558,10 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	int ret;
 
 	/*
-	 * On the J613 SN201202x, SWDF/SWUF can stay busy forever. Keep the
-	 * negotiated data role rather than wedge the command mailbox.
+	 * On some controllers (the J613's) SWDF/SWUF can stay busy forever.
+	 * Keep the negotiated data role rather than wedge the command mailbox.
 	 */
-	if (of_machine_is_compatible("apple,j613") &&
-	    device_is_compatible(tps->dev, "apple,sn201202x"))
+	if (device_property_read_bool(tps->dev, "apple,no-data-role-swap"))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&tps->lock);
@@ -516,47 +591,69 @@ out_unlock:
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
  * (920 ms) for the initial source's PS_RDY, and the initial source then
  * waits up to tPSSourceOn (480 ms) for the new source's PS_RDY (USB Power
- * Delivery, PR_Swap timers).
+ * Delivery, PR_Swap timers). Give the swap command enough time to cover the
+ * full transition, and if it still times out, keep polling STATUS for the
+ * requested role before reporting -ETIMEDOUT.
  */
-#define TPS_PR_SWAP_TIMEOUT_US	(1400 * USEC_PER_MSEC)
-#define TPS_PR_SWAP_POLL_US	(10 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_CMD_TIMEOUT_MS	2000
+#define TPS_PR_SWAP_TIMEOUT_US		(1400 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_POLL_US		(10 * USEC_PER_MSEC)
 
-static int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+				      u32 cmd_timeout_ms, u32 settle_timeout_us,
+				      u32 poll_us)
 {
 	const char *cmd = (role == TYPEC_SINK) ? "SWSk" : "SWSr";
-	struct tps6598x *tps = typec_get_drvdata(port);
+	bool cmd_timed_out = false;
 	u32 status;
-	int ret, err;
+	int cmd_ret, ret, err;
 
 	mutex_lock(&tps->lock);
 
-	ret = tps6598x_exec_cmd(tps, cmd, 0, NULL, 0, NULL);
-	if (ret)
+	cmd_ret = __tps6598x_exec_cmd_gap(tps, cmd, 0, NULL, 0, NULL,
+					  cmd_timeout_ms, 0, 0, &cmd_timed_out);
+	if (cmd_ret && !cmd_timed_out) {
+		ret = cmd_ret;
 		goto out_unlock;
+	}
 
 	/*
-	 * The task completes once the swap has been accepted, but the port
-	 * role in STATUS changes only after the power supply transition that
-	 * follows, so wait for it before calling the swap a failure.
+	 * The task completes once the swap has been accepted (or may time out
+	 * while the swap is still finishing on the wire), but the port role in
+	 * STATUS changes only after the power supply transition that follows,
+	 * so wait for an attached port in the requested role before calling the
+	 * swap a failure.
 	 */
 	err = read_poll_timeout(tps6598x_read32, ret,
-				ret || TPS_STATUS_TO_TYPEC_PORTROLE(status) == role,
-				TPS_PR_SWAP_POLL_US, TPS_PR_SWAP_TIMEOUT_US, false,
+				ret || ((status & TPS_STATUS_PLUG_PRESENT) &&
+					TPS_STATUS_TO_TYPEC_PORTROLE(status) == role),
+				poll_us, settle_timeout_us, false,
 				tps, TPS_REG_STATUS, &status);
 	if (ret)
 		goto out_unlock;
 	if (err) {
-		ret = -EPROTO;
+		ret = cmd_ret ? cmd_ret : -EPROTO;
 		goto out_unlock;
 	}
 
-	typec_set_pwr_role(tps->port, role);
+	if (tps->port)
+		typec_set_pwr_role(tps->port, role);
 
 out_unlock:
 	mutex_unlock(&tps->lock);
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_swap);
+
+VISIBLE_IF_KUNIT int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
+
+	return tps6598x_pr_swap(tps, role, TPS_PR_SWAP_CMD_TIMEOUT_MS,
+				TPS_PR_SWAP_TIMEOUT_US, TPS_PR_SWAP_POLL_US);
+}
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_set);
 
 static const struct typec_operations tps6598x_ops = {
 	.dr_set = tps6598x_dr_set,
@@ -750,12 +847,13 @@ EXPORT_SYMBOL_IF_KUNIT(cd321x_mux_gave_up);
  * converter can keep DATA_STATUS at HPD high while the display behind it is
  * unplugged, and report that only in its DP status. Once the controller has
  * signalled a DP status for this connection, that status must show HPD too.
+ * A port whose DT gives apple,no-dp-sid-update (the J700's) goes by
+ * DATA_STATUS alone.
  */
 static bool cd321x_uses_dp_sid(const struct tps6598x *tps)
 {
 	return device_is_compatible(tps->dev, "apple,sn201202x") &&
-	       !of_machine_is_compatible("apple,t8140") &&
-	       !of_machine_is_compatible("apple,t8142");
+	       !device_property_read_bool(tps->dev, "apple,no-dp-sid-update");
 }
 
 static u64 cd321x_irq_mask(const struct tps6598x *tps)
@@ -765,8 +863,21 @@ static u64 cd321x_irq_mask(const struct tps6598x *tps)
 	if (device_is_compatible(tps->dev, "apple,sn201202x") &&
 	    !cd321x_uses_dp_sid(tps))
 		mask &= ~SN201202X_INT_DP_SID_UPDATE;
+	if (device_property_read_bool(tps->dev, "apple,irq-status-update"))
+		mask = (mask & ~APPLE_CD_REG_INT_POWER_STATUS_UPDATE) |
+		       APPLE_CD_REG_INT_STATUS_UPDATE;
 	return mask;
 }
+
+/*
+ * The events after which the power status is read again. A port that takes
+ * the status-update event in place of the power-status one (see
+ * cd321x_irq_mask()) has no event of its own for its power status, so it is
+ * read with the status: a charger or PD partner that comes after the probe
+ * would otherwise keep the power state the probe read.
+ */
+#define CD321X_INT_POWER_EVENTS	(APPLE_CD_REG_INT_POWER_STATUS_UPDATE | \
+				 APPLE_CD_REG_INT_STATUS_UPDATE)
 
 static bool cd321x_dp_hpd(const struct cd321x *cd321x, const struct cd321x_status *st)
 {
@@ -794,6 +905,12 @@ static void cd321x_dp_sid_event(struct cd321x *cd321x)
 		cd321x->update_status.dp_sid_hpd_low = true;
 	else if (rx & DP_STATUS_IRQ_HPD)
 		cd321x->update_status.dp_sid_irq = true;
+	else if (cd321x_dp_sid_coalesced_hpd_low(!cd321x->tps.irq,
+						 cd321x->dp_sid_valid,
+						 cd321x->state_valid,
+						 cd321x->state.alt == cd321x->port_altmode_dp,
+						 cd321x->dp_status, rx))
+		cd321x->update_status.dp_sid_hpd_low = true;
 	dev_dbg(cd321x->tps.dev, "DP status %#x\n", rx);
 }
 
@@ -806,11 +923,22 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
+	u32 data_links = TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION |
+			 TPS_DATA_STATUS_DP_CONNECTION |
+			 TPS_DATA_STATUS_TBT_CONNECTION |
+			 CD321X_DATA_STATUS_USB4_CONNECTION;
 	int ret = 0;
 
 	*display_busy = false;
 	*held = false;
-	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION)) {
+	/*
+	 * A power-only charger can set DATA_CONNECTION with no USB, DP, TBT
+	 * or USB4 link bits. Keep the mux in SAFE so the PHY can power down
+	 * while the controller keeps power delivery and partner state.
+	 */
+	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION) ||
+	    !(st->data_status & data_links)) {
 		if (cd321x->state_valid && cd321x->state.mode == TYPEC_STATE_SAFE)
 			return 0;
 		cd321x->state.alt = NULL;
@@ -916,25 +1044,27 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 
 		/*
 		 * The sink dropped HPD and raised it again within the debounce
-		 * window, as a monitor does after losing the link. The coalesced
-		 * state looks unchanged, so the display side would never hear of
-		 * it: report the pulse as IRQ_HPD. A port with a displayport
-		 * reference reports the pulse out of band instead, as a
-		 * disconnect and a connect (see cd321x_update_work()).
+		 * window, as a monitor does after losing the link or waking
+		 * from standby. Replay HPD low first so the display route
+		 * disconnects and retrains the link anew, matching an
+		 * uncoalesced HPD drop. A port with a displayport reference
+		 * reports the pulse out of band instead, as a disconnect and
+		 * a connect (see cd321x_update_work()). A port whose DT gives
+		 * apple,no-hpd-synthesis reports none.
 		 */
-		hpd_pulse = !tps->h17_display &&
+		hpd_pulse = !tps->no_hpd_synthesis &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
+			    cd321x->state_valid &&
+			    cd321x->state.alt == cd321x->port_altmode_dp &&
 			    (st->data_status_changed & CD321X_DATA_STATUS_HPD_LEVEL) &&
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
-		if (hpd_pulse)
-			dp_data.status |= DP_STATUS_IRQ_HPD;
 
 		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
 			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
-			send = CD321X_DP_SEND;
+			send = hpd_pulse ? CD321X_DP_SEND_EDGE : CD321X_DP_SEND;
 		if (send == CD321X_DP_SEND_NONE)
 			return 0;
 
@@ -946,7 +1076,8 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			goto out;
 		if (send == CD321X_DP_SEND_EDGE) {
 			struct typec_displayport_data edge = {
-				.status = dp_data.status & ~DP_STATUS_IRQ_HPD,
+				.status = dp_data.status &
+					  ~(DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD),
 				.conf = dp_data.conf,
 			};
 
@@ -1117,12 +1248,15 @@ static void cd321x_retry_held_mux(struct cd321x *cd321x)
 		cd321x_mux_gave_up(cd321x, retries, held_ms);
 }
 
+static void cd321x_macos_boot_detach(struct cd321x *cd321x);
+
 static void cd321x_update_done(struct cd321x *cd321x)
 {
 	tipd_boot_order_done(&cd321x->tps);
 	if (cd321x_pm_mux_done(&cd321x->pm))
 		dev_info(cd321x->tps.dev, "Type-C mux change went through after retrying\n");
 	cd321x_pm_complete(&cd321x->pm);
+	cd321x_macos_boot_detach(cd321x);
 }
 
 static void cd321x_dp_notify(struct cd321x *cd321x,
@@ -1310,8 +1444,9 @@ static void cd321x_update_work(struct work_struct *work)
 	/*
 	 * ACIO carries the tunneled PCIe reset handshake over the still-live
 	 * Type-C data path. Close a disappearing USB4/TBT session before dropping
-	 * the USB role; otherwise the role transition tears down the ATC lanes and
-	 * PCIe-C cannot quiesce its hierarchy before NHI removal.
+	 * the USB role, so PCIe-C can quiesce its hierarchy before NHI removal.
+	 * Stopping the USB role parks its PIPE; the Type-C mux releases the ATC
+	 * lanes after the USB4/TBT session has closed.
 	 */
 	if ((!new_connected || was_disconnected) &&
 	    (!cd321x->state_valid || cd321x->state.mode != TYPEC_STATE_SAFE)) {
@@ -1358,6 +1493,8 @@ static void cd321x_update_work(struct work_struct *work)
 			cd321x->state = old_state;
 			goto retry;
 		}
+		cd321x->dp_status = 0;
+		cd321x->dp_conf = 0;
 		cd321x->display_route_active = false;
 	}
 
@@ -1462,11 +1599,13 @@ static void cd321x_update_work(struct work_struct *work)
 		goto retry;
 	tipd_boot_host_started(tps, new_role);
 
-	/* A new USB4 route can disturb another port on the shared fabric. */
+	/*
+	 * A new USB4 route can disturb another port on the shared fabric: have
+	 * the display side probe this one again, unless its DT says the display
+	 * side takes only the controller's own HPD reports.
+	 */
 	if (IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode &&
-	    !of_machine_is_compatible("apple,t8140") &&
-	    !of_machine_is_compatible("apple,t8142") &&
-	    usb4_started && !cd321x->display_route_active)
+	    !tps->no_hpd_synthesis && usb4_started && !cd321x->display_route_active)
 		drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
 						connector_status_unknown);
 
@@ -1643,6 +1782,18 @@ static void cd321x_macos_cable(struct cd321x *cd321x, bool attached)
 	dev_info(tps->dev, "cable %s: SSPS %#x: %d\n", attached ? "attach" : "detach", state, ret);
 }
 
+/* Apply the detach sequence once to a port that starts without a partner. */
+static void cd321x_macos_boot_detach(struct cd321x *cd321x)
+{
+	lockdep_assert_held(&cd321x->tps.lock);
+	if (cd321x->macos_boot_detach_done || cd321x->pm.phase != CD321X_PM_RUNNING)
+		return;
+	cd321x->macos_boot_detach_done = true;
+	if (!(cd321x->tps.status & TPS_STATUS_PLUG_PRESENT) &&
+	    !cd321x->macos_detached)
+		cd321x_macos_cable(cd321x, false);
+}
+
 static void cd321x_macos_usbw(struct cd321x *cd321x)
 {
 	struct tps6598x *tps = &cd321x->tps;
@@ -1755,6 +1906,26 @@ static void cd321x_event_lost(struct cd321x *cd321x)
 				 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
 }
 
+/**
+ * cd321x_revalidate - Read the cable state afresh and apply it
+ * @tps: The controller
+ *
+ * For a change that the controller signals with no event of its own, such as
+ * a new liquid-detection result read on a retry. The resume work alone does
+ * nothing while the port is running: it reads only in a revalidation.
+ *
+ * Context: tps->lock held.
+ */
+void cd321x_revalidate(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	lockdep_assert_held(&tps->lock);
+	if (cd321x_pm_event_lost(&cd321x->pm))
+		mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
+}
+EXPORT_SYMBOL_GPL(cd321x_revalidate);
+
 /*
  * An attached cable need not generate an IRQ after sleep. Read a fresh
  * snapshot and reapply it with the mode cache invalidated, allowing the
@@ -1785,7 +1956,8 @@ static void cd321x_resume_work(struct work_struct *work)
 	fault = atomic_xchg(&cd321x->link_event, 0);
 	ready = atomic_xchg(&cd321x->ready_event, 0);
 	restore = atomic_xchg(&cd321x->restore_event, 0);
-	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore);
+	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore,
+					jiffies_to_msecs(jiffies));
 	if (notes & CD321X_PM_FAULT_ACCEPTED)
 		dev_dbg(tps->dev, "revalidating cable after tunnel state change\n");
 	if (notes & CD321X_PM_FAULT_REFUSED)
@@ -1855,6 +2027,7 @@ static int cd321x_prepare(struct tps6598x *tps)
 		tipd_boot_order_done(tps);
 		cd321x->state_valid = false;
 		cd321x->wake_apply = false;
+		cd321x->ssps_s3_sent = false;
 		cd321x->sleep_plug = tps->status & TPS_STATUS_PLUG_PRESENT;
 	}
 	/* Gate scheduling first; no worker may be drained under its mutex. */
@@ -1863,11 +2036,14 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if (pm_suspend_via_firmware() && device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
+	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
 		ktime_t start = ktime_get();
 
 		guard(mutex)(&tps->lock);
 		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+		if (!ret)
+			cd321x->ssps_s3_sent = true;
 		/* Without the rules: the lines and their levels as they were */
 		if (!tipd_sleep_ssps_rules(tps) && ret)
 			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
@@ -2031,7 +2207,7 @@ static void cd321x_rearm_recover_contract(struct cd321x *cd321x)
 	if (ms < CD321X_CONTRACT_MS)
 		dev_info(tps->dev, "debug link: contract back %d ms after reset %u\n",
 			 CD321X_RESET_MS + ms, cd321x->rearm_resets);
-	cd321x->pm.setup_pending = true;
+	cd321x_setup_restart(&cd321x->pm);
 	cd321x->reset_by_cut = true;
 	cd321x->state_valid = false;
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
@@ -2066,7 +2242,8 @@ static void cd321x_complete(struct tps6598x *tps)
 		cd321x->pm.setup_pending = true;
 		cd321x->reset_by_cut = true;
 	}
-	if (pm_suspend_via_firmware() && device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+	if ((cd321x->ssps_s3_sent || pm_suspend_via_firmware()) &&
+	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
 		ktime_t start = ktime_get();
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
@@ -2082,6 +2259,7 @@ static void cd321x_complete(struct tps6598x *tps)
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
+	cd321x->ssps_s3_sent = false;
 	/*
 	 * A link still down from an earlier sleep isn't cut again, so it stays pending. A dark
 	 * wake sleeps again at once: the link stays down for it, and the full wake rearms it.
@@ -2276,6 +2454,55 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 }
 EXPORT_SYMBOL_GPL(cd321x_wake_events);
 
+/*
+ * The plug event is an edge: one that never reaches the driver, or that is
+ * acknowledged while the cable state behind it is not applied, leaves the
+ * port without a partner (or with a stale one) until the next replug. A
+ * polled controller has no interrupt line to latch it, so on every poll
+ * without an event compare the plug state, masked as cd321x_connect() masks
+ * it, with both the last snapshot and whether a partner is registered: the
+ * snapshot is taken before the update applies it, and an update that gave
+ * up leaves the two apart. If either differs, read the whole state again.
+ *
+ * Not while a revalidation or an update is already under way: its read
+ * settles the state, and requeueing it every poll would keep pushing it
+ * back. And only once for each plug state not applied: a revalidation that
+ * gives up again waits for the next event or plug change, as before, rather
+ * than being restarted every 500 ms.
+ *
+ * Context: tps->lock held.
+ */
+static void cd321x_poll_plug_level(struct cd321x *cd321x)
+{
+	struct tps6598x *tps = &cd321x->tps;
+	bool plug;
+	u32 status;
+
+	lockdep_assert_held(&tps->lock);
+	if ((cd321x->pm.phase != CD321X_PM_RUNNING &&
+	     cd321x->pm.phase != CD321X_PM_STALE) ||
+	    delayed_work_pending(&cd321x->update_work))
+		return;
+	/* A failed read here is only a missed comparison; the next poll tries again. */
+	if (tps6598x_read32(tps, TPS_REG_STATUS, &status))
+		return;
+	if (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)
+		status &= ~TPS_STATUS_PLUG_PRESENT;
+	plug = status & TPS_STATUS_PLUG_PRESENT;
+	if (plug == !!(tps->status & TPS_STATUS_PLUG_PRESENT) && plug == !!tps->partner) {
+		cd321x->poll_revalidated = false;
+		return;
+	}
+	if (cd321x->poll_revalidated && cd321x->poll_revalidated_plug == plug)
+		return;
+
+	cd321x->poll_revalidated = true;
+	cd321x->poll_revalidated_plug = plug;
+	dev_info_ratelimited(tps->dev, "plug %s without an event, reading the port again\n",
+			     plug ? "present" : "gone");
+	cd321x_event_lost(cd321x);
+}
+
 static irqreturn_t cd321x_interrupt(int irq, void *data)
 {
 	struct tps6598x *tps = data;
@@ -2296,8 +2523,11 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	}
 	trace_cd321x_irq(event);
 
-	if (!event)
+	if (!event) {
+		if (!irq)
+			cd321x_poll_plug_level(cd321x);
 		goto err_unlock;
+	}
 	/* A cable came or went: a wake's first read is no longer a quiet one, see cd321x_connect() */
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
@@ -2316,12 +2546,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & APPLE_CD_REG_INT_POWER_STATUS_UPDATE) {
+	if (event & CD321X_INT_POWER_EVENTS) {
 		if (!tps->data->read_power_status(tps))
 			goto err_lost;
 	}
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
+	if ((event & (CD321X_INT_POWER_EVENTS |
 		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {
@@ -2769,9 +2999,98 @@ static int cd321x_tbt_notify(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+/* ACIO -> USB role -> PHY SAFE, before tasks freeze. */
+static int cd321x_session_stop(struct cd321x *cd, bool sleep)
+{
+	struct tps6598x *tps = &cd->tps;
+	struct typec_thunderbolt_switch_data data = {
+		.state = sleep ? TYPEC_THUNDERBOLT_SWITCH_SLEEP :
+			 TYPEC_THUNDERBOLT_SWITCH_OFF,
+	};
+	struct typec_mux_state safe = { .mode = TYPEC_STATE_SAFE };
+	bool active;
+	int ret;
+
+	ret = cd321x_prepare(tps);
+	if (ret)
+		return ret;
+	guard(mutex)(&tps->lock);
+	active = cd->state.mode == TYPEC_MODE_USB4 ||
+		 cd->state.alt == cd->port_altmode_tbt;
+	ret = typec_thunderbolt_switch_set(cd->tbt_switch, &data);
+	if (ret)
+		return ret;
+	cd->session_closed = true;
+	if (sleep && !active)
+		return 0;
+	ret = usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
+	if (!ret)
+		ret = typec_mux_set(cd->mux, &safe);
+	if (ret)
+		dev_err(tps->dev, "session quiesce failed, retaining PHY ownership: %d\n", ret);
+	else
+		dev_info(tps->dev, "USB4 session quiesced before freezer\n");
+	return ret;
+}
+
+static void cd321x_session_restore(struct cd321x *cd)
+{
+	struct typec_thunderbolt_switch_data data = {
+		.state = TYPEC_THUNDERBOLT_SWITCH_WAKE,
+	};
+
+	scoped_guard(mutex, &cd->tps.lock) {
+		typec_thunderbolt_switch_set(cd->tbt_switch, &data);
+		if (cd->session_closed) {
+			atomic_set(&cd->restore_event, 1);
+			cd->session_closed = false;
+		}
+	}
+	cd321x_complete(&cd->tps);
+}
+
+VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct cd321x *cd = container_of(nb, struct cd321x, session_pm);
+	int ret;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		/*
+		 * Only a switch that asked for it is stopped from here, and only
+		 * for a sleep that powers it off: s2idle and freeze keep it up.
+		 */
+		scoped_guard(mutex, &cd->tps.lock)
+			cd->session_pm_armed =
+				typec_thunderbolt_switch_sleep_stop(cd->tbt_switch);
+		if (!cd->session_pm_armed)
+			return NOTIFY_DONE;
+		ret = cd321x_session_stop(cd, true);
+		if (ret) {
+			cd321x_session_restore(cd);
+			/* The PM core skips our POST_SUSPEND after a failed PREPARE. */
+			cd->session_pm_armed = false;
+		}
+		return notifier_from_errno(ret);
+	case PM_POST_SUSPEND:
+		if (cd->session_pm_armed)
+			cd321x_session_restore(cd);
+		cd->session_pm_armed = false;
+		break;
+	}
+	return NOTIFY_OK;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_session_pm);
+
 static void cd321x_ready(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	/* The switch may bind later; each suspend asks it again. */
+	cd321x->session_pm.notifier_call = cd321x_session_pm;
+	cd321x->session_pm.priority = 100;
+	if (!register_pm_notifier(&cd321x->session_pm))
+		cd321x->session_pm_registered = true;
 
 	guard(mutex)(&tps->lock);
 	/* Include failures reported while the port was still being initialized. */
@@ -2785,6 +3104,10 @@ static void cd321x_ready(struct tps6598x *tps)
 
 VISIBLE_IF_KUNIT void cd321x_stop_work(struct cd321x *cd321x)
 {
+	if (cd321x->session_pm_registered) {
+		unregister_pm_notifier(&cd321x->session_pm);
+		cd321x->session_pm_registered = false;
+	}
 	scoped_guard(mutex, &cd321x->tps.lock)
 		cd321x_pm_remove(&cd321x->pm);
 
@@ -2960,6 +3283,21 @@ VISIBLE_IF_KUNIT int cd321x_tbt_watch_late(struct cd321x *cd321x,
 }
 EXPORT_SYMBOL_IF_KUNIT(cd321x_tbt_watch_late);
 
+/*
+ * At shutdown: no worker runs again, so none sends the controller a command. Unlike
+ * cd321x_stop_work(), the Thunderbolt and display notifiers stay registered: what they queue
+ * is dropped, and the routes are left as they are.
+ */
+static void cd321x_shutdown(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	disable_work_sync(&cd321x->tbt_attach_work);
+	disable_delayed_work_sync(&cd321x->resume_work);
+	disable_delayed_work_sync(&cd321x->update_work);
+	disable_delayed_work_sync(&cd321x->rearm_work);
+}
+
 /* Separate so that the KUnit tests can drive the workers without a port. */
 VISIBLE_IF_KUNIT void cd321x_init_work(struct cd321x *cd321x)
 {
@@ -3004,7 +3342,6 @@ static bool cd321x_display_gate_pending(struct tps6598x *tps)
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
-	struct fwnode_handle *connector_fwnode;
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 	bool tbt_late;
 	int ret;
@@ -3025,12 +3362,9 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		goto err_unregister_altmodes;
 	}
 
-	if (fwnode_property_present(fwnode, "displayport"))
-		connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
-	else
-		connector_fwnode = fwnode_handle_get(fwnode);
-	if (!IS_ERR_OR_NULL(connector_fwnode))
-		cd321x->connector_fwnode = connector_fwnode;
+	cd321x->connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
+	if (IS_ERR(cd321x->connector_fwnode))
+		cd321x->connector_fwnode = NULL;
 
 	cd321x->tbt_switch = cd321x_tbt_switch_get(tps->dev, fwnode, &tbt_late);
 	if (IS_ERR(cd321x->tbt_switch)) {
@@ -3581,18 +3915,50 @@ static int cd321x_remove(struct tps6598x *tps)
 }
 
 /*
- * An SN201202x takes "DISC" unlocked with the key its DT gives it (apple,debug-lock-key, the board
- * number reversed).
+ * The LOCK key of the board with the machine compatible @compatible: the letter and the three
+ * digits of its board number, reversed. "apple,j414c" gives "414J", "apple,k114s" "411K".
  */
-static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
+VISIBLE_IF_KUNIT int tipd_board_lock_key(const char *compatible, u8 key[4])
+{
+	size_t len = str_has_prefix(compatible, "apple,");
+	const char *board = compatible + len;
+
+	/* Short-circuits at the end of the string. A digit after the three is a SoC's number. */
+	if (!len || !isalpha(board[0]) || !isdigit(board[1]) || !isdigit(board[2]) ||
+	    !isdigit(board[3]) || isdigit(board[4]))
+		return -EOPNOTSUPP;
+	key[0] = board[3];
+	key[1] = board[2];
+	key[2] = board[1];
+	key[3] = toupper(board[0]);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_board_lock_key);
+
+/* The LOCK key a controller's DT gives it, apple,debug-lock-key. */
+static int tipd_dt_lock_key(struct tps6598x *tps, u8 key[4])
 {
 	const char *s;
 
-	if (!device_is_compatible(tps->dev, "apple,sn201202x") ||
-	    device_property_read_string(tps->dev, "apple,debug-lock-key", &s) || strlen(s) != 4)
+	if (device_property_read_string(tps->dev, "apple,debug-lock-key", &s) || strlen(s) != 4)
 		return -EOPNOTSUPP;
 	memcpy(key, s, 4);
 	return 0;
+}
+
+/* The LOCK key of an Apple controller: the one its DT gives it, or the board's. */
+static int tipd_lock_key(struct tps6598x *tps, u8 key[4])
+{
+	const char *machine;
+
+	if (!device_is_compatible(tps->dev, "apple,sn201202x") &&
+	    !device_is_compatible(tps->dev, "apple,cd321x"))
+		return -EOPNOTSUPP;
+	if (!tipd_dt_lock_key(tps, key))
+		return 0;
+	if (of_machine_read_compatible(&machine, 0))
+		return -EOPNOTSUPP;
+	return tipd_board_lock_key(machine, key);
 }
 
 /*
@@ -3603,27 +3969,9 @@ static int tipd_replug_key(struct tps6598x *tps, u8 key[4])
  *
  * The renegotiation's DISC takes the controller unlocked with the board's LOCK key, the board
  * number reversed. A port whose DT gives it (apple,debug-lock-key) is left as it was if the
- * renegotiation fails. The J716c's DT does not give it yet: its key is here, and a failure there
- * fails the probe.
+ * renegotiation fails. A port whose DT does not give it (the J716c's) takes the key from the
+ * board number (tipd_lock_key()), and a failure there fails the probe.
  */
-struct cd321x_inherited_board {
-	const char *compatible;
-	u8 key[4];
-};
-
-static const struct cd321x_inherited_board cd321x_inherited_boards[] = {
-	{ .compatible = "apple,j716c", .key = { '6', '1', '7', 'J' } },
-};
-
-static const struct cd321x_inherited_board *cd321x_inherited_board(void)
-{
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(cd321x_inherited_boards); i++)
-		if (of_machine_is_compatible(cd321x_inherited_boards[i].compatible))
-			return &cd321x_inherited_boards[i];
-	return NULL;
-}
 
 static int __cd321x_reset_inherited_connection(struct tps6598x *tps, const u8 key[4],
 						u32 *status)
@@ -3632,6 +3980,7 @@ static int __cd321x_reset_inherited_connection(struct tps6598x *tps, const u8 ke
 	u8 delay = 5, result;
 	unsigned long timeout;
 	int ret, lock_ret, mode;
+	u32 fresh;
 
 	mode = tps6598x_check_mode(tps);
 	if (mode != TPS_MODE_APP && mode != TPS_MODE_APP1)
@@ -3671,17 +4020,19 @@ relock:
 				       5000, 0);
 	if (ret || lock_ret)
 		return ret ?: lock_ret;
-	if (!tps6598x_read_status(tps, status))
+	/* Into a copy: a failed read must not replace the status read before. */
+	if (!tps6598x_read_status(tps, &fresh))
 		return -EIO;
-	tps->status = *status;
+	*status = fresh;
+	tps->status = fresh;
 	dev_info(tps->dev, "reinitialized inherited connection\n");
 	return 0;
 }
 
 static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 {
-	const struct cd321x_inherited_board *board;
-	bool best_effort = true;
+	bool best_effort;
+	u32 fresh;
 	u8 key[4];
 	int ret;
 
@@ -3690,15 +4041,11 @@ static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 	    tps->dbma_at_probe || !(*status & TPS_STATUS_PLUG_PRESENT) ||
 	    !TPS_STATUS_TO_TYPEC_DATAROLE(*status))
 		return 0;
-	if (tipd_replug_key(tps, key)) {
-		board = cd321x_inherited_board();
-		if (!board) {
-			dev_warn(tps->dev,
-				 "inherited connection not reinitialized: no apple,debug-lock-key\n");
-			return 0;
-		}
-		memcpy(key, board->key, sizeof(key));
-		best_effort = false;
+	best_effort = !tipd_dt_lock_key(tps, key);
+	if (!best_effort && tipd_lock_key(tps, key)) {
+		dev_warn(tps->dev,
+			 "inherited connection not reinitialized: no apple,debug-lock-key\n");
+		return 0;
 	}
 
 	ret = __cd321x_reset_inherited_connection(tps, key, status);
@@ -3706,13 +4053,41 @@ static int cd321x_reset_inherited_connection(struct tps6598x *tps, u32 *status)
 		return ret;
 
 	dev_warn(tps->dev, "inherited connection not reinitialized: %d\n", ret);
-	if (!tps6598x_read_status(tps, status))
-		return -EIO;
-	tps->status = *status;
+	/*
+	 * Keep the status read before on a bus error: the port's ->ready()
+	 * reads the cable state again anyway, and best effort must not turn
+	 * one failed read into a failed probe. Read into a copy: the Apple
+	 * SPMI controller stores a frame before it checks its parity, so a
+	 * failed read leaves garbage in its buffer.
+	 */
+	if (tps6598x_read_status(tps, &fresh)) {
+		*status = fresh;
+		tps->status = fresh;
+	}
 	return 0;
 }
 
-/* The ports tipd_port_replug() looks up by the USB role switch their data role drives. */
+/*
+ * The power and data status of a plug present at probe. A transient bus error
+ * (on SPMI, a frame that fails its parity check) is retried a few times.
+ */
+#define TIPD_PROBE_READ_TRIES		3
+#define TIPD_PROBE_READ_RETRY_MS	20
+
+static int tipd_read_plug_state(struct tps6598x *tps)
+{
+	unsigned int tries = TIPD_PROBE_READ_TRIES;
+
+	while (!tps->data->read_power_status(tps) ||
+	       !tps->data->read_data_status(tps)) {
+		if (!--tries)
+			return -EIO;
+		msleep(TIPD_PROBE_READ_RETRY_MS);
+	}
+	return 0;
+}
+
+/* The ports that can be replugged; tipd_port_replug() looks one up by its USB role switch. */
 static LIST_HEAD(tipd_ports);
 static DEFINE_MUTEX(tipd_ports_lock);
 
@@ -3722,8 +4097,6 @@ static void tipd_port_list_add(struct tps6598x *tps)
 {
 	INIT_LIST_HEAD(&tps->port_node);
 	INIT_WORK(&tps->replug_work, tipd_replug_work);
-	if (!tps->role_sw)
-		return;
 	mutex_lock(&tipd_ports_lock);
 	list_add_tail(&tps->port_node, &tipd_ports);
 	mutex_unlock(&tipd_ports_lock);
@@ -3739,11 +4112,14 @@ static void tipd_port_list_del(struct tps6598x *tps)
 	cancel_work_sync(&tps->replug_work);
 }
 
+/* A port with a connector (MagSafe's controller has none) and a known LOCK key. */
 bool tipd_replug_supported(struct tps6598x *tps)
 {
+	struct fwnode_handle *con = device_get_named_child_node(tps->dev, "connector");
 	u8 key[4];
 
-	return !tipd_replug_key(tps, key);
+	fwnode_handle_put(con);
+	return con && !tipd_lock_key(tps, key);
 }
 
 /*
@@ -3766,7 +4142,7 @@ static void tipd_replug_work(struct work_struct *work)
 	u8 key[4];
 
 	mutex_lock(&tps->lock);
-	ret = tipd_replug_key(tps, key);
+	ret = tipd_lock_key(tps, key);
 	if (!ret)
 		ret = tps6598x_exec_cmd_gap(tps, "LOCK", sizeof(key), key, sizeof(result), &result,
 					    1000, 0, CD321X_SSPS_READ_GAP_US);
@@ -3816,8 +4192,6 @@ static int tipd_replug_queue(struct tps6598x *tps, u8 seconds)
 	int ret;
 
 	lockdep_assert_held(&tipd_ports_lock);
-	if (!tipd_replug_supported(tps))
-		return -EOPNOTSUPP;
 	if (work_pending(&tps->replug_work))
 		return -EBUSY;
 	tps->replug_seconds = seconds;
@@ -3838,19 +4212,26 @@ static int tipd_replug_queue(struct tps6598x *tps, u8 seconds)
  * DP alt mode hub whose SuperSpeed side does not come back after some wakes (dwc3-apple). A
  * display on the port goes dark meanwhile. The replug runs on the port's own work, after this
  * returns: 0 when it is queued, -EBUSY if one already is, -EOPNOTSUPP on a controller that is
- * not known to take it (an SN201202x whose DT gives apple,debug-lock-key), -ENODEV if no port
- * drives @sw.
+ * not known to take it unasked (an SN201202x whose DT gives apple,debug-lock-key), -ENODEV if no
+ * port drives @sw.
  */
 int tipd_port_replug(struct usb_role_switch *sw, u8 seconds)
 {
 	struct tps6598x *tps;
 	int ret = -ENODEV;
+	u8 key[4];
 
+	if (!sw)
+		return -ENODEV;
 	mutex_lock(&tipd_ports_lock);
 	list_for_each_entry(tps, &tipd_ports, port_node) {
 		if (tps->role_sw != sw)
 			continue;
-		ret = tipd_replug_queue(tps, seconds);
+		if (device_is_compatible(tps->dev, "apple,sn201202x") &&
+		    !tipd_dt_lock_key(tps, key))
+			ret = tipd_replug_queue(tps, seconds);
+		else
+			ret = -EOPNOTSUPP;
 		break;
 	}
 	mutex_unlock(&tipd_ports_lock);
@@ -3860,17 +4241,189 @@ int tipd_port_replug(struct usb_role_switch *sw, u8 seconds)
 EXPORT_SYMBOL_GPL(tipd_port_replug);
 
 /*
- * The same replug for this port, asked for through debugfs ("replug"). -ENODEV while the port is
- * not on tipd_ports: without a role switch, and from tipd_port_list_del() on, which cancels the
- * work after taking the port off, so nothing is queued after it.
+ * The CD321x attach state, byte 7 of register 0x7e: bit 3 is set once the controller has
+ * completed an attach with the OS running (after a replug, and under macOS), and bit 2 keeps an
+ * attach across a warm reset.
+ */
+#define CD321X_ATTACH_STATE_REG		0x7e
+#define CD321X_ATTACH_STATE_BYTE	7
+#define CD321X_ATTACH_STATE_KEPT	BIT(2)
+#define CD321X_ATTACH_STATE_DONE	BIT(3)
+#define CD321X_KEPT_ATTACH_REPLUG_S	5
+
+/*
+ * A partner attached while the OS ran, then a reboot: the controller keeps that attach (bits 2
+ * and 3 of the attach state) but reports no plug after the warm reset, with the partner still
+ * there, until something makes it detect the partner again. On a J414c with a Thunderbolt dock
+ * that is every reboot after a replug: no USB4 link, no displays, no charging, until the cable
+ * is pulled and plugged back. Replug such a port at the probe, as that cable does.
+ */
+static void cd321x_replug_kept_attach(struct tps6598x *tps)
+{
+	const u8 kept = CD321X_ATTACH_STATE_KEPT | CD321X_ATTACH_STATE_DONE;
+	u8 state[CD321X_ATTACH_STATE_BYTE + 1];
+	u32 status;
+	int ret;
+
+	if (!device_is_compatible(tps->dev, "apple,cd321x") || !tps->role_sw ||
+	    !tipd_replug_supported(tps))
+		return;
+	scoped_guard(mutex, &tps->lock) {
+		if (!tps6598x_read_status(tps, &status) || (status & TPS_STATUS_PLUG_PRESENT))
+			return;
+		if (tps6598x_block_read(tps, CD321X_ATTACH_STATE_REG, state, sizeof(state)) ||
+		    (state[CD321X_ATTACH_STATE_BYTE] & kept) != kept)
+			return;
+	}
+
+	guard(mutex)(&tipd_ports_lock);
+	if (!tps->port_node.next || list_empty(&tps->port_node) || work_pending(&tps->replug_work))
+		return;
+	tps->replug_seconds = CD321X_KEPT_ATTACH_REPLUG_S;
+	ret = queue_work(system_freezable_wq, &tps->replug_work) ? 0 : -EBUSY;
+	dev_info(tps->dev, "no partner, but the controller kept an earlier attach (%#04x): replugging the port: %d\n",
+		 state[CD321X_ATTACH_STATE_BYTE], ret);
+}
+
+/*
+ * The same replug for this port, asked for through debugfs ("replug"). It needs neither a USB role
+ * switch (the J700's ports have none, its host is fixed) nor a key in the DT. -ENODEV while the
+ * port is not on tipd_ports: from tipd_port_list_del() on, which cancels the work after taking the
+ * port off, so nothing is queued after it.
  */
 int tipd_replug_request(struct tps6598x *tps, u8 seconds)
 {
 	guard(mutex)(&tipd_ports_lock);
 	if (!tps->port_node.next || list_empty(&tps->port_node))
 		return -ENODEV;
+	if (!tipd_replug_supported(tps))
+		return -EOPNOTSUPP;
 	return tipd_replug_queue(tps, seconds);
 }
+
+/* How long a restarted controller may take to run, after its first second (CD321X_RESET_MS). */
+#define CD321X_RESET_UP_MS	2000
+#define CD321X_RESET_POLL_MS	50
+
+/*
+ * 0 once the command is written, or an error with nothing reset. From there on a failed read is
+ * none: a controller that restarts need not answer.
+ */
+static int cd321x_send_reset(struct tps6598x *tps)
+{
+	char mode[4];
+	u32 val;
+	int ret;
+
+	ret = tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode));
+	if (!ret)
+		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
+	if (ret)
+		return ret;
+	if (!memcmp(mode, modes[TPS_MODE_DBMA], sizeof(mode)) || (val && !INVALID_CMD(val)))
+		return -EBUSY;
+	return tps6598x_write_4cc(tps, TPS_REG_CMD1, "Gaid");
+}
+
+/*
+ * The firmware runs again once the mode is APP with no command left in CMD1. A firmware that does
+ * not have the command, rejects it or gives up on it says so and keeps running, with nothing
+ * reset: -EINVAL, -EPERM or -EIO.
+ */
+static int cd321x_wait_reset(struct tps6598x *tps)
+{
+	unsigned long timeout;
+	char mode[4];
+	u32 cmd;
+	u8 task;
+
+	msleep(CD321X_RESET_MS);
+	timeout = jiffies + msecs_to_jiffies(CD321X_RESET_UP_MS);
+	do {
+		if ((!tps->wake || !tps->wake(tps)) &&
+		    !tps6598x_read32(tps, TPS_REG_CMD1, &cmd)) {
+			if (INVALID_CMD(cmd))
+				return -EINVAL;
+			if (!cmd && !tps6598x_read8(tps, TPS_REG_DATA1, &task)) {
+				if (task == TPS_TASK_REJECTED)
+					return -EPERM;
+				if (task == TPS_TASK_TIMEOUT)
+					return -EIO;
+			}
+			if (!cmd && !tps6598x_block_read(tps, TPS_REG_MODE, mode, sizeof(mode)) &&
+			    (!memcmp(mode, modes[TPS_MODE_APP], sizeof(mode)) ||
+			     !memcmp(mode, modes[TPS_MODE_APP1], sizeof(mode))))
+				return 0;
+		}
+		msleep(CD321X_RESET_POLL_MS);
+	} while (time_before(jiffies, timeout));
+	return -ETIMEDOUT;
+}
+
+/**
+ * cd321x_cold_reset - Restart the firmware of a running port's controller ("Gaid")
+ * @tps: The controller
+ *
+ * Asked for through debugfs, for a controller that is stuck. Its partner is detached and attaches
+ * again, and its interrupt mask, system power state, lock and liquid mitigation are back at their
+ * defaults. The port is set up again as after a reset the driver finds out about itself
+ * (cd321x_check_setup()), and what was connected is taken down and connected again from a fresh
+ * read.
+ *
+ * A controller in the "DBMa" debug mode is left alone: the route in it is its owner's, such as
+ * the boot loader's debug link.
+ *
+ * Context: tps->lock held, for several seconds.
+ * Return: 0 once the firmware runs again, or -ETIMEDOUT if it does not in time, with the port to
+ * be set up all the same. Otherwise nothing was reset: -EBUSY for debug mode, a command or a
+ * replug in progress, or system sleep, -EINVAL for a firmware without the command, -EPERM for one
+ * that rejects it, -EIO for one that gives up on it, -EOPNOTSUPP for other controllers than CD321x
+ * and SN201202x, or the error of the bus up to the write of the command (-EIO for its timeout).
+ */
+int cd321x_cold_reset(struct tps6598x *tps)
+{
+	struct cd321x *cd321x;
+	bool sent;
+	int ret;
+
+	lockdep_assert_held(&tps->lock);
+	if (tps->data->tps_struct_size < sizeof(*cd321x))
+		return -EOPNOTSUPP;
+	cd321x = container_of(tps, struct cd321x, tps);
+	if (cd321x->pm.phase == CD321X_PM_PREPARED || cd321x->pm.phase == CD321X_PM_REMOVED ||
+	    tps->dbma_at_probe || tipd_debugfs_dbma_held(tps) || work_busy(&tps->replug_work))
+		return -EBUSY;
+
+	/* No idle sleep while the firmware starts */
+	pm_runtime_get_noresume(tps->dev);
+	ret = cd321x_send_reset(tps);
+	sent = !ret;
+	if (sent)
+		ret = cd321x_wait_reset(tps);
+	pm_runtime_put_autosuspend(tps->dev);
+	/* -ETIMEDOUT is kept for a reset whose end was not seen */
+	if (!sent)
+		return ret == -ETIMEDOUT ? -EIO : ret;
+	if (ret && ret != -ETIMEDOUT)
+		return ret;
+
+	if (ret)
+		dev_warn(tps->dev, "controller not up %u ms after its reset\n",
+			 CD321X_RESET_MS + CD321X_RESET_UP_MS);
+	else
+		dev_info(tps->dev, "controller reset\n");
+	cd321x_setup_restart(&cd321x->pm);
+	cd321x->pm.force_reconnect = true;
+	cd321x->state_valid = false;
+	cd321x->wake_apply = false;
+	/* macOS's no-partner state is gone too: a port without a partner gets it as at boot */
+	cd321x->macos_usbw_due = false;
+	cd321x->macos_detached = false;
+	cd321x->macos_boot_detach_done = false;
+	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_cold_reset);
 
 /*
  * SN201202x: a port controller found outside S0 at the probe (in its boot power state) leaves it as
@@ -4047,6 +4600,7 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
+	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
@@ -4162,15 +4716,34 @@ int tipd_init(struct tps6598x *tps)
 		goto err_disconnect;
 
 	if (status & TPS_STATUS_PLUG_PRESENT) {
-		ret = -EINVAL;
-		if (!tps->data->read_power_status(tps))
+		ret = tipd_read_plug_state(tps);
+		if (ret && tps->data->ready) {
+			/*
+			 * ->ready() reads the whole cable state again and applies
+			 * it, with its own retries, so this read only delays the
+			 * partner. Failing the probe for it left the port without
+			 * a driver until the next boot: on a J716s, one SPMI parity
+			 * error with a hub plugged in at boot.
+			 */
+			dev_warn(tps->dev,
+				 "port state unreadable at probe: %d, reading it again once ready\n",
+				 ret);
+			/*
+			 * Not applied: if that revalidation gives up too, a
+			 * later read still finds the plug new.
+			 */
+			tps->status &= ~TPS_STATUS_PLUG_PRESENT;
+			/* Not a probe error: the polled path below keeps ret */
+			ret = 0;
+		} else if (ret) {
+			ret = -EINVAL;
 			goto err_disconnect;
-		if (!tps->data->read_data_status(tps))
-			goto err_disconnect;
-		ret = tps->data->connect(tps, status);
-		if (ret) {
-			dev_err(tps->dev, "failed to register partner\n");
-			goto err_disconnect;
+		} else {
+			ret = tps->data->connect(tps, status);
+			if (ret) {
+				dev_err(tps->dev, "failed to register partner\n");
+				goto err_disconnect;
+			}
 		}
 	}
 
@@ -4205,6 +4778,7 @@ int tipd_init(struct tps6598x *tps)
 	}
 
 	tipd_port_list_add(tps);
+	cd321x_replug_kept_attach(tps);
 	tipd_debugfs_register(tps);
 	if (tps->data->ready)
 		tps->data->ready(tps);
@@ -4234,6 +4808,28 @@ err_reset_controller:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(tipd_init);
+
+/* Stop a USB4 session first when its switch asks for a PD-ordered stop. */
+VISIBLE_IF_KUNIT void tipd_shutdown_usb4(struct tps6598x *tps)
+{
+	struct cd321x *cd;
+	bool ordered;
+	int ret;
+
+	/* Only a port embedded in a struct cd321x has a USB4 session to stop. */
+	if (tps->data->tps_struct_size < sizeof(struct cd321x))
+		return;
+	cd = container_of(tps, struct cd321x, tps);
+
+	scoped_guard(mutex, &tps->lock)
+		ordered = typec_thunderbolt_switch_pd_ordered_stop(cd->tbt_switch);
+	if (!ordered)
+		return;
+	ret = cd321x_session_stop(cd, false);
+	if (ret)
+		dev_err(tps->dev, "USB4 shutdown incomplete: %d\n", ret);
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_shutdown_usb4);
 
 void tipd_remove(struct tps6598x *tps)
 {
@@ -4361,6 +4957,40 @@ void tipd_usb_wake(struct tps6598x *tps, bool asleep)
 }
 EXPORT_SYMBOL_GPL(tipd_usb_wake);
 
+/*
+ * Leave the controller idle for the next boot. A command the controller is still running when
+ * the system restarts is still running when the next kernel probes it: on a J714s an LDCM ran
+ * for more than three seconds after a soft reboot, the bus reported frames that failed their
+ * parity check meanwhile, and the probe failed. Stop the interrupt and the workers, the only
+ * senders of commands once user space is gone, and wait under the device lock, so that no
+ * command of this driver is in flight, for the controller to end the one it runs. The port, its
+ * mux and its USB role are left as they are.
+ */
+void tipd_shutdown(struct tps6598x *tps)
+{
+	u32 busy;
+	int ret;
+
+	/* While the interrupt and the workers still run: the stop sends commands. */
+	tipd_shutdown_usb4(tps);
+	if (tps->irq)
+		disable_irq(tps->irq);
+	else
+		disable_delayed_work_sync(&tps->wq_poll);
+	if (tps->contaminant_ops)
+		tps->contaminant_ops->stop(tps);
+	if (tps->data->shutdown)
+		tps->data->shutdown(tps);
+
+	scoped_guard(mutex, &tps->lock)
+		ret = tipd_cmd_wait_idle(tps, TPS_CMD_MAX_MS, &busy);
+	if (ret == -ETIMEDOUT)
+		dev_warn(tps->dev, "command %.4s still running at shutdown\n", (char *)&busy);
+	else if (ret)
+		dev_warn(tps->dev, "command register unreadable at shutdown: %d\n", ret);
+}
+EXPORT_SYMBOL_GPL(tipd_shutdown);
+
 int tipd_suspend(struct tps6598x *tps)
 {
 	if (tps->wakeup) {
@@ -4382,9 +5012,6 @@ EXPORT_SYMBOL_GPL(tipd_suspend);
 int tipd_resume(struct tps6598x *tps)
 {
 	int ret;
-
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
@@ -4478,6 +5105,7 @@ static const struct tipd_data tipd_cd321x_data = {
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
 	.complete = cd321x_complete,
+	.shutdown = cd321x_shutdown,
 };
 
 static const struct tipd_data tipd_tps6598x_data = {
@@ -4559,6 +5187,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
 	.complete = cd321x_complete,
+	.shutdown = cd321x_shutdown,
 };
 
 const struct tipd_data *tipd_hw_variants[] = {

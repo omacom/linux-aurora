@@ -27,6 +27,7 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
@@ -57,6 +58,20 @@
 			status = "disabled";
 		};
 	};
+};
+
+#include "t6050-kbd-backlight.dtsi"
+
+/*
+ * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
+ * is not created here), so die 0's bus also needs the die's second MMIO window, which
+ * holds the media, JPEG and encoder blocks. Its physical base and size are those of ADT
+ * /arm-io ranges[1], mapped 1:1 like the first window. Without it their reg does not
+ * translate.
+ */
+&die0 {
+	ranges = <0x2 0x0 0x2 0x0 0x4 0x0>,
+		 <0x22 0x20000000 0x22 0x20000000 0x1 0xe0000000>;
 };
 
 /*
@@ -124,7 +139,7 @@
 	};
 };
 
-/* ATC1, ATC3 and the PD controller buses nub-spmi-a0 and -a2: not yet described for this board */
+/* ATC1, ATC3 and the PD controller bus nub-spmi-a2: not yet described for this board */
 &nub_spmi_a0 {
 	status = "disabled";
 };
@@ -173,22 +188,16 @@
 	status = "disabled";
 };
 
-&i2c1 {
-	status = "disabled";
-};
-
-&i2c2 {
-	status = "disabled";
-};
-
 /*
  * Pin 112's register (0x29c0001c0) takes an SError when read, so only the pins a node
- * here names are exposed: 80 (PCIe port 0's PERST#, ADT pci-bridge0 function-perst) and
- * 138 (the Touch ID sensor's data-ready line).
+ * here names are exposed: 80 (PCIe port 0's PERST#, ADT pci-bridge0 function-perst),
+ * 106 and 107 (the speaker amps' fault interrupt and shutdown line), 134 and 139 (the
+ * jack codec's interrupt and reset), 136 and 137 (speaker ID) and 138 (the Touch ID
+ * sensor's data-ready line).
  * A reserved line cannot be requested, so a node that names a new pin opens it here too.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 57>, <139 82>;
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 1>, <140 81>;
 };
 
 /*
@@ -208,6 +217,26 @@
 	fan-F1Ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
+	};
+
+	power-PSTR {
+		apple,key-id = "PSTR";
+		label = "Total System Power";
+	};
+
+	power-PHPC {
+		apple,key-id = "PHPC";
+		label = "Heatpipe Power";
+	};
+
+	power-PDTR {
+		apple,key-id = "PDTR";
+		label = "AC Input Power";
+	};
+
+	voltage-SBAV {
+		apple,key-id = "SBAV";
+		label = "Battery Voltage";
 	};
 };
 
@@ -270,6 +299,7 @@
 };
 
 #include "t6050-peripherals.dtsi"
+#include "t6050-media.dtsi"
 
 #include "t6050-max-atc2.dtsi"
 
@@ -288,35 +318,313 @@
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j716c.bin", "apple/msrk-j716c.bin"
 #include "t6050-touchid.dtsi"
 
-#include "t6050-j716c-isp.dtsi"
+#include "t6050-isp.dtsi"
+
+&isp0 {
+	/delete-property/ apple,camera-indicator;
+};
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
 #include "t6050-j716c-left-usb4.dtsi"
+#include "t6050-magsafe.dtsi"
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
 
-/*
- * The Neural Engine, started only after the boot loader's preload hand-off.
- * ANE_SYS sits behind FAB8_SOC (kept on for the SEP above) and FAB9_SOC (on for
- * the camera).
- */
-#include "t6050-j714s-ane.dtsi"
-
-/* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
+/* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
+
+/*
+ * The PMP (ADT pmp0). The boot loader fills apple,board-id,
+ * apple,dram-vendor-id, apple,pmc, apple,pmc-pmgr and apple,tunable-* onto
+ * pmp0 from the running machine's ADT. Once it runs, the PMP report hands it
+ * the devices' requests and the PMP votes through the PMC as agent 0 (ADT
+ * voter-agent). Without the board ID or the DRAM vendor ID the PMP does not
+ * start, and neither the PMC nor the report waits for it.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	status = "okay";
+};
+
+&pmp0_report {
+	apple,pmp = <&pmp0>;
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
+};
+
+/*
+ * Sound through the AOP, as on J714s: its audio service runs the serializers, the
+ * CS42L84 headphone jack on admac-base-ns TX2/RX2 and the six SN012776 speaker amps
+ * on TX0, their voltage and current sense on RX0 (ADT iop-audio-controller).
+ *
+ * The amps (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*) share
+ * one shutdown line, AP pin 107 (function-reset of the first), and one fault
+ * interrupt, pin 106. The ADT's speaker-config gives amp N playback slot N, its
+ * voltage sense in slot 4N and current sense in 4N+2, in the order of the first
+ * amp's speakerN: left woofer 1, right woofer 1, left woofer 2, right woofer 2,
+ * left tweeter, right tweeter. The firmware's speaker frame is 250 BCLKs of 12 MHz
+ * (ADT audio-speaker stream), which the amps' ratio detection rejects.
+ */
+/ {
+	speaker_sdz: regulator-sn012776-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "sn012776-sdz";
+		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+
+	speaker_left_woof1: codec@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 1";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <2>;
+		ti,vmon-slot-no = <0>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_woof2: codec@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <10>;
+		ti,vmon-slot-no = <8>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_tweet: codec@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <18>;
+		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
+&ps_i2c3 {
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&i2c3 {
+	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
+	clocks = <&clkref>;
+	status = "okay";
+
+	speaker_right_woof1: codec@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 1";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <6>;
+		ti,vmon-slot-no = <4>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woof2: codec@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <14>;
+		ti,vmon-slot-no = <12>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_tweet: codec@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <22>;
+		ti,vmon-slot-no = <20>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/*
+ * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output): its reset line
+ * is AP pin 139, driven high to run the codec, and its interrupt AP pin 134, level
+ * low.
+ */
+&i2c2 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/ {
+	sound {
+		compatible = "apple,j716-macaudio", "apple,macaudio";
+		model = "MacBook Pro J716";
+		/* ADT audio-speaker function-speaker-id0 and -id1 */
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Speaker";
+			/*
+			 * Codecs in ADT speaker-config order so macaudio assigns
+			 * playback slots 0-5 (left channels in slots 0, 2 and 4,
+			 * right in 1, 3 and 5). Each side's first amp drives zeros
+			 * on the opposite side's active sense byte slots (0..23)
+			 * and both include the unused upper bytes (24..31) of the
+			 * 32-byte TDM frame: left woofer 1 drives zeros on right
+			 * slots 4..7, 12..15, 20..23 and upper bytes 24..31
+			 * (0xfff0f0f0); right woofer 1 drives zeros on left slots
+			 * 0..3, 8..11, 16..19 and upper bytes 24..31 (0xff0f0f0f).
+			 * Active V/I slots 0..23 remain disjoint even without a
+			 * loader apple,amp-tx-zd-config override.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+
+			codec {
+				sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
+					    <&speaker_left_woof2>, <&speaker_right_woof2>,
+					    <&speaker_left_tweet>, <&speaker_right_tweet>;
+			};
+		};
+	};
+};
+
+/* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
+&aop_audio {
+	apple,chassis-name = "J716";
+};
+
+#include "t6050-aop.dtsi"
+
+&aop_audio {
+	/delete-property/ apple,hpai-indicator;
+	/delete-property/ apple,lpai-indicator;
+};
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
+};
+
+&aop_accel {
+	label = "accel-base";
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

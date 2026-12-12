@@ -46,6 +46,17 @@
 	firmware-name = "apple/tpmtfw-j416s.bin";
 };
 
+/*
+ * Wake sources from t6021.dtsi, the same list as this board's ADT pmgr
+ * ap-wake-sources: AOP, NUB (the PMU's RTC alarm is 54), SMC, ATC, MTP.
+ * Without apple,sleep-tested, deep sleep stays opt-in.
+ */
+&sleep {
+	status = "okay";
+};
+
 #include "t6020-peripherals.dtsi"
 
 #include "t6020-j416s-peripherals.dtsi"
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

@@ -117,6 +117,15 @@ typedef int __bitwise suspend_state_t;
  *	Called by the PM core if the suspending of devices fails.
  *	This callback is optional and should only be implemented by platforms
  *	which require special recovery actions in that situation.
+ *
+ * @deep_vetoed: Whether the platform already knows it would refuse the
+ *	%PM_SUSPEND_MEM transition about to start, for example because a driver
+ *	that cannot take part in it has said so.
+ *	Called by pm_suspend() before tasks are frozen and before @begin().  If
+ *	it returns true, the system suspends to idle instead, which needs nothing
+ *	from the platform.  A refusal found only once the transition has started
+ *	still fails it.
+ *	This callback is optional.
  */
 struct platform_suspend_ops {
 	int (*valid)(suspend_state_t state);
@@ -129,6 +138,7 @@ struct platform_suspend_ops {
 	bool (*suspend_again)(void);
 	void (*end)(void);
 	void (*recover)(void);
+	bool (*deep_vetoed)(void);
 };
 
 struct platform_s2idle_ops {
@@ -155,15 +165,18 @@ extern void suspend_set_ops(const struct platform_suspend_ops *ops);
 extern int suspend_valid_only_mem(suspend_state_t state);
 
 extern unsigned int pm_suspend_global_flags;
+extern unsigned int pm_dark_wake_irq;
 
 #define PM_SUSPEND_FLAG_FW_SUSPEND	BIT(0)
 #define PM_SUSPEND_FLAG_FW_RESUME	BIT(1)
 #define PM_SUSPEND_FLAG_NO_PLATFORM	BIT(2)
 #define PM_SUSPEND_FLAG_DARK_WAKE	BIT(3)
+#define PM_SUSPEND_FLAG_FALLBACK_S2IDLE	BIT(4)
 
 static inline void pm_suspend_clear_flags(void)
 {
 	pm_suspend_global_flags = 0;
+	pm_dark_wake_irq = 0;
 }
 
 static inline void pm_set_suspend_via_firmware(void)
@@ -181,10 +194,24 @@ static inline void pm_set_suspend_no_platform(void)
 	pm_suspend_global_flags |= PM_SUSPEND_FLAG_NO_PLATFORM;
 }
 
-static inline void pm_set_dark_wake(void)
+static inline void pm_set_dark_wake_irq(unsigned int irq)
 {
 	pm_suspend_global_flags |= PM_SUSPEND_FLAG_DARK_WAKE;
+	if (irq)
+		pm_dark_wake_irq = irq;
 }
+
+static inline void pm_set_dark_wake(void)
+{
+	pm_set_dark_wake_irq(0);
+}
+
+static inline void pm_set_suspend_fallback_s2idle(void)
+{
+	pm_suspend_global_flags |= PM_SUSPEND_FLAG_FALLBACK_S2IDLE;
+}
+
+void pm_consume_dark_wake(void);
 
 /**
  * pm_suspend_via_firmware - Check if platform firmware will suspend the system.
@@ -264,6 +291,18 @@ static inline bool pm_dark_wake(void)
 	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_DARK_WAKE);
 }
 
+/**
+ * pm_suspend_fallback_s2idle - Check if a refused deep sleep asked for s2idle.
+ *
+ * Return 'true' if a PM_SUSPEND_PREPARE notifier refused a platform sleep
+ * (PM_SUSPEND_MEM) because a device must stay powered across sleep and
+ * requested that enter_state() retry the suspend as PM_SUSPEND_TO_IDLE.
+ */
+static inline bool pm_suspend_fallback_s2idle(void)
+{
+	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_FALLBACK_S2IDLE);
+}
+
 /* Suspend-to-idle state machnine. */
 enum s2idle_states {
 	S2IDLE_STATE_NONE,      /* Not suspended/suspending. */
@@ -314,8 +353,12 @@ static inline void pm_set_resume_via_firmware(void) {}
 static inline bool pm_suspend_via_firmware(void) { return false; }
 static inline bool pm_resume_via_firmware(void) { return false; }
 static inline bool pm_suspend_no_platform(void) { return false; }
+static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
+static inline void pm_consume_dark_wake(void) {}
 static inline bool pm_dark_wake(void) { return false; }
+static inline void pm_set_suspend_fallback_s2idle(void) {}
+static inline bool pm_suspend_fallback_s2idle(void) { return false; }
 static inline bool pm_suspend_default_s2idle(void) { return false; }
 
 static inline void suspend_set_ops(const struct platform_suspend_ops *ops) {}
@@ -407,6 +450,18 @@ struct platform_hibernation_ops {
 	void (*recover)(void);
 };
 
+/**
+ * struct hibernation_backstop - Hardware timer that resets a hung hibernation.
+ * @arm: Start it. Called before the image is created, and on the loading
+ *	kernel once its devices are quiesced, before the jump into the image.
+ * @disarm: Stop it: the hibernation ended with this kernel still running.
+ *	After a restore, the platform stops it from its own restore path.
+ */
+struct hibernation_backstop {
+	int (*arm)(void);
+	void (*disarm)(void);
+};
+
 #ifdef CONFIG_HIBERNATION
 /* kernel/power/snapshot.c */
 extern void register_nosave_region(unsigned long b, unsigned long e);
@@ -422,6 +477,9 @@ extern void hibernation_set_ops(const struct platform_hibernation_ops *ops);
 extern int hibernate(void);
 extern bool system_entering_hibernation(void);
 extern bool hibernation_available(void);
+void hibernation_set_platform_check(bool (*blocked)(void), const char *reason);
+
+void hibernation_set_backstop(const struct hibernation_backstop *backstop);
 asmlinkage int swsusp_save(void);
 extern struct pbe *restore_pblist;
 int pfn_is_nosave(unsigned long pfn);
@@ -430,6 +488,22 @@ int hibernate_quiet_exec(int (*func)(void *data), void *data);
 int hibernate_resume_nonboot_cpu_disable(void);
 int arch_hibernation_header_save(void *addr, unsigned int max_size);
 int arch_hibernation_header_restore(void *addr);
+
+#ifdef CONFIG_ARCH_HIBERNATION_CLEAN_IMAGE
+/**
+ * arch_hibernate_clean_image_page - Make a loaded image page visible to devices.
+ * @pfn: Valid page frame of the image.
+ *
+ * Provided by an architecture that sets ARCH_HIBERNATION_CLEAN_IMAGE.
+ * Called for every image page loaded straight into its original frame, once
+ * its contents are complete and before it is protected, so that the
+ * architecture can clean the caches for devices that do not snoop them.
+ *
+ * Return: 1 when the page was cleaned, 0 when it was left alone because
+ * nothing was loaded into it through the linear map.
+ */
+int arch_hibernate_clean_image_page(unsigned long pfn);
+#endif
 
 #else /* CONFIG_HIBERNATION */
 static inline void register_nosave_region(unsigned long b, unsigned long e) {}
@@ -441,6 +515,7 @@ static inline void hibernation_set_ops(const struct platform_hibernation_ops *op
 static inline int hibernate(void) { return -ENOSYS; }
 static inline bool system_entering_hibernation(void) { return false; }
 static inline bool hibernation_available(void) { return false; }
+static inline void hibernation_set_backstop(const struct hibernation_backstop *backstop) {}
 
 static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 	return -ENOTSUPP;
@@ -451,6 +526,18 @@ static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 bool pm_hibernation_mode_is_suspend(void);
 #else
 static inline bool pm_hibernation_mode_is_suspend(void) { return false; }
+#endif
+
+#ifdef CONFIG_HIBERNATION
+bool pm_hibernate_is_restored(void);
+bool pm_hibernate_is_loading(void);
+bool pm_hibernate_resume_pending(void);
+int pm_hibernate_restored_cold(void);
+#else
+static inline bool pm_hibernate_is_restored(void) { return false; }
+static inline bool pm_hibernate_is_loading(void) { return false; }
+static inline bool pm_hibernate_resume_pending(void) { return false; }
+static inline int pm_hibernate_restored_cold(void) { return 0; }
 #endif
 
 int arch_resume_nosmt(void);
@@ -501,7 +588,9 @@ static inline bool pm_suspended_storage(void)
 extern bool pm_wakeup_pending(void);
 extern void pm_system_wakeup(void);
 extern void pm_system_cancel_wakeup(void);
+extern bool pm_wakeup_hold(bool hold);
 extern void pm_wakeup_clear(unsigned int irq_number);
+void pm_wakeup_consume_irq(unsigned int irq_number);
 extern void pm_system_irq_wakeup(unsigned int irq_number);
 extern unsigned int pm_wakeup_irq(void);
 extern bool pm_get_wakeup_count(unsigned int *count, bool block);
@@ -540,7 +629,9 @@ static inline void ksys_sync_helper(void) {}
 static inline bool pm_suspended_storage(void) { return false; }
 static inline bool pm_wakeup_pending(void) { return false; }
 static inline void pm_system_wakeup(void) {}
+static inline bool pm_wakeup_hold(bool hold) { return false; }
 static inline void pm_wakeup_clear(bool reset) {}
+static inline void pm_wakeup_consume_irq(unsigned int irq_number) {}
 static inline void pm_system_irq_wakeup(unsigned int irq_number) {}
 
 static inline unsigned int lock_system_sleep(void) { return 0; }

@@ -32,7 +32,8 @@ pub(crate) const GROW_BLOCKS: usize = 10;
 pub(crate) struct State {
     pub(crate) unk_0: [u8; 0xc],
     pub(crate) buffer_id: u32,
-    pub(crate) unk_10: [u8; 0x10],
+    pub(crate) cluster_affinity: u32,
+    pub(crate) unk_14: [u8; 0xc],
     pub(crate) page_list_fw: u64,
     pub(crate) page_list_client: u64,
     pub(crate) page_list_size: u32,
@@ -118,6 +119,7 @@ static_assert!(core::mem::offset_of!(Graph, control) == CONTROL);
 static_assert!(core::mem::offset_of!(Graph, counter) == COUNTER);
 static_assert!(core::mem::offset_of!(Graph, scenes) == SCENE_TABLE);
 static_assert!(core::mem::offset_of!(Graph, blocks) == BLOCK_TABLE);
+static_assert!(core::mem::offset_of!(State, cluster_affinity) == 0x10);
 static_assert!(core::mem::offset_of!(State, block_table) == 0x44);
 static_assert!(core::mem::offset_of!(State, discard) == 0x84);
 static_assert!(core::mem::offset_of!(Scene, generation) == 0x4c);
@@ -137,8 +139,10 @@ pub(crate) struct GraphArgs<'a> {
     pub(crate) scratch: u64,
     pub(crate) discard: u64,
     pub(crate) buffer_id: u32,
+    pub(crate) cluster_affinity: u32,
     pub(crate) generation: u64,
-    /// The heap's normal maximum in blocks (`Variant::tvb_normal_blocks`).
+    /// The heap's normal maximum in blocks (`BM+0x80`): `Variant::tvb_normal_blocks`, raised by
+    /// memory on NEO heaps.
     pub(crate) normal_blocks: usize,
 }
 
@@ -160,6 +164,7 @@ impl Graph {
         if args.generation == 0
             || args.blocks.len() < cfg::TVB_INITIAL_PAGES.len()
             || args.blocks.len() > cfg::TVB_MAX_BLOCKS
+            || !(NORMAL_MAX_BLOCKS..=cfg::TVB_MAX_BLOCKS).contains(&args.normal_blocks)
         {
             return Err(EINVAL);
         }
@@ -201,7 +206,7 @@ impl Graph {
         self.state.block_size = cfg::TVB_BLOCK_SIZE as u32;
         self.state.counter = offset_va(args.fw_va, COUNTER as u64)?;
         self.state.maximum_size = (cfg::TVB_BLOCK_SLOTS * 4) as u32;
-        self.state.normal_maximum_size = (args.normal_blocks * 4) as u32;
+        self.state.normal_maximum_size = (args.normal_blocks * cfg::TVB_PAGES_PER_BLOCK) as u32;
         self.state.discard = discard;
         Ok(())
     }

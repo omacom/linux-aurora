@@ -17,6 +17,8 @@
 			#cooling-cells = <2>;
 			/* PMP, CLPC and AP agents */
 			apple,static-voters = <0 1 3>;
+			apple,pmp = <&pmp>;
+			apple,pmp-voter = <0>;
 
 			clpc: performance-controller@1 {
 				compatible = "apple,t8152-clpc";

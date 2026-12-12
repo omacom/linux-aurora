@@ -9,8 +9,11 @@
 
 /dts-v1/;
 
+#define NO_T600X_HWMON
+
 #include "t6021.dtsi"
 #include "t602x-j414-j416.dtsi"
+#include "t6021-j414-j416-hwmon.dtsi"
 #include "t6021-display2.dtsi"
 
 / {
@@ -68,3 +71,15 @@
 };
 
 #include "t6021-peripherals.dtsi"
+
+&smc_hwmon {
+	fan-F0Ac {
+		apple,fan-manual-control;
+	};
+
+	fan-F1Ac {
+		apple,fan-manual-control;
+	};
+};
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

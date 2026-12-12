@@ -9,8 +9,11 @@
 
 /dts-v1/;
 
+#define NO_T600X_HWMON
+
 #include "t6021.dtsi"
 #include "t602x-j414-j416.dtsi"
+#include "t6021-j414-j416-hwmon.dtsi"
 #include "t6021-display2.dtsi"
 
 / {
@@ -61,8 +64,13 @@
 	enable-gpios = <&pinctrl_ap 122 GPIO_ACTIVE_HIGH>;
 	interrupt-parent = <&pinctrl_ap>;
 	interrupts = <121 IRQ_TYPE_EDGE_RISING>;
-	spi-cs-setup-delay-ns = <20>;
-	spi-cs-hold-delay-ns = <20>;
+};
+
+&sleep {
+	apple,sleep-tested;
+	status = "okay";
 };
 
 #include "t6021-peripherals.dtsi"
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"

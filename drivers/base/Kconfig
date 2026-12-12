@@ -182,6 +182,18 @@ config PM_RUNTIME_KUNIT_TEST
 	depends on PM
 	default KUNIT_ALL_TESTS
 
+config PM_WAKEUP_KUNIT_TEST
+	bool "KUnit Tests for PM wakeup IRQ consumption" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && UML
+	depends on PM_SLEEP && SUSPEND
+	default KUNIT_ALL_TESTS
+	help
+	  This builds KUnit tests for wakeup IRQ consumption during dark-wake
+	  resume, verifying that consuming a single wakeup IRQ preserves any
+	  second wakeup IRQ or non-IRQ wakeup event.
+
+	  If unsure, say N.
+
 config HMEM_REPORTING
 	bool
 	default n

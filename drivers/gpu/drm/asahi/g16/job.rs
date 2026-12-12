@@ -32,8 +32,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
     c_str,
-    cpu::CpuId,
-    cpumask::Cpumask,
     device,
     dma_fence::Fence,
     drm::sched,
@@ -794,12 +792,14 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     pub(crate) fn new(dev: &device::Device) -> Result<Self> {
-        // Keep drm_sched run/free work in the creating CPU's cluster (matching g17/job.rs).
-        // Completion work still follows the per-submit submitter_cpu, not queue creation, and
-        // an unbound workqueue restricted via apply_workqueue_attrs() falls back to
-        // wq_unbound_cpumask if the cluster goes offline (failing soft if restrict() errors).
-        let submit = workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_g16"))?;
-        let _ = submit.restrict(Cpumask::cluster_of(CpuId::current()));
+        // Run drm_sched's submit worker at WQ_HIGHPRI to cut host-signalled and
+        // dependency-waited wakeup latency. Do not restrict() this queue to a CPU cluster:
+        // kernel/workqueue.c clears `ordered` in wqattrs_clear_for_pool() before hashing
+        // unbound pools by (nice, affn_strict, __pod_cpumask, cpumask), so a cluster-restricted
+        // nice=-20 submit queue collides with `aurora_g16_events_unbound`'s per-cluster worker
+        // pools and lets background clients on another cluster pin unpinned submitters across
+        // clusters via wake-affine.
+        let submit = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?;
         let scheduler = sched::Scheduler::new_with_queues(
             dev,
             1,
@@ -807,7 +807,7 @@ impl Scheduler {
             0,
             hw::tuning::SCHED_TIMEOUT_MS,
             c_str!("aurora_g16"),
-            Some(submit),
+            Some(Arc::new(submit, GFP_KERNEL)?),
             None,
         )?;
         // With one run queue, only the kernel priority is valid.

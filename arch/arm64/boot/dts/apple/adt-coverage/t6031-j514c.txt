@@ -1,0 +1,961 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Device name, address and DT path only; - means no usable reg address.
+# From the J514c DeviceTree of the macOS 27.2 (26B123) restore image; no live ADT yet.
+/cpus - -> WAIVED: CPU collection container; individual CPUs are checked separately.
+/cpus/cpu0 /cpus@0x0 -> /cpus/cpu@0
+/cpus/cpu1 /cpus@0x1 -> /cpus/cpu@1
+/cpus/cpu2 /cpus@0x2 -> /cpus/cpu@2
+/cpus/cpu3 /cpus@0x3 -> /cpus/cpu@3
+/cpus/cpu4 /cpus@0x100 -> /cpus/cpu@10100
+/cpus/cpu5 /cpus@0x101 -> /cpus/cpu@10101
+/cpus/cpu6 /cpus@0x102 -> /cpus/cpu@10102
+/cpus/cpu7 /cpus@0x103 -> /cpus/cpu@10103
+/cpus/cpu8 /cpus@0x104 -> /cpus/cpu@10104
+/cpus/cpu9 /cpus@0x105 -> /cpus/cpu@10105
+/cpus/cpu10 /cpus@0x200 -> /cpus/cpu@10200
+/cpus/cpu11 /cpus@0x201 -> /cpus/cpu@10201
+/cpus/cpu12 /cpus@0x202 -> /cpus/cpu@10202
+/cpus/cpu13 /cpus@0x203 -> /cpus/cpu@10203
+/cpus/cpu14 /cpus@0x204 -> /cpus/cpu@10204
+/cpus/cpu15 /cpus@0x205 -> /cpus/cpu@10205
+/arm-io 0x410f00000 -> WAIVED: ADT SoC bus container; child hardware is inventoried separately.
+/arm-io/dockchannel-mtp 0x2acb00000 -> /soc/fifo@2acb14000
+/arm-io/dockchannel-mtp/mtp-transport - -> MISSING
+/arm-io/mtp 0x2ac400000 -> /soc/mtp@2ac400000
+/arm-io/mtp/iop-mtp-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-mtp 0x2ac808000 -> /soc/iommu@2ac808000
+/arm-io/dart-mtp/mapper-mtp - -> /soc/iommu@2ac808000
+/arm-io/mtp-aop-mux - -> MISSING
+/arm-io/i2c1 0x391014000 -> /soc/i2c@391014000
+/arm-io/i2c1/audio-speaker /arm-io/i2c1@0x38 -> /soc/i2c@391014000/codec@38
+/arm-io/i2c1/audio-speaker-left-woofer-2 /arm-io/i2c1@0x39 -> /soc/i2c@391014000/codec@39
+/arm-io/i2c1/audio-speaker-left-tweeter /arm-io/i2c1@0x3a -> /soc/i2c@391014000/codec@3a
+/arm-io/i2c2 0x391018000 -> /soc/i2c@391018000
+/arm-io/i2c2/audio-codec-output /arm-io/i2c2@0x4b -> /soc/i2c@391018000/codec@4b
+/arm-io/i2c3 0x39101c000 -> /soc/i2c@39101c000
+/arm-io/i2c3/audio-speaker-right-woofer-1 /arm-io/i2c3@0x3b -> /soc/i2c@39101c000/codec@3b
+/arm-io/i2c3/audio-speaker-right-woofer-2 /arm-io/i2c3@0x3c -> /soc/i2c@39101c000/codec@3c
+/arm-io/i2c3/audio-speaker-right-tweeter /arm-io/i2c3@0x3d -> /soc/i2c@39101c000/codec@3d
+/arm-io/i2c4 0x391020000 -> /soc/i2c@391020000
+/arm-io/i2c4/sd-card /arm-io/i2c4@0x20 -> /soc/i2c@391020000/card-control@20
+/arm-io/i2c6 0x391028000 -> /soc/i2c@391028000
+/arm-io/i2c6/atcrt0 /arm-io/i2c6@0x18 -> MISSING
+/arm-io/i2c6/atcrt1 /arm-io/i2c6@0x19 -> MISSING
+/arm-io/i2c6/atcrt2 /arm-io/i2c6@0x1a -> MISSING
+/arm-io/i2c8 0x391030000 -> /soc/i2c@391030000
+/arm-io/i2c8/pcon0 /arm-io/i2c8@0x8 -> /soc/i2c@391030000/display-converter@8
+/arm-io/spi2 0x391108000 -> /soc/spi@391108000
+/arm-io/spi2/mesa /arm-io/spi2@0x0 -> /soc/spi@391108000/fingerprint@0
+/arm-io/spi4 0x391110000 -> /soc/spi@391110000
+/arm-io/spi4/dp855 /arm-io/spi4@0x0 -> /soc/spi@391110000/panel-controller@0
+/arm-io/spi4/display-temp-sens1 /arm-io/spi4@0x70 -> MISSING
+/arm-io/spi4/display-temp-sens2 /arm-io/spi4@0x71 -> MISSING
+/arm-io/spi4/display-temp-sens3 /arm-io/spi4@0x72 -> MISSING
+/arm-io/isp0 0x38c000000 -> /soc/isp@38c000000
+/arm-io/dart-isp0 0x38e4a8000 -> /soc/iommu@38e4a8000
+/arm-io/dart-isp0/mapper-isp0 - -> /soc/iommu@38e4a8000
+/arm-io/alc0 - -> MISSING
+/arm-io/alc4 - -> MISSING
+/arm-io/admac-aop-audio 0x2a8980000 -> /soc/dma-controller@2a8980000
+/arm-io/pwm0 0x391040000 -> /soc/pwm@391040000
+/arm-io/pwm0/kbd-backlight /arm-io/pwm0@0x0 -> MISSING
+/arm-io/apcie0 0x580000000 -> /soc/pcie@580000000
+/arm-io/apcie0/pci-bridge0 - -> /soc/pcie@580000000/pci@0,0
+/arm-io/apcie0/pci-bridge0/wlan - -> MISSING
+/arm-io/apcie0/pci-bridge0/bluetooth-pcie - -> MISSING
+/arm-io/apcie0/pci-bridge1 - -> /soc/pcie@580000000/pci@1,0
+/arm-io/apcie0/pci-bridge1/pcie-sdreader - -> /soc/pcie@580000000/pci@1,0/mmc@0,0
+/arm-io/dart-apcie0 0x594000000 -> /soc/iommu@594000000
+/arm-io/dart-apcie0/mapper-apcie0-wlan - -> /soc/iommu@594000000
+/arm-io/dart-apcie0/mapper-apcie0-bt - -> /soc/iommu@594000000
+/arm-io/dart-apcie0/mapper-apcie0-piodma - -> /soc/iommu@594000000
+/arm-io/apcie0-piodma 0x594010000 -> /soc/dma-controller@594010000
+/arm-io/aod2 - -> MISSING
+/arm-io/dart-apcie1 0x595000000 -> /soc/iommu@595000000
+/arm-io/dart-apcie1/mapper-apcie1 - -> /soc/iommu@595000000
+/arm-io/dart-apcie1/mapper-apcie1-piodma - -> /soc/iommu@595000000
+/arm-io/apcie1-piodma 0x595010000 -> /soc/dma-controller@595010000
+/arm-io/apciec0 0x730000000 -> /usb4-pcie-tunnel-0/pcie@730000000
+/arm-io/apciec0/pcic0-bridge - -> /usb4-pcie-tunnel-0/pcie@730000000/pci@0,0
+/arm-io/dart-apciec0 0x721008000 -> /usb4-pcie-tunnel-0/iommu@721008000
+/arm-io/dart-apciec0/mapper-apciec0-piodma - -> /usb4-pcie-tunnel-0/iommu@721008000
+/arm-io/apciec0-piodma 0x722000000 -> /soc/dma-controller@722000000
+/arm-io/acio0 0x701f00000 -> /soc/cio@701ac0000/nhi@f00000
+/arm-io/dart-acio0 0x701a80000 -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-0 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-1 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-2 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-3 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-4 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-5 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-6 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-7 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-8 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-9 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-10 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-tx-11 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-0 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-1 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-2 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-3 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-4 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-5 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-6 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-7 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-8 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-9 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-10 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/dart-acio0/mapper-acio0-rx-11 - -> /soc/cio@701ac0000/iommu@a80000
+/arm-io/acio-cpu0 0x701108000 -> /soc/mailbox@701108000
+/arm-io/acio-cpu0/iop-acio0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/apciec1 0xb30000000 -> /usb4-pcie-tunnel-1/pcie@b30000000
+/arm-io/apciec1/pcic1-bridge - -> /usb4-pcie-tunnel-1/pcie@b30000000/pci@0,0
+/arm-io/dart-apciec1 0xb21008000 -> /usb4-pcie-tunnel-1/iommu@b21008000
+/arm-io/dart-apciec1/mapper-apciec1-piodma - -> /usb4-pcie-tunnel-1/iommu@b21008000
+/arm-io/apciec1-piodma 0xb22000000 -> /soc/dma-controller@b22000000
+/arm-io/acio1 0xb01f00000 -> /soc/cio@b01ac0000/nhi@f00000
+/arm-io/dart-acio1 0xb01a80000 -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-0 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-1 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-2 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-3 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-4 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-5 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-6 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-7 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-8 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-9 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-10 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-tx-11 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-0 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-1 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-2 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-3 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-4 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-5 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-6 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-7 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-8 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-9 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-10 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/dart-acio1/mapper-acio1-rx-11 - -> /soc/cio@b01ac0000/iommu@a80000
+/arm-io/acio-cpu1 0xb01108000 -> /soc/mailbox@b01108000
+/arm-io/acio-cpu1/iop-acio1-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/apciec2 0xf30000000 -> /usb4-pcie-tunnel-2/pcie@f30000000
+/arm-io/apciec2/pcic2-bridge - -> /usb4-pcie-tunnel-2/pcie@f30000000/pci@0,0
+/arm-io/dart-apciec2 0xf21008000 -> /usb4-pcie-tunnel-2/iommu@f21008000
+/arm-io/dart-apciec2/mapper-apciec2-piodma - -> /usb4-pcie-tunnel-2/iommu@f21008000
+/arm-io/apciec2-piodma 0xf22000000 -> /soc/dma-controller@f22000000
+/arm-io/acio2 0xf01f00000 -> /soc/cio@f01ac0000/nhi@f00000
+/arm-io/dart-acio2 0xf01a80000 -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-0 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-1 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-2 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-3 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-4 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-5 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-6 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-7 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-8 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-9 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-10 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-tx-11 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-0 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-1 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-2 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-3 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-4 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-5 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-6 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-7 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-8 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-9 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-10 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/dart-acio2/mapper-acio2-rx-11 - -> /soc/cio@f01ac0000/iommu@a80000
+/arm-io/acio-cpu2 0xf01108000 -> /soc/mailbox@f01108000
+/arm-io/acio-cpu2/iop-acio2-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/wlan - -> MISSING
+/arm-io/bluetooth - -> MISSING
+/arm-io/display-crossbar0 - -> MISSING
+/arm-io/atc0-dpxbar 0x70304c000 -> /soc/mux@70304c000
+/arm-io/atc0-dpphy - -> MISSING
+/arm-io/atc0-dpin0 0x701e50000 -> /soc/displayport@701e50000
+/arm-io/atc0-dpin1 0x701e58000 -> /soc/displayport@701e58000
+/arm-io/atc1-dpxbar 0xb0304c000 -> /soc/mux@b0304c000
+/arm-io/atc1-dpphy - -> MISSING
+/arm-io/atc1-dpin0 0xb01e50000 -> /soc/displayport@b01e50000
+/arm-io/atc1-dpin1 0xb01e58000 -> /soc/displayport@b01e58000
+/arm-io/atc2-dpxbar 0xf0304c000 -> /soc/mux@f0304c000
+/arm-io/atc2-dpphy - -> MISSING
+/arm-io/atc2-dpin0 0xf01e50000 -> /soc/displayport@f01e50000
+/arm-io/atc2-dpin1 0xf01e58000 -> /soc/displayport@f01e58000
+/arm-io/atc3-dpxbar 0x130304c000 -> /soc/mux@130304c000
+/arm-io/atc3-dpphy - -> MISSING
+/arm-io/mcc 0x2903c0000 -> /soc/memory-controller@2903c0000
+/arm-io/aic 0x292400000 -> /soc/interrupt-controller@292400000
+/arm-io/aic-timebase 0x292580000 -> MISSING
+/arm-io/wdt 0x2a02d4000 -> /soc/watchdog@2a02d4000
+/arm-io/error-handler 0x388c40000 -> /soc/error-handler@388c40000
+/arm-io/dwi 0x2929b0000 -> /soc/dwi@2929b0000
+/arm-io/aes 0x39100c000 -> /soc/crypto@39100c000
+/arm-io/gpio0 0x2b3000000 -> /soc/pinctrl@2b3000000
+/arm-io/aop-gpio0 0x2a8824000 -> /soc/pinctrl@2a8824000
+/arm-io/nub-gpio0 0x2a01f0000 -> /soc/pinctrl@2a01f0000
+/arm-io/smc-gpio0 0x2a4820000 -> /soc/pinctrl@2a4820000
+/arm-io/aop 0x2a8400000 -> /soc/aop@2a8c00000
+/arm-io/aop/iop-aop-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-aop 0x2a8818000 -> /soc/iommu@2a8818000
+/arm-io/dart-aop/mapper-aop - -> /soc/iommu@2a8818000
+/arm-io/dart-aop/mapper-aop-admac - -> /soc/iommu@2a8818000
+/arm-io/dart-aop/mapper-scm - -> /soc/iommu@2a8818000
+/arm-io/pmgr 0x292800000 -> /soc/event-log@292800000
+/arm-io/pmgr/power-devices - -> WAIVED: ADT power-device collection container; individual power-state records are checked separately.
+/arm-io/pmgr/power-devices/ECPU0_0 0x292800000 -> MISSING
+/arm-io/pmgr/power-devices/ECPU0_1 0x292800008 -> MISSING
+/arm-io/pmgr/power-devices/ECPU0_2 0x292800010 -> MISSING
+/arm-io/pmgr/power-devices/ECPU0_3 0x292800018 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_0 0x292800030 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_1 0x292800038 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_2 0x292800040 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_3 0x292800048 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_4 0x292800050 -> MISSING
+/arm-io/pmgr/power-devices/PCPU0_5 0x292800058 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_0 0x292800060 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_1 0x292800068 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_2 0x292800070 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_3 0x292800078 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_4 0x292800080 -> MISSING
+/arm-io/pmgr/power-devices/PCPU1_5 0x292800088 -> MISSING
+/arm-io/pmgr/power-devices/ECPM 0x292800090 -> MISSING
+/arm-io/pmgr/power-devices/PCPM0 0x292800098 -> MISSING
+/arm-io/pmgr/power-devices/PCPM1 0x2928000a0 -> MISSING
+/arm-io/pmgr/power-devices/AIC 0x292800100 -> /soc/power-management@292800000/power-controller@100
+/arm-io/pmgr/power-devices/DWI 0x292800108 -> /soc/power-management@292800000/power-controller@108
+/arm-io/pmgr/power-devices/SBR 0x292800110 -> /soc/power-management@292800000/power-controller@110
+/arm-io/pmgr/power-devices/PMS 0x292800118 -> /soc/power-management@292800000/power-controller@118
+/arm-io/pmgr/power-devices/SOC_DPE 0x292800120 -> /soc/power-management@292800000/power-controller@120
+/arm-io/pmgr/power-devices/PMS_C1PPT 0x292800128 -> /soc/power-management@292800000/power-controller@128
+/arm-io/pmgr/power-devices/PMGR_SOC_OCLA 0x292800130 -> /soc/power-management@292800000/power-controller@130
+/arm-io/pmgr/power-devices/PMS_FPWM0 0x292800138 -> /soc/power-management@292800000/power-controller@138
+/arm-io/pmgr/power-devices/PMS_FPWM1 0x292800140 -> /soc/power-management@292800000/power-controller@140
+/arm-io/pmgr/power-devices/PMS_FPWM2 0x292800148 -> /soc/power-management@292800000/power-controller@148
+/arm-io/pmgr/power-devices/PMS_FPWM3 0x292800150 -> /soc/power-management@292800000/power-controller@150
+/arm-io/pmgr/power-devices/PMS_FPWM4 0x292800158 -> /soc/power-management@292800000/power-controller@158
+/arm-io/pmgr/power-devices/GPIO 0x292800160 -> /soc/power-management@292800000/power-controller@160
+/arm-io/pmgr/power-devices/MSG 0x292800168 -> /soc/power-management@292800000/power-controller@168
+/arm-io/pmgr/power-devices/AFC 0x292800170 -> /soc/power-management@292800000/power-controller@170
+/arm-io/pmgr/power-devices/AMCC0 0x292800180 -> /soc/power-management@292800000/power-controller@180
+/arm-io/pmgr/power-devices/AMCC2 0x292800190 -> /soc/power-management@292800000/power-controller@190
+/arm-io/pmgr/power-devices/AMCC4 0x2928001a0 -> /soc/power-management@292800000/power-controller@1a0
+/arm-io/pmgr/power-devices/AMCC6 0x2928001b0 -> /soc/power-management@292800000/power-controller@1b0
+/arm-io/pmgr/power-devices/DCS_00 0x2928001c0 -> /soc/power-management@292800000/power-controller@1c0
+/arm-io/pmgr/power-devices/DCS_01 0x2928001d0 -> /soc/power-management@292800000/power-controller@1d0
+/arm-io/pmgr/power-devices/DCS_02 0x2928001e0 -> /soc/power-management@292800000/power-controller@1e0
+/arm-io/pmgr/power-devices/DCS_03 0x2928001f0 -> /soc/power-management@292800000/power-controller@1f0
+/arm-io/pmgr/power-devices/DCS_08 0x292800200 -> /soc/power-management@292800000/power-controller@200
+/arm-io/pmgr/power-devices/DCS_09 0x292800210 -> /soc/power-management@292800000/power-controller@210
+/arm-io/pmgr/power-devices/DCS_10 0x292800220 -> /soc/power-management@292800000/power-controller@220
+/arm-io/pmgr/power-devices/DCS_11 0x292800230 -> /soc/power-management@292800000/power-controller@230
+/arm-io/pmgr/power-devices/DCS_16 0x292800240 -> /soc/power-management@292800000/power-controller@240
+/arm-io/pmgr/power-devices/DCS_17 0x292800250 -> /soc/power-management@292800000/power-controller@250
+/arm-io/pmgr/power-devices/DCS_18 0x292800260 -> /soc/power-management@292800000/power-controller@260
+/arm-io/pmgr/power-devices/DCS_19 0x292800270 -> /soc/power-management@292800000/power-controller@270
+/arm-io/pmgr/power-devices/DCS_24 0x292800280 -> /soc/power-management@292800000/power-controller@280
+/arm-io/pmgr/power-devices/DCS_25 0x292800290 -> /soc/power-management@292800000/power-controller@290
+/arm-io/pmgr/power-devices/DCS_26 0x2928002a0 -> /soc/power-management@292800000/power-controller@2a0
+/arm-io/pmgr/power-devices/AFI 0x2928002b0 -> /soc/power-management@292800000/power-controller@2b0
+/arm-io/pmgr/power-devices/DCS_27 0x2928002c0 -> /soc/power-management@292800000/power-controller@2c0
+/arm-io/pmgr/power-devices/AFI_D2D_0 0x2928002d0 -> /soc/power-management@292800000/power-controller@2d0
+/arm-io/pmgr/power-devices/AFI_D2D_1 0x2928002e0 -> /soc/power-management@292800000/power-controller@2e0
+/arm-io/pmgr/power-devices/AFC_D2D_0 0x2928002f0 -> /soc/power-management@292800000/power-controller@2f0
+/arm-io/pmgr/power-devices/AFC_D2D_1 0x292800300 -> /soc/power-management@292800000/power-controller@300
+/arm-io/pmgr/power-devices/AFR_D2D_0 0x292800310 -> /soc/power-management@292800000/power-controller@310
+/arm-io/pmgr/power-devices/AFR_D2D_1 0x292800320 -> /soc/power-management@292800000/power-controller@320
+/arm-io/pmgr/power-devices/AFNC1_IOA 0x292800330 -> /soc/power-management@292800000/power-controller@330
+/arm-io/pmgr/power-devices/AFNC0_IOA 0x292800340 -> /soc/power-management@292800000/power-controller@340
+/arm-io/pmgr/power-devices/AFNC2_IOA 0x292800350 -> /soc/power-management@292800000/power-controller@350
+/arm-io/pmgr/power-devices/AFNC7_IOA 0x292800360 -> /soc/power-management@292800000/power-controller@360
+/arm-io/pmgr/power-devices/AFNC1_LS 0x292800370 -> /soc/power-management@292800000/power-controller@370
+/arm-io/pmgr/power-devices/AFNC0_LS 0x292800380 -> /soc/power-management@292800000/power-controller@380
+/arm-io/pmgr/power-devices/AFNC2_LS 0x292800390 -> /soc/power-management@292800000/power-controller@390
+/arm-io/pmgr/power-devices/AFNC7_LS 0x2928003a0 -> /soc/power-management@292800000/power-controller@3a0
+/arm-io/pmgr/power-devices/AFNC1_LW0 0x2928003b0 -> /soc/power-management@292800000/power-controller@3b0
+/arm-io/pmgr/power-devices/AFNC1_LW1 0x2928003c0 -> /soc/power-management@292800000/power-controller@3c0
+/arm-io/pmgr/power-devices/AFNC0_LW0 0x2928003d0 -> /soc/power-management@292800000/power-controller@3d0
+/arm-io/pmgr/power-devices/AFNC2_LW0 0x2928003e0 -> /soc/power-management@292800000/power-controller@3e0
+/arm-io/pmgr/power-devices/AFNC2_LW1 0x2928003f0 -> /soc/power-management@292800000/power-controller@3f0
+/arm-io/pmgr/power-devices/AFNC7_LW0 0x292800400 -> /soc/power-management@292800000/power-controller@400
+/arm-io/pmgr/power-devices/AVD_SYS 0x292800410 -> /soc/power-management@292800000/power-controller@410
+/arm-io/pmgr/power-devices/JPG 0x292800418 -> /soc/power-management@292800000/power-controller@418
+/arm-io/pmgr/power-devices/DISPEXT3_SYS 0x292800420 -> /soc/power-management@292800000/power-controller@420
+/arm-io/pmgr/power-devices/SCODEC 0x292800428 -> /soc/power-management@292800000/power-controller@428
+/arm-io/pmgr/power-devices/VENC0_SYS 0x292800430 -> /soc/power-management@292800000/power-controller@430
+/arm-io/pmgr/power-devices/PRORES 0x292800438 -> /soc/power-management@292800000/power-controller@438
+/arm-io/pmgr/power-devices/DISPEXT0_SYS 0x292800440 -> /soc/power-management@292800000/power-controller@440
+/arm-io/pmgr/power-devices/ATC0_COMMON 0x292800448 -> /soc/power-management@292800000/power-controller@448
+/arm-io/pmgr/power-devices/ATC1_COMMON 0x292800450 -> /soc/power-management@292800000/power-controller@450
+/arm-io/pmgr/power-devices/ATC2_COMMON 0x292800458 -> /soc/power-management@292800000/power-controller@458
+/arm-io/pmgr/power-devices/ATC3_COMMON 0x292800460 -> /soc/power-management@292800000/power-controller@460
+/arm-io/pmgr/power-devices/TRACE_FAB 0x292800468 -> /soc/power-management@292800000/power-controller@468
+/arm-io/pmgr/power-devices/DISPEXT1_SYS 0x292800470 -> /soc/power-management@292800000/power-controller@470
+/arm-io/pmgr/power-devices/DISPEXT2_SYS 0x292800478 -> /soc/power-management@292800000/power-controller@478
+/arm-io/pmgr/power-devices/DISPEXT3_FE 0x292800480 -> /soc/power-management@292800000/power-controller@480
+/arm-io/pmgr/power-devices/DISPEXT3_CPU 0x292800488 -> /soc/power-management@292800000/power-controller@488
+/arm-io/pmgr/power-devices/SCODEC_STREAMING 0x292800490 -> /soc/power-management@292800000/power-controller@490
+/arm-io/pmgr/power-devices/VENC0_DMA 0x292800498 -> /soc/power-management@292800000/power-controller@498
+/arm-io/pmgr/power-devices/DISPEXT0_FE 0x2928004a0 -> /soc/power-management@292800000/power-controller@4a0
+/arm-io/pmgr/power-devices/DISPEXT0_CPU 0x2928004a8 -> /soc/power-management@292800000/power-controller@4a8
+/arm-io/pmgr/power-devices/ATC0_CIO 0x2928004b0 -> /soc/power-management@292800000/power-controller@4b0
+/arm-io/pmgr/power-devices/ATC0_PCIE 0x2928004b8 -> /soc/power-management@292800000/power-controller@4b8
+/arm-io/pmgr/power-devices/ATC1_CIO 0x2928004c0 -> /soc/power-management@292800000/power-controller@4c0
+/arm-io/pmgr/power-devices/ATC1_PCIE 0x2928004c8 -> /soc/power-management@292800000/power-controller@4c8
+/arm-io/pmgr/power-devices/ATC2_CIO 0x2928004d0 -> /soc/power-management@292800000/power-controller@4d0
+/arm-io/pmgr/power-devices/ATC2_PCIE 0x2928004d8 -> /soc/power-management@292800000/power-controller@4d8
+/arm-io/pmgr/power-devices/ATC3_CIO 0x2928004e0 -> /soc/power-management@292800000/power-controller@4e0
+/arm-io/pmgr/power-devices/ATC3_PCIE 0x2928004e8 -> /soc/power-management@292800000/power-controller@4e8
+/arm-io/pmgr/power-devices/DISPEXT1_FE 0x2928004f0 -> /soc/power-management@292800000/power-controller@4f0
+/arm-io/pmgr/power-devices/DISPEXT1_CPU 0x2928004f8 -> /soc/power-management@292800000/power-controller@4f8
+/arm-io/pmgr/power-devices/DISPEXT2_FE 0x292800500 -> /soc/power-management@292800000/power-controller@500
+/arm-io/pmgr/power-devices/DISPEXT2_CPU 0x292800508 -> /soc/power-management@292800000/power-controller@508
+/arm-io/pmgr/power-devices/DISPEXT3_BE 0x292800510 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT3_GP0 0x292800518 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT3_GP1 0x292800520 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT3_GPL 0x292800528 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT3_PPP 0x292800530 -> MISSING
+/arm-io/pmgr/power-devices/VENC0_PIPE4 0x292800538 -> /soc/power-management@292800000/power-controller@538
+/arm-io/pmgr/power-devices/VENC0_PIPE5 0x292800540 -> /soc/power-management@292800000/power-controller@540
+/arm-io/pmgr/power-devices/VENC0_ME0 0x292800548 -> /soc/power-management@292800000/power-controller@548
+/arm-io/pmgr/power-devices/PMP 0x292800550 -> /soc/power-management@292800000/power-controller@550
+/arm-io/pmgr/power-devices/PMS_SRAM 0x292800560 -> /soc/power-management@292800000/power-controller@560
+/arm-io/pmgr/power-devices/DISPEXT0_BE 0x292800570 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT0_GP0 0x292800578 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT0_GP1 0x292800580 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT0_GPL 0x292800588 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT0_PPP 0x292800590 -> MISSING
+/arm-io/pmgr/power-devices/ATC0_CIO_PCIE 0x292800598 -> /soc/power-management@292800000/power-controller@598
+/arm-io/pmgr/power-devices/ATC0_CIO_USB 0x2928005a0 -> /soc/power-management@292800000/power-controller@5a0
+/arm-io/pmgr/power-devices/ATC1_CIO_PCIE 0x2928005a8 -> /soc/power-management@292800000/power-controller@5a8
+/arm-io/pmgr/power-devices/ATC1_CIO_USB 0x2928005b0 -> /soc/power-management@292800000/power-controller@5b0
+/arm-io/pmgr/power-devices/ATC2_CIO_PCIE 0x2928005b8 -> /soc/power-management@292800000/power-controller@5b8
+/arm-io/pmgr/power-devices/ATC2_CIO_USB 0x2928005c0 -> /soc/power-management@292800000/power-controller@5c0
+/arm-io/pmgr/power-devices/ATC3_CIO_PCIE 0x2928005c8 -> /soc/power-management@292800000/power-controller@5c8
+/arm-io/pmgr/power-devices/ATC3_CIO_USB 0x2928005d0 -> /soc/power-management@292800000/power-controller@5d0
+/arm-io/pmgr/power-devices/DISPEXT1_BE 0x2928005d8 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT1_GP0 0x2928005e0 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT1_GP1 0x2928005e8 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT1_GPL 0x2928005f0 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT1_PPP 0x2928005f8 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT2_BE 0x292800600 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT2_GP0 0x292800608 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT2_GP1 0x292800610 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT2_GPL 0x292800618 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT2_PPP 0x292800620 -> MISSING
+/arm-io/pmgr/power-devices/DISPEXT3_DP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT3_DSC - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0_ME1 0x292800638 -> /soc/power-management@292800000/power-controller@638
+/arm-io/pmgr/power-devices/DISPEXT0_DP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT0_DSC - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT1_DP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT1_DSC - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT2_DP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT2_DSC - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AP_TMM 0x292800670 -> /soc/power-management@292800000/power-controller@670
+/arm-io/pmgr/power-devices/DEBUG_GATED 0x2a0280058 -> /soc/power-management@2a0280000/power-controller@58
+/arm-io/pmgr/power-devices/NUB_SPMI_AHB_FAB 0x2a0280060 -> /soc/power-management@2a0280000/power-controller@60
+/arm-io/pmgr/power-devices/NUB_SPMI0 0x2a0280068 -> /soc/power-management@2a0280000/power-controller@68
+/arm-io/pmgr/power-devices/NUB_SPMI_A0 0x2a0280070 -> /soc/power-management@2a0280000/power-controller@70
+/arm-io/pmgr/power-devices/NUB_SPMI_A1 0x2a0280078 -> /soc/power-management@2a0280000/power-controller@78
+/arm-io/pmgr/power-devices/NUB_SPMI_A2 0x2a0280080 -> /soc/power-management@2a0280000/power-controller@80
+/arm-io/pmgr/power-devices/NUB_SPI0 - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/NUB_AON 0x2a0280090 -> /soc/power-management@2a0280000/power-controller@90
+/arm-io/pmgr/power-devices/NUB_GPIO 0x2a0280098 -> /soc/power-management@2a0280000/power-controller@98
+/arm-io/pmgr/power-devices/NUB_OCLA 0x2a02800a0 -> /soc/power-management@2a0280000/power-controller@a0
+/arm-io/pmgr/power-devices/ATC0_COMMON_DP 0x2a02800a8 -> /soc/power-management@2a0280000/power-controller@a8
+/arm-io/pmgr/power-devices/ATC1_COMMON_DP 0x2a02800b0 -> /soc/power-management@2a0280000/power-controller@b0
+/arm-io/pmgr/power-devices/ATC2_COMMON_DP 0x2a02800b8 -> /soc/power-management@2a0280000/power-controller@b8
+/arm-io/pmgr/power-devices/ATC3_COMMON_DP 0x2a02800c0 -> /soc/power-management@2a0280000/power-controller@c0
+/arm-io/pmgr/power-devices/NUB_SPMI1 0x2a02800c8 -> /soc/power-management@2a0280000/power-controller@c8
+/arm-io/pmgr/power-devices/ATC0_USB_AON 0x2a02800d0 -> /soc/power-management@2a0280000/power-controller@d0
+/arm-io/pmgr/power-devices/ATC1_USB_AON 0x2a02800d8 -> /soc/power-management@2a0280000/power-controller@d8
+/arm-io/pmgr/power-devices/ATC2_USB_AON 0x2a02800e0 -> /soc/power-management@2a0280000/power-controller@e0
+/arm-io/pmgr/power-devices/ATC3_USB_AON 0x2a02800e8 -> /soc/power-management@2a0280000/power-controller@e8
+/arm-io/pmgr/power-devices/NUB_SPMI2 0x2a02800f0 -> /soc/power-management@2a0280000/power-controller@f0
+/arm-io/pmgr/power-devices/NUB_SPMI3 0x2a02800f8 -> /soc/power-management@2a0280000/power-controller@f8
+/arm-io/pmgr/power-devices/NUB_SPMI4 0x2a0280100 -> /soc/power-management@2a0280000/power-controller@100
+/arm-io/pmgr/power-devices/NUB_SPMI5 0x2a0280108 -> /soc/power-management@2a0280000/power-controller@108
+/arm-io/pmgr/power-devices/NUB_FABRIC 0x2a0280110 -> /soc/power-management@2a0280000/power-controller@110
+/arm-io/pmgr/power-devices/NUB_SRAM 0x2a0280120 -> /soc/power-management@2a0280000/power-controller@120
+/arm-io/pmgr/power-devices/DEBUG_SWITCH 0x2a0280130 -> /soc/power-management@2a0280000/power-controller@130
+/arm-io/pmgr/power-devices/ATC0_USB 0x2a0280140 -> /soc/power-management@2a0280000/power-controller@140
+/arm-io/pmgr/power-devices/ATC1_USB 0x2a0280148 -> /soc/power-management@2a0280000/power-controller@148
+/arm-io/pmgr/power-devices/ATC2_USB 0x2a0280150 -> /soc/power-management@2a0280000/power-controller@150
+/arm-io/pmgr/power-devices/ATC3_USB 0x2a0280158 -> /soc/power-management@2a0280000/power-controller@158
+/arm-io/pmgr/power-devices/MTP_FABRIC 0x2a0282000 -> MISSING
+/arm-io/pmgr/power-devices/MTP_GPIO 0x2a0282008 -> MISSING
+/arm-io/pmgr/power-devices/MTP_BASE 0x2a0282010 -> MISSING
+/arm-io/pmgr/power-devices/MTP_PERIPH 0x2a0282018 -> MISSING
+/arm-io/pmgr/power-devices/MTP_UART0 0x2a0282020 -> MISSING
+/arm-io/pmgr/power-devices/MTP_CPU 0x2a0282028 -> MISSING
+/arm-io/pmgr/power-devices/MTP_SCM_FABRIC 0x2a0282030 -> MISSING
+/arm-io/pmgr/power-devices/MTP_SPI0 0x2a0282038 -> MISSING
+/arm-io/pmgr/power-devices/MTP_I2CM0 0x2a0282040 -> MISSING
+/arm-io/pmgr/power-devices/MTP_SRAM 0x2a0282048 -> MISSING
+/arm-io/pmgr/power-devices/MTP_DMA 0x2a0282050 -> MISSING
+/arm-io/pmgr/power-devices/AOP_FILTER 0x2a0284000 -> MISSING
+/arm-io/pmgr/power-devices/AOP_GPIO 0x2a0284008 -> MISSING
+/arm-io/pmgr/power-devices/AOP_BASE 0x2a0284010 -> MISSING
+/arm-io/pmgr/power-devices/AOP_FR 0x2a0284018 -> MISSING
+/arm-io/pmgr/power-devices/AOP_LEAP_CLK 0x2a0284020 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SHIM 0x2a0284028 -> MISSING
+/arm-io/pmgr/power-devices/AOP_ADMA0 0x2a0284030 -> MISSING
+/arm-io/pmgr/power-devices/AOP_PIODMA 0x2a0284038 -> MISSING
+/arm-io/pmgr/power-devices/AOP_I2CM0 0x2a0284040 -> MISSING
+/arm-io/pmgr/power-devices/AOP_I2CM1 0x2a0284048 -> MISSING
+/arm-io/pmgr/power-devices/AOP_I2CM2 0x2a0284050 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SCM 0x2a0284058 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SPI0 0x2a0284060 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SPI1 0x2a0284068 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SPMI0 0x2a0284070 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SPMI1 0x2a0284078 -> MISSING
+/arm-io/pmgr/power-devices/AOP_CPU 0x2a0284080 -> MISSING
+/arm-io/pmgr/power-devices/AOP_LEAP 0x2a0284088 -> MISSING
+/arm-io/pmgr/power-devices/AOP_AUDIO_SHIM 0x2a0284090 -> MISSING
+/arm-io/pmgr/power-devices/AOP_AUDIO_ADMA0 0x2a0284098 -> MISSING
+/arm-io/pmgr/power-devices/AOP_UART0 0x2a02840a0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_UART1 0x2a02840a8 -> MISSING
+/arm-io/pmgr/power-devices/AOP_UART2 0x2a02840b0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_MCA0 0x2a02840b8 -> MISSING
+/arm-io/pmgr/power-devices/AOP_MCA1 0x2a02840c0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_MCA2 0x2a02840c8 -> MISSING
+/arm-io/pmgr/power-devices/AOP_MCA3 0x2a02840d0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_PDMC0 0x2a02840d8 -> MISSING
+/arm-io/pmgr/power-devices/AOP_SRAM 0x2a02840e0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_PDM0_REF 0x2a02840f0 -> MISSING
+/arm-io/pmgr/power-devices/AOP_PDM1_REF 0x2a02840f8 -> MISSING
+/arm-io/pmgr/power-devices/SMC_FABRIC 0x2a0288010 -> MISSING
+/arm-io/pmgr/power-devices/SMC_GPIO 0x2a0288018 -> MISSING
+/arm-io/pmgr/power-devices/SMC_AON 0x2a0288020 -> MISSING
+/arm-io/pmgr/power-devices/SMC_UART0 0x2a0288028 -> MISSING
+/arm-io/pmgr/power-devices/SMC_UART1 0x2a0288030 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM0 0x2a0288038 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM1 0x2a0288040 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM2 0x2a0288048 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM3 0x2a0288050 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM4 0x2a0288058 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM5 0x2a0288060 -> MISSING
+/arm-io/pmgr/power-devices/SMC_I2CM6 0x2a0288068 -> MISSING
+/arm-io/pmgr/power-devices/SMC_FPWM0 0x2a0288070 -> MISSING
+/arm-io/pmgr/power-devices/SMC_FPWM1 0x2a0288078 -> MISSING
+/arm-io/pmgr/power-devices/SMC_FPWM2 0x2a0288080 -> MISSING
+/arm-io/pmgr/power-devices/SMC_FPWM3 0x2a0288088 -> MISSING
+/arm-io/pmgr/power-devices/SMC_PTD 0x2a0288090 -> MISSING
+/arm-io/pmgr/power-devices/SMC_CPU 0x2a0288098 -> MISSING
+/arm-io/pmgr/power-devices/ISPSENS0 0x292280100 -> /soc/power-management@292280000/power-controller@100
+/arm-io/pmgr/power-devices/APCIE_GP 0x292280108 -> /soc/power-management@292280000/power-controller@108
+/arm-io/pmgr/power-devices/APCIE_GE 0x292280110 -> /soc/power-management@292280000/power-controller@110
+/arm-io/pmgr/power-devices/APCIE_ST 0x292280118 -> /soc/power-management@292280000/power-controller@118
+/arm-io/pmgr/power-devices/AFNC3_IOA 0x292280120 -> /soc/power-management@292280000/power-controller@120
+/arm-io/pmgr/power-devices/AFNC3_LS 0x292280128 -> /soc/power-management@292280000/power-controller@128
+/arm-io/pmgr/power-devices/AFNC3_LW0 0x292280138 -> /soc/power-management@292280000/power-controller@138
+/arm-io/pmgr/power-devices/AFNC3_LW1 0x292280148 -> /soc/power-management@292280000/power-controller@148
+/arm-io/pmgr/power-devices/APCIE_SYS_GP 0x292280158 -> /soc/power-management@292280000/power-controller@158
+/arm-io/pmgr/power-devices/AFNC4_IOA 0x292280168 -> /soc/power-management@292280000/power-controller@168
+/arm-io/pmgr/power-devices/AFNC4_LS 0x292280178 -> /soc/power-management@292280000/power-controller@178
+/arm-io/pmgr/power-devices/AFNC4_LW0 0x292280188 -> /soc/power-management@292280000/power-controller@188
+/arm-io/pmgr/power-devices/AFNC5_IOA 0x292280198 -> /soc/power-management@292280000/power-controller@198
+/arm-io/pmgr/power-devices/AFNC5_LS 0x2922801a8 -> /soc/power-management@292280000/power-controller@1a8
+/arm-io/pmgr/power-devices/AFNC5_LW0 0x2922801b8 -> /soc/power-management@292280000/power-controller@1b8
+/arm-io/pmgr/power-devices/AFNC6_IOA 0x2922801c8 -> /soc/power-management@292280000/power-controller@1c8
+/arm-io/pmgr/power-devices/AFNC6_LS 0x2922801d8 -> /soc/power-management@292280000/power-controller@1d8
+/arm-io/pmgr/power-devices/AFNC6_LW0 0x2922801e8 -> /soc/power-management@292280000/power-controller@1e8
+/arm-io/pmgr/power-devices/SIO 0x2922801f8 -> /soc/power-management@292280000/power-controller@1f8
+/arm-io/pmgr/power-devices/DISP_SYS 0x292280200 -> /soc/power-management@292280000/power-controller@200
+/arm-io/pmgr/power-devices/ISP_SYS 0x292280208 -> /soc/power-management@292280000/power-controller@208
+/arm-io/pmgr/power-devices/SIO_CPU 0x292280210 -> /soc/power-management@292280000/power-controller@210
+/arm-io/pmgr/power-devices/FPWM0 0x292280218 -> /soc/power-management@292280000/power-controller@218
+/arm-io/pmgr/power-devices/FPWM1 0x292280220 -> /soc/power-management@292280000/power-controller@220
+/arm-io/pmgr/power-devices/FPWM2 0x292280228 -> /soc/power-management@292280000/power-controller@228
+/arm-io/pmgr/power-devices/I2C0 0x292280230 -> /soc/power-management@292280000/power-controller@230
+/arm-io/pmgr/power-devices/I2C1 0x292280238 -> /soc/power-management@292280000/power-controller@238
+/arm-io/pmgr/power-devices/I2C2 0x292280240 -> /soc/power-management@292280000/power-controller@240
+/arm-io/pmgr/power-devices/I2C3 0x292280248 -> /soc/power-management@292280000/power-controller@248
+/arm-io/pmgr/power-devices/I2C4 0x292280250 -> /soc/power-management@292280000/power-controller@250
+/arm-io/pmgr/power-devices/I2C5 0x292280258 -> /soc/power-management@292280000/power-controller@258
+/arm-io/pmgr/power-devices/I2C6 0x292280260 -> /soc/power-management@292280000/power-controller@260
+/arm-io/pmgr/power-devices/I2C7 0x292280268 -> /soc/power-management@292280000/power-controller@268
+/arm-io/pmgr/power-devices/I2C8 0x292280270 -> /soc/power-management@292280000/power-controller@270
+/arm-io/pmgr/power-devices/SPI_P 0x292280278 -> /soc/power-management@292280000/power-controller@278
+/arm-io/pmgr/power-devices/UART_P 0x292280280 -> /soc/power-management@292280000/power-controller@280
+/arm-io/pmgr/power-devices/AUDIO_P 0x292280288 -> /soc/power-management@292280000/power-controller@288
+/arm-io/pmgr/power-devices/AES 0x292280290 -> /soc/power-management@292280000/power-controller@290
+/arm-io/pmgr/power-devices/DISP_FE 0x292280298 -> /soc/power-management@292280000/power-controller@298
+/arm-io/pmgr/power-devices/DISP_CPU 0x2922802a0 -> /soc/power-management@292280000/power-controller@2a0
+/arm-io/pmgr/power-devices/SPI0 0x2922802a8 -> /soc/power-management@292280000/power-controller@2a8
+/arm-io/pmgr/power-devices/SPI1 0x2922802b0 -> /soc/power-management@292280000/power-controller@2b0
+/arm-io/pmgr/power-devices/SPI2 0x2922802b8 -> /soc/power-management@292280000/power-controller@2b8
+/arm-io/pmgr/power-devices/SPI3 0x2922802c0 -> /soc/power-management@292280000/power-controller@2c0
+/arm-io/pmgr/power-devices/SPI4 0x2922802c8 -> /soc/power-management@292280000/power-controller@2c8
+/arm-io/pmgr/power-devices/SPI5 0x2922802d0 -> /soc/power-management@292280000/power-controller@2d0
+/arm-io/pmgr/power-devices/QSPI 0x2922802d8 -> /soc/power-management@292280000/power-controller@2d8
+/arm-io/pmgr/power-devices/UART_N 0x2922802e0 -> /soc/power-management@292280000/power-controller@2e0
+/arm-io/pmgr/power-devices/UART0 0x2922802e8 -> /soc/power-management@292280000/power-controller@2e8
+/arm-io/pmgr/power-devices/UART1 0x2922802f0 -> /soc/power-management@292280000/power-controller@2f0
+/arm-io/pmgr/power-devices/UART2 0x2922802f8 -> /soc/power-management@292280000/power-controller@2f8
+/arm-io/pmgr/power-devices/UART3 0x292280300 -> /soc/power-management@292280000/power-controller@300
+/arm-io/pmgr/power-devices/UART4 0x292280308 -> /soc/power-management@292280000/power-controller@308
+/arm-io/pmgr/power-devices/UART5 0x292280310 -> /soc/power-management@292280000/power-controller@310
+/arm-io/pmgr/power-devices/UART6 0x292280318 -> /soc/power-management@292280000/power-controller@318
+/arm-io/pmgr/power-devices/SIO_ADMA 0x292280320 -> /soc/power-management@292280000/power-controller@320
+/arm-io/pmgr/power-devices/DPA0 0x292280328 -> /soc/power-management@292280000/power-controller@328
+/arm-io/pmgr/power-devices/DPA1 0x292280330 -> /soc/power-management@292280000/power-controller@330
+/arm-io/pmgr/power-devices/DPA2 0x292280338 -> /soc/power-management@292280000/power-controller@338
+/arm-io/pmgr/power-devices/DPA3 0x292280340 -> /soc/power-management@292280000/power-controller@340
+/arm-io/pmgr/power-devices/DPA4 0x292280348 -> /soc/power-management@292280000/power-controller@348
+/arm-io/pmgr/power-devices/AMCC1 0x292280350 -> /soc/power-management@292280000/power-controller@350
+/arm-io/pmgr/power-devices/AMCC3 0x292280360 -> /soc/power-management@292280000/power-controller@360
+/arm-io/pmgr/power-devices/AMCC5 0x292280370 -> /soc/power-management@292280000/power-controller@370
+/arm-io/pmgr/power-devices/AMCC7 0x292280380 -> /soc/power-management@292280000/power-controller@380
+/arm-io/pmgr/power-devices/DCS_04 0x292280390 -> /soc/power-management@292280000/power-controller@390
+/arm-io/pmgr/power-devices/DCS_05 0x2922803a0 -> /soc/power-management@292280000/power-controller@3a0
+/arm-io/pmgr/power-devices/DCS_06 0x2922803b0 -> /soc/power-management@292280000/power-controller@3b0
+/arm-io/pmgr/power-devices/DCS_07 0x2922803c0 -> /soc/power-management@292280000/power-controller@3c0
+/arm-io/pmgr/power-devices/DCS_12 0x2922803d0 -> /soc/power-management@292280000/power-controller@3d0
+/arm-io/pmgr/power-devices/DCS_13 0x2922803e0 -> /soc/power-management@292280000/power-controller@3e0
+/arm-io/pmgr/power-devices/DCS_14 0x2922803f0 -> /soc/power-management@292280000/power-controller@3f0
+/arm-io/pmgr/power-devices/DCS_15 0x292280400 -> /soc/power-management@292280000/power-controller@400
+/arm-io/pmgr/power-devices/DCS_20 0x292280410 -> /soc/power-management@292280000/power-controller@410
+/arm-io/pmgr/power-devices/DCS_21 0x292280420 -> /soc/power-management@292280000/power-controller@420
+/arm-io/pmgr/power-devices/DCS_22 0x292280430 -> /soc/power-management@292280000/power-controller@430
+/arm-io/pmgr/power-devices/DCS_23 0x292280440 -> /soc/power-management@292280000/power-controller@440
+/arm-io/pmgr/power-devices/DCS_28 0x292280450 -> /soc/power-management@292280000/power-controller@450
+/arm-io/pmgr/power-devices/DCS_29 0x292280460 -> /soc/power-management@292280000/power-controller@460
+/arm-io/pmgr/power-devices/DCS_30 0x292280470 -> /soc/power-management@292280000/power-controller@470
+/arm-io/pmgr/power-devices/DCS_31 0x292280480 -> /soc/power-management@292280000/power-controller@480
+/arm-io/pmgr/power-devices/DPTX_PHY - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISP_BE 0x292280498 -> MISSING
+/arm-io/pmgr/power-devices/DISP_SPI 0x2922804a0 -> MISSING
+/arm-io/pmgr/power-devices/DISP_SPMI 0x2922804a8 -> MISSING
+/arm-io/pmgr/power-devices/DISP_GP0 0x2922804b0 -> MISSING
+/arm-io/pmgr/power-devices/DISP_GP1 0x2922804b8 -> MISSING
+/arm-io/pmgr/power-devices/DISP_GPL 0x2922804c0 -> MISSING
+/arm-io/pmgr/power-devices/DISP_CMB 0x2922804c8 -> MISSING
+/arm-io/pmgr/power-devices/DISP_PPP 0x2922804d0 -> MISSING
+/arm-io/pmgr/power-devices/DISP_BRC 0x2922804d8 -> MISSING
+/arm-io/pmgr/power-devices/DISP_BLC 0x2922804e0 -> MISSING
+/arm-io/pmgr/power-devices/MCA0 0x2922804e8 -> /soc/power-management@292280000/power-controller@4e8
+/arm-io/pmgr/power-devices/MCA1 0x2922804f0 -> /soc/power-management@292280000/power-controller@4f0
+/arm-io/pmgr/power-devices/MCA2 0x2922804f8 -> /soc/power-management@292280000/power-controller@4f8
+/arm-io/pmgr/power-devices/MCA3 0x292280500 -> /soc/power-management@292280000/power-controller@500
+/arm-io/pmgr/power-devices/MSR1 0x292280508 -> /soc/power-management@292280000/power-controller@508
+/arm-io/pmgr/power-devices/VENC1_SYS 0x292280510 -> /soc/power-management@292280000/power-controller@510
+/arm-io/pmgr/power-devices/MSR0 0x292280518 -> /soc/power-management@292280000/power-controller@518
+/arm-io/pmgr/power-devices/ANE_SYS 0x292280520 -> /soc/power-management@292280000/power-controller@520
+/arm-io/pmgr/power-devices/DP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR1_ASE_CORE 0x292280538 -> /soc/power-management@292280000/power-controller@538
+/arm-io/pmgr/power-devices/APCIE_SYS_GE 0x292280540 -> /soc/power-management@292280000/power-controller@540
+/arm-io/pmgr/power-devices/ANS 0x292280550 -> /soc/power-management@292280000/power-controller@550
+/arm-io/pmgr/power-devices/APCIE_SYS_ST 0x292280560 -> /soc/power-management@292280000/power-controller@560
+/arm-io/pmgr/power-devices/APCIE_SYS_ST1 0x292280570 -> /soc/power-management@292280000/power-controller@570
+/arm-io/pmgr/power-devices/APCIE_PHY_SW 0x292280580 -> /soc/power-management@292280000/power-controller@580
+/arm-io/pmgr/power-devices/MSR0_ASE_CORE 0x292280590 -> /soc/power-management@292280000/power-controller@590
+/arm-io/pmgr/power-devices/ANE_MPM 0x2922805a0 -> /soc/power-management@292280000/power-controller@5a0
+/arm-io/pmgr/power-devices/ANE_CPU 0x2922805a8 -> /soc/power-management@292280000/power-controller@5a8
+/arm-io/pmgr/power-devices/ANE_TD 0x2922805b8 -> /soc/power-management@292280000/power-controller@5b8
+/arm-io/pmgr/power-devices/ANE_BASE 0x2922805c0 -> /soc/power-management@292280000/power-controller@5c0
+/arm-io/pmgr/power-devices/SEP 0x292280c00 -> /soc/power-management@292280000/power-controller@c00
+/arm-io/pmgr/power-devices/ISP_CPU 0x292284008 -> /soc/power-management@292280000/power-controller@4008
+/arm-io/pmgr/power-devices/ISP_FE 0x292284030 -> /soc/power-management@292280000/power-controller@4030
+/arm-io/pmgr/power-devices/DPRX 0x292284038 -> /soc/power-management@292280000/power-controller@4038
+/arm-io/pmgr/power-devices/ISP_SECURE 0x292284040 -> /soc/power-management@292280000/power-controller@4040
+/arm-io/pmgr/power-devices/ISP_BE 0x292284048 -> /soc/power-management@292280000/power-controller@4048
+/arm-io/pmgr/power-devices/ISP_CLR 0x292284050 -> /soc/power-management@292280000/power-controller@4050
+/arm-io/pmgr/power-devices/VENC1_DMA 0x292288000 -> /soc/power-management@292280000/power-controller@8000
+/arm-io/pmgr/power-devices/VENC1_PIPE4 0x292288008 -> /soc/power-management@292280000/power-controller@8008
+/arm-io/pmgr/power-devices/VENC1_PIPE5 0x292288010 -> /soc/power-management@292280000/power-controller@8010
+/arm-io/pmgr/power-devices/VENC1_ME0 0x292288018 -> /soc/power-management@292280000/power-controller@8018
+/arm-io/pmgr/power-devices/VENC1_ME1 0x292288020 -> /soc/power-management@292280000/power-controller@8020
+/arm-io/pmgr/power-devices/GPX 0x408e80000 -> /soc/power-management@408e80000/power-controller@0
+/arm-io/pmgr/power-devices/AFR 0x408e80100 -> /soc/power-management@408e80000/power-controller@100
+/arm-io/pmgr/power-devices/GFX 0x408e80110 -> /soc/power-management@408e80000/power-controller@110
+/arm-io/pmgr/power-devices/ECPM_NRG - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PCPM0_NRG - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PCPM1_NRG - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC0-USB-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SIO-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SIO-DART-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC1-USB-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC0-USB-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC1-USB-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC2-USB-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC3-USB-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/APCIE-SYS-GX-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/APCIE-SYS-STX-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/GFX-SGX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/GFX-ASC - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/GFX-BUSY - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ANE-SYS-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ANE-SYS-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-SYS-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-FAST - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-MEM-FAST - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-SYS-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AVD-SYS-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AVD-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AVD-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AVD-SOC-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG0-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG0-FAB-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG0-FAB-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG0-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG1-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG1-FAB-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG1-FAB-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/JPG1-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR0-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR0-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR0-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR0-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ISP-SYS-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ISP-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ISP-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ISP-SYS-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISP-MIE-DPB - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISP-FB-ACTIVE - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISP-CARVE-OUT - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISP-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT0-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT1-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT2-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT3-CPU-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/CIO0-RECONFIG-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/CIO1-RECONFIG-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/CIO2-RECONFIG-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/CIO3-RECONFIG-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AUSB0-AONPCIE-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AUSB1-AONPCIE-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AUSB2-AONPCIE-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AUSB3-AONPCIE-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/AUDIO-P-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SCODEC-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SCODEC-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SCODEC-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/SCODEC-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-SYS-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-FAST - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-MEM-FAST - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-SYS-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR1-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR1-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR1-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/MSR1-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PRORES-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PRORES-SOC-VNOM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PRORES-SOC-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PRORES-DART - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/GFX-ERR-HNDLR-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/EACC0_0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/EACC0_1_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/EACC0_2_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/EACC0_3_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_1_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_2_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_3_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_4_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC0_5_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_1_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_2_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_3_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_4_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PACC1_5_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ECPM0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PCPM0_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/PCPM1_SRAM - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/DISPEXT-RAIL-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC0_PHYMXWRAP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC1_PHYMXWRAP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC2_PHYMXWRAP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC3_PHYMXWRAP - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC0-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC1-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC2-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/ATC3-USB-AON-V - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC0-FAB-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-devices/VENC1-FAB-VMAX - -> WAIVED: Virtual PMGR vote; no independent power-state register.
+/arm-io/pmgr/power-domains - -> WAIVED: ADT power-domain collection container; individual domains require review.
+/arm-io/pmgr/power-domains/AFNC3 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC4 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC5 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC6 - -> MISSING
+/arm-io/pmgr/power-domains/AMCC1 - -> /soc/power-management@292280000/power-controller@350
+/arm-io/pmgr/power-domains/AMCC3 - -> /soc/power-management@292280000/power-controller@360
+/arm-io/pmgr/power-domains/AMCC5 - -> /soc/power-management@292280000/power-controller@370
+/arm-io/pmgr/power-domains/AMCC7 - -> /soc/power-management@292280000/power-controller@380
+/arm-io/pmgr/power-domains/DCS_04_05 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_06_07 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_12_13 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_14_15 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_20_21 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_22_23 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_28_29 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_30_31 - -> MISSING
+/arm-io/pmgr/power-domains/DISP_CPU - -> /soc/power-management@292280000/power-controller@2a0
+/arm-io/pmgr/power-domains/DISP_GP0 - -> MISSING
+/arm-io/pmgr/power-domains/DISP_GP1 - -> MISSING
+/arm-io/pmgr/power-domains/DISP_GPL - -> MISSING
+/arm-io/pmgr/power-domains/DISP_CMB - -> MISSING
+/arm-io/pmgr/power-domains/DISP_PPP - -> MISSING
+/arm-io/pmgr/power-domains/DISP_BRC - -> MISSING
+/arm-io/pmgr/power-domains/DISP_BLC - -> MISSING
+/arm-io/pmgr/power-domains/SEP - -> /soc/power-management@292280000/power-controller@c00
+/arm-io/pmgr/power-domains/ANS - -> /soc/power-management@292280000/power-controller@550
+/arm-io/pmgr/power-domains/PCIESYS_ST - -> MISSING
+/arm-io/pmgr/power-domains/PCIESYS_GP - -> MISSING
+/arm-io/pmgr/power-domains/PCIESYS_GE - -> MISSING
+/arm-io/pmgr/power-domains/ANE_SYS - -> /soc/power-management@292280000/power-controller@520
+/arm-io/pmgr/power-domains/ANE_CPU - -> /soc/power-management@292280000/power-controller@5a8
+/arm-io/pmgr/power-domains/AMCC0 - -> /soc/power-management@292800000/power-controller@180
+/arm-io/pmgr/power-domains/AMCC2 - -> /soc/power-management@292800000/power-controller@190
+/arm-io/pmgr/power-domains/AMCC4 - -> /soc/power-management@292800000/power-controller@1a0
+/arm-io/pmgr/power-domains/AMCC6 - -> /soc/power-management@292800000/power-controller@1b0
+/arm-io/pmgr/power-domains/DCS_00_01 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_02_03 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_08_09 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_10_11 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_16_17 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_18_19 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_24_25 - -> MISSING
+/arm-io/pmgr/power-domains/DCS_26_27 - -> MISSING
+/arm-io/pmgr/power-domains/AFI_AFC - -> MISSING
+/arm-io/pmgr/power-domains/D2D_AFR - -> MISSING
+/arm-io/pmgr/power-domains/AFNC1 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC0 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC2 - -> MISSING
+/arm-io/pmgr/power-domains/AFNC7 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT0_CPU - -> /soc/power-management@292800000/power-controller@4a8
+/arm-io/pmgr/power-domains/DISPEXT0_GP0 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT0_GP1 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT0_GPL - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT0_PPP - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT1_CPU - -> /soc/power-management@292800000/power-controller@4f8
+/arm-io/pmgr/power-domains/DISPEXT1_GP0 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT1_GP1 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT1_GPL - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT1_PPP - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT2_CPU - -> /soc/power-management@292800000/power-controller@508
+/arm-io/pmgr/power-domains/DISPEXT2_GP0 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT2_GP1 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT2_GPL - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT2_PPP - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT3_CPU - -> /soc/power-management@292800000/power-controller@488
+/arm-io/pmgr/power-domains/DISPEXT3_GP0 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT3_GP1 - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT3_GPL - -> MISSING
+/arm-io/pmgr/power-domains/DISPEXT3_PPP - -> MISSING
+/arm-io/pmgr/power-domains/PMP - -> /soc/power-management@292800000/power-controller@550
+/arm-io/pmgr/power-domains/PMS_SRAM - -> /soc/power-management@292800000/power-controller@560
+/arm-io/pmgr/power-domains/NUB_FAB - -> MISSING
+/arm-io/pmgr/power-domains/NUB_SRAM - -> /soc/power-management@2a0280000/power-controller@120
+/arm-io/pmgr/power-domains/DBG_SWTCH - -> MISSING
+/arm-io/pmgr/power-domains/AOP_CPU - -> MISSING
+/arm-io/pmgr/power-domains/AOP_FLTR - -> MISSING
+/arm-io/pmgr/power-domains/SMC_CPU - -> MISSING
+/arm-io/pmgr/power-domains/SMC_FAB - -> MISSING
+/arm-io/pmgr/power-domains/MTP_FAB - -> MISSING
+/arm-io/pmgr/power-domains/MTP_CPU - -> MISSING
+/arm-io/pmgr/power-domains/GPX - -> /soc/power-management@408e80000/power-controller@0
+/arm-io/pmgr/power-domains/GFX - -> /soc/power-management@408e80000/power-controller@110
+/arm-io/pmgr/power-domains/AFR - -> /soc/power-management@408e80000/power-controller@100
+/arm-io/event-log-handler 0x292800000 -> /soc/event-log@292800000
+/arm-io/nco 0x29003c000 -> /soc/clock-controller@29003c000
+/arm-io/sio 0x391c00000 -> /soc/dma-controller@391c00000
+/arm-io/sio/iop-sio-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-sio 0x391004000 -> /soc/iommu@391004000
+/arm-io/dart-sio/mapper-sio - -> /soc/iommu@391004000
+/arm-io/dart-sio/mapper-aes - -> /soc/iommu@391004000
+/arm-io/dart-sio/mapper-admac - -> /soc/iommu@391004000
+/arm-io/pmp0 0x290c00000 -> /soc/dcp@386c00000
+/arm-io/pmp0/iop-pmp0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-pmp0 0x290300000 -> /soc/iommu@290300000
+/arm-io/dart-pmp0/mapper-pmp0 - -> /soc/iommu@290300000
+/arm-io/dart-pmp0/mapper-pmp-ptd-fwd - -> /soc/iommu@290300000
+/arm-io/sep 0x38a400000 -> /soc/sep@38a400000
+/arm-io/sep/iop-sep-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-sep 0x388ac0000 -> /soc/iommu@388ac0000
+/arm-io/dart-sep/mapper-sep - -> /soc/iommu@388ac0000
+/arm-io/ans 0x349400000 -> /soc/nvme@34dcc0000
+/arm-io/ans/iop-ans-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/ans/ans-pcie - -> MISSING
+/arm-io/sart-ans 0x34dc50000 -> /soc/sart@34dc50000
+/arm-io/smc 0x2a4400000 -> /soc/smc@2a4400000
+/arm-io/smc/iop-smc-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/aon-ptd 0x2a4dc0000 -> /soc/interrupt-controller@2a4dc0000
+/arm-io/pmgrtools - -> MISSING
+/arm-io/rsm 0x2a0325000 -> /soc/rsm@2a0325000
+/arm-io/dart-rsm 0x2a033c000 -> /soc/iommu@2a033c000
+/arm-io/dart-rsm/mapper-rsm - -> /soc/iommu@2a033c000
+/arm-io/uart0 0x391200000 -> /soc/serial@391200000
+/arm-io/uart0/debug-console - -> MISSING
+/arm-io/dockchannel-uart 0x2a0528000 -> MISSING
+/arm-io/qspi 0x391118000 -> /soc/spi@391118000
+/arm-io/qspi/spinor /arm-io/qspi@0x0 -> /soc/spi@391118000/flash@0
+/arm-io/dp2hdmi-gpio0 - -> MISSING
+/arm-io/admac-sio 0x393200000 -> /soc/dma-controller@393200000
+/arm-io/atc-phy0 0x702a90000 -> /soc/phy@703000000
+/arm-io/dart-usb0 0x702f00000 -> /soc/iommu@702f00000
+/arm-io/dart-usb0/mapper-usb0 - -> /soc/iommu@702f00000
+/arm-io/usb-drd0 0x702280000 -> /soc/usb@702280000
+/arm-io/usb-drd0/usb-drd0-port-hs - -> MISSING
+/arm-io/usb-drd0/usb-drd0-port-ss - -> MISSING
+/arm-io/usb-otg0 0x702100000 -> /soc/usb@702100000
+/arm-io/atc-phy1 0xb02a90000 -> /soc/phy@b03000000
+/arm-io/dart-usb1 0xb02f00000 -> /soc/iommu@b02f00000
+/arm-io/dart-usb1/mapper-usb1 - -> /soc/iommu@b02f00000
+/arm-io/usb-drd1 0xb02280000 -> /soc/usb@b02280000
+/arm-io/usb-drd1/usb-drd1-port-hs - -> MISSING
+/arm-io/usb-drd1/usb-drd1-port-ss - -> MISSING
+/arm-io/atc-phy2 0xf02a90000 -> /soc/phy@f03000000
+/arm-io/dart-usb2 0xf02f00000 -> /soc/iommu@f02f00000
+/arm-io/dart-usb2/mapper-usb2 - -> /soc/iommu@f02f00000
+/arm-io/usb-drd2 0xf02280000 -> /soc/usb@f02280000
+/arm-io/usb-drd2/usb-drd2-port-hs - -> MISSING
+/arm-io/usb-drd2/usb-drd2-port-ss - -> MISSING
+/arm-io/atc-phy3 0x1302a90000 -> /soc/phy@1303000000
+/arm-io/nub-spmi0 0x2a1014000 -> /soc/spmi@2a1014000
+/arm-io/nub-spmi0/spmi-chapelL1-b /arm-io/nub-spmi0@0xb -> /soc/spmi@2a1014000/pmic@b
+/arm-io/nub-spmi0/btm /arm-io/nub-spmi0@0xb -> /soc/spmi@2a1014000/pmic@b
+/arm-io/nub-spmi1 0x2a1054000 -> /soc/spmi@2a1054000
+/arm-io/nub-spmi1/spmi-chapelF1-b /arm-io/nub-spmi1@0xb -> /soc/spmi@2a1054000/pmic@b
+/arm-io/nub-spmi1/spmi-spitfireE1-9 /arm-io/nub-spmi1@0x9 -> /soc/spmi@2a1054000/pmic@9
+/arm-io/nub-spmi2 0x2a1094000 -> /soc/spmi@2a1094000
+/arm-io/nub-spmi2/spmi-sebringC1-a /arm-io/nub-spmi2@0xa -> /soc/spmi@2a1094000/pmic@a
+/arm-io/nub-spmi2/spmi-sebringC4-b /arm-io/nub-spmi2@0xb -> /soc/spmi@2a1094000/pmic@b
+/arm-io/nub-spmi3 0x2a10d4000 -> /soc/spmi@2a10d4000
+/arm-io/nub-spmi3/spmi-sebringC2-a /arm-io/nub-spmi3@0xa -> /soc/spmi@2a10d4000/pmic@a
+/arm-io/nub-spmi3/spmi-sebringC3-b /arm-io/nub-spmi3@0xb -> /soc/spmi@2a10d4000/pmic@b
+/arm-io/nub-spmi4 0x2a1114000 -> /soc/spmi@2a1114000
+/arm-io/nub-spmi4/spmi-sebringC0-b /arm-io/nub-spmi4@0xb -> /soc/spmi@2a1114000/pmic@b
+/arm-io/nub-spmi-a0 0x2a1188000 -> /soc/spmi@2a1188000
+/arm-io/nub-spmi-a0/hpm0 /arm-io/nub-spmi-a0@0xc -> /soc/spmi@2a1188000/usb-pd@c
+/arm-io/nub-spmi-a0/hpm1 /arm-io/nub-spmi-a0@0xa -> /soc/spmi@2a1188000/usb-pd@a
+/arm-io/nub-spmi-a0/hpm5 /arm-io/nub-spmi-a0@0x6 -> /soc/spmi@2a1188000/usb-pd@6
+/arm-io/nub-spmi-a1 0x2a1198000 -> /soc/spmi@2a1198000
+/arm-io/nub-spmi-a1/hpm2 /arm-io/nub-spmi-a1@0x8 -> /soc/spmi@2a1198000/usb-pd@8
+/arm-io/nub-spmi-a2 0x2a11a8000 -> /soc/spmi@2a11a8000
+/arm-io/aop-spmi0 0x2a8894000 -> /soc/spmi@2a8894000
+/arm-io/aop-spmi0/spmi-wifibt /arm-io/aop-spmi0@0xe -> MISSING
+/arm-io/aop-spmi1 0x2a88d4000 -> /soc/spmi@2a88d4000
+/arm-io/aop-spmi1/stockholm-spmi /arm-io/aop-spmi1@0x8 -> MISSING
+/arm-io/aop-spmi1/stockholm-spmi-p1 /arm-io/aop-spmi1@0x8 -> MISSING
+/arm-io/aop-spmi1/stockholm-spmi-juno /arm-io/aop-spmi1@0x9 -> /soc/spmi@2a88d4000/nfc@9
+/arm-io/disp0 0x384000000 -> /soc/dcp@386c00000
+/arm-io/dart-disp0 0x385304000 -> /soc/iommu@385304000
+/arm-io/dart-disp0/mapper-disp0 - -> /soc/iommu@385304000
+/arm-io/dart-disp0/mapper-disp0-piodma - -> /soc/iommu@385304000
+/arm-io/dcp0-expert - -> MISSING
+/arm-io/dcp 0x386c00000 -> /soc/dcp@386c00000
+/arm-io/dcp/iop-dcp-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-dcp 0x38530c000 -> /soc/iommu@38530c000
+/arm-io/dart-dcp/mapper-dcp - -> /soc/iommu@38530c000
+/arm-io/dcp0-sac-controller - -> MISSING
+/arm-io/dp-audio0 - -> MISSING
+/arm-io/scaler0 0x407000000 -> /soc/scaler@407000000
+/arm-io/dart-scaler0 0x407200000 -> /soc/iommu@407200000
+/arm-io/dart-scaler0/mapper-scaler0 - -> /soc/iommu@407200000
+/arm-io/dart-scaler0/mapper-scaler-piodma0 - -> /soc/iommu@407200000
+/arm-io/scaler1 0x3c7000000 -> /soc/scaler@3c7000000
+/arm-io/dart-scaler1 0x3c7200000 -> /soc/iommu@3c7200000
+/arm-io/dart-scaler1/mapper-scaler1 - -> /soc/iommu@3c7200000
+/arm-io/dart-scaler1/mapper-scaler-piodma1 - -> /soc/iommu@3c7200000
+/arm-io/apr0 0x2c5000000 -> /soc/video-codec@2c5000000
+/arm-io/dart-apr0 0x2c5028000 -> /soc/iommu@2c5028000
+/arm-io/dart-apr0/mapper-apr0 - -> /soc/iommu@2c5028000
+/arm-io/apr1 0x287000000 -> /soc/video-codec@287000000
+/arm-io/dart-apr1 0x287008000 -> /soc/iommu@287008000
+/arm-io/dart-apr1/mapper-apr1 - -> /soc/iommu@287008000
+/arm-io/jpeg0 0x2cf000000 -> /soc/jpeg@2cf000000
+/arm-io/dart-jpeg0 0x2cf004000 -> /soc/iommu@2cf004000
+/arm-io/dart-jpeg0/mapper-jpeg0 - -> /soc/iommu@2cf004000
+/arm-io/jpeg1 0x2cf008000 -> /soc/jpeg@2cf008000
+/arm-io/dart-jpeg1 0x2cf00c000 -> /soc/iommu@2cf00c000
+/arm-io/dart-jpeg1/mapper-jpeg1 - -> /soc/iommu@2cf00c000
+/arm-io/ave0 0x285100000 -> /soc/video-encoder@285100000
+/arm-io/dart-ave0 0x285030000 -> /soc/iommu@285030000
+/arm-io/dart-ave0/mapper-ave0 - -> /soc/iommu@285030000
+/arm-io/ave1 0x3c5100000 -> /soc/video-encoder@3c5100000
+/arm-io/dart-ave1 0x3c5030000 -> /soc/iommu@3c5030000
+/arm-io/dart-ave1/mapper-ave1 - -> /soc/iommu@3c5030000
+/arm-io/avd0 0x2cc000000 -> /soc/avd@2cd080000
+/arm-io/dart-avd0 0x2cd010000 -> /soc/iommu@2cd010000
+/arm-io/dart-avd0/mapper-avd0 - -> /soc/iommu@2cd010000
+/arm-io/dart-avd0/mapper-avd0-piodma - -> /soc/iommu@2cd010000
+/arm-io/dart-avd0/mapper-avd0-adsbuf - -> /soc/iommu@2cd010000
+/arm-io/ane0 0x3c9400000 -> /soc/ane@3c8000000
+/arm-io/ane0/iop-ane0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-ane0 0x3c9800000 -> /soc/iommu@3c9800000
+/arm-io/dart-ane0/mapper-ane0 - -> /soc/iommu@3c9800000
+/arm-io/sgx 0x408000000 -> /soc/gpu@40a400000
+/arm-io/gfx-asc 0x40a400000 -> /soc/gpu@40a400000
+/arm-io/gfx-asc/iop-gfx-nub0 - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/mapper-gfx-asc - -> MISSING
+/arm-io/mca-switch 0x393400000 -> /soc/mca@393400000
+/arm-io/mca0 0x393400000 -> /soc/mca@393400000
+/arm-io/mca0/mca0a - -> MISSING
+/arm-io/mca1 0x393404000 -> MISSING
+/arm-io/mca1/mca1a - -> MISSING
+/arm-io/mca2 0x393408000 -> MISSING
+/arm-io/mca2/mca2a - -> MISSING
+/arm-io/mca2/mca2b - -> MISSING
+/arm-io/smctempsensor0 - -> MISSING
+/arm-io/cpu-debug-interface - -> MISSING
+/arm-io/nub-swd0 - -> MISSING
+/arm-io/pwm1 0x391040000 -> /soc/pwm@391040000
+/arm-io/timesync - -> MISSING
+/arm-io/fillmore - -> MISSING
+/arm-io/dispext0 0x304000000 -> /soc/dcp@306c00000
+/arm-io/dart-dispext0 0x305304000 -> /soc/iommu@305304000
+/arm-io/dart-dispext0/mapper-dispext0 - -> /soc/iommu@305304000
+/arm-io/dart-dispext0/mapper-dispext0-piodma - -> /soc/iommu@305304000
+/arm-io/dcpext0-expert - -> MISSING
+/arm-io/dcpext0 0x306c00000 -> /soc/dcp@306c00000
+/arm-io/dcpext0/iop-dcpext0-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-dcpext0 0x30530c000 -> /soc/iommu@30530c000
+/arm-io/dart-dcpext0/mapper-dcpext0 - -> /soc/iommu@30530c000
+/arm-io/dp-audio1 - -> MISSING
+/arm-io/dispext1 0x448000000 -> /soc/dcp@386c00000
+/arm-io/dart-dispext1 0x449304000 -> /soc/iommu@449304000
+/arm-io/dart-dispext1/mapper-dispext1 - -> /soc/iommu@449304000
+/arm-io/dart-dispext1/mapper-dispext1-piodma - -> /soc/iommu@449304000
+/arm-io/dcpext1-expert - -> MISSING
+/arm-io/dcpext1 0x44ac00000 -> /soc/dcp@44ac00000
+/arm-io/dcpext1/iop-dcpext1-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-dcpext1 0x44930c000 -> /soc/iommu@44930c000
+/arm-io/dart-dcpext1/mapper-dcpext1 - -> /soc/iommu@44930c000
+/arm-io/dp-audio2 - -> MISSING
+/arm-io/dispext2 0x44c000000 -> /soc/dcp@386c00000
+/arm-io/dart-dispext2 0x44d304000 -> /soc/iommu@44d304000
+/arm-io/dart-dispext2/mapper-dispext2 - -> /soc/iommu@44d304000
+/arm-io/dart-dispext2/mapper-dispext2-piodma - -> /soc/iommu@44d304000
+/arm-io/dcpext2-expert - -> MISSING
+/arm-io/dcpext2 0x44ec00000 -> /soc/dcp@44ec00000
+/arm-io/dcpext2/iop-dcpext2-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-dcpext2 0x44d30c000 -> /soc/iommu@44d30c000
+/arm-io/dart-dcpext2/mapper-dcpext2 - -> /soc/iommu@44d30c000
+/arm-io/dp-audio3 - -> MISSING
+/arm-io/dispext3 0x2c8000000 -> /soc/dcp@2cac00000
+/arm-io/dart-dispext3 0x2c9304000 -> /soc/iommu@2c9304000
+/arm-io/dart-dispext3/mapper-dispext3 - -> /soc/iommu@2c9304000
+/arm-io/dart-dispext3/mapper-dispext3-piodma - -> /soc/iommu@2c9304000
+/arm-io/dcpext3-expert - -> MISSING
+/arm-io/dcpext3 0x2cac00000 -> /soc/dcp@2cac00000
+/arm-io/dcpext3/iop-dcpext3-nub - -> WAIVED: Coprocessor firmware endpoint (RTKit nub); hosting coprocessor is inventoried separately.
+/arm-io/dart-dcpext3 0x2c930c000 -> /soc/iommu@2c930c000
+/arm-io/dart-dcpext3/mapper-dcpext3 - -> /soc/iommu@2c930c000
+/arm-io/dp-audio4 - -> MISSING
+/arm-io/apple-processor-trace - -> MISSING
+/port-usb-c-1 - -> /soc/spmi@2a1188000/usb-pd@c/connector
+/port-usb-c-2 - -> /soc/spmi@2a1188000/usb-pd@a/connector
+/port-usb-c-3 - -> /soc/spmi@2a1198000/usb-pd@8/connector

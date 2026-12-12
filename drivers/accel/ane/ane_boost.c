@@ -36,6 +36,12 @@ module_param(boost_idle_ms, uint, 0644);
 MODULE_PARM_DESC(boost_idle_ms,
 		 "hold every CPU cluster at its top p-state while a submit runs and this long after the last one completes (0 = off)");
 
+static bool ane_boost_policy_leader(int cpu,
+				    const struct cpufreq_policy *policy)
+{
+	return cpu == cpumask_first(policy->cpus);
+}
+
 /* Lock held. */
 static void ane_boost_set(struct ane_device *ane, bool on)
 {
@@ -49,7 +55,7 @@ static void ane_boost_set(struct ane_device *ane, bool on)
 
 			if (!policy)
 				continue;
-			if (cpu != cpumask_first(policy->related_cpus) ||
+			if (!ane_boost_policy_leader(cpu, policy) ||
 			    n >= b->nlegs) {
 				cpufreq_cpu_put(policy);
 				continue;
@@ -75,14 +81,25 @@ static void ane_boost_off_work(struct work_struct *work)
 	struct ane_device *ane =
 		container_of(work, struct ane_device, boost.off.work);
 	struct ane_boost *b = &ane->boost;
+	unsigned long now, deadline;
 
 	mutex_lock(&b->lock);
-	/* A submit that began or ended after this expiry was armed keeps
-	 * the boost on; its own completion re-arms the drop.
+	/*
+	 * A submit that began after this expiry was armed keeps the boost on
+	 * until its own completion re-arms the drop. If boost_idle_ms grew or
+	 * a later completion pushed b->last_end forward, re-arm for the
+	 * remaining delay so the boost cannot stay pinned indefinitely.
 	 */
-	if (b->on && !b->busy &&
-	    time_after_eq(jiffies, b->last_end + msecs_to_jiffies(boost_idle_ms)))
-		ane_boost_set(ane, false);
+	if (b->on && !b->busy) {
+		now = jiffies;
+		deadline = b->last_end +
+			   msecs_to_jiffies(READ_ONCE(boost_idle_ms));
+		if (time_after_eq(now, deadline))
+			ane_boost_set(ane, false);
+		else
+			mod_delayed_work(system_dfl_wq, &b->off,
+					 deadline - now);
+	}
 	mutex_unlock(&b->lock);
 }
 
@@ -91,7 +108,7 @@ void ane_boost_begin(struct ane_device *ane)
 {
 	struct ane_boost *b = &ane->boost;
 
-	if (!b->legs || !boost_idle_ms)
+	if (!b->legs || !READ_ONCE(boost_idle_ms))
 		return;
 	mutex_lock(&b->lock);
 	b->busy = true;
@@ -111,7 +128,7 @@ void ane_boost_end(struct ane_device *ane)
 	b->last_end = jiffies;
 	if (b->on)
 		mod_delayed_work(system_dfl_wq, &b->off,
-				 msecs_to_jiffies(boost_idle_ms));
+				 msecs_to_jiffies(READ_ONCE(boost_idle_ms)));
 	mutex_unlock(&b->lock);
 }
 
@@ -132,7 +149,7 @@ void ane_boost_exit(struct ane_device *ane)
 
 	if (!b->legs)
 		return;
-	cancel_delayed_work_sync(&b->off);
+	disable_delayed_work_sync(&b->off);
 	mutex_lock(&b->lock);
 	if (b->on)
 		ane_boost_set(ane, false);
@@ -140,3 +157,7 @@ void ane_boost_exit(struct ane_device *ane)
 	kfree(b->legs);
 	b->legs = NULL;
 }
+
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include "ane_boost_test.c"
+#endif

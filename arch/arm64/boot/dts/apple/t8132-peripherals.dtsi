@@ -15,7 +15,6 @@
 	dart_scaler1: filter@38079c000 {
 		compatible = "apple,t8132-gapf", "apple,gapf";
 		reg = <0x3 0x8079c000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_jpeg00: iommu@3a5020000 {
@@ -63,14 +62,13 @@
 	dart_ave2: iommu@421094000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x21094000 0x0 0x4000>;
-		status = "disabled";
 		power-domains = <&ps_venc_sys>;
+		status = "disabled";
 	};
 
 	dart_ave3: filter@4210b0000 {
 		compatible = "apple,t8132-dapf", "apple,dapf";
 		reg = <0x4 0x210b0000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_apr0: iommu@281020000 {
@@ -80,7 +78,7 @@
 		interrupts = <AIC_IRQ 1146 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_sio0: iommu@3ad060000 {
@@ -96,13 +94,11 @@
 	dart_aop_companion1: filter@390f10000 {
 		compatible = "apple,t8132-dapf", "apple,dapf";
 		reg = <0x3 0x90f10000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_aop_companion2: filter@3882a4000 {
 		compatible = "apple,t8132-gapf", "apple,gapf";
 		reg = <0x3 0x882a4000 0x0 0x4000>;
-		status = "disabled";
 	};
 
 	dart_mtp_companion1: filter@394810000 {
@@ -114,30 +110,35 @@
 	dart_disp0_companion1: iommu@30a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x0a314000 0x0 0x4000>;
+		power-domains = <&ps_disp_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext0_companion1: iommu@286314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x86314000 0x0 0x4000>;
+		power-domains = <&ps_dispext0_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@48a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8a314000 0x0 0x4000>;
+		power-domains = <&ps_dispext1_cpu>;
 		status = "disabled";
 	};
 
 	dart_isp_companion3: iommu@48e8f4000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e8f4000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
 	dart_isp_companion4: iommu@48e914000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e914000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
@@ -156,7 +157,7 @@
 		power-domains = <&ps_ane_sys>;
 		/* Include firmware identity MMIO pages below the preload DVAs. */
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@501820000 {
@@ -167,7 +168,7 @@
 		interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@501840000 {
@@ -178,36 +179,30 @@
 		interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ane_companion3: filter@501810000 {
 		compatible = "apple,t8132-dapf", "apple,dapf";
 		reg = <0x5 0x01810000 0x0 0x4000>;
-		status = "disabled";
 	};
 
-	apcie0_piodma: dma-controller@490030000 {
+	/*
+	 * Keep disabled while dart_apcie0 places its DMA window above 1 TiB:
+	 * the four-word request packet carries 36-bit addresses even though
+	 * ADT piodma-num-address-bits is 42 (#3345).
+	 */
+	apcie0_piodma: dma@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
 		      <0x4 0x90034000 0x0 0x4000>,
 		      <0x4 0x90038000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 		iommus = <&dart_apcie0 17>;
-	};
-
-	apciec0_piodma: dma-controller@404068000 {
-		compatible = "apple,t8132-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x4 0x04068000 0x0 0x4000>,
-		      <0x4 0x0406c000 0x0 0x4000>,
-		      <0x4 0x04070000 0x0 0x4000>,
-		      <0x4 0x0403c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1269 IRQ_TYPE_LEVEL_HIGH>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
 		status = "disabled";
-		iommus = <&usb4_0_pcie_dart 254>;
 	};
 
 	atc0_dpin0: displayport@401e50000 {
@@ -215,7 +210,6 @@
 		reg = <0x4 0x01e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1311 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin1: displayport@401e58000 {
@@ -223,19 +217,6 @@
 		reg = <0x4 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1312 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-	};
-
-	apciec1_piodma: dma-controller@40c068000 {
-		compatible = "apple,t8132-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x4 0x0c068000 0x0 0x4000>,
-		      <0x4 0x0c06c000 0x0 0x4000>,
-		      <0x4 0x0c070000 0x0 0x4000>,
-		      <0x4 0x0c03c000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1331 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
-		iommus = <&usb4_1_pcie_dart 254>;
 	};
 
 	atc1_dpin0: displayport@409e50000 {
@@ -243,7 +224,6 @@
 		reg = <0x4 0x09e50000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1373 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin1: displayport@409e58000 {
@@ -251,7 +231,6 @@
 		reg = <0x4 0x09e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1374 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	dwi: dwi@380200000 {
@@ -260,7 +239,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 215 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_dwi>;
-		status = "disabled";
 	};
 
 	pwm: pwm@3ad040000 {
@@ -281,7 +259,6 @@
 		interrupts = <AIC_IRQ 1061 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_aes>;
 		iommus = <&dart_sio0 1>;
-		status = "disabled";
 	};
 
 	aon_ptd: interrupt-controller@38c840000 {
@@ -292,67 +269,64 @@
 		      <0x3 0x8c860000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 566 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 567 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 568 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 569 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 570 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 571 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 572 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 573 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 574 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 575 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 580 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 581 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 582 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 583 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 584 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 585 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 586 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 587 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 588 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 589 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 590 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 591 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 592 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 593 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 594 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 595 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 596 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 597 IRQ_TYPE_LEVEL_HIGH>;
+			     <AIC_IRQ 567 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 568 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 569 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 570 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 571 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 572 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 573 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 574 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 575 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 576 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 578 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 579 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 580 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 581 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 582 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 583 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 584 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 585 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 586 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 587 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 588 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 589 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 590 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 591 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 592 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 593 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 594 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 595 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 596 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 597 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-controller;
 		#interrupt-cells = <1>;
 		#address-cells = <0>;
-		status = "disabled";
 	};
 
 	dcp0_expert: display-sideband@3882b8044 {
 		compatible = "apple,t8132-dcp-expert", "apple,dcp-expert";
 		reg = <0x3 0x882b8044 0x0 0xc>,
 		      <0x3 0x88030000 0x0 0x4>;
-		status = "disabled";
 	};
 
 	dcpext0_expert: display-sideband@3882b8044 {
 		compatible = "apple,t8132-dcp-expert", "apple,dcp-expert";
 		reg = <0x3 0x882b8044 0x0 0xc>,
 		      <0x3 0x88030000 0x0 0x4>;
-		status = "disabled";
 	};
 
 	dcpext1_expert: display-sideband@3882b8044 {
 		compatible = "apple,t8132-dcp-expert", "apple,dcp-expert";
 		reg = <0x3 0x882b8044 0x0 0xc>,
 		      <0x3 0x88030000 0x0 0x4>;
-		status = "disabled";
 	};
 
 	/*
-	 * ADT-derived only: keep disabled until an M4 owner qualifies the H16
-	 * backend and the loader hands off reserved TEXT/DATA preloads.
+	 * Every M4 has the engine. The driver runs it only when the loader
+	 * hands off the reserved TEXT/DATA preloads (memory-region and
+	 * apple,firmware-iovas); without them it refuses to bind.
 	 */
 	ane: ane@500000000 {
 		compatible = "apple,t8132-ane";
@@ -381,7 +355,7 @@
 				    /bits/ 64 <0x302668000 0x302668003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c0000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	scaler0: scaler@505000000 {
@@ -393,7 +367,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1040 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 1042 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_msr>, <&ps_msr_ase_core>;
+		power-domains = <&pmp_report_msr>, <&ps_msr_ase_core>;
 		iommus = <&dart_scaler0 0>, <&dart_scaler0 1>;
 		clocks = <&peripheral_clocks 399>;
 		status = "okay";
@@ -404,7 +378,7 @@
 		reg = <0x3 0xa5000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1019 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg00 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -415,7 +389,7 @@
 		reg = <0x3 0xa5060000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1022 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_jpg>;
+		power-domains = <&ps_jpg>, <&pmp_report_jpg>;
 		iommus = <&dart_jpeg10 0>;
 		clocks = <&peripheral_clocks 322>, <&peripheral_clocks 323>;
 		status = "okay";
@@ -434,9 +408,11 @@
 		             <AIC_IRQ 966 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 965 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
-				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
-		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
+				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>,
+				<&pmp_report_venc_sys>;
+		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
+			 <&dart_ave1 0>, <&dart_ave1 15>;
 		clocks = <&peripheral_clocks 430>;
 		status = "disabled";
 	};
@@ -452,7 +428,7 @@
 		             <AIC_IRQ 1184 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		iommus = <&dart_apr0 1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 };
@@ -463,4 +439,10 @@
 		#clock-cells = <1>;
 		status = "disabled";
 	};
+};
+
+/* Standard SPI chip-select timing for the Mesa Touch ID sensor (stays disabled on desktops). */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

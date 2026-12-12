@@ -54,7 +54,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@285810000 {
@@ -64,7 +64,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@285820000 {
@@ -74,7 +74,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@285c04000 {
@@ -86,8 +86,10 @@
 		interrupt-names = "ane";
 		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
 		power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>;
-		status = "disabled";
+			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>,
+			<&ps_pms_sram>;
+		apple,performance-controller = <&pmp_report>;
+		status = "okay";
 	};
 
 	clvr_spmi0: spmi@28e501100 {
@@ -121,6 +123,50 @@
 		#clock-cells = <1>;
 	};
 
+	/*
+	 * The registers of a suspend-to-RAM, in blocks other drivers also use.
+	 * Only qualified on T6000: a board that sleeps enables it.
+	 */
+	sleep: sleep-controller@28e080000 {
+		compatible = "apple,t6000-sleep";
+		reg = <0x2 0x8e080000 0x0 0x1000>,
+		      <0x2 0x8e580000 0x0 0x1000>,
+		      <0x2 0x92280000 0x0 0x1000>,
+		      <0x2 0x8e0d4000 0x0 0x14>,
+		      <0x2 0x8e098000 0x0 0x24>,
+		      <0x2 0x925c4000 0x0 0x4>,
+		      <0x2 0x922b0000 0x0 0x40>,
+		      <0x2 0x92004000 0x0 0x40>,
+		      <0x2 0x8e0cc200 0x0 0x4>,
+		      <0x2 0x10e20000 0x0 0x29000>,
+		      <0x2 0x11e20000 0x0 0x29000>,
+		      <0x2 0x12e20000 0x0 0x29000>,
+		      <0x2 0x8e038000 0x0 0x200>,
+		      <0x2 0x8e224000 0x0 0x4>,
+		      <0x2 0x8e20c800 0x0 0x4>,
+		      <0x5 0x8c008000 0x0 0x300>,
+		      <0x2 0x00000000 0x0 0x160000>,
+		      <0x2 0x01000000 0x0 0x160000>,
+		      <0x2 0x02000000 0x0 0x160000>,
+		      <0x2 0x03000000 0x0 0x160000>,
+		      <0x2 0x8e3c0000 0x0 0x19000>,
+		      <0x2 0x920a1300 0x0 0x100>;
+		reg-names = "ps", "ps-east", "ps-aon",
+			    "cpu-start", "cluster", "commit",
+			    "wdt", "wake", "sep-pg",
+			    "acc0", "acc1", "acc2",
+			    "clkgen", "pll0", "dcs", "apcie-q",
+			    "amcc0", "amcc1", "amcc2", "amcc3",
+			    "ptd", "spmi";
+		apple,wake-enable = <12 14 26 27
+				     40 43 49 50 51 52 54
+				     85 90
+				     126 127 128 129 130 131 132 133>;
+		apple,display-coprocessors = <&dcp>;
+		apple,pinctrl = <&pinctrl_ap>;
+		status = "disabled";
+	};
+
 	aic: interrupt-controller@28e100000 {
 		compatible = "apple,t6000-aic", "apple,aic2";
 		#interrupt-cells = <4>;
@@ -149,7 +195,9 @@
 
 	pmp_report: pmp_report@28e3c0000 {
 		compatible = "apple,t6000-pmp-v2-report";
-		reg = <0x2 0x8e3c0000 0x0 0x20000>;
+		reg = <0x2 0x8e3c0000 0x0 0x20000>,
+		      <0x2 0x85868000 0x0 0x4000>;
+		reg-names = "report", "ane-dvfs";
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -244,61 +292,63 @@
 			status = "disabled";
 		};
 
-		pmp_report_afnc4_ioa: report@1d {
+		pmp_report_afnc4_ioa: report@1a {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x1d>;
+			reg = <0x1a>;
 			label = "pmp-afnc4-ioa";
 			#power-domain-cells = <0>;
 			apple,always-on;
+			apple,no-ack;
 		};
 
-		pmp_report_afnc5_ioa: report@1e {
+		pmp_report_afnc5_ioa: report@1b {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x1e>;
+			reg = <0x1b>;
 			label = "pmp-afnc5-ioa";
 			#power-domain-cells = <0>;
 			apple,always-on;
+			apple,no-ack;
 		};
 
-		pmp_report_dispext2: report@20 {
+		pmp_report_dispext2: report@1d {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x20>;
+			reg = <0x1d>;
 			label = "pmp-dispext2";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_dispext2_cpu0>;
 			status = "disabled";
 		};
 
-		pmp_report_dispext3: report@21 {
+		pmp_report_dispext3: report@1e {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x21>;
+			reg = <0x1e>;
 			label = "pmp-dispext3";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_dispext3_cpu0>;
 			status = "disabled";
 		};
 
-		pmp_report_venc1: report@22 {
+		pmp_report_venc1: report@1f {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x22>;
+			reg = <0x1f>;
 			label = "pmp-venc1";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_venc1_sys>;
 			status = "disabled";
 		};
 
-		pmp_report_msr1: report@23 {
+		pmp_report_msr1: report@20 {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x23>;
+			reg = <0x20>;
 			label = "pmp-msr1";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_msr1>;
 			status = "disabled";
 		};
 
-		pmp_report_prores: report@24 {
+		pmp_report_prores: report@21 {
 			compatible = "apple,t6000-pmp-v2-report-entry";
-			reg = <0x24>;
+			reg = <0x21>;
 			label = "pmp-prores";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_prores>;
@@ -566,6 +616,14 @@
 		las {
 			compatible = "apple,t6000-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	disp0_dart: iommu@38b304000 {
@@ -601,7 +659,11 @@
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
 		iommus = <&sep_dart 0>;
-		power-domains = <&ps_sep>;
+		/*
+		 * The enclave stops reading its mailbox for good once
+		 * the GPIO power state is switched off under it.
+		 */
+		power-domains = <&ps_sep>, <&ps_gpio>;
 		status = "disabled";
 	};
 
@@ -657,6 +719,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <5 6>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x3 0x8bc00000 0x0 0x4000>,
@@ -789,6 +852,20 @@
 		pinctrl-0 = <&i2c5_pins>;
 		pinctrl-names = "default";
 		power-domains = <&ps_i2c5>;
+		#address-cells = <0x1>;
+		#size-cells = <0x0>;
+	};
+
+	/* Only the Mac Studio (J375) boards have this bus in the ADT. */
+	i2c6: i2c@39b058000 {
+		compatible = "apple,t6000-i2c", "apple,i2c";
+		reg = <0x3 0x9b058000 0x0 0x4000>;
+		clocks = <&clkref>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 1125 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&i2c6_pins>;
+		pinctrl-names = "default";
+		power-domains = <&ps_i2c6>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
 		status = "disabled";

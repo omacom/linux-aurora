@@ -94,6 +94,8 @@ struct nvkm_therm_func {
 	int (*temp_get)(struct nvkm_therm *);
 
 	int (*fan_sense)(struct nvkm_therm *);
+	bool (*fan_hw_controlled)(struct nvkm_therm *therm);
+	bool (*fan_degraded)(struct nvkm_therm *therm);
 
 	void (*program_alarms)(struct nvkm_therm *);
 
@@ -130,6 +132,9 @@ void gf119_therm_init(struct nvkm_therm *);
 void gk104_therm_init(struct nvkm_therm *);
 void gk104_clkgate_enable(struct nvkm_therm *);
 void gk104_clkgate_fini(struct nvkm_therm *, bool);
+
+void gp102_clkgate_enable(struct nvkm_therm *therm);
+void gp102_clkgate_fini(struct nvkm_therm *therm, bool suspend);
 
 int nvkm_fanpwm_create(struct nvkm_therm *, struct dcb_gpio_func *);
 int nvkm_fantog_create(struct nvkm_therm *, struct dcb_gpio_func *);

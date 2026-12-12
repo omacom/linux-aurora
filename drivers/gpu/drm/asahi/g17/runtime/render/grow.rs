@@ -34,6 +34,15 @@ pub(super) struct Grow {
     ack_attempts: u16,
 }
 impl Grow {
+
+    pub(super) fn abandon_for_cold_boot(&mut self) {
+        self.requests.clear();
+        self.active = None;
+        self.reply = None;
+        self.release_attempts = 0;
+        self.acks.clear();
+        self.ack_attempts = 0;
+    }
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             requests: KVec::with_capacity(2 * EVENT_SLOTS as usize, GFP_KERNEL)?,
@@ -43,6 +52,23 @@ impl Grow {
             acks: KVec::new(),
             ack_attempts: 0,
         })
+    }
+}
+
+impl Grow {
+    /// Pending growth work for a timeout report: queued requests, one in progress, the reply
+    /// still to publish (whether it grew, its attempts), unconsumed channel-error
+    /// acknowledgements and free-list release attempts.
+    pub(super) fn report(&self) -> (usize, bool, Option<(bool, u16)>, usize, u16) {
+        (
+            self.requests.len(),
+            self.active.is_some(),
+            self.reply
+                .as_ref()
+                .map(|(_, grew, attempts)| (*grew, *attempts)),
+            self.acks.len(),
+            self.release_attempts,
+        )
     }
 }
 
@@ -350,7 +376,7 @@ impl crate::g17::Firmware {
         match committed {
             Ok(()) if busy => manager.note_busy_growth(previous),
             // The prepared growth is dropped by the caller after the device mutex.
-            Err(_) if busy => manager.defer_busy_growth(crate::g17::now_ns()),
+            Err(_) if busy => manager.defer_growth(crate::g17::now_ns()),
             committed => committed?,
         }
         Ok(())
@@ -393,8 +419,9 @@ impl crate::g17::Shared {
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.borrowed_dependencies =
-                            entry.pair.as_ref().map(|pair| pair.dependency_snapshot());
+                        entry.snapshot_dependencies();
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         entry.growing = true;
@@ -419,6 +446,7 @@ impl crate::g17::Shared {
                             &dev,
                             &vm,
                             manager.firmware_target(),
+                            0,
                             None,
                         )
                     }
@@ -437,7 +465,8 @@ impl crate::g17::Shared {
                     return Err(EIO);
                 }
                 entry.pair = pair.take();
-                entry.borrowed_dependencies = None;
+                entry.clear_dependencies();
+                entry.borrowed_replay = None;
                 entry.borrowed_switch = None;
                 entry.growing = false;
                 // The grow work item requests an event pass when it finishes.

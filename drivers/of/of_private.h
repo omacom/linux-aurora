@@ -217,6 +217,10 @@ static inline bool is_pseudo_property(const char *prop_name)
 
 #if IS_ENABLED(CONFIG_KUNIT)
 int __of_address_resource_bounds(struct resource *r, u64 start, u64 size);
+bool of_platform_claim_node(struct device_node *np);
+void of_platform_claim_done(struct device_node *np);
+void of_platform_claim_drop(struct device_node *np);
+bool of_platform_node_held(const struct device_node *np);
 #endif
 
 #endif /* _LINUX_OF_PRIVATE_H */

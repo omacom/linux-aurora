@@ -36,6 +36,14 @@ properties:
           - apple,t8152-acio-dart
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
+          - apple,t8152-ave-dart
+          - apple,t8152-jpeg-dart
+          - apple,t8152-apr-dart
+          - apple,t8152-ane-dart
+          - apple,t8152-scaler-dart
+          - apple,t8152-disp-isoc-dart
+          - apple,t8152-sep-dart
+          - apple,t8152-sio-dart
       - items:
           - const: apple,t8140-ane-dart
           - const: apple,t8140-dart
@@ -106,12 +114,16 @@ properties:
           window in the SoC's TLB invalidation aperture (ADT
           dart-tlbi-aperture plus tlbi-aperture-offset), which the Gen3
           DARTs share
+      - description:
+          Address filter (DAPF) registers on a T8152 Gen3 DART that also
+          exposes a TLB invalidation aperture
 
   reg-names:
     minItems: 1
     items:
       - const: dart
       - enum: [dapf, gapf, ps-wr-dis, auxiliary, tlbi]
+      - const: dapf
 
   interrupts:
     maxItems: 1
@@ -159,6 +171,18 @@ properties:
     description:
       The last word of each filter entry, one per range in apple,dapf-ranges.
       1 where absent.
+
+  apple,dapf-ctrl:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The control word of each filter entry, in apple,dapf-ranges order.
+      Takes precedence over apple,dapf-r0 when both are supplied.
+
+  apple,dapf-r0:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The config word of each filter entry, the one written last, one per
+      range in apple,dapf-ranges. 0x31 where absent.
 
   apple,restore-on-power-up:
     type: boolean
@@ -356,6 +380,7 @@ required:
   - interrupts
 
 dependencies:
+  apple,dapf-ctrl: [ 'apple,dapf-ranges' ]
   apple,gapf-slice-values: [ 'apple,gapf-slice' ]
   apple,sid16-page: [ 'apple,managed-sids' ]
 
@@ -389,6 +414,14 @@ allOf:
               - apple,t8152-acio-dart
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
+              - apple,t8152-ave-dart
+              - apple,t8152-jpeg-dart
+              - apple,t8152-apr-dart
+              - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
+              - apple,t8152-disp-isoc-dart
+              - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
     then:
       description:
         The T8152 Gen3 DARTs in front of the display coprocessors and their
@@ -400,15 +433,30 @@ allOf:
         routers (ACIO NHI streams) and of their PCIe-C tunnels use the same
         invalidation aperture, each at its own slot, but start unlocked with
         inactive streams and are initialized by the operating system.
-        The T8152 AVD instance uses the same aperture, starts unlocked with
-        inactive streams and is initialized after its PSD domain is on.
+        The T8152 AVD, AVE and APR instances use the same aperture, start
+        unlocked with inactive streams and are initialized after their PSD
+        domain is on.
+        The T8152 JPEG instance uses the same aperture, starts unlocked with
+        streams 0..1 inactive, and is initialized after its PSD domain is on.
+        The T8152 ANE instances (four per engine) use the same aperture,
+        start unlocked with inactive streams, and initialize stream 0 with
+        four-level 42-bit tables after their PSD power domain is on.
+        The T8152 SEP instance uses the same aperture, starts unlocked with
+        stream 0 inactive, and initializes stream 0 with four-level 42-bit
+        tables for the Secure Enclave shared-memory aperture.
+        The T8152 SIO instance uses the same aperture, starts unlocked with
+        stream 1 inactive, and initializes stream 1 with four-level 42-bit
+        tables for the SIO AES engine.
       properties:
         reg:
           minItems: 2
+          maxItems: 3
         reg-names:
+          minItems: 2
           items:
             - const: dart
             - const: tlbi
+            - const: dapf
       required:
         - reg-names
     else:
@@ -423,10 +471,28 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8152-avd-dart
+            enum:
+              - apple,t8152-avd-dart
+              - apple,t8152-ave-dart
+              - apple,t8152-jpeg-dart
+              - apple,t8152-apr-dart
+              - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
     then:
       required:
         - power-domains
+        - apple,dma-range
+        - apple,tunable
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t8152-sep-dart
+              - apple,t8152-sio-dart
+    then:
+      required:
         - apple,dma-range
         - apple,tunable
 

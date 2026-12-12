@@ -13,6 +13,15 @@ enum ane_h16_command {
 	ANE_H16_EXECUTE = 0x020c,
 	ANE_H16_POWER_GATE = 0x002d,
 	ANE_H16_EVENT_REPORT = 0x0300,
+	/* The ISP peer endpoint, from an H16 macOS 27.0 camera start. */
+	ANE_H16_MCACHE_SIZE_GET = 0x0026,
+	ANE_H16_IPC_ENDPOINT_SET2 = 0x002a,
+	ANE_H16_IPC_ENDPOINT_UNSET2 = 0x002b,
+	/* The mcache DSIDs for the peer's networks (prefetch, intermediate spill). */
+	ANE_H16_MCACHE_DSID_SET = 0x002e,
+	/* The peer's networks (AFPP) the firmware needs before SET2. */
+	ANE_H16_LOAD_AFPP = 0x0205,
+	ANE_H16_UNLOAD_AFPP = 0x0206,
 };
 
 struct ane_h16_command_info {
@@ -34,6 +43,12 @@ static inline const struct ane_h16_command_info *ane_h16_command_info(u16 id)
 		{ ANE_H16_EXECUTE, 0xca8, 0xcd8, 0x18, 7, false },
 		{ ANE_H16_POWER_GATE, 0xc, 0xc, 1, 7, false },
 		{ ANE_H16_EVENT_REPORT, 0x60, 0x60, 1, 6, true },
+		{ ANE_H16_MCACHE_SIZE_GET, 0xc, 0xc, 1, 1, false },
+		{ ANE_H16_IPC_ENDPOINT_SET2, 0x30, 0x30, 1, 1, false },
+		{ ANE_H16_IPC_ENDPOINT_UNSET2, 0x30, 0x30, 1, 1, false },
+		{ ANE_H16_MCACHE_DSID_SET, 0x20, 0x20, 1, 1, false },
+		{ ANE_H16_LOAD_AFPP, 0x38, 0x38, 1, 1, false },
+		{ ANE_H16_UNLOAD_AFPP, 0x38, 0x38, 1, 1, false },
 	};
 	unsigned int i;
 

@@ -621,6 +621,7 @@
 		power-domains = <&ps_aphy_gp_aus5_a>;
 		status = "disabled";
 	};
+	/* Parent of SEP and ANE fabrics: firmware-owned, never switched off by Linux. */
 	ps_fab8_soc: power-controller@288 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x288 4>;
@@ -628,8 +629,10 @@
 		#reset-cells = <0>;
 		label = "fab8-soc";
 		power-domains = <&ps_fab0_piogw>;
-		status = "disabled";
+		apple,firmware-owned;
+		status = "okay";
 	};
+	/* Active SIO peripherals (fpwm0, i2c1/2, spi_p/qspi) omit power-domains = <&ps_sio>. */
 	ps_sio: power-controller@290 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x290 4>;
@@ -637,7 +640,8 @@
 		#reset-cells = <0>;
 		label = "sio";
 		power-domains = <&ps_fab8_soc>;
-		status = "disabled";
+		apple,always-on;
+		status = "okay";
 	};
 	/* The enclave runs from iBoot and gates its own domain: never Linux's to change. */
 	ps_sep: power-controller@298 {
@@ -738,7 +742,7 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
-		status = "disabled";
+		status = "okay";
 	};
 	ps_spi2: power-controller@330 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -1470,6 +1474,9 @@
 		reg = <0x2 0x8a1a8000 0x0 0x4000>,
 		      <0x2 0x8a1a4000 0x0 0x4000>,
 		      <0x2 0x8a1a0000 0x0 0x4000>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 763 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -1577,7 +1584,8 @@
 
 
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
 	apciec0_dart: iommu@2a4000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xa4000000 0x0 0x20000>;
@@ -1598,7 +1606,8 @@
 		status = "disabled";
 	};
 
-#if !defined(T6050_J714S) && !defined(T6050_J716C)
+/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
+#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
 	apciec1_dart: iommu@2ac000000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x2 0xac000000 0x0 0x20000>;
@@ -2093,7 +2102,7 @@
 		interrupts = <AIC_IRQ 0 1374 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&sio_dart 1>;
 		power-domains = <&ps_aes>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	auss_cpu0: phy-coproc@395d08000 {
@@ -2348,8 +2357,9 @@
 		reg = <0x5 0x5060000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 0 1387 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_sio>;
+		apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
 		#iommu-cells = <1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* ADT pmp0 reg[2] (firmware SRAM) and reg[0] (ASC); iBoot loads the firmware, the OS starts it */
@@ -2628,15 +2638,41 @@
 	};
 
 
+	/*
+	 * ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 620, as T8142's at 532). Boards
+	 * whose ADT lists the Stockholm follower enable it.
+	 */
 	aop_spmi0: spmi@290914000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x90914000 0x0 0x4000>,
 		      <0x2 0x90904000 0x0 0x4000>,
 		      <0x2 0x90900000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
+
+		/*
+		 * ADT aop-spmi0/stockholm-spmi: nfccModel 96 at follower 9,
+		 * follower interrupts 224-230, as on T8142 and T6040. Its
+		 * function-enable is the SMC pcIO template (0x800000,
+		 * 0x10e0000), the same line as SMC GPIO gp0e, which T8142 and
+		 * T6040 name directly (pKW4('gp0e', 0x800000)); compare the
+		 * trackpad AFE reset, pcIO (0x10000, 0x11c0000) = gp1c.
+		 */
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	dptx0_aux: aux@29c260000 {
@@ -2722,6 +2758,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
+		apple,hdcp-channels = <5>;
 		status = "disabled";
 
 		piodma {
@@ -2858,6 +2895,7 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
+		apple,hdcp-channels = <9 10>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x30000>;
 		apple,dcp-index = <2>;
 		apple,clock-ids;
@@ -2959,6 +2997,7 @@
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 23>;
+		apple,hdcp-channels = <11 12>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x34000>;
 		apple,dcp-index = <3>;
 		apple,clock-ids;
@@ -3060,6 +3099,7 @@
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 23>;
+		apple,hdcp-channels = <13 14>;
 		apple,bw-scratch = <&dcpext0_pmc 0 5 0x38000>;
 		apple,dcp-index = <4>;
 		apple,clock-ids;
@@ -3163,6 +3203,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x85260000 0x0 0x20000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2469 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr0>;
 		#iommu-cells = <1>;
@@ -3212,6 +3253,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xa1260000 0x0 0x20000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2493 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_msr1>;
 		#iommu-cells = <1>;
@@ -3246,6 +3288,8 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x830a0000 0x0 0xc000>,
 		      <0x22 0x830b0000 0x0 0x4000>;
+		/* No apple,dapf-ranges: the driver leaves the DAPF page alone. */
+		reg-names = "dart", "dapf";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3257,6 +3301,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x83080000 0x0 0xc000>,
 		      <0x22 0x83094000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 2432 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc0_sys>;
 		#iommu-cells = <1>;
@@ -3275,7 +3320,9 @@
 		             <AIC_IRQ 0 2793 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 2796 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 2795 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ave1_dart 0>, <&ave1_dart1 0>;
+		/* dart-ave1 has the same SIDs as dart-ave0: 0 and 12 (the temporal filter). */
+		iommus = <&ave1_dart 0>, <&ave1_dart 12>,
+			 <&ave1_dart1 0>, <&ave1_dart1 12>;
 		power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>, <&ps_venc1_pipe5>,
 				<&ps_venc1_me0>, <&ps_venc1_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
@@ -3331,6 +3378,25 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The second ProRes engine (ADT apr1, "apr,n1"). The ADT has it only in the children for
+	 * the M5 Max and Ultra die variants (:sotra_h17c, h17cr1, h17cr2, h17d), not for the M5
+	 * Pro (h17s); its DART, dart-apr1, is described above for every T6050 the same way. The
+	 * node stays disabled: unlike apr0 it has no SCODEC windows (aux, ctrl), which the T6050
+	 * ProRes variant needs.
+	 */
+	apr1: prores@230b000000 {
+		compatible = "apple,t6050-prores", "apple,prores";
+		reg = <0x23 0xb000000 0x0 0x4000>,
+		      <0x23 0xa000000 0x0 0x1000000>;
+		reg-names = "core", "wrapper";
+		interrupts = <AIC_IRQ 0 1763 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apr1_dart 0>;
+		power-domains = <&ps_prores>;
+		status = "disabled";
+	};
+
 	apr1_dart: iommu@230b020000 {
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x23 0xb020000 0x0 0xc000>,
@@ -3366,6 +3432,7 @@
 		compatible = "apple,t6050-dart", "apple,t8110-dart";
 		reg = <0x22 0x81020000 0x0 0xc000>,
 		      <0x2 0x74000000 0x0 0x4000>;
+		reg-names = "dart", "auxiliary";
 		interrupts = <AIC_IRQ 0 1356 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_jpg>;
 		#iommu-cells = <1>;
@@ -3384,11 +3451,13 @@
 		compatible = "apple,t6050-ane";
 		reg = <0x5 0x8000000 0x0 0x2000000>,
 		      <0x2 0x80900000 0x0 0x18000>,
-		      <0x2 0x80921590 0x0 0x34>;
-		reg-names = "engine", "pmgr", "pwgate";
+		      <0x2 0x80921590 0x0 0x34>,
+		      <0x5 0x84000000 0x0 0x2000000>;
+		reg-names = "engine", "pmgr", "pwgate", "xl";
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>;
 		clocks = <&peripheral_clocks 335>, <&peripheral_clocks 334>, <&peripheral_clocks 381>;
 		apple,firmware-preloaded;
@@ -3690,25 +3759,6 @@
 		status = "disabled";
 	};
 #endif
-
-
-
-#if defined(T6050_J873S)
-	apr1: prores@230b000000 {
-		compatible = "apple,t6050-prores", "apple,prores";
-		reg = <0x23 0xb000000 0x0 0x4000>,
-		      <0x23 0xa000000 0x0 0x1000000>;
-		interrupts = <AIC_IRQ 0 1763 IRQ_TYPE_LEVEL_HIGH>,
-		             <AIC_IRQ 0 1762 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apr1_dart 0>;
-		power-domains = <&ps_prores>;
-		status = "disabled";
-	};
-#endif
-
-
-
-
 };
 
 /*
@@ -3756,4 +3806,36 @@
 		apple,dma-offset = /bits/ 64 <0x0>;
 		status = "disabled";
 	};
+};
+
+/*
+ * The Neural Engine's firmware reservations and enables (die 0, present on
+ * every T6050 board; starts only when the boot loader hands off the preloaded
+ * firmware).
+ */
+#include "t6050-ane.dtsi"
+
+/*
+ * The PMP runs a control loop on die 0's hot-spot sensors and publishes an effort for each
+ * cluster in its FAST-DIE-CE range (pmp0_report, three lanes), in the order of the ADT's
+ * fast-die-ctrl-ce-map: MACC0, MACC1 and PACC_ANE (the P cluster). The ADT's CLPC node lists
+ * the same range among its ptd-ranges. The firmware does not lower the clusters' states itself
+ * (see the CPU OPP tables in t6050-base.dtsi): the OS enforces the effort as a frequency limit.
+ * The lanes are the SoC's, not a board's, so every T6050 board carries them. Die 1's clusters
+ * on a two-die part have no lane in this range and stay unmapped.
+ *
+ * The limit follows pmp0_report: a board that leaves it disabled does not run the PMP, and
+ * cpufreq then applies no limit, as without the property. Once the report is enabled, cpufreq
+ * holds each cluster at its fallback limit until the PMP reports that it runs.
+ */
+&cpufreq_mc0 {
+	apple,fast-die-effort = <&pmp0_report 0>;
+};
+
+&cpufreq_mc1 {
+	apple,fast-die-effort = <&pmp0_report 1>;
+};
+
+&cpufreq_pc {
+	apple,fast-die-effort = <&pmp0_report 2>;
 };

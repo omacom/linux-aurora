@@ -36,12 +36,12 @@ impl StateFrequencies {
     }
 
     /// The frequency of `pstate` in Hz; `None` beyond the table or where it is unknown (0).
-    fn hz(&self, pstate: u32) -> Option<u64> {
+    pub(crate) fn hz(&self, pstate: u32) -> Option<u64> {
         let mhz = *self.mhz[..self.states].get(pstate as usize)?;
         (mhz != 0).then_some(u64::from(mhz) * 1_000_000)
     }
 
-    fn max_hz(&self) -> Option<u64> {
+    pub(crate) fn max_hz(&self) -> Option<u64> {
         let mhz = *self.mhz[..self.states].iter().max()?;
         (mhz != 0).then_some(u64::from(mhz) * 1_000_000)
     }
@@ -121,17 +121,16 @@ pub(super) const fn max_age_ns(graph: InitGraph) -> u64 {
 
 /// Whether the firmware reports its performance state. V25G83 and V26A428 accept
 /// the logical pstate record (tag 0x10) but never emit it. V26A428 (A18 Pro and
-/// M5) and T6041's 25G83 report the state in tags 0x19 and 0x1b instead
-/// (`Variant::telemetry_protocol`); T6040's 25G83 is left on `Protocol::NONE`
-/// because it has not been measured yet, so it is unsupported there. A firmware
-/// that reports it reads valid or stale.
-pub(super) const fn reports_pstate(protocol: super::telemetry::Protocol) -> bool {
+/// M5) and 25G83 (T6040, T6041) report the state in tags 0x19 and 0x1b instead
+/// (`Variant::telemetry_protocol`). A firmware that reports it reads valid or
+/// stale.
+pub(crate) const fn reports_pstate(protocol: super::telemetry::Protocol) -> bool {
     protocol.reports_pstate()
 }
 
 /// Apply the firmware's static capabilities to a decoded readout. The decoder
 /// and the debugfs diagnostic still keep any tag 0x10 that does arrive.
-pub(super) fn qualify(
+pub(crate) fn qualify(
     protocol: super::telemetry::Protocol,
     mut view: super::telemetry::Readout,
 ) -> super::telemetry::Readout {

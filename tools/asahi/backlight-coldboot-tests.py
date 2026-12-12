@@ -43,6 +43,7 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define min(a,b) ((a)<(b)?(a):(b))
 #define spin_lock_irqsave(lock,flags) do { (void)(lock);(flags)=0; } while(0)
 #define spin_unlock_irqrestore(lock,flags) do { (void)(lock);(void)(flags); } while(0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define guard(type) fake_guard
 #define scoped_guard(type,p) if (fake_scoped_guard(p))
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
@@ -71,7 +72,7 @@ struct apple_dcp {
  struct desktop *desktop;
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
- bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing;
+ bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
  bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
  int external_lock,hpd_mutex,relink_lock,relink,typec_iomfb_hpd_ready;
@@ -98,11 +99,14 @@ static bool dcp_is_external_h17p(struct apple_dcp *p) { return p->external; }
 /* These fixtures exercise the internal panel and the H17P external path. */
 static bool dcp_is_ext26(struct apple_dcp *p) { (void)p;return false; }
 static bool dcp_is_retained_external(struct apple_dcp *p) { return dcp_is_external_h17p(p); }
+static bool dcp_hib_gated(const struct apple_dcp *p) { (void)p;return false; }
 static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected native26 work flush"); }
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
+static bool dcp_t6041_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
+static void dcp_clamshell_crtc(struct apple_dcp *p, bool on) { (void)p;(void)on; }
 static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.ready);kicks++; }
-static void dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++; }
+static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
 static void enable_pipe(struct apple_dcp *p) { if(!pipe_failure)p->pipe_enabled_h17p=true; }
 static void iomfb_poweron_h17p(struct apple_dcp *p) { enable_pipe(p); }
 static void iomfb_poweron_v27(struct apple_dcp *p) { enable_pipe(p); }
@@ -114,6 +118,10 @@ POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+/* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
+POWER_STUB(dcp_hdmi_off_hold_end)
+/* The T8142 external-display hold (dcp.c) is tested on hardware. */
+POWER_STUB(dcp_ext_hold)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
@@ -121,7 +129,11 @@ static int dcp_external_start_locked(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_relink_wake(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
+static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
+static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
+static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
+static void dcp_hdcp_link_changed(struct apple_dcp *p) { (void)p; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
 static bool gpiod_get_value_cansleep(void *p) { return p!=NULL; }
@@ -184,7 +196,10 @@ int main(void)
  /* The distinct M4 path retains its original ENODATA/error behavior. */
  struct apple_dcp d=fresh(DCP_FIRMWARE_V_27_0);struct platform_device p={&d};d.m4=true;
  dcp_poweron(&p);assert(dpms_calls==1 && warnings==1 && !d.backlight.state.ready);
- puts("coldboot/late-hint/fallback, ready restore, error and M4 callback paths PASS");
+ /* A pipe whose link work after a sleep is still running stays off. */
+ d=fresh(DCP_FIRMWARE_H17P);p.data=&d;d.ext_relinking=true;
+ dcp_poweron(&p);assert(!d.pipe_enabled_h17p && !powers && !dpms_calls && !fallbacks);
+ puts("coldboot/late-hint/fallback, ready restore, error, M4 and relinking callback paths PASS");
 }
 '''
 
@@ -204,6 +219,10 @@ def harness(tree, source):
                  'static int test_v27_backlight_admission(struct apple_dcp *dcp) {\n'
                  + guard.group() + '\nreturn 0;\n}\n')
     dpms = function(backlight, 'dcp_backlight_dpms').replace('int dcp_backlight_dpms(', 'int production_dcpms(')
+    # The panel LED trigger (apple::logo) is not part of the cold-boot paths under test.
+    if 'static void dcp_panel_led_update(' in backlight:
+        dpms = ('static void dcp_panel_led_update(struct apple_dcp *dcp,bool lit) '
+                '{ (void)dcp; (void)lit; }\n' + dpms)
     adapter = '''
 static int dcp_backlight_dpms(struct apple_dcp *dcp,bool on) {
  dpms_calls++;return forced_error?forced_error:production_dcpms(dcp,on);
@@ -213,8 +232,12 @@ static int iomfb_configure_backlight_h17p(struct apple_dcp *dcp,u32 max,bool inh
  return dcp_bl_init(&dcp->backlight.state,max,inherited,level,fallback,nits);
 }
 '''
+    funcs = ['dcp_uses_soft_dpms']
+    if 'static void _dcp_poweron(' in source:
+        funcs.append('_dcp_poweron')
+    funcs.extend(('dcp_poweron', 'dcp_work_backlight_fallback'))
     return PRELUDE + state + active + admission + dpms + adapter + '\n'.join(function(source, n) for n in
-        ('dcp_uses_soft_dpms', 'dcp_poweron', 'dcp_work_backlight_fallback')) + TESTS
+        funcs) + TESTS
 
 
 def execute(tree, source, directory, name, expect_failure=False, assertion=''):

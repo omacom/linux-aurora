@@ -122,13 +122,20 @@ nvkm_pmu = {
 	.intr = nvkm_pmu_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_pmu_nointr = {
+	.dtor = nvkm_pmu_dtor,
+	.init = nvkm_pmu_init,
+	.fini = nvkm_pmu_fini,
+};
+
 int
 nvkm_pmu_ctor(const struct nvkm_pmu_fwif *fwif, struct nvkm_device *device,
 	      enum nvkm_subdev_type type, int inst, struct nvkm_pmu *pmu)
 {
 	int ret;
 
-	nvkm_subdev_ctor(&nvkm_pmu, device, type, inst, &pmu->subdev);
+	nvkm_subdev_ctor(&nvkm_pmu_nointr, device, type, inst, &pmu->subdev);
 
 	mutex_init(&pmu->send.mutex);
 
@@ -140,6 +147,8 @@ nvkm_pmu_ctor(const struct nvkm_pmu_fwif *fwif, struct nvkm_device *device,
 		return PTR_ERR(fwif);
 
 	pmu->func = fwif->func;
+	if (pmu->func->intr)
+		pmu->subdev.func = &nvkm_pmu;
 
 	ret = nvkm_falcon_ctor(pmu->func->flcn, &pmu->subdev, pmu->subdev.name,
 			       0x10a000, &pmu->falcon);

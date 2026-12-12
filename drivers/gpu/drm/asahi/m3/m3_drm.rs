@@ -2,8 +2,32 @@
 //! M3 through the common Asahi GEM, GPUVM and render-node frontend.
 use core::ops::Range;
 use core::any::Any;
-use kernel::{device::Core, drm, new_mutex, platform, prelude::*, sync::{Arc, Mutex}, uapi};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use kernel::{
+    bindings,
+    device::Core,
+    drm, new_mutex, platform, prelude::*,
+    sync::{aref::ARef, Arc, Mutex},
+    time::{delay::fsleep, Delta, Instant, Monotonic},
+    uapi,
+};
 use crate::{alloc, driver, gem, gpu, m3::hw, mmu, queue};
+
+extern "C" {
+    fn asahi_g17_commit_required() -> bool;
+    fn asahi_g16_commit_prepare(
+        dev: *mut core::ffi::c_void,
+        rtk: *mut bindings::apple_rtkit,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g17_commit_finish(commit: *mut core::ffi::c_void, saved: *mut u32) -> bool;
+    fn asahi_g17_power_auto_off(dev: *mut core::ffi::c_void, saved: *mut u32) -> core::ffi::c_int;
+    fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
+    fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
+}
+
+const SLEEP_DRAIN_MS: i64 = 3000;
+const SLEEP_POLL_MS: i64 = 1;
 
 pub(crate) type Shared = Arc<Mutex<Option<crate::m3::m3_runtime::Runtime>>>;
 struct ProgressView(Arc<crate::m3::m3_rtkit::Health>);
@@ -79,6 +103,7 @@ impl kernel::debugfs::Reader for SubmitOverlapView {
 /// probe with the runtime it wraps and handed to the DRM registration, which owns it: dropping it
 /// (unbind, or a failed registration) stops the runtime. The debugfs files share its lifetime.
 pub(crate) struct Backend {
+    dev: ARef<platform::Device>,
     shared: Shared,
     health: Arc<crate::m3::m3_rtkit::Health>,
     ids: gpu::SequenceIDs,
@@ -87,6 +112,13 @@ pub(crate) struct Backend {
     max_frequency_khz: u32,
     soc: &'static crate::m3::m3_soc::Soc,
     profile: super::m3_profile::Profile,
+    stats: Arc<crate::stats::StatsSnapshot>,
+    sleeping: AtomicBool,
+    sleep_held: AtomicBool,
+    sleep_domain_lowered: AtomicBool,
+    holds_pd_in_firmware: AtomicBool,
+    sleep_commit: AtomicPtr<core::ffi::c_void>,
+    sleep_ps: AtomicU32,
     _progress: Pin<KBox<kernel::debugfs::File<ProgressView>>>,
     _activity: Pin<KBox<kernel::debugfs::File<ActivityView>>>,
     _memory: Pin<KBox<kernel::debugfs::File<crate::m3::agx_memory_stats::View>>>,
@@ -108,10 +140,10 @@ impl Backend {
         drm: &driver::AsahiDrmDevice,
         soc: &'static crate::m3::m3_soc::Soc,
     ) -> Result<Arc<Self>> {
-        // The runtime only exists to back its render node: without one (`asahi.m3_expose=0`)
+        // The runtime only exists to back its render node: without one (`aurora.m3_expose=0`)
         // nothing is started, rather than leaving a running firmware behind a failed probe.
         if !crate::m3::m3_board::expose_render_node(pdev.as_ref()) {
-            dev_info!(pdev.as_ref(), "M3: render node not registered: the boot loader did not hand the GPU over (asahi.m3_expose=1 registers it); GPU not started\n");
+            dev_info!(pdev.as_ref(), "M3: render node not registered: the boot loader did not hand the GPU over (aurora.m3_expose=1 registers it); GPU not started\n");
             return Err(ENODEV);
         }
         let resources = crate::m3::m3_resources::from_device(pdev, soc).inspect_err(|_| {
@@ -143,7 +175,7 @@ impl Backend {
         let max_frequency_khz = 1000 * contents.pstates.reported_max_mhz();
         let mut runtime = crate::m3::m3_runtime::Runtime::new(pdev, drm, device, contents)?;
         runtime.boot(pdev)?;
-        dev_info!(pdev.as_ref(), "M3: runtime switches: asahi.m3_unlocked_wait={} asahi.m3_timeout_nohang={} resume-after-fault={}\n",
+        dev_info!(pdev.as_ref(), "M3: runtime switches: aurora.m3_unlocked_wait={} aurora.m3_timeout_nohang={} resume-after-fault={}\n",
             u8::from(crate::m3::m3_params::unlocked_wait()), u8::from(crate::m3::m3_params::timeout_nohang()),
             u8::from(crate::m3::m3_params::g15_debug(crate::m3::m3_params::G15Debug::M3ResumeAfterFault)));
         let health = runtime.health();
@@ -163,13 +195,34 @@ impl Backend {
             CompletionView(runtime.completion_wait())), GFP_KERNEL)?;
         let overlap = KBox::pin_init(directory.read_write_file(c"submit_overlap",
             SubmitOverlapView(runtime.completion_wait())), GFP_KERNEL)?;
+        let freq_table = runtime.freq_table();
+        let util_source = if profile == super::m3_profile::Profile::Legacy {
+            crate::stats_m3::UTIL_SOURCE_TAG_04
+        } else {
+            crate::stats_m3::UTIL_SOURCE_UNSUPPORTED
+        };
         let scheduler = Arc::new(drm::sched::Scheduler::new(drm.as_ref().as_ref(), 4, 8, 0, 3000,
-            kernel::c_str!("asahi_m3_sched"))?, GFP_KERNEL)?;
+            kernel::c_str!("aurora_m3_sched"))?, GFP_KERNEL)?;
         let shared: Shared = Arc::pin_init(new_mutex!(Some(runtime)), GFP_KERNEL)?;
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::M3(
+                    crate::m3::m3_stats::Reader(shared.clone(), freq_table, util_source),
+                )),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let completion_work = crate::m3::m3_completion::Completion::new(shared.clone())?;
         // From here on every failure drops the backend, which stops the runtime.
-        let backend = Arc::new(Self { shared, health, ids: gpu::SequenceIDs::default(),
-            scheduler, core_mask, max_frequency_khz, soc, profile,
+        let backend = Arc::new(Self { dev: pdev.into(), shared, health, ids: gpu::SequenceIDs::default(),
+            scheduler, core_mask, max_frequency_khz, soc, profile, stats,
+            sleeping: AtomicBool::new(false),
+            sleep_held: AtomicBool::new(false),
+            sleep_domain_lowered: AtomicBool::new(false),
+            holds_pd_in_firmware: AtomicBool::new(false),
+            sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
+            sleep_ps: AtomicU32::new(0),
             _progress: progress, _activity: activity, _memory: memory, _timing: timing,
             _completion: completion, _overlap: overlap }, GFP_KERNEL)?;
         // The completion worker services this runtime from now on; the RTKit callbacks and
@@ -180,9 +233,287 @@ impl Backend {
         Ok(backend)
     }
 
+    pub(crate) fn holds_pd_in_firmware_sleep(&self) -> bool {
+        self.holds_pd_in_firmware.load(Ordering::Acquire)
+    }
+
+    /// Closes new GPU publication, waits for active work to retire, and for a firmware-driven
+    /// sleep registers the commit-time coprocessor stop.
+    pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {
+        if deep {
+            if self.soc.chip_id != 0x8122 || self.profile != super::m3_profile::Profile::Extended {
+                return Err(EBUSY);
+            }
+            // SAFETY: Reads global sleep-controller state.
+            if !unsafe { asahi_g17_commit_required() } {
+                return Err(EBUSY);
+            }
+        }
+        match crate::m3::m3_sleep_steps::prepare_action(
+            self.sleep_held.load(Ordering::Acquire),
+            deep,
+        ) {
+            crate::m3::m3_sleep_steps::PrepareAction::KeepHeld => return Ok(()),
+            crate::m3::m3_sleep_steps::PrepareAction::LowerHeldDomain => {
+                // Firmware is already stopped from a prior post-commit abort: lower PS_GFX so
+                // the sleep gate sees the domain off, and hold the genpd across noirq.
+                self.lower_ps()?;
+                self.sleep_domain_lowered.store(true, Ordering::Release);
+                self.holds_pd_in_firmware.store(true, Ordering::Release);
+                return Ok(());
+            }
+            crate::m3::m3_sleep_steps::PrepareAction::DrainAndArm => {}
+        }
+        let completion = {
+            let mut guard = self.shared.lock();
+            let runtime = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
+            runtime.sleep_hold()?;
+            runtime.completion()
+        };
+        let deadline = Instant::<Monotonic>::now();
+        loop {
+            let quiet = {
+                let mut guard = self.shared.lock();
+                let Some(runtime) = Option::as_mut(&mut *guard) else {
+                    return Err(ENODEV);
+                };
+                match runtime.sleep_is_quiet() {
+                    Ok(quiet) => Ok(quiet),
+                    Err(error) => {
+                        runtime.sleep_unhold();
+                        Err(error)
+                    }
+                }
+            }?;
+            if quiet {
+                break;
+            }
+            if deadline.elapsed() >= Delta::from_millis(SLEEP_DRAIN_MS) {
+                let mut guard = self.shared.lock();
+                if let Some(runtime) = Option::as_mut(&mut *guard) {
+                    runtime.sleep_unhold();
+                }
+                dev_warn!(self.dev.as_ref(), "M3 GPU: timed out draining active work for sleep\n");
+                return Err(EBUSY);
+            }
+            fsleep(Delta::from_millis(SLEEP_POLL_MS));
+        }
+        if !deep {
+            self.sleeping.store(true, Ordering::Release);
+            return Ok(());
+        }
+        {
+            let mut guard = self.shared.lock();
+            let Some(runtime) = Option::as_mut(&mut *guard) else {
+                return Err(ENODEV);
+            };
+            runtime.set_completion_paused(true);
+        }
+        if let Some(work) = completion.as_ref() {
+            work.flush();
+        }
+        let mut guard = self.shared.lock();
+        let Some(runtime) = Option::as_mut(&mut *guard) else {
+            return Err(ENODEV);
+        };
+        match runtime.sleep_is_quiet() {
+            Ok(true) => {}
+            Ok(false) => {
+                runtime.sleep_unhold();
+                return Err(EBUSY);
+            }
+            Err(error) => {
+                runtime.sleep_unhold();
+                return Err(error);
+            }
+        }
+        // Leave the GPU stop (RTKit idle, ASC run clear, PS_GFX lower) to apple-sleep's commit
+        // step after every refusal, matching G16/G17 and PMP. A sleep refused before commit then
+        // unwinds with firmware never stopped and reopens submission immediately on the same boot.
+        // SAFETY: `self.dev` is the bound GPU platform device and `rtkit` lives for the runtime.
+        let commit = unsafe {
+            asahi_g16_commit_prepare(self.dev.as_ref().as_raw().cast(), runtime.sleep_rtkit_raw())
+        };
+        match kernel::error::from_err_ptr(commit) {
+            Ok(ptr) => {
+                runtime.sleep_drop_perf();
+                self.sleep_commit.store(ptr, Ordering::Release);
+                self.holds_pd_in_firmware.store(true, Ordering::Release);
+                self.sleeping.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "M3 GPU: commit stop prepare failed ({:?}); refusing sleep\n",
+                    error
+                );
+                runtime.sleep_unhold();
+                Err(error)
+            }
+        }
+    }
+
+    /// Disables PS_GFX automatic power management, saves the word for raise, and lowers PS_GFX.
+    fn lower_ps(&self) -> Result {
+        let dev = self.dev.as_ref().as_raw().cast();
+        let mut saved = 0u32;
+        // SAFETY: `dev` is the bound GPU platform device and `saved` is writable.
+        let auto_ret = unsafe { asahi_g17_power_auto_off(dev, &mut saved) };
+        if auto_ret != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "M3 GPU: PS_GFX auto_off failed: {}\n",
+                auto_ret
+            );
+            return kernel::error::to_result(auto_ret);
+        }
+        self.sleep_ps.store(saved, Ordering::Relaxed);
+        // SAFETY: `dev` is the bound GPU platform device.
+        let lower_ret = unsafe { asahi_g17_power_lower(dev) };
+        if lower_ret != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "M3 GPU: PS_GFX lower failed (saved={:#x}): {}\n",
+                saved,
+                lower_ret
+            );
+            // SAFETY: `dev` is the bound GPU platform device.
+            let _ = unsafe { asahi_g17_power_raise(dev, saved) };
+            // SAFETY: `dev` is the bound GPU platform device.
+            let _ = unsafe { asahi_g17_power_auto_on(dev, saved) };
+            return kernel::error::to_result(lower_ret);
+        }
+        Ok(())
+    }
+
+    /// Raises PS_GFX and restores its automatic power management word.
+    fn raise_ps(&self, saved: u32) -> Result {
+        let dev = self.dev.as_ref().as_raw().cast();
+        // SAFETY: `dev` is the bound GPU platform device.
+        kernel::error::to_result(unsafe { asahi_g17_power_raise(dev, saved) })
+            .and_then(|()| {
+                // SAFETY: `dev` is the bound GPU platform device.
+                kernel::error::to_result(unsafe { asahi_g17_power_auto_on(dev, saved) })
+            })
+            .inspect_err(|error| {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "M3 GPU: PS_GFX raise/auto_on failed (saved={:#x}): {:?}\n",
+                    saved,
+                    error
+                );
+            })
+    }
+
+    /// Reopens publication after a suspend-to-idle or a deep sleep refused before commit,
+    /// holds the firmware stopped if a deep sleep unwound after the commit stop, or raises
+    /// `ps_gfx` and warm-restarts the GPU firmware after a firmware-driven wake.
+    pub(crate) fn sleep_complete(&self) {
+        self.holds_pd_in_firmware.store(false, Ordering::Release);
+        if !self.sleeping.load(Ordering::Acquire) {
+            return;
+        }
+        let commit = self.sleep_commit.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let commit_armed = !commit.is_null();
+        let mut saved = self.sleep_ps.load(Ordering::Relaxed);
+        let stopped = if commit_armed {
+            // SAFETY: `commit` came from `asahi_g16_commit_prepare` and is finished once.
+            let s = unsafe { asahi_g17_commit_finish(commit, &mut saved) };
+            self.sleep_ps.store(saved, Ordering::Relaxed);
+            s
+        } else {
+            false
+        };
+        let held = self.sleep_held.load(Ordering::Acquire);
+        let domain_lowered = self.sleep_domain_lowered.swap(false, Ordering::AcqRel);
+        // SAFETY: Reads a global flag word.
+        let real = unsafe { bindings::pm_resume_via_firmware() };
+        match crate::m3::m3_sleep_steps::complete_action(
+            commit_armed,
+            held,
+            stopped,
+            domain_lowered,
+            real,
+        ) {
+            crate::m3::m3_sleep_steps::CompleteAction::Reopen => {
+                self.sleeping.store(false, Ordering::Release);
+                self.sleep_held.store(false, Ordering::Release);
+                if commit_armed {
+                    dev_info!(
+                        self.dev.as_ref(),
+                        "M3 GPU: sleep refused before commit; firmware never stopped\n"
+                    );
+                }
+                let mut guard = self.shared.lock();
+                if let Some(runtime) = Option::as_mut(&mut *guard) {
+                    runtime.sleep_unhold();
+                }
+            }
+            crate::m3::m3_sleep_steps::CompleteAction::Hold { raise_ps } => {
+                if raise_ps {
+                    if let Err(error) = self.raise_ps(saved) {
+                        self.sleeping.store(false, Ordering::Release);
+                        self.sleep_held.store(false, Ordering::Release);
+                        let mut guard = self.shared.lock();
+                        if let Some(runtime) = Option::as_mut(&mut *guard) {
+                            runtime.sleep_fail(error);
+                        }
+                        return;
+                    }
+                }
+                self.sleep_held.store(true, Ordering::Release);
+                let mut guard = self.shared.lock();
+                if let Some(runtime) = Option::as_mut(&mut *guard) {
+                    runtime.sleep_hold_until_deep_sleep();
+                }
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "M3 GPU: sleep aborted after commit stop; firmware stays stopped until the next real deep sleep\n"
+                );
+            }
+            crate::m3::m3_sleep_steps::CompleteAction::Restart => {
+                self.sleeping.store(false, Ordering::Release);
+                self.sleep_held.store(false, Ordering::Release);
+                let started = Instant::<Monotonic>::now();
+                let mut guard = self.shared.lock();
+                let Some(runtime) = Option::as_mut(&mut *guard) else {
+                    return;
+                };
+                match self.raise_ps(saved).and_then(|()| runtime.sleep_warm_restart()) {
+                    Ok(()) => {
+                        dev_info!(
+                            self.dev.as_ref(),
+                            "M3 GPU: firmware back in {} us\n",
+                            started.elapsed().as_micros_ceil()
+                        );
+                        runtime.sleep_unhold();
+                    }
+                    Err(error) => {
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "M3 GPU: firmware did not come back after sleep: {:?}\n",
+                            error
+                        );
+                        runtime.sleep_fail(error);
+                    }
+                }
+            }
+        }
+    }
+
     /// Stops the runtime: called on unbind, while the device's resources are still live, and
     /// again (doing nothing) when the backend is dropped.
     pub(crate) fn stop(&self) {
+        self.holds_pd_in_firmware.store(false, Ordering::Release);
+        self.sleep_held.store(false, Ordering::Release);
+        self.sleep_domain_lowered.store(false, Ordering::Release);
+        let commit = self.sleep_commit.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !commit.is_null() {
+            let mut saved = 0;
+            // SAFETY: `commit` came from `asahi_g16_commit_prepare` and is finished once.
+            let _ = unsafe { asahi_g17_commit_finish(commit, &mut saved) };
+        }
         self.health.mark_failed();
         drop(self.shared.lock().take());
     }
@@ -195,7 +526,9 @@ impl Drop for Backend {
 }
 
 impl gpu::Gpu for Backend {
-    fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
+        Some(self.stats.clone())
+    }
     fn as_any(&self) -> &dyn Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn Any + Sync + Send> { self as Arc<dyn Any + Sync + Send> }
     fn manager(&self) -> Option<&dyn gpu::GpuManager> { None }
@@ -223,6 +556,7 @@ impl gpu::Gpu for Backend {
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    fn supports_high_priority(&self) -> bool { Self::supports_high_priority(self) }
     /// The features the 7.1.12 file layer reported for the M3 runtime: VM status (not its
     /// mirror), scheduled queues, and the SoC's optional render and compute features.
     fn feature_flags(&self) -> u64 {

@@ -46,6 +46,8 @@ impl std::fmt::Display for BStr<'_>{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)
 struct VmStatus{error:AtomicI32,reported_error:AtomicI32,client_closed:AtomicBool,teardown_expired:AtomicBool,warned:AtomicBool,recovery_guilty:AtomicBool,tgid:i32,comm:[u8;16],mirror:Mutex<Option<Mirror>>}
 impl VmStatus {
  fn new(word:*mut i32)->Self{Self{error:AtomicI32::new(0),reported_error:AtomicI32::new(0),client_closed:AtomicBool::new(false),teardown_expired:AtomicBool::new(false),warned:AtomicBool::new(false),recovery_guilty:AtomicBool::new(false),tgid:1,comm:*b"host-test\0\0\0\0\0\0\0",mirror:Mutex(StdMutex::new(Some(Mirror{word})))}}
+    // This fixture has no submitters waiting for queue budget.
+    fn wake_budget_waiters(&self) {}
 __STATUS__
 }
 mod g17 {use super::*;__POLICY__}
@@ -76,7 +78,7 @@ impl JobFence{
 }
 struct Shared{crashed:AtomicBool,submits:AtomicU32,submit_result:Result}
 impl Shared{fn submit(&self,_:Arc<Job>)->Result{self.submits.fetch_add(1,Ordering::SeqCst);self.submit_result}}
-struct Job{started:AtomicBool,vm:Arc<Vm>,progress:Progress,_guard:Guard,fence:JobFence,context:AtomicU32,binding:Mutex<Option<Binding>>}
+struct Job{started:AtomicBool,collateral:AtomicBool,vm:Arc<Vm>,progress:Progress,_guard:Guard,fence:JobFence,context:AtomicU32,binding:Mutex<Option<Binding>>}
 impl Job {__JOB__}
 type Completions=Vec<Result>;
 fn complete(done:&mut Completions,_job:&Arc<Job>,result:Result){done.push(result);}
@@ -94,7 +96,7 @@ impl HostFirmware{
 fn make_job(own:Option<Error>)->(Arc<Job>,Box<AtomicI32>){
  let mut mirror=Box::new(AtomicI32::new(0));let vm=Arc::new(Vm{status:VmStatus::new((&mut *mirror as *mut AtomicI32).cast()),refuse_binding:AtomicBool::new(false),next_slot:AtomicU32::new(7),allocations:AtomicU32::new(0),binding_drops:Arc::new(AtomicU32::new(0))});
  if let Some(error)=own{vm.status.record(error);}
- let job=Arc::new(Job{started:AtomicBool::new(false),vm:vm.clone(),progress:Progress{signaled:AtomicBool::new(false),next:AtomicU32::new(0),sent:AtomicU32::new(0)},_guard:Guard{quarantines:AtomicU32::new(0)},fence:JobFence{vm,signals:AtomicU32::new(0),result:AtomicI32::new(0),saw_sticky:AtomicI32::new(0),saw_report:AtomicI32::new(0),saw_mirror:AtomicI32::new(0)},context:AtomicU32::new(0),binding:Mutex(StdMutex::new(None))});
+ let job=Arc::new(Job{started:AtomicBool::new(false),collateral:AtomicBool::new(false),vm:vm.clone(),progress:Progress{signaled:AtomicBool::new(false),next:AtomicU32::new(0),sent:AtomicU32::new(0)},_guard:Guard{quarantines:AtomicU32::new(0)},fence:JobFence{vm,signals:AtomicU32::new(0),result:AtomicI32::new(0),saw_sticky:AtomicI32::new(0),saw_report:AtomicI32::new(0),saw_mirror:AtomicI32::new(0)},context:AtomicU32::new(0),binding:Mutex(StdMutex::new(None))});
  (job,mirror)
 }
 fn shared(crashed:bool,result:Result)->Arc<Shared>{Arc::new(Shared{crashed:AtomicBool::new(crashed),submits:AtomicU32::new(0),submit_result:result})}
@@ -118,7 +120,7 @@ fn main(){
   assert_eq!(job.fence.signals.load(Ordering::SeqCst),1,"dependency completion must signal once");
   assert_eq!(job.vm.status.get(),0,"duplicate completion must not poison VM");
   // A later job on the same VM is admitted despite the reported client error.
-  let later=Arc::new(Job{started:AtomicBool::new(false),vm:job.vm.clone(),progress:Progress{signaled:AtomicBool::new(false),next:AtomicU32::new(0),sent:AtomicU32::new(0)},_guard:Guard{quarantines:AtomicU32::new(0)},fence:JobFence{vm:job.vm.clone(),signals:AtomicU32::new(0),result:AtomicI32::new(0),saw_sticky:AtomicI32::new(0),saw_report:AtomicI32::new(0),saw_mirror:AtomicI32::new(0)},context:AtomicU32::new(0),binding:Mutex(StdMutex::new(None))});
+  let later=Arc::new(Job{started:AtomicBool::new(false),collateral:AtomicBool::new(false),vm:job.vm.clone(),progress:Progress{signaled:AtomicBool::new(false),next:AtomicU32::new(0),sent:AtomicU32::new(0)},_guard:Guard{quarantines:AtomicU32::new(0)},fence:JobFence{vm:job.vm.clone(),signals:AtomicU32::new(0),result:AtomicI32::new(0),saw_sticky:AtomicI32::new(0),saw_report:AtomicI32::new(0),saw_mirror:AtomicI32::new(0)},context:AtomicU32::new(0),binding:Mutex(StdMutex::new(None))});
   later.start(&device,&[Fence(1)]);assert_eq!(device.submits.load(Ordering::SeqCst),1,"successful dependencies after report must submit");
  }
  for own in [EIO,EINVAL]{for input in [ECANCELED,EIO,ENODEV,ETIMEDOUT,EINVAL]{
@@ -222,6 +224,18 @@ fn main(){
   status.report_failure(EIO);
   assert!(status.warned.load(Ordering::SeqCst),"a closed client's device loss is still warned about");
  }
+ // A collateral timeout reports the error without quarantining or poisoning the VM.
+ {
+  let(job,mirror)=make_job(None);
+  job.bind().unwrap();
+  job.collateral.store(true,Ordering::Release);
+  job.complete(Err(ETIMEDOUT));
+  assert_eq!(job._guard.quarantines.load(Ordering::SeqCst),0,"collateral timeout must not quarantine");
+  assert_eq!(job.vm.status.get(),0,"collateral timeout must not poison VM");
+  assert_eq!(n(&job.fence.saw_report),ETIMEDOUT.to_errno(),"collateral error must be reported");
+  assert_eq!(mirror.load(Ordering::SeqCst),ETIMEDOUT.to_errno(),"collateral error must reach mirror");
+  assert!(job.binding.lock().is_none(),"collateral timeout releases drained binding");
+ }
  println!("PASS: production job/prefix/status bodies: input errors, binding reuse/release/retention, exhaustion retry, published-prefix lifetime and isolation");
 }
 '''
@@ -272,7 +286,9 @@ def main():
             "success-refused": ("if let Some(status) = failed {", "if let Some(status) = failed.or(Some(-125)) {", "successful dependencies after report must submit"),
             "dependency-completes-twice": ("    fn finish_dependency(&self, error: Error) {\n        if self.progress.signaled.swap(true, Ordering::AcqRel) {\n            return;\n        }", "    fn finish_dependency(&self, error: Error) {", "dependency completion must signal once"),
             "mirror-not-published": ("unsafe { AtomicI32::from_ptr(mirror.word) }.store(error, Ordering::SeqCst);", "let _ = mirror;", "mirror must precede fence signal"),
-            "failed-engine-releases-binding": ("if result.is_ok() || !engine {", "if true {", "failed engine completion must retain binding"),
+            "failed-engine-releases-binding": ("if result.is_ok() || !engine || collateral {", "if true {", "failed engine completion must retain binding"),
+            "collateral-quarantines": ("if engine && !collateral {", "if engine {", "collateral timeout must not quarantine"),
+            "collateral-poisons-vm": ("if collateral {\n                    self.vm.status.report_failure(error);", "if false {\n                    self.vm.status.report_failure(error);", "collateral timeout must not poison VM"),
             "binding-release-leaks": ("drop(self.binding.lock().take());", "let _ = self;", "release_binding must drop exactly once"),
             "bound-job-rebinds": ("if slot.is_none() {", "if true {", "repeated bind must keep existing binding"),
             "slot-exhaustion-not-retried": ("self.engine.slot_wait = true;", "self.engine.slot_wait = false;", "slot exhaustion must request retry"),

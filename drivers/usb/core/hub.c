@@ -1124,6 +1124,26 @@ unlock:
 static void hub_init_func2(struct work_struct *ws);
 static void hub_init_func3(struct work_struct *ws);
 
+/*
+ * Whether every port the hub powers still reports its power on. Setting PORT_POWER on such a
+ * port starts no power-on sequence, so there is no PwrOn2PwrGood time to wait for; a port
+ * that reports its power off, or whose status can't be read, still gets the full wait.
+ */
+static bool hub_ports_kept_power(struct usb_hub *hub)
+{
+	u16 portstatus, portchange;
+	int port1;
+
+	for (port1 = 1; port1 <= hub->hdev->maxchild; port1++) {
+		if (!test_bit(port1, hub->power_bits))
+			continue;
+		if (usb_hub_port_status(hub, port1, &portstatus, &portchange) ||
+		    !usb_port_is_power_on(hub, portstatus))
+			return false;
+	}
+	return true;
+}
+
 static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 {
 	struct usb_device *hdev = hub->hdev;
@@ -1210,7 +1230,7 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 						"LS/FS devices and hubs may not work under this hub\n");
 				}
 			}
-			hub_power_on(hub, true);
+			hub_power_on(hub, !hub_ports_kept_power(hub));
 		} else {
 			hub_power_on(hub, true);
 		}
@@ -3314,8 +3334,8 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		status = set_port_feature(hub->hdev, port1, (warm ?
 					USB_PORT_FEAT_BH_PORT_RESET :
 					USB_PORT_FEAT_RESET));
-		if (status == -ENODEV) {
-			;	/* The hub is gone */
+		if (status == -ENODEV || status == -ESHUTDOWN) {
+			;	/* The hub or its host controller is gone */
 		} else if (status) {
 			dev_err(&port_dev->dev,
 					"cannot %sreset (err = %d)\n",
@@ -3334,6 +3354,7 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 		 * reset attempts to avoid warm reset loop.
 		 */
 		if (status == 0 || status == -ENOTCONN || status == -ENODEV ||
+		    status == -ESHUTDOWN ||
 		    (status == -EBUSY && i == PORT_RESET_TRIES - 1)) {
 			usb_clear_port_feature(hub->hdev, port1,
 					USB_PORT_FEAT_C_RESET);
@@ -5054,7 +5075,7 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	}
 	if (port_dev->child && set_state)
 		usb_set_device_state(port_dev->child, USB_STATE_NOTATTACHED);
-	if (ret && ret != -ENODEV)
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		dev_err(&port_dev->dev, "cannot disable (err = %d)\n", ret);
 	return ret;
 }
@@ -6685,7 +6706,8 @@ static int usb_reset_and_verify_device(struct usb_device *udev)
 		 * Other endpoints will be handled by re-enumeration. */
 		usb_ep0_reinit(udev);
 		ret = hub_port_init(parent_hub, udev, port1, i, &descriptor);
-		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV)
+		if (ret >= 0 || ret == -ENOTCONN || ret == -ENODEV ||
+		    ret == -ESHUTDOWN)
 			break;
 	}
 	mutex_unlock(hcd->address0_mutex);

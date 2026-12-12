@@ -4,17 +4,17 @@
  * the shared PCIe block the wake brings back, and the port controllers' sleep power state.
  * Included at the end of each board's device tree, after the nodes it refers to.
  *
- * The boot core's power gate (cluster_pwrgate), the internal display's power words (dcp_power)
- * and the DCP DART's PS write-disable bit are in t8142-j813-j815.dtsi (aurora-silicon/linux#1942,
- * #1941).
+ * The boot core's power gate (cluster_pwrgate) is in t8142.dtsi; the internal display's power
+ * words (dcp_power) and the DCP DART's PS write-disable bit are in t8142-j813-j815.dtsi
+ * (aurora-silicon/linux#1942, #1941).
  */
 
 #include <dt-bindings/gpio/gpio.h>
 
 /*
  * Suspend-to-RAM (apple,t8142-sleep): derived from macOS 27.2.1 and T8132's measurements, and
- * dry-run gated in the driver (apple_sleep.deep, apple_sleep.untested_commit). The J813 and J815
- * ADTs (27.0) differ only in audio, product and CLPC power-limit properties: every block, wake
+ * run through full deep sleeps and wakes on J813 and J815, where it is the default sleep state.
+ * The J813 and J815 ADTs (27.0) differ only in audio, product and CLPC power-limit properties: every block, wake
  * source, GPIO and PCIe window below is the same on both.
  */
 &{/soc} {
@@ -25,9 +25,8 @@
 	 * and nine status words), [1] (ps-aon), /arm-io/wdt, nub-spmi0, nub-spmi-a0, the
 	 * PMC's voter floors (as &pmc), and the SoC and DCS perf-state words that
 	 * AppleT8142PMGR::setPerfState writes (reg[2] + 0x24000, + 0x25000).
-	 * Derived from macOS 27.2.1 and T8132's measurements, never run on an M5: the driver
-	 * stops each sleep at a dry run unless booted with apple_sleep.untested_commit=1,
-	 * and deep sleep is only used when asked for (mem_sleep).
+	 * Deep sleep is the default sleep state on both boards; the driver no longer stops it at
+	 * a dry run.
 	 */
 	sleep: sleep-controller@380700000 {
 		compatible = "apple,t8142-sleep";

@@ -2,8 +2,9 @@
 /*
  * Apple AVE MCTF: V4L2 memory-to-memory temporal noise filter
  *
- * One NV12 1920x1080 picture in on OUTPUT, the filtered picture out on
- * CAPTURE, with the OUTPUT timestamp; ave-mctf.c has the command order.
+ * One V4L2_PIX_FMT_APPLE_L8V0 1920x1080 picture in on OUTPUT, the filtered
+ * picture out on CAPTURE, with the OUTPUT timestamp; ave-mctf.c has the
+ * command order.
  * The firmware keeps the temporal history itself; a session runs from
  * STREAMON to STREAMOFF, so the next
  * STREAMON starts again with no history. The strength control applies at
@@ -28,19 +29,15 @@
 
 #define AVE_MCTF_DRIVER		"apple-ave"
 #define AVE_MCTF_CARD		"Apple AVE MCTF"
-#define AVE_MCTF_STRIDE		AVE_MCTF_WIDTH
-/*
- * The pictures are 1080 lines; the buffer has room for 1088 like the
- * firmware's own surfaces, so a 16-line aligned write stays inside it.
- */
-#define AVE_MCTF_SIZEIMAGE	(AVE_MCTF_STRIDE * ALIGN(AVE_MCTF_HEIGHT, 16) * 3 / 2)
 #define AVE_MCTF_POLL_MS	2
 
 /*
- * NV12 is converted on the CPU; V4L2_PIX_FMT_APPLE_L8V0 is the engine's own
- * lossless form (the platform scaler reads and writes it), copied as is.
+ * The MCTF engine only processes Apple's lossless compressed 4:2:0 form
+ * (V4L2_PIX_FMT_APPLE_L8V0); the platform scaler converts NV12 <-> L8V0.
+ * Keeping raw formats off this fixed-1080p filter also prevents GStreamer's
+ * v4l2 plugin from binding generic v4l2convert to MCTF ahead of the scaler.
  */
-static const u32 ave_mctf_formats[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_APPLE_L8V0 };
+static const u32 ave_mctf_formats[] = { V4L2_PIX_FMT_APPLE_L8V0 };
 
 static bool ave_mctf_format_ok(u32 fourcc)
 {
@@ -54,20 +51,13 @@ static void ave_mctf_fill(struct v4l2_pix_format_mplane *f)
 {
 	struct ave_cmp420_geom g;
 
-	if (!ave_mctf_format_ok(f->pixelformat))
-		f->pixelformat = V4L2_PIX_FMT_NV12;
+	f->pixelformat = V4L2_PIX_FMT_APPLE_L8V0;
 	f->width = AVE_MCTF_WIDTH;
 	f->height = AVE_MCTF_HEIGHT;
 	f->num_planes = 1;
-	if (f->pixelformat == V4L2_PIX_FMT_APPLE_L8V0 &&
-	    !ave_cmp420_geom(&g, AVE_MCTF_WIDTH, AVE_MCTF_HEIGHT)) {
-		f->plane_fmt[0].bytesperline = g.y_pitch;
-		f->plane_fmt[0].sizeimage = g.bytes;
-	} else {
-		f->pixelformat = V4L2_PIX_FMT_NV12;
-		f->plane_fmt[0].bytesperline = AVE_MCTF_STRIDE;
-		f->plane_fmt[0].sizeimage = AVE_MCTF_SIZEIMAGE;
-	}
+	ave_cmp420_geom(&g, AVE_MCTF_WIDTH, AVE_MCTF_HEIGHT);
+	f->plane_fmt[0].bytesperline = g.y_pitch;
+	f->plane_fmt[0].sizeimage = g.bytes;
 	f->field = V4L2_FIELD_NONE;
 	if (f->colorspace == V4L2_COLORSPACE_DEFAULT) {
 		f->colorspace = V4L2_COLORSPACE_REC709;
@@ -126,7 +116,7 @@ static int ave_mctf_try_fmt(struct file *file, void *priv,
 	return 0;
 }
 
-/* Only 1920x1080 is filtered, NV12 or lossless; anything else is refused. */
+/* Only 1920x1080 lossless (V4L2_PIX_FMT_APPLE_L8V0) is filtered; anything else is refused. */
 static int ave_mctf_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
@@ -143,7 +133,7 @@ static int ave_mctf_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
-static const struct v4l2_ioctl_ops ave_mctf_ioctl_ops = {
+const struct v4l2_ioctl_ops ave_mctf_ioctl_ops = {
 	.vidioc_querycap = ave_mctf_querycap,
 	.vidioc_enum_fmt_vid_cap = ave_mctf_enum_fmt,
 	.vidioc_enum_fmt_vid_out = ave_mctf_enum_fmt,
@@ -268,80 +258,64 @@ static int ave_mctf_job_ready(void *priv)
 		v4l2_m2m_num_dst_bufs_ready(m2m));
 }
 
-/* Log every distinct metadata byte of one plane of the CPU surface copy */
-static void ave_mctf_log_meta(struct ave_ctx *ctx, const char *plane, bool chroma)
-{
-	const struct ave_session *sess = ctx->sess;
-	unsigned int distinct = 0;
-	u16 hist[256];
-	char line[128];
-	int len = 0;
-
-	ave_cmp420_meta_hist(&sess->mctf_geom, sess->mctf_surf, chroma, hist);
-	line[0] = 0;
-	for (unsigned int v = 0; v < ARRAY_SIZE(hist); v++) {
-		if (!hist[v])
-			continue;
-		distinct++;
-		if (len < (int)sizeof(line) - 16)
-			len += scnprintf(line + len, sizeof(line) - len, " %02x:%u",
-					 v, hist[v]);
-	}
-	dev_dbg(ctx->ave->dev, "MCTF frame %u %s metadata, %u values:%s%s\n",
-		ctx->dst_sequence, plane, distinct, line,
-		len < (int)sizeof(line) - 16 ? "" : " ...");
-}
-
 /*
- * Read the output surface of @slot into @dst as NV12. Block forms the
- * reader does not know show the marker colour.
- * The debug log counts the tile kinds of every frame.
+ * Copy the filtered lossless surface of @slot into @dst unless the engine
+ * wrote directly to @dst.
  */
 static int ave_mctf_get_picture(struct ave_ctx *ctx, unsigned int slot,
 				struct vb2_v4l2_buffer *dst)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_cmp420_geom *g = &sess->mctf_geom;
-	size_t luma = (size_t)sess->p.stride * sess->p.height;
 	const u8 *from = sess->mctf_out[slot].cpu;
 	u8 *to = vb2_plane_vaddr(&dst->vb2_buf, 0);
-	struct ave_cmp420_stats ys, cs;
 
-	if (!from || !to || !sess->mctf_surf || !sess->mctf_lin)
-		return -EFAULT;
-	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_APPLE_L8V0) {
-		if (vb2_plane_size(&dst->vb2_buf, 0) < g->bytes)
-			return -EINVAL;
-		if (!sess->slot[slot].mctf_direct)
-			memcpy(to, from, g->bytes);
-		return 0;
-	}
-	if (vb2_plane_size(&dst->vb2_buf, 0) < luma * 3 / 2)
+	if (vb2_plane_size(&dst->vb2_buf, 0) < g->bytes)
 		return -EINVAL;
-	memcpy(sess->mctf_surf, from, g->bytes);
+	if (!sess->slot[slot].mctf_direct) {
+		if (!from || !to)
+			return -EFAULT;
+		memcpy(to, from, g->bytes);
+	}
 	if (READ_ONCE(ctx->ave->mctf_capture) && ctx->ave->mctf_surf_dump[0] &&
 	    ctx->ave->mctf_surf_dump[1] && sess->mctf_in[sess->slot[slot].mctf_input].cpu) {
-		memcpy(ctx->ave->mctf_surf_dump[0],
-		       sess->mctf_in[sess->slot[slot].mctf_input].cpu, g->bytes);
-		memcpy(ctx->ave->mctf_surf_dump[1], sess->mctf_surf, g->bytes);
-		dev_dbg(ctx->ave->dev, "MCTF frame %u: surfaces captured\n",
-			ctx->dst_sequence);
+		const u8 *out = sess->slot[slot].mctf_direct ? to : from;
+
+		if (out) {
+			memcpy(ctx->ave->mctf_surf_dump[0],
+			       sess->mctf_in[sess->slot[slot].mctf_input].cpu, g->bytes);
+			memcpy(ctx->ave->mctf_surf_dump[1], out, g->bytes);
+			dev_dbg(ctx->ave->dev, "MCTF frame %u: surfaces captured\n",
+				ctx->dst_sequence);
+		}
 	}
-	ave_cmp420_unpack(g, sess->mctf_surf, sess->mctf_lin,
-			  sess->mctf_lin + luma, sess->p.stride, &ys, &cs);
-	memcpy(to, sess->mctf_lin, luma * 3 / 2);
-	dev_dbg(ctx->ave->dev,
-		"MCTF frame %u slot %u tiles raw/solid/mixed/other: Y %u/%u/%u/%u CbCr %u/%u/%u/%u; blocks raw/solid/coded/other: Y %u/%u/%u/%u CbCr %u/%u/%u/%u\n",
-		ctx->dst_sequence, slot,
-		ys.tiles_raw, ys.tiles_solid, ys.tiles_mixed, ys.tiles_other,
-		cs.tiles_raw, cs.tiles_solid, cs.tiles_mixed, cs.tiles_other,
-		ys.raw, ys.solid, ys.coded, ys.other, cs.raw, cs.solid, cs.coded, cs.other);
-	ave_mctf_log_meta(ctx, "Y", false);
-	ave_mctf_log_meta(ctx, "CbCr", true);
 	return 0;
 }
 
 /* Hand answered frames back, in answer order. Caller holds hw_lock. */
+static bool ave_mctf_consume_dma_fault(struct ave_ctx *ctx, struct ave_slot *s,
+				       bool companion)
+{
+	struct ave_session *sess = ctx->sess;
+	bool faulted = s->dma_faulted ||
+		       apple_ave_dma_fault_sync(ctx->ave->dma_faults) !=
+			       s->dma_faults;
+
+	if (companion) {
+		if (faulted) {
+			s->dma_faulted = true;
+			sess->mctf_companion_faulted = true;
+		}
+		return faulted;
+	}
+
+	faulted = faulted || sess->mctf_companion_faulted;
+	sess->mctf_companion_faulted = false;
+	if (faulted)
+		s->dma_faulted = true;
+	return faulted;
+}
+
 static void ave_mctf_deliver(struct ave_ctx *ctx)
 {
 	struct ave_session *sess = ctx->sess;
@@ -350,22 +324,34 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 		unsigned int slot = sess->done_fifo[sess->done_head];
 		struct ave_slot *s = &sess->slot[slot];
 		enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+		bool dma_faulted;
 
 		if (!s->dst) {	/* the companion command: nothing to deliver */
+			dma_faulted = ave_mctf_consume_dma_fault(ctx, s, true);
 			if (s->status)
 				dev_warn_ratelimited(ctx->ave->dev,
 						     "MCTF slot %u: firmware status %#x\n",
 						     slot, s->status);
+			else if (dma_faulted)
+				dev_warn_ratelimited(ctx->ave->dev,
+						     "MCTF slot %u: auxiliary DMA fault\n",
+						     slot);
 			sess->done_head = (sess->done_head + 1) % AVE_MAX_SLOTS;
 			sess->done_count--;
 			atomic_dec(&ctx->ready);
 			s->done = false;
 			continue;
 		}
+		dma_faulted = ave_mctf_consume_dma_fault(ctx, s, false);
 		if (s->status) {
 			dev_warn_ratelimited(ctx->ave->dev,
 					     "MCTF frame %u: firmware status %#x\n",
 					     ctx->dst_sequence, s->status);
+			state = VB2_BUF_STATE_ERROR;
+		} else if (dma_faulted) {
+			dev_warn_ratelimited(ctx->ave->dev,
+					     "MCTF frame %u: auxiliary DMA fault\n",
+					     ctx->dst_sequence);
 			state = VB2_BUF_STATE_ERROR;
 		}
 		if (state == VB2_BUF_STATE_DONE && ave_mctf_get_picture(ctx, slot, s->dst))
@@ -406,6 +392,7 @@ static int ave_mctf_submit(struct ave_ctx *ctx)
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct ave_session *sess = ctx->sess;
 	struct vb2_v4l2_buffer *src, *dst;
+	u64 pair_faults;
 	bool first;
 	int ret;
 
@@ -416,9 +403,14 @@ static int ave_mctf_submit(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(m2m);
 	src->sequence = ctx->src_sequence++;
 	first = !sess->frames;
+	pair_faults = apple_ave_dma_fault_count(ctx->ave->dma_faults);
+	sess->mctf_companion_faulted = false;
 	ret = ave_mctf_cmd_process(ctx, 0, src, first ? dst : NULL, !first);
-	if (!ret && !first)
+	if (!ret && !first) {
 		ret = ave_mctf_cmd_process(ctx, 1, src, dst, false);
+		if (!ret)
+			sess->slot[1].dma_faults = pair_faults;
+	}
 	if (ret) {
 		/* Nothing of this frame is pinned unless its delivering command went out. */
 		if (!(first ? sess->slot[0].dst == dst : sess->slot[1].dst == dst)) {
@@ -628,3 +620,86 @@ void ave_mctf_unregister(struct ave_dev *ave)
 	v4l2_m2m_release(ave->mctf_m2m);
 	ave->mctf_registered = false;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVE_CMD_KUNIT_TEST)
+#include <kunit/test.h>
+#include <linux/of.h>
+
+static void ave_mctf_dma_test_put_faults(void *data)
+{
+	apple_ave_dma_faults_put(data);
+}
+
+static void ave_mctf_dma_fault_pair_test(struct kunit *test)
+{
+	struct device_node *pd;
+	struct apple_ave_dma_faults *faults;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	u64 snap;
+
+	pd = kunit_kzalloc(test, sizeof(*pd), GFP_KERNEL);
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pd);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	of_node_init(pd);
+
+	faults = apple_ave_dma_faults_get(pd);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(faults));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_mctf_dma_test_put_faults,
+						  faults),
+			0);
+	ave->dma_faults = faults;
+	ctx->ave = ave;
+	ctx->sess = sess;
+
+	/* 1. Companion fault propagates to the paired delivery slot. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	apple_ave_dma_fault_record(faults);
+	sess->slot[1].dma_faults = apple_ave_dma_fault_count(faults);
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	KUNIT_EXPECT_TRUE(test, sess->mctf_companion_faulted);
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+	KUNIT_EXPECT_FALSE(test, sess->mctf_companion_faulted);
+
+	/* 2. Next clean pair stays unfaulted. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	sess->slot[1].dma_faults = snap;
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+
+	/* 3. Fault arriving after reply and before delivery still fails slot 1. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	sess->slot[1].dma_faults = snap;
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	apple_ave_dma_fault_record(faults);
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+}
+
+static struct kunit_case ave_mctf_dma_test_cases[] = {
+	KUNIT_CASE(ave_mctf_dma_fault_pair_test),
+	{}
+};
+
+static struct kunit_suite ave_mctf_dma_test_suite = {
+	.name = "apple-ave-mctf-dma",
+	.test_cases = ave_mctf_dma_test_cases,
+};
+
+kunit_test_suite(ave_mctf_dma_test_suite);
+#endif

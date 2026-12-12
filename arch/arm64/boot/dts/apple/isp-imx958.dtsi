@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Front camera presets for the 12 MP IMX958 Center Stage camera of the M4
+ * Macs (MacBook Air J713/J715, MacBook Pro J604/J614s/J616s/J614c/J616c,
+ * iMac J623/J624). These Macs share the camera module and its ISP firmware
+ * configurations.
+ */
+
+&isp {
+	/*
+	 * The front camera, an IMX958: firmware configuration 6, two stacked
+	 * 3040x2880 frames of which the ISP processes the first, as macOS streams
+	 * it. Each size is cropped from the centre of that frame and scaled by the
+	 * ISP: landscape sizes take 2688 of its 3040 columns, portrait and square
+	 * sizes 2688 of its rows. That is about the framing macOS shows, and
+	 * leaves out the lens's strongly bent outer edge.
+	 */
+	sensor-presets {
+		/* 1920x1080 */
+		preset0 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1920 1080>;
+			apple,crop = <176 684 2688 1512>;
+		};
+		/* 640x480 */
+		preset1 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <640 480>;
+			apple,crop = <176 432 2688 2016>;
+		};
+		/* 1280x720 */
+		preset2 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1280 720>;
+			apple,crop = <176 684 2688 1512>;
+		};
+		/* 1760x1328 */
+		preset3 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1760 1328>;
+			apple,crop = <176 426 2688 2028>;
+		};
+		/* 1328x1760 */
+		preset4 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1328 1760>;
+			apple,crop = <506 96 2028 2688>;
+		};
+		/* 1552x1552 */
+		preset5 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1552 1552>;
+			apple,crop = <176 96 2688 2688>;
+		};
+		/* 1080x1920 */
+		preset6 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1080 1920>;
+			apple,crop = <764 96 1512 2688>;
+		};
+		/* 1280x960 */
+		preset7 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <1280 960>;
+			apple,crop = <176 432 2688 2016>;
+		};
+		/* 960x1280 */
+		preset8 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <960 1280>;
+			apple,crop = <512 96 2016 2688>;
+		};
+		/* 3040x2880 (full sensor) */
+		preset9 {
+			apple,config-index = <6>;
+			apple,input-size = <3040 5760>;
+			apple,output-size = <3040 2880>;
+			apple,crop = <0 0 3040 2880>;
+		};
+	};
+};

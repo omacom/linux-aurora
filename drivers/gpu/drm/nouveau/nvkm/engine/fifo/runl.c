@@ -27,6 +27,7 @@
 #include "runq.h"
 
 #include <core/gpuobj.h>
+#include <subdev/fb.h>
 #include <subdev/timer.h>
 #include <subdev/top.h>
 
@@ -270,10 +271,15 @@ nvkm_runl_update_pending(struct nvkm_runl *runl)
 void
 nvkm_runl_update_locked(struct nvkm_runl *runl, bool wait)
 {
+	struct nvkm_device *device = runl->fifo->engine.subdev.device;
+	struct nvkm_ram *ram = device->fb ? device->fb->ram : NULL;
+
 	if (atomic_xchg(&runl->changed, 0) && runl->func->update) {
+		nvkm_ram_fb_active_get(ram);
 		runl->func->update(runl);
 		if (wait)
 			runl->func->wait(runl);
+		nvkm_ram_fb_active_put(ram);
 	}
 }
 

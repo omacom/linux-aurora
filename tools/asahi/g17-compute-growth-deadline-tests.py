@@ -41,7 +41,8 @@ def fixture():
                .replace('super::freelist::ComputeCapacity', 'ComputeCapacity'))
     return r'''
 #![allow(dead_code)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell, RefMut};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex,MutexGuard,atomic::{AtomicBool,AtomicU64,Ordering,fence}};
 type Result<T=()> = std::result::Result<T,i32>;
 type KBox<T> = Box<T>;
@@ -49,7 +50,7 @@ type KVec<T> = Vec<T>;
 const EIO:i32=-5;const EAGAIN:i32=-11;const ENODEV:i32=-19;const EBUSY:i32=-16;const ECANCELED:i32=-125;
 const RECOVERY_WAIT_MS:u32=26_000;
 static NOW:AtomicU64=AtomicU64::new(0);static ALIAS:AtomicBool=AtomicBool::new(false);static PAGES:AtomicBool=AtomicBool::new(false);
-static RESERVED:AtomicBool=AtomicBool::new(false);static ABORTED:AtomicBool=AtomicBool::new(false);
+static RESERVED:AtomicBool=AtomicBool::new(false);static ABORTED:AtomicBool=AtomicBool::new(false);static RETURNED:AtomicBool=AtomicBool::new(false);
 fn now_ns()->u64{NOW.load(Ordering::SeqCst)}
 mod kernel{pub mod time{
  pub struct Delta(pub u64);impl Delta{pub fn from_millis(ms:u64)->Self{Self(ms)}}
@@ -70,7 +71,7 @@ struct Context;impl Context{fn vm(&self)->&Vm{&Vm}}
 // A G17P compute pool is sized in blocks; the sizes only flow through here.
 type ComputeCapacity=usize;
 struct Backend{shared:Shared,context:Context,owner:u64}
-struct Allocator<'a>{dev:&'a (),uat:&'a ()}
+struct Allocator<'a>{dev:&'a (),uat:&'a (),client:Option<&'a ()>}
 struct Pages;struct Alias;
 impl Pages{
  fn for_compute(_:&Allocator<'_>,_:ComputeCapacity,_:Option<&()>)->Result<Self>{PAGES.store(true,Ordering::SeqCst);Ok(Self)}
@@ -78,7 +79,9 @@ impl Pages{
 }
 impl Drop for Pages{fn drop(&mut self){PAGES.store(false,Ordering::SeqCst);}}
 impl Drop for Alias{fn drop(&mut self){ALIAS.store(false,Ordering::SeqCst);}}
-mod compute{pub(crate) use crate::Queue;}
+mod compute{pub(crate) use crate::{Queue,Vacated};}
+// What a queue or a builder gives back to its owner.
+struct Vacated;impl Vacated{fn drop_aliases(&mut self){}}
 const COMPUTE_CHANNELS_MAX:usize=3;
 ''' + aliases + r'''
 struct Queue{fresh:bool}
@@ -87,19 +90,43 @@ impl Queue{
  fn pool_fits(&self,_:usize)->bool{false}
  fn begin_growth(&mut self,_:&(),_:usize)->Result<bool>{Ok(false)}
  fn growth_token(&self)->Option<u64>{Some(7)}
- fn finish_growth(&mut self,_:&(),_:&mut Option<Pages>,_:&mut Option<Alias>)->Result{Err(EAGAIN)}
+ fn finish_growth(&mut self,_:&(),_:&mut Option<Pages>,_:&mut Option<Alias>)->Result<Vacated>{Err(EAGAIN)}
+ fn take_backing(&mut self)->Vacated{Vacated}
  fn abort_growth(&mut self,t:u64)->Result<Option<bool>>{assert_eq!(t,7);ABORTED.store(true,Ordering::SeqCst);Ok(Some(self.fresh))}
 }
 impl Drop for Queue{fn drop(&mut self){if self.fresh{assert!(RESERVED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst),"growth aliases must precede fresh QID return");}}}
 #[derive(Clone,Copy)]struct ComputeReservation;
-struct Entry{reservation:ComputeReservation,queue:Option<Box<Queue>>}
+struct QueueSlot(RefCell<Option<Box<Queue>>>);
+struct QueueGuard<'a>(RefMut<'a, Option<Box<Queue>>>);
+impl Deref for QueueGuard<'_> {
+ type Target = Queue;
+ fn deref(&self) -> &Queue { self.0.as_deref().unwrap() }
+}
+impl DerefMut for QueueGuard<'_> {
+ fn deref_mut(&mut self) -> &mut Queue { self.0.as_deref_mut().unwrap() }
+}
+impl QueueSlot {
+ fn new(q: Option<Box<Queue>>) -> Self { Self(RefCell::new(q)) }
+ fn as_deref(&self) -> Option<QueueGuard<'_>> {
+  let g = self.0.borrow_mut();
+  if g.is_some() { Some(QueueGuard(g)) } else { None }
+ }
+ fn as_deref_mut(&mut self) -> Option<QueueGuard<'_>> { self.as_deref() }
+ fn take(&mut self) -> Option<Box<Queue>> { self.0.get_mut().take() }
+}
+struct Entry{reservation:ComputeReservation,queue:QueueSlot}
 struct Registry{compute:Vec<Option<Entry>>}
 impl Registry{
- fn compute(&self,_:u64)->Option<&Queue>{self.compute[0].as_ref().unwrap().queue.as_deref()}
- fn compute_mut(&mut self,_:u64)->Option<&mut Queue>{self.compute[0].as_mut().unwrap().queue.as_deref_mut()}
- fn compute_primary(&mut self,owner:u64)->Option<&mut Queue>{self.compute_mut(owner)}
+ fn compute(&self,_:u64)->Option<QueueGuard<'_>>{self.compute[0].as_ref().unwrap().queue.as_deref()}
+ fn compute_primary(&self,owner:u64)->Option<QueueGuard<'_>>{self.compute(owner)}
  fn drain_compute_siblings(&mut self,_:u64,_:&mut PerChannel<Uninstalled>)->Result{Ok(())}
  fn cancel_compute(&mut self,_:ComputeReservation)->Result{assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));RESERVED.store(false,Ordering::SeqCst);Ok(())}
+ // The owner's spare pages: a SUBMIT provisioned them.
+ fn take_pages(&mut self,_:u64,_:ComputeCapacity)->Option<Pages>{PAGES.store(true,Ordering::SeqCst);Some(Pages)}
+ fn recall_backing(&mut self,_:u64,_:ComputeCapacity,_:bool)->bool{false}
+ fn keep_returned(&mut self,_:&mut Vacated){}
+ fn put_back(&mut self,_:u64,pages:Option<Pages>,_:Option<()>,_:Option<()>)->Vacated{
+  if let Some(pages)=pages{std::mem::forget(pages);PAGES.store(false,Ordering::SeqCst);RETURNED.store(true,Ordering::SeqCst);}Vacated}
 }
 struct Primary;impl Primary{fn notify(&self,_:u32)->Result{Ok(())}}
 struct Firmware{queues:Registry,uat:(),init:(),primary:Primary}
@@ -115,16 +142,17 @@ impl Backend{
 }
 fn main(){
  for fresh in [false,true]{for cancel in [false,true]{
-  NOW.store(0,Ordering::SeqCst);ABORTED.store(false,Ordering::SeqCst);RESERVED.store(true,Ordering::SeqCst);
-  let b=Backend{owner:1,context:Context,shared:Shared{preparations:Gate,progress:Available,channels:Available,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:(),primary:Primary,queues:Registry{compute:vec![Some(Entry{reservation:ComputeReservation,queue:Some(Box::new(Queue{fresh}))})]}}))))}};
+  NOW.store(0,Ordering::SeqCst);ABORTED.store(false,Ordering::SeqCst);RESERVED.store(true,Ordering::SeqCst);RETURNED.store(false,Ordering::SeqCst);
+  let b=Backend{owner:1,context:Context,shared:Shared{preparations:Gate,progress:Available,channels:Available,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:(),primary:Primary,queues:Registry{compute:vec![Some(Entry{reservation:ComputeReservation,queue:QueueSlot::new(Some(Box::new(Queue{fresh})))})]}}))))}};
   let check=||{if cancel&&now_ns()>=10_000_000{Err(ECANCELED)}else{Ok(())}};
   let admission=Admission::new(20_000_000,&check);
   assert_eq!(b.grow_compute(42,&admission),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
   assert_eq!(now_ns(),if cancel{10_000_000}else{20_000_000});
   assert!(ABORTED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));
   assert_eq!(RESERVED.load(Ordering::SeqCst),!fresh,"only unpublished QIDs may return without firmware release");
+  assert!(RETURNED.load(Ordering::SeqCst),"unused growth pages must go back to their owner");
  }}
- println!("PASS 4 complete production growth waits: deadline, cancellation, installed retention, fresh rollback and tentative-alias/QID order");
+ println!("PASS 4 complete production growth waits: deadline, cancellation, installed retention, fresh rollback, tentative-alias/QID order and unused pages back to their owner");
 }
 '''
 
@@ -133,7 +161,8 @@ def main():
     source = fixture()
     mutants = [('fixed', source, ''),
                ('ignore-shared-deadline', source.replace('if now_ns() >= self.deadline.get()', 'if false').replace('if remaining == 0 { return Err(EBUSY); }', ''), 'growth admission exceeded'),
-               ('keep-growth-alias', source.replace('                drop(alias.take());', ''), 'growth aliases must precede')]
+               ('keep-growth-alias', source.replace('        drop(alias.take());', ''), 'growth aliases must precede'),
+               ('drop-unused-pages', source.replace('firmware.queues.put_back(self.owner, Some(unused), None, None)', 'drop(unused)'), 'must go back to their owner')]
     with tempfile.TemporaryDirectory(prefix='g17-compute-growth-') as tmp:
         for name, code, expected in mutants:
             if name != 'fixed':

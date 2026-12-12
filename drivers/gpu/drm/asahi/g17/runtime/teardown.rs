@@ -128,10 +128,12 @@ impl Host for Service<'_> {
         self.render.control_backpressured()
     }
     fn publish_release(&mut self, page_va: u64, id: [u8; 4]) -> Result<u32> {
-        Rings::publish_control(
+        let next = Rings::publish_control(
             self.init,
             &ControlRecord::SchedulerStateRelease(self.init.scheduler_release(page_va, id)),
-        )
+        )?;
+        crate::g17::channel::published_release();
+        Ok(next)
     }
     fn notify(&mut self) -> Result {
         self.primary.notify(MSG_CONTROL_NOTIFY)

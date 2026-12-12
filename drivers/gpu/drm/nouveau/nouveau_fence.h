@@ -33,6 +33,7 @@ int  nouveau_fence_wait(struct nouveau_fence *, bool lazy, bool intr);
 int  nouveau_fence_sync(struct nouveau_bo *, struct nouveau_channel *, bool exclusive, bool intr);
 
 struct nouveau_fence_chan {
+	struct nvkm_clk *clk;
 	spinlock_t lock;
 	struct kref fence_ref;
 

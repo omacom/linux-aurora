@@ -877,6 +877,8 @@ t8112-j413 /arm-io/spi4/dp855/lcd-ss | Firmware panel source-driver register-acc
 t8112-j413 /arm-io/spi4/dp855/tcon-registers | Firmware register-access view of the DP855 itself; the panel timing controller represents this hardware.
 t8112-j413 /arm-io/spi4/dp855/lcd-eeprom | Firmware view of panel nonvolatile storage mediated by DP855; no independently addressed host bus endpoint.
 
+t6050-j716s /arm-io/spi4/dp855/lcd-eeprom | Firmware view of panel nonvolatile storage mediated by DP855; no independently addressed host bus endpoint.
+
 # T6050 J716s: virtual PMGR votes, each without a power-state register in the ADT's table.
 t6050-j716s /arm-io/pmgr/power-devices/TRACE_FAB | Virtual PMGR vote with no power-state register in the ADT table; not a separate power controller.
 t6050-j716s /arm-io/pmgr/power-devices/DISPEXT0_DBE | Virtual PMGR vote with no power-state register in the ADT table; not a separate power controller.

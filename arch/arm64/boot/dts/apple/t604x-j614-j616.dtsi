@@ -23,8 +23,6 @@
 		keyboard = &keyboard;
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		/* used by the loader to hand over the display */
@@ -2776,6 +2774,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		status = "disabled";
 	};
@@ -2932,29 +2932,11 @@
 	apple,platform-id = <5>;
 	/* ADT isp0 cam-connections-scheme */
 	apple,cam-connections-scheme = <0x10>;
+	apple,center-stage;
 	status = "okay";
-
-	/*
-	 * The front camera, an IMX958: firmware configuration 5 as the
-	 * firmware reports it.
-	 */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720: the same window as 1920x1080, scaled down */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";
@@ -3483,4 +3465,8 @@
 	status = "okay";
 };
 
-#include "t604x-j614-j616-usb4.dtsi"
+#include "t604x-usb4-typec.dtsi"
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};

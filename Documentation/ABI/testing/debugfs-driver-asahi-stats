@@ -1,4 +1,4 @@
-What:		/sys/kernel/debug/dri/<N>/asahi_stats
+What:		/sys/kernel/debug/dri/<N>/aurora_stats
 Date:		October 2026
 Contact:	Ryan Murray <ryan@aurorasilicon.org>
 Description:
@@ -15,7 +15,7 @@ Description:
 
 		The format is ASCII text, one line per record:
 
-		- line 1: asahi_stats_v1, the format tag. A reader must check it.
+		- line 1: aurora_stats_v1, the format tag. A reader must check it.
 		- line 2: device=<platform device name>
 		- line 3: now_ns=<monotonic time of the read, nanoseconds>
 		- line 4: messages count=<number of statistics messages received>
