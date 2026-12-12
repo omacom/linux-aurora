@@ -6,6 +6,7 @@
 
 #include <linux/kvm_host.h>
 #include <asm/kvm_emulate.h>
+#include <asm/kvm_nested.h>
 #include <trace/events/kvm.h>
 
 #include "trace.h"
@@ -115,8 +116,10 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 	 * Detect if the MMIO return was already handled or if userspace aborted
 	 * the MMIO access.
 	 */
-	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu)))
+	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu))) {
+		vcpu->arch.mmio_wb.pending = false;
 		return 1;
+	}
 
 	vcpu->mmio_needed = 0;
 
@@ -142,6 +145,11 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 		vcpu_set_reg(vcpu, kvm_vcpu_dabt_get_rd(vcpu), data);
 	}
 
+	if (vcpu->arch.mmio_wb.pending) {
+		vcpu->arch.mmio_wb.pending = false;
+		vcpu_set_reg(vcpu, vcpu->arch.mmio_wb.rn, vcpu->arch.mmio_wb.val);
+	}
+
 	/*
 	 * The MMIO instruction is emulated and should not be re-executed
 	 * in the guest.
@@ -149,6 +157,94 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
 	kvm_incr_pc(vcpu);
 
 	return 1;
+}
+
+static bool kvm_nisv_insn_ipa(struct kvm_vcpu *vcpu, u64 *ipa)
+{
+	struct s1_walk_info wi = {
+		.regime	= TR_EL10,
+		.as_el0	= (*vcpu_cpsr(vcpu) & PSR_MODE_MASK) == PSR_MODE_EL0t,
+		.pan	= false,
+	};
+	struct s1_walk_result wr = {};
+
+	if (__kvm_translate_va(vcpu, &wi, &wr, *vcpu_pc(vcpu)) || wr.failed)
+		return false;
+
+	*ipa = wr.pa;
+	return true;
+}
+
+static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
+{
+	struct kvm_vcpu_fault_info *fault = &vcpu->arch.fault;
+	u64 ipa, base, addr, iss;
+	unsigned int size, opc, rt, rn, idx = 0;
+	bool store, sign, sf, wb = false, post_idx = false;
+	s64 off;
+	__le32 raw;
+	u32 insn;
+
+	if (!test_bit(KVM_ARCH_FLAG_NISV_LDST, &vcpu->kvm->arch.flags) ||
+	    vcpu_has_nv(vcpu) ||
+	    vcpu_mode_is_32bit(vcpu) ||
+	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV | ESR_ELx_S1PTW)))
+		return false;
+
+	if (!kvm_nisv_insn_ipa(vcpu, &ipa) ||
+	    kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
+		return false;
+	insn = le32_to_cpu(raw);
+
+	size = insn >> 30;
+	opc = (insn >> 22) & 3;
+	rn = (insn >> 5) & 31;
+	rt = insn & 31;
+	if ((insn & 0x3f000000) == 0x39000000) {
+		off = (s64)(((insn >> 10) & 0xfff) << size);
+	} else if ((insn & 0x3f200000) == 0x38000000) {
+		idx = (insn >> 10) & 3;
+		if (idx == 2)
+			return false;
+		off = sign_extend64((insn >> 12) & 0x1ff, 8);
+		wb = idx != 0;
+		post_idx = idx == 1;
+	} else {
+		return false;
+	}
+
+	store = opc == 0;
+	sign = opc >= 2;
+	if (sign && (size == 3 || (size == 2 && opc == 3)))
+		return false;
+	if (store != !!kvm_vcpu_dabt_iswrite(vcpu))
+		return false;
+
+	if (rn == 31 || (wb && rt == rn))
+		return false;
+
+	base = vcpu_get_reg(vcpu, rn);
+	addr = post_idx ? base : base + off;
+	if (addr != kvm_vcpu_get_hfar(vcpu))
+		return false;
+
+	sf = size == 3 || (sign && opc == 2);
+	iss = ESR_ELx_ISV | ((u64)size << ESR_ELx_SAS_SHIFT) |
+	      ((u64)rt << ESR_ELx_SRT_SHIFT);
+	if (sign)
+		iss |= ESR_ELx_SSE;
+	if (sf)
+		iss |= ESR_ELx_SF;
+	if (store)
+		iss |= ESR_ELx_WNR;
+	fault->esr_el2 = (fault->esr_el2 & ~(ESR_ELx_ISS_MASK & ~ESR_ELx_FSC)) | iss;
+
+	if (wb) {
+		vcpu->arch.mmio_wb.rn = rn;
+		vcpu->arch.mmio_wb.val = base + off;
+		vcpu->arch.mmio_wb.pending = true;
+	}
+	return true;
 }
 
 int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
@@ -161,6 +257,11 @@ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
 	int len;
 	u8 data_buf[8];
 	u64 esr;
+
+	vcpu->arch.mmio_wb.pending = false;
+
+	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu))
+		kvm_emulate_nisv_ldst(vcpu);
 
 	esr = kvm_vcpu_get_esr(vcpu);
 

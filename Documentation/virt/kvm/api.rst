@@ -2640,6 +2640,13 @@ arm64 system registers have the following id bit patterns::
      derived from the register encoding for CNTV_CVAL_EL0.  As this is
      API, it must remain this way.
 
+On a VM that has enabled KVM_CAP_ARM_APPLE_PAUTH, three Apple IMPDEF
+registers of the guest are listed and accessible through their EL12
+encodings: KERNKEYLO_EL12 (3, 6, 15, 2, 3), KERNKEYHI_EL12 (3, 6, 15, 2, 4)
+and APCTL_EL12 (3, 6, 15, 15, 0). They reset to 0 and are not accessible to
+the guest itself. On any other VM they are not listed and accessing them
+fails with ENOENT.
+
 arm64 firmware pseudo-registers have the following bit pattern::
 
   0x6030 0000 0014 <regno:16>
@@ -7229,6 +7236,9 @@ Note that KVM does not skip the faulting instruction as it does for
 KVM_EXIT_MMIO, but userspace has to emulate any change to the processing state
 if it decides to decode and emulate the instruction.
 
+A VM that enables KVM_CAP_ARM_NISV_LDST has one class of these accesses
+emulated by KVM instead; see that capability.
+
 This feature isn't available to protected VMs, as userspace does not
 have access to the state that is required to perform the emulation.
 Instead, a data abort exception is directly injected in the guest.
@@ -9055,6 +9065,74 @@ through hugetlbfs can be enabled for a VM. After the capability is
 enabled, cmma can't be enabled anymore and pfmfi and the storage key
 interpretation are disabled. If cmma has already been enabled or the
 hpage_2g module parameter is not set to 1, -EINVAL is returned.
+
+7.48 KVM_CAP_ARM_NISV_LDST
+--------------------------
+
+:Architectures: arm64
+:Target: VM
+:Parameters: none
+:Returns: 0 on success, -EINVAL if the capability is not supported (for
+          example on a protected VM)
+
+Some guests access device memory with instructions for which the CPU
+reports a data abort without a valid instruction syndrome (ISV is 0),
+such as the pre- and post-indexed forms macOS uses. Without this
+capability such an access ends KVM_RUN with KVM_EXIT_ARM_NISV (with
+KVM_CAP_ARM_NISV_TO_USER) or -ENOSYS.
+
+With it, KVM decodes one class of these instructions for the VM: an
+AArch64 single-register load or store (immediate: unsigned offset,
+pre-index or post-index, not LDTR/STTR) whose base register is not SP,
+whose writeback base is not also the transfer register, whose direction
+matches ESR_EL2.WnR and whose address matches the fault. Such an access
+is handled as an ordinary MMIO access: an in-kernel device completes it,
+otherwise userspace gets KVM_EXIT_MMIO. KVM applies the base register
+writeback when the access completes, and not at all if userspace injects
+an external abort or resets the vCPU instead.
+
+KVM reads the instruction from guest memory at the faulting PC, so the
+word it decodes need not be the one the vCPU executed if the guest
+modifies its own code concurrently; the effects stay within the guest.
+Every other access without a syndrome behaves as before. AArch32 guests,
+vCPUs with nested virtualization and protected VMs are never decoded.
+
+The capability is VM-wide and can be enabled at any time.
+
+7.49 KVM_CAP_ARM_APPLE_PAUTH
+----------------------------
+
+:Architectures: arm64
+:Target: VM
+:Parameters: none
+:Returns: 0 on success, -EINVAL if the host does not support it or vCPUs
+          have already been created
+
+Apple CPUs extend pointer authentication with a control register
+(APCTL), a kernel key (KERNKEYLO/HI) and a per-VM key (APVMKEYLO/HI_EL2)
+that the guest's effective keys depend on. macOS guests, such as those of
+QEMU's vmapple machine, use them; their VMM serves the guest's key
+hypercalls by writing the registers with KVM_SET_ONE_REG (see
+KVM_SET_ONE_REG for the encodings).
+
+The capability is available when the host CPUs expose Apple's PAuth
+registers: every CPU is one whose firmware leaves them accessible at EL2
+(M1, M2 and M3 parts), KVM runs in VHE mode, and no hypervisor is below
+the host (the device tree describes an Apple machine and there is no
+SMCCC conduit). KVM_CHECK_EXTENSION then returns 1. It returns 0
+elsewhere, including on later Apple CPUs, whose firmware locks these
+registers, and in nVHE, hVHE and protected mode.
+
+Enabling the capability, before any vCPU is created, makes the three
+registers part of the VM's vCPU state and gives the VM a random 128-bit
+VM key that every vCPU runs under for the VM's life. The key is not
+exposed to userspace and is cleared when the VM is destroyed and from the
+CPU when a vCPU is put. Pointers a guest signs in Apple mode therefore
+cannot be verified in another VM, so such a guest cannot be migrated or
+restored into a new VM. When a vCPU is put, the CPU's copies of APCTL,
+KERNKEYLO/HI and the VM key selection return to 0, so VMs that do not
+enable the capability never run with another VM's Apple PAuth state and
+are otherwise not affected.
 
 8. Other capabilities.
 ======================
