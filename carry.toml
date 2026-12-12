@@ -92,3 +92,10 @@ pr = "aurora-silicon/linux#5856"
 commit = "a238a6b130473380259abbd52b62b8c5d470459e"
 commits = ["a238a6b130473380259abbd52b62b8c5d470459e"]
 why = "T6030 (M3 Pro, J514s/J516s): attach DP-only HDMI PHY atcphy3 to ps_atc3_usb and guard legacy DTBs so runtime-suspending atcphy3_xbar (130304c000.mux) does not power-gate ps_atc3_usb under atcphy3 core MMIO (0x1303007000) and hang boot"
+
+[[carry]]
+pr = "aurora-silicon/linux#5251"
+commit = "49f0cab910d32c7137e6b7c2279d9e8e33ad472f"
+commits = ["1bcb960adce4b5bbe9844886027e0feeb1109631", "49f0cab910d32c7137e6b7c2279d9e8e33ad472f"]
+why = "Offer inline bulk encryption on eligible ANS2 mappings while keeping normal workqueue scheduling by default."
+note = "First apply the 7.3 replay of 868e75103a4d, then the default-off change. Uncapped inline writers can increase competing read latency."
