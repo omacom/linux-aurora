@@ -227,3 +227,11 @@ commits = ["07d90f622e2ede5a0d5d7ac76b940388ad7af6fb"]
 deps = ["aurora-silicon/linux#5700", "aurora-silicon/linux#5731"]
 why = "Avoid the final worker handoff for two 64 KiB pieces of eligible synchronous verified reads."
 note = "Reuse the final write flag from #5700. Keep worker dispatch outside preemptible task context and for 96 KiB folded tails."
+
+[[carry]]
+pr = "aurora-silicon/linux#5745"
+commit = "8a90d1a4fe9f15c4921a41d6b444b6fb5091e955"
+commits = ["8a90d1a4fe9f15c4921a41d6b444b6fb5091e955"]
+deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5700"]
+why = "Allow temporary per-core latency limits during sustained fast XTS reads on M1 Pro and M2 Max."
+note = "Default off. The lab opted in at module load. No boot settings or power policy are enabled by this carry."
