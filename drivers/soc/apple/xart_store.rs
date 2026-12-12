@@ -363,10 +363,22 @@ impl Store {
         }
     }
 
+    /// Borrows the keys whose reads were delivered through this read-only store.
+    pub(crate) fn delivered_reads(&self) -> &crate::xart_guard::DeliveredReads {
+        &self.delivered_reads
+    }
+
     /// Returns and clears the keys whose reads were delivered through this
     /// read-only store, so `finish_attach()` can hand them to the reopened store.
     pub(crate) fn take_delivered_reads(&mut self) -> crate::xart_guard::DeliveredReads {
         self.delivered_reads.take()
+    }
+
+    /// Moves `prior` into a read-only fallback store without allocating,
+    /// filtering in place to keys still live in this store.
+    pub(crate) fn restore_delivered_reads(&mut self, mut prior: crate::xart_guard::DeliveredReads) {
+        prior.retain(|key| self.slots.iter().any(|slot| slot.used && &slot.key == key));
+        self.delivered_reads = prior;
     }
 
     /// Replays keys whose reads were delivered before this store was reopened.
@@ -408,6 +420,13 @@ impl Store {
         raw[CRC..CRC + 4].copy_from_slice(&crc.to_le_bytes());
         raw[REVISION..REVISION + 8].copy_from_slice(&revision.to_le_bytes());
         raw[PAYLOAD..PAYLOAD + value.len()].copy_from_slice(value);
+
+        // A locker the first-setup window pins is pinned only once its
+        // previous value is saved, the slot and outgoing buffer are ready,
+        // and immediately before the write lands.
+        if let Some(guard) = self.guard.as_mut() {
+            guard.commit_pin(key)?;
+        }
 
         // The new record becomes authoritative only after its complete slot is
         // durable.  The old record is then removed and flushed separately.
@@ -495,14 +514,32 @@ impl Store {
     }
 
     /// From now on, refuses the enclave's writes to records Linux did not
-    /// create. See [`crate::xart_guard`].
-    pub(crate) fn set_guard(&mut self, level: u8) -> Result<()> {
+    /// create. `setup` is the platform's first-setup rule. See
+    /// [`crate::xart_guard`].
+    pub(crate) fn set_guard(&mut self, level: u8, setup: crate::xart_guard::Setup) -> Result<()> {
         let keys = self.live_keys()?;
-        let mut guard = crate::xart_guard::Guard::open(level, keys);
+        let mut guard = crate::xart_guard::Guard::open(level, keys, setup);
         let prior = self.delivered_reads.take();
         guard.note_reads(prior.as_slice());
         self.guard = Some(guard);
         Ok(())
+    }
+
+    /// Opens the guard's first-setup window (see [`crate::xart_guard`]).
+    /// `Ok(false)` without a guard, off level 1, without `xart_guard_pins` on
+    /// a cold-boot Mac, on a warm-attach Mac, or once this install has listed
+    /// anything.
+    pub(crate) fn open_first_setup(&mut self) -> Result<bool> {
+        self.guard
+            .as_mut()
+            .map_or(Ok(false), |guard| guard.open_first_setup())
+    }
+
+    /// Closes the guard's first-setup window, if one is open.
+    pub(crate) fn close_first_setup(&mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.close_first_setup();
+        }
     }
 
     /// Entries in the guard's list now, or `None` without a guarded list.
