@@ -1155,6 +1155,11 @@ struct SepData {
     #[pin]
     store: Mutex<Option<xart_store::Store>>,
 
+    /// Delivered initrd reads preserved across a failed `finish_attach()`
+    /// attempt where both writable reopen and read-only fallback fail.
+    #[pin]
+    retained_reads: Mutex<xart_guard::DeliveredReads>,
+
     #[pin]
     host_store: Mutex<Option<store::Store>>,
 
@@ -1341,10 +1346,16 @@ impl SepData {
                 return Err(EINVAL);
             }
         }
+        let xart_setup = xart_guard::setup(
+            profile.bootstrap == profile::Bootstrap::Boot,
+            module_parameters::xart_guard_pins.value(),
+        );
         let store = match xart_store::Store::open_owner(xart_writes, xart_start) {
             Ok(mut store) => {
                 match xart_guard {
-                    Some(level) if store.writes_enabled() => store.set_guard(level)?,
+                    Some(level) if store.writes_enabled() => {
+                        store.set_guard(level, xart_setup)?
+                    }
                     None if store.writes_enabled() => dev_info_ratelimited!(
                         dev,
                         "xART guard off: the enclave may rewrite any session record\n"
@@ -1550,6 +1561,7 @@ impl SepData {
                 bio_lock_state_seq: Atomic::new(0),
                 bio_lock_logged: [Atomic::new(0), Atomic::new(0), Atomic::new(0), Atomic::new(0)],
                 store <- new_mutex!(store),
+                retained_reads <- new_mutex!(xart_guard::DeliveredReads::new()),
                 host_store <- new_mutex!(host_store),
                 xarm <- new_mutex!(XarmState::new()),
                 rng <- new_mutex!(None),
@@ -2663,6 +2675,19 @@ impl SepData {
         store.as_mut().map(f)
     }
 
+    /// Credits a delivered `OP_SESSION_READ` reply under `self.store` so a
+    /// reply sent while a failed `finish_attach()` left `*store == None` is
+    /// still captured in `self.retained_reads` for the next attach retry.
+    fn note_read_delivered(&self, key: &xart_store::Key) {
+        let mut guard = self.store.lock();
+        let store: &mut Option<xart_store::Store> = &mut guard;
+        if let Some(store) = store.as_mut() {
+            store.note_read_delivered(key);
+        } else {
+            self.retained_reads.lock().record(key, true);
+        }
+    }
+
     /// Whether the enclave's xART writes reach the store.
     pub(crate) fn xart_writable(&self) -> bool {
         self.with_store(|store| store.writes_enabled())
@@ -2812,7 +2837,7 @@ impl SepData {
 
         if self.send_xarm_reply(&done.reply).is_ok() {
             if let Some(key) = done.read_key {
-                self.with_store(|store| store.note_read_delivered(&key));
+                self.note_read_delivered(&key);
             }
         }
     }
@@ -3618,11 +3643,26 @@ impl SepData {
         // Drop the read-only block handle before reopening the owner writable,
         // preserving enclave-delivered reads so xart_guard's setup window still
         // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
-        // usable read-only store when it can be reopened.
-        let prior_reads = match store.take() {
-            Some(mut existing) => existing.take_delivered_reads(),
-            None => xart_guard::DeliveredReads::new(),
+        // usable read-only store when it can be reopened, or keeps the reads
+        // in `retained_reads` if both reopens fail so a retry still sees them.
+        // Fast paths move the vector without allocating; when both `retained`
+        // and an existing store hold reads, capacity is reserved before either
+        // side is mutated so ENOMEM leaves both intact.
+        let prior_reads = {
+            let mut retained = self.retained_reads.lock();
+            let existing_opt: &mut Option<xart_store::Store> = &mut store;
+            match (retained.is_empty(), existing_opt.as_mut()) {
+                (true, Some(existing)) => existing.take_delivered_reads(),
+                (true, None) => xart_guard::DeliveredReads::new(),
+                (false, None) => retained.take(),
+                (false, Some(existing)) => {
+                    retained.try_extend_from(existing.delivered_reads())?;
+                    let _ = existing.take_delivered_reads();
+                    retained.take()
+                }
+            }
         };
+        let _ = store.take();
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3633,7 +3673,13 @@ impl SepData {
                     module_parameters::xart_guard.value(),
                     self.profile.xart_guard,
                 ) {
-                    new.set_guard(level)?;
+                    new.set_guard(
+                        level,
+                        xart_guard::setup(
+                            self.profile.bootstrap == profile::Bootstrap::Boot,
+                            module_parameters::xart_guard_pins.value(),
+                        ),
+                    )?;
                 }
             }
             new.replay_delivered_reads(&prior_reads);
@@ -3648,7 +3694,9 @@ impl SepData {
                 )
                 .ok();
                 if let Some(ro_store) = ro.as_mut() {
-                    ro_store.replay_delivered_reads(&prior_reads);
+                    ro_store.restore_delivered_reads(prior_reads);
+                } else {
+                    *self.retained_reads.lock() = prior_reads;
                 }
                 *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
@@ -4385,6 +4433,10 @@ module! {
         xart_guard: i8 {
             default: -1,
             description: "-1: the platform's level, 1 on M2 and M3 Macs and 0 on M1 Macs and the MacBook Neo; 0: off; 1: refuse the enclave's writes and deletes of xART session records this Linux install did not create; 2: also refuse writes to the shared root records",
+        },
+        xart_guard_pins: u8 {
+            default: 0,
+            description: "On a Mac that cold-boots its SEP (M1 family; run on a J313 only), with xart_guard=1 set explicitly (M1 defaults to 0): 1 lets the enclave rewrite the SEP-xART lockers from before Linux (up to three, read this boot) that this install's first Touch ID setup rewrites, from the keybag creation to the first activation, then and afterwards, while every other record stays guarded; 0: no persistent pin allowance (first setup uses the upstream one-boot setup window only; any saved pins grant no rewrite permission, though they still block adoption and take precedence over ownership entries)",
         },
         os_uuid_hi: u64 {
             default: 0,
