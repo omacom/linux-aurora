@@ -159,9 +159,32 @@ why = "Wait for the simulated request end-I/O callback before checking its compl
 note = "Test-only follow-up for a callback that can run in softirq context on SMP. The functional driver is identical to #5629."
 
 [[carry]]
+pr = "aurora-silicon/linux#5628"
+commit = "0fe8d4c3710707e6b13388f41ebdbedb06023655"
+commits = [
+  "13264c04c5b851ced7db9a7743764d33027b05b0",
+  "43a92001ee003a91e7d8f9ae82b59d9f2cb504b5",
+  "63b020004c9f52ddd2af8256565e68bfd430d6f4",
+  "167eea2fc64e3850cb9dde14e79d95e52cef0bf9",
+  "a2c1784420f2a4f3b55ec109ea919326346bbfa8",
+  "c5b0579202cf1f987cac39bde9458ac92f130f5a",
+  "0fe8d4c3710707e6b13388f41ebdbedb06023655",
+]
+why = "Batch ARM64 AES-XTS and place eligible bulk reads on performance cores. Keep queued writes on the reclaim-capable crypto workqueue."
+note = "Seven upstream commits through 0fe8d4c37107. Earlier six-commit throughput results predate the queued-write change. Pending omacom/linux-aurora#622, #624 and #650 overlap in drivers/md/dm-crypt.c and require reconciliation before combining."
+
+[[carry]]
 pr = "aurora-silicon/linux#5631"
 commit = "0971cae4f7cb6e23b713c893833015654984f407"
 commits = ["0971cae4f7cb6e23b713c893833015654984f407"]
 deps = ["aurora-silicon/linux#5629"]
 why = "Pipeline bounced Btrfs direct writes and overlap checksum verification with I/O on large blocking reads."
 note = "Single-parent replay of the first-parent diff of af1fa40e7b9d, the upstream author’s resolution of #5631 at 4bb531b357bd against direct polling. Applies after a fresh 14-commit #653 replay. All 12 input and output blobs match. The M1 performance comparison also included #5628. The later dm-crypt inline completion change is separate."
+
+[[carry]]
+pr = "aurora-silicon/linux#5700"
+commit = "bf0db5be43d37f5ba90db43d086d989f5377d815"
+commits = ["bf0db5be43d37f5ba90db43d086d989f5377d815"]
+deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5631"]
+why = "Let dm-crypt try inline encryption of the final part of a synchronous pipelined Btrfs direct write."
+note = "Carry only the four-file change from the upstream draft. The dependencies provide its AES-XTS path and shared ordered writes. One M1 Pro run reached 4295 MB/s sequential write with matching full-file and reflink checks."
