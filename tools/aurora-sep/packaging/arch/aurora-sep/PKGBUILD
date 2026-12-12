@@ -41,7 +41,7 @@ sha256sums=('abea60bb264ced349f7cf671d8d26e1609a81a60ea4c34d66ec6f7f73b847dbb'
             '5936eb76db666496a8700dade7ac6bcb3785b517958dcea10685690f1822c86f'
             'ffab97b20bfd5f0eb1ab641179a131843349cf16890fff0cf2d893f0b5681b37'
             'dbcf59cecd62c0245cf39c3c8ee41e3088e2890da89288e91d1c53ee3f02cba4'
-            '558f314af5a0195d12dd6872d20fcf3b9accb3647eda9147b4a87faa10429cac')
+            '14c3560990a576f2aab07b0bd13f24e4b7acb4fc69576f2cfafe011b8a8849f5')
 
 # A unit and the helper it runs ($1, installed as $3), pointed at the
 # packaged helper.

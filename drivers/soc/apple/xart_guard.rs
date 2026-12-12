@@ -542,7 +542,6 @@ impl<F: ListFile> Guard<F> {
         if whole > MAX_ENTRIES {
             return Err(EFBIG);
         }
-        let mut torn = 0usize;
         let mut consumed = false;
         let mut entry = [0u8; ENTRY_SIZE];
         for i in 0..whole {
@@ -568,17 +567,16 @@ impl<F: ListFile> Guard<F> {
                             self.add_pin(key);
                         }
                     }
-                    _ => torn += 1,
+                    // A damaged complete entry could hide a pin. Trust
+                    // neither later commits nor ownership without it.
+                    _ => return Err(EINVAL),
                 },
             }
         }
-        if torn != 0 || size % ENTRY_SIZE as u64 != 0 {
+        if size % ENTRY_SIZE as u64 != 0 {
             self.legacy_setup = false;
         }
-        if torn != 0 {
-            pr_warn!("xART guard: ignored {} unreadable list entries\n", torn);
-        }
-        // A torn tail entry is overwritten by the next adoption.
+        // A short tail entry is overwritten by the next adoption.
         self.end = (whole * ENTRY_SIZE) as u64;
         Ok(())
     }
@@ -1515,6 +1513,24 @@ mod tests {
         assert_eq!(guard.check(&owned, true), Err(EPERM));
         assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
         assert_eq!(guard.open_first_setup(), Ok(false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_pin_invalidates_the_following_keybag_commit() -> Result<()> {
+        let locker = session(1);
+        let mut pin = encode_pin(&locker);
+        pin[24] ^= 1;
+        let mut list = KVec::new();
+        list.extend_from_slice(&cold_setup_consumed(), GFP_KERNEL)?;
+        list.extend_from_slice(&pin, GFP_KERNEL)?;
+        list.extend_from_slice(&committed_keybag(&BAG), GFP_KERNEL)?;
+        let bytes = RefCell::new(list);
+        let mut guard = Guard::new(1, KVec::new(), Ok(mem(&bytes)), Setup::PinOne);
+        assert_eq!(guard.keybag_evidence(&BAG), KeybagEvidence::Unknown);
+        assert!(!guard.list_loaded());
+        assert!(guard.check(&locker, true).is_err());
+        assert_eq!(bytes.borrow().len(), 3 * ENTRY_SIZE);
         Ok(())
     }
 

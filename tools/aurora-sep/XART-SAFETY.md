@@ -157,8 +157,7 @@ it:
   you have it. Without it, those records stay protected; resetting Touch ID
   (`install-aurora-sep.sh --reset-touchid`) creates a new keybag, which on a
   cold-boot Mac needs `xart_guard=0` or `xart_guard_pins=1` as above.
-- A torn last entry, from a crash while appending, is ignored at the next
-  probe and overwritten by the next new record.
+- A short final entry left by an interrupted append is overwritten by the next new record. A full-size entry with a bad checksum or an unknown format makes the entire list unreadable. The guard cannot tell whether the damaged entry held a pin, so it trusts no keybag commit and adopts no records from that list.
 - The first entry may be a marker instead of a record: it says this
   install's first-setup window (see "Fresh installs") has been used. It
   lists no record. Resetting Touch ID keeps the list, so the new keybag gets
