@@ -25,6 +25,8 @@
 
 /* Loaders check the on-disk driver before enabling writes. */
 MODULE_INFO(xart_guard_pins_abi, "1");
+/* Older ABI 1 images do not grant a setup pin on the 14-inch M1 Max. */
+MODULE_INFO(xart_guard_pins_j314c, "1");
 
 /* The contract version; see Documentation/ABI/testing/sysfs-driver-apple-sep. */
 #define SEP_DIAG_ABI			3
