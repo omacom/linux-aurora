@@ -182,6 +182,14 @@ why = "Pipeline bounced Btrfs direct writes and overlap checksum verification wi
 note = "Single-parent replay of the first-parent diff of af1fa40e7b9d, the upstream author’s resolution of #5631 at 4bb531b357bd against direct polling. Applies after a fresh 14-commit #653 replay. All 12 input and output blobs match. The M1 performance comparison also included #5628. The later dm-crypt inline completion change is separate."
 
 [[carry]]
+pr = "aurora-silicon/linux#5843"
+commit = "7179733ad90cc50364638cd097007ed965cff126"
+commits = ["7179733ad90cc50364638cd097007ed965cff126"]
+deps = ["aurora-silicon/linux#5631"]
+why = "Verify all saved sectors after the live Btrfs iterator advances. Required for meaningful read latency comparisons."
+note = "Merged upstream after this intake. Retire the pin when the parent carries the correction."
+
+[[carry]]
 pr = "aurora-silicon/linux#5700"
 commit = "bf0db5be43d37f5ba90db43d086d989f5377d815"
 commits = ["bf0db5be43d37f5ba90db43d086d989f5377d815"]
@@ -236,3 +244,11 @@ commits = ["6e0cb514374213f735b4be6c02a6a6f4478c03cb"]
 deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5700"]
 why = "Allow temporary per-core latency limits during sustained fast XTS reads on M1 Pro and M2 Max."
 note = "Default off. Single-parent replay on the read-only callback from #5628. Earlier measurements used the previous write dispatch."
+
+[[carry]]
+pr = "aurora-silicon/linux#5858"
+commit = "e6c5420fc1159ce29bd7d789953a5148dbca64fc"
+commits = ["1a7ed694255270c11e6de300c08fa032a62ef290", "e6c5420fc1159ce29bd7d789953a5148dbca64fc"]
+deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5745", "aurora-silicon/linux#5843"]
+why = "Prefer high-capacity CPUs for full-size queued ANS2 XTS writes while preserving shared fallback placement."
+note = "Replay of cd6b8201ae67 using the combined inline hint from #5743. Keep in draft pending paired hardware results for placement and latency."
