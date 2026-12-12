@@ -16482,6 +16482,21 @@ static bool dcp_s2r_13_5_is_ext(const struct apple_dcp *dcp)
 	       dcp_s2r_primary_external(dcp);
 }
 
+/* hw.sleep_13_5 on a processor with DPTX ports: an external one, no panel behind it. */
+static bool dcp_sleep_13_5_ext(struct apple_dcp *dcp)
+{
+	return dcp->hw.num_dptx_ports && !dcp_has_panel(dcp);
+}
+
+/*
+ * hw.sleep_13_5 on a processor whose firmware boots from scratch after a power loss and
+ * nothing else: a panel's, or an external one's. Refused sleeps power-cycle it.
+ */
+static bool dcp_sleep_13_5_cold(struct apple_dcp *dcp)
+{
+	return dcp_has_panel(dcp) || dcp_sleep_13_5_ext(dcp);
+}
+
 /*
  * hw.sleep_13_5: A500, as macOS sends it, then the firmware is parked and its CPU stopped.
  * Not in a dry run. Returns whether the firmware was dealt with here.
@@ -16503,13 +16518,27 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
 		return false;
 
-	/*
-	 * A headless or unblanked internal DCP never ran dcp_poweroff(),
-	 * leaving DISP0 sub-domains powered and holding the DISPLAY cluster
-	 * busy at commit. Power down the IOMFB pipe before A500.
-	 */
-	if (!READ_ONCE(dcp->pipe_off))
+	if (dcp_sleep_13_5_ext(dcp)) {
+		/*
+		 * An external processor (T6000's dcpext0/1) loses its power in the sleep as
+		 * the internal one does, with a display or without. Its firmware comes back
+		 * with the link it held, on a PHY and crossbar the sleep reset, so the link
+		 * is given back first and the resume connects it again, as for the 13.5
+		 * restart (dcp_s2r_13_5_suspend()).
+		 */
+		if (dcp_s2r_ext_disconnect(dcp))
+			dev_warn(dcp->dev, "DPTX link not released before the sleep\n");
+		dcp_s2r_ext_quiesce_endpoints(dcp);
+		dcp_typec_route_park(dcp);
+		dcp->sleep_13_5_ext_released = true;
+	} else if (!READ_ONCE(dcp->pipe_off)) {
+		/*
+		 * A headless or unblanked internal DCP never ran dcp_poweroff(),
+		 * leaving DISP0 sub-domains powered and holding the DISPLAY cluster
+		 * busy at commit. Power down the IOMFB pipe before A500.
+		 */
 		iomfb_sleep_v13_3(dcp);
+	}
 	ret = iomfb_s2r_500_v13_3(dcp);
 	if (ret)
 		dev_warn(dcp->dev, "A500 before the sleep: %d\n", ret);
@@ -16979,9 +17008,20 @@ static void dcp_s2r_13_5_unwind(struct apple_dcp *dcp)
 		av_service_connect(dcp);
 }
 
+/* The converter draws power through a suspend-to-RAM; macOS has it off. */
+static void dcp_sleep_dp2hdmi_off(struct apple_dcp *dcp)
+{
+	if (!dcp->hw.sleep_dp2hdmi_off || !dcp->dp2hdmi_pwren ||
+	    !pm_suspend_via_firmware() || apple_sleep_dry_run())
+		return;
+	gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
+	dcp->dp2hdmi_sleep_off = true;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	bool ext_stop;
 	int stop;
 
 	dcp->sleep_fw_runs = false;
@@ -17266,11 +17306,6 @@ err_retained_suspend:
 			dcp_s2r_13_5_unwind(dcp);
 		return stop;
 	}
-	/* The converter draws power through a suspend-to-RAM; macOS has it off. */
-	if (dcp->hw.sleep_dp2hdmi_off && dcp->dp2hdmi_pwren && pm_suspend_via_firmware()) {
-		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
-		dcp->dp2hdmi_sleep_off = true;
-	}
 	/*
 	 * Set the device as a wakeup device, which forces its power
 	 * domains to stay on. We need this as we do not support full
@@ -17278,9 +17313,25 @@ err_retained_suspend:
 	 */
 	dcp->sleep_fw_runs = true;
 	device_set_wakeup_path(dev);
-	dcp_sleep_hold_phys(dcp);
-	if (dcp_sleep_13_5_stop(dcp))
+	/*
+	 * An external processor stopped for the sleep gives its link back first (see
+	 * dcp_sleep_13_5_stop()), and a link given back drives no PHY: its power is left
+	 * to genpd, off before the commit and on again at the wake. Held on, it would
+	 * keep a state the commit takes from under it. Everything else holds it as before.
+	 */
+	ext_stop = dcp->hw.sleep_13_5 && dcp_sleep_13_5_ext(dcp);
+	if (!ext_stop)
+		dcp_sleep_hold_phys(dcp);
+	if (dcp_sleep_13_5_stop(dcp)) {
+		if (ext_stop && !dcp->sleep_13_5_ext_released)
+			dcp_sleep_hold_phys(dcp);
+		/* After DPTX link release so converter power stays up during withdrawal. */
+		dcp_sleep_dp2hdmi_off(dcp);
 		return 0;
+	}
+	dcp_sleep_dp2hdmi_off(dcp);
+	if (ext_stop)
+		dcp_sleep_hold_phys(dcp);
 	/* Last: the steps above still talk to the coprocessor. */
 	dcp_hold_for_sleep(dcp);
 	dcp_commit_stop_arm(dcp);
@@ -17297,10 +17348,11 @@ void dcp_hdmi_disconnect(struct apple_dcp *dcp)
 /*
  * hw.sleep_13_5: a real sleep took the firmware's power, and it starts as from a wake. A
  * refused sleep left it parked with its power kept, after A500: it neither starts from that
- * nor completes a page flip again. A panel's firmware is then given the power loss of a real
- * sleep first, its CPU domain off and on again through the sleep driver. Its DARTs keep
- * their registers across that, and nothing maps through them meanwhile: the display
- * subsystem resumes after this device.
+ * nor completes a page flip again. A panel's firmware, or an external processor's, is then
+ * given the power loss of a real sleep first, its CPU domain off and on again through the
+ * sleep driver. Its DARTs keep their registers across that, and nothing maps through them
+ * meanwhile: the display subsystem resumes after this device. Both boot from scratch after
+ * the power loss, so both start with an IOP init.
  *
  * A firmware that does not start is left stopped, as dcp_sleep_13_5_stop() left it, and
  * marked crashed, so that nothing calls it: its display stays dark, and the next sleep that
@@ -17310,13 +17362,14 @@ static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
 {
 	void __iomem *control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	bool real = pm_resume_via_firmware();
+	bool cold = dcp_sleep_13_5_cold(dcp);
 	int ret;
 
 	if (!dcp->hw.sleep_13_5 || dcp->external || dcp->fw_compat != DCP_FIRMWARE_V_13_5 ||
 	    !READ_ONCE(dcp->s2r_fw_down))
 		return true;
 
-	if (dcp_has_panel(dcp) && !real) {
+	if (cold && !real) {
 		ret = apple_sleep_display_power_cycle(dcp->dev);
 		/* Not started, so still stopped: after -EIO its registers may have no power. */
 		if (ret) {
@@ -17329,7 +17382,7 @@ static bool dcp_sleep_13_5_start(struct apple_dcp *dcp)
 
 	/* No call of the last session is answered by this one. */
 	iomfb_channels_reset(dcp);
-	if (dcp_has_panel(dcp))
+	if (cold)
 		ret = apple_rtkit_sleep_return_with_init(dcp->rtk, control);
 	else
 		ret = apple_rtkit_sleep_return(dcp->rtk, control);
@@ -17393,10 +17446,38 @@ static void dcp_resume_check_fw_lost(struct apple_dcp *dcp)
 	apple_rtkit_mailbox_off(dcp->rtk);
 }
 
+/*
+ * A restarted external firmware has no DPTX link, and the sleep took the output's PHY and
+ * crossbar setup: set a fixed HDMI output up and connect it again before the display
+ * subsystem powers it on, as after the 27.x restart (dcp_s2r_restart_done()). Without it
+ * the firmware gets no link configuration, the plug's prepareLink() fails and the monitor
+ * reports unplugged. dcp_hdmi_suspend() kept the link of a display still attached, for a
+ * firmware that runs through the sleep; this one was restarted, so the link it held is
+ * gone and dcp_dptx_connect() must not skip the port as connected.
+ */
+static void dcp_restarted_hdmi_reconnect(struct apple_dcp *dcp)
+{
+	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd || READ_ONCE(dcp->active_typec_route))
+		return;
+	if (dcp->external_native || dcp->fixed_phy) {
+		dcp_fabric_hdmi_reinit(dcp, "after the 13.5 restart");
+	} else {
+		if (dcp->hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
+		if (dcp->dp2hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+	}
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		dcp->dptxport[0].connected = false;
+		dcp->dptxport[1].connected = false;
+	}
+	dcp_fixed_hdmi_reconnect(dcp, false);
+}
+
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	bool fw_runs;
+	bool fw_runs = true;
 
 	if (dcp->sleep_fw_runs)
 		dcp_resume_check_fw_lost(dcp);
@@ -17430,33 +17511,8 @@ static int dcp_platform_resume(struct device *dev)
 			dcp_typec_route_unpark(dcp);
 		if (!restarted)
 			return 0;
-		/*
-		 * A restarted firmware has no DPTX link, and the sleep took the
-		 * output's PHY and crossbar setup: set a fixed HDMI output up and
-		 * connect it again before the display subsystem powers it on, as
-		 * after the 27.x restart (dcp_s2r_restart_done()). Without it the
-		 * firmware gets no link configuration, the plug's prepareLink()
-		 * fails and the monitor reports unplugged. dcp_hdmi_suspend() kept
-		 * the link of a display still attached, for a firmware that runs
-		 * through the sleep; this one was restarted, so the link it held is
-		 * gone and dcp_dptx_connect() must not skip the port as connected.
-		 */
-		if (ext && !dcp_is_typec_output(dcp) &&
-		    dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route)) {
-			if (dcp->external_native || dcp->fixed_phy) {
-				dcp_fabric_hdmi_reinit(dcp, "after the 13.5 restart");
-			} else {
-				if (dcp->hdmi_pwren)
-					gpiod_set_value_cansleep(dcp->hdmi_pwren, 1);
-				if (dcp->dp2hdmi_pwren)
-					gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
-			}
-			scoped_guard(mutex, &dcp->hpd_mutex) {
-				dcp->dptxport[0].connected = false;
-				dcp->dptxport[1].connected = false;
-			}
-			dcp_fixed_hdmi_reconnect(dcp, false);
-		}
+		if (ext)
+			dcp_restarted_hdmi_reconnect(dcp);
 		/*
 		 * The suspend took the same steps before its stop as for a sleep the
 		 * firmware runs through (Type-C work, the HDMI HPD IRQ, AV): undo them
@@ -17490,7 +17546,15 @@ static int dcp_platform_resume(struct device *dev)
 	}
 
 	fw_runs = dcp_sleep_13_5_start(dcp);
-
+	if (dcp->sleep_13_5_ext_released) {
+		/* Its crossbar output back, whether or not the firmware is. */
+		dcp_typec_route_unpark(dcp);
+		/* A Type-C display connects again through the Type-C work enabled below. */
+		if (fw_runs) {
+			dcp->sleep_13_5_ext_released = false;
+			dcp_restarted_hdmi_reconnect(dcp);
+		}
+	}
 	if (iomfb_is_m4(dcp)) {
 		int ret = iomfb_m4_resume(dcp);
 
@@ -17526,7 +17590,7 @@ restore:
 	if (dcp->external_native)
 		dcp_fabric_hdmi_reinit(dcp, "after system sleep");
 	/* Before the HPD IRQ comes back: an edge from now on is replayed. */
-	if (dcp->hdmi_hpd_irq)
+	if (dcp->hdmi_hpd_irq && fw_runs)
 		dcp_hdmi_unplugged_in_sleep(dcp);
 	/* Observe future edges before sampling any edges lost in sleep. */
 	if (dcp->hdmi_hpd_irq)
@@ -19127,11 +19191,14 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 };
 
 /*
- * T6000's external DCP: HDMI converter off through a suspend-to-RAM, and
- * firmware 27.2 stop/restart across S2R using per-index PMGR power words.
+ * T6000's external DCP: HDMI converter off through a suspend-to-RAM. On firmware 13.5 its
+ * firmware is stopped for it and started again after it, as the internal one's: a T6000
+ * deep sleep takes dispext0 and dispext1 down too. On firmware 27.2 it is stopped and
+ * restarted across S2R using per-index PMGR power words.
  */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
 	.num_dptx_ports = 2,
+	.sleep_13_5 = true,
 	.sleep_dp2hdmi_off = true,
 	.s2r_ext = true,
 	.s2r_no_secure_port = true,

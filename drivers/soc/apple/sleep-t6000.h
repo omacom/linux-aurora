@@ -1947,10 +1947,11 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 }
 
 /*
- * The internal display coprocessor's CPU domain off and on again with the system running,
- * for apple_sleep_display_power_cycle(). Its word goes off as the entry writes it and comes
- * back to the word it holds now, in the wake's order: the target with AUTO_ENABLE off until
- * it reads full power, then AUTO_ENABLE. The front end stays on.
+ * A display coprocessor's CPU domain off and on again with the system running, for
+ * apple_sleep_display_power_cycle(): @np's, whose words are pair @pair of t6000_disp_ps[]. Its
+ * word goes off as the entry writes it and comes back to the word it holds now, in the wake's
+ * order: the target with AUTO_ENABLE off until it reads full power, then AUTO_ENABLE. The
+ * front end stays on.
  *
  * The coprocessor's request to the PMP is withdrawn meanwhile, as at the entry: the PMP
  * takes a block whose request it holds as running. It goes through the report's driver,
@@ -1959,17 +1960,14 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
  * Returns -EIO if the domain is not on at the end: what is behind it may have no power. Any
  * other error leaves it on.
  */
-static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
+static int t6000_disp_cycle(struct apple_sleep *s, struct device_node *np, unsigned int pair)
 {
 	/* Its power domain where that is its report entry: any other node has no request. */
 	struct device_node *request __free(device_node) =
-		of_parse_phandle(s->display[display].np, "power-domains", 0);
-	void __iomem *reg = t6000_ps_reg(s, t6000_disp_ps[T6000_DISP0_CPU]);
+		of_parse_phandle(np, "power-domains", 0);
+	void __iomem *reg = t6000_ps_reg(s, t6000_disp_ps[2 * pair]);
 	u32 was, val;
 	int ret, back;
-
-	if (display)
-		return -EOPNOTSUPP;
 
 	was = readl(reg);
 	/* Not on to begin with: nothing to cycle. */
@@ -2006,6 +2004,40 @@ static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
 		dev_warn(s->dev, "T6000: the PMP did not take the display's request again: %d\n",
 			 back);
 	return ret ?: back;
+}
+
+/* disp0, entry 0 of apple,display-coprocessors */
+static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
+{
+	if (display)
+		return -EOPNOTSUPP;
+	return t6000_disp_cycle(s, s->display[0].np, T6000_DISP0_CPU / 2);
+}
+
+/*
+ * dispext0 or dispext1, which are not apple,display-coprocessors: known by their reset, the
+ * PMGR word of their CPU domain, being that word of t6000_disp_ps[] in the profile's block.
+ * -ENODEV for any other node; nothing was written then.
+ */
+static int t6000_display_cycle_node(struct apple_sleep *s, struct device_node *np)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	struct device_node *ps __free(device_node) = of_parse_phandle(np, "resets", 0);
+	struct device_node *pmgr __free(device_node) = ps ? of_get_parent(ps) : NULL;
+	struct resource res;
+	unsigned int pair;
+	u32 off;
+
+	if (!pmgr || of_property_read_u32(ps, "reg", &off) || of_address_to_resource(pmgr, 0, &res))
+		return -ENODEV;
+	for (pair = 0; pair < ARRAY_SIZE(t6000_disp_request); pair++) {
+		struct t6000_ps_word cpu = t6000_disp_ps[2 * pair];
+
+		if (2 * pair != T6000_DISP0_CPU &&
+		    t->block_start[cpu.block] + cpu.offset == res.start + off)
+			return t6000_disp_cycle(s, np, pair);
+	}
+	return -ENODEV;
 }
 
 /*
@@ -3034,6 +3066,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 	.before_enclave = t6000_before_enclave,
 	.display_off   = t6000_sleep_display_off,
 	.display_cycle = t6000_display_cycle,
+	.display_cycle_node = t6000_display_cycle_node,
 	.final_check   = t6000_sleep_final_check,
 	.prepare_regs  = t6000_sleep_prepare_regs,
 	.undo_regs     = t6000_sleep_undo_regs,

@@ -649,6 +649,11 @@ struct apple_sleep_ops {
 	int (*display_off)(struct apple_sleep *s);
 	/* Optional: apple_sleep_display_power_cycle() for display coprocessor @display */
 	int (*display_cycle)(struct apple_sleep *s, unsigned int display);
+	/*
+	 * Optional: the same for a display coprocessor that is not one of
+	 * apple,display-coprocessors, known to the profile by its CPU domain's word
+	 */
+	int (*display_cycle_node)(struct apple_sleep *s, struct device_node *np);
 	int (*display_stop)(struct apple_sleep *s);
 	/* After the always-on GPU stop, right before SEP's sleep request. */
 	void (*before_enclave)(struct apple_sleep *s);
@@ -3066,7 +3071,8 @@ EXPORT_SYMBOL_GPL(apple_sleep_display_quiesced);
 
 /**
  * apple_sleep_display_power_cycle() - power a display coprocessor's CPU domain off and on again
- * @dev: the coprocessor, one of the sleep controller's apple,display-coprocessors
+ * @dev: the coprocessor, one of the sleep controller's apple,display-coprocessors, or one
+ *	the SoC's profile knows by its CPU domain's word (T6000's dispext0 and dispext1)
  *
  * For its driver's resume after a refused sleep, when the firmware it stopped for the sleep
  * only starts again from the power loss a real sleep gives it. The domain goes off as the
@@ -3092,6 +3098,8 @@ int apple_sleep_display_power_cycle(struct device *dev)
 	for (i = 0; i < s->soc->ndisp; i++)
 		if (s->display[i].np == dev->of_node)
 			return s->soc->ops->display_cycle(s, i);
+	if (s->soc->ops->display_cycle_node)
+		return s->soc->ops->display_cycle_node(s, dev->of_node);
 
 	return -ENODEV;
 }
