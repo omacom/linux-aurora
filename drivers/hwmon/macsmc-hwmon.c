@@ -27,6 +27,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/hwmon.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
@@ -157,6 +158,7 @@ struct macsmc_hwmon_sensors {
 
 #define MACSMC_DIE_MIN_MC		-40000
 #define MACSMC_DIE_MAX_MC		150000
+#define MACSMC_DIE_CACHE_MS		200
 
 struct macsmc_hwmon_fans {
 	struct hwmon_channel_info channel_info;
@@ -205,8 +207,12 @@ struct macsmc_hwmon {
 	struct macsmc_hwmon_fans fan;
 	struct macsmc_hwmon_sensor pressure;
 	bool register_thermal_zones;
-	/* Serialises SoC die sampling and per-sensor die_seen/die_warned state. */
+	/* Serialises SoC die sampling, its TTL cache, and die_seen/die_warned state. */
 	struct mutex die_lock;
+	/* Cached hottest SoC die temperature (mC) and timestamp (MACSMC_DIE_CACHE_MS). */
+	int die_cache_temp;
+	unsigned long die_cache_jiffies;
+	bool die_cache_valid;
 	/* SoC die temperature keys listed, and the ones present. */
 	u32 die_listed;
 	u32 die_count;
@@ -2278,8 +2284,9 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
 /*
  * The SoC die temperature zone: the hottest of the SoC die temperature
  * sensors, for in-kernel users that limit SoC power by temperature (they look
- * the zone up by name). It is not polled; each read queries every SoC die
- * sensor. Its trips come from the DT: the hotspot fan-assistance active trip
+ * the zone up by name). It is not polled; a read queries every SoC die
+ * sensor and caches a valid result for MACSMC_DIE_CACHE_MS to absorb short
+ * polling bursts. Its trips come from the DT: the hotspot fan-assistance active trip
  * and the SoC die passive and hot limits, each only when configured. Once a
  * sensor has produced a valid reading in -40..150 degrees Celsius, any later
  * read error or out-of-range value fails the zone read so users never act on a
@@ -2303,6 +2310,14 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	int ret;
 
 	guard(mutex)(&hwmon->die_lock);
+
+	if (hwmon->die_cache_valid &&
+	    time_before(jiffies,
+			hwmon->die_cache_jiffies + msecs_to_jiffies(MACSMC_DIE_CACHE_MS))) {
+		*temp = hwmon->die_cache_temp;
+		return 0;
+	}
+	hwmon->die_cache_valid = false;
 
 	for (i = 0; i < hwmon->temp.count; i++) {
 		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
@@ -2341,6 +2356,9 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 	if (!found)
 		return first_err ?: -ENODATA;
 
+	hwmon->die_cache_temp = hottest;
+	hwmon->die_cache_jiffies = jiffies;
+	hwmon->die_cache_valid = true;
 	*temp = hottest;
 	return 0;
 }
@@ -3267,6 +3285,9 @@ static int macsmc_hwmon_suspend(struct device *dev)
 static int macsmc_hwmon_resume(struct device *dev)
 {
 	struct macsmc_hwmon *hwmon = dev_get_drvdata(dev);
+
+	scoped_guard(mutex, &hwmon->die_lock)
+		hwmon->die_cache_valid = false;
 
 	guard(mutex)(&hwmon->fan.lock);
 	hwmon->fan.stopped = false;
