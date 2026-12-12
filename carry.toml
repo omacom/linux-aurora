@@ -236,3 +236,11 @@ commits = ["6e0cb514374213f735b4be6c02a6a6f4478c03cb"]
 deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5700"]
 why = "Allow temporary per-core latency limits during sustained fast XTS reads on M1 Pro and M2 Max."
 note = "Default off. Single-parent replay on the read-only callback from #5628. Earlier measurements used the previous write dispatch."
+
+[[carry]]
+pr = "aurora-silicon/linux#5858"
+commit = "1a7ed694255270c11e6de300c08fa032a62ef290"
+commits = ["1a7ed694255270c11e6de300c08fa032a62ef290"]
+deps = ["aurora-silicon/linux#5628", "aurora-silicon/linux#5745"]
+why = "Prefer high-capacity CPUs for reclaim-capable encryption work on ANS2 when multiple XTS sectors fit one device block."
+note = "Automatic on eligible fast XTS mappings with heterogeneous CPUs. Small reads and fallback work use the same queue. M1 Pro passed the combined default boot. Exact Aurora head lost random throughput in one pair. Pending wider qualification."
