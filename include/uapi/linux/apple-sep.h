@@ -170,6 +170,23 @@ struct sep_bio_attest {
 	__u8  reserved[3];
 };
 
+#define SEP_BIO_EXPORT_ATTESTATION_MAX 4096
+struct sep_bio_export_attestation {
+	__u32 version;
+	__u32 der_len;
+	__u8  public_key[SEP_BIO_ATTEST_PUB_LEN];
+	__u8  reserved[7];
+	__u8  der[SEP_BIO_EXPORT_ATTESTATION_MAX];
+};
+
+struct sep_bio_system_public_key {
+	__u32 version;
+	__u32 system_key_type;
+	__u32 generation;
+	__u32 key_len;
+	__u8  data[SEP_BIO_EXPORT_ATTESTATION_MAX];
+};
+
 #define SEP_BIO_IOC_MAGIC 0xB1
 
 #define SEP_BIO_GET_INFO     _IOR(SEP_BIO_IOC_MAGIC, 0x01, struct sep_bio_info)
@@ -268,6 +285,9 @@ struct sep_bio_rearm {
  * CAP_SYS_ADMIN; on /dev/sep-bio-rearm.
  */
 #define SEP_BIO_REQUIRE_PASSWORD _IO(SEP_BIO_IOC_MAGIC, 0x10)
+
+#define SEP_BIO_EXPORT_ATTESTATION _IOR(SEP_BIO_IOC_MAGIC, 0x11, struct sep_bio_export_attestation)
+#define SEP_BIO_SYSTEM_PUBLIC_KEY _IOWR(SEP_BIO_IOC_MAGIC, 0x12, struct sep_bio_system_public_key)
 
 /*
  * /dev/sep-key: P-256 keys created inside the SEP.

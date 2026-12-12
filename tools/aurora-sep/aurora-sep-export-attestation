@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+"""Export committed-UIK attestation and its existing target key's public point.
+
+Requires the matching SEP_BIO_EXPORT_ATTESTATION kernel ioctl. This does not
+request certificate issuance or export private key material. The first open of
+/dev/sep-bio in a boot activates Touch ID, which creates the machine ref-key if
+none exists, so the tool refuses to be that first opener: the driver must show
+that Touch ID was already activated. The export itself never creates a key; a
+driver without a loaded one fails with ENOKEY.
+"""
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import glob
+import json
+import os
+import struct
+import sys
+from pathlib import Path
+
+DER_MAX = 4096
+HEADER = struct.Struct("=II65s7s")
+RESPONSE_SIZE = HEADER.size + DER_MAX
+EXPORT_ATTESTATION = (2 << 30) | (RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x11
+SYSTEM_HEADER = struct.Struct("=IIII")
+SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
+SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x12
+SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
+TOUCHID_DIAG_GLOB = "/sys/bus/platform/devices/*.sep/diag/touchid"
+ACTIVATED = ("ready", "not-ready")
+REFKEY_HINT = ("/var/lib/aurora-sep-refkey.bin, or /var/lib/aurora-sep-refkey-v2.bin "
+               "when apple_sep has refkey_v2=1")
+
+
+class NotActivated(Exception):
+    """Opening the device now could create a ref-key or latch a failure."""
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def check_activated(diag_glob=None):
+    """Refuse unless opening sep-bio cannot activate Touch ID or create a key.
+
+    The driver activates Touch ID, and creates the machine ref-key when its
+    file is missing, on the first open after it binds (aurora-sep-ready.service
+    does that open at boot). Its diag/touchid attribute reads "unknown" until
+    then. Fail closed: only a state in ACTIVATED lets the tool open the device.
+    """
+    diag_glob = TOUCHID_DIAG_GLOB if diag_glob is None else diag_glob
+    states = [_read_text(path) for path in sorted(glob.glob(diag_glob))]
+    if not states or None in states:
+        raise NotActivated("the SEP driver reports no readable diag/touchid "
+                           "attribute; is apple_sep loaded?")
+    if "unknown" in states:
+        raise NotActivated("Touch ID has not been activated this boot; run this "
+                           "after aurora-sep-ready.service, not as the first opener")
+    if "failed" in states:
+        raise NotActivated("Touch ID activation failed this boot; the device "
+                           "fails with EIO until the next boot")
+    unknown = sorted(set(states) - set(ACTIVATED))
+    if unknown:
+        raise NotActivated(f"unrecognised diag/touchid state {unknown[0]!r}; "
+                           "refusing to open the device")
+
+
+class MissingIoctl(OSError):
+    """The device rejected one of this tool's ioctls with ENOTTY."""
+
+    def __init__(self, name):
+        super().__init__(errno.ENOTTY, f"the device does not implement {name}")
+        self.ioctl_name = name
+
+
+def _ioctl(fd, request, buffer, name):
+    try:
+        fcntl.ioctl(fd, request, buffer, True)
+    except OSError as error:
+        if error.errno == errno.ENOTTY:
+            raise MissingIoctl(name) from error
+        raise
+
+
+def complete_der(data):
+    """Check complete canonical SEQUENCE framing without interpreting its body."""
+    if len(data) < 2 or data[0] != 0x30:
+        return False
+    first = data[1]
+    if first < 0x80:
+        header, length = 2, first
+    else:
+        count = first & 0x7F
+        if not 1 <= count <= 2 or len(data) < 2 + count or data[2] == 0:
+            return False
+        header = 2 + count
+        length = int.from_bytes(data[2:header], "big")
+        if length < 128:
+            return False
+    return length > 0 and header + length == len(data)
+
+
+def decode_response(response):
+    if len(response) != RESPONSE_SIZE:
+        raise ValueError("incorrect ioctl response size")
+    version, length, point, reserved = HEADER.unpack_from(response)
+    if version != 1 or reserved != bytes(7):
+        raise ValueError("unsupported response version or nonzero reserved bytes")
+    if not 0 < length <= DER_MAX:
+        raise ValueError("invalid attestation length")
+    if point[0] != 4:
+        raise ValueError("target public key is not an uncompressed P-256 point")
+    der = bytes(response[HEADER.size:HEADER.size + length])
+    if not complete_der(der):
+        raise ValueError("attestation is not a complete DER SEQUENCE")
+    if any(response[HEADER.size + length:]):
+        raise ValueError("nonzero unused response bytes")
+    return der, point
+
+
+def decode_system_key_response(response, system_key_type, generation):
+    if len(response) != SYSTEM_RESPONSE_SIZE:
+        raise ValueError("incorrect system public-key response size")
+    version, actual_type, actual_generation, length = SYSTEM_HEADER.unpack_from(response)
+    if (version, actual_type, actual_generation) != (1, system_key_type, generation):
+        raise ValueError("incorrect system public-key selector or response version")
+    if not 0 < length <= DER_MAX:
+        raise ValueError("invalid system public-key length")
+    if any(response[SYSTEM_HEADER.size + length:]):
+        raise ValueError("nonzero unused system public-key bytes")
+    return bytes(response[SYSTEM_HEADER.size:SYSTEM_HEADER.size + length])
+
+
+def export(device, include_system_public_keys=False):
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        response = bytearray(RESPONSE_SIZE)
+        _ioctl(fd, EXPORT_ATTESTATION, response, "SEP_BIO_EXPORT_ATTESTATION")
+        der, point = decode_response(response)
+        system_keys = {}
+        if include_system_public_keys:
+            for name, system_key_type, generation in SYSTEM_KEYS:
+                public_response = bytearray(SYSTEM_RESPONSE_SIZE)
+                SYSTEM_HEADER.pack_into(public_response, 0, 1, system_key_type, generation, 0)
+                _ioctl(fd, SYSTEM_PUBLIC_KEY, public_response, "SEP_BIO_SYSTEM_PUBLIC_KEY")
+                system_keys[name] = decode_system_key_response(
+                    public_response, system_key_type, generation)
+    finally:
+        os.close(fd)
+    return der, point, system_keys
+
+
+def save_bundle(directory, der, point, system_keys=None):
+    directory.mkdir(mode=0o700, parents=False, exist_ok=False)
+    created = []
+    try:
+        metadata = {
+            "format_version": 1,
+            "system_key_type": 2,
+            "system_key_generation": 2,
+            "attestation_bytes": len(der),
+            "public_key_format": "uncompressed-P256-X9.63",
+            "public_key_bytes": len(point),
+            "private_key_exported": False,
+        }
+        contents = {
+            "attestation.der": der,
+            "public-key.x963": point,
+        }
+        if system_keys:
+            if set(system_keys) != {"SIKPub", "UIKPub"}:
+                raise ValueError("both SIKPub and UIKPub are required")
+            for name, data in system_keys.items():
+                contents[f"{name}.bin"] = data
+            metadata["system_public_keys"] = {
+                name: {"bytes": len(data), "format": "opaque-oskgp-public-data"}
+                for name, data in system_keys.items()
+            }
+        contents["metadata.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
+        for name, data in contents.items():
+            path = directory / name
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            created.append(path)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        for path in (directory, directory.absolute().parent):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except BaseException:
+        for path in reversed(created):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            directory.rmdir()
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="/dev/sep-bio")
+    parser.add_argument("--include-system-public-keys", action="store_true",
+                        help="also export opaque SIKPub (1,1) and committed UIKPub (2,2)")
+    parser.add_argument("--output-dir", required=True, type=Path,
+                        help="new private directory; an existing path is never overwritten")
+    args = parser.parse_args()
+    try:
+        if args.output_dir.exists() or args.output_dir.is_symlink():
+            raise FileExistsError(errno.EEXIST, "output path already exists", str(args.output_dir))
+        parent = args.output_dir.absolute().parent
+        if not parent.is_dir():
+            raise FileNotFoundError(errno.ENOENT, "output parent directory does not exist", str(parent))
+        check_activated()
+        der, point, system_keys = export(args.device, args.include_system_public_keys)
+        save_bundle(args.output_dir, der, point, system_keys)
+    except MissingIoctl as error:
+        print(f"export failed: {args.device} does not implement {error.ioctl_name} "
+              "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
+        return 1
+    except OSError as error:
+        if error.errno != errno.ENOKEY:
+            print(f"export failed: {error}", file=sys.stderr)
+            return 1
+        print(f"export failed: {error.strerror}: the SEP driver has no machine "
+              f"ref-key loaded ({REFKEY_HINT})", file=sys.stderr)
+        return 1
+    except (ValueError, NotActivated) as error:
+        print(f"export failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

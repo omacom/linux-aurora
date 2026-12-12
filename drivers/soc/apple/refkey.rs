@@ -13,6 +13,34 @@ use kernel::sync::atomic::Relaxed;
 
 pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
 
+fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
+    matches!((system_key_type, generation), (1, 1) | (2, 2))
+}
+
+fn complete_attestation_der(der: &[u8]) -> bool {
+    if der.len() < 2 || der[0] != 0x30 {
+        return false;
+    }
+    let first = der[1];
+    let (header, len) = if first < 0x80 {
+        (2, usize::from(first))
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 2 || der.len() < 2 + n || der[2] == 0 {
+            return false;
+        }
+        let mut len = 0usize;
+        for byte in &der[2..2 + n] {
+            len = (len << 8) | usize::from(*byte);
+        }
+        if len < 128 {
+            return false;
+        }
+        (2 + n, len)
+    };
+    len != 0 && header + len == der.len()
+}
+
 fn refkey_target(key_store: profile::KeyStore, keybag: i32) -> Result<(i32, u32)> {
     match key_store {
         // Explicit user designations retain their own bag on the 13.5 protocol.
@@ -503,6 +531,125 @@ impl SepData {
         let sig = self.sks_refkey_sign(handle, &blob, challenge, None);
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
         Ok((sig?, pubk))
+    }
+
+    fn sks_req_system_public_key(&self, der_set: &[u8]) -> Result<SksRequest> {
+        let envelope = match self.profile.key_store {
+            profile::KeyStore::Sepos13 { .. } => 3,
+            profile::KeyStore::Variant5 => REFKEY_ENVELOPE_VERSION,
+        };
+        let mut body = image::Body::new();
+        body.put_u32(0)?;
+        body.put_u64(crate::sks::SKS_CLIENT_ID)?;
+        body.put_i32(-1)?;
+        body.put_u32(envelope)?;
+        body.put_blob(der_set)?;
+        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
+        let len = self.sks_image_len(&img)?;
+        let msg =
+            crate::sks::encode_sks_perform_operation(self.sks_next_seq(), len).ok_or(EINVAL)?;
+        Ok(SksRequest {
+            name: crate::sks::SKS_PERFORM_OP_NAME,
+            msg,
+            img,
+        })
+    }
+
+    pub(crate) fn refkey_export_attestation(&self) -> Result<(KVec<u8>, KVec<u8>)> {
+        use crate::der::RefKeyValue as RV;
+        self.wait_for_trusted_ready()?;
+        let (blob, public_key) = {
+            let guard = self.machine_refkey.lock();
+            let mk = guard.as_ref().ok_or(ENOKEY)?;
+            if mk.pub_raw.first() != Some(&4) {
+                return Err(EIO);
+            }
+            let mut blob = KVec::new();
+            blob.extend_from_slice(&mk.blob, GFP_KERNEL)?;
+            let mut public_key = KVec::new();
+            public_key.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
+            (blob, public_key)
+        };
+        let der = self.with_identity_bag(|handle, _secret| {
+            let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+            items.push((b"o", RV::Utf8(b"oska")), GFP_KERNEL)?;
+            items.push((b"rk", RV::Der(&blob)), GFP_KERNEL)?;
+            items.push((b"skt", RV::Integer(2)), GFP_KERNEL)?;
+            items.push((b"skg", RV::Integer(2)), GFP_KERNEL)?;
+            let request = crate::der::encode_refkey_set(&items)?;
+            let out = self
+                .sks_send(self.sks_req_refkey(handle.value(), &request))
+                .ok_or(EIO)?;
+            if out.reply.status != 0 {
+                dev_info_refusal!(
+                    self.dev,
+                    "sks: ref-key attestation refused by the enclave (status {})\n",
+                    out.reply.status
+                );
+                return Err(EIO);
+            }
+            let body = self
+                .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
+                .ok_or(EIO)?;
+            let mut fields = proto::FieldCursor::new(body);
+            let (Some(0), Some(der)) = (fields.i32(), fields.blob()) else {
+                return Err(EIO);
+            };
+            if der.len() > crate::bio::EXPORT_ATTESTATION_MAX {
+                return Err(EOVERFLOW);
+            }
+            if !complete_attestation_der(der) {
+                return Err(EIO);
+            }
+            let mut exported = KVec::new();
+            exported.extend_from_slice(der, GFP_KERNEL)?;
+            Ok(exported)
+        })?;
+        Ok((der, public_key))
+    }
+
+    pub(crate) fn refkey_system_public_key(
+        &self,
+        system_key_type: u32,
+        generation: u32,
+    ) -> Result<KVec<u8>> {
+        use crate::der::RefKeyValue as RV;
+        if !system_key_selector_ok(system_key_type, generation) {
+            return Err(EINVAL);
+        }
+        self.wait_for_trusted_ready()?;
+        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+        items.push((b"o", RV::Utf8(b"oskgp")), GFP_KERNEL)?;
+        items.push((b"skt", RV::Integer(system_key_type)), GFP_KERNEL)?;
+        items.push((b"skg", RV::Integer(generation)), GFP_KERNEL)?;
+        let request = crate::der::encode_refkey_set(&items)?;
+        let out = self
+            .sks_send(self.sks_req_system_public_key(&request))
+            .ok_or(EIO)?;
+        if out.reply.status != 0 {
+            dev_info_refusal!(
+                self.dev,
+                "sks: system public key refused by the enclave (status {})\n",
+                out.reply.status
+            );
+            return Err(EIO);
+        }
+        let body = self
+            .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
+            .ok_or(EIO)?;
+        let mut fields = proto::FieldCursor::new(body);
+        let (Some(0), Some(data)) = (fields.i32(), fields.blob()) else {
+            return Err(EIO);
+        };
+        if data.is_empty() {
+            return Err(EIO);
+        }
+        if data.len() > crate::bio::EXPORT_ATTESTATION_MAX {
+            return Err(EOVERFLOW);
+        }
+        let mut exported = KVec::new();
+        exported.extend_from_slice(data, GFP_KERNEL)?;
+        Ok(exported)
     }
 
     /// Runs `op` with the identity key bag loaded and unlocked, as a trusted

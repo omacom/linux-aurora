@@ -3,6 +3,56 @@
 These files connect the Apple SEP kernel driver to the shared APFS xART
 gigalocker and the desktop fingerprint stack.
 
+`aurora-sep-export-attestation --output-dir /tmp/sep-attestation` exports
+committed-UIK attestation of the driver's machine ref-key and the
+corresponding public point. It needs the matching
+`SEP_BIO_EXPORT_ATTESTATION` ioctl, CAP_SYS_ADMIN, and permission to open
+`/dev/sep-bio`.
+The output directory must be new; it is created with mode 0700 and its files
+with mode 0600. The command never exports a private key, requests certificate
+issuance, or replaces an existing output. The DER may be an encrypted
+envelope: it is preserved verbatim after removing SEP transport framing.
+
+The first open of `/dev/sep-bio` in a boot activates Touch ID, and that
+activation loads the machine ref-key, or creates it if its file is missing.
+A failed activation keeps the device failing with `EIO` until the next boot.
+So the tool refuses to be the first opener: it opens the device only when
+the driver's `diag/touchid` attribute reads `ready` or `not-ready`, which
+means an open of the currently bound driver (normally
+`aurora-sep-ready.service` at boot) has already activated Touch ID. Any other
+state, including one the tool does not recognise, is refused. The export
+ioctl only uses the ref-key the driver has already loaded and never creates
+one. The tool does not check for the ref-key file itself: the driver reads
+`/var/lib/aurora-sep-refkey.bin`, or `/var/lib/aurora-sep-refkey-v2.bin` when
+loaded with `refkey_v2=1`, and that parameter is not visible in sysfs.
+`/dev/sep-bio` also takes one opener at a time: stop `fprintd` first, or the
+export fails with `EBUSY`.
+
+Errors from the ioctls:
+
+- `EPERM`: the caller lacks CAP_SYS_ADMIN.
+- `ENOTTY`: the device is not `sep-bio`, or the running module predates this
+  interface (building a new module does not activate the ioctl; do not reload
+  an attached SEP to try it).
+- `ENOKEY`: the driver has no machine ref-key loaded; the kernel log says why
+  the ref-key file could not be read or created.
+- `ENODEV` or `ETIMEDOUT`: the identity key bag is missing, or the enclave
+  key store did not come up.
+- `EOVERFLOW`: the enclave returned more than 4096 bytes.
+- `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is
+  running on the device; retry once it has finished.
+- `EIO`: any other enclave failure, such as a key store that failed to
+  initialise, a refused attestation or a malformed reply. The enclave decides which keys it attests, and the kernel
+  log records the status it refused with.
+
+If writing the bundle fails at any point, including the final directory
+`fsync`, the partial bundle is removed so the command can simply be run again.
+Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
+UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
+These outputs are opaque `oskgp` public data; the exporter makes no assumption
+about their encoding and preserves their bytes. The getter requires the standard
+SKS success-status/blob framing and fails on an unexpected response.
+
 The current release installer and matched packages are published in
 [omacom/linux-aurora](https://github.com/omacom/linux-aurora/releases/latest):
 

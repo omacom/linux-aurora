@@ -4,6 +4,7 @@
 use crate::store::{Key, Store};
 use kernel::ioctl::{_IO, _IOR, _IOW, _IOWR};
 use kernel::prelude::*;
+use kernel::transmute::AsBytes;
 use kernel::uaccess::{UserPtr, UserSlice};
 
 pub(crate) const IFACE_VERSION: u32 = 5;
@@ -205,6 +206,36 @@ pub(crate) struct Attest {
     pub(crate) reserved: [u8; 3],
 }
 
+pub(crate) const EXPORT_ATTESTATION_MAX: usize = 4096;
+
+#[repr(C)]
+pub(crate) struct ExportAttestationHeader {
+    pub(crate) version: u32,
+    pub(crate) der_len: u32,
+    pub(crate) public_key: [u8; ATTEST_PUB_LEN],
+    pub(crate) reserved: [u8; 7],
+}
+
+#[repr(C)]
+pub(crate) struct ExportAttestation {
+    pub(crate) header: ExportAttestationHeader,
+    pub(crate) der: [u8; EXPORT_ATTESTATION_MAX],
+}
+
+#[repr(C)]
+pub(crate) struct SystemPublicKeyHeader {
+    pub(crate) version: u32,
+    pub(crate) system_key_type: u32,
+    pub(crate) generation: u32,
+    pub(crate) key_len: u32,
+}
+
+#[repr(C)]
+pub(crate) struct SystemPublicKey {
+    pub(crate) header: SystemPublicKeyHeader,
+    pub(crate) data: [u8; EXPORT_ATTESTATION_MAX],
+}
+
 /// The Touch ID lockout, as `/dev/sep-bio-rearm` reports it.
 #[repr(C)]
 #[derive(Default)]
@@ -311,6 +342,10 @@ static_assert!(core::mem::size_of::<Delete>() == 16);
 static_assert!(core::mem::size_of::<Attest>() == 176);
 static_assert!(core::mem::size_of::<Lockout>() == 16);
 static_assert!(core::mem::size_of::<Rearm>() == 1032);
+static_assert!(core::mem::size_of::<ExportAttestationHeader>() == 80);
+static_assert!(core::mem::size_of::<ExportAttestation>() == 4176);
+static_assert!(core::mem::size_of::<SystemPublicKeyHeader>() == 16);
+static_assert!(core::mem::size_of::<SystemPublicKey>() == 4112);
 
 macro_rules! ioctl_pod {
     (to_user: $($t:ty),*; from_user: $($u:ty),*) => {
@@ -325,8 +360,9 @@ macro_rules! ioctl_pod {
     };
 }
 ioctl_pod! {
-    to_user: Info, List, EnclaveList, EnrolPoll, VerifyPoll, Attest, Lockout;
-    from_user: EnrolStart, VerifyStart, Delete, Attest, Rearm
+    to_user: Info, List, EnclaveList, EnrolPoll, VerifyPoll, Attest, Lockout,
+        ExportAttestationHeader, SystemPublicKeyHeader;
+    from_user: EnrolStart, VerifyStart, Delete, Attest, Rearm, SystemPublicKeyHeader
 }
 
 const MAGIC: u32 = 0xB1;
@@ -348,6 +384,73 @@ pub(crate) const IOC_PREPARE_ENROL: u32 = _IOW::<EnrolStart>(MAGIC, 0x0d);
 pub(crate) const IOC_LOCKOUT_STATE: u32 = _IOR::<Lockout>(MAGIC, 0x0e);
 pub(crate) const IOC_REARM: u32 = _IOW::<Rearm>(MAGIC, 0x0f);
 pub(crate) const IOC_REQUIRE_PASSWORD: u32 = _IO(MAGIC, 0x10);
+pub(crate) const IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x11);
+pub(crate) const IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x12);
+
+static_assert!(IOC_EXPORT_ATTESTATION == 0x9050_b111);
+static_assert!(IOC_SYSTEM_PUBLIC_KEY == 0xd010_b112);
+
+fn reply(header: &[u8], payload: &[u8], size: usize) -> Result<KVec<u8>> {
+    if header.len() + payload.len() > size {
+        return Err(EOVERFLOW);
+    }
+    let mut out = KVec::with_capacity(size, GFP_KERNEL)?;
+    out.extend_from_slice(header, GFP_KERNEL)?;
+    out.extend_from_slice(payload, GFP_KERNEL)?;
+    out.resize(size, 0u8, GFP_KERNEL)?;
+    Ok(out)
+}
+
+pub(crate) fn export_attestation_reply(der: &[u8], public_key: &[u8]) -> Result<KVec<u8>> {
+    if der.len() > EXPORT_ATTESTATION_MAX {
+        return Err(EOVERFLOW);
+    }
+    if public_key.len() != ATTEST_PUB_LEN {
+        return Err(EIO);
+    }
+    let mut header = ExportAttestationHeader {
+        version: 1,
+        der_len: der.len() as u32,
+        public_key: [0u8; ATTEST_PUB_LEN],
+        reserved: [0u8; 7],
+    };
+    header.public_key.copy_from_slice(public_key);
+    reply(
+        header.as_bytes(),
+        der,
+        core::mem::size_of::<ExportAttestation>(),
+    )
+}
+
+pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader, data: &[u8]) -> Result {
+    if header.version != 1 || header.key_len != 0 {
+        return Err(EINVAL);
+    }
+    if data.len() != EXPORT_ATTESTATION_MAX || data.iter().any(|byte| *byte != 0) {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+pub(crate) fn system_public_key_reply(
+    header: &SystemPublicKeyHeader,
+    data: &[u8],
+) -> Result<KVec<u8>> {
+    if data.len() > EXPORT_ATTESTATION_MAX {
+        return Err(EOVERFLOW);
+    }
+    let out = SystemPublicKeyHeader {
+        version: header.version,
+        system_key_type: header.system_key_type,
+        generation: header.generation,
+        key_len: data.len() as u32,
+    };
+    reply(
+        out.as_bytes(),
+        data,
+        core::mem::size_of::<SystemPublicKey>(),
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct MatchEvidence {
