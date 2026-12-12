@@ -3,7 +3,14 @@
 These files connect the Apple SEP kernel driver to the shared APFS xART
 gigalocker and the desktop fingerprint stack.
 
-`aurora-sep-export-attestation --output-dir /tmp/sep-attestation` exports
+The Arch and Fedora packages omit the exporter. Run it from the root of
+the matching kernel source tree with Python 3.
+
+```sh
+sudo python3 tools/aurora-sep/aurora-sep-export-attestation --output-dir /tmp/sep-attestation
+```
+
+The exporter writes
 committed-UIK attestation of the driver's machine ref-key and the
 corresponding public point. It needs the matching
 `SEP_BIO_EXPORT_ATTESTATION` ioctl, CAP_SYS_ADMIN, and permission to open
