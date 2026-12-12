@@ -219,3 +219,11 @@ commits = ["9843646a5829854548f0f426873f13e02cfbaf3a"]
 deps = ["aurora-silicon/linux#5723"]
 why = "Avoid a slow pair of 32 KiB requests when large verified reads span adjacent mappings on Apple NVMe."
 note = "Fold the half-size tail into a 96 KiB final piece within one mapping. Keep the two leading 128 KiB pieces."
+
+[[carry]]
+pr = "aurora-silicon/linux#5743"
+commit = "07d90f622e2ede5a0d5d7ac76b940388ad7af6fb"
+commits = ["07d90f622e2ede5a0d5d7ac76b940388ad7af6fb"]
+deps = ["aurora-silicon/linux#5700", "aurora-silicon/linux#5731"]
+why = "Avoid the final worker handoff for two 64 KiB pieces of eligible synchronous verified reads."
+note = "Reuse the final write flag from #5700. Keep worker dispatch outside preemptible task context and for 96 KiB folded tails."
