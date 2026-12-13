@@ -112,10 +112,41 @@ fn write_power(
     if firmware.rings.statistics_suspended() || firmware.primary.state.shared.sleeping() {
         return writeln!(f, "power_management=firmware suspended=1");
     }
+    let now = super::now_ns();
     let core_power = firmware.bridge.regs.g17_core_power();
-    writeln!(f, "power_management=firmware sampled_ns={} core_power={:#x} cores_powered={} host_hold={} idle_hold_ms={}",
-        super::now_ns(), core_power, core_power & 0xf != 0, firmware.hold.active(),
-        super::power::idle_hold_ms())?;
+    let (configured_ms, user_overridden) = super::power::idle_hold_policy();
+    let ac_power = super::power::on_ac_power();
+    let effective_hold_ms = if firmware.init.is_m5() {
+        super::power::FIRMWARE_IDLE_OFF_MS
+    } else {
+        super::power::effective_idle_hold_ms(super::power::IdleHoldPolicy {
+            configured_ms,
+            user_overridden,
+            coarse_base_opp: firmware.init.uses_base_for_light_work(),
+            ac_power,
+            low_power: firmware.port.low_power(),
+            sleeping: firmware
+                .primary
+                .state
+                .shared
+                .sleep_gate
+                .load(core::sync::atomic::Ordering::Acquire),
+            bound: firmware.effort.bound(),
+            compute_waited: firmware.effort.compute_waited(),
+            recently_heavy: firmware.effort.recently_heavy(now),
+        })
+    };
+    writeln!(
+        f,
+        "power_management=firmware sampled_ns={} core_power={:#x} cores_powered={} host_hold={} idle_hold_ms={} ac_power={} effective_hold_ms={}",
+        now,
+        core_power,
+        core_power & 0xf != 0,
+        firmware.hold.active(),
+        configured_ms,
+        ac_power,
+        effective_hold_ms
+    )?;
     firmware.port.write_power(f)
 }
 

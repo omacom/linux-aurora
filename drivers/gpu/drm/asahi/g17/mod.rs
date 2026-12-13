@@ -1021,7 +1021,7 @@ impl Firmware {
     fn note_submission(&mut self) -> Result {
         let now = now_ns();
         self.primary.state.shared.note_submitter();
-        self.port.note_gpu_activity_at(now);
+        let busy_heavy = self.port.note_gpu_activity_at(now);
         self.primary.state.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, fence::waiters());
@@ -1030,6 +1030,19 @@ impl Firmware {
         if self.effort.bound() {
             self.port.lift_busy_if_below_top(now);
         }
+        let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let sleeping = self.primary.state.shared.sleep_gate.load(Ordering::Acquire);
+        if !sleeping {
+            self.effort.note_heavy(now, busy_heavy);
+        }
+        self.effort.note_warm_boost(
+            !self.init.is_m5()
+                && !sleeping
+                && power::ac_policy_enabled(configured_ms, user_overridden)
+                && power::on_ac_power()
+                && !self.port.low_power()
+                && self.effort.recently_heavy(now),
+        );
         self.apply_effort(power::FULL_EFFORT)
     }
 
@@ -1160,7 +1173,7 @@ impl Firmware {
         let published = init.submission_effort(
             effort,
             state.waited(),
-            state.bound(),
+            state.bound() || state.warm_boost(),
             state.compute_waited(),
         );
         port.set_effort_full(effort == power::FULL_EFFORT);
@@ -1204,6 +1217,7 @@ impl Firmware {
         direct: port::DirectSnapshot,
     ) -> Result<Option<u64>> {
         let direct_publishing = direct.publishing || self.port.direct_publishing();
+        let prev_submissions = self.effort.submissions();
         let active = self.direct_idle.observe(
             &mut self.effort,
             direct.submissions,
@@ -1211,6 +1225,11 @@ impl Firmware {
             in_flight,
             direct_publishing,
         );
+        let had_work = active || self.effort.submissions() != prev_submissions;
+        let sleeping = self.primary.state.shared.sleep_gate.load(Ordering::Acquire);
+        if sleeping {
+            self.effort.clear_heavy();
+        }
         // A waiter or a busy run that began or ended since the last note moves the effort while
         // work streams. Skip a redundant Region C drop right before Effort::idle clears it to 0.
         if self.effort.streaming() {
@@ -1222,10 +1241,27 @@ impl Firmware {
             if self.effort.bound() {
                 self.port.lift_busy_if_below_top(now_ns);
             }
-            if (waiters || compute_waiters || bound) && !self.effort.will_clear(now_ns, active) {
+            if !sleeping {
+                self.effort
+                    .note_heavy(now_ns, had_work && self.port.busy_heavy());
+            }
+            let (configured_ms, user_overridden) = power::idle_hold_policy();
+            let warm_boost = self.effort.note_warm_boost(
+                !self.init.is_m5()
+                    && !sleeping
+                    && power::ac_policy_enabled(configured_ms, user_overridden)
+                    && power::on_ac_power()
+                    && !self.port.low_power()
+                    && self.effort.recently_heavy(now_ns),
+            );
+            if (waiters || compute_waiters || bound || warm_boost)
+                && !self.effort.will_clear(now_ns, active)
+            {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
+        let hold_bound = self.effort.bound();
+        let hold_compute_waited = self.effort.compute_waited();
         let effort = match self.effort.idle(now_ns, active) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
@@ -1256,7 +1292,13 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, active, direct.submissions);
+        let hold = self.idle_hold(
+            now_ns,
+            active,
+            direct.submissions,
+            hold_bound,
+            hold_compute_waited,
+        );
         let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
         Ok([effort, hold, busy_recheck, direct_recheck]
             .into_iter()
@@ -1266,7 +1308,14 @@ impl Firmware {
 
     /// Drives the idle hold (see power::Hold); returns the delay in ns for its next check. A
     /// refused control (recovery in progress) is retried on a later check.
-    fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
+    fn idle_hold(
+        &mut self,
+        now_ns: u64,
+        active: bool,
+        submissions: u64,
+        bound: bool,
+        compute_waited: bool,
+    ) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
         // hold J775D's core-power witness reads unpowered until the hold is released. M5
@@ -1275,12 +1324,17 @@ impl Firmware {
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();
-        let hold_ms = power::effective_idle_hold_ms(
+        let hold_ms = power::effective_idle_hold_ms(power::IdleHoldPolicy {
             configured_ms,
-            self.init.uses_base_for_light_work() && !user_overridden,
-            self.effort.bound(),
-            self.effort.compute_waited(),
-        );
+            user_overridden,
+            coarse_base_opp: self.init.uses_base_for_light_work(),
+            ac_power: power::on_ac_power(),
+            low_power: self.port.low_power(),
+            sleeping: self.primary.state.shared.sleep_gate.load(Ordering::Acquire),
+            bound,
+            compute_waited,
+            recently_heavy: self.effort.recently_heavy(now_ns),
+        });
         for _ in 0..2 {
             match self
                 .hold
@@ -1522,6 +1576,8 @@ struct Shared {
     rescan_handle: Mutex<Option<ArcHrTimerHandle<Shared>>>,
     #[pin]
     idle: DelayedWork<Shared, IDLE_WORK>,
+    /// Monotonic deadline (ns) of the currently pending `IDLE_WORK` (updated under `self.state`).
+    idle_deadline_ns: AtomicU64,
     #[pin]
     housekeeping_timer: DelayedWork<Shared, HOUSEKEEPING_WORK>,
     /// M5: the thermal governor runs (the firmware has the host power budget word).
@@ -2154,12 +2210,59 @@ impl Shared {
         }
     }
 
+    /// Arms `IDLE_WORK` for at most `delay_ns` from now (rounded up to whole ms, or immediate for
+    /// `0`). Callers hold `self.state`, so concurrent `queue_idle` calls are serialized.
+    ///
+    /// When `IDLE_WORK` is already pending for a later deadline (such as an 84 ms AC power hold
+    /// recheck), brings the timer forward so shorter deadlines (`0` ms direct-return wakeup,
+    /// `1 ms` `RETRY_NS`, `16 ms` `Effort::idle`, or pool/linger/drain/kill timers) are never
+    /// starved behind it.
     fn queue_idle(self: &Arc<Self>, delay_ns: u64) {
-        // Effort::idle bounds this by the 16 ms idle interval. Round up so a
-        // timer never changes the firmware effort word before that deadline.
+        let now = now_ns();
         let delay_ms = delay_ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
-        let _ = workqueue::system_highpri()
-            .enqueue_delayed::<Arc<Self>, IDLE_WORK>(self.clone(), msecs_to_jiffies(delay_ms));
+        let deadline = now
+            .saturating_add(u64::from(delay_ms).saturating_mul(1_000_000))
+            .max(1);
+        let jiffies = msecs_to_jiffies(delay_ms);
+
+        // Fast path: IDLE_WORK is not pending, enqueue directly and record its deadline.
+        if workqueue::system_highpri()
+            .enqueue_delayed::<Arc<Self>, IDLE_WORK>(self.clone(), jiffies)
+            .is_ok()
+        {
+            self.idle_deadline_ns.store(deadline, Ordering::Release);
+            return;
+        }
+
+        // Already pending (or disabled during shutdown). If the armed deadline is
+        // already at or before `deadline`, keep it so a longer recheck never pushes
+        // out an earlier wakeup.
+        let armed = self.idle_deadline_ns.load(Ordering::Acquire);
+        if armed != 0 && armed <= deadline {
+            return;
+        }
+
+        // Bring the pending timer forward: non-blocking cancel_delayed_work() only
+        // returns true when it removed a pending work item whose Arc ref must be
+        // reclaimed. If IDLE_WORK was disabled concurrently during shutdown, cancel
+        // returns false and the subsequent enqueue_delayed() refuses cleanly.
+        // SAFETY: `self.idle` is an initialized pinned DelayedWork field of `self`.
+        let cancelled = unsafe {
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.idle));
+            let delayed = kernel::container_of!(work, kernel::bindings::delayed_work, work);
+            kernel::bindings::cancel_delayed_work(delayed)
+        };
+        if cancelled {
+            // SAFETY: The cancelled pending callback owned exactly one Arc
+            // transferred by enqueue_delayed. It cannot run to reclaim it.
+            drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+        }
+        if workqueue::system_highpri()
+            .enqueue_delayed::<Arc<Self>, IDLE_WORK>(self.clone(), jiffies)
+            .is_ok()
+        {
+            self.idle_deadline_ns.store(deadline, Ordering::Release);
+        }
     }
 
     fn queue_housekeeping(self: &Arc<Self>, delay_ns: u64) {
@@ -2228,6 +2331,7 @@ pub(crate) struct Gpu {
     _capacity: Pin<KBox<kernel::debugfs::File<capacity::View>>>,
     _reports: Pin<KBox<kernel::debugfs::File<reports::View>>>,
     _power: Pin<KBox<kernel::debugfs::File<reports::PowerView>>>,
+    _power_source: power::PowerSource,
     _firmware_log: Pin<KBox<kernel::debugfs::File<reports::FirmwareLogView>>>,
     _hardware_data: Pin<KBox<kernel::debugfs::File<reports::HardwareDataView>>>,
 }
@@ -2468,6 +2572,7 @@ impl Gpu {
                 rescan <- HrTimer::new(),
                 rescan_handle <- new_mutex!(None, "g17::Shared::rescan_handle"),
                 idle <- new_delayed_work!("g17::Shared::idle"),
+                idle_deadline_ns: AtomicU64::new(0),
                 housekeeping_timer <- new_delayed_work!("g17::Shared::housekeeping_timer"),
                 governs: m5,
                 tracks_effort_wake: submits,
@@ -2525,6 +2630,7 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
+        let power_source = power::PowerSource::acquire();
         let gpu = Arc::new(
             Gpu {
                 cfg,
@@ -2537,6 +2643,7 @@ impl Gpu {
                 _capacity: capacity,
                 _reports: reports,
                 _power: power,
+                _power_source: power_source,
                 _firmware_log: firmware_log,
                 _hardware_data: hardware_data,
             },

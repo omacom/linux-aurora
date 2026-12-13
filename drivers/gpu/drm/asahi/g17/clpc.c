@@ -37,6 +37,11 @@ unsigned int asahi_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 	return apple_clpc_gpu_power_cap_level(gpu, max_level);
 }
 
+bool asahi_clpc_gpu_low_power(struct apple_clpc_gpu *gpu)
+{
+	return apple_clpc_gpu_low_power(gpu);
+}
+
 void asahi_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_put(gpu);

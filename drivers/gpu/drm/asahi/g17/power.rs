@@ -12,6 +12,16 @@ pub(super) const IDLE_HOLD_NS: u64 = 16_000_000;
 /// the last job. Not measured on other firmware; at or below it the hold stays off.
 pub(crate) const FIRMWARE_IDLE_OFF_MS: u32 = 2;
 
+/// Extended host idle hold (ms) on AC power for sustained heavy or compute-waited work.
+/// Matches [`BUSY_IDLE_RESET_NS`] so 20-45 ms inter-frame CPU gaps keep the GPU cores powered
+/// without keeping them awake during idle desktop or light compositing activity.
+pub(super) const AC_BUSY_HOLD_MS: u32 = 100;
+pub(super) const AC_BUSY_HOLD_NS: u64 = AC_BUSY_HOLD_MS as u64 * 1_000_000;
+/// Busiest-engine share (permille) above which an interactive workload qualifies as heavy on
+/// AC power even when intra-frame CPU gaps prevent [`BusyRuns::bound`] from triggering.
+/// Light desktop compositing and 24-60 fps video playback stay well below this (~10-90 permille).
+pub(super) const AC_BUSY_PERMILLE: u32 = 200;
+
 /// Idle policy initialized from the existing DT `apple,idle-off-delay-ms` property.
 /// The existing `idle_off_delay_ms` sysfs attribute may override it, setting bit 31
 /// ([`IDLE_HOLD_USER_OVERRIDE_BIT`]) in the same 32-bit atomic word so readers observe
@@ -34,9 +44,12 @@ pub(super) fn idle_hold_policy() -> (u32, bool) {
     decode_idle_hold_policy(IDLE_HOLD_MS.load(core::sync::atomic::Ordering::Relaxed))
 }
 
-/// Read the configured idle hold delay (ms) without the user-override flag bit.
-pub(super) fn idle_hold_ms() -> u32 {
-    idle_hold_policy().0
+/// Whether the AC inter-frame hold and warm-resume policy is permitted by the DT/sysfs
+/// idle-hold policy snapshot (`configured_ms > FIRMWARE_IDLE_OFF_MS && !user_overridden`).
+/// Boards that opt out via DT (`configured_ms <= FIRMWARE_IDLE_OFF_MS`) or userspace via an
+/// explicit `idle_off_delay_ms` sysfs write disable both AC hold extension and warm-resume boost.
+pub(super) const fn ac_policy_enabled(configured_ms: u32, user_overridden: bool) -> bool {
+    configured_ms > FIRMWARE_IDLE_OFF_MS && !user_overridden
 }
 
 /// Use the same bounds as the existing idle-delay attribute. Missing DT policy
@@ -49,21 +62,49 @@ pub(super) fn idle_delay(requested: Option<u32>) -> kernel::error::Result<u32> {
     Ok(delay)
 }
 
-/// Effective host idle hold (ms). When `adaptive` is enabled (a coarse base OPP with no explicit
-/// `idle_off_delay_ms` sysfs override) and the configured `hold_ms` exceeds
-/// [`FIRMWARE_IDLE_OFF_MS`], light paced work (`!bound && !compute_waited`) drops back to
-/// [`FIRMWARE_IDLE_OFF_MS`] so the firmware can power-gate the GPU cores between frames, while
-/// `bound || compute_waited` work keeps the full `hold_ms`.
-pub(super) fn effective_idle_hold_ms(
-    hold_ms: u32,
-    adaptive: bool,
-    bound: bool,
-    compute_waited: bool,
-) -> u32 {
-    if adaptive && hold_ms > FIRMWARE_IDLE_OFF_MS && !bound && !compute_waited {
+/// Inputs to [`effective_idle_hold_ms`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct IdleHoldPolicy {
+    pub(super) configured_ms: u32,
+    pub(super) user_overridden: bool,
+    pub(super) coarse_base_opp: bool,
+    pub(super) ac_power: bool,
+    pub(super) low_power: bool,
+    pub(super) sleeping: bool,
+    pub(super) bound: bool,
+    pub(super) compute_waited: bool,
+    pub(super) recently_heavy: bool,
+}
+
+/// Effective host idle hold (ms).
+///
+/// - During system sleep drain (`sleeping`), drops immediately to [`FIRMWARE_IDLE_OFF_MS`] so
+///   `wait_quiet()` releases the hold without waiting out an active idle window.
+/// - When `configured_ms <= FIRMWARE_IDLE_OFF_MS` (DT opted out of host hold) or
+///   `user_overridden` is set (explicit `idle_off_delay_ms` sysfs write), preserves
+///   `configured_ms` verbatim.
+/// - On AC power outside the `low-power` platform profile, heavy work
+///   (`bound || compute_waited || recently_heavy`) extends the hold to at least
+///   [`AC_BUSY_HOLD_MS`] so GPU cores stay powered across 20-45 ms inter-frame CPU gaps.
+/// - Otherwise preserves the existing adaptive rule: on `coarse_base_opp` SoCs, light paced
+///   work (`!bound && !compute_waited`) drops to [`FIRMWARE_IDLE_OFF_MS`] so the firmware can
+///   power-gate the GPU cores between frames, while `bound || compute_waited` work or finer
+///   OPP tables keep `configured_ms`.
+pub(super) fn effective_idle_hold_ms(policy: IdleHoldPolicy) -> u32 {
+    if policy.sleeping {
+        return FIRMWARE_IDLE_OFF_MS;
+    }
+    if !ac_policy_enabled(policy.configured_ms, policy.user_overridden) {
+        return policy.configured_ms;
+    }
+    let heavy_now = policy.bound || policy.compute_waited;
+    if policy.ac_power && !policy.low_power && (heavy_now || policy.recently_heavy) {
+        return policy.configured_ms.max(AC_BUSY_HOLD_MS);
+    }
+    if policy.coarse_base_opp && !heavy_now {
         FIRMWARE_IDLE_OFF_MS
     } else {
-        hold_ms
+        policy.configured_ms
     }
 }
 
@@ -97,6 +138,14 @@ pub(super) struct Effort {
     last_compute_wait_ns: u64,
     /// The GPU has run longer than [`IDLE_HOLD_NS`] without an idle gap ([`BusyRun`]).
     bound: bool,
+    /// When heavy work (`bound`, `compute_waited`, or sustained `BusyShare >= AC_BUSY_PERMILLE`)
+    /// was last observed. Survives [`Self::idle`] so AC heavy workloads keep [`Hold`] active and
+    /// warm-resume full effort across 20-45 ms inter-frame CPU gaps, while aging out after
+    /// [`AC_BUSY_HOLD_NS`] even if a light compositor keeps streaming.
+    last_heavy_ns: u64,
+    /// Active AC warm-resume boost for [`Self::recently_heavy`] work; cleared by [`Self::idle`]
+    /// or when [`Self::recently_heavy`] ages out.
+    warm_boost: bool,
 }
 
 impl Effort {
@@ -114,6 +163,8 @@ impl Effort {
             seen_compute_waits: 0,
             last_compute_wait_ns: 0,
             bound: false,
+            last_heavy_ns: 0,
+            warm_boost: false,
         }
     }
 
@@ -188,6 +239,38 @@ impl Effort {
         changed
     }
 
+    /// Notes heavy workload activity at `now_ns`: refreshes the heavy-work timestamp whenever
+    /// the GPU is bound, has a pure-compute waiter, or reports sustained high busy share on
+    /// active work (`busy_heavy`).
+    pub(super) fn note_heavy(&mut self, now_ns: u64, busy_heavy: bool) {
+        if self.bound || self.compute_waited || busy_heavy {
+            self.last_heavy_ns = now_ns.max(1);
+        }
+    }
+
+    /// Whether heavy work was observed within [`AC_BUSY_HOLD_NS`] of `now_ns`.
+    pub(super) fn recently_heavy(&self, now_ns: u64) -> bool {
+        self.last_heavy_ns != 0 && now_ns.saturating_sub(self.last_heavy_ns) < AC_BUSY_HOLD_NS
+    }
+
+    /// Whether AC warm-resume boost is lifting submission effort to full effort.
+    pub(super) fn warm_boost(&self) -> bool {
+        self.warm_boost
+    }
+
+    /// Updates AC warm-resume boost; returns whether that changed.
+    pub(super) fn note_warm_boost(&mut self, warm: bool) -> bool {
+        let changed = warm != self.warm_boost;
+        self.warm_boost = warm;
+        changed
+    }
+
+    /// Clears retained heavy-work history (for system sleep entry).
+    pub(super) fn clear_heavy(&mut self) {
+        self.last_heavy_ns = 0;
+        self.warm_boost = false;
+    }
+
     pub(super) fn submit(&mut self) {
         self.streaming = true;
         self.idle_since = None;
@@ -230,6 +313,7 @@ impl Effort {
             self.waited = false;
             self.compute_waited = false;
             self.bound = false;
+            self.warm_boost = false;
             self.last_wait_ns = 0;
             self.last_compute_wait_ns = 0;
             self.idle_since = None;
@@ -971,20 +1055,44 @@ mod tests {
 
     #[test]
     fn adaptive_idle_hold_uses_firmware_delay_for_light_paced_work() {
-        // Adaptive mode (T6041 without sysfs override) drops light paced work to 2 ms.
+        let base = IdleHoldPolicy {
+            configured_ms: 16,
+            coarse_base_opp: true,
+            ..IdleHoldPolicy::default()
+        };
+        // Adaptive mode (coarse base OPP without sysfs override) drops light paced work to 2 ms.
+        assert_eq!(effective_idle_hold_ms(base), FIRMWARE_IDLE_OFF_MS);
+        // Bound or compute-waited work on battery keeps the configured DT hold.
         assert_eq!(
-            effective_idle_hold_ms(16, true, false, false),
-            FIRMWARE_IDLE_OFF_MS
+            effective_idle_hold_ms(IdleHoldPolicy { bound: true, ..base }),
+            16
         );
-        // Bound or compute-waited work keeps the configured DT hold.
-        assert_eq!(effective_idle_hold_ms(16, true, true, false), 16);
-        assert_eq!(effective_idle_hold_ms(16, true, false, true), 16);
-        assert_eq!(effective_idle_hold_ms(16, true, true, true), 16);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy { compute_waited: true, ..base }),
+            16
+        );
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                bound: true,
+                compute_waited: true,
+                ..base
+            }),
+            16
+        );
         // Small OPP gaps and explicit sysfs overrides keep hold_ms unchanged.
-        assert_eq!(effective_idle_hold_ms(16, false, false, false), 16);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                coarse_base_opp: false,
+                ..base
+            }),
+            16
+        );
         // Hold at or below FIRMWARE_IDLE_OFF_MS stays unchanged.
         assert_eq!(
-            effective_idle_hold_ms(FIRMWARE_IDLE_OFF_MS, true, false, false),
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: FIRMWARE_IDLE_OFF_MS,
+                ..base
+            }),
             FIRMWARE_IDLE_OFF_MS
         );
         // Atomic snapshot decodes delay and explicit-override bit together so
@@ -992,19 +1100,313 @@ mod tests {
         let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
         assert_eq!((dt_ms, dt_ov), (16, false));
         assert_eq!(
-            effective_idle_hold_ms(dt_ms, !dt_ov, false, false),
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: dt_ms,
+                user_overridden: dt_ov,
+                ..base
+            }),
             FIRMWARE_IDLE_OFF_MS
         );
         let (usr2_ms, usr2_ov) =
             decode_idle_hold_policy(FIRMWARE_IDLE_OFF_MS | IDLE_HOLD_USER_OVERRIDE_BIT);
         assert_eq!((usr2_ms, usr2_ov), (FIRMWARE_IDLE_OFF_MS, true));
         assert_eq!(
-            effective_idle_hold_ms(usr2_ms, !usr2_ov, false, false),
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: usr2_ms,
+                user_overridden: usr2_ov,
+                ..base
+            }),
             FIRMWARE_IDLE_OFF_MS
         );
         let (usr16_ms, usr16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
         assert_eq!((usr16_ms, usr16_ov), (16, true));
-        assert_eq!(effective_idle_hold_ms(usr16_ms, !usr16_ov, false, false), 16);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: usr16_ms,
+                user_overridden: usr16_ov,
+                ..base
+            }),
+            16
+        );
+    }
+
+    #[test]
+    fn ac_heavy_work_extends_hold_across_interframe_gaps() {
+        for coarse_base_opp in [false, true] {
+            let ac = IdleHoldPolicy {
+                configured_ms: 16,
+                coarse_base_opp,
+                ac_power: true,
+                ..IdleHoldPolicy::default()
+            };
+            // Light desktop / video on AC never extends the hold.
+            assert_eq!(
+                effective_idle_hold_ms(ac),
+                if coarse_base_opp { FIRMWARE_IDLE_OFF_MS } else { 16 }
+            );
+            // Bound, compute-waited, or recently heavy work on AC extends to AC_BUSY_HOLD_MS.
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy { bound: true, ..ac }),
+                AC_BUSY_HOLD_MS
+            );
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy { compute_waited: true, ..ac }),
+                AC_BUSY_HOLD_MS
+            );
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy { recently_heavy: true, ..ac }),
+                AC_BUSY_HOLD_MS
+            );
+            // A higher DT hold than AC_BUSY_HOLD_MS is never shrunk.
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy {
+                    configured_ms: 250,
+                    recently_heavy: true,
+                    ..ac
+                }),
+                250
+            );
+        }
+    }
+
+    #[test]
+    fn battery_low_power_dt_optout_and_sleep_never_extend_hold() {
+        let heavy = IdleHoldPolicy {
+            configured_ms: 16,
+            ac_power: true,
+            bound: true,
+            recently_heavy: true,
+            ..IdleHoldPolicy::default()
+        };
+        // Battery never extends beyond DT policy (and keeps coarse-OPP light power-gating).
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy { ac_power: false, ..heavy }),
+            16
+        );
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                ac_power: false,
+                coarse_base_opp: true,
+                bound: false,
+                recently_heavy: true,
+                ..heavy
+            }),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // Low-power platform profile on AC disables AC hold extension.
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy { low_power: true, ..heavy }),
+            16
+        );
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                low_power: true,
+                coarse_base_opp: true,
+                bound: false,
+                recently_heavy: true,
+                ..heavy
+            }),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // DT opt-out (configured_ms == FIRMWARE_IDLE_OFF_MS) never engages host hold.
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: FIRMWARE_IDLE_OFF_MS,
+                ..heavy
+            }),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        // System sleep drain collapses hold immediately even with AC heavy or sysfs override.
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy { sleeping: true, ..heavy }),
+            FIRMWARE_IDLE_OFF_MS
+        );
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {
+                configured_ms: 500,
+                user_overridden: true,
+                sleeping: true,
+                ..heavy
+            }),
+            FIRMWARE_IDLE_OFF_MS
+        );
+    }
+
+    #[test]
+    fn sysfs_user_override_always_takes_precedence_on_ac_and_battery() {
+        for ac_power in [false, true] {
+            for coarse_base_opp in [false, true] {
+                for &ms in &[FIRMWARE_IDLE_OFF_MS, 16, 500] {
+                    let policy = IdleHoldPolicy {
+                        configured_ms: ms,
+                        user_overridden: true,
+                        coarse_base_opp,
+                        ac_power,
+                        bound: true,
+                        recently_heavy: true,
+                        ..IdleHoldPolicy::default()
+                    };
+                    assert_eq!(effective_idle_hold_ms(policy), ms);
+                    assert_eq!(
+                        effective_idle_hold_ms(IdleHoldPolicy {
+                            bound: false,
+                            recently_heavy: false,
+                            ..policy
+                        }),
+                        ms
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ac_policy_enabled_respects_dt_optout_and_sysfs_override() {
+        const NS_MS: u64 = 1_000_000;
+
+        // DT opt-out (configured_ms <= FIRMWARE_IDLE_OFF_MS) disables AC policy and warm_boost.
+        for ms in [0, 1, FIRMWARE_IDLE_OFF_MS] {
+            let (cfg_ms, overridden) = decode_idle_hold_policy(ms);
+            assert!(!ac_policy_enabled(cfg_ms, overridden));
+        }
+
+        // Explicit sysfs override disables AC policy and warm_boost for every delay value.
+        for ms in [FIRMWARE_IDLE_OFF_MS, 16, 100, 500] {
+            let (cfg_ms, overridden) = decode_idle_hold_policy(ms | IDLE_HOLD_USER_OVERRIDE_BIT);
+            assert!(overridden);
+            assert!(!ac_policy_enabled(cfg_ms, overridden));
+        }
+
+        // Default DT policy (> FIRMWARE_IDLE_OFF_MS, not user-overridden) enables AC policy.
+        let (dt_ms, dt_overridden) = decode_idle_hold_policy(16);
+        assert!(ac_policy_enabled(dt_ms, dt_overridden));
+
+        // Verify warm_boost follows ac_policy_enabled even while recently_heavy is true.
+        let mut effort = Effort::new();
+        effort.submit();
+        effort.note_bound(true);
+        effort.note_heavy(100 * NS_MS, false);
+        assert!(effort.recently_heavy(135 * NS_MS));
+
+        let (optout_ms, optout_ov) = decode_idle_hold_policy(FIRMWARE_IDLE_OFF_MS);
+        assert!(!effort.note_warm_boost(
+            ac_policy_enabled(optout_ms, optout_ov) && effort.recently_heavy(135 * NS_MS)
+        ));
+        assert!(!effort.warm_boost());
+
+        let (usr_ms, usr_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
+        assert!(!effort.note_warm_boost(
+            ac_policy_enabled(usr_ms, usr_ov) && effort.recently_heavy(135 * NS_MS)
+        ));
+        assert!(!effort.warm_boost());
+
+        assert!(effort.note_warm_boost(
+            ac_policy_enabled(dt_ms, dt_overridden) && effort.recently_heavy(135 * NS_MS)
+        ));
+        assert!(effort.warm_boost());
+
+        // Switching to a sysfs override drops an active warm_boost back off.
+        assert!(effort.note_warm_boost(
+            ac_policy_enabled(usr_ms, usr_ov) && effort.recently_heavy(140 * NS_MS)
+        ));
+        assert!(!effort.warm_boost());
+    }
+
+    #[test]
+    fn recently_heavy_survives_effort_idle_clear_and_expires_under_compositor_stream() {
+        const NS_MS: u64 = 1_000_000;
+        let mut effort = Effort::new();
+        let mut hold = Hold::new();
+
+        // Frame 1 becomes GPU-bound at t=100 ms and finishes at t=120 ms.
+        effort.submit();
+        assert!(effort.note_bound(true));
+        effort.note_heavy(120 * NS_MS, false);
+        assert!(effort.recently_heavy(120 * NS_MS));
+        assert_eq!(hold.step(120 * NS_MS, true, effort.submissions(), AC_BUSY_HOLD_MS), HoldAction::Assert);
+        hold.asserted();
+        assert_eq!(
+            hold.step(120 * NS_MS, false, effort.submissions(), AC_BUSY_HOLD_MS),
+            HoldAction::Recheck(AC_BUSY_HOLD_NS)
+        );
+        assert_eq!(effort.idle(120 * NS_MS, false), IdleAction::Recheck(IDLE_HOLD_NS));
+
+        // At t=136 ms (+16 ms gap): Effort::idle clears Region C effort/bound/warm_boost,
+        // while recently_heavy remains true so Hold stays asserted across a 35 ms CPU gap
+        // on both T6040 and coarse-base-OPP T6041.
+        assert_eq!(effort.idle(136 * NS_MS, false), IdleAction::Clear);
+        assert!(!effort.bound());
+        assert!(!effort.warm_boost());
+        assert!(effort.recently_heavy(136 * NS_MS));
+        let hold_ms = effective_idle_hold_ms(IdleHoldPolicy {
+            configured_ms: 16,
+            coarse_base_opp: true,
+            ac_power: true,
+            recently_heavy: effort.recently_heavy(136 * NS_MS),
+            ..IdleHoldPolicy::default()
+        });
+        assert_eq!(hold_ms, AC_BUSY_HOLD_MS);
+        assert_eq!(
+            hold.step(136 * NS_MS, false, effort.submissions(), hold_ms),
+            HoldAction::Recheck(84 * NS_MS)
+        );
+        assert!(hold.active());
+
+        // Frame 2 submits at t=155 ms (+35 ms CPU gap): warm_boost immediately lifts.
+        effort.submit();
+        assert!(effort.recently_heavy(155 * NS_MS));
+        assert!(effort.note_warm_boost(true));
+        assert!(effort.warm_boost());
+
+        // Heavy app exits; a 120 Hz light compositor keeps streaming every 8 ms without
+        // triggering bound or busy_heavy. At t=220 ms (+100 ms since last heavy),
+        // recently_heavy expires cleanly and warm_boost drops back off.
+        for step in 1..=8u64 {
+            let t = 155 * NS_MS + step * 8 * NS_MS; // 163 .. 219 ms
+            effort.note_heavy(t, false);
+            assert!(effort.recently_heavy(t));
+        }
+        let expired = 120 * NS_MS + AC_BUSY_HOLD_NS;
+        effort.note_heavy(expired, false);
+        assert!(!effort.recently_heavy(expired));
+        assert!(effort.note_warm_boost(false));
+        assert!(!effort.warm_boost());
+
+        // clear_heavy resets retained history immediately (for suspend).
+        effort.note_heavy(expired + NS_MS, true);
+        assert!(effort.recently_heavy(expired + NS_MS));
+        effort.clear_heavy();
+        assert!(!effort.recently_heavy(expired + NS_MS));
+        assert!(!effort.warm_boost());
+    }
+
+    #[test]
+    fn busy_heavy_bridges_chunked_frames_without_busy_run_bound() {
+        const NS_MS: u64 = 1_000_000;
+        let mut effort = Effort::new();
+        let mut runs = BusyRuns::new();
+        // Frame with 10 ms GPU + 3 ms intra-frame CPU gap + 10 ms GPU + 35 ms inter-frame gap:
+        // BusyRuns::bound never triggers (gaps exceed 2 ms, each chunk < 16 ms), yet busy share
+        // is ~345 permille (>= AC_BUSY_PERMILLE).
+        let mut tick = 1000u64;
+        for _ in 0..4 {
+            runs.note(1, tick, tick + 10 * MS, IDLE);
+            tick += 13 * MS;
+            runs.note(1, tick, tick + 10 * MS, IDLE);
+            tick += 45 * MS;
+        }
+        assert!(!runs.bound(tick, HOLD, IDLE));
+
+        effort.submit();
+        assert!(!effort.bound());
+        // BusyShare below threshold (e.g. 60 permille desktop compositor) never marks heavy.
+        effort.note_heavy(100 * NS_MS, 60 >= AC_BUSY_PERMILLE);
+        assert!(!effort.recently_heavy(100 * NS_MS));
+        // BusyShare at or above AC_BUSY_PERMILLE marks heavy and bridges a 35 ms CPU gap.
+        effort.note_heavy(200 * NS_MS, 345 >= AC_BUSY_PERMILLE);
+        assert!(effort.recently_heavy(200 * NS_MS));
+        assert!(effort.recently_heavy(235 * NS_MS));
+        assert!(!effort.recently_heavy(200 * NS_MS + AC_BUSY_HOLD_NS));
     }
 
     #[test]
@@ -1245,6 +1647,9 @@ mod tests {
 }
 
 unsafe extern "C" {
+    fn asahi_g17_power_supply_get();
+    fn asahi_g17_power_supply_put();
+    fn asahi_g17_on_ac_power() -> bool;
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void) -> core::ffi::c_int;
     fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
     fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
@@ -1252,6 +1657,31 @@ unsafe extern "C" {
     fn asahi_clpc_gpu_clear_busy(gpu: *mut core::ffi::c_void);
     fn asahi_clpc_gpu_set_power_mw(gpu: *mut core::ffi::c_void, power_mw: core::ffi::c_uint);
     fn asahi_clpc_gpu_power_cap(gpu: *mut core::ffi::c_void) -> core::ffi::c_uint;
+    fn asahi_clpc_gpu_low_power(gpu: *mut core::ffi::c_void) -> bool;
+}
+
+/// Refcounted subscription to the cached AC/mains power-source notifier (`power_supply.c`).
+pub(super) struct PowerSource(());
+
+impl PowerSource {
+    pub(super) fn acquire() -> Self {
+        // SAFETY: refcounted C power_supply notifier registration; balanced in Drop.
+        unsafe { asahi_g17_power_supply_get() };
+        Self(())
+    }
+}
+
+impl Drop for PowerSource {
+    fn drop(&mut self) {
+        // SAFETY: releases the reference acquired in `PowerSource::acquire`.
+        unsafe { asahi_g17_power_supply_put() };
+    }
+}
+
+/// Lock-free cached AC/mains power state (`true` on AC or battery-less desktops).
+pub(super) fn on_ac_power() -> bool {
+    // SAFETY: reads an atomic boolean maintained by `power_supply.c`.
+    unsafe { asahi_g17_on_ac_power() }
 }
 
 /// DT-selected memory-demand provider. Its independent allocation outlives a
@@ -1287,10 +1717,6 @@ impl Demand {
         self.0.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn has_provider(&self) -> bool {
-        !self.ptr().is_null()
-    }
-
     pub(super) fn set_active(&self, active: bool) {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
         unsafe { asahi_clpc_gpu_set_active(self.ptr().cast(), active) };
@@ -1321,6 +1747,12 @@ impl Demand {
     pub(super) fn power_cap_mw(&self) -> u32 {
         // SAFETY: the retained reference is live; NULL denotes no DT provider.
         unsafe { asahi_clpc_gpu_power_cap(self.ptr()) }
+    }
+
+    /// Whether the CLPC provider is currently in `PLATFORM_PROFILE_LOW_POWER`.
+    pub(super) fn low_power(&self) -> bool {
+        // SAFETY: the retained reference is live; NULL denotes no DT provider.
+        unsafe { asahi_clpc_gpu_low_power(self.ptr()) }
     }
 }
 
