@@ -1145,6 +1145,8 @@ static void apple_remove(struct hid_device *hdev)
 			   asc->backlight->cdev.brightness);
 
 	hid_hw_stop(hdev);
+	if (ta)
+		apple_ta_free(ta);
 }
 
 static const struct hid_device_id apple_devices[] = {

@@ -80,7 +80,9 @@ int apple_ta_get(struct apple_ta_device *ta, u8 *buf, size_t len);
 #if IS_REACHABLE(CONFIG_HID_APPLE_TA)
 struct apple_ta_device *apple_ta_bt_alloc(struct hid_device *hdev);
 void apple_ta_bt_start(struct apple_ta_device *ta);
+/* Detach before hid_hw_stop(), then free after it returns. */
 void apple_ta_bt_detach(struct apple_ta_device *ta);
+void apple_ta_free(struct apple_ta_device *ta);
 void apple_ta_bt_raw_event(struct apple_ta_device *ta, u8 *data, int size);
 #else
 static inline struct apple_ta_device *apple_ta_bt_alloc(struct hid_device *hdev)
@@ -89,6 +91,7 @@ static inline struct apple_ta_device *apple_ta_bt_alloc(struct hid_device *hdev)
 }
 static inline void apple_ta_bt_start(struct apple_ta_device *ta) {}
 static inline void apple_ta_bt_detach(struct apple_ta_device *ta) {}
+static inline void apple_ta_free(struct apple_ta_device *ta) {}
 static inline void apple_ta_bt_raw_event(struct apple_ta_device *ta,
 					 u8 *data, int size) {}
 #endif

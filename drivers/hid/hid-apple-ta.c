@@ -999,7 +999,7 @@ static struct apple_ta_device *apple_ta_alloc(struct hid_device *hdev,
 	return ta;
 }
 
-static void apple_ta_free(struct apple_ta_device *ta)
+void apple_ta_free(struct apple_ta_device *ta)
 {
 	cancel_work_sync(&ta->rx_work);
 	if (ta->rx_buf)
@@ -1007,6 +1007,7 @@ static void apple_ta_free(struct apple_ta_device *ta)
 	kfree(ta->rx_buf);
 	kfree(ta);
 }
+EXPORT_SYMBOL_GPL(apple_ta_free);
 
 /* Bluetooth Keyhole 0xf4 entry points (called by hid-apple). */
 struct apple_ta_device *apple_ta_bt_alloc(struct hid_device *hdev)
@@ -1067,7 +1068,8 @@ void apple_ta_bt_detach(struct apple_ta_device *ta)
 		return;
 
 	apple_ta_unregister_dev(ta);
-	apple_ta_free(ta);
+	/* Drain deferred HID requests before hid-apple stops the device. */
+	disable_work_sync(&ta->rx_work);
 }
 EXPORT_SYMBOL_GPL(apple_ta_bt_detach);
 
