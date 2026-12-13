@@ -310,6 +310,13 @@ int main(int argc, char **argv)
 	sep_diag_set_sensor_result(bind, true);
 	expect("late result", "sensor", "unbound");
 
+	/* A keyboard is independent of the onboard SPI bind state. */
+	sep_diag_set_accessory_ready(true);
+	expect("keyboard attached", "touchid", "ready");
+	expect("keyboard attached", "sensor", "unbound");
+	sep_diag_set_accessory_ready(false);
+	expect("keyboard detached", "touchid", "not-ready");
+
 	/* Bound again: a stale result is refused, the new device's counts. */
 	stale = bind;
 	sep_diag_set_sensor_bound(true);

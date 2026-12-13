@@ -49,6 +49,7 @@ extern "C" {
     fn sep_diag_set_bio_published();
     fn sep_diag_set_touchid(started: bool);
     fn sep_diag_set_touchid_absent();
+    fn sep_diag_set_accessory_ready(ready: bool);
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
@@ -261,7 +262,13 @@ pub(crate) fn touchid(started: bool) {
     unsafe { sep_diag_set_touchid(started) };
 }
 
-/// The machine has no fingerprint sensor: `/dev/sep-bio` is not published.
+/// A keyboard can provide Touch ID independently of the SPI sensor.
+pub(crate) fn accessory_ready(ready: bool) {
+    // SAFETY: the shim stores the readiness flag and notifies readers.
+    unsafe { sep_diag_set_accessory_ready(ready) };
+}
+
+/// No built-in sensor or ready accessory at keybag setup.
 pub(crate) fn touchid_absent() {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_set_touchid_absent() };

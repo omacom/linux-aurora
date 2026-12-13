@@ -1072,6 +1072,7 @@ struct SepData {
 
     #[pin]
     bio_dev: Mutex<Option<shim::BioChardev>>,
+    bio_waiting_for_accessory: Atomic<bool>,
 
     // /dev/sep-bio-rearm: reports the Touch ID lockout and clears it after a
     // password authentication.
@@ -1543,6 +1544,7 @@ impl SepData {
                 bio_session <- new_mutex!(bio::Session::new()),
                 bio_index <- new_mutex!(bio_index),
                 bio_dev <- new_mutex!(None),
+                bio_waiting_for_accessory: Atomic::new(false),
                 rearm_dev <- new_mutex!(None),
                 key_dev <- new_mutex!(None),
                 key_calls: Atomic::new(0),

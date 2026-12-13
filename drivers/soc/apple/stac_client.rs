@@ -1080,18 +1080,29 @@ impl SepData {
                     if self.sbio_ready.load(Relaxed) {
                         let need_proof = !self.device_view_synced.load(Relaxed)
                             && self.cold_restore_candidate.load(Relaxed);
-                        if need_proof {
-                            if self.complete_device_view_proof() {
+                        let synced = if need_proof {
+                            let proved = self.complete_device_view_proof();
+                            if proved {
                                 self.refresh_match_credential();
                             }
+                            proved
                         } else {
-                            let _ = self.sync_device_view();
+                            self.sync_device_view()
+                        };
+                        if crate::dt::no_biometric_sensor() {
+                            crate::diag::sensor_attach(crate::registration::after_round(synced, false));
                         }
                     }
+                    crate::diag::accessory_ready(true);
+                    self.publish_deferred_bio();
                     dev_info_ratelimited!(self.dev, "stac: Magic Keyboard Touch ID is ready for biometrics\n");
                 } else {
                     *self.stac_ready_uid.lock() = None;
+                    crate::diag::accessory_ready(false);
                     crate::shim::ta_bio_notify_detach();
+                    if crate::dt::no_biometric_sensor() {
+                        crate::diag::sensor_attach(crate::registration::AttachState::NotReady);
+                    }
                     if self.sbio_ready.load(Relaxed) {
                         let _ = self.sync_device_view();
                     }

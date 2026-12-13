@@ -2617,25 +2617,7 @@ impl SepData {
         }
         // Either one was already persisted or one has just been.
         diag::keybag(diag::Keybag::Present);
-        // With no sensor there is nothing to enrol or match: publishing
-        // /dev/sep-bio would only have its first open look for one. The keybag
-        // above still backs the trusted keys, /dev/sep-key and the per-user
-        // key bags on /dev/sep-bio-rearm.
-        if dt::no_biometric_sensor() {
-            dev_info_ratelimited!(
-                self.dev,
-                "bringup: the device tree describes no fingerprint sensor; /dev/{} is not published\n",
-                bio::DEVICE_NAME
-            );
-            diag::touchid_absent();
-        } else if let Err(e) = self.register_bio() {
-            dev_err_ratelimited!(
-                self.dev,
-                "bringup: could not publish /dev/{} after SKS became ready: {:?}\n",
-                bio::DEVICE_NAME,
-                e
-            );
-        }
+        self.publish_bio_after_keybag();
         if let Err(e) = self.register_rearm() {
             dev_err_ratelimited!(
                 self.dev,
@@ -2660,6 +2642,46 @@ impl SepData {
                 e
             );
         }
+    }
+
+    // The keyboard may already be ready when the initrd finishes the
+    // keystore-only phase. Serialize the decision to defer with the UID
+    // update so neither arrival order loses publication. Never hold the
+    // UID lock across misc_register().
+    fn publish_bio_after_keybag(&self) {
+        if dt::no_biometric_sensor() {
+            let uid = self.stac_ready_uid.lock();
+            if uid.is_none() {
+                diag::touchid_absent();
+                self.bio_waiting_for_accessory.store(true, Release);
+                return;
+            }
+        }
+        self.publish_bio_device();
+    }
+
+    pub(crate) fn publish_deferred_bio(&self) {
+        if self.bio_waiting_for_accessory.xchg(false, Acquire) {
+            self.publish_bio_device();
+        }
+    }
+
+    fn publish_bio_device(&self) {
+        if let Err(e) = self.register_bio() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{} after SKS became ready: {:?}\n",
+                bio::DEVICE_NAME,
+                e
+            );
+            if dt::no_biometric_sensor() {
+                self.bio_waiting_for_accessory.store(true, Release);
+            }
+        }
+    }
+
+    fn bio_sensor_present(&self) -> bool {
+        sensor::is_bound() || self.stac_ready_uid.lock().is_some()
     }
 
     fn activate_touchid(&self) -> Result<()> {
@@ -2687,7 +2709,9 @@ impl SepData {
         *self.host_store.lock() = Some(store);
         *self.bio_index.lock() = index;
 
-        self.attach_sensor();
+        if !dt::no_biometric_sensor() {
+            self.attach_sensor();
+        }
         self.enable_sbio().inspect_err(|e| {
             dev_err_ratelimited!(
                 self.dev,
@@ -5791,7 +5815,7 @@ impl SepData {
     /// slot lock to wake pollers. Holding the slot lock while registering
     /// would close the cycle slot -> `misc_mtx` -> device lock -> slot.
     ///
-    /// Only the settle work registers. A device that lost the slot, or that
+    /// A device that lost the slot, or that
     /// came up after `remove()` emptied the slots, is dropped (unregistered)
     /// again, outside the slot lock. Returns whether `dev` was published.
     pub(crate) fn publish_chardev(
@@ -6757,7 +6781,7 @@ impl SepData {
             self.wait_for_worker_exit(&mut session, false)?;
             if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
         }
-        if !sensor::is_bound() { return Err(ENODEV); }
+        if !self.bio_sensor_present() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
         if !ids.is_empty() {
@@ -6880,7 +6904,7 @@ impl SepData {
         }
         // The SPI probe may have deferred until its SMC power supplier bound.
         // A saved attach-time snapshot would incorrectly reject later ioctls.
-        let sensor_present = sensor::is_bound() || self.stac_ready_uid.lock().is_some();
+        let sensor_present = self.bio_sensor_present();
         // Also outside the locks: the accounts' own identities, for a list.
         // An unread list is an error, not an empty one: fprintd deletes the
         // records of prints a list leaves out.
