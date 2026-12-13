@@ -92,3 +92,10 @@ pr = "aurora-silicon/linux#5856"
 commit = "a238a6b130473380259abbd52b62b8c5d470459e"
 commits = ["a238a6b130473380259abbd52b62b8c5d470459e"]
 why = "T6030 (M3 Pro, J514s/J516s): attach DP-only HDMI PHY atcphy3 to ps_atc3_usb and guard legacy DTBs so runtime-suspending atcphy3_xbar (130304c000.mux) does not power-gate ps_atc3_usb under atcphy3 core MMIO (0x1303007000) and hang boot"
+
+[[carry]]
+pr = "aurora-silicon/linux#6070"
+commit = "a4fb193b4587b8763801ad88ce9298aadced6c20"
+commits = ["98674f7e33965542556a8d65b4f44dcef5dff4bc", "a4fb193b4587b8763801ad88ce9298aadced6c20"]
+why = "Non-M5 G17 GPUs (M4 / M4 Pro / M4 Max): hold GPU core power up to 100 ms and warm-resume full effort across 20-45 ms inter-frame CPU gaps for heavy (>= 200 permille) workloads on AC power outside the low-power profile, eliminating per-frame pstate=0 wake and 16 ms cold base-OPP penalties while keeping battery, low-power, light desktop/video, M5, s2idle, and explicit sysfs overrides unchanged"
+note = "byte-identical 2-commit replay of aurora-silicon/linux#6070 (f3f8df745542..ef4076938048) onto intake c0f2c875bcdd (tag carry-input/6070-a4fb193b4587); cherry-picks cleanly onto carry/aurora-7.3.0-14 (508e6329d3ba); hardware-verified on M4 Pro (j614s, lab job j1214-034502-763c, boot-health + verify_lever1 + omarchy-m-test 0 regressions); retires automatically on the intake sync that includes #6070's merge"
