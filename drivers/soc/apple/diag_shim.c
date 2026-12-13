@@ -90,6 +90,7 @@ static struct {
 	atomic_t keybag;
 	atomic_t sensor;
 	atomic_t touchid;
+	bool accessory_ready;
 	atomic_t sensor_attach;
 	atomic_t restore;
 	atomic_t xart_refusals;
@@ -371,7 +372,8 @@ static ssize_t touchid_show(struct device *dev, struct device_attribute *attr,
 
 	switch (atomic_read(&sep_diag.touchid)) {
 	case SEP_DIAG_TOUCHID_STARTED:
-		state = sep_diag_sensor() == SEP_DIAG_SENSOR_ONLINE ?
+		state = (sep_diag_sensor() == SEP_DIAG_SENSOR_ONLINE ||
+			 READ_ONCE(sep_diag.accessory_ready)) ?
 			"ready" : "not-ready";
 		break;
 	case SEP_DIAG_TOUCHID_UNAVAILABLE:
@@ -1073,11 +1075,19 @@ void sep_diag_set_bio_published(void)
 {
 	if (atomic_cmpxchg(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING,
 			   SEP_DIAG_TOUCHID_PUBLISHED) ==
-	    SEP_DIAG_TOUCHID_PENDING)
+	    SEP_DIAG_TOUCHID_PENDING ||
+	    atomic_cmpxchg(&sep_diag.touchid, SEP_DIAG_TOUCHID_ABSENT,
+			   SEP_DIAG_TOUCHID_PUBLISHED) == SEP_DIAG_TOUCHID_ABSENT)
 		sep_diag_notify_kn(&sep_diag.touchid_kn);
 }
 
-/* No sensor on this machine: /dev/sep-bio is never published this boot. */
+void sep_diag_set_accessory_ready(bool ready)
+{
+	WRITE_ONCE(sep_diag.accessory_ready, ready);
+	sep_diag_notify_kn(&sep_diag.touchid_kn);
+}
+
+/* A keyboard can still cause /dev/sep-bio to be published later. */
 void sep_diag_set_touchid_absent(void)
 {
 	if (atomic_cmpxchg(&sep_diag.touchid, SEP_DIAG_TOUCHID_PENDING,
@@ -1159,9 +1169,8 @@ void sep_diag_xart_guard_refused(int matching)
 }
 
 /*
- * Only the boot-time bring-up opens the key store and publishes /dev/sep-bio,
- * and it is not repeated. Whatever it left undecided is final for this boot:
- * the key store stays closed and Touch ID cannot start.
+ * Only the boot-time bring-up opens the key store. A pending Touch ID
+ * state at its end means setup failed before a reader could be published.
  */
 void sep_diag_set_xart(bool writable)
 {

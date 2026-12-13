@@ -31,6 +31,7 @@ obj-$(CONFIG_HID_ACRUX)		+= hid-axff.o
 obj-$(CONFIG_HID_APPLE)		+= hid-apple.o
 obj-$(CONFIG_HID_APPLE_MTP_HAPTIC)	+= hid-apple-mtp-haptic.o
 obj-$(CONFIG_HID_APPLE_MTP_KIWI)	+= hid-apple-mtp-kiwi.o
+obj-$(CONFIG_HID_APPLE_TA)	+= hid-apple-ta.o
 obj-$(CONFIG_HID_APPLEIR)	+= hid-appleir.o
 obj-$(CONFIG_HID_APPLETB_BL)	+= hid-appletb-bl.o
 obj-$(CONFIG_HID_APPLETB_KBD)	+= hid-appletb-kbd.o
