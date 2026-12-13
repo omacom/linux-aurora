@@ -179,6 +179,8 @@ struct apple_dcp_typec_port {
 	bool dp_hpd;
 	/* the wait for a pipeline was logged since the port entered DP mode */
 	bool busy_noted;
+	/* the wait for the DRM device's registration was logged */
+	bool drm_wait_noted;
 	/* dcp_typec_rebalance_locked()'s plan for the port's two streams */
 	struct apple_dcp_typec_route *target;
 	struct apple_dcp_typec_route *secondary_target;
@@ -1247,6 +1249,31 @@ static bool dcp_typec_keep_order(void)
 	return dcp_fabric_keep_order(true, true, dcp_typec_frozen(drm));
 }
 
+/*
+ * Does a direct DP-alt display on @port wait for the DRM device to register
+ * before it takes a pipeline?  It does while a pipeline the port can take is
+ * a component of the apple DRM device (apple_dcp_joins_drm()) and that
+ * device is not registered yet; dcp_typec_reorder() routes the waiting
+ * displays once it is.  A display routed before that drives a pipeline that
+ * no DRM device knows about yet; on T6000 such a pipeline was not powered off
+ * before a deep sleep, as one is otherwise.  A port whose pipelines never
+ * join the device (an adopted T8132 dcpext, the manual T6030 external
+ * session) has nothing to wait for and is routed at once.
+ */
+static bool dcp_typec_awaits_drm(struct apple_dcp_typec_port *port)
+{
+	struct apple_dcp_typec_route *route;
+	struct drm_device *drm;
+
+	list_for_each_entry(route, &port->routes, port_link) {
+		if (!apple_dcp_joins_drm(route->dcp->dev->of_node))
+			continue;
+		drm = dcp_typec_any_drm();
+		return !drm || !READ_ONCE(drm->registered);
+	}
+	return false;
+}
+
 static void dcp_typec_pipeline_freed(void);
 static int dcp_fixed_output_select(struct apple_dcp *dcp);
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *port);
@@ -2205,6 +2232,9 @@ static void dcp_typec_route_waiting(void)
 
 		if (!dcp_fabric_waiting(&state))
 			continue;
+		/* Not before the DRM device registers: dcp_typec_reorder() does it then. */
+		if (dcp_typec_awaits_drm(port))
+			continue;
 
 		route = dcp_typec_free_route(port);
 		if (!route || dcp_typec_route_activate(route, route->xbar))
@@ -2454,19 +2484,21 @@ static void dcp_typec_pipeline_freed(void)
 
 /*
  * Re-run the pairing pass from outside the fabric: once DRM is registered,
- * as ports routed before that could not follow it, and when the last
+ * as the displays waiting for that are routed now, and when the last
  * compositor or boot splash has closed the device, as the next one pairs
- * the connectors from scratch.
+ * the connectors from scratch.  Where the routes keep no connector order
+ * (single-stream wiring, such as T6000), or a compositor already holds the
+ * device, the waiting displays take free pipelines as they do when one is
+ * let go of.
  */
 void dcp_typec_reorder(void)
 {
-	if (!dcp_typec_ordered_dual_stream())
-		return;
-
 	guard(mutex)(&dcp_typec_fabric_lock);
 
 	if (dcp_typec_keep_order())
 		dcp_typec_rebalance_locked(NULL, 0);
+	else
+		dcp_typec_route_waiting();
 }
 
 static int dcp_typec_port_busy(struct apple_dcp_typec_port *port,
@@ -3015,6 +3047,26 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 	port->dp_wanted = true;
 	port->dp_hpd = hpd;
+
+	/*
+	 * Not before the DRM device registers: the display waits as one does
+	 * for a free pipeline, and dcp_typec_reorder() routes it then.
+	 */
+	if (!port->owner && dcp_typec_awaits_drm(port)) {
+		if (!hpd) {
+			port->applied_valid = true;
+			return 0;
+		}
+		if (!port->drm_wait_noted) {
+			const char *label = NULL;
+
+			of_property_read_string(port->connector_np, "label", &label);
+			dev_info(route->dcp->dev, "display on %s waits for DRM registration\n",
+				 label ?: "a USB-C port");
+			port->drm_wait_noted = true;
+		}
+		return -ENOSPC;
+	}
 
 	/*
 	 * Until a compositor owns the display, a direct DP-alt stream has a

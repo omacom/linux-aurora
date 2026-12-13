@@ -103,6 +103,7 @@ bool dcp_typec_fixed_crtcs(void);
 bool dcp_typec_dual_stream(void);
 bool dcp_typec_ordered_dual_stream(void);
 void dcp_typec_reorder(void);
+bool apple_dcp_joins_drm(struct device_node *np);
 void dcp_typec_pipeline_changed(struct apple_dcp *dcp);
 void dcp_typec_handback_done(struct apple_dcp *dcp);
 bool dcp_typec_compositor(struct apple_dcp *dcp);
