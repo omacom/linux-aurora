@@ -63,7 +63,7 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; bool low_power; };
 struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; unsigned max_khz; };
 struct vote { unsigned state; };
@@ -248,10 +248,26 @@ int main(void) {
     reset(); c.high_power_sent = true; c.SEQ = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
     /* The GPU's reference outlives the device: stop drops a held low-power cap. */
-    reset(); c.low_power = true; gpu.cap_mw = 1250; gpu.cap_level = 6;
+    reset(); c.low_power = true; gpu.cap_mw = 1250; gpu.cap_level = 6; gpu.low_power = true;
     stop(); assert(gpu.cap_mw == 0);
 #ifdef GPU_CAP_LEVEL
     assert(gpu.cap_level == 0);
+#endif
+#ifdef GPU_LOW_POWER
+    assert(!gpu.low_power);
+    /* Profile transitions mirror PLATFORM_PROFILE_LOW_POWER onto clpc->gpu->low_power. */
+    reset();
+    assert(!apple_clpc_gpu_low_power(NULL));
+    assert(!apple_clpc_gpu_low_power(&gpu));
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(apple_clpc_gpu_low_power(&gpu));
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED));
+    assert(!apple_clpc_gpu_low_power(&gpu));
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER));
+    assert(apple_clpc_gpu_low_power(&gpu));
+    assert(!apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE));
+    assert(!apple_clpc_gpu_low_power(&gpu));
+    stop(); assert(!apple_clpc_gpu_low_power(&gpu));
 #endif
 #ifdef LOW_POWER_NOTICE
     /* The Low Power notice: byte 76 in the same record, advisory, and cleared on removal. */
@@ -306,11 +322,17 @@ def main():
         defines += '\n#define SEQ high_power_seq'
     if 'apple_clpc_gpu_power_cap_level(' in source:
         defines += '\n#define GPU_CAP_LEVEL 1'
+    if 'bool apple_clpc_gpu_low_power(' in source:
+        defines += '\n#define GPU_LOW_POWER 1'
     # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
     names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
         'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',
         'apple_clpc_profile_set', 'apple_clpc_halt', 'apple_clpc_stop']
     body = '\n\n'.join(function(source, n) for n in names)
+    if 'bool apple_clpc_gpu_low_power(' in source:
+        m = re.search(r'^bool apple_clpc_gpu_low_power\([^;]*?\n\{.*?\n\}', source, re.M | re.S)
+        assert m, 'missing apple_clpc_gpu_low_power'
+        body += '\n\n' + m.group(0)
     with tempfile.TemporaryDirectory(prefix='clpc-high-power-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)

@@ -18,6 +18,7 @@ void apple_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_
 unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
 unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 					    unsigned int *max_level);
+bool apple_clpc_gpu_low_power(struct apple_clpc_gpu *gpu);
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 /* Optional, single-publisher input: success with NULL means no provider. */
 int apple_clpc_ane_get(struct device *dev, struct apple_clpc_ane **out);
@@ -46,6 +47,11 @@ static inline unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu 
 	if (max_level)
 		*max_level = 0;
 	return 0;
+}
+
+static inline bool apple_clpc_gpu_low_power(struct apple_clpc_gpu *gpu)
+{
+	return false;
 }
 static inline void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu) {}
 
