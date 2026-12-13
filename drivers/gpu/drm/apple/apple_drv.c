@@ -3216,6 +3216,18 @@ static bool apple_dcp_usable(struct device_node *np)
 		apple_t8132_dcpext_v27_2(np));
 }
 
+/*
+ * Is the DCP at @np a pipeline of this DRM device?  It is when
+ * add_dcp_components() matches it as a component.  A Type-C display that can
+ * take one waits for the device's registration, see dcp_typec_awaits_drm();
+ * one whose pipelines never join (an adopted T8132 dcpext, the manual T6030
+ * external session) is routed at once.
+ */
+bool apple_dcp_joins_drm(struct device_node *np)
+{
+	return of_match_node(apple_dcp_id_tbl, np) && apple_dcp_usable(np);
+}
+
 static void apple_drm_quiesce_connectors(struct drm_device *drm)
 {
 	struct drm_connector_list_iter iter;
