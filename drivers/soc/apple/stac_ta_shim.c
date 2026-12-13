@@ -167,23 +167,18 @@ static void sep_ta_grace_work(struct work_struct *work)
 		fn(ctx);
 }
 
-static void sep_ta_reset_bio_on_attach(void)
+/*
+ * Only command traffic resumes on attach. A waiter for the old capture
+ * must still see detached after a fast reconnect or standby promotion.
+ * Only arming a new capture clears the biometric disconnect.
+ */
+static void sep_ta_resume_commands(void)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&sep_ta_rx.lock, flags);
 	sep_ta_rx.detached = false;
 	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
-
-	spin_lock_irqsave(&sep_ta_bio.lock, flags);
-	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
-		memzero_explicit(sep_ta_bio.img_buf, sep_ta_bio.img_len);
-		sep_ta_bio.img_len = 0;
-	}
-	sep_ta_bio.detached = false;
-	sep_ta_bio.img_ready = false;
-	sep_ta_bio.armed = false;
-	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 }
 
 static void sep_ta_attach(void *ctx, struct apple_ta_device *ta)
@@ -215,7 +210,7 @@ static void sep_ta_attach(void *ctx, struct apple_ta_device *ta)
 		return;
 	}
 	WRITE_ONCE(sep_ta.ta, ta);
-	sep_ta_reset_bio_on_attach();
+	sep_ta_resume_commands();
 	attached_fn = sep_ta.attached;
 	mutex_unlock(&sep_ta.lock);
 
@@ -292,7 +287,7 @@ static void sep_ta_detach(void *ctx, struct apple_ta_device *ta)
 		sep_ta.standby[sep_ta.standby_count] = NULL;
 
 		WRITE_ONCE(sep_ta.ta, next);
-		sep_ta_reset_bio_on_attach();
+		sep_ta_resume_commands();
 		attached_fn = sep_ta.attached;
 		pr_info("apple-sep: stac: promoting standby Touch ID transport\n");
 	}
@@ -370,6 +365,17 @@ ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len)
 }
 
 /* Biometric sensor control & capture API for sbio.rs. */
+static void sep_ta_bio_clear_locked(void)
+{
+	lockdep_assert_held(&sep_ta_bio.lock);
+	sep_ta_bio.armed = false;
+	sep_ta_bio.img_ready = false;
+	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
+		memzero_explicit(sep_ta_bio.img_buf, sep_ta_bio.img_len);
+		sep_ta_bio.img_len = 0;
+	}
+}
+
 int sep_ta_bio_arm(u8 mode)
 {
 	u8 cmd[2] = { mode, 0x00 };
@@ -383,11 +389,7 @@ int sep_ta_bio_arm(u8 mode)
 	}
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
-	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
-		memzero_explicit(sep_ta_bio.img_buf, sep_ta_bio.img_len);
-		sep_ta_bio.img_len = 0;
-	}
-	sep_ta_bio.img_ready = false;
+	sep_ta_bio_clear_locked();
 	sep_ta_bio.detached = false;
 	sep_ta_bio.armed = true;
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
@@ -395,7 +397,7 @@ int sep_ta_bio_arm(u8 mode)
 	ret = apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd));
 	if (ret < 0) {
 		spin_lock_irqsave(&sep_ta_bio.lock, flags);
-		sep_ta_bio.armed = false;
+		sep_ta_bio_clear_locked();
 		spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 	} else {
 		ret = 0;
@@ -410,16 +412,11 @@ void sep_ta_bio_idle(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
-	sep_ta_bio.armed = false;
-	sep_ta_bio.img_ready = false;
-	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
-		memzero_explicit(sep_ta_bio.img_buf, sep_ta_bio.img_len);
-		sep_ta_bio.img_len = 0;
-	}
+	sep_ta_bio_clear_locked();
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 
 	mutex_lock(&sep_ta.lock);
-	if (sep_ta.ta)
+	if (sep_ta.ta && !READ_ONCE(sep_ta_bio.detached))
 		apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd));
 	mutex_unlock(&sep_ta.lock);
 }
@@ -429,12 +426,7 @@ void sep_ta_bio_notify_detach(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
-	sep_ta_bio.armed = false;
-	sep_ta_bio.img_ready = false;
-	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
-		memzero_explicit(sep_ta_bio.img_buf, sep_ta_bio.img_len);
-		sep_ta_bio.img_len = 0;
-	}
+	sep_ta_bio_clear_locked();
 	sep_ta_bio.detached = true;
 	wake_up_all(&sep_ta_bio.wq);
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
