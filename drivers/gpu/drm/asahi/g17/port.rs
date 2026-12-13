@@ -137,6 +137,9 @@ pub(super) struct Port {
     busy_window_start: AtomicU64,
     busy_below_top: AtomicBool,
     busy_inactive_since: AtomicU64,
+    /// Last sampled busiest-engine share (permille) from [`super::power::BusyShare`],
+    /// cleared on genuine idle reset.
+    last_busy_permille: AtomicU32,
     oldest_in_flight_any: AtomicU64,
     statistics_epoch: AtomicU64,
     last_submission_ns: AtomicU64,
@@ -283,6 +286,7 @@ impl Port {
                 busy_window_start: AtomicU64::new(0),
                 busy_below_top: AtomicBool::new(false),
                 busy_inactive_since: AtomicU64::new(0),
+                last_busy_permille: AtomicU32::new(0),
                 oldest_in_flight_any: AtomicU64::new(0),
                 statistics_epoch: AtomicU64::new(0),
                 last_submission_ns: AtomicU64::new(0),
@@ -1198,7 +1202,7 @@ impl Port {
         self.submissions.fetch_add(1, Ordering::SeqCst);
         if self.effort_full.load(Ordering::SeqCst) {
             let now = super::now_ns();
-            self.note_gpu_activity_at(now);
+            let _ = self.note_gpu_activity_at(now);
             Some(DirectSubmissionGuard { port: self, now })
         } else {
             self.direct_publishers.fetch_sub(1, Ordering::SeqCst);
@@ -1260,6 +1264,16 @@ impl Port {
         self.demand.power_cap_mw()
     }
 
+    /// Whether the platform is currently in the low-power profile (or GPU power-capped).
+    pub(super) fn low_power(&self) -> bool {
+        self.demand.low_power() || self.demand.power_cap_mw() != 0
+    }
+
+    /// Whether the most recent active busy-share window exceeded [`super::power::AC_BUSY_PERMILLE`].
+    pub(super) fn busy_heavy(&self) -> bool {
+        self.last_busy_permille.load(Ordering::Relaxed) >= super::power::AC_BUSY_PERMILLE
+    }
+
     fn resume_busy_if_inactive(&self, now_ns: u64) {
         if self.busy_inactive_since.load(Ordering::Acquire) == 0 {
             return;
@@ -1270,6 +1284,7 @@ impl Port {
             self.demand.clear_busy();
             self.busy_window_start.store(0, Ordering::Relaxed);
             self.busy_below_top.store(false, Ordering::Relaxed);
+            self.last_busy_permille.store(0, Ordering::Relaxed);
         }
         self.busy_inactive_since.store(0, Ordering::Release);
     }
@@ -1283,13 +1298,11 @@ impl Port {
             let now = super::now_ns();
             let mut busy = self.busy.lock();
             self.demand.set_active(false);
-            if self.demand.has_provider() {
-                busy.note_inactive(now);
-                self.busy_inactive_since.store(
-                    busy.inactive_since().map_or(0, |s| s.max(1)),
-                    Ordering::Release,
-                );
-            }
+            busy.note_inactive(now);
+            self.busy_inactive_since.store(
+                busy.inactive_since().map_or(0, |s| s.max(1)),
+                Ordering::Release,
+            );
         }
     }
 
@@ -1302,6 +1315,7 @@ impl Port {
         self.busy_window_start.store(0, Ordering::Relaxed);
         self.busy_below_top.store(false, Ordering::Relaxed);
         self.busy_inactive_since.store(0, Ordering::Release);
+        self.last_busy_permille.store(0, Ordering::Relaxed);
     }
 
     /// The next statistics drain and reader discard what the decoder holds.
@@ -1317,9 +1331,6 @@ impl Port {
     /// in-flight commands) to CLPC once a window elapses or an in-flight command
     /// saturates its engine. Lock-free on the common in-window path.
     pub(super) fn report_busy(&self, now_ns: u64) {
-        if !self.demand.has_provider() {
-            return;
-        }
         let start = self.busy_window_start.load(Ordering::Relaxed);
         let window_due =
             start == 0 || now_ns.saturating_sub(start) >= super::power::BUSY_WINDOW_NS;
@@ -1345,10 +1356,12 @@ impl Port {
         if busy.inactive_since().is_some() {
             if busy.resume(now_ns) {
                 self.demand.clear_busy();
+                self.last_busy_permille.store(0, Ordering::Relaxed);
             }
             self.busy_inactive_since.store(0, Ordering::Release);
         }
         if let Some(permille) = busy.sample(now_ns, retired, oldest) {
+            self.last_busy_permille.store(permille, Ordering::Relaxed);
             self.demand.set_busy(permille);
         }
         self.busy_window_start
@@ -1361,7 +1374,7 @@ impl Port {
     /// ([`super::power::BusyRuns::bound`]) begins while the last reported share is below
     /// the top column. Lock-free once at the top column.
     pub(super) fn lift_busy_if_below_top(&self, now_ns: u64) {
-        if !self.demand.has_provider() || !self.busy_below_top.load(Ordering::Relaxed) {
+        if !self.busy_below_top.load(Ordering::Relaxed) {
             return;
         }
         let retired = crate::usage::ENGINE_NS
@@ -1371,6 +1384,7 @@ impl Port {
         let now_ns = super::now_ns().max(now_ns);
         let mut busy = self.busy.lock();
         if let Some(permille) = busy.lift_saturated(now_ns, retired, oldest) {
+            self.last_busy_permille.store(permille, Ordering::Relaxed);
             self.demand.set_busy(permille);
             self.busy_inactive_since.store(0, Ordering::Release);
         }
@@ -1383,7 +1397,7 @@ impl Port {
     /// Wake delay (ns) for `idle_check` while a solo long command is running below
     /// the top CLPC busy column, or `None` when already at top or idle.
     pub(super) fn busy_recheck_delay(&self, now_ns: u64) -> Option<u64> {
-        if !self.demand.has_provider() || !self.busy_below_top.load(Ordering::Relaxed) {
+        if !self.busy_below_top.load(Ordering::Relaxed) {
             return None;
         }
         let oldest = self.oldest_in_flight_any.load(Ordering::Relaxed);
@@ -1391,10 +1405,10 @@ impl Port {
     }
 
     pub(super) fn note_gpu_activity(&self) {
-        self.note_gpu_activity_at(super::now_ns());
+        let _ = self.note_gpu_activity_at(super::now_ns());
     }
 
-    pub(super) fn note_gpu_activity_at(&self, now: u64) {
+    pub(super) fn note_gpu_activity_at(&self, now: u64) -> bool {
         // The firmware gates the cores only after they idled for its idle-off delay, which
         // follows the last job, so a publication within that delay of the previous one cannot
         // follow a gating: skip the power register read (a few hundred ns) on back-to-back work.
@@ -1418,6 +1432,9 @@ impl Port {
         self.resume_busy_if_inactive(now);
         self.demand.set_active(true);
         self.report_busy(now);
+        previous != 0
+            && now.saturating_sub(previous) < super::power::BUSY_IDLE_RESET_NS
+            && self.busy_heavy()
     }
 
     pub(super) fn write_power(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

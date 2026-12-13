@@ -82,26 +82,36 @@ def build_harness(mutation=None):
     busy_run_impl = item(power_src, 'impl BusyRun ')
     busy_impl = item(power_src, 'impl BusyRuns')
     decode_fn = item(power_src, 'pub(super) const fn decode_idle_hold_policy(').replace('pub(super) ', '')
+    policy_struct = item(power_src, 'pub(super) struct IdleHoldPolicy')
     eff_hold_fn = item(power_src, 'pub(super) fn effective_idle_hold_ms(').replace('pub(super) ', '')
+    hold_struct = item(power_src, 'pub(super) struct Hold')
+    hold_impl = item(power_src, 'impl Hold')
     idle_hold_fn = item(mod_src, 'fn idle_hold(')
     assert 'power::idle_hold_policy()' in idle_hold_fn, idle_hold_fn
 
     parts = '\n'.join([
         effort_struct, effort_impl, direct_idle_struct, direct_idle_impl,
         busy_run_struct, busy_run_impl, busy_struct, busy_impl,
-        decode_fn, eff_hold_fn,
+        hold_struct, hold_impl,
+        decode_fn, '#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]\n' + policy_struct, eff_hold_fn,
     ]).replace('pub(super) ', '')
 
     return f'''
 const FULL_EFFORT: u32 = 0x10000;
 const IDLE_HOLD_NS: u64 = 16_000_000;
 const FIRMWARE_IDLE_OFF_MS: u32 = 2;
+const AC_BUSY_HOLD_MS: u32 = 100;
+const AC_BUSY_HOLD_NS: u64 = AC_BUSY_HOLD_MS as u64 * 1_000_000;
+const AC_BUSY_PERMILLE: u32 = 200;
 const IDLE_HOLD_USER_OVERRIDE_BIT: u32 = 1 << 31;
 const IDLE_HOLD_MS_MASK: u32 = !IDLE_HOLD_USER_OVERRIDE_BIT;
 const CLIENT_RUNS: usize = 16;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum IdleAction {{ None, Clear, Recheck(u64) }}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HoldAction {{ None, Assert, Release, Recheck(u64) }}
 
 {parts}
 
@@ -222,15 +232,128 @@ fn main() {{
 
     // Atomic idle-hold snapshot: transitioning DT 16 ms -> sysfs 2 ms never tears into (16, true).
     {{
+        let base = IdleHoldPolicy {{
+            configured_ms: 16,
+            coarse_base_opp: true,
+            ..IdleHoldPolicy::default()
+        }};
         let (dt_ms, dt_ov) = decode_idle_hold_policy(16);
         assert_eq!((dt_ms, dt_ov), (16, false));
-        assert_eq!(effective_idle_hold_ms(dt_ms, !dt_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {{
+                configured_ms: dt_ms,
+                user_overridden: dt_ov,
+                ..base
+            }}),
+            FIRMWARE_IDLE_OFF_MS,
+        );
         let (u2_ms, u2_ov) = decode_idle_hold_policy(2 | IDLE_HOLD_USER_OVERRIDE_BIT);
         assert_eq!((u2_ms, u2_ov), (2, true));
-        assert_eq!(effective_idle_hold_ms(u2_ms, !u2_ov, false, false), FIRMWARE_IDLE_OFF_MS);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {{
+                configured_ms: u2_ms,
+                user_overridden: u2_ov,
+                ..base
+            }}),
+            FIRMWARE_IDLE_OFF_MS,
+        );
         let (u16_ms, u16_ov) = decode_idle_hold_policy(16 | IDLE_HOLD_USER_OVERRIDE_BIT);
         assert_eq!((u16_ms, u16_ov), (16, true));
-        assert_eq!(effective_idle_hold_ms(u16_ms, !u16_ov, false, false), 16);
+        assert_eq!(
+            effective_idle_hold_ms(IdleHoldPolicy {{
+                configured_ms: u16_ms,
+                user_overridden: u16_ov,
+                ..base
+            }}),
+            16,
+        );
+    }}
+
+    // AC inter-frame hold & warm-resume effort across 20-45 ms CPU gaps:
+    // keeps Hold active and lifts Frame N+1 submission #1 to FULL_EFFORT on AC, while leaving
+    // battery, low-power, s2idle, light compositing, and sysfs overrides untouched.
+    {{
+        const NS_MS: u64 = 1_000_000;
+        let mut eff = Effort::new();
+        let mut hold = Hold::new();
+        eff.submit();
+        eff.note_bound(true);
+        eff.note_heavy(100 * NS_MS, false);
+        assert_eq!(hold.step(100 * NS_MS, true, eff.submissions(), AC_BUSY_HOLD_MS), HoldAction::Assert);
+        hold.asserted();
+        assert_eq!(hold.step(100 * NS_MS, false, eff.submissions(), AC_BUSY_HOLD_MS), HoldAction::Recheck(AC_BUSY_HOLD_NS));
+        assert_eq!(eff.idle(100 * NS_MS, false), IdleAction::Recheck(IDLE_HOLD_NS));
+
+        // At +16 ms, Effort clears Region C to 0 (idle cores rest at base OPP) while recently_heavy
+        // keeps Hold alive on both T6040 and coarse-base-OPP T6041.
+        assert_eq!(eff.idle(116 * NS_MS, false), IdleAction::Clear);
+        assert!(!eff.bound() && !eff.warm_boost() && eff.recently_heavy(116 * NS_MS));
+        for coarse_base_opp in [false, true] {{
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy {{
+                    configured_ms: 16,
+                    coarse_base_opp,
+                    ac_power: true,
+                    recently_heavy: eff.recently_heavy(116 * NS_MS),
+                    ..IdleHoldPolicy::default()
+                }}),
+                AC_BUSY_HOLD_MS,
+            );
+            // Battery, low-power, and sleep never extend.
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy {{
+                    configured_ms: 16,
+                    coarse_base_opp,
+                    ac_power: false,
+                    recently_heavy: true,
+                    ..IdleHoldPolicy::default()
+                }}),
+                if coarse_base_opp {{ FIRMWARE_IDLE_OFF_MS }} else {{ 16 }},
+            );
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy {{
+                    configured_ms: 16,
+                    coarse_base_opp,
+                    ac_power: true,
+                    low_power: true,
+                    bound: true,
+                    recently_heavy: true,
+                    ..IdleHoldPolicy::default()
+                }}),
+                16,
+            );
+            assert_eq!(
+                effective_idle_hold_ms(IdleHoldPolicy {{
+                    configured_ms: 500,
+                    user_overridden: true,
+                    coarse_base_opp,
+                    ac_power: true,
+                    sleeping: true,
+                    bound: true,
+                    ..IdleHoldPolicy::default()
+                }}),
+                FIRMWARE_IDLE_OFF_MS,
+            );
+        }}
+        assert_eq!(hold.step(116 * NS_MS, false, eff.submissions(), AC_BUSY_HOLD_MS), HoldAction::Recheck(84 * NS_MS));
+
+        // Frame N+1 arrives after a 35 ms CPU gap: warm_boost immediately lifts to FULL_EFFORT
+        // on both T6040 and coarse-base-OPP T6041.
+        eff.submit();
+        assert!(eff.note_warm_boost(eff.recently_heavy(135 * NS_MS)));
+        assert_eq!(g17p.submission_effort(FULL_EFFORT, false, eff.bound() || eff.warm_boost(), false), FULL_EFFORT);
+        assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, eff.bound() || eff.warm_boost(), false), FULL_EFFORT);
+
+        // Expires cleanly after AC_BUSY_HOLD_NS even under a continuous light compositor.
+        assert!(!eff.recently_heavy(100 * NS_MS + AC_BUSY_HOLD_NS));
+        assert!(eff.note_warm_boost(false));
+        assert_eq!(large_gap.submission_effort(FULL_EFFORT, false, eff.bound() || eff.warm_boost(), false), 0);
+
+        // BusyShare >= AC_BUSY_PERMILLE refreshes heavy without BusyRuns::bound.
+        eff.note_heavy(300 * NS_MS, 250 >= AC_BUSY_PERMILLE);
+        assert!(eff.recently_heavy(340 * NS_MS));
+        eff.clear_heavy();
+        assert!(!eff.recently_heavy(340 * NS_MS));
     }}
 
     println!("PASS g17-m5-effort-tests");

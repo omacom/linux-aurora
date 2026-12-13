@@ -3099,7 +3099,7 @@ impl compute::Host for ComputeHost<'_> {
     fn note_submission(&mut self) -> Result {
         let now = super::now_ns();
         self.shared.note_submitter();
-        self.port.note_gpu_activity_at(now);
+        let busy_heavy = self.port.note_gpu_activity_at(now);
         self.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, super::fence::waiters());
@@ -3108,6 +3108,17 @@ impl compute::Host for ComputeHost<'_> {
         if self.effort.bound() {
             self.port.lift_busy_if_below_top(now);
         }
+        let sleeping = self.shared.sleep_gate.load(Ordering::Acquire);
+        if !sleeping {
+            self.effort.note_heavy(now, busy_heavy);
+        }
+        self.effort.note_warm_boost(
+            !self.init.is_m5()
+                && !sleeping
+                && super::power::on_ac_power()
+                && !self.port.low_power()
+                && self.effort.recently_heavy(now),
+        );
         super::Firmware::apply_shared_effort(
             self.shared,
             self.init,
