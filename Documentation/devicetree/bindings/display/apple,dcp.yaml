@@ -56,9 +56,11 @@ properties:
           sets apple,t8132-dcpext-firmware-ready.
         const: apple,t8132-dcpext
       - description:
-          T6031 (M3 Max) internal display controller. The display gate enables
-          it after the boot loader has handed the running display over.
-        const: apple,t6031-dcp
+          T6031 and T6034 (M3 Max) internal display controllers. The gate enables
+          the display after the boot loader hands it over.
+        enum:
+          - apple,t6031-dcp
+          - apple,t6034-dcp
       - description:
           T8122 internal display controller using its native firmware handoff.
         const: apple,t8122-dcp

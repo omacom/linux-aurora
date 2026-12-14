@@ -574,6 +574,9 @@ config APPLE_DISPLAY_GATE
 	  a native display that is not handed over or does not come up also
 	  keeps the GPU off for that boot.
 
+	  T6034 uses the same sequence with apple,t6034-handoff and its own
+	  PMP values. Only the internal display on the 14.x image is supported.
+
 	  On T6041 (M4 Pro) device trees it enables the internal display nodes
 	  only when the boot loader has handed the running display coprocessor
 	  over (apple,t6041-handoff, 26.6.2 display firmware), and powers up
