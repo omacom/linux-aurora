@@ -1397,22 +1397,22 @@
 		label = "CPU Tex3";
 	};
 
-	temperature-TH0x {
+	temperature-th0x {
 		apple,key-id = "TH0x";
 		label = "NAND Flash Temperature";
 	};
 
-	temperature-TB0T {
+	temperature-tb0t {
 		apple,key-id = "TB0T";
 		label = "Battery Hotspot";
 	};
 
-	temperature-TCHP {
+	temperature-tchp {
 		apple,key-id = "TCHP";
 		label = "Charge Regulator Temp";
 	};
 
-	temperature-TW0P {
+	temperature-tw0p {
 		apple,key-id = "TW0P";
 		label = "WiFi/BT Module Temp";
 	};
@@ -1622,32 +1622,32 @@
 		apple,no-data-below-millicelsius = <10000>;
 	};
 
-	power-PSTR {
+	power-pstr {
 		apple,key-id = "PSTR";
 		label = "Total System Power";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "Heatpipe Power";
 	};
 
-	power-PDTR {
+	power-pdtr {
 		apple,key-id = "PDTR";
 		label = "AC Input Power";
 	};
 
-	voltage-VD0R {
+	voltage-vd0r {
 		apple,key-id = "VD0R";
 		label = "AC Input Voltage";
 	};
 
-	voltage-SBAV {
+	voltage-sbav {
 		apple,key-id = "SBAV";
 		label = "Battery Voltage";
 	};
 
-	current-ID0R {
+	current-id0r {
 		apple,key-id = "ID0R";
 		label = "AC Input Current";
 	};
@@ -1946,6 +1946,7 @@
 
 &dcp {
 	apple,sleep-host-stop;
+	apple,fw27-vrr-live;
 	apple,display-power = <&dcp_power>;
 	apple,camera-indicator-surface = <3>;
 	clocks = <&clk_disp0>;
@@ -2594,6 +2595,8 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 &i2c1 {
@@ -2748,11 +2751,11 @@
 #include "hwmon-fan-dual.dtsi"
 
 &smc_hwmon {
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-manual-control;
 	};
 };
@@ -2823,6 +2826,8 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

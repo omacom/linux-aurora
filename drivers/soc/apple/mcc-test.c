@@ -3,6 +3,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/sizes.h>
+#include <linux/vmalloc.h>
 
 struct apple_mcc_test {
 	struct apple_mcc mcc;
@@ -379,10 +380,12 @@ static void apple_mcc_test_t6030_planes(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
 	KUNIT_EXPECT_TRUE(test, apple_mcc_t6030_hw.retained);
 	KUNIT_EXPECT_EQ(test, apple_mcc_t6030_hw.amcc_planes, 3U);
+	KUNIT_EXPECT_EQ(test, apple_mcc_t6030_hw.slc_status_on, 0x2100U);
 	KUNIT_EXPECT_FALSE(test, apple_mcc_t6030_hw.s2idle_slc_off);
 	KUNIT_EXPECT_FALSE(test, apple_mcc_t6030_hw.dcs_pg);
 	mcc->retained = apple_mcc_t6030_hw.retained;
 	mcc->amcc_planes = apple_mcc_t6030_hw.amcc_planes;
+	mcc->slc_status_on = apple_mcc_t6030_hw.slc_status_on;
 	mcc->nr_planes = 2;
 	for (a = 0; a < mcc->nr_planes; a++) {
 		void *aperture = kunit_kzalloc(test, 2 * 0x40000 + SZ_16K, GFP_KERNEL);
@@ -400,6 +403,59 @@ static void apple_mcc_test_t6030_planes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), -EBUSY);
 }
 
+static void apple_mcc_test_vfree(void *ptr)
+{
+	vfree(ptr);
+}
+
+/*
+ * T6031: eight multicast apertures of four 12-way planes each (0x18c0), 0x40000
+ * apart. Confirm all 32 planes are checked, and that a mismatched way count or
+ * a powered-off plane behind the last aperture fails closed with -EBUSY.
+ */
+static void apple_mcc_test_t6031_planes(struct kunit *test)
+{
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int a, p;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t6031_hw.retained);
+	KUNIT_EXPECT_EQ(test, apple_mcc_t6031_hw.amcc_planes, 4U);
+	KUNIT_EXPECT_EQ(test, apple_mcc_t6031_hw.slc_status_on, 0x18c0U);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6031_hw.s2idle_slc_off);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t6031_hw.dcs_pg);
+	mcc->retained = apple_mcc_t6031_hw.retained;
+	mcc->amcc_planes = apple_mcc_t6031_hw.amcc_planes;
+	mcc->slc_status_on = apple_mcc_t6031_hw.slc_status_on;
+	mcc->nr_planes = 8;
+	for (a = 0; a < mcc->nr_planes; a++) {
+		void *aperture = vzalloc(3 * 0x40000 + SZ_16K);
+
+		KUNIT_ASSERT_NOT_NULL(test, aperture);
+		KUNIT_ASSERT_EQ(test, 0,
+				kunit_add_action_or_reset(test, apple_mcc_test_vfree,
+							  aperture));
+		mcc->planes[a] = (__force void __iomem *)aperture;
+		for (p = 0; p < mcc->amcc_planes; p++) {
+			writel(1, mcc->planes[a] + p * 0x40000 + 0x1c00);
+			writel(0x18c0, mcc->planes[a] + p * 0x40000 + 0x1c04);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), 0);
+	/* Wrong way count (16-way 0x2100 instead of 12-way 0x18c0) must reject. */
+	writel(0x2100, mcc->planes[7] + 3 * 0x40000 + 0x1c04);
+	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), -EBUSY);
+	/* One plane powered off behind the eighth aperture must also reject. */
+	writel(0, mcc->planes[7] + 3 * 0x40000 + 0x1c00);
+	writel(0, mcc->planes[7] + 3 * 0x40000 + 0x1c04);
+	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), -EBUSY);
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -408,6 +464,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
+	KUNIT_CASE(apple_mcc_test_t6031_planes),
 	{}
 };
 

@@ -535,7 +535,7 @@ static void aic_ic_write(struct aic_irq_chip *ic, u32 reg, u32 val)
 void aic_sleep_mask_all(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, reg, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, reg, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
 	int die;
@@ -558,7 +558,7 @@ void aic_sleep_mask_all(void)
 void aic_sleep_restore(void)
 {
 	struct aic_irq_chip *ic = aic_irqc;
-	u32 words = ic->max_irq >> 5, off = 0, i;
+	u32 words = BITS_TO_U32(ic->nr_irq), off = 0, i;
 	u32 *saved = ic->sleep_masks;
 	u32 *targets = ic->sleep_targets;
 	int die;
@@ -707,11 +707,10 @@ static int aic_irq_set_type(struct irq_data *d, unsigned int type)
 }
 
 /*
- * The only system sleep state on these SoCs is suspend-to-idle, in which the
- * AIC stays powered and keeps delivering every unmasked interrupt to the CPUs
- * idling in WFI. There is no separate wake logic to configure, so any IRQ may
- * be a wakeup source: let enable_irq_wake() succeed and leave it to the IRQ
- * core to keep wake-armed interrupts enabled across suspend_device_irqs().
+ * During suspend-to-idle the AIC stays powered and any unmasked IRQ can
+ * wake a CPU from WFI. There is no separate wake configuration. Keep
+ * wake-armed IRQs enabled and ask the IRQ core to mask non-wake IRQs in
+ * hardware, since a lazy disable would still allow the first interrupt.
  */
 static struct irq_chip aic_chip = {
 	.name = "AIC",
@@ -720,7 +719,7 @@ static struct irq_chip aic_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 static struct irq_chip aic2_chip = {
@@ -729,7 +728,7 @@ static struct irq_chip aic2_chip = {
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -755,7 +754,7 @@ static struct irq_chip aic2_routed_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic2_routed_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -1561,7 +1560,7 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 
 	irqc->info.die_stride = off - start_off;
 
-	irqc->sleep_masks = kcalloc(irqc->nr_die * (irqc->max_irq >> 5),
+	irqc->sleep_masks = kcalloc(irqc->nr_die * BITS_TO_U32(irqc->nr_irq),
 				    sizeof(*irqc->sleep_masks), GFP_KERNEL);
 	if (WARN_ON(!irqc->sleep_masks))
 		goto err_unmap;

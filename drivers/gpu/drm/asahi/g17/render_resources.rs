@@ -401,14 +401,63 @@ impl M5Policy {
     }
 
     pub(crate) fn plan(&self, programs: &Programs, priority: u8) -> Result<Plan> {
+        let (demand, stage_demands) = programs.demands(self.render_demand, self.render_stages)?;
+        self.plan_from_demands(demand, stage_demands, programs.stage_scs_ref(), priority)
+    }
+
+    /// Render plan for a HAL200 client whose render-resource table may be absent or zero-filled:
+    /// folds the pass's own tilebuffer/MSAA storage into the default render demand before any
+    /// declared program entries.
+    pub(crate) fn plan_with_pass_floor(
+        &self,
+        programs: Option<&Programs>,
+        pass: &super::fw::render::RenderPass,
+        priority: u8,
+    ) -> Result<Plan> {
+        let tile_size = u32::from(pass.utile_width) * u32::from(pass.utile_height);
+        let sample_bytes = tile_size * u32::from(pass.sample_size);
+        let samples = 1u32 << pass.samples_log2;
+        let tile = TileStorage {
+            threadgroup_bytes: 0,
+            imageblock_bytes: sample_bytes * samples,
+            multisample_bytes: match samples {
+                2 => sample_bytes / 4,
+                4 => sample_bytes,
+                8 => 4 * sample_bytes,
+                _ => 0,
+            },
+        }
+        .parameters(false)
+        .map_err(|_| EINVAL)?;
+        let empty = FragmentStorage::default().parameters().map_err(|_| EINVAL)?;
+        let mut demand = self.render_demand;
+        let mut stage_demands = self.render_stages;
+        demand.include_fragment(empty, tile).map_err(|_| EINVAL)?;
+        stage_demands[1].include_fragment(empty, tile).map_err(|_| EINVAL)?;
+        let (demand, stage_demands, stage_scs) = match programs {
+            Some(programs) => {
+                let (d, s) = programs.demands(demand, stage_demands)?;
+                (d, s, programs.stage_scs_ref())
+            }
+            None => (demand, stage_demands, None),
+        };
+        self.plan_from_demands(demand, stage_demands, stage_scs, priority)
+    }
+
+    fn plan_from_demands(
+        &self,
+        demand: RenderDemand,
+        stage_demands: [RenderDemand; 2],
+        stage_scs: Option<&[StageScratch; 2]>,
+        priority: u8,
+    ) -> Result<Plan> {
         let (budget, active_kicks) = match priority { 0 => (&self.budgets[0], 3), 1..=3 => (&self.budgets[1], 4),
             _ => return Err(EINVAL) };
-        let (demand, stage_demands) = programs.demands(self.render_demand, self.render_stages)?;
         let stage = |d: RenderDemand| -> Result<StagePlan> { Ok(StagePlan {
             resource_flags: d.resource_flags().map_err(|_| EINVAL)?,
             ptc_max: (d.pressure() / active_kicks).clamp(96, 512),
         }) };
-        let (scs_pages, scs_aux) = match programs.stage_scs_ref() {
+        let (scs_pages, scs_aux) = match stage_scs {
             Some(scs) => (
                 scs[0].scratch.pages().max(scs[1].scratch.pages()),
                 scs[0].auxiliary_allocation.max(scs[1].auxiliary_allocation),
@@ -576,5 +625,35 @@ mod tests {
         assert!(matches!(l_inline.entries, RenderEntryStorage::Inline { len: 2, .. }));
         let l_spill = Programs::parse(&l_bytes).unwrap();
         assert!(matches!(l_spill.entries, RenderEntryStorage::Many(_)));
+    }
+
+    #[test]
+    fn pass_floor_plans_absent_and_zero_filled_g17p_render_resources() {
+        let mut core_masks = KVec::new();
+        core_masks.push(0x3f, GFP_KERNEL).unwrap();
+        let id = crate::regs::G17Id {
+            family: 17,
+            variant: 0,
+            gpu_rev: crate::hw::GpuRevision::B1,
+            num_dies: 1,
+            num_clusters: 1,
+            num_cores: 6,
+            core_masks,
+            perf_control: 0,
+            perf_map: [0; 2],
+        };
+        let policy = M5Policy::new(&id).unwrap();
+        // SAFETY: RenderPass and its nested fields are plain integers/bools.
+        let mut pass: super::super::fw::render::RenderPass = unsafe { core::mem::zeroed() };
+        pass.utile_width = 32;
+        pass.utile_height = 16;
+        pass.sample_size = 24;
+        pass.samples_log2 = 2;
+        let absent = policy.plan_with_pass_floor(None, &pass, 2).unwrap();
+        assert!(absent.stages.is_some());
+        let zero = Programs::parse_v2(&[0u8; size_of::<uapi::drm_asahi_render_program_v2>()]).unwrap();
+        let zero_plan = policy.plan_with_pass_floor(Some(&zero), &pass, 2).unwrap();
+        assert_eq!(absent.resource_flags, zero_plan.resource_flags);
+        assert_eq!(absent.pressure, zero_plan.pressure);
     }
 }

@@ -3,6 +3,7 @@
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_property.h>
 #include <drm/drm_atomic_state_helper.h>
@@ -2412,17 +2413,19 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 	const u8 *bytes, *cta;
 	struct device *dev = drm_kunit_helper_alloc_device(test);
 	struct drm_device *drm;
-	struct drm_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct drm_connector *connector;
 	u8 sum = 0;
 	unsigned int i;
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, adt);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	KUNIT_ASSERT_NOT_NULL(test, connector);
 	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
 						  DRIVER_MODESET | DRIVER_ATOMIC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	/* Keep the connector alive through its DRM-managed teardown. */
+	connector = drmm_kzalloc(drm, sizeof(*connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
 	ret = drmm_connector_init(drm, connector, &parser_route_connector_funcs,
 				  DRM_MODE_CONNECTOR_eDP, NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
@@ -3283,6 +3286,97 @@ static void parser_unsafe_preferred_usable_wins(struct kunit *test)
 	}
 }
 
+/*
+ * On a DSC-capable external pipe (ctx.dsc_default), a safe DSC-required
+ * native timing such as 3840x2160@120 Hz beats 3840x2160@60 Hz as the default
+ * mode.  Unsafe DSC timings stay excluded, and pipes without ctx.dsc_default
+ * (such as clockless T6050 external engines) keep 60 Hz.
+ */
+static void parser_dsc_default_prefers_higher_refresh(struct kunit *test)
+{
+	struct parser_unsafe_timing timings[] = {
+		{ 61, 16598, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 60, true, false, false },
+		{ 86, 16599, 3840, 4400, 176, 88, 2160, 2250, 8, 10, 120, false, false, true },
+	};
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	const struct dcp_display_mode *def;
+	struct dcp_display_mode *modes;
+	unsigned int count, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+
+	/* Safe DSC 120 Hz wins when ctx.dsc_default is enabled. */
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 2, ARRAY_SIZE(timings));
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		blob_unsafe_timing(blob, &timings[i]);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = true;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, 2U);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_usable);
+	KUNIT_EXPECT_TRUE(test, modes[1].sdr_dsc_safe);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 86);
+	kfree(modes);
+
+	/* Clockless engine (ctx.dsc_default = false) stays on uncompressed 60 Hz. */
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = false;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 61);
+	kfree(modes);
+
+	/* Unsafe DSC 120 Hz never wins even with ctx.dsc_default = true. */
+	timings[1].unsafe = true;
+	put_unaligned_le32(0xd3, blob->data);
+	blob->size = 4;
+	blob_tag(blob, 2, ARRAY_SIZE(timings));
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		blob_unsafe_timing(blob, &timings[i]);
+	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+	ctx.dcp = &parser_dcp;
+	ctx.dsc_default = true;
+	modes = enumerate_modes(&ctx, &count, 600, 340, 0, false, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_dsc_safe);
+	KUNIT_EXPECT_FALSE(test, modes[1].sdr_unsafe);
+	def = parser_default_mode(modes, count);
+	KUNIT_ASSERT_NOT_NULL(test, def);
+	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 61);
+	kfree(modes);
+}
+
+static void parser_scaling_mode_mask(struct kunit *test)
+{
+	u32 edp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_eDP);
+	u32 dp_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_DisplayPort);
+	u32 hdmi_mask = dcp_scaling_mode_mask(DRM_MODE_CONNECTOR_HDMIA);
+	const u32 scaled = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+			   BIT(DRM_MODE_SCALE_CENTER) |
+			   BIT(DRM_MODE_SCALE_ASPECT);
+
+	/* Internal eDP omits None so compositors keep hardware scaling for HiDPI modes. */
+	KUNIT_EXPECT_EQ(test, edp_mask, scaled);
+	KUNIT_EXPECT_EQ(test, edp_mask & BIT(DRM_MODE_SCALE_NONE), 0U);
+	KUNIT_EXPECT_NE(test, edp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_eDP)), 0U);
+
+	/* External DP/HDMI outputs keep None as supported and default. */
+	KUNIT_EXPECT_EQ(test, dp_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_EQ(test, hdmi_mask, scaled | BIT(DRM_MODE_SCALE_NONE));
+	KUNIT_EXPECT_NE(test, dp_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_DisplayPort)), 0U);
+	KUNIT_EXPECT_NE(test, hdmi_mask & BIT(dcp_default_scaling_mode(DRM_MODE_CONNECTOR_HDMIA)), 0U);
+}
+
 static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_internal_v27_only_120hz),
 	KUNIT_CASE(parser_panel_of_dimensions),
@@ -3341,7 +3435,9 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_dsc_default_prefers_higher_refresh),
 	KUNIT_CASE(parser_resolve_phys_mode_policy),
+	KUNIT_CASE(parser_scaling_mode_mask),
 	{}
 };
 

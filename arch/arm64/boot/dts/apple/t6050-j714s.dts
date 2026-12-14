@@ -466,6 +466,7 @@
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
 	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
 /* The 14-inch M5 Pro has High Power mode */
@@ -514,10 +515,10 @@
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
 
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 
 	/*
 	 * The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the
@@ -525,12 +526,12 @@
 	 * as well); it also accepts a manual speed for both from userspace and
 	 * returns them to firmware control when the request is dropped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
@@ -538,6 +539,11 @@
 
 /* The same T6050 camera as J716c (J714sAP ADT); the loader sets the J714s sensor type. */
 #include "t6050-isp.dtsi"
+
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
 
 /*
  * The J714s camera sizes: sensor config 8 (the 3040x2880 frame binned 2x2 to 1520x1440)
@@ -550,7 +556,6 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
@@ -750,11 +755,6 @@
 };
 
 #include "t6050-aop.dtsi"
-
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
 
 &aop_accel {
 	label = "accel-base";

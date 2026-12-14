@@ -12,6 +12,7 @@
 #include <linux/unaligned.h>
 #include <drm/drm_fourcc.h>
 
+#include "dcp-edr.h"
 #include "dcp-m4-frame.h"
 #include "iomfb_plane.h"
 
@@ -309,11 +310,82 @@ static void frame_interchange_validation(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_m4_upper_check_on(&u, 3024, 1964), -EINVAL);
 }
 
+static void frame_l10r_and_edr_encoding(struct kunit *test)
+{
+	const struct dcp_m4_abi *abi = &dcp_m4_abi_26_6_2;
+	struct dcp_m4_frame f;
+	struct dcp_m4_upper u;
+	enum dcp_m4_frame_format fmt;
+	u8 surface[DCP_M4_SURFACE_SIZE];
+	u8 *swap;
+
+	/* DRM 10-bit formats map to M4 panel formats; unknown formats fail. */
+	KUNIT_EXPECT_EQ(test, dcp_m4_drm_format(DRM_FORMAT_XRGB2101010, &fmt), 0);
+	KUNIT_EXPECT_EQ(test, fmt, DCP_M4_XRGB2101010);
+	KUNIT_EXPECT_EQ(test, dcp_m4_drm_format(DRM_FORMAT_ARGB2101010, &fmt), 0);
+	KUNIT_EXPECT_EQ(test, fmt, DCP_M4_ARGB2101010);
+	KUNIT_EXPECT_EQ(test, dcp_m4_drm_format(DRM_FORMAT_NV12, &fmt), -EINVAL);
+
+	/* 10-bit panel frame encodes 'l10r' with opaque bit matching XRGB/ARGB. */
+	KUNIT_ASSERT_EQ(test,
+			dcp_m4_direct_frame_fmt_on(&f, DCP_M4_SCANOUT_BASE,
+						   3024U * 4U * 1964U, 3024, 1964,
+						   3024 * 4, DCP_M4_XRGB2101010,
+						   DRM_FORMAT_MOD_LINEAR, 0, 3024, 1964),
+			0);
+	dcp_m4_surface_encode(surface, &f);
+	KUNIT_EXPECT_EQ(test, surface[2], (u8)1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surface + 0x0b), DCP_M4_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, surface[DCP_M4_SURFACE_XFER_FUNC], (u8)DCP_XFER_FUNC_SRGB);
+	KUNIT_EXPECT_EQ(test, surface[DCP_M4_SURFACE_COLORSPACE], (u8)DCP_COLORSPACE_P3_D65);
+
+	f.format = DCP_M4_ARGB2101010;
+	dcp_m4_surface_encode(surface, &f);
+	KUNIT_EXPECT_EQ(test, surface[2], (u8)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(surface + 0x0b), DCP_M4_FORMAT_L10R);
+
+	/* External outputs and upper/cursor surfaces remain 8-bit only. */
+	KUNIT_EXPECT_EQ(test, dcp_m4_frame_check_ext(&f), -EINVAL);
+	f.width = 64;
+	f.height = 64;
+	f.stride = 64 * 4;
+	u = (struct dcp_m4_upper){ .frame = &f, .index = 1 };
+	KUNIT_EXPECT_EQ(test, dcp_m4_upper_check_on(&u, 3024, 1964), -EINVAL);
+
+	/* Swap PQ/BT2020 tagging and firmware 26.6.2 EDR wire offsets. */
+	swap = kunit_kzalloc(test, abi->swap_size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, swap);
+
+	dcp_m4_swap_set_xfer_func_abi(swap, abi, true, NULL, DCP_XFER_FUNC_PQ);
+	dcp_m4_swap_set_colorspace_abi(swap, abi, true, NULL, DCP_COLORSPACE_BT2020);
+	dcp_m4_swap_set_edr_abi(swap, abi, 1600, dcp_binary64_ratio(1000, 16000),
+				true, dcp_binary64_ratio(16000, 1000),
+				true, dcp_binary64_ratio(1600 * 13, 10));
+
+	KUNIT_EXPECT_EQ(test, swap[abi->swap_surface + DCP_M4_SURFACE_XFER_FUNC],
+			(u8)DCP_XFER_FUNC_PQ);
+	KUNIT_EXPECT_EQ(test, swap[abi->swap_surface + DCP_M4_SURFACE_COLORSPACE],
+			(u8)DCP_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_UPDATE], (u8)1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_LIMIT_FLAG], (u8)1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_EDR_SCALE_FLAG], (u8)1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_EDR_HEADROOM_FLAG], (u8)1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + abi->swap_nits),
+			dcp_m4_nits_binary64(1600));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_BL_LIMIT),
+			dcp_binary64_ratio(1600 * 13, 10));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_SCALE),
+			dcp_binary64_ratio(1000, 16000));
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_HEADROOM),
+			dcp_binary64_ratio(16000, 1000));
+}
+
 static struct kunit_case m4_frame_cases[] = {
 	KUNIT_CASE(frame_interchange_layout),
 	KUNIT_CASE(frame_interchange_modifiers),
 	KUNIT_CASE(frame_interchange_encoding),
 	KUNIT_CASE(frame_interchange_validation),
+	KUNIT_CASE(frame_l10r_and_edr_encoding),
 	{}
 };
 

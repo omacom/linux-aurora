@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Neo
+ * Apple MacBook Neo (A18 Pro, 2026)
  *
  * target-type: J700
  *
@@ -14,7 +14,7 @@
 
 / {
 	compatible = "apple,j700", "apple,t8140", "apple,arm-platform";
-	model = "Apple MacBook Neo";
+	model = "Apple MacBook Neo (A18 Pro, 2026)";
 	chassis-type = "laptop";
 
 	aliases {
@@ -625,6 +625,9 @@
 	 */
 	apple,camera-indicator-surface = <1>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2408 1506>;
+	/* Top corners rounded (~3.96 mm at 219 ppi); bottom corners square. */
+	apple,panel-corner-radius = <34 0>;
 
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {
@@ -2117,11 +2120,11 @@
  * boot. The NAND temperature is described above as Storage (NAND).
  */
 &smc_hwmon {
-	/delete-node/ power-PMVR;
-	/delete-node/ power-PHPC;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ power-pmvr;
+	/delete-node/ power-phpc;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 };
 
 &pcie0 {

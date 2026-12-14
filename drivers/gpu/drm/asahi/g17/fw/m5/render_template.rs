@@ -1163,23 +1163,25 @@ struct TaOffsets {
 #[derive(Clone, Copy)]
 struct PartialOffsets {
     store_eot_va: u16,
-    store_pipeline_2: u16,
+    store_pipeline_2: Option<u16>,
     resume_eot_va: u16,
-    resume_pipeline_2: u16,
+    resume_pipeline_2: Option<u16>,
     resume_bg_va: u16,
     resume_stencil: u16,
     load_bg_va: u16,
     load_stencil: u16,
-    load_pipeline_2: u16,
+    load_pipeline_2: Option<u16>,
 }
 
 /// Byte offsets of per-render 64-bit register values inside the encoded fragment command.
 #[derive(Clone, Copy)]
 struct FragOffsets {
     eot_va: u16,
-    store_pipeline_2: u16,
+    store_pipeline_2: Option<u16>,
     bg_va: u16,
     heapmeta: u16,
+    scissor: Option<u16>,
+    depth_bias: Option<u16>,
     depth_clear: u16,
     stencil_clear: u16,
     occlusion: u16,
@@ -1296,7 +1298,7 @@ impl FragOffsets {
             let rb = M5_3D_PROGRAM_OFFSETS[2];
             let lb = M5_3D_PROGRAM_OFFSETS[3];
             let (mut store_eot_va, mut store_pipeline_2) = (None, None);
-            for (idx, w) in workspace.store.iter().enumerate() {
+            for (idx, w) in workspace.store[..workspace.store_count].iter().enumerate() {
                 match w.reg {
                     0x15381 => set_first(&mut store_eot_va, sb, idx)?,
                     0x153b9 => set_first(&mut store_pipeline_2, sb, idx)?,
@@ -1305,7 +1307,7 @@ impl FragOffsets {
             }
             let (mut resume_eot_va, mut resume_pipeline_2, mut resume_bg_va, mut resume_stencil) =
                 (None, None, None, None);
-            for (idx, w) in workspace.resume.iter().enumerate() {
+            for (idx, w) in workspace.resume[..workspace.resume_count].iter().enumerate() {
                 match w.reg {
                     0x15381 => set_first(&mut resume_eot_va, rb, idx)?,
                     0x153b9 => set_first(&mut resume_pipeline_2, rb, idx)?,
@@ -1315,7 +1317,7 @@ impl FragOffsets {
                 }
             }
             let (mut load_bg_va, mut load_stencil, mut load_pipeline_2) = (None, None, None);
-            for (idx, w) in workspace.load.iter().enumerate() {
+            for (idx, w) in workspace.load[..workspace.load_count].iter().enumerate() {
                 match w.reg {
                     0x15371 => set_first(&mut load_bg_va, lb, idx)?,
                     0x15309 => set_first(&mut load_stencil, lb, idx)?,
@@ -1325,14 +1327,14 @@ impl FragOffsets {
             }
             Some(PartialOffsets {
                 store_eot_va: store_eot_va?,
-                store_pipeline_2: store_pipeline_2?,
+                store_pipeline_2,
                 resume_eot_va: resume_eot_va?,
-                resume_pipeline_2: resume_pipeline_2?,
+                resume_pipeline_2,
                 resume_bg_va: resume_bg_va?,
                 resume_stencil: resume_stencil?,
                 load_bg_va: load_bg_va?,
                 load_stencil: load_stencil?,
-                load_pipeline_2: load_pipeline_2?,
+                load_pipeline_2,
             })
         };
 
@@ -1340,6 +1342,8 @@ impl FragOffsets {
         let mut store_pipeline_2 = None;
         let mut bg_va = None;
         let mut heapmeta = None;
+        let mut scissor = None;
+        let mut depth_bias = None;
         let mut depth_clear = None;
         let mut stencil_clear = None;
         let mut occlusion = None;
@@ -1361,6 +1365,8 @@ impl FragOffsets {
                 0x153b9 => set_first(&mut store_pipeline_2, mb, idx)?,
                 0x15371 => set_first(&mut bg_va, mb, idx)?,
                 0x16098 => set_first(&mut heapmeta, mb, idx)?,
+                0x15109 => set_first(&mut scissor, mb, idx)?,
+                0x15101 => set_first(&mut depth_bias, mb, idx)?,
                 0x15301 => set_first(&mut depth_clear, mb, idx)?,
                 0x15309 => set_first(&mut stencil_clear, mb, idx)?,
                 0x15311 => set_first(&mut occlusion, mb, idx)?,
@@ -1381,9 +1387,11 @@ impl FragOffsets {
 
         Some(Self {
             eot_va: eot_va?,
-            store_pipeline_2: store_pipeline_2?,
+            store_pipeline_2,
             bg_va: bg_va?,
             heapmeta: heapmeta?,
+            scissor,
+            depth_bias,
             depth_clear: depth_clear?,
             stencil_clear: stencil_clear?,
             occlusion: occlusion?,
@@ -1787,9 +1795,17 @@ impl TemplateSlot {
         }
 
         put64(frag, usize::from(frag_off.eot_va), eot_va);
-        put64(frag, usize::from(frag_off.store_pipeline_2), controls.store_pipeline_2);
+        if let Some(off) = frag_off.store_pipeline_2 {
+            put64(frag, usize::from(off), controls.store_pipeline_2);
+        }
         put64(frag, usize::from(frag_off.bg_va), bg_va);
         put64(frag, usize::from(frag_off.heapmeta), r.heapmeta_va);
+        if let Some(off) = frag_off.scissor {
+            put64(frag, usize::from(off), p.scissor_va);
+        }
+        if let Some(off) = frag_off.depth_bias {
+            put64(frag, usize::from(off), p.depth_bias_va);
+        }
         put64(frag, usize::from(frag_off.depth_clear), u64::from(p.depth_clear));
         put64(frag, usize::from(frag_off.stencil_clear), stencil_word);
         put64(frag, usize::from(frag_off.occlusion), p.occlusion_query_va);
@@ -1807,14 +1823,20 @@ impl TemplateSlot {
 
         if let Some(po) = &frag_off.partial {
             put64(frag, usize::from(po.store_eot_va), partial_eot_va);
-            put64(frag, usize::from(po.store_pipeline_2), controls.partial_store_pipeline_2);
+            if let Some(off) = po.store_pipeline_2 {
+                put64(frag, usize::from(off), controls.partial_store_pipeline_2);
+            }
             put64(frag, usize::from(po.resume_eot_va), partial_eot_va);
-            put64(frag, usize::from(po.resume_pipeline_2), controls.partial_store_pipeline_2);
+            if let Some(off) = po.resume_pipeline_2 {
+                put64(frag, usize::from(off), controls.partial_store_pipeline_2);
+            }
             put64(frag, usize::from(po.resume_bg_va), partial_bg_va);
             put64(frag, usize::from(po.resume_stencil), stencil_word);
             put64(frag, usize::from(po.load_bg_va), partial_bg_va);
             put64(frag, usize::from(po.load_stencil), stencil_word);
-            put64(frag, usize::from(po.load_pipeline_2), eot_va);
+            if let Some(off) = po.load_pipeline_2 {
+                put64(frag, usize::from(off), eot_va);
+            }
         }
 
         put64(frag, 0x1d20, f.depth_bias_va);

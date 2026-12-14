@@ -1126,6 +1126,13 @@
 				compatible = "apple,stowe-pmic", "apple,spmi-nvmem";
 				reg = <0xe SPMI_USID>;
 
+				battery-monitor {
+					compatible = "apple,t8122-battery-monitor",
+						     "apple,battery-monitor";
+					interrupt-parent = <&nub_spmi>;
+					interrupts = <12 IRQ_TYPE_EDGE_RISING>;
+				};
+
 				pmu_rtc: rtc {
 					compatible = "apple,t8122-pmu-rtc", "apple,t8112-pmu-rtc";
 					interrupt-parent = <&nub_spmi>;

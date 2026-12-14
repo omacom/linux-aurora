@@ -6,6 +6,7 @@ use super::*;
 mod compute_session;
 #[path = "recovery.rs"]
 mod recovery;
+pub(crate) use recovery::JOB_WATCHDOG_MS;
 use recovery::{Failure, JobEnd, JobFailure, JobPath};
 use core::{ops::Range,sync::atomic::AtomicI32};
 use crate::{g18::uapi::application::{G18ApplicationRender,G18RenderJobSink,G18RenderRetirement},
@@ -14,6 +15,7 @@ use crate::{g18::uapi::application::{G18ApplicationRender,G18RenderJobSink,G18Re
 
 pub(crate) struct ApplicationOwner {
     session: Arc<Mutex<Retained>>,
+    stats: Arc<crate::g18::stats::G18Stats>,
     failed: Arc<AtomicBool>,
     /// [`JobPath::bit`]s of paths a stranded job quarantined.
     quarantined: Arc<AtomicU32>,
@@ -153,11 +155,15 @@ impl G18Runtime for ApplicationOwner {
     }
 }
 impl G18DrmRuntime for ApplicationOwner {
-    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand)
+    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand,timeout_ms:u32)
         ->Result<G18RenderRetirement> {
         self.admit(JobPath::Compute)?;
-        Self::finish(vm,self.run(|session|session.submit_application_compute(vm,command)))?;
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application_compute(vm,command,timeout_ms)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
     /// Never waits for the session: while a job holds it, that job reports
     /// a crash itself and sets `failed`.
@@ -170,14 +176,19 @@ impl G18DrmRuntime for ApplicationOwner {
         let uat=self.session.lock().0.as_ref().ok_or(EIO)?.uat.clone();
         uat.new_vm(id,kernel_range)?.with_t8152_lifetime()
     }
+    fn stats_reader(&self)->Option<crate::g18::stats::Reader> {
+        Some(crate::g18::stats::Reader::new(self.stats.clone()))
+    }
 }
 impl G18RenderJobSink for ApplicationOwner {
     fn submit_render(&self,vm:&mmu::Vm,render:&G18ApplicationRender)->Result<G18RenderRetirement> {
         self.admit(JobPath::Render)?;
-        Self::finish(vm,self.run(|session|session.submit_application(vm,render)))?;
-        // K8 uses the adapter's architectural-counter bracket until firmware
-        // timestamp units and stage boundaries have hardware qualification.
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application(vm,render)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
 }
 
@@ -185,8 +196,9 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     ->Result<(Arc<dyn G18Runtime>,Arc<dyn G18DrmRuntime>)> {
     if probe.stage!=STAGE_DRM {return Err(EINVAL);}
     let retained=prepare_firmware_session(pdev,probe)?;
+    let stats=retained.0.as_ref().ok_or(EIO)?.stats.clone();
     let session=Arc::pin_init(kernel::new_mutex!(retained,"G18 application session"),GFP_KERNEL)?;
-    let owner=Arc::new(ApplicationOwner {session,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
+    let owner=Arc::new(ApplicationOwner {session,stats,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
         quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?},GFP_KERNEL)?;
     owner.work(|session| {
         session.run()?;
@@ -231,7 +243,7 @@ impl G18Session {
     }
 
     #[inline(never)]
-    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<(),Failure> {
+    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<Option<[u64; 4]>,Failure> {
         self.poll_idle_faults("application prepare")?;
         let job=self.application_job.as_mut().ok_or(EIO)?;
         if let Err(error)=job.prepare(&self.dev,&self.uat,vm,render) {
@@ -315,12 +327,14 @@ impl G18Session {
                         dev_info!(self.device(),"G18_JOB_PHASES frame={} us={:?} (outer inner submitted completed linked list stamps masks)\n",
                             frame.generation,first);
                     }
+                    let raw_ticks=self.application_job.as_mut().ok_or(EIO)?.job.stage_timestamps()?;
+                    let stage_ticks=crate::g18::uapi::application::qualify_render_stage_ticks(raw_ticks);
                     self.application_job.as_mut().ok_or(EIO)?.retired();
                     if traced || frame.generation%256==0 {
                         crate::g18_kick_info!(self.device(),"G18_APP_FRAME_PASS frame={} stamp={:#x} scheduler={} outer={} inner={}\n",
                             frame.generation,frame.stamp(),frame.submitted(),outer_after,frame.inner_after());
                     }
-                    return Ok(());
+                    return Ok(stage_ticks);
                 }
                 // Retired, but a recovery followed at once: do not vouch for
                 // the frame. Its queues are retired either way.

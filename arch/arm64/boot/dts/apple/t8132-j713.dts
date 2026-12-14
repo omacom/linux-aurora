@@ -11,6 +11,7 @@
 
 #include "t8132.dtsi"
 #include "t8132-j713-j715.dtsi"
+#include "t8132-j713-hwmon-rails.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 
 / {
@@ -83,6 +84,8 @@
 &aop_audio {
 	apple,chassis-name = "J713";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	/*
 	 * The low-power microphone ring: the stream of the ADT's
 	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared
@@ -271,13 +274,37 @@
  * SWDF/SWUF can stay busy without end in CMD1 on the J713's SN201202x
  * controllers (reproduced against a dual-role PD partner), wedging
  * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ *
+ * Tell all three port controllers (both USB-C ports and MagSafe 3) the
+ * system's power state around sleep (SSPS S3 at prepare, S0 at complete),
+ * matching the other Apple SoC families and t8132-j773g.
  */
 &hpm0 {
 	apple,no-data-role-swap;
+	apple,sleep-ssps;
 };
 
 &hpm1 {
 	apple,no-data-role-swap;
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+};
+
+/*
+ * The low-power profile holds PMVC (3.8 V rail power, live under Linux on
+ * J713 under both CPU and GPU load; PHPC stays at ~6 mW and PZC0/PZC1 read 0)
+ * at the boot loader's apple,low-power-mw. A GPU load takes the limit on the
+ * GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PMVC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };
 
 #include "macbook-air-13-camera-cutout.dtsi"

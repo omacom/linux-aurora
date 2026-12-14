@@ -55,11 +55,13 @@
 #include "afk.h"
 #include "dcp.h"
 #include "dcp-display-metadata.h"
+#include "dcp-edr.h"
 #include "dcp-sdr-edid.h"
 #include "dptx-service.h"
 #include "dptxep.h"
 #include "epic/dpavservep.h"
 #include "iomfb_m4.h"
+#include "iomfb_plane.h"
 
 #include "dcp-m4-profile.h"
 #include "dcp-m4-ioreport.h"
@@ -72,7 +74,6 @@
 #include "dcp-m4-frame.h"
 #include "dcp-m4-peer.h"
 #include "dcp-refresh.h"
-#include "iomfb_plane.h"
 #include "parser.h"
 #include "t8132_ext_drm.h"
 
@@ -2398,13 +2399,98 @@ static bool dcp_m4_ext_swap_give_up(struct dcp_m4_runtime *r, struct dcp_m4_swap
 }
 
 /*
+ * Planned EDR state for one internal-panel swap; committed to owner->edr_*
+ * only after A407 and D590 succeed.
+ */
+struct dcp_m4_edr_plan {
+	bool active;
+	bool tag_pq;
+	bool encode;
+	bool set_headroom;
+	bool set_limit;
+	u32 bri_nits;
+	u64 scale_f64;
+	u64 headroom_f64;
+	u64 limit_f64;
+	u32 next_hm;
+	u32 next_sdr;
+	bool next_sent;
+	bool next_ramping;
+};
+
+static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
+			    bool carries, u32 nits, u32 fallback_sdr,
+			    struct dcp_m4_edr_plan *plan)
+{
+	struct apple_dcp *owner = dcp->owner;
+	bool output_edr, restart;
+	u32 peak, sdr, cur, target = DCP_EDR_UNITY, prev_sdr, next, bri;
+
+	memset(plan, 0, sizeof(*plan));
+	if (dcp->external || !owner)
+		return;
+	output_edr = READ_ONCE(owner->output_edr);
+	if (!output_edr && !owner->edr_hm)
+		return;
+
+	peak = READ_ONCE(owner->panel.peak_nits);
+	cur = owner->edr_hm ?: DCP_EDR_UNITY;
+	prev_sdr = owner->edr_sdr;
+	restart = owner->edr_restart;
+
+	plan->active = true;
+	plan->tag_pq = output_edr && primary && has_frame;
+	plan->next_hm = owner->edr_hm;
+	plan->next_sdr = owner->edr_sdr;
+	plan->next_sent = owner->edr_sent;
+
+	sdr = carries ? nits : fallback_sdr;
+	if (!sdr)
+		return;
+	if (output_edr)
+		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
+	if (restart && output_edr) {
+		cur = DCP_EDR_UNITY;
+		prev_sdr = sdr;
+	}
+	plan->next_sdr = sdr;
+	if (cur == target && !carries && !restart && owner->edr_sent == output_edr)
+		return;
+
+	next = dcp_edr_next(cur, target, prev_sdr, sdr);
+	bri = (u64)sdr * next / DCP_EDR_UNITY;
+	if (peak)
+		bri = min(bri, peak);
+
+	plan->encode = true;
+	plan->bri_nits = bri;
+	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
+	if (output_edr) {
+		plan->set_headroom = true;
+		plan->headroom_f64 = dcp_binary64_ratio(next, DCP_EDR_UNITY);
+		plan->next_sent = true;
+	} else if (owner->edr_sent) {
+		plan->set_headroom = true;
+		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
+		plan->next_sent = false;
+	}
+	if (next != target && next != cur) {
+		plan->set_limit = true;
+		plan->limit_f64 = dcp_binary64_ratio((u64)bri * 13, 10);
+	}
+	plan->next_hm = (!output_edr && next == DCP_EDR_UNITY) ? 0 : next;
+	plan->next_ramping = output_edr && next != target;
+}
+
+/*
  * Serialized owner only; both the A407 reply and its D590 fence must complete.
  * primary/frame/upper/keep as dcp_m4_swap_encode_full(); a nonzero intent
  * retargets the swap as dcp_m4_swap_set_intent() describes.
  */
-static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
-		bool brightness_change, u32 nits, u32 intent, u32 surface_id)
+		bool brightness_change, u32 nits, const struct dcp_m4_edr_plan *edr,
+		u32 intent, u32 surface_id)
 {
 	struct iomfb_m4 *dcp = r->dcp;
 	u8 start[16] = {0}, started[8], submitted[12];
@@ -2480,10 +2566,23 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 		ret = dcp_m4_swap_begin(&r->swap, id);
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
-					    keep, brightness_change, nits, check, width, height);
+					    keep, (edr && edr->encode) ? false : brightness_change,
+					    (edr && edr->encode) ? 0 : nits, check, width, height);
 	if (!ret && ext)
 		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
 					   READ_ONCE(dcp->ext_colorspace));
+	if (!ret && !ext && edr) {
+		if (edr->tag_pq) {
+			dcp_m4_swap_set_xfer_func(input, primary && frame, upper,
+						  DCP_XFER_FUNC_PQ);
+			dcp_m4_swap_set_colorspace(input, primary && frame, upper,
+						   DCP_COLORSPACE_BT2020);
+		}
+		if (edr->encode)
+			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
+					    edr->set_headroom, edr->headroom_f64,
+					    edr->set_limit, edr->limit_f64);
+	}
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
@@ -2574,15 +2673,25 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	return ret;
 }
 
-static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits)
+static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
+		const struct dcp_m4_frame *frame, const struct dcp_m4_upper *upper, u32 keep,
+		bool brightness_change, u32 nits, u32 intent, u32 surface_id)
 {
-	return dcp_m4_runtime_swap_full(r, true, frame, NULL, 0, brightness_change, nits, 0, 0);
+	return dcp_m4_runtime_swap_submit(r, primary, frame, upper, keep,
+					  brightness_change, nits, NULL, intent, surface_id);
+}
+
+static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
+		const struct dcp_m4_frame *frame, bool brightness_change, u32 nits,
+		const struct dcp_m4_edr_plan *edr)
+{
+	return dcp_m4_runtime_swap_submit(r, true, frame, NULL, 0,
+					  brightness_change, nits, edr, 0, 0);
 }
 
 static int dcp_m4_runtime_swap(struct dcp_m4_runtime *r, const struct dcp_m4_frame *frame)
 {
-	return dcp_m4_runtime_swap_brightness(r, frame, false, 0);
+	return dcp_m4_runtime_swap_brightness(r, frame, false, 0, NULL);
 }
 
 static int dcp_m4_runtime_background(struct dcp_m4_runtime *r)
@@ -3814,7 +3923,8 @@ static int dcp_m4_idle_cache_enter(struct iomfb_m4 *dcp)
 
 	lockdep_assert_held(&dcp->lock);
 	if (r->idle_unavailable || dcp->powered_off || dcp->display_off || !dcp->active_fb ||
-	    r->idle_state || r->idle_fences)
+	    r->idle_state || r->idle_fences ||
+	    READ_ONCE(dcp->owner->output_edr) || dcp->owner->edr_hm)
 		return 0;
 	ret = dcp_m4_runtime_live(r);
 	if (ret)
@@ -3863,6 +3973,8 @@ static void iomfb_m4_idle_cache_work(struct work_struct *work)
 static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 {
 	struct dcp_backlight_present present = {};
+	struct dcp_m4_edr_plan edr;
+	u32 fallback_sdr;
 	int prepared = -ENODATA, ret;
 
 	lockdep_assert_held(&dcp->lock);
@@ -3870,12 +3982,27 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		prepared = dcp_backlight_prepare(dcp->owner, true, &present);
 	if (prepared && prepared != -EALREADY && prepared != -ENODATA)
 		return prepared;
+	fallback_sdr = prepared == -EALREADY ? present.nits :
+		       (dcp_m4_panel ? dcp_m4_panel->brightness_default : 0);
+	dcp_m4_plan_edr(dcp, true, !!frame, !prepared, present.nits, fallback_sdr, &edr);
 	/* Only this swap's own D590 sets it again (dcp_m4_runtime_swap_done()). */
 	dcp->runtime->swap_done_ts = 0;
 	ret = dcp_m4_runtime_swap_brightness(dcp->runtime, frame,
-					    !prepared, present.nits);
+					    !prepared, present.nits,
+					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
+	if (!ret && edr.active) {
+		if (edr.encode)
+			dcp->owner->edr_restart = false;
+		dcp->owner->edr_hm = edr.next_hm;
+		dcp->owner->edr_sdr = edr.next_sdr;
+		dcp->owner->edr_sent = edr.next_sent;
+		dcp->owner->edr_ramping = edr.next_ramping;
+		if (edr.next_ramping && !READ_ONCE(dcp->owner->quiescing))
+			mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+					 msecs_to_jiffies(16));
+	}
 	return ret;
 }
 
@@ -3932,12 +4059,14 @@ static int iomfb_m4_send_matrix(struct iomfb_m4 *dcp)
 {
 	struct iomfb_set_matrix_req req = { .location = 9 };
 	struct iomfb_set_matrix_resp resp = {};
+	u64 matrix[9];
 	int ret;
 
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ctm_pending && !dcp->adapt_pending)
 		return 0;
-	iomfb_m4_matrix(dcp, req.matrix);
+	iomfb_m4_matrix(dcp, matrix);
+	memcpy(req.matrix, matrix, sizeof(req.matrix));
 	ret = dcp_m4_runtime_call(dcp->runtime, 423, false, &req, sizeof(req),
 				  &resp, sizeof(resp));
 	if (ret)
@@ -3987,6 +4116,32 @@ int iomfb_m4_set_ctm(struct apple_dcp *owner, const struct drm_color_ctm *ctm,
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
 		ret = iomfb_m4_send_matrix(dcp);
+	if (!ret)
+		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
+	if (ret) {
+		dcp_m4_failed(dcp, ret);
+	} else {
+		dcp->last_flip = ktime_get();
+		if (presented)
+			*presented = dcp->runtime->swap_done_ts ?: dcp->last_flip;
+		iomfb_m4_idle_cache_kick(dcp);
+	}
+out:
+	mutex_unlock(&dcp->lock);
+	return ret;
+}
+
+int iomfb_m4_sync_edr(struct apple_dcp *owner, ktime_t *presented)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int ret = 0;
+
+	if (!dcp || dcp->external || !dcp->runtime)
+		return 0;
+	mutex_lock(&dcp->lock);
+	if (!dcp->active_frame.dva || dcp->display_off || dcp->gated || dcp->powered_off)
+		goto out;
+	ret = dcp_m4_runtime_live(dcp->runtime);
 	if (!ret)
 		ret = iomfb_m4_swap(dcp, &dcp->active_frame);
 	if (ret) {
@@ -4159,17 +4314,15 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	struct iomfb_m4 *dcp = owner->v26_6;
 	struct drm_framebuffer *retire = NULL;
 	struct dcp_m4_frame frame;
+	enum dcp_m4_frame_format format;
 	int ret;
 
 	if (!dcp || !dcp->runtime || !fb || fb->format->num_planes != 1 ||
 	    fb->offsets[0] || !dcp_m4_modifier_valid(fb->modifier, !dcp->external) ||
-	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
-	     fb->format->format != DRM_FORMAT_ARGB8888))
+	    dcp_m4_drm_format(fb->format->format, &format))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame_at_mod(&frame, dva, mapped, fb->width, fb->height,
-					 fb->pitches[0],
-					 fb->format->format == DRM_FORMAT_ARGB8888,
-					 fb->modifier, dst_y);
+	ret = dcp_m4_direct_frame_fmt_at_mod(&frame, dva, mapped, fb->width, fb->height,
+					     fb->pitches[0], format, fb->modifier, dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -4314,9 +4467,12 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		ret = -EIO;
 		dcp_m4_failed(dcp, ret);
 	}
-	/* The firmware may lose the panel's matrix with the display off. */
-	if (!ret && !on)
+	/* The firmware may lose the panel's matrix and EDR state with the display off. */
+	if (!ret && !on) {
 		iomfb_m4_matrix_lost(dcp);
+		dcp->owner->edr_restart = true;
+		dcp->owner->edr_ramping = false;
+	}
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
@@ -7366,15 +7522,16 @@ static void iomfb_m4_backlight_work(struct work_struct *work)
 	mutex_lock(&dcp->lock);
 	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime ||
 	    dcp->powered_off || dcp->display_off || dcp->gated ||
-	    !dcp_backlight_pending(dcp->owner) || !dcp->active_frame.dva)
+	    (!dcp_backlight_pending(dcp->owner) && !dcp->owner->edr_ramping) ||
+	    !dcp->active_frame.dva)
 		goto out;
 	if (dcp->last_flip) {
+		unsigned int wait_ms = dcp->owner->edr_ramping ? 16 : DCP_M4_BL_FLIP_WAIT_MS;
 		s64 elapsed_ms = ktime_ms_delta(ktime_get(), dcp->last_flip);
 
-		if (elapsed_ms >= 0 && elapsed_ms < DCP_M4_BL_FLIP_WAIT_MS) {
+		if (elapsed_ms >= 0 && elapsed_ms < wait_ms) {
 			mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
-					 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS -
-							  elapsed_ms));
+					 msecs_to_jiffies(wait_ms - elapsed_ms));
 			goto out;
 		}
 	}
@@ -7484,7 +7641,6 @@ static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
 	struct dcp_m4_ioreport_sample sample;
 	void *buf;
 	size_t size, len = 0;
-	unsigned int i;
 	int ret;
 
 	if (!dcp || !dcp->rtkit)
@@ -7518,19 +7674,7 @@ static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
 	if (ret)
 		return ret;
 
-	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
-	seq_printf(m, "channels=%u\n", sample.channels);
-	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
-	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
-	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
-	seq_puts(m, "scanout_subframes=");
-	for (i = 0; i < sample.scanout_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
-	seq_putc(m, '\n');
-	seq_puts(m, "swap_subframes=");
-	for (i = 0; i < sample.swap_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
-	seq_putc(m, '\n');
+	iomfb_ioreport_show(m, &sample);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_m4_ioreport);

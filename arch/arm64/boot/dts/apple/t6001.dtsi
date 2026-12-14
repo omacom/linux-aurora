@@ -107,15 +107,6 @@
 
 #ifndef APPLE_T6000_SUBSET
 /*
- * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
- * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
- * 0xc000 base size so ps_prores and apr1 probe cleanly.
- */
-&pmgr_south {
-	reg = <0x2 0x8e680000 0 0xc004>;
-};
-
-/*
  * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
  * As on T6000, width and maximum rate are inferred from topology and the
  * published bandwidth class, and lower-state rates remain unqualified; the
@@ -177,7 +168,16 @@
 	apple,cpu-memory-floor = <0x21 3 0x25 2>;
 };
 
+/*
+ * Both &ave (via ps_venc_dma -> ps_venc_sys) and &ave1 (via ps_venc1_dma ->
+ * ps_venc1_sys) already power their own subsystem domains. Drop the parent
+ * ps_venc_sys link from pmp_report_venc_sys so it acts as a pure PMP DVFS
+ * vote domain; otherwise AVE1 activity holds AVE0's ps_venc_sys on and
+ * prevents AVE0 from cold-power-cycling its coprocessor between sessions
+ * (triggering "firmware did not answer (status 0x2e)" on AVE0).
+ */
 &pmp_report_venc_sys {
+	/delete-property/ power-domains;
 	apple,adt-dvfs;
 	status = "okay";
 };
@@ -225,8 +225,27 @@
 };
 
 #ifdef APPLE_USE_PMP
+/*
+ * On T6001, AVE1 and MSR1 share the AVEMSR0_AVE (domain 0xd) and AVEMSR0_MSR
+ * (domain 0xe) PMP DVFS domains with AVE0 and MSR0 respectively, and the
+ * ADT's tunable-soc-device entries for AVE1 (0x1f) and MSR1 (0x20) carry no
+ * independent DVFS request flags. Reference the primary PMP report nodes as
+ * additional performance domains (mirroring jpeg0/jpeg1 sharing
+ * pmp_report_jpg) while keeping AVE1/MSR1 on their own local power domains.
+ */
+&ave1 {
+	power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>,
+			<&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>,
+			<&pmp_report_venc_sys>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
+};
+
 &scaler0 {
 	power-domains = <&pmp_report_msr0>, <&ps_msr0_ase_core>;
+};
+
+&scaler1 {
+	power-domains = <&ps_msr1>, <&ps_msr1_ase_core>, <&pmp_report_msr0>;
 };
 #endif
 #endif

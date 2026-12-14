@@ -292,7 +292,7 @@ impl Allocator {
         heap: &Arc<FwObject>,
         placement: Placement,
     ) -> Result<Self> {
-        placement.check()?;
+        placement.check_render(fw_factory.wide_render_scs)?;
         if local_idx >= sizes::MAX_VM_PB_SLOTS as u64 || (hw_slot as usize) >= sizes::PB_SLOTS {
             return Err(EINVAL);
         }
@@ -308,7 +308,7 @@ impl Allocator {
                 if local_idx >= sizes::BASE_PB_SLOTS as u64 {
                     return Err(EINVAL);
                 }
-                let pool = client::scs_render_pool(local_idx);
+                let pool = client::render_scs_pool(local_idx, fw_factory.wide_render_scs);
                 (
                     pool,
                     client::scs_render_records(local_idx),
@@ -824,7 +824,7 @@ impl PoolSet {
     }
     /// The SCS-capable allocators of this set's VM (ray-query scratch): one per base PB slot,
     /// sharing this set's PB heap and hardware slot IDs, each with a pool of `seeds` entries
-    /// ([`super::rt::pool_seeds`]). PB epoch reuse keeps base and SCS bindings strictly disjoint.
+    /// ([`crate::rt_scs::pool_seeds`]). PB epochs keep base and SCS bindings disjoint.
     pub(crate) fn scs(&self, o: &mut Objects, fw_factory: &Factory, seeds: u32) -> Result<Self> {
         let heap = self.heap.clone();
         let placement = Placement::Scs { seeds };

@@ -21,9 +21,6 @@
 	model = "Apple MacBook Pro (14-inch, M6)";
 	chassis-type = "laptop";
 
-	/* Retain the RAM handoff and secondary CPU park contract. */
-	aurora,minimal-boot;
-
 	aliases {
 		/* Filled by the loader from ADT atc-phyN tunables. */
 		atcphy0 = &atc0_phy;
@@ -38,18 +35,6 @@
 		/* Filled by the loader from ADT /chosen mac-address-*. */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
-	};
-
-	chosen {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		framebuffer0: framebuffer@0 {
-			compatible = "apple,simple-framebuffer", "simple-framebuffer";
-			reg = <0 0 0 0>; /* Filled by the loader. */
-			status = "disabled";
-		};
 	};
 
 	/* Keyboard backlight: ADT fpwm0 kbd-backlight, 25 kHz. */
@@ -116,66 +101,6 @@
 			};
 		};
 	};
-};
-
-&smc_firmware {
-	status = "okay";
-};
-
-&cpu0 {
-	status = "okay";
-};
-
-&cpu1 {
-	status = "okay";
-};
-
-&cpu2 {
-	status = "okay";
-};
-
-&cpu3 {
-	status = "okay";
-};
-
-&cpu4 {
-	status = "okay";
-};
-
-&cpu5 {
-	status = "okay";
-};
-
-&cpu6 {
-	status = "okay";
-};
-
-&cpu7 {
-	status = "okay";
-};
-
-&cpu8 {
-	status = "okay";
-};
-
-&cpu9 {
-	status = "okay";
-};
-
-&cpu10 {
-	status = "okay";
-};
-
-&cpu11 {
-	status = "okay";
-};
-
-&aic {
-	status = "okay";
-};
-
-&{/timer} {
-	status = "okay";
 };
 
 /*
@@ -303,20 +228,7 @@
 	};
 };
 
-&m6_e_cpufreq {
-	status = "okay";
-};
-
-&m6_pm_cpufreq {
-	status = "okay";
-};
-
-&smc_mbox {
-	status = "okay";
-};
-
 &smc {
-	status = "okay";
 	apple,notifications;
 
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
@@ -371,7 +283,7 @@
 		apple,thermal-pressure-key = "mTPL";
 
 		/* One fan; mode key in lower case on T8152. */
-		fan-F0Ac {
+		fan-f0ac {
 			apple,key-id = "F0Ac";
 			apple,fan-minimum = "F0Mn";
 			apple,fan-maximum = "F0Mx";
@@ -380,45 +292,41 @@
 			label = "Fan";
 		};
 
-		power-PSTR {
+		power-pstr {
 			apple,key-id = "PSTR";
 			label = "Total System Power";
 		};
 
-		power-PDTR {
+		power-pdtr {
 			apple,key-id = "PDTR";
 			label = "AC Input Power";
 		};
 
-		power-PMVR {
+		power-pmvr {
 			apple,key-id = "PMVR";
 			label = "3.8 V Rail Power";
 		};
 
-		power-PHPC {
+		power-phpc {
 			apple,key-id = "PHPC";
 			label = "Heatpipe Power";
 		};
 
-		voltage-VD0R {
+		voltage-vd0r {
 			apple,key-id = "VD0R";
 			label = "AC Input Voltage";
 		};
 
-		voltage-SBAV {
+		voltage-sbav {
 			apple,key-id = "SBAV";
 			label = "Battery Voltage";
 		};
 
-		current-ID0R {
+		current-id0r {
 			apple,key-id = "ID0R";
 			label = "AC Input Current";
 		};
 	};
-};
-
-&wdt {
-	status = "okay";
 };
 
 /*

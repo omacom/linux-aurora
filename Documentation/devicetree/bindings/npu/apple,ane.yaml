@@ -149,7 +149,7 @@ properties:
     maxItems: 2
     description:
       On T602x, the IOVA-only reservation of the firmware entry alias.
-      On T6030, T6041, T6050, T8132 and T8140, and on T8112 when the
+      On T6030, T6031, T6041, T6050, T8132 and T8140, and on T8112 when the
       bootloader hands the preload over, bootloader-provided physical TEXT
       and DATA preload reservations in that order. Each reservation must
       have no-map, must not be reusable, and must remain reserved until
@@ -171,7 +171,7 @@ properties:
       supplies the physical reservations. The device addresses are fixed by the
       firmware layout (TEXT at 0x10000000000; DATA at 0x100000b0000 on T6030
       14.7, 0x100000bc000 on T8132 27.2, 0x100000c0000 on H16/H17 26.x, or
-      0x100000c8000 on T8122 27.2;
+      0x100000c8000 on T8122/T6031 27.2;
       on T8112 27.2 TEXT at 0x800000000 and DATA at 0x8000d8000) and may be
       described statically.
 
@@ -675,10 +675,22 @@ allOf:
           minItems: 5
         apple,ane-type:
           const: 0xe0
-        memory-region: false
-        memory-region-names: false
-        apple,firmware-iovas: false
-        apple,dapf-ranges: false
+        apple,dapf-ranges:
+          minItems: 5
+        memory-region:
+          minItems: 2
+      if:
+        anyOf:
+          - required:
+              - memory-region
+          - required:
+              - memory-region-names
+      then:
+        required:
+          - memory-region
+          - memory-region-names
+          - apple,firmware-iovas
+          - apple,dapf-ranges
 
   - if:
       properties:

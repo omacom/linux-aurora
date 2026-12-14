@@ -284,13 +284,11 @@ const fn binding_wire_generation(incarnation: u64) -> u8 {
     }
 }
 
-/// Upper word of an application TTBAT slot. M4 exposes firmware upper mappings only in
-/// context 0; the existing G15 handoff shares them with user contexts.
-const fn application_ttb1(root: u64, asid: usize, map_kernel_to_user: bool) -> u64 {
-    if map_kernel_to_user {
-        root | TTBR_VALID | (asid as u64) << TTBR_ASID_SHIFT
-    } else {
-        0
+/// Upper word of an application TTBAT slot naming the upper `root`, if there is one.
+const fn application_ttb1(root: Option<PhysicalAddr>, asid: usize) -> u64 {
+    match root {
+        Some(root) => tagged_root(root, asid),
+        None => 0,
     }
 }
 
@@ -596,6 +594,33 @@ impl VmExecGuard {
     fn set_invalidated(&mut self, addr: u64, range: u64, invalidated: bool) -> Result {
         self.0.set_invalidated(addr, range, invalidated)
     }
+}
+
+/// [`Vm::has_hole`] over one allocator: the gaps between its reservations, guards included.
+/// A range the allocator cannot answer for counts as having a hole.
+fn mm_has_hole<A: mm::AllocInner<T>, T>(
+    alloc: &mm::Allocator<A, T>,
+    size: u64,
+    alignment: u64,
+    range: Range<u64>,
+) -> bool {
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let Ok(next) = alloc.first_overlap(cursor..range.end) else {
+            return true;
+        };
+        let hole_end = next.as_ref().map_or(range.end, |node| node.start);
+        let start = cursor.checked_next_multiple_of(alignment.max(1));
+        if start.and_then(|start| start.checked_add(size)).is_some_and(|end| end <= hole_end) {
+            return true;
+        }
+        match next {
+            // The node overlaps `cursor..`, so its end is past `cursor`.
+            Some(node) => cursor = node.end,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Take the exec lock of a VM's GPUVM.
@@ -2139,7 +2164,7 @@ impl KernelMapping {
 
     /// Remap a cached mapping as uncached, then synchronously flush that range of VAs from the
     /// coprocessor cache. This is required to safely unmap cached/private mappings.
-    fn remap_uncached_and_flush(&mut self) {
+    fn remap_uncached_and_flush(&mut self) -> Result {
         let mut owner = self.0.owner.lock_inner();
 
         mod_dev_dbg!(
@@ -2153,125 +2178,122 @@ impl KernelMapping {
         // Do not try to unmap the guard page (-1)
         let prot = self.0.prot.as_uncached();
         let _mutation = owner.mapping_mutation();
-        if owner
-            .page_table
-            .reprot_pages(self.iova_range(), prot)
-            .is_err()
-        {
-            dev_err!(
-                owner.dev.as_ref(),
-                "MMU: remap {:#x}:{:#x} failed\n",
-                self.iova(),
-                self.size()
-            );
-        }
+        let remap = owner.page_table.reprot_pages(self.iova_range(), prot);
         mem::sync();
+        remap?;
 
-        // If we don't have (and have never had) a VM slot, just return
-        let slot = match owner.slot() {
-            None => return,
-            Some(slot) => slot,
-        };
-
-        let flush_slot = if owner.is_kernel {
-            // If this is a kernel mapping, always flush on index 64
-            UAT_NUM_CTX as u32
-        } else {
-            // Otherwise, check if this slot is the active one, otherwise return
-            // Also check that we actually own this slot
-            let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
-
-            let uat_inner = self.0.uat_inner.lock();
-            uat_inner.handoff_lock();
-            let cur_slot = uat_inner.handoff().current_slot();
-            let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
-            uat_inner.handoff_unlock();
-            if cur_slot == Some(slot) && ttb_cur == ttb {
-                slot
-            } else {
-                return;
-            }
-        };
-
-        // FIXME: There is a race here, though it'll probably never happen in practice.
-        // In theory, it's possible for the ASC to finish using our slot, whatever command
-        // it was processing to complete, the slot to be lost to another context, and the ASC
-        // to begin using it again with a different page table, thus faulting when it gets a
-        // flush request here. In practice, the chance of this happening is probably vanishingly
-        // small, as all 62 other slots would have to be recycled or in use before that slot can
-        // be reused, and the ASC using user contexts at all is very rare.
-
-        // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to better
-        // model the interactions with the firmware and avoid these races.
-        // Possibly TTB changes should be tied to slot locks:
-
-        // Flush:
-        //  - Can early check handoff here (no need to lock).
-        //      If user slot and it doesn't match the active ASC slot,
-        //      we can elide the flush as the ASC guarantees it flushes
-        //      TLBs/caches when it switches context. We just need a
-        //      barrier to ensure ordering.
-        //  - Lock TTB slot
-        //      - If user ctx:
-        //          - Lock handoff AP-side
-        //              - Lock handoff dekker
-        //                  - Check TTB & handoff cur ctx
-        //      - Perform flush if necessary
-        //          - This implies taking the fwring lock
-        //
-        // TTB change:
-        //  - lock TTB slot
-        //      - lock handoff AP-side
-        //          - lock handoff dekker
-        //              change TTB
-
-        // Lock this flush slot, and write the range to it
-        let flush = self.0.uat_inner.lock_flush(flush_slot);
-        let pages = self.size() >> UAT_PGBIT;
-        flush.begin_flush(self.iova(), self.size() as u64);
-        if pages >= 0x10000 {
-            dev_err!(
-                owner.dev.as_ref(),
-                "MMU: Flush too big ({:#x} pages))\n",
-                pages
-            );
-        }
-
-        let cmd = fw::channels::FwCtlMsg {
-            addr: fw::types::U64(self.iova()),
-            unk_8: 0,
-            slot: flush_slot,
-            page_count: pages as u16,
-            unk_12: 2, // ?
+        // A user VM that has never held a slot cannot have cached ASC accesses.
+        let Some(slot) = owner.slot() else {
+            return Ok(());
         };
 
         let dev = owner.dev.clone();
-        let guard = dev.registration_guard().expect("Device is not registered!");
+        let pages = self.size() >> UAT_PGBIT;
+        dispatch_handoff_flush(
+            dev.registration_guard(),
+            || {
+                let flush_slot = if owner.is_kernel {
+                    // If this is a kernel mapping, always flush on index 64
+                    UAT_NUM_CTX as u32
+                } else {
+                    // Otherwise, check if this slot is the active one, otherwise return
+                    // Also check that we actually own this slot
+                    let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
 
-        // Tell the firmware to do a cache flush
-        guard.registration_data_with(|reg_data| {
-            let ret = match reg_data.gpu.manager() {
-                Some(gpu) => gpu.fwctl(cmd),
-                None => Err(ENODEV),
-            };
-            if let Err(e) = ret {
-                dev_err!(
-                    owner.dev.as_ref(),
-                    "MMU: ASC cache flush {:#x}:{:#x} failed (err: {:?})\n",
-                    self.iova(),
-                    self.size(),
-                    e
-                );
-            }
-        });
+                    let uat_inner = self.0.uat_inner.lock();
+                    uat_inner.handoff_lock();
+                    let cur_slot = uat_inner.handoff().current_slot();
+                    let ttb_cur = uat_inner.ttbs()[slot as usize].ttb0.load(Ordering::Relaxed);
+                    uat_inner.handoff_unlock();
+                    if cur_slot == Some(slot) && ttb_cur == ttb {
+                        slot
+                    } else {
+                        // A context switch already flushed this VM's cache.
+                        return Ok(None);
+                    }
+                };
 
-        // Finish the flush
-        flush.end_flush();
+                // FIXME: There is a race here, though it'll probably never happen in practice.
+                // In theory, it's possible for the ASC to finish using our slot, whatever command
+                // it was processing to complete, the slot to be lost to another context, and the
+                // ASC to begin using it again with a different page table, thus faulting when it
+                // gets a flush request here. In practice, the chance of this happening is probably
+                // vanishingly small, as all 62 other slots would have to be recycled or in use
+                // before that slot can be reused, and the ASC using user contexts at all is very
+                // rare.
 
-        // Slot is unlocked here
+                // Still, the locking around UAT/Handoff/TTBs should probably be redesigned to
+                // better model the interactions with the firmware and avoid these races.
+                // Possibly TTB changes should be tied to slot locks:
+
+                // Flush:
+                //  - Can early check handoff here (no need to lock).
+                //      If user slot and it doesn't match the active ASC slot,
+                //      we can elide the flush as the ASC guarantees it flushes
+                //      TLBs/caches when it switches context. We just need a
+                //      barrier to ensure ordering.
+                //  - Lock TTB slot
+                //      - If user ctx:
+                //          - Lock handoff AP-side
+                //              - Lock handoff dekker
+                //                  - Check TTB & handoff cur ctx
+                //      - Perform flush if necessary
+                //          - This implies taking the fwring lock
+                //
+                // TTB change:
+                //  - lock TTB slot
+                //      - lock handoff AP-side
+                //          - lock handoff dekker
+                //              change TTB
+
+                // A truncated range would leave some of the backing cached.
+                let page_count = u16::try_from(pages).map_err(|_| EOVERFLOW)?;
+                let flush = self.0.uat_inner.lock_flush(flush_slot);
+                flush.begin_flush(self.iova(), self.size() as u64)?;
+                Ok(Some((flush_slot, page_count, flush)))
+            },
+            |guard, (flush_slot, page_count, _)| {
+                let cmd = fw::channels::FwCtlMsg {
+                    addr: fw::types::U64(self.iova()),
+                    unk_8: 0,
+                    slot: *flush_slot,
+                    page_count: *page_count,
+                    unk_12: 2, // ?
+                };
+
+                guard.registration_data_with(|data| data.gpu.manager().ok_or(ENODEV)?.fwctl(cmd))
+            },
+            |(_, _, flush)| flush.end_flush(),
+        )
     }
 }
 no_debug!(KernelMapping);
+
+/// Return success only if the mapping can be unmapped. An inactive slot needs no
+/// command, but loss of registration gives no evidence that the ASC has stopped.
+fn dispatch_handoff_flush<G, F, B, C, E>(
+    guard: Option<G>,
+    begin_flush: B,
+    fwctl: C,
+    end_flush: E,
+) -> Result
+where
+    B: FnOnce() -> Result<Option<F>>,
+    C: FnOnce(&G, &F) -> Result,
+    E: FnOnce(F) -> Result,
+{
+    let guard = guard.ok_or(ENODEV)?;
+    let Some(flush) = begin_flush()? else {
+        return Ok(());
+    };
+
+    // Check the slot even after a transport error and keep the registration
+    // guard until the slot lock has been released.
+    let sent = fwctl(&guard, &flush);
+    let completed = end_flush(flush);
+    drop(guard);
+    sent.and(completed)
+}
 
 impl Drop for KernelMapping {
     fn drop(&mut self) {
@@ -2317,7 +2339,18 @@ impl Drop for KernelMapping {
                 self.iova(),
                 self.size()
             );
-            self.remap_uncached_and_flush();
+            if let Err(error) = self.remap_uncached_and_flush() {
+                // Unbind and failed probe can both leave the ASC running without
+                // a DRM registration. Keep the ManuallyDrop node, its VA, VM
+                // and GEM pin together until reboot if invalidation is uncertain.
+                pr_err!(
+                    "MMU: retaining cached handoff mapping {:#x}+{:#x} until reboot ({:?})\n",
+                    self.iova(),
+                    self.size(),
+                    error
+                );
+                return;
+            }
         }
         // T8152 (module 1134): downgrade the PTEs to uncached before the unmap. The firmware
         // cache flush is never armed for this firmware, so no flush request follows.
@@ -2398,8 +2431,8 @@ impl Drop for KernelMapping {
             private.fetch_sub(self.0.mapped_size as u64, Ordering::Relaxed);
         }
         // SAFETY: Every normal path reaches this exactly once, after all GPUVM locks have
-        // been released. Uncertain M4 paths, and a live leaf after unmap, return earlier
-        // and retain the node and its pins.
+        // been released. Uncertain handoff or M4 paths and a live leaf after
+        // unmap return earlier and retain the node and its pins.
         unsafe { ManuallyDrop::drop(&mut self.0) };
     }
 }
@@ -2428,6 +2461,11 @@ struct UatShared {
     /// Kernel root of the secondary firmware instance, if there is one.
     secondary_ttb1: Option<PhysicalAddr>,
     map_kernel_to_user: bool,
+    /// Empty upper root of the application contexts of an adopted M4 handoff, which exposes the
+    /// firmware upper root only in context 0. With no upper root at all, soft faults do not
+    /// drop a shader access to an upper address, and the firmware never finishes recovering
+    /// from a write there.
+    user_upper: Option<UatPageTable>,
     handoff_rgn: UatRegion,
     ttbs_rgn: UatRegion,
     clean_poc: bool,
@@ -2435,6 +2473,14 @@ struct UatShared {
 }
 
 impl UatShared {
+    /// Upper root of the application contexts.
+    fn application_upper(&self) -> Option<PhysicalAddr> {
+        if self.map_kernel_to_user {
+            return Some(self.kernel_ttb1);
+        }
+        self.user_upper.as_ref().map(UatPageTable::ttb)
+    }
+
     /// Context fences with every held context waiting indefinitely.
     fn effective_fences(&self) -> [u64; UAT_NUM_CTX] {
         let mut fences = self.context_fences;
@@ -2529,7 +2575,7 @@ unsafe impl Send for UatShared {}
 #[pin_data]
 struct UatInner {
     firmware: UatFirmware,
-    /// The stopped J713 handoff: bounded full-barrier PPL and upper words zero in users.
+    /// The stopped J713 handoff: bounded full-barrier PPL and no firmware upper root in users.
     m4_adopted: bool,
     /// An uncertain mapping/root is retained; future M4 allocation and publication fail.
     failed: AtomicBool,
@@ -2790,28 +2836,29 @@ unsafe impl Send for HandoffFlush {}
 
 impl HandoffFlush {
     /// Set up a flush operation for the coprocessor
-    fn begin_flush(&self, start: u64, size: u64) {
+    fn begin_flush(&self, start: u64, size: u64) -> Result {
         // SAFETY: Per the type invariant, this is safe
         let flush = unsafe { self.0.as_ref().unwrap() };
 
-        let state = flush.state.load(Ordering::Relaxed);
-        if state != 0 {
-            pr_err!("Handoff: expected flush state 0, got {}\n", state);
+        // A late completion must never acknowledge a different range.
+        if flush.state.load(Ordering::Relaxed) != 0 {
+            return Err(EBUSY);
         }
         flush.addr.store(start, Ordering::Relaxed);
         flush.size.store(size, Ordering::Relaxed);
         flush.state.store(1, Ordering::Relaxed);
+        Ok(())
     }
 
-    /// Complete a flush operation for the coprocessor
-    fn end_flush(&self) {
+    /// Only an acknowledged flush makes the slot reusable.
+    fn end_flush(&self) -> Result {
         // SAFETY: Per the type invariant, this is safe
         let flush = unsafe { self.0.as_ref().unwrap() };
-        let state = flush.state.load(Ordering::Relaxed);
-        if state != 2 {
-            pr_err!("Handoff: expected flush state 2, got {}\n", state);
+        if flush.state.load(Ordering::Relaxed) != 2 {
+            return Err(EIO);
         }
         flush.state.store(0, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -3257,6 +3304,15 @@ impl Vm {
             Self::covers_range_locked(&mut inner, address, size, access & 1 != 0, access & 2 != 0)
         });
         (covered, epoch)
+    }
+
+    /// Whether `range` has an unreserved hole for `size` bytes at `alignment`, so a caller can
+    /// refuse before it populates backing that placement would refuse. Advisory: a concurrent
+    /// placement can take the hole first, and the insertion still decides.
+    pub(crate) fn has_hole(&self, size: u64, alignment: u64, range: Range<u64>) -> bool {
+        // Every mapping change holds the VM reservation (see `covers_ranges_batch`).
+        let inner = self.gpuvm.lock_inner();
+        mm_has_hole(&inner.mm, size, alignment, range)
     }
 
     /// Returns None while a leaf mutation is in progress or after epoch overflow.
@@ -4256,7 +4312,8 @@ impl Uat {
 
     /// Creates the same owned-RAM adopted UAT, choosing whether application contexts also
     /// name the firmware upper root. M4 qualifies only context 0 for firmware-upper access;
-    /// its application TTBAT upper words stay zero. G15 preserves its existing shared upper.
+    /// its application contexts name an empty upper root. G15 preserves its existing shared
+    /// upper.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) fn new_adopted_with_user_upper(
         dev: &driver::AsahiDrmDevice,
@@ -4296,6 +4353,16 @@ impl Uat {
         // address, and the region is at least large enough per the check above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
+        // Only the M4 backend gives its contexts the empty root: the M3 runtime, whose regions
+        // may be reserved RAM, has not been tested with one.
+        let user_upper = if map_kernel_to_user || reserved_ram {
+            None
+        } else {
+            let mut root = UatPageTable::new(geometry.ias, geometry.oas)?;
+            root.enable_clean_poc()?;
+            Some(root)
+        };
+
         let inner = Arc::pin_init(
             try_pin_init!(UatInner {
                 firmware: UatFirmware::Handoff,
@@ -4325,6 +4392,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user,
+                        user_upper,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: true,
@@ -4573,8 +4641,7 @@ impl Uat {
                     previous
                 };
 
-                let ttb1 =
-                    application_ttb1(uat_inner.kernel_ttb1, idx, uat_inner.map_kernel_to_user);
+                let ttb1 = application_ttb1(uat_inner.application_upper(), idx);
 
                 let ttbs = uat_inner.ttbs();
                 if uat_inner.handoff().current_slot() == Some(idx as u32) {
@@ -4629,8 +4696,14 @@ impl Uat {
             return Err(EIO);
         }
         for (index, table) in ttbs.iter().enumerate().skip(UAT_USER_CTX_START) {
-            if table.ttb0.load(Ordering::Acquire) != inner.owned_user_roots[index]
-                || table.ttb1.load(Ordering::Acquire) != 0
+            let lower = inner.owned_user_roots[index];
+            let upper = if lower == 0 {
+                0
+            } else {
+                application_ttb1(inner.application_upper(), index)
+            };
+            if table.ttb0.load(Ordering::Acquire) != lower
+                || table.ttb1.load(Ordering::Acquire) != upper
             {
                 return Err(EIO);
             }
@@ -5196,6 +5269,7 @@ impl Uat {
                         owned_user_roots: [0; UAT_NUM_CTX],
                         secondary_ttb1: None,
                         map_kernel_to_user: false,
+                        user_upper: None,
                         handoff_rgn,
                         ttbs_rgn,
                         clean_poc: shared_quirks.clean_tables,
@@ -5936,5 +6010,221 @@ mod gpuva_charge_tests {
         assert_eq!(GPUVA_UNMAP.user_committed.load(Ordering::Relaxed), 0);
         assert_eq!(GPUVA_UNMAP.user_resident.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_flush_teardown)]
+mod flush_teardown_tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_teardown_refuses_unmap_without_arming_slot() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let result = dispatch_handoff_flush::<u32, _, _, _, _>(
+            None,
+            || {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some((UAT_NUM_CTX as u32, handoff_flush)))
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |(_, flush)| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+                flush.end_flush()
+            },
+        );
+
+        assert_eq!(result, Err(ENODEV));
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+        assert_eq!(info.addr.load(Ordering::Relaxed), 0);
+        assert_eq!(info.size.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_flush_runs_begin_fwctl_end_in_order() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let handoff_flush = HandoffFlush(core::ptr::from_ref(&info));
+        let step = AtomicU32::new(0);
+        let events = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+        let result = dispatch_handoff_flush(
+            Some(0x5au32),
+            || {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(1, Ordering::Relaxed);
+                handoff_flush.begin_flush(0x2000_0000, 0x8000)?;
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                assert_eq!(info.addr.load(Ordering::Relaxed), 0x2000_0000);
+                assert_eq!(info.size.load(Ordering::Relaxed), 0x8000);
+                Ok(Some((UAT_NUM_CTX as u32, handoff_flush)))
+            },
+            |guard, (slot, _)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(2, Ordering::Relaxed);
+                assert_eq!(*guard, 0x5a);
+                assert_eq!(*slot, UAT_NUM_CTX as u32);
+                assert_eq!(info.state.load(Ordering::Relaxed), 1);
+                info.state.store(2, Ordering::Relaxed);
+                Ok(())
+            },
+            |(_, flush)| {
+                let idx = step.fetch_add(1, Ordering::Relaxed) as usize;
+                events[idx].store(3, Ordering::Relaxed);
+                assert_eq!(info.state.load(Ordering::Relaxed), 2);
+                flush.end_flush()?;
+                assert_eq!(info.state.load(Ordering::Relaxed), 0);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(step.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            [
+                events[0].load(Ordering::Relaxed),
+                events[1].load(Ordering::Relaxed),
+                events[2].load(Ordering::Relaxed),
+            ],
+            [1, 2, 3]
+        );
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn registered_inactive_slot_skips_fwctl_and_end_flush() {
+        let begin_calls = AtomicU32::new(0);
+        let fwctl_calls = AtomicU32::new(0);
+        let end_calls = AtomicU32::new(0);
+
+        let result = dispatch_handoff_flush(
+            Some(0x5au32),
+            || -> Result<Option<()>> {
+                begin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            },
+            |_, _| {
+                fwctl_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |_| {
+                end_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(begin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fwctl_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(end_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn incomplete_flush_refuses_unmap_and_slot_reuse() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let slot = HandoffFlush(core::ptr::from_ref(&info));
+        let result = dispatch_handoff_flush(
+            Some(()),
+            || {
+                slot.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some(&slot))
+            },
+            |_, _| Ok(()),
+            HandoffFlush::end_flush,
+        );
+
+        assert_eq!(result, Err(EIO));
+        assert_eq!(slot.begin_flush(0x2000_0000, 0x8000), Err(EBUSY));
+        assert_eq!(info.addr.load(Ordering::Relaxed), 0x1000_0000);
+        assert_eq!(info.size.load(Ordering::Relaxed), 0x4000);
+    }
+
+    #[test]
+    fn transport_error_refuses_unmap_even_with_ack() {
+        let info = FlushInfo {
+            state: AtomicU64::new(0),
+            addr: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        };
+        let slot = HandoffFlush(core::ptr::from_ref(&info));
+        let result = dispatch_handoff_flush(
+            Some(()),
+            || {
+                slot.begin_flush(0x1000_0000, 0x4000)?;
+                Ok(Some(slot))
+            },
+            |_, _| {
+                info.state.store(2, Ordering::Relaxed);
+                Err(ENODEV)
+            },
+            |slot| slot.end_flush(),
+        );
+
+        assert_eq!(result, Err(ENODEV));
+        assert_eq!(info.state.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_has_hole)]
+mod has_hole_tests {
+    use super::*;
+
+    const PG: u64 = UAT_PGSZ as u64;
+
+    /// The probe answers exactly what an insertion into the same allocator would.
+    #[test]
+    fn has_hole_matches_insertion() {
+        let base = 0x1000_0000u64;
+        let mut alloc = mm::Allocator::<(), ()>::new(base, 64 * PG, ()).unwrap();
+        // Reserve pages [3, 5), [10, 11), [16, 40) and [41, 64): holes of 3, 5, 5 and 1 pages.
+        let mut held = KVec::new();
+        for (start, pages) in [(3u64, 2u64), (10, 1), (16, 24), (41, 23)] {
+            let (from, to) = (base + start * PG, base + (start + pages) * PG);
+            let node = alloc
+                .insert_node_in_range((), pages * PG, 0, 0, from, to, mm::InsertMode::Low)
+                .unwrap();
+            held.push(node, GFP_KERNEL).unwrap();
+        }
+        let ranges = [
+            base..base + 64 * PG,
+            base + 11 * PG..base + 64 * PG,
+            base + 6 * PG..base + 9 * PG,
+        ];
+        for range in ranges {
+            for pages in 1..=7u64 {
+                for alignment in [0, PG, 2 * PG, 4 * PG] {
+                    let probed = mm_has_hole(&alloc, pages * PG, alignment, range.clone());
+                    let inserted = alloc.insert_node_in_range(
+                        (), pages * PG, alignment, 0, range.start, range.end, mm::InsertMode::Best,
+                    ).is_ok();
+                    assert_eq!(probed, inserted);
+                }
+            }
+        }
+        drop(held);
+        assert!(mm_has_hole(&alloc, 64 * PG, 0, base..base + 64 * PG));
+        assert!(!mm_has_hole(&alloc, 65 * PG, 0, base..base + 64 * PG));
     }
 }

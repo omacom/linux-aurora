@@ -1932,6 +1932,47 @@ static void ave_t6001_build(struct kunit *test)
 }
 
 /*
+ * The M1 Pro (T6000) and M1 Max (T6001) with the macOS 27.2 (26B123) stub:
+ * each chip's segment sizes select the 26B123 variant (device/type 11,
+ * 26B123 command layout) and pin its own TEXT CRC (with link cell 0x423c
+ * zeroed, retrying 0x4224 if set). Cross-matched sizes stay refused.
+ */
+static void ave_t6000_26b123_build(struct kunit *test)
+{
+	const struct ave_variant *n = ave_t6000.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0x11c000, 0x128000), n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0x13c000, 0x134000), n);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x11c000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x13c000, 0x134000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x11c000, 0x134000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x13c000, 0x128000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 11U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 11U);
+	KUNIT_EXPECT_EQ(test, n->text_link_cell, 0x423cU);
+	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, n->restore_data_first);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_ASSERT_EQ(test, n->build_count, 2U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_size, 0x11c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].data_size, 0x128000U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6000_26B123);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6000_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6000_26B123),
+			    &ave_layout_26b123);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_size, 0x13c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].data_size, 0x134000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_crc, AVE_FW_TEXT_CRC_T6001_26B123);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6001_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26B123),
+			    &ave_layout_26b123);
+}
+
+/*
  * HEVC B flag with a PPS whose num_extra_slice_header_bits is 2. The PPS
  * comes with the IDR access unit; the B slice after it has two extra bits
  * before slice_type, and reads as an I slice if they are not skipped.
@@ -2865,6 +2906,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8140_26b123_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
 	KUNIT_CASE(ave_t6001_build),
+	KUNIT_CASE(ave_t6000_26b123_build),
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
 	KUNIT_CASE(ave_t8103_26b123_build),
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),

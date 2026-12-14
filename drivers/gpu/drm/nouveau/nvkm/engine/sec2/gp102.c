@@ -23,6 +23,7 @@
 
 #include <core/memory.h>
 #include <subdev/acr.h>
+#include <subdev/pmu.h>
 #include <subdev/timer.h>
 
 #include <nvfw/flcn.h>
@@ -302,8 +303,48 @@ MODULE_FIRMWARE("nvidia/gp107/sec2/desc-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/sec2/image-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/sec2/sig-1.bin");
 
+static const struct nvkm_acr_lsf_func
+gp102_sec2_acr_2 = {
+	.bld_size = sizeof(struct flcn_bl_dmem_desc_v2),
+	.bld_write = gp102_sec2_acr_bld_write_1,
+	.bld_patch = gp102_sec2_acr_bld_patch_1,
+};
+
+static int
+gp102_sec2_load_2(struct nvkm_sec2 *sec2, int ver,
+		  const struct nvkm_sec2_fwif *fwif)
+{
+	struct nvkm_device *device = sec2->engine.subdev.device;
+
+	/*
+	 * SEC2 v2 firmware omits NV_SEC2_UNIT_ACR because PMU LS owns ACR
+	 * falcon bootstrapping; only load it when PMU LS is also active.
+	 */
+	if (!nvkm_pmu_has_ls_fw(device->pmu))
+		return -ENODEV;
+
+	return gp102_sec2_load(sec2, ver, fwif);
+}
+
+MODULE_FIRMWARE("nvidia/gp102/sec2/desc-2.bin");
+MODULE_FIRMWARE("nvidia/gp102/sec2/image-2.bin");
+MODULE_FIRMWARE("nvidia/gp102/sec2/sig-2.bin");
+MODULE_FIRMWARE("nvidia/gp104/sec2/desc-2.bin");
+MODULE_FIRMWARE("nvidia/gp104/sec2/image-2.bin");
+MODULE_FIRMWARE("nvidia/gp104/sec2/sig-2.bin");
+MODULE_FIRMWARE("nvidia/gp106/sec2/desc-2.bin");
+MODULE_FIRMWARE("nvidia/gp106/sec2/image-2.bin");
+MODULE_FIRMWARE("nvidia/gp106/sec2/sig-2.bin");
+MODULE_FIRMWARE("nvidia/gp107/sec2/desc-2.bin");
+MODULE_FIRMWARE("nvidia/gp107/sec2/image-2.bin");
+MODULE_FIRMWARE("nvidia/gp107/sec2/sig-2.bin");
+MODULE_FIRMWARE("nvidia/gp108/sec2/desc-2.bin");
+MODULE_FIRMWARE("nvidia/gp108/sec2/image-2.bin");
+MODULE_FIRMWARE("nvidia/gp108/sec2/sig-2.bin");
+
 static const struct nvkm_sec2_fwif
 gp102_sec2_fwif[] = {
+	{  2, gp102_sec2_load_2, &gp102_sec2, &gp102_sec2_acr_2 },
 	{  1, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_1 },
 	{  0, gp102_sec2_load, &gp102_sec2, &gp102_sec2_acr_0 },
 	{ -1, gp102_sec2_nofw, &gp102_sec2 },

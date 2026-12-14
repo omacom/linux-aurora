@@ -3,6 +3,7 @@
 #define __APPLE_DCP_FABRIC_H__
 
 #include <linux/interrupt.h>
+#include <linux/kconfig.h>
 #include <linux/list.h>
 #include <linux/of.h>
 #include <linux/types.h>
@@ -81,6 +82,7 @@ bool dcp_has_typec_routes(struct platform_device *pdev);
 unsigned int dcp_typec_nr_ports(void);
 struct device_node *dcp_typec_port_of_node(unsigned int idx);
 bool dcp_typec_port_has_candidate(unsigned int idx, struct platform_device *pdev);
+bool dcp_typec_port_has_alternate(unsigned int idx);
 bool dcp_typec_port_carries_stream(unsigned int idx, struct platform_device *pdev,
 				   unsigned int slot);
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -172,7 +174,26 @@ void dcp_typec_routes_disable(struct apple_dcp *dcp);
 void dcp_typec_routes_disable_dev(struct device *dev);
 const char *dcp_typec_route_supplier_disabled(struct device *dev, const char *name);
 void dcp_typec_retrain_work(struct work_struct *work);
+#define DCP_PMP_IDLE_MS 2000
+
+enum dcp_pmp_req_state {
+	DCP_PMP_UNKNOWN = 0,
+	DCP_PMP_ASSERTED,
+	DCP_PMP_WITHDRAWN,
+};
+
 void dcp_fabric_init(struct apple_dcp *dcp);
+int dcp_fabric_pmp_probe(struct apple_dcp *dcp);
+int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why);
+int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp);
+void dcp_fabric_pmp_crtc_off(struct apple_dcp *dcp, bool stop_confirmed);
+void dcp_fabric_pmp_idle(struct apple_dcp *dcp);
+void dcp_fabric_pmp_stop(struct apple_dcp *dcp, const char *why);
+void dcp_fabric_pmp_resume(struct apple_dcp *dcp);
+void dcp_fabric_pmp_start(struct apple_dcp *dcp);
+#if IS_ENABLED(CONFIG_KUNIT)
+int dcp_pmp_entry_request(const struct device_node *entry, bool on);
+#endif
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why);
 void dcp_fabric_hdmi_retry(struct apple_dcp *dcp);
@@ -180,9 +201,11 @@ void dcp_dp2hdmi_record_edge(struct apple_dcp *dcp);
 irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data);
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data);
 void dcp_fabric_shutdown_dptx(struct apple_dcp *dcp);
+void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp);
 
 /* DPTX operations supplied by the DCP firmware layer. */
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port);
+int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low);
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);

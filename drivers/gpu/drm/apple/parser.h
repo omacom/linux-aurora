@@ -49,6 +49,11 @@ struct dcp_parse_ctx {
 	 */
 	bool pq_dsc;
 	/*
+	 * Safe DSC-required SDR timings may be chosen as the external default
+	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 */
+	bool dsc_default;
+	/*
 	 * Size of the tiled display the sink reported (0 when untiled). Its
 	 * full-size timing needs DSC, which DCP runs itself, so that timing
 	 * keeps its DSC-required color modes.
@@ -182,6 +187,8 @@ struct dcp_display_mode {
 	bool firmware_preferred;
 	/* An SDR color element that is neither unsafe nor DSC only */
 	bool sdr_usable;
+	/* A safe SDR color element that requires DSC (not listed as unsafe) */
+	bool sdr_dsc_safe;
 	/*
 	 * An SDR color element the firmware lists as unsafe, but not DSC
 	 * only, outside the external SDR path

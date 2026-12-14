@@ -101,7 +101,8 @@ static void iomfb_channels_idle_wake(struct apple_dcp *d){(void)d;}
     handlers = block(desktop, 'static const iomfb_cb_handler cb_handlers[')
     binding = '\n'.join(line for line in handlers.splitlines() if '[202]' in line or '[454]' in line)
     mapping = block(template, 'static bool dcpep_map_piodma(').replace('dev_err(', 'dev_warn_dma(')
-    release = block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release_slot = block(iomfb, 'bool iomfb_release_mem_desc_slot(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
+    release = release_slot + '\n' + block(template, 'static u8 dcpep_cb_release_mem_desc(').replace('dev_warn(', 'dev_warn_release(').replace('dev_err(', 'dev_err_release(')
     physical = block(template, 'static bool is_disp_register(') + '\n' + block(template, 'static struct dcp_map_physical_resp\ndcpep_cb_map_physical(').replace('dev_err(', 'dev_err_release(').replace('dev_warn(', 'dev_warn_release(')
     physical += r"""
 static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void *in)
@@ -110,7 +111,7 @@ static bool trampoline_map_physical(struct apple_dcp *dcp,int tag,void *out,void
     # Assert the table still binds the shared production mapper.
     assert '[452] = trampoline_map_physical,' in handlers
     binding += '\n[452] = trampoline_map_physical,'
-    wire = block(desktop, 'struct dcp_unmap_buf_req_v26_6 {')+';\n'
+    wire = block(desktop, 'struct dcp_unmap_buf_req_v26_6 {') + ' __packed;\n'
     production = (wire + '\n' + physical + '\n' + release + '\n' + block(desktop, 'static bool trampoline_release_mem_desc_v26_6(') + '\n' + mapping + '\n' + unmap + '\n' + block(desktop, 'static bool trampoline_unmap_piodma_v26_6(') +
                   '\n' + block(iomfb, 'static bool dcp_external_zero_reply(') +
                   '\n' + block(iomfb, 'static void dcpep_handle_cb(').replace('struct device *dev =', 'struct device *dev __attribute__((unused)) =') +
@@ -199,21 +200,23 @@ int main(void)
 '''
 
 
-def brightness_takeover(root):
+def brightness_fixture(root):
     import display
+    core = (root / 'include/linux/backlight.h').read_text()
     source = (root / 'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
     prefix = display.backlight(root).split('static void completed(')[0]
     prefix = prefix.replace('static inline ', 'static inline __attribute__((unused)) ')
     functions = '\n'.join(block(source, marker) for marker in (
-        'static bool dcp_backlight_desktop(', 'static int dcp_get_brightness(',
+        'bool dcp_backlight_active(', 'static bool dcp_backlight_desktop(',
+        'static int dcp_get_brightness(',
         'void dcp_backlight_presented(', 'static void dcp_backlight_sync_hint(',
         'int dcp_backlight_register(', 'static int dcp_set_brightness(',
         'static bool dcp_backlight_controls_device('))
     # The 14.7 panel's nits policy and class operations (an M3 internal
     # panel) never run on the desktop panel.
-    if 'static const struct backlight_ops *dcp_backlight_select_ops(' in source:
-        functions = ('static const int dcp_backlight_ops_m4;\n' +
-                     block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
+    has_select = 'static const struct backlight_ops *dcp_backlight_select_ops(' in source
+    if has_select:
+        functions = (block(source, 'static const struct backlight_ops *dcp_backlight_select_ops(')
                      .replace('const struct backlight_ops *', 'const int *') +
                      '\n' + functions)
     if 'static bool dcp_backlight_presents_nits(' in source:
@@ -232,10 +235,13 @@ def brightness_takeover(root):
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
 static const bool v27_keep_level = true;
-static bool pm_suspend_via_firmware(void) {return false;}
+static bool firmware_sleep;
+static bool pm_suspend_via_firmware(void) {return firmware_sleep;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1
 #define BACKLIGHT_SCALE_LINEAR 1
+#define BACKLIGHT_POWER_ON 0
+#define BACKLIGHT_POWER_OFF 4
 #define BL_CORE_SUSPENDED 1
 #define BL_CORE_FBBLANK 2
 #define devm_add_action_or_reset(...) (0)
@@ -247,8 +253,8 @@ static bool pm_suspend_via_firmware(void) {return false;}
 #define spin_lock_irqsave(p,f) do {assert(!*(p));*(p)=true;(f)=0;} while(0)
 #define spin_unlock_irqrestore(p,f) do {assert(*(p));*(p)=false;(void)(f);} while(0)
 struct device {int unused;};
-struct backlight_properties {int type,brightness,max_brightness,scale,state;};
-struct backlight_device {struct backlight_properties props;void *data;bool ops_lock;};
+struct backlight_properties {int type,brightness,max_brightness,scale,state,power;};
+struct backlight_device {struct backlight_properties props;void *data;bool ops_lock,ops;};
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
@@ -277,9 +283,9 @@ static void mutex_lock(bool *p)
 static void mutex_unlock(bool *p) {assert(*p);*p=false;}
 static struct backlight_device registered;
 static const int dcp_backlight_ops;
+static const int dcp_backlight_ops_m4;
 static void *bl_get_data(struct backlight_device *bd) {return bd->data;}
 static bool iomfb_is_m4(struct apple_dcp *d) {(void)d;return false;}
-bool dcp_backlight_active(struct apple_dcp *d) {(void)d;return false;}
 static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_desktop_kick(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_kick(struct apple_dcp *d) {(void)d;}
@@ -289,13 +295,15 @@ static void queue_delayed_work(void *q,int *work,unsigned delay)
 static struct backlight_device *devm_backlight_device_register(struct device *dev,
     const char *name,struct device *parent,void *data,const int *ops,
     const struct backlight_properties *props)
-{(void)dev;(void)name;(void)parent;assert(ops==&dcp_backlight_ops);
- registered=(struct backlight_device){.props=*props,.data=data};
+{(void)dev;(void)name;(void)parent;
+ {struct apple_dcp *d=data;
+  const int *expected = (''' + ('d->fw_compat==DCP_FIRMWARE_V_27_0?&dcp_backlight_ops_m4:&dcp_backlight_ops' if has_select else '&dcp_backlight_ops') + r''');
+  assert(ops==expected);}
+ registered=(struct backlight_device){.props=*props,.data=data,.ops=true};
  if(inject_hint) {inject_hint=false;struct apple_dcp *d=data;assert(dcp_bl_seed(&d->backlight.state,180));}
  return &registered;}
-static int backlight_get_brightness(struct backlight_device *bd)
-{return bd->props.state?0:bd->props.brightness;}
-static bool backlight_is_blank(struct backlight_device *bd) {return !!bd->props.state;}
+''' + block(core, 'static inline bool backlight_is_blank(') + '\n' + \
+        block(core, 'static inline int backlight_get_brightness(') + r'''
 static u32 calculate_dac(struct apple_dcp *d,int nits) {(void)d;(void)nits;assert(false);return 0;}
 static int drm_modeset_lock_single_interruptible(int *p) {(void)p;assert(false);return 0;}
 static void drm_modeset_unlock(int *p) {(void)p;assert(false);}
@@ -304,7 +312,11 @@ static int dcp_backlight_update(struct apple_dcp *d) {(void)d;assert(false);retu
 #define system_freezable_wq NULL
 static bool dcp_dac_fade_starts(struct apple_dcp *d,u32 nits) {(void)d;(void)nits;assert(false);return false;}
 static void mod_delayed_work(void *q,int *w,unsigned delay) {(void)q;(void)w;(void)delay;assert(false);}
-''' + functions + r'''
+''' + functions + '\n'
+
+
+def brightness_takeover(root):
+    return brightness_fixture(root) + r'''
 int main(void)
 {
     struct apple_dcp d={.fw_compat=5,.brightness={.maximum=600}};
@@ -374,6 +386,154 @@ int main(void)
 '''
 
 
+def v27_brightness(root):
+    """Exercise sysfs writes, power and firmware wake with the backlight core."""
+    core = (root / 'drivers/video/backlight/backlight.c').read_text()
+    source = (root / 'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
+    return brightness_fixture(root) + r'''
+#define backlight_update_status(bd) dcp_set_brightness(bd)
+#define backlight_generate_event(...) ((void)0)
+#define pr_debug(...) ((void)0)
+''' + block(core, 'int backlight_device_set_brightness(') + '\n' + \
+        block(source, 'int dcp_backlight_wake_lit(') + r'''
+static void present(struct dcp_backlight_state *s, u32 expected)
+{
+    struct dcp_backlight_present p;
+    assert(!dcp_bl_prepare(s, true, &p) && p.nits == expected);
+    assert(dcp_bl_complete(s, p.sequence, true) && s->actual == expected);
+}
+
+static void inherited_resume(bool firmware, bool blank, bool toggle, bool early)
+{
+    struct apple_dcp d = {.fw_compat = DCP_FIRMWARE_V_27_0, .brightness.maximum = 500};
+    struct dcp_backlight_state *s = &d.backlight.state;
+    struct backlight_device *bd = &registered;
+
+    assert(!dcp_bl_init(s, 500, true, 4, false, 0));
+    assert(!dcp_bl_set_minimum(s, 10));
+    s->fade = true;
+    assert(!dcp_backlight_register(&d));
+    if (blank) {
+        bd->props.state = BL_CORE_FBBLANK;
+        assert(!dcp_set_brightness(bd));
+        present(s, 0);
+    }
+    firmware_sleep = firmware;
+    bd->props.state |= BL_CORE_SUSPENDED;
+    assert(!dcp_set_brightness(bd));
+    if (toggle) {
+        blank = !blank;
+        bd->props.state ^= BL_CORE_FBBLANK;
+        assert(!dcp_set_brightness(bd));
+    }
+    assert(s->target == 4 && bd->props.brightness == 4);
+    if (early) {
+        assert(!dcp_bl_dpms(s, false));
+        present(s, 0);
+        assert(dcp_backlight_wake_lit(&d) == (blank ? 0 : 4));
+        present(s, blank ? 0 : 4);
+    }
+    bd->props.state &= ~BL_CORE_SUSPENDED;
+    assert(!dcp_set_brightness(bd));
+    assert(s->target == 4 && bd->props.brightness == 4);
+    assert(dcp_bl_effective(s) == (blank ? 0 : 4));
+    /* Only the matching resume is exempt from the request floor. */
+    assert(!backlight_device_set_brightness(bd, 4));
+    assert(s->target == 10 && bd->props.brightness == 10);
+    assert(!d.backlight.lock && !bd->ops_lock);
+}
+
+int main(int argc, char **argv)
+{
+    struct apple_dcp d = {.fw_compat = DCP_FIRMWARE_V_27_0, .brightness.maximum = 500};
+    struct dcp_backlight_state *s = &d.backlight.state;
+    struct backlight_device *bd = &registered;
+
+    assert(argc == 2);
+    assert(!dcp_bl_init(s, 500, true, 120, false, 0));
+    assert(!dcp_backlight_register(&d) && dcp_backlight_controls_device(bd, NULL));
+    assert(bd->props.max_brightness == 500 && dcp_get_brightness(bd) == 120);
+    assert(backlight_device_set_brightness(bd, 501) == -EINVAL);
+    assert(bd->props.brightness == 120 && s->target == 120);
+    if (!strcmp(argv[1], "errors")) {
+        d.crashed = true;
+        assert(backlight_device_set_brightness(bd, 450) == -EIO);
+        assert(dcp_get_brightness(bd) == -EIO);
+        assert(bd->props.brightness == 120 && s->target == 120);
+        d.crashed = false;
+        d.quiescing = true;
+        assert(backlight_device_set_brightness(bd, 0) == -ENODEV);
+        assert(dcp_get_brightness(bd) == -ENODEV);
+        d.quiescing = false;
+        assert(!dcp_set_brightness(bd));
+        assert(s->target == 120 && !s->dirty);
+    } else if (!strcmp(argv[1], "sleep")) {
+        firmware_sleep = true;
+        bd->props.state = BL_CORE_SUSPENDED;
+        assert(!dcp_set_brightness(bd));
+        assert(dcp_bl_effective(s) == 120 && !s->dirty);
+        assert(!dcp_bl_dpms(s, false));
+        present(s, 0);
+        assert(dcp_backlight_wake_lit(&d) == 120);
+        present(s, 120);
+        bd->props.state = 0;
+        assert(!dcp_set_brightness(bd) && !s->dirty);
+        firmware_sleep = false;
+        bd->props.state = BL_CORE_SUSPENDED;
+        assert(!dcp_set_brightness(bd));
+        present(s, 0);
+        bd->props.state = 0;
+        assert(!dcp_set_brightness(bd));
+        present(s, 120);
+        for (unsigned i = 0; i < 16; i++)
+            inherited_resume(i & 8, i & 4, i & 2, i & 1);
+    } else if (!strcmp(argv[1], "blank")) {
+        for (int fb = 0; fb < 2; fb++) {
+            bd->props.power = fb ? BACKLIGHT_POWER_ON : BACKLIGHT_POWER_OFF;
+            bd->props.state = fb ? BL_CORE_FBBLANK : 0;
+            assert(!dcp_set_brightness(bd));
+            present(s, 0);
+            firmware_sleep = fb;
+            bd->props.state |= BL_CORE_SUSPENDED;
+            assert(!dcp_set_brightness(bd));
+            assert(!dcp_bl_dpms(s, false));
+            assert(!backlight_device_set_brightness(bd, 300 + fb));
+            assert(dcp_backlight_wake_lit(&d) == 0);
+            present(s, 0);
+            bd->props.state &= ~BL_CORE_SUSPENDED;
+            assert(!dcp_set_brightness(bd) && !dcp_bl_effective(s));
+            bd->props.power = BACKLIGHT_POWER_ON;
+            bd->props.state = 0;
+            assert(!dcp_set_brightness(bd));
+            present(s, 300 + fb);
+        }
+    } else {
+        assert(!strcmp(argv[1], "dpms"));
+        s->fade = true;
+        assert(!backlight_device_set_brightness(bd, 500));
+        assert(fades == 1);
+        assert(dcp_bl_fade_step(s, 125, 250));
+        present(s, 310);
+        assert(!dcp_bl_dpms(s, false) && !s->fading);
+        present(s, 0);
+        assert(!backlight_device_set_brightness(bd, 240));
+        assert(!dcp_bl_effective(s) && !dcp_bl_report(s, 0));
+        assert(!dcp_bl_dpms(s, true));
+        present(s, 240);
+        assert(!backlight_device_set_brightness(bd, 0));
+        assert(!dcp_bl_fade_step(s, 250, 250));
+        present(s, 0);
+        assert(!dcp_bl_dpms(s, false));
+        assert(!dcp_backlight_wake_lit(&d));
+        present(s, 0);
+        assert(!bd->props.brightness && !dcp_get_brightness(bd));
+    }
+    assert(!d.backlight.lock && !bd->ops_lock);
+    return 0;
+}
+'''
+
+
 def modeset_unknown(root):
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
     unit = modeset_unmap(root)
@@ -437,7 +597,7 @@ def panel_identity(root, output=None):
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
     # The dictionary record is shared with firmware 27's analytics event.
-    dictionary += block((root/'drivers/gpu/drm/apple/iomfb.h').read_text(), 'struct dcp_dict_passthrough_req {')+';\n'
+    dictionary += block((root/'drivers/gpu/drm/apple/iomfb.h').read_text(), 'struct dcp_dict_passthrough_req {') + ' __packed;\n'
     dictionary += block(backend, 'static bool trampoline_panel_dictionary_v26_6(')
     dictionary += block(backend, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     dictionary += '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
@@ -458,7 +618,7 @@ def panel_identity(root, output=None):
 struct apple_dcp {
     int fw_compat;bool has_panel;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
-    struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
+    struct {u32 width_mm,height_mm,full_height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
@@ -628,8 +788,8 @@ def powerlog_framing(root):
     prefix = f['prefix'] + f['metadata'] + f['epoch'].replace('static inline ', 'static inline __attribute__((unused)) ') + f['header'] + f['edid_header'] + f['parser']
     prefix += block(header, 'struct dcp_system_ev_mnits {') + ';\n'
     prefix += '#define __le64 u64\n#define EPIC_SERVICE_CALL_MAGIC 0x69706378\n'
-    prefix += block(afkh, 'struct epic_compact_sub_hdr {') + ';\n'
-    prefix += block(afkh, 'struct epic_compact_desc {') + ';\n'
+    prefix += block(afkh, 'struct epic_compact_sub_hdr {') + ' __packed;\n'
+    prefix += block(afkh, 'struct epic_compact_desc {') + ' __packed;\n'
     prefix += block(afkh, 'struct epic_service_call {') + ' __attribute__((packed));\n'
     prefix += '#undef kfree\n#define kfree(p) free((void *)(p))\n#define pr_err(...) ((void)0)\n'
     prefix += block(parser, 'int parse_system_log_mnits(')
@@ -1111,7 +1271,7 @@ typedef int64_t s64;
     prefix += next(line for line in header.splitlines()
                    if line.startswith('#define IOMFB_GAMMA_ENTRIES')) + '\n'
     for name in ('req', 'resp'):
-        prefix += block(header, 'struct iomfb_gamma_table_' + name + ' {') + ';\n'
+        prefix += block(header, 'struct iomfb_gamma_table_' + name + ' {') + ' __packed;\n'
     prefix += r'''
 struct drm_color_lut { u16 red, green, blue, reserved; };
 struct dcp_desktop_state {

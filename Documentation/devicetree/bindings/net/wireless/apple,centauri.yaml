@@ -30,6 +30,10 @@ description: |
   pci/apple,pcie.yaml. With both, the native driver restarts a firmware
   that stopped; without them it never resets the chip.
 
+  wakeup-source marks a board whose N1 can wake the host from system sleep.
+  Only then does the native driver offer WoWLAN, keeping the station
+  associated across system sleep and reporting disconnect and wake reasons.
+
 properties:
   compatible:
     oneOf:
@@ -58,6 +62,8 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     const: 27
     description: Shared firmware wire protocol profile
+
+  wakeup-source: true
 
 allOf:
   - if:

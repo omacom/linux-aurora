@@ -391,7 +391,7 @@ int ane_fw_staged_suspend(struct device *dev);
 int ane_fw_staged_runtime_suspend(struct device *dev);
 int ane_fw_staged_runtime_resume(struct device *dev);
 void ane_fw_staged_start(void);
-bool ane_fw_staged_exit(void);
+void ane_fw_staged_exit(void);
 
 struct apple_ane_peer;
 struct device *ane_fw_cold_peer_find(struct device_node *np);

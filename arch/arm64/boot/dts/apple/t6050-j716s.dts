@@ -463,24 +463,13 @@
 
 /*
  * SMC sensors: the shared fan, power, voltage and current keys, plus every
- * readable float T* key through apple,discover-temperatures in
- * t6050-die0.dtsi, labelled with the key name. A key this SMC lacks only
- * drops its channel.
- *
- * Discovery refuses to run once any temperature channel exists, so the
- * shared temperature nodes go (their keys TH0x, TB0T, TCHP and TW0P are
- * discovered anyway), and so does apple,soc-die-keys, whose "SoC die TCMb"
- * channel would also count and fail the probe with -EINVAL. Only the
- * macsmc_soc_die thermal zone is lost; nothing here uses it. The
- * /delete-property/ can go with "hwmon: macsmc: Let discovered temperatures
- * join the SoC die zone".
+ * readable temperature key through discovery in t6050-die0.dtsi.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
 	/* Fan guard keys: see the fan nodes below. */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
 	apple,fan-guard-millicelsius = <90000>;
@@ -497,10 +486,10 @@
 	 */
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 
 	/*
 	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. The
@@ -512,12 +501,12 @@
 	 * apple,fan-guard-millicelsius: the CPU cluster maximum (TCMb) and the
 	 * TVD* die sensors. Keys this SMC lacks are skipped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
@@ -813,11 +802,6 @@
 
 #include "t6050-aop.dtsi"
 
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
-
 /*
  * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
  * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
@@ -851,8 +835,9 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
 
 /*

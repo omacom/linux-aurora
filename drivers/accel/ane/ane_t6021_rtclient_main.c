@@ -249,8 +249,8 @@ struct ane_h16_process {
 	struct list_head owner_node;
 	struct ane_h16_hwx_snapshot original;
 	struct ane_h16_request_key key;
-	struct ane_h16_resource resources[ANE_H16_SURFACES];
-	struct ane_legacy_buffer mappings[ANE_H16_SURFACES];
+	struct ane_h16_resource resources[ANE_H16_LEGACY_SURFACES];
+	struct ane_legacy_buffer mappings[ANE_H16_LEGACY_SURFACES];
 	u32 resource_count;
 };
 
@@ -309,6 +309,7 @@ struct ane_rtclient {
 	u64 channel_table_offset;
 	struct ane_h16_pending_table pending;
 	struct ane_h16_pending *waiting;
+	u64 call_cookie; /* current legacy CALL, under ane_t6021_fw_lock */
 	struct list_head h16_processes;
 	struct ane_legacy_buffer *legacy_buffers;
 	u32 legacy_allocated;	/* high-water mark of the table */
@@ -1124,11 +1125,6 @@ static void ane_t6021_trace_free(void)
 	vfree(ane_t6021_trace);
 }
 
-/* The CALL cookie (CALL +0x20); the firmware returns it in the call's
- * IO_T2H events.
- */
-#define ANE_CALL_COOKIE		0xADD0
-
 /* IO_T2H event of a PROCEDURE_CALL, 0x28 bytes: u32 sequence, u32 0x300,
  * u64 cookie, u32 program id, u32 process id, u32 0, u32 state. The
  * firmware posts two per call: state 0 about 0.2-0.5 ms after the ack
@@ -1235,9 +1231,9 @@ static bool ane_rtclient_drain_t2h(struct ane_rtclient *ane,
 			const u8 *ev = ane_rtclient_fw_cpu(ane, hdr,
 							   ANE_T2H_CALL_STATE_OFF + 4);
 
-			if (ev &&
+			if (ev && ane->call_cookie &&
 			    get_unaligned_le64(ev + ANE_T2H_CALL_COOKIE_OFF) ==
-			    ANE_CALL_COOKIE) {
+			    ane->call_cookie) {
 				u32 state = get_unaligned_le32(ev +
 							       ANE_T2H_CALL_STATE_OFF);
 
@@ -2061,8 +2057,8 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 {
 	struct ane_t6021_fd *fd = file->driver_priv;
 	struct ane_h16_process *process = NULL, *p;
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES];
-	struct ane_t6021_bo *bos[ANE_H16_SURFACES] = {};
+	struct ane_h16_execute_buffer buffers[ANE_H16_LEGACY_SURFACES];
+	struct ane_t6021_bo *bos[ANE_H16_LEGACY_SURFACES] = {};
 	struct drm_ane_exec_io *ios;
 	struct ane_h16_pending request = {};
 	struct ane_h16_execute call = {};
@@ -2070,7 +2066,7 @@ static int ane_rtclient_h16_call(struct ane_rtclient *ane, struct drm_file *file
 	int ret = -EOPNOTSUPP;
 
 	if (!fd || user->pad || user->priority != 5 || user->count < 2 ||
-	    user->count > ANE_H16_SURFACES || user->timeout_ms > 30000)
+	    user->count > ANE_H16_LEGACY_SURFACES || user->timeout_ms > 30000)
 		return -EINVAL;
 	ios = memdup_user(u64_to_user_ptr(user->io_ptr),
 			  array_size(user->count, sizeof(*ios)));
@@ -2274,7 +2270,15 @@ static int ane_rtclient_procedure_call(struct ane_rtclient *ane,
 		*(__le32 *)(cmd + 0x0c) = cpu_to_le32(program->fw_proc_id);
 		*(__le64 *)(cmd + 0x10) = cpu_to_le64(0);
 		*(__le32 *)(cmd + 0x18) = cpu_to_le32(user->priority);
-		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ANE_CALL_COOKIE);
+		/*
+		 * The firmware echoes the CALL cookie in its progress and finish
+		 * events. A late finish for the preceding program must not
+		 * release this program's output buffers to the reader.
+		 */
+		ane->call_cookie++;
+		if (!ane->call_cookie)
+			ane->call_cookie++;
+		*(__le64 *)(cmd + 0x20) = cpu_to_le64(ane->call_cookie);
 		*(__le32 *)(cmd + 0x28) = cpu_to_le32(user->count);
 		for (i = 0; i < user->count; i++) {
 			struct ane_t6021_bo *bo = NULL, *b;
@@ -2586,7 +2590,8 @@ static int ane_t6021_get_caps_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 
 	*args = (struct drm_ane_get_caps) {
-		.size = sizeof(*args),
+		/* The ABI 3 limits after the first 32 bytes stay zero. */
+		.size = offsetof(struct drm_ane_get_caps, h16_max_surfaces),
 		.abi_version = DRM_ANE_ABI_V2,
 		.chip_family = DRM_ANE_CHIP_H14,
 		.section_size = sizeof(struct drm_ane_section),
@@ -4739,20 +4744,20 @@ static int __init ane_rtclient_init(void)
 
 	WRITE_ONCE(ane_rtclient_probe_failed_dirty, false);
 	ret = platform_driver_register(&ane_rtclient_driver);
-
-	if (ret)
+	if (ret) {
+		ane_fw_staged_exit();
 		ane_t6021_trace_free();
-	else
+	} else {
 		ane_fw_staged_start();
+	}
 	return ret;
 }
 module_init(ane_rtclient_init);
 
 static void __exit ane_rtclient_exit(void)
 {
-	if (ane_fw_staged_exit())
-		return;
 	platform_driver_unregister(&ane_rtclient_driver);
+	ane_fw_staged_exit();
 	ane_t6021_trace_free();
 }
 module_exit(ane_rtclient_exit);

@@ -80,9 +80,7 @@ const SRAM_DATA_START: usize = 0x234;
 /// asking for it. On the M4 Mac mini (J773g) the 27.2 image's whole RTKit start, from its CPU
 /// starting to its acknowledgment and the AP going on, takes 1.3 ms; this is 15 times that.
 const PMP_SELF_ACK_MS: u32 = 20;
-const PMP_ENDPOINT: u8 = 0x20;
-const PM_COMMAND_MARKER: u64 = pmp_power::MARKER;
-const PM_COMMAND_SHIFT: u32 = pmp_power::SHIFT;
+const PMP_ENDPOINT: u8 = pmp_power::ENDPOINT;
 const OPC_GET_IOVA_TABLE: u64 = 0x10;
 const OPC_MALLOC: u64 = 0x12;
 const OPC_FREE: u64 = 0x14;
@@ -141,16 +139,19 @@ struct SramCopy {
     words: KVVec<u32>,
 }
 
+struct IoregEntry {
+    /// Firmware's own index (word 0x48 of REGISTER_IOREG buffer), used by UPDATE_IOREG.
+    firmware_id: u32,
+    len: u32,
+}
+
 struct PmpState {
     iova_table: Option<Coherent<[IovaTableEntry]>>,
     allocs: KVec<PmpAllocation>,
     /// The number and total size of `allocs`.
     alloc_budget: AllocBudget,
     value_buf: Option<u64>,
-    ioreg_entries: KVec<u32>,
-    /// The firmware's own index of each entry in `ioreg_entries` (word 0x48 of its
-    /// REGISTER_IOREG buffer), by which UPDATE_IOREG names the entry.
-    ioreg_ids: KVec<u32>,
+    ioreg_entries: KVec<IoregEntry>,
     /// Held from a system sleep's start until its end.
     sram: Option<SramCopy>,
 }
@@ -163,7 +164,6 @@ impl PmpState {
             alloc_budget: AllocBudget::new(),
             value_buf: None,
             ioreg_entries: KVec::with_capacity(340, GFP_KERNEL)?,
-            ioreg_ids: KVec::with_capacity(340, GFP_KERNEL)?,
             sram: None,
         })
     }
@@ -200,28 +200,20 @@ struct PmpData {
     display: AtomicPtr<bindings::apple_pmp_display>,
     /// The first failure seen before or after the bridge was published.
     display_error: AtomicI32,
-    /// See [`PmpHwConfig::sram_backup`].
+    /// Immutable per-SoC firmware contract from OF match data.
+    cfg: &'static PmpHwConfig,
+    /// Effective SRAM backup range (DT `apple,sram-keep` override or `cfg.sram_backup`).
     sram_backup: Option<(usize, usize)>,
-    /// See [`PmpHwConfig::sram_backup_data`].
+    /// Effective header-derived SRAM offset flag (false when DT `apple,sram-keep` overrides).
     sram_backup_data: bool,
-    /// See [`PmpHwConfig::self_ack_start`].
-    self_ack_start: bool,
-    /// See [`PmpHwConfig::confirm_ioreg_len`].
-    confirm_ioreg_len: bool,
     /// Whether `apple,pio-ranges` have already been mapped into this device's IOMMU domain.
     pio_mapped: AtomicBool,
-    /// See [`PmpHwConfig::check_bootargs_uuid`], for the hibernation restore's
-    /// boot-argument patching (the boot loader cold-restarts the PMP on a
-    /// resume from disk and nothing else replays the probe-time bring-up).
-    check_bootargs_uuid: bool,
-    /// See [`PmpHwConfig::register_ack_index`].
-    register_ack_index: bool,
-    /// See [`PmpHwConfig::commit_cpu_down`].
-    commit_cpu_down: bool,
+    /// Set under `self.rtkit` while `apple_rtkit_reinit()` drains old RX callbacks.
+    rtkit_draining: AtomicBool,
 }
 
 impl PmpData {
-    fn new(dev: &platform::Device<Core<'_>>, cfg: &PmpHwConfig) -> Result<Arc<PmpData>> {
+    fn new(dev: &platform::Device<Core<'_>>, cfg: &'static PmpHwConfig) -> Result<Arc<PmpData>> {
         let pmp_req = dev.io_request_by_name(c"pmp").ok_or(EINVAL)?;
         let pmp_mmio = pmp_req.iomap_sized::<PMP_MIN_MMIO_SIZE>()?.into_devres()?;
         let asc_req = dev.io_request_by_name(c"asc").ok_or(EINVAL)?;
@@ -251,14 +243,11 @@ impl PmpData {
                     asc_mmio,
                     display: AtomicPtr::new(core::ptr::null_mut()),
                     display_error: AtomicI32::new(0),
+                    cfg,
                     sram_backup,
                     sram_backup_data,
-                    self_ack_start: cfg.self_ack_start,
-                    confirm_ioreg_len: cfg.confirm_ioreg_len,
                     pio_mapped: AtomicBool::new(false),
-                    check_bootargs_uuid: cfg.check_bootargs_uuid,
-                    register_ack_index: cfg.register_ack_index,
-                    commit_cpu_down: cfg.commit_cpu_down,
+                    rtkit_draining: AtomicBool::new(false),
                 }
             ),
             GFP_KERNEL,
@@ -307,7 +296,7 @@ impl PmpData {
             asc.as_view().relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0
         };
         dev_dbg!(self.dev, "PMP restore: ASC CPU_RUN={}\n", cpu_running as u32);
-        {
+        let rtk_raw = {
             let mut guard = self.rtkit.lock();
             let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
             if rtk.is_crashed() {
@@ -320,9 +309,22 @@ impl PmpData {
                 dev_dbg!(self.dev, "PMP restore: firmware still running, left as is\n");
                 return Ok(());
             }
-            // Halted firmware: detach the stale session so a fresh HELLO/EPMAP
-            // boot is accepted, as the NVMe ANS restore reinits its session.
-            rtk.reinit()?;
+            // Reject replies from in-flight old-session RX callbacks once
+            // `apple_rtkit_reinit()` stops the mailbox.
+            self.rtkit_draining.store(true, Ordering::Relaxed);
+            rtk.as_raw()
+        };
+        // Halted firmware: detach the stale session without holding `self.rtkit`,
+        // since `apple_rtkit_reinit()` drains in-flight receive callbacks that
+        // acquire `self.rtkit`.
+        // SAFETY: `apple_pmp_restore()` holds `pmp_lock`, preventing `teardown()`
+        // from calling `stop_rtkit()` and dropping `RtKit` during this restore.
+        to_result(unsafe { bindings::apple_rtkit_reinit(rtk_raw) })?;
+        // `apple_rtkit_reinit()` synchronously flushed the old RX workqueue and
+        // restarted the mailbox for the new session before returning.
+        {
+            let _guard = self.rtkit.lock();
+            self.rtkit_draining.store(false, Ordering::Relaxed);
         }
         // The runtime handshake on the PMP endpoint fails against the state
         // left from before the hibernation, so clear it first.
@@ -330,10 +332,7 @@ impl PmpData {
         *self.power_command.lock() = Command::Idle;
         // Re-patch the SRAM boot args (the cold-restarted firmware re-reads them).
         let patches = self.build_patches()?;
-        {
-            let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
-            self.patch_bootargs(&pmp.as_view(), &patches, self.check_bootargs_uuid)?;
-        }
+        self.patch_bootargs_revocable(&patches, self.cfg.check_bootargs_uuid)?;
         // Release the ASC CPU and drive the wake/boot handshake, as probe does.
         {
             let asc = self.asc_mmio.try_access().ok_or(ENODEV)?;
@@ -388,19 +387,18 @@ impl PmpData {
         // Some T8132 PMP images acknowledge IOP power on by themselves once they have reported in,
         // and answer no request for it after that (macOS 27.2; macOS sends it none). Others wait
         // to be asked. Only SoCs with `self_ack_start` wait for a self-acknowledgment first.
-        if self.self_ack_start {
+        if self.cfg.self_ack_start {
             rtk.as_mut().boot_or_wake(PMP_SELF_ACK_MS)?;
         } else {
             rtk.as_mut().wake()?;
         }
         rtk.start_endpoint(PMP_ENDPOINT)
     }
-    fn patch_bootargs(
+    fn bootargs_region(
         &self,
         pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
-        patches: &[(u32, u32)],
         check_uuid: bool,
-    ) -> Result<()> {
+    ) -> Result<(usize, usize)> {
         let io = pmp_mmio.as_view().relaxed();
         if check_uuid {
             let magic = io.read32(BOOTARGS_UUID);
@@ -420,17 +418,67 @@ impl PmpData {
         if !pmp_bootargs::region_valid(offset, size, io.size()) {
             return Err(EINVAL);
         }
-        let mut arg_bytes = kvec![0u8; size]?;
+        Ok((offset, size))
+    }
+    fn patch_bootargs_with_buf(
+        pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
+        offset: usize,
+        arg_bytes: &mut [u8],
+        patches: &[(u32, u32)],
+    ) -> Result<()> {
+        let io = pmp_mmio.as_view().relaxed();
         for (idx, byte) in arg_bytes.iter_mut().enumerate() {
             *byte = io.try_read8(offset + idx)?;
         }
-        if !pmp_bootargs::patch(&mut arg_bytes, patches) {
+        if !pmp_bootargs::patch(arg_bytes, patches) {
             return Err(EINVAL);
         }
         for (idx, byte) in arg_bytes.iter().enumerate() {
             io.try_write8(*byte, offset + idx)?;
         }
         Ok(())
+    }
+    fn patch_bootargs(
+        &self,
+        pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
+        patches: &[(u32, u32)],
+        check_uuid: bool,
+    ) -> Result<()> {
+        let (offset, size) = self.bootargs_region(pmp_mmio, check_uuid)?;
+        let mut arg_bytes = kvec![0u8; size]?;
+        Self::patch_bootargs_with_buf(pmp_mmio, offset, &mut arg_bytes, patches)
+    }
+    /// Patch SRAM boot arguments from a revocable mapping without allocating
+    /// under `try_access()`'s RCU read-side critical section.
+    fn patch_bootargs_revocable(
+        &self,
+        patches: &[(u32, u32)],
+        check_uuid: bool,
+    ) -> Result<()> {
+        let (offset, size) = {
+            let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+            self.bootargs_region(&pmp.as_view(), check_uuid)?
+        };
+        let mut arg_bytes = kvec![0u8; size]?;
+        let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+        let view = pmp.as_view();
+        if self.bootargs_region(&view, check_uuid)? != (offset, size) {
+            return Err(EINVAL);
+        }
+        Self::patch_bootargs_with_buf(&view, offset, &mut arg_bytes, patches)
+    }
+    /// Unmap previously mapped PIO ranges during error rollback.
+    ///
+    /// # Safety
+    /// `domain` must be a valid non-null IOMMU domain attached to this device,
+    /// and every entry in `entries` must describe a live mapping created in it.
+    unsafe fn unmap_pio_entries(domain: *mut bindings::iommu_domain, entries: &[IovaTableEntry]) {
+        for entry in entries {
+            // SAFETY: caller guarantees `domain` is valid and `entry` is mapped in it.
+            unsafe {
+                bindings::iommu_unmap(domain, entry._pio_base as usize, entry._size as usize);
+            }
+        }
     }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
@@ -488,16 +536,9 @@ impl PmpData {
             let map_size = usize::try_from(size).ok();
             let (Some(next_base), Some(iova), Some(map_size)) = (next_base, iova, map_size) else {
                 if !already_mapped {
-                    for entry in &table[..i] {
-                        // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
-                        unsafe {
-                            bindings::iommu_unmap(
-                                domain,
-                                entry._pio_base as usize,
-                                entry._size as usize,
-                            );
-                        }
-                    }
+                    // SAFETY: `domain` is the bound device's domain and `table[..i]`
+                    // were mapped in it above.
+                    unsafe { Self::unmap_pio_entries(domain, &table[..i]) };
                 }
                 dev_err!(
                     self.dev,
@@ -521,16 +562,9 @@ impl PmpData {
                     )
                 };
                 if err != 0 {
-                    for entry in &table[..i] {
-                        // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
-                        unsafe {
-                            bindings::iommu_unmap(
-                                domain,
-                                entry._pio_base as usize,
-                                entry._size as usize,
-                            );
-                        }
-                    }
+                    // SAFETY: `domain` is the bound device's domain and `table[..i]`
+                    // were mapped in it above.
+                    unsafe { Self::unmap_pio_entries(domain, &table[..i]) };
                     return Err(Error::from_errno(err));
                 }
             }
@@ -705,11 +739,14 @@ impl PmpData {
                 dev_dbg!(self.dev, "unknown property {:?}", name_str);
             }
         }
-        state.ioreg_entries.reserve(1, GFP_KERNEL)?;
-        state.ioreg_ids.reserve(1, GFP_KERNEL)?;
-        state.ioreg_entries.push(size, GFP_KERNEL)?;
-        state.ioreg_ids.push(id, GFP_KERNEL)?;
-        let index = if self.register_ack_index {
+        state.ioreg_entries.push(
+            IoregEntry {
+                firmware_id: id,
+                len: size,
+            },
+            GFP_KERNEL,
+        )?;
+        let index = if self.cfg.register_ack_index {
             state.ioreg_entries.len() as u64
         } else {
             0
@@ -720,12 +757,12 @@ impl PmpData {
     }
     fn set_ioreg(&self, index: u64) -> Result<u64> {
         let len = u64::from(
-            *self
-                .state
+            self.state
                 .lock()
                 .ioreg_entries
                 .get(index as usize)
-                .ok_or(EIO)?,
+                .ok_or(EIO)?
+                .len,
         );
         let msg = (OPC_SET_IOREG | OPC_ACK_MASK) << OPC_SHIFT | len;
         Ok(msg)
@@ -752,6 +789,11 @@ impl PmpData {
                 self.display_error.load(Ordering::SeqCst),
             )
         };
+    }
+    fn fail_restore(&self, error: Error) {
+        self.fail_display(error);
+        // SAFETY: `self.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
+        unsafe { bindings::apple_pmp_report_mark_crashed(self.dev.as_raw()) };
     }
     /// The handle, to wait on the firmware with the lock free: its messages take that lock.
     fn rtkit_handle(&self) -> Result<*mut bindings::apple_rtkit> {
@@ -842,7 +884,7 @@ impl PmpData {
         let pmp_mmio = self.pmp_mmio.access(bound_dev)?.as_view();
         let mut copy = self.sram_alloc(&pmp_mmio)?;
         stop.rtk = self.rtkit_handle()?;
-        stop.control = if self.commit_cpu_down {
+        stop.control = if self.cfg.commit_cpu_down {
             self.asc_cpu_control()?
         } else {
             core::ptr::null_mut()
@@ -895,10 +937,10 @@ impl PmpData {
     fn confirm_ioreg_value(&self, id: u64) -> u64 {
         let state = self.state.lock();
         let found = state
-            .ioreg_ids
+            .ioreg_entries
             .iter()
-            .position(|&e| u64::from(e) == id)
-            .and_then(|i| state.ioreg_entries.get(i).copied());
+            .find(|e| u64::from(e.firmware_id) == id)
+            .map(|e| e.len);
         drop(state);
         match found {
             Some(len) => u64::from(len),
@@ -912,9 +954,11 @@ impl PmpData {
             }
         }
     }
-    fn recv_message(&self, msg: u64) -> Result<()> {
-        let pm_command = (msg >> PM_COMMAND_SHIFT) & 0xff;
-        if msg & PM_COMMAND_MARKER != 0 && (pm_command == 0x0f || pm_command == 0x10) {
+    fn recv_message(&self, ep: u8, msg: u64) -> Result<()> {
+        if ep != PMP_ENDPOINT {
+            return Err(EPROTO);
+        }
+        if pmp_power::is_power_reply(ep, msg) {
             let mut state = self.power_command.lock();
             state.reply(msg);
             if *state == Command::Failed {
@@ -941,7 +985,7 @@ impl PmpData {
             // Firmware waits for this confirmation before publishing reports.
             // Do not echo the registry index or add a generic ACK bit.
             OPC_UPDATE_IOREG => {
-                let value = if self.confirm_ioreg_len {
+                let value = if self.cfg.confirm_ioreg_len {
                     self.confirm_ioreg_value(msg & SET_IOREG_INDEX_MASK)
                 } else {
                     0
@@ -954,6 +998,9 @@ impl PmpData {
             }
         };
         let mut rtk_guard = self.rtkit.lock();
+        if self.rtkit_draining.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
         rtk.send_message(PMP_ENDPOINT, reply)?;
         Ok(())
@@ -1042,8 +1089,8 @@ pub unsafe extern "C" fn apple_pmp_send_power_command(
 ) -> i32 {
     // SAFETY: The C bridge serializes calls against unregister in Drop.
     let data = unsafe { &*data.cast::<PmpData>() };
-    let message = PM_COMMAND_MARKER
-        | (u64::from(command) << PM_COMMAND_SHIFT)
+    let message = pmp_power::MARKER
+        | (u64::from(command) << pmp_power::SHIFT)
         | (u64::from(device_id) << 40)
         | (u64::from(enabled) << 32);
     {
@@ -1054,9 +1101,13 @@ pub unsafe extern "C" fn apple_pmp_send_power_command(
     }
     let sent = {
         let mut guard = data.rtkit.lock();
-        match guard.as_mut().as_pin_mut() {
-            Some(rtk) => rtk.send_message(PMP_ENDPOINT, message),
-            None => Err(ENODEV),
+        if data.rtkit_draining.load(Ordering::Relaxed) {
+            Err(ENODEV)
+        } else {
+            match guard.as_mut().as_pin_mut() {
+                Some(rtk) => rtk.send_message(PMP_ENDPOINT, message),
+                None => Err(ENODEV),
+            }
         }
     };
     let mut state = data.power_command.lock();
@@ -1166,15 +1217,36 @@ pub unsafe extern "C" fn apple_pmp_wake(data: *const core::ffi::c_void) -> i32 {
 /// the caller must serialize against unregister in `Drop`.
 #[export]
 pub unsafe extern "C" fn apple_pmp_restore(data: *const core::ffi::c_void) -> i32 {
-    // SAFETY: the C bridge holds the retained foreign reference until reboot.
+    // SAFETY: `PmpDriver` retains the `Arc<PmpData>` and `pmp_lock` excludes
+    // `apple_pmp_unregister()` and subsequent destruction.
     let data = unsafe { &*data.cast::<PmpData>() };
     match data.restore() {
         Ok(()) => 0,
         Err(e) => {
+            data.fail_restore(e);
             dev_err!(data.dev, "PMP restore failed: {:?}\n", e);
             e.to_errno()
         }
     }
+}
+
+/// Fail closed when hibernation prerequisites (such as DART restoration) fail
+/// before restarting the PMP firmware.
+///
+/// # Safety
+/// `data` must be the live `PmpData` pointer the bridge was registered with, and
+/// the caller must serialize against unregister in `Drop`.
+#[export]
+pub unsafe extern "C" fn apple_pmp_fail_restore(data: *const core::ffi::c_void, errno: i32) {
+    // SAFETY: `PmpDriver` retains the `Arc<PmpData>` and `pmp_lock` excludes
+    // `apple_pmp_unregister()` and subsequent destruction.
+    let data = unsafe { &*data.cast::<PmpData>() };
+    let err = if errno < 0 {
+        Error::from_errno(errno)
+    } else {
+        EIO
+    };
+    data.fail_restore(err);
 }
 
 struct NoBuffer;
@@ -1192,8 +1264,8 @@ impl rtkit::Operations for PmpData {
     type Data = Arc<PmpData>;
     type Buffer = NoBuffer;
 
-    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _ep: u8, msg: u64) {
-        let ret = data.recv_message(msg);
+    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
+        let ret = data.recv_message(ep, msg);
         if let Err(e) = ret {
             // Only the retained J713 bridge latches a message it cannot
             // handle as fatal. Other boards log it and keep power commands.
@@ -1201,7 +1273,13 @@ impl rtkit::Operations for PmpData {
             if unsafe { bindings::apple_pmp_display_retained_board() } {
                 data.fail_display(e);
             }
-            dev_err!(data.dev, "Failed to handle rtkit message, error: {:?}", e);
+            dev_err!(
+                data.dev,
+                "Failed to handle rtkit message (ep {:#x}, msg {:#018x}), error: {:?}",
+                ep,
+                msg,
+                e
+            );
         }
     }
 
@@ -1273,14 +1351,9 @@ const HW_CFG_DEFAULT: PmpHwConfig = PmpHwConfig {
 /// T8140: the DART translates 42 bits and its DMA window starts at 1 TiB.
 const HW_CFG_T8140: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
     sram_backup: Some((0x3c000, 0x5c000)),
     sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6041: the DART window starts at 1 TiB; the boot argument header is
@@ -1295,10 +1368,7 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
     // across a real sleep.
     sram_backup: Some((0x61000, 0x7d000)),
     sram_backup_data: true,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8142: the DART window starts at 1 TiB as on T8140. Its registry-v2
@@ -1306,29 +1376,20 @@ const HW_CFG_T6041: PmpHwConfig = PmpHwConfig {
 /// acknowledges the IOP power state.
 const HW_CFG_T8142: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
     coreanalytics: Ep7::Always,
-    sram_backup: None,
-    sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6050: the DART window starts at 1 TiB (ADT dart-pmp0 vm-base) and spans
-/// 64 GiB, as on T8142. Its firmware never readies endpoint 7 (-ETIME). The
-/// SRAM it keeps over a sleep comes from the DT (`apple,sram-keep`).
+/// 64 GiB, as on T8142. Its firmware never readies endpoint 7 (-ETIME).
+/// Prefer the boot loader's `apple,sram-keep`. Otherwise read the data offset
+/// from the SRAM header and keep the 0x9b000 bytes reported by the 27.2 ADT
+/// `segment-ranges`. This covers the older, one-page smaller segment as well.
 const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
-    sram_backup: None,
-    sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    sram_backup: Some((0, 0x9b000)),
+    sram_backup_data: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8152 (M6): the PMP shares `dart-sbr` on stream 6 (42-bit DMA window via
@@ -1340,12 +1401,7 @@ const HW_CFG_T8152: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
     check_bootargs_uuid: true,
     coreanalytics: Ep7::Always,
-    sram_backup: None,
-    sram_backup_data: false,
-    self_ack_start: false,
-    confirm_ioreg_len: false,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
@@ -1382,15 +1438,12 @@ const HW_CFG_T8122: PmpHwConfig = PmpHwConfig {
 /// needs to be kept. When the boot loader supplies `apple,sram-keep`, both offset and size come
 /// from the DT instead of this fallback.
 const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
-    dma_mask: None,
-    check_bootargs_uuid: false,
     coreanalytics: Ep7::RetainedBoard,
     sram_backup: Some((0x3c000, 0x68000)),
     sram_backup_data: true,
     self_ack_start: true,
     confirm_ioreg_len: true,
-    register_ack_index: true,
-    commit_cpu_down: true,
+    ..HW_CFG_DEFAULT
 };
 
 /// T6030 (J516S, macOS 27.2 image 5D66805B): the DART window starts at 1 TiB (ADT dart-pmp
@@ -1404,14 +1457,13 @@ const HW_CFG_T8132: PmpHwConfig = PmpHwConfig {
 /// mailbox's receive off and goes on: no wait on the CPU status.
 const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
     dma_mask: Some(DmaMask::new::<42>()),
-    check_bootargs_uuid: false,
-    coreanalytics: Ep7::No,
     sram_backup: Some((0x3a000, 0x66000)),
     sram_backup_data: true,
     self_ack_start: true,
     confirm_ioreg_len: true,
     register_ack_index: false,
     commit_cpu_down: false,
+    ..HW_CFG_DEFAULT
 };
 
 impl Drop for PmpDriver {
@@ -1469,7 +1521,7 @@ impl platform::Driver for PmpDriver {
             return Err(ENODEV);
         }
         let dev: ARef<device::Device> = pdev.as_ref().into();
-        let cfg = info.ok_or(ENODEV)?;
+        let cfg = *info.ok_or(ENODEV)?;
         if let Some(mask) = cfg.dma_mask {
             // SAFETY: No DMA allocations or mappings exist for this device
             // yet.
@@ -1486,24 +1538,7 @@ impl platform::Driver for PmpDriver {
         }
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
         data.sram_range(&pmp_mmio)?;
-        let node = dev.fwnode().ok_or(EIO)?;
-        let dvid = node
-            .property_read(c"apple,dram-vendor-id")
-            .required_by(&dev)?;
-        let bdid = node.property_read(c"apple,board-id").required_by(&dev)?;
-        let mut patches = KVec::with_capacity(9, GFP_KERNEL)?;
-        patches.push((from_fourcc(b"BDID"), bdid), GFP_KERNEL)?;
-        patches.push((from_fourcc(b"DVID"), dvid), GFP_KERNEL)?;
-        for (tag, prop) in OPTIONAL_BOOTARGS.iter() {
-            if let Some(v) = node.property_read::<u32>(prop).optional() {
-                patches.push((from_fourcc(tag), v), GFP_KERNEL)?;
-            }
-        }
-        // PMCV and PMCB are bits 0 and 3 of the PMGR's pmc-pmgr word.
-        if let Some(v) = node.property_read::<u32>(c"apple,pmc-pmgr").optional() {
-            patches.push((from_fourcc(b"PMCV"), v & 1), GFP_KERNEL)?;
-            patches.push((from_fourcc(b"PMCB"), (v >> 3) & 1), GFP_KERNEL)?;
-        }
+        let patches = data.build_patches()?;
         data.patch_bootargs(&pmp_mmio, &patches, cfg.check_bootargs_uuid)?;
         // EP7 is a startup dependency on every T6041 PMP, and on the
         // retained, qualified PMP session among the T8132 boards.

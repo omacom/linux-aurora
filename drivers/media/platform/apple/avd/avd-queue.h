@@ -78,6 +78,7 @@ struct avd_backend_ops {
 	int  (*probe)(struct avd_dev *avd);	/* apertures, fw source, version */
 	int  (*boot)(struct avd_dev *avd);	/* power-up: fw present/loaded, link up, ready */
 	void (*shutdown)(struct avd_dev *avd);
+	void (*quiesce)(struct avd_dev *avd);	/* teardown outside queue_mutex */
 	unsigned int (*max_inflight)(struct avd_dev *avd);
 	int  (*session_start)(struct avd_ctx *ctx);	/* apple: cmd 0; open: may be NULL */
 	void (*session_stop)(struct avd_ctx *ctx);	/* apple: cmd 2 */

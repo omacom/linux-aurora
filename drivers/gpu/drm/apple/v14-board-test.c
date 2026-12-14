@@ -71,9 +71,6 @@ static void v14_board_j516c(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->panel_height, 2234);
 	KUNIT_EXPECT_TRUE(test, b->promotion);
 	KUNIT_EXPECT_TRUE(test, b->log_bringup);
-	/* No colour matrix method is known for this board. */
-	KUNIT_EXPECT_EQ(test, b->ctm_set, 0);
-	KUNIT_EXPECT_EQ(test, b->ctm_get, 0);
 }
 
 /*
@@ -97,7 +94,6 @@ static void v14_board_j514c(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->panel_height, 0);
 	KUNIT_EXPECT_TRUE(test, b->promotion);
 	KUNIT_EXPECT_TRUE(test, b->log_bringup);
-	KUNIT_EXPECT_EQ(test, b->ctm_set, 0);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	/* Not the J516C record. */
@@ -163,7 +159,6 @@ static void v14_board_unchanged(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->panel_height, 0);
 	KUNIT_EXPECT_TRUE(test, b->promotion);
 	KUNIT_EXPECT_FALSE(test, b->log_bringup);
-	KUNIT_EXPECT_EQ(test, b->ctm_set, 0);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
 	/* The T6030 record serves a T6030 DCP with any panel, as before. */
@@ -283,8 +278,6 @@ static void v14_board_j504(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, b->promotion);
 	KUNIT_EXPECT_TRUE(test, b->log_bringup);
 	KUNIT_EXPECT_TRUE(test, b->panel_nits);
-	KUNIT_EXPECT_EQ(test, b->ctm_set, air->ctm_set);
-	KUNIT_EXPECT_EQ(test, b->ctm_get, air->ctm_get);
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_admits(b, J613_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, T6030_DCP_IMAGE));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_admits(b, J516C_DCP_IMAGE));

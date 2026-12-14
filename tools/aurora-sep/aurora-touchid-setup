@@ -806,12 +806,14 @@ def factory(read):
         return {}, str(error)
 
 
-def carve(device, extractor, work=None):
+def carve(fd, extractor, work=None):
     """The calibration record the extractor carves from the container."""
     with tempfile.TemporaryDirectory(prefix='.extract-', dir=work) as tmp:
         output = Path(tmp) / 'calibration.bin'
-        done = subprocess.run([str(extractor), str(device), '--output', str(output)],
-                              capture_output=True, text=True)
+        # Keep the same verified ANS partition as the factory read. The device
+        # name can refer to a different disk by the time the extractor runs.
+        done = subprocess.run([str(extractor), f'/proc/self/fd/{fd}', '--output', str(output)],
+                              pass_fds=(fd,), capture_output=True, text=True)
         if done.returncode:
             reason = (done.stderr.strip().splitlines() or ['no output'])[-1]
             raise Refused(f'the extractor found no calibration ({reason})')
@@ -820,17 +822,17 @@ def carve(device, extractor, work=None):
         return output.read_bytes()
 
 
-def build(read, device, extractor, identity, names, work=None):
+def build(fd, extractor, identity, names, work=None):
     """The files this Mac's sensor loads, built from its own factory data."""
     calibration = Wanted('calibration', names[0])
     wanted = [calibration]
-    records, unreadable = factory(read)
+    records, unreadable = factory(lambda offset, length: os.pread(fd, length, offset))
     try:
         if any(name.startswith('FSC2-') for name in records):
             calibration.data, calibration.evidence = admit(records, identity, b'FSC2')
             calibration.source = 'resealed from the factory records'
         else:
-            source = carve(device, extractor, work)
+            source = carve(fd, extractor, work)
             try:
                 calibration.data = fscl_record(source)
             except Refused:
@@ -1007,7 +1009,7 @@ def boot_id():
         return None
 
 
-def setup(read, device, extractor, tree, firmware, state, run, *, check=False, trigger='user',
+def setup(fd, extractor, tree, firmware, state, run, *, check=False, trigger='user',
           search=None, sep_bio=Path('/dev/sep-bio'), devices=DIAG):
     """Set up (or, with `check`, only report) this Mac's Touch ID files."""
     result = {'tool': 'aurora-touchid-setup', 'version': 1,
@@ -1038,7 +1040,7 @@ def setup(read, device, extractor, tree, firmware, state, run, *, check=False, t
         fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         ours = installed_by_us(state) if state.is_dir() else set()
-        wanted = build(read, device, extractor, identity, names, None if check else state)
+        wanted = build(fd, extractor, identity, names, None if check else state)
         for item in wanted:
             target = firmware / item.name
             installed = read_installed(target)
@@ -1186,12 +1188,10 @@ def find_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
         device = dev_root / devname
         if not device.exists():
             continue
-        rdev = None
-        if 'MAJOR' in props and 'MINOR' in props:
-            try:
-                rdev = (int(props['MAJOR']), int(props['MINOR']))
-            except ValueError:
-                rdev = None
+        try:
+            rdev = (int(props['MAJOR']), int(props['MINOR']))
+        except (KeyError, ValueError) as error:
+            raise ValueError(f'no valid device number for {device}') from error
         return device, rdev
     raise ValueError(f'no {ISC_PARTITION_NAME} partition found below {ANS_DRIVER}')
 
@@ -1203,12 +1203,12 @@ def open_internal_isc(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
         st = os.fstat(fd)
         if not stat.S_ISBLK(st.st_mode):
             raise ValueError(f'{device} is not a block device')
-        if rdev is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
+        if (os.major(st.st_rdev), os.minor(st.st_rdev)) != rdev:
             raise ValueError(f'{device} changed device number before open')
     except Exception:
         os.close(fd)
         raise
-    return device, fd
+    return fd
 
 
 def main(argv=None):
@@ -1236,10 +1236,10 @@ def main(argv=None):
             log('the enclave refused the installed Touch ID file this boot; rebuilding it once')
     firmware, search = firmware_dirs()
     try:
-        device, fd = open_internal_isc()
+        fd = open_internal_isc()
         try:
-            result = setup(lambda offset, length: os.pread(fd, length, offset), device, EXTRACTOR,
-                           DT, firmware, STATE, RUN, check=args.check, trigger=trigger, search=search)
+            result = setup(fd, EXTRACTOR, DT, firmware, STATE, RUN, check=args.check,
+                           trigger=trigger, search=search)
         finally:
             os.close(fd)
     except (OSError, ValueError) as error:

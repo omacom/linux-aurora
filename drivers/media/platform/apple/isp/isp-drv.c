@@ -5,6 +5,7 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/capture_privacy.h>
 #include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -13,6 +14,7 @@
 #include <linux/of_device.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/of_platform.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -159,30 +161,62 @@ static int apple_isp_map_fw_mmio(struct apple_isp *isp)
 	return 0;
 }
 
-/* The IOVA range of memory-region @idx, from its last iommu-addresses entry. */
+/* A shared region can have several mappings. Keep the last one for this ISP. */
+static int isp_of_iova(struct device_node *isp, struct device_node *region,
+		       phys_addr_t *base, size_t *size)
+{
+	const __be32 *maps, *end, *first;
+	int len, ret = -ENODEV;
+
+	maps = of_get_property(region, "iommu-addresses", &len);
+	if (!maps)
+		return -ENODEV;
+	if (len <= 0 || len % sizeof(*maps))
+		return -EINVAL;
+
+	first = maps;
+	end = maps + len / sizeof(*maps);
+	while (maps < end) {
+		u32 phandle = be32_to_cpup(maps++);
+
+		/* Older loaders use zero for a device without a phandle. */
+		if (!phandle && (isp->phandle || maps != first + 1))
+			return -EINVAL;
+		if (phandle != isp->phandle) {
+			struct device_node *owner __free(device_node) =
+				of_find_node_by_phandle(phandle);
+			int cells;
+
+			if (!owner)
+				return -EINVAL;
+			cells = of_dma_region_cells(owner);
+			if (cells <= 0 || cells > end - maps)
+				return -EINVAL;
+			maps += cells;
+			continue;
+		}
+
+		maps = of_translate_dma_region_checked(isp, maps, end - maps, base, size);
+		if (!maps || !*size || *base > U64_MAX - *size)
+			return -EINVAL;
+		if (!phandle && maps != end)
+			return -EINVAL;
+		ret = 0;
+	}
+
+	return ret;
+}
+
 static int isp_of_region_iova_idx(struct device *dev, int idx,
 				  phys_addr_t *base, size_t *size)
 {
-	const __be32 *maps, *end;
-	int len;
-
 	struct device_node *np __free(device_node) =
 		of_parse_phandle(dev->of_node, "memory-region", idx);
+
 	if (!np)
 		return -ENODEV;
 
-	maps = of_get_property(np, "iommu-addresses", &len);
-	if (!maps || !len)
-		return -ENODEV;
-
-	end = maps + len / sizeof(__be32);
-
-	while (maps < end) {
-		maps++;
-		maps = of_translate_dma_region(dev->of_node, maps, base, size);
-	}
-
-	return 0;
+	return isp_of_iova(dev->of_node, np, base, size);
 }
 
 /* The IOVA range of a named memory-region. */
@@ -642,6 +676,33 @@ int apple_isp_program_dapf(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * The upper address bits select the DART window. The firmware identifies
+ * returned buffers by their low 32 bits, so keep the heap and all surfaces
+ * in that same window. Only whole pages above the heap are available.
+ */
+static int isp_iova_window(struct apple_isp *isp, u64 vm_size)
+{
+	const struct iommu_domain_geometry *geometry = &isp->domain->geometry;
+	u64 start = ALIGN_DOWN(isp->fw.heap_base, SZ_4G);
+	u64 page = 1ULL << isp->shift;
+	u64 end;
+
+	if (!vm_size || vm_size > SZ_4G || check_add_overflow(start, vm_size, &end))
+		return -EINVAL;
+	if (geometry->force_aperture &&
+	    (isp_fw_iova(isp, isp->fw.heap_base) < geometry->aperture_start ||
+	     isp_fw_iova(isp, end - 1) > geometry->aperture_end))
+		return -EINVAL;
+
+	end = ALIGN_DOWN(end, page);
+	if (isp->fw.heap_top >= end || end - isp->fw.heap_top < page)
+		return -EINVAL;
+
+	isp->iova_size = end - isp->fw.heap_top;
+	return 0;
+}
+
 static int apple_isp_init_iommu(struct apple_isp *isp)
 {
 	struct device *dev = isp->dev;
@@ -654,13 +715,15 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 	if (!isp->domain)
 		return of_property_present(dev->of_node, "iommus") ?
 		       -EPROBE_DEFER : -ENODEV;
+	if (!isp->domain->pgsize_bitmap)
+		return -EINVAL;
 	isp->shift = __ffs(isp->domain->pgsize_bitmap);
 	isp->fw_iova_mask = isp->hw->fw_iova_mask ?: U64_MAX;
 
 	err = isp_of_region_iova(dev, "heap", &heap_base, &heap_size);
 	if (err) {
 		dev_err(dev, "No valid iommu-addresses found for heap\n");
-		return -ENODEV;
+		return err;
 	}
 
 	isp->fw.heap_base = heap_base;
@@ -686,9 +749,11 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 		}
 	} else if (err != -ENOENT) {
 		dev_err(dev, "No valid iommu-addresses found for data\n");
-		return -ENODEV;
+		return err;
 	}
 
+	if (of_property_count_u64_elems(dev->of_node, "apple,dart-vm-size") != 1)
+		return dev_err_probe(dev, -EINVAL, "expected one apple,dart-vm-size value\n");
 	err = of_property_read_u64(dev->of_node, "apple,dart-vm-size",
 				   &vm_size);
 	if (err) {
@@ -696,8 +761,10 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 		return err;
 	}
 
-	// FIXME: refactor this, maybe use regular iova stuff?
-	isp->iova_size = vm_size - (heap_base & 0xffffffff);
+	err = isp_iova_window(isp, vm_size);
+	if (err)
+		return dev_err_probe(dev, err, "invalid ISP heap or DART window\n");
+
 	mt_init_flags(&isp->iovas, MT_FLAGS_ALLOC_RANGE);
 
 	err = apple_isp_map_fw_mmio(isp);
@@ -977,9 +1044,9 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 /*
  * The node of the DCP presenting the software camera indicator
- * (apple,camera-indicator). A working provider requires a confirmed present
- * before streaming. Look up the device at stream start so a DCP that binds
- * after the ISP can still provide the indicator.
+ * (apple,camera-indicator). A board that provides this property requires a
+ * confirmed present before streaming. The DCP device is looked up when a
+ * stream starts, since it may probe after the ISP.
  */
 static struct device_node *apple_isp_indicator_node(struct device *dev)
 {
@@ -1009,6 +1076,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 	isp->hw = of_device_get_match_data(dev);
 	isp->capture_indicator_required =
 		of_property_present(dev->of_node, "apple,camera-indicator");
+	isp->camera_light = of_property_read_bool(dev->of_node, "apple,camera-privacy-led");
 	isp->dcp_np = apple_isp_indicator_node(dev);
 	platform_set_drvdata(pdev, isp);
 	dev_set_drvdata(dev, isp);
@@ -1234,7 +1302,7 @@ destroy_wq:
 detach_genpd:
 	apple_isp_detach_genpd(isp);
 free_isp:
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	kfree(isp->sensor_configs);
 	/* Nothing else can reach it before the video device is registered. */
@@ -1264,7 +1332,7 @@ static void apple_isp_remove(struct platform_device *pdev)
 	apple_isp_free_iommu(isp);
 	destroy_workqueue(isp->wq);
 	apple_isp_detach_genpd(isp);
-	put_device(isp->dcp);
+	capture_privacy_release(isp->privacy);
 	of_node_put(isp->dcp_np);
 	/* Freed now, or when the last open file is closed. */
 	v4l2_device_put(&isp->v4l2_dev);
@@ -1593,6 +1661,7 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.fw_restart = true,
 	.fw_idle_ms = 5000,
 	.meta_exposure = true,
+	.fps60 = true,
 };
 
 /*
@@ -2037,12 +2106,50 @@ static ssize_t capture_active_show(struct device *dev, struct device_attribute *
 }
 static DEVICE_ATTR_RO(capture_active);
 
+static ssize_t distortion_data_read(struct file *filp, struct kobject *kobj,
+				    const struct bin_attribute *attr, char *buf,
+				    loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct apple_isp *isp = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	if (!isp)
+		return -ENODATA;
+
+	mutex_lock(&isp->video_lock);
+	if (!isp->distortion_data)
+		ret = -ENODATA;
+	else
+		ret = memory_read_from_buffer(buf, count, &off,
+					      isp->distortion_data,
+					      ISP_DISTORTION_DATA_SIZE);
+	mutex_unlock(&isp->video_lock);
+
+	return ret;
+}
+static BIN_ATTR_RO(distortion_data, ISP_DISTORTION_DATA_SIZE);
+
 static struct attribute *apple_isp_attrs[] = {
 	&dev_attr_capture_active.attr,
 	&dev_attr_sensor.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(apple_isp);
+
+static const struct bin_attribute *const apple_isp_bin_attrs[] = {
+	&bin_attr_distortion_data,
+	NULL,
+};
+
+static const struct attribute_group apple_isp_group = {
+	.attrs = apple_isp_attrs,
+	.bin_attrs = apple_isp_bin_attrs,
+};
+
+static const struct attribute_group *apple_isp_groups[] = {
+	&apple_isp_group,
+	NULL,
+};
 
 static struct platform_driver apple_isp_driver = {
 	.driver	= {

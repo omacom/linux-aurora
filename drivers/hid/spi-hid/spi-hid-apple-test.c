@@ -412,6 +412,7 @@ struct spihid_test_ops {
 	size_t log_len;
 	bool boot;		/* enable_irq() delivers the boot message */
 	int irq_enabled;
+	int power_error;
 	bool hid_at_irq_off;	/* a HID device still existed at disable_irq() */
 	int power_at_irq_off;
 };
@@ -426,8 +427,10 @@ static void spihid_test_log(struct spihid_test_ops *t, const char *what)
 
 static int spihid_test_power_on(struct spihid_apple_ops *ops)
 {
-	spihid_test_log(to_spihid_test_ops(ops), "on");
-	return 0;
+	struct spihid_test_ops *t = to_spihid_test_ops(ops);
+
+	spihid_test_log(t, "on");
+	return t->power_error;
 }
 
 static int spihid_test_power_off(struct spihid_apple_ops *ops)
@@ -485,7 +488,7 @@ static struct spihid_test_ops *spihid_test_ops_init(struct kunit *test,
  * enabled the IRQ must have stopped the handler and powered the controller
  * off by the time it returns.
  */
-static void spihid_test_probe_fails(struct kunit *test, bool boot)
+static void spihid_test_probe_fails(struct kunit *test, bool boot, int expected)
 {
 	struct spihid_test *ctx = test->priv;
 	struct spihid_apple *orig = ctx->spihid;
@@ -500,7 +503,7 @@ static void spihid_test_probe_fails(struct kunit *test, bool boot)
 
 	ret = spihid_apple_core_probe(spi, &t->ops);
 
-	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, ret, expected);
 	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on irq-off off ");
 	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
 	KUNIT_EXPECT_EQ(test, t->power_at_irq_off, SPIHID_PWR_OFF);
@@ -513,14 +516,53 @@ static void spihid_test_probe_fails(struct kunit *test, bool boot)
 /* No boot message: probe gives up waiting for the device to boot. */
 static void spihid_test_probe_boot_timeout(struct kunit *test)
 {
-	spihid_test_probe_fails(test, false);
+	spihid_test_probe_fails(test, false, -ENODEV);
 }
 
 /* Booted, but the device information never comes. */
 static void spihid_test_probe_info_timeout(struct kunit *test)
 {
-	spihid_test_probe_fails(test, true);
+	spihid_test_probe_fails(test, true, -ENODEV);
 }
+
+static void spihid_test_probe_info_error(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+
+	ctx->spi_error = -EIO;
+	spihid_test_probe_fails(test, true, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->writes, 1);
+}
+
+#ifdef CONFIG_PM_SLEEP
+static void spihid_test_reset_failure(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spi_device *spi = spihid->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+
+	spihid->ops = &t->ops;
+	spi_set_drvdata(spi, spihid);
+	spihid_set_power(spihid, SPIHID_PWR_OFF);
+	t->power_error = -EIO;
+	t->boot = true;
+
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_resume(&spi->dev), -EIO);
+	KUNIT_EXPECT_EQ(test, atomic_read(&spihid->power), SPIHID_PWR_OFF);
+	KUNIT_EXPECT_STREQ(test, t->log, "on off ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+
+	/* Another sleep must not disable the IRQ a second time. */
+	t->power_error = 0;
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_suspend(&spi->dev), 0);
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_resume(&spi->dev), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&spihid->power), SPIHID_PWR_ON);
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 1);
+	spihid_apple_core_remove(spi);
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+}
+#endif
 
 /* Remove stops the IRQ, and with it report delivery, before the HID devices go. */
 static void spihid_test_remove_irq_first(struct kunit *test)
@@ -531,6 +573,7 @@ static void spihid_test_remove_irq_first(struct kunit *test)
 
 	spihid->ops = &t->ops;
 	spi_set_drvdata(spihid->spidev, spihid);
+	spihid->irq_enabled = true;
 	spihid->kbd.hid = hid_allocate_device();
 	KUNIT_ASSERT_FALSE(test, IS_ERR(spihid->kbd.hid));
 	spihid->tp.hid = hid_allocate_device();
@@ -763,6 +806,10 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_mngt_report_desc),
 	KUNIT_CASE(spihid_test_probe_boot_timeout),
 	KUNIT_CASE(spihid_test_probe_info_timeout),
+	KUNIT_CASE(spihid_test_probe_info_error),
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_CASE(spihid_test_reset_failure),
+#endif
 	KUNIT_CASE(spihid_test_remove_irq_first),
 	KUNIT_CASE(spihid_test_device_info_strings),
 	KUNIT_CASE(spihid_test_short_continuation),

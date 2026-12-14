@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-obj-$(CONFIG_ARCH_APPLE) += capture-privacy.o
 obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o

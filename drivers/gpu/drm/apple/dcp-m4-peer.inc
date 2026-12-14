@@ -599,7 +599,7 @@ static int dcp_m4_peer_sync_swap_ids(struct dcp_m4_runtime *r, struct dcp_m4_run
 }
 
 static int dcp_m4_peer_modeset(struct dcp_m4_runtime *r, struct dcp_m4_runtime *peer_r,
-			       const struct dcp_m4_peer_insert_video_req *video,
+			       const struct dcp_peer_insert_video_req *video,
 			       bool firmware_requires_merge)
 {
 	struct iomfb_m4 *dcp = r->dcp, *peer = peer_r->dcp;
@@ -727,10 +727,10 @@ static int dcp_m4_peer_install_video(struct dcp_m4_runtime *r, struct dcp_m4_run
 				     u32 timing, u32 color, u32 width, u32 height)
 {
 	struct iomfb_m4 *dcp = r->dcp, *peer = peer_r->dcp;
-	struct dcp_m4_peer_get_video_req req = {};
-	struct dcp_m4_peer_get_video_resp resp = {};
-	struct dcp_m4_peer_insert_video_req insert = {};
-	struct dcp_m4_peer_insert_video_resp inserted = {};
+	struct dcp_peer_get_video_req req = {};
+	struct dcp_peer_get_video_resp resp = {};
+	struct dcp_peer_insert_video_req insert = {};
+	struct dcp_peer_insert_video_resp inserted = {};
 	__le32 enabled = cpu_to_le32(1);
 	u32 tile_w, tile_h;
 	int ret;
@@ -755,7 +755,7 @@ static int dcp_m4_peer_install_video(struct dcp_m4_runtime *r, struct dcp_m4_run
 		return ret;
 
 	insert.video = resp.video;
-	dcp_m4_peer_split_timing(insert.video.timing);
+	dcp_peer_split_timing(insert.video.timing);
 	insert.timing_id = cpu_to_le32(timing + 10000);
 	insert.color_id = cpu_to_le32(color + 10000);
 	tile_w = get_unaligned_le32(insert.video.timing + 8);

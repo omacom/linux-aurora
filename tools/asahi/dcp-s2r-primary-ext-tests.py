@@ -52,8 +52,8 @@ MUTATIONS = {
     ),
     # Register S2R PM notifier before fixed_phy/Type-C routes are probed.
     "early-pm-register": (
-        "\tret = dcp_s2r_pm_register(dcp);\n\tif (ret)\n\t\treturn ret;\n\n\t/*\n\t * The manual T6030",
-        "\t/*\n\t * The manual T6030",
+        "\tret = dcp_s2r_pm_register(dcp);\n\tif (ret)\n\t\treturn ret;\n\n\tif (!dcp_ext_idle_capable(dcp)) {",
+        "\tif (!dcp_ext_idle_capable(dcp)) {",
     ),
 }
 

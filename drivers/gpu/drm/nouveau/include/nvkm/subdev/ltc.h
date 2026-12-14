@@ -18,6 +18,7 @@ struct nvkm_ltc {
 	u32 num_tags;
 	u32 tag_base;
 	struct nvkm_memory *tag_ram;
+	bool cbc_ready;
 
 	int zbc_color_min;
 	int zbc_color_max;
@@ -29,6 +30,7 @@ struct nvkm_ltc {
 };
 
 void nvkm_ltc_tags_clear(struct nvkm_device *, u32 first, u32 count);
+int gp100_ltc_init_cbc(struct nvkm_ltc *ltc);
 
 int nvkm_ltc_zbc_color_get(struct nvkm_ltc *, int index, const u32[4]);
 int nvkm_ltc_zbc_depth_get(struct nvkm_ltc *, int index, const u32);

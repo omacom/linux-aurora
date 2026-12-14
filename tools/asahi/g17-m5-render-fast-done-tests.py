@@ -120,7 +120,8 @@ def build_harness(mutation=None):
         'note_m5_submission_history_locked(geometry, 2)',
         'self.m5_outer = None;',
         'self.render = None;',
-        'self.port.notify(super::render_doorbell_message(m5, priority))',
+        'let message = super::render_doorbell_message(m5, priority);',
+        'self.port.notify(message)',
     )
 
     fast_render_guards_ok = (

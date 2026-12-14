@@ -61,6 +61,7 @@ struct ring { bool enabled; };
 struct pci_dev;
 struct device { struct pci_dev *pci; };
 struct pci_dev {
+	bool state_saved;
 	int irq;
 	struct device dev;
 	void *data;
@@ -109,6 +110,7 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) 
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int locked_resets;
+static bool rfkill_on_reset_failure;
 static int bcm4377_pci_reset(struct bcm4377_data *b)
 {
 	reset_count++;
@@ -118,8 +120,11 @@ static int bcm4377_pci_reset(struct bcm4377_data *b)
 		pthread_barrier_wait(&active_started);
 		pthread_barrier_wait(&active_release);
 	}
-	if (reset_error)
+	if (reset_error) {
+		if (rfkill_on_reset_failure)
+			b->hdev->flags |= HCI_RFKILLED;
 		return reset_error;
+	}
 	b->needs_reset = false;
 	return 0;
 }
@@ -136,7 +141,7 @@ static int queue_work(void *wq,struct work_struct *w) { w->queued=1;queued_count
 typedef uint64_t u64;
 #define spin_lock_irqsave(l,f) do { (f)=0;pthread_mutex_lock(l); } while(0)
 #define spin_unlock_irqrestore(l,f) do { (void)(f);pthread_mutex_unlock(l); } while(0)
-static bool req_locked,board_j493=true,allocation_error;
+static bool req_locked, allocation_error;
 static int submit_error,suspend_error,resume_error,recovery_error,quiesces,unregistered,timer_fences;
 static bool old_timeout_at_fence,producer_pause;
 static pthread_barrier_t producer_captured,producer_release;
@@ -161,7 +166,6 @@ static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool f
 	assert(b == active && why && failure);
 	rebind_count++;
 }
-static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}
 static void *kmalloc(size_t n,int flags) {return allocation_error?NULL:malloc(n);}
 static void kfree(void *p) {free(p);}
 #define bt_dev_warn(...) ((void)0)
@@ -231,11 +235,21 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
 static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
-static int wake_irq_error;
+static int wake_irq_error, pci_save_error;
+static unsigned int wake_irq_disarms;
 static unsigned int wake_irq_calls, pci_save_calls;
-static void pci_save_state(struct pci_dev *p) { pci_save_calls++; }
+static int pci_save_state(struct pci_dev *p)
+{
+	pci_save_calls++;
+	/* PCI marks the state saved before saving extended capabilities. */
+	p->state_saved = true;
+	return pci_save_error;
+}
 static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
-static void disable_irq_wake(int irq) {}
+static void disable_irq_wake(int irq)
+{
+	wake_irq_disarms++;
+}
 /* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
 static u32 rom_stage, rom_rti;
 static u16 pci_command = PCI_COMMAND_MEMORY;

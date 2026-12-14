@@ -113,6 +113,8 @@
 &aop_audio {
 	apple,chassis-name = "J715";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	/*
 	 * The low-power microphone ring: the stream of the ADT's
 	 * lp-mic-io-buffer-device (dart-aop mapper-admac-base-ns, shared

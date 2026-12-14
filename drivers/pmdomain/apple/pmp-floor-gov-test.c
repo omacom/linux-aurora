@@ -264,6 +264,27 @@ static void floor_tables_duplicate_pacc1(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l.clients, 9U);
 }
 
+static void floor_cpu_ps_mask(struct kunit *test)
+{
+	static unsigned char dev[16 * PMP_FLOOR_REC_SIZE];
+	unsigned long long ps_group;
+
+	memset(dev, 0, sizeof(dev));
+	memcpy(dev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5);
+	memcpy(dev + 11 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC0", 5);
+	memcpy(dev + 12 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	memcpy(dev + 13 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "AGX", 3);
+
+	ps_group = BIT_ULL(10) | BIT_ULL(11) | BIT_ULL(12) | BIT_ULL(13);
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev), ps_group),
+			BIT_ULL(10) | BIT_ULL(11) | BIT_ULL(12));
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(11) | BIT_ULL(12)),
+			BIT_ULL(11) | BIT_ULL(12));
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev), 0), 0ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(NULL, 0, ps_group), 0ULL);
+	KUNIT_EXPECT_EQ(test, pmp_floor_cpu_ps_mask(dev, sizeof(dev) - 1, ps_group), 0ULL);
+}
+
 static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_levels),
 	KUNIT_CASE(floor_shared_release),
@@ -275,6 +296,7 @@ static struct kunit_case pmp_floor_cases[] = {
 	KUNIT_CASE(floor_busy_large_counters),
 	KUNIT_CASE(floor_backwards_time_no_underflow),
 	KUNIT_CASE(floor_tables_duplicate_pacc1),
+	KUNIT_CASE(floor_cpu_ps_mask),
 	{}
 };
 

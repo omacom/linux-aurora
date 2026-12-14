@@ -31,8 +31,12 @@ def fixture():
     methods = '\n'.join(item(source, sig) for sig in [
         'fn witness_stamp(', 'pub(crate) fn release_owner(', 'pub(crate) fn reusable(',
         'pub(crate) fn recycle_quarantined_idle(', 'pub(crate) fn recycle_killed(',
+        'pub(crate) fn note_kill_sighting(', 'pub(crate) fn idle_for_context(',
         'fn recycle_settled(', 'fn release_witnessed_inner(', 'pub(crate) fn note_pending_failed(',
         'fn clear_owner(', 'pub(crate) fn share_idle(', 'pub(crate) fn shareable(', 'pub(crate) fn can_rearm(', 'pub(crate) fn recycled_pending('])
+    helpers = '\n'.join(item(source, sig) for sig in ['fn stamp_owed(', 'fn killed_pool_settled('])
+    context_source = (ROOT / 'context.rs').read_text()
+    helpers += '\n' + item(context_source, 'fn restarted_after(') + '\n' + item(context_source, 'fn restarted_since(')
     exit_source = (ROOT / 'queue/compute/exit.rs').read_text()
     methods += '\n' + (item(exit_source, 'pub(crate) fn settle_exit(').replace('super::Previous', 'Previous')
                         .replace('crate::g17::qos::Owner', 'qos::Owner').replace('super::retirement::', 'retirement::'))
@@ -44,7 +48,7 @@ def fixture():
     proof += '\n' + item(retirement, 'pub(crate) fn unexecuted(')
     return r'''
 #![allow(dead_code)]
-use std::sync::{Arc, atomic::{AtomicI32, AtomicUsize, AtomicU32, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, AtomicU32, Ordering}};
 type Error = i32;
 type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
@@ -64,13 +68,18 @@ struct KVec<T>(Vec<T>);
 impl<T> KVec<T> { fn push(&mut self, value: T, _: Gfp) -> Result { self.0.push(value); Ok(()) } }
 impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
 impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
-struct Context { id: u64, live: Arc<AtomicUsize>, killed: AtomicU32 }
+struct Context { id: u64, live: Arc<AtomicUsize>, killed: AtomicU32, kill_ack: AtomicBool, kill_seen: AtomicU64 }
 impl Context {
     fn note_compute_binding(&self, _: bool) {}
     fn retain_firmware_pages(&self) {}
+    fn kill_acknowledged(&self) -> bool { self.kill_ack.load(Ordering::Acquire) }
+    fn restarted_since_kill(&self, killed: bool, generation: u64) -> bool {
+        restarted_since(&self.kill_seen, killed, generation)
+    }
     fn new(id: u64, live: &Arc<AtomicUsize>) -> Arc<Self> {
         live.fetch_add(1, Ordering::SeqCst);
-        Arc::new(Self { id, live: live.clone(), killed: AtomicU32::new(1) })
+        Arc::new(Self { id, live: live.clone(), killed: AtomicU32::new(1),
+            kill_ack: AtomicBool::new(true), kill_seen: AtomicU64::new(u64::MAX) })
     }
 }
 impl Drop for Context { fn drop(&mut self) { self.live.fetch_sub(1, Ordering::SeqCst); } }
@@ -82,7 +91,10 @@ struct Binding { context: Arc<Context> }
 }
 #[derive(Clone, Copy)] struct Cursors { count: u32, producer: u32, consumer: u32 }
 ''' + proof + r'''
-mod retirement { pub(crate) use super::{quarantined_retired, stamp_newer, unexecuted}; }
+mod retirement { pub(crate) use super::{quarantined_retired, stamp_covers, stamp_newer, unexecuted}; }
+''' + helpers + r'''
+struct Pool { settled: bool }
+impl Pool { fn counters_settled(&self) -> bool { self.settled } }
 // These queues are G17P's (m5 false); the M5 branches compile but do not run.
 struct Graph { cursors: Cursors, stamp: u32, fail: bool, resets: usize, owner: u64, m5: bool }
 impl Graph {
@@ -140,10 +152,12 @@ struct Queue {
     configuration: Option<()>, retained_owner: Option<()>, timed_out_at: u64,
     m5_install: Option<()>, published_config: Option<()>, outer_started: u32, ordinal: u64,
     channel_error: bool, heavy_run: u8, pending_failed: KVec<(u64, CompletionFence)>,
+    pool: Pool, newest_kick: Option<u64>, stores_due_val: Option<bool>,
 }
 impl Queue {
     // No context of these cases has a kill pending (`Queue::kill_unfinished`).
     fn kill_unfinished(&self) -> bool { false }
+    fn stores_due(&self) -> Option<bool> { self.stores_due_val }
     fn valid_ticket(&self, _: &Active, _: &Ticket) -> Result { Ok(()) }
     fn qos_owner(&self) -> u64 { 1 }
     fn context(&self) -> Option<&Arc<Context>> { self.binding.as_ref().map(|binding| &binding.context) }
@@ -171,6 +185,7 @@ fn idle(live: &Arc<AtomicUsize>) -> Queue {
         fault_stamp: None, config_cache: None, source_hint: ReaderHint { possible: false }, source_readers: AtomicU32::new(0), claims: 0,
         configuration: None, retained_owner: None, timed_out_at: 0, heavy_run: 0, pending_failed: KVec(vec![]),
         m5_install: None, published_config: None, outer_started: 0, ordinal: 0,
+        pool: Pool { settled: true }, newest_kick: None, stores_due_val: Some(true),
     }
 }
 fn fault(live: &Arc<AtomicUsize>) -> Queue {
@@ -272,11 +287,50 @@ fn main() {
         assert_eq!(queue.active.len, 1);
         queue.settle_exit(true, &mut |_| Ok(()), &mut |_| Ok(())).unwrap();
         assert!(queue.previous.is_none());
-        assert!(queue.recycle_killed().unwrap());
+        assert!(queue.recycle_killed(4, true).unwrap());
         assert_eq!(queue.graph.resets, 1);
         assert!(!queue.reusable());
         queue.pool_phase = PoolPhase::Vacant;
         assert!(queue.reusable());
+        drop(queue);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+    // Neo killed queue with owed stamps or unsettled pool counters stays held (not recycled,
+    // not idle for scheduler teardown) until either those drain or a post-kill restart completes.
+    {
+        let mut queue = fault(&live);
+        queue.newest_kick = Some(9); // stamp is 7 << 8, so kick 9 is owed
+        queue.pool.settled = false;
+        queue.release_owner().unwrap();
+        queue.exit = Some(Exit { phase: Phase::Acknowledged });
+        queue.settle_exit(true, &mut |_| Ok(()), &mut |_| Ok(())).unwrap();
+        let ctx = queue.context().unwrap().clone();
+        assert!(!queue.idle_for_context(&ctx));
+        // Same generation as first sighting: held.
+        assert!(!queue.recycle_killed(10, true).unwrap());
+        assert!(!queue.needs_fresh_backing);
+        assert!(queue.exit.is_some());
+        // Restart still in progress: held.
+        assert!(!queue.recycle_killed(11, false).unwrap());
+        // Post-kill restart completed: now recycled.
+        assert!(queue.recycle_killed(11, true).unwrap());
+        assert!(queue.needs_fresh_backing);
+        assert!(queue.idle_for_context(&ctx));
+        drop(ctx);
+        drop(queue);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+    // Same when the kill is sighted at restart entry (`note_kill_sighting`) before recycle_killed.
+    {
+        let mut queue = fault(&live);
+        queue.newest_kick = Some(9);
+        queue.pool.settled = false;
+        queue.release_owner().unwrap();
+        queue.exit = Some(Exit { phase: Phase::Acknowledged });
+        queue.settle_exit(true, &mut |_| Ok(()), &mut |_| Ok(())).unwrap();
+        queue.note_kill_sighting(25);
+        assert!(!queue.recycle_killed(26, false).unwrap());
+        assert!(queue.recycle_killed(26, true).unwrap());
         drop(queue);
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }
@@ -359,7 +413,8 @@ def main():
                 ('owner-keeps-failures', source.replace('        self.pending_failed.clear();\n        if stamp', '        if stamp'), False),
                 ('missing-reclaim-wake', source.replace('self.queue_events();', ''), False),
                 ('share-before-retirement', mutate(r'(&&\s*self\.owner\.is_some\(\))\s*&&\s*self\.retirement_ready', r'\1'), False),
-                ('share-during-kill', mutate(r'&&\s*self\.exit\.is_none\(\)\s*(?=&&\s*self\.active\.len)', ''), False)]
+                ('share-during-kill', mutate(r'&&\s*self\.exit\.is_none\(\)\s*(?=&&\s*self\.active\.len)', ''), False),
+                ('killed-pool-unheld', source.replace('if !killed_pool_settled(', 'if false && !killed_pool_settled('), False)]
     with tempfile.TemporaryDirectory(prefix='g17-capacity-') as tmp:
         for name, rust, passes in controls:
             assert passes or rust != source, f'vacuous control: {name}'

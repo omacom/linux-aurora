@@ -20,6 +20,8 @@ PROFILE = (ROOT / "drivers/soc/apple/profile.rs").read_text()
 SEP_DART = "/soc/iommu@29cac0000"
 SEP = "/soc/sep@29e400000"
 BUS = "/soc/spi@289108000"
+SPI4 = "/soc/spi@289110000"
+CLKREF = "/clock-ref"
 SENSOR = BUS + "/fingerprint@0"
 PINCTRL_NUB = "/soc/pinctrl@3641f0000"
 PINCTRL_AP = "/soc/pinctrl@347100000"
@@ -114,6 +116,10 @@ class T6030SepTest(unittest.TestCase):
         self.assertEqual(self.cells(dtb, SEP, "iommus"), [dart, 0])
         self.assertEqual(self.cells(dtb, BUS, "reg"), [0x2, 0x89108000, 0, 0x4000])
         self.assertEqual(self.irqs(dtb, BUS), [876])
+        clkref = int(self.prop(dtb, CLKREF, "phandle")[0], 16)
+        self.assertEqual(self.prop(dtb, CLKREF, "clock-frequency", "u"), ["24000000"])
+        self.assertEqual(self.cells(dtb, BUS, "clocks"), [clkref])
+        self.assertEqual(self.cells(dtb, SPI4, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SENSOR, "reg"), [0])
 
     def test_j516s_describes_sep_and_sensor(self):

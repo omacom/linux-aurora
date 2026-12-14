@@ -100,7 +100,13 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | if gpu.cfg.gpu_generation >= 15 {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
-                | crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
+        } else {
+            0
+        }
+        // Same predicate as render admission (command.rs), so T6031 does not advertise
+        // mesh shaders until it has a measured bound.
+        | if gpu.cfg.supports_mesh_output() {
+            crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
         } else {
             0
         }

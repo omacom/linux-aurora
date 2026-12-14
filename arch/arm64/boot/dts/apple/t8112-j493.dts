@@ -62,6 +62,8 @@
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,camera-indicator-surface = <3>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j493", "apple,panel";
@@ -243,6 +245,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J493";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -346,6 +350,8 @@
 
 &isp {
 	apple,platform-id = <6>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {

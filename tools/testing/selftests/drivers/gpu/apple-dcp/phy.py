@@ -29,6 +29,8 @@ def parking(root):
     parts = source_defines(atc)
     t8122 = (root / 'drivers/phy/apple/atc-t8122-dp.h').read_text()
     parts += source_defines(t8122)
+    tunnel = (root / 'drivers/phy/apple/atc-tunnel.h').read_text()
+    parts += source_defines(tunnel)
     for name in ('atcphy_generation', 'atcphy_lane_mode', 'atcphy_pipehandler_state', 'atcphy_mode',
                  'atcphy_dp_link_rate'):
         parts.append(block(atc, 'enum ' + name + ' {') + ';')
@@ -61,6 +63,7 @@ struct apple_atcphy {
     bool usb3_port_off, park_owed;
     bool t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround;
     bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    bool tunnel_stop_pending;
     u32 tunnel_saved_regs[12];
     unsigned char tunnel_dpin_rate[2];
     /* T8132 idle runtime PM; these PHYs never power down while idle. */
@@ -1968,6 +1971,7 @@ struct apple_atcphy {
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
     bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    bool tunnel_stop_pending;
     u32 tunnel_saved_regs[12];
     unsigned char tunnel_dpin_rate[2];
     int dp_link_rate;
@@ -2385,6 +2389,7 @@ struct apple_atcphy {
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
     bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    bool tunnel_stop_pending;
     u32 tunnel_saved_regs[12];
     unsigned char tunnel_dpin_rate[2];
     unsigned int tunnel_rate, tunnel_users;
@@ -2723,6 +2728,7 @@ struct apple_atcphy {
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
     bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    bool tunnel_stop_pending;
     u32 tunnel_saved_regs[12];
     unsigned char tunnel_dpin_rate[2];
     int dp_link_rate;

@@ -245,3 +245,34 @@ The ledger uses only ``core`` and can be tested directly from a source checkout:
 
 Tests cover conversion, missing/reset timestamps, saturation, overlapping stages,
 client isolation, out-of-order completions and simultaneous queues sharing a file.
+
+Tracing GPU memory refusals
+---------------------------
+
+The device's ``gpu_memory`` file counts refused reservations and charge
+transfers in ``refused``. To identify the failing check during a short burst,
+record the ``aurora_gpu:aurora_gpu_memory_refused`` trace event::
+
+    trace-cmd record -e aurora_gpu:aurora_gpu_memory_refused
+
+Run the workload separately, stop recording with Ctrl-C and inspect the
+events with ``trace-cmd report``. This records refusals across the device.
+Each event describes one increment of ``refused``. The trace records the
+values used in the failed comparison, even if the caller has already
+released other buffers by the next sysfs or fdinfo sample.
+
+* ``op`` identifies a reservation or a transfer to another client's account.
+  A transfer checks only the destination client. Device usage stays unchanged.
+* ``scope`` is one DRM file (``client``) or the entire GPU (``device``).
+  ``budget`` is all committed memory or the subset that idle reclaim cannot
+  release (``unreclaimable``).
+* ``bytes`` is the request size. Add it to the observed counter ``used`` and
+  the device's separate ``kernel`` charge (zero for client checks) to compare
+  against ``limit``. All four fields are in bytes. ``overflow=1`` means that
+  ``used + bytes`` overflowed the counter, even if the limit was disabled.
+
+Correlate the event with the operation's timestamp, task and return value.
+An optional allocation can fail without failing the ioctl. The held-memory
+eviction threshold, page allocation failures and GPU address space exhaustion
+do not emit this event. When comparing fdinfo snapshots, group descriptors
+by ``drm-client-id`` to count a shared file once.

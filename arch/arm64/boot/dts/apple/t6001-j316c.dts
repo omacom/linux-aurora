@@ -32,6 +32,14 @@
 };
 
 /*
+ * The 16-inch MacBook Pro M1 Max (J316c) natively supports macOS High Power
+ * mode via the SMC thermalmonitord zETM record; gate it strictly to J316c.
+ */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
  * The J314s/J316s lines, read from those machines' platform device trees
  * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
  * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready
@@ -87,6 +95,8 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 /* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */

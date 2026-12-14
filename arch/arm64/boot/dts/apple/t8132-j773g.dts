@@ -249,22 +249,97 @@
 
 /*
  * ADT /arm-io/dp2hdmi-gpio0: hdmi_hpd on AOP GPIO 41, hdmi_pwr_en on SMC
- * gP0f and dp2hdmi_pwr_en on SMC gP1a (the J575c's rails). No Type-C route:
- * dcpext0 drives only this port.
+ * gP0f and dp2hdmi_pwr_en on SMC gP1a (the J575c's rails). Also wire
+ * dcpext0 (UFP endpoint 1, port 0, selector 2) to the three rear Type-C
+ * crossbars as a hybrid pipe alongside dcpext1 so a single rear Thunderbolt
+ * port can carry two independent DP tunnels when HDMI is idle.
  */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+
+	pmp_report_dispext1: report@11 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-dispext1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu>;
+		apple,always-on;
+	};
+};
+
 &dcpext0 {
+	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,display-power = <&dcp_power>;
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,connector-type = "HDMI-A";
 	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
 	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
-	phys = <&lpdptx_phy>;
-	phy-names = "dp-phy";
+	phys = <&lpdptx_phy>,
+	       <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
+		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
+		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
+		       <&atc3_dpxbar 0>, <&atc3_dpxbar 1>, <&atc3_dpxbar 2>;
+	mux-control-names = "typec0", "typec1",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2", "typec2-dpin0", "typec2-dpin1";
 	/* the crossbar's output 4 (ADT dptx-phy dp-switch-dfp-endpoint) */
 	apple,dptx-phy = <4>;
+	apple,typec-mux-indices = <2 2 2>;
+	apple,typec-dptx-phys = <0 1 3>;
 	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
 	memory-region-names = "text", "data", "heap";
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec3: endpoint {
+					remote-endpoint = <&typec3_dcpext0>;
+				};
+			};
+		};
+	};
 };
 
 &ps_dispext1_sys {
@@ -305,6 +380,7 @@
  * validating the live handoff. The display gate then enables its chain.
  */
 &dcpext1 {
+	apple,pmp-report = <&pmp_report_dispext1>;
 	apple,display-power = <&dcp_power>;
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
@@ -438,13 +514,31 @@
 	status = "okay";
 };
 
+/*
+ * Back Middle and Back Right's port controllers are told the system's power state around a
+ * firmware-driven suspend (SSPS S3 before it, S0 after), as the port controllers are on the
+ * boards of every other SoC family. Back Left's is left out until a row covers it.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
 &typec0 {
 	label = "USB-C Back Middle";
 
 	ports {
 		port@3 {
 			reg = <3>;
-			typec0_dcpext1: endpoint {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec0_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+
+			typec0_dcpext1: endpoint@1 {
+				reg = <1>;
 				remote-endpoint = <&dcpext1_typec0>;
 			};
 		};
@@ -457,7 +551,16 @@
 	ports {
 		port@3 {
 			reg = <3>;
-			typec1_dcpext1: endpoint {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			typec1_dcpext0: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+
+			typec1_dcpext1: endpoint@1 {
+				reg = <1>;
 				remote-endpoint = <&dcpext1_typec1>;
 			};
 		};
@@ -474,6 +577,7 @@
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "sleep", "wake";
 		wakeup-source;
+		apple,sleep-ssps;
 
 		typec3: connector {
 			compatible = "usb-c-connector";
@@ -508,7 +612,16 @@
 
 				port@3 {
 					reg = <3>;
-					typec3_dcpext1: endpoint {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					typec3_dcpext0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&dcpext0_typec3>;
+					};
+
+					typec3_dcpext1: endpoint@1 {
+						reg = <1>;
 						remote-endpoint = <&dcpext1_typec3>;
 					};
 				};
@@ -681,17 +794,6 @@
 };
 
 &dart_apcie2 {
-	status = "okay";
-};
-
-/*
- * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
- * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
- * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
- * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
- * regardless of apple,address-bits = <42>.
- */
-&apcie0_piodma {
 	status = "okay";
 };
 

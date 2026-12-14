@@ -23,6 +23,8 @@ static struct apple_pmc *apple_pmc_test_alloc(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pmc->dev);
 	pmc->hw = hw;
 	raw_spin_lock_init(&pmc->lock);
+	INIT_LIST_HEAD(&pmc->list);
+	INIT_LIST_HEAD(&pmc->domains);
 	pmc->voters = (void __iomem *)kunit_kzalloc(test,
 						    hw->agents * hw->agent_stride,
 						    GFP_KERNEL);
@@ -106,8 +108,7 @@ struct apple_pmc_test_reject {
 
 static u32 apple_pmc_test_reject_read(struct apple_pmc *pmc, unsigned int rail)
 {
-	struct kunit *test = kunit_get_current_test();
-	struct apple_pmc_test_reject *reject = test->priv;
+	struct apple_pmc_test_reject *reject = pmc->test_priv;
 	void __iomem *reg = pmc->rails + pmc->hw->rail_enable + 4 * rail;
 	u32 val = readl(reg);
 
@@ -124,23 +125,24 @@ static void apple_pmc_test_partial_enable(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_test_reject reject = { .rail = 1, .enable = BIT(0) };
-	struct apple_pmc_domain domain = { .pmc = pmc, .agent = 1 };
+	struct apple_pmc_domain domain = { .agent = 1 };
 	unsigned int rail;
 
+	RCU_INIT_POINTER(domain.pmc, pmc);
 	for (rail = 0; rail < pmc->hw->rails; rail++) {
 		pmc->enable[rail] = BIT(0);
 		writel(BIT(0), pmc->rails + pmc->hw->rail_enable + 4 * rail);
 	}
-	test->priv = &reject;
-	kunit_activate_static_stub(test, apple_pmc_enable_read, apple_pmc_test_reject_read);
+	pmc->test_priv = &reject;
+	pmc->test_enable_read = apple_pmc_test_reject_read;
 	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_on(&domain.genpd), -EIO);
 	KUNIT_EXPECT_TRUE(test, reject.rejected);
 	for (rail = 0; rail < pmc->hw->rails; rail++) {
 		KUNIT_EXPECT_EQ(test, pmc->enable[rail], BIT(0));
 		KUNIT_EXPECT_EQ(test, apple_pmc_enable_read(pmc, rail), BIT(0));
 	}
-	kunit_deactivate_static_stub(test, apple_pmc_enable_read);
-	test->priv = NULL;
+	pmc->test_enable_read = NULL;
+	pmc->test_priv = NULL;
 }
 
 /* Probe unwind must also restore a nonzero inherited AP DCS vote. */
@@ -156,10 +158,12 @@ static void apple_pmc_test_release_restores_ap_vote(struct kunit *test)
 	pmc->ap_dcs_vote = apple_pmc_ap_dcs_read(pmc);
 	apple_pmc_test_set_dcs_vote(pmc, 0, 4);
 	pmc->enable[hw->dcs_rail] = BIT(0) | BIT(hw->ap_agent);
+	pmc->dcs_floor = 4;
 	pmc->dcs_state = 3;
 	apple_pmc_dcs_vote(pmc);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), 1);
 	apple_pmc_release(pmc);
+	KUNIT_EXPECT_EQ(test, pmc->dcs_floor, 0U);
 	KUNIT_EXPECT_EQ(test, pmc->dcs_state, 0UL);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), 2);
 	for (rail = 0; rail < hw->rails; rail++)
@@ -199,7 +203,7 @@ static struct apple_pmc_domain *apple_pmc_test_floor(struct kunit *test,
 	struct apple_pmc_domain *dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dom);
-	dom->pmc = pmc;
+	RCU_INIT_POINTER(dom->pmc, pmc);
 	dom->floor = true;
 	dom->rail = rail;
 	dom->level = level;
@@ -229,13 +233,13 @@ static void apple_pmc_test_floor_aggregate(struct kunit *test)
 	max = apple_pmc_test_floor(test, pmc, 1, 2);
 	other = apple_pmc_test_floor(test, pmc, 3, 1);
 
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(mid, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, mid, true), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & soc, 1U << 4);
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(max, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, max, true), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & soc, 2U << 4);
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(max, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, max, false), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & soc, 1U << 4);
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(mid, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, mid, false), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc), 3U);
 	KUNIT_EXPECT_FALSE(test, other->on);
 }
@@ -252,7 +256,7 @@ static void apple_pmc_test_floor_pending_timeout(struct kunit *test)
 	reg = pmc->voters + pmc->hw->ap_agent * pmc->hw->agent_stride;
 	writel(BIT(pmc->hw->ap_agent), reg + 4);
 	dom = apple_pmc_test_floor(test, pmc, 1, 2);
-	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(dom, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(pmc, dom, true), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, dom->on);
 }
 
@@ -272,7 +276,7 @@ static void apple_pmc_test_dcs_floor(struct kunit *test)
 	pmc->enable[hw->dcs_rail] = BIT(1) | BIT(hw->ap_agent);
 	dom = apple_pmc_test_floor(test, pmc, hw->dcs_rail, hw->dcs_max);
 
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(dom, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dom, true), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), hw->dcs_max);
 	/* The limit caps the floor; the other agents ask for nothing. */
 	pmc->dcs_state = 3;
@@ -281,7 +285,7 @@ static void apple_pmc_test_dcs_floor(struct kunit *test)
 	pmc->dcs_state = 0;
 	apple_pmc_dcs_vote(pmc);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), hw->dcs_max);
-	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(dom, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dom, false), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), 1);
 	/* Other rails of the AP's floor word are untouched. */
 	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & ~APPLE_PMC_RAIL_MASK(hw->dcs_rail), 0U);
@@ -295,10 +299,11 @@ static void apple_pmc_test_interface(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 3, .boost_bit = 1,
+		.interface = true, .bwr_bit = 3, .boost_bit = 1,
 	};
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	pmc->hw = hw;
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 
@@ -318,8 +323,7 @@ struct apple_pmc_test_stuck {
 /* The interface enable word at stuck->offset keeps stuck->value. */
 static u32 apple_pmc_test_stuck_read(struct apple_pmc *pmc, u32 offset)
 {
-	struct kunit *test = kunit_get_current_test();
-	struct apple_pmc_test_stuck *stuck = test->priv;
+	struct apple_pmc_test_stuck *stuck = pmc->test_priv;
 
 	if (offset == stuck->offset)
 		writel(stuck->value, pmc->rails + offset);
@@ -334,16 +338,16 @@ static void apple_pmc_test_interface_stuck(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 3, .boost_bit = 1,
+		.interface = true, .bwr_bit = 3, .boost_bit = 1,
 	};
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable };
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	pmc->hw = hw;
 	writel(BIT(0), pmc->rails + hw->boost_enable);
-	test->priv = &stuck;
-	kunit_activate_static_stub(test, apple_pmc_interface_read,
-				   apple_pmc_test_stuck_read);
+	pmc->test_priv = &stuck;
+	pmc->test_interface_read = apple_pmc_test_stuck_read;
 
 	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_on(&dom.genpd), -EIO);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->bwr_enable), 0U);
@@ -356,8 +360,8 @@ static void apple_pmc_test_interface_stuck(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable),
 			BIT(0) | BIT(1));
 
-	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
-	test->priv = NULL;
+	pmc->test_interface_read = NULL;
+	pmc->test_priv = NULL;
 }
 
 /*
@@ -369,11 +373,12 @@ static void apple_pmc_test_interface_consumer(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.interface = true, .bwr_bit = 0, .boost_bit = 0,
 		.consumer_switched = true,
 	};
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	pmc->hw = hw;
 	/* As Linux finds them: the boost enable only, next to dispext0's. */
 	writel(BIT(0) | BIT(1), pmc->rails + hw->boost_enable);
@@ -401,21 +406,22 @@ static void apple_pmc_test_interface_consumer_stuck(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.interface = true, .bwr_bit = 0, .boost_bit = 0,
 		.consumer_switched = true,
 	};
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable, .value = BIT(0) };
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	pmc->hw = hw;
 	writel(BIT(0), pmc->rails + hw->boost_enable);
-	test->priv = &stuck;
-	kunit_activate_static_stub(test, apple_pmc_interface_read, apple_pmc_test_stuck_read);
+	pmc->test_priv = &stuck;
+	pmc->test_interface_read = apple_pmc_test_stuck_read;
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), -EIO);
 	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable), BIT(0));
-	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
-	test->priv = NULL;
+	pmc->test_interface_read = NULL;
+	pmc->test_priv = NULL;
 }
 
 struct apple_pmc_test_consumer_on_stuck {
@@ -427,8 +433,7 @@ struct apple_pmc_test_consumer_on_stuck {
 
 static u32 apple_pmc_test_consumer_on_stuck_read(struct apple_pmc *pmc, u32 offset)
 {
-	struct kunit *test = kunit_get_current_test();
-	struct apple_pmc_test_consumer_on_stuck *stuck = test->priv;
+	struct apple_pmc_test_consumer_on_stuck *stuck = pmc->test_priv;
 	u32 val;
 
 	if (offset == stuck->bwr_offset)
@@ -453,7 +458,7 @@ static void apple_pmc_test_interface_consumer_on_stuck(struct kunit *test)
 {
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.interface = true, .bwr_bit = 0, .boost_bit = 0,
 		.consumer_switched = true,
 	};
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
@@ -462,15 +467,15 @@ static void apple_pmc_test_interface_consumer_on_stuck(struct kunit *test)
 		.boost_offset = hw->boost_enable,
 	};
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	pmc->hw = hw;
 	writel(BIT(0), pmc->rails + hw->bwr_enable);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 	KUNIT_ASSERT_EQ(test, apple_pmc_interface_consumer_set(&dom, false), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EALREADY);
 
-	test->priv = &stuck;
-	kunit_activate_static_stub(test, apple_pmc_interface_read,
-				   apple_pmc_test_consumer_on_stuck_read);
+	pmc->test_priv = &stuck;
+	pmc->test_interface_read = apple_pmc_test_consumer_on_stuck_read;
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&dom, true), -EIO);
 	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), 0U);
@@ -481,8 +486,8 @@ static void apple_pmc_test_interface_consumer_on_stuck(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dom.consumer_off);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&dom), -EIO);
-	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
-	test->priv = NULL;
+	pmc->test_interface_read = NULL;
+	pmc->test_priv = NULL;
 }
 
 static void apple_pmc_test_genpd_remove(void *genpd)
@@ -490,10 +495,14 @@ static void apple_pmc_test_genpd_remove(void *genpd)
 	pm_genpd_remove(genpd);
 }
 
-static void apple_pmc_test_genpd_detach(void *dev)
+static void apple_pmc_test_genpd_detach(void *data)
 {
+	struct device *dev = data;
+
 	pm_runtime_disable(dev);
+	device_lock(dev);
 	pm_genpd_remove_device(dev);
+	device_unlock(dev);
 }
 
 /* A genpd that is removed again when the test ends, children first. */
@@ -515,13 +524,42 @@ static struct apple_pmc_domain *apple_pmc_test_interface_dom(struct kunit *test,
 	struct apple_pmc_domain *dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dom);
-	dom->pmc = pmc;
+	RCU_INIT_POINTER(dom->pmc, pmc);
 	dom->interface = true;
 	dom->bwr_bit = 3;
 	dom->boost_bit = 1;
 	dom->genpd.name = name;
 	apple_pmc_test_genpd(test, &dom->genpd, apple_pmc_interface_init(pmc, dom));
 	return dom;
+}
+
+static void apple_pmc_test_dev_release(struct device *dev)
+{
+	kfree(dev);
+}
+
+static void apple_pmc_test_dev_unregister(void *dev)
+{
+	device_unregister(dev);
+}
+
+static struct device *apple_pmc_test_unbound_dev(struct kunit *test,
+						 const char *name)
+{
+	struct device *dev = kzalloc_obj(*dev);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dev->release = apple_pmc_test_dev_release;
+	dev_set_name(dev, "%s", name);
+	ret = device_register(dev);
+	if (ret) {
+		put_device(dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_register(%s) failed: %d", name, ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pmc_test_dev_unregister, dev),
+			0);
+	return dev;
 }
 
 /*
@@ -537,12 +575,12 @@ static void apple_pmc_test_interface_genpd(struct kunit *test)
 	struct generic_pm_domain *sys, *fe;
 	struct apple_pmc_domain *dom;
 	struct device *dev;
+	int ret;
 
 	pmc->hw = hw;
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 	pmc->saved_boost = BIT(0);
-	dev = kunit_device_register(test, "apple-pmc-test-fe");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev = apple_pmc_test_unbound_dev(test, "apple-pmc-test-fe");
 
 	sys = kunit_kzalloc(test, sizeof(*sys), GFP_KERNEL);
 	fe = kunit_kzalloc(test, sizeof(*fe), GFP_KERNEL);
@@ -561,7 +599,10 @@ static void apple_pmc_test_interface_genpd(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, pm_genpd_add_subdomain(sys, fe), 0);
 	KUNIT_ASSERT_EQ(test, pm_genpd_add_subdomain(&dom->genpd, fe), 0);
 
-	KUNIT_ASSERT_EQ(test, pm_genpd_add_device(fe, dev), 0);
+	device_lock(dev);
+	ret = pm_genpd_add_device(fe, dev);
+	device_unlock(dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 	pm_runtime_enable(dev);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
 							apple_pmc_test_genpd_detach,
@@ -601,14 +642,13 @@ static void apple_pmc_test_interface_boot_state(struct kunit *test)
 	dom = apple_pmc_test_interface_dom(test, pmc, "apple-pmc-test-mixed");
 	KUNIT_EXPECT_EQ(test, dom->genpd.status, GENPD_STATE_OFF);
 
-	test->priv = &stuck;
-	kunit_activate_static_stub(test, apple_pmc_interface_read,
-				   apple_pmc_test_stuck_read);
+	pmc->test_priv = &stuck;
+	pmc->test_interface_read = apple_pmc_test_stuck_read;
 	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_on(&dom->genpd), -EIO);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable),
 			BIT(0) | BIT(1));
-	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
-	test->priv = NULL;
+	pmc->test_interface_read = NULL;
+	pmc->test_priv = NULL;
 
 	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_on(&dom->genpd), 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(3));
@@ -626,6 +666,7 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 	struct apple_pmc_domain *dom0, *dom1, *boot_on, *cons;
 	unsigned long flags;
+	int ret;
 
 	INIT_LIST_HEAD(&pmc->domains);
 	pmc->hw = hw;
@@ -637,7 +678,7 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 
 	dom1 = kunit_kzalloc(test, sizeof(*dom1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dom1);
-	dom1->pmc = pmc;
+	RCU_INIT_POINTER(dom1->pmc, pmc);
 	dom1->interface = true;
 	dom1->bwr_bit = 4;
 	dom1->boost_bit = 2;
@@ -647,7 +688,7 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 
 	cons = kunit_kzalloc(test, sizeof(*cons), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, cons);
-	cons->pmc = pmc;
+	RCU_INIT_POINTER(cons->pmc, pmc);
 	cons->interface = true;
 	cons->bwr_bit = 0;
 	cons->boost_bit = 0;
@@ -664,8 +705,9 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	ret = apple_pmc_interfaces_restore(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(3));
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0) | BIT(1));
 
@@ -674,7 +716,7 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 	pmc->saved_boost = BIT(0) | BIT(6);
 	boot_on = kunit_kzalloc(test, sizeof(*boot_on), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, boot_on);
-	boot_on->pmc = pmc;
+	RCU_INIT_POINTER(boot_on->pmc, pmc);
 	boot_on->interface = true;
 	boot_on->bwr_bit = 5;
 	boot_on->boost_bit = 6;
@@ -690,8 +732,9 @@ static void apple_pmc_test_interface_resume(struct kunit *test)
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	ret = apple_pmc_interfaces_restore(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(5));
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0) | BIT(6));
 }
@@ -711,12 +754,227 @@ static void apple_pmc_test_dcs_floor_pending(struct kunit *test)
 	reg = pmc->voters + pmc->hw->ap_agent * pmc->hw->agent_stride;
 	writel(BIT(pmc->hw->ap_agent), reg + 4);
 	dom = apple_pmc_test_floor(test, pmc, pmc->hw->dcs_rail, 2);
-	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(dom, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(pmc, dom, true), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, dom->on);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), 0U);
 	writel(0, reg + 4);
-	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(dom, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_floor_set(pmc, dom, true), 0);
 	KUNIT_EXPECT_EQ(test, apple_pmc_ap_dcs_read(pmc), 2U);
+}
+
+/*
+ * T8132: the CLPC votes through the AP agent and writes the whole word on
+ * every sample. Floors held on the SoC and DCS rails survive its updates,
+ * the DCS limit caps both floors and higher CLPC DCS requests through both
+ * the CLPC update and periodic DCS vote while retaining the request for
+ * release, and releasing the floors leaves the CLPC's vote.
+ */
+static void apple_pmc_test_t8132_floor_and_clpc(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc, *dcs;
+	unsigned int agent;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = &apple_pmc_hw_t8132;
+	agent = pmc->hw->ap_agent;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	dcs = apple_pmc_test_floor(test, pmc, pmc->hw->dcs_rail, 5);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x01), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x01U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+	/* An idle sample asks for nothing; the floors stay. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+	/* Cooling limit caps the DCS rail to 3 (5 - 2) across both writers. */
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x33U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x33U);
+	/* A higher CLPC request while limited stays capped at 0x43, not 0x45. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x45), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x43U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x43U);
+	/* Releasing the limit restores the retained 0x45 request. */
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x45U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x45U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x01), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x01U);
+}
+
+/*
+ * T8132: under a DCS cooling limit, releasing held floors keeps a higher CLPC
+ * request capped (not dropped to 0) across both writers and restores the full
+ * request when the limit lifts; an idle CLPC write also preserves another
+ * agent's proxied DCS demand, and a timed-out write does not alter ap_request.
+ */
+static void apple_pmc_test_t8132_clpc_dcs_limit(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc, *dcs;
+	unsigned int agent = hw->ap_agent;
+	void __iomem *reg;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	dcs = apple_pmc_test_floor(test, pmc, hw->dcs_rail, 5);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, true), 0);
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x45), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x43U);
+
+	/* Releasing both floors while limited still honours the capped CLPC request. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x43U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x43U);
+
+	/* Lifting the limit restores the retained CLPC DCS request without floors. */
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x45U);
+
+	/* Under a limit, an idle CLPC sample preserves another agent's DCS demand. */
+	pmc->enable[hw->dcs_rail] = BIT(0) | BIT(agent);
+	apple_pmc_test_set_dcs_vote(pmc, 0, 2);
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x02U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x02U);
+
+	/* A failed CLPC update must not leave ap_request updated. */
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x01), 0);
+	reg = pmc->voters + agent * hw->agent_stride;
+	writel(BIT(agent), reg + 4);
+	KUNIT_EXPECT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x45), -ETIMEDOUT);
+	writel(0, reg + 4);
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x01U);
+}
+
+/*
+ * T8132: partial sub-rail mask writes on the AP agent merge into ap_request
+ * and expand the hardware write mask to the complete affected rail so clearing
+ * a high bit cannot drop a held rail floor.
+ */
+static void apple_pmc_test_t8132_partial_mask(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc, *dcs;
+	unsigned int agent = hw->ap_agent;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	dcs = apple_pmc_test_floor(test, pmc, hw->dcs_rail, 5);
+
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0xff, 0x45), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x45U);
+
+	/* Clearing bit 0x40 with a single-bit mask must keep the SoC 3 floor. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+
+	/* Setting bits back above the floor merges with the retained request. */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x10, 0x10), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x40), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x55U);
+
+	/* Sub-rail DCS write under a cooling limit stays capped and keeps ap_request. */
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x04, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x53U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, false), 0);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, dcs, false), 0);
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x51U);
+}
+
+/*
+ * T8132: the first partial-mask AP write preserves untouched bits from the
+ * initial hardware word (e.g. 0x35 with mask 0x01 / val 0 -> 0x34), while
+ * subsequent partial updates merge against the uncapped retained request and
+ * floors held before the first partial write are not baked into ap_request.
+ */
+static void apple_pmc_test_t8132_first_partial_write(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	unsigned int agent = hw->ap_agent;
+	void __iomem *reg = pmc->voters + agent * hw->agent_stride;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+
+	/* Start at 0x35 with no floors and no cooling: clearing bit 0 gives 0x34. */
+	writel(0x35, reg);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x01, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x34U);
+
+	/* Subsequent partial update under cooling merges with uncapped 0x04 -> 0x05. */
+	pmc->dcs_state = 2;
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x01, 0x01), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x33U);
+	pmc->dcs_state = 0;
+	KUNIT_ASSERT_EQ(test, apple_pmc_dcs_vote(pmc), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x35U);
+
+	/* First partial write on SoC preserves initial 0x30 bits (clearing 0x10 -> 0x20). */
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x10, 0x00), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x25U);
+}
+
+/*
+ * T8132: a held floor applied before any AP floor update must not leak into
+ * the initial boot word used to seed a subsequent partial-mask AP write.
+ */
+static void apple_pmc_test_t8132_floor_before_partial_write(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
+	struct device dev = { .driver = &apple_pmc_driver.driver };
+	struct apple_pmc_domain *soc;
+	unsigned int agent = hw->ap_agent;
+
+	INIT_LIST_HEAD(&pmc->domains);
+	pmc->hw = hw;
+	dev_set_drvdata(&dev, pmc);
+	soc = apple_pmc_test_floor(test, pmc, 1, 3);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, true), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x30U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_update(&dev, agent, 0x40, 0x40), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x40U);
+	KUNIT_ASSERT_EQ(test, apple_pmc_floor_set(pmc, soc, false), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmc_test_ap_floor(pmc) & 0xff, 0x40U);
 }
 
 /*
@@ -791,7 +1049,7 @@ apple_pmc_test_add_dvmr_dom(struct kunit *test, struct apple_pmc *pmc,
 
 	dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dom);
-	dom->pmc = pmc;
+	RCU_INIT_POINTER(dom->pmc, pmc);
 	dom->interface = true;
 	dom->bwr_bit = bwr_bit;
 	dom->boost_bit = boost_bit;
@@ -929,6 +1187,7 @@ static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct apple_pmc_domain *ext0;
 	unsigned long flags;
+	int ret;
 
 	pmc->saved_boost = BIT(0);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
@@ -943,8 +1202,9 @@ static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
 	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
 	writel(0, pmc->dvmr_pop);
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	ret = apple_pmc_dvmr_resume_locked(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x1U);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 1U);
 
@@ -953,8 +1213,9 @@ static void apple_pmc_test_dvmr_resume_early(struct kunit *test)
 	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL);
 	writel(0, pmc->dvmr_pop);
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	ret = apple_pmc_dvmr_resume_locked(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x3U);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_pop), 2U);
 }
@@ -966,8 +1227,7 @@ struct apple_pmc_test_dvmr_busy {
 
 static u32 apple_pmc_test_dvmr_status_stub(struct apple_pmc *pmc)
 {
-	struct kunit *test = kunit_get_current_test();
-	struct apple_pmc_test_dvmr_busy *st = test->priv;
+	struct apple_pmc_test_dvmr_busy *st = pmc->test_priv;
 
 	if (st->active &&
 	    readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL) == st->busy_on_ctl)
@@ -986,6 +1246,7 @@ static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct apple_pmc_domain *disp0;
 	unsigned long flags;
+	int ret;
 
 	pmc->saved_boost = BIT(0);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
@@ -1019,8 +1280,9 @@ static void apple_pmc_test_dvmr_busy_timeout(struct kunit *test)
 
 	writel(0, pmc->dvmr_ctl + APPLE_PMC_DVMR_STATUS);
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(pmc), 0);
+	ret = apple_pmc_dvmr_resume_locked(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, pmc->dvmr_mask, 0U);
 	KUNIT_EXPECT_FALSE(test, pmc->dvmr_dirty);
 	KUNIT_EXPECT_EQ(test, readl(pmc->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0U);
@@ -1039,9 +1301,8 @@ static void apple_pmc_test_dvmr_post_write_timeout(struct kunit *test)
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct apple_pmc_domain *ext0;
 
-	test->priv = &st;
-	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
-				   apple_pmc_test_dvmr_status_stub);
+	pmc->test_priv = &st;
+	pmc->test_dvmr_status_read = apple_pmc_test_dvmr_status_stub;
 
 	pmc->saved_boost = BIT(0);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
@@ -1086,9 +1347,8 @@ static void apple_pmc_test_dvmr_first_write_timeout_release(struct kunit *test)
 	struct apple_pmc_test_dvmr_busy st = {};
 	struct apple_pmc *pmc = apple_pmc_test_alloc_t8132_dvmr(test);
 
-	test->priv = &st;
-	kunit_activate_static_stub(test, apple_pmc_dvmr_status_read,
-				   apple_pmc_test_dvmr_status_stub);
+	pmc->test_priv = &st;
+	pmc->test_dvmr_status_read = apple_pmc_test_dvmr_status_stub;
 
 	pmc->saved_boost = BIT(0);
 	pmc->saved_dvmr_ctl = 0x6U;
@@ -1119,6 +1379,7 @@ static void apple_pmc_test_dvmr_non_t8132(struct kunit *test)
 {
 	struct apple_pmc *t8140 = apple_pmc_test_alloc(test);
 	unsigned long flags;
+	int ret;
 
 	INIT_LIST_HEAD(&t8140->domains);
 	INIT_DELAYED_WORK(&t8140->dcs_work, apple_pmc_dcs_work);
@@ -1126,8 +1387,9 @@ static void apple_pmc_test_dvmr_non_t8132(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t8140->dvmr_active);
 
 	raw_spin_lock_irqsave(&t8140->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(t8140), 0);
+	ret = apple_pmc_dvmr_resume_locked(t8140);
 	raw_spin_unlock_irqrestore(&t8140->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 
 	apple_pmc_release(t8140);
 	KUNIT_EXPECT_FALSE(test, t8140->dvmr_active);
@@ -1142,6 +1404,7 @@ static void apple_pmc_test_dvmr_headless(struct kunit *test)
 	struct apple_pmc *headless = apple_pmc_test_alloc_t8132_dvmr(test);
 	struct apple_pmc_domain *ext0;
 	unsigned long flags;
+	int ret;
 
 	headless->saved_bwr = 0;
 	headless->saved_boost = 0;
@@ -1159,8 +1422,9 @@ static void apple_pmc_test_dvmr_headless(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
 
 	raw_spin_lock_irqsave(&headless->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_dvmr_resume_locked(headless), 0);
+	ret = apple_pmc_dvmr_resume_locked(headless);
 	raw_spin_unlock_irqrestore(&headless->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_ctl + APPLE_PMC_DVMR_CTL), 0x5aU);
 	KUNIT_EXPECT_EQ(test, readl(headless->dvmr_pop), 0x5aU);
 
@@ -1191,11 +1455,12 @@ static void apple_pmc_test_disp0_bwr_init_and_dpms(struct kunit *test)
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.interface = true, .bwr_bit = 0, .boost_bit = 0,
 		.consumer_switched = true,
 	};
 	struct apple_pmc_test_stuck stuck = { .offset = hw->bwr_enable, .value = 0 };
 
+	RCU_INIT_POINTER(dom.pmc, pmc);
 	INIT_LIST_HEAD(&pmc->domains);
 	list_add_tail(&dom.list, &pmc->domains);
 	pmc->hw = hw;
@@ -1234,14 +1499,13 @@ static void apple_pmc_test_disp0_bwr_init_and_dpms(struct kunit *test)
 	/* Stuck BWR register reports -EIO without marking disp0_bwr or touching boost. */
 	pmc->saved_boost = BIT(0);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
-	test->priv = &stuck;
-	kunit_activate_static_stub(test, apple_pmc_interface_read,
-				   apple_pmc_test_stuck_read);
+	pmc->test_priv = &stuck;
+	pmc->test_interface_read = apple_pmc_test_stuck_read;
 	KUNIT_EXPECT_EQ(test, apple_pmc_disp0_init_bwr(pmc), -EIO);
 	KUNIT_EXPECT_FALSE(test, dom.disp0_bwr);
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_read(pmc, hw->boost_enable), BIT(0));
-	kunit_deactivate_static_stub(test, apple_pmc_interface_read);
-	test->priv = NULL;
+	pmc->test_interface_read = NULL;
+	pmc->test_priv = NULL;
 
 	/* Non-T8132 PMC without interface enable words is a no-op. */
 	pmc->hw = &apple_pmc_hw_t8140;
@@ -1259,10 +1523,13 @@ static void apple_pmc_test_disp0_bwr_resume(struct kunit *test)
 	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
 	const struct apple_pmc_hw *hw = &apple_pmc_hw_t8132;
 	struct apple_pmc_domain dom = {
-		.pmc = pmc, .interface = true, .bwr_bit = 0, .boost_bit = 0,
+		.interface = true, .bwr_bit = 0, .boost_bit = 0,
 		.consumer_switched = true,
 	};
 	unsigned long flags;
+	int ret;
+
+	RCU_INIT_POINTER(dom.pmc, pmc);
 
 	INIT_LIST_HEAD(&pmc->domains);
 	list_add_tail(&dom.list, &pmc->domains);
@@ -1279,8 +1546,9 @@ static void apple_pmc_test_disp0_bwr_resume(struct kunit *test)
 	writel(0, pmc->rails + hw->bwr_enable);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	ret = apple_pmc_interfaces_restore(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
 
@@ -1290,8 +1558,9 @@ static void apple_pmc_test_disp0_bwr_resume(struct kunit *test)
 	writel(0, pmc->rails + hw->bwr_enable);
 	writel(BIT(0), pmc->rails + hw->boost_enable);
 	raw_spin_lock_irqsave(&pmc->lock, flags);
-	KUNIT_EXPECT_EQ(test, apple_pmc_interfaces_restore(pmc), 0);
+	ret = apple_pmc_interfaces_restore(pmc);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), 0U);
 
 	/* Consumer wake restores both BWR and boost BIT(0). */
@@ -1299,6 +1568,169 @@ static void apple_pmc_test_disp0_bwr_resume(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dom.consumer_off);
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->bwr_enable), BIT(0));
 	KUNIT_EXPECT_EQ(test, readl(pmc->rails + hw->boost_enable), BIT(0));
+}
+
+struct apple_pmc_test_retained_ctx {
+	struct apple_pmc_domain *dom;
+	struct generic_pm_domain *child;
+	bool child_inited;
+	bool linked;
+	bool released;
+};
+
+static void apple_pmc_test_retained_cleanup(void *data)
+{
+	struct apple_pmc_test_retained_ctx *ctx = data;
+
+	if (ctx->linked)
+		pm_genpd_remove_subdomain(&ctx->dom->genpd, ctx->child);
+	if (ctx->child_inited)
+		pm_genpd_remove(ctx->child);
+	if (ctx->dom && (!ctx->released || ctx->dom->retained) &&
+	    !pm_genpd_remove(&ctx->dom->genpd))
+		apple_pmc_domain_destroy(ctx->dom);
+}
+
+/* A retained busy genpd must return -ENODEV after PMC teardown without touching pmc. */
+static void apple_pmc_test_retained_domain_quiesced(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_test_retained_ctx *ctx;
+	struct generic_pm_domain *child;
+	struct apple_pmc_domain *dom;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	child = kunit_kzalloc(test, sizeof(*child), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, child);
+	child->name = "pmc-kunit-child";
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pmc_test_retained_cleanup, ctx),
+			0);
+	INIT_DELAYED_WORK(&pmc->dcs_work, apple_pmc_dcs_work);
+
+	dom = kzalloc_obj(*dom);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	RCU_INIT_POINTER(dom->pmc, pmc);
+	dom->agent = 1;
+	dom->genpd.name = kasprintf(GFP_KERNEL, "pmc-kunit-busy");
+	if (!dom->genpd.name) {
+		apple_pmc_domain_destroy(dom);
+		KUNIT_FAIL_AND_ABORT(test, "kasprintf(genpd.name) failed");
+	}
+	dom->genpd.power_on = apple_pmc_domain_power_on;
+	dom->genpd.power_off = apple_pmc_domain_power_off;
+
+	if (pm_genpd_init(&dom->genpd, NULL, true)) {
+		apple_pmc_domain_destroy(dom);
+		KUNIT_FAIL_AND_ABORT(test, "pm_genpd_init(parent) failed");
+	}
+	ctx->dom = dom;
+	list_add_tail(&dom->list, &pmc->domains);
+
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(child, NULL, true), 0);
+	ctx->child = child;
+	ctx->child_inited = true;
+
+	/* An attached subdomain forces pm_genpd_remove() to return -EBUSY cleanly. */
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_subdomain(&dom->genpd, child), 0);
+	ctx->linked = true;
+
+	apple_pmc_release(pmc);
+	ctx->released = true;
+	KUNIT_EXPECT_TRUE(test, dom->retained);
+	KUNIT_EXPECT_NULL(test, rcu_access_pointer(dom->pmc));
+	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_on(&dom->genpd), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_pmc_domain_power_off(&dom->genpd), -ENODEV);
+}
+
+static void apple_pmc_test_clear_of_node(void *data)
+{
+	struct device *dev = data;
+
+	dev->of_node = NULL;
+}
+
+/* Direct interface lookups see a published PMC under RCU and defer after release. */
+static void apple_pmc_test_interface_rcu_unpublish(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct device_node *parent_np = kunit_kzalloc(test, sizeof(*parent_np), GFP_KERNEL);
+	struct device_node *iface_np = kunit_kzalloc(test, sizeof(*iface_np), GFP_KERNEL);
+	struct apple_pmc_domain *dom, *found;
+	struct apple_pmc_domain detached = {
+		.interface = true,
+		.consumer_switched = true,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, parent_np);
+	KUNIT_ASSERT_NOT_NULL(test, iface_np);
+	dom = kzalloc_obj(*dom);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	INIT_DELAYED_WORK(&pmc->dcs_work, apple_pmc_dcs_work);
+	iface_np->parent = parent_np;
+	pmc->dev->of_node = parent_np;
+	if (kunit_add_action_or_reset(test, apple_pmc_test_clear_of_node, pmc->dev)) {
+		apple_pmc_domain_destroy(dom);
+		KUNIT_FAIL_AND_ABORT(test, "kunit_add_action_or_reset(clear_of_node) failed");
+	}
+
+	RCU_INIT_POINTER(dom->pmc, pmc);
+	dom->np = iface_np;
+	dom->interface = true;
+	dom->consumer_switched = true;
+	list_add_tail(&dom->list, &pmc->domains);
+
+	scoped_guard(mutex, &apple_pmcs_lock)
+		list_add_tail_rcu(&pmc->list, &apple_pmcs);
+
+	scoped_guard(rcu)
+		found = apple_pmc_domain_by_node_rcu(iface_np, true);
+	KUNIT_EXPECT_PTR_EQ(test, found, dom);
+
+	/* Prevent of_node_put() on the kunit-allocated fake node during release. */
+	dom->np = NULL;
+	apple_pmc_release(pmc);
+
+	scoped_guard(rcu)
+		found = apple_pmc_domain_by_node_rcu(iface_np, true);
+	KUNIT_EXPECT_NULL(test, found);
+
+	/* A configured interface detached concurrently must defer, never look absent. */
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_state(&detached), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&detached, false), -EPROBE_DEFER);
+}
+
+static void apple_pmc_test_cluster_timeout_rollback(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain dom = {
+		.genpd.name = "pmc-cluster-test",
+		.cluster = true,
+		.bit = 3,
+	};
+	u32 *regs;
+
+	regs = kunit_kcalloc(test, 2, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	pmc->clusters = (__force void __iomem *)regs;
+
+	/* Turning bit 3 on times out -> control restores bit 3 off, preserving bit 1. */
+	regs[0] = BIT(1);
+	regs[1] = BIT(1);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
+
+	/* Turning bit 3 off times out -> control restores bit 3 on, preserving bit 5. */
+	regs[0] = BIT(3) | BIT(5);
+	regs[1] = BIT(3) | BIT(5);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(3) | BIT(5));
+
+	/* Rollback status also stuck -> control still restored, returns -ETIMEDOUT. */
+	regs[0] = BIT(1);
+	regs[1] = BIT(1) | BIT(3);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
 }
 
 static struct kunit_case apple_pmc_test_cases[] = {
@@ -1313,6 +1745,11 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_floor_pending_timeout),
 	KUNIT_CASE(apple_pmc_test_dcs_floor_pending),
 	KUNIT_CASE(apple_pmc_test_dcs_limit_release_pending),
+	KUNIT_CASE(apple_pmc_test_t8132_floor_and_clpc),
+	KUNIT_CASE(apple_pmc_test_t8132_clpc_dcs_limit),
+	KUNIT_CASE(apple_pmc_test_t8132_partial_mask),
+	KUNIT_CASE(apple_pmc_test_t8132_first_partial_write),
+	KUNIT_CASE(apple_pmc_test_t8132_floor_before_partial_write),
 	KUNIT_CASE(apple_pmc_test_interface),
 	KUNIT_CASE(apple_pmc_test_interface_stuck),
 	KUNIT_CASE(apple_pmc_test_interface_consumer),
@@ -1332,6 +1769,9 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dvmr_first_write_timeout_release),
 	KUNIT_CASE(apple_pmc_test_dvmr_non_t8132),
 	KUNIT_CASE(apple_pmc_test_dvmr_headless),
+	KUNIT_CASE(apple_pmc_test_retained_domain_quiesced),
+	KUNIT_CASE(apple_pmc_test_interface_rcu_unpublish),
+	KUNIT_CASE(apple_pmc_test_cluster_timeout_rollback),
 	{}
 };
 

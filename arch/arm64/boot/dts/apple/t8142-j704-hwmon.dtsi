@@ -7,7 +7,7 @@
 #include "hwmon-fan.dtsi"
 
 &smc_hwmon {
-	fan-F0Ac {
+	fan-f0ac {
 		/* This SMC names the fan mode key in lower case. */
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;

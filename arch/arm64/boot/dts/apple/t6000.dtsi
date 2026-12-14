@@ -223,3 +223,17 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * CLKREQ# lines for port00 (Wi-Fi/Bluetooth) and port01 (SDXC card reader) are
+ * wired through pcie_pins on both T6000 MacBook Pro boards (J314s and J316s).
+ * Advertising supports-clkreq enables PCIe L1 PM Substates (L1.1/L1.2) and
+ * Clock PM under the default ASPM policy.
+ */
+&port00 {
+	supports-clkreq;
+};
+
+&port01 {
+	supports-clkreq;
+};

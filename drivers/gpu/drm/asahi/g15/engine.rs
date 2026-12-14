@@ -20,6 +20,18 @@
 //! first render prefix after boot, an exclusive one-render prefix rebuilds the render
 //! allocators and blocks publication behind it until it retires.
 //!
+//! Compute share budget: holding a job of another VM behind published flights marks the engine
+//! *contended* for [`SHARE_WINDOW_NS`]. The signal is symmetric: the compute VM waiting behind
+//! another VM's flight also refreshes it, so "contended" means two VMs overlapped within
+//! [`SHARE_WINDOW_NS`]. While contended, nothing is published behind a flight with computes, and
+//! a prefix's computes, horizon included, are capped at [`SHARE_BUDGET_NS`] over the queue's mean
+//! compute command time (an EWMA of CDM stage times read at retirement), at least one while a
+//! compute slot is free. So a waiting VM waits for one budgeted prefix and the drain rather than
+//! every published horizon (one render prefix more when a VM's render-only flight precedes its
+//! compute prefix). Render-only flights are not budgeted and keep
+//! [`super::hw::tuning::MAX_INFLIGHT`]. Policy only: the encoding, barriers, stamps, slots, the
+//! one-VM rule and recovery are the same either way.
+//!
 //! Barrier types per edge (type 0 = firmware stamp only, 1 = also the predecessor job hold):
 //! FS -> own TA 0; TA -> previous FS 0 only inside a prefix after a render with no
 //! InitBM/resync, else 1; compute -> TA 1 on class 2; FS -> compute 1 (`CROSS_ENGINE_HOLD`
@@ -81,6 +93,15 @@ const AFFINITY_RUN: u32 = 8;
 /// prefixes the drain at a switch costs little next to the prefix itself, and posting another
 /// one ahead would only make the other client wait a whole prefix longer.
 const AFFINITY_NS: u64 = 2_000_000;
+/// Target compute GPU time per prefix while another VM is waiting, ns: half of one 120 Hz
+/// frame (8.33 ms), leaving the other half for the compositor's render prefix and the VM-switch
+/// drain (~30-150 us) while still letting sub-millisecond compute commands batch several per
+/// prefix. Longer commands still get one command per prefix ([`share_cap`]).
+const SHARE_BUDGET_NS: u64 = 4_000_000;
+/// How long the compute share budget stays active after a job of another VM is held behind
+/// published flights, ns: bridges typing and scrolling pauses where a damage-driven compositor
+/// renders at ~10 Hz (a 100 ms window would lapse between keystrokes).
+const SHARE_WINDOW_NS: u64 = 500_000_000;
 
 /// The engine's bookkeeping of one job, embedded in [`Job`]. Only the engine changes it, always
 /// under the device lock (the atomics only make the shared `Arc<Job>` mutable).
@@ -155,6 +176,8 @@ pub(crate) struct Flight {
     pub(crate) count: usize,
     pub(crate) computes: u32,
     pub(crate) renders: u32,
+    /// Mesh output held with the pass claims through FS retirement.
+    pub(crate) mesh_output: bool,
     /// Compute: final FW stamp, ring end (exclusive) and ring position before the prefix.
     pub(crate) target: u32,
     pub(crate) head: u32,
@@ -191,6 +214,7 @@ impl Flight {
             count: 0,
             computes: 0,
             renders: 0,
+            mesh_output: false,
             target: 0,
             head: 0,
             c_start: 0,
@@ -274,15 +298,21 @@ pub(crate) struct Stats {
     /// Jobs published behind another in a compute horizon.
     pub(crate) grouped: u64,
     /// Compute-only prefixes by jobs; why grouping stopped (no further ready job, the cap,
-    /// compute slots, a job of the queue that does not qualify); behind a running prefix; of
-    /// those behind its unconsumed record.
+    /// compute slots, a job of the queue that does not qualify, the share budget); behind a
+    /// running prefix; of those behind its unconsumed record.
     pub(crate) hz: [u64; sizes::HORIZON_JOBS as usize],
-    pub(crate) hz_stop: [u64; 4],
+    pub(crate) hz_stop: [u64; 5],
     pub(crate) hz_behind: u64,
     pub(crate) hz_ahead: u64,
-    /// Why ready jobs stayed unpublished: both flights published, a channel record unconsumed,
-    /// no free slot.
-    pub(crate) hold: [u64; 3],
+    /// Why ready jobs stayed unpublished: the flight limit reached (both flights, or one with
+    /// computes under the share budget), a channel record unconsumed, no free slot, a job of
+    /// another VM behind published flights (the first counts it too when the limit is also
+    /// reached).
+    pub(crate) hold: [u64; 4],
+    /// Prefixes with computes published under the compute share budget; of those, prefixes it
+    /// cut short.
+    pub(crate) share_flights: u64,
+    pub(crate) share_capped: u64,
 }
 
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
@@ -376,6 +406,11 @@ pub(crate) struct Engine {
     /// The current run of [`Engine::pick_affine`] picks and the time of its first.
     affinity_run: u32,
     affinity_from_ns: u64,
+    /// When a job of another VM was last held behind published flights, ns (0: never): the
+    /// compute share budget's contention signal.
+    contended_ns: u64,
+    /// The compute share budget of the current publication pass, ns (0: not contended).
+    share_ns: u64,
     /// The device's shared state, for the transport-error latch; set by the first poll or
     /// submission.
     pub(crate) shared: Option<Arc<Shared>>,
@@ -436,6 +471,8 @@ impl Engine {
             turn: 0,
             affinity_run: 0,
             affinity_from_ns: 0,
+            contended_ns: 0,
+            share_ns: 0,
             shared: None,
             ordinal: 0,
             draw: 0,
@@ -480,6 +517,16 @@ impl Engine {
             .filter(|f| Arc::ptr_eq(&f.job.queue, &job.queue))
             .map(|f| 1 + f.group.len() as u32)
             .sum()
+    }
+
+    /// The compute share budget at `now`, ns: [`SHARE_BUDGET_NS`] while a job of another VM was
+    /// held within [`SHARE_WINDOW_NS`], else 0.
+    fn share_budget(&self, now: u64) -> u64 {
+        if is_contended(now, self.contended_ns, SHARE_WINDOW_NS) {
+            SHARE_BUDGET_NS
+        } else {
+            0
+        }
     }
 
     /// Index in `pending` of the next ready job: highest queue priority, then the queue served
@@ -570,6 +617,43 @@ fn compute_only(job: &Job) -> bool {
     (0..job.progress.count()).all(|k| !is_render(job, k))
 }
 
+/// Contended at `now`: a job of another VM was held behind published flights at `since` (0:
+/// never), less than `window_ns` before.
+pub(crate) fn is_contended(now: u64, since: u64, window_ns: u64) -> bool {
+    since != 0 && now.saturating_sub(since) < window_ns
+}
+
+/// The computes a prefix, horizon included, may take of `free` free compute slots under a share
+/// budget of `budget_ns` (0: none, all of them), with `avg_ns` the queue's mean compute command
+/// time: as many as fit the budget, never fewer than one while a slot is free, so no prefix that
+/// fits without the budget gets E2BIG. Without an estimate yet (`avg_ns` 0): one, which bounds
+/// the wait until the first retirement measures the queue.
+pub(crate) fn share_cap(free: u32, budget_ns: u64, avg_ns: u64) -> u32 {
+    if budget_ns == 0 {
+        return free;
+    }
+    let fit = if avg_ns == 0 { 1 } else { budget_ns / avg_ns };
+    fit.max(1).min(free as u64) as u32
+}
+
+/// The next mean compute command time, ns, from `prev` (0: none yet) and the mean `sample` of a
+/// retired prefix: an EWMA of weight 1/4 (matching `VmState::prefix_ns` in `stat_retire`),
+/// seeded by the first sample. A zero sample (no valid stage interval) leaves it as it is.
+pub(crate) fn ewma_update(prev: u64, sample: u64) -> u64 {
+    if sample == 0 {
+        return prev;
+    }
+    if prev == 0 {
+        return sample;
+    }
+    (prev - prev / 4).saturating_add(sample / 4)
+}
+
+/// Internal stage timestamp ticks (24 MHz) in ns: 1000 / 24 = 125 / 3 ns each.
+pub(crate) fn ticks_ns(ticks: u64) -> u64 {
+    ticks.saturating_mul(125) / 3
+}
+
 /// Pushes a job's completion; [`Job::complete`] only acts the first time.
 pub(crate) fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) {
     if done.push((job.clone(), result), GFP_KERNEL).is_err() {
@@ -618,6 +702,8 @@ impl Firmware {
     /// Returns Err only when this call latched the engine failed (a publication error after a
     /// queue WRITE advanced, or a partly sent job): the caller latches the fail-stop.
     pub(crate) fn publish(&mut self, done: &mut Completions) -> Result {
+        // The share budget is sampled once per pass; a hold below ends the pass.
+        self.engine.share_ns = self.engine.share_budget(now_ns());
         let max_inflight = tuning::MAX_INFLIGHT.clamp(1, sizes::FLIGHTS as u32) as usize;
         let mut result = Ok(());
 
@@ -633,7 +719,18 @@ impl Firmware {
                 break;
             };
             let now = now_ns();
-            let affine = self.engine.pick_affine(rr, max_inflight, now);
+            // Under the share budget nothing follows a flight with computes; a render-only
+            // flight (not budgeted) takes the usual second one. Passing the gated limit into
+            // `pick_affine` ensures a short-prefix compute VM does not override another VM's
+            // pick (and hide the contention hold) while contended.
+            let inflight = if self.engine.share_ns != 0
+                && self.engine.flights.last().is_some_and(|t| t.computes != 0)
+            {
+                1
+            } else {
+                max_inflight
+            };
+            let affine = self.engine.pick_affine(rr, inflight, now);
             let behind = !self.engine.flights.is_empty();
             let job = self.engine.pending[affine.unwrap_or(rr)].clone();
             // A job of a VM that already failed or was found guilty during recovery is never
@@ -667,14 +764,20 @@ impl Firmware {
             // renders or ~4.0M computes with margins of 100000).
             let renumber_due = self.renumber_due();
             if let Some(tail) = self.engine.flights.last() {
-                if self.engine.flights.len() >= max_inflight
-                    || !Arc::ptr_eq(&job.vm, &tail.job.vm)
+                let other_vm = !Arc::ptr_eq(&job.vm, &tail.job.vm);
+                if self.engine.flights.len() >= inflight
+                    || other_vm
                     || self.recovery.reinit
                     || self.recovery.fs_resync
                     || self.engine.rebuild_live
                     || renumber_due
                 {
-                    self.engine.stats.hold[0] += (self.engine.flights.len() >= max_inflight) as u64;
+                    self.engine.stats.hold[0] += (self.engine.flights.len() >= inflight) as u64;
+                    if other_vm {
+                        // It waits for every published flight: the share budget's signal.
+                        self.engine.contended_ns = now;
+                        self.engine.stats.hold[3] += 1;
+                    }
                     break;
                 }
                 if !Arc::ptr_eq(&tail.job, &job) && tail.job.progress.is_pending() {
@@ -738,7 +841,8 @@ impl Firmware {
     }
 
     /// Ready jobs the compute horizon of `job` could take now, besides `job` itself: the
-    /// grouping rules of [`Self::publish_prefix`], at most `max - 1`.
+    /// grouping rules of [`Self::publish_prefix`], at most `max - 1`, within `free_c` computes
+    /// (the free compute slots, or the share budget's cap of them).
     fn horizon_ready(&self, job: &Arc<Job>, mut computes: u32, free_c: u32, max: u32) -> u32 {
         let mut n = 0;
         for j2 in self.engine.pending.iter() {
@@ -941,6 +1045,14 @@ impl Firmware {
         self.engine.stats.prep_from_ns = now_ns();
         let mut lap = Lap::start();
         let free_c = self.slots.free_compute();
+        // Under the share budget (see `publish`) the prefix's computes, horizon included, are
+        // capped by `share_cap`.
+        let cap_c = share_cap(
+            free_c,
+            self.engine.share_ns,
+            job.queue.avg_compute_ns.load(Ordering::Relaxed),
+        );
+        let mut capped = false;
         // After an abort the prefix that rebuilds the render allocators holds renders only (see
         // `publish`): a compute published with it, or behind it before it retired, crashed the
         // 2419 firmware in its progress path (F+0x35568, FAR 0x58) after a recovered hang whose
@@ -948,6 +1060,13 @@ impl Firmware {
         if self.recovery.reinit || self.recovery.fs_resync {
             mixed = false;
         }
+        let posted = if self.recovery.reinit {
+            self.pools.ledger.initial
+        } else {
+            self.pools.ledger.posted
+        };
+        let mesh_floor = self.pools.mesh_floor();
+        let mut prime_mesh = false;
         while end < count {
             let cmd = command(job, end).ok_or(EINVAL)?;
             let render = matches!(cmd, Command::Render(_));
@@ -956,7 +1075,8 @@ impl Firmware {
             }
             match cmd {
                 Command::Compute(_) => {
-                    if computes == free_c {
+                    if computes == cap_c {
+                        capped = cap_c < free_c;
                         break;
                     }
                     computes += 1;
@@ -976,16 +1096,27 @@ impl Firmware {
                     if renders != 0 && (self.recovery.reinit || self.engine.draw == 0) {
                         break;
                     }
+                    let needs_floor = r.mesh_output && posted < mesh_floor;
+                    // Drain live flights and split before this render. Its InitBM
+                    // must run alone, even if a compute precedes it in the job.
+                    if needs_floor && (overlap || end != i) {
+                        break;
+                    }
                     let geo = Geometry::new(&r.cmd, 0);
                     let Some(k) = self.slots.pick_pass(&geo, f.claims.pass_mask) else {
                         break;
                     };
                     f.claims.pass_mask |= 1 << k;
                     f.claims.pass[renders as usize] = k as u32;
+                    f.mesh_output |= r.mesh_output;
+                    prime_mesh = needs_floor;
                     renders += 1;
                 }
             }
             end += 1;
+            if prime_mesh {
+                break;
+            }
         }
         if end == i {
             // Idle: every slot is free.
@@ -1002,7 +1133,7 @@ impl Firmware {
         let mut ahead = overlap && renders != 0 && tuning::SUBMIT_AHEAD;
         if overlap && renders == 0 && end == count && tuning::SUBMIT_AHEAD {
             let max = tuning::COMPUTE_HORIZON.clamp(1, sizes::HORIZON_JOBS);
-            let ready = 1 + self.horizon_ready(job, computes, free_c, max);
+            let ready = 1 + self.horizon_ready(job, computes, cap_c, max);
             let depth = job
                 .queue
                 .owned
@@ -1044,9 +1175,12 @@ impl Firmware {
             // After a recovered render abort the allocator state is not trusted. The priming
             // prefix (also the first after boot) retires before anything is published behind
             // it.
+            // Latch reinit until publication succeeds. A preparation error
+            // must retry InitBM before any render uses the rewritten lists.
+            self.recovery.reinit |= prime_mesh;
             rebuild = self.recovery.reinit || self.engine.draw == 0;
             if self.recovery.reinit {
-                self.init_render_pools(true)?;
+                self.init_render_pools(true, f.mesh_output)?;
                 dev_info!(
                     self.graph.dev.as_ref(),
                     "G15: render allocators re-initialized; InitBM at draw {}\n",
@@ -1114,6 +1248,11 @@ impl Firmware {
                 }
                 if computes + n2 > free_c {
                     hz_stop = Some(2);
+                    break;
+                }
+                if computes + n2 > cap_c {
+                    hz_stop = Some(4);
+                    capped = true;
                     break;
                 }
                 // Without room for another group entry the horizon ends here: the base job
@@ -1218,6 +1357,11 @@ impl Firmware {
             self.renew_deadlines();
         }
         job.progress.set_sent(end);
+        if self.engine.share_ns != 0 && computes != 0 {
+            let s = &mut self.engine.stats;
+            s.share_flights += 1;
+            s.share_capped += capped as u64;
+        }
         if let Some(stop) = hz_stop {
             let s = &mut self.engine.stats;
             s.hz[f.group.len()] += 1;

@@ -13,6 +13,7 @@
 
 #include <kunit/visibility.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
 
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
@@ -521,6 +522,18 @@ static const struct avd_ctrl_desc avd_av1_ctrl_descs[] = {
 		.cfg = {
 			.id = V4L2_CID_APPLE_AVD_AV1_REF_REUSE,
 			.name = "AV1 Reference Reuse Ordered",
+			.type = V4L2_CTRL_TYPE_BOOLEAN,
+			.flags = V4L2_CTRL_FLAG_READ_ONLY,
+			.max = 1,
+			.step = 1,
+			.def = 1,
+		},
+	},
+	{
+		/* Kept by avd-av1.c, see update_dec_buf_info(). */
+		.cfg = {
+			.id = V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED,
+			.name = "AV1 Refresh Frame Flags Unused",
 			.type = V4L2_CTRL_TYPE_BOOLEAN,
 			.flags = V4L2_CTRL_FLAG_READ_ONLY,
 			.max = 1,
@@ -1183,6 +1196,9 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 
 	wait_event(ctx->ref_wait, !READ_ONCE(buf->pins));
 	memset(&buf->comp, 0, sizeof(buf->comp));
+	kfree(buf->av1_cdfs);
+	buf->av1_cdfs = NULL;
+	avd_buf_free(ctx->dev, &buf->av1_seg);
 }
 
 static void avd_buf_queue(struct vb2_buffer *vb)

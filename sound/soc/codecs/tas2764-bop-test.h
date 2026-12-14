@@ -274,4 +274,90 @@ static struct kunit_suite tas2764_bop_test_suite = {
 	.test_cases = tas2764_bop_test_cases,
 };
 
-kunit_test_suite(tas2764_bop_test_suite);
+static unsigned int tas2764_test_read(struct snd_soc_component *component,
+				      unsigned int reg)
+{
+	return 0;
+}
+
+static int tas2764_test_write(struct snd_soc_component *component,
+			       unsigned int reg, unsigned int val)
+{
+	return 0;
+}
+
+static const struct snd_soc_component_driver tas2764_test_driver = {
+	.read = tas2764_test_read,
+	.write = tas2764_test_write,
+};
+
+static void tas2764_test_free_ctl(void *ctl)
+{
+	snd_ctl_free_one(ctl);
+}
+
+static void tas2764_test_independent_gain_limits(struct kunit *test)
+{
+	static const char * const names[] = {
+		"Left Amp Gain Volume", "Right Amp Gain Volume",
+	};
+	static const int limits[] = { 4, 14 };
+	struct snd_soc_component *component;
+	struct snd_ctl_elem_info *info;
+	struct snd_ctl_elem_value *value;
+	struct snd_soc_card *card;
+	struct snd_kcontrol *controls[ARRAY_SIZE(limits)];
+	struct tas2764_controls *amps;
+	int i;
+
+	amps = kunit_kcalloc(test, ARRAY_SIZE(limits), sizeof(*amps), GFP_KERNEL);
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	component = kunit_kzalloc(test, sizeof(*component), GFP_KERNEL);
+	info = kunit_kzalloc(test, sizeof(*info), GFP_KERNEL);
+	value = kunit_kzalloc(test, sizeof(*value), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, amps);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_NOT_NULL(test, component);
+	KUNIT_ASSERT_NOT_NULL(test, info);
+	KUNIT_ASSERT_NOT_NULL(test, value);
+	card->snd_card = kunit_kzalloc(test, sizeof(*card->snd_card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card->snd_card);
+	INIT_LIST_HEAD(&card->snd_card->controls);
+	component->driver = &tas2764_test_driver;
+	mutex_init(&component->io_mutex);
+
+	for (i = 0; i < ARRAY_SIZE(limits); i++) {
+		struct snd_kcontrol_new *gain = &amps[i].controls[TAS2764_AMP_GAIN];
+
+		tas2764_init_controls(&amps[i]);
+		gain->name = names[i];
+		controls[i] = snd_ctl_new1(gain, component);
+		KUNIT_ASSERT_NOT_NULL(test, controls[i]);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, tas2764_test_free_ctl, controls[i]),
+				0);
+		list_add_tail(&controls[i]->list, &card->snd_card->controls);
+		KUNIT_ASSERT_EQ(test, snd_soc_limit_volume(card, names[i], limits[i]), 1);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(limits); i++) {
+		KUNIT_ASSERT_EQ(test, controls[i]->info(controls[i], info), 0);
+		KUNIT_EXPECT_EQ(test, info->value.integer.max, limits[i]);
+	}
+
+	value->value.integer.value[0] = limits[1];
+	KUNIT_EXPECT_EQ(test, controls[0]->put(controls[0], value), -EINVAL);
+	KUNIT_EXPECT_EQ(test, controls[1]->put(controls[1], value), 1);
+}
+
+static struct kunit_case tas2764_gain_test_cases[] = {
+	KUNIT_CASE(tas2764_test_independent_gain_limits),
+	{}
+};
+
+static struct kunit_suite tas2764_gain_test_suite = {
+	.name = "apple-speaker-sn012776-gain",
+	.test_cases = tas2764_gain_test_cases,
+};
+
+kunit_test_suites(&tas2764_bop_test_suite, &tas2764_gain_test_suite);

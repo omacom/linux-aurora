@@ -2661,11 +2661,11 @@
 	 * key unlocks them, and returns them to system mode when the
 	 * request is dropped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-manual-control;
 	};
 };
@@ -2816,6 +2816,8 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Pro";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 /*
@@ -2927,6 +2929,8 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

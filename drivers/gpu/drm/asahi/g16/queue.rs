@@ -16,7 +16,7 @@
 //! EINVAL for a malformed layout, E2BIG beyond the largest SCS-capable UMA pool; a render
 //! whose scratch exceeds the reservation is refused (EINVAL), as on the M4 Pro. The
 //! reservation also sizes the SCS-capable render pools its VM creates for it
-//! ([`super::rt::pool_seeds`]).
+//! ([`crate::rt_scs::pool_seeds`]).
 //!
 //! QUEUE_DESTROY (dropping the queue) drains: the scheduler entity is torn down first, which
 //! waits (killable) until every accepted job has been handed to the engine; the engine then runs
@@ -266,12 +266,7 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = command::parse_stream(
-            bytes,
-            self.cfg.num_clusters,
-            self.cfg.gpu_generation,
-            self.cfg.supports_few_primitives,
-        )?;
+        let parsed = command::parse_stream(bytes, self.cfg)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -283,12 +278,12 @@ impl Queue {
         let guard = self.vm.vm.retain_first_job()?;
         let submission = prepared.validate(
             &command::Context {
+                wide_render_scs: self.cfg.wide_render_scs(),
                 vm: &self.vm.vm,
                 usc_base: self.state.usc_base,
                 active_cores: self.active_cores,
                 render_scs: self.render_scs,
-                max_tile_buffer: self.cfg.max_tile_buffer,
-                supports_few_primitives: self.cfg.supports_few_primitives,
+                cfg: self.cfg,
             },
             &mut self.proof,
         )?;
@@ -375,7 +370,7 @@ impl Queue {
 impl crate::queue::Queue for Queue {
     /// RENDER_RAY_QUERY: the largest scratch layouts of the queue's vertex and fragment stages.
     /// A render's UMA pool serves both stages of one render at a time, so their extra pages add
-    /// up ([`super::rt::required_seeds`]).
+    /// up ([`crate::rt_scs::required_seeds`]).
     fn reserve_render_scs(&mut self, layouts: [u64; 2]) -> Result {
         if !self.cfg.supports_render_scs {
             if layouts == [0; 2] {
@@ -390,7 +385,8 @@ impl crate::queue::Queue for Queue {
             super::rt::ScratchRequest::new(layouts[0])?.pages(),
             super::rt::ScratchRequest::new(layouts[1])?.pages(),
         ];
-        super::rt::required_seeds(self.active_cores, &pages)?;
+        let geometry = super::rt::render_geometry(self.cfg.wide_render_scs());
+        crate::rt_scs::required_seeds(&geometry, self.active_cores, &pages)?;
         self.render_scs = pages;
         Ok(())
     }

@@ -653,23 +653,21 @@ static void avd_av1_preamble_dst_len_test(struct kunit *test)
 		{ "2 GiB INT_MIN boundary", 0x80000000U, 0 },
 		{ "2 GiB + 16 MiB", 0x81000000U, 0 },
 		{ "U32_MAX unaligned", U32_MAX, 0 },
-		{ "exact tail fit", 138240U + 9216U + 51968U, 0 },
-		{ "one byte short of tail", 138240U + 9216U + 51968U - 1U, -EINVAL },
+		{ "exact color tail fit", 138240U, 0 },
+		{ "one byte short of color tail", 138240U - 1U, -EINVAL },
 		{ "undersized 4 KiB", 4096U, -EINVAL },
 	};
 	const dma_addr_t y_out = 0x120000000ULL;
 	const u64 color_sz = 138240ULL;
-	const u64 cdfs_sz = 9216ULL;
-	const u64 seg_sz = 51968ULL;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		dma_addr_t color = 0, probs_out = 0, seg = 0;
+		dma_addr_t color = 0;
 		u64 aligned_dst = (u64)cases[i].dst_len & ~255ULL;
 		int ret;
 
 		ret = avd_av1_kunit_preamble_addrs(cases[i].dst_len, y_out,
-						   &color, &probs_out, &seg);
+						   &color);
 		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].expect_ret, "%s",
 				    cases[i].desc);
 		if (cases[i].expect_ret)
@@ -677,13 +675,68 @@ static void avd_av1_preamble_dst_len_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ_MSG(test, color, y_out + aligned_dst - color_sz,
 				    "%s", cases[i].desc);
-		KUNIT_EXPECT_EQ_MSG(test, probs_out,
-				    y_out + aligned_dst - color_sz - cdfs_sz,
-				    "%s", cases[i].desc);
-		KUNIT_EXPECT_EQ_MSG(test, seg,
-				    y_out + aligned_dst - color_sz - cdfs_sz - seg_sz,
-				    "%s", cases[i].desc);
 	}
+}
+
+static void avd_av1_expect_noncoherent_state(struct kunit *test,
+					     unsigned int nbanks)
+{
+	struct avd_av1_kunit_state_result res = {};
+
+	KUNIT_ASSERT_EQ(test, avd_av1_kunit_noncoherent_state(nbanks, &res), 0);
+	KUNIT_EXPECT_TRUE(test, res.dst_cap_untouched);
+	KUNIT_EXPECT_TRUE(test, res.probs_out_off_capture);
+	KUNIT_EXPECT_TRUE(test, res.updated_cdf_survived);
+	KUNIT_EXPECT_TRUE(test, res.preserved_cdf_survived);
+	KUNIT_EXPECT_TRUE(test, res.error_preserved_cdf);
+	KUNIT_EXPECT_TRUE(test, res.seg_off_capture);
+	KUNIT_EXPECT_TRUE(test, res.hw_seg_copied);
+	KUNIT_EXPECT_TRUE(test, res.cpu_seg_survived);
+	KUNIT_EXPECT_TRUE(test, res.prev_seg_uses_driver_buf);
+	KUNIT_EXPECT_TRUE(test, res.disabled_seg_zeroed);
+	KUNIT_EXPECT_TRUE(test, res.null_vaddr_ok);
+}
+
+static void avd_av1_noncoherent_single_bank_test(struct kunit *test)
+{
+	avd_av1_expect_noncoherent_state(test, 1);
+}
+
+static void avd_av1_noncoherent_multibank_test(struct kunit *test)
+{
+	avd_av1_expect_noncoherent_state(test, 2);
+}
+
+static void avd_av1_multibank_overlap_state_test(struct kunit *test)
+{
+	bool cdf_inherited = false;
+	bool seg_isolated = false;
+	bool retired_cdf_survived = false;
+	bool dst_cap_untouched = false;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_av1_kunit_multibank_overlap(&cdf_inherited,
+							&seg_isolated,
+							&retired_cdf_survived,
+							&dst_cap_untouched),
+			0);
+	KUNIT_EXPECT_TRUE(test, cdf_inherited);
+	KUNIT_EXPECT_TRUE(test, seg_isolated);
+	KUNIT_EXPECT_TRUE(test, retired_cdf_survived);
+	KUNIT_EXPECT_TRUE(test, dst_cap_untouched);
+}
+
+static void avd_av1_adjust_decoded_fmt_tail_test(struct kunit *test)
+{
+	struct v4l2_pix_format_mplane pix = {
+		.width = 1920,
+		.height = 1080,
+		.plane_fmt[0].sizeimage = 1000,
+	};
+
+	avd_av1_fmt_ops.adjust_decoded_fmt(NULL, &pix);
+	/* 1000 aligned to 256 (1024) + aligned 1080p motion field (138240). */
+	KUNIT_EXPECT_EQ(test, pix.plane_fmt[0].sizeimage, 1024U + 138240U);
 }
 
 static struct kunit_case avd_av1_test_cases[] = {
@@ -702,6 +755,10 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_try_frame_params_test),
 	KUNIT_CASE(avd_av1_hdr_common_order_hint_test),
 	KUNIT_CASE(avd_av1_preamble_dst_len_test),
+	KUNIT_CASE(avd_av1_noncoherent_single_bank_test),
+	KUNIT_CASE(avd_av1_noncoherent_multibank_test),
+	KUNIT_CASE(avd_av1_multibank_overlap_state_test),
+	KUNIT_CASE(avd_av1_adjust_decoded_fmt_tail_test),
 	{}
 };
 

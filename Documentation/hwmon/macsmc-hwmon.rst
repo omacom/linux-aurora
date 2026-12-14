@@ -91,6 +91,16 @@ partial result. Keys absent from the firmware are skipped.
 With ``apple,discover-temperatures`` the listed keys add no channels: the
 discovered channel of each listed key, labelled with the key, joins the zone.
 
+Each optional ``die-group-*`` child describes a region of the die by its
+``label`` and an explicit subset of the die keys in ``apple,sensor-keys``.
+The driver appends a read-only ``tempX_input`` for each complete group after
+the individual temperatures. Its ``tempX_label`` is the region name followed
+by " max". The value is the hottest member in millidegrees Celsius, sampled
+sequentially on each read. A missing or unsupported key at probe omits the
+group. A failed, powered-down or implausible sample fails the whole group
+read, including the first one. Reading a group leaves the thermal zone's
+sensor history and fan control unchanged.
+
 The optional ``apple,thermal-pressure-key`` on the same node describes a
 readable signed 32-bit firmware thermal pressure level. Neither feature needs
 a module parameter. Kernels using these properties need an updated device

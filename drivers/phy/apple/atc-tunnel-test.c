@@ -4,90 +4,50 @@
 
 #include "atc-tunnel.h"
 
-static void atc_tunnel_soc_qualification(struct kunit *test)
+static void atc_tunnel_phy_qualification(struct kunit *test)
 {
-	const struct {
-		const char *soc;
-		bool qualified;
-	} cases[] = {
-		{ "apple,t6020", true },
-		{ "apple,t6021", true },
-		{ "apple,t6022", true },
-		{ "apple,t8103", false },
-		{ "apple,t6000", false },
-		{ "apple,t6001", false },
-		{ "apple,t6002", false },
-		{ "apple,t8112", false },
-		{ "apple,t6030", false },
-		{ "apple,t6031", false },
+	static const char t602x[] = "apple,t6020-atcphy\0apple,t8103-atcphy";
+	static const char t8103[] = "apple,t8103-atcphy";
+	static const char root[] = "apple,t6020";
+	struct property compatible = {
+		.name = "compatible", .value = (void *)t602x, .length = sizeof(t602x),
 	};
-	unsigned int i;
+	struct device_node np = { .properties = &compatible };
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].soc,
-			.length = strlen(cases[i].soc) + 1,
-		};
-		struct device_node root = { .properties = &compatible };
-
-		KUNIT_EXPECT_EQ(test, apple_atc_t602x_qualified(&root), cases[i].qualified);
-	}
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_qualified(NULL));
-}
-
-static void atc_tunnel_core_qualification(struct kunit *test)
-{
-	const struct {
-		const char *compatible;
-		u64 base;
-		u64 size;
-		bool valid;
-	} cases[] = {
-		{ "apple,t6020-atcphy", 0x703000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0xb03000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0xf03000000ULL, 0x7048, true },
-		{ "apple,t6020-atcphy", 0x703000000ULL, 0x7047, false },
-		{ "apple,t6020-atcphy", 0x1303000000ULL, 0x4c000, true },
-		{ "apple,t6020-atcphy", 0x2703000000ULL, 0x4c000, false },
-		{ "apple,t8103-atcphy", 0x703000000ULL, 0x4c000, false },
-	};
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		struct property compatible = {
-			.name = "compatible", .value = (void *)cases[i].compatible,
-			.length = strlen(cases[i].compatible) + 1,
-		};
-		struct device_node np = { .properties = &compatible };
-
-		KUNIT_EXPECT_EQ(test,
-				apple_atc_t602x_core_valid(&np, cases[i].base, cases[i].size),
-				cases[i].valid);
-	}
-	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_core_valid(NULL, 0x703000000ULL, 0x7048));
+	KUNIT_EXPECT_TRUE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)t8103;
+	compatible.length = sizeof(t8103);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	compatible.value = (void *)root;
+	compatible.length = sizeof(root);
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(&np));
+	KUNIT_EXPECT_FALSE(test, apple_atc_t602x_phy(NULL));
 }
 
 static void atc_tunnel_wiring_gate(struct kunit *test)
 {
 	const struct {
 		bool own;
-		bool present;
-		bool valid;
+		u64 base;
+		u64 size;
 		int expected;
 	} cases[] = {
-		{ true, true, true, 0 },
-		{ false, true, true, -EOPNOTSUPP },
-		{ false, true, false, -EINVAL },
-		{ true, true, false, -EINVAL },
-		{ false, false, true, -EOPNOTSUPP },
-		{ false, false, false, -EOPNOTSUPP },
+		{ true, 0x703000000ULL, 0x7048, 0 },
+		{ true, 0xb03000000ULL, 0x7048, 0 },
+		{ true, 0xf03000000ULL, 0x7048, 0 },
+		{ true, 0x1303000000ULL, 0x4c000, 0 },
+		{ true, 0x703000000ULL, 0x7047, -EINVAL },
+		{ true, 0x2703000000ULL, 0x4c000, -EINVAL },
+		{ false, 0x703000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x1303000000ULL, 0x4c000, -EOPNOTSUPP },
+		{ false, 0x2703000000ULL, 0x4c000, -EOPNOTSUPP },
 	};
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		KUNIT_EXPECT_EQ(test,
-				apple_atc_t602x_gate(cases[i].own, cases[i].present,
-						     cases[i].valid),
+				apple_atc_t602x_gate(cases[i].own, cases[i].base,
+						     cases[i].size),
 				cases[i].expected);
 }
 
@@ -156,8 +116,7 @@ static struct kunit_case atc_tunnel_cases[] = {
 	KUNIT_CASE(atc_tunnel_t8132_clock_sources),
 	KUNIT_CASE(atc_tunnel_t8132_one_rate),
 	KUNIT_CASE(atc_tunnel_pclk_gates),
-	KUNIT_CASE(atc_tunnel_soc_qualification),
-	KUNIT_CASE(atc_tunnel_core_qualification),
+	KUNIT_CASE(atc_tunnel_phy_qualification),
 	KUNIT_CASE(atc_tunnel_wiring_gate),
 	{},
 };

@@ -872,6 +872,9 @@ impl rtkit::Operations for GpuManager::ver {
     type Data = Arc<GpuManager::ver>;
     type Buffer = RtkitObject;
 
+    // IOVA_KERN_RTKIT_RANGE is in the upper half of the UAT address space.
+    const SIGNED_IOVA: bool = true;
+
     fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
         let dev = &data.dev;
         //dev_info!(dev.as_ref(), "RtKit message: {:#x}:{:#x}\n", ep, msg);

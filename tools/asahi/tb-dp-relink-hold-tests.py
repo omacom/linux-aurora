@@ -96,7 +96,7 @@ FUNCTIONS = [
     ('tb', 'tb_dp_relink_activation'), ('tb', 'tb_dp_relink_settle'),
     ('tb', 'tb_dp_relink_settle_tunnel'), ('tb', 'tb_dp_host_drop_relink_up'),
     ('tb', 'tb_dp_host_shares_rate'), ('tb', 'tb_tunnel_is_host_dp'), ('tb', 'tb_dp_host_tunnels'),
-    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_relink_wanted'),
+    ('tb', 'tb_dp_host_free_pairs'), ('tb', 'tb_dp_out_cap_hbr3'), ('tb', 'tb_dp_host_tunnel_wide_hbr3'), ('tb', 'tb_dp_host_shared_hbr3'), ('tb', 'tb_dp_relink_wanted'),
     ('tb', 'tb_dp_tunnel_inactive'), ('tb', 'tb_dp_relink_kept'), ('tb', 'tb_dp_relink_held_on'),
     ('tb', 'tb_dp_host_clear_relink'), ('tb', 'tb_dp_host_cancel_relink_up'),
     ('tb', 'tb_dp_relink_arm'), ('tb', 'tb_dp_relink_enter'), ('tb', 'tb_dp_relink_exit'),
@@ -113,6 +113,12 @@ FUNCTIONS = [
 # name -> (source, old, new): each puts one piece back as it was, or takes a fix out.
 MUTATIONS = {
     # The hold itself, and the wakeup that brings the held pair up.
+    'wide-hbr3-read-error-skips': ('tb',
+                                   '\t\t\t\tif (!ok)\n\t\t\t\t\tshared_hbr3 = false;\n\t\t\t\telse if (!wide)\n\t\t\t\t\tcontinue;',
+                                   '\t\t\t\tif (!wide)\n\t\t\t\t\tcontinue;'),
+    'wide-hbr3-downgrades-hbr2': ('tb',
+                                  '\tif (shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",',
+                                  '\tif (false && shared_hbr3) {\n\t\t\t\ttb_tunnel_info(above, "another DP tunnel is wanted: re-pairing at up to %u Mb/s per lane\\n",'),
     'relink-under-activate': ('tb', 'return action == TB_DP_RELINK_NOW && dprx_pending ? TB_DP_RELINK_HOLD : action;',
                               'return action;'),
     'no-wakeup': ('tb', '\t/* A re-link held for this tunnel\'s display may go ahead now. */\n\ttb_dp_relink_unhold(tb);\n',
@@ -428,8 +434,41 @@ enum { TB_TUNNEL_ACTIVATED, TB_TUNNEL_DEACTIVATED };
 enum { PORT_LANE, PORT_DPIN, PORT_DPOUT };
 struct device { int unused; };
 struct tb_switch;
-struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; struct list_head list; };
-struct tb_switch { struct tb *tb; u64 route; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
+#define TB_CFG_PORT 1
+#define DP_LOCAL_CAP 0x04
+#define DP_REMOTE_CAP 0x05
+#define DP_COMMON_CAP 0x07
+#define DP_COMMON_CAP_RATE_MASK (0xfU << 8)
+#define DP_COMMON_CAP_RATE_SHIFT 8
+#define DP_COMMON_CAP_RATE_HBR3 0x3
+#define DP_COMMON_CAP_LANES_MASK (0x7U << 12)
+#define DP_COMMON_CAP_LANES_SHIFT 12
+#define DP_COMMON_CAP_2_LANES 0x1
+#define DP_COMMON_CAP_DPRX_DONE BIT(31)
+struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; int cap_adap; u32 dp_local_cap; u32 dp_common_cap; int dp_common_reads_left; struct list_head list; };
+struct tb_switch { struct tb *tb; u64 route; unsigned int generation; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
+static int tb_port_read(struct tb_port *p, void *b, int s, u32 o, u32 l)
+{
+    u32 val = 0;
+
+    if (!p->cap_adap)
+        return -ENODEV;
+    if (o == (u32)(p->cap_adap + DP_LOCAL_CAP)) {
+        val = p->dp_local_cap;
+    } else if (o == (u32)(p->cap_adap + DP_COMMON_CAP)) {
+        if (p->dp_common_reads_left > 0) {
+            if (--p->dp_common_reads_left == 0)
+                p->dp_common_reads_left = -1;
+        } else if (p->dp_common_reads_left < 0) {
+            return -EIO;
+        }
+        val = p->dp_common_cap;
+    }
+    if (!val)
+        return -ENODEV;
+    *(u32 *)b = val;
+    return 0;
+}
 #define tb_switch_for_each_port(sw, p) \
     for ((p) = &(sw)->ports[1]; (p) <= &(sw)->ports[(sw)->config.max_port_number]; (p)++)
 struct tb_nhi;
@@ -563,15 +602,29 @@ static struct tb_tunnel *tb_find_tunnel(struct tb *tb, int type, struct tb_port 
             return t;
     return NULL;
 }
-/* tb_find_dp_out(): the first free DP OUT of another router */
+/* tb_find_dp_out(): prefer a <= 2-lane HBR3 DP OUT on shared-rate hosts */
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
-    struct tb_port *p;
+    struct tb_port *p, *fallback = NULL;
+    bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
+                         (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
 
-    list_for_each_entry(p, &domain_cm.dp_resources, list)
-        if (tb_port_is_dpout(p) && !p->enabled && p->sw != in->sw)
+    list_for_each_entry(p, &domain_cm.dp_resources, list) {
+        u32 rate, lanes;
+
+        if (!tb_port_is_dpout(p) || p->enabled || p->sw == in->sw)
+            continue;
+        if (!prefer_narrow)
             return p;
-    return NULL;
+        rate = (p->dp_local_cap & DP_COMMON_CAP_RATE_MASK) >> DP_COMMON_CAP_RATE_SHIFT;
+        lanes = (p->dp_local_cap & DP_COMMON_CAP_LANES_MASK) >> DP_COMMON_CAP_LANES_SHIFT;
+        if (p->dp_local_cap && rate >= DP_COMMON_CAP_RATE_HBR3 &&
+            lanes <= DP_COMMON_CAP_2_LANES)
+            return p;
+        if (!fallback)
+            fallback = p;
+    }
+    return fallback;
 }
 static u64 next_generation = 1;
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
@@ -955,6 +1008,90 @@ static u64 hold_under_activate(void)
 }
 
 /* Cold plug, then an unplug and a replug: the held pair comes up through the real DPRX work. */
+/*
+ * A 4-lane HBR3 sink comes up alone at HBR3 x4 before a 2-lane HBR3 sink
+ * arrives (for example on a dock replug). Instead of downgrading the shared
+ * rate to HBR2 (which starves the 2-lane sink to HBR2 x2), the wide HBR3
+ * tunnel is torn down and both displays are paired afresh at HBR3 with the
+ * 2-lane sink paired first.
+ */
+static void case_shared_hbr3_wide_repair(void)
+{
+    u32 hbr3_x4 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (3U << DP_COMMON_CAP_LANES_SHIFT);
+    u32 hbr3_x2 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (DP_COMMON_CAP_2_LANES << DP_COMMON_CAP_LANES_SHIFT);
+    struct tb_tunnel *a, *t0, *t1;
+
+    dock.generation = 2;
+    IN0->cap_adap = IN1->cap_adap = 1;
+    OUT0->cap_adap = OUT1->cap_adap = 1;
+    OUT0->dp_local_cap = hbr3_x4;
+    OUT1->dp_local_cap = hbr3_x2;
+
+    /* 4-lane sink plugs in first and settles at HBR3 x4 */
+    locked_plug(OUT0);
+    advance(10);
+    a = tunnel_on(IN0);
+    CHECK(a && a->dst_port == OUT0 && a->host_rate_limit == 8100);
+    IN0->dp_common_cap = hbr3_x4 | DP_COMMON_CAP_DPRX_DONE;
+    display_takes(DP0);
+    dprx_done(a);
+    advance(100);
+
+    /* 2-lane HBR3 sink arrives: wide HBR3 tunnel is torn down and re-paired at HBR3 */
+    locked_plug(OUT1);
+    advance(100);
+    t0 = tunnel_on(IN0);
+    t1 = tunnel_on(IN1);
+    CHECK(t0 && t1);
+    CHECK(t0->host_rate_limit == 8100 && t1->host_rate_limit == 8100);
+    CHECK(t0->dst_port == OUT1 && t1->dst_port == OUT0);
+    CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 1);
+    CHECK(logged("re-linking at up to 5400 Mb/s per lane") == 0);
+}
+
+/*
+ * If DP_COMMON_CAP succeeds on the first scan (reporting HBR3 x4) and fails on
+ * the second scan in tb_dp_host_rate_limit(), never treat the unreadable active
+ * tunnel as narrow or return 8100 with it still active: fall back to HBR2.
+ */
+static void case_shared_hbr3_wide_read_error(void)
+{
+    u32 hbr3_x4 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (3U << DP_COMMON_CAP_LANES_SHIFT);
+    u32 hbr3_x2 = (DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT) |
+                  (DP_COMMON_CAP_2_LANES << DP_COMMON_CAP_LANES_SHIFT);
+    struct tb_tunnel *a, *t0, *t1;
+
+    dock.generation = 2;
+    IN0->cap_adap = IN1->cap_adap = 1;
+    OUT0->cap_adap = OUT1->cap_adap = 1;
+    OUT0->dp_local_cap = hbr3_x4;
+    OUT1->dp_local_cap = hbr3_x2;
+
+    locked_plug(OUT0);
+    advance(10);
+    a = tunnel_on(IN0);
+    CHECK(a && a->dst_port == OUT0 && a->host_rate_limit == 8100);
+    IN0->dp_common_cap = hbr3_x4 | DP_COMMON_CAP_DPRX_DONE;
+    display_takes(DP0);
+    dprx_done(a);
+    advance(100);
+
+    /* Allow only the first scan's DP_COMMON_CAP read; fail the second scan. */
+    IN0->dp_common_reads_left = 1;
+    locked_plug(OUT1);
+    advance(100);
+    t0 = tunnel_on(IN0);
+    t1 = tunnel_on(IN1);
+    CHECK(t0 && t1);
+    CHECK(t0 != a);
+    CHECK(t0->host_rate_limit == 5400 && t1->host_rate_limit == 5400);
+    CHECK(logged("re-linking at up to 5400 Mb/s per lane (was 8100)") == 1);
+    CHECK(logged("re-pairing at up to 8100 Mb/s per lane") == 0);
+}
+
 static void case_cold_plug(void)
 {
     struct tb_tunnel *a;
@@ -1967,6 +2104,10 @@ int main(int argc, char **argv)
         case_relink_up_timeout(false);
     else if (!strcmp(c, "relink-up-timeout-fallback"))
         case_relink_up_timeout(true);
+    else if (!strcmp(c, "shared-hbr3-wide-repair"))
+        case_shared_hbr3_wide_repair();
+    else if (!strcmp(c, "shared-hbr3-wide-read-error"))
+        case_shared_hbr3_wide_read_error();
     else if (!strcmp(c, "cold-plug-replug"))
         case_cold_plug();
     else if (!strcmp(c, "pipeline-wait"))
@@ -2014,7 +2155,7 @@ int main(int argc, char **argv)
 }
 '''
 
-CASES = ['cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
+CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 'cold-plug-replug', 'pipeline-wait', 'retry-in-flight-handed', 'retry-in-flight-refused',
          'retire-before-retry', 'timeout-second-stays', 'timeout-second-gone', 'frozen-then-thaw',
          'stopping', 'relink-up-dprx-done', 'relink-up-pipeline-wait',
          'retry-stalled-m1', 'retry-stalled-m3', 'retry-stalled-m4', 'retry-stalled-m5',

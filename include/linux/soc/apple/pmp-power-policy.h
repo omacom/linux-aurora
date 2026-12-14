@@ -91,6 +91,30 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 	s->good = 0;
 }
 
+/* Shift policy timestamps forward by the paused span across system sleep or an
+ * aborted suspend so paused time neither counts as a telemetry gap nor refills
+ * the energy bucket, while preserving the pre-suspend sample age and any
+ * already-expired budget.
+ */
+static inline void apple_pmp_power_resume(struct apple_pmp_power_policy *s,
+					  unsigned long long pause_ns,
+					  unsigned long long now)
+{
+	unsigned long long paused;
+
+	if (!pause_ns || now <= pause_ns)
+		return;
+	paused = now - pause_ns;
+	if (s->last_ns && s->last_ns <= pause_ns)
+		s->last_ns += paused;
+	if (s->zero_ns && s->zero_ns <= pause_ns)
+		s->zero_ns += paused;
+	if (s->change_ns && s->change_ns <= pause_ns)
+		s->change_ns += paused;
+	if (s->tune_ns && s->tune_ns <= pause_ns)
+		s->tune_ns += paused;
+}
+
 /* Release the largest weighted restriction, round-robin on ties. */
 static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
 					   unsigned long long now,

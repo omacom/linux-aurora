@@ -29,7 +29,7 @@
 		label = "SMC PH3R";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "SMC PHPC";
 	};

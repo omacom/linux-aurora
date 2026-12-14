@@ -110,6 +110,15 @@
 			power-domains = <&ps_t6030_lw30>;
 		};
 
+		ps_t6030_atc3_usb_aon: power-controller@f {
+			#power-domain-cells = <0>;
+		};
+
+		ps_t6030_atc3_usb: power-controller@10 {
+			#power-domain-cells = <0>;
+			power-domains = <&ps_t6030_atc3_usb_aon>, <&ps_t6030_atc3_common>;
+		};
+
 		atcphy0-t8132 {
 			compatible = "apple,t8132-atcphy";
 			power-domains = <&ps_t8132_usb>;
@@ -119,6 +128,12 @@
 			compatible = "apple,t6030-atcphy";
 			apple,idle-power-off;
 			power-domains = <&ps_t6030_atc3_common>;
+		};
+
+		atcphy3-t6030-dp-usb {
+			compatible = "apple,t6030-atcphy";
+			apple,idle-power-off;
+			power-domains = <&ps_t6030_atc3_usb>;
 		};
 
 		atcphy3-t6030-dp-aon {

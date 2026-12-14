@@ -4,11 +4,14 @@
 
 /*
  * SIO nodes for the probe test: an M1 one, and T6030 ones with the tables of a
- * T6030-aware boot loader and of an earlier one. The container is not a bus, so
- * nothing binds to them; the test calls the probe itself.
+ * T6030-aware boot loader and of an earlier one, and T6031 handoffs.
+ * The container is not a bus, so nothing binds to the nodes. The tests
+ * call the probe directly.
  */
 &{/} {
 	sio-probe-test {
+		/* Do not create a platform device for the overlay container. */
+		status = "disabled";
 		#address-cells = <2>;
 		#size-cells = <2>;
 
@@ -52,6 +55,49 @@
 						     0xf 0x34 0x10 0x1e000 0x30d 0x54 0x30e 0x4000
 						     0x1a 0x58 0x1b 0x40 0x22 0x59 0x23 0xa0
 						     0x1c 0x5a 0x1d 0x40>;
+		};
+
+		/* The first parameter append failed after reserving memory. */
+		stage1: sio-t6031-stage1 {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
+			status = "okay";
+		};
+
+		stage2: sio-t6031-stage2 {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
+			status = "disabled";
+		};
+
+		t6031_w: t6031-window {
+			/* short_map must not borrow the full windows that follow. */
+			iommu-addresses = <&short_map 0x100 0x118000 0 0x4000>,
+					  <&stage1 0x100 0x118000 0 0x2d000>,
+					  <&stage2 0x100 0x118000 0 0x2d000>,
+					  <&complete 0x100 0x118000 0 0x2d000>,
+					  <&partial 0x100 0x118000 0 0x2d000>;
+		};
+
+		short_map: sio-t6031-short {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
+		};
+
+		/* Only the first two of these three consumers own a mapping. */
+		complete: sio-t6031-complete {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
+		};
+
+		partial: sio-t6031-partial {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
+		};
+
+		sio-t6031-sibling {
+			compatible = "apple,t6031-sio", "apple,sio";
+			memory-region = <&t6031_w>;
 		};
 	};
 };

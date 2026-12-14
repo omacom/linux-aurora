@@ -14,7 +14,6 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
-#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
@@ -25,6 +24,8 @@ static const void *pmp_data;
 static struct device *pmp_device;
 /* The firmware is stopped for a system sleep. */
 static bool pmp_asleep;
+/* Terminal hibernation restore failure: keep the bridge failed closed. */
+static bool pmp_restore_failed;
 
 /*
  * After a hibernation restore the boot loader has cold-restarted the PMP
@@ -61,7 +62,7 @@ static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (action == PM_HIBERNATION_PREPARE) {
 		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
 		scoped_guard(mutex, &pmp_lock) {
-			if (pmp_device) {
+			if (pmp_device && !pmp_restore_failed) {
 				struct device *dart = pmp_dart(pmp_device);
 
 				if (dart) {
@@ -76,19 +77,30 @@ static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 		return NOTIFY_DONE;
 	/* Serialize against unregister in Drop, as the power-command path does. */
 	guard(mutex)(&pmp_lock);
-	if (pmp_data) {
+	if (pmp_data && !pmp_restore_failed) {
 		struct device *dart = pmp_dart(pmp_device);
+		int ret;
 
 		if (dart) {
-			int ret = apple_dart_display_restore(dart);
-
+			ret = apple_dart_display_restore(dart);
 			if (ret && pmp_device)
-				dev_warn(pmp_device,
-					 "hibernation: DART restore failed: %d\n", ret);
+				dev_err(pmp_device,
+					"hibernation: DART restore failed: %d\n", ret);
 			put_device(dart);
+		} else {
+			if (pmp_device)
+				dev_err(pmp_device,
+					"hibernation: PMP DART unavailable\n");
+			ret = -ENODEV;
 		}
-		if (!apple_pmp_restore(pmp_data) && pm_hibernate_restored_cold())
+		if (ret) {
+			pmp_restore_failed = true;
+			apple_pmp_fail_restore(pmp_data, ret);
+		} else if (apple_pmp_restore(pmp_data)) {
+			pmp_restore_failed = true;
+		} else if (pm_hibernate_restored_cold()) {
 			apple_pmp_report_wake(pmp_device, false);
+		}
 	}
 	return NOTIFY_DONE;
 }
@@ -106,6 +118,7 @@ int apple_pmp_register(struct device *dev, const void *data)
 			return -EBUSY;
 		pmp_data = data;
 		pmp_device = dev;
+		pmp_restore_failed = false;
 	}
 	/*
 	 * Outside pmp_lock: the notifier chain's lock is taken around the
@@ -124,6 +137,7 @@ void apple_pmp_unregister(const void *data)
 		if (pmp_data == data) {
 			pmp_data = NULL;
 			pmp_device = NULL;
+			pmp_restore_failed = false;
 			was_registered = true;
 		}
 	}
@@ -135,21 +149,39 @@ int apple_pmp_link_device(struct device *consumer)
 {
 	struct device_node *node;
 	struct device *supplier = NULL;
-	struct device_link *link;
+	bool bound;
+	int ret;
 
 	node = of_parse_phandle(consumer->of_node, "apple,pmp", 0);
 	if (!node)
 		return -EINVAL;
 	scoped_guard(mutex, &pmp_lock) {
-		if (pmp_device && pmp_device->of_node == node && device_is_bound(pmp_device))
+		if (pmp_device && pmp_device->of_node == node)
 			supplier = get_device(pmp_device);
 	}
 	of_node_put(node);
 	if (!supplier)
 		return -EPROBE_DEFER;
-	link = device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (consumer == supplier) {
+		put_device(supplier);
+		return -EINVAL;
+	}
+	device_lock(supplier);
+	bound = device_is_bound(supplier) &&
+		READ_ONCE(supplier->links.status) == DL_DEV_DRIVER_BOUND;
+	if (bound) {
+		scoped_guard(mutex, &pmp_lock)
+			bound = pmp_device == supplier;
+	}
+	if (!bound) {
+		device_unlock(supplier);
+		put_device(supplier);
+		return -EPROBE_DEFER;
+	}
+	ret = device_link_add(consumer, supplier, DL_FLAG_AUTOREMOVE_CONSUMER) ? 0 : -EINVAL;
+	device_unlock(supplier);
 	put_device(supplier);
-	return link ? 0 : -EINVAL;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_link_device);
 
@@ -163,6 +195,8 @@ int apple_pmp_set_device_power(u8 command, u16 device_id, u32 enabled)
 	guard(mutex)(&pmp_lock);
 	if (!pmp_data)
 		return -ENODEV;
+	if (pmp_restore_failed)
+		return -EIO;
 	if (pmp_asleep)
 		return -EAGAIN;
 	/* The matched native report must be ready; never use an elapsed-time fallback. */
@@ -241,6 +275,8 @@ int apple_pmp_t602x_agx_vote(bool enable)
 
 	scoped_guard(mutex, &pmp_lock) {
 		if (pmp_data) {
+			if (pmp_restore_failed)
+				return -EIO;
 			if (pmp_asleep)
 				return -EAGAIN;
 			if (!of_device_is_compatible(pmp_device->of_node, "apple,t6020-pmp-v2"))
@@ -266,6 +302,8 @@ int apple_pmp_t6030_gpu_ready(void)
 	guard(mutex)(&pmp_lock);
 	if (!pmp_data)
 		return -ENODEV;
+	if (pmp_restore_failed)
+		return -EIO;
 	if (pmp_asleep)
 		return -EAGAIN;
 	ret = apple_pmp_report_set_t6030_gfx(pmp_device, false);
@@ -419,7 +457,11 @@ static int apple_pmp_suspend_late(struct device *dev)
 		return 0;
 
 	guard(mutex)(&pmp_lock);
-	if (pmp_device != dev || pmp_asleep)
+	if (pmp_device != dev)
+		return 0;
+	if (pmp_restore_failed)
+		return -EIO;
+	if (pmp_asleep)
 		return 0;
 	if (apple_pmp_stop_late(dev)) {
 		/*
@@ -458,7 +500,7 @@ static int apple_pmp_resume_early(struct device *dev)
 	int ret;
 
 	guard(mutex)(&pmp_lock);
-	if (!pmp_asleep)
+	if (!pmp_asleep || pmp_restore_failed)
 		return 0;
 	/* Left for the commit: if the sleep was refused before it, the firmware never idled. */
 	if (pmp_commit_used) {

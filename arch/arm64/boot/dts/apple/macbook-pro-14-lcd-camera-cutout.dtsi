@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 
 &dcp {
+	apple,panel-size = <3024 1964>;
 	/* Geometry inferred from the 16-inch LCD notch at the same pixel density. */
 	apple,panel-cutout = <3024 1964 1328 0 368 63 0 20>;
+	/* Concave top-edge notch join fillet (~1.0 mm at 254 ppi). */
+	apple,panel-cutout-join-radius = <10>;
+	/* Top corners rounded (~3.87 mm at 254 ppi); bottom corners square. */
+	apple,panel-corner-radius = <39 0>;
 };

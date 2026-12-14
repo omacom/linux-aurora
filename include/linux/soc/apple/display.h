@@ -15,9 +15,6 @@ struct device;
 /* Initial native display admission, before starting retained GPU firmware. */
 int apple_drm_link_device(struct device *consumer,
 			  const struct device_node *display_node);
-int apple_drm_t6030_link_device(struct device *consumer);
-int apple_drm_t6031_link_device(struct device *consumer);
-int apple_drm_t8132_link_device(struct device *consumer);
 
 /* T6041 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6041_DCP_26B123_UUID "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
@@ -103,124 +100,6 @@ static inline bool apple_t6041_dcp_v27_2(const struct device_node *np)
 static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 {
 	return apple_t6041_dcp_any_v27_2(np, "apple,t6041-dcpext");
-}
-
-/*
- * Capture drivers own these kinds from admission through their last sample.
- * Admission succeeds only after the internal panel confirms the matching mix.
- * On camera start, -EOPNOTSUPP means there is no supported indicator provider.
- */
-enum apple_dcp_capture_kind {
-	APPLE_DCP_CAPTURE_CAMERA,
-	APPLE_DCP_CAPTURE_HQ_MIC,
-	APPLE_DCP_CAPTURE_LP_MIC,
-};
-
-/*
- * apple_dcp_capture_start() admitted the capture while the internal panel is
- * off and another display is lit. The capture is held like one admitted with
- * a confirmed indicator (stop it the same way), but until the panel lights
- * the kernel's indicator is on no lit screen: report the capture as not
- * covered by the kernel, so the desktop shows its own.
- */
-#define APPLE_DCP_CAPTURE_PANEL_OFF 2
-
-static inline bool apple_dcp_camera_indicator_described(const struct device_node *np)
-{
-	return of_node_name_eq(np, "dcp") &&
-		of_property_present(np, "apple,camera-indicator-surface");
-}
-
-#if IS_REACHABLE(CONFIG_DRM_APPLE)
-int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
-				   bool on);
-int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind);
-bool apple_dcp_capture_indicator_visible(struct device *dcp, enum apple_dcp_capture_kind kind);
-bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
-#else
-static inline int apple_dcp_capture_indicator_set(struct device *dcp,
-						  enum apple_dcp_capture_kind kind, bool on)
-{
-	if (!on)
-		return 0;
-	return kind == APPLE_DCP_CAPTURE_CAMERA ? -EOPNOTSUPP : -ENODEV;
-}
-
-static inline int apple_dcp_capture_start(struct device *dcp, enum apple_dcp_capture_kind kind)
-{
-	return -ENODEV;
-}
-
-static inline bool apple_dcp_capture_indicator_visible(struct device *dcp,
-						       enum apple_dcp_capture_kind kind)
-{
-	return false;
-}
-
-static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
-{
-	return apple_dcp_camera_indicator_described(np);
-}
-#endif
-
-static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
-{
-	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
-}
-
-/*
- * For a capture device whose DT property @prop names the display that confirms
- * its indicator. Starting returns what apple_dcp_capture_start() returns (0 or
- * APPLE_DCP_CAPTURE_PANEL_OFF: held until stopped), 1 when the device has no
- * such property (admitted
- * without an indicator, nothing held), or a negative error.
- */
-static inline int apple_dcp_capture_gate_of(struct device *dev, const char *prop,
-					    enum apple_dcp_capture_kind kind, bool on)
-{
-	struct platform_device *dcp;
-	struct device_node *node;
-	int ret;
-
-	if (!of_property_present(dev->of_node, prop))
-		return 1;
-
-	node = of_parse_phandle(dev->of_node, prop, 0);
-	if (!node)
-		return on ? -ENODEV : 0;
-
-	dcp = of_find_device_by_node(node);
-	of_node_put(node);
-	if (!dcp)
-		return on ? -ENODEV : 0;
-
-	ret = on ? apple_dcp_capture_start(&dcp->dev, kind) :
-		   apple_dcp_capture_indicator_set(&dcp->dev, kind, false);
-	put_device(&dcp->dev);
-	return ret;
-}
-
-/*
- * Whether the kernel shows the indicator for every sample of a capture device
- * whose DT property @prop names its display: that display is available and
- * declares an indicator surface. The device's gate then refuses capture while
- * the display cannot confirm the indicator. A camera on a display profile
- * without a completion hook is admitted without one: callers check
- * apple_dcp_camera_indicator_unsupported() for that once the display is bound.
- */
-static inline bool apple_dcp_capture_owned_of(const struct device_node *np,
-					      const char *prop)
-{
-	struct device_node *dcp;
-	bool owned;
-
-	if (!IS_REACHABLE(CONFIG_DRM_APPLE) || !np)
-		return false;
-	dcp = of_parse_phandle(np, prop, 0);
-	owned = dcp && of_device_is_available(dcp) &&
-		of_property_present(dcp, "apple,camera-indicator-surface");
-	of_node_put(dcp);
-	return owned;
 }
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */

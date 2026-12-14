@@ -39,11 +39,6 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0xba). */
 #include "t6050-isp.dtsi"
 
-/* No camera indicator light: capture waits for the indicator on the panel. */
-&isp0 {
-	apple,camera-indicator = <&dcp>;
-};
-
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP; no speakers */
 #include "t6050-k114.dtsi"
 
@@ -154,6 +149,7 @@
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
 	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
 #include "t6050-k114s-pmp-tunables.dtsi"

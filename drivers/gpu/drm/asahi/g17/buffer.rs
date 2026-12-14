@@ -716,7 +716,7 @@ impl MetricsLease {
         // window's start (InitData::bind_m5_metrics), so place the entry where its offset puts
         // it there.
         let fixed = super::J813_FORMS.load(Ordering::Relaxed).then(|| {
-            let at = compact::WINDOW.start + offset as u64;
+            let at = compact::window().start + offset as u64;
             compact::PairObject::Metrics.map_at(&self.backing, vm, offset..offset + pitch, at,
                 mmu::PROT_GPU_SHARED_RW).ok()
         }).flatten();

@@ -946,17 +946,25 @@ void mt_awdl_wiphy_setup(struct mt7932 *m)
 	m->wiphy->n_iface_combinations = ARRAY_SIZE(combinations);
 }
 
-int mt_awdl_register(struct mt7932 *m)
+#if !IS_ENABLED(CONFIG_KUNIT)
+static
+#endif
+struct net_device *mt_awdl_alloc_netdev(struct mt7932 *m)
 {
 	struct net_device *netdev;
 	u8 mac[ETH_ALEN];
-	int ret;
 
-	if (!mac_pton(awdl_bssid, m->awdl.bssid))
-		return -EINVAL;
-	netdev = alloc_etherdev(sizeof(m));
+	/*
+	 * Use NET_NAME_PREDICTABLE so udev's NamePolicy=kernel keeps awdl%d,
+	 * parent the netdev under wiphy->dev (which has no of_node) so udev's
+	 * devicetree onboard naming cannot emit ID_NET_NAME_ONBOARD=wld0 as
+	 * either primary name or altname on the station's slot, and give it a
+	 * distinct dev_port so PCI path naming never collides with the station.
+	 */
+	netdev = alloc_netdev(sizeof(m), "awdl%d", NET_NAME_PREDICTABLE,
+			      ether_setup);
 	if (!netdev)
-		return -ENOMEM;
+		return NULL;
 	*(struct mt7932 **)netdev_priv(netdev) = m;
 	m->awdl.wdev.wiphy = m->wiphy;
 	/*
@@ -972,14 +980,27 @@ int mt_awdl_register(struct mt7932 *m)
 	netdev->max_mtu = ETH_DATA_LEN - MT7932_AWDL_ENCAP_LEN;
 	netdev->mtu = netdev->max_mtu;
 	netdev->needed_headroom = MT7932_AWDL_ENCAP_LEN;
-	SET_NETDEV_DEV(netdev, &m->pdev->dev);
+	netdev->dev_port = 1;
+	SET_NETDEV_DEV(netdev, &m->wiphy->dev);
 	ether_addr_copy(mac, m->mac);
 	mac[0] |= 0x02;
 	mac[5] ^= 0x01;
 	eth_hw_addr_set(netdev, mac);
 	ether_addr_copy(netdev->perm_addr, mac);
-	strscpy(netdev->name, "awdl0", IFNAMSIZ);
 	netif_carrier_off(netdev);
+	return netdev;
+}
+
+int mt_awdl_register(struct mt7932 *m)
+{
+	struct net_device *netdev;
+	int ret;
+
+	if (!mac_pton(awdl_bssid, m->awdl.bssid))
+		return -EINVAL;
+	netdev = mt_awdl_alloc_netdev(m);
+	if (!netdev)
+		return -ENOMEM;
 	m->awdl.netdev = netdev;
 	ret = register_netdev(netdev);
 	if (ret) {

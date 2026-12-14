@@ -717,6 +717,26 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B ((1ULL) << 55)
 
+/*
+ * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE: G18: firmware partial-render
+ * store programs force depth store (ZLS bit 19, plus compressed store bit 6
+ * when a depth aux buffer is attached) whenever a depth attachment is bound,
+ * even when the render-pass boundary ZLS word clears depth store (e.g.
+ * STORE_OP_DONT_CARE / precise final ZLS store elision). Without this bit,
+ * G18 partial-render store programs copy zls_control verbatim for depth, so
+ * userspace must keep depth store forced on passes that may overflow TVB. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE ((1ULL) << 56)
+
+/*
+ * DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES: Native traversal with per-dispatch
+ * COMPUTE_RESOURCES and per-stage RENDER_RESOURCES_V2 SCS entries. Use the
+ * compute command's intersection fields, leave the legacy render ray-query
+ * and queue reservation fields zero. Independent of BOUNDED_AS_BUILD.
+ */
+#define DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES ((1ULL) << 57)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 

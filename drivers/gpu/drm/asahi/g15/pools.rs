@@ -82,6 +82,10 @@ static_assert!(buffer::MAX_BLOCKS as u64 * buffer::BLOCK_BYTES == client::PB_HEA
 static_assert!(buffer::PAGE_LIST_SIZE as u64 == client::PB_PAGE_LIST_SIZE);
 static_assert!(uma_manager::SEEDS == sizes::FREELIST_SEED);
 static_assert!(uma_pools::POOL_SIZE == sizes::POOL_SIZE);
+// The render managers' pool-table entry count (+0x44) covers their eight 0x40-byte rows.
+static_assert!(
+    uma_manager::UNK_44_VALUE as usize == uma_pools::POOLS * uma_pools::POOL_TABLE_STRIDE / 8
+);
 // The ledger keeps the driver's PB maximum: it is not capped by [`growth::MAX_POSTED`]. The
 // initial posting (`tuning::PB_BLOCKS`) is clamped to MIN_BLOCKS..=PB_MAX_BLOCKS.
 static_assert!(tuning::PB_MAX_BLOCKS <= growth::MAX_POSTED);
@@ -200,6 +204,8 @@ pub(crate) struct Pools {
     chunks: KVec<PbChunk>,
     /// The PB growth ledger since the last (re)initialization.
     pub(crate) ledger: Ledger,
+    /// Initial posting of the live PB generation (including any mesh floor).
+    init_blocks: u32,
     /// C1 names the current initial pages.
     c1_written: bool,
     /// The unanswered-at-the-maximum warning was given since the last initialization.
@@ -429,6 +435,7 @@ impl Pools {
             pb_pages,
             pb_blocks,
             chunks,
+            init_blocks: ledger.initial,
             ledger,
             c1_written: false,
             exhausted_logged: false,
@@ -470,7 +477,10 @@ impl Pools {
     /// Writes the initial allocator state: UMA pools, freelists and managers; the PB lists,
     /// manager and counters. The firmware owns them once published; rewritten (zeroed first)
     /// only after a recovered render abort, followed by a fresh InitBM.
-    fn init(&mut self) -> Result {
+    fn init(&mut self, initial: u32) -> Result {
+        if initial > self.ledger.backed || initial > self.soft_max() {
+            return Err(EINVAL);
+        }
         for e in 0..2 {
             let uma = &self.uma[e];
             let manager = &self.live.uma_manager[e];
@@ -508,6 +518,8 @@ impl Pools {
         // The backing is kept. In every profile the block list declares its real 4096-record
         // capacity.
         self.ledger.reinit();
+        self.ledger.posted = initial;
+        self.init_blocks = initial;
         self.exhausted_logged = false;
         self.reclaim_pending = false;
         if tuning::PB_GROW {
@@ -525,10 +537,6 @@ impl Pools {
             self.pb_blocks.fill(0, 0, buffer::BLOCK_LIST_SIZE)?;
         }
         let heap = client::PB_HEAP;
-        let initial = self.ledger.initial;
-        if initial > self.ledger.backed {
-            return Err(EINVAL);
-        }
         write_records(
             &self.pb_pages,
             0,
@@ -570,8 +578,16 @@ impl Pools {
             pb_mgr: set.pb_manager.va,
             scene_list: set.scene_list.va,
             mgr_misc: set.misc.va,
-            init_blocks: self.ledger.initial,
+            init_blocks: self.init_blocks,
         }
+    }
+
+    /// Prime one full PB chunk for mesh output within the configured growth limit.
+    /// The normal initial posting and growth reserve already back this chunk.
+    pub(crate) fn mesh_floor(&self) -> u32 {
+        growth::CHUNK_BLOCKS
+            .min(self.soft_max())
+            .max(self.ledger.initial)
     }
 
     /// The firmware's growth maximum in blocks (`g15_pb_max_blocks`), at least the initial size
@@ -628,7 +644,7 @@ impl Pools {
         writeln!(
             f,
             "pb: blocks {}/{}/{}/{} backed {}/{} requests {} grown {} refused {} bad {} waits {} refills {} reclaims {} freed {}",
-            self.ledger.initial,
+            self.init_blocks,
             self.ledger.posted,
             self.soft_max(),
             self.ledger.max,
@@ -846,7 +862,7 @@ impl Firmware {
     /// ASC-cached set to the uncached spare set; later recovered aborts alternate between it and
     /// a second uncached set (at most one swap per recovery, so retrying a failed priming prefix
     /// never swaps back to the firmware-visible set).
-    pub(crate) fn init_render_pools(&mut self, rebuild: bool) -> Result {
+    pub(crate) fn init_render_pools(&mut self, rebuild: bool, mesh_output: bool) -> Result {
         if rebuild {
             if self.pools.spare_ready {
                 self.pools.take_spare();
@@ -856,7 +872,12 @@ impl Firmware {
                 self.pools.rebuild_swap_pending = false;
             }
         }
-        self.pools.init()
+        let initial = if mesh_output {
+            self.pools.mesh_floor()
+        } else {
+            self.pools.ledger.initial
+        };
+        self.pools.init(initial)
     }
 
     /// The PB counters of a publication with renders, after the render threshold: the PB
@@ -865,7 +886,7 @@ impl Firmware {
     pub(crate) fn publish_pb(&mut self, draw: u32) -> Result {
         self.pools.live.pb_counter.w32(0, draw)?;
         if !self.pools.c1_written {
-            self.write_c1(&buffer::c1_record(self.pools.ledger.initial))?;
+            self.write_c1(&buffer::c1_record(self.pools.init_blocks))?;
             self.pools.c1_written = true;
         }
         Ok(())

@@ -568,6 +568,94 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config CAPTURE_PRIVACY
+	bool "Capture privacy indicator core" if COMPILE_TEST || KUNIT
+	help
+	  Core for capture privacy indicators: a camera or microphone driver
+	  starts capturing only once the display next to the sensor confirms
+	  that it shows an indicator. Selected by the display drivers that
+	  draw the indicator and the capture drivers it gates.
+
+if CAPTURE_PRIVACY
+
+config CAPTURE_PRIVACY_DEFAULT_MODE
+	int "Default capture privacy mode"
+	range 0 2
+	default 0
+	help
+	  0: off. Capture is not gated and the kernel shows no indicator;
+	     the desktop shows its own.
+	  1: strict. Capture starts only once the display confirmed the
+	     indicator; refused when no display can show it.
+	  2: strict and locked: mode and panel-off policy cannot change
+	     until reboot. The style stays switchable.
+
+	  The command line overrides this with capture_privacy.mode=. At
+	  runtime the mode can only be raised.
+
+choice
+	prompt "Default capture privacy indicator style"
+	default CAPTURE_PRIVACY_STYLE_AUTO
+
+config CAPTURE_PRIVACY_STYLE_AUTO
+	bool "Each display's own default"
+	help
+	  Each display draws the shape of its class: a dot next to a
+	  notch, and the outline or bar of panels without one. The
+	  capture_privacy.style= parameter overrides this.
+
+config CAPTURE_PRIVACY_STYLE_OUTLINE
+	bool "Outline around the camera area"
+	help
+	  Displays draw the indicator as an outline around the camera
+	  area: around a notch or a cutout, or along the top edge of a
+	  panel without one. Each kind of capture has its own colour.
+	  The capture_privacy.style= parameter overrides this.
+
+config CAPTURE_PRIVACY_STYLE_DOT
+	bool "Dot next to the camera"
+	help
+	  Displays draw the indicator as a small dot next to the camera,
+	  in the colour of each kind of capture that runs. The
+	  capture_privacy.style= parameter overrides this.
+	  Choose this for the smallest on-screen indicator.
+
+endchoice
+
+config CAPTURE_PRIVACY_PANEL_OFF_CONTINUE
+	bool "Keep captures running while the indicator's panel is off"
+	help
+	  By default, captures that are running are revoked when the panel
+	  showing their indicator goes dark (lid closed, display blanked,
+	  display driver unbound). With this, they keep running, and the
+	  indicator must be confirmed again as soon as the panel lights.
+	  The capture_privacy.panel_off= parameter overrides this; at
+	  runtime it can only go from continue to revoke.
+	  Has no effect while the mode is 0.
+	  If unsure, say N.
+
+config CAPTURE_PRIVACY_KUNIT_TEST
+	bool "KUnit tests for the capture privacy core" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests of the capture privacy core against a fake display:
+	  fail-closed admission, confirmation, relight re-arm, revoke
+	  and the raise-only mode knob. Built into the core.
+	  If unsure, say N.
+
+config CAPTURE_PRIVACY_SM_KUNIT_TEST
+	tristate "KUnit tests for the capture privacy state machine" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Tests of the pure capture privacy state machine and policy.
+	  The same file also builds as a plain program, see its header.
+	  If unsure, say N.
+	  These tests need no display or capture hardware.
+
+endif
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

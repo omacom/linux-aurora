@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * T6031 dcpext0 supplies audio on the same USB-C port that carries
+ * its video. The SIO is enabled by the boot loader after it installs
+ * the firmware mappings and control tables.
+ */
+
+/ {
+	aliases {
+		sio = &sio;
+	};
+
+	dpaudio1: audio-controller-1 {
+		compatible = "apple,t6031-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x66>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio1_dcpext0: endpoint {
+					remote-endpoint = <&dcpext0_audio>;
+				};
+			};
+		};
+	};
+};
+
+&dcpext0 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext0_audio: endpoint {
+				remote-endpoint = <&dpaudio1_dcpext0>;
+			};
+		};
+	};
+};
+
+/* SIO initialises all three DMA shims at boot, even for audio alone. */
+&ps_sio_cpu {
+	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_audio_p>;
+};
+
+&sio {
+	/* The SIO uses the high window. AES and ADMAC share its DART. */
+	apple,dma-range = /bits/ 64 <0x10000000000 0x30000000000>;
+};
+
+&sio_mbox {
+	status = "okay";
+};

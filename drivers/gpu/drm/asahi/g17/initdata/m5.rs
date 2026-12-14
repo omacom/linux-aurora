@@ -164,10 +164,8 @@ impl InitData {
             return Err(EINVAL);
         }
         let private = self.object(self.cluster)?;
-        let offset = self
-            .m5_status_config
-            .relocate(m::M5_STATUS_CONFIG_POWER_TARGET_MW)
-            .ok_or(EINVAL)?;
+        let [_, target, _] = m::m5_power_target_words(self.graph.is_common26());
+        let offset = self.m5_status_config.relocate(target).ok_or(EINVAL)?;
         Ok(private
             .word(self.graph.private.status_config + offset)?
             .load(Ordering::Relaxed))
@@ -190,9 +188,10 @@ impl InitData {
                 .map(|at| base + at)
                 .ok_or(EINVAL)
         };
-        let enable_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_ENABLE)?;
-        let target_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_MW)?;
-        let reason_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_REASON)?;
+        let [enable, target, reason_word_at] = m::m5_power_target_words(self.graph.is_common26());
+        let enable_at = field(enable)?;
+        let target_at = field(target)?;
+        let reason_at = field(reason_word_at)?;
         let enable_word = private.word(enable_at)?;
         let target_word = private.word(target_at)?;
         let reason_word = private.word(reason_at)?;

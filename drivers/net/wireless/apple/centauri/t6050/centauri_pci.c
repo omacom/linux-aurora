@@ -1554,7 +1554,8 @@ static int centauri_t6050_suspend(struct device *dev)
 	ret = centauri_t6050_smc_writes(pdev->bus->self, "apple,endpoint-sleep-smc-writes");
 	if (ret)
 		goto recover;
-	apple_pcie_t6050_sleep_reset(pdev->bus->self);
+	/* Only Control survives in ROM until the rewake worker rescans. */
+	apple_pcie_t6050_sleep_reset(pdev, BIT(1) | BIT(2));
 	ret = pci_save_state(pdev);
 	if (!ret)
 		return 0;

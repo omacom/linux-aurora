@@ -612,12 +612,19 @@ int ave_mctf_register(struct ave_dev *ave)
 	return 0;
 }
 
-void ave_mctf_unregister(struct ave_dev *ave)
+void ave_mctf_unregister_vdev(struct ave_dev *ave)
 {
 	if (!ave->mctf_registered)
 		return;
 	video_unregister_device(&ave->mctf_vdev);
+}
+
+void ave_mctf_release_m2m(struct ave_dev *ave)
+{
+	if (!ave->mctf_registered)
+		return;
 	v4l2_m2m_release(ave->mctf_m2m);
+	ave->mctf_m2m = NULL;
 	ave->mctf_registered = false;
 }
 

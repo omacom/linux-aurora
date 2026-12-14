@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Exercise production bootarg patching and the per-SoC nCal choice with synthetic MMIO."""
+"""Exercise bootarg patching, nCal selection and cold-resume region storage."""
 import argparse
 import os
 from pathlib import Path
@@ -33,6 +33,9 @@ impl IoSlice<'_>{
  fn copy_from_slice(&self,v:&[u8]){self.dev.bytes.borrow_mut()[self.start..self.end].copy_from_slice(v);}
 }
 macro_rules! io_project {($io:ident,[try: $start:ident .. $($end:tt)*])=>{IoSlice{dev:$io.dev,start:$start,end:$($end)*}};}
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering as CoreOrd};
+const E2BIG: i32 = -7;
+FW_STORAGE
 struct Aop;
 impl Aop { METHOD }
 fn fixture(offset:usize,table:&[u8])->Device{
@@ -45,7 +48,25 @@ fn patch_with(dev:&Device,patches:&[(u32,Option<u64>)])->Result{Aop.patch_bootar
 fn has_ed0p(dev:&Device)->Result<bool>{Aop::bootargs_has_ed0p(&Mmio{dev,_p:PhantomData::<Region<AOP_MMIO_SIZE>>},true)}
 fn from_fourcc(b:&[u8;4])->u32{u32::from_le_bytes(*b)}
 CONFIGS
+fn check_resume_regions() {
+    // T8132 has 18 entries including MMIO windows. Check the tail as well
+    // as the published length, then replace the set on a second resume.
+    for count in [18, FW_SET_MAX, 8] {
+        let regions: Vec<_> = (0..count as u64).map(|i| (i, count as u64, i + 2)).collect();
+        assert_eq!(Aop::fw_set_store(&regions), Ok(()));
+        assert_eq!(FW_CUR_LEN.load(CoreOrd::Acquire), count as i32);
+        for (slot, &(phys, iova, size)) in FW_CUR.iter().zip(&regions) {
+            assert_eq!(slot.each_ref().map(|v| v.load(CoreOrd::Relaxed)), [phys, iova, size]);
+        }
+    }
+    let oversized = vec![(99, 99, 99); FW_SET_MAX + 1];
+    assert_eq!(Aop::fw_set_store(&oversized), Err(E2BIG));
+    assert_eq!(FW_CUR_LEN.load(CoreOrd::Acquire), 8);
+    assert_eq!(FW_CUR[0][0].load(CoreOrd::Relaxed), 0);
+}
 fn main(){
+ check_resume_regions();
+ println!("PASS cold-resume region storage, replacement and overflow refusal");
  let table:[u8;24]=[1,0,0,0,4,0,0,0,0,0,0,0,2,0,0,0,4,0,0,0,0,0,0,0];
  for offset in 32..36 {for word in [false,true] {
   let d=fixture(offset,&table);let mut expected=d.bytes.borrow().clone();expected[offset+8..offset+12].copy_from_slice(&0x12345678u32.to_le_bytes());expected[offset+20..offset+24].copy_from_slice(&0x87654321u32.to_le_bytes());
@@ -185,9 +206,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2] / 'drivers/soc/apple/aop.rs')
     args = parser.parse_args()
-    production = method(args.source.read_text())
+    source = args.source.read_text()
+    production = method(source) + '\n' + extract_fn(source, '    fn fw_set_store(')
+    start = source.index('const FW_SET_MAX:')
+    storage = source[start:source.index('\n\n', source.index('static FW_CUR:', start))]
     macros = ''.join('macro_rules! ' + name + ' {($($t:tt)*)=>{()};}\n' for name in ['dev_info', 'dev_err'] if name + '!' in production)
     code = HARNESS.replace('METHOD', production).replace('CONFIGS', configs(args.source.read_text())).replace('struct Aop;', macros + 'struct Aop;')
+    code = code.replace("FW_STORAGE", storage)
     with tempfile.TemporaryDirectory(prefix='aop-bootargs-') as tmp:
         p = Path(tmp) / 'test.rs'
         binary = p.with_suffix('')

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * The T8142 ACIO0 and ACIO1 USB4/Thunderbolt routers and their PCIe-C tunnels: the routers,
- * mailboxes, DARTs, NHIs, the CIO reset and the router and tunnel power domains. A board
- * includes this after its ATC0/ATC1 USB nodes and adds the AOP LSTX pins and the Type-C links.
+ * ACIO0 and ACIO1 serve the left USB-C ports on all T8142 Macs.
+ * Include after defining the Type-C connectors and the AOP pin controller.
  */
+
 / {
 	aliases {
 
@@ -103,12 +103,6 @@
 		label = "atc1-cio-usb";
 	};
 };
-
-/* Populate these DARTs only after their parent is powered and configured. */
-/delete-node/ &acio0_dart;
-/delete-node/ &pciec0_dart;
-/delete-node/ &acio1_dart;
-/delete-node/ &pciec1_dart;
 
 &{/soc} {
 
@@ -327,6 +321,16 @@
 			apple,ctc-flush;
 		};
 
+		apciec0_piodma: dma@404068000 {
+			compatible = "apple,t8142-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x4 0x4068000 0x0 0x4000>,
+			      <0x4 0x406c000 0x0 0x4000>,
+			      <0x4 0x4070000 0x0 0x4000>,
+			      <0x4 0x403c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1501 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&pciec0_dart 254>;
+		};
+
 		apciec0: pcie@1c50000000 {
 			compatible = "apple,t8142-pciec";
 			device_type = "pci";
@@ -398,6 +402,16 @@
 			apple,ctc-flush;
 		};
 
+		apciec1_piodma: dma@40c068000 {
+			compatible = "apple,t8142-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x4 0xc068000 0x0 0x4000>,
+			      <0x4 0xc06c000 0x0 0x4000>,
+			      <0x4 0xc070000 0x0 0x4000>,
+			      <0x4 0xc03c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1564 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&pciec1_dart 254>;
+		};
+
 		apciec1: pcie@1c60000000 {
 			compatible = "apple,t8142-pciec";
 			device_type = "pci";
@@ -448,6 +462,75 @@
 						<0 0 0 2 &apciec1_port 0 0 0 1>,
 						<0 0 0 3 &apciec1_port 0 0 0 2>,
 						<0 0 0 4 &apciec1_port 0 0 0 3>;
+			};
+		};
+	};
+};
+
+&pinctrl_aop {
+	acio0_lstx_pins: acio0-lstx-pins {
+		pinmux = <0x10013>;
+	};
+
+	acio1_lstx_pins: acio1-lstx-pins {
+		pinmux = <0x10015>;
+	};
+};
+
+&acio0 {
+	pinctrl-0 = <&acio0_lstx_pins>;
+	pinctrl-names = "lstx";
+	lstx-gpios = <&pinctrl_aop 19 GPIO_ACTIVE_HIGH>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			acio0_tbt: endpoint {
+				remote-endpoint = <&typec0_usb4>;
+			};
+		};
+	};
+};
+
+&acio1 {
+	pinctrl-0 = <&acio1_lstx_pins>;
+	pinctrl-names = "lstx";
+	lstx-gpios = <&pinctrl_aop 21 GPIO_ACTIVE_HIGH>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			acio1_tbt: endpoint {
+				remote-endpoint = <&typec1_usb4>;
+			};
+		};
+	};
+};
+
+/* Port 3 of each connector is the board's DisplayPort alternate-mode route. */
+&typec0 {
+	ports {
+		port@4 {
+			reg = <4>;
+			typec0_usb4: endpoint {
+				remote-endpoint = <&acio0_tbt>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@4 {
+			reg = <4>;
+			typec1_usb4: endpoint {
+				remote-endpoint = <&acio1_tbt>;
 			};
 		};
 	};

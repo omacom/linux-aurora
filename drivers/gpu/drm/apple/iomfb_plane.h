@@ -78,6 +78,22 @@ static inline u32 dcp_panel_sdr_colorspace(bool internal, bool fw27, bool yuv, u
 }
 
 /*
+ * H17P external SDR RGB needs the unspecified (sRGB) source tag on both
+ * firmware 26.6.2 (DCP_IOMFB_METHODS_H17P_EXTERNAL) and firmware 27.2
+ * (external_processor + DCP_V27_VARIANT_H17P). P3-D65 tagging washes out
+ * the same pixel values on H17P external pipes. Keep YUV, other source
+ * spaces, DCI-P3 D65 output colorimetry and other profiles unchanged.
+ */
+static inline u32 dcp_h17p_ext_sdr_colorspace(bool h17p_external, bool yuv,
+					      u32 colorspace, bool output_p3_d65)
+{
+	if (h17p_external && !yuv &&
+	    colorspace == DCP_COLORSPACE_P3_D65 && !output_p3_d65)
+		return DCP_COLORSPACE_UNSPECIFIED;
+	return colorspace;
+}
+
+/*
  * Surface transfer function, the IOSurface transfer-function index the
  * firmware takes as is: 1 is the BT.709 (and BT.601) OETF, 2 means the gamma
  * is supplied separately, 8 is linear (extended-range FP16 EDR surfaces use

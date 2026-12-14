@@ -601,6 +601,72 @@ unsafe impl Sync for HeapAllocationInner {}
 /// The `Option` must always be `Some(...)` while this object is alive.
 pub(crate) struct HeapAllocation(Option<mm::Node<HeapAllocatorInner, HeapAllocationInner>>);
 
+/// Stashes a freed node into `garbage`, returning `Some(node)` on allocation
+/// failure so the caller can drop it after releasing the `drm_mm` lock.
+fn stash_garbage<T>(
+    garbage: &mut KVec<T>,
+    total_garbage: &mut usize,
+    node: T,
+    size: usize,
+    reserve: impl FnOnce(&mut KVec<T>) -> core::result::Result<(), kernel::alloc::AllocError>,
+) -> Option<T> {
+    if reserve(garbage).is_err() {
+        return Some(node);
+    }
+    match garbage.push_within_capacity(node) {
+        Ok(()) => {
+            *total_garbage += size;
+            None
+        }
+        Err(kernel::alloc::kvec::PushError(node)) => Some(node),
+    }
+}
+
+/// Aligns `size` up to `UAT_PGSZ` and verifies `[top, top + size_aligned)` stays
+/// within `range_end`.
+fn check_block_va_bounds(top: u64, range_end: u64, size: usize) -> Result<usize> {
+    let size_aligned = size.checked_add(mmu::UAT_PGSZ - 1).ok_or(ENOMEM)? & !mmu::UAT_PGMSK;
+    if size_aligned == 0 {
+        return Err(ENOMEM);
+    }
+    match top.checked_add(size_aligned as u64) {
+        Some(new_top) if new_top <= range_end => Ok(size_aligned),
+        _ => Err(ENOMEM),
+    }
+}
+
+/// Computes the page-aligned size of the next backing block needed to cover
+/// `end` starting from `top`, clamped to `[top, range_end)`.
+fn next_block_size(
+    top: u64,
+    range_end: u64,
+    end: u64,
+    default_block_size: usize,
+) -> Result<usize> {
+    if end <= top || end > range_end || top >= range_end {
+        return Err(ENOMEM);
+    }
+    let pgmask = mmu::UAT_PGMSK as u64;
+    let min_needed = (end - top).checked_add(pgmask).ok_or(ENOMEM)? & !pgmask;
+    let avail = (range_end - top) & !pgmask;
+    if min_needed == 0 || min_needed > avail {
+        return Err(ENOMEM);
+    }
+    let preferred = (default_block_size as u64)
+        .checked_add(pgmask)
+        .map(|v| v & !pgmask)
+        .unwrap_or(u64::MAX);
+    let size = preferred.max(min_needed).min(avail);
+    usize::try_from(size).map_err(|_| ENOMEM)
+}
+
+/// Returns the guard node size to reserve after a backing block ending at
+/// `new_top`, clamped to the remaining VA space before `range_end`.
+fn guard_node_size(new_top: u64, range_end: u64, min_align: usize) -> u64 {
+    let remaining = range_end.saturating_sub(new_top);
+    remaining.min(min_align.max(mmu::UAT_PGSZ) as u64)
+}
+
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
         let node = self.0.take().unwrap();
@@ -609,14 +675,22 @@ impl Drop for HeapAllocation {
 
         alloc.with(|a| {
             if let Some(garbage) = a.garbage.as_mut() {
-                if garbage.push(node, GFP_KERNEL).is_err() {
+                if let Some(node) = stash_garbage(
+                    garbage,
+                    &mut a.total_garbage,
+                    node,
+                    size as usize,
+                    |g| g.reserve(1, GFP_KERNEL),
+                ) {
                     dev_err!(
                         &a.dev.as_ref(),
                         "HeapAllocation[{}]::drop: Failed to keep garbage\n",
                         &*a.name,
                     );
+                    // We need to ensure node survives this scope, since dropping it
+                    // will try to take the mm lock and deadlock us.
+                    return Some(node);
                 }
-                a.total_garbage += size as usize;
                 None
             } else {
                 // We need to ensure node survives this scope, since dropping it
@@ -777,7 +851,17 @@ impl HeapAllocator {
     /// skip the guard blocks, since the GPU view of the heap is always contiguous.
     #[inline(never)]
     fn add_block(&mut self, size: usize) -> Result {
-        let size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let size_aligned = match check_block_va_bounds(self.top, self.range.end, size) {
+            Ok(size_aligned) => size_aligned,
+            Err(err) => {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "HeapAllocator[{}]::add_block: Exhausted VA space\n",
+                    &*self.name,
+                );
+                return Err(err);
+            }
+        };
 
         mod_dev_dbg!(
             &self.dev,
@@ -787,35 +871,21 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        if self.top.saturating_add(size_aligned as u64) > self.range.end {
-            dev_err!(
-                self.dev.as_ref(),
-                "HeapAllocator[{}]::add_block: Exhausted VA space\n",
-                &*self.name,
-            );
-        }
-
         // A client VM's heap grows with what the client submits (scene buffers are sized
         // from its render targets), so its blocks count against that client's limit, like
-        // the client's own objects, and not as kernel memory.
+        // the client's own objects, and not as kernel memory. Map them write-combined (as
+        // G16/G17/G18 per-VM GPU heaps already do) so CPU zeroing on allocation and hole
+        // reuse never leaves dirty WB cache lines racing non-coherent GPU/firmware traffic.
         let (mut obj, charge) = match self.vm.memory_client() {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
-                let obj = crate::gem::new_kernel_object_user_charged(&self.dev, size_aligned)?;
+                let obj = crate::gem::new_kernel_object_wc_user_charged(&self.dev, size_aligned)?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (obj, Some(charge))
             }
             None => (crate::gem::new_kernel_object(&self.dev, size_aligned)?, None),
         };
-        if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
-            let obj_size = obj.size();
-            if let Ok(vmap) = obj.vmap() {
-                for off in 0..obj_size {
-                    vmap.try_write8(0xde, off)?;
-                }
-            }
-        }
 
         let gpu_ptr = self.top;
         let mapping = obj
@@ -834,7 +904,15 @@ impl HeapAllocator {
             // Create virtual mapping here ahead of time so that the vmap() in
             // alloc_inner() does not take the the object's dma_resv lock while
             // the mm lock is locked. mmu::Vm requires the opposite lock order.
-            obj.vmap()?;
+            // Mapping after map_at() ensures dma_map_sgtable cleans fresh shmem
+            // pages before any write-combined CPU access.
+            let obj_size = obj.size();
+            let vmap = obj.vmap()?;
+            if debug_enabled(DebugFlags::FillAllocations) {
+                for off in 0..obj_size {
+                    vmap.try_write8(0xde, off)?;
+                }
+            }
         }
 
         self.mm
@@ -842,39 +920,41 @@ impl HeapAllocator {
 
         let mut new_top = self.top + size_aligned as u64;
         if self.cpu_maps {
-            let guard = self.min_align.max(mmu::UAT_PGSZ);
-            mod_dev_dbg!(
-                self.dev,
-                "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
-                &*self.name,
-                new_top,
-                guard
-            );
+            let guard = guard_node_size(new_top, self.range.end, self.min_align);
+            if guard > 0 {
+                mod_dev_dbg!(
+                    self.dev,
+                    "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
+                    &*self.name,
+                    new_top,
+                    guard
+                );
 
-            let inner = HeapAllocationInner {
-                dev: self.dev.clone(),
-                ptr: None,
-                real_size: 0,
-            };
+                let inner = HeapAllocationInner {
+                    dev: self.dev.clone(),
+                    ptr: None,
+                    real_size: 0,
+                };
 
-            let node = match self.mm.reserve_node(inner, new_top, guard as u64, 0) {
-                Ok(a) => a,
-                Err(a) => {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
-                        &*self.name,
-                        guard,
-                        new_top,
-                        a
-                    );
-                    return Err(EIO);
-                }
-            };
+                let node = match self.mm.reserve_node(inner, new_top, guard, 0) {
+                    Ok(a) => a,
+                    Err(a) => {
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
+                            &*self.name,
+                            guard,
+                            new_top,
+                            a
+                        );
+                        return Err(EIO);
+                    }
+                };
 
-            self.guard_nodes.push(node, GFP_KERNEL)?;
+                self.guard_nodes.push(node, GFP_KERNEL)?;
 
-            new_top += guard as u64;
+                new_top += guard;
+            }
         }
         mod_dev_dbg!(
             &self.dev,
@@ -976,7 +1056,7 @@ impl HeapAllocator {
                     start
                 );
             }
-            let block_size = self.block_size.max((end - self.top) as usize);
+            let block_size = next_block_size(self.top, self.range.end, end, self.block_size)?;
             self.add_block(block_size)?;
             new_object = true;
         }
@@ -1116,5 +1196,273 @@ impl Drop for HeapAllocatorInner {
                 self.allocated
             );
         }
+    }
+}
+
+#[kunit_tests(asahi_alloc)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use kernel::alloc::AllocError;
+
+    struct DropProbe<'a> {
+        in_lock: &'a Cell<bool>,
+        dropped_in_lock: &'a Cell<usize>,
+        dropped_outside_lock: &'a Cell<usize>,
+    }
+
+    impl Drop for DropProbe<'_> {
+        fn drop(&mut self) {
+            if self.in_lock.get() {
+                self.dropped_in_lock.set(self.dropped_in_lock.get() + 1);
+            } else {
+                self.dropped_outside_lock
+                    .set(self.dropped_outside_lock.get() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_stash_garbage_oom_returns_node_outside_lock() {
+        let in_lock = Cell::new(false);
+        let dropped_in_lock = Cell::new(0);
+        let dropped_outside_lock = Cell::new(0);
+        let mut garbage: KVec<DropProbe<'_>> = KVec::new();
+        let mut total_garbage = 0usize;
+
+        let probe = DropProbe {
+            in_lock: &in_lock,
+            dropped_in_lock: &dropped_in_lock,
+            dropped_outside_lock: &dropped_outside_lock,
+        };
+
+        let deferred = {
+            in_lock.set(true);
+            let ret = stash_garbage(
+                &mut garbage,
+                &mut total_garbage,
+                probe,
+                0x1000,
+                |_| Err(AllocError),
+            );
+            in_lock.set(false);
+            ret
+        };
+
+        assert!(deferred.is_some());
+        assert_eq!(dropped_in_lock.get(), 0);
+        assert_eq!(dropped_outside_lock.get(), 0);
+        assert_eq!(total_garbage, 0);
+        assert!(garbage.is_empty());
+
+        drop(deferred);
+        assert_eq!(dropped_in_lock.get(), 0);
+        assert_eq!(dropped_outside_lock.get(), 1);
+    }
+
+    #[test]
+    fn test_stash_garbage_no_capacity_preserves_node_and_total() {
+        let in_lock = Cell::new(false);
+        let dropped_in_lock = Cell::new(0);
+        let dropped_outside_lock = Cell::new(0);
+        let mut garbage: KVec<DropProbe<'_>> = KVec::new();
+        let mut total_garbage = 0x2000usize;
+
+        let probe = DropProbe {
+            in_lock: &in_lock,
+            dropped_in_lock: &dropped_in_lock,
+            dropped_outside_lock: &dropped_outside_lock,
+        };
+
+        let deferred = {
+            in_lock.set(true);
+            let ret = stash_garbage(&mut garbage, &mut total_garbage, probe, 0x1000, |_| Ok(()));
+            in_lock.set(false);
+            ret
+        };
+
+        assert!(deferred.is_some());
+        assert_eq!(dropped_in_lock.get(), 0);
+        assert_eq!(total_garbage, 0x2000);
+        assert!(garbage.is_empty());
+
+        drop(deferred);
+        assert_eq!(dropped_outside_lock.get(), 1);
+    }
+
+    #[test]
+    fn test_stash_garbage_success_tracks_size() {
+        let in_lock = Cell::new(false);
+        let dropped_in_lock = Cell::new(0);
+        let dropped_outside_lock = Cell::new(0);
+        let mut garbage: KVec<DropProbe<'_>> = KVec::new();
+        let mut total_garbage = 0usize;
+
+        let probe = DropProbe {
+            in_lock: &in_lock,
+            dropped_in_lock: &dropped_in_lock,
+            dropped_outside_lock: &dropped_outside_lock,
+        };
+
+        let deferred = {
+            in_lock.set(true);
+            let ret = stash_garbage(&mut garbage, &mut total_garbage, probe, 0x4000, |g| {
+                g.reserve(1, GFP_KERNEL)
+            });
+            in_lock.set(false);
+            ret
+        };
+
+        assert!(deferred.is_none());
+        assert_eq!(dropped_in_lock.get(), 0);
+        assert_eq!(dropped_outside_lock.get(), 0);
+        assert_eq!(garbage.len(), 1);
+        assert_eq!(total_garbage, 0x4000);
+
+        garbage.clear();
+        assert_eq!(dropped_outside_lock.get(), 1);
+    }
+
+    #[test]
+    fn test_next_block_size_clamps_to_range_end() {
+        let pg = mmu::UAT_PGSZ;
+        let range_end = 0x10_0000u64;
+        let block_size = 0x8_0000usize;
+
+        assert_eq!(
+            next_block_size(0x0, range_end, pg as u64, block_size),
+            Ok(block_size)
+        );
+
+        let top = range_end - 4 * pg as u64;
+        let end = top + pg as u64;
+        assert_eq!(
+            next_block_size(top, range_end, end, block_size),
+            Ok(4 * pg)
+        );
+
+        assert_eq!(
+            next_block_size(0x0, range_end, 0xa_0000, block_size),
+            Ok(0xa_0000)
+        );
+
+        let unaligned_end = range_end + (pg / 2) as u64;
+        assert_eq!(
+            next_block_size(top, unaligned_end, end, block_size),
+            Ok(4 * pg)
+        );
+
+        assert_eq!(
+            next_block_size(top, unaligned_end, range_end + 0x100, block_size),
+            Err(ENOMEM)
+        );
+
+        assert_eq!(
+            next_block_size(range_end, range_end, range_end + pg as u64, block_size),
+            Err(ENOMEM)
+        );
+        assert_eq!(
+            next_block_size(top, range_end, range_end + pg as u64, block_size),
+            Err(ENOMEM)
+        );
+    }
+
+    #[test]
+    fn test_check_block_va_bounds_rejects_overrun_and_overflow() {
+        let pg = mmu::UAT_PGSZ;
+        let range_end = 0x10_0000u64;
+
+        assert_eq!(
+            check_block_va_bounds(range_end - 2 * pg as u64, range_end, 2 * pg),
+            Ok(2 * pg)
+        );
+
+        assert_eq!(
+            check_block_va_bounds(range_end - pg as u64, range_end, 1),
+            Ok(pg)
+        );
+
+        assert_eq!(
+            check_block_va_bounds(range_end - pg as u64, range_end, 2 * pg),
+            Err(ENOMEM)
+        );
+
+        assert_eq!(
+            check_block_va_bounds(range_end, range_end, pg),
+            Err(ENOMEM)
+        );
+
+        assert_eq!(
+            check_block_va_bounds(u64::MAX - (pg / 2) as u64, u64::MAX, pg),
+            Err(ENOMEM)
+        );
+
+        assert_eq!(
+            check_block_va_bounds(0, u64::MAX, usize::MAX),
+            Err(ENOMEM)
+        );
+
+        assert_eq!(check_block_va_bounds(0, range_end, 0), Err(ENOMEM));
+    }
+
+    #[test]
+    fn test_guard_node_size_clamps_at_range_end() {
+        let pg = mmu::UAT_PGSZ;
+        let range_end = 0x10_0000u64;
+
+        assert_eq!(
+            guard_node_size(range_end - 4 * pg as u64, range_end, 0x80),
+            pg as u64
+        );
+
+        assert_eq!(guard_node_size(range_end, range_end, 0x80), 0);
+
+        assert_eq!(
+            guard_node_size(range_end - (pg / 2) as u64, range_end, 0x80),
+            (pg / 2) as u64
+        );
+    }
+
+    #[test]
+    fn test_stash_garbage_oom_with_drm_mm_node_drops_outside_lock() -> Result {
+        struct TestInner {
+            garbage: KVec<mm::Node<TestInner, ()>>,
+            total_garbage: usize,
+            dropped_objects: usize,
+        }
+
+        impl mm::AllocInner<()> for TestInner {
+            fn drop_object(&mut self, _start: u64, _size: u64, _color: usize, _obj: &mut ()) {
+                self.dropped_objects += 1;
+            }
+        }
+
+        let mut mm = mm::Allocator::new(
+            0,
+            0x1_0000,
+            TestInner {
+                garbage: KVec::new(),
+                total_garbage: 0,
+                dropped_objects: 0,
+            },
+        )?;
+
+        let node = mm.insert_node((), 0x4000)?;
+        let size = node.size() as usize;
+        let alloc = node.alloc_ref();
+
+        alloc.with(|a| {
+            stash_garbage(&mut a.garbage, &mut a.total_garbage, node, size, |_| {
+                Err(AllocError)
+            })
+        });
+
+        alloc.with(|a| {
+            assert!(a.garbage.is_empty());
+            assert_eq!(a.total_garbage, 0);
+            assert_eq!(a.dropped_objects, 1);
+        });
+
+        Ok(())
     }
 }

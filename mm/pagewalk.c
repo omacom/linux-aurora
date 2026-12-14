@@ -145,6 +145,8 @@ again:
 		 * This implies that each ->pmd_entry() handler
 		 * needs to know about pmd_trans_huge() pmds
 		 */
+		if (walk->vma && !ops->handles_subpage_pmd)
+			split_subpage_pmd(walk->vma, pmd, addr);
 		if (ops->pmd_entry)
 			err = ops->pmd_entry(pmd, addr, next, walk);
 		if (err)
@@ -989,6 +991,10 @@ pmd_table:
 	VM_WARN_ON_ONCE(!pud_present(pud) || pud_leaf(pud));
 	pmdp = pmd_offset_mm(vma->vm_mm, pudp, addr);
 	pmd = pmdp_get_lockless(pmdp);
+	if (subpage_pmd_mm(vma->vm_mm) && pmd_trans_huge(pmd)) {
+		split_subpage_pmd(vma, pmdp, addr);
+		goto pmd_table;
+	}
 	if (pmd_none(pmd))
 		goto not_found;
 	if (IS_ENABLED(CONFIG_PGTABLE_HAS_HUGE_LEAVES) &&

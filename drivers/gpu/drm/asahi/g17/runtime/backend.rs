@@ -137,8 +137,8 @@ impl Backend {
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // A pair of this context that holds guilty work counts for a kill only after a restart
-        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // A pair of this context that holds guilty work counts for a kill from this close on
+        // (`Pair::guilty_for_kill`). Only the first close counts: the kernel
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
@@ -174,6 +174,18 @@ impl Backend {
         self.shared.channels.notify();
         self.shared.queue_events();
         Ok(())
+    }
+}
+
+impl job::InlineDoorbellBackend for Backend {
+    type InlineDoorbell = super::InlineDoorbell;
+
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+        super::InlineDoorbell::new()
+    }
+
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+        self.flush_inline_doorbell_finish(doorbells)
     }
 }
 
@@ -677,10 +689,26 @@ impl job::Backend for Backend {
         use crate::g17::command::Validated;
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
+        // Refuse unrepresentable scratch before reserving pools or queueing work.
+        let gen1 = self.shared.m5_board.is_some_and(|board| board.g17p_regs());
         match command {
-            Validated::Render { resources, plan, .. } => {
-                let programs = resources.as_deref().ok_or(EINVAL)?;
-                *plan = Some(policy.plan(programs, priority)?);
+            Validated::Render { pass, resources, plan, .. } => {
+                if gen1 {
+                    if let Some(stages) = resources.as_deref().and_then(|p| p.stage_scs_ref()) {
+                        for stage in stages {
+                            stage.scratch.gen1(stage.auxiliary_allocation)?;
+                            stage.intersection.register_words(true)?;
+                        }
+                    }
+                }
+                *plan = Some(
+                    if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
+                        policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
+                    } else {
+                        let programs = resources.as_deref().ok_or(EINVAL)?;
+                        policy.plan(programs, priority)?
+                    },
+                );
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
                 // here, so that SUBMIT returns the refusal before anything is queued, and keep
                 // the window its pairs reserve for choosing their count (`render_pairs`).
@@ -692,7 +720,15 @@ impl job::Backend for Backend {
                     *pair_window = window;
                 }
             }
-            Validated::Compute { resources, plan, m5_scratch, cdm_auxiliary_allocation, .. } => {
+            Validated::Compute {
+                resources, plan, m5_scratch, cdm_auxiliary_allocation, intersections, ..
+            } => {
+                if gen1 {
+                    m5_scratch.gen1(*cdm_auxiliary_allocation)?;
+                    if let Some(tables) = intersections {
+                        tables.m5.register_words(true)?;
+                    }
+                }
                 if let Some(programs) = resources {
                     *plan = Some(policy.plan_compute_scs(programs, priority, m5_scratch.layout(),
                         *cdm_auxiliary_allocation)?);
@@ -973,10 +1009,15 @@ impl job::Backend for Backend {
         result.unwrap_or(Decision::Own)
     }
 
-    fn try_early(&self, packet: &Arc<Packet>) -> bool {
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         match packet.engine() {
-            Engine::Render => self.try_render_early(packet),
-            Engine::Compute => self.try_compute_early(packet),
+            Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
         }
     }
 

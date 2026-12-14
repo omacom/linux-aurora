@@ -206,6 +206,7 @@ struct apple_pcie_port {
 	int idx;
 	bool hib_link_up;
 	bool hib_cold;
+	bool managed;
 };
 
 static struct fwnode_handle fake_fwnode;

@@ -162,6 +162,8 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 		memset(&released->peer_tiling, 0, sizeof(released->peer_tiling));
 		released->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
+		dcp_fabric_pmp_idle(dcp);
+		dcp_fabric_pmp_idle(released);
 	}
 	return released;
 }

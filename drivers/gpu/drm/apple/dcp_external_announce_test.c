@@ -9,6 +9,7 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_edid.h>
 
 #include "connector.h"
 #include "dcp.h"
@@ -379,6 +380,52 @@ static void announce_new_connection_sleep_again_test(struct kunit *test)
 	announce_test_sleep_again(test, false, DCP_ANNOUNCE_TIMEOUT_MS);
 }
 
+/*
+ * Desktop 26.x / T6050 27.x external processors keep a fixed HDMI sink across
+ * s2idle without resending DisplayAttributes on wake. Pausing Type-C work
+ * without releasing the cable must keep cached sink metadata usable, while a
+ * real cable release still clears it for the next sink.
+ */
+static void sink_metadata_preserved_on_pause_test(struct kunit *test)
+{
+	struct announce_test *t = announce_test_init(test);
+	struct apple_dcp *dcp = &t->dcp;
+	struct dcp_display_metadata attrs = {
+		.manufacturer = "SAM",
+		.name = "Test HDMI",
+		.width_cm = 60,
+		.height_cm = 34,
+		.year = 2025,
+		.week = 1,
+	};
+	const struct drm_edid *edid;
+	u64 before_gen = 0, gen = 0;
+	u32 defaults = 0;
+
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->hw.sink_metadata_edid = true;
+	dcp_firmware_metadata_connection(dcp, 0, true);
+	dcp_firmware_metadata_begin(dcp);
+	dcp->chunks.payload_complete = true;
+	dcp_firmware_metadata_attributes(dcp, &attrs);
+
+	edid = dcp_firmware_edid(dcp, &before_gen, &defaults);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(edid));
+	KUNIT_EXPECT_GT(test, before_gen, 0ULL);
+	drm_edid_free(edid);
+
+	dcp_disable_typec_work(dcp, false);
+	edid = dcp_firmware_edid(dcp, &gen, &defaults);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(edid));
+	KUNIT_EXPECT_EQ(test, gen, before_gen);
+	drm_edid_free(edid);
+
+	dcp_disable_typec_work(dcp, true);
+	edid = dcp_firmware_edid(dcp, &gen, &defaults);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(edid));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(edid), -ENODATA);
+}
+
 static struct kunit_case external_announce_cases[] = {
 	KUNIT_CASE(announce_cold_timeout_probe_test),
 	KUNIT_CASE(announce_timer_probe_once_test),
@@ -389,6 +436,7 @@ static struct kunit_case external_announce_cases[] = {
 	KUNIT_CASE(announce_release_while_stopped_test),
 	KUNIT_CASE(announce_resume_hold_sleep_again_test),
 	KUNIT_CASE(announce_new_connection_sleep_again_test),
+	KUNIT_CASE(sink_metadata_preserved_on_pause_test),
 	{}
 };
 

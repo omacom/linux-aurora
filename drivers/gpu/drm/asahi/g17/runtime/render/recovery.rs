@@ -22,6 +22,15 @@ impl Registry {
         }
     }
 
+    /// See `recovery::Queues::note_unlisted_renders`.
+    pub(in crate::g17::runtime) fn note_unlisted_renders(&self, listed: u128) {
+        for pair in self.render.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref()) {
+            if pair.qids().iter().all(|&qid| listed & (1u128 << qid) == 0) {
+                pair.note_unlisted_restart();
+            }
+        }
+    }
+
     /// See `recovery::Queues::note_kill_sightings`.
     pub(in crate::g17::runtime) fn note_render_kill_sightings(&self, generation: u64) {
         for pair in self.render.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref()) {
@@ -189,6 +198,84 @@ mod tests {
         // keeps the firmware's blame.
         assert_eq!(culprit(core::iter::empty(), Some(Front::Started)), None);
         assert_eq!(culprit(core::iter::empty(), None), None);
+    }
+
+    /// A render group across restarts: its owner and QIDs, its pass record per generation, and
+    /// whether each generation's recovery table listed its pair.
+    struct Group<'a> { qids: u128, owner: &'a Arc<VmStatus>, pass: &'a [[u64; 2]], listed: &'a [bool] }
+
+    /// Replays `groups` through generation `gen` as the host does: after each earlier restart
+    /// whose table did not list a group, its half-written record is a leftover
+    /// (`Pair::note_unlisted_restart`). Returns the running renders attribution sees at `gen`.
+    fn running_at<'a>(groups: &'a [Group<'a>], gen: usize) -> KVec<(u128, &'a Arc<VmStatus>, u64)> {
+        let mut running = KVec::new();
+        for group in groups {
+            let mut unlisted = 0;
+            for earlier in 0..gen {
+                if !group.listed[earlier] {
+                    unlisted = crate::g17::queue::render::unlisted_start(group.pass[earlier]).unwrap_or(unlisted);
+                }
+            }
+            if crate::g17::queue::render::runs(group.pass[gen], unlisted) {
+                running.push((group.qids, group.owner, group.pass[gen][0]), GFP_KERNEL).unwrap();
+            }
+        }
+        running
+    }
+
+    #[test]
+    fn a_leftover_record_is_no_running_render() {
+        use crate::g17::queue::render::{runs, unlisted_start};
+        assert_eq!(unlisted_start([100, 0]), Some(100));
+        assert_eq!(unlisted_start([0, 0]), None);
+        assert_eq!(unlisted_start([100, 200]), None);
+        assert!(runs([100, 0], 0));
+        // The start an unlisting restart left is no run; a new start runs again.
+        assert!(!runs([100, 0], 100));
+        assert!(runs([300, 0], 100));
+        assert!(!runs([0, 0], 0) && !runs([100, 200], 0));
+    }
+
+    #[test]
+    fn the_m4_266_storm_does_not_suspect_the_compositor() {
+        // 2026-12-08 15:03:54 UTC (m4.266): a deqp-vk memory_model hang, a restart every ~130 ms
+        // (reason 2). Hyprland's pair [6, 7] read the same tiler start 95234238863 with no
+        // fragment end in every generation, and no recovery table listed it. Before, it was the
+        // oldest running render whenever no guilty VM ran: suspected at gen 4 and again at gen 6,
+        // its VM was failed (EIO). deqp-vk's renders start anew after each restart.
+        let (hyprland, deqp, chromium) = (vm(), vm(), vm());
+        let groups = [
+            Group { qids: 3 << 6, owner: &hyprland, listed: &[false; 7],
+                pass: &[[95234238863, 0]; 7] },
+            Group { qids: 3 << 47, owner: &chromium, listed: &[false; 7],
+                pass: &[[95234286624, 0]; 7] },
+            Group { qids: 3 << 37, owner: &deqp, listed: &[false, false, false, false, true, false, true],
+                pass: &[[95234239736, 0], [95234239736, 0], [95234239736, 0], [95234239736, 0],
+                    [95244565499, 0], [95244565499, 0], [95247569372, 0]] },
+            Group { qids: 3 << 41, owner: &deqp, listed: &[false; 7],
+                pass: &[[95234238000, 0], [95234238000, 0], [95234238000, 0], [95238447072, 0],
+                    [95241423213, 0], [95244441029, 0], [95247545064, 0]] },
+        ];
+        for gen in [4, 6] {
+            let running = running_at(&groups, gen);
+            // No leftover record counts as running; the VM whose render runs is suspected.
+            assert!(running.iter().all(|(_, owner, _)| !Arc::ptr_eq(owner, &hyprland)
+                && !Arc::ptr_eq(owner, &chromium)));
+            assert_eq!(culprit(running.iter().copied(), Some(Front::Started)), Some(Attribution::Suspects(3 << 41 | 3 << 37)));
+        }
+    }
+
+    #[test]
+    fn a_compositors_leftover_is_not_suspected_without_foreign_compute() {
+        // Two VMs, no compute: the compositor's render was left half-written by a restart that did
+        // not list it, and a game's render runs. The firmware blames the game's started render.
+        let (compositor, game) = (vm(), vm());
+        let groups = [
+            Group { qids: 0b11, owner: &compositor, listed: &[false, false], pass: &[[10, 0], [10, 0]] },
+            Group { qids: 0b1100, owner: &game, listed: &[true, false], pass: &[[20, 0], [30, 0]] },
+        ];
+        let running = running_at(&groups, 1);
+        assert_eq!(culprit(running.iter().copied(), Some(Front::Started)), Some(Attribution::Suspects(0b1100)));
     }
 
     #[test]

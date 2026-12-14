@@ -64,6 +64,7 @@
 				 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE))
 #define APPLE_PMGR_PS_PARENT_TIMEOUT 10000
 #define APPLE_PMGR_T8122_PMS_C1PPT 0x160
+#define APPLE_PMGR_T6030_ATC3_USB 0xf0
 #define APPLE_PMGR_RESET_TIME 1
 #define APPLE_PMGR_T8132_RESET_TIME 10
 
@@ -118,6 +119,9 @@ struct apple_pmgr_ps {
 	} retention[APPLE_PMGR_PS_MAX_RETENTION];
 	/* Two bridge link words of the block behind this state, usable while it is on. */
 	void __iomem *bridge;
+	/* First live word seen by the driver managing this domain across unbind. */
+	u32 handoff;
+	bool handoff_failed;
 	/* Read-only boot census: probe's own read of the state word, and its result */
 	u32 census_reg;
 	int census_ret;
@@ -126,6 +130,75 @@ struct apple_pmgr_ps {
 
 #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
 #define rcdev_to_apple_pmgr_ps(_rcdev) container_of(_rcdev, struct apple_pmgr_ps, rcdev)
+
+static struct platform_driver apple_pmgr_ps_driver;
+
+static bool apple_pmgr_ps_linux_owned(const struct apple_pmgr_ps *ps)
+{
+	return !ps->firmware_owned && !ps->inherited_on && !ps->auto_managed;
+}
+
+/* Requires sleepable context; PMGR domains are leaf providers. */
+static struct apple_pmgr_ps *apple_pmgr_ps_bound(struct platform_device *pdev)
+{
+	struct apple_pmgr_ps *ps = NULL;
+
+	device_lock(&pdev->dev);
+	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver &&
+	    device_is_bound(&pdev->dev))
+		ps = platform_get_drvdata(pdev);
+	device_unlock(&pdev->dev);
+	return ps;
+}
+
+static struct apple_pmgr_ps *apple_pmgr_ps_from_node(struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+	struct apple_pmgr_ps *ps;
+
+	if (!pdev)
+		return NULL;
+	ps = apple_pmgr_ps_bound(pdev);
+	put_device(&pdev->dev);
+	return ps;
+}
+
+/**
+ * apple_pmgr_ps_handoff() - retain a consumer's initial power policy across unbind
+ * @np: power state managed by the consumer
+ * @live: live state word, or zero to look up an earlier handoff only
+ * @saved: first live word observed by the consumer
+ *
+ * The probe census precedes genpd setup and automatic power management.
+ * Save the word the consumer actually inherits, in the built-in provider.
+ *
+ * Return: 0 on success, -ENODATA if no live word has been supplied yet,
+ * -EIO after a failed transition, or -EPROBE_DEFER if the provider is not bound.
+ */
+int apple_pmgr_ps_handoff(struct device_node *np, u32 live, u32 *saved)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (!ps)
+		return -EPROBE_DEFER;
+	if (READ_ONCE(ps->handoff_failed))
+		return -EIO;
+	if (live)
+		cmpxchg(&ps->handoff, 0, live);
+	*saved = READ_ONCE(ps->handoff);
+	return *saved ? 0 : -ENODATA;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_handoff);
+
+/* A partial transition is not a fresh handoff, even if the domain reads on. */
+void apple_pmgr_ps_invalidate_handoff(struct device_node *np)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (ps)
+		WRITE_ONCE(ps->handoff_failed, true);
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_invalidate_handoff);
 
 static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 {
@@ -141,23 +214,14 @@ static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 
 /*
  * A power-on can stop with the actual state short of the target and bit 11
- * latched: on the T8140 ANE_SYS after system sleep the word reads 0x2b4f
- * (target 0xf, actual 0x4) and stays so. That is not a parent that comes up
- * late: gated again, the domain reaches actual 0 at once, but bit 11 stays
- * set and every later power-on stops the same way. Only a PS reset clears it.
- * Power the domain off, pulse the PS reset while it is off (its devices lose
- * their state there anyway), then request @reg, the on state, again.
- * Domains whose bit 11 means a parent that is not up yet (wait_parent) and
- * those with their own state contract are left alone.
- *
- * Never during a system sleep transition: there the power-on comes from the
- * genpd noirq resume, with the DARTs and the engine of the domain still in
- * their noirq phase. On the T8140 a recovery at that point hangs the machine:
- * in a suspend loop on the J700, kernels with it hung on 3 of 3 boots and came
- * back only through the watchdog, while kernels without it hung on none of 6,
- * two of which latched ANE_SYS and carried on with the ANE quarantined. The
- * power-on then fails as it did before, and genpd, which ignores errors in
- * that phase, keeps the domain requested on.
+ * (APPLE_PMGR_BUSY) latched: on T8140 and T8132 ANE_SYS the word reads 0x2b4f
+ * (target 0xf, actual 0x4). Pulsing APPLE_PMGR_PS_RESET to clear that latch on
+ * power-on hangs the SoC both during system sleep (T8140 J700: 3/3 boots hung
+ * to the watchdog vs 0/6 without it) and during runtime PM (T8132 J713:
+ * runtime ANE_SYS unpark hung immediately after the PS reset, followed by a
+ * PCIe/fabric timeout and watchdog reset). Leave a power-on latch failed with
+ * -ETIMEDOUT so apple_pmgr_ps_power_on() rolls back to PWRGATE outside system
+ * sleep and consumers never issue MMIO into a wedged domain.
  */
 /* Pulse the PS reset of a domain that is off with BUSY latched; it stays off. */
 static void apple_pmgr_ps_unlatch_off(struct apple_pmgr_ps *ps, u32 *cur)
@@ -175,39 +239,9 @@ static void apple_pmgr_ps_unlatch_off(struct apple_pmgr_ps *ps, u32 *cur)
 				     ps->genpd.name, *cur);
 }
 
-static int apple_pmgr_ps_clear_latch(struct apple_pmgr_ps *ps, u32 reg, u32 *cur)
-{
-	u32 off = (reg & ~APPLE_PMGR_PS_TARGET) | APPLE_PMGR_PS_PWRGATE;
-	int ret;
-
-	if (ps->system_sleep || ps->wait_parent || ps->strict_state ||
-	    ps->externally_clocked || !(*cur & APPLE_PMGR_BUSY) ||
-	    FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur) == APPLE_PMGR_PS_ACTIVE)
-		return -ETIMEDOUT;
-
-	regmap_write(ps->regmap, ps->offset, off);
-	ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					      !FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur), 1,
-					      APPLE_PMGR_PS_SET_TIMEOUT);
-	if (ret)
-		return ret;
-	regmap_write(ps->regmap, ps->offset, off | APPLE_PMGR_PS_RESET);
-	ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					      !(*cur & APPLE_PMGR_BUSY), 1,
-					      APPLE_PMGR_PS_SET_TIMEOUT);
-	regmap_write(ps->regmap, ps->offset, off);
-	if (ret)
-		return ret;
-	regmap_write(ps->regmap, ps->offset, reg);
-	return regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
-					       FIELD_GET(APPLE_PMGR_PS_ACTUAL, *cur) ==
-					       APPLE_PMGR_PS_ACTIVE &&
-					       !(*cur & APPLE_PMGR_BUSY), 1,
-					       APPLE_PMGR_PS_SET_TIMEOUT);
-}
-
 static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
-			       bool auto_enable, bool clear_auto_pm)
+			       bool auto_enable, bool clear_auto_pm,
+			       bool allow_unlatch)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -253,11 +287,17 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	 */
 	if ((ps->macos_lower || ps->auto_pm_opt_in) && pstate != APPLE_PMGR_PS_ACTIVE &&
 	    (reg & APPLE_PMGR_AUTO_ENABLE)) {
-		regmap_write(ps->regmap, ps->offset,
-			     reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_BUSY));
-		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
-						APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		cur = reg;
+		ret = regmap_write(ps->regmap, ps->offset,
+				   reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS |
+					   APPLE_PMGR_BUSY));
+		if (ret)
+			goto report;
+		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						      FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) ==
+						      APPLE_PMGR_PS_ACTIVE, 1, timeout);
+		if (ret)
+			goto report;
 	}
 
 	/* Do not replay the hardware-owned BUSY bit in this whole-word write. */
@@ -317,46 +357,37 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate,
 	}
 
 	/*
-	 * Do not power-gate or PS-reset a domain when clearing auto-PM under
-	 * live consumer firmware: propagate the timeout with state intact.
+	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
+	 * actual state reads 0 a moment before the switch is done. BUSY still set
+	 * after this is a latch. Skip on failed power-on rollbacks (where BUSY is
+	 * already latched) and on non-T8140 system-sleep transitions (e.g. T8112
+	 * GFX reaches off with BUSY set before every sleep).
 	 */
-	if (ret < 0 && pstate == APPLE_PMGR_PS_ACTIVE && !clear_auto_pm) {
-		u32 stalled = cur;
-
-		if (!apple_pmgr_ps_clear_latch(ps, reg, &cur)) {
-			dev_info_ratelimited(ps->dev,
-					     "PS %s: power-on stopped at 0x%x with bit 11 latched; cleared by a PS reset\n",
-					     genpd->name, stalled);
-			ret = 0;
-		}
-	}
+	if (!ret && allow_unlatch && pstate != APPLE_PMGR_PS_ACTIVE &&
+	    (cur & APPLE_PMGR_BUSY) && !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) &&
+	    !ps->wait_parent && !ps->strict_state && !ps->externally_clocked &&
+	    (ps->macos_lower || !ps->system_sleep))
+		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						!(cur & APPLE_PMGR_BUSY), 1,
+						APPLE_PMGR_BUSY_SETTLE_US);
 
 	/*
 	 * A domain can reach off with BUSY latched: on T8140 both ISP CPU cores do,
 	 * every time they go down under Linux. macOS leaves them off with it clear,
 	 * and the sleep engine, which powers them up itself in a wake that keeps DRAM
 	 * up, stalls on a latched one until its watchdog resets the SoC. Only a PS
-	 * reset clears it, and the domain is off, so pulse one as on the power-on
-	 * path.
+	 * reset clears it, and the domain is off, so pulse one there.
 	 *
-	 * T8140 only. Other SoCs do not need it: on T8112 the gfx domain reaches
-	 * off with BUSY set before every system sleep and is fine left that way,
-	 * while a PS reset of a domain whose block is still busy can reset the
-	 * whole SoC (a hung ANE does on T8112).
+	 * T8140 only, and never on a failed power-on rollback (allow_unlatch=false).
+	 * Other SoCs do not need it: on T8112 the gfx domain reaches off with BUSY
+	 * set before every system sleep and is fine left that way, while a PS reset
+	 * of a domain whose block is still busy can reset the whole SoC (a hung ANE
+	 * does on T8112).
 	 */
-	/*
-	 * Off only once BUSY clears too: macOS waits for (word & 0x8ff) == 0. The
-	 * actual state reads 0 a moment before the switch is done. BUSY still set
-	 * after this is a latch.
-	 */
-	if (!ret && ps->macos_lower && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY))
-		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-						!(cur & APPLE_PMGR_BUSY), 1,
-						APPLE_PMGR_BUSY_SETTLE_US);
 
-	if (!ret && pstate != APPLE_PMGR_PS_ACTIVE && (cur & APPLE_PMGR_BUSY) &&
-	    !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) && !ps->wait_parent &&
-	    !ps->strict_state && !ps->externally_clocked) {
+	if (!ret && allow_unlatch && pstate != APPLE_PMGR_PS_ACTIVE &&
+	    (cur & APPLE_PMGR_BUSY) && !FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) &&
+	    !ps->wait_parent && !ps->strict_state && !ps->externally_clocked) {
 		if (ps->macos_lower) {
 			/* macOS never needs this: say so when it does. */
 			dev_info_ratelimited(ps->dev,
@@ -393,7 +424,7 @@ report:
 
 static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
 {
-	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false);
+	return __apple_pmgr_ps_set(genpd, pstate, auto_enable, false, true);
 }
 
 static int apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
@@ -462,7 +493,7 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);
 	if (ret && !ps->system_sleep)
-		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
+		__apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false, false, false);
 
 	return ret;
 }
@@ -505,8 +536,9 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
 	int (*genpd_suspend)(struct device *dev) = READ_ONCE(apple_pmgr_genpd_runtime_suspend);
 	struct generic_pm_domain *genpd;
 	struct apple_pmgr_ps *ps;
-	u32 value, mask = APPLE_PMGR_PS_LEVELS | APPLE_PMGR_BUSY |
-			  APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE;
+	u32 value, flags = APPLE_PMGR_BUSY | APPLE_PMGR_RESET |
+			   APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE;
+	u32 off_levels;
 
 	/* Only a genpd's dev_pm_domain is embedded in one: anything else is refused. */
 	if (!domain_dev->pm_domain || !genpd_suspend ||
@@ -519,11 +551,24 @@ int apple_pmgr_ps_verify_state(struct device *domain_dev, bool on)
 	ps = genpd_to_apple_pmgr_ps(genpd);
 	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
 		return -EPERM;
-	if (!on)
-		mask |= APPLE_PMGR_AUTO_ENABLE;
+	if (on) {
+		if (ps->externally_clocked)
+			return -EOPNOTSUPP;
+		return regmap_read_poll_timeout_atomic(
+			ps->regmap, ps->offset, value,
+			!(value & flags) &&
+			((value & APPLE_PMGR_PS_LEVELS) == APPLE_PMGR_PS_ALL_ON ||
+			 ((value & APPLE_PMGR_AUTO_ENABLE) &&
+			  FIELD_GET(APPLE_PMGR_PS_TARGET, value) == APPLE_PMGR_PS_ACTIVE)),
+			1, APPLE_PMGR_PS_PARENT_TIMEOUT);
+	}
+	flags |= APPLE_PMGR_AUTO_ENABLE;
+	off_levels = FIELD_PREP(APPLE_PMGR_PS_TARGET, ps->min_state) |
+		     FIELD_PREP(APPLE_PMGR_PS_ACTUAL, ps->min_state);
 	return regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, value,
-					      (value & mask) == (on ? APPLE_PMGR_PS_ALL_ON : 0),
-					      1, APPLE_PMGR_PS_PARENT_TIMEOUT);
+					       !(value & flags) &&
+					       (value & APPLE_PMGR_PS_LEVELS) == off_levels,
+					       1, APPLE_PMGR_PS_PARENT_TIMEOUT);
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_state);
 
@@ -543,7 +588,7 @@ static int apple_pmgr_ps_set_auto_pm_locked(struct apple_pmgr_ps *ps, bool enabl
 					 APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
 					 APPLE_PMGR_AUTO_ENABLE);
 	else
-		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true);
+		ret = __apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, false, true, false);
 	if (ret)
 		return ret == -EOPNOTSUPP ? -EIO : ret;
 
@@ -605,20 +650,23 @@ EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_auto_pm);
  */
 int apple_pmgr_ps_cycle(struct device_node *np)
 {
-	struct platform_device *pdev = of_find_device_by_node(np);
+	struct platform_device *pdev;
 	struct apple_pmgr_ps *ps;
 	struct gpd_link *link;
 	unsigned long flags;
 	int ret, on;
 
+	if (!of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return -ENODEV;
-	ps = platform_get_drvdata(pdev);
+	ps = apple_pmgr_ps_bound(pdev);
 	if (!ps) {
 		ret = -EPROBE_DEFER;
 		goto out;
 	}
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed) {
+	if (!apple_pmgr_ps_linux_owned(ps)) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -830,9 +878,9 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
 	int ret;
-	u32 reg;
+	u32 reg = 0;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
@@ -844,8 +892,11 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 
 	dev_dbg(ps->dev, "PS 0x%x: assert reset\n", ps->offset);
 	/* Quiesce device before asserting reset */
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
-			   APPLE_PMGR_DEV_DISABLE);
+	ret = regmap_update_bits(ps->regmap, ps->offset,
+				 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE,
+				 APPLE_PMGR_DEV_DISABLE);
+	if (ret)
+		goto unlock;
 	if (ps->needs_reset_idle_wait) {
 		ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset,
 						      reg, !(reg & APPLE_PMGR_BUSY),
@@ -853,24 +904,25 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 		if (ret) {
 			dev_err(ps->dev, "reset quiesce timed out offset=%#x reg=%#x\n",
 				ps->offset, reg);
-			spin_unlock_irqrestore(&ps->genpd.slock, flags);
-			return ret;
+			goto unlock;
 		}
 	}
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
-			   APPLE_PMGR_RESET);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET,
+				 APPLE_PMGR_RESET);
 
+unlock:
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
+	int ret;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
 
 	if (ps->reset_time_us == APPLE_PMGR_T8132_RESET_TIME)
@@ -879,17 +931,19 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 	spin_lock_irqsave(&ps->genpd.slock, flags);
 
 	dev_dbg(ps->dev, "PS 0x%x: deassert reset\n", ps->offset);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
-	regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_RESET, 0);
+	if (!ret)
+		ret = regmap_update_bits(ps->regmap, ps->offset,
+					 APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
 
-	if (ps->genpd.status == GENPD_STATE_OFF)
+	if (!ret && ps->genpd.status == GENPD_STATE_OFF)
 		dev_err_ratelimited(ps->dev,
 				    "PS 0x%x: RESET was deasserted while powered down\n",
 				    ps->offset);
 
 	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 
-	return 0;
+	return ret;
 }
 
 static int apple_pmgr_reset_reset(struct reset_controller_dev *rcdev, unsigned long id)
@@ -911,10 +965,13 @@ static int apple_pmgr_reset_status(struct reset_controller_dev *rcdev, unsigned 
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	u32 reg = 0;
+	int ret;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
-	regmap_read(ps->regmap, ps->offset, &reg);
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret)
+		return ret;
 
 	return !!(reg & APPLE_PMGR_RESET);
 }
@@ -961,10 +1018,13 @@ static int apple_pmgr_ps_hold_parents(struct apple_pmgr_ps *ps, bool active,
 	for (i = 0; i < list->num_pds; i++) {
 		ret = pm_runtime_resume_and_get(list->pd_devs[i]);
 		if (ret < 0) {
+			unsigned int failed = i;
+
 			while (i--)
 				pm_runtime_put(list->pd_devs[i]);
 			dev_pm_domain_detach_list(list);
-			return dev_err_probe(ps->dev, ret, "cannot power parent domain %u\n", i);
+			return dev_err_probe(ps->dev, ret,
+					     "cannot power parent domain %u\n", failed);
 		}
 	}
 	*parents = list;
@@ -997,14 +1057,62 @@ static int apple_pmgr_ps_check_parents(struct device_node *node)
 	return ret == -ENOENT ? 0 : ret;
 }
 
-/* Explicit DT policy wins; only the T8122 PPT needs the legacy fallback. */
+/*
+ * Legacy T6030 device trees attached the DP-only HDMI PHY (atcphy3) directly
+ * to ps_atc3_common rather than ps_atc3_usb. On T6030 silicon, power-gating
+ * ps_atc3_usb causes atcphy3 core MMIO to hang the fabric synchronously, so
+ * keep ps_atc3_usb always-on whenever an available T6030 ATC PHY attaches to
+ * one of its parent domains instead of ps_atc3_usb itself.
+ */
+static bool apple_pmgr_t6030_atc3_usb_needs_always_on(struct device_node *node,
+						      u32 offset,
+						      const char *name)
+{
+	struct device_node *phy_np;
+	bool parent_consumer = false;
+
+	if (!of_device_is_compatible(node, "apple,t6030-pmgr-pwrstate") ||
+	    offset != APPLE_PMGR_T6030_ATC3_USB || strcmp(name, "atc3_usb"))
+		return false;
+
+	for_each_compatible_node(phy_np, NULL, "apple,t6030-atcphy") {
+		struct device_node *phy_pd;
+		struct of_phandle_iterator it;
+		int err;
+
+		if (!of_device_is_available(phy_np))
+			continue;
+		phy_pd = of_parse_phandle(phy_np, "power-domains", 0);
+		if (!phy_pd)
+			continue;
+		if (phy_pd == node) {
+			of_node_put(phy_pd);
+			of_node_put(phy_np);
+			return false;
+		}
+		of_for_each_phandle(&it, err, node, "power-domains",
+				    "#power-domain-cells", -1) {
+			if (it.node == phy_pd) {
+				of_node_put(it.node);
+				parent_consumer = true;
+				break;
+			}
+		}
+		of_node_put(phy_pd);
+	}
+
+	return parent_consumer;
+}
+
+/* Explicit DT policy wins; keep legacy fallbacks for older device trees. */
 static bool apple_pmgr_ps_always_on(struct device_node *node, u32 offset,
-				   const char *name)
+				    const char *name)
 {
 	return of_property_read_bool(node, "apple,always-on") ||
 	       (of_device_is_compatible(node, "apple,t8122-pmgr-pwrstate") &&
 		offset == APPLE_PMGR_T8122_PMS_C1PPT &&
-		!strcmp(name, "pms_c1ppt"));
+		!strcmp(name, "pms_c1ppt")) ||
+	       apple_pmgr_t6030_atc3_usb_needs_always_on(node, offset, name);
 }
 
 /*
@@ -1020,25 +1128,26 @@ static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pm
 					 resource_size_t *bridge)
 {
 	static const char *const prop = "apple,retention-workaround";
-	int n = of_property_count_u32_elems(np, prop);
+	bool has_retention = of_property_present(np, prop);
+	int n = has_retention ? of_property_count_u32_elems(np, prop) : 0;
 	struct of_phandle_args link;
 	struct resource res;
 	int ret;
 
 	*bridge = 0;
 	if (!of_property_read_bool(np, "apple,consumer-switched"))
-		return of_property_present(np, prop) ||
+		return has_retention ||
 		       of_property_present(np, "apple,bridge-link") ? -EINVAL : 0;
 	if (!of_property_read_bool(np, "apple,firmware-owned") ||
-	    (n > 0 && (n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
+	    (has_retention && (n <= 0 || n % 3 || n / 3 > APPLE_PMGR_PS_MAX_RETENTION)))
 		return -EINVAL;
-	for (int i = 0; n > 0 && i < n / 3; i++) {
+	for (int i = 0; i < n / 3; i++) {
 		u32 offset = 0, mask = 0, value = 0;
 
-		of_property_read_u32_index(np, prop, 3 * i, &offset);
-		of_property_read_u32_index(np, prop, 3 * i + 1, &mask);
-		of_property_read_u32_index(np, prop, 3 * i + 2, &value);
-		if (value & ~mask)
+		if (of_property_read_u32_index(np, prop, 3 * i, &offset) ||
+		    of_property_read_u32_index(np, prop, 3 * i + 1, &mask) ||
+		    of_property_read_u32_index(np, prop, 3 * i + 2, &value) ||
+		    (value & ~mask))
 			return -EINVAL;
 		if (ps) {
 			ps->retention[i].offset = offset;
@@ -1047,7 +1156,7 @@ static int apple_pmgr_ps_consumer_policy(struct device_node *np, struct apple_pm
 		}
 	}
 	if (ps)
-		ps->nr_retention = n > 0 ? n / 3 : 0;
+		ps->nr_retention = n / 3;
 	if (!of_property_present(np, "apple,bridge-link"))
 		return 0;
 	if (of_parse_phandle_with_fixed_args(np, "apple,bridge-link", 2, 0, &link))
@@ -1064,8 +1173,7 @@ static void apple_pmgr_ps_probe_auto_enable(struct apple_pmgr_ps *ps)
 {
 	u32 reg;
 
-	if (ps->firmware_owned || ps->inherited_on ||
-	    ps->no_auto_enable || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps) || ps->no_auto_enable)
 		return;
 
 	if (ps->auto_pm_opt_in &&
@@ -1291,6 +1399,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	int ret;
 	const char *name;
 	bool active, t8132, strict_state = false;
+	bool raised_cold = false, genpd_initialized = false;
 	struct device_node *tvm;
 
 	t8132 = of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate");
@@ -1445,6 +1554,17 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 		/* Legacy handoff DTs must also keep the throttle controller powered. */
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
+			if (ps->census_ret)
+				return dev_err_probe(dev, ps->census_ret,
+						     "cannot read power state\n");
+			/*
+			 * Multi-parent domains (such as T6030 ps_atc3_usb) are not
+			 * auto-attached by the platform bus: power every parent on
+			 * before raising the child domain itself.
+			 */
+			ret = apple_pmgr_ps_hold_parents(ps, true, &parents);
+			if (ret < 0)
+				return ret;
 			/*
 			 * The boot loader need not leave an always-on domain on,
 			 * so this is not an error: apple_pmgr_ps_set() reports a
@@ -1455,8 +1575,12 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 			/*
 			 * Turn it on so pm_genpd_init does not fail. genpd never
 			 * powers an always-on domain, so keep requesting it on
-			 * even if it does not get there in time.
+			 * even if it does not get there in time. Track the
+			 * attempted raise even if the acknowledgment times out
+			 * so error unwind restores the saved target while
+			 * parents remain held.
 			 */
+			raised_cold = true;
 			active = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE,
 						   !ps->no_auto_enable && !ps->no_auto_pm) == 0;
 		}
@@ -1478,18 +1602,21 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ret = pm_genpd_init(&ps->genpd, NULL, !active);
 	if (ret < 0) {
 		dev_err(dev, "pm_genpd_init failed\n");
-		return ret;
+		goto err_restore;
 	}
+	genpd_initialized = true;
 	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
 
-	ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
-	if (ret < 0)
-		goto err_remove_domain;
+	if (!parents) {
+		ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
+		if (ret < 0)
+			goto err_restore;
+	}
 
 	ret = of_genpd_add_subdomains(node, &ps->genpd);
 	if (ret < 0) {
 		ret = dev_err_probe(dev, ret, "failed to add to parent power domains\n");
-		goto err_parents;
+		goto err_restore;
 	}
 
 	/* The subdomain links hold the parents now. */
@@ -1499,7 +1626,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	ret = of_genpd_add_provider_simple(node, &ps->genpd);
 	if (ret < 0) {
 		dev_err(dev, "of_genpd_add_provider_simple failed\n");
-		goto err_remove_domain;
+		goto err_restore;
 	}
 
 	/*
@@ -1523,10 +1650,15 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
-err_parents:
+err_restore:
+	/* Restore before dropping the subdomain links or temporary parent votes. */
+	if (raised_cold)
+		apple_pmgr_ps_set(&ps->genpd,
+				  FIELD_GET(APPLE_PMGR_PS_TARGET, ps->census_reg),
+				  false);
+	if (genpd_initialized)
+		pm_genpd_remove(&ps->genpd);
 	apple_pmgr_ps_release_parents(parents);
-err_remove_domain:
-	pm_genpd_remove(&ps->genpd);
 	return ret;
 }
 
@@ -1565,8 +1697,6 @@ int apple_pmgr_ps_verify_off(struct device *consumer)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_off);
-
-static struct platform_driver apple_pmgr_ps_driver;
 
 /* Wait for the masked state word to read @want; @cur gets the last value. */
 static int apple_pmgr_ps_wait(struct apple_pmgr_ps *ps, u32 mask, u32 want, u32 *cur)
@@ -1750,8 +1880,7 @@ static int apple_pmgr_ps_consumer_hop(struct device_node *np, struct apple_pmgr_
 	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return -EPROBE_DEFER;
-	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver && device_is_bound(&pdev->dev))
-		ps = platform_get_drvdata(pdev);
+	ps = apple_pmgr_ps_bound(pdev);
 	put_device(&pdev->dev);
 	if (!ps)
 		return -EPROBE_DEFER;
@@ -2152,13 +2281,14 @@ static struct platform_driver apple_pmgr_ps_driver = {
 		.name = "apple-pmgr-pwrstate",
 		.of_match_table = apple_pmgr_ps_of_match,
 		.pm = pm_sleep_ptr(&apple_pmgr_ps_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 };
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-module_platform_driver(apple_pmgr_ps_driver);
+builtin_platform_driver(apple_pmgr_ps_driver);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"

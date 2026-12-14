@@ -38,11 +38,6 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0xbb). */
 #include "t6050-isp.dtsi"
 
-/* No camera indicator light: capture waits for the indicator on the panel. */
-&isp0 {
-	apple,camera-indicator = <&dcp>;
-};
-
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"
 
@@ -52,6 +47,12 @@
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-k116c.bin", "apple/msrk-k116c.bin"
 #include "t6050-touchid.dtsi"
+
+/*
+ * The headphone jack's CS42L84 on i2c2, as on the K114 boards; t6050-k114-k116.dtsi
+ * already exposes its pins 134 and 139.
+ */
+#include "t6050-jack.dtsi"
 
 /* The USB-C ports ATC1 and ATC2, as on the other K boards */
 #include "t6050-k114-k116-usb.dtsi"

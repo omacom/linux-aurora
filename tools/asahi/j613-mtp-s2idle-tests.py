@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess,tempfile
 R=Path(__file__).resolve().parents[2]
 def fn(s,n):
- normalized=s.replace('static int __maybe_unused ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
+ normalized=s.replace('static int __maybe_unused ', 'static int ').replace('static __maybe_unused int ', 'static int ');a=normalized.index('static int '+n+'(');b=normalized.index('\n}',a)+2;return normalized[a:b]
 s=(R/'drivers/iommu/apple-dart.c').read_text();h=(R/'drivers/soc/apple/rtkit-helper.c').read_text()
 assert 'if (dart->live_mtp)\n\t\treturn -EBUSY;' in s
 pre=r'''
@@ -13,17 +13,19 @@ pre=r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define scoped_guard(...)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define DART_TCR(d,s) (s)
 #define APPLE_ASC_CPU_CONTROL 0x44
 #define APPLE_ASC_CPU_CONTROL_RUN 16
 #define PM_SUSPEND_TO_IDLE 1
-#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 static int pm_suspend_target_state=1;
-struct device {void *data;bool awake;};
+struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,cio_sleep;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -33,7 +35,25 @@ static int pm_runtime_force_suspend(struct device *d){forced_suspend++;return 7;
 static int pm_runtime_force_resume(struct device *d){forced_resume++;return 8;}
 static unsigned readl(void *p){return *(unsigned *)p;}
 /* #1445: only a firmware-driven (T8140 S2R) sleep takes the noirq or AP-idle paths. */
-static bool pm_suspend_via_firmware(void){return false;}
+static bool via_fw;
+static bool pm_suspend_via_firmware(void){return via_fw;}
+static bool pm_resume_via_firmware(void){return via_fw;}
+#define CONFIG_HIBERNATION 1
+#define pm_sleep_ptr(fn) (fn)
+#define RUNTIME_PM_OPS(...)
+#define dev_info(...) ((void)0)
+typedef int (*pm_fn)(struct device *);
+struct dev_pm_ops {
+ pm_fn suspend,resume,freeze,thaw,poweroff,restore;
+ pm_fn suspend_noirq,resume_noirq,freeze_noirq,thaw_noirq,poweroff_noirq,restore_noirq;
+};
+static bool apple_dart_hib_defer_reimport(void *node){return false;}
+static int pm_runtime_resume_and_get(struct device *d){assert(0);return 0;}
+static void apple_dart_reimport_locked(struct apple_dart *d){assert(0);}
+static void pm_runtime_put(struct device *d){assert(0);}
+static unsigned noirq_resume;
+static int apple_dart_resume_noirq(struct device *d){noirq_resume++;return 9;}
+static int apple_sleep_pmp_wake_error(void){assert(!"PMP wake path");return 0;}
 static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *h){assert(!"firmware-driven path in s2idle");return 0;}
 /* Its AP-on notice is a no-op without an earlier idle notice. */
 static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
@@ -41,6 +61,11 @@ static void apple_rtkit_helper_ap_on(struct apple_rtkit_helper *h){assert(h);}
 body=fn(s,'apple_dart_system_suspend')+fn(s,'apple_dart_system_resume')+fn(h,'apple_rtkit_helper_suspend')+fn(h,'apple_rtkit_helper_resume')
 for forbidden in ['writel','hw_reset','invalidate_tlb','apple_rtkit_wake','apple_rtkit_boot','apple_rtkit_quiesce']:
  assert forbidden not in body,forbidden
+body+=fn(s,'apple_dart_sys_suspend_noirq')+fn(s,'apple_dart_sys_resume_noirq')
+for callback in ('restore','pm_suspend','pm_resume','pm_suspend_noirq','pm_resume_noirq'):
+ body+=fn(s,'apple_dart_'+callback)
+start=s.index('static const struct dev_pm_ops apple_dart_pm_ops = {')
+body+='\n'+s[start:s.index('\n};',start)+3]
 checks=r'''
 int main(void){
  struct hw hw={.tcr_bypass=3};struct apple_dart a={.live_mtp=true,.hw=&hw,.tcr=3};struct device d={.data=&a};
@@ -57,6 +82,27 @@ int main(void){
  a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
  a.pmp_sleep_managed=false;a.pmp_wake_gated=true;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
  a.pmp_wake_gated=false;
+ // Exercise the actual PM ops, including the hibernation wiring.
+ const struct dev_pm_ops *pm=&apple_dart_pm_ops;
+ a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
+ assert(!pm->suspend(&d)&&d.awake&&!pm->resume(&d)&&!forced_suspend&&!forced_resume);
+ via_fw=true;d.awake=false;
+ assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d));
+ assert(!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ a.keep_live=false;
+ assert(pm->suspend_noirq(&d)==7&&forced_suspend==1&&pm->resume_noirq(&d)==9&&noirq_resume==1);
+ via_fw=false;
+ assert(pm->suspend(&d)==7&&pm->resume(&d)==8);
+ // S4 must restore even a marked DART from the image kernel, not retain the boot roots.
+ a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
+ assert(pm->freeze(&d)==7&&!d.awake&&!pm->freeze_noirq(&d));
+ assert(!pm->thaw_noirq(&d)&&pm->thaw(&d)==8);
+ assert(pm->poweroff(&d)==7&&!d.awake&&!pm->poweroff_noirq(&d));
+ assert(!pm->restore_noirq(&d)&&pm->restore(&d)==8);
+ assert(forced_suspend==2&&forced_resume==2);
+ assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
+ assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
+ a.keep_live=false;
  // A DART inside a system sleep's CIO transaction is its owner's: not forced down or up (linux#5299).
  {int fs=forced_suspend,fr=forced_resume;a.cio_sleep=true;
   assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==fs&&forced_resume==fr);

@@ -11,6 +11,7 @@
 
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "qspi-nvram.dtsi"
 
@@ -105,6 +106,62 @@
 	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
 };
 
+/* The 16-inch M3 Max supports High Power mode via the SMC zETM record. */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * J516C load and cooldown measurements documented with the die keys in
+ * t6031.dtsi. The SMC unlocks manual fan control via Ftst, accepts targets
+ * for both fans (F0 1350..5349, F1 1458..5777 rpm), and returns them to
+ * system mode on release. Guard all 30 curated die keys at the ADT
+ * fast-die-ctrl-ts-avg-temp limit (100 C) with 10 C hysteresis (releasing
+ * below 90 C, above the 84.4 C steady-state floor at 62 W max fans).
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "Te05", "Te0L", "Te0P", "Te0S",
+			       "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			       "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C",
+			       "Tf04", "Tf09",
+			       "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+			       "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+			       "Tf34", "Tf44";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	die-group-cpu-e {
+		label = "CPU E cluster";
+		apple,sensor-keys = "Te05", "Te0L", "Te0P", "Te0S";
+	};
+
+	die-group-cpu-p0 {
+		label = "CPU P0 cluster";
+		apple,sensor-keys = "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n";
+	};
+
+	die-group-cpu-p1 {
+		label = "CPU P1 cluster";
+		apple,sensor-keys = "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C";
+	};
+
+	die-group-gpu-fabric {
+		label = "GPU/fabric";
+		apple,sensor-keys = "Tf04", "Tf09",
+				    "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+				    "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+				    "Tf34", "Tf44";
+	};
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
+
 &jack_codec {
 	cirrus,sleep-quiesce;
 };
@@ -169,6 +226,11 @@
 &pmp_report {
 	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
 	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
 };
 
 /*
@@ -253,6 +315,22 @@
 			};
 		};
 	};
+};
+
+&ane0_dart0 {
+	status = "okay";
+};
+
+&ane0_dart1 {
+	status = "okay";
+};
+
+&ane0_dart2 {
+	status = "okay";
+};
+
+&ane0 {
+	status = "okay";
 };
 
 /*

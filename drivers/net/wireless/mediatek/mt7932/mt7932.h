@@ -183,6 +183,7 @@ struct mt7932 {
 	 * heard; set when an attempt starts listening, under command_mutex.
 	 */
 	u64 connect_heard_since;
+	u16 join_length;
 	u8 connect_bssid_req[ETH_ALEN], connect_bssid_hint[ETH_ALEN];
 	bool discovering, discovery_finished, connect_cancelled;
 	u8 connect_ssid[32], connect_pmk[32], connect_bssid[6];

@@ -249,9 +249,22 @@ allOf:
                   properties:
                     compatible:
                       contains:
-                        enum:
-                          - apple,t6000-scaler
-                          - apple,t8103-scaler
+                        const: apple,t6000-scaler
+                then:
+                  properties:
+                    power-domains:
+                      minItems: 2
+                      maxItems: 3
+                    iommus:
+                      minItems: 2
+                  required:
+                    - resets
+                    - clocks
+              - if:
+                  properties:
+                    compatible:
+                      contains:
+                        const: apple,t8103-scaler
                 then:
                   properties:
                     power-domains:

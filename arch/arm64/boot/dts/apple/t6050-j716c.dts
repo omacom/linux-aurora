@@ -209,32 +209,32 @@
 &smc_hwmon {
 	status = "okay";
 
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
 
-	power-PSTR {
+	power-pstr {
 		apple,key-id = "PSTR";
 		label = "Total System Power";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "Heatpipe Power";
 	};
 
-	power-PDTR {
+	power-pdtr {
 		apple,key-id = "PDTR";
 		label = "AC Input Power";
 	};
 
-	voltage-SBAV {
+	voltage-sbav {
 		apple,key-id = "SBAV";
 		label = "Battery Voltage";
 	};
@@ -320,9 +320,11 @@
 
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
+
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
@@ -606,11 +608,6 @@
 };
 
 #include "t6050-aop.dtsi"
-
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
 
 /* macOS offers High Power mode on this machine */
 &clpc {

@@ -87,6 +87,7 @@ def build_harness(mutation: str | None) -> str:
     kind_enum = extract_item(driver_src, 'enum LegacyGpuManagerKind', attributes=True)
     selector_fn = extract_item(driver_src, 'fn select_legacy_gpu_manager(')
     probe_fn = extract_item(driver_src, "fn probe<'bound>(")
+    layout_fn = extract_item((DRIVER_RS.parent / 'g14_v27_2.rs').read_text(), 'fn family_layout(')
 
     if mutation == 'accept-g14x-27-2':
         needle = '(hw::GpuGen::G14, _, &[13, 5, 0]) => Some(LegacyGpuManagerKind::G14XV13_5),'
@@ -114,7 +115,22 @@ mod hw {{
         C,
         D,
     }}
+
+    pub struct HwConfig {{
+        pub gpu_gen: GpuGen,
+        pub gpu_variant: GpuVariant,
+    }}
 }}
+
+mod g14_v27_2_abi {{
+    pub type Layout = u8;
+    pub const LAYOUT_G14G: Layout = 1;
+    pub const LAYOUT_G14X: Layout = 2;
+}}
+
+type Result<T> = core::result::Result<T, i32>;
+const ENODEV: i32 = -19;
+{layout_fn}
 
 {kind_enum}
 
@@ -164,6 +180,16 @@ fn main() {{
             assert_eq!(select_legacy_gpu_manager(g, v, &[0, 0, 0]), None);
         }}
     }}
+
+    // A 27.2 handoff has its own layout, separate from the legacy manager.
+    let layout = |gpu_gen, gpu_variant| family_layout(&hw::HwConfig {{gpu_gen, gpu_variant}});
+    for g in [hw::GpuGen::G13, hw::GpuGen::G14] {{
+        assert_eq!(layout(g, hw::GpuVariant::G), Ok(&g14_v27_2_abi::LAYOUT_G14G));
+    }}
+    for v in [hw::GpuVariant::S, hw::GpuVariant::C] {{
+        assert_eq!(layout(hw::GpuGen::G14, v), Ok(&g14_v27_2_abi::LAYOUT_G14X));
+    }}
+    assert_eq!(layout(hw::GpuGen::G14, hw::GpuVariant::D), Err(ENODEV));
 
     println!("legacy-probe-compat-tests: PASS");
 }}

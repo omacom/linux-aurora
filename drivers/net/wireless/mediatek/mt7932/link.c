@@ -601,13 +601,14 @@ static int mt_connect_attempt(struct mt7932 *m, bool *submitted,
 			      bool *peer_owned, bool *auth_submitted, bool retry)
 {
 	u8 *body, mac[8] = {}, queue[32];
+	const u16 length = m->join_length;
 	unsigned long deadline, timeout;
 	int ret;
 
 	ret = mt_connect_prepare(m, peer_owned);
 	if (ret)
 		return ret;
-	body = kzalloc(856, GFP_KERNEL);
+	body = kzalloc(length, GFP_KERNEL);
 	ret = body ? 0 : -ENOMEM;
 	if (ret)
 		goto out;
@@ -621,16 +622,17 @@ static int mt_connect_attempt(struct mt7932 *m, bool *submitted,
 		if (ret)
 			goto free;
 	}
-	ret = mt7932_connect_body(body, 856, m->connect_ssid, m->connect_ssid_length,
-		m->connect_open || m->connect_owe ? NULL : m->connect_pmk, m->connect_bssid,
-		m->connect_band, m->connect_channel, 20, 2, &m->peer_ids, m->connect_open,
-		m->connect_sae_pwd_length ? m->connect_sae_pwd : NULL,
-		m->connect_sae_pwd_length, m->connect_owe);
+	ret = mt7932_connect_body(body, length, m->connect_ssid, m->connect_ssid_length,
+				  m->connect_open || m->connect_owe ? NULL : m->connect_pmk,
+				  m->connect_bssid, m->connect_band, m->connect_channel,
+				  20, 2, &m->peer_ids, m->connect_open,
+				  m->connect_sae_pwd_length ? m->connect_sae_pwd : NULL,
+				  m->connect_sae_pwd_length, m->connect_owe);
 	if (ret < 0)
 		goto free;
 	if (m->connect_akm == WLAN_AKM_SUITE_PSK ||
 	    m->connect_akm == WLAN_AKM_SUITE_PSK_SHA256) {
-		ret = mt7932_connect_psk_akm(body, 856, m->connect_akm);
+		ret = mt7932_connect_psk_akm(body, length, m->connect_akm);
 		if (ret)
 			goto free;
 	}
@@ -673,7 +675,7 @@ identity:
 		ret = mt_power_init(m);
 	ret = ret ?: READ_ONCE(m->connect_error);
 	if (!ret)
-		ret = mt_request_ext(m, 0xea, 0x40, true, true, false, body, 856);
+		ret = mt_request_ext(m, 0xea, 0x40, true, true, false, body, length);
 free:
 	kfree_sensitive(body);
 	memzero_explicit(m->connect_pmk, sizeof(m->connect_pmk));

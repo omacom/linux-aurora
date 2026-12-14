@@ -218,7 +218,10 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 			return 0;
 		if (__vma_thp_disabled(vma, vm_flags, false))
 			return 0;
-		orders &= BIT(cont_order);
+		if (subpage_pmd_mm(vma->vm_mm))
+			orders &= BIT(cont_order) | BIT(get_order(SZ_2M));
+		else
+			orders &= BIT(cont_order);
 		if (!orders)
 			return 0;
 	} else
@@ -3037,6 +3040,9 @@ spinlock_t *__pmd_trans_huge_lock(pmd_t *pmd, struct vm_area_struct *vma)
 {
 	spinlock_t *ptl;
 
+	/* A refault can race a walker after it requested demotion. */
+	if (subpage_pmd_mm(vma->vm_mm))
+		return NULL;
 	ptl = pmd_lock(vma->vm_mm, pmd);
 	if (likely(pmd_is_huge(*pmd)))
 		return ptl;
@@ -3502,6 +3508,11 @@ void __split_huge_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	spinlock_t *ptl;
 	struct mmu_notifier_range range;
 
+	if (subpage_pmd_mm(vma->vm_mm)) {
+		split_subpage_pmd(vma, pmd, address);
+		return;
+	}
+
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
 				address & HPAGE_PMD_MASK,
 				(address & HPAGE_PMD_MASK) + HPAGE_PMD_SIZE);
@@ -3529,9 +3540,11 @@ static inline void split_huge_pmd_if_needed(struct vm_area_struct *vma, unsigned
 	 * If the new address isn't hpage aligned and it could previously
 	 * contain an hugepage: check if we need to split an huge pmd.
 	 */
-	if (!IS_ALIGNED(address, HPAGE_PMD_SIZE) &&
-	    range_in_vma(vma, ALIGN_DOWN(address, HPAGE_PMD_SIZE),
-			 ALIGN(address, HPAGE_PMD_SIZE)))
+	unsigned long size = subpage_pmd_mm(vma->vm_mm) ?
+			     pmd_size_mm(vma->vm_mm) : HPAGE_PMD_SIZE;
+
+	if (!IS_ALIGNED(address, size) &&
+	    range_in_vma(vma, ALIGN_DOWN(address, size), ALIGN(address, size)))
 		split_huge_pmd_address(vma, address, false);
 }
 

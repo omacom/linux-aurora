@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The Mac Studio's front USB4 ports are ATC0 and ATC1 on die 1.
+ * The ADT numbers their routers 4 and 5. Addresses use the PMGR die
+ * stride, while AIC interrupts and reset inputs are local to each die.
+ */
+
+&pmgr0_die1 {
+	ps_fab0_piogw_die1: power-controller@1d8 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1d8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "fab0_piogw_die1";
+		apple,firmware-owned;
+	};
+	ps_fab3_soc_die1: power-controller@1e0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "fab3_soc_die1";
+		power-domains = <&ps_fab0_piogw_die1>;
+		apple,firmware-owned;
+	};
+	ps_fab5_soc_die1: power-controller@1f0 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x1f0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "fab5_soc_die1";
+		power-domains = <&ps_fab0_piogw_die1>;
+		apple,firmware-owned;
+	};
+	ps_auss_die1: power-controller@248 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x248 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "auss_die1";
+		power-domains = <&ps_fab5_soc_die1>;
+		apple,always-on;
+	};
+	ps_atc4_cio: power-controller@280 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x280 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_cio";
+		power-domains = <&ps_atc4_common>;
+	};
+	ps_atc4_pcie: power-controller@288 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x288 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_pcie";
+		power-domains = <&ps_atc4_common>, <&ps_atc4_usb_aon>;
+	};
+	ps_atc5_cio: power-controller@290 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x290 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_cio";
+		power-domains = <&ps_atc1_common_die1>;
+	};
+	ps_atc5_pcie: power-controller@298 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x298 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_pcie";
+		power-domains = <&ps_atc1_common_die1>, <&ps_atc1_usb_aon_die1>;
+	};
+	ps_atc4_cio_pcie: power-controller@338 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x338 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_cio_pcie";
+		power-domains = <&ps_atc4_cio>;
+	};
+	ps_atc4_cio_usb: power-controller@340 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x340 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_cio_usb";
+		power-domains = <&ps_atc4_cio>;
+	};
+	ps_atc4_cio_auss: power-controller@348 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x348 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc4_cio_auss";
+		power-domains = <&ps_atc4_cio>, <&ps_auss_die1>;
+	};
+	ps_atc5_cio_pcie: power-controller@350 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x350 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_cio_pcie";
+		power-domains = <&ps_atc5_cio>;
+	};
+	ps_atc5_cio_usb: power-controller@358 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x358 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_cio_usb";
+		power-domains = <&ps_atc5_cio>;
+	};
+	ps_atc5_cio_auss: power-controller@360 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x360 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc5_cio_auss";
+		power-domains = <&ps_atc5_cio>, <&ps_auss_die1>;
+	};
+};
+
+&ps_atc4_common {
+	power-domains = <&ps_fab3_soc_die1>;
+};
+
+&ps_atc1_common_die1 {
+	power-domains = <&ps_fab3_soc_die1>;
+};
+
+&die1 {
+	/* CIO0_RECONFIG_V and CIO1_RECONFIG_V on the second PMGR. */
+	cio_reconfig1: reset-controller@4280620000 {
+		compatible = "apple,t6050-cio-reset";
+		reg = <0x42 0x80620000 0x0 0x4000>;
+		#reset-cells = <1>;
+	};
+
+	/* AOP GPIO1 groups 4-6 belong to the AP. Only expose the two LSTX pins. */
+	pinctrl_aop_die1: pinctrl@4290824000 {
+		compatible = "apple,t6050-pinctrl", "apple,t8132-pinctrl";
+		reg = <0x42 0x90824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop_die1 0 0 85>;
+		gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+		apple,npins = <85>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1 572 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 573 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 574 IRQ_TYPE_LEVEL_HIGH>;
+		apple,irq-group-base = <4>;
+
+		acio4_lstx_pins: acio4-lstx-pins {
+			pinmux = <0x1004d>;
+		};
+
+		acio5_lstx_pins: acio5-lstx-pins {
+			pinmux = <0x1004f>;
+		};
+	};
+
+	acio4_mbox: mailbox@42a1108000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x42 0xa1108000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 837 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 838 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 839 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 840 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	acio4: acio@42a1ac0000 {
+		compatible = "apple,t6050-usb4-acio";
+		reg = <0x42 0xa1ac0000 0x0 0xc000>,
+		      <0x42 0xa1080000 0x0 0x26000>,
+		      <0x42 0xa1e44000 0x0 0x4000>,
+		      <0x42 0xa1100000 0x0 0x4000>,
+		      <0x42 0xa1c80000 0x0 0x4000>;
+		reg-names = "rc", "sram", "pcie-adapter", "cpu", "router-ap-fw";
+		mboxes = <&acio4_mbox>;
+		resets = <&cio_reconfig1 0>;
+		power-domains = <&ps_atc4_cio>, <&ps_atc4_cio_pcie>,
+				<&ps_atc4_cio_usb>, <&ps_atc4_cio_auss>,
+				<&ps_atc4_pcie>;
+		apple,pcie-tunnel = <&acio4_pcie_tunnel>;
+		interrupts = <AIC_IRQ 1 1603 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1604 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1609 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1610 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
+		thunderbolt-switch;
+		pinctrl-0 = <&acio4_lstx_pins>;
+		pinctrl-names = "lstx";
+		lstx-gpios = <&pinctrl_aop_die1 77 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x42 0xa1000000 0x1000000>;
+		nonposted-mmio;
+
+		acio4_dart: iommu@a80000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0xa80000 0xc000>;
+			interrupts = <AIC_IRQ 1 1606 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc4_cio>;
+			#iommu-cells = <1>;
+			apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
+			apple,bypass-sids = <15>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		acio4_nhi: nhi@f00000 {
+			compatible = "apple,t6050-usb4-nhi";
+			reg = <0xf00000 0x100000>;
+			reg-names = "nhi";
+			/* Replaced by the boot loader with this host's DROM. */
+			apple,thunderbolt-drom = [00];
+			interrupts = <AIC_IRQ 1 1579 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1580 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1581 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1582 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1583 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1584 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1585 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1586 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1587 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1588 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1589 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1590 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1591 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1592 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1593 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1594 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1595 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1596 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1597 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1598 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1599 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1600 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1601 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1602 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1608 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "txring0", "txring1", "txring2", "txring3",
+					  "txring4", "txring5", "txring6", "txring7",
+					  "txring8", "txring9", "txring10", "txring11",
+					  "rxring0", "rxring1", "rxring2", "rxring3",
+					  "rxring4", "rxring5", "rxring6", "rxring7",
+					  "rxring8", "rxring9", "rxring10", "rxring11",
+					  "parity";
+			iommus = <&acio4_dart 0>, <&acio4_dart 1>, <&acio4_dart 2>,
+				 <&acio4_dart 3>, <&acio4_dart 4>, <&acio4_dart 5>,
+				 <&acio4_dart 6>, <&acio4_dart 7>, <&acio4_dart 8>,
+				 <&acio4_dart 9>, <&acio4_dart 10>, <&acio4_dart 11>,
+				 <&acio4_dart 16>, <&acio4_dart 17>, <&acio4_dart 18>,
+				 <&acio4_dart 19>, <&acio4_dart 20>, <&acio4_dart 21>,
+				 <&acio4_dart 22>, <&acio4_dart 23>, <&acio4_dart 24>,
+				 <&acio4_dart 25>, <&acio4_dart 26>, <&acio4_dart 27>;
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				acio4_tbt: endpoint {
+					remote-endpoint = <&hpm4_tbt>;
+				};
+			};
+		};
+	};
+
+	acio5_mbox: mailbox@42a9108000 {
+		compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x42 0xa9108000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1 847 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 848 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 849 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 850 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	acio5: acio@42a9ac0000 {
+		compatible = "apple,t6050-usb4-acio";
+		reg = <0x42 0xa9ac0000 0x0 0xc000>,
+		      <0x42 0xa9080000 0x0 0x26000>,
+		      <0x42 0xa9e44000 0x0 0x4000>,
+		      <0x42 0xa9100000 0x0 0x4000>,
+		      <0x42 0xa9c80000 0x0 0x4000>;
+		reg-names = "rc", "sram", "pcie-adapter", "cpu", "router-ap-fw";
+		mboxes = <&acio5_mbox>;
+		resets = <&cio_reconfig1 1>;
+		power-domains = <&ps_atc5_cio>, <&ps_atc5_cio_pcie>,
+				<&ps_atc5_cio_usb>, <&ps_atc5_cio_auss>,
+				<&ps_atc5_pcie>;
+		apple,pcie-tunnel = <&acio5_pcie_tunnel>;
+		interrupts = <AIC_IRQ 1 1635 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1636 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1641 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1 1642 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
+		thunderbolt-switch;
+		pinctrl-0 = <&acio5_lstx_pins>;
+		pinctrl-names = "lstx";
+		lstx-gpios = <&pinctrl_aop_die1 79 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x42 0xa9000000 0x1000000>;
+		nonposted-mmio;
+
+		acio5_dart: iommu@a80000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0xa80000 0xc000>;
+			interrupts = <AIC_IRQ 1 1638 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc5_cio>;
+			#iommu-cells = <1>;
+			apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
+			apple,bypass-sids = <15>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		acio5_nhi: nhi@f00000 {
+			compatible = "apple,t6050-usb4-nhi";
+			reg = <0xf00000 0x100000>;
+			reg-names = "nhi";
+			/* Replaced by the boot loader with this host's DROM. */
+			apple,thunderbolt-drom = [00];
+			interrupts = <AIC_IRQ 1 1611 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1612 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1613 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1614 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1615 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1616 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1617 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1618 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1619 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1620 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1621 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1622 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1623 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1624 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1625 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1626 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1627 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1628 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1629 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1630 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1631 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1632 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1633 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1634 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1 1640 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "txring0", "txring1", "txring2", "txring3",
+					  "txring4", "txring5", "txring6", "txring7",
+					  "txring8", "txring9", "txring10", "txring11",
+					  "rxring0", "rxring1", "rxring2", "rxring3",
+					  "rxring4", "rxring5", "rxring6", "rxring7",
+					  "rxring8", "rxring9", "rxring10", "rxring11",
+					  "parity";
+			iommus = <&acio5_dart 0>, <&acio5_dart 1>, <&acio5_dart 2>,
+				 <&acio5_dart 3>, <&acio5_dart 4>, <&acio5_dart 5>,
+				 <&acio5_dart 6>, <&acio5_dart 7>, <&acio5_dart 8>,
+				 <&acio5_dart 9>, <&acio5_dart 10>, <&acio5_dart 11>,
+				 <&acio5_dart 16>, <&acio5_dart 17>, <&acio5_dart 18>,
+				 <&acio5_dart 19>, <&acio5_dart 20>, <&acio5_dart 21>,
+				 <&acio5_dart 22>, <&acio5_dart 23>, <&acio5_dart 24>,
+				 <&acio5_dart 25>, <&acio5_dart 26>, <&acio5_dart 27>;
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				acio5_tbt: endpoint {
+					remote-endpoint = <&hpm5_tbt>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * Each ATC PHY owns the LIOA aperture shared with its PCIe-C host.
+ * The two hosts use local vectors 128-159 and 160-191 in die 1's MSI
+ * window, the same allocation as the corresponding ports on die 0.
+ */
+/ {
+	acio4_pcie_tunnel: pcie-tunnel-4 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		apciec4_dart: iommu@42a4000000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x42 0xa4000000 0x0 0x20000>;
+			interrupts = <AIC_IRQ 1 1406 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc4_pcie>;
+			#iommu-cells = <1>;
+			apple,bypass-sids = <253 255>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		apciec4: pcie@5c50000000 {
+			compatible = "apple,t6050-pciec";
+			device_type = "pci";
+			reg = <0x5c 0x50000000 0x0 0x10000000>,
+			      <0x42 0xa4034000 0x0 0x4000>, <0x42 0xa4020000 0x0 0x8000>,
+			      <0x42 0xa4038000 0x0 0x4000>, <0x42 0xa4060000 0x0 0x4000>,
+			      <0x42 0xa402c000 0x0 0x4000>, <0x42 0xa4028000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
+			interrupts = <AIC_IRQ 1 1405 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc4_pcie>;
+			apple,pciec-kernel-init;
+			msi-controller;
+			msi-parent = <&apciec4>;
+			msi-ranges = <&aic AIC_IRQ 1 1952 IRQ_TYPE_EDGE_RISING 32>;
+			apple,msi-vector-base = <128>;
+
+			iommu-map = <0x0 &apciec4_dart 0x0 0x40>;
+			iommu-map-mask = <0x3f>;
+			linux,pci-domain = <5>;
+			bus-range = <0x0 0x7f>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x48 0x0 0x48 0x0 0x2 0x0>,
+				 <0x02000000 0x0 0x00100000 0x4a 0x00100000 0x0 0x3ff00000>,
+				 <0x42000000 0x0 0x40000000 0x4a 0x40000000 0x0 0x40000000>;
+
+			apciec4_port: pci@0,0 {
+				device_type = "pci";
+				reg = <0x0 0x0 0x0 0x0 0x0>;
+				external-facing;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &apciec4_port 0 0 0 0>,
+						<0 0 0 2 &apciec4_port 0 0 0 1>,
+						<0 0 0 3 &apciec4_port 0 0 0 2>,
+						<0 0 0 4 &apciec4_port 0 0 0 3>;
+			};
+		};
+
+		apciec4_piodma: dma@42a4068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x42 0xa4068000 0x0 0x4000>, <0x42 0xa406c000 0x0 0x4000>,
+			      <0x42 0xa4070000 0x0 0x4000>, <0x42 0xa403c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 1407 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec4_dart 254>;
+		};
+	};
+
+	acio5_pcie_tunnel: pcie-tunnel-5 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		apciec5_dart: iommu@42ac000000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x42 0xac000000 0x0 0x20000>;
+			interrupts = <AIC_IRQ 1 1438 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc5_pcie>;
+			#iommu-cells = <1>;
+			apple,bypass-sids = <253 255>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		apciec5: pcie@5c60000000 {
+			compatible = "apple,t6050-pciec";
+			device_type = "pci";
+			reg = <0x5c 0x60000000 0x0 0x10000000>,
+			      <0x42 0xac034000 0x0 0x4000>, <0x42 0xac020000 0x0 0x8000>,
+			      <0x42 0xac038000 0x0 0x4000>, <0x42 0xac060000 0x0 0x4000>,
+			      <0x42 0xac02c000 0x0 0x4000>, <0x42 0xac028000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
+			interrupts = <AIC_IRQ 1 1437 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc5_pcie>;
+			apple,pciec-kernel-init;
+			msi-controller;
+			msi-parent = <&apciec5>;
+			msi-ranges = <&aic AIC_IRQ 1 1984 IRQ_TYPE_EDGE_RISING 32>;
+			apple,msi-vector-base = <160>;
+
+			iommu-map = <0x0 &apciec5_dart 0x0 0x40>;
+			iommu-map-mask = <0x3f>;
+			linux,pci-domain = <6>;
+			bus-range = <0x0 0x7f>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x4c 0x0 0x4c 0x0 0x2 0x0>,
+				 <0x02000000 0x0 0x00100000 0x4e 0x00100000 0x0 0x3ff00000>,
+				 <0x42000000 0x0 0x40000000 0x4e 0x40000000 0x0 0x40000000>;
+
+			apciec5_port: pci@0,0 {
+				device_type = "pci";
+				reg = <0x0 0x0 0x0 0x0 0x0>;
+				external-facing;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &apciec5_port 0 0 0 0>,
+						<0 0 0 2 &apciec5_port 0 0 0 1>,
+						<0 0 0 3 &apciec5_port 0 0 0 2>,
+						<0 0 0 4 &apciec5_port 0 0 0 3>;
+			};
+		};
+
+		apciec5_piodma: dma@42ac068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x42 0xac068000 0x0 0x4000>, <0x42 0xac06c000 0x0 0x4000>,
+			      <0x42 0xac070000 0x0 0x4000>, <0x42 0xac03c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 1 1439 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec5_dart 254>;
+		};
+	};
+};

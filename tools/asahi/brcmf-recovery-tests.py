@@ -207,11 +207,11 @@ MUTATIONS = {
                 '\t\t++console->scan_len;'),
     'line-start': ('pcie', '\t\t\tconsole->scan_len = sizeof(marker) - 1;\n\t\t\tcontinue;',
                    '\t\t\tconsole->scan_len = 0;\n\t\t\tcontinue;'),
-    'once': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn;', '\tdevinfo->fw_dead = true;'),
+    'once': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;', '\tdevinfo->fw_dead = true;'),
     'rate-limit': ('pcie', '\tif (++devinfo->recoveries > BRCMF_PCIE_RECOVERY_MAX) {', '\tif (false) {'),
     'reset-wanted': ('pcie', '\tWRITE_ONCE(devinfo->reset_wanted, true);\n', ''),
-    'wanted-over-limit': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn;\n',
-                          '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn;\n'
+    'wanted-over-limit': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;\n',
+                          '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;\n'
                           '\tWRITE_ONCE(devinfo->reset_wanted, true);\n'),
     'trap-bound': ('pcie', '\t\tif (brcmf_pcie_tcm_range_valid(devinfo->tcm_size, addr, 8))', '\t\tif (true)'),
     'stall-reset': ('msgbuf', '\tmsgbuf->ctl_stalls = 0;\n', ''),

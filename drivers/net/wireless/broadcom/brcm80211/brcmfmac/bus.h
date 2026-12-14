@@ -92,6 +92,8 @@ struct brcmf_bus_dcmd {
  *	(optional).
  * @set_link_active: notify the bus whether any wireless interface currently
  *	has carrier (associated / AP active) (optional).
+ * @fw_wedged: the firmware still answers but no longer does its job, so the
+ *	common layer wants it reloaded; @reason says what was seen (optional).
  *
  * This structure provides an abstract interface towards the
  * bus specific driver. For control messages to common driver
@@ -116,6 +118,7 @@ struct brcmf_bus_ops {
 	void (*d2h_mb_rx)(struct device *dev, u32 data);
 	void (*ctl_stall)(struct device *dev, u32 stalls);
 	void (*set_link_active)(struct device *dev, bool active);
+	bool (*fw_wedged)(struct device *dev, const char *reason);
 };
 
 
@@ -334,6 +337,16 @@ void brcmf_bus_ctl_stall(struct brcmf_bus *bus, u32 stalls)
 		return;
 
 	bus->ops->ctl_stall(bus->dev, stalls);
+}
+
+/* Returns false when the bus did not start a firmware reload. */
+static inline
+bool brcmf_bus_fw_wedged(struct brcmf_bus *bus, const char *reason)
+{
+	if (!bus->ops->fw_wedged)
+		return false;
+
+	return bus->ops->fw_wedged(bus->dev, reason);
 }
 
 /*

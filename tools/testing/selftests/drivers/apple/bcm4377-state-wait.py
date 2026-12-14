@@ -184,9 +184,12 @@ int main(void)
 
 
 def definition(source, name):
-    start = source.index(name)
-    start = source.rfind('\n', 0, start) + 1
-    brace = source.index('{', start)
+    signature = source.index(name)
+    brace = source.index('{', signature)
+    while ';' in source[signature:brace]:
+        signature = source.index(name, signature + len(name))
+        brace = source.index('{', signature)
+    start = source.rfind('\n', 0, signature) + 1
     depth, end = 1, brace + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')

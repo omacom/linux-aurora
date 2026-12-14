@@ -12,6 +12,7 @@
 
 #include "core.h"
 #include "fwil_types.h"
+#include "join_wedge.h"
 #include "p2p.h"
 
 #define	DOT11_MGMT_HDR_LEN		24	/* d11 management header len */
@@ -482,6 +483,14 @@ struct brcmf_cfg80211_info {
 	/* Protected by vif_event.vif_event_lock. */
 	bool awdl_pending;
 	bool awdl_attaching;
+	/* Protected by wedge_lock. */
+	struct brcmf_join_wedge wedge;
+	spinlock_t wedge_lock; /* Protects @wedge. */
+	/*
+	 * scan_request was refused as busy while idle and is waiting for
+	 * escan_timeout to report it aborted; the firmware has no scan to abort.
+	 */
+	bool scan_busy_deferred;
 	struct brcmf_cfg80211_vif *awdl_vif;
 	struct brcmf_if *awdl_failed_ifp;
 	struct wiphy_delayed_work awdl_timeout;

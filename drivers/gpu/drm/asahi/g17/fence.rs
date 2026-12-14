@@ -1029,6 +1029,21 @@ impl Member {
     }
 }
 
+// Each named test fence context needs its own lock class.
+#[cfg(CONFIG_KUNIT = "y")]
+macro_rules! test_contexts {
+    ($name:literal) => {
+        kernel::dma_fence::FenceContexts::new(
+            1,
+            kernel::c_str!($name),
+            kernel::static_lock_class!(),
+        )
+        .unwrap()
+    };
+}
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) use test_contexts;
+
 #[kunit_tests(asahi_g17_aggregate_promise)]
 mod tests {
     use super::*;

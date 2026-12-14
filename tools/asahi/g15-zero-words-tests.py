@@ -25,9 +25,10 @@ merged into one board-independent T6030 B0 row (the same image on both), the
 board-independent cd05 and 4118 FirmwareBuild rows were added, and the
 boot_filled field plus normalized 14.x G15S b000 FirmwareBuild row
 (BOOT_FILLED_14_G15S_B000) were added; the whole hw.rs pin was refreshed with
-each change, and no board data, template or word changed. prepare_board() is
-pinned too; it was refreshed for the same Board change (its T6030 arm is
-unchanged).
+each change. Both hw.rs pins now include the mesh output capability, which
+the T6030 layout leaves off. No board data, template or word changed.
+prepare_board() is pinned too. Its T6030 arm is unchanged since the Board
+change.
 """
 
 import argparse
@@ -43,11 +44,11 @@ G15 = "drivers/gpu/drm/asahi/g15"
 GOLDEN_FILES = {
     "board/data.rs": "7c5ff1077ca3296cbfc9e7144294162b6dea78a3774c38eeed4b0f59a14d7a5c",
     "board/template.rs": "286872f5474a67534f214e83e659253299f85143f3dc59035fa80894022e2549",
-    "hw.rs": "14be25577d4287fbc0cac4a20a49b98fa83ca2f065c7bf0c770db5a9c375bdbd",
+    "hw.rs": "0cabcaf3116024a778d18c32ec3c4f3d56cd85bf17f84a45345fa1a2ac7cff9e",
     "power/idle.rs": "4928ecf7699b3ca85ff5143eb6e996efd40d47321e29a238a02c8873bc9f102c",
 }
 GOLDEN_FUNCTIONS = {
-    ("hw.rs", "pub(crate) mod t6030 {"): "67d80008ac61ec177481592af61e596d827c5e2e676c2e1e33aded0c1b17b43d",
+    ("hw.rs", "pub(crate) mod t6030 {"): "ac8b32cea21bf89ab327fc671ba8f5792776ea04d8aa0fdd7ef179a8a84c67bc",
     ("initdata.rs", "fn templates("): "c3115c9926d3d7d93317cb8510e93b04f30b0c256811d7137568e822dd93b8ee",
     ("initdata.rs", "pub(crate) fn prepare_board("): "ebef64ab87ef7b1f994eb7fa2a2424d05bc4fc9e88cbfbf18e51570bdfc4222d",
     ("board.rs", "pub(crate) fn from_adt("): "cecd0b28db5bd94d3b75c1bbb5f35204e8bf0699f74e5b3d08228c59025f6ac2",

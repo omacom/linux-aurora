@@ -43,44 +43,48 @@ int main(void)
 {
  struct apple_dcp d={.fixed_connector_type=DRM_MODE_CONNECTOR_HDMIA,.hdmi_hpd=(void*)1,
                     .dptxport={{(void*)123},{0}}};
+ bool sampled_low=false;
  /* Model the observed inherited-display dependency: without AP HPD the
   * request is accepted but the link waiter receives no training event. */
- assert(!link_configured);assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false));
- assert(link_configured&&samples==1&&calls==1&&!timeout_ms);
+ assert(!link_configured);assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low));
+ assert(link_configured&&!sampled_low&&samples==1&&calls==1&&!timeout_ms);
  calls=samples=0;link_configured=false;level=0;
- assert(dcp_assert_hpd_before_link_wait(&d,0,false,false)==-ENOLINK);
- assert(samples==1&&!calls&&!link_configured);
- level=-EIO;samples=0;
- assert(dcp_assert_hpd_before_link_wait(&d,0,false,false)==-EIO);
- assert(samples==1&&!calls);
+ assert(dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low)==-ENOLINK);
+ assert(sampled_low&&samples==1&&!calls&&!link_configured);
+ level=-EIO;samples=0;sampled_low=false;
+ assert(dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low)==-EIO);
+ assert(!sampled_low&&samples==1&&!calls);
  level=1;rpc_error=-ETIMEDOUT;
- assert(dcp_assert_hpd_before_link_wait(&d,0,false,false)==-ETIMEDOUT);
- assert(!link_configured);rpc_error=0;
+ assert(dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low)==-ETIMEDOUT);
+ assert(!sampled_low&&!link_configured);rpc_error=0;
  calls=samples=0;
- assert(!dcp_assert_hpd_before_link_wait(&d,0,true,false));assert(!calls&&!samples);
- /* 13.5 DP2HDMI and adopted sessions keep their own HPD owner. */
- assert(!dcp_assert_hpd_before_link_wait(&d,0,false,true));assert(!calls&&!samples);
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,true,false,&sampled_low));assert(!calls&&!samples);
+ /* 13.5 DP2HDMI keeps its own HPD owner; newer adopted fixed HDMI asserts early. */
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,false,true,&sampled_low));assert(!calls&&!samples);
  d.fixed_connector_type=0;
- assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false));assert(!calls&&!samples);
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low));assert(!calls&&!samples);
  d.fixed_connector_type=DRM_MODE_CONNECTOR_HDMIA;
  /* A borrowed Type-C route on an HDMI-capable pipe must not sample HDMI. */
  d.typec=true;level=0;calls=samples=0;
- assert(!dcp_assert_hpd_before_link_wait(&d,0,false,true));assert(calls==1&&!samples);
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,false,true,&sampled_low));assert(calls==1&&!samples);
  d.tunnel=true;calls=timeout_ms=0;
- assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false));assert(calls==1&&timeout_ms==8000&&!samples);
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low));assert(calls==1&&timeout_ms==8000&&!samples);
  d.typec=d.tunnel=false;d.hdmi_hpd=0;calls=0;
- assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false));assert(!calls&&!samples);
+ assert(!dcp_assert_hpd_before_link_wait(&d,0,false,false,&sampled_low));assert(!calls&&!samples);
  puts("early AP HPD: inherited HDMI trigger, errors, late-HPD, Type-C and tunnel regressions pass");
 }
 '''
-# Check real call ordering/error unwind in the production caller as well.
+# Check real call ordering/error unwind and adopted fixed-HDMI HPD ownership in the caller.
 start = source.index('static int dcp_dptx_connect_raw(')
 caller = source[start:source.index('\n}\n', start)]
 request = caller.index('dptxport_request_display(')
 hpd = caller.index('dcp_assert_hpd_before_link_wait(')
 wait = caller.index('dcp_dptx_wait_linkcfg(')
-assert request < hpd < wait
+post_hpd = caller.index('dptxport_set_hpd(', wait)
+assert request < hpd < wait < post_hpd
 assert 'goto out_release;' in caller[hpd:wait]
+assert 'dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi_13_5,' in caller
+assert '(dp2hdmi_13_5 && dcp->rtkit_adopted)' in caller[wait:post_hpd]
 with tempfile.TemporaryDirectory(prefix='dcp-hpd-') as tmp:
  p=Path(tmp);(p/'test.c').write_text(prefix+body+cases)
  for mode,flags in [('normal',[]),('sanitizer',['-fsanitize=address,undefined','-fno-sanitize-recover=all'])]:

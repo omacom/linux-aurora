@@ -24,6 +24,8 @@
 /* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (end of file) */
 #define T6050_ATC0_USB4_ROUTER
 #include <dt-bindings/leds/common.h>
+/* The GPU in the M5 Max layout (t6050-gpu-g17c.dtsi), under its own bus */
+#define T6050_GPU_BUS
 #include "t6050-max.dtsi"
 
 / {
@@ -155,78 +157,18 @@
 	status = "disabled";
 };
 
-/*
- * The six speaker amplifiers (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*,
- * SN012776) share one shutdown line, AP pin 107 (function-reset of the first), and one fault
- * interrupt, pin 106. The ADT's speaker-config gives each amp a transmit slot N with its
- * voltage sense in slot 4N and current sense in 4N+2, and names the amps by speakerN:
- * 0 left woofer 1, 1 right woofer 1, 2 left woofer 2, 3 right woofer 2, 4 left tweeter,
- * 5 right tweeter.
- *
- * There is no sound card yet: the jack codec (i2c2) is not described. The amps stay in
- * shutdown until a stream asks for them.
- */
-/ {
-	speaker_sdz: regulator-sn012776-sdz {
-		compatible = "regulator-fixed";
-		regulator-name = "sn012776-sdz";
-		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-	};
-};
-
-&i2c1 {
-	status = "okay";
-
-	speaker_left_woof1: codec@38 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x38>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <2>;
-		ti,vmon-slot-no = <0>;
-	};
-
-	speaker_left_woof2: codec@39 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x39>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <10>;
-		ti,vmon-slot-no = <8>;
-	};
-
-	speaker_left_tweet: codec@3a {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3a>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <18>;
-		ti,vmon-slot-no = <16>;
-	};
-};
-
-&i2c2 {
-	status = "disabled";
-};
+/* The headphone jack's CS42L84 on i2c2 */
+#include "t6050-jack.dtsi"
 
 /*
  * Only the pins a node here names are exposed, as on the J716c: pin 112's register
- * takes an SError when read. 80 is PCIe port 0's PERST#, 106 the amps' fault interrupt and
- * 107 their shutdown line.
+ * takes an SError when read. 80 is PCIe port 0's PERST#, 106 the amps' fault interrupt,
+ * 107 their shutdown line, 134 and 139 the jack codec's interrupt and reset, and 138 the
+ * Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). AP pins 136
+ * and 137 are the speaker ID inputs.
  */
 &pinctrl_ap {
-	/* AP pin 138 is the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). */
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 30>, <139 82>;
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 1>, <140 81>;
 };
 
 /*
@@ -256,27 +198,24 @@
 /*
  * SMC sensors, as on J714s: the J714cAP SMC has the same two fans (F0Ac/F1Ac,
  * 2317..7826 rpm, mode keys F0md/F1md), power, voltage and current keys, plus
- * every readable float T* key through apple,discover-temperatures in
- * t6050-die0.dtsi. Discovery refuses to run once any temperature channel
- * exists, so the shared temperature nodes and apple,soc-die-keys go.
+ * temperature key discovery in t6050-die0.dtsi.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TB0T;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tb0t;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 
 	/* The T6050 SMC spells the fan mode keys F0md/F1md. The SMC drives the fans. */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 	};
 };
@@ -354,6 +293,7 @@
 };
 
 #include "t6050-peripherals.dtsi"
+#include "t6050-gpu-g17c.dtsi"
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
 #define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
@@ -424,9 +364,10 @@
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
 	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
-&sgx {
+&gpu {
 	power-domains = <&pmp0_gfx>;
 };
 
@@ -435,57 +376,6 @@
 #include "t6050-max-atc2.dtsi"
 
 #include "t6050-magsafe.dtsi"
-
-/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
-&ps_i2c3 {
-	/delete-property/ power-domains;
-	status = "okay";
-};
-
-&i2c3 {
-	/*
-	 * The stub's pmgr clock controller has no driver. The ADT gives i2c1, i2c2 and i2c3 the same
-	 * clock-ids (4), so i2c3 takes the reference clock as i2c1 and i2c2 do.
-	 */
-	clocks = <&clkref>;
-	status = "okay";
-
-	speaker_right_woof1: codec@3b {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3b>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <6>;
-		ti,vmon-slot-no = <4>;
-	};
-
-	speaker_right_woof2: codec@3c {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3c>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <14>;
-		ti,vmon-slot-no = <12>;
-	};
-
-	speaker_right_tweet: codec@3d {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3d>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <22>;
-		ti,vmon-slot-no = <20>;
-	};
-};
 
 /*
  * ==== The left-front USB-C port (ATC1) ====
@@ -565,11 +455,43 @@
 			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
+/*
+ * The J714c ADT matches the J714s for the six SN012776 amps: I2C addresses,
+ * playback and sense slots, idle masks, shared shutdown and fault lines,
+ * and speaker ID GPIOs. Use the same AOP-fed card and speaker link.
+ */
+/ {
+	sound: sound {
+		compatible = "apple,j714-macaudio", "apple,macaudio";
+		model = "MacBook Pro J714";
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "t6050-sn012776-speakers.dtsi"
+
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x73). */
 #include "t6050-isp.dtsi"
 
+/* This camera has a hardware in-use light. */
 &isp0 {
-	/delete-property/ apple,camera-indicator;
+	apple,camera-privacy-led;
 };
 
 /*
@@ -605,11 +527,6 @@
 };
 
 #include "t6050-aop.dtsi"
-
-&aop_audio {
-	/delete-property/ apple,hpai-indicator;
-	/delete-property/ apple,lpai-indicator;
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 

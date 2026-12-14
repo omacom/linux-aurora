@@ -80,10 +80,11 @@ dcp_crtc_phys_mode(const struct drm_crtc_state *cs)
 {
 	return &cs->mode;
 }
-static void dcp_poweron(struct platform_device *pdev)
+static int dcp_poweron(struct platform_device *pdev)
 {
 	assert(pdev == test_crtc.dcp);
 	powerons++;
+	return 0;
 }
 /* A mode the display does not list fails here with "no match". */
 static int dcp_crtc_atomic_modeset(struct drm_crtc *crtc, struct drm_atomic_commit *c)

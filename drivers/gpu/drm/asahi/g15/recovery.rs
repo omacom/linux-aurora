@@ -97,18 +97,19 @@ fn errno(result: &Result) -> i32 {
     }
 }
 
-/// Queues `job`'s completion once. Without memory for the entry the job stays referenced
-/// forever and never completes (logged).
+/// Queues `job`'s completion once. Without memory for the deferred completion list, completes
+/// `job` in place under the caller's device lock so signalling is never lost.
 pub(crate) fn push_completion(done: &mut Completions, job: &Arc<Job>, result: Result) {
     if done.iter().any(|(queued, _)| Arc::ptr_eq(queued, job)) {
         return;
     }
     if done.push((job.clone(), result), GFP_KERNEL).is_err() {
+        // Signalling must not be lost: complete in place, under the caller's device lock.
         pr_err!(
-            "G15: no memory to complete job {}; it is retained\n",
+            "G15: no memory to queue completion for job {}; completing in place\n",
             job.id
         );
-        core::mem::forget(job.clone());
+        job.complete(result);
     }
 }
 
@@ -465,10 +466,11 @@ impl Firmware {
                 OwnerOf(self.engine.flights.first().map(|f| f.job.owner))
             );
         }
+        // No recovery: every VM is lost, also those with no failed job.
+        // Latch EIO before fail_flights() so OOM inline completion preserves EIO on the VM.
+        self.fail_all_vms(EIO);
         // Published and uncertain: never release their owners.
         self.fail_flights(error, done);
-        // No recovery: every VM is lost, also those with no failed job.
-        self.fail_all_vms(EIO);
         let pending = core::mem::take(&mut self.engine.pending);
         for job in pending.iter() {
             push_completion(done, job, Err(EIO));
@@ -949,5 +951,112 @@ impl Firmware {
             return Ok(false);
         }
         Ok(true)
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g15_recovery)]
+mod tests {
+    use super::super::fence::Timeline;
+    use super::logic::{compute_hang, Observed, Receipts, Tail, CHANNEL_SLOTS, COMPUTE};
+    use kernel::{bindings, dma_fence::RawDmaFence, prelude::*};
+
+    const C0: u32 = 0xc1000000;
+
+    fn stamp(n: u32) -> u32 {
+        C0 + (n << 8)
+    }
+
+    fn compute_prefix() -> (Receipts, Tail, Observed) {
+        let mut f = Receipts {
+            computes: 3,
+            target: stamp(3),
+            head: 15,
+            c_start: 10,
+            rec: [0, 0, 5],
+            ..Default::default()
+        };
+        f.cstamp[..3].copy_from_slice(&[stamp(1), stamp(2), stamp(3)]);
+        let t = Tail {
+            target: stamp(6),
+            head: 20,
+            producer: [0, 0, 7],
+            ..Default::default()
+        };
+        let o = Observed {
+            compute_stamp: stamp(0),
+            compute_read: 15,
+            consumer: [0, 0, 7],
+            ..Default::default()
+        };
+        (f, t, o)
+    }
+
+    #[test]
+    fn compute_hang_pipelined_flights() {
+        let (f, t, mut o) = compute_prefix();
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 5;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 4;
+        assert!(!compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 8;
+        assert!(!compute_hang(&f, &t, &o));
+    }
+
+    #[test]
+    fn compute_hang_channel_wrap() {
+        let (mut f, mut t, mut o) = compute_prefix();
+        f.rec[COMPUTE] = 0;
+        t.producer[COMPUTE] = 2;
+        o.consumer[COMPUTE] = 2;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 0;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = CHANNEL_SLOTS - 1;
+        assert!(!compute_hang(&f, &t, &o));
+
+        f.rec[COMPUTE] = CHANNEL_SLOTS - 1;
+        t.producer[COMPUTE] = 1;
+        o.consumer[COMPUTE] = CHANNEL_SLOTS - 2;
+        assert!(!compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 0;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 1;
+        assert!(compute_hang(&f, &t, &o));
+    }
+
+    #[test]
+    fn oom_in_place_completion_signals_timeline() {
+        let Ok(timeline) = Timeline::new() else {
+            panic!("timeline allocation failed");
+        };
+        let Ok(first) = timeline.next() else {
+            panic!("first fence allocation failed");
+        };
+        let Ok(second) = timeline.next() else {
+            panic!("second fence allocation failed");
+        };
+        let f1 = first.fence();
+        let f2 = second.fence();
+
+        // Simulate the second job completing in place under OOM while the first is still queued.
+        second.signal(Err(EIO));
+        // SAFETY: `f1` and `f2` own valid dma_fence references.
+        assert_eq!(unsafe { bindings::dma_fence_get_status(f1.raw()) }, 0);
+        // SAFETY: `f2` owns a valid dma_fence reference.
+        assert_eq!(unsafe { bindings::dma_fence_get_status(f2.raw()) }, 0);
+
+        // Once the first deferred job completes, both fences signal in order with their errors.
+        first.signal(Err(ETIMEDOUT));
+        // SAFETY: `f1` owns a valid dma_fence reference.
+        assert_eq!(
+            unsafe { bindings::dma_fence_get_status(f1.raw()) },
+            ETIMEDOUT.to_errno()
+        );
+        // SAFETY: `f2` owns a valid dma_fence reference.
+        assert_eq!(
+            unsafe { bindings::dma_fence_get_status(f2.raw()) },
+            EIO.to_errno()
+        );
     }
 }

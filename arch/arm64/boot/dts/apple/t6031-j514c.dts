@@ -11,6 +11,7 @@
 
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
+#include "t6031-dpaudio.dtsi"
 #include "t603x-j514-j516.dtsi"
 #include "qspi-nvram.dtsi"
 

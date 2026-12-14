@@ -5,11 +5,15 @@
 use kernel::{
     device::{Bound, Device},
     dma::Coherent,
+    io::PhysAddr,
+    new_mutex,
     prelude::*,
     sync::{
         aref::ARef,
         atomic::{Atomic, Relaxed},
-        Arc, //
+        Arc,
+        Mutex,
+        SetOnce, //
     },
     types::ForeignOwnable,
 };
@@ -92,8 +96,99 @@ impl SourceRing {
     }
 }
 
+/// A service can apply calibration cumulatively. Losing a reply at any
+/// point leaves it unsafe to send another set of packets.
+#[derive(Default)]
+enum Calibration {
+    #[default]
+    Fresh,
+    Uncertain,
+    Applied,
+}
+
+impl Calibration {
+    fn apply(&mut self, write: &mut dyn FnMut() -> Result) -> Result {
+        match self {
+            Self::Applied => return Ok(()),
+            Self::Uncertain => return Err(EIO),
+            Self::Fresh => {}
+        }
+        *self = Self::Uncertain;
+        write()?;
+        *self = Self::Applied;
+        Ok(())
+    }
+}
+
+/// Motion calibration belongs to the running AOP firmware. Both the AOP
+/// and its children can be modular, so keep the state in the kernel and
+/// identify the controller by its ASC resource. No device references,
+/// module pointers or calibration data survive a driver unbind.
+#[derive(Default)]
+pub struct MotionCalibration {
+    accel: Calibration,
+    gyro: Calibration,
+    paused: bool,
+}
+
+type Controllers = KVec<(PhysAddr, Arc<Mutex<MotionCalibration>>)>;
+
+impl MotionCalibration {
+    /// Get the record for a controller. Only the fixed platform resources
+    /// determine the number of records. Never hold the list across an RPC.
+    pub fn for_controller(asc: PhysAddr) -> Result<Arc<Mutex<Self>>> {
+        static CONTROLLERS: SetOnce<Pin<KBox<Mutex<Controllers>>>> = SetOnce::new();
+
+        if CONTROLLERS.as_ref().is_none() {
+            CONTROLLERS.populate(KBox::pin_init(new_mutex!(KVec::new()), GFP_KERNEL)?);
+        }
+        let mut list = CONTROLLERS.as_ref().ok_or(EPROBE_DEFER)?.lock();
+        if let Some((_, state)) = list.iter().find(|(addr, _)| *addr == asc) {
+            return Ok(state.clone());
+        }
+        let state = Arc::pin_init(new_mutex!(Self::default()), GFP_KERNEL)?;
+        list.push((asc, state.clone()), GFP_KERNEL)?;
+        Ok(state)
+    }
+
+    /// The bootloader stages new firmware halted. A run bit cleared by
+    /// the driver itself after a failed start only paused the old session.
+    pub fn starting(&mut self, halted: bool) {
+        if halted && !self.paused {
+            *self = Self::default();
+        }
+        self.paused = false;
+    }
+
+    /// Remember a driver-initiated pause across a failed probe.
+    pub fn paused(&mut self) {
+        self.paused = true;
+    }
+
+    /// Resolve the service by name every time. A new channel number after
+    /// rebinding the parent does not imply a new firmware session.
+    pub fn calibrate(
+        &mut self,
+        aop: &dyn AOP,
+        svc: &EPICService,
+        write: &mut dyn FnMut() -> Result,
+    ) -> Result {
+        if aop.service(b"accel") == Some(*svc) {
+            self.accel.apply(write)
+        } else if aop.service(b"gyro") == Some(*svc) {
+            self.gyro.apply(write)
+        } else {
+            Err(ENODEV)
+        }
+    }
+}
+
 /// AOP communications manager.
 pub trait AOP: Send + Sync {
+    /// Apply a motion service's calibration once. The callback may make
+    /// EPIC calls but must not request another calibration.
+    fn calibrate_motion(&self, svc: &EPICService, write: &mut dyn FnMut() -> Result) -> Result;
+
     /// Calls a method on a specified service
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32>;
     /// Just like epic_call, but also returns a value

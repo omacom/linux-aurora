@@ -384,6 +384,10 @@
 	power-domains = <&ps_fab5_soc>;
 };
 
+&ps_auss {
+	power-domains = <&ps_fab5_soc>;
+};
+
 &pmgr1 {
 	ps_ispsens0: power-controller@100 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -994,6 +998,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "atc0-usb";
+		/* Its USB controller and DARTs stay live through system sleep. */
+		apple,sleep-wakeup-path;
 		power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
 		status = "disabled";
 	};
@@ -1008,8 +1014,28 @@
 	};
 };
 
-#ifdef T6050_J716C
+#ifdef T6050_GPU_BUS
+/*
+ * The GPU aperture (ADT sgx, gfx-asc, gfx1-asc and the GPU PMGR, 0x23_0000_0000) as its own
+ * bus, as on J716c (t6050-j716c.dts): the M5 Max GPU handoff (t6050-gpu-g17c.dtsi) finds the
+ * GPU, both mailboxes and the GPU power states under /soc@2300000000.
+ */
+/ {
+	gpu_bus: soc@2300000000 {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x23 0x0 0x23 0x0 0x0 0x4000000>;
+		interrupt-parent = <&aic>;
+		nonposted-mmio;
+	};
+};
+
+#endif
+#if defined(T6050_J716C)
 &j716c_gpu_bus {
+#elif defined(T6050_GPU_BUS)
+&gpu_bus {
 #else
 &{/soc} {
 #endif
@@ -1579,77 +1605,6 @@
 		status = "disabled";
 	};
 
-
-
-
-
-
-/* Boards describing ATC0's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC0_USB4_ROUTER)
-	apciec0_dart: iommu@2a4000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xa4000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1406 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec0_piodma: dma-controller@2a4068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xa4068000 0x0 0x4000>,
-		      <0x2 0xa406c000 0x0 0x4000>,
-		      <0x2 0xa4070000 0x0 0x4000>,
-		      <0x2 0xa403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec0_dart 254>;
-		status = "disabled";
-	};
-
-/* Boards describing ATC1's USB4 router describe this DART with its PCIe tunnel instead. */
-#if !defined(T6050_J714S) && !defined(T6050_J716C) && !defined(T6050_ATC1_USB4_ROUTER)
-	apciec1_dart: iommu@2ac000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x2 0xac000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1438 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec1_piodma: dma-controller@2ac068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x2 0xac068000 0x0 0x4000>,
-		      <0x2 0xac06c000 0x0 0x4000>,
-		      <0x2 0xac070000 0x0 0x4000>,
-		      <0x2 0xac03c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec1_dart 254>;
-		status = "disabled";
-	};
-
-/* With ATC2's USB4 router, t6050-max.dtsi describes this DART with the router instead. */
-#ifndef T6050_ATC2_USB4_ROUTER
-	apciec2_dart: iommu@384000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x84000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1470 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-	apciec2_piodma: dma-controller@384068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x84068000 0x0 0x4000>,
-		      <0x3 0x8406c000 0x0 0x4000>,
-		      <0x3 0x84070000 0x0 0x4000>,
-		      <0x3 0x8403c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec2_dart 254>;
-		status = "disabled";
-	};
-
 	atc0_dpxbar: mux@2a324c000 {
 		compatible = "apple,t6050-display-crossbar", "apple,t8142-display-crossbar";
 		reg = <0x2 0xa324c000 0x0 0x4000>;
@@ -1663,28 +1618,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1603 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin1: dpin@2a1e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1604 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin2: dpin@2a1e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1609 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc0_dpin3: dpin@2a1e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa1e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1610 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpxbar: mux@2ab24c000 {
@@ -1700,28 +1651,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1635 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin1: dpin@2a9e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1636 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin2: dpin@2a9e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1641 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc1_dpin3: dpin@2a9e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x2 0xa9e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1642 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 
@@ -1729,28 +1676,24 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1667 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin1: dpin@381e58000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1668 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin2: dpin@381e68000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1673 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 	atc2_dpin3: dpin@381e70000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x81e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1674 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 
 #if defined(T6050_J714C) || defined(T6050_J714S) || defined(T6050_J716C) || defined(T6050_J716S) || defined(T6050_J775C) || defined(T6050_J775D) || defined(T6050_K114C) || defined(T6050_K114S) || defined(T6050_K116C) || defined(T6050_K116S)
@@ -2558,6 +2501,7 @@
 		reg = <0x2 0xa2f00000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -2567,6 +2511,7 @@
 		reg = <0x2 0xa2f80000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -3686,37 +3631,10 @@
 #endif
 
 #if defined(T6050_J775C) || defined(T6050_J775D)
-	apciec3_dart: iommu@38c000000 {
-		compatible = "apple,t6050-dart", "apple,t8110-dart";
-		reg = <0x3 0x8c000000 0x0 0x20000>;
-		interrupts = <AIC_IRQ 0 1502 IRQ_TYPE_LEVEL_HIGH>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-#endif
-
-#if defined(T6050_J775C) || defined(T6050_J775D)
-	apciec3_piodma: dma-controller@38c068000 {
-		compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x3 0x8c068000 0x0 0x4000>,
-		      <0x3 0x8c06c000 0x0 0x4000>,
-		      <0x3 0x8c070000 0x0 0x4000>,
-		      <0x3 0x8c03c000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 1503 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&apciec3_dart 254>;
-		status = "disabled";
-	};
-#endif
-
-
-
-
-#if defined(T6050_J775C) || defined(T6050_J775D)
 	atc3_dpin0: dpin@389e50000 {
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e50000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1699 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3725,7 +3643,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e58000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1700 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3734,7 +3651,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e68000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1705 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3743,7 +3659,6 @@
 		compatible = "apple,t6050-dpin", "apple,dpin";
 		reg = <0x3 0x89e70000 0x0 0x4000>;
 		interrupts = <AIC_IRQ 0 1706 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 	};
 #endif
 
@@ -3814,6 +3729,52 @@
  * firmware).
  */
 #include "t6050-ane.dtsi"
+
+/*
+ * Each of the first three PCIe-C hosts has a PIODMA engine on stream
+ * 254 of its own DART. Keep it behind the tunnel so it follows ACIO
+ * power and lifetime, including any handoff of the complete port.
+ */
+/ {
+	pcie-tunnel-0 {
+		apciec0_piodma: dma@2a4068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xa4068000 0x0 0x4000>,
+			      <0x2 0xa406c000 0x0 0x4000>,
+			      <0x2 0xa4070000 0x0 0x4000>,
+			      <0x2 0xa403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1407 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec0_dart 254>;
+		};
+	};
+
+	pcie-tunnel-1 {
+		apciec1_piodma: dma@2ac068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2 0xac068000 0x0 0x4000>,
+			      <0x2 0xac06c000 0x0 0x4000>,
+			      <0x2 0xac070000 0x0 0x4000>,
+			      <0x2 0xac03c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1439 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec1_dart 254>;
+		};
+	};
+
+	pcie-tunnel-2 {
+		apciec2_piodma: dma@384068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1471 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec2_dart 254>;
+		};
+	};
+};
 
 /*
  * The PMP runs a control loop on die 0's hot-spot sensors and publishes an effort for each

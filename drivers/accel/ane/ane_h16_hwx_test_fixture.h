@@ -211,4 +211,30 @@ static struct hwx_fixture *fixture_create(struct kunit *test, bool mixed, bool k
 	return f;
 }
 
+/* H15 descriptor with a performance record and the first surface at BAR 5. */
+static struct hwx_fixture *fixture_h15_perf(struct kunit *test, bool mixed)
+{
+	struct hwx_fixture *f = fixture_create(test, mixed, false);
+	u8 *c, *text, *section;
+
+	if (!f)
+		return NULL;
+	put_unaligned_le32(ANE_HWX_SUBTYPE_H15, f->bytes + 8);
+	put_unaligned_le32(4, f->bytes + f->text_command + 68);
+	c = f->bytes + f->program;
+	memmove(c + 0x60, c + 0x70, 32);
+	memset(c + 0x80, 0, 16);
+	put_unaligned_le32(5, c + 0x868);
+
+	/* Eight header words, then a single register write. */
+	text = f->bytes + SZ_16K;
+	section = f->bytes + f->text_command + 72;
+	put_unaligned_le32(10 << 16, text + 16);
+	put_unaligned_le32(0x4100 / 4, text + 48);
+	put_unaligned_le32(0, text + 52);
+	put_unaligned_le64(56, section + 40);
+	put_unaligned_le32(14, c + 0x824);
+	return f;
+}
+
 #endif /* __ANE_H16_HWX_TEST_FIXTURE_H__ */

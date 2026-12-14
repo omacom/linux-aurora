@@ -19,6 +19,15 @@
 / {
 	compatible = "apple,j624", "apple,t8132", "apple,arm-platform";
 	model = "Apple iMac (24-inch, 4x USB-C, M4, 2024)";
+
+	aliases {
+		usb4-2-acio = &usb4_2_acio;
+		usb4-2-nhi = &usb4_2_nhi;
+		usb4-2-pcie-adapter = &usb4_2_acio;
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
 };
 
 &sound_jack {
@@ -30,13 +39,9 @@
 	apple,chassis-name = "J624";
 };
 
-/*
- * The third and fourth ports on ATC3 and ATC2. Their port controllers are
- * guessed: ATC3's at nub-spmi-a0 0x8 as on the Mac mini, ATC2's at
- * nub-spmi-a1 0xc as the MacBook Pro's extra port.
- */
+/* All four port controllers share nub-spmi-a0 on the J624. */
 &nub_spmi_a0 {
-	hpm3: usb-pd@8 {
+	hpm2: usb-pd@8 {
 		compatible = "apple,t8132-sn201202x", "apple,sn201202x";
 		reg = <0x8 SPMI_USID>;
 		interrupts = <63 IRQ_TYPE_EDGE_RISING>,
@@ -45,9 +50,52 @@
 		interrupt-names = "irq", "sleep", "wake";
 		wakeup-source;
 
-		typec3: connector {
+		typec2: connector {
 			compatible = "usb-c-connector";
 			label = "USB-C Back 3";
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					typec2_connector_hs: endpoint {
+						remote-endpoint = <&dwc3_2_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					typec2_connector_ss: endpoint {
+						remote-endpoint = <&atcphy2_typec_lanes>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					typec2_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_2_acio_tbt>;
+					};
+				};
+			};
+		};
+	};
+
+	hpm3: usb-pd@6 {
+		compatible = "apple,t8132-sn201202x", "apple,sn201202x";
+		reg = <0x6 SPMI_USID>;
+		interrupts = <89 IRQ_TYPE_EDGE_RISING>,
+			     <95 IRQ_TYPE_EDGE_RISING>,
+			     <97 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "sleep", "wake";
+		wakeup-source;
+
+		typec3: connector {
+			compatible = "usb-c-connector";
+			label = "USB-C Back 4";
 			power-role = "dual";
 			data-role = "dual";
 
@@ -68,44 +116,11 @@
 						remote-endpoint = <&atcphy3_typec_lanes>;
 					};
 				};
-			};
-		};
-	};
-};
 
-&nub_spmi_a1 {
-	status = "okay";
-
-	hpm2: usb-pd@c {
-		compatible = "apple,t8132-sn201202x", "apple,sn201202x";
-		reg = <0xc SPMI_USID>;
-		interrupts = <11 IRQ_TYPE_EDGE_RISING>,
-			     <17 IRQ_TYPE_EDGE_RISING>,
-			     <19 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "irq", "sleep", "wake";
-		wakeup-source;
-
-		typec2: connector {
-			compatible = "usb-c-connector";
-			label = "USB-C Back 4";
-			power-role = "dual";
-			data-role = "dual";
-
-			ports {
-				#address-cells = <1>;
-				#size-cells = <0>;
-
-				port@0 {
-					reg = <0>;
-					typec2_connector_hs: endpoint {
-						remote-endpoint = <&dwc3_2_hs>;
-					};
-				};
-
-				port@1 {
-					reg = <1>;
-					typec2_connector_ss: endpoint {
-						remote-endpoint = <&atcphy2_typec_lanes>;
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
 					};
 				};
 			};
@@ -215,6 +230,22 @@
 	status = "okay";
 };
 
+&ps_atc2_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio {
+	status = "okay";
+};
+
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
 &ps_atc3_common {
 	status = "okay";
 };
@@ -225,6 +256,62 @@
 
 &ps_atc3_usb {
 	status = "okay";
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_2_mbox {
+	status = "okay";
+};
+
+&usb4_2_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			usb4_2_acio_tbt: endpoint {
+				remote-endpoint = <&typec2_connector_tbt>;
+			};
+		};
+	};
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
 };
 
 /*

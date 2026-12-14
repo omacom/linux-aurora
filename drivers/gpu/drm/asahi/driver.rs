@@ -156,7 +156,6 @@ impl drm::driver::Driver for AsahiDrmDriver {
 /// Firmware interface selected by the hardware compatible.
 pub(crate) enum ProbeConfig {
     Legacy(&'static hw::HwConfig),
-    LegacyWithG14Handoff(&'static hw::HwConfig),
     G17(&'static g17::Config),
     /// M5 Pro, Max and Ultra: the ID registers select the configuration.
     G17M5,
@@ -224,11 +223,11 @@ macro_rules! asahi_of_device_table {
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t8103"),
-                    ProbeConfig::LegacyWithG14Handoff(&hw::t8103::HWCONFIG)
+                    ProbeConfig::Legacy(&hw::t8103::HWCONFIG)
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t8112"),
-                    ProbeConfig::LegacyWithG14Handoff(&hw::t8112::HWCONFIG)
+                    ProbeConfig::Legacy(&hw::t8112::HWCONFIG)
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t6000"),
@@ -244,7 +243,7 @@ macro_rules! asahi_of_device_table {
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t6020"),
-                    ProbeConfig::LegacyWithG14Handoff(&hw::t602x::HWCONFIG_T6020)
+                    ProbeConfig::Legacy(&hw::t602x::HWCONFIG_T6020)
                 ),
                 (
                     of::DeviceId::new(c"apple,agx-t6021"),
@@ -625,13 +624,12 @@ impl platform::Driver for AsahiPlatformDriver {
         let info = info.ok_or(ENODEV)?;
         sleep_pd_init(pdev.as_ref())?;
 
-        let (cfg, has_g14_handoff) = match info {
-            ProbeConfig::Legacy(cfg) => (*cfg, false),
-            ProbeConfig::LegacyWithG14Handoff(cfg) => (*cfg, true),
+        let cfg = match info {
+            ProbeConfig::Legacy(cfg) => *cfg,
             ProbeConfig::G17(cfg) => {
-                return AsahiPlatformDriver::probe_g17(pdev, regs::G17Resources::new(pdev)?, cfg)
+                return AsahiPlatformDriver::probe_g17(pdev, Some(cfg))
             }
-            ProbeConfig::G17M5 => return AsahiPlatformDriver::probe_g17_m5(pdev),
+            ProbeConfig::G17M5 => return AsahiPlatformDriver::probe_g17(pdev, None),
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             ProbeConfig::M3(crate::m3::Chip::T8122) => {
                 // The shared G16 backend owns the handoffs its T8122 row describes (27.2).
@@ -654,7 +652,8 @@ impl platform::Driver for AsahiPlatformDriver {
             .required_by(pdev.as_ref())?;
 
         // The loader advertises the supported wire layout independently of the image version.
-        if has_g14_handoff && compat.as_slice() == [27, 2, 0] {
+        // The register description in HwConfig is the single source of handoff support.
+        if compat.as_slice() == [27, 2, 0] {
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             {
                 let chip = cfg.v27_2.as_ref().ok_or(ENODEV)?;
@@ -909,35 +908,28 @@ impl AsahiPlatformDriver {
         })
     }
 
-    fn probe_g17_m5<'bound>(
+    fn probe_g17<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
+        cfg: Option<&'static g17::Config>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
-        // Every T6050 board binds gpu,t6050. Let the ID registers choose the configuration.
+        // After unbind even the ID registers need the domain raised first.
+        let probe = g17::power_for_probe(pdev.as_ref())?;
         let res = regs::G17Resources::new(pdev)?;
         let id = res.get_g17_id()?;
-        let cfg = hw::t6050::config(&id).ok_or_else(|| {
+        // Every T6050 board binds gpu,t6050. Let the ID registers choose its configuration.
+        let cfg = cfg.or_else(|| hw::t6050::config(&id)).ok_or_else(|| {
             dev_err!(pdev.as_ref(), "No M5 configuration for GPU variant {:#x} with {} dies\n",
                 id.variant, id.num_dies);
             ENODEV
         })?;
-        Self::probe_g17(pdev, res, cfg)
-    }
-
-    fn probe_g17<'bound>(
-        pdev: &'bound platform::Device<Core<'_>>,
-        res: regs::G17Resources,
-        cfg: &'static g17::Config,
-    ) -> Result<AsahiPlatformDriverData<'bound>> {
         // SAFETY: The GPU performs DMA through a UAT whose output width is part of the SoC config.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
-        // Before anything writes the firmware's memory: a probe after an unbind boots it again.
-        crate::boot_memory::prepare(pdev.as_ref())?;
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
         // probe errors drop this local owner while the bound callback is live.
         let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
-        let gpu = g17::Gpu::new(pdev, &drm, cfg, res)?;
+        let gpu = g17::Gpu::new(pdev, &drm, cfg, res, id, probe)?;
         let data_gpu = gpu.clone() as Arc<dyn gpu::Gpu>;
         let data = try_pin_init!(AsahiDrmRegistrationData {
             gpu: data_gpu,
@@ -948,6 +940,7 @@ impl AsahiPlatformDriver {
         let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
             Ok(reg) => reg,
             Err(error) => {
+                dev_err!(pdev.as_ref(), "G17 DRM registration failed: {:?}\n", error);
                 gpu.shutdown();
                 return Err(error);
             }
@@ -962,6 +955,7 @@ impl AsahiPlatformDriver {
         ) {
             Ok(handle) => handle,
             Err(error) => {
+                dev_err!(pdev.as_ref(), "G17 stats registration failed: {:?}\n", error);
                 gpu.shutdown();
                 return Err(error);
             }
@@ -1013,7 +1007,7 @@ impl AsahiPlatformDriver {
             )
         });
         if !has_25g76 {
-            return Self::probe_g17(pdev, regs::G17Resources::new(pdev)?, hw::t8142::config());
+            return Self::probe_g17(pdev, Some(hw::t8142::config()));
         }
         // SAFETY: The M5 UAT has 42 output bits.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
@@ -1125,11 +1119,25 @@ impl AsahiPlatformDriver {
                 driver: None,
             });
         };
+        let stats = gpu::Gpu::stats_snapshot(&*gpu);
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
         // unbound; it is never forgotten.
         let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
             Ok(reg) => reg,
+            Err(error) => {
+                started.runtime.shutdown();
+                return Err(error);
+            }
+        };
+        let raw_dev = pdev.as_ref().as_raw();
+        let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
+        let raw_stats = match crate::sysfs_exports::register_qualified(
+            raw_dev,
+            snapshot,
+            stats.is_some() && module_parameters::stats_export.value() != 0,
+        ) {
+            Ok(handle) => handle,
             Err(error) => {
                 started.runtime.shutdown();
                 return Err(error);
@@ -1154,9 +1162,9 @@ impl AsahiPlatformDriver {
                 g14_v27_2: None,
                 #[cfg(CONFIG_DRM_ASAHI_G16)]
                 g16: None,
-                raw_dev: core::ptr::null_mut(),
-                raw_stats: core::ptr::null_mut(),
-                stats: None,
+                raw_dev,
+                raw_stats,
+                stats,
             }),
         })
     }

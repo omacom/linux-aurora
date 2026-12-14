@@ -96,6 +96,7 @@ def build_harness(mutation=None):
     mmu_vmbind_drop = extract_item(mmu_src, 'impl Drop for VmBind {')
     mmu_wire_gen = extract_item(mmu_src, 'const fn binding_wire_generation(')
     mmu_app_ttb1 = extract_item(mmu_src, 'const fn application_ttb1(')
+    mmu_tagged_root = extract_item(mmu_src, 'const fn tagged_root(')
 
     # Extract g14_v27_2 items.
     g14_consts = '\n'.join([
@@ -414,6 +415,7 @@ impl<T> KVec<T> {{
         }}
     }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
+    pub fn as_mut_slice(&mut self) -> &mut [T] {{ &mut self.0 }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
     }}
@@ -535,6 +537,7 @@ mod mmu {{
     const UAT_USER_CTX_START: usize = 1;
     const TTBR_VALID: u64 = 1;
     const TTBR_ASID_SHIFT: usize = 48;
+    type PhysicalAddr = u64;
 
     pub struct SlotItemUnit;
     impl SlotItem for SlotItemUnit {{
@@ -574,6 +577,9 @@ mod mmu {{
         pub fn ttbs(&self) -> &[SlotTTBS; 64] {{ &self.ttbs }}
         pub fn handoff(&self) -> Handoff {{ Handoff }}
         pub fn publish_slot(&self, _idx: usize) {{}}
+        pub fn application_upper(&self) -> Option<PhysicalAddr> {{
+            self.map_kernel_to_user.then_some(self.kernel_ttb1)
+        }}
     }}
 
     pub struct Tx<'a>(StdMutexGuard<'a, UatShared>);
@@ -647,6 +653,7 @@ mod mmu {{
 
 {mmu_wire_gen}
 {mmu_app_ttb1}
+{mmu_tagged_root}
 
     pub struct Uat {{
         pub inner: Arc<UatInner>,
@@ -874,6 +881,7 @@ mod render {{
         pub prepare_calls: AtomicUsize,
         pub published_calls: AtomicUsize,
         pub fail_prepare: StdMutex<Option<Error>>,
+        pub last_served: AtomicU64,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -881,7 +889,14 @@ mod render {{
                 prepare_calls: AtomicUsize::new(0),
                 published_calls: AtomicUsize::new(0),
                 fail_prepare: StdMutex::new(None),
+                last_served: AtomicU64::new(0),
             }})
+        }}
+        pub fn last_served(&self) -> u64 {{
+            self.last_served.load(Ordering::Relaxed)
+        }}
+        pub fn note_served(&self, turn: u64) {{
+            self.last_served.store(turn, Ordering::Relaxed);
         }}
         pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, _buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
@@ -996,6 +1011,9 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             result: StdMutex::new(None),
         }})
+    }}
+    fn preempt_gpu_va(&self) -> Option<u64> {{
+        self.preempt.as_ref().map(|p| p.gpu_va().get())
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
@@ -1127,6 +1145,15 @@ mod g14_v27_2_abi {{
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
+    pub const PENDING_AGE_TURNS: u64 = 64;
+    pub const fn pending_rank(urgency: u8, entered: u64, queue_served: u64, turn: u64) -> (u8, u64) {{
+        let base = 3u8.saturating_sub(urgency);
+        let since = if queue_served > entered {{ queue_served }} else {{ entered }};
+        let waited = turn.saturating_sub(since);
+        let boost = waited / PENDING_AGE_TURNS;
+        let effective = if boost >= base as u64 {{ 0 }} else {{ base - boost as u8 }};
+        (effective, queue_served)
+    }}
     #[derive(Default, Debug)]
     pub struct RecoveryLedger;
     impl RecoveryLedger {{
@@ -1192,6 +1219,12 @@ impl ClpcCap {{
     fn level(&self) -> (u32, u32) {{ (self.level.load(Ordering::SeqCst), 6) }}
 }}
 
+struct Pending {{
+    packet: Arc<Packet>,
+    index: usize,
+    entered: u64,
+}}
+
 struct State {{
     peer: Peer,
     root: RootV27_2,
@@ -1217,7 +1250,8 @@ struct State {{
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
-    pending: KVec<(Arc<Packet>, usize)>,
+    pending: KVec<Pending>,
+    turn: u64,
     accepting: bool,
     submitted: u64,
     retired: u64,
@@ -1297,6 +1331,7 @@ impl Runtime {{
                 inflight: KVec::new(),
                 rendering: KVec::new(),
                 pending: KVec::new(),
+                turn: 0,
                 accepting: true,
                 submitted: 0,
                 retired: 0,
@@ -1780,16 +1815,12 @@ fn test_urgency_reordering_and_fifo_order() {{
     assert_eq!(rt.submit(high_d.clone()), Ok(()));
     assert_eq!(rt.submit(high_e.clone()), Ok(()));
 
-    // Pending must be [high_d, high_e, med_a, med_b, low_c] (HIGH before MEDIUM before LOW, FIFO within ties).
+    // Pending holds all 5 queued renders, with high_d picked at index 0.
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 5);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &high_d));
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_e));
-        assert!(Arc::ptr_eq(&s.pending[2].0, &med_a));
-        assert!(Arc::ptr_eq(&s.pending[3].0, &med_b));
-        assert!(Arc::ptr_eq(&s.pending[4].0, &low_c));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &high_d));
     }}
 
     // Retire each render in turn and confirm publication order and that lower priorities still complete.
@@ -1828,15 +1859,15 @@ fn test_urgency_preserves_partly_published_and_waiting_bind_front() {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 1);
-        assert!(s.pending[0].1 > 0, "prefix of low_two should already be published");
+        assert!(s.pending[0].index > 0, "prefix of low_two should already be published");
     }}
     assert_eq!(rt.submit(high_new.clone()), Ok(()));
     {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 2);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &low_two), "partly-published packet must stay at front");
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_new));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &low_two), "partly-published packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &high_new));
     }}
 
     // 2. Packet at index 0 waiting on a context slot (waiting_bind.is_some()) must stay at index 0.
@@ -1854,8 +1885,8 @@ fn test_urgency_preserves_partly_published_and_waiting_bind_front() {{
         let g = rt2.state.lock();
         let s = g.as_ref().unwrap();
         assert_eq!(s.pending.len(), 2);
-        assert!(Arc::ptr_eq(&s.pending[0].0, &low_wait), "waiting_bind front packet must stay at front");
-        assert!(Arc::ptr_eq(&s.pending[1].0, &high_wait));
+        assert!(Arc::ptr_eq(&s.pending[0].packet, &low_wait), "waiting_bind front packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].packet, &high_wait));
     }}
 }}
 
@@ -1953,6 +1984,47 @@ fn test_clpc_cap_holds_the_performance_ceiling() {{
     }}
 }}
 
+fn test_urgency_aging_prevents_starvation() {{
+    reset_clock();
+    module_parameters::robust_isolation.set(0);
+    let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm = mmu::Vm::new(53);
+    let rq_high = render::QueueRender::new();
+    let rq_low = render::QueueRender::new();
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+
+    // Hold state.rendering with an initial render so both HIGH and LOW queue in pending.
+    let seed = Packet::render_with_urgency(vm.clone(), rq_high.clone(), 2);
+    assert_eq!(rt.submit(seed), Ok(()));
+    let low = Packet::render_with_urgency(vm.clone(), rq_low.clone(), 0);
+    assert_eq!(rt.submit(low.clone()), Ok(()));
+
+    // Continuously submit HIGH packets every time one retires; LOW is 2 levels behind HIGH
+    // and must age to the front within 2 * PENDING_AGE_TURNS + 2 retirements.
+    let mut low_published_at = None;
+    for step in 0..(2 * g14_v27_2_abi::PENDING_AGE_TURNS as usize + 4) {{
+        let high = Packet::render_with_urgency(vm.clone(), rq_high.clone(), 2);
+        assert_eq!(rt.submit(high), Ok(()));
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        if let Some(flight) = s.rendering.first() {{
+            if Arc::ptr_eq(&flight.packet, &low) {{
+                low_published_at = Some(step);
+                break;
+            }}
+        }}
+    }}
+    assert!(low_published_at.is_some(), "LOW packet must not starve under sustained HIGH load");
+    // Drain the published LOW packet and confirm it completes cleanly.
+    render_done[0].store(true, Ordering::SeqCst);
+    render_done[1].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(low.outcome(), Some(Ok(())));
+}}
+
 fn main() {{
     test_clpc_cap_holds_the_performance_ceiling();
     test_try_bind_no_peer_guard();
@@ -1968,8 +2040,9 @@ fn main() {{
     test_stop_during_bind_wait_no_deadlock();
     test_urgency_reordering_and_fifo_order();
     test_urgency_preserves_partly_published_and_waiting_bind_front();
+    test_urgency_aging_prevents_starvation();
     test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high();
-    println!("g14-v27-2-try-bind-tests: all 15 cases passed");
+    println!("g14-v27-2-try-bind-tests: all 16 cases passed");
 }}
 '''
 

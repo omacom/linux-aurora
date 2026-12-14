@@ -83,6 +83,9 @@ struct apple_rtkit_inherited_buffer {
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
+/* Host buffer replies carry the low bits of a sign-extended device VA. */
+#define APPLE_RTKIT_SIGNED_IOVA			BIT(6)
+
 /*
  * Struct to represent implementation-specific RTKit operations.
  *

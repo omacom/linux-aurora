@@ -1462,6 +1462,12 @@ impl Firmware {
                     continue;
                 }
             }
+            // Consume due thermal telemetry and apply any selector clamp and barrier under the
+            // device lock before the first firmware-visible publication out of idle. Active
+            // streams (`!flights.is_empty()`) skip this check and keep polling on their cadence.
+            if self.engine.flights.is_empty() && self.power.sample_due(now_ns()) {
+                self.service_power()?;
+            }
             self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
@@ -2685,7 +2691,17 @@ impl Firmware {
                 }
             }
         }
+        let abandoned_pipes = self.slots.abandoned_compute_pipes();
         let pick_idle = |prefer_secondary: bool| -> Option<usize> {
+            // 0. Prefer an idle pipe with abandoned compute units awaiting release so a steady
+            //    client does not strand secondary-pipe releases by sticking to one warm pipe.
+            if abandoned_pipes != 0 {
+                for p in 0..sizes::COMPUTE_PIPES {
+                    if (abandoned_pipes & (1u32 << p)) != 0 && active_same[p] == 0 && pipe_ok(p) {
+                        return Some(p);
+                    }
+                }
+            }
             // 1. Warm VM-affine idle pipe (keeps the same VM on the same `qinfo`).
             for p in 0..sizes::COMPUTE_PIPES {
                 if active_same[p] == 0

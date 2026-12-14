@@ -24,7 +24,35 @@
 enum dcp_m4_frame_format {
 	DCP_M4_XRGB8888,
 	DCP_M4_ARGB8888,
+	DCP_M4_XRGB2101010,
+	DCP_M4_ARGB2101010,
 };
+
+static inline bool dcp_m4_format_valid_panel(enum dcp_m4_frame_format format)
+{
+	return format == DCP_M4_XRGB8888 || format == DCP_M4_ARGB8888 ||
+	       format == DCP_M4_XRGB2101010 || format == DCP_M4_ARGB2101010;
+}
+
+static inline int dcp_m4_drm_format(u32 drm_fmt, enum dcp_m4_frame_format *out)
+{
+	switch (drm_fmt) {
+	case DRM_FORMAT_XRGB8888:
+		*out = DCP_M4_XRGB8888;
+		return 0;
+	case DRM_FORMAT_ARGB8888:
+		*out = DCP_M4_ARGB8888;
+		return 0;
+	case DRM_FORMAT_XRGB2101010:
+		*out = DCP_M4_XRGB2101010;
+		return 0;
+	case DRM_FORMAT_ARGB2101010:
+		*out = DCP_M4_ARGB2101010;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
 
 /* Apple Interchange (DRM_FORMAT_MOD_APPLE_INTERCHANGE) 32-bit surface ABI. */
 #define DCP_M4_ADDR_FMT_LINEAR			0U
@@ -156,7 +184,7 @@ static inline int dcp_m4_frame_check_on(const struct dcp_m4_frame *frame,
 	    dcp_m4_frame_size(frame, &size) || frame->backing_size < size ||
 	    !frame->dva || frame->dva % 0x4000 || frame->dva >= (1ULL << 42) ||
 	    size > (1ULL << 42) - frame->dva ||
-	    (frame->format != DCP_M4_XRGB8888 && frame->format != DCP_M4_ARGB8888))
+	    !dcp_m4_format_valid_panel(frame->format))
 		return -EINVAL;
 	return 0;
 }
@@ -205,17 +233,18 @@ static inline int dcp_m4_direct_extent(u64 dva, u64 mapped, u64 needed)
  * Describe a qualified client framebuffer at its SID0 DVA, @dst_y rows down
  * the panel; no CPU access.
  */
-static inline int dcp_m4_direct_frame_on(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
-					 u32 width, u32 height, u32 pitch, bool alpha,
-					 u64 modifier, u32 dst_y, u32 panel_w, u32 panel_h)
+static inline int dcp_m4_direct_frame_fmt_on(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					     u32 width, u32 height, u32 pitch,
+					     enum dcp_m4_frame_format format, u64 modifier,
+					     u32 dst_y, u32 panel_w, u32 panel_h)
 {
 	u64 needed;
 
-	if (!dcp_m4_modifier_valid(modifier, true))
+	if (!dcp_m4_modifier_valid(modifier, true) || !dcp_m4_format_valid_panel(format))
 		return -EINVAL;
 	*frame = (struct dcp_m4_frame) {
 		.dva = dva, .backing_size = mapped, .width = width, .height = height,
-		.stride = pitch, .format = alpha ? DCP_M4_ARGB8888 : DCP_M4_XRGB8888,
+		.stride = pitch, .format = format,
 		.interchange = modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE,
 		.dst_y = dst_y,
 	};
@@ -224,6 +253,27 @@ static inline int dcp_m4_direct_frame_on(struct dcp_m4_frame *frame, u64 dva, u6
 	if (dcp_m4_direct_extent(dva, mapped, needed))
 		return -ERANGE;
 	return dcp_m4_frame_check_on(frame, panel_w, panel_h);
+}
+
+static inline int dcp_m4_direct_frame_fmt_at_mod(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+						 u32 width, u32 height, u32 pitch,
+						 enum dcp_m4_frame_format format, u64 modifier,
+						 u32 dst_y)
+{
+	if (!dcp_m4_panel)
+		return -ENODEV;
+	return dcp_m4_direct_frame_fmt_on(frame, dva, mapped, width, height, pitch, format,
+					  modifier, dst_y, DCP_M4_PANEL_WIDTH,
+					  DCP_M4_PANEL_HEIGHT);
+}
+
+static inline int dcp_m4_direct_frame_on(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
+					 u32 width, u32 height, u32 pitch, bool alpha,
+					 u64 modifier, u32 dst_y, u32 panel_w, u32 panel_h)
+{
+	return dcp_m4_direct_frame_fmt_on(frame, dva, mapped, width, height, pitch,
+					  alpha ? DCP_M4_ARGB8888 : DCP_M4_XRGB8888,
+					  modifier, dst_y, panel_w, panel_h);
 }
 
 static inline int dcp_m4_direct_frame_at_mod(struct dcp_m4_frame *frame, u64 dva, u64 mapped,
@@ -251,14 +301,19 @@ static inline int dcp_m4_direct_frame(struct dcp_m4_frame *frame, u64 dva, u64 m
 	return dcp_m4_direct_frame_at(frame, dva, mapped, width, height, pitch, alpha, 0);
 }
 
-/* A surface's primaries: those of the panel, Display P3 with a D65 white. */
+/* A surface's transfer function and primaries: sRGB + Display P3 D65 by default. */
+#define DCP_M4_SURFACE_XFER_FUNC	0x13
 #define DCP_M4_SURFACE_COLORSPACE	0x14
+
+/* 'BGRA': 8-bit linear; 'l10r': 10-bit packed RGB with alpha (ARGB2101010). */
+#define DCP_M4_FORMAT_BGRA		0x42475241U
+#define DCP_M4_FORMAT_L10R		0x6c313072U
 
 /* Single-layer surface record (struct dcp_surface + 47-byte tail = 0x22c). */
 static inline void dcp_m4_surface_encode(u8 *surface, const struct dcp_m4_frame *frame)
 {
 	struct dcp_m4_ix_layout ix;
-	u32 plane_stride, size;
+	u32 plane_stride, size, fourcc;
 
 	memset(surface, 0, DCP_M4_SURFACE_SIZE);
 	if (frame->interchange) {
@@ -270,11 +325,15 @@ static inline void dcp_m4_surface_encode(u8 *surface, const struct dcp_m4_frame 
 		plane_stride = frame->stride;
 		size = frame->stride * frame->height;
 	}
-	surface[2] = frame->format == DCP_M4_XRGB8888;
+	fourcc = (frame->format == DCP_M4_XRGB2101010 ||
+		  frame->format == DCP_M4_ARGB2101010) ?
+		 DCP_M4_FORMAT_L10R : DCP_M4_FORMAT_BGRA;
+	surface[2] = frame->format == DCP_M4_XRGB8888 ||
+		     frame->format == DCP_M4_XRGB2101010;
 	put_unaligned_le32(1, surface + 3);
 	put_unaligned_le32(1, surface + 7);
-	put_unaligned_le32(0x42475241, surface + 0x0b);
-	surface[0x13] = 13;
+	put_unaligned_le32(fourcc, surface + 0x0b);
+	surface[DCP_M4_SURFACE_XFER_FUNC] = 13;
 	surface[DCP_M4_SURFACE_COLORSPACE] = 12;
 	put_unaligned_le32(frame->stride, surface + 0x15);
 	put_unaligned_le16(1, surface + 0x19);
@@ -499,18 +558,94 @@ static inline void dcp_m4_swap_set_intent(void *output, u32 intent, u32 surface_
 
 /*
  * Give the surfaces of an encoded swap (surface 0 if it presents @primary, and
+ * @upper's) another transfer function than sRGB (e.g. PQ for panel EDR).
+ */
+static inline void dcp_m4_swap_set_xfer_func_abi(void *output,
+						 const struct dcp_m4_abi *abi,
+						 bool primary,
+						 const struct dcp_m4_upper *upper,
+						 u8 xfer_func)
+{
+	u8 *surfaces = (u8 *)output + abi->swap_surface;
+
+	if (primary)
+		surfaces[DCP_M4_SURFACE_XFER_FUNC] = xfer_func;
+	if (upper && upper->frame)
+		surfaces[DCP_M4_SURFACE_SIZE * upper->index + DCP_M4_SURFACE_XFER_FUNC] =
+			xfer_func;
+}
+
+static inline void dcp_m4_swap_set_xfer_func(void *output, bool primary,
+					     const struct dcp_m4_upper *upper, u8 xfer_func)
+{
+	dcp_m4_swap_set_xfer_func_abi(output, dcp_m4_abi, primary, upper, xfer_func);
+}
+
+/*
+ * Firmware 26.6.2 swap EDR fields: identical wire offsets to desktop 26.x
+ * (bl_update +0x354, bl_flags[1/2/4] +0x359/+0x35a/+0x35c, bl_nits +0x35e,
+ * bl_limit +0x376, edr_scale +0x37e, edr_headroom +0x3e6).
+ */
+#define DCP_M4_SWAP_BL_UPDATE		0x354U
+#define DCP_M4_SWAP_BL_LIMIT_FLAG	0x359U
+#define DCP_M4_SWAP_EDR_SCALE_FLAG	0x35aU
+#define DCP_M4_SWAP_EDR_HEADROOM_FLAG	0x35cU
+#define DCP_M4_SWAP_BL_LIMIT		0x376U
+#define DCP_M4_SWAP_EDR_SCALE		0x37eU
+#define DCP_M4_SWAP_EDR_HEADROOM	0x3e6U
+
+static inline void dcp_m4_swap_set_edr_abi(void *output, const struct dcp_m4_abi *abi,
+					   u32 bri_nits, u64 edr_scale_f64,
+					   bool set_headroom, u64 edr_headroom_f64,
+					   bool set_limit, u64 bl_limit_f64)
+{
+	u8 *data = output;
+
+	data[DCP_M4_SWAP_BL_UPDATE] = 1;
+	put_unaligned_le64(dcp_m4_nits_binary64(bri_nits), data + abi->swap_nits);
+	data[DCP_M4_SWAP_EDR_SCALE_FLAG] = 1;
+	put_unaligned_le64(edr_scale_f64, data + DCP_M4_SWAP_EDR_SCALE);
+	if (set_headroom) {
+		data[DCP_M4_SWAP_EDR_HEADROOM_FLAG] = 1;
+		put_unaligned_le64(edr_headroom_f64, data + DCP_M4_SWAP_EDR_HEADROOM);
+	}
+	if (set_limit) {
+		data[DCP_M4_SWAP_BL_LIMIT_FLAG] = 1;
+		put_unaligned_le64(bl_limit_f64, data + DCP_M4_SWAP_BL_LIMIT);
+	}
+}
+
+static inline void dcp_m4_swap_set_edr(void *output, u32 bri_nits, u64 edr_scale_f64,
+				       bool set_headroom, u64 edr_headroom_f64,
+				       bool set_limit, u64 bl_limit_f64)
+{
+	dcp_m4_swap_set_edr_abi(output, dcp_m4_abi, bri_nits, edr_scale_f64,
+				set_headroom, edr_headroom_f64, set_limit, bl_limit_f64);
+}
+
+/*
+ * Give the surfaces of an encoded swap (surface 0 if it presents @primary, and
  * @upper's) other primaries than the panel's.
  */
-static inline void dcp_m4_swap_set_colorspace(void *output, bool primary,
-					      const struct dcp_m4_upper *upper, u8 colorspace)
+static inline void dcp_m4_swap_set_colorspace_abi(void *output,
+						  const struct dcp_m4_abi *abi,
+						  bool primary,
+						  const struct dcp_m4_upper *upper,
+						  u8 colorspace)
 {
-	u8 *surfaces = (u8 *)output + dcp_m4_abi->swap_surface;
+	u8 *surfaces = (u8 *)output + abi->swap_surface;
 
 	if (primary)
 		surfaces[DCP_M4_SURFACE_COLORSPACE] = colorspace;
 	if (upper && upper->frame)
 		surfaces[DCP_M4_SURFACE_SIZE * upper->index + DCP_M4_SURFACE_COLORSPACE] =
 			colorspace;
+}
+
+static inline void dcp_m4_swap_set_colorspace(void *output, bool primary,
+					      const struct dcp_m4_upper *upper, u8 colorspace)
+{
+	dcp_m4_swap_set_colorspace_abi(output, dcp_m4_abi, primary, upper, colorspace);
 }
 
 /*

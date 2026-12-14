@@ -208,7 +208,108 @@ static void isp_test_dart_dapf_mmio(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_dart_dapf_mmio_windows(bad, ctrl, 1, mmio), -EINVAL);
 }
 
+/* A two-cell address and size, as on the ISP's parent bus. */
+static void isp_test_iommu_addresses(struct kunit *test)
+{
+	__be32 cells = cpu_to_be32(2);
+	__be32 maps[] = {
+		cpu_to_be32(1), cpu_to_be32(0x100), 0, 0, cpu_to_be32(SZ_16K),
+		cpu_to_be32(1), cpu_to_be32(0x100), cpu_to_be32(SZ_16K), 0, cpu_to_be32(SZ_32K),
+	};
+	struct property ns = {
+		.name = "#size-cells", .value = &cells, .length = sizeof(cells),
+	};
+	struct property na = {
+		.name = "#address-cells", .value = &cells, .length = sizeof(cells), .next = &ns,
+	};
+	struct property prop = { .name = "iommu-addresses", .value = maps };
+	struct device_node bus = { .name = "soc", .full_name = "soc", .properties = &na };
+	struct device_node isp = {
+		.name = "isp", .full_name = "isp", .parent = &bus, .phandle = 1,
+	};
+	struct device_node region = {
+		.name = "heap", .full_name = "heap", .properties = &prop,
+	};
+	phys_addr_t base;
+	size_t size;
+
+	of_node_init(&bus);
+	of_node_init(&isp);
+	of_node_init(&region);
+
+	/* Include partial cells and a complete tuple followed by a short one. */
+	for (int len = 0; len <= sizeof(maps); len++) {
+		prop.length = len;
+		if (len == sizeof(maps) / 2 || len == sizeof(maps)) {
+			KUNIT_ASSERT_EQ(test, isp_of_iova(&isp, &region, &base, &size), 0);
+			KUNIT_EXPECT_EQ(test, base, len == sizeof(maps) ?
+					0x10000004000ULL : 0x10000000000ULL);
+			KUNIT_EXPECT_EQ(test, size, len == sizeof(maps) ? SZ_32K : SZ_16K);
+		} else {
+			KUNIT_EXPECT_LT_MSG(test, isp_of_iova(&isp, &region, &base, &size),
+					    0, "length %d", len);
+		}
+	}
+
+	maps[0] = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	isp.phandle = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	prop.length = sizeof(maps) / 2;
+	KUNIT_EXPECT_EQ(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	maps[4] = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	maps[1] = cpu_to_be32(U32_MAX);
+	maps[2] = cpu_to_be32(0xffffc000);
+	maps[4] = cpu_to_be32(SZ_16K);
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+}
+
+static void isp_test_iova_window(struct kunit *test)
+{
+	const u64 start = 0x10000000000ULL;
+	const u64 vm_size = 0xa0000000;
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	struct iommu_domain_geometry *geometry;
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->domain = kunit_kzalloc(test, sizeof(*isp->domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->domain);
+	geometry = &isp->domain->geometry;
+	geometry->force_aperture = true;
+	geometry->aperture_start = start;
+	geometry->aperture_end = start + SZ_4G - 1;
+	isp->fw_iova_mask = U64_MAX;
+	isp->shift = 14;
+	isp->fw.heap_base = start + SZ_1M;
+	isp->fw.heap_top = isp->fw.heap_base + SZ_16K;
+	KUNIT_ASSERT_EQ(test, isp_iova_window(isp, vm_size), 0);
+	KUNIT_EXPECT_EQ(test, isp->iova_size, vm_size - SZ_1M - SZ_16K);
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, 0), 0);
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, SZ_4G + SZ_16K), 0);
+
+	isp->fw.heap_top = start + vm_size - SZ_16K;
+	KUNIT_ASSERT_EQ(test, isp_iova_window(isp, vm_size), 0);
+	KUNIT_EXPECT_EQ(test, isp->iova_size, SZ_16K);
+	isp->fw.heap_top++;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw.heap_top = start + vm_size;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw.heap_top += SZ_16K;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+
+	/* T8140 ignores the high firmware address bits. */
+	geometry->aperture_start = 0;
+	geometry->aperture_end = SZ_32G - 1;
+	isp->fw.heap_top = start + SZ_2M;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw_iova_mask = GENMASK_ULL(35, 0);
+	KUNIT_EXPECT_EQ(test, isp_iova_window(isp, vm_size), 0);
+}
+
 static struct kunit_case isp_dapf_test_cases[] = {
+	KUNIT_CASE(isp_test_iommu_addresses),
+	KUNIT_CASE(isp_test_iova_window),
 	KUNIT_CASE(isp_test_dapf_in_fw_mmio),
 	KUNIT_CASE(isp_test_dapf_mmio_windows),
 	KUNIT_CASE(isp_test_dapf_mmio_merge),
@@ -368,3 +469,5 @@ static struct kunit_suite isp_hw_test_suite = {
 };
 
 kunit_test_suite(isp_hw_test_suite);
+
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

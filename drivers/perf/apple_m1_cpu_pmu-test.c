@@ -521,6 +521,36 @@ static void m1pmu_test_event_filter(struct kunit *test)
 	}
 }
 
+static bool m1pmu_test_el1(void)
+{
+	return false;
+}
+
+static bool m1pmu_test_el2(void)
+{
+	return true;
+}
+
+static void m1pmu_test_filter_modes(struct kunit *test)
+{
+	struct perf_event_attr host_user = { .exclude_guest = 1, .exclude_kernel = 1 };
+	struct perf_event_attr guest_kernel = { .exclude_host = 1, .exclude_user = 1 };
+	struct hw_perf_event hw = { };
+	unsigned long host = M1_PMU_CFG_COUNT_HOST | M1_PMU_CFG_COUNT_USER;
+	unsigned long guest = M1_PMU_CFG_COUNT_GUEST | M1_PMU_CFG_COUNT_KERNEL;
+
+	KUNIT_ASSERT_EQ(test, m1_pmu_filter_modes(&hw, &host_user, m1pmu_test_el1), 0);
+	KUNIT_EXPECT_EQ(test, hw.config_base, host);
+	KUNIT_EXPECT_EQ(test, m1_pmu_filter_modes(&hw, &guest_kernel, m1pmu_test_el1),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, hw.config_base, host);
+
+	KUNIT_ASSERT_EQ(test, m1_pmu_filter_modes(&hw, &guest_kernel, m1pmu_test_el2), 0);
+	KUNIT_EXPECT_EQ(test, hw.config_base, guest);
+	KUNIT_ASSERT_EQ(test, m1_pmu_filter_modes(&hw, &host_user, m1pmu_test_el2), 0);
+	KUNIT_EXPECT_EQ(test, hw.config_base, host);
+}
+
 /* The filter bits must not change which counter an event gets. */
 static void m1pmu_test_idx_ignores_filter_bits(struct kunit *test)
 {
@@ -644,11 +674,19 @@ static void m1pmu_test_m3(struct kunit *test)
 		"apple,t6031-pmu",
 		"apple,t8122-pmu",
 	};
+	static const struct {
+		unsigned int id;
+		u16 raw;
+	} fixed[] = {
+		{ 17, 0x002 },
+		{ 8, 0x08c },
+	};
 	size_t c;
 
 	for (c = 0; c < ARRAY_SIZE(compats); c++) {
 		struct arm_pmu *pmu = m1pmu_test_pmu(test, compats[c]);
 		struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+		struct perf_event *events[ARRAY_SIZE(fixed)];
 		unsigned int i;
 
 		KUNIT_EXPECT_EQ(test,
@@ -678,14 +716,15 @@ static void m1pmu_test_m3(struct kunit *test)
 					       0x105a3),
 				0x5a3);
 
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
-				0);
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
-				-EAGAIN);
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
-				1);
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
-				-EAGAIN);
+		for (i = 0; i < ARRAY_SIZE(fixed); i++) {
+			u16 raw = fixed[i].raw;
+
+			KUNIT_EXPECT_TRUE(test, test_bit(fixed[i].id, pmu->pmceid_bitmap));
+			KUNIT_EXPECT_EQ(test, pmu->map_pmuv3_event(fixed[i].id), raw);
+			KUNIT_ASSERT_EQ(test, m1pmu_test_add(test, pmu, cpuc, PERF_TYPE_RAW,
+							     raw, &events[i]), i);
+			KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, raw), -EAGAIN);
+		}
 		for (i = 2; i <= 9; i++)
 			KUNIT_EXPECT_EQ(test,
 					m1pmu_test_raw(test, pmu, cpuc, 0x5a3),
@@ -706,6 +745,17 @@ static void m1pmu_test_m3(struct kunit *test)
 				bitmap_weight(pmu->pmceid_bitmap,
 					      ARMV8_PMUV3_MAX_COMMON_EVENTS),
 				2);
+		KUNIT_EXPECT_TRUE(test, bitmap_empty(pmu->pmceid_ext_bitmap,
+						     ARMV8_PMUV3_MAX_COMMON_EVENTS));
+		KUNIT_EXPECT_EQ(test, pmu->map_pmuv3_event(0xffff), -EOPNOTSUPP);
+
+		/* Recycle each fixed counter without freeing a programmable slot. */
+		for (i = 0; i < ARRAY_SIZE(fixed); i++) {
+			pmu->clear_event_idx(cpuc, events[i]);
+			KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), -EAGAIN);
+			KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, fixed[i].raw), i);
+			KUNIT_EXPECT_TRUE(test, bitmap_full(cpuc->used_mask, M1_PMU_NR_COUNTERS));
+		}
 	}
 }
 
@@ -1037,6 +1087,7 @@ static struct kunit_case m1pmu_test_cases[] = {
 	KUNIT_CASE(m1pmu_test_cache_map),
 	KUNIT_CASE(m1pmu_test_raw_mask),
 	KUNIT_CASE(m1pmu_test_event_filter),
+	KUNIT_CASE(m1pmu_test_filter_modes),
 	KUNIT_CASE(m1pmu_test_idx_ignores_filter_bits),
 	KUNIT_CASE(m1pmu_test_m1_affinity),
 	KUNIT_CASE(m1pmu_test_m1_fixed_reserved),

@@ -98,6 +98,7 @@ static void dcp_modes_begin_attachment(struct apple_dcp *d) { (void)d;note('M');
 static void av_service_disconnect(struct apple_dcp *d) { (void)d;note('A'); }
 static int system_dfl_wq;
 static void mod_delayed_work(int q,int *w,int t) { (void)q;(void)w;(void)t;note('D'); }
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 #define DCPEXT26_SUBMIT_BYTES 0x1bd8
 struct ext26_control { struct dcpext26_exchange exchange; struct completion done; u8 wire[DCPEXT26_SUBMIT_BYTES]; };
 '''

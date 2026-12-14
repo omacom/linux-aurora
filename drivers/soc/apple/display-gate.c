@@ -1689,16 +1689,21 @@ static int __init gate_ext_routes(struct of_changeset *cs, struct device_node *d
 
 /*
  * @display's iommus with <@dart 0> appended, in @cs. Every entry must have one
- * cell and none may name @dart already. Not __init: the T6041 external chain
- * is powered up from a work item.
+ * cell and none may name @dart already. With @drop_disabled, entries whose
+ * DART is disabled are left out: of_iommu gives up on a device's whole iommus
+ * list when one of its DARTs never probes, so a display subsystem that still
+ * names the internal display DART of a board without one (J773s: its ADT has
+ * no disp0) would lose the external processors' DARTs too. Not __init: the
+ * T6041 external chain is powered up from a work item.
  */
-static int gate_iommus_append(struct of_changeset *cs, struct device_node *display,
-			      struct device_node *dart)
+static int __gate_iommus_append(struct of_changeset *cs, struct device_node *display,
+				struct device_node *dart, bool drop_disabled)
 {
 	struct of_phandle_args args;
 	struct property *old, *prop;
+	const __be32 *cell;
 	__be32 *value;
-	int i, n;
+	int i, n, k = 0;
 
 	old = of_find_property(display, "iommus", NULL);
 	n = of_count_phandle_with_args(display, "iommus", "#iommu-cells");
@@ -1718,13 +1723,30 @@ static int gate_iommus_append(struct of_changeset *cs, struct device_node *displ
 		kfree(value);
 		return -ENOMEM;
 	}
-	memcpy(value, old->value, old->length);
-	value[old->length / sizeof(*value)] = cpu_to_be32(dart->phandle);
-	value[old->length / sizeof(*value) + 1] = cpu_to_be32(0);
+	for (i = 0, cell = old->value; i < n; i++, cell += 2) {
+		if (drop_disabled) {
+			struct device_node *np = of_find_node_by_phandle(be32_to_cpu(cell[0]));
+			bool available = np && of_device_is_available(np);
+
+			of_node_put(np);
+			if (!available)
+				continue;
+		}
+		value[k++] = cell[0];
+		value[k++] = cell[1];
+	}
+	value[k++] = cpu_to_be32(dart->phandle);
+	value[k++] = cpu_to_be32(0);
 	prop->name = "iommus";
-	prop->length = old->length + 2 * sizeof(*value);
+	prop->length = k * sizeof(*value);
 	prop->value = value;
 	return of_changeset_update_property(cs, display, prop);
+}
+
+static int gate_iommus_append(struct of_changeset *cs, struct device_node *display,
+			      struct device_node *dart)
+{
+	return __gate_iommus_append(cs, display, dart, false);
 }
 
 /* The display subsystem's iommus with <@dart 0> appended. */
@@ -2449,15 +2471,17 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
 	/*
-	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
-	 * its parent ps_atcN_common) via runtime PM while an output is
-	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 * Enable each display crossbar. T8122 and T6031 crossbars hold
+	 * ps_atcN_usb (and its parent ps_atcN_common) via runtime PM while an
+	 * output is selected; older crossbars without runtime PM keep
+	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
+		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}
@@ -2823,6 +2847,28 @@ static const char *const t6041_hdmi_dcpext2_nodes[] = {
 };
 
 /*
+ * HDMI through the LPDPTX PHY (t604x-j575-j773-hdmi.dtsi) on an M4 Pro whose
+ * ATC3 is a USB port (J773s): the PHY's power, the PMP DISPEXT0 request,
+ * DISPEXT0, the PHY, then dcpext0's chain. dcpext0 drives HDMI only there: no
+ * Type-C routes, no crossbars. The converter's hotplug pin controller is a
+ * supplier (staged_enable_hpd_supplier()), not part of the chain: the J773s
+ * enables it for its USB4 routers.
+ */
+#define T6041_LPDPTX_PHY "/phy@51c200000"
+
+static const char *const t6041_lpdptx_hdmi_nodes[] = {
+	"/power-management@502280000/power-controller@360",
+	"/pmp-report@5003c0000/report@11",
+	"/power-management@502800000/power-controller@340",
+	"/power-management@502800000/power-controller@348",
+	T6041_LPDPTX_PHY,
+	"/iommu@3a2340000",
+	"/iommu@3a2300000",
+	"/mailbox@3a2e08000",
+	"/dcp@3a2e00000",
+};
+
+/*
  * Candidate T6040 HDMI chains, sharing the fixed ATC3 HDMI output.
  * t6041_select_hdmi_stage() picks whichever processor the boot loader gave
  * firmware memory from the machine's live ADT.
@@ -2834,7 +2880,7 @@ static const struct gate_staged t6041_hdmi_candidates[] = {
 
 enum { STAGED_HDMI, STAGED_USBC };
 
-/* STAGED_HDMI is chosen from t6041_hdmi_candidates in gate_t6041_staged(). */
+/* STAGED_HDMI is chosen from t6041_hdmi_candidates (or LPDPTX) in gate_t6041_staged(). */
 static struct gate_staged t6041_stages[] = {
 	[STAGED_HDMI] = { "/iommu@3a2300000", t6041_hdmi_nodes, ARRAY_SIZE(t6041_hdmi_nodes) },
 	[STAGED_USBC] = { "/iommu@602300000", t6041_usbc_nodes, ARRAY_SIZE(t6041_usbc_nodes) },
@@ -2857,13 +2903,23 @@ static bool staged_stage_on(unsigned int i)
  * The HDMI processor's Type-C routes (dcpext0's, or J614s's dcpext2's hybrid
  * DP outputs) switch the Type-C crossbars, which are the USB-C chain's.
  * Without that chain they stay disabled and the processor drives HDMI only;
- * the crossbars are enabled for it, as its mux-controls name them.
+ * the crossbars are enabled for it, as its mux-controls name them. An HDMI
+ * processor without mux-controls (behind the LPDPTX PHY) needs none.
  */
 static const char *const t6041_hdmi_only_muxes[] = {
 	"/mux@38324c000",
 	"/mux@38b24c000",
 	"/mux@39324c000",
 };
+
+static bool staged_dcp_has_muxes(const struct gate_staged *st)
+{
+	struct device_node *np = of_find_node_by_path(st->nodes[st->nr - 1]);
+	bool muxes = np && of_property_present(np, "mux-controls");
+
+	of_node_put(np);
+	return muxes;
+}
 
 static bool staged_path_on(unsigned int i, const char *path)
 {
@@ -3028,6 +3084,8 @@ static int staged_enable_hpd_supplier(struct of_changeset *cs, const struct gate
 /* Enable @st's nodes and put its display DART into the display subsystem's iommus. */
 static int staged_apply(const struct gate_staged *st, struct device_node *display)
 {
+	bool hdmi_only = st == &t6041_stages[STAGED_HDMI] && !staged_stage_on(STAGED_USBC) &&
+			 staged_dcp_has_muxes(st);
 	struct device_node *np;
 	struct of_changeset *cs;
 	unsigned int i;
@@ -3039,7 +3097,7 @@ static int staged_apply(const struct gate_staged *st, struct device_node *displa
 	of_changeset_init(cs);
 
 	np = of_find_node_by_path(st->dart);
-	ret = np ? gate_iommus_append(cs, display, np) : -ENODEV;
+	ret = np ? __gate_iommus_append(cs, display, np, true) : -ENODEV;
 	of_node_put(np);
 	if (!ret)
 		ret = staged_enable_hpd_supplier(cs, st);
@@ -3051,8 +3109,7 @@ static int staged_apply(const struct gate_staged *st, struct device_node *displa
 		of_node_put(np);
 	}
 	/* The Type-C crossbars the HDMI processor's mux-controls name. */
-	for (i = 0; !ret && st == &t6041_stages[STAGED_HDMI] && !staged_stage_on(STAGED_USBC) &&
-		    i < ARRAY_SIZE(t6041_hdmi_only_muxes); i++) {
+	for (i = 0; !ret && hdmi_only && i < ARRAY_SIZE(t6041_hdmi_only_muxes); i++) {
 		np = of_find_node_by_path(t6041_hdmi_only_muxes[i]);
 		ret = np ? of_changeset_update_prop_string(cs, np, "status", "okay") : -ENODEV;
 		of_node_put(np);
@@ -3602,6 +3659,7 @@ static struct notifier_block staged_nb = { .notifier_call = staged_bus_notify };
 static void __init gate_t6041_staged(void)
 {
 	const struct gate_staged *hdmi;
+	struct device_node *np;
 	unsigned int i;
 	int ret;
 
@@ -3610,6 +3668,14 @@ static void __init gate_t6041_staged(void)
 	hdmi = t6041_select_hdmi_stage();
 	if (hdmi)
 		t6041_stages[STAGED_HDMI] = *hdmi;
+
+	/* A board that describes the LPDPTX PHY has its HDMI port behind it, not behind ATC3. */
+	np = of_find_node_by_path(T6041_LPDPTX_PHY);
+	if (np)
+		t6041_stages[STAGED_HDMI] = (struct gate_staged){
+			"/iommu@3a2300000", t6041_lpdptx_hdmi_nodes,
+			ARRAY_SIZE(t6041_lpdptx_hdmi_nodes) };
+	of_node_put(np);
 
 	/*
 	 * Each chain must be all there and disabled, with firmware memory,
@@ -3782,7 +3848,7 @@ static const struct gate_staged t6041_j575c_usbc2 = {
 
 /*
  * The J575c's HDMI chain. Its ATC3 is a USB-C port, and its HDMI port runs
- * through the LPDPTX PHY instead (t6041-j575c-hdmi.dtsi): that PHY's power,
+ * through the LPDPTX PHY instead (t604x-j575-j773-hdmi.dtsi): that PHY's power,
  * the PHY, then dcpext0's chain.
  */
 static const char *const t6041_j575c_hdmi_nodes[] = {
@@ -4191,7 +4257,9 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 	struct device_node *nodes[NR_NODES] = {};
 	struct of_phandle_args args;
 	bool available = of_device_is_available(dcp);
-	int phy, i, j, ret = -ENODEV;
+	int phy = of_property_match_string(dcp, "phy-names", "dp-phy");
+	bool fixed_phy = !typec || phy >= 0;
+	int i, j, ret = -ENODEV;
 
 	if (!gate_t8132_v27_memory(dcp)) {
 		*reason = "no firmware memory";
@@ -4201,12 +4269,11 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 		*reason = "no firmware clocks";
 		return -ENODEV;
 	}
-	if (!typec) {
+	if (fixed_phy) {
 		if (available) {
 			*reason = "fixed-DP processor already enabled";
 			return -ENODEV;
 		}
-		phy = of_property_match_string(dcp, "phy-names", "dp-phy");
 		if (phy < 0 ||
 		    of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy, &args)) {
 			*reason = "no fixed dp-phy";
@@ -4228,7 +4295,7 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 
 	for (i = 0; i < NR_NODES; i++) {
 		/* Type-C PHYs also serve USB. Only a fixed PHY belongs to this chain. */
-		if (i == PHY && typec)
+		if (i == PHY && !fixed_phy)
 			continue;
 		if (!nodes[i]) {
 			*reason = missing_reasons[i];
@@ -4289,13 +4356,16 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		return 0;
 	for_each_compatible_node_scoped(dcp, NULL, "apple,t8132-dcpext") {
 		bool typec = gate_has_typec_routes(dcp);
+		bool fixed_phy = of_property_match_string(dcp, "phy-names", "dp-phy") >= 0;
+		bool enable_typec = typec && typec_driver;
 		struct device_node *dart = NULL;
 		const char *reason = NULL;
 
-		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) || (typec && !typec_driver) ||
+		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) ||
+		    (typec && !fixed_phy && !typec_driver) ||
 		    (legacy && (!typec || !of_device_is_available(dcp))))
 			continue;
-		ret = gate_t8132_pipe(cs, dcp, &dart, typec, &reason);
+		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, &reason);
 		if (ret == -ENODEV) {
 			pr_info("apple-t8132-display: incomplete handoff for %pOF (%s)\n",
 				dcp, reason ? reason : "unknown");

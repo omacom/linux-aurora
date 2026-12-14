@@ -341,6 +341,33 @@ static void macsmc_input_test_pm_notify(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
 }
 
+/* A suspend aborted before input_dev_suspend() does not release held keys. */
+static void macsmc_input_test_early_abort_release(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+	struct macsmc_input *smcin = &ctx->smcin;
+
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_ASSERT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_pm_notify(&smcin->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	macsmc_input_pm_notify(&smcin->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 2);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
+
+	/* The worker may deliver the release after the notifier has run. */
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER, 1));
+	KUNIT_ASSERT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_pm_notify(&smcin->pm_nb, PM_SUSPEND_PREPARE, NULL);
+	macsmc_input_pm_notify(&smcin->pm_nb, PM_POST_SUSPEND, NULL);
+	KUNIT_ASSERT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_POWER, 0), smcin->wake_end_ns);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_wake_events(ctx), 4);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
+}
+
 /* .prepare opens the window; a full .complete closes it and drops a held open. */
 static void macsmc_input_test_pm_prepare_complete(struct kunit *test)
 {
@@ -600,6 +627,7 @@ static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_lid_open_settle),
 	KUNIT_CASE(macsmc_input_test_lid_open_wakes),
 	KUNIT_CASE(macsmc_input_test_pm_notify),
+	KUNIT_CASE(macsmc_input_test_early_abort_release),
 	KUNIT_CASE(macsmc_input_test_pm_prepare_complete),
 	KUNIT_CASE(macsmc_input_test_pm_dark_wake),
 	KUNIT_CASE(macsmc_input_test_wake_press_release_across_resume),

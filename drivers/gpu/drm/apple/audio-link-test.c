@@ -433,6 +433,8 @@ static void dcpaud_close_keeps_held_silence(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, sub);
 	KUNIT_ASSERT_NOT_NULL(test, runtime);
 	KUNIT_ASSERT_NOT_NULL(test, pcm);
+	mutex_init(&audio->runtime_lock);
+	audio->runtime_live = true;
 	pcm->private_data = audio;
 	pcm->nonatomic = true;
 	sub->pcm = pcm;

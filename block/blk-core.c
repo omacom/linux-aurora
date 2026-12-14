@@ -40,6 +40,7 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/block.h>
@@ -1020,6 +1021,92 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bio_poll);
+
+static bool blk_mq_can_poll_shared_cq(struct request_queue *q)
+{
+	struct blk_mq_tag_set *set = q->tag_set;
+
+	return (q->limits.features & BLK_FEAT_POLL) && set &&
+	       (set->flags & BLK_MQ_F_SHARED_POLL_CQ) &&
+	       set->nr_maps > HCTX_TYPE_POLL &&
+	       set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
+	       q->mq_ops && q->mq_ops->poll;
+}
+
+bool blk_bdev_can_poll_direct(struct block_device *bdev)
+{
+	struct request_queue *q;
+	bool ret = false;
+
+	if (!bdev)
+		return false;
+	q = bdev_get_queue(bdev);
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
+		return false;
+
+	if (queue_is_mq(q))
+		ret = blk_mq_can_poll_shared_cq(q);
+	else if (bdev->bd_disk && bdev->bd_disk->fops->can_poll_direct)
+		ret = bdev->bd_disk->fops->can_poll_direct(bdev);
+
+	blk_queue_exit(q);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
+
+void blk_bdev_poll_wait(struct block_device *bdev,
+			struct task_struct *const *waiter,
+			ktime_t deadline)
+{
+	struct request_queue *q;
+	unsigned int spins = 0;
+
+	if (!bdev)
+		return;
+	q = bdev_get_queue(bdev);
+	if (!q || !percpu_ref_tryget(&q->q_usage_counter))
+		return;
+
+	if (!queue_is_mq(q)) {
+		if (bdev->bd_disk && bdev->bd_disk->fops->poll_bdev_wait)
+			bdev->bd_disk->fops->poll_bdev_wait(bdev, waiter, deadline);
+		blk_queue_exit(q);
+		return;
+	}
+
+	if (blk_mq_can_poll_shared_cq(q)) {
+		struct blk_mq_tag_set *set = q->tag_set;
+		unsigned int qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		unsigned int nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		unsigned int i;
+
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			DEFINE_IO_COMP_BATCH(iob);
+			int found = 0;
+
+			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+				struct blk_mq_hw_ctx *hctx = queue_hctx(q, qoff + i);
+				int r;
+
+				if (!hctx)
+					continue;
+				r = q->mq_ops->poll(hctx, &iob);
+				if (r > 0)
+					found += r;
+			}
+			if (!rq_list_empty(&iob.req_list))
+				iob.complete(&iob);
+			if (!found)
+				cpu_relax();
+			if ((++spins & 15) == 0 &&
+			    !ktime_before(ktime_get(), deadline))
+				break;
+		}
+	}
+
+	blk_queue_exit(q);
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_wait);
 
 /*
  * Helper to implement file_operations.iopoll.  Requires the bio to be stored

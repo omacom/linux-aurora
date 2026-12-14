@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 
 &dcp {
+	apple,panel-size = <3456 2234>;
 	/* The camera housing is centred and meets the active top edge. */
 	apple,panel-cutout = <3456 2234 1544 0 368 63 0 20>;
+	/* Concave top-edge notch join fillet (~1.0 mm at 254 ppi). */
+	apple,panel-cutout-join-radius = <10>;
+	/* Top corners rounded (~3.87 mm at 254 ppi); bottom corners square. */
+	apple,panel-corner-radius = <39 0>;
 };

@@ -25,18 +25,28 @@
 
 #include <core/memory.h>
 
+#define NVKM_LTC_CBC_CLEAR_CHUNK 16384U
+
 void
 nvkm_ltc_tags_clear(struct nvkm_device *device, u32 first, u32 count)
 {
 	struct nvkm_ltc *ltc = device->ltc;
 	const u32 limit = first + count - 1;
+	u32 start = first;
 
-	BUG_ON((first > limit) || (limit >= ltc->num_tags));
+	if (WARN_ON_ONCE(!count || (first > limit) || (limit >= ltc->num_tags)))
+		return;
 
-	mutex_lock(&ltc->mutex);
-	ltc->func->cbc_clear(ltc, first, limit);
-	ltc->func->cbc_wait(ltc);
-	mutex_unlock(&ltc->mutex);
+	while (start <= limit) {
+		u32 end = min(start + NVKM_LTC_CBC_CLEAR_CHUNK - 1, limit);
+
+		mutex_lock(&ltc->mutex);
+		ltc->func->cbc_clear(ltc, start, end);
+		ltc->func->cbc_wait(ltc);
+		mutex_unlock(&ltc->mutex);
+
+		start = end + 1;
+	}
 }
 
 int

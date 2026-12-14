@@ -600,6 +600,25 @@ impl Firmware {
             } = KBox::into_inner(firmware);
             return Err(orphan(session, objects, channels, init, events, e));
         }
+        if cfg.platform == hw::Platform::DeviceTree {
+            // With a T6031-layout PMP report nothing else sets its AGX request, and without it
+            // memory stays at its idle floor. Set it after setup; -ENODEV means the DT has no such
+            // report, and any other failure leaves the GPU running without it.
+            // SAFETY: Plain C call; the session is retained until reboot, and the request with it.
+            let ret = unsafe { boot::glue::apple_pmp_report_t6031_gfx(true) };
+            if ret == 0 {
+                dev_info!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request set (memory bandwidth scaling)\n"
+                );
+            } else if ret != ENODEV.to_errno() {
+                dev_warn!(
+                    dev.as_ref(),
+                    "G15: PMP AGX request failed ({}); bandwidth scaling unavailable\n",
+                    ret
+                );
+            }
+        }
         Ok(firmware)
     }
 }

@@ -43,7 +43,7 @@
 #define DCP_V26_LINK_READY_MSG	0x004045bc9ef40101ULL
 #define DCP_V26_READY_TIMEOUT	msecs_to_jiffies(3000)
 #define DCP_V26_CALL_TIMEOUT	(5 * HZ)
-#define DCP_V26_TAG_D590	DCP_V26_TAG('D', 590)
+#define DCP_V26_TAG_D590	APPLE_DCP_LINK_TAG('D', 590)
 #define DCP_V26_D590_IN_SIZE	0x730
 
 enum dcp_v26_event_kind {

@@ -1802,6 +1802,11 @@ static int rtl8169_get_regs_len(struct net_device *dev)
 	return R8169_REGS_SIZE;
 }
 
+static bool rtl_supports_jumbo_tx_csum(enum mac_version ver)
+{
+	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65;
+}
+
 static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 	netdev_features_t features)
 {
@@ -1810,9 +1815,12 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 	if (dev->mtu > TD_MSS_MAX)
 		features &= ~NETIF_F_ALL_TSO;
 
-	if (dev->mtu > ETH_DATA_LEN &&
-	    tp->mac_version > RTL_GIGA_MAC_VER_06)
-		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_ALL_TSO);
+	if (dev->mtu > ETH_DATA_LEN) {
+		if (tp->mac_version > RTL_GIGA_MAC_VER_06)
+			features &= ~NETIF_F_ALL_TSO;
+		if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
+			features &= ~NETIF_F_CSUM_MASK;
+	}
 
 	return features;
 }
@@ -4480,6 +4488,17 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 mss = shinfo->gso_size;
 
+	/* Software GSO runs after ndo_features_check(). A small
+	 * segment can still carry CHECKSUM_PARTIAL on a jumbo MTU.
+	 * Finish its checksum before applying the normal padding quirk.
+	 */
+	if (!mss && skb->ip_summed == CHECKSUM_PARTIAL &&
+	    tp->mac_version == RTL_GIGA_MAC_VER_65 &&
+	    skb->len - skb_network_offset(skb) <= ETH_DATA_LEN &&
+	    READ_ONCE(tp->dev->mtu) > ETH_DATA_LEN &&
+	    skb_checksum_help(skb))
+		return false;
+
 	if (mss) {
 		if (shinfo->gso_type & SKB_GSO_TCPV4) {
 			opts[0] |= TD1_GTSENV4;
@@ -4678,7 +4697,13 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 		if (skb->len < ETH_ZLEN)
 			features &= ~NETIF_F_CSUM_MASK;
 
-		if (rtl_quirk_packet_padto(tp, skb))
+		/* The padding quirk returns ETH_ZLEN even when the frame
+		 * already exceeds it. Keep the workaround for standard
+		 * packets, but allow jumbo checksums on capable MACs.
+		 */
+		if (rtl_quirk_packet_padto(tp, skb) &&
+		    (!rtl_supports_jumbo_tx_csum(tp->mac_version) ||
+		     skb->len - skb_network_offset(skb) <= ETH_DATA_LEN))
 			features &= ~NETIF_F_CSUM_MASK;
 
 		if (skb_transport_offset(skb) > TCPHO_MAX &&
@@ -4707,8 +4732,8 @@ static void rtl8169_pcierr_interrupt(struct net_device *dev)
 	rtl_schedule_task(tp, RTL_FLAG_TASK_RESET_PENDING);
 }
 
-static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
-		   int budget)
+static unsigned int rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
+			   int budget)
 {
 	unsigned int dirty_tx, bytes_compl = 0, pkts_compl = 0;
 	struct sk_buff *skb;
@@ -4752,6 +4777,8 @@ static void rtl_tx(struct net_device *dev, struct rtl8169_private *tp,
 		if (READ_ONCE(tp->cur_tx) != dirty_tx && skb)
 			rtl8169_doorbell(tp);
 	}
+
+	return pkts_compl;
 }
 
 static inline int rtl8169_fragmented_frame(u32 status)
@@ -4917,13 +4944,18 @@ static int rtl8169_poll(struct napi_struct *napi, int budget)
 {
 	struct rtl8169_private *tp = container_of(napi, struct rtl8169_private, napi);
 	struct net_device *dev = tp->dev;
+	unsigned int tx_done;
 	int work_done;
 
-	rtl_tx(dev, tp, budget);
+	tx_done = rtl_tx(dev, tp, budget);
 
 	work_done = rtl_rx(dev, tp, budget);
 
-	if (work_done < budget && napi_complete_done(napi, work_done))
+	/* napi_defer_hard_irqs only applies when work was done; count Tx
+	 * completions too, so a Tx-only flow is not one IRQ per few packets.
+	 */
+	if (work_done < budget &&
+	    napi_complete_done(napi, work_done ?: min_t(unsigned int, tx_done, 1)))
 		rtl_irq_enable(tp);
 
 	return work_done;
@@ -5819,7 +5851,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	if (jumbo_max)
 		netdev_info(dev, "jumbo features [frames: %d bytes, tx checksumming: %s]\n",
-			    jumbo_max, tp->mac_version <= RTL_GIGA_MAC_VER_06 ?
+			    jumbo_max, rtl_supports_jumbo_tx_csum(tp->mac_version) ?
 			    "ok" : "ko");
 
 	if (tp->dash_type != RTL_DASH_NONE) {

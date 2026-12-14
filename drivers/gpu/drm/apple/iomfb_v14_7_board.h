@@ -37,12 +37,6 @@ struct dcp_v14_board {
 	 */
 	bool log_bringup;
 	/*
-	 * The colour matrix setter and getter of this board's firmware image;
-	 * 0: the matrix is not sent. Method numbers differ between firmware
-	 * releases, so they are only set where tested.
-	 */
-	u32 ctm_set, ctm_get;
-	/*
 	 * The panel's swaps carry the constant timestamp
 	 * DCP_V14_SWAP_TIMESTAMP_VALUE in slots 0, 1 and 6. With zero
 	 * timestamps this board's firmware completes at most one swap per

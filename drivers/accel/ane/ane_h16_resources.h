@@ -22,7 +22,7 @@ ane_h16_resources_validate(const struct ane_h16_hwx *hwx,
 {
 	unsigned int i, j;
 
-	if (!hwx || !resources || count < 2 || count > ANE_H16_SURFACES ||
+	if (!hwx || !resources || count < 2 || count > ANE_H16_SURFACES_MAX ||
 	    count != hwx->surface_count)
 		return -EINVAL;
 	for (i = 0; i < count; i++) {

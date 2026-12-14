@@ -22,14 +22,20 @@ struct nvkm_pmu_func {
 
 	bool (*enabled)(struct nvkm_pmu *);
 	void (*reset)(struct nvkm_pmu *);
+	int (*oneinit)(struct nvkm_pmu *pmu);
 	int (*init)(struct nvkm_pmu *);
 	void (*fini)(struct nvkm_pmu *);
+	void (*dtor)(struct nvkm_pmu *pmu);
 	void (*intr)(struct nvkm_pmu *);
 	int (*send)(struct nvkm_pmu *, u32 reply[2], u32 process,
 		    u32 message, u32 data0, u32 data1);
 	void (*recv)(struct nvkm_pmu *);
 	int (*initmsg)(struct nvkm_pmu *);
 	void (*pgob)(struct nvkm_pmu *, bool);
+	bool (*has_ls_fw)(struct nvkm_pmu *pmu);
+	bool (*ls_ready)(struct nvkm_pmu *pmu);
+	int (*rpc)(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
+	int (*power_mw)(struct nvkm_pmu *pmu, u32 *mw);
 };
 
 extern const struct nvkm_falcon_func gt215_pmu_flcn;

@@ -66,29 +66,35 @@ pub(crate) const SHARED_FEATURE_FLAGS: u64 = drm_asahi_feature_DRM_ASAHI_FEATURE
     | drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS_MIRROR;
 
 /// Command-feature bits `params::fill` ORs. Bit 7 only while early tiling is on.
-pub(crate) const fn command_feature_flags(early_tiling: bool) -> u64 {
+pub(crate) const fn command_feature_flags(early_tiling: bool, mesh: bool) -> u64 {
     let mut flags = drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS
         | drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+    if mesh {
+        flags |= crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+    }
     if early_tiling {
         flags |= drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
     }
     flags
 }
 
-/// Full G15 GET_PARAMS word: `0x3e`, or `0xbe` with early tiling.
-pub(crate) const fn feature_word(early_tiling: bool) -> u64 {
-    SHARED_FEATURE_FLAGS | command_feature_flags(early_tiling)
+/// G15 status and command features, before the shared VDM invalidate bit.
+pub(crate) const fn feature_word(early_tiling: bool, mesh: bool) -> u64 {
+    SHARED_FEATURE_FLAGS | command_feature_flags(early_tiling, mesh)
 }
 
 /// Ioctl types and constants whose layout and values match the canonical header.
 /// Render flags used by G15 are the same numbers on both headers (1<<0, 1<<1,
-/// 1<<2, 1<<4, 1<<18, 1<<20). Feature constants are not reexported.
+/// 1<<2, 1<<4, 1<<18, 1<<20). A layout with `mesh_output` also takes the shared mesh hint at
+/// bit 26.
 pub(crate) use uapi::{
-    drm_asahi_attachment, drm_asahi_bg_eot, drm_asahi_cmd_header, drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE,
-    drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER, drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
+    drm_asahi_attachment, drm_asahi_bg_eot, drm_asahi_cmd_header,
+    drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE, drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER,
+    drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
     drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
-    drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS, drm_asahi_gpu_hal_generation_DRM_ASAHI_GPU_HAL_LEGACY,
-    drm_asahi_helper_program, drm_asahi_params_global, drm_asahi_queue_limits,
+    drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS,
+    drm_asahi_gpu_hal_generation_DRM_ASAHI_GPU_HAL_LEGACY, drm_asahi_helper_program,
+    drm_asahi_params_global, drm_asahi_queue_limits,
     drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT,
     drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
     drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING,
@@ -199,11 +205,16 @@ const _: () = {
     assert!(offset_of!(drm_asahi_cmd_compute, cdm_auxiliary_allocation) == 88);
     assert!(offset_of!(drm_asahi_cmd_compute, intersection_default_control) == 128);
 
+    assert!(size_of::<drm_asahi_params_global>() == 624);
+    assert!(offset_of!(drm_asahi_params_global, max_mesh_workgroups) == 616);
+    assert!(offset_of!(drm_asahi_params_global, pad) == 620);
+    assert!(feature_word(false, true) == (1 << 38) | 0x3e);
+    assert!(feature_word(true, true) == (1 << 38) | 0xbe);
     assert!(SHARED_FEATURE_FLAGS == 0x16);
-    assert!(command_feature_flags(false) == 0x28);
-    assert!(feature_word(false) == 0x3e);
-    assert!(feature_word(true) == 0xbe);
-    assert!(feature_word(true) & LEGACY_FEATURE_MASK == 0);
+    assert!(command_feature_flags(false, false) == 0x28);
+    assert!(feature_word(false, false) == 0x3e);
+    assert!(feature_word(true, false) == 0xbe);
+    assert!(feature_word(true, true) & LEGACY_FEATURE_MASK == 0);
     assert!(drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY == 1 << 8);
     assert!(drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES == 1 << 6);
     assert!(drm_asahi_feature_DRM_ASAHI_FEATURE_SOFT_FAULTS == 1);

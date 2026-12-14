@@ -100,6 +100,15 @@ allOf:
       required:
         - apple,dcs-min-pstate
         - operating-points-v2
+  - if:
+      required:
+        - apple,disp-min-pstate
+    then:
+      properties:
+        reg:
+          minItems: 3
+        reg-names:
+          minItems: 3
 
 additionalProperties: false
 

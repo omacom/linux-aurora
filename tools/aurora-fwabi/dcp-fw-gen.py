@@ -117,7 +117,7 @@ def check(methods, source, table):
 
 def poweroff_calls(dcp_c):
     """Label -> the backend power-off calls of its case in dcp.c's _dcp_poweroff() switch."""
-    m = re.search(r'\nstatic void _dcp_poweroff\(.*?\n\tswitch \(dcp->fw_compat\) \{\n(.*?)\n\t\}\n', dcp_c, re.S)
+    m = re.search(r'\nstatic (?:void|bool) _dcp_poweroff\(.*?\n\tswitch \(dcp->fw_compat\) \{\n(.*?)\n\t\}\n', dcp_c, re.S)
     assert m, 'dcp.c: no _dcp_poweroff() switch on fw_compat'
     out = {}
     for labels, body in re.findall(r'((?:\tcase \w+:\n)+)(.*?)\t\tbreak;\n', m[1], re.S):
@@ -134,7 +134,7 @@ def backend_of(name, sources):
     for src, text in sources.items():
         fw = re.search(r'^#define DCP_FW (\w+)$', text, re.M)
         renamed = re.findall(r'^#define (iomfb_\w+) (iomfb_\w+)$', text, re.M)
-        if re.search(rf'^void {name}\(struct apple_dcp \*dcp\)$', text, re.M):
+        if re.search(rf'^(?:void|bool) {name}\(struct apple_dcp \*dcp\)$', text, re.M):
             hits.add(src)
         elif fw and any(new == name and old == f'iomfb_poweroff_{fw[1]}' for old, new in renamed):
             hits.add(src)

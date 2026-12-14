@@ -68,7 +68,10 @@ patternProperties:
           and clears the request bit without waiting for an acknowledgment.
       apple,release-for-sleep:
         type: boolean
-        description: Release the request while the system is suspended.
+        description:
+          An acknowledged request may be withdrawn during system suspend and
+          asserted again on resume when the report SRAM is accessible and the
+          PMP is ready. Incompatible with apple,no-ack.
       apple,irq-safe:
         type: boolean
         description: The parent PMGR power state is switched with IRQs off.
@@ -78,6 +81,12 @@ patternProperties:
       - reg
       - label
       - '#power-domain-cells'
+
+    allOf:
+      - not:
+          required:
+            - apple,no-ack
+            - apple,release-for-sleep
 
 required:
   - compatible

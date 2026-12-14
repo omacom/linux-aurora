@@ -625,6 +625,13 @@ static int apple_pcie_tunnel_check_removable(struct device *dev, struct pci_host
 
 /* apple_pcie_remove() */
 static struct pci_host_bridge *platform_get_drvdata(struct platform_device *pdev) { return drvdata; }
+static void apple_pcie_quiesce_sleep(struct apple_pcie *pcie, bool unregister_pm)
+{
+	might_sleep();
+	CHECK(pcie == pci_host_bridge_priv(drvdata));
+	CHECK(unregister_pm && !rescan_lock.m.held);
+}
+
 static void cancel_work_sync(int *work) { }
 static void apple_pcie_hib_free_l1ss(struct apple_pcie *pcie) { CHECK(rescan_lock.m.held); }
 

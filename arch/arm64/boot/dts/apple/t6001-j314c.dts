@@ -87,6 +87,8 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 /* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */

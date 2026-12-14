@@ -91,11 +91,14 @@ const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
 const RENDER_NO_VERTEX_CLUSTERING: u32 = 1 << 2;
 const RENDER_RSRC_SPEC_HI: u32 = 1 << 4;
 const RENDER_DBIAS_IS_INT: u32 = 1 << 18;
+/// `DRM_ASAHI_RENDER_FRAGMENT_BARRIERS`.
+pub(crate) const RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;
 const RENDER_FLAGS: u32 = RENDER_VERTEX_SCRATCH
     | RENDER_PROCESS_EMPTY_TILES
     | RENDER_NO_VERTEX_CLUSTERING
     | RENDER_RSRC_SPEC_HI
     | RENDER_DBIAS_IS_INT
+    | RENDER_FRAGMENT_BARRIERS
     // Private, opt-in matched-workload diagnostic. Ordinary builds reject it.
     | if cfg!(g17p_aux_fb_small_probe) { 1 << 31 } else { 0 }
     | if cfg!(g17p_mcache_aperture_probe) { 1 << 30 } else { 0 };

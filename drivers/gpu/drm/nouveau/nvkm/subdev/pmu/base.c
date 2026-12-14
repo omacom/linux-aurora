@@ -25,6 +25,7 @@
 
 #include <core/firmware.h>
 #include <subdev/timer.h>
+#include <nvfw/pmu.h>
 
 bool
 nvkm_pmu_fan_controlled(struct nvkm_device *device)
@@ -42,6 +43,66 @@ nvkm_pmu_fan_controlled(struct nvkm_device *device)
 	 * interfere with SW control.
 	 */
 	return (device->chipset >= 0xc0);
+}
+
+bool
+nvkm_pmu_has_ls_fw(struct nvkm_pmu *pmu)
+{
+	if (!pmu || !pmu->func || !pmu->func->has_ls_fw)
+		return false;
+	return pmu->func->has_ls_fw(pmu);
+}
+
+bool
+nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
+{
+	if (!pmu || !pmu->func || !pmu->func->ls_ready)
+		return false;
+	return pmu->func->ls_ready(pmu);
+}
+
+int
+nvkm_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size)
+{
+	if (!pmu || !pmu->func || !pmu->func->rpc)
+		return -ENODEV;
+	return pmu->func->rpc(pmu, unit_id, rpc, rpc_size);
+}
+
+int
+nvkm_pmu_write_cbc_base(struct nvkm_pmu *pmu, u32 cbc_base)
+{
+	struct nv_pmu_rpc_acr_write_cbc_base rpc = {
+		.hdr.unit_id = NV_PMU_UNIT_ACR,
+		.hdr.function = NV_PMU_RPC_ID_ACR_WRITE_CBC_BASE,
+		.cbc_base = cbc_base,
+	};
+	int ret;
+
+	ret = nvkm_pmu_rpc(pmu, NV_PMU_UNIT_ACR, &rpc,
+			   offsetof(struct nv_pmu_rpc_acr_write_cbc_base,
+				    scratch));
+	if (ret)
+		return ret;
+
+	if (rpc.hdr.flcn_status) {
+		nvkm_error(&pmu->subdev,
+			   "PMU WRITE_CBC_BASE(0x%08x) failed: flcn_status=0x%02x\n",
+			   cbc_base, rpc.hdr.flcn_status);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+int
+nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
+{
+	if (!pmu || !pmu->func || !pmu->func->power_mw || !mw)
+		return -ENODEV;
+	if (!nvkm_pmu_ls_ready(pmu))
+		return -ENODEV;
+	return pmu->func->power_mw(pmu, mw);
 }
 
 void
@@ -91,6 +152,17 @@ nvkm_pmu_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 }
 
 static int
+nvkm_pmu_oneinit(struct nvkm_subdev *subdev)
+{
+	struct nvkm_pmu *pmu = nvkm_pmu(subdev);
+
+	if (!pmu->func->oneinit)
+		return 0;
+
+	return pmu->func->oneinit(pmu);
+}
+
+static int
 nvkm_pmu_init(struct nvkm_subdev *subdev)
 {
 	struct nvkm_pmu *pmu = nvkm_pmu(subdev);
@@ -105,6 +177,8 @@ static void *
 nvkm_pmu_dtor(struct nvkm_subdev *subdev)
 {
 	struct nvkm_pmu *pmu = nvkm_pmu(subdev);
+	if (pmu->func && pmu->func->dtor)
+		pmu->func->dtor(pmu);
 	nvkm_falcon_msgq_del(&pmu->msgq);
 	nvkm_falcon_cmdq_del(&pmu->lpq);
 	nvkm_falcon_cmdq_del(&pmu->hpq);
@@ -117,6 +191,7 @@ nvkm_pmu_dtor(struct nvkm_subdev *subdev)
 static const struct nvkm_subdev_func
 nvkm_pmu = {
 	.dtor = nvkm_pmu_dtor,
+	.oneinit = nvkm_pmu_oneinit,
 	.init = nvkm_pmu_init,
 	.fini = nvkm_pmu_fini,
 	.intr = nvkm_pmu_intr,
@@ -125,6 +200,7 @@ nvkm_pmu = {
 static const struct nvkm_subdev_func
 nvkm_pmu_nointr = {
 	.dtor = nvkm_pmu_dtor,
+	.oneinit = nvkm_pmu_oneinit,
 	.init = nvkm_pmu_init,
 	.fini = nvkm_pmu_fini,
 };

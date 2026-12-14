@@ -31,6 +31,8 @@
 &isp {
 	/* ADT isp0 function-ane_ep_control/data_param_set/get */
 	apple,ane = <&ane>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,center-stage;

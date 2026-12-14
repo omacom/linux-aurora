@@ -25,6 +25,8 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-size = <4480 2520>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j456", "apple,panel";
@@ -127,6 +129,8 @@
 	apple,chassis-name = "J456";
 	apple,machine-kind = "iMac";
 	apple,no-beamforming;
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -157,6 +161,8 @@
 #include "isp-imx364.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <2>;
 };
 

@@ -233,42 +233,6 @@
 		status = "disabled";
 	};
 
-	apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_0_pcie_dart 15>;
-		status = "disabled";
-	};
-
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_1_pcie_dart 15>;
-		status = "disabled";
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_2_pcie_dart 15>;
-		status = "disabled";
-	};
-
 	atc0_dpin0: displayport@701e50000 {
 		compatible = "apple,t6031-dpin", "apple,dpin";
 		reg = <0x7 0x01e50000 0x0 0x4000>;
@@ -311,19 +275,17 @@
 		interrupts = <AIC_IRQ 0 1661 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	mcc: memory-controller@2903c0000 {
+	mcc: memory-controller@220000000 {
 		compatible = "apple,t6031-mcc", "apple,mcc";
-		reg = <0x2 0x903c0000 0x0 0x20000>,
-		      <0x2 0x904d0000 0x0 0x149c>,
-		      <0x2 0x92818000 0x0 0x4000>,
-		      <0x2 0x20000000 0x0 0x2000000>,
-		      <0x2 0x22000000 0x0 0x2000000>,
-		      <0x2 0x24000000 0x0 0x2000000>,
-		      <0x2 0x26000000 0x0 0x2000000>,
-		      <0x2 0x28000000 0x0 0x2000000>,
-		      <0x2 0x2a000000 0x0 0x2000000>,
-		      <0x2 0x2c000000 0x0 0x2000000>,
-		      <0x2 0x2e000000 0x0 0x2000000>;
+		reg = <0x2 0x20000000 0x0 0x200000>,
+		      <0x2 0x22000000 0x0 0x200000>,
+		      <0x2 0x24000000 0x0 0x200000>,
+		      <0x2 0x26000000 0x0 0x200000>,
+		      <0x2 0x28000000 0x0 0x200000>,
+		      <0x2 0x2a000000 0x0 0x200000>,
+		      <0x2 0x2c000000 0x0 0x200000>,
+		      <0x2 0x2e000000 0x0 0x200000>;
+		status = "disabled";
 	};
 
 	error_handler: error-handler@388c40000 {
@@ -923,10 +885,10 @@
 	};
 
 	/*
-	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6031
-	 * the way it does on T8122, so the node marks itself preloaded; the driver
-	 * stays unqualified on T603x and refuses to start, logging the refusal.
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6031 the way
+	 * it does on T8122; boards with a verified preload pin enable the node
+	 * and its three DARTs while leaving the ASC mailbox disabled.
 	 */
 	ane0: ane@3c8000000 {
 		compatible = "apple,t6031-ane";
@@ -940,11 +902,20 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 983 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart0 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
+		dma-coherent;
 		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_mpm>,
 				<&ps_ane_td>, <&ps_ane_base>;
 		mboxes = <&ane0_mbox>;
 		apple,ane-type = <0xe0>;
 		apple,firmware-preloaded;
+		/* ADT dapf-instance-0: inclusive CPU addresses, in record order. */
+		apple,dapf-ranges = /bits/ 64 <0x292280520 0x292280523>,
+				    /bits/ 64 <0x2922805a0 0x2922805c3>,
+				    /bits/ 64 <0x292829a9c 0x292829a9f>,
+				    /bits/ 64 <0x38d468000 0x38d468003>,
+				    /bits/ 64 <0x40a468000 0x40a468003>;
+		/* Default layout; the loader supplies per-boot physical reservations. */
+		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
 		status = "disabled";
 	};
 };

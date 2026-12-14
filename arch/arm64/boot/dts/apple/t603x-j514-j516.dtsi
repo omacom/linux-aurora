@@ -654,6 +654,8 @@
 
 &isp {
 	apple,platform-id = <9>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 #include "isp-imx558-cfg0.dtsi"
@@ -672,3 +674,7 @@
 };
 
 /* Both microphones wait for the display's indicator. */
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+};

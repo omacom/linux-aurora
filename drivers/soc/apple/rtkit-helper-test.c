@@ -46,9 +46,26 @@ struct rtkh_test {
 	bool sent_on[RTKH_TEST_MAX_CALLS];
 	int ret[RTKH_TEST_MAX_CALLS];
 
+	/* RTKit quiesce calls observed during teardown tests. */
+	unsigned int quiesce_calls;
+	bool pm_registered_at_quiesce;
+
 	unsigned int saved_flags;
 	suspend_state_t saved_target;
 };
+
+static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	KUNIT_ASSERT_PTR_EQ(test, helper, &ctx->helper);
+	ctx->pm_registered_at_quiesce = helper->pm_registered;
+	ctx->quiesce_calls++;
+	ctx->rtk.iop_power_state = RTKH_TEST_PWR_IDLE;
+	ctx->rtk.ap_power_state = RTKH_TEST_PWR_IDLE;
+	return 0;
+}
 
 static int rtkh_stub_send_ap_power(struct apple_rtkit_helper *helper, bool on)
 {
@@ -113,6 +130,8 @@ static int rtkh_test_init(struct kunit *test)
 
 	kunit_activate_static_stub(test, apple_rtkit_helper_send_ap_power,
 				   rtkh_stub_send_ap_power);
+	kunit_activate_static_stub(test, apple_rtkit_helper_quiesce,
+				   rtkh_stub_quiesce);
 	return 0;
 }
 
@@ -931,9 +950,63 @@ static void rtkh_pm_register(struct kunit *test)
 	struct rtkh_test *ctx = test->priv;
 
 	KUNIT_ASSERT_EQ(test, apple_rtkit_helper_pm_register(&ctx->helper), 0);
+	KUNIT_EXPECT_TRUE(test, ctx->helper.pm_registered);
 	KUNIT_EXPECT_PTR_EQ(test, ctx->helper.pm_nb.notifier_call,
 			    &apple_rtkit_helper_pm_notify);
 	/* The device's devres unregisters it when the test ends. */
+}
+
+static void rtkh_teardown_unregisters_pm_before_quiesce(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+
+	rtkh_set_run(ctx, true);
+	ctx->helper.idle_unanswered = true;
+	ctx->pm_registered_at_quiesce = true;
+	KUNIT_ASSERT_EQ(test, apple_rtkit_helper_pm_register(&ctx->helper), 0);
+	KUNIT_ASSERT_TRUE(test, ctx->helper.pm_registered);
+
+	apple_rtkit_helper_teardown(&ctx->helper);
+
+	KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 1);
+	KUNIT_EXPECT_FALSE(test, ctx->pm_registered_at_quiesce);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.pm_registered);
+	KUNIT_EXPECT_EQ(test, ctx->asc[APPLE_ASC_CPU_CONTROL / 4], 0);
+	KUNIT_EXPECT_EQ(test, ctx->ncalls, 0);
+
+	/* The devres callback runs after .remove() and must be a no-op. */
+	apple_rtkit_helper_pm_unregister(&ctx->helper);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.pm_registered);
+}
+
+static void rtkh_teardown_adopted_unregisters_pm_without_quiesce(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+
+	ctx->helper.adopted = true;
+	rtkh_set_run(ctx, true);
+	KUNIT_ASSERT_EQ(test, apple_rtkit_helper_pm_register(&ctx->helper), 0);
+
+	apple_rtkit_helper_teardown(&ctx->helper);
+
+	KUNIT_EXPECT_FALSE(test, ctx->helper.pm_registered);
+	KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->asc[APPLE_ASC_CPU_CONTROL / 4],
+			APPLE_ASC_CPU_CONTROL_RUN);
+}
+
+static void rtkh_teardown_halted_underneath_skips_quiesce(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+
+	rtkh_set_run(ctx, false);
+	KUNIT_ASSERT_EQ(test, apple_rtkit_helper_pm_register(&ctx->helper), 0);
+
+	apple_rtkit_helper_teardown(&ctx->helper);
+
+	KUNIT_EXPECT_FALSE(test, ctx->helper.pm_registered);
+	KUNIT_EXPECT_EQ(test, ctx->quiesce_calls, 0);
+	KUNIT_EXPECT_EQ(test, ctx->asc[APPLE_ASC_CPU_CONTROL / 4], 0);
 }
 
 static struct kunit_case apple_rtkit_helper_test_cases[] = {
@@ -974,6 +1047,9 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_pm_adopted_refuses),
 	KUNIT_CASE(rtkh_preserves_input),
 	KUNIT_CASE(rtkh_pm_register),
+	KUNIT_CASE(rtkh_teardown_unregisters_pm_before_quiesce),
+	KUNIT_CASE(rtkh_teardown_adopted_unregisters_pm_without_quiesce),
+	KUNIT_CASE(rtkh_teardown_halted_underneath_skips_quiesce),
 	{}
 };
 

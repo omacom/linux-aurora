@@ -2,6 +2,8 @@
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
 #include <linux/iommu.h>
+#include <linux/overflow.h>
+#include <linux/scatterlist.h>
 #include <linux/vmalloc.h>
 
 #include "isp-iommu.h"
@@ -285,13 +287,33 @@ void isp_free_released_surfaces(struct apple_isp *isp)
 int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 			    struct sg_table *sgt, u64 size)
 {
-	int err;
+	const u64 page_size = 1ULL << isp->shift;
+	struct scatterlist *sg;
+	u64 map_size = 0;
 	ssize_t mapped;
+	unsigned int i;
+	int err;
 
-	// TODO userptr sends unaligned sizes
-	surf->iova_reserved = false;
-	surf->size = size;
+	if (!sgt || !sgt->orig_nents)
+		return -EINVAL;
 
+	/*
+	 * An imported attachment can cover more memory than the V4L2
+	 * plane length. Reserve enough IOVA for everything we will map.
+	 */
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (sg_dma_is_bus_address(sg) ||
+		    !IS_ALIGNED(sg_phys(sg), page_size) ||
+		    !sg->length || !IS_ALIGNED(sg->length, page_size))
+			return -EINVAL;
+		if (check_add_overflow(map_size, (u64)sg->length, &map_size))
+			return -EOVERFLOW;
+	}
+
+	if (!size || map_size < size)
+		return -EINVAL;
+
+	surf->size = map_size;
 	err = isp_surf_reserve_iova(isp, surf);
 	if (err < 0) {
 		dev_err(isp->dev, "failed to reserve 0x%llx of iova space\n",
@@ -301,7 +323,7 @@ int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 
 	mapped = iommu_map_sgtable(isp->domain, surf->iova, sgt,
 				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
-	if (mapped < 0 || (u64)mapped < surf->size) {
+	if (mapped < 0 || (u64)mapped != surf->size) {
 		dev_err(isp->dev, "failed to iommu_map sgt to iova %pad\n",
 			&surf->iova);
 		if (mapped > 0)
@@ -309,13 +331,14 @@ int apple_isp_iommu_map_sgt(struct apple_isp *isp, struct isp_surf *surf,
 		isp_surf_unreserve_iova(isp, surf);
 		return mapped < 0 ? mapped : -ENXIO;
 	}
-	surf->size = mapped;
-
 	return 0;
 }
 
 void apple_isp_iommu_unmap_sgt(struct apple_isp *isp, struct isp_surf *surf)
 {
+	if (!surf->iova_reserved)
+		return;
+
 	iommu_unmap(isp->domain, surf->iova, surf->size);
 	isp_surf_unreserve_iova(isp, surf);
 }

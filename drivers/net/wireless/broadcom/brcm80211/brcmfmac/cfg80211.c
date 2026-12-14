@@ -1181,6 +1181,7 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 	/* to this functon and might cause a double cfg80211_scan_done      */
 	scan_request = cfg->scan_request;
 	cfg->scan_request = NULL;
+	WRITE_ONCE(cfg->scan_busy_deferred, false);
 
 	timer_delete_sync(&cfg->escan_timeout);
 
@@ -1285,8 +1286,8 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 	if (ndev) {
 		if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status) &&
 		    cfg->escan_info.ifp == netdev_priv(ndev))
-			brcmf_notify_escan_complete(cfg, netdev_priv(ndev),
-						    true, true);
+			brcmf_notify_escan_complete(cfg, netdev_priv(ndev), true,
+						    !READ_ONCE(cfg->scan_busy_deferred));
 
 		brcmf_fil_iovar_int_set(netdev_priv(ndev), "mpc", 1);
 	}
@@ -1413,6 +1414,146 @@ done:
 	return err;
 }
 
+/*
+ * Nothing on the host side is joining, connected, leaving or running an AP,
+ * and no internal (PNO) escan owns the engine, which would explain a refusal.
+ */
+static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *cfg)
+{
+	return !cfg->suspended && !cfg->int_escan_map &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTING) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTED) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_DISCONNECTING) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_AP_CREATED);
+}
+
+/*
+ * The firmware's join engine has wedged (see join_wedge.h). Nothing short of
+ * reloading the firmware brings it back, so ask the bus to do that.
+ */
+static void brcmf_wedge_recover(struct brcmf_cfg80211_info *cfg,
+				enum brcmf_wedge_kind kind)
+{
+	const char *reason = brcmf_wedge_reason(kind);
+
+	if (kind == BRCMF_WEDGE_NONE)
+		return;
+
+	wiphy_err(cfg->wiphy, "join engine wedged: %s\n", reason);
+	if (!brcmf_bus_fw_wedged(cfg->pub->bus_if, reason))
+		wiphy_err(cfg->wiphy,
+			  "the firmware was not reloaded; reload brcmfmac to recover\n");
+}
+
+static void brcmf_wedge_escan_result(struct brcmf_cfg80211_info *cfg, s32 err)
+{
+	enum brcmf_wedge_kind kind = BRCMF_WEDGE_NONE;
+	bool idle = err == -EBUSY && brcmf_wedge_idle(cfg);
+	bool first = false;
+
+	spin_lock_bh(&cfg->wedge_lock);
+	if (!err) {
+		brcmf_wedge_scan_started(&cfg->wedge);
+	} else if (err == -EBUSY) {
+		kind = brcmf_wedge_scan_busy(&cfg->wedge, jiffies, idle);
+		first = cfg->wedge.busy_count == 1;
+		if (kind != BRCMF_WEDGE_NONE)
+			brcmf_wedge_init(&cfg->wedge);
+	}
+	spin_unlock_bh(&cfg->wedge_lock);
+
+	if (first)
+		wiphy_info(cfg->wiphy,
+			   "firmware refused a scan as busy with nothing joining or connected\n");
+	brcmf_wedge_recover(cfg, kind);
+}
+
+/* Joins are timed only on the primary interface (see join_wedge.h). */
+static bool brcmf_wedge_timed_vif(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *vif)
+{
+	return vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+}
+
+/*
+ * An interface other than @self is connected, joining, leaving or an AP. A
+ * snapshot taken without a lock, as in brcmf_get_vif_state_any(): best effort.
+ */
+static bool brcmf_wedge_peer_busy(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *self)
+{
+	struct brcmf_cfg80211_vif *vif;
+
+	list_for_each_entry(vif, &cfg->vif_list, list) {
+		if (vif == self)
+			continue;
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_DISCONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_AP_CREATED, &vif->sme_state))
+			return true;
+	}
+	return false;
+}
+
+static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg,
+					 struct brcmf_cfg80211_vif *vif)
+{
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
+	spin_lock_bh(&cfg->wedge_lock);
+	brcmf_wedge_join_started(&cfg->wedge, jiffies);
+	spin_unlock_bh(&cfg->wedge_lock);
+}
+
+static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+				       struct brcmf_cfg80211_vif *vif)
+{
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
+	spin_lock_bh(&cfg->wedge_lock);
+	brcmf_wedge_join_aborted(&cfg->wedge);
+	spin_unlock_bh(&cfg->wedge_lock);
+}
+
+/*
+ * Account for the outcome of a join, and say why a failed one failed: the
+ * status userspace sees is always WLAN_STATUS_AUTH_TIMEOUT, whatever the
+ * firmware reported.
+ */
+static enum brcmf_wedge_kind
+brcmf_wedge_join_result(struct brcmf_cfg80211_info *cfg,
+			struct brcmf_cfg80211_vif *vif,
+			const struct brcmf_event_msg *e, const u8 *bssid,
+			bool completed)
+{
+	enum brcmf_wedge_kind kind = BRCMF_WEDGE_NONE;
+	unsigned long now = jiffies;
+	unsigned long start = 0;
+	bool timed = false;
+	bool peer_busy;
+
+	if (brcmf_wedge_timed_vif(cfg, vif)) {
+		peer_busy = brcmf_wedge_peer_busy(cfg, vif);
+		spin_lock_bh(&cfg->wedge_lock);
+		start = cfg->wedge.join_start;
+		timed = cfg->wedge.join_pending;
+		kind = brcmf_wedge_join_done(&cfg->wedge, now, completed,
+					     peer_busy);
+		if (kind != BRCMF_WEDGE_NONE)
+			brcmf_wedge_init(&cfg->wedge);
+		spin_unlock_bh(&cfg->wedge_lock);
+	}
+
+	if (!completed)
+		wiphy_info(cfg->wiphy,
+			   "join to %pM failed after %d ms: firmware event %s (%u), status %u, reason %u\n",
+			   bssid, timed ? (int)jiffies_to_msecs(now - start) : -1,
+			   brcmf_fweh_event_name(e->event_code), e->event_code,
+			   e->status, e->reason);
+	return kind;
+}
+
 static s32
 brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
 		struct cfg80211_scan_request *request)
@@ -1459,6 +1600,7 @@ brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
 	/* Association or another firmware scan can temporarily own the radio. */
 	if (err == -EBADE && fwerr == -BRCMF_FW_BUSY)
 		err = -EBUSY;
+	brcmf_wedge_escan_result(cfg, err);
 	if (err) {
 		if (err == -EBUSY)
 			brcmf_dbg(INFO, "system busy : escan canceled\n");
@@ -1557,6 +1699,21 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 		  timeout, request->n_channels);
 
 	err = brcmf_do_escan(vif->ifp, request);
+	if (err == -EBUSY && cfg->escan_info.run == brcmf_run_escan &&
+	    brcmf_wedge_idle(cfg)) {
+		/*
+		 * The firmware is busy with nothing on the host side to explain
+		 * it. Returning -EBUSY would leave the request with nobody to
+		 * retry it: no scan event follows, and iwd waits for one forever.
+		 * Take the request and report it aborted shortly, so userspace
+		 * retries on its own schedule and a wedged firmware keeps being
+		 * counted (see join_wedge.h).
+		 */
+		WRITE_ONCE(cfg->scan_busy_deferred, true);
+		mod_timer(&cfg->escan_timeout,
+			  jiffies + msecs_to_jiffies(BRCMF_WEDGE_BUSY_ABORT_MS));
+		return 0;
+	}
 	if (err == -EBUSY)
 		goto scan_cleanup;
 	if (err)
@@ -2796,6 +2953,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	join_params = drvr->join_param_handler.get_struct_for_connect(
 		cfg, &join_params_size, params);
 
+	brcmf_wedge_join_started_now(cfg, ifp->vif);
 	if (join_params) {
 		err = brcmf_fil_bsscfg_data_set(ifp, "join", join_params,
 						join_params_size);
@@ -2832,8 +2990,10 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		bphy_err(drvr, "BRCMF_C_SET_SSID failed (%d)\n", err);
 
 done:
-	if (err)
+	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+		brcmf_wedge_join_not_taken(cfg, ifp->vif);
+	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
 }
@@ -4269,7 +4429,9 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 	set_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
 	if (cfg->int_escan_map || cfg->scan_request) {
 		escan->escan_state = WL_ESCAN_STATE_IDLE;
-		brcmf_notify_escan_complete(cfg, escan->ifp, true, true);
+		/* A deferred busy refusal never started a firmware scan. */
+		brcmf_notify_escan_complete(cfg, escan->ifp, true,
+					    !READ_ONCE(cfg->scan_busy_deferred));
 	}
 	clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
 	clear_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
@@ -4277,12 +4439,14 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 
 static void brcmf_cfg80211_escan_timeout_worker(struct work_struct *work)
 {
-	struct brcmf_cfg80211_info *cfg =
-			container_of(work, struct brcmf_cfg80211_info,
-				     escan_timeout_work);
+	struct brcmf_cfg80211_info *cfg;
+	bool deferred;
 
-	brcmf_inform_bss(cfg);
-	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, true);
+	cfg = container_of(work, struct brcmf_cfg80211_info, escan_timeout_work);
+	deferred = READ_ONCE(cfg->scan_busy_deferred);
+	if (!deferred)
+		brcmf_inform_bss(cfg);
+	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, !deferred);
 }
 
 static void brcmf_escan_timeout(struct timer_list *t)
@@ -4292,7 +4456,8 @@ static void brcmf_escan_timeout(struct timer_list *t)
 	struct brcmf_pub *drvr = cfg->pub;
 
 	if (cfg->int_escan_map || cfg->scan_request) {
-		bphy_err(drvr, "timer expired\n");
+		if (!READ_ONCE(cfg->scan_busy_deferred))
+			bphy_err(drvr, "timer expired\n");
 		schedule_work(&cfg->escan_timeout_work);
 	}
 }
@@ -8191,6 +8356,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct cfg80211_connect_resp_params conn_params;
+	enum brcmf_wedge_kind wedge = BRCMF_WEDGE_NONE;
 	bool authorized;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -8229,6 +8395,8 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 				  &ifp->vif->sme_state);
 			conn_params.status = WLAN_STATUS_AUTH_TIMEOUT;
 		}
+		wedge = brcmf_wedge_join_result(cfg, ifp->vif, e,
+						profile->bssid, completed);
 		/* A join without a BSSID that failed names no BSS. */
 		if (!is_zero_ether_addr(profile->bssid))
 			conn_params.links[0].bssid = profile->bssid;
@@ -8248,6 +8416,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		brcmf_dbg(CONN, "Report connect result - connection %s\n",
 			  completed ? "succeeded" : "failed");
 	}
+	brcmf_wedge_recover(cfg, wedge);
 	brcmf_dbg(TRACE, "Exit\n");
 	return 0;
 }
@@ -8624,6 +8793,8 @@ static s32 wl_init_priv(struct brcmf_cfg80211_info *cfg)
 	err = brcmf_init_priv_mem(cfg);
 	if (err)
 		return err;
+	spin_lock_init(&cfg->wedge_lock);
+	brcmf_wedge_init(&cfg->wedge);
 	brcmf_register_event_handlers(cfg);
 	mutex_init(&cfg->usr_sync);
 	brcmf_init_escan(cfg);
@@ -9288,12 +9459,12 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
-	u32 nmode;
+	u32 nmode = 0;
 	u32 vhtmode = 0;
 	/* 2GHZ, 5GHZ, 60GHZ, 6GHZ */
 	u32 bw_cap[4] = { 0, 0, 0, 0 };
-	u32 rxchain;
-	u32 txchain;
+	u32 rxchain = 0;
+	u32 txchain = 0;
 	u32 nrxchain;
 	u32 ntxchain;
 	int err;
@@ -9303,8 +9474,8 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	u32 rxstreams = 0;
 	u32 txbf_bfe_cap = 0;
 	u32 txbf_bfr_cap = 0;
-	u8 he_enable;
-	struct brcmf_he_defcap he_cap;
+	u8 he_enable = 0;
+	struct brcmf_he_defcap he_cap = {};
 	u32 ldpc_cap = 0;
 	u32 stbc_rx = 0;
 	u32 stbc_tx = 0;

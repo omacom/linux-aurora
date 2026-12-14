@@ -1,0 +1,11 @@
+{
+ "kind": "gpu-g14-values",
+ "comment": "Words the macOS 27.2 (26B123) GPU driver writes into objects the M1/M2 27.2 firmware reads. objects: per object, [offset, width, value]: the value the macOS driver writes there (compute_command: the G14G compute command, the values of an ordinary command; policy: the G14G power policy, as set when the firmware starts; grow_reply: the device-control record that answers a parameter-buffer growth request, of the given size), or null where it writes an address. Offsets, widths and interface constants only.",
+ "build": "26B123",
+ "objects": {
+  "compute_command": {"words": [["0xa0", 8, "0x8c60"], ["0xc0", 8, "0x1"]]},
+  "policy": {"words": [["0x2f34", 4, "0x1"]]},
+  "grow_reply": {"size": "0x20", "words": [["0x0", 4, "0x8"]]},
+  "scene": {"words": [["0x18", 8, null], ["0x20", 8, null]]}
+ }
+}

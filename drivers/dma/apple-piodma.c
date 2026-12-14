@@ -13,6 +13,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
 #include <linux/iommu.h>
+#include <linux/iommu-dma.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -825,6 +826,13 @@ static int apple_piodma_probe(struct platform_device *pdev)
 				 APPLE_PIODMA_PACKET_MASK);
 
 	domain = iommu_get_domain_for_dev(dev);
+	/* OF can fall back to direct DMA when the DART rejects a stream. */
+	if (of_property_present(dev->of_node, "iommus") &&
+	    (!domain || !iommu_is_dma_domain(domain) || !use_dma_iommu(dev))) {
+		dev_info(dev, "no DMA translation for the PIODMA stream\n");
+		return -ENODEV;
+	}
+
 	if (domain) {
 		ret = apple_piodma_validate_aperture(domain->geometry.force_aperture,
 						     domain->geometry.aperture_start,

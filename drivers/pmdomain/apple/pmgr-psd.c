@@ -145,7 +145,7 @@ static struct platform_driver apple_psd_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-module_platform_driver(apple_psd_driver);
+builtin_platform_driver(apple_psd_driver);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple T8152 PMGR2 PSD power domains");

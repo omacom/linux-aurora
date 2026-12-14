@@ -169,10 +169,12 @@ impl Pools {
     fn stage(&self, init: &InitData, pool: &RenderPool) -> Result {
         if pool.is_m5() && crate::g17::fw::m5::pool::j813_pools() {
             // The J813's rows are the descriptor's first four words, 0x20 apart.
+            // G17P silicon leaves word 3 firmware-owned on reload.
             let words = descriptor_words::<4>(init.page_pool_descriptor_table()?, pool.id())?;
             pool.repopulate()?;
             let descriptor = pool.m5_descriptor()?;
-            for (word, value) in words.into_iter().zip(descriptor) {
+            let count = if crate::g17::fw::m5::pool::g17p_pools() { 3 } else { 4 };
+            for (word, value) in words.into_iter().zip(descriptor).take(count) {
                 word.store(value, Ordering::Relaxed);
             }
             fence(Ordering::SeqCst);

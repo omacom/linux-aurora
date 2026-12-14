@@ -5,6 +5,8 @@
  * the radio: BAR0 and the shared ring state are plain kernel memory.
  */
 #include <kunit/test.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
 #include <linux/vmalloc.h>
 
 #define BCM4377_TEST_BAR0_SIZE 0x200
@@ -430,6 +432,230 @@ static void bcm4377_clamp_acl_mtu_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hdev->le_mtu, BCM4377_MAX_ACL_SIZE);
 }
 
+/*
+ * An event arriving for a disabled transfer ring must be ignored without
+ * advancing the host head, shared ring_state, or ringing the doorbell.
+ */
+static void bcm4377_handle_event_disabled_ring_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_d2h_ring;
+	u8 payload[8] = { 0 };
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_D2H;
+	ring->doorbell = BCM4377_DOORBELL_HCI_D2H;
+	ring->n_entries = 8;
+	ring->virtual = true;
+	ring->enabled = false;
+	spin_lock_init(&ring->lock);
+
+	bcm4377_handle_event(bcm4377, ring, 0,
+			     BCM4377_XFER_RING_FLAG_PAYLOAD_IN_FOOTER,
+			     HCI_EVENT_PKT, payload, sizeof(payload),
+			     sizeof(payload));
+
+	KUNIT_EXPECT_EQ(test, ring->head, 0);
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->xfer_ring_head[ring->ring_id]),
+			0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+}
+
+/*
+ * If enqueueing the CREATE_XFER_RING control message fails, the transfer ring
+ * must stay disabled with head 0 and no doorbell write.
+ */
+static void bcm4377_create_transfer_ring_enqueue_error_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_d2h_ring;
+	int ret;
+
+	/* Make control_h2d_ring full so bcm4377_enqueue() fails immediately. */
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 4;
+	ctrl->head = 3;
+	spin_lock_init(&ctrl->lock);
+	bcm4377->ring_state->xfer_ring_tail[ctrl->ring_id] = cpu_to_le16(0);
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_D2H;
+	ring->doorbell = BCM4377_DOORBELL_HCI_D2H;
+	ring->virtual = true;
+	ring->n_entries = 16;
+	spin_lock_init(&ring->lock);
+
+	ret = bcm4377_create_transfer_ring(bcm4377, ring);
+
+	KUNIT_EXPECT_LT(test, ret, 0);
+	KUNIT_EXPECT_FALSE(test, ring->enabled);
+	KUNIT_EXPECT_EQ(test, ring->head, 0);
+	KUNIT_EXPECT_EQ(test,
+			le16_to_cpu(bcm4377->ring_state->xfer_ring_head[ring->ring_id]),
+			0);
+	KUNIT_EXPECT_EQ(test, ioread32(bcm4377->bar0 + BCM4377_BAR0_DOORBELL), 0U);
+}
+
+struct bcm4377_kunit_ctrl_responder {
+	struct bcm4377_data *bcm4377;
+	u16 fail_create_xfer_ring_id;
+	u16 destroyed_xfer_rings[8];
+	size_t n_destroyed_xfer_rings;
+};
+
+static void bcm4377_kunit_stop_kthread(void *data)
+{
+	kthread_stop(data);
+}
+
+static int bcm4377_kunit_ctrl_responder_fn(void *data)
+{
+	struct bcm4377_kunit_ctrl_responder *resp = data;
+	struct bcm4377_data *bcm4377 = resp->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	const size_t slot = sizeof(struct bcm4377_xfer_ring_entry) + ctrl->payload_size;
+	u16 tail = 0;
+
+	while (!kthread_should_stop()) {
+		struct bcm4377_xfer_ring_entry *entry;
+		const u8 *payload;
+		u16 raw_msgid;
+		u8 msg_type;
+		bool ack = true;
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctrl->lock, flags);
+		if (tail == ctrl->head) {
+			spin_unlock_irqrestore(&ctrl->lock, flags);
+			usleep_range(500, 1000);
+			continue;
+		}
+
+		entry = ctrl->ring + tail * slot;
+		payload = ctrl->ring + tail * slot + sizeof(*entry);
+		raw_msgid = le16_to_cpu(entry->id);
+		msg_type = payload[0];
+
+		if (msg_type == BCM4377_CONTROL_MSG_CREATE_XFER_RING) {
+			const struct bcm4377_create_transfer_ring_msg *msg =
+				(const void *)payload;
+
+			if (le16_to_cpu(msg->ring_id) == resp->fail_create_xfer_ring_id)
+				ack = false;
+		} else if (msg_type == BCM4377_CONTROL_MSG_DESTROY_XFER_RING) {
+			const struct bcm4377_destroy_transfer_ring_msg *msg =
+				(const void *)payload;
+
+			if (resp->n_destroyed_xfer_rings <
+			    ARRAY_SIZE(resp->destroyed_xfer_rings))
+				resp->destroyed_xfer_rings[resp->n_destroyed_xfer_rings++] =
+					le16_to_cpu(msg->ring_id);
+		}
+
+		tail = (tail + 1) % ctrl->n_entries;
+		bcm4377->ring_state->xfer_ring_tail[ctrl->ring_id] = cpu_to_le16(tail);
+		spin_unlock_irqrestore(&ctrl->lock, flags);
+
+		if (ack)
+			bcm4377_handle_ack(bcm4377, ctrl, raw_msgid);
+	}
+
+	return 0;
+}
+
+static void bcm4377_test_init_cring(struct kunit *test,
+				    struct bcm4377_completion_ring *ring,
+				    enum bcm4377_completion_ring_id id)
+{
+	ring->ring_id = id;
+	ring->n_entries = 4;
+	ring->ring = kunit_kzalloc(test,
+				   ring->n_entries *
+					   sizeof(struct bcm4377_completion_ring_entry),
+				   GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+}
+
+/*
+ * When creating hci_d2h_ring fails in bcm4377_hci_open_rings(), unwind must
+ * destroy hci_h2d_ring (not the uncreated hci_d2h_ring) and disable it.
+ */
+static void bcm4377_hci_open_rings_d2h_fail_unwind_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_kunit_ctrl_responder *resp;
+	struct task_struct *task;
+	size_t ctrl_slot;
+	int ret;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->doorbell = BCM4377_DOORBELL_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 32;
+	spin_lock_init(&ctrl->lock);
+	ctrl_slot = sizeof(struct bcm4377_xfer_ring_entry) + ctrl->payload_size;
+	ctrl->ring = kunit_kzalloc(test, ctrl->n_entries * ctrl_slot, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->ring);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries, sizeof(*ctrl->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	bcm4377_test_init_cring(test, &bcm4377->hci_acl_ack_ring,
+				BCM4377_ACK_RING_HCI_ACL);
+	bcm4377_test_init_cring(test, &bcm4377->hci_acl_event_ring,
+				BCM4377_EVENT_RING_HCI_ACL);
+	bcm4377_test_init_cring(test, &bcm4377->sco_ack_ring,
+				BCM4377_ACK_RING_SCO);
+	bcm4377_test_init_cring(test, &bcm4377->sco_event_ring,
+				BCM4377_EVENT_RING_SCO);
+
+	bcm4377->hci_h2d_ring.ring_id = BCM4377_XFER_RING_HCI_H2D;
+	bcm4377->hci_h2d_ring.doorbell = BCM4377_DOORBELL_HCI_H2D;
+	bcm4377->hci_h2d_ring.n_entries = 16;
+	spin_lock_init(&bcm4377->hci_h2d_ring.lock);
+
+	bcm4377->hci_d2h_ring.ring_id = BCM4377_XFER_RING_HCI_D2H;
+	bcm4377->hci_d2h_ring.doorbell = BCM4377_DOORBELL_HCI_D2H;
+	bcm4377->hci_d2h_ring.virtual = true;
+	bcm4377->hci_d2h_ring.n_entries = 16;
+	spin_lock_init(&bcm4377->hci_d2h_ring.lock);
+
+	resp->bcm4377 = bcm4377;
+	resp->fail_create_xfer_ring_id = BCM4377_XFER_RING_HCI_D2H;
+
+	task = kthread_run(bcm4377_kunit_ctrl_responder_fn, resp,
+			   "bcm4377-kunit-ctrl");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_stop_kthread,
+						  task),
+			0);
+
+	ret = bcm4377_hci_open_rings(bcm4377);
+	kunit_release_action(test, bcm4377_kunit_stop_kthread, task);
+
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, resp->n_destroyed_xfer_rings, 1U);
+	KUNIT_EXPECT_EQ(test, resp->destroyed_xfer_rings[0],
+			BCM4377_XFER_RING_HCI_H2D);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_h2d_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_d2h_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_ack_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -442,6 +668,9 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_read_rom_ready_guards_bar2_test),
 	KUNIT_CASE(bcm4377_read_rom_ready_cold_rom_test),
 	KUNIT_CASE(bcm4377_clamp_acl_mtu_test),
+	KUNIT_CASE(bcm4377_handle_event_disabled_ring_test),
+	KUNIT_CASE(bcm4377_create_transfer_ring_enqueue_error_test),
+	KUNIT_CASE(bcm4377_hci_open_rings_d2h_fail_unwind_test),
 	{}
 };
 

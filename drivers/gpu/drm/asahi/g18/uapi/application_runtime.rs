@@ -34,6 +34,7 @@ pub(crate) fn inputs(p: &mut G17pRenderParameters, c: &mut G18RenderControls,
     }
     i.ta.linked_3d.stamp=frame.stamp();i.ta.linked_3d.completion=i.fragment.completion.completion;
     i.ta.d08a4=frame.generation;i.fragment.d08a4=frame.generation;
+    i.ta.ta_timestamp_end=crate::g18::address_map::GRAPHICS_SIGNALS+0xc008;
     i.fragment.d04e0=p.depth_bias_array;i.fragment.d04e8=p.scissor_array;i.fragment.d04f0=p.occlusion_query_base;
     i.fragment.d0518[18]=[p.load_pipeline_bind,p.load_pipeline];
     i.fragment.d0518[21]=[p.partial_load_pipeline_bind,p.partial_load_pipeline];

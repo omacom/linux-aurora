@@ -219,6 +219,16 @@ static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUP
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
 #endif
 
+#if IS_REACHABLE(CONFIG_APPLE_DART)
+/* Wait for TLB commands and per-port outstanding DMA to drain before cutting power. */
+int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us);
+#else
+static inline int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 /*
  * The physical range behind a buffer a co-processor's firmware names, for a CPU mapping:
  * contiguous over every IOMMU page it touches, in DRAM outside System RAM. The flags

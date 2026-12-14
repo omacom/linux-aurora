@@ -1234,13 +1234,17 @@ impl File {
 
     /// Whether this GPU takes objects over user memory (DRM_IOCTL_ASAHI_GEM_USERPTR).
     ///
-    /// The bindings of G16 and G17 user VMs are the ones that admit such an object's pages. They
-    /// are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses through
-    /// those are coherent with the CPU caches, as they are for the cacheable CPU mappings of
-    /// ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
+    /// The bindings of G16, G17 and G18 user VMs are the ones that admit such an object's pages.
+    /// They are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses
+    /// through those are coherent with the CPU caches, as they are for the cacheable CPU mappings
+    /// of ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
     fn supports_user_memory(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
         #[cfg(CONFIG_DRM_ASAHI_G16)]
         if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
+        #[cfg(CONFIG_DRM_ASAHI_G18)]
+        if reg_data.gpu.as_any().is::<crate::g18::drm::G18DrmGpu>() {
             return true;
         }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
@@ -2266,13 +2270,14 @@ impl File {
         };
         let cumulative_sync = gpu.as_any().is::<crate::g17::Gpu>() || {
             #[cfg(CONFIG_DRM_ASAHI_G16)]
-            {
-                gpu.as_any().is::<crate::g16::Gpu>()
-            }
+            let g16 = gpu.as_any().is::<crate::g16::Gpu>();
             #[cfg(not(CONFIG_DRM_ASAHI_G16))]
-            {
-                false
-            }
+            let g16 = false;
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            let g18 = gpu.as_any().is::<crate::g18::drm::G18DrmGpu>();
+            #[cfg(not(CONFIG_DRM_ASAHI_G18))]
+            let g18 = false;
+            g16 || g18
         };
         let syncs = match SyncItem::parse_array(
             file,
