@@ -370,6 +370,11 @@ int main(void)
     assert(dcp_get_brightness(&dac_bl)==0);
     dcp_backlight_presented(&dac,500);
     assert(dcp_get_brightness(&dac_bl)==500 && !dac.backlight.lock);
+    /* A stale firmware report must not exceed the registered panel cap. */
+    dac_bl.props.max_brightness=394;
+    assert(dcp_get_brightness(&dac_bl)==394 && !dac.backlight.lock);
+    dcp_backlight_presented(&dac,210);
+    assert(dcp_get_brightness(&dac_bl)==210 && !dac.backlight.lock);
     /*
      * A crashed processor discards every present: no level is reported, and
      * a new level is refused without changing the requested one.
