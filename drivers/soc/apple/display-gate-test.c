@@ -472,6 +472,89 @@ static void __init gt_exit(struct kunit *test)
 	gate_soc = NULL;
 }
 
+static void __init gt_set_compat_pair(struct kunit *test, const char *path,
+				      const char *compat, const char *fallback)
+{
+	struct gate_test *t = test->priv;
+	const char * const names[] = { compat, fallback };
+	struct device_node *np = gt_node(test, path);
+	int ret;
+
+	gt_remove(test, path, "compatible");
+	ret = of_changeset_add_prop_string_array(&t->cs, np, "compatible",
+						 names, ARRAY_SIZE(names));
+	KUNIT_ASSERT_EQ(test, ret, 0);
+}
+
+/*
+ * The T6034 shares the T6031 topology. Change only the nodes that differ
+ * in t6034-dcp.dtsi and let the real gate complete the reused PMP.
+ */
+static void __init gt_use_t6034(struct kunit *test, bool marked)
+{
+	struct gate_test *t = test->priv;
+	struct gt_soc *s = kunit_kmalloc(test, sizeof(*s), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	*s = gt_t6031;
+	s->soc = &gate_t6034;
+	s->values = "/chosen/aurora,t6034-pmp";
+	s->report_compat = "apple,t6034-pmp-v2-report";
+	s->pmp_compat = "apple,t6034-pmp-v2";
+	t->s = s;
+	gate_soc = s->soc;
+
+	gt_set_compat_pair(test, s->report, s->report_compat, "apple,t6020-pmp-v2-report");
+	gt_set_compat_pair(test, s->pmp, s->pmp_compat, "apple,t6000-pmp-v2");
+	gt_set_string(test, s->dcp, "compatible", "apple,t6034-dcp");
+	gt_set_string(test, s->display, "compatible", "apple,t6034-display-subsystem");
+	if (marked) {
+		gt_remove(test, s->dcp, "apple,t6031-handoff");
+		gt_remove(test, s->display, "apple,t6031-handoff");
+		gt_remove(test, "/soc/dcp@386c00000/piodma", "apple,t6031-handoff");
+		gt_add_u32(test, s->dcp, "apple,t6034-handoff", 1);
+		gt_add_u32(test, s->display, "apple,t6034-handoff", 1);
+		gt_add_u32(test, "/soc/dcp@386c00000/piodma", "apple,t6034-handoff", 1);
+	}
+}
+
+static void __init gate_t6034_handoff(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_use_t6034(test, true);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_EQ(test, gt_u32(test, t->s->pmp, "apple,board-id"), 0x3412U);
+}
+
+static void __init gate_t6034_t6031_markers(struct kunit *test)
+{
+	gt_use_t6034(test, false);
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+static void __init gate_t6034_t6031_values_only(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_use_t6034(test, true);
+	gt_detach(test, t->s->values);
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
+static void __init gate_t6034_pmp_image_27_2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_use_t6034(test, true);
+	gt_set_string(test, t->s->values, "apple,tunable-uuid", gate_t6031_pmp_uuid_27_2);
+	gt_run(test);
+	gt_expect_untouched(test);
+}
+
 /* T6031 */
 
 /* The full handoff on a board the gate has no list for: enabled. */
@@ -1328,6 +1411,10 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_dcp_links_storage),
 	KUNIT_CASE(gate_t6031_disp_not_always_on),
 	KUNIT_CASE(gate_t6031_no_storage_request),
+	KUNIT_CASE(gate_t6034_handoff),
+	KUNIT_CASE(gate_t6034_t6031_markers),
+	KUNIT_CASE(gate_t6034_t6031_values_only),
+	KUNIT_CASE(gate_t6034_pmp_image_27_2),
 	KUNIT_CASE(gate_t6031_enabled_again),
 	{}
 };

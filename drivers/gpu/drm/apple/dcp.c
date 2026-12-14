@@ -8836,8 +8836,13 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 
-	if (dcp_firmware_27(dev, &version))
+	if (dcp_firmware_27(dev, &version)) {
+		if (of_device_is_compatible(dev->of_node, "apple,t6034-dcp")) {
+			dev_err(dev, "T6034 display requires the 14.x handoff\n");
+			return DCP_FIRMWARE_UNKNOWN;
+		}
 		return version;
+	}
 
 	ret = dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
 	if (ret < 0) {
@@ -18551,6 +18556,12 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.afk_name_fallback = true,
 };
 
+/* T6034 has a 14.x internal handoff only. */
+static const struct apple_dcp_hw_data apple_dcp_hw_t6034 = {
+	.num_dptx_ports = 1,
+	.afk_name_fallback = true,
+};
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
 	.external_processor = true,
 	.pinned_dual_stream = true,
@@ -18742,6 +18753,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6030-dcpext", .data = &apple_dcp_hw_t6030_dcpext, },
 	{ .compatible = "apple,t8122-dcp", .data = &apple_dcp_hw_t8122, },
 	{ .compatible = "apple,t6031-dcp", .data = &apple_dcp_hw_t6031, },
+	{ .compatible = "apple,t6034-dcp", .data = &apple_dcp_hw_t6034, },
 	{ .compatible = "apple,t6031-dcpext", .data = &apple_dcp_hw_t6031_dcpext, },
 	{ .compatible = "apple,t8122-dcpext", .data = &apple_dcp_hw_t8122_dcpext, },
 	{ .compatible = "apple,dcp",       .data = &apple_dcp_hw_dcp,    },

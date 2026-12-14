@@ -194,8 +194,8 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
  * panel timing and the display clock the firmware is told are logged: the
  * first boots on this board are read from the kernel log. The clock is the
  * T6030 rate (clk_disp0), unconfirmed on T6031. The record follows the DCP
- * (apple,t6031-dcp) and the panel (apple,panel-j516): another Mac with both,
- * such as a T6034 J516M, gets it too, and its own DCP image is still checked
+ * (apple,t6031-dcp) and the panel (apple,panel-j516): another Mac with both
+ * gets it too, and its own DCP image is still checked
  * against this one.
  */
 static const struct dcp_v14_board dcp_v14_board_j516c = {
@@ -224,8 +224,7 @@ static const struct dcp_v14_board dcp_v14_board_j516c = {
  * chassis, so the J514 panel: the board file names the J514S panel values,
  * not yet read from a J514C, and the panel size comes from the boot
  * framebuffer. Every panel timing and the display clock are logged. Selected
- * by the T6031 DCP and the J514 panel (apple,panel-j514), which a T6034 J514M
- * has too.
+ * by the T6031 DCP and the J514 panel (apple,panel-j514), as described in DT.
  */
 static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.name = "J514C",
@@ -238,6 +237,36 @@ static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.log_bringup = true,
 };
 
+/*
+ * T6034 uses the same 14.x firmware image and panels. Its loader publishes
+ * a different DCP compatible and a matching handoff marker for both sizes.
+ */
+static const struct dcp_v14_board dcp_v14_board_j514m = {
+	.name = "J514M",
+	.debugfs = "dcp-j514m",
+	.dcp_compatible = "apple,t6034-dcp",
+	.panel = "apple,panel-j514",
+	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
+	.handoff = "apple,t6034-handoff",
+	.promotion = true,
+	.log_bringup = true,
+};
+
+static const struct dcp_v14_board dcp_v14_board_j516m = {
+	.name = "J516M",
+	.debugfs = "dcp-j516m",
+	.dcp_compatible = "apple,t6034-dcp",
+	.panel = "apple,panel-j516",
+	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
+	.handoff = "apple,t6034-handoff",
+	.panel_width = 3456,
+	.panel_height = 2234,
+	.promotion = true,
+	.log_bringup = true,
+	.swap_timestamps = true,
+	.panel_nits = true,
+};
+
 static const struct dcp_v14_board *const dcp_v14_boards[] = {
 	&dcp_v14_board_t6030,
 	&dcp_v14_board_j613,
@@ -245,6 +274,8 @@ static const struct dcp_v14_board *const dcp_v14_boards[] = {
 	&dcp_v14_board_j504,
 	&dcp_v14_board_j516c,
 	&dcp_v14_board_j514c,
+	&dcp_v14_board_j514m,
+	&dcp_v14_board_j516m,
 };
 
 struct apple_dcp_v14 {
