@@ -795,7 +795,6 @@ extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
-bool ave_fw_known_crc(u32 crc);
 int ave_t6031_engine_index(u64 codec_base);
 bool ave_t6031_dart_matches_engine(int engine, u64 dart_phys);
 int ave_t6031_check_resources(u64 codec_base, unsigned int n_darts,
@@ -831,7 +830,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 int ave_fw_check_filter(struct ave_dev *ave);
 void ave_fw_remove(struct ave_dev *ave);
 int ave_fw_ensure_running(struct ave_dev *ave);
-int ave_dart_audit(struct ave_dev *ave, const char *when);
+int ave_dart_audit_debugfs(struct ave_dev *ave);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);
 void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m);

@@ -1089,6 +1089,21 @@ static void t6031_strict_dart_audit(void)
 	assert(ave_dart_audit(&ave, "strict-map-err") == -EPERM);
 	ave.dart_map_err = false;
 
+	/* Before boot, debugfs can check the banks but cannot verify IPC yet. */
+	ave.fw_state = AVE_FW_OFF;
+	ave.ipc.size = 0;
+	ave.boot_cfg.size = 0;
+	assert(ave_dart_audit_debugfs(&ave) == -ENODATA);
+	assert(ave_dart_audit(&ave, "before start") == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = 0;
+	assert(ave_dart_audit_debugfs(&ave) == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = BIT(0);
+	ave.fw_state = AVE_FW_RUNNING;
+	assert(ave_dart_audit_debugfs(&ave) == -EPERM);
+	ave.ipc.size = SZ_16K;
+	ave.boot_cfg.size = SZ_16K;
+	assert(!ave_dart_audit_debugfs(&ave));
+
 	/* Both banks matching 4-level and 3-level with RO TEXT and RW DATA pass. */
 	assert(!ave_dart_audit(&ave, "strict-valid-4l"));
 	*(u32 *)(bank0 + AVE_DART_TCR(0)) = tcr_3l;

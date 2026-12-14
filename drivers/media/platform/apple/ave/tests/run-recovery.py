@@ -80,7 +80,8 @@ def main():
                      'ave_fw_range_valid', 'ave_fw_needs_data_alias', 'ave_dapf_admits', 'ave_fw_read_dapf',
                      'ave_fw_filter_admits', 'ave_fw_filter_gap', 'ave_fw_check_filter',
                      'ave_dart_read_own', 'ave_dart_map_table', 'ave_dart_unmap_table',
-                     'ave_dart_check_buf', 'ave_dart_audit', 'ave_fw_idle', 'ave_fw_boot'),
+                     'ave_dart_check_buf', 'ave_dart_audit_mappings', 'ave_dart_audit',
+                     'ave_dart_audit_debugfs', 'ave_fw_idle', 'ave_fw_boot'),
         'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
@@ -100,6 +101,11 @@ def main():
         groups['ave-fw.c'] = tuple(n for n in groups['ave-fw.c'] if n not in
                                    ('ave_dart_read_own', 'ave_dart_map_table',
                                     'ave_dart_unmap_table', 'ave_dart_check_buf'))
+    if args.ref and 'ave_dart_audit_debugfs(' not in fw:
+        # Exercise the actual debugfs call used before the audits were split.
+        groups['ave-fw.c'] = tuple(n for n in groups['ave-fw.c'] if n not in
+                                   ('ave_dart_audit_mappings', 'ave_dart_audit_debugfs'))
+        code += '#define ave_dart_audit_debugfs(ave) ave_dart_audit(ave, "debugfs")\n'
     has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
     for filename, names in groups.items():
         text = (src / filename).read_text()

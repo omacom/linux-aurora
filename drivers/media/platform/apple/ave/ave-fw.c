@@ -1054,7 +1054,7 @@ static int ave_dart_check_buf(struct ave_dev *ave, phys_addr_t root_phys,
 	return 0;
 }
 
-int ave_dart_audit(struct ave_dev *ave, const char *when)
+static int ave_dart_audit_mappings(struct ave_dev *ave, const char *when, bool ipc_pending)
 {
 	unsigned int expected = ave->variant ? ave->variant->expected_darts : 0;
 	u32 ref_ttbr = 0, ref_depth = 0;
@@ -1145,9 +1145,8 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 						"DART%u %s: DATA mapping is missing, misrouted, or read-only\n",
 						d, when);
 					ret = -EPERM;
-				} else if (!ave->ipc.size ||
-					   ave_dart_check_buf(ave, root_phys,
-							      four_level,
+				} else if (!ipc_pending &&
+					   ave_dart_check_buf(ave, root_phys, four_level,
 							      &ave->ipc)) {
 					dev_err(ave->dev,
 						"DART%u %s: IPC buffer is missing, misrouted, or read-only\n",
@@ -1207,6 +1206,23 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 		}
 	}
 	return ret;
+}
+
+static int ave_dart_audit(struct ave_dev *ave, const char *when)
+{
+	return ave_dart_audit_mappings(ave, when, false);
+}
+
+/* Only a read-only inspection can precede IPC allocation in ave_fw_boot(). */
+int ave_dart_audit_debugfs(struct ave_dev *ave)
+{
+	bool ipc_pending = ave->variant->expected_darts && ave->fw_state == AVE_FW_OFF &&
+			   !ave->ipc.size;
+	int ret = ave_dart_audit_mappings(ave, "debugfs", ipc_pending);
+
+	if (ret)
+		return ret;
+	return ipc_pending ? -ENODATA : 0;
 }
 
 #define AVE_DART_PARAMS1	0x00

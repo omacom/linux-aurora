@@ -649,17 +649,6 @@ const struct ave_variant ave_t6031 = {
 };
 
 /*
- * The M3 generation (T8122, T6030, T6031, and both dies of T6032) has the
- * T8112 encoder's register windows, interrupt order and power states, but
- * iBoot preloads a firmware build of its own: on a J615 under macOS 27.2 the
- * ADT segment-ranges give TEXT 0x134000 and DATA 0x128000, which is none of
- * the builds above. Its boot sequence, device numbers and command layout are
- * not known yet, so the encoder is probe-only: the driver checks the
- * bootloader's firmware handoff and reports the build's CRCs, and refuses to
- * start the coprocessor or encode. No segment sizes are pinned, as the M3
- * Pro, Max and Ultra builds have not been seen.
- */
-/*
  * The M3 Pro (T6030) with the macOS 27.2 (26B123) stub: TEXT 0x154000 (CRC
  * be797089, constant across boots) and DATA 0x12c000. Uses the 6070
  * coprocessor register layout, device 18 (handshake type 18), and the
@@ -683,6 +672,7 @@ const struct ave_variant ave_t6030 = {
 	.boot_qualified = true,
 };
 
+/* Both T6032 dies remain probe-only until their firmware is qualified. */
 const struct ave_variant ave_m3 = {
 	.lfs_ref_scale = 1,
 };
@@ -827,9 +817,14 @@ static int ave_dart_audit_show(struct seq_file *m, void *unused)
 	if (ret)
 		return ret;
 	mutex_lock(&ave->hw_lock);
-	ret = ave_dart_audit(ave, "debugfs");
-	seq_printf(m, "audit of %u DARTs: %s\n", ave->n_darts,
-		   !ave->n_darts ? "NONE MAPPED" : ret ? "UNSAFE streams" : "all streams safe");
+	ret = ave_dart_audit_debugfs(ave);
+	seq_printf(m, "audit of %u DARTs: ", ave->n_darts);
+	if (!ave->n_darts)
+		seq_puts(m, "NONE MAPPED\n");
+	else if (ret == -ENODATA)
+		seq_puts(m, "incomplete (IPC buffer not allocated yet)\n");
+	else
+		seq_puts(m, ret ? "UNSAFE streams\n" : "all streams safe\n");
 	ave_dart_dump(ave, m);
 	mutex_unlock(&ave->hw_lock);
 	pm_runtime_mark_last_busy(ave->dev);
