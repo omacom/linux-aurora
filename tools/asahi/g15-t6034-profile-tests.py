@@ -92,9 +92,11 @@ fn main() {
         (0x07041100, 0x0021040a)
     );
     use lookup::{Measured, Verdict};
-    assert_eq!(c.firmware.len(), 1);
+    assert_eq!(c.firmware.len(), 2);
     let b = &c.firmware[0];
     assert!(b.machine.is_none() && b.boot_filled.is_empty());
+    let norm = &c.firmware[1];
+    assert!(norm.machine.is_none() && norm.boot_filled.len() == 40);
     let exact = Measured {
         text_size: b.text_size,
         data_size: b.data_size,
@@ -102,8 +104,21 @@ fn main() {
         sha256: b.text_sha256,
     };
     let verdict = |measured: &Measured| {
-        lookup::verdict_normalized(measured, [(exact, true, b.boot_filled)], 0, |_| {
-            panic!("unexpected normalized pin")
+        let qualified = c.firmware.iter().map(|entry| {
+            (
+                Measured {
+                    text_size: entry.text_size,
+                    data_size: entry.data_size,
+                    marker: entry.marker,
+                    sha256: entry.text_sha256,
+                },
+                entry.machine.map_or(true, |m| m.to_bytes() == b"apple,j514m"),
+                entry.boot_filled,
+            )
+        });
+        lookup::verdict_normalized(measured, qualified, 0, |ranges| {
+            assert_eq!(ranges.len(), 40);
+            Some([0u8; 32])
         })
     };
     assert_eq!(verdict(&exact), Verdict::Pinned(0));
@@ -194,7 +209,7 @@ firmware = item(identity, 'pub(crate) fn firmware(')
 identity_source = r'''
 #![allow(dead_code, unused_variables)]
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[derive(Debug)]
 struct Error;
 impl From<std::num::TryFromIntError> for Error {
@@ -226,10 +241,11 @@ mod adt {
 mod params {
     pub fn accept_text_prefix() -> u64 {
         super::PREFIX_READS.fetch_add(1, super::Ordering::Relaxed);
-        0x1111111111111111
+        super::PREFIX.load(super::Ordering::Relaxed)
     }
 }
 static PREFIX_READS: AtomicU32 = AtomicU32::new(0);
+static PREFIX: AtomicU64 = AtomicU64::new(0);
 mod glue {
     pub fn sha256_stream<F: FnMut(&mut dyn FnMut(&[u8]))>(_feed: F) -> [u8; 32] {
         panic!("unexpected normalized pin")
@@ -305,34 +321,30 @@ fn main() {
         text: 0x1000..0x1040,
         data: 0x2000..0x2040,
     };
-    assert!(identity::firmware(&device::Device, &a, &[], true).is_err());
-    assert_eq!(
-        PREFIX_READS.load(Ordering::Relaxed),
-        0,
-        "empty profile must not consult prefix escape hatch"
-    );
+    assert!(identity::firmware(&device::Device, &a, &[]).is_err());
     assert!(
-        identity::firmware(&device::Device, &a, &PINNED, false)
+        identity::firmware(&device::Device, &a, &PINNED)
             .unwrap()
             .is_some(),
         "pinned exact identity remains admitted with prefix disabled"
     );
     assert!(
-        identity::firmware(&device::Device, &a, &OTHER, false).is_err(),
-        "nonempty strict profile must reject a matching override prefix"
+        identity::firmware(&device::Device, &a, &OTHER).is_err(),
+        "nonempty profile refuses unpinned build when g15_accept_text_prefix=0"
     );
-    assert_eq!(
-        PREFIX_READS.load(Ordering::Relaxed),
-        0,
-        "strict profiles never consult the prefix escape hatch"
-    );
+    PREFIX.store(0x1111111111111112, Ordering::Relaxed);
     assert!(
-        identity::firmware(&device::Device, &a, &OTHER, true)
+        identity::firmware(&device::Device, &a, &OTHER).is_err(),
+        "wrong g15_accept_text_prefix refuses unpinned build"
+    );
+    PREFIX.store(0x1111111111111111, Ordering::Relaxed);
+    assert!(
+        identity::firmware(&device::Device, &a, &OTHER)
             .unwrap()
             .is_none(),
-        "existing explicitly requested prefix behavior remains"
+        "g15_accept_text_prefix admits matching digest prefix on nonempty profile"
     );
-    assert_eq!(PREFIX_READS.load(Ordering::Relaxed), 1);
+    assert_eq!(PREFIX_READS.load(Ordering::Relaxed), 5);
 }
 '''
 
