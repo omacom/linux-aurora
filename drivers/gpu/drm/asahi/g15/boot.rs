@@ -2,8 +2,7 @@
 
 //! Admission and firmware start to READY.
 //!
-//! Admission (no firmware-visible writes): machine check (the configuration's machine
-//! compatible: the SoC on T6030, the J516C on T6031), the PMP supplier on a SoC with
+//! Admission (no firmware-visible writes): SoC compatibility, the PMP supplier on a SoC with
 //! the PMP AGX vote (`apple_pmp_j514s_gpu_prepare`, may return EPROBE_DEFER), the GPU regions and
 //! segments ([`super::adt`]: the ADT export, or the GPU device tree node), exact firmware TEXT
 //! identity ([`super::identity`]), MMIO windows, runtime-PM hold of the GFX domain.
@@ -500,8 +499,7 @@ pub(crate) fn admit(
 ) -> Result<Admitted> {
     let dev = pdev.as_ref();
     let pmp = cfg.platform == hw::Platform::AdtWithPmp;
-    // The SoC (T6031: the board its reference words belong to). The firmware identity below
-    // is what admits a build; no board list is involved on T6030.
+    // Select the SoC here. Any restriction on a measured build belongs to firmware admission.
     if !glue::machine(cfg.machine) {
         dev_err!(dev, "G15: not a {} machine\n", cfg.name);
         return Err(ENODEV);
@@ -534,6 +532,9 @@ pub(crate) fn admit(
     identity::firmware(dev, &adt, cfg.firmware)
         .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
     dev_info!(dev, "M3: firmware identity accepted\n");
+    if cfg.chip_id == 0x6034 {
+        dev_warn!(dev, "T6034 uses the J516C power reference pending qualification\n");
+    }
     if cfg.board == hw::Board::None {
         dev_err!(
             dev,
@@ -682,6 +683,10 @@ pub(crate) fn start(
             id.version,
             id.counts
         );
+        return Err(eproto());
+    }
+    if cfg.chip_id == 0x6034 && !hw::t6034::valid_core_count(id.cores) {
+        dev_err!(d, "unexpected T6034 GPU core count {}\n", id.cores.count_ones());
         return Err(eproto());
     }
     // Binning: any non-empty enabled set in each cluster, nothing above the core slots.
