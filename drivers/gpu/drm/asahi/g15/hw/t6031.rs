@@ -223,6 +223,24 @@ pub(crate) const CONFIG: Config = Config {
                 0x9d, 0x6b, 0xcd, 0xa0, 0x26, 0xcf,
             ],
         },
+        // Two J516Cs (iBoot2 iBoot-10151.140.19.700.2, OS firmware 14.7; iBoot1 mBoot-20457.1.29
+        // and mBoot-20457.41.3) load this TEXT. On the second, 10 boots, glxinfo on the M3 Max
+        // renderer and a GLES compute job with no mismatches, no GPU faults (#289). One J514C (OS
+        // firmware 14.7, system firmware 26.6.2) loads it too: 3 boots with the GPU up, OpenGL 4.6
+        // accelerated, idle only.
+        FirmwareBuild {
+            name: "T6031 stub firmware, TEXT 125f0497 (seen with iBoot-10151.140.19.700.2), measured on J516C and J514C",
+            machine: None,
+            text_size: 0x64000,
+            data_size: 0x140000,
+            marker: 0x5cf28,
+            boot_filled: &[],
+            text_sha256: [
+                0x12, 0x5f, 0x04, 0x97, 0xc7, 0x90, 0x4f, 0xde, 0x87, 0xb0, 0x5a, 0x92, 0x64,
+                0xa8, 0x8c, 0xf0, 0x3b, 0xdb, 0x35, 0x72, 0xa1, 0x71, 0x5c, 0xec, 0x91, 0xbd,
+                0x0f, 0x9b, 0x78, 0x24, 0x55, 0x44,
+            ],
+        },
         FirmwareBuild {
             name: "macOS 14.x G15C b000 firmware (RTKit-2419.140.12, boot-filled normalized)",
             machine: None,
