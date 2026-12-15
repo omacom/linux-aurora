@@ -1103,6 +1103,41 @@
 
 	soc_events: event-log@28e080000 {
 		compatible = "apple,t6002-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <19>;
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x5c0a0>,
+			<0 0 0x6a000>,
+			<1 1 0x70080>,
+			<2 2 0x60048>,
+			<3 3 0x3ff0>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0x3ff0>,
+			<9 9 0xff0>,
+			<10 10 0xff0>,
+			<11 11 0xff0>,
+			<12 12 0xff0>,
+			<13 13 0xff0>,
+			<14 14 0xff0>,
+			<15 15 0xff0>,
+			<16 16 0xff0>,
+			<17 17 0xff0>,
+			<18 18 0x7c000>,
+			<19 19 0x35400>,
+			<19 19 0x68000>,
+			<20 20 0x2c000>,
+			<20 20 0x48000>,
+			<21 21 0x3003c>,
+			<21 21 0x5c234>,
+			<22 22 0xff0>,
+			<23 23 0xff0>,
+			<24 24 0x1800>,
+			<25 25 0x1800>,
+			<26 26 0x1e8c>,
+			<27 27 0x1e8c>;
 		reg = <0x2 0x8e080000 0x0 0x80000>,
 		      <0x2 0x8e580000 0x0 0x80000>,
 		      <0x2 0x8e680000 0x0 0x74000>,
@@ -1423,6 +1458,39 @@
 
 	soc_events_die1: event-log@28e080000 {
 		compatible = "apple,t6002-event-log", "apple,soc-event-log";
+		/* The PMGR clock-mux block's source: its first access after a wake latches it. */
+		apple,wake-latched-sources = <19>;
+		/* ADT /arm-io/event-log-handler die-1 event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x5c0a0>,
+			<0 0 0x6a000>,
+			<1 1 0x70080>,
+			<2 2 0x60048>,
+			<3 3 0x3ff0>,
+			<4 4 0x3ff0>,
+			<5 5 0x3ff0>,
+			<6 6 0x3ff0>,
+			<7 7 0x3ff0>,
+			<8 8 0x3ff0>,
+			<9 9 0xff0>,
+			<10 10 0xff0>,
+			<11 11 0xff0>,
+			<12 12 0xff0>,
+			<13 13 0xff0>,
+			<14 14 0xff0>,
+			<15 15 0xff0>,
+			<16 16 0xff0>,
+			<17 17 0xff0>,
+			<18 18 0x7c000>,
+			<19 19 0x35400>,
+			<19 19 0x68000>,
+			<20 20 0x2c000>,
+			<20 20 0x48000>,
+			<21 21 0x3003c>,
+			<21 21 0x5c234>,
+			<22 22 0xff0>,
+			<23 23 0xff0>,
+			<24 24 0x1800>,
+			<25 25 0x1800>;
 		reg = <0x2 0x8e080000 0x0 0x80000>,
 		      <0x2 0x8e580000 0x0 0x80000>,
 		      <0x2 0x8e680000 0x0 0x74000>,
