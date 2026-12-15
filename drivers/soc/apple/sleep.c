@@ -12895,7 +12895,7 @@ static const struct apple_sleep_soc t6001_sleep_soc = {
 };
 
 /*
- * J314c's two E and eight P cores. Aff2 distinguishes E from P, so
+ * T6001's two E and eight P cores. Aff2 distinguishes E from P, so
  * selecting it as the cluster would alias P1 to P0. Check both the DT
  * inventory and Linux's possible targets without assuming logical order.
  */
@@ -12974,7 +12974,7 @@ static bool j314c_sleep_endpoint(struct device_node *np, const char *prop,
 }
 
 /*
- * J314c 13.5 inventory only. These are ANS windows, not the similarly
+ * T6001 13.5 inventory only. These are ANS windows, not the similarly
  * named PCIe host resources. Never map, retain or replay a DT recipe here.
  */
 static bool j314c_ans_table(struct device_node *np, const char *prop,
@@ -13073,18 +13073,17 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	struct device *dev = s->dev;
 	struct device_node *np = dev->of_node;
 	bool t6001 = of_machine_is_compatible("apple,t6001");
-	bool j314c = of_machine_is_compatible("apple,j314c");
 	const int windows = 27;
 	struct resource res;
 	const char *name;
 	int i, ret;
 
-	if (s->soc != &t6001_sleep_soc && !t6001 && !j314c)
+	if (s->soc != &t6001_sleep_soc && !t6001)
 		return 0;
-	if (!t6001 || !j314c || s->soc != &t6001_sleep_soc ||
+	if (!t6001 || s->soc != &t6001_sleep_soc ||
 	    of_property_count_strings(np, "compatible") != 1 ||
 	    !of_device_is_compatible(np, "apple,t6001-sleep"))
-		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller or board mismatch\n");
+		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller mismatch\n");
 	/* Two address cells and two size cells on this bus. Reject partial tuples. */
 	if (of_property_count_u32_elems(np, "reg") != 4 * windows ||
 	    of_property_count_strings(np, "reg-names") != windows)
@@ -13100,18 +13099,18 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	if (!j314c_sleep_endpoint(np, "apple,display-coprocessors", "apple,t6000-dcp",
 				  0x38bc00000ULL) ||
 	    !j314c_sleep_endpoint(np, "apple,pinctrl", "apple,t6000-pinctrl", 0x39b028000ULL))
-		return dev_err_probe(dev, -EINVAL, "invalid J314c display or pin controller\n");
+		return dev_err_probe(dev, -EINVAL, "invalid T6001 display or pin controller\n");
 	if (!j314c_sleep_set(np, "apple,wake-enable", wake, ARRAY_SIZE(wake)) ||
 	    !j314c_sleep_set(np, "apple,pinctrl-skip-pins", skip, ARRAY_SIZE(skip)))
-		return dev_err_probe(dev, -EINVAL, "invalid J314c wake or pin inventory\n");
+		return dev_err_probe(dev, -EINVAL, "invalid T6001 wake or pin inventory\n");
 
 	ret = j314c_cpu_inventory(s);
 	if (ret)
-		return dev_err_probe(dev, ret, "invalid J314c CPU inventory\n");
+		return dev_err_probe(dev, ret, "invalid T6001 CPU inventory\n");
 
 	ret = j314c_ans_inventory();
 	if (ret)
-		return dev_err_probe(dev, ret, "invalid J314c ANS wake resources\n");
+		return dev_err_probe(dev, ret, "invalid T6001 ANS wake resources\n");
 
 	/* Validate the profile before consulting any opt-in. */
 	return apple_sleep_profile_check(s);

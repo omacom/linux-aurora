@@ -11,6 +11,7 @@
 
 #include "t6001.dtsi"
 #include "t600x-j314-j316.dtsi"
+#include "t6000-j314-j316-sleep.dtsi"
 
 / {
 	compatible = "apple,j316c", "apple,t6001", "apple,arm-platform";
