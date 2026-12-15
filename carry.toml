@@ -92,3 +92,33 @@ pr = "aurora-silicon/linux#5856"
 commit = "a238a6b130473380259abbd52b62b8c5d470459e"
 commits = ["a238a6b130473380259abbd52b62b8c5d470459e"]
 why = "T6030 (M3 Pro, J514s/J516s): attach DP-only HDMI PHY atcphy3 to ps_atc3_usb and guard legacy DTBs so runtime-suspending atcphy3_xbar (130304c000.mux) does not power-gate ps_atc3_usb under atcphy3 core MMIO (0x1303007000) and hang boot"
+
+[[carry]]
+pr = "aurora-silicon/linux#5721"
+commit = "4ff4c0b035a80a2908d15a679b96f95f4581a43b"
+commits = ["6693d3ab9fea6b85963e5df2028dcf149ffef53a", "4ff4c0b035a80a2908d15a679b96f95f4581a43b"]
+why = "External HDMI 2.0 HDR (all Apple Silicon Macs): fall back to 12-bit YCbCr 4:2:2 (YCBCR422 / YCBCR422_HDMI) for PQ HDR when no <= max_bpc mode exists and Wayland compositors cap max_bpc at 10 (or 11), keeping SDR, HLG, DisplayPort 4:2:2, and max_bpc < 10 strictly capped"
+note = "applies cleanly onto carry/aurora-7.3.0-14 (508e6329d3); retires automatically on the intake sync that includes #5721's merge"
+
+[[carry]]
+pr = "aurora-silicon/linux#5675"
+commit = "cc7cc45effeda4d7275a6a17a7f232e06cc72a13"
+commits = ["cc7cc45effeda4d7275a6a17a7f232e06cc72a13"]
+why = "Apple Silicon XDR MacBook Pros: clear inherited layer-0 color curve when activating internal panel EDR (merged upstream as d3556978df; prerequisite for #5748 and #5938)"
+note = "applies cleanly onto carry/aurora-7.3.0-14 (508e6329d3); retires automatically on the intake sync past d3556978df"
+
+[[carry]]
+pr = "aurora-silicon/linux#5748"
+commit = "20f21044bae85b33b704b83bbefee9edd25e43f3"
+commits = ["26c2b3e77563708edbc98693772350351d10778c", "318ab8f8b134a271aa451f12fa58d17f8f37417c", "20f21044bae85b33b704b83bbefee9edd25e43f3"]
+deps = ["aurora-silicon/linux#5675"]
+why = "M1 Pro / M1 Max / M2 Pro / M2 Max XDR MacBook Pros (DCP firmware 13.5): enable internal panel EDR (PQ + BT.2020) via binary64 swap EDR fields and inline non-blocking ColorManager block 0x33/0x32 sync with SDR restore (merged upstream as e50f645f03)"
+note = "applies cleanly onto carry/aurora-7.3.0-14 (508e6329d3) + #5675; retires automatically on the intake sync past e50f645f03"
+
+[[carry]]
+pr = "aurora-silicon/linux#5938"
+commit = "72f17ff698164755b4f8f2426263cfd38e923407"
+commits = ["7c72cfbc41ec06f7734ae5a259b9dcca98ec9ac7", "72f17ff698164755b4f8f2426263cfd38e923407"]
+deps = ["aurora-silicon/linux#5675", "aurora-silicon/linux#5748"]
+why = "M3 Pro / M3 Max XDR MacBook Pros (DCP firmware 14.7): enable internal panel EDR and lift EDR brightness limit on retarget (merged upstream as 48530170be)"
+note = "applies cleanly onto carry/aurora-7.3.0-14 (508e6329d3) + #5675 + #5748; retires automatically on the intake sync past 48530170be"
