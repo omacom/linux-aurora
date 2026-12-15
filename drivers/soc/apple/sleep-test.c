@@ -3,6 +3,7 @@
  * Included by sleep.c: each matched SoC's data. A word a list names but the SoC's full list
  * lacks is skipped silently at the wake, and a duplicate splits its books.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 /* Qualified, commit-gated and explicitly unavailable inventory-only profiles. */
@@ -2044,6 +2045,164 @@ static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, true, 0, false, true));
 }
 
+struct apple_sleep_engine_reset_test_ctx {
+	u32 *regs;
+	unsigned int nregs;
+	unsigned int polls;
+	unsigned int fail_poll;
+	struct {
+		unsigned int idx;
+		u32 written;
+		u32 actual;
+	} log[16];
+};
+
+static int apple_sleep_test_engine_reset_wait(void __iomem *reg, u32 actual)
+{
+	struct apple_sleep_engine_reset_test_ctx *ctx = kunit_get_current_test()->priv;
+	unsigned int idx = (u32 __force *)reg - ctx->regs;
+	u32 val = ctx->regs[idx];
+
+	if (ctx->polls < ARRAY_SIZE(ctx->log)) {
+		ctx->log[ctx->polls].idx = idx;
+		ctx->log[ctx->polls].written = val;
+		ctx->log[ctx->polls].actual = actual;
+	}
+	ctx->polls++;
+	if (ctx->polls == ctx->fail_poll)
+		return -ETIMEDOUT;
+
+	/* Simulate hardware settling PS_ACTUAL to the requested state. */
+	ctx->regs[idx] = (val & ~(PS_ACTUAL | PS_BUSY)) | FIELD_PREP(PS_ACTUAL, actual);
+	return 0;
+}
+
+static void apple_sleep_test_engine_reset_power(struct kunit *test)
+{
+	struct apple_sleep_engine_reset_test_ctx ctx = {};
+	struct device *dev;
+	void __iomem *ps_regs[3];
+	u32 fake_ps[3], saved[3];
+
+	dev = kunit_device_register(test, "apple-sleep-engine-reset-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	ps_regs[0] = (void __iomem __force *)&fake_ps[0];
+	ps_regs[1] = (void __iomem __force *)&fake_ps[1];
+	ps_regs[2] = (void __iomem __force *)&fake_ps[2];
+	ctx.regs = fake_ps;
+	ctx.nregs = ARRAY_SIZE(fake_ps);
+	test->priv = &ctx;
+
+	kunit_activate_static_stub(test, sleep_engine_reset_wait,
+				   apple_sleep_test_engine_reset_wait);
+
+	/*
+	 * 1. Single auto-clock-gated domain (J313 ps_sio_cpu = 0x1400024f):
+	 *    must clear PS_AUTO_ENABLE and reach PS_ACTUAL == 0xf before
+	 *    PS_ENGINE_RESET_4, and keep PS_AUTO_ENABLE clear until
+	 *    sleep_engine_reset_finish() runs.
+	 */
+	fake_ps[0] = 0x1400024f;
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 1), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].written, 0x0400000fU);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].actual, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].written, (u32)PS_ENGINE_RESET_0);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].actual, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[3].written, (u32)PS_TARGET);
+	KUNIT_EXPECT_EQ(test, ctx.log[3].actual, 0xfU);
+	KUNIT_EXPECT_FALSE(test, fake_ps[0] & PS_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(PS_ACTUAL, fake_ps[0]), 0xfU);
+
+	sleep_engine_reset_finish(ps_regs, saved, 1);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x1400000fU);
+
+	/*
+	 * 2. Multi-domain leaf-to-root order: pre-ungate walks parents first
+	 *    and skips manual active domains, reset walks children first,
+	 *    raise and finish walk parents first.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 0;
+	fake_ps[0] = 0x000002ff;	/* manual active: skip pre-ungate */
+	fake_ps[1] = 0x1f0002ff;	/* auto active: must clear auto-PM */
+	fake_ps[2] = 0x1400024f;	/* auto clock-gated: must ungate */
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 11U);
+	/* Pre-ungate: idx 2 then idx 1 (idx 0 skipped). */
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].actual, 0xfU);
+	/* Reset: idx 0, 1, 2. */
+	KUNIT_EXPECT_EQ(test, ctx.log[2].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[2].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[4].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[4].written, (u32)PS_ENGINE_RESET_4);
+	KUNIT_EXPECT_EQ(test, ctx.log[6].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[6].written, (u32)PS_ENGINE_RESET_4);
+	/* Raise: idx 2, 1, 0 with PS_AUTO_ENABLE still clear. */
+	KUNIT_EXPECT_EQ(test, ctx.log[8].idx, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.log[9].idx, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.log[10].idx, 0U);
+	KUNIT_EXPECT_FALSE(test, fake_ps[1] & PS_AUTO_ENABLE);
+	KUNIT_EXPECT_FALSE(test, fake_ps[2] & PS_AUTO_ENABLE);
+
+	sleep_engine_reset_finish(ps_regs, saved, 3);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x1f00000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+
+	/*
+	 * 3. Pre-ungate timeout on root (poll 1) rolls back only root and
+	 *    leaves untouched children (and their PS_FLAGS) intact.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 1;
+	fake_ps[0] = 0x000002ff;
+	fake_ps[1] = 0x1f0002ff;
+	fake_ps[2] = 0x1400024f;
+	KUNIT_EXPECT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x1f0002ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x000002ffU);
+
+	/*
+	 * 4. Sparse touched_mask rollback: pre-ungate touches idx 2 and idx 0
+	 *    (skipping manual idx 1); reset-4 timeout on idx 0 (poll 3) rolls
+	 *    back idx 2 and idx 0 without touching idx 1.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 3;
+	fake_ps[0] = 0x1400024f;
+	fake_ps[1] = 0x000002ff;
+	fake_ps[2] = 0x1400024f;
+	KUNIT_EXPECT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 3), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, fake_ps[2], 0x1400000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[1], 0x000002ffU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x1400000fU);
+
+	/*
+	 * 5. Domain with PS_BUSY set at PS_ACTUAL == 0xf must not skip
+	 *    pre-ungate settling before PS_ENGINE_RESET_4.
+	 */
+	ctx.polls = 0;
+	ctx.fail_poll = 0;
+	fake_ps[0] = 0x00000aff;
+	KUNIT_ASSERT_EQ(test, sleep_engine_reset_power(dev, ps_regs, saved, 1), 0);
+	KUNIT_ASSERT_EQ(test, ctx.polls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].idx, 0U);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].written, 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, ctx.log[0].actual, 0xfU);
+	KUNIT_EXPECT_EQ(test, ctx.log[1].written, (u32)PS_ENGINE_RESET_4);
+	sleep_engine_reset_finish(ps_regs, saved, 1);
+	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -2052,6 +2211,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
+	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
