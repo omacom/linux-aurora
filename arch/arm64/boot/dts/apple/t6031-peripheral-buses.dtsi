@@ -209,7 +209,8 @@
 		#reset-cells = <0>;
 		orientation-switch;
 		mode-switch;
-		power-domains = <&ps_atc3_common>;
+		apple,idle-power-off;
+		power-domains = <&ps_atc3_usb>;
 		status = "disabled";
 	};
 
