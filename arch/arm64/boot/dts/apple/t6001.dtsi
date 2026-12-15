@@ -103,6 +103,16 @@
 	compatible = "apple,agx-t6001", "apple,agx-g13c", "apple,agx-g13s";
 };
 
+/*
+ * The external DCPs' firmware runs through s2idle and a sleep given up, and the DCP puts
+ * itself on the wakeup path for it. With APPLE_USE_PMP this entry is dcpext1's power domain:
+ * keep it, and the dispext1 power states under it, on then. dispext0's and disp0's entries
+ * have that from apple,always-on.
+ */
+&pmp_report_dispext1 {
+	apple,sleep-wakeup-path;
+};
+
 #ifndef APPLE_T6000_SUBSET
 /*
  * The Max memory controllers and South PMGR. Do not fall back to the
