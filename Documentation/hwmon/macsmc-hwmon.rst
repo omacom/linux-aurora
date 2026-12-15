@@ -37,6 +37,13 @@ The driver leaves fan policy to the SMC until userspace writes a nonzero
 shutdown and removal release only fans taken over by such a request; resume
 does not reapply it. A new target write is required after resume.
 
+Some firmware keeps its fans in a system mode of its own. With an unlock key
+the driver uses that key. Without one it asks for manual mode directly, once,
+and writes the target only after it has read manual mode back. fanX_target then
+fails with -EIO if the SMC refuses, and with -ETIMEDOUT if an accepted request
+shows no effect within three seconds; the driver then hands the fan back.
+Kernel thermal policies do not ask such firmware and get -EOPNOTSUPP.
+
 A userspace target is a lease. It lapses ``fan_lease_s`` seconds (module
 parameter, 10 to 3600, default 120) after the last nonzero write, and the fan
 goes back to the SMC, so a fan tool that exits or crashes cannot leave a fan

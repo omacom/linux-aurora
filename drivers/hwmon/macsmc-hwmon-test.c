@@ -739,8 +739,10 @@ static struct kunit_suite macsmc_hwmon_test_suite = {
  * Manual fan control against a model of the SMC fan keys. In "locked" firmware
  * the fans start in system mode (3) and refuse manual mode until Ftst is 1;
  * Ftst back to 0 returns them to system mode. "Legacy" firmware takes the mode
- * write directly. The model needs the SMC read/write stubs of
- * CONFIG_MFD_MACSMC_KUNIT_TEST.
+ * write directly. "Direct" firmware has no Ftst: in system mode it accepts a
+ * manual request, which shows after manual_settle mode reads (INT_MAX: never),
+ * and refuses AUTO; AUTO in manual mode leads back to system mode. The model
+ * needs the SMC read/write stubs of CONFIG_MFD_MACSMC_KUNIT_TEST.
  */
 #define FAN_TEST_F1350	0x44a8c000	/* 1350.0f */
 #define FAN_TEST_F2500	0x451c4000	/* 2500.0f */
@@ -768,6 +770,7 @@ struct macsmc_fan_test {
 	int fbad_reads;
 	int writes;
 	smc_key delay_key;
+	int delay_ret;
 	unsigned int busy_writes;
 	int ftst_writes;
 	int refused;
@@ -775,6 +778,9 @@ struct macsmc_fan_test {
 	int manual_busy[2];
 	int auto_settle[2];
 	bool auto_settling[2];
+	bool direct;
+	int manual_settle[2];
+	bool manual_settling[2];
 	int target_writes;
 	smc_key fail_key;
 	smc_key fail_read_key;
@@ -835,6 +841,11 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 				t->mode[i] = MACSMC_FAN_MODE_AUTO;
 			}
 		}
+		if (t->manual_settling[i] && t->manual_settle[i] < INT_MAX &&
+		    --t->manual_settle[i] <= 0) {
+			t->manual_settling[i] = false;
+			t->mode[i] = MACSMC_FAN_MODE_MANUAL;
+		}
 		value = t->mode[i];
 		break;
 	case __SMC_KEY('F', 0, 'M', 'n'):
@@ -886,6 +897,17 @@ static int fan_test_write(struct apple_smc *smc, smc_key key, const void *buf, s
 
 	switch (key & 0xff00ffff) {
 	case __SMC_KEY('F', 0, 'M', 'd'):
+		if (t->direct && value == MACSMC_FAN_MODE_MANUAL) {
+			if (t->manual_settle[i] > 0)
+				t->manual_settling[i] = true;
+			else
+				t->mode[i] = value;
+			return size;
+		}
+		if (t->direct && t->mode[i] == MACSMC_FAN_MODE_MANUAL) {
+			t->mode[i] = MACSMC_FAN_MODE_SYSTEM;
+			return size;
+		}
 		if (!t->legacy && t->mode[i] == MACSMC_FAN_MODE_SYSTEM) {
 			t->refused++;
 			return -EIO;
@@ -1050,16 +1072,188 @@ static void macsmc_fan_test_two_fans(struct kunit *test)
 	fan_test_released(test, t);
 }
 
-/* System mode without an unlock key: fail without attempting a mode write. */
+static void fan_test_run_retry(struct macsmc_fan_test *t);
+static void fan_test_post(struct kunit *test, smc_key key);
+static void fan_test_guard(struct macsmc_fan_test *t);
+
+/* No unlock key, and the SMC refuses manual mode: asked once, undone, watched. */
 static void macsmc_fan_test_no_unlock_key(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	t->hwmon.fan.unlock_key = 0;
+
+	/* A kernel policy does not ask at all. */
+	for (int i = 0; i < 2; i++)
+		t->fans[i].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 1000, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EIO);
+	/* Only the request: a fan still in system mode is released without AUTO. */
+	KUNIT_EXPECT_EQ(test, t->refused, 1);
+	KUNIT_EXPECT_EQ(test, t->writes, 1);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 0);
+	fan_test_released(test, t);
+	t->fans[0].late_until = jiffies - 1;
+	fan_test_run_retry(t);
+	KUNIT_EXPECT_EQ(test, t->writes, 1);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
+/* Firmware without Ftst that takes a manual request in system mode. */
+static struct macsmc_fan_test *fan_test_direct(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 
 	t->hwmon.fan.unlock_key = 0;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, t->writes, 0);
-	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_SYSTEM);
-	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 0);
+	t->direct = true;
+	return t;
+}
+
+/* The mode follows the request late: no target before it does (the model checks). */
+static void macsmc_fan_test_direct(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+	int reads;
+
+	t->manual_settle[0] = 4;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F2500);
+	KUNIT_EXPECT_EQ(test, t->mode[1], MACSMC_FAN_MODE_SYSTEM);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].late);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
+
+	/* The end of a lease reads the mode back too. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 3000), 0);
+	t->fans[0].lease_until = jiffies - 1;
+	reads = t->mode_reads;
+	fan_test_run_retry(t);
+	KUNIT_EXPECT_GT(test, t->mode_reads, reads);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	KUNIT_EXPECT_EQ(test, t->refused, 0);
+	KUNIT_EXPECT_EQ(test, t->ftst_writes, 0);
+}
+
+/* The guard takes both fans from system mode, and gives both back. */
+static void macsmc_fan_test_direct_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+
+	fan_test_guard(t);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[0] = FAN_TEST_T95;
+	fan_test_run_retry(t);
+	for (int i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, t->mode[i], MACSMC_FAN_MODE_MANUAL);
+		KUNIT_EXPECT_EQ(test, t->target[i], FAN_TEST_F5777);
+	}
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_run_retry(t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	fan_test_released(test, t);
+}
+
+/* An accepted request without effect gets no target; a late effect is undone. */
+static void macsmc_fan_test_direct_late(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	t->manual_settle[0] = INT_MAX;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ETIMEDOUT);
+	fan_test_released(test, t);
+
+	/* The watch keeps looking, and leaves the fan alone meanwhile. */
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	fan_test_run_retry(t);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	fan_test_released(test, t);
+	t->mode[0] = MACSMC_FAN_MODE_MANUAL;
+	fan_test_run_retry(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->fans[0].late);
+
+	/* After the watch has given up, writing 0 and suspend still look. */
+	for (int i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ETIMEDOUT);
+		t->fans[0].late_until = jiffies - 1;
+		fan_test_run_retry(t);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+		t->mode[0] = MACSMC_FAN_MODE_MANUAL;
+		KUNIT_EXPECT_EQ(test, i ? macsmc_hwmon_suspend(&dev) :
+				macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+		fan_test_released(test, t);
+	}
+	KUNIT_EXPECT_EQ(test, t->target_writes, 0);
+}
+
+/* The reply to the manual request is lost, although it applied. */
+static void macsmc_fan_test_direct_posted(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+
+	fan_test_post(test, t->fans[0].mode.macsmc_key);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].release_pending);
+	fan_test_run_retry(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 0);
+}
+
+/* A mismatched reply reads as -EIO, like a refusal, but the request applied. */
+static void macsmc_fan_test_direct_mismatch(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+
+	fan_test_post(test, t->fans[0].mode.macsmc_key);
+	t->delay_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EIO);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].release_pending);
+	fan_test_run_retry(t);
+	fan_test_released(test, t);
+
+	/* The same, but manual mode shows only after the fan was handed back. */
+	t->manual_settle[0] = 3;
+	t->delay_key = t->fans[0].mode.macsmc_key;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EIO);
+	fan_test_released(test, t);
+	for (int i = 0; i < 2; i++)
+		fan_test_run_retry(t);
+	KUNIT_EXPECT_FALSE(test, t->manual_settling[0]);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->target_writes, 0);
+}
+
+/* Firmware back in system mode refuses AUTO: released, and no suspend veto. */
+static void macsmc_fan_test_direct_auto_refused(struct kunit *test)
+{
+	struct macsmc_fan_test *t = fan_test_direct(test);
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->mode[0] = MACSMC_FAN_MODE_SYSTEM;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_suspend(&dev), 0);
+	KUNIT_EXPECT_EQ(test, t->refused, 0);
+	fan_test_released(test, t);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_resume(&dev), 0);
+
+	/* A refusal in manual mode is an error, and the fan stays ours. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->fail_key = t->fans[0].mode.macsmc_key;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_suspend(&dev), -EIO);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].release_pending);
+	t->fail_key = 0;
+	fan_test_run_retry(t);
+	fan_test_released(test, t);
 }
 
 /* A fan without apple,fan-manual-control refuses a target, with no SMC write. */
@@ -1069,6 +1263,13 @@ static void macsmc_fan_test_not_manual(struct kunit *test)
 
 	t->fans[0].manual_control = false;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+
+	/* Nor does the guard's path ask for it directly without an unlock key. */
+	fan_test_direct(test);
+	scoped_guard(mutex, &t->hwmon.fan.lock)
+		KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_manual(&t->hwmon, &t->fans[0], true),
+				-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
 	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_SYSTEM);
 	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 0);
@@ -1445,8 +1646,6 @@ static void fan_test_guard(struct macsmc_fan_test *t)
 	t->temps[1].guard = true;
 }
 
-static void fan_test_run_retry(struct macsmc_fan_test *t);
-
 /* Apply a write before losing its reply. Refuse cleanup until RX catches up. */
 static int fan_test_post_write(struct apple_smc *smc, smc_key key, const void *buf, size_t size)
 {
@@ -1462,7 +1661,7 @@ static int fan_test_post_write(struct apple_smc *smc, smc_key key, const void *b
 		return ret;
 	t->delay_key = 0;
 	t->busy_writes = 1;
-	return -ETIMEDOUT;
+	return t->delay_ret;
 }
 
 static void fan_test_post(struct kunit *test, smc_key key)
@@ -1470,6 +1669,7 @@ static void fan_test_post(struct kunit *test, smc_key key)
 	struct macsmc_fan_test *t = test->priv;
 
 	t->delay_key = key;
+	t->delay_ret = -ETIMEDOUT;
 	kunit_activate_static_stub(test, apple_smc_write, fan_test_post_write);
 }
 
@@ -2496,6 +2696,12 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_target_write_fails),
 	KUNIT_CASE(macsmc_fan_test_two_fans),
 	KUNIT_CASE(macsmc_fan_test_no_unlock_key),
+	KUNIT_CASE(macsmc_fan_test_direct),
+	KUNIT_CASE(macsmc_fan_test_direct_guard),
+	KUNIT_CASE_SLOW(macsmc_fan_test_direct_late),
+	KUNIT_CASE(macsmc_fan_test_direct_posted),
+	KUNIT_CASE(macsmc_fan_test_direct_mismatch),
+	KUNIT_CASE(macsmc_fan_test_direct_auto_refused),
 	KUNIT_CASE(macsmc_fan_test_not_manual),
 	KUNIT_CASE(macsmc_fan_test_legacy),
 	KUNIT_CASE(macsmc_fan_test_legacy_write_only),

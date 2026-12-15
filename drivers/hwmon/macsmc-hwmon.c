@@ -128,6 +128,11 @@ struct macsmc_hwmon_fan {
 	unsigned long lease_until;
 	/* Held at its maximum by the fan guard until it is cool again. */
 	bool guard_held;
+	/* Asked for manual mode in system mode: no relock verifies its release. */
+	bool direct;
+	/* Such a request has not shown manual mode yet; the watch looks until then. */
+	bool late;
+	unsigned long late_until;
 };
 
 struct macsmc_hwmon_sensors {
@@ -139,13 +144,17 @@ struct macsmc_hwmon_sensors {
 /* Fan mode key values */
 #define MACSMC_FAN_MODE_AUTO	0
 #define MACSMC_FAN_MODE_MANUAL	1
-/* The firmware's own fan policy; it refuses a manual mode request. */
+/* The firmware's own fan policy; with an unlock key it refuses manual mode. */
 #define MACSMC_FAN_MODE_SYSTEM	3
 
 /* How long the firmware gets to leave or re-enter its system mode */
 #define MACSMC_FAN_MODE_TIMEOUT_MS	10000
 /* How long an individual fan gets to leave manual mode after AUTO */
 #define MACSMC_FAN_AUTO_SETTLE_MS	3000
+/* How long it gets to leave system mode after a manual request without an unlock */
+#define MACSMC_FAN_MANUAL_SETTLE_MS	3000
+/* How long the watch looks for such a request that took effect after that */
+#define MACSMC_FAN_LATE_MS		60000
 #define MACSMC_FAN_MODE_POLL_MS		100
 
 #define MACSMC_DIE_MIN_MC		-40000
@@ -485,7 +494,11 @@ static int macsmc_hwmon_read_fan(struct macsmc_hwmon *hwmon, u32 attr, int chan,
 static int macsmc_hwmon_fan_read_mode(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan, u8 *mode)
 {
-	return apple_smc_read_u8(hwmon->smc, fan->mode.macsmc_key, mode);
+	int ret = apple_smc_read_u8(hwmon->smc, fan->mode.macsmc_key, mode);
+
+	if (!ret && *mode == MACSMC_FAN_MODE_MANUAL)
+		fan->late = false;
+	return ret;
 }
 
 static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
@@ -590,11 +603,24 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 				     struct macsmc_hwmon_fan *fan)
 {
 	unsigned long timeout;
+	int refused;
 	u8 mode;
 	int ret;
 
-	if (!fan->manual)
-		return 0;
+	if (!fan->manual) {
+		if (!fan->late)
+			return 0;
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+		if (!ret && mode != MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		/* The manual request took effect after all, or may have. */
+		fan->manual = true;
+		hwmon->fan.manual++;
+	}
+
+	/* No relock verifies this fan's mode later: do it below. */
+	if (fan->direct)
+		macsmc_hwmon_fan_pending(fan);
 
 	/*
 	 * Firmware can return a manual fan to SYSTEM on its own. Writing AUTO
@@ -614,8 +640,10 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 	/* A lost reply means neither manual mode nor a guard hold is certain. */
 	if (ret == -ETIMEDOUT)
 		macsmc_hwmon_fan_pending(fan);
-	if (ret < 0)
+	/* Firmware already back in system mode may refuse AUTO: look at the mode. */
+	if (ret < 0 && (ret == -ETIMEDOUT || !fan->direct))
 		return ret;
+	refused = min(ret, 0);
 
 	/* A sibling may still need the unlock. Verify this fan separately. */
 	if (fan->release_pending && (fan->mode.info.flags & APPLE_SMC_READABLE)) {
@@ -627,6 +655,8 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 				return ret;
 			if (mode == MACSMC_FAN_MODE_AUTO || mode == MACSMC_FAN_MODE_SYSTEM)
 				break;
+			if (refused)
+				return refused;
 			if (time_after(jiffies, timeout))
 				return -EBUSY;
 			msleep(MACSMC_FAN_MODE_POLL_MS);
@@ -653,12 +683,52 @@ static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
 }
 
 /*
- * Put a fan in manual mode. Firmware in system mode refuses that until the
- * unlock key is set; it then leaves system mode and accepts the request.
+ * Ask a fan in system mode for manual mode on an SMC without an unlock key. The
+ * mode can follow the accepted request with a delay, so manual mode counts only
+ * once it is read back. On any error the fan is ours and the caller must undo
+ * the request; the watch keeps looking for a late effect.
+ * Called with the fan lock held.
+ */
+static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
+					  struct macsmc_hwmon_fan *fan)
+{
+	unsigned long timeout;
+	u8 mode;
+	int ret;
+
+	/* -EIO is a refusal or a mismatched reply to a request that applied. */
+	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_MANUAL);
+	fan->manual = true;
+	hwmon->fan.manual++;
+	fan->direct = true;
+	fan->late = true;
+
+	timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_MANUAL_SETTLE_MS);
+	while (ret >= 0) {
+		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+		if (ret)
+			break;
+		if (mode == MACSMC_FAN_MODE_MANUAL)
+			return 0;
+		if (time_after(jiffies, timeout))
+			ret = -ETIMEDOUT;
+		else
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+	}
+
+	fan->late_until = jiffies + msecs_to_jiffies(MACSMC_FAN_LATE_MS);
+	macsmc_hwmon_fans_retry(hwmon);
+	return ret;
+}
+
+/*
+ * Put a fan in manual mode. Firmware with an unlock key refuses that in system
+ * mode until the key is set; it then leaves system mode and accepts the request.
+ * Firmware without one is asked directly, if @direct allows it.
  * Called with the fan lock held.
  */
 static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
-				   struct macsmc_hwmon_fan *fan)
+				   struct macsmc_hwmon_fan *fan, bool direct)
 {
 	unsigned long timeout;
 	u8 mode;
@@ -695,7 +765,8 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 
 	if (mode == MACSMC_FAN_MODE_SYSTEM) {
 		if (!hwmon->fan.unlock_key)
-			return -EOPNOTSUPP;
+			return direct && fan->manual_control ?
+			       macsmc_hwmon_fan_manual_direct(hwmon, fan) : -EOPNOTSUPP;
 
 		/*
 		 * Always assert the unlock key when the fan reads SYSTEM:
@@ -856,7 +927,7 @@ static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 	if (!ret && fan->release_pending && (fan->mode.info.flags & APPLE_SMC_READABLE))
 		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
 	if (!ret && mode != MACSMC_FAN_MODE_MANUAL)
-		ret = macsmc_hwmon_fan_manual(hwmon, fan);
+		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (ret)
 		return ret;
 	/* The guard takes the fan from userspace or a kernel policy. */
@@ -951,6 +1022,17 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	if (hwmon->fan.stopped)
 		return;
 
+	/* A manual request that takes effect late must not leave a fan behind. */
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		if (fan->manual || !fan->late || time_after(jiffies, fan->late_until))
+			continue;
+		/* If this fails, the fan is ours again and retried like any other. */
+		macsmc_hwmon_fan_set_auto(hwmon, fan);
+		macsmc_hwmon_fans_retry(hwmon);
+	}
+
 	if (hwmon->fan.guard_hot) {
 		unsafe = macsmc_hwmon_guard_hottest(hwmon, &hottest);
 		if (!unsafe && hottest < macsmc_hwmon_guard_release(hwmon))
@@ -1043,7 +1125,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (!ret && (min <= 0 || max < min))
 		ret = -EIO;
 	if (!ret)
-		ret = macsmc_hwmon_fan_manual(hwmon, fan);
+		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (!ret) {
 		/* Userspace takes the fan over from a kernel policy. */
 		fan->kernel = false;
@@ -1128,7 +1210,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		    abs(now - target) < (long)min_step_rpm)
 			continue;
 
-		err = macsmc_hwmon_fan_manual(hwmon, fan);
+		err = macsmc_hwmon_fan_manual(hwmon, fan, false);
 		if (!err) {
 			fan->kernel = true;
 			err = macsmc_hwmon_write_key(hwmon->smc, &fan->set, target);
