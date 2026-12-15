@@ -31,7 +31,7 @@ pr = "aurora-silicon/linux#2148"
 commit = "ebe29d8cafd1c85f53c60b6d286c49dab290cf1e"
 merge = true
 why = "M3 Max GPU and display: J514C, J514M, J516M, J516C"
-note = "rebased onto intake 1ade2939537b (parents: 1ade2939537b + 865a8d15c8d7): reconciles T6031/T6034 display gate onto generic apple_drm_published[] / apple_drm_link_device(), preserves 3-arg identity::firmware(dev, &adt, cfg.firmware) in g15/boot.rs & g15/identity.rs, updates g15-display-order-tests.py and hw.rs sha256 in g15-zero-words-tests.py, and supersedes j516m-t6034-display-handoff + 2/3 of m3-max-14-16-parity"
+note = "rebased onto intake 1ade2939537b (parents: 1ade2939537b + 865a8d15c8d7): reconciles T6031/T6034 display gate onto generic apple_drm_published[] / apple_drm_link_device(), adapts g15/boot.rs to 1ade2939537b 3-arg identity::firmware() (which re-enables g15_accept_text_prefix on T6034 per omacom m3-max-t6034-fw-optin policy), updates g15-display-order-tests.py and hw.rs sha256 in g15-zero-words-tests.py, and supersedes j516m-t6034-display-handoff + 2/3 of m3-max-14-16-parity"
 
 [[carry]]
 pr = "aurora-silicon/linux#2151"
@@ -39,7 +39,7 @@ commit = "5637a4fa1b52135a1fcfa759b6a0e5332df4ee58"
 merge = true
 deps = ["aurora-silicon/linux#2148"]
 why = "M1 Air (J313) backlight, handed-over panel, keyboard"
-note = "rebased onto intake 1ade2939537b + #2148 (parents: c1c497ccdf7c + e13fed4660f1): keeps int dcp_poweron() signature from 1ade2939537b alongside dcp_cycle_handed_over_panel() (#2149 retired as covered in 1ade2939537b)"
+note = "rebased onto intake 1ade2939537b + #2148 (parents: ebe29d8cafd1 + e13fed4660f1): keeps int dcp_poweron() signature from 1ade2939537b alongside dcp_cycle_handed_over_panel() (#2149 retired as moot at 1ade2939537b)"
 
 [[carry]]
 ours = "omacom/linux-aurora#457"
@@ -64,6 +64,14 @@ after = "e382c2ce288b42138399d646773f3bf8de2b6370"
 deps = ["m3-max-14-16-parity"]
 why = "J514M/J516M (T6034): wire BOOT_FILLED_14_G15C_B000 normalized firmware row in g15/hw/t6034.rs (1ade2939537b already honors g15_accept_text_prefix across all G15 profiles) and register both t6034.rs rows in tools/aurora-fwabi/{gpu-image-check.py,ipsw-sweep.json} so fwabi host-tests pass"
 upstream = "extends #2148 t6034.rs firmware pins and fwabi registry; drops when #2148 / upstream T6034 normalized row lands"
+
+[[carry]]
+ours = "t6031-fw-125f0497"
+commit = "f47549d0cf6f915ca9d5289edad3ba0f97b86f0f"
+after = "2cb4f261f0d06317c91255608fefef613e1f861d"
+deps = ["m3-max-t6034-fw-optin"]
+why = "T6031 (M3 Max, J514C/J516C): restore 125f0497 stub GPU firmware row dropped in upstream consolidation (owners on #289 lacking lab unit) and register it in tools/aurora-fwabi/{gpu-image-check.py,ipsw-sweep.json}"
+upstream = "re-adds 125f0497 FirmwareBuild entry from aurora-7.3.0-14 onto 1ade2939537b + t6031.rs with strict fwabi registration; drops once confirmed redundant or landed upstream"
 
 [[carry]]
 ours = "xart-pin-7.3"
