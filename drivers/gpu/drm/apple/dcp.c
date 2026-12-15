@@ -7300,6 +7300,36 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * Set once the boot loader's panel has been power-cycled.  The framebuffer
+ * node outlives the handover, so a later bind must not take it again; a bind
+ * that fails before the cycle leaves it for the retry.
+ */
+static bool dcp_panel_handover_taken;
+
+/*
+ * J313 on DCP 13.5 finds its panel already on from the boot loader
+ * (set_device_enabled 1 -> 1), so the first power-on only sets a mode:
+ * the firmware never powers up its video interface or LTM block and
+ * logs that it could not find the Backlight service.  It then takes
+ * the levels Linux swaps in and reports them back, but the panel stays
+ * at the boot level until a DPMS cycle.  Give it that cycle once, as
+ * dcp_poweroff() runs it for an internal panel.
+ */
+static void dcp_cycle_handed_over_panel(struct apple_dcp *dcp)
+{
+	if (!dcp->panel_cold_poweron)
+		return;
+
+	dcp->panel_cold_poweron = false;
+	dcp_panel_handover_taken = true;
+	dev_info(dcp->dev, "power-cycling the panel handed over by the boot loader\n");
+	cancel_delayed_work(&dcp->swap_watchdog_wq);
+	if (dcp->avep)
+		av_service_disconnect(dcp);
+	_dcp_poweroff(dcp, false);
+}
+
 int dcp_poweron(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -7482,6 +7512,7 @@ int dcp_poweron(struct platform_device *pdev)
 		}
 	}
 
+	dcp_cycle_handed_over_panel(dcp);
 	_dcp_poweron(dcp);
 	if (dcp->avep)
 		av_service_connect(dcp);
@@ -9566,6 +9597,37 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 			 dcp_notch_dynamic(dcp) ? "" : " for this boot");
 }
 
+/* J313 rejects requests above its highest working brightness level. */
+#define DCP_J313_MAX_NITS 394U
+
+/*
+ * The boot loader hands a panel over lit as an available simple-framebuffer
+ * whose "panel" points at it, until the first power-on has cycled it (see
+ * dcp_panel_handover_taken).
+ */
+static bool dcp_panel_handed_over(struct device_node *panel_np)
+{
+	struct device_node *fb, *panel;
+	bool lit = false;
+
+	if (dcp_panel_handover_taken)
+		return false;
+
+	for_each_compatible_node(fb, NULL, "simple-framebuffer") {
+		if (!of_device_is_available(fb))
+			continue;
+		panel = of_parse_phandle(fb, "panel", 0);
+		lit = panel == panel_np;
+		of_node_put(panel);
+		if (lit) {
+			of_node_put(fb);
+			break;
+		}
+	}
+
+	return lit;
+}
+
 static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *data)
 {
 	struct device_node *panel_np;
@@ -9718,6 +9780,17 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		}
 
 		dcp_panel_read_dimensions(dcp, panel_np);
+		if (of_device_is_compatible(panel_np, "apple,panel-j313")) {
+			dcp->panel_cold_poweron =
+				dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+				dcp_panel_handed_over(panel_np);
+			/* Scale 100% to the panel's highest working level. */
+			if (dcp->brightness.maximum > DCP_J313_MAX_NITS) {
+				dcp->brightness.maximum = DCP_J313_MAX_NITS;
+				if (dcp->brightness.nits > (int)DCP_J313_MAX_NITS)
+					dcp->brightness.nits = DCP_J313_MAX_NITS;
+			}
+		}
 		of_node_put(panel_np);
 		/* Read target metadata for H17P and desktop firmware alike. */
 		dcp_panel_read_adt(dcp);
