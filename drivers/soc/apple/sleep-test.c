@@ -337,7 +337,7 @@ static void apple_sleep_test_j716c_inventory(struct kunit *test)
 	}
 }
 
-/* T6001 runs T6000's profile, untested, with its own CPU count and SEP required. */
+/* T6001 runs T6000's profile, untested, with its own CPU count; both require SEP. */
 static void apple_sleep_test_t6001_inventory(struct kunit *test)
 {
 	const struct apple_sleep_soc *max = &t6001_sleep_soc;
@@ -352,11 +352,10 @@ static void apple_sleep_test_t6001_inventory(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, max->cpu_count, 10U);
 	KUNIT_EXPECT_FALSE(test, max->display_no_restart);
 	KUNIT_EXPECT_TRUE(test, max->require_enclave);
-	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.require_enclave);
+	KUNIT_EXPECT_TRUE(test, t6000_sleep_soc.require_enclave);
 	memcpy(copy, max, sizeof(*copy));
 	copy->untested = t6000_sleep_soc.untested;
 	copy->cpu_count = t6000_sleep_soc.cpu_count;
-	copy->require_enclave = t6000_sleep_soc.require_enclave;
 	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
 }
 
