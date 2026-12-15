@@ -605,6 +605,10 @@ int main(void)
     assert(!apple_t6041_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
+    /* T6034 has no 27.x handoff and must stay out of generic admission. */
+    node.compatible = "apple,t6034-dcp";
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+
     for (unsigned ext = 0; ext < 2; ext++) {
         /* Admit macOS 27.2.1 (26B131) on both internal and external T6041 DCP. */
         reset_t6041_26b123(ext);

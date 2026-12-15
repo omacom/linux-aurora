@@ -132,9 +132,9 @@ config DRM_ASAHI_G15
 	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Backend for the M3 Pro (T6030) and M3 Max (T6031) GPUs on the
-	  boards and firmware it admits. The driver binds when the boot
-	  loader enables the GPU node and starts the firmware once the
+	  Backend for the M3 Pro (T6030) and M3 Max (T6031 and T6034)
+	  GPUs on the boards and firmware it admits. The driver binds when the
+	  boot loader enables the GPU node and starts the firmware once the
 	  native display is up. The firmware session is retained until
 	  reboot. Other GPUs keep the maintained backend.
 	  The native display driver must be built in, or both drivers must
