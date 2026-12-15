@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
     #define dev_err_probe(d,e,...) (e)
     static struct device_node *of_find_compatible_node(void*a,void*b,const char*c){return &fb;}
     static int of_property_read_u32(struct device_node*n,const char*k,u32*v){
-     if(!strcmp(k,"apple,t8122-handoff")||!strcmp(k,"apple,t6031-handoff"))*v=marker_value;
+     if(!strcmp(k,"apple,t8122-handoff")||!strcmp(k,"apple,t6031-handoff")||!strcmp(k,"apple,t6034-handoff"))*v=marker_value;
      else if(!strcmp(k,"width"))*v=width;
      else if(!strcmp(k,"height"))*v=height;
      else if(!strcmp(k,"stride"))*v=stride;
@@ -183,9 +183,26 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      /* A T6031 DCP without a panel node, or with another SoC's panel, has no record. */
      dcp.compatible="apple,t6031-dcp";panel.compatible=NULL;assert(IS_ERR(iomfb_v14_7_board(&dev)));
      panel.compatible="apple,panel-j613";assert(IS_ERR(iomfb_v14_7_board(&dev)));
-     /* T6034 J516M/J514M: the T6031 DCP with the J516/J514 panel gets that panel's record. */
-     panel.compatible="apple,panel-j516";assert(iomfb_v14_7_board(&dev)==c);
-     panel.compatible="apple,panel-j514";assert(iomfb_v14_7_board(&dev)==c14);
+     /* Both T6034 panels need the same DCP handoff and an exact image. */
+     dcp.compatible="apple,t6034-dcp";
+     panel.compatible=NULL;
+     assert(IS_ERR(iomfb_v14_7_board(&dev)));
+     panel.compatible="apple,panel-j613";
+     assert(IS_ERR(iomfb_v14_7_board(&dev)));
+     for (int large=0;large<=1;large++) {
+      panel.compatible=large?"apple,panel-j516":"apple,panel-j514";
+      const struct dcp_v14_board *mb=iomfb_v14_7_board(&dev);
+      assert(!IS_ERR(mb)&&mb&&mb!=c&&mb!=c14);
+      assert(!strcmp(mb->name,large?"J516M":"J514M"));
+      assert(!strcmp(mb->handoff,"apple,t6034-handoff"));
+      assert(mb->panel_nits==large&&mb->swap_timestamps==large);
+      image_uuid=c->firmware_uuid;
+      assert(probe_gate(&dev,mb)==0);
+      marker_value=0;assert(probe_gate(&dev,mb)==-ENODEV);
+      marker_value=2;assert(probe_gate(&dev,mb)==-ENODEV);
+      marker_value=1;image_uuid=b->firmware_uuid;
+      assert(probe_gate(&dev,mb)==-ENODEV);
+     }
      dcp.compatible="apple,t6030-dcp";panel.compatible="apple,panel-j516";assert(iomfb_v14_7_board(&dev)==&dcp_v14_board_t6030);
      panel.compatible=NULL;assert(iomfb_v14_7_board(&dev)==&dcp_v14_board_t6030);
      puts("current J615/J613/J504/T6030/J516C/J514C/J51xM panel-node admission + hidden/full notch, wrong geometry controls: PASS");
