@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * Suspend-to-RAM wiring shared by the T6000 MacBook Pro 14-inch (J314s) and
- * 16-inch (J316s). Kept separate from t600x-j314-j316.dtsi because the T6001
- * (J314c/J316c) boards include that file too.
+ * 16-inch (J316s), and the T6001 16-inch (J316c). Kept separate from
+ * t600x-j314-j316.dtsi because the T6001 14-inch (J314c) includes that file
+ * too and has its own copy.
  */
 
 &sleep {
