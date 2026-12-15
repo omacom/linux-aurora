@@ -78,3 +78,10 @@ ours = "xart-pin-7.3"
 commit = "2de9803352442a3b3c93534fb33627e218a13cbb"
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
 upstream = "re-port of 61bd47d5403d onto 1ade2939537b preserving upstream 139ce44628e9 Guard::report / report_refusal() in commit_pin() and refuse_unsaved(); drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#4624"
+commit = "962be09a6aee30a5beb248d2ffc96758ba4f41aa"
+commits = ["962be09a6aee30a5beb248d2ffc96758ba4f41aa"]
+why = "M5 / M6 (J813): auto-boot Centauri N1 Wi-Fi / Bluetooth firmware on PCI probe instead of leaving firmware_boot=not-started until manual debugfs steps (requested for edge installer M5/M6 enablement)"
+upstream = "squashed net diff of upstream merge 9bc9a19a24926f712fe831e661182a5f780f0591 (aurora-silicon/linux#4624, merged 2026-12-14 onto dd0eb9be31b8) onto frozen 1ade2939537b; drops once [upstream].intake advances past 9bc9a19a24926f712fe831e661182a5f780f0591"
