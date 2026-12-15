@@ -1132,6 +1132,7 @@ struct device_node {
 #define gate_ext_refuse(n,why) (++refusals)
 #define gate_ext_firmware_ok(n) false
 #define gate_t8122_dcp_routes_bad(...) NULL
+#define gate_t6031_dpin_valid(np, xbar) true
 #define gate_t8122_dcpext_piodma_window(...) (-EINVAL)
 #define gate_display_add_dart(cs,n) 0
 #define gate_set_u32(cs,n,k,v) 0
