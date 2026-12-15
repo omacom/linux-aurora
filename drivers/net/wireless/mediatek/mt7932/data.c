@@ -31,12 +31,12 @@ void mt_data_clean_locked(struct mt7932 *m)
 		q->queued--;
 	}
 	if (READ_ONCE(m->connected) && mt_rf_allowed(m) && mt_bss_tx_allowed(m) &&
-	    !m->data_live[q->head] && q->queued < q->count - 1)
+	    !m->data_live[q->head] && !mt_data_full(m, q))
 		netif_wake_queue(m->netdev);
 #if IS_ENABLED(CONFIG_MT7932_AWDL)
 	if (READ_ONCE(m->awdl.active) && READ_ONCE(m->awdl.sync_enabled) &&
 	    READ_ONCE(m->awdl.slot_open) && !m->data_live[q->head] &&
-	    q->queued < q->count - 1)
+	    !mt_data_full(m, q))
 		netif_wake_queue(m->awdl.netdev);
 #endif
 }
@@ -130,6 +130,9 @@ void mt_data_complete(struct mt7932 *m, const u8 *packet, size_t length)
 		if (token >= ARRAY_SIZE(m->data_live) || !m->data_live[token] || !m->data_token[token])
 			continue;
 		m->data_token[token] = false;
+		/* data_held counts exactly the slots with data_token set. */
+		if (!WARN_ON_ONCE(!m->data_held))
+			m->data_held--;
 		m->tx_released++;
 		if (m->data_retired[token])
 			m->data_live[token] = false;
@@ -161,7 +164,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 	mt_data_clean_locked(m);
 	slot = q->head;
-	if (!mt_bss_tx_allowed(m) || m->data_live[slot] || q->queued >= q->count - 1) {
+	if (!mt_bss_tx_allowed(m) || m->data_live[slot] || mt_data_full(m, q)) {
 		netif_stop_queue(netdev);
 		mt_data_kick_locked(m);
 		spin_unlock_irqrestore(&m->data_lock, flags);
@@ -183,6 +186,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	desc->second = 0;
 	desc->info = cpu_to_le32(upper_32_bits(dma));
 	m->data_live[slot] = m->data_token[slot] = true;
+	m->data_held++;
 	m->data_retired[slot] = false;
 	dma_wmb();
 	desc->control = cpu_to_le32((64 << 16) | BIT(30));
@@ -193,7 +197,7 @@ netdev_tx_t mt_net_xmit(struct sk_buff *skb, struct net_device *netdev)
 	mt_bss_tx_account(m);
 	m->station_tx_packets++;
 	m->station_tx_bytes += skb->len;
-	if (!mt_bss_tx_allowed(m) || m->data_live[q->head] || q->queued >= q->count - 1)
+	if (!mt_bss_tx_allowed(m) || m->data_live[q->head] || mt_data_full(m, q))
 		netif_stop_queue(netdev);
 	if (!netdev_xmit_more() || netif_queue_stopped(netdev) ||
 	    m->data_unkicked >= MT7932_TX_BATCH)

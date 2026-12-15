@@ -780,8 +780,14 @@ static void mt7932_awdl_event_ring_and_kick_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
 	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
 
-	/* Freeing ring space and delivering slot start wakes the TX queue. */
+	/* Ring space alone does not wake it while the firmware holds the cap. */
 	m->tx[0].queued = 0;
+	m->data_held = MT7932_TX_HELD_MAX;
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* Freeing ring space and held frames and delivering slot start wakes the TX queue. */
+	m->data_held = 0;
 	mt_awdl_test_deliver_event(m, 0);
 	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
 
