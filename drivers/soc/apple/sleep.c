@@ -4082,10 +4082,12 @@ bool apple_sleep_domain_kept(struct device_node *pd)
 EXPORT_SYMBOL_GPL(apple_sleep_domain_kept);
 
 /*
- * After a refused sleep, the sleep engine's own restart of a firmware's CPU whose domain shares
- * a power switch and can't gate alone, as SIO's: each of the device's own domains reset through
- * target 4 and 0, released with the domain off, then raised again, its DARTs' state kept. The
- * caller has cleared the run bit, and starts the firmware after.
+ * After a refused sleep (or runtime resume when a sibling kept the shared power switch on), the
+ * sleep engine's own restart of a firmware's CPU whose domain shares a power switch and can't
+ * gate alone, as SIO's: take each domain out of hardware auto-PM to full power so synchronous
+ * reset is clocked, reset through target 4 and 0, release with the domain off, raise again, and
+ * restore hardware auto-PM only after ASC readiness and DART restore. The caller has cleared the
+ * run bit, and starts the firmware after.
  */
 #define PS_RESET		BIT(31)
 #define PS_ENGINE_RESET_4	0x8f000244
@@ -4098,21 +4100,46 @@ static int sleep_engine_reset_wait(void __iomem *reg, u32 actual)
 {
 	u32 val;
 
+	KUNIT_STATIC_STUB_REDIRECT(sleep_engine_reset_wait, reg, actual);
+
 	return readl_poll_timeout_atomic(reg, val,
 					 FIELD_GET(PS_ACTUAL, val) == actual && !(val & PS_BUSY),
 					 10, PS_OFF_TIMEOUT_US);
 }
 
-static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, int n)
+static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs,
+				    u32 *saved, int n)
 {
-	u32 saved[ENGINE_RESET_PS], val, mask;
-	int i, touched = 0, ret;
-
-	for (i = 0; i < n; i++)
-		saved[i] = readl(ps_regs[i]) & ~(PS_FLAGS | PS_RESET | PS_BUSY | PS_ACTUAL);
+	u32 raw[ENGINE_RESET_PS], val, mask;
+	unsigned long touched_mask = 0;
+	int i, ret;
 
 	for (i = 0; i < n; i++) {
-		touched = i + 1;
+		raw[i] = readl(ps_regs[i]);
+		saved[i] = raw[i] & ~(PS_FLAGS | PS_RESET | PS_BUSY | PS_ACTUAL);
+	}
+
+	/*
+	 * Disable hardware auto-PM and wait for full power (parents before
+	 * children) before asserting synchronous PS_RESET. Writing
+	 * PS_ENGINE_RESET_4 directly onto an auto-clock-gated domain
+	 * (PS_ACTUAL == 4, PS_AUTO_ENABLE set) satisfies the state-4 wait
+	 * immediately without clocking the reset in, intermittently leaving
+	 * the ASC out of ASC_CPU_STATUS_READY after power-up.
+	 */
+	for (i = n - 1; i >= 0; i--) {
+		if (!(raw[i] & (PS_AUTO_ENABLE | PS_BUSY)) &&
+		    FIELD_GET(PS_ACTUAL, raw[i]) == FIELD_MAX(PS_ACTUAL))
+			continue;
+		touched_mask |= BIT(i);
+		writel((saved[i] & ~PS_AUTO_ENABLE) | PS_TARGET, ps_regs[i]);
+		ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
+		if (ret)
+			goto rollback;
+	}
+
+	for (i = 0; i < n; i++) {
+		touched_mask |= BIT(i);
 		writel(PS_ENGINE_RESET_4, ps_regs[i]);
 		ret = sleep_engine_reset_wait(ps_regs[i], 4);
 		if (ret)
@@ -4131,7 +4158,6 @@ static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, 
 		ret = sleep_engine_reset_wait(ps_regs[i], FIELD_MAX(PS_ACTUAL));
 		if (ret)
 			goto rollback;
-		writel(saved[i], ps_regs[i]);
 	}
 
 	return 0;
@@ -4139,9 +4165,11 @@ static int sleep_engine_reset_power(struct device *dev, void __iomem **ps_regs, 
 rollback:
 	/* Restore parents before children, including the domain that timed out. */
 	mask = PS_RESET | PS_BUSY | PS_AUTO_ENABLE | PS_TARGET;
-	for (i = touched - 1; i >= 0; i--) {
+	for (i = n - 1; i >= 0; i--) {
 		u32 target = FIELD_GET(PS_TARGET, saved[i]);
 
+		if (!(touched_mask & BIT(i)))
+			continue;
 		writel(saved[i], ps_regs[i]);
 		if (readl_poll_timeout_atomic(ps_regs[i], val,
 					      (val & mask) == (saved[i] & mask) &&
@@ -4152,6 +4180,14 @@ rollback:
 	}
 
 	return ret;
+}
+
+static void sleep_engine_reset_finish(void __iomem **ps_regs, const u32 *saved, int n)
+{
+	int i;
+
+	for (i = n - 1; i >= 0; i--)
+		writel(saved[i], ps_regs[i]);
 }
 
 /* A domain of the PMGR block mapped here as "ps" (or soc->ps_reg_name), and its offset in it. */
@@ -4245,10 +4281,10 @@ int apple_sleep_engine_reset(struct device *dev)
 	struct device *darts[ENGINE_RESET_DARTS] = {};
 	void __iomem *ps_regs[ENGINE_RESET_PS];
 	void __iomem *pmgr_maps[ENGINE_RESET_PS] = {};
-	u32 val;
+	u32 saved[ENGINE_RESET_PS], val;
 	struct of_phandle_iterator it;
 	void __iomem *asc;
-	int i, n = 0, idx, err, ret = 0;
+	int i, n = 0, idx, err, power_ret, ret = 0;
 
 	if (s && apple_sleep_t6050_full(s))
 		return -EOPNOTSUPP; /* T6050 has no standalone engine reset here. */
@@ -4292,7 +4328,8 @@ int apple_sleep_engine_reset(struct device *dev)
 		apple_dart_state_save(darts[i]);
 	}
 
-	ret = sleep_engine_reset_power(dev, ps_regs, n);
+	power_ret = sleep_engine_reset_power(dev, ps_regs, saved, n);
+	ret = power_ret;
 	if (!ret)
 		ret = readl_poll_timeout(asc + ASC_CPU_STATUS, val, val & ASC_CPU_STATUS_READY, 10,
 					 100 * USEC_PER_MSEC);
@@ -4301,6 +4338,8 @@ int apple_sleep_engine_reset(struct device *dev)
 		apple_dart_state_restore(darts[i]);
 		put_device(darts[i]);
 	}
+	if (!power_ret)
+		sleep_engine_reset_finish(ps_regs, saved, n);
 	iounmap(asc);
 
 out_unmap:
