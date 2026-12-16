@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <kunit/test.h>
 #include <linux/etherdevice.h>
+#include <linux/pci.h>
 #include <net/sch_generic.h>
 
 #include "mt7932.h"
@@ -12,6 +13,16 @@ static void mt_tx_held_test_free_netdev(void *data)
 	free_netdev(data);
 }
 
+/* The pci_dev memory belongs to KUnit; only its device reference is ours. */
+static void mt_tx_held_test_release(struct device *dev)
+{
+}
+
+static void mt_tx_held_test_put_device(void *data)
+{
+	put_device(data);
+}
+
 /* A connected station with a full-size TX0 ring and host memory for it. */
 static struct mt7932 *mt_tx_held_test_init(struct kunit *test)
 {
@@ -20,6 +31,16 @@ static struct mt7932 *mt_tx_held_test_init(struct kunit *test)
 
 	m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, m);
+	/* TX_FREE logs through &m->pdev->dev, also with dynamic debug enabled. */
+	m->pdev = kunit_kzalloc(test, sizeof(*m->pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m->pdev);
+	device_initialize(&m->pdev->dev);
+	m->pdev->dev.release = mt_tx_held_test_release;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, mt_tx_held_test_put_device,
+						  &m->pdev->dev),
+			0);
+	KUNIT_ASSERT_EQ(test, dev_set_name(&m->pdev->dev, "mt7932-tx-held-test"), 0);
 	m->netdev = alloc_etherdev(sizeof(m));
 	KUNIT_ASSERT_NOT_NULL(test, m->netdev);
 	KUNIT_ASSERT_EQ(test,
