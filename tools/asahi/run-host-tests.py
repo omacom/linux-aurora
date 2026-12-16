@@ -739,6 +739,9 @@ ASAHI_TESTS = {
                                      'leak-device', 'leak-node', 'ignore-dcp'), out())
         + [(out() + ['--ref', 'a7638d51880ce077cfb3edfa7ff638de2be74c85'], KILL)],
     'sio-engine-reset-tests.py': [([], PASS)],
+    'pmp-t8103-sram-tests.py': [([], PASS)]
+        + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
+                                   'ignore-sram-keep', 'drop-hi-check'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',
