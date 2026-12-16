@@ -5000,9 +5000,38 @@ int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep)
 		return 0;
 
 	spin_lock_irqsave(&ep->lock, flags);
-	busy = afk_pause_rx_workers_busy_locked(ep);
+	busy = ep->rx_failed || afk_pause_rx_workers_busy_locked(ep);
+	for (u32 i = ep->rx_admitted; !busy && i < ep->rx_count; i++) {
+		u64 msg = ep->rx_ring[(ep->rx_head + i) % ARRAY_SIZE(ep->rx_ring)];
+
+		if (FIELD_GET(RBEP_TYPE, msg) != RBEP_RECV)
+			busy = true;
+	}
 	spin_unlock_irqrestore(&ep->lock, flags);
 	return busy ? -EBUSY : 0;
+}
+
+void afk_discard_rx_ring(struct apple_dcp_afkep *ep)
+{
+	u32 rptr, wptr;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	if (!ep->rxbfr.ready || !ep->rxbfr.rptr || !ep->rxbfr.wptr)
+		return;
+
+	rptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.rptr));
+	wptr = le32_to_cpu(READ_ONCE(*ep->rxbfr.wptr));
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->rxbfr.bufsz, ep->rxbfr.stride))
+		return;
+
+	if (rptr == wptr)
+		return;
+
+	dma_rmb();
+	WRITE_ONCE(*ep->rxbfr.rptr, cpu_to_le32(wptr));
+	dma_wmb();
 }
 
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep)
