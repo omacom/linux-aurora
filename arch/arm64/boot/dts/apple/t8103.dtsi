@@ -42,6 +42,17 @@
 		usb4_1_pcie_adapter = &usb4_1_acio;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where
+	 * the machine has one, its package power target from the ADT
+	 * (pmgr/clpc cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t8103-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;

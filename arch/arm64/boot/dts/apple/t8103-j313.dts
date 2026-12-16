@@ -203,6 +203,11 @@
 				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
+&clpc {
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};
+
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
