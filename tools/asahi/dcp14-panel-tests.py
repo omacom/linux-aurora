@@ -196,7 +196,7 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
       assert(!IS_ERR(mb)&&mb&&mb!=c&&mb!=c14);
       assert(!strcmp(mb->name,large?"J516M":"J514M"));
       assert(!strcmp(mb->handoff,"apple,t6034-handoff"));
-      assert(mb->panel_nits==large&&mb->swap_timestamps==large);
+      assert(mb->panel_nits&&mb->swap_timestamps);
       image_uuid=c->firmware_uuid;
       assert(probe_gate(&dev,mb)==0);
       marker_value=0;assert(probe_gate(&dev,mb)==-ENODEV);
