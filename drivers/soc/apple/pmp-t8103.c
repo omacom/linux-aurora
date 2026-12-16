@@ -61,13 +61,9 @@
 #define PMP_DT_APERTURE_BASE		3
 
 #define PMP_SRAM_SIZE			0x80000U
-#define PMP_SRAM_TEXT_SIZE		0x2f000U
-#define PMP_SRAM_DATA_OFF		0x2f000U
-#define PMP_SRAM_DATA_SIZE		0x34000U
-#define PMP_SRAM_BACKUP_SIZE		(PMP_SRAM_TEXT_SIZE + PMP_SRAM_DATA_SIZE)
-#define PMP_SRAM_BACKUP_WORDS		(PMP_SRAM_BACKUP_SIZE / sizeof(u32))
-#define PMP_SRAM_TEXT_WORDS		(PMP_SRAM_TEXT_SIZE / sizeof(u32))
-#define PMP_SRAM_DATA_START_WORD	(PMP_SRAM_DATA_OFF / sizeof(u32))
+/* RTKit firmware header word holding the SRAM offset of the __DATA segment. */
+#define PMP_SRAM_HDR_DATA_START		0x234U
+#define PMP_SRAM_DATA_PAGE_MASK		0xfffU
 
 #define PMP_BOOT_TIMEOUT_MS		2000
 #define PMP_QUERY_TIMEOUT_MS		1000
@@ -134,6 +130,8 @@ struct t8103_pmp {
 	struct dev_pm_domain_list *domains;
 	struct notifier_block sram_notifier;
 	u32 *sram_buf;
+	u32 sram_off;
+	unsigned int sram_words;
 	bool hold_sram;
 	bool sram_saved;
 
@@ -356,6 +354,63 @@ static void t8103_pmp_remove_sram_notifier(void *data)
 	dev_pm_genpd_remove_notifier(p->domains->pd_devs[1]);
 }
 
+static int t8103_pmp_sram_range_validate(u64 off, u64 size, u32 sram_size,
+					 u32 align_mask, u32 *out_off, u32 *out_size)
+{
+	if (!size || (off & align_mask) || (size & (sizeof(u32) - 1)))
+		return -EINVAL;
+	if (off >= sram_size || size > sram_size - off)
+		return -EINVAL;
+
+	*out_off = (u32)off;
+	*out_size = (u32)size;
+	return 0;
+}
+
+static int t8103_pmp_resolve_sram_range(struct device *dev, void __iomem *sram,
+					u32 sram_size, u32 *out_off, u32 *out_size)
+{
+	u32 keep[2];
+	u64 data_off;
+	int ret;
+
+	if (device_property_present(dev, "apple,sram-keep")) {
+		ret = device_property_count_u32(dev, "apple,sram-keep");
+		if (ret != ARRAY_SIZE(keep))
+			return dev_err_probe(dev, ret < 0 ? ret : -EINVAL,
+					     "invalid apple,sram-keep property\n");
+		ret = device_property_read_u32_array(dev, "apple,sram-keep", keep,
+						     ARRAY_SIZE(keep));
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "invalid apple,sram-keep property\n");
+		ret = t8103_pmp_sram_range_validate(keep[0], keep[1], sram_size,
+						    sizeof(u32) - 1, out_off, out_size);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "invalid apple,sram-keep range %#x+%#x (SRAM %#x)\n",
+					     keep[0], keep[1], sram_size);
+		return 0;
+	}
+
+	data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START) |
+		   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);
+	if (!data_off)
+		return dev_err_probe(dev, -EINVAL,
+				     "missing PMP firmware data segment offset in SRAM header\n");
+
+	ret = t8103_pmp_sram_range_validate(data_off,
+					    data_off < sram_size ? sram_size - data_off : 0,
+					    sram_size, PMP_SRAM_DATA_PAGE_MASK,
+					    out_off, out_size);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "invalid PMP firmware data segment offset %#llx (SRAM %#x)\n",
+				     data_off, sram_size);
+
+	return 0;
+}
+
 static int t8103_pmp_setup_sram(struct platform_device *pdev, struct t8103_pmp *p)
 {
 	static const struct dev_pm_domain_attach_data attach = {
@@ -363,6 +418,7 @@ static int t8103_pmp_setup_sram(struct platform_device *pdev, struct t8103_pmp *
 	};
 	struct device *dev = &pdev->dev;
 	struct resource *r;
+	u32 sram_keep_off, sram_keep_size;
 	int ret;
 
 	ret = devm_pm_domain_attach_list(dev, &attach, &p->domains);
@@ -390,7 +446,15 @@ static int t8103_pmp_setup_sram(struct platform_device *pdev, struct t8103_pmp *
 	if (ret)
 		return ret;
 
-	p->sram_buf = kvzalloc(PMP_SRAM_BACKUP_SIZE, GFP_KERNEL);
+	BUILD_BUG_ON(PMP_SRAM_HDR_DATA_START + sizeof(u64) > PMP_SRAM_SIZE);
+	ret = t8103_pmp_resolve_sram_range(dev, p->sram, PMP_SRAM_SIZE,
+					   &sram_keep_off, &sram_keep_size);
+	if (ret)
+		return ret;
+
+	p->sram_off = sram_keep_off;
+	p->sram_words = sram_keep_size / sizeof(u32);
+	p->sram_buf = kvzalloc(sram_keep_size, GFP_KERNEL);
 	if (!p->sram_buf)
 		return -ENOMEM;
 
@@ -398,11 +462,11 @@ static int t8103_pmp_setup_sram(struct platform_device *pdev, struct t8103_pmp *
 }
 
 static unsigned int t8103_pmp_sram_count_diffs(void __iomem *sram, const u32 *buf,
-					       unsigned int start, unsigned int end)
+					       unsigned int words)
 {
 	unsigned int diffs = 0, k;
 
-	for (k = start; k < end; k++) {
+	for (k = 0; k < words; k++) {
 		if (readl_relaxed(sram + k * sizeof(u32)) != buf[k])
 			diffs++;
 	}
@@ -411,30 +475,40 @@ static unsigned int t8103_pmp_sram_count_diffs(void __iomem *sram, const u32 *bu
 }
 
 static unsigned int t8103_pmp_sram_restore_range(void __iomem *sram, const u32 *buf,
-						 unsigned int start, unsigned int end)
+						 unsigned int words)
 {
 	unsigned int k;
 
-	for (k = start; k < end; k++)
+	for (k = 0; k < words; k++)
 		writel_relaxed(buf[k], sram + k * sizeof(u32));
-	(void)readl_relaxed(sram + start * sizeof(u32));
+	(void)readl_relaxed(sram);
 
-	return t8103_pmp_sram_count_diffs(sram, buf, start, end);
+	return t8103_pmp_sram_count_diffs(sram, buf, words);
 }
 
+static void t8103_pmp_sram_save(struct t8103_pmp *p)
+{
+	void __iomem *sram_data = p->sram + p->sram_off;
+	unsigned int k;
+
+	for (k = 0; k < p->sram_words; k++)
+		p->sram_buf[k] = readl_relaxed(sram_data + k * sizeof(u32));
+	p->sram_saved = true;
+}
+
+/*
+ * The S2R engine reloads the read-only __TEXT segment (0..sram_off) from DRAM
+ * on wake and locks it against AP writes; only the writable __DATA region
+ * starting at sram_off loses power and must be restored before warm restart.
+ */
 static int t8103_pmp_sram_restore(struct t8103_pmp *p)
 {
-	unsigned int text_diffs, data_diffs, rem = 0;
+	void __iomem *sram_data = p->sram + p->sram_off;
+	unsigned int diffs, rem = 0;
 
-	text_diffs = t8103_pmp_sram_count_diffs(p->sram, p->sram_buf, 0, PMP_SRAM_TEXT_WORDS);
-	data_diffs = t8103_pmp_sram_count_diffs(p->sram, p->sram_buf,
-						PMP_SRAM_DATA_START_WORD, PMP_SRAM_BACKUP_WORDS);
-	if (text_diffs)
-		rem += t8103_pmp_sram_restore_range(p->sram, p->sram_buf, 0, PMP_SRAM_TEXT_WORDS);
-	if (data_diffs)
-		rem += t8103_pmp_sram_restore_range(p->sram, p->sram_buf,
-						    PMP_SRAM_DATA_START_WORD,
-						    PMP_SRAM_BACKUP_WORDS);
+	diffs = t8103_pmp_sram_count_diffs(sram_data, p->sram_buf, p->sram_words);
+	if (diffs)
+		rem = t8103_pmp_sram_restore_range(sram_data, p->sram_buf, p->sram_words);
 
 	return rem ? -EIO : 0;
 }
@@ -459,7 +533,7 @@ static int t8103_pmp_commit_stop(void *data)
 		{ 0x60000000000201ULL, 0x70000000000201ULL, 0 },
 	};
 	struct t8103_pmp *p = data;
-	unsigned int i, k;
+	unsigned int i;
 	u32 status;
 	int ret = 0;
 
@@ -488,9 +562,7 @@ static int t8103_pmp_commit_stop(void *data)
 	if (ret)
 		return ret;
 
-	for (k = 0; k < PMP_SRAM_BACKUP_WORDS; k++)
-		p->sram_buf[k] = readl_relaxed(p->sram + k * sizeof(u32));
-	p->sram_saved = true;
+	t8103_pmp_sram_save(p);
 
 	return 0;
 }
@@ -663,7 +735,8 @@ static int t8103_pmp_probe(struct platform_device *pdev)
 		WRITE_ONCE(p->hold_sram, true);
 	}
 
-	dev_info(dev, "T8103 PMP firmware initialized (%u apertures)\n", p->mapped_count);
+	dev_info(dev, "T8103 PMP firmware initialized (%u apertures, SRAM data %#x+%#x)\n",
+		 p->mapped_count, p->sram_off, p->sram_words * (unsigned int)sizeof(u32));
 	return 0;
 }
 
