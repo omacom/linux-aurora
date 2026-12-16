@@ -4103,6 +4103,13 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->cpg_keepalive_synced = false;
 	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
+	/*
+	 * Clearing max_khz above invalidates the cached low-power ceilings;
+	 * schedule one pass after wake so static ceilings (low_power_mw == 0)
+	 * and idle-timer systems restore max_khz and refresh max_qos.
+	 */
+	if (clpc->low_power_khz && READ_ONCE(clpc->low_power))
+		atomic_set(&clpc->policy_recreated, 1);
 	/* A board ceiling held into the sleep drops at the first sample. */
 	apple_clpc_queue(clpc, !clpc->has_all_core);
 	mutex_unlock(&clpc->sample_lock);
