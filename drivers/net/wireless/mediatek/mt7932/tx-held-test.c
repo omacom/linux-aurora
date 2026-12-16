@@ -13,9 +13,13 @@ static void mt_tx_held_test_free_netdev(void *data)
 	free_netdev(data);
 }
 
-/* The pci_dev memory belongs to KUnit; only its device reference is ours. */
+/*
+ * The device's last reference frees it. With CONFIG_DEBUG_KOBJECT_RELEASE
+ * that happens after the test, so the memory must not be KUnit-managed.
+ */
 static void mt_tx_held_test_release(struct device *dev)
 {
+	kfree(to_pci_dev(dev));
 }
 
 static void mt_tx_held_test_put_device(void *data)
@@ -32,7 +36,7 @@ static struct mt7932 *mt_tx_held_test_init(struct kunit *test)
 	m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, m);
 	/* TX_FREE logs through &m->pdev->dev, also with dynamic debug enabled. */
-	m->pdev = kunit_kzalloc(test, sizeof(*m->pdev), GFP_KERNEL);
+	m->pdev = kzalloc(sizeof(*m->pdev), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, m->pdev);
 	device_initialize(&m->pdev->dev);
 	m->pdev->dev.release = mt_tx_held_test_release;
