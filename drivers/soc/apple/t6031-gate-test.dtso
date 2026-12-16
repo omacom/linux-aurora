@@ -24,6 +24,13 @@
 					apple,tunable-uuid = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB";
 					apple,tunable-test = <0x1 0x2>;
 				};
+
+				aurora,t6034-pmp {
+					apple,board-id = <0x3412>;
+					apple,dram-vendor-id = <0x5>;
+					apple,tunable-uuid = "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB";
+					apple,tunable-test = <0x1 0x2>;
+				};
 			};
 
 			soc {

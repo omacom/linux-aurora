@@ -2,8 +2,8 @@
 /*
  * T6031 internal display: the T6030 block at 0x3_8400_0000, from the J516C
  * ADT. Every node stays disabled until the display gate takes them over
- * after the boot loader's handoff (apple,t6031-handoff); the gate acts only
- * on apple,t6031 machines, so they stay disabled on T6034.
+ * after the boot loader's handoff (apple,t6031-handoff). T6034 overrides
+ * the compatibles in t6034-dcp.dtsi and has its own handoff.
  */
 
 #include <dt-bindings/phy/phy.h>
