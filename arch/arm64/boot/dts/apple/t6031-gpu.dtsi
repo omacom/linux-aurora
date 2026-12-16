@@ -96,6 +96,7 @@
 		operating-points-v2 = <&gpu_opp>;
 		apple,cs-opp = <&gpu_cs_opp>;
 		apple,afr-opp = <&gpu_afr_opp>;
+		#cooling-cells = <2>;
 
 		/* The boot loader sets "okay" as its last step. */
 		status = "disabled";

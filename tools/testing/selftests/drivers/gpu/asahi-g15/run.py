@@ -103,8 +103,10 @@ pub mod prelude {
     pub const EINVAL: Error = -22;
     pub const EFAULT: Error = -14;
     pub const ENOSPC: Error = -28;
-    pub use crate::{pr_warn, static_assert};
+    pub use crate::{pr_err, pr_warn, static_assert};
 }
+#[macro_export]
+macro_rules! pr_err { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
 #[macro_export]
 macro_rules! pr_warn { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
 #[macro_export]
@@ -335,6 +337,157 @@ fn firmware_stamp_wrap() {
 }
 '''
         harness += f'#[path = "{G15 / "recovery/logic.rs"}"] mod recovery;\n'
+        recovery_src = (G15 / "recovery.rs").read_text()
+        start = recovery_src.index("pub(crate) fn push_completion(")
+        end = recovery_src.index("\n}", start) + 2
+        push_completion_fn = recovery_src[start:end]
+        harness += '''
+mod completion_fallback {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+    };
+    use crate::prelude::{Error, Result};
+    const EIO: Error = -5;
+    const ETIMEDOUT: Error = -110;
+    const ENOMEM: Error = -12;
+    const GFP_KERNEL: u32 = 0;
+
+    struct Timeline {
+        pending: Mutex<Vec<(u64, Option<Result>)>>,
+        signalled: Mutex<Vec<(u64, Result)>>,
+    }
+
+    impl Timeline {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                pending: Mutex::new(Vec::new()),
+                signalled: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn next(self: &Arc<Self>, id: u64) -> Arc<Job> {
+            self.pending.lock().unwrap().push((id, None));
+            Arc::new(Job {
+                id,
+                timeline: self.clone(),
+                signaled: AtomicBool::new(false),
+                completions: AtomicU32::new(0),
+            })
+        }
+
+        fn complete(&self, id: u64, result: Result) {
+            let mut pending = self.pending.lock().unwrap();
+            let Some(entry) = pending.iter_mut().find(|(entry_id, _)| *entry_id == id) else {
+                return;
+            };
+            if entry.1.is_some() {
+                return;
+            }
+            entry.1 = Some(result);
+            let mut count = 0;
+            let mut signalled = self.signalled.lock().unwrap();
+            for (entry_id, entry_res) in pending.iter() {
+                let Some(res) = *entry_res else {
+                    break;
+                };
+                signalled.push((*entry_id, res));
+                count += 1;
+            }
+            pending.drain(..count);
+        }
+    }
+
+    pub(crate) struct Job {
+        pub(crate) id: u64,
+        timeline: Arc<Timeline>,
+        signaled: AtomicBool,
+        completions: AtomicU32,
+    }
+
+    impl Job {
+        pub(crate) fn complete(&self, result: Result) {
+            if self.signaled.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            self.completions.fetch_add(1, Ordering::SeqCst);
+            self.timeline.complete(self.id, result);
+        }
+    }
+
+    pub(crate) struct Completions {
+        entries: Vec<(Arc<Job>, Result)>,
+        fail_push: bool,
+    }
+
+    impl Completions {
+        fn new(fail_push: bool) -> Self {
+            Self {
+                entries: Vec::new(),
+                fail_push,
+            }
+        }
+
+        fn iter(&self) -> std::slice::Iter<'_, (Arc<Job>, Result)> {
+            self.entries.iter()
+        }
+
+        fn push(&mut self, entry: (Arc<Job>, Result), _flags: u32) -> Result {
+            if self.fail_push {
+                return Err(ENOMEM);
+            }
+            self.entries.push(entry);
+            Ok(())
+        }
+
+        fn complete_all(self) {
+            for (job, result) in self.entries {
+                job.complete(result);
+            }
+        }
+    }
+
+''' + push_completion_fn + '''
+
+    #[test]
+    fn oom_push_completion_signals_in_place_without_leak() {
+        let timeline = Timeline::new();
+        let first = timeline.next(1);
+        let second = timeline.next(2);
+        let mut done = Completions::new(false);
+
+        // Normal push queues once and deduplicates repeated pushes.
+        push_completion(&mut done, &first, Err(ETIMEDOUT));
+        push_completion(&mut done, &first, Err(EIO));
+        assert_eq!(done.entries.len(), 1);
+        assert_eq!(first.completions.load(Ordering::SeqCst), 0);
+
+        // Simulate OOM when pushing the second job: it must complete in place rather than leak.
+        done.fail_push = true;
+        push_completion(&mut done, &second, Err(EIO));
+        assert_eq!(second.completions.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&second), 1, "OOM fallback must not leak job");
+
+        // Second fence waits for the first in timeline order; once deferred completions drain,
+        // both fences signal cleanly in queue order.
+        assert!(timeline.signalled.lock().unwrap().is_empty());
+
+        // Repeat push after OOM fallback remains idempotent even if memory recovers.
+        done.fail_push = false;
+        push_completion(&mut done, &second, Err(ETIMEDOUT));
+        done.complete_all();
+
+        assert_eq!(first.completions.load(Ordering::SeqCst), 1);
+        assert_eq!(second.completions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *timeline.signalled.lock().unwrap(),
+            vec![(1, Err(ETIMEDOUT)), (2, Err(EIO))]
+        );
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+}
+'''
         harness += f'#[path = "{G15 / "power/idle.rs"}"] mod idle;\n'
         harness += f'#[path = "{G15 / "power/pstate.rs"}"] mod pstate;\n'
         harness += f'#[path = "{G15.parent / "retain.rs"}"] mod retain;\n'

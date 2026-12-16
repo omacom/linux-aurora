@@ -123,7 +123,7 @@ struct ane_fw_platform {
 	bool safe_reset;
 	/*
 	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
-	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * before registering the driver or acquiring ANE power (T603x: an EL1
 	 * handoff can populate preload reservations and IOVAs without cold-boot
 	 * ownership).
 	 */

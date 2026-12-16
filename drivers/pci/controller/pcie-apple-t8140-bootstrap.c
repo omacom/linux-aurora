@@ -874,13 +874,25 @@ int apple_piodma_bootstrap_radio_stop(struct device *supplier, struct pci_dev *p
 	return ret;
 }
 
+/* Protects radio_recover and radio_recover_data against concurrent teardown. */
+static DEFINE_SPINLOCK(radio_recover_lock);
+
 void apple_piodma_bootstrap_set_recover(struct device *supplier, void (*recover)(void *data),
 					void *data)
 {
-	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+	struct apple_t8140_bootstrap *bootstrap;
+	unsigned long flags;
 
+	if (!supplier)
+		return;
+	bootstrap = dev_get_drvdata(supplier);
+	if (!bootstrap)
+		return;
+
+	spin_lock_irqsave(&radio_recover_lock, flags);
+	bootstrap->radio_recover = recover;
 	bootstrap->radio_recover_data = data;
-	WRITE_ONCE(bootstrap->radio_recover, recover);
+	spin_unlock_irqrestore(&radio_recover_lock, flags);
 }
 
 void apple_piodma_bootstrap_admitted(struct device *supplier)
@@ -924,10 +936,15 @@ void apple_piodma_radio_recover(void)
 {
 	/* Pairs with the release at registration. */
 	struct apple_t8140_bootstrap *bootstrap = smp_load_acquire(&active_bootstrap);
-	void (*recover)(void *data) = bootstrap ? READ_ONCE(bootstrap->radio_recover) : NULL;
+	unsigned long flags;
 
-	if (recover)
-		recover(bootstrap->radio_recover_data);
+	if (!bootstrap)
+		return;
+
+	spin_lock_irqsave(&radio_recover_lock, flags);
+	if (bootstrap->radio_recover)
+		bootstrap->radio_recover(bootstrap->radio_recover_data);
+	spin_unlock_irqrestore(&radio_recover_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_piodma_radio_recover);
 
@@ -1122,3 +1139,69 @@ static struct platform_driver apple_t8140_bootstrap_driver = {
 builtin_platform_driver(apple_t8140_bootstrap_driver);
 MODULE_DESCRIPTION("Apple T8140 radio PCIe bootstrap");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct apple_piodma_test_recover_ctx {
+	unsigned int calls;
+	void *last_data;
+};
+
+static void apple_piodma_test_recover_cb(void *data)
+{
+	struct apple_piodma_test_recover_ctx *ctx = data;
+
+	ctx->calls++;
+	ctx->last_data = data;
+}
+
+static void apple_piodma_test_restore_active(void *data)
+{
+	smp_store_release(&active_bootstrap, data);
+}
+
+static void apple_piodma_recover_callback_clear_test(struct kunit *test)
+{
+	struct apple_t8140_bootstrap *saved = smp_load_acquire(&active_bootstrap);
+	struct apple_t8140_bootstrap *fake;
+	struct device *supplier;
+	struct apple_piodma_test_recover_ctx ctx = {};
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+	supplier = kunit_kzalloc(test, sizeof(*supplier), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, supplier);
+	dev_set_drvdata(supplier, fake);
+
+	smp_store_release(&active_bootstrap, fake);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_piodma_test_restore_active, saved),
+			0);
+
+	apple_piodma_bootstrap_set_recover(supplier, apple_piodma_test_recover_cb, &ctx);
+	apple_piodma_radio_recover();
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1u);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.last_data, &ctx);
+
+	apple_piodma_bootstrap_set_recover(supplier, NULL, NULL);
+	apple_piodma_radio_recover();
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1u);
+
+	/* NULL supplier or cleared drvdata must be handled safely. */
+	apple_piodma_bootstrap_set_recover(NULL, NULL, NULL);
+	dev_set_drvdata(supplier, NULL);
+	apple_piodma_bootstrap_set_recover(supplier, NULL, NULL);
+}
+
+static struct kunit_case apple_piodma_recover_test_cases[] = {
+	KUNIT_CASE(apple_piodma_recover_callback_clear_test),
+	{}
+};
+
+static struct kunit_suite apple_piodma_recover_test_suite = {
+	.name = "apple-t8140-bootstrap-recover",
+	.test_cases = apple_piodma_recover_test_cases,
+};
+kunit_test_suite(apple_piodma_recover_test_suite);
+#endif

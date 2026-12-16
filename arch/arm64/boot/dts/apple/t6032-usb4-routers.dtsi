@@ -6,8 +6,8 @@
  * their DARTs and NHIs. For the J575d, whose ADT has acio0-5, dart-acio0-5 and
  * acio-cpu0-5. The CIO power managers and router mailboxes come enabled from
  * the T6031 dies. The loader hands each router its tuning and DROM from this
- * machine's ADT (usb4-N aliases). The PCIe tunnels stay disabled: each router
- * owns its tunnel through apple,pcie-tunnel.
+ * machine's ADT (usb4-N aliases). Each router owns its PCIe tunnel through
+ * apple,pcie-tunnel.
  */
 
 &ps_atc0_cio {

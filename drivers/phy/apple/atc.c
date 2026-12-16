@@ -338,7 +338,6 @@ enum atcphy_lane_mode {
 #define DPTX_PCLK2_ENABLE BIT(14)
 #define DPRX_PCLK_ENABLE BIT(15)
 
-#define ACIOPHY_DP_PCLK_STAT 0x7044
 #define ACIOPHY_AUSPLL_LOCK BIT(3)
 
 #define LN0_AUSPMA_RX_TOP 0x9000
@@ -928,8 +927,8 @@ struct atcphy_cio_sleep {
  * @dp_link_rate: DisplayPort link rate
  * @pipe_state: Backend the PIPE mux ("pipehandler") is routed to
  * @tunnel_dual_stream: This PHY connector has qualified dual-stream tunnel wiring
- * @tunnel_routes_present: Qualified dual-stream routes exist on this SoC
  * @tunnel_clock_on: True while the DisplayPort-over-Thunderbolt pixel clock runs
+ * @tunnel_stop_pending: The last DP IN requested a stop that did not complete
  * @tunnel_attempted: A T602X tunnel clock setup has been attempted
  * @tunnel_saved: T602X PHY registers have been saved for tunnel teardown
  * @tunnel_saved_regs: Original values of the T602X tunnel clock registers
@@ -1115,8 +1114,8 @@ struct apple_atcphy {
 	bool pd_hold_released;
 
 	bool tunnel_dual_stream;
-	bool tunnel_routes_present;
 	bool tunnel_clock_on;
+	bool tunnel_stop_pending;
 	/* The clock block was reset by a CIO sleep and no clock start has run since. */
 	bool tunnel_ack_stale;
 	bool tunnel_attempted, tunnel_saved;
@@ -3631,6 +3630,7 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *atcphy)
 			readl(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE),
 			readl(atcphy->regs.core + T8122_DP_PCLK_STATUS));
 	atcphy->tunnel_clock_on = false;
+	atcphy->tunnel_stop_pending = false;
 	atcphy->tunnel_rate = 0;
 	atcphy->tunnel_users = 0;
 	atcphy->tunnel_dpin_rate[0] = 0;
@@ -3667,30 +3667,33 @@ static void atc_t8122_tunnel_pclk(struct apple_atcphy *atcphy,
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, enable);
 }
 
-static int atc_t8122_tunnel_start(struct apple_atcphy *atcphy,
-				unsigned int pclk, u8 rate)
+static int atc_t8122_tunnel_selector(u8 rate)
 {
-	u32 selector, value, saved_tx, apb;
-	bool stale_ack;
-	int ret, cleanup;
-
-	lockdep_assert_held(&atcphy->lock);
 	switch (rate) {
 	case 0x06:
-		selector = 4;
-		break;
+		return 4;
 	case 0x0a:
-		selector = 3;
-		break;
+		return 3;
 	case 0x14:
-		selector = 1;
-		break;
+		return 1;
 	case 0x1e:
-		selector = 0;
-		break;
+		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int atc_t8122_tunnel_start(struct apple_atcphy *atcphy,
+				unsigned int pclk, u8 rate)
+{
+	u32 value, saved_tx, apb;
+	bool stale_ack;
+	int ret, cleanup, selector;
+
+	lockdep_assert_held(&atcphy->lock);
+	selector = atc_t8122_tunnel_selector(rate);
+	if (selector < 0)
+		return selector;
 	if (atcphy->tunnel_clock_on) {
 		/* A failed shutdown retains ownership, but is not a running clock. */
 		if (!atcphy->tunnel_rate)
@@ -5115,6 +5118,7 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 	atcphy->dp_t8122.rate = 0;
 	atcphy->dp_link_rate = -1;
 	atcphy->tunnel_clock_on = false;
+	atcphy->tunnel_stop_pending = false;
 	atcphy->tunnel_attempted = false;
 	atcphy->tunnel_saved = false;
 	memset(atcphy->tunnel_saved_regs, 0, sizeof(atcphy->tunnel_saved_regs));
@@ -6240,7 +6244,7 @@ static const struct phy_ops apple_atc_dp_phy_ops = {
 static bool apple_atc_tunnel_is_t8103_style(const struct apple_atcphy *atcphy)
 {
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8103 &&
-	       !of_device_is_compatible(atcphy->np, "apple,t6020-atcphy");
+	       !apple_atc_t602x_phy(atcphy->np);
 }
 
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
@@ -6297,8 +6301,13 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	if (!rate) {
 		if (!(atcphy->tunnel_users & BIT(dpin)))
 			return 0;
-		if (!(atcphy->tunnel_users & ~BIT(dpin)))
-			return atc_t8122_tunnel_stop(atcphy);
+		if (!(atcphy->tunnel_users & ~BIT(dpin))) {
+			ret = atc_t8122_tunnel_stop(atcphy);
+			atcphy->tunnel_stop_pending = ret != 0;
+			dev_dbg(atcphy->dev, "DP tunnel source %u dpin%u last stop: %d\n",
+				source, dpin, ret);
+			return ret;
+		}
 		/*
 		 * Release only this stream; the other stream keeps its PLL and the
 		 * gates it needs: a DP IN 1 stream keeps PCLK1 too.
@@ -6317,8 +6326,27 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
 	    atcphy->mode != APPLE_ATCPHY_MODE_TBT)
 		return -EBUSY;
-	if (atcphy->tunnel_clock_on && !atcphy->tunnel_rate)
-		return -EBUSY;
+	if (atcphy->tunnel_clock_on && !atcphy->tunnel_rate) {
+		unsigned int owner = atcphy->tunnel_users == BIT(0) ? 0 : 1;
+
+		/*
+		 * A dock can move the same display source to the other DP IN.
+		 * The old tunnel is gone and cannot repeat its failed stop.
+		 * Only its sole owner may finish that explicit stop. A failed
+		 * start or a sleep transition does not give up the clock.
+		 */
+		if (!atcphy->tunnel_stop_pending || atcphy->tunnel_users != BIT(owner) ||
+		    atcphy->tunnel_source[owner] != source)
+			return -EBUSY;
+		if (atc_t8122_tunnel_selector(rate) < 0)
+			return -EINVAL;
+		ret = atc_t8122_tunnel_stop(atcphy);
+		dev_dbg(atcphy->dev,
+			"DP tunnel source %u dpin%u stop retry for dpin%u rate 0x%x: %d\n",
+			source, owner, dpin, rate, ret);
+		if (ret)
+			return ret;
+	}
 	/* Keep this owner if a failed start cannot shut the PLL down. */
 	if ((atcphy->tunnel_users & BIT(1 - dpin)) &&
 	    atcphy->tunnel_source[1 - dpin] == source)
@@ -6371,11 +6399,9 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	if (apple_atc_tunnel_t8122_clock(atcphy))
 		return apple_atc_dp_tunnel_rate_source(phy, 0, dpin, rate);
 	if (!apple_atc_tunnel_is_t8103_style(atcphy)) {
-		bool valid_core = apple_atc_t602x_core_valid(atcphy->np, atcphy->res.core->start,
-							     resource_size(atcphy->res.core));
-
 		ret = apple_atc_t602x_gate(atcphy->tunnel_dual_stream,
-					   atcphy->tunnel_routes_present, valid_core);
+					   atcphy->res.core->start,
+					   resource_size(atcphy->res.core));
 		if (ret)
 			return ret;
 	}
@@ -9270,24 +9296,13 @@ power_off:
 static void apple_atc_tunnel_wiring(struct apple_atcphy *atcphy)
 {
 	struct device_node *connector __free(device_node) = NULL;
-	struct device_node *candidate;
 
-	if (!apple_atc_t602x_qualified(of_root))
+	/* Only the connector wired to this PHY can supply its DP IN routes. */
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8103 || !apple_atc_t602x_phy(atcphy->np))
 		return;
+
 	connector = of_graph_get_remote_node(atcphy->np, 0, -1);
 	atcphy->tunnel_dual_stream = apple_dp_tunnel_dual_stream(connector);
-	if (atcphy->tunnel_dual_stream) {
-		atcphy->tunnel_routes_present = true;
-		return;
-	}
-	/* Preserve EINVAL for invalid cores when qualified routes exist elsewhere. */
-	for_each_compatible_node(candidate, NULL, "usb-c-connector") {
-		if (!apple_dp_tunnel_dual_stream(candidate))
-			continue;
-		atcphy->tunnel_routes_present = true;
-		of_node_put(candidate);
-		break;
-	}
 }
 
 /*
@@ -9396,11 +9411,71 @@ static bool atcphy_has_t8103_usb3_workaround(const struct atcphy_hw *hw,
  * several, like T8152's ATC power states and PSD service: hold them all on
  * while it is bound, powered up in the order they are listed.
  */
+/*
+ * Legacy T6030 device trees attached the DP-only HDMI PHY (atcphy3) directly
+ * to ps_atc3_common rather than ps_atc3_usb. Wait until the sibling atc3_usb
+ * power-domain provider has finished probing (which raises ps_atc3_usb and
+ * marks it always-on) before touching core MMIO.
+ */
+static int atcphy_wait_t6030_legacy_usb_pd(struct apple_atcphy *atcphy)
+{
+	struct device_node *pd_np __free(device_node) = NULL;
+	struct device_node *usb_np;
+
+	if (!atcphy->dp_only || !of_device_is_compatible(atcphy->np, "apple,t6030-atcphy"))
+		return 0;
+
+	pd_np = of_parse_phandle(atcphy->np, "power-domains", 0);
+	if (!pd_np)
+		return 0;
+
+	for_each_compatible_node(usb_np, NULL, "apple,t6030-pmgr-pwrstate") {
+		struct of_phandle_iterator it;
+		struct platform_device *pd_pdev;
+		const char *label = NULL;
+		bool is_child = false;
+		bool bound;
+		int err;
+
+		if (!of_device_is_available(usb_np))
+			continue;
+		if (of_property_read_string(usb_np, "label", &label) ||
+		    strcmp(label, "atc3_usb"))
+			continue;
+		of_for_each_phandle(&it, err, usb_np, "power-domains",
+				    "#power-domain-cells", -1) {
+			if (it.node == pd_np) {
+				of_node_put(it.node);
+				is_child = true;
+				break;
+			}
+		}
+		if (!is_child)
+			continue;
+
+		pd_pdev = of_find_device_by_node(usb_np);
+		of_node_put(usb_np);
+		if (!pd_pdev)
+			return -EPROBE_DEFER;
+		device_lock(&pd_pdev->dev);
+		bound = device_is_bound(&pd_pdev->dev);
+		device_unlock(&pd_pdev->dev);
+		put_device(&pd_pdev->dev);
+		return bound ? 0 : -EPROBE_DEFER;
+	}
+
+	return 0;
+}
+
 static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
 {
 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
 	struct dev_pm_domain_list *pd_list;
 	int ret;
+
+	ret = atcphy_wait_t6030_legacy_usb_pd(atcphy);
+	if (ret)
+		return ret;
 
 	/*
 	 * A CIO-only PHY powers its domains only while it runs CIO mode or the
@@ -10678,6 +10753,7 @@ static const struct dev_pm_ops atcphy_pm_ops = {
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
 	.gen = ATCPHY_GENERATION_T8103,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8103,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8103,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8103,

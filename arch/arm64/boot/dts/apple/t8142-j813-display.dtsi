@@ -67,9 +67,12 @@
 		      <2 0x86850000 0 0x4000>;
 		apple,bw-scratch = <&pmgr_dcp 0 5 0>;
 		apple,bw-doorbell = <&pmgr_dcp 1 6>;
-		/* Scan out the primary plane on IOMFB surface 2. */
-		apple,iomfb-surfaces = <0 0 1 0>;
-		/* Software camera indicator on surface 3, above primary slot 2. */
+		/*
+		 * Primary on surface 0; overlay (and FW 27 cursor plane with
+		 * #5668) on surface 1, which blends above surface 0.
+		 */
+		apple,iomfb-surfaces = <1 1 0 0>;
+		/* Software camera indicator on surface 3, above slot 1. */
 		apple,camera-indicator-surface = <3>;
 		/*
 		 * clkref is the clock the 26.x firmware paths use. Firmware 27

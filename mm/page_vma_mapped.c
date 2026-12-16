@@ -279,7 +279,10 @@ restart:
 		if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
 		    (pmd_trans_huge(pmde) || pmd_is_migration_entry(pmde) ||
 		    pmd_is_device_private_entry(pmde))) {
-			/* Subpage PMD mappings need a distinct huge-page implementation. */
+			if (subpage_pmd_mm(mm) && pmd_trans_huge(pmde)) {
+				split_subpage_pmd(vma, pvmw->pmd, pvmw->address);
+				goto restart;
+			}
 			if (mm_page_size(mm) != PAGE_SIZE)
 				return not_found(pvmw);
 			pvmw->ptl = pmd_lock(mm, pvmw->pmd);

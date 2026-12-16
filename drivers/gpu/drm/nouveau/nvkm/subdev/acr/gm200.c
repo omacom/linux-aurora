@@ -246,16 +246,22 @@ gm200_acr_hsfw_ctor(struct nvkm_acr *acr, const char *bl, const char *fw, const 
 		    const struct nvkm_acr_hsf_fwif *fwif)
 {
 	struct nvkm_acr_hsfw *hsfw;
+	int ret;
 
 	if (!(hsfw = kzalloc_obj(*hsfw)))
 		return -ENOMEM;
+
+	ret = nvkm_falcon_fw_ctor_hs(fwif->func, name, &acr->subdev, bl, fw, ver, NULL, &hsfw->fw);
+	if (ret) {
+		kfree(hsfw);
+		return ret;
+	}
 
 	hsfw->falcon_id = fwif->falcon_id;
 	hsfw->boot_mbox0 = fwif->boot_mbox0;
 	hsfw->intr_clear = fwif->intr_clear;
 	list_add_tail(&hsfw->head, &acr->hsfw);
-
-	return nvkm_falcon_fw_ctor_hs(fwif->func, name, &acr->subdev, bl, fw, ver, NULL, &hsfw->fw);
+	return 0;
 }
 
 const struct nvkm_falcon_fw_func

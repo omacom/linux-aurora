@@ -78,6 +78,7 @@ extern "C" {
         hot_mc: *mut core::ffi::c_long,
         critical_mc: *mut core::ffi::c_long,
         limits_valid: *mut bool,
+        zone_reconfirm: *mut bool,
     ) -> i32;
 }
 
@@ -87,6 +88,8 @@ extern "C" {
 struct Cooling {
     inner: NonNull<c_void>,
     is_pmp: bool,
+    /// An active load needs a final idle update even without a CLPC provider.
+    load_active: bool,
     _dev: ARef<device::Device>,
 }
 
@@ -109,6 +112,7 @@ impl Cooling {
         Ok(Self {
             inner,
             is_pmp,
+            load_active: false,
             _dev: dev.into(),
         })
     }
@@ -125,12 +129,14 @@ impl Cooling {
         })
     }
 
-    fn update_load(&self, pstate: u32, util_pct: u32, active: bool) {
+    fn update_load(&mut self, pstate: u32, util_pct: u32, active: bool) {
+        self.load_active = active;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_update_load(self.inner.as_ptr(), pstate, util_pct, active) };
     }
 
-    fn clear_load(&self) {
+    fn clear_load(&mut self) {
+        self.load_active = false;
         // SAFETY: `self.inner` is live and the helper only writes atomics.
         unsafe { asahi_g16_cooling_clear_load(self.inner.as_ptr()) };
     }
@@ -158,6 +164,7 @@ impl Cooling {
                 &mut hot_mc,
                 &mut critical_mc,
                 &mut limits_valid,
+                &mut power.zone_reconfirm,
             )
         };
         power.temperature_mc = mc as i64;
@@ -186,6 +193,7 @@ struct Sample {
     budget: u32,
     backstop: u32,
     zone_seq: u64,
+    zone_reconfirm: bool,
     zone_limits: Option<policy::ZoneLimits>,
 }
 
@@ -287,6 +295,8 @@ pub(crate) struct Power {
     cooling: Cooling,
     /// Fail-closed thermal-zone backstop used when the GPU DT node has no `apple,pmp`.
     zone_backstop: policy::ZoneBackstop,
+    /// Whether the thermal-zone poller was last asked to run at its fast cadence.
+    zone_fast: bool,
     sample: Sample,
     last_sample_ns: Option<u64>,
     /// The board's top state: S9 on the ten-row tables, S10 on the J773g table.
@@ -325,6 +335,7 @@ impl Power {
             clpc_hold: policy::ClpcHold::new(),
             clpc_busy: policy::ClpcBusyShare::new(),
             pmp_floor: PmpFloorBusy(false),
+            zone_fast: !cooling.is_pmp,
             cooling,
             zone_backstop: policy::ZoneBackstop::new(),
             sample: Sample {
@@ -333,6 +344,7 @@ impl Power {
                 budget: pmp_initial,
                 backstop: COOLING_MAX,
                 zone_seq: 0,
+                zone_reconfirm: false,
                 zone_limits: None,
             },
             last_sample_ns: None,
@@ -453,9 +465,10 @@ impl Power {
         unsafe { asahi_g16_cooling_startup_poll_ms(self.cooling.inner.as_ptr()) }
     }
 
-    /// Whether the CLPC floor is held across an idle gap awaiting expiry.
-    pub(crate) fn clpc_holding(&self) -> bool {
-        self.clpc_hold.holding()
+    /// The PMP floor gets its own drain edge immediately in `report_work`.
+    pub(crate) fn needs_drain_poll(&self) -> bool {
+        self.clpc_hold
+            .needs_drain_poll(!self.clpc.0.is_null(), self.cooling.load_active)
     }
 
     fn clpc_ceiling(&self) -> (u32, u32) {
@@ -463,6 +476,34 @@ impl Power {
         (policy::clpc_cap_ceiling(self.top, level, max_level), level)
     }
 
+    /// Whether a cool GPU without `apple,pmp` still has thermal-zone backstop work to confirm
+    /// or release before returning the zone poller to its idle cadence.
+    fn backstop_wants_fast_poll(&self) -> bool {
+        if self.cooling.is_pmp || !self.zone_backstop.is_unsettled() {
+            return false;
+        }
+        if self.sample.zone_seq == 0 {
+            return self.sensor_error.is_none() || self.sensor_error == Some(ENODATA);
+        }
+        self.sensor_error.is_none()
+            && self
+                .sample
+                .zone_limits
+                .is_some_and(|limits| self.sample.temperature_mc < limits.release_mc)
+    }
+
+    /// Whether an idle GPU without `apple,pmp` still needs a delayed poll—either to advance
+    /// thermal-zone backstop release or to drop the zone poller back to its idle cadence once
+    /// the backstop settles or stalls hot.
+    pub(crate) fn backstop_releasing(&self) -> bool {
+        !self.cooling.is_pmp && (self.backstop_wants_fast_poll() || self.zone_fast)
+    }
+
+    /// Whether thermal telemetry is due to be sampled ([`policy::SAMPLE_NS`] elapsed or never
+    /// sampled).
+    pub(crate) fn sample_due(&self, now: u64) -> bool {
+        policy::read_due(self.last_sample_ns, now)
+    }
     /// Whether an active burst below the current ceiling can ramp early.
     pub(crate) fn needs_ramp(&self, now: u64) -> bool {
         let level = self.governor.max(self.budget).max(self.sample.backstop);
@@ -475,17 +516,22 @@ impl Power {
     fn ceiling(&mut self, now: u64, idle: bool) -> (u32, bool) {
         if policy::read_due(self.last_sample_ns, now) {
             self.last_sample_ns = Some(now);
-            self.sensor_error = self.cooling.sample(now, idle, &mut self.sample).err();
+            // Keep the thermal-zone poller at its fast cadence while the backstop is still
+            // confirming startup/fault recovery or stepping down while cool.
+            let poll_idle = idle && !self.backstop_wants_fast_poll();
+            self.zone_fast = !self.cooling.is_pmp && !poll_idle;
+            self.sensor_error = self.cooling.sample(now, poll_idle, &mut self.sample).err();
             if self.sensor_error.is_some() {
                 self.sensor_errors += 1;
             }
             if !self.cooling.is_pmp {
-                self.zone_backstop.sample(
+                self.zone_backstop.sample_cached(
                     now,
                     self.sample.zone_seq,
                     self.sample.temperature_mc,
                     self.sample.zone_limits,
                     self.sensor_error.is_some(),
+                    self.sample.zone_reconfirm,
                 );
                 self.zone_backstop.observe(now, self.sample.governor);
                 self.sample.backstop = self.zone_backstop.level();

@@ -133,6 +133,23 @@
 	/delete-property/ power-domains;
 };
 
+&i2c0 {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+};
+
+/* The Air policy keeps the HDMI and card reader buses off. */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c4 {
+	status = "okay";
+};
+
 &sound_jack {
 	compatible = "apple,j604-macaudio-jack", "apple,macaudio";
 	model = "MacBook Pro J604 Jack";
@@ -140,6 +157,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J604";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -158,6 +177,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -171,6 +191,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -184,6 +205,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -197,6 +219,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -210,6 +233,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -223,6 +247,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -421,10 +446,47 @@
 
 /*
  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
- * the SMC's gP19 (function-sd_pwr_en).
+ * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
+ * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
+ * ordinary RID-to-SID routing next to the managed radio port.
+ *
+ * Explicit status = "okay" is required on ps_apcie_gp and ps_apcie_sys_gp
+ * so t8132_pmgr_policy() does not inject status = "disabled" from the J713
+ * baseline and block dart_apcie2 from probing; keep ps_apcie_sys_gp
+ * always-on while pcie0 has no explicit power-domains reference.
+ *
+ * The GL9755's card detect and write protect are active high (ADT
+ * pcie-sdreader card-detect-polarity and write-protect-polarity = 1).
  */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
 &port02 {
 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+
+	sdhci0: mmc@0,0 {
+		compatible = "pci17a0,9755";
+		reg = <0x20000 0 0 0 0>;
+		cd-inverted;
+		wp-inverted;
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 1 2>,
+		    <0x200 &dart_apcie2 1 1>;
 };
 
 /*
@@ -851,3 +913,31 @@
 };
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/*
+ * J604 CLPC per-cluster all-core and sustained CPU-rail limits (applied
+ * outside the low-power platform profile, i.e. balanced and performance on
+ * both AC and battery; J604 has no High Power mode):
+ * - P-cluster all-core ceiling 3936 MHz, sustained floor 3096 MHz.
+ * - E-cluster ceiling 2808 MHz only while E is near saturation and P-cores
+ *   are busy across the 100 ms window (avoiding the 2892 MHz power cliff
+ *   while leaving E-only and partial-E workloads uncapped).
+ * - Sustained CPU power target 13.5 W summed across the CPU cluster rails
+ *   (PP0b P-cluster + PPbb E-cluster, excluding GPU PP1b and display).
+ * - Wiring apple,smc also enables the existing low-power SMC PHPC power
+ *   budgeting loop whenever the boot loader passes Low Power mode values.
+ */
+&cpufreq_e {
+	apple,slow-cluster-busy-max-mhz = <2808>;
+};
+
+&cpufreq_p {
+	apple,all-core-frequency-max-mhz = <3936>;
+	apple,sustained-frequency-min-mhz = <3096>;
+};
+
+&clpc {
+	apple,smc = <&smc>;
+	apple,sustained-power-key-ids = "PP0b", "PPbb";
+	apple,sustained-power-mw = <13500>;
+};

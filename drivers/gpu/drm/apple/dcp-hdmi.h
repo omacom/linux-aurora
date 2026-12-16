@@ -262,4 +262,22 @@ void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why);
 /* dcp.c: the unplug held for a powered-off HDMI output is over. */
 void dcp_hdmi_off_hold_end(struct apple_dcp *dcp);
 
+/*
+ * Fixed HDMI HPD dropped for >2 ms and held high again while dptxport[0] stayed
+ * connected and DCP kept its mode valid (for example, a sink input switch on an
+ * HDMI 2.1 FRL display). Because dcp_dptx_connect_raw() returns early when
+ * dptxport[0].connected is already set, DCP never retrains the DP-to-HDMI
+ * converter unless the driver invalidates the stale mode and queues a retrain.
+ */
+static inline bool dcp_hdmi_hpd_retrain_needed(bool was_connected,
+					       bool hpd_dropped,
+					       bool mode_valid,
+					       bool mode_changing,
+					       bool fixed_connected,
+					       bool typec_borrowed)
+{
+	return was_connected && hpd_dropped && mode_valid && !mode_changing &&
+	       fixed_connected && !typec_borrowed;
+}
+
 #endif /* __APPLE_DCP_HDMI_H__ */

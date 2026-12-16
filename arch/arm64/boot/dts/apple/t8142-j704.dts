@@ -343,6 +343,11 @@
 	status = "okay";
 };
 
+/* aura (mcc_init_m5) turns the system level cache on; the driver confirms it and flushes on shutdown. */
+&mcc {
+	status = "okay";
+};
+
 #include "t8142-j704-display.dtsi"
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j704-peripherals.dtsi"
@@ -356,6 +361,7 @@
 #include "t8142-j704-hdmi.dtsi"
 #include "t8142-j704-audio.dtsi"
 #include "t8142-j704-usbc-display.dtsi"
+#include "t8142-j704-usb4.dtsi"
 #include "t8142-j813-dpaudio.dtsi"
 
 /* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */

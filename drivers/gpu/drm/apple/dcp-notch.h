@@ -33,6 +33,19 @@ struct dcp_panel_cutout {
 	u32 top_radius, bottom_radius;
 };
 
+struct dcp_panel_corner_radius {
+	u32 top_left, top_right, bottom_right, bottom_left;
+	bool valid;
+};
+
+struct dcp_panel_geometry {
+	u32 panel_width, panel_height;
+	struct dcp_panel_corner_radius corners;
+	u32 cutout_join_left, cutout_join_right;
+	u32 safe_top, safe_bottom, safe_left, safe_right;
+	bool valid;
+};
+
 static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
 					 u32 notch_rows)
 {
@@ -48,6 +61,142 @@ static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
 	       cutout->top_radius <= height &&
 	       cutout->bottom_radius <= height - cutout->top_radius &&
 	       (cutout->y || !cutout->top_radius);
+}
+
+#define DCP_PANEL_MAX_CORNER_RADIUS 512U
+
+static inline bool
+dcp_panel_corner_radius_valid(const struct dcp_panel_corner_radius *corners,
+			      u32 panel_width, u32 panel_height)
+{
+	if (!corners || !corners->valid)
+		return false;
+	if (panel_width && panel_height)
+		return corners->top_left <= panel_width &&
+		       corners->top_right <= panel_width - corners->top_left &&
+		       corners->bottom_left <= panel_width &&
+		       corners->bottom_right <= panel_width - corners->bottom_left &&
+		       corners->top_left <= panel_height &&
+		       corners->bottom_left <= panel_height - corners->top_left &&
+		       corners->top_right <= panel_height &&
+		       corners->bottom_right <= panel_height - corners->top_right;
+	return corners->top_left <= DCP_PANEL_MAX_CORNER_RADIUS &&
+	       corners->top_right <= DCP_PANEL_MAX_CORNER_RADIUS &&
+	       corners->bottom_right <= DCP_PANEL_MAX_CORNER_RADIUS &&
+	       corners->bottom_left <= DCP_PANEL_MAX_CORNER_RADIUS;
+}
+
+static inline bool
+dcp_panel_cutout_join_valid(u32 join_left, u32 join_right,
+			    const struct dcp_panel_cutout *cutout,
+			    const struct dcp_panel_corner_radius *corners)
+{
+	u32 tl = (corners && corners->valid) ? corners->top_left : 0;
+	u32 tr = (corners && corners->valid) ? corners->top_right : 0;
+	u32 max_v, right_margin;
+
+	if (!cutout || !cutout->width || cutout->y)
+		return !join_left && !join_right;
+	if (cutout->bottom_radius > cutout->height ||
+	    cutout->x > cutout->panel_width ||
+	    cutout->width > cutout->panel_width - cutout->x)
+		return false;
+	max_v = cutout->height - cutout->bottom_radius;
+	right_margin = cutout->panel_width - cutout->x - cutout->width;
+	return join_left <= max_v && join_right <= max_v &&
+	       join_left <= cutout->x && tl <= cutout->x - join_left &&
+	       join_right <= right_margin && tr <= right_margin - join_right;
+}
+
+static inline bool dcp_panel_corner_clears(u32 inset_a, u32 inset_b, u32 r)
+{
+	u64 dx, dy;
+
+	if (!r || inset_a >= r || inset_b >= r)
+		return true;
+	dx = r - inset_a;
+	dy = r - inset_b;
+	return dx * dx + dy * dy <= (u64)r * r;
+}
+
+static inline void
+dcp_panel_default_safe_insets(struct dcp_panel_geometry *geo, u32 notch_rows)
+{
+	u32 top = notch_rows;
+	u32 bottom = 0;
+
+	if (geo->corners.valid) {
+		u32 top_r = geo->corners.top_left > geo->corners.top_right ?
+			    geo->corners.top_left : geo->corners.top_right;
+		u32 bot_r = geo->corners.bottom_left > geo->corners.bottom_right ?
+			    geo->corners.bottom_left : geo->corners.bottom_right;
+
+		if (top_r > top)
+			top = top_r;
+		bottom = bot_r;
+	}
+	geo->safe_top = top;
+	geo->safe_bottom = bottom;
+	geo->safe_left = 0;
+	geo->safe_right = 0;
+}
+
+static inline bool
+dcp_panel_safe_insets_valid(u32 top, u32 bottom, u32 left, u32 right,
+			    u32 panel_width, u32 panel_height, u32 notch_rows,
+			    const struct dcp_panel_corner_radius *corners)
+{
+	if (!panel_width || !panel_height ||
+	    top < notch_rows || top >= panel_height ||
+	    bottom >= panel_height - top ||
+	    left >= panel_width || right >= panel_width - left)
+		return false;
+	if (corners && corners->valid) {
+		if (!dcp_panel_corner_clears(top, left, corners->top_left) ||
+		    !dcp_panel_corner_clears(top, right, corners->top_right) ||
+		    !dcp_panel_corner_clears(bottom, right, corners->bottom_right) ||
+		    !dcp_panel_corner_clears(bottom, left, corners->bottom_left))
+			return false;
+	}
+	return true;
+}
+
+static inline bool
+dcp_panel_geometry_valid(const struct dcp_panel_geometry *geo,
+			 const struct dcp_panel_cutout *cutout, u32 notch_rows)
+{
+	if (!geo || !geo->valid || !geo->panel_width || !geo->panel_height)
+		return false;
+	if (cutout && cutout->width) {
+		if (!dcp_panel_cutout_valid(cutout, notch_rows) ||
+		    cutout->panel_width != geo->panel_width ||
+		    cutout->panel_height != geo->panel_height)
+			return false;
+	}
+	if (geo->corners.valid &&
+	    !dcp_panel_corner_radius_valid(&geo->corners, geo->panel_width,
+					   geo->panel_height))
+		return false;
+	if (!dcp_panel_cutout_join_valid(geo->cutout_join_left,
+					 geo->cutout_join_right,
+					 cutout, &geo->corners))
+		return false;
+	return dcp_panel_safe_insets_valid(geo->safe_top, geo->safe_bottom,
+					   geo->safe_left, geo->safe_right,
+					   geo->panel_width, geo->panel_height,
+					   notch_rows, &geo->corners);
+}
+
+static inline u32 dcp_panel_ppi(u32 panel_width, int width_mm)
+{
+	u64 num, den, ppi;
+
+	if (!panel_width || width_mm <= 0)
+		return 0;
+	num = (u64)panel_width * 254ULL + (u64)width_mm * 5ULL;
+	den = (u64)width_mm * 10ULL;
+	ppi = num / den;
+	return ppi > ~(u32)0 ? ~(u32)0 : (u32)ppi;
 }
 
 /* Values of the "notch" connector property. */

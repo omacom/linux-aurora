@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Rear ports 1-3 of the M5 Pro Mac mini and M5 Ultra Mac Studio. */
+
+#include "t6050-j714s-left-usb4.dtsi"
+#include "t6050-atc1-dp-tunnel.dtsi"
+#include "t6050-atc0-enable.dtsi"
+#include "t6050-atc2-dp-tunnel.dtsi"
+
+/* Aura supplies the third router's setup and host DROM from this machine. */
+/ {
+	aliases {
+		usb4-2-acio = &acio2;
+		usb4-2-nhi = &acio2_nhi;
+		usb4-2-pcie = &apciec2;
+	};
+};
+
+&acio2_nhi {
+	apple,thunderbolt-drom = [00];
+};
+
+&ps_atc2_common {
+	status = "okay";
+};
+
+&ps_atc2_usb_aon {
+	status = "okay";
+};
+
+&ps_atc2_phymxwrap {
+	status = "okay";
+};
+
+&ps_atc2_usb {
+	status = "okay";
+};
+
+&ps_atc2_cio {
+	status = "okay";
+};
+
+&ps_atc2_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc2_cio_usb {
+	status = "okay";
+};
+
+&ps_atc2_cio_auss {
+	status = "okay";
+};
+
+&ps_atc2_pcie {
+	power-domains = <&ps_atc2_common>, <&ps_atc2_usb_aon>;
+	status = "okay";
+};
+
+&atc2_phy_mbox {
+	status = "okay";
+};
+
+&atc2_xbar {
+	status = "okay";
+};
+
+&usb_drd2_dart_0 {
+	status = "okay";
+};
+
+&usb_drd2_dart_1 {
+	status = "okay";
+};

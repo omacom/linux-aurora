@@ -14,7 +14,81 @@ Description:
 		A cutout attached to the top edge has y and top_radius zero.
 		The notch_rows field is the number of rows omitted when the
 		panel uses its notch-free timing. The coordinates are always
-		in the full-panel coordinate space.
+		in native physical panel pixels, independent of compositor
+		integer or fractional scaling and of display-controller scaled
+		virtual modes. Userspace compositors and shells mapping these
+		values into logical layout coordinates must divide by the
+		effective output scale factor (equivalently multiply by
+		logical_width / panel_width and logical_height / panel_height).
+
+What:		/sys/class/drm/cardN-eDP-M/corner_radius
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only outer corner radii of the built-in display's active
+		area. Present only when the panel describes its corner radii.
+		The file contains four space-separated unsigned integers, in
+		native full-panel pixels, clockwise from the upper-left corner:
+
+		top_left top_right bottom_right bottom_left
+
+		Zero indicates a sharp 90-degree corner. The radii are always
+		in the full-panel coordinate space; when notch-hidden mode
+		crops the top band, the active scanout starts below the top
+		corners.
+
+What:		/sys/class/drm/cardN-eDP-M/panel_geometry
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only full display geometry of the built-in panel, in
+		native full-panel pixels (origin at the upper-left corner of
+		the physical panel) plus physical dimensions for millimetre
+		conversion. Present whenever the panel describes its native
+		size in Device Tree. Each line is "<key> <values...>":
+
+		panel_width <px>
+			Full native panel width in pixels.
+		panel_height <px>
+			Full native panel height in pixels, including any
+			reserved notch rows.
+		width_mm <mm>
+			Physical active width of the full panel in millimetres
+			(0 if unknown).
+		height_mm <mm>
+			Physical active height of the full panel in millimetres
+			(0 if unknown).
+		adj_height_mm <mm>
+			Physical height below the reserved notch rows in
+			millimetres (0 when notch_rows is 0 or height_mm is 0).
+		ppi <ppi>
+			Native pixel density in pixels per inch, derived from
+			panel_width and width_mm (0 if width_mm is 0).
+		corner_radius <top_left> <top_right> <bottom_right> <bottom_left>
+			Outer active-area corner radii clockwise from upper-left
+			in native pixels (0 for sharp 90-degree corners).
+		notch_rows <px>
+			Number of reserved rows at the top edge omitted in
+			notch-free timing (0 when the panel has no notch).
+		safe_area <x> <y> <width> <height>
+			Unobstructed safe rectangle in full-panel native pixels,
+			clear of both reserved notch rows and rounded display
+			corners.
+		cutout <x> <y> <width> <height> <top_radius> <bottom_radius> <join_left> <join_right>
+			Camera cutout bounding box, corner radii, and concave
+			top-edge join fillet radii in full-panel native pixels.
+			All eight fields are zero when the panel has no cutout.
+			A top-edge notch has y and top_radius zero and optional
+			non-zero join_left/join_right concave fillets where its
+			vertical walls meet the top edge; a floating pill has
+			y > 0, top_radius > 0, and join_left/join_right zero.
+		camera_above_active_area <0|1>
+			1 when the built-in camera sits in the bezel above the
+			active display area with no cutout, 0 otherwise.
+		scanout_offset_y <px>
+			Current vertical crop offset of the active scanout in
+			full-panel native pixels (0 in full-panel mode or on
+			non-notched displays; notch_rows in notch-hidden mode).
 
 What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
 Date:		December 2026
@@ -28,11 +102,61 @@ What:		/sys/class/drm/cardN-eDP-M/capture_privacy_indicator
 Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org
 Description:
-		Present and reads "kernel" when the kernel itself draws the
-		camera and microphone capture indicator on this built-in panel,
-		above the planes userspace commits, for every built-in capture
-		device. A desktop that draws its own
-		capture indicator should not draw it on such a connector. An
-		absent file only means the kernel does not cover every built-in
-		capture device there: it may still draw the indicator for some
-		of them, such as the camera alone.
+		Present when every built-in capture device next to this panel
+		(camera, microphone array and, where the machine has one, the
+		low-power microphone) is gated on it. Reads "kernel" while the
+		capture privacy core enforces (capture_privacy.mode 1 or 2):
+		the kernel draws the indicator in a swap slot of its own, above
+		everything userspace commits, and no device captures without
+		it while the panel is lit. Reads "none" in mode 0. A desktop
+		that draws its own capture indicator may leave it out on this
+		connector while it reads "kernel", and keeps it on every other
+		display and while this panel is dark. An absent file only means
+		the kernel does not gate every built-in capture device here; the
+		per-device capture_privacy_indicator files (see
+		sysfs-capture-privacy-indicator) say which ones it does.
+
+What:		/sys/class/drm/cardN-eDP-M/capture_indicator
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only live state, bounding box and rendered style of the
+		kernel capture privacy indicator on this built-in panel.
+		Present whenever the panel has a kernel indicator swap surface.
+		The file contains six space-separated fields:
+
+		state x y w h style
+
+		state:
+			off     - no indicator is currently presented
+			camera  - camera capture indicator is presented
+			mic     - microphone capture indicator is presented
+			both    - both camera and microphone indicators are
+				  presented
+
+		x y w h:
+			Four unsigned integers giving the bounding rectangle of
+			the presented indicator in native physical active-mode
+			scanout pixels (origin at the upper-left of the active
+			scanout, so matching the full panel when uncropped and
+			relative to the visible top edge in notch-hidden mode).
+			Values are always in native physical panel pixels,
+			independent of compositor integer or fractional display
+			scaling and of display-controller scaled virtual modes;
+			userspace must divide by the effective output scale
+			factor (logical_width / panel_width) to convert into
+			logical coordinates. Reads "0 0 0 0" when state is
+			"off".
+
+		style:
+			none    - when state is "off"
+			dot     - solid/split dot
+			outline - cutout outline (notch U or PROLED pill)
+			bar     - top-edge bar (basic panel or cropped mode)
+
+		Every transition that changes state, rectangle or style calls
+		sysfs_notify() on this attribute (waking poll/epoll on
+		POLLPRI | POLLERR) and emits a KOBJ_CHANGE uevent on the
+		connector carrying CAPTURE_INDICATOR=<state> <x> <y> <w> <h>
+		<style>, so compositors and shells can reserve exact clearance
+		dynamically without polling.

@@ -169,8 +169,10 @@ pub(crate) fn layout_and_window(command: &Validated, clusters: u32, programs: Re
     let geometry = parameter_geometry(layout.tvb_blocks)?;
     let mesh_storage = compact::mesh_storage()?.map(|(_, bytes)| bytes);
     // The context state a pair allocates for each command slot (`Generation::allocate_state`).
-    let state = super::generation::Layout::m5(board.ok_or(EINVAL)?).bytes;
-    let (layout, reserved) = m5_layout(layout, pass, clusters, geometry, mesh_storage, state)?;
+    let board = board.ok_or(EINVAL)?;
+    let state = super::generation::Layout::m5(board).bytes;
+    let (layout, reserved) = m5_layout(
+        layout, pass, clusters, geometry, mesh_storage, state, board.compact_window_bytes())?;
     Ok((layout, Some(reserved)))
 }
 
@@ -189,15 +191,16 @@ fn m5_slices(layout: target::Layout, pass: &RenderPass, clusters: u32,
 /// The M5 layout of `pass` from its G17P layout, and the compact-window bytes a pair built for
 /// it reserves ([`pair_window_bytes`]) with `mesh_storage` bytes of task-stage mesh storage.
 fn m5_layout(layout: target::Layout, pass: &RenderPass, clusters: u32,
-    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize)
+    geometry: crate::g17::buffer::BlockGeometry, mesh_storage: Option<usize>, state: usize,
+    window_bytes: u64)
     -> Result<(target::Layout, usize)> {
     let layout = m5_slices(layout, pass, clusters, geometry)?;
     // A pair maps its objects in the client's compact window, whose 32-bit offsets make it
-    // 4 GiB. A layout whose pair does not fit there on its own can never be mapped: refuse it
-    // as memory that cannot be had, before any of it is allocated. SUBMIT derives the layout,
-    // so the refusal is the ioctl's.
+    // 4 GiB (or its board-reserved slice on G17P). A layout whose pair does not fit there on its
+    // own can never be mapped: refuse it as memory that cannot be had, before any of it is
+    // allocated. SUBMIT derives the layout, so the refusal is the ioctl's.
     let reserved = pair_window_bytes(&layout, clusters, geometry, state, mesh_storage)?;
-    if reserved as u64 > compact::WINDOW_BYTES {
+    if reserved as u64 > window_bytes {
         return Err(ENOMEM);
     }
     Ok((layout, reserved))
@@ -249,14 +252,16 @@ pub(crate) fn controls(
         board,
         fragment_event_control: regs::fragment_event_control(true, 1),
         ta: stage(0x4054b), fragment: stage(0x104054b),
-        ta_tile_control: 0x10c08860, ta_dispatch_control: 0x700,
+        ta_tile_control: if board.g17p_regs() { 0x8860 } else { 0x10c08860 },
+        ta_dispatch_control: 0x700,
         fragment_raster_control: 0x200000ff0200, fragment_tile_flags: 0x200003717f,
         store_pipeline_2_bind: pass.eot_rsrc_spec << 32,
         store_pipeline_2: pass.usc_base + u64::from(pass.eot_offset & !7),
         partial_store_pipeline_2_bind: pass.partial_eot_rsrc_spec << 32,
         partial_store_pipeline_2: pass.usc_base + u64::from(pass.partial_eot_offset & !7),
         partial_tile_flags: 0x200000,
-        aux_fb_flags: 0x10c000 | u64::from(pass.few_primitives)
+        aux_fb_flags: (if board.g17p_regs() { 0xc000 } else { 0x10c000 })
+            | u64::from(pass.few_primitives)
             | (u64::from(pass.depth_bias_is_int) << 18),
         aux_fb_control: 0x100000,
     })
@@ -355,7 +360,7 @@ mod tests {
         let layout = target::Layout::new(&pass, 8, RegisterPrograms::G17P)?;
         let geometry = BlockGeometry::m5(RAM,
             (layout.tvb_blocks * BlockGeometry::M5_BLOCK_BYTES) as u64)?;
-        m5_layout(layout, &pass, 8, geometry, mesh, STATE).map(|(_, bytes)| bytes)
+        m5_layout(layout, &pass, 8, geometry, mesh, STATE, WINDOW as u64).map(|(_, bytes)| bytes)
     }
 
     /// The same with the default mesh storage.
@@ -559,5 +564,116 @@ mod tests {
             assert_eq!(fast.record_stride().unwrap(), full.record_stride().unwrap());
             assert_eq!(fast.tpc_capacity().unwrap(), full.tpc_capacity().unwrap());
         }
+    }
+
+    #[test]
+    fn j700_g17p_silicon_render_registers_and_template() {
+        use crate::g17::fw::{
+            m5::{
+                initdata::J700_26B123,
+                render_assembly::COMMAND_STORAGE_BYTES,
+                render_registers as regs,
+                render_template,
+            },
+            render::{Deflake, RenderArgs, RenderResources, RenderStage},
+            render_rt::RayQueryStage,
+        };
+        const LOW: u64 = 0x10_0200_0000;
+        const STATUS: u64 = 0xffff_fc20_0020_0000;
+        let mut pass = pass(64, 1, 32, false);
+        pass.sample_size = 8;
+        pass.usc_base = 0x100_0000_0000;
+        pass.vdm_va = 0x10_0080_0000;
+        pass.scissor_va = 0x40_0000_1000;
+        pass.depth_bias_va = 0x40_0000_2000;
+        let mut resources: RenderResources = unsafe { core::mem::zeroed() };
+        resources.context_id = 1;
+        resources.context_generation = 1;
+        resources.free_list_control_va = STATUS;
+        resources.kick_record_va = STATUS + 0x100;
+        resources.pb_va = STATUS + 0x200;
+        resources.scene_va = LOW + 0x1_0000;
+        resources.scene_end_va = LOW + 0x2_0000;
+        resources.tilemap_va = LOW + 0x3_0000;
+        resources.layermeta_va = LOW + 0x4_0000;
+        resources.heapmeta_va = LOW + 0x4_0000;
+        resources.tpc_va = LOW + 0x5_0000;
+        resources.tpc_size = 2048;
+        resources.deflake_va = LOW + 0x6_0000;
+        resources.ta_status_va = STATUS + 0x400;
+        resources.fragment_status_va = STATUS + 0x500;
+        resources.aux_fb_va = LOW + 0x7_0000;
+        resources.timestamp_va = STATUS + 0x600;
+        let stage = |qid, off| RenderStage {
+            qid,
+            descriptor_va: LOW + off,
+            state_word: 1,
+            stamp_va: STATUS + 0x700 + off,
+            aux_stamp_va: STATUS + 0x800 + off,
+        };
+        let extra = regs::TaExtra {
+            gtp1: 0, gtp2: 0, gtp4: 0, gtp5: 0, gtp6: 0, gtp7: 0,
+            segment_control: 1, segment_index: 0, min_free_tvb_pages: 48,
+            scs_bracket: 0, matrix_bracket: 0, j813: true,
+        };
+        let mut args = RenderArgs {
+            pass: &pass,
+            ray_query: [RayQueryStage::NONE; 2],
+            resources: &resources,
+            ordinal: 0,
+            ta_notify: false,
+            ta: stage(2, 0),
+            fragment: stage(3, 0x4000),
+            programs: RegisterPrograms::G17P,
+            ta_mode_1: false,
+            clusters: J700_26B123.clusters,
+            deflake: Deflake::ONE_CLUSTER,
+        };
+        let mut workspace = KBox::<regs::Workspace>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: Workspace is integer-only.
+        let mut workspace = unsafe {
+            core::ptr::write_bytes(workspace.as_mut_ptr(), 0, 1);
+            workspace.assume_init()
+        };
+        let mut storage = KVVec::with_capacity(COMMAND_STORAGE_BYTES, GFP_KERNEL).unwrap();
+        storage.resize(COMMAND_STORAGE_BYTES, 0u8, GFP_KERNEL).unwrap();
+        let mut template = render_template::TemplateSlot::new_box().unwrap();
+        let controls = controls(&pass, &J700_26B123).unwrap();
+        use render_template::Path;
+        for (ordinal, expected) in [(0u64, Path::Full), (1, Path::Verified), (2, Path::Patched)] {
+            args.ordinal = ordinal;
+            let mut fields = inputs(&args, [STATUS + 0x300, STATUS + 0x340], 0).unwrap();
+            regs::apply_pass(&args, &controls, &mut fields).unwrap();
+            let (_, path) = render_template::encode(
+                &mut storage, LOW, 1, &args, &controls, extra,
+                regs::FragmentDispatch { words: [0; 2] }, &fields, &mut workspace, &mut template,
+            ).unwrap();
+            assert_eq!(path, expected);
+        }
+        let ta = workspace.ta.registers();
+        let find = |list: &[crate::g17::fw::kick::RegisterWrite], reg: u32| {
+            list.iter().find(|w| w.reg == reg).map(|w| w.value)
+        };
+        // 64x64 -> mtile_x=4, mtile_y=4; G17P 9-bit fields: (12) | (8<<9) | (4<<18) = 0x10100c
+        assert_eq!(find(ta, 0x1c069), Some(0x10100c));
+        assert_eq!(find(ta, 0x1c071), Some(0x10100c));
+        assert_eq!(find(ta, 0x1c8f8), Some(0x8860));
+        assert!(find(ta, 0x1ca50).is_none());
+        assert!(find(ta, 0x1ca70).is_none());
+        let frag = &workspace.fragment[..workspace.fragment_count];
+        assert!(find(frag, 0x100b1).is_some());
+        assert!(find(frag, 0x100d9).is_some());
+        assert!(find(frag, 0x100b8).is_some());
+        assert!(find(frag, 0x16469).is_none());
+        assert!(find(frag, 0x16471).is_none());
+        assert!(find(frag, 0x16138).is_none());
+        assert!(find(frag, 0x153b1).is_none());
+        assert!(find(frag, 0x153b9).is_none());
+        // 32x32 * 8B * 1 sample / 2048 = 4 tile-buffer blocks.
+        assert_eq!(find(frag, 0x10051), Some(4));
+        // 64x64 -> tiles_x=2, tiles_y=2; G17P 0x16068 places tiles_x-1 at <<44, tiles_y-1 at <<53.
+        let ts = find(frag, 0x16068).unwrap();
+        assert_eq!((ts >> 44) & 0x1ff, 1);
+        assert_eq!((ts >> 53) & 0x1ff, 1);
     }
 }

@@ -45,15 +45,15 @@ BOARDS = {
     "t6050-j716s": None,
     "t6050-j775d": None,
 }
-J716C_FANS = ["fan-F0Ac", "fan-F1Ac"]
+J716C_FANS = ["fan-f0ac", "fan-f1ac"]
 
 # J716c #2208 description without active trip properties (must stay off).
 J716C_2208_NO_TRIP = """
 #include "hwmon-fan-dual.dtsi"
 &smc_hwmon {
 	status = "okay";
-	fan-F0Ac { apple,fan-mode = "F0md"; apple,fan-manual-control; };
-	fan-F1Ac { apple,fan-mode = "F1md"; apple,fan-manual-control; };
+	fan-f0ac { apple,fan-mode = "F0md"; apple,fan-manual-control; };
+	fan-f1ac { apple,fan-mode = "F1md"; apple,fan-manual-control; };
 };
 """
 
@@ -65,8 +65,8 @@ J716C_2208_WITH_TRIP = """
 	apple,soc-die-fan-trip-millicelsius = <98000>;
 	apple,soc-die-fan-hysteresis-millicelsius = <16000>;
 	apple,soc-die-fan-hold-ms = <30000>;
-	fan-F0Ac { apple,fan-mode = "F0md"; apple,fan-manual-control; };
-	fan-F1Ac { apple,fan-mode = "F1md"; apple,fan-manual-control; };
+	fan-f0ac { apple,fan-mode = "F0md"; apple,fan-manual-control; };
+	fan-f1ac { apple,fan-mode = "F1md"; apple,fan-manual-control; };
 };
 """
 

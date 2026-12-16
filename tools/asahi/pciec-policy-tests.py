@@ -3060,6 +3060,87 @@ def test_cio_tbt_switch_recheck(out, acio):
     run_cases(out, cases, extra_flags=('-Wextra', '-Wno-unused-parameter'))
 
 
+CIO_LINK_RETRY_FIXTURE = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+typedef unsigned long long u64;
+struct work_struct { int unused; };
+struct apple_cio {
+    struct work_struct link_lost_work;
+    int lock, tbt_switch, sleep_phase, link_lost_limit;
+    unsigned current_cable_info, target_cable_info, start_gen, link_lost_gen;
+    unsigned link_lost_cycles;
+    u64 link_lost_cycle_activity;
+    bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
+};
+#define container_of(p, type, member) ((type *)(p))
+#define to_delayed_work(w) (w)
+#define APPLE_CIO_SLEEP_OPEN 0
+#define APPLE_CIO_LINK_LOST_CYCLES 3
+#define APPLE_CIO_LINK_LOST_INTERVAL 10000
+#define APPLE_CIO_LINK_LOST_MS 3000
+#define system_freezable_wq 1
+#define msecs_to_jiffies(ms) (ms)
+#define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define __ratelimit(p) true
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v, x) ((v) = (x))
+#define scoped_cond_guard(name, fail, p) if (*(p)) { fail; } else
+static int pending, probes, notifications;
+static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
+{
+    assert(!acio->lock);
+    probes++;
+    *activity = 42;
+    return false;
+}
+static void typec_thunderbolt_switch_notify(int sw) { notifications++; }
+static void queue_delayed_work(int wq, struct work_struct *work, int ms)
+{
+    assert(ms > 0);
+    if (!pending)
+        pending = ms;
+}
+static void mod_delayed_work(int wq, struct work_struct *work, int ms) { pending = ms; }
+/* PRODUCTION */
+int main(void)
+{
+    struct apple_cio port = { .lock = 1, .current_cable_info = 1,
+                              .target_cable_info = 1, .start_gen = 4, .link_lost_gen = 4 };
+
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(pending == APPLE_CIO_LINK_LOST_MS && !probes && !notifications);
+    assert(!port.link_lost_cycles);
+    pending = 1; /* A newer event has already queued an earlier check. */
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(pending == 1);
+    pending = port.lock = 0;
+    port.start_gen++;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(!pending && !probes && !notifications);
+    port.link_lost_gen = port.start_gen;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(probes == 1 && notifications == 1 && port.link_lost_cycles == 1);
+    puts("PASS: busy CIO link check defers without replacing newer work");
+    return 0;
+}
+'''
+
+
+def test_cio_link_retry(out, acio):
+    worker = function(acio, 'apple_cio_link_lost_work')
+    cases = {
+        'cio-link-retry-production': worker,
+        'cio-link-drop-retry': worker.replace('goto retry', 'return').replace('retry:', ''),
+        'cio-link-replace-newer': worker.replace('queue_delayed_work(', 'mod_delayed_work('),
+        'cio-link-ignore-generation': worker.replace('acio->start_gen != READ_ONCE(acio->link_lost_gen)', 'false'),
+    }
+    run_cases(out, {k: CIO_LINK_RETRY_FIXTURE.replace('/* PRODUCTION */', v)
+                    for k, v in cases.items()})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
@@ -3603,6 +3684,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_shared_phy_cio_sleep(out, acio, 't8112')
         test_cio_stop(out, acio)
         test_cio_tbt_switch_recheck(out, acio)
+        test_cio_link_retry(out, acio)
         cases = {
             'production': code,
             'm2-fallback': code.replace(

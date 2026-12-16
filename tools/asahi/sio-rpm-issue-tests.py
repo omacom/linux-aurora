@@ -216,6 +216,8 @@ def main():
     prelude = ""
     if "int (*terminate)(struct sio_chan *)" in sio_src:
         prelude = "#define SIO_STOP_QUIET_TERMINATE\n"
+    if "guard(mutex)(&sio->config_lock)" in sio_src:
+        prelude += "#define SIO_CONFIG_LOCK\n"
     code = prelude + (
         Path(__file__).with_suffix(".c")
         .read_text()

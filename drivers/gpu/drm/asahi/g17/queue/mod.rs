@@ -166,6 +166,8 @@ struct Pending {
     footprint: Option<Arc<super::hazard::Footprint>>,
     /// A compute command's claim, taken before its SUBMIT provisions its backing.
     claim: Option<super::context::ComputeClaim>,
+    /// True if this render belongs to an independent multi-render burst in this submit ioctl.
+    independent_burst: bool,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -285,7 +287,9 @@ impl<B: Backend> Queue<B> {
         inputs: &CollectedInputs,
         shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
-    ) -> Result {
+        doorbells: &mut job::InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
+    ) -> Result<bool> {
         let command = entry.command.as_ref().ok_or(EIO)?;
         let order = entry.order;
         let engine = Engine::of(command);
@@ -581,6 +585,7 @@ impl<B: Backend> Queue<B> {
             completion,
             entry.footprint.take(),
             batch_renders,
+            entry.independent_burst,
             checked_inputs,
             command_inputs,
             producers,
@@ -601,7 +606,8 @@ impl<B: Backend> Queue<B> {
             scheduler
                 .as_mut()
                 .ok_or(ENODEV)?
-                .enqueue(packet, dependencies, early, publication)?;
+                .enqueue(packet, dependencies, early, publication, doorbells, defer_doorbell)?;
+        let inline_published = fences.inline_published;
         fences.timestamp_waits = inherited_timestamp_waits;
         fences.producers = producer_check;
         self.sequence[index] = order.sequence;
@@ -613,7 +619,7 @@ impl<B: Backend> Queue<B> {
                 .map_err(|_| EIO)?;
         }
         self.frontiers[index].push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;
-        Ok(())
+        Ok(inline_published)
     }
     /// Finish parsing, validation and VM pinning before entering publication, into the
     /// empty `scratch`. Keeping this frame separate bounds the scheduler/ioctl stack depth.
@@ -696,6 +702,7 @@ impl<B: Backend> Queue<B> {
                     destinations: Some(destinations),
                     footprint,
                     claim: None,
+                    independent_burst: false,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -803,6 +810,20 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             )
             .unwrap_or(u16::MAX);
             let has_render = batch_renders != 0;
+            if batch_renders >= 2 {
+                let burst_mask = admission::independent_render_burst_mask(pending.len(), |idx| {
+                    let entry = &pending[idx];
+                    admission::BurstCmd {
+                        render: matches!(entry.command, Some(Validated::Render { .. })),
+                        order: entry.order,
+                        footprint: entry.footprint.as_deref(),
+                    }
+                });
+                for (idx, entry) in pending.iter_mut().enumerate() {
+                    entry.independent_burst =
+                        idx < u64::BITS as usize && (burst_mask & (1u64 << idx)) != 0;
+                }
+            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(
                 pending
@@ -957,20 +978,46 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let collected_inputs = CollectedInputs::collect(outputs.inputs())?;
             let shared_inputs = Inputs::from_collected(&collected_inputs, Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
-            for entry in pending.iter_mut() {
+            let backend = self.backend.clone();
+            let mut doorbells = job::InlineDoorbellGuard::new(&*backend);
+            let mut active_inline_engine: Option<Engine> = None;
+            let total = pending.len();
+            for i in 0..total {
+                let engine = pending[i].command.as_ref().map(Engine::of);
+                if active_inline_engine.is_some() && active_inline_engine != engine {
+                    doorbells.flush()?;
+                    active_inline_engine = None;
+                }
+                let next_same_engine = engine.is_some()
+                    && i + 1 < total
+                    && pending[i + 1].command.as_ref().map(Engine::of) == engine;
+                let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(
+                    active_inline_engine,
+                    engine,
+                    next_same_engine,
+                );
                 let guard = guards.next().ok_or(EIO)?;
-                self.enqueue(
+                let inline_published = self.enqueue(
                     id,
-                    entry,
+                    &mut pending[i],
                     guard,
                     &aggregate,
                     work_states.next(),
                     &collected_inputs,
                     shared_inputs.as_ref(),
                     batch_renders,
+                    &mut doorbells,
+                    defer_doorbell,
                 )?;
                 enqueued += 1;
+                if !next_same_engine || !inline_published {
+                    doorbells.flush()?;
+                    active_inline_engine = None;
+                } else {
+                    active_inline_engine = engine;
+                }
             }
+            doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();
@@ -1390,10 +1437,12 @@ impl<'a> EnqueueOrdering<'a> {
 #[kunit_tests(asahi_g17_cross_engine_timestamps)]
 mod tests {
     use super::*;
-    use crate::g17::{fence::independent, job::fence_status, status::VmStatus};
+    use crate::g17::{
+        fence::{independent, test_contexts},
+        job::fence_status,
+        status::VmStatus,
+    };
     use outstanding::Status as _;
-
-    static TEST_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
     struct TestEntry {
         ready: Fence,
@@ -1539,7 +1588,7 @@ mod tests {
 
     #[test]
     fn a_chain_behind_a_stalled_head_takes_one_link_per_command() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_count"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_count");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (links, _writer, _chain) = chain_behind_a_stalled_writer(&contexts, &status, 32);
         // The first render links the writer; every later one only its predecessor, whose
@@ -1551,7 +1600,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_publishes_after_its_stalled_head() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_order"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_order");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         // Every render finishes first. None may publish, or release its successors early, while
@@ -1570,7 +1619,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_fails_when_its_head_fails() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_error"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_error");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         for (publication, _) in chain.iter() {
@@ -1585,7 +1634,7 @@ mod tests {
 
     #[test]
     fn a_newest_predecessor_that_does_not_reach_keeps_the_older_link() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_newest"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_newest");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // A writes timestamps; B, newer, waits for nothing on the render queue (barrier NONE)
@@ -1605,7 +1654,7 @@ mod tests {
 
     #[test]
     fn independent_producers_keep_one_link_each() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_mn"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_mn");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // Compute timestamp writers independent of each other, and renders covering all of them
@@ -1623,7 +1672,7 @@ mod tests {
 
     #[test]
     fn a_rule_that_links_nothing_reaches_nothing() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_rules"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_rules");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // R1 writes timestamps. Query-accessing compute Q covers R1 but takes no cross-engine
@@ -1657,7 +1706,7 @@ mod tests {
     #[test]
     fn transitive_render_chains_publication_without_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Compute A writes a timestamp (has pending ordered host publication).
@@ -1732,7 +1781,7 @@ mod tests {
 
     #[test]
     fn predecessor_failing_after_prune_propagates_to_same_engine_successor() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_fail_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_fail_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (comp_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1786,7 +1835,7 @@ mod tests {
     #[test]
     fn query_access_waits_while_timestamped_overlap_chains_in_both_directions() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_dir_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_dir_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_ra) = test_entry(&contexts, &status, Some(true));
@@ -1871,7 +1920,7 @@ mod tests {
     #[test]
     fn settled_timestamp_free_publication_drops_contagion_and_host_waits() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settle"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settle");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1954,7 +2003,7 @@ mod tests {
     #[test]
     fn failed_settled_same_engine_entry_adds_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settled_err"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settled_err");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2036,7 +2085,7 @@ mod tests {
 
     #[test]
     fn compute_with_outputs_and_no_predecessors_publishes_on_finish() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_pub"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_pub");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let empty = frontier([]);
@@ -2083,7 +2132,7 @@ mod tests {
     #[test]
     fn no_query_access_compute_behind_render_chains_ordered_publication() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2151,7 +2200,7 @@ mod tests {
     #[test]
     fn query_access_waits_only_on_timestamp_writer_not_timestamp_free_chain() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_nots_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_nots_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Render A writes a timestamp; Render B has no timestamps and chains behind A.
@@ -2200,7 +2249,7 @@ mod tests {
 
     #[test]
     fn pruned_timestamp_waits_preserve_writers_across_outputs_and_rules() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_prune"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_prune");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
 

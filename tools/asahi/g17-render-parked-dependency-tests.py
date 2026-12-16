@@ -279,6 +279,7 @@ pub type PublicationBatch<'a> = DeferredBatch;
 impl DeferredBatch {
     fn new() -> Self { Self { failed: Vec::new(), finished: 0 } }
     fn ensure(&mut self) -> Result<&mut DeferredBatch> { Ok(self) }
+    fn doorbells_mut(&mut self) -> Option<&mut ()> { None }
     fn is_idle(&self) -> bool { self.failed.is_empty() }
     fn finish(&mut self) {
         assert!(!STATE_HELD.with(Cell::get), "fences signal off the device mutex");
@@ -349,6 +350,7 @@ impl Backend {
     fn admission_open(&self) -> Result { Ok(()) }
     fn render_pairs(&self, _: &Packet) -> u8 { 1 }
     fn render_direct(&self, _: &Arc<Packet>, _: u8, _: &mut rt::PublicationBatch<'_>) -> Option<Result> { None }
+    fn flush_inline_doorbell_inner(&self, _: &mut ()) -> Result { Ok(()) }
     fn acquire_render_with_ids(&self, _: &Arc<Packet>, early: Option<RenderLease>, _: bool) -> Result<(RenderLease, bool)> {
         Ok((early.unwrap_or(RenderLease(1)), false))
     }

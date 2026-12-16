@@ -653,11 +653,19 @@ impl Firmware {
                     let scan = self.session.fault_scan()?;
                     self.log_recovery_faults(scan.as_ref(), event);
                     let _ = self.drain_auxiliary_rings();
-                    let asid = scan
-                        .as_ref()
-                        .and_then(super::regs::FaultScan::first_latched)
-                        .map(|fault| ((fault.status >> 17) & 0x3f) as u32)
-                        .filter(|asid| *asid >= 1);
+                    // A scan has no ordering between latched faults. If the banks
+                    // disagree, use only the independent stage snapshot for guilt.
+                    let asid = scan.as_ref().and_then(|scan| {
+                        let context = |status: u64| ((status >> 17) & 0x3f) as u32;
+                        let first = context(scan.first_latched()?.status);
+                        if scan.entries().any(|entry| {
+                            entry.status & 1 != 0 && context(entry.status) != first
+                        }) {
+                            dev_warn!(self.dev(), "G16: conflicting fault bank contexts\n");
+                            return None;
+                        }
+                        (first != 0).then_some(first)
+                    });
                     let charged = self.mark_recovery(stage, event, asid)?;
                     if !logic::admit_restart(
                         charged,

@@ -12,9 +12,8 @@ config VIDEO_APPLE_ISP
 	depends on PM
 	depends on V4L_PLATFORM_DRIVERS
 	depends on VIDEO_DEV
-	# The camera indicator contract is exported by DRM_APPLE: a built-in
-	# ISP cannot link against a modular DRM_APPLE.
-	depends on DRM_APPLE || !DRM_APPLE
+	# Streams are admitted by the capture privacy core, not by the display driver.
+	select CAPTURE_PRIVACY
 	# MLVNR runs on the ANE: a built-in ISP cannot link against a modular ANE.
 	depends on DRM_ACCEL_ANE || !DRM_ACCEL_ANE
 	help

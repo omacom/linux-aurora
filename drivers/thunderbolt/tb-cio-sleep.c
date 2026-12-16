@@ -172,23 +172,30 @@ EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_prepare, "thunderbolt_apple");
 static int tb_cio_wait_links(struct tb *tb)
 {
 	/*
-	 * This runs inside the system's resume. A host that asks for it waits two rounds, a
-	 * little over 2 s: a cold start's training takes 0.45 s from the cable word, and a
-	 * router woken from its own sleep has its retimer's answer 23 ms after it (macOS).
+	 * This runs inside the system's resume. Two rounds, a little over 2 s, outlast a cold
+	 * start's training: it takes 0.45 s from the cable word, and a router woken from its
+	 * own sleep has its retimer's answer 23 ms after it (macOS). A host that asks for it
+	 * waits no longer than that for any peer. On the others a peer whose link still trains
+	 * has 30 rounds, and only an adapter that no peer is seen on is given up after two.
 	 */
-	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? 2 : 30;
+	const unsigned int cold = 2;
+	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? cold : 30;
 	struct tb_port *port;
 	int ret, lost = 0;
 
 	tb_switch_for_each_port(tb->root_switch, port) {
+		unsigned int tries, unplugged = 0;
 		ktime_t start = ktime_get();
-		unsigned int tries;
 
 		if (!tb_port_has_remote(port))
 			continue;
 		for (tries = 0; tries < max; tries++) {
 			ret = tb_wait_for_port(port, true);
 			if (ret)
+				break;
+			if (tb_port_state(port) != TB_PORT_UNPLUGGED)
+				unplugged = 0;
+			else if (++unplugged == cold)
 				break;
 			if (tries + 1 < max)
 				msleep(100);

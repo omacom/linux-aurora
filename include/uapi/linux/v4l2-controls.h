@@ -251,6 +251,23 @@ enum v4l2_colorfx {
 #define V4L2_CID_APPLE_AVD_AV1_REF_REUSE	(V4L2_CID_USER_APPLE_AVD_BASE + 0)
 
 /*
+ * Read only, AV1, always 1: the decoder takes every state a picture inherits
+ * from its references (pixels, frame size, frame type and order hints, the
+ * motion field, the CDFs of the primary reference and the previous segment
+ * ids) from the CAPTURE buffers that reference_frame_ts names, through
+ * ref_frame_idx and primary_ref_frame. Each picture stores that state with
+ * its own CAPTURE buffer for any refresh_frame_flags, and the driver never
+ * reads refresh_frame_flags. Userspace that does not know a picture's
+ * refresh_frame_flags when it queues the picture (its API does not carry
+ * the value) may set it to 0; reference_frame_ts, ref_frame_idx,
+ * primary_ref_frame and order_hints must still be exact. Loop filter
+ * deltas, segmentation features and global motion stay resolved by the
+ * userspace parser. Without this control, refresh_frame_flags must be the
+ * coded value.
+ */
+#define V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED	(V4L2_CID_USER_APPLE_AVD_BASE + 1)
+
+/*
  * The base for the Apple ISP camera driver controls.
  * We reserve 16 controls for this driver.
  */

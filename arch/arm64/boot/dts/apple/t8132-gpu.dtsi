@@ -71,6 +71,7 @@
 		dma-noncoherent;
 		apple,pmp = <&pmp>;
 		apple,clpc = <&clpc>;
+		#cooling-cells = <2>;
 		memory-region = <&gpu_ttbs>, <&gpu_pagetables>, <&gpu_handoff>,
 				<&gpu_shared_l2>, <&gpu_fw_text>, <&gpu_fw_data>;
 		memory-region-names = "ttbs", "pagetables", "handoff",

@@ -558,6 +558,24 @@ static void usb2_device_role_runs_usb2(void) {
  assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
  assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB4&&!configure_calls);
  assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4&&muxes==1);
+ /* T8103/T6000 with no_ss_device: USB3 drops to USB2 and restores on host swap with T8103 BIST. */
+ reset_machine(ATCPHY_GENERATION_T8103,"apple,t6000");hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB3;p.typec_mode=APPLE_ATCPHY_MODE_USB3;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB2&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==1&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB3&&p.typec_mode==APPLE_ATCPHY_MODE_USB3);
+ assert(configure_calls==2&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB3&&bist_old==1);
+ /* T8103/T6000 USB4 host-to-host link: device role keeps USB4 lanes untouched and PIPE on DUMMY. */
+ reset_machine(ATCPHY_GENERATION_T8103,"apple,t6000");hw.no_ss_device=true;hw.has_usb4=true;
+ p.mode=APPLE_ATCPHY_MODE_USB4;p.typec_mode=APPLE_ATCPHY_MODE_USB4;
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_DEVICE,0));
+ assert(p.usb2_device&&p.mode==APPLE_ATCPHY_MODE_USB4&&p.typec_mode==APPLE_ATCPHY_MODE_USB4);
+ assert(!configure_calls&&!p.host_active&&p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY&&!muxes);
+ assert(!atcphy_usb3_set_mode(&phy,PHY_MODE_USB_HOST,0));
+ assert(!p.usb2_device&&p.host_active&&p.mode==APPLE_ATCPHY_MODE_USB4&&!configure_calls);
+ assert(p.pipe_state==ATCPHY_PIPEHANDLER_STATE_USB4&&muxes==1);
 }
 static void target_mode_table_and_dirty(void) {
  reset(ATCPHY_GENERATION_T8103,false);struct typec_mux_state state={.mode=TYPEC_DP_STATE_D};struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};state.alt=&alt;

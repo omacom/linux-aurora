@@ -5,8 +5,8 @@
 //! With the shared `file.rs` additions (VM_STATUS and VM_STATUS_MIRROR from `supports_vm_status`,
 //! INDEPENDENT_QUEUES from `queue_limits`, SOFT_FAULTS suppressed by `soft_faults`, and
 //! VDM_USC_INVALIDATE, bit 40 in both numberings), the feature word is exactly 0x3e (0xbe with
-//! `g15_early_tiling`) plus bit 40. Never advertise SOFT_FAULTS, FEW_PRIMITIVES or
-//! RENDER_RAY_QUERY on G15S.
+//! `g15_early_tiling`) plus bit 40 and, on T6031, bit 38. G15S leaves SOFT_FAULTS,
+//! FEW_PRIMITIVES and RENDER_RAY_QUERY clear.
 
 use kernel::prelude::*;
 
@@ -93,7 +93,9 @@ pub(crate) fn accept_text_prefix() -> u64 {
 /// blocks above it, up to the 4095 posted at most, answer the synchronous requests of partial
 /// renders. It is read-only after boot and does not change the heap's backing.
 pub(crate) fn pb_max_blocks() -> u32 {
-    module_parameters::g15_pb_max_blocks.value().clamp(64, super::hw::tuning::PB_MAX_BLOCKS)
+    module_parameters::g15_pb_max_blocks
+        .value()
+        .clamp(64, super::hw::tuning::PB_MAX_BLOCKS)
 }
 
 /// The initial PB posting, in blocks: a fixed driver value, not a module parameter.
@@ -123,11 +125,9 @@ pub(crate) fn early_tiling() -> bool {
 
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
-    params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS as u64
-        | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS as u64;
-    if early_tiling() {
-        params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64;
-    }
+    params.features |= uapi::command_feature_flags(early_tiling(), gpu.cfg.layout.mesh_output);
+    // A positive spill bound requires a device-wide residency measurement.
+    params.max_mesh_workgroups = 0;
     params.gpu_generation = GPU_GENERATION;
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;

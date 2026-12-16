@@ -1104,9 +1104,16 @@ static void pf_tiered_eval_order_and_timers_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
 
 	misc->gov_primed = true;
+	misc->gov_last_ns = 0;
 	apple_pmgr_misc_complete(misc->dev);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
-	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	/*
+	 * The resume worker can finish and queue idle_work_prompt before
+	 * the flush starts. Check that it actually sampled the load.
+	 */
+	flush_delayed_work(&misc->idle_work);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_NE(test, misc->gov_last_ns, 0ULL);
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 }
@@ -1425,11 +1432,11 @@ static int pf_dt_floor_run(struct kunit *test, struct apple_pmgr_misc *misc,
 	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
 	misc->dev->of_node = np;
 	if (dev == DEV_FABRIC)
-		ret = apple_pmgr_fabric_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_FABRIC, prop, &misc->idle_fabric_default);
 	else if (dev == DEV_DCS)
-		ret = apple_pmgr_dcs_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DCS, prop, &misc->idle_dcs_pstate);
 	else
-		ret = apple_pmgr_disp_floor_init(misc);
+		ret = apple_pmgr_floor_init(misc, DEV_DISP, prop, &misc->idle_disp_pstate);
 	misc->dev->of_node = saved;
 	pf_dt_revert(&cs);
 	return ret;

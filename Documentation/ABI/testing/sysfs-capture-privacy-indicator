@@ -3,54 +3,68 @@ What:		/sys/class/video4linux/video<N>/capture_privacy_indicator
 Date:		December 2026
 Contact:	linux-sound@vger.kernel.org, linux-media@vger.kernel.org
 Description:
-		Read-only. Present on a capture device that reports whether
-		its driver provides a capture privacy indicator. Reads:
+		Read-only. Present on a built-in capture device that the
+		device tree places next to a built-in panel (see
+		Documentation/ABI/testing/sysfs-module-capture-privacy),
+		whatever the mode, and on an AOP microphone PCM that has no
+		indicator route. Reads:
 
 		kernel
-			The device delivers no sample until the kernel has
-			confirmed its indicator on the built-in panel, and keeps
-			the indicator in every frame the panel shows for as long
-			as it captures: while the panel is powered down nothing
-			is shown at all, and the first frame after it lights
-			again carries the indicator. A new camera or microphone
-			capture with the built-in panel off is admitted only
-			while another display is active. With every display off,
-			a new capture is refused.
+			The capture privacy core gates the device
+			(capture_privacy.mode 1 or 2). It delivers no sample
+			until the display reported a completed present that
+			carried the indicator on the built-in panel, and every
+			frame that panel presents while it captures carries it.
+			A lit panel that presents a frame without it ends the
+			capture. When the panel goes dark the capture ends
+			(capture_privacy.panel_off=revoke, the default) or runs
+			on uncovered (continue); when it lights again the
+			indicator must be confirmed again within a second or
+			the capture ends. A capture started while the panel is
+			dark is admitted only in mode 1 and only while another
+			display is lit, uncovered until the panel lights; with
+			no display lit it is refused.
 		none
-			The device captures without the kernel's indicator.
-			This includes camera and microphone devices on a boot
-			with apple_privacy.dangerous_bypass=1, active camera
-			streams while the built-in indicator lacks confirmed
-			coverage, and an AOP microphone with no display
-			indicator route, which reports "none" continuously while
-			its capture activity remains available to userspace.
+			The kernel makes no claim: capture_privacy.mode is 0, or
+			no display driver can ever show the indicator for this
+			device (booted with nomodeset, or its display is
+			disabled), or the device is a microphone next to a
+			display whose driver cannot draw the indicator on its
+			firmware, or the device is a camera with its own
+			hardware in-use light and capture_privacy.camera is
+			"auto" (the light is its indicator). Captures are not
+			gated.
+			An AOP microphone PCM with no indicator route reads
+			"none" continuously; its capture activity
+			(capture_active) remains available to userspace.
 
 		The file is created with the device, so it is visible to the
-		device's "add" uevent. For an idle camera, "kernel" reports
-		that the driver can provide the indicator; a camera whose
-		display turns out, once it binds, to have no way to confirm
-		the indicator reads "none" from then on. For an active
-		camera read the live value at stream start and on display
-		topology or power changes. The camera attribute supports
-		POLLPRI notifications on stream start and stop. After a
-		notification, seek to the start and read again.
+		device's "add" uevent. Camera nodes keep their value for the
+		device's lifetime, except that a camera with a light reads
+		"kernel" once capture_privacy.camera is raised to "on". A microphone PCM also reads "none" while a
+		capture runs that the kernel does not cover (the panel is dark,
+		or cannot show the indicator), and "kernel" again once the panel shows its indicator or the
+		capture stopped; its changes wake poll(2) with POLLPRI.
 
-		A kernel-owned microphone reads "none" during a capture
-		admitted with the built-in panel powered down (its indicator
-		is then on no lit screen) and "kernel" again once that
-		capture stops. A microphone's ownership changes wake poll(2)
-		with POLLPRI. Read the value when a stream starts.
-
-		An absent file, or any value other than "kernel", means the
-		kernel makes no claim about this device. "kernel" covers the
-		built-in panel only. A desktop that shows its own camera or
-		microphone in-use indicator may leave it out on the built-in
-		panel for a device that reads "kernel", evaluated per device:
-		a filter or virtual source inherits ownership only from the
-		capture devices it actually reads from. On any other active
-		display (an external monitor, or while the built-in panel is
-		off) the kernel shows nothing, so the desktop keeps its own
+		"kernel" covers the built-in panel only. A desktop that shows
+		its own camera or microphone in-use indicator may leave it out
+		on the built-in panel for a device that reads "kernel",
+		evaluated per device: a filter or virtual source inherits
+		ownership only from the capture devices it actually reads from.
+		On any other active display, and while the built-in panel is
+		dark, the kernel shows nothing, so the desktop keeps its own
 		indicator there.
+
+		The guarantee is against userspace on a trusted kernel: a
+		compositor, a DRM master or any process that can open the
+		device cannot remove, move or cover the indicator, which is
+		not a DRM object. Colour stages that apply after blending (a
+		CRTC colour matrix or gamma table) are checked against the
+		indicator's colours: a setting that would make it too dark
+		to see is treated as the panel not showing it. It is not a
+		guarantee against the kernel, the
+		display firmware, or root rebooting with capture_privacy.mode=0
+		(which this file then reports as "none").
 
 		To have udev record it as a device property, a rule such as:
 
@@ -58,14 +72,18 @@ Description:
 		    ATTR{capture_privacy_indicator}=="?*", \
 		    ENV{CAPTURE_PRIVACY_INDICATOR}="$attr{capture_privacy_indicator}"
 
-		Apple silicon laptops: the built-in camera (apple-isp, both
-		the camera and Desk View nodes), the microphone array PCM and
-		the low-power microphone PCM of the AOP audio card, when the
-		device tree wires them to the internal display
-		(apple,camera-indicator, apple,hpai-indicator,
-		apple,lpai-indicator) and that display declares an indicator
-		surface. The microphone PCMs also expose the attributes
-		when their indicator routes are absent.
+		Apple silicon laptops: the built-in camera (apple-isp, both the
+		camera and Desk View nodes), the microphone array PCM and the
+		low-power microphone PCM of the AOP audio card, when the device
+		tree wires them to the internal display (apple,camera-indicator,
+		apple,hpai-indicator, apple,lpai-indicator) and that display
+		declares an indicator surface. Every Apple silicon laptop and
+		iMac camera except the MacBook Neo's and the PROLED MacBook
+		Pros' has a green in-use light (apple,camera-privacy-led), so
+		it reads "none" unless capture_privacy.camera=on; their
+		microphones are always gated.
+		The microphone PCMs also expose the attributes when their
+		indicator routes are absent.
 
 What:		/sys/class/sound/pcmC<card>D<device>c/capture_active
 Date:		December 2026

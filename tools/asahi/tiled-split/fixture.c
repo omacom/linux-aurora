@@ -3,6 +3,7 @@
  * Host fixture for the Thunderbolt DPIN1 dispatch and tiled-display split
  * admission. The production bodies of dcp_tb_dispatch_request(),
  * dcp_tb_split_locked(), dcp_typec_port_untileable(),
+ * dcp_typec_port_has_alternate(), dcp_typec_tunnel_ctl(),
  * dcp_typec_route_no_dp_alt(), dcp_tb_slot(), dcp_fabric_tunnel_slot(),
  * dcp_fabric_dpin_slot(), dcp_fabric_tunnel_owner() and
  * dcp_fabric_binding_request() are pasted in,
@@ -79,6 +80,7 @@ struct apple_dcp {
 	struct device *dev;
 	enum dcp_firmware_version fw_compat;
 	bool external;
+	struct phy *fixed_phy;
 	struct dptx_port dptxport[2];
 	struct mutex tb_lock;
 	bool tb_retiring;
@@ -236,6 +238,22 @@ dcp_typec_rebalance_locked(struct apple_dcp_typec_port *arriving, unsigned int d
 	return NULL;
 }
 
+static struct apple_dcp_typec_port port;
+#define guard(type) (void)
+#define list_is_singular(h) (!list_empty(h) && (h)->next == (h)->prev)
+#define list_first_entry(h, type, field) container_of((h)->next, type, field)
+
+static struct apple_dcp_typec_port *dcp_typec_port_by_index(unsigned int idx)
+{
+	return idx ? NULL : &port;
+}
+
+#define BIT(n) (1U << (n))
+static u8 dcp_route_tunnel_clock_blocked(const struct apple_dcp_typec_route *route)
+{
+	return route->core.tunnel_clock_blocked;
+}
+
 /* PRODUCTION_FUNCTIONS */
 
 /* --- topology --- */
@@ -243,7 +261,6 @@ static struct apple_dcp dcp_a, dcp_b;
 static struct device dev_a, dev_b;
 static struct device_node np_a, np_b;
 static struct apple_dcp_typec_route route_a, route_b;
-static struct apple_dcp_typec_port port;
 static struct mux_chip chip;
 
 static int set_active(void *binding, bool active) { (void)binding; (void)active; return 0; }
@@ -548,6 +565,44 @@ static void split_existing_active(void)
 	CHECK(!st.teardown && !st.attach && port.split_dcp == &dcp_a);
 }
 
+/* One non-tiled pipeline, with a dock that keeps only DP IN 1. */
+static void single_route_alternate(void)
+{
+	struct phy fixed = { 0 };
+
+	topology(NONE, true);
+	CHECK(!dcp_typec_port_has_alternate(0));
+	list_add_tail(&route_a.port_link, &port.routes);
+	route_a.dpin[0] = &chip.mux[1];
+	route_a.dpin[1] = &chip.mux[2];
+	CHECK(!dcp_typec_port_has_alternate(0)); /* tile-capable */
+	np_a.compatible = np_b.compatible = "apple,t8132-dcpext";
+	route_a.core.tunnel_clock_blocked = BIT(1);
+	CHECK(!dcp_typec_port_has_alternate(0));
+	route_a.core.tunnel_clock_blocked = 0;
+	CHECK(dcp_typec_port_has_alternate(0));
+
+	/* DP IN 1 still uses the secondary slot after DP IN 0 releases the pipe. */
+	st.attach_dcp[1] = &dcp_a;
+	CHECK(request(0, true, 7) == 0 && port.owner);
+	CHECK(request(0, false, 7) == 0 && !port.owner);
+	CHECK(request(1, true, 8) == 0 && port.secondary_owner);
+	CHECK(!port.owner && port.secondary_owner->dcp == &dcp_a && !st.join);
+	CHECK(request(1, false, 8) == 0 && !port.secondary_owner);
+
+	dcp_a.fixed_phy = &fixed;
+	CHECK(!dcp_typec_port_has_alternate(0));
+	dcp_a.fixed_phy = NULL;
+	route_a.dpin[0] = NULL;
+	CHECK(!dcp_typec_port_has_alternate(0));
+	route_a.dpin[0] = &chip.mux[1];
+	route_a.dpin[1] = NULL;
+	CHECK(!dcp_typec_port_has_alternate(0));
+	route_a.dpin[1] = &chip.mux[2];
+	list_add_tail(&route_b.port_link, &port.routes);
+	CHECK(!dcp_typec_port_has_alternate(0));
+}
+
 /* T8132: a dcpext has no DP alt mode and no tiles; dpin1 is a display of its own. */
 static void t8132_dcpext_dpin1_alone(void)
 {
@@ -591,6 +646,7 @@ static const struct { const char *name; void (*fn)(void); } cases[] = {
 	{ "split-retired-teardown-first", split_retired_teardown_first },
 	{ "split-existing-release", split_existing_release },
 	{ "split-existing-active", split_existing_active },
+	{ "single-route-alternate", single_route_alternate },
 	{ "t8132-dcpext-dpin1-alone", t8132_dcpext_dpin1_alone },
 	{ "t8132-dcpext-dpin1-with-tile-hint", t8132_dcpext_dpin1_with_tile_hint },
 };

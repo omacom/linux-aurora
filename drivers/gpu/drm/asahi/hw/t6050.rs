@@ -218,8 +218,6 @@ pub(crate) const CONFIG_MAX: Config = Config {
             variant: &crate::g17::fw::variant::V26C5035_M5,
             config: None,
         },
-        // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
-        // build's do. The digest is that of the stock images with those ranges zeroed.
         // The 27.2 build of the Mac17,10 to Mac17,13 restore image (K114, K116), which iBoot
         // loads on the K114c and K116c: the a000 images of both roles. Its records and sections
         // sit where 26B123's do; only the text differs. Computed from the 26B8125 restore image.
@@ -250,6 +248,8 @@ pub(crate) const CONFIG_MAX: Config = Config {
             variant: &crate::g17::fw::variant::V26B123_M5,
             config: None,
         },
+        // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
+        // build's do. The digest is that of the stock images with those ranges zeroed.
         crate::g17::fw::variant::Build {
             os_version: [27, 2, 0],
             name: "27.2 (26B123), G17C",

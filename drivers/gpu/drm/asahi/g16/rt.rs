@@ -167,7 +167,7 @@ pub(crate) const RECORD_BYTES: u64 = 8;
 pub(crate) const SEED_BYTES: u64 = 0x1000;
 /// Freelist entries of one 2-MiB pool-table row.
 pub(crate) const SEEDS_PER_ROW: u32 = 512;
-/// The most freelist entries of an SCS-capable UMA pool: the whole rows whose pool and
+/// Maximum seeds for compute and standard render pools: the whole rows whose pool and
 /// freelist fit one SCS pool window (126 rows, 252 MiB, and the 4-MiB freelist). The 256-row
 /// pool table holds more.
 pub(crate) const MAX_SCS_SEEDS: u32 = max_window_seeds(super::hw::client::SCS_POOL_WINDOW);
@@ -213,6 +213,21 @@ const POOL: crate::rt_scs::PoolGeometry = crate::rt_scs::PoolGeometry {
     seeds_per_row: SEEDS_PER_ROW,
     max_seeds: MAX_SCS_SEEDS,
 };
+
+/// Render-only limit. A table page holds 256 rows, two more than a wide window.
+pub(crate) const MAX_RENDER_SEEDS: u32 = max_window_seeds(super::hw::client::WIDE_RENDER_WINDOW);
+const _: () = assert!(MAX_RENDER_SEEDS < SCS_FREELIST_RECORDS);
+
+pub(crate) const fn render_geometry(wide: bool) -> crate::rt_scs::PoolGeometry {
+    if wide {
+        crate::rt_scs::PoolGeometry {
+            max_seeds: MAX_RENDER_SEEDS,
+            ..POOL
+        }
+    } else {
+        POOL
+    }
+}
 
 /// Freelist entries a UMA pool needs to serve SCS requests of `pages` per stage at once (one
 /// compute dispatch, or the two stages of one render): the base pool plus every stage's extra

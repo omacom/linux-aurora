@@ -95,10 +95,14 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-size = <4480 2520>;
+	apple,panel-corner-radius = <0 0>;
 };
 
 &isp {
 	apple,platform-id = <10>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 #include "hwmon-fan-dual.dtsi"

@@ -37,7 +37,7 @@ const RECOVERY_HALT_POLLS: u32 = 2000; // x 1 ms
 const RECOVERY_RESET_POLLS: u32 = 5000; // x 1 ms
 /// A job that has neither retired nor been recovered by the firmware after
 /// this long is hung; the host then requests the recovery itself.
-const JOB_WATCHDOG_MS: u32 = 10_000;
+pub(crate) const JOB_WATCHDOG_MS: u32 = 10_000;
 /// After a recovery, how long the ended job's queues may take to show that
 /// the firmware consumed it.
 const RECOVERED_RETIRE_MS: u32 = 2000;
@@ -46,6 +46,24 @@ const RECOVERED_RETIRE_MS: u32 = 2000;
 /// likely to be about to retire, coarse once it has clearly not.
 pub(super) const fn poll_interval_us(us: i64) -> i64 {
     if us < 2_000 { 20 } else if us < 50_000 { 200 } else { 1_000 }
+}
+
+/// Fallback wait interval (microseconds) for [`G18Session::wait_job`] when
+/// waiting on RTKit event interrupts:
+/// - Right after an RTKit event (`since_event_us < 200`), firmware's inner
+///   queue counter or pool table may lag the completion interrupt by ~20-60 us
+///   without emitting a second IRQ; use a 15 us `usleep_range(15, 30)` step so
+///   retirement avoids a full hrtimer slack cycle (~75-255 us).
+/// - Otherwise sleep on [`G18EventWait::wait_us`] with a 200 us ceiling under
+///   50 ms and 1,000 us thereafter; normal completion wakes immediately on
+///   the RTKit interrupt.
+pub(super) const fn event_wait_fallback_us(us: i64, since_event_us: Option<i64>) -> i64 {
+    if let Some(delta) = since_event_us {
+        if delta < 200 {
+            return 15;
+        }
+    }
+    if us < 50_000 { 200 } else { 1_000 }
 }
 
 /// Upper bounds, in microseconds, of the latency buckets; the last bucket is
@@ -392,18 +410,38 @@ impl G18Session {
     /// stays stalled, and only a recovery ends that render.
     /// Timing is wall clock; most jobs retire within a few hundred
     /// microseconds, so polling starts fine and backs off.
-    pub(super) fn wait_job<F>(&mut self, label: &str, mut retired: F) -> Result<JobEnd>
+    pub(super) fn wait_job<F>(&mut self, label: &str, retired: F) -> Result<JobEnd>
     where
         F: FnMut(&mut Self, u32, bool, bool) -> Result<bool>,
     {
+        self.wait_job_with_timeout(label, JOB_WATCHDOG_MS, retired)
+    }
+
+    pub(super) fn wait_job_with_timeout<F>(
+        &mut self,
+        label: &str,
+        watchdog_ms: u32,
+        mut retired: F,
+    ) -> Result<JobEnd>
+    where
+        F: FnMut(&mut Self, u32, bool, bool) -> Result<bool>,
+    {
+        let watchdog_ms = watchdog_ms.max(JOB_WATCHDOG_MS);
         let mut recovery: Option<G18Recovery> = None;
         let mut since = Instant::<Monotonic>::now();
         let mut reported = 0u32;
+        let mut last_event_seq = self.events.seq();
+        let mut last_event_at: Option<Instant<Monotonic>> = None;
         self.growth_refused = false;
         // The job is running: the CLPC holds the memory and fabric floor
         // until it ends, on every path out of here, and 16 ms past the last.
         let _job = self.demand.job();
         loop {
+            let seen = self.events.seq();
+            if seen != last_event_seq {
+                last_event_seq = seen;
+                last_event_at = Some(Instant::<Monotonic>::now());
+            }
             if let Some(serviced) = self.poll_faults(label)? {
                 if recovery.is_none() {
                     since = Instant::<Monotonic>::now();
@@ -431,7 +469,7 @@ impl G18Session {
                 if ms >= RECOVERED_RETIRE_MS {
                     return Ok(JobEnd::Stranded(ended));
                 }
-            } else if ms >= JOB_WATCHDOG_MS {
+            } else if ms >= watchdog_ms {
                 dev_err!(self.device(), "G18_JOB_WATCHDOG {} ms={}: requesting recovery\n", label, ms);
                 recovery = Some(self.recover(label, true)?);
                 since = Instant::<Monotonic>::now();
@@ -442,7 +480,17 @@ impl G18Session {
                 since = Instant::<Monotonic>::now();
                 reported = 0;
             }
-            fsleep(Delta::from_micros(poll_interval_us(us)));
+            let now_seq = self.events.seq();
+            if now_seq != seen {
+                continue;
+            }
+            let since_event_us = last_event_at.map(|t| t.elapsed().as_micros_ceil());
+            let wait_us = event_wait_fallback_us(us, since_event_us);
+            if wait_us < 200 {
+                fsleep(Delta::from_micros(wait_us));
+            } else {
+                self.events.wait_us(seen, wait_us);
+            }
         }
     }
 }

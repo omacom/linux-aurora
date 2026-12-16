@@ -41,7 +41,7 @@ permissions:
 
 concurrency:
   # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
-  group: host-tests-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
+  group: host-tests-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -51,10 +51,9 @@ env:
 
 jobs:
   host-tests:
-    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
     runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
-    # The host suite now runs 1,767+ tests (14-19 min on buildbox/ci8700k) and
-    # hits 20 min under contention; run-host-tests.py --timeout still bounds each suite.
+    # Allow for contention. run-host-tests.py --timeout still bounds each suite.
     timeout-minutes: 40
     steps:
       # Negative controls read older revisions with `git show`, so keep the
@@ -73,6 +72,7 @@ jobs:
         run: |
           got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'

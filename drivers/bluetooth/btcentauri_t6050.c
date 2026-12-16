@@ -750,6 +750,33 @@ static void cen_fixup_scan_response(u8 *event, size_t length)
 	}
 }
 
+/* LE supported states that hold only the Core 4.0 combinations, 0-28 */
+#define CEN_LE_STATES_CORE_4_0		0x1fffffffULL
+
+/*
+ * LE Read Supported States returns only the Core 4.0 combinations
+ * (0x1fffffff), but the controller also advertises connectable while it is
+ * a peripheral on another link. Without state 38 the core refuses to
+ * advertise again once one central is connected, so a second central cannot
+ * connect. Fix the reply itself, so every read sees it: the init sequence
+ * and any later raw or management read, which overwrites hdev->le_states.
+ * Any other mask is the controller's own answer and is left as it is.
+ */
+static void cen_fixup_le_states(u8 *event, size_t length)
+{
+	struct hci_ev_cmd_complete *cc = (void *)(event + HCI_EVENT_HDR_SIZE);
+	struct hci_rp_le_read_supported_states *rp = (void *)(cc + 1);
+
+	if (length != HCI_EVENT_HDR_SIZE + sizeof(*cc) + sizeof(*rp) ||
+	    event[0] != HCI_EV_CMD_COMPLETE ||
+	    get_unaligned_le16(&cc->opcode) != HCI_OP_LE_READ_SUPPORTED_STATES ||
+	    rp->status ||
+	    get_unaligned_le64(rp->le_states) != CEN_LE_STATES_CORE_4_0)
+		return;
+
+	rp->le_states[4] |= 0x40;	/* 38: connectable advertising, peripheral */
+}
+
 static bool cen_rx_pending(struct cen_bt *bt)
 {
 	unsigned int i;
@@ -846,6 +873,7 @@ static void cen_io_work(struct work_struct *work)
 		if (skb) {
 			skb_put_data(skb, descriptor + 16, length);
 			cen_fixup_scan_response(skb->data, skb->len);
+			cen_fixup_le_states(skb->data, skb->len);
 
 			if (bt->connection_status_pending && length == 6 &&
 			    skb->data[0] == HCI_EV_CMD_STATUS &&

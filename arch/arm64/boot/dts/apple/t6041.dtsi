@@ -289,7 +289,7 @@
 			opp-microwatt = <4129900>;
 			clock-latency-ns = <43000>;
 		};
-		opp12 {
+		t6041_p1_opp_3756: opp12 {
 			opp-hz = /bits/ 64 <3756000000>;
 			opp-level = <12>;
 			opp-microwatt = <4666300>;
@@ -354,11 +354,6 @@
 	cpu-release-addr = <0 0>;
 };
 
-&aic {
-	reg = <0x5 0x02400000 0x0 0x1cc000>,
-	      <0x5 0x02440000 0x0 0x4>;
-};
-
 &smc {
 	reg = <0x5 0x0c600000 0x0 0x4000>,
 	      <0x5 0x0de00000 0x0 0x170000>;
@@ -397,6 +392,7 @@
  */
 &clpc {
 	compatible = "apple,t6041-max-clpc", "apple,t6041-clpc";
+	apple,ane-cpu-opp = <&t6041_p1_opp_3756>;
 	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 3>;
 	apple,gpu-busy-permille = <160 500 800>;
 };
@@ -408,6 +404,7 @@
 	 */
 	gpu: gpu@288000000 {
 		compatible = "apple,agx-t6041";
+		apple,sleep-ps-min = <4>;
 		reg = <0x2 0x8a600000 0x0 0x88000>,
 		      <0x2 0x88000000 0x0 0x3758000>;
 		reg-names = "asc", "sgx";
@@ -566,6 +563,7 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi3>;
+		status = "okay";
 
 		/* ADT spmi-portierC3-b */
 		pmic@b {
@@ -588,6 +586,7 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 		power-domains = <&ps_nub_spmi4>;
+		status = "okay";
 
 		/* ADT spmi-portierC0-b */
 		pmic@b {
@@ -884,12 +883,12 @@
 
 &ps_afr {
 	apple,always-on;
-	apple,no-auto-pm;
+	apple,min-state = <0>;
 };
 
 &ps_gfx {
 	apple,always-on;
-	apple,no-auto-pm;
+	apple,min-state = <4>;
 };
 
 /*
@@ -1290,6 +1289,13 @@
 
 &ps_apcie_sys_gp {
 	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_apcie_phy_sw {
+	apple,always-on;
+	apple,auto-pm;
 	status = "okay";
 };
 
@@ -1315,15 +1321,72 @@
 #include "t6040-usb4.dtsi"
 #include "t6040-pciec.dtsi"
 
-/* The NUB SPMI buses 1 and 2 carry PMICs on every T6041 board. */
+/*
+ * Verified T6041 hardware auto-PM domains (no panic-*-pg-wa errata;
+ * ps_debug_switch, ps_nub_fabric, and ps_nub_aon are intentionally excluded).
+ * Kept always-on so genpd retains TARGET=0xf while PS_AUTO_ENABLE lets
+ * hardware clock-gate them when idle.
+ */
+&ps_sbr {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_pmc {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+/* Required parent domain for ps_nub_spmi0..4 (no hardware auto-PM). */
 &ps_nub_spmi_ahb {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_nub_spmi0 {
+	apple,always-on;
+	apple,auto-pm;
 	status = "okay";
 };
 
 &ps_nub_spmi1 {
+	apple,always-on;
+	apple,auto-pm;
 	status = "okay";
 };
 
 &ps_nub_spmi2 {
+	apple,always-on;
+	apple,auto-pm;
 	status = "okay";
+};
+
+&ps_nub_spmi3 {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_nub_spmi4 {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_nub_spmi_a2 {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_nub_sram {
+	apple,always-on;
+	apple,auto-pm;
+	status = "okay";
+};
+
+&ps_nub_gpio {
+	apple,auto-pm;
 };

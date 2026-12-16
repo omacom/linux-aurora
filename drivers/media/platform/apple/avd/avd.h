@@ -144,6 +144,15 @@ struct avd_comp {
 	u32 offsets[4];
 };
 
+struct avd_av1_cdfs;
+
+struct avd_buf {
+	void *cpu;
+	dma_addr_t addr;
+	size_t size;
+	struct avd_dma_release *release;
+};
+
 struct avd_decoded_buffer {
 	/* Must be the first field in this struct. */
 	struct v4l2_m2m_buffer base;
@@ -152,6 +161,9 @@ struct avd_decoded_buffer {
 	/* Pending CPU fill, retained with the buffer until dequeue. */
 	size_t grey_chroma_offset;
 	bool grey_chroma_10bit;
+	/* Driver-owned AV1 reference state kept off the CAPTURE buffer tail. */
+	struct avd_av1_cdfs *av1_cdfs;
+	struct avd_buf av1_seg;
 	/* Codec scratch bank + 1 of the picture decoded into this buffer */
 	u8 bank;
 	/* Frames in flight that read this buffer, under avd_ctx.ref_lock */
@@ -373,13 +385,6 @@ struct avd_job {
 	struct avd_segment *segments;
 };
 
-struct avd_buf {
-	void *cpu;
-	dma_addr_t addr;
-	size_t size;
-	struct avd_dma_release *release;
-};
-
 struct avd_ctx {
 	struct v4l2_fh fh;
 	struct avd_dev *dev;
@@ -480,8 +485,26 @@ int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
 int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
-				 dma_addr_t *color, dma_addr_t *probs_out,
-				 dma_addr_t *seg);
+				 dma_addr_t *color);
+struct avd_av1_kunit_state_result {
+	bool dst_cap_untouched;
+	bool probs_out_off_capture;
+	bool updated_cdf_survived;
+	bool preserved_cdf_survived;
+	bool error_preserved_cdf;
+	bool seg_off_capture;
+	bool hw_seg_copied;
+	bool cpu_seg_survived;
+	bool prev_seg_uses_driver_buf;
+	bool disabled_seg_zeroed;
+	bool null_vaddr_ok;
+};
+
+int avd_av1_kunit_noncoherent_state(unsigned int nbanks,
+				    struct avd_av1_kunit_state_result *res);
+int avd_av1_kunit_multibank_overlap(bool *cdf_inherited, bool *seg_isolated,
+				    bool *retired_cdf_survived,
+				    bool *dst_cap_untouched);
 int avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_h264_sps *sps);
 int avd_h264_validate_sps(struct avd_ctx *ctx,

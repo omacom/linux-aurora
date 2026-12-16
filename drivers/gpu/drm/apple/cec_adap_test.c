@@ -1062,6 +1062,224 @@ static void cec_adap_classic_ep29_fw_gate_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+/*
+ * Pausing CEC across system sleep must suppress EDID polls triggered by
+ * suspend-time HPD notifications (which otherwise race AFK teardown on
+ * firmware 27.2 external HDMI), then re-open any replacement service once
+ * resume completes.
+ */
+static void cec_adap_pm_sleep_pauses_and_resumes_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].channel = 7;
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* Pause for sleep: suspend-time EDID poll and HPD must send no RPCs. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_poll_edid(ctx->dcp);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_HPD,
+			    (const u8[]){ 1 }, 1);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+
+	/* Service announced during resume waits until pm_sleep(false). */
+	ctx->edid_pa = 0x2000;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+
+	/* Resume complete opens the replacement service and refreshes PA. */
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+/*
+ * Kept service across sleep must defer HPD/EDID reports while paused and
+ * reconcile physical address changes (HPD low, EDID report, or silent sink
+ * change) once pm_sleep(false) runs.
+ */
+static void cec_adap_pm_sleep_same_service_reconcile_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	u8 edid_body[DCP_CEC_RPT_EDID_ATTRS_LEN] = {};
+	u8 hpd_body[DCP_CEC_RPT_HPD_LEN] = {};
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->get_edid_calls, 1U);
+
+	/* 1. HPD low during sleep: no RPCs while paused, invalidates on wake. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	hpd_body[0] = 0;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_HPD,
+			    hpd_body, sizeof(hpd_body));
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 0U);
+
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)CEC_PHYS_ADDR_INVALID);
+
+	/* Re-open at 0x1000 via HPD high. */
+	hpd_body[0] = 1;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_HPD,
+			    hpd_body, sizeof(hpd_body));
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	/* 2. EDID report during sleep updates PA on wake without RPCs in sleep. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	put_unaligned_le16(0x2000, edid_body + 0x00);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_EDID_ATTRS,
+			    edid_body, sizeof(edid_body));
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x2000);
+
+	/* 3. Silent sink EDID change during sleep is reconciled on wake. */
+	ctx->edid_pa = 0x3000;
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x3000);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+/*
+ * TERMINATE during sleep without a replacement must retire the service
+ * immediately (no RPCs) and invalidate the stale physical address on wake.
+ */
+static void cec_adap_pm_sleep_terminate_without_replacement_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	u8 term_body[DCP_CEC_RPT_TERMINATE_LEN] = {};
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)0x1000);
+
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,
+			    term_body, sizeof(term_body));
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 0U);
+
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, (u16)CEC_PHYS_ADDR_INVALID);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+/*
+ * Disabling the adapter or clearing logical addresses while sleeping must
+ * update local state without RPCs so a replacement (or kept) service on wake
+ * does not restore the old enabled LA mask.
+ */
+static void cec_adap_pm_sleep_local_disable_and_clear_la_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	ctx->dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ctx->dcp->avep = ctx->ep;
+	ctx->ep->endpoint = AV_ENDPOINT;
+	ctx->ep->compact = false;
+	ctx->srv[0].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].ops = &dcp_cec_classic_ops[2];
+	ctx->srv[1].channel = 7;
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_enable(adap, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_log_addr(adap, 4), 0);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask,
+			(u16)(BIT(4) | BIT(CEC_LOG_ADDR_BROADCAST)));
+
+	/* 1. Kept service: pause, disable locally, syncs 0 mask on wake. */
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, true), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, 5), -EBUSY);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, CEC_LOG_ADDR_INVALID), 0);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(cec->enabled));
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask,
+			(u16)(BIT(4) | BIT(CEC_LOG_ADDR_BROADCAST)));
+
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask, (u16)0);
+
+	/* 2. Re-enable, sleep, disable locally, replacement service on wake. */
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_enable(adap, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_cec_adap_log_addr(adap, 4), 0);
+	dcp_cec_pm_sleep(ctx->dcp, true);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, CEC_LOG_ADDR_INVALID), 0);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, false), 0);
+
+	ctx->last_la_mask = 0xffff;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPDPCECInterface", 0);
+	dcp_cec_pm_sleep(ctx->dcp, false);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask, (u16)0xffff);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -1078,6 +1296,10 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_stop_and_drain_retires_pending_terminate_test),
 	KUNIT_CASE(cec_adap_classic_ep29_lifecycle_test),
 	KUNIT_CASE(cec_adap_classic_ep29_fw_gate_test),
+	KUNIT_CASE(cec_adap_pm_sleep_pauses_and_resumes_test),
+	KUNIT_CASE(cec_adap_pm_sleep_same_service_reconcile_test),
+	KUNIT_CASE(cec_adap_pm_sleep_terminate_without_replacement_test),
+	KUNIT_CASE(cec_adap_pm_sleep_local_disable_and_clear_la_test),
 	{}
 };
 

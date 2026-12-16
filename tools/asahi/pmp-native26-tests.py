@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / 'drivers/pmdomain/apple/pmp-report.c').read_text()
 start = source.index('static int apple_pmp_native_records(')
 body = source[start:source.index('\n}', start)+2]
-validation = re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-report-validation.h').read_text(), flags=re.M)
+floor_gov = re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-floor-gov.h').read_text(), flags=re.M)
+validation = floor_gov + '\n' + re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-report-validation.h').read_text(), flags=re.M)
 pre = r'''
 #include <assert.h>
 #include <stdint.h>

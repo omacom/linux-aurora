@@ -28,7 +28,7 @@ $defs:
         $ref: /schemas/types.yaml#/definitions/string
         pattern: "^[A-Za-z0-9]{4}$"
         description: The SMC FourCC key of the desired sensor.
-          Must match the node's suffix.
+          Preserve the key's case even when the node name is lowercase.
 
       label:
         description: Human-readable name for the sensor
@@ -119,13 +119,14 @@ properties:
   apple,fan-guard-keys:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
-    maxItems: 16
+    maxItems: 32
     items:
       pattern: "^[A-Za-z0-9]{4}$"
     description:
       SMC FourCC keys of temperature channels (discovered with
-      apple,discover-temperatures, or described by temperature-* children)
-      that the driver watches while a fan is in manual mode from userspace.
+      apple,discover-temperatures, described by temperature-* children, or
+      listed in apple,soc-die-keys) that the driver watches while a fan is in
+      manual mode from userspace.
       When the hottest of them reaches apple,fan-guard-millicelsius (or
       cannot be read), every fan the driver may set runs at its maximum, and
       no manual target is accepted, until the hottest is
@@ -188,6 +189,32 @@ properties:
       firmware; the driver no longer registers fan cooling devices.
 
 patternProperties:
+  "^die-group-[a-z0-9-]+$":
+    type: object
+    additionalProperties: false
+    description:
+      A physical region monitored by a subset of apple,soc-die-keys.
+      The hottest of its sensors is reported only when every member is
+      available. The region does not change the SoC thermal zone.
+
+    properties:
+      label:
+        description: Name of the region, unique among die groups.
+        pattern: "^[!-~][ -~]{0,26}$"
+
+      apple,sensor-keys:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        description: Distinct temperature keys from apple,soc-die-keys.
+        minItems: 1
+        maxItems: 32
+        uniqueItems: true
+        items:
+          pattern: "^[A-Za-z0-9]{4}$"
+
+    required:
+      - label
+      - apple,sensor-keys
+
   "^current-[A-Za-z0-9]{4}$":
     $ref: "#/$defs/sensor"
     unevaluatedProperties: false
@@ -260,6 +287,14 @@ dependentRequired:
     - apple,soc-die-passive-millicelsius
 
 allOf:
+  - if:
+      not:
+        required:
+          - apple,soc-die-keys
+    then:
+      patternProperties:
+        "^die-group-": false
+
   - if:
       required:
         - apple,discover-temperatures

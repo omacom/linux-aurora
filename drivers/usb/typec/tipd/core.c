@@ -550,7 +550,7 @@ int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd)
 }
 EXPORT_SYMBOL_GPL(tipd_cmd_write_busy);
 
-static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
+VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 {
 	const char *cmd = (role == TYPEC_DEVICE) ? "SWUF" : "SWDF";
 	struct tps6598x *tps = typec_get_drvdata(port);
@@ -574,7 +574,7 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	if (ret)
 		goto out_unlock;
 
-	if (role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
+	if (!(status & TPS_STATUS_PLUG_PRESENT) || role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
 		ret = -EPROTO;
 		goto out_unlock;
 	}
@@ -586,6 +586,7 @@ out_unlock:
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_dr_set);
 
 /*
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
@@ -2507,6 +2508,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 {
 	struct tps6598x *tps = data;
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	bool plug, power;
 	u64 event = 0;
 	u32 status;
 	int ret;
@@ -2546,13 +2548,16 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & CD321X_INT_POWER_EVENTS) {
-		if (!tps->data->read_power_status(tps))
-			goto err_lost;
-	}
+	/* A plug event can arrive without separate power or data updates. */
+	plug = (event & APPLE_CD_REG_INT_PLUG_EVENT) ||
+	       ((status ^ tps->status) & TPS_STATUS_PLUG_PRESENT);
+	power = plug || (event & CD321X_INT_POWER_EVENTS);
+	if (power && !tps->data->read_power_status(tps))
+		goto err_lost;
+
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (CD321X_INT_POWER_EVENTS |
-		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
+	if ((status & TPS_STATUS_PLUG_PRESENT) &&
+	    (power || (event & APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {
 			dev_err(tps->dev, "failed to read partner identity\n");
@@ -2560,10 +2565,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		}
 	}
 
-	if (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
-		     (cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))
+	if ((plug && (status & TPS_STATUS_PLUG_PRESENT)) ||
+	    (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
+		      (cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))) {
 		if (!tps->data->read_data_status(tps))
 			goto err_lost;
+	}
 	if (event & cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)
 		cd321x_dp_sid_event(container_of(tps, struct cd321x, tps));
 

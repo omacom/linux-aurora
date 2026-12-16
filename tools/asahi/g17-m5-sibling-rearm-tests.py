@@ -343,7 +343,7 @@ pub struct Queue {
     released: bool, retirement_ready: bool, quarantined: bool, active: Fifo, replays: Fifo,
     previous: Option<()>, source_hint: SourceHint, source_readers: AtomicU32, rearm_for: Option<u64>,
     pool: Pool, graph: Graph, binding: Option<Binding>, release_sent_ns: Option<u64>,
-    free_list_generation: u64, released_at: u64, claims: u32, awaiting_witness: bool,
+    free_list_generation: u64, config_cache: Option<()>, released_at: u64, claims: u32, awaiting_witness: bool,
     channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>, backing_owner: Option<u64>, newest_kick: Option<u64>, newest_work: Option<()>,
 }
 impl Queue {
@@ -427,7 +427,7 @@ fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
         rearm_for: None, pool: Pool { id: u16::from(qid), client_vm: context.vm().id(), pages: Some(Pages(1)), cap: 16 },
         graph: Graph { ring: Some(DescriptorRing), m5: true },
         binding: Some(Binding { context: context.clone(), pool_alias: None, descriptors: None }),
-        release_sent_ns: None, free_list_generation: 1, released_at: 0, claims: 0, awaiting_witness: false,
+        release_sent_ns: None, free_list_generation: 1, config_cache: None, released_at: 0, claims: 0, awaiting_witness: false,
         channel_index: 0, sustained: true, retained_owner: None, backing_owner: Some(owner), newest_kick: None, newest_work: None,
     }
 }

@@ -3,6 +3,7 @@
  * Covers firmware download and the NIC capability exchange.
  * All addresses here are BAR0 offsets, never chip/CPU physical addresses.
  */
+#include <linux/crc32.h>
 #include <linux/mt7932.h>
 #include <linux/soc/apple/pci-apple-piodma.h>
 
@@ -1003,8 +1004,10 @@ static int mt_firmware_gate(struct mt7932 *m)
 			dev_err(&m->pdev->dev, "local input mediatek/mt7932/IZUBA_W7932_2.bin has invalid region %d\n", i);
 			goto out;
 		}
-	dev_dbg(&m->pdev->dev, "stock containers patch=%zu/%d regions RAM=%zu/%d regions\n",
-		patch->size, patches, ram->size, regions);
+	m->join_length = mt7932_join_length(ram->size,
+					    crc32_le(~0, ram->data, ram->size - sizeof(u32)) ^ ~0);
+	dev_dbg(&m->pdev->dev, "stock containers patch=%zu/%d regions RAM=%zu/%d regions join=%u\n",
+		patch->size, patches, ram->size, regions, m->join_length);
 	phase = "patch semaphore command/reply";
 	put_unaligned_le32(2, request);
 	ret = mt_command(m, 0x10, request, 4);
@@ -1607,3 +1610,4 @@ MODULE_FIRMWARE("mediatek/mt7932/policy/world-XZ.bin");
  */
 MODULE_FIRMWARE("mediatek/mt7932/policy/[A-Z][A-Z].bin");
 MODULE_FIRMWARE("mediatek/mt7932/policy-v2/[A-Z][A-Z].bin");
+MODULE_FIRMWARE("mediatek/mt7932/policy-v4/[A-Z][A-Z].bin");

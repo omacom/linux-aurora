@@ -115,24 +115,77 @@ impl<const N: usize> Lifetime<N> {
     }
     /// Whether one more owner, outside `taken` (bit `k`: owner `k` is already picked), may be
     /// claimed. While anything is in flight a claim must leave more than `reserve` idle owners
-    /// (fresh or retired, not taken). A recovery can abandon everything in flight, and only a
-    /// later publication that retires releases it: two idle owners, one of them the newest
-    /// retired, always include a claimable one, which runs that publication. With nothing in
-    /// flight one claim is always admitted, so the reserve never blocks that release.
+    /// (fresh or retired, not taken) for an `ordered` ledger, or more than `reserve` claimable
+    /// (`available`) owners for an unordered multi-pipe ledger (where up to one owner per pipe
+    /// may stay undisplaced `Retired`). A recovery can abandon everything in flight, and only a
+    /// later publication that retires releases it; keeping a claimable owner idle guarantees
+    /// that release can run. With nothing in flight one claim is always admitted, so the reserve
+    /// never blocks that release.
     pub(crate) fn admits(&self, taken: u64) -> bool {
         if self.reserve == 0 {
             return true;
         }
-        let mut idle = 0u32;
+        let mut ready = 0u32;
         let mut busy = taken != 0;
         for (k, u) in self.units.iter().enumerate() {
             match u.state {
-                State::Fresh | State::Retired if k >= 64 || taken & (1u64 << k) == 0 => idle += 1,
+                State::Fresh | State::Retired if k >= 64 || taken & (1u64 << k) == 0 => {
+                    if self.ordered || self.available(k) {
+                        ready += 1;
+                    }
+                }
                 State::Preparing | State::Published => busy = true,
                 _ => {}
             }
         }
-        !busy || idle > self.reserve
+        !busy || ready > self.reserve
+    }
+    /// Maximum additional claims [`Self::admits`] will accept from the current state.
+    pub(crate) fn admissible(&self) -> u32 {
+        let mut available = 0u32;
+        let mut ready = 0u32;
+        let mut busy = false;
+        for (k, u) in self.units.iter().enumerate() {
+            if self.available(k) {
+                available += 1;
+            }
+            match u.state {
+                State::Fresh | State::Retired => {
+                    if self.ordered || self.available(k) {
+                        ready += 1;
+                    }
+                }
+                State::Preparing | State::Published => busy = true,
+                _ => {}
+            }
+        }
+        if self.reserve == 0 || available == 0 {
+            return available;
+        }
+        let by_reserve = if busy {
+            ready.saturating_sub(self.reserve)
+        } else {
+            1 + ready.saturating_sub(1).saturating_sub(self.reserve)
+        };
+        available.min(by_reserve)
+    }
+    /// Monotonic publication sequence counter.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    /// Publication sequence recorded for owner `k`.
+    pub(crate) fn publication(&self, k: usize) -> u64 {
+        self.units[k].publication
+    }
+    /// Bitmask of pipes (`0..32`) that currently hold at least one abandoned owner.
+    pub(crate) fn abandoned_pipes(&self) -> u32 {
+        let mut pipes = 0u32;
+        for u in &self.units {
+            if u.state == State::Abandoned && (u.pipe as usize) < 32 {
+                pipes |= 1u32 << u.pipe;
+            }
+        }
+        pipes
     }
     #[allow(dead_code)]
     pub(crate) fn generation(&self, k: usize) -> u8 {
@@ -660,6 +713,45 @@ mod tests {
         assert!(!l.available(2));
     }
     #[test]
+    fn unordered_reserve_counts_available_across_undisplaced_pipes() {
+        let mut l = Lifetime::<6>::new(true).reserve(1);
+        // Three independent pipes each hold one undisplaced retired unit (0, 1, 2).
+        for p in 0..3u8 {
+            let k = p as usize;
+            assert!(l.claim(k));
+            assert!(l.publish_on(k, p));
+            assert!(l.retire(k));
+            assert!(!l.available(k));
+        }
+        // Only units 3, 4, 5 are available. With reserve(1), two may be in flight simultaneously
+        // while the third stays available so a full recovery still leaves one claimable unit.
+        assert!(l.admits(0));
+        assert!(l.claim(3));
+        assert!(l.publish_on(3, 1));
+        assert!(l.admits(0));
+        assert!(l.claim(4));
+        assert!(l.publish_on(4, 2));
+        // Unit 5 is the single reserved available unit.
+        assert!(!l.admits(0));
+        l.abandon(3);
+        l.abandon(4);
+        assert_eq!(l.abandoned_pipes(), (1u32 << 1) | (1u32 << 2));
+        // Nothing is in flight, so the reserved unit 5 is admitted to release pipe 1.
+        assert!(l.admits(0));
+        assert!(l.claim(5));
+        assert!(l.publish_on(5, 1));
+        assert!(l.retire(5));
+        assert_eq!(l.take_released(), 1u64 << 3);
+        assert_eq!(l.abandoned_pipes(), 1u32 << 2);
+        // Released unit 3 now releases pipe 2.
+        assert!(l.admits(0));
+        assert!(l.claim(3));
+        assert!(l.publish_on(3, 2));
+        assert!(l.retire(3));
+        assert_eq!(l.take_released(), 1u64 << 4);
+        assert_eq!(l.abandoned_pipes(), 0);
+    }
+    #[test]
     fn two_pipes_retire_out_of_order_and_displace_independently() {
         let mut l = Lifetime::<4>::new(true);
         // Publish unit 0 on pipe 0, then unit 2 on pipe 1.
@@ -681,5 +773,34 @@ mod tests {
         assert!(l.available(0));
         assert!(!l.available(1));
         assert!(!l.available(3));
+    }
+    #[test]
+    fn admissible_matches_admits_across_idle_and_busy_states() {
+        let mut l = Lifetime::<6>::new(true).reserve(1);
+        // Idle with 6 fresh units: 1st admitted because !busy, then 4 more leaving 1 reserve.
+        assert_eq!(l.admissible(), 5);
+        assert!(l.claim(0) && l.publish_on(0, 0) && l.retire(0));
+        // 1 undisplaced retired + 5 fresh, idle: 4 claims admitted (1 head + 3 folded).
+        assert_eq!(l.admissible(), 4);
+        assert!(l.admits(0) && l.claim(1));
+        assert_eq!(l.admissible(), 3);
+        for k in 2..=4 {
+            assert!(l.admits(0) && l.claim(k));
+        }
+        assert_eq!(l.admissible(), 0);
+        assert!(!l.admits(0));
+        for k in 1..=4 {
+            l.cancel(k);
+        }
+        assert_eq!(l.admissible(), 4);
+        // With only 1 available unit and nothing in flight, 1 claim is still admitted for release.
+        for k in 1..=4 {
+            assert!(l.claim(k) && l.publish_on(k, 0));
+            l.abandon(k);
+        }
+        assert_eq!(l.admissible(), 1);
+        assert!(l.admits(0) && l.claim(5));
+        assert_eq!(l.admissible(), 0);
+        assert!(!l.admits(0));
     }
 }

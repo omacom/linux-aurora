@@ -56,15 +56,24 @@
 
 	nub_spmi_a0: spmi@388908000 {
 		compatible = "apple,t8142-spmi";
-		reg = <3 0x88908000 0 0x4000>;
+		reg = <3 0x88908000 0 0x4000>,
+		      <3 0x88904000 0 0x4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 591 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_nub_spmi_a0>;
 
 		hpm0: usb-pd@c {
 			compatible = "apple,sn201202x";
 			reg = <0xc SPMI_USID>;
 			apple,no-hpd-synthesis;
+			interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+				     <17 IRQ_TYPE_EDGE_RISING>,
+				     <19 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
 
 			typec0: connector {
 				compatible = "usb-c-connector";
@@ -212,6 +221,10 @@
 		compatible = "apple,sn201202x";
 		reg = <0xa SPMI_USID>;
 		apple,no-hpd-synthesis;
+		interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+			     <43 IRQ_TYPE_EDGE_RISING>,
+			     <45 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "irq", "sleep", "wake";
 
 		typec1: connector {
 			compatible = "usb-c-connector";

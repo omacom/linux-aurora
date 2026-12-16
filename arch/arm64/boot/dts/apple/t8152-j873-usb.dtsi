@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * J873g USB host bring-up: usb-drd0 (back-middle port, USB2 and USB3),
+ * J873g and J833ct USB hosts. On J873g: usb-drd0 (back-middle port, USB2 and USB3),
  * usb-drd1 (back-left port, USB2 and USB3), usb-drd2 (front ports via the
  * on-board hub, USB2 and USB3) and usb-drd3 (back-right port, USB2 and USB3).
  * The loader powers the controllers and sets up the USB2 side of their ATC
@@ -9,8 +9,8 @@
  * The controllers are described by their DWC3 core region, as hosts behind
  * their two DARTs (apple,t8152-dwc3); their PHY reset, and on the Type-C ports
  * the role switch, exist but are left to the loader.
- * usb-drd2's hub is wired to ATC2's PHY without a Type-C mux, so Linux brings
- * that PHY up in USB3 mode (atc2_phy).
+ * J873g's usb-drd2 hub is wired to ATC2's PHY without a Type-C mux, so Linux brings
+ * that PHY up in USB3 mode. J833ct wires ATC2 to a fourth Type-C mux.
  * The rear ports' ATC PHYs (atc0_phy, atc1_phy, atc3_phy) switch between USB3
  * and CIO (USB4) modes by the Type-C mux and orientation: their DisplayPort
  * alt mode stays with the display controllers, which take a PHY through its
@@ -387,7 +387,6 @@
 			      <0x3 0x82414000 0x0 0x4000>;
 			reg-names = "core", "pipehandler";
 			#phy-cells = <1>;
-			apple,fixed-usb3;
 			power-domains = <&ps_atc2_usb_aon>, <&ps_atc2_common>,
 					<&ps_atc2_common_dp_0>, <&ps_atc2_common_dp_1>;
 		};
@@ -494,7 +493,7 @@
 			};
 		};
 
-		/* usb-drd2: on-board VL822 hub behind the two front USB-C ports. */
+		/* On J873g usb-drd2 drives the front hub. On J833ct it drives port 2. */
 		usb2: usb@382430000 {
 			compatible = "apple,t8152-dwc3";
 			reg = <0x3 0x82430000 0x0 0xcd00>;

@@ -320,15 +320,18 @@ static int __init apple_cpuidle_init(void)
 	if (!of_machine_compatible_match(apple_cyc_ovrd_machines) &&
 	    !of_machine_is_compatible("apple,t6050") &&
 	    !of_machine_is_compatible("apple,t8140") &&
-	    !of_machine_is_compatible("apple,t8142"))
+	    !of_machine_is_compatible("apple,t8142") &&
+	    !of_machine_is_compatible("apple,t8152"))
 		return 0;
 
 	/*
-	 * T8142 under aura's PSCI monitor idles through cpuidle-psci
-	 * (t8142-psci-idle.dtsi). Raw aura has no /psci node and would
-	 * otherwise have no cpuidle driver, so s2idle never freezes the tick.
+	 * T8142 and T8152 under aura's PSCI monitor idle through cpuidle-psci.
+	 * Raw aura has no /psci node and would otherwise have no cpuidle
+	 * driver, leaving idle cluster parking inactive and preventing s2idle
+	 * from freezing the tick.
 	 */
-	if (of_machine_is_compatible("apple,t8142")) {
+	if (of_machine_is_compatible("apple,t8142") ||
+	    of_machine_is_compatible("apple,t8152")) {
 		np = of_find_node_by_path("/psci");
 		if (np) {
 			of_node_put(np);

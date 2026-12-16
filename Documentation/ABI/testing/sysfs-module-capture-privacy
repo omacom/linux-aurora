@@ -1,0 +1,111 @@
+What:		/sys/module/capture_privacy/parameters/mode
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). The capture privacy policy for cameras and
+		microphones whose driver acquires them through the capture
+		privacy core:
+
+		0
+			Off. Capture is not gated and the kernel shows no
+			indicator; capture_privacy_indicator files read
+			"none" so the desktop shows its own.
+		1
+			Strict. A capture starts only once the display next
+			to the sensor has confirmed a presented frame carrying
+			the indicator. Refused while the display driver that
+			will show it is not bound, or when it cannot report its
+			presents. Not applicable where no display driver can
+			ever show it (booted with nomodeset, or the display is
+			disabled), and for a microphone next to a display whose
+			driver has no support for drawing the indicator on its
+			firmware: such captures are admitted uncovered,
+			counted in "uncovered" and logged once per capture, and
+			their devices read "none".
+			Every time that display lights again (unblank, rebind,
+			resume) the indicator must be confirmed again; captures
+			running then are stopped if it is not.
+		2
+			Strict, and mode, panel_off and camera are locked
+			until reboot. The style stays switchable.
+
+		Writes can only raise the mode (0 -> 1 -> 2); lowering it
+		fails with EPERM, and every write fails with EPERM at 2. The
+		boot default comes from CONFIG_CAPTURE_PRIVACY_DEFAULT_MODE and
+		the capture_privacy.mode= kernel parameter. Raising the mode
+		while captures run makes the kernel show and confirm their
+		indicator; captures it cannot confirm are stopped.
+
+What:		/sys/module/capture_privacy/parameters/style
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). How displays draw the indicator: "auto"
+		(each display's default for its class: a dot next to a notch,
+		and the outline on a pill or basic panel), "outline" (around
+		the camera area, or a top bar on a panel without a cutout) or
+		"dot" (a small dot next to the cutout, or centred in the top
+		bar on a panel without one). Switchable at any time, also at
+		mode 2: a change redraws the indicator in place, in a single
+		presented frame, without touching which captures are admitted.
+		The boot default comes from Kconfig and capture_privacy.style=.
+
+What:		/sys/module/capture_privacy/parameters/panel_off
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). What happens to running captures when the
+		display showing their indicator goes dark (blank, lid closed,
+		display driver unbound): "revoke" stops them; "continue" lets
+		them run on, and the indicator must be confirmed again as soon
+		as the display lights. Writes can only go from "continue" to
+		"revoke" (EPERM otherwise), and every write fails with EPERM
+		at mode 2. Raising it while a display is dark stops the
+		captures that ran on across its blank. The boot default comes
+		from CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE (revoke unless
+		set) and capture_privacy.panel_off=. No effect at mode 0.
+
+What:		/sys/module/capture_privacy/parameters/camera
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). Which cameras the mode gates. "auto" (the
+		default) gates only cameras without a hardware in-use light: a
+		camera whose firmware description says it has one (the light
+		next to the lens that comes on whenever the sensor is powered)
+		is not gated, the panel shows no camera indicator for it, and
+		its capture_privacy_indicator file reads "none". "on" gates
+		every camera like one without a light. Microphones are gated
+		whatever this says. This is the one setting that opts a camera
+		with a light in. Writes can only go from "auto" to "on" (EPERM
+		otherwise), and every write fails with EPERM at mode 2; a raise
+		applies from each camera's next stream. The boot default is
+		capture_privacy.camera=. No effect at mode 0.
+
+What:		/sys/module/capture_privacy/parameters/uncovered
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read-only. How many times since boot a capture ran without the
+		kernel's indicator although the mode gates it:
+
+		- a lit display presented a frame without the indicator a
+		  running capture needed (it could not draw or place it): a
+		  broken invariant, logged the first time, and the captures
+		  the kernel indicator covered are stopped;
+		- a capture was admitted where no display driver can ever
+		  show the indicator (nomodeset, a disabled display, or for a
+		  microphone a display driver that cannot draw it).
+
+What:		/sys/module/capture_privacy/parameters/position
+Date:		December 2026
+Contact:	linux-kernel@vger.kernel.org
+Description:
+		Read/write (root). A desktop's hint for where the indicator
+		dot goes: "<dx>,<dy>", in points from the display's default
+		place (right of the notch, centred in its rows), each within
+		+-1000. Each display clamps it to where its indicator may be
+		(inside the top bar, clear of the cutout and the panel edge);
+		it never hides or lowers the indicator. Changes apply at once,
+		in a single presented frame, also at mode 2. The boot default
+		is 0,0 or capture_privacy.position=.

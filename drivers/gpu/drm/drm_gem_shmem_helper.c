@@ -232,6 +232,16 @@ void drm_gem_shmem_release(struct drm_gem_shmem_object *shmem)
 		drm_WARN_ON(obj->dev, refcount_read(&shmem->pages_pin_count));
 
 		dma_resv_unlock(shmem->base.resv);
+
+		/*
+		 * The pages stay in the backing file until its final fput(),
+		 * which a user task defers to its return to userspace. Nothing
+		 * else reaches the pages of a file only this object holds, so
+		 * give them back now: a long ioctl that frees objects would
+		 * otherwise keep all of their memory.
+		 */
+		if (obj->filp && file_count(obj->filp) == 1)
+			shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);
 	}
 
 	drm_gem_object_release(obj);

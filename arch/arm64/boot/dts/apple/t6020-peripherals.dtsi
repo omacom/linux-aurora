@@ -645,7 +645,7 @@
 			<AIC_IRQ 0 1105 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>, <&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>, <&ps_afr>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	m2_apcie0_piodma: dma-controller@594010000 {

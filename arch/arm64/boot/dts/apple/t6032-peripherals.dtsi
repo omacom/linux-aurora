@@ -184,54 +184,6 @@
 		status = "disabled";
 	};
 
-	ultra_apciec0_piodma: dma-controller@722000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec00 15>;
-		status = "disabled";
-	};
-
-	ultra_apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec10 15>;
-		status = "disabled";
-	};
-
-	ultra_apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec20 15>;
-		status = "disabled";
-	};
-
-	ultra_apciec3_piodma: dma-controller@1322000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x13 0x22000000 0x0 0x4000>,
-		      <0x13 0x22004000 0x0 0x4000>,
-		      <0x13 0x22008000 0x0 0x4000>,
-		      <0x13 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1433 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec30 15>;
-		status = "disabled";
-	};
-
 	ultra_atc0_dpin0: displayport@701e50000 {
 		compatible = "apple,t6032-dpin", "apple,dpin";
 		reg = <0x7 0x01e50000 0x0 0x4000>;
@@ -802,30 +754,6 @@
 	ultra_dart_ave33: filter@3c5044000 {
 		compatible = "apple,t6032-dapf", "apple,dapf";
 		reg = <0x3 0xc5044000 0x0 0x4000>;
-	};
-
-	ultra_apciec4_piodma: dma-controller@722000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0x7 0x22000000 0x0 0x4000>,
-		      <0x7 0x22004000 0x0 0x4000>,
-		      <0x7 0x22008000 0x0 0x4000>,
-		      <0x7 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec40 15>;
-		status = "disabled";
-	};
-
-	ultra_apciec5_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&ultra_dart_apciec50 15>;
-		status = "disabled";
 	};
 
 	ultra_atc4_dpin0: displayport@701e50000 {

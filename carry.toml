@@ -21,74 +21,67 @@ series_check = "kernel-makefile"
 [upstream]
 repo = "https://github.com/aurora-silicon/linux.git"
 ref = "main"
-intake = "c0f2c875bcdd2c7370bca46c54f8e4837f7e1b94"
+intake = "1ade2939537bcbf4cc1279ff4d82c6ffff5de986"
 
 [inputs]
 repo = "https://github.com/omacom/linux-aurora.git"
 
 [[carry]]
 pr = "aurora-silicon/linux#2148"
-commit = "705fe9024e9d30fcefbb843a25273179b109830f"
+commit = "ebe29d8cafd1c85f53c60b6d286c49dab290cf1e"
 merge = true
 why = "M3 Max GPU and display: J514C, J514M, J516M, J516C"
-note = "rebased onto intake c0f2c875bcdd (parents: c0f2c875bcdd + dd27aab2e03f): preserves switch-less T6031/T8132 display gate, T6031 27.2 PMP UUID/dcpext, aurora_chosen_find_node() bare chosen keys (t6034-pmp, t6034-fw-uuids, t6031-pmp, t6031-fw-uuids), chosen.aurora.* PMP fallback, prefers upstream dcp_panel_edid_snapshot() before synthetic panel EDID fallback, adapts g15/boot.rs to upstream removal of glue::board(), and wires apple_dcp_hw_t6034 + apple,t6034-handoff DT schemas"
-
-[[carry]]
-pr = "aurora-silicon/linux#2149"
-commit = "d960511a3028bae1bc4cc862eea5fcd90d715551"
-merge = true
-deps = ["aurora-silicon/linux#2148"]
-why = "M3 camera on 14.7 firmware"
-note = "rebased onto intake c0f2c875bcdd + #2148 (parents: 705fe9024e9d + 348e1d69a283): preserves isp->center_stage and apple,mlvnr-sensor-config alongside the J613/J615 14.7 temporal_filter quirk"
+note = "rebased onto intake 1ade2939537b (parents: 1ade2939537b + 865a8d15c8d7): reconciles T6031/T6034 display gate onto generic apple_drm_published[] / apple_drm_link_device(), adapts g15/boot.rs to 1ade2939537b 3-arg identity::firmware() (which re-enables g15_accept_text_prefix on T6034 per omacom m3-max-t6034-fw-optin policy), updates g15-display-order-tests.py and hw.rs sha256 in g15-zero-words-tests.py, and supersedes j516m-t6034-display-handoff + 2/3 of m3-max-14-16-parity"
 
 [[carry]]
 pr = "aurora-silicon/linux#2151"
-commit = "cb61ca75407a5c8df0726d5850f8527576fb3293"
+commit = "5637a4fa1b52135a1fcfa759b6a0e5332df4ee58"
 merge = true
-deps = ["aurora-silicon/linux#2148", "aurora-silicon/linux#2149"]
+deps = ["aurora-silicon/linux#2148"]
 why = "M1 Air (J313) backlight, handed-over panel, keyboard"
-note = "rebased onto intake c0f2c875bcdd + #2148 + #2149 (parents: d960511a3028 + 668be257eedd): retains _dcp_poweron KUnit stub, dcp_read_notch, apple,t6031-dcpext, and calls _dcp_poweroff(dcp, false)"
+note = "rebased onto intake 1ade2939537b + #2148 (parents: ebe29d8cafd1 + e13fed4660f1): keeps int dcp_poweron() signature from 1ade2939537b alongside dcp_cycle_handed_over_panel() (#2149 retired as moot at 1ade2939537b)"
 
 [[carry]]
 ours = "omacom/linux-aurora#457"
-commit = "9bafb4aed1cd955ba08bab7046154e4380a0e3ce"
-after = "cb61ca75407a5c8df0726d5850f8527576fb3293"
+commit = "a37ef6be849480b4f591d72fe86b6d8813efc283"
+after = "5637a4fa1b52135a1fcfa759b6a0e5332df4ee58"
 deps = ["aurora-silicon/linux#2148"]
 why = "J514M (14-inch M3 Max): 120 Hz presents at 120 fps and the backlight registers (swap timestamps, panel nits)"
-upstream = "7.3 port of omacom/linux-aurora#457 (Scott Jones, 7.2 line, open); no aurora-silicon PR yet. Drops when it lands upstream"
+upstream = "7.3 port of omacom/linux-aurora#457 (Scott Jones, 7.2 line, open); drops when it lands upstream"
 
 [[carry]]
 ours = "m3-max-14-16-parity"
-commit = "b87585be5816982276b70d55f28c46b91704e423"
-after = "9bafb4aed1cd955ba08bab7046154e4380a0e3ce"
+commit = "e382c2ce288b42138399d646773f3bf8de2b6370"
+after = "a37ef6be849480b4f591d72fe86b6d8813efc283"
 deps = ["omacom/linux-aurora#457"]
-why = "14-inch M3 Max: J514C/J514M display records match the 16-inch (J514 panel pinned, fixes #540 on aura b17); GPU firmware pinned per chip, so a J514C on the 14.8 stub keeps native graphics"
-upstream = "no aurora-silicon PR yet; omacom-side parity of the M3 Max board guards. Needs an upstream PR once qualified on a J514C and a J514M"
+why = "14-inch M3 Max: J514C/J514M display records pin the 3024x1964 J514 panel (fixes #540 on aura >= b17); per-chip GPU firmware rows and 30-core valid_core_count landed in #2148@865a8d15c8d7"
+upstream = "omacom-side J514 panel parity on 1ade2939537b (adapted from a089a4f87a3 without removed .base_edid/.ctm_* fields); needs upstream PR once qualified"
 
 [[carry]]
 ours = "m3-max-t6034-fw-optin"
-commit = "385b7906856125b7eb816526ff094fff576ba6c9"
-after = "b87585be5816982276b70d55f28c46b91704e423"
+commit = "2cb4f261f0d06317c91255608fefef613e1f861d"
+after = "e382c2ce288b42138399d646773f3bf8de2b6370"
 deps = ["m3-max-14-16-parity"]
-why = "J514M/J516M (T6034): wire BOOT_FILLED_14_G15C_B000 normalized firmware row from retired #4381 and let owners whose boot chain loads an unpinned GPU firmware build admit it for a boot with aurora.g15_accept_text_prefix (opt-in, default off), printing the value to use instead of silently falling back to software rendering"
-upstream = "no aurora-silicon PR yet; relaxes the T6034 exact-identity-only policy on the omacom maintainer's decision and keeps T6034 aligned with upstream #4381 boot-filled normalization. Drops when #2148 / upstream T6034 lands"
+why = "J514M/J516M (T6034): wire BOOT_FILLED_14_G15C_B000 normalized firmware row in g15/hw/t6034.rs (1ade2939537b already honors g15_accept_text_prefix across all G15 profiles) and register both t6034.rs rows in tools/aurora-fwabi/{gpu-image-check.py,ipsw-sweep.json} so fwabi host-tests pass"
+upstream = "extends #2148 t6034.rs firmware pins and fwabi registry; drops when #2148 / upstream T6034 normalized row lands"
 
 [[carry]]
-ours = "j516m-t6034-display-handoff"
-commit = "d49982df73c2700429745bcd123c5705f1799e0f"
-after = "385b7906856125b7eb816526ff094fff576ba6c9"
-deps = ["aurora-silicon/linux#2148", "m3-max-14-16-parity", "m3-max-t6034-fw-optin"]
-why = "J516M (16-inch 30-core M3 Max, T6034): unify DTS, display-gate, iomfb_v14_7, apple_drv, and g15 display-link onto the apple,t6034-* handoff matching aura 1.0.0b18 (dcp_soc_t6034), fixing simpledrm/llvmpipe fallback (fixes omacom/linux-aurora#575)"
-upstream = "extends aurora-silicon/linux#2148 (draft); drops once #2148 unifies J516M onto t6034-dcp.dtsi and gate_t6034 and merges upstream"
+ours = "t6031-fw-125f0497"
+commit = "f47549d0cf6f915ca9d5289edad3ba0f97b86f0f"
+after = "2cb4f261f0d06317c91255608fefef613e1f861d"
+deps = ["m3-max-t6034-fw-optin"]
+why = "T6031 (M3 Max, J514C/J516C): restore 125f0497 stub GPU firmware row dropped in upstream consolidation (owners on #289 lacking lab unit) and register it in tools/aurora-fwabi/{gpu-image-check.py,ipsw-sweep.json}"
+upstream = "re-adds 125f0497 FirmwareBuild entry from aurora-7.3.0-14 onto 1ade2939537b + t6031.rs with strict fwabi registration; drops once confirmed redundant or landed upstream"
 
 [[carry]]
 ours = "xart-pin-7.3"
-commit = "61bd47d5403d6a6b3dab6f6bd52ee1f22f423331"
+commit = "2de9803352442a3b3c93534fb33627e218a13cbb"
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
-upstream = "re-port of omacom/linux-aurora carry 7d15e097880b onto c0f2c875bcdd; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
+upstream = "re-port of 61bd47d5403d onto 1ade2939537b preserving upstream 139ce44628e9 Guard::report / report_refusal() in commit_pin() and refuse_unsaved(); drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
 
 [[carry]]
-pr = "aurora-silicon/linux#5856"
-commit = "a238a6b130473380259abbd52b62b8c5d470459e"
-commits = ["a238a6b130473380259abbd52b62b8c5d470459e"]
-why = "T6030 (M3 Pro, J514s/J516s): attach DP-only HDMI PHY atcphy3 to ps_atc3_usb and guard legacy DTBs so runtime-suspending atcphy3_xbar (130304c000.mux) does not power-gate ps_atc3_usb under atcphy3 core MMIO (0x1303007000) and hang boot"
+pr = "aurora-silicon/linux#4624"
+commit = "962be09a6aee30a5beb248d2ffc96758ba4f41aa"
+commits = ["962be09a6aee30a5beb248d2ffc96758ba4f41aa"]
+why = "M5 / M6 (J813): auto-boot Centauri N1 Wi-Fi / Bluetooth firmware on PCI probe instead of leaving firmware_boot=not-started until manual debugfs steps (requested for edge installer M5/M6 enablement)"
+upstream = "squashed net diff of upstream merge 9bc9a19a24926f712fe831e661182a5f780f0591 (aurora-silicon/linux#4624, merged 2026-12-14 onto dd0eb9be31b8) onto frozen 1ade2939537b; drops once [upstream].intake advances past 9bc9a19a24926f712fe831e661182a5f780f0591"

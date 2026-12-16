@@ -493,7 +493,7 @@ impl InitData {
             // at the client's compact-window address. Every client VM maps its metrics entry at
             // the window's start plus the entry's offset (MetricsLease::map_client), so map the
             // whole backing at the window's start here.
-            let start = super::buffer::BlockGeometry::M5_COMPACT.start;
+            let start = super::buffer::compact::window().start;
             let alias = metrics.alias_in(uat.kernel_lower_vm(),
                 start..start + metrics.size() as u64, mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW)?;
@@ -1479,7 +1479,9 @@ impl InitData {
                         phys.try_into()?,
                         size.try_into()?,
                         mmu::PROT_FW_MMIO_RW,
-                    )?,
+                    ).inspect_err(|e| {
+                        dev_err!(env.dev.as_ref(), "G17 MMIO map {:#x} failed: {:?}\n", va, e)
+                    })?,
                     GFP_KERNEL,
                 )?;
             }

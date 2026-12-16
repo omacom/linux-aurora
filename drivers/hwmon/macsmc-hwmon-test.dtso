@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	smc_test: macsmc-hwmon-test {
+		/* Only the test creates a device for this node. */
+		status = "disabled";
+		#thermal-sensor-cells = <1>;
+		apple,soc-die-keys = "Te05", "Tg0f", "Tp01";
+
+		/* OF prepends overlay children, so list the last channel first. */
+		die-group-duplicate {
+			label = "Pair";
+			apple,sensor-keys = "Te05";
+		};
+
+		die-group-valid {
+			label = "Pair";
+			apple,sensor-keys = "Te05", "Tg0f";
+		};
+
+		die-group-function {
+			label = "Function";
+			apple,sensor-keys = "Tp01";
+		};
+
+		die-group-missing {
+			label = "Missing";
+			apple,sensor-keys = "Te05", "Tp0n";
+		};
+
+		die-group-disabled {
+			status = "disabled";
+			label = "Disabled";
+			apple,sensor-keys = "Te05";
+		};
+
+		temperature-Tg0f {
+			apple,key-id = "Tg0f";
+			label = "Last";
+			apple,no-data-below-millicelsius = <5000>;
+		};
+
+		temperature-TB0T {
+			apple,key-id = "TB0T";
+			label = "Bad type";
+		};
+
+		temperature-TH0x {
+			apple,key-id = "TH0x";
+			label = "First";
+		};
+
+		current-ID0R {
+			apple,key-id = "ID0R";
+			label = "Current";
+		};
+
+		voltage-SBAV {
+			apple,key-id = "SBAV";
+			label = "Bad size";
+		};
+
+		voltage-VD0R {
+			apple,key-id = "VD0R";
+			label = "Voltage";
+		};
+
+		power-PHPC {
+			apple,key-id = "PHPC";
+			label = "Unreadable";
+		};
+
+		power-PMVR {
+			apple,key-id = "PMVR";
+			label = "Rail";
+		};
+
+		power-PDTR {
+			apple,key-id = "PDTR";
+			label = "Missing";
+		};
+
+		power-PSTR {
+			apple,key-id = "PSTR";
+			label = "System";
+		};
+	};
+};

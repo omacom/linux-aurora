@@ -512,6 +512,10 @@ pub(crate) struct Completion {
     /// A firmware restart listed this command as in flight. Until a replay
     /// republishes it from the start, it never reports success.
     interrupted: AtomicBool,
+    /// The tiler start a firmware restart left in this render group's half-written pass record
+    /// while its table did not list the group (0: none): the firmware did not hold it in flight,
+    /// so that record shows nothing running ([`Self::note_unlisted_start`]).
+    unlisted_start: AtomicU64,
     firmware_consumer: AtomicBool,
     class: AtomicU8,
 }
@@ -587,6 +591,7 @@ impl Completion {
                 replay_timeout: AtomicBool::new(false),
                 blamed: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
+                unlisted_start: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
                 class: AtomicU8::new(0),
             }),
@@ -624,6 +629,7 @@ impl Completion {
                 replay_timeout: AtomicBool::new(false),
                 blamed: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
+                unlisted_start: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
                 class: AtomicU8::new(0),
             }),
@@ -910,6 +916,16 @@ impl Completion {
 
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
+    }
+
+    /// A firmware restart did not list this render group while its pass record read `start`
+    /// with no fragment end. A record still reading `start` later is that leftover, not a run.
+    pub(crate) fn note_unlisted_start(&self, start: u64) {
+        self.unlisted_start.store(start, Ordering::Release);
+    }
+
+    pub(crate) fn unlisted_start(&self) -> u64 {
+        self.unlisted_start.load(Ordering::Acquire)
     }
 
     /// Whether the fence has been signalled (completed or failed).

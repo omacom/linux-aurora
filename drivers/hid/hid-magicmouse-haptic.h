@@ -375,13 +375,19 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 	if (!st->button_down) {
 		if (!sample->active_fingers)
 			return MAGICMOUSE_CLICK_NONE;
-		if (st->filt_max >= press_thr) {
+		/*
+		 * Motion can raise the threshold while force builds up. When
+		 * it drops again, the filter can still carry force from a glide
+		 * or a finger that just lifted. Require the current frame to
+		 * reach the threshold too. Residual force alone cannot start a click.
+		 */
+		if (st->filt_max >= press_thr && max_p >= press_thr) {
 			st->button_down = true;
 			st->collective = false;
 			return MAGICMOUSE_CLICK_PRESS;
 		}
 		if (sample->active_fingers >= 2 &&
-		    st->filt_top2 >= collective_thr) {
+		    st->filt_top2 >= collective_thr && top2 >= collective_thr) {
 			st->button_down = true;
 			st->collective = true;
 			return MAGICMOUSE_CLICK_PRESS;

@@ -1026,14 +1026,19 @@ int main(void)
 	assert(mmio_regs[0x2c / 4] == BIT(0));
 	teardown_pdev(&pdev);
 
-	/* 7d. Idle pre-probe with only stale latched IRQ_STATUS clears status and stays stopped */
+	/*
+	 * 7d. Idle pre-probe with only stale latched IRQ_STATUS clears status and stays stopped;
+	 * WD2 is parked, then its bark is routed to a cold reset (bits 5:4 = 01, nothing else)
+	 */
 	reset_hw(true, 24000000UL, false);
 	mmio_regs[0x2c / 4] = BIT(1);
 	assert(apple_wdt_probe(&pdev) == 0);
 	wdd = registered_wdd;
 	assert(!watchdog_hw_running(wdd));
 	assert(mmio_regs[0x2c / 4] == 0);
-	assert(reconfig_reg == 0);
+	assert(reconfig_reg == APPLE_WDT_RECONFIG_WD2);
+	assert(mmio_regs[0x24 / 4] == U32_MAX);
+	assert(mmio_regs[0x20 / 4] < mmio_regs[0x28 / 4]);
 	teardown_pdev(&pdev);
 
 	/* 8. Restart bark delay scales with clk_rate (non-24 MHz) */

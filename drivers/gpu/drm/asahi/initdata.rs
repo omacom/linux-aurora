@@ -36,6 +36,11 @@ use kernel::try_init;
 use ::pin_init;
 use ::pin_init::Init;
 
+// A long vertex loop can go ten firmware polls without visible TA progress.
+// Use the same budget as GLOBALS_PROGRESS in the 27.2 builder. A genuinely
+// stalled TA command can take correspondingly longer to detect.
+const TA_PROGRESS_POLLS: u32 = 100;
+
 /// Builder helper for the global GPU InitData.
 #[versions(AGX)]
 pub(crate) struct InitDataBuilder<'a> {
@@ -795,7 +800,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                     fault_control: module_parameters::fault_control.value(),
                     do_init: 1,
                     progress_check_interval_3d: 40,
-                    progress_check_interval_ta: 10,
+                    progress_check_interval_ta: TA_PROGRESS_POLLS,
                     progress_check_interval_cl: 250,
                     #[ver(V >= V13_0B4)]
                     unk_1102c_0: 1,

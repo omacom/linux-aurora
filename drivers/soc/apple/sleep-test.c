@@ -865,6 +865,34 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
 }
 
+/*
+ * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
+ * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
+ * demoted to s2idle.
+ */
+static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
+{
+	static const u32 fw_13_5_0[3] = { 13, 5, 0 };
+	static const u32 fw_13_5_1[3] = { 13, 5, 1 };
+	static const u32 fw_13_3_0[3] = { 13, 3, 0 };
+	static const u32 fw_12_3_0[3] = { 12, 3, 0 };
+
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_power_dt);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, sleep_dcp_is_13_5(NULL, fw_13_5_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_5_1));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_3_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_12_3_0));
+}
+
 struct apple_sleep_test_coproc_state {
 	struct apple_sleep *saved_sleep;
 	struct apple_sleep_coproc saved_coprocs[SLEEP_COPROCS];
@@ -1004,7 +1032,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
 	};
 	static const u32 t8132_active_ps[] = {
-		0x290, 0x2a0, 0x2e8, 0x380, 0x390,
+		0x288, 0x290, 0x298, 0x2a0, 0x2a8, 0x2e8, 0x380, 0x390,
 	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
@@ -1422,9 +1450,79 @@ static void apple_sleep_test_adt_profiles(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8122_sleep_soc.ps_aon_all.count, 0U);
 }
 
+/*
+ * The AVE complex boot cycle runs only on SoCs with an AVE complex whose
+ * cluster register is still on from boot while every encoder domain is off and
+ * idle; it skips when the complex is already off or any encoder domain is
+ * active or busy.
+ */
+static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 *fake_cluster, *fake_ps;
+	u32 ps_len = 0;
+	unsigned int i;
+
+	for (i = 0; i < t8140_sleep_soc.nave_domains; i++)
+		ps_len = max_t(u32, ps_len, t8140_sleep_soc.ave_domains[i] + sizeof(u32));
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	fake_cluster = kunit_kzalloc(test, CLUSTER_AVE + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_cluster);
+	fake_ps = kunit_kzalloc(test, ps_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+
+	s->soc = &t8140_sleep_soc;
+	s->cluster = (void __iomem __force *)fake_cluster;
+	s->ps = (void __iomem __force *)fake_ps;
+
+	/* Boot state: CLUSTER_AVE on (0x2f), both encoder domains off -> cycle needed. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f002300;
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = 0x0f002300;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_ave_boot_cycle_needed(s));
+	/* Static fake register never clears to 0 -> lower times out and propagates error. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), -ETIMEDOUT);
+
+	/* Cluster transition already pending -> do not issue a conflicting lower. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_PENDING;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)],
+			(u32)(CLUSTER_ON | CLUSTER_PENDING));
+
+	/* Already off -> no cycle, and boot_cycle leaves the register untouched. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)], 0U);
+
+	/* Encoder domain already powered on (PS_ACTUAL != 0) -> do not drop complex. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f0023ff;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)],
+			(u32)(CLUSTER_ON | CLUSTER_UP_DONE));
+
+	/* Second encoder domain busy (PS_BUSY) -> do not drop complex. */
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f002300;
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = PS_BUSY;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+
+	/* SoC without has_ave -> never cycles. */
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = 0;
+	s->soc = &t8132_sleep_soc;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
+	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
@@ -1443,6 +1541,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
+	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),

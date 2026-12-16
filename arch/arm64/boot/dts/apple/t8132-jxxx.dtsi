@@ -128,6 +128,10 @@
 	};
 };
 
+&i2c2 {
+	status = "okay";
+};
+
 &qspi {
 	status = "okay";
 
@@ -173,6 +177,30 @@
 &pmc {
 	apple,static-voters = <3>;
 	status = "okay";
+
+	/*
+	 * The ProRes engine has no voter agent of its own: its time per frame
+	 * follows the DCS and SoC fabric states the AP agent votes for, which
+	 * the CLPC raises only for CPU load. It holds DCS 5 and SoC 3, the
+	 * states the CLPC votes under load, while it runs.
+	 */
+	pmc_apr_dcs: floor-apr-dcs {
+		label = "apr-dcs";
+		#power-domain-cells = <0>;
+		apple,rail = <0>;
+		apple,level = <5>;
+	};
+
+	pmc_apr_soc: floor-apr-soc {
+		label = "apr-soc";
+		#power-domain-cells = <0>;
+		apple,rail = <1>;
+		apple,level = <3>;
+	};
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmc_apr_dcs>, <&pmc_apr_soc>;
 };
 
 &sep_mbox {
@@ -198,6 +226,16 @@
 				     "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V",
 				     "Tp0Y", "Tp0b", "Tp0e", "Tp1B", "Tp1F",
 				     "Tp1R";
+		/*
+		 * SoC die limits from the ADT's /arm-io/pmp/iop-pmp-nub, the same in
+		 * the J604, J623, J624, J713, J715 and J773g device trees: the PMP's
+		 * fast die control holds the average die temperature at
+		 * fast-die-ctrl-ts-avg-temp (100 C) and the hottest die sensor at the
+		 * fast-die-ctrl-loop target (110 C). Power consumers shed performance
+		 * from the first and hold their lowest state at the second.
+		 */
+		apple,soc-die-passive-millicelsius = <100000>;
+		apple,soc-die-hot-millicelsius = <110000>;
 		apple,thermal-pressure-key = "mTPL";
 	};
 
@@ -503,5 +541,11 @@
 		local-mac-address = [00 00 00 00 00 00];
 		apple,antenna-sku = "XX";
 		brcm,ccode-map-trivial;
+		/*
+		 * With WoWLAN armed for an SMC-relayed deep sleep, the BCM4388
+		 * radio keeps its firmware running and completes hot resume over
+		 * PCIe, so brcmfmac may keep WoWLAN armed across deep sleep.
+		 */
+		apple,wowl-deep-hot-resume;
 	};
 };

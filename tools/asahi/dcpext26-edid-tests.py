@@ -25,6 +25,7 @@ typedef int64_t s64;
 #define lockdep_assert_held(x) ((void)0)
 struct apple_epic_service;
 struct apple_dcp {
+ bool dptx_tunnel;
  bool native,typec_cable_connected,quiescing,external_physically_absent;u64 typec_generation;int hpd_mutex;
  struct { int iomfb_method_profile; } hw;
  struct { int lock;bool enabled;u64 epoch;struct apple_epic_service *service; } dcpavserv;

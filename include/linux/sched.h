@@ -1985,9 +1985,11 @@ extern void sched_set_fifo_secondary(struct task_struct *p);
 extern void sched_set_normal(struct task_struct *p, int nice);
 extern int sched_setattr(struct task_struct *, const struct sched_attr *);
 #ifdef CONFIG_UCLAMP_TASK
+void sched_util_min_scope_prepare(void);
 unsigned int sched_util_min_scope_enter(unsigned int value);
 void sched_util_min_scope_exit(unsigned int previous);
 #else
+static inline void sched_util_min_scope_prepare(void) { }
 static inline unsigned int sched_util_min_scope_enter(unsigned int value) { return 0; }
 static inline void sched_util_min_scope_exit(unsigned int previous) { }
 #endif

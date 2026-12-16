@@ -102,6 +102,8 @@
 			reg = <0x0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -115,6 +117,8 @@
 			reg = <0x0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -128,6 +132,8 @@
 			reg = <0x0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -141,6 +147,8 @@
 			reg = <0x0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
 			next-level-cache = <&l2_cache_e>;
 			operating-points-v2 = <&opp_e>;
 			capacity-dmips-mhz = <668>;
@@ -153,6 +161,8 @@
 			compatible = "apple,brava-p";
 			device_type = "cpu";
 			reg = <0x0 0x10100>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -166,6 +176,8 @@
 			reg = <0x0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -179,6 +191,8 @@
 			reg = <0x0 0x10102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -192,6 +206,8 @@
 			reg = <0x0 0x10103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -205,6 +221,8 @@
 			reg = <0x0 0x10104>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -218,6 +236,8 @@
 			reg = <0x0 0x10105>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p0>;
 			operating-points-v2 = <&opp_p0>;
 			capacity-dmips-mhz = <1024>;
@@ -231,6 +251,8 @@
 			reg = <0x0 0x10200>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -244,6 +266,8 @@
 			reg = <0x0 0x10201>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -257,6 +281,8 @@
 			reg = <0x0 0x10202>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -270,6 +296,8 @@
 			reg = <0x0 0x10203>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -283,6 +311,8 @@
 			reg = <0x0 0x10204>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -296,6 +326,8 @@
 			reg = <0x0 0x10205>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>;
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
 			next-level-cache = <&l2_cache_p1>;
 			operating-points-v2 = <&opp_p1>;
 			capacity-dmips-mhz = <1024>;
@@ -775,6 +807,21 @@
 	};
 
 	/* iBoot leaves the I2C gates on and the pins muxed to I2C. */
+	i2c0: i2c@429010000 {
+		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
+		reg = <0x4 0x29010000 0x0 0x4000>;
+		clocks = <&clkref>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1575 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&i2c0_pins>;
+		pinctrl-names = "default";
+		power-domains = <&ps_i2c0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		status = "disabled";
+	};
+
 	i2c1: i2c@429014000 {
 		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
 		reg = <0x4 0x29014000 0x0 0x4000>;
@@ -828,6 +875,21 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+	};
+
+	i2c5: i2c@429024000 {
+		compatible = "apple,t6041-i2c", "apple,t8103-i2c";
+		reg = <0x4 0x29024000 0x0 0x4000>;
+		clocks = <&clkref>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1580 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&i2c5_pins>;
+		pinctrl-names = "default";
+		power-domains = <&ps_i2c5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		status = "disabled";
 	};
 
 	i2c6: i2c@429028000 {
@@ -1045,7 +1107,7 @@
 		compatible = "apple,t6041-aic3", "apple,t8122-aic3";
 		#interrupt-cells = <3>;
 		interrupt-controller;
-		reg = <0x5 0x02400000 0x0 0x184000>,
+		reg = <0x5 0x02400000 0x0 0x1cc000>,
 		      <0x5 0x02440000 0x0 0x4>;
 		reg-names = "core", "event";
 	};
@@ -1402,6 +1464,11 @@
 		status = "disabled";
 
 		/* I2C is function 1 (ADT gpio-iic_scl/sda) */
+		i2c0_pins: i2c0-pins {
+			pinmux = <APPLE_PINMUX(56, 1)>,
+				 <APPLE_PINMUX(57, 1)>;
+		};
+
 		i2c1_pins: i2c1-pins {
 			pinmux = <APPLE_PINMUX(58, 1)>,
 				 <APPLE_PINMUX(59, 1)>;
@@ -1420,6 +1487,11 @@
 		i2c4_pins: i2c4-pins {
 			pinmux = <APPLE_PINMUX(64, 1)>,
 				 <APPLE_PINMUX(65, 1)>;
+		};
+
+		i2c5_pins: i2c5-pins {
+			pinmux = <APPLE_PINMUX(66, 1)>,
+				 <APPLE_PINMUX(67, 1)>;
 		};
 
 		i2c6_pins: i2c6-pins {

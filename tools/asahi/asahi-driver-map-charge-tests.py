@@ -4,7 +4,7 @@
 
 The harness compiles from drivers/gpu/drm/asahi/pgtable.rs the page-table walk (walk(),
 walk_inner(), free_table()) with alloc_pages(), prepare_map(), prepare_driver_map(), charge_to()
-and Drop; from memacct.rs Ledger::reserve() with what it calls, Usage, try_add_within() and
+and Drop; from memacct.rs Ledger::reserve(), Charge::transfer(), Usage, try_add_within() and
 sub(); and from mmu.rs VmInner::map_node(), which makes every mapping of the driver in a
 client's address space. They run against a model of the page allocator that counts live pages.
 
@@ -16,7 +16,8 @@ What it shows:
 - below the limits both paths charge the same;
 - a driver mapping whose leaves are taken still fails with EBUSY before a table is allocated, and
   one the page allocator has no page for still fails with ENOMEM, charging only the tables kept;
-- dropping the page table gives back every page and every charged byte.
+- dropping the page table gives back every page and every charged byte;
+- each refusal records the failing comparison, even when the charge is rolled back.
 Source checks: bind_object() and sm_step_map() do not use the driver path.
 
 Not shown: kernel or GPU execution, the memory cgroup, or which submissions need a new table.
@@ -30,6 +31,9 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi'
 
 MUTATIONS = {
+    'wrong-scope': ('memacct.rs', 'r.kernel.is_some(),', 'r.kernel.unwrap_or(0) != 0,'),
+    'wrong-operation': ('memacct.rs', 'matches!(operation, Operation::Transfer),', 'false,'),
+    'wrong-budget': ('memacct.rs', 'matches!(budget, Budget::Unreclaimable),', 'false,'),
     # The driver path refuses again.
     'admit-driver-map': ('pgtable.rs', 'self.prepare_tables(range, Missing::Commit)',
                          'self.prepare_tables(range, Missing::Admit)'),
@@ -68,7 +72,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 type Error = i32;
-type Result<T = ()> = std::result::Result<T, Error>;
+type Result<T = (), E = Error> = std::result::Result<T, E>;
 const EIO: Error = -5;
 const ENOMEM: Error = -12;
 const EBUSY: Error = -16;
@@ -136,6 +140,17 @@ impl ReservedTables { fn contains(&self, _: u64) -> bool { false } }
 unsafe fn with_table<T>(_: Option<&ReservedTables>, phys: u64, offset: usize, len: usize,
                         f: impl FnOnce(*mut u8) -> Result<T>) -> Result<T> {
     std::mem::ManuallyDrop::new(Page(phys)).with_pointer_into_page(offset, len, f)
+}
+// A transfer of an unheld charge has no mm or page accounting.
+type ARef<T> = Arc<T>;
+struct Mm;
+type Event = (u64, u64, u64, u64, bool, bool, bool);
+thread_local! {
+    static EVENTS: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+unsafe fn asahi_trace_memory_refused(bytes: u64, used: u64, kernel: u64, limit: u64,
+                                     device: bool, unreclaimable: bool, transfer: bool) {
+    EVENTS.with_borrow_mut(|v| v.push((bytes, used, kernel, limit, device, unreclaimable, transfer)));
 }
 struct Client { committed: AtomicU64, unreclaimable: AtomicU64, resident: AtomicU64 }
 impl Client {
@@ -270,7 +285,60 @@ fn other_errors() {
     drop(vm);
     assert_eq!((client.committed(), client.resident(), live()), (0, 0, 0));
 }
+fn refused_comparisons() {
+    for (device, kernel) in [(false, 7), (true, 7), (true, 0)] {
+        for unreclaimable in [false, true] {
+            let ledger = Ledger::new();
+            let client = Client::new();
+            ledger.kernel_resident.store(kernel, Ordering::Relaxed);
+            let limits = if device { Limits { device: 100, client: 0 } }
+                         else { Limits { device: 0, client: 100 } };
+            if unreclaimable { ledger.set_unreclaimable_limits(limits); }
+            else { ledger.set_limits(limits); }
+            // The two budgets and the two scopes have different starting balances.
+            ledger.reserve(&client, 41, false).unwrap();
+            ledger.reserve(&client, 10, true).unwrap();
+            ledger.reserve(&Client::new(), 13, false).unwrap();
+            let used = if unreclaimable { 41 } else { 51 } + if device { 13 } else { 0 };
+            assert_eq!(ledger.reserve(&client, 64, false), Err(ENOMEM));
+            let extra = if device { kernel } else { 0 };
+            assert_eq!(EVENTS.take(), [(64, used, extra, 100, device, unreclaimable, false)]);
+            assert_eq!(ledger.refused.load(Ordering::Relaxed), 1);
+            assert_eq!(client.committed(), 51);
+            assert_eq!(client.unreclaimable.load(Ordering::Relaxed), 41);
+            assert_eq!(ledger.user_committed.load(Ordering::Relaxed), 64);
+            assert_eq!(ledger.user_unreclaimable.load(Ordering::Relaxed), 54);
+        }
+    }
+}
+fn refused_transfers() {
+    for unreclaimable in [false, true] {
+        let ledger = Box::leak(Box::new(Ledger::new()));
+        let limits = Limits { device: 0, client: 100 };
+        if unreclaimable { ledger.set_unreclaimable_limits(limits); }
+        else { ledger.set_limits(limits); }
+        let from = Client::new();
+        let to = Client::new();
+        let commit = ledger.commit(&from, 64, false).unwrap();
+        let mut charge = Charge {
+            kind: Kind::User { commit, mm: None }, bytes: 64,
+            held: AtomicU64::new(0), kept: AtomicBool::new(false),
+        };
+        let other = ledger.commit(&to, 41, false).unwrap();
+        assert_eq!(charge.transfer(&to), Err(ENOMEM));
+        assert_eq!(EVENTS.take(), [(64, 41, 0, 100, false, unreclaimable, true)]);
+        assert_eq!((from.committed(), to.committed()), (64, 41));
+        assert_eq!(to.unreclaimable.load(Ordering::Relaxed), 41);
+        drop(other);
+        charge.transfer(&to).unwrap();
+        assert_eq!((from.committed(), to.committed()), (0, 64));
+        assert!(EVENTS.take().is_empty());
+        assert_eq!(ledger.refused.load(Ordering::Relaxed), 1);
+    }
+}
 fn main() {
+    refused_comparisons();
+    refused_transfers();
     at_limit("client limit", Limits { device: 0, client: PG });
     at_limit("device limit", Limits { device: PG, client: 0 });
     at_limit("both limits", Limits { device: PG, client: PG });
@@ -313,15 +381,17 @@ def harness(text):
                item(pt, 'pub(crate) fn ensure_unmapped('), item(pt, 'pub(crate) fn discard_partial_map('),
                optional(pt, 'pub(crate) fn prepare_driver_map('), optional(pt, 'fn prepare_tables(')]
     methods = '\n'.join(methods).replace('crate::memacct::', '').replace('crate::mem::sync()', 'mem::sync()')
-    # Ledger::reserve() and what it calls; a tree with limits on what idle reclaim never releases
-    # (linux#3685) has more of them.
+    # Compile the admission and rollback paths with only the trace sink replaced.
     ledger = item(acct, 'pub(crate) struct Ledger {') + '\nimpl Ledger {\n' + '\n'.join(
-        [item(acct, s) for s in ('pub(crate) const fn new() -> Self {', 'pub(crate) fn set_limits(',
-                                 'fn reserve(&self')] +
-        [optional(acct, s) for s in ('fn limits(&self)', 'fn unreclaimable_limits(&self)',
-                                     'fn release(&self')]) + '\n}\n'
-    ledger += '\n'.join([item(acct, s) for s in ('pub(crate) struct Limits {', 'fn try_add_within(', 'fn sub(')] +
-                         [optional(acct, 'fn try_add_both(')])
+        item(acct, s) for s in ('pub(crate) const fn new() -> Self {', 'pub(crate) fn set_limits(',
+                                'fn reserve(&self', 'fn refuse(&self', 'pub(crate) fn set_unreclaimable_limits(',
+                                'fn limits(&self)', 'fn unreclaimable_limits(&self)', 'fn commit(',
+                                'fn release(&self')) + '\n}\n'
+    ledger += '\n'.join(item(acct, s) for s in (
+        'pub(crate) struct Limits {', 'fn try_add_within(', 'fn sub(', 'fn try_add_both(', 'struct Refusal {',
+        'enum Budget {', 'enum Operation {', 'pub(crate) struct Commit {', 'impl Drop for Commit {',
+        'enum Kind {', 'pub(crate) struct Charge {'))
+    ledger += '\nimpl Charge {\n' + item(acct, 'pub(crate) fn transfer(') + '\n}\n'
     usage = '\n'.join(item(acct, s) for s in ('pub(crate) struct Usage {', 'impl Usage {', 'impl Drop for Usage {'))
     return '\n'.join([
         PRELUDE, consts, 'type Pte = AtomicU64;', missing, ledger, usage, table,

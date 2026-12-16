@@ -118,6 +118,7 @@ def build_harness(files):
         'const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 0;',
         'const RENDER_RSRC_SPEC_HI: u32 = 1 << 6;',
         'const RENDER_DBIAS_IS_INT: u32 = 1 << 7;',
+        'const RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;',
         re.search(r'const G18_MAX_RENDER_DIMENSION:[^;]+;', app).group(0),
         re.search(r'const G18_RENDER_FLAGS:[^;]+;', app).group(0),
         re.search(r'const ZLS_STENCIL_TRANSFER:[^;]+;', app).group(0),

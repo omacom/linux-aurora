@@ -176,11 +176,12 @@ static struct v14_lm_fixture *v14_lm_setup(struct kunit *test,
 	f->v14->board = board;
 	f->v14->panel_width = 3024;
 	f->v14->panel_height = 1964;
-	strscpy(f->v14->raw[0].key, "PreferredTimingElements",
-		sizeof(f->v14->raw[0].key));
-	f->v14->raw[0].data = blob->data;
-	f->v14->raw[0].size = blob->size;
-	f->v14->raw_count = 1;
+	strscpy(f->v14->props.raw[0].key, "PreferredTimingElements",
+		sizeof(f->v14->props.raw[0].key));
+	f->v14->props.raw[0].data = blob->data;
+	f->v14->props.raw[0].size = blob->size;
+	f->v14->props.count = 1;
+	f->v14->props.bytes = blob->size;
 	mutex_init(&f->v14->lock);
 
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v14_lm_cleanup, f), 0);

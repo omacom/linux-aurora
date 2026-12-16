@@ -7,7 +7,7 @@
 //! order is GPUVM exec followed by bindings; footprint readers take only bindings.
 
 use super::*;
-use crate::g17::{hazard::Footprint, Attachments};
+use crate::g17::{fw::kick::WriteRange, hazard::Footprint, Attachments};
 use kernel::rbtree::{RBTree, RBTreeNode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ struct Binding {
 struct BindingTree {
     tree: RBTree<u64, Binding>,
     len: usize,
-    /// Latched if a tracking node allocation fails, keeping cross-VM footprints
+    /// Latched if a tracking node allocation fails, keeping shared footprints
     /// conservative so an OOM can never drop a shared-object hazard.
     oom_overflow: bool,
 }
@@ -306,27 +306,40 @@ impl Vm {
         if bindings.as_ref().is_some_and(|b| b.oom_overflow) {
             footprint.mark_shared_overflow();
         }
-        for attachment in attachments.as_slice() {
-            let end = attachment.va.saturating_add(attachment.size);
-            footprint.push_vm(attachment.va, end);
-            let Some(bindings) = bindings.as_mut() else {
-                continue;
-            };
-            bindings.visit_overlaps(attachment.va, end, |entry| {
-                let first = entry.start.max(attachment.va);
-                let last = entry.end.min(end);
-                if first < last {
-                    let offset = entry.offset.saturating_add(first - entry.start);
-                    footprint.push_object(
-                        entry.object,
-                        offset,
-                        offset.saturating_add(last - first),
-                    );
-                }
-            });
-        }
+        record_footprint(
+            &mut footprint,
+            attachments.as_slice(),
+            bindings.as_deref_mut(),
+        );
         drop(bindings);
         Ok(Some(Arc::new(footprint, GFP_KERNEL)?))
+    }
+}
+
+/// Records every attachment range before any shared-object range: same-VM
+/// overlap compares attachment ranges, so object ranges spend only the entries
+/// left over and their overflow never displaces an attachment range.
+fn record_footprint(
+    footprint: &mut Footprint,
+    attachments: &[WriteRange],
+    bindings: Option<&mut BindingTree>,
+) {
+    for attachment in attachments {
+        footprint.push_vm(attachment.va, attachment.va.saturating_add(attachment.size));
+    }
+    let Some(bindings) = bindings else {
+        return;
+    };
+    for attachment in attachments {
+        let end = attachment.va.saturating_add(attachment.size);
+        bindings.visit_overlaps(attachment.va, end, |entry| {
+            let first = entry.start.max(attachment.va);
+            let last = entry.end.min(end);
+            if first < last {
+                let offset = entry.offset.saturating_add(first - entry.start);
+                footprint.push_object(entry.object, offset, offset.saturating_add(last - first));
+            }
+        });
     }
 }
 
@@ -429,5 +442,88 @@ mod shared_bindings_tests {
         });
         assert_eq!(n, 2);
         assert_eq!(&seqs[..2], &[2, 5]);
+    }
+
+    fn range(va: u64, size: u64) -> WriteRange {
+        WriteRange { va, size }
+    }
+
+    #[test]
+    fn a_later_attachment_survives_shared_bindings_filling_the_footprint() {
+        // The first attachment intersects more shared bindings than the
+        // footprint holds; the second intersects none.
+        let mut tree = BindingTree::new();
+        for i in 0..40u64 {
+            let object = 0x100 * (i as usize + 1);
+            bind(&mut tree, 0x100000 + i * 0x1000, 0x1000, object, 0, 1);
+        }
+        let attachments = [range(0x100000, 40 * 0x1000), range(0x800000, 0x1000)];
+        let mut a = Footprint::new(1, false);
+        record_footprint(&mut a, &attachments, Some(&mut tree));
+
+        // A same-VM render on the second attachment overlaps.
+        let mut b = Footprint::new(1, false);
+        record_footprint(&mut b, &[range(0x800800, 0x1000)], Some(&mut tree));
+        assert!(a.overlaps(&b) && b.overlaps(&a));
+        // Reserving two VA spans leaves room for 22 objects. The 23rd
+        // previously fit before the second attachment was recorded.
+        // Its alias in the same VM must still order against the first VA.
+        bind(&mut tree, 0x900000, 0x1000, 0x100 * 23, 0, 2);
+        let mut c = Footprint::new(1, false);
+        record_footprint(&mut c, &[range(0x900000, 0x1000)], Some(&mut tree));
+        assert!(a.overlaps(&c) && c.overlaps(&a));
+
+        // Another VM's render on the 40th object, past the recorded ones, overlaps.
+        let mut foreign = BindingTree::new();
+        bind(&mut foreign, 0x200000, 0x1000, 0x100 * 40, 0, 1);
+        let mut d = Footprint::new(2, false);
+        record_footprint(&mut d, &[range(0x200000, 0x1000)], Some(&mut foreign));
+        assert!(a.overlaps(&d) && d.overlaps(&a));
+        // Without a shared object it stays concurrent.
+        let mut e = Footprint::new(2, false);
+        record_footprint(&mut e, &[range(0x800000, 0x1000)], None);
+        assert!(!a.overlaps(&e) && !e.overlaps(&a));
+    }
+
+    #[test]
+    fn every_attachment_range_is_recorded_beside_shared_bindings() {
+        const ATTACHMENTS: usize = crate::microseq::MAX_ATTACHMENTS;
+        let mut tree = BindingTree::new();
+        let mut attachments = [range(0, 0); ATTACHMENTS];
+        for (i, attachment) in attachments.iter_mut().enumerate() {
+            let va = 0x1000000 * (i as u64 + 1);
+            // Two shared bindings under each attachment's first half.
+            bind(&mut tree, va, 0x1000, 0x100 * (2 * i + 1), 0, 1);
+            bind(&mut tree, va + 0x1000, 0x1000, 0x100 * (2 * i + 2), 0, 1);
+            *attachment = range(va, 0x4000);
+        }
+        let mut a = Footprint::new(1, false);
+        record_footprint(&mut a, &attachments, Some(&mut tree));
+
+        for i in 0..ATTACHMENTS as u64 {
+            let va = 0x1000000 * (i + 1);
+            // The unbound tail of each attachment orders a same-VM render.
+            let mut b = Footprint::new(1, false);
+            record_footprint(&mut b, &[range(va + 0x3fff, 0x10)], None);
+            assert!(a.overlaps(&b) && b.overlaps(&a));
+            // One byte past it, the pair stays concurrent.
+            let mut c = Footprint::new(1, false);
+            record_footprint(&mut c, &[range(va + 0x4000, 0x1000)], None);
+            assert!(!a.overlaps(&c) && !c.overlaps(&a));
+        }
+    }
+
+    #[test]
+    fn a_range_ending_at_the_top_of_the_address_space_saturates() {
+        let top = u64::MAX - 0xfff;
+        let mut a = Footprint::new(1, false);
+        record_footprint(&mut a, &[range(top, 0x2000), range(0x1000, 0)], None);
+        let mut b = Footprint::new(1, false);
+        record_footprint(&mut b, &[range(u64::MAX - 0x10, 0x8)], None);
+        assert!(a.overlaps(&b) && b.overlaps(&a));
+        // A zero-size range writes nothing.
+        let mut c = Footprint::new(1, false);
+        record_footprint(&mut c, &[range(0x1000, 0x1000)], None);
+        assert!(!a.overlaps(&c));
     }
 }

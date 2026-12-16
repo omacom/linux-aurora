@@ -925,22 +925,44 @@ static int asc_queue_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned in
 	return 0;
 }
 
-static int asc_buf_prepare(struct vb2_buffer *vb)
+/*
+ * The job builders program every plane at its base address, so OUTPUT data
+ * must start there (data_offset 0) and cover the whole plane image. All
+ * planes are checked before any payload is set: a refused buffer keeps the
+ * bytesused values it was queued with.
+ */
+VISIBLE_IF_KUNIT int asc_prepare_planes(const struct v4l2_pix_format_mplane *pix,
+					struct vb2_buffer *vb)
 {
-	struct v4l2_pix_format_mplane *pix = asc_q_fmt(vb2_get_drv_priv(vb->vb2_queue), vb->type);
+	bool output = V4L2_TYPE_IS_OUTPUT(vb->type);
 	unsigned int i;
 
 	for (i = 0; i < pix->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+		const struct vb2_plane *p = &vb->planes[i];
+		u32 size = pix->plane_fmt[i].sizeimage;
+
+		if (vb2_plane_size(vb, i) < size)
 			return -EINVAL;
 		if (vb2_dma_contig_plane_dma_addr(vb, i) & (ASC_STRIDE_ALIGN - 1))
 			return -EINVAL;
-		if (V4L2_TYPE_IS_OUTPUT(vb->type))
-			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
-		else
+		if (output && p->data_offset)
+			return -EINVAL;
+		if (output && p->bytesused && (p->bytesused < size || p->bytesused > p->length))
+			return -EINVAL;
+	}
+	for (i = 0; i < pix->num_planes; i++) {
+		if (!output)
 			vb2_set_plane_payload(vb, i, 0);
+		else if (!vb->planes[i].bytesused)
+			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
 	}
 	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_prepare_planes);
+
+static int asc_buf_prepare(struct vb2_buffer *vb)
+{
+	return asc_prepare_planes(asc_q_fmt(vb2_get_drv_priv(vb->vb2_queue), vb->type), vb);
 }
 
 static void asc_buf_queue(struct vb2_buffer *vb)
@@ -1038,15 +1060,18 @@ static int asc_init_queue(struct apple_scaler_ctx *ctx, struct vb2_queue *q, u32
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->asc->lock;
 	q->dev = ctx->asc->dev;
+	/* vb2 would replace a zero OUTPUT payload with the plane length */
+	q->allow_zero_bytesused = V4L2_TYPE_IS_OUTPUT(type);
 	return vb2_queue_init(q);
 }
 
-static int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
+VISIBLE_IF_KUNIT int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
 {
 	int ret = asc_init_queue(priv, src, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 
 	return ret ?: asc_init_queue(priv, dst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_queue_init);
 
 /* ---- controls --------------------------------------------------------- */
 
@@ -2672,6 +2697,12 @@ struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 	return ctx;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_alloc_ctx);
+
+struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type)
+{
+	return asc_q_fmt(ctx, type);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_q_fmt);
 
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
 {

@@ -33,13 +33,13 @@ impl RenderState {
 
     /// Slots of `context`'s pairs whose guilty work stays unretired until its kill
     /// (`Pair::guilty_for_kill`).
-    pub(in crate::g17::runtime) fn guilty_slots(&self, context: &Arc<Context>, generation: u64) -> u64 {
-        self.slots_where(|pair| pair.guilty_for_kill(context, generation))
+    pub(in crate::g17::runtime) fn guilty_slots(&self, context: &Arc<Context>) -> u64 {
+        self.slots_where(|pair| pair.guilty_for_kill(context))
     }
 
     /// Slots of `context`'s pairs that only its kill releases (`Pair::releasable_by_kill`).
-    pub(in crate::g17::runtime) fn kill_slots(&self, context: &Arc<Context>, generation: u64) -> u64 {
-        self.slots_where(|pair| pair.releasable_by_kill(context, generation))
+    pub(in crate::g17::runtime) fn kill_slots(&self, context: &Arc<Context>) -> u64 {
+        self.slots_where(|pair| pair.releasable_by_kill(context))
     }
 
     /// The owner and context of `slot`'s pair while that owner is still open, its VM failed as

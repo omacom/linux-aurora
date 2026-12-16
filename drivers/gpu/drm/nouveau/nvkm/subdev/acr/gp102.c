@@ -23,6 +23,7 @@
 
 #include <core/firmware.h>
 #include <core/memory.h>
+#include <core/option.h>
 #include <subdev/mmu.h>
 #include <engine/sec2.h>
 
@@ -48,7 +49,8 @@ gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
 			nvkm_robj(acr->wpr, hdr.lsb_offset, &lsb, sizeof(lsb));
 			lsb_header_v1_dump(&acr->subdev, &lsb);
 
-			lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
+			if (lsfw->func->bld_patch)
+				lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
 			break;
 		}
 
@@ -107,7 +109,8 @@ gp102_acr_wpr_build(struct nvkm_acr *acr, struct nvkm_acr_lsf *rtos)
 				    lsfw->img.size);
 
 		/* Write bootloader data. */
-		lsfw->func->bld_write(acr, lsfw->offset.bld, lsfw);
+		if (lsfw->func->bld_write)
+			lsfw->func->bld_write(acr, lsfw->offset.bld, lsfw);
 	}
 
 	/* Finalise WPR. */
@@ -150,10 +153,17 @@ gp102_acr_wpr_layout(struct nvkm_acr *acr)
 		lsfw->offset.img = wpr;
 		wpr += lsfw->img.size;
 
-		wpr  = ALIGN(wpr, 256);
-		lsfw->offset.bld = wpr;
-		lsfw->bl_data_size = ALIGN(lsfw->func->bld_size, 256);
-		wpr += lsfw->bl_data_size;
+		if (lsfw->func->bld_write) {
+			wpr  = ALIGN(wpr, 256);
+			lsfw->offset.bld = wpr;
+			lsfw->bl_data_size = ALIGN(lsfw->func->bld_size, 256);
+			wpr += lsfw->bl_data_size;
+		} else if (lsfw->func->bld_size &&
+			   lsfw->img.size >= lsfw->func->bld_size) {
+			lsfw->offset.bld = lsfw->offset.img + lsfw->img.size -
+					   lsfw->func->bld_size;
+			lsfw->bl_data_size = lsfw->func->bld_size;
+		}
 	}
 
 	return wpr;
@@ -223,19 +233,39 @@ gp102_acr_load_0 = {
 };
 
 MODULE_FIRMWARE("nvidia/gp102/acr/bl.bin");
+MODULE_FIRMWARE("nvidia/gp102/acr/bl-1.bin");
 MODULE_FIRMWARE("nvidia/gp102/acr/ucode_load.bin");
+MODULE_FIRMWARE("nvidia/gp102/acr/ucode_load-1.bin");
 
 MODULE_FIRMWARE("nvidia/gp104/acr/bl.bin");
+MODULE_FIRMWARE("nvidia/gp104/acr/bl-1.bin");
 MODULE_FIRMWARE("nvidia/gp104/acr/ucode_load.bin");
+MODULE_FIRMWARE("nvidia/gp104/acr/ucode_load-1.bin");
 
 MODULE_FIRMWARE("nvidia/gp106/acr/bl.bin");
+MODULE_FIRMWARE("nvidia/gp106/acr/bl-1.bin");
 MODULE_FIRMWARE("nvidia/gp106/acr/ucode_load.bin");
+MODULE_FIRMWARE("nvidia/gp106/acr/ucode_load-1.bin");
 
 MODULE_FIRMWARE("nvidia/gp107/acr/bl.bin");
+MODULE_FIRMWARE("nvidia/gp107/acr/bl-1.bin");
 MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load.bin");
+MODULE_FIRMWARE("nvidia/gp107/acr/ucode_load-1.bin");
+
+int
+gp102_acr_hsfw_ctor_v1(struct nvkm_acr *acr, const char *bl, const char *fw,
+		       const char *name, int ver,
+		       const struct nvkm_acr_hsf_fwif *fwif)
+{
+	if (!nvkm_boolopt(acr->subdev.device->cfgopt, "NvPmuLs", false))
+		return -ENODEV;
+
+	return gm200_acr_hsfw_ctor(acr, bl, fw, name, ver, fwif);
+}
 
 static const struct nvkm_acr_hsf_fwif
 gp102_acr_load_fwif[] = {
+	{ 1, gp102_acr_hsfw_ctor_v1, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
 	{ 0, gm200_acr_hsfw_ctor, &gp102_acr_load_0, NVKM_ACR_HSF_SEC2, 0, 0x00000010 },
 	{}
 };

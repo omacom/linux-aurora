@@ -12,6 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 typedef unsigned long long u64;
+typedef u64 resource_size_t;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
@@ -35,6 +36,7 @@ typedef uint8_t u8;
 #define PMP_ANE_ID 10
 #define __iomem
 #define __force
+#define __maybe_unused __attribute__((__unused__))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -50,11 +52,16 @@ static void host_log(const char *format, ...)
 #define dev_warn dev_err
 #define dev_err_probe(dev, err, ...) ((void)(dev), (err))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define max_t(type, x, y) ({ type __x = (x); type __y = (y); __x > __y ? __x : __y; })
+#define max3(x, y, z) max_t(u64, max_t(u64, (x), (y)), (z))
 struct device_node {
 	const char *name, *compatible;
 	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record, release_sleep;
 	bool has_board_id, has_dram_vendor_id;
 	u32 reg;
+	const u32 *dvfs, *levels;
+	int cells;
+	u32 legacy_class;
 	int refs;
 	struct device_node *parent, *child, *sibling, *pmp;
 };
@@ -116,6 +123,10 @@ struct list_head {
 	struct list_head *next, *prev;
 };
 #define INIT_LIST_HEAD(h) ((h)->next = (h), (h)->prev = (h))
+static bool list_empty(const struct list_head *h)
+{
+	return h->next == h;
+}
 static void list_add_tail(struct list_head *n, struct list_head *h)
 {
 	n->prev = h->prev;
@@ -164,6 +175,8 @@ struct apple_pmp_report {
 	struct apple_pmp_start *start;
 	/* Requests held until the PMP runs; T6030 does not defer them. */
 	u64 shadow, known;
+	u64 replayed_orig, replayed_mask;
+	resource_size_t reg_size;
 	/* Always-on entries: a sleep doesn't wait for their acknowledgment. */
 	u64 always_on;
 	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
@@ -171,7 +184,7 @@ struct apple_pmp_report {
 	bool defer;
 	bool crashed;
 	/* Firmware-driven sleep: the request word at its start, the DVFS words kept. */
-	u64 sleep_request;
+	u64 sleep_request, commit_owned;
 	u64 *dvfs_shadow;
 	unsigned int polls;
 	struct delayed_work ready_work;
@@ -201,25 +214,14 @@ struct apple_pmp_start {
 	const struct apple_pmp_start_ops *ops;
 	const struct apple_pmp_start_timing *timing;
 	struct work_struct work;
-	bool queued, enabled, ready;
+	bool queued, enabling, enabled, ready;
 	struct completion started;
+	struct completion enable_done;
 	int result;
 	bool stopping;
 	unsigned int waiters;
 	struct completion waiters_done;
 };
-struct apple_pmp_report_entry {
-	struct generic_pm_domain genpd;
-	struct device_node *node, *report_node;
-	u32 id;
-	bool no_ack, dvfs, removed;
-	bool sleep_release, released;
-	u32 dvfs_entry;
-	u64 dvfs_off;
-	u64 dvfs_on;
-	struct apple_pmp_report *native_owner;
-};
-#define PMP_DVFS_VALID BIT_ULL(61)
 #define genpd_to_apple_pmp_report_entry(p) \
 	container_of(p, struct apple_pmp_report_entry, genpd)
 struct of_phandle_iterator {
@@ -293,6 +295,8 @@ static void mutex_unlock(int *l)
 	assert(*l);
 	*l = 0;
 }
+
+#define lockdep_assert_held(l) assert(*(l))
 #define spin_lock_init(l) (*(l) = 0)
 #define spin_lock_irqsave(l, f) ((f) = 0, mutex_lock(l))
 #define spin_unlock_irqrestore(l, f) ((void)(f), mutex_unlock(l))
@@ -416,6 +420,10 @@ static bool ack_follows;
 static unsigned int ack_late;
 static void writeq(u64 v, void *a)
 {
+	if (a >= (void *)&regs[0x10900 / 8] && a < (void *)&regs[0x10980 / 8]) {
+		*(u64 *)a = v;
+		return;
+	}
 	assert(a == (char *)regs + 0x108c0);
 	*(u64 *)a = v;
 	regs[0x1180 / 8] = v;
@@ -493,6 +501,12 @@ static bool of_property_read_bool(const struct device_node *n, const char *p)
 }
 static bool of_property_present(const struct device_node *n, const char *p)
 {
+	if (!strcmp(p, "apple,dvfs"))
+		return n->dvfs;
+	if (!strcmp(p, "apple,dvfs-request-levels"))
+		return n->levels;
+	if (!strcmp(p, "apple,dvfs-request-class"))
+		return n->legacy_class;
 	if (!strcmp(p, "apple,tunable-uuid"))
 		return n->uuid;
 	if (!strcmp(p, "apple,pmp"))
@@ -510,20 +524,32 @@ static int of_property_read_u32(const struct device_node *n, const char *p,
 		*v = 0;
 		return 0;
 	}
+	if (!strcmp(p, "apple,dvfs-request-class")) {
+		*v = n->legacy_class;
+		return 0;
+	}
 	assert(!strcmp(p, "reg"));
 	*v = n->reg;
 	return 0;
 }
-/* No T6030 graph node carries an array property the probe reads. */
 static int of_property_read_u32_array(const struct device_node *n,
 				      const char *p, u32 *v, size_t count)
 {
-	(void)n; (void)p; (void)v; (void)count;
-	return -EINVAL;
+	if (!strcmp(p, "apple,dvfs") && count == 2)
+		memcpy(v, n->dvfs, 2 * sizeof(*v));
+	else if (!strcmp(p, "apple,dvfs-request-levels") && count == (size_t)n->cells)
+		memcpy(v, n->levels, count * sizeof(*v));
+	else
+		return -EINVAL;
+	return 0;
 }
 static int of_property_count_u32_elems(const struct device_node *n,
 				       const char *p)
 {
+	if (!strcmp(p, "apple,dvfs"))
+		return 2;
+	if (!strcmp(p, "apple,dvfs-request-levels"))
+		return n->cells;
 	if (!strcmp(p, "reg"))
 		return 1;
 	assert(!strcmp(p, "apple,pmp"));
@@ -665,10 +691,14 @@ static int of_property_match_string(const struct device_node *n,
 	(void)n; (void)p; (void)s;
 	return -EINVAL;
 }
+
+static struct resource report_res = { .start = 0, .end = SZ_128K - 1 };
+
 static struct resource *platform_get_resource(struct platform_device *p,
 					      unsigned int t, unsigned int i)
 {
-	(void)p; (void)t; (void)i;
+	if (p == &report_dev && t == IORESOURCE_MEM && !i)
+		return &report_res;
 	assert(!"T6030 reports have no ANE window");
 	return NULL;
 }
@@ -686,11 +716,14 @@ static u64 resource_size(const struct resource *r)
 }
 static void *devm_ioremap_resource(struct device *d, struct resource *r)
 {
-	(void)d; (void)r;
+	if (d == &report_dev.dev && r == &report_res)
+		return regs;
 	assert(!"T6030 reports have no ANE window");
 	return NULL;
 }
-static void *devm_platform_ioremap_resource(struct platform_device *p, int i)
+
+static void *__maybe_unused
+devm_platform_ioremap_resource(struct platform_device *p, int i)
 {
 	assert(p == &report_dev && !i);
 	return regs;
@@ -763,7 +796,15 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 /* The extracted probe compares rep->offsets with the T6001 table and tells the AGX vote that a report came back. This harness has neither: the table is empty and
  * never matches, and the call does nothing. */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
-static void apple_pmp_agx_activity_resume(void) {}
+static void __attribute__((unused)) apple_pmp_agx_activity_resume(void) {}
+static void __attribute__((unused)) apple_pmp_agx_publish_report(struct apple_pmp_report *rep)
+{
+	(void)rep;
+}
+static void __attribute__((unused)) apple_pmp_agx_unpublish_report(struct apple_pmp_report *rep)
+{
+	(void)rep;
+}
 /* Floor admission is covered independently by the pmp-floor fixture. */
 static int pmp_floor_probe(struct apple_pmp_report *rep)
 {
@@ -944,12 +985,82 @@ static void test_pmp_handoff(void)
 }
 #endif
 
+/* Exercise the non-seed path without changing the overlay's four seed entries. */
+static void test_dvfs(void)
+{
+	u32 dvfs[] = { 0x120, 2 };
+	u32 levels[] = { 0x21, 3, 0x25, 15 };
+	struct device_node node = {
+		.name = "engine", .reg = 11, .parent = &report_node,
+		.dvfs = dvfs, .levels = levels, .cells = 4, .no_ack = true,
+	};
+	struct platform_device engine = {
+		.dev = { .of_node = &node, .parent = &report_dev.dev },
+	};
+	struct device pmp = { .of_node = &pmp_node };
+	struct apple_pmp_report_entry *ent;
+	u64 *slot = &regs[0x10900 / 8];
+
+	setup();
+	assert(!apple_pmp_report_probe(&report_dev));
+	node.cells = 3;
+	assert(apple_pmp_report_entry_probe(&engine) == -EINVAL);
+	node.cells = 4;
+	levels[2] = 0x21;
+	assert(apple_pmp_report_entry_probe(&engine) == -EINVAL);
+	levels[2] = 0x25;
+	node.legacy_class = 0x22;
+	assert(apple_pmp_report_entry_probe(&engine) == -EINVAL);
+	node.legacy_class = 0;
+	dvfs[0] = 0x130;
+	assert(apple_pmp_report_entry_probe(&engine) == -EINVAL);
+	assert(!node.refs);
+	dvfs[0] = 0x120;
+	assert(!apple_pmp_report_entry_probe(&engine));
+	ent = engine.dev.data;
+	assert(!apple_pmp_report_entry_power_on(&ent->genpd));
+	assert(!slot[0]);
+	assert(!apple_pmp_report_wait_ready(&entries[0], 30000));
+	assert(slot[0] == 0x200f000300000002ULL);
+	assert(regs[0x1180 / 8] & BIT_ULL(11));
+
+	/* A release while stopped must clear all lanes, leaving other slots alone. */
+	ack_follows = true;
+	apple_pmp_report_sleep(&pmp, false);
+	assert(!apple_pmp_report_entry_power_off(&ent->genpd));
+	assert(slot[0] == 0x200f000300000002ULL);
+	slot[1] = 42;
+	apple_pmp_report_wake(&pmp, true);
+	assert(slot[0] == BIT_ULL(61) && slot[1] == 42);
+	assert(!(regs[0x1180 / 8] & BIT_ULL(11)));
+	apple_pmp_report_entry_free(ent);
+
+	/* A legacy class takes its level from the second cell. */
+	node.legacy_class = 0x22;
+	node.levels = NULL;
+	dvfs[0] = 0x12f;
+	assert(!apple_pmp_report_entry_probe(&engine));
+	ent = engine.dev.data;
+	assert(!apple_pmp_report_entry_power_on(&ent->genpd));
+	assert(slot[15] == 0x2000002000000000ULL);
+	apple_pmp_report_sleep(&pmp, false);
+	slot[15] = 0;
+	apple_pmp_report_wake(&pmp, false);
+	assert(slot[15] == 0x2000002000000000ULL);
+	assert(!apple_pmp_report_entry_power_off(&ent->genpd));
+	assert(slot[15] == BIT_ULL(61));
+	apple_pmp_report_entry_free(ent);
+	assert(!node.refs);
+	cleanup();
+}
+
 int main(void)
 {
 #if HOST_HAS_PMP_HANDOFF
 	test_pmp_handoff();
 #endif
-	unsigned int cases = 0;
+	test_dvfs();
+	unsigned int cases = 1;
 	(void)apple_pmp_start_init;
 	(void)apple_pmp_report_wait_t6030_14;
 	setup();
@@ -1069,7 +1180,12 @@ int main(void)
 	setup();
 	assert(apple_pmp_report_probe(&report_dev) == 0);
 	r = report_dev.dev.data;
+#ifdef HAVE_START_BEFORE_RELEASE
+	assert(action_count == 2 && actions[0].p == r->start && actions[1].p == r);
+	actions[0] = actions[1];
+#else
 	assert(action_count == 2 && actions[1].p == r->start);
+#endif
 	action_count--;
 	apple_pmp_start_drain(r->start);
 	assert(g15_vote() == -ENODEV && commands == 0 && !enables);

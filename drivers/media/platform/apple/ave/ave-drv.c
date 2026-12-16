@@ -67,16 +67,23 @@ static const struct ave_fw_build ave_t6000_builds[] = {
 };
 
 /*
- * The M1 Pro/Max (T6000/T6001) with the macOS 27.2 (26B123) stub, as on the
- * MacBook Pro (J316c): iBoot preloads shared TEXT 0x13c000 and per-engine
- * DATA 0x134000, filling the 64-bit link cell at TEXT 0x423c with the DATA
- * alias (low 32 bits 0x13c000); with that cell zeroed the TEXT CRC is
- * 0x24812842. Starts like the M1 (T8103) 27.2 build with device/type 11.
+ * The M1 Pro (T6000, J316s) and M1 Max (T6001, J316c) with the macOS 27.2
+ * (26B123) stub: iBoot preloads each chip's own build (T6000 TEXT 0x11c000
+ * and DATA 0x128000, CRC 0x3a8e1457; T6001 shared TEXT 0x13c000 and
+ * per-engine DATA 0x134000, CRC 0x24812842), filling the 64-bit link cell
+ * at TEXT 0x423c with the DATA alias. Both start like the M1 (T8103) 27.2
+ * build with device/type 11 and speak the 26B123 command layout.
  */
+static const struct ave_fw_build ave_t6000_26b123_builds[] = {
+	{ "26B123", 0x11c000, 0x128000, AVE_FW_TEXT_CRC_T6000_26B123, 0x4224 },
+	/* The M1 Max's build */
+	{ "26B123", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6001_26B123, 0x4224 },
+};
+
 static const struct ave_variant ave_t6000_26b123 = {
 	.regs = &ave_coproc_6070,
-	.fw_text_size = 0x13c000,
-	.fw_data_size = 0x134000,
+	.builds = ave_t6000_26b123_builds,
+	.build_count = ARRAY_SIZE(ave_t6000_26b123_builds),
 	.boot_device_id = 11,
 	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
 	.timebase_multiplier = 1000000,
@@ -85,7 +92,6 @@ static const struct ave_variant ave_t6000_26b123 = {
 	.vcbar_text_phys = true,
 	.device_type = 11,
 	.lfs_ref_scale = 2,
-	.text_crc = AVE_FW_TEXT_CRC_T6000_26B123,
 	.text_link_cell = 0x423c,
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
@@ -157,6 +163,54 @@ const struct ave_variant ave_t8112 = {
 	.extra0_size = 0x4000,
 	.boot_qualified = true,
 	.next_build = &ave_t8112_26b123,
+};
+
+/*
+ * The M2 Pro's H14S 22G74 build uses the H14C 6070.11.1 command
+ * layout. The embedded build UUID distinguishes their TEXT images.
+ */
+static const struct ave_variant ave_t6020 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6020_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
+ * The M2 Max (T6021) and M2 Ultra (T6022) run distinct builds of
+ * 6070.11.1. Both use boot device ID 20 and device type 17 and require
+ * a 64 KiB DMA buffer for the Config command. The H14C TEXT CRC
+ * identifies the M2 Max build.
+ */
+static const struct ave_variant ave_t6021 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6021_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
 };
 
 /*
@@ -1126,6 +1180,8 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6020-ave", .data = &ave_t6020 },
+	{ .compatible = "apple,t6021-ave", .data = &ave_t6021 },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },

@@ -76,7 +76,7 @@ def main():
         'ave-sess.c': ('ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
-                       'ave_session_free',
+                       'ave_session_free', 'ave_session_quiesce',
                        'ave_session_end', 'ave_stop_streaming',
                        'ave_reset_drain', 'ave_job_ready', 'ave_job_fail', 'ave_poll_work'),
         'ave-ipc.c': ('ave_ipc_pump',),
@@ -94,6 +94,9 @@ def main():
             # The historical control predates the DATA alias helper and
             # checks the alias inline instead.
             if name == 'ave_fw_needs_data_alias' and not has_data_alias_helper:
+                continue
+            # Older drivers close the session inline in ave_session_end().
+            if args.ref and name == 'ave_session_quiesce' and 'ave_session_quiesce(' not in text:
                 continue
             code += function(text, name)
     if has_data_alias_helper:

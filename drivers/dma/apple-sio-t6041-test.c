@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Included by apple-sio.c: the T6041 SIO boot contract. */
+#include <kunit/of.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 struct sio_t6041_test {
@@ -9,6 +11,7 @@ struct sio_t6041_test {
 	u32 values[32];
 	unsigned int count;
 	u32 fail_key;
+	int fail_errno;
 };
 
 #define T6041_WIN	0x10000118000ULL	/* a window the loader mapped */
@@ -57,7 +60,7 @@ static int sio_t6041_set_param(struct sio_data *sio, u32 key, u32 val)
 		return -E2BIG;
 	t->keys[t->count] = key;
 	t->values[t->count++] = val;
-	return key == t->fail_key ? -ETIME : 0;
+	return key == t->fail_key ? t->fail_errno : 0;
 }
 
 static int sio_t6041_run(struct sio_t6041_test *t, const u32 *params, unsigned int n)
@@ -167,17 +170,24 @@ static void sio_t6041_reject_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->count, 0U);
 }
 
+static const int sio_ack_errors[] = { -ETIME, -EIO };
+
 static void sio_t6041_ack_failure_test(struct kunit *test)
 {
 	struct sio_t6041_test *t = sio_t6041_alloc(test);
-	unsigned int fail;
+	unsigned int fail, j;
 
 	for (fail = 0; fail < ARRAY_SIZE(sio_t6041_expected); fail++) {
 		t->fail_key = sio_t6041_expected[fail][0];
-		KUNIT_EXPECT_EQ(test, sio_t6041_run(t, sio_t6041_loader,
-						    ARRAY_SIZE(sio_t6041_loader)), -ETIME);
-		/* Nothing follows a refused parameter, a table's size included. */
-		KUNIT_EXPECT_EQ(test, t->count, fail + 1);
+		for (j = 0; j < ARRAY_SIZE(sio_ack_errors); j++) {
+			int ret;
+
+			t->fail_errno = sio_ack_errors[j];
+			ret = sio_t6041_run(t, sio_t6041_loader, ARRAY_SIZE(sio_t6041_loader));
+			KUNIT_EXPECT_EQ(test, ret, sio_ack_errors[j]);
+			/* Nothing follows a refused parameter, a table's size included. */
+			KUNIT_EXPECT_EQ(test, t->count, fail + 1);
+		}
 	}
 }
 
@@ -186,7 +196,7 @@ static void sio_t6041_arrays_test(struct kunit *test)
 	struct sio_t6041_test *t = sio_t6041_alloc(test);
 	static const u32 keys[] = { 1, 2, 0x0b, 0x0c };
 	static const u32 values[] = { 0x10200000, 0xaaa, 0x10300000, 0x1cc0 };
-	unsigned int i;
+	unsigned int i, j;
 
 	KUNIT_EXPECT_EQ(test, sio_t6041_arrays.segments * sio_t6041_arrays.segment_size,
 			0x7ff8U);
@@ -204,11 +214,17 @@ static void sio_t6041_arrays_test(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, t->keys[i], keys[i]);
 		KUNIT_EXPECT_EQ(test, t->values[i], values[i]);
 	}
-	/* The response count's ACK is the last step: a refusal there fails the boot. */
-	t->count = 0;
-	t->fail_key = 0x0c;
-	KUNIT_EXPECT_EQ(test, sio_send_v9_shmem(&t->sio, sio_t6041_set_param), -ETIME);
-	KUNIT_EXPECT_EQ(test, t->count, 4U);
+	/* Each DMA array address and count needs its own acknowledgment. */
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		t->fail_key = keys[i];
+		for (j = 0; j < ARRAY_SIZE(sio_ack_errors); j++) {
+			t->count = 0;
+			t->fail_errno = sio_ack_errors[j];
+			KUNIT_EXPECT_EQ(test, sio_send_v9_shmem(&t->sio, sio_t6041_set_param),
+					sio_ack_errors[j]);
+			KUNIT_EXPECT_EQ(test, t->count, i + 1);
+		}
+	}
 }
 
 static void sio_t6041_config_test(struct kunit *test)
@@ -317,6 +333,101 @@ static void sio_t6041_t6031_test(struct kunit *test)
 	}
 }
 
+#if IS_ENABLED(CONFIG_OF_OVERLAY) && IS_ENABLED(CONFIG_OF_EARLY_FLATTREE)
+static void sio_t6031_revert(void *data)
+{
+	struct of_changeset *cs = data;
+
+	of_changeset_revert(cs);
+	of_changeset_destroy(cs);
+}
+
+static void sio_t6031_add_params(struct kunit *test, struct device_node *np, unsigned int first)
+{
+	struct of_changeset *cs;
+	int ret;
+
+	cs = kunit_kzalloc(test, sizeof(*cs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cs);
+	of_changeset_init(cs);
+	ret = of_changeset_add_prop_u32_array(cs, np, "apple,sio-firmware-params",
+					      sio_t6041_loader + first,
+					      ARRAY_SIZE(sio_t6041_loader) - first);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = of_changeset_apply(cs);
+	if (ret)
+		of_changeset_destroy(cs);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_t6031_revert, cs), 0);
+}
+
+static void sio_t6031_clear_node(void *data)
+{
+	/* Platform device release may be delayed past overlay removal. */
+	platform_device_set_of_node(data, NULL);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(sio_t6031_put_node, of_node_put, struct device_node *);
+
+static void sio_t6031_manage_node(struct kunit *test, struct device_node *np)
+{
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_t6031_put_node, np), 0);
+}
+
+static void sio_t6031_probe_test(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		unsigned int first;
+		int result;
+	} cases[] = {
+		{ "sio-t6031-stage1", ARRAY_SIZE(sio_t6041_loader), -ENODEV },
+		{ "sio-t6031-partial", 4, -ENODEV }, /* Missing tunables */
+		{ "sio-t6031-sibling", 0, -ENODEV },
+		{ "sio-t6031-short", 0, -ENODEV },
+		{ "sio-t6031-complete", 0, -EINVAL },
+	};
+	struct device_node *root, *np;
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, apple_sio_probe_test), 0);
+	root = of_find_node_by_path("/sio-probe-test");
+	sio_t6031_manage_node(test, root);
+
+	/* Stage 2 leaves the node disabled on an append failure. */
+	np = of_get_child_by_name(root, "sio-t6031-stage2");
+	sio_t6031_manage_node(test, np);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(np));
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		unsigned int first = cases[i].first;
+		struct platform_device *pdev;
+		u64 mask;
+
+		np = of_get_available_child_by_name(root, cases[i].name);
+		sio_t6031_manage_node(test, np);
+
+		/* Stage 1 can publish the node with no parameters at all. */
+		if (first < ARRAY_SIZE(sio_t6041_loader))
+			sio_t6031_add_params(test, np, first);
+
+		pdev = kunit_platform_device_alloc(test, cases[i].name, i);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+		KUNIT_ASSERT_EQ(test, dev_set_name(&pdev->dev, "%s", cases[i].name), 0);
+		platform_device_set_of_node(pdev, np);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_t6031_clear_node, pdev),
+				0);
+		/* Only good tables reach DMA setup. No dma-channels stops probe there. */
+		mask = pdev->dev.coherent_dma_mask;
+		if (cases[i].result == -EINVAL)
+			mask = DMA_BIT_MASK(42);
+		KUNIT_EXPECT_EQ_MSG(test, sio_probe(pdev), cases[i].result, "%s", cases[i].name);
+		KUNIT_EXPECT_EQ_MSG(test, pdev->dev.coherent_dma_mask, mask, "%s", cases[i].name);
+	}
+}
+#endif
+
 static struct kunit_case sio_t6041_test_cases[] = {
 	KUNIT_CASE(sio_t6041_order_test),
 	KUNIT_CASE(sio_t6041_optional_test),
@@ -326,6 +437,9 @@ static struct kunit_case sio_t6041_test_cases[] = {
 	KUNIT_CASE(sio_t6041_config_test),
 	KUNIT_CASE(sio_t6041_match_test),
 	KUNIT_CASE(sio_t6041_t6031_test),
+#if IS_ENABLED(CONFIG_OF_OVERLAY) && IS_ENABLED(CONFIG_OF_EARLY_FLATTREE)
+	KUNIT_CASE(sio_t6031_probe_test),
+#endif
 	{}
 };
 

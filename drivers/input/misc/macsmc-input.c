@@ -103,19 +103,23 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 	switch (button) {
 	case BTN_POWER:
 	case BTN_TOUCHID: {
+		bool wake;
+
 		guard(mutex)(&smcin->lid_lock);
 
-		if (macsmc_input_is_wake_event(smcin, received_ns)) {
+		wake = macsmc_input_is_wake_event(smcin, received_ns);
+		if (wake) {
 			pm_wakeup_dev_event(smcin->dev, 0, state);
 			/*
-			 * Suppress KEY_POWER reports when suspended (or queued
-			 * before resume finished) to avoid powering down
-			 * immediately after waking from s2idle, and remember a
-			 * held wake press so its post-resume release is
-			 * consumed too.
+			 * Consume a wake press and its matching release. A
+			 * release alone may belong to a press reported before
+			 * suspend. Pass it through in case suspend aborts before
+			 * the input core releases held keys.
 			 */
-			smcin->power_wake_held = state;
-			return;
+			if (state) {
+				smcin->power_wake_held = true;
+				return;
+			}
 		}
 
 		if (smcin->power_wake_held) {
@@ -124,7 +128,8 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 				return;
 		}
 
-		pm_wakeup_dev_event(smcin->dev, 0, false);
+		if (!wake)
+			pm_wakeup_dev_event(smcin->dev, 0, false);
 
 		/*
 		 * The Touch ID sensor is the power key's cap: like macOS,

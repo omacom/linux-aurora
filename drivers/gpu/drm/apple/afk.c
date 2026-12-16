@@ -279,11 +279,18 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 {
 	unsigned long flags;
 
-	afk_send(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN));
 	int ret;
 
-	ret = wait_for_completion_timeout(&afkep->stopped,
-					  msecs_to_jiffies(afk_timeout_ms(afkep)));
+	/*
+	 * A request that never reached the firmware (it is down: crashed, or
+	 * lost in a deep sleep) is never acknowledged; don't wait it out.
+	 */
+	if (READ_ONCE(afkep->dcp->crashed) ||
+	    afk_send_ret(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN)))
+		ret = 1;
+	else
+		ret = wait_for_completion_timeout(&afkep->stopped,
+						  msecs_to_jiffies(afk_timeout_ms(afkep)));
 	if (ret <= 0) {
 		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
 			afkep->endpoint);

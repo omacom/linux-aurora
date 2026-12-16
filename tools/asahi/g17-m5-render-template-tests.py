@@ -205,7 +205,7 @@ pub mod kernel {
 
 pub mod g17 {
     pub mod render_resources {
-        use crate::fw::compute::IntersectionTables;
+        use crate::fw::m5::compute::IntersectionTables;
         use crate::fw::m5::compute::ScratchRequest;
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub(crate) struct StageScratch {
@@ -278,37 +278,31 @@ pub mod fw {
                 pub(crate) clusters: u32,
                 pub(crate) g17d: bool,
                 pub(crate) j813: bool,
+                pub(crate) g17p: bool,
             }
             impl Board {
                 pub(crate) const fn g17d_forms(&self) -> bool { self.g17d }
                 pub(crate) const fn j813_forms(&self) -> bool { self.j813 }
+                pub(crate) const fn g17p_regs(&self) -> bool { self.g17p }
             }
             pub(crate) static GRAPH_STD: Graph = Graph { common26: false };
             pub(crate) static GRAPH_COMMON26: Graph = Graph { common26: true };
             pub(crate) static J716C: Board = Board {
-                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false,
+                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false, g17p: false,
             };
             pub(crate) static J775D: Board = Board {
-                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false,
+                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false, g17p: false,
+            };
+            pub(crate) static GEN1_REGS: Board = Board {
+                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true, g17p: true,
             };
             pub(crate) static J813: Board = Board {
-                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true,
+                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true, g17p: false,
             };
         }
         pub(crate) mod compute {
-            #[derive(Clone, Copy, PartialEq, Eq)]
-            pub(crate) struct ScratchRequest {
-                pages: u16,
-            }
-            impl ScratchRequest {
-                pub(crate) const NONE: Self = Self { pages: 0 };
-                pub(crate) fn with_pages(pages: u16) -> Self { Self { pages } }
-                pub(crate) fn enabled(self) -> bool { self.pages != 0 }
-                pub(crate) fn size_word(self) -> u64 { u64::from(self.pages) }
-                pub(crate) fn window_word(self) -> u64 { if self.enabled() { 0x10_0000 } else { 0 } }
-                pub(crate) fn stack_word(self) -> u64 { if self.enabled() { 0x2000 } else { 0 } }
-                pub(crate) fn driver_word(self) -> u64 { if self.enabled() { 0x3000 } else { 0 } }
-            }
+            use crate::kernel::prelude::*;
+            include!("rt_resources.rs");
             pub(crate) fn dispatch_control(board: &super::initdata::Board, base: u64) -> u64 {
                 if board.clusters > 4 { base | 0x9c } else { base }
             }
@@ -345,7 +339,7 @@ pub mod fw {
 mod tests {
     use super::fw::compute::{IntersectionTables, ScratchRequest};
     use super::fw::kick::KickTimestamp;
-    use super::fw::m5::initdata::{Board, J716C, J775D, J813};
+    use super::fw::m5::initdata::{Board, J716C, J775D, J813, GEN1_REGS};
     use super::fw::m5::render::{
         mesh_class_usage_hint, shader_write_class, M5RenderCommandInputs, M5StageCompletion,
         M5TaLinked3d,
@@ -479,14 +473,18 @@ mod tests {
             programs: RegisterPrograms::G17P,
             ta_mode_1: false,
             clusters: board.clusters,
-            deflake: Deflake::FOUR_CLUSTERS,
+            deflake: if board.g17p_regs() { Deflake::ONE_CLUSTER } else { Deflake::FOUR_CLUSTERS },
         };
 
         let stage_scs = if scs {
             StageScratch {
-                scratch: super::fw::m5::compute::ScratchRequest::with_pages(8),
-                intersection: IntersectionTables::NONE,
-                auxiliary_allocation: 16,
+                scratch: super::fw::m5::compute::ScratchRequest::new(
+                    (1 << 32) | (1 << 24) | 8,
+                ).unwrap(),
+                intersection: super::fw::m5::compute::IntersectionTables::new(
+                    0x8000_0000, 0x4000, 1, 4, 0, 0,
+                ).unwrap(),
+                auxiliary_allocation: 0,
             }
         } else {
             StageScratch::NONE
@@ -518,7 +516,7 @@ mod tests {
             partial_store_pipeline_2: args.pass.usc_base
                 + u64::from(args.pass.partial_eot_offset & !7),
             partial_tile_flags: 0x200000,
-            aux_fb_flags: 0x10c000,
+            aux_fb_flags: if board.g17p_regs() { 0xc000 } else { 0x10c000 },
             aux_fb_control: 0x100000,
         };
         let extra = TaExtra {
@@ -596,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn gen1_rejects_empty_payload_and_auxiliary_override_on_both_stages() {
+        use super::fw::m5::compute::ScratchRequest as Request;
+        let empty = Request::new((1 << 24) | 8).unwrap();
+        let valid = Request::new((1 << 32) | (1 << 24) | 8).unwrap();
+        assert!(empty.enabled());
+        assert!(empty.gen1(0).is_err());
+        assert!(valid.gen1(16).is_err());
+        assert!(!Request::NONE.gen1(0).unwrap().enabled());
+        for ta in [false, true] {
+            for (scratch, auxiliary) in [(empty, 0), (valid, 16)] {
+                let (mut pass, mut resources) = base_render(1, 0);
+                let (args, mut controls, extra, inputs, low) = make_inputs_and_controls(
+                    &mut pass, &mut resources, 0, &GEN1_REGS, true, false,
+                );
+                let stage = if ta { &mut controls.ta } else { &mut controls.fragment };
+                stage.scs.scratch = scratch;
+                stage.scs.auxiliary_allocation = auxiliary;
+                let mut ws: KBox<Workspace> = zero_box();
+                let mut bytes = vec![0u8; COMMAND_STORAGE_BYTES];
+                let dispatch = FragmentDispatch { words: [0; 2] };
+                assert!(encode_into(
+                    &mut bytes, low, &args, &controls, extra, dispatch, &inputs, &mut ws,
+                ).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn m5_render_template_matches_full_across_boards_modes_and_wraparound() {
         let mut ring: Vec<Vec<u8>> = (0..RECORDS)
             .map(|_| vec![0u8; COMMAND_STORAGE_BYTES])
@@ -606,7 +632,7 @@ mod tests {
         let mut slot = TemplateSlot::new_box().unwrap();
         let dispatch = FragmentDispatch { words: [0; 2] };
 
-        for board in [&J716C, &J775D, &J813] {
+        for board in [&J716C, &J775D, &J813, &GEN1_REGS] {
             for (layers, mesh_storage, scs, short_partial) in [
                 (1u16, 0u64, false, false),
                 (1u16, 0x0200_0000_0001_0000u64, true, false),
@@ -664,6 +690,24 @@ mod tests {
                     assert_eq!(ring[ring_idx], ref_storage,
                         "storage diff at i={} clusters={} common26={} layers={} scs={} short={}",
                         i, board.clusters, board.graph.is_common26(), layers, scs, short_partial);
+
+                    if board.g17p_regs() && scs {
+                        let scratch = ScratchRequest::new((1 << 32) | (1 << 24) | 8).unwrap();
+                        let tables = IntersectionTables::new(0x8000_0000, 0x4000, 1, 4, 0, 0).unwrap();
+                        for stage in 0..2 {
+                            let regs = if stage == 0 { ref_ws.ta.registers() }
+                                else { &ref_ws.fragment[..ref_ws.fragment_count] };
+                            let value = |r| regs.iter().find(|w| w.reg == r).unwrap().value;
+                            let offset = if stage == 0 { 8 } else { 0 };
+                            assert!(enc.kick_flags.scratch[stage]);
+                            assert_eq!(value(0x10791 + offset) & 0x1ff0000, scratch.window_word());
+                            assert_eq!(value(0x101c1 + offset), scratch.size_word());
+                            assert_eq!(value(0xd469 + offset), scratch.tail_word());
+                            let table = [0x1a0a9, 0x1a0b1, 0x1a079, 0x1a081, 0x1a0d9, 0x1a0e1]
+                                .map(|r| value(if stage == 0 { r - 16 } else { r }));
+                            assert_eq!(table, tables.words());
+                        }
+                    }
 
                     // Simulate publication-time mutations (`bind_work_slot` and
                     // `link_completions`) so the next wrap around the ring proves
@@ -912,11 +956,20 @@ mod tests {
     }
 }
 '''
+    # Compile the same scratch and intersection encoders as the descriptor.
+    compute = (G17 / 'fw/m5/compute.rs').read_text()
+    start = compute.index('/// The SCS scratch allocation.')
+    end = compute.index('/// Addresses and policy owned', start)
+    checkpoints = compute.index('pub(crate) const CHECKPOINTS:')
+    dispatch = compute.index('/// A dispatch control word')
+    resources = compute[checkpoints:dispatch] + compute[start:end]
+
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         fw_dir = td / 'fw'
         m5_dir = fw_dir / 'm5'
         m5_dir.mkdir(parents=True)
+        (td / 'rt_resources.rs').write_text(resources)
         (fw_dir / 'kick.rs').write_text(fw_kick)
         (fw_dir / 'compute.rs').write_text(fw_compute)
         (fw_dir / 'render.rs').write_text(fw_render)

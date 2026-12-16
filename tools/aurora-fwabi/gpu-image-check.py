@@ -31,6 +31,7 @@ import argparse
 import json
 import re
 import sys
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,6 +95,7 @@ BINDINGS = [
     ('hw/t6041.rs', '"Apple GFX 25F84 for T6041 (normalized loaded image)"', '25F84', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 32-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C)"', '25G83', G16C_B),
+    ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J575C)"', '25G83', G16C_B),
     ('hw/t6041.rs', '"Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J614C, iBoot 27.2)"', '25G83',
      G16C_B),
@@ -123,7 +125,7 @@ def num(v):
     return int(v.replace('_', ''), 16) if isinstance(v, str) else v
 
 
-def load(path):
+def load(path, *, report=False):
     facts = json.loads(Path(path).read_text())
     assert facts.get('kind') == 'gpu-images', f"{path}: not a GPU image facts file"
     images = {}
@@ -136,6 +138,31 @@ def load(path):
                 key = (build, e['image'], e.get('role', 0), member)
                 assert key not in images, f'{key}: listed twice'
                 images[key] = segs
+    # The headerless nub uses UUID + TEXT size. These are image facts,
+    # independent of which boards the driver can start.
+    seen, covered = set(), set()
+    for group in facts['nub_identities']:
+        image = group['image']
+        for build in group['builds']:
+            assert (build, image) not in covered, f'{build} {image}: duplicate nub group'
+            covered.add((build, image))
+            members = {tag for b, img, role, tag in images if (b, img, role) == (build, image, 0)}
+            assert members and members == set(group['members']), f'{build} {image}: wrong nub members'
+            for tag, row in group['members'].items():
+                key = (build, image, 0, tag)
+                size = images[key][0][1]
+                assert num(row['text_size']) == size, f'{key}: wrong nub TEXT size'
+                uid = row['uuid']
+                assert str(uuid.UUID(uid)).upper() == uid, f'{key}: malformed UUID'
+                assert (build, uid) not in seen, f'{key}: duplicate nub UUID'
+                seen.add((build, uid))
+                assert 0 < num(row['gkts']) < size, f'{key}: GKTS outside TEXT'
+                assert re.fullmatch('[0-9a-f]{64}', row['text_sha256']), f'{key}: malformed TEXT digest'
+    for image in ('g14d', 'g15d', 'g15c'):
+        for build in ('26B123', '26B131'):
+            assert (build, image) in covered, f'{build} {image}: missing nub identities'
+    if report:
+        print(f'{len(seen)} nub identities: primary members and TEXT sizes match image segments')
     return images
 
 
@@ -299,7 +326,7 @@ def main():
     ap.add_argument('--check', metavar='DIR')
     ap.add_argument('--list', metavar='DIR')
     a = ap.parse_args()
-    images = load(a.facts)
+    images = load(a.facts, report=not a.list)
     if a.list:
         bound = {(p, l) for p, l, *_ in BINDINGS}
         unbound = 0

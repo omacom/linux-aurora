@@ -431,7 +431,7 @@ static inline void mt7932_connect_sae_body(u8 *body, const u8 *password,
  * Caller owns identities/resources and validated BSS state. Never log this
  * body: it carries the PMK.
  */
-static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
+static inline int mt7932_connect_body(u8 *body, size_t length, const u8 *ssid,
 				      size_t ssid_length, const u8 pmk[32], const u8 bssid[6],
 				      enum nl80211_band band, u8 channel,
 				      unsigned int listen_interval, u8 connection_flags,
@@ -449,7 +449,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 		     sae_pwd_length < MT7932_SAE_PASSWORD_MIN ||
 		     sae_pwd_length > MT7932_SAE_PASSWORD_MAX)) ||
 	    (sae_pwd && !sae) ||
-	    capacity < 856 || !ssid_length || ssid_length > 32 ||
+	    (length != MT7932_JOIN_BASE && length != MT7932_JOIN_EXTENDED) ||
+	    !ssid_length || ssid_length > 32 ||
 	    !mt7932_channel_band(band, channel) ||
 	    (band == NL80211_BAND_6GHZ && !sae && !owe) || connection_flags > 63 || (bssid[0] & 1))
 		return -EINVAL;
@@ -463,7 +464,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 			if (resources[i] == resources[j])
 				return -EINVAL;
 	}
-	memset(body, 0, 856);
+	/* A fresh join has no roaming groups. Clear the entire optional tail. */
+	memset(body, 0, length);
 	/* NORMAL25G83 original strict keyless OPEN branch, without optional
 	 * automatic-authentication policy. Keep this coherent version/auth/
 	 * policy tuple together; no dummy keys or stale security state.
@@ -508,8 +510,8 @@ static inline int mt7932_connect_body(u8 *body, size_t capacity, const u8 *ssid,
 	memcpy(body + 0x348, ids->wtbl, 4);
 	body[0x354] = 1;
 	ret = open || owe || sae ? 0 :
-		mt7932_connect_binary_pmk(body, capacity, pmk, 32);
-	return ret ? ret : 856;
+		mt7932_connect_binary_pmk(body, length, pmk, 32);
+	return ret ? ret : (int)length;
 }
 
 static inline void mt7932_peer_queue(u8 body[32], u8 station, bool bind)

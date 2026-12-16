@@ -60,6 +60,7 @@
 
 &aop_audio {
 	apple,chassis-name = "J616";
+	apple,lpai-indicator = <&dcp>;
 };
 
 &sound {

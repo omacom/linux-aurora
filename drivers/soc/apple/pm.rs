@@ -35,6 +35,7 @@ extern "C" {
         sleep: unsafe extern "C" fn() -> c_int,
         wake: unsafe extern "C" fn(),
         told: unsafe extern "C" fn() -> bool,
+        shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
@@ -282,6 +283,12 @@ unsafe extern "C" fn pm_told() -> bool {
 }
 
 /// # Safety
+/// Called by `pm_shim.c` from the blocking reboot notifier chain, in process context.
+unsafe extern "C" fn pm_shutdown() {
+    with_sep((), |sep| sep.xars_shutdown_barrier());
+}
+
+/// # Safety
 /// Called by `pm_shim.c` from the PM notifier chain, in process context.
 /// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
 /// from a saved image (the enclave was re-booted by the boot loader).
@@ -328,9 +335,19 @@ pub(crate) fn register(sep: Arc<SepData>) -> Result<()> {
         return Err(EBUSY);
     }
 
-    // SAFETY: the shim stores the callback and registers a notifier block
-    // that lives for the module's lifetime.
-    let rc = unsafe { sep_pm_register(dev, pm_event, pm_hibernation, pm_sleep, pm_wake, pm_told) };
+    // SAFETY: the shim stores the callbacks and registers notifier blocks
+    // that live for the module's lifetime.
+    let rc = unsafe {
+        sep_pm_register(
+            dev,
+            pm_event,
+            pm_hibernation,
+            pm_sleep,
+            pm_wake,
+            pm_told,
+            pm_shutdown,
+        )
+    };
     if rc != 0 {
         let raw = SEP.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {

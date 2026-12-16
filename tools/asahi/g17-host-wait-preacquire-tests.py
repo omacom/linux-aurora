@@ -53,7 +53,7 @@ def build_harness(mutation=None):
         and 'order.admits(self.ordinal)' in pre_fn
         and 'order.admit(self.ordinal)' in pre_fn
         and 'notify_turn(wake)' in pre_fn
-        and 'STATE_COUNT.saturating_sub(self.used()) > min_free' in head_fn
+        and 'self.window_free() > min_free' in head_fn
     )
     enqueue_gated = (
         'if !early && has_ordering_host_waits && no_external_waits {' in enq_fn

@@ -166,6 +166,7 @@ static struct av_life_test *av_life_setup(struct kunit *test, work_func_t owner_
 	spin_lock_init(&t->dcp->afk_tx_lock);
 	dev_set_drvdata(t->dev, t->dcp);
 	afk_ep_init_state(t->ep);
+	mutex_init(&t->asrv->plug_lock);
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -435,6 +436,7 @@ static void av_lifetime_never_inited(struct kunit *test)
 	t->asrv = kunit_kzalloc(test, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->dcp);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
+	mutex_init(&t->asrv->plug_lock);
 	t->dcp->audiosrv = t->asrv;
 	t->dcp->avep = ERR_PTR(-ENODEV);
 	av_audiosrv_quiesce(t->dcp);
@@ -494,6 +496,7 @@ static struct av_life_test *av_life_group_setup(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, t->group);
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
+	mutex_init(&t->asrv->plug_lock);
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, fn);
@@ -595,6 +598,7 @@ static void av_lifetime_stale_owner_shared_error(struct kunit *test)
 	struct audiosrv_data *next = kunit_kzalloc(test, sizeof(*next), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, next);
+	mutex_init(&next->plug_lock);
 	KUNIT_ASSERT_EQ(test, av_audiosrv_register_cleanup(t->dcp, t->asrv, t->ep), 0);
 	devres_close_group(t->dev, t->group);
 	t->dcp->audiosrv = next;
@@ -612,6 +616,7 @@ static void av_lifetime_devres_preserves_successor(struct kunit *test)
 	struct apple_dcp_afkep *ep = kunit_kzalloc(test, sizeof(*ep), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, next);
+	mutex_init(&next->plug_lock);
 	KUNIT_ASSERT_NOT_NULL(test, ep);
 	afk_ep_init_state(ep);
 	KUNIT_ASSERT_EQ(test, av_audiosrv_register_cleanup(t->dcp, t->asrv, t->ep), 0);
@@ -642,6 +647,7 @@ static void av_lifetime_devres_fresh_rebind(struct kunit *test)
 	t->group_released = false;
 	t->asrv = devm_kzalloc(t->dev, sizeof(*t->asrv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->asrv);
+	mutex_init(&t->asrv->plug_lock);
 	init_rwsem(&t->asrv->srv_rwsem);
 	init_rwsem(&t->asrv->audio_cb_rwsem);
 	INIT_WORK(&t->asrv->start_av_service_wq, av_life_owner_fn);
@@ -693,7 +699,6 @@ static void av_lifetime_unplug_aborts_close_waiter(struct kunit *test)
 	struct completion comp;
 	bool aborted = false;
 
-	mutex_init(&t->asrv->plug_lock);
 	srv = kunit_kzalloc(test, sizeof(*srv), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, srv);
 	spin_lock_init(&srv->lock);
@@ -731,7 +736,6 @@ static void av_lifetime_cleanup_releases_audio_dev(struct kunit *test)
 	struct device_link *link;
 	unsigned int baseline;
 
-	mutex_init(&t->asrv->plug_lock);
 	audio_pdev = kunit_platform_device_alloc(test, "av-audio-leak",
 						 PLATFORM_DEVID_AUTO);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, audio_pdev);
@@ -778,7 +782,6 @@ static void av_lifetime_cleanup_after_audio_dev_removed(struct kunit *test)
 	unsigned int baseline;
 	int ret;
 
-	mutex_init(&t->asrv->plug_lock);
 	audio_pdev = kunit_platform_device_alloc(test, "av-audio-removed",
 						 PLATFORM_DEVID_AUTO);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, audio_pdev);
@@ -983,7 +986,6 @@ static void av_lifetime_startlink_gen_coherence(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, srv1);
 	KUNIT_ASSERT_NOT_NULL(test, srv2);
-	mutex_init(&t->asrv->plug_lock);
 	t->ep->dcp = t->dcp;
 	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
 	t->asrv->reports_stopped = true;
@@ -1030,7 +1032,36 @@ static void av_lifetime_startlink_gen_coherence(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, srv2->users, 0U);
 }
 
+static void av_lifetime_v27_sink_needs_link(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.num_dptx_ports = 1;
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+	dcp->typec_cable_connected = true;
+
+	/* A request can still time out while the cable stays attached. */
+	dcp->dptxport[0].connected = true;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->dptxport[0].connected = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+
+	dcp->dptxport[0].connected = true;
+	dcp->external_link_ready = true;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->typec_cable_connected = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+
+	dcp->hdmi_hpd = (struct gpio_desc *)test;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->external_link_ready = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+}
+
 static struct kunit_case av_lifetime_cases[] = {
+	KUNIT_CASE(av_lifetime_v27_sink_needs_link),
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),
 	KUNIT_CASE(av_lifetime_unplug_aborts_close_waiter),

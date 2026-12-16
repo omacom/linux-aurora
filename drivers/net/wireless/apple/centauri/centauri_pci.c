@@ -311,7 +311,9 @@ static bool centauri_queue_recovery(struct centauri *c, unsigned long delay)
 	bool queued = false;
 
 	spin_lock(&c->recover_lock);
-	if (c->pm_sleeping) {
+	if (READ_ONCE(c->removing)) {
+		/* Do not queue or defer recovery during teardown. */
+	} else if (c->pm_sleeping) {
 		centauri_defer_recovery_locked(c, delay);
 	} else if (centauri_wq) {
 		queued = queue_delayed_work(centauri_wq, &c->recover_work, delay);
@@ -328,7 +330,9 @@ static bool centauri_recover_begin(struct centauri *c, bool defer_on_sleep,
 	bool ok = false;
 
 	spin_lock(&c->recover_lock);
-	if (c->pm_sleeping) {
+	if (READ_ONCE(c->removing)) {
+		/* Refuse new recovery or debugfs boot steps during teardown. */
+	} else if (c->pm_sleeping) {
 		if (defer_on_sleep)
 			centauri_defer_recovery_locked(c, defer_delay);
 	} else {
@@ -510,25 +514,24 @@ out:
 	centauri_recover_end(c);
 }
 
-static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
-				  size_t count, loff_t *pos)
+static int centauri_boot_step(struct centauri *c, u32 value)
 {
-	struct centauri *c = file->private_data;
-	u32 value;
-	int ret = kstrtou32_from_user(buffer, count, 0, &value);
+	int ret;
 
-	if (ret || value < 1 || value > 6)
-		return ret ?: -EINVAL;
+	if (READ_ONCE(c->removing))
+		return -ENODEV;
 	if (value == 5 || value == 6) {
 		/* Test the fault path: 5 as a stopped firmware, 6 as a fault that clears. */
 		WRITE_ONCE(c->inject_stall, value == 5);
 		centauri_recovery_request(c, value == 5 ? "debugfs: stopped" : "debugfs: spurious");
-		return count;
+		return 0;
 	}
 	if (!centauri_recover_begin(c, false, 0))
-		return -EBUSY;
+		return READ_ONCE(c->removing) ? -ENODEV : -EBUSY;
 	mutex_lock(&c->boot_lock);
-	if (value == 1) {
+	if (READ_ONCE(c->removing)) {
+		ret = -ENODEV;
+	} else if (value == 1) {
 		ret = centauri_rom_boot(c);
 	} else if (value == 3) {
 		ret = centauri_start_ipc(c);
@@ -547,7 +550,7 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 	}
 	mutex_unlock(&c->boot_lock);
 	/* A restart (4) ends with the IPC started (3): Bluetooth comes back the same way */
-	if ((value == 3 || value == 4) && !ret) {
+	if ((value == 3 || value == 4) && !ret && !READ_ONCE(c->removing)) {
 		int attached = centauri_attach_beta(c);
 
 		if (attached == 1)
@@ -556,6 +559,19 @@ static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
 			dev_warn(&c->pdev->dev, "Bluetooth function not attached: %d\n", attached);
 	}
 	centauri_recover_end(c);
+	return ret;
+}
+
+static ssize_t centauri_boot_write(struct file *file, const char __user *buffer,
+				   size_t count, loff_t *pos)
+{
+	struct centauri *c = file->private_data;
+	u32 value;
+	int ret = kstrtou32_from_user(buffer, count, 0, &value);
+
+	if (ret || value < 1 || value > 6)
+		return ret ?: -EINVAL;
+	ret = centauri_boot_step(c, value);
 	return ret ?: count;
 }
 
@@ -622,7 +638,7 @@ static int centauri_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	c->debug = debugfs_create_dir(pci_name(pdev), centauri_debug);
 	debugfs_create_file("status", 0400, c->debug, c, &centauri_status_fops);
-	debugfs_create_file("rom_boot", 0200, c->debug, c, &centauri_boot_fops);
+	c->boot_file = debugfs_create_file("rom_boot", 0200, c->debug, c, &centauri_boot_fops);
 	return 0;
 }
 
@@ -636,9 +652,18 @@ static void centauri_remove(struct pci_dev *pdev)
 		unregister_pm_notifier(&c->pm_nb);
 		c->pm_nb_registered = false;
 	}
+	/*
+	 * Remove rom_boot before tearing down Wi-Fi and IPC so no concurrent
+	 * debugfs boot/recovery step can race centauri_wifi_unregister() or
+	 * centauri_free_boot(), while keeping c->debug alive until
+	 * centauri_wifi_unregister() removes its own child dentries.
+	 */
+	debugfs_remove(c->boot_file);
+	c->boot_file = NULL;
 	disable_delayed_work_sync(&c->recover_work);
 	centauri_wifi_unregister(c);
 	debugfs_remove_recursive(c->debug);
+	c->debug = NULL;
 	centauri_free_boot(c);
 	kvfree(c->crash_saved);
 	kvfree(c->log_saved);
@@ -662,16 +687,31 @@ static int centauri_suspend(struct device *dev)
 	ret = centauri_wifi_suspend(c);
 	if (ret)
 		return ret;
+#ifdef CONFIG_PM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    centauri_wifi_wowlan_sleeping(c)) {
+		ret = centauri_alpha_set_irq_wake(c, true);
+		if (ret) {
+			centauri_wifi_resume(c);
+			return ret;
+		}
+	}
+#endif
 	device_set_awake_path(dev);
 	ret = pci_save_state(pdev);
-	if (ret)
+	if (ret) {
+		centauri_alpha_set_irq_wake(c, false);
 		centauri_wifi_resume(c);
+	}
 	return ret;
 }
 
 static int centauri_resume(struct device *dev)
 {
-	return centauri_wifi_resume(pci_get_drvdata(to_pci_dev(dev)));
+	struct centauri *c = pci_get_drvdata(to_pci_dev(dev));
+
+	centauri_alpha_set_irq_wake(c, false);
+	return centauri_wifi_resume(c);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(centauri_pm_ops, centauri_suspend, centauri_resume);

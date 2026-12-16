@@ -161,6 +161,42 @@ static void ane_t6030_platform_test(struct kunit *test)
 	platform_device_put(pdev);
 }
 
+/* M3 Max (T6031) H15: six windows, 0x500 PMGR words, five DAPF records, cold sleep. */
+static void ane_t6031_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t6031_platform;
+	struct platform_device *pdev = platform_device_alloc("ane-t6031", -1);
+	u64 phys[] = { 0x100000000, 0x200000000 };
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_EXPECT_EQ(test, p->soc, 0x6031U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0xe0U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_sizes[1], 0x10000U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[4], "aux-3");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_NULL(test, p->pwgate_window);
+	KUNIT_EXPECT_FALSE(test, p->has_xl);
+	KUNIT_EXPECT_EQ(test, p->dapf_dart, 0U);
+	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 5);
+	KUNIT_EXPECT_EQ(test, p->power_count, 5U);
+	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x520U);
+	KUNIT_EXPECT_EQ(test, p->power_words[1], 0x5a8U);
+	KUNIT_EXPECT_EQ(test, p->power_words[4], 0x5c0U);
+	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6031 27.2 26B123");
+	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
+							    p->preload_size,
+							    p->preload_dva));
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
+	platform_device_put(pdev);
+}
+
 /*
  * M2 (T8112) 27.2: the legacy H14 windows and seven domains under ANE_SYS,
  * the "set" power gate, four DAPF records, the mailbox-owned interrupt line,
@@ -275,12 +311,19 @@ static void ane_t8132_builds_test(struct kunit *test)
 static void ane_t6050_builds_test(struct kunit *test)
 {
 	const struct ane_fw_platform *b27_0 = &ane_t6050_platform, *b27_2 = b27_0->next_build;
-	const struct ane_fw_platform *builds[] = { b27_0, b27_2 };
+	const struct ane_fw_platform *b27_3;
+	const struct ane_fw_platform *builds[3];
 	u64 phys[] = { 0x100000000, 0x200000000 };
 	unsigned int i, j;
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
-	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	b27_3 = b27_2->next_build;
+	KUNIT_ASSERT_NOT_NULL(test, b27_3);
+	KUNIT_EXPECT_NULL(test, b27_3->next_build);
+	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_pin);
+	builds[0] = b27_0;
+	builds[1] = b27_2;
+	builds[2] = b27_3;
 	KUNIT_EXPECT_NOT_NULL(test, b27_0->text_pin);
 	/* 26B8125 (the K boards) shares 26B123's layout, with its own code pin */
 	KUNIT_ASSERT_NOT_NULL(test, b27_2->text_code_pin_alt);
@@ -291,12 +334,14 @@ static void ane_t6050_builds_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
 		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
-		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
+		KUNIT_EXPECT_TRUE(test, b->text_pin || b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
-		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
-				(u64)b->text_env[1].offset + 1);
-		KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
-				b->preload_size[0]);
+		if (b->text_code_pin) {
+			KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
+					(u64)b->text_env[1].offset + 1);
+			KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
+					b->preload_size[0]);
+		}
 		for (j = 0; j < ARRAY_SIZE(builds); j++)
 			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
 									  b->preload_size,
@@ -471,6 +516,7 @@ static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
 	KUNIT_CASE(ane_t6030_platform_test),
+	KUNIT_CASE(ane_t6031_platform_test),
 	KUNIT_CASE(ane_t8112_platform_test),
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),

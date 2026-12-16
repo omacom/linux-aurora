@@ -176,6 +176,29 @@ static void dcp_panel_sdr_colorspace_test(struct kunit *test)
 			DCP_COLORSPACE_UNSPECIFIED);
 }
 
+static void dcp_h17p_ext_sdr_colorspace_test(struct kunit *test)
+{
+	/* H17P external SDR RGB (26.6.2 and 27.2): untag P3-D65 to sRGB */
+	KUNIT_EXPECT_EQ(test,
+			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_P3_D65, false),
+			DCP_COLORSPACE_UNSPECIFIED);
+	/* Explicit DCI-P3 D65 output colorimetry keeps P3-D65 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_P3_D65, true),
+			DCP_COLORSPACE_P3_D65);
+	/* HDR BT.2020 and YUV surfaces stay unchanged */
+	KUNIT_EXPECT_EQ(test,
+			dcp_h17p_ext_sdr_colorspace(true, false, DCP_COLORSPACE_BT2020, false),
+			DCP_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test,
+			dcp_h17p_ext_sdr_colorspace(true, true, DCP_COLORSPACE_P3_D65, false),
+			DCP_COLORSPACE_P3_D65);
+	/* Non-H17P external and internal profiles stay unchanged */
+	KUNIT_EXPECT_EQ(test,
+			dcp_h17p_ext_sdr_colorspace(false, false, DCP_COLORSPACE_P3_D65, false),
+			DCP_COLORSPACE_P3_D65);
+}
+
 static void dcp_provider_clock_limits_test(struct kunit *test)
 {
 	const unsigned long provider = 360000000;
@@ -192,6 +215,7 @@ static void dcp_provider_clock_limits_test(struct kunit *test)
 static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_provider_clock_limits_test),
 	KUNIT_CASE(dcp_panel_sdr_colorspace_test),
+	KUNIT_CASE(dcp_h17p_ext_sdr_colorspace_test),
 	KUNIT_CASE(dcp_mode_success_test),
 	KUNIT_CASE(dcp_mode_failure_test),
 	KUNIT_CASE(dcp_mode_deferred_disconnect_test),

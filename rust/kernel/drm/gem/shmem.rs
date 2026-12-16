@@ -1737,7 +1737,9 @@ mod tests {
 
     #[test]
     fn external_mapping_follows_a_bus_offset() -> Result {
-        // The bus of this device sees every CPU address 1 TiB up.
+        // The bus of this device sees every CPU address 1 TiB up, across the physical range below
+        // `u64::MAX - OFFSET` so hosts whose RAM starts at or above 1 TiB (such as Apple Silicon at
+        // 0x100_0000_0000) fall inside the bus window.
         const OFFSET: u64 = 1 << 40;
         let (dev, drm) = create_drm_dev()?;
         let parent: &device::Device<Bound> = dev.as_ref().as_ref();
@@ -1749,7 +1751,7 @@ mod tests {
                     bindings::bus_dma_region {
                         cpu_start: 0,
                         dma_start: OFFSET,
-                        size: OFFSET,
+                        size: u64::MAX - OFFSET,
                     },
                     BUS_MAP_END,
                 ],

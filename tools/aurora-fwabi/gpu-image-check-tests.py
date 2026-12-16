@@ -38,7 +38,16 @@ def edit(path, old, new):
     path.write_text(src.replace(old, new))
 
 
+def nub(f, image):
+    return next(g for g in f['nub_identities'] if g['image'] == image)
+
+
 FACT_MUTATIONS = {
+    'nub-text': lambda f: nub(f, 'g15d')['members']['a000'].update(text_size='0x60000'),
+    'nub-member': lambda f: nub(f, 'g14d')['members'].pop('b000'),
+    'nub-build': lambda f: nub(f, 'g15c')['builds'].remove('26B131'),
+    'nub-uuid': lambda f: nub(f, 'g15c')['members']['a000'].update(
+        uuid=nub(f, 'g15c')['members']['b000']['uuid']),
     'fact-text': lambda f: entry(f, 'g16g', 0, '26B123', 'b000')['segments'][0].__setitem__(1, '0x60000'),
     'fact-secondary': lambda f: entry(f, 'g17x', 1, '26B123', 'a010')['segments'][2].__setitem__(0, '0x10c000'),
     'fact-segment-va': lambda f: entry(f, 'g15g', 0, '26B123', 'c000')['segments'][2].__setitem__(0, '0x11c000'),

@@ -206,6 +206,21 @@ static inline bool mutex_trylock(struct mutex *m)
 }
 static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false; }
 
+static struct mutex *guard_mutex_lock(struct mutex *lock)
+{
+	mutex_lock(lock);
+	return lock;
+}
+
+static void guard_mutex_unlock(struct mutex **lock)
+{
+	mutex_unlock(*lock);
+}
+
+#define guard(kind) guard_##kind
+#define guard_mutex(lock) \
+	struct mutex *held __attribute__((cleanup(guard_mutex_unlock))) = guard_mutex_lock(lock)
+
 struct work_struct {
 	void (*func)(struct work_struct *work);
 	bool pending;
@@ -505,6 +520,9 @@ struct sio_chan {
 };
 
 struct sio_data {
+	/* Serialize access to the shared CONFIGURE record. */
+	struct mutex config_lock;
+	bool config_stale;
 	const struct sio_hw_data *hw;
 	u8 base[0x50];
 	struct dma_device dma;
@@ -874,16 +892,22 @@ static bool apple_rtkit_is_crashed(void *rtk)
 	return false;
 }
 
-/* The model keeps no stale tags: every allocated tag waits for its reply. */
+/* Active tags and a timed-out CONFIGURE are modeled separately. */
 static int g_release_stale_calls;
 static bool sio_tags_live(struct sio_data *sio)
 {
 	return !bitmap_empty(sio->tags.allocated, SIO_NTAGS);
 }
 
+static bool sio_config_stale(struct sio_data *sio)
+{
+	assert(sio->config_lock.locked);
+	return sio->config_stale;
+}
+
 static void sio_release_stale(struct sio_data *sio)
 {
-	(void)sio;
+	sio->config_stale = false;
 	g_release_stale_calls++;
 }
 static void sio_free_dead(struct sio_chan *siochan)
@@ -996,6 +1020,16 @@ int main(void)
 
 	/* 1. Configure channel, let autosuspend expire, then issue descriptor. */
 	reset_env(&sio, &dev, &hw);
+#ifdef SIO_CONFIG_LOCK
+	sio.asleep = true;
+	assert(sio_device_config(&ch->vc.chan, &cfg) == -EBUSY);
+	assert(!sio.config_lock.locked && !dev.usage_count && !g_config_calls);
+	sio.asleep = false;
+	sio.config_stale = true;
+	assert(sio_device_config(&ch->vc.chan, &cfg) == -EBUSY);
+	assert(!sio.config_lock.locked && !dev.usage_count && !g_config_calls);
+	sio.config_stale = false;
+#endif
 	assert(sio_device_config(&ch->vc.chan, &cfg) == 0);
 	assert(g_config_calls == 1);
 	assert(dev.usage_count == 0);

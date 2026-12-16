@@ -73,11 +73,11 @@
 #include "t6021-peripherals.dtsi"
 
 &smc_hwmon {
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-manual-control;
 	};
 };

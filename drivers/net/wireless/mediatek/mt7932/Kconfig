@@ -4,6 +4,7 @@ config MT7932_FULLMAC
 	depends on PCI && OF && ARM64 && IOMMU_DMA
 	depends on PCIE_APPLE_T8140_BOOTSTRAP && CFG80211
 	select FW_LOADER
+	select CRC32
 	select CRYPTO
 	select CRYPTO_HMAC
 	select CRYPTO_SHA1

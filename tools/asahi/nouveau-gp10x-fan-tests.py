@@ -67,10 +67,18 @@ def build_source(mutation: str | None) -> str:
         assert old in policy_eval_code, "mutation target missing"
         policy_eval_code = policy_eval_code.replace(old, new, 1)
     elif mutation == "drop-pmu-active-fallback":
-        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
+        old = "else if (!(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED) &&\n\t\t   !nvkm_pmu_ls_ready(device->pmu)) {"
         new = "else if (0 && !(cpuctl & GP100_PMU_FALCON_CPUCTL_HALTED)) {"
         assert old in gp100_code, "mutation target missing"
         gp100_code = gp100_code.replace(old, new, 1)
+    elif mutation == "ignore-missing-policy":
+        old = "else if (!therm->fan->bios.policy.valid)"
+        assert old in gp100_code
+        gp100_code = gp100_code.replace(old, "else if (false)", 1)
+    elif mutation == "reverse-probe":
+        old = "inverted ? cur_duty - 1 : cur_duty + 1"
+        assert old in gp100_code
+        gp100_code = gp100_code.replace(old, "inverted ? cur_duty + 1 : cur_duty - 1", 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -91,6 +99,8 @@ typedef int8_t   s8;
 typedef int16_t  s16;
 typedef int32_t  s32;
 
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define BIT(nr) (1U << (nr))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -140,14 +150,23 @@ struct mock_mmio {
 	u32 reg_pwm_act_duty;
 	bool pwm_write_locked;
 	int pwm_writes;
+	u32 first_duty;
 };
 
+struct nvkm_pmu;
 struct nvkm_device {
 	struct nvkm_bios *bios;
 	struct nvkm_gpio *gpio;
+	struct nvkm_pmu *pmu;
 	struct mock_mmio mmio;
 	u32 crystal;
 };
+static bool g_pmu_ls_ready;
+static bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
+{
+	(void)pmu;
+	return g_pmu_ls_ready;
+}
 
 enum nvbios_therm_fan_type {
 	NVBIOS_THERM_FAN_UNK = 0,
@@ -268,7 +287,8 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 			dev->mmio.reg_pwm_act_div = val & 0x1fff;
 		}
 	} else if (addr == 0x10eb14) {
-		dev->mmio.pwm_writes++;
+		if (!dev->mmio.pwm_writes++)
+			dev->mmio.first_duty = val & 0x1fff;
 		if (!dev->mmio.pwm_write_locked) {
 			dev->mmio.reg_pwm_duty = val & 0x1fff;
 			dev->mmio.reg_pwm_act_duty = val & 0x1fff;
@@ -436,6 +456,7 @@ static void init_mock_therm(struct gp100_therm *gt, struct nvkm_device *dev,
 	fan->bios.min_duty = 0;
 	fan->bios.max_duty = 100;
 	fan->bios.pwm_freq = 27000;
+	fan->bios.policy.valid = true;
 
 	gt->base.subdev.device = dev;
 	gt->base.fan = fan;
@@ -451,12 +472,28 @@ static void test_ownership_probe_and_safe_fallback(void)
 
 	/* Case A: PMU/PREOS active (HALTED=0) -> zero PWM writes, firmware fallback */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
+	fan.bios.policy.valid = false;
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.pwm_writes == 0);
-	assert(fan.bios.policy.valid); /* default policy seeded cleanly */
+	assert(!fan.bios.policy.valid); /* PREOS retains its own curve. */
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
 	assert(dev.mmio.pwm_writes == 0);
+
+	/* A missing policy cannot be replaced with a made-up host curve. */
+	for (int ls = 0; ls < 2; ls++) {
+		g_pmu_ls_ready = ls;
+		init_mock_therm(&gt, &dev, &gpio, &fan, ls ? 0x20 : 0x10, false);
+		fan.bios.policy.valid = false;
+		assert(gp100_therm_fan_degraded(&gt.base));
+		assert(!fan.bios.policy.valid);
+		assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
+		assert(!dev.mmio.pwm_writes);
+	}
+	g_pmu_ls_ready = false;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0xffffffff, false);
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
 
 	/* Case B: PMU halted (HALTED=1) + PLM-locked 0x10eb14 -> degraded safety flag */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000010, true);
@@ -473,6 +510,8 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
 	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.reg_pwm_duty == 0x2b0); /* original restored after probe */
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 1001) == -EINVAL);
+	assert(dev.mmio.pwm_writes == 2);
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 400) == 0);
 	assert(dev.mmio.reg_pwm_duty == 400);
 	assert(dev.mmio.reg_pwm_div == 0x190003e8); /* high bits preserved */
@@ -488,6 +527,42 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 300) == -EACCES);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
 	assert(gp100_therm_fan_degraded(&gt.base) == true);
+
+	/* Case D: host-booted PMU LS RTOS active (not PRE_OS) -> SW fan control active */
+	g_pmu_ls_ready = true;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
+	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 450) == 0);
+	assert(dev.mmio.reg_pwm_duty == 450);
+	g_pmu_ls_ready = false;
+
+	/* Neither polarity may reduce cooling, including at the endpoint. */
+	for (int inverted = 0; inverted < 2; inverted++) {
+		init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+		gpio.fan_func.log[0] = inverted;
+		dev.mmio.reg_pwm_div = 1000;
+		dev.mmio.reg_pwm_duty = inverted ? 1 : 999;
+		assert(!gp100_therm_fan_degraded(&gt.base));
+		assert(dev.mmio.first_duty == (inverted ? 0 : 1000));
+		assert(dev.mmio.reg_pwm_duty == (inverted ? 1 : 999));
+
+		init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+		gpio.fan_func.log[0] = inverted;
+		dev.mmio.reg_pwm_div = 1000;
+		dev.mmio.reg_pwm_duty = inverted ? 0 : 1000;
+		assert(gp100_therm_fan_degraded(&gt.base));
+		assert(!dev.mmio.pwm_writes);
+	}
+
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+	gpio.has_fan = false;
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x10, false);
+	dev.mmio.reg_pwm_div = 0;
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(!dev.mmio.pwm_writes);
 
 	/* Lost GPU (0xffffffff) returns -ENODEV on temp and PWM reads */
 	dev.mmio.reg_tsensor = 0xffffffff;

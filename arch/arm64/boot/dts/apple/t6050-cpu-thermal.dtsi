@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+#include <dt-bindings/thermal/thermal.h>
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
+
+&cpu0 {
+	#cooling-cells = <2>;
+};
+
+&cpu1 {
+	#cooling-cells = <2>;
+};
+
+&cpu2 {
+	#cooling-cells = <2>;
+};
+
+&cpu3 {
+	#cooling-cells = <2>;
+};
+
+&cpu4 {
+	#cooling-cells = <2>;
+};
+
+&cpu5 {
+	#cooling-cells = <2>;
+};
+
+&cpu6 {
+	#cooling-cells = <2>;
+};
+
+&cpu7 {
+	#cooling-cells = <2>;
+};
+
+&cpu8 {
+	#cooling-cells = <2>;
+};
+
+&cpu9 {
+	#cooling-cells = <2>;
+};
+
+&cpu10 {
+	#cooling-cells = <2>;
+};
+
+&cpu11 {
+	#cooling-cells = <2>;
+};
+
+&cpu12 {
+	#cooling-cells = <2>;
+};
+
+&cpu13 {
+	#cooling-cells = <2>;
+};
+
+&cpu14 {
+	#cooling-cells = <2>;
+};
+
+&cpu15 {
+	#cooling-cells = <2>;
+};
+
+&cpu16 {
+	#cooling-cells = <2>;
+};
+
+&cpu17 {
+	#cooling-cells = <2>;
+};
+
+/ {
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay = <1000>;
+			/* The SMC refreshes the die keys about once a second. */
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_passive: soc-die-passive {
+					/*
+					 * 10 C under the 110 C the SMC firmware
+					 * treats as its own hot limit, so the
+					 * CPUs settle before the firmware acts.
+					 */
+					temperature = <100000>;
+					/*
+					 * Release the cooling states well under
+					 * the trip, not on one cooler reading.
+					 */
+					hysteresis = <20000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu8 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu9 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map2 {
+					trip = <&soc_die_passive>;
+					cooling-device = <&cpu12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu16 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu17 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};

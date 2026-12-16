@@ -200,11 +200,15 @@ struct mutex;
 struct v4l2_device;
 struct v4l2_m2m_ctx;
 struct v4l2_m2m_dev;
+struct vb2_buffer;
+struct vb2_queue;
 struct work_struct;
 
 int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
 		       const struct v4l2_pix_format_mplane *ref,
 		       u32 default_fourcc, bool fw_fronted);
+int asc_prepare_planes(const struct v4l2_pix_format_mplane *pix, struct vb2_buffer *vb);
+int asc_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst);
 int asc_reset_engine(struct apple_scaler *asc);
 void asc_complete(struct apple_scaler *asc, struct apple_scaler_ctx *ctx, int err,
 		  bool powered_off);
@@ -224,6 +228,7 @@ struct mutex *asc_kunit_lock(struct apple_scaler *asc);
 struct work_struct *asc_kunit_attach_msr23(struct apple_scaler *asc);
 struct apple_scaler_ctx *asc_kunit_alloc_ctx(struct apple_scaler *asc,
 					     struct v4l2_m2m_ctx *m2m_ctx);
+struct v4l2_pix_format_mplane *asc_kunit_q_fmt(struct apple_scaler_ctx *ctx, u32 type);
 void asc_kunit_set_active(struct apple_scaler *asc, struct apple_scaler_ctx *ctx);
 struct apple_scaler_ctx *asc_kunit_get_active(struct apple_scaler *asc);
 struct apple_scaler_ctx *asc_kunit_active_unlocked(struct apple_scaler *asc);

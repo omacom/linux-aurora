@@ -27,6 +27,7 @@ pub(crate) struct Request<'a> {
     footprint: &'a Arc<Footprint>,
     sequence: u64,
     prefix: Option<u64>,
+    spread: bool,
 }
 
 impl<'a> Request<'a> {
@@ -35,8 +36,101 @@ impl<'a> Request<'a> {
             footprint,
             sequence: packet.order.sequence,
             prefix: packet.order.wait_through[0],
+            spread: packet.independent_burst,
         })
     }
+}
+
+/// Batch entry descriptor used to identify independent multi-render bursts
+/// within a single submit ioctl.
+#[derive(Clone, Copy)]
+pub(crate) struct BurstCmd<'a> {
+    pub(crate) render: bool,
+    pub(crate) order: Order,
+    pub(crate) footprint: Option<&'a Footprint>,
+}
+
+const _: () = assert!(crate::file::MAX_COMMANDS_PER_SUBMISSION <= u64::BITS);
+
+/// Whether two renders at indices `i < j` in one submit batch have no
+/// inter-member dependency (direct or compute-mediated) and provably disjoint
+/// attachment footprints.
+fn renders_independent_at<'a>(
+    i: usize,
+    j: usize,
+    cmd: &impl Fn(usize) -> BurstCmd<'a>,
+) -> bool {
+    let a = cmd(i);
+    let b = cmd(j);
+    if !a.render || !b.render {
+        return false;
+    }
+    if Order::contains(b.order.wait_through[0], a.order.sequence) {
+        return false;
+    }
+    match (a.footprint, b.footprint) {
+        (Some(fa), Some(fb)) if !fa.shares_span(fb) => {}
+        _ => return false,
+    }
+    if let Some(comp_wait) = b.order.wait_through[1] {
+        for mid in (i + 1)..j {
+            let c = cmd(mid);
+            if !c.render
+                && Order::contains(Some(comp_wait), c.order.sequence)
+                && Order::contains(c.order.wait_through[0], a.order.sequence)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Bitmask of indices in a submit batch (`len <= 64`) whose render belongs to
+/// an independent multi-render burst — sharing a common prior render or
+/// carrying no inter-member dependency, with disjoint attachment footprints —
+/// and may spread across a two-pair owner's sibling render pair even when
+/// `sustained()` is false.
+pub(crate) fn independent_render_burst_mask<'a>(
+    len: usize,
+    cmd: impl Fn(usize) -> BurstCmd<'a>,
+) -> u64 {
+    let mut mask = 0u64;
+    let len = len.min(u64::BITS as usize);
+    for i in 0..len {
+        if !cmd(i).render {
+            continue;
+        }
+        for j in (i + 1)..len {
+            let pair_bits = (1u64 << i) | (1u64 << j);
+            if (mask & pair_bits) == pair_bits || !cmd(j).render {
+                continue;
+            }
+            if renders_independent_at(i, j, &cmd) {
+                mask |= pair_bits;
+            }
+        }
+    }
+    mask
+}
+
+/// Whether render `cmds[ci]` belongs to an independent multi-render burst in `cmds`.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn independent_render_burst(cmds: &[BurstCmd<'_>], ci: usize) -> bool {
+    if cmds.get(ci).is_none_or(|c| !c.render) {
+        return false;
+    }
+    let at = |idx: usize| cmds[idx];
+    for (other, c) in cmds.iter().enumerate() {
+        if other == ci || !c.render {
+            continue;
+        }
+        let (i, j) = if other < ci { (other, ci) } else { (ci, other) };
+        if renders_independent_at(i, j, &at) {
+            return true;
+        }
+    }
+    false
 }
 
 struct InFlight {
@@ -355,9 +449,19 @@ impl State {
         slot
     }
     fn acquire_for(&mut self, owner: u64, pairs: usize, open_queues: usize) -> Option<u8> {
+        self.acquire_for_burst(owner, pairs, open_queues, false)
+    }
+    fn acquire_for_burst(
+        &mut self,
+        owner: u64,
+        pairs: usize,
+        open_queues: usize,
+        spread: bool,
+    ) -> Option<u8> {
         if owner == 0 {
             return None;
         }
+        let spread = spread && pairs > 1;
         let mut owner_live = 0u64;
         let mut scan = self.occupied & !self.released & Self::MASK;
         while scan != 0 {
@@ -371,8 +475,10 @@ impl State {
         // once the first has a backlog (at depth 2 a switch on every render
         // cost a 1080p fill about 45 us a submit on M5 Ultra). Short renders
         // likewise stay on one busy pair until it fills; only an owner with a
-        // pair running sustained heavy renders fans out at `sibling_backlog()`.
-        if pairs > 1 && owner_live != 0 {
+        // pair running sustained heavy renders fans out at `sibling_backlog()`,
+        // unless the incoming render belongs to an independent multi-render
+        // burst (`spread`), which distributes immediately across both pairs.
+        if pairs > 1 && owner_live != 0 && !spread {
             let owner_sustained = self.sustained & owner_live != 0;
             let mut busy_mask = owner_live & self.active & !(self.quarantined | self.kill_hold);
             if owner_sustained {
@@ -455,13 +561,20 @@ impl State {
             }
             // Consecutive kicks are ordered by firmware dependencies. Stack
             // onto the least-loaded retained pair without a retirement wait.
+            // Independent bursts break ties by oldest epoch so members
+            // alternate across both pairs.
             let mut stack_mask = owner_live & self.active & !self.quarantined;
             let mut best_stack: Option<(usize, u8, u64)> = None;
             while stack_mask != 0 {
                 let slot = stack_mask.trailing_zeros() as usize;
                 stack_mask &= stack_mask - 1;
                 if self.refs[slot] < self.render_depth {
-                    let key = (self.refs[slot], u64::MAX - self.epochs[slot]);
+                    let tie = if spread {
+                        self.epochs[slot]
+                    } else {
+                        u64::MAX - self.epochs[slot]
+                    };
+                    let key = (self.refs[slot], tie);
                     if match best_stack {
                         None => true,
                         Some((_, r, e)) => key < (r, e),
@@ -997,6 +1110,17 @@ impl State {
         open_queues: usize,
         plan: Plan,
     ) -> Option<u8> {
+        self.pick_for_burst(owner, pairs, open_queues, plan, false)
+    }
+
+    fn pick_for_burst(
+        &mut self,
+        owner: u64,
+        pairs: usize,
+        open_queues: usize,
+        plan: Plan,
+        spread: bool,
+    ) -> Option<u8> {
         // A one-pair render of an owner holding two pairs goes only to the pair its previous
         // one-pair render took, while the owner holds it (see `wide`).
         if let Some(wide) = self.wide(owner, pairs) {
@@ -1010,7 +1134,7 @@ impl State {
             };
         }
         let slot = match plan {
-            Plan::Any => self.acquire_for(owner, pairs, open_queues),
+            Plan::Any => self.acquire_for_burst(owner, pairs, open_queues, spread),
             Plan::Wait => None,
             Plan::Pair(slot) => self.join_for(owner, usize::from(slot), open_queues),
             // The preferred pair, else the owner's least-loaded other pair:
@@ -1506,7 +1630,8 @@ impl Pool {
                 state.plan(owner, request, ticket)
             };
             let open_queues = self.queues() as usize;
-            if let Some(slot) = state.pick_for(owner, pairs, open_queues, plan) {
+            let spread = !expired && request.is_some_and(|request| request.spread);
+            if let Some(slot) = state.pick_for_burst(owner, pairs, open_queues, plan, spread) {
                 state.forget_waiter(ticket.take());
                 let record =
                     request.and_then(|request| state.record(owner, Some(slot), 0, request));
@@ -1565,7 +1690,8 @@ impl Pool {
         }
         let plan = state.plan(owner, request, None);
         let open_queues = self.queues() as usize;
-        let Some(slot) = state.pick_for(owner, pairs, open_queues, plan) else {
+        let spread = request.is_some_and(|request| request.spread);
+        let Some(slot) = state.pick_for_burst(owner, pairs, open_queues, plan, spread) else {
             return Ok(None);
         };
         let record = request.and_then(|request| state.record(owner, Some(slot), 0, request));
@@ -3311,6 +3437,7 @@ mod two_pair_tests {
             footprint: &footprint,
             sequence: 1,
             prefix: None,
+            spread: false,
         };
         let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
         pool.note_build_room(true, 2);
@@ -3453,6 +3580,142 @@ mod two_pair_tests {
         drop(q2);
         drop(q1);
         crate::g17::pairs::set_sibling_backlog(1);
+    }
+
+    #[test]
+    fn independent_render_burst_spreads_across_two_pairs_without_sustained() {
+        crate::g17::pairs::set_sibling_backlog(1);
+        let mk_fp = |base: u64| {
+            let mut fp = Footprint::new(1, false);
+            fp.push_vm(base, base + 0x1000);
+            fp
+        };
+        let mk_render = |seq: u64, render_wait: Option<u64>, comp_wait: Option<u64>| Order {
+            sequence: seq,
+            wait_through: [render_wait, comp_wait],
+            tiling_wait_through: [render_wait, comp_wait],
+        };
+
+        // 6 independent renders sharing prior render 10, disjoint footprints.
+        let fps = [
+            mk_fp(0x10_0000),
+            mk_fp(0x11_0000),
+            mk_fp(0x12_0000),
+            mk_fp(0x13_0000),
+            mk_fp(0x14_0000),
+            mk_fp(0x15_0000),
+        ];
+        let burst: [BurstCmd<'_>; 6] = core::array::from_fn(|i| BurstCmd {
+            render: true,
+            order: mk_render(11 + i as u64, Some(10), None),
+            footprint: Some(&fps[i]),
+        });
+        let mask = independent_render_burst_mask(burst.len(), |idx| burst[idx]);
+        assert_eq!(mask, 0b11_1111);
+        for ci in 0..burst.len() {
+            assert!(independent_render_burst(&burst, ci));
+        }
+
+        // With sustained == 0 (heavy_run == 0), burst spreads evenly across both pairs.
+        let mut state = State::new();
+        let primary = state.acquire_for(1, 2, 0).unwrap();
+        let sibling = (1..cfg::RENDER_SLOTS)
+            .find(|slot| *slot != usize::from(primary) && state.owns_live(1, *slot))
+            .unwrap() as u8;
+        state.release(primary);
+        assert_eq!(state.sustained, 0);
+        let mut picked = [0u8; 6];
+        for ci in 0..6 {
+            let spread = (mask & (1u64 << ci)) != 0;
+            picked[ci] = state.pick_for_burst(1, 2, 0, Plan::Any, spread).unwrap();
+        }
+        assert_eq!(picked, [primary, sibling, primary, sibling, primary, sibling]);
+        assert_eq!(state.refs[usize::from(primary)], 3);
+        assert_eq!(state.refs[usize::from(sibling)], 3);
+
+        // Dependent chain: each render waits on its immediate predecessor -> stays on pair 0.
+        let chain: [BurstCmd<'_>; 6] = core::array::from_fn(|i| BurstCmd {
+            render: true,
+            order: mk_render(11 + i as u64, Some(10 + i as u64), None),
+            footprint: Some(&fps[i]),
+        });
+        assert_eq!(independent_render_burst_mask(chain.len(), |idx| chain[idx]), 0);
+        let mut dep_state = State::new();
+        let dep_primary = dep_state.acquire_for(1, 2, 0).unwrap();
+        dep_state.release(dep_primary);
+        for _ in 0..6 {
+            assert_eq!(
+                dep_state.pick_for_burst(1, 2, 0, Plan::Any, false),
+                Some(dep_primary)
+            );
+        }
+        assert_eq!(dep_state.refs[usize::from(dep_primary)], 6);
+
+        // Overlapping footprints prevent spreading; Plan::Join pins to the overlapping pair.
+        let overlap_fp_a = mk_fp(0x20_0000);
+        let overlap_fp_b = mk_fp(0x20_0800);
+        let overlap = [
+            BurstCmd {
+                render: true,
+                order: mk_render(11, Some(10), None),
+                footprint: Some(&overlap_fp_a),
+            },
+            BurstCmd {
+                render: true,
+                order: mk_render(12, Some(10), None),
+                footprint: Some(&overlap_fp_b),
+            },
+        ];
+        assert_eq!(independent_render_burst_mask(overlap.len(), |idx| overlap[idx]), 0);
+        assert_eq!(
+            dep_state.pick_for_burst(1, 2, 0, Plan::Join(dep_primary), true),
+            Some(dep_primary)
+        );
+
+        // Two whole-attachment footprints targeting the same span must not spread.
+        let mut whole_a = Footprint::new(1, true);
+        whole_a.push_vm(0x30_0000, 0x30_1000);
+        let mut whole_b = Footprint::new(1, true);
+        whole_b.push_vm(0x30_0000, 0x30_1000);
+        assert!(!whole_a.overlaps(&whole_b));
+        assert!(whole_a.shares_span(&whole_b));
+        let whole_same = [
+            BurstCmd {
+                render: true,
+                order: mk_render(11, Some(10), None),
+                footprint: Some(&whole_a),
+            },
+            BurstCmd {
+                render: true,
+                order: mk_render(12, Some(10), None),
+                footprint: Some(&whole_b),
+            },
+        ];
+        assert_eq!(independent_render_burst_mask(whole_same.len(), |idx| whole_same[idx]), 0);
+        assert!(!independent_render_burst(&whole_same, 0));
+        assert!(!independent_render_burst(&whole_same, 1));
+
+        // Compute-mediated dependency R11 -> C5 -> R12 is not independent.
+        let mediated = [
+            BurstCmd {
+                render: true,
+                order: mk_render(11, Some(10), None),
+                footprint: Some(&fps[0]),
+            },
+            BurstCmd {
+                render: false,
+                order: mk_render(5, Some(11), None),
+                footprint: None,
+            },
+            BurstCmd {
+                render: true,
+                order: mk_render(12, Some(10), Some(5)),
+                footprint: Some(&fps[1]),
+            },
+        ];
+        assert_eq!(independent_render_burst_mask(mediated.len(), |idx| mediated[idx]), 0);
+        assert!(!independent_render_burst(&mediated, 0));
+        assert!(!independent_render_burst(&mediated, 2));
     }
 }
 

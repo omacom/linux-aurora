@@ -88,6 +88,7 @@ FUNCTIONS = (
     "apple_dart_save_state",
     "apple_dart_isp_host_retained",
     "apple_dart_isp_host_restore",
+    "apple_dart_free_master",
     "apple_dart_probe_device",
     "apple_dart_release_device",
 )

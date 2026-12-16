@@ -63,6 +63,14 @@ struct CommandResources {
     wide_visibility: bool,
 }
 
+struct PacketGuard {
+    /// G14 firmware 27.2: the compute preemption buffer in the packet's VM,
+    /// released alongside `vm_job` at retirement unless pinned by a terminal fault.
+    /// Declared before `vm_job` so direct drop order matches `release_guard()`.
+    preempt: Option<crate::fw::types::GpuArray<u8>>,
+    vm_job: Option<mmu::VmJobGuard>,
+}
+
 pub(crate) struct Packet {
     pub(crate) vm:mmu::Vm,
     pub(crate) commands:KVec<Command>,
@@ -71,7 +79,7 @@ pub(crate) struct Packet {
     finish_state: AtomicU8,
     /// Set once a terminal fault (`fail_vm == true`) quarantines `vm_job`;
     /// thereafter `release_guard()` is a no-op so neither `fail_front()` nor
-    /// `withdraw()` can unmap a quarantined VM's pages.
+    /// `withdraw()` can unmap a quarantined VM's pages or free its preemption buffer.
     guard_pinned: AtomicBool,
     /// Set before a batch with any of this packet's commands can change firmware-visible state,
     /// and never cleared.
@@ -80,9 +88,7 @@ pub(crate) struct Packet {
     pub(crate) urgency:u8,
     /// Who submitted the packet, for the failure log only.
     pub(crate) owner:Owner,
-    vm_job:Pin<KBox<Mutex<Option<mmu::VmJobGuard>>>>,
-    /// G14 firmware 27.2: the compute preemption buffer in the packet's VM, kept until retirement.
-    pub(crate) preempt:Option<crate::fw::types::GpuArray<u8>>,
+    vm_job:Pin<KBox<Mutex<PacketGuard>>>,
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     pub(crate) render_queue: Option<Arc<crate::g14_v27_2_render::QueueRender>>,
 }
@@ -155,14 +161,22 @@ impl Packet {
     pub(crate) fn wide_visibility(&self, index: usize) -> bool {
         self.resources[index].wide_visibility
     }
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn preempt_gpu_va(&self) -> Option<u64> {
+        self.vm_job.lock().preempt.as_ref().map(|p| p.gpu_va().get())
+    }
     /// Called only after all published commands retired or before any publication.
-    /// Never drops a guard that was pinned by a terminal fault quarantine.
+    /// Never drops a guard or preemption buffer that was pinned by a terminal fault quarantine.
     pub(crate) fn release_guard(&self) {
-        let mut guard_slot = self.vm_job.lock();
-        if self.guard_pinned.load(Ordering::Acquire) {
-            return;
-        }
-        drop(guard_slot.take());
+        let (guard, preempt) = {
+            let mut guard_slot = self.vm_job.lock();
+            if self.guard_pinned.load(Ordering::Acquire) {
+                return;
+            }
+            (guard_slot.vm_job.take(), guard_slot.preempt.take())
+        };
+        drop(preempt);
+        drop(guard);
     }
     /// Called before the first firmware-visible change of a batch that includes this packet: once
     /// the batch's commands are encoded, or before encoding behind a batch that is still running.
@@ -209,7 +223,7 @@ impl Packet {
                 PENDING => {}
                 PACKET_FAILED => {
                     let guard_slot = self.vm_job.lock();
-                    if let Some(guard) = guard_slot.as_ref() {
+                    if let Some(guard) = guard_slot.vm_job.as_ref() {
                         self.guard_pinned.store(true, Ordering::Release);
                         guard.quarantine();
                     }
@@ -236,7 +250,7 @@ impl Packet {
             // against later `release_guard()` calls so it stays with the packet until the
             // runtime drops it after the firmware has provably stopped.
             let guard_slot = self.vm_job.lock();
-            if let Some(guard) = guard_slot.as_ref() {
+            if let Some(guard) = guard_slot.vm_job.as_ref() {
                 if fail_vm {
                     self.guard_pinned.store(true, Ordering::Release);
                 }
@@ -415,10 +429,12 @@ impl Queue {
         ualloc_priv:Arc<Mutex<crate::alloc::DefaultAllocator>>,preempt_bytes:usize,
         render_queue: Arc<crate::g14_v27_2_render::QueueRender>)->Result<Self> {
         agx_uapi::QueueUscWindow{base:usc,user_start:0x4000,user_end:(1u64<<42)-0x8000}.validate().map_err(|_|EINVAL)?;
-        let urgency=3u8.saturating_sub(priority.min(3) as u8);
-        let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
-            1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
-        Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
+        if priority > 3 { return Err(EINVAL); }
+        let urgency=3u8.saturating_sub(priority as u8);
+        // Each G14 27.2 queue owns a single-runqueue scheduler so drm_sched neither starves
+        // lower-priority queues nor HoL-blocks pending_list reclamation across queues; the
+        // runtime orders pending packets by urgency with aging.
+        Ok(Self {entity:sched::Entity::new(&scheduler,sched::Priority::Kernel)?,_scheduler:scheduler,
             shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_g14_queue"),kernel::static_lock_class!())?,
             early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
@@ -532,12 +548,12 @@ impl queue::Queue for Queue {
                 Some(alloc.lock().array_empty::<u8>(*bytes)?),
             _ => None,
         };
-        let packet=Arc::new(Packet{preempt,
+        let packet=Arc::new(Packet{
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: self.render_queue.clone(),vm:self.vm.clone(),commands,resources,
             completion:self.fences.new_fence(0,Completion)?.into(),
             finish_state:AtomicU8::new(0),guard_pinned:AtomicBool::new(false),published:AtomicBool::new(false),urgency:self.urgency,owner:Owner::current(),
-            vm_job:KBox::pin_init(new_mutex!(Some(vm_job)),GFP_KERNEL)?},GFP_KERNEL)?;
+            vm_job:KBox::pin_init(new_mutex!(PacketGuard { vm_job: Some(vm_job), preempt }),GFP_KERNEL)?},GFP_KERNEL)?;
         let mut job=self.entity.new_job(1,Job{shared:self.shared.clone(),packet})?;
         for sync in syncs.drain(0..in_sync_count) {if let Some(f)=sync.fence {job.add_dependency(f)?;}}
         let mut job=job.arm();

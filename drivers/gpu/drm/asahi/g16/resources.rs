@@ -752,12 +752,13 @@ impl PbRecordPool {
                     .next_pages_slot
                     .checked_mul(PB_PAGES_GPU_STRIDE)
                     .ok_or(ENOMEM)?;
-                let gva = super::hw::client::DYNAMIC
+                let dynamic = super::hw::client::dynamic(factory.wide_render_scs);
+                let gva = dynamic
                     .start
                     .checked_add(offset)
                     .ok_or(ENOMEM)?;
                 let end = gva.checked_add(PB_PAGES_GPU_STRIDE).ok_or(ENOMEM)?;
-                if end > super::hw::client::DYNAMIC.end {
+                if end > dynamic.end {
                     return Err(ENOMEM);
                 }
                 gva
@@ -1358,13 +1359,15 @@ fn pick_compute_uma_slot(
 }
 
 /// Selects `SCS_COMPUTE_UNITS` distinct hardware compute ledger indices for a VM's SCS compute
-/// set, skipping permanently quarantined units in `quarantined_mask`. Scans from `0` up so
-/// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
-/// `PIPE1_COMPUTE_START..max_units`.
+/// set, skipping held or permanently quarantined compute units and compute UMA slots. Scans from
+/// `0` up so pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back
+/// to `PIPE1_COMPUTE_START..limit`.
 fn pick_scs_compute_slots(
-    quarantined_mask: u64,
+    quarantined_compute_mask: u64,
+    quarantined_compute_uma_mask: u32,
     max_units: usize,
 ) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
+    let blocked = quarantined_compute_mask | u64::from(quarantined_compute_uma_mask);
     let limit = max_units
         .min(super::hw::sizes::COMPUTE_UNITS)
         .min(super::hw::sizes::COMPUTE_UMA_SLOTS)
@@ -1372,7 +1375,7 @@ fn pick_scs_compute_slots(
     let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
     let mut found = 0usize;
     for k in 0..limit {
-        if (quarantined_mask & (1u64 << k)) == 0 {
+        if (blocked & (1u64 << k)) == 0 {
             out[found] = k;
             found += 1;
             if found == out.len() {
@@ -2876,6 +2879,7 @@ impl Cache {
                     None => {
                         let hw_slots = pick_scs_compute_slots(
                             hints.quarantined_compute_mask,
+                            hints.quarantined_compute_uma_mask,
                             super::params::compute_units(),
                         );
                         ready.compute_scs = Some(ComputeUnitSet::new_scs(

@@ -25,6 +25,8 @@ MEDIA = 'drivers/media/platform/apple/'
 # configurations sit next to each other, so a shared build dir rebuilds less.
 SUITES = [
     ('ane-boot', 'drivers/accel/ane/boot.kunitconfig', False, ['drivers/accel/ane/', 'include/uapi/drm/ane*'], []),
+    ('capture-privacy', 'drivers/misc/capture_privacy.kunitconfig', False,
+     ['drivers/misc/capture_privacy*', 'include/linux/capture_privacy.h'], []),
     ('clpc', 'drivers/soc/apple/clpc.kunitconfig', False, ['drivers/soc/apple/clpc*', 'drivers/pmdomain/apple/pmc*'], []),
     ('apple-mcc', 'drivers/soc/apple/mcc.kunitconfig', False,
      ['drivers/soc/apple/mcc*', 'include/linux/soc/apple/mcc.h'], []),
@@ -92,7 +94,8 @@ SUITES = [
      ['drivers/video/backlight/apple_dwi_bl*'], []),
     ('apple-wdt', 'drivers/watchdog/apple_wdt.kunitconfig', False, ['drivers/watchdog/apple_wdt*'], []),
     ('pmgr-pwrstate', 'drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate', False, ['drivers/pmdomain/apple/'], []),
-    ('macaudio', 'sound/soc/apple/macaudio.kunitconfig', False, ['sound/soc/apple/', 'sound/core/control.c'],
+    ('macaudio', 'sound/soc/apple/macaudio.kunitconfig', False,
+     ['sound/soc/apple/', 'sound/soc/codecs/tas2764*', 'sound/core/control.c'],
      ['--timeout=180', 'apple-speaker-*']),
     ('avd', MEDIA + 'avd/tests/.kunitconfig', False, [MEDIA + 'avd/'], []),
     ('ave', MEDIA + 'ave/.kunitconfig', False, [MEDIA + 'ave/'], []),

@@ -67,8 +67,10 @@ remain persistent. IPC and extra-0 mappings are per-boot resources.
 
 Halt clears scratch0, sends ID 14 without expecting a ring reply, and waits up to
 five seconds for scratch0 0x08042006. Only then does the driver stop the IOP and
-check control readback. Runtime PM performs the power transition; a second boot
-is refused until suspend/resume has intervened. A missing Halt confirmation or
+check control readback. A second boot requires a runtime suspend and resume.
+The DARTs can keep the shared power domain on across that transition. If
+BOOT_ARG is still set, the driver retries the power cycle before releasing
+stopped sessions or clearing the mailbox. A missing Halt confirmation or
 failed lifecycle leaves the firmware broken and retains DMA mappings, runtime
 power and the module reference. A forced unload or in-place restart is not a
 recovery procedure.

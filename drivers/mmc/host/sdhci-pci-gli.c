@@ -2032,9 +2032,19 @@ static int gl9763e_runtime_resume(struct sdhci_pci_chip *chip)
 static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct sdhci_host *host = slot->host;
 
-	pci_free_irq_vectors(slot->chip->pdev);
-	gli_pcie_enable_msi(slot);
+	/* Suspend leaves the handler installed when the IRQ is armed for wake. */
+	if (!host->irq_wake_enabled) {
+		pci_free_irq_vectors(chip->pdev);
+		/* Start with the restored INTx IRQ as at probe, in case MSI fails. */
+		host->irq = chip->pdev->irq;
+		gli_pcie_enable_msi(slot);
+		if (host->irq <= 0) {
+			host->irq = IRQ_NOTCONNECTED;
+			return -ENXIO;
+		}
+	}
 
 	return sdhci_pci_resume_host(chip);
 }

@@ -656,13 +656,15 @@ pub(crate) struct Started<'a> {
 }
 
 /// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S) has its own.
+/// multi-cluster G14S and G14C) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S) => Ok(&g14_v27_2_abi::LAYOUT_G14X),
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C) => {
+            Ok(&g14_v27_2_abi::LAYOUT_G14X)
+        }
         _ => Err(ENODEV),
     }
 }
@@ -938,6 +940,12 @@ impl RenderStamps {
     }
 }
 
+struct Pending {
+    packet: Arc<Packet>,
+    index: usize,
+    entered: u64,
+}
+
 struct State {
     peer: Peer,
     root: crate::fw::types::GpuObject<RootV27_2>,
@@ -972,7 +980,9 @@ struct State {
     rendering: KVec<RenderFlight>,
     /// Where render Timestamp operations write before retirement publishes them.
     render_stamps: RenderStamps,
-    pending: KVec<(Arc<Packet>, usize)>,
+    pending: KVec<Pending>,
+    /// Monotonic publication turn used to age waiting lower-priority packets in `pending`.
+    turn: u64,
     accepting: bool,
     submitted: u64,
     retired: u64,
@@ -1132,14 +1142,54 @@ impl State {
     }
 
     fn pending(&self, packet: &Arc<Packet>) -> bool {
-        self.pending.iter().any(|(current, _)| Arc::ptr_eq(current, packet))
+        self.pending.iter().any(|entry| Arc::ptr_eq(&entry.packet, packet))
+    }
+
+    fn pending_entry_rank(entry: &Pending, turn: u64) -> (u8, u64) {
+        let served = entry.packet.render_queue.as_ref().map_or(0, |q| q.last_served());
+        g14_v27_2_abi::pending_rank(entry.packet.urgency, entry.entered, served, turn)
+    }
+
+    /// Selects the next packet to publish and rotates it to index 0 while preserving the
+    /// submission order of every other queued packet. Keeps index 0 pinned while a multi-command
+    /// packet is partway through publication or waiting for a UAT context slot.
+    fn pick_pending(&mut self) {
+        if self.pending.len() <= 1
+            || self.pending[0].index != 0
+            || self.waiting_bind.is_some()
+        {
+            return;
+        }
+        let turn = self.turn;
+        let mut best = 0;
+        let mut best_rank = Self::pending_entry_rank(&self.pending[0], turn);
+        for (i, entry) in self.pending.iter().enumerate().skip(1) {
+            let rank = Self::pending_entry_rank(entry, turn);
+            if rank < best_rank {
+                best = i;
+                best_rank = rank;
+            }
+        }
+        if best != 0 {
+            self.pending.as_mut_slice()[..=best].rotate_right(1);
+            self.waiting_ring = None;
+        }
+    }
+
+    fn note_served(&mut self, packet: &Packet) {
+        self.turn = self.turn.saturating_add(1);
+        if let Some(queue) = packet.render_queue.as_ref() {
+            queue.note_served(self.turn);
+        }
     }
 
     fn advance_packet(&mut self, last: bool) {
+        let packet = self.pending[0].packet.clone();
+        self.note_served(&packet);
         if last {
             let _ = self.pending.remove(0);
         } else {
-            self.pending[0].1 += 1;
+            self.pending[0].index += 1;
         }
     }
 }
@@ -1220,23 +1270,8 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
-        let start = usize::from(
-            state.pending.first().is_some_and(|(_, idx)| *idx != 0)
-                || state.waiting_bind.is_some(),
-        );
-        let at = start
-            + state.pending[start..]
-                .iter()
-                .position(|(p, _)| p.urgency < packet.urgency)
-                .unwrap_or(state.pending.len() - start);
-        state.pending.reserve(1, GFP_KERNEL)?;
-        state
-            .pending
-            .insert_within_capacity(at, (packet, 0))
-            .map_err(|_| ENOMEM)?;
-        if at == 0 {
-            state.waiting_ring = None;
-        }
+        let entered = state.turn;
+        state.pending.push(Pending { packet, index: 0, entered }, GFP_KERNEL)?;
         self.pump(state);
         Ok(())
     }
@@ -1246,7 +1281,7 @@ impl Runtime {
         let mut guard = self.state.lock();
         if let Some(state) = Option::as_mut(&mut *guard) {
             let mut front_removed = false;
-            if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
+            if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
                 let _ = state.pending.remove(i);
                 front_removed = i == 0;
             }
@@ -1275,7 +1310,7 @@ impl Runtime {
         self.idle.notify_all();
         state.waiting_bind = None;
         state.waiting_ring = None;
-        while let Some((packet, _)) = state.pending.pop() {
+        while let Some(Pending { packet, .. }) = state.pending.pop() {
             if !state.owns(&packet) {
                 packet.release_guard();
             }
@@ -1424,7 +1459,8 @@ impl Runtime {
         }
         state.apply_clpc_cap(&self.dev);
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
-            let (packet, index) = (state.pending[0].0.clone(), state.pending[0].1);
+            state.pick_pending();
+            let (packet, index) = (state.pending[0].packet.clone(), state.pending[0].index);
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
                 state.waiting_bind = None;
@@ -1438,6 +1474,7 @@ impl Runtime {
                 }
                 state.waiting_bind = None;
                 state.waiting_ring = None;
+                state.note_served(&packet);
                 let _ = state.pending.remove(0);
                 packet.retired();
                 continue;
@@ -1545,7 +1582,7 @@ impl Runtime {
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
     ) -> core::result::Result<(), PublishError> {
-        let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        let preempt = packet.preempt_gpu_va().ok_or(EINVAL)?;
         state.root.check_compute()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
@@ -1857,7 +1894,7 @@ impl Runtime {
     /// then in the slot's other buffer, so the stopped command stays intact.
     fn fail_doomed(&self, state: &mut State, packet: &Arc<Packet>, err: Error) {
         if state.live(packet) { return; }
-        if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
+        if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
             let _ = state.pending.remove(i);
             if i == 0 {
                 state.waiting_bind = None;
@@ -1943,6 +1980,9 @@ impl Runtime {
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         state.fault.log(&self.dev);
+        if !state.rendering.is_empty() {
+            self.log_render_recovery(state);
+        }
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
         dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
@@ -1951,6 +1991,10 @@ impl Runtime {
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
                  work, &events[..seen], state.events_read, reports, answered, state.ledger.last());
+        dev_err!(
+            self.dev,
+            "GPU: device lost. Global GET_PARAMS will return ENODEV. Reboot to recover.\n"
+        );
     }
 
     /// For a recovery that stopped the render in flight: what the firmware left of it in host
@@ -2823,7 +2867,6 @@ impl State {
 pub(crate) struct Backend {
     graph: Arc<GpuManagerG14V13_5>,
     runtime: Arc<Runtime>,
-    scheduler: Arc<sched::Scheduler<crate::m3::m3_submit::Job>>,
     ids: gpu::SequenceIDs,
     preempt_bytes: usize,
 }
@@ -2918,6 +2961,7 @@ impl Backend {
             rendering: KVec::new(),
             render_stamps,
             pending: KVec::new(),
+            turn: 0,
             accepting: true,
             submitted: 0,
             retired: 0,
@@ -2944,21 +2988,11 @@ impl Backend {
         // published before.
         notify.attach(runtime.clone());
         notify.wake();
-        // One run queue per DRM scheduler priority (the front end maps queue priorities 0-3).
-        let scheduler = match sched::Scheduler::new(drm.as_ref().as_ref(), 4, POOL_SLOTS as u32 - 1, 0, 10000,
-            c"aurora_g14_sched").and_then(|s| Arc::new(s, GFP_KERNEL).map_err(Into::into)) {
-            Ok(scheduler) => scheduler,
-            Err(e) => {
-                runtime.stop();
-                return Err(e);
-            }
-        };
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
         let backend = match Arc::new(
             Self {
                 graph,
                 runtime: runtime.clone(),
-                scheduler,
                 ids: gpu::SequenceIDs::default(),
                 preempt_bytes,
             },
@@ -3031,7 +3065,21 @@ impl gpu::Gpu for Backend {
         usc_exec_base: u64, _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
         let render = Arc::new(render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone())?,
                               GFP_KERNEL)?;
-        Ok(KBox::new(crate::m3::m3_submit::Queue::new_g14_v27_2(self.runtime.clone(), self.scheduler.clone(),
+        // One single-runqueue scheduler per logical queue, matching G15/G16: avoids cross-queue
+        // drm_sched starvation and pending_list HoL-blocking while Runtime::pick_pending handles
+        // priority ordering with aging.
+        let scheduler = Arc::new(
+            sched::Scheduler::new(
+                &self.runtime.dev,
+                1,
+                POOL_SLOTS as u32 - 1,
+                0,
+                10000,
+                c"aurora_g14_sched",
+            )?,
+            GFP_KERNEL,
+        )?;
+        Ok(KBox::new(crate::m3::m3_submit::Queue::new_g14_v27_2(self.runtime.clone(), scheduler,
             vm, priority, usc_exec_base, ualloc_priv, self.preempt_bytes, render)?, GFP_KERNEL)?)
     }
     fn timestamp_window_size(&self) -> u64 {

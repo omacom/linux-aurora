@@ -57,6 +57,7 @@ struct apple_rtkit_helper {
 	bool idle_pending;
 	/* Ends a sleep whose .prepare failed, which gets no .complete. */
 	struct notifier_block pm_nb;
+	bool pm_registered;
 	/* Boot kernel of a resume from disk: RX held for the image. */
 	bool rx_held;
 	/* This restore took over the session the boot kernel started. */
@@ -325,6 +326,8 @@ static int apple_rtkit_helper_inherit_buffers(
  * SRAM region. Probe and the restore after a hibernation adopt by this rule.
  */
 static int apple_rtkit_helper_pm_register(struct apple_rtkit_helper *helper);
+static void apple_rtkit_helper_pm_unregister(void *data);
+static void apple_rtkit_helper_stop_own(struct apple_rtkit_helper *helper);
 
 static int apple_rtkit_helper_probe(struct platform_device *pdev)
 {
@@ -461,20 +464,30 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		ret = apple_rtkit_wake_early_ap(helper->rtk);
 	else
 		ret = apple_rtkit_wake(helper->rtk);
-	if (ret != 0)
+	if (ret != 0) {
+		writel_relaxed(0, helper->asc_base + APPLE_ASC_CPU_CONTROL);
 		return dev_err_probe(dev, ret, "Failed to wake up coprocessor\n");
+	}
 
-	return apple_rtkit_helper_pm_register(helper);
+	ret = apple_rtkit_helper_pm_register(helper);
+	if (ret) {
+		apple_rtkit_helper_stop_own(helper);
+		return ret;
+	}
+	return 0;
 }
 
-static void apple_rtkit_helper_remove(struct platform_device *pdev)
+/* The RTKit quiesce call itself: the KUnit test replaces it with a static stub. */
+static int apple_rtkit_helper_quiesce(struct apple_rtkit_helper *helper)
 {
-	struct apple_rtkit_helper *helper = platform_get_drvdata(pdev);
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_quiesce, helper);
+#endif
+	return apple_rtkit_quiesce(helper->rtk);
+}
 
-	/* An inherited session would not come back from QUIESCED. */
-	if (helper->adopted || helper->preserved)
-		return;
-
+static void apple_rtkit_helper_stop_own(struct apple_rtkit_helper *helper)
+{
 	/*
 	 * After a resume from disk the boot loader left the coprocessor halted
 	 * with fresh firmware loaded, while the restored host session still
@@ -482,14 +495,36 @@ static void apple_rtkit_helper_remove(struct platform_device *pdev)
 	 * without a handshake so that the next probe starts the CPU again.
 	 */
 	if (!apple_rtkit_helper_cpu_running(helper)) {
-		dev_dbg(&pdev->dev, "co-processor halted underneath (resume from disk): removed without quiesce\n");
+		dev_dbg(helper->dev, "co-processor halted underneath (resume from disk): removed without quiesce\n");
 		return;
 	}
 
 	if (apple_rtkit_is_running(helper->rtk))
-		apple_rtkit_quiesce(helper->rtk);
+		apple_rtkit_helper_quiesce(helper);
 
 	writel_relaxed(0, helper->asc_base + APPLE_ASC_CPU_CONTROL);
+}
+
+static void apple_rtkit_helper_teardown(struct apple_rtkit_helper *helper)
+{
+	/*
+	 * Stop PM_POST_SUSPEND notifications before quiescing or halting the
+	 * coprocessor: devres runs after .remove(), so leaving pm_nb registered
+	 * lets a late PM_POST_SUSPEND see !apple_rtkit_is_running() and send
+	 * AP-on to a quiesced, halted coprocessor.
+	 */
+	apple_rtkit_helper_pm_unregister(helper);
+
+	/* An inherited session would not come back from QUIESCED. */
+	if (helper->adopted || helper->preserved)
+		return;
+
+	apple_rtkit_helper_stop_own(helper);
+}
+
+static void apple_rtkit_helper_remove(struct platform_device *pdev)
+{
+	apple_rtkit_helper_teardown(platform_get_drvdata(pdev));
 }
 
 /* The AP power notice itself: the KUnit test replaces it with a static stub. */
@@ -618,6 +653,9 @@ static void apple_rtkit_helper_pm_unregister(void *data)
 {
 	struct apple_rtkit_helper *helper = data;
 
+	if (!helper->pm_registered)
+		return;
+	helper->pm_registered = false;
 	unregister_pm_notifier(&helper->pm_nb);
 }
 
@@ -629,6 +667,7 @@ static int apple_rtkit_helper_pm_register(struct apple_rtkit_helper *helper)
 	ret = register_pm_notifier(&helper->pm_nb);
 	if (ret)
 		return ret;
+	helper->pm_registered = true;
 	return devm_add_action_or_reset(helper->dev, apple_rtkit_helper_pm_unregister, helper);
 }
 

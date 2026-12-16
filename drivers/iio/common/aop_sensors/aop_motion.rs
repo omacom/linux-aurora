@@ -352,7 +352,7 @@ impl Control {
     ) -> Result<Arc<Self>> {
         let node = dev.fwnode().ok_or(ENODEV)?;
         let mut packets = [KVec::new(), KVec::new(), KVec::new()];
-        for ((_, name), packet) in CALIBRATION.iter().zip(packets.iter_mut()) {
+        for ((property, name), packet) in CALIBRATION.iter().zip(packets.iter_mut()) {
             if !node.property_present(name) {
                 dev_info!(dev, "no {:?} from the bootloader, sensor left off\n", name);
                 return Err(ENODEV);
@@ -365,7 +365,8 @@ impl Control {
                 dev_err!(dev, "{:?} holds no calibration for location 0\n", name);
                 return Err(EINVAL);
             };
-            packet.extend_from_slice(data, GFP_KERNEL)?;
+            // Finish allocating all three requests before the first transfer.
+            *packet = Self::property_message(*property, data)?;
         }
         Arc::pin_init(
             pin_init!(Self {
@@ -381,12 +382,17 @@ impl Control {
         )
     }
 
-    /// Writes a property and returns the firmware's status.
-    fn write(&self, prop: u32, value: &[u8]) -> Result<u32> {
+    fn property_message(prop: u32, value: &[u8]) -> Result<KVec<u8>> {
         let mut msg = KVec::with_capacity(8 + value.len(), GFP_KERNEL)?;
         msg.extend_from_slice(&0u32.to_le_bytes(), GFP_KERNEL)?;
         msg.extend_from_slice(&prop.to_le_bytes(), GFP_KERNEL)?;
         msg.extend_from_slice(value, GFP_KERNEL)?;
+        Ok(msg)
+    }
+
+    /// Writes a property and returns the firmware's status.
+    fn write(&self, prop: u32, value: &[u8]) -> Result<u32> {
+        let msg = Self::property_message(prop, value)?;
         self.aop
             .epic_call(&self.service, SUBTYPE_SET_PROPERTY, &msg)
     }
@@ -410,13 +416,19 @@ impl Control {
         }
     }
 
-    /// Sends the three calibration packets. The firmware keeps calibration for
-    /// the whole AOP boot, so this runs once at probe and conservatively again
-    /// after firmware suspend, hibernation or restore.
+    /// A rebind or a PM notification can forget the local flag while the
+    /// firmware still holds calibration. Consult the controller first.
     fn calibrate(&self) -> Result {
+        self.aop
+            .calibrate_motion(&self.service, &mut || self.write_calibration())
+    }
+
+    fn write_calibration(&self) -> Result {
         let mut held = 0;
         for ((prop, _), packet) in CALIBRATION.iter().zip(self.packets.iter()) {
-            let status = self.write(*prop, packet)?;
+            let status = self
+                .aop
+                .epic_call(&self.service, SUBTYPE_SET_PROPERTY, packet)?;
             match cal_status(status) {
                 CalStatus::Taken => {}
                 CalStatus::Held => held += 1,
@@ -1087,10 +1099,8 @@ unsafe extern "C" fn pm_event(
         bindings::PM_SUSPEND_PREPARE
         | bindings::PM_HIBERNATION_PREPARE
         | bindings::PM_RESTORE_PREPARE => hook.control.set_parked(true, false),
-        // On s2idle the AOP core does nothing so calibration stays valid.
-        // Across firmware suspend, the AOP may have reset, so clear
-        // calibration conservatively; firmware that kept it answers packets
-        // 75/76 with STATUS_UNSUPPORTED once on the next start.
+        // A firmware sleep invalidates the local shortcut. The controller
+        // still remembers the packets across a retained firmware session.
         bindings::PM_POST_SUSPEND => {
             // SAFETY: Reads the PM core's sleep-transition flag, which stays
             // set until the next suspend entry.
@@ -1307,6 +1317,13 @@ mod tests {
     }
 
     impl AOP for FakeAop {
+        fn calibrate_motion(
+            &self,
+            _svc: &EPICService,
+            write: &mut dyn FnMut() -> Result,
+        ) -> Result {
+            write()
+        }
         fn epic_call(&self, _svc: &EPICService, _subtype: u16, _msg: &[u8]) -> Result<u32> {
             Ok(0)
         }

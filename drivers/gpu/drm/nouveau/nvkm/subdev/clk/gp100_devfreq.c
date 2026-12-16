@@ -235,22 +235,6 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 }
 
 static unsigned long
-gp100_devfreq_snap_opp(const struct gp100_devfreq *df, unsigned long hz)
-{
-	unsigned int i;
-
-	/* Snap minor (+/-2%) TRIM counter jitter to the matching OPP. */
-	for (i = 0; i < df->nr_opps; i++) {
-		unsigned long opp = df->opp_hz[i];
-		unsigned long diff = (hz > opp) ? (hz - opp) : (opp - hz);
-
-		if (diff * 100UL <= opp * 2UL)
-			return opp;
-	}
-	return hz;
-}
-
-static unsigned long
 gp100_devfreq_account_opp(const struct gp100_devfreq *df, unsigned long hz)
 {
 	unsigned long best = hz;
@@ -273,6 +257,16 @@ gp100_devfreq_account_opp(const struct gp100_devfreq *df, unsigned long hz)
 		}
 	}
 	return best;
+}
+
+static unsigned long
+gp100_devfreq_snap_opp(const struct gp100_devfreq *df, unsigned long hz)
+{
+	unsigned long opp = gp100_devfreq_account_opp(df, hz);
+	unsigned long diff = hz > opp ? hz - opp : opp - hz;
+
+	/* TRIM jitter windows can overlap at the sustained and peak rates. */
+	return diff <= opp / 50 ? opp : hz;
 }
 
 static int
@@ -427,7 +421,7 @@ gp100_devfreq_get_dev_status(struct device *dev,
 
 static void
 gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
-			  u32 gpc2_khz, u32 max_khz)
+			  u32 gpc2_khz, u32 max_khz, bool exact)
 {
 	unsigned long core_hz;
 	unsigned int i;
@@ -441,7 +435,7 @@ gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
 		unsigned long diff = (core_hz > opp) ? (core_hz - opp)
 						     : (opp - core_hz);
 
-		if (diff * 100UL <= opp * 2UL)
+		if (!diff || (!exact && diff <= opp / 50))
 			return;
 	}
 
@@ -494,16 +488,16 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 				break;
 
 			gp100_devfreq_add_opp_khz(df, device->dev, rate_khz,
-						  max_khz);
+						  max_khz, false);
 		}
 	}
 	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
-		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
+		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz, false);
 
 	/*
 	 * Register evenly spaced GPCPLL OPPs above SPPLL0 up to the VBIOS
-	 * maximum, always keeping the VBIOS base point and top VBIOS boost
-	 * rung distinct (>2% gap).
+	 * maximum. Keep both sustained and peak PLL rates even when they
+	 * fall inside the usual 2% jitter window.
 	 */
 	if (max_khz > sppll0_khz) {
 		u32 top_khz = gp100_clk_snap_gpcpll_khz(base, max_khz);
@@ -519,8 +513,11 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			base_snap = gp100_clk_snap_gpcpll_khz(base, base_khz);
 			if (base_snap > sppll0_khz && base_snap <= top_khz)
 				gp100_devfreq_add_opp_khz(df, device->dev,
-							  base_snap, max_khz);
+							  base_snap, max_khz, true);
 		}
+
+		/* Reserve the peak before intermediate rates fill the table. */
+		gp100_devfreq_add_opp_khz(df, device->dev, top_khz, max_khz, true);
 
 		for (khz = start_khz; khz < top_khz;
 		     khz += GP100_DEVFREQ_PLL_STEP_KHZ) {
@@ -532,10 +529,8 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			if ((top_khz - snapped) * 100U < top_khz * 3U)
 				continue;
 			gp100_devfreq_add_opp_khz(df, device->dev, snapped,
-						  max_khz);
+						  max_khz, false);
 		}
-
-		gp100_devfreq_add_opp_khz(df, device->dev, top_khz, max_khz);
 	}
 
 	if (!df->nr_opps) {

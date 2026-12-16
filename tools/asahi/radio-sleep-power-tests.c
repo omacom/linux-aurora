@@ -104,7 +104,7 @@ static unsigned int poll_fail, poll_count, table_count, table_at[4],
 static bool hold_ack;
 static bool timeout, drop_route, fail_dart_off, fail_dart_restore, fail_gpio;
 static unsigned int ops, gpio_asserted, dart_off_at, clocks_off_at,
-	dart_restore_at, link_at, route_at;
+	dart_restore_at, link_at, route_at, aspm_hold_at;
 static unsigned int offset(void *p)
 {
 	return (char *)p - (char *)portregs;
@@ -272,6 +272,11 @@ static void pci_restore_state(struct pci_dev *p)
 {
 	p->state_saved = false;
 }
+static void apple_radio_aspm_hold(struct apple_radio_sleep *s)
+{
+	(void)s;
+	aspm_hold_at = ++ops;
+}
 static int pci_read_config_dword(struct pci_dev *p, int off, u32 *v)
 {
 	assert(off == PCI_VENDOR_ID);
@@ -357,13 +362,14 @@ static void fresh(void)
 	timeout = drop_route = fail_dart_off = fail_dart_restore = fail_gpio =
 		false;
 	ops = gpio_asserted = dart_off_at = clocks_off_at = dart_restore_at =
-		link_at = route_at = 0;
+		link_at = route_at = aspm_hold_at = 0;
 }
 int main(void)
 {
 	fresh();
 	assert(!apple_radio_recover(&s));
 	assert(dart_restore_at < link_at && !reset.asserted);
+	assert(dart_restore_at < aspm_hold_at && aspm_hold_at < link_at);
 	assert(portregs[PORT_INTMSK / 4] == s.intmask && wifi.command == 0 &&
 	       bt.command == 0);
 	for (unsigned int i = 0; i < 16; i++)

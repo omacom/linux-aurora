@@ -3,17 +3,13 @@
  * Apple iMac (24-inch, M4, 2024): parts common to the 2-port (J623) and
  * 4-port (J624) models.
  *
- * There is no ADT for these boards yet. The layout follows the M3 iMacs
- * (J433, J434) and the T8132 wiring the J713, J604 and J773g ADTs share.
- * Each value that is not from an ADT or the shared T8132 files is marked
- * "guessed".
- *
  * Copyright The Asahi Linux Contributors
  */
 
 #include <dt-bindings/phy/phy.h>
 
 #include "t8132-desktop.dtsi"
+#include "t8132-j713-usb4.dtsi"
 #include "t8132-isp.dtsi"
 
 / {
@@ -57,6 +53,10 @@
 	panel = <&fb_panel>;
 };
 
+&i2c3 {
+	status = "okay";
+};
+
 &aop_audio {
 	/* The microphones on LEAP, the jack on base-ns TX2 and RX2 (guessed). */
 	dmas = <&admac0 1>, <&admac1 4>, <&admac1 5>;
@@ -64,7 +64,7 @@
 	apple,machine-kind = "iMac";
 };
 
-/* The port controllers' places are guessed, as on every M4 ADT. */
+/* The ADTs number the rear ports from right to left. */
 &typec0 {
 	label = "USB-C Back 1";
 };

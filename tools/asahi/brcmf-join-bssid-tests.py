@@ -84,6 +84,16 @@ static void cfg80211_connect_done(struct net_device *n, struct cfg80211_connect_
 }
 static void cfg80211_port_authorized(struct net_device *n, const u8 *b, const u8 *x, int l, int g)
 { (void)n; (void)b; (void)x; (void)l; (void)g; authorized++; }
+/* The join-wedge tracker only decides when the firmware gets reloaded: it does
+ * not choose the BSS a join reports, so it never reports a wedge here. */
+/* WEDGE_ENUM */
+static enum brcmf_wedge_kind
+brcmf_wedge_join_result(struct brcmf_cfg80211_info *c, struct brcmf_cfg80211_vif *v,
+			const struct brcmf_event_msg *e, const u8 *bssid,
+			bool completed)
+{ (void)c; (void)v; (void)e; (void)bssid; (void)completed; return BRCMF_WEDGE_NONE; }
+static void brcmf_wedge_recover(struct brcmf_cfg80211_info *c, enum brcmf_wedge_kind k)
+{ (void)c; (void)k; }
 '''
 
 MAIN = r'''
@@ -180,6 +190,15 @@ int main(void)
 '''
 
 
+def wedge_kind():
+    """The enum from join_wedge.h, so a new kind cannot leave the stub stale."""
+    header = (ROOT / DRIVER / 'join_wedge.h').read_text()
+    match = re.search(r'^enum brcmf_wedge_kind \{\n.*?^\};\n', header, re.M | re.S)
+    if not match:
+        raise ValueError('enum brcmf_wedge_kind')
+    return match.group(0)
+
+
 def function(source, name):
     match = re.search(r'^static (?:s32|void|bool)\s*\n?' + name + r'\(', source, re.M)
     if not match:
@@ -221,7 +240,7 @@ def main():
 
     bodies = [function(source, name) for name in
               ('brcmf_connect_set_target', 'brcmf_is_linkup', 'brcmf_bss_connect_done')]
-    code = PREFIX + ''.join(bodies) + MAIN
+    code = PREFIX.replace('/* WEDGE_ENUM */', wedge_kind()) + ''.join(bodies) + MAIN
 
     def run(out):
         out.mkdir(parents=True, exist_ok=True)

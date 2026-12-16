@@ -112,7 +112,7 @@ def main() -> int:
         assert mutated != g16_stats_text
         g16_stats_text = mutated
     elif args.mutation == "drop-handoff-guard":
-        fn = extract_block(boot_text, "pub(crate) fn gpu_powered")
+        fn = extract_block(boot_text, "fn pstate(&self)")
         mutated_fn = fn.replace(
             "self.while_powered(regs::Regs::pstate)",
             "self.regs.pstate().map(Some)",
@@ -127,6 +127,7 @@ def main() -> int:
     probe_g16 = extract_block(driver_text, "pub(crate) fn probe_g16")
     read_firmware = extract_block(g16_stats_text, "fn read_firmware")
     gpu_powered = extract_block(boot_text, "pub(crate) fn gpu_powered")
+    pstate_fn = extract_block(boot_text, "fn pstate(&self)")
 
     state_freqs_struct = extract_block(g17_stats_text, "pub(crate) struct StateFrequencies")
     state_freqs_impl = extract_block(g17_stats_text, "impl StateFrequencies")
@@ -137,7 +138,10 @@ def main() -> int:
 
     has_register_qualified = "crate::sysfs_exports::register_qualified(" in probe_g16
     has_sleep_guard = "self.0.sleeping.load(Ordering::Acquire)" in read_firmware
-    has_handoff_guard = "self.while_powered(regs::Regs::pstate)" in gpu_powered
+    has_handoff_guard = (
+        "self.pstate()" in gpu_powered
+        and "self.while_powered(regs::Regs::pstate)" in pstate_fn
+    )
 
     rust_src = f"""
 #![allow(dead_code)]

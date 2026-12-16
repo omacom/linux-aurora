@@ -487,7 +487,7 @@ impl IdentityIndex {
         self.save(store)
     }
 
-    pub(crate) fn can_persist_next(&self, store: &Store) -> bool {
+    pub(crate) fn can_persist_next(&self, store: &mut Store) -> bool {
         store.can_write(&identity_key(), 8 + (self.entries.len() + 1) * (UUID_LEN + LABEL_LEN))
     }
 

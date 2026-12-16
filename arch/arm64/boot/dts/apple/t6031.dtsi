@@ -11,6 +11,7 @@
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 #include "multi-die-cpp.h"
 
@@ -106,4 +107,93 @@
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
 	apple,thermal-pressure-key = "mTPL";
+};
+
+/ {
+	/*
+	 * SoC die thermal backstop on the hottest SoC die sensor
+	 * (MACSMC_SOC_DIE_SENSOR_ID, 1000). The J516c ADT
+	 * (/arm-io/pmp0/iop-pmp0-nub fast-die-ctrl-ts-avg-temp,
+	 * fast-die-ctrl-loop, and temp-sensor) sets 100 C average,
+	 * 110 C hot-spot target, and 125 C sochot critical maximum.
+	 *
+	 * - Sensor 1000 tracks the maximum of apple,soc-die-keys and skips
+	 *   fused-off core keys on binned 14-core T6034 SKUs.
+	 * - macsmc-hwmon registers this zone with step_wise and its custom
+	 *   trip-relative trend rule; cooling maps bind at the 110 C passive
+	 *   trip so CPUs and GPU throttle above the hot-spot target, while
+	 *   critical requires three consecutive 125 C samples.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			critical-samples = <3>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_switch_on: soc-die-switch-on {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_passive: soc-die-passive {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				soc-die-hot {
+					temperature = <118000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				soc-die-critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p0 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p1 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-gpu {
+					trip = <&soc_die_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
 };

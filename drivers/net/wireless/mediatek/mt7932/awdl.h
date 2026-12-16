@@ -124,6 +124,7 @@ int mt_awdl_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 int mt_awdl_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			   const u8 *mac, struct station_parameters *params);
 #if IS_ENABLED(CONFIG_KUNIT)
+struct net_device *mt_awdl_alloc_netdev(struct mt7932 *m);
 int mt_awdl_net_open(struct net_device *netdev);
 netdev_tx_t mt_awdl_xmit(struct sk_buff *skb, struct net_device *netdev);
 #endif

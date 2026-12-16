@@ -630,6 +630,40 @@ static void apple_wdt_test_wd2_reconfig_ops(struct kunit *test)
 	ctx->wdt.reconfig = NULL;
 }
 
+/*
+ * Probe routes a simple-reconfig WD2 bark to a cold reset: bits 5:4 = 01, every
+ * other bit kept, no watchdog register written.
+ */
+static void apple_wdt_test_route_reset(struct kunit *test)
+{
+	static const struct {
+		u32 in;
+		u32 out;
+	} cases[] = {
+		{ 0x00000000, 0x00000010 },	/* T8132 at boot: routed nowhere */
+		{ 0xa00000ef, 0xa00000df },	/* the sleep commit (10) */
+		{ 0x0002003f, 0x0002001f },	/* 11; bit 17 kept */
+		{ 0xa0000018, 0xa0000018 },	/* already routed */
+	};
+	struct apple_wdt_test *ctx = test->priv;
+	u32 *reconfig_reg;
+	unsigned int i;
+
+	reconfig_reg = kunit_kzalloc(test, sizeof(*reconfig_reg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reconfig_reg);
+	ctx->wdt.reconfig = (void __iomem __force *)reconfig_reg;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		*reconfig_reg = cases[i].in;
+		KUNIT_EXPECT_EQ(test, apple_wdt_route_reset(&ctx->wdt), cases[i].in);
+		KUNIT_EXPECT_EQ_MSG(test, *reconfig_reg, cases[i].out,
+				    "routing word %#x", cases[i].in);
+	}
+	apple_wdt_test_check(test);
+
+	ctx->wdt.reconfig = NULL;
+}
+
 static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_start),
 	KUNIT_CASE(apple_wdt_test_stop),
@@ -649,6 +683,7 @@ static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd1),
 	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd2),
 	KUNIT_CASE(apple_wdt_test_wd2_reconfig_ops),
+	KUNIT_CASE(apple_wdt_test_route_reset),
 	{}
 };
 

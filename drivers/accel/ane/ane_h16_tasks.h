@@ -117,6 +117,12 @@ static inline int ane_hx_task_frame(const u8 *p, size_t size, size_t pos,
 	return 1;
 }
 
+struct ane_hx_task_stats {
+	u32 record_limit;	/* Capacity in two-word records. */
+	u32 values;		/* Register values, excluding record headers. */
+	size_t final_end;	/* End of the last task before padding. */
+};
+
 /*
  * The structural gate over the framing above. Every record names registers
  * of the target's image, as @register_valid says (the H16 image for H15,
@@ -126,11 +132,11 @@ static inline int ane_hx_task_frame(const u8 *p, size_t size, size_t pos,
 static inline int
 ane_hx_task_stream_check(const void *text, size_t size, u32 expected_tasks, u32 prologue,
 			 unsigned int header_words, bool (*register_valid)(u32 word),
-			 u32 *record_limit, size_t *final_end)
+			 struct ane_hx_task_stats *stats)
 {
 	const u8 *p = text;
 	size_t pos = 16, last = 0;
-	u32 tasks = 0, limit = 0;
+	u32 tasks = 0, limit = 0, values = 0;
 
 	if (!p || !register_valid || !expected_tasks || size < 16 || size > ANE_H16_TASK_MAX ||
 	    (size & 3) || get_unaligned_le32(p) != prologue || memchr_inv(p + 4, 0, 12))
@@ -163,6 +169,7 @@ ane_hx_task_stream_check(const void *text, size_t size, u32 expected_tasks, u32 
 					if (!register_valid(base + i))
 						return -ENOEXEC;
 			}
+			values += count;
 			rec += count * 4;
 		}
 		last = t.end;
@@ -171,10 +178,11 @@ ane_hx_task_stream_check(const void *text, size_t size, u32 expected_tasks, u32 
 	}
 	if (tasks != expected_tasks)
 		return -ENOEXEC;
-	if (record_limit)
-		*record_limit = limit;
-	if (final_end)
-		*final_end = last;
+	if (stats) {
+		stats->record_limit = limit;
+		stats->values = values;
+		stats->final_end = last;
+	}
 	return 0;
 }
 
@@ -184,8 +192,18 @@ ane_hx_task_stream_validate_hdr(const void *text, size_t size, u32 expected_task
 				u32 prologue, unsigned int header_words,
 				u32 *record_limit, size_t *final_end)
 {
-	return ane_hx_task_stream_check(text, size, expected_tasks, prologue, header_words,
-					ane_h16_register_valid, record_limit, final_end);
+	struct ane_hx_task_stats stats;
+	int ret;
+
+	ret = ane_hx_task_stream_check(text, size, expected_tasks, prologue, header_words,
+				       ane_h16_register_valid, &stats);
+	if (ret)
+		return ret;
+	if (record_limit)
+		*record_limit = stats.record_limit;
+	if (final_end)
+		*final_end = stats.final_end;
+	return 0;
 }
 
 static inline int

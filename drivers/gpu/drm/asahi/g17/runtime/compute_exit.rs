@@ -267,7 +267,7 @@ impl Firmware {
             let Some((context, age)) = self.queues.teardown.closed(index, now) else {
                 continue;
             };
-            if !self.queues.render.teardown_idle(&context, self.recovery.generation())? {
+            if !self.queues.render.teardown_idle(&context)? {
                 self.queues.teardown.clear_kill_wait(index);
                 continue;
             }
@@ -303,7 +303,7 @@ impl Firmware {
             let Some((context, age)) = due else {
                 continue;
             };
-            if !self.queues.render.teardown_idle(&context, self.recovery.generation())? {
+            if !self.queues.render.teardown_idle(&context)? {
                 continue;
             }
             if let Err(error) = self.publish_compute_exit(&context, age, now, &mut token) {
@@ -407,7 +407,11 @@ impl Firmware {
             && !self
                 .queues
                 .admission
-                .hold_render_slots_for_exit_kill(owner, hold, self.queues.render.kill_slots(context, self.recovery.generation()) & hold)
+                .hold_render_slots_for_exit_kill(
+                    owner,
+                    hold,
+                    self.queues.render.kill_slots(context) & hold,
+                )
         {
             return Ok(());
         }
@@ -483,7 +487,9 @@ impl Firmware {
     /// the killed pair's own tiling queue (see `render_kill_eligible`). Not on M5, which never
     /// kills a context on its render pairs' behalf.
     fn kill_releases_render(&self, context: &Arc<Context>) -> bool {
-        !self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0
+        !self.init.is_m5()
+            && !context.kill_published()
+            && self.queues.render.kill_slots(context) != 0
     }
 
     /// Closes, on its client's behalf, each queue whose VM failed as its own (`Pair::failed_vm`):
@@ -553,7 +559,7 @@ impl Firmware {
     /// recovery generation, so a test shows whether the next restart dropped their work.
     fn note_guilty_kill(&self, context: &Arc<Context>, hold: u64, route: &str) {
         let generation = self.recovery.generation();
-        let guilty = self.queues.render.guilty_slots(context, generation) & hold;
+        let guilty = self.queues.render.guilty_slots(context) & hold;
         if guilty != 0 {
             pr_warn!("G17: scheduler {} killed by its {} at recovery gen {}: render slots {:#x} hold guilty work\n",
                 context.id(), route, generation, guilty);
@@ -586,7 +592,7 @@ impl Firmware {
             age,
             self.queues.teardown.render_kill_published(index) || context.kill_published(),
             self.queues.render.executed_slots(context) != 0,
-            self.queues.render.guilty_slots(context, self.recovery.generation()) != 0,
+            self.queues.render.guilty_slots(context) != 0,
             self.queues.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref()).all(|queue| {
                 queue.idle_for_context(context) && !queue.switching_from(context) && !queue.exit_published(context)
             }),
@@ -656,7 +662,11 @@ impl Firmware {
         if !self
             .queues
             .admission
-            .hold_render_slots_for_exit_kill(owner, hold, self.queues.render.kill_slots(context, self.recovery.generation()) & hold)
+            .hold_render_slots_for_exit_kill(
+                owner,
+                hold,
+                self.queues.render.kill_slots(context) & hold,
+            )
         {
             refuse_render_kill(&mut self.queues.teardown, index, RENDER_KILL_HOLD);
             return Ok(());
@@ -726,7 +736,7 @@ impl Firmware {
                 self.queues.teardown.closed(index, now).is_some_and(|(context, _)| {
                     !context.kill_published()
                         && (self.compute_exit_pending(&context)
-                            || self.queues.render.kill_slots(&context, self.recovery.generation()) != 0)
+                            || self.queues.render.kill_slots(&context) != 0)
                 })
             })
             .then_some(KILL_RETRY_NS)

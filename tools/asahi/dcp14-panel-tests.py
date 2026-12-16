@@ -67,7 +67,11 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
     static bool dcp_boot_show_notch(const struct device_node *chosen){return boot_show_notch;}
     ''' + panel_height_helper
     for name,src in cases:
-     end=src.index('struct dcp_v14_property {')
+     if 'struct dcp_v14_property {' in src:
+      end=src.index('struct dcp_v14_property {')
+     else:
+      boards_start=src.index('static const struct dcp_v14_board *const dcp_v14_boards[] = {')
+      end=src.index('};\n', boards_start) + 3
      if 'struct dcp_v14_board {' in src:
       records=src[src.index('struct dcp_v14_board {'):end]
      else:
@@ -99,7 +103,6 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      image_uuid="C042E95C-B9D8-3F0E-94B3-582A08AA6FDD";assert(probe_gate(&dev,b)==-ENODEV);
      image_uuid="unknown";assert(probe_gate(&dev,b)==-ENODEV);
      image_uuid=b->firmware_uuid;marker_value=0;assert(probe_gate(&dev,b)==-ENODEV);marker_value=2;assert(probe_gate(&dev,b)==-ENODEV);marker_value=1;
-     assert(b->ctm_set==A(421) && b->ctm_get==A(420));
      panel.compatible="apple,panel-j613";const struct dcp_v14_board*j=iomfb_v14_7_board(&dev);
      assert(!IS_ERR(j)&&j->panel_width==2560 && j->panel_height==1664);
      panel.compatible=NULL;assert(IS_ERR(iomfb_v14_7_board(&dev)));
@@ -111,7 +114,6 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      assert(p14->panel_width==3024&&p14->panel_height==1964&&p14->promotion&&p14->log_bringup);
      assert(!strcmp(p14->firmware_uuid,"90F849E1-B422-367E-B389-50246F8DEC47"));
      assert(!strcmp(p14->handoff,"apple,t8122-handoff")&&p14->panel_nits&&p14->swap_timestamps);
-     assert(p14->ctm_set==A(421)&&p14->ctm_get==A(420));
      image_uuid=p14->firmware_uuid;assert(probe_gate(&dev,p14)==0);
      image_uuid="C042E95C-B9D8-3F0E-94B3-582A08AA6FDD";assert(probe_gate(&dev,p14)==-ENODEV);
      image_uuid="F493F03E-CC40-3D89-9A08-5F259BA2B246";assert(probe_gate(&dev,p14)==-ENODEV);
@@ -141,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      dcp.compatible="apple,t6031-dcp";panel.compatible="apple,panel-j516";
      const struct dcp_v14_board*c=iomfb_v14_7_board(&dev);
      assert(!IS_ERR(c)&&c&&!strcmp(c->name,"J516C")&&c->panel_width==3456&&c->panel_height==2234&&c->promotion);
-     assert(!strcmp(c->handoff,"apple,t6031-handoff")&&!c->ctm_set&&!c->ctm_get);
+     assert(!strcmp(c->handoff,"apple,t6031-handoff"));
      image_uuid="F493F03E-CC40-3D89-9A08-5F259BA2B246";assert(probe_gate(&dev,c)==0);
      image_uuid="DDF38191-93B3-324A-BC8F-643006F5AC82";assert(probe_gate(&dev,c)==-ENODEV);
      image_uuid="90F849E1-B422-367E-B389-50246F8DEC47";assert(probe_gate(&dev,c)==-ENODEV);
@@ -160,7 +162,7 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      assert(!strcmp(c14->name,"J514C")&&!strcmp(c14->debugfs,"dcp-j514c"));
      assert(!strcmp(c14->firmware_uuid,"F493F03E-CC40-3D89-9A08-5F259BA2B246"));
      assert(!strcmp(c14->handoff,"apple,t6031-handoff")&&c14->promotion&&c14->log_bringup);
-     assert(!c14->panel_width&&!c14->panel_height&&!c14->ctm_set&&!c14->ctm_get);
+     assert(!c14->panel_width&&!c14->panel_height);
      image_uuid=c14->firmware_uuid;assert(probe_gate(&dev,c14)==0);
      image_uuid="90F849E1-B422-367E-B389-50246F8DEC47";assert(probe_gate(&dev,c14)==-ENODEV);
      image_uuid=NULL;assert(probe_gate(&dev,c14)==-ENODEV);

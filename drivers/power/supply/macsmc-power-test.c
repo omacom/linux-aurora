@@ -170,13 +170,14 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 	atomic_set(&lctx->disable_during_dbg, 0);
 	WRITE_ONCE(log_power, false);
 	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	macsmc_power_event(&lctx->power1.nb, 0x72010000, NULL);
 	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
 
 	WRITE_ONCE(log_power, true);
 	atomic_set(&lctx->disable_during_dbg, 1);
 	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
-	KUNIT_EXPECT_GT(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 11);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(log_power));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
 
@@ -205,9 +206,79 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power2.dbg_log_work));
 }
 
+struct macsmc_dbg_test {
+	struct apple_smc smc;
+	s32 batt;
+	bool fail;
+};
+
+static int macsmc_dbg_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct macsmc_dbg_test *t = container_of(smc, struct macsmc_dbg_test, smc);
+	u32 rail = key == SMC_KEY(PHPC) ? 0xbf000000 : 0x3f800000; /* -0.5 or 1 W */
+
+	if (t->fail || key == SMC_KEY(PSTR)) {
+		memset(buf, 0xa5, size);
+		return -ETIMEDOUT;
+	}
+	if (key == SMC_KEY(BUIC) && size == sizeof(u8))
+		memset(buf, 50, size);
+	else if (key == SMC_KEY(B0TF) && size == sizeof(u16))
+		memset(buf, 0xff, size);
+	else if (key == SMC_KEY(B0TE) && size == sizeof(u16))
+		memset(buf, 0, size);
+	else if (key == SMC_KEY(B0AP) && size == sizeof(t->batt))
+		memcpy(buf, &t->batt, size);
+	else if (size == sizeof(rail))
+		memcpy(buf, &rail, size);
+	else
+		return -EINVAL;
+	return size;
+}
+
+static void macsmc_power_debug_test(struct kunit *test)
+{
+	static const struct {
+		s32 mw;
+		const char *text;
+	} cases[] = {
+		{ -1, "Batt -1mW" },
+		{ -500, "Batt -500mW" },
+		{ -1000, "Batt -1000mW" },
+		{ INT_MIN, "Batt -2147483648mW" },
+		{ 0, "Batt 0mW" },
+		{ 500, "Batt 500mW" },
+	};
+	struct macsmc_power_test_context *ctx = test->priv;
+	struct macsmc_dbg_test *t;
+	DECLARE_SEQ_BUF(log, 256);
+	unsigned int i;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	ctx->power.smc = &t->smc;
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_dbg_test_read);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->batt = cases[i].mw;
+		seq_buf_clear(&log);
+		macsmc_dbg_format(&ctx->power, &log);
+		KUNIT_EXPECT_NOT_NULL_MSG(test, strstr(seq_buf_str(&log), cases[i].text),
+					  "expected %s in %s", cases[i].text, seq_buf_str(&log));
+	}
+	KUNIT_EXPECT_STREQ(test, seq_buf_str(&log),
+			   "In 1000mW Sys NA 3V8 1000mW PHPC -500mW CLVR 1000mW MPMU 1000mW SPMU 1000mW Batt 500mW Charge 50% Tempty 0m Tfull NA");
+
+	t->fail = true;
+	seq_buf_clear(&log);
+	macsmc_dbg_format(&ctx->power, &log);
+	KUNIT_EXPECT_STREQ(test, seq_buf_str(&log),
+			   "In NA Sys NA 3V8 NA PHPC NA CLVR NA MPMU NA SPMU NA Batt NA Charge NA Tempty NA Tfull NA");
+}
+
 static struct kunit_case macsmc_power_test_cases[] = {
 	KUNIT_CASE(macsmc_power_short_chte_test),
 	KUNIT_CASE(macsmc_power_log_param_lifecycle_test),
+	KUNIT_CASE(macsmc_power_debug_test),
 	{}
 };
 
@@ -237,6 +308,7 @@ struct macsmc_charge_test {
 
 	/* The keys' values */
 	u16 chls;
+	u8 chwa;
 	u8 ch0i;
 	u8 ch0c;
 	u32 chte;
@@ -270,7 +342,7 @@ struct macsmc_charge_test {
 
 static bool charge_test_key_is_charge_setting(smc_key key)
 {
-	return key == SMC_KEY(CHLS) || key == SMC_KEY(CH0I) ||
+	return key == SMC_KEY(CHLS) || key == SMC_KEY(CHWA) || key == SMC_KEY(CH0I) ||
 	       key == SMC_KEY(CH0C) || key == SMC_KEY(CHTE) ||
 	       key == SMC_KEY(CH0J) || key == SMC_KEY(CHIE) ||
 	       key == SMC_KEY(CH0R) || key == SMC_KEY(BUIC);
@@ -307,6 +379,8 @@ static int charge_test_read(struct apple_smc *smc, smc_key key, void *buf, size_
 		value = t->chls;
 		hook = t->on_chls_read;
 		t->on_chls_read = NULL;
+	} else if (key == SMC_KEY(CHWA) && size == sizeof(u8)) {
+		value = t->chwa;
 	} else if (key == SMC_KEY(CH0I) && size == sizeof(u8)) {
 		value = t->ch0i;
 	} else if (key == SMC_KEY(CH0C) && size == sizeof(u8)) {
@@ -348,6 +422,8 @@ static int charge_test_write(struct apple_smc *smc, smc_key key, const void *buf
 
 	if (key == SMC_KEY(CHLS) && size == sizeof(u16))
 		t->chls = value;
+	else if (key == SMC_KEY(CHWA) && size == sizeof(u8))
+		t->chwa = value;
 	else if (key == SMC_KEY(CH0I) && size == sizeof(u8))
 		t->ch0i = value;
 	else if (key == SMC_KEY(CH0C) && size == sizeof(u8))
@@ -450,7 +526,7 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 
 		KUNIT_EXPECT_EQ_MSG(test, !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)),
 				    p->has_ch0i || p->has_ch0c || p->has_chte ||
-				    p->has_chls || p->has_chie,
+				    p->has_chls || p->has_ch0j || p->has_chie,
 				    "combo %u", combo);
 		KUNIT_EXPECT_EQ_MSG(test,
 				    !!(got & BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)),
@@ -482,6 +558,58 @@ static void macsmc_charge_behaviours_test(struct kunit *test)
 				       BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE) |
 				       BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)));
 	KUNIT_EXPECT_EQ(test, t->nops, 0U);
+}
+
+static void macsmc_charge_threshold_access_test(struct kunit *test)
+{
+	struct macsmc_charge_test *t = test->priv;
+	enum power_supply_property start = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	enum power_supply_property end = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	t->power.has_chls = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+
+	t->power.has_chls = false;
+	t->power.has_chwa = true;
+	KUNIT_EXPECT_TRUE(test, macsmc_battery_property_is_writeable(&t->psy, end));
+	KUNIT_EXPECT_FALSE(test, macsmc_battery_property_is_writeable(&t->psy, start));
+	KUNIT_EXPECT_EQ(test, charge_test_set(t, start, 75), -EINVAL);
+	KUNIT_EXPECT_EQ(test, t->nops, 0U);
+}
+
+static void macsmc_charge_chwa_rounding_test(struct kunit *test)
+{
+	static const struct {
+		int requested;
+		int end;
+		int start;
+	} cases[] = {
+		{ 0, 80, 75 },
+		{ 80, 80, 75 },
+		{ 90, 80, 75 },
+		{ 91, 100, 100 },
+		{ 95, 100, 100 },
+		{ 100, 100, 100 },
+	};
+	struct macsmc_charge_test *t = test->priv;
+	enum power_supply_property start = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD;
+	enum power_supply_property end = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+	unsigned int i;
+	int value;
+
+	t->power.has_chwa = true;
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->nops = 0;
+		KUNIT_ASSERT_EQ(test, charge_test_set(t, end, cases[i].requested), 0);
+		charge_test_expect_op(test, t, 0, SMC_KEY(CHWA), true, cases[i].end == 80);
+		KUNIT_ASSERT_EQ(test, charge_test_get(t, end, &value), 0);
+		KUNIT_EXPECT_EQ_MSG(test, value, cases[i].end, "request %d", cases[i].requested);
+		KUNIT_ASSERT_EQ(test, charge_test_get(t, start, &value), 0);
+		KUNIT_EXPECT_EQ_MSG(test, value, cases[i].start, "request %d", cases[i].requested);
+	}
 }
 
 /* The end threshold keeps the force-discharge bit only while there is a limit. */
@@ -1355,6 +1483,8 @@ static struct kunit_case macsmc_charge_test_cases[] = {
 	KUNIT_CASE(macsmc_charge_inflow_on_fault_test),
 	KUNIT_CASE(macsmc_charge_chie_key_info_test),
 	KUNIT_CASE(macsmc_charge_behaviours_test),
+	KUNIT_CASE(macsmc_charge_threshold_access_test),
+	KUNIT_CASE(macsmc_charge_chwa_rounding_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_test),
 	KUNIT_CASE(macsmc_charge_end_threshold_fault_test),
 	KUNIT_CASE(macsmc_charge_auto_discharge_test),
@@ -1377,9 +1507,14 @@ static struct kunit_suite macsmc_charge_test_suite = {
 
 /* The adapter's input power, PDTR, a float in watts reported in microwatts */
 struct macsmc_ac_test {
+	u8 cells;
+	u16 b0rm;
 	struct apple_smc smc;
 	struct macsmc_power power;
 	u32 pdtr;
+	s32 b0ap;
+	u32 acpw;
+	u16 cell_sample;
 	s64 baac;
 	int err;
 };
@@ -1390,6 +1525,20 @@ static int ac_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t si
 
 	if (t->err)
 		return t->err;
+	if ((key == SMC_KEY(BVVN) || key == SMC_KEY(B0DC) ||
+	     key == SMC_KEY(B0FC) || key == SMC_KEY(B0RM)) &&
+	    size == sizeof(t->cell_sample)) {
+		memcpy(buf, &t->cell_sample, size);
+		return size;
+	}
+	if (key == SMC_KEY(B0AP) && size == sizeof(t->b0ap)) {
+		memcpy(buf, &t->b0ap, size);
+		return size;
+	}
+	if (key == SMC_KEY(ACPW) && size == sizeof(t->acpw)) {
+		memcpy(buf, &t->acpw, size);
+		return size;
+	}
 	if (key == SMC_KEY(PDTR) && size == sizeof(u32)) {
 		memcpy(buf, &t->pdtr, size);
 		return size;
@@ -1433,6 +1582,75 @@ static void macsmc_ac_power_now_test(struct kunit *test)
 
 	t->err = -EIO;
 	KUNIT_EXPECT_EQ(test, macsmc_ac_read_power_now(&t->power, &uw), -EIO);
+}
+
+static void macsmc_power_milliwatts_test(struct kunit *test)
+{
+	static const struct {
+		s32 mw;
+		int uw;
+	} cases[] = {
+		{ -12500, -12500000 },
+		{ 0, 0 },
+		{ 140000, 140000000 },
+		{ 2147483, 2147483000 },
+		{ -2147483, -2147483000 },
+		{ 2147484, INT_MAX },
+		{ -2147484, INT_MIN },
+		{ S32_MAX, INT_MAX },
+		{ S32_MIN, INT_MIN },
+	};
+	struct macsmc_ac_test *t = test->priv;
+	struct power_supply psy = { .drv_data = &t->power };
+	union power_supply_propval val;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->b0ap = cases[i].mw;
+		KUNIT_ASSERT_EQ(test, macsmc_battery_get_property(&psy, POWER_SUPPLY_PROP_POWER_NOW,
+								  &val), 0);
+		KUNIT_EXPECT_EQ_MSG(test, val.intval, cases[i].uw, "B0AP %d", t->b0ap);
+	}
+
+	t->acpw = 140000;
+	KUNIT_ASSERT_EQ(test, macsmc_ac_get_property(&psy, POWER_SUPPLY_PROP_INPUT_POWER_LIMIT,
+						     &val), 0);
+	KUNIT_EXPECT_EQ(test, val.intval, 140000000);
+	t->acpw = U32_MAX;
+	KUNIT_ASSERT_EQ(test, macsmc_ac_get_property(&psy, POWER_SUPPLY_PROP_INPUT_POWER_LIMIT,
+						     &val), 0);
+	KUNIT_EXPECT_EQ(test, val.intval, INT_MAX);
+}
+
+static void macsmc_battery_cell_scaling_test(struct kunit *test)
+{
+	static const enum power_supply_property props[] = {
+		POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+		POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+		POWER_SUPPLY_PROP_ENERGY_FULL,
+		POWER_SUPPLY_PROP_ENERGY_NOW,
+	};
+	struct macsmc_ac_test *t = test->priv;
+	struct power_supply psy = { .drv_data = &t->power };
+	union power_supply_propval val;
+	unsigned int i;
+
+	t->power.b0rm_native = true;
+	t->power.num_cells = 3;
+	t->power.nominal_voltage_mv = 11400;
+	t->cell_sample = 4000;
+	for (i = 0; i < ARRAY_SIZE(props); i++) {
+		KUNIT_ASSERT_EQ(test, macsmc_battery_get_property(&psy, props[i], &val), 0);
+		KUNIT_EXPECT_EQ(test, val.intval, i ? 45600000 : 12000000);
+	}
+
+	t->power.num_cells = U8_MAX;
+	t->power.nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * U8_MAX;
+	t->cell_sample = U16_MAX;
+	for (i = 0; i < ARRAY_SIZE(props); i++) {
+		KUNIT_ASSERT_EQ(test, macsmc_battery_get_property(&psy, props[i], &val), 0);
+		KUNIT_EXPECT_EQ_MSG(test, val.intval, INT_MAX, "property %d", props[i]);
+	}
 }
 
 static void macsmc_battery_charge_counter_test(struct kunit *test)
@@ -1514,6 +1732,100 @@ static void macsmc_ac_power_now_ieee754_specials_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, uw, -12500000);
 }
 
+static int macsmc_cell_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	struct macsmc_ac_test *t = container_of(smc, struct macsmc_ac_test, smc);
+	u16 sample;
+
+	if (key == SMC_KEY(BNCB) && size == sizeof(t->cells)) {
+		memcpy(buf, &t->cells, size);
+		return t->err ? t->err : 1;
+	}
+
+	if (size != sizeof(sample))
+		return -EINVAL;
+
+	if (key == SMC_KEY(B0RM))
+		sample = t->b0rm;
+	else if (key == SMC_KEY(B0FC))
+		sample = 4200;
+	else if (key == SMC_KEY(B0DC))
+		sample = 4500;
+	else if (key == SMC_KEY(BVVN))
+		sample = 4400;
+	else if (key == SMC_KEY(B0AC))
+		sample = -500;
+	else
+		return -ENOENT;
+
+	memcpy(buf, &sample, size);
+	return size;
+}
+
+static void macsmc_cell_expect(struct kunit *test, struct power_supply *psy,
+			       enum power_supply_property prop, int err, int expected)
+{
+	union power_supply_propval val = { .intval = 777 };
+	int ret = macsmc_battery_get_property(psy, prop, &val);
+
+	KUNIT_EXPECT_EQ_MSG(test, ret, err, "property %d", prop);
+	KUNIT_EXPECT_EQ_MSG(test, val.intval, err ? 777 : expected, "property %d", prop);
+}
+
+static void macsmc_battery_missing_cells_test(struct kunit *test)
+{
+	static const struct {
+		int err;
+		u8 cells;
+	} cases[] = {
+		{ -ENOENT, 0 },
+		{ -ETIMEDOUT, 0xa5 }, /* Failed read with a poisoned result */
+		{ 0, 0 },
+		{ 0, 3 },
+	};
+	static const struct {
+		enum power_supply_property prop;
+		int expected;
+	} props[] = {
+		{ POWER_SUPPLY_PROP_ENERGY_NOW, 45600000 },
+		{ POWER_SUPPLY_PROP_ENERGY_FULL, 47880000 },
+		{ POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN, 51300000 },
+		{ POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN, 13200000 },
+	};
+	struct macsmc_ac_test *t = test->priv;
+	struct power_supply psy = { .drv_data = &t->power };
+	unsigned int i, j, native;
+
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_cell_test_read);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		bool valid = !cases[i].err && cases[i].cells;
+
+		t->err = cases[i].err;
+		t->cells = cases[i].cells;
+		macsmc_battery_init_cells(&t->power);
+		KUNIT_EXPECT_EQ(test, t->power.num_cells, valid ? 3 : 0);
+		for (native = 0; native < 2; native++) {
+			t->power.b0rm_native = native;
+			t->b0rm = native ? 4000 : swab16(4000);
+			for (j = 0; j < ARRAY_SIZE(props); j++)
+				macsmc_cell_expect(test, &psy, props[j].prop,
+						   valid ? 0 : -ENODATA, props[j].expected);
+			macsmc_cell_expect(test, &psy, POWER_SUPPLY_PROP_CHARGE_NOW, 0, 4000000);
+		}
+		macsmc_cell_expect(test, &psy, POWER_SUPPLY_PROP_CURRENT_NOW, 0, -500000);
+	}
+
+	/* An empty pack with a known count really does have zero energy. */
+	t->b0rm = 0;
+	macsmc_cell_expect(test, &psy, POWER_SUPPLY_PROP_ENERGY_NOW, 0, 0);
+
+	/* Last whole mAh before the signed energy limit at U8_MAX cells. */
+	t->cells = U8_MAX;
+	macsmc_battery_init_cells(&t->power);
+	t->b0rm = 2216;
+	macsmc_cell_expect(test, &psy, POWER_SUPPLY_PROP_ENERGY_NOW, 0, 2147304000);
+}
+
 /* Failed SMC reads must not overwrite val->intval with uninitialized data. */
 static void macsmc_power_get_property_error_preserves_val_test(struct kunit *test)
 {
@@ -1573,9 +1885,12 @@ static void macsmc_power_get_property_error_preserves_val_test(struct kunit *tes
 
 static struct kunit_case macsmc_ac_test_cases[] = {
 	KUNIT_CASE(macsmc_ac_power_now_test),
+	KUNIT_CASE(macsmc_power_milliwatts_test),
+	KUNIT_CASE(macsmc_battery_cell_scaling_test),
 	KUNIT_CASE(macsmc_ac_power_now_ieee754_specials_test),
 	KUNIT_CASE(macsmc_battery_charge_counter_test),
 	KUNIT_CASE(macsmc_power_get_property_error_preserves_val_test),
+	KUNIT_CASE(macsmc_battery_missing_cells_test),
 	{}
 };
 

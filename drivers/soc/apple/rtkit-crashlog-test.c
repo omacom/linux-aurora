@@ -513,6 +513,28 @@ static void cl_test_locate_container_bounds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl_test_locate(bfr, 0x400, &offset, &id, &depth), -EINVAL);
 }
 
+static void cl_test_dump_section_limit(struct kunit *test)
+{
+	struct cl_test_ctx *ctx = test->priv;
+	struct kmsg_dump_iter mark;
+	size_t len = 0x20 + CL_TEST_SECTION + sizeof(u64);
+	u8 *bfr = cl_test_tail(test, len);
+	u8 *section = bfr + 0x20;
+
+	cl_test_log(bfr, len, 0);
+	cl_test_section(section, APPLE_RTKIT_CRASHLOG_TIME, CL_TEST_SECTION + sizeof(u64));
+	cl_test_put64(section + CL_TEST_SECTION, 1234);
+	cl_test_log_mark(&mark);
+	apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+	KUNIT_EXPECT_TRUE(test, cl_test_log_has(test, &mark, "Crash time: 1234"));
+
+	cl_test_put32(section + 12, U32_MAX);
+	cl_test_log_mark(&mark);
+	apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+	KUNIT_EXPECT_TRUE(test, cl_test_log_has(test, &mark, "bad size 0xffffffff"));
+	KUNIT_EXPECT_FALSE(test, cl_test_log_has(test, &mark, "Crash time:"));
+}
+
 static void cl_test_dump_section_bounds(struct kunit *test)
 {
 	struct cl_test_ctx *ctx = test->priv;
@@ -741,6 +763,7 @@ static struct kunit_case apple_rtkit_crashlog_test_cases[] = {
 	KUNIT_CASE(cl_test_dump_small_sections),
 	KUNIT_CASE(cl_test_dump_container),
 	KUNIT_CASE(cl_test_locate_container_bounds),
+	KUNIT_CASE(cl_test_dump_section_limit),
 	KUNIT_CASE(cl_test_dump_section_bounds),
 	KUNIT_CASE(cl_test_dump_short_payloads),
 	KUNIT_CASE(cl_test_dump_footerless_decodes),

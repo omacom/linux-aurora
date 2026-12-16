@@ -22,7 +22,7 @@
 
 	DIE_NODE(sart): sart@34bc50000 {
 		compatible = "apple,t6020-sart", "apple,t6000-sart";
-		reg = <0x3 0x4bc50000 0x0 0x10000>;
+		reg = <0x3 0x4bc50000 0x0 0xc000>;
 		power-domains = <&DIE_NODE(ps_ans2)>;
 	};
 

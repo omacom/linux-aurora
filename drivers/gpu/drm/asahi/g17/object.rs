@@ -558,6 +558,19 @@ impl Allocator<'_> {
         self.object(self.uat.kernel_vm(), Placement::In(range, align), size, prot, cpu)
     }
 
+    /// Refuses a lower placement no hole in `range` can take (with its guard page) before its
+    /// backing is populated. Backing dropped in an ioctl keeps its shmem pages until the task
+    /// returns to userspace (`fput` task work), so a SUBMIT retrying a full window for its
+    /// render pool held a fresh pool's pages per attempt until it gave up.
+    fn lower_hole(&self, size: usize, align: u64, range: Range<u64>) -> Result {
+        let reserved = (size as u64).checked_add(mmu::UAT_PGSZ as u64).ok_or(EOVERFLOW)?;
+        if self.uat.kernel_lower_vm().has_hole(reserved, align, range) {
+            Ok(())
+        } else {
+            Err(crate::g17::capacity::refused(crate::g17::capacity::Site::LowerVa))
+        }
+    }
+
     /// Allocates a canonical low mapping, which can be aliased at the same
     /// address into an execution context without overlapping client objects.
     /// Small long-lived lower objects pack from the top of the dynamic range
@@ -569,6 +582,7 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
+        self.lower_hole(size, align, self.uat.kernel_lower_dynamic_range())?;
         self.object(
             self.uat.kernel_lower_vm(),
             Placement::InHigh(self.uat.kernel_lower_dynamic_range(), align),
@@ -590,8 +604,9 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        let mut object = self.backing(size, cpu)?;
         let full = self.uat.kernel_lower_dynamic_range();
+        self.lower_hole(size, align, full.clone())?;
+        let mut object = self.backing(size, cpu)?;
         let preferred = lower_compute_pool_range(full.clone());
         let mapping = if preferred.end > preferred.start {
             match object.map_highest(
@@ -638,6 +653,7 @@ impl Allocator<'_> {
         align: u64,
         prot: mmu::Prot,
     ) -> Result<KernelObject> {
+        self.lower_hole(size, align, self.uat.kernel_lower_dynamic_range())?;
         KernelObject::with_object(gem::new_kernel_object_wc_user_charged(self.dev, size)?, size)?
             .placed(
                 self.uat.kernel_lower_vm(),
@@ -662,8 +678,9 @@ impl Allocator<'_> {
         if size == 0 || size % mmu::UAT_PGSZ != 0 {
             return Err(EINVAL);
         }
-        let mut object = self.backing(size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
+        self.lower_hole(size, align, range.clone())?;
+        let mut object = self.backing(size, cpu)?;
         loop {
             let mapping = object
                 .alias_in_lowest(

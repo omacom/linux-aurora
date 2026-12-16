@@ -147,8 +147,9 @@
 	status = "okay";
 };
 
+/* The retimers on I2C2 also need this gate in the embedded policy. */
 &ps_i2c2 {
-	status = "disabled";
+	status = "okay";
 };
 
 /* The SN012776 speaker amps. */
@@ -438,6 +439,11 @@
 };
 
 &ps_avd_sys {
+	status = "okay";
+};
+
+/* Match the embedded policy without staging a native handoff update. */
+&ps_sep {
 	status = "okay";
 };
 

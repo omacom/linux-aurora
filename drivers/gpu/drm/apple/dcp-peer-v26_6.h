@@ -109,4 +109,51 @@ static inline bool dcp_peer_index_allowed_26_6(u32 primary, u32 peer)
 	return primary && peer > primary;
 }
 
+/* Halve horizontal fields of an 80-byte IOMFB timing record for dual-pipe merge. */
+static inline void dcp_peer_split_timing(u8 *timing)
+{
+	static const u8 half_fields[] = { 4, 8, 12, 16, 20, 28, 68 };
+
+	for (unsigned int i = 0; i < sizeof(half_fields); i++) {
+		u8 *field = timing + half_fields[i];
+
+		put_unaligned_le32(get_unaligned_le32(field) >> 1, field);
+	}
+	put_unaligned_le32((s32)get_unaligned_le32(timing + 24) / 2,
+			   timing + 24);
+}
+
+/* A364/A365 video-data records for 26.6.2 dual-pipe merge modes. */
+struct dcp_peer_video_data {
+	u8 timing[0x50];
+	u8 color[0x20];
+} __packed;
+
+struct dcp_peer_get_video_req {
+	struct dcp_peer_video_data video;
+	__le32 timing_id, color_id;
+	u8 requires_merge, timing_null, color_null, requires_merge_null;
+} __packed;
+
+struct dcp_peer_get_video_resp {
+	struct dcp_peer_video_data video;
+	u8 requires_merge, success, padding[2];
+} __packed;
+
+struct dcp_peer_insert_video_req {
+	struct dcp_peer_video_data video;
+	__le32 timing_id, color_id;
+	u8 timing_null, color_null, padding[2];
+} __packed;
+
+struct dcp_peer_insert_video_resp {
+	struct dcp_peer_video_data video;
+	u8 success, padding[3];
+} __packed;
+
+static_assert(sizeof(struct dcp_peer_get_video_req) == 0x7c);
+static_assert(sizeof(struct dcp_peer_get_video_resp) == 0x74);
+static_assert(sizeof(struct dcp_peer_insert_video_req) == 0x7c);
+static_assert(sizeof(struct dcp_peer_insert_video_resp) == 0x74);
+
 #endif

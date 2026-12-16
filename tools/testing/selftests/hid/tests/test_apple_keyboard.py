@@ -162,6 +162,57 @@ class TestAppleKeyboard(TestArrayKeyboard):
     def create_device(self):
         return AppleKeyboard()
 
+    def test_fnmode_change_while_held(self):
+        """Changing fnmode must only affect the next key press."""
+        uhdev = self.uhdev
+        fnmode = base.SysfsFile("/sys/module/hid_apple/parameters/fnmode")
+        original = fnmode.int_value
+        try:
+            for mode in (3, 1, 2):
+                if mode == 2:
+                    uhdev.send_fn_state(1)
+                fnmode.int_value = mode
+                for new_mode, key in (
+                    (0, libevdev.EV_KEY.KEY_BRIGHTNESSUP),
+                    (mode, libevdev.EV_KEY.KEY_F2),
+                ):
+                    uhdev.event(["F2"])
+                    assert libevdev.InputEvent(key, 1) in uhdev.next_sync_events()
+                    fnmode.int_value = new_mode
+                    uhdev.event([])
+                    assert libevdev.InputEvent(key, 0) in uhdev.next_sync_events()
+                if mode == 2:
+                    uhdev.send_fn_state(0)
+        finally:
+            fnmode.int_value = original
+
+    def test_shared_play_pause(self):
+        """F8 and the consumer Play/Pause button share one output key."""
+        uhdev = self.uhdev
+        key = libevdev.EV_KEY.KEY_PLAYPAUSE
+
+        def media(pressed):
+            # Play/Pause is bit zero of consumer report 18.
+            uhdev.call_input_event([18, int(pressed)])
+
+        def f8(pressed):
+            uhdev.event(["F8"] if pressed else [])
+
+        fnmode = base.SysfsFile("/sys/module/hid_apple/parameters/fnmode")
+        original = fnmode.int_value
+        try:
+            fnmode.int_value = 3
+            for first, last in ((f8, media), (media, f8)):
+                first(True)
+                assert libevdev.InputEvent(key, 1) in uhdev.next_sync_events()
+                last(True)
+                first(False)
+                assert libevdev.InputEvent(key, 0) not in uhdev.next_sync_events()
+                last(False)
+                assert libevdev.InputEvent(key, 0) in uhdev.next_sync_events()
+        finally:
+            fnmode.int_value = original
+
     def test_single_function_key(self):
         """check for function key reliability."""
         uhdev = self.uhdev

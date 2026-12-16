@@ -305,10 +305,12 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 	 * One section for the generation check, the re-probe and its count, so
 	 * a proof that starts over in between is never charged for this timer.
 	 * The budget counts re-probes this queued: none when the hotplug work
-	 * was already pending, and none at all once it is spent.
+	 * was already pending, the mode has been published or the budget is
+	 * spent. A timer can already be running when a probe publishes it.
 	 */
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	if (owner && dcp->typec_cable_connected && !dcp->quiescing &&
+	    dcp->rate_proof.retry_needed &&
 	    dcp->rate_proof.retry_generation == dcp->typec_generation &&
 	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES &&
 	    schedule_work(&dcp->connector->hotplug_wq)) {
@@ -345,6 +347,7 @@ void dcp_180hz_retry(struct apple_dcp *dcp)
 		if (gave_up)
 			dcp->rate_proof.retries++;
 		retry = !gave_up;
+		dcp->rate_proof.retry_needed = retry;
 		rate = dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate);
 		lanes = dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes);
 	}

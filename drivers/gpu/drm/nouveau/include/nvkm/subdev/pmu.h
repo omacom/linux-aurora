@@ -39,6 +39,11 @@ int nvkm_pmu_send(struct nvkm_pmu *, u32 reply[2], u32 process,
 		  u32 message, u32 data0, u32 data1);
 void nvkm_pmu_pgob(struct nvkm_pmu *, bool enable);
 bool nvkm_pmu_fan_controlled(struct nvkm_device *);
+bool nvkm_pmu_has_ls_fw(struct nvkm_pmu *pmu);
+bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu);
+int nvkm_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
+int nvkm_pmu_write_cbc_base(struct nvkm_pmu *pmu, u32 cbc_base);
+int nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw);
 
 int gt215_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
 int gf100_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);

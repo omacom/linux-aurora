@@ -104,7 +104,13 @@ static struct cft_ctx *cft_setup(struct kunit *test,
 		hrtimer_cancel(&prev->priv->verify_timer);
 		ctx->priv->cpu_dev = prev->priv->cpu_dev;
 	} else {
-		ctx->priv->cpu_dev = kunit_device_register(test, "apple-cpufreq-test");
+		static atomic_t device_id = ATOMIC_INIT(0);
+		char name[32];
+
+		/* The previous driver's kobject may still be awaiting release. */
+		snprintf(name, sizeof(name), "apple-cpufreq-test-%u",
+			 atomic_inc_return(&device_id));
+		ctx->priv->cpu_dev = kunit_device_register(test, name);
 	}
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->priv->cpu_dev);
 	cft_priv_init(ctx->priv, ctx->regs, info, pstate);
@@ -1461,6 +1467,72 @@ static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
 }
 
 /*
+ * PS1 starts at 1 on both clusters. A thermal cap arriving while DVFS is
+ * busy must replay the lowest real OPP and remember the original request.
+ */
+static void cft_test_t6031_busy_cap(struct kunit *test)
+{
+	struct cpufreq_frequency_table tables[][4] = {
+		{
+			{ .driver_data = 1, .frequency = 1020000 },
+			{ .driver_data = 2, .frequency = 1320000 },
+			{ .driver_data = 6, .frequency = 2568000 },
+			{ .frequency = CPUFREQ_TABLE_END },
+		}, {
+			{ .driver_data = 2, .frequency = 1092000 },
+			{ .driver_data = 3, .frequency = 1356000 },
+			{ .driver_data = 21, .frequency = 4056000 },
+			{ .frequency = CPUFREQ_TABLE_END },
+		},
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		struct cft_ctx *ctx = cft_setup(test, &soc_t6031_info, 1);
+		struct cpufreq_frequency_table *low = &tables[i][0];
+		struct cpufreq_frequency_table *high = &tables[i][2];
+		struct apple_cpu_priv *priv = ctx->priv;
+		unsigned int freq;
+		int moved;
+
+		memcpy(ctx->table, tables[i], sizeof(tables[i]));
+		ctx->policy->min = low->frequency;
+		ctx->policy->max = high->frequency;
+		ctx->policy->cur = apple_soc_cpufreq_pstate_freq(ctx->policy, 1);
+		KUNIT_ASSERT_EQ(test, ctx->policy->cur, low->frequency);
+
+		cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+		KUNIT_ASSERT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
+		KUNIT_EXPECT_EQ(test, freq, high->frequency);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, high->driver_data);
+		KUNIT_ASSERT_TRUE(test, cft_lazy_cap(ctx, low->driver_data, low->frequency,
+						     &moved));
+		KUNIT_EXPECT_EQ(test, moved, low->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, low->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->asked_pstate, high->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->expected_pstate, 1U);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
+
+		/* Only Everest needs a write to move from the alias to level 2. */
+		cft_set_cmd(ctx->regs, 1);
+		KUNIT_EXPECT_EQ(test, cft_verify(ctx), low->driver_data != 1);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+		KUNIT_EXPECT_EQ(test, priv->expected_pstate, low->driver_data);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs),
+				low->driver_data == 1 ? 1ULL : APPLE_DVFS_CMD_SET | 2);
+		KUNIT_EXPECT_EQ(test, ctx->policy->cur, low->frequency);
+
+		KUNIT_ASSERT_TRUE(test, cft_lazy_cap(ctx, high->driver_data, high->frequency,
+						     &moved));
+		KUNIT_EXPECT_EQ(test, moved, high->driver_data);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | high->driver_data);
+		KUNIT_EXPECT_EQ(test, ctx->policy->cur, high->frequency);
+		KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+		KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+	}
+}
+
+/*
  * T6031 Everest's OPP table starts at P-state 2 because hardware P-state 1 is
  * a dummy clone of P-state 2, while Sawtooth has OPP 1 directly. Inheriting
  * PS1 = 1 at init must preserve the policy on Everest while unknown states and
@@ -2703,6 +2775,7 @@ static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_clamp_fast_path_equivalence),
 	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t6031_inherited_pstate_alias),
+	KUNIT_CASE(cft_test_t6031_busy_cap),
 	KUNIT_CASE(cft_test_t8132_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t8142_lazy_fast_switch),
 	KUNIT_CASE_PARAM(cft_test_layout, cft_layout_gen_params),

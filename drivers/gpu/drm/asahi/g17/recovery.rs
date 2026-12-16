@@ -186,6 +186,10 @@ pub(super) trait Queues {
     /// (`Context::restarted_since_kill`). Without this, a kill finished just before a restart
     /// that the host had not observed yet would wait for a restart that may never come.
     fn note_kill_sightings(&self, _generation: u64) {}
+    /// Read while firmware is halted, after the recovery table: render pairs none of whose QIDs
+    /// the table lists (`listed`) were not in flight. A group's half-written pass record they
+    /// left is no running render for later attribution (`Pair::note_unlisted_restart`).
+    fn note_unlisted_renders(&self, _listed: u128) {}
     /// Logs the MMU fault banks while the firmware is halted and returns the UAT slots
     /// (context IDs) of the faulting accesses as a mask; 0 without a decodable user fault.
     fn report_mmu_fault(&self) -> u64 { 0 }
@@ -394,6 +398,10 @@ pub(super) fn service<H: Host>(
     // marked before firmware resumes and never reports success.
     let entries = read_entries(host, request.blamed);
     host.note_kill_sightings(host.recovery().accepted.wrapping_sub(1));
+    // The M5 table only classifies (`read_entries`).
+    if !host.is_m5() {
+        host.note_unlisted_renders(entries.queues);
+    }
     host.transition(3, 0)?;
     // The records are copied: log them once the firmware runs again.
     pr_warn!("G17: recovery gen {} table: {} records [{}]\n", request.generation, entries.listed, entries.shown);

@@ -142,6 +142,7 @@ MODULE_PARM_DESC(s2idle_stop,
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
+ * @usb3_host_pipe_reset: The USB3 PIPE is reset after a host's routing left until xHCI has reset
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
  * @sleep_cio_wait: Wait for the Type-C controller to set CIO back up after sleep (-ENOLINK)
@@ -153,6 +154,7 @@ struct dwc3_apple_hw {
 	bool usb3_setup_strict;
 	bool usb3_no_u3;
 	bool usb3_pipe_reset;
+	bool usb3_host_pipe_reset;
 	bool ss_port;
 	bool shutdown_exit;
 	bool sleep_cio_wait;
@@ -1155,7 +1157,10 @@ restore_usb2_mode:
 
 /*
  * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected).
+ * moved, as the tested bring-up does (USB2 is not affected). A T8103 core whose xhci_reset()
+ * ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed afterwards
+ * either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and every partner
+ * falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -1230,7 +1235,8 @@ static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (host && appledwc->usb3_phy && appledwc->hw->usb3_pipe_reset) {
+	} else if (host && appledwc->usb3_phy &&
+		   (appledwc->hw->usb3_pipe_reset || appledwc->hw->usb3_host_pipe_reset)) {
 		/* A device role leaves the PIPE parked: nothing moved, nothing to reset. */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
@@ -1396,7 +1402,9 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 			goto core_exit;
 		}
 		break;
-	case DWC3_APPLE_DEVICE:
+	case DWC3_APPLE_DEVICE: {
+		struct dwc3 *dwc = &appledwc->dwc;
+
 		/*
 		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
 		 * device mode: after a brief idle on an LPM-capable host root
@@ -1405,13 +1413,27 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 * gadget LPM so the device does not advertise LPM in its BOS
 		 * descriptor or set DCFG.LPMCap.
 		 */
-		appledwc->dwc.usb2_gadget_lpm_disable = true;
-		ret = dwc3_gadget_init(&appledwc->dwc);
+		dwc->usb2_gadget_lpm_disable = true;
+		/*
+		 * DWC_usb31 1.90a so09 (T6000) deadlocks its device list
+		 * processor (GDBGLSP[0]=0x20000000, DSTS.COREIDLE=0) on
+		 * STARTTRANSFER to any periodic (Interrupt) endpoint in USB2
+		 * mode, wedging ep0 (host SET_CONFIGURATION -110, teardown
+		 * "wait for SETUP phase timed out"). Later so10 steppings
+		 * (T8112, T8122) do not hit this. On USB 2.0 (FS/HS),
+		 * interrupt and bulk transactions are wire-identical and the
+		 * host drives the polling interval, so program Interrupt
+		 * endpoints as Bulk in DEPCFG on so09.
+		 */
+		dwc->int_ep_as_bulk_quirk =
+			DWC3_VER_TYPE_IS_WITHIN(DWC31, 190A, SO09, SO09);
+		ret = dwc3_gadget_init(dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
 			goto core_exit;
 		}
 		break;
+	}
 	default:
 		/* Unreachable unless there's a bug in this driver */
 		WARN_ON_ONCE(1);
@@ -3049,7 +3071,9 @@ static void dwc3_apple_shutdown(struct platform_device *pdev)
 			"Shutdown retains incomplete PHY/reset ownership: %d\n", ret);
 }
 
-static const struct dwc3_apple_hw dwc3_apple_t8103_hw = { };
+static const struct dwc3_apple_hw dwc3_apple_t8103_hw = {
+	.usb3_host_pipe_reset = true,
+};
 
 static const struct dwc3_apple_hw dwc3_apple_t8132_hw = {
 	.host_first = true,

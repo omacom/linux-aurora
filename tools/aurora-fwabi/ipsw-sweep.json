@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "14d22c57",
+ "driver_ref": "70e3fa2b",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1089,6 +1089,7 @@
   "ABI_ALLOCATION_SIZES_26A428",
   "ABI_ALLOCATION_SIZES_26A428_M5",
   "ABI_ALLOCATION_SIZES_26B123",
+  "ABI_ALLOCATION_SIZES_26B123_G17P",
   "ABI_ALLOCATION_SIZES_26B123_M5",
   "COMMON26B123_INITDATA_VERSION_WORD",
   "COMMON26_INITDATA_VERSION_WORD",
@@ -1138,6 +1139,14 @@
    "name": "ane_t6050_code_26b8125",
    "value": "8d552dcd27c4f539e89a285c5af893849ab8ae2e3efffed0aba8944e44e431a8",
    "verdict": "MATCH"
+  },
+  {
+   "builds": [],
+   "file": "drivers/accel/ane/ane_fw_platform.c",
+   "kind": "ane-pin",
+   "name": "ane_t6050_text_pin_26c5035",
+   "value": "d166db76147c79da72934851f0d46a32064fbebab99cd135286eca4866a2fbaf",
+   "verdict": "LOADED-NOSHAPE"
   },
   {
    "builds": [],
@@ -1229,6 +1238,17 @@
    "file": "drivers/media/platform/apple/ave/ave.h",
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6000_26B123",
+   "value": "0x3a8e1457",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6001_26B123",
    "value": "0x24812842",
    "verdict": "MATCH"
   },
@@ -1240,6 +1260,26 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6001_6070",
    "value": "0x65d16c38",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_6070",
+   "value": "0x346cd097",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6021_6070",
+   "value": "0x0d56db87",
    "verdict": "MATCH"
   },
   {
@@ -2008,18 +2048,6 @@
   },
   {
    "builds": [
-    "23H124",
-    "23J220",
-    "23J30"
-   ],
-   "file": "drivers/soc/apple/display-gate.c",
-   "kind": "uuid",
-   "name": "gate_t6031_pmp_uuid",
-   "value": "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
-   "verdict": "MATCH"
-  },
-  {
-   "builds": [
     "23J220",
     "23J30"
    ],
@@ -2031,13 +2059,25 @@
   },
   {
    "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/soc/apple/display-gate.c",
+   "kind": "uuid",
+   "name": "gate_t6030_pmp_uuid_27_2",
+   "value": "5D66805B-E4AD-335E-BDC3-26828C682AAC",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23H124",
     "23J220",
     "23J30"
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "gate_t8122_pmp_uuid",
-   "value": "3B18C886-4C70-349B-B1C4-70F35DE2C5CD",
+   "name": "gate_t6031_pmp_uuid",
+   "value": "07FF4C5B-CB2E-3DE6-95FF-3B107D19B7AB",
    "verdict": "MATCH"
   },
   {
@@ -2053,13 +2093,13 @@
   },
   {
    "builds": [
-    "26B123",
-    "26B131"
+    "23J220",
+    "23J30"
    ],
    "file": "drivers/soc/apple/display-gate.c",
    "kind": "uuid",
-   "name": "gate_t6030_pmp_uuid_27_2",
-   "value": "5D66805B-E4AD-335E-BDC3-26828C682AAC",
+   "name": "gate_t8122_pmp_uuid",
+   "value": "3B18C886-4C70-349B-B1C4-70F35DE2C5CD",
    "verdict": "MATCH"
   },
   {
@@ -2172,6 +2212,16 @@
    "name": "APPLE_T8132_DCP_26B131_UUID",
    "value": "11B730B3-14E7-3271-BCE4-286253FEA170",
    "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)",
+   "value": "c30b060100ad4336f8e17fcff8545bbb6f8eaaa00c7f4780ab79784942ba3f88",
+   "verdict": "LOADED"
   }
  ],
  "kind": "ipsw-sweep",
@@ -5647,7 +5697,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261210-neo272-merge2",
+ "run": "r20261212-pr5676",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",

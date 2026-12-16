@@ -13,6 +13,18 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
+      - '.github/workflows/dt-checks.yml'
+  pull_request_target:
+    branches: [main]
+    paths:
+      - 'arch/arm64/boot/dts/apple/**'
+      - 'Documentation/devicetree/bindings/**'
+      - 'include/dt-bindings/**'
+      - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   push:
     branches: [main]
@@ -21,6 +33,8 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   workflow_dispatch:
 
@@ -28,7 +42,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: dt-checks-${{ github.event_name }}-${{ github.ref }}
+  # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
+  group: dt-checks-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -36,14 +51,24 @@ env:
 
 jobs:
   dt-checks:
-    runs-on: ${{ github.repository == 'aurora-silicon/linux' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
           persist-credentials: false
           fetch-depth: 0
           filter: tree:0
+
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
 
       - uses: actions/setup-python@v5
         with:
@@ -75,7 +100,7 @@ jobs:
       - name: CHECK_DTBS and dt_binding_check, base vs head
         id: dt
         env:
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ github.event_name == 'pull_request_target' && 'pull_request' || github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
           head=$(git rev-parse HEAD)
@@ -85,6 +110,37 @@ jobs:
           if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=$(git rev-parse HEAD~1); fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
           scripts/dtc/apple-dt-check.sh "$base" "$head" "$RUNNER_TEMP/dt"
+
+      - name: Check the firmware layouts and compose Stage 2 for every M2 board
+        run: |
+          for check in gpu-g14-{commands,objects,queues,records,values} gpu-regslot sleep-adt sleep-dt; do
+            python3 -I "tools/aurora-fwabi/$check-check.py"
+          done
+
+          # Pin both boot packages and the production composer. Extract only
+          # the two raw inputs and never execute code from a package.
+          inputs="$RUNNER_TEMP/dt/stage2"
+          mkdir -p "$inputs"
+          (
+            cd "$inputs"
+            repo=https://github.com/aurora-silicon/alarm-aurora/releases/download/testing-20261211.3
+            aura=aura-1.0.0b20-4-aarch64.pkg.tar.xz
+            uboot=uboot-aurora-2026.07.aurora15-2-aarch64.pkg.tar.xz
+            rev=4b565ff8bf5de2a3e8f3b14f7c05fdf9315c75f7
+            for url in "$repo/$aura" "$repo/$uboot" \
+              "https://raw.githubusercontent.com/aurora-silicon/aura/$rev/tools/compose_stage2.py"; do
+              curl --fail --silent --show-error --location --retry 3 --max-time 45 -O "$url"
+            done
+            echo "0fa161a474adac9c7f2d12922a5164e7dae5f94442e199d12b5a7d308c382e86  $aura" | sha256sum -c -
+            echo "c618ad60d301164a5d6a17ca925e6b16b32804c99cfb73e448aef2c4ad3a5be8  $uboot" | sha256sum -c -
+            echo "0694e117440ba83d0b6abe4315a2aa9b4c5d0e1877088ccfa9bdf0e0c5dc0220  compose_stage2.py" | sha256sum -c -
+            tar -xOf "$aura" usr/lib/aurora-boot/aura.bin > aura.bin
+            tar -xOf "$uboot" usr/lib/aurora-boot/u-boot-nodtb.bin > u-boot-nodtb.bin
+          )
+          python3 -I scripts/dtc/apple-stage2-check.py \
+            --dtb-dir "$RUNNER_TEMP/dt/out-head/arch/arm64/boot/dts/apple" \
+            --composer "$inputs/compose_stage2.py" --aura "$inputs/aura.bin" \
+            --uboot "$inputs/u-boot-nodtb.bin" --commit "$(git rev-parse HEAD)"
 
       - name: ADT coverage, base vs head
         if: ${{ !cancelled() && steps.dt.outputs.base != '' }}

@@ -30,6 +30,8 @@ select:
           - apple,t8112-dpin
           - apple,t8122-dpin
           - apple,t8132-dpin
+          - apple,t8142-dpin
+          - apple,t8152-dpin
   required:
     - compatible
 
@@ -43,6 +45,8 @@ allOf:
           contains:
             enum:
               - apple,t8132-dpin
+              - apple,t8142-dpin
+              - apple,t8152-dpin
       required:
         - compatible
     then:
@@ -51,6 +55,8 @@ allOf:
           items:
             - enum:
                 - apple,t8132-dpin
+                - apple,t8142-dpin
+                - apple,t8152-dpin
             - const: apple,dpin
 
         reg:

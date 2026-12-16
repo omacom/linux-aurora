@@ -1144,6 +1144,71 @@ int main(void)
 	assert(err_count == 0);
 	check_refs_zero();
 
+	/* 22. Hybrid dcpext0 (fixed dp-phy + typec-routes) enables both when Type-C driver is on. */
+	init_fixture(&f);
+	set_v27_2(&f.dcpext1);
+	f.disp0_dart.available = true;
+	{
+		struct device_node h_route = {
+			.path = "/soc/dcp@999e00000/typec-routes/route@0",
+			.available = false,
+		};
+		struct device_node h_routes = {
+			.path = "/soc/dcp@999e00000/typec-routes",
+			.available = true,
+			.children = { &h_route },
+			.child_count = 1,
+		};
+
+		register_node(&h_route);
+		register_node(&h_routes);
+		f.dcpext0.typec_routes_child = &h_routes;
+		gate_t8132_run();
+		expect_fixed_chain(&f, true);
+		expect_typec_chain(&f, true);
+		assert(h_route.available);
+		assert(f.display.available);
+		assert(f.display.iommu_count == 2);
+		assert(err_count == 0);
+		check_refs_zero();
+		cleanup_applied();
+	}
+
+	/* 23. Hybrid dcpext0 without Type-C driver keeps dp-phy on and leaves Type-C routes off. */
+	init_fixture(&f);
+	set_v27_2(&f.dcpext1);
+	f.disp0_dart.available = true;
+	{
+		struct device_node h_route = {
+			.path = "/soc/dcp@999e00000/typec-routes/route@0",
+			.available = false,
+		};
+		struct device_node h_routes = {
+			.path = "/soc/dcp@999e00000/typec-routes",
+			.available = true,
+			.children = { &h_route },
+			.child_count = 1,
+		};
+		struct of_changeset *cs = gate_cs_alloc();
+
+		assert(cs);
+		register_node(&h_route);
+		register_node(&h_routes);
+		f.dcpext0.typec_routes_child = &h_routes;
+		assert(gate_t8132_prepare(cs, &f.display, &f.main_dcp, false, true, false) == 0);
+		assert(!list_empty(&cs->entries));
+		assert(of_changeset_apply(cs) == 0);
+		expect_fixed_chain(&f, true);
+		expect_typec_chain(&f, false);
+		assert(!h_route.available);
+		assert(f.display.available);
+		assert(f.display.iommu_count == 1);
+		assert(f.display.iommus[0] == &f.disp_dart);
+		assert(err_count == 0);
+		check_refs_zero();
+		cleanup_applied();
+	}
+
 	cleanup_applied();
 	puts("PASS T8132 external display gate: fixed-DP and Type-C chains, scanout iommus, fail-closed controls");
 	puts("PASS T8132 display gate: legacy Air path, nomodeset, and headless boot-framebuffer fallback");

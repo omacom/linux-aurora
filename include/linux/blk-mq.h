@@ -708,7 +708,13 @@ enum {
 	 */
 	BLK_MQ_F_NO_SCHED_BY_DEFAULT	= 1 << 6,
 
-	BLK_MQ_F_MAX = 1 << 7,
+	/*
+	 * The HCTX_TYPE_POLL hardware context shares a completion queue with
+	 * default-queue I/O, so polling it can reap non-REQ_POLLED requests.
+	 */
+	BLK_MQ_F_SHARED_POLL_CQ		= 1 << 7,
+
+	BLK_MQ_F_MAX = 1 << 8,
 };
 
 #define BLK_MQ_MAX_DEPTH	(10240)

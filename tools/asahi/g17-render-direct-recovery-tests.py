@@ -77,7 +77,8 @@ def build_harness(mutation=None):
     # and that render_direct() returns the pair and drops lease before queueing events.
     shared_contract = (
         'notify(render_doorbell_message(m5, priority))' in render_src
-        and 'self.port.notify(super::render_doorbell_message(m5, priority))' in direct_src
+        and 'let message = super::render_doorbell_message(m5, priority);' in direct_src
+        and 'self.port.notify(message)' in direct_src
         and direct_src.count('J813_FORMS') == 0
     )
     order_tokens = [

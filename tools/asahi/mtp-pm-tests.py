@@ -69,7 +69,7 @@ enum magicmouse_click_level {
 };
 struct effect_job { int effect_type, lock; struct work_struct work;
     struct hid_device *taptic_hdev; enum magicmouse_click_level level;
-    u8 strength, softness; };
+    u8 strength, softness; bool use_fw; };
 struct ff_effect { int id; struct { struct { u16 hid_usage, intensity; } haptic; } u; };
 struct magicmouse_force_sample { u32 max_pressure, second_pressure; u8 active_fingers; };
 struct magicmouse_force_state { u32 filt_max, filt_top2; bool button_down, deep_down, collective; };
@@ -182,11 +182,12 @@ static void magicmouse_haptic_waveform(struct magicmouse_sc *m, struct hid_devic
     assert(!transport->suspended);
     *strength = *softness = 100;
 }
-static void magicmouse_haptic_waveform_level(struct magicmouse_sc *m, struct hid_device *a,
+static bool magicmouse_haptic_waveform_level(struct magicmouse_sc *m, struct hid_device *a,
                                              u16 usage, enum magicmouse_click_level level,
                                              u8 *strength, u8 *softness) {
     (void)level;
     magicmouse_haptic_waveform(m, a, usage, strength, softness);
+    return true;
 }
 '''
 # Older sources used by --old-mouse predate the firmware waveform helper.
@@ -324,7 +325,7 @@ def main():
             'magicmouse_haptic_suspend', 'magicmouse_haptic_resume', 'magicmouse_switch_mode',
             'apple_upload_effects', 'apple_taptic_playback', 'apple_taptic_erase')) + '\n'
         waveform = (WAVEFORM if ('static void magicmouse_haptic_waveform(' in mouse or
-                                 'static void magicmouse_haptic_waveform_level(' in mouse)
+                                 'magicmouse_haptic_waveform_level(' in mouse)
                     else LEGACY_WAVEFORM)
         if 'magicmouse_mtp_reset_palms(' in mouse:
             palm_assert = '#define ASSERT_PALM_RESET() assert(palm_resets >= 2)\n'

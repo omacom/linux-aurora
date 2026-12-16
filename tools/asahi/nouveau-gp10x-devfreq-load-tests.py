@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host tests for the GP10x devfreq fence-outstanding load accounting."""
+"""Host tests for the GP10x devfreq load accounting and OPP selection."""
 
 import argparse
 from pathlib import Path
@@ -22,6 +22,9 @@ def extract_func(path, signature):
 
 
 MUTATIONS = {
+    "merge-peak": ("!exact && diff <= opp / 50", "diff <= opp / 50"),
+    "first-match": ("if (diff < best_diff)", "if (best_diff == ULONG_MAX)"),
+    "snap-outlier": ("diff <= opp / 50 ? opp : hz", "diff <= opp ? opp : hz"),
     "no-nesting": ("\t\tif (!clk->busy_count++)\n\t\t\tclk->busy_since = now;",
                    "\t\tclk->busy_count = 1;\n\t\tclk->busy_since = now;"),
     "drop-open-interval": ("\tif (clk->busy_count) {\n\t\tns += ktime_to_ns(ktime_sub(now, clk->busy_since));\n\t\tclk->busy_since = now;\n\t}",
@@ -36,11 +39,23 @@ MUTATIONS = {
 
 HARNESS_HEAD = r"""
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
+typedef uint32_t u32;
 typedef uint64_t u64;
+#define GP100_DEVFREQ_MAX_OPPS 4
+struct gp100_devfreq {
+	unsigned int nr_opps;
+	unsigned long opp_hz[GP100_DEVFREQ_MAX_OPPS];
+};
+struct device;
+static int dev_pm_opp_add(struct device *dev, unsigned long hz, unsigned long uv)
+{
+	return 0;
+}
 typedef int64_t s64;
 typedef s64 ktime_t;
 
@@ -69,9 +84,28 @@ static struct gp100_clk the_clk;
 HARNESS_TESTS = r"""
 static void at(s64 ns) { fake_now = ns; }
 
+static void test_opps(void)
+{
+	struct gp100_devfreq df = {};
+	const u32 peak = 3492000, sustained = 3442000;
+
+	gp100_devfreq_add_opp_khz(&df, NULL, sustained, peak, true);
+	gp100_devfreq_add_opp_khz(&df, NULL, peak, peak, true);
+	assert(df.nr_opps == 2);
+	gp100_devfreq_add_opp_khz(&df, NULL, peak, peak, true);
+	gp100_devfreq_add_opp_khz(&df, NULL, peak + 1, peak, true);
+	gp100_devfreq_add_opp_khz(&df, NULL, peak - 1, peak, false);
+	assert(df.nr_opps == 2);
+	assert(gp100_devfreq_snap_opp(&df, 1745000000UL) == peak * 500UL);
+	assert(gp100_devfreq_snap_opp(&df, 1722000000UL) == sustained * 500UL);
+	assert(gp100_devfreq_snap_opp(&df, 1600000000UL) == 1600000000UL);
+}
+
 int main(void)
 {
 	struct nvkm_clk *b = &the_clk.base;
+
+	test_opps();
 
 	/* Idle: nothing outstanding, no load. */
 	at(1000);
@@ -126,7 +160,11 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
 
     clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
+    df_c = clk_c.with_name("gp100_devfreq.c")
     funcs = "\n".join([
+        extract_func(df_c, "gp100_devfreq_account_opp("),
+        extract_func(df_c, "gp100_devfreq_snap_opp("),
+        extract_func(df_c, "gp100_devfreq_add_opp_khz("),
         extract_func(clk_c, "gp100_clk_busy(struct nvkm_clk *base, bool busy)\n"),
         extract_func(clk_c, "gp100_clk_take_busy_ns(struct nvkm_clk *base)\n"),
     ])

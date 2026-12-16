@@ -519,7 +519,16 @@ static struct task_struct glue_task, other_task, *current_task = &glue_task, *lo
 #define lockdep_assert_held(x) assert(lock_owner == current)
 struct device { const char *of_node; bool registered, bound; };
 struct platform_device { struct device dev; };
-struct dwc3 { int dr_mode, current_dr_role; bool dis_u3_susphy_quirk, usb2_gadget_lpm_disable;
+#define DWC31_IP 0x3331
+#define DWC31_REVISION_190A 0x3139302aU
+#define DWC31_VERSIONTYPE_SO09 0x736f3039U
+#define DWC3_IP_IS(_ip) ((dwc)->ip == _ip##_IP)
+#define DWC3_VER_IS(_ip, _ver) (DWC3_IP_IS(_ip) && (dwc)->revision == _ip##_REVISION_##_ver)
+#define DWC3_VER_TYPE_IS_WITHIN(_ip, _ver, _from, _to) \
+    (DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
+     (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
+struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_type;
+    bool dis_u3_susphy_quirk, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
     struct platform_device *xhci;
     enum usb_device_speed maximum_speed; };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple { struct dwc3 dwc; struct device *dev;
@@ -787,6 +796,18 @@ int main(void)
     reset(&a, "apple,t8103-dwc3", -ETIMEDOUT);
     assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==4 && syscore==++cores);
     assert(a.dwc.maximum_speed==USB_SPEED_SUPER && !a.dwc.dis_u3_susphy_quirk);
+    assert(!a.dwc.int_ep_as_bulk_quirk);
+
+    /* DWC_usb31 1.90a so09 enables int_ep_as_bulk_quirk; so10 clears it. */
+    reset(&a, "apple,t8103-dwc3", 0);
+    a.dwc.ip = DWC31_IP; a.dwc.revision = DWC31_REVISION_190A;
+    a.dwc.version_type = DWC31_VERSIONTYPE_SO09;
+    assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==5 && syscore==++cores);
+    assert(a.dwc.int_ep_as_bulk_quirk);
+    reset(&a, "apple,t8103-dwc3", 0);
+    a.dwc.version_type = 0x736f3130U; /* so10 */
+    assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==6 && syscore==++cores);
+    assert(!a.dwc.int_ep_as_bulk_quirk);
     puts("ok 7 - USB3 host routed after HCRST and high-speed gadget fallback preserves host speed");
     return 0;
 }
@@ -1090,7 +1111,8 @@ struct phy { unsigned type; };
 struct dwc3 {
     struct device *dev;unsigned num_usb3_ports,num_usb2_ports;
     struct phy *usb3_generic_phy[1],*usb2_generic_phy[1];void *usb3_phy,*usb2_phy;
-    const void *glue_ops;bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable;
+    const void *glue_ops; unsigned int ip, revision, version_type;
+    bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;

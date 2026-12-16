@@ -105,6 +105,7 @@ struct apple_epic_service {
 struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;int compact_orphan_wq;unsigned int *late_reply_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown,j516s_panel_service;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
+    bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
     void *desktop;
     bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
@@ -333,6 +334,16 @@ static void repeated_announcements(void)
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
     assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
+    /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
+    assert(!prepare(1,0,name,"DCPDP2XService"));
+    d.dptx_tunnel=true;
+    struct apple_epic_service *tunnel=prepare(1,0,name,"DCPDP2XService");
+    assert(tunnel);afk_service_discard(tunnel);
+    tunnel=prepare(5,0,name,"DCPDP2XService");
+    assert(tunnel);afk_service_discard(tunnel);
+    assert(!prepare(5,5,name,"DCPDP2XService"));
+    assert(!prepare(0,0,name,"DCPDP2XService"));
+    d.dptx_tunnel=false;
     assert(!prepare(13,13,name,NULL));
     open_error=-EIO;announce(13,name,native_class,13);assert(opens==++before && !d.dcpavserv.service);open_error=0;
     for(unsigned int window=0;window<5;window++) {
@@ -732,6 +743,7 @@ struct apple_connector { void *dcp; struct { int registration_state; } base; boo
 struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; bool wire_v2; };
 struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int users; bool enabled,torndown; struct { u64 generation,epoch; } admission; void *cookie; unsigned int channel; };
 struct apple_dcp {
+    bool dptx_tunnel;
     struct apple_dcp_afkep *dcpavservep, *dptxep, *avep, *systemep, *ibootep, *dptx_controller_ep;
     struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
              u64 opened_epoch, close_gen, terminated_epoch; bool opening, late_notify; } dcpavserv;
@@ -1342,3 +1354,57 @@ int main(void)
     return 0;
 }
 '''
+
+
+def hdmi_extensions(root):
+    """AFKv2 replies with a CTA HDMI Forum extension override and LPCM SAD."""
+    base = root / 'drivers/gpu/drm/apple'
+    codec = (base / 'afkv2-codec.h').read_text()
+    edid = (base / 'epic/dpavserv-edid.h').read_text()
+    unit = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+"""
+    for name in ('u32 afkv2_get32', 'u64 afkv2_get64', 'void afkv2_put32', 'void afkv2_put64'):
+        unit += block(codec, 'static inline ' + name + '(') + '\n'
+    unit += '\n'.join(line for line in edid.splitlines() if not line.startswith('#include'))
+    return unit + r"""
+static void checksum(u8 *block)
+{
+    block[127] = 0;
+    for (int i = 0; i < 127; i++)
+        block[127] -= block[i];
+}
+
+int main(void)
+{
+    u8 reply[DPAV_EDID_HEADER_SIZE + EDID_LEADING_DATA_SIZE + 384] = {};
+    u8 *base = reply + DPAV_EDID_HEADER_SIZE + EDID_LEADING_DATA_SIZE;
+    size_t size = 0;
+
+    afkv2_put64(reply, EDID_BUF_SIZE);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -ENODATA);
+    afkv2_put64(reply + 32, EDID_LEADING_DATA_SIZE + 384);
+    memset(base + 1, 255, 6);
+    base[126] = 1;
+    memcpy(base + 128, (u8[]){2, 3, 7, 0, 0xe2, 0x78, 2}, 7);
+    memcpy(base + 256, (u8[]){2, 3, 8, 0x40, 0x23, 9, 7, 1}, 8);
+    for (int i = 0; i < 3; i++)
+        checksum(base + 128 * i);
+    assert(!dpavserv_edid_size(reply, sizeof(reply), &size) && size == 384);
+    for (size_t i = 0; i < sizeof(reply); i++)
+        assert(dpavserv_edid_size(reply, i, &size) == -EIO);
+    base[261] ^= 1;
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+    base[261] ^= 1;
+    base[126] = 3;
+    checksum(base);
+    assert(dpavserv_edid_size(reply, sizeof(reply), &size) == -EIO);
+    return 0;
+}
+"""

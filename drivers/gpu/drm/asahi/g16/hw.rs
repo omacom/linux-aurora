@@ -146,6 +146,11 @@ pub(crate) enum SleepStop {
 }
 
 impl Config {
+    /// Advertise and admit mesh output only with a qualified workgroup bound.
+    pub(crate) const fn supports_mesh_output(&self) -> bool {
+        self.gpu_generation >= 15 && self.max_mesh_workgroups > 0
+    }
+
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
     }
@@ -1202,6 +1207,14 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
     unmeasured: &[],
 };
 
+impl Config {
+    /// Select one device-wide client map before any persistent PB records are allocated.
+    /// Even a partially fused T6031 uses the same map. Production keeps scratch disabled.
+    pub(crate) const fn wide_render_scs(&self) -> bool {
+        self.supports_render_scs && self.chip_id == 0x6031
+    }
+}
+
 /// User VA range reported as `vm_start..vm_end`: 42 bits with the final two pages excluded.
 pub(crate) const USER_RANGE: Range<u64> = 0x4000..0x3ffffff8000;
 
@@ -1409,7 +1422,27 @@ pub(crate) mod client {
     }
     /// Kernel-placed client objects (PB page lists, `Objects::alloc_dynamic_client`).
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
-    /// SCS pool windows: each holds one SCS-capable UMA pool and, right after it, its freelist
+    // The wide profile gives the first allocator both standard render windows. The
+    // second starts after the last extension pass and leaves 80 MiB for guarded PB
+    // page lists. Compute windows, the PB heap and context-0 aliases never move.
+    pub(crate) const WIDE_RENDER_WINDOW: u64 = 0x20000000;
+    const SECOND_RENDER_POOL: u64 = 0x703b000000;
+    pub(crate) const fn render_scs_pool(k: u64, wide: bool) -> u64 {
+        if wide && k == 1 {
+            SECOND_RENDER_POOL
+        } else {
+            scs_render_pool(k)
+        }
+    }
+    pub(crate) const fn dynamic(wide: bool) -> Range<u64> {
+        if wide {
+            SECOND_RENDER_POOL + WIDE_RENDER_WINDOW..DYNAMIC.end
+        } else {
+            DYNAMIC
+        }
+    }
+
+    /// Standard SCS windows hold a UMA pool immediately followed by its freelist
     /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
     /// window, the SCS render allocators' two follow the PB heap window
     /// ([`SCS_RENDER_POOLS`]).
@@ -1709,7 +1742,7 @@ pub(crate) mod sizes {
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
     // One window per SCS compute unit, between the dynamic range and the CT window, and one per
-    // SCS render allocator, after the PB heap window in the client aperture (the ray-tracing host
+    // standard render allocator after the PB heap window in the aperture (the ray-tracing host
     // test checks they end below the context-0 work range of lower aliases).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
@@ -1719,6 +1752,16 @@ pub(crate) mod sizes {
                 <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
     );
+    const _: () = {
+        use super::client as c;
+        assert!(BASE_PB_SLOTS == 2);
+        assert!(c::pass_base(RENDER_SLOTS as u64) <= c::render_scs_pool(1, true));
+        assert!(c::render_scs_pool(1, true) + c::WIDE_RENDER_WINDOW <= c::dynamic(true).start);
+        assert!(c::dynamic(true).start >= c::DYNAMIC.start);
+        assert!(c::dynamic(true).end - c::dynamic(true).start >= 80 << 20);
+        assert!(c::pb_heap(1) <= c::render_scs_pool(0, true));
+        assert!(c::render_scs_pool(0, true) + c::WIDE_RENDER_WINDOW <= 0x70f1000000);
+    };
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
     pub(crate) const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;
     /// Maximum commands accumulated in a busy-state horizon micro-coalescing batch before

@@ -65,10 +65,12 @@
 
 /* What sets an SoC's cache controller apart. */
 struct apple_mcc_hw {
-	/* T8122, T8132, T6030: the enabled cache is retained until a dirty-data drain qualifies. */
+	/* T8122, T8132, T6030, T6031: the enabled cache is retained until a drain qualifies. */
 	bool retained;
 	/* Retained: the cache planes behind each multicast aperture, 0x40000 apart. */
 	unsigned int amcc_planes;
+	/* Retained: expected +0x1c04 status (masked with 0x3ff0) when a plane is powered on. */
+	u32 slc_status_on;
 	/* A deep sleep also turns the ways off, and the wake puts the boot's way count back. */
 	bool ways_off;
 	/* T8103: no cache control here, only DCS dynamic clock and power gating. */
@@ -80,12 +82,33 @@ struct apple_mcc_hw {
 };
 
 static const struct apple_mcc_hw apple_mcc_t8103_hw = { .dcs_lp = true };
-static const struct apple_mcc_hw apple_mcc_t8122_hw = { .retained = true, .amcc_planes = 2 };
+static const struct apple_mcc_hw apple_mcc_t8122_hw = {
+	.retained = true,
+	.amcc_planes = 2,
+	.slc_status_on = 0x2100,
+};
+
 /* T6030: two AMCCs of three planes each (the ADT's plane-count-per-amcc). */
-static const struct apple_mcc_hw apple_mcc_t6030_hw = { .retained = true, .amcc_planes = 3 };
+static const struct apple_mcc_hw apple_mcc_t6030_hw = {
+	.retained = true,
+	.amcc_planes = 3,
+	.slc_status_on = 0x2100,
+};
+
+/*
+ * T6031: eight AMCCs of four 12-way planes each (48 MiB SLC); +0x1c04 encodes
+ * data and tag ways in bits [13:9] and [8:4] ((12 << 9) | (12 << 4) = 0x18c0).
+ */
+static const struct apple_mcc_hw apple_mcc_t6031_hw = {
+	.retained = true,
+	.amcc_planes = 4,
+	.slc_status_on = 0x18c0,
+};
+
 static const struct apple_mcc_hw apple_mcc_t8132_hw = {
 	.retained = true,
 	.amcc_planes = 2,
+	.slc_status_on = 0x2100,
 	.dcs_pg = true,
 	.s2idle_slc_off = true,
 };
@@ -111,6 +134,7 @@ struct apple_mcc {
 	bool enabled;
 	bool retained;
 	unsigned int amcc_planes;
+	u32 slc_status_on;
 	bool s2idle_slc_off;
 	/*
 	 * T8142 and T6041: a deep sleep also turns the cache's ways off, where no
@@ -251,7 +275,7 @@ static int apple_mcc_enable_t8132(struct apple_mcc *mcc)
 		control = readl(plane + 0x1c00);
 		status = readl(plane + 0x1c04);
 		off &= !control && !status;
-		on &= control == 1 && (status & 0x3ff0) == 0x2100;
+		on &= control == 1 && (status & 0x3ff0) == mcc->slc_status_on;
 	}
 	if (on)
 		return 0;
@@ -265,7 +289,8 @@ static int apple_mcc_enable_t8132(struct apple_mcc *mcc)
 		void __iomem *plane = apple_mcc_retained_plane(mcc, p);
 
 		ret = readl_poll_timeout(plane + 0x1c04, status,
-					 (status & 0x3ff0) == 0x2100, 100, 10000);
+					 (status & 0x3ff0) == mcc->slc_status_on,
+					 100, 10000);
 		if (ret) {
 			/* Not confirmed on: off again, so that no sleep finds it allocating. */
 			apple_mcc_disable_t8132(mcc);
@@ -629,6 +654,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	mcc->boot_dma.lost = apple_mcc_boot_dma_lost;
 	mcc->retained = hw->retained;
 	mcc->amcc_planes = hw->amcc_planes;
+	mcc->slc_status_on = hw->slc_status_on;
 	mcc->s2idle_slc_off = hw->s2idle_slc_off;
 	mcc->ways_off = hw->ways_off;
 	while (platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes)) {
@@ -881,6 +907,7 @@ static const struct of_device_id apple_mcc_of_match[] = {
 	{ .compatible = "apple,t8103-mcc", .data = &apple_mcc_t8103_hw },
 	{ .compatible = "apple,t8122-mcc", .data = &apple_mcc_t8122_hw },
 	{ .compatible = "apple,t6030-mcc", .data = &apple_mcc_t6030_hw },
+	{ .compatible = "apple,t6031-mcc", .data = &apple_mcc_t6031_hw },
 	{ .compatible = "apple,t8132-mcc", .data = &apple_mcc_t8132_hw },
 	{ .compatible = "apple,t8142-mcc", .data = &apple_mcc_ways_off_hw },
 	{ .compatible = "apple,t8152-mcc", .data = &apple_mcc_ways_off_hw },

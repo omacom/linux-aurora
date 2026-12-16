@@ -126,6 +126,8 @@ static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
 static int dcp_external_start_locked(struct apple_dcp *p) { (void)p;return 0; }
+static void dcp_ext_release(struct apple_dcp *p) { (void)p; }
+static int dcp_fabric_pmp_crtc_on(struct apple_dcp *p) { (void)p;return 0; }
 static void dcp_relink_wake(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
@@ -275,13 +277,13 @@ def main():
             execute(args.tree, args.old_source.read_text(), directory, 'old-unready-restore', True,
                     'dpms_calls==0 && warnings==0 && kicks==0')
         if args.negative_controls:
-            guard = '\t\tif (!dcp_backlight_active(dcp))\n\t\t\treturn;\n'
+            guard = '\t\tif (!dcp_backlight_active(dcp))\n\t\t\treturn 0;\n'
             warning = '\t\tif (ret)\n\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
             controls = (
                 ('unready-restore', guard, '', 'dpms_calls==0 && warnings==0 && kicks==0'),
                 ('premature-control', guard, '\t\tdcp->backlight.state.controlled = true;\n' + guard,
                  '!d.backlight.state.ready && !d.backlight.state.controlled'),
-                ('lost-ready-restore', guard, '\t\treturn;\n', 'dpms_calls==1 && kicks==1'),
+                ('lost-ready-restore', guard, '\t\treturn 0;\n', 'dpms_calls==1 && kicks==1'),
                 ('muted-real-error', warning, warning.replace('if (ret)', 'if (false)'),
                  'dpms_calls==1 && warnings==1 && kicks==0'))
             for name, old, new, assertion in controls:

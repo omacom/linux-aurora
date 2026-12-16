@@ -363,6 +363,8 @@ pub(crate) struct Submission {
 
 /// What the per-command checks need.
 pub(crate) struct Context<'a> {
+    /// Render pool geometry selected at device startup.
+    pub(crate) wide_render_scs: bool,
     /// The submitting VM.
     pub(crate) vm: &'a mmu::Vm,
     /// The queue's USC window base.
@@ -371,10 +373,8 @@ pub(crate) struct Context<'a> {
     pub(crate) active_cores: u32,
     /// The queue's reserved render scratch pages per stage (`render_scs_layout`).
     pub(crate) render_scs: [u16; 2],
-    /// Largest tile buffer render commands may use, in bytes (`Config::max_tile_buffer`).
-    pub(crate) max_tile_buffer: u32,
-    /// Whether this chip admits `DRM_ASAHI_RENDER_FEW_PRIMITIVES` (`Config::supports_few_primitives`).
-    pub(crate) supports_few_primitives: bool,
+    /// Chip limits and render capabilities, shared with the structural parser.
+    pub(crate) cfg: &'a hw::Config,
 }
 
 /// A stream whose timestamps and ordinals are resolved ([`ParsedStream::prepare`]), before its
@@ -383,7 +383,6 @@ pub(crate) struct Prepared {
     commands: Commands,
     orders: Orders,
     counts: [u64; 2],
-    gpu_generation: u32,
 }
 
 /// One command of the stream.
@@ -570,18 +569,22 @@ fn check_geometry(
         .validate_capacity(hw::client::TPC_SIZE, hw::client::TILEMAP_SIZE)
 }
 
-fn render_allowed_flags(gpu_generation: u32, supports_few_primitives: bool) -> u32 {
-    let gen_flags = if gpu_generation < 16 {
+fn render_allowed_flags(cfg: &hw::Config) -> u32 {
+    let gen_flags = if cfg.gpu_generation < 16 {
         NO_VERTEX_CLUSTERING
     } else {
         0
     };
-    let few_primitives = if supports_few_primitives {
+    let few_primitives = if cfg.supports_few_primitives {
         FEW_PRIMITIVES
     } else {
         0
     };
-    let mesh_flags = if gpu_generation >= 15 { MESH_OUTPUT } else { 0 };
+    let mesh_flags = if cfg.supports_mesh_output() {
+        MESH_OUTPUT
+    } else {
+        0
+    };
     PROCESS_EMPTY_TILES
         | DBIAS_IS_INT
         | RSRC_SPEC_HI
@@ -615,9 +618,7 @@ fn validate_attachment(attachment: &uapi::drm_asahi_attachment, range: &Range<u6
 fn validate_render_entry(
     entry: &Entry<'_>,
     counts: [u32; 2],
-    num_clusters: u32,
-    gpu_generation: u32,
-    supports_few_primitives: bool,
+    cfg: &hw::Config,
 ) -> Result<(
     uapi::drm_asahi_cmd_render,
     Option<uapi::drm_asahi_render_stage_prefixes>,
@@ -627,7 +628,7 @@ fn validate_render_entry(
     let cmd = &packet;
     // The ray-query stages after the historical prefixes (RENDER_RAY_QUERY, G15+).
     let ray_query = render_ray_query(entry.payload)?;
-    if gpu_generation < 15
+    if cfg.gpu_generation < 15
         && ray_query
             .iter()
             .any(|stage| stage.intersection.enabled() || stage.scratch.enabled())
@@ -643,7 +644,7 @@ fn validate_render_entry(
         }
     }
     check_render_helpers(cmd)?;
-    let allowed = render_allowed_flags(gpu_generation, supports_few_primitives);
+    let allowed = render_allowed_flags(cfg);
     if cmd.flags & !allowed != 0
         || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
         || !(1..=MAX_DIMENSION).contains(&cmd.height_px)
@@ -652,7 +653,7 @@ fn validate_render_entry(
     {
         return Err(EINVAL);
     }
-    check_geometry(cmd, num_clusters, gpu_generation)?;
+    check_geometry(cmd, cfg.num_clusters, cfg.gpu_generation)?;
     // Timestamp copies are reserved for another runtime. No copy
     // feature is advertised, and zero handles do not waive MBZ offsets.
     if cmd
@@ -1240,27 +1241,16 @@ fn check_zls_plane(
 
 /// Per-command render admission. Pushes VM spans into `batch` so a multi-pass SUBMIT flushes
 /// coverage once across all passes.
-fn check_render(
-    batch: &mut SpanBatch,
-    context: &Context<'_>,
-    cmd: &uapi::drm_asahi_cmd_render,
-    vertex: &[uapi::drm_asahi_attachment],
-    fragment: &[uapi::drm_asahi_attachment],
-) -> Result {
-    check_render_for(batch, context, cmd, vertex, fragment, 16)
-}
-
 fn check_render_for(
     batch: &mut SpanBatch,
     context: &Context<'_>,
     cmd: &uapi::drm_asahi_cmd_render,
     vertex: &[uapi::drm_asahi_attachment],
     fragment: &[uapi::drm_asahi_attachment],
-    gpu_generation: u32,
 ) -> Result {
     check_render_helpers(cmd)?;
     let vm = context.vm;
-    let allowed = render_allowed_flags(gpu_generation, context.supports_few_primitives);
+    let allowed = render_allowed_flags(context.cfg);
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -1272,7 +1262,7 @@ fn check_render_for(
         || !matches!(cmd.samples, 1 | 2 | 4)
         || !matches!(cmd.utile_width_px, 16 | 32)
         || !matches!(cmd.utile_height_px, 16 | 32)
-        || tile_buffer > context.max_tile_buffer
+        || tile_buffer > context.cfg.max_tile_buffer
         || cmd.sampler_heap != 0
         || cmd.sampler_count != 0
         || cmd.ppp_ctrl & !0x203 != 0
@@ -1361,7 +1351,7 @@ fn check_intersection(
 /// Per-command render ray-query admission. A render's scratch must fit what its queue
 /// reserved (`render_scs_layout`): the render's UMA pool was sized for that (EINVAL beyond it,
 /// as on the M4 Pro). Returns the SCS-capable pool the render runs on, sized for the
-/// reservation ([`super::rt::pool_seeds`]).
+/// reservation ([`crate::rt_scs::pool_seeds`]).
 fn check_render_ray(
     batch: &mut SpanBatch,
     context: &Context<'_>,
@@ -1374,12 +1364,14 @@ fn check_render_ray(
         return Ok(super::rt::ScsSeeds::NONE);
     }
     let pages = stages.map(|stage| stage.scratch.pages());
-    let needed = super::rt::required_seeds(context.active_cores, &pages)?;
-    let reserved = super::rt::required_seeds(context.active_cores, &context.render_scs)?;
+    let geometry = super::rt::render_geometry(context.wide_render_scs);
+    let needed = crate::rt_scs::required_seeds(&geometry, context.active_cores, &pages)?;
+    let reserved =
+        crate::rt_scs::required_seeds(&geometry, context.active_cores, &context.render_scs)?;
     if needed > reserved {
         return Err(EINVAL);
     }
-    let pool = super::rt::pool_seeds(context.active_cores, context.render_scs)?;
+    let pool = crate::rt_scs::pool_seeds(&geometry, context.active_cores, context.render_scs)?;
     Ok(super::rt::ScsSeeds { needed, pool })
 }
 
@@ -1490,17 +1482,11 @@ pub(crate) struct ParsedStream {
     commands: Commands,
     meta: OrderMetas,
     counts: [u64; 2],
-    gpu_generation: u32,
 }
 
 /// Structurally validates and decodes a command stream in a single pass, before anything is
 /// looked up or device state is consulted.
-pub(crate) fn parse_stream(
-    bytes: &[u8],
-    num_clusters: u32,
-    gpu_generation: u32,
-    supports_few_primitives: bool,
-) -> Result<ParsedStream> {
+pub(crate) fn parse_stream(bytes: &[u8], cfg: &hw::Config) -> Result<ParsedStream> {
     if bytes.is_empty() || bytes.len() > MAX_CMDBUF || bytes.len() % 8 != 0 {
         return Err(EINVAL);
     }
@@ -1542,13 +1528,7 @@ pub(crate) fn parse_stream(
         let next_idx = commands.len();
         match entry.kind {
             CMD_RENDER => {
-                let (packet, prefixes, ray_query) = validate_render_entry(
-                    &entry,
-                    counts,
-                    num_clusters,
-                    gpu_generation,
-                    supports_few_primitives,
-                )?;
+                let (packet, prefixes, ray_query) = validate_render_entry(&entry, counts, cfg)?;
                 counts[RENDER] += 1;
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {
                     return Err(EINVAL);
@@ -1596,7 +1576,7 @@ pub(crate) fn parse_stream(
             }
             CMD_COMPUTE => {
                 let (packet, ray, as_build) =
-                    validate_compute_entry(&entry, &range, gpu_generation)?;
+                    validate_compute_entry(&entry, &range, cfg.gpu_generation)?;
                 counts[COMPUTE] += 1;
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {
                     return Err(EINVAL);
@@ -1642,7 +1622,6 @@ pub(crate) fn parse_stream(
         commands,
         meta,
         counts: [u64::from(counts[RENDER]), u64::from(counts[COMPUTE])],
-        gpu_generation,
     })
 }
 
@@ -1691,7 +1670,6 @@ impl ParsedStream {
             commands: self.commands,
             orders,
             counts: self.counts,
-            gpu_generation: self.gpu_generation,
         })
     }
 }
@@ -1736,7 +1714,6 @@ impl Prepared {
             mut commands,
             orders,
             counts,
-            gpu_generation,
         } = self;
         if commands.is_empty() {
             return Err(EINVAL);
@@ -1755,7 +1732,6 @@ impl Prepared {
                             &render.cmd,
                             &render.vertex_attachments,
                             &render.fragment_attachments,
-                            gpu_generation,
                         )?;
                         render.scs =
                             check_render_ray(&mut scratch.batch, context, &render.ray_query)?;

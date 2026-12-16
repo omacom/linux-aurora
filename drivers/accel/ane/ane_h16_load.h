@@ -37,6 +37,18 @@ struct ane_h16_process_binding {
  */
 int ane_h16_load_plan_create(const struct ane_h16_hwx_snapshot *snapshot,
 			     struct ane_h16_load_plan *plan);
+/*
+ * As ane_h16_load_plan_create() and ane_h16_load_resources_create(), from an
+ * HWX that the caller parsed from the authenticated snapshot it still holds.
+ */
+int ane_h16_load_plan_build(const struct ane_h16_hwx *hwx, struct ane_h16_load_plan *plan);
+int ane_h16_load_resources_build(const struct ane_h16_hwx *hwx,
+				 const struct ane_h16_load_plan *plan,
+				 const struct ane_h16_load_mapping *mappings,
+				 unsigned int mapping_count,
+				 const struct ane_h16_process_binding *bindings,
+				 unsigned int binding_count,
+				 struct ane_h16_resource *resources);
 int ane_h16_load_resources_create(const struct ane_h16_hwx_snapshot *snapshot,
 				  const struct ane_h16_load_mapping *mappings,
 				  unsigned int mapping_count,

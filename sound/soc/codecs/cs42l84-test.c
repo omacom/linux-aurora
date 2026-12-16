@@ -534,6 +534,7 @@ static int cs42l84_test_case_init(struct kunit *test)
 
 	priv->component.dev = dev;
 	priv->component.card = &priv->soc_card;
+	mutex_init(&priv->component.io_mutex);
 	snd_soc_component_init_regmap(&priv->component, regmap);
 	snd_soc_component_set_drvdata(&priv->component, &priv->cs42l84);
 
@@ -1406,6 +1407,8 @@ struct cs42l84_dcid_test_priv {
 	unsigned int done_polls_seen;
 	bool done_never_ready;
 	bool unplug_on_trigger;
+	unsigned int fail_plug_reads;
+	bool fail_confirmation;
 	unsigned int fail_write_reg;
 	bool fail_write_once;
 	bool fail_write_fired;
@@ -1421,6 +1424,11 @@ static int cs42l84_dcid_test_reg_read(void *context, unsigned int reg,
 
 	if (reg >= CS42L84_TEST_NUM_REGS)
 		return -EINVAL;
+
+	if (reg == CS42L84_TSRS_PLUG_STATUS && priv->fail_plug_reads) {
+		priv->fail_plug_reads--;
+		return -EIO;
+	}
 
 	if (reg == CS42L84_TSRS_PLUG_INT_STATUS) {
 		priv->status1_reads++;
@@ -1482,6 +1490,8 @@ static int cs42l84_dcid_test_reg_write(void *context, unsigned int reg,
 					       priv->regs[CS42L84_HS_IF_DCID_CTRL1]);
 		priv->done_polls_seen = 0;
 		priv->trigger_count++;
+		if (priv->fail_confirmation)
+			priv->fail_plug_reads = 1;
 		if (priv->unplug_on_trigger)
 			priv->regs[CS42L84_TSRS_PLUG_STATUS] =
 				CS42L84_RS_UNPLUG | CS42L84_TS_UNPLUG;
@@ -1995,6 +2005,98 @@ static void cs42l84_test_resume_ring_detect_unplugged_reverts(struct kunit *test
 	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK], 0xfc);
 }
 
+static void cs42l84_test_probe_tip(struct cs42l84_dcid_test_priv *priv)
+{
+	guard(mutex)(&priv->cs42l84.irq_lock);
+	cs42l84_setup_plug_detect(&priv->cs42l84);
+	cs42l84_tip_detect_setup(&priv->cs42l84);
+}
+
+/* No plug edge before the machine driver attaches the jack. */
+static void cs42l84_test_probe_tip_plugged(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, 0U);
+}
+
+static void cs42l84_test_probe_tip_unsettled(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	/* A seated ring alone cannot establish a tip-sense plug. */
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_RS_PLUG | CS42L84_RS_UNPLUG;
+	cs42l84_test_probe_tip(priv);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] |= CS42L84_TS_PLUG;
+	cs42l84_test_probe_tip(priv);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_TRANS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_test_probe_tip_removed_during_detection(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->unplug_on_trigger = true;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_GT(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_UNPLUG);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_UNPLUGGED);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_test_probe_tip_transient_errors(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_plug_reads = 1;
+	priv->fail_confirmation = true;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_GT(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->fail_plug_reads, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+}
+
+static void cs42l84_test_probe_tip_read_error_then_irq(struct kunit *test)
+{
+	struct cs42l84_dcid_test_priv *priv = test->priv;
+
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->fail_plug_reads = 2;
+	cs42l84_test_probe_tip(priv);
+
+	KUNIT_EXPECT_EQ(test, priv->fail_plug_reads, 0U);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.tip_state, CS42L84_TRANS);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, 0);
+	KUNIT_EXPECT_EQ(test, priv->trigger_count, 0U);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_TSRS_PLUG_INT_MASK] &
+			CS42L84_TSRS_PLUG_VAL_MASK, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+
+	priv->regs[CS42L84_TSRS_PLUG_INT_STATUS] = CS42L84_TS_PLUG;
+	KUNIT_EXPECT_EQ(test, cs42l84_irq_thread(0, &priv->cs42l84), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.hs_type, SND_JACK_HEADPHONE);
+	KUNIT_EXPECT_EQ(test, priv->cs42l84.dcid.status, CS42L84_DCID_OK);
+}
+
 /*
  * Non-ring_detect (tip-sense) resume paths: plugged clears sleep_reset, runs
  * DCID, and unmasks all plug IRQs; unplug-during-DCID and unplugged revert
@@ -2084,6 +2186,11 @@ static struct kunit_case cs42l84_dcid_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_plugged),
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_debouncing_then_irq),
 	KUNIT_CASE(cs42l84_test_resume_ring_detect_unplugged_reverts),
+	KUNIT_CASE(cs42l84_test_probe_tip_plugged),
+	KUNIT_CASE(cs42l84_test_probe_tip_unsettled),
+	KUNIT_CASE(cs42l84_test_probe_tip_removed_during_detection),
+	KUNIT_CASE(cs42l84_test_probe_tip_transient_errors),
+	KUNIT_CASE(cs42l84_test_probe_tip_read_error_then_irq),
 	KUNIT_CASE(cs42l84_test_resume_tip_sense_paths),
 	{ } /* terminator */
 };

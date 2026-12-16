@@ -17,12 +17,36 @@ use crate::{
     mmu,
 };
 use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::prelude::*;
 
-/// The client's M5 compact window.
+/// The full 4 GiB M5 compact window (`0x10_0000_0000..0x11_0000_0000`).
 pub(crate) const WINDOW: Range<u64> = BlockGeometry::M5_COMPACT;
 /// Its size: 4 GiB.
 pub(crate) const WINDOW_BYTES: u64 = WINDOW.end - WINDOW.start;
+
+// Kernel-owned compact window of the active board, selected at probe (`Board::compact_window`).
+// M5 boards own the entire 4 GiB window; A18 Pro (G17P HAL200) owns +32 MiB..+2 GiB.
+static WINDOW_START: AtomicU64 = AtomicU64::new(WINDOW.start);
+static WINDOW_END: AtomicU64 = AtomicU64::new(WINDOW.end);
+
+/// Selects the active board's compact window before any compact mapping is created.
+pub(crate) fn select_window(board: &crate::g17::fw::m5::initdata::Board) {
+    let range = board.compact_window();
+    WINDOW_START.store(range.start, Ordering::Relaxed);
+    WINDOW_END.store(range.end, Ordering::Relaxed);
+}
+
+/// The active board's kernel-owned compact window.
+pub(crate) fn window() -> Range<u64> {
+    WINDOW_START.load(Ordering::Relaxed)..WINDOW_END.load(Ordering::Relaxed)
+}
+
+/// Size of the active board's kernel-owned compact window, in bytes.
+pub(crate) fn window_bytes() -> u64 {
+    let range = window();
+    range.end.saturating_sub(range.start)
+}
 
 /// The task-stage mesh storage chunk: chunk bases are 64 KiB aligned, and the storage register
 /// counts 64 KiB chunks.
@@ -157,7 +181,7 @@ impl PairObject {
         source: Range<usize>,
         prot: mmu::Prot,
     ) -> Result<mmu::KernelMapping> {
-        let mapping = object.map_range(vm, source, WINDOW, self.align(), prot, self.guard())?;
+        let mapping = object.map_range(vm, source, window(), self.align(), prot, self.guard())?;
         if mapping.iova() % self.align() != 0 {
             return Err(EINVAL);
         }
@@ -173,8 +197,9 @@ impl PairObject {
         at: u64,
         prot: mmu::Prot,
     ) -> Result<mmu::KernelMapping> {
+        let active = window();
         let end = at.checked_add(self.mapped_bytes(source.len())? as u64).ok_or(EOVERFLOW)?;
-        if at < WINDOW.start || end > WINDOW.end {
+        if at < active.start || end > active.end {
             return Err(EINVAL);
         }
         object.map_range(vm, source, at..end, self.align(), prot, self.guard())
@@ -186,7 +211,7 @@ impl PairObject {
         if self.guard() != mmu::UAT_PGSZ {
             return Err(EINVAL);
         }
-        Ok(Placement::In(WINDOW, self.align()))
+        Ok(Placement::In(window(), self.align()))
     }
 
     /// Refuses with ENOSPC, as the mapping would and before any backing is allocated, `count`
@@ -194,10 +219,12 @@ impl PairObject {
     /// room for all of them. The window is shared, so room seen here is no placement promise:
     /// the mapping can still fail, but only after allocating backing that could fit.
     pub(crate) fn check_room(self, vm: &mmu::Vm, bytes: usize, count: usize) -> Result {
-        let (used, largest) = vm.capacity(WINDOW)?;
+        let active = window();
+        let active_bytes = active.end.saturating_sub(active.start);
+        let (used, largest) = vm.capacity(active)?;
         let one = self.mapped_bytes(bytes)?;
         let all = one.checked_mul(count).ok_or(EOVERFLOW)?;
-        if one as u64 > largest || all as u64 > WINDOW_BYTES.saturating_sub(used) {
+        if one as u64 > largest || all as u64 > active_bytes.saturating_sub(used) {
             return Err(ENOSPC);
         }
         Ok(())

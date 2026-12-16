@@ -1357,6 +1357,16 @@ static void avd_hevc_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	buf->bank = 0;
 }
 
+static int avd_hevc_alloc_work_buf(struct avd_dev *avd, struct avd_buf *buf,
+				   size_t size)
+{
+	if (size && buf->cpu && buf->size >= size) {
+		memset(buf->cpu, 0, size);
+		return 0;
+	}
+	return avd_buf_alloc(avd, buf, size);
+}
+
 static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
@@ -1392,52 +1402,52 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 				  tile_info->row_height[i] :
 				  max_row;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.ip_above,
-			    ((max_col * max_cu_width) / 4) * bit_depth);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.ip_above,
+				      ((max_col * max_cu_width) / 4) * bit_depth);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.mv_above_info,
-			    ((max_col * max_cu_width) / 16) * 20);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.mv_above_info,
+				      ((max_col * max_cu_width) / 16) * 20);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above,
-			    DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
-				    (cols - 1) * 256);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above,
+				      DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
+					      (cols - 1) * 256);
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_above_info,
-			    DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
+	ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_above_info,
+				      DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
 	if (ret)
 		return ret;
 
 	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left,
-				    ((max_row * max_cu_width) / 4) * 36 +
-					    144 /* why? */);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left,
+					      ((max_row * max_cu_width) / 4) * 36 +
+						      144 /* why? */);
 		if (ret)
 			return ret;
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.lf_left_info,
-				    ((max_row * max_cu_width) / 4) * 9);
-		if (ret)
-			return ret;
-
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
-				    /* not sure if its cols or rows */
-				    DIV_ROUND_UP(w, 64) * 144 +
-					    (cols - 1) * 128);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.lf_left_info,
+					      ((max_row * max_cu_width) / 4) * 9);
 		if (ret)
 			return ret;
 
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.sw_left,
-				    ((max_row * max_cu_width) / 4) * 216);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      /* not sure if its cols or rows */
+					      DIV_ROUND_UP(w, 64) * 144 +
+						      (cols - 1) * 128);
+		if (ret)
+			return ret;
+
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.sw_left,
+					      ((max_row * max_cu_width) / 4) * 216);
 		if (ret)
 			return ret;
 	} else {
-		ret = avd_buf_alloc(avd, &hevc_ctx->b->bufs.az_above,
-				    DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
+		ret = avd_hevc_alloc_work_buf(avd, &hevc_ctx->b->bufs.az_above,
+					      DIV_ROUND_UP(w + 7, 16) * 4 * bit_depth);
 		if (ret)
 			return ret;
 	}

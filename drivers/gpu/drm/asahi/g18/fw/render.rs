@@ -486,7 +486,23 @@ fn fragment_partials(
     let mut partial_p = *p;
     // G18 helper 8c4c1d0 drops main-pass +8d2/+8d3 flags for a split.
     partial_p.tile_config &= 0x1ffff;
-    partial_p.partial_depth_flags = p.depth_flags;
+    // Partial-store must save an attached depth plane on TVB overflow even
+    // when the render-pass boundary omits the final depth store (e.g.
+    // STORE_OP_DONT_CARE / zls_precise). Keep the main pass's depth load,
+    // format, and compression bits while forcing depth store (bit 19, and
+    // compressed store bit 6 if an aux buffer is attached), mirroring
+    // stencil_flags() for bit 18.
+    partial_p.partial_depth_flags = p.depth_flags
+        | if p.depth_buffer != 0 { 1 << 19 } else { 0 }
+        | if p.depth_buffer != 0 && p.depth_aux_buffer != 0 { 1 << 6 } else { 0 };
+    let mut load_p = *p;
+    // Partial-load runs the final split of a TVB overflow: force depth load
+    // (bit 15, and compressed load bit 2 if an aux buffer is attached) while
+    // retaining the main pass's final depth store decision (bit 19), mirroring
+    // stencil_flags() for bit 14.
+    load_p.partial_depth_flags = p.depth_flags
+        | if p.depth_buffer != 0 { 1 << 15 } else { 0 }
+        | if p.depth_buffer != 0 && p.depth_aux_buffer != 0 { 1 << 2 } else { 0 };
     let mut load_mc = mc;
     // Original G18 partial-load helper reads +790/+798 (main EOT), whereas
     // store/resume read +7b0/+7b8. M5 used the partial pair for all three.
@@ -498,7 +514,7 @@ fn fragment_partials(
     )?;
     programs.resume = partial(&m5_render::build_partial_resume_registers(p, &mc)?, 0xee0)?;
     programs.load = partial(
-        &m5_render::build_partial_load_registers(p, &load_mc)?,
+        &m5_render::build_partial_load_registers(&load_p, &load_mc)?,
         0x1600,
     )?;
     // msaa163: native 4x keeps tile_config bit 16 in the partial-load list

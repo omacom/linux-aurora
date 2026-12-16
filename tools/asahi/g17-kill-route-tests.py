@@ -175,9 +175,9 @@ fn slots_of(pairs: &[(Arc<Context>, u64)], context: &Arc<Context>) -> u64 {
 }
 impl Render {
     fn executed_slots(&self, context: &Arc<Context>) -> u64 { slots_of(&self.executed, context) }
-    fn guilty_slots(&self, context: &Arc<Context>, _generation: u64) -> u64 { slots_of(&self.guilty, context) }
-    fn kill_slots(&self, context: &Arc<Context>, generation: u64) -> u64 {
-        self.executed_slots(context) | self.guilty_slots(context, generation)
+    fn guilty_slots(&self, context: &Arc<Context>) -> u64 { slots_of(&self.guilty, context) }
+    fn kill_slots(&self, context: &Arc<Context>) -> u64 {
+        self.executed_slots(context) | self.guilty_slots(context)
     }
     fn teardown_pools_released(&self, context: &Arc<Context>) -> bool {
         self.pools_released.iter().any(|owner| Arc::ptr_eq(owner, context))
@@ -578,16 +578,16 @@ MUTATIONS = {
     'no-executed-route': [('    if exit_pending && (failed || pools_released || executed) {',
                            '    if exit_pending && (failed || pools_released) {')],
     'no-executed-input': [('            self.kill_releases_render(context),\n', '            false,\n')],
-    'kill-twice': [('!self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0',
-                    '!self.init.is_m5() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0')],
-    'executed-on-m5': [('!self.init.is_m5() && !context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0',
-                        '!context.kill_published() && self.queues.render.kill_slots(context, self.recovery.generation()) != 0')],
+    'kill-twice': [('            && !context.kill_published()\n            && self.queues.render.kill_slots(context) != 0',
+                    '            && self.queues.render.kill_slots(context) != 0')],
+    'executed-on-m5': [('        !self.init.is_m5()\n            && !context.kill_published()',
+                        '        !context.kill_published()')],
     'unsafe-wait': [('waits_as_failed(self.compute_failed(context), self.kill_releases_render(context))',
                      'self.compute_failed(context)')],
     # A guilty pair waits for the retirement delay like an executed one, or is not a candidate.
     'guilty-waits-delay': [('(guilty || (executed && age >= RENDER_KILL_DELAY_NS))',
                             '((guilty || executed) && age >= RENDER_KILL_DELAY_NS)')],
-    'no-guilty-input': [('            self.queues.render.guilty_slots(context, self.recovery.generation()) != 0,\n',
+    'no-guilty-input': [('            self.queues.render.guilty_slots(context) != 0,\n',
                          '            false,\n')],
     'owed-blocks-kill': [('queue.running_commands() && !queue.context()', 'queue.in_flight() && !queue.context()')],
     # A failed release after the latch is logged and skipped: its slot and admission leak.

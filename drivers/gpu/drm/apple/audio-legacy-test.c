@@ -124,6 +124,8 @@ static struct snd_pcm_substream *dcpaud_legacy_setup(struct kunit *test,
 	dcpaud->dev = &pdev->dev;
 	dcpaud->dcp_dev = &pdev->dev;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = true;
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	dcpaud->connected = true;
 	dcpaud->substream = sub;
@@ -423,6 +425,7 @@ static void dcpaud_legacy_unplugged_void_buffer(struct kunit *test)
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	dcpaud->substream = sub;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, dcpaud_legacy_prealloc_free, sub),
@@ -518,6 +521,7 @@ static void dcpaud_legacy_unplugged_hotplug_managed_buffer(struct kunit *test)
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	dcpaud->substream = sub;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	dma->dev = dma_dev;
 	chan->device = dma;
@@ -715,6 +719,7 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 	dcpaud->productattrs = kunit_kzalloc(test, DCPAUD_PRODUCTATTRS_MAXSIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcpaud->productattrs);
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 #endif
@@ -899,6 +904,7 @@ dcpaud_legacy_open_enodev_setup(struct kunit *test, struct dcpaud_legacy_test **
 	dcpaud->connected = true;
 	dcpaud->connection_cookie = 5;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 #endif

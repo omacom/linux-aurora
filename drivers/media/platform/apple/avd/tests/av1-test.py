@@ -32,8 +32,8 @@ pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped;
 header = (AVD / 'avd.h').read_text()
 a = header.index('struct avd_av1_decoded_buffer_info {')
 b = header.index('\n};', a) + 3
-pre = pre.replace('struct avd_decoded_buffer {', header[a:b] + '\nstruct avd_decoded_buffer {')
-pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct avd_av1_decoded_buffer_info av1;')
+pre = pre.replace('struct avd_decoded_buffer {', 'struct avd_av1_cdfs;\n' + header[a:b] + '\nstruct avd_decoded_buffer {')
+pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct avd_av1_cdfs *av1_cdfs; struct avd_buf av1_seg; struct avd_av1_decoded_buffer_info av1;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
 pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl;')
 pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t comp_out, y_out, uv_out, coded_in;')
@@ -68,6 +68,8 @@ pre += r'''
 #define VB2_BUF_STATE_ERROR 1
 enum vb2_buffer_state { STATE_DUMMY };
 #define kzalloc(n,f) calloc(1,n)
+#define kzalloc_obj(p) calloc(1,sizeof(p))
+#define dma_rmb() ((void)0)
 #define kfree free
 static unsigned int avd_qfw_picture_banks(const struct avd_dev *, unsigned int);
 static bool vp_feature=true;
@@ -164,7 +166,9 @@ static void queue_request(struct vb2_v4l2_buffer *src){
  request_hdl.ctrl_refs=&request_ref;src->vb2_buf.req_obj.req=&request_hdl;
 }
 static void flag_table(struct avd_av1_bank *b){
+ struct avd_decoded_buffer *saved_dst=b->dst;
  b->vp_done=true;
+ b->dst=NULL; /* avd_av1_depends() must not dereference bank->dst */
  /* Actual producer timestamp is slot 5, not the immediately prior slot 0. */
  struct v4l2_ctrl_av1_frame f={.frame_type=V4L2_AV1_INTER_FRAME,.primary_ref_frame=2,
   .frame_width_minus_1=1919,.frame_height_minus_1=1087};
@@ -199,6 +203,7 @@ static void flag_table(struct avd_av1_bank *b){
  assert(!avd_av1_depends(&f,b));b->vp_done=false;assert(avd_av1_depends(&f,b));
  f.primary_ref_frame=7;assert(avd_av1_depends(&f,b));
  f.reference_frame_ts[5]++;assert(!avd_av1_depends(&f,b));b->vp_done=true;
+ b->dst=saved_dst;
  puts("PASS: AV1 flag table (primary, consumer/producer CDF flags, segmentation enabled/update_map, every refresh mask), actual slot and MV dependencies");
 }
 int main(int argc,char **argv){
@@ -261,11 +266,10 @@ int main(int argc,char **argv){
  p->bank[0].vp_done=false;assert(!avd_av1_ready(&ctx));p->bank[0].vp_done=true;
  request_params.flags&=~V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS;
  assert(avd_av1_ready(&ctx));params=request_params;
- /* Model adaptive VP output distinct from input and poisoned CAPTURE. */
+ /* Model adaptive VP output distinct from input and poisoned retired CDFs. */
  assert(p->bank[0].codec.bufs.probs_out.addr!=p->bank[0].codec.bufs.probs.addr);
  memset(p->bank[0].codec.bufs.probs_out.cpu,0x6c,AVD_CDFS_SIZE);
- size_t tail=AVD_AV1_CDFS_OFFSET(0x800000,dst[0].av1.color_size);
- memset((u8 *)dst[0].base.vb.vb2_buf.cpu+tail,0xee,sizeof(struct avd_av1_cdfs));
+ memset(dst[0].av1_cdfs,0xee,sizeof(struct avd_av1_cdfs));
  memset(p->bank[0].codec.bufs.saved_seg.cpu,0x35,dst[0].av1.seg_size);
  current_dst=&dst[1].base.vb;src.vb2_buf.timestamp=1001;frame.idx=1;
  assert(!avd_av1_run(&ctx));assert(dst[1].bank==2&&p->bank[0].busy&&p->bank[1].busy);
@@ -278,17 +282,16 @@ int main(int argc,char **argv){
  current_dst=&dst[2].base.vb;assert(avd_av1_run(&ctx)==-EBUSY);assert(!dst[2].bank);
  avd_av1_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
  assert(!p->bank[0].busy&&p->bank[1].busy&&dst[1].bank==2);
- assert(!memcmp((u8 *)dst[0].base.vb.vb2_buf.cpu+tail,p->bank[0].codec.bufs.probs_out.cpu,AVD_CDFS_SIZE));
+ assert(!memcmp(dst[0].av1_cdfs,p->bank[0].codec.bufs.probs_out.cpu,AVD_CDFS_SIZE));
  /* Producer bank reuse must not invalidate the consumer's VP map input. */
  memset(p->bank[0].codec.bufs.saved_seg.cpu,0x98,dst[0].av1.seg_size);
  memset(p->bank[0].codec.bufs.probs_out.cpu,0x98,AVD_CDFS_SIZE);
  assert(((u8 *)p->bank[1].codec.bufs.probs.cpu)[0]==0x6c);
  assert(((u8 *)p->bank[1].codec.bufs.prev_seg.cpu)[0]==0x35);
  avd_av1_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);assert(p->bank[1].busy);
- size_t tail1=AVD_AV1_CDFS_OFFSET(0x800000,dst[1].av1.color_size);
- memset((u8 *)dst[1].base.vb.vb2_buf.cpu+tail1,0xa7,AVD_CDFS_SIZE);
+ memset(dst[1].av1_cdfs,0xa7,AVD_CDFS_SIZE);
  avd_av1_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_ERROR);assert(!p->bank[1].busy&&avd_av1_ready(&ctx));
- assert(((u8 *)dst[1].base.vb.vb2_buf.cpu)[tail1]==0xa7);
+ assert(((u8 *)dst[1].av1_cdfs)[0]==0xa7);
  assert(request_gets==request_puts);
  avd_av1_stop(&ctx);assert(!avd_av1_ready(&ctx));
  for(unsigned int mode=0;mode<2;mode++){
@@ -364,7 +367,7 @@ int main(int argc,char **argv){
   assert(!ctx.priv&&!avd_av1_ready(&ctx));
  }
  puts("PASS: AV1 firmware pool sizes, sparse masks, FIFO bounds, per-engine dispatch, all producer barriers, exhaustion, reset/error and reuse");
- for(unsigned int i=0;i<5;i++)free(dst[i].base.vb.vb2_buf.cpu);
+ for(unsigned int i=0;i<5;i++){free(dst[i].av1_cdfs);avd_buf_free(&dev,&dst[i].av1_seg);free(dst[i].base.vb.vb2_buf.cpu);}
  free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);
  puts("PASS: AV1 coherent adaptive CDF inheritance, PP CDF persistence, error discard, poisoned CAPTURE, request lookahead, banks, PP retirement, exhaustion, failures and legacy fallback");
 }

@@ -108,7 +108,7 @@ static int v26_stub_send_message(struct dcp_v26_link *link, u64 message)
 		 */
 		dcp_v26_link_receive(link, DCP_V26_LINK_READY_MSG);
 		ctx->ready_cb_msg = v26_link_test_queue_cb(ctx->test, link,
-							   DCP_V26_TAG('D', 1),
+							   APPLE_DCP_LINK_TAG('D', 1),
 							   0, false, 0, 1, 4, 4,
 							   &ctx->ready_cb_out);
 		return 0;
@@ -217,11 +217,11 @@ static u64 v26_link_test_queue_cb(struct kunit *test, struct dcp_v26_link *link,
 static int v26_fifo_cb(void *cookie, u32 tag, const void *in, u32 in_size,
 		       void *out, u32 out_size)
 {
-	if (tag == DCP_V26_TAG('D', 1) && out_size == sizeof(u32)) {
+	if (tag == APPLE_DCP_LINK_TAG('D', 1) && out_size == sizeof(u32)) {
 		put_unaligned_le32(0x11223344U, out);
 		return 0;
 	}
-	if (tag == DCP_V26_TAG('D', 2) && out_size == sizeof(u32)) {
+	if (tag == APPLE_DCP_LINK_TAG('D', 2) && out_size == sizeof(u32)) {
 		put_unaligned_le32(0x55667788U, out);
 		return 0;
 	}
@@ -235,9 +235,9 @@ static void dcp_v26_link_multi_callback_fifo_test(struct kunit *test)
 	u64 msg1, msg2;
 
 	/* Two callbacks arrive before either is pumped (separate firmware threads). */
-	msg1 = v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 1),
+	msg1 = v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 1),
 				      0, false, 0, 1, 4, 4, &out1);
-	msg2 = v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 2),
+	msg2 = v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 2),
 				      0, true, 0, 2, 4, 4, &out2);
 	KUNIT_ASSERT_EQ(test, ctx->link.callback_count, 2U);
 
@@ -257,12 +257,12 @@ static int v26_nested_cb(void *cookie, u32 tag, const void *in, u32 in_size,
 {
 	struct v26_link_test_ctx *ctx = cookie;
 
-	if (tag == DCP_V26_TAG('D', 10)) {
+	if (tag == APPLE_DCP_LINK_TAG('D', 10)) {
 		__le32 req = cpu_to_le32(0x12345678U);
 		__le32 resp = 0;
 		int ret;
 
-		ret = dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 100),
+		ret = dcp_v26_link_call(&ctx->link, APPLE_DCP_LINK_TAG('A', 100),
 					&req, sizeof(req), &resp, sizeof(resp),
 					0, v26_nested_cb, ctx);
 		if (ret)
@@ -270,7 +270,7 @@ static int v26_nested_cb(void *cookie, u32 tag, const void *in, u32 in_size,
 		put_unaligned_le32(le32_to_cpu(resp), out);
 		return 0;
 	}
-	if (tag == DCP_V26_TAG('D', 11)) {
+	if (tag == APPLE_DCP_LINK_TAG('D', 11)) {
 		put_unaligned_le32(0xabcdef01U, out);
 		return 0;
 	}
@@ -283,9 +283,9 @@ static void dcp_v26_link_nested_call_side_test(struct kunit *test)
 	void *out1 = NULL, *out2 = NULL;
 
 	/* C1 is on remote=false, C2 is queued behind it on remote=true. */
-	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 10),
+	v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 10),
 			       0, false, 0, 0, 0, 4, &out1);
-	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 11),
+	v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 11),
 			       0, true, 0, 0, 0, 4, &out2);
 
 	/*
@@ -343,7 +343,7 @@ static void dcp_v26_link_callback_depth_limit_test(struct kunit *test)
 {
 	struct v26_link_test_ctx *ctx = v26_link_test_init_ctx(test, "v26-link-depth", true);
 
-	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 1),
+	v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 1),
 			       0, false, 0, 0, 0, 4, NULL);
 	ctx->link.callback_depth = DCP_V26_LINK_MAX_CALLBACKS;
 	ctx->link.handling[0] = 0x1234ULL;
@@ -360,7 +360,7 @@ static void dcp_v26_link_set_idle_work_null_test(struct kunit *test)
 {
 	struct v26_link_test_ctx *ctx = v26_link_test_init_ctx(test, "v26-link-idle-null", true);
 
-	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 1),
+	v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 1),
 			       0, false, 0, 0, 0, 4, NULL);
 	KUNIT_ASSERT_EQ(test, ctx->link.event_count, 1U);
 
@@ -420,7 +420,7 @@ static void dcp_v26_link_pump_failure_no_spin_test(struct kunit *test)
 	unsigned long start;
 
 	/* Unknown tag makes v26_fifo_cb return -EINVAL; pump must fail the link. */
-	v26_link_test_queue_cb(test, &ctx->link, DCP_V26_TAG('D', 99),
+	v26_link_test_queue_cb(test, &ctx->link, APPLE_DCP_LINK_TAG('D', 99),
 			       0, false, 0, 0, 0, 4, NULL);
 	KUNIT_EXPECT_EQ(test, dcp_v26_link_pump(&ctx->link, 0, v26_fifo_cb, ctx),
 			-EINVAL);
@@ -429,7 +429,7 @@ static void dcp_v26_link_pump_failure_no_spin_test(struct kunit *test)
 	/* A subsequent outer call must return promptly instead of busy-spinning 5s. */
 	start = jiffies;
 	KUNIT_EXPECT_EQ(test,
-			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+			dcp_v26_link_call(&ctx->link, APPLE_DCP_LINK_TAG('A', 1),
 					  NULL, 0, NULL, 0, 0, v26_fifo_cb, ctx),
 			-EIO);
 	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1000U);
@@ -442,7 +442,7 @@ static void dcp_v26_link_pump_failure_no_spin_test(struct kunit *test)
 	ctx->link.callback_count = 1;
 	start = jiffies;
 	KUNIT_EXPECT_EQ(test,
-			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+			dcp_v26_link_call(&ctx->link, APPLE_DCP_LINK_TAG('A', 1),
 					  NULL, 0, NULL, 0, 0, v26_fifo_cb, ctx),
 			-EBUSY);
 	KUNIT_EXPECT_LT(test, jiffies_to_msecs(jiffies - start), 1000U);
@@ -456,12 +456,12 @@ static void dcp_v26_link_call_null_buf_test(struct kunit *test)
 	__le32 in_val = cpu_to_le32(0x12345678U);
 
 	KUNIT_EXPECT_EQ(test,
-			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+			dcp_v26_link_call(&ctx->link, APPLE_DCP_LINK_TAG('A', 1),
 					  NULL, sizeof(in_val), NULL, 0, 0,
 					  v26_fifo_cb, ctx),
 			-EINVAL);
 	KUNIT_EXPECT_EQ(test,
-			dcp_v26_link_call(&ctx->link, DCP_V26_TAG('A', 1),
+			dcp_v26_link_call(&ctx->link, APPLE_DCP_LINK_TAG('A', 1),
 					  &in_val, sizeof(in_val), NULL, sizeof(u32), 0,
 					  v26_fifo_cb, ctx),
 			-EINVAL);

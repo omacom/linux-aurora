@@ -9,18 +9,14 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
-#include <dt-bindings/interrupt-controller/apple-aic.h>
-#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
+
+#include "t8152-core.dtsi"
 
 / {
 	compatible = "apple,j873g", "apple,t8152", "apple,arm-platform";
 	model = "Apple Mac mini (M6)";
 	chassis-type = "desktop";
-
-	#address-cells = <2>;
-	#size-cells = <2>;
-	interrupt-parent = <&aic>;
 
 	/* Retain the RAM handoff and secondary CPU park contract. */
 	aurora,minimal-boot;
@@ -54,213 +50,6 @@
 		smc-firmware@30de00000 {
 			reg = <3 0x0de00000 0 0x120000>;
 			no-map;
-		};
-	};
-
-	memory@10000000000 {
-		device_type = "memory";
-		reg = <0x100 0 0 0>; /* Filled by the loader. */
-	};
-
-	cpus {
-		#address-cells = <2>;
-		#size-cells = <0>;
-
-		/*
-		 * Three clusters: E (6 cores), P (2) and M (4); P and M share a
-		 * performance domain. capacity-dmips-mhz is single-thread work per
-		 * MHz relative to a P core, from integer, compression and sort
-		 * loops at each cluster's top P-state.
-		 */
-		cpu-map {
-			cluster0 {
-				core0 {
-					cpu = <&cpu0>;
-				};
-				core1 {
-					cpu = <&cpu1>;
-				};
-				core2 {
-					cpu = <&cpu2>;
-				};
-				core3 {
-					cpu = <&cpu3>;
-				};
-				core4 {
-					cpu = <&cpu4>;
-				};
-				core5 {
-					cpu = <&cpu5>;
-				};
-			};
-
-			cluster1 {
-				core0 {
-					cpu = <&cpu6>;
-				};
-				core1 {
-					cpu = <&cpu7>;
-				};
-			};
-
-			cluster2 {
-				core0 {
-					cpu = <&cpu8>;
-				};
-				core1 {
-					cpu = <&cpu9>;
-				};
-				core2 {
-					cpu = <&cpu10>;
-				};
-				core3 {
-					cpu = <&cpu11>;
-				};
-			};
-		};
-
-		cpu0: cpu@0 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x0>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu1: cpu@1 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x1>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu2: cpu@2 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x2>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu3: cpu@3 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x3>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu4: cpu@4 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x4>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu5: cpu@5 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x5>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu6: cpu@10100 {
-			compatible = "apple,t8152-p";
-			device_type = "cpu";
-			reg = <0 0x10100>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <1024>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu7: cpu@10101 {
-			compatible = "apple,t8152-p";
-			device_type = "cpu";
-			reg = <0 0x10101>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <1024>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu8: cpu@40102 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40102>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu9: cpu@40103 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40103>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu10: cpu@40104 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40104>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu11: cpu@40105 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40105>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
 		};
 	};
 
@@ -381,39 +170,7 @@
 		};
 	};
 
-	/* The 24 MHz timebase (ADT timebase-frequency), as on T8103. */
-	clkref: clock-ref {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <24000000>;
-		clock-output-names = "clkref";
-	};
-
-	timer {
-		compatible = "arm,armv8-timer";
-		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
-	};
-
 	soc {
-		compatible = "simple-bus";
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		nonposted-mmio;
-
-		aic: interrupt-controller@301000000 {
-			compatible = "apple,t8152-aic3", "apple,t8122-aic3";
-			interrupt-controller;
-			#interrupt-cells = <3>;
-			reg = <3 0x01000000 0 0x1cc000>,
-			      <3 0x01040000 0 0x4000>;
-			reg-names = "core", "event";
-		};
-
 		m6_e_cpufreq: performance-controller@210e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
@@ -557,7 +314,7 @@
 				 * from userspace and returns the fan to firmware control
 				 * when the request is dropped.
 				 */
-				fan-F0Ac {
+				fan-f0ac {
 					apple,key-id = "F0Ac";
 					apple,fan-minimum = "F0Mn";
 					apple,fan-maximum = "F0Mx";
@@ -710,6 +467,12 @@
  */
 #include "t8152-j873-nvme.dtsi"
 #include "t8152-j873-usb.dtsi"
+
+/* ATC2 is hardwired to the front hub on the Mac mini. */
+&atc2_phy {
+	apple,fixed-usb3;
+};
+
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"

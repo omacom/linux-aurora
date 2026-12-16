@@ -72,23 +72,16 @@
 	apple,dptx-phy = <5>;
 };
 
-/*
- * iBoot on Mac mini does not start AOP firmware (no internal mic, ALS, or lid),
- * so apple_aop fails RTKit wake with -ETIME (-62) if enabled.
- */
-&aop_mbox {
+/* The Mac mini has the AOP but no internal microphones, light sensor or lid. */
+&aop_audio {
 	status = "disabled";
 };
 
-&aop_dart {
+&aop_als {
 	status = "disabled";
 };
 
-&aop_admac {
-	status = "disabled";
-};
-
-&aop {
+&aop_las {
 	status = "disabled";
 };
 

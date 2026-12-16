@@ -146,7 +146,7 @@ pub struct Queue {
     pool_phase: PoolPhase, needs_fresh_backing: bool, exit: Option<()>, owner: Option<u64>,
     released: bool, retirement_ready: bool, quarantined: bool, active: Fifo, replays: Fifo,
     previous: Option<()>, source_hint: ReaderHint, source_readers: AtomicU32, pool: Pool,
-    binding: Option<Binding>, released_at: u64, free_list_generation: u64, release_sent_ns: Option<u64>,
+    binding: Option<Binding>, released_at: u64, free_list_generation: u64, config_cache: Option<()>, release_sent_ns: Option<u64>,
     retained_owner: Option<FirmwarePages>,
 }
 mod crate_g17_now { }
@@ -174,7 +174,7 @@ fn released_as(qid: u8, context: &Arc<Context>, detached: bool) -> Queue {
         replays: Fifo { len: 0 }, previous: None, source_hint: ReaderHint, source_readers: AtomicU32::new(0),
         pool: Pool { pages: true },
         binding: (!detached).then(|| Binding { context: context.clone() }),
-        released_at: 0, free_list_generation: 0, release_sent_ns: None,
+        released_at: 0, free_list_generation: 1, config_cache: Some(()), release_sent_ns: None,
         retained_owner: detached.then(|| FirmwarePages { _scheduler: context.scheduler.clone(),
             kill: context.kill.clone() }) }
 }
@@ -194,6 +194,9 @@ fn main() {
         let mut registry = Registry { compute: vec![Some(Entry { queue: Some(Box::new(released(64, &context(published, acknowledged)))) })] };
         assert_eq!(registry.vacate_idle_pools(&init, 0, 10, 5).unwrap().0, 1);
         assert!(matches!(phase(&registry), PoolPhase::ReleaseSent(_)));
+        let q = registry.compute[0].as_ref().unwrap().queue.as_ref().unwrap();
+        assert_eq!(q.free_list_generation, 2, "vacate must advance free_list_generation");
+        assert!(q.config_cache.is_none(), "vacate must invalidate config_cache");
     }
     println!("PASS reference: an idle pool of an unkilled context, or of an acknowledged kill, is released");
     // The crash: the context's kill is published, the firmware has not acknowledged it.

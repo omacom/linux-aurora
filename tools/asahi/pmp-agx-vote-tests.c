@@ -13,20 +13,16 @@ struct sim {
 	bool bit;            // the PMP's PS-REQ bit 9
 	int sets, clears;    // register writes that tried to set / clear it
 	int fail_sets;       // the next N set attempts are not acknowledged
-	bool armed;
-	uint32_t timer_at;
+	int arm_calls;       // times agx_vote_arm() actually reprogrammed the timer
 	int begin_in_write;  // begin this many operations while the register write of the next reconcile is in progress
 	int end_in_write;    // end this many operations while the register write of the next reconcile is in progress
 	int kicks;           // reconciliations the operations asked for
 };
 
-static void arm(struct sim *s, uint32_t delay_ms)
+static void arm(struct sim *s, agx_ms_t delay_ms)
 {
-	uint32_t at = s->now + delay_ms;
-	if (!s->armed || (int32_t)(at - s->timer_at) < 0) {
-		s->armed = true;
-		s->timer_at = at;
-	}
+	if (agx_vote_arm(&s->v, s->now, delay_ms))
+		s->arm_calls++;
 }
 
 static void begin(struct sim *s);
@@ -35,10 +31,11 @@ static void end(struct sim *s);
 // What the kernel work function does.
 static void reconcile(struct sim *s)
 {
-	enum agx_vote_action act = agx_vote_decide(&s->v, s->now);
+	enum agx_vote_action act;
 	int ret = 0;
 
-	s->armed = false;
+	agx_vote_disarm(&s->v);
+	act = agx_vote_decide(&s->v, s->now);
 	if (act == AGX_VOTE_SET) {
 		s->sets++;
 		if (s->fail_sets > 0) {
@@ -65,33 +62,36 @@ static void reconcile(struct sim *s)
 	}
 	if (act != AGX_VOTE_NONE)
 		agx_vote_applied(&s->v, act, ret, s->now);
-	uint32_t next = agx_vote_next(&s->v, s->now);
-	if (next)
-		arm(s, next);
+	arm(s, agx_vote_next(&s->v, s->now));
 }
 
 static void begin(struct sim *s)
 {
 	agx_ms_t d = agx_vote_begin(&s->v, s->now);
-	if (d) {
+	if (d != AGX_VOTE_DELAY_NONE) {
 		s->kicks++;
-		/* delay 1 is "due now": the glue runs it within the same tick */
-		arm(s, d == 1 ? 0 : d);
+		arm(s, d);
 	}
 }
 
 static void end(struct sim *s)
 {
-	uint32_t d = agx_vote_end(&s->v, s->now);
-	if (d)
+	agx_ms_t d = agx_vote_end(&s->v, s->now);
+	if (d != AGX_VOTE_DELAY_NONE)
 		arm(s, d);
 }
 
 static void advance_to(struct sim *s, uint32_t t)
 {
-	while (s->armed && (int32_t)(s->timer_at - t) <= 0) {
-		if ((int32_t)(s->timer_at - s->now) > 0)
-			s->now = s->timer_at;
+	int steps = 0;
+
+	while (s->v.timer_armed && (int32_t)(s->v.timer_at - t) <= 0) {
+		if (++steps > 10000) {
+			fprintf(stderr, "FAIL line %d: reconcile hot loop at %u\n", __LINE__, s->now);
+			exit(1);
+		}
+		if ((int32_t)(s->v.timer_at - s->now) > 0)
+			s->now = s->v.timer_at;
 		reconcile(s);
 	}
 	s->now = t;
@@ -161,7 +161,7 @@ int main(void)
 	{
 		struct sim s = fresh(true, 100, 0);
 		end(&s); end(&s);
-		CHECK(s.v.users == 0 && !s.armed);
+		CHECK(s.v.users == 0 && !s.v.timer_armed);
 		begin(&s); advance_to(&s, 0);
 		CHECK(s.v.users == 1 && s.bit);
 	}
@@ -178,7 +178,7 @@ int main(void)
 	{
 		struct sim s = fresh(true, 0, 0);
 		begin(&s); advance_to(&s, 0); end(&s);
-		CHECK(s.armed && s.bit);
+		CHECK(s.v.timer_armed && s.bit);
 		advance_to(&s, 1); CHECK(!s.bit);
 	}
 	// 9. the millisecond clock wraps: idle_at + idle_ms overflows, the decision stays right
@@ -192,12 +192,12 @@ int main(void)
 	{
 		struct sim s = fresh(true, 100, 0);
 		begin(&s); advance_to(&s, 0); end(&s);
-		CHECK(s.bit && s.armed);
-		if (agx_vote_release(&s.v)) { s.clears++; s.bit = false; }
+		CHECK(s.bit && s.v.timer_armed);
+		if (agx_vote_release(&s.v, AGX_VOTE_STOP_GPU)) { s.clears++; s.bit = false; }
 		CHECK(!s.bit && s.clears == 1 && !s.v.voted);
 		advance_to(&s, 500);                       // the pending timer fires and finds nothing to do
-		CHECK(s.clears == 1 && !s.armed);
-		CHECK(!agx_vote_release(&s.v));            // a second release writes nothing
+		CHECK(s.clears == 1 && !s.v.timer_armed);
+		CHECK(!agx_vote_release(&s.v, AGX_VOTE_STOP_GPU)); // a second release writes nothing
 	}
 	// 11. w7X's reproduction: jiffies_to_msecs is 32 bits wide, so a vote whose last operation ended at 0xFFFFFFF0 must still clear
 	// 100 ms later, after the clock has wrapped to 0x54 (a 64-bit compare of idle_at + idle_ms never decided it)
@@ -207,16 +207,16 @@ int main(void)
 		CHECK(s.v.idle_at == 0xFFFFFFF0u);
 		advance_to(&s, 0xFFFFFFF0u + 99u); CHECK(s.bit && s.now == 0x53u);
 		advance_to(&s, 0x54u); CHECK(!s.bit && s.clears == 1);
-		CHECK(agx_vote_next(&s.v, s.now) == 0);
+		CHECK(agx_vote_next(&s.v, s.now) == AGX_VOTE_DELAY_NONE);
 	}
-	// 12. a retry deadline across the same wrap
+	// 12. a retry deadline across the 32-bit wrap (0xFFFFFD00 + 1000 = 0xE8)
 	{
-		struct sim s = fresh(true, 100, 0xFFFFFC00u);
+		struct sim s = fresh(true, 100, 0xFFFFFD00u);
 		s.fail_sets = 1;
 		begin(&s); advance_to(&s, s.now);
-		CHECK(s.sets == 1 && !s.bit);
-		advance_to(&s, 0xFFFFFC00u + AGX_VOTE_RETRY_MS - 1u); CHECK(s.sets == 1);
-		advance_to(&s, 0xFFFFFC00u + AGX_VOTE_RETRY_MS); CHECK(s.sets == 2 && s.bit);
+		CHECK(s.sets == 1 && !s.bit && s.v.retry_at == 0xE8u);
+		advance_to(&s, 0xE7u); CHECK(s.sets == 1);
+		advance_to(&s, 0xE8u); CHECK(s.sets == 2 && s.bit);
 	}
 	// 13. the shipped default hold: w7X measured gaps of up to 111.5 ms inside one 9B generation (ctx 8192, once per process), over the old
 	// 100 ms hold. The default must ride through that gap with one vote, and still drop the vote after a long idle.
@@ -235,7 +235,7 @@ int main(void)
 	{
 		struct sim s = fresh(true, 100, 0);
 		begin(&s); advance_to(&s, 0); end(&s);
-		CHECK(s.bit && s.armed);
+		CHECK(s.bit && s.v.timer_armed);
 		s.begin_in_write = 1;
 		advance_to(&s, 100);                               // the idle hold expires: reconcile decides CLEAR, begin lands inside the write
 		CHECK(s.v.users == 1);
@@ -244,10 +244,10 @@ int main(void)
 		// the header alone, as the reviewer reproduced it: decide (CLEAR), begin, applied, next
 		struct agx_vote v = {.enabled = true, .voted = true, .idle_ms = 100, .idle_at = 0};
 		CHECK(agx_vote_decide(&v, 100) == AGX_VOTE_CLEAR);
-		CHECK(!agx_vote_begin(&v, 100));
+		CHECK(agx_vote_begin(&v, 100) == AGX_VOTE_DELAY_NONE);
 		agx_vote_applied(&v, AGX_VOTE_CLEAR, 0, 100);
 		CHECK(v.users == 1 && !v.voted);
-		CHECK(agx_vote_next(&v, 100) == 1);                // not 0: a set is owed
+		CHECK(agx_vote_next(&v, 100) == AGX_VOTE_DELAY_NOW); // not NONE: a set is owed immediately
 		CHECK(agx_vote_decide(&v, 101) == AGX_VOTE_SET);
 	}
 	// 15. review finding 3: after release (GPU unbind or report removal) no begin may vote again, until the GPU probes again
@@ -255,19 +255,22 @@ int main(void)
 		struct sim s = fresh(true, 100, 0);
 		begin(&s); advance_to(&s, 0);
 		CHECK(s.bit && s.v.users == 1);
-		if (agx_vote_release(&s.v)) { s.clears++; s.bit = false; }
-		CHECK(!s.bit && s.v.stopped && s.clears == 1);
+		if (agx_vote_release(&s.v, AGX_VOTE_STOP_GPU)) { s.clears++; s.bit = false; }
+		agx_vote_disarm(&s.v);
+		CHECK(!s.bit && agx_vote_stopped(&s.v) && s.clears == 1);
 		end(&s); begin(&s); advance_to(&s, 50);            // an ioctl already past the unplug check starts an operation
-		CHECK(!s.bit && s.sets == 1 && !s.armed);
+		CHECK(!s.bit && s.sets == 1 && !s.v.timer_armed);
 		CHECK(agx_vote_decide(&s.v, 50) == AGX_VOTE_NONE);
-		CHECK(agx_vote_next(&s.v, 50) == 0);
-		// a work item that was queued before the release finds nothing to set
-		arm(&s, 0); advance_to(&s, 51);
+		CHECK(agx_vote_next(&s.v, 50) == AGX_VOTE_DELAY_NONE);
+		// arming while stopped is refused; even a pre-release queued work item finds nothing to set
+		CHECK(!agx_vote_arm(&s.v, s.now, AGX_VOTE_DELAY_NOW));
+		reconcile(&s);
 		CHECK(!s.bit && s.sets == 1);
 		// the GPU probes again: the vote is allowed, and the operation still in flight gets its set
-		CHECK(agx_vote_resume(&s.v));
-		arm(&s, 0); advance_to(&s, 52);
-		CHECK(s.bit && s.sets == 2 && !s.v.stopped);
+		agx_ms_t d = agx_vote_resume(&s.v, AGX_VOTE_STOP_GPU, s.now);
+		CHECK(d == AGX_VOTE_DELAY_NOW);
+		arm(&s, d); advance_to(&s, 52);
+		CHECK(s.bit && s.sets == 2 && !agx_vote_stopped(&s.v));
 	}
 	// 16. review finding 4: system sleep. The vote is withdrawn before suspend and re-decided on resume: with work still in flight it is set
 	// again (the PMP may have dropped the word), with an idle GPU nothing is written.
@@ -275,15 +278,17 @@ int main(void)
 		struct sim s = fresh(true, 250, 0);
 		begin(&s); advance_to(&s, 0);
 		CHECK(s.bit);
-		if (agx_vote_release(&s.v)) { s.clears++; s.bit = false; }     // suspend prepare
-		CHECK(!s.bit && s.v.stopped && s.clears == 1);
-		if (agx_vote_resume(&s.v)) arm(&s, 0);                         // resume
+		if (agx_vote_release(&s.v, AGX_VOTE_STOP_PM)) { s.clears++; s.bit = false; } // suspend prepare
+		agx_vote_disarm(&s.v);
+		CHECK(!s.bit && agx_vote_stopped(&s.v) && s.clears == 1);
+		arm(&s, agx_vote_resume(&s.v, AGX_VOTE_STOP_PM, s.now));                     // resume
 		advance_to(&s, 10);
 		CHECK(s.bit && s.sets == 2 && s.v.voted);
 		end(&s);
-		if (agx_vote_release(&s.v)) { s.clears++; s.bit = false; }     // a second sleep while idle inside the hold
+		if (agx_vote_release(&s.v, AGX_VOTE_STOP_PM)) { s.clears++; s.bit = false; } // a second sleep while idle inside the hold
+		agx_vote_disarm(&s.v);
 		CHECK(!s.bit && s.clears == 2);
-		CHECK(!agx_vote_resume(&s.v));                                 // idle: nothing is owed
+		CHECK(agx_vote_resume(&s.v, AGX_VOTE_STOP_PM, s.now) == AGX_VOTE_DELAY_NONE); // idle: nothing is owed
 		advance_to(&s, 1000);
 		CHECK(!s.bit && s.sets == 2 && s.clears == 2);
 		begin(&s); advance_to(&s, 1001);                               // the next operation after resume votes as usual
@@ -292,25 +297,25 @@ int main(void)
 	// 17. disabled and stopped never set, whatever begins
 	{
 		struct sim s = fresh(false, 100, 0);
-		s.v.stopped = true;
+		s.v.stop_mask = AGX_VOTE_STOP_GPU;
 		begin(&s); advance_to(&s, 1);
-		CHECK(!s.bit && s.sets == 0 && !s.armed);
-		CHECK(!agx_vote_resume(&s.v));                                 // disabled: resume owes nothing
+		CHECK(!s.bit && s.sets == 0 && !s.v.timer_armed);
+		CHECK(agx_vote_resume(&s.v, AGX_VOTE_STOP_GPU, s.now) == AGX_VOTE_DELAY_NONE); // disabled: resume owes nothing
 	}
 	// 18. mutants that survived the first review: begin() must itself refuse while stopped (not only decide()), a failed set must schedule the retry
-	// deadline and not the 1 ms owed-set kick (a 1 kHz spin for the whole 1000 ms window otherwise), and agx_vote_refuse() must stop votes.
+	// deadline and not an immediate kick (a hot loop for the whole 1000 ms window otherwise), and agx_vote_refuse() must stop votes.
 	{
 		struct agx_vote v = {.enabled = true, .idle_ms = 100};
-		agx_vote_refuse(&v);
-		CHECK(v.stopped && !v.voted);
-		CHECK(!agx_vote_begin(&v, 0));                         // a user, but no kick
-		CHECK(agx_vote_decide(&v, 0) == AGX_VOTE_NONE && agx_vote_next(&v, 0) == 0);
-		CHECK(agx_vote_resume(&v));                            // work in flight: the reconcile step must run
+		agx_vote_refuse(&v, AGX_VOTE_STOP_GPU);
+		CHECK(agx_vote_stopped(&v) && !v.voted);
+		CHECK(agx_vote_begin(&v, 0) == AGX_VOTE_DELAY_NONE);     // a user, but no kick
+		CHECK(agx_vote_decide(&v, 0) == AGX_VOTE_NONE && agx_vote_next(&v, 0) == AGX_VOTE_DELAY_NONE);
+		CHECK(agx_vote_resume(&v, AGX_VOTE_STOP_GPU, 0) == AGX_VOTE_DELAY_NOW); // work in flight: reconcile immediately
 		struct agx_vote w = {.enabled = true, .idle_ms = 100};
-		CHECK(agx_vote_begin(&w, 0));
+		CHECK(agx_vote_begin(&w, 0) == AGX_VOTE_DELAY_NOW);
 		agx_vote_applied(&w, AGX_VOTE_SET, -110, 500);          // the set was not acknowledged
 		CHECK(w.failures == 1 && w.retry_at == 500 + AGX_VOTE_RETRY_MS);
-		CHECK(agx_vote_next(&w, 500) == AGX_VOTE_RETRY_MS);      // the retry deadline, not 1 ms
+		CHECK(agx_vote_next(&w, 500) == AGX_VOTE_RETRY_MS);      // the retry deadline, not NOW
 		CHECK(agx_vote_next(&w, 500 + AGX_VOTE_RETRY_MS - 1) == 1);
 	}
 	// 19. w7X's wrap mutant: reached() must compare in signed 32-bit arithmetic, so a deadline that has
@@ -323,21 +328,23 @@ int main(void)
 		CHECK(agx_vote_decide(&w, 0xFFFFFFF8u) == AGX_VOTE_NONE);
 	}
 	// 20. chriskearney's race: the last end lands between decide (SET) and applied. end saw voted false and
-	// armed nothing; applied then sets the vote with no user and an already-reached idle deadline. The
-	// caller must still be told to run the reconcile that clears it.
+	// armed nothing; applied then sets the vote with no user. With zero idle_ms, the 1 ms minimum hold is
+	// consistent across end(), decide(), and next(): 1 ms remains at 5001, and at 5002 (or when SET finishes
+	// past the hold) next() returns AGX_VOTE_DELAY_NOW so the vote is cleared rather than stranded.
 	{
-		// exactly the reviewer's interleaving, on the header alone: decide, then end, then the write lands
 		struct agx_vote v = {.enabled = true, .idle_ms = 0};
-		CHECK(agx_vote_begin(&v, 5000) && v.users == 1);
+		CHECK(agx_vote_begin(&v, 5000) == AGX_VOTE_DELAY_NOW && v.users == 1);
 		CHECK(agx_vote_decide(&v, 5000) == AGX_VOTE_SET);
-		CHECK(agx_vote_end(&v, 5001) == 0);                   // the end during the write sees voted false: no timer
+		CHECK(agx_vote_end(&v, 5001) == AGX_VOTE_DELAY_NONE); // the end during the write sees voted false: no timer
 		CHECK(v.users == 0);
 		agx_vote_applied(&v, AGX_VOTE_SET, 0, 5000);
 		CHECK(v.voted && v.users == 0);
-		CHECK(agx_vote_next(&v, 5001) == 1);                  // an already-reached deadline is due now, not "nothing"
-		CHECK(agx_vote_decide(&v, 5001) == AGX_VOTE_CLEAR);
-		agx_vote_applied(&v, AGX_VOTE_CLEAR, 0, 5001);
-		CHECK(!v.voted && agx_vote_next(&v, 5001) == 0);      // and it settles
+		CHECK(agx_vote_next(&v, 5001) == 1);                  // consistent 1 ms hold at 5001
+		CHECK(agx_vote_decide(&v, 5001) == AGX_VOTE_NONE);
+		CHECK(agx_vote_next(&v, 5002) == AGX_VOTE_DELAY_NOW); // deadline reached at 5002: clear immediately
+		CHECK(agx_vote_decide(&v, 5002) == AGX_VOTE_CLEAR);
+		agx_vote_applied(&v, AGX_VOTE_CLEAR, 0, 5002);
+		CHECK(!v.voted && agx_vote_next(&v, 5002) == AGX_VOTE_DELAY_NONE);
 	}
 	// 21. chriskearney's bound: an idle gap beyond half the 32-bit millisecond range makes the wrapped
 	// arithmetic read an expired retry deadline as future, which would keep the vote off for days. A retry
@@ -348,14 +355,16 @@ int main(void)
 		begin(&s); advance_to(&s, 0);
 		CHECK(s.v.failures == 1);
 		s.v.retry_at = 0x54u;
-		advance_to(&s, 0x54u + 0x80000005u);                  // the timer fires absurdly late
+		s.v.timer_at = 0x54u + 0x80000005u;                   // move the armed timer past half the 32-bit range
+		s.now = 0x54u + 0x80000005u;
+		reconcile(&s);                                        // late timer dispatch at absurdly wrapped clock
 		CHECK(s.bit && s.sets == 2 && s.v.failures == 0);     // the vote is set again at once
 		// the header alone
 		struct agx_vote w = {.enabled = true, .users = 1, .failures = 1, .retry_at = 0x54u};
 		CHECK(agx_vote_decide(&w, 0x54u + 0x80000005u) == AGX_VOTE_SET);
-		CHECK(agx_vote_next(&w, 0x54u + 0x80000005u) == 1);
+		CHECK(agx_vote_next(&w, 0x54u + 0x80000005u) == AGX_VOTE_DELAY_NOW);
 		CHECK(agx_vote_decide(&w, 0x54u + 0x80000000u) == AGX_VOTE_SET);
-		CHECK(agx_vote_next(&w, 0x54u + 0x80000000u) == 1);
+		CHECK(agx_vote_next(&w, 0x54u + 0x80000000u) == AGX_VOTE_DELAY_NOW);
 	}
 	// 22. the same review: during backoff begin must not ask for a reconciliation decide would refuse
 	// (every begin during the window kicked a NONE reconcile and the retry timer did the work anyway)
@@ -363,19 +372,21 @@ int main(void)
 		struct sim s = fresh(true, 100, 0);
 		s.fail_sets = 1;
 		begin(&s); advance_to(&s, 0);
-		CHECK(s.v.failures == 1 && s.armed);
+		CHECK(s.v.failures == 1 && s.v.timer_armed);
 		int kicks = s.kicks;
-		uint32_t armed_at = s.timer_at;
+		int arms = s.arm_calls;
+		uint32_t armed_at = s.v.timer_at;
 		for (int i = 0; i < 5; i++)
 			begin(&s);
-		CHECK(s.kicks == kicks + 5 && s.sets == 1);           // each begin arms the same deadline, none reconciles early
-		CHECK(s.armed && s.timer_at == armed_at);             // mod_delayed_work can only pull the deadline earlier
+		CHECK(s.kicks == kicks + 5 && s.sets == 1);           // each begin keeps the same deadline, none reconciles early
+		CHECK(s.v.timer_armed && s.v.timer_at == armed_at);   // agx_vote_arm() never pushes out an existing deadline
+		CHECK(s.arm_calls == arms);                           // no redundant timer reprogramming
 		advance_to(&s, AGX_VOTE_RETRY_MS);
 		CHECK(s.sets == 2 && s.bit && s.v.failures == 0);
 		// the header alone
 		struct agx_vote v = {.enabled = true, .failures = 1, .retry_at = 100};
 		CHECK(agx_vote_begin(&v, 0) == 100);                   // arms the remaining delay
-		CHECK(agx_vote_begin(&v, 100) == 1);                   // past the deadline: now
+		CHECK(agx_vote_begin(&v, 100) == AGX_VOTE_DELAY_NOW);  // past the deadline: now
 	}
 	// 23. w7X's regression repro for the first cut of the backoff gate: a failed set whose retry timer fires
 	// while the GPU is idle left failures set forever, and begin never asked for the set again. The kick
@@ -384,41 +395,41 @@ int main(void)
 		struct sim s = fresh(true, 100, 0);
 		s.fail_sets = 1;
 		begin(&s); advance_to(&s, 0);
-		CHECK(s.v.failures == 1 && s.armed);
+		CHECK(s.v.failures == 1 && s.v.timer_armed);
 		end(&s);                                               // the operation ends long before the retry
 		advance_to(&s, AGX_VOTE_RETRY_MS);                     // the timer fires idle: nothing to do
-		CHECK(s.v.failures == 0 && !s.armed && !s.bit);   // the spent backoff cleared at the idle fire
+		CHECK(s.v.failures == 0 && !s.v.timer_armed && !s.bit); // the spent backoff cleared at the idle fire
 		int kicks = s.kicks;
 		begin(&s);                                             // a later operation: the kick must come back
 		advance_to(&s, s.now + 1);
 		CHECK(s.kicks == kicks + 1 && s.sets == 2 && s.bit && s.v.failures == 0);
-		// the header alone: inside the window no kick, past it the kick returns
+		// the header alone: inside the window remaining delay, past it NOW
 		struct agx_vote v = {.enabled = true, .failures = 1, .retry_at = 100};
 		CHECK(agx_vote_begin(&v, 50) == 50);                   // arms the remaining delay
-		CHECK(agx_vote_begin(&v, 100) == 1);
+		CHECK(agx_vote_begin(&v, 100) == AGX_VOTE_DELAY_NOW);
 	}
 	// 24. chriskearney's second race at efff25c1: the last operation ends during a SET ack that then times
-	// out. applied records the failure with no user and no timer (next returns 0 on that path), and a begin
-	// before the retry deadline must arm the remaining delay instead of returning "no kick", or the retry
-	// never runs. The release/resume cycle must not drop it either.
+	// out. applied records the failure with no user and no timer (next returns retry on that path), and a begin
+	// before the retry deadline must arm the remaining delay instead of returning NONE, or the retry
+	// never runs. The release/resume cycle must preserve it too.
 	{
 		struct agx_vote v = {.enabled = true, .idle_ms = 100};
-		CHECK(agx_vote_begin(&v, 5000) == 1);
+		CHECK(agx_vote_begin(&v, 5000) == AGX_VOTE_DELAY_NOW);
 		CHECK(agx_vote_decide(&v, 5000) == AGX_VOTE_SET);
-		CHECK(agx_vote_end(&v, 5001) == 0);                   // the end during the ack: no timer
+		CHECK(agx_vote_end(&v, 5001) == AGX_VOTE_DELAY_NONE); // the end during the ack: no timer
 		agx_vote_applied(&v, AGX_VOTE_SET, -110, 5000);       // the ack times out
 		CHECK(v.failures == 1 && agx_vote_next(&v, 5001) == 999);  // next arms the retry from the failure state
-		unsigned delay = agx_vote_begin(&v, 5002);
+		agx_ms_t delay = agx_vote_begin(&v, 5002);
 		CHECK(delay == 998);                                  // the begin arms the remaining delay
 		CHECK(v.users == 1);
 		CHECK(agx_vote_decide(&v, 6000) == AGX_VOTE_SET);     // the retry lands and sets
 		agx_vote_applied(&v, AGX_VOTE_SET, 0, 6000);
-		CHECK(v.voted && v.failures == 0 && agx_vote_next(&v, 6000) == 0);
-		// the cancel-on-release/resume variant: the retry survives the cycle
+		CHECK(v.voted && v.failures == 0 && agx_vote_next(&v, 6000) == AGX_VOTE_DELAY_NONE);
+		// the cancel-on-release/resume variant: resume re-arms the remaining backoff retry
 		struct agx_vote w = {.enabled = true, .failures = 1, .retry_at = 6000};
-		CHECK(!agx_vote_release(&w));                         // idle release: no clear write
-		CHECK(!agx_vote_resume(&w));                          // idle resume: still no immediate kick
-		CHECK(agx_vote_begin(&w, 6100) == 1);                 // past the deadline the kick is back
+		CHECK(!agx_vote_release(&w, AGX_VOTE_STOP_PM));       // idle release: no clear write
+		CHECK(agx_vote_resume(&w, AGX_VOTE_STOP_PM, 5500) == 500); // idle resume re-arms remaining backoff cleanup
+		CHECK(agx_vote_begin(&w, 6100) == AGX_VOTE_DELAY_NOW); // past the deadline the kick is back
 	}
 	// 25. the residual w7X flagged on the delay contract: the end lands inside a failed SET write and no new
 	// operation starts. The write path arms nothing (users is already 0 when applied runs), so the work
@@ -430,44 +441,144 @@ int main(void)
 		s.end_in_write = 1;                                    // the op ends inside the ack
 		begin(&s); advance_to(&s, 0);
 		CHECK(s.v.failures == 1 && s.v.users == 0 && s.bit == false);
-		CHECK(s.armed);                                        // the retry is armed from the failure state
+		CHECK(s.v.timer_armed);                                // the retry is armed from the failure state
 		advance_to(&s, AGX_VOTE_RETRY_MS);
-		CHECK(s.v.failures == 0 && !s.armed && !s.bit);        // the idle fire clears the backoff, once
+		CHECK(s.v.failures == 0 && !s.v.timer_armed && !s.bit); // the idle fire clears the backoff, once
 		advance_to(&s, AGX_VOTE_RETRY_MS + 500);
-		CHECK(!s.armed && s.sets == 1);                        // no re-arm, no hot loop
+		CHECK(!s.v.timer_armed && s.sets == 1);                // no re-arm, no hot loop
 		begin(&s); advance_to(&s, s.now + 1);
 		CHECK(s.sets == 2 && s.bit);                           // and a later operation votes as usual
 		// the header alone: next arms the remaining delay with no user and no pending timer
 		struct agx_vote v = {.enabled = true, .failures = 1, .retry_at = 6000};
 		CHECK(agx_vote_next(&v, 5500) == 500);
-		CHECK(agx_vote_next(&v, 6000) == 1);
+		CHECK(agx_vote_next(&v, 6000) == AGX_VOTE_DELAY_NOW);
 	}
 	// 26. chriskearney's missing-retry-timer repro at c3487a52: the end lands inside a failed SET ack
-	// (no timer exists: applied ran with users 0) and the next operation begins before the retry
-	// deadline. The begin arms the remaining delay, the deadline is never pulled later, and the
-	// vote lands inside the new operation. A begin during the window cannot strand the retry even
-	// when the glue timer is already armed.
+	// and the next operation begins BEFORE the retry deadline. The begin keeps/arms the remaining
+	// delay, never pulls the deadline later, and the vote lands right at the retry deadline.
 	{
 		struct sim s = fresh(true, 250, 0);
 		s.fail_sets = 1;
 		s.end_in_write = 1;                                    // the last end lands inside the ack poll
 		begin(&s); advance_to(&s, 0);
-		CHECK(s.v.failures == 1 && s.v.users == 0 && !s.bit);  // the reviewer's steps 1 to 3
-		advance_to(&s, AGX_VOTE_RETRY_MS);                     // the retry fires idle: spent backoff clears
-		CHECK(s.v.failures == 0 && !s.armed && !s.bit);
-		begin(&s);                                             // step 4: the new sole operation, before any deadline
-		advance_to(&s, s.now + AGX_VOTE_RETRY_MS + 5000);      // far past where the vote must have landed
-		CHECK(s.bit && s.v.voted && s.v.users == 1 && s.v.failures == 0);
-		// the header alone: begin inside the window arms the remaining delay (never 0), and a second
-		// begin cannot push the deadline later (mod_delayed_work only pulls it earlier)
+		CHECK(s.v.failures == 1 && s.v.users == 0 && !s.bit && s.v.timer_armed);
+		advance_to(&s, 500);                                   // still inside the backoff window
+		begin(&s);                                             // new operation arrives mid-backoff
+		CHECK(s.v.users == 1 && s.v.timer_armed && s.v.timer_at == AGX_VOTE_RETRY_MS);
+		advance_to(&s, AGX_VOTE_RETRY_MS - 1);
+		CHECK(!s.bit && s.sets == 1);                          // did not fire early
+		advance_to(&s, AGX_VOTE_RETRY_MS);                     // lands right at the retry deadline
+		CHECK(s.bit && s.v.voted && s.v.users == 1 && s.v.failures == 0 && s.sets == 2);
+		// the header alone: begin inside the window arms the remaining delay, and agx_vote_arm()
+		// enforces earliest-deadline ordering (mod_delayed_work() itself would push deadlines out)
 		struct agx_vote v = {.enabled = true, .failures = 1, .retry_at = 6000};
 		CHECK(agx_vote_begin(&v, 5500) == 500);
 		CHECK(v.users == 1);
 		CHECK(agx_vote_begin(&v, 5500) == 500);                // same begin time: the deadline is unchanged
-		CHECK(agx_vote_begin(&v, 6000) == 1);                  // at the deadline: reconcile now
-		// 1 ms before the deadline
+		CHECK(agx_vote_begin(&v, 6000) == AGX_VOTE_DELAY_NOW); // at the deadline: reconcile now
+		// 1 ms before the deadline stays a genuine 1 ms delay, distinct from AGX_VOTE_DELAY_NOW
 		struct agx_vote w = {.enabled = true, .failures = 1, .retry_at = 6000};
 		CHECK(agx_vote_begin(&w, 5999) == 1);
+		CHECK(agx_vote_next(&w, 5999) == 1);
+	}
+	// 27. earliest-deadline scheduling: a stale delayed kick cannot postpone an earlier immediate kick,
+	// while an immediate or earlier kick pulls a later deadline earlier (including across 32-bit wrap).
+	{
+		struct agx_vote v = {.enabled = true};
+		CHECK(agx_vote_arm(&v, 1000, AGX_VOTE_DELAY_NOW));
+		CHECK(v.timer_armed && v.timer_at == 1000);
+		CHECK(!agx_vote_arm(&v, 1000, 250));                   // delayed kick must not overwrite immediate kick
+		CHECK(v.timer_armed && v.timer_at == 1000);
+		agx_vote_disarm(&v);
+		CHECK(agx_vote_arm(&v, 0xFFFFFFF0u, 250));             // wraps to 0xEA
+		CHECK(v.timer_armed && v.timer_at == 0xFFFFFFF0u + 250u);
+		CHECK(!agx_vote_arm(&v, 0xFFFFFFF8u, 300));            // later wrapped deadline rejected
+		CHECK(agx_vote_arm(&v, 0xFFFFFFF8u, 50));              // earlier wrapped deadline accepted
+		CHECK(v.timer_at == 0xFFFFFFF8u + 50u);
+		CHECK(agx_vote_arm(&v, 0xFFFFFFF8u, AGX_VOTE_DELAY_NOW)); // immediate kick pulls earlier still
+		CHECK(v.timer_at == 0xFFFFFFF8u);
+		CHECK(!agx_vote_arm(&v, 0xFFFFFFF8u, AGX_VOTE_DELAY_NONE));
+	}
+	// 28. genuine 1 ms remaining before retry_at does not run early at now, while NOW (0) runs at now.
+	{
+		struct sim s = fresh(true, 100, 5000);
+		s.fail_sets = 1;
+		begin(&s); advance_to(&s, 5000);
+		CHECK(s.v.failures == 1 && s.v.retry_at == 6000);
+		s.now = 5999;
+		agx_vote_disarm(&s.v);
+		begin(&s);                                             // 1 ms remaining -> arms 6000, not 5999
+		CHECK(s.v.timer_armed && s.v.timer_at == 6000);
+		advance_to(&s, 5999);
+		CHECK(s.sets == 1 && !s.bit);                          // did not fire early at 5999
+		advance_to(&s, 6000);
+		CHECK(s.sets == 2 && s.bit && s.v.failures == 0);      // fires right at 6000
+	}
+	// 29. release cancellation + resume re-evaluates both in-flight users and outstanding backoff.
+	{
+		struct sim s = fresh(true, 100, 1000);
+		s.fail_sets = 1;
+		begin(&s); advance_to(&s, 1000);
+		CHECK(s.v.failures == 1 && s.v.users == 1 && s.v.timer_armed);
+		CHECK(!agx_vote_release(&s.v, AGX_VOTE_STOP_PM));
+		agx_vote_disarm(&s.v);
+		CHECK(!agx_vote_arm(&s.v, 1200, AGX_VOTE_DELAY_NOW));  // stopped refuses arming
+		s.now = 1200;
+		agx_ms_t d = agx_vote_resume(&s.v, AGX_VOTE_STOP_PM, s.now);
+		CHECK(d == 800);                                       // respects remaining backoff, no immediate NONE spin
+		arm(&s, d);
+		advance_to(&s, 1999);
+		CHECK(s.sets == 1 && !s.bit);
+		advance_to(&s, 2000);
+		CHECK(s.sets == 2 && s.bit && s.v.failures == 0);
+	}
+	// 30. extreme idle_ms values are clamped to AGX_VOTE_IDLE_MS_MAX so signed wraparound stays valid.
+	{
+		struct agx_vote v = {.enabled = true, .voted = true, .users = 1, .idle_ms = UINT32_MAX};
+		CHECK(agx_vote_end(&v, 1000) == AGX_VOTE_IDLE_MS_MAX);
+		CHECK(agx_vote_decide(&v, 1000 + AGX_VOTE_IDLE_MS_MAX - 1) == AGX_VOTE_NONE);
+		CHECK(agx_vote_next(&v, 1000 + AGX_VOTE_IDLE_MS_MAX - 1) == 1);
+		CHECK(agx_vote_decide(&v, 1000 + AGX_VOTE_IDLE_MS_MAX) == AGX_VOTE_CLEAR);
+		CHECK(agx_vote_next(&v, 1000 + AGX_VOTE_IDLE_MS_MAX) == AGX_VOTE_DELAY_NOW);
+	}
+	// 31. disabling agx_vote during an active SET write schedules an immediate clear once SET is applied.
+	{
+		struct agx_vote v = {.enabled = true, .users = 1, .idle_ms = 250};
+		CHECK(agx_vote_decide(&v, 100) == AGX_VOTE_SET);
+		v.enabled = false;                                     // toggled off while SET MMIO was in flight
+		agx_vote_applied(&v, AGX_VOTE_SET, 0, 100);
+		CHECK(v.voted && agx_vote_next(&v, 105) == AGX_VOTE_DELAY_NOW);
+		CHECK(agx_vote_decide(&v, 105) == AGX_VOTE_CLEAR);
+	}
+	// 32. independent stop reasons (GPU, report, PM): resuming one cannot override another active blocker.
+	{
+		struct agx_vote v = {.enabled = true, .users = 1, .idle_ms = 250};
+		CHECK(!agx_vote_release(&v, AGX_VOTE_STOP_GPU));
+		CHECK(!agx_vote_release(&v, AGX_VOTE_STOP_PM));
+		CHECK(v.stop_mask == (AGX_VOTE_STOP_GPU | AGX_VOTE_STOP_PM));
+		// PM resume while GPU is still unbound stays stopped
+		CHECK(agx_vote_resume(&v, AGX_VOTE_STOP_PM, 100) == AGX_VOTE_DELAY_NONE);
+		CHECK(agx_vote_stopped(&v) && !agx_vote_arm(&v, 100, AGX_VOTE_DELAY_NOW));
+		// Report removal overlaps GPU unbind
+		CHECK(!agx_vote_release(&v, AGX_VOTE_STOP_REPORT));
+		CHECK(agx_vote_resume(&v, AGX_VOTE_STOP_GPU, 110) == AGX_VOTE_DELAY_NONE);
+		CHECK(agx_vote_stopped(&v));
+		// Clearing the last blocker reopens voting immediately
+		CHECK(agx_vote_resume(&v, AGX_VOTE_STOP_REPORT, 120) == AGX_VOTE_DELAY_NOW);
+		CHECK(!agx_vote_stopped(&v));
+	}
+	// 33. overdue delayed timer (timer-wheel rounding: now >= timer_at) still promotes once on NOW,
+	// then coalesces further NOW kicks and rejects delayed kicks.
+	{
+		struct agx_vote v = {.enabled = true};
+		CHECK(agx_vote_arm(&v, 1000, 100));                    // delayed arm at 1100
+		CHECK(v.timer_armed && !v.timer_immediate && v.timer_at == 1100);
+		// Timer wheel rounded upward: now is 1150 while timer is still pending
+		CHECK(!agx_vote_arm(&v, 1150, 50));                    // delayed kick does not push out overdue timer
+		CHECK(agx_vote_arm(&v, 1150, AGX_VOTE_DELAY_NOW));     // NOW promotes overdue delayed timer once
+		CHECK(v.timer_armed && v.timer_immediate && v.timer_at == 1150);
+		CHECK(!agx_vote_arm(&v, 1150, AGX_VOTE_DELAY_NOW));    // already immediate: coalesces
+		CHECK(!agx_vote_arm(&v, 1150, 1));                     // delayed kick cannot replace immediate
 	}
 	printf("AGX-VOTE-SELFCHECK-OK\n");
 	return 0;

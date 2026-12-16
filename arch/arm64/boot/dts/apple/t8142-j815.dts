@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Air (15-inch, M5), J815.
+ * Apple MacBook Air (15-inch, M5, 2026), J815.
  *
  * J815 is the 15-inch sibling of J813 on the same T8142 die. It uses the
  * J813 board fragments and overrides what the J815 ADT shows to be
@@ -22,7 +22,7 @@
 
 / {
 	compatible = "apple,j815", "apple,t8142", "apple,arm-platform";
-	model = "Apple MacBook Air (15-inch, M5)";
+	model = "Apple MacBook Air (15-inch, M5, 2026)";
 	chassis-type = "laptop";
 
 	aliases {

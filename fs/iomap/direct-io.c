@@ -5,6 +5,7 @@
  */
 #include <linux/bio-integrity.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
 #include <linux/fscrypt.h>
 #include <linux/pagemap.h>
 #include <linux/iomap.h>
@@ -43,6 +44,7 @@ struct iomap_dio {
 		struct {
 			struct iov_iter		*iter;
 			struct task_struct	*waiter;
+			struct blk_plug		*plug;
 		} submit;
 
 		/* used for aio completion: */
@@ -336,9 +338,15 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 		struct iomap_dio *dio, loff_t pos, unsigned int alignment,
 		blk_opf_t op)
 {
+	size_t pipe_limit = 0;
 	unsigned int nr_vecs;
 	struct bio *bio;
 	ssize_t ret;
+
+	if ((dio->flags & IOMAP_DIO_PIPELINE_BOUNCE) &&
+	    dio->submit.plug == current->plug &&
+	    dio->dops && dio->dops->pipeline_write_size)
+		pipe_limit = dio->dops->pipeline_write_size(iter);
 
 	if (dio->flags & IOMAP_DIO_BOUNCE)
 		nr_vecs = bio_iov_bounce_nr_vecs(dio->submit.iter, op);
@@ -354,10 +362,14 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	bio->bi_end_io = iomap_dio_bio_end_io;
 
 
-	if (dio->flags & IOMAP_DIO_BOUNCE)
+	if (dio->flags & IOMAP_DIO_BOUNCE) {
+		size_t limit = iomap_max_bio_size(&iter->iomap);
+
+		if (pipe_limit)
+			limit = min(limit, pipe_limit);
 		ret = bio_iov_iter_bounce(bio, dio->submit.iter,
-				iomap_max_bio_size(&iter->iomap), alignment);
-	else
+				limit, alignment);
+	} else
 		ret = bio_iov_iter_get_pages(bio, dio->submit.iter,
 					     bdev_dma_alignment(bio->bi_bdev),
 					     alignment - 1);
@@ -392,7 +404,13 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 	 */
 	if (iov_iter_count(dio->submit.iter))
 		dio->iocb->ki_flags &= ~IOCB_HIPRI;
+	if (pipe_limit)
+		bio->bi_opf |= REQ_NOMERGE;
 	iomap_dio_submit_bio(iter, dio, bio, pos);
+	if (pipe_limit && iov_iter_count(dio->submit.iter)) {
+		blk_finish_plug(dio->submit.plug);
+		blk_start_plug(dio->submit.plug);
+	}
 	return ret;
 
 out_bio_release_pages:
@@ -720,7 +738,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	dio->i_size = i_size_read(inode);
 	dio->dops = dops;
 	dio->error = 0;
-	dio->flags = dio_flags & (IOMAP_DIO_FSBLOCK_ALIGNED | IOMAP_DIO_BOUNCE);
+	dio->flags = dio_flags & (IOMAP_DIO_FSBLOCK_ALIGNED | IOMAP_DIO_BOUNCE |
+				  IOMAP_DIO_PIPELINE_BOUNCE);
 	dio->done_before = done_before;
 
 	dio->submit.iter = iter;
@@ -812,6 +831,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	inode_dio_begin(inode);
 
 	blk_start_plug(&plug);
+	dio->submit.plug = &plug;
 	while ((ret = iomap_iter(&iomi, ops)) > 0) {
 		iomi.status = iomap_dio_iter(&iomi, dio);
 
@@ -822,6 +842,9 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	}
 
 	blk_finish_plug(&plug);
+
+	if (dops && dops->after_submit)
+		dops->after_submit(iocb, private);
 
 	/*
 	 * We only report that we've read data up to i_size.
@@ -878,6 +901,26 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		if (!wait_for_completion) {
 			trace_iomap_dio_rw_queued(inode, iomi.pos, iomi.len);
 			return ERR_PTR(-EIOCBQUEUED);
+		}
+
+		if (dio->dops && dio->dops->poll_cfg &&
+		    READ_ONCE(dio->submit.waiter)) {
+			struct iomap_dio_poll_cfg pcfg = {};
+
+			if (dio->dops->poll_cfg(iocb, dio->size,
+						!!(dio->flags & IOMAP_DIO_WRITE),
+						&pcfg)) {
+				if (pcfg.bdev && pcfg.max_us &&
+				    blk_bdev_can_poll_direct(pcfg.bdev)) {
+					ktime_t deadline = ktime_add_us(ktime_get(),
+									pcfg.max_us);
+
+					blk_bdev_poll_wait(pcfg.bdev, &dio->submit.waiter,
+							   deadline);
+				}
+				if (dio->dops->poll_done)
+					dio->dops->poll_done(iocb, pcfg.priv);
+			}
 		}
 
 		for (;;) {

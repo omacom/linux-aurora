@@ -44,7 +44,10 @@ impl Backend {
         // SUBMIT derived the layout and kept its window bytes on the command.
         crate::g17::pairs::for_window(self.pairs,
             packet.command.pair_window().map(|bytes| bytes as u64),
-            crate::g17::buffer::compact::WINDOW_BYTES)
+            self.shared.m5_board.map_or(
+                crate::g17::buffer::compact::WINDOW_BYTES,
+                |board| board.compact_window_bytes(),
+            ))
     }
 
     pub(in crate::g17) fn render_packet(
@@ -545,6 +548,9 @@ impl Backend {
                 return result;
             }
         }
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            self.flush_inline_doorbell_inner(doorbells)?;
+        }
         let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
         let mut capacity = WaitClock::default();
@@ -703,7 +709,12 @@ impl Backend {
         }
     }
 
-    pub(in crate::g17) fn try_render_early(&self, packet: &Arc<Packet>) -> bool {
+    pub(in crate::g17) fn try_render_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         if self.backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
@@ -736,19 +747,30 @@ impl Backend {
             return true;
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         packet.set_early_result(result);
         true
     }

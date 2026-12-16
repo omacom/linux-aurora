@@ -17,6 +17,9 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_MM_SUBPAGE_PMD
+#include <asm/pgalloc.h>
+#endif
 
 #include "user-subpage-internal.h"
 #include "internal.h"
@@ -273,6 +276,10 @@ struct mm_subpage_pool {
 	struct list_head owners;
 	struct list_head available;
 	struct mm_subpage_owner *unissued;
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	/* One closed pool per newly faulted block, protected by its PMD lock. */
+	pgtable_t pte_fragment;
+#endif
 	unsigned long backing_pages;
 	unsigned long all_slots;
 	u8 shift;
@@ -1799,6 +1806,53 @@ undo:
 	mm_subpage_migrate_finish(src);
 	return ret;
 }
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table)
+{
+	VM_WARN_ON_ONCE(!first->pool->closed || first->pool->pte_fragment);
+	first->pool->pte_fragment = table;
+}
+
+/*
+ * Only ever installed on an empty PMD. The block starts young, writable
+ * and dirty. Before any permission or ownership change, expose the same
+ * PTEs that were accounted at fault time. Access aging may conservatively
+ * leave the PTEs young. No allocation, refcount change or rmap conversion.
+ */
+void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
+			 unsigned long addr)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	spinlock_t *ptl = pmd_lock(mm, pmd);
+	pmd_t old = pmdp_get(pmd);
+	struct mm_subpage_ext *subext;
+	struct mm_subpage_owner *owner;
+	struct page_ext *ext;
+	pgtable_t table;
+
+	if (!pmd_trans_huge(old))
+		goto out;
+	addr &= pmd_mask_mm(mm);
+	/* pmd_pfn() rounds down to the native block size. */
+	ext = subpage_ext_get(pmd_page(old));
+	subext = page_ext_data(ext, &mm_subpage_ext_ops);
+	owner = rcu_dereference(subext->owner);
+	table = owner->pool->pte_fragment;
+	VM_WARN_ON_ONCE(!table);
+	owner->pool->pte_fragment = NULL;
+	page_ext_put(ext);
+
+	/* Present-invalid keeps racing faults from installing a new table. */
+	set_pmd(pmd, pmd_mkinvalid(old));
+	flush_pmd_tlb_range(vma, addr, addr + pmd_size_mm(mm));
+	/* Pair with lockless table walks, as in pmd_install(). */
+	smp_wmb();
+	pmd_populate(mm, pmd, table);
+out:
+	spin_unlock(ptl);
+}
+#endif
 
 unsigned int mm_subpage_contpte_order(const struct mm_struct *mm)
 {

@@ -37,9 +37,11 @@
 	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
 };
 
-/* The 16-inch M4 Max chassis has High Power mode, as on the J616s */
+/* The 16-inch M4 Max chassis has High Power mode and Low Power SMC notice */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
+	apple,low-power-gpu-cap;
 };
 
 &panel {
@@ -148,3 +150,71 @@
 };
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
+
+/*
+ * Unused peripheral PMGR power domains left powered on by iBoot on J616c.
+ * Enabling them without apple,always-on allows genpd_power_off_unused() to
+ * power them down cleanly at boot.
+ *
+ * Excluded intentionally:
+ * - ps_uart0..6, ps_uart_n: console / t6041.dtsi apple,sleep-keep-on-domains.
+ * - ps_rom: parent ps_amcc0 is disabled in t6041-sleep-pmgr.dtsi.
+ * - ps_spi2: active TouchID (mesa).
+ * - ps_spi4: J616c ADT attaches parade,DP855 TCON + display-temp-sens1..3.
+ * - ps_dptx_phy: virtual (flags=0x10, no PS reg) in the J616c ADT.
+ */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
+};
+
+&ps_i2c7 {
+	status = "okay";
+};
+
+&ps_spi0 {
+	status = "okay";
+};
+
+&ps_spi1 {
+	status = "okay";
+};
+
+&ps_spi3 {
+	status = "okay";
+};
+
+&ps_spi5 {
+	status = "okay";
+};
+
+&ps_fpwm1 {
+	status = "okay";
+};
+
+&ps_fpwm2 {
+	status = "okay";
+};
+
+&ps_dpa0 {
+	status = "okay";
+};
+
+&ps_dpa4 {
+	status = "okay";
+};
+
+&ps_pmgr_soc_ocla {
+	status = "okay";
+};
+
+&ps_nub_spi0 {
+	status = "okay";
+};
+
+&ps_nub_ocla {
+	status = "okay";
+};

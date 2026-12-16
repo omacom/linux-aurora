@@ -20,7 +20,7 @@
 //! own would leave the firmware stopped after any later refusal, until the next real sleep.
 
 use super::{Firmware, Role, Shared};
-use crate::mmu;
+use crate::{boot_memory::Carried, mmu};
 use core::sync::atomic::Ordering;
 use kernel::{
     bindings, device,
@@ -42,12 +42,8 @@ unsafe extern "C" {
     fn asahi_g17_pmp_request(dev: *mut core::ffi::c_void, enable: bool) -> core::ffi::c_int;
     fn asahi_g17_power_auto_off(dev: *mut core::ffi::c_void, saved: *mut u32) -> core::ffi::c_int;
     fn asahi_g17_power_lower(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
-    fn asahi_g17_power_word(
-        dev: *mut core::ffi::c_void,
-        val: *mut u32,
-        active: *mut bool,
-    ) -> core::ffi::c_int;
-    fn asahi_g17_asc_reset(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_g17_power_for_probe(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn asahi_g17_power_off_after_stop(dev: *mut core::ffi::c_void) -> bool;
     fn asahi_g17_power_raise(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_power_auto_on(dev: *mut core::ffi::c_void, saved: u32) -> core::ffi::c_int;
     fn asahi_g17_commit_prepare(
@@ -62,69 +58,67 @@ unsafe extern "C" {
     fn asahi_g17_commit_stops_firmware() -> bool;
 }
 
-kernel::sync::global_lock! {
-    // SAFETY: Module initialization initializes this lock before registering adapters.
-    unsafe(uninit) static HANDED_OVER_POWER: Mutex<KVec<(usize, u32)>> = KVec::new();
+/// Drops after the boot locals, including both RTKit clients.
+pub(crate) struct Probe<'a> {
+    dev: &'a device::Device,
+    memory: Option<Carried>,
+    unwind: bool,
 }
 
-/// # Safety
-///
-/// Called exactly once per module instance, before any device probes.
-pub(super) unsafe fn init() {
-    // SAFETY: The module initializer establishes the single-call ordering above.
-    unsafe { HANDED_OVER_POWER.init() };
+impl Probe<'_> {
+    pub(super) fn boot_primary(&mut self, primary: &mut super::Coprocessor) -> Result {
+        let result = primary.boot();
+        // The CPU can write memory even if the subsequent RTKit handshake fails.
+        self.unwind |= primary.running;
+        result
+    }
+
+    /// A retained session can still access the mappings even on boot failure.
+    pub(super) fn retain_session(&mut self) {
+        self.unwind = false;
+    }
+
+    pub(super) fn dismiss(mut self) -> Option<Carried> {
+        self.unwind = false;
+        self.memory.take()
+    }
 }
 
-/// Before a probe boots the firmware. The device's first probe keeps the domain's word as the
-/// boot loader left it; a later one finds the domain as the last unbind left it, off, and
-/// brings it back with that word, as a wake does.
-pub(super) fn power_for_probe(dev: &device::Device) -> Result {
-    let raw = dev.as_raw().cast();
-    let (mut word, mut active) = (0, false);
-    // SAFETY: `dev` is the live GPU device and both pointers are writable.
-    kernel::error::to_result(unsafe { asahi_g17_power_word(raw, &mut word, &mut active) })?;
-    let key = dev.as_raw() as usize;
-    let saved = {
-        let mut handed_over = HANDED_OVER_POWER.lock();
-        match handed_over.iter().find(|(k, _)| *k == key) {
-            Some((_, saved)) => *saved,
-            None => {
-                handed_over.push((key, word), GFP_KERNEL)?;
-                return Ok(());
-            }
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        if self.unwind {
+            power_off_after_stop(self.dev, self.memory.take());
         }
-    };
-    if active {
-        return Ok(());
     }
-    dev_dbg!(dev, "GPU domain off before the boot: {:#x}\n", word);
+}
+
+pub(crate) fn power_for_probe(dev: &device::Device) -> Result<Probe<'_>> {
     // SAFETY: `dev` is the live GPU device.
-    kernel::error::to_result(unsafe { asahi_g17_power_raise(raw, saved) })?;
-    // SAFETY: As above.
-    kernel::error::to_result(unsafe { asahi_g17_power_auto_on(raw, saved) })?;
-    // SAFETY: As above.
-    let request = kernel::error::to_result(unsafe { asahi_g17_pmp_request(raw, true) });
-    if let Err(error) = request {
-        dev_warn!(dev, "PMP request for the GPU, true: {:?}\n", error);
+    let raised = unsafe { asahi_g17_power_for_probe(dev.as_raw().cast()) };
+    kernel::error::to_result(raised)?;
+    let mut probe = Probe { dev, memory: None, unwind: raised > 0 };
+    probe.memory = Some(crate::boot_memory::prepare(dev).inspect_err(|e| {
+        dev_err!(dev, "GPU firmware snapshot failed: {:?}\n", e)
+    })?);
+    Ok(probe)
+}
+
+fn power_off_after_stop(dev: &device::Device, memory: Option<Carried>) {
+    // SAFETY: Both processors have stopped and the session has released its mappings.
+    if unsafe { asahi_g17_power_off_after_stop(dev.as_raw().cast()) } {
+        let Some(memory) = memory else { return };
+        let pages = memory.put_back();
+        dev_info!(dev, "GPU firmware memory restored: {} pages\n", pages);
+    } else {
+        dev_err!(dev, "GPU firmware memory not restored: no reset or power-off\n");
     }
-    Ok(())
 }
 
 impl Shared {
-    /// After an unbind stopped the firmware and dropped its session: the domain goes off, so
-    /// the next boot of the firmware starts from reset.
     pub(super) fn power_off_after_stop(&self) {
-        // SAFETY: `dev` is the live GPU device.
-        let reset = unsafe { asahi_g17_asc_reset(self.dev.as_raw().cast()) };
-        if reset != 0 && reset != -(bindings::EOPNOTSUPP as i32) {
-            dev_warn!(self.dev.as_ref(), "GPU coprocessor reset: {}\n", reset);
-        }
-        if reset == 0 {
-            crate::boot_memory::put_back(self.dev.as_ref());
-        }
-        self.pmp_request(false);
-        let _ = self.power_auto_off();
-        let _ = self.power_lower();
+        // Only a successful boot hands us a snapshot. Unbind and Drop can both stop us.
+        let Some(memory) = self.boot_memory.lock().take() else { return };
+        power_off_after_stop(self.dev.as_ref(), Some(memory));
     }
 }
 

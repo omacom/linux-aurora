@@ -153,6 +153,7 @@ struct spihid_apple {
 	/* devm_kzalloc leaves this SPIHID_PWR_OFF. */
 	atomic_t power;
 
+	bool irq_enabled;
 	bool irq_wake_enabled;
 };
 
@@ -1109,11 +1110,33 @@ static void spihid_apple_setup_spi_msgs(struct spihid_apple *spihid)
 	spi_message_add_tail(&spihid->status_transfer, &spihid->tx_msg);
 }
 
-static int spihid_apple_setup_spi(struct spihid_apple *spihid)
+static int spihid_start_controller(struct spihid_apple *spihid, bool reset)
 {
-	spihid_apple_setup_spi_msgs(spihid);
+	struct spihid_apple_ops *ops = spihid->ops;
+	int err = 0;
 
-	return spihid->ops->power_on(spihid->ops);
+	if (reset)
+		err = ops->power_on(ops);
+	if (!err)
+		err = ops->enable_irq(ops);
+	if (err) {
+		/* Stop waiting writers and undo even a partial reset. */
+		spihid_set_power(spihid, SPIHID_PWR_OFF);
+		ops->power_off(ops);
+		return err;
+	}
+
+	spihid->irq_enabled = true;
+	return 0;
+}
+
+static void spihid_disable_irq(struct spihid_apple *spihid)
+{
+	/* A failed reset leaves the IRQ disabled across the next sleep. */
+	if (spihid->irq_enabled) {
+		spihid->ops->disable_irq(spihid->ops);
+		spihid->irq_enabled = false;
+	}
 }
 
 static int spihid_register_hid_device(struct spihid_apple *spihid,
@@ -1196,7 +1219,7 @@ static void spihid_apple_core_stop(struct spihid_apple *spihid)
 	 */
 	spihid_set_power(spihid, SPIHID_PWR_OFF);
 
-	spihid->ops->disable_irq(spihid->ops);
+	spihid_disable_irq(spihid);
 
 	spihid_destroy_hid_device(&spihid->aux);
 	spihid_destroy_hid_device(&spihid->tp);
@@ -1259,12 +1282,10 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 	spin_lock_init(&spihid->reply_lock);
 
 	/* Init spi transfer buffers and power device on */
-	err = spihid_apple_setup_spi(spihid);
-	if (err < 0)
-		goto error;
-
-	/* enable HID irq */
-	spihid->ops->enable_irq(spihid->ops);
+	spihid_apple_setup_spi_msgs(spihid);
+	err = spihid_start_controller(spihid, true);
+	if (err)
+		return dev_err_probe(dev, err, "failed to start controller\n");
 
 	// wait for boot message
 	err = wait_event_interruptible_timeout(spihid->wait,
@@ -1291,7 +1312,9 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 
 	/* request device information */
 	dev_dbg(dev, "request device info");
-	spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
+	err = spihid_apple_request(spihid, 0xd0, 0x20, 0x01, 0xd0, 0, NULL, 0, NULL);
+	if (err < 0)
+		goto err_stop;
 	err = wait_event_interruptible_timeout(spihid->wait, spihid->vendor_id,
 					       SPIHID_DEF_WAIT);
 	if (err == 0)
@@ -1329,7 +1352,6 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 	return 0;
 err_stop:
 	spihid_apple_core_stop(spihid);
-error:
 	return err;
 }
 EXPORT_SYMBOL_GPL(spihid_apple_core_probe);
@@ -1347,7 +1369,7 @@ void spihid_apple_core_shutdown(struct spi_device *spi)
 	spihid_set_power(spihid, SPIHID_PWR_OFF);
 
 	/* disable irq */
-	spihid->ops->disable_irq(spihid->ops);
+	spihid_disable_irq(spihid);
 
 	/* power SPI device down */
 	spihid->ops->power_off(spihid->ops);
@@ -1364,6 +1386,9 @@ static int spihid_apple_core_suspend(struct device *dev)
 	 * counted as a wakeup event after every wake.
 	 */
 	bool wake = device_may_wakeup(dev) && !pm_suspend_via_firmware();
+
+	if (!spihid->irq_enabled)
+		return 0;
 
 	if (spihid->tp.hid) {
 		ret = hid_driver_suspend(spihid->tp.hid, PMSG_SUSPEND);
@@ -1389,7 +1414,7 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid_flush_led_reports(spihid);
 
 	/* Save some power */
-	spihid->ops->disable_irq(spihid->ops);
+	spihid_disable_irq(spihid);
 
 	/*
 	 * A wakeup device stays powered: the controller asserts its
@@ -1424,8 +1449,9 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 	spihid_set_power(spihid, SPIHID_PWR_BOOT);
 	spihid->status_booted = false;
 
-	spihid->ops->power_on(spihid->ops);
-	spihid->ops->enable_irq(spihid->ops);
+	err = spihid_start_controller(spihid, true);
+	if (err)
+		return err;
 
 	err = wait_event_interruptible_timeout(spihid->wait,
 					       spihid->status_booted,
@@ -1453,14 +1479,16 @@ static int spihid_apple_core_resume(struct device *dev)
 			dev_warn(dev, "Failed to disable irq wake: %d\n", err);
 		spihid->irq_wake_enabled = false;
 		/* Still powered and booted: just take interrupts again. */
-		spihid->ops->enable_irq(spihid->ops);
-		err = 0;
+		err = spihid_start_controller(spihid, false);
 	} else {
 		err = spihid_wake_controller(spihid);
 	}
-	if (err)
+	if (err) {
 		dev_warn(dev, "SPI HID controller resume incomplete: %d\n",
 			 err);
+		if (!spihid->irq_enabled)
+			return err;
+	}
 
 	if (spihid->tp.hid)
 		ret_tp = hid_driver_reset_resume(spihid->tp.hid);

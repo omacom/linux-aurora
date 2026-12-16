@@ -363,3 +363,6 @@
 };
 
 /* The array waits for the display indicator; no low-power capture PCM here. */
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+};

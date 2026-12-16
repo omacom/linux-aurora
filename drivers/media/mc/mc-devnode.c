@@ -308,6 +308,7 @@ static int __init media_devnode_init(void)
 		return -EIO;
 	}
 
+	media_debugfs_root = debugfs_create_dir(MEDIA_NAME, NULL);
 	return 0;
 }
 

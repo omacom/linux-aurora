@@ -4,9 +4,25 @@
 
 #include <core/subdev.h>
 
+struct nvkm_iccsense_rail;
+
+struct nvkm_iccsense_pmu_sensor {
+	bool valid;
+	u8 extdev_id;
+	u8 type;
+	u8 i2c_port;
+	u8 addr;
+	u16 config;
+	u8 rail_mask;
+	u32 uohm[3];
+};
+
 struct nvkm_iccsense {
 	struct nvkm_subdev subdev;
 	bool data_valid;
+	bool pmu_plm_locked;
+	struct nvkm_iccsense_rail *pmu_rail;
+	struct nvkm_iccsense_pmu_sensor pmu_sensor;
 	struct list_head sensors;
 	struct list_head rails;
 

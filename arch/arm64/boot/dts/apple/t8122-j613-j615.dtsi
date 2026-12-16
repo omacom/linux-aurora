@@ -53,6 +53,8 @@
 
 &aop_audio {
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 /* The sensor is on the logic board, in the base. */
@@ -140,6 +142,8 @@
 &isp {
 	apple,platform-id = <18>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 /* Touch ID */

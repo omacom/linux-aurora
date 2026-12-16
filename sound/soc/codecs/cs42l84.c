@@ -1124,6 +1124,21 @@ static const struct cs42l84_irq_params irq_params_table[] = {
 };
 
 /*
+ * A seated plug need not generate another edge. Retry a failed live
+ * sense read once, including the confirmation after DCID has cleared
+ * the sticky edges. Never retry the clear-on-read interrupt register.
+ */
+static int cs42l84_read_plug_status(struct cs42l84_private *cs42l84, unsigned int *reg)
+{
+	int ret;
+
+	ret = regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, reg);
+	if (ret)
+		ret = regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, reg);
+	return ret;
+}
+
+/*
  * Poll for Apple remote button pulses while a mic-equipped headset is
  * attached. CS42L84 has no known interrupt source for these (the only
  * entry in irq_params_table is TSRS plug/unplug), so this polls the two
@@ -1145,7 +1160,7 @@ static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
 	unsigned int reg;
 	u8 state;
 
-	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+	if (cs42l84_read_plug_status(cs42l84, &reg))
 		return false;
 
 	if (cs42l84->ring_detect)
@@ -1991,11 +2006,11 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE);
 
-	/* Save the initial status of the tip sense */
-	regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
-	cs42l84->tip_state = (((char) reg) &
-		      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-		      CS42L84_TS_PLUG_SHIFT;
+	/* A failed read cannot establish a plug. Leave it to the next edge. */
+	if (cs42l84_read_plug_status(cs42l84, &reg))
+		cs42l84->tip_state = CS42L84_TRANS;
+	else
+		cs42l84->tip_state = FIELD_GET(CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, reg);
 
 	/* Set mic-detection threshold */
 	regmap_update_bits(cs42l84->regmap,
@@ -2014,6 +2029,23 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_CLAMP_DISABLE, 1, 1);
 
+}
+
+/*
+ * Called with irq_lock held after cs42l84_setup_plug_detect(). A seated
+ * plug already matches tip_state, so the IRQ handler may see no change.
+ * Detect it now for set_jack() and only unmask the ring if it stayed in.
+ */
+static void cs42l84_tip_detect_setup(struct cs42l84_private *cs42l84)
+{
+	cs42l84->ring_state = CS42L84_UNPLUG;
+	if (cs42l84->tip_state == CS42L84_PLUG)
+		cs42l84_detect_hs(cs42l84);
+
+	if (cs42l84->tip_state == CS42L84_PLUG)
+		cs42l84_set_interrupt_masks(cs42l84, 0);
+	else
+		cs42l84_set_interrupt_masks(cs42l84, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
 }
 
 /*
@@ -2190,8 +2222,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 			cs42l84->tip_state = CS42L84_UNPLUG;
 		}
 	} else {
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+		cs42l84_tip_detect_setup(cs42l84);
 	}
 
 	mutex_unlock(&cs42l84->irq_lock);
@@ -2493,23 +2524,14 @@ static void cs42l84_resume_plug_detect(struct cs42l84_private *cs42l84)
 			cs42l84->hs_type = 0;
 			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
 		}
-	} else if (cs42l84->tip_state == CS42L84_PLUG) {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		cs42l84_detect_hs(cs42l84);
-		if (cs42l84->tip_state == CS42L84_PLUG)
-			cs42l84_set_interrupt_masks(cs42l84, 0);
-		else
-			cs42l84_set_interrupt_masks(cs42l84,
-						    CS42L84_RS_PLUG |
-						    CS42L84_RS_UNPLUG);
 	} else {
-		cs42l84->ring_state = CS42L84_UNPLUG;
-		/* As on an unplug: the cache may hold a headset's bias */
-		cs42l84_revert_hs(cs42l84);
-		cs42l84->hs_type = 0;
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
-		cs42l84_set_interrupt_masks(cs42l84,
-					    CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+		if (cs42l84->tip_state != CS42L84_PLUG) {
+			/* The cache may still hold the old headset's bias. */
+			cs42l84_revert_hs(cs42l84);
+			cs42l84->hs_type = 0;
+			snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		}
+		cs42l84_tip_detect_setup(cs42l84);
 	}
 }
 

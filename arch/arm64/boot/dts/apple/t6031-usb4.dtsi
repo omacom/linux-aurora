@@ -167,6 +167,17 @@
 						<0 0 0 4 &usb4_0_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec0_piodma: dma@722000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x7 0x22000000 0x0 0x4000>,
+			      <0x7 0x22004000 0x0 0x4000>,
+			      <0x7 0x22008000 0x0 0x4000>,
+			      <0x7 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_0_pcie_dart 15>;
+		};
 	};
 
 	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
@@ -256,6 +267,17 @@
 						<0 0 0 4 &usb4_1_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec1_piodma: dma@b22000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xb 0x22000000 0x0 0x4000>,
+			      <0xb 0x22004000 0x0 0x4000>,
+			      <0xb 0x22008000 0x0 0x4000>,
+			      <0xb 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_1_pcie_dart 15>;
+		};
 	};
 
 	usb4_2_pcie_tunnel: usb4-pcie-tunnel-2 {
@@ -344,6 +366,17 @@
 						<0 0 0 3 &usb4_2_pcie_port 0 0 0 2>,
 						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
 			};
+		};
+
+		apciec2_piodma: dma@f22000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xf 0x22000000 0x0 0x4000>,
+			      <0xf 0x22004000 0x0 0x4000>,
+			      <0xf 0x22008000 0x0 0x4000>,
+			      <0xf 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_2_pcie_dart 15>;
 		};
 	};
 };

@@ -7,6 +7,7 @@
 
 #include <linux/bits.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/dma-mapping.h>
 #include <linux/device.h>
 #include <linux/init.h>
@@ -132,6 +133,8 @@
 #define T8152_SRAM_BASE		0x1000
 #define T8152_SRAM_BLOCK	1024
 #define SRAM_SIZE_MASK		GENMASK(15, 0)
+#define SRAM_SIZE_MAX		0x10000U
+#define SRAM_BLOCKS_MAX		64
 
 #define REG_TX_INTSTATE(idx)		(0x0030 + (idx) * 4)
 #define REG_RX_INTSTATE(idx)		(0x0040 + (idx) * 4)
@@ -218,10 +221,10 @@ struct admac_chan {
 struct admac_sram {
 	u32 size;
 	/*
-	 * SRAM_CARVEOUT has 16-bit fields, so the SRAM cannot be larger than
-	 * 64K and a 32-bit bitfield over 2K blocks covers it.
+	 * SRAM_CARVEOUT has 16-bit base/size fields, so usable SRAM is at most
+	 * 64 KiB; with 1 KiB blocks on T8152 that requires up to 64 bits.
 	 */
-	u32 allocated;
+	DECLARE_BITMAP(allocated, SRAM_BLOCKS_MAX);
 };
 
 struct admac_data {
@@ -274,25 +277,28 @@ struct admac_hw {
 	bool t8152_layout;
 };
 
+static unsigned int admac_sram_nblocks(u32 size, u32 first, u32 block)
+{
+	u32 limit = min(size, SRAM_SIZE_MAX);
+
+	if (limit <= first)
+		return 0;
+
+	return min_t(unsigned int, (limit - first) / block, SRAM_BLOCKS_MAX);
+}
+
 static int admac_alloc_sram_carveout(struct admac_data *ad,
 				     enum dma_transfer_direction dir,
 				     u32 *out)
 {
 	struct admac_sram *sram;
-	int i, ret = 0, nblocks;
+	u32 tx_size, rx_size;
 	u32 first = 0, block = SRAM_BLOCK;
+	unsigned int start = ad->split_channels ? 1 : 0;
+	unsigned int nblocks, i;
+	int ret = 0;
 
-	ad->txcache.size = readl_relaxed(ad->base + REG_TX_SRAM_SIZE);
-	ad->rxcache.size = readl_relaxed(ad->base + REG_RX_SRAM_SIZE);
-	/* T8132 reports channel metadata in the upper half of these words. */
-	if (ad->split_channels) {
-		ad->txcache.size &= GENMASK(15, 0);
-		ad->rxcache.size &= GENMASK(15, 0);
-	}
 	if (ad->t8152_layout) {
-		/* bits 31:24 are the channel count */
-		ad->txcache.size &= SRAM_SIZE_MASK;
-		ad->rxcache.size &= SRAM_SIZE_MASK;
 		first = T8152_SRAM_BASE;
 		block = T8152_SRAM_BLOCK;
 	}
@@ -304,15 +310,26 @@ static int admac_alloc_sram_carveout(struct admac_data *ad,
 
 	mutex_lock(&ad->cache_alloc_lock);
 
-	nblocks = sram->size > first ? (sram->size - first) / block : 0;
-	for (i = ad->split_channels ? 1 : 0; i < nblocks; i++)
-		if (!(sram->allocated & BIT(i)))
-			break;
+	tx_size = readl_relaxed(ad->base + REG_TX_SRAM_SIZE);
+	rx_size = readl_relaxed(ad->base + REG_RX_SRAM_SIZE);
+	/*
+	 * T8132 reports channel metadata in bits 31:16 and T8152 reports the
+	 * channel count in bits 31:24.
+	 */
+	if (ad->split_channels || ad->t8152_layout) {
+		tx_size &= SRAM_SIZE_MASK;
+		rx_size &= SRAM_SIZE_MASK;
+	}
+	ad->txcache.size = tx_size;
+	ad->rxcache.size = rx_size;
+
+	nblocks = admac_sram_nblocks(sram->size, first, block);
+	i = start < nblocks ? find_next_zero_bit(sram->allocated, nblocks, start) : nblocks;
 
 	if (i < nblocks) {
 		*out = FIELD_PREP(CHAN_SRAM_CARVEOUT_BASE, first + i * block) |
 			FIELD_PREP(CHAN_SRAM_CARVEOUT_SIZE, block);
-		sram->allocated |= BIT(i);
+		__set_bit(i, sram->allocated);
 	} else {
 		ret = -EBUSY;
 	}
@@ -329,7 +346,8 @@ static void admac_free_sram_carveout(struct admac_data *ad,
 	struct admac_sram *sram;
 	u32 base = FIELD_GET(CHAN_SRAM_CARVEOUT_BASE, carveout);
 	u32 first = 0, block = SRAM_BLOCK;
-	int i;
+	unsigned int start = ad->split_channels ? 1 : 0;
+	unsigned int nblocks, i;
 
 	if (ad->t8152_layout) {
 		first = T8152_SRAM_BASE;
@@ -341,12 +359,20 @@ static void admac_free_sram_carveout(struct admac_data *ad,
 	else
 		sram = &ad->rxcache;
 
-	if (WARN_ON(base < first || base >= sram->size))
-		return;
-
 	mutex_lock(&ad->cache_alloc_lock);
+	nblocks = admac_sram_nblocks(sram->size, first, block);
+	if (base < first || (base - first) % block) {
+		mutex_unlock(&ad->cache_alloc_lock);
+		dev_warn_ratelimited(ad->dev, "invalid SRAM carveout base %#x\n", base);
+		return;
+	}
 	i = (base - first) / block;
-	sram->allocated &= ~BIT(i);
+	if (i < start || i >= nblocks) {
+		mutex_unlock(&ad->cache_alloc_lock);
+		dev_warn_ratelimited(ad->dev, "out-of-range SRAM carveout base %#x\n", base);
+		return;
+	}
+	__clear_bit(i, sram->allocated);
 	mutex_unlock(&ad->cache_alloc_lock);
 }
 
@@ -742,7 +768,7 @@ static u32 admac_display_intmask(struct admac_chan *adchan)
 static void admac_start_chan(struct admac_chan *adchan)
 {
 	struct admac_data *ad = adchan->host;
-	u32 startbit = 1 << (adchan->no / 2);
+	u32 startbit = BIT(adchan->no / 2);
 
 	if (ad->display) {
 		admac_display_clear_status(ad, adchan->no);
@@ -776,7 +802,7 @@ static void admac_start_chan(struct admac_chan *adchan)
 static void admac_stop_chan(struct admac_chan *adchan)
 {
 	struct admac_data *ad = adchan->host;
-	u32 stopbit = 1 << (adchan->no / 2);
+	u32 stopbit = BIT(adchan->no / 2);
 
 	switch (admac_chan_direction(adchan->no)) {
 	case DMA_MEM_TO_DEV:
@@ -1682,17 +1708,25 @@ static const struct dev_pm_ops admac_pm_ops = {
 	RUNTIME_PM_OPS(admac_runtime_suspend, admac_runtime_resume, NULL)
 };
 
+static void admac_kill_tasklets(struct admac_data *ad)
+{
+	int i;
+
+	for (i = 0; i < ad->nchannels; i++)
+		tasklet_kill(&ad->channels[i].tasklet);
+}
+
 static int admac_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct admac_data *ad;
 	struct dma_device *dma;
 	const struct admac_hw *hw;
-	int nchannels;
+	u32 nchannels;
 	int err, irq, i;
 
 	err = of_property_read_u32(np, "dma-channels", &nchannels);
-	if (err || nchannels > NCHANNELS_MAX) {
+	if (err || !nchannels || nchannels > NCHANNELS_MAX) {
 		dev_err(&pdev->dev, "missing or invalid dma-channels property\n");
 		return -EINVAL;
 	}
@@ -1781,7 +1815,7 @@ static int admac_probe(struct platform_device *pdev)
 			BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
 
 	INIT_LIST_HEAD(&dma->channels);
-	for (i = 0; i < nchannels; i++) {
+	for (i = 0; i < ad->nchannels; i++) {
 		struct admac_chan *adchan = &ad->channels[i];
 
 		adchan->host = ad;
@@ -1839,6 +1873,7 @@ disable_pm:
 put_pm:
 	pm_runtime_put_noidle(ad->dev);
 	free_irq(ad->irq, ad);
+	admac_kill_tasklets(ad);
 free_reset:
 	reset_control_rearm(ad->rstc);
 	return err;
@@ -1853,6 +1888,7 @@ static void admac_remove(struct platform_device *pdev)
 	pm_runtime_disable(ad->dev);
 	pm_runtime_dont_use_autosuspend(ad->dev);
 	free_irq(ad->irq, ad);
+	admac_kill_tasklets(ad);
 	reset_control_rearm(ad->rstc);
 }
 
