@@ -11205,7 +11205,9 @@ static const u32 t8132_ps_aon_macos_on[] = {
 
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
- *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
+ *  - s2idle_ps_off: fpwm1, qspi, dptx_phy, dpa4 (no wake sources; active
+ *    DT-enabled dpa_p (0x2e0), the always-on parent of ps_sio_cpu and
+ *    ps_dpa0..4, is excluded)
  *  - s2idle_ps_extra: pms_c1ppt, soc_rc, spi0/1/3/5
  *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
  *    deep sleep. Active DT domains such as i2c0-4, aes, spi2/4 are excluded.)
@@ -11213,7 +11215,7 @@ static const u32 t8132_ps_aon_macos_on[] = {
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
 static const u32 t8132_s2idle_ps_off[] = {
-	0x278, 0x2e0, 0x3c0, 0x3c8, 0x4c0,
+	0x278, 0x3c0, 0x3c8, 0x4c0,
 };
 
 static const u32 t8132_s2idle_ps_extra[] = {
