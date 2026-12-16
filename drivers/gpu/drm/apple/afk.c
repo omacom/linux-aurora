@@ -4967,6 +4967,15 @@ void afk_pause_rx(struct apple_dcp_afkep *ep)
 		flush_workqueue(ep->tx_wq);
 }
 
+static bool afk_pause_rx_workers_busy_locked(struct apple_dcp_afkep *ep)
+{
+	/* Pairs with release decrements in RX and compact reply workers. */
+	return ep->rx_admitted || ep->tx_active ||
+	       atomic_read_acquire(&ep->sleep_jobs) ||
+	       ep->compact_rx.received ||
+	       work_busy(&ep->service_work);
+}
+
 int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 {
 	unsigned long flags;
@@ -4976,11 +4985,22 @@ int afk_pause_rx_check(struct apple_dcp_afkep *ep)
 		return 0;
 
 	spin_lock_irqsave(&ep->lock, flags);
-	/* Pairs with release decrements in RX and compact reply workers. */
-	busy = ep->late_rx || ep->rx_count || ep->tx_active ||
-	       atomic_read_acquire(&ep->sleep_jobs) ||
-	       ep->compact_rx.received ||
-	       work_busy(&ep->service_work);
+	busy = ep->late_rx || ep->rx_count ||
+	       afk_pause_rx_workers_busy_locked(ep);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return busy ? -EBUSY : 0;
+}
+
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	busy = afk_pause_rx_workers_busy_locked(ep);
 	spin_unlock_irqrestore(&ep->lock, flags);
 	return busy ? -EBUSY : 0;
 }

@@ -6867,10 +6867,12 @@ static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *dcp)
 		afk_pause_rx(iomfb_m4_ext_afk_ep(dcp, i));
 }
 
-static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp)
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp, bool allow_deferred)
 {
 	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
-		int ret = afk_pause_rx_check(iomfb_m4_ext_afk_ep(dcp, i));
+		struct apple_dcp_afkep *ep = iomfb_m4_ext_afk_ep(dcp, i);
+		int ret = allow_deferred ? afk_pause_rx_quiescent(ep) :
+					   afk_pause_rx_check(ep);
 
 		if (ret)
 			return ret;
@@ -6936,11 +6938,12 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	struct dcp_m4_runtime *r = dcp->runtime;
 	ktime_t start = ktime_get();
 	bool prepared[2] = {}, rx_held = false, cpu_off = false, cpu_reset;
+	bool dart_failed = false;
 	unsigned int afk_paused = 0;
 	unsigned long flags;
 	__le32 zero = 0;
 	const char *step = "DART owner";
-	int ret, recover;
+	int ret, recover, dart_err = 0, pmgr_off_err = 0;
 
 	lockdep_assert_held(&dcp->lock);
 	if (dcp->ext_stopped || dcp->gated)
@@ -7003,7 +7006,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		 */
 		step = "AFK RX pause";
 		iomfb_m4_ext_afk_pause_rx(dcp);
-		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp, false);
 		if (ret)
 			iomfb_m4_ext_afk_resume_rx(dcp, true);
 	}
@@ -7033,9 +7036,17 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	} else {
 		goto fail;
 	}
+	/*
+	 * During a deep sleep (!runtime), the display was already released before
+	 * this stop and the CPU is about to power off and restart from reset on
+	 * wake. Keep checking AFK worker quiescence, but allow unadmitted deferred
+	 * RX words buffered while rx_paused (such as delayed replies to a timed-out
+	 * set_hpd(0)/release_display) that are discarded on wake. During runtime
+	 * idle, any late AFK word still interrupts the stop.
+	 */
 	if (!ret) {
 		step = "late AFK";
-		ret = iomfb_m4_ext_afk_rx_check(dcp);
+		ret = iomfb_m4_ext_afk_rx_check(dcp, !runtime);
 	}
 	if (ret)
 		goto unwind;
@@ -7050,12 +7061,14 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 		step = "firmware DART";
 		ret = iomfb_m4_ext_dart_off(dcp->ext_darts[0]);
 	}
-	if (!ret) {
-		/* Its CPU domain off: the CPU then starts from reset, as after the sleep. */
-		step = "CPU domain";
-		cpu_off = true;
-		ret = apple_pmgr_ps_consumer_off(dcp->dev);
+	if (ret) {
+		dart_failed = true;
+		goto unwind;
 	}
+	/* Its CPU domain off: the CPU then starts from reset, as after the sleep. */
+	step = "CPU domain";
+	cpu_off = true;
+	ret = apple_pmgr_ps_consumer_off(dcp->dev);
 	if (ret)
 		goto unwind;
 	WRITE_ONCE(dcp->ext_idle_stopped, runtime);
@@ -7082,20 +7095,46 @@ unwind:
 	else
 		dev_err(dcp->dev, "external DCP stop failed at %s: %d; restarting it\n",
 			step, ret);
+	/*
+	 * Once RTKit has idled and CPU_RUN is cleared, T8132 DCP firmware does not
+	 * answer an in-place apple_rtkit_wake(); it comes back only from a
+	 * CPU-domain reset through apple_rtkit_wake_retained(). Power both DARTs
+	 * and the CPU domain off first when unwinding before reaching them, unless
+	 * a DART itself failed to power off (never drop PMGR under an unsaved DART).
+	 */
+	if (!cpu_off && !dart_failed && !iomfb_m4_ext_afk_rx_check(dcp, true)) {
+		WRITE_ONCE(dcp->gated, true);
+		WRITE_ONCE(r->qualified, false);
+		dart_err = iomfb_m4_ext_dart_off(dcp->ext_darts[1]);
+		if (!dart_err)
+			dart_err = iomfb_m4_ext_dart_off(dcp->ext_darts[0]);
+		if (!dart_err) {
+			cpu_off = true;
+			pmgr_off_err = apple_pmgr_ps_consumer_off(dcp->dev);
+		}
+	}
 	/* Only a CPU whose own domain went off starts from reset. */
 	cpu_reset = cpu_off && apple_pmgr_ps_consumer_is_off(dcp->dev);
 	recover = cpu_off ? apple_pmgr_ps_consumer_on(dcp->dev) : 0;
-	recover = recover ?: apple_dart_cio_on(dcp->ext_darts[0]) ?:
-		  apple_dart_cio_on(dcp->ext_darts[1]);
+	if (!recover) {
+		int on0 = apple_dart_cio_on(dcp->ext_darts[0]);
+		int on1 = apple_dart_cio_on(dcp->ext_darts[1]);
+
+		recover = on0 ?: on1 ?: dart_err;
+	}
 	if (!recover && cpu_reset) {
+		/* Discard pre-reset runtime messages while RX is still held. */
+		spin_lock_irqsave(&dcp->state_lock, flags);
+		r->head = 0;
+		r->count = 0;
+		reinit_completion(&r->received);
+		spin_unlock_irqrestore(&dcp->state_lock, flags);
 		/* Start it as after the sleep; keep AFK RX deferred until RTKit is ON. */
 		iomfb_m4_ext_afk_pause_rx(dcp);
 		recover = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	} else if (!recover) {
-		/* A CPU only stopped resumes where it idled. */
-		recover = iomfb_m4_cpu_run(dcp, true);
-		apple_rtkit_resume_rx(dcp->rtkit);
-		recover = recover ?: apple_rtkit_wake(dcp->rtkit);
+		/* CPU domain did not reset; T8132 DCP cannot wake in place. */
+		recover = pmgr_off_err ?: ret;
 	}
 	for (unsigned int i = 0; i < 2; i++)
 		recover = apple_dart_cio_finish(dcp->ext_darts[i]) ?: recover;
@@ -7104,19 +7143,16 @@ unwind:
 		recover = READ_ONCE(dcp->error);
 	}
 	dcp->ext_stopped = false;
-	if (!recover) {
-		if (cpu_reset)
-			recover = iomfb_m4_ext_reset_finish(dcp);
-		else
-			iomfb_m4_ext_afk_resume_rx(dcp, true);
-	}
+	if (!recover)
+		recover = iomfb_m4_ext_reset_finish(dcp);
 	if (!recover)
 		recover = iomfb_m4_ext_afk_open_tx(dcp, afk_paused, true);
 	if (recover) {
+		WRITE_ONCE(dcp->gated, true);
 		iomfb_m4_ext_afk_pause_rx(dcp);
 		dev_err(dcp->dev, "external DCP restart failed: %d\n", recover);
 		dcp_m4_failed(dcp, recover);
-		return ret;
+		return recover;
 	}
 	return ret;
 fail:
@@ -7158,7 +7194,7 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 
 	lockdep_assert_held(&dcp->lock);
 	if (!dcp->ext_stopped)
-		return 0;
+		return READ_ONCE(dcp->error);
 	ret = READ_ONCE(dcp->error);
 	if (!ret)
 		ret = apple_pmgr_ps_consumer_on(dcp->dev);

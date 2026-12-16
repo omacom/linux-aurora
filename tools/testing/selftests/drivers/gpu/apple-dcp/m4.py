@@ -808,7 +808,8 @@ struct apple_dart_cio { int unused; };
 struct apple_dcp_afkep { int unused; };
 struct dptx_port { bool enabled,connected; void *service; };
 struct apple_dcp { bool t8132_release_late; struct dptx_port dptxport[2]; struct apple_dcp_afkep *dptxep; };
-struct dcp_m4_runtime { unsigned count; bool ext_qn, qualified; };
+struct dcp_m4_runtime { unsigned head, count; int received; bool ext_qn, qualified; };
+static void reinit_completion(int *c) { *c = 0; }
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
@@ -825,7 +826,11 @@ struct iomfb_m4 {
 };
 static char steps[512];
 static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
-static bool tx_open=true,rx_open=true,wake_fails;
+static bool tx_open=true,rx_open=true,wake_fails,late_afk_deferred,late_afk_worker,pmgr_is_off_val=true;
+static int pmgr_off_ret,pmgr_on_ret;
+static unsigned afk_rx_checks,late_msg_count,dart_off_fail_at,dart_off_calls,dart_on_calls[2];
+static struct apple_dart_cio *g_darts[2];
+static struct dcp_m4_runtime *g_runtime;
 static void dcp_m4_failed(struct iomfb_m4 *d,int error) { if(!d->error) d->error=error; }
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r) { (void)r; return 0; }
 static int dcp_m4_runtime_health(struct dcp_m4_runtime *r) { (void)r; return 0; }
@@ -838,7 +843,15 @@ static struct apple_dcp_afkep *iomfb_m4_ext_afk_ep(struct iomfb_m4 *d,unsigned i
 static int iomfb_m4_ext_afk_pause_tx(struct iomfb_m4 *d,unsigned *n) { (void)d; tx_open=false; *n=DCP_M4_EXT_AFK_SLOTS; return 0; }
 static int iomfb_m4_ext_afk_open_tx(struct iomfb_m4 *d,unsigned n,bool ungate) { (void)n; tx_open=true; if(ungate) d->gated=false; return 0; }
 static int iomfb_m4_ext_afk_recheck(struct iomfb_m4 *d) { (void)d; return 0; }
-static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d) { (void)d; return 0; }
+static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *d,bool allow_deferred) {
+    (void)d;
+    afk_rx_checks++;
+    if (afk_rx_checks >= 2) {
+        if (late_afk_worker) return -EBUSY;
+        if (late_afk_deferred && !allow_deferred) return -EBUSY;
+    }
+    return 0;
+}
 static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *d) { (void)d; rx_open=false; }
 static void iomfb_m4_ext_afk_resume_rx(struct iomfb_m4 *d,bool replay) { (void)d; assert(replay); rx_open=true; }
 static void afk_compact_orphans_drop(struct apple_dcp_afkep *e) { (void)e; }
@@ -848,20 +861,37 @@ static int apple_rtkit_idle(struct apple_rtkit *r) { (void)r; trace("idle"); ret
 static void apple_rtkit_hold_rx(struct apple_rtkit *r) { (void)r; }
 static void apple_rtkit_resume_rx(struct apple_rtkit *r) { (void)r; }
 static int apple_rtkit_poll(struct apple_rtkit *r) { (void)r; return 0; }
-static void apple_rtkit_flush_rx(struct apple_rtkit *r) { (void)r; }
-static int apple_rtkit_wake(struct apple_rtkit *r) { (void)r; return 0; }
+static void apple_rtkit_flush_rx(struct apple_rtkit *r) {
+    (void)r;
+    if (late_msg_count && g_runtime) {
+        g_runtime->count = late_msg_count;
+        g_runtime->head = 3;
+        g_runtime->received = 1;
+        late_msg_count = 0;
+    }
+}
 static int iomfb_m4_cpu_run(struct iomfb_m4 *d,bool run) { (void)d; trace(run?"run":"stop"); return 0; }
 static int iomfb_m4_cpu_start(void *d) { return iomfb_m4_cpu_run(d,true); }
 static int apple_rtkit_wake_retained(struct apple_rtkit *r,int (*start)(void *),void *ctx)
 { (void)r; assert(!rx_open && !tx_open); trace("wake"); return wake_fails?-ETIMEDOUT:start(ctx); }
 static int apple_pmgr_ps_consumer_check(struct device *d) { (void)d; return 0; }
-static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; trace("cpu-off"); return 0; }
-static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; trace("cpu-on"); return 0; }
-static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return true; }
+static int apple_pmgr_ps_consumer_off(struct device *d) { (void)d; trace("cpu-off"); return pmgr_off_ret; }
+static int apple_pmgr_ps_consumer_on(struct device *d) { (void)d; trace("cpu-on"); return pmgr_on_ret; }
+static bool apple_pmgr_ps_consumer_is_off(struct device *d) { (void)d; return pmgr_is_off_val; }
 static int apple_dart_cio_prepare(struct apple_dart_cio *d) { (void)d; return 0; }
 static int apple_dart_cio_prepare_runtime(struct apple_dart_cio *d) { (void)d; return 0; }
-static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) { (void)d; trace("dart-off"); return 0; }
-static int apple_dart_cio_on(struct apple_dart_cio *d) { (void)d; trace("dart-on"); return 0; }
+static int iomfb_m4_ext_dart_off(struct apple_dart_cio *d) {
+    (void)d;
+    dart_off_calls++;
+    trace("dart-off");
+    return (dart_off_fail_at && dart_off_calls == dart_off_fail_at) ? -EBUSY : 0;
+}
+static int apple_dart_cio_on(struct apple_dart_cio *d) {
+    if (d == g_darts[0]) dart_on_calls[0]++;
+    if (d == g_darts[1]) dart_on_calls[1]++;
+    trace("dart-on");
+    return 0;
+}
 static int apple_dart_cio_finish(struct apple_dart_cio *d) { (void)d; return 0; }
 ''' + '\n'.join(block(backend, name) for name in (
         'static int iomfb_m4_ext_reset_finish(', 'static int iomfb_m4_ext_stop(',
@@ -894,7 +924,83 @@ int main(void)
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         assert(tx_open && rx_open);
     }
+    g_runtime = &r;
+    g_darts[0] = &darts[0];
+    g_darts[1] = &darts[1];
+
+    /* Deep sleep allows unadmitted deferred AFK words buffered while rx_paused. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true;
+    r.qualified=true;
+    assert(!iomfb_m4_ext_stop(&dcp,false));
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
+    assert(afk_rx_checks==2 && dcp.ext_stopped && dcp.gated && !dcp.error);
+    steps[0]=0; late_afk_deferred=false;
+    assert(!iomfb_m4_ext_start(&dcp,false));
+    assert(!strcmp(steps,"cpu-on dart-on dart-on wake run "));
+    assert(!dcp.ext_stopped && !dcp.gated && !dcp.error && tx_open && rx_open);
+
+    /* Deep sleep aborts without touching DARTs or PMGR if an AFK worker is busy. */
+    steps[0]=0; afk_rx_checks=0; late_afk_worker=true;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-on dart-on "));
+    assert(!dcp.ext_stopped && dcp.gated && dcp.error==-EBUSY && !tx_open && !rx_open);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_worker=false;
+
+    /* Runtime idle interrupted by late deferred AFK unwinds via CPU-domain reset. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on wake run "));
+    assert(!dcp.ext_stopped && !dcp.gated && !r.qualified && !dcp.error && tx_open && rx_open);
+    late_afk_deferred=false;
+
+    /* Late runtime message unwinds via CPU-domain reset and clears stale RX queue. */
+    steps[0]=0; afk_rx_checks=0; late_msg_count=2;
+    r.qualified=true;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on wake run "));
+    assert(!r.count && !r.head && !r.received);
+    assert(!dcp.ext_stopped && !dcp.gated && !r.qualified && !dcp.error && tx_open && rx_open);
+
+    /* Unwind DART-off failure keeps PMGR on, restores first DART, and fails subsequent ext_start. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; dart_off_calls=0; dart_off_fail_at=2;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off dart-on dart-on "));
+    assert(dart_on_calls[0]==1 && dart_on_calls[1]==1);
+    assert(dcp.error==-EBUSY && dcp.gated && !dcp.ext_stopped && !tx_open && !rx_open);
+    assert(iomfb_m4_ext_start(&dcp,true)==-EBUSY);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false; dart_off_fail_at=0;
+
+    /* Normal-path firmware DART failure uses the same unified failure policy. */
+    steps[0]=0; afk_rx_checks=0; dart_off_calls=0; dart_off_fail_at=2;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,false)==-EBUSY);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off dart-on dart-on "));
+    assert(dart_on_calls[0]==1 && dart_on_calls[1]==1 && dcp.error==-EBUSY && dcp.gated);
+    assert(iomfb_m4_ext_start(&dcp,false)==-EBUSY);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; dart_off_fail_at=0;
+
+    /* Unwind PMGR off failure with is_off=false preserves pmgr_off_err and does not wake. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; pmgr_off_ret=-EIO; pmgr_is_off_val=false;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-EIO);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on dart-on dart-on "));
+    assert(dcp.error==-EIO && dcp.gated && !tx_open && !rx_open);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false;
+    pmgr_off_ret=0; pmgr_is_off_val=true;
+
+    /* Unwind PMGR on failure does not touch DART restore while PMGR is off. */
+    steps[0]=0; afk_rx_checks=0; late_afk_deferred=true; pmgr_on_ret=-ETIMEDOUT;
+    dart_on_calls[0]=dart_on_calls[1]=0;
+    assert(iomfb_m4_ext_stop(&dcp,true)==-ETIMEDOUT);
+    assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off cpu-on "));
+    assert(dart_on_calls[0]==0 && dart_on_calls[1]==0 && dcp.error==-ETIMEDOUT && dcp.gated);
+    dcp.error=0; dcp.gated=false; tx_open=rx_open=true; late_afk_deferred=false; pmgr_on_ret=0;
+
     /* A wake that fails still ends the session. */
+    afk_rx_checks=0;
     assert(!iomfb_m4_ext_stop(&dcp,true));
     wake_fails=true;
     assert(iomfb_m4_ext_start(&dcp,true)==-ETIMEDOUT);

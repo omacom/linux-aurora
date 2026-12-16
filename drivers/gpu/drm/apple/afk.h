@@ -798,6 +798,7 @@ int afk_pause_tx(struct apple_dcp_afkep *ep);
 int afk_pause_recheck(struct apple_dcp_afkep *ep);
 void afk_pause_rx(struct apple_dcp_afkep *ep);
 int afk_pause_rx_check(struct apple_dcp_afkep *ep);
+int afk_pause_rx_quiescent(struct apple_dcp_afkep *ep);
 void afk_compact_rx_reset(struct apple_dcp_afkep *ep);
 void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay);
 int afk_resume_tx(struct apple_dcp_afkep *ep);
