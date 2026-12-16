@@ -86,6 +86,10 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_xart_locator.py -v
           python3 -m unittest discover -s tools/aurora-sep/tests -p test_extract_mesa_calibration.py -v
+      - name: Test attestation export
+        run: |
+          python3 -m unittest tools/aurora-sep/tests/test_export_attestation.py -v
+          python3 -O -m unittest tools/aurora-sep/tests/test_export_attestation.py -v
       - name: Test saved identity readers
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
