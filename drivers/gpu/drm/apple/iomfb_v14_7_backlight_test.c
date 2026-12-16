@@ -145,6 +145,8 @@ static void v14_bl_boards(struct kunit *test)
 	static const char *const j504[] = { "apple,t8122-dcp", "apple,panel-j504" };
 	static const char *const j516c[] = { "apple,t6031-dcp", "apple,panel-j516" };
 	static const char *const j514c[] = { "apple,t6031-dcp", "apple,panel-j514" };
+	static const char *const j514m[] = { "apple,t6034-dcp", "apple,panel-j514" };
+	static const char *const j516m[] = { "apple,t6034-dcp", "apple,panel-j516" };
 	static const char *const t6031_no_panel[] = { "apple,t6031-dcp", NULL };
 	const struct dcp_v14_board *board;
 	bool known;
@@ -168,6 +170,12 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j514c, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j514m, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514m);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j516m, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j516m);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	/* Without a panel node a T8122 or T6031 DCP gets no record. */
 	KUNIT_EXPECT_NULL(test, v14_bl_board(t8122_no_panel, &known));
