@@ -1590,6 +1590,9 @@ struct apple_dcp {
 	bool boot_surface_pending;
 	bool boot_scanout_reserved;
 
+	/* The first power-on must cycle the panel handed over lit. */
+	bool panel_cold_poweron;
+
 	/* enable CRC calculation */
 	bool crc_enabled;
 
