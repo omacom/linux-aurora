@@ -40,8 +40,31 @@ static void diag_failure_counts_start_at_each_probe(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, diag_test_read(test, &counts->capture_frame_errors), 1U);
 }
 
+static void diag_hdcp_emits_every_state(struct kunit *test)
+{
+	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	atomic_t state = ATOMIC_INIT(SEP_DIAG_HDCP_PENDING);
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_GT(test, sep_diag_hdcp_emit(buf, &state), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "pending\n");
+
+	atomic_set(&state, SEP_DIAG_HDCP_READY);
+	KUNIT_ASSERT_GT(test, sep_diag_hdcp_emit(buf, &state), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "ready\n");
+
+	atomic_set(&state, SEP_DIAG_HDCP_ABSENT);
+	KUNIT_ASSERT_GT(test, sep_diag_hdcp_emit(buf, &state), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "absent\n");
+
+	atomic_set(&state, SEP_DIAG_HDCP_QUARANTINED);
+	KUNIT_ASSERT_GT(test, sep_diag_hdcp_emit(buf, &state), 0);
+	KUNIT_EXPECT_STREQ(test, buf, "quarantined\n");
+}
+
 static struct kunit_case diag_shim_test_cases[] = {
 	KUNIT_CASE(diag_failure_counts_start_at_each_probe),
+	KUNIT_CASE(diag_hdcp_emits_every_state),
 	{}
 };
 

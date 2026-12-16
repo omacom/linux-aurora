@@ -258,6 +258,27 @@ static bool dcp_fabric_second_yields(const struct dcp_fabric_port *port,
 	       (port->candidate_crtcs[1] & ~((first << 1) - 1));
 }
 
+/*
+ * Does a dock's first stream on @port leave @pipeline to the second? The
+ * second stream's connector may be offered a single CRTC. A first stream
+ * that takes it leaves the second without a pipeline for as long as the dock
+ * stays, so the first keeps off it while it is offered another one, as
+ * dcp_fabric_tunnel_candidate() ranks the pipelines for it and as
+ * dcp_fabric_primary_tunnel_mask() keeps a compositor from moving it there.
+ * A tunnel that sits on that pipeline already stays.
+ */
+static bool dcp_fabric_first_yields(const struct dcp_fabric_port *port,
+				    const struct dcp_fabric_pipeline *pipeline)
+{
+	const struct dcp_fabric_route *owner = port->owner[0];
+	u32 second = port->candidate_crtcs[1];
+
+	return second && second == dcp_fabric_lowest(second) &&
+	       pipeline->bound && BIT(pipeline->crtc_index) == second &&
+	       (port->candidate_crtcs[0] & ~second) &&
+	       !(owner && owner->tunnel && owner->pipeline == pipeline);
+}
+
 static void dcp_fabric_plan_pipeline(struct dcp_fabric_pipeline *pipeline,
 				     const struct dcp_fabric_port *ports,
 				     const struct dcp_fabric_port *arriving,
@@ -291,6 +312,11 @@ static void dcp_fabric_plan_pipeline(struct dcp_fabric_pipeline *pipeline,
 				       (route->tunnel_clock_blocked & BIT(stream))) ||
 			    (!tunnel && route->tunnel_only))
 				continue;
+			if (!stream && tunnel && !port->plan->first_any &&
+			    dcp_fabric_first_yields(port, pipeline)) {
+				port->plan->first_yielded = true;
+				continue;
+			}
 			if (stream && !port->plan->second_any &&
 			    dcp_fabric_second_yields(port, pipeline)) {
 				port->plan->second_yielded = true;
@@ -313,12 +339,14 @@ void dcp_fabric_plan(struct dcp_fabric_pipeline *pipelines,
 	for (port = ports; port; port = port->next) {
 		port->plan->dark = false;
 		port->plan->second_any = false;
+		port->plan->first_any = false;
 	}
 	do {
 		for (port = ports; port; port = port->next) {
 			port->plan->target[0] = NULL;
 			port->plan->target[1] = NULL;
 			port->plan->second_yielded = false;
+			port->plan->first_yielded = false;
 		}
 		/* The adapter supplies pipelines in CRTC index order. */
 		for (pipeline = pipelines; pipeline; pipeline = pipeline->next)
@@ -335,6 +363,14 @@ void dcp_fabric_plan(struct dcp_fabric_pipeline *pipelines,
 			 */
 			if (port->plan->second_yielded && !port->plan->target[1]) {
 				port->plan->second_any = true;
+				again = true;
+			}
+			/*
+			 * A first stream left the second's only pipeline and
+			 * found no other: it takes that one after all.
+			 */
+			if (port->plan->first_yielded && !target) {
+				port->plan->first_any = true;
 				again = true;
 			}
 

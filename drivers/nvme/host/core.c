@@ -3978,6 +3978,8 @@ int nvme_cdev_add(struct cdev *cdev, struct device *cdev_device,
 	ret = cdev_device_add(cdev, cdev_device);
 	if (ret)
 		put_device(cdev_device);
+	else
+		device_enable_async_suspend(cdev_device);
 
 	return ret;
 }
@@ -5316,6 +5318,7 @@ int nvme_add_ctrl(struct nvme_ctrl *ctrl)
 	ret = cdev_device_add(&ctrl->cdev, ctrl->device);
 	if (ret)
 		return ret;
+	device_enable_async_suspend(ctrl->device);
 
 	/*
 	 * Initialize latency tolerance controls.  The sysfs files won't

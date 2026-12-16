@@ -136,6 +136,7 @@ static int ave_v4l2_register(struct ave_dev *a)
     return 0;
 }
 static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
+static void device_enable_async_suspend(struct device *d) { (void)d; }
 static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
 static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
 '''

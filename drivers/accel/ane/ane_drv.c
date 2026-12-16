@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/overflow.h>
@@ -484,6 +485,29 @@ static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
 	bo->pages = NULL;
 }
 
+VISIBLE_IF_KUNIT void ane_release_preserved_pages(struct page **pages,
+						  u32 npages)
+{
+	if (!pages)
+		return;
+
+	for (unsigned long i = 0; i < npages; i++) {
+		struct folio *folio;
+
+		if (!pages[i])
+			continue;
+		folio = page_folio(pages[i]);
+		/*
+		 * drm_gem_get_pages() takes one reference per shmem folio and
+		 * populates consecutive slots with its subpages.
+		 */
+		i += folio_nr_pages(folio) - folio_page_idx(folio, pages[i]) - 1;
+		folio_put(folio);
+	}
+	kvfree(pages);
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_release_preserved_pages);
+
 void ane_reclaim_preserved(struct ane_device *ane)
 {
 	struct ane_preserved *p, *tmp;
@@ -513,9 +537,7 @@ void ane_reclaim_preserved(struct ane_device *ane)
 		mutex_unlock(&ane->iommu_lock);
 
 		kfree(p->mm);
-		for (u32 i = 0; i < p->npages; i++)
-			put_page(p->pages[i]);
-		kfree(p->pages);
+		ane_release_preserved_pages(p->pages, p->npages);
 		list_del(&p->list);
 		kfree(p);
 		count++;
@@ -1469,6 +1491,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 
 	dev_info(dev, "loaded ane\n");
 
+	device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
 	return 0;
 
@@ -1513,6 +1536,7 @@ static void ane_platform_remove(struct platform_device *pdev)
 		dev_err(ane->dev,
 			"retaining power-domain attachments after failed performance release; reboot required\n");
 		mutex_unlock(&ane->engine_lock);
+		mutex_unlock(&ane->pm_lock);
 		return;
 	}
 
@@ -1672,3 +1696,130 @@ module_platform_driver(ane_platform_driver);
 MODULE_AUTHOR("Eileen Yoon <eyn@gmx.com>");
 MODULE_DESCRIPTION("Apple Neural Engine driver");
 MODULE_LICENSE("Dual MIT/GPL");
+
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+
+#include <kunit/static_stub.h>
+#include <kunit/test.h>
+
+struct ane_remove_test_ctx {
+	struct platform_device *pdev;
+	struct ane_device *ane;
+	int perf_exit_ret;
+	unsigned int perf_exit_calls;
+};
+
+static int ane_remove_test_perf_exit_stub(struct ane_device *ane)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct ane_remove_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, ane, ctx->ane);
+	ctx->perf_exit_calls++;
+	return ctx->perf_exit_ret;
+}
+
+static void ane_remove_test_pdev_unregister(void *data)
+{
+	struct platform_device *pdev = data;
+
+	if (atomic_read(&pdev->dev.power.usage_count) > 0)
+		pm_runtime_put_noidle(&pdev->dev);
+	platform_device_unregister(pdev);
+}
+
+static struct ane_remove_test_ctx *ane_remove_test_setup(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx;
+	struct platform_device *pdev;
+	struct ane_device *ane;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	test->priv = ctx;
+
+	pdev = platform_device_alloc("ane-remove-test", PLATFORM_DEVID_NONE);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+
+	ret = platform_device_add(pdev);
+	if (ret) {
+		platform_device_put(pdev);
+		KUNIT_FAIL_AND_ABORT(test, "platform_device_add failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_remove_test_pdev_unregister,
+						  pdev),
+			0);
+
+	ane = devm_drm_dev_alloc(&pdev->dev, &ane_drm_driver,
+				 struct ane_device, drm);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ane));
+
+	ane->dev = &pdev->dev;
+	platform_set_drvdata(pdev, ane);
+	mutex_init(&ane->iommu_lock);
+	mutex_init(&ane->engine_lock);
+	mutex_init(&ane->pm_lock);
+	INIT_LIST_HEAD(&ane->bo_list);
+	INIT_LIST_HEAD(&ane->mapped_list);
+	INIT_LIST_HEAD(&ane->preserved_list);
+	atomic_set(&ane->wedged, 0);
+
+	ctx->pdev = pdev;
+	ctx->ane = ane;
+	kunit_activate_static_stub(test, ane_perf_exit,
+				   ane_remove_test_perf_exit_stub);
+	return ctx;
+}
+
+static void ane_remove_perf_exit_error_unlocks_locks_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+
+	ctx->perf_exit_ret = -EIO;
+
+	ane_platform_remove(ctx->pdev);
+
+	KUNIT_EXPECT_EQ(test, ctx->perf_exit_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ane->removed);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&ane->drm));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->engine_lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->pm_lock));
+	KUNIT_ASSERT_TRUE(test, mutex_trylock(&ane->pm_lock));
+	mutex_unlock(&ane->pm_lock);
+	KUNIT_ASSERT_TRUE(test, mutex_trylock(&ane->engine_lock));
+	mutex_unlock(&ane->engine_lock);
+}
+
+static void ane_remove_wedged_unlocks_locks_test(struct kunit *test)
+{
+	struct ane_remove_test_ctx *ctx = ane_remove_test_setup(test);
+	struct ane_device *ane = ctx->ane;
+
+	atomic_set(&ane->wedged, 1);
+
+	ane_platform_remove(ctx->pdev);
+
+	KUNIT_EXPECT_EQ(test, ctx->perf_exit_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, ane->removed);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&ane->drm));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->engine_lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&ane->pm_lock));
+}
+
+static struct kunit_case ane_remove_test_cases[] = {
+	KUNIT_CASE(ane_remove_perf_exit_error_unlocks_locks_test),
+	KUNIT_CASE(ane_remove_wedged_unlocks_locks_test),
+	{}
+};
+
+static struct kunit_suite ane_remove_test_suite = {
+	.name = "ane-remove",
+	.test_cases = ane_remove_test_cases,
+};
+
+kunit_test_suite(ane_remove_test_suite);
+#endif

@@ -1004,6 +1004,7 @@ __hwmon_device_register(struct device *dev, const char *name, void *drvdata,
 		put_device(hdev);
 		goto ida_remove;
 	}
+	device_enable_async_suspend(hdev);
 
 	INIT_LIST_HEAD(&hwdev->tzdata);
 

@@ -556,6 +556,7 @@ impl super::super::Backend {
                 resources.config.descriptor_flags,
                 self.shared.variant,
                 self.shared.m5_board,
+                self.shared.firmware_render_barriers,
             )
         })();
         let (mut built, error) = match built {

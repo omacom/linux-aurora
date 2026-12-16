@@ -4,6 +4,7 @@
  * host sleeps and wakes it through the radio's GPIO, which the SMC turns into
  * an AP wake. Nothing in-band can wake the SoC from S2R.
  */
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
 #include "mt7932.h"
@@ -35,7 +36,29 @@ int mt_wow_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
 	WRITE_ONCE(m->wow_detect, 0);
 	if (!wow)
 		return 0;
-	/* Only S2R hands the radio to the firmware; s2idle and hibernation leave. */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE && pm_suspend_no_platform()) {
+		if (detect != MT7932_WOW_DETECT_MAGIC || wow->any ||
+		    wow->gtk_rekey_failure || wow->eap_identity_req ||
+		    wow->four_way_handshake || wow->rfkill_release || wow->n_patterns ||
+		    wow->patterns || wow->tcp || wow->nd_config ||
+		    !pci_dev_msi_enabled(m->pdev))
+			return 1;
+		spin_lock_irqsave(&m->response_lock, flags);
+		associated = mt_wow_associated_locked(m) && !test_bit(0, &m->recovery);
+		if (associated) {
+			m->wow_report = false;
+			m->idle.matched = false;
+			m->idle.noirq_drain = 0;
+			m->idle.irq_thread = 0;
+			m->idle.rx_validated = 0;
+			m->idle.match_hits = 0;
+			m->idle.pm_wakeup_calls = 0;
+			WRITE_ONCE(m->idle.requested, true);
+		}
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return associated ? 0 : 1;
+	}
+	/* Only S2R hands the radio to the firmware. */
 	if (!detect || pm_suspend_target_state != PM_SUSPEND_MEM || pm_suspend_no_platform())
 		return 1;
 	spin_lock_irqsave(&m->response_lock, flags);
@@ -49,7 +72,22 @@ int mt_wow_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
 
 int mt_wow_resume(struct wiphy *wiphy)
 {
-	WRITE_ONCE(mt_from_wiphy(wiphy)->wow_detect, 0);
+	struct cfg80211_wowlan_wakeup wakeup = {
+		.magic_pkt = true,
+		.pattern_idx = -1,
+	};
+	struct mt7932 *m = mt_from_wiphy(wiphy);
+	unsigned long flags;
+	bool report;
+
+	WRITE_ONCE(m->wow_detect, 0);
+	/* A sibling may have aborted suspend before our PCI callback. */
+	mt_idle_reopen(m);
+	spin_lock_irqsave(&m->response_lock, flags);
+	report = mt7932_s2idle_report(&m->idle);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (report)
+		cfg80211_report_wowlan_wakeup(&m->wdev, &wakeup, GFP_KERNEL);
 	return 0;
 }
 
@@ -104,6 +142,7 @@ void mt_wow_arm(struct mt7932 *m)
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->wow_report = true;
 	spin_unlock_irqrestore(&m->response_lock, flags);
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 	dev_dbg(&m->pdev->dev, "Wi-Fi wake armed:%s%s, staying associated\n",
 		detect & MT7932_WOW_DETECT_MAGIC ? " magic packet" : "",
 		detect & MT7932_WOW_DETECT_DISCONNECT ? " disconnect" : "");
@@ -122,6 +161,7 @@ int mt_wow_disarm(struct mt7932 *m)
 	if (!m->wow_armed)
 		return 0;
 	m->wow_armed = false;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	mt7932_suspend_mode(body, false);
 	ret = mt_request(m, MT7932_CID_SUSPEND_MODE, true, true, false, body,
 			 MT7932_SUSPEND_MODE_LENGTH);

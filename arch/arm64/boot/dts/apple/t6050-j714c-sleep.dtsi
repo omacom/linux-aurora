@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * J714c suspend to RAM reuses the register layout and sequences of the
+ * T6050 Max profile first described on J716c. The sleep controller's first
+ * compatible selects the Max profile; its generic T6050 fallback also
+ * describes the sleep capability to the I/O drivers.
+ *
+ * The J714c ADT covers the controller's MMIO ranges except for the inherited
+ * GFX AIC mapping. It has the Max PMGR fabric and encoder power domains,
+ * MCC windows, the same extra Mosquito/Jerez SPMI buses and the Abbey PMU
+ * on nub-spmi0. It also has the expected PMP0, AIC, WDT, SMC, GPIO0,
+ * APCIE0 radio port and three clusters of six CPUs. This is a topology
+ * and resource check, not a byte-for-byte comparison of the ADTs.
+ *
+ * The AP wake indices match; ADT index 321 is GFX wake bit 1. GPIO0
+ * no-restore-gpio-pins are 5, 6, 7, 112 and 141, and the headphone
+ * codec's reset is GPIO 139. The N1's function-warm_reset names the
+ * SMC PMU, key bpli, and selector 0x01000000. ADT references confirm
+ * pcIO and selectors 0x19 and 0x10e on this board, but not the N1's
+ * use of those lines or its sleep and wake write sequences.
+ *
+ * The commit schedule, SMC spacings, PMU masks, clock/CPM/PMC/PHY
+ * programming, and coprocessor and endpoint suspend/resume sequences
+ * are inherited, not independently derived from the J714c ADT.
+ */
+
+#include "t6050-j716c-sleep.dtsi"
+#include "t6050-j716c-sleep-full.dtsi"

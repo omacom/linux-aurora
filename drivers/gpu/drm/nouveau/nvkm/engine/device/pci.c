@@ -1658,6 +1658,14 @@ nvkm_device_pci_dma_mask(struct nvkm_device *device)
 	}
 }
 
+static bool
+nvkm_device_pci_disconnected(struct nvkm_device *device)
+{
+	struct nvkm_device_pci *pdev = nvkm_device_pci(device);
+
+	return pci_dev_is_disconnected(pdev->pdev);
+}
+
 static void *
 nvkm_device_pci_dtor(struct nvkm_device *device)
 {
@@ -1677,6 +1685,7 @@ nvkm_device_pci_func = {
 	.resource_addr = nvkm_device_pci_resource_addr,
 	.resource_size = nvkm_device_pci_resource_size,
 	.resource_nonposted = nvkm_device_pci_resource_nonposted,
+	.disconnected = nvkm_device_pci_disconnected,
 	.cpu_coherent = !IS_ENABLED(CONFIG_ARM),
 };
 

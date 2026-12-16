@@ -365,6 +365,9 @@ impl Registry {
         self.render_reclaimed += 1;
         Ok(())
     }
+    fn vacate_shareable_compute_pool(&mut self, _init: &InitData, _exclude_owner: Option<u64>) -> Result<usize> {
+        Ok(0)
+    }
 @@REGISTRY_FNS@@
 }
 
@@ -411,6 +414,7 @@ struct Shared {
 impl Shared { fn queue_events(&self) {} }
 
 struct Backend {
+    owner: u64,
     shared: Shared,
     lower_short: bool,
 }
@@ -434,6 +438,7 @@ fn make_backend(queues: Vec<Queue>, lower_short: bool) -> Backend {
         backpressured: false,
     };
     Backend {
+        owner: 0,
         shared: Shared {
             preparations: Preparations,
             state: StateLock(Mutex::new(Some(Box::new(fw)))),

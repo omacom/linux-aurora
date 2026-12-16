@@ -9,8 +9,8 @@ Every backend whose new_vm reaches with_status() must report the feature from
 its get_params, through mmu::idle_vm_reclaim_feature() (which reports it only
 while the ceiling is set), and no other backend may report it.
 
---mutation drop-g17 / drop-m5 / report-g16 inject each fault and must be
-caught.
+--mutation drop-g16 / drop-g17 / drop-m5 / report-g15 inject each fault and
+must be caught.
 """
 import argparse
 import sys
@@ -32,53 +32,73 @@ def item(source, signature):
 
 def backends(mutation):
     files = {}
+    helpers = {}
     for path in sorted(ASAHI.rglob('*.rs')):
+        rel = str(path.relative_to(ASAHI))
         text = path.read_text()
+        helpers[rel] = text
         if 'fn get_params(&self, params: &mut uapi::drm_asahi_params_global)' in text and 'fn new_vm(' in text:
-            files[str(path.relative_to(ASAHI))] = text
-    if mutation == 'drop-g17':
+            files[rel] = text
+    if mutation == 'drop-g16':
+        helpers['g16/params.rs'] = helpers['g16/params.rs'].replace(
+            '        | ' + REPORT + ';\n', ';\n', 1)
+    elif mutation == 'drop-g17':
         files['g17/mod.rs'] = files['g17/mod.rs'].replace('                | ' + REPORT + '\n', '', 1)
     elif mutation == 'drop-m5':
         files['m5/drm.rs'] = files['m5/drm.rs'].replace('params.features |= ' + REPORT + ';', '', 1)
-    elif mutation == 'report-g16':
-        files['g16/mod.rs'] = files['g16/mod.rs'].replace(
+    elif mutation == 'report-g15':
+        files['g15/mod.rs'] = files['g15/mod.rs'].replace(
             'fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {',
             'fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {\n'
             '        params.features |= ' + REPORT + ';', 1)
-    return files
+    return files, helpers
 
 
-def reclaims(name, text):
+def reclaims(name, text, helpers):
     vm = item(text, 'fn new_vm(')
     if '.with_status()' in vm:
         return True
     # A backend may build its user VMs in a helper of its own directory.
-    if 'new_user_vm(' in vm:
-        for path in (ASAHI / name).parent.rglob('*.rs'):
-            src = path.read_text()
-            if 'fn new_user_vm(' in src and '.with_status()' in item(src, 'fn new_user_vm('):
-                return True
+    parent = str(Path(name).parent)
+    for call, sig in (('new_user_vm(', 'fn new_user_vm('), ('vm::new_vm(', 'fn new_vm(')):
+        if call in vm:
+            for rel, src in helpers.items():
+                if rel != name and str(Path(rel).parent) == parent and sig in src:
+                    if '.with_status()' in item(src, sig):
+                        return True
     return False
 
 
-def check(files):
+def reports_feature(name, text, helpers):
+    gp = item(text, 'fn get_params(&self, params: &mut uapi::drm_asahi_params_global)')
+    if REPORT in gp:
+        return True
+    if 'params::fill(' in gp:
+        rel = str(Path(name).parent / 'params.rs')
+        if rel in helpers and 'fn fill(' in helpers[rel]:
+            return REPORT in item(helpers[rel], 'fn fill(')
+    return False
+
+
+def check(files, helpers):
     failures = []
     seen = 0
     for name, text in files.items():
-        reports = REPORT in item(text, 'fn get_params(&self, params: &mut uapi::drm_asahi_params_global)')
-        if reclaims(name, text) != reports:
-            failures.append(f'FAIL line 1: {name}: idle reclaim {reclaims(name, text)}, reported {reports}')
+        reports = reports_feature(name, text, helpers)
+        if reclaims(name, text, helpers) != reports:
+            failures.append(f'FAIL line 1: {name}: idle reclaim {reclaims(name, text, helpers)}, reported {reports}')
         seen += reports
-    if seen < 2:
+    if seen < 3:
         failures.append(f'FAIL line 2: only {seen} backends report the feature; the scan is broken')
     return failures
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['drop-g17', 'drop-m5', 'report-g16'])
+    parser.add_argument('--mutation', choices=['drop-g16', 'drop-g17', 'drop-m5', 'report-g15'])
     args = parser.parse_args()
-    failures = check(backends(args.mutation))
+    files, helpers = backends(args.mutation)
+    failures = check(files, helpers)
     for f in failures:
         print(f)
     if failures:

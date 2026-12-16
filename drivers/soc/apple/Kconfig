@@ -465,6 +465,19 @@ config APPLE_PMP
 
 	  Say 'y' here if you have an Apple SoC.
 
+config APPLE_PMP_T8103
+	tristate "Apple T8103 Power Management Processor support"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_RTKIT
+	depends on OF
+	default APPLE_PMP
+	help
+	  RTKit driver for the T8103 (M1) PMPv1 co-processor, initializing its
+	  shared memory and aperture map and coordinating commit-time stop,
+	  PMS SRAM preservation, and warm restart across deep system sleep.
+
+	  Say 'y' or 'm' here if you have an Apple T8103 (M1) device.
+
 config APPLE_T8132_PLATFORM_HANDOFF
 	bool "Apple T8132 legacy platform description compatibility"
 	depends on ARCH_APPLE || COMPILE_TEST

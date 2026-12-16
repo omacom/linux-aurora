@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Boot NOR QSPI and NVRAM partition for T6050 MacBook Pro (J714/J716) models.
+ *
+ * Matches the live J714s and J716c 27.2 ADTs and the J714c/J716s 27.2
+ * DeviceTrees: /arm-io/qspi/spinor/anvram at 0x700000, size 0xc0000
+ * (12 banks of 64 KiB). Only this partition is described, so the rest of the
+ * boot NOR has no device node. Dual-IO 1-1-2 reads (0x3B) at 25 MHz, matching
+ * t6050-k114-k116.dtsi.
+ */
+
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <2>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				reg = <0x700000 0xc0000>;
+			};
+		};
+	};
+};

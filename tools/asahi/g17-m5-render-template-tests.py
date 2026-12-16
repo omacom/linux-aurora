@@ -88,6 +88,7 @@ def build_and_run_rust_tests(mutation: str | None = None):
         ('m5_render_template', m5_render_template),
     ]:
         text = text.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
+        text = text.replace('kernel::transmute::FromBytes', 'crate::kernel::transmute::FromBytes')
         if name == 'fw_kick':
             fw_kick = text
         elif name == 'fw_compute':
@@ -151,6 +152,9 @@ def build_and_run_rust_tests(mutation: str | None = None):
 #![allow(dead_code, unused_imports, unused_variables, unused_parens)]
 
 pub mod kernel {
+    pub mod transmute {
+        pub unsafe trait FromBytes {}
+    }
     pub mod prelude {
         pub type Error = i32;
         pub type Result<T = ()> = core::result::Result<T, Error>;

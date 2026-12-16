@@ -538,7 +538,7 @@
 
 &sleep {
 	apple,debug-port = <&hpm0>;
-	apple,wake-enable = <155 208>;
+	apple,wake-enable = <155 88 90 208>;
 	status = "okay";
 };
 
@@ -560,4 +560,22 @@
 		interrupt-names = "host-wake", "data-ready", "error";
 		enable-gpios = <&smc_gpio 0xf GPIO_ACTIVE_HIGH>;
 	};
+};
+
+/* CPU memory floor, class 0x25 (DCS) at 4 and 0x21 (fabric) at 2. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+/* SWDF/SWUF can stay busy without end on these controllers. */
+&hpm0 {
+	apple,no-data-role-swap;
+};
+
+&hpm1 {
+	apple,no-data-role-swap;
+};
+
+&hpm5 {
+	apple,no-data-role-swap;
 };

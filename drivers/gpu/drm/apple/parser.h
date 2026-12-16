@@ -27,6 +27,14 @@ struct dcp_parse_ctx {
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
 	/*
+	 * An external display's ColorElements, serialized, for timings that
+	 * list no ColorModes of their own. Set only by a processor that opts
+	 * in (M3 Max dcpext, firmware 14.7: shared_colors in iomfb_v14_7.c),
+	 * which rebuilds its catalog when either is published or withdrawn.
+	 */
+	const void *shared_colors;
+	u32 shared_colors_len;
+	/*
 	 * The firmware reports an unreported VRR range of the internal panel
 	 * as zero placeholders (dcp_fw_vrr_live()).
 	 */
@@ -277,6 +285,7 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 u64 dcp_modes_transfer_begin(struct apple_dcp *dcp);
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 		      u64 generation);
+int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 

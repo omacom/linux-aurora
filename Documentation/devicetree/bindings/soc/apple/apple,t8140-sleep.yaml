@@ -20,6 +20,7 @@ properties:
   compatible:
     enum:
       - apple,t6000-sleep
+      - apple,t6001-sleep
       - apple,t8103-sleep
       - apple,t8112-sleep
       - apple,t8122-sleep
@@ -30,11 +31,11 @@ properties:
 
   reg:
     minItems: 7
-    maxItems: 41
+    maxItems: 44
 
   reg-names:
     minItems: 7
-    maxItems: 41
+    maxItems: 44
 
   apple,wake-enable:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -163,6 +164,63 @@ allOf:
             - const: amcc3
             - const: ptd
             - const: spmi
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6001-sleep
+    then:
+      required:
+        - apple,wake-enable
+        - apple,pinctrl
+      properties:
+        apple,sleep-tested: false
+        reg:
+          minItems: 27
+          maxItems: 27
+        reg-names:
+          items:
+            - const: ps
+            - const: ps-east
+            - const: ps-aon
+            - const: cpu-start
+            - const: cluster
+            - const: commit
+            - const: wdt
+            - const: wake
+            - const: sep-pg
+            - const: acc0
+            - const: acc1
+            - const: acc2
+            - const: clkgen
+            - const: pll0
+            - const: dcs
+            - const: apcie-q
+            - const: amcc0
+            - const: amcc1
+            - const: amcc2
+            - const: amcc3
+            - const: ptd
+            - const: spmi
+            - const: ps-south
+            - const: amcc4
+            - const: amcc5
+            - const: amcc6
+            - const: amcc7
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6001-sleep
+      not:
+        properties:
+          status:
+            const: disabled
+        required:
+          - status
+    then:
+      required:
+        - apple,pinctrl-skip-pins
   - if:
       properties:
         compatible:
@@ -385,7 +443,7 @@ allOf:
       properties:
         reg:
           minItems: 36
-          maxItems: 41
+          maxItems: 44
         reg-names:
           minItems: 36
           items:
@@ -430,6 +488,9 @@ allOf:
             - const: amcc-cfg1
             - const: amcc-cfg2
             - const: amcc-cfg3
+            - const: psd
+            - const: psd-dbg
+            - const: awake-check
   - if:
       not:
         properties:

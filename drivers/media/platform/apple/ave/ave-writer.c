@@ -972,7 +972,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 			put_unaligned_le16(p->refs - 1, cmd + l->max_refs_copy);
 			ave_put32(cmd, l->mb_size,
 				  ((p->ch / 16 - 1) << 16) | (p->cw / 16 - 1));
-			cmd[l->mb_height] = p->ch / 16;
+			ave_put16(cmd, l->mb_height, p->ch / 16);
 			cmd[l->mb_height + 2] = 1;
 			cmd[l->mb_height + 3] = 1;
 			cmd[l->crop_copy] = crop;

@@ -459,8 +459,11 @@ static int applnco_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, onecell_data);
 
-	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
-							onecell_data);
+	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
+					  onecell_data);
+	if (!ret)
+		device_enable_async_suspend(&pdev->dev);
+	return ret;
 }
 
 static const struct of_device_id applnco_ids[] = {

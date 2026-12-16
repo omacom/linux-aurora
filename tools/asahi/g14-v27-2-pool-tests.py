@@ -33,9 +33,12 @@ const EINVAL: i32 = -22;
 const ENOMEM: i32 = -12;
 mod pgtable {
     pub fn clean_poc(_: *const u8, _: usize) {}
+    pub fn clean_invalidate_poc(_: *const u8, _: usize) {}
     pub fn poc_barrier() {}
 }
+use std::sync::atomic::Ordering;
 mod fw { pub mod types {
+    use std::sync::atomic::AtomicU32;
     pub struct GpuArray<T> { pub bytes: Vec<T>, pub va: u64 }
     impl<T> GpuArray<T> {
         pub fn gpu_va(&self) -> std::num::NonZeroU64 {
@@ -43,6 +46,15 @@ mod fw { pub mod types {
         }
         pub fn as_slice(&self) -> &[T] { &self.bytes }
         pub fn as_mut_slice(&mut self) -> &mut [T] { &mut self.bytes }
+    }
+    impl GpuArray<u8> {
+        pub fn shared_index(&self, offset: usize) -> crate::Result<&AtomicU32> {
+            if offset + 4 > self.bytes.len() || offset % 4 != 0 {
+                return Err(crate::EINVAL);
+            }
+            // SAFETY: offset is 4-byte aligned and in bounds of the host test Vec.
+            Ok(unsafe { &*(self.bytes.as_ptr().add(offset) as *const AtomicU32) })
+        }
     }
 } }
 '''
@@ -58,10 +70,10 @@ fn pool() -> CommandPool {
     CommandPool {
         commands: array(2 * POOL_SLOTS * COMMAND_STRIDE, 0x100000),
         published: 0,
-        streams: array(POOL_SLOTS * STREAM_STRIDE, 0x200000),
-        tracking: array(POOL_SLOTS * 0x100, 0x300000),
-        cursors: array(POOL_SLOTS * 0x40, 0x400000),
-        stamps: array(POOL_SLOTS * 0x80, 0x500000),
+        streams: array(2 * POOL_SLOTS * STREAM_STRIDE, 0x200000),
+        tracking: array(2 * POOL_SLOTS * 0x100, 0x300000),
+        cursors: array(2 * POOL_SLOTS * CURSOR_STRIDE, 0x400000),
+        stamps: array(2 * POOL_SLOTS * 0x80, 0x500000),
         preempt1: 0,
         layout: &g14_v27_2_abi::Layout,
     }
@@ -138,6 +150,41 @@ fn encoder_error_also_leaves_the_published_command_alone() {
         assert_eq!(pool.published, before);
     }
 }
+
+#[test]
+fn spare_encode_resets_spare_cursor_and_preserves_published_tracking_and_stream() {
+    let mut pool = pool();
+    for slot in [0usize, 1, POOL_SLOTS - 1] {
+        // First publish lands in buffer 2*slot + 1.
+        let _ = submit(&mut pool, slot, 0xa5, Ok(())).unwrap();
+        let pub_idx = g14_v27_2_abi::pool_command(slot, g14_v27_2_abi::published_buffer(pool.published, slot));
+        let spare_idx = g14_v27_2_abi::pool_command(slot, g14_v27_2_abi::spare_buffer(pool.published, slot));
+        assert_ne!(pub_idx, spare_idx);
+
+        // Simulate firmware recording cur_count=1 and in_list=1 on the published buffer,
+        // and stale cursor=2 on the spare buffer from an earlier pass.
+        pool.tracking.shared_index(pub_idx * 0x100 + 0xc).unwrap().store(1, Ordering::Relaxed);
+        pool.tracking.shared_index(pub_idx * 0x100 + 0x94).unwrap().store(1, Ordering::Relaxed);
+        pool.cursors.shared_index(spare_idx * CURSOR_STRIDE).unwrap().store(2, Ordering::Relaxed);
+
+        assert_eq!(pool.registered(slot), Ok(true));
+        assert_eq!(pool.retire(slot), Ok(true));
+        assert_eq!(pool.cursors.shared_index(pub_idx * CURSOR_STRIDE).unwrap().load(Ordering::Relaxed), 1);
+
+        // Firmware unlinks published buffer.
+        pool.tracking.shared_index(pub_idx * 0x100 + 0x94).unwrap().store(0, Ordering::Relaxed);
+        assert_eq!(pool.registered(slot), Ok(false));
+
+        // Encoding the spare buffer resets the spare cursor to 0 without disturbing the published
+        // buffer's stream, tracking count, or cursor.
+        let _ = encode(&mut pool, slot, 0x5a, Ok(())).unwrap();
+        assert_eq!(pool.cursors.shared_index(spare_idx * CURSOR_STRIDE).unwrap().load(Ordering::Relaxed), 0);
+        assert_eq!(pool.cursors.shared_index(pub_idx * CURSOR_STRIDE).unwrap().load(Ordering::Relaxed), 1);
+        assert_eq!(pool.tracking.shared_index(pub_idx * 0x100 + 0xc).unwrap().load(Ordering::Relaxed), 1);
+        assert!(pool.streams.as_slice()[pub_idx * STREAM_STRIDE..(pub_idx + 1) * STREAM_STRIDE]
+            .iter().all(|&b| b == 0xa5));
+    }
+}
 '''
 
 
@@ -151,6 +198,8 @@ def main():
     render = (DRIVER / 'g14_v27_2_render.rs').read_text()
     encoder = block(source, '    pub(crate) fn encode_with(')
     publish = block(source, '    pub(crate) fn mark_published(')
+    retire = block(source, '    pub(crate) fn retire(')
+    registered = block(source, '    pub(crate) fn registered(')
     flip = 'self.published ^= 1 << i;'
     assert publish.count(flip) == 1
     if args.mutation == 'flip-on-encode':
@@ -162,13 +211,13 @@ def main():
         publish = publish.replace(flip, '')
     constants = '\n'.join(re.search(r'^(?:pub\(crate\) )?const ' + name + r':.*;',
                                     source, re.M).group()
-                          for name in ['POOL_SLOTS', 'COMMAND_STRIDE', 'STREAM_STRIDE'])
+                          for name in ['POOL_SLOTS', 'COMMAND_STRIDE', 'STREAM_STRIDE', 'CURSOR_STRIDE'])
     helpers = '\n'.join(block(abi, 'pub(crate) fn ' + name + '(')
-                        for name in ['pool_command', 'spare_buffer'])
+                        for name in ['pool_command', 'spare_buffer', 'published_buffer'])
     program = (SHIMS + constants + '\nmod g14_v27_2_abi {\n' + ABI_SHIMS + helpers + '\n}\n'
                + 'mod g14_v27_2_render {\n' + block(render, 'pub(crate) struct Common {')
                + '\n}\n' + block(source, 'pub(crate) struct CommandPool {')
-               + '\nimpl CommandPool {\n' + encoder + '\n' + publish + '\n}\n' + TESTS)
+               + '\nimpl CommandPool {\n' + encoder + '\n' + publish + '\n' + retire + '\n' + registered + '\n}\n' + TESTS)
     args.out.mkdir(parents=True, exist_ok=True)
     fixture = args.out / 'pool.rs'
     fixture.write_text(program)

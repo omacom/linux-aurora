@@ -52,7 +52,8 @@ nvkm_sec2_fini(struct nvkm_engine *engine, enum nvkm_suspend_state suspend)
 	if (!subdev->use.enabled)
 		return 0;
 
-	if (atomic_read(&sec2->initmsg) == 1) {
+	if (atomic_read(&sec2->initmsg) == 1 &&
+	    !nvkm_device_is_gone(subdev->device)) {
 		ret = nvkm_falcon_cmdq_send(cmdq, &cmd, nvkm_sec2_finimsg, sec2,
 					    msecs_to_jiffies(1000));
 		WARN_ON(ret);
@@ -66,7 +67,8 @@ nvkm_sec2_fini(struct nvkm_engine *engine, enum nvkm_suspend_state suspend)
 	nvkm_inth_block(&subdev->inth);
 
 	nvkm_falcon_cmdq_fini(cmdq);
-	falcon->func->disable(falcon);
+	if (!nvkm_device_is_gone(subdev->device))
+		falcon->func->disable(falcon);
 	nvkm_falcon_put(falcon, subdev);
 	return 0;
 }

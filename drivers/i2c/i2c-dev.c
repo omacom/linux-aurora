@@ -679,6 +679,7 @@ static int i2cdev_attach_adapter(struct device *dev)
 	i2c_dev->cdev.owner = THIS_MODULE;
 
 	device_initialize(&i2c_dev->dev);
+	device_enable_async_suspend(&i2c_dev->dev);
 	i2c_dev->dev.devt = MKDEV(I2C_MAJOR, adap->nr);
 	i2c_dev->dev.class = &i2c_dev_class;
 	i2c_dev->dev.parent = &adap->dev;

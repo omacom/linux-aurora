@@ -152,11 +152,14 @@ static const struct of_device_id simple_pm_bus_of_match[] = {
 	{ .compatible = "apple,t8122-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t8132-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t8140-pmgr",	.data = ONLY_BUS },
+	{ .compatible = "apple,t8142-pmgr",	.data = ONLY_BUS },
+	{ .compatible = "apple,t8152-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t6000-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t6020-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t6030-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t6031-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "apple,t6041-pmgr",	.data = ONLY_BUS },
+	{ .compatible = "apple,t6050-pmgr",	.data = ONLY_BUS },
 	{ .compatible = "fsl,ls1021a-scfg", },
 	{ .compatible = "fsl,ls1043a-scfg", },
 	{ .compatible = "fsl,ls1046a-scfg", },
@@ -181,3 +184,103 @@ module_platform_driver(simple_pm_bus_driver);
 
 MODULE_DESCRIPTION("Simple Power-Managed Bus Driver");
 MODULE_AUTHOR("Geert Uytterhoeven <geert+renesas@glider.be>");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/test.h>
+
+static int simple_pm_bus_kunit_probe(struct kunit *test, const char *compat,
+				     size_t compat_len, const char *override)
+{
+	char compat_name[] = "compatible";
+	struct property prop = {
+		.name = compat_name,
+		.length = compat_len,
+	};
+	struct device_node *np;
+	struct platform_device *pdev;
+	int ret;
+
+	prop.value = kunit_kzalloc(test, compat_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, prop.value);
+	memcpy(prop.value, compat, compat_len);
+
+	np = kunit_kzalloc(test, sizeof(*np), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	np->properties = &prop;
+
+	pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	spin_lock_init(&pdev->dev.driver_override.lock);
+	pdev->dev.of_node = np;
+	pdev->dev.driver = &simple_pm_bus_driver.driver;
+	pdev->dev.driver_override.name = override;
+
+	ret = simple_pm_bus_probe(pdev);
+	KUNIT_EXPECT_NULL(test, dev_get_drvdata(&pdev->dev));
+	return ret;
+}
+
+static void simple_pm_bus_test_apple_pmgr_compat(struct kunit *test)
+{
+	static const char t6050[] =
+		"apple,t6050-pmgr\0apple,t8103-pmgr\0syscon\0simple-mfd";
+	static const char t8142[] =
+		"apple,t8142-pmgr\0apple,t8103-pmgr\0syscon\0simple-mfd";
+	static const char t8152[] =
+		"apple,t8152-pmgr\0apple,t8103-pmgr\0syscon\0simple-mfd";
+	static const char t8103[] =
+		"apple,t8103-pmgr\0apple,pmgr\0syscon\0simple-mfd";
+
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, t6050, sizeof(t6050),
+						  NULL),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, t8142, sizeof(t8142),
+						  NULL),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, t8152, sizeof(t8152),
+						  NULL),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, t8103, sizeof(t8103),
+						  NULL),
+			0);
+}
+
+static void simple_pm_bus_test_specific_driver_guard(struct kunit *test)
+{
+	static const char future[] =
+		"apple,future-pmgr\0apple,t8103-pmgr\0syscon\0simple-mfd";
+	static const char dedicated[] =
+		"vendor,dedicated\0simple-mfd";
+
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, future, sizeof(future),
+						  NULL),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, dedicated,
+						  sizeof(dedicated), NULL),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test,
+			simple_pm_bus_kunit_probe(test, dedicated,
+						  sizeof(dedicated),
+						  "simple-pm-bus"),
+			0);
+}
+
+static struct kunit_case simple_pm_bus_test_cases[] = {
+	KUNIT_CASE(simple_pm_bus_test_apple_pmgr_compat),
+	KUNIT_CASE(simple_pm_bus_test_specific_driver_guard),
+	{}
+};
+
+static struct kunit_suite simple_pm_bus_test_suite = {
+	.name = "simple_pm_bus_apple_pmgr",
+	.test_cases = simple_pm_bus_test_cases,
+};
+
+kunit_test_suite(simple_pm_bus_test_suite);
+#endif

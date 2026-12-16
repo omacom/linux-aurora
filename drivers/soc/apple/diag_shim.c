@@ -114,6 +114,7 @@ static struct {
 	atomic_t stac_onlines;
 	atomic_t pnon;
 	atomic_t xars;
+	atomic_t hdcp;
 	atomic_t sse;
 	atomic_t sse_events;
 	atomic_t hibe;
@@ -701,6 +702,27 @@ static ssize_t xars_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(xars);
 
+static ssize_t sep_diag_hdcp_emit(char *buf, const atomic_t *state)
+{
+	switch (atomic_read(state)) {
+	case SEP_DIAG_HDCP_READY:
+		return sysfs_emit(buf, "ready\n");
+	case SEP_DIAG_HDCP_ABSENT:
+		return sysfs_emit(buf, "absent\n");
+	case SEP_DIAG_HDCP_QUARANTINED:
+		return sysfs_emit(buf, "quarantined\n");
+	default:
+		return sysfs_emit(buf, "pending\n");
+	}
+}
+
+static ssize_t hdcp_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sep_diag_hdcp_emit(buf, &sep_diag.hdcp);
+}
+static DEVICE_ATTR_RO(hdcp);
+
 static ssize_t sep_diag_offer_emit(char *buf, atomic_t *state)
 {
 	switch (atomic_read(state)) {
@@ -842,6 +864,7 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_pnon.attr,
 	&dev_attr_local_policy_digest.attr,
 	&dev_attr_xars.attr,
+	&dev_attr_hdcp.attr,
 	&dev_attr_sse.attr,
 	&dev_attr_sse_events.attr,
 	&dev_attr_hibe.attr,
@@ -888,6 +911,7 @@ int sep_diag_register(struct device *dev, const char *profile,
 	atomic64_set(&sep_diag.attach_ns, 0);
 	atomic64_set(&sep_diag.ready_ns, 0);
 	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
+	atomic_set(&sep_diag.hdcp, SEP_DIAG_HDCP_PENDING);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
@@ -963,6 +987,11 @@ void sep_diag_set_pnon(int state, const u8 *digest, size_t len)
 void sep_diag_set_xars(int state)
 {
 	atomic_set(&sep_diag.xars, state);
+}
+
+void sep_diag_set_hdcp(int state)
+{
+	atomic_set(&sep_diag.hdcp, state);
 }
 
 unsigned int sep_diag_xarm_failed(void)

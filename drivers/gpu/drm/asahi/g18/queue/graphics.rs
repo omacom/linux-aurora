@@ -217,11 +217,11 @@ impl DataView {
     fn new(dev: &AsahiDrmDevice) -> Result<Self> {
         let resource = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?
             .reserved_mem_region_to_resource_byname(c_str!("gfx-data"))?;
-        if resource.size() != DATA_SIZE as u64 || resource.start() < 0x100_0000_0000
-            || resource.start() & 0x3fff != 0
-            || resource.start().checked_add(resource.size()).ok_or(EOVERFLOW)? > 0x104_0000_0000 {
-            return Err(EINVAL);
-        }
+        mmu::validate_t8152_reserved_region(
+            resource.start(),
+            resource.size(),
+            DATA_SIZE as u64,
+        )?;
         let ctr: u64;
         // SAFETY: architectural read-only cache geometry register.
         unsafe { core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr,

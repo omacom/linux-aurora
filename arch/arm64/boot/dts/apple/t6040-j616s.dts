@@ -20,35 +20,16 @@
 /* ADT /arm-io/wlan module-instance */
 &wifi0 {
 	brcm,board-type = "apple,hostomel";
-	/* WLAN host wake (PCIe WAKE#), active high */
-	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
-	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,hostomel";
-	/* Bluetooth host wake (PCIe WAKE#), active high */
-	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
 };
 
 &smc {
 	apple,sleep-wake-type;
 	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
 	apple,sleep-pmvc = <0x101>;
-};
-
-/* The 16-inch chassis has High Power mode */
-&clpc {
-	apple,high-power-mode;
-};
-
-/*
- * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
- * slots 0x12-0x15). Only its peek aperture is read.
- */
-&aon_ptd {
-	apple,battery-record = <0x49467462 1 0x12 4>;
-	status = "okay";
 };
 
 &panel {
@@ -60,7 +41,6 @@
 
 &aop_audio {
 	apple,chassis-name = "J616";
-	apple,lpai-indicator = <&dcp>;
 };
 
 &sound {
@@ -75,9 +55,6 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j616s.bin";
-	/* Fingers reach a tool area of 2475 here: palms by class only, above it. */
-	apple,palm-classes;
-	apple,palm-class-tool-major = <2475>;
 };
 
 /*
@@ -171,39 +148,6 @@
 		compatible = "apple,t6041-atcrt", "apple,atcrt";
 		reg = <0x1a>;
 	};
-};
-
-/*
- * USB4/Thunderbolt on all three Type-C ports: typec0 (left back, ACIO0), typec1 (left front,
- * ACIO1) and typec2 (right, ACIO2); the J616s ADT has acio0-2, dart-acio0-2 and acio-cpu0-2.
- */
-#include "t6040-usb4-routers.dtsi"
-
-/*
- * The internal PCIe controller (Wi-Fi/Bluetooth, SD reader) needs APCIE_GP,
- * APCIE_SYS_GP and APCIE_PHY_SW on top of the always-on ANS/APCIE_ST*
- * states (ADT apcie0 clock-gates). iBoot leaves them on. The driver keeps
- * internal links up through suspend-to-idle and cannot retrain them after
- * a power cycle, so describe them as always-on: Linux now holds what it
- * needs instead of relying on iBoot's state.
- */
-&ps_apcie_gp {
-	apple,always-on;
-	status = "okay";
-};
-
-&ps_apcie_sys_gp {
-	apple,always-on;
-	status = "okay";
-};
-
-&ps_apcie_phy_sw {
-	apple,always-on;
-	status = "okay";
-};
-
-&pcie0 {
-	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
 };
 
 /* The debug UART on the DebugUSB port; it is not the console. */

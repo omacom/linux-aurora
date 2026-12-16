@@ -1380,6 +1380,7 @@ static int evdev_connect(struct input_handler *handler, struct input_dev *dev,
 	evdev->dev.parent = &dev->dev;
 	evdev->dev.release = evdev_free;
 	device_initialize(&evdev->dev);
+	device_enable_async_suspend(&evdev->dev);
 
 	error = input_register_handle(&evdev->handle);
 	if (error)

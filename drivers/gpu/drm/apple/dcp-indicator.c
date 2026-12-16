@@ -139,7 +139,6 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	struct dcp_ind_visible vis = {};
 	unsigned long flags;
-	bool changed;
 
 	if (frame)
 		vis = dcp_ind_visible_from_frame(frame->shown.mask, frame->used_dot,
@@ -148,12 +147,11 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 						 frame->vis.x, frame->vis.y,
 						 frame->vis.w, frame->vis.h);
 	spin_lock_irqsave(&ci->lock, flags);
-	changed = !dcp_ind_visible_equal(ci->visible, vis);
-	if (changed)
+	if (ci->bound && !dcp_ind_visible_equal(ci->visible, vis)) {
 		ci->visible = vis;
-	spin_unlock_irqrestore(&ci->lock, flags);
-	if (changed)
 		schedule_work(&ci->notify);
+	}
+	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
 static void dcp_indicator_notify(struct work_struct *work)
@@ -718,9 +716,9 @@ static int dcp_cp_show(struct capture_privacy_provider *p, u32 kinds, u64 gen,
 	};
 	lit = ci->lit;
 	bound = ci->bound;
-	spin_unlock_irqrestore(&ci->lock, flags);
 	if (bound && lit)
 		schedule_work(&ci->kick);
+	spin_unlock_irqrestore(&ci->lock, flags);
 	if (!kinds)
 		return 0;
 	return ci->has_surf && bound && lit ? 0 : -ENODEV;
@@ -825,3 +823,98 @@ void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit)
 		capture_privacy_output_lost(&ci->cp);
 	}
 }
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+
+static atomic_t dcp_ind_test_notify_runs;
+static atomic_t dcp_ind_test_kick_runs;
+
+static void dcp_ind_test_notify_work(struct work_struct *work)
+{
+	atomic_inc(&dcp_ind_test_notify_runs);
+}
+
+static void dcp_ind_test_kick_work(struct work_struct *work)
+{
+	atomic_inc(&dcp_ind_test_kick_runs);
+}
+
+static void dcp_indicator_release_blocks_late_work_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_camera_indicator *ci;
+	struct dcp_indicator_frame *frame;
+	struct capture_privacy_look look = {
+		.style = CAPTURE_PRIVACY_STYLE_AUTO,
+	};
+	int ret;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+
+	dcp_indicator_init(dcp);
+	ci = &dcp->camera_ind;
+	INIT_WORK(&ci->notify, dcp_ind_test_notify_work);
+	INIT_WORK(&ci->kick, dcp_ind_test_kick_work);
+
+	atomic_set(&dcp_ind_test_notify_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+
+	frame->fb.funcs = &dcp_indicator_fb_funcs;
+	frame->shown.mask = DCP_IND_MASK_CAMERA;
+	frame->used_dot = true;
+	frame->vis = (struct dcp_rect){ .x = 16, .y = 8, .w = 8, .h = 8 };
+
+	/* Bound control: H17P swap completion publishes state and queues notify. */
+	ci->has_surf = true;
+	ci->bound = true;
+	ci->lit = true;
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 1);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_CAMERA);
+
+	/* Unbind clears visible state and drains pending work. */
+	dcp_indicator_release(dcp);
+	atomic_set(&dcp_ind_test_notify_runs, 0);
+	atomic_set(&dcp_ind_test_kick_runs, 0);
+	KUNIT_EXPECT_FALSE(test, ci->bound);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late H17P present completion after release must not publish or queue notify. */
+	dcp_indicator_swap_done(dcp, &frame->fb);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->notify));
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 0);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late direct publish (non-H17P path) after release must also stay quiet. */
+	dcp_indicator_publish(dcp, frame);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->notify));
+	flush_work(&ci->notify);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_notify_runs), 0);
+	KUNIT_EXPECT_EQ(test, ci->visible.state, DCP_IND_STATE_OFF);
+
+	/* Late dcp_cp_show() after release must not queue kick. */
+	ret = dcp_cp_show(&ci->cp, DCP_IND_MASK_CAMERA, 1, &look);
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_FALSE(test, work_pending(&ci->kick));
+	flush_work(&ci->kick);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_ind_test_kick_runs), 0);
+}
+
+static struct kunit_case dcp_indicator_release_test_cases[] = {
+	KUNIT_CASE(dcp_indicator_release_blocks_late_work_test),
+	{}
+};
+
+static struct kunit_suite dcp_indicator_release_test_suite = {
+	.name = "apple-dcp-indicator-release",
+	.test_cases = dcp_indicator_release_test_cases,
+};
+
+kunit_test_suite(dcp_indicator_release_test_suite);
+#endif

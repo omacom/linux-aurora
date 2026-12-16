@@ -12,6 +12,8 @@ pub(crate) struct KnownImage {
     stkg_sha256: Option<[u8; 32]>,
     /// The validated InitData magic (InitData+0), or `None` until runtime admission is supported.
     pub(crate) initdata_magic: Option<u64>,
+    /// The firmware segment layout (`text_size`, `data_size`, segment VAs) this image belongs to.
+    pub(crate) layout: &'static Layout,
 }
 
 impl KnownImage {
@@ -22,6 +24,32 @@ impl KnownImage {
             && self.uuid.map_or(true, |known| uuid == Some(known))
             && self.stkg_sha256.map_or(true, |known| known == *digest)
     }
+
+    /// Fallback admission when neither UUID nor digest matches: requires a validated InitData
+    /// magic, matching loaded TEXT size, and matching firmware segment layout.
+    pub(crate) fn accepts_fallback(
+        &self,
+        text_len: usize,
+        resources: &agx_resources::Resources,
+    ) -> bool {
+        self.initdata_magic.is_some()
+            && text_len != 0
+            && text_len as u64 == self.layout.text_size
+            && Firmware::matching_layout(self.layout, resources)
+    }
+}
+
+/// Selects a fallback image whose InitData magic is validated and whose TEXT size and segment
+/// layout match the loaded firmware.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fallback_image<'a>(
+    images: &'a [KnownImage],
+    text_len: usize,
+    resources: &agx_resources::Resources,
+) -> Option<&'a KnownImage> {
+    images
+        .iter()
+        .find(|image| image.accepts_fallback(text_len, resources))
 }
 
 /// T6030 GPU firmware images known to the M3 runtime. An image is accepted when every recorded
@@ -32,6 +60,7 @@ pub(crate) static KNOWN_IMAGES: [KnownImage; 2] = [
         uuid: None,
         stkg_sha256: Some(crate::m3::m3_firmware::TEXT_SHA256),
         initdata_magic: Some(G15_V14_8_3_INITDATA),
+        layout: &T6030_LAYOUT,
     },
     KnownImage {
         name: "g15s build b0 (firmware 14.8.3) RTKit-2419.140.12",
@@ -41,6 +70,7 @@ pub(crate) static KNOWN_IMAGES: [KnownImage; 2] = [
         ]),
         stkg_sha256: None,
         initdata_magic: Some(G15_V14_8_3_INITDATA),
+        layout: &T6030_LAYOUT,
     },
 ];
 
@@ -60,6 +90,7 @@ pub(crate) static KNOWN_IMAGES_T8122: [KnownImage; 1] = [KnownImage {
     uuid: Some(T8122_C0_UUID),
     stkg_sha256: None,
     initdata_magic: Some(G15_V14_8_3_INITDATA),
+    layout: &T8122_LAYOUT,
 }];
 
 /// Exact normalized image identity for the extended firmware interface.
@@ -73,6 +104,7 @@ pub(crate) static T8122_IMAGES_26: [KnownImage; 1] = [KnownImage {
         0x20, 0xbe, 0xdb, 0x7b, 0xbc, 0xa0, 0x31, 0x64,
     ]),
     initdata_magic: Some(0x0c89_c357_8392_04b8),
+    layout: &T8122_LAYOUT_26,
 }];
 
 /// The same T8122 image for the start experiment (`t8122_start`, only with
@@ -82,6 +114,7 @@ pub(crate) static KNOWN_IMAGES_T8122_EXPERIMENT: [KnownImage; 1] = [KnownImage {
     uuid: Some(T8122_C0_UUID),
     stkg_sha256: None,
     initdata_magic: Some(G15_V14_8_3_INITDATA),
+    layout: &T8122_LAYOUT,
 }];
 
 const IMAGE_INFO_OFFSET: usize = 0x4200;
@@ -343,7 +376,9 @@ pub(crate) fn identify_loaded(
         None if extended => &T8122_IMAGES_26[..],
         None => soc.images,
     };
-    let image = crate::m3::m3_board::identify(pdev.as_ref(), bytes, &digest, images).ok_or(ENODEV)?;
+    let image =
+        crate::m3::m3_board::identify(pdev.as_ref(), bytes, &digest, &resources, images)
+            .ok_or(ENODEV)?;
     let initdata_magic = match experiment {
         Some(experiment) => experiment.initdata_version(),
         None => image.initdata_magic.ok_or(ENODEV)?,
@@ -415,7 +450,7 @@ mod tests {
     fn runtime_admission_requires_every_recorded_identity() {
         let image = KnownImage {
             name: "test", uuid: Some([1; 16]), stkg_sha256: Some([2; 32]),
-            initdata_magic: Some(3),
+            initdata_magic: Some(3), layout: &T6030_LAYOUT,
         };
         let text = image_header([1; 16]);
         assert!(admits_text(&image, &text, &[2; 32]));
@@ -452,12 +487,12 @@ mod tests {
         // Matching identity still cannot admit an unqualified InitData layout.
         let unqualified = KnownImage {
             name: image.name, uuid: image.uuid, stkg_sha256: image.stkg_sha256,
-            initdata_magic: None,
+            initdata_magic: None, layout: image.layout,
         };
         assert!(!admits_text(&unqualified, &text, &[0; 32]));
         let unidentified = KnownImage {
             name: "unknown", uuid: None, stkg_sha256: None,
-            initdata_magic: image.initdata_magic,
+            initdata_magic: image.initdata_magic, layout: image.layout,
         };
         assert!(!admits_text(&unidentified, &text, &[0; 32]));
     }
@@ -590,4 +625,86 @@ mod tests {
         assert!(loader_span(Profile::Legacy, 0x12c000, length).is_none());
     }
 
+    #[test]
+    fn fallback_requires_initdata_magic_text_size_and_segment_layout() {
+        let resources_for = |layout: &Layout| {
+            let mut regions = [Region { base: 0, size: 0 }; 6];
+            regions[4].size = layout.text_size;
+            regions[5].size = layout.data_size;
+            Resources { regions, firmware_vas: layout.vas }
+        };
+
+        for (images, layout) in [
+            (&KNOWN_IMAGES[..], &T6030_LAYOUT),
+            (&KNOWN_IMAGES_T8122[..], &T8122_LAYOUT),
+            (&T8122_IMAGES_26[..], &T8122_LAYOUT_26),
+        ] {
+            let res = resources_for(layout);
+            let text_len = layout.text_size as usize;
+            assert_eq!(
+                fallback_image(images, text_len, &res).map(|i| i.name),
+                Some(images[0].name)
+            );
+            // Mismatched TEXT length must be rejected.
+            for bad_len in [0, text_len - 1, text_len + 0x4000] {
+                assert!(fallback_image(images, bad_len, &res).is_none());
+            }
+            // Mismatched segment layout (TEXT region, DATA region, or segment VAs) must fail.
+            let mut bad_text = resources_for(layout);
+            bad_text.regions[4].size += 0x4000;
+            assert!(fallback_image(images, text_len, &bad_text).is_none());
+            let mut bad_data = resources_for(layout);
+            bad_data.regions[5].size += 0x4000;
+            assert!(fallback_image(images, text_len, &bad_data).is_none());
+            let mut bad_va = resources_for(layout);
+            bad_va.firmware_vas[1] += 0x4000;
+            assert!(fallback_image(images, text_len, &bad_va).is_none());
+        }
+
+        // Cross-layout fallback (e.g. T8122 26.6.2 resources against 14.8.3 images) must fail.
+        let res_26 = resources_for(&T8122_LAYOUT_26);
+        assert!(fallback_image(
+            &KNOWN_IMAGES_T8122,
+            T8122_LAYOUT_26.text_size as usize,
+            &res_26
+        )
+        .is_none());
+        assert!(fallback_image(
+            &KNOWN_IMAGES,
+            T8122_LAYOUT_26.text_size as usize,
+            &res_26
+        )
+        .is_none());
+
+        // Entries without initdata_magic are skipped; only matching layout + magic is chosen.
+        let mixed = [
+            KnownImage {
+                name: "no-magic",
+                uuid: None,
+                stkg_sha256: None,
+                initdata_magic: None,
+                layout: &T8122_LAYOUT,
+            },
+            KnownImage {
+                name: "other-layout",
+                uuid: None,
+                stkg_sha256: None,
+                initdata_magic: Some(G15_V14_8_3_INITDATA),
+                layout: &T6030_LAYOUT,
+            },
+            KnownImage {
+                name: "matched",
+                uuid: None,
+                stkg_sha256: None,
+                initdata_magic: Some(G15_V14_8_3_INITDATA),
+                layout: &T8122_LAYOUT,
+            },
+        ];
+        let res_t8122 = resources_for(&T8122_LAYOUT);
+        assert_eq!(
+            fallback_image(&mixed, T8122_LAYOUT.text_size as usize, &res_t8122).map(|i| i.name),
+            Some("matched")
+        );
+        assert!(fallback_image(&mixed[..2], T8122_LAYOUT.text_size as usize, &res_t8122).is_none());
+    }
 }

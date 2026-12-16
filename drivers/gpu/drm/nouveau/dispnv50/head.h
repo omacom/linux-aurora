@@ -103,4 +103,5 @@ extern const struct nv50_head_func headc57d;
 bool headc57d_olut(struct nv50_head *, struct nv50_head_atom *, int size);
 
 extern const struct nv50_head_func headca7d;
+void nv50_head_fini_hw(struct nv50_head *head);
 #endif

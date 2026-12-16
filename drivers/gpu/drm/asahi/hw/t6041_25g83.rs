@@ -36,7 +36,10 @@ pub(super) const CONFIG: Config = Config {
     perf: None,
     region_c: Some(&REGION_C),
     chip: Some(&CHIP),
-    firmware: fw::variant::Firmware::Identified(&[t6041::BUILD_25G83_32CORE, t6041::BUILD_26B123]),
+    firmware: fw::variant::Firmware::Identified(&[
+        t6041::BUILD_25G83_32CORE,
+        t6041::BUILD_26B123_32CORE,
+    ]),
     core_layout: CoreLayout {
         cores: Some((4, 32)),
         alternate_core_masks: None,

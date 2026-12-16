@@ -378,8 +378,10 @@ struct avd_job {
 	enum avd_codec codec;
 	/* index of the segment being written */
 	size_t num;
-	/* segments allocated */
+	/* active segments limit for the current job; 0 when idle */
 	size_t max;
+	/* allocated capacity of segments */
+	size_t cap;
 	/* an instruction did not fit; the job must not be submitted */
 	bool overflow;
 	struct avd_segment *segments;
@@ -619,5 +621,21 @@ void t8112_configure_stream(struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
 void t8122_configure_stream (struct avd_dev *avd, dma_addr_t addr, u8 fifo_idx,
 			  u32 vp_slot);
+
+static inline enum avd_image_fmt
+avd_sps_image_fmt(u8 bit_depth_luma_minus8, u8 chroma_format_idc)
+{
+	if (bit_depth_luma_minus8 == 0) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_8BIT;
+		return AVD_IMG_FMT_420_8BIT;
+	} else if (bit_depth_luma_minus8 == 2) {
+		if (chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_10BIT;
+		return AVD_IMG_FMT_420_10BIT;
+	}
+
+	return AVD_IMG_FMT_ANY;
+}
 
 #endif /* AVD_H_ */

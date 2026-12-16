@@ -26,16 +26,17 @@
 #include <linux/efi.h>
 #include <linux/execmem.h>
 #include <linux/genalloc.h>
+#include <linux/kasan.h>
 #include <linux/kernel.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/of_fdt.h>
-#include <linux/ptdump.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include <asm/cacheflush.h>
+#include <asm/cpufeature.h>
 #include <asm/ctxr_execmem.h>
 #include <asm/memory.h>
 #include <asm/pgtable.h>
@@ -435,11 +436,11 @@ bool __init ctxr_exec_efi_runtime_ok(void)
  * in, in a VM, for the hardware CTXR fault.
  */
 struct ctxr_verify {
-	struct ptdump_state ptdump;
 	phys_addr_t base;
 	phys_addr_t end;
 	unsigned long nr_exec;
 	unsigned long violations;
+	bool table_pxn_ok;
 };
 
 static void ctxr_check_leaf(struct ctxr_verify *v, unsigned long addr,
@@ -449,7 +450,7 @@ static void ctxr_check_leaf(struct ctxr_verify *v, unsigned long addr,
 
 	if (!(val & PTE_VALID))
 		return;
-	if (val & PTE_PXN)		/* not executable at EL1 */
+	if (val & PTE_PXN)		/* not executable at EL1/EL2 */
 		return;
 
 	v->nr_exec++;
@@ -463,41 +464,162 @@ static void ctxr_check_leaf(struct ctxr_verify *v, unsigned long addr,
 	}
 }
 
-static void ctxr_note_pte(struct ptdump_state *st, unsigned long addr, pte_t pte)
+#if defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)
+static void ctxr_check_kasan_shadow(struct ctxr_verify *v, unsigned long addr)
 {
-	ctxr_check_leaf(container_of(st, struct ctxr_verify, ptdump), addr,
-			pte_val(pte), PAGE_SIZE);
+	pteval_t val = pte_val(kasan_early_shadow_pte[0]);
+
+	if ((val & (PTE_VALID | PTE_PXN)) == PTE_VALID)
+		ctxr_check_leaf(v, addr, val, PAGE_SIZE);
+}
+#endif
+
+static void ctxr_walk_pte(struct ctxr_verify *v, pmd_t pmd,
+			  unsigned long addr, unsigned long end)
+{
+	pte_t *ptep = (pte_t *)pmd_page_vaddr(pmd) + pte_index(addr);
+
+	for (;;) {
+		pteval_t val = pte_val(ptep_get(ptep));
+
+		if ((val & (PTE_VALID | PTE_PXN)) == PTE_VALID)
+			ctxr_check_leaf(v, addr, val, PAGE_SIZE);
+		if (addr >= end - PAGE_SIZE)
+			break;
+		addr += PAGE_SIZE;
+		ptep++;
+	}
 }
 
-static void ctxr_note_pmd(struct ptdump_state *st, unsigned long addr, pmd_t pmd)
+static void ctxr_walk_pmd(struct ctxr_verify *v, pud_t *pudp, pud_t pud,
+			  unsigned long addr, unsigned long end)
 {
-	ctxr_check_leaf(container_of(st, struct ctxr_verify, ptdump), addr,
-			pmd_val(pmd), PMD_SIZE);
+#ifndef __PAGETABLE_PMD_FOLDED
+	pmd_t *pmdp = pud_pgtable(pud) + pmd_index(addr);
+#else
+	pmd_t *pmdp = pmd_offset(pudp, addr);
+#endif
+	unsigned long next;
+
+	do {
+		pmd_t pmd = pmdp_get(pmdp);
+
+		next = pmd_addr_end(addr, end);
+		if (pmd_none(pmd))
+			continue;
+#if defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)
+		if (pmd_table(pmd) &&
+		    pmd_page(pmd) == virt_to_page(lm_alias(kasan_early_shadow_pte))) {
+			ctxr_check_kasan_shadow(v, addr);
+			continue;
+		}
+#endif
+		if (pmd_leaf(pmd)) {
+			if ((pmd_val(pmd) & (PTE_VALID | PTE_PXN)) == PTE_VALID)
+				ctxr_check_leaf(v, addr, pmd_val(pmd), PMD_SIZE);
+		} else if (pmd_table(pmd) &&
+			   !(v->table_pxn_ok && (pmd_val(pmd) & PMD_TABLE_PXN))) {
+			ctxr_walk_pte(v, pmd, addr, next);
+		}
+	} while (pmdp++, addr = next, addr != end);
 }
 
-static void ctxr_note_pud(struct ptdump_state *st, unsigned long addr, pud_t pud)
+static void ctxr_walk_pud(struct ctxr_verify *v, p4d_t *p4dp,
+			  unsigned long addr, unsigned long end)
 {
-	ctxr_check_leaf(container_of(st, struct ctxr_verify, ptdump), addr,
-			pud_val(pud), PUD_SIZE);
+	pud_t *pudp = pud_offset(p4dp, addr);
+	unsigned long next;
+
+	do {
+		pud_t pud = pudp_get(pudp);
+
+		next = pud_addr_end(addr, end);
+		if (pud_none(pud))
+			continue;
+#if CONFIG_PGTABLE_LEVELS > 2 && \
+	(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
+		if (pud_table(pud) &&
+		    pud_page(pud) == virt_to_page(lm_alias(kasan_early_shadow_pmd))) {
+			ctxr_check_kasan_shadow(v, addr);
+			continue;
+		}
+#endif
+		if (pud_leaf(pud)) {
+			if ((pud_val(pud) & (PTE_VALID | PTE_PXN)) == PTE_VALID)
+				ctxr_check_leaf(v, addr, pud_val(pud), PUD_SIZE);
+		} else if (pud_table(pud) &&
+			   !(v->table_pxn_ok && (pud_val(pud) & PUD_TABLE_PXN))) {
+			ctxr_walk_pmd(v, pudp, pud, addr, next);
+		}
+	} while (pudp++, addr = next, addr != end);
 }
 
-/*
- * p4d/pgd leaves never carry executable kernel mappings on arm64, but the
- * page-table walker calls every level's note callback (including for holes and
- * a final flush), so each must be non-NULL.
- */
-static void ctxr_note_p4d(struct ptdump_state *st, unsigned long addr,
-			  p4d_t p4d)
+static void ctxr_walk_p4d(struct ctxr_verify *v, pgd_t *pgdp,
+			  unsigned long addr, unsigned long end)
 {
+	p4d_t *p4dp = p4d_offset(pgdp, addr);
+	unsigned long next;
+
+	do {
+		p4d_t p4d = p4dp_get(p4dp);
+
+		next = p4d_addr_end(addr, end);
+		if (p4d_none(p4d))
+			continue;
+#if CONFIG_PGTABLE_LEVELS > 3 && \
+	(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
+		if (pgtable_l4_enabled() &&
+		    p4d_page(p4d) == virt_to_page(lm_alias(kasan_early_shadow_pud))) {
+			ctxr_check_kasan_shadow(v, addr);
+			continue;
+		}
+#endif
+		if (v->table_pxn_ok && pgtable_l4_enabled() &&
+		    (p4d_val(p4d) & P4D_TABLE_PXN))
+			continue;
+		ctxr_walk_pud(v, p4dp, addr, next);
+	} while (p4dp++, addr = next, addr != end);
 }
 
-static void ctxr_note_pgd(struct ptdump_state *st, unsigned long addr,
-			  pgd_t pgd)
+static void ctxr_walk_mm(struct ctxr_verify *v, struct mm_struct *mm,
+			 unsigned long start, unsigned long end)
 {
-}
+	pgd_t *pgdp;
+	unsigned long addr = start, next;
 
-static void ctxr_note_flush(struct ptdump_state *st)
-{
+	if (start >= end)
+		return;
+
+	get_online_mems();
+	mmap_write_lock(mm);
+	if (mm != &init_mm)
+		mmap_write_lock_nested(&init_mm, SINGLE_DEPTH_NESTING);
+
+	pgdp = pgd_offset(mm, addr);
+	do {
+		pgd_t pgd = pgdp_get(pgdp);
+
+		next = pgd_addr_end(addr, end);
+		if (pgd_none(pgd))
+			continue;
+#if CONFIG_PGTABLE_LEVELS > 4 && \
+	(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
+		if (pgtable_l5_enabled() &&
+		    pgd_page(pgd) == virt_to_page(lm_alias(kasan_early_shadow_p4d))) {
+			ctxr_check_kasan_shadow(v, addr);
+			continue;
+		}
+#endif
+		if (v->table_pxn_ok && pgtable_l5_enabled() &&
+		    (pgd_val(pgd) & PGD_TABLE_PXN))
+			continue;
+		ctxr_walk_p4d(v, pgdp, addr, next);
+	} while (pgdp++, addr = next, addr != end);
+
+	if (mm != &init_mm)
+		mmap_write_unlock(&init_mm);
+	mmap_write_unlock(mm);
+	put_online_mems();
 }
 
 unsigned long execmem_confine_arch_verify(phys_addr_t base, phys_addr_t size,
@@ -506,30 +628,20 @@ unsigned long execmem_confine_arch_verify(phys_addr_t base, phys_addr_t size,
 	struct ctxr_verify v = {
 		.base = base,
 		.end = base + size,
-		.ptdump = {
-			.note_page_pte = ctxr_note_pte,
-			.note_page_pmd = ctxr_note_pmd,
-			.note_page_pud = ctxr_note_pud,
-			.note_page_p4d = ctxr_note_p4d,
-			.note_page_pgd = ctxr_note_pgd,
-			.note_page_flush = ctxr_note_flush,
-			.range = (struct ptdump_range[]) {
-				{ _PAGE_OFFSET(vabits_actual), ~0UL },
-				{ 0, 0 }
-			},
-		},
+		/*
+		 * Enabling FEAT_S1PIE or FEAT_S1POE disables hierarchical
+		 * table permissions, so PXNTable (bit 59) is ignored by
+		 * hardware on those CPUs.
+		 */
+		.table_pxn_ok = !cpus_have_final_cap(ARM64_HAS_S1PIE) &&
+				!system_supports_poe(),
 	};
 
-	ptdump_walk_pgd(&v.ptdump, &init_mm, NULL);
+	ctxr_walk_mm(&v, &init_mm, _PAGE_OFFSET(vabits_actual), ~0UL);
 
 	/* EFI runtime code has its own page tables, at user addresses. */
-	if (efi_enabled(EFI_RUNTIME_SERVICES)) {
-		v.ptdump.range = (struct ptdump_range[]) {
-			{ 0, TASK_SIZE_64 },
-			{ 0, 0 }
-		};
-		ptdump_walk_pgd(&v.ptdump, &efi_mm, NULL);
-	}
+	if (efi_enabled(EFI_RUNTIME_SERVICES))
+		ctxr_walk_mm(&v, &efi_mm, 0, TASK_SIZE_64);
 
 	if (nr_exec)
 		*nr_exec = v.nr_exec;

@@ -11,6 +11,7 @@
 #include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
@@ -99,8 +100,11 @@ static int dwc3_xhci_plat_resume_quirk(struct usb_hcd *hcd)
 	struct platform_device *pdev = to_platform_device(hcd->self.controller);
 	struct dwc3 *dwc = dev_get_drvdata(pdev->dev.parent);
 
-	if (!usb_hcd_is_primary_hcd(hcd) || !dwc->glue_ops || !dwc->glue_ops->pre_host_resume)
+	if (!usb_hcd_is_primary_hcd(hcd))
 		return 0;
+	if (!dwc->glue_ops || !dwc->glue_ops->pre_host_resume)
+		return pm_resume_via_firmware() &&
+		       of_device_is_compatible(dwc->dev->of_node, "apple,t8152-dwc3") ? 1 : 0;
 
 	return dwc->glue_ops->pre_host_resume(dwc);
 }

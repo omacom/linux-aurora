@@ -78,3 +78,13 @@ config MT7932_KUNIT_TEST
 	  request encoding, WPA passphrase derivation, channel switch
 	  announcements and what is reported when a move to another AP
 	  lands, fails or is cancelled.
+
+config MT7932_S2IDLE_KUNIT_TEST
+	bool "KUnit tests for MT7932 suspend-to-idle filtering" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Exercise the Ethernet magic packet matcher and one-shot wake latch
+	  without the ARM64 driver, a wireless stack or any radio hardware.
+	  Cover raw and UDP frames, truncation, fragmentation and padding.
+	  These tests also run on a host under User Mode Linux.

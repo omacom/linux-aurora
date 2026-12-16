@@ -105,6 +105,7 @@ iomfb_property_store(struct iomfb_properties *props,
 	kvfree(p->data);
 	p->data = buf;
 	p->size = size;
+	p->generation = 0;
 	props->bytes = bytes;
 	return p;
 }
@@ -202,22 +203,31 @@ int iomfb_property_write(struct iomfb_properties *props, const struct iomfb_prop
 	return 0;
 }
 
+struct iomfb_scalar_property *iomfb_property_find_scalar(struct iomfb_properties *props,
+							 u32 service, const char *key)
+{
+	u32 i;
+
+	for (i = 0; i < props->scalar_count; i++) {
+		struct iomfb_scalar_property *p = &props->scalars[i];
+
+		if (p->service == service && !strcmp(p->key, key))
+			return p;
+	}
+	return NULL;
+}
+
 static struct iomfb_scalar_property *
 iomfb_property_scalar(struct iomfb_properties *props, u32 service,
 		      const u8 *key, bool create)
 {
 	struct iomfb_scalar_property *p;
-	u32 i;
 
 	if (!memchr(key, 0, IOMFB_PROP_KEY_LEN))
 		return ERR_PTR(-EINVAL);
-	for (i = 0; i < props->scalar_count; i++) {
-		p = &props->scalars[i];
-		if (p->service == service && !strcmp(p->key, key))
-			return p;
-	}
-	if (!create)
-		return NULL;
+	p = iomfb_property_find_scalar(props, service, key);
+	if (p || !create)
+		return p;
 	if (props->scalar_count == ARRAY_SIZE(props->scalars))
 		return ERR_PTR(-ENOSPC);
 	p = &props->scalars[props->scalar_count++];

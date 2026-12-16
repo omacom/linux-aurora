@@ -13,6 +13,7 @@
 #include <drm/drm_fourcc.h>
 
 #include "dcp-edr.h"
+#include "dcp-m4-callback.h"
 #include "dcp-m4-frame.h"
 #include "iomfb_plane.h"
 
@@ -380,12 +381,108 @@ static void frame_l10r_and_edr_encoding(struct kunit *test)
 			dcp_binary64_ratio(16000, 1000));
 }
 
+/* Clear swap winds EDR scale and headroom to 1.0 without setting BL_UPDATE. */
+static void edr_clear_swap_winds_down_without_bl_update(struct kunit *test)
+{
+	const struct dcp_m4_abi *abi = &dcp_m4_abi_26_6_2;
+	u8 *swap = kunit_kzalloc(test, abi->swap_size, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, swap);
+	dcp_m4_swap_clear_edr(swap);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_UPDATE], (u8)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + abi->swap_nits), 0ULL);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_BL_LIMIT_FLAG], (u8)0);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_EDR_SCALE_FLAG], (u8)1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_M4_SWAP_EDR_HEADROOM_FLAG], (u8)1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_SCALE),
+			0x3ff0000000000000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_M4_SWAP_EDR_HEADROOM),
+			0x3ff0000000000000ULL);
+}
+
+#define DCP_M4_CB_TAG(a, b, c, d) \
+	((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
+
+struct dcp_m4_d594_ctx {
+	unsigned int calls;
+	bool last_enabled;
+	int ret;
+};
+
+static int d594_test_backlight_enable(void *cookie, bool enabled)
+{
+	struct dcp_m4_d594_ctx *ctx = cookie;
+
+	ctx->calls++;
+	ctx->last_enabled = enabled;
+	return ctx->ret;
+}
+
+/* D594 enable_backlight_message_ap_gated dispatch: enabled=1, 0, absent, errors. */
+static void d594_backlight_enable_dispatch(struct kunit *test)
+{
+	const u32 tag = DCP_M4_CB_TAG('D', '5', '9', '4');
+	struct dcp_m4_d594_ctx ctx = {};
+	const struct dcp_m4_callback_ops ops = {
+		.backlight_enable = d594_test_backlight_enable,
+	};
+	const struct dcp_m4_callback_ops empty_ops = {};
+	u8 in[4];
+
+	put_unaligned_le32(1, in);
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
+						       &dcp_m4_panel_j604),
+			0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx.last_enabled);
+
+	put_unaligned_le32(0, in);
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
+						       &dcp_m4_panel_j604),
+			0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_FALSE(test, ctx.last_enabled);
+
+	/* Optional hook absent: acknowledged as a no-op. */
+	put_unaligned_le32(1, in);
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&empty_ops, &ctx, tag, false, in, 4, NULL, 0,
+						       &dcp_m4_panel_j604),
+			0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+
+	/* Negative error propagates; positive status becomes -EPROTO. */
+	ctx.ret = -EIO;
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
+						       &dcp_m4_panel_j604),
+			-EIO);
+	ctx.ret = 1;
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 4, NULL, 0,
+						       &dcp_m4_panel_j604),
+			-EPROTO);
+
+	/* Wrong payload shape is rejected before invoking the hook. */
+	ctx.ret = 0;
+	ctx.calls = 0;
+	KUNIT_EXPECT_EQ(test,
+			dcp_m4_callback_dispatch_panel(&ops, &ctx, tag, false, in, 0, NULL, 0,
+						       &dcp_m4_panel_j604),
+			-EMSGSIZE);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+}
+
 static struct kunit_case m4_frame_cases[] = {
 	KUNIT_CASE(frame_interchange_layout),
 	KUNIT_CASE(frame_interchange_modifiers),
 	KUNIT_CASE(frame_interchange_encoding),
 	KUNIT_CASE(frame_interchange_validation),
 	KUNIT_CASE(frame_l10r_and_edr_encoding),
+	KUNIT_CASE(edr_clear_swap_winds_down_without_bl_update),
+	KUNIT_CASE(d594_backlight_enable_dispatch),
 	{}
 };
 

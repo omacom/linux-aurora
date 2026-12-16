@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/suspend.h>
+
 #include "mt7932.h"
 
 static bool mt_bss_tx_allowed(struct mt7932 *m);
@@ -9,7 +11,7 @@ static void mt_bss_tx_account(struct mt7932 *m);
  */
 static bool mt_bss_tx_allowed(struct mt7932 *m)
 {
-	return !m->bss_absent || m->bss_quota;
+	return !m->idle.filtering && (!m->bss_absent || m->bss_quota);
 }
 
 static void mt_bss_tx_account(struct mt7932 *m)
@@ -271,6 +273,34 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 				    frame->sec_mode, frame->cipher_mismatch);
 		goto unlock;
 	}
+	if (m->idle.filtering) {
+		bool wake = false;
+
+		/* Still evidence of a live AP for the beacon timeout handler. */
+		spin_lock(&m->data_lock);
+		m->station_rx_packets++;
+		m->station_rx_time = jiffies;
+		spin_unlock(&m->data_lock);
+		m->idle.rx_validated++;
+		if (m->idle.match_enabled && !m->idle.matched && mt_rf_allowed(m) &&
+		    mt7932_magic_packet(frame->data, frame->length, m->mac))
+			wake = mt7932_s2idle_latch(&m->idle);
+		dev_dbg(&m->pdev->dev, "s2idle validated RX %u first match %d\n",
+			m->idle.rx_validated, wake);
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		if (wake) {
+#if IS_ENABLED(CONFIG_MT7932_KUNIT_TEST)
+			if (m->idle_test_wake)
+				m->idle_test_wake(m);
+			else
+#endif
+				pm_system_wakeup();
+			spin_lock_irqsave(&m->response_lock, flags);
+			m->idle.pm_wakeup_calls++;
+			spin_unlock_irqrestore(&m->response_lock, flags);
+		}
+		return;
+	}
 	skb = netdev_alloc_skb_ip_align(m->netdev, frame->length);
 	if (!skb) {
 		m->rx_no_memory++;
@@ -293,7 +323,8 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 	if (frame->signal_valid && signal > -128) {
 		m->station_signal = signal;
 		m->station_signal_valid = true;
-		mt_cqm_signal(m, signal);
+		if (!m->idle.requested)
+			mt_cqm_signal(m, signal);
 	}
 	if (frame->unicast && frame->rate_valid) {
 		struct rate_info *rate = &m->station_rx_rate;

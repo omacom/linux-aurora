@@ -147,7 +147,7 @@ static void rtnl_lock(void){assert(!rtnl_depth++);}
 static void rtnl_unlock(void){assert(rtnl_depth--==1);}
 static void wiphy_lock(struct wiphy*w){assert(rtnl_depth&& !wiphy_depth++);}
 static void wiphy_unlock(struct wiphy*w){assert(wiphy_depth--==1);}
-struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
+struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
 #define spin_lock(l) ((void)(l))
 #define spin_unlock(l) ((void)(l))
 static void mt_data_kick_locked(struct mt7932*m){assert(0 && "unexpected TX boundary");}

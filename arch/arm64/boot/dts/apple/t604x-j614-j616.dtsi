@@ -3117,179 +3117,7 @@
 	};
 };
 
-&atcphy0 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_ss: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
-};
-
-&atcphy0_mbox {
-	status = "okay";
-};
-
-&dwc3_0_dart_0 {
-	status = "okay";
-};
-
-&dwc3_0_dart_1 {
-	status = "okay";
-};
-
-&dwc3_0 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_ss: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
-};
-
-&atcphy1_mbox {
-	status = "okay";
-};
-
-&dwc3_1_dart_0 {
-	status = "okay";
-};
-
-&dwc3_1_dart_1 {
-	status = "okay";
-};
-
-&dwc3_1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_ss: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
-};
-
-&atcphy2_mbox {
-	status = "okay";
-};
-
-&dwc3_2_dart_0 {
-	status = "okay";
-};
-
-&dwc3_2_dart_1 {
-	status = "okay";
-};
-
-&dwc3_2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
-};
+#include "t604x-typec-ports-012.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {
@@ -3471,6 +3299,75 @@
 
 #include "t604x-usb4-typec.dtsi"
 
+/*
+ * The internal PCIe controller (Wi-Fi/Bluetooth, SD reader) needs APCIE_GP,
+ * APCIE_SYS_GP and APCIE_PHY_SW on top of the always-on ANS/APCIE_ST*
+ * states (ADT apcie0 clock-gates). iBoot leaves them on. The driver keeps
+ * internal links up through suspend-to-idle and cannot retrain them after
+ * a power cycle, so describe them as always-on: Linux now holds what it
+ * needs instead of relying on iBoot's state.
+ */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_phy_sw {
+	apple,always-on;
+	status = "okay";
+};
+
+&pcie0 {
+	power-domains = <&ps_apcie_sys_gp>, <&ps_apcie_phy_sw>;
+};
+
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
+	status = "okay";
 };
+
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+&wifi0 {
+	/* WLAN host wake (PCIe WAKE#), active high */
+	wake-gpios = <&pinctrl 39 GPIO_ACTIVE_HIGH>;
+	wakeup-source;
+};
+
+&bluetooth0 {
+	/* Bluetooth host wake (PCIe WAKE#), active high */
+	wake-gpios = <&pinctrl 40 GPIO_ACTIVE_HIGH>;
+};
+
+/* macOS offers High Power mode on 14- and 16-inch M4 Pro MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x12-0x15). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x12 4>;
+	status = "okay";
+};
+
+&aop_audio {
+	apple,lpai-indicator = <&dcp>;
+};
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports: typec0 (left back, ACIO0),
+ * typec1 (left front, ACIO1) and typec2 (right, ACIO2); both J614s and J616s
+ * have acio0-2, dart-acio0-2 and acio-cpu0-2.
+ */
+#include "t6040-usb4-routers.dtsi"

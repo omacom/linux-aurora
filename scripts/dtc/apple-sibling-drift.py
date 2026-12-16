@@ -27,7 +27,7 @@ try:
 except ImportError:
     sys.exit("apple-sibling-drift: needs python3-libfdt (pylibfdt)")
 
-BOARD = re.compile(r"^(t\d{4})-(j\d+[a-z]*)\.dtb$")
+BOARD = re.compile(r"^(t\d{4})-([jk]\d+[a-z]*)\.dtb$")
 SKIP_NODES = ("/aliases", "/chosen", "/memory", "/__symbols__", "/__fixups__",
               "/__local_fixups__")
 SKIP_PROPS = {"status", "phandle", "linux,phandle"}

@@ -977,7 +977,8 @@
 				    "apcie-axi", "apcie-rc", "apcie-clkgen",
 				    "apcie-phy", "apcie-phy-ip", "apcie-port0",
 				    "clk-mux";
-			apple,wake-enable = <155>;
+			/* NUB.SPMI0Sw3IRQ (PMU RTC), ATC0/1.USBWakeup, SMC.OutboxNotEmpty */
+			apple,wake-enable = <155 88 90 208>;
 			apple,display-coprocessors = <&dcp>;
 			apple,nco = <&nco>;
 			apple,pinctrl = <&pinctrl_ap>;

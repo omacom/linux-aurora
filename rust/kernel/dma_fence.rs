@@ -439,6 +439,17 @@ impl FenceContexts {
 
     /// Create a new fence in a given context index.
     pub fn new_fence<T: FenceOps>(&self, context: u32, inner: T) -> Result<UniqueFence<T>> {
+        self.new_fence_with_flags(context, inner, GFP_KERNEL)
+    }
+
+    /// Create a fence using the caller's allocation flags. A failed allocation
+    /// does not consume a sequence number.
+    pub fn new_fence_with_flags<T: FenceOps>(
+        &self,
+        context: u32,
+        inner: T,
+        flags: crate::alloc::Flags,
+    ) -> Result<UniqueFence<T>> {
         if context > self.count {
             return Err(EINVAL);
         }
@@ -449,7 +460,7 @@ impl FenceContexts {
                 core::ptr::null_mut(),
                 FenceObject::<T>::SIZE,
                 1,
-                bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+                flags.as_raw() | bindings::__GFP_ZERO,
                 bindings::NUMA_NO_NODE,
             ) as *mut FenceObject<T>
         };

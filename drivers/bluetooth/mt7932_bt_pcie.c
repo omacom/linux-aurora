@@ -1634,8 +1634,10 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	bt->hdev->wakeup = bt7932_wakeup;
 	hci_set_quirk(bt->hdev, HCI_QUIRK_RESET_ON_CLOSE);
 	hci_set_quirk(bt->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
-	/* System sleep suspends HCI from bt7932_suspend(), after the freeze. */
-	hci_set_quirk(bt->hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+	/*
+	 * Let hci_suspend_notifier suspend and resume HCI around userspace
+	 * freeze/thaw so bluetoothd closes pre-sleep HID sockets before sleep.
+	 */
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 	if (ret < 0)
 		goto fail;
@@ -1671,7 +1673,7 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * for MediaTek SDIO controllers: BlueZ still decides per device
 	 * (WakeAllowed), and power/wakeup turns it off for the controller.
 	 */
-	device_set_wakeup_enable(&pdev->dev, true);
+	device_init_wakeup(&pdev->dev, true);
 	dev_dbg(&pdev->dev, "BT_HCI_REGISTERED; setup/discovery/connection remain separate gates\n");
 	return 0;
 retained_fault:
@@ -1922,11 +1924,16 @@ static void bt7932_disarm_wakeup(struct bt7932 *bt)
  * suspended, so that the core records the wake reason too, and log it.
  * Ends wake tracking.
  */
-static void bt7932_take_wake_reason(struct bt7932 *bt)
+static void bt7932_take_wake_reason(struct bt7932 *bt, bool deep_sleep)
 {
-	/* Without the radios in the SMC's record of the wake, no report is coming. */
-	unsigned long timeout = apple_sleep_radio_woke() ?
-				msecs_to_jiffies(BT7932_WAKE_REASON_MS) : 0;
+	/*
+	 * In firmware sleep, wait only when SMC's wake record names the radios
+	 * (> 0, not -ENODATA). In s2idle, wait only when this controller's IRQ
+	 * actually woke the system so non-BT s2idle resumes do not stall 200 ms.
+	 */
+	bool wait = deep_sleep ? apple_sleep_radio_woke() > 0 :
+		    pm_wakeup_irq() == (unsigned int)bt->irq;
+	unsigned long timeout = wait ? msecs_to_jiffies(BT7932_WAKE_REASON_MS) : 0;
 
 	/* The interrupt thread leaves the rings alone until the restore ends. */
 	bt7932_service(bt);
@@ -1982,16 +1989,8 @@ static int bt7932_suspend(struct device *dev)
 	wake = bt7932_may_wake(bt);
 	if (wake)
 		bt7932_track_wake(bt, true);
-	if (bt7932_hci_pm(bt)) {
+	if (bt7932_hci_pm(bt))
 		bt7932_wait_hci_idle(bt);
-		ret = hci_suspend_dev(bt->hdev);
-		if (ret) {
-			bt7932_track_wake(bt, false);
-			if (pm_suspend_no_platform())
-				return ret;
-			dev_warn(dev, "HCI did not suspend: %d\n", ret);
-		}
-	}
 	if (wake && pm_suspend_no_platform()) {
 		ret = bt7932_arm_wakeup(bt);
 		if (!ret) {
@@ -2007,12 +2006,10 @@ static int bt7932_suspend(struct device *dev)
 			 * reset the controller through HCI recovery.
 			 */
 			dev_err(dev, "host sleep command not taken; resetting the controller\n");
-			hci_resume_dev(bt->hdev);
 			bt7932_reset(bt->hdev);
 			return ret;
 		} else if (ret != -EAGAIN) {
 			dev_err(dev, "transport failed while arming wakeup\n");
-			hci_resume_dev(bt->hdev);
 			return ret;
 		}
 	}
@@ -2032,6 +2029,7 @@ static int bt7932_suspend(struct device *dev)
 		bt->wake_quiesced = true;
 		bt->wake_expected = true;
 		mutex_unlock(&bt->lock);
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_BT, true);
 		dev_dbg(dev, "sleep with Bluetooth wake armed\n");
 		return 0;
 	}
@@ -2044,8 +2042,6 @@ static int bt7932_suspend(struct device *dev)
 	/* Undo our request before the PM core rolls back the rest of the bus. */
 	if (!READ_ONCE(bt->fault))
 		bt7932_restore_transport(bt);
-	if (bt7932_hci_pm(bt))
-		hci_resume_dev(bt->hdev);
 	return ret;
 }
 
@@ -2094,6 +2090,8 @@ static int bt7932_resume(struct device *dev)
 	int ret;
 
 	bt->wake_quiesced = false;
+	if (wake_quiesced)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_BT, false);
 	/* A deep sleep retrains the link. With the chip gone, nothing here may touch it. */
 	if (!pci_device_is_present(bt->pdev)) {
 		bt7932_track_wake(bt, false);
@@ -2108,10 +2106,10 @@ static int bt7932_resume(struct device *dev)
 
 	if (bt->wake_armed) {
 		bt7932_disarm_wakeup(bt);
-		bt7932_take_wake_reason(bt);
+		bt7932_take_wake_reason(bt, false);
 		if (READ_ONCE(bt->fault))
 			return -EIO;
-		return bt7932_hci_pm(bt) ? hci_resume_dev(bt->hdev) : 0;
+		return 0;
 	}
 	if (READ_ONCE(bt->fault)) {
 		bt7932_track_wake(bt, false);
@@ -2128,9 +2126,9 @@ static int bt7932_resume(struct device *dev)
 		}
 	}
 	if (wake_quiesced)
-		bt7932_take_wake_reason(bt);
+		bt7932_take_wake_reason(bt, true);
 	dev_dbg(dev, "transport restored after system sleep\n");
-	return bt7932_hci_pm(bt) ? hci_resume_dev(bt->hdev) : 0;
+	return 0;
 }
 
 static int bt7932_freeze(struct device *dev)
@@ -2251,6 +2249,7 @@ static struct pci_driver bt7932_driver = {
 	.shutdown = bt7932_shutdown,
 	.driver = {
 		.pm = pm_sleep_ptr(&bt7932_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_pci_driver(bt7932_driver);

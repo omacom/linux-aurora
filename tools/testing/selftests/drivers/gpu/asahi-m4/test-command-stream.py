@@ -13,7 +13,8 @@ import subprocess
 import tempfile
 
 options = argparse.ArgumentParser(description=__doc__)
-options.add_argument('--mutation', choices=('skip-parse-mesh', 'skip-check-mesh', 'allow-reserved'))
+options.add_argument('--mutation', choices=('skip-parse-mesh', 'skip-check-mesh', 'allow-reserved',
+                                            'reject-depth-only', 'allow-colour', 'allow-g15'))
 args = options.parse_args()
 ROOT = kernel_root()
 OUT = output_dir()
@@ -61,6 +62,10 @@ mutations = {
     'skip-parse-mesh': ('render_allowed_flags(cfg);', 'render_allowed_flags(cfg) | MESH_OUTPUT;'),
     'skip-check-mesh': ('render_allowed_flags(context.cfg);',
                         'render_allowed_flags(context.cfg) | crate::MESH_OUTPUT;'),
+    'reject-depth-only': ('0x060c_c1fe | DEPTH_ONLY', '0x060c_c1fe'),
+    'allow-colour': ('|| cmd.sample_size_B != 0', ''),
+    'allow-g15': ('!cfg.supports_zls_depth_only()',
+                  '(!cfg.supports_zls_depth_only() && cfg.gpu_generation != 15)'),
     'allow-reserved': ('reserved1: u32_at(4),', 'reserved1: 0,'),
 }
 if args.mutation:
@@ -90,6 +95,10 @@ assert 'enum Resolved' not in command
 hardware = (SOURCE.parent / 'hw.rs').read_text()
 predicate = hardware[hardware.index('pub(crate) const fn supports_mesh_output('):]
 predicate = predicate[:predicate.index('}') + 1]
+zls_predicate = hardware[hardware.index('pub(crate) const fn supports_zls_depth_only('):]
+zls_predicate = zls_predicate[:zls_predicate.index('}') + 1]
+variants = (SOURCE.parent.parent / 'hw/mod.rs').read_text()
+variants = re.search(r'pub\(crate\) enum GpuVariant \{.*?^\}', variants, re.M | re.S)[0]
 capacities = '\n'.join(re.findall(r'pub\(crate\) const (?:TPC_SIZE|TILEMAP_SIZE|SCS_POOL_WINDOW): u64 = .*?;', hardware))
 names = ['drm_asahi_cmd_header', 'drm_asahi_attachment', 'drm_asahi_cmd_render',
          'drm_asahi_cmd_compute', 'drm_asahi_bg_eot', 'drm_asahi_zls_buffer',
@@ -111,7 +120,7 @@ capacities += '\n' + re.search(r'pub\(crate\) const WIDE_RENDER_WINDOW: u64 = .*
 g17 = (ROOT / 'drivers/gpu/drm/asahi/g17/command.rs').read_text()
 # The stage-prefix offset and the render payload reader precede the parser.
 g17_parser = g17[g17.index('/// Where a render command\'s stage-prefix fields start'):g17.index('#[derive(Clone, Copy, PartialEq, Eq)]')]
-g17_constants = '\n'.join(re.findall(r'const (?:RENDER_BASE_SIZE|COMPUTE_BASE_SIZE|ATTACHMENT_KINDS): usize = .*?;|const (?:RENDER_TIMESTAMP_COPIES|COMPUTE_TIMESTAMP_COPIES): Range<usize> = .*?;', g17, re.S))
+g17_constants = '\n'.join(re.findall(r'const (?:RENDER_BASE_SIZE|COMPUTE_BASE_SIZE|ATTACHMENT_KINDS): usize = .*?;', g17, re.S))
 reader = (ROOT / 'drivers/gpu/drm/asahi/util.rs').read_text()
 reader = reader[reader.index('pub(crate) unsafe trait AnyBitPattern:'):]
 harness = r'''
@@ -130,7 +139,7 @@ pub mod bindings { pub const EOPNOTSUPP:i32=95; }
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const EINVAL:i32=-22; pub const E2BIG:i32=-7; pub const EOVERFLOW:i32=-75; }
 pub(crate) mod timestamp {
     pub(crate) struct Destinations;
-    impl Destinations { pub(crate) const fn empty() -> Self { Self } }
+    impl Destinations { pub(crate) const fn empty() -> Self { Self } pub(crate) fn is_empty(&self) -> bool { true } }
 }
 pub(crate) struct KBox<T>(Box<T>);
 impl<T> KBox<T> { fn new(v: T, _: u32) -> Result<Self> { Ok(Self(Box::new(v))) } }
@@ -144,19 +153,25 @@ impl<T> KVec<T> {
 }
 impl<T> core::ops::Deref for KVec<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.0 } }
 impl<T> core::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut [T] { &mut self.0 } }
+#[allow(non_snake_case)] // The UAPI spells the tilebuffer stride sample_size_B.
 mod uapi { include!("FULL_UAPI"); }
 mod file { pub const DRM_ASAHI_RENDER_MESH_OUTPUT: u32 = crate::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_MESH_OUTPUT; pub const MAX_COMMANDS_PER_SUBMISSION: u32 = 64; pub const MAX_SYNCS_PER_SUBMISSION: usize = 4096; }
 mod hw {
     #[derive(Clone, Copy)]
+    #[repr(u32)]
+    GPU_VARIANTS
+    #[derive(Clone, Copy)]
     pub struct Config {
+        pub gpu_variant: GpuVariant,
         pub num_clusters: u32,
         pub gpu_generation: u32,
         pub max_tile_buffer: u32,
         pub supports_few_primitives: bool,
         pub max_mesh_workgroups: u32,
     }
-    impl Config { MESH_PREDICATE }
+    impl Config { MESH_PREDICATE ZLS_PREDICATE }
     pub const DEFAULT: Config = Config {
+        gpu_variant: GpuVariant::G,
         num_clusters: 1, gpu_generation: 16, max_tile_buffer: 32 * 1024,
         supports_few_primitives: true, max_mesh_workgroups: 1,
     };
@@ -185,7 +200,7 @@ fn check_stream(bytes: &[u8]) -> Result {
 }
 mod g17 {
     use core::mem::{align_of, MaybeUninit};
-    use super::{uapi, AnyBitPattern, Reader, Result, EINVAL, size_of, Range};
+    use super::{uapi, AnyBitPattern, Reader, Result, EINVAL, size_of};
     G17_CONSTANTS
     const STAGE_PREFIXES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
     const FRAGMENT_BARRIERS: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
@@ -347,15 +362,21 @@ fn g17_extensions_keep_canonical_offsets() {
     assert_eq!(u64::from_le_bytes(intersection.0[8..16].try_into().unwrap()),0x4000);
     drop(parser);
     for index in 0..8 {
-        for offset_only in [false,true] {
-            let ts=uapi::drm_asahi_timestamp {handle:u32::from(!offset_only),offset:u32::from(offset_only)};
-            let mut r=render(); r.ts_frag_end_copies[index]=ts;
-            let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
-            let mut c=compute(); c.ts_end_copies[index]=ts;
-            let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
-        }
+        let ts=uapi::drm_asahi_timestamp {handle:index as u32 + 1,offset:index as u32 * 8};
+        let mut r=render(); r.ts_frag_end_copies[index]=ts;
+        let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
+        let mut parser=g17::Parser::new(&wire,&mut attachments);
+        let parsed=parser.next().unwrap().unwrap();
+        let g17::Payload::Render(cmd,..)=parsed.payload else { panic!("wrong engine") };
+        assert_eq!((cmd.ts_frag_end_copies[index].handle,cmd.ts_frag_end_copies[index].offset),(ts.handle,ts.offset));
+        drop(parser);
+        let mut c=compute(); c.ts_end_copies[index]=ts;
+        let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
+        let mut parser=g17::Parser::new(&wire,&mut attachments);
+        let parsed=parser.next().unwrap().unwrap();
+        let g17::Payload::Compute(cmd,..)=parsed.payload else { panic!("wrong engine") };
+        assert_eq!((cmd.ts_end_copies[index].handle,cmd.ts_end_copies[index].offset),(ts.handle,ts.offset));
+        drop(parser);
     }
 }
 #[test]
@@ -691,9 +712,7 @@ mod inline_submit_containers {
 mod render_admission_tests {
     use super::{
         check_render_helpers, hw, render_allowed_flags, uapi, Result, DBIAS_IS_INT, EINVAL, FEW_PRIMITIVES,
-        NO_VERTEX_CLUSTERING,
-        FRAGMENT_BARRIERS, MAX_DIMENSION, MAX_LAYERS, PROCESS_EMPTY_TILES,
-        RSRC_SPEC_HI, STAGE_PREFIXES, ZLS_METADATA_STRIDE,
+        NO_VERTEX_CLUSTERING, MAX_DIMENSION, MAX_LAYERS, ZLS_METADATA_STRIDE,
     };
     const ENOENT: i32 = -2;
     const EACCES: i32 = -13;
@@ -803,6 +822,78 @@ mod render_admission_tests {
     }
     const Z_COMP: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 19);
     const S_COMP: u64 = (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 14) | (1 << 18);
+
+    fn depth_only() -> uapi::drm_asahi_cmd_render {
+        let mut cmd = base_cmd();
+        cmd.sample_size_B = 0;
+        cmd.depth.base = BASE_GVA + 0x20_0000;
+        cmd.depth.comp_base = BASE_GVA + 0x24_0000;
+        cmd.zls_ctrl = 0x80045;
+        cmd
+    }
+
+    #[test]
+    fn depth_only_load_store_and_formats() {
+        let vm = base_vm();
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        for format in [0, 2 << 25] {
+            for transfer in [0x8000, 0x80000, 0x88000] {
+                let mut cmd = depth_only();
+                cmd.zls_ctrl = format | transfer | 0x45;
+                assert_eq!(check_render_one(&ctx, &cmd, &[], &[]), Ok(()));
+                cmd.zls_ctrl &= !0x44;
+                cmd.depth.comp_base = 0;
+                assert_eq!(check_render_one(&ctx, &cmd, &[], &[]), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn depth_only_requires_g16g_and_a_single_sample_depth_pass() {
+        use hw::GpuVariant::{C, G, S};
+        let vm = base_vm();
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], cfg: &hw::DEFAULT };
+        for (gpu_generation, gpu_variant) in [(15, G), (15, S), (15, C), (16, S), (16, C)] {
+            let cfg = hw::Config { gpu_generation, gpu_variant, ..hw::DEFAULT };
+            let other = Context { cfg: &cfg, ..ctx };
+            let mut cmd = depth_only();
+            assert_eq!(check_render_one(&other, &cmd, &[], &[]), Err(EINVAL));
+            cmd.zls_ctrl &= !1;
+            assert_eq!(check_render_one(&other, &cmd, &[], &[]), Ok(()));
+        }
+        let check = |cmd| check_render_one(&ctx, &cmd, &[], &[]);
+        let mut cmd = depth_only();
+        for samples in [2, 4] {
+            cmd.samples = samples;
+            assert_eq!(check(cmd), Err(EINVAL));
+        }
+        let mut cmd = depth_only();
+        cmd.sample_size_B = 8;
+        assert_eq!(check(cmd), Err(EINVAL));
+        let mut cmd = depth_only();
+        cmd.stencil.base = BASE_GVA + 0x28_0000;
+        assert_eq!(check(cmd), Err(EINVAL));
+        let mut cmd = depth_only();
+        cmd.depth = Default::default();
+        assert_eq!(check(cmd), Err(EINVAL));
+        // Remove the depth transfer or one compression bit, or add a reserved
+        // bit, a stencil store without a plane, or an unsupported depth format.
+        for bit in [19, 2, 6, 9, 18, 25, 63] {
+            let mut cmd = depth_only();
+            cmd.zls_ctrl ^= 1 << bit;
+            assert_eq!(check(cmd), Err(EINVAL), "bit {bit}");
+        }
+        let mut cmd = depth_only();
+        cmd.layers = 2;
+        assert_eq!(check(cmd), Err(EINVAL));
+        cmd.depth.stride = 1;
+        assert_eq!(check(cmd), Ok(()));
+        let mut cmd = depth_only();
+        cmd.depth.comp_base = 0;
+        assert_eq!(check(cmd), Err(EINVAL));
+        cmd.depth.comp_base = BASE_GVA + 0x60_0000;
+        assert_eq!(check(cmd), Err(ENOENT));
+    }
 
     #[test]
     fn compressed_zls_1x_layered_and_2x_accepted() {
@@ -1133,6 +1224,7 @@ mod render_admission_tests {
 }
 '''
 replacements = {'FULL_UAPI': str(BINDINGS), 'READER': reader,
+                'ZLS_PREDICATE': zls_predicate, 'GPU_VARIANTS': variants,
                 'MESH_PREDICATE': predicate, 'CAPACITIES': capacities, 'FW_GRAPH': str(SOURCE.parent/'fw/graph.rs'),
                 'FW_WORK': str(SOURCE.parent/'fw/work.rs'), 'FULL_ENCODER': str(SOURCE.parent/'encode.rs'),
                 'RT_SCS_MOD': str(SOURCE.parent.parent/'rt_scs.rs'),

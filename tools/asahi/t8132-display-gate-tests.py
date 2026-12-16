@@ -302,7 +302,7 @@ static int of_property_read_u32(const struct device_node *np, const char *name, 
 	return -EINVAL;
 }
 
-static int of_property_count_strings(const struct device_node *np, const char *name)
+static int __attribute__((unused)) of_property_count_strings(const struct device_node *np, const char *name)
 {
 	assert(!strcmp(name, "apple,firmware-uuid"));
 	return np ? np->fw_uuid_count : -EINVAL;
@@ -903,10 +903,10 @@ int main(void)
 	 * boot loader enabled, and its DART, disabled: the GPU starts on the boot
 	 * framebuffer.
 	 */
-	/* 6. Unapproved firmware UUID on dcpext0 -> chain stays disabled, disp0 disabled. */
+	/* 6. Unsupported firmware version (27.0.0) on dcpext0 -> chain stays disabled, disp0 disabled. */
 	init_fixture(&f);
 	f.disp0_dart.available = true;
-	f.dcpext0.fw_uuid = "00000000-0000-0000-0000-000000000000";
+	f.dcpext0.fw_compat[1] = 0;
 	gate_t8132_run();
 	expect_fixed_chain(&f, false);
 	expect_gpu_on_boot_framebuffer(&f);
@@ -1123,15 +1123,17 @@ int main(void)
 	assert(err_count == 1);
 	check_refs_zero();
 
-	/* 21. macOS 27.2.1 (26B131) T8132 DCP UUID is admitted on internal and external pipes. */
+	/* 21. macOS 27.2.1 (26B131), newer point-release, and absent UUIDs are admitted on 27.2.0. */
 	init_fixture(&f);
 	f.main_dcp.available = true;
 	set_v27_2(&f.main_dcp);
 	f.main_dcp.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
 	f.main_dcp.has_clock_ids = true;
-	f.dcpext0.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.dcpext0.fw_uuid = "11111111-2222-3333-4444-555555555555";
+	f.dcpext0.fw_ver[2] = 1;
 	set_v27_2(&f.dcpext1);
-	f.dcpext1.fw_uuid = APPLE_T8132_DCP_26B131_UUID;
+	f.dcpext1.fw_uuid = NULL;
+	f.dcpext1.fw_uuid_count = 0;
 	f.disp0_dart.available = true;
 	assert(apple_t8132_dcp_v27_2(&f.main_dcp));
 	assert(apple_t8132_dcpext_v27_2(&f.dcpext0));

@@ -56,12 +56,136 @@ static bool apple_nvme_m5_namespace_valid(struct apple_nvme *anv)
 	return valid && count == 1;
 }
 
+/*
+ * The controller after the sleep's shutdown notification, as one window reads it: 0 done,
+ * -EAGAIN still saving its context, -EIO disabled, a fatal status or no notification asked.
+ */
+static int apple_nvme_m5_shn_state(u32 cc, u32 csts, u32 shn)
+{
+	if (!(cc & NVME_CC_ENABLE) || (cc & NVME_CC_SHN_MASK) != shn ||
+	    (csts & NVME_CSTS_CFS))
+		return -EIO;
+	return (csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT ? 0 : -EAGAIN;
+}
+
+/*
+ * The sleep's shutdown notification, through the NVMMU window's CC and CSTS (where the final
+ * stop sent it before), waited for with sleeps. A fatal status ends the wait at once.
+ */
+static int apple_nvme_m5_send_shn(struct apple_nvme *anv, u64 timeout_us)
+{
+	void __iomem *regs = anv->mmio_nvmmu;
+	ktime_t start = ktime_get();
+	u32 cc, csts;
+	int ret;
+
+	/* Read-modify-write live CC on the target aperture so non-SHN bits stay intact. */
+	cc = readl(regs + NVME_REG_CC);
+	cc &= ~NVME_CC_SHN_MASK;
+	cc |= anv->hw->m5_sleep->shn;
+	anv->m5.shn_issued = true;
+	writel(cc, regs + NVME_REG_CC);
+	if (regs == anv->mmio_nvme)
+		anv->ctrl.ctrl_config = cc;
+	ret = readl_poll_timeout(regs + NVME_REG_CSTS, csts,
+		(csts & NVME_CSTS_CFS) ||
+		(csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT,
+		USEC_PER_MSEC, timeout_us);
+	anv->m5.shn_us = ktime_us_delta(ktime_get(), start);
+	return ret ?: apple_nvme_m5_shn_state(readl(regs + NVME_REG_CC), csts,
+					      anv->hw->m5_sleep->shn);
+}
+
+/*
+ * Check that both the NVMe window and the NVMMU shutdown aperture are enabled, ready,
+ * free of fatal status/pending CQEs, and not already shutting down before issuing CC.SHN.
+ */
+static int apple_nvme_m5_pre_shn_check(struct apple_nvme *anv)
+{
+	u32 cc = readl(anv->mmio_nvme + NVME_REG_CC);
+	u32 csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
+	u32 nvmmu_cc = anv->mmio_nvmmu != anv->mmio_nvme ?
+		       readl(anv->mmio_nvmmu + NVME_REG_CC) : cc;
+	u32 nvmmu_csts = anv->mmio_nvmmu != anv->mmio_nvme ?
+			 readl(anv->mmio_nvmmu + NVME_REG_CSTS) : csts;
+
+	if (!(cc & NVME_CC_ENABLE) || (cc & NVME_CC_SHN_MASK) ||
+	    !(csts & NVME_CSTS_RDY) || (csts & NVME_CSTS_CFS) ||
+	    (csts & NVME_CSTS_SHST_MASK) ||
+	    !(nvmmu_cc & NVME_CC_ENABLE) || (nvmmu_cc & NVME_CC_SHN_MASK) ||
+	    !(nvmmu_csts & NVME_CSTS_RDY) || (nvmmu_csts & NVME_CSTS_CFS) ||
+	    (nvmmu_csts & NVME_CSTS_SHST_MASK) ||
+	    apple_nvme_cqe_pending(&anv->ioq) || apple_nvme_cqe_pending(&anv->adminq)) {
+		dev_err(anv->dev,
+			"refusing to sleep: pre-shutdown state CC %#x/%#x CSTS %#x/%#x CQEs %d/%d\n",
+			cc, nvmmu_cc, csts, nvmmu_csts,
+			apple_nvme_cqe_pending(&anv->ioq),
+			apple_nvme_cqe_pending(&anv->adminq));
+		return -EIO;
+	}
+	return 0;
+}
+
+/*
+ * The shutdown notification, in the last phase that can still sleep and refuse: after every
+ * device's .suspend (outside the PM core's per-device watchdog), interrupts on, before the
+ * SART supplier's suspend_late snapshot. Nothing is in flight: the queues are frozen,
+ * quiesced and disabled since .suspend. This refusal, and every later one, comes back
+ * through the controller reset that apple_nvme_m5_resume() runs for PREPARED.
+ */
+static int apple_nvme_m5_suspend_late(struct apple_nvme *anv)
+{
+	const struct apple_nvme_m5_policy *p = anv->hw->m5_sleep;
+	u64 desired_ms = clamp_t(u64,
+				 max_t(u64, p->shn_ms,
+				       (u64)anv->ctrl.shutdown_timeout * MSEC_PER_SEC),
+				 p->shn_ms, p->shn_max_ms);
+	u64 timeout_ms;
+	s64 rem_ms;
+	int ret;
+
+	guard(mutex)(&anv->disable_lock);
+	if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_PREPARED ||
+	    anv->m5.shn_issued || anv->m5.shn_done ||
+	    READ_ONCE(anv->quarantined) || READ_ONCE(anv->abort_reset) ||
+	    nvme_ctrl_state(&anv->ctrl) != NVME_CTRL_RESETTING)
+		return -EBUSY;
+	ret = apple_rtkit_ans_check(anv->rtk);
+	if (ret)
+		return ret;
+	ret = apple_nvme_m5_pre_shn_check(anv);
+	if (ret)
+		return ret;
+	/* Fit the wait and a refusal rollback inside T6050's armed WD2 sleep watchdog. */
+	rem_ms = apple_sleep_ans_m5_wd2_remaining_ms();
+	if (rem_ms >= 0) {
+		if (rem_ms < (s64)(p->shn_ms + p->wd2_margin_ms)) {
+			dev_err(anv->dev,
+				"refusing to sleep: %lld ms left on WD2, need %u ms for shutdown\n",
+				rem_ms, p->shn_ms + p->wd2_margin_ms);
+			return -ETIMEDOUT;
+		}
+		timeout_ms = min_t(u64, desired_ms, (u64)rem_ms - p->wd2_margin_ms);
+	} else {
+		timeout_ms = desired_ms;
+	}
+	ret = apple_nvme_m5_send_shn(anv, timeout_ms * USEC_PER_MSEC);
+	if (ret) {
+		dev_err(anv->dev, "refusing to sleep: shutdown notification %d after %lld ms, CSTS %#x\n",
+			ret, div_s64(anv->m5.shn_us, USEC_PER_MSEC),
+			readl(anv->mmio_nvmmu + NVME_REG_CSTS));
+		return ret;
+	}
+	anv->m5.shn_done = true;
+	return 0;
+}
+
 /* Noirq, after SART supplier suspend_late; never sends a stop request. */
 static int apple_nvme_m5_last_check(void *data)
 {
 	struct apple_nvme *anv = data;
 	u32 cc, csts;
-	int ret;
+	int ret, shn;
 
 	if (READ_ONCE(anv->m5.phase) != APPLE_M5_ANS_PREPARED ||
 	    !anv->m5.frozen || !anv->m5.admin_frozen || !anv->m5.held || !anv->owns_rtkit ||
@@ -90,11 +214,16 @@ static int apple_nvme_m5_last_check(void *data)
 	}
 	cc = readl(anv->mmio_nvme + NVME_REG_CC);
 	csts = readl(anv->mmio_nvme + NVME_REG_CSTS);
-	if (!(cc & NVME_CC_ENABLE) || (cc & NVME_CC_SHN_MASK) ||
-	    !(csts & NVME_CSTS_RDY) || (csts & NVME_CSTS_CFS) ||
+	/* Sent and completed at suspend_late, through the NVMMU window: checked there. */
+	shn = anv->m5.shn_done ?
+	      apple_nvme_m5_shn_state(readl(anv->mmio_nvmmu + NVME_REG_CC),
+				      readl(anv->mmio_nvmmu + NVME_REG_CSTS),
+				      anv->hw->m5_sleep->shn) : -ENODATA;
+	if (shn || !(cc & NVME_CC_ENABLE) || (csts & NVME_CSTS_CFS) ||
 	    apple_nvme_cqe_pending(&anv->ioq) || apple_nvme_cqe_pending(&anv->adminq)) {
-		dev_info(anv->dev, "last check: CC %#x CSTS %#x, CQEs %d/%d\n", cc, csts,
-			 apple_nvme_cqe_pending(&anv->ioq), apple_nvme_cqe_pending(&anv->adminq));
+		dev_info(anv->dev, "last check: CC %#x CSTS %#x, shutdown %d, CQEs %d/%d\n",
+			 cc, csts, shn, apple_nvme_cqe_pending(&anv->ioq),
+			 apple_nvme_cqe_pending(&anv->adminq));
 		return -EIO;
 	}
 	return 0;
@@ -106,7 +235,7 @@ static int apple_nvme_m5_last_check(void *data)
 static int apple_nvme_m5_final_stop(void *data)
 {
 	struct apple_nvme *anv = data;
-	/* The shutdown goes through the NVMMU window's CC and CSTS */
+	/* The shutdown went through the NVMMU window's CC and CSTS at suspend_late */
 	void __iomem *regs = anv->mmio_nvmmu;
 	u32 cc, csts, other;
 	unsigned int us = 0;
@@ -114,18 +243,16 @@ static int apple_nvme_m5_final_stop(void *data)
 
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_FINAL);
 	cc = readl(regs + NVME_REG_CC);
-	anv->ctrl.ctrl_config &= ~NVME_CC_SHN_MASK;
-	anv->ctrl.ctrl_config |= anv->hw->m5_sleep->shn;
-	writel(anv->ctrl.ctrl_config, regs + NVME_REG_CC);
-	ret = readl_poll_timeout_atomic(regs + NVME_REG_CSTS, csts,
-		(csts & NVME_CSTS_SHST_MASK) == NVME_CSTS_SHST_CMPLT &&
-		!(csts & NVME_CSTS_CFS), 100, APPLE_ANS_SLEEP_SHN_TIMEOUT);
+	csts = readl(regs + NVME_REG_CSTS);
+	/* The last check saw it complete with interrupts off since: read again, never resent. */
+	ret = anv->m5.shn_done ? apple_nvme_m5_shn_state(cc, csts, anv->hw->m5_sleep->shn) :
+				 -ENODATA;
 	/* Whether the two windows reach one register: the other window's CSTS, read once */
 	other = regs != anv->mmio_nvme ? readl(anv->mmio_nvme + NVME_REG_CSTS) : csts;
 	idle_ret = apple_rtkit_sleep_idle_polled(anv->rtk,
 		anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL, &us);
-	dev_info(anv->dev, "final stop: CC %#x -> %#x, CSTS %#x (other window %#x): %d, idle %d in %u us\n",
-		 cc, anv->ctrl.ctrl_config, csts, other, ret, idle_ret, us);
+	dev_info(anv->dev, "final stop: CC %#x, CSTS %#x (other window %#x), shutdown in %lld ms: %d, idle %d in %u us\n",
+		 cc, csts, other, div_s64(anv->m5.shn_us, USEC_PER_MSEC), ret, idle_ret, us);
 	anv->m5.stop_error = ret ?: idle_ret;
 	/* Even an uncertain/late idle is irreversible. Retain every DMA owner. */
 	apple_rtkit_mailbox_recv_off(anv->rtk);
@@ -318,6 +445,7 @@ static int apple_nvme_m5_rebuild_expired(struct apple_nvme *anv, int error)
  */
 static int apple_nvme_m5_rebuild(struct apple_nvme *anv, bool warm)
 {
+	ktime_t deadline = ktime_add_ms(ktime_get(), anv->hw->m5_sleep->rebuild_ms);
 	unsigned long end = jiffies + msecs_to_jiffies(anv->hw->m5_sleep->rebuild_ms);
 	long remaining;
 	int ret;
@@ -333,6 +461,7 @@ static int apple_nvme_m5_rebuild(struct apple_nvme *anv, bool warm)
 	reinit_completion(&anv->m5.rebuild_done);
 	anv->m5.rebuild_result = -EINPROGRESS;
 	anv->m5.rebuild_after_wake = warm;
+	WRITE_ONCE(anv->m5.rebuild_deadline, deadline);
 	WRITE_ONCE(anv->m5.rebuild_active, true);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_REBUILDING);
 	if (anv->m5.admin_frozen) {
@@ -383,8 +512,9 @@ static int apple_nvme_m5_rebuild(struct apple_nvme *anv, bool warm)
 	return 0;
 }
 
-/* Refusal has not sent SHN/idle. A changed controller still needs a bounded
- * reset result; never optimistically publish LIVE before that result exists.
+/* Refusal has sent no idle. A controller in RESETTING (PREPARED, maybe shut down
+ * at suspend_late) still needs a bounded reset result; never optimistically
+ * publish LIVE before that result exists.
  */
 static int apple_nvme_m5_unprepare(struct apple_nvme *anv)
 {
@@ -475,6 +605,8 @@ static int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	WRITE_ONCE(anv->suspended, true); /* timeout stop may run, never schedule reset */
 	apple_nvme_set_reset_ready(anv, false);
 	anv->m5.stop_error = 0;
+	anv->m5.shn_done = false;
+	anv->m5.shn_us = 0;
 	mutex_unlock(&anv->disable_lock);
 
 	anv->m5.held = true; /* prepare may set its hold before failing */
@@ -580,6 +712,8 @@ static int apple_nvme_m5_resume_early(struct apple_nvme *anv)
 	apple_sleep_coproc_set_ready(anv->dev, false);
 	if (ret)
 		goto failed;
+	anv->m5.shn_issued = false;
+	anv->m5.shn_done = false;
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_STARTING);
 	/* Manager owns pins and power. Its receipt includes pin restoration. */
 	msleep(anv->m5.wake_delay_ms);
@@ -606,7 +740,7 @@ static int apple_nvme_m5_resume(struct apple_nvme *anv)
 
 	if (READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_PREPARED) {
 		apple_sleep_coproc_set_ready(anv->dev, false);
-		/* No SHN, idle or domain change occurred. Controller reset only. */
+		/* No idle or domain change occurred (maybe a shutdown). Controller reset only. */
 		return apple_nvme_m5_unprepare(anv);
 	}
 	if (READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_FAILED)

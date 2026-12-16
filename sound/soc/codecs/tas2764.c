@@ -3,6 +3,7 @@
 // Driver for the Texas Instruments TAS2764 CODEC
 // Copyright (C) 2020 Texas Instruments Inc.
 
+#include <kunit/static_stub.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/err.h>
@@ -74,6 +75,7 @@ struct tas2764_priv {
 	bool dac_powered;
 	bool unmuted;
 	bool sdz_reg_disabled;
+	bool cold_restore;
 	struct tas2764_sdz_group *sdz_group;
 
 	struct {
@@ -413,6 +415,7 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	 * ASoC resumes every suspended component, even after a failed suspend.
 	 */
 	tas2764->sdz_reg_disabled = false;
+	WRITE_ONCE(tas2764->cold_restore, false);
 
 	if (tas2764->irq_requested)
 		disable_irq(tas2764->irq);
@@ -493,18 +496,21 @@ static void tas2764_restore_failed(struct tas2764_priv *tas2764)
 static int tas2764_codec_resume(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
+	bool cold_restore = READ_ONCE(tas2764->cold_restore);
 	/*
 	 * A firmware-driven (deep) sleep powers the SoC's pin controller off,
 	 * so the group's SDZ line drops while asleep and every amp comes back
 	 * from a power-on reset when the pin controller restores the line
-	 * (its resume_noirq, before this). A restore from hibernation is the
-	 * same: the rails were off, and pm_resume_via_firmware() is false.
+	 * (its resume_noirq, before this). A cold restore from hibernation is
+	 * the same: the rails were off, and pm_resume_via_firmware() is false.
 	 * s2idle keeps the line and the amps' registers and stays on the path
 	 * below, unless the amp itself shows a reset.
 	 */
 	bool power_on = (tas2764->sdz_group || tas2764->sdz_gpio) &&
-			(pm_resume_via_firmware() || pm_hibernate_restored_cold());
+			(pm_resume_via_firmware() || cold_restore);
 	int ret;
+
+	WRITE_ONCE(tas2764->cold_restore, false);
 
 	if (!tas2764->sdz_group) {
 		if (tas2764->sdz_reg_disabled) {
@@ -1899,10 +1905,13 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 
 	tas2764_init_controls(controls);
 
-	return devm_snd_soc_register_component(tas2764->dev,
-					       &controls->driver,
-					       tas2764_dai_driver,
-					       ARRAY_SIZE(tas2764_dai_driver));
+	result = devm_snd_soc_register_component(tas2764->dev,
+						 &controls->driver,
+						 tas2764_dai_driver,
+						 ARRAY_SIZE(tas2764_dai_driver));
+	if (!result)
+		device_enable_async_suspend(&client->dev);
+	return result;
 }
 
 static const struct i2c_device_id tas2764_i2c_id[] = {
@@ -1920,10 +1929,47 @@ static const struct of_device_id tas2764_of_match[] = {
 MODULE_DEVICE_TABLE(of, tas2764_of_match);
 #endif
 
+/*
+ * pm_hibernate_restored_cold() stays set for the rest of the boot after a
+ * hibernation restore, while ASoC runs tas2764_codec_resume() from deferred
+ * work that can execute after PM_POST_HIBERNATION. Latch the restore state in
+ * .restore_early (before dpm_resume() schedules ASoC's deferred resume) and
+ * clear it on non-restore wakes so later s2idle/thaw cycles do not trigger a
+ * power-on reset and quirk replay.
+ */
+static int tas2764_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(tas2764_hibernate_restored_cold);
+	return pm_hibernate_restored_cold();
+}
+
+static int tas2764_pm_resume_early(struct device *dev)
+{
+	struct tas2764_priv *tas2764 = dev_get_drvdata(dev);
+
+	WRITE_ONCE(tas2764->cold_restore, false);
+	return 0;
+}
+
+static int tas2764_pm_restore_early(struct device *dev)
+{
+	struct tas2764_priv *tas2764 = dev_get_drvdata(dev);
+
+	WRITE_ONCE(tas2764->cold_restore, !!tas2764_hibernate_restored_cold());
+	return 0;
+}
+
+static const struct dev_pm_ops tas2764_pm_ops = {
+	.resume_early = pm_sleep_ptr(tas2764_pm_resume_early),
+	.thaw_early = pm_sleep_ptr(tas2764_pm_resume_early),
+	.restore_early = pm_sleep_ptr(tas2764_pm_restore_early),
+};
+
 static struct i2c_driver tas2764_i2c_driver = {
 	.driver = {
 		.name   = "tas2764",
 		.of_match_table = of_match_ptr(tas2764_of_match),
+		.pm     = pm_sleep_ptr(&tas2764_pm_ops),
 	},
 	.probe      = tas2764_i2c_probe,
 	.id_table   = tas2764_i2c_id,
@@ -1937,4 +1983,5 @@ MODULE_LICENSE("GPL v2");
 #if IS_ENABLED(CONFIG_SND_SOC_TAS2764_KUNIT_TEST)
 #include "tas2764-bop-test.h"
 #include "tas2764-bclk-ratio-test.h"
+#include "tas2764-pm-test.h"
 #endif

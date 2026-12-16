@@ -100,9 +100,21 @@ static void ave_6070_working_sizes_test(struct kunit *test)
 			0x23dc00U);
 	KUNIT_EXPECT_EQ(test, ave_6070_mb_input_size(1920, 1080), 0x10000U);
 
-	/* Non-aligned dimensions exercise the formula rather than a size table. */
+	/* Non-aligned and portrait dimensions exercise the formula rather than a table. */
 	KUNIT_EXPECT_EQ(test, ave_6070_colocated_size(1922, 1090, false), 0x104e80U);
 	KUNIT_EXPECT_EQ(test, ave_6070_colocated_size(1922, 1090, true), 0x22500U);
+	recon = ave_6070_recon_layout(2160, 3840, 10);
+	KUNIT_EXPECT_EQ(test, recon.luma_data, 0xa0b400U);
+	KUNIT_EXPECT_EQ(test, recon.chroma_data, 0x505a00U);
+	KUNIT_EXPECT_EQ(test, recon.bytes, 0xfb0e00U);
+	KUNIT_EXPECT_EQ(test, ave_6070_entropy_channel_size(2160, 3840, false),
+			0x7e9000U);
+	KUNIT_EXPECT_EQ(test, ave_6070_entropy_channel_size(2160, 3840, true),
+			0x8f7000U);
+	recon = ave_6070_avc_recon_layout(1080, 1920);
+	KUNIT_EXPECT_EQ(test, recon.luma_data, 0x206800U);
+	KUNIT_EXPECT_EQ(test, recon.chroma_data, 0x103400U);
+	KUNIT_EXPECT_EQ(test, recon.bytes, 0x331c00U);
 }
 
 static struct kunit_case ave_sizes_tests[] = {

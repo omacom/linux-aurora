@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031 G15C and T8122 G15G
+//! (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -981,12 +981,20 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
+            let cluster_meta_size = if cfg.supports_vertex_clustering(booted.init.abi) {
+                hw::cluster_meta_capacity(cfg.num_clusters)
+            } else {
+                0
+            };
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
                 cfg.wide_render_scs(),
+                cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1149,10 +1157,6 @@ impl gpu::Gpu for Gpu {
     /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
     /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
     fn soft_faults(&self) -> bool {
-        true
-    }
-
-    fn prepare_new_objects(&self) -> bool {
         true
     }
 

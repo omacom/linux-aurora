@@ -1049,6 +1049,15 @@ impl Firmware {
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
             retired_any = true;
+            if self.engine.flights.is_empty() {
+                break;
+            }
+            // Re-check recovery before retiring further flights so a recovery
+            // entered mid-loop runs Phase 1 before another receipt is consumed.
+            if self.recovery.receipt_fault || self.recovery_pending()? {
+                self.check_hangs(done)?;
+                break;
+            }
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();
@@ -1802,24 +1811,6 @@ impl Firmware {
                     return;
                 }
             }
-            let retired_ok = (|| -> Result {
-                f.job.note_full_retirement(f.first as u32, f.count as u32)?;
-                for j2 in f.group.iter() {
-                    j2.note_full_retirement(0, j2.progress.count())?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = retired_ok {
-                self.retain(&f.job);
-                complete(done, &f.job, Err(error));
-                for j2 in f.group.iter() {
-                    self.retain(j2);
-                    complete(done, j2, Err(error));
-                }
-                self.fail_stop(error, done);
-                core::mem::forget(f);
-                return;
-            }
             if (
                 self.slots.stats.pass_releases,
                 self.slots.stats.compute_releases,
@@ -1846,11 +1837,29 @@ impl Firmware {
             }
             self.slots.abandon(&mut f.claims);
             self.sync_quarantine_hints();
+            // The queues and stages passed these commands. Slots and pools hold their
+            // private backing and VM bindings. Retaining the jobs as well would pin all
+            // user mappings through VmJobGuard, even after the client closes.
+            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+        }
+        let retired_ok = (|| -> Result {
+            f.job
+                .note_retirement(f.first as u32, f.count as u32, receipt)?;
+            for j2 in f.group.iter() {
+                j2.note_retirement(0, j2.progress.count(), receipt)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = retired_ok {
             self.retain(&f.job);
+            complete(done, &f.job, Err(error));
             for j2 in f.group.iter() {
                 self.retain(j2);
+                complete(done, j2, Err(error));
             }
-            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+            self.fail_stop(error, done);
+            core::mem::forget(f);
+            return;
         }
         if self.slots.compute_exhausted() {
             self.mark_class_unavailable(super::command::COMPUTE, EIO);
@@ -1962,15 +1971,10 @@ impl Firmware {
                 p.count.store(p.sent(), Ordering::Relaxed);
                 job.resources.discard_unpublished_renders();
             }
-            if receipt.owner_retired()
-                && self.engine.flights.iter().all(|other| {
-                    !Arc::ptr_eq(&other.job, &job)
-                        && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
-                })
-            {
-                // This terminal error has no future publication, no other flight, and
-                // exact Full receipts for every published command. Preserve the sticky
-                // VM error without retaining mappings that the GPU can no longer access.
+            if self.engine.flights.iter().all(|other| {
+                !Arc::ptr_eq(&other.job, &job)
+                    && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
+            }) {
                 if let Err(proof_error) = job.mark_terminal_retired() {
                     self.retain(&job);
                     complete(done, &job, Err(proof_error));
@@ -2002,12 +2006,10 @@ impl Firmware {
             p2.next.store(p2.count(), Ordering::Relaxed);
             match result {
                 Err(error) => {
-                    if receipt.owner_retired()
-                        && self.engine.flights.iter().all(|other| {
-                            !Arc::ptr_eq(&other.job, j2)
-                                && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
-                        })
-                    {
+                    if self.engine.flights.iter().all(|other| {
+                        !Arc::ptr_eq(&other.job, j2)
+                            && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
+                    }) {
                         if let Err(proof_error) = j2.mark_terminal_retired() {
                             self.retain(j2);
                             complete(done, j2, Err(proof_error));

@@ -760,7 +760,7 @@ static void nv_crtc_destroy(struct drm_crtc *crtc)
 
 	drm_crtc_cleanup(crtc);
 
-	if (disp->image[nv_crtc->index]) {
+	if (disp && disp->image[nv_crtc->index]) {
 		struct nouveau_bo *bo = disp->image[nv_crtc->index];
 
 		nouveau_bo_unpin(bo);

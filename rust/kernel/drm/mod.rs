@@ -9,6 +9,7 @@ pub mod gem;
 pub mod gpuvm;
 pub mod ioctl;
 pub mod mm;
+#[cfg(CONFIG_RUST_DRM_SCHED)]
 pub mod sched;
 pub mod syncobj;
 

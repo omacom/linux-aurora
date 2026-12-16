@@ -12,13 +12,6 @@
 	aliases {
 		dcp = &dcp;
 		disp0 = &display;
-		/*
-		 * The loader reserves the display's regions through this alias
-		 * (aura's dt_set_display(); the canonical name since
-		 * aurora-silicon/aura#165). J813 keeps the legacy disp0_piodma
-		 * as well, for its earlier loaders.
-		 */
-		disp0-piodma = &disp0_piodma;
 	};
 
 	display: display-subsystem {

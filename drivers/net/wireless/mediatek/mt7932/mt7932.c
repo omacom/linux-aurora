@@ -247,7 +247,7 @@ static void mt_receive(struct mt7932 *m, const u8 *packet, size_t length)
 				event.seq, get_unaligned_le32(packet + 36),
 				get_unaligned_le32(packet + 40), get_unaligned_le32(packet + 44),
 				get_unaligned_le32(packet + 48), m->cal_request_count);
-			if (READ_ONCE(m->rf_ready))
+			if (m->rf_ready && !m->idle.requested)
 				schedule_work(&m->cal_work);
 		}
 		goto unlock;
@@ -365,6 +365,10 @@ static irqreturn_t mt_irq_thread(int irq, void *data)
 	struct mt7932 *m = data;
 
 	m->interrupts++;
+	if (READ_ONCE(m->idle.filtering)) {
+		m->idle.irq_thread++;
+		dev_dbg(&m->pdev->dev, "s2idle IRQ thread %u\n", m->idle.irq_thread);
+	}
 	mt_service(m);
 	return IRQ_HANDLED;
 }
@@ -418,7 +422,8 @@ int mt_request_ext(struct mt7932 *m, u8 cid, u8 ext, bool runtime, bool set, boo
 	if (READ_ONCE(m->stopping))
 		return -ESHUTDOWN;
 	/* With the host interface stopped only its own control may reach the BAR. */
-	if (READ_ONCE(m->hif_gate) && !READ_ONCE(m->hif_waiting))
+	if (READ_ONCE(m->idle.filtering) ||
+	    (READ_ONCE(m->hif_gate) && !READ_ONCE(m->hif_waiting)))
 		return -ESHUTDOWN;
 	if (q->used >= q->slots) {
 		/* Command buffers can wrap only after every published descriptor has
@@ -1240,6 +1245,7 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
 	struct mt7932 *m;
 	struct iommu_domain *domain;
+	unsigned long irqflags;
 	int ret;
 
 	/* The radio's DT node, behind a T8140 PCIe host. */
@@ -1301,8 +1307,10 @@ static int mt_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret < 0)
 		goto retain;
 	m->vectors_allocated = true;
+	irqflags = pci_dev_msi_enabled(pdev) ? IRQF_NO_SUSPEND : IRQF_SHARED;
 	ret = devm_request_threaded_irq(&pdev->dev, pci_irq_vector(pdev, 0),
-					mt_irq, mt_irq_thread, IRQF_ONESHOT | IRQF_SHARED, "mt7932", m);
+					mt_irq, mt_irq_thread, IRQF_ONESHOT | irqflags,
+					"mt7932", m);
 	if (ret)
 		goto retain;
 	m->irq_requested = true;
@@ -1490,19 +1498,203 @@ static int mt_hif_suspend(struct mt7932 *m)
 	return 0;
 }
 
-/*
- * Stopping the firmware for sleep takes the whole remove and probe sequence, so
- * leave it running across suspend-to-idle. A saved state keeps the PCI core from
- * changing the function's power state or command register, and the awake path
- * keeps the PCIe controller powered until resume.
+/* NO_SUSPEND is permanent on a dedicated vector. Hold it through every
+ * PCI state transition, including rollback before suspend_noirq.
  */
+static void mt_idle_irq_hold(struct mt7932 *m, bool hold)
+{
+	if (!m->irq_requested || !pci_dev_msi_enabled(m->pdev) ||
+	    !mt7932_idle_irq_change(&m->idle, hold))
+		return;
+	if (hold)
+		disable_irq(pci_irq_vector(m->pdev, 0));
+	else
+		enable_irq(pci_irq_vector(m->pdev, 0));
+}
+
+/* No firmware work under the cfg80211 locks, even on an early abort. */
+void mt_idle_reopen(struct mt7932 *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (!m->idle.requested)
+		goto unlock;
+	WRITE_ONCE(m->idle.requested, false);
+	if (m->idle_rf_loss)
+		mt_report_disconnected(m, WLAN_REASON_UNSPECIFIED, true, GFP_ATOMIC);
+	if (m->idle_disconnect)
+		schedule_work(&m->disconnect_work);
+	if (m->cal_request_count && m->rf_ready)
+		schedule_work(&m->cal_work);
+	if (m->reg_pending && m->running)
+		schedule_work(&m->startup_work);
+	if (m->connected)
+		schedule_work(&m->power_work);
+	if (m->idle_recover)
+		schedule_work(&m->recover_work);
+	m->idle_disconnect = false;
+	m->idle_rf_loss = false;
+	m->idle_recover = false;
+unlock:
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
+
+static bool mt_idle_ready_locked(struct mt7932 *m)
+{
+	lockdep_assert_held(&m->response_lock);
+	return m->idle.requested && m->ready && m->running && m->data_ready &&
+	       m->interface_up && m->bss_active && m->irq_requested && !m->hif_gate &&
+	       m->connected && m->peer_valid && !m->connecting && !m->disconnecting &&
+	       !m->connect_publishing && !m->roam_moving && !m->awdl.active &&
+	       !m->scan_request && !m->retired_scan_seq && !m->discovering &&
+	       !m->cal_state.active && !m->cal_state.error && !m->waiting &&
+	       !test_bit(0, &m->recovery) && mt_rf_allowed(m);
+}
+
+static int mt_idle_prepare(struct mt7932 *m)
+{
+	unsigned long flags;
+	int ret;
+
+	mt_abort_scan(m->wiphy, &m->wdev);
+	ret = mt_scan_quiesce(m);
+	if (ret)
+		return ret;
+	flush_work(&m->startup_work);
+	flush_work(&m->connect_work);
+	flush_work(&m->disconnect_work);
+	flush_work(&m->cal_work);
+	flush_work(&m->power_work);
+
+	mutex_lock(&m->command_mutex);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (mt_idle_ready_locked(m)) {
+		spin_lock(&m->data_lock);
+		WRITE_ONCE(m->idle.filtering, true);
+		m->idle.match_enabled = true;
+		spin_unlock(&m->data_lock);
+	} else {
+		ret = -EBUSY;
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (!ret) {
+		netif_tx_disable(m->netdev);
+		ret = mt_hif_tx_idle(m);
+	}
+	mutex_unlock(&m->command_mutex);
+	return ret;
+}
+
+/* The vector is held, so no threaded drain can race the snapshot or MMIO. */
+static void mt_idle_log(struct mt7932 *m, const char *phase)
+{
+	struct mt7932_s2idle *s = &m->idle;
+
+	dev_info(&m->pdev->dev,
+		 "s2idle %s noirq_drain=%u irq_thread=%u rx_validated=%u match_hits=%u pm_wakeup_calls=%u\n",
+		 phase, s->noirq_drain, s->irq_thread, s->rx_validated,
+		 s->match_hits, s->pm_wakeup_calls);
+}
+
+static void mt_idle_drain(struct mt7932 *m)
+{
+	mt_write(m, W + 0x204, 0);
+	mt_service(m);
+}
+
+static int mt_suspend_noirq(struct device *dev)
+{
+	struct mt7932 *m = pci_get_drvdata(to_pci_dev(dev));
+	unsigned long flags;
+	bool ready;
+
+	if (!m->idle.filtering)
+		return 0;
+	spin_lock_irqsave(&m->response_lock, flags);
+	ready = mt_idle_ready_locked(m);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (!ready || !pci_device_is_present(m->pdev))
+		return -EBUSY;
+	mt_idle_log(m, "suspend_noirq");
+	m->idle.noirq_drain++;
+	mt_idle_drain(m);
+	mt_idle_log(m, "before MSI release");
+	mt_idle_irq_hold(m, false);
+	return 0;
+}
+
+static void mt_idle_close(struct mt7932 *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	m->idle.match_enabled = false;
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	mt_idle_irq_hold(m, true);
+}
+
+static int mt_resume_noirq(struct device *dev)
+{
+	struct mt7932 *m = pci_get_drvdata(to_pci_dev(dev));
+
+	if (m->idle.filtering) {
+		mt_idle_close(m);
+		mt_idle_log(m, "resume_noirq");
+	}
+	return 0;
+}
+
+static void mt_idle_finish(struct mt7932 *m, bool present)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	m->idle.match_enabled = false;
+	spin_lock(&m->data_lock);
+	WRITE_ONCE(m->idle.filtering, false);
+	spin_unlock(&m->data_lock);
+	if (!present) {
+		WRITE_ONCE(m->running, false);
+		WRITE_ONCE(m->hif_gate, true);
+		/* Reset owns retirement now. Never send a leave over a lost BAR. */
+		if (m->idle_disconnect) {
+			m->idle_disconnect = false;
+			m->idle_rf_loss = true;
+		}
+		mt_rf_fail_locked(m, -ENODEV);
+		mt_request_recovery_locked(m, "Wi-Fi unavailable after s2idle");
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	mt_idle_irq_hold(m, false);
+	if (present)
+		mt_data_clean(m);
+	mt_idle_reopen(m);
+}
+
+/* Saving state keeps the function in D0. The awake path pins its bridge. */
 static int mt_suspend(struct device *dev)
 {
-	if (!pm_suspend_no_platform())
-		return mt_hif_suspend(pci_get_drvdata(to_pci_dev(dev)));
-	pci_save_state(to_pci_dev(dev));
-	device_set_awake_path(dev);
-	return 0;
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mt7932 *m = pci_get_drvdata(pdev);
+	int ret;
+
+	if (!pm_suspend_no_platform()) {
+		ret = mt_hif_suspend(m);
+	} else {
+		ret = pci_save_state(pdev);
+		if (!ret && READ_ONCE(m->idle.requested))
+			ret = mt_idle_prepare(m);
+		if (ret && READ_ONCE(m->idle.requested)) {
+			mt_idle_close(m);
+			mt_idle_finish(m, pci_device_is_present(pdev));
+		}
+		if (!ret)
+			device_set_awake_path(dev);
+	}
+	if (!ret)
+		mt_idle_irq_hold(m, true);
+	return ret;
 }
 
 static int mt_resume(struct device *dev)
@@ -1512,6 +1704,18 @@ static int mt_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
+	if (m->idle.filtering) {
+		bool present;
+
+		mt_idle_close(m);
+		mt_idle_log(m, "resume before drain");
+		present = pci_device_is_present(pdev);
+		if (present)
+			mt_idle_drain(m);
+		mt_idle_finish(m, present);
+		return present ? 0 : -ENODEV;
+	}
+	mt_idle_irq_hold(m, false);
 	if (!READ_ONCE(m->hif_suspended))
 		return 0;
 	/* As macOS does: a chip that no longer answers isn't touched further. */
@@ -1545,6 +1749,8 @@ static int mt_freeze(struct device *dev)
 
 static const struct dev_pm_ops mt_pm_ops = {
 	.suspend = mt_suspend,
+	.suspend_noirq = mt_suspend_noirq,
+	.resume_noirq = mt_resume_noirq,
 	.resume = mt_resume,
 	.freeze = mt_freeze,
 	.poweroff = mt_freeze,

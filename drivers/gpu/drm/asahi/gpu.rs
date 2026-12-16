@@ -359,6 +359,14 @@ fn garbage_action(
     }
 }
 
+/// Decide whether a retired context belongs to the current firmware boot and must be invalidated.
+///
+/// Contexts created before a cold hibernation restart belong to a firmware instance that is gone;
+/// the freshly booted firmware has no record of them and must not be sent `DestroyContext`.
+fn should_invalidate_retired_context(ctx_epoch: u32, current_epoch: u32) -> bool {
+    ctx_epoch == current_epoch
+}
+
 /// Maximum number of invalidated contexts whose queue structures wait for a firmware PowerOff.
 ///
 /// Under sustained load the firmware may report every PowerOff in the same statistics batch as the
@@ -508,6 +516,13 @@ pub(crate) struct GpuManager {
     /// The sleep passed this device's suspend_noirq: nothing may reach the firmware until
     /// `sleep_complete()`.
     sleep_sealed: AtomicBool,
+    /// Set while the legacy GPU is frozen for hibernation (submissions sealed, RTKit RX held).
+    hib_frozen: AtomicBool,
+    /// Set when `hib_freeze()` called `apple_rtkit_hold_rx()` and expects a matching resume.
+    hib_rx_held: AtomicBool,
+    /// UAT context table and kernel root saved at `.freeze_noirq` for cold hibernation restart.
+    #[pin]
+    hib_tables: Mutex<Option<mmu::ReservedCopy>>,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -764,6 +779,10 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Restart or wake the GPU firmware after a system sleep.
     fn sleep_complete(&self, _start_cpu: &dyn Fn()) {}
+    /// Return hibernation freeze/thaw/restore hooks for this backend, if implemented.
+    fn hib_ops(&self) -> Option<&dyn HibRestoreContain> {
+        None
+    }
 }
 
 /// Trait used to abstract the firmware/GPU-dependent variants of the GpuManager.
@@ -844,6 +863,17 @@ pub(crate) trait HibRestoreContain {
     fn hib_freeze_late(&self) {}
     /// `.thaw`: the image is written or the hibernation failed.
     fn hib_thaw(&self) {}
+    /// Whether the GPU power domain must stay held across `freeze_noirq..thaw_noirq`
+    /// while the firmware stays live for snapshot/thaw.
+    fn holds_pd_across_freeze(&self) -> bool {
+        false
+    }
+    /// `.poweroff`: quiesce the firmware before powering off for hibernation.
+    fn hib_poweroff(&self) -> Result {
+        Ok(())
+    }
+    /// `.restore`: resume (same-boot `test_resume`) or cold-restart firmware (cold restore).
+    fn hib_restore(&self, _start_cpu: &dyn Fn(), _stop_cpu: &dyn Fn()) {}
 }
 
 /// Private generic trait for functions that don't need to escape this module.
@@ -1018,10 +1048,14 @@ impl GpuManager::ver {
         profile: GraphProfile,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
-        let (private_end, timestamp_range) = match profile {
-            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE),
+        let (private_end, timestamp_range, shared_wc) = match profile {
+            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE, false),
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            GraphProfile::G14V27_2 => (IOVA_G14_V27_2_TIMESTAMP_RANGE.start, IOVA_G14_V27_2_TIMESTAMP_RANGE),
+            GraphProfile::G14V27_2 => (
+                IOVA_G14_V27_2_TIMESTAMP_RANGE.start,
+                IOVA_G14_V27_2_TIMESTAMP_RANGE,
+                true,
+            ),
         };
 
         let mut alloc = KernelAllocators {
@@ -1046,7 +1080,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             shared_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),
@@ -1068,7 +1103,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel GPU Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             gpu_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),
@@ -1394,6 +1430,9 @@ impl GpuManager::ver {
                 rtkit <- new_mutex!(None, "rtkit"),
                 sleep_stop <- new_mutex!(None, "sleep_stop"),
                 sleep_sealed: AtomicBool::new(false),
+                hib_frozen: AtomicBool::new(false),
+                hib_rx_held: AtomicBool::new(false),
+                hib_tables <- new_mutex!(None, "hib_tables"),
                 crashed: AtomicBool::new(false),
                 sleep_parked: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
@@ -1455,42 +1494,42 @@ impl GpuManager::ver {
     ) -> Result<KBox<hw::DynConfig>> {
         let gpu_id = res.get_gpu_id()?;
 
-        dev_info!(dev.as_ref(), "GPU Information:\n");
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "GPU Information:\n");
+        dev_dbg!(
             dev.as_ref(),
             "  Type: {:?}{:?}\n",
             gpu_id.gpu_gen,
             gpu_id.gpu_variant
         );
-        dev_info!(dev.as_ref(), "  Clusters: {}\n", gpu_id.num_clusters);
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "  Clusters: {}\n", gpu_id.num_clusters);
+        dev_dbg!(
             dev.as_ref(),
             "  Cores: {} ({})\n",
             gpu_id.num_cores,
             gpu_id.num_cores * gpu_id.num_clusters
         );
-        dev_info!(
+        dev_dbg!(
             dev.as_ref(),
             "  Frags: {} ({})\n",
             gpu_id.num_frags,
             gpu_id.num_frags * gpu_id.num_clusters
         );
-        dev_info!(
+        dev_dbg!(
             dev.as_ref(),
             "  GPs: {} ({})\n",
             gpu_id.num_gps,
             gpu_id.num_gps * gpu_id.num_clusters
         );
-        dev_info!(dev.as_ref(), "  Core masks: {:#x?}\n", gpu_id.core_masks);
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "  Core masks: {:#x?}\n", gpu_id.core_masks);
+        dev_dbg!(
             dev.as_ref(),
             "  Active cores: {}\n",
             gpu_id.total_active_cores
         );
 
-        dev_info!(dev.as_ref(), "Getting configuration from device tree...\n");
+        dev_dbg!(dev.as_ref(), "Getting configuration from device tree...\n");
         let pwr_cfg = hw::PwrConfig::load(dev.as_ref().as_ref(), cfg)?;
-        dev_info!(dev.as_ref(), "Dynamic configuration fetched\n");
+        dev_dbg!(dev.as_ref(), "Dynamic configuration fetched\n");
 
         if gpu_id.gpu_gen != cfg.gpu_gen || gpu_id.gpu_variant != cfg.gpu_variant {
             dev_err!(
@@ -1820,17 +1859,28 @@ impl GpuManager::ver {
             return Err(ENODEV);
         }
 
-        let val = self
-            .initdata
-            .globals
-            .with(|raw, _inner| raw.pending_submissions.fetch_add(1, Ordering::Acquire));
+        // Check `sleep_gate()` under `self.rtkit` before touching
+        // `initdata.globals.pending_submissions` so a sealed hibernation
+        // quiesce/cold-restart can never race with a new submission counter.
+        let guard = {
+            let mut rtkit = self.rtkit.lock();
+            let mut rtk = rtkit.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            self.sleep_gate(rtk.as_mut())?;
 
-        mod_dev_dbg!(self.dev, "OP start (pending: {})\n", val + 1);
-        // SAFETY: Takes no arguments and does nothing unless pmp_report.agx_vote is set on a T6001. The matching end call is made
-        // by OpGuard's Drop, and the guard is created right below, so every path out of here (including a failed kick) pairs it.
-        unsafe { kernel::bindings::apple_pmp_agx_activity_begin() };
-        let guard = OpGuard(self.clone());
-        self.kick_firmware()?;
+            let val = self
+                .initdata
+                .globals
+                .with(|raw, _inner| raw.pending_submissions.fetch_add(1, Ordering::Acquire));
+
+            mod_dev_dbg!(self.dev, "OP start (pending: {})\n", val + 1);
+            // SAFETY: Takes no arguments and does nothing unless pmp_report.agx_vote is set on a
+            // T6001. The matching end call is made by OpGuard's Drop, and the guard is created
+            // right below, so every path out of here (including a failed send) pairs it.
+            unsafe { kernel::bindings::apple_pmp_agx_activity_begin() };
+            let guard = OpGuard(self.clone());
+            rtk.send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_KICKFW)?;
+            guard
+        };
         Ok(guard)
     }
 
@@ -1899,13 +1949,13 @@ impl GpuManager::ver {
     }
 
     /// Called with the RTKit lock held before any message to the firmware: once a deep sleep
-    /// is past suspend_noirq nothing is sent until `sleep_complete()`.
+    /// is past suspend_noirq or the GPU is contained/crashed, nothing is sent until unsealed.
     fn sleep_gate(&self, _rtk: Pin<&mut rtkit::RtKit<GpuManager::ver>>) -> Result {
-        if self.sleep_sealed.load(Ordering::Acquire) {
+        let res = sleep_gate_result(self.is_crashed(), self.sleep_sealed.load(Ordering::Acquire));
+        if res == Err(EBUSY) {
             dev_warn!(self.dev.as_ref(), "s2r: GPU message during sleep refused\n");
-            return Err(EBUSY);
         }
-        Ok(())
+        res
     }
 
     /// The GPU's `struct device`, for the sleep driver's coprocessor registration.
@@ -2345,7 +2395,12 @@ impl Gpu for GpuManager::ver {
         #[cfg(CONFIG_APPLE_SOC_SLEEP)]
         {
             let Some(stop) = self.sleep_stop.lock().take() else {
-                self.sleep_sealed.store(false, Ordering::Release);
+                if sleep_complete_should_unseal(
+                    self.is_crashed(),
+                    self.hib_frozen.load(Ordering::Acquire),
+                ) {
+                    self.sleep_sealed.store(false, Ordering::Release);
+                }
                 return;
             };
             let dev = self.raw_device();
@@ -2359,7 +2414,12 @@ impl Gpu for GpuManager::ver {
             // SAFETY: Reads a global PM flag word.
             let real = unsafe { kernel::bindings::pm_resume_via_firmware() };
             if !stopped {
-                self.sleep_sealed.store(false, Ordering::Release);
+                if sleep_complete_should_unseal(
+                    self.is_crashed(),
+                    self.hib_frozen.load(Ordering::Acquire),
+                ) {
+                    self.sleep_sealed.store(false, Ordering::Release);
+                }
                 dev_info!(
                     self.dev.as_ref(),
                     "s2r: sleep refused before the commit; GPU firmware kept running\n"
@@ -2414,6 +2474,324 @@ impl Gpu for GpuManager::ver {
             );
         }
     }
+
+    fn hib_ops(&self) -> Option<&dyn HibRestoreContain> {
+        Some(self)
+    }
+}
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    fn hib_quiesce(&self, save_tables: bool) -> Result {
+        if self.is_crashed() || self.hib_frozen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let tables = if save_tables {
+            Some(self.uat.reserved_copy()?)
+        } else {
+            None
+        };
+
+        for _ in 0..SLEEP_DRAIN_MS / 5 {
+            if hib_quiesce_is_idle(self.pending_ops(), self.event_manager.live_slots()) {
+                break;
+            }
+            fsleep(Delta::from_millis(5));
+        }
+        let left_ops = self.pending_ops();
+        let left_events = self.event_manager.live_slots();
+        if !hib_quiesce_is_idle(left_ops, left_events) {
+            dev_warn!(
+                self.dev.as_ref(),
+                "hibernation: freeze refused, {} GPU submissions / {} live event slots still active\n",
+                left_ops,
+                left_events
+            );
+            return Err(EBUSY);
+        }
+
+        let raw_rtk = {
+            let guard = self.rtkit.lock();
+            let left_ops = self.pending_ops();
+            let left_events = self.event_manager.live_slots();
+            if !hib_quiesce_is_idle(left_ops, left_events) {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "hibernation: freeze refused, {} GPU submissions / {} live event slots started during drain\n",
+                    left_ops,
+                    left_events
+                );
+                return Err(EBUSY);
+            }
+            self.sleep_sealed.store(true, Ordering::Release);
+            guard.as_ref().map(|rtk| rtk.as_raw())
+        };
+
+        if let Some(rtk) = raw_rtk {
+            // SAFETY: `rtk` belongs to `self.rtkit` for the lifetime of this bound device, and
+            // `self.rtkit` is dropped before flushing so receive callbacks cannot deadlock.
+            unsafe {
+                kernel::bindings::apple_rtkit_hold_rx(rtk);
+                kernel::bindings::apple_rtkit_flush_rx(rtk);
+            }
+            self.hib_rx_held.store(true, Ordering::Release);
+        }
+
+        for _ in 0..100 {
+            if self.rx_work_state.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        if self.rx_work_state.load(Ordering::Acquire) != 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "hibernation: freeze refused, RTKit RX work did not drain in 100 ms\n"
+            );
+            if self.hib_rx_held.swap(false, Ordering::AcqRel) {
+                if let Some(rtk) = raw_rtk {
+                    // SAFETY: Balances `apple_rtkit_hold_rx()` above.
+                    unsafe { kernel::bindings::apple_rtkit_resume_rx(rtk) };
+                }
+            }
+            if !self.is_crashed() {
+                self.sleep_sealed.store(false, Ordering::Release);
+            }
+            return Err(EBUSY);
+        }
+
+        if let Some(tables) = tables {
+            *self.hib_tables.lock() = Some(tables);
+        }
+        self.hib_frozen.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn hib_contain(&self, msg: core::fmt::Arguments<'_>) {
+        self.hib_frozen.store(false, Ordering::Release);
+        self.sleep_sealed.store(true, Ordering::Release);
+        self.crashed.store(true, Ordering::Release);
+        dev_err!(self.dev.as_ref(), "{}", msg);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+    }
+
+    fn hib_cold_restart(
+        &self,
+        tables: mmu::ReservedCopy,
+        start_cpu: &dyn Fn(),
+        stop_cpu: &dyn Fn(),
+    ) -> Result {
+        let raw_rtk = self.rtkit.lock().as_ref().ok_or(ENODEV)?.as_raw();
+        let live_events = self.event_manager.live_slots();
+        if live_events != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "hibernation: refusing cold restart with {} live event slots\n",
+                live_events
+            );
+            return Err(EBUSY);
+        }
+
+        // Reset firmware-mutated InitData, EventManager, and channels while the ASC CPU is
+        // still halted and submissions are sealed (`sleep_sealed`).
+        // SAFETY: The GPU firmware is halted (`CPU_CONTROL.RUN == 0`) on cold restore and
+        // submissions are sealed, so neither the firmware nor any CPU thread accesses `initdata`.
+        unsafe {
+            initdata::InitDataBuilder::ver::reset_for_cold_restart(
+                &self.dev,
+                self.cfg,
+                &self.dyncfg,
+                &self.initdata,
+            )?;
+        }
+        self.event_manager.reset_for_cold_restart();
+        self.fwctl_channel.lock().reset();
+        for pipe in &self.pipes.vtx {
+            pipe.lock().reset();
+        }
+        for pipe in &self.pipes.frag {
+            pipe.lock().reset();
+        }
+        for pipe in &self.pipes.comp {
+            pipe.lock().reset();
+        }
+        {
+            let mut rxch = self.rx_channels.lock();
+            rxch.event.reset();
+            rxch.fw_log.reset();
+            rxch.ktrace.reset();
+            rxch.stats.reset();
+        }
+        // Advance the UAT client-context firmware epoch *before* clearing `garbage_contexts`
+        // so any concurrent `free_context()` dropping an old-epoch `GpuContext` observes the
+        // new epoch under `garbage_contexts.lock()` and cannot enqueue stale invalidations.
+        self.uat.outlive_client_contexts();
+        self.garbage_contexts.lock().clear();
+        self.powered_contexts.lock().clear();
+
+        let init_token = {
+            let mut txch = self.tx_channels.lock();
+            txch.device_control.reset();
+            txch.device_control.send(
+                &fw::channels::DeviceControlMsg::ver::Initialize(Default::default()),
+            )
+        };
+        mem::sync();
+
+        // Reset the RTKit session and re-enable mailbox hardware without holding `self.rtkit`,
+        // keeping RX masked (`hib_rx_held`) until UAT tables are restored. Retain the existing
+        // RTKit shared buffers: `restore_reserved()` must run after `start_cpu()` (the handoff
+        // waits for firmware magic), so freeing buffers here would unmap them against zeroed
+        // cold-boot `kernel_root` L1 entries, releasing their VA nodes while leaving stale L3
+        // leaf PTEs that `restore_reserved()` later re-exposes.
+        // SAFETY: `raw_rtk` lives in `self.rtkit` for the lifetime of this bound device.
+        kernel::error::to_result(unsafe {
+            kernel::bindings::apple_rtkit_reinit_cold_retaining_buffers(raw_rtk)
+        })?;
+
+        // Boot the ASC CPU cold so firmware publishes its half of the UAT handoff while its
+        // initial RTKit HELLO waits in the masked mailbox FIFO. If any step after `start_cpu()`
+        // fails, stop the ASC CPU and detach mailbox RX so containment never leaves the ASC
+        // running on a half-restored UAT.
+        start_cpu();
+
+        let post_start = (|| -> Result {
+            self.uat.restore_reserved(&tables)?;
+
+            if self.hib_rx_held.swap(false, Ordering::AcqRel) {
+                // SAFETY: Balances `apple_rtkit_hold_rx()` from `hib_freeze()`.
+                unsafe { kernel::bindings::apple_rtkit_resume_rx(raw_rtk) };
+            }
+
+            // Boot RTKit without holding `self.rtkit` so receive callbacks cannot deadlock.
+            // SAFETY: `raw_rtk` lives in `self.rtkit` for the lifetime of this bound device.
+            kernel::error::to_result(unsafe { kernel::bindings::apple_rtkit_boot(raw_rtk) })?;
+            if self.is_crashed() {
+                return Err(ENODEV);
+            }
+
+            let initdata = self.initdata.gpu_va().get();
+            {
+                let mut guard = self.rtkit.lock();
+                let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+                rtk.as_mut().start_endpoint(EP_FIRMWARE)?;
+                rtk.as_mut().start_endpoint(EP_DOORBELL)?;
+                rtk.as_mut()
+                    .send_message(EP_FIRMWARE, init_message(initdata))?;
+                rtk.as_mut()
+                    .send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
+            }
+
+            self.tx_channels
+                .lock()
+                .device_control
+                .wait_for(init_token)?;
+            if self.is_crashed() {
+                return Err(ENODEV);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = post_start {
+            // SAFETY: `raw_rtk` lives in `self.rtkit`; detach RX and halt ASC on failure.
+            unsafe { kernel::bindings::apple_rtkit_mailbox_off(raw_rtk) };
+            stop_cpu();
+            return Err(err);
+        }
+
+        self.sleep_sealed.store(false, Ordering::Release);
+        self.kick_firmware()?;
+        Ok(())
+    }
+}
+
+#[versions(AGX)]
+impl HibRestoreContain for GpuManager::ver {
+    fn hib_freeze(&self) -> Result {
+        self.hib_quiesce(true)
+    }
+
+    fn hib_freeze_late(&self) {
+        if let Some(ref mut tables) = *self.hib_tables.lock() {
+            self.uat.save_reserved(tables);
+        }
+    }
+
+    fn holds_pd_across_freeze(&self) -> bool {
+        true
+    }
+
+    fn hib_poweroff(&self) -> Result {
+        self.hib_quiesce(false)
+    }
+
+    fn hib_thaw(&self) {
+        let _ = self.hib_tables.lock().take();
+        if !self.hib_frozen.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self.hib_rx_held.swap(false, Ordering::AcqRel) {
+            let raw_rtk = self.rtkit.lock().as_ref().map(|rtk| rtk.as_raw());
+            if let Some(rtk) = raw_rtk {
+                // SAFETY: Balances `apple_rtkit_hold_rx()` from `hib_freeze()`.
+                unsafe { kernel::bindings::apple_rtkit_resume_rx(rtk) };
+            }
+        }
+        if !self.is_crashed() {
+            self.sleep_sealed.store(false, Ordering::Release);
+            let _ = self.kick_firmware();
+        }
+    }
+
+    fn hib_restore_contain(&self) {
+        // SAFETY: Reads a global PM state variable.
+        let cold = hib_restore_is_cold(unsafe { kernel::bindings::pm_hibernate_restored_cold() });
+        if cold {
+            self.sleep_sealed.store(true, Ordering::Release);
+            if self.hib_tables.lock().is_none() {
+                self.crashed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn hib_restore(&self, start_cpu: &dyn Fn(), stop_cpu: &dyn Fn()) {
+        // SAFETY: Reads a global PM state variable.
+        let cold = hib_restore_is_cold(unsafe { kernel::bindings::pm_hibernate_restored_cold() });
+        if !cold {
+            self.hib_thaw();
+            return;
+        }
+
+        self.hib_frozen.store(false, Ordering::Release);
+        let tables = self.hib_tables.lock().take();
+        if self.is_crashed() {
+            self.hib_contain(format_args!(
+                "hibernation: legacy GPU already lost before cold restore; containment active\n"
+            ));
+            return;
+        }
+        let Some(tables) = tables else {
+            self.hib_contain(format_args!(
+                "hibernation: no saved UAT tables for legacy GPU cold restore; containment active\n"
+            ));
+            return;
+        };
+        match self.hib_cold_restart(tables, start_cpu, stop_cpu) {
+            Ok(()) => {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "hibernation: legacy GPU firmware cold-restarted\n"
+                );
+            }
+            Err(err) => {
+                self.hib_contain(format_args!(
+                    "hibernation: legacy GPU cold restart failed ({:?}); containment active\n",
+                    err
+                ));
+            }
+        }
+    }
 }
 
 #[versions(AGX)]
@@ -2465,7 +2843,7 @@ impl GpuManager for GpuManager::ver {
 
             // Only the queue structures can still be read after the invalidation. The context data,
             // with the TVB buffer it holds, goes now, so a retired context costs only its queues.
-            let workqueue::RetiredContext { data, retained } = ctx;
+            let workqueue::RetiredContext { data, retained, .. } = ctx;
             core::mem::drop(data);
 
             // Device-control completion and statistics use separate receive rings. Drain the
@@ -2780,6 +3158,9 @@ impl GpuManager for GpuManager::ver {
 
     fn free_context(&self, ctx: workqueue::RetiredContext) {
         let mut garbage = self.garbage_contexts.lock();
+        if !should_invalidate_retired_context(ctx.fw_epoch, self.uat.firmware_epoch()) {
+            return;
+        }
 
         if garbage.reserve(1, GFP_KERNEL).is_err() {
             dev_err!(
@@ -2818,6 +3199,35 @@ impl GpuManagerPriv for GpuManager::ver {
         // SAFETY: Pairs with the begin call in start_op(); callable from any context.
         unsafe { kernel::bindings::apple_pmp_agx_activity_end() };
     }
+}
+
+/// Whether `pm_hibernate_restored_cold()` indicates a cold restore.
+/// Both `1` (same-PA record) and negative errors such as `-ENODATA` (e.g. EFI
+/// physical KASLR relocation) fail safe as cold restores; only `0` is same-boot.
+fn hib_restore_is_cold(restored_cold: core::ffi::c_int) -> bool {
+    restored_cold != 0
+}
+
+/// Gate check for any RTKit message when the GPU is crashed or sealed for sleep/hibernation.
+fn sleep_gate_result(crashed: bool, sleep_sealed: bool) -> Result {
+    if crashed {
+        return Err(ENODEV);
+    }
+    if sleep_sealed {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
+/// Whether `sleep_complete()` may clear `sleep_sealed` when no S2R commit-stop is active.
+#[cfg(any(CONFIG_APPLE_SOC_SLEEP, CONFIG_KUNIT))]
+fn sleep_complete_should_unseal(crashed: bool, hib_frozen: bool) -> bool {
+    !crashed && !hib_frozen
+}
+
+/// Whether all GPU submissions and workqueue event slots have drained for hibernation quiesce.
+fn hib_quiesce_is_idle(pending_ops: u32, live_events: usize) -> bool {
+    pending_ops == 0 && live_events == 0
 }
 
 #[kunit_tests(asahi_gpu_garbage)]
@@ -2891,5 +3301,40 @@ mod tests {
             garbage_action(OVER_BYTES, OVER_COUNT, false),
             GarbageAction::Hold
         );
+    }
+
+    #[test]
+    fn retired_context_only_invalidates_in_matching_firmware_epoch() {
+        assert!(should_invalidate_retired_context(0, 0));
+        assert!(should_invalidate_retired_context(2, 2));
+        assert!(!should_invalidate_retired_context(0, 1));
+        assert!(!should_invalidate_retired_context(1, 2));
+    }
+
+    #[test]
+    fn hib_restore_treats_enodata_as_cold_restore() {
+        assert!(hib_restore_is_cold(1));
+        assert!(hib_restore_is_cold(-61)); // -ENODATA
+        assert!(!hib_restore_is_cold(0));
+    }
+
+    #[test]
+    fn sleep_complete_and_gate_preserve_containment_seal() {
+        assert!(sleep_complete_should_unseal(false, false));
+        assert!(!sleep_complete_should_unseal(true, false));
+        assert!(!sleep_complete_should_unseal(false, true));
+        assert!(!sleep_complete_should_unseal(true, true));
+        assert_eq!(sleep_gate_result(false, false), Ok(()));
+        assert_eq!(sleep_gate_result(false, true), Err(EBUSY));
+        assert_eq!(sleep_gate_result(true, false), Err(ENODEV));
+        assert_eq!(sleep_gate_result(true, true), Err(ENODEV));
+    }
+
+    #[test]
+    fn hib_quiesce_requires_zero_ops_and_zero_event_slots() {
+        assert!(hib_quiesce_is_idle(0, 0));
+        assert!(!hib_quiesce_is_idle(1, 0));
+        assert!(!hib_quiesce_is_idle(0, 1));
+        assert!(!hib_quiesce_is_idle(1, 1));
     }
 }

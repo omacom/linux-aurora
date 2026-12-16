@@ -39,7 +39,6 @@
 		#reset-cells = <0>;
 		label = "auss_die1";
 		power-domains = <&ps_fab5_soc_die1>;
-		apple,always-on;
 	};
 	ps_atc4_cio: power-controller@280 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";

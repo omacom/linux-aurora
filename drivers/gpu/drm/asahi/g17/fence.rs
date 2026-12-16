@@ -7,8 +7,12 @@
 
 use super::context::WorkStateLease;
 use crate::file::SyncItem;
+use core::cell::UnsafeCell;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel::{
+    alloc::Flags,
     bindings, c_str,
     dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UniqueFence, UserFence},
     new_mutex,
@@ -16,6 +20,227 @@ use kernel::{
     str::CStr,
     sync::{Arc, Mutex},
 };
+
+/// Small-buffer-optimized vector storing up to `N` items inline without heap
+/// allocation and spilling cleanly to [`KVVec`] on growth past `N`.
+pub(crate) enum InlineVec<T, const N: usize> {
+    Inline {
+        buf: [MaybeUninit<T>; N],
+        len: usize,
+    },
+    Spill(KVVec<T>),
+}
+
+/// Small fence buffer storing up to `N` [`Fence`] handles inline (default 4)
+/// before spilling to a `GFP_KERNEL_ACCOUNT`-charged [`KVVec`].
+pub(crate) type InlineFences<const N: usize = 4> = InlineVec<Fence, N>;
+
+impl<T, const N: usize> InlineVec<T, N> {
+    pub(crate) const fn new() -> Self {
+        Self::Inline {
+            buf: [const { MaybeUninit::uninit() }; N],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn with_capacity(cap: usize, flags: Flags) -> Result<Self> {
+        if cap <= N {
+            Ok(Self::new())
+        } else {
+            Ok(Self::Spill(KVVec::with_capacity(cap, flags)?))
+        }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => {
+                // SAFETY: Indices `0..*len` are initialized and `*len <= N`.
+                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<T>(), *len) }
+            }
+            Self::Spill(vec) => vec.as_slice(),
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => {
+                // SAFETY: Indices `0..*len` are initialized and `*len <= N`.
+                unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<T>(), *len) }
+            }
+            Self::Spill(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    pub(crate) fn push_or_return(
+        &mut self,
+        value: T,
+        flags: Flags,
+    ) -> core::result::Result<(), T> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < N {
+                    buf[*len].write(value);
+                    *len += 1;
+                    return Ok(());
+                }
+                let new_cap = N.saturating_mul(2).max(N.saturating_add(1));
+                let Ok(mut vec) = KVVec::with_capacity(new_cap, flags) else {
+                    return Err(value);
+                };
+                let count = *len;
+                // Zero `len` before moving elements out so no slot can be
+                // dropped twice even if anything after this point were to unwind.
+                *len = 0;
+                for slot in &buf[..count] {
+                    // SAFETY: `0..count` were initialized and ownership moves
+                    // into `vec` exactly once.
+                    let elem = unsafe { slot.assume_init_read() };
+                    let pushed = vec.push_within_capacity(elem);
+                    debug_assert!(pushed.is_ok());
+                }
+                let pushed = vec.push_within_capacity(value);
+                debug_assert!(pushed.is_ok());
+                *self = Self::Spill(vec);
+                Ok(())
+            }
+            Self::Spill(vec) => {
+                if vec.reserve(1, flags).is_err() {
+                    return Err(value);
+                }
+                let pushed = vec.push_within_capacity(value);
+                debug_assert!(pushed.is_ok());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: T, flags: Flags) -> Result {
+        self.push_or_return(value, flags).map_err(|_| ENOMEM)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Inline { buf, len } => {
+                let count = core::mem::replace(len, 0);
+                if count != 0 {
+                    // SAFETY: `0..count` were initialized and `len` is now `0`.
+                    unsafe {
+                        core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                            buf.as_mut_ptr().cast::<T>(),
+                            count,
+                        ));
+                    }
+                }
+            }
+            Self::Spill(vec) => vec.clear(),
+        }
+    }
+}
+
+impl<T, const N: usize> Default for InlineVec<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const N: usize> Deref for InlineVec<T, N> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, const N: usize> DerefMut for InlineVec<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T, const N: usize> Drop for InlineVec<T, N> {
+    fn drop(&mut self) {
+        if let Self::Inline { .. } = self {
+            self.clear();
+        }
+    }
+}
+
+pub(crate) enum InlineVecIntoIter<T, const N: usize> {
+    Inline {
+        buf: [MaybeUninit<T>; N],
+        head: usize,
+        len: usize,
+    },
+    Spill(<KVVec<T> as IntoIterator>::IntoIter),
+}
+
+impl<T, const N: usize> Iterator for InlineVecIntoIter<T, N> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Inline { buf, head, len } => {
+                if *head >= *len {
+                    return None;
+                }
+                let idx = *head;
+                *head += 1;
+                // SAFETY: `idx < *len <= N`, initialized and yielded once.
+                Some(unsafe { buf[idx].assume_init_read() })
+            }
+            Self::Spill(iter) => iter.next(),
+        }
+    }
+}
+
+impl<T, const N: usize> Drop for InlineVecIntoIter<T, N> {
+    fn drop(&mut self) {
+        if let Self::Inline { buf, head, len } = self {
+            let start = *head;
+            let end = *len;
+            *head = end;
+            if start < end {
+                // SAFETY: Indices `start..end` are initialized and unyielded.
+                unsafe {
+                    core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+                        buf.as_mut_ptr().add(start).cast::<T>(),
+                        end - start,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl<T, const N: usize> IntoIterator for InlineVec<T, N> {
+    type Item = T;
+    type IntoIter = InlineVecIntoIter<T, N>;
+
+    fn into_iter(mut self) -> Self::IntoIter {
+        match &mut self {
+            Self::Inline { buf, len } => {
+                let count = core::mem::replace(len, 0);
+                // SAFETY: `len` is now `0` so `Drop` of `self` drops nothing;
+                // ownership of `0..count` transfers into `InlineVecIntoIter`.
+                let out = unsafe { core::ptr::read(buf) };
+                InlineVecIntoIter::Inline {
+                    buf: out,
+                    head: 0,
+                    len: count,
+                }
+            }
+            Self::Spill(vec) => {
+                let vec = core::mem::take(vec);
+                InlineVecIntoIter::Spill(vec.into_iter())
+            }
+        }
+    }
+}
 
 pub(crate) struct CompletionFence;
 
@@ -817,8 +1042,11 @@ impl Submission {
     }
     fn owner_done(&self) {
         // Every hardware owner retains its Completion/Member through exact
-        // retirement or stop. Exported fence FDs must not retain failed pins.
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // retirement or stop. Release once every hardware owner has released
+        // and every member has completed (e.g. deferred ordered publications).
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release_state();
         }
     }
@@ -826,9 +1054,9 @@ impl Submission {
         if let Err(error) = result {
             self.note_error(error);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
             let error = self.error.load(Ordering::Acquire);
-            if error == 0 {
+            if error == 0 || self.owners.load(Ordering::SeqCst) == 0 {
                 self.release_state();
             }
             super::trace::output(fence, error);
@@ -841,58 +1069,180 @@ impl Submission {
     }
 }
 
-#[pin_data]
 pub(crate) struct ChunkWork {
-    #[pin]
-    work: Mutex<Option<Arc<WorkStateLease>>>,
+    /// Embedded lease owned directly by this `ChunkWork` allocation, avoiding a
+    /// separate `Arc<WorkStateLease>` allocation per chunk.
+    ///
+    /// Live while `lease_state != 0`; dropped exactly once on the unique
+    /// transition to `0` (`release()` when no external [`ChunkWorkRef`] exists,
+    /// the last [`ChunkWorkRef::drop()`] after `release()`, or `ChunkWork::drop()`
+    /// if `release()` never ran).
+    work: UnsafeCell<ManuallyDrop<WorkStateLease>>,
+    /// Bit 31 (`CHUNK_HELD`) is set while this chunk retains the lease; the
+    /// lower 31 bits count live external [`ChunkWorkRef`] borrows.
+    lease_state: AtomicU32,
     remaining: AtomicU32,
     owners: AtomicU32,
     error: AtomicBool,
 }
+
+// SAFETY: `ChunkWork` only exposes shared `&WorkStateLease` while
+// `lease_state != 0` and drops `work` exclusively on the unique `-> 0`
+// transition synchronized via `Ordering::AcqRel` (or in `&mut self` `Drop`).
+// `WorkStateLease` is `Send + Sync` (asserted below).
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WorkStateLease>();
+};
+unsafe impl Send for ChunkWork {}
+unsafe impl Sync for ChunkWork {}
+
+pub(crate) struct ChunkWorkRef {
+    chunk: Arc<ChunkWork>,
+}
+
+impl Clone for ChunkWorkRef {
+    fn clone(&self) -> Self {
+        let prev = self.chunk.lease_state.fetch_add(1, Ordering::Relaxed);
+        debug_assert!((prev & ChunkWork::EXT_MASK) > 0);
+        debug_assert!((prev & ChunkWork::EXT_MASK) < ChunkWork::EXT_MASK);
+        Self {
+            chunk: self.chunk.clone(),
+        }
+    }
+}
+
+impl Deref for ChunkWorkRef {
+    type Target = WorkStateLease;
+
+    fn deref(&self) -> &WorkStateLease {
+        // SAFETY: Holding `ChunkWorkRef` keeps `lease_state & EXT_MASK >= 1`,
+        // so `self.chunk.work` stays initialized and immutable for `&self`.
+        unsafe { &*self.chunk.work.get() }
+    }
+}
+
+impl Drop for ChunkWorkRef {
+    fn drop(&mut self) {
+        let prev = self.chunk.lease_state.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // SAFETY: `CHUNK_HELD` was already cleared and the last external
+            // borrow just dropped (`lease_state` transitioned `1 -> 0`).
+            // `Ordering::AcqRel` synchronizes with `release()` and prior borrows.
+            unsafe { ManuallyDrop::drop(&mut *self.chunk.work.get()) };
+        }
+    }
+}
+
+/// Shared handle to a submission's or chunk's [`WorkStateLease`].
+#[derive(Clone)]
+pub(crate) enum WorkStateRef {
+    Single(Arc<WorkStateLease>),
+    Chunk(ChunkWorkRef),
+}
+
+impl Deref for WorkStateRef {
+    type Target = WorkStateLease;
+
+    fn deref(&self) -> &WorkStateLease {
+        match self {
+            Self::Single(lease) => lease,
+            Self::Chunk(lease) => lease,
+        }
+    }
+}
+
 impl ChunkWork {
-    pub(crate) fn new(work: Arc<WorkStateLease>) -> Result<Arc<Self>> {
-        Arc::pin_init(
-            pin_init!(Self {
-                work <- new_mutex!(Some(work), "G17 chunk work state"),
+    const CHUNK_HELD: u32 = 1u32 << 31;
+    const EXT_MASK: u32 = Self::CHUNK_HELD - 1;
+
+    pub(crate) fn new(work: WorkStateLease) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                work: UnsafeCell::new(ManuallyDrop::new(work)),
+                lease_state: AtomicU32::new(Self::CHUNK_HELD),
                 // Initial enqueue guard matching Submission's lifecycle so an
                 // early-retiring or dropped member cannot release the work
                 // state before later commands in the same chunk attach.
                 remaining: AtomicU32::new(1),
                 owners: AtomicU32::new(1),
                 error: AtomicBool::new(false),
-            }),
+            },
             GFP_KERNEL,
-        )
+        )?)
     }
     fn attach(&self) {
         self.remaining.fetch_add(1, Ordering::Relaxed);
         self.owners.fetch_add(1, Ordering::Relaxed);
     }
-    fn work_state(&self) -> Result<Arc<WorkStateLease>> {
-        self.work.lock().clone().ok_or(ECANCELED)
+    fn work_state(self: &Arc<Self>) -> Result<WorkStateRef> {
+        let mut cur = self.lease_state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::CHUNK_HELD) == 0 {
+                return Err(ECANCELED);
+            }
+            if (cur & Self::EXT_MASK) == Self::EXT_MASK {
+                return Err(EOVERFLOW);
+            }
+            match self.lease_state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(WorkStateRef::Chunk(ChunkWorkRef {
+                        chunk: self.clone(),
+                    }));
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
     fn release(&self) {
-        let old = self.work.lock().take();
-        drop(old);
+        let prev = self
+            .lease_state
+            .fetch_and(!Self::CHUNK_HELD, Ordering::AcqRel);
+        if prev == Self::CHUNK_HELD {
+            // SAFETY: `prev` had `CHUNK_HELD` set and zero external borrows, so
+            // `lease_state` just transitioned to `0`. `Ordering::AcqRel`
+            // synchronizes with every prior `ChunkWorkRef` drop, and clearing
+            // `CHUNK_HELD` prevents any new `work_state()` borrow.
+            unsafe { ManuallyDrop::drop(&mut *self.work.get()) };
+        }
     }
     fn member_done(&self, result: Result) {
         if result.is_err() {
             self.error.store(true, Ordering::Release);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-            && !self.error.load(Ordering::Acquire)
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && (!self.error.load(Ordering::Acquire) || self.owners.load(Ordering::SeqCst) == 0)
         {
             self.release();
         }
     }
     fn owner_done(&self) {
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release();
         }
     }
     pub(crate) fn finish_enqueue(&self, result: Result) {
         self.member_done(result);
         self.owner_done();
+    }
+}
+
+impl Drop for ChunkWork {
+    fn drop(&mut self) {
+        let state = self.lease_state.get_mut();
+        if (*state & Self::CHUNK_HELD) != 0 {
+            *state = 0;
+            // SAFETY: `&mut self` guarantees exclusive access and `CHUNK_HELD`
+            // was still set, so `self.work` has not been dropped.
+            unsafe { ManuallyDrop::drop(self.work.get_mut()) };
+        }
     }
 }
 
@@ -941,6 +1291,7 @@ impl Aggregate {
             aggregate: self.clone(),
             work,
             complete: AtomicBool::new(false),
+            owner_released: AtomicBool::new(false),
             retired: AtomicBool::new(false),
         }
     }
@@ -968,13 +1319,14 @@ pub(crate) struct Member {
     aggregate: Aggregate,
     work: Option<Arc<ChunkWork>>,
     complete: AtomicBool,
+    owner_released: AtomicBool,
     retired: AtomicBool,
 }
 impl Member {
     pub(super) fn needs_source_ready(&self) -> bool {
         self.aggregate.source().firmware_source
     }
-    pub(crate) fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+    pub(crate) fn work_state(&self) -> Result<WorkStateRef> {
         if let Some(work) = &self.work {
             return work.work_state();
         }
@@ -984,6 +1336,7 @@ impl Member {
             .lock()
             .work
             .clone()
+            .map(WorkStateRef::Single)
             .ok_or(ECANCELED)
     }
     pub(super) fn is_source(&self, source: &Arc<Submission>) -> bool {
@@ -1025,6 +1378,18 @@ impl Member {
             self.aggregate
                 .source()
                 .member_done(&self.aggregate.0, result);
+        }
+    }
+    /// Releases this member's hardware ownership of the submission's work-state
+    /// lease once the command is no longer firmware-owned (unpublished failure,
+    /// clean retirement, or drained retirement), without waiting for non-hardware
+    /// holders such as `Queue::frontiers` to drop `Completion`.
+    pub(crate) fn release_owner(&self) {
+        if !self.owner_released.swap(true, Ordering::AcqRel) {
+            if let Some(work) = &self.work {
+                work.owner_done();
+            }
+            self.aggregate.source().owner_done();
         }
     }
 }
@@ -2002,14 +2367,89 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn inline_fences_inline_spill_clear_and_into_iter_ordering() -> Result {
+        let contexts = contexts();
+        let mut raw_ids = [core::ptr::null_mut(); 12];
+        let mut handles: KVec<Fence> = KVec::with_capacity(12, GFP_KERNEL)?;
+        for slot in &mut raw_ids {
+            let uf = independent(&contexts)?;
+            let f = Fence::from_fence(&uf);
+            *slot = f.raw();
+            uf.signal();
+            handles.push(f, GFP_KERNEL)?;
+        }
+
+        // 0..=4 entries stay inline with zero spill allocation.
+        let mut inline = InlineFences::<4>::with_capacity(4, GFP_KERNEL_ACCOUNT)?;
+        assert!(inline.is_inline());
+        for i in 0..4 {
+            inline.push(handles[i].clone(), GFP_KERNEL_ACCOUNT)?;
+        }
+        assert!(inline.is_inline());
+        assert_eq!(inline.len(), 4);
+        for i in 0..4 {
+            assert_eq!(inline[i].raw(), raw_ids[i]);
+        }
+
+        // Clearing an inline buffer resets length to 0 and keeps it inline.
+        inline.clear();
+        assert!(inline.is_empty());
+        assert!(inline.is_inline());
+
+        // Growing past 4 spills cleanly to KVVec while preserving exact order.
+        for i in 0..12 {
+            inline.push(handles[i].clone(), GFP_KERNEL_ACCOUNT)?;
+            assert_eq!(inline.is_inline(), i < 4);
+        }
+        assert_eq!(inline.len(), 12);
+        for i in 0..12 {
+            assert_eq!(inline[i].raw(), raw_ids[i]);
+        }
+        let mut yielded = 0usize;
+        for f in inline {
+            assert_eq!(f.raw(), raw_ids[yielded]);
+            yielded += 1;
+        }
+        assert_eq!(yielded, 12);
+
+        // Pre-sized > 4 starts spilled; early-stopped IntoIterator drops the tail cleanly.
+        let mut spilled = InlineFences::<4>::with_capacity(6, GFP_KERNEL_ACCOUNT)?;
+        assert!(!spilled.is_inline());
+        for i in 0..6 {
+            spilled.push(handles[i].clone(), GFP_KERNEL_ACCOUNT)?;
+        }
+        let mut it = spilled.into_iter();
+        assert_eq!(it.next().unwrap().raw(), raw_ids[0]);
+        assert_eq!(it.next().unwrap().raw(), raw_ids[1]);
+        drop(it);
+
+        // Early-stopped inline IntoIterator drops remaining initialized elements.
+        let drops = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        struct CountDrop(u32, Arc<AtomicU32>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut vals = InlineVec::<CountDrop, 4>::new();
+        for i in 0..3 {
+            vals.push(CountDrop(i, drops.clone()), GFP_KERNEL)?;
+        }
+        {
+            let mut it = vals.into_iter();
+            assert_eq!(it.next().unwrap().0, 0);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        Ok(())
+    }
 }
 impl Drop for Member {
     fn drop(&mut self) {
         self.complete(Err(ECANCELED));
-        if let Some(work) = &self.work {
-            work.owner_done();
-        }
-        self.aggregate.source().owner_done();
+        self.release_owner();
     }
 }
 

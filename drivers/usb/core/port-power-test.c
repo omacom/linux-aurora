@@ -967,6 +967,207 @@ static void port_power_test_connector_graph_legacy(struct kunit *test)
 {
 	port_power_test_connector_graph_model(test, true);
 }
+
+enum role_switch_graph_node {
+	RS_ROOT, RS_HOST, RS_HOST_PORTS, RS_PORT0, RS_EP0, RS_PORT1, RS_EP1,
+	RS_CON0, RS_CON0_HS, RS_CON0_EP,
+	RS_CON1, RS_CON1_SS, RS_CON1_EP,
+	RS_COUNT,
+};
+
+struct role_switch_graph_opts {
+	bool unnamed_port;
+	bool role_switch;
+	bool disable_con0;
+	bool include_port1;
+};
+
+static void port_power_test_role_switch_model(struct kunit *test,
+					      const struct role_switch_graph_opts *opts)
+{
+	static const struct {
+		int parent;
+		const char *name;
+		int reg;
+		int remote;
+	} desc[] = {
+		[RS_ROOT] = { -1, "usb-role-switch-test", -1, -1 },
+		[RS_HOST] = { RS_ROOT, "host", -1, -1 },
+		[RS_HOST_PORTS] = { RS_HOST, "ports", -1, -1 },
+		[RS_PORT0] = { RS_HOST_PORTS, "port@0", 0, -1 },
+		[RS_EP0] = { RS_PORT0, "endpoint", -1, RS_CON0_EP },
+		[RS_PORT1] = { RS_HOST_PORTS, "port@1", 1, -1 },
+		[RS_EP1] = { RS_PORT1, "endpoint", -1, RS_CON1_EP },
+		[RS_CON0] = { RS_ROOT, "connector0", -1, -1 },
+		[RS_CON0_HS] = { RS_CON0, "port@0", 0, -1 },
+		[RS_CON0_EP] = { RS_CON0_HS, "endpoint", -1, RS_EP0 },
+		[RS_CON1] = { RS_ROOT, "connector1", -1, -1 },
+		[RS_CON1_SS] = { RS_CON1, "port@1", 1, -1 },
+		[RS_CON1_EP] = { RS_CON1_SS, "endpoint", -1, RS_EP1 },
+	};
+	struct device_node *root __free(device_node) = of_find_node_by_path("/");
+	struct device_node *hs __free(device_node) = NULL;
+	struct device_node *ss __free(device_node) = NULL;
+	struct port_power_test *t = test->priv;
+	struct port_graph_test *g;
+	struct usb_device *child_hub;
+	u32 phandle;
+
+	BUILD_BUG_ON(ARRAY_SIZE(g->nodes) < RS_COUNT);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	phandle = port_graph_test_max_phandle(root);
+	KUNIT_ASSERT_LT(test, phandle, (u32)(U32_MAX - RS_COUNT));
+	phandle++;
+	g = kunit_kzalloc(test, sizeof(*g), GFP_KERNEL);
+	child_hub = kunit_kzalloc(test, sizeof(*child_hub), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, g);
+	KUNIT_ASSERT_NOT_NULL(test, child_hub);
+	of_changeset_init(&g->changes);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, port_graph_test_cleanup, g), 0);
+
+	for (int i = 0; i < RS_COUNT; i++) {
+		int parent_idx = desc[i].parent;
+		int reg = desc[i].reg;
+		const char *name = desc[i].name;
+		struct device_node *parent, *np;
+		struct list_head *attach;
+
+		if (opts->unnamed_port && i == RS_HOST_PORTS)
+			continue;
+		if (!opts->include_port1 &&
+		    (i == RS_PORT1 || i == RS_EP1 || i == RS_CON1 ||
+		     i == RS_CON1_SS || i == RS_CON1_EP))
+			continue;
+		if (opts->unnamed_port && i == RS_PORT0) {
+			parent_idx = RS_HOST;
+			name = "port";
+			reg = -1;
+		}
+		parent = parent_idx < 0 ? root : g->nodes[parent_idx];
+		np = of_changeset_create_node(&g->changes, parent, name);
+		KUNIT_ASSERT_NOT_NULL(test, np);
+		g->nodes[i] = np;
+		g->count = i + 1;
+		attach = g->changes.entries.prev;
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&g->changes, np,
+								"phandle", phandle + i), 0);
+		if (reg >= 0)
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&g->changes, np,
+									"reg", reg), 0);
+		if (desc[i].remote >= 0)
+			KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&g->changes, np,
+									"remote-endpoint",
+									phandle + desc[i].remote),
+					0);
+		list_move_tail(attach, &g->changes.entries);
+	}
+	if (opts->role_switch)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&g->changes, g->nodes[RS_HOST],
+								 "usb-role-switch"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&g->changes, g->nodes[RS_CON0],
+							   "compatible", "usb-c-connector"), 0);
+	if (opts->disable_con0)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&g->changes, g->nodes[RS_CON0],
+								   "status", "disabled"), 0);
+	if (opts->include_port1)
+		KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&g->changes, g->nodes[RS_CON1],
+								   "compatible", "usb-c-connector"),
+				0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&g->changes), 0);
+	g->applied = true;
+	KUNIT_ASSERT_NULL(test, t->hs_root->dev.of_node);
+	KUNIT_ASSERT_NULL(test, t->ss_root->dev.of_node);
+	t->hs_root->dev.of_node = of_node_get(g->nodes[RS_HOST]);
+	t->ss_root->dev.of_node = of_node_get(g->nodes[RS_HOST]);
+	g->ports = t;
+	child_hub->parent = t->hs_root;
+	child_hub->dev.of_node = g->nodes[RS_HOST];
+
+	if (opts->include_port1) {
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->hs_root, 1),
+				USB_PORT_CONNECT_TYPE_HOT_PLUG);
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->ss_root, 1),
+				USB_PORT_CONNECT_TYPE_HOT_PLUG);
+		hs = usb_of_get_port_connector(t->hs_root, 1);
+		ss = usb_of_get_port_connector(t->ss_root, 1);
+		KUNIT_EXPECT_PTR_EQ(test, hs, g->nodes[RS_CON1]);
+		KUNIT_EXPECT_PTR_EQ(test, ss, g->nodes[RS_CON1]);
+	} else if (opts->role_switch && !opts->disable_con0) {
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->hs_root, 1),
+				USB_PORT_CONNECT_TYPE_HOT_PLUG);
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->ss_root, 1),
+				USB_PORT_CONNECT_TYPE_HOT_PLUG);
+		hs = usb_of_get_port_connector(t->hs_root, 1);
+		ss = usb_of_get_port_connector(t->ss_root, 1);
+		KUNIT_EXPECT_PTR_EQ(test, hs, g->nodes[RS_CON0]);
+		KUNIT_EXPECT_PTR_EQ(test, ss, hs);
+		/* Downstream hubs never fall back to port 0. */
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(child_hub, 1),
+				USB_PORT_NOT_USED);
+		KUNIT_EXPECT_NULL(test, usb_of_get_port_connector(child_hub, 1));
+	} else {
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->hs_root, 1),
+				USB_PORT_NOT_USED);
+		KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->ss_root, 1),
+				USB_PORT_NOT_USED);
+		KUNIT_EXPECT_NULL(test, usb_of_get_port_connector(t->hs_root, 1));
+		KUNIT_EXPECT_NULL(test, usb_of_get_port_connector(t->ss_root, 1));
+	}
+
+	/* Root port > 1 must never match port 0. */
+	KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->hs_root, 2), USB_PORT_NOT_USED);
+	KUNIT_EXPECT_EQ(test, usb_of_get_connect_type(t->ss_root, 2), USB_PORT_NOT_USED);
+	KUNIT_EXPECT_NULL(test, usb_of_get_port_connector(t->hs_root, 2));
+	KUNIT_EXPECT_NULL(test, usb_of_get_port_connector(t->ss_root, 2));
+}
+
+static void port_power_test_role_switch_port0(struct kunit *test)
+{
+	const struct role_switch_graph_opts opts = {
+		.role_switch = true,
+	};
+
+	port_power_test_role_switch_model(test, &opts);
+}
+
+static void port_power_test_role_switch_unnamed_port(struct kunit *test)
+{
+	const struct role_switch_graph_opts opts = {
+		.unnamed_port = true,
+		.role_switch = true,
+	};
+
+	port_power_test_role_switch_model(test, &opts);
+}
+
+static void port_power_test_role_switch_no_prop(struct kunit *test)
+{
+	const struct role_switch_graph_opts opts = {
+		.role_switch = false,
+	};
+
+	port_power_test_role_switch_model(test, &opts);
+}
+
+static void port_power_test_role_switch_disabled(struct kunit *test)
+{
+	const struct role_switch_graph_opts opts = {
+		.role_switch = true,
+		.disable_con0 = true,
+	};
+
+	port_power_test_role_switch_model(test, &opts);
+}
+
+static void port_power_test_role_switch_port1_precedence(struct kunit *test)
+{
+	const struct role_switch_graph_opts opts = {
+		.role_switch = true,
+		.include_port1 = true,
+	};
+
+	port_power_test_role_switch_model(test, &opts);
+}
 #endif
 
 /* Keep the root locked from power-on through retraining, as the PHY does. */
@@ -1142,6 +1343,11 @@ static struct kunit_case port_power_test_cases[] = {
 #if IS_ENABLED(CONFIG_OF_DYNAMIC)
 	KUNIT_CASE(port_power_test_connector_graph),
 	KUNIT_CASE(port_power_test_connector_graph_legacy),
+	KUNIT_CASE(port_power_test_role_switch_port0),
+	KUNIT_CASE(port_power_test_role_switch_unnamed_port),
+	KUNIT_CASE(port_power_test_role_switch_no_prop),
+	KUNIT_CASE(port_power_test_role_switch_disabled),
+	KUNIT_CASE(port_power_test_role_switch_port1_precedence),
 #endif
 	KUNIT_CASE(port_power_test_late_ss_decision),
 	KUNIT_CASE(port_power_test_late_ss_attachment),

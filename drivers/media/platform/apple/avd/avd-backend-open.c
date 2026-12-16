@@ -27,7 +27,7 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	u32 *words, mask, start, fifo;
 	int ret;
 
-	if (!f || !job->segments)
+	if (!f || !job->segments || !job->max)
 		return -EINVAL;
 	/* The builder ran past the table or a segment; nothing fits. */
 	if (job->overflow || job->num >= job->max)
@@ -70,8 +70,7 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	/* A mailbox retry may outlive the next preparation on this context. */
 	f->cmd[1] = avd_backend_is_qfw(avd) && ctx->coded_fmt_desc->ops->pp_kicks ?
 		    ctx->coded_fmt_desc->ops->pp_kicks(ctx) - 1 : 0;
-	kvfree(job->segments);
-	job->segments = NULL;
+	job->max = 0;
 	return 0;
 }
 

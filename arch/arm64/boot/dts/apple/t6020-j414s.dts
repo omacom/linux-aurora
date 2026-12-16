@@ -59,6 +59,6 @@
 
 #include "t6020-peripherals.dtsi"
 
-#include "t6020-j414s-peripherals.dtsi"
+#include "t6020-j414s-j416s-peripherals.dtsi"
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

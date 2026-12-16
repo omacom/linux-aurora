@@ -600,7 +600,7 @@ pub(super) struct Memory {
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
     m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
-    render_template: Option<KBox<fw::render_template::TemplateSlot>>,
+    render_template: Option<KVBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
     /// The M5 board ([`crate::g17::Shared::m5_board`]); `None` off M5.

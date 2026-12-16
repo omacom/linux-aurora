@@ -46,6 +46,14 @@ static resource_size_t apple_dart_v27_gapf_slice(struct device *dev, u32 values[
 	return bank.start + offset;
 }
 
+static u32 apple_dart_v27_tcr_effective(u32 tcr)
+{
+	/* REMAP target bits [11:8] are unused when REMAP_ENABLE is clear. */
+	if (!(tcr & DART_T8110_TCR_REMAP_ENABLE))
+		tcr &= ~DART_T8110_TCR_REMAP;
+	return tcr;
+}
+
 static bool apple_dart_v27_same(struct apple_dart_v27_lease *l)
 {
 	struct apple_dart *d = l->dart;
@@ -58,7 +66,8 @@ static bool apple_dart_v27_same(struct apple_dart_v27_lease *l)
 	for (sid = 0; sid < d->num_streams; sid++) {
 		u32 ttbr = readl(d->regs + DART_TTBR(d, sid, 0));
 
-		if (readl(d->regs + DART_TCR(d, sid)) != l->tcr[sid])
+		if (apple_dart_v27_tcr_effective(readl(d->regs + DART_TCR(d, sid))) !=
+		    apple_dart_v27_tcr_effective(l->tcr[sid]))
 			return false;
 		if (ttbr == l->ttbr[sid])
 			continue;
@@ -528,7 +537,8 @@ static bool apple_dart_v27_cycle_same(struct apple_dart_v27_cycle *c, unsigned i
 		u32 tcr = readl(d->regs + DART_TCR(d, sid));
 		u32 bit = BIT(sid % 32);
 		bool was_on = c->enabled[sid / 32] & bit;
-		bool tcr_same = tcr == c->tcr[sid];
+		bool tcr_same = apple_dart_v27_tcr_effective(tcr) ==
+				apple_dart_v27_tcr_effective(c->tcr[sid]);
 		bool ttbr_same = true, any_valid = false;
 		bool bypass = (tcr | c->tcr[sid]) & d->hw->tcr_bypass;
 

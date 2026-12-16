@@ -84,6 +84,7 @@ struct apple_pmp_report_offsets {
 	/* Request deferral (T8112 only): T6030 never sets it. */
 	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
+	bool floor_ordered_slots, floor_all_clients, floor_confirm;
 	bool start_at_probe;
 	bool floor_through_sleep_entry;
 	u64 sleep_keep;
@@ -705,9 +706,10 @@ int main(void)
 	RUN(passive_words[apple_pmp_offsets_t6030.actual / 8] |= BIT_ULL(9), 0,
 	    0, 1);
 	RUN(power_result = -EIO, -EIO, 0, 1);
-	RUN(machine = "apple,t8122", -ENODEV, 0, 0);
-	RUN(machine = "apple,t6031", -ENODEV, 0, 0);
-	RUN(machine = "apple,t8140", -ENODEV, 0, 0);
+	/* The PMP's compatible picks the wait, not the machine's. */
+	RUN(machine = "apple,t8122", 0, 0, 1);
+	RUN(machine = "apple,t6031", 0, 0, 1);
+	RUN(machine = "apple,t8140", 0, 0, 1);
 	RUN(supplier_node.compatible = "apple,t8122-pmp-v2", -ENODEV, 0, 0);
 	RUN(supplier_node.compatible = "apple,t6031-pmp-v2", -ENODEV, 0, 0);
 	RUN(report14.compatible = NULL, -ENODEV, 0, 0);

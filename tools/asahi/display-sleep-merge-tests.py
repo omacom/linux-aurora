@@ -273,6 +273,7 @@ pre = common + r'''
 #define DCP_FW_NAME(n) n
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 static bool DCP_INHERIT_BOOT_MODE;
 struct apple_dcp { bool native26; struct { int iomfb_method_profile; } hw; };
 struct cookie { int refcount; };

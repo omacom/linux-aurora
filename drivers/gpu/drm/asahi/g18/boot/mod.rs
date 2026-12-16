@@ -600,6 +600,17 @@ impl G18Provider {
         to_result(unsafe { bindings::apple_mbox_ascwrap_v6_stop_cpu(self.mbox) })
     }
 
+    /// Raw mailbox pointer for the C commit-stop helper.
+    fn as_raw(&self) -> *mut bindings::apple_mbox {
+        self.mbox
+    }
+
+    /// Account for an ASC CPU stopped atomically at the sleep commit boundary.
+    fn cpu_stopped(&self) -> Result {
+        // SAFETY: `self.mbox` is a live provider linked to the GPU device.
+        to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(self.mbox) })
+    }
+
     /// CPU_CONTROL (+0x44) and CPU_STATUS (+0x48). The provider reads the
     /// role's PSD first and returns EHOSTDOWN, without touching the wrapper,
     /// when the block is not powered.
@@ -889,6 +900,16 @@ unsafe extern "C" {
         seen: u64,
         timeout_us: i64,
     );
+    fn asahi_g18_commit_prepare(
+        dev: *mut c_void,
+        gfx_rtk: *mut bindings::apple_rtkit,
+        gfx_mbox: *mut c_void,
+        gfx1_rtk: *mut bindings::apple_rtkit,
+        gfx1_mbox: *mut c_void,
+    ) -> *mut c_void;
+    fn asahi_g18_commit_finish(commit: *mut c_void) -> bool;
+    fn asahi_g18_psd_power_on_sgx(dev: *mut c_void) -> core::ffi::c_int;
+    fn asahi_g18_psd_power_on_ascs(dev: *mut c_void) -> core::ffi::c_int;
 }
 
 /// IRQ-safe wakeup channel driven by RTKit event callbacks so [`G18Session::wait_job`]
@@ -1260,6 +1281,71 @@ impl G18Session {
         }
         self.stats.detach();
         failure.map_or(Ok(()), Err)
+    }
+
+    fn prepare_commit_stop(&mut self) -> Result<*mut c_void> {
+        let gfx_rtk = self.roles[G18Role::Gfx.index()].rtkit.as_raw();
+        let gfx_mbox = self.roles[G18Role::Gfx.index()].provider.as_raw();
+        let gfx1_rtk = self.roles[G18Role::Gfx1.index()].rtkit.as_raw();
+        let gfx1_mbox = self.roles[G18Role::Gfx1.index()].provider.as_raw();
+        // SAFETY: `self.device()` is the live GPU device; RTKit and mailbox handles
+        // outlive the commit object which `.complete` finishes before any drop.
+        from_err_ptr(unsafe {
+            asahi_g18_commit_prepare(
+                self.device().as_raw().cast(),
+                gfx_rtk,
+                gfx_mbox.cast(),
+                gfx1_rtk,
+                gfx1_mbox.cast(),
+            )
+        })
+    }
+
+    fn restart_after_sleep(&mut self) -> Result {
+        for role in G18Role::STOP_ORDER {
+            let slot = &mut self.roles[role.index()];
+            let _ = slot.provider.cpu_stopped();
+            slot.started = false;
+        }
+        // Power on SGX and program SGX+0xe90000 before starting the ASC CPUs.
+        // Mailbox IRQs were stopped in commit_finish() so early HELLO messages
+        // wait in the RX FIFO until warm_restart() starts each mailbox.
+        // SAFETY: `self.device()` is the live GPU platform device.
+        to_result(unsafe { asahi_g18_psd_power_on_sgx(self.device().as_raw().cast()) })?;
+        self._registers.m5_match_pmgr_boot_control()?;
+        // SAFETY: `self.device()` is the live GPU platform device.
+        to_result(unsafe { asahi_g18_psd_power_on_ascs(self.device().as_raw().cast()) })?;
+
+        for role in G18Role::START_ORDER {
+            let dev = self.dev.clone();
+            let slot = &mut self.roles[role.index()];
+            Pin::new(&mut slot.rtkit).warm_restart()?;
+            let (control, _) = slot.provider.cpu_state()?;
+            if control & ASCWRAP_V8_CPU_RUN != 0 {
+                dev_info!(dev.as_ref(), "G18_SLEEP {} adopted: RUN set after PSD power-on\n", role.name());
+            }
+            slot.provider.start_cpu()?;
+            slot.started = true;
+            let started = Instant::<Monotonic>::now();
+            let booted = Pin::new(&mut slot.rtkit).boot();
+            dev_info!(
+                dev.as_ref(),
+                "G18_SLEEP role={} warm-boot={:?} after {} us\n",
+                role.name(),
+                booted,
+                started.elapsed().as_micros_ceil()
+            );
+            booted?;
+            if self.states[role.index()].crashed() {
+                return Err(EIO);
+            }
+        }
+        for role in G18Role::STOP_ORDER {
+            Pin::new(&mut self.roles[role.index()].rtkit)
+                .send_message(EP_GFX_INTERRUPTS, g17_rtkit::encode_power_transition_end())?;
+        }
+        dev_info!(self.device(), "G18_SLEEP warm restart complete\n");
+        Ok(())
     }
 
     /// Dump whatever crash evidence exists after a failed stage.

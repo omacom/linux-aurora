@@ -117,17 +117,28 @@
 	status = "okay";
 };
 
-#include "t8142-j813-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0-piodma = &disp0_piodma;
+	};
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
 #include "t8142-j813-usb4.dtsi"
-#include "t8142-j813-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+
+&smc_hwmon {
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+};
 
 &mtp_hid {
 	multi-touch {
@@ -135,11 +146,7 @@
 		firmware-name = "apple/tpmtfw-j815.bin";
 		/* Touch states and path IDs decoded on this pad against macOS. */
 		apple,touch-states;
-		/*
-		 * Hand classes past 12 mm on two reports, any contact past 22 mm
-		 * at once (no finger on macOS passed 21 mm).
-		 */
-		apple,palm-tool-area = <1200 2200>;
+		apple,tool-resolution = <100>;
 	};
 };
 
@@ -230,12 +237,6 @@
 	aliases {
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
-		/*
-		 * The loader finds the SEP through this alias: it reserves SEPFW
-		 * and copies the boot's local-policy and iBoot manifests onto
-		 * the node.
-		 */
-		sep = &sep;
 	};
 };
 
@@ -258,6 +259,7 @@
 			compatible = "apple,t8142-centauri-control", "pci106b,1900";
 			reg = <0x10000 0x0 0x0 0x0 0x0>;
 			firmware-name = "apple/centauri/j815-ftab.bin";
+			wakeup-source;
 		};
 
 		n1_alpha: wifi@0,1 {
@@ -277,46 +279,17 @@
 };
 
 /*
- * Secure Enclave and the Touch ID sensor. All values are from the J815 ADT
- * (macOS 27.0):
- *  - sep: iop-sep,ascwrap-v6 at 0x30a600000 (0x88000), pre-booted by iBoot
- *    (sepfw-booted), so apple_sep warm-attaches; its mailbox is the ASC
- *    mailbox at +0x8000, AIC 445-448 (ADT order 446,445,448,447 as on the
- *    AOP: send-empty..recv-not-empty ascending).
- *  - dart-sep: t8110 at 0x308b80000, irq 455; input aperture vm-base-0
- *    0x10000004000 + vm-size-0 0xffff0000 (the BIT(40) alias, as T8132).
- *  - spi2 at 0x3a5108000, irq 0x4d9; PMGR device SPI2 at +0x440, parent
- *    SPI_P (id 94).
- *  - mesa: "biosensor,mesa", sensor-id V3, 8 MHz, CS0; power
- *    function-mesa_pwr = NUB GPIO pin 36; data-ready interrupt on AP
- *    GPIO pin 200.
- * The SEP and its DART stay disabled here: apple_sep enables them at module
- * init (drivers/soc/apple/dt.rs).
+ * Secure Enclave (shared with J813 via t8142-j813-sep.dtsi) and Touch ID
+ * sensor (SPI2 at 0x3a5108000, mesa_pwr NUB GPIO 36, data-ready AP GPIO 200).
+ * Leave sep disabled here: apple_sep enables it at module init.
  */
+#include "t8142-j813-sep.dtsi"
+
+&sep {
+	status = "disabled";
+};
+
 &pmgr {
-	/*
-	 * From the J815 ADT, as on J813: GPIO at +0x120 and SEP at +0xc00, both
-	 * always on (the enclave gates its own domain). The SEP driver stages its
-	 * sleep request on the SEP word, so the node has to name it.
-	 */
-	ps_gpio: power-controller@120 {
-		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0x120 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "gpio";
-		apple,always-on;
-	};
-
-	ps_sep: power-controller@c00 {
-		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
-		reg = <0xc00 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "sep";
-		apple,always-on;
-	};
-
 	ps_spi2: power-controller@440 {
 		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x440 4>;
@@ -328,30 +301,6 @@
 };
 
 &{/soc} {
-	sep: sep@30a600000 {
-		compatible = "apple,sep";
-		reg = <0x3 0x0a600000 0x0 0x88000>;
-		mboxes = <&sep_mbox>;
-		mbox-names = "mbox";
-		iommus = <&sep_dart 0>;
-		power-domains = <&ps_sep>, <&ps_gpio>;
-		status = "disabled";
-	};
-
-	sep_mbox: mbox@30a608000 {
-		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
-		reg = <0x3 0x0a608000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 445 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 446 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_IRQ 448 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "send-empty", "send-not-empty",
-				  "recv-empty", "recv-not-empty";
-		#mbox-cells = <0>;
-		status = "okay";
-	};
-
 	spi2: spi@3a5108000 {
 		compatible = "apple,t8142-spi", "apple,t8103-spi";
 		reg = <0x3 0xa5108000 0x0 0x4000>;
@@ -380,11 +329,6 @@
 	};
 };
 
-&sep_dart {
-	apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
-	apple,dma-offset = /bits/ 64 <0x0>;
-};
-
 /* Expose the sensor's two pins next to the ones sound uses. */
 &pinctrl_ap {
 	gpio-reserved-ranges = <0 100>, <101 49>, <152 48>, <201 23>;
@@ -396,15 +340,6 @@
 
 /* aura (mcc_init_m5) turns the system level cache on; the driver confirms it and flushes on shutdown. */
 &mcc {
-	status = "okay";
-};
-
-/*
- * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
- * slots 0x56-0x59). Only its peek aperture is read.
- */
-&aon_ptd {
-	apple,battery-record = <0x49467462 1 0x56 4>;
 	status = "okay";
 };
 

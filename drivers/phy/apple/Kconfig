@@ -99,3 +99,15 @@ config PHY_APPLE_T6050_DP
 	  Fixed HDMI bridges and Type-C USB host/DisplayPort alternate mode.
 	  One owner coordinates the shared PHY, firmware, PIPE and USB2 state.
 	  Requires named register banks, power domains and firmware tunables.
+
+config PHY_APPLE_T6050_DP_KUNIT_TEST
+	bool "KUnit tests for Apple T6050 DisplayPort and combo PHY" if !KUNIT_ALL_TESTS
+	depends on PHY_APPLE_T6050_DP && KUNIT && PM_SLEEP
+	depends on PHY_APPLE_T6050_DP=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple T6050 DisplayPort and Type-C combo
+	  PHY driver into the driver. They verify hibernation poweroff and
+	  cold restore state transitions without accessing real hardware.
+
+	  If unsure, say N.

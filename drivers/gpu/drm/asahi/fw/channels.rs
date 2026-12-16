@@ -41,6 +41,7 @@ where
 
     fn wptr(raw: &Self::Raw<'_>, index: usize) -> u32;
     fn set_rptr(raw: &Self::Raw<'_>, index: usize, rptr: u32);
+    fn reset(raw: &Self::Raw<'_>);
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +60,11 @@ impl RxChannelState for ChannelState {
 
     fn set_rptr(raw: &Self::Raw<'_>, _index: usize, rptr: u32) {
         raw.read_ptr.store(rptr, Ordering::Release);
+    }
+
+    fn reset(raw: &Self::Raw<'_>) {
+        raw.read_ptr.store(0, Ordering::Release);
+        raw.write_ptr.store(0, Ordering::Release);
     }
 }
 
@@ -79,6 +85,13 @@ impl RxChannelState for FwLogChannelState {
     fn set_rptr(raw: &Self::Raw<'_>, index: usize, rptr: u32) {
         raw[index].read_ptr.store(rptr, Ordering::Release);
     }
+
+    fn reset(raw: &Self::Raw<'_>) {
+        for slot in raw.iter() {
+            slot.read_ptr.store(0, Ordering::Release);
+            slot.write_ptr.store(0, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +104,7 @@ impl GpuStruct for FwCtlChannelState {
 pub(crate) trait TxChannelState: GpuStruct + Debug + Default {
     fn rptr(raw: &Self::Raw<'_>) -> u32;
     fn set_wptr(raw: &Self::Raw<'_>, wptr: u32);
+    fn reset(raw: &Self::Raw<'_>);
 }
 
 impl TxChannelState for ChannelState {
@@ -101,6 +115,11 @@ impl TxChannelState for ChannelState {
     fn set_wptr(raw: &Self::Raw<'_>, wptr: u32) {
         raw.write_ptr.store(wptr, Ordering::Release);
     }
+
+    fn reset(raw: &Self::Raw<'_>) {
+        raw.read_ptr.store(0, Ordering::Release);
+        raw.write_ptr.store(0, Ordering::Release);
+    }
 }
 
 impl TxChannelState for FwCtlChannelState {
@@ -110,6 +129,11 @@ impl TxChannelState for FwCtlChannelState {
 
     fn set_wptr(raw: &Self::Raw<'_>, wptr: u32) {
         raw.write_ptr.store(wptr, Ordering::Release);
+    }
+
+    fn reset(raw: &Self::Raw<'_>) {
+        raw.read_ptr.store(0, Ordering::Release);
+        raw.write_ptr.store(0, Ordering::Release);
     }
 }
 

@@ -30,34 +30,52 @@
 #include <nvfw/acr.h>
 #include <nvfw/flcn.h>
 
+#define GP102_ACR_MAX_LSF 11
+
 int
 gp102_acr_wpr_patch(struct nvkm_acr *acr, s64 adjust)
 {
+	/* Only the first half of the allocation is the writable shadow. */
+	const u64 size = nvkm_memory_size(acr->wpr) >> 1;
 	struct wpr_header_v1 hdr;
 	struct lsb_header_v1 lsb;
 	struct nvkm_acr_lsfw *lsfw;
-	u32 offset = 0;
+	u32 i;
 
-	do {
-		nvkm_robj(acr->wpr, offset, &hdr, sizeof(hdr));
+	/* A failed readback can lose the terminator. Never walk into the
+	 * shared sub-WPR headers or follow unchecked offsets from VRAM.
+	 */
+	for (i = 0; i <= GP102_ACR_MAX_LSF; i++) {
+		if ((i + 1) * sizeof(hdr) > size)
+			break;
+		nvkm_robj(acr->wpr, i * sizeof(hdr), &hdr, sizeof(hdr));
 		wpr_header_v1_dump(&acr->subdev, &hdr);
+		if (hdr.falcon_id == WPR_HEADER_V1_FALCON_ID_INVALID)
+			return 0;
+		if (i == GP102_ACR_MAX_LSF)
+			break;
 
 		list_for_each_entry(lsfw, &acr->lsfw, head) {
 			if (lsfw->id != hdr.falcon_id)
 				continue;
 
+			if (!IS_ALIGNED(hdr.lsb_offset, sizeof(u32)) ||
+			    (u64)hdr.lsb_offset + sizeof(lsb) > size)
+				return -EIO;
 			nvkm_robj(acr->wpr, hdr.lsb_offset, &lsb, sizeof(lsb));
 			lsb_header_v1_dump(&acr->subdev, &lsb);
 
+			if (!IS_ALIGNED(lsb.tail.bl_data_off, sizeof(u32)) ||
+			    lsb.tail.bl_data_size < lsfw->func->bld_size ||
+			    (u64)lsb.tail.bl_data_off + lsb.tail.bl_data_size > size)
+				return -EIO;
 			if (lsfw->func->bld_patch)
 				lsfw->func->bld_patch(acr, lsb.tail.bl_data_off, adjust);
 			break;
 		}
+	}
 
-		offset += sizeof(hdr);
-	} while (hdr.falcon_id != WPR_HEADER_V1_FALCON_ID_INVALID);
-
-	return 0;
+	return -EIO;
 }
 
 int
@@ -139,7 +157,7 @@ gp102_acr_wpr_layout(struct nvkm_acr *acr)
 	struct nvkm_acr_lsfw *lsfw;
 	u32 wpr = 0;
 
-	wpr += 11 /* MAX_LSF */ * sizeof(struct wpr_header_v1);
+	wpr += GP102_ACR_MAX_LSF * sizeof(struct wpr_header_v1);
 	wpr  = ALIGN(wpr, 256);
 
 	wpr += 0x100; /* Shared sub-WPR headers. */

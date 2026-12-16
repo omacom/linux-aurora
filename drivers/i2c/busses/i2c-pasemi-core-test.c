@@ -691,6 +691,33 @@ static void pasemi_smb_block_proc_call_repeated_start_and_rx_test(struct kunit *
 	KUNIT_EXPECT_GT(test, f->resets, 0U);
 }
 
+static void pasemi_irq_timeout_completed_status_test(struct kunit *test)
+{
+	struct pasemi_pm_test *ctx = test->priv;
+	u8 payload = 0x42;
+	struct i2c_msg msg = {
+		.addr = 0x10,
+		.flags = 0,
+		.len = 1,
+		.buf = &payload,
+	};
+
+	/*
+	 * IRQ never fires (e.g. delayed delivery), but hardware already set
+	 * SMSTA_XEN: waitready must accept the completed transfer instead of
+	 * failing with -ETIME.
+	 */
+	pasemi_test_mmio(test, SMSTA_XEN | SMSTA_MTE);
+	ctx->smbus.use_irq = 1;
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1), 1);
+	KUNIT_EXPECT_EQ(test, ioread32(ctx->smbus.ioaddr + REG_IMASK), 0U);
+
+	/* IRQ never fires and neither XEN nor MTN is set: must still timeout. */
+	iowrite32(SMSTA_MTE, ctx->smbus.ioaddr + REG_SMSTA);
+	KUNIT_EXPECT_EQ(test, pasemi_i2c_xfer(&ctx->smbus.adapter, &msg, 1),
+			-ETIME);
+}
+
 static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_i2c_resume_failure_test),
 	KUNIT_CASE(pasemi_smb_resume_failure_test),
@@ -703,6 +730,7 @@ static struct kunit_case pasemi_pm_test_cases[] = {
 	KUNIT_CASE(pasemi_i2c_adapter_quirks_test),
 	KUNIT_CASE(pasemi_irq_handler_spurious_test),
 	KUNIT_CASE(pasemi_irq_concurrent_spurious_waitready_test),
+	KUNIT_CASE(pasemi_irq_timeout_completed_status_test),
 	KUNIT_CASE(pasemi_smb_block_write_zero_len_test),
 	KUNIT_CASE(pasemi_smb_block_read_empty_fifo_test),
 	KUNIT_CASE(pasemi_smb_block_read_invalid_and_valid_len_test),

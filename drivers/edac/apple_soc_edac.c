@@ -1015,6 +1015,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
 
 	return 0;

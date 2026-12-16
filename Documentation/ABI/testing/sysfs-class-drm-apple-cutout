@@ -66,7 +66,22 @@ Description:
 			panel_width and width_mm (0 if width_mm is 0).
 		corner_radius <top_left> <top_right> <bottom_right> <bottom_left>
 			Outer active-area corner radii clockwise from upper-left
-			in native pixels (0 for sharp 90-degree corners).
+			in native pixels (0 for sharp 90-degree corners). Each
+			radius defines the outer boundary of the visible active
+			area; renderers drawing outlines or strokes must draw
+			inside this boundary (and may widen curved strokes
+			inward or follow corner_exponent so shoulder pixels are
+			not clipped by the physical mask).
+		corner_exponent <milli>
+			Superellipse exponent of the outer rounded corners in
+			thousandths (2000 = circular arc p = 2.0, default when
+			not overridden in Device Tree). The corner curve is
+			inscribed in [0, R] x [0, R] via
+			|(R - x)/R|^p + |(R - y)/R|^p = 1 with
+			p = corner_exponent / 1000, tangent at (R, 0) and
+			(0, R); values above 2000 sit closer to the corner
+			vertex at 45 degrees so circular clearance at R clears
+			all valid exponents.
 		notch_rows <px>
 			Number of reserved rows at the top edge omitted in
 			notch-free timing (0 when the panel has no notch).
@@ -74,6 +89,31 @@ Description:
 			Unobstructed safe rectangle in full-panel native pixels,
 			clear of both reserved notch rows and rounded display
 			corners.
+		safe_area_top_insets <left> <right>
+			Horizontal inset in native pixels from the left and
+			right panel edges required at scanout_offset_y to clear
+			the top-left and top-right rounded display corners (for
+			padding top-bar elements such as Activities / status
+			pills inward). Zero when the top corners are sharp or
+			cropped above scanout_offset_y.
+		safe_area_bottom_insets <left> <right>
+			Horizontal inset in native pixels from the left and
+			right panel edges required at the bottom edge to clear
+			the bottom-left and bottom-right rounded display
+			corners. Zero on panels with sharp bottom corners.
+		safe_area_top_left <x> <y> <width> <height>
+			Unobstructed top-bar band rectangle in full-panel native
+			pixels clear of both the top-left corner arc and any
+			camera cutout (including concave join fillets). When the
+			panel has rounded top corners without a cutout (e.g.
+			camera in bezel), spans the full unobstructed top strip
+			between both top corners. All zeros when the active top
+			edge has neither a cutout nor rounded corners.
+		safe_area_top_right <x> <y> <width> <height>
+			Unobstructed top-bar band rectangle to the right of a
+			camera cutout, clear of both the cutout (including
+			concave join fillets) and the top-right corner arc. All
+			zeros when no cutout splits the active top band.
 		cutout <x> <y> <width> <height> <top_radius> <bottom_radius> <join_left> <join_right>
 			Camera cutout bounding box, corner radii, and concave
 			top-edge join fillet radii in full-panel native pixels.

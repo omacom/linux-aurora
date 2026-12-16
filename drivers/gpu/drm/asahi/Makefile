@@ -15,3 +15,4 @@ aurora-$(CONFIG_DRM_ASAHI_G16) += g16/glue.o
 aurora-y += memcg_scope.o retain.o sleep_pd.o cpu_capacity.o g17/mesh_tvb_floor.o rtkit_dump.o
 aurora-$(CONFIG_DRM_ASAHI_G18) += g18/sync_input.o
 aurora-$(CONFIG_DRM_ASAHI_G18) += g18/demand.o
+aurora-$(CONFIG_DRM_ASAHI_G18) += g18/sleep.o

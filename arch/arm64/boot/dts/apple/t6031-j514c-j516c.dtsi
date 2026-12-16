@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Common device tree definitions for 14-inch (J514c) and 16-inch (J516c)
+ * M3 Max (T6031) MacBook Pro laptops.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+		sep = &sep;
+	};
+};
+
+&port00 {
+	/* CLKREQ# routed on AP GPIO 0 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&port01 {
+	/* CLKREQ# routed on AP GPIO 1 (periph1); enables L1SS and Clock PM. */
+	supports-clkreq;
+};
+
+&aop_audio {
+	apple,machine-kind = "MacBook Pro";
+};
+
+&i2c4 {
+	sd_card_control: card-control@20 {
+		compatible = "apple,t6031-sd-card-control", "apple,sd-card-control";
+		reg = <0x20>;
+		status = "disabled";
+	};
+};
+
+&i2c8 {
+	status = "okay";
+
+	display_pcon: display-converter@8 {
+		compatible = "apple,t6031-display-pcon", "apple,display-pcon";
+		reg = <0x8>;
+	};
+};
+
+/* Both 14- and 16-inch M3 Max MacBook Pros support High Power mode via SMC zETM. */
+&clpc {
+	apple,high-power-mode;
+};
+
+/*
+ * T6031 die sensor groups and fan manual-control guard. The SMC unlocks manual
+ * fan control via Ftst, accepts targets for both fans, and returns them to
+ * system mode on release. Guard all 30 curated die keys at the ADT
+ * fast-die-ctrl-ts-avg-temp limit (100 C) with 10 C hysteresis.
+ */
+&smc_hwmon {
+	apple,fan-guard-keys = "Te05", "Te0L", "Te0P", "Te0S",
+			       "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			       "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C",
+			       "Tf04", "Tf09",
+			       "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+			       "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+			       "Tf34", "Tf44";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	die-group-cpu-e {
+		label = "CPU E cluster";
+		apple,sensor-keys = "Te05", "Te0L", "Te0P", "Te0S";
+	};
+
+	die-group-cpu-p0 {
+		label = "CPU P0 cluster";
+		apple,sensor-keys = "Tp0V", "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n";
+	};
+
+	die-group-cpu-p1 {
+		label = "CPU P1 cluster";
+		apple,sensor-keys = "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34", "Tp3C";
+	};
+
+	die-group-gpu-fabric {
+		label = "GPU/fabric";
+		apple,sensor-keys = "Tf04", "Tf09",
+				    "Tf14", "Tf18", "Tf19", "Tf1A", "Tf1B",
+				    "Tf24", "Tf28", "Tf29", "Tf2A", "Tf2B",
+				    "Tf34", "Tf44";
+	};
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
+
+&pmp_report {
+	/* SOC/fabric state 2 (class 0x21), DCS state 4 (class 0x25) on CPU/GPU demand. */
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
+};
+
+&dart_ave00 {
+	status = "okay";
+};
+
+&dart_ave01 {
+	status = "okay";
+};
+
+&ave0 {
+	status = "okay";
+};
+
+&dart_ave10 {
+	status = "okay";
+};
+
+&dart_ave11 {
+	status = "okay";
+};
+
+&ave1 {
+	status = "okay";
+};
+
+/*
+ * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
+ * of each ATC and its DPTX target is the ATC index. The display gate enables it
+ * and the routes once the boot loader has readied its firmware.
+ */
+&dcpext0 {
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec0_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec1_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec2_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
+	};
+};
+
+/*
+ * NUB OCLA is an on-chip logic analyzer with no consumer here. The boot
+ * loader leaves it off; let genpd keep it off instead of forcing it on.
+ */
+&ps_nub_ocla {
+	/delete-property/ apple,always-on;
+};
+
+/* The ASC window ends at its mailbox (sio_mbox, +0x8000), as on T6030 and T6041. */
+&sio {
+	reg = <0x3 0x91c00000 0 0x8000>,
+	      <0x3 0x91850000 0 0x4000>;
+};
+
+/*
+ * The T6031 video decoder snoops the CPU caches. Set here, not in
+ * t6031.dtsi, because the T6034 boards share that file and are untested.
+ */
+&avd {
+	dma-coherent;
+};
+
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+};

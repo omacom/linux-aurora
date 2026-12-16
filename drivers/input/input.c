@@ -1982,6 +1982,7 @@ struct input_dev *input_allocate_device(void)
 	dev->dev.type = &input_dev_type;
 	dev->dev.class = &input_class;
 	device_initialize(&dev->dev);
+	device_enable_async_suspend(&dev->dev);
 	/*
 	 * From this point on we can no longer simply "kfree(dev)", we need
 	 * to use input_free_device() so that device core properly frees its

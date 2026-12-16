@@ -468,6 +468,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	if (mess.valid && mess.raw_value)
 		dev_info(&pdev->dev, "Last shutdown cause (MESS): 0x%02x\n", mess.raw_value);
 
+	device_enable_async_suspend(&pdev->dev);
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 
 	return 0;

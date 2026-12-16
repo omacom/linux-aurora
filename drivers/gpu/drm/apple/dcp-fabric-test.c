@@ -2120,6 +2120,91 @@ static void fabric_t6030_plan_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[1], NULL);
 }
 
+/*
+ * The hybrid is the highest CRTC and a dock's second stream is offered only
+ * the first one (J316c: CRTC 1 is Type-C only, CRTC 2 the hybrid).
+ */
+static void fabric_hybrid_last_init(struct fabric_fixture *f)
+{
+	unsigned int p;
+
+	fabric_init(f, true);
+	f->pipeline[0].has_fixed = false;
+	f->pipeline[1].has_fixed = true;
+	for (p = 0; p < 3; p++)
+		f->port[p].candidate_crtcs[1] = BIT(1);
+}
+
+static void fabric_hybrid_last_seat(struct fabric_fixture *f, unsigned int p,
+				    unsigned int r)
+{
+	f->route[p][r].tunnel = true;
+	f->pipeline[r].owned = true;
+	f->pipeline[r].tunnel_held = true;
+	f->port[p].owner[0] = &f->route[p][r];
+}
+
+/*
+ * Before a compositor owns the display the plan pairs a dock's streams. The
+ * first stream leaves the second stream's only pipeline free and takes the
+ * hybrid, so the second gets one whenever it is decided, as the candidate
+ * search does under a compositor.
+ */
+static void fabric_dock_hybrid_last_plan_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+	int error;
+
+	fabric_hybrid_last_init(&f);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&f.port[0], &f.policy,
+							f.plan[0].target[0], true,
+							0, true, &error),
+			    &f.route[0][1]);
+
+	/* the first stream is up on the hybrid: the second finds its pipeline */
+	fabric_hybrid_last_seat(&f, 0, 1);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 1);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[1], &f.route[0][0]);
+	KUNIT_EXPECT_PTR_EQ(test,
+			    dcp_fabric_tunnel_candidate(&f.port[0], &f.policy, NULL,
+							false, 1, true, &error),
+			    &f.route[0][0]);
+
+	/* HDMI holds the hybrid: the first stream takes the other after all */
+	fabric_hybrid_last_init(&f);
+	f.pipeline[1].fixed_busy = true;
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[0], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][0]);
+
+	/* a tunnel that sits there already stays, a direct display takes the hybrid */
+	fabric_hybrid_last_init(&f);
+	fabric_hybrid_last_seat(&f, 0, 0);
+	f.port[1].wanted = true;
+	f.port[1].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][0]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][1]);
+	KUNIT_EXPECT_FALSE(test, f.plan[1].dark);
+
+	/* a second dock's first stream: the hybrid is taken, it gets the other */
+	fabric_hybrid_last_init(&f);
+	fabric_hybrid_last_seat(&f, 0, 1);
+	dcp_fabric_plan(f.pipeline, f.port, &f.port[1], 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[0].target[0], &f.route[0][1]);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][0]);
+
+	/* a direct display alone still takes the lowest CRTC */
+	fabric_hybrid_last_init(&f);
+	f.port[1].wanted = true;
+	f.port[1].hpd = true;
+	dcp_fabric_plan(f.pipeline, f.port, NULL, 0);
+	KUNIT_EXPECT_PTR_EQ(test, f.plan[1].target[0], &f.route[1][0]);
+}
+
 /* T6050: each pipeline takes one DP IN, so DP IN 2 and 3 own slots of their own. */
 static void fabric_per_dpin_slot_test(struct kunit *test)
 {
@@ -3642,6 +3727,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),
 	KUNIT_CASE(fabric_t6030_plan_test),
+	KUNIT_CASE(fabric_dock_hybrid_last_plan_test),
 	KUNIT_CASE(fabric_t6030_follow_test),
 	KUNIT_CASE(fabric_per_dpin_slot_test),
 	KUNIT_CASE(fabric_direct_services_test),

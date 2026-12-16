@@ -37,6 +37,7 @@ pub(in crate::g17::runtime) struct Loan {
     fragment_compute:
         [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     fragment_compute_count: usize,
+    sibling: super::dependencies::SiblingRenderDependencies,
     /// `Registry::sibling_render_in_flight` when the pair was lent.
     sibling_in_flight: bool,
 }
@@ -242,6 +243,11 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         }
         self.m5_outer = None;
         self.render = None;
+        // A host-only advance writes no outer-ring doorbell of its own; flush
+        // any prior deferred outer-ring render doorbell now that locks are dropped.
+        if let Some(doorbells) = self.doorbells.as_deref_mut() {
+            return self.backend.flush_inline_doorbell_inner(doorbells);
+        }
         Ok(())
     }
     fn note_submission(&mut self) -> Result {
@@ -273,15 +279,12 @@ impl crate::g17::Firmware {
         if self.recovery.pending() || self.recovery.generation() != generation {
             return Ok(None);
         }
-        // Check cross-pair dependencies before sampling host growth (which resets
-        // firmware page high-water): `Pair::own_dependencies` only sees `slot`, and
-        // `publication_barriers` skips same-owner renders covered by `wait_through[0]`,
-        // so any sibling pair with live prefix-covered work (resident or borrowed,
-        // under either `wait_through[0]` or `tiling_wait_through[0]`) must fall back
-        // to the device-mutex path.
-        if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
-            return Ok(None);
-        }
+        // Snapshot cross-pair sibling prefix dependencies before sampling host
+        // growth (which resets firmware page high-water): `Pair::own_dependencies`
+        // only sees `slot`, and `publication_barriers` skips same-owner renders
+        // covered by `wait_through[0]`, so capture sibling render/tiling prefixes
+        // here under the brief device-mutex hold and merge them off-lock.
+        let sibling = self.queues.sibling_render_dependencies(slot, owner, packet)?;
         if self.queues.render.owner_parked_other_through(
             owner,
             usize::from(slot),
@@ -429,6 +432,7 @@ impl crate::g17::Firmware {
             compute_count,
             fragment_compute,
             fragment_compute_count,
+            sibling,
             sibling_in_flight: self.queues.sibling_render_in_flight(slot, owner),
         }))
     }
@@ -502,13 +506,16 @@ impl Backend {
             return None;
         }
         let lease = self.shared.preparations.try_enter().ok()?;
-        let mut defer_lease = if deferred.can_defer_doorbell() && !deferred.has_pending_doorbell() {
+        let mut defer_lease = if deferred.can_defer_doorbell()
+            && !deferred.has_pending_doorbell_for(crate::g17::job::Engine::Render)
+        {
             self.shared.preparations.try_enter().ok()
         } else {
             None
         };
         let can_defer = deferred.can_defer_doorbell()
-            && (deferred.has_pending_doorbell() || defer_lease.is_some());
+            && (deferred.has_pending_doorbell_for(crate::g17::job::Engine::Render)
+                || defer_lease.is_some());
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;
@@ -525,11 +532,12 @@ impl Backend {
             Err(error) => return Some(Err(error)),
         }
         let m5 = packet.context.is_m5();
+        let render_inputs = m5 || self.shared.firmware_render_barriers;
         let priority = packet.context.policy().priority();
         let generation = port.generation();
         let dev = self.shared.drm().ok()?;
         let mut direct_sources = if let Some(sources) = packet.completion.sources() {
-            Some(self.resolve_direct_render_sources(port, generation, m5, sources)?)
+            Some(self.resolve_direct_render_sources(port, generation, render_inputs, sources)?)
         } else {
             None
         };
@@ -566,6 +574,7 @@ impl Backend {
             // Every M5 compute publisher takes `m5_outer`, so it is held only from the outer
             // room observation through the publication below.
             let mut dependencies = pair.own_dependencies(self.owner, packet)?;
+            loan.sibling.merge_into(&mut dependencies)?;
             dependencies.compute[..loan.compute_count]
                 .copy_from_slice(&loan.compute[..loan.compute_count]);
             dependencies.compute_count = loan.compute_count;
@@ -786,9 +795,13 @@ impl Backend {
                 ) {
                     doorbell_err = Some(error);
                 }
-            } else if recovery_started {
+            } else if recovery_started || returned.is_err() || result.is_err() || !can_defer {
                 drop(defer_lease.take());
-                self.flush_inline_doorbell_now(doorbells);
+                if let Err(error) = self.flush_inline_doorbell_inner(doorbells) {
+                    if doorbell_err.is_none() && !recovery_started {
+                        doorbell_err = Some(error);
+                    }
+                }
             }
         }
         drop(defer_lease);

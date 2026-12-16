@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * The Max sleep data already supplies the firmware-27 DCP arguments, the
+ * NVMe wake delay and the ATC2 router's sleep-in-place wiring. Those
+ * arguments and delay are inherited, not measured here.
+ *
+ * ADT port numbers 1/2/3 are ACIO/ATC0/1/2 (left-back, left-front, right).
+ * The right router and PCIe tunnel DARTs use slices 30 and 31. The GAPF
+ * offsets for SEP, PMP0, SIO, APCIE0, DCP, DISP0 and DCPEXT0..3 also
+ * match (0x100 + 0x40 * index); the live/off values are inherited.
+ * ATC3 is HDMI, and hpm5 is the separate, power-only MagSafe controller.
+ *
+ * Use each HPM's ADT SPMI event/sleep/wake IRQs with the same SSPS rules
+ * as the J716c. Keep the existing 3024x1964 J714 panel geometry in the
+ * board DTS, after the Max includes: the ADT's artwork-device-subtype is
+ * 1964 and DISP0 supplies the dot pitch, but not the full mode or notch.
+ */
+
+&hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
+	apple,sleep-ssps-rules;
+};

@@ -208,6 +208,8 @@ static int combo_start(struct t6050_dp *dp, enum combo_mode mode)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(combo_start, dp, mode);
+
 	lockdep_assert_held(&dp->lock);
 	if (dp->faulted)
 		return -EIO;
@@ -369,6 +371,8 @@ static int combo_suspend_late(struct t6050_dp *dp)
 	bool keep;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(combo_suspend_late, dp);
+
 	guard(mutex)(&dp->lock);
 	dp->sleep_stopped = false;
 	dp->sleep_mode = dp->combo_mode;
@@ -394,9 +398,10 @@ static int combo_suspend_late(struct t6050_dp *dp)
 }
 
 /*
- * After a firmware sleep the PHY core and its CPU were powered off: nothing cached describes
- * the hardware any more, and no register is touched here. The domain references stay as they
- * are; the next mode request releases them and starts from cold.
+ * After a firmware sleep or cold hibernation restore the PHY core and its CPU
+ * were powered off: nothing cached describes the hardware any more, and no
+ * register is touched here. The domain references stay as they are; the next
+ * mode request releases them and starts from cold.
  */
 static void combo_resume_noirq(struct t6050_dp *dp)
 {
@@ -411,12 +416,17 @@ static void combo_resume_noirq(struct t6050_dp *dp)
 	dp->rate = -1;
 	memset(dp->voltage, 0, sizeof(dp->voltage));
 	memset(dp->pre, 0, sizeof(dp->pre));
+	memset(dp->tunnel_rate, 0, sizeof(dp->tunnel_rate));
+	dp->s2idle_clock_stops = 0;
 	dp->combo_mode = COMBO_SAFE;
 	dp->faulted = false;
 }
 
-/* A sleep that was stopped for and did not happen: back to the mode the stop took down. */
-static void combo_resume(struct t6050_dp *dp)
+/*
+ * A sleep or poweroff that was stopped for and did not happen: back to the
+ * mode the stop took down.
+ */
+static void combo_resume(struct t6050_dp *dp, bool power_lost)
 {
 	int ret;
 
@@ -424,7 +434,7 @@ static void combo_resume(struct t6050_dp *dp)
 	if (!dp->sleep_stopped)
 		return;
 	dp->sleep_stopped = false;
-	if (pm_resume_via_firmware() || dp->faulted ||
+	if (power_lost || dp->faulted ||
 	    dp->sleep_mode == COMBO_SAFE || dp->combo_mode != COMBO_SAFE)
 		return;
 	ret = combo_start(dp, dp->sleep_mode);

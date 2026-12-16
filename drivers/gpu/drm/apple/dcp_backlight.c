@@ -638,6 +638,54 @@ bool dcp_backlight_lit(struct apple_dcp *dcp)
 }
 
 /*
+ * Try to arm a firmware-requested brightness resend or report an already
+ * pending level, distinguishing an in-flight present from a rate-limited or
+ * inactive backlight:
+ *  - > 0: brightness is dirty and ready to present (caller kicks worker)
+ *  - -EBUSY: a present is in flight while the resend budget is available
+ *  - 0: rate-limited or backlight not ready/controlled/known (no-op)
+ */
+int dcp_backlight_try_resend(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	if (dcp->backlight.state.dirty && !dcp->backlight.state.in_flight) {
+		ret = 1;
+	} else if (!dcp->backlight.resent ||
+		   time_after(jiffies, dcp->backlight.resent_at + HZ)) {
+		if (dcp_bl_resend(&dcp->backlight.state)) {
+			dcp->backlight.resent = true;
+			dcp->backlight.resent_at = jiffies;
+			ret = 1;
+		} else if (dcp->backlight.state.in_flight &&
+			   dcp->backlight.state.ready &&
+			   dcp->backlight.state.controlled &&
+			   dcp->backlight.state.level_known) {
+			ret = -EBUSY;
+		}
+	}
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return ret;
+}
+
+/*
+ * Reset the firmware re-send rate limit after a genuine panel power-off so the
+ * next cycle's first enable-backlight notification gets one resend opportunity
+ * independent of the previous cycle, while repeated notifications within the
+ * same cycle remain rate limited.
+ */
+void dcp_backlight_reset_resend(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp->backlight.resent = false;
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+}
+
+/*
  * Called from the receive path, which must not queue a transaction itself;
  * the caller schedules the update worker when this returns true.  Requests
  * are honoured at most once per second, so a firmware that repeats the
@@ -1202,6 +1250,7 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 						&props);
 	if (IS_ERR(bl_dev))
 		return PTR_ERR(bl_dev);
+	device_enable_async_suspend(&bl_dev->dev);
 
 	/* LIFO devres order drains event work before unregistering the backlight. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
@@ -1381,6 +1430,7 @@ static void apple_connector_backlight_register(struct apple_connector *connector
 		return;
 	}
 
+	device_enable_async_suspend(&bd->dev);
 	connector->bl_dev = bd;
 }
 
@@ -1553,9 +1603,60 @@ static void dcp_backlight_v27_wake_preserves_blank_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->actual, 138U);
 }
 
+static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_backlight_state *state;
+	struct dcp_backlight_present present;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	spin_lock_init(&dcp->backlight.lock);
+	state = &dcp->backlight.state;
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(state, 500, true, 120, false, 0), 0);
+	state->controlled = true;
+
+	/* First resend succeeds and arms dirty. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+
+	/* Prepare puts the present in flight; complete clears dirty and in_flight. */
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_TRUE(test, state->in_flight);
+	/* Throttled while within the same cycle's resend interval, even in flight. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+
+	/* Second notification in the same cycle inside HZ is rate limited (0, not -EBUSY). */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, state->dirty);
+
+	/* Genuine power-off resets the resend budget for the next cycle. */
+	dcp_backlight_reset_resend(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+
+	/* Repeated notification in the new cycle stays rate limited. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+
+	/* After another reset, an in-flight present reports -EBUSY without consuming budget. */
+	dcp_backlight_reset_resend(dcp);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(state, 140, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.resent);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
+	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
 	{}
 };
 

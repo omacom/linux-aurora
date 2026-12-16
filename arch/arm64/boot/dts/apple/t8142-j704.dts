@@ -348,13 +348,38 @@
 	status = "okay";
 };
 
-#include "t8142-j704-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0_piodma = &disp0_piodma;
+	};
+};
+
+&panel {
+	compatible = "apple,panel-j704", "apple,panel-mini-led", "apple,panel";
+	width-mm = <302>;
+	height-mm = <196>;
+	adj-height-mm = <189>;
+	apple,max-brightness = <600>;
+};
+
+&disp0_dart {
+	status = "disabled";
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j704-peripherals.dtsi"
 #include "t8142-j704-usb.dtsi"
-#include "t8142-j704-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
-#include "t8142-j704-nvme.dtsi"
+#include "t8142-nvme.dtsi"
+
+/* J704 ANS firmware ends the nvme register block at 0x10000 (ADT ans reg[9]). */
+&nvme {
+	reg = <0x4 0xc5cc0000 0x0 0x10000>,
+	      <0x4 0x81600000 0x0 0x4000>,
+	      <0x4 0x85cc0000 0x0 0x60000>;
+};
 #include "t8142-j704-pcie.dtsi"
 #include "t8142-j704-power.dtsi"
 #include "t8142-j704-hwmon.dtsi"

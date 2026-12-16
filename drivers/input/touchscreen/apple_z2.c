@@ -474,6 +474,7 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (error)
 		return error;
 
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

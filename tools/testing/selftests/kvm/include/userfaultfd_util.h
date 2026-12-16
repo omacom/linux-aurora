@@ -32,6 +32,8 @@ struct uffd_desc {
 	struct uffd_reader_args *reader_args;
 };
 
+bool uffd_is_supported(void);
+
 struct uffd_desc *uffd_setup_demand_paging(int uffd_mode, useconds_t delay,
 					   void *hva, u64 len,
 					   u64 num_readers,

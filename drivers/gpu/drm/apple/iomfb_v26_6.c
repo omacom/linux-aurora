@@ -1534,10 +1534,12 @@ static void dcp_v26_backlight_register(struct work_struct *work)
 	if (!v26->bl_detached && !v26->bl_dev) {
 		bd = backlight_device_register("apple-panel-bl", v26->dev, v26,
 					       &dcp_v26_backlight_ops, &props);
-		if (IS_ERR(bd))
+		if (IS_ERR(bd)) {
 			dev_err(v26->dev, "no panel backlight device: %pe\n", bd);
-		else
+		} else {
+			device_enable_async_suspend(&bd->dev);
 			WRITE_ONCE(v26->bl_dev, bd);
+		}
 	}
 	mutex_unlock(&v26->bl_lock);
 }

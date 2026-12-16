@@ -28,6 +28,9 @@ stable tag; `stable` is what distributions ship by default.
 For kernel release `<krel>` (also in the `kernel.release` asset):
 
 - `Image-<krel>.gz`: the arm64 kernel image
+- `zboot-<krel>.efi` is the unsigned EFI wrapper for the same kernel when built
+  with EFI zboot and Zstandard. A UKI builder can use it as the kernel input
+  and sign the complete UKI. The normal boot path still uses the existing image.
 - `modules-<krel>.tar.zst`: the `lib/modules/<krel>` tree, modules signed
 - `dtbs-<krel>.tar.zst`: all device trees built by the configuration
 - `config-<krel>`, `System.map-<krel>`

@@ -154,7 +154,7 @@ mod mmu {
     #[derive(Clone)]
     pub struct Vm { id: u64, closed: std::sync::Arc<AtomicBool>, status: Option<Arc<vm::VmStatus>> }
     impl Vm {
-        pub fn with_tracked_status(mut self) -> Result<Self> {
+        pub fn with_status(mut self) -> Result<Self> {
             self.status = Some(Arc::new(vm::VmStatus::default(), 0)?);
             Ok(self)
         }

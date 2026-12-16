@@ -440,6 +440,7 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 
 	/* Initialize a new device of our class in our clock structure. */
 	device_initialize(&ptp->dev);
+	device_enable_async_suspend(&ptp->dev);
 	ptp->dev.devt = ptp->devid;
 	ptp->dev.class = &ptp_class;
 	ptp->dev.parent = parent;

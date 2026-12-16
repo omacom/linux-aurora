@@ -309,7 +309,7 @@ static void cp_rearm(struct cp_panel *panel)
 	if (ret && ret != -ENODEV)
 		pr_warn("indicator re-arm failed: %d\n", ret);
 	/* A present that already confirmed it queued the watch to run now. */
-	queue_delayed_work(system_wq, &panel->watch, cp_timeout);
+	queue_delayed_work(system_dfl_wq, &panel->watch, cp_timeout);
 }
 
 /*
@@ -346,6 +346,7 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 		revoked = panel->sm.active;
 		panel->sm.active = 0;
 		panel->sm.uncovered = 0;
+		panel->sm.continued = 0;
 		if (!cp_sm_want(&panel->sm))
 			panel->sm.state = CP_SM_OFF;
 	}
@@ -499,7 +500,7 @@ static void cp_watch(struct work_struct *work)
 		return;
 	}
 	if (time_before(jiffies, panel->deadline)) {
-		mod_delayed_work(system_wq, &panel->watch, panel->deadline - jiffies);
+		mod_delayed_work(system_dfl_wq, &panel->watch, panel->deadline - jiffies);
 		return;
 	}
 	panel->rearming = false;
@@ -516,7 +517,7 @@ static void cp_watch(struct work_struct *work)
 
 static void cp_queue_event(struct cp_panel *panel)
 {
-	queue_work(system_wq, &panel->event);
+	queue_work(system_dfl_wq, &panel->event);
 }
 
 /*
@@ -610,7 +611,7 @@ void capture_privacy_presented(struct capture_privacy_provider *p, u64 gen)
 		if (woke) {
 			wake_up_all(&panel->wq);
 			/* A re-arm is done: let the watch report the cover now. */
-			mod_delayed_work(system_wq, &panel->watch, 0);
+			mod_delayed_work(system_dfl_wq, &panel->watch, 0);
 		}
 	}
 	spin_unlock_irqrestore(&cp_prov_lock, flags);
@@ -1031,6 +1032,33 @@ static const struct kernel_param_ops cp_style_ops = {
 module_param_cb(style, &cp_style_ops, &cp_style, 0644);
 MODULE_PARM_DESC(style, "auto (per display), outline or dot; switchable at any time");
 
+static int cp_parse_position(const char *val, int *dxp, int *dyp)
+{
+	const char *comma;
+	char xbuf[16];
+	size_t xlen;
+	int dx, dy;
+
+	if (!val)
+		return -EINVAL;
+	comma = strchr(val, ',');
+	if (!comma)
+		return -EINVAL;
+	xlen = comma - val;
+	if (!xlen || xlen >= sizeof(xbuf) || val[xlen - 1] == '\n')
+		return -EINVAL;
+	memcpy(xbuf, val, xlen);
+	xbuf[xlen] = '\0';
+	if (kstrtoint(xbuf, 10, &dx) || kstrtoint(comma + 1, 10, &dy))
+		return -EINVAL;
+	if (dx < -CP_POSITION_MAX_PT || dx > CP_POSITION_MAX_PT ||
+	    dy < -CP_POSITION_MAX_PT || dy > CP_POSITION_MAX_PT)
+		return -EINVAL;
+	*dxp = dx;
+	*dyp = dy;
+	return 0;
+}
+
 /*
  * The desktop's hint for where the dot goes: "<dx>,<dy>" in points from the
  * display's default place. Root sets it once (a distro per desktop) at boot
@@ -1042,8 +1070,7 @@ static int cp_position_set(const char *val, const struct kernel_param *kp)
 	struct cp_panel *panel;
 	int dx, dy, ret, err;
 
-	if (sscanf(val, "%d,%d", &dx, &dy) != 2 ||
-	    abs(dx) > CP_POSITION_MAX_PT || abs(dy) > CP_POSITION_MAX_PT)
+	if (cp_parse_position(val, &dx, &dy))
 		return -EINVAL;
 	if (system_state == SYSTEM_BOOTING) {
 		cp_dx_pt = dx;

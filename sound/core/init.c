@@ -133,6 +133,7 @@ int snd_device_alloc(struct device **dev_p, struct snd_card *card)
 	if (!dev)
 		return -ENOMEM;
 	device_initialize(dev);
+	device_enable_async_suspend(dev);
 	if (card)
 		dev->parent = &card->card_dev;
 	dev->class = &sound_class;
@@ -334,6 +335,7 @@ static int snd_card_init(struct snd_card *card, struct device *parent,
 	card->sync_irq = -1;
 
 	device_initialize(&card->card_dev);
+	device_enable_async_suspend(&card->card_dev);
 	card->card_dev.parent = parent;
 	card->card_dev.class = &sound_class;
 	card->card_dev.release = release_card_device;

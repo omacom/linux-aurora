@@ -94,7 +94,7 @@ struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
                    dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
                    struct avd_ctx *ctx; };
 struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
-struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max; bool overflow; };
+struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
 struct avd_dev;
 struct avd_variant { unsigned int quirks, revision, fifo_slots, vp_slots[4], vp_slot_base[4];
  void (*configure_stream)(struct avd_dev *,dma_addr_t,u8,u32); };
@@ -290,7 +290,7 @@ int main(int argc, char **argv)
    char path[4096]; FILE *out;
    ctx.priv=&h264[idx/test_banks];struct avd_h264_ctx *hc=ctx.priv;
    assert(!avd_h264_pick_bank(&ctx,&dst.base.vb));
-   assert(hc->b==&hc->bank[idx%test_banks]);hc->b->active_slice=&slice;
+   assert(hc->b==&hc->bank[idx%test_banks]);run.slice_addr=slice.addr;run.slice_len=slice.size;
    hc->b->submitted=&frame;
    ctx.job_fifo=hc->b->bufs.inst.addr;
    assert(ctx.job_fifo && hc->b->bufs.above_info.addr && hc->b->bufs.ip_above.addr &&
@@ -307,13 +307,14 @@ int main(int argc, char **argv)
    decode.dpb[0].flags=idx%3?V4L2_H264_DPB_ENTRY_FLAG_VALID:0;
    sl.slice_type=idx%3==0?V4L2_H264_SLICE_TYPE_I:idx%3==1?V4L2_H264_SLICE_TYPE_P:V4L2_H264_SLICE_TYPE_B;
    ctx.job.segments=calloc(3,sizeof(*ctx.job.segments)); assert(ctx.job.segments); ctx.job.max=3;
-   stream_hdr(&ctx,&run); ctx.job.num=1;sl.first_mb_in_slice=0;slice.addr=0x200800000ULL;
+   stream_hdr(&ctx,&run); ctx.job.num=1;sl.first_mb_in_slice=0;run.slice_addr=0x200800000ULL;
    stream_slice(&ctx,&run);
    size_t continuation=1+ctx.job.segments[0].num+ctx.job.segments[1].num;
-   ctx.job.num=2;sl.first_mb_in_slice=4080;slice.addr+=0x1000;
+   ctx.job.num=2;sl.first_mb_in_slice=4080;run.slice_addr+=0x1000;
    stream_slice(&ctx,&run);
    size_t starts[3]={1,1+ctx.job.segments[0].num,2+ctx.job.segments[0].num+ctx.job.segments[1].num};
    assert(!avd_open_build_program(&ctx));
+   free(ctx.job.segments);ctx.job.segments=NULL;
    u32 fifo=dev.queued ? idx<<4 : 0;
    assert(((u32 *)program.cpu)[0]==(0x2b000200U|fifo));
    assert(((u32 *)program.cpu)[continuation]==(0x2b000000U|fifo));
@@ -679,8 +680,9 @@ int main(void) {
  for(unsigned int b=0;b<2;b++) {
   struct avd_h264_bufs *buf=&hc.bank[b].bufs;
   free(buf->inst.cpu);free(buf->pipe_state.cpu);free(buf->above_info.cpu);free(buf->ip_above.cpu);
-  free(buf->lf_above.cpu);free(buf->lf_above_info.cpu);free(buf->mv_above_info.cpu);free(hc.bank[b].slices);free(programs[b].cpu);
+  free(buf->lf_above.cpu);free(buf->lf_above_info.cpu);free(buf->mv_above_info.cpu);for(size_t s=0;s<hc.bank[b].alloc_slice_num;s++)free(hc.bank[b].slices[s].cpu);free(hc.bank[b].slices);free(programs[b].cpu);
  }
+ free(ctx.job.segments);
  puts("PASS: production H.264 prepare: VALID/inactive count, two-bank HOLD/rejection/final submission, PP retirement ownership");
 }
 '''
@@ -713,7 +715,7 @@ def prepare_regressions(out):
     code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_check_sps_geometry')
     code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_validate_sps_fmt')
     code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_validate_sps')
-    code += RUN_FIXTURE + ix_grid_fixture(ROOT) + function(source, 'avd_h264_sps_image_fmt') + function(source, 'avd_h264_run_frame') + function(source, 'avd_h264_run') + RUN_MAIN
+    code += RUN_FIXTURE + ix_grid_fixture(ROOT) + function((ROOT / 'avd.h').read_text(), 'avd_sps_image_fmt') + function(source, 'avd_h264_sps_image_fmt') + function(source, 'avd_h264_run_frame') + function(source, 'avd_h264_run') + RUN_MAIN
     dest = out / 'prepare.c'
     dest.write_text(code)
     exe = dest.with_suffix('')
@@ -751,7 +753,7 @@ int main(void)
   .base.bufs.dst = &destination.base.vb,
   .base.y_out = 0x20000000, .base.uv_out = 0x20006c00,
   .base.comp_out = 0x20010000, .addresses.mv_color = 0x20020000 };
- hc.nbanks = 2; hc.b = &hc.bank[0]; hc.b->active_slice = &coded;
+ hc.nbanks = 2; hc.b = &hc.bank[0]; SET_CODED_SLICE(hc, run, coded);
  hc.b->bufs.pipe_state.addr=0x10000000;
  hc.b->bufs.above_info.addr=0x10010000;
  hc.b->bufs.ip_above.addr=0x10020000;
@@ -870,21 +872,31 @@ int main(void)
 '''
 
 def conformance(out):
+    baseline = None
     if os.environ.get('AVD_H264_BASELINE_ROOT'):
         baseline = Path(os.environ['AVD_H264_BASELINE_ROOT']).resolve()
     else:
-        baseline = out / 'baseline'
-        baseline.mkdir(exist_ok=True)
-        ref = os.environ.get('AVD_H264_BASELINE_REF', '757fc07a6930ee12b04fe034138dc9880dc4ff3f')
-        for name in ('avd-h264.c', 'avd-inst.h'):
-            data = subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                            f'{ref}:drivers/media/platform/apple/avd/{name}'])
-            (baseline / name).write_bytes(data)
-    (out / 'baseline-inputs.sha256').write_text(''.join(
-        hashlib.sha256((baseline / name).read_bytes()).hexdigest() + '  ' + name + '\n'
-        for name in ('avd-h264.c', 'avd-inst.h')))
+        explicit_ref = os.environ.get('AVD_H264_BASELINE_REF')
+        ref = explicit_ref or '757fc07a6930ee12b04fe034138dc9880dc4ff3f'
+        probe = subprocess.run(
+            ['git', '-C', str(ROOT), 'cat-file', '-e',
+             f'{ref}:drivers/media/platform/apple/avd/avd-h264.c'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if explicit_ref or probe.returncode == 0:
+            baseline = out / 'baseline'
+            baseline.mkdir(exist_ok=True)
+            for name in ('avd-h264.c', 'avd-inst.h'):
+                data = subprocess.check_output(
+                    ['git', '-C', str(ROOT), 'show',
+                     f'{ref}:drivers/media/platform/apple/avd/{name}'])
+                (baseline / name).write_bytes(data)
+    if baseline is not None:
+        (out / 'baseline-inputs.sha256').write_text(''.join(
+            hashlib.sha256((baseline / name).read_bytes()).hexdigest() + '  ' + name + '\n'
+            for name in ('avd-h264.c', 'avd-inst.h')))
+    targets = (('before', baseline), ('after', ROOT)) if baseline is not None else (('after', ROOT),)
     programs = {}
-    for label, root in (('before', baseline), ('after', ROOT)):
+    for label, root in targets:
         source = (root / 'avd-h264.c').read_text()
         h264 = source.split('static int avd_h264_alloc_bufs(')[0]
         h264 = re.sub(r'^#include.*\n', '', h264, flags=re.M)
@@ -897,6 +909,12 @@ def conformance(out):
             checks += '#define VALIDATE_SLICE avd_h264_validate_slice\n'
         else:
             checks += '#define VALIDATE_SLICE(ctx, sl) 0\n'
+        if 'active_slice' in source:
+            checks += '#define SET_CODED_SLICE(hc, run, coded) ((hc).b->active_slice = &(coded))\n'
+        else:
+            checks += ('#define SET_CODED_SLICE(hc, run, coded) '
+                       'do { (run).slice_addr = (coded).addr; '
+                       '(run).slice_len = (coded).size; } while (0)\n')
         dest = out / ('conformance-' + label + '.c')
         dest.write_text(h264_prelude() + helpers + inst + h264 + checks + CONFORMANCE_MAIN)
         exe = dest.with_suffix('')
@@ -906,6 +924,23 @@ def conformance(out):
         data = subprocess.check_output([str(exe)], text=True)
         programs[label] = dict(line.split(' ', 1) for line in data.splitlines())
         (out / (label + '.json')).write_text(json.dumps(programs[label], indent=2) + '\n')
+    if 'before' not in programs:
+        normalized = checked = 0
+        for key, program in programs['after'].items():
+            if key.startswith('guard/type/'):
+                assert program == ('0' if int(key.rsplit('/', 1)[1]) < 3 else '-22'), key
+            elif key.startswith('guard/groups/'):
+                assert program == ('0' if key.endswith('/0') else '-22'), key
+            elif key.startswith('empty-intra/'):
+                _, revision, mode, mb = key.split('/')
+                idr = f'0/{revision}/2/{mode}/{mb}'
+                assert program == programs['after'][idr], key
+                normalized += 1
+            else:
+                assert program, key
+                checked += 1
+        print(f'PASS: {checked} programs emitted; {normalized} empty-DPB non-IDR I programs equal IDR; all 65536 DPB maps; syntax guards (legacy baseline ref unavailable in shallow checkout)', flush=True)
+        return
     # The baseline set the temporal-direct bit (15) of the slice reference
     # header word for every slice; it belongs to B slices only. Clear it in
     # the baseline I/P programs so the checks below compare everything else.

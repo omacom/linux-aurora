@@ -164,7 +164,7 @@
 			opp-hz = /bits/ 64 <4692000000>;
 			opp-level = <20>;
 		};
-		opp-4788000000 {
+		pm_opp_4788000000: opp-4788000000 {
 			opp-hz = /bits/ 64 <4788000000>;
 			opp-level = <21>;
 		};
@@ -631,4 +631,15 @@
 	apple,battery-record = <0x49467462 1 0x62 4>;
 	apple,power-budget-record = <0x32504352 1 0xbe 1>;
 	status = "okay";
+};
+
+/*
+ * J873g's fANE0/fANE1 clocks ride the P-core shared clock (policy0 over
+ * /cpus/cpu-map/cluster1, the two t8152-p cores). Pointing the CLPC ANE
+ * floor at that cluster's top OPP holds the shared clock while ANE work
+ * is in flight; other T8152 boards bind the ANE clocks differently and
+ * opt in through their own DT.
+ */
+&clpc {
+	apple,ane-cpu-opp = <&pm_opp_4788000000>;
 };

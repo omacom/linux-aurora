@@ -286,10 +286,22 @@ static bool kvm_hyp_handle_timer(struct kvm_vcpu *vcpu, u64 *exit_code)
 		val = compute_emulated_cntx_ctl_el0(vcpu, CNTP_CTL_EL0);
 		break;
 	case SYS_CNTP_CTL_EL0:
-		if (vcpu_el2_e2h_is_set(vcpu))
-			val = read_sysreg_el0(SYS_CNTP_CTL);
-		else
+		if (vcpu_el2_e2h_is_set(vcpu)) {
+			unsigned long ctl = read_sysreg_el0(SYS_CNTP_CTL);
+
+			if (!has_cntpoff()) {
+				struct arch_timer_context *ctxt = vcpu_hptimer(vcpu);
+				u64 cval = read_sysreg_el0(SYS_CNTP_CVAL) -
+					   timer_get_offset(ctxt);
+				u64 cnt = compute_counter_value(ctxt);
+
+				__assign_bit(__ffs(ARCH_TIMER_CTRL_IT_STAT),
+					     &ctl, cval <= cnt);
+			}
+			val = ctl;
+		} else {
 			val = compute_emulated_cntx_ctl_el0(vcpu, CNTP_CTL_EL0);
+		}
 		break;
 	case SYS_CNTP_CVAL_EL02:
 		val = __vcpu_sys_reg(vcpu, CNTP_CVAL_EL0);

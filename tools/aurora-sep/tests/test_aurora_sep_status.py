@@ -28,7 +28,7 @@ HEALTHY = {
     "matching": "unverified", "os_identity": "explicit", "hwrng": "registered",
     "xarm_failures": "0", "unhandled_messages": "0", "sleep": "awake",
     "sleeps": "3", "stac": "online", "stac_onlines": "4", "pnon": "read",
-    "xars": "ready", "sse": "idle", "sse_events": "0", "hibe": "idle", "skdl": "idle",
+    "xars": "ready", "hdcp": "ready", "sse": "idle", "sse_events": "0", "hibe": "idle", "skdl": "idle",
 }
 
 
@@ -165,6 +165,28 @@ class StatusTest(unittest.TestCase):
         self.assertNotIn("xars", v)
         row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
         self.assertIn("xars", row["detail"])
+
+    def test_the_hdcp_service_is_reported(self):
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "PASS"))
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("hdcp=", row["value"])
+        self.assertEqual(row["detail"], "")
+        self.set("hdcp", "quarantined")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "WARN"))
+        self.set("hdcp", "absent")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "INFO"))
+        self.set("hdcp", "pending")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["hdcp"]), (0, "INFO"))
+        # A kernel without the diagnostic lists hdcp as unserved.
+        self.set("hdcp", None)
+        rc, report, v = self.run_status()
+        self.assertNotIn("hdcp", v)
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("hdcp", row["detail"])
 
     def test_the_endpoints_checked_at_boot_are_reported(self):
         rc, report, v = self.run_status()

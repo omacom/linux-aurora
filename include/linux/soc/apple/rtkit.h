@@ -253,6 +253,15 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk);
 int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
 
 /*
+ * Cold restart of a co-processor whose RTKit shared buffers must remain mapped
+ * in place (e.g. cold hibernation restore while UAT tables are restored after
+ * starting the CPU). Like apple_rtkit_reinit_retaining_buffers(), but also
+ * expects the freshly booted firmware to re-request its host-allocated
+ * crashlog buffer on the restarted crashlog endpoint once before IOP_PWR_ON.
+ */
+int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk);
+
+/*
  * A co-processor idled with its context and buffers kept, whose power was then
  * cut: apple_rtkit_reinit() without freeing anything. Call it with the CPU
  * stopped; then start the CPU, apple_rtkit_wake_defer_ap(),

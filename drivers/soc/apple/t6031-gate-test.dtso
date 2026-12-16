@@ -68,6 +68,29 @@
 						power-domains = <&ps_disp_sys>;
 						apple,inherited-on;
 					};
+
+					ps_dispext0_sys: power-controller@300 {
+						compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x300 4>;
+						#power-domain-cells = <0>;
+						label = "dispext0_sys";
+					};
+
+					ps_dispext0_cpu: power-controller@318 {
+						compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x318 4>;
+						#power-domain-cells = <0>;
+						label = "dispext0_cpu";
+						power-domains = <&ps_dispext0_sys>;
+					};
+
+					ps_dispext0_fe: power-controller@310 {
+						compatible = "apple,t6031-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+						reg = <0x310 4>;
+						#power-domain-cells = <0>;
+						label = "dispext0_fe";
+						power-domains = <&ps_dispext0_cpu>;
+					};
 				};
 
 				power-management@292800000 {
@@ -150,7 +173,7 @@
 						apple,always-on;
 					};
 
-					report@11 {
+					pmp_report_dispext0: report@11 {
 						compatible = "apple,t6031-pmp-v2-report-entry",
 							     "apple,t6000-pmp-v2-report-entry";
 						reg = <0x11>;
@@ -218,6 +241,40 @@
 					iommus = <&disp0_dart 0>;
 					status = "disabled";
 					apple,t6031-handoff = <1>;
+				};
+
+				dcpext0_mbox: mailbox@38ac08000 {
+					compatible = "apple,t6031-asc-mailbox", "apple,asc-mailbox-v4";
+					reg = <0x3 0x8ac08000 0x0 0x4000>;
+					interrupt-parent = <&test_aic>;
+					interrupts = <0 0 1049 4>, <0 0 1050 4>, <0 0 1051 4>, <0 0 1052 4>;
+					interrupt-names = "send-empty", "send-not-empty",
+							  "recv-empty", "recv-not-empty";
+					power-domains = <&ps_dispext0_cpu>;
+					#mbox-cells = <0>;
+					status = "disabled";
+				};
+
+				dcpext0_dart: iommu@38930c000 {
+					compatible = "apple,t6031-dart", "apple,t8110-dart";
+					reg = <0x3 0x8930c000 0x0 0x4000>;
+					interrupt-parent = <&test_aic>;
+					interrupts = <0 0 1028 4>;
+					#iommu-cells = <1>;
+					power-domains = <&ps_dispext0_cpu>;
+					status = "disabled";
+				};
+
+				dcpext0: dcpext@38ac00000 {
+					compatible = "apple,t6034-dcpext", "apple,t6030-dcpext", "apple,dcpext";
+					mboxes = <&dcpext0_mbox>;
+					mbox-names = "mbox";
+					iommus = <&dcpext0_dart 5>;
+					reg-names = "coproc";
+					reg = <0x3 0x8ac00000 0x0 0x4000>;
+					power-domains = <&ps_dispext0_fe>;
+					apple,pmp-report = <&pmp_report_dispext0>;
+					status = "disabled";
 				};
 			};
 		};

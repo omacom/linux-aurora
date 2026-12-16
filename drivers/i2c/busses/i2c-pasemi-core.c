@@ -238,7 +238,7 @@ static int pasemi_smb_waitready(struct pasemi_smbus *smbus)
 		reg_write(smbus, REG_IMASK, 0);
 		status = reg_read(smbus, REG_SMSTA);
 
-		if (!time_left) {
+		if (!time_left && !(status & (SMSTA_XEN | SMSTA_MTN))) {
 			dev_err(smbus->dev, "Timeout, status 0x%08x\n", status);
 			return -ETIME;
 		}

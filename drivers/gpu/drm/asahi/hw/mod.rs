@@ -16,7 +16,7 @@ pub(crate) mod t602x;
 pub(crate) mod t6040;
 pub(crate) mod t6041;
 mod t6041_25g83;
-mod t604x;
+pub(crate) mod t604x;
 pub(crate) mod t8103;
 pub(crate) mod t8112;
 pub(crate) mod t8140;
@@ -132,6 +132,10 @@ pub(crate) enum RegisterBaseV27_2 {
     Sgx(u64),
 }
 
+/// Die-to-die MMIO physical address stride on dual-die SoCs (T6002, T6022).
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+pub(crate) const DIE_STRIDE_V27_2: u64 = 0x20_0000_0000;
+
 /// One record of the firmware 27.2 register table: 60 slots, each naming one window.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 #[derive(Debug, Copy, Clone)]
@@ -144,6 +148,9 @@ pub(crate) struct RegisterV27_2 {
     /// Where the window is mapped for the firmware: `None` leaves the record without a
     /// mapping, `Some(0)` takes the next free MMIO VA, `Some(offset)` a fixed MMIO VA offset.
     pub(crate) install: Option<u64>,
+    /// Nonzero on dual-die windows mapped contiguously in firmware VA across die 0 (`base`) and
+    /// die 1 (`base + die_stride`), each of length `size` (`total_size = 2 * size`).
+    pub(crate) die_stride: u64,
 }
 
 /// What starting the GPU with firmware 27.2 needs to know of the SoC.

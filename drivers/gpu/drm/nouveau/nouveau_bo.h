@@ -19,6 +19,7 @@ struct nouveau_bo {
 	bool force_coherent;
 	struct ttm_bo_kmap_obj kmap;
 	struct list_head head;
+	struct list_head import_entry;
 	struct list_head io_reserve_lru;
 
 	/* protected by ttm_bo_reserve() */

@@ -141,6 +141,30 @@ mod feature_tests {
         assert!(gate.needs_slow_enter());
         assert!(matches!(Gate::enter(&gate, || Ok(())), Err(ENOENT)));
     }
+
+    #[test]
+    fn metadata_entry_succeeds_while_lease_held_after_note_evicted() {
+        let gate = Gate::new().unwrap();
+        let active = Gate::enter(&gate, || Ok(())).unwrap();
+
+        gate.note_evicted();
+        assert!(gate.needs_slow_enter());
+
+        // Kernel arena mappings may run while a job already holds a residency lease;
+        // metadata entry must proceed without waiting for users == 0 or restoring.
+        let meta = Gate::enter_metadata(&gate).unwrap();
+        assert!(Gate::try_reclaim(&gate).is_none());
+        drop(meta);
+        drop(active);
+
+        let mut restored = 0usize;
+        let _lease = Gate::enter(&gate, || {
+            restored += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, 1);
+    }
 }
 
 fn now_ns() -> u64 {

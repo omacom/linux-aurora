@@ -14,6 +14,7 @@
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
+#include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/ioport.h>
 #include <linux/list.h>
@@ -338,6 +339,8 @@ struct dcp_s2r_layout {
 	u32 disp_streams;
 	/* "pmc-dcp" counts the powered DCPs: T8132 and T8140 only */
 	bool pmc_dcp;
+	/* Firmware 27 power chain from leaf to root: FE, CPU, SYS on T6031. */
+	bool fe_first;
 	/*
 	 * From the device tree (dcp_s2r_layout_from_dt()): only the @*_mask bits of a
 	 * retention word are written, @*_off while off and the value read at probe back on.
@@ -466,8 +469,7 @@ struct apple_dcp_hw_data {
 	/*
 	 * One info line per connection of an external display with its link, sink and mode,
 	 * see dcp_link_report(). With it come a search of every firmware log line and the
-	 * EDID's CRC at get_modes; without it none of the three is done. Cleared at probe on
-	 * every board but the one it has run on (dcp.c, dcp_j714s_ext()).
+	 * EDID's CRC at get_modes; without it none of the three is done.
 	 */
 	bool link_report;
 	/*
@@ -521,10 +523,26 @@ struct apple_dcp_hw_data {
 	 * dcp_v27_early_suspend(). Needs @s2r_layout.
 	 */
 	bool v27_early_stop;
+	/*
+	 * 13.5 firmware S2R stop/restart retains RTKit context and saves/restores
+	 * T8020 DART state across DISP_CPU power-off (dcp_s2r_13_5_t8103_*).
+	 */
+	bool s2r_13_5_retaining_context;
+	/*
+	 * 13.5 firmware supports cold hibernation restart: reuses IOMFB shmem,
+	 * re-enables mailbox RX before RTKit wake, and recommits display/backlight.
+	 */
+	bool hib_restart_13_5;
 	/* Required with @s2r */
 	const struct dcp_s2r_layout *s2r_layout;
-	/* @s2r with derived power words: firmware 27.0 only, off with appledrm.s2r_untested=0 */
-	bool s2r_untested;
+	/* Internal @s2r stop requires firmware 27.0. */
+	bool s2r_v27_only;
+	/*
+	 * If set, firmware 27 may use the static layout for @s2r or @s2r_ext only if
+	 * an available sleep-controller node matching this compatible carries
+	 * apple,sleep-tested (matching sleep.c's per-board gate for .untested SoCs).
+	 */
+	const char *s2r_sleep_tested_compat;
 	/*
 	 * @s2r without a secure mailbox: the SoC's ADT has no dcp-exclave-mailbox (T8142, on
 	 * firmware 27.0 and 27.2.1), so there is no secure port to idle before the IOP.
@@ -595,8 +613,9 @@ struct apple_dcp_hw_data {
 	 */
 	bool v27_idle_cache;
 	/*
-	 * Qualified for DRM_FORMAT_MOD_APPLE_INTERCHANGE scanout on
-	 * DCP_FIRMWARE_H17P profiles. Other H17P targets stay linear-only
+	 * Qualified for single-surface DRM_FORMAT_MOD_APPLE_INTERCHANGE
+	 * scanout on DCP_FIRMWARE_H17P profiles; see
+	 * dcp_supports_interchange(). Other H17P targets stay linear-only
 	 * until qualified on hardware.
 	 */
 	bool supports_interchange;
@@ -2215,6 +2234,7 @@ int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -2224,7 +2244,6 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
-int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,
@@ -2458,6 +2477,26 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 	       dcp->hw.surface_element_geometry;
+}
+
+/*
+ * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
+ * scanout planes. Non-H17P profiles support Interchange across multi-surface
+ * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
+ * (DCP_FIRMWARE_H17P), submitting any second swap surface (such as the
+ * reserved capture indicator slot) over an Interchange primary surface
+ * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
+ * blanks most of the panel. Restrict H17P Interchange to single-surface
+ * pipelines that opt in via hw.supports_interchange.
+ */
+static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
+		return true;
+	if (dcp->camera_ind.has_surf ||
+	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
+		return false;
+	return dcp->hw.supports_interchange;
 }
 
 /*

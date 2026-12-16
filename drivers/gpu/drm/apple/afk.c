@@ -2215,9 +2215,18 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (!ops)
 		ops = ep->unmatched_ops;
 	if (!ops) {
-		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: unable to match service %s on channel %d\n",
-			ep->endpoint, service_name, channel);
+		if (!strcmp(service_name, "test-service") ||
+		    !strcmp(service_name, "aop-test") ||
+		    !strcmp(service_name, "dcpexpert-service") ||
+		    !strcmp(service_name, "md-manager") ||
+		    !strcmp(service_name, "AppleDCPDPTXController"))
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: ignoring unmatched service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
+		else
+			dev_err(ep->dcp->dev,
+				"AFK[ep:%02x]: unable to match service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
 		goto free;
 	}
 
@@ -2327,7 +2336,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (ops->init)
 		ops->init(service, epic_name, epic_class, epic_unit);
 	wake_up_all(&ep->service_wq);
-	dev_info(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
+	dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
 		 ep->endpoint, service_name, channel);
 
 	afk_populate_service_debugfs(service);

@@ -1746,6 +1746,7 @@ __power_supply_register(struct device *parent,
 	dev = &psy->dev;
 
 	device_initialize(dev);
+	device_enable_async_suspend(dev);
 
 	dev->class = &power_supply_class;
 	dev->type = &power_supply_dev_type;

@@ -342,6 +342,13 @@ impl AscControl<'_> {
             .relaxed()
             .update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
     }
+
+    pub(crate) fn stop_cpu(&self) {
+        self.mmio
+            .as_view()
+            .relaxed()
+            .update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<0>());
+    }
 }
 
 /// Device resources for this GPU instance.
@@ -385,6 +392,13 @@ impl Resources<'_> {
         self.sgx_read32::<ID_UNK18>()
     }
 
+    /// ID register +0x1c: G13 per-die engine multipliers in nibbles 0/1/2 (see
+    /// `g14_v27_2_abi::g13_kick_masks`).
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn id_clusters(&self) -> u32 {
+        self.sgx_read32::<ID_CLUSTERS>()
+    }
+
     /// Initialize the MMIO registers for the GPU.
     pub(crate) fn init_mmio(&self) -> Result {
         // Nothing to do for now...
@@ -403,7 +417,7 @@ impl Resources<'_> {
         let id_unk18 = self.sgx_read32::<ID_UNK18>();
         let id_clusters = self.sgx_read32::<ID_CLUSTERS>();
 
-        dev_info!(
+        dev_dbg!(
             self.dev.as_ref(),
             "GPU ID registers: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}\n",
             id_version,
@@ -442,7 +456,7 @@ impl Resources<'_> {
         let mut core_masks_packed = KVec::new();
         core_masks_packed.extend_from_slice(&core_mask_regs, GFP_KERNEL)?;
 
-        dev_info!(self.dev.as_ref(), "Core masks: {:#x?}\n", core_masks_packed);
+        dev_dbg!(self.dev.as_ref(), "Core masks: {:#x?}\n", core_masks_packed);
 
         let num_cores = id_counts_1 & 0xff;
 
@@ -886,7 +900,7 @@ impl G17Resources {
         let id_unk18 = self.sgx_read32::<ID_UNK18>();
         let id_clusters = self.sgx_read32::<ID_CLUSTERS>();
 
-        dev_info!(
+        dev_dbg!(
             self.dev.as_ref(),
             "GPU ID registers: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}\n",
             id_version,
@@ -906,7 +920,7 @@ impl G17Resources {
             self.sgx_read32::<{ CORE_MASKS_G14X + 4 }>(),
             self.sgx_read32::<{ CORE_MASKS_G14X + 8 }>(),
         ];
-        dev_info!(self.dev.as_ref(), "Core masks: {:#x?}\n", core_mask_regs);
+        dev_dbg!(self.dev.as_ref(), "Core masks: {:#x?}\n", core_mask_regs);
 
         let num_dies = (id_counts_1 >> 16) & 0xf;
         let num_clusters = ((id_counts_1 >> 8) & 0xff) * num_dies;

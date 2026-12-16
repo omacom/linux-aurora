@@ -721,6 +721,7 @@ static int dcuart_probe(struct platform_device *pdev)
 	if (ret)
 		goto cleanup;
 
+	device_enable_async_suspend(&pdev->dev);
 	return 0;
 cleanup:
 	mutex_lock(&dcuart_ports_lock);

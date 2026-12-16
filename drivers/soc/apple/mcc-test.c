@@ -17,6 +17,7 @@ struct apple_mcc_test {
 	unsigned int t8132_disable_calls;
 	unsigned int t8132_enable_calls;
 	int t8132_disable_ret;
+	int restored_cold;
 };
 
 static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
@@ -36,6 +37,16 @@ static int apple_mcc_test_enable_t8132(struct apple_mcc *mcc)
 	ctx->t8132_enable_calls++;
 	return 0;
 }
+
+#ifdef CONFIG_HIBERNATION
+static int apple_mcc_test_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	return ctx->restored_cold;
+}
+#endif
 
 static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
 {
@@ -456,6 +467,85 @@ static void apple_mcc_test_t6031_planes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_enable_t8132(mcc), -EBUSY);
 }
 
+static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
+{
+#ifdef CONFIG_HIBERNATION
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-hib-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->retained = apple_mcc_t8132_hw.retained;
+	mcc->enabled = true;
+	mcc->nr_planes = 2;
+	mcc->nr_dcs_ctl = 4;
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	/* Channel 2 already had BIT(12) set at boot. */
+	ctx->dcs_ctl_val[2] = 0x07071100U;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_restored_cold,
+				   apple_mcc_test_restored_cold);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+	kunit_activate_static_stub(test, apple_mcc_enable_t8132,
+				   apple_mcc_test_enable_t8132);
+
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_ASSERT_TRUE(test, mcc->dcs_pg_active);
+
+	/* Warm (non-cold) restore leaves hardware untouched. */
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	ctx->restored_cold = 0;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+
+	/* Cold restore re-enables SLC and re-applies DCS dynamic power gating. */
+	ctx->restored_cold = 1;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 4; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+
+	/* Cold restore still re-applies DCS power gating even if SLC stayed off. */
+	mcc->enabled = false;
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	for (ch = 0; ch < 4; ch++)
+		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
+
+	/* Original boot DCS_CTL bits were not overwritten across restore. */
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[1], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[3], 0x07070100U);
+
+	/* Cold restore does not re-enable DCS power gating when inactive. */
+	ctx->dcs_ctl_val[0] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+#endif
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
@@ -463,6 +553,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
 	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
+	KUNIT_CASE(apple_mcc_test_t8132_hibernation_restore),
 	KUNIT_CASE(apple_mcc_test_t6030_planes),
 	KUNIT_CASE(apple_mcc_test_t6031_planes),
 	{}

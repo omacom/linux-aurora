@@ -348,6 +348,13 @@ static void msleep(unsigned int n)
 {
 	jiffies += n ? n : 1;
 }
+
+/* The bind poll sleeps 5-10 ms a turn; advance simulated time the same way. */
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	(void)max;
+	msleep(min / 1000);
+}
 static void init_completion(struct completion *c)
 {
 	c->done = false;
@@ -478,10 +485,6 @@ static bool of_device_is_available(const struct device_node *n)
 static bool of_device_is_compatible(const struct device_node *n, const char *s)
 {
 	return n && n->compatible && !strcmp(n->compatible, s);
-}
-static bool of_machine_is_compatible(const char *s)
-{
-	return !strcmp(s, "apple,t6030");
 }
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {

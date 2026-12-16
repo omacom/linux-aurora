@@ -5,6 +5,9 @@
  */
 
 #include <kunit/test.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-core.h>
 
 #include "avd.h"
 
@@ -471,6 +474,158 @@ static void avd_hevc_tile_slices_test(struct kunit *test)
 			c->ret);
 }
 
+static void *avd_hevc_test_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops avd_hevc_test_mem_ops = {
+	.cookie = avd_hevc_test_cookie,
+};
+
+static void avd_hevc_test_expect_request_completed(struct kunit *test,
+						   struct avd_ctx *ctx,
+						   struct media_request *req,
+						   int expected_ret)
+{
+	struct media_request_object *obj, *tmp;
+	unsigned int completed = 0;
+
+	KUNIT_EXPECT_EQ(test, avd_hevc_fmt_ops.run(ctx), expected_ret);
+	KUNIT_EXPECT_EQ(test, req->state, MEDIA_REQUEST_STATE_COMPLETE);
+
+	req->state = MEDIA_REQUEST_STATE_CLEANING;
+	list_for_each_entry_safe(obj, tmp, &req->objects, list) {
+		if (obj->completed)
+			completed++;
+		media_request_object_unbind(obj);
+		media_request_object_put(obj);
+	}
+	KUNIT_EXPECT_EQ(test, completed, 1U);
+}
+
+/*
+ * Legacy AVD codecs own v4l2_ctrl_request_complete() for every run, including
+ * error exits from preamble setup (such as an undersized FIFO or a missing
+ * required control). Leaving the request uncompleted stalls userspace poll().
+ */
+static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_config slice_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+		.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+		.type = V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS,
+		.dims = { 16 },
+	};
+	static const struct v4l2_ctrl_config ep_cfg = {
+		.id = V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS,
+		.dims = { 16 },
+		.max = 0xffffffff,
+		.step = 1,
+	};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	struct v4l2_m2m_ctx *m2m;
+	struct v4l2_m2m_buffer *src;
+	struct avd_decoded_buffer *dst;
+	struct media_request *req;
+	dma_addr_t src_dma = 0x220000000ULL;
+	dma_addr_t dst_dma = 0x230000000ULL;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	m2m = kunit_kzalloc(test, sizeof(*m2m), GFP_KERNEL);
+	src = kunit_kzalloc(test, sizeof(*src), GFP_KERNEL);
+	dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, m2m);
+	KUNIT_ASSERT_NOT_NULL(test, src);
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+
+	ctx->dev = avd;
+	ctx->fh.m2m_ctx = m2m;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+	ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 1920;
+	/* Force avd_run_preamble() to latch setup_err = -EINVAL. */
+	ctx->fifo_size = 0;
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_hevc_test_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_hevc_test_mem_ops;
+
+	req->mdev = &avd->mdev;
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	kref_init(&req->kref);
+	/* Hold an extra ref so media_request_object_complete() does not kfree(req). */
+	kref_get(&req->kref);
+	spin_lock_init(&req->lock);
+	INIT_LIST_HEAD(&req->objects);
+	init_waitqueue_head(&req->poll_wait);
+
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_dma;
+	src->vb.vb2_buf.planes[0].length = 64;
+	src->vb.vb2_buf.planes[0].bytesused = 64;
+	src->vb.vb2_buf.req_obj.req = req;
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_dma;
+	dst->base.vb.vb2_buf.planes[0].length = 1920 * 1088 * 2;
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 2);
+	KUNIT_ASSERT_NOT_NULL(test, v4l2_ctrl_new_custom(&ctx->ctrl_hdl,
+							 &slice_cfg, NULL));
+	KUNIT_ASSERT_NOT_NULL(test, v4l2_ctrl_new_custom(&ctx->ctrl_hdl,
+							 &ep_cfg, NULL));
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+
+	/* Case 1: avd_run_preamble() sets setup_err = -EINVAL (undersized FIFO). */
+	avd_hevc_test_expect_request_completed(test, ctx, req, -EINVAL);
+
+	/*
+	 * Case 2: FIFO fits and slice/entry-point controls exist, but picture
+	 * controls are absent (the preamble refuses them with -ENOMEM).
+	 */
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	req->num_incomplete_objects = 0;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	ctx->fifo_size = 0x1000000;
+	avd_hevc_test_expect_request_completed(test, ctx, req, -ENOMEM);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+
+	/* Case 3: FIFO fits, but required slice/entry-point controls are absent. */
+	req->state = MEDIA_REQUEST_STATE_QUEUED;
+	req->num_incomplete_objects = 0;
+	kref_init(&req->kref);
+	kref_get(&req->kref);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 0);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+
+	avd_hevc_test_expect_request_completed(test, ctx, req, -EINVAL);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+}
+
 static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_hevc_geometry_test, avd_hevc_geometry_gen_params),
 	KUNIT_CASE(avd_hevc_sps_fmt_init_test),
@@ -482,6 +637,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
+	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
 	{}
 };
 

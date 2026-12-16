@@ -109,6 +109,15 @@ nvkm_volt_can_set(struct nvkm_volt *volt)
 	return !!(volt->func->volt_set || volt->func->vid_set);
 }
 
+/* Zero if the controller cannot describe a representable voltage. */
+u32
+nvkm_volt_floor_uv(struct nvkm_volt *volt, u32 limit_uv)
+{
+	if (!volt || !volt->func || !volt->func->floor_uv)
+		return 0;
+	return volt->func->floor_uv(volt, limit_uv);
+}
+
 u32
 nvkm_volt_max_uv(struct nvkm_volt *volt, int temp_c)
 {
@@ -117,6 +126,16 @@ nvkm_volt_max_uv(struct nvkm_volt *volt, int temp_c)
 	if (volt->func && volt->func->max_uv_get)
 		return volt->func->max_uv_get(volt, temp_c);
 	return volt->max_uv;
+}
+
+u32
+nvkm_volt_round_uv(struct nvkm_volt *volt, u32 uv)
+{
+	if (!volt)
+		return uv;
+	if (volt->func && volt->func->round_uv)
+		return volt->func->round_uv(volt, uv);
+	return uv;
 }
 
 int

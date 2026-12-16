@@ -314,6 +314,9 @@ int ane_perf_exit(struct ane_device *ane)
 	struct device_node *report = NULL;
 	int ret;
 
+#if IS_ENABLED(CONFIG_DRM_ACCEL_ANE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(ane_perf_exit, ane);
+#endif
 	if (!p->initialized)
 		return 0;
 	if (p->cpu_boost) {

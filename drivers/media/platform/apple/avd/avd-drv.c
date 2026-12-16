@@ -305,19 +305,28 @@ void avd_frame_put_refs(struct avd_frame *f)
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
 {
-	int ret = 0;
 	struct avd_job *job = &ctx->job;
+	size_t i;
 
 	job->codec = codec;
 	job->num = 0;
 	job->overflow = false;
-	/* A table that was built but never submitted still belongs to us. */
-	kvfree(job->segments);
-	job->segments = kvcalloc(segments, sizeof(*job->segments), GFP_KERNEL);
-	job->max = job->segments ? segments : 0;
-	if (!job->segments)
-		ret = -ENOMEM;
-	return ret;
+	if (!job->segments || segments > job->cap) {
+		struct avd_segment *buf;
+
+		buf = kvmalloc_array(segments, sizeof(*buf), GFP_KERNEL);
+		if (!buf) {
+			job->max = 0;
+			return -ENOMEM;
+		}
+		kvfree(job->segments);
+		job->segments = buf;
+		job->cap = segments;
+	}
+	for (i = 0; i < segments; i++)
+		job->segments[i].num = 0;
+	job->max = segments;
+	return 0;
 }
 
 int avd_submit_job(struct avd_ctx *ctx)
@@ -1165,6 +1174,7 @@ static int avd_probe(struct platform_device *pdev)
 		guard(mutex)(&avd->vdev_lock);
 		avd->ready = true;
 	}
+	device_enable_async_suspend(avd->dev);
 	return 0;
 
 err_disable_runtime_pm:

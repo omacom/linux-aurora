@@ -12,20 +12,35 @@
 #include "t6034.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
 
 / {
 	compatible = "apple,j514m", "apple,t6034", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Max, 14 CPU cores, Nov 2023)";
+
+	aliases {
+		sep = &sep;
+	};
 };
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j514m.bin";
 };
 
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
 &mesa {
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j514m.bin";
+	status = "okay";
 };
 
 &port00 {

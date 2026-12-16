@@ -17,6 +17,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 
 /* 48-bit RTC */
@@ -433,12 +434,14 @@ static irqreturn_t macsmc_rtc_alarm_irq(int irq, void *data)
 	mutex_unlock(&rtc->alarm_lock);
 
 	/*
-	 * The alarm is consumed here, so it can't wake the system again: an alarm that goes
-	 * off while the system is on its way into a sleep, or in a dark wake, has to end it.
-	 * The RTC core's wakeup is a soft one, which a sleep without wakeup_count goes
-	 * through, and that sleep then has nothing left to wake it.
+	 * The alarm is consumed here, so it can't wake the system again. In a dark wake, or
+	 * while the system goes back to sleep after one with user space frozen, it has to end
+	 * that: the RTC core's wakeup is a soft one, which the re-entry goes through, and the
+	 * sleep then has nothing left to wake it. Anywhere else (the resume from the sleep
+	 * the alarm ended, for one) the soft wakeup is what it always was.
 	 */
-	pm_wakeup_hard_event(rtc->dev);
+	if (pm_dark_wake_window())
+		pm_wakeup_hard_event(rtc->dev);
 	rtc_update_irq(rtc->rtc_dev, 1, RTC_AF | RTC_IRQF);
 
 	return IRQ_HANDLED;
@@ -564,7 +567,12 @@ static int macsmc_rtc_probe(struct platform_device *pdev)
 		rtc->rtc_dev->range_max = RTC_TICK_MAX;
 	}
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	if (ret)
+		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id macsmc_rtc_of_table[] = {

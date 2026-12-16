@@ -23,6 +23,12 @@ struct iomfb_raw_property {
 	char key[IOMFB_PROP_KEY_LEN];
 	void *data;
 	u32 size;
+	/*
+	 * External: the mode catalog generation when the transfer that
+	 * published it started. A reconnect does not remove a stored
+	 * property; this tells which attachment it describes.
+	 */
+	u64 generation;
 };
 
 /*
@@ -50,6 +56,8 @@ extern const struct iomfb_property_limits iomfb_panel_limits;
 
 struct iomfb_raw_property *iomfb_property_find(struct iomfb_properties *props,
 					       u32 service, const char *key);
+struct iomfb_scalar_property *iomfb_property_find_scalar(struct iomfb_properties *props,
+							 u32 service, const char *key);
 void iomfb_property_remove(struct iomfb_properties *props, const char *key);
 void iomfb_property_discard_chunk(struct iomfb_properties *props);
 /* D400: @in is IOMFB_PROP_READ_IN_LEN bytes, @out is zeroed IOMFB_PROP_READ_OUT_LEN bytes. */

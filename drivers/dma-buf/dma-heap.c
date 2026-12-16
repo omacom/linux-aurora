@@ -284,6 +284,7 @@ struct dma_heap *dma_heap_add(const struct dma_heap_export_info *exp_info)
 		err_ret = ERR_CAST(dev_ret);
 		goto err2;
 	}
+	device_enable_async_suspend(dev_ret);
 
 	mutex_lock(&heap_list_lock);
 	/* check the name is unique */

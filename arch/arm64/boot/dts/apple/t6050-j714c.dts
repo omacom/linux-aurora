@@ -73,20 +73,34 @@
  * PHY and PERST; Linux owns the routing, MSI and the DART. Disabled with its DART
  * until the boot loader trains it, which also renumbers the bus here to the PCI
  * core's order.
+ *
+ * PCIe port 1: the SD card reader (t6050-sdreader.dtsi), as on J714s. From this
+ * board's ADT: port1, phy1 and intr2axi1 are apcie0 reg[22], reg[24] and
+ * reg[25], phy-shared reg[3], its interrupt 1531 (apcie0 interrupts[1]). The
+ * boot loader leaves the port down and the kernel trains it.
  */
 &pcie0 {
 	reg = <0x1c 0xb0000000 0x0 0x10000000>,
 	      <0x4 0x14000000 0x0 0x4000>,
 	      <0x4 0x10028000 0x0 0x8000>,
 	      <0x4 0x17010000 0x0 0x4000>,
-	      <0x4 0x10024000 0x0 0x4000>;
-	reg-names = "config", "rc", "port0", "phy0", "intr2axi0";
-	interrupts = <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>;
-	interrupt-names = "port0";
+	      <0x4 0x10024000 0x0 0x4000>,
+	      <0x4 0x11028000 0x0 0x8000>,
+	      <0x4 0x17014000 0x0 0x4000>,
+	      <0x4 0x11024000 0x0 0x4000>,
+	      <0x4 0x17020000 0x0 0x4000>;
+	reg-names = "config", "rc", "port0", "phy0", "intr2axi0", "port1", "phy1", "intr2axi1",
+		    "phy-shared";
+	interrupts = <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1531 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "port0", "port1";
 
-	/* The N1's three functions are on DART streams 1-3 */
-	iommu-map = <0x100 &dart_apcie0 1 3>;
+	/* The N1's three functions are on DART streams 1-3, the SD reader on stream 1 */
+	iommu-map = <0x100 &dart_apcie0 1 3>,
+		    <0x200 &dart_apcie1 1 1>;
 	bus-range = <0 4>;
+	/* dart_apcie1 probes only once port 1 is up: the host must not wait for it */
+	post-init-providers = <&dart_apcie1>;
 
 	port00: pci@0,0 {
 		device_type = "pci";
@@ -132,6 +146,13 @@
 	};
 };
 
+#include "t6050-sdreader.dtsi"
+
+/* The SD reader's power: SMC pcIO output 0 below (ADT pcie-sdreader function-sd_pwr_en) */
+&port01 {
+	pwren-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
 /* ATC3 and the PD controller bus nub-spmi-a2: not on this board's ports */
 &nub_spmi_a2 {
 	status = "disabled";
@@ -162,13 +183,23 @@
 
 /*
  * Only the pins a node here names are exposed, as on the J716c: pin 112's register
- * takes an SError when read. 80 is PCIe port 0's PERST#, 106 the amps' fault interrupt,
- * 107 their shutdown line, 134 and 139 the jack codec's interrupt and reset, and 138 the
- * Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). AP pins 136
- * and 137 are the speaker ID inputs.
+ * takes an SError when read. 80 and 81 are PCIe ports 0 and 1's PERST#, 106 the amps'
+ * fault interrupt, 107 their shutdown line, 134 and 139 the jack codec's interrupt and
+ * reset, and 138 the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). AP
+ * pins 136 and 137 are the speaker ID inputs.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 1>, <140 81>;
+	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+};
+
+/*
+ * The one SMC pcIO output this board drives, as a pKW8('pcIO', lo, hi) template
+ * written (hi << 32) | lo with the level in the low bits:
+ *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en, the SD
+ *     reader's power on PCIe port 1
+ */
+&smc_pcio {
+	apple,output-commands = /bits/ 64 <0x0019000000000000>;
 };
 
 /*
@@ -205,6 +236,22 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
+	/*
+	 * With one CPU loaded at a time for 10 seconds, its listed probe
+	 * warmed by 20 to 33 C, 14 to 25 C more than any other probe.
+	 * TVD0 responded to both CPU and GPU load; TVDG showed the
+	 * strongest response to GPU load.
+	 * Keep TCMb as the SoC temperature source; TVD0 is a separate probe.
+	 */
+	apple,temperature-labels = "TCMb:SoC Temperature",
+				   "Tm00:Core 0", "Tm0C:Core 1", "Tm0O:Core 2",
+				   "Tm0X:Core 3", "Tm0g:Core 4", "Tm0p:Core 5",
+				   "Tm1M:Core 6", "Tm1Y:Core 7", "Tm1k:Core 8",
+				   "Tm1x:Core 9", "Tm29:Core 10", "Tm2L:Core 11",
+				   "Tp00:Core 12", "Tp0C:Core 13", "Tp0O:Core 14",
+				   "Tp0X:Core 15", "Tp0g:Core 16", "Tp0p:Core 17",
+				   "TVD0:SoC Die Probe", "TVDG:GPU Temperature";
+
 	/delete-node/ temperature-th0x;
 	/delete-node/ temperature-tb0t;
 	/delete-node/ temperature-tchp;
@@ -521,12 +568,47 @@
 	label = "accel-base";
 };
 
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"
 /* The AOP, its sensors and the microphone array (t6050-aop.dtsi) */
 &aop_audio {
 	apple,chassis-name = "J714";
 };
 
 #include "t6050-aop.dtsi"
+
+/*
+ * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
+ * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
+ * ports, so the J714s file applies for the Type-C routes (dcpext1..3). dcpext0 drives
+ * the fixed HDMI port instead (below), which replaces its Type-C route. The engines stay
+ * disabled until the boot loader hands them over.
+ */
+#include "t6050-j714s-display.dtsi"
+
+/*
+ * The J714s file leaves the left-back port's DP crossbar and tunnel clock gates off; this
+ * board enables them with the port (t6050-atc0-enable.dtsi), so keep them on.
+ */
+&atc0_dpxbar {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_0 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_1 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_2 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_3 {
+	status = "okay";
+};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
@@ -546,5 +628,20 @@
 	/delete-node/ typec-routes;
 };
 
-/* This endpoint only connected to the removed dcpext0 route. */
+/* These endpoints only connected to the removed dcpext0 routes. */
 /delete-node/ &hpm2_dp;
+/delete-node/ &typec1_dp0;
+/delete-node/ &typec2_dp0;
+
+/* The sleep overlays refer to the port controllers defined above. */
+#include "t6050-j714c-sleep.dtsi"
+#include "t6050-j714c-sleep-devices.dtsi"
+
+/* Keep the 14-inch panel dimensions after the Max device overlay. */
+&panel {
+	width-mm = <302>;
+	height-mm = <196>;
+	adj-height-mm = <189>;
+};
+
+#include "t6050-qspi-nvram.dtsi"

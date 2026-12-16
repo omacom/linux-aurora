@@ -13,10 +13,6 @@ const REG_STAGE_CTRL: u32 = 0x101d9;
 const REG_HAL200_USC_BASE: u32 = 0x10071;
 /// Default compute stage hardware control word (`0x101d9` / G15 `0x12091`).
 const STAGE_CTRL_DEFAULT: u64 = 0x1c;
-/// Packed compute UMA page-table cache (PTC) policy word (`0xa599`): min=0x20, mid=0x40, max=0x132.
-const COMPUTE_UMA_PTC: u64 = 0x20 | (0x40 << 16) | (0x132 << 32);
-/// Packed compute DUPM resource-control word (`0xd411`): lo=1, hi=2.
-const DEFAULT_DUPM_CONTROL: u64 = 1 | (2 << 32);
 
 /// Stores the binding generation `v` as a little-endian integer of `bytes` (1 or 8) bytes.
 pub(super) fn put_generation(b: &mut [u8], off: usize, bytes: usize, v: u8) {
@@ -377,7 +373,7 @@ pub(crate) fn encode_compute_rt(
         || !gpu(r.auxiliary_gva, compute::AUX_SIZE as u64, 0x4000)
         || !gpu(
             r.context_store_gva,
-            compute::CONTEXT_STORE_SIZE as u64,
+            layout.context_store_size as u64,
             0x4000,
         )
         // The freelist: one u64 seed address per record.
@@ -450,8 +446,8 @@ pub(crate) fn encode_compute_rt(
         rt.tail,
         rt.stack,
         rt.window,
-        COMPUTE_UMA_PTC,
-        DEFAULT_DUPM_CONTROL,
+        layout.uma_ptc,
+        layout.dupm,
         1,
         1,
         1,

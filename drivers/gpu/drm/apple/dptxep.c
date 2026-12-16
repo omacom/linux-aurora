@@ -1240,7 +1240,7 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	WRITE_ONCE(dcp->dptxport[unit].caps.width, caps.width);
 	WRITE_ONCE(dcp->dptxport[unit].caps.total_rate, caps.total_rate);
 	WRITE_ONCE(dcp->dptxport[unit].caps.active_rate, caps.active_rate);
-	dev_info(dcp->dev, "DPTX%lld caps: width=%u total=%u active=%u\n",
+	dev_dbg(dcp->dev, "DPTX%lld caps: width=%u total=%u active=%u\n",
 		 unit, caps.width, caps.total_rate, caps.active_rate);
 }
 

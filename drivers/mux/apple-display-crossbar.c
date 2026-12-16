@@ -7,6 +7,7 @@
  * Author: Sven Peter <sven@svenpeter.dev>
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/cleanup.h>
@@ -379,8 +380,8 @@ static int apple_dpxbar_t6030_dpin_set(struct mux_control *mux, int state)
 }
 
 /*
- * A crossbar in an ATC power domain that switches off at runtime (T8122,
- * T8132, T6030, T6041): the domain is held on while an output is selected, and only
+ * A crossbar in an ATC power domain that switches off at runtime (T6020,
+ * T8122, T8132, T6030, T6041): the domain is held on while an output is selected, and only
  * then are its registers touched. The mux core serialises the calls for one
  * output.
  */
@@ -1035,7 +1036,7 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
  *
  * A runtime-PM crossbar with the T6030 flow (T6041, T8132) routes the output
  * when it is selected and reports -EOPNOTSUPP here. One with the T602X flow
- * (T8122) is powered for the write: the ATC PHY keeps the domain on while it
+ * (T6020, T8122) is powered for the write: the ATC PHY keeps the domain on while it
  * is in a USB4/Thunderbolt mode, and selecting the output at link-up writes
  * the source again.
  */
@@ -1884,7 +1885,23 @@ static int apple_dpxbar_resume_early(struct device *dev)
 	return apple_dpxbar_t8142_check_routes(xbar);
 }
 
-static int apple_dpxbar_resume(struct device *dev)
+static bool apple_dpxbar_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static bool apple_dpxbar_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_dpxbar_hibernate_restored_cold);
+	/*
+	 * Narrowing -ENODATA (missing loading-kernel record) to bool
+	 * intentionally fails safe as cold.
+	 */
+	return pm_hibernate_restored_cold();
+}
+
+static int apple_dpxbar_resume_common(struct device *dev, bool power_lost)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
 	unsigned long restored = 0, flags;
@@ -1894,7 +1911,7 @@ static int apple_dpxbar_resume(struct device *dev)
 		return 0;
 
 	/* As at probe, then each output's route and clocks as its last selection set them. */
-	if (xbar->hw->restore_after_fw_sleep && pm_resume_via_firmware()) {
+	if (xbar->hw->restore_after_fw_sleep && power_lost) {
 		writel(xbar->hw->tunable, xbar->regs + UNK_TUNABLE);
 
 		for (i = 0; i < MUX_MAX; i++) {
@@ -1967,6 +1984,16 @@ static int apple_dpxbar_resume(struct device *dev)
 	return 0;
 }
 
+static int apple_dpxbar_resume(struct device *dev)
+{
+	return apple_dpxbar_resume_common(dev, apple_dpxbar_resume_via_firmware());
+}
+
+static int apple_dpxbar_restore(struct device *dev)
+{
+	return apple_dpxbar_resume_common(dev, apple_dpxbar_hibernate_restored_cold());
+}
+
 static int apple_dpxbar_runtime_resume(struct device *dev)
 {
 	struct apple_dpxbar *dpxbar = dev_get_drvdata(dev);
@@ -1985,7 +2012,12 @@ static int apple_dpxbar_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops apple_dpxbar_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(apple_dpxbar_suspend, apple_dpxbar_resume)
+	.suspend = pm_sleep_ptr(apple_dpxbar_suspend),
+	.resume = pm_sleep_ptr(apple_dpxbar_resume),
+	.freeze = pm_sleep_ptr(apple_dpxbar_suspend),
+	.thaw = pm_sleep_ptr(apple_dpxbar_resume),
+	.poweroff = pm_sleep_ptr(apple_dpxbar_suspend),
+	.restore = pm_sleep_ptr(apple_dpxbar_restore),
 	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_dpxbar_resume_early)
 	RUNTIME_PM_OPS(NULL, apple_dpxbar_runtime_resume, NULL)
 };
@@ -2015,10 +2047,17 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.restore_after_fw_sleep = true,
 };
 
+/*
+ * T6020/T6021/T6022 (M2 Pro/Max/Ultra): the crossbar sits in its ATC's USB
+ * power domain, which can switch off at runtime where the board does not keep
+ * ps_atcN_common on. Hold it only while an output is selected; probe touches
+ * no register.
+ */
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.n_mux = MUX_MAX,
 	.n_ufp = 9,
 	.ops = &apple_dpxbar_t602x_ops,
+	.runtime_pm = true,
 };
 
 /*
@@ -2164,3 +2203,179 @@ module_platform_driver(apple_dpxbar_driver);
 MODULE_DESCRIPTION("Apple Silicon display crossbar multiplexer driver");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
 MODULE_LICENSE("GPL v2");
+
+#if IS_ENABLED(CONFIG_MUX_APPLE_DPXBAR_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct apple_dpxbar_pm_test_flags {
+	bool fw_resume;
+	bool cold_restore;
+};
+
+static bool apple_dpxbar_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->fw_resume;
+}
+
+static bool apple_dpxbar_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dpxbar_pm_test_flags *flags = test->priv;
+
+	return flags->cold_restore;
+}
+
+static void apple_dpxbar_test_rpm_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
+}
+
+static struct apple_dpxbar *apple_dpxbar_test_alloc(struct kunit *test,
+						    const char *name,
+						    const struct apple_dpxbar_hw *hw,
+						    void **regs_out)
+{
+	struct device *dev;
+	struct mux_chip *chip;
+	struct apple_dpxbar *xbar;
+	void *regs;
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	chip = devm_mux_chip_alloc(dev, hw->n_mux, sizeof(*xbar));
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, chip);
+
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	xbar = mux_chip_priv(chip);
+	xbar->dev = dev;
+	xbar->chip = chip;
+	xbar->hw = hw;
+	xbar->regs = (void __iomem *)regs;
+	xbar->probed = true;
+	chip->ops = hw->ops;
+	mutex_init(&xbar->rpm_lock);
+	spin_lock_init(&xbar->lock);
+	for (unsigned int i = 0; i < hw->n_mux; i++)
+		xbar->selected_dispext[i] = -1;
+
+	dev_set_drvdata(dev, xbar);
+	if (hw->runtime_pm) {
+		pm_runtime_enable(dev);
+		pm_runtime_set_active(dev);
+		pm_runtime_get_noresume(dev);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  apple_dpxbar_test_rpm_cleanup,
+							  dev),
+				0);
+	}
+
+	*regs_out = regs;
+	return xbar;
+}
+
+static void apple_dpxbar_hibernation_restore_test(struct kunit *test)
+{
+	struct apple_dpxbar_pm_test_flags flags = {};
+	struct apple_dpxbar *xbar;
+	void *regs;
+	const u32 expected_mux = FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT0, 2) |
+				 FIELD_PREP(CROSSBAR_MUX_CTRL_DPPHY_SELECT1, 2);
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, apple_dpxbar_resume_via_firmware,
+				   apple_dpxbar_test_resume_via_firmware);
+	kunit_activate_static_stub(test, apple_dpxbar_hibernate_restored_cold,
+				   apple_dpxbar_test_hibernate_restored_cold);
+
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t6000",
+				       &apple_dpxbar_hw_t6000, &regs);
+	xbar->selected_dispext[MUX_DPPHY] = 2;
+	set_bit(MUX_DPPHY, &xbar->rpm_held);
+
+	/*
+	 * Cold hibernation restore: fw_resume=false, cold_restore=true.
+	 * .resume and .thaw must ignore the sticky cold_restore flag so later
+	 * s2idle or refused-s2ram wakes do not rewrite hardware; .restore must
+	 * reprogram UNK_TUNABLE and the selected route.
+	 */
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.thaw(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE),
+			apple_dpxbar_hw_t6000.tunable);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_MUX_CTRL), expected_mux);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), ATC_DPPHY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_DISPEXT_EN), BIT(2));
+
+	/* In-place test_resume: .restore with cold_restore=false leaves regs untouched. */
+	flags.fw_resume = false;
+	flags.cold_restore = false;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	/* Firmware deep sleep: .resume restores, .restore with cold_restore=false does not. */
+	flags.fw_resume = true;
+	flags.cold_restore = false;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.resume(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE),
+			apple_dpxbar_hw_t6000.tunable);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_MUX_CTRL), expected_mux);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), ATC_DPPHY);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_DISPEXT_EN), BIT(2));
+
+	/* Hardware without restore_after_fw_sleep is not rewritten on cold restore. */
+	xbar = apple_dpxbar_test_alloc(test, "apple-dpxbar-t8103",
+				       &apple_dpxbar_hw_t8103, &regs);
+	xbar->selected_dispext[MUX_DPPHY] = 1;
+	set_bit(MUX_DPPHY, &xbar->rpm_held);
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	memset(regs, 0, 0x1000);
+
+	KUNIT_EXPECT_EQ(test, apple_dpxbar_pm_ops.restore(xbar->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + UNK_TUNABLE), 0U);
+	KUNIT_EXPECT_EQ(test, readl(xbar->regs + CROSSBAR_ATC_EN), 0U);
+}
+
+static struct kunit_case apple_dpxbar_test_cases[] = {
+	KUNIT_CASE(apple_dpxbar_hibernation_restore_test),
+	{}
+};
+
+static struct kunit_suite apple_dpxbar_test_suite = {
+	.name = "apple_dpxbar_pm",
+	.test_cases = apple_dpxbar_test_cases,
+};
+
+kunit_test_suite(apple_dpxbar_test_suite);
+#endif

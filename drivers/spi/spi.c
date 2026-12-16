@@ -3726,6 +3726,7 @@ int spi_register_controller(struct spi_controller *ctlr)
 	status = device_add(&ctlr->dev);
 	if (status < 0)
 		goto free_bus_id;
+	device_enable_async_suspend(&ctlr->dev);
 	dev_dbg(dev, "registered %s %s\n",
 			spi_controller_is_target(ctlr) ? "target" : "host",
 			dev_name(&ctlr->dev));

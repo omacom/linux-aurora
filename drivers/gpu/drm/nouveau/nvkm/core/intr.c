@@ -168,6 +168,7 @@ nvkm_intr(int irq, void *arg)
 	struct nvkm_inth *inth;
 	irqreturn_t ret = IRQ_NONE;
 	bool pending = false;
+	bool all_ones = false;
 	int prio, leaf;
 
 	/* Disable all top-level interrupt sources, and re-arm MSI interrupts. */
@@ -175,21 +176,41 @@ nvkm_intr(int irq, void *arg)
 	if (!device->intr.armed)
 		goto done_unlock;
 
+	if (nvkm_device_is_gone(device)) {
+		device->intr.armed = false;
+		goto done_unlock;
+	}
+
 	nvkm_intr_unarm_locked(device);
 	nvkm_pci_msi_rearm(device);
 
 	/* Fetch pending interrupt masks. */
 	list_for_each_entry(intr, &device->intr.intr, head) {
-		if (intr->func->pending(intr))
+		if (intr->func->pending(intr)) {
 			pending = true;
+			for (leaf = 0; leaf < intr->leaves; leaf++) {
+				if (unlikely(intr->stat[leaf] == 0xffffffff))
+					all_ones = true;
+			}
+		}
 	}
 
 	if (!pending)
 		goto done;
 
-	/* Check that GPU is still on the bus by reading NV_PMC_BOOT_0. */
-	if (WARN_ON(nvkm_rd32(device, 0x000000) == 0xffffffff))
-		goto done;
+	/*
+	 * Confirm that the GPU is still on the bus only when a pending leaf
+	 * reads all-ones (PCIe surprise-removal completion). Skipping the
+	 * unconditional NV_PMC_BOOT_0 read on normal IRQs avoids one MMIO
+	 * round-trip per interrupt (measurable over Thunderbolt/USB4 links).
+	 */
+	if (unlikely(all_ones) && nvkm_rd32(device, 0x000000) == 0xffffffff) {
+		dev_warn_once(device->dev,
+			      "GPU fell off the bus, disarming interrupts\n");
+		nvkm_device_mark_gone(device);
+		device->intr.armed = false;
+		goto done_unlock;
+	}
 
 	/* Execute handlers. */
 	for (prio = 0; prio < ARRAY_SIZE(device->intr.prio); prio++) {
@@ -318,6 +339,9 @@ nvkm_intr_rearm(struct nvkm_device *device)
 	struct nvkm_intr *intr;
 	int i;
 
+	if (nvkm_device_is_gone(device))
+		return;
+
 	if (unlikely(!device->intr.legacy_done)) {
 		list_for_each_entry(intr, &device->intr.intr, head)
 			nvkm_intr_subdev_add(intr);
@@ -341,7 +365,8 @@ void
 nvkm_intr_unarm(struct nvkm_device *device)
 {
 	spin_lock_irq(&device->intr.lock);
-	nvkm_intr_unarm_locked(device);
+	if (!nvkm_device_is_gone(device))
+		nvkm_intr_unarm_locked(device);
 	device->intr.armed = false;
 	spin_unlock_irq(&device->intr.lock);
 }

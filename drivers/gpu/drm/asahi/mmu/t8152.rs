@@ -20,11 +20,11 @@ use super::*;
 use kernel::drm::gem::BaseObject;
 use kernel::page::Page;
 
-/// J873 (T8152) boot-local firmware reservations from the ADT /arm-io/sgx
+/// T8152 boot-local firmware reservations from the ADT /arm-io/sgx
 /// node, as a loader copies them into /reserved-memory.
 const T8152_DRAM_BASE: u64 = 0x100_0000_0000;
-/// J873 DRAM end: /chosen dram-base 0x100_0000_0000 + dram-size 24 GiB.
-const T8152_DRAM_END: u64 = 0x106_0000_0000;
+/// T8152 UAT physical address space upper bound (`1 << uat_oas`, 42-bit OAS).
+const T8152_PHYS_END: u64 = 1u64 << crate::hw::t8152::T8152.uat_oas;
 /// (memory-region name, exact size): 26A428 GFX/GFX1 __DATA, then the
 /// __DATA_SHARED_RO segments (firmware VA +0x10c000 / +0x108000).
 const T8152_FIRMWARE_DATA: [(&CStr, u64); 2] = [
@@ -40,7 +40,29 @@ const T8152_FIRMWARE_SHARED_RO: [(&CStr, u64); 2] = [
 /// `t8140_secondary_ttb1 = pagetables + 0x40000`).
 const T8152_SECONDARY_ROOT_OFFSET: u64 = 0x40000;
 /// 42-bit input and output address space (module 1134 `UatConfig::T8152`).
-const T8152_GEOMETRY: UatGeometry = UatGeometry { ias: 42, oas: 42 };
+const T8152_GEOMETRY: UatGeometry = UatGeometry {
+    ias: crate::hw::t8152::T8152.uat_ias as u32,
+    oas: crate::hw::t8152::T8152.uat_oas,
+};
+
+/// Validate a T8152 firmware reserved-memory physical extent: page-aligned,
+/// exact expected size, at or above [`T8152_DRAM_BASE`], and within the
+/// 42-bit UAT output address space ([`T8152_PHYS_END`]).
+pub(crate) fn validate_t8152_reserved_region(
+    start: u64,
+    size: u64,
+    expected_size: u64,
+) -> Result<u64> {
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if start < T8152_DRAM_BASE
+        || size != expected_size
+        || start & UAT_PGMSK as u64 != 0
+        || end > T8152_PHYS_END
+    {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
 
 /// Entries 0 and 1 of each firmware root are private to that instance.
 const T8140_FIRMWARE_PRIVATE_ROOT_ENTRIES: usize = 2;
@@ -95,22 +117,21 @@ impl Uat {
         {
             let region = node.reserved_mem_region_to_resource_byname(name)?;
             let start = region.start();
-            let end = start.checked_add(region.size()).ok_or(EOVERFLOW)?;
-            if start < T8152_DRAM_BASE
-                || region.size() != size
-                || start & UAT_PGMSK as u64 != 0
-                || end > T8152_DRAM_END
-            {
-                dev_err!(
-                    dev.as_ref(),
-                    "MMU: T8152 {} reservation {:#x}+{:#x} does not match the 26A428 layout ({:#x} bytes in J873 DRAM)\n",
-                    name,
-                    start,
-                    region.size(),
-                    size
-                );
-                return Err(EINVAL);
-            }
+            let end = match validate_t8152_reserved_region(start, region.size(), size) {
+                Ok(end) => end,
+                Err(error) => {
+                    dev_err!(
+                        dev.as_ref(),
+                        "MMU: T8152 {} reservation {:#x}+{:#x} does not match the 26A428 layout ({:#x} bytes within {}-bit UAT OAS)\n",
+                        name,
+                        start,
+                        region.size(),
+                        size,
+                        T8152_GEOMETRY.oas
+                    );
+                    return Err(error);
+                }
+            };
             if regions[..index].iter().any(|&(s, e)| start < e && s < end) {
                 dev_err!(dev.as_ref(), "MMU: T8152 {} overlaps another firmware reservation\n", name);
                 return Err(EINVAL);
@@ -717,5 +738,87 @@ impl KernelMapping {
         // now-invalid MM node leaves the restored guard reservation intact.
         drop(tail);
         Ok(())
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_t8152_reserved_region)]
+mod reserved_region_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_reservations_above_24gib_within_42bit_oas() {
+        let size = T8152_FIRMWARE_DATA[0].1;
+
+        // 24 GiB host (within the legacy 0x106_0000_0000 cap).
+        let base_24g = 0x105_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_24g, size, size),
+            Ok(base_24g + size)
+        );
+
+        // 32 GiB host (above 0x106_0000_0000).
+        let base_32g = 0x107_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_32g, size, size),
+            Ok(base_32g + size)
+        );
+
+        // 64 GiB host (well above 0x106_0000_0000).
+        let base_64g = 0x10f_f000_0000;
+        assert_eq!(
+            validate_t8152_reserved_region(base_64g, size, size),
+            Ok(base_64g + size)
+        );
+
+        // Highest valid page-aligned extent whose exclusive end hits 1 << 42.
+        let top_valid = (1u64 << 42) - size;
+        assert_eq!(
+            validate_t8152_reserved_region(top_valid, size, size),
+            Ok(1u64 << 42)
+        );
+    }
+
+    #[test]
+    fn rejects_reservations_at_or_above_42bit_oas_and_invalid_extents() {
+        let size = T8152_FIRMWARE_DATA[0].1;
+        let oas_limit = 1u64 << 42;
+
+        // Starts at 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit, size, size),
+            Err(EINVAL)
+        );
+
+        // Straddles 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit - UAT_PGSZ as u64, size, size),
+            Err(EINVAL)
+        );
+
+        // Well past 1 << 42.
+        assert_eq!(
+            validate_t8152_reserved_region(oas_limit + 0x1000_0000, size, size),
+            Err(EINVAL)
+        );
+
+        // Below T8152 DRAM base.
+        assert_eq!(
+            validate_t8152_reserved_region(T8152_DRAM_BASE - UAT_PGSZ as u64, size, size),
+            Err(EINVAL)
+        );
+
+        // Misaligned start, wrong size, and u64 addition overflow.
+        assert_eq!(
+            validate_t8152_reserved_region(0x108_0000_1000, size, size),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_t8152_reserved_region(0x108_0000_0000, size - UAT_PGSZ as u64, size),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_t8152_reserved_region(u64::MAX - 0x3fff, size, size),
+            Err(EOVERFLOW)
+        );
     }
 }

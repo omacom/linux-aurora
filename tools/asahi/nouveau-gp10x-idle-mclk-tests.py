@@ -49,6 +49,10 @@ def build_source(mutation: str | None) -> str:
         "gp102_ram missing .fb_active_get hook"
     assert ".fb_active_put = gp100_ram_fb_active_put" in ram102_txt, \
         "gp102_ram missing .fb_active_put hook"
+    assert ".fb_pause_lock = gp100_ram_fb_pause_lock" in ram102_txt, \
+        "gp102_ram missing .fb_pause_lock hook"
+    assert ".fb_pause_unlock = gp100_ram_fb_pause_unlock" in ram102_txt, \
+        "gp102_ram missing .fb_pause_unlock hook"
     assert ".sched_idle = gk104_fifo_sched_idle" in fifo_gp100_txt, \
         "gp100_fifo missing .sched_idle hook"
     assert ".busy = gk104_runq_busy" in fifo_gk104_txt, \
@@ -97,6 +101,11 @@ def build_source(mutation: str | None) -> str:
         fifo_idle,
     ])
 
+    ram_counter = extract_block(
+        ram_txt,
+        "static bool\ngp100_ram_poll_mask(",
+        "static void\ngp100_ram_fb_flush(",
+    )
     ram_disp_and_park = extract_block(
         ram_txt,
         "bool\ngp100_ram_display_active(",
@@ -113,9 +122,17 @@ def build_source(mutation: str | None) -> str:
         new = "(0 && gp100_ram_display_active(device)) ||"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "reuse-idle-sample":
+        old = "*sample_ms = 0;"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, "", 1)
+    elif mutation == "park-without-sample":
+        old = "if (!parked && add &&"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, "if (!parked &&", 1)
     elif mutation == "drop-idle-hysteresis":
-        old = "if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)"
-        new = "if (!parked && *idle_ms >= 0)"
+        old = "if (!parked && add && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)"
+        new = "if (!parked && add)"
         assert old in df_step, "mutation target missing"
         df_step = df_step.replace(old, new, 1)
     elif mutation == "drop-unpark-on-pin":
@@ -126,6 +143,16 @@ def build_source(mutation: str | None) -> str:
     elif mutation == "unpark-while-busy":
         old = "if (!gp100_ram_wait_engines_idle(device, 2000)) {"
         new = "if (0 && !gp100_ram_wait_engines_idle(device, 2000)) {"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-mclk-lock":
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);\n\tmutex_unlock(&gr->mclk_lock);"
+        new = "\tmutex_unlock(&gr->mclk_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-force-boot-ebusy-retry":
+        old = "\tif (ret != -EBUSY)\n\t\tWRITE_ONCE(gr->idle_park_ready, false);"
+        new = "\tWRITE_ONCE(gr->idle_park_ready, false);"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-fb-active-guard":
@@ -164,6 +191,10 @@ def build_source(mutation: str | None) -> str:
                "((stat & 0xfff00000U) == 0xbad00000U || !(stat & 0xe0008000U));")
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "drop-fb-pause-lock":
+        old = "down_write(&gr->pause_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, "").replace("up_write(&gr->pause_lock);", "")
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -181,11 +212,14 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
+#define U32_MAX UINT32_MAX
 #define BIT(nr) (1U << (nr))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
 
+#define GP100_TRIM_FBPA_CNTR_CFG	0x132128
+#define GP100_TRIM_FBPA_CNTR_CNT	0x13212c
 #define GP100_DRAMPLL_REG		0x132000
 #define GP100_TRIM_MCLK_ALT		0x137300
 #define GP100_PPWR_OUTPUT_SET		0x10a7e0
@@ -207,6 +241,7 @@ typedef uint64_t u64;
 #define GP100_PGRAPH_BUSY		0x40060c
 #define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
+#define GP100_FBPA_TRAIN_CMD_TRACK	0x250c0000U
 
 #define GP100_PDISP_CAP			0x612004
 #define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
@@ -240,6 +275,25 @@ struct mutex { int locked; };
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 
+static int g_fb_pause_writers;
+struct rw_semaphore { int readers, writers; };
+static __attribute__((unused)) void init_rwsem(struct rw_semaphore *s) { s->readers = s->writers = 0; }
+static __attribute__((unused)) void down_read(struct rw_semaphore *s) { assert(!s->writers); s->readers++; }
+static __attribute__((unused)) void up_read(struct rw_semaphore *s) { assert(s->readers > 0); s->readers--; }
+static __attribute__((unused)) void down_write(struct rw_semaphore *s)
+{
+	assert(!s->writers && !s->readers);
+	s->writers = 1;
+	g_fb_pause_writers++;
+}
+static __attribute__((unused)) void up_write(struct rw_semaphore *s)
+{
+	assert(s->writers == 1);
+	s->writers = 0;
+	g_fb_pause_writers--;
+}
+
+static void udelay(unsigned int us) { (void)us; }
 static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 
 struct nvkm_subdev { struct nvkm_device *device; };
@@ -304,6 +358,8 @@ struct nvkm_ram;
 struct nvkm_ram_func {
 	void (*fb_active_get)(struct nvkm_ram *);
 	void (*fb_active_put)(struct nvkm_ram *);
+	void (*fb_pause_lock)(struct nvkm_ram *);
+	void (*fb_pause_unlock)(struct nvkm_ram *);
 };
 struct gp100_ram_idle;
 struct nvkm_ram {
@@ -324,7 +380,7 @@ static inline void nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 		ram->func->fb_active_put(ram);
 }
 
-struct gp100_ram_vbios_cfg { u8 bank; };
+struct gp100_ram_vbios_cfg { u8 bank; bool is_qdr; };
 struct gp100_refmpll_plan { u8 m, n, p; };
 struct gp100_drampll_plan { u8 ref_m, ref_n, ref_p, dram_n, dram_p; };
 struct gp100_ram_saved {
@@ -333,6 +389,7 @@ struct gp100_ram_saved {
 
 struct gp100_ram_idle {
 	struct mutex mclk_lock;
+	struct rw_semaphore pause_lock;
 	struct gp100_ram_saved saved;
 	struct gp100_ram_vbios_cfg boot_cfg;
 	struct gp100_ram_vbios_cfg high_cfg;
@@ -376,6 +433,8 @@ struct mock_hw {
 	int drampll_switches;
 	bool fail_next_switch;
 	u32 mclk_mhz;
+	u32 counter_cfg, reset_value, raw_count;
+	int counter_writes, starts;
 };
 
 struct nvkm_device {
@@ -385,6 +444,7 @@ struct nvkm_device {
 };
 
 #define nvkm_debug(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_info(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_warn(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_error(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 
@@ -392,6 +452,13 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 {
 	int i;
 
+	if (addr == GP100_TRIM_FBPA_CNTR_CFG)
+		return dev->hw.counter_cfg;
+	if (addr == GP100_TRIM_FBPA_CNTR_CNT) {
+		if (dev->hw.counter_cfg == BIT(24))
+			return dev->hw.reset_value;
+		return dev->hw.raw_count ? dev->hw.raw_count : dev->hw.mclk_mhz * 25;
+	}
 	if (addr == 0x000000) return dev->hw.pmc_boot0;
 	if (addr == 0x000200) return dev->hw.pmc_enable;
 	if (addr == GP100_PGRAPH_STATUS) return 0;
@@ -436,14 +503,22 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 
 static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 {
+	if (addr == GP100_TRIM_FBPA_CNTR_CFG) {
+		dev->hw.counter_cfg = val;
+		dev->hw.counter_writes++;
+		if (val & BIT(20))
+			dev->hw.starts++;
+	}
 	if (addr == GP100_PFIFO_FB_IFACE) {
 		if ((dev->hw.pfifo_fb_iface & 1U) && !(val & 1U))
 			dev->hw.pfifo_disables++;
 		dev->hw.pfifo_fb_iface = val;
 	} else if (addr == GP100_PPWR_OUTPUT_SET && (val & GP100_PPWR_FB_PAUSE)) {
+		assert(g_fb_pause_writers == 1);
 		dev->hw.fb_pause_stat |= GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_sets++;
 	} else if (addr == GP100_PPWR_OUTPUT_CLR && (val & GP100_PPWR_FB_PAUSE)) {
+		assert(g_fb_pause_writers == 1);
 		dev->hw.fb_pause_stat &= ~GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_clrs++;
 	}
@@ -464,27 +539,19 @@ static void gp100_ram_enter_self_refresh(struct nvkm_device *dev, u32 v200)
 	(void)v200;
 }
 
-static bool gp100_ram_poll_mask(struct nvkm_device *dev, u32 addr, u32 mask,
-				u32 val, u32 timeout_us)
-{
-	(void)timeout_us;
-	return (nvkm_rd32(dev, addr) & mask) == val;
-}
-
-static u32 gp100_ram_measure_mclk_mhz(struct nvkm_device *dev)
-{
-	return dev->hw.mclk_mhz;
-}
+""" + ram_counter + r"""
 
 static bool gp100_ram_switch_refmpll(struct nvkm_device *dev, u32 fbpa_mask,
 				     const struct gp100_ram_vbios_cfg *cfg,
 				     u32 coeff, u32 ssd0, u32 ssd1,
 				     const struct gp100_ram_saved *s,
-				     bool from_drampll, bool drampll_active,
+				     bool from_drampll, bool from_qdr,
+				     bool drampll_active,
 				     bool rollback, bool *pll_ok)
 {
 	(void)fbpa_mask; (void)cfg; (void)coeff; (void)ssd0; (void)ssd1;
-	(void)s; (void)from_drampll; (void)drampll_active; (void)rollback;
+	(void)s; (void)from_drampll; (void)from_qdr;
+	(void)drampll_active; (void)rollback;
 	dev->hw.refmpll_switches++;
 	if (dev->hw.fail_next_switch) {
 		dev->hw.fail_next_switch = false;
@@ -517,6 +584,50 @@ static bool gp100_ram_switch_drampll(struct nvkm_device *dev, u32 fbpa_mask,
 /* ==== EXACT KERNEL CODE UNDER TEST ==== */
 """ + fifo_helpers + "\n" + ram_disp_and_park + "\n" + df_step + r"""
 /* ==== TEST HARNESS ==== */
+
+static void test_ram_counter(void)
+{
+	struct nvkm_device dev = {};
+	struct mock_hw *hw = &dev.hw;
+
+	hw->counter_cfg = 7;
+	hw->mclk_mhz = 403;
+	assert(gp100_ram_measure_mclk_mhz(&dev) == 403);
+	assert(hw->counter_cfg == 7 && hw->counter_writes == 4 && hw->starts == 1);
+
+	/* A stuck counter must not yield its old reading. */
+	hw->reset_value = 25 * 403;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7 && hw->starts == 1);
+	hw->reset_value = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7 && hw->starts == 1);
+
+	hw->reset_value = 0;
+	hw->raw_count = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7);
+	hw->raw_count = 0x000fffff;
+	assert(gp100_ram_measure_mclk_mhz(&dev) == 41943);
+
+	hw->counter_cfg = U32_MAX;
+	hw->counter_writes = 0;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(!hw->counter_writes);
+
+	/* On loss, leave the counter alone after the failed sample. */
+	hw->counter_cfg = 7;
+	hw->raw_count = U32_MAX;
+	hw->pmc_boot0 = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_writes == 2);
+
+	/* A zero timeout exercises the final poll directly. */
+	hw->fb_pause_stat = U32_MAX;
+	assert(!gp100_ram_poll_mask(&dev, GP100_PPWR_OUTPUT_STAT, BIT(2), BIT(2), 0));
+	hw->fb_pause_stat = BIT(2);
+	assert(gp100_ram_poll_mask(&dev, GP100_PPWR_OUTPUT_STAT, BIT(2), BIT(2), 0));
+}
 
 static void test_display_active_guard(void)
 {
@@ -553,46 +664,66 @@ static void test_display_active_guard(void)
 
 static void test_idle_mclk_state_machine(void)
 {
-	u32 idle_ms = 0;
+	u32 idle_ms = 0, sample_ms;
 	int i;
 
 	/* Must accumulate full 3000 ms of <=5% idle before parking (dt capped at 500ms) */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, 5000)
+	sample_ms = 5000;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_NONE);
 	assert(idle_ms == 500);
+
+	/* Repeated target requests cannot reuse a single idle sample. */
+	for (i = 0; i < 30; i++)
+		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, &sample_ms)
+		       == GP100_MCLK_IDLE_NONE);
+	assert(idle_ms == 500);
 	for (i = 0; i < 4; i++) {
-		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 20, 500)
+		sample_ms = 500;
+		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 20, &sample_ms)
 		       == GP100_MCLK_IDLE_NONE);
 	}
 	assert(idle_ms == 2500);
 	/* 6th step hits 3000 ms -> PARK */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, 500)
+	sample_ms = 500;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
+	       == GP100_MCLK_IDLE_PARK);
+
+	/* A deferred park still needs a fresh sample before retrying. */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
+	       == GP100_MCLK_IDLE_NONE);
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
 	       == GP100_MCLK_IDLE_PARK);
 
 	/* Once parked, staying idle emits NONE */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_NONE);
 
 	/* Load spike (>=10% busy) unparks immediately and clears idle_ms */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 100, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 100, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
-	assert(idle_ms == 0);
+	assert(idle_ms == 0 && sample_ms == 0);
 
-	/* User pstate pin unparks immediately */
+	/* A pin must still wake memory without a new sample. */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, true, false, true, 0, 100)
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, true, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 
 	/* Active display hotplug unparks immediately */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, true, true, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, true, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 
 	/* Non-min core frequency request unparks immediately */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, false, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, false, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 }
@@ -880,10 +1011,36 @@ static void test_park_unpark_transitions(void)
 	dev.hw.pmc_boot0 = 0xffffffff;
 	assert(gp100_ram_set_idle_park(&ram, false) == -ENODEV);
 	assert(gp100_ram_idle_park_supported(&ram) == false);
+
+	/*
+	 * Thermal-safety force boot MCLK: if engines are busy (-EBUSY), keep
+	 * idle_park_ready armed so the guard worker retries; once parked,
+	 * permanently disable subsequent unparks.
+	 */
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.mclk_mhz = 5001;
+	gr.high_mhz = 5001;
+	gr.high_cfg.is_qdr = true;
+	gr.idle_park_ready = true;
+	gr.parked = false;
+	gr.last_active_jiffies = mock_jiffies;
+	dev.hw.pgraph_busy = 1;
+	assert(gp100_ram_force_boot_mclk(&ram) == -EBUSY);
+	assert(gr.parked == false);
+	assert(gp100_ram_idle_park_supported(&ram) == true);
+	dev.hw.pgraph_busy = 0;
+	assert(gp100_ram_force_boot_mclk(&ram) == 0);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
+	gp100_ram_idle_touch(&ram);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
 }
 
 int main(void)
 {
+	test_ram_counter();
 	test_display_active_guard();
 	test_idle_mclk_state_machine();
 	test_park_unpark_transitions();

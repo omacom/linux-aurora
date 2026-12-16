@@ -758,9 +758,36 @@ static void macaudio_pm_volumes_restore_respects_platform_max(struct kunit *test
 	KUNIT_EXPECT_EQ(test, macaudio_pmt_vol(t.vols[1])->value, macaudio_pmt_vols[1]);
 }
 
+static void macaudio_pm_volumes_clipped_on_restore_prepare(struct kunit *test)
+{
+	struct macaudio_pmt_pm t;
+
+	macaudio_pmt_pm_card(test, &t);
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, false);
+
+	macaudio_pmt_notify(&t, PM_RESTORE_PREPARE);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, true);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+
+	macaudio_pmt_notify(&t, PM_POST_RESTORE);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, true);
+
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_volume_unlocked);
+	macaudio_pmt_expect_vols(test, &t, false);
+	KUNIT_EXPECT_NULL(test, t.ma->pm_volumes);
+}
+
 static struct kunit_case macaudio_pm_volumes_cases[] = {
 	KUNIT_CASE(macaudio_pm_volumes_ignore_user_elements),
 	KUNIT_CASE(macaudio_pm_volumes_restored_after_sleep),
+	KUNIT_CASE(macaudio_pm_volumes_clipped_on_restore_prepare),
 	KUNIT_CASE(macaudio_pm_volumes_second_sleep_before_ping),
 	KUNIT_CASE(macaudio_pm_volumes_new_owner),
 	KUNIT_CASE(macaudio_pm_volumes_taken_again),

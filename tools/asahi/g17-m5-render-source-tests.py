@@ -104,7 +104,7 @@ def structural(mutation):
         // Publish a single-render firmware-source snapshot only after `announce_publication`
         // has exposed the retained pair and rung the doorbell (matching compute publication),
         // so a direct consumer never observes a kick before outer exposure or after an error.
-        if m5 && !packet.cancel_requested() {
+        if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {
             if let Some(fragment) = fragment {
                 packet.completion.note_source_published(crate::g17::fence::PublishedSource {
                     epoch,
@@ -119,7 +119,7 @@ def structural(mutation):
                     packet.completion.clear_source_published();
                 }
             }
-        }''', '''        if m5 && !packet.cancel_requested() {
+        }''', '''        if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {
             if let Some(fragment) = fragment {
                 packet.completion.note_source_published(crate::g17::fence::PublishedSource {
                     epoch,
@@ -147,7 +147,7 @@ def structural(mutation):
             '.push(Active {', 'epoch,', 'fragment_kick.commit();',
             'packet.completion.note_render_publication(fragment);',
             'self.announce_publication(',
-            'if m5 && !packet.cancel_requested() {', 'note_source_published(',
+            'if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {', 'note_source_published(',
             'readers: self.source_readers.clone(),', 'render: true,',
             'if packet.cancel_requested() {\n                    packet.completion.clear_source_published();')
 
@@ -374,10 +374,10 @@ def build_rust_harness(mutation):
                          'if !active.packet.completion.is_input_source(&source.submission) {',
                          mutation, 'render-dep-includes-stamps-owed')
     dep_counted = mutate(dep_counted, '''            if !Arc::ptr_eq(active.packet.completion.status(), status)
-                || !m5
+                || !allow_render
                 || !active.packet.context.shares_execution(consumer)
             {''',
-                         '''            if !m5
+                         '''            if !allow_render
                 || !active.packet.context.shares_execution(consumer)
             {''', mutation, 'skip-vm-check')
     dep_counted = mutate(dep_counted, '''                || !active.packet.context.shares_execution(consumer)
@@ -677,7 +677,7 @@ struct Pair {{
     active: Tracker<Active>, replay: Tracker<()>, quarantined: bool, memory: Memory, pair_qids: [u8; 2],
     source_readers: Arc<AtomicU32>, source_hint: ReaderHint, channel_error: bool,
     displaced: Option<()>, previous: Option<Previous>, context_update: bool, idle: bool,
-    owner: Option<u64>, ctx: Arc<Context>,
+    owner: Option<u64>, ctx: Arc<Context>, firmware_render_sources: bool,
 }}
 impl Pair {{
     fn qids(&self) -> [u8; 2] {{ self.pair_qids }}
@@ -734,7 +734,7 @@ fn pair(source: &Arc<Submission>, status: &Arc<VmStatus>, epoch: u64) -> Pair {{
         replay: Tracker(Vec::new()), quarantined: false, memory: Memory {{ graph: Graph {{ m5: true }} }},
         pair_qids: [12, 13], source_readers: Arc::new(AtomicU32::new(0)), source_hint: ReaderHint {{ possible: false }},
         channel_error: false, displaced: None, previous: None, context_update: false, idle: true,
-        owner: None, ctx: Arc::new(Context {{ share: 9 }}),
+        owner: None, ctx: Arc::new(Context {{ share: 9 }}), firmware_render_sources: false,
     }}
 }}
 
@@ -894,9 +894,16 @@ fn main() {{
     source.submission.failed.store(false, Ordering::Release);
     assert_eq!(readers(&p), 0);
 
-    // 2e. Not an M5 graph: never a render source. A source on no active group: not here.
+    // 2e. Non-M5 without firmware_render_sources: refused; T6041 (firmware_render_sources=true) allowed.
     p.memory.graph.m5 = false;
     assert_eq!(p.source_dependency(&source, &vm, 7, &consumer).err(), Some(EINVAL));
+    p.firmware_render_sources = true;
+    {{
+        let (_, dependency, _, _, hold, shared) = p.source_dependency(&source, &vm, 7, &consumer).unwrap().unwrap();
+        assert_eq!((dependency, shared), (KickDependency {{ qid: 13, kick: 71 }}, true));
+        drop(hold);
+    }}
+    p.firmware_render_sources = false;
     p.memory.graph.m5 = true;
     let elsewhere = Source {{ submission: Submission::new() }};
     assert!(p.source_dependency(&elsewhere, &vm, 7, &consumer).unwrap().is_none());

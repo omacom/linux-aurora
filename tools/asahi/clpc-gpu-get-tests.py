@@ -566,11 +566,25 @@ int main(void)
     assert(!apple_clpc_ane_get(&gpu_dev, &input) && input == &ane);
     assert(!links_added && !clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 0);
 
-    reset();
-    clpc_np.compats[0] = "apple,t8140-clpc";
-    fail_link_add = true;
-    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -ENOMEM && !out);
-    assert(!clpc_pdev.dev.refcnt && node_puts == 1 && dev_puts == 1);
+    /* A new PMC child can be visible before PM initialization. */
+    for (const struct of_device_id *id = apple_clpc_pmc_providers; id->compatible[0]; id++) {
+        reset();
+        clpc_np.compats[0] = id->compatible;
+        fail_link_add = true;
+        assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER && !out);
+        assert(!links_added && !clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt);
+        assert(node_puts == 1 && dev_puts == 1);
+
+        reset();
+        clpc_np.compats[0] = id->compatible;
+        clpc_pdev.dev.bound = true;
+        clpc_pdev.dev.links.status = DL_DEV_DRIVER_BOUND;
+        clpc_pdev.dev.drvdata = &clpc_obj;
+        fail_link_add = true;
+        assert(apple_clpc_gpu_get(&gpu_dev, &out) == -ENOMEM && !out);
+        assert(!links_added && !clpc_pdev.dev.locked && !clpc_pdev.dev.refcnt);
+        assert(node_puts == 1 && dev_puts == 1);
+    }
 
     /* A supplier entering DL_DEV_UNBINDING must never create a link or hand out a handle. */
     reset();

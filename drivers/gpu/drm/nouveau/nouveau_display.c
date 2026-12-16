@@ -33,6 +33,7 @@
 #include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -639,6 +640,25 @@ nouveau_display_create_properties(struct drm_device *dev)
 		drm_property_create_range(dev, 0, "color vibrance", 0, 200);
 }
 
+static void
+nouveau_display_connectors_fini_hw(struct drm_device *dev)
+{
+	struct drm_connector *connector;
+	struct drm_connector_list_iter conn_iter;
+
+	drm_connector_list_iter_begin(dev, &conn_iter);
+	nouveau_for_each_non_mst_connector_iter(connector, &conn_iter) {
+		struct nouveau_connector *nv_connector = nouveau_connector(connector);
+
+		nvif_event_dtor(&nv_connector->irq);
+		nvif_event_dtor(&nv_connector->hpd);
+		if (nv_connector->aux.transfer)
+			drm_dp_cec_unregister_connector(&nv_connector->aux);
+		nvif_conn_dtor(&nv_connector->conn);
+	}
+	drm_connector_list_iter_end(&conn_iter);
+}
+
 int
 nouveau_display_create(struct drm_device *dev)
 {
@@ -646,11 +666,14 @@ nouveau_display_create(struct drm_device *dev)
 	struct nouveau_display *disp;
 	int ret;
 
-	disp = drm->display = kzalloc_obj(*disp);
+	disp = drmm_kzalloc(dev, sizeof(*disp), GFP_KERNEL);
 	if (!disp)
 		return -ENOMEM;
+	drm->display = disp;
 
-	drm_mode_config_init(dev);
+	ret = drmm_mode_config_init(dev);
+	if (ret)
+		return ret;
 	drm_mode_create_scaling_mode_property(dev);
 	drm_mode_create_dvi_i_properties(dev);
 
@@ -731,10 +754,12 @@ nouveau_display_create(struct drm_device *dev)
 	return 0;
 
 vblank_err:
-	disp->dtor(dev);
 disp_create_err:
+	if (disp->dtor)
+		disp->dtor(dev);
+	nouveau_display_connectors_fini_hw(dev);
+	nvif_disp_dtor(&disp->disp);
 	drm_kms_helper_poll_fini(dev);
-	drm_mode_config_cleanup(dev);
 	return ret;
 }
 
@@ -742,22 +767,28 @@ void
 nouveau_display_destroy(struct drm_device *dev)
 {
 	struct nouveau_display *disp = nouveau_display(dev);
-	struct nouveau_drm *drm = nouveau_drm(dev);
+
+	if (!disp)
+		return;
 
 #ifdef CONFIG_ACPI
-	unregister_acpi_notifier(&drm->acpi_nb);
+	unregister_acpi_notifier(&nouveau_drm(dev)->acpi_nb);
 #endif
 
 	drm_kms_helper_poll_fini(dev);
-	drm_mode_config_cleanup(dev);
 
+	/*
+	 * Tear down display hardware and NVIF objects while NVKM is still
+	 * alive, but leave drm_mode_config intact until the last DRM device
+	 * reference drops via drmm_mode_config_init(). Open clients (such as
+	 * display servers) can still hold framebuffer references past PCI
+	 * removal and clean them up in drm_fb_release() on fd close.
+	 */
 	if (disp->dtor)
 		disp->dtor(dev);
+	nouveau_display_connectors_fini_hw(dev);
 
 	nvif_disp_dtor(&disp->disp);
-
-	drm->display = NULL;
-	kfree(disp);
 }
 
 int

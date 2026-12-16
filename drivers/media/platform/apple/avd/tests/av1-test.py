@@ -84,8 +84,11 @@ struct device;
 struct v4l2_ctrl {unsigned int id; unsigned int elems, elem_size; union {void *p;} p_cur;};
 static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}
 static void v4l2_ctrl_unlock(struct v4l2_ctrl *c){(void)c;}
+#define IS_ENABLED(x) 0
 static void *kmemdup_array(const void *p,size_t n,size_t size,int f){
  (void)f;void *d=calloc(n?n:1,size);if(d)memcpy(d,p,n*size);return d;}
+static void *krealloc_array(void *p,size_t n,size_t size,int f){
+ (void)f;if(n&&size>SIZE_MAX/n)return NULL;return realloc(p,n?n*size:1);}
 /* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
 static int avd_check_run_image_fmt(struct avd_ctx *ctx,int f){(void)ctx;(void)f;return 0;}
 struct v4l2_ctrl_ref {struct v4l2_ctrl_ref *next; struct v4l2_ctrl *ctrl; bool p_req_valid; union {void *p;} p_req;};
@@ -206,6 +209,20 @@ static void flag_table(struct avd_av1_bank *b){
  b->dst=saved_dst;
  puts("PASS: AV1 flag table (primary, consumer/producer CDF flags, segmentation enabled/update_map, every refresh mask), actual slot and MV dependencies");
 }
+static void check_work_buf_reuse(struct avd_ctx *ctx)
+{
+ struct avd_buf scratch={};
+ assert(!avd_av1_alloc_work_buf(ctx,&scratch,256));
+ unsigned int before=allocations;
+ dma_addr_t saved_addr=scratch.addr;
+ memset(scratch.cpu,0x5a,256);
+ assert(!avd_av1_alloc_work_buf(ctx,&scratch,256));
+ assert(allocations==before&&scratch.addr==saved_addr&&scratch.size==256);
+ for(unsigned int i=0;i<256;i++)assert(!((u8 *)scratch.cpu)[i]);
+ assert(!avd_av1_alloc_work_buf(ctx,&scratch,512));
+ assert(allocations==before+1&&scratch.size==512);
+ avd_buf_free(ctx->dev,&scratch);
+}
 int main(int argc,char **argv){
  assert(argc==2);
  struct avd_variant variant={.revision=4,.quirks=0,.fifo_slots=15,.vp_slots={4,4,1,3}};
@@ -227,16 +244,7 @@ int main(int argc,char **argv){
  assert(!avd_av1_ready(&ctx));allocating_ctx=&ctx;assert(!avd_av1_start(&ctx));allocating_ctx=NULL;
  struct avd_av1_stream *p=((struct avd_av1_ctx *)ctx.priv)->stream;assert(p->nbanks==2&&ctx.max_frames==2);
  assert(p->bank[0].codec.bufs.probs.addr!=p->bank[1].codec.bufs.probs.addr);
- /* Equal-sized idle-bank scratch reuses its mapping but starts zeroed. */
- struct avd_buf scratch={};
- assert(!avd_av1_alloc_work_buf(&ctx,&scratch,256));
- unsigned int before=allocations;dma_addr_t saved_addr=scratch.addr;
- memset(scratch.cpu,0x5a,256);
- assert(!avd_av1_alloc_work_buf(&ctx,&scratch,256));
- assert(allocations==before&&scratch.addr==saved_addr&&scratch.size==256);
- for(unsigned int i=0;i<256;i++)assert(!((u8 *)scratch.cpu)[i]);
- assert(!avd_av1_alloc_work_buf(&ctx,&scratch,512));assert(allocations==before+1&&scratch.size==512);
- avd_buf_free(&dev,&scratch);
+ check_work_buf_reuse(&ctx);
  seq=(struct v4l2_ctrl_av1_sequence){.bit_depth=8,.flags=V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X|V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y};
  params=(struct v4l2_ctrl_av1_frame){.frame_type=V4L2_AV1_KEY_FRAME,.primary_ref_frame=7,
   .flags=0,.frame_width_minus_1=1919,.frame_height_minus_1=1087,.upscaled_width=1920};
@@ -296,7 +304,9 @@ int main(int argc,char **argv){
  avd_av1_stop(&ctx);assert(!avd_av1_ready(&ctx));
  for(unsigned int mode=0;mode<2;mode++){
   dev.queued=mode;vp_feature=false;assert(!avd_av1_start(&ctx));p=((struct avd_av1_ctx *)ctx.priv)->stream;
-  assert(p->nbanks==1&&ctx.max_frames==1);avd_av1_stop(&ctx);
+  assert(p->nbanks==1&&ctx.max_frames==1);
+  check_work_buf_reuse(&ctx);
+  avd_av1_stop(&ctx);
  }
  dev.queued=true;vp_feature=true;
  for(int n=1;n<=8;n++){
@@ -368,7 +378,7 @@ int main(int argc,char **argv){
  }
  puts("PASS: AV1 firmware pool sizes, sparse masks, FIFO bounds, per-engine dispatch, all producer barriers, exhaustion, reset/error and reuse");
  for(unsigned int i=0;i<5;i++){free(dst[i].av1_cdfs);avd_buf_free(&dev,&dst[i].av1_seg);free(dst[i].base.vb.vb2_buf.cpu);}
- free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);
+ free(ctx.job.segments);free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);
  puts("PASS: AV1 coherent adaptive CDF inheritance, PP CDF persistence, error discard, poisoned CAPTURE, request lookahead, banks, PP retirement, exhaustion, failures and legacy fallback");
 }
 '''
@@ -438,7 +448,7 @@ int main(int argc,char **argv){
    memset((u8 *)dst[0].base.vb.vb2_buf.cpu+cdf-dst[0].av1.seg_size,0x36,dst[0].av1.seg_size);
   }
  }
- avd_av1_stop(&ctx);free(program.cpu);
+ avd_av1_stop(&ctx);free(ctx.job.segments);free(program.cpu);
  for(unsigned int i=0;i<2;i++)free(dst[i].base.vb.vb2_buf.cpu);
 }
 '''

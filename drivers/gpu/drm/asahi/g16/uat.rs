@@ -479,6 +479,13 @@ impl Window {
                 (self.root.phys() + table_offset) | attributes
             };
             if self.firmware_root[index] != 0 || observed != expected {
+                pr_err!(
+                    "asahi g16: firmware root[{}] is {:#x}, not {:#x} or {:#x}\n",
+                    index,
+                    observed,
+                    self.firmware_root[index],
+                    expected
+                );
                 return Err(EIO);
             }
             self.firmware_root[index] = observed;

@@ -261,6 +261,8 @@ def atc_set_mode_prototypes(source):
     """
     set_mode = block(source, 'static int atcphy_usb3_set_mode(')
     result = ''
+    if 'atcphy_restore_for_usb_mode(' in set_mode:
+        result += block(source, 'static int atcphy_restore_for_usb_mode(') + '\n'
     if 'atcphy_mux_switch(' in set_mode:
         result += (
             'static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\n'

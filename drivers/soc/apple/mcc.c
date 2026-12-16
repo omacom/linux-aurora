@@ -858,12 +858,20 @@ static int apple_mcc_resume_noirq(struct device *dev)
 }
 
 #ifdef CONFIG_HIBERNATION
+static int apple_mcc_restored_cold(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_restored_cold);
+#endif
+	return pm_hibernate_restored_cold();
+}
+
 static int apple_mcc_restore_noirq(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
 	int ret;
 
-	if (!pm_hibernate_restored_cold())
+	if (!apple_mcc_restored_cold())
 		return 0;
 
 	apple_mcc_boot_dma_lock();
@@ -872,19 +880,19 @@ static int apple_mcc_restore_noirq(struct device *dev)
 		apple_mcc_boot_dma_unlock();
 		return 0;
 	}
-	if (!mcc->enabled) {
-		apple_mcc_boot_dma_unlock();
-		return 0;
+	if (mcc->enabled) {
+		if (mcc->ways_off && mcc->ways &&
+		    FIELD_GET(MCC_CACHE_WAYS_ENABLED,
+			      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
+			apple_mcc_set_ways(mcc, mcc->ways);
+		ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
+		mcc->enabled = !ret;
+		if (ret)
+			dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
+				 ret);
 	}
-	if (mcc->ways_off && mcc->ways &&
-	    FIELD_GET(MCC_CACHE_WAYS_ENABLED,
-		      readl(mcc->planes[0] + MCC_CACHE_WAYS)) != mcc->ways)
-		apple_mcc_set_ways(mcc, mcc->ways);
-	ret = mcc->retained ? apple_mcc_enable_t8132(mcc) : apple_mcc_enable(mcc);
-	mcc->enabled = !ret;
-	if (ret)
-		dev_warn(dev, "system level cache allocation stays off after hibernation: %d\n",
-			 ret);
+	if (mcc->dcs_pg_active)
+		apple_mcc_dcs_pg_enable(mcc, false);
 	apple_mcc_boot_dma_unlock();
 	return 0;
 }

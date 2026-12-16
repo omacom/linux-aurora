@@ -443,6 +443,7 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 			kunit_add_action_or_reset(test, topology_route_node_put, route_np), 0);
 	refs = kref_read(&route_np->kobj.kref);
 
+	KUNIT_ASSERT_FALSE(test, of_property_present(route_np, "status"));
 	dcp_typec_routes_disable_dev(dev);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
@@ -453,6 +454,10 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 	dcp_typec_routes_disable_dev(dev);
 	KUNIT_EXPECT_PTR_EQ(test, of_find_property(route_np, "status", NULL), status);
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+
+	/* The permanent disable outlives its changeset, but not the test overlay. */
+	KUNIT_EXPECT_EQ(test, of_remove_property(route_np, status), 0);
+	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
 /*

@@ -181,6 +181,31 @@ where
     }
 }
 
+/// Selects a fallback build index when no pinned digest matches: prefers a qualified build with
+/// matching TEXT and DATA sizes, else a qualified build with matching DATA size. Returns `None`
+/// for zero-sized regions or when no qualified build matches.
+pub(crate) fn fallback<I>(m: &Measured, qualified: I) -> Option<usize>
+where
+    I: IntoIterator<Item = (Measured, bool)>,
+{
+    if m.text_size == 0 || m.data_size == 0 {
+        return None;
+    }
+    let mut exact = None;
+    let mut data_only = None;
+    for (i, (q, machine)) in qualified.into_iter().enumerate() {
+        if !machine || q.data_size != m.data_size {
+            continue;
+        }
+        if q.text_size == m.text_size {
+            exact = Some(i);
+        } else {
+            data_only = Some(i);
+        }
+    }
+    exact.or(data_only)
+}
+
 /// Looks `m` up in `qualified`, each build with whether this machine is the one it names; an
 /// unqualified build is admitted only when `accept_prefix` is nonzero and equals its digest
 /// prefix.
@@ -424,5 +449,53 @@ mod tests {
         // Invalid range (None) refuses rather than matching.
         let got = verdict_normalized(&raw, [(norm, true, ranges)], 0, |_| None);
         assert_eq!(got, Verdict::Refused);
+    }
+
+    #[test]
+    fn size_fallback_returns_index_and_keeps_prefix_opt_in() {
+        let (older_text, older_data) = (0x5c000, 0x114000);
+        let (newer_text, newer_data) = (0x64000, 0x140000);
+        let older = Measured {
+            text_size: older_text,
+            data_size: older_data,
+            marker: 0x58e88,
+            sha256: [0x11; 32],
+        };
+        let newer = Measured {
+            text_size: newer_text,
+            data_size: newer_data,
+            marker: 0x5cf28,
+            sha256: [0x22; 32],
+        };
+        let unpinned = Measured {
+            sha256: [0x99; 32],
+            ..older
+        };
+        let list = [(older, true), (newer, true)];
+
+        // Without g15_accept_text_prefix, verdict_normalized refuses rather than admitting.
+        assert_eq!(
+            verdict_normalized(
+                &unpinned,
+                [(older, true, &[][..]), (newer, true, &[][..])],
+                0,
+                |_| None,
+            ),
+            Verdict::Refused
+        );
+        // Size-matched fallback identifies the concrete build index (mapped to Some(build)).
+        assert_eq!(fallback(&unpinned, list), Some(0));
+        assert_eq!(
+            fallback(&Measured { text_size: 0x60000, ..unpinned }, list),
+            Some(0)
+        );
+        // Machine qualification, DATA size, and non-zero sizes are enforced.
+        assert_eq!(fallback(&unpinned, [(older, false), (newer, true)]), None);
+        assert_eq!(
+            fallback(&Measured { data_size: 0x180000, ..unpinned }, list),
+            None
+        );
+        assert_eq!(fallback(&Measured { text_size: 0, ..unpinned }, list), None);
+        assert_eq!(fallback(&Measured { data_size: 0, ..unpinned }, list), None);
     }
 }

@@ -117,7 +117,7 @@ BINDINGS = [
 # Blocks with a text_size that describe no firmware image (measurements, test fixtures).
 IGNORE = {
     ('fwid.rs', '"pinned"'),
-    ('g15/identity/lookup.rs', 'line 223'),
+    ('g15/identity/lookup.rs', 'line 248'),
 }
 
 

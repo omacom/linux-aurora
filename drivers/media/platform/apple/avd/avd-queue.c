@@ -397,7 +397,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	struct avd_ctx *ctx = container_of(work, struct avd_ctx, submit_work);
 	struct avd_dev *avd = ctx->dev;
 	const struct avd_codec_frame_ops *ops = ctx->coded_fmt_desc->frame_ops;
-	struct vb2_v4l2_buffer *dst;
+	struct vb2_v4l2_buffer *src, *dst;
 	struct avd_frame *f = NULL;
 	unsigned long flags;
 	unsigned int i, inflight, streams;
@@ -425,15 +425,8 @@ static void avd_queue_submit_work(struct work_struct *work)
 		avd->deferred_ctx = NULL;
 	if (avd->stopping || ctx->draining || READ_ONCE(avd->faulted) || ctx->broken ||
 	    (avd->rest_until && time_before(jiffies, avd->rest_until))) {
-		struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		/* Complete the request's controls too, or its fd never signals. */
-		if (src && src->vb2_buf.req_obj.req)
-			v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
-		v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev, ctx->fh.m2m_ctx,
-						 VB2_BUF_STATE_ERROR);
-		goto unlock;
+		goto fail_finish;
 	}
 	if (!dst_pinned && avd->inflight < avd_max_inflight(avd)) {
 		for (i = 0; i < AVD_MAX_FRAMES; i++) {
@@ -460,11 +453,8 @@ static void avd_queue_submit_work(struct work_struct *work)
 	if (!ret)
 		avd->inflight++;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
-	if (WARN_ON(ret)) {
-		v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev, ctx->fh.m2m_ctx,
-						 VB2_BUF_STATE_ERROR);
-		goto unlock;
-	}
+	if (WARN_ON(ret))
+		goto fail_finish;
 	ret = pm_runtime_resume_and_get(avd->dev);
 	if (ret < 0)
 		goto fail_no_pm;
@@ -491,6 +481,13 @@ static void avd_queue_submit_work(struct work_struct *work)
 		if (ret) {
 			WRITE_ONCE(avd->faulted, true);
 			dev_err(avd->dev, "decoder retired after a failed wake (%d)\n", ret);
+			/*
+			 * Legacy codecs complete request controls inside ops->run(),
+			 * which fail skips; avd_retire() only completes frame_ops requests.
+			 */
+			if (!ops && f->src && f->src->vb2_buf.req_obj.req)
+				v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req,
+							   &ctx->ctrl_hdl);
 			goto fail;
 		}
 		avd->rest_until = 0;
@@ -587,6 +584,11 @@ static void avd_queue_submit_work(struct work_struct *work)
 	avd->inflight--;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	avd_pm_queue_changed(avd);
+ fail_finish:
+	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	/* Complete the request's controls too, or its fd never signals. */
+	if (src && src->vb2_buf.req_obj.req)
+		v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
 	v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev, ctx->fh.m2m_ctx,
 					 VB2_BUF_STATE_ERROR);
  unlock:

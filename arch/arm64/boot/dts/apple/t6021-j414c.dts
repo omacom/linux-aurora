@@ -50,27 +50,61 @@
 	firmware-name = "apple/tpmtfw-j414c.bin";
 };
 
-/*
- * From the J414c platform device tree (/arm-io/spi2/mesa): the power line is
- * gpio0 pin 122 (function-mesa_pwr, active high) and the data-ready line is
- * pin 121, the same lines as J414s.
- */
-&spi2 {
-	status = "okay";
-};
-
-&mesa {
-	status = "okay";
-	enable-gpios = <&pinctrl_ap 122 GPIO_ACTIVE_HIGH>;
-	interrupt-parent = <&pinctrl_ap>;
-	interrupts = <121 IRQ_TYPE_EDGE_RISING>;
-};
-
 &sleep {
 	apple,sleep-tested;
 	status = "okay";
 };
 
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
+ * memory state; the CPU clients' floor raises it while the CPUs are busy:
+ * request class 0x21 (fabric) at 3 and class 0x25 (DCS) at 3, the top of
+ * this SoC's four fabric and four DCS states.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 3>;
+};
+
+/*
+ * Let the three Type-C ports power off their ATC when idle. The ATC PHYs
+ * already advertise apple,idle-power-off (t600x-j314-j316.dtsi); atc3 drives
+ * the HDMI port and keeps ps_atc3_common on.
+ */
+&ps_atc0_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc1_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc2_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
+};
+
 #include "t6021-peripherals.dtsi"
+
+&smc_hwmon {
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

@@ -102,7 +102,8 @@ void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event)
 		complete(&m->scan_done);
 		if (m->reg_pending) {
 			m->reg_generation++;
-			schedule_work(&m->startup_work);
+			if (!m->idle.requested)
+				schedule_work(&m->startup_work);
 		}
 		return;
 	}
@@ -381,7 +382,7 @@ int mt_connect_discover(struct mt7932 *m)
 		spin_lock_irqsave(&m->response_lock, flags);
 		if (!m->discovery_finished) {
 			m->link_failed = true;
-			mt_request_recovery(m, "the firmware didn't end a discovery scan");
+			mt_request_recovery_locked(m, "the firmware didn't end a discovery scan");
 			ret = ret ?: -ETIMEDOUT;
 		}
 		m->discovering = false;
@@ -404,7 +405,8 @@ static int mt_scan_admit(struct mt7932 *m)
 {
 	if (m->link_failed || m->retired_scan_seq)
 		return -EIO;
-	if (!mt_rf_allowed(m) || !m->bss_active || m->connecting || m->disconnecting)
+	if (m->idle.requested || !mt_rf_allowed(m) || !m->bss_active ||
+	    m->connecting || m->disconnecting)
 		return -EAGAIN;
 	if (m->scan_request)
 		return -EBUSY;
@@ -599,14 +601,15 @@ static void mt_cal_work(struct work_struct *work)
 
 	mutex_lock(&m->command_mutex);
 	/* Stopped for a sleep, the requests wait for the restart. */
-	if (!READ_ONCE(m->rf_ready) || READ_ONCE(m->hif_suspended))
+	if (!READ_ONCE(m->rf_ready) || READ_ONCE(m->hif_suspended) ||
+	    READ_ONCE(m->idle.requested))
 		goto unlock;
 	ret = mt_request_input(m, &oca, "mediatek/mt7932/oca2.bin");
 	if (ret)
 		goto fail;
 	for (;;) {
 		spin_lock_irqsave(&m->response_lock, flags);
-		count = m->cal_request_count;
+		count = m->idle.requested ? 0 : m->cal_request_count;
 		if (count) {
 			memcpy(request, m->cal_requests[m->cal_request_head], 16);
 			m->cal_request_head = (m->cal_request_head + 1) % ARRAY_SIZE(m->cal_requests);
@@ -810,36 +813,47 @@ void mt_packet_receive(struct mt7932 *m, const u8 *packet, size_t length)
 				    memcmp(&ap, &m->six_ap, sizeof(ap))) {
 					m->connected = false;
 					m->disconnecting = true;
+					m->disconnect_seen = false;
+					m->disconnect_event_received = false;
 					m->six_ap_valid = false;
 					m->disconnect_local = true;
 					m->disconnect_reason =
 						WLAN_REASON_DEAUTH_LEAVING;
 					netif_carrier_off(m->netdev);
 					netif_stop_queue(m->netdev);
-					schedule_work(&m->disconnect_work);
+					reinit_completion(&m->disconnect_done);
+					mt_queue_disconnect_locked(m);
 				}
 			}
-			mt_cqm_signal(m, mt7932_rx_signal(&frame, m->antenna_mask));
-			if (m->connected && leaving) {
-				m->connected = false;
-				m->disconnecting = true;
-				m->disconnect_seen = false;
-				m->disconnect_event_received = false;
-				m->disconnect_local = true;
-				m->disconnect_reason = WLAN_REASON_DISASSOC_STA_HAS_LEFT;
-				netif_carrier_off(m->netdev);
-				netif_stop_queue(m->netdev);
-				reinit_completion(&m->disconnect_done);
-				schedule_work(&m->disconnect_work);
-				dev_info(&m->pdev->dev, "RADAR_CHANNEL_SWITCH: AP announced a switch; leaving channel %u\n",
-					 m->connect_channel);
-			} else if (tim && tim->datalen >= 4 && !m->power_tim) {
-				m->power_tim = true;
-				schedule_work(&m->power_work);
+			if (m->connected) {
+				if (!m->idle.requested)
+					mt_cqm_signal(m, mt7932_rx_signal(&frame,
+									  m->antenna_mask));
+				if (leaving) {
+					m->connected = false;
+					m->disconnecting = true;
+					m->disconnect_seen = false;
+					m->disconnect_event_received = false;
+					m->disconnect_local = true;
+					m->disconnect_reason = WLAN_REASON_DISASSOC_STA_HAS_LEFT;
+					netif_carrier_off(m->netdev);
+					netif_stop_queue(m->netdev);
+					reinit_completion(&m->disconnect_done);
+					mt_queue_disconnect_locked(m);
+					dev_info(&m->pdev->dev,
+						 "RADAR_CHANNEL_SWITCH: AP announced a switch; leaving channel %u\n",
+						 m->connect_channel);
+				} else if (tim && tim->datalen >= 4 && !m->power_tim) {
+					m->power_tim = true;
+					if (!m->idle.requested)
+						schedule_work(&m->power_work);
+				}
 			}
 		}
 		spin_unlock_irqrestore(&m->response_lock, flags);
 	}
+	if (READ_ONCE(m->idle.requested))
+		return;
 	/* An AP leaving a radar channel is no candidate there: forget it, or
 	 * userspace rejoins it on that channel and then avoids its BSSID after
 	 * the failure, even once the AP is heard on its new channel.

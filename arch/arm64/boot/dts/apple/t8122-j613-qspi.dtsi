@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* J613/J615 QSPIMC boot NOR and NVRAM layout. */
+/*
+ * T8122 QSPIMC boot NOR and NVRAM layout: every T8122 board's ADT has them
+ * at /arm-io/qspi, and no spi1.
+ */
 
 / {
 	aliases {
@@ -39,7 +42,7 @@
 	};
 };
 
-/* This board variant uses QSPIMC instead of SPI1 for NVRAM. */
+/* QSPIMC instead of SPI1 for NVRAM. */
 &spi1 {
 	status = "disabled";
 };

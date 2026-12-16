@@ -2663,6 +2663,9 @@ CIO_STOP_FIXTURE = r'''
 #include <stdint.h>
 #include <stdio.h>
 typedef uint64_t u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
+#define atomic_set(a, val) ((a)->v = (val))
 #define ENODEV 19
 #define EIO 5
 #define APPLE_DPIN_MAX 2
@@ -2694,6 +2697,9 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    unsigned int link_lost_cycles;
+    u64 link_lost_cycle_activity;
+    atomic_t fw_dead_end, fw_dead_end_logged;
     void *rtk;
     void *t6040_phy;
     char *rc_base;
@@ -2771,13 +2777,16 @@ int main(void)
     /* Link-lost restart records a post-start re-check; normal stop clears it. */
     acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .nhi_pdev = &nhi,
                                .current_cable_info = 0x51, .rtk = &rtk,
-                               .link_lost_restart = true };
+                               .link_lost_restart = true,
+                               .link_lost_cycles = 2 };
     assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
     assert(!acio.link_lost_restart && acio.link_lost_recheck);
+    assert(acio.link_lost_cycles == 2);
     acio.current_cable_info = 0x51;
     acio.rtk = &rtk;
     assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
     assert(!acio.link_lost_restart && !acio.link_lost_recheck);
+    assert(acio.link_lost_cycles == 0);
 
     puts("PASS: ACIO stop keeps the port or its domains up for a router that does not sleep");
     return 0;
@@ -2828,6 +2837,8 @@ CIO_SWITCH_RECHECK_FIXTURE = r'''
 #include <stdio.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
 #define EBUSY 16
 #define EINVAL 22
 #define EOPNOTSUPP 95
@@ -2898,6 +2909,7 @@ struct apple_cio {
     bool sleep_restart_owed, sleep_peer_wanted;
     bool resume_recovery_active, resume_recovery_failed;
     bool link_lost_restart, link_lost_recheck;
+    atomic_t fw_dead_end;
 };
 static int system_freezable_wq;
 static int start_ret, start_calls, stop_calls;
@@ -2925,6 +2937,8 @@ static bool apple_cio_recovering(struct apple_cio *acio)
 {
     return acio->resume_recovery_active;
 }
+/* linux#6133: WAKE re-exposes the idle-port standby domain. */
+static void apple_cio_standby_start(struct apple_cio *acio) { (void)acio; }
 static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 {
     (void)awake;
@@ -3050,7 +3064,8 @@ def test_cio_tbt_switch_recheck(out, acio):
             '\t\t\tacio->link_lost_recheck = false;',
             ''),
         'cio-switch-drop-recheck-arm': (
-            '\t\t\t} else if (recheck && !acio->hw->strict_power_cycle) {',
+            '\t\t\t} else if (recheck && !acio->hw->strict_power_cycle &&\n'
+            '\t\t\t\t   !atomic_read(&acio->fw_dead_end)) {',
             '\t\t\t} else if (false && recheck && !acio->hw->strict_power_cycle) {'),
     }
     cases = {'cio-switch-recheck-production': code}
@@ -3065,6 +3080,8 @@ CIO_LINK_RETRY_FIXTURE = r'''
 #include <stdbool.h>
 #include <stdio.h>
 typedef unsigned long long u64;
+typedef struct { int v; } atomic_t;
+#define atomic_read(a) ((a)->v)
 struct work_struct { int unused; };
 struct apple_cio {
     struct work_struct link_lost_work;
@@ -3072,6 +3089,7 @@ struct apple_cio {
     unsigned current_cable_info, target_cable_info, start_gen, link_lost_gen;
     unsigned link_lost_cycles;
     u64 link_lost_cycle_activity;
+    atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
 };
 #define container_of(p, type, member) ((type *)(p))

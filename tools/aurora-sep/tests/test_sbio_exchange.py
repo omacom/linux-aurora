@@ -64,7 +64,7 @@ impl<'a, T> std::ops::DerefMut for Guard<'a, T> {
 }
 struct CondVar(std::sync::Condvar);
 impl CondVar {
-    fn wait_interruptible_timeout<T>(&self, g: &mut Guard<'_, T>, j: u64) -> CondVarTimeoutResult {
+    fn wait_timeout<T>(&self, g: &mut Guard<'_, T>, j: u64) -> CondVarTimeoutResult {
         let inner = g.0.take().unwrap();
         let (inner, r) = self.0.wait_timeout(inner, Duration::from_millis(j)).unwrap();
         g.0 = Some(inner);

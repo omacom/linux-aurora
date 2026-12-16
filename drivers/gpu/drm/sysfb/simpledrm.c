@@ -11,6 +11,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -576,10 +577,34 @@ static int simpledrm_device_attach_genpd(struct simpledrm_device *sdev)
 
 	return devm_add_action_or_reset(dev, simpledrm_device_detach_genpd, sdev);
 }
+
+static void simpledrm_device_keep_genpd_awake(struct simpledrm_device *sdev,
+					      struct device *dev)
+{
+	int i;
+
+	if (dev->pm_domain)
+		device_set_awake_path(dev);
+
+	if (sdev->pwr_dom_count <= 1)
+		return;
+
+	for (i = 0; i < sdev->pwr_dom_count; i++) {
+		if (!IS_ERR_OR_NULL(sdev->pwr_dom_devs[i]))
+			device_set_awake_path(sdev->pwr_dom_devs[i]);
+	}
+}
 #else
 static int simpledrm_device_attach_genpd(struct simpledrm_device *sdev)
 {
 	return 0;
+}
+
+static void simpledrm_device_keep_genpd_awake(struct simpledrm_device *sdev,
+					      struct device *dev)
+{
+	if (dev->pm_domain)
+		device_set_awake_path(dev);
 }
 #endif
 
@@ -938,7 +963,35 @@ static int simpledrm_pm_resume(struct device *dev)
 	return drm_mode_config_helper_resume(drm);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(simpledrm_pm_ops, simpledrm_pm_suspend, simpledrm_pm_resume);
+static int simpledrm_pm_freeze(struct device *dev)
+{
+	struct simpledrm_device *sdev = dev_get_drvdata(dev);
+	int ret;
+
+	ret = simpledrm_pm_suspend(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * simpledrm has no knowledge of the display hardware or coprocessor
+	 * behind its bootloader-enabled power domains. Keep them awake across
+	 * hibernation freeze (including the resuming kernel's freeze before
+	 * swsusp_arch_resume()) so genpd_freeze_noirq() does not power-gate
+	 * display domains out from under a live scanout or quiesced display
+	 * coprocessor.
+	 */
+	simpledrm_device_keep_genpd_awake(sdev, dev);
+	return 0;
+}
+
+static const struct dev_pm_ops simpledrm_pm_ops = {
+	.suspend = pm_sleep_ptr(simpledrm_pm_suspend),
+	.resume = pm_sleep_ptr(simpledrm_pm_resume),
+	.freeze = pm_sleep_ptr(simpledrm_pm_freeze),
+	.thaw = pm_sleep_ptr(simpledrm_pm_resume),
+	.poweroff = pm_sleep_ptr(simpledrm_pm_suspend),
+	.restore = pm_sleep_ptr(simpledrm_pm_resume),
+};
 
 static int simpledrm_probe(struct platform_device *pdev)
 {

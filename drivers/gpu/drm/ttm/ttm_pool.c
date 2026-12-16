@@ -780,6 +780,22 @@ static unsigned int ttm_pool_alloc_find_order(unsigned int highest,
 	return min_t(unsigned int, highest, __fls(alloc->remaining_pages));
 }
 
+static int ttm_pool_max_order(struct ttm_pool *pool,
+			      const struct ttm_pool_alloc_state *alloc)
+{
+	size_t pages;
+
+	if (!alloc->dma_addr || ttm_pool_uses_dma_alloc(pool))
+		return MAX_PAGE_ORDER;
+
+	/* Each multi-page allocation is mapped by a single dma_map_page(). */
+	pages = dma_max_mapping_size(pool->dev) >> PAGE_SHIFT;
+	if (!pages)
+		return -E2BIG;
+
+	return min_t(unsigned int, MAX_PAGE_ORDER, __fls(pages));
+}
+
 static int __ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 			    const struct ttm_operation_ctx *ctx,
 			    struct ttm_pool_alloc_state *alloc,
@@ -807,9 +823,13 @@ static int __ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 	else
 		gfp_flags |= GFP_HIGHUSER;
 
+	r = ttm_pool_max_order(pool, alloc);
+	if (r < 0)
+		return r;
+
 	page_caching = tt->caching;
 	allow_pools = true;
-	for (order = ttm_pool_alloc_find_order(MAX_PAGE_ORDER, alloc);
+	for (order = ttm_pool_alloc_find_order(r, alloc);
 	     alloc->remaining_pages;
 	     order = ttm_pool_alloc_find_order(order, alloc)) {
 		struct ttm_pool_type *pt;
@@ -966,6 +986,41 @@ int ttm_pool_restore_and_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 
 	return __ttm_pool_alloc(pool, tt, ctx, &alloc, restore);
 }
+
+/**
+ * ttm_pool_unmap_dma - end streaming mappings without releasing the pages
+ * @pool: pool used for the allocation
+ * @tt: populated native translation table from ttm_sg_tt_init()
+ *
+ * Called on device removal after DMA has stopped. The caller must exclude
+ * concurrent use and unpopulation. Pinned exports and existing CPU mappings
+ * still own their pages. DMA allocations have no separate streaming map.
+ * The table may only be freed after this, never mapped again.
+ */
+void ttm_pool_unmap_dma(struct ttm_pool *pool, struct ttm_tt *tt)
+{
+	pgoff_t i, nr;
+
+	if (!tt->dma_address || !tt->pages || ttm_pool_uses_dma_alloc(pool) ||
+	    (tt->page_flags & TTM_TT_FLAG_EXTERNAL))
+		return;
+
+	for (i = 0; i < tt->num_pages; i += nr) {
+		struct page *page = tt->pages[i];
+
+		nr = 1;
+		if (!page || ttm_backup_page_ptr_is_handle(page))
+			continue;
+		nr = 1UL << ttm_pool_page_order(pool, page);
+		ttm_pool_unmap(pool, tt->dma_address[i], nr);
+	}
+
+	/* The addresses share the page directory allocation. Leave the
+	 * pages for ttm_pool_free(), without issuing a second DMA unmap.
+	 */
+	tt->dma_address = NULL;
+}
+EXPORT_SYMBOL(ttm_pool_unmap_dma);
 
 /**
  * ttm_pool_free - Free the backing pages from a ttm_tt object

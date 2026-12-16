@@ -73,6 +73,19 @@
 		status = "disabled";
 	};
 
+	dcp_power: display-power@292290000 {
+		compatible = "apple,t6031-display-power";
+		reg = <0x2 0x92290000 0x0 0x4000>,
+		      <0x2 0x92280000 0x0 0xc000>;
+		reg-names = "pwrgate", "ps";
+	};
+
+	dispext_power: display-power@292828000 {
+		compatible = "apple,t6031-dispext-power";
+		reg = <0x2 0x92828000 0x0 0x4000>;
+		reg-names = "pwrgate";
+	};
+
 	/* DISP_FE, a child of DISP_CPU, keeps all three display states on. */
 	dcp: dcp@386c00000 {
 		compatible = "apple,t6031-dcp";
@@ -95,6 +108,7 @@
 		apple,bw-scratch = <&pmgr_dcp 0 4 0x1208>;
 		/* The 14.x/27.2 firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
+		apple,display-power = <&dcp_power>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -174,4 +188,9 @@
 	piodma {
 		iommus = <&dispext0_dart 4>;
 	};
+};
+
+&t6031_sleep {
+	apple,display-coprocessors = <&dcp>, <&dcpext0>;
+	apple,display-darts = <&dcp_dart>, <&dcpext0_dart>;
 };

@@ -26,8 +26,9 @@
 void
 nvkm_bar_flush(struct nvkm_bar *bar)
 {
-	if (bar && bar->func->flush)
-		bar->func->flush(bar);
+	if (!bar || !bar->func->flush || nvkm_device_is_gone(bar->subdev.device))
+		return;
+	bar->func->flush(bar);
 }
 
 struct nvkm_vmm *

@@ -368,23 +368,23 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	/* FIFO registers of other live frames are never touched. */
 	avd->variant->configure_stream(avd, f->fifo_iova, f->idx, vp);
 
-	writel(AVDQ_MAGIC, d + D_MAGIC);
-	writel(f->tag, d + D_TAG);
-	writel(codec, d + D_CODEC);
-	writel(vp, d + D_VP);
-	writel(q->wp, d + D_PROG_LO);
-	writel(0, d + D_PROG_HI);
-	writel(f->prog_words, d + D_WORDS);
-	writel(kick, d + D_KICK);
-	writel(0, d + D_STATUS);
-	writel(0, d + D_CTAG);
-	writel(AVDQ_FLAG_SRAM | (q->vp_done && ctx->coded_fmt_desc->ops->vp_done ?
+	writel_relaxed(AVDQ_MAGIC, d + D_MAGIC);
+	writel_relaxed(f->tag, d + D_TAG);
+	writel_relaxed(codec, d + D_CODEC);
+	writel_relaxed(vp, d + D_VP);
+	writel_relaxed(q->wp, d + D_PROG_LO);
+	writel_relaxed(0, d + D_PROG_HI);
+	writel_relaxed(f->prog_words, d + D_WORDS);
+	writel_relaxed(kick, d + D_KICK);
+	writel_relaxed(0, d + D_STATUS);
+	writel_relaxed(0, d + D_CTAG);
+	writel_relaxed(AVDQ_FLAG_SRAM | (q->vp_done && ctx->coded_fmt_desc->ops->vp_done ?
 				AVDQ_FLAG_VP_DONE : 0), d + D_FLAGS);
-	writel(extra, d + D_PP_EXTRA);
-	writel(extra ? cont : 0, d + D_PP_CONT);
-	writel(0, d + D_RSVD0);
-	writel(0, d + D_RSVD1);
-	writel(AVDQ_STATE_SUBMITTED, d + D_STATE);
+	writel_relaxed(extra, d + D_PP_EXTRA);
+	writel_relaxed(extra ? cont : 0, d + D_PP_CONT);
+	writel_relaxed(0, d + D_RSVD0);
+	writel_relaxed(0, d + D_RSVD1);
+	writel_relaxed(AVDQ_STATE_SUBMITTED, d + D_STATE);
 	/* Descriptor before the doorbell that hands it to the firmware. */
 	wmb();
 	(void)readl(d + D_STATE);	/* flush posted aperture writes */

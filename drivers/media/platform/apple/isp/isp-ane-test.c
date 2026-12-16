@@ -104,10 +104,77 @@ static void isp_test_ane_fallback(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, isp->ane_failed);
 }
 
+/* Unassigned ID 0 surfaces on gc or gc_released must never match. */
+static void isp_test_ane_surface_unassigned_id_zero(struct kunit *test)
+{
+	struct isp_surf *surfs[2], *unassigned_gc, *unassigned_rel;
+	struct apple_isp *isp = isp_ane_test_alloc(test, surfs);
+	struct sg_table *sgt;
+	size_t size;
+
+	isp->dev = kunit_device_register(test, "apple-isp-ane-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+
+	unassigned_gc = kunit_kzalloc(test, sizeof(*unassigned_gc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, unassigned_gc);
+	unassigned_gc->size = SZ_64K;
+	refcount_set(&unassigned_gc->refcount, 1);
+	list_add_tail(&unassigned_gc->head, &isp->gc);
+
+	unassigned_rel = kunit_kzalloc(test, sizeof(*unassigned_rel), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, unassigned_rel);
+	unassigned_rel->size = SZ_64K;
+	refcount_set(&unassigned_rel->refcount, 1);
+	list_add_tail(&unassigned_rel->head, &isp->gc_released);
+
+	KUNIT_EXPECT_EQ(test, isp_ane_get_surface(isp, 0, &sgt, &size), -ENOENT);
+	KUNIT_EXPECT_EQ(test, refcount_read(&unassigned_gc->refcount), 1);
+	KUNIT_EXPECT_EQ(test, refcount_read(&unassigned_rel->refcount), 1);
+
+	/* Removing the gc entry leaves only the gc_released unassigned entry. */
+	list_del(&unassigned_gc->head);
+	KUNIT_EXPECT_EQ(test, isp_ane_get_surface(isp, 0, &sgt, &size), -ENOENT);
+	KUNIT_EXPECT_EQ(test, refcount_read(&unassigned_rel->refcount), 1);
+
+	isp_ane_put_surface(isp, 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&unassigned_rel->refcount), 1);
+}
+
+/* Unmatched or duplicate puts must not drop the ISP's baseline reference. */
+static void isp_test_ane_surface_put_underflow_guard(struct kunit *test)
+{
+	struct isp_surf *surfs[2];
+	struct apple_isp *isp = isp_ane_test_alloc(test, surfs);
+	struct sg_table *sgt;
+	size_t size;
+
+	isp->dev = kunit_device_register(test, "apple-isp-ane-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+
+	/* Unmatched put on a live surface with only the ISP baseline ref. */
+	isp_ane_put_surface(isp, 0x3c);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
+
+	/* Balanced get/put followed by an extra duplicate put stays at 1. */
+	KUNIT_ASSERT_EQ(test, isp_ane_get_surface(isp, 0x3c, &sgt, &size), 0);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 2);
+	isp_ane_put_surface(isp, 0x3c);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
+	isp_ane_put_surface(isp, 0x3c);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
+
+	/* Same guard applies to surfaces already moved to gc_released. */
+	list_move_tail(&surfs[1]->head, &isp->gc_released);
+	isp_ane_put_surface(isp, 0x3d);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[1]->refcount), 1);
+}
+
 static struct kunit_case isp_ane_test_cases[] = {
 	KUNIT_CASE(isp_test_ane_fallback),
 	KUNIT_CASE(isp_test_ane_surface_by_id),
 	KUNIT_CASE(isp_test_ane_surface_released),
+	KUNIT_CASE(isp_test_ane_surface_unassigned_id_zero),
+	KUNIT_CASE(isp_test_ane_surface_put_underflow_guard),
 	{}
 };
 

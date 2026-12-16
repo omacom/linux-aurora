@@ -41,6 +41,15 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		pmp_report_agx: report@d {
+			compatible = "apple,t6031-pmp-v2-report-entry",
+				     "apple,t6000-pmp-v2-report-entry";
+			reg = <0xd>;
+			label = "pmp-agx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
+
 		pmp_report_ane_sys: report@e {
 			compatible = "apple,t6031-pmp-v2-report-entry",
 			             "apple,t6000-pmp-v2-report-entry";
@@ -689,7 +698,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
-		status = "disabled";
 	};
 
 	i2c5: i2c@391024000 {

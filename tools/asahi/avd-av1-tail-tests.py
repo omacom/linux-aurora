@@ -87,9 +87,16 @@ struct avd_run {struct {struct vb2_v4l2_buffer *src,*dst;} bufs; dma_addr_t y_ou
 struct v4l2_ctrl {unsigned int elems, elem_size; struct {void *p;} p_cur;};
 static void v4l2_ctrl_lock(struct v4l2_ctrl *c){(void)c;}
 static void v4l2_ctrl_unlock(struct v4l2_ctrl *c){(void)c;}
-/* avd_av1_run() frees the run's copy; these tests only run the preamble. */
-static struct v4l2_ctrl_av1_tile_group_entry tile_copy[4];
-static void *kmemdup_array(const void *p,size_t n,size_t size,int f){(void)f;assert(n*size<=sizeof(tile_copy));memcpy(tile_copy,p,n*size);return tile_copy;}
+/* This fixture uses one tile and one decoder context at a time. */
+static void *krealloc_array(void *p, size_t n, size_t size, int flags)
+{
+    static struct v4l2_ctrl_av1_tile_group_entry tile_copy;
+
+    (void)flags;
+    assert(!p || p == &tile_copy);
+    assert(n == 1 && size == sizeof(tile_copy));
+    return &tile_copy;
+}
 /* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
 static int avd_check_run_image_fmt(void *ctx,enum avd_image_fmt f){(void)ctx;(void)f;return 0;}
 /* The tile grid check only applies to Interchange formats; these tests use linear ones. */
@@ -305,7 +312,8 @@ def main():
     text = {name: p.read_text() for name, p in paths.items()}
     src = text['avd-av1.c']
     macros = src[src.index('#define AVD_CDFS_SIZE'):src.index('struct avd_av1_run {')]
-    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
+    macros += re.search(r'^#define AVD_AV1_MIN_FRAME[ \t]+\d+\n', src, re.M).group()
+    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_default_cdf', 'avd_av1_writes_seg', 'avd_av1_ref_bank', 'avd_av1_prepare_prob', 'avd_av1_prepare_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group_buf', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
     # Each mutation names the extracted text it rewrites; a stale one is refused, never run as a no-op.
     mutations = {
         'round-up': (None, 'ALIGN_DOWN((dst), AVD_ALIGN)', 'ALIGN((dst), AVD_ALIGN)'),

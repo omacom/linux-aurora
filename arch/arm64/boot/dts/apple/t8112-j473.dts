@@ -109,6 +109,7 @@
 		apple,antenna-sku = "XX";
 		brcm,board-type = "apple,miyake";
 		brcm,ccode-map-trivial;
+		wakeup-source;
 	};
 
 	bluetooth0: bluetooth@0,1 {

@@ -473,6 +473,9 @@ struct dcpaud_close_test_ctx {
 	unsigned int dma_get_calls;
 	unsigned int dma_put_calls;
 	unsigned int ext_idle_audio_users;
+	struct device *get_elements_dev;
+	unsigned int get_elements_calls;
+	int get_elements_ret;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	struct device *srv_open_dev;
 	struct device *srv_close_dev;
@@ -545,6 +548,16 @@ static void dcpaud_card_dma_put_stub(struct device *dev)
 	t->dma_put_calls++;
 	if (dev && t->ext_idle_audio_users)
 		t->ext_idle_audio_users--;
+}
+
+static int dcpaud_card_legacy_get_elements_stub(struct device *dev,
+						void *elements, size_t maxsize)
+{
+	struct dcpaud_close_test_ctx *t = dcpaud_close_current;
+
+	t->get_elements_dev = dev;
+	t->get_elements_calls++;
+	return t->get_elements_ret;
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -719,6 +732,144 @@ static void dcpaud_unbind_legacy_pcm_close_puts_dma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->dma_put_calls, 1U);
 	KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
 	KUNIT_EXPECT_EQ(test, t->ext_idle_audio_users, 0U);
+
+	substream->runtime = NULL;
+	put_device(&card->card_dev);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dcp_pdev->dev.kobj.kref), dcp_base);
+	KUNIT_EXPECT_EQ(test, kref_read(&ctx.dma_pdev->dev.kobj.kref), dma_base);
+}
+
+/*
+ * Opening a legacy PCM after dcpaud_unbind() cleared dcpaud->dcp_dev must
+ * resolve card-owned cpriv->dcp_dev for DMA and audiosrv calls rather than
+ * passing NULL.
+ */
+static void dcpaud_unbind_legacy_pcm_open_uses_card_dcp_dev_test(struct kunit *test)
+{
+	struct dcpaud_bind_test_ctx ctx = { };
+	struct dcpaud_close_test_ctx *t;
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud;
+	struct snd_card *card;
+	struct dcpaud_card *cpriv;
+	struct snd_pcm_substream *substream;
+	struct snd_pcm_runtime *runtime;
+	unsigned int dcp_base, dma_base;
+	void *group;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	runtime = kunit_kzalloc(test, sizeof(*runtime), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, runtime);
+
+	dcpaud_bind_test_setup_devs(test, &ctx, &pdev);
+
+	group = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	dcpaud = dcpaud_alloc(&pdev->dev);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcpaud);
+	platform_set_drvdata(pdev, dcpaud);
+
+	dcp_base = kref_read(&ctx.dcp_pdev->dev.kobj.kref);
+	dma_base = kref_read(&ctx.dma_pdev->dev.kobj.kref);
+
+	KUNIT_ASSERT_EQ(test, dcpaud_bind(&pdev->dev), 0);
+	card = dcpaud->card;
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	cpriv = card->private_data;
+	KUNIT_ASSERT_NOT_NULL(test, cpriv);
+	substream = dcpaud->substream;
+	KUNIT_ASSERT_NOT_NULL(test, substream);
+
+	t->get_elements_ret = -ENODEV;
+	dcpaud_close_current = t;
+	kunit_activate_static_stub(test, dcp_audio_dma_get,
+				   dcpaud_card_dma_get_stub);
+	kunit_activate_static_stub(test, dcp_audio_dma_put,
+				   dcpaud_card_dma_put_stub);
+	kunit_activate_static_stub(test, dcp_audiosrv_get_elements,
+				   dcpaud_card_legacy_get_elements_stub);
+
+	get_device(&card->card_dev);
+	dcpaud_comp_unbind(&pdev->dev, NULL, NULL);
+	devres_release_group(&pdev->dev, group);
+	device_link_wait_removal();
+
+	KUNIT_ASSERT_NULL(test, dcpaud->dcp_dev);
+	KUNIT_ASSERT_PTR_EQ(test, cpriv->dcp_dev, &ctx.dcp_pdev->dev);
+
+	dcpaud->connected = true;
+	dcpaud_card_init_runtime(test, runtime);
+	substream->runtime = runtime;
+
+	/*
+	 * dcpaud_init_dma() fails with -ENODEV once dma_dev is gone, so
+	 * dcp_pcm_open() exercises dcp_audio_dma_get() and its err_put_dma
+	 * unwind on card-owned cpriv->dcp_dev.
+	 */
+	KUNIT_EXPECT_EQ(test, dcp_pcm_open(substream), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->dma_get_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->dma_get_dev, &ctx.dcp_pdev->dev);
+	KUNIT_EXPECT_EQ(test, t->dma_put_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
+
+	/* With a real requested channel, dcp_pcm_open() reaches dcpaud_read_remote_info_dev(). */
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO) && IS_ENABLED(CONFIG_DMADEVICES)
+	{
+		struct platform_device *dma_pdev;
+
+		t->channel.device = &t->dma;
+		t->dma.device_terminate_all = dcpaud_card_dma_terminate;
+		t->dma.device_synchronize = dcpaud_card_dma_sync;
+		t->dma.device_tx_status = dcpaud_card_dma_status;
+		t->dma.device_prep_dma_cyclic = dcpaud_card_dma_prep;
+		t->dma.device_issue_pending = dcpaud_card_dma_issue;
+		dma_pdev = kunit_platform_device_alloc(test, "dcpaud-card-dma",
+						       PLATFORM_DEVID_AUTO);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dma_pdev);
+		KUNIT_ASSERT_EQ(test,
+				dma_coerce_mask_and_coherent(&dma_pdev->dev,
+							     DMA_BIT_MASK(64)),
+				0);
+		t->dma.dev = &dma_pdev->dev;
+		KUNIT_ASSERT_EQ(test,
+				kunit_platform_driver_register(test,
+							       &dcpaud_card_dma_driver),
+				0);
+		KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, dma_pdev), 0);
+		dma_cap_set(DMA_PRIVATE, t->dma.cap_mask);
+		dma_cap_set(DMA_SLAVE, t->dma.cap_mask);
+		dma_cap_set(DMA_CYCLIC, t->dma.cap_mask);
+		t->dma.directions = BIT(DMA_MEM_TO_DEV);
+		t->dma.dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+		t->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
+		INIT_LIST_HEAD(&t->dma.channels);
+		list_add_tail(&t->channel.device_node, &t->dma.channels);
+		KUNIT_ASSERT_EQ(test, dma_async_device_register(&t->dma), 0);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  dcpaud_card_dma_unreg,
+							  &t->dma),
+				0);
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test,
+							  dcpaud_card_dma_release,
+							  dcpaud),
+				0);
+		dcpaud->chan = dma_request_channel(t->dma.cap_mask,
+						   dcpaud_card_dma_filter,
+						   &t->channel);
+		KUNIT_ASSERT_PTR_EQ(test, dcpaud->chan, &t->channel);
+
+		KUNIT_EXPECT_EQ(test, dcp_pcm_open(substream), 0);
+		KUNIT_EXPECT_EQ(test, t->get_elements_calls, 1U);
+		KUNIT_EXPECT_PTR_EQ(test, t->get_elements_dev, &ctx.dcp_pdev->dev);
+		KUNIT_EXPECT_EQ(test, t->dma_put_calls, 2U);
+		KUNIT_EXPECT_PTR_EQ(test, t->dma_put_dev, &ctx.dcp_pdev->dev);
+		KUNIT_EXPECT_TRUE(test, dcpaud->open_unplugged);
+		dcpaud_free_void_buffer(substream);
+	}
+#endif
 
 	substream->runtime = NULL;
 	put_device(&card->card_dev);
@@ -934,6 +1085,7 @@ static struct kunit_case dcpaud_card_cases[] = {
 	KUNIT_CASE(dcpaud_unbind_open_card_lifetime_test),
 	KUNIT_CASE(dcpaud_bind_pm_runtime_balance_test),
 	KUNIT_CASE(dcpaud_unbind_legacy_pcm_close_puts_dma_test),
+	KUNIT_CASE(dcpaud_unbind_legacy_pcm_open_uses_card_dcp_dev_test),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	KUNIT_CASE(dcpaud_unbind_native_pcm_close_test),
 #endif

@@ -73,6 +73,12 @@ properties:
   interrupts:
     maxItems: 1
 
+  apple,wd1-hibernation-backstop:
+    type: boolean
+    description:
+      Allow WD1 (hardware reset watchdog) to act as the hibernation restore
+      backstop when no simple-reconfig or SMC AP deadline register is present.
+
 required:
   - compatible
   - reg

@@ -373,6 +373,7 @@ int drm_sysfs_connector_add(struct drm_connector *connector)
 		drm_err(dev, "failed to register connector device: %d\n", r);
 		goto err_free;
 	}
+	device_enable_async_suspend(kdev);
 
 	connector->kdev = kdev;
 
@@ -583,6 +584,7 @@ struct device *drm_sysfs_minor_alloc(struct drm_minor *minor)
 	if (r < 0)
 		goto err_free;
 
+	device_enable_async_suspend(kdev);
 	return kdev;
 
 err_free:

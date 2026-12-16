@@ -42,6 +42,7 @@
 
 	dcpext2: dcp@48bc00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&dcpext_power_south>;
 		reg = <0x4 0x8bc00000 0x0 0x4000>,
 		      <0x4 0x8a000000 0x0 0x3000000>,
 		      <0x4 0x8b320000 0x0 0x4000>,
@@ -107,6 +108,7 @@
 
 	dcpext3: dcp@48ec00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&dcpext_power_south>;
 		reg = <0x4 0x8ec00000 0x0 0x4000>,
 		      <0x4 0x8d000000 0x0 0x3000000>,
 		      <0x4 0x8e320000 0x0 0x4000>,
@@ -174,6 +176,7 @@
 
 	dcpext6: dcp@48bc00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&dcpext_power_south_die1>;
 		reg = <0x4 0x8bc00000 0x0 0x4000>,
 		      <0x4 0x8a000000 0x0 0x3000000>,
 		      <0x4 0x8b320000 0x0 0x4000>,
@@ -239,6 +242,7 @@
 
 	dcpext7: dcp@48ec00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&dcpext_power_south_die1>;
 		reg = <0x4 0x8ec00000 0x0 0x4000>,
 		      <0x4 0x8d000000 0x0 0x3000000>,
 		      <0x4 0x8e320000 0x0 0x4000>,

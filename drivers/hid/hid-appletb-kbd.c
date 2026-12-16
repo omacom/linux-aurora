@@ -377,8 +377,12 @@ static bool appletb_kbd_match_internal_device(struct input_handler *handler,
 	 * instead of maintaining an ever expanding list of product-id's we
 	 * just look at the device's product name.
 	 */
-	if (dev)
-		return !!strstr(to_usb_device(dev)->product, "Internal Keyboard");
+	if (dev) {
+		struct usb_device *udev = to_usb_device(dev);
+
+		return udev->product &&
+		       strstr(udev->product, "Internal Keyboard");
+	}
 
 	return false;
 }
@@ -404,6 +408,7 @@ static int appletb_kbd_probe(struct hid_device *hdev, const struct hid_device_id
 		return -ENOMEM;
 
 	kbd->mode_field = mode_field;
+	hid_set_drvdata(hdev, kbd);
 
 	ret = hid_hw_start(hdev, HID_CONNECT_HIDINPUT);
 	if (ret)
@@ -446,8 +451,6 @@ static int appletb_kbd_probe(struct hid_device *hdev, const struct hid_device_id
 		dev_err_probe(dev, ret, "Failed to set touchbar mode\n");
 		goto unregister_handler;
 	}
-
-	hid_set_drvdata(hdev, kbd);
 
 	return 0;
 
@@ -530,3 +533,191 @@ MODULE_AUTHOR("Kerem Karabay <kekrby@gmail.com>");
 MODULE_AUTHOR("Aditya Garg <gargaditya08@live.com>");
 MODULE_DESCRIPTION("MacBook Pro Touch Bar Keyboard Mode driver");
 MODULE_LICENSE("GPL");
+
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+static void appletb_kbd_test_match_internal_device(struct kunit *test)
+{
+	static const struct device_type usb_dev_type = {
+		.name = "usb_device",
+	};
+	static const struct device_type other_dev_type = {
+		.name = "other_device",
+	};
+	struct usb_device *udev;
+	struct input_dev *inp_dev;
+
+	udev = kunit_kzalloc(test, sizeof(*udev), GFP_KERNEL);
+	inp_dev = kunit_kzalloc(test, sizeof(*inp_dev), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, udev && inp_dev);
+
+	udev->dev.type = &usb_dev_type;
+	inp_dev->dev.parent = &udev->dev;
+
+	/* USB device with NULL product string must not dereference NULL */
+	udev->product = NULL;
+	KUNIT_EXPECT_FALSE(test, appletb_kbd_match_internal_device(NULL, inp_dev));
+
+	udev->product = "External USB Keyboard";
+	KUNIT_EXPECT_FALSE(test, appletb_kbd_match_internal_device(NULL, inp_dev));
+
+	udev->product = "Apple Internal Keyboard / Trackpad";
+	KUNIT_EXPECT_TRUE(test, appletb_kbd_match_internal_device(NULL, inp_dev));
+
+	udev->dev.type = &other_dev_type;
+	KUNIT_EXPECT_FALSE(test, appletb_kbd_match_internal_device(NULL, inp_dev));
+}
+
+/* Minimal HID report descriptor with Touch Bar mode output + keyboard keys. */
+static const u8 appletb_kbd_test_rdesc[] = {
+	0x05, 0x01,       /* Usage Page (Generic Desktop) */
+	0x09, 0x06,       /* Usage (Keyboard) */
+	0xa1, 0x01,       /* Collection (Application) */
+	0x06, 0xff, 0x00, /* Usage Page (Vendor 0x00ff) */
+	0x09, 0x04,       /* Usage (0x04 = HID_USAGE_MODE) */
+	0x15, 0x00,       /* Logical Minimum (0) */
+	0x25, 0x03,       /* Logical Maximum (3) */
+	0x75, 0x08,       /* Report Size (8) */
+	0x95, 0x01,       /* Report Count (1) */
+	0x91, 0x02,       /* Output (Data,Var,Abs) */
+	0x05, 0x07,       /* Usage Page (Keyboard/Keypad) */
+	0x19, 0x29,       /* Usage Minimum (Escape) */
+	0x29, 0x45,       /* Usage Maximum (F12) */
+	0x15, 0x00,       /* Logical Minimum (0) */
+	0x25, 0x01,       /* Logical Maximum (1) */
+	0x75, 0x01,       /* Report Size (1) */
+	0x95, 0x1d,       /* Report Count (29) */
+	0x81, 0x02,       /* Input (Data,Var,Abs) */
+	0xc0,             /* End Collection */
+};
+
+struct appletb_kbd_test_ll_ctx {
+	void *drvdata_at_start;
+	void *drvdata_at_open;
+	int hid_event_ret;
+	bool hid_event_called;
+};
+
+static struct appletb_kbd_test_ll_ctx *appletb_kbd_test_ll;
+
+static int appletb_kbd_test_ll_parse(struct hid_device *hdev)
+{
+	return hid_parse_report(hdev, (u8 *)appletb_kbd_test_rdesc,
+				sizeof(appletb_kbd_test_rdesc));
+}
+
+static int appletb_kbd_test_ll_start(struct hid_device *hdev)
+{
+	appletb_kbd_test_ll->drvdata_at_start = hid_get_drvdata(hdev);
+	return 0;
+}
+
+static void appletb_kbd_test_ll_stop(struct hid_device *hdev)
+{
+}
+
+static int appletb_kbd_test_ll_open(struct hid_device *hdev)
+{
+	struct hid_report *report;
+	struct hid_field *field;
+	struct hid_usage usage = {
+		.hid = HID_UP_KEYBOARD | 0x29,
+		.type = EV_KEY,
+		.code = KEY_ESC,
+	};
+
+	appletb_kbd_test_ll->drvdata_at_open = hid_get_drvdata(hdev);
+	if (appletb_kbd_test_ll->drvdata_at_open) {
+		report = list_first_entry(&hdev->report_enum[HID_INPUT_REPORT].report_list,
+					  struct hid_report, list);
+		field = report->field[0];
+		appletb_kbd_test_ll->hid_event_ret =
+			appletb_kbd_hid_event(hdev, field, &usage, 1);
+		appletb_kbd_test_ll->hid_event_called = true;
+	}
+
+	/* Abort probe cleanly after open so global input handlers stay untouched. */
+	return -EIO;
+}
+
+static void appletb_kbd_test_ll_close(struct hid_device *hdev)
+{
+}
+
+static const struct hid_ll_driver appletb_kbd_test_ll_driver = {
+	.parse = appletb_kbd_test_ll_parse,
+	.start = appletb_kbd_test_ll_start,
+	.stop = appletb_kbd_test_ll_stop,
+	.open = appletb_kbd_test_ll_open,
+	.close = appletb_kbd_test_ll_close,
+};
+
+static void appletb_kbd_test_hdev_cleanup(void *data)
+{
+	struct hid_device *hdev = data;
+
+	device_del(&hdev->dev);
+	hid_destroy_device(hdev);
+}
+
+static void appletb_kbd_test_probe_sets_drvdata_before_open(struct kunit *test)
+{
+	struct appletb_kbd_test_ll_ctx ll_ctx = {};
+	struct device *parent;
+	struct hid_device *hdev;
+	int ret;
+
+	parent = kunit_device_register(test, "appletb-kbd-parent");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+
+	hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdev);
+
+	hdev->dev.parent = parent;
+	hdev->dev.bus = NULL;
+	dev_set_name(&hdev->dev, "appletb-kbd-test");
+	hdev->ll_driver = &appletb_kbd_test_ll_driver;
+	hdev->driver = &appletb_kbd_hid_driver;
+	hdev->bus = BUS_USB;
+	hdev->vendor = USB_VENDOR_ID_APPLE;
+	hdev->product = USB_DEVICE_ID_APPLE_TOUCHBAR_DISPLAY;
+	strscpy(hdev->name, "appletb-kbd-test", sizeof(hdev->name));
+
+	ret = device_add(&hdev->dev);
+	if (ret) {
+		hid_destroy_device(hdev);
+		KUNIT_FAIL_AND_ABORT(test, "device_add failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, appletb_kbd_test_hdev_cleanup,
+							hdev), 0);
+
+	ret = hid_parse_report(hdev, (u8 *)appletb_kbd_test_rdesc,
+			       sizeof(appletb_kbd_test_rdesc));
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	hdev->bpf_rdesc = hdev->dev_rdesc;
+	hdev->bpf_rsize = hdev->dev_rsize;
+
+	appletb_kbd_test_ll = &ll_ctx;
+	ret = appletb_kbd_probe(hdev, &appletb_kbd_hid_ids[0]);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_NOT_NULL(test, ll_ctx.drvdata_at_start);
+	KUNIT_EXPECT_NOT_NULL(test, ll_ctx.drvdata_at_open);
+	KUNIT_EXPECT_TRUE(test, ll_ctx.hid_event_called);
+	KUNIT_EXPECT_EQ(test, ll_ctx.hid_event_ret, 0);
+}
+
+static struct kunit_case appletb_kbd_test_cases[] = {
+	KUNIT_CASE(appletb_kbd_test_match_internal_device),
+	KUNIT_CASE(appletb_kbd_test_probe_sets_drvdata_before_open),
+	{}
+};
+
+static struct kunit_suite appletb_kbd_test_suite = {
+	.name = "hid-appletb-kbd",
+	.test_cases = appletb_kbd_test_cases,
+};
+
+kunit_test_suite(appletb_kbd_test_suite);
+#endif

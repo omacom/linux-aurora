@@ -107,8 +107,7 @@ pub(crate) fn build(
     objects: &mut Objects,
 ) -> Result<(InitData, Channels, u32)> {
     let abi = adt.layout.abi;
-    // Admission refused a layout without one.
-    let layout = adt.layout.initdata.ok_or(ENOTSUPP)?;
+    let layout = adt.layout.initdata;
     let performance = board::qualify(dev, adt)?;
     // The top row of the qualified table, excluding the off state.
     let ceiling = performance.count as u32 - 1;
@@ -229,8 +228,47 @@ pub(crate) fn build(
         );
         return Err(EINVAL);
     }
+    // The firmware's CS and AFR rows take the ADT's states as they are.
+    let aux = adt.fabric.map(|fabric| {
+        fabric.aux.map(|states| wire::AuxTable {
+            count: states.count,
+            frequency: states.frequency_mhz,
+            voltage: states.mv,
+            sram_floor: states.sram_floor_mv,
+        })
+    });
+    if let Some(aux) = &aux {
+        for (name, table) in ["CS", "AFR"].into_iter().zip(aux) {
+            dev_info!(
+                dev,
+                "G16: {} clock domain: {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
+                name,
+                table.count,
+                table.frequency[table.count - 1],
+                table.voltage[table.count - 1],
+                table.sram_floor
+            );
+        }
+    }
+    let memory_controllers = adt.fabric.map_or(0, |fabric| fabric.memory_controllers);
+    for entry in layout.loaders {
+        // The banked window is one per memory controller, so a machine with fewer has no
+        // registers behind some of it.
+        if adt.fabric.is_some() && entry.banks() > 1 && entry.banks() != memory_controllers as usize
+        {
+            dev_err!(
+                dev,
+                "G16: {} memory controllers in the ADT, {} in the register map\n",
+                memory_controllers,
+                entry.banks()
+            );
+            return Err(ENOTSUPP);
+        }
+    }
     let mut input = wire::Input {
         performance,
+        aux,
+        memory_controllers,
         power_sample_clks,
         power_sample_us,
         power_sample_period_ms,

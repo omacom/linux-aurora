@@ -819,7 +819,24 @@ static int psi_rtpoll_worker(void *data)
 {
 	struct psi_group *group = (struct psi_group *)data;
 
-	sched_set_fifo_low(current);
+	if (IS_ENABLED(CONFIG_UCLAMP_TASK)) {
+		struct sched_attr attr = {
+			.sched_policy	= SCHED_FIFO,
+			.sched_priority	= 1,
+			.sched_flags	= SCHED_FLAG_UTIL_CLAMP_MIN,
+			.sched_util_min	= 0,
+		};
+
+		/*
+		 * Keep RT preemption over SCHED_NORMAL tasks under pressure
+		 * without taking the RT default uclamp_min (1024), which
+		 * forces psimon onto max-capacity cores and ramps them to max
+		 * frequency on every idle poll on asymmetric SoCs.
+		 */
+		WARN_ON_ONCE(sched_setattr_nocheck(current, &attr) != 0);
+	} else {
+		sched_set_fifo_low(current);
+	}
 
 	while (true) {
 		wait_event_interruptible(group->rtpoll_wait,

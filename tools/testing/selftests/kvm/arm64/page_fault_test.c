@@ -1093,10 +1093,16 @@ static struct test_desc tests[] = {
 
 static void for_each_test_and_guest_mode(enum vm_mem_backing_src_type src_type)
 {
+	bool has_uffd = uffd_is_supported();
 	struct test_desc *t;
+
+	if (!has_uffd)
+		ksft_print_msg("userfaultfd not supported, skipping UFFD tests\n");
 
 	for (t = &tests[0]; t->name; t++) {
 		if (t->skip)
+			continue;
+		if (!has_uffd && (t->uffd_pt_handler || t->uffd_data_handler))
 			continue;
 
 		struct test_params p = {

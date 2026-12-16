@@ -60,6 +60,8 @@ struct avd_h264_run {
 	s32 cur_poc;
 	u8 num_valid;
 	u32 slice_data_off;
+	dma_addr_t slice_addr;
+	u32 slice_len;
 };
 
 /*
@@ -76,7 +78,6 @@ struct avd_bank {
 	bool busy;		/* a picture of this bank is not retired yet */
 	struct avd_frame *submitted; /* frame owning the final slice */
 	struct avd_buf *slices;
-	struct avd_buf *active_slice;
 	size_t slice_num;
 	size_t alloc_slice_num;
 	/* allocated size of the held slices */
@@ -720,14 +721,12 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 
 static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
-	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	u32 payload_len = h264_ctx->b->active_slice->size;
 	bool cavlc = !(run->pps->flags &
 		       V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE);
 	u32 off = run->slice_data_off;
 
-	stream_slice_data(ctx, run, h264_ctx->b->active_slice->addr + off,
-			  payload_len - off,
+	stream_slice_data(ctx, run, run->slice_addr + off,
+			  run->slice_len - off,
 			  cavlc ? (run->slice_params->header_bit_size % 8) : 0);
 }
 
@@ -807,19 +806,8 @@ static int avd_h264_validate_slice(struct avd_ctx *ctx,
 static enum avd_image_fmt
 avd_h264_sps_image_fmt(const struct v4l2_ctrl_h264_sps *sps)
 {
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
 }
 
 /*
@@ -896,14 +884,22 @@ avd_h264_validate_sps_ctrl(struct avd_ctx *ctx,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_h264_validate_sps_ctrl);
 
-/* Free the slices held for one bank's picture. */
-static void avd_h264_drop_bank_slices(struct avd_ctx *ctx, struct avd_bank *bank)
+/* Reset slice accounting for one bank while retaining allocated slice buffers. */
+static void avd_h264_drop_bank_slices(struct avd_bank *bank)
 {
-	for (size_t i = 0; i < bank->slice_num; i++)
-		avd_buf_free(ctx->dev, &bank->slices[i]);
 	bank->slice_num = 0;
 	bank->slice_bytes = 0;
 	bank->last_mb = 0;
+}
+
+/* Free all retained slice buffers for one bank on stream stop. */
+static void avd_h264_free_bank_slices(struct avd_ctx *ctx, struct avd_bank *bank)
+{
+	if (bank->slices) {
+		for (size_t i = 0; i < bank->alloc_slice_num; i++)
+			avd_buf_free(ctx->dev, &bank->slices[i]);
+	}
+	avd_h264_drop_bank_slices(bank);
 }
 
 /*
@@ -931,10 +927,12 @@ static void avd_h264_cap_stop(struct avd_ctx *ctx)
 		if (vb && vb2_to_avd_decoded_buf(vb)->bank == id)
 			vb2_to_avd_decoded_buf(vb)->bank = 0;
 	}
-	avd_h264_drop_bank_slices(ctx, bank);
+	avd_h264_drop_bank_slices(bank);
 	bank->busy = false;
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 }
 
 static void avd_h264_stop(struct avd_ctx *ctx)
@@ -958,7 +956,7 @@ static void avd_h264_stop(struct avd_ctx *ctx)
 		avd_buf_free(dev, &bank->bufs.lf_above);
 		avd_buf_free(dev, &bank->bufs.ip_above);
 		avd_buf_free(dev, &bank->bufs.mv_above_info);
-		avd_h264_drop_bank_slices(ctx, bank);
+		avd_h264_free_bank_slices(ctx, bank);
 		kfree(bank->slices);
 	}
 
@@ -1093,12 +1091,13 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx, size_t max_slices)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
 	void *tmp;
+	size_t old_alloc_slice_num = h264_ctx->b->alloc_slice_num;
 	size_t alloc_slice_num;
 
 	tmp = h264_ctx->b->slices;
 	/* grow by half, and by at least one for a one-row picture */
-	alloc_slice_num = h264_ctx->b->alloc_slice_num +
-			  max_t(size_t, h264_ctx->b->alloc_slice_num / 2, 1);
+	alloc_slice_num = old_alloc_slice_num +
+			  max_t(size_t, old_alloc_slice_num / 2, 1);
 	alloc_slice_num = min(alloc_slice_num, max_slices);
 	h264_ctx->b->slices = kcalloc(alloc_slice_num, sizeof(*h264_ctx->b->slices),
 				   GFP_KERNEL);
@@ -1109,26 +1108,34 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx, size_t max_slices)
 	}
 
 	h264_ctx->b->alloc_slice_num = alloc_slice_num;
-	memcpy(h264_ctx->b->slices, tmp,
-	       sizeof(*h264_ctx->b->slices) * h264_ctx->b->slice_num);
+	if (old_alloc_slice_num)
+		memcpy(h264_ctx->b->slices, tmp,
+		       sizeof(*h264_ctx->b->slices) * old_alloc_slice_num);
 	kfree(tmp);
 
 	/* a slice that arrives before the frame's header has no job table yet */
-	if (!ctx->job.segments)
+	if (!ctx->job.segments || !ctx->job.max)
 		return 0;
 
-	tmp = ctx->job.segments;
-	ctx->job.segments = kvcalloc(alloc_slice_num + 1,
-				     sizeof(*ctx->job.segments), GFP_KERNEL);
-	if (!ctx->job.segments) {
-		ctx->job.segments = tmp;
-		return -ENOMEM;
-	}
+	if (alloc_slice_num + 1 > ctx->job.cap) {
+		tmp = ctx->job.segments;
+		ctx->job.segments = kvcalloc(alloc_slice_num + 1,
+					     sizeof(*ctx->job.segments),
+					     GFP_KERNEL);
+		if (!ctx->job.segments) {
+			ctx->job.segments = tmp;
+			return -ENOMEM;
+		}
 
-	memcpy(ctx->job.segments, tmp,
-	       sizeof(*ctx->job.segments) * (ctx->job.num + 1));
+		memcpy(ctx->job.segments, tmp,
+		       sizeof(*ctx->job.segments) * (ctx->job.num + 1));
+		kvfree(tmp);
+		ctx->job.cap = alloc_slice_num + 1;
+	} else {
+		for (size_t i = ctx->job.max; i < alloc_slice_num + 1; i++)
+			ctx->job.segments[i].num = 0;
+	}
 	ctx->job.max = alloc_slice_num + 1;
-	kvfree(tmp);
 
 	return 0;
 }
@@ -1275,7 +1282,7 @@ static int avd_h264_pick_bank(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst)
 			bank = &h264_ctx->bank[i];
 	if (!bank)
 		return -EBUSY;
-	avd_h264_drop_bank_slices(ctx, bank);
+	avd_h264_drop_bank_slices(bank);
 	bank->busy = true;
 	bank->pending_intra = true;
 	bank->submitted = NULL;
@@ -1327,7 +1334,7 @@ static void avd_h264_discard_held(struct avd_ctx *ctx,
 		bank->dst->bank = 0;
 	if (buf->bank == id)
 		buf->bank = 0;
-	avd_h264_drop_bank_slices(ctx, bank);
+	avd_h264_drop_bank_slices(bank);
 	bank->busy = false;
 }
 
@@ -1342,7 +1349,7 @@ static void avd_h264_abort_picture(struct avd_ctx *ctx,
 	if (!bank->busy || bank->submitted ||
 	    buf->bank != bank - h264_ctx->bank + 1)
 		return;
-	avd_h264_drop_bank_slices(ctx, bank);
+	avd_h264_drop_bank_slices(bank);
 	bank->busy = false;
 	buf->bank = 0;
 }
@@ -1368,6 +1375,8 @@ static bool avd_h264_flush_held(struct avd_ctx *ctx,
 			avd_h264_discard_held(ctx, dst);
 			kvfree(ctx->job.segments);
 			ctx->job.segments = NULL;
+			ctx->job.max = 0;
+			ctx->job.cap = 0;
 		}
 	}
 	buf->bank = 0;
@@ -1392,11 +1401,13 @@ static int avd_h264_run_frame(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 		if (dst_buf->bank == h264_ctx->b - h264_ctx->bank + 1)
 			dst_buf->bank = 0;
-		avd_h264_drop_bank_slices(ctx, h264_ctx->b);
+		avd_h264_drop_bank_slices(h264_ctx->b);
 		h264_ctx->b->busy = false;
 	}
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 
 	if (run->base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
 		dev_dbg_ratelimited(ctx->dev->dev,
@@ -1627,11 +1638,25 @@ static int avd_h264_run(struct avd_ctx *ctx)
 			goto err_free_jobs;
 	}
 
-	h264_ctx->b->active_slice = &h264_ctx->b->slices[h264_ctx->b->slice_num];
-	ret = avd_buf_alloc(ctx->dev, h264_ctx->b->active_slice, payload_len);
-	if (ret)
-		goto err_free_jobs;
-	memcpy(h264_ctx->b->active_slice->cpu, data, payload_len);
+	if (run.base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
+		struct avd_buf *slice_buf;
+
+		slice_buf = &h264_ctx->b->slices[h264_ctx->b->slice_num];
+		if (!slice_buf->cpu || slice_buf->size < payload_len) {
+			ret = avd_buf_alloc(ctx->dev, slice_buf, payload_len);
+			if (ret)
+				goto err_free_jobs;
+		}
+		memcpy(slice_buf->cpu, data, payload_len);
+		run.slice_addr = slice_buf->addr;
+	} else {
+		/*
+		 * Final (and single-slice) OUTPUT buffers remain DMA-mapped
+		 * until hardware completion, so point hardware directly at them.
+		 */
+		run.slice_addr = run.base.coded_in;
+	}
+	run.slice_len = payload_len;
 	h264_ctx->b->slice_num++;
 	h264_ctx->b->last_mb = run.slice_params->first_mb_in_slice;
 	h264_ctx->b->slice_bytes += PAGE_ALIGN((size_t)payload_len);
@@ -1680,7 +1705,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		stream_hdr(ctx, &run);
 	}
 
-	if (!ctx->job.segments) {
+	if (!ctx->job.segments || !ctx->job.max) {
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1702,6 +1727,8 @@ err_free_jobs:
 	avd_h264_abort_picture(ctx, run.base.bufs.dst);
 	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
+	ctx->job.max = 0;
+	ctx->job.cap = 0;
 	avd_run_postamble(ctx, &run.base);
 	return ret;
 }
@@ -1724,7 +1751,7 @@ static void avd_h264_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	buf->h264_intra = result == VB2_BUF_STATE_DONE && bank->submitted &&
 			  bank->pending_intra;
 	buf->bank = 0;
-	avd_h264_drop_bank_slices(ctx, bank);
+	avd_h264_drop_bank_slices(bank);
 	bank->busy = false;
 	bank->submitted = NULL;
 

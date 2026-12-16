@@ -208,6 +208,7 @@ struct iomfb_m4 {
 	/* The realtime bandwidth mailbox from the DT (0: none), see dcp_m4_bw_mailbox() */
 	u64 bw_mailbox;
 	struct delayed_work backlight_work;
+	bool bl_enable_resend;
 	/* When the last frame or CTM swap completed (dcp->lock); 0 before the first */
 	ktime_t last_flip;
 	void __iomem *coproc;
@@ -404,6 +405,8 @@ static void dcp_m4_runtime_wake(struct iomfb_m4 *dcp);
 struct dcp_m4_runtime;
 static void dcp_m4_ext_async_work(struct work_struct *work);
 static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on);
+static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner);
 static int iomfb_m4_power_gate(struct iomfb_m4 *dcp);
 static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
@@ -1632,6 +1635,35 @@ static int dcp_m4_runtime_bandwidth(void *cookie, void *output)
 	return 0;
 }
 
+static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
+{
+	struct dcp_m4_runtime *r = cookie;
+	struct iomfb_m4 *dcp = r->dcp;
+
+	if (dcp->external || !dcp->owner || !enabled)
+		return 0;
+	WRITE_ONCE(dcp->owner->edr_bl_off, false);
+	if (dcp_has_panel(dcp->owner)) {
+		int ret = dcp_backlight_try_resend(dcp->owner);
+
+		if (ret > 0) {
+			iomfb_m4_backlight_kick_defer(dcp->owner);
+		} else if (ret == -EBUSY) {
+			WRITE_ONCE(dcp->bl_enable_resend, true);
+			/*
+			 * Re-check in case dcp_backlight_complete() finished
+			 * before bl_enable_resend became visible.
+			 */
+			smp_mb();
+			if (dcp_backlight_try_resend(dcp->owner) > 0) {
+				WRITE_ONCE(dcp->bl_enable_resend, false);
+				iomfb_m4_backlight_kick_defer(dcp->owner);
+			}
+		}
+	}
+	return 0;
+}
+
 static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
 	.call = dcp_m4_runtime_call,
 	.property = dcp_m4_runtime_property,
@@ -1640,6 +1672,7 @@ static const struct dcp_m4_callback_ops dcp_m4_runtime_ops = {
 	.swap_done = dcp_m4_runtime_swap_done,
 	.idle = dcp_m4_runtime_idle_cache,
 	.bandwidth = dcp_m4_runtime_bandwidth,
+	.backlight_enable = dcp_m4_runtime_backlight_enable,
 };
 
 static void dcp_m4_runtime_bad_word(struct dcp_m4_runtime *r, u64 word, int error)
@@ -2406,6 +2439,8 @@ struct dcp_m4_edr_plan {
 	bool active;
 	bool tag_pq;
 	bool encode;
+	bool clear_edr;
+	bool clear_restart;
 	bool set_headroom;
 	bool set_limit;
 	u32 bri_nits;
@@ -2430,7 +2465,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	if (dcp->external || !owner)
 		return;
 	output_edr = READ_ONCE(owner->output_edr);
-	if (!output_edr && !owner->edr_hm)
+	if (!output_edr && !owner->edr_hm && !owner->edr_sent)
 		return;
 
 	peak = READ_ONCE(owner->panel.peak_nits);
@@ -2444,9 +2479,40 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 	plan->next_sdr = owner->edr_sdr;
 	plan->next_sent = owner->edr_sent;
 
+	/*
+	 * Power-off clear swap: wind raised EDR scale and headroom down to 1.0
+	 * without setting BL_UPDATE or BL_NITS, and preserve any pending
+	 * restart for the first lit present after wake.
+	 */
+	if (!has_frame) {
+		if (owner->edr_hm > DCP_EDR_UNITY || owner->edr_sent) {
+			plan->clear_edr = true;
+			plan->next_hm = 0;
+			plan->next_sent = false;
+		}
+		return;
+	}
+
 	sdr = carries ? nits : fallback_sdr;
 	if (!sdr)
 		return;
+	/*
+	 * After a power-off, hold EDR at 1.0 (SDR white, scale 1/1, headroom
+	 * 1/1) until D594 reports the backlight gate enabled (edr_bl_off
+	 * cleared), keeping edr_restart armed so the first present after D594
+	 * ramps normally from 1.0.
+	 */
+	if (restart && READ_ONCE(owner->edr_bl_off)) {
+		plan->encode = true;
+		plan->bri_nits = sdr;
+		plan->scale_f64 = dcp_binary64_ratio(1, 1);
+		plan->set_headroom = true;
+		plan->headroom_f64 = dcp_binary64_ratio(1, 1);
+		plan->next_sdr = sdr;
+		plan->next_hm = output_edr ? DCP_EDR_UNITY : 0;
+		plan->next_sent = false;
+		return;
+	}
 	if (output_edr)
 		target = dcp_edr_target(peak, sdr, owner->panel.edr_ceiling);
 	if (restart && output_edr) {
@@ -2463,6 +2529,7 @@ static void dcp_m4_plan_edr(struct iomfb_m4 *dcp, bool primary, bool has_frame,
 		bri = min(bri, peak);
 
 	plan->encode = true;
+	plan->clear_restart = true;
 	plan->bri_nits = bri;
 	plan->scale_f64 = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	if (output_edr) {
@@ -2582,6 +2649,8 @@ static int dcp_m4_runtime_swap_submit(struct dcp_m4_runtime *r, bool primary,
 			dcp_m4_swap_set_edr(input, edr->bri_nits, edr->scale_f64,
 					    edr->set_headroom, edr->headroom_f64,
 					    edr->set_limit, edr->limit_f64);
+		else if (edr->clear_edr)
+			dcp_m4_swap_clear_edr(input);
 	}
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
@@ -3992,8 +4061,12 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 					    edr.active ? &edr : NULL);
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
+	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
+	    dcp_has_panel(dcp->owner) &&
+	    dcp_backlight_try_resend(dcp->owner) > 0)
+		iomfb_m4_backlight_kick_defer(dcp->owner);
 	if (!ret && edr.active) {
-		if (edr.encode)
+		if (edr.clear_restart)
 			dcp->owner->edr_restart = false;
 		dcp->owner->edr_hm = edr.next_hm;
 		dcp->owner->edr_sdr = edr.next_sdr;
@@ -4018,6 +4091,18 @@ static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
 		dcp->ctm_pending = true;
 	if (dcp->adapt_active)
 		dcp->adapt_pending = true;
+}
+
+static void iomfb_m4_panel_power_off(struct iomfb_m4 *dcp)
+{
+	iomfb_m4_matrix_lost(dcp);
+	if (!dcp->external && dcp->owner) {
+		dcp->owner->edr_restart = true;
+		dcp->owner->edr_ramping = false;
+		WRITE_ONCE(dcp->owner->edr_bl_off, true);
+		WRITE_ONCE(dcp->bl_enable_resend, false);
+		dcp_backlight_reset_resend(dcp->owner);
+	}
 }
 
 /*
@@ -4468,11 +4553,8 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		dcp_m4_failed(dcp, ret);
 	}
 	/* The firmware may lose the panel's matrix and EDR state with the display off. */
-	if (!ret && !on) {
-		iomfb_m4_matrix_lost(dcp);
-		dcp->owner->edr_restart = true;
-		dcp->owner->edr_ramping = false;
-	}
+	if (!ret && !on)
+		iomfb_m4_panel_power_off(dcp);
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
@@ -7555,6 +7637,21 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
 		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
 				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
+}
+
+/*
+ * Reset the delayed-work deadline to a full wait window on D594 wake resends:
+ * dcp_backlight_dpms(true) pre-queues backlight_work before Swap #1, so plain
+ * queue_delayed_work() would be a no-op and let Swap #2 fire within a frame of
+ * DCP enabling LTM.
+ */
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
+		mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)

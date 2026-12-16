@@ -334,6 +334,8 @@ pub(crate) struct Queue {
     tvb_seq: u64,
     /// Sequence number of the render job that carried the newest slot init, or 0.
     tvb_init_seq: u64,
+    /// Firmware epoch this queue was created for (sampled from `vm`'s UAT).
+    fw_epoch: u32,
 }
 
 #[versions(AGX)]
@@ -402,7 +404,6 @@ pub(crate) struct QueueJob {
     vm_bind: Arc<mmu::VmBind>,
     // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
     _vm_job: Arc<mmu::VmJobGuard>,
-    op_guard: Option<gpu::OpGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
     sj_comp: Option<SubQueueJob::ver>,
@@ -421,6 +422,9 @@ pub(crate) struct QueueJob {
     wait_frag_seq: Option<u64>,
     wait_comp_seq: Option<u64>,
     id: u64,
+    // Keep the submission op guard last so it drops only after all subqueues,
+    // event references, and fences of this job are released.
+    op_guard: Option<gpu::OpGuard>,
 }
 
 pub(crate) struct QueueTimeout {
@@ -847,8 +851,9 @@ impl Queue::ver {
             gpu, alloc, ualloc.clone(), ualloc_priv, mgr, buffer::ParameterListPlacement::VmPrivate,
         )?;
 
+        let fw_epoch = vm.current_firmware_epoch();
         let gpu_context = Arc::new(
-            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref())?,
+            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref(), fw_epoch)?,
             GFP_KERNEL,
         )?;
         // Every command of this queue points the firmware at the notifier, and the notifier links
@@ -877,6 +882,7 @@ impl Queue::ver {
             )?,
             tvb_seq: 0,
             tvb_init_seq: 0,
+            fw_epoch,
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
@@ -1138,6 +1144,10 @@ impl Queue::ver {
 
 #[versions(AGX)]
 impl Queue for Queue::ver {
+    fn needs_rebuild(&self) -> bool {
+        self.fw_epoch != self.vm.current_firmware_epoch()
+    }
+
     fn drain(&mut self) {
         self.wait_submitted();
     }
@@ -1296,11 +1306,10 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
-        let op_guard = if in_sync_count > 0 {
-            Some(gpu.start_op()?)
-        } else {
-            None
-        };
+        // Always take an op guard before allocating workqueue events or pushing
+        // to drm_sched (including when `in_sync_count == 0`) so hibernation
+        // quiesce and sleep seal track every queued scheduler job until drop.
+        let op_guard = Some(gpu.start_op()?);
 
         let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
             KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,

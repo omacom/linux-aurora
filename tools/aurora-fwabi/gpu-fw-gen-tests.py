@@ -40,6 +40,7 @@ MUTATIONS = {
     # A shared layout smaller than the firmware requires must fail.
     'g17p-policy-under': lambda f: chip(f, 'G17P')['allocation_sizes'].__setitem__(4, '0x7868'),
     'flip-g15-word': lambda f: chip(f, 'G15S').update(version_word=hex(int(chip(f, 'G15S')['version_word'], 16) ^ 1 << 20)),
+    'g15c-as-g15s': lambda f: chip(f, 'G15C').update(version_word=chip(f, 'G15S')['version_word']),
 }
 
 
@@ -61,7 +62,7 @@ def main():
     assert not errors, 'the facts differ from the driver tables'
     bound = {(b, g) for _, _, _, b, g, _ in gen.BINDINGS}
     assert used == bound, f'unchecked bindings: {bound - used}'
-    assert {'G15G', 'G15S', 'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
+    assert {'G15C', 'G15G', 'G15S', 'G16X', 'G17G', 'G17P', 'G17X', 'G18G'} <= {g for _, g in used}, used
     text = gen.emit(index, builds)
     # The short policy belongs to the image. The driver encodes the common
     # policy and keeps the image-specific region C and table length.

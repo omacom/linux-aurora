@@ -1182,6 +1182,105 @@ static void rtk_test_crashlog_handshake_then_crash(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1);
 }
 
+static void rtk_test_crashlog_retained_reinit_then_crash(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct apple_mbox mbox = {};
+	struct apple_rtkit_crashlog_header *hdr;
+	u64 req = rtk_test_buffer_request(1, SZ_8K, 0);
+
+	spin_lock_init(&mbox.rx_lock);
+	rtk->mbox = &mbox;
+
+	/* Initial boot allocates and replies with the crashlog buffer. */
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->started);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_ASSERT_EQ(test, rtk->crashlog_buffer.size, (size_t)SZ_8K);
+	KUNIT_ASSERT_EQ(test, ctx->n_setup, 1U);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 1U);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+
+	/* Fill the retained buffer with non-header poison, as G13G does. */
+	memset(rtk->crashlog_buffer.buffer, 0xef, rtk->crashlog_buffer.size);
+
+	/* Ordinary retained reinit (e.g. NVMe S2R) does not arm crashlog_retained. */
+	apple_rtkit_reset_session(rtk, true, false);
+	KUNIT_EXPECT_FALSE(test, rtk->crashlog_retained);
+
+	/* Cold restart retaining buffers marks the host-allocated buffer as awaiting request. */
+	apple_rtkit_expect_retained_crashlog(rtk);
+	KUNIT_EXPECT_TRUE(test, rtk->crashlog_retained);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->started);
+
+	/* Restarted firmware re-requests ep=1; RTKit replies with the retained IOVA. */
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->n_setup, 1U);
+	KUNIT_EXPECT_FALSE(test, rtk->crashlog_retained);
+	KUNIT_ASSERT_EQ(test, ctx->n_sent, 2U);
+	rtk_test_expect_sent(test, 1, APPLE_RTKIT_EP_CRASHLOG,
+			     rtk_test_buffer_request(1, SZ_8K,
+						     RTK_TEST_IOVA_BASE));
+
+	/* Firmware-owned crashlog buffers (no CPU mapping) are never treated as re-requested. */
+	hdr = rtk->crashlog_buffer.buffer;
+	rtk->crashlog_buffer.buffer = NULL;
+	rtk->crashlog_buffer.iomem = NULL;
+	apple_rtkit_expect_retained_crashlog(rtk);
+	KUNIT_EXPECT_FALSE(test, rtk->crashlog_retained);
+
+	/* Restore CPU mapping; a later message on ep=1 reports a real crash as usual. */
+	rtk->crashlog_buffer.buffer = hdr;
+	hdr->fourcc = APPLE_RTKIT_CRASHLOG_HEADER_FOURCC;
+	hdr->size = sizeof(*hdr);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_EXPECT_TRUE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->crashed_fourcc, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC);
+}
+
+static void rtk_test_crashlog_retained_cleared_on_iop_on(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	struct apple_mbox mbox = {};
+	u64 req = rtk_test_buffer_request(1, SZ_8K, 0);
+	u64 iop_on = rtk_test_mgmt(APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK,
+				   FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
+					      APPLE_RTKIT_PWR_STATE_ON));
+
+	spin_lock_init(&mbox.rx_lock);
+	rtk->mbox = &mbox;
+
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->started);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	memset(rtk->crashlog_buffer.buffer, 0xef, rtk->crashlog_buffer.size);
+
+	apple_rtkit_reset_session(rtk, true, false);
+	apple_rtkit_expect_retained_crashlog(rtk);
+	KUNIT_ASSERT_TRUE(test, rtk->crashlog_retained);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints);
+	set_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->started);
+
+	/*
+	 * Warm-resumed firmware (e.g. ANS fw_sleep) reaches IOP ON without
+	 * re-requesting ep=1: crashlog_retained clears so a later ep=1 crash
+	 * without a header still reports as a crash.
+	 */
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_MGMT, iop_on, false, 0);
+	KUNIT_EXPECT_FALSE(test, rtk->crashlog_retained);
+
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, req, false, 0);
+	KUNIT_EXPECT_TRUE(test, rtk->crashed);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+}
+
 static void rtk_test_crashlog_report_only(struct kunit *test)
 {
 	struct rtk_test_ctx *ctx = test->priv;
@@ -1980,6 +2079,8 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_coreanalytics_timeout),
 	KUNIT_CASE(rtk_test_coreanalytics_rx),
 	KUNIT_CASE(rtk_test_crashlog_handshake_then_crash),
+	KUNIT_CASE(rtk_test_crashlog_retained_reinit_then_crash),
+	KUNIT_CASE(rtk_test_crashlog_retained_cleared_on_iop_on),
 	KUNIT_CASE(rtk_test_crashlog_report_only),
 	KUNIT_CASE(rtk_test_crashlog_failed_echo),
 	KUNIT_CASE(rtk_test_crashlog_startup_timeout),

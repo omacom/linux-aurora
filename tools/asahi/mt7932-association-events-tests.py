@@ -95,7 +95,7 @@ struct mt7932 {
  bool data_ready,roam_moving;u32 station_rx_packets;unsigned long station_rx_time;u16 station_beacon_tu;
  struct completion assoc_start,assoc_done,discovery_done,disconnect_done,cal_response,response;
  bool connecting,connected,disconnecting,disconnect_seen,disconnect_event_received;
- bool disconnect_local,connect_open,assoc_request_seen,peer_valid,link_failed,stopping,rf_ready;
+ bool disconnect_local,connect_open,assoc_request_seen,peer_valid,link_failed,stopping,rf_ready;struct {bool requested,disconnect_pending;} idle;
  u8 connect_channel,connect_center,peer_wtbl,smart_version,waiting;
  enum nl80211_band connect_band; u8 six_assoc_power[2][1020]; bool six_legacy_assoc;
  int waiting_eid;
@@ -131,6 +131,7 @@ static const struct element *cfg80211_find_elem(int id,const void*p,size_t n){
 static void netif_carrier_off(void*n){}
 static void netif_stop_queue(void*n){}
 static void schedule_work(void*w){scheduled++;}
+static void mt_queue_disconnect_locked(struct mt7932*m){if(m->idle.requested)m->idle.disconnect_pending=true;else schedule_work(&m->disconnect_work);}
 static void mt_scan_event(struct mt7932*m,const struct mt7932_event*e){}
 static void mt_bss_presence(struct mt7932*m,const struct mt7932_event*e){}
 #define IS_ENABLED(option) 0

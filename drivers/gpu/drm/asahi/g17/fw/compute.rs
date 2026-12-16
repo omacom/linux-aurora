@@ -631,6 +631,23 @@ static_assert!(core::mem::offset_of!(ComputeDescriptor, context_generation) == 0
 
 // SAFETY: `ComputeDescriptor` consists of integers and arrays of integers only.
 unsafe impl Zeroable for ComputeDescriptor {}
+// SAFETY: Every field consists only of integer values and their arrays, with no
+// interior mutability and all bit patterns valid.
+unsafe impl kernel::transmute::FromBytes for ComputeDescriptor {}
+
+enum ComputeRegisters {
+    G17P([RegisterWrite; COMPUTE_REGISTERS_MAX]),
+    V25F84([RegisterWrite; V25F84_REGISTERS_MAX]),
+}
+
+impl ComputeRegisters {
+    fn as_slice(&self) -> &[RegisterWrite] {
+        match self {
+            Self::G17P(entries) => entries,
+            Self::V25F84(entries) => entries,
+        }
+    }
+}
 
 impl ComputeDescriptor {
     const REGISTERS_OFFSET: u64 = core::mem::offset_of!(Self, registers) as u64;
@@ -644,10 +661,44 @@ impl ComputeDescriptor {
 
     /// Fills a descriptor cleared by `Object::initialize`. The unused firmware
     /// fields and padding retain that zero initialization.
+    #[allow(dead_code)]
     pub(crate) fn write_zeroed(&mut self, args: &ComputeArgs) -> Result {
+        self.populate::<false>(args, &[], 0, 0)
+    }
+
+    /// Writes a descriptor and its MCache table in place into a ring slot that
+    /// started zero-initialized and has only been written by earlier
+    /// `ComputeDescriptor` publications or firmware execution.
+    ///
+    /// Overwrites every live field directly and clears only the bounded ranges
+    /// that an earlier publication or firmware execution may have dirtied
+    /// (trailing main register slots up to `COMPUTE_REGISTERS_MAX`, stale
+    /// MCache ranges `[mcache_writes.len()..prev_mcache]`, and `unk_f9c`
+    /// covering the firmware accounting word at `+0xfac`), skipping the 12.3
+    /// KiB `unk_fd4` tail and unused `registers`/`alt_registers` storage.
+    ///
+    /// All input validation completes before any byte of `self` is mutated.
+    pub(crate) fn write_in_place(
+        &mut self,
+        args: &ComputeArgs,
+        mcache_writes: &[WriteRange],
+        mcache_context: u8,
+        prev_mcache: usize,
+    ) -> Result {
+        self.populate::<true>(args, mcache_writes, mcache_context, prev_mcache)
+    }
+
+    fn populate<const CLEAR_STALE: bool>(
+        &mut self,
+        args: &ComputeArgs,
+        mcache_writes: &[WriteRange],
+        mcache_context: u8,
+        prev_mcache: usize,
+    ) -> Result {
         if args.cdm_end_va < args.cdm_va
             || (args.sampler_heap_va == 0) != (args.sampler_count == 0)
             || args.sampler_heap_va & 7 != 0
+            || mcache_writes.len() > MCACHE_INLINE_RANGES
         {
             return Err(EINVAL);
         }
@@ -656,20 +707,35 @@ impl ComputeDescriptor {
         let alt_registers_va = offset_va(args.descriptor_va, Self::ALT_REGISTERS_OFFSET)?;
         let timestamp_end_va = timestamp_end_va(args.timestamp_va)?;
         let sampler_max = sampler_max(args.sampler_count)?;
+        let registers = match args.program {
+            ComputeProgram::G17P => ComputeRegisters::G17P(compute_registers(args)?),
+            ComputeProgram::V25F84 => ComputeRegisters::V25F84(compute_registers_25f84(args)?),
+        };
+        let mut encoded_mcache = [McacheRange { start: 0, end: 0 }; MCACHE_INLINE_RANGES];
+        for (dst, write) in encoded_mcache.iter_mut().zip(mcache_writes) {
+            *dst = McacheRange::new(write, McacheClass::Attachment, mcache_context)?;
+        }
 
         self.tag = CommandTag::Compute as u32;
         self.context_id = args.context_id.into();
         self.work_state_va = args.work_state_va;
         self.checkpoints = args.scratch.checkpoints(args.program);
         let first = usize::from(!args.scratch.enabled());
-        match args.program {
-            ComputeProgram::G17P => {
-                let registers = compute_registers(args)?;
-                self.registers.set(registers_va, &registers[first..])?;
-            }
-            ComputeProgram::V25F84 => {
-                let registers = compute_registers_25f84(args)?;
-                self.registers.set(registers_va, &registers[first..])?;
+        let active_registers = &registers.as_slice()[first..];
+        self.registers.set(registers_va, active_registers)?;
+        if CLEAR_STALE {
+            self.registers.entries[active_registers.len()..COMPUTE_REGISTERS_MAX]
+                .fill(RegisterWrite::new(0, 0));
+        }
+        let mcache_len = mcache_writes.len();
+        if mcache_len != 0 {
+            self.registers.mcache[..mcache_len].copy_from_slice(&encoded_mcache[..mcache_len]);
+        }
+        if CLEAR_STALE {
+            let clear_end = prev_mcache.min(MCACHE_INLINE_RANGES);
+            if mcache_len < clear_end {
+                self.registers.mcache[mcache_len..clear_end]
+                    .fill(McacheRange { start: 0, end: 0 });
             }
         }
         self.alt_registers.set(alt_registers_va, &alt_registers)?;
@@ -691,12 +757,17 @@ impl ComputeDescriptor {
         self.status_va = args.status_va;
         self.timestamp_start_va = args.timestamp_va;
         self.timestamp_end_va = timestamp_end_va;
+        if CLEAR_STALE {
+            self.unk_f9c = [0; 0x14];
+        }
         self.unk_fb0 = Self::UNK_FB0;
         self.free_list_control_va = args.free_list_control_va;
         match args.program {
             ComputeProgram::G17P => {
                 self.unk_fba = Self::UNK_FBA;
+                self.unk_fbe[0] = 0;
                 self.unk_fc5 = Self::UNK_FC5;
+                self.unk_fc6[0] = 0;
             }
             ComputeProgram::V25F84 => {
                 self.unk_fba = Self::UNK_FBA_25F84;
@@ -726,6 +797,7 @@ impl ComputeDescriptor {
 
     /// Writes the ranges [`Self::mcache_table`] names, translated in UAT
     /// context `context`.
+    #[allow(dead_code)]
     pub(crate) fn write_mcache(&mut self, writes: &[WriteRange], context: u8) -> Result {
         let ranges = self.registers.mcache.get_mut(..writes.len()).ok_or(EINVAL)?;
         for (range, write) in ranges.iter_mut().zip(writes) {
@@ -978,5 +1050,100 @@ mod tests {
             assert!(variant.render_ray_query);
             assert!(!variant.traversal_exclusion);
         }
+    }
+
+    fn as_bytes(desc: &ComputeDescriptor) -> &[u8] {
+        // SAFETY: `ComputeDescriptor` is `#[repr(C, packed)]` of integer fields with no padding.
+        unsafe {
+            core::slice::from_raw_parts(
+                (desc as *const ComputeDescriptor).cast(),
+                size_of::<ComputeDescriptor>(),
+            )
+        }
+    }
+
+    #[test]
+    fn write_in_place_matches_write_zeroed_across_transitions() {
+        let mut reused = zeroed_descriptor();
+        let full_writes = [
+            WriteRange { va: 0x10_0020_0000, size: 0x4000 },
+            WriteRange { va: 0x10_0021_0000, size: 0x8000 },
+            WriteRange { va: 0x10_0022_0000, size: 0x1000 },
+            WriteRange { va: 0x10_0023_0000, size: 0x2000 },
+            WriteRange { va: 0x10_0024_0000, size: 0x4000 },
+            WriteRange { va: 0x10_0025_0000, size: 0x8000 },
+            WriteRange { va: 0x10_0026_0000, size: 0x1000 },
+            WriteRange { va: 0x10_0027_0000, size: 0x2000 },
+            WriteRange { va: 0x10_0028_0000, size: 0x4000 },
+            WriteRange { va: 0x10_0029_0000, size: 0x8000 },
+            WriteRange { va: 0x10_002a_0000, size: 0x1000 },
+            WriteRange { va: 0x10_002b_0000, size: 0x2000 },
+            WriteRange { va: 0x10_002c_0000, size: 0x4000 },
+            WriteRange { va: 0x10_002d_0000, size: 0x8000 },
+            WriteRange { va: 0x10_002e_0000, size: 0x1000 },
+            WriteRange { va: 0x10_002f_0000, size: 0x2000 },
+        ];
+
+        // Start from the widest possible state: G17P + SCS + 16 MCache ranges + samplers.
+        let mut init_args = fixture(ComputeProgram::G17P, true);
+        init_args.sampler_heap_va = 0x10_0030_0000;
+        init_args.sampler_count = 12;
+        reused.write_zeroed(&init_args).unwrap();
+        reused.write_mcache(&full_writes, 3).unwrap();
+        let mut prev_mcache = full_writes.len();
+
+        let cases = [
+            (ComputeProgram::V25F84, true, 3usize, 8u32, 1u32),
+            (ComputeProgram::V25F84, false, 0usize, 0u32, 2u32),
+            (ComputeProgram::V25F84, true, 8usize, 4u32, 3u32),
+            (ComputeProgram::G17P, false, 2usize, 0u32, 4u32),
+            (ComputeProgram::G17P, true, 16usize, 16u32, 5u32),
+            (ComputeProgram::G17P, false, 0usize, 0u32, 6u32),
+        ];
+
+        for (program, scs, mcache_count, sampler_count, kick_count) in cases {
+            // Simulate firmware touching the accounting word inside unk_f9c (+0xfac).
+            reused.unk_f9c[0x10..0x14].copy_from_slice(&[0x55, 0xaa, 0x12, 0x34]);
+
+            let mut args = fixture(program, scs);
+            args.kick_count = kick_count;
+            args.kick = KickTimestamp::new(u64::from(kick_count) + 1).unwrap();
+            args.context_id = (kick_count as u16) + 2;
+            args.context_generation = (kick_count as u8) + 1;
+            if sampler_count != 0 {
+                args.sampler_heap_va = 0x10_0030_0000 + u64::from(kick_count) * 0x100;
+                args.sampler_count = sampler_count;
+            }
+            let writes = &full_writes[..mcache_count];
+            let mcache_ctx = (kick_count as u8) + 2;
+
+            reused
+                .write_in_place(&args, writes, mcache_ctx, prev_mcache)
+                .unwrap();
+            prev_mcache = writes.len();
+
+            let mut fresh = zeroed_descriptor();
+            fresh.write_zeroed(&args).unwrap();
+            fresh.write_mcache(writes, mcache_ctx).unwrap();
+            assert_eq!(as_bytes(&reused), as_bytes(&fresh));
+        }
+    }
+
+    #[test]
+    fn write_in_place_error_leaves_slot_untouched() {
+        let mut desc = zeroed_descriptor();
+        let valid = fixture(ComputeProgram::V25F84, true);
+        desc.write_zeroed(&valid).unwrap();
+        let mut snapshot = zeroed_descriptor();
+        snapshot.write_zeroed(&valid).unwrap();
+
+        let mut bad_cdm = fixture(ComputeProgram::V25F84, false);
+        bad_cdm.cdm_end_va = bad_cdm.cdm_va - 1;
+        assert!(desc.write_in_place(&bad_cdm, &[], 0, 0).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&snapshot));
+
+        let bad_write = [WriteRange { va: 0x10_0020_0000, size: 0 }];
+        assert!(desc.write_in_place(&fixture(ComputeProgram::G17P, false), &bad_write, 1, 0).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&snapshot));
     }
 }

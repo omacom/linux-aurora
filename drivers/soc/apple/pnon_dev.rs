@@ -30,8 +30,8 @@
 
 use super::*;
 use crate::pnon::{
-    commit_frame_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL, OP_RESET_LOCAL,
-    REQUEST_SIGNATURE, TXN_REQUEST_LEN,
+    commit_frame_ok, header_only_ok, user_op, Outcome, HEADER_LEN, OP_BEGIN_LOCAL, OP_COMMIT_LOCAL,
+    OP_READ_BOOTED_POLICY, OP_READ_OIC, OP_RESET_LOCAL, REQUEST_SIGNATURE, TXN_REQUEST_LEN,
 };
 use crate::scrd::SCRD_ACM_HANDLE_LEN;
 use kernel::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
@@ -61,12 +61,16 @@ const RECORD_MAX: usize = 0x1000;
 pub(crate) const OWNER_MARKER: [u8; SCRD_ACM_HANDLE_LEN] = *b"aurora-owner-ctx";
 
 const OP_CREATE_PAIRED: u32 = 0x52;
+const OP_CREATE_MAIN: u32 = 0x4e;
 const OP_RESIGN: u32 = 0x13;
 const OP_CHECK: u32 = 0x50;
 
 /// The operations that carry the owner context.
 const fn needs_owner(op: u32) -> bool {
-    matches!(op, OP_CREATE_PAIRED | OP_RESIGN | OP_CHECK)
+    matches!(
+        op,
+        OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_RESIGN | OP_CHECK
+    )
 }
 
 /// In a re-sign, the context's 16-bit length and the context follow the
@@ -79,7 +83,7 @@ const RESIGN_CONTEXT_AT: usize = HEADER_LEN + 8 + 0x4000;
 fn context_at(op: u32, req: &[u8]) -> Option<usize> {
     let n = SCRD_ACM_HANDLE_LEN;
     match op {
-        OP_CREATE_PAIRED | OP_CHECK if req.len() >= HEADER_LEN + 4 + 2 + n => {
+        OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_CHECK if req.len() >= HEADER_LEN + 4 + 2 + n => {
             let at = req.len() - n;
             (req[at - 2..at] == [0x85, n as u8]).then_some(at)
         }
@@ -112,34 +116,92 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Lifecycle state of the file's local-policy nonce transaction.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TxnState {
+    /// No transaction is open or pending cleanup.
+    #[default]
+    Idle = 0,
+    /// `OP_BEGIN_LOCAL` got `Outcome::Reply { result: 0 }` and no
+    /// subsequent reset or commit has invalidated it.
+    Open = 1,
+    /// A transaction-changing request (`OP_BEGIN_LOCAL`, `OP_RESET_LOCAL`,
+    /// or `OP_COMMIT_LOCAL`) ended without a confirmed reply: the enclave
+    /// may still hold an open transaction (so close/unbind must reset it
+    /// and a new `BEGIN` or owner proof is refused), but `OP_CREATE_MAIN`
+    /// and `OP_COMMIT_LOCAL` are not authorized until an explicit reset
+    /// succeeds and a fresh `BEGIN` is confirmed.
+    Cleanup = 2,
+}
+
+impl TxnState {
+    const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Idle,
+            1 => Self::Open,
+            _ => Self::Cleanup,
+        }
+    }
+}
+
 /// What the file holds when a request comes in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct State {
     /// The owner proof succeeded and its context is held.
     owner: bool,
-    /// A nonce transaction this file opened may be open in the enclave.
-    txn: bool,
-    /// A policy create or re-sign got result 0 in that transaction.
+    /// State of the file's nonce transaction.
+    txn: TxnState,
+    /// A policy create or re-sign got result 0 in a confirmed-open transaction.
     signed: bool,
     /// An earlier request is still unanswered.
     stray: bool,
 }
 
 /// Whether `op` (already on [`pnon::USER_OPS`]) may be sent now. A request
-/// that changes the enclave's nonce state needs the owner context; the
-/// commit also needs an open transaction this file signed something in.
+/// that changes the enclave's nonce state needs the owner context; creating a
+/// main policy needs a confirmed-open nonce transaction, and the commit also
+/// needs a policy signed in that transaction.
 fn gate(op: u32, req: &[u8], st: State) -> Result<()> {
     if st.stray {
         return Err(EBUSY);
     }
     match op {
+        OP_READ_OIC | OP_READ_BOOTED_POLICY if !header_only_ok(req) => Err(EINVAL),
         OP_BEGIN_LOCAL | OP_RESET_LOCAL if req.len() != TXN_REQUEST_LEN => Err(EINVAL),
         OP_COMMIT_LOCAL if !commit_frame_ok(req) => Err(EINVAL),
         OP_BEGIN_LOCAL | OP_RESET_LOCAL | OP_COMMIT_LOCAL if !st.owner => Err(ENOKEY),
         _ if needs_owner(op) && !st.owner => Err(ENOKEY),
-        OP_BEGIN_LOCAL if st.txn => Err(EBUSY),
-        OP_COMMIT_LOCAL if !st.txn || !st.signed => Err(EPERM),
+        OP_BEGIN_LOCAL if st.txn != TxnState::Idle => Err(EBUSY),
+        OP_CREATE_MAIN if st.txn != TxnState::Open => Err(EPERM),
+        OP_COMMIT_LOCAL if st.txn != TxnState::Open || !st.signed => Err(EPERM),
         _ => Ok(()),
+    }
+}
+
+/// Computes the next `(txn, signed)` state after `op` finishes with `outcome`.
+fn next_txn_state(cur: TxnState, signed: bool, op: u32, outcome: Outcome) -> (TxnState, bool) {
+    match outcome {
+        Outcome::Reply { result } => match op {
+            OP_BEGIN_LOCAL if result == 0 => (TxnState::Open, false),
+            OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_RESIGN
+                if result == 0 && cur == TxnState::Open =>
+            {
+                (TxnState::Open, true)
+            }
+            OP_RESET_LOCAL => (TxnState::Idle, false),
+            OP_COMMIT_LOCAL if result == 0 => (TxnState::Idle, false),
+            _ => (cur, signed),
+        },
+        Outcome::Refused(_) => (cur, signed),
+        Outcome::NoReply | Outcome::Malformed | Outcome::Digest(_) => match op {
+            // The enclave may have opened, reset, or committed the transaction:
+            // mark cleanup-pending so release resets it without authorizing
+            // main-policy creation or commit on an unconfirmed state.
+            OP_BEGIN_LOCAL => (TxnState::Cleanup, false),
+            OP_RESET_LOCAL | OP_COMMIT_LOCAL if cur != TxnState::Idle => (TxnState::Cleanup, false),
+            _ => (cur, signed),
+        },
     }
 }
 
@@ -204,49 +266,44 @@ impl SepData {
                 return Err(EIO);
             }
         }
+        let (next_txn, next_signed) = next_txn_state(
+            self.pnon_txn_state(),
+            self.pnon_signed.load(Relaxed),
+            op,
+            outcome,
+        );
+        self.set_pnon_txn(next_txn);
+        self.pnon_signed.store(next_signed, Relaxed);
         let r = match outcome {
-            Outcome::Reply { result } => {
-                match op {
-                    OP_BEGIN_LOCAL if result == 0 => {
-                        self.pnon_signed.store(false, Relaxed);
-                        self.pnon_txn.store(true, Relaxed);
-                    }
-                    OP_CREATE_PAIRED | OP_RESIGN if result == 0 && self.pnon_txn.load(Relaxed) => {
-                        self.pnon_signed.store(true, Relaxed)
-                    }
-                    OP_RESET_LOCAL => self.pnon_txn.store(false, Relaxed),
-                    OP_COMMIT_LOCAL if result == 0 => self.pnon_txn.store(false, Relaxed),
-                    _ => {}
-                }
-                (Kind::Reply, reply.len() as u32, reply)
-            }
+            Outcome::Reply { .. } => (Kind::Reply, reply.len() as u32, reply),
             Outcome::Refused(s) => (Kind::Refused, s, KVec::new()),
-            Outcome::NoReply => {
-                // The enclave may have opened it: release resets it.
-                if op == OP_BEGIN_LOCAL {
-                    self.pnon_signed.store(false, Relaxed);
-                    self.pnon_txn.store(true, Relaxed);
-                }
-                (Kind::NoReply, 0, KVec::new())
-            }
+            Outcome::NoReply => (Kind::NoReply, 0, KVec::new()),
             _ => (Kind::Malformed, 0, KVec::new()),
         };
         dev_dbg!(self.dev, "pnon: op {:#04x}: {:?} ({})\n", op, r.0, r.1);
         Ok(r)
     }
 
+    fn pnon_txn_state(&self) -> TxnState {
+        TxnState::from_raw(self.pnon_txn.load(Relaxed))
+    }
+
+    fn set_pnon_txn(&self, state: TxnState) {
+        self.pnon_txn.store(state as u32, Relaxed);
+    }
+
     fn pnon_state(&self, owner: bool) -> State {
         State {
             owner,
-            txn: self.pnon_txn.load(Relaxed),
+            txn: self.pnon_txn_state(),
             signed: self.pnon_signed.load(Relaxed),
             stray: self.pnon_rx.lock().stray_pending(),
         }
     }
 
-    /// Resets the transaction this file left open, and forgets it.
+    /// Resets the transaction this file left open or pending cleanup, and forgets it.
     fn pnon_reset_if_open(&self) {
-        if !self.pnon_txn.load(Relaxed) {
+        if self.pnon_txn_state() == TxnState::Idle {
             return;
         }
         let mut req = [0u8; TXN_REQUEST_LEN];
@@ -265,7 +322,7 @@ impl SepData {
             ),
         }
         // Whatever the answer, this file no longer holds a transaction.
-        self.pnon_txn.store(false, Relaxed);
+        self.set_pnon_txn(TxnState::Idle);
         self.pnon_signed.store(false, Relaxed);
     }
 
@@ -336,7 +393,7 @@ impl SepData {
     ) -> Result<i32> {
         // The transaction belongs to the context it was opened under, and an
         // unanswered request may still rewrite records in this proof's window.
-        if self.pnon_txn.load(Relaxed) || self.pnon_rx.lock().stray_pending() {
+        if self.pnon_txn_state() != TxnState::Idle || self.pnon_rx.lock().stray_pending() {
             return Err(EBUSY);
         }
         self.pnon_drop_owner();
@@ -540,9 +597,9 @@ mod tests {
         for op in USER_OPS {
             assert_eq!(user_op(&request(op, HEADER_LEN)), Some(op));
         }
-        // Main-policy create, the remote nonce, the other commits and the
-        // policy updates never pass.
-        for op in [0x4e, 0x0c, 0x43, 0x06, 0x09, 0x4f, 0x53, 0x01, 0xffff_ffff] {
+        // The remote nonce, the other commits and the policy updates never
+        // pass.
+        for op in [0x0c, 0x43, 0x06, 0x09, 0x4f, 0x53, 0x01, 0xffff_ffff] {
             assert_eq!(user_op(&request(op, HEADER_LEN)), None);
         }
         // Nor a short request or the wrong signature.
@@ -569,17 +626,19 @@ mod tests {
 
     #[test]
     fn the_marker_is_taken_only_where_the_context_goes() {
-        // A create ends with tag 5 and the 16-byte context.
-        let mut r = request(OP_CREATE_PAIRED, 0x100);
-        let at = r.len() - 16;
-        r[at - 2] = 0x85;
-        r[at - 1] = 16;
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
-        r[at..].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Ok(at));
-        // Anywhere else too (where the enclave might echo it): refused.
-        r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
+        // A create (paired recovery or main) ends with tag 5 and the 16-byte context.
+        for op in [OP_CREATE_PAIRED, OP_CREATE_MAIN] {
+            let mut r = request(op, 0x100);
+            let at = r.len() - 16;
+            r[at - 2] = 0x85;
+            r[at - 1] = 16;
+            assert_eq!(marker_place(op, &r), Err(EINVAL));
+            r[at..].copy_from_slice(&OWNER_MARKER);
+            assert_eq!(marker_place(op, &r), Ok(at));
+            // Anywhere else too (where the enclave might echo it): refused.
+            r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
+            assert_eq!(marker_place(op, &r), Err(EINVAL));
+        }
         // Not as the last field: refused.
         let mut r = request(OP_CHECK, 0x100);
         r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
@@ -601,23 +660,32 @@ mod tests {
         let commit = request(OP_COMMIT_LOCAL, TXN_REQUEST_LEN);
         let read = request(0x0e, HEADER_LEN);
         let create = request(OP_CREATE_PAIRED, 0x100);
+        let create_main = request(OP_CREATE_MAIN, 0x100);
         let none = State::default();
         let owner = State {
             owner: true,
             ..none
         };
-        let open = State { txn: true, ..owner };
+        let open = State {
+            txn: TxnState::Open,
+            ..owner
+        };
+        let cleanup = State {
+            txn: TxnState::Cleanup,
+            ..owner
+        };
         let signed = State {
             signed: true,
             ..open
         };
         // Reads need nothing; nothing passes while a request is unanswered.
         assert_eq!(gate(0x0e, &read, none), Ok(()));
-        for st in [none, owner, open, signed] {
+        for st in [none, owner, open, cleanup, signed] {
             let stray = State { stray: true, ..st };
             for (op, r) in [
                 (0x0e, &read),
                 (OP_BEGIN_LOCAL, &txn),
+                (OP_CREATE_MAIN, &create_main),
                 (OP_COMMIT_LOCAL, &commit),
             ] {
                 assert_eq!(gate(op, r, stray), Err(EBUSY));
@@ -628,11 +696,24 @@ mod tests {
         assert_eq!(gate(OP_RESET_LOCAL, &reset, none), Err(ENOKEY));
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, none), Err(ENOKEY));
         assert_eq!(gate(OP_CREATE_PAIRED, &create, none), Err(ENOKEY));
-        // With it: one transaction at a time.
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, none), Err(ENOKEY));
+        // With it: one transaction at a time; cleanup-pending blocks BEGIN but allows RESET.
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, owner), Ok(()));
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, open), Err(EBUSY));
-        // The commit needs the transaction and a signed policy in it.
+        assert_eq!(gate(OP_BEGIN_LOCAL, &txn, cleanup), Err(EBUSY));
+        assert_eq!(gate(OP_RESET_LOCAL, &reset, cleanup), Ok(()));
+        // Main policy creation requires a confirmed-open nonce transaction.
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, owner), Err(EPERM));
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, cleanup), Err(EPERM));
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, open), Ok(()));
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, signed), Ok(()));
+        // The commit needs a confirmed-open transaction and a signed policy in it.
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, owner), Err(EPERM));
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, cleanup), Err(EPERM));
+        assert_eq!(
+            gate(OP_COMMIT_LOCAL, &commit, State { signed: true, ..cleanup }),
+            Err(EPERM)
+        );
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, open), Err(EPERM));
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, signed), Ok(()));
         // Frames are checked first.
@@ -644,23 +725,154 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_txn_ops_require_cleanup_not_dispatch() {
+        let create_main = request(OP_CREATE_MAIN, 0x100);
+        let commit = request(OP_COMMIT_LOCAL, TXN_REQUEST_LEN);
+        let begin = request(OP_BEGIN_LOCAL, TXN_REQUEST_LEN);
+        let reset = request(OP_RESET_LOCAL, TXN_REQUEST_LEN);
+
+        // Timed-out BEGIN enters Cleanup (not Open), so once a late refusal is
+        // drained OP_CREATE_MAIN and OP_COMMIT_LOCAL are refused while RESET is allowed.
+        let (txn, signed) =
+            next_txn_state(TxnState::Idle, false, OP_BEGIN_LOCAL, Outcome::NoReply);
+        assert_eq!((txn, signed), (TxnState::Cleanup, false));
+        let st = State {
+            owner: true,
+            txn,
+            signed,
+            stray: false,
+        };
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, st), Err(EPERM));
+        assert_eq!(gate(OP_COMMIT_LOCAL, &commit, st), Err(EPERM));
+        assert_eq!(gate(OP_BEGIN_LOCAL, &begin, st), Err(EBUSY));
+        assert_eq!(gate(OP_RESET_LOCAL, &reset, st), Ok(()));
+        // A paired/resign reply in Cleanup does not mark signed or promote to Open.
+        assert_eq!(
+            next_txn_state(txn, signed, OP_CREATE_PAIRED, Outcome::Reply { result: 0 }),
+            (TxnState::Cleanup, false)
+        );
+        // Explicit RESET clears Cleanup back to Idle.
+        assert_eq!(
+            next_txn_state(txn, signed, OP_RESET_LOCAL, Outcome::Reply { result: 0 }),
+            (TxnState::Idle, false)
+        );
+
+        // Timed-out RESET or COMMIT from a confirmed-open signed transaction
+        // drops to Cleanup and clears signed, blocking OP_CREATE_MAIN/OP_COMMIT_LOCAL.
+        for op in [OP_RESET_LOCAL, OP_COMMIT_LOCAL] {
+            for outcome in [Outcome::NoReply, Outcome::Malformed] {
+                let (txn, signed) = next_txn_state(TxnState::Open, true, op, outcome);
+                assert_eq!((txn, signed), (TxnState::Cleanup, false));
+                let st = State {
+                    owner: true,
+                    txn,
+                    signed,
+                    stray: false,
+                };
+                assert_eq!(gate(OP_CREATE_MAIN, &create_main, st), Err(EPERM));
+                assert_eq!(gate(OP_COMMIT_LOCAL, &commit, st), Err(EPERM));
+                assert_eq!(gate(OP_BEGIN_LOCAL, &begin, st), Err(EBUSY));
+            }
+        }
+
+        // Confirmed BEGIN -> signed CREATE_MAIN -> confirmed COMMIT returns to Idle.
+        let (txn, signed) = next_txn_state(
+            TxnState::Idle,
+            false,
+            OP_BEGIN_LOCAL,
+            Outcome::Reply { result: 0 },
+        );
+        assert_eq!((txn, signed), (TxnState::Open, false));
+        let (txn, signed) = next_txn_state(
+            txn,
+            signed,
+            OP_CREATE_MAIN,
+            Outcome::Reply { result: 0 },
+        );
+        assert_eq!((txn, signed), (TxnState::Open, true));
+        let (txn, signed) = next_txn_state(
+            txn,
+            signed,
+            OP_COMMIT_LOCAL,
+            Outcome::Reply { result: 0 },
+        );
+        assert_eq!((txn, signed), (TxnState::Idle, false));
+    }
+
+    #[test]
     fn the_rewriting_operations_are_the_window_ones() {
         for op in [
             OP_BEGIN_LOCAL,
             OP_RESET_LOCAL,
             OP_COMMIT_LOCAL,
             0x52,
+            0x4e,
             0x13,
             0x50,
         ] {
             assert!(rewrites_policy_record(op));
         }
-        for op in [0x0b, 0x0d, 0x0e, 0x0f, 0x10, 0x2d, 0x3e, 0x44, 0x3d] {
+        for op in [
+            0x0b,
+            0x0d,
+            0x0e,
+            0x0f,
+            0x10,
+            OP_READ_OIC,
+            0x2d,
+            OP_READ_BOOTED_POLICY,
+            0x3e,
+            0x44,
+            0x3d,
+        ] {
             assert!(!rewrites_policy_record(op));
         }
         // Every operation that carries the owner context rewrites the record.
         for op in USER_OPS {
             assert!(!needs_owner(op) || rewrites_policy_record(op));
+        }
+    }
+
+    #[test]
+    fn oic_and_booted_policy_reads_are_read_only_header_queries() {
+        let none = State::default();
+        let stray = State {
+            stray: true,
+            ..none
+        };
+        for op in [OP_READ_OIC, OP_READ_BOOTED_POLICY] {
+            assert!(!needs_owner(op));
+            assert!(!rewrites_policy_record(op));
+
+            let ok = request(op, HEADER_LEN);
+            assert_eq!(user_op(&ok), Some(op));
+            assert_eq!(gate(op, &ok, none), Ok(()));
+            assert_eq!(gate(op, &ok, stray), Err(EBUSY));
+
+            // Extra trailing bytes or nonzero reserved header words fail closed.
+            let oversized = request(op, HEADER_LEN + 1);
+            assert_eq!(gate(op, &oversized, none), Err(EINVAL));
+
+            let mut dirty = request(op, HEADER_LEN);
+            dirty[8] = 1;
+            assert_eq!(gate(op, &dirty, none), Err(EINVAL));
+
+            // Read-only queries never mutate nonce transaction state.
+            for (cur, signed) in [
+                (TxnState::Idle, false),
+                (TxnState::Open, false),
+                (TxnState::Open, true),
+                (TxnState::Cleanup, false),
+            ] {
+                for outcome in [
+                    Outcome::Reply { result: 0 },
+                    Outcome::Refused(1),
+                    Outcome::NoReply,
+                    Outcome::Malformed,
+                ] {
+                    assert_eq!(next_txn_state(cur, signed, op, outcome), (cur, signed));
+                }
+            }
         }
     }
 }

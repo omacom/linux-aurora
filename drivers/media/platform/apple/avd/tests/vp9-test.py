@@ -86,18 +86,6 @@ static void v4l2_ctrl_unlock(struct v4l2_ctrl *ctrl)
  locked_ctrl = NULL;
 }
 
-static void *kmemdup(const void *source, size_t size, int flags)
-{
- void *copy;
-
- (void)flags;
- assert(locked_ctrl);
- copy = malloc(size);
- if (copy)
-  memcpy(copy, source, size);
- return copy;
-}
-
 static struct v4l2_ctrl *v4l2_ctrl_find(void *h,u32 id) {
  (void)h;frame_ctrl.p_cur.p=&params;update_ctrl.p_cur.p=&updates;
  return id==V4L2_CID_STATELESS_VP9_FRAME?&frame_ctrl:&update_ctrl;
@@ -385,7 +373,7 @@ int main(int argc,char **argv) {
  dev.queued=true;vp_feature=true;fail_alloc_after=13;allocating_ctx=&ctx;
  assert(avd_vp9_start(&ctx)==-ENOMEM);allocating_ctx=NULL;
  assert(!ctx.priv&&!avd_vp9_ready(&ctx)&&ctx.max_frames==1);
- free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);puts("PASS: VP9 dependency table, bank ownership, real adaptation, early release and legacy fallback");
+ free(ctx.job.segments);free(program.cpu);free(queue.sram);free(dev.ctrl);free(dev.mbox);puts("PASS: VP9 dependency table, bank ownership, real adaptation, early release and legacy fallback");
 }
 '''
 # Extra pixel-format shape and CPU-reference dimensions in this boundary.
@@ -436,7 +424,7 @@ int main(int argc,char **argv) {
   snprintf(path,sizeof(path),"%s/context-%u.bin",argv[1],i);out=fopen(path,"wb");assert(out);
   assert(fwrite(p->frame_context,1,sizeof(p->frame_context),out)==sizeof(p->frame_context));fclose(out);
  }
- avd_vp9_stop(&ctx);free(program.cpu);
+ avd_vp9_stop(&ctx);free(ctx.job.segments);free(program.cpu);
 }
 '''
     for name, body in (('before',old),('after',vp9)):

@@ -76,6 +76,10 @@ struct dcp_fabric_plan {
 	bool second_yielded;
 	/* ... found none above it, and is planned on any */
 	bool second_any;
+	/* the first stream left the second's only pipeline (dcp_fabric_first_yields()) */
+	bool first_yielded;
+	/* ... found no other, and is planned on it */
+	bool first_any;
 };
 
 /* Input topology is immutable; only the separate plan records are written. */

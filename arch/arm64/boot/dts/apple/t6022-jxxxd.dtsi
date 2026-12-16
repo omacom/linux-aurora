@@ -156,134 +156,8 @@
 
 
 /* USB controllers on die 1 */
-&dwc3_0_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_4_hs: endpoint {
-				remote-endpoint = <&typec4_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_4_ss: endpoint {
-				remote-endpoint = <&atcphy4_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_1_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_5_hs: endpoint {
-				remote-endpoint = <&typec5_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_5_ss: endpoint {
-				remote-endpoint = <&atcphy5_usb3>;
-			};
-		};
-	};
-};
-
 /* Type-C PHYs */
-&atcphy0_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy4_typec_lanes: endpoint {
-				remote-endpoint = <&typec4_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy4_usb3: endpoint {
-				remote-endpoint = <&dwc3_4_ss>;
-			};
-		};
-	};
-};
-
-&atcphy1_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy5_typec_lanes: endpoint {
-				remote-endpoint = <&typec5_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy5_usb3: endpoint {
-				remote-endpoint = <&dwc3_5_ss>;
-			};
-		};
-	};
-};
-
 /* USB4 on die 1 */
-&usb4_0_acio_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_4_acio_tbt: endpoint {
-				remote-endpoint = <&typec4_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_1_acio_die1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_5_acio_tbt: endpoint {
-				remote-endpoint = <&typec5_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
 /* Keep die-0 ATC common domains always-on across all T6022 boards. */
 &ps_atc0_common {
 	apple,always-on;
@@ -352,3 +226,5 @@
 		apple,typec-dptx-phys = <0 1 2 3>;
 	};
 };
+
+#include "apple-typec-ports-45-die1.dtsi"

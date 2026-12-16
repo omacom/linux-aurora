@@ -14,9 +14,11 @@
  * the test will also be skipped.
  */
 
+#include <linux/mman.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "test_util.h"
@@ -95,12 +97,6 @@ static void write_einj_entry(const char *einj_path, u64 val)
 
 static void inject_uer(u64 hpa)
 {
-	if (access("/sys/firmware/acpi/tables/EINJ", R_OK) == -1)
-		ksft_test_result_skip("EINJ table no available in firmware");
-
-	if (access(EINJ_ETYPE, R_OK | W_OK) == -1)
-		ksft_test_result_skip("EINJ module probably not loaded?");
-
 	write_einj_entry(EINJ_ETYPE, ERROR_TYPE_MEMORY_UER);
 	write_einj_entry(EINJ_FLAGS, MASK_MEMORY_UER);
 	write_einj_entry(EINJ_ADDR, hpa);
@@ -309,12 +305,28 @@ static void vm_inject_memory_uer(struct kvm_vm *vm)
 	ksft_print_msg("Memory UER EINJected\n");
 }
 
+static void require_hugepages_1g(size_t bytes)
+{
+	void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB,
+			 -1, 0);
+
+	__TEST_REQUIRE(mem != MAP_FAILED,
+		       "Need %zu bytes of reserved 1G hugepages", bytes);
+	munmap(mem, bytes);
+}
+
 int main(int argc, char *argv[])
 {
 	struct kvm_vm *vm;
 	struct kvm_vcpu *vcpu;
 
 	TEST_REQUIRE(kvm_has_cap(KVM_CAP_ARM_SEA_TO_USER));
+	__TEST_REQUIRE(access("/sys/firmware/acpi/tables/EINJ", R_OK) == 0,
+		       "EINJ table not available in firmware");
+	__TEST_REQUIRE(access(EINJ_ETYPE, R_OK | W_OK) == 0,
+		       "EINJ module not loaded or inaccessible");
+	require_hugepages_1g(VM_MEM_SIZE);
 
 	setup_sigbus_handler();
 

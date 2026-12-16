@@ -78,7 +78,7 @@ int mt_set_power_mgmt(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_lock(&m->command_mutex);
 	if (READ_ONCE(m->stopping))
 		ret = -ESHUTDOWN;
-	else if (READ_ONCE(m->disconnecting))
+	else if (READ_ONCE(m->disconnecting) || READ_ONCE(m->idle.requested))
 		ret = -EBUSY;
 	else if (READ_ONCE(m->connected))
 		ret = mt_power_apply(m, mode);
@@ -95,6 +95,10 @@ void mt_power_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&m->command_mutex);
+	if (READ_ONCE(m->idle.requested)) {
+		mutex_unlock(&m->command_mutex);
+		return;
+	}
 	ret = mt_power_apply(m, m->power_mode);
 	if (ret && ret != -EAGAIN && ret != -ENOTCONN && ret != -ESHUTDOWN)
 		dev_warn(&m->pdev->dev, "station power-save submission failed: %d\n", ret);

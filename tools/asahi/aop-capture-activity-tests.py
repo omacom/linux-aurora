@@ -28,8 +28,8 @@ the PCM directly (raw ALSA, no sound server):
 - after the microphone device unbinds, the slot is gone and its display
   reference is put.
 
---no-notify, --activate-on-refusal, --always-kernel and --stale-revoke are
-mutants the tests must catch.
+--no-notify, --activate-on-refusal, --always-kernel, --stale-revoke,
+--drop-cancel-first and --no-detach-pcm are mutants the tests must catch.
 """
 import argparse
 from pathlib import Path
@@ -44,7 +44,9 @@ NOTIFY = '\t\tsysfs_notify(&pcm->kobj, NULL, "capture_active");\n'
 GATE = '\t\tif (IS_ERR(h))\n\t\t\treturn '
 OWNER = 'return sysfs_emit(buf, desktop ? "none\\n" : "kernel\\n");'
 
-STALE = 'WRITE_ONCE(slot->revoked, false);'
+STALE = '/* No revoke of it can come any more; drop one still queued. */\n\t\t\tWRITE_ONCE(slot->revoked, false);'
+DROP_CANCEL = '\tcancel_work_sync(&slot->revoke);\n\tguard(mutex)(&aop_capture_gate_lock);\n\t*slot = (struct aop_capture_gate_slot){};'
+DETACH_CLEAR = '\t\tif (had_pcm)\n\t\t\tWRITE_ONCE(slot->pcm, NULL);'
 
 
 def extract_fn(src: str, name: str) -> str:
@@ -80,8 +82,8 @@ struct kobject { int notified, owner_notified; };
 struct device_node { int refs; };
 struct device { struct kobject kobj; int refs; struct device_node *of_node; };
 struct device_attribute { int unused; };
-struct work_struct { int unused; };
-struct snd_pcm;
+struct work_struct { int initialized; int queued; };
+struct snd_pcm { int dummy; };
 struct fwnode_handle;
 enum capture_privacy_kind { CAPTURE_PRIVACY_CAMERA = 1, CAPTURE_PRIVACY_MIC = 2, CAPTURE_PRIVACY_MIC_RAW = 4 };
 enum capture_privacy_cover { CAPTURE_PRIVACY_COVER_NONE, CAPTURE_PRIVACY_COVER_KERNEL, CAPTURE_PRIVACY_COVER_DESKTOP };
@@ -89,18 +91,42 @@ struct capture_privacy_consumer_ops {
 	void (*revoke)(void *data);
 	void (*cover_changed)(void *data, enum capture_privacy_cover cover);
 };
-struct capture_privacy_handle { int held; };
+struct capture_privacy_handle { int held; void (*revoke)(void *data); void *data; };
 
 static int aop_capture_owner_lock, aop_capture_gate_lock;
-#define guard(type) (void)
-#define scoped_guard(type, lock) for (int _once = ((void)(lock), 1); _once; _once = 0)
+static int gate_lock_depth;
+static int *_lock_enter(int *lock) { if (lock == &aop_capture_gate_lock) gate_lock_depth++; return lock; }
+static void _lock_cleanup(int **lockp) { if (*lockp == &aop_capture_gate_lock) gate_lock_depth--; }
+#define _GUARD_VAR(line) _guard_##line
+#define _GUARD_NAME(line) _GUARD_VAR(line)
+#define guard(type) int *_GUARD_NAME(__LINE__) __attribute__((cleanup(_lock_cleanup))) = _lock_enter
+#define scoped_guard(type, lock) \
+	for (int *_g __attribute__((cleanup(_lock_cleanup))) = _lock_enter(lock), _once = 1; \
+	     _once; _once = 0)
 #define sysfs_emit sprintf
 #define sysfs_notify(kobj, dir, attr) \
 	(strcmp(attr, "capture_active") ? (kobj)->owner_notified++ : (kobj)->notified++)
-#define INIT_WORK(w, fn) ((void)(w), (void)(fn))
-#define schedule_work(w) ((void)(w), revoke_works++)
+#define INIT_WORK(w, fn) do { (w)->initialized = 1; (w)->queued = 0; (void)(fn); } while (0)
 static int revoke_works;
+static int cancel_calls;
+static void (*on_cancel_work)(struct work_struct *w);
+static void schedule_work(struct work_struct *w)
+{
+	assert(w->initialized);
+	w->queued = 1;
+	revoke_works++;
+}
+static void cancel_work_sync(struct work_struct *w)
+{
+	assert(gate_lock_depth == 0);
+	assert(w->initialized);
+	cancel_calls++;
+	if (on_cancel_work)
+		on_cancel_work(w);
+	w->queued = 0;
+}
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (x)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((long)(intptr_t)(p))
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
@@ -139,17 +165,20 @@ static int answer;
 static enum capture_privacy_cover cover = CAPTURE_PRIVACY_COVER_KERNEL;
 static struct capture_privacy_handle handles[4];
 static int held;
+static bool revoke_on_release;
 static struct capture_privacy_handle *
 capture_privacy_acquire(struct device *dev, struct fwnode_handle *fw, enum capture_privacy_kind kind,
 			const struct capture_privacy_consumer_ops *ops, void *data)
 {
-	(void)dev; (void)fw; (void)kind; (void)data;
+	(void)dev; (void)fw; (void)kind;
 	assert(ops->cover_changed);
 	if (answer)
 		return ERR_PTR(answer);
 	for (unsigned int i = 0; i < 4; i++)
 		if (!handles[i].held) {
 			handles[i].held = 1;
+			handles[i].revoke = ops->revoke;
+			handles[i].data = data;
 			held++;
 			return &handles[i];
 		}
@@ -166,7 +195,14 @@ static void capture_privacy_release(struct capture_privacy_handle *h)
 	if (!h)
 		return;
 	assert(h->held);
+	/* Simulate a display cp_revoke() landing just before release takes panel->ctl. */
+	if (revoke_on_release && h->revoke) {
+		revoke_on_release = false;
+		h->revoke(h->data);
+	}
 	h->held = 0;
+	h->revoke = NULL;
+	h->data = NULL;
 	held--;
 }
 '''
@@ -192,14 +228,23 @@ static const char *owner(struct device *pcm)
 #define LP "apple,lpai-indicator"
 #define MIC CAPTURE_PRIVACY_MIC
 
+static struct device *closing_mic;
+static int closing_acquire_ret;
+static void check_closing_refuses_acquire(struct work_struct *w)
+{
+	(void)w;
+	closing_acquire_ret = aop_capture_gate(closing_mic, HQ, MIC, true);
+}
+
 int main(void)
 {
 	struct device mic = {}, hq = {}, lp = {};
+	struct snd_pcm pcm_hq = {};
 
-	aop_capture_activity[0] = (struct aop_capture_activity){ .mic = &mic, .prop = HQ, .pcm = &hq,
-		.display = of_parse_phandle(mic.of_node, HQ, 0) };
-	aop_capture_activity[1] = (struct aop_capture_activity){ .mic = &mic, .prop = LP, .pcm = &lp,
-		.display = of_parse_phandle(mic.of_node, LP, 0) };
+	aop_capture_activity[0] = (struct aop_capture_activity){ .mic = &mic, .prop = HQ,
+		.pcm = get_device(&hq), .display = of_parse_phandle(mic.of_node, HQ, 0) };
+	aop_capture_activity[1] = (struct aop_capture_activity){ .mic = &mic, .prop = LP,
+		.pcm = get_device(&lp), .display = of_parse_phandle(mic.of_node, LP, 0) };
 	assert(!strcmp(show(&hq), "0\n"));
 	assert(!strcmp(owner(&hq), "kernel\n"));
 	/* Mode 0 or no display driver: the core makes no claim, the files read "none". */
@@ -292,7 +337,44 @@ int main(void)
 
 	aop_capture_activity_drop(&aop_capture_activity[1]);
 	assert(hq.refs == 0 && lp.refs == 0 && display.refs == 0);
-	puts("PASS: capture_active and ownership follow admission, cover and release, raw ALSA included");
+
+	/*
+	 * Card disconnect detaches slot->pcm and drains queued revoke work before ALSA
+	 * frees the PCM, while keeping the privacy handle held until firmware stops.
+	 */
+	aop_capture_gate_pcm(&mic, HQ, &pcm_hq);
+	assert(aop_capture_gates[0].pcm == &pcm_hq);
+	assert(aop_capture_gate(&mic, HQ, MIC, true) == 0 && held == 1);
+	aop_capture_privacy_revoke(&aop_capture_gates[0]);
+	assert(aop_capture_gates[0].revoke.queued == 1);
+	aop_capture_gate_detach_pcm(&aop_capture_gates[0]);
+	assert(aop_capture_gates[0].pcm == NULL);
+	assert(aop_capture_gates[0].revoke.queued == 0);
+	assert(held == 1 && aop_capture_gates[0].h != NULL);
+	/* Idempotent when called again on card free. */
+	int prev_cancels = cancel_calls;
+	aop_capture_gate_detach_pcm(&aop_capture_gates[0]);
+	assert(cancel_calls == prev_cancels);
+
+	/*
+	 * Unbind drop must release slot->h BEFORE cancelling revoke work so a revoke
+	 * arriving right before release is drained before *slot is zeroed, and any
+	 * concurrent acquisition while closing is refused with -ENODEV.
+	 */
+	revoke_on_release = true;
+	closing_mic = &mic;
+	closing_acquire_ret = 0;
+	on_cancel_work = check_closing_refuses_acquire;
+	aop_capture_gate_drop(&aop_capture_gates[0]);
+	on_cancel_work = NULL;
+	assert(!revoke_on_release);
+	assert(closing_acquire_ret == -ENODEV);
+	assert(held == 0);
+	assert(aop_capture_gates[0].mic == NULL);
+	assert(aop_capture_gates[0].h == NULL);
+	assert(aop_capture_gates[0].revoke.queued == 0);
+	assert(gate_lock_depth == 0);
+	puts("PASS: capture_active, ownership and unbind teardown follow admission, cover, detach and release");
 	return 0;
 }
 '''
@@ -305,6 +387,8 @@ def main() -> int:
     ap.add_argument('--activate-on-refusal', action='store_true')
     ap.add_argument('--always-kernel', action='store_true')
     ap.add_argument('--stale-revoke', action='store_true')
+    ap.add_argument('--drop-cancel-first', action='store_true')
+    ap.add_argument('--no-detach-pcm', action='store_true')
     args = ap.parse_args()
 
     src = HEADER.read_text()
@@ -321,11 +405,15 @@ def main() -> int:
              extract_fn(src, 'aop_capture_privacy_cover'),
              extract_fn(src, 'aop_capture_privacy_revoke'),
              'static const struct capture_privacy_consumer_ops aop_capture_privacy_ops = {\n'
+             '\t.revoke = aop_capture_privacy_revoke,\n'
              '\t.cover_changed = aop_capture_privacy_cover,\n};',
              extract_fn(src, 'aop_capture_gate_slot'),
-             extract_fn(src, 'aop_capture_gate')]
+             extract_fn(src, 'aop_capture_gate'),
+             extract_fn(src, 'aop_capture_gate_pcm'),
+             extract_fn(src, 'aop_capture_gate_detach_pcm'),
+             extract_fn(src, 'aop_capture_gate_drop')]
     code = '\n\n'.join(parts)
-    assert all(code.count(x) == 1 for x in (NOTIFY, GATE, OWNER, STALE))
+    assert all(code.count(x) == 1 for x in (NOTIFY, GATE, OWNER, STALE, DROP_CANCEL, DETACH_CLEAR))
     if args.no_notify:
         code = code.replace(NOTIFY, '')
     if args.activate_on_refusal:
@@ -334,6 +422,20 @@ def main() -> int:
         code = code.replace(STALE, '')
     if args.always_kernel:
         code = code.replace(OWNER, 'return sysfs_emit(buf, desktop && 0 ? "none\\n" : "kernel\\n");')
+    if args.drop_cancel_first:
+        code = code.replace(
+            extract_fn(src, 'aop_capture_gate_drop'),
+            'static void aop_capture_gate_drop(void *data)\n{\n'
+            '\tstruct aop_capture_gate_slot *slot = data;\n\n'
+            '\tcancel_work_sync(&slot->revoke);\n'
+            '\tscoped_guard(mutex, &aop_capture_gate_lock) {\n'
+            '\t\tcapture_privacy_release(slot->h);\n'
+            '\t\tassert(!slot->revoke.queued);\n'
+            '\t\t*slot = (struct aop_capture_gate_slot){};\n'
+            '\t}\n}'
+        )
+    if args.no_detach_pcm:
+        code = code.replace(DETACH_CLEAR, '')
 
     with tempfile.TemporaryDirectory() as tmp:
         work = args.out or Path(tmp)

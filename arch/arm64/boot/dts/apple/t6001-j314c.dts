@@ -24,6 +24,46 @@
 };
 
 /*
+ * The driver keeps this SoC's sleep untested: deep sleep needs
+ * apple_sleep.deep=1 and stops before the commit unless
+ * apple_sleep.untested_commit=1.
+ */
+&sleep {
+	/* J314c GPIO0 no-restore pins. */
+	apple,pinctrl-skip-pins = <114 115 119>;
+	status = "okay";
+};
+
+&smc {
+	/* VDD_CIO rail mask before the sleep notice: no port's rail kept up */
+	apple,sleep-pmvc = <0x100>;
+	/* The SD card reader's power enable (port01's pwren), off while asleep */
+	apple,sleep-low-pins = <26>;
+};
+
+&pmp {
+	/* T6000's extent, kept and written back across the sleep */
+	apple,sram-keep = <0x0 0x100000>;
+};
+
+/* macOS moves each port controller to S3 before the sleep and to S0 after it. */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+};
+
+/*
  * m1n1 keys off the sep alias to add the sepfw region and the boot
  * manifests the driver needs to cold-boot SEPOS.
  */

@@ -911,6 +911,7 @@ static int apple_piodma_probe(struct platform_device *pdev)
 		goto err_tasklet;
 	}
 
+	device_enable_async_suspend(dev);
 	dev_dbg(dev, "registered memory-copy DMA channel\n");
 	return 0;
 

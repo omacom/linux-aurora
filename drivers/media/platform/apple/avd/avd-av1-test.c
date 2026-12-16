@@ -188,7 +188,7 @@ struct avd_av1_size_case {
 static const struct avd_av1_size_case avd_av1_size_cases[] = {
 	{ "frame of the buffer size", 1920, 1088, 1920, false, 0 },
 	{ "smaller frame", 1280, 720, 1280, false, 0 },
-	{ "one sample", 1, 1, 1, false, 0 },
+	{ "one sample", 1, 1, 1, false, -EINVAL },
 	{ "superres to the buffer width", 960, 1080, 1920, true, 0, 16 },
 	{ "superres to a smaller width", 1000, 1080, 1280, true, 0, 16 },
 	{ "superres with equal widths", 1920, 1080, 1920, true, 0, 16 },
@@ -205,6 +205,10 @@ static const struct avd_av1_size_case avd_av1_size_cases[] = {
 	{ "superres, smallest denominator", 1072, 1080, 1920, true, 0, 9 },
 	{ "superres, no denominator", 960, 1080, 1920, true, -EINVAL, 0 },
 	{ "superres, denominator below 9", 960, 1080, 1920, true, -EINVAL, 8 },
+	{ "smallest frame", 16, 16, 16, false, 0, 0 },
+	{ "narrower than 16", 8, 16, 8, false, -EINVAL, 0 },
+	{ "shorter than 16", 32, 8, 32, false, -EINVAL, 0 },
+	{ "4x4", 4, 4, 4, false, -EINVAL, 0 },
 };
 
 KUNIT_ARRAY_PARAM_DESC(avd_av1_size, avd_av1_size_cases, desc);

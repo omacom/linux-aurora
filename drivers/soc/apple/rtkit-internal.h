@@ -166,6 +166,8 @@ struct apple_rtkit {
 	/* Session inherited from the bootloader: INIT geometry never observed. */
 	bool syslog_inherited;
 	bool crashlog_inherited;
+	/* Retained crashlog buffer awaiting the restarted firmware's request. */
+	bool crashlog_retained;
 	/* The crash log buffer is the firmware's own, mapped here when it crashed. */
 	bool crashlog_placed;
 

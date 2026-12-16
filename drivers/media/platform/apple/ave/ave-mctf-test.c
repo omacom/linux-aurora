@@ -8,6 +8,7 @@
  *
  * Copyright The Aurora Silicon Contributors
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
@@ -354,8 +355,8 @@ static void ave_mctf_process_frames(struct kunit *test)
 /* Other builds and bad requests are refused. */
 static void ave_mctf_refusal(struct kunit *test)
 {
-	const struct ave_mctf_layout *m4 =
-		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6041_25G83);
+	const struct ave_mctf_layout *untested =
+		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T8152_26B7124);
 	u8 *cmd = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
 	struct ave_mctf_frame f = {
 		.in = 0x900000000ULL, .out = 0x980000000ULL, .stride = 1920,
@@ -369,12 +370,13 @@ static void ave_mctf_refusal(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, ave_mctf_layout_for_crc(0x2ce7359e));
 	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(0x2ce7359e));
 	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(0));
-	KUNIT_ASSERT_NOT_NULL(test, m4);
-	KUNIT_EXPECT_FALSE(test, m4->qualified);
-	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_25G83));
-	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(m4, cmd, T_START_BYTES,
+	KUNIT_ASSERT_NOT_NULL(test, untested);
+	KUNIT_EXPECT_FALSE(test, untested->qualified);
+	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T8152_26B7124));
+	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(untested, cmd, T_START_BYTES,
 						   t.sess->mctf_iova, 16), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, ave_mctf_build_process(m4, cmd, T_PROCESS_BYTES,
+	KUNIT_EXPECT_EQ(test, ave_mctf_build_process(untested, cmd,
+						     T_PROCESS_BYTES,
 						     t.sess->mctf_iova, &f),
 			-EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(NULL, cmd, T_START_BYTES,
@@ -451,7 +453,6 @@ static void ave_mctf_t6040_same_images(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, neo);
 	KUNIT_ASSERT_NOT_NULL(test, cmd);
 	KUNIT_ASSERT_NOT_NULL(test, m4p);
-	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_25G83));
 	t_mctf_init(test, &t);
 	KUNIT_EXPECT_EQ(test, m4p->stream, t.l->stream);
 
@@ -474,6 +475,148 @@ static void ave_mctf_t6040_same_images(struct kunit *test)
 							     &f), 0);
 		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, neo, T_PROCESS_BYTES,
 				       "frame %u", n);
+	}
+}
+
+/*
+ * The M4 (T8132) with the 25G83 (9003.78.0) stub uses DART stream 15 and the
+ * same 25G83 Start and Process command images as Neo (T8140) and T6040.
+ */
+static void ave_mctf_t8132_25g83(struct kunit *test)
+{
+	static const s32 levels[] = { -1, -1, 16, 31, 0 };
+	const struct ave_mctf_layout *t8132 =
+		ave_mctf_qualified(AVE_FW_TEXT_CRC_T8132_25G83);
+	u8 *neo = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	u8 *cmd = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	struct t_mctf t;
+
+	KUNIT_ASSERT_NOT_NULL(test, neo);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_NOT_NULL(test, t8132);
+	t_mctf_init(test, &t);
+
+	KUNIT_EXPECT_EQ(test, t8132->stream, 15U);
+	KUNIT_EXPECT_TRUE(test, t8132->qualified);
+	KUNIT_EXPECT_EQ(test, t8132->start_bytes, (u32)T_START_BYTES);
+	KUNIT_EXPECT_EQ(test, t8132->process_bytes, (u32)T_PROCESS_BYTES);
+	KUNIT_EXPECT_EQ(test, t.l->stream, 12U);
+
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t.l, neo, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t8132, cmd, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_EXPECT_MEMEQ(test, cmd, neo, T_START_BYTES);
+
+	for (u32 n = 0; n < ARRAY_SIZE(levels); n++) {
+		struct ave_mctf_frame f = {
+			.in = 0x900000000ULL + (n % 5) * 0x400000,
+			.out = 0x980000000ULL + (n % 2) * 0x400000,
+			.stride = 1920, .width = 1920, .height = 1080,
+			.slot = n % 2, .frame = n, .level = levels[n],
+		};
+
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(t.l, neo,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(t8132, cmd,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, neo, T_PROCESS_BYTES,
+				       "t8132 25G83 frame %u", n);
+	}
+
+	/* DART stream 15 must be attached on every encoder DART, not stream 12. */
+	t.ave->dev = kunit_device_register(test, "ave-mctf-t8132-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t.ave->dev);
+	t.ave->variant = ave_fw_select_build(&ave_t8132, 0x148000, 0x12c000);
+	t.ave->text_crc = AVE_FW_TEXT_CRC_T8132_25G83;
+	t.ave->layout = ave_layout_for_crc(AVE_FW_TEXT_CRC_T8132_25G83);
+	t.ave->n_darts = 2;
+	t.ave->dart_sid_mask[0] = BIT(0) | BIT(15);
+	t.ave->dart_sid_mask[1] = BIT(0) | BIT(15);
+	KUNIT_EXPECT_EQ(test, ave_mctf_check_build(t.ave), 0);
+
+	t.ave->dart_sid_mask[1] = BIT(0);
+	KUNIT_EXPECT_EQ(test, ave_mctf_check_build(t.ave), -EOPNOTSUPP);
+
+	t.ave->dart_sid_mask[0] = BIT(0) | BIT(12);
+	t.ave->dart_sid_mask[1] = BIT(0) | BIT(12);
+	KUNIT_EXPECT_EQ(test, ave_mctf_check_build(t.ave), -EOPNOTSUPP);
+}
+
+/*
+ * The M4 Max (T6041) with the 25G83 stub uses DART stream 12 and the same
+ * 25G83 Start and Process command images as Neo (T8140) and T6040, on both
+ * of its encoders (TEXT 0x14c000 with DATA 0x12c000 or 0x130000).
+ */
+static void ave_mctf_t6041_25g83(struct kunit *test)
+{
+	static const s32 levels[] = { -1, -1, 16, 31, 0 };
+	static const u32 data_sizes[] = { 0x12c000, 0x130000 };
+	const struct ave_mctf_layout *t6041 =
+		ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_25G83);
+	u8 *neo = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	u8 *cmd = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	struct t_mctf t;
+
+	KUNIT_ASSERT_NOT_NULL(test, neo);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_NOT_NULL(test, t6041);
+	t_mctf_init(test, &t);
+
+	KUNIT_EXPECT_EQ(test, t6041->stream, 12U);
+	KUNIT_EXPECT_TRUE(test, t6041->qualified);
+	KUNIT_EXPECT_EQ(test, t6041->start_bytes, (u32)T_START_BYTES);
+	KUNIT_EXPECT_EQ(test, t6041->process_bytes, (u32)T_PROCESS_BYTES);
+	KUNIT_EXPECT_EQ(test, t.l->stream, 12U);
+
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t.l, neo, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t6041, cmd, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_EXPECT_MEMEQ(test, cmd, neo, T_START_BYTES);
+
+	for (u32 n = 0; n < ARRAY_SIZE(levels); n++) {
+		struct ave_mctf_frame f = {
+			.in = 0x900000000ULL + (n % 5) * 0x400000,
+			.out = 0x980000000ULL + (n % 2) * 0x400000,
+			.stride = 1920, .width = 1920, .height = 1080,
+			.slot = n % 2, .frame = n, .level = levels[n],
+		};
+
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(t.l, neo,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(t6041, cmd,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, neo, T_PROCESS_BYTES,
+				       "t6041 25G83 frame %u", n);
+	}
+
+	/* Both encoders: DART stream 12 must be attached on every encoder DART. */
+	t.ave->dev = kunit_device_register(test, "ave-mctf-t6041-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t.ave->dev);
+	for (u32 i = 0; i < ARRAY_SIZE(data_sizes); i++) {
+		t.ave->variant = ave_fw_select_build(&ave_t6041, 0x14c000,
+						     data_sizes[i]);
+		KUNIT_ASSERT_NOT_NULL(test, t.ave->variant);
+		t.ave->text_crc = AVE_FW_TEXT_CRC_T6041_25G83;
+		t.ave->layout = ave_layout_for_crc(AVE_FW_TEXT_CRC_T6041_25G83);
+		t.ave->n_darts = 2;
+		t.ave->dart_sid_mask[0] = BIT(0) | BIT(12);
+		t.ave->dart_sid_mask[1] = BIT(0) | BIT(12);
+		KUNIT_EXPECT_EQ_MSG(test, ave_mctf_check_build(t.ave), 0,
+				    "DATA %#x", data_sizes[i]);
+
+		t.ave->dart_sid_mask[1] = BIT(0);
+		KUNIT_EXPECT_EQ_MSG(test, ave_mctf_check_build(t.ave),
+				    -EOPNOTSUPP, "DATA %#x", data_sizes[i]);
 	}
 }
 
@@ -1150,6 +1293,8 @@ static struct kunit_case ave_mctf_cases[] = {
 	KUNIT_CASE(ave_mctf_refusal),
 	KUNIT_CASE(ave_mctf_strength),
 	KUNIT_CASE(ave_mctf_t6040_same_images),
+	KUNIT_CASE(ave_mctf_t8132_25g83),
+	KUNIT_CASE(ave_mctf_t6041_25g83),
 	KUNIT_CASE(ave_mctf_26b123_start_image),
 	KUNIT_CASE(ave_mctf_26b123_process_frames),
 	KUNIT_CASE(ave_mctf_26b123_chips),

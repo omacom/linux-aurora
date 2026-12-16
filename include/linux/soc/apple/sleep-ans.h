@@ -4,6 +4,7 @@
 #include <linux/compiler_types.h>
 #include <linux/errno.h>
 #include <linux/kconfig.h>
+#include <linux/types.h>
 struct device;
 /*
  * ANS's sleep owner on T6050, whose final stop the sleep makes in its last steps.
@@ -18,6 +19,7 @@ int apple_sleep_ans_m5_register(struct device *dev, void __iomem *asc,
 	int (*check)(void *), int (*stop)(void *), void *data);
 int apple_sleep_ans_m5_preflight(struct device *dev);
 int apple_sleep_ans_m5_domains_ready(struct device *dev);
+s64 apple_sleep_ans_m5_wd2_remaining_ms(void);
 #else
 static inline bool apple_sleep_ans_late(void)
 {
@@ -35,6 +37,10 @@ static inline int apple_sleep_ans_m5_preflight(struct device *dev)
 static inline int apple_sleep_ans_m5_domains_ready(struct device *dev)
 {
 	return -EOPNOTSUPP;
+}
+static inline s64 apple_sleep_ans_m5_wd2_remaining_ms(void)
+{
+	return -1;
 }
 #endif
 #endif

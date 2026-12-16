@@ -200,20 +200,23 @@ impl job::Backend for Backend {
         self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn firmware_render_sources(&self) -> bool {
-        // M5 queues of one VM share a single UAT execution context via exec_share
+        // M5 and T6041 queues of one VM share a single UAT execution context via exec_share
         // (execution_share_id() != 0), keeping fragment writes cache-coherent with compute
         // consumers in the same execution share across firmware kick barriers. Consumers still
         // verify matching non-zero execution_share_id (same_execution) before converting or
         // emitting any render firmware wait.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn firmware_render_consumers(&self) -> bool {
-        // M5 render tiling kicks accept explicit cross-QID firmware barriers directly in
+        // M5 and T6041 render tiling kicks accept explicit cross-QID firmware barriers directly in
         // KickEntry without completion-wait records. Gate on M5 boards supporting
-        // firmware_cross_waits() and an active per-VM shared UAT execution context
-        // (execution_share_id() != 0) so producer and consumer share one cache-tag domain.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        // firmware_cross_waits() or SoCs with firmware_render_barriers enabled, plus an active
+        // per-VM shared UAT execution context (execution_share_id() != 0) so producer and consumer
+        // share one cache-tag domain.
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
@@ -1021,15 +1024,20 @@ impl job::Backend for Backend {
         }
     }
 
-    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    fn try_publish_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         match packet.engine() {
-            Engine::Render => self.try_render_queued(packet),
-            Engine::Compute => self.try_compute_queued(packet),
+            Engine::Render => self.try_render_queued(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_queued(packet, doorbells, defer_doorbell),
         }
     }
 
     fn use_rt_scheduler(&self) -> bool {
-        self.context.is_m5()
+        true
     }
 
     fn count_backlog(&self, packet: &Packet) {

@@ -1821,6 +1821,21 @@ int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
 	return ret;
 }
 
+int dcp_fabric_pmp_withdraw(struct apple_dcp *dcp, const char *why)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		if (dcp->pmp_req_state != DCP_PMP_WITHDRAWN)
+			ret = dcp_pmp_write_locked(dcp, false, why);
+	}
+	return ret;
+}
+
 int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp)
 {
 	int ret = 0;
@@ -2898,14 +2913,15 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				return ret;
 		}
 		/*
-		 * Desktop 26.x has one Type-C pipeline and powers the PHY with
-		 * the route. A sink that went away while the port stays in DP
-		 * alt mode (a dock whose monitor was unplugged) must give back
-		 * the pipeline, its crossbar and the PHY, or a display on
-		 * another port is refused as busy. The route is taken again
-		 * when HPD returns.
+		 * Desktop 26.x, firmware 27, and 14.7 native external pipes
+		 * can have fewer Type-C pipelines than USB-C ports. A sink
+		 * that went away while the port stays in DP alt mode (a dock
+		 * whose monitor was unplugged) must give back the pipeline,
+		 * its crossbar and the PHY, or a display on another port is
+		 * refused as busy. The route is taken again when HPD returns.
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+		    dcp_is_v14_7_external(dcp) ||
 		    dcp_t6041_ext_v27(dcp) ||
 		    dcp_t8142_ext(dcp)) {
 			port->preferred_route = port->owner;
@@ -4430,8 +4446,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* J714s: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,j714s")) {
+	/* T6050: the stream's pipeline, held for its tunnel's return */
+	if (of_machine_is_compatible("apple,t6050")) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}

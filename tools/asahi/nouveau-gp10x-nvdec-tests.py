@@ -59,7 +59,7 @@ def build_source(mutation: str | None) -> str:
     )
     acr_wpr_patch_fn = extract_block(
         acr_gp102_txt,
-        "int\ngp102_acr_wpr_patch(",
+        "#define GP102_ACR_MAX_LSF",
         "int\ngp102_acr_wpr_build_lsb(",
     )
     acr_wpr_layout_fn = extract_block(
@@ -169,6 +169,8 @@ typedef int64_t s64;
 
 #define BIT_ULL(nr) (1ULL << (nr))
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define IS_ALIGNED(x, a) (((x) & ((a) - 1)) == 0)
+#define nvkm_memory_size(mem) ((mem)->size)
 #define lower_32_bits(n) ((u32)((n) & 0xffffffffU))
 #define upper_32_bits(n) ((u32)(((n) >> 16) >> 16))
 #define container_of(ptr, type, member) \
@@ -724,13 +726,14 @@ static void test_wpr_layout_in_image_and_external(void)
 static void test_wpr_patch_null_bld_patch(void)
 {
 	reset_mocks();
-	u8 wpr_buf[4096];
+	u8 wpr_buf[0x4000]; /* Writable shadow and protected half. */
 	memset(wpr_buf, 0, sizeof(wpr_buf));
 	struct nvkm_memory mem = { .buf = wpr_buf, .size = sizeof(wpr_buf) };
 	struct nvkm_acr acr = { .wpr = &mem };
 	INIT_LIST_HEAD(&acr.lsfw);
 
 	static const struct nvkm_acr_lsf_func patched_func = {
+		.bld_size = 0x100,
 		.bld_patch = mock_bld_patch,
 	};
 	struct nvkm_acr_lsfw nvdec_lsfw = {
@@ -751,8 +754,12 @@ static void test_wpr_patch_null_bld_patch(void)
 	};
 	memcpy(wpr_buf, hdrs, sizeof(hdrs));
 
-	struct lsb_header_v1 lsb_nvdec = { .tail = { .bl_data_off = 0x800 } };
-	struct lsb_header_v1 lsb_pmu = { .tail = { .bl_data_off = 0x900 } };
+	struct lsb_header_v1 lsb_nvdec = {
+		.tail = { .bl_data_off = 0x1000, .bl_data_size = gp102_nvdec_acr.bld_size }
+	};
+	struct lsb_header_v1 lsb_pmu = {
+		.tail = { .bl_data_off = 0x900, .bl_data_size = patched_func.bld_size }
+	};
 	memcpy(wpr_buf + 0x200, &lsb_nvdec, sizeof(lsb_nvdec));
 	memcpy(wpr_buf + 0x300, &lsb_pmu, sizeof(lsb_pmu));
 
@@ -760,6 +767,11 @@ static void test_wpr_patch_null_bld_patch(void)
 	assert(g_bld_patch_calls == 1);
 	assert(g_bld_patch_off == 0x900);
 	assert(g_bld_patch_adj == 0x1000);
+	/* An in-image descriptor still has to fit inside the shadow. */
+	lsb_nvdec.tail.bl_data_off = sizeof(wpr_buf) / 2 - lsb_nvdec.tail.bl_data_size + 4;
+	memcpy(wpr_buf + 0x200, &lsb_nvdec, sizeof(lsb_nvdec));
+	assert(gp102_acr_wpr_patch(&acr, 0x1000) == -EIO);
+	assert(g_bld_patch_calls == 1);
 }
 
 static void test_nvdec_load_pmu_ls_gate(void)

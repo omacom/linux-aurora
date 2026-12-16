@@ -26,6 +26,12 @@
 	brcm,board-type = "apple,mriya";
 };
 
+&smc {
+	apple,sleep-wake-type;
+	/* VDD_CIO: bit 8 set, bit 0 keeps port 0's CIO rail powered across sleep. */
+	apple,sleep-pmvc = <0x101>;
+};
+
 &panel {
 	compatible = "apple,panel-j614", "apple,panel-mini-led", "apple,panel";
 	width-mm = <302>;
@@ -98,17 +104,6 @@
 	status = "disabled";
 };
 
-/*
- * USB4/Thunderbolt on all three Type-C ports: typec0 (left back, ACIO0), typec1 (left front,
- * ACIO1) and typec2 (right, ACIO2); the J614s ADT has acio0-2, dart-acio0-2 and acio-cpu0-2.
- */
-#include "t6040-usb4-routers.dtsi"
-
 #include "t6040-j614s-extdisp-hdmi.dtsi"
-
-/* macOS offers High Power mode on 14- and 16-inch M4 Pro MacBook Pros */
-&clpc {
-	apple,high-power-mode;
-};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

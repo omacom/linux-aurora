@@ -241,7 +241,7 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     let need_offset = !dart.has_property(DMA_OFFSET_PROP);
     let need_range = !dart.has_property(DMA_RANGE_PROP);
 
-    pr_info!(
+    pr_debug!(
         "apple_sep: SEP DART state: enabled={}, apple,dma-offset present={}, apple,dma-range present={}\n",
         dart_available,
         !need_offset,
@@ -273,22 +273,22 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
             }
             Ok(queued)
         })?;
-        pr_info!(
+        pr_debug!(
             "apple_sep: SEP DART changeset applied ({}, status okay)\n",
             window.name
         );
     } else {
-        pr_info!("apple_sep: SEP DART already enabled and configured\n");
+        pr_debug!("apple_sep: SEP DART already enabled and configured\n");
     }
 
     if sep.is_available() {
-        pr_info!("apple_sep: SEP node already enabled\n");
+        pr_debug!("apple_sep: SEP node already enabled\n");
     } else {
         with_changeset(|cs| {
             queue_status_okay(cs, &sep)?;
             Ok(true)
         })?;
-        pr_info!("apple_sep: SEP node enabled; platform device should now exist\n");
+        pr_debug!("apple_sep: SEP node enabled; platform device should now exist\n");
     }
 
     Ok(())
@@ -522,7 +522,7 @@ pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
         if sensor_controller_refused(&controller) {
             return Ok(false);
         }
-        pr_info!(
+        pr_debug!(
             "apple_sep: sensor node present in the device tree; enabling it and its SPI bus\n"
         );
         return with_changeset(|cs_handle| {

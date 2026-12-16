@@ -137,6 +137,13 @@ where
     pub(crate) fn peek(&mut self, index: usize) -> Option<U> {
         self.get_or_peek(index, true)
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.rptr = Default::default();
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// A transmit (driver->FW) channel.
@@ -236,6 +243,13 @@ where
             Err(ETIMEDOUT)
         })
     }
+
+    /// Resets host and shared ring cursors to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.wptr = 0;
+        self.ring.state.with(|raw, _inner| T::reset(raw));
+        mem::sync();
+    }
 }
 
 /// Device Control channel for global device management commands.
@@ -275,6 +289,11 @@ impl DeviceControlChannel::ver {
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Pipe channel to submit WorkQueue execution requests.
@@ -306,6 +325,11 @@ impl PipeChannel::ver {
     pub(crate) fn send(&mut self, msg: &PipeMsg::ver) {
         cls_dev_dbg!(PipeCh, self.dev, "Pipe: {:?}\n", msg);
         self.ch.put(msg);
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -340,6 +364,11 @@ impl FwCtlChannel {
     /// Waits for a previously submitted Firmware Control command to complete.
     pub(crate) fn wait_for(&mut self, wptr: u32) -> Result {
         self.ch.wait_for(wptr, Self::COMMAND_TIMEOUT_MS)
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -484,6 +513,11 @@ impl EventChannel::ver {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 /// Firmware Log channel. This one is pretty special, since it has 6 sub-channels (for different log
@@ -578,6 +612,11 @@ impl FwLogChannel {
             }
         }
     }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
+    }
 }
 
 pub(crate) struct KTraceChannel {
@@ -609,6 +648,11 @@ impl KTraceChannel {
         while let Some(msg) = self.ch.get(0) {
             cls_dev_dbg!(KTraceCh, self.dev, "KTrace: {:?}\n", msg);
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 
@@ -840,6 +884,11 @@ impl StatsChannel::ver {
             // The remaining tags are not decoded by the driver.
             _ => {}
         }
+    }
+
+    /// Resets channel pointers to 0 before a cold firmware restart.
+    pub(crate) fn reset(&mut self) {
+        self.ch.reset();
     }
 }
 

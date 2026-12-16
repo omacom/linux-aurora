@@ -67,7 +67,6 @@ def sources(mutation):
             '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
     elif mutation == 'rebuild-after-admission':
         rebuild = ('            if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {\n'
-                   '                guard.return_cmdbuf(cmdbuf);\n'
                    '                return Err(e);\n'
                    '            }\n')
         text = files['file.rs']

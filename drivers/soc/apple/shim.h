@@ -246,6 +246,12 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_XARS_FLUSHED		4
 #define SEP_DIAG_XARS_FAILED		5
 
+/* Mirrored by diag.rs (Hdcp). */
+#define SEP_DIAG_HDCP_PENDING		0
+#define SEP_DIAG_HDCP_READY		1
+#define SEP_DIAG_HDCP_ABSENT		2
+#define SEP_DIAG_HDCP_QUARANTINED	3
+
 /*
  * Mirrored by diag.rs (Trusted). The word keeps the state in its low byte and,
  * for SEP_DIAG_TRUSTED_REFUSED, the enclave's status in the next one.
@@ -296,6 +302,7 @@ void sep_diag_set_hwrng(bool registered);
 void sep_diag_set_stac(int state);
 void sep_diag_set_pnon(int state, const u8 *digest, size_t len);
 void sep_diag_set_xars(int state);
+void sep_diag_set_hdcp(int state);
 void sep_diag_set_offer(u8 endpoint, int state);
 unsigned int sep_diag_sse_event(void);
 unsigned int sep_diag_xarm_failed(void);

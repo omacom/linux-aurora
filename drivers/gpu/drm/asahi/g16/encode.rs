@@ -230,9 +230,17 @@ impl Geometry {
     }
 }
 
-/// Clustered tiling layout from `base`: 64 segments of 5E bytes, then M2 (0xc00), M3 (0xa00),
-/// M4 ((Q + 1) x 512 for Q = pages of the owned PB / 0x1800, rounded up) and the 128-aligned
-/// 0x80-byte M1.
+/// Minimum M4 (`0x16c41`/`0x1ca40`) metadata size matching macOS (covers partial renders).
+const CLUSTER_M4_MIN: u64 = 0x1c00;
+/// Four-cluster metadata sizes matching `g17/buffer/target.rs` (M2, M3, M4 floor, M1 floor/block).
+const CLUSTER_4C_M2_SIZE: u64 = 0x1180;
+const CLUSTER_4C_M3_SIZE: u64 = 0x2800;
+const CLUSTER_4C_M4_MIN: u64 = 0x10 * 128;
+const CLUSTER_4C_M1_MIN: u64 = 0x4000;
+const CLUSTER_4C_M1_BLOCK: u64 = 0x44;
+
+/// Clustered tiling layout across the shared 64-segment tilemap buffer (`ct`) and per-pass
+/// zeroed metadata buffer (`m2`, `m3`, `m4`, `m1`), plus the cluster control register words.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ClusterLayout {
     pub(crate) ct: u64,
@@ -240,36 +248,117 @@ pub(crate) struct ClusterLayout {
     pub(crate) m2: u64,
     pub(crate) m3: u64,
     pub(crate) m4: u64,
-    pub(crate) bytes: u64,
+    pub(crate) ct_bytes: u64,
+    pub(crate) meta_bytes: u64,
+    pub(crate) segment_control: u64,
+    pub(crate) segment_index: u64,
+    pub(crate) pb_pages: u64,
 }
 
 impl ClusterLayout {
-    #[allow(dead_code)]
-    pub(crate) fn new(geo: &Geometry, base: u64) -> Self {
+    /// Tiler segment control (`0x1c890`), segment index (`0x1c918`), and minimum free PB pages
+    /// (`0x1c9a8`) for a multi-cluster GPU.
+    pub(crate) const fn cluster_control(num_clusters: u32) -> Option<(u64, u64, u64)> {
+        let difference = match num_clusters {
+            2 => 4u64,
+            4 => 5u64,
+            8 => 6u64,
+            _ => return None,
+        };
+        Some((
+            0x40 | (difference << 8) | (difference << 19),
+            4,
+            // Free parameter-buffer pages (0x1c9a8): 28 + 16 * clusters (0x3c on 2C, 0x5c on 4C).
+            0x1c + 0x10 * num_clusters as u64,
+        ))
+    }
+
+    /// Computes the clustered tilemap and metadata addresses and extents for `geo` on a GPU with
+    /// `num_clusters` clusters.
+    pub(crate) fn new_for(
+        geo: &Geometry,
+        ct_base: u64,
+        meta_base: u64,
+        num_clusters: u32,
+    ) -> Option<Self> {
+        let (segment_control, segment_index, pb_pages) = Self::cluster_control(num_clusters)?;
+        let ct_raw = geo.e.checked_mul(64 * 5)?;
+        let ct_bytes = ct_raw.checked_add(31)? & !31;
         let q = div_round_up(div_round_up(hw::client::PB_HEAP_SIZE, 0x8000), 0x1800);
-        let ct = base;
-        let m2 = base + align(64 * 5 * geo.e, 32);
-        let m3 = m2 + 0xc00;
-        let m4 = m3 + 0xa00;
-        let m1 = base + align(m4 - base + (q + 1) * 8 * 64, 128);
-        ClusterLayout {
-            ct,
-            m1,
-            m2,
-            m3,
-            m4,
-            bytes: m1 + 0x80 - base,
-        }
+        let m4_derived = (q + 1) * 8 * 64;
+        let (m2_size, m3_size, m4_size, m1_size) = if num_clusters > 2 {
+            let utiles_x = u64::from(geo.sx / geo.bx.max(1)).max(1);
+            let utiles_y = u64::from(geo.sy / geo.by.max(1)).max(1);
+            let utiles = utiles_x.checked_mul(utiles_y)?;
+            let meta1_blocks = div_round_up(
+                align(u64::from(geo.tx), 2)
+                    .checked_mul(align(u64::from(geo.ty), 4))?
+                    .checked_mul(utiles)?,
+                0x1980,
+            );
+            let m1_raw = meta1_blocks.checked_mul(CLUSTER_4C_M1_BLOCK)?;
+            let m1_aligned = (m1_raw.checked_add(127)? & !127).max(CLUSTER_4C_M1_MIN);
+            (
+                CLUSTER_4C_M2_SIZE,
+                CLUSTER_4C_M3_SIZE,
+                m4_derived.max(CLUSTER_M4_MIN).max(CLUSTER_4C_M4_MIN),
+                m1_aligned,
+            )
+        } else {
+            (0xc00, 0xa00, m4_derived.max(CLUSTER_M4_MIN), 0x80)
+        };
+        let m2_off = 0u64;
+        let m3_off = align(m2_off.checked_add(m2_size)?, 32);
+        let m4_off = align(m3_off.checked_add(m3_size)?, 128);
+        let m1_off = align(m4_off.checked_add(m4_size)?, 128);
+        let meta_bytes = m1_off.checked_add(m1_size)?;
+        Some(ClusterLayout {
+            ct: ct_base,
+            m2: meta_base.checked_add(m2_off)?,
+            m3: meta_base.checked_add(m3_off)?,
+            m4: meta_base.checked_add(m4_off)?,
+            m1: meta_base.checked_add(m1_off)?,
+            ct_bytes,
+            meta_bytes,
+            segment_control,
+            segment_index,
+            pb_pages,
+        })
     }
 }
 
-/// Clustered tiling eligibility: one layer, one sample, 32x32 utiles, unless the submission
-/// asked for single-cluster vertex work. The engine then also needs a clustering buffer that
-/// holds [`ClusterLayout::bytes`].
-#[allow(dead_code)]
-pub(crate) fn cluster_eligible(_u: &uapi::drm_asahi_cmd_render, _geo: &Geometry) -> bool {
-    // The M4 25G83 native contract uses the single-cluster register table.
-    false
+/// Clustered tiling eligibility for a render on a GPU with `num_clusters` clusters and TA
+/// register profile `profile`.
+///
+/// `mode` (`params::vertex_clustering_mode`):
+/// - `0`: disabled
+/// - `1`: 1 layer, 1 sample, 32x32 utiles (`utile_config == 0xa000`, matching G15)
+/// - `2`: 1 layer, 1 sample, any utile size (`32x32`, `32x16`, `16x32`, `16x16`)
+/// - `3`: 1 layer, any utile size and sample count
+pub(crate) fn cluster_eligible(
+    u: &uapi::drm_asahi_cmd_render,
+    geo: &Geometry,
+    num_clusters: u32,
+    profile: ta::RegProfile,
+    mode: u32,
+) -> bool {
+    if mode == 0
+        || num_clusters <= 1
+        || !matches!(profile, ta::RegProfile::G15S)
+        || ClusterLayout::cluster_control(num_clusters).is_none()
+        || u.layers != 1
+        || u.flags
+            & (uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+                | uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES)
+            != 0
+    {
+        return false;
+    }
+    match mode {
+        1 => geo.utile_config == 0xa000,
+        2 => u.samples == 1,
+        _ => true,
+    }
 }
 
 /// Program address.

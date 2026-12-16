@@ -135,6 +135,8 @@ struct adp_drv_private {
 #define to_adp(x) container_of(x, struct adp_drv_private, drm)
 #define crtc_to_adp(x) container_of(x, struct adp_drv_private, crtc)
 
+static int adp_reinit_video_mode(struct adp_drv_private *adp);
+
 static int adp_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
@@ -620,8 +622,13 @@ static int adp_drm_bind(struct device *dev)
 	struct adp_drv_private *adp = to_adp(drm);
 	int err;
 
-	if (adp->summit && readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE)
-		adp->command_scanout = true;
+	if (adp->summit && readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE) {
+		if (adp_reinit_video_mode(adp) == 0) {
+			drm_info(drm, "video-mode scanout restored after display pipe power loss\n");
+		} else {
+			adp->command_scanout = true;
+		}
+	}
 	if (!adp->command_scanout)
 		writel(ADP_CTRL_FIFO_ON, adp->fe + ADP_CTRL);
 
@@ -744,6 +751,132 @@ static int adp_suspend(struct device *dev)
 	return drm_mode_config_helper_suspend(drm);
 }
 
+/*
+ * Post-power-loss re-init of the display pipeline. A suspend deep enough to
+ * power the dispdfr_fe/_be/mipi_dsi domains off leaves the frontend and the
+ * backend unconfigured: the frontend holds no mode and SCREEN_SIZE reads
+ * zero. The atomic update path only reprograms per-frame registers, so
+ * nothing in this driver rewrites the mode words after a resume; without
+ * them, scanout has to fall back to DCS command transfers.
+ *
+ * The word lists below replay the pipe's mode setup, from a capture of the
+ * machine's own wake path (our hypervisor MMIO write trace of a macOS wake
+ * on the J293 Touch Bar machine in our lab). Registers the driver already
+ * names are written with its defines. The remaining words are replayed in
+ * capture order: their exact function is not identified yet, so they are
+ * kept as captured rather than given guessed field names. The DSI/DPHY and
+ * panel half is restored by adpdrm-mipi's resume and the DART by its own
+ * driver; both run before the PM complete phase this is called from.
+ *
+ * ADP_CTRL keeps the driver's FIFO_ON (0x601) instead of the capture's
+ * 0x401: the FE interrupt handler only delivers vblank events with 0x600
+ * set.
+ */
+struct adp_reinit_word {
+	u32 off;
+	u32 val;
+};
+
+static const struct adp_reinit_word adp_be_reinit[] = {
+	/* pipe enable words */
+	{ 0x108c,		0x00000000 },
+	{ ADBE_BLEND_EN2,	BIT(0) },
+	{ ADBE_LAYER_EN4,	BIT(0) },
+	{ 0x60f4,		BIT(0) },	/* second plane's copy of ADBE_LAYER_EN4 (+0x2000) */
+	{ 0x1048,		0x00000011 },
+	{ 0x1030,		(SUMMIT_WIDTH << 16) | SUMMIT_HEIGHT },	/* backend size word: word order swapped vs the frontend's */
+	{ 0x2024,		0x00000000 },
+	{ ADBE_LAYER_CTL,	ADBE_LAYER_CTL_ENABLE },
+	{ ADBE_BLEND_EN2,	BIT(0) },
+	{ ADBE_BLEND_EN4,	BIT(0) },
+	/* mode setup words */
+	{ 0x1050,		0x0020111f },
+	{ 0x1054,		0x060e06ce },
+	{ 0x1058,		0x04600101 },
+	{ 0x105c,		0x00be00b6 },
+	{ 0x1060,		0x0082007a },
+	{ 0x1078,		0x00000111 },
+	{ 0x107c,		0x00160001 },
+	/* per-plane words: plane 0 at 0x40xx, plane 1 at 0x60xx */
+	{ 0x4024,		0x000301d3 },
+	{ 0x4028,		0x000301d3 },
+	{ 0x6024,		0x000301d3 },
+	{ 0x6028,		0x000301d3 },
+	{ 0x20ac,		0x000006e0 },
+	/* words near the FIFO block; function not identified */
+	{ 0x110c,		0x00000001 },
+	{ 0x1110,		0x00000008 },
+	{ 0x1114,		0x00000002 },
+	{ 0x1118,		0x0a3f0000 },
+	{ 0x111c,		0x00000aab },
+	{ 0x1120,		0x00000000 },
+	{ 0x1124,		0x00000000 },
+	{ 0x1128,		0x00000032 },
+	{ 0x112c,		0x00000000 },
+	/* paired words at 0x5c80/0x7c80; function not identified */
+	{ 0x5c80,		0x00000002 },
+	{ 0x7c80,		0x00000002 },
+};
+
+static const struct adp_reinit_word adp_fe_reinit[] = {
+	{ 0x0004,		0x6a700000 },
+	{ ADP_SCREEN_SIZE,	SUMMIT_SCREEN_SIZE },
+	{ 0x0010,		0x012c0020 },
+	{ 0x0014,		0x00020008 },
+	{ 0x0018,		0x00080008 },
+	{ 0x0024,		0x000100fa },
+	{ 0x0028,		0x00090000 },
+	{ 0x002c,		0x00000000 },
+	{ 0x0020,		0x00000000 },
+	{ 0x0044,		0x00000000 },
+	{ 0x0048,		0x00000000 },
+	{ 0x004c,		0x00000000 },
+	{ 0x0050,		0x00000000 },
+	{ ADP_INT_STATUS,	0x00040000 },	/* captured interrupt word; source not identified */
+	{ 0x0104,		0x00000000 },
+	{ 0x0108,		SUMMIT_SCREEN_SIZE },	/* second frontend size word */
+	{ 0x0008,		0x2000e400 },
+};
+
+/* Backend words that start scanout at the end of the capture's kick:
+ * 0x1028 cleared, then the 0x102c mask value. Function not identified. */
+static const struct adp_reinit_word adp_be_kick[] = {
+	{ 0x1028, 0x00000000 },
+	{ 0x102c, 0x00010fff },
+};
+
+static int adp_reinit_video_mode(struct adp_drv_private *adp)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adp_be_reinit); i++)
+		writel(adp_be_reinit[i].val, adp->be + adp_be_reinit[i].off);
+	for (i = 0; i < ARRAY_SIZE(adp_fe_reinit); i++)
+		writel(adp_fe_reinit[i].val, adp->fe + adp_fe_reinit[i].off);
+
+	/* The backend lost the mask buffer base with the rest of its state;
+	 * the atomic resume only rewrites it when the mode size changes. */
+	if (adp->mask_buf)
+		writel(adp->mask_iova, adp->be + ADBE_MASK_BUF);
+
+	writel(ADP_CTRL_FIFO_ON, adp->fe + ADP_CTRL);
+	for (i = 0; i < ARRAY_SIZE(adp_be_kick); i++)
+		writel(adp_be_kick[i].val, adp->be + adp_be_kick[i].off);
+
+	/* The frontend holds SCREEN_SIZE only while configured and powered:
+	 * the readback is the proof that the re-init took. */
+	if (readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE)
+		return -ENODEV;
+
+	/* Acknowledge the frontend interrupt state of the capture: the low
+	 * bits are the known sources; bit 18 appears in every wake capture,
+	 * its source is not identified. */
+	writel(BIT(18) | ADP_INT_STATUS_INT_MASK, adp->fe + ADP_INT_STATUS);
+	writel(0xe4a, adp->be + 0x1028);	/* backend ack word from the capture */
+	adp->command_scanout = false;
+	return 0;
+}
+
 static void adp_complete(struct device *dev)
 {
 	struct drm_device *drm = dev_get_drvdata(dev);
@@ -754,8 +887,12 @@ static void adp_complete(struct device *dev)
 		return;
 	adp = to_adp(drm);
 	if (readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE) {
-		adp->command_scanout = true;
-		drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
+		if (adp->summit && adp_reinit_video_mode(adp) == 0) {
+			drm_info(drm, "video-mode scanout restored after display pipe power loss\n");
+		} else {
+			adp->command_scanout = true;
+			drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
+		}
 	}
 	ret = drm_mode_config_helper_resume(drm);
 	if (ret)

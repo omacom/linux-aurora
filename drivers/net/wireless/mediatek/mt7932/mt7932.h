@@ -27,6 +27,7 @@
 #include "packet.h"
 #include "awdl.h"
 #include "scan.h"
+#include "s2idle.h"
 #include "association.h"
 #include "regulatory.h"
 #include "rate.h"
@@ -169,6 +170,14 @@ struct mt7932 {
 	bool power_applied_valid, power_tim;
 	/* WoWLAN detectors cfg80211 asked for at this sleep; 0 leaves the network. */
 	u8 wow_detect;
+	/* response_lock; filtering also serialized with TX by data_lock.
+	 * Only the PCI PM callbacks change irq_held.
+	 */
+	struct mt7932_s2idle idle;
+	bool idle_disconnect, idle_rf_loss, idle_recover;
+#if IS_ENABLED(CONFIG_MT7932_KUNIT_TEST)
+	void (*idle_test_wake)(struct mt7932 *m);
+#endif
 	/* The firmware was given WoW at the sleep; command_mutex. */
 	bool wow_armed;
 	/* A wake reason is awaited, and the one received; response_lock. */
@@ -327,6 +336,9 @@ int mt_net_open(struct net_device *netdev);
 int mt_request_input(struct mt7932 *m, const struct firmware **fw, const char *name);
 /* response_lock held; closes RF admission and reports terminal host state. */
 void mt_rf_fail_locked(struct mt7932 *m, int error);
+void mt_request_recovery_locked(struct mt7932 *m, const char *why);
+void mt_idle_reopen(struct mt7932 *m);
+void mt_queue_disconnect_locked(struct mt7932 *m);
 void mt_request_recovery(struct mt7932 *m, const char *why);
 void mt_recover_work(struct work_struct *work);
 int mt_note_restart(void);

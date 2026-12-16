@@ -632,179 +632,7 @@
 	};
 };
 
-&atcphy0 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_ss: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
-};
-
-&atcphy0_mbox {
-	status = "okay";
-};
-
-&dwc3_0_dart_0 {
-	status = "okay";
-};
-
-&dwc3_0_dart_1 {
-	status = "okay";
-};
-
-&dwc3_0 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_ss: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
-};
-
-&atcphy1_mbox {
-	status = "okay";
-};
-
-&dwc3_1_dart_0 {
-	status = "okay";
-};
-
-&dwc3_1_dart_1 {
-	status = "okay";
-};
-
-&dwc3_1 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&atcphy2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_ss: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
-};
-
-&atcphy2_mbox {
-	status = "okay";
-};
-
-&dwc3_2_dart_0 {
-	status = "okay";
-};
-
-&dwc3_2_dart_1 {
-	status = "okay";
-};
-
-&dwc3_2 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
-};
+#include "t604x-typec-ports-012.dtsi"
 
 /*
  * Displays: HDMI on dcpext0 through the LPDPTX PHY (the J575c's path) and
@@ -856,6 +684,7 @@
 #include "t604x-j575-j773-hdmi.dtsi"
 #include "t604x-dcpext1-mem.dtsi"
 #include "t6040-extdisp-usbc.dtsi"
+#include "t6040-j773s-usbc-dcpext2.dtsi"
 
 /* The video encoder, its DARTs and its power domains. */
 &ps_venc0_sys {
@@ -970,6 +799,15 @@
 
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;
+};
+
+/* Aquantia 10GbE sideband I2C bus (J773s ADT /arm-io/i2c5/aqc-a). */
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
 };
 
 /*

@@ -661,6 +661,7 @@ static int apple_sio_aes_probe(struct platform_device *pdev)
 	aes->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("stats", 0400, aes->debugfs, aes, &apple_sio_aes_stats_fops);
 
+	device_enable_async_suspend(dev);
 	dev_info(dev, "AES engine rev %u ready (readiness %#010x, %u-bit DMA, ECB/CBC/CTR, priority %d)\n",
 		 aes->data->revision, aes->readiness, aes->data->dma_bits,
 		 AES_PRIORITY);

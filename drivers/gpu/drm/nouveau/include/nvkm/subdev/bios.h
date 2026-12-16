@@ -21,6 +21,9 @@ struct nvkm_bios {
 		u8 micro;
 		u8 patch;
 	} version;
+
+	u32 vfe_fuse_mask;
+	u32 vfe_fuse_f32[32];
 };
 
 u8  nvbios_checksum(const u8 *data, int size);

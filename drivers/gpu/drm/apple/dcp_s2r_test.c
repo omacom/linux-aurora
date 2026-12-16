@@ -635,6 +635,86 @@ static void dcp_s2r_quiesce_idle_success(struct kunit *test)
 			      APPLE_DCP_COPROC_CPU_STATUS_STOPPED));
 }
 
+static bool dcp_s2r_test_sleep_tested_false(const char *compat)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_EXPECT_STREQ(test, compat, "apple,t6020-sleep");
+	return false;
+}
+
+static bool dcp_s2r_test_sleep_tested_true(const char *compat)
+{
+	struct kunit *test = kunit_get_current_test();
+
+	KUNIT_EXPECT_STREQ(test, compat, "apple,t6020-sleep");
+	return true;
+}
+
+/* Check the board gate after selecting the external processor's layout. */
+static void dcp_s2r_t6020_gated_by_sleep_tested(struct kunit *test)
+{
+	struct property power = { .name = "apple,display-power" };
+	struct device_node node = {
+		.name = "dcpext",
+		.full_name = "dcpext",
+		.properties = &power,
+	};
+	struct device dev = { .init_name = "dcp-s2r-t6020-gate-test", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	dcp->index = 1;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_false);
+	dcp->hw = apple_dcp_hw_t6020;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.s2r);
+	dcp->hw = apple_dcp_hw_t6020_dcpext;
+	dcp_s2r_t6020_ext_init(dcp);
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
+
+	/* The board gate does not apply to T8142. */
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->hw.s2r);
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_true);
+	dcp->hw = apple_dcp_hw_t6020;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->hw.s2r);
+	dcp->hw = apple_dcp_hw_t6020_dcpext;
+	dcp_s2r_t6020_ext_init(dcp);
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp_ext_idle_capable(dcp));
+
+	/* Keep 13.5 restart available without enabling the firmware-27 stop. */
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->hw = apple_dcp_hw_t6020;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.s2r);
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_13_5_layout(dcp), &dcp_s2r_t6020);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw = apple_dcp_hw_t8142;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->hw.s2r);
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp_s2r_gate_static_layout(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(dcp));
+}
+
 /* A phandle into the wrong PMGR must not arm a stop it cannot restart. */
 static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 {
@@ -649,8 +729,9 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		{ "dcp3", 4, DCP_FIRMWARE_V_13_5, 0x238, 0x230, 0x220 },
 		{ "dcp-wrong-bank", 3, DCP_FIRMWARE_V_13_5 },
 		{ "dcp2", 5, DCP_FIRMWARE_V_13_5 },
-		{ "dcp2", 3, DCP_FIRMWARE_V_27_0 },
-		{ "dcp3", 4, DCP_FIRMWARE_V_27_0 },
+		{ "dcp-wrong-bank", 3, DCP_FIRMWARE_V_27_0 },
+		{ "dcp2", 3, DCP_FIRMWARE_V_27_0, 0x1e8, 0x1e0, 0x1d0, .ext_idle = true },
+		{ "dcp3", 4, DCP_FIRMWARE_V_27_0, 0x238, 0x230, 0x220, .ext_idle = true },
 		{ "dcp-base", 1, DCP_FIRMWARE_V_27_0, .ext_idle = true },
 		{ "dcp-base", 2, DCP_FIRMWARE_V_27_0, .ext_idle = true },
 	};
@@ -674,6 +755,7 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, root);
 	of_node_put_kunit(test, root);
 
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_true);
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		const struct dcp_s2r_layout *l;
 
@@ -681,14 +763,13 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, dev.of_node);
 		of_node_put_kunit(test, dev.of_node);
 		dcp->hw = apple_dcp_hw_t6020_dcpext;
-		/* Even with untested layouts admitted, 27 must not use the 13.5 words. */
-		dcp->hw.s2r_untested = false;
 		dcp->fw_compat = cases[i].fw;
 		dcp->index = cases[i].index;
 		dcp_s2r_t6020_ext_init(dcp);
+		dcp_s2r_gate_static_layout(dcp);
 		dcp_s2r_check_dt(dcp);
 		l = dcp_s2r_13_5_layout(dcp);
-		if (cases[i].cpu) {
+		if (cases[i].fw == DCP_FIRMWARE_V_13_5 && cases[i].cpu) {
 			KUNIT_ASSERT_NOT_NULL(test, l);
 			KUNIT_EXPECT_EQ(test, l->disp_cpu, cases[i].cpu);
 			KUNIT_EXPECT_EQ(test, l->disp_fe, cases[i].fe);
@@ -696,10 +777,33 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		} else {
 			KUNIT_EXPECT_NULL(test, l);
 		}
-		/* The new windows do not extend the 27 stop/idle paths beyond DISPEXT0/1. */
+		if (cases[i].fw == DCP_FIRMWARE_V_27_0 && cases[i].cpu) {
+			const struct dcp_s2r_layout *s2r = dcp_s2r_layout(dcp);
+
+			KUNIT_ASSERT_NOT_NULL(test, s2r);
+			KUNIT_EXPECT_EQ(test, s2r->disp_cpu, cases[i].cpu);
+			KUNIT_EXPECT_EQ(test, s2r->disp_fe, cases[i].fe);
+			KUNIT_EXPECT_EQ(test, s2r->disp_sys, cases[i].sys);
+			KUNIT_EXPECT_EQ(test, s2r->dcp_streams, (u32)BIT(5));
+			KUNIT_EXPECT_EQ(test, s2r->disp_streams, (u32)(BIT(0) | BIT(4)));
+		}
 		KUNIT_EXPECT_EQ(test, dcp_s2r_ext_capable(dcp), cases[i].ext_idle);
 		KUNIT_EXPECT_EQ(test, dcp_ext_idle_capable(dcp), cases[i].ext_idle);
 	}
+
+	/* Untested T602x boards keep DISPEXT2/3 firmware-27 S2R gated off. */
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_false);
+	dev.of_node = of_get_child_by_name(root, "dcp2");
+	KUNIT_ASSERT_NOT_NULL(test, dev.of_node);
+	of_node_put_kunit(test, dev.of_node);
+	dcp->hw = apple_dcp_hw_t6020_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->index = 3;
+	dcp_s2r_t6020_ext_init(dcp);
+	dcp_s2r_gate_static_layout(dcp);
+	dcp_s2r_check_dt(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
 /* T8103 13.5 layout and external-processor selection. */
@@ -988,8 +1092,441 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 #endif
 }
 
+/* T6000 firmware-27 layout selection and indexed external layouts. */
+static void dcp_s2r_t6000_layout(struct kunit *test)
+{
+	struct device_node node = { .name = "dcp", .full_name = "dcp" };
+	struct device dev = { .init_name = "dcp-t6000-s2r-test", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct dcp_s2r_layout *l;
+	static const struct {
+		u32 index;
+		u32 cpu;
+		u32 fe;
+	} ext_cases[] = {
+		{ 1, 0x280, 0x258 },
+		{ 2, 0x2a8, 0x260 },
+		{ 3, 0x1e8, 0x1d0 },
+		{ 4, 0x228, 0x210 },
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	/* Internal T6000 DCP: 27.2 uses dcp_s2r_t6000; 13.5 stays on sleep_13_5. */
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	l = dcp_s2r_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t6000);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x350U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x328U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+	KUNIT_EXPECT_EQ(test, l->dcp_streams, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, l->disp_streams, (u32)(BIT(0) | BIT(4)));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_capable(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_capable(dcp));
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* External T6000 DCPs index dcp_s2r_t6000_ext[0..3], not T8142's table. */
+	dcp->hw = apple_dcp_hw_t6000_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	for (i = 0; i < ARRAY_SIZE(ext_cases); i++) {
+		dcp->index = ext_cases[i].index;
+		l = dcp_s2r_layout(dcp);
+		KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t6000_ext[i]);
+		KUNIT_EXPECT_EQ(test, l->disp_cpu, ext_cases[i].cpu);
+		KUNIT_EXPECT_EQ(test, l->disp_fe, ext_cases[i].fe);
+		KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+		KUNIT_EXPECT_EQ(test, l->dcp_streams, (u32)BIT(0));
+		KUNIT_EXPECT_EQ(test, l->disp_streams, (u32)(BIT(0) | BIT(4)));
+	}
+
+	/* T8142 external indexed layouts keep resolving dcp_s2r_t8142_ext[0..1]. */
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp->index = 1;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(dcp), &dcp_s2r_t8142_ext[0]);
+	dcp->index = 2;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(dcp), &dcp_s2r_t8142_ext[1]);
+}
+
+/*
+ * An internal DCP whose firmware took the pipe down at start-up (broken or
+ * absent panel) must skip set_power_state(0)/D572 during quiesce and skip
+ * set_power_state(1)/D572 after warm restart on resume.
+ */
+static void dcp_s2r_pipe_off_since_start(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	static const struct dcp_s2r_test_ops wake_ops = {
+		.d572_timeout_ms = 20,
+	};
+	u32 status = 0;
+
+	dcp->s2r_refused_off = false;
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->active = false;
+	dcp_s2r_dart_power(dcp, 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->pipe_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->pipe_off_since_start));
+
+	ctx->idle_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(dcp, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+
+	dcp->s2r_test_ops = &wake_ops;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_display_on(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+}
+
+#ifdef CONFIG_HIBERNATION
+struct dcp_hib_restore_test_work {
+	struct apple_dcp dcp;
+	atomic_t ran;
+};
+
+static void dcp_hib_restore_test_work_fn(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
+					     hib_restore_work);
+	struct dcp_hib_restore_test_work *tw =
+		container_of(dcp, struct dcp_hib_restore_test_work, dcp);
+
+	msleep(50);
+	atomic_inc(&tw->ran);
+}
+
+/*
+ * PM_RESTORE_PREPARE must mark dcp_hib_in_progress (paired with the existing
+ * PM_POST_RESTORE clear) and flush any in-flight hib_restore_work before
+ * hibernation_restore() quiesces devices.
+ */
+static void dcp_hib_restore_prepare_pm_notify(struct kunit *test)
+{
+	struct dcp_hib_restore_test_work *tw;
+	struct apple_dcp *dcp;
+	bool prev_hib = READ_ONCE(dcp_hib_in_progress);
+
+	tw = kunit_kzalloc(test, sizeof(*tw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tw);
+	dcp = &tw->dcp;
+	INIT_WORK(&dcp->hib_restore_work, dcp_hib_restore_test_work_fn);
+	dcp->hib_nb.notifier_call = dcp_hib_pm_notify;
+
+	WRITE_ONCE(dcp_hib_in_progress, false);
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_TRUE(test, dcp_hibernating());
+
+	/* Queue restore work and confirm PM_RESTORE_PREPARE flushes it. */
+	KUNIT_ASSERT_TRUE(test, queue_work(system_long_wq, &dcp->hib_restore_work));
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 1);
+	flush_work(&dcp->hib_restore_work);
+
+	/*
+	 * Aborted restore: PM_POST_RESTORE clears dcp_hib_in_progress and
+	 * replays the external link when hib_link_released was set at prepare.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hibernating());
+
+	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	dcp->hib_link_released = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	flush_work(&dcp->hib_restore_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 2);
+
+	WRITE_ONCE(dcp_hib_in_progress, prev_hib);
+}
+
+/*
+ * T8103 (13.5) internal and external DCPs support cold hibernation restart
+ * without a desktop_state allocation, and freeze must hold their PMGR power
+ * domains up (wakeup_path) so genpd_suspend_noirq() does not power-gate
+ * disp0_cpu0/dispext_cpu0 out from under the running firmware and locked
+ * T8020 display DARTs.
+ */
+static void dcp_hib_test_noop_work(struct work_struct *work)
+{
+}
+
+static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
+{
+	static const struct apple_dcp_hw_data *const hws[] = {
+		&apple_dcp_hw_t8103,
+		&apple_dcp_hw_t8103_dcpext,
+	};
+	u32 dummy_shmem;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hws); i++) {
+		struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, hws[i]);
+		struct apple_dcp *dcp = ctx->dcp;
+		struct device *dev = dcp->dev;
+
+		dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+		dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+		dcp->rtk = (struct apple_rtkit *)0x1;
+		dcp->shmem = &dummy_shmem;
+		dcp->hib_rx_held = true;
+		dev_set_drvdata(dev, dcp);
+		INIT_DELAYED_WORK(&dcp->backlight.fade_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->brightness.fade_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->backlight.retry_work, dcp_hib_test_noop_work);
+		INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
+
+		KUNIT_EXPECT_TRUE(test, dcp_hib_is_13_5(dcp));
+		KUNIT_EXPECT_EQ(test, dcp_hib_is_ext(dcp), i == 1);
+		KUNIT_EXPECT_TRUE(test, dcp_hib_can_restart(dcp));
+
+		/* Without shmem, restart capability is false. */
+		dcp->shmem = NULL;
+		KUNIT_EXPECT_FALSE(test, dcp_hib_can_restart(dcp));
+		dcp->shmem = &dummy_shmem;
+
+		/*
+		 * Freeze marks wakeup_path when s2r_disp_dart_with_dcp && !crashed,
+		 * skips it when crashed or when !s2r_disp_dart_with_dcp, and
+		 * .poweroff never marks wakeup_path.
+		 */
+		dcp->hib_typec_disabled = true;
+		dev->power.wakeup_path = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_TRUE(test, device_may_wakeup(dev) ||
+				  dev->power.wakeup_path);
+
+		dev->power.wakeup_path = false;
+		WRITE_ONCE(dcp->crashed, true);
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		WRITE_ONCE(dcp->crashed, false);
+
+		dev->power.wakeup_path = false;
+		dcp->hw.s2r_disp_dart_with_dcp = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_freeze(dev), 0);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		dcp->hw.s2r_disp_dart_with_dcp = true;
+
+		dev->power.wakeup_path = false;
+		KUNIT_EXPECT_EQ(test, dcp_platform_poweroff(dev), 0);
+		KUNIT_EXPECT_TRUE(test, dcp->hib_poweroff_entered);
+		KUNIT_EXPECT_FALSE(test, dev->power.wakeup_path);
+		dcp->hib_poweroff_entered = false;
+
+		/*
+		 * Quiescing a 13.5 DCP (desktop == NULL) must clear the live
+		 * session state, pipe_off flags, channel depths, and (for a
+		 * non-external DCP such as J274 HDMI) any live AV endpoint
+		 * before dcp_hib_start_13_5() calls avep_init() again.
+		 */
+		{
+			struct apple_dcp_afkep *avep = NULL;
+
+			if (i == 0) {
+				avep = kunit_kzalloc(test, sizeof(*avep), GFP_KERNEL);
+				KUNIT_ASSERT_NOT_NULL(test, avep);
+				spin_lock_init(&avep->lock);
+				mutex_init(&avep->tx_lock);
+				INIT_LIST_HEAD(&avep->compact_cmds);
+				init_waitqueue_head(&avep->compact_orphan_wq);
+				dcp->avep = avep;
+			}
+			WRITE_ONCE(dcp->active, true);
+			WRITE_ONCE(dcp->mode_state.valid, true);
+			WRITE_ONCE(dcp->pipe_off, true);
+			WRITE_ONCE(dcp->pipe_off_since_start, true);
+			dcp->ch_cmd.depth = 1;
+			dcp->ch_cb.depth = 1;
+			dcp_hib_quiesce(dcp);
+			if (avep) {
+				KUNIT_EXPECT_TRUE(test, avep->stopping);
+				KUNIT_EXPECT_NULL(test, dcp->avep);
+			}
+		}
+		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->hib_phase), DCP_HIB_QUIESCED);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->active));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->pipe_off));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->pipe_off_since_start));
+		KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
+		KUNIT_EXPECT_EQ(test, dcp->ch_cb.depth, 0);
+	}
+}
+
+#define DCP_HIB_PIODMA_TEST_SLOTS	4
+
+struct dcp_hib_piodma_test_dom {
+	struct iommu_domain domain;
+	unsigned long iova[DCP_HIB_PIODMA_TEST_SLOTS];
+	size_t size[DCP_HIB_PIODMA_TEST_SLOTS];
+	bool used[DCP_HIB_PIODMA_TEST_SLOTS];
+	bool fail_unmap;
+	unsigned int unmap_calls;
+};
+
+static int dcp_hib_piodma_test_map_pages(struct iommu_domain *domain,
+					 unsigned long iova, phys_addr_t paddr,
+					 size_t pgsize, size_t pgcount,
+					 int prot, gfp_t gfp, size_t *mapped)
+{
+	struct dcp_hib_piodma_test_dom *dom =
+		container_of(domain, struct dcp_hib_piodma_test_dom, domain);
+	size_t len = pgsize * pgcount;
+	unsigned int i;
+	int free_slot = -1;
+
+	for (i = 0; i < DCP_HIB_PIODMA_TEST_SLOTS; i++) {
+		if (!dom->used[i]) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (iova < dom->iova[i] + dom->size[i] &&
+		    dom->iova[i] < iova + len)
+			return -EEXIST;
+	}
+	if (free_slot < 0)
+		return -ENOMEM;
+
+	dom->used[free_slot] = true;
+	dom->iova[free_slot] = iova;
+	dom->size[free_slot] = len;
+	*mapped = len;
+	return 0;
+}
+
+static size_t dcp_hib_piodma_test_unmap_pages(struct iommu_domain *domain,
+					      unsigned long iova, size_t pgsize,
+					      size_t pgcount,
+					      struct iommu_iotlb_gather *gather)
+{
+	struct dcp_hib_piodma_test_dom *dom =
+		container_of(domain, struct dcp_hib_piodma_test_dom, domain);
+	size_t len = pgsize * pgcount;
+	unsigned int i;
+
+	dom->unmap_calls++;
+	if (dom->fail_unmap)
+		return 0;
+	for (i = 0; i < DCP_HIB_PIODMA_TEST_SLOTS; i++) {
+		if (dom->used[i] && dom->iova[i] == iova && dom->size[i] == len) {
+			dom->used[i] = false;
+			return len;
+		}
+	}
+	return 0;
+}
+
+static const struct iommu_domain_ops dcp_hib_piodma_test_ops = {
+	.map_pages = dcp_hib_piodma_test_map_pages,
+	.unmap_pages = dcp_hib_piodma_test_unmap_pages,
+};
+
+static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
+{
+	const unsigned int order = get_order(SZ_16K);
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct dcp_hib_piodma_test_dom *dom;
+	struct page *page;
+	struct sg_table sgt = {};
+	unsigned int cycle, id;
+
+	dom = kunit_kzalloc(test, sizeof(*dom), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dom);
+	page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	if (sg_alloc_table(&sgt, 1, GFP_KERNEL)) {
+		__free_pages(page, order);
+		KUNIT_FAIL_AND_ABORT(test, "sg_alloc_table failed");
+	}
+	sg_set_page(sgt.sgl, page, SZ_16K, 0);
+
+	dom->domain.type = IOMMU_DOMAIN_UNMANAGED;
+	dom->domain.pgsize_bitmap = SZ_16K;
+	dom->domain.ops = &dcp_hib_piodma_test_ops;
+	dcp->iommu_dom = &dom->domain;
+	set_bit(0, dcp->memdesc_map);
+
+	/*
+	 * Across repeated cold hibernation restarts, releasing old session
+	 * memdescs must unmap every piodma translation so the next session can
+	 * map the same IOVAs again without hitting -EEXIST.
+	 */
+	for (cycle = 0; cycle < 4; cycle++) {
+		for (id = 1; id <= DCP_HIB_PIODMA_TEST_SLOTS; id++) {
+			dma_addr_t dva = 0xfbd40000 + (id - 1) * SZ_16K;
+			ssize_t mapped;
+
+			mapped = iommu_map_sgtable(dcp->iommu_dom, dva, &sgt,
+						   IOMMU_READ | IOMMU_WRITE);
+			KUNIT_ASSERT_EQ(test, mapped, (ssize_t)SZ_16K);
+			set_bit(id, dcp->memdesc_map);
+			dcp->memdesc[id].dva = dva;
+			dcp->memdesc[id].size = SZ_16K;
+			dcp->memdesc[id].piodma_mapped = true;
+		}
+
+		dcp_hib_release_memdescs(dcp);
+
+		for (id = 1; id <= DCP_HIB_PIODMA_TEST_SLOTS; id++) {
+			KUNIT_EXPECT_FALSE(test, test_bit(id, dcp->memdesc_map));
+			KUNIT_EXPECT_FALSE(test, dcp->memdesc[id].piodma_mapped);
+			KUNIT_EXPECT_EQ(test, dcp->memdesc[id].dva, (dma_addr_t)0);
+			KUNIT_EXPECT_EQ(test, dcp->memdesc[id].size, (size_t)0);
+			KUNIT_EXPECT_FALSE(test, dom->used[id - 1]);
+		}
+	}
+	KUNIT_EXPECT_EQ(test, dom->unmap_calls, 4U * DCP_HIB_PIODMA_TEST_SLOTS);
+
+	/* A failed piodma unmap keeps the descriptor pinned rather than freeing it. */
+	KUNIT_ASSERT_EQ(test, iommu_map_sgtable(dcp->iommu_dom, 0xfbd40000, &sgt,
+						IOMMU_READ | IOMMU_WRITE),
+			(ssize_t)SZ_16K);
+	set_bit(1, dcp->memdesc_map);
+	dcp->memdesc[1].dva = 0xfbd40000;
+	dcp->memdesc[1].size = SZ_16K;
+	dcp->memdesc[1].piodma_mapped = true;
+
+	dom->fail_unmap = true;
+	dcp_hib_release_memdescs(dcp);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, dcp->memdesc_map));
+	KUNIT_EXPECT_TRUE(test, dcp->memdesc[1].piodma_mapped);
+
+	dom->fail_unmap = false;
+	dcp_hib_release_memdescs(dcp);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, dcp->memdesc_map));
+	KUNIT_EXPECT_FALSE(test, dcp->memdesc[1].piodma_mapped);
+	KUNIT_EXPECT_FALSE(test, dom->used[0]);
+
+	sg_free_table(&sgt);
+	__free_pages(page, order);
+}
+#endif
+
 static struct kunit_case dcp_s2r_cases[] = {
+	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
+	KUNIT_CASE(dcp_s2r_t6000_layout),
+	KUNIT_CASE(dcp_s2r_pipe_off_since_start),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
@@ -1009,6 +1546,11 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
+	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
+	KUNIT_CASE(dcp_hib_release_memdescs_unmaps_piodma),
+#endif
 	{}
 };
 

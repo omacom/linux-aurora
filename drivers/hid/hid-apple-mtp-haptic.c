@@ -515,6 +515,7 @@ static int apple_actuator_probe(struct hid_device *haptic_hdev, const struct hid
 	/* A strength that cannot be set is warned about and is not fatal. */
 	guard(mutex)(&taptic->lock);
 	apple_taptic_set_click_strength(haptic_hdev, taptic);
+	device_enable_async_suspend(&haptic_hdev->dev);
 
 	return 0;
 }

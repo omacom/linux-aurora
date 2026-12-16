@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CAP = ROOT / 'drivers/gpu/drm/asahi/cpu_capacity.c'
 MOD = ROOT / 'drivers/gpu/drm/asahi/g17/mod.rs'
 JOB = ROOT / 'drivers/gpu/drm/asahi/g17/job.rs'
+RT_EVENTS = ROOT / 'drivers/gpu/drm/asahi/g17/rt_events.c'
+SLEEP = ROOT / 'drivers/gpu/drm/asahi/g17/sleep.rs'
 
 
 def item(source, signature):
@@ -152,6 +154,8 @@ fn main() {{
     for cpu in [3, 0, 5, 1] {{
         assert_eq!(on(&s, cpu), cpu, "uniform capacity follows every submitter");
     }}
+    assert!({rt_ev_pinned}, "asahi_g17_rt_events_create must restrict aurora_g17_rt_ev to asahi_max_capacity_cpus");
+    assert!({sleep_flushes_rt}, "sleep::join_event_workers must flush aurora_g17_rt_ev");
     println!("PASS note_submitter");
 }}
 '''
@@ -159,24 +163,48 @@ fn main() {{
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['restrict-uniform', 'record-efficiency', 'ignore-first'])
+    parser.add_argument(
+        '--mutation',
+        choices=['restrict-uniform', 'record-efficiency', 'ignore-first', 'unpin-rt-events'],
+    )
     args = parser.parse_args()
 
     fn = item(CAP.read_text(), 'bool asahi_max_capacity_cpus(struct cpumask *mask)\n{')
     note = item(MOD.read_text(), 'fn note_submitter(&self)')
     queue = item(JOB.read_text(), 'pub(crate) fn new_submit_queue(')
+    rt_create = item(
+        RT_EVENTS.read_text(),
+        'struct asahi_g17_rt_events *asahi_g17_rt_events_create(void (*cb)(void *), void *ctx)\n{',
+    )
+    join_workers = item(SLEEP.read_text(), 'fn join_event_workers(')
     if args.mutation == 'restrict-uniform':
         fn = fn.replace(' && !cpumask_equal(mask, cpu_possible_mask)', '', 1)
     elif args.mutation == 'record-efficiency':
         note = note.replace('cpu_capacity(cpu) < kernel::bindings::SCHED_CAPACITY_SCALE', 'false', 1)
     elif args.mutation == 'ignore-first':
         note = note.replace('recorded != u32::MAX && ', '', 1)
+    elif args.mutation == 'unpin-rt-events':
+        assert 'kthread_affine_preferred(rt->worker->task, max_cpus);' in rt_create
+        rt_create = rt_create.replace('kthread_affine_preferred(rt->worker->task, max_cpus);', '', 1)
 
     structure = ('if max_capacity_cpus(&mut cpus) {' in queue and 'queue.restrict(&cpus)?;' in queue
                  and 'cluster_of(' not in queue)
     if not structure:
         print('FAIL new_submit_queue() must restrict to max_capacity_cpus() only, not the creator\'s cluster')
         sys.exit(1)
+
+    rt_ev_pinned = (
+        'asahi_max_capacity_cpus(max_cpus)' in rt_create
+        and 'cpumask_intersects(max_cpus, cpu_online_mask)' in rt_create
+        and 'kthread_affine_preferred(rt->worker->task, max_cpus);' in rt_create
+        and rt_create.index('kthread_affine_preferred(rt->worker->task, max_cpus);')
+            < rt_create.index('wake_up_process(rt->worker->task);')
+    )
+    sleep_flushes_rt = (
+        'self.flush_rt_events();' in join_workers
+        and join_workers.index('self.flush_rt_events();')
+            < join_workers.index('self.cancel_timer(&self.poll);')
+    )
 
     cc = os.environ.get('HOSTCC', 'cc')
     rustc = os.environ.get('HOSTRUSTC', 'rustc')
@@ -187,7 +215,13 @@ def main():
         if subprocess.run([str(cexe)]).returncode:
             sys.exit(1)
         rs, rexe = Path(td) / 'note.rs', Path(td) / 'note'
-        rs.write_text(RS_HARNESS.format(note=note))
+        rs.write_text(
+            RS_HARNESS.format(
+                note=note,
+                rt_ev_pinned=str(rt_ev_pinned).lower(),
+                sleep_flushes_rt=str(sleep_flushes_rt).lower(),
+            )
+        )
         subprocess.run([rustc, '--edition', '2021', '-O', '-o', str(rexe), str(rs)], check=True)
         sys.exit(subprocess.run([str(rexe)]).returncode)
 

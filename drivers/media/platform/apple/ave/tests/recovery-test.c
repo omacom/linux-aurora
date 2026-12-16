@@ -191,6 +191,16 @@ static void sleep_guarantees(void)
 	assert(!ave_suspend(&dev));
 	assert(ave.fw_state == AVE_FW_HALTED && resumes == 3);
 	assert(!ave_resume(&dev) && resumes == 4);
+
+	/* Registered MCTF m2m device suspends, rolls back, and resumes too. */
+	ave.mctf_m2m = (void *)1;
+	ave.fw_state = AVE_FW_RECOVERING;
+	assert(ave_suspend(&dev) == -EBUSY);
+	assert(suspends == 6 && resumes == 6);
+	ave.fw_state = AVE_FW_RUNNING;
+	assert(!ave_suspend(&dev));
+	assert(suspends == 8 && resumes == 6);
+	assert(!ave_resume(&dev) && resumes == 8);
 }
 
 static void recovery_failures(void)

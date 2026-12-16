@@ -1189,53 +1189,76 @@ static const struct v4l2_file_operations asc_fops = {
 
 /* ---- power management and probe --------------------------------------- */
 
-static int asc_runtime_suspend(struct device *dev)
-{
-	return 0;
-}
+static void msr23_runtime_suspend(struct msr23 *m);
+static void msr23_runtime_resume(struct msr23 *m);
 
-static int asc_runtime_resume(struct device *dev)
+VISIBLE_IF_KUNIT int asc_runtime_suspend(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
+
+	if (asc->variant->fw_fronted && asc->msr)
+		msr23_runtime_suspend(asc->msr);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_runtime_suspend);
+
+VISIBLE_IF_KUNIT int asc_runtime_resume(struct device *dev)
+{
+	struct apple_scaler *asc = dev_get_drvdata(dev);
+
+	if (asc->variant->fw_fronted) {
+		if (asc->msr)
+			msr23_runtime_resume(asc->msr);
+		return 0;
+	}
 
 	/* The engine loses its state when powered down. */
 	asc->need_init = true;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_runtime_resume);
 
 static void msr23_flush_work(struct msr23 *m);
 
-static int asc_suspend(struct device *dev)
+VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_force_suspend, dev);
+	return pm_runtime_force_suspend(dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_force_suspend);
+
+VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
+	int ret;
 
-	/* MSR23: the core loses its state; asc_resume() restarts it. */
+	/* MSR23: the core loses its state; asc_runtime_resume() restarts it. */
 	if (asc->m2m_dev)
 		v4l2_m2m_suspend(asc->m2m_dev);
 	cancel_delayed_work_sync(&asc->watchdog);
-	if (asc->perf_dev) {
-		if (asc->msr)
-			msr23_flush_work(asc->msr);
+	if (asc->msr)
+		msr23_flush_work(asc->msr);
+	if (asc->perf_dev)
 		pm_runtime_suspend(asc->perf_dev);
-	}
-	return pm_runtime_force_suspend(dev);
+	ret = asc_force_suspend(dev);
+	if (ret && asc->m2m_dev)
+		v4l2_m2m_resume(asc->m2m_dev);
+	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_suspend);
 
-static void msr23_restart(struct msr23 *m);
-
-static int asc_resume(struct device *dev)
+VISIBLE_IF_KUNIT int asc_resume(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
 	int ret = pm_runtime_force_resume(dev);
 
 	if (ret)
 		return ret;
-	if (asc->variant->fw_fronted && asc->msr)
-		msr23_restart(asc->msr);
 	if (asc->m2m_dev)
 		v4l2_m2m_resume(asc->m2m_dev);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_resume);
 
 static const struct dev_pm_ops asc_pm_ops = {
 	RUNTIME_PM_OPS(asc_runtime_suspend, asc_runtime_resume, NULL)
@@ -1451,6 +1474,7 @@ static const struct msr23_wr msr26_t8152_powerup[] = {
 #define MSR23_Q_STS_WRITE	0x30008
 #define MSR23_Q_SUB_DONE	0x30040
 #define MSR23_JOB_TIMEOUT_US	1000000
+#define MSR23_AUTOSUSPEND_MS	1000
 
 struct msr23 {
 	struct device *dev;
@@ -1462,8 +1486,12 @@ struct msr23 {
 	/* shared pages, in the order of S3's messages (ids 0x10, 0x01, 0x02, 0x23) */
 	void *page[4];
 	dma_addr_t page_iova[4];
+	/* saved copy when S1 uploaded from disk (re-uploaded on cold resume if SRAM clears) */
+	u8 *fw_data;
+	size_t fw_size;
 	bool window;		/* IOVAs are inside the 1 << 40 window */
-	bool started;		/* S3 saw LIVE/STAR */
+	bool probed;		/* probe bring-up finished; runtime resume restarts the core */
+	bool started;		/* core is powered up and S3 saw LIVE/STAR */
 	u64 ring_wptr, sts_rptr;
 	u32 seq;
 	struct work_struct work;
@@ -1544,28 +1572,28 @@ static int msr23_s0(struct msr23 *m, const struct firmware *fw)
 }
 
 /* S1: write __TEXT into the SRAM and read it back. */
-static int msr23_s1(struct msr23 *m, const struct firmware *fw)
+static int msr23_s1_buf(struct msr23 *m, const u8 *data, size_t size)
 {
 	void *buf;
 	int ret = 0;
 
-	if (fw->size < 2 * sizeof(u32) || fw->size > MSR23_SRAM_TEXT_MAX ||
-	    !msr23_text_valid((const u32 *)fw->data)) {
+	if (size < 2 * sizeof(u32) || size > MSR23_SRAM_TEXT_MAX ||
+	    !msr23_text_valid((const u32 *)data)) {
 		dev_err(m->dev, "MSR23 S1: %s is not an MSR __TEXT image (%zu bytes)\n",
-			m->asc->variant->fw_name, fw->size);
+			m->asc->variant->fw_name, size);
 		return -EINVAL;
 	}
-	memcpy_toio(m->w[5], fw->data, fw->size);
+	memcpy_toio(m->w[5], data, size);
 	/* the ring record before the write pointer that hands it over */
 	wmb();
-	buf = kvmalloc(fw->size, GFP_KERNEL);
+	buf = kvmalloc(size, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	memcpy_fromio(buf, m->w[5], fw->size);
-	if (memcmp(buf, fw->data, fw->size)) {
+	memcpy_fromio(buf, m->w[5], size);
+	if (memcmp(buf, data, size)) {
 		size_t i;
 
-		for (i = 0; i < fw->size && ((u8 *)buf)[i] == fw->data[i]; i++)
+		for (i = 0; i < size && ((u8 *)buf)[i] == data[i]; i++)
 			;
 		dev_err(m->dev,
 			"MSR23 S1: upload FAILED: readback differs from %#zx (the SRAM is not AP-writable this way)\n",
@@ -1573,7 +1601,7 @@ static int msr23_s1(struct msr23 *m, const struct firmware *fw)
 		ret = -EIO;
 	} else {
 		dev_dbg(m->dev, "MSR23 S1: uploaded %#zx bytes of %s to SRAM, readback ok\n",
-			fw->size, m->asc->variant->fw_name);
+			size, m->asc->variant->fw_name);
 	}
 	kvfree(buf);
 	return ret;
@@ -1933,8 +1961,8 @@ static u64 msr23_advance(u64 ptr, u32 n, u32 size)
 }
 
 /* One job, synchronous: build it at our IOVAs, submit, wait for its status entry. */
-static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_buffer *src,
-		     struct vb2_buffer *dst)
+VISIBLE_IF_KUNIT int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+			       struct vb2_buffer *src, struct vb2_buffer *dst)
 {
 	void __iomem *w4 = m->w[4], *w5 = m->w[5];
 	u32 *ring = m->page[2], *img, st[MSR23_STS_ENTRY], rec[4 + 2 * MSR23_NBLOCKS];
@@ -1947,6 +1975,8 @@ static int msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx, struct vb2_b
 	u32 k, seq, err0, idx, nwords;
 	u64 wptr, sts;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(msr23_run, m, ctx, src, dst);
 
 	snprintf(id, sizeof(id), "%.4s %ux%u -> %.4s %ux%u", (char *)&ctx->src.pixelformat,
 		 ctx->src.width, ctx->src.height, (char *)&ctx->dst.pixelformat, ctx->dst.width,
@@ -2108,33 +2138,56 @@ out:
 		dma_free_coherent(m->dev, MSR23_IMG_LEN, img, img_iova);
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(msr23_run);
 
 static void msr23_work(struct work_struct *work)
 {
 	struct msr23 *m = container_of(work, struct msr23, work);
 	struct apple_scaler_ctx *ctx = m->ctx;
 	struct vb2_v4l2_buffer *src, *dst;
-	bool perf_held = false;
+	bool powered_off = true, perf_held = false;
 	int ret;
 
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	if (!src || !dst) {
+		ret = -EINVAL;
+		goto finish;
+	}
+
+	ret = pm_runtime_resume_and_get(m->dev);
+	if (ret < 0)
+		goto finish;
+	powered_off = false;
+
 	if (!m->started) {
 		ret = -EIO;	/* the core did not come back (resume): fail, never touch it */
-	} else if (src && dst) {
-		if (m->asc->perf_dev &&
-		    pm_runtime_resume_and_get(m->asc->perf_dev) >= 0)
-			perf_held = true;
-		ret = msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf);
-		if (perf_held) {
-			pm_runtime_mark_last_busy(m->asc->perf_dev);
-			pm_runtime_put_autosuspend(m->asc->perf_dev);
-		}
-	} else {
-		ret = -EINVAL;
+		goto put_suspend;
 	}
+
+	if (m->asc->perf_dev &&
+	    pm_runtime_resume_and_get(m->asc->perf_dev) >= 0)
+		perf_held = true;
+	ret = msr23_run(m, ctx, &src->vb2_buf, &dst->vb2_buf);
+	if (perf_held) {
+		pm_runtime_mark_last_busy(m->asc->perf_dev);
+		pm_runtime_put_autosuspend(m->asc->perf_dev);
+	}
+	if (!m->started) {
+put_suspend:
+		/*
+		 * Core is out of service (restart failed or job aborted/timed out):
+		 * power off synchronously before handing buffers back.
+		 */
+		pm_runtime_put_sync_suspend(m->dev);
+		powered_off = true;
+	} else {
+		pm_runtime_mark_last_busy(m->dev);
+	}
+
+finish:
 	m->ctx = NULL;
-	asc_finish(m->asc, ctx, ret);
+	asc_complete(m->asc, ctx, ret, powered_off);
 }
 
 static void msr23_flush_work(struct msr23 *m)
@@ -2142,21 +2195,32 @@ static void msr23_flush_work(struct msr23 *m)
 	flush_work(&m->work);
 }
 
-/* After system sleep: start the core again from what the SRAM holds (never an upload here). */
-static void msr23_restart(struct msr23 *m)
+/*
+ * After power-off (runtime suspend or system sleep): start the core again from
+ * what the SRAM holds, re-uploading a cached disk image only if the core is
+ * cold and SRAM lost its copy.
+ */
+VISIBLE_IF_KUNIT void msr23_restart(struct msr23 *m)
 {
 	u32 vec[2];
 
+	KUNIT_STATIC_STUB_REDIRECT(msr23_restart, m);
 	memcpy_fromio(vec, m->w[5], sizeof(vec));
 	if (!msr23_text_valid(vec)) {
-		dev_warn(m->dev,
-			 "MSR23: resumed with no image in the SRAM (SP %#x): the core stays down\n",
-			 vec[0]);
-		m->started = false;
-		return;
+		u32 state = readl(m->w[0] + MSR23_FW_STATE);
+		u32 magic = readl(m->w[5] + MSR23_DRAM_MAGIC);
+
+		if (!m->fw_data || state || magic ||
+		    msr23_s1_buf(m, m->fw_data, m->fw_size)) {
+			dev_warn_ratelimited(m->dev,
+					     "MSR23: resumed with no image in the SRAM (SP %#x): the core stays down\n",
+					     vec[0]);
+			m->started = false;
+			return;
+		}
 	}
 	if (msr23_s2(m) || msr23_s3(m)) {
-		dev_warn(m->dev, "MSR23: restart after resume failed\n");
+		dev_warn_ratelimited(m->dev, "MSR23: restart after resume failed\n");
 		m->started = false;
 		return;
 	}
@@ -2166,18 +2230,28 @@ static void msr23_restart(struct msr23 *m)
 	dev_dbg(m->dev, "MSR23: restarted after resume (submit %#llx, status %#llx)\n",
 		m->ring_wptr, m->sts_rptr);
 }
+EXPORT_SYMBOL_IF_KUNIT(msr23_restart);
+
+static void msr23_runtime_suspend(struct msr23 *m)
+{
+	m->started = false;
+}
+
+static void msr23_runtime_resume(struct msr23 *m)
+{
+	if (m->probed)
+		msr23_restart(m);
+}
 
 static void msr23_device_run(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
 {
-	/* asc_finish() drops one runtime-PM reference per job. */
-	pm_runtime_get_noresume(asc->dev);
 	asc->msr->ctx = ctx;
 	queue_work(system_dfl_wq, &asc->msr->work);
 }
 
-static void msr23_put(void *data)
+static void asc_rpm_dont_use_autosuspend(void *data)
 {
-	pm_runtime_put_sync_suspend(data);
+	pm_runtime_dont_use_autosuspend(data);
 }
 
 static int asc_init_m2m(struct apple_scaler *asc);
@@ -2240,7 +2314,14 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, MSR23_WIN + MSR23_WIN_SPAN - 1);
 	if (ret)
 		return ret;
+	pm_runtime_set_autosuspend_delay(dev, MSR23_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
 	ret = devm_pm_runtime_enable(dev);
+	if (ret) {
+		pm_runtime_dont_use_autosuspend(dev);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, asc_rpm_dont_use_autosuspend, dev);
 	if (ret)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
@@ -2280,9 +2361,15 @@ static int asc_v23_probe(struct apple_scaler *asc, struct platform_device *pdev)
 			ret = -ENOENT;
 			goto out_put;
 		}
-		ret = msr23_s1(m, fw);
+		ret = msr23_s1_buf(m, fw->data, fw->size);
 		if (ret)
 			goto out_put;
+		m->fw_data = devm_kmemdup(dev, fw->data, fw->size, GFP_KERNEL);
+		if (!m->fw_data) {
+			ret = -ENOMEM;
+			goto out_put;
+		}
+		m->fw_size = fw->size;
 	}
 
 start:
@@ -2293,14 +2380,11 @@ start:
 	if (ret)
 		dev_warn(dev, "MSR23: init incomplete (%d)\n", ret);
 	release_firmware(fw);
-	/* Keep the runtime-PM reference while bound (SRAM and core stay up); drop it on unbind. */
-	ret = devm_add_action_or_reset(dev, msr23_put, dev);
-	if (ret)
-		return ret;
 	if (!m->started || !m->window) {
 		dev_warn(dev,
 			 "MSR23: firmware core up but not ready (started %d, window %d): no job path\n",
 			 m->started, m->window);
+		pm_runtime_put_sync_suspend(dev);
 		return 0;
 	}
 	m->ring_wptr = readq(m->w[4] + MSR23_Q_SUBMIT);
@@ -2309,6 +2393,13 @@ start:
 		"MSR23 queues: submit %#llx (firmware took %#llx), status read %#llx (firmware wrote %#llx)\n",
 		m->ring_wptr, readq(m->w[4] + MSR23_Q_SUB_DONE), m->sts_rptr,
 		readq(m->w[4] + MSR23_Q_STS_WRITE));
+	/*
+	 * Drop probe's runtime-PM reference so the scaler and ASE core power
+	 * domains gate off at idle; asc_runtime_resume() restarts the core on
+	 * demand for the next job.
+	 */
+	m->probed = true;
+	pm_runtime_put_sync_suspend(dev);
 	ret = asc_init_m2m(asc);
 	if (ret)
 		return ret;
@@ -2361,8 +2452,11 @@ VISIBLE_IF_KUNIT void asc_unbind(struct apple_scaler *asc)
 		v4l2_m2m_suspend(asc->m2m_dev);
 	mutex_unlock(&asc->lock);
 	cancel_delayed_work_sync(&asc->watchdog);
-	if (asc->msr)
+	if (asc->msr) {
 		cancel_work_sync(&asc->msr->work);
+		pm_runtime_dont_use_autosuspend(asc->dev);
+		pm_runtime_suspend(asc->dev);
+	}
 	if (!asc->variant->fw_fronted && asc->irq > 0) {
 		asc_disable_irq(asc);
 		asc->irq = 0;
@@ -2593,7 +2687,10 @@ static int asc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return asc_register_video(asc);
+	ret = asc_register_video(asc);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void asc_remove(struct platform_device *pdev)
@@ -2756,6 +2853,28 @@ void asc_kunit_run_watchdog(struct apple_scaler *asc)
 	asc_watchdog(&asc->watchdog.work);
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_kunit_run_watchdog);
+
+void asc_kunit_msr23_set_state(struct apple_scaler *asc, bool probed, bool started)
+{
+	if (!asc->msr)
+		return;
+	asc->msr->probed = probed;
+	asc->msr->started = started;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_set_state);
+
+bool asc_kunit_msr23_started(struct apple_scaler *asc)
+{
+	return asc->msr && asc->msr->started;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_started);
+
+void asc_kunit_msr23_run_work(struct apple_scaler *asc, struct apple_scaler_ctx *ctx)
+{
+	asc->msr->ctx = ctx;
+	msr23_work(&asc->msr->work);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_kunit_msr23_run_work);
 #endif
 
 /* M1: one engine with no PIODMA-side register range and 32-bit DMA address slots. */

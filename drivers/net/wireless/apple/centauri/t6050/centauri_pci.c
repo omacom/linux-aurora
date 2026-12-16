@@ -20,6 +20,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reboot.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
@@ -1423,6 +1424,39 @@ static void centauri_t6050_complete(struct device *dev)
 		apple_centauri_sleep_recovery_needed(c->pdev, error);
 }
 
+static int centauri_t6050_alpha_set_irq_wake(struct centauri_t6050 *c, bool enable)
+{
+	struct pci_dev *fn1 = c->alpha_irqs.pdev;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!fn1 || !c->alpha_irqs.count)
+		return enable ? -ENODEV : 0;
+	if (enable) {
+		if (c->alpha_irq_wake)
+			return 0;
+		for (i = 0; i < c->alpha_irqs.count; i++)
+			synchronize_irq(pci_irq_vector(fn1, i));
+		for (i = 0; i < c->alpha_irqs.count; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->alpha_irq_wake, true);
+		return 0;
+	}
+	if (!READ_ONCE(c->alpha_irq_wake))
+		return 0;
+	WRITE_ONCE(c->alpha_irq_wake, false);
+	for (i = 0; i < c->alpha_irqs.count; i++)
+		disable_irq_wake(pci_irq_vector(fn1, i));
+	return 0;
+}
+
 static int centauri_t6050_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1434,7 +1468,18 @@ static int centauri_t6050_suspend(struct device *dev)
 	if (!apple_centauri_sleep_reboot(pdev)) {
 		switch (READ_ONCE(c->boot_phase)) {
 		case CEN_BOOT_READY:
-			return pci_save_state(pdev);
+			if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+			    device_may_wakeup(dev) &&
+			    centauri_t6050_wifi_wowlan_armed(c)) {
+				ret = centauri_t6050_alpha_set_irq_wake(c, true);
+				if (ret)
+					return ret;
+				device_set_awake_path(dev);
+			}
+			ret = pci_save_state(pdev);
+			if (ret)
+				centauri_t6050_alpha_set_irq_wake(c, false);
+			return ret;
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
 			/*
@@ -1514,6 +1559,7 @@ static int centauri_t6050_suspend(struct device *dev)
 			centauri_t6050_save_memswap(pdev, c->saved_memswap[0]);
 			centauri_t6050_save_memswap(fn1, c->saved_memswap[1]);
 			apple_pcie_t6050_sleep_keep_alive(pdev->bus->self);
+			apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 			c->keep_alive_pme = true;
 			c->firmware_kept = true;
 			dev_dbg(dev, "N1 kept alive for firmware sleep\n");
@@ -1630,6 +1676,7 @@ static int centauri_t6050_resume(struct device *dev)
 
 		c->firmware_kept = false;
 		c->control_sleep_sent = false;
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 		pci_read_config_dword(pdev, PCI_VENDOR_ID, &id0);
 		if (fn1)
 			pci_read_config_dword(fn1, PCI_VENDOR_ID, &id1);
@@ -1654,6 +1701,7 @@ static int centauri_t6050_resume(struct device *dev)
 	}
 
 	if (!c->firmware_sleep) {
+		centauri_t6050_alpha_set_irq_wake(c, false);
 		/*
 		 * Across s2idle Alpha stays running while suspend_device_irqs()
 		 * disables its MSI vectors. Kick NAPI and the link worker on

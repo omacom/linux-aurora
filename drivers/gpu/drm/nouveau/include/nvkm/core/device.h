@@ -29,6 +29,7 @@ struct nvkm_device {
 	int refcount;
 
 	void __iomem *pri;
+	bool gone;
 
 	u32 debug;
 
@@ -101,8 +102,31 @@ struct nvkm_device_func {
 	resource_size_t (*resource_addr)(struct nvkm_device *, enum nvkm_bar_id);
 	resource_size_t (*resource_size)(struct nvkm_device *, enum nvkm_bar_id);
 	bool (*resource_nonposted)(struct nvkm_device *device, enum nvkm_bar_id bar);
+	bool (*disconnected)(struct nvkm_device *device);
 	bool cpu_coherent;
 };
+
+static inline void
+nvkm_device_mark_gone(struct nvkm_device *device)
+{
+	if (device)
+		WRITE_ONCE(device->gone, true);
+}
+
+static inline bool
+nvkm_device_is_gone(struct nvkm_device *device)
+{
+	if (!device)
+		return true;
+	if (READ_ONCE(device->gone))
+		return true;
+	if (device->func && device->func->disconnected &&
+	    device->func->disconnected(device)) {
+		WRITE_ONCE(device->gone, true);
+		return true;
+	}
+	return false;
+}
 
 static inline bool
 nvkm_device_bar_nonposted(struct nvkm_device *device, enum nvkm_bar_id bar)

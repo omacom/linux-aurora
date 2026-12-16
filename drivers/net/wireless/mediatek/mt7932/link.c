@@ -57,6 +57,17 @@ void mt_report_disconnected(struct mt7932 *m, u16 reason, bool local, gfp_t gfp)
 			      gfp);
 }
 
+/* Preserve teardown ownership and its reason while workers are fenced. */
+void mt_queue_disconnect_locked(struct mt7932 *m)
+{
+	lockdep_assert_held(&m->response_lock);
+	m->idle.match_enabled = false;
+	if (m->idle.requested)
+		m->idle_disconnect = true;
+	else
+		schedule_work(&m->disconnect_work);
+}
+
 void mt_rf_fail_locked(struct mt7932 *m, int error)
 {
 	bool first = !m->link_failed;
@@ -67,6 +78,7 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		return;
 	if (error >= 0)
 		error = -EIO;
+	m->idle.match_enabled = false;
 	WRITE_ONCE(m->rf_ready, false);
 	m->six_ap_valid = false;
 	WRITE_ONCE(m->link_failed, true);
@@ -112,6 +124,8 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		m->disconnecting = true;
 		if (m->connect_publishing && !m->roam_moving)
 			m->connect_lost = true;
+		else if (m->idle.requested)
+			m->idle_rf_loss = true;
 		else if (!m->roam_moving)
 			mt_report_disconnected(m, WLAN_REASON_UNSPECIFIED, true, GFP_ATOMIC);
 	}
@@ -191,7 +205,7 @@ void mt_link_event(struct mt7932 *m, const struct mt7932_event *event)
 			m->disconnect_reason = WLAN_REASON_UNSPECIFIED;
 			netif_carrier_off(m->netdev);
 			netif_stop_queue(m->netdev);
-			schedule_work(&m->disconnect_work);
+			mt_queue_disconnect_locked(m);
 		}
 		if (m->connecting) {
 			m->disconnecting = true;
@@ -352,7 +366,8 @@ static void mt_peer_release(struct mt7932 *m)
 	if (m->six_class_dirty && !m->reg_pending && !m->stopping) {
 		m->reg_generation++;
 		WRITE_ONCE(m->reg_pending, true);
-		schedule_work(&m->startup_work);
+		if (!m->idle.requested)
+			schedule_work(&m->startup_work);
 	}
 }
 
@@ -446,7 +461,7 @@ static int mt_retire_connection(struct mt7932 *m)
 		mt_peer_release(m);
 	} else {
 		m->link_failed = true; /* uncertain ownership: recovery required */
-		mt_request_recovery(m, "the firmware didn't confirm the connection's end");
+		mt_request_recovery_locked(m, "the firmware didn't confirm the connection's end");
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mutex_unlock(&m->command_mutex);
@@ -893,7 +908,8 @@ report:
 	}
 	m->connect_publishing = true;
 	if (!ret) {
-		schedule_work(&m->power_work);
+		if (!m->idle.requested)
+			schedule_work(&m->power_work);
 		if (READ_ONCE(m->data_ready)) {
 			netif_carrier_on(m->netdev);
 			netif_wake_queue(m->netdev);
@@ -990,6 +1006,10 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	 * would disagree about it.
 	 */
 	spin_lock_irqsave(&m->response_lock, flags);
+	if (m->idle.requested) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return -EBUSY;
+	}
 	roam = params->prev_bssid && m->connected;
 	if (roam && !ret)
 		WRITE_ONCE(m->roam_moving, true);
@@ -1014,7 +1034,9 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	mt_scan_settle_retired(m);
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
-	if (!mt_rf_allowed(m) || m->link_failed || m->connecting || m->connected || m->disconnecting || m->scan_request || m->retired_scan_seq) {
+	if (m->idle.requested || !mt_rf_allowed(m) || m->link_failed ||
+	    m->connecting || m->connected || m->disconnecting ||
+	    m->scan_request || m->retired_scan_seq) {
 		ret = m->link_failed ? -EIO : -EBUSY;
 		dev_info_ratelimited(&m->pdev->dev,
 				     "CONNECT_REFUSED: %d; rf=%u connecting=%u connected=%u disconnecting=%u scan=%u retired=%u\n",
@@ -1141,7 +1163,7 @@ static void mt_end_connection_locked(struct mt7932 *m, u16 reason, bool local)
 		netif_carrier_off(m->netdev);
 	netif_stop_queue(m->netdev);
 	reinit_completion(&m->disconnect_done);
-	schedule_work(&m->disconnect_work);
+	mt_queue_disconnect_locked(m);
 }
 
 /*

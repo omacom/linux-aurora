@@ -9,6 +9,8 @@ struct dcp_pmp_dcp_stub_state {
 	unsigned int poweroff_calls;
 	int pmp_assert_ret;
 	unsigned int pmp_assert_calls;
+	int ext_disconnect_ret;
+	unsigned int ext_disconnect_calls;
 };
 
 static struct dcp_pmp_dcp_stub_state *dcp_pmp_dcp_cur;
@@ -17,6 +19,12 @@ static bool dcp_pmp_poweroff_stub(struct apple_dcp *dcp, bool pipe_unplugged)
 {
 	dcp_pmp_dcp_cur->poweroff_calls++;
 	return dcp_pmp_dcp_cur->stop_confirmed;
+}
+
+static int dcp_pmp_ext_disconnect_stub(struct apple_dcp *dcp, bool physical)
+{
+	dcp_pmp_dcp_cur->ext_disconnect_calls++;
+	return dcp_pmp_dcp_cur->ext_disconnect_ret;
 }
 
 static int dcp_pmp_dcp_req_stub(const struct device_node *entry, bool on)
@@ -170,11 +178,57 @@ static void dcp_retained_external_stop_idles_pmp_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
 }
 
+static void dcp_pmp_restore_pm_state(void *data)
+{
+	pm_suspend_target_state = (suspend_state_t)(uintptr_t)data;
+}
+
+static void dcp_retained_external_suspend_error_unwinds_test(struct kunit *test)
+{
+	struct dcp_pmp_dcp_test_ctx *ctx = dcp_pmp_dcp_init(test, false);
+	struct apple_dcp *dcp = &ctx->dcp;
+	u32 *coproc_regs;
+
+	coproc_regs = kunit_kcalloc(test, (APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)) + 1,
+				    sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, coproc_regs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcp_pmp_restore_pm_state,
+						  (void *)(uintptr_t)pm_suspend_target_state),
+			0);
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+
+	dcp->external = true;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+	dcp->coproc_reg = (__force void __iomem *)coproc_regs;
+	kunit_activate_static_stub(test, dcp_external_disconnect,
+				   dcp_pmp_ext_disconnect_stub);
+
+	/* Retained-external disconnect failure must clear external_suspended and idle PMP. */
+	ctx->stub.ext_disconnect_ret = -EBUSY;
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(dcp->dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->stub.ext_disconnect_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->external_suspended));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
+
+	/* ext26 stopped-coprocessor (-EHOSTDOWN) abort must also unwind cleanly. */
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	ctx->stub.ext_disconnect_ret = 0;
+	coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->pmp_req_wq));
+	KUNIT_EXPECT_EQ(test, dcp_platform_suspend(dcp->dev), -EHOSTDOWN);
+	KUNIT_EXPECT_EQ(test, ctx->stub.ext_disconnect_calls, 2U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->external_suspended));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->pmp_req_wq));
+}
+
 static struct kunit_case dcp_pmp_cases[] = {
 	KUNIT_CASE(dcp_poweroff_timeout_keeps_pmp_vote_test),
 	KUNIT_CASE(dcp_poweron_and_pm_assert_fail_test),
 	KUNIT_CASE(dcp_retained_external_disconnect_idles_pmp_test),
 	KUNIT_CASE(dcp_retained_external_stop_idles_pmp_test),
+	KUNIT_CASE(dcp_retained_external_suspend_error_unwinds_test),
 	{}
 };
 

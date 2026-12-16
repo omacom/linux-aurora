@@ -1455,7 +1455,6 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(aes);
 		power-domains = <&DIE_NODE(ps_sio)>;
-		apple,always-on;
 	};
 
 	DIE_NODE(ps_dptx_phy_ps): power-controller@288 {

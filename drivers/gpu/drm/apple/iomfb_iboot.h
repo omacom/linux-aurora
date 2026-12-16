@@ -51,6 +51,11 @@ struct dcp_iboot {
 	/* The DRM device is registered and the session up. */
 	bool ready;
 	bool kms_work_ready;
+	bool dormant;
+	bool s2r_stopped;
+	bool s2r_was_ready;
+	void __iomem *coproc;
+	void __iomem *coproc_psd;
 
 	/* The scanout DART's own device and domain (dcp_iboot_scanout_init()). */
 	struct platform_device *scanout;
@@ -131,6 +136,8 @@ void t8152_typec_unregister(void);
 /* iomfb_iboot.c */
 int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
+int dcp_iboot_suspend(struct apple_dcp *dcp);
+int dcp_iboot_resume(struct apple_dcp *dcp);
 int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
@@ -150,6 +157,8 @@ static inline void t8152_typec_register(struct device *dev) { }
 static inline void t8152_typec_unregister(void) { }
 static inline int dcp_iboot_probe(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void dcp_iboot_remove(struct apple_dcp *dcp) { }
+static inline int dcp_iboot_suspend(struct apple_dcp *dcp) { return 0; }
+static inline int dcp_iboot_resume(struct apple_dcp *dcp) { return 0; }
 static inline void dcp_iboot_av_started(struct dcp_iboot *ib) { }
 #endif
 

@@ -4505,8 +4505,12 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 	if (!soc)
 		return -ENODEV;
 	/* Later generations, and a handed-over preload, cannot enter H14 boot paths. */
-	if (platform)
-		return ane_fw_platform_probe(pdev, platform);
+	if (platform) {
+		ret = ane_fw_platform_probe(pdev, platform);
+		if (!ret)
+			device_enable_async_suspend(&pdev->dev);
+		return ret;
+	}
 
 	mutex_lock(&ane_rtclient_probe_guard_lock);
 	if (ane_rtclient_probe_failed_dirty || ane_rtclient_active) {
@@ -4517,8 +4521,10 @@ static int ane_rtclient_probe(struct platform_device *pdev)
 	}
 
 	ret = ane_rtclient_probe_inner(pdev, &hardware_touched);
-	if (!ret)
+	if (!ret) {
 		ane_rtclient_active = platform_get_drvdata(pdev);
+		device_enable_async_suspend(&pdev->dev);
+	}
 	if (ret) {
 		struct ane_rtclient *ane = platform_get_drvdata(pdev);
 

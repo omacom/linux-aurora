@@ -329,6 +329,7 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	return 0;
 }
 

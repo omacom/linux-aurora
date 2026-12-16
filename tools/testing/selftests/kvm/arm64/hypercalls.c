@@ -9,11 +9,18 @@
  * enabled from the KVM userspace, respectively.
  */
 #include <errno.h>
+#include <sys/auxv.h>
 #include <linux/arm-smccc.h>
+#include <linux/auxvec.h>
+#include <asm/hwcap.h>
 #include <asm/kvm.h>
 #include <kvm_util.h>
 
 #include "processor.h"
+
+#ifndef AT_HWCAP3
+#define AT_HWCAP3 29
+#endif
 
 #define FW_REG_ULIMIT_VAL(max_feat_bit) (GENMASK(max_feat_bit, 0))
 
@@ -172,6 +179,24 @@ static void steal_time_init(struct kvm_vcpu *vcpu)
 			     KVM_ARM_VCPU_PVTIME_IPA, &st_ipa);
 }
 
+static u64 fw_reg_reset_val(const struct kvm_fw_reg_info *reg_info)
+{
+	u64 reset_val = reg_info->reset_val;
+
+	if (reg_info->reg == KVM_REG_ARM_VENDOR_HYP_BMAP_2) {
+		unsigned long hwcap3 = getauxval(AT_HWCAP3);
+
+		if (hwcap3 & HWCAP3_APPLE_APFLG)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_ASPSR);
+		if (hwcap3 & HWCAP3_APPLE_AFP)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AFPCR);
+		if (hwcap3 & HWCAP3_APPLE_AMX)
+			reset_val |= BIT(KVM_REG_ARM_VENDOR_HYP_BIT_AURORA_APPLE_AMX);
+	}
+
+	return reset_val;
+}
+
 static void test_fw_regs_before_vm_start(struct kvm_vcpu *vcpu)
 {
 	u64 val;
@@ -180,15 +205,16 @@ static void test_fw_regs_before_vm_start(struct kvm_vcpu *vcpu)
 
 	for (i = 0; i < ARRAY_SIZE(fw_reg_info); i++) {
 		const struct kvm_fw_reg_info *reg_info = &fw_reg_info[i];
+		u64 reset_val = fw_reg_reset_val(reg_info);
 		u64 set_val;
 
 		/* First 'read' should be the reset value for the reg  */
 		val = vcpu_get_reg(vcpu, reg_info->reg);
-		TEST_ASSERT(val == reg_info->reset_val,
-			"Unexpected reset value for reg: 0x%lx; expected: 0x%lx; read: 0x%lx",
-			reg_info->reg, reg_info->reset_val, val);
+		TEST_ASSERT(val == reset_val,
+			    "Unexpected reset value for reg: 0x%lx; expected: 0x%lx; read: 0x%lx",
+			    reg_info->reg, reset_val, val);
 
-		if (reg_info->reset_val)
+		if (reset_val)
 			set_val = 0;
 		else
 			set_val = FW_REG_ULIMIT_VAL(reg_info->max_feat_bit);

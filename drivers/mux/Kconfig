@@ -55,6 +55,18 @@ config MUX_APPLE_DPXBAR
 	  To compile this driver as a module, chose M here: the module will be
 	  called mux-apple-display-crossbar.
 
+config MUX_APPLE_DPXBAR_KUNIT_TEST
+	bool "KUnit tests for Apple Silicon Display Crossbar" if !KUNIT_ALL_TESTS
+	depends on MUX_APPLE_DPXBAR && KUNIT && PM_SLEEP
+	depends on MUX_APPLE_DPXBAR=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple Silicon display crossbar driver into
+	  the driver. They verify system sleep and hibernation restore behavior
+	  without accessing real hardware.
+
+	  If unsure, say N.
+
 config MUX_GPIO
 	tristate "GPIO-controlled Multiplexer"
 	depends on GPIOLIB || COMPILE_TEST

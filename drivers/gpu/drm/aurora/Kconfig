@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_AURORA
+	tristate "Aurora Silicon AGX GPU driver in Rust (G15G, G15S, G15C, G15D, G16G, G17P, G17G, G17S, G17C, G17D)"
+	depends on RUST
+	depends on DRM=y
+	depends on DRM_ASAHI=n
+	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
+	depends on ARM64_16K_PAGES || !ARM64
+	depends on MMU
+	depends on APPLE_RTKIT
+	depends on APPLE_PMGR_MISC || !APPLE_PMGR_MISC
+	select DRM_GEM_SHMEM_HELPER
+	select RUST_DRM_GEM_SHMEM_HELPER
+	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	help
+	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3
+	  (G15G / t8122), M3 Pro (G15S / t6030), M3 Max (G15C / t6031 and
+	  t6034), M3 Ultra (G15D / t6032, two dies), M4 (G16G / t8132),
+	  A18 Pro (G17P / t8140), M5 (G17G / t8142, J813/J815 & J704), and
+	  the T6050's M5 Pro (G17S), M5 Max (G17C) and M5 Ultra (G17D, two
+	  dies), told apart by the GPU's ID registers.
+
+	  It binds the same Device Tree nodes as DRM_ASAHI, so the two are
+	  exclusive: a kernel builds one or the other, never both.
+
+	  Implements a single data-driven, lock-minimal architecture with
+	  versioned firmware ABI profiles, shared-memory submission rings,
+	  batched VM_BIND with coalesced TLB invalidation, and raw hard-IRQ
+	  fence retirement.
+
+	  If compiled as a module, it will be called drm_aurora.
+
+config DRM_AURORA_KUNIT_TEST
+	bool "KUnit tests for Aurora GPU sleep" if !KUNIT_ALL_TESTS
+	depends on DRM_AURORA && KUNIT=y && APPLE_SOC_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Check GPU domain and mailbox counts without accessing hardware.
+	  Verify that failures in either firmware instance, the PMP request
+	  or the power-domain transition preserve the first negative errno.
+	  The tests run as part of the Aurora driver. If unsure, say N.

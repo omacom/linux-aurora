@@ -61,7 +61,7 @@ struct apple_rtkit {
  int sync_ack_fifo;
  int ioreport_lock, ioreport_state_lock;
  enum apple_rtkit_ioreport_state ioreport_state;
- bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashed, shutting_down;
+ bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashlog_retained, crashed, shutting_down;
  bool oslog_echo;
  u64 oslog_owed;
  /* Read only by the J714s firmware 27 sleep; a failed echo sets it. */

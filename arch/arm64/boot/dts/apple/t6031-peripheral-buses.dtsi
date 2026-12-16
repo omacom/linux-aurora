@@ -6,14 +6,14 @@
 	 * Touch ID (M3 Max ADT /arm-io/spi2/mesa, sensor-id 0x3352): power on
 	 * NUB GPIO 53 (active high), data-ready IRQ on AP GPIO 34 (rising edge),
 	 * native chip select only. iBoot leaves the pads muxed, so there is no
-	 * pinctrl here. Kept disabled until T6031/T6034 SEP enablement lands.
+	 * pinctrl here. Enabled on M3 Max MacBook Pro boards (J514c/J516c/J514m/J516m).
 	 */
 	spi2: spi@391108000 {
 		compatible = "apple,t6031-spi", "apple,t8103-spi";
 		reg = <0x3 0x91108000 0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1313 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clk_200m>;
+		clocks = <&clkref>;
 		power-domains = <&ps_spi2>;
 		#address-cells = <1>;
 		#size-cells = <0>;

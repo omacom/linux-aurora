@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Shared Apple T6041 (M4 Max) GPU reserved-memory regions, AGX node, and OPP
+ * table (J575c, J614c, J616c).
+ */
+
+/ {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gpu_uat_ttbs: uat-ttbs {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_uat_pagetables: uat-pagetables {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_uat_l2_pagetables: uat-l2-pagetables {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_uat_handoff: uat-handoff {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_fw_text: gpu-fw-text {
+			no-map;
+			status = "disabled";
+		};
+
+		gpu_fw_data: gpu-fw-data {
+			no-map;
+			status = "disabled";
+		};
+	};
+
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <0>;
+			opp-microvolt = <125000 125000 125000 125000>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <600000 600000 600000 600000>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <618000000>;
+			opp-microvolt = <665000 665000 660000 660000>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <796000000>;
+			opp-microvolt = <705000 705000 700000 705000>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <924000000>;
+			opp-microvolt = <725000 725000 715000 730000>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <952000000>;
+			opp-microvolt = <770000 770000 770000 780000>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <1056000000>;
+			opp-microvolt = <770000 770000 770000 780000>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <1062000000>;
+			opp-microvolt = <810000 810000 805000 810000>;
+		};
+
+		opp08 {
+			opp-hz = /bits/ 64 <1182000000>;
+			opp-microvolt = <810000 810000 805000 810000>;
+		};
+
+		opp09 {
+			opp-hz = /bits/ 64 <1182000000>;
+			opp-microvolt = <860000 860000 860000 860000>;
+		};
+
+		opp10 {
+			opp-hz = /bits/ 64 <1312000000>;
+			opp-microvolt = <860000 860000 860000 860000>;
+		};
+
+		opp11 {
+			opp-hz = /bits/ 64 <1242000000>;
+			opp-microvolt = <900000 895000 900000 900000>;
+		};
+
+		opp12 {
+			opp-hz = /bits/ 64 <1380000000>;
+			opp-microvolt = <900000 895000 900000 900000>;
+		};
+
+		opp13 {
+			opp-hz = /bits/ 64 <1326000000>;
+			opp-microvolt = <940000 925000 940000 940000>;
+		};
+
+		opp14 {
+			opp-hz = /bits/ 64 <1470000000>;
+			opp-microvolt = <940000 925000 940000 940000>;
+		};
+
+		opp15 {
+			opp-hz = /bits/ 64 <1578000000>;
+			opp-microvolt = <1020000 1020000 1020000 1020000>;
+		};
+	};
+
+	gpu_cs_opp: opp-table-gpucs {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <24000000>;
+			opp-microvolt = <585000>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <585000>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <618000000>;
+			opp-microvolt = <635000>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <796000000>;
+			opp-microvolt = <685000>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <992000000>;
+			opp-microvolt = <720000>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <1188000000>;
+			opp-microvolt = <770000>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <1380000000>;
+			opp-microvolt = <855000>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <1470000000>;
+			opp-microvolt = <885000>;
+		};
+	};
+
+	gpu_afr_opp: opp-table-gpuafr {
+		compatible = "operating-points-v2";
+
+		opp00 {
+			opp-hz = /bits/ 64 <24000000>;
+			opp-microvolt = <585000>;
+		};
+
+		opp01 {
+			opp-hz = /bits/ 64 <338000000>;
+			opp-microvolt = <585000>;
+		};
+
+		opp02 {
+			opp-hz = /bits/ 64 <618000000>;
+			opp-microvolt = <635000>;
+		};
+
+		opp03 {
+			opp-hz = /bits/ 64 <796000000>;
+			opp-microvolt = <685000>;
+		};
+
+		opp04 {
+			opp-hz = /bits/ 64 <992000000>;
+			opp-microvolt = <720000>;
+		};
+
+		opp05 {
+			opp-hz = /bits/ 64 <1188000000>;
+			opp-microvolt = <770000>;
+		};
+
+		opp06 {
+			opp-hz = /bits/ 64 <1380000000>;
+			opp-microvolt = <855000>;
+		};
+
+		opp07 {
+			opp-hz = /bits/ 64 <1470000000>;
+			opp-microvolt = <885000>;
+		};
+	};
+};

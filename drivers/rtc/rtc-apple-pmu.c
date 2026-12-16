@@ -21,12 +21,16 @@
 /* The suspend-to-idle limit, where the alarm is all that wakes the system. */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
 /*
- * Firmware leaves unscheduled comparators near the end of 32-bit time.
- * Cap validation to APPLE_PMU_RTC_MAX_DELAY inside this top window on
- * PMUs with a wider max_delay so probe disarms boot sentinels and
- * set_alarm()/alarm_enable() enforce the exact same reserved range.
+ * Firmware leaves unscheduled comparators near the end of 32-bit time, either
+ * at the top of the 32-bit raw comparator or near 2^32 - 1 day in wall-clock
+ * seconds (early 2106, e.g. 0xfffeae80 = 2^32 - 86400 on Baku/J700). Cap
+ * validation to APPLE_PMU_RTC_MAX_DELAY inside either window on PMUs with a
+ * wider max_delay so probe disarms boot sentinels and set_alarm() and
+ * alarm_enable() enforce the exact same reserved ranges.
  */
 #define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MIN	((s64)U32_MAX - 86400 - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MAX	((s64)U32_MAX + APPLE_PMU_RTC_MAX_DELAY)
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -281,19 +285,37 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 					const s64 *epoch)
 {
 	u64 counter, delta;
-	s64 off = 0, now, alarm_sec;
+	s64 off = 0, now, alarm_sec = 0;
 	u32 max_delay = rtc->hw->max_delay;
+	bool have_off = false;
 	int error;
 
-	if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN &&
-	    max_delay > APPLE_PMU_RTC_MAX_DELAY)
-		max_delay = APPLE_PMU_RTC_MAX_DELAY;
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
 	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
 	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
+	if (delta <= max_delay && delta <= (u32)APPLE_PMU_RTC_MAX_DELAY)
+		return 0;
+	if (max_delay > APPLE_PMU_RTC_MAX_DELAY) {
+		if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN) {
+			max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		} else {
+			if (epoch) {
+				off = *epoch;
+			} else {
+				error = apple_pmu_rtc_offset(rtc, &off);
+				if (error)
+					return error;
+			}
+			have_off = true;
+			alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
+			if (alarm_sec >= APPLE_PMU_RTC_WALL_SENTINEL_MIN &&
+			    alarm_sec <= APPLE_PMU_RTC_WALL_SENTINEL_MAX)
+				max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		}
+	}
 	if (delta <= max_delay)
 		return 0;
 	/*
@@ -304,15 +326,17 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	 */
 	if (rtc->hw->offset_in_seconds || delta > (u64)max_delay + 1)
 		return -ERANGE;
-	if (epoch) {
-		off = *epoch;
-	} else {
-		error = apple_pmu_rtc_offset(rtc, &off);
-		if (error)
-			return error;
+	if (!have_off) {
+		if (epoch) {
+			off = *epoch;
+		} else {
+			error = apple_pmu_rtc_offset(rtc, &off);
+			if (error)
+				return error;
+		}
+		alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
 	}
 	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
-	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
 	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;

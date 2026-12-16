@@ -941,8 +941,10 @@ static int rfkill_resume(struct device *dev)
 		return 0;
 
 	if (!rfkill->persistent) {
+		mutex_lock(&rfkill_global_mutex);
 		cur = !!(rfkill->state & RFKILL_BLOCK_SW);
 		rfkill_set_block(rfkill, cur);
+		mutex_unlock(&rfkill_global_mutex);
 	}
 
 	if (rfkill->ops->poll && !rfkill->polling_paused)
@@ -1030,6 +1032,7 @@ struct rfkill * __must_check rfkill_alloc(const char *name,
 	dev->class = &rfkill_class;
 	dev->parent = parent;
 	device_initialize(dev);
+	device_enable_async_suspend(dev);
 
 	return rfkill;
 }

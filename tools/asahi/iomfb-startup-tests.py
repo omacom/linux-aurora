@@ -36,6 +36,7 @@ static int alloc_calls, iomfb_calls, fail_ep, dma_allocs, cleans;
 static bool alloc_advertised;
 static bool apple_rtkit_has_endpoint(void *r, int ep) {return ep!=REMOTE_ALLOC_ENDPOINT || alloc_advertised;}
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 static bool iomfb_uses_queue(struct apple_dcp *d) {return false;}
 static bool dcp_is_ext26(struct apple_dcp *d) {return d->ext;}
 static void mutex_lock(int *p) {}

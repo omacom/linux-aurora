@@ -25,7 +25,7 @@ pub(crate) mod availability;
 mod buffer;
 mod calibration;
 mod channel;
-mod command;
+pub(crate) mod command;
 pub(crate) use command::Attachments;
 // M5 render encodings, reached only once the M5 render runtime is wired.
 #[allow(dead_code)]
@@ -42,7 +42,7 @@ mod trace;
 pub(crate) use dependency::inherited_error;
 mod capacity;
 mod event;
-mod feed;
+pub(crate) mod feed;
 mod fence;
 mod freelist;
 pub(crate) mod fw;
@@ -301,6 +301,12 @@ pub(crate) struct Config {
     pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
+    /// Per-SoC host CPU feed and completion-receive policy.
+    pub(crate) feed_policy: &'static feed::Policy,
+    /// Allow non-M5 render pairs to publish firmware source snapshots and resolve cross-queue
+    /// firmware render barriers when queues share a UAT execution context
+    /// (`execution_share_id != 0`).
+    pub(crate) firmware_render_barriers: bool,
     /// Layouts of the command buffers that follow the GPU's core layout.
     pub(crate) core_layout: CoreLayout,
 }
@@ -1188,10 +1194,11 @@ impl Firmware {
     ) -> Result {
         // The performance-controller demand follows the requested effort; the firmware is
         // given, and the state records, the published value (InitData::submission_effort).
+        let bound = state.bound() || (shared.feed.waited_counts_as_bound() && state.waited());
         let published = init.submission_effort(
             effort,
             state.waited(),
-            state.bound(),
+            bound,
             state.compute_waited(),
         );
         port.set_effort_full(effort == power::FULL_EFFORT);
@@ -1306,10 +1313,12 @@ impl Firmware {
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let bound = self.effort.bound()
+            || (self.primary.state.shared.feed.waited_counts_as_bound() && self.effort.waited());
         let hold_ms = power::effective_idle_hold_ms(
             configured_ms,
             self.init.uses_base_for_light_work() && !user_overridden,
-            self.effort.bound(),
+            bound,
             self.effort.compute_waited(),
         );
         for _ in 0..2 {
@@ -1445,6 +1454,7 @@ extern "C" {
         ctx: *mut core::ffi::c_void,
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_flush(rt: *mut core::ffi::c_void);
     fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
 }
@@ -1478,6 +1488,7 @@ struct Shared {
     /// Shutdown removes this owning backedge after joining device work.
     #[pin]
     drm: Mutex<Option<AsahiDevRef>>,
+    firmware_render_barriers: bool,
     clusters: u32,
     active_cores: u32,
     variant: &'static fw::Variant,
@@ -1585,9 +1596,9 @@ struct Shared {
     /// waits for another, and finished after the device mutex is released.
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
-    /// Restrict each scheduler's ordered submit queue to the creating CPU's cluster, beside the
-    /// event work. Single-die M5 parts leave schedulers unrestricted so queues created on one
-    /// thread do not contend on a single cluster under multi-queue load.
+    /// Restrict each scheduler's submit queue to the highest-capacity CPUs (`asahi_max_capacity_cpus`)
+    /// on heterogeneous topologies so run and free work stays off efficiency cores. Single-die M5
+    /// parts leave legacy drm_sched submit queues unrestricted.
     pin_scheduler_cluster: bool,
     /// The CPU of the last publication, `u32::MAX` before the first.
     submitter: AtomicU32,
@@ -2006,6 +2017,21 @@ impl Shared {
         };
     }
 
+    pub(super) fn flush_rt_events(&self) {
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `PinnedDrop for Shared` runs; `flush`
+            // serializes against `stop` under its mutex while `rt->worker` is live.
+            unsafe { asahi_g17_rt_events_flush(rt) };
+        }
+    }
+
+    fn flush_event_workers(&self) {
+        // SAFETY: An initialized, pinned work field of this Shared.
+        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.work)) };
+        self.flush_rt_events();
+    }
+
     fn stop_rt_events(&self) {
         let rt = self.rt_events.load(Ordering::Acquire);
         if !rt.is_null() {
@@ -2381,6 +2407,8 @@ impl Gpu {
             buffer::compact::select_window(board);
             thermal::select_board(board);
             pairs::select_board(board);
+        } else if variant.multi_pair_render && id.num_clusters >= 4 {
+            pairs::select_clusters(id.num_clusters);
         }
 
         let geometry = mmu::UatGeometry {
@@ -2411,11 +2439,7 @@ impl Gpu {
         // Firmware command timestamps count the system time base at its own 24 MHz, not at
         // the CPU counter's rate (CNTFRQ_EL0 is 1 GHz on T6040 and T8140).
         let feed = feed::Feed::new(
-            if m5 {
-                &feed::Policy::M5
-            } else {
-                &feed::Policy::DEFAULT
-            },
+            cfg.feed_policy,
             crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ,
         )?;
         let alternate = cfg.core_layout.cores.is_some_and(|(clusters, cores)| {
@@ -2462,6 +2486,7 @@ impl Gpu {
             pin_init!(Shared {
                 drm <- new_mutex!(Some(dev.into()), "g17::Shared::drm"),
                 dev: dev.as_ref().as_ref().into(),
+                firmware_render_barriers: cfg.firmware_render_barriers,
                 clusters: id.num_clusters,
                 active_cores,
                 variant,
@@ -2575,15 +2600,12 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared, &mut probe)?;
-        *gpu.shared.boot_memory.lock() = probe.dismiss();
-        gpu.shared
-            .port
-            .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
-        *gpu.shared.state.lock() = Some(firmware);
-        if m5 && submits {
+        if submits {
             let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
             // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
+            // `gpu` is already constructed, so `Gpu::drop()` -> `shutdown()` stops the worker
+            // and drops `raw` even if `Self::boot()` fails, while installing it before
+            // `Self::boot()` prevents early RTKit events from racing `self.work` against it.
             let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
             if rt.is_null() {
                 // SAFETY: Creation failed so nobody owns `raw`.
@@ -2592,14 +2614,24 @@ impl Gpu {
                 gpu.shared.rt_events.store(rt, Ordering::Release);
             }
         }
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared, &mut probe)?;
+        *gpu.shared.boot_memory.lock() = probe.dismiss();
+        gpu.shared
+            .port
+            .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
+        *gpu.shared.state.lock() = Some(firmware);
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
     }
 
     /// Returns the variant of the loaded firmware build and the configuration it runs with, if
-    /// it has its own. An identified SoC refuses a build it does not know, before anything is
-    /// written to the GPU.
+    /// it has its own.
+    ///
+    /// Exact SHA-256 matches are always preferred. If no pinned digest matches, falls back only
+    /// within the reported macOS `major.minor` (and matching core layout) when every pinned build
+    /// in that scope uses the same `variant`, logging a warning with the measured identity.
+    /// Refuses cross-minor, ambiguous-variant, and unversioned images before writing to the GPU.
     ///
     /// Builds can admit the same image with configurations measured on different core layouts.
     /// The first identified build whose configuration admits `cores` (clusters and enabled
@@ -2619,16 +2651,15 @@ impl Gpu {
         };
         let version = Self::os_firmware_version(dev);
         // iBoot strings can be shared by OS releases. Prefer the reported release's
-        // candidate, but admit only an exact loaded image, regardless of that hint.
+        // candidate first so exact matches resolve quickly; only fall back to version
+        // matching after every pinned digest has been checked.
         let preferred = builds
             .iter()
             .filter(|build| Some(build.os_version) == version);
         let others = builds
             .iter()
             .filter(|build| Some(build.os_version) != version);
-        // Measure the loaded TEXT once and try each build against it. A build that is not this
-        // image is not an error while another one may be: only when none is, say what was
-        // measured and what is supported.
+        // Measure the loaded TEXT once and try each build against it.
         let mut measured = match (Self::fw_text_described(dev), unmeasured) {
             // An older loader: no fw-text region at all, at the one release that ran without it.
             // Such loaders write no GPU node version on T8140; /chosen names the boot's release.
@@ -2644,18 +2675,20 @@ impl Gpu {
             }
             _ => Self::measure_text(dev)?,
         };
+        let admits = |build: &fw::variant::Build| {
+            build.config.is_none_or(|config| {
+                config
+                    .core_layout
+                    .cores
+                    .is_none_or(|measured| measured == cores)
+            })
+        };
         let mut identified = None;
         for build in Iterator::chain(preferred, others) {
             let Some(image) = measured.find(build.images) else {
                 continue;
             };
-            let admits = build.config.is_none_or(|config| {
-                config
-                    .core_layout
-                    .cores
-                    .is_none_or(|measured| measured == cores)
-            });
-            if admits {
+            if admits(build) {
                 identified = Some((build, image));
                 break;
             }
@@ -2666,11 +2699,45 @@ impl Gpu {
             dev_info!(dev.as_ref(), "GPU firmware: {}\n", build.name);
             return Ok((build.variant, build.config));
         }
-        dev_err!(
-            dev.as_ref(),
-            "unsupported GPU firmware build: {}\n",
-            measured.identity(builds.iter().flat_map(|build| build.images))
-        );
+        let identity = measured.identity(builds.iter().flat_map(|build| build.images));
+        let reported = version.or_else(Self::chosen_os_version);
+        if let Some(reported) = reported {
+            let mut same_minor = builds.iter().filter(|build| {
+                build.os_version[0] == reported[0]
+                    && build.os_version[1] == reported[1]
+                    && admits(build)
+            });
+            if let Some(first) = same_minor.next() {
+                let mut best = first;
+                let mut uniform_variant = true;
+                for build in same_minor {
+                    if !core::ptr::eq(build.variant, first.variant) {
+                        uniform_variant = false;
+                        break;
+                    }
+                    let b_le = build.os_version <= reported;
+                    let c_le = best.os_version <= reported;
+                    if (b_le != c_le && b_le)
+                        || (b_le == c_le && build.os_version > best.os_version)
+                    {
+                        best = build;
+                    }
+                }
+                if uniform_variant {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "GPU firmware build {} not pinned; falling back to {} (macOS {}.{}.{})\n",
+                        identity,
+                        best.name,
+                        reported[0],
+                        reported[1],
+                        reported[2]
+                    );
+                    return Ok((best.variant, best.config));
+                }
+            }
+        }
+        dev_err!(dev.as_ref(), "unsupported GPU firmware build: {}\n", identity);
         // Builds that differ only in their core layout share an image: list each image once.
         // Compare by name and digest; the address of a `const`-promoted entry is not unique.
         let images = || builds.iter().flat_map(|build| build.images);
@@ -2685,7 +2752,7 @@ impl Gpu {
         dev_err!(
             dev.as_ref(),
             "Unsupported GPU firmware image (reported macOS version {:?})\n",
-            version
+            reported
         );
         Err(ENODEV)
     }
@@ -3402,7 +3469,9 @@ impl gpu::Gpu for Gpu {
 
     fn get_params(&self, params: &mut uapi::drm_asahi_params_global) -> Result {
         params.features |=
-            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES)
+                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES)
+                | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
@@ -3429,6 +3498,9 @@ impl gpu::Gpu for Gpu {
         // The M5 command set reports it with M5_FEATURES.
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        }
+        if !variant.m5_commands && variant.whole_attachment_renders {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
         }
         if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
             params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;

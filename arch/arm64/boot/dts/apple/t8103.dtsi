@@ -22,6 +22,7 @@
 
 	aliases {
 		gpu = &gpu;
+		pmp = &pmp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		/* m1n1 copies this machine's Thunderbolt calibration onto the
@@ -1155,8 +1156,11 @@
 			      <0x2 0x3d0d9300 0x0 0x100>;
 			reg-names = "ps", "ps-aon", "clk-mux", "wake",
 				    "cpu-start", "wdt", "spmi";
-			/* NUB.SPMI0Sw3IRQ: the PMU RTC's alarm */
-			apple,wake-enable = <54>;
+			/*
+			 * NUB.SPMI0Sw3IRQ (PMU RTC alarm), SMC.OutboxNotEmpty (SMC
+			 * enet/wifibt/port/lid relays), and ATC0/1.USBWakeup.
+			 */
+			apple,wake-enable = <54 81 133 134>;
 			apple,display-coprocessors = <&dcp>;
 			apple,pinctrl = <&pinctrl_ap>;
 			status = "disabled";
@@ -1362,6 +1366,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 338 IRQ_TYPE_LEVEL_HIGH>;
+			apple,wd1-hibernation-backstop;
 		};
 
 		smc: smc@23e400000 {
@@ -2243,8 +2248,9 @@
 			      <0x6 0x80000000 0x0 0x100000>,
 			      <0x6 0x81000000 0x0 0x4000>,
 			      <0x6 0x82000000 0x0 0x4000>,
-			      <0x6 0x83000000 0x0 0x4000>;
-			reg-names = "config", "rc", "port0", "port1", "port2";
+			      <0x6 0x83000000 0x0 0x4000>,
+			      <0x6 0x8c000000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "port1", "port2", "axi2af";
 
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 695 IRQ_TYPE_LEVEL_HIGH>,

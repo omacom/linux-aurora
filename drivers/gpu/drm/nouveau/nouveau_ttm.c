@@ -23,11 +23,15 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/cc_platform.h>
 #include <linux/cgroup_dmem.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu-dma.h>
 #include <linux/limits.h>
 
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/drm_cache.h>
+#include <drm/drm_managed.h>
 
 #include "nouveau_drv.h"
 #include "nouveau_gem.h"
@@ -193,8 +197,12 @@ nouveau_ttm_init_vram(struct nouveau_drm *drm)
 						      &(struct dmem_cgroup_init){
 							      .size = drm->gem.vram_available
 						      });
-		if (IS_ERR(man->cg))
-			return PTR_ERR(man->cg);
+		if (IS_ERR(man->cg)) {
+			int ret = PTR_ERR(man->cg);
+
+			kfree(man);
+			return ret;
+		}
 
 		ttm_resource_manager_init(man, &drm->ttm.bdev,
 					  drm->gem.vram_available >> PAGE_SHIFT);
@@ -266,6 +274,39 @@ nouveau_ttm_fini_gtt(struct nouveau_drm *drm)
 	}
 }
 
+static void
+nouveau_ttm_release(struct drm_device *dev, void *data)
+{
+	struct nouveau_drm *drm = data;
+
+	/* The last GEM put can queue a delayed TTM delete. Its resource
+	 * still belongs to the VRAM or GART manager until that work ends.
+	 */
+	drain_workqueue(drm->ttm.bdev.wq);
+	nouveau_ttm_fini_vram(drm);
+	nouveau_ttm_fini_gtt(drm);
+	ttm_device_fini(&drm->ttm.bdev);
+	mutex_destroy(&drm->ttm.io_reserve_mutex);
+}
+
+static unsigned int
+nouveau_ttm_pool_flags(struct device *dev, int dma_bits)
+{
+	unsigned int flags = dma_bits <= 32 ? TTM_ALLOCATION_POOL_USE_DMA32 : 0;
+
+	/*
+	 * DMA-IOMMU maps whole TTM pages without bouncing. Use streaming
+	 * mappings so removal can unmap them before the domain goes away.
+	 * Even idle coherent pages would need that domain at final release.
+	 * Keep the coherent allocator for guests that need decrypted pages.
+	 */
+	if (drm_need_swiotlb(dma_bits) &&
+	    (!use_dma_iommu(dev) || cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT)))
+		flags |= TTM_ALLOCATION_POOL_USE_DMA_ALLOC;
+
+	return flags;
+}
+
 int
 nouveau_ttm_init(struct nouveau_drm *drm)
 {
@@ -307,13 +348,15 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 		drm->agp.cma = pci->agp.cma;
 	}
 
-	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, drm->dev->dev,
-				  dev->anon_inode->i_mapping,
-				  dev->vma_offset_manager,
-				  (drm_need_swiotlb(drm->client.mmu.dmabits) ?
-				   TTM_ALLOCATION_POOL_USE_DMA_ALLOC : 0) |
-				  (drm->client.mmu.dmabits <= 32 ?
-				   TTM_ALLOCATION_POOL_USE_DMA32 : 0));
+	ret = drmm_mutex_init(dev, &drm->ttm.import_mutex);
+	if (ret)
+		return ret;
+	INIT_LIST_HEAD(&drm->ttm.imports);
+	INIT_LIST_HEAD(&drm->ttm.sgdma);
+
+	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, dev->dev,
+			      dev->anon_inode->i_mapping, dev->vma_offset_manager,
+			      nouveau_ttm_pool_flags(dev->dev, mmu->dmabits));
 	if (ret) {
 		NV_ERROR(drm, "error initialising bo driver, %d\n", ret);
 		return ret;
@@ -328,7 +371,7 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	ret = nouveau_ttm_init_vram(drm);
 	if (ret) {
 		NV_ERROR(drm, "VRAM mm init failed, %d\n", ret);
-		return ret;
+		goto fail_vram;
 	}
 
 	drm->ttm.mtrr = arch_phys_wc_add(device->func->resource_addr(device, NVKM_BAR1_FB),
@@ -344,15 +387,31 @@ nouveau_ttm_init(struct nouveau_drm *drm)
 	ret = nouveau_ttm_init_gtt(drm);
 	if (ret) {
 		NV_ERROR(drm, "GART mm init failed, %d\n", ret);
-		return ret;
+		goto fail_gtt;
 	}
 
 	mutex_init(&drm->ttm.io_reserve_mutex);
 	INIT_LIST_HEAD(&drm->ttm.io_reserve_lru);
 
+	ret = drmm_add_action(dev, nouveau_ttm_release, drm);
+	if (ret) {
+		mutex_destroy(&drm->ttm.io_reserve_mutex);
+		nouveau_ttm_fini_gtt(drm);
+		goto fail_gtt;
+	}
+
 	NV_INFO(drm, "VRAM: %d MiB\n", (u32)(drm->gem.vram_available >> 20));
 	NV_INFO(drm, "GART: %d MiB\n", (u32)(drm->gem.gart_available >> 20));
 	return 0;
+
+fail_gtt:
+	arch_phys_wc_del(drm->ttm.mtrr);
+	nouveau_ttm_fini_vram(drm);
+fail_vram:
+	arch_io_free_memtype_wc(device->func->resource_addr(device, NVKM_BAR1_FB),
+				device->func->resource_size(device, NVKM_BAR1_FB));
+	ttm_device_fini(&drm->ttm.bdev);
+	return ret;
 }
 
 void
@@ -360,14 +419,20 @@ nouveau_ttm_fini(struct nouveau_drm *drm)
 {
 	struct nvkm_device *device = nvxx_device(drm);
 
-	nouveau_ttm_fini_vram(drm);
-	nouveau_ttm_fini_gtt(drm);
-
-	ttm_device_fini(&drm->ttm.bdev);
+	/* Drop DMA mappings while the parent is still usable. NVKM destroys
+	 * remaining memory objects with their MMU. Serialize the handoff with
+	 * both memory and BAR release, including asynchronous TTM deletes.
+	 */
+	nouveau_prime_unmap_all(drm);
+	mutex_lock(&drm->ttm.io_reserve_mutex);
+	mutex_lock(&drm->client_mutex);
+	nouveau_sgdma_unmap_all(drm);
+	drm->ttm.detached = true;
+	mutex_unlock(&drm->client_mutex);
+	mutex_unlock(&drm->ttm.io_reserve_mutex);
 
 	arch_phys_wc_del(drm->ttm.mtrr);
 	drm->ttm.mtrr = 0;
 	arch_io_free_memtype_wc(device->func->resource_addr(device, NVKM_BAR1_FB),
 				device->func->resource_size(device, NVKM_BAR1_FB));
-
 }

@@ -167,6 +167,17 @@ static bool pm_dark_wake(void)
 	return dark_wake;
 }
 
+enum apple_sleep_radio_wake {
+	APPLE_SLEEP_RADIO_WAKE_WIFI,
+	APPLE_SLEEP_RADIO_WAKE_BT,
+};
+
+static void apple_sleep_radio_wake_set(enum apple_sleep_radio_wake radio, bool armed)
+{
+	(void)radio;
+	(void)armed;
+}
+
 static int brcmf_pcie_reprobe(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);

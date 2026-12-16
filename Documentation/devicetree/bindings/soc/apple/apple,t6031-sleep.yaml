@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,t6031-sleep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T6031 system sleep controller
+
+maintainers:
+  - Asahi Linux <asahi@lists.linux.dev>
+
+description:
+  The sleep controller coordinates the system sleep timer, shared CPU
+  start and stop requests, per-cluster power gates, PMGR/CPM/AMCC/DCS
+  sleep sequences, and wake sources on Apple T6031 (M3 Max) SoCs.
+
+properties:
+  compatible:
+    const: apple,t6031-sleep
+
+  reg:
+    minItems: 3
+    maxItems: 41
+    items:
+      - description: System sleep timer request
+      - description: CPU stop, start and three cluster enable words
+      - description: Cluster power gates
+      - description: Cluster state control block
+      - description: Watchdog timer block
+      - description: Primary NUB SPMI controller
+      - description: Auxiliary NUB SPMI A0 controller
+      - description: Secondary NUB SPMI1 controller
+      - description: PMP PTD report and control block
+      - description: AP wake-enable and status block
+      - description: Main East/IO PMGR power-state bank
+      - description: Secondary SoC/CPU PMGR power-state bank
+      - description: Always-on PMGR mini power-state bank
+      - description: Graphics PMGR power-state and perf bank
+      - description: PMGR clock mux control block
+      - description: PMGR bank-48 HW-DPE control block
+      - description: PMGR perf-ring control block
+      - description: PMGR dual-bank gate sweep bank 0
+      - description: PMGR dual-bank gate sweep bank 1
+      - description: PMGR R3 residency perf control block
+      - description: PMGR East residency perf control block
+      - description: PMGR main residency perf control block
+      - description: E-cluster CPM register block
+      - description: P0-cluster CPM register block
+      - description: P1-cluster CPM register block
+      - description: PMP ASC mailbox register block
+      - description: GP PCIe port 0 interrupt block
+      - description: GP PCIe port 1 interrupt block
+      - description: AMCC0 planes, multicast and DCS channels 0..3
+      - description: AMCC1 planes, multicast and DCS channels 0..3
+      - description: AMCC2 planes, multicast and DCS channels 0..3
+      - description: AMCC3 planes, multicast and DCS channels 0..3
+      - description: AMCC4 planes, multicast and DCS channels 0..3
+      - description: AMCC5 planes, multicast and DCS channels 0..3
+      - description: AMCC6 planes, multicast and DCS channels 0..3
+      - description: AMCC7 planes, multicast and DCS channels 0..3
+      - description: PMGR SoC and DCS performance-state control block
+      - description: Always-on miscellaneous deadline register block
+      - description: Always-on clock gate table block
+      - description: PMGR auxiliary sleep mask block
+      - description: PCIe-GE AXI bridge register block
+
+  reg-names:
+    minItems: 3
+    maxItems: 41
+    items:
+      - const: commit
+      - const: cpu-start
+      - const: pwrgate
+      - const: cluster
+      - const: wdt
+      - const: spmi
+      - const: spmi-a0
+      - const: spmi1
+      - const: ptd
+      - const: wake
+      - const: ps0
+      - const: ps1
+      - const: ps-aon
+      - const: ps-gpu
+      - const: clk-mux
+      - const: pmgr-b48
+      - const: pmgr-ring
+      - const: pmgr-sw0
+      - const: pmgr-sw1
+      - const: pmgr-r3-perf
+      - const: pmgr-east
+      - const: pmgr-perf
+      - const: cpm-e
+      - const: cpm-p0
+      - const: cpm-p1
+      - const: pmp-mbox
+      - const: pcie-intr0
+      - const: pcie-intr1
+      - const: amcc0
+      - const: amcc1
+      - const: amcc2
+      - const: amcc3
+      - const: amcc4
+      - const: amcc5
+      - const: amcc6
+      - const: amcc7
+      - const: perf-soc
+      - const: aon-misc
+      - const: aon-gate0
+      - const: pmgr-aux
+      - const: ge-axi
+
+  apple,pmgrs:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 3
+    maxItems: 3
+    items:
+      maxItems: 1
+    description: Main, secondary and always-on power managers, in that order.
+
+  apple,display-coprocessors:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 5
+    items:
+      maxItems: 1
+    description: Internal and active external display coprocessor nodes.
+
+  apple,display-darts:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 5
+    items:
+      maxItems: 1
+    description: Display coprocessor DART IOMMU nodes.
+
+  apple,pcie-host:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: General-purpose PCIe host restored by the OS after sleep.
+
+  apple,pcie-darts:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 4
+    items:
+      maxItems: 1
+    description: General-purpose PCIe DART IOMMU nodes owned by the host.
+
+  apple,pinctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: AP GPIO controller saved and restored across sleep.
+
+  apple,pinctrl-skip-pins:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: AP GPIO pin indices left untouched during sleep save/restore.
+
+  apple,sep-dart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SEP DART IOMMU node masked before enclave sleep.
+
+  apple,mtp-dart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: MTP DART IOMMU node masked after SMC commit notice.
+
+  apple,i2c6:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: I2C6 controller saved and restored across sleep.
+
+  apple,dvfms:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 3
+    maxItems: 3
+    items:
+      maxItems: 1
+    description: E, P0 and P1 CPU cluster DVFM controller nodes.
+
+  apple,spmi-extra:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 8
+    items:
+      maxItems: 1
+    description: Additional NUB and AOP SPMI controllers quiesced across sleep.
+
+  apple,aop-pinctrl:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: AOP GPIO controller quiesced across sleep.
+
+  apple,pmp-dart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: PMP DART IOMMU node quiesced across sleep.
+
+  apple,sio-dart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SIO DART IOMMU node saved and restored across sleep.
+
+  apple,aop-dart:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: AOP DART IOMMU node saved and restored across sleep.
+
+  apple,sio-mbox:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SIO ASC mailbox node masked across sleep.
+
+  apple,sio:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: SIO coprocessor node stopped across sleep.
+
+  apple,debug-port:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: USB-C PD controller carrying the VDM debug link.
+
+  apple,wake-enable:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: AP wake source IDs permitted to wake the SoC from sleep.
+
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC sleep path.
+
+  apple,smc-sleep-policy:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 6
+    maxItems: 6
+    description: SMC pmVC value and sleep-handshake microsecond spacings.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - apple,pmgrs
+
+additionalProperties: false

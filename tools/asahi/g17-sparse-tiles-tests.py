@@ -45,6 +45,8 @@ type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
 
 mod uapi {
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES: u32 = 1 << 4;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES: u32 = 1 << 5;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: u32 = 1 << 6;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS: u32 = 1 << 7;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS: u32 = 1 << 8;
@@ -158,6 +160,7 @@ struct Variant {
     fragment_busy: bool,
     few_primitives: bool,
     render_stage_prefixes: bool,
+    whole_attachment_renders: bool,
     max_tile_buffer: u64,
     render_ray_query: bool,
     ray_traversal: bool,
@@ -217,6 +220,7 @@ fn mock_gpu(chip_id: u32, m5_commands: bool) -> Gpu {
                 fragment_busy: false,
                 few_primitives: true,
                 render_stage_prefixes: true,
+                whole_attachment_renders: chip_id == 0x6041 && !m5_commands,
                 max_tile_buffer: command::TILE_BUFFER_48K,
                 render_ray_query: !m5_commands,
                 ray_traversal: true,

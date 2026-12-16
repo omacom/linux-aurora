@@ -20,6 +20,7 @@
 #include <linux/workqueue.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <sound/core.h>
 #include <sound/pcm.h>
 
 static DEFINE_MUTEX(aop_capture_owner_lock);
@@ -96,10 +97,14 @@ static DEVICE_ATTR_RO(capture_active);
 static void aop_capture_activity_drop(void *data)
 {
 	struct aop_capture_activity *slot = data;
+	struct device *pcm;
 
-	guard(mutex)(&aop_capture_owner_lock);
-	of_node_put(slot->display);
-	*slot = (struct aop_capture_activity){};
+	scoped_guard(mutex, &aop_capture_owner_lock) {
+		of_node_put(slot->display);
+		pcm = slot->pcm;
+		*slot = (struct aop_capture_activity){};
+	}
+	put_device(pcm);
 }
 
 /* Record an admission or a release and wake pollers of what changed. */
@@ -149,6 +154,8 @@ struct aop_capture_gate_slot {
 	struct work_struct revoke;
 	/* The admission in h was revoked; cleared when it ends. */
 	bool revoked;
+	/* Unbind teardown started; refuse new acquisitions while draining revoke work. */
+	bool closing;
 };
 
 #define AOP_CAPTURE_GATE_SLOTS 2
@@ -256,6 +263,8 @@ static int aop_capture_gate(struct device *mic, const char *prop,
 			WRITE_ONCE(slot->revoked, false);
 			break;
 		}
+		if (slot->closing)
+			return -ENODEV;
 		if (slot->h)
 			return -EBUSY;
 		np = of_parse_phandle(mic->of_node, prop, 0);
@@ -285,13 +294,56 @@ static void aop_capture_gate_pcm(struct device *mic, const char *prop, struct sn
 		WRITE_ONCE(slot->pcm, pcm);
 }
 
+static void aop_capture_gate_detach_pcm(struct aop_capture_gate_slot *slot)
+{
+	bool had_pcm;
+
+	scoped_guard(mutex, &aop_capture_gate_lock) {
+		had_pcm = slot->mic && slot->pcm;
+		if (had_pcm)
+			WRITE_ONCE(slot->pcm, NULL);
+	}
+	if (had_pcm)
+		cancel_work_sync(&slot->revoke);
+}
+
+static int aop_capture_gate_pcm_disconnect(struct snd_device *device)
+{
+	aop_capture_gate_detach_pcm(device->device_data);
+	return 0;
+}
+
+static int aop_capture_gate_pcm_free(struct snd_device *device)
+{
+	aop_capture_gate_detach_pcm(device->device_data);
+	return 0;
+}
+
+static const struct snd_device_ops aop_capture_gate_dev_ops = {
+	.dev_disconnect = aop_capture_gate_pcm_disconnect,
+	.dev_free = aop_capture_gate_pcm_free,
+};
+
 static void aop_capture_gate_drop(void *data)
 {
 	struct aop_capture_gate_slot *slot = data;
 
+	/*
+	 * Release the handle and block new acquisitions before cancelling the
+	 * revoke work: once capture_privacy_release() removes @slot->h under
+	 * panel->ctl, no further revoke or cover_changed callback can reach
+	 * @slot. Cancel outside aop_capture_gate_lock so revoke work taking
+	 * pcm->open_mutex cannot deadlock with PCM open/close.
+	 */
+	scoped_guard(mutex, &aop_capture_gate_lock) {
+		slot->closing = true;
+		WRITE_ONCE(slot->pcm, NULL);
+		capture_privacy_release(slot->h);
+		slot->h = NULL;
+		WRITE_ONCE(slot->revoked, false);
+	}
 	cancel_work_sync(&slot->revoke);
 	guard(mutex)(&aop_capture_gate_lock);
-	capture_privacy_release(slot->h);
 	*slot = (struct aop_capture_gate_slot){};
 }
 
@@ -356,6 +408,12 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 			ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
 			if (ret)
 				return ret;
+			if (pcm->card) {
+				ret = snd_device_new(pcm->card, SNDRV_DEV_LOWLEVEL, gate,
+						     &aop_capture_gate_dev_ops);
+				if (ret)
+					return ret;
+			}
 		}
 	}
 	kdev = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].dev;
@@ -380,7 +438,7 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 	*slot = (struct aop_capture_activity){
 		.mic = dev,
 		.prop = prop,
-		.pcm = kdev,
+		.pcm = get_device(kdev),
 		.no_indicator_route = no_indicator_route,
 		/* Put when the slot is dropped. */
 		.display = no_indicator_route ? NULL : of_parse_phandle(dev->of_node, prop, 0),

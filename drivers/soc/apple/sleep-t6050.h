@@ -861,18 +861,24 @@ static struct device_node *sleep_region_pmgr_node(struct device_node *pd)
 
 	if (of_property_read_u32(pd, "#power-domain-cells", &cells) || cells)
 		return ERR_PTR(-EINVAL);
-	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate"))
+	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate") ||
+	    of_device_is_compatible(pd, "apple,t6031-pmgr-pwrstate"))
 		return of_node_get(pd);
-	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry"))
+	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry") &&
+	    !of_device_is_compatible(pd, "apple,t6031-pmp-v2-report-entry"))
 		return ERR_PTR(-EINVAL);
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") ||
+	if (!parent ||
+	    (!of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") &&
+	     !of_device_is_compatible(parent, "apple,t6031-pmp-v2-report")) ||
 	    of_count_phandle_with_args(pd, "power-domains", "#power-domain-cells") != 1)
 		return ERR_PTR(-EINVAL);
 	ret = of_parse_phandle_with_args(pd, "power-domains", "#power-domain-cells", 0, &args);
 	if (ret)
 		return ERR_PTR(ret);
-	if (args.args_count || !of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") ||
+	if (args.args_count ||
+	    (!of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") &&
+	     !of_device_is_compatible(args.np, "apple,t6031-pmgr-pwrstate")) ||
 	    of_property_read_u32(args.np, "#power-domain-cells", &cells) || cells) {
 		of_node_put(args.np);
 		return ERR_PTR(-EINVAL);
@@ -3796,11 +3802,11 @@ static void t6050_wake_source_report(struct apple_sleep *s)
 			dev_info(s->dev, "wake status set: GFX %u\n", b);
 }
 
-/* Only the SMC's lines are latched: its own wake, whatever else was armed. */
-static bool t6050_smc_woke_alone(struct apple_sleep *s)
+/* Only the SMC's lines (and MTP dock IRQ when allowed) are latched. */
+static bool t6050_smc_woke_alone(struct apple_sleep *s, bool allow_mtp_dock)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u32 smc[T6050_WAKE_WORDS] = {};
+	u32 allowed[T6050_WAKE_WORDS] = {};
 	unsigned int i;
 	bool any = false;
 
@@ -3808,13 +3814,15 @@ static bool t6050_smc_woke_alone(struct apple_sleep *s)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(t6050_wake_names); i++) {
 		u32 id = t6050_wake_names[i].id;
+		bool ok = strstarts(t6050_wake_names[i].name, "SMC.") ||
+			  (allow_mtp_dock &&
+			   !strcmp(t6050_wake_names[i].name, "MTP.DOCK.CHANNELS.AP0.IRQ"));
 
-		if (strstarts(t6050_wake_names[i].name, "SMC.") &&
-		    id / 32 < T6050_WAKE_WORDS)
-			smc[id / 32] |= BIT(id % 32);
+		if (ok && id / 32 < T6050_WAKE_WORDS)
+			allowed[id / 32] |= BIT(id % 32);
 	}
 	for (i = 0; i < T6050_WAKE_WORDS; i++) {
-		if (r->wake_status[i] & ~smc[i])
+		if (r->wake_status[i] & ~allowed[i])
 			return false;
 		any |= !!r->wake_status[i];
 	}

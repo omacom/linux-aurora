@@ -2827,6 +2827,25 @@ static void
 nv50_display_destroy(struct drm_device *dev)
 {
 	struct nv50_disp *disp = nv50_disp(dev);
+	struct drm_plane *plane;
+	struct drm_crtc *crtc;
+	struct drm_encoder *encoder;
+
+	if (!disp)
+		return;
+
+	drm_for_each_plane(plane, dev)
+		nv50_wndw_fini_hw(nv50_wndw(plane));
+
+	drm_for_each_crtc(crtc, dev)
+		nv50_head_fini_hw(nv50_head(crtc));
+
+	drm_for_each_encoder(encoder, dev) {
+		if (encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
+			continue;
+		nv50_mstm_del(&nouveau_encoder(encoder)->dp.mstm);
+		nvif_outp_dtor(&nouveau_encoder(encoder)->outp);
+	}
 
 	nv50_audio_component_fini(nouveau_drm(dev));
 
@@ -2837,6 +2856,7 @@ nv50_display_destroy(struct drm_device *dev)
 	nouveau_bo_unpin_del(&disp->sync);
 
 	nouveau_display(dev)->priv = NULL;
+	nouveau_display(dev)->dtor = NULL;
 	kfree(disp);
 }
 

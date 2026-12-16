@@ -103,6 +103,7 @@ static unsigned long wait_for_completion_timeout(int *c,unsigned long timeout){
 static void *mt_connect_find_bss(struct mt7932 *m){return commands==2?m:NULL;}
 /* Only a latch that a reset settles asks for one. */
 static void mt_request_recovery(struct mt7932 *m,const char *why){assert(m->link_failed&&why&&*why);recoveries++;}
+static void mt_request_recovery_locked(struct mt7932 *m,const char *why){mt_request_recovery(m,why);}
 HEADERS
 SUBMIT
 DISCOVER
@@ -191,7 +192,7 @@ def main():
     bad['DISCOVER'] = bad['DISCOVER'].replace('mt7932_scan_discovery_timeout(body)', '5000')
     variants['mutant-short-wait'] = bad
     bad = dict(parts)
-    bad['DISCOVER'] = re.sub(r'\n\t*mt_request_recovery\([^;]*\);', '', bad['DISCOVER'])
+    bad['DISCOVER'] = re.sub(r'\n\t*mt_request_recovery(?:_locked)?\([^;]*\);', '', bad['DISCOVER'])
     assert bad['DISCOVER'] != parts['DISCOVER']
     variants['mutant-no-recovery'] = bad
     results = {}

@@ -5,6 +5,8 @@
  * Copyright (c) 2023 Kerem Karabay <kekrby@gmail.com>
  */
 
+#include <kunit/static_stub.h>
+
 #include <linux/align.h>
 #include <linux/array_size.h>
 #include <linux/bitops.h>
@@ -153,9 +155,13 @@ static inline struct appletbdrm_plane_state *to_appletbdrm_plane_state(struct dr
 static int appletbdrm_send_request(struct appletbdrm_device *adev,
 				   struct appletbdrm_msg_request_header *request, size_t size)
 {
-	struct usb_device *udev = adev_to_udev(adev);
+	struct usb_device *udev;
 	struct drm_device *drm = &adev->drm;
 	int ret, actual_size;
+
+	KUNIT_STATIC_STUB_REDIRECT(appletbdrm_send_request, adev, request, size);
+
+	udev = adev_to_udev(adev);
 
 	ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, adev->out_ep),
 			   request, size, &actual_size, APPLETBDRM_BULK_MSG_TIMEOUT);
@@ -177,10 +183,15 @@ static int appletbdrm_read_response(struct appletbdrm_device *adev,
 				    struct appletbdrm_msg_response_header *response,
 				    size_t size, __le32 expected_response)
 {
-	struct usb_device *udev = adev_to_udev(adev);
+	struct usb_device *udev;
 	struct drm_device *drm = &adev->drm;
 	int ret, actual_size;
 	bool readiness_signal_received = false;
+
+	KUNIT_STATIC_STUB_REDIRECT(appletbdrm_read_response, adev, response, size,
+				   expected_response);
+
+	udev = adev_to_udev(adev);
 
 retry:
 	ret = usb_bulk_msg(udev, usb_rcvbulkpipe(udev, adev->in_ep),
@@ -266,7 +277,7 @@ static int appletbdrm_get_information(struct appletbdrm_device *adev)
 
 	ret = appletbdrm_send_msg(adev, APPLETBDRM_MSG_GET_INFORMATION);
 	if (ret)
-		return ret;
+		goto free_info;
 
 	ret = appletbdrm_read_response(adev, &info->header, sizeof(*info),
 				       APPLETBDRM_MSG_GET_INFORMATION);
@@ -400,7 +411,7 @@ static int appletbdrm_flush_damage(struct appletbdrm_device *adev,
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 	if (ret) {
 		drm_err(drm, "Failed to start CPU framebuffer access (%d)\n", ret);
-		goto end_fb_cpu_access;
+		return ret;
 	}
 
 	request->header.unk_00 = cpu_to_le16(2);
@@ -795,6 +806,7 @@ static int appletbdrm_probe(struct usb_interface *intf,
 	ret = appletbdrm_clear_display(adev);
 	if (ret) {
 		drm_err(drm, "Failed to clear display\n");
+		drm_dev_unregister(drm);
 		return ret;
 	}
 
@@ -839,3 +851,246 @@ module_usb_driver(appletbdrm_usb_driver);
 MODULE_AUTHOR("Kerem Karabay <kekrby@gmail.com>");
 MODULE_DESCRIPTION("Apple Touch Bar DRM Driver");
 MODULE_LICENSE("GPL");
+
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/test.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+
+struct appletbdrm_test_dmabuf_ctx {
+	int begin_ret;
+	unsigned int begin_calls;
+	unsigned int end_calls;
+};
+
+static struct appletbdrm_test_dmabuf_ctx *appletbdrm_test_dmabuf;
+
+static int appletbdrm_test_dmabuf_begin(struct dma_buf *dmabuf,
+					enum dma_data_direction dir)
+{
+	appletbdrm_test_dmabuf->begin_calls++;
+	return appletbdrm_test_dmabuf->begin_ret;
+}
+
+static int appletbdrm_test_dmabuf_end(struct dma_buf *dmabuf,
+				      enum dma_data_direction dir)
+{
+	appletbdrm_test_dmabuf->end_calls++;
+	return 0;
+}
+
+static const struct dma_buf_ops appletbdrm_test_dmabuf_ops = {
+	.begin_cpu_access = appletbdrm_test_dmabuf_begin,
+	.end_cpu_access = appletbdrm_test_dmabuf_end,
+};
+
+static void appletbdrm_test_flush_damage_begin_cpu_access_error(struct kunit *test)
+{
+	struct appletbdrm_test_dmabuf_ctx dmabuf_ctx = {
+		.begin_ret = -EIO,
+	};
+	struct drm_format_info fmt = {
+		.num_planes = 1,
+	};
+	struct dma_buf *dmabuf;
+	struct dma_resv *resv;
+	struct dma_buf_attachment *attach;
+	struct drm_gem_object *obj;
+	struct drm_framebuffer *fb;
+	struct appletbdrm_device *adev;
+	struct appletbdrm_plane_state *old_state;
+	struct appletbdrm_plane_state *state;
+	int ret;
+
+	dmabuf = kunit_kzalloc(test, sizeof(*dmabuf), GFP_KERNEL);
+	resv = kunit_kzalloc(test, sizeof(*resv), GFP_KERNEL);
+	attach = kunit_kzalloc(test, sizeof(*attach), GFP_KERNEL);
+	obj = kunit_kzalloc(test, sizeof(*obj), GFP_KERNEL);
+	fb = kunit_kzalloc(test, sizeof(*fb), GFP_KERNEL);
+	adev = kunit_kzalloc(test, sizeof(*adev), GFP_KERNEL);
+	old_state = kunit_kzalloc(test, sizeof(*old_state), GFP_KERNEL);
+	state = kunit_kzalloc(test, sizeof(*state), GFP_KERNEL);
+	KUNIT_ASSERT_TRUE(test, dmabuf && resv && attach && obj && fb && adev &&
+			  old_state && state);
+
+	dma_resv_init(resv);
+	dmabuf->ops = &appletbdrm_test_dmabuf_ops;
+	dmabuf->resv = resv;
+	attach->dmabuf = dmabuf;
+	obj->import_attach = attach;
+	fb->format = &fmt;
+	fb->obj[0] = obj;
+	state->base.base.fb = fb;
+	state->frames_size = 16;
+	appletbdrm_test_dmabuf = &dmabuf_ctx;
+
+	ret = appletbdrm_flush_damage(adev, &old_state->base.base, &state->base.base);
+	dma_resv_fini(resv);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, dmabuf_ctx.begin_calls, 1U);
+	KUNIT_EXPECT_EQ(test, dmabuf_ctx.end_calls, 0U);
+}
+
+struct appletbdrm_test_usb_ctx {
+	int fail_msg;
+	unsigned int send_calls;
+	unsigned int read_calls;
+};
+
+static int appletbdrm_test_send_request_stub(struct appletbdrm_device *adev,
+					     struct appletbdrm_msg_request_header *request,
+					     size_t size)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct appletbdrm_test_usb_ctx *ctx = test->priv;
+	struct appletbdrm_msg_simple_request *simple =
+		container_of(request, struct appletbdrm_msg_simple_request, header);
+
+	ctx->send_calls++;
+	if (size == sizeof(*simple) && le32_to_cpu(simple->msg) == ctx->fail_msg)
+		return -EIO;
+	return 0;
+}
+
+static int appletbdrm_test_read_response_stub(struct appletbdrm_device *adev,
+					      struct appletbdrm_msg_response_header *response,
+					      size_t size, __le32 expected_response)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct appletbdrm_test_usb_ctx *ctx = test->priv;
+
+	ctx->read_calls++;
+	if (expected_response == APPLETBDRM_MSG_GET_INFORMATION &&
+	    size == sizeof(struct appletbdrm_msg_information)) {
+		struct appletbdrm_msg_information *info =
+			container_of(response, struct appletbdrm_msg_information, header);
+
+		info->header.msg = expected_response;
+		put_unaligned_le32(60, &info->width);
+		put_unaligned_le32(2008, &info->height);
+		info->bits_per_pixel = APPLETBDRM_BITS_PER_PIXEL;
+		put_unaligned(APPLETBDRM_PIXEL_FORMAT, &info->pixel_format);
+		return 0;
+	}
+	return -EIO;
+}
+
+static void appletbdrm_test_get_information_send_error(struct kunit *test)
+{
+	struct appletbdrm_test_usb_ctx ctx = {
+		.fail_msg = le32_to_cpu(APPLETBDRM_MSG_GET_INFORMATION),
+	};
+	struct appletbdrm_device *adev;
+	int ret;
+
+	adev = kunit_kzalloc(test, sizeof(*adev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, adev);
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, appletbdrm_send_request,
+				   appletbdrm_test_send_request_stub);
+	kunit_activate_static_stub(test, appletbdrm_read_response,
+				   appletbdrm_test_read_response_stub);
+
+	ret = appletbdrm_get_information(adev);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_EQ(test, ctx.send_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.read_calls, 0U);
+	KUNIT_EXPECT_EQ(test, adev->width, 0U);
+	KUNIT_EXPECT_EQ(test, adev->height, 0U);
+}
+
+static void appletbdrm_test_udev_release(struct device *dev)
+{
+	kfree(container_of(dev, struct usb_device, dev));
+}
+
+static void appletbdrm_test_intf_release(struct device *dev)
+{
+	kfree(container_of(dev, struct usb_interface, dev));
+}
+
+static void appletbdrm_test_unregister_dev(void *data)
+{
+	device_unregister(data);
+}
+
+static void appletbdrm_test_probe_clear_display_error_unregisters(struct kunit *test)
+{
+	struct appletbdrm_test_usb_ctx ctx = {
+		.fail_msg = le32_to_cpu(APPLETBDRM_MSG_CLEAR_DISPLAY),
+	};
+	struct usb_host_endpoint eps[2] = {};
+	struct usb_host_interface alt = {};
+	struct usb_device *udev;
+	struct usb_interface *intf;
+	struct appletbdrm_device *adev;
+	int ret;
+
+	udev = kzalloc_obj(*udev);
+	KUNIT_ASSERT_NOT_NULL(test, udev);
+	dev_set_name(&udev->dev, "appletbdrm-test-udev");
+	udev->dev.release = appletbdrm_test_udev_release;
+	ret = device_register(&udev->dev);
+	if (ret) {
+		put_device(&udev->dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_register(udev) failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, appletbdrm_test_unregister_dev,
+							&udev->dev), 0);
+
+	intf = kzalloc_obj(*intf);
+	KUNIT_ASSERT_NOT_NULL(test, intf);
+	intf->dev.parent = &udev->dev;
+	dev_set_name(&intf->dev, "appletbdrm-test-intf");
+	intf->dev.release = appletbdrm_test_intf_release;
+	ret = device_register(&intf->dev);
+	if (ret) {
+		put_device(&intf->dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_register(intf) failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, appletbdrm_test_unregister_dev,
+							&intf->dev), 0);
+
+	eps[0].desc.bLength = USB_DT_ENDPOINT_SIZE;
+	eps[0].desc.bDescriptorType = USB_DT_ENDPOINT;
+	eps[0].desc.bEndpointAddress = USB_DIR_IN | 1;
+	eps[0].desc.bmAttributes = USB_ENDPOINT_XFER_BULK;
+	eps[1].desc.bLength = USB_DT_ENDPOINT_SIZE;
+	eps[1].desc.bDescriptorType = USB_DT_ENDPOINT;
+	eps[1].desc.bEndpointAddress = USB_DIR_OUT | 2;
+	eps[1].desc.bmAttributes = USB_ENDPOINT_XFER_BULK;
+	alt.desc.bNumEndpoints = ARRAY_SIZE(eps);
+	alt.endpoint = eps;
+	intf->cur_altsetting = &alt;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, appletbdrm_send_request,
+				   appletbdrm_test_send_request_stub);
+	kunit_activate_static_stub(test, appletbdrm_read_response,
+				   appletbdrm_test_read_response_stub);
+
+	ret = appletbdrm_probe(intf, &appletbdrm_usb_id_table[0]);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+
+	adev = usb_get_intfdata(intf);
+	KUNIT_ASSERT_NOT_NULL(test, adev);
+	KUNIT_EXPECT_FALSE(test, adev->drm.registered);
+	if (adev->drm.registered)
+		drm_dev_unregister(&adev->drm);
+}
+
+static struct kunit_case appletbdrm_test_cases[] = {
+	KUNIT_CASE(appletbdrm_test_flush_damage_begin_cpu_access_error),
+	KUNIT_CASE(appletbdrm_test_get_information_send_error),
+	KUNIT_CASE(appletbdrm_test_probe_clear_display_error_unregisters),
+	{}
+};
+
+static struct kunit_suite appletbdrm_test_suite = {
+	.name = "appletbdrm",
+	.test_cases = appletbdrm_test_cases,
+};
+
+kunit_test_suite(appletbdrm_test_suite);
+#endif

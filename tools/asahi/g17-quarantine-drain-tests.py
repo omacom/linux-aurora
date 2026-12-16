@@ -162,8 +162,14 @@ impl Status {
     fn record_if_device_loss(&self, _: Error) {}
     fn report_failure(&self, _: Error) {}
 }
-pub struct Output;
-impl Output { fn finish(&self, _: Result<[u64; 4]>, _: &Status) {} }
+pub struct Member;
+impl Member { fn release_owner(&self) {} }
+pub struct Output { member: Member }
+impl Output {
+    fn new() -> Self { Self { member: Member } }
+    fn finish(&self, _: Result<[u64; 4]>, _: &Status) {}
+    fn output(&self) -> &Self { self }
+}
 pub struct Sources;
 impl Sources { fn release(&self) {} }
 
@@ -313,7 +319,7 @@ fn command(pool: &Arc<Pool>, lease: RenderLease) -> Command {
     let vm = Arc::new(AtomicBool::new(false));
     let guard = VmJobGuard { pool: pool.clone(), slot: lease.slot(), quarantined: pin.clone(), vm: vm.clone() };
     let completion = Arc::new(Completion {
-        status: Arc::new(Status), output: Output, sources: Some(Arc::new(Sources)),
+        status: Arc::new(Status), output: Output::new(), sources: Some(Arc::new(Sources)),
         vm_job: Mutex::new(Some(guard)), render: Mutex::new(Some(lease)),
         is_compute: false,
         signalled: AtomicBool::new(false), accepted: AtomicBool::new(true), spared: AtomicBool::new(false),

@@ -54,6 +54,8 @@ fn input() -> wire::Input {
         auxiliary: [0; 11],
         voltage: [0; 11],
         sram: [0; 11],
+        tables: 1,
+        clusters: Default::default(),
     };
     for i in 0..11 {
         p.frequency[i] = if i == 0 { 0 } else { 200 + 100 * i as u32 };
@@ -79,6 +81,8 @@ fn input() -> wire::Input {
         ktrace_mask: 0x12345678,
         progress_recovery: 1,
         enabled_cores: 10,
+        aux: None,
+        memory_controllers: 0,
         // T8132 ADT sgx and pmgr/clpc power-sampling and low-peak limiter parameters (24 MHz).
         power_sample_clks: 200_000,
         power_sample_us: 8333,
@@ -582,7 +586,7 @@ fn catalog() {
         assert_eq!(&globals[0x30..0x34], &[0; 4]);
     }
     // FirmwareData, selectors, register map.
-    let (v25, v26) = (FW_25G83.initdata.unwrap(), FW_26B123.initdata.unwrap());
+    let (v25, v26) = (FW_25G83.initdata, FW_26B123.initdata);
     let (d25, d26) = (&v25.firmware_data, &v26.firmware_data);
     assert_eq!((d25.fwctl, d25.generation, d25.phase, d25.scheduler, d25.snapshot), (0x4f88, 0x4fa0, 0x4fb0, 0x4fd4, 0x40b8));
     assert_eq!((d26.fwctl, d26.generation, d26.phase, d26.scheduler, d26.snapshot), (0x5168, 0x5180, 0x5190, 0x51b4, 0x4298));
@@ -669,12 +673,13 @@ fn catalog() {
     assert!(!wire::layout_fits(&bad_main));
 }
 
-/// T6031 is admitted by its handoff and image and refused before a start; every other row starts.
-fn t6031_is_refused() {
+/// T6031 starts with G15S's segments, start and work and with its own InitData; what its four
+/// clusters change is checked word by word.
+fn t6031() {
     use backend_hw::{t6030, t6031, t8122, t8132};
     let cfg = &t6031::CONFIG;
     assert_eq!(cfg.core_slots(), 40);
-    assert!(!cfg.supports_render_scs && !cfg.deep_sleep && !cfg.supports_mesh_output());
+    assert!(!cfg.supports_render_scs && cfg.deep_sleep && !cfg.supports_mesh_output());
     assert_eq!(cfg.max_mesh_workgroups, 0);
     for peer in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
         assert!(peer.supports_mesh_output() && peer.supports_render_scs);
@@ -688,16 +693,143 @@ fn t6031_is_refused() {
     // The same three segments as G15S, in aura's version-2 handoff.
     assert!(layout.matches(2, &[UPPER, UPPER + 0x60000, UPPER + 0x18c000], &[1, 0x10, 0]));
     assert!(!layout.matches(1, &[UPPER, UPPER + 0x60000], &[1, 0]));
-    assert_eq!(layout.segment_vas, t6030::CONFIG.layouts[0].segment_vas);
-    assert!(layout.initdata.is_none());
-    assert!(layout.unknown().next().unwrap().starts_with("the InitData"));
-    assert_eq!(layout.unknown().count(), 1 + layout.unmeasured.len());
-    for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t8122::CONFIG] {
-        assert_eq!(cfg.perf_tables, 1);
+    let g15s = t6030::CONFIG.layouts[0];
+    assert_eq!(layout.segment_vas, g15s.segment_vas);
+    assert_eq!((layout.powered, layout.abi), (g15s.powered, FwAbi::V26B123G15C));
+    for cfg in [&t8132::CONFIG, &t6030::CONFIG, &t6031::CONFIG, &t8122::CONFIG] {
         for layout in cfg.layouts {
             assert_eq!(layout.unknown().count(), 0);
+            assert_eq!(layout.initdata.voltage_lanes, cfg.perf_tables);
         }
     }
+
+    let l = layout.initdata;
+    let mut input = input();
+    input.performance.tables = 4;
+    for (k, cluster) in input.performance.clusters.iter_mut().enumerate() {
+        for i in 0..11 {
+            cluster.voltage[i] = input.performance.voltage[i] + 10 * (k as u32 + 1);
+            cluster.sram[i] = input.performance.sram[i] - 10 * (k as u32 + 1);
+        }
+    }
+    input.enabled_cores = 40;
+    input.memory_controllers = 8;
+    let mut aux = wire::AuxTable { count: 7, sram_floor: 815, ..Default::default() };
+    for i in 0..7 {
+        aux.frequency[i] = 24 + 200 * i as u32;
+        aux.voltage[i] = 650 + 50 * i as u32;
+    }
+    input.aux = Some([aux, wire::AuxTable { count: 6, ..aux }]);
+    input.loader_va = core::array::from_fn(|i| match l.slot(i) {
+        Some(_) if l.loaders[i].length != 0 => {
+            HOST + 0x5000000 + i as u64 * 0x100000 + (l.loaders[i].pa & 0x3fff)
+        }
+        _ => 0,
+    });
+    let encode = |input: &wire::Input| {
+        let mut buffers = l.object_size.map(|size| vec![0xa5u8; size]);
+        wire::encode_for(l, &mut buffers.each_mut().map(|b| b.as_mut_slice()), input, 10)
+            .map(|()| buffers)
+    };
+    let b = encode(&input).unwrap();
+    assert_eq!(r64(&b[id::ROOT], 0), 0x0c8a836f049604b8);
+    let main = &b[id::MAIN];
+    for i in 0..11 {
+        let row = |base: usize, lane: usize| r32(main, base + (i * 16 + lane) * 4);
+        for lane in 0..16 {
+            let step = if lane < 4 { 10 * lane as u32 } else { 0 };
+            assert_eq!(row(0x1124, lane), input.performance.voltage[i] + step);
+            assert_eq!(row(0x1524, lane), input.performance.sram[i] - step);
+        }
+    }
+    // The CS and AFR records, where the T6041 26B123 HW data has them.
+    for (at, count) in [(0x1b64, 7), (0x1cac, 6)] {
+        assert_eq!((r32(main, at), r32(main, at + 4)), (count - 1, count - 1));
+        for i in 0..count as usize {
+            assert_eq!(r32(main, at + 8 + 4 * i), aux.frequency[i]);
+            assert_eq!(r32(main, at + 0x48 + 8 * i), aux.voltage[i]);
+            assert_eq!(r32(main, at + 0xc8 + 8 * i), aux.voltage[i].max(815));
+            assert_eq!((r32(main, at + 0x4c + 8 * i), r32(main, at + 0xcc + 8 * i)), (0, 0));
+        }
+        assert_eq!(r32(main, at + 8 + 4 * count as usize), 0);
+    }
+    // Enabled cores and memory controllers, the core slots and the enabled cores again.
+    assert_eq!((r32(main, 0x10a4), r64(main, 0x10a8)), (40, 0xff));
+    assert_eq!((r32(main, 0x10dc), r32(main, 0x268c)), (40, 40));
+    // The register map: the AFR clock generator at 18, eight banks at 3, nothing at 20 and 48.
+    let slot = |slot: usize| &main[0x640 + slot * 0x28..][..0x28];
+    assert_eq!(r64(slot(18), 0), 0x408eb4000);
+    assert_eq!(
+        (r64(slot(3), 0), r32(slot(3), 0x10), r32(slot(3), 0x14)),
+        (0x2201c4000, 0xc0000, 0x18000)
+    );
+    assert_eq!((r64(slot(20), 0), r64(slot(48), 0)), (0, 0));
+    assert_eq!((r64(slot(40), 0), r64(slot(42), 0)), (0x408e00000, 0x408e40000));
+    assert_eq!(l.loaders[3].banks(), 8);
+    assert_eq!(l.loaders[3].span(7), Ok((0x22e1c4000, 0x18000, 7 * 0x18000)));
+    // GLOBALS and POWER_PERFORMANCE: the words behind the wider sensor tables.
+    let globals = &b[id::GLOBALS];
+    assert_eq!((globals.len(), r32(globals, 0x1235), r32(globals, 0x1239)), (0x1254, 3, 1));
+    assert_eq!((r32(globals, 0x9cc), r32(globals, 0x9d0)), (750, 800));
+    let power = &b[id::POWER_PERFORMANCE];
+    assert_eq!(power.len(), 0x9c68);
+    assert_eq!(r64(power, 0x4bb0), input.va[id::TEMPERATURE]);
+    let ceilings = [
+        0xa00, 0xbd0, 0x2220, 0x22c8, 0x22cc, 0x2310, 0x2c88, 0x2e6c, 0x2fb4, 0x3070, 0x30b8,
+    ];
+    for at in ceilings {
+        assert_eq!(r32(power, at), 1000, "{at:#x}");
+    }
+    assert_eq!((r32(power, 0x2f50), r32(power, 0x3018)), (8333, 8333));
+    assert_eq!(r32(power, 0x2fc4), wire::f32_bits(8333, 1));
+    assert_eq!(r32(power, 0x2dec), 29 * 4);
+    assert_eq!(
+        (r32(power, 0x2df8), r32(power, 0x2e00)),
+        (wire::f32_bits(28, 29), wire::f32_bits(1, 29))
+    );
+
+    // Without the machine's values nothing is written.
+    type Drop = fn(&mut wire::Input);
+    let drops: [Drop; 6] = [
+        |i| i.aux = None,
+        |i| i.memory_controllers = 0,
+        |i| i.memory_controllers = 65,
+        |i| i.performance.tables = 1,
+        |i| i.performance.clusters[2].voltage[3] = 0,
+        |i| i.aux.as_mut().unwrap()[1].sram_floor = 0,
+    ];
+    for drop in drops {
+        let mut bad = wire::Input { performance: input.performance.clone(), ..input };
+        drop(&mut bad);
+        assert!(encode(&bad).is_err());
+    }
+    // The other layouts take one table and ignore the rest.
+    for l in [&wire::G15S_26B123, &wire::G15G_26B123, &wire::V26B123] {
+        assert!(l.aux_tables.is_none() && l.power_up_topology.is_none() && l.voltage_lanes == 1);
+    }
+
+    // The compute and fragment values of four clusters; the rest of the work is G15S's.
+    let (c, s) = (FwAbi::V26B123G15C.compute(), FwAbi::V26B123G15S.compute());
+    assert_eq!((c.preempt_tail, c.context_store_size), (0x2980, 0x80000));
+    assert_eq!(c.context_store_offsets, [0, 0x3c400, 0x78800, 0x7a800]);
+    assert_eq!((c.uma_ptc, c.dupm), (0x6000400020, 0x3c000000140));
+    assert_eq!((s.uma_ptc, s.dupm, s.context_store_size), (0x13200400020, 0x200000001, 0x40000));
+    assert_eq!(
+        compute::Layout {
+            preempt_tail: s.preempt_tail,
+            context_store_offsets: s.context_store_offsets,
+            context_store_size: s.context_store_size,
+            uma_ptc: s.uma_ptc,
+            dupm: s.dupm,
+            ..*c
+        },
+        *s
+    );
+    let (c, s) = (FwAbi::V26B123G15C.fs(), FwAbi::V26B123G15S.fs());
+    assert_eq!((c.uma_ptc, fs::Layout { uma_ptc: s.uma_ptc, ..*c }), (0x6000400020, *s));
+    assert_eq!(FwAbi::V26B123G15C.ta(), FwAbi::V26B123G15S.ta());
+    assert!(FwAbi::V26B123G15C.compute_ti_spill_launch());
+    assert_eq!(FwAbi::V26B123G15C.live_root_table(), FwAbi::V26B123G15S.live_root_table());
 }
 
 fn main() {
@@ -740,13 +872,13 @@ fn main() {
     compute_work(&out);
     queues(&out);
     for layout in backend_hw::t8132::CONFIG.layouts {
-        ring_test::check(layout.initdata.unwrap().tx, 7, 7);
+        ring_test::check(layout.initdata.tx, 7, 7);
         let pb = fw::buffer::pb_manager_image_for(layout.abi.pb_manager(), 3, 0, 0, 0, 0, 0, 1);
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
     assert!(backend_hw::t6030::CONFIG.supports_render_scs);
-    t6031_is_refused();
+    t6031();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();
     println!("26B123 layout catalog, InitData ({} / {} bytes), TA/FS/compute work and queue info encode; 25G83 entry points equal the 25G83 layouts", v25.len(), v26.len());

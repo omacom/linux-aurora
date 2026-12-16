@@ -15,9 +15,9 @@
 //! Only a real wake restarts the firmware. A sleep refused after a stop leaves it stopped and
 //! publication closed until the next real sleep, with the domain on.
 //!
-//! G15S snapshots SRAM and withdraws its PMP request in `.prepare`, while the provider can
-//! acknowledge. The quiet commit idles firmware. A canceled registration discards the snapshot
-//! and reasserts the running request. A real wake restores SRAM before RUN.
+//! G15C saves SRAM and withdraws its PMP request in `.prepare` while the provider can
+//! acknowledge. Cancellation discards the snapshot and reasserts the request. A real wake
+//! restores SRAM before RUN. G15S still stops in `.prepare`.
 
 use core::sync::atomic::Ordering;
 
@@ -307,9 +307,9 @@ impl Shared {
         quiet: bool,
         sram: Option<SleepSram>,
     ) -> Result {
-        // The commit's G15S stop: the PMP's request goes in `.prepare`. The stop in `.prepare`
-        // withdraws it itself, after the run bit, as macOS does.
-        let early = quiet && stop == SleepStop::Commit;
+        // A prepare-time stop withdraws the request itself after clearing RUN. For a
+        // deferred SRAM stop, withdraw it while the PMP can still acknowledge.
+        let early = stop == SleepStop::Commit && (quiet || sram.is_some());
         if self.sleep_dark_held.load(Ordering::Acquire) {
             // Still parked from a dark wake: firmware is stopped, SRAM is saved and
             // `sleep_ps` holds the awake word. Keep GFX off without overwriting it.
@@ -342,10 +342,6 @@ impl Shared {
                     .sleep_quiet()
                     .and_then(|quiet| if quiet { Ok(()) } else { Err(EBUSY) })
                     .and_then(|_| {
-                        // G15S: the PMP's request goes now, with the work drained, as macOS
-                        // withdraws it at its GPU stop 4.4 s before the commit: at the commit
-                        // the PMP is in its own sleep steps and its acknowledgment doesn't come
-                        // (J516s: the commit's withdrawal failed, PMU +4 0xfe).
                         if self.leave_for_commit(firmware, stop, quiet, sram) {
                             if early {
                                 if let Err(error) = self.set_pmp_request(false) {
@@ -476,7 +472,7 @@ impl Gpu {
                 self.shared.dev.as_ref(),
                 "sleep refused before the commit: GPU firmware never stopped\n"
             );
-            if self.cfg.sleep_quiet_stop {
+            if self.cfg.sleep_quiet_stop || self.cfg.sleep_sram.is_some() {
                 self.shared.pmp_request(true);
             }
             self.shared.feed.resume();

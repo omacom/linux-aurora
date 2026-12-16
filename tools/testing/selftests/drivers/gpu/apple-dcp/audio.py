@@ -140,7 +140,7 @@ typedef uint64_t u64;
 static unsigned errs, armed;
 #define dev_err(d, ...) ((void)(d), errs++)
 #define AV_AUDIOSRV_REPLACE_MS 1000
-static int system_wq;
+static int system_dfl_wq;
 static unsigned long msecs_to_jiffies(unsigned m) {return m;}
 struct work_struct {bool pending;};
 #define to_delayed_work(w) (w)
@@ -158,9 +158,13 @@ static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
     for (bool once = true; once; once = false) \
         for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l); \
              once; once = false)
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+typedef struct {int unused;} wait_queue_head_t;
+static void wake_up_all(wait_queue_head_t *q) {(void)q;}
 struct apple_epic_service {bool torndown; unsigned pins; u32 channel;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
+    wait_queue_head_t gen_wq;
     struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
@@ -215,7 +219,10 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
     return call_ret;
 }
 '''
-    return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
+    classic = ''
+    if 'static int av_audiosrv_classic_call(' in source:
+        classic = block(source, 'static int av_audiosrv_classic_call(') + '\n'
+    return prefix + classic + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
         source, 'static bool av_native_sink_present(') + '\n' + block(
         source, 'void av_service_connect(') + '\n' + block(
         source, 'static void __av_service_disconnect(') + '\n' + block(
@@ -376,7 +383,10 @@ def held_close(root):
         'struct apple_epic_service *afk_service_pin', 'void afk_service_disable',
         'void afk_service_retire_channel', 'void afk_service_abort_waiters_locked',
         'void afk_service_abort_waiters', 'bool afk_service_supersede', 'bool afk_service_held'))
-    owner = '\n'.join(block(av, signature) for signature in (
+    classic = ''
+    if 'static int av_audiosrv_classic_call(' in av:
+        classic = block(av, 'static int av_audiosrv_classic_call(') + '\n'
+    owner = classic + '\n'.join(block(av, signature) for signature in (
         'static bool av_audiosrv_held(', 'static void av_audiosrv_init(',
         'static bool av_audiosrv_published(', 'static void __av_service_disconnect(',
         'void av_service_disconnect(', 'void av_service_unplug(',
@@ -395,6 +405,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
 #define IS_ENABLED(x) 0
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define MAX_PENDING_CMDS 16
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))

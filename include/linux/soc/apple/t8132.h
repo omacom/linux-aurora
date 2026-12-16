@@ -133,10 +133,10 @@ static inline bool apple_t8132_dcp_v27_clocks_ready(const struct device_node *np
 }
 
 /*
- * A T8132 external display processor handed over with a 27.2 image (26B123 or
- * 26B131): it runs the firmware-27 backend (iomfb_v27.c), not the M4 26.6.2
- * one (iomfb_m4.c). What decides it is what the loader handed over: the
- * processor and the pinned 27.2 image with its 27.2 firmware compat. The
+ * A T8132 external display processor handed over with a 27.2-compatible
+ * firmware image: it runs the firmware-27 backend (iomfb_v27.c), not the M4
+ * 26.6.2 one (iomfb_m4.c). What decides it is what the loader handed over: the
+ * processor and its 27.2 firmware version and compat. The
  * Mac mini's (J773g) dcpext0 drives the HDMI port that way and the MacBook
  * Air's (J713) dcpext0 and dcpext1 the USB-C ports; a board whose external
  * display is not ready keeps these nodes disabled in its tree. Kept here,

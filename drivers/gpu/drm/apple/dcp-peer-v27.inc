@@ -120,9 +120,9 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 	if (!dcp->peer_tiling.vftg || !peer->peer_tiling.vftg)
 		return false;
 	if (write)
-		return dcp_peer_tiling_set_v27(&dcp->peer_tiling,
+		return dcp_peer_tiling_set(&dcp->peer_tiling,
 					      &peer->peer_tiling, event, param, *value);
-	return dcp_peer_tiling_get_v27(&dcp->peer_tiling, &peer->peer_tiling,
+	return dcp_peer_tiling_get(&dcp->peer_tiling, &peer->peer_tiling,
 				     event, param, value);
 }
 
@@ -171,7 +171,7 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size)
 {
-	struct dcp_display_hints_v27 *r = reply;
+	struct dcp_display_hints *r = reply;
 	struct apple_dcp *peer = NULL, *released = NULL;
 	struct drm_crtc *crtc;
 	bool need_wake = false;
