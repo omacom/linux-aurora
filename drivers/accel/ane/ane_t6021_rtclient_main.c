@@ -4706,6 +4706,8 @@ static struct platform_driver ane_rtclient_driver = {
 	.remove = ane_rtclient_remove,
 };
 
+static bool ane_rtclient_registered;
+
 static int __init ane_rtclient_init(void)
 {
 	const struct of_device_id *match;
@@ -4731,7 +4733,7 @@ static int __init ane_rtclient_init(void)
 		of_node_put(np);
 		if (!pdev) {
 			pr_info("ane: H16 ANE: firmware transport unvalidated; keeping disabled\n");
-			return -EOPNOTSUPP;
+			return 0;
 		}
 		if (ane_fw_platform_staged(platform)) {
 			ret = ane_fw_staged_init(pdev, platform);
@@ -4742,8 +4744,16 @@ static int __init ane_rtclient_init(void)
 			ret = ane_fw_platform_preflight(pdev, platform);
 		}
 		put_device(&pdev->dev);
-		if (ret)
-			return ret;
+		if (ret) {
+			/*
+			 * Skip platform_driver_register() so the core never
+			 * configures DMA or powers genpd for a refused ANE,
+			 * while keeping ane_t6021 loaded so peer consumers
+			 * (apple-isp) can resolve apple_ane_* and run without
+			 * MLVNR.
+			 */
+			return 0;
+		}
 		ane_rtclient_driver.driver_managed_dma = true;
 		break;
 	}
@@ -4754,6 +4764,7 @@ static int __init ane_rtclient_init(void)
 		ane_fw_staged_exit();
 		ane_t6021_trace_free();
 	} else {
+		ane_rtclient_registered = true;
 		ane_fw_staged_start();
 	}
 	return ret;
@@ -4762,7 +4773,10 @@ module_init(ane_rtclient_init);
 
 static void __exit ane_rtclient_exit(void)
 {
-	platform_driver_unregister(&ane_rtclient_driver);
+	if (ane_rtclient_registered) {
+		platform_driver_unregister(&ane_rtclient_driver);
+		ane_rtclient_registered = false;
+	}
 	ane_fw_staged_exit();
 	ane_t6021_trace_free();
 }
