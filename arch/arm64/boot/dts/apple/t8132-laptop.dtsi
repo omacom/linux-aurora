@@ -117,7 +117,22 @@
 	status = "okay";
 };
 
+/*
+ * ADT /arm-io/dart-mtp dapf-instance-0: inclusive CPU addresses, in record
+ * order. Omit the "dapf" reg window because the MTP stays live across deep
+ * sleep and its filter is not replayed; the driver uses these ranges only to
+ * identity-map them as MMIO when narrowing the live MTP DART.
+ */
 &mtp_dart {
+	apple,dapf-ranges = /bits/ 64 <0x38828c000 0x38828c06f>,
+			    /bits/ 64 <0x38829c800 0x38829c9a7>,
+			    /bits/ 64 <0x3882d0018 0x3882d0113>,
+			    /bits/ 64 <0x3882bc020 0x3882bc023>,
+			    /bits/ 64 <0x388240324 0x388240327>,
+			    /bits/ 64 <0x39060c110 0x39060c81f>,
+			    /bits/ 64 <0x390668000 0x390668003>,
+			    /bits/ 64 <0x390eec000 0x390eee000>,
+			    /bits/ 64 <0x3881f006c 0x3881f007b>;
 	status = "okay";
 };
 
