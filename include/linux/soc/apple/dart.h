@@ -367,8 +367,18 @@ static inline void apple_dart_make_available(struct device_node *np) { }
 
 #if IS_REACHABLE(CONFIG_APPLE_DART)
 int apple_dart_set_pmp_sleep(struct device_node *np);
+/*
+ * Switch registered narrowed live DARTs to pass-through across a committed
+ * deep sleep while DRAM (and their page tables) is powered down, and restore
+ * narrowed translation immediately on return. Called with IRQs masked and
+ * all other CPUs parked.
+ */
+void apple_dart_sleep_passthrough_enter(void);
+void apple_dart_sleep_passthrough_exit(void);
 #else
 static inline int apple_dart_set_pmp_sleep(struct device_node *np) { return -EOPNOTSUPP; }
+static inline void apple_dart_sleep_passthrough_enter(void) { }
+static inline void apple_dart_sleep_passthrough_exit(void) { }
 #endif
 
 #endif
