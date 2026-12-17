@@ -209,12 +209,47 @@ static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8103->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103 = NULL, *t8112 = NULL, *fallback = NULL;
+	int t8112_idx = -1, fallback_idx = -1, i = 0;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
+		if (!strcmp(id->compatible, "apple,t8103-pcie")) {
+			t8103 = id->data;
+		} else if (!strcmp(id->compatible, "apple,t8112-pcie")) {
+			t8112 = id->data;
+			t8112_idx = i;
+		} else if (!strcmp(id->compatible, "apple,pcie")) {
+			fallback = id->data;
+			fallback_idx = i;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8103);
+	KUNIT_ASSERT_NOT_NULL(test, t8112);
+	KUNIT_ASSERT_NOT_NULL(test, fallback);
+	KUNIT_EXPECT_LT(test, t8112_idx, fallback_idx);
+	KUNIT_EXPECT_PTR_EQ(test, t8112, t8103);
+	KUNIT_EXPECT_TRUE(test, t8112->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, fallback->s2r_noirq);
+	KUNIT_EXPECT_EQ(test, t8112->phy_lane_ctl, fallback->phy_lane_ctl);
+	KUNIT_EXPECT_EQ(test, t8112->port_msiaddr, fallback->port_msiaddr);
+	KUNIT_EXPECT_EQ(test, t8112->port_refclk, fallback->port_refclk);
+	KUNIT_EXPECT_EQ(test, t8112->port_perst, fallback->port_perst);
+	KUNIT_EXPECT_EQ(test, t8112->port_pme_turn_off, fallback->port_pme_turn_off);
+	KUNIT_EXPECT_EQ(test, t8112->port_rid2sid, fallback->port_rid2sid);
+	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
 	KUNIT_CASE(apple_pcie_shutdown_quiesces_sleep_works_test),
 	KUNIT_CASE(apple_pcie_radio_sleep_managed_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	{}
 };
 
