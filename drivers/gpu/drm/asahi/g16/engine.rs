@@ -4494,7 +4494,13 @@ impl Firmware {
         // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
         // owns its own zeroed clustering metadata (`CT_META`).
         let cl = if pair == 0
-            && encode::cluster_eligible(&cmd.cmd, &geometry, self.cfg.num_clusters, self.init.abi.ta().profile, super::params::vertex_clustering_mode())
+            && encode::cluster_eligible(
+                &cmd.cmd,
+                &geometry,
+                self.cfg.num_clusters,
+                self.init.abi.ta().profile,
+                super::params::vertex_clustering_mode(self.cfg),
+            )
         {
             match (resources.render_ct(), p.ct_meta.as_deref()) {
                 (Some(ct), Some(ct_meta)) => ct.gva.zip(ct_meta.gva).and_then(|(ct_gva, meta_gva)| {
