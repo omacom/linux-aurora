@@ -3956,7 +3956,7 @@ ane_rtclient_platform(struct device_node *np, const struct ane_t602x_soc *soc)
 		return NULL;
 	if (soc->platform)
 		return soc->platform;
-	if (soc->handoff_platform && ane_fw_preload_handoff(np))
+	if (soc->handoff_platform && ane_fw_preload_handoff(np, soc->handoff_platform))
 		return soc->handoff_platform;
 	return NULL;
 }
