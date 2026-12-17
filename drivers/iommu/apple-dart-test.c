@@ -4169,6 +4169,233 @@ static void apple_dart_test_mtp_narrow_dapf_policy(struct kunit *test)
 	}
 }
 
+static int apple_dart_test_unlock_etimedout(struct apple_dart *dart)
+{
+	return -ETIMEDOUT;
+}
+
+static void apple_dart_test_sleep_passthrough_cleanup(void *data)
+{
+	apple_dart_sleep_passthrough_unregister(data);
+}
+
+static struct apple_dart *apple_dart_test_mtp_narrowed_dart(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+	unsigned int sid;
+
+	dart->tunneled = false;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = 16;
+	dart->four_level = true;
+	dart->supports_bypass = true;
+	dart->version = 0x0202;
+	dart->retained_mtp_narrow = true;
+	dart->retained_mtp_narrowed = true;
+	dev_set_drvdata(dart->dev, dart);
+
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	writel(tcr_4l, dart->regs + DART_TCR(dart, 0));
+	writel(DART_T8110_TTBR_VALID | 0x1234U, dart->regs + DART_TTBR(dart, 0, 0));
+	for (sid = 1; sid <= 3; sid++) {
+		__set_bit(sid, dart->remapped);
+		dart->remap_target[sid] = 0;
+		writel(DART_T8110_TCR_REMAP_ENABLE | FIELD_PREP(DART_T8110_TCR_REMAP, 0),
+		       dart->regs + DART_TCR(dart, sid));
+	}
+	return dart;
+}
+
+static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_mtp_narrowed_dart(test);
+	struct apple_dart *extras[DART_MAX_SLEEP_PASSTHROUGH] = {};
+	u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+	u32 remap0 = DART_T8110_TCR_REMAP_ENABLE | FIELD_PREP(DART_T8110_TCR_REMAP, 0);
+	u32 busy = DART_T8110_TLB_CMD_BUSY |
+		   FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID);
+	unsigned int i, sid, filled = 0;
+
+	/* Registration is idempotent and bounded by DART_MAX_SLEEP_PASSTHROUGH. */
+	KUNIT_ASSERT_EQ(test, apple_dart_sleep_passthrough_register(dart), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							apple_dart_test_sleep_passthrough_cleanup,
+							dart), 0);
+	KUNIT_EXPECT_EQ(test, apple_dart_sleep_passthrough_register(dart), 0);
+
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
+		extras[i] = kunit_kzalloc(test, sizeof(*extras[i]), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, extras[i]);
+		if (apple_dart_sleep_passthrough_register(extras[i]) == 0)
+			filled++;
+		else
+			break;
+	}
+	if (filled < DART_MAX_SLEEP_PASSTHROUGH)
+		KUNIT_EXPECT_EQ(test,
+				apple_dart_sleep_passthrough_register(extras[filled]),
+				-ENOSPC);
+	KUNIT_EXPECT_LT(test, filled, (unsigned int)DART_MAX_SLEEP_PASSTHROUGH);
+	for (i = 0; i < filled; i++)
+		apple_dart_sleep_passthrough_unregister(extras[i]);
+
+	/*
+	 * Exercise the per-DART helpers directly instead of the global
+	 * enter()/exit() entry points so booting with KUnit built in can never
+	 * toggle a live DART in the real registry.
+	 */
+
+	/* Exit without enter and enter before narrowing are no-ops. */
+	apple_dart_sleep_passthrough_exit_one(dart);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+
+	dart->retained_mtp_narrowed = false;
+	apple_dart_sleep_passthrough_enter_one(dart);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	dart->retained_mtp_narrowed = true;
+
+	/* Enter switches translating and remapped streams to pass-through without BYPASS_DAPF. */
+	writel(tcr_4l, dart->regs + DART_TCR(dart, 5));
+	apple_dart_sleep_passthrough_enter_one(dart);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_entry_err);
+	for (sid = 0; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				DART_T8110_TCR_BYPASS_DART);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 4)), dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)),
+			DART_T8110_TCR_BYPASS_DART);
+	for (sid = 6; sid < dart->num_streams; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				dart->hw->tcr_disabled);
+
+	/* Duplicate enter is a no-op and preserves the saved translating TCR. */
+	apple_dart_sleep_passthrough_enter_one(dart);
+	KUNIT_EXPECT_EQ(test, dart->save_tcr[0], tcr_4l);
+
+	/* Exit restores exact narrowed state and verifies readback. */
+	apple_dart_sleep_passthrough_exit_one(dart);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_failed);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_lost);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			DART_T8110_TTBR_VALID | 0x1234U);
+	for (sid = 1; sid <= 3; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)), remap0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 4)), dart->hw->tcr_disabled);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 5)), tcr_4l);
+	for (sid = 6; sid < dart->num_streams; sid++)
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				dart->hw->tcr_disabled);
+	writel(dart->hw->tcr_disabled, dart->regs + DART_TCR(dart, 5));
+	dart->save_tcr[5] = dart->hw->tcr_disabled;
+
+	/* Retained resume skips TLB flush on a narrowed live DART even if BUSY is set. */
+	writel(busy, dart->regs + DART_T8110_TLB_CMD);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_CMD), busy);
+
+	/* If pass-through state was lost across sleep, exit flags it for non-retained resume. */
+	writel(0, dart->regs + DART_T8110_TLB_CMD);
+	apple_dart_sleep_passthrough_enter_one(dart);
+	writel(0, dart->regs + DART_TCR(dart, 0));
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	apple_dart_sleep_passthrough_exit_one(dart);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_lost);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_failed);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_lost);
+
+	/* On v2.4+ (TCR bypass does not read back), TTBR(0,0) change still flags state loss. */
+	dart->version = 0x0204;
+	apple_dart_sleep_passthrough_enter_one(dart);
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	apple_dart_sleep_passthrough_exit_one(dart);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_lost);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_lost);
+}
+
+static void apple_dart_test_sleep_passthrough_failure(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_mtp_narrowed_dart(test);
+	u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+	u32 busy = DART_T8110_TLB_CMD_BUSY |
+		   FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_sleep_passthrough_register(dart), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							apple_dart_test_sleep_passthrough_cleanup,
+							dart), 0);
+	apple_dart_save_state(dart);
+
+	/* Invalid-to-invalid TTBR differences on unused streams are ignored. */
+	writel(0x5554U, dart->regs + DART_TTBR(dart, 4, 0));
+	KUNIT_EXPECT_TRUE(test, apple_dart_sleep_passthrough_verify(dart));
+	writel(0, dart->regs + DART_TTBR(dart, 4, 0));
+
+	/* Valid TTBR mismatch marks failure with TTBR diagnostics. */
+	writel(DART_T8110_TTBR_VALID | 0x9998U, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_dart_sleep_passthrough_verify(dart));
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_failed);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_err_ttbr);
+	KUNIT_EXPECT_EQ(test, dart->sleep_passthrough_err_sid, (u16)0);
+	writel(DART_T8110_TTBR_VALID | 0x1234U, dart->regs + DART_TTBR(dart, 0, 0));
+	dart->sleep_passthrough_failed = false;
+	dart->sleep_passthrough_log_err = false;
+
+	/*
+	 * End-to-end exit_one() readback failure: drop TCR writes during exit
+	 * and verify failure latching, left-as-is TCR0, and -EIO on next sleep.
+	 */
+	apple_dart_sleep_passthrough_enter_one(dart);
+	KUNIT_ASSERT_TRUE(test, dart->sleep_passthrough_active);
+	kunit_activate_static_stub(test, apple_dart_writel, apple_dart_test_keep_tcr);
+	apple_dart_sleep_passthrough_exit_one(dart);
+	kunit_deactivate_static_stub(test, apple_dart_writel);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_failed);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_log_err);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_err_ttbr);
+	KUNIT_EXPECT_EQ(test, dart->sleep_passthrough_err_sid, (u16)0);
+	KUNIT_EXPECT_EQ(test, dart->sleep_passthrough_err_got, DART_T8110_TCR_BYPASS_DART);
+	KUNIT_EXPECT_EQ(test, dart->sleep_passthrough_err_want, tcr_4l);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)),
+			DART_T8110_TCR_BYPASS_DART);
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		KUNIT_EXPECT_EQ(test, apple_dart_system_suspend(dart->dev), -EIO);
+
+	/* Failed DART is skipped by subsequent enter calls (never touches global registry). */
+	writel(tcr_4l, dart->regs + DART_TCR(dart, 0));
+	apple_dart_sleep_passthrough_enter_one(dart);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_active);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), tcr_4l);
+
+	/* Resume reports once (clearing log_err) while keeping failed set. */
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->sleep_passthrough_log_err);
+	KUNIT_EXPECT_TRUE(test, dart->sleep_passthrough_failed);
+
+	/* An unlock timeout must still propagate even if TLB_CMD_BUSY is set. */
+	dart->reset_incomplete = true;
+	writel(busy, dart->regs + DART_T8110_TLB_CMD);
+	kunit_activate_static_stub(test, apple_dart_t8110_v2_unlock,
+				   apple_dart_test_unlock_etimedout);
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dart->reset_incomplete);
+	kunit_deactivate_static_stub(test, apple_dart_t8110_v2_unlock);
+
+	/* A post-unlock stuck TLB_CMD does not leave resume returning -ETIMEDOUT. */
+	KUNIT_EXPECT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_FALSE(test, dart->reset_incomplete);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
@@ -4237,6 +4464,8 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_range),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_dapf_policy),
+	KUNIT_CASE(apple_dart_test_sleep_passthrough_balance),
+	KUNIT_CASE(apple_dart_test_sleep_passthrough_failure),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
