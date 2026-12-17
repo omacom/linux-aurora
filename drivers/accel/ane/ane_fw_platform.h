@@ -239,6 +239,19 @@ ane_fw_preload_ranges_valid(const struct ane_fw_platform *soc, const u64 phys[2]
 	return end[0] <= phys[1] || end[1] <= phys[0];
 }
 
+static inline bool
+ane_fw_preload_layout_matches(const struct ane_fw_platform *soc,
+			      const u64 phys[2], const u64 size[2],
+			      const u64 dva[2])
+{
+	const struct ane_fw_platform *build;
+
+	for (build = soc; build; build = build->next_build)
+		if (ane_fw_preload_ranges_valid(build, phys, size, dva))
+			return true;
+	return false;
+}
+
 /*
  * The system sleep path of a device the ane_t6021 driver bound. Devices of
  * the shared firmware platform (H16, H17) carry the backend's drvdata and
@@ -284,7 +297,8 @@ int ane_fw_platform_runtime_resume(struct device *dev);
 int ane_fw_preload_range(struct device_node *np, unsigned int index, u64 *phys, u64 *size);
 const struct ane_fw_platform *ane_fw_platform_build(struct device_node *np,
 						    const struct ane_fw_platform *soc);
-bool ane_fw_preload_handoff(struct device_node *np);
+bool ane_fw_preload_handoff(struct device_node *np,
+			    const struct ane_fw_platform *soc);
 int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_platform *soc);
 void ane_h16_backend_remove(struct platform_device *pdev);
 int ane_h16_backend_suspend(struct device *dev);
