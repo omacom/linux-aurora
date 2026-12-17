@@ -1446,7 +1446,8 @@ ASAHI_TESTS = {
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
                                    'wrong-pme-turn-off-offset',
-                                   'drop-t8103-s2r-noirq'), []),
+                                   'drop-t8103-s2r-noirq',
+                                   'drop-t8112-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]

@@ -582,6 +582,29 @@ int main(void)
 		assert(got == want);
 	}
 
+	/*
+	 * 12. Multi-port s2r_noirq desktop topology (e.g. T8112 J473 / T8103 J274):
+	 *     two powered ports sharing smc_gpio plus one unpowered Ethernet port
+	 *     all stay eligible for phased noirq bring-up.
+	 */
+	reset_env();
+	hw.s2r_noirq = true;
+	init_pcie(&pcie, &hw, &dev, &port);
+	struct apple_pcie_port port1 = {}, port2 = {};
+	list_add_tail(&port1.entry, &pcie.ports);
+	list_add_tail(&port2.entry, &pcie.ports);
+	assert(apple_pcie_get_port_gpios(&pcie, &port, &np, GPIOD_ASIS) == 0);
+	assert(apple_pcie_get_port_gpios(&pcie, &port1, &np, GPIOD_ASIS) == 0);
+	pwren_err = -ENOENT;
+	assert(apple_pcie_get_port_gpios(&pcie, &port2, &np, GPIOD_ASIS) == 0);
+	assert(link_pwren_calls == 2);
+	assert(port.pwren_gpio == &pwren_desc && port1.pwren_gpio == &pwren_desc);
+	assert(port2.pwren_gpio == NULL && port2.perst_gpio == &reset_desc);
+	port.hib_cold = true;
+	port1.hib_cold = true;
+	port2.hib_cold = true;
+	assert(apple_pcie_hib_phased_ok(&pcie) == true);
+
 	return 0;
 }
 '''
@@ -635,9 +658,12 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     if ".s2r_noirq\t\t= true," not in t8103_s2r_block:
         raise AssertionError("t8103_s2r_hw must set s2r_noirq = true")
     idx_t8103_match = src.find('{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },')
+    idx_t8112_match = src.find('{ .compatible = "apple,t8112-pcie",\t.data = &t8103_s2r_hw },')
     idx_fallback_match = src.find('{ .compatible = "apple,pcie",\t\t.data = &t8103_hw },')
     if idx_t8103_match < 0 or idx_fallback_match < 0 or idx_t8103_match > idx_fallback_match:
         raise AssertionError("apple,t8103-pcie must match t8103_s2r_hw before apple,pcie fallback")
+    if idx_t8112_match < 0 or idx_t8112_match > idx_fallback_match:
+        raise AssertionError("apple,t8112-pcie must match t8103_s2r_hw before apple,pcie fallback")
 
     quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
     if "s->pcie_quiesce_l2_timeout++" not in quiesce_fn:
@@ -744,6 +770,10 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = '{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },'
         assert old in src
         return src.replace(old, "", 1), sleep_src, smc_src
+    if mutation == "drop-t8112-s2r-noirq":
+        old = '{ .compatible = "apple,t8112-pcie",\t.data = &t8103_s2r_hw },'
+        assert old in src
+        return src.replace(old, "", 1), sleep_src, smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -765,6 +795,7 @@ def main() -> int:
         "quiesce-after-perst",
         "wrong-pme-turn-off-offset",
         "drop-t8103-s2r-noirq",
+        "drop-t8112-s2r-noirq",
     ])
     args = ap.parse_args()
 
@@ -791,7 +822,7 @@ def main() -> int:
         print(f"Assertion failed: {e}", file=sys.stderr)
         return 1
 
-    print("11 pcie-apple PWREN probe-link and commit-powerdown tests PASS")
+    print("12 pcie-apple PWREN probe-link and commit-powerdown tests PASS")
     return 0
 
 
