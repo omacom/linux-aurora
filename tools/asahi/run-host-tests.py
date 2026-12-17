@@ -1445,6 +1445,8 @@ ASAHI_TESTS = {
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
+                                   'wrong-s2r-pme-turn-off-offset',
+                                   'wrong-t8152-pme-turn-off-offset',
                                    'wrong-pme-turn-off-offset',
                                    'drop-t8103-s2r-noirq',
                                    'drop-t8112-s2r-noirq'), []),

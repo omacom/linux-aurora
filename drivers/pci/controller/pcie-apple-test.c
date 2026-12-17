@@ -173,6 +173,29 @@ static void apple_pcie_radio_sleep_managed_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_radio_sleep_owned(&pdev->dev));
 }
 
+static void apple_pcie_pme_turn_off_offset_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103 = NULL, *fallback = NULL, *t8152 = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8103-pcie"))
+			t8103 = id->data;
+		else if (!strcmp(id->compatible, "apple,pcie"))
+			fallback = id->data;
+		else if (!strcmp(id->compatible, "apple,t8152-pcie"))
+			t8152 = id->data;
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8103);
+	KUNIT_ASSERT_NOT_NULL(test, fallback);
+	KUNIT_ASSERT_NOT_NULL(test, t8152);
+	KUNIT_EXPECT_EQ(test, t8103->port_pme_turn_off, PORT_T8103_PME_TURN_OFF);
+	KUNIT_EXPECT_EQ(test, fallback->port_pme_turn_off, PORT_T8103_PME_TURN_OFF);
+	KUNIT_EXPECT_EQ(test, t8103->port_pme_turn_off, 0x0008cU);
+	KUNIT_EXPECT_EQ(test, t8152->port_pme_turn_off, PORT_PME_TURN_OFF);
+	KUNIT_EXPECT_EQ(test, t8152->port_pme_turn_off, 0x00088U);
+}
 static void apple_pcie_t8103_s2r_noirq_match_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -266,6 +289,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
 	KUNIT_CASE(apple_pcie_shutdown_quiesces_sleep_works_test),
 	KUNIT_CASE(apple_pcie_radio_sleep_managed_test),
+	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
