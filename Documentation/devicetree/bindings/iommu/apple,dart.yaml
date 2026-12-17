@@ -163,8 +163,12 @@ properties:
         - description: Last address of a range
     description:
       The address filter the loader programs into the dapf registers, one
-      entry per range. A sleep that reaches the hardware clears it, and the
-      DART writes it back before its consumer's firmware starts again.
+      entry per range. When a "dapf" register window is present, a sleep that
+      reaches the hardware clears it, and the DART writes it back before its
+      consumer's firmware starts again. When no "dapf" register window is
+      present, the driver does not write filter registers and uses the ranges
+      only to identity-map those MMIO windows when narrowing a live bypassed
+      stream into strict translation.
 
   apple,dapf-r20:
     $ref: /schemas/types.yaml#/definitions/uint32-array
