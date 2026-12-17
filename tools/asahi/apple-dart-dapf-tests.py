@@ -51,11 +51,12 @@ struct apple_dart {
     u32 *dapf_ctrl, *dapf_r20;
 };
 static bool has_ranges, has_r20, force_replay, map_failure;
+static bool has_window = true;
 static int count, ctrl_count, maps, allocations;
 static int r0_count = -1;
 static struct resource region;
 static struct resource *platform_get_resource_byname(struct platform_device *p, int type, const char *name)
-{ return &region; }
+{ return has_window ? &region : NULL; }
 static size_t resource_size(struct resource *r) { return r->size; }
 static bool of_property_present(struct device_node *n, const char *name)
 {
@@ -117,14 +118,18 @@ static void row(const char *name, bool ranges, int nr, bool r20, int ctrl, bool 
         assert(dart.dapf_count==0 && !dart.dapf && allocations==0);
     }
     if (!expected && ranges) {
-        assert(dart.dapf_count==(unsigned)nr/2 && allocations==3);
-        assert(dart.dapf_ranges[0]==0x1000);
-        assert(dart.dapf_r20[0]==(r20 ? 3u : 1u));
-        for (unsigned int i = 0; i < dart.dapf_count; ++i) {
-            u32 expected_ctrl = r0_count == nr / 2 ? 0x35u : 0x31u;
-            if (ctrl >= 0)
-                expected_ctrl = 0x33u + 2 * i;
-            assert(dart.dapf_ctrl[i] == expected_ctrl);
+        if (!has_window) {
+            assert(dart.dapf_count == 0 && !dart.dapf && allocations == 0);
+        } else {
+            assert(dart.dapf_count==(unsigned)nr/2 && allocations==3);
+            assert(dart.dapf_ranges[0]==0x1000);
+            assert(dart.dapf_r20[0]==(r20 ? 3u : 1u));
+            for (unsigned int i = 0; i < dart.dapf_count; ++i) {
+                u32 expected_ctrl = r0_count == nr / 2 ? 0x35u : 0x31u;
+                if (ctrl >= 0)
+                    expected_ctrl = 0x33u + 2 * i;
+                assert(dart.dapf_ctrl[i] == expected_ctrl);
+            }
         }
     }
     free(dart.dapf_ranges);
@@ -155,22 +160,51 @@ int main(void)
     r0_count = 2;
     row("r0 config words", true, 4, false, -1, false, 0x100, false, 0, 1);
     row("ctrl overrides r0", true, 4, false, 2, false, 0x100, false, 0, 1);
+    has_window = false;
+    r0_count = -1;
+    row("mapping-only without window", true, 4, false, -1, false, 0, false, 0, 0);
+    row("no window with r20", true, 4, true, -1, false, 0, false, -EINVAL, 0);
+    row("no window with ctrl", true, 4, false, 2, false, 0, false, -EINVAL, 0);
+    row("no window with replay", true, 4, false, -1, true, 0, false, -EINVAL, 0);
+    r0_count = 2;
+    row("no window with r0", true, 4, false, -1, false, 0, false, -EINVAL, 0);
+    r0_count = -1;
+    has_window = true;
     puts("DAPF parser optional/rejection controls passed");
     return 0;
 }
 '''
 
 
+NO_RANGES_BLOCK = r'\tif \(!of_property_present\(np, "apple,dapf-ranges"\)\) \{\n.*?\n\t\}'
+NO_WINDOW_BLOCK = r'\tif \(!res\) \{\n.*?\n\t\}'
+
 MUTATIONS = {
-    'ignore-replay': ('of_property_read_bool(np, "apple,restore-on-power-up")', 'false'),
-    'ignore-orphan': ('of_property_present(np, "apple,dapf-r20")', 'false'),
-    'ignore-orphan-r0': ('of_property_present(np, "apple,dapf-r0") ||', 'false ||'),
-    'ignore-r0': ('of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count', 'false'),
-    'ignore-orphan-ctrl': ('of_property_present(np, "apple,dapf-ctrl") ||', 'false ||'),
-    'skip-ctrl-length': ('of_property_count_u32_elems(np, "apple,dapf-ctrl") != dart->dapf_count',
+    'ignore-replay': (NO_RANGES_BLOCK,
+                      'of_property_read_bool(np, "apple,restore-on-power-up")', 'false'),
+    'ignore-orphan': (NO_RANGES_BLOCK,
+                      'of_property_present(np, "apple,dapf-r20")', 'false'),
+    'ignore-orphan-r0': (NO_RANGES_BLOCK,
+                         'of_property_present(np, "apple,dapf-r0") ||', 'false ||'),
+    'ignore-r0': (None,
+                  'of_property_count_u32_elems(np, "apple,dapf-r0") == dart->dapf_count', 'false'),
+    'ignore-orphan-ctrl': (NO_RANGES_BLOCK,
+                           'of_property_present(np, "apple,dapf-ctrl") ||', 'false ||'),
+    'ignore-no-window-replay': (NO_WINDOW_BLOCK,
+                                'of_property_read_bool(np, "apple,restore-on-power-up")', 'false'),
+    'ignore-no-window-r20': (NO_WINDOW_BLOCK,
+                             'of_property_present(np, "apple,dapf-r20")', 'false'),
+    'ignore-no-window-r0': (NO_WINDOW_BLOCK,
+                            'of_property_present(np, "apple,dapf-r0") ||', 'false ||'),
+    'ignore-no-window-ctrl': (NO_WINDOW_BLOCK,
+                              'of_property_present(np, "apple,dapf-ctrl") ||', 'false ||'),
+    'reject-mapping-only': (NO_WINDOW_BLOCK, 'return 0;', 'return -EINVAL;'),
+    'skip-ctrl-length': (None,
+                         'of_property_count_u32_elems(np, "apple,dapf-ctrl") != dart->dapf_count',
                          'false'),
-    'ignore-ctrl': ('if (dart->dapf_has_ctrl)', 'if (false)'),
-    'wrong-default-ctrl': ('dart->dapf_ctrl[i] = DART_DAPF_CONFIG;', 'dart->dapf_ctrl[i] = 0;'),
+    'ignore-ctrl': (None, 'if (dart->dapf_has_ctrl)', 'if (false)'),
+    'wrong-default-ctrl': (None, 'dart->dapf_ctrl[i] = DART_DAPF_CONFIG;',
+                           'dart->dapf_ctrl[i] = 0;'),
 }
 
 
@@ -188,10 +222,19 @@ def main():
         if count != 1:
             raise RuntimeError('missing-guard mutation did not apply exactly once')
     elif a.mutation:
-        old, new = MUTATIONS[a.mutation]
-        if body.count(old) != 1:
-            raise RuntimeError('mutation did not apply exactly once')
-        body = body.replace(old, new)
+        scope, old, new = MUTATIONS[a.mutation]
+        if scope is None:
+            if body.count(old) != 1:
+                raise RuntimeError('mutation did not apply exactly once')
+            body = body.replace(old, new)
+        else:
+            matches = list(re.finditer(scope, body, flags=re.S))
+            if len(matches) != 1:
+                raise RuntimeError('mutation scope did not match exactly once')
+            block = matches[0].group(0)
+            if block.count(old) != 1:
+                raise RuntimeError('mutation did not apply exactly once inside scope')
+            body = body[:matches[0].start()] + block.replace(old, new) + body[matches[0].end():]
     constants = re.findall(r'^#define DART_DAPF_(?:STRIDE|CONFIG)\s+[^\n]+', source, re.M)
     if len(constants) != 2:
         raise RuntimeError('production DAPF definitions not found')
