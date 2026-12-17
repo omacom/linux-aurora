@@ -4227,6 +4227,13 @@ static void apple_dart_test_sleep_passthrough_balance(struct kunit *test)
 	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
 		extras[i] = kunit_kzalloc(test, sizeof(*extras[i]), GFP_KERNEL);
 		KUNIT_ASSERT_NOT_NULL(test, extras[i]);
+	}
+	/*
+	 * Register only after every allocation succeeded: a fatal assertion
+	 * above would skip the unregister loop and leave the registry pointing
+	 * at test-managed memory.
+	 */
+	for (i = 0; i < DART_MAX_SLEEP_PASSTHROUGH; i++) {
 		if (apple_dart_sleep_passthrough_register(extras[i]) == 0)
 			filled++;
 		else
