@@ -5999,10 +5999,120 @@ static bool apple_dart_mtp_region_valid(const struct apple_dart *dart,
  * replace the open hardware bypass with a strict 1:1 DMA domain over only
  * those reserved carveouts.
  */
+/* Upper bound on apple,dapf-ranges entries accepted during live MTP narrowing. */
+#define DART_MTP_MAX_DAPF_RANGES 32
+
+static bool apple_dart_mtp_needs_dapf(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen)
+{
+	if (!dart)
+		return false;
+	if (dart->dapf)
+		return true;
+	if (!client || !of_device_is_compatible(client, "apple,mtp"))
+		return false;
+	return chosen &&
+	       of_property_match_string(chosen,
+					"linux-enablement-mac,dapf-handoff",
+					"/arm-io/mtp") >= 0;
+}
+
+/*
+ * Round an inclusive DAPF filter window [raw_start, raw_end] outward to
+ * @dart's page size and verify that it can be identity-mapped in @dart's
+ * translated page table without overflowing or overlapping reserved DRAM.
+ * Unlike apple_dart_mtp_region_valid(), this permits SoC MMIO windows outside
+ * the DMA allocator aperture [dma_min, dma_max] when a 4-level table is used
+ * (4-level T8110 DARTs translate from DVA 0).
+ */
+static bool apple_dart_mtp_dapf_page_range(const struct apple_dart *dart,
+					   u64 raw_start, u64 raw_end,
+					   const struct resource *dram,
+					   int n_dram, phys_addr_t *page_start,
+					   size_t *page_len)
+{
+	u64 mask, pstart, pend, len;
+	u32 eff_ias;
+	int i;
+
+	if (!dart || dart->dma_offset || dart->pgsize != PAGE_SIZE ||
+	    !is_power_of_2(dart->pgsize) || !dart->dma_max)
+		return false;
+	if (raw_start > raw_end)
+		return false;
+
+	mask = dart->pgsize - 1;
+	pstart = raw_start & ~mask;
+	pend = raw_end | mask;
+	if (!pstart || check_add_overflow(pend - pstart, 1ULL, &len) || len > SIZE_MAX)
+		return false;
+
+	if (dart->ias >= 64 || dart->oas >= 64)
+		return false;
+	eff_ias = min_t(u32, dart->ias, fls64(dart->dma_max));
+	if (pend >= BIT_ULL(eff_ias) || pend >= BIT_ULL(dart->oas))
+		return false;
+	if ((pstart < dart->dma_min || pend > dart->dma_max) && !dart->four_level)
+		return false;
+
+	for (i = 0; i < n_dram; i++) {
+		if (pstart <= dram[i].end && pend >= dram[i].start)
+			return false;
+	}
+
+	if (page_start)
+		*page_start = pstart;
+	if (page_len)
+		*page_len = len;
+	return true;
+}
+
+static bool apple_dart_mtp_dapf_valid(const struct apple_dart *dart,
+				      const struct device_node *client,
+				      const struct device_node *chosen,
+				      const struct resource *dram, int n_dram,
+				      const char **reason)
+{
+	const struct device_node *np = dart && dart->dev ? dart->dev->of_node : NULL;
+	int i, n;
+
+	if (!np || !of_property_present(np, "apple,dapf-ranges")) {
+		if (apple_dart_mtp_needs_dapf(dart, client, chosen)) {
+			if (reason)
+				*reason = "active DAPF handoff without apple,dapf-ranges";
+			return false;
+		}
+		return true;
+	}
+
+	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
+	if (n <= 0 || n % 2 || n / 2 > DART_MTP_MAX_DAPF_RANGES) {
+		if (reason)
+			*reason = "invalid apple,dapf-ranges entry count";
+		return false;
+	}
+
+	for (i = 0; i < n; i += 2) {
+		u64 start, end;
+
+		if (of_property_read_u64_index(np, "apple,dapf-ranges", i, &start) ||
+		    of_property_read_u64_index(np, "apple,dapf-ranges", i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    NULL, NULL)) {
+			if (reason)
+				*reason = "invalid apple,dapf-ranges window";
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 {
 	struct device_node *client __free(device_node) = NULL;
 	struct resource regions[8];
+	const char *reason = NULL;
 	u32 cells[4 * 5];
 	int i, j, count, mem_count, n_regions = 0;
 
@@ -6078,7 +6188,34 @@ static bool apple_dart_mtp_can_narrow(const struct apple_dart *dart)
 		if (!covered)
 			return false;
 	}
+
+	if (!apple_dart_mtp_dapf_valid(dart, client, of_chosen, regions, n_regions,
+				       &reason)) {
+		dev_warn(dart->dev, "Skipping live MTP narrowing: %s; keeping bypass\n",
+			 reason);
+		return false;
+	}
 	return true;
+}
+
+static int apple_dart_mtp_add_resv_region(struct list_head *head,
+					  phys_addr_t start, size_t length,
+					  int prot)
+{
+	struct iommu_resv_region *existing, *region;
+
+	list_for_each_entry(existing, head, list) {
+		if (existing->type == IOMMU_RESV_DIRECT &&
+		    existing->start == start && existing->length == length)
+			return 0;
+	}
+
+	region = iommu_alloc_resv_region(start, length, prot,
+					 IOMMU_RESV_DIRECT, GFP_KERNEL);
+	if (!region)
+		return -ENOMEM;
+	list_add_tail(&region->list, head);
+	return 0;
 }
 
 static void apple_dart_get_mtp_resv_regions(struct device *dev,
@@ -6086,8 +6223,9 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct device_node *client __free(device_node) = NULL;
+	struct resource dram[8];
 	struct apple_dart *dart;
-	int i, mem_count;
+	int i, mem_count, n_dram = 0, n_dapf;
 
 	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
 		return;
@@ -6103,9 +6241,7 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 	for (i = 0; i < mem_count; i++) {
 		struct device_node *mem __free(device_node) =
 			of_parse_phandle(client, "memory-region", i);
-		struct iommu_resv_region *existing, *region;
 		struct resource res;
-		bool dup = false;
 
 		if (!mem || !of_property_read_bool(mem, "no-map") ||
 		    of_property_read_bool(mem, "reusable") ||
@@ -6113,24 +6249,32 @@ static void apple_dart_get_mtp_resv_regions(struct device *dev,
 			continue;
 		if (!apple_dart_mtp_region_valid(dart, res.start, resource_size(&res)))
 			continue;
-
-		list_for_each_entry(existing, head, list) {
-			if (existing->type == IOMMU_RESV_DIRECT &&
-			    existing->start == res.start &&
-			    existing->length == resource_size(&res)) {
-				dup = true;
-				break;
-			}
-		}
-		if (dup)
-			continue;
-
-		region = iommu_alloc_resv_region(res.start, resource_size(&res),
-						 IOMMU_READ | IOMMU_WRITE,
-						 IOMMU_RESV_DIRECT, GFP_KERNEL);
-		if (!region)
+		if (n_dram < ARRAY_SIZE(dram))
+			dram[n_dram++] = res;
+		if (apple_dart_mtp_add_resv_region(head, res.start, resource_size(&res),
+						   IOMMU_READ | IOMMU_WRITE))
 			return;
-		list_add_tail(&region->list, head);
+	}
+
+	n_dapf = of_property_count_u64_elems(dart->dev->of_node, "apple,dapf-ranges");
+	if (n_dapf <= 0 || n_dapf % 2 || n_dapf / 2 > DART_MTP_MAX_DAPF_RANGES)
+		return;
+
+	for (i = 0; i < n_dapf; i += 2) {
+		phys_addr_t pstart;
+		size_t plen;
+		u64 start, end;
+
+		if (of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i, &start) ||
+		    of_property_read_u64_index(dart->dev->of_node, "apple,dapf-ranges",
+					       i + 1, &end) ||
+		    !apple_dart_mtp_dapf_page_range(dart, start, end, dram, n_dram,
+						    &pstart, &plen))
+			continue;
+		if (apple_dart_mtp_add_resv_region(head, pstart, plen,
+						   IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO))
+			return;
 	}
 }
 
@@ -6921,8 +7065,16 @@ static int apple_dart_dapf_parse(struct platform_device *pdev, struct apple_dart
 	}
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf");
-	if (!res)
-		return dev_err_probe(dev, -EINVAL, "DAPF replay needs a dapf register window\n");
+	if (!res) {
+		if (of_property_present(np, "apple,dapf-r20") ||
+		    of_property_present(np, "apple,dapf-ctrl") ||
+		    of_property_present(np, "apple,dapf-r0") ||
+		    of_property_read_bool(np, "apple,restore-on-power-up"))
+			return dev_err_probe(dev, -EINVAL,
+					     "DAPF replay needs a dapf register window\n");
+		/* Mapping-only ranges (no hardware replay) are parsed on demand. */
+		return 0;
+	}
 	n = of_property_count_u64_elems(np, "apple,dapf-ranges");
 	if (n <= 0 || n % 2)
 		return dev_err_probe(dev, -EINVAL, "apple,dapf-ranges needs start and end pairs\n");
@@ -6986,7 +7138,7 @@ static void apple_dart_dapf_replay(struct apple_dart *dart, bool always)
 		apple_dart_dapf_t8020_replay(dart, always);
 		return;
 	}
-	if (!dart->dapf_count)
+	if (!dart->dapf || !dart->dapf_count)
 		return;
 	if (!always && apple_dart_dapf_holds(dart))
 		return;
