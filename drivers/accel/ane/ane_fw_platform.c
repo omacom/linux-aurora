@@ -1035,31 +1035,35 @@ EXPORT_SYMBOL_GPL(ane_fw_platform_build);
 /*
  * Whether the boot loader handed this ANE's preloaded firmware over for the
  * driver to cold-start: two available firmware-text/firmware-data reserved
- * regions, their device addresses, the preload marker and the raw-boot
- * evidence in /chosen. Only the DT is read. A SoC whose ANE also has a legacy
- * path (T8112) takes the shared backend only with all of them.
+ * regions whose physical ranges and device addresses match @soc (or one of
+ * its next_build entries), the preload marker and the raw-boot evidence in
+ * /chosen. Only the DT and reserved-memory ranges are read. A SoC whose ANE
+ * also has a legacy path (T8112) takes the shared backend only when the
+ * handed-over layout matches a supported preload build; an older stub layout
+ * stays on the legacy H14 path.
  */
-bool ane_fw_preload_handoff(struct device_node *np)
+bool ane_fw_preload_handoff(struct device_node *np,
+			    const struct ane_fw_platform *soc)
 {
+	u64 phys[2], size[2], dva[2];
 	unsigned int i;
 
-	if (!np || !of_property_read_bool(np, "apple,firmware-preloaded") ||
+	if (!np || !soc || !of_property_read_bool(np, "apple,firmware-preloaded") ||
 	    of_property_count_u32_elems(np, "memory-region") != 2 ||
 	    of_property_count_strings(np, "memory-region-names") != 2 ||
 	    of_property_count_u64_elems(np, "apple,firmware-iovas") != 2 ||
+	    of_property_read_u64_array(np, "apple,firmware-iovas", dva, 2) ||
 	    !ane_fw_raw_boot())
 		return false;
 	for (i = 0; i < 2; i++) {
-		struct device_node *mem __free(device_node) =
-			of_parse_phandle(np, "memory-region", i);
 		const char *name;
 
-		if (!mem || !of_device_is_available(mem) ||
-		    of_property_read_string_index(np, "memory-region-names", i, &name) ||
-		    strcmp(name, i ? "firmware-data" : "firmware-text"))
+		if (of_property_read_string_index(np, "memory-region-names", i, &name) ||
+		    strcmp(name, i ? "firmware-data" : "firmware-text") ||
+		    ane_fw_preload_range(np, i, &phys[i], &size[i]))
 			return false;
 	}
-	return true;
+	return ane_fw_preload_layout_matches(soc, phys, size, dva);
 }
 EXPORT_SYMBOL_GPL(ane_fw_preload_handoff);
 
