@@ -286,6 +286,7 @@ static int apple_dart_sleep_writer_get(struct apple_dart *d) { (void)d; writer_r
 static void apple_dart_sleep_writer_put(struct apple_dart *d, int gate)
 { (void)d; assert(gate==writer_gate && writer_refs>0); writer_refs--; }
 static void apple_dart_sleep_release_failed(void) { abort(); }
+static void apple_dart_sleep_passthrough_unregister(struct apple_dart *d) { (void)d; }
 /* Attach and map flushes: nothing is retired, so no retirement record. */
 struct apple_dart_retire;
 static void apple_dart_retire_fail(struct apple_dart_retire *retire,

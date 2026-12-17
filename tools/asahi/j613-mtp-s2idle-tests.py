@@ -25,7 +25,7 @@ pre=r'''
 static int pm_suspend_target_state=1;
 struct device {void *data,*of_node;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,sleep_passthrough_failed,pmp_sleep_managed,pmp_wake_gated,cio_sleep,keep_live,m5_sleep_owner,display_dark,v27_noirq_skip,display_unpowered,locked,restore_pending;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;void *rtk;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -80,6 +80,11 @@ int main(void){
  a.tcr=0;assert(apple_dart_system_suspend(&d)==-EIO);a.tcr=3;
  assert(!apple_dart_system_suspend(&d));a.tcr=0;assert(apple_dart_system_resume(&d)==-EIO&&a.tcr==0);
  a.live_mtp=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
+ // A failed sleep pass-through restore refuses non-s2idle sleeps while allowing s2idle.
+ a.sleep_passthrough_failed=true;
+ assert(apple_dart_system_suspend(&d)==7);
+ pm_suspend_target_state=2;assert(apple_dart_system_suspend(&d)==-EIO);
+ pm_suspend_target_state=1;a.sleep_passthrough_failed=false;forced_suspend=1;
  // A PMP DART left off by a failed wake keeps its runtime PM state; any other DART, or this one after a good wake, does not.
  a.pmp_sleep_managed=a.pmp_wake_gated=true;assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==1&&forced_resume==1);
  a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
