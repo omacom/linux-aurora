@@ -72,6 +72,8 @@ struct apple_dcp {
  struct desktop *desktop;
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
+ bool panel_cold_poweron;
+ struct delayed_work swap_watchdog_wq;
  bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
  bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
@@ -112,12 +114,24 @@ static void iomfb_poweron_h17p(struct apple_dcp *p) { enable_pipe(p); }
 static void iomfb_poweron_v27(struct apple_dcp *p) { enable_pipe(p); }
 #define POWER_STUB(name) static void name(struct apple_dcp *p) { (void)p; }
 POWER_STUB(iomfb_poweron_v12_3)
-POWER_STUB(iomfb_poweron_v13_3)
+static bool dcp_panel_handover_taken;
+static unsigned legacy_on,legacy_off;
+static void _dcp_poweroff(struct apple_dcp *d,bool unplugged)
+{
+ assert(!unplugged && d->fw_compat==DCP_FIRMWARE_V_13_5 && !legacy_on);
+ legacy_off++;
+}
+static void iomfb_poweron_v13_3(struct apple_dcp *d)
+{
+ assert(!d->panel_cold_poweron);
+ legacy_on++;
+}
 POWER_STUB(iomfb_poweron_v14_7_0)
 POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+POWER_STUB(av_service_disconnect)
 /* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
 POWER_STUB(dcp_hdmi_off_hold_end)
 /* The T8142 external-display hold (dcp.c) is tested on hardware. */
@@ -201,6 +215,15 @@ int main(void)
  /* A pipe whose link work after a sleep is still running stays off. */
  d=fresh(DCP_FIRMWARE_H17P);p.data=&d;d.ext_relinking=true;
  dcp_poweron(&p);assert(!d.pipe_enabled_h17p && !powers && !dpms_calls && !fallbacks);
+ /* A lit 13.5 handover needs a single cycle before the first power-on. */
+ d=fresh(DCP_FIRMWARE_V_13_5);p.data=&d;d.panel_cold_poweron=true;
+ dcp_poweron(&p);
+ assert(dcp_panel_handover_taken && legacy_off==1 && legacy_on==1);
+ dcp_poweron(&p);
+ assert(legacy_off==1 && legacy_on==2);
+ d=fresh(DCP_FIRMWARE_V_13_5);p.data=&d;
+ dcp_poweron(&p);
+ assert(legacy_off==1 && legacy_on==3);
  puts("coldboot/late-hint/fallback, ready restore, error, M4 and relinking callback paths PASS");
 }
 '''
@@ -235,6 +258,8 @@ static int iomfb_configure_backlight_h17p(struct apple_dcp *dcp,u32 max,bool inh
 }
 '''
     funcs = ['dcp_uses_soft_dpms']
+    if 'static void dcp_cycle_handed_over_panel(' in source:
+        funcs.append('dcp_cycle_handed_over_panel')
     if 'static void _dcp_poweron(' in source:
         funcs.append('_dcp_poweron')
     funcs.extend(('dcp_poweron', 'dcp_work_backlight_fallback'))
@@ -280,6 +305,8 @@ def main():
             guard = '\t\tif (!dcp_backlight_active(dcp))\n\t\t\treturn 0;\n'
             warning = '\t\tif (ret)\n\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
             controls = (
+                ('missed-panel-cycle', '\tdcp_cycle_handed_over_panel(dcp);', '',
+                 '!d->panel_cold_poweron'),
                 ('unready-restore', guard, '', 'dpms_calls==0 && warnings==0 && kicks==0'),
                 ('premature-control', guard, '\t\tdcp->backlight.state.controlled = true;\n' + guard,
                  '!d.backlight.state.ready && !d.backlight.state.controlled'),
