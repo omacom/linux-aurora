@@ -712,6 +712,109 @@ static void mca_cluster_saved_kind_consumer_playback_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mca_cluster_saved_kind(be_cl), (u8)0);
 }
 
+struct mca_probe_stub_state {
+	struct device *pd_attach_ret;
+	struct device *last_detached;
+	int reset_ret;
+	unsigned int detach_calls;
+	unsigned int rearm_calls;
+};
+
+static struct device *mca_test_pd_attach_stub(struct device *dev, unsigned int id)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	return st->pd_attach_ret;
+}
+
+static void mca_test_pd_detach_stub(struct device *dev, bool power_off)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	st->detach_calls++;
+	st->last_detached = dev;
+}
+
+static int mca_test_reset_stub(struct reset_control *rstc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	return st->reset_ret;
+}
+
+static int mca_test_rearm_stub(struct reset_control *rstc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct mca_probe_stub_state *st = test->priv;
+
+	if (rstc)
+		st->rearm_calls++;
+	return 0;
+}
+
+static void mca_probe_pd_attach_preserves_defer_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_probe_stub_state st = {
+		.pd_attach_ret = ERR_PTR(-EPROBE_DEFER),
+	};
+	int i, ret;
+
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].pd_dev = NULL;
+	mca->rstc = (struct reset_control *)0x1;
+	test->priv = &st;
+
+	kunit_activate_static_stub(test, mca_pd_attach_by_id, mca_test_pd_attach_stub);
+	kunit_activate_static_stub(test, mca_pd_detach, mca_test_pd_detach_stub);
+	kunit_activate_static_stub(test, mca_reset_control_rearm, mca_test_rearm_stub);
+
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	KUNIT_EXPECT_EQ(test, ret, -EPROBE_DEFER);
+	KUNIT_EXPECT_NULL(test, mca->pd_link);
+	KUNIT_EXPECT_NULL(test, mca->rstc);
+
+	apple_mca_release(mca);
+	KUNIT_EXPECT_EQ(test, st.detach_calls, 0U);
+	KUNIT_EXPECT_EQ(test, st.rearm_calls, 0U);
+}
+
+static void mca_probe_reset_failure_skips_rearm_test(struct kunit *test)
+{
+	struct mca_test_env *env = mca_test_env_alloc(test);
+	struct mca_data *mca = env->mca;
+	struct mca_probe_stub_state st = {
+		.pd_attach_ret = env->pd_dev[0],
+		.reset_ret = -ETIMEDOUT,
+	};
+	int i, ret;
+
+	for (i = 0; i < mca->nclusters; i++)
+		mca->clusters[i].pd_dev = NULL;
+	mca->rstc = (struct reset_control *)0x1;
+	test->priv = &st;
+
+	kunit_activate_static_stub(test, mca_pd_attach_by_id, mca_test_pd_attach_stub);
+	kunit_activate_static_stub(test, mca_pd_detach, mca_test_pd_detach_stub);
+	kunit_activate_static_stub(test, mca_reset_control_reset, mca_test_reset_stub);
+	kunit_activate_static_stub(test, mca_reset_control_rearm, mca_test_rearm_stub);
+
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, mca->rstc);
+
+	apple_mca_release(mca);
+	KUNIT_EXPECT_NULL(test, mca->pd_link);
+	KUNIT_EXPECT_NULL(test, mca->pd_dev);
+	KUNIT_EXPECT_EQ(test, st.detach_calls, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, st.last_detached, env->pd_dev[0]);
+	KUNIT_EXPECT_EQ(test, st.rearm_calls, 0U);
+}
+
 static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_rx_delay_of_ports),
 	KUNIT_CASE(mca_capture_lap_by_time),
@@ -731,6 +834,8 @@ static struct kunit_case mca_capture_sync_cases[] = {
 	KUNIT_CASE(mca_pointer_xrun_skips_capture_sync_test),
 	KUNIT_CASE(mca_fe_hw_free_after_clk_provider_flip_test),
 	KUNIT_CASE(mca_cluster_saved_kind_consumer_playback_test),
+	KUNIT_CASE(mca_probe_pd_attach_preserves_defer_test),
+	KUNIT_CASE(mca_probe_reset_failure_skips_rearm_test),
 	{}
 };
 

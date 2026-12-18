@@ -24,6 +24,7 @@
  *
  */
 
+#include <drm/drm_drv.h>
 #include <drm/drm_gem_ttm_helper.h>
 
 #include "nouveau_drv.h"
@@ -43,21 +44,30 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	struct ttm_buffer_object *bo = vma->vm_private_data;
+	struct drm_device *ddev = bo->base.dev;
 	pgprot_t prot;
 	vm_fault_t ret;
+	int idx;
 
 	ret = ttm_bo_vm_reserve(bo, vmf);
 	if (ret)
 		return ret;
 
-	ret = nouveau_ttm_fault_reserve_notify(bo);
-	if (ret)
-		goto error_unlock;
-
-	nouveau_bo_del_io_reserve_lru(bo);
 	prot = vma_get_page_prot(vma);
-	ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
-	nouveau_bo_add_io_reserve_lru(bo);
+	if (drm_dev_enter(ddev, &idx)) {
+		ret = nouveau_ttm_fault_reserve_notify(bo);
+		if (ret) {
+			drm_dev_exit(idx);
+			goto error_unlock;
+		}
+
+		nouveau_bo_del_io_reserve_lru(bo);
+		ret = ttm_bo_vm_fault_reserved(vmf, prot, TTM_BO_VM_NUM_PREFAULT);
+		nouveau_bo_add_io_reserve_lru(bo);
+		drm_dev_exit(idx);
+	} else {
+		ret = ttm_bo_vm_dummy_page(vmf, prot);
+	}
 	if (ret == VM_FAULT_RETRY && !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
 		return ret;
 
@@ -93,13 +103,27 @@ static void nouveau_ttm_vram_mmap_put(struct ttm_buffer_object *bo)
 
 static void nouveau_ttm_vm_open(struct vm_area_struct *vma)
 {
-	ttm_bo_vm_open(vma);
-	nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int idx;
+
+	if (drm_dev_enter(bo->base.dev, &idx)) {
+		ttm_bo_vm_open(vma);
+		nouveau_ttm_vram_mmap_get(bo);
+		drm_dev_exit(idx);
+	} else {
+		drm_gem_object_get(&bo->base);
+	}
 }
 
 static void nouveau_ttm_vm_close(struct vm_area_struct *vma)
 {
-	nouveau_ttm_vram_mmap_put(vma->vm_private_data);
+	struct ttm_buffer_object *bo = vma->vm_private_data;
+	int idx;
+
+	if (drm_dev_enter(bo->base.dev, &idx)) {
+		nouveau_ttm_vram_mmap_put(bo);
+		drm_dev_exit(idx);
+	}
 	ttm_bo_vm_close(vma);
 }
 
@@ -107,21 +131,30 @@ static int nouveau_ttm_vm_access(struct vm_area_struct *vma, unsigned long addr,
 				 void *buf, int len, int write)
 {
 	struct ttm_buffer_object *bo = vma->vm_private_data;
-	int ret;
+	int idx, ret;
+
+	if (!drm_dev_enter(bo->base.dev, &idx))
+		return -EIO;
 
 	nouveau_ttm_vram_mmap_get(bo);
 	ret = ttm_bo_vm_access(vma, addr, buf, len, write);
 	nouveau_ttm_vram_mmap_put(bo);
+	drm_dev_exit(idx);
 	return ret;
 }
 
 static int nouveau_gem_object_mmap(struct drm_gem_object *gem,
 				   struct vm_area_struct *vma)
 {
-	int ret = drm_gem_ttm_mmap(gem, vma);
+	int idx, ret;
 
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+
+	ret = drm_gem_ttm_mmap(gem, vma);
 	if (!ret)
 		nouveau_ttm_vram_mmap_get(vma->vm_private_data);
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -136,13 +169,31 @@ void
 nouveau_gem_object_del(struct drm_gem_object *gem)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
-	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct device *dev = drm->dev->dev;
+	struct nouveau_drm *drm;
+	struct device *dev;
+	int dev_index;
 	int ret;
 
+	if (!drm_dev_enter(gem->dev, &dev_index)) {
+		/* TTM lives until final DRM release. Leave the PCI device asleep. */
+		ttm_bo_fini(&nvbo->bo);
+		return;
+	}
+
+	drm = nouveau_bdev(nvbo->bo.bdev);
+	dev = drm->dev->dev;
+
 	ret = pm_runtime_get_sync(dev);
-	if (WARN_ON(ret < 0 && ret != -EACCES)) {
+	if (ret < 0 && ret != -EACCES) {
+		/* The link can vanish between drm_dev_enter() and resume.
+		 * The final GEM put will not be retried after unplug.
+		 */
+		if (nvkm_device_is_gone(drm->nvkm))
+			ttm_bo_fini(&nvbo->bo);
+		else
+			NV_ERROR(drm, "failed to resume for GEM release: %d\n", ret);
 		pm_runtime_put_autosuspend(dev);
+		drm_dev_exit(dev_index);
 		return;
 	}
 
@@ -150,10 +201,11 @@ nouveau_gem_object_del(struct drm_gem_object *gem)
 
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
+	drm_dev_exit(dev_index);
 }
 
-int
-nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+static int
+nouveau_gem_object_open_live(struct drm_gem_object *gem, struct drm_file *file_priv)
 {
 	struct nouveau_cli *cli = nouveau_cli(file_priv);
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
@@ -190,6 +242,21 @@ nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
 	pm_runtime_put_autosuspend(dev);
 out:
 	ttm_bo_unreserve(&nvbo->bo);
+	return ret;
+}
+
+int
+nouveau_gem_object_open(struct drm_gem_object *gem, struct drm_file *file_priv)
+{
+	int idx, ret;
+
+	/* PRIME handle creation follows the import callback. The client
+	 * and its VMM must still be present when we install the mapping.
+	 */
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+	ret = nouveau_gem_object_open_live(gem, file_priv);
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -241,36 +308,62 @@ nouveau_gem_object_unmap(struct nouveau_bo *nvbo, struct nouveau_vma *vma)
 void
 nouveau_gem_object_close(struct drm_gem_object *gem, struct drm_file *file_priv)
 {
-	struct nouveau_cli *cli = nouveau_cli(file_priv);
+	struct nouveau_cli *cli;
 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
-	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct device *dev = drm->dev->dev;
-	struct nouveau_vmm *vmm = nouveau_cli_vmm(cli);
+	struct nouveau_drm *drm;
+	struct device *dev;
+	struct nouveau_vmm *vmm;
 	struct nouveau_vma *vma;
+	int dev_index;
 	int ret;
 
-	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+	if (!drm_dev_enter(gem->dev, &dev_index))
 		return;
 
+	cli = nouveau_cli(file_priv);
+	drm = nouveau_bdev(nvbo->bo.bdev);
+	dev = drm->dev->dev;
+	vmm = nouveau_cli_vmm(cli);
+
+	if (vmm->vmm.object.oclass < NVIF_CLASS_VMM_NV50)
+		goto out_exit;
+
 	if (nouveau_cli_uvmm(cli))
-		return;
+		goto out_exit;
 
 	ret = ttm_bo_reserve(&nvbo->bo, false, false, NULL);
 	if (ret)
-		return;
+		goto out_exit;
 
 	vma = nouveau_vma_find(nvbo, vmm);
 	if (vma) {
 		if (--vma->refs == 0) {
 			ret = pm_runtime_get_sync(dev);
-			if (!WARN_ON(ret < 0 && ret != -EACCES)) {
+			if (ret >= 0 || ret == -EACCES) {
 				nouveau_gem_object_unmap(nvbo, vma);
 				pm_runtime_mark_last_busy(dev);
+			} else if (!nvkm_device_is_gone(drm->nvkm)) {
+				NV_ERROR(drm, "failed to resume for GEM close: %d\n", ret);
 			}
 			pm_runtime_put_autosuspend(dev);
 		}
 	}
 	ttm_bo_unreserve(&nvbo->bo);
+
+out_exit:
+	drm_dev_exit(dev_index);
+}
+
+static int
+nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+{
+	int idx, ret;
+
+	if (!drm_dev_enter(gem->dev, &idx))
+		return -ENODEV;
+	ret = drm_gem_ttm_vmap(gem, map);
+	drm_dev_exit(idx);
+	return ret;
 }
 
 const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
@@ -281,7 +374,7 @@ const struct drm_gem_object_funcs nouveau_gem_object_funcs = {
 	.pin = nouveau_gem_prime_pin,
 	.unpin = nouveau_gem_prime_unpin,
 	.get_sg_table = nouveau_gem_prime_get_sg_table,
-	.vmap = drm_gem_ttm_vmap,
+	.vmap = nouveau_gem_object_vmap,
 	.vunmap = drm_gem_ttm_vunmap,
 	.mmap = nouveau_gem_object_mmap,
 	.vm_ops = &nouveau_ttm_vm_ops,

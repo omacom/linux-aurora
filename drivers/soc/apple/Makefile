@@ -71,6 +71,7 @@ apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \
 
 obj-$(CONFIG_APPLE_PMP) += apple-pmp.o
 apple-pmp-y := pmp.o pmp-export.o pmp-display.o pmp-telemetry.o
+obj-$(CONFIG_APPLE_PMP_T8103) += pmp-t8103.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) += t8132-platform-handoff.o t8132-platform-data.dtb.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_KUNIT_TEST) += t8132-platform-test.o
 

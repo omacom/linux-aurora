@@ -11,6 +11,7 @@
 #include <linux/ctype.h>
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
+#include <linux/math64.h>
 #include <linux/suspend.h>
 #include <linux/acpi.h>
 #include <linux/gpio/consumer.h>
@@ -58,6 +59,7 @@
 #define TPS_REG_CTRL_CONF		0x29
 #define TPS_REG_BOOT_STATUS		0x2D
 #define TPS_REG_RX_SOURCE_CAPS		0x30
+#define TPS_REG_ACTIVE_CONTRACT_RDO	0x35
 #define TPS_REG_POWER_STATUS		0x3f
 #define TPS_REG_PD_STATUS		0x40
 #define TPS_REG_RX_IDENTITY_SOP		0x48
@@ -106,6 +108,19 @@ struct tps6598x_rx_identity_reg {
 	struct usb_pd_identity identity;
 } __packed;
 
+/*
+ * Apple CD321x/SN201202x ACTIVE_CONTRACT_RDO (0x35): 8 bytes holding the
+ * active Request Data Object followed by the matching Power Data Object.
+ */
+struct cd321x_active_contract_reg {
+	__le32 rdo;
+	__le32 pdo;
+} __packed;
+
+/* TPS_REG_RX_SOURCE_CAPS (0x30): 1 count byte + up to 7 SPR PDOs */
+#define TPS_RX_SOURCE_CAPS_LEN		(1 + PDO_MAX_OBJECTS * sizeof(__le32))
+#define TPS_RX_SOURCE_CAPS_NUM_MASK	GENMASK(2, 0)
+
 /* Debounce delay for mode changes, in milliseconds */
 #define CD321X_DEBOUNCE_DELAY_MS 500
 
@@ -137,6 +152,14 @@ static const char *const modes[] = {
 static enum power_supply_property tps6598x_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_ONLINE,
+};
+
+static enum power_supply_property cd321x_psy_props[] = {
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
 };
 
 static const char *tps6598x_psy_name_prefix = "tps6598x-source-psy-";
@@ -303,6 +326,71 @@ static int tps6598x_connect(struct tps6598x *tps, u32 status)
 	return 0;
 }
 
+VISIBLE_IF_KUNIT void tps6598x_unregister_partner_pd(struct tps6598x *tps)
+{
+	if (tps->partner)
+		typec_partner_set_usb_power_delivery(tps->partner, NULL);
+	usb_power_delivery_unregister_capabilities(tps->partner_source_caps);
+	tps->partner_source_caps = NULL;
+	usb_power_delivery_unregister(tps->partner_pd);
+	tps->partner_pd = NULL;
+}
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_unregister_partner_pd);
+
+static int tps6598x_update_partner_source_caps(struct tps6598x *tps,
+					       const u32 *pdos,
+					       unsigned int nr_pdos)
+{
+	struct usb_power_delivery_capabilities_desc caps = {
+		.role = TYPEC_SOURCE,
+	};
+	struct usb_power_delivery_capabilities *cap;
+	int ret;
+
+	if (!tps->partner)
+		return 0;
+
+	if (!nr_pdos) {
+		tps6598x_unregister_partner_pd(tps);
+		return 0;
+	}
+
+	if (nr_pdos > PDO_MAX_OBJECTS)
+		nr_pdos = PDO_MAX_OBJECTS;
+
+	if (!tps->partner_pd) {
+		struct usb_power_delivery_desc desc = {
+			.revision = 0x300,
+		};
+		struct usb_power_delivery *pd;
+
+		pd = typec_partner_usb_power_delivery_register(tps->partner, &desc);
+		if (IS_ERR(pd))
+			return PTR_ERR(pd);
+
+		ret = typec_partner_set_usb_power_delivery(tps->partner, pd);
+		if (ret) {
+			usb_power_delivery_unregister(pd);
+			return ret;
+		}
+		tps->partner_pd = pd;
+	}
+
+	memcpy(caps.pdo, pdos, nr_pdos * sizeof(u32));
+
+	if (tps->partner_source_caps) {
+		usb_power_delivery_unregister_capabilities(tps->partner_source_caps);
+		tps->partner_source_caps = NULL;
+	}
+
+	cap = usb_power_delivery_register_capabilities(tps->partner_pd, &caps);
+	if (IS_ERR(cap))
+		return PTR_ERR(cap);
+
+	tps->partner_source_caps = cap;
+	return 0;
+}
+
 static void tps6598x_drop_partner(struct tps6598x *tps, u32 status)
 {
 	if (tps->partner_altmode_dp) {
@@ -310,6 +398,7 @@ static void tps6598x_drop_partner(struct tps6598x *tps, u32 status)
 		typec_unregister_altmode(tps->partner_altmode_dp);
 		tps->partner_altmode_dp = NULL;
 	}
+	tps6598x_unregister_partner_pd(tps);
 	if (!IS_ERR(tps->partner))
 		typec_unregister_partner(tps->partner);
 	tps->partner = NULL;
@@ -746,10 +835,180 @@ static bool tps6598x_read_power_status(struct tps6598x *tps)
 		dev_err(tps->dev, "failed to read power status: %d\n", ret);
 		return false;
 	}
-	tps->pwr_status = pwr_status;
+	WRITE_ONCE(tps->pwr_status, pwr_status);
 
 	if (tps->data->trace_power_status)
 		tps->data->trace_power_status(pwr_status);
+
+	return true;
+}
+
+VISIBLE_IF_KUNIT void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
+					      struct tipd_pd_contract *contract)
+{
+	memset(contract, 0, sizeof(*contract));
+
+	if (!TPS_POWER_STATUS_CONNECTION(pwr_status))
+		return;
+
+	switch (TPS_POWER_STATUS_PWROPMODE(pwr_status)) {
+	case TYPEC_PWR_MODE_PD:
+		if (!pdo)
+			return;
+		switch (pdo_type(pdo)) {
+		case PDO_TYPE_FIXED:
+			contract->voltage_uv = pdo_fixed_voltage(pdo) * 1000;
+			contract->current_max_ua = pdo_max_current(pdo) * 1000;
+			contract->current_now_ua = rdo_op_current(rdo) * 1000;
+			break;
+		case PDO_TYPE_VAR:
+			contract->voltage_uv = pdo_min_voltage(pdo) * 1000;
+			contract->current_max_ua = pdo_max_current(pdo) * 1000;
+			contract->current_now_ua = rdo_op_current(rdo) * 1000;
+			break;
+		case PDO_TYPE_BATT: {
+			unsigned int min_mv = pdo_min_voltage(pdo);
+
+			contract->voltage_uv = min_mv * 1000;
+			if (min_mv) {
+				contract->current_max_ua =
+					div_u64((u64)pdo_max_power(pdo) * 1000000ULL, min_mv);
+				contract->current_now_ua =
+					div_u64((u64)rdo_op_power(rdo) * 1000000ULL, min_mv);
+			}
+			break;
+		}
+		case PDO_TYPE_APDO:
+			switch (pdo_apdo_type(pdo)) {
+			case APDO_TYPE_PPS:
+				contract->voltage_uv =
+					((rdo >> RDO_PROG_VOLT_SHIFT) & RDO_PROG_VOLT_MASK) *
+					RDO_PROG_VOLT_MV_STEP * 1000;
+				contract->current_now_ua =
+					((rdo >> RDO_PROG_CURR_SHIFT) & RDO_PROG_CURR_MASK) *
+					RDO_PROG_CURR_MA_STEP * 1000;
+				contract->current_max_ua = pdo_pps_apdo_max_current(pdo) * 1000;
+				break;
+			case APDO_TYPE_EPR_AVS: {
+				unsigned int mv = FIELD_GET(RDO_SPR_AVS_VOLT, rdo) *
+						  RDO_SPR_AVS_OUT_VOLT_MV_STEP;
+				unsigned int pdp_w = pdo_epr_avs_apdo_pdp_w(pdo);
+
+				contract->voltage_uv = mv * 1000;
+				contract->current_now_ua = FIELD_GET(RDO_SPR_AVS_CURR, rdo) *
+							   RDO_SPR_AVS_CURR_MA_STEP * 1000;
+				if (mv)
+					contract->current_max_ua =
+						min_t(u64, 5000000ULL,
+						      div_u64((u64)pdp_w * 1000000000ULL, mv));
+				break;
+			}
+			case APDO_TYPE_SPR_AVS: {
+				unsigned int mv = FIELD_GET(RDO_SPR_AVS_VOLT, rdo) *
+						  RDO_SPR_AVS_OUT_VOLT_MV_STEP;
+
+				contract->voltage_uv = mv * 1000;
+				contract->current_now_ua = FIELD_GET(RDO_SPR_AVS_CURR, rdo) *
+							   RDO_SPR_AVS_CURR_MA_STEP * 1000;
+				contract->current_max_ua =
+					(mv > SPR_AVS_TIER1_MAX_VOLT_MV ?
+					 pdo_spr_avs_apdo_15v_to_20v_max_current_ma(pdo) :
+					 pdo_spr_avs_apdo_9v_to_15v_max_current_ma(pdo)) * 1000;
+				break;
+			}
+			default:
+				break;
+			}
+			break;
+		}
+		break;
+	case TYPEC_PWR_MODE_3_0A:
+		contract->voltage_uv = 5000000;
+		contract->current_max_ua = 3000000;
+		contract->current_now_ua = 3000000;
+		break;
+	case TYPEC_PWR_MODE_1_5A:
+		contract->voltage_uv = 5000000;
+		contract->current_max_ua = 1500000;
+		contract->current_now_ua = 1500000;
+		break;
+	case TYPEC_PWR_MODE_USB:
+	default:
+		contract->voltage_uv = 5000000;
+		contract->current_max_ua = 500000;
+		contract->current_now_ua = 500000;
+		break;
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_decode_pd_contract);
+
+VISIBLE_IF_KUNIT unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
+							u32 pdos[PDO_MAX_OBJECTS])
+{
+	unsigned int count, i;
+	size_t max_fit;
+
+	memset(pdos, 0, PDO_MAX_OBJECTS * sizeof(*pdos));
+	if (!buf || len < 1)
+		return 0;
+
+	count = FIELD_GET(TPS_RX_SOURCE_CAPS_NUM_MASK, buf[0]);
+	max_fit = min_t(size_t, PDO_MAX_OBJECTS, (len - 1) / sizeof(__le32));
+	if (count > max_fit)
+		count = max_fit;
+
+	for (i = 0; i < count; i++) {
+		u32 pdo = get_unaligned_le32(&buf[1 + i * sizeof(__le32)]);
+
+		if (!pdo)
+			break;
+		pdos[i] = pdo;
+	}
+
+	return i;
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_parse_rx_source_caps);
+
+static bool cd321x_read_power_status(struct tps6598x *tps)
+{
+	struct tipd_pd_contract contract = { };
+	u32 rdo = 0, pdo = 0;
+
+	if (!tps6598x_read_power_status(tps))
+		return false;
+
+	tps->nr_source_caps = 0;
+	memset(tps->source_caps, 0, sizeof(tps->source_caps));
+
+	if (TPS_POWER_STATUS_CONNECTION(tps->pwr_status) &&
+	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
+		struct cd321x_active_contract_reg reg = { };
+		u8 raw_caps[TPS_RX_SOURCE_CAPS_LEN] = { };
+		int ret;
+
+		ret = tps6598x_block_read(tps, TPS_REG_ACTIVE_CONTRACT_RDO,
+					  &reg, sizeof(reg));
+		if (!ret) {
+			rdo = le32_to_cpu(reg.rdo);
+			pdo = le32_to_cpu(reg.pdo);
+		} else {
+			dev_dbg(tps->dev, "failed to read active PD contract: %d\n", ret);
+		}
+
+		ret = tps6598x_block_read(tps, TPS_REG_RX_SOURCE_CAPS,
+					  raw_caps, sizeof(raw_caps));
+		if (!ret)
+			tps->nr_source_caps = tipd_parse_rx_source_caps(raw_caps,
+									sizeof(raw_caps),
+									tps->source_caps);
+		else
+			dev_dbg(tps->dev, "failed to read RX source caps: %d\n", ret);
+	}
+
+	tipd_decode_pd_contract(tps->pwr_status, rdo, pdo, &contract);
+	WRITE_ONCE(tps->contract_voltage_uv, contract.voltage_uv);
+	WRITE_ONCE(tps->contract_current_now_ua, contract.current_now_ua);
+	WRITE_ONCE(tps->contract_current_max_ua, contract.current_max_ua);
 
 	return true;
 }
@@ -1302,6 +1561,42 @@ static bool cd321x_dp_joins_usb(struct cd321x *cd321x, const struct cd321x_statu
 	       typec_mux_dp_joins_usb(cd321x->mux);
 }
 
+static void cd321x_drop_partner_pd(struct cd321x *cd321x)
+{
+	tps6598x_unregister_partner_pd(&cd321x->tps);
+	cd321x->cur_nr_source_caps = 0;
+	memset(cd321x->cur_source_caps, 0, sizeof(cd321x->cur_source_caps));
+}
+
+static void cd321x_sync_partner_pd(struct cd321x *cd321x,
+				   const struct cd321x_status *st, bool is_pd)
+{
+	struct tps6598x *tps = &cd321x->tps;
+	int ret;
+
+	if (is_pd && st->nr_source_caps) {
+		if (!tps->partner_source_caps ||
+		    st->nr_source_caps != cd321x->cur_nr_source_caps ||
+		    memcmp(st->source_caps, cd321x->cur_source_caps,
+			   st->nr_source_caps * sizeof(u32))) {
+			ret = tps6598x_update_partner_source_caps(tps, st->source_caps,
+								  st->nr_source_caps);
+			if (ret) {
+				dev_warn(tps->dev,
+					 "failed to register partner source caps: %d\n",
+					 ret);
+				cd321x->cur_nr_source_caps = 0;
+			} else {
+				memcpy(cd321x->cur_source_caps, st->source_caps,
+				       st->nr_source_caps * sizeof(u32));
+				cd321x->cur_nr_source_caps = st->nr_source_caps;
+			}
+		}
+	} else if (tps->partner_pd) {
+		cd321x_drop_partner_pd(cd321x);
+	}
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -1472,6 +1767,7 @@ static void cd321x_update_work(struct work_struct *work)
 			typec_unregister_altmode(tps->partner_altmode_dp);
 			tps->partner_altmode_dp = NULL;
 		}
+		cd321x_drop_partner_pd(cd321x);
 		if (!IS_ERR(tps->partner))
 			typec_unregister_partner(tps->partner);
 		tps->partner = NULL;
@@ -1546,6 +1842,8 @@ static void cd321x_update_work(struct work_struct *work)
 		cd321x->cur_partner_identity = st.partner_identity;
 		typec_partner_set_identity(tps->partner);
 	}
+
+	cd321x_sync_partner_pd(cd321x, &st, is_pd);
 
 	/* The CD321x firmware owns VDM discovery and Enter Mode. Publish the
 	 * discovered DP mode only after it reports an entered DP connection;
@@ -1701,6 +1999,9 @@ static void cd321x_queue_status(struct cd321x *cd321x)
 	cd321x->update_status.data_status = cd321x->tps.data_status;
 
 	cd321x->update_status.partner_identity = cd321x->tps.partner_identity;
+	memcpy(cd321x->update_status.source_caps, cd321x->tps.source_caps,
+	       sizeof(cd321x->update_status.source_caps));
+	cd321x->update_status.nr_source_caps = cd321x->tps.nr_source_caps;
 	cd321x->update_status.dp_sid_status = cd321x->dp_sid_status;
 	cd321x->update_status.intel_vid_status = cd321x->intel_vid_status;
 	cd321x->update_status.usb4_status = cd321x->usb4_status;
@@ -1987,7 +2288,7 @@ static void cd321x_resume_work(struct work_struct *work)
 	if (!tps6598x_read_status(tps, &status))
 		goto retry;
 	/* Without a plug too, or a power supply removed in sleep stays online */
-	if (!tps6598x_read_power_status(tps))
+	if (!tps->data->read_power_status(tps))
 		goto retry;
 
 	if (status & TPS_STATUS_PLUG_PRESENT) {
@@ -2780,8 +3081,10 @@ EXPORT_SYMBOL_GPL(tps6598x_regmap_config);
 static int tps6598x_psy_get_online(struct tps6598x *tps,
 				   union power_supply_propval *val)
 {
-	if (TPS_POWER_STATUS_CONNECTION(tps->pwr_status) &&
-	    TPS_POWER_STATUS_SOURCESINK(tps->pwr_status)) {
+	u16 pwr_status = READ_ONCE(tps->pwr_status);
+
+	if (TPS_POWER_STATUS_CONNECTION(pwr_status) &&
+	    TPS_POWER_STATUS_SOURCESINK(pwr_status)) {
 		val->intval = 1;
 	} else {
 		val->intval = 0;
@@ -2798,13 +3101,22 @@ static int tps6598x_psy_get_prop(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		if (TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD)
+		if (TPS_POWER_STATUS_PWROPMODE(READ_ONCE(tps->pwr_status)) == TYPEC_PWR_MODE_PD)
 			val->intval = POWER_SUPPLY_USB_TYPE_PD;
 		else
 			val->intval = POWER_SUPPLY_USB_TYPE_C;
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = tps6598x_psy_get_online(tps, val);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = READ_ONCE(tps->contract_voltage_uv);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = READ_ONCE(tps->contract_current_now_ua);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		val->intval = READ_ONCE(tps->contract_current_max_ua);
 		break;
 	default:
 		ret = -EINVAL;
@@ -2863,6 +3175,13 @@ static int cd321x_switch_power_state(struct tps6598x *tps, u8 target_state)
 	if (ret)
 		return ret;
 
+	/*
+	 * A completed S3 command may have taken effect even if the readback
+	 * fails. Let .complete send S0 on that path as well.
+	 */
+	if (target_state == TPS_SYSTEM_POWER_STATE_S3)
+		container_of(tps, struct cd321x, tps)->ssps_s3_sent = true;
+
 	ret = tps6598x_read8(tps, TPS_REG_SYSTEM_POWER_STATE, &state);
 	if (ret)
 		return ret;
@@ -2873,7 +3192,7 @@ static int cd321x_switch_power_state(struct tps6598x *tps, u8 target_state)
 	return 0;
 }
 
-static int devm_tps6598_psy_register(struct tps6598x *tps)
+VISIBLE_IF_KUNIT int devm_tps6598_psy_register(struct tps6598x *tps)
 {
 	struct power_supply_config psy_cfg = {};
 	const char *port_dev_name = dev_name(tps->dev);
@@ -2891,8 +3210,13 @@ static int devm_tps6598_psy_register(struct tps6598x *tps)
 	tps->psy_desc.type = POWER_SUPPLY_TYPE_USB;
 	tps->psy_desc.usb_types = BIT(POWER_SUPPLY_USB_TYPE_C) |
 				  BIT(POWER_SUPPLY_USB_TYPE_PD);
-	tps->psy_desc.properties = tps6598x_psy_props;
-	tps->psy_desc.num_properties = ARRAY_SIZE(tps6598x_psy_props);
+	if (tps->data && tps->data->apple_pd_contract) {
+		tps->psy_desc.properties = cd321x_psy_props;
+		tps->psy_desc.num_properties = ARRAY_SIZE(cd321x_psy_props);
+	} else {
+		tps->psy_desc.properties = tps6598x_psy_props;
+		tps->psy_desc.num_properties = ARRAY_SIZE(tps6598x_psy_props);
+	}
 	tps->psy_desc.get_property = tps6598x_psy_get_prop;
 
 	tps->usb_type = POWER_SUPPLY_USB_TYPE_C;
@@ -2901,6 +3225,7 @@ static int devm_tps6598_psy_register(struct tps6598x *tps)
 					       &psy_cfg);
 	return PTR_ERR_OR_ZERO(tps->psy);
 }
+EXPORT_SYMBOL_IF_KUNIT(devm_tps6598_psy_register);
 
 static int
 tps6598x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
@@ -3083,6 +3408,14 @@ VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long 
 		if (cd->session_pm_armed)
 			cd321x_session_restore(cd);
 		cd->session_pm_armed = false;
+		if (!pm_dark_wake()) {
+			guard(mutex)(&cd->tps.lock);
+			if (cd->rearm_pending) {
+				cd->rearm_tries = 0;
+				cd->rearm_resets = 0;
+				cd321x_rearm_debug_link(cd);
+			}
+		}
 		break;
 	}
 	return NOTIFY_OK;
@@ -4778,11 +5111,8 @@ int tipd_init(struct tps6598x *tps)
 
 	fwnode_handle_put(fwnode);
 
-	if (tps->wakeup && tps->irq) {
+	if (tps->wakeup && tps->irq)
 		devm_device_init_wakeup(tps->dev);
-		if (!tps->sleep_event)
-			enable_irq_wake(tps->irq);
-	}
 
 	tipd_port_list_add(tps);
 	cd321x_replug_kept_attach(tps);
@@ -5001,9 +5331,12 @@ EXPORT_SYMBOL_GPL(tipd_shutdown);
 int tipd_suspend(struct tps6598x *tps)
 {
 	if (tps->wakeup) {
-		if (!tps->sleep_event) {
+		if (tps->irq && !tps->sleep_event && device_may_wakeup(tps->dev)) {
 			disable_irq(tps->irq);
-			enable_irq_wake(tps->irq);
+			if (!enable_irq_wake(tps->irq))
+				tps->irq_wake_armed = true;
+			else
+				enable_irq(tps->irq);
 		}
 	} else if (tps->reset) {
 		gpiod_set_value_cansleep(tps->reset, 1);
@@ -5030,12 +5363,13 @@ int tipd_resume(struct tps6598x *tps)
 			return ret;
 	}
 
-	if (tps->wakeup) {
-		if (!tps->sleep_event) {
+	if (tps->wakeup && tps->irq && !tps->sleep_event) {
+		if (tps->irq_wake_armed) {
 			disable_irq_wake(tps->irq);
+			tps->irq_wake_armed = false;
 			enable_irq(tps->irq);
 		}
-	} else if (tps->reset) {
+	} else if (!tps->wakeup && tps->reset) {
 		gpiod_set_value_cansleep(tps->reset, 0);
 		msleep(TPS_SETUP_MS);
 	}
@@ -5097,6 +5431,7 @@ static const struct tipd_data tipd_cd321x_data = {
 		     APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
 		     APPLE_CD_REG_INT_PLUG_EVENT,
 	.tps_struct_size = sizeof(struct cd321x),
+	.apple_pd_contract = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5106,7 +5441,7 @@ static const struct tipd_data tipd_cd321x_data = {
 	.trace_status = trace_tps6598x_status,
 	.init = cd321x_init,
 	.read_data_status = cd321x_read_data_status,
-	.read_power_status = tps6598x_read_power_status,
+	.read_power_status = cd321x_read_power_status,
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,
@@ -5179,6 +5514,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 		     SN201202X_INT_DP_SID_UPDATE |
 		     SN201202X_INT_LDCM_UPDATE,
 	.tps_struct_size = sizeof(struct sn201202x),
+	.apple_pd_contract = true,
 	.remove = cd321x_remove,
 	.register_port = cd321x_register_port,
 	.unregister_port = cd321x_unregister_port,
@@ -5188,7 +5524,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.trace_status = trace_tps6598x_status,
 	.init = cd321x_init,
 	.read_data_status = cd321x_read_data_status,
-	.read_power_status = tps6598x_read_power_status,
+	.read_power_status = cd321x_read_power_status,
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,

@@ -589,8 +589,11 @@ int ave_mctf_register(struct ave_dev *ave)
 	if (ave_mctf_check_build(ave))
 		return 0;
 	ave->mctf_m2m = v4l2_m2m_init(&ave_mctf_m2m_ops);
-	if (IS_ERR(ave->mctf_m2m))
-		return PTR_ERR(ave->mctf_m2m);
+	if (IS_ERR(ave->mctf_m2m)) {
+		ret = PTR_ERR(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
+		return ret;
+	}
 
 	strscpy(vdev->name, "apple-ave-mctf", sizeof(vdev->name));
 	vdev->fops = &ave_mctf_fops;
@@ -605,6 +608,7 @@ int ave_mctf_register(struct ave_dev *ave)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret) {
 		v4l2_m2m_release(ave->mctf_m2m);
+		ave->mctf_m2m = NULL;
 		return ret;
 	}
 	ave->mctf_registered = true;

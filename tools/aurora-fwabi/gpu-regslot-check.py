@@ -38,21 +38,26 @@ BINDINGS = [
     ('hw/t8103.rs', 'REGISTERS_V27_2', '26B123', 'G13G', 't8103'),
     ('hw/t600x.rs', 'REGISTERS_V27_2_T6000', '26B123', 'G13X', 't6000'),
     ('hw/t600x.rs', 'REGISTERS_V27_2_T6001', '26B123', 'G13X', 't6001'),
+    ('hw/t600x.rs', 'REGISTERS_V27_2_T6002', '26B123', 'G13X', 't6002'),
     ('hw/t8112.rs', 'REGISTERS_V27_2', '26B123', 'G14G', 't8112'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
+    ('hw/t602x.rs', 'REGISTERS_V27_2_T6022', '26B123', 'G14X', 't6022'),
 ]
 
 # The base M1 and M2 describe slot 0 without mapping it. G14X installs it.
 UNMAPPED_AIC = {'G13G', 'G14G'}
 
 # The driver leaves these physical windows unmapped: MCache, streaming codec
-# and ANE doorbell.
-UNMAPPED_PHYSICAL = {3, 8, 12}
+# and ANE doorbells (die 0 and die 1).
+UNMAPPED_PHYSICAL = {3, 8, 12, 13}
+
+# Die-to-die physical stride for dual-die contiguous windows (`reg_dual`).
+DIE_STRIDE = 0x20_0000_0000
 
 INT = r'(?:0x[0-9a-fA-F_]+|\d[\d_]*)'
 REG = re.compile(
-    rf'reg\(\s*({INT})\s*,\s*(Sgx|Physical)\(\s*({INT})\s*\)\s*,\s*({INT})\s*,\s*({INT})\s*,'
+    rf'(reg|reg_dual)\(\s*({INT})\s*,\s*(Sgx|Physical)\(\s*({INT})\s*\)\s*,\s*({INT})\s*,\s*({INT})\s*,'
     rf'\s*(None|Some\(\s*({INT})\s*\))\s*,?\s*\)')
 
 
@@ -84,13 +89,13 @@ def table(text, name):
     inner = re.search(r'&\[(.*)\]', body, re.S)
     if not inner:
         raise ValueError(f'{name}: no entry list')
-    entries = [e for e in re.split(r'(?<=\))\s*,\s*(?=reg\()', inner[1].strip().rstrip(',')) if e.strip()]
+    entries = [e for e in re.split(r'(?<=\))\s*,\s*(?=(?:reg|reg_dual)\()', inner[1].strip().rstrip(',')) if e.strip()]
     rows = []
     for e in entries:
         r = REG.fullmatch(e.strip())
         if not r:
-            raise ValueError(f'{name}: entry {e.strip()!r} is not reg(<int>, Sgx|Physical(<int>), <int>, <int>, ...)')
-        rows.append((num(r[1]), r[2], num(r[3]), num(r[4]), num(r[5]), r[6] != 'None'))
+            raise ValueError(f'{name}: entry {e.strip()!r} is not reg/reg_dual(<int>, Sgx|Physical(<int>), <int>, <int>, ...)')
+        rows.append((num(r[2]), r[3], num(r[4]), num(r[5]), num(r[6]), r[7] != 'None', r[1] == 'reg_dual'))
     return rows
 
 
@@ -186,12 +191,12 @@ def check(root, facts_path):
         except ValueError as e:
             errors.append(f'{where}: {tag}: {e}')
         seen = {}
-        for slot, base, off, size, rel, installed in rows:
+        for slot, base, off, size, rel, installed, dual in rows:
             if slot in seen:
                 errors.append(f'{where}: slot {slot} twice')
             if base == 'Physical' and rel != 0:
                 errors.append(f'{where}: physical slot {slot} relative {rel:#x}, expected 0')
-            seen[slot] = (base, off, size, rel, installed)
+            seen[slot] = (base, off, size, rel, installed, dual)
         for slot, (off, size) in sorted(want.items()):
             got = seen.get(slot)
             if got is None:
@@ -201,16 +206,18 @@ def check(root, facts_path):
                               f'{build} {cls} has Sgx({off:#x}) size {size:#x} relative {off:#x}')
             elif not got[4]:
                 errors.append(f'{where}: SGX slot {slot} is not installed')
+            elif got[5]:
+                errors.append(f'{where}: SGX-relative slot {slot} unexpectedly uses reg_dual')
         for slot, (kind, (bases, size)) in sorted(fixed.items()):
             got = seen.get(slot)
             if got is None:
                 errors.append(f'{where}: slot {slot} ({kind} {bases[0]:#x} + {size:#x}) not in the table; {tag} has it')
                 continue
             if slot == 0 and cls in UNMAPPED_AIC:
-                if got != ('Physical', bases[0], size, 0, False):
+                if got != ('Physical', bases[0], size, 0, False, False):
                     errors.append(f'{where}: slot 0 must be unmapped Physical({bases[0]:#x}) size {size:#x}')
                 continue
-            base, off, gsize, rel, installed = got
+            base, off, gsize, rel, installed, dual = got
             if base != kind or off != bases[0] or (base == 'Sgx' and rel != 0):
                 errors.append(f'{where}: slot {slot} is {base}({off:#x})' + (f' relative {rel:#x}' if base == 'Sgx' else '')
                               + f'; {tag} has {kind}({bases[0]:#x})' + (' relative 0' if kind == 'Sgx' else ''))
@@ -222,10 +229,13 @@ def check(root, facts_path):
                     notes.append(msg + ' (not installed)')
             if not installed and not (kind == 'Physical' and slot in UNMAPPED_PHYSICAL):
                 errors.append(f'{where}: {kind} slot {slot} is not installed')
-            if len(bases) > 1:
+            if dual:
+                if len(bases) != 2 or bases[1] != bases[0] + DIE_STRIDE:
+                    errors.append(f'{where}: slot {slot} uses reg_dual, but {chip} has bases {[hex(b) for b in bases]}')
+            elif len(bases) > 1:
                 report = errors if installed else notes
                 report.append(f'{where}: slot {slot} has {len(bases)} windows on {chip}; the table carries the first')
-        for slot, (base, off, size, rel, installed) in sorted(seen.items()):
+        for slot, (base, off, size, rel, installed, _dual) in sorted(seen.items()):
             if slot in want or slot in fixed:
                 continue
             if base == 'Sgx' and rel != 0:

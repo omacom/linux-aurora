@@ -85,7 +85,7 @@ static int ave_pick_level(const struct ave_params *p, u32 requested)
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
 	unsigned int n = hevc ? ARRAY_SIZE(ave_hevc_levels) : ARRAY_SIZE(ave_h264_levels);
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
-	u64 side = hevc ? max(p->cw, p->ch) : p->cw / 16;
+	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u64 rate = DIV_ROUND_UP_ULL(size * p->fps_num, p->fps_den);
 	u32 kbps = DIV_ROUND_UP(p->bitrate, 1000);
 
@@ -290,13 +290,6 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 				     p->sample_bytes == 2 ? "10-bit P010" : "8-bit NV12");
 		return -EINVAL;
 	}
-	/*
-	 * The 6070 path supports 8-bit H.264 and HEVC Main/Main 10, including
-	 * one B per P, with frame widths in whole macroblocks. Wider-than-coded
-	 * widths are not yet supported.
-	 */
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->width % 16)
-		return -EOPNOTSUPP;
 	p->bit_depth = 8;
 	if (p->sample_bytes == 2) {
 		p->profile = AVE_HEVC_MAIN_10;
@@ -498,9 +491,7 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 		if (p->bit_depth == 10)
 			ref_a = ref_a * 5 / 4;
 		ref_a_alloc = ref_a * 3 / 2;
-		ref_b = roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
-		if (fw == &ave_layout_t6050_26b123 && !hevc)
-			ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
+		ref_b = ave_6070_recon_layout(w, h, p->bit_depth).luma_metadata;
 		ref_b_alloc = ref_b * 5 / 4;
 		ref_e = ref_a / 2;
 		ref_f = ref_b / 4;

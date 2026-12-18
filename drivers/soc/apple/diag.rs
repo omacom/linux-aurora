@@ -70,6 +70,7 @@ extern "C" {
     fn sep_diag_set_stac(state: c_int);
     fn sep_diag_set_pnon(state: c_int, digest: *const u8, len: usize);
     fn sep_diag_set_xars(state: c_int);
+    fn sep_diag_set_hdcp(state: c_int);
     fn sep_diag_set_offer(endpoint: u8, state: c_int);
     fn sep_diag_sse_event() -> c_uint;
     fn sep_diag_xarm_failed() -> c_uint;
@@ -449,6 +450,24 @@ pub(crate) enum Xars {
 pub(crate) fn xars(state: Xars) {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_set_xars(state as c_int) };
+}
+
+/// The HDCP 2.2 transmitter endpoint (`hdcp`), as `SEP_DIAG_HDCP_*` in
+/// `shim.h` spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hdcp {
+    /// Endpoint offered with a known layout; ready for DRM display sessions.
+    Ready = 1,
+    /// Endpoint absent or advertises an unknown layout; left alone.
+    Absent = 2,
+    /// An exchange went unanswered; endpoint quarantined until reset.
+    Quarantined = 3,
+}
+
+/// Reports the `hdcp` endpoint state.
+pub(crate) fn hdcp(state: Hdcp) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_hdcp(state as c_int) };
 }
 
 /// An endpoint the driver checks at bring-up and sends nothing to, as

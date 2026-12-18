@@ -124,7 +124,12 @@ static int spihid_apple_of_probe(struct spi_device *spi)
 		return err;
 	}
 
-	return spihid_apple_core_probe(spi, &spihid_of->ops);
+	err = spihid_apple_core_probe(spi, &spihid_of->ops);
+	if (err)
+		return err;
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 static const struct of_device_id spihid_apple_of_match[] = {

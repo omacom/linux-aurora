@@ -320,6 +320,68 @@ static void facts(void)
 	assert(get_unaligned_le32(wire + 0x2c) == 0x140);
 	ave_sess_free_bufs(&dev, &session);
 
+	/* Portrait sizes: 1080x1920 (right-cropped) and 2160x3840 (4K vertical). */
+	static const u32 portrait[][2] = { { 1080, 1920 }, { 2160, 3840 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(portrait); i++) {
+		u32 w = portrait[i][0], h = portrait[i][1];
+		u32 cw = ALIGN(w, 16), ch = ALIGN(h, 16);
+
+		for (unsigned int c = 1; c <= 2; c++) {
+			const struct ave_start_layout *sl =
+				&dev.layout->start[c - 1];
+
+			params(&session.p, c, w, h);
+			if (c == 2 && w == 2160) {
+				session.p.bit_depth = 10;
+				session.p.profile = 2;
+				session.p.min_qp = -12;
+				session.p.stride *= 2;
+				session.p.coded_cap = session.p.coded_cap * 5 / 4;
+			}
+			start(&ctx);
+			assert(get_unaligned_le32(wire + sl->coded_w) == cw);
+			assert(get_unaligned_le32(wire + sl->coded_h) == ch);
+			if (c == 1) {
+				assert(wire[sl->h264_crop] == (cw != w));
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_right) ==
+				       (cw - w) / 2);
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_bottom) ==
+				       (ch - h) / 2);
+			} else {
+				assert(get_unaligned_le32(wire + sl->hevc_conf) ==
+				       (cw != w || ch != h));
+				assert(get_unaligned_le32(wire +
+							  sl->hevc_conf_right) ==
+				       (cw - w) / 2);
+			}
+			frame(&ctx, 0, false);
+			ave_sess_free_bufs(&dev, &session);
+			memset(&session, 0, sizeof(session));
+		}
+	}
+
+	/* 2304x4096 H.264 hits p->ch / 16 == 256; mb_height must be written as 16-bit LE. */
+	{
+		const struct ave_start_layout *sl = &dev.layout->start[0];
+
+		params(&session.p, 1, 2304, 4096);
+		start(&ctx);
+		assert(session.ref_b[0].size == 0x100000);
+		assert(session.ref_b[0].alloc == 0x140000);
+		assert(session.ref_f[0].size == 0x40000);
+		assert(get_unaligned_le32(wire + sl->coded_w) == 2304);
+		assert(get_unaligned_le32(wire + sl->coded_h) == 4096);
+		assert(get_unaligned_le16(wire + sl->mb_height) == 256);
+		assert(wire[sl->mb_height + 2] == 1 && wire[sl->mb_height + 3] == 1);
+		assert(get_unaligned_le32(wire + sl->mb_size) == ((255U << 16) | 143U));
+		frame(&ctx, 0, false);
+		ave_sess_free_bufs(&dev, &session);
+		memset(&session, 0, sizeof(session));
+	}
+
 	assert(alloc_count == free_count);
 	puts("ok: CRC/boot gates, T6040/CQ/Main10, bounds, replies, refusal, allocations");
 }
@@ -455,6 +517,50 @@ int main(int argc, char **argv)
 			ave_sess_free_bufs(&dev, &session);
 			memset(&session, 0, sizeof(session));
 		}
+	/* Portrait sizes: 1080x1920 (right-cropped) and 2160x3840 (4K vertical). */
+	static const u32 portrait[][2] = { { 1080, 1920 }, { 2160, 3840 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(portrait); i++) {
+		u32 w = portrait[i][0], h = portrait[i][1];
+		u32 cw = ALIGN(w, 16), ch = ALIGN(h, 16);
+
+		for (unsigned int c = 1; c <= 2; c++) {
+			const struct ave_start_layout *sl =
+				&dev.layout->start[c - 1];
+
+			params(&session.p, c, w, h);
+			if (c == 2 && w == 2160) {
+				session.p.bit_depth = 10;
+				session.p.profile = 2;
+				session.p.min_qp = -12;
+				session.p.stride *= 2;
+				session.p.coded_cap = session.p.coded_cap * 5 / 4;
+			}
+			start(&ctx);
+			assert(get_unaligned_le32(wire + sl->coded_w) == cw);
+			assert(get_unaligned_le32(wire + sl->coded_h) == ch);
+			if (c == 1) {
+				assert(wire[sl->h264_crop] == (cw != w));
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_right) ==
+				       (cw - w) / 2);
+				assert(get_unaligned_le32(wire +
+							  sl->h264_crop_bottom) ==
+				       (ch - h) / 2);
+			} else {
+				assert(get_unaligned_le32(wire + sl->hevc_conf) ==
+				       (cw != w || ch != h));
+				assert(get_unaligned_le32(wire +
+							  sl->hevc_conf_right) ==
+				       (cw - w) / 2);
+			}
+			frame(&ctx, 0, false);
+			ave_sess_free_bufs(&dev, &session);
+			memset(&session, 0, sizeof(session));
+		}
+	}
+
+	/* 2304x4096 H.264 runs cleanly on 9003 too (doesn't touch counted mb_height). */
 	assert(alloc_count == free_count);
 	puts("ok: J700 builder and allocation alignment matrix");
 	return 0;

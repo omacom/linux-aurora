@@ -150,4 +150,4 @@
 /* One fan on the 2-port model, from the product spec, not an ADT. */
 #include "hwmon-fan.dtsi"
 
-#include "t8103-j457-control.dtsi"
+#include "t8103-j45x-control.dtsi"

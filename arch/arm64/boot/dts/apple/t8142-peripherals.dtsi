@@ -405,7 +405,7 @@
 	aic_timebase: aic-timebase@591180000 {
 		compatible = "apple,t8142-aic-timebase", "apple,aic-timebase";
 		reg = <0x5 0x91180000 0x0 0x1000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	error_handler: error-handler@308d00000 {

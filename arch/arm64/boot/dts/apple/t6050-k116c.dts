@@ -73,3 +73,40 @@
 };
 
 #include "t6050-aop.dtsi"
+
+/*
+ * Pin 112 takes an SError when read, so only the pins a node names are exposed:
+ * 80/81 (PCIe ports 0 and 1's PERST#), 106/107 (amp fault and shutdown),
+ * 134/139 (jack codec interrupt and reset), 136/137 (speaker ID), and
+ * 138 (Touch ID data ready), matching K114s, K114c, and K116s.
+ */
+&pinctrl_ap {
+	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 1>, <140 81>;
+};
+
+/ {
+	sound: sound {
+		compatible = "apple,k116-macaudio", "apple,macaudio";
+		model = "MacBook Pro K116";
+		/* ADT audio-speaker function-speaker-id0 and -id1 */
+		speaker-id-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_HIGH>,
+				   <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "t6050-sn012776-speakers.dtsi"

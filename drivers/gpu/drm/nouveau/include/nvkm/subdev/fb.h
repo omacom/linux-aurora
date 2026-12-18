@@ -171,6 +171,8 @@ bool gp100_ram_idle_park_supported(struct nvkm_ram *ram);
 bool gp100_ram_is_idle_parked(struct nvkm_ram *ram);
 bool gp100_ram_display_active(struct nvkm_device *device);
 int gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park);
+int gp100_ram_boot_mclk_qdr(struct nvkm_ram *ram);
+int gp100_ram_force_boot_mclk(struct nvkm_ram *ram);
 void gp100_ram_idle_touch(struct nvkm_ram *ram);
 void gp100_ram_idle_mark_busy(struct nvkm_ram *ram);
 
@@ -190,6 +192,8 @@ struct nvkm_ram_func {
 
 	void (*fb_active_get)(struct nvkm_ram *ram);
 	void (*fb_active_put)(struct nvkm_ram *ram);
+	void (*fb_pause_lock)(struct nvkm_ram *ram);
+	void (*fb_pause_unlock)(struct nvkm_ram *ram);
 };
 
 static inline void
@@ -204,5 +208,19 @@ nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 {
 	if (ram && ram->func && ram->func->fb_active_put)
 		ram->func->fb_active_put(ram);
+}
+
+static inline void
+nvkm_ram_fb_pause_lock(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_pause_lock)
+		ram->func->fb_pause_lock(ram);
+}
+
+static inline void
+nvkm_ram_fb_pause_unlock(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_pause_unlock)
+		ram->func->fb_pause_unlock(ram);
 }
 #endif

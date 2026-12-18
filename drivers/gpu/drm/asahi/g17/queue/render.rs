@@ -238,7 +238,7 @@ struct Active {
     packet: Arc<Packet>,
     /// Retains the group's work-state lease until completion stamps cover it
     /// (including across stampless `stamps_owed` retirement, matching compute).
-    _work: Arc<crate::g17::context::WorkStateLease>,
+    _work: crate::g17::fence::WorkStateRef,
     ticket: Ticket,
     kicks: [KickTimestamp; 2],
     context_update: bool,
@@ -386,6 +386,7 @@ pub(crate) struct Pair {
     descriptor_flags: [u32; 2],
     variant: &'static crate::g17::fw::Variant,
     board: Option<&'static crate::g17::fw::m5::initdata::Board>,
+    firmware_render_sources: bool,
     installed: [bool; 2],
     configs: [Option<crate::g17::fw::queue::QueueConfig>; 2],
     cursors: [u32; 2],
@@ -497,6 +498,7 @@ impl Pair {
         descriptor_flags: [u32; 2],
         variant: &'static crate::g17::fw::Variant,
         board: Option<&'static crate::g17::fw::m5::initdata::Board>,
+        firmware_render_sources: bool,
     ) -> Result<KBox<Self>> {
         let pool_pin = free_list.pin_id()?;
         if alloc.uat.is_m5() {
@@ -567,6 +569,7 @@ impl Pair {
             descriptor_flags,
             variant,
             board,
+            firmware_render_sources,
             installed: [false; 2],
             configs: [None; 2],
             cursors: [0; 2],
@@ -1829,7 +1832,7 @@ impl Pair {
         // Publish a single-render firmware-source snapshot only after `announce_publication`
         // has exposed the retained pair and rung the doorbell (matching compute publication),
         // so a direct consumer never observes a kick before outer exposure or after an error.
-        if m5 && !packet.cancel_requested() {
+        if (m5 || self.firmware_render_sources) && !packet.cancel_requested() {
             if let Some(fragment) = fragment {
                 packet.completion.note_source_published(crate::g17::fence::PublishedSource {
                     epoch,
@@ -4142,7 +4145,7 @@ impl Pair {
         consumer: &Context,
     ) -> Result<Option<(usize, crate::g17::queue::compute::SourceDependency)>> {
         let qid = self.qids()[1];
-        let m5 = self.memory.graph.is_m5();
+        let allow_render = self.memory.graph.is_m5() || self.firmware_render_sources;
         let mut matched: usize = 0;
         let mut newest: Option<(u64, KickTimestamp, bool)> = None;
         for active in self.active.iter() {
@@ -4150,7 +4153,7 @@ impl Pair {
                 continue;
             }
             if !Arc::ptr_eq(active.packet.completion.status(), status)
-                || !m5
+                || !allow_render
                 || !active.packet.context.shares_execution(consumer)
             {
                 return Err(EINVAL);

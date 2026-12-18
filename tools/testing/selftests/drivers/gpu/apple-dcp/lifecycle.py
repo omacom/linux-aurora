@@ -25,6 +25,7 @@ struct delayed_work { struct work_struct work; bool pending; unsigned long delay
 struct dcp_fabric_session { unsigned id; };
 struct apple_dcp {
  int hpd_mutex; void *dev; bool crashed, external, typec_cable_connected;
+ struct { bool external_processor; } hw;
  bool typec_follow_retiring, external_error, sessionless, tunnel, t8132;
  bool typec_reconnect_recovery;
  u32 typec_reconnect_generation, typec_reconnect_tries;
@@ -46,7 +47,6 @@ static void drop_lock(struct lock_guard *g) { assert(*g->lock); *g->lock = 0; }
 #define msecs_to_jiffies(x) (x)
 #define system_freezable_wq 0
 #define dcp_typec_sessionless(d) ((d)->sessionless)
-#define dcp_j714s_ext(d) false
 #define dcpext_scanout_terminal(d) false
 #define dcp_is_t8132_ext(d) ((d)->t8132)
 #define dcp_t8132_ext_hw(d) ((d)->t8132)
@@ -149,6 +149,15 @@ int main(void)
     assert(calls == before && errors == 2);
     stale = false;
    }
+   /* A crashed external processor skips Type-C DPTX connect without retrying. */
+   d.crashed = true;
+   d.hw.external_processor = true;
+   request(&d);
+   before = calls;
+   run(&d);
+   assert(calls == before && !d.typec_reconnect_wq.pending);
+   d.crashed = false;
+   d.hw.external_processor = false;
    printf("PASS: sessionless=%u flow=%u budget, overlap, pending, success\n",
           sessionless, flow);
   }
@@ -454,6 +463,9 @@ static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, e
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
 static void __attribute__((unused)) cd321x_macos_boot_detach(struct cd321x *c) { (void)c; }
+static void __attribute__((unused)) cd321x_drop_partner_pd(struct cd321x *c) { (void)c; }
+static void __attribute__((unused)) cd321x_sync_partner_pd(struct cd321x *c, const struct cd321x_status *s, bool pd)
+{ (void)c; (void)s; (void)pd; }
 '''
     tests = r'''
 static int failures, checks;

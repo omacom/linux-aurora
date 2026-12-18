@@ -635,6 +635,7 @@ int hidraw_connect(struct hid_device *hid)
 		kfree(dev);
 		goto out;
 	}
+	device_enable_async_suspend(dev->dev);
 
 	init_waitqueue_head(&dev->wait);
 	spin_lock_init(&dev->list_lock);

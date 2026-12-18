@@ -386,7 +386,8 @@ static bool apple_pmp_commit_available(struct device *dev)
 	 * it sends the idle pair, disables mailbox receive, reads mailbox +0x0 once,
 	 * and lowers the PMP power word.
 	 */
-	if (!of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+	if (!of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") &&
+	    !of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) {
 		idx = of_property_match_string(dev->of_node, "reg-names", "asc");
 		asc = idx >= 0 ? of_iomap(dev->of_node, idx) : NULL;
 		if (!asc)
@@ -397,7 +398,8 @@ static bool apple_pmp_commit_available(struct device *dev)
 			iounmap(asc);
 		return false;
 	}
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2")) {
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") ||
+	    of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) {
 		struct device_node *dart_np = of_parse_phandle(dev->of_node, "iommus", 0);
 
 		if (dart_np) {
@@ -425,7 +427,9 @@ static int apple_pmp_commit_prepare(struct device *dev)
 	 * Hold RX across T6030 sleep so an early HELLO stays queued until
 	 * apple-dart restores pmp_dart and RTKit is ready for a warm restart.
 	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") && pmp_commit.rtk) {
+	if ((of_device_is_compatible(dev->of_node, "apple,t6030-pmp-v2") ||
+	     of_device_is_compatible(dev->of_node, "apple,t6031-pmp-v2")) &&
+	    pmp_commit.rtk) {
 		apple_rtkit_hold_rx(pmp_commit.rtk);
 		pmp_rx_held = true;
 	}

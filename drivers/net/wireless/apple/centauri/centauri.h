@@ -44,6 +44,7 @@ struct centauri {
 	struct centauri_wifi *wifi;
 	/* Restart of a stopped firmware: requested by the Wi-Fi code, confirmed and run here */
 	struct delayed_work recover_work;
+	struct delayed_work boot_work;	/* the probe-time bring-up, run once */
 	spinlock_t recover_lock;	/* protects recovery/PM sleep state below */
 	struct notifier_block pm_nb;
 	unsigned long recover_at[3];
@@ -53,6 +54,8 @@ struct centauri {
 	bool pm_nb_registered;
 	bool pm_sleeping;	/* system sleep or hibernation transition active */
 	bool recover_deferred;	/* pending recovery deferred until PM_POST_* */
+	bool boot_deferred;	/* pending one-shot boot deferred until PM_POST_* */
+	u8 boot_retries;	/* one-shot boot retries after a missing FTAB */
 	bool removing;
 	bool recover_gave_up;	/* restart limit reached: requests are ignored */
 	bool restart_failed;	/* the last restart failed with the link up: try again */

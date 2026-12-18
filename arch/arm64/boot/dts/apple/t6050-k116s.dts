@@ -145,148 +145,7 @@
 
 #include "t6050-k116s-pmp-tunables.dtsi"
 
-/* Sound: the J714s description, every value checked against the K116s ADT. */
-/*
- * The amps' shared shutdown line (SDZ): ADT audio-speaker function-reset, AP pin 107. One
- * regulator as the SDZ supply of all six (not per-amp shutdown-gpios: with GPIO_SHARED six
- * references become a vote, and one amp driving the line low would not shut the others down).
- */
-/ {
-	speaker_sdz: regulator-sn012776-sdz {
-		compatible = "regulator-fixed";
-		regulator-name = "sn012776-sdz";
-		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-	};
-};
-
-/*
- * The left amps: ADT /arm-io/i2c1. i2c1 is disabled by t6050-k114-k116.dtsi ("Audio is not
- * brought up"); re-enabled here. Sense slots from the ADT speaker-config (V at 4N, I at 4N+2
- * for group index N); the firmware's frame is 250 BCLKs of 12 MHz, which the amp driver's
- * ratio detection rejects, hence ti,bclk-ratio. Every amp joins the SDZ fail-closed group:
- * an over-temperature or over-current fault on any one forces the shared line low.
- *
- * Each amp's operating level (AMP_LEVEL 15 here) is its row of the ADT speaker-config,
- * which aura copies into the node as apple,speaker-config (aura commit "kboot: hand the
- * speaker amps' configuration from the ADT to the kernel", patches/aura/). macaudio
- * refuses to run the speakers on an SN012776 without it (the jack still works).
- */
-&i2c1 {
-	status = "okay";
-
-	speaker_left_woof1: codec@38 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x38>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <2>;
-		ti,vmon-slot-no = <0>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_woof2: codec@39 {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x39>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <10>;
-		ti,vmon-slot-no = <8>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_left_tweet: codec@3a {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3a>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Left Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <18>;
-		ti,vmon-slot-no = <16>;
-		ti,bclk-ratio = <250>;
-	};
-};
-
-/*
- * The right amps: ADT /arm-io/i2c3. In t6050-peripherals.dtsi i2c3 is disabled, clocked from
- * peripheral_clocks 4 and powered by ps_i2c3 under ps_sio. The ADT gives i2c1, i2c2 and i2c3
- * the same clock-ids (4), so i2c3 takes clkref like i2c1/i2c2 in t6050-die0.dtsi; its power
- * state's parent (SIO) is left undescribed, as for i2c1 and i2c2 (same as J714s).
- */
-&ps_i2c3 {
-	/delete-property/ power-domains;
-	status = "okay";
-};
-
-&i2c3 {
-	clocks = <&clkref>;
-	status = "okay";
-
-	speaker_right_woof1: codec@3b {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3b>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 1";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <6>;
-		ti,vmon-slot-no = <4>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_woof2: codec@3c {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3c>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Woofer 2";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <14>;
-		ti,vmon-slot-no = <12>;
-		ti,bclk-ratio = <250>;
-	};
-
-	speaker_right_tweet: codec@3d {
-		compatible = "ti,sn012776", "ti,tas2764";
-		reg = <0x3d>;
-		SDZ-supply = <&speaker_sdz>;
-		apple,sdz-group-fail-closed;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Right Tweeter";
-		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
-		ti,imon-slot-no = <22>;
-		ti,vmon-slot-no = <20>;
-		ti,bclk-ratio = <250>;
-	};
-};
-
-/*
- * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output, reg 0x4b): reset on AP
- * pin 139 (function-reset GPIO(0x8b, 0x1)), driven high to run; interrupt AP pin 134, level
- * low. i2c2 is disabled by t6050-k114-k116.dtsi; re-enabled here.
- */
-&i2c2 {
-	status = "okay";
-
-	jack_codec: codec@4b {
-		compatible = "cirrus,cs42l84";
-		reg = <0x4b>;
-		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
-		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Jack";
-	};
-};
+#include "t6050-jack.dtsi"
 
 /*
  * The AOP, its sensors and the microphone array (t6050-aop.dtsi). The chassis name is the
@@ -298,14 +157,8 @@
 
 #include "t6050-aop.dtsi"
 
-/*
- * The sound card. "apple,k116-macaudio" needs its macaudio.c entry (patches/0001-ASoC-apple-
- * macaudio-Add-K116.patch): the same amps, slots, frame and sense layout as J714
- * (macaudio_j714_cfg), a different chassis. Until that lands, "apple,j714-macaudio" as the
- * first compatible gives the same card under the J714 name.
- */
 / {
-	sound {
+	sound: sound {
 		compatible = "apple,k116-macaudio", "apple,macaudio";
 		model = "MacBook Pro K116";
 		/* ADT audio-speaker function-speaker-id0 and -id1: gpio0 0x88, 0x89 */
@@ -327,35 +180,10 @@
 				sound-dai = <&jack_codec>;
 			};
 		};
-
-		dai-link@1 {
-			reg = <1>;
-			link-name = "Speaker";
-			/*
-			 * Codecs in ADT speaker-config (group) order, so that macaudio gives them
-			 * playback slots 0-5 as macOS does (left in slots 0, 2, 4; right in 1, 3, 5).
-			 * The idle masks are ADT amp-tx-zd-config rows 0 and 1 (fff0f0f0, ff0f0f0f):
-			 * left woofer 1 drives zeros in the right amps' sense slots, right woofer 1
-			 * in the left amps'.
-			 */
-			dai-tdm-idle-mode-0 = "zero";
-			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
-			dai-tdm-idle-mode-1 = "zero";
-			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
-
-			cpu {
-				/* DAI 3 is the "spkr" back-end (its V/I sense is the card's third PCM) */
-				sound-dai = <&aop_audio 3>;
-			};
-
-			codec {
-				sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
-					    <&speaker_left_woof2>, <&speaker_right_woof2>,
-					    <&speaker_left_tweet>, <&speaker_right_tweet>;
-			};
-		};
 	};
 };
+
+#include "t6050-sn012776-speakers.dtsi"
 
 /* The GPU, handed over by the boot loader */
 #include "t6050-k114-k116-gpu.dtsi"

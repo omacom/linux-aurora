@@ -953,6 +953,8 @@ static int apple_backlight_init(struct hid_device *hdev)
 	asc->backlight->cdev.brightness = brightness;
 
 	ret = devm_led_classdev_register(&hdev->dev, &asc->backlight->cdev);
+	if (!ret)
+		device_enable_async_suspend(asc->backlight->cdev.dev);
 
 cleanup_and_exit:
 	kfree(rep);
@@ -990,6 +992,7 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 {
 	struct apple_magic_backlight *backlight;
 	struct hid_report_enum *report_enum;
+	int ret;
 
 	/*
 	 * Ensure this usb endpoint is for the keyboard backlight, not touchbar
@@ -1017,8 +1020,10 @@ static int apple_magic_backlight_init(struct hid_device *hdev)
 
 	apple_magic_backlight_set(backlight, 0, 0);
 
-	return devm_led_classdev_register(&hdev->dev, &backlight->cdev);
-
+	ret = devm_led_classdev_register(&hdev->dev, &backlight->cdev);
+	if (!ret)
+		device_enable_async_suspend(backlight->cdev.dev);
+	return ret;
 }
 
 static int apple_probe(struct hid_device *hdev,

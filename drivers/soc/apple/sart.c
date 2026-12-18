@@ -216,9 +216,32 @@ static struct apple_sart_ops sart_ops_v4 = {
 	.size_max = APPLE_SART3_SIZE_MAX,
 };
 
-static int apple_sart_probe(struct platform_device *pdev)
+static void apple_sart_scan_protected_locked(struct apple_sart *sart)
 {
 	int i;
+
+	sart->protected_entries = 0;
+	sart->used_entries = 0;
+
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+		u8 flags;
+		size_t size;
+		phys_addr_t paddr;
+
+		sart->ops->get_entry(sart, i, &flags, &paddr, &size);
+
+		if (!flags)
+			continue;
+
+		dev_dbg(sart->dev,
+			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
+			i, flags, &paddr, size);
+		set_bit(i, &sart->protected_entries);
+	}
+}
+
+static int apple_sart_probe(struct platform_device *pdev)
+{
 	struct apple_sart *sart;
 	struct device *dev = &pdev->dev;
 
@@ -236,24 +259,11 @@ static int apple_sart_probe(struct platform_device *pdev)
 	if (IS_ERR(sart->regs))
 		return PTR_ERR(sart->regs);
 
-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		u8 flags;
-		size_t size;
-		phys_addr_t paddr;
-
-		sart->ops->get_entry(sart, i, &flags, &paddr, &size);
-
-		if (!flags)
-			continue;
-
-		dev_dbg(sart->dev,
-			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
-			i, flags, &paddr, size);
-		set_bit(i, &sart->protected_entries);
-	}
+	apple_sart_scan_protected_locked(sart);
 	dev_dbg(dev, "%lu bootloader entries protected\n", hweight_long(sart->protected_entries));
 
 	platform_set_drvdata(pdev, sart);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
@@ -720,9 +730,33 @@ int apple_sart_sleep_validate(struct apple_sart *sart)
 }
 EXPORT_SYMBOL_GPL(apple_sart_sleep_validate);
 
+static int apple_sart_restore_noirq(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+	unsigned long irqflags;
+
+	if (!pm_hibernate_restored_cold())
+		return apple_sart_resume_noirq(dev);
+
+	spin_lock_irqsave(&sart->lock, irqflags);
+	sart->saved_valid = false;
+	sart->saved_early = false;
+	sart->early_pending = false;
+	sart->replay_valid = false;
+	apple_sart_scan_protected_locked(sart);
+	spin_unlock_irqrestore(&sart->lock, irqflags);
+
+	dev_dbg(dev, "hibernation restore: %lu bootloader entries protected\n",
+		hweight_long(sart->protected_entries));
+
+	return 0;
+}
+
 static const struct dev_pm_ops apple_sart_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_sart_suspend_late, NULL)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_sart_resume_noirq)
+	.resume_noirq = pm_sleep_ptr(apple_sart_resume_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_sart_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_sart_restore_noirq),
 };
 
 static const struct of_device_id apple_sart_of_match[] = {

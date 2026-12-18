@@ -2557,7 +2557,6 @@ config ARM64_CTXR_EXECMEM
 	depends on EXECMEM && MMU
 	select EXECMEM_CONFINE
 	select GENERIC_ALLOCATOR
-	select PTDUMP
 	help
 	  On some Apple-silicon machines the boot firmware arms a CTXR (code
 	  text execute range) on the secondary CPUs: privileged code can only

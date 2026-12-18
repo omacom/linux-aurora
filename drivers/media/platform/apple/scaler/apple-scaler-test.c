@@ -1976,6 +1976,7 @@ static void asc_test_job_msr10(struct kunit *test)
 }
 
 struct asc_test_obs {
+	struct device *dev;
 	struct apple_scaler *asc;
 	struct apple_scaler_ctx *next_ctx;
 	struct apple_scaler_ctx *finished_ctx;
@@ -1994,6 +1995,14 @@ struct asc_test_obs {
 	unsigned int finishes;
 	int finish_err;
 	bool finish_powered_off;
+	bool suspended_at_complete;
+	unsigned int restarts;
+	bool restart_fail;
+	unsigned int msr_runs;
+	int msr_run_err;
+	bool msr_run_fault;
+	bool active_at_run;
+	bool started_at_run;
 	bool wd_busy_at_complete;
 	unsigned int finishes_before_wd_exit;
 	struct completion wd_entered;
@@ -2432,9 +2441,374 @@ static void asc_test_watchdog_enables_irq_before_finish(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_complete, 0);
 }
 
+static int asc_test_stub_force_suspend_fail(struct device *dev)
+{
+	return -EBUSY;
+}
+
+static int asc_test_stub_force_suspend_ok(struct device *dev)
+{
+	return 0;
+}
+
+/*
+ * If pm_runtime_force_suspend() fails during system sleep, the PM core does
+ * not call asc_resume(). asc_suspend() must still cancel the watchdog and
+ * resume m2m_dev so future jobs are not permanently wedged behind QUEUE_PAUSED.
+ */
+static void asc_test_suspend_error_resumes_m2m(struct kunit *test)
+{
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-suspend-err");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	priv->m2m_dev = m2m;
+	mutex_init(&priv->lock);
+	priv->m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv->m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							priv->m2m_ctx), 0);
+
+	v4l2_m2m_set_src_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(priv->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(priv->m2m_ctx)->streaming = 1;
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+
+	mod_delayed_work(system_percpu_wq, asc_kunit_watchdog(asc), msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_fail);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+
+	/* Successful suspend keeps m2m_dev paused until resume. */
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_ok);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+	v4l2_m2m_resume(m2m);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 2U);
+}
+
 static void asc_test_msr23_dummy_work(struct work_struct *work)
 {
 	msleep(20);
+}
+
+static struct dev_pm_domain asc_test_msr23_pm_domain = {
+	.ops = {
+		.runtime_suspend = asc_runtime_suspend,
+		.runtime_resume = asc_runtime_resume,
+	},
+};
+
+static void asc_test_msr23_pm_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_dont_use_autosuspend(dev);
+	pm_runtime_disable(dev);
+	dev->pm_domain = NULL;
+}
+
+static void asc_test_stub_msr23_restart(struct msr23 *m)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->restarts++;
+	asc_kunit_msr23_set_state(obs->asc, true, !obs->restart_fail);
+}
+
+static int asc_test_stub_msr23_run(struct msr23 *m, struct apple_scaler_ctx *ctx,
+				   struct vb2_buffer *src, struct vb2_buffer *dst)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return 0;
+	obs->msr_runs++;
+	obs->active_at_run = pm_runtime_active(obs->dev);
+	obs->started_at_run = asc_kunit_msr23_started(obs->asc);
+	if (obs->msr_run_fault)
+		asc_kunit_msr23_set_state(obs->asc, true, false);
+	return obs->msr_run_err;
+}
+
+static void asc_test_stub_msr23_complete(struct apple_scaler *asc,
+					 struct apple_scaler_ctx *ctx, int err,
+					 bool powered_off)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->finished_ctx = ctx;
+	obs->finish_err = err;
+	obs->finish_powered_off = powered_off;
+	obs->suspended_at_complete = pm_runtime_status_suspended(obs->dev);
+	WRITE_ONCE(obs->finishes, obs->finishes + 1);
+	if (!powered_off)
+		pm_runtime_put_autosuspend(obs->dev);
+}
+
+static bool asc_test_wait_rpm_suspended(struct device *dev, unsigned int timeout_ms)
+{
+	unsigned int waited = 0;
+
+	while (waited < timeout_ms) {
+		if (pm_runtime_status_suspended(dev))
+			return true;
+		msleep(20);
+		waited += 20;
+	}
+	return pm_runtime_status_suspended(dev);
+}
+
+/*
+ * MSR23 runtime PM lifecycle: probe powers down cleanly without restarting,
+ * the first job wakes and restarts the core, back-to-back jobs reuse the warm
+ * core, and an idle timeout suspends it so the next job restarts cleanly.
+ */
+static void asc_test_msr23_rpm_lifecycle(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_buffer *src_buf, *dst_buf;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-msr23-rpm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	src_buf = kunit_kzalloc(test, sizeof(*src_buf), GFP_KERNEL);
+	dst_buf = kunit_kzalloc(test, sizeof(*dst_buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src_buf);
+	KUNIT_ASSERT_NOT_NULL(test, dst_buf);
+	src_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src_buf->vb.vb2_buf.num_planes = 1;
+	dst_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_dst_vq(m2m_ctx);
+	dst_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst_buf->vb.vb2_buf.num_planes = 1;
+	v4l2_m2m_buf_queue(m2m_ctx, &src_buf->vb);
+	v4l2_m2m_buf_queue(m2m_ctx, &dst_buf->vb);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc_kunit_attach_msr23(asc));
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	dev->pm_domain = &asc_test_msr23_pm_domain;
+	pm_runtime_set_autosuspend_delay(dev, 50);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_msr23_pm_cleanup, dev), 0);
+
+	obs.dev = dev;
+	obs.asc = asc;
+	test->priv = &obs;
+	kunit_activate_static_stub(test, msr23_restart, asc_test_stub_msr23_restart);
+	kunit_activate_static_stub(test, msr23_run, asc_test_stub_msr23_run);
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_msr23_complete);
+
+	/* Probe bring-up (probed == false): resume must not invoke msr23_restart(). */
+	KUNIT_ASSERT_EQ(test, pm_runtime_resume_and_get(dev), 0);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 0U);
+	asc_kunit_msr23_set_state(asc, true, true);
+	pm_runtime_put_sync_suspend(dev);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+
+	/* Job 1 from suspended: wakes, restarts the core, and stays active for autosuspend. */
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 1U);
+	KUNIT_EXPECT_TRUE(test, obs.active_at_run);
+	KUNIT_EXPECT_TRUE(test, obs.started_at_run);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+	KUNIT_EXPECT_FALSE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
+
+	/* Job 2 while warm: reuses the running core without restarting. */
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 2U);
+	KUNIT_EXPECT_TRUE(test, obs.active_at_run);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+
+	/* Idle autosuspend powers the core off; Job 3 restarts it cleanly. */
+	KUNIT_ASSERT_TRUE(test, asc_test_wait_rpm_suspended(dev, 1000));
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 2U);
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 3U);
+	KUNIT_EXPECT_TRUE(test, obs.active_at_run);
+	KUNIT_EXPECT_TRUE(test, obs.started_at_run);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+	KUNIT_ASSERT_TRUE(test, asc_test_wait_rpm_suspended(dev, 1000));
+}
+
+/*
+ * MSR23 failure, system sleep, and unbind PM invariants:
+ * - A job that takes the core out of service powers off before completion.
+ * - A failed restart returns -EIO and powers off immediately.
+ * - System sleep while already runtime-suspended never calls msr23_restart().
+ * - System sleep while forced active restarts the core on resume.
+ * - Unbind while autosuspend is pending powers off synchronously.
+ */
+static void asc_test_msr23_rpm_failure_and_sleep(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_buffer *src_buf, *dst_buf;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-msr23-pm-edge");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	src_buf = kunit_kzalloc(test, sizeof(*src_buf), GFP_KERNEL);
+	dst_buf = kunit_kzalloc(test, sizeof(*dst_buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src_buf);
+	KUNIT_ASSERT_NOT_NULL(test, dst_buf);
+	src_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src_buf->vb.vb2_buf.num_planes = 1;
+	dst_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_dst_vq(m2m_ctx);
+	dst_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst_buf->vb.vb2_buf.num_planes = 1;
+	v4l2_m2m_buf_queue(m2m_ctx, &src_buf->vb);
+	v4l2_m2m_buf_queue(m2m_ctx, &dst_buf->vb);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc_kunit_attach_msr23(asc));
+	asc_kunit_msr23_set_state(asc, true, false);
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	dev->pm_domain = &asc_test_msr23_pm_domain;
+	pm_runtime_set_autosuspend_delay(dev, 60000);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_msr23_pm_cleanup, dev), 0);
+
+	obs.dev = dev;
+	obs.asc = asc;
+	test->priv = &obs;
+	kunit_activate_static_stub(test, msr23_restart, asc_test_stub_msr23_restart);
+	kunit_activate_static_stub(test, msr23_run, asc_test_stub_msr23_run);
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_msr23_complete);
+
+	/* 1. Faulted job: synchronous suspend before asc_complete(). */
+	obs.msr_run_fault = true;
+	obs.msr_run_err = -ETIMEDOUT;
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 1U);
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	obs.msr_run_fault = false;
+	obs.msr_run_err = 0;
+
+	/* 2. Failed restart on resume: skip msr23_run(), return -EIO, power off. */
+	obs.restart_fail = true;
+	asc_kunit_msr23_run_work(asc, ctx);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 2U);
+	KUNIT_EXPECT_EQ(test, obs.msr_runs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, -EIO);
+	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_TRUE(test, obs.suspended_at_complete);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	obs.restart_fail = false;
+
+	/* 3. System sleep while already runtime-suspended: stays suspended, no restart. */
+	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
+	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
+	KUNIT_EXPECT_EQ(test, obs.restarts, 2U);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+
+	/* 4. System sleep while forced active (power/control=on): restarts on resume. */
+	pm_runtime_forbid(dev);
+	KUNIT_EXPECT_EQ(test, obs.restarts, 3U);
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_started(asc));
+	pm_runtime_get_noresume(dev);	/* mirrors dpm_prepare() */
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
+	KUNIT_EXPECT_EQ(test, asc_resume(dev), 0);
+	pm_runtime_put_noidle(dev);	/* mirrors dpm_complete() */
+	KUNIT_EXPECT_EQ(test, obs.restarts, 4U);
+	KUNIT_EXPECT_TRUE(test, asc_kunit_msr23_started(asc));
+	pm_runtime_allow(dev);
+
+	/* 5. Unbind while active with 60s autosuspend armed: powers off synchronously. */
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
+	asc_unbind(asc);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	KUNIT_EXPECT_FALSE(test, asc_kunit_msr23_started(asc));
 }
 
 /*
@@ -2992,6 +3366,9 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
 	KUNIT_CASE(asc_test_watchdog_enables_irq_before_finish),
 	KUNIT_CASE(asc_test_unbind_drains_job_and_defers_free),
+	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
+	KUNIT_CASE(asc_test_msr23_rpm_lifecycle),
+	KUNIT_CASE(asc_test_msr23_rpm_failure_and_sleep),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),

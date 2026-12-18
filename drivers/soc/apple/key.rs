@@ -72,7 +72,13 @@ pub(crate) const IFACE_VERSION: u32 = 4;
 pub(crate) const FEATURE_CANCEL: u32 = 1;
 /// `INFO.features`: `SEAL` and `UNSEAL` are available.
 pub(crate) const FEATURE_SEAL: u32 = 2;
-const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL;
+/// `INFO.features`: `ATTEST` (`IOC_ATTEST`) is available (read-only `oska`
+/// attestation of a caller-owned identity-bag ref-key handle).
+pub(crate) const FEATURE_ATTEST: u32 = 0x40;
+/// `INFO.features`: `SYSKEY_PUB` (`oskgp`) and `SYSKEY_CERT` (`oskc2`) are
+/// available (read-only committed/factory system-key queries).
+pub(crate) const FEATURE_SYSKEY_INFO: u32 = 0x80;
+const FEATURES: u32 = FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO;
 /// `INFO.features` (version 4): `CREATE_USER`, `SIGN_PASSWORD` and
 /// `UNSEAL_PASSWORD` are available (per-user key bags: the variant-5 key
 /// store only).
@@ -99,6 +105,28 @@ pub(crate) const HANDLE_MAX: usize = 2048;
 pub(crate) const PUB_LEN: usize = 65;
 pub(crate) const DIGEST_LEN: usize = 32;
 pub(crate) const SIG_MAX: usize = 72;
+/// Bounds for read-only `ATTEST` (`oska`) and `SYSKEY_*` (`oskgp`/`oskc2`) buffers.
+pub(crate) const ATTEST_SALT_MAX: usize = 64;
+pub(crate) const ATTEST_DATA_MAX: usize = 512;
+pub(crate) const ATTEST_MAX: usize = 4096;
+pub(crate) const SYSKEY_PUB_MAX: usize = 128;
+/// Covers full SKS outbound `oskc2` blobs (~11.5-13.1 KiB with embedded img4m)
+/// while keeping `size_of::<SyskeyCert>()` (16352 B) within 14-bit `_IOC_SIZE`.
+pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
+
+/// System key types (`skt` wire values).
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
+pub(crate) const ATTEST_KEY_UIK: u32 = crate::refkey::ATTEST_KEY_UIK;
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const SYSKEY_OIK: u32 = crate::refkey::SYSKEY_OIK;
+pub(crate) const ATTEST_KEY_DAK: u32 = crate::refkey::ATTEST_KEY_DAK;
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
+/// System key generations (`skg` wire values): factory (1, SIK) and committed (2).
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
+pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
 
 /// `CREATE` flag: signing needs a Touch ID match of a currently enrolled
 /// finger, enforced by the enclave.
@@ -271,6 +299,70 @@ pub(crate) struct UnsealPassword {
     pub(crate) password: Password,
 }
 
+/// Read-only system-key attestation (`oska`) of a caller-owned identity-bag
+/// `/dev/sep-key` handle under committed UIK (`2, 2`) or DAK (`9, 2`).
+#[repr(C)]
+pub(crate) struct Attest {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: `ATTEST_KEY_UIK` (2) or `ATTEST_KEY_DAK` (9).
+    pub(crate) system_key_type: u32,
+    /// In: `ATTEST_GEN_COMMITTED` (2).
+    pub(crate) system_key_gen: u32,
+    /// In: byte length of `handle`.
+    pub(crate) handle_len: u32,
+    /// In: byte length of optional `salt` (`0..=ATTEST_SALT_MAX`).
+    pub(crate) salt_len: u32,
+    /// In: byte length of optional `data` (`0..=ATTEST_DATA_MAX`).
+    pub(crate) data_len: u32,
+    /// Out: byte length written into `attestation`.
+    pub(crate) attestation_len: u32,
+    /// In: 0.
+    pub(crate) reserved: u32,
+    pub(crate) handle: [u8; HANDLE_MAX],
+    pub(crate) salt: [u8; ATTEST_SALT_MAX],
+    pub(crate) data: [u8; ATTEST_DATA_MAX],
+    pub(crate) attestation: [u8; ATTEST_MAX],
+}
+
+/// Read-only system-key public-key query (`oskgp`) for an allowlisted
+/// committed or factory system key.
+#[repr(C)]
+pub(crate) struct SyskeyPub {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: `SYSKEY_SIK` (1), `ATTEST_KEY_UIK` (2), `SYSKEY_OIK` (6),
+    /// `ATTEST_KEY_DAK` (9), or `SYSKEY_SDAK` (10).
+    pub(crate) system_key_type: u32,
+    /// In: `SYSKEY_GEN_FACTORY` (1, SIK only) or `ATTEST_GEN_COMMITTED` (2).
+    pub(crate) system_key_gen: u32,
+    /// Out: byte length written into `public_key` (65 for P-256, 97 for P-384).
+    pub(crate) pub_len: u32,
+    /// In: `[0, 0]`.
+    pub(crate) reserved: [u32; 2],
+    pub(crate) public_key: [u8; SYSKEY_PUB_MAX],
+}
+
+/// Read-only system-key certification query (`oskc2`) for an allowlisted
+/// committed or factory system key, with an optional bounded `salt`.
+#[repr(C)]
+pub(crate) struct SyskeyCert {
+    /// In: 0.
+    pub(crate) flags: u32,
+    /// In: allowlisted `skt`.
+    pub(crate) system_key_type: u32,
+    /// In: allowlisted `skg` (`1` for SIK, `2` for UIK/OIK/DAK/SDAK).
+    pub(crate) system_key_gen: u32,
+    /// In: byte length of optional `salt` (`0..=ATTEST_SALT_MAX`).
+    pub(crate) salt_len: u32,
+    /// Out: byte length written into `cert`.
+    pub(crate) cert_len: u32,
+    /// In: `[0, 0, 0]`.
+    pub(crate) reserved: [u32; 3],
+    pub(crate) salt: [u8; ATTEST_SALT_MAX],
+    pub(crate) cert: [u8; SYSKEY_CERT_MAX],
+}
+
 /// Test only (module parameter `key_selftest`, root): sign with a
 /// biometric key under a deliberately unsuitable context.
 #[repr(C)]
@@ -400,6 +492,9 @@ static_assert!(core::mem::size_of::<Seal>() == 2384);
 static_assert!(core::mem::size_of::<CreateUser>() == 2128);
 static_assert!(core::mem::size_of::<SignPassword>() == 2164 + 8 + PASSWORD_MAX);
 static_assert!(core::mem::size_of::<UnsealPassword>() == 2384 + 8 + PASSWORD_MAX);
+static_assert!(core::mem::size_of::<Attest>() == 32 + HANDLE_MAX + ATTEST_SALT_MAX + ATTEST_DATA_MAX + ATTEST_MAX);
+static_assert!(core::mem::size_of::<SyskeyPub>() == 24 + SYSKEY_PUB_MAX);
+static_assert!(core::mem::size_of::<SyskeyCert>() == 32 + ATTEST_SALT_MAX + SYSKEY_CERT_MAX);
 
 // SAFETY: `repr(C)` with no padding (the asserts above), so each value is a
 // faithful byte image and every bit pattern is a valid value.
@@ -436,6 +531,18 @@ unsafe impl kernel::transmute::FromBytes for SignPassword {}
 unsafe impl kernel::transmute::AsBytes for UnsealPassword {}
 // SAFETY: as above.
 unsafe impl kernel::transmute::FromBytes for UnsealPassword {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for Attest {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for Attest {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for SyskeyPub {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for SyskeyPub {}
+// SAFETY: as above (`repr(C)`, no padding: the size asserts).
+unsafe impl kernel::transmute::AsBytes for SyskeyCert {}
+// SAFETY: as above.
+unsafe impl kernel::transmute::FromBytes for SyskeyCert {}
 
 pub(crate) const IOC_INFO: u32 = _IOR::<Info>(MAGIC, 0x20);
 pub(crate) const IOC_CREATE: u32 = _IOWR::<Create>(MAGIC, 0x21);
@@ -448,6 +555,9 @@ pub(crate) const IOC_UNSEAL: u32 = _IOWR::<Seal>(MAGIC, 0x27);
 pub(crate) const IOC_CREATE_USER: u32 = _IOWR::<CreateUser>(MAGIC, 0x28);
 pub(crate) const IOC_SIGN_PASSWORD: u32 = _IOWR::<SignPassword>(MAGIC, 0x29);
 pub(crate) const IOC_UNSEAL_PASSWORD: u32 = _IOWR::<UnsealPassword>(MAGIC, 0x2a);
+pub(crate) const IOC_ATTEST: u32 = _IOWR::<Attest>(MAGIC, 0x2b);
+pub(crate) const IOC_SYSKEY_PUB: u32 = _IOWR::<SyskeyPub>(MAGIC, 0x2c);
+pub(crate) const IOC_SYSKEY_CERT: u32 = _IOWR::<SyskeyCert>(MAGIC, 0x2d);
 
 /// A sealed secret's plaintext never outlives the request that carries it:
 /// `SEAL` brings it in, `UNSEAL` takes it out.
@@ -513,6 +623,9 @@ pub(crate) enum KeyRequest {
     CreateUser(KBox<CreateUser>),
     SignPassword(KBox<SignPassword>),
     UnsealPassword(KBox<UnsealPassword>),
+    Attest(KBox<Attest>),
+    SyskeyPub(KBox<SyskeyPub>),
+    SyskeyCert(KBox<SyskeyCert>),
 }
 
 /// The enclave record in a request's handle, refused unless it is a ref-key
@@ -604,6 +717,56 @@ pub(crate) fn check_password(pw: &Password) -> Result<&[u8]> {
     Ok(&pw.bytes[..n])
 }
 
+/// Validates a read-only `ATTEST` request before touching the enclave:
+/// zero flags/reserved, strictly allowlisted `(skt, skg)`, bounded optional
+/// `salt`/`data`, and an identity-bag (v1) ref-key handle carrying a public point.
+pub(crate) fn check_attest(req: &Attest) -> Result<(&[u8], &[u8], &[u8])> {
+    if req.flags != 0 || req.reserved != 0 {
+        return Err(EINVAL);
+    }
+    if !matches!(req.system_key_type, ATTEST_KEY_UIK | ATTEST_KEY_DAK)
+        || req.system_key_gen != ATTEST_GEN_COMMITTED
+    {
+        return Err(EINVAL);
+    }
+    let salt_len = req.salt_len as usize;
+    let data_len = req.data_len as usize;
+    if salt_len > ATTEST_SALT_MAX || data_len > ATTEST_DATA_MAX {
+        return Err(EINVAL);
+    }
+    let h = checked_record(&req.handle, req.handle_len)?;
+    if h.uid.is_some() {
+        return Err(EINVAL);
+    }
+    Ok((h.blob, &req.salt[..salt_len], &req.data[..data_len]))
+}
+
+/// Validates a read-only `SYSKEY_PUB` (`oskgp`) request before touching the enclave.
+pub(crate) fn check_syskey_pub(req: &SyskeyPub) -> Result<(u32, u32)> {
+    if req.flags != 0 || req.reserved != [0; 2] {
+        return Err(EINVAL);
+    }
+    if !crate::refkey::syskey_readonly_allowed(req.system_key_type, req.system_key_gen) {
+        return Err(EINVAL);
+    }
+    Ok((req.system_key_type, req.system_key_gen))
+}
+
+/// Validates a read-only `SYSKEY_CERT` (`oskc2`) request before touching the enclave.
+pub(crate) fn check_syskey_cert(req: &SyskeyCert) -> Result<(u32, u32, &[u8])> {
+    if req.flags != 0 || req.reserved != [0; 3] {
+        return Err(EINVAL);
+    }
+    if !crate::refkey::syskey_readonly_allowed(req.system_key_type, req.system_key_gen) {
+        return Err(EINVAL);
+    }
+    let salt_len = req.salt_len as usize;
+    if salt_len > ATTEST_SALT_MAX {
+        return Err(EINVAL);
+    }
+    Ok((req.system_key_type, req.system_key_gen, &req.salt[..salt_len]))
+}
+
 /// Copies in and checks the request `cmd` at `arg`. This is the whole of
 /// what `/dev/sep-key` does with user memory before it acts.
 pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
@@ -653,6 +816,21 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
             check_password(&req.password)?;
             check_password_handle(&check_unseal(&req.seal)?.0)?;
             KeyRequest::UnsealPassword(req)
+        }
+        IOC_ATTEST => {
+            let req = read_user_boxed::<Attest>(user)?;
+            check_attest(&req)?;
+            KeyRequest::Attest(req)
+        }
+        IOC_SYSKEY_PUB => {
+            let req = read_user_boxed::<SyskeyPub>(user)?;
+            check_syskey_pub(&req)?;
+            KeyRequest::SyskeyPub(req)
+        }
+        IOC_SYSKEY_CERT => {
+            let req = read_user_boxed::<SyskeyCert>(user)?;
+            check_syskey_cert(&req)?;
+            KeyRequest::SyskeyCert(req)
         }
         _ => return Err(ENOTTY),
     })
@@ -841,6 +1019,49 @@ pub(crate) fn put_secret(secret: &[u8], out: &mut Seal) -> Result<()> {
     out.secret.fill(0);
     out.secret[..secret.len()].copy_from_slice(secret);
     out.secret_len = secret.len() as u32;
+    Ok(())
+}
+
+/// Copies a DER system-key attestation blob into the reply; refuses empty
+/// payloads with `EIO` and oversized payloads with `EMSGSIZE`.
+pub(crate) fn put_attestation(blob: &[u8], out: &mut Attest) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > ATTEST_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.attestation.fill(0);
+    out.attestation[..blob.len()].copy_from_slice(blob);
+    out.attestation_len = blob.len() as u32;
+    Ok(())
+}
+
+/// Copies a system-key public point (`oskgp`) into the reply.
+pub(crate) fn put_syskey_pub(blob: &[u8], out: &mut SyskeyPub) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > SYSKEY_PUB_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.public_key.fill(0);
+    out.public_key[..blob.len()].copy_from_slice(blob);
+    out.pub_len = blob.len() as u32;
+    Ok(())
+}
+
+/// Copies a system-key certification blob (`oskc2`) into the reply.
+pub(crate) fn put_syskey_cert(blob: &[u8], out: &mut SyskeyCert) -> Result<()> {
+    if blob.is_empty() {
+        return Err(EIO);
+    }
+    if blob.len() > SYSKEY_CERT_MAX {
+        return Err(EMSGSIZE);
+    }
+    out.cert.fill(0);
+    out.cert[..blob.len()].copy_from_slice(blob);
+    out.cert_len = blob.len() as u32;
     Ok(())
 }
 
@@ -1271,10 +1492,16 @@ mod tests {
         assert_eq!(i.version, 4);
         assert_eq!(info_for(true).features, i.features | FEATURE_PASSWORD);
         assert_eq!(info_for(true).features & FEATURE_PERSISTENT_ATTEMPTS, 0);
-        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL);
+        assert_eq!(i.features, FEATURE_CANCEL | FEATURE_SEAL | FEATURE_ATTEST | FEATURE_SYSKEY_INFO);
         assert_eq!(IOC_CANCEL, 0xb125);
         assert_eq!(IOC_SEAL >> 16 & 0x3fff, 2384);
         assert_eq!(IOC_UNSEAL & 0xff, 0x27);
+        assert_eq!(IOC_ATTEST & 0xff, 0x2b);
+        assert_eq!(IOC_ATTEST >> 16 & 0x3fff, 6752);
+        assert_eq!(IOC_SYSKEY_PUB & 0xff, 0x2c);
+        assert_eq!(IOC_SYSKEY_PUB >> 16 & 0x3fff, 152);
+        assert_eq!(IOC_SYSKEY_CERT & 0xff, 0x2d);
+        assert_eq!(IOC_SYSKEY_CERT >> 16 & 0x3fff, 16352);
     }
 
     #[test]
@@ -2554,6 +2781,31 @@ impl SepData {
                 // `secret` and `req` wipe the plaintext and password when they drop.
                 write_user(user, &*req)
             }
+            KeyRequest::Attest(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let attested = {
+                    let (blob, salt, data) = check_attest(&req)?;
+                    self.user_key_attest(blob, req.system_key_type, req.system_key_gen, salt, data)?
+                };
+                put_attestation(&attested, &mut req)?;
+                write_user(user, &*req)
+            }
+            KeyRequest::SyskeyPub(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let (skt, skg) = check_syskey_pub(&req)?;
+                let pub_blob = self.user_syskey_pub(skt, skg)?;
+                put_syskey_pub(&pub_blob, &mut req)?;
+                write_user(user, &*req)
+            }
+            KeyRequest::SyskeyCert(mut req) => {
+                may_create_machine_key(crate::shim::capable_admin(), crate::shim::current_euid())?;
+                let cert_blob = {
+                    let (skt, skg, salt) = check_syskey_cert(&req)?;
+                    self.user_syskey_cert(skt, skg, salt)?
+                };
+                put_syskey_cert(&cert_blob, &mut req)?;
+                write_user(user, &*req)
+            }
         }
     }
 }
@@ -3023,7 +3275,157 @@ mod fuzz_tests {
             if let Ok((_, sealed)) = check_unseal(&q) {
                 assert!(sealed.len() > crate::refkey_seal::POINT_LEN + 16 && sealed[0] == 0x04);
             }
+            let mut a = zeroed::<Attest>();
+            rng.fill((*a).as_bytes_mut());
+            let _ = check_attest(&a);
+            (a.handle, a.handle_len) = handle(0);
+            a.flags = 0;
+            a.reserved = 0;
+            a.system_key_type = if rng.below(2) == 0 { ATTEST_KEY_UIK } else { ATTEST_KEY_DAK };
+            a.system_key_gen = ATTEST_GEN_COMMITTED;
+            a.salt_len = rng.below(ATTEST_SALT_MAX as u64 + 8) as u32;
+            a.data_len = rng.below(ATTEST_DATA_MAX as u64 + 8) as u32;
+            if let Ok((blob, salt, data)) = check_attest(&a) {
+                assert!(SepData::user_key_public(blob).is_ok());
+                assert!(salt.len() <= ATTEST_SALT_MAX);
+                assert!(data.len() <= ATTEST_DATA_MAX);
+            }
         }
+    }
+
+    #[test]
+    fn attest_check_and_output_bounds() {
+        let mut a = zeroed::<Attest>();
+        (a.handle, a.handle_len) = handle(0);
+        a.system_key_type = ATTEST_KEY_UIK;
+        a.system_key_gen = ATTEST_GEN_COMMITTED;
+        a.salt_len = 32;
+        a.data_len = 16;
+        assert!(check_attest(&a).is_ok());
+
+        a.system_key_type = ATTEST_KEY_DAK;
+        assert!(check_attest(&a).is_ok());
+
+        // Non-allowlisted key types and generations are refused.
+        for bad_skt in [0u32, 1, 6, 10, 99] {
+            a.system_key_type = bad_skt;
+            assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        }
+        a.system_key_type = ATTEST_KEY_UIK;
+        for bad_skg in [0u32, 1, 3, 99] {
+            a.system_key_gen = bad_skg;
+            assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        }
+        a.system_key_gen = ATTEST_GEN_COMMITTED;
+
+        // Nonzero flags/reserved and out-of-range salt/data lengths are refused.
+        a.flags = 1;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.flags = 0;
+        a.reserved = 1;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.reserved = 0;
+        a.salt_len = (ATTEST_SALT_MAX + 1) as u32;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.salt_len = 0;
+        a.data_len = (ATTEST_DATA_MAX + 1) as u32;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+        a.data_len = 0;
+
+        // Per-user bag handles (version 2) are refused for machine system-key attestation.
+        let mut uh = [0u8; HANDLE_MAX];
+        let ulen = encode_user_handle(&record(), 1000, true, &mut uh).unwrap() as u32;
+        a.handle = uh;
+        a.handle_len = ulen;
+        assert_eq!(check_attest(&a).err(), Some(EINVAL));
+
+        // Output copy bounds & zero-padding.
+        a.attestation = [0xcc; ATTEST_MAX];
+        assert_eq!(put_attestation(&[], &mut a).err(), Some(EIO));
+        let mut too_big = KVec::new();
+        too_big.resize(ATTEST_MAX + 1, 0x30, GFP_KERNEL).unwrap();
+        assert_eq!(put_attestation(&too_big, &mut a).err(), Some(EMSGSIZE));
+        put_attestation(&[0x30, 0x03, 0x02, 0x01, 0x01], &mut a).unwrap();
+        assert_eq!(a.attestation_len, 5);
+        assert_eq!(&a.attestation[..6], &[0x30, 0x03, 0x02, 0x01, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn syskey_pub_and_cert_checks_and_output_bounds() {
+        let mut p = zeroed::<SyskeyPub>();
+        let mut c = zeroed::<SyskeyCert>();
+
+        for &(skt, skg) in &[
+            (SYSKEY_SIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_OIK, ATTEST_GEN_COMMITTED),
+            (ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_SDAK, ATTEST_GEN_COMMITTED),
+        ] {
+            p.system_key_type = skt;
+            p.system_key_gen = skg;
+            assert_eq!(check_syskey_pub(&p).unwrap(), (skt, skg));
+
+            c.system_key_type = skt;
+            c.system_key_gen = skg;
+            c.salt_len = 32;
+            assert_eq!(check_syskey_cert(&c).unwrap().0, skt);
+            assert_eq!(check_syskey_cert(&c).unwrap().2.len(), 32);
+        }
+
+        // Proposed generation (3) and mismatched gen/type pairs are refused.
+        for &(skt, skg) in &[
+            (SYSKEY_SIK, ATTEST_GEN_COMMITTED),
+            (ATTEST_KEY_UIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_DAK, 3),
+            (0, 2),
+        ] {
+            p.system_key_type = skt;
+            p.system_key_gen = skg;
+            assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+            c.system_key_type = skt;
+            c.system_key_gen = skg;
+            assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        }
+
+        // Flags, reserved fields, and salt bounds.
+        p.system_key_type = ATTEST_KEY_DAK;
+        p.system_key_gen = ATTEST_GEN_COMMITTED;
+        p.flags = 1;
+        assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+        p.flags = 0;
+        p.reserved[1] = 1;
+        assert_eq!(check_syskey_pub(&p).err(), Some(EINVAL));
+        p.reserved = [0; 2];
+
+        c.system_key_type = ATTEST_KEY_UIK;
+        c.system_key_gen = ATTEST_GEN_COMMITTED;
+        c.flags = 1;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.flags = 0;
+        c.reserved[2] = 1;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.reserved = [0; 3];
+        c.salt_len = (ATTEST_SALT_MAX + 1) as u32;
+        assert_eq!(check_syskey_cert(&c).err(), Some(EINVAL));
+        c.salt_len = 0;
+
+        // Output copy bounds & zero-padding.
+        p.public_key = [0xaa; SYSKEY_PUB_MAX];
+        assert_eq!(put_syskey_pub(&[], &mut p).err(), Some(EIO));
+        assert_eq!(put_syskey_pub(&[0x04; SYSKEY_PUB_MAX + 1], &mut p).err(), Some(EMSGSIZE));
+        put_syskey_pub(&[0x04; 97], &mut p).unwrap();
+        assert_eq!(p.pub_len, 97);
+        assert_eq!(p.public_key[97], 0);
+
+        c.cert = [0xbb; SYSKEY_CERT_MAX];
+        assert_eq!(put_syskey_cert(&[], &mut c).err(), Some(EIO));
+        let mut too_big = KVec::new();
+        too_big.resize(SYSKEY_CERT_MAX + 1, 0x30, GFP_KERNEL).unwrap();
+        assert_eq!(put_syskey_cert(&too_big, &mut c).err(), Some(EMSGSIZE));
+        put_syskey_cert(&[0x30, 0x03, 0x02, 0x01, 0x02], &mut c).unwrap();
+        assert_eq!(c.cert_len, 5);
+        assert_eq!(&c.cert[..6], &[0x30, 0x03, 0x02, 0x01, 0x02, 0x00]);
     }
 
     // The plaintext a SEAL or UNSEAL request carries is wiped when the

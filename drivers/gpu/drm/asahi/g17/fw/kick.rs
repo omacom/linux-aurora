@@ -260,8 +260,9 @@ pub(crate) const MCACHE_INLINE_RANGES: usize = 16;
 /// by a [`RegisterArrayBinding`].
 ///
 /// The array ends in a trailer that points back at the array and holds its
-/// size. It is only written as part of a cleared descriptor: [`Self::set`]
-/// leaves the unused entries and the MCache space untouched.
+/// size. [`Self::set`] leaves unused entries and MCache space untouched, so
+/// callers either write into a cleared descriptor or (for compute descriptors
+/// written in place) explicitly clear trailing slots.
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct RegisterArray {

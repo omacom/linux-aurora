@@ -333,7 +333,8 @@ static int apple_qspi_shape_op(const struct spi_mem_op *op,
 	if (op->addr.nbytes && op->addr.buswidth != 1 &&
 	    op->addr.buswidth != width)
 		return -EOPNOTSUPP;
-	if (op->dummy.nbytes && op->dummy.buswidth != width)
+	if (op->dummy.nbytes && op->dummy.buswidth != 1 &&
+	    op->dummy.buswidth != width)
 		return -EOPNOTSUPP;
 	if (op->data.nbytes && op->data.buswidth != width)
 		return -EOPNOTSUPP;
@@ -546,7 +547,12 @@ static bool apple_qspi_poll_complete(struct apple_qspi *qspi)
 	       try_wait_for_completion(&qspi->done);
 }
 
-static bool apple_qspi_wait_complete(struct apple_qspi *qspi)
+static unsigned int apple_qspi_poll_sleep_us(u8 width)
+{
+	return width > 1 ? 5 : 20;
+}
+
+static bool apple_qspi_wait_complete(struct apple_qspi *qspi, u8 width)
 {
 	bool finished;
 
@@ -555,10 +561,13 @@ static bool apple_qspi_wait_complete(struct apple_qspi *qspi)
 	 * the RX threshold IRQ does not reliably drain the FIFO. A jiffy
 	 * between polls throttles reads to one FIFO per scheduler tick.
 	 * Service the FIFOs at microsecond intervals while retaining the
-	 * bounded transfer deadline and IRQ completion path.
+	 * bounded transfer deadline and IRQ completion path; tighten the
+	 * poll interval for multi-IO reads so 2-bit/4-bit transfers are not
+	 * stalled waiting on poll sleeps while keeping 1-bit cadence intact.
 	 */
 	return !read_poll_timeout(apple_qspi_poll_complete, finished, finished,
-				 20, APPLE_QSPI_TIMEOUT_MS * USEC_PER_MSEC,
+				 apple_qspi_poll_sleep_us(width),
+				 APPLE_QSPI_TIMEOUT_MS * USEC_PER_MSEC,
 				 false, qspi);
 }
 
@@ -651,7 +660,7 @@ static int apple_qspi_transfer_op(struct spi_mem *mem,
 	apple_qspi_c_write(qspi, APPLE_QSPI_C_CONTROL,
 			   APPLE_QSPI_C_CONTROL_START);
 
-	complete = apple_qspi_wait_complete(qspi);
+	complete = apple_qspi_wait_complete(qspi, shape.width);
 	apple_qspi_p_write(qspi, APPLE_QSPI_P_IRQ_ENABLE, 0);
 	apple_qspi_c_write(qspi, APPLE_QSPI_C_IRQ_ENABLE, 0);
 	apple_qspi_sync_irq(qspi->irq);
@@ -1381,6 +1390,7 @@ static int apple_qspi_probe(struct platform_device *pdev)
 	dev_dbg(dev, "QSPIMC version %#x, %lu Hz clock, txq=%u rxq=%u\n",
 		version, apple_qspi_clk_rate(qspi), qspi->tx_depth,
 		qspi->rx_depth);
+	device_enable_async_suspend(dev);
 	if (ctlr->auto_runtime_pm)
 		pm_runtime_put_autosuspend(dev);
 	return 0;
@@ -1544,7 +1554,7 @@ static const struct dev_pm_ops apple_qspi_pm_ops = {
 
 static const struct apple_qspi_soc apple_qspi_single_io = { };
 
-static const struct apple_qspi_soc apple_qspi_t8140 = {
+static const struct apple_qspi_soc apple_qspi_multi_io = {
 	.multi_io_reads = true,
 };
 
@@ -1552,9 +1562,10 @@ static const struct of_device_id apple_qspi_of_match[] = {
 	{ .compatible = "apple,t6030-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t6031-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t8122-qspi", .data = &apple_qspi_single_io },
-	{ .compatible = "apple,t8132-qspi", .data = &apple_qspi_single_io },
+	{ .compatible = "apple,t8132-qspi", .data = &apple_qspi_multi_io },
 	{ .compatible = "apple,t6041-qspi", .data = &apple_qspi_single_io },
-	{ .compatible = "apple,t8140-qspi", .data = &apple_qspi_t8140 },
+	{ .compatible = "apple,t8140-qspi", .data = &apple_qspi_multi_io },
+	{ .compatible = "apple,t6050-qspi", .data = &apple_qspi_multi_io },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_qspi_of_match);
@@ -2005,7 +2016,6 @@ static void apple_qspi_test_of_match_table(struct kunit *test)
 		"apple,t6030-qspi",
 		"apple,t6031-qspi",
 		"apple,t8122-qspi",
-		"apple,t8132-qspi",
 		"apple,t6041-qspi",
 	};
 	const struct of_device_id *id;
@@ -2021,11 +2031,60 @@ static void apple_qspi_test_of_match_table(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, soc->multi_io_reads);
 	}
 
-	id = apple_qspi_test_find_match("apple,t8140-qspi");
-	KUNIT_ASSERT_NOT_NULL(test, id);
-	soc = id->data;
-	KUNIT_ASSERT_NOT_NULL(test, soc);
-	KUNIT_EXPECT_TRUE(test, soc->multi_io_reads);
+	static const char *const multi_io_compats[] = {
+		"apple,t8132-qspi",
+		"apple,t8140-qspi",
+		"apple,t6050-qspi",
+	};
+
+	for (i = 0; i < ARRAY_SIZE(multi_io_compats); i++) {
+		id = apple_qspi_test_find_match(multi_io_compats[i]);
+		KUNIT_ASSERT_NOT_NULL_MSG(test, id, "missing compatible %s",
+					  multi_io_compats[i]);
+		soc = id->data;
+		KUNIT_ASSERT_NOT_NULL(test, soc);
+		KUNIT_EXPECT_TRUE(test, soc->multi_io_reads);
+	}
+}
+
+static void apple_qspi_test_shape_multi_io_dummy(struct kunit *test)
+{
+	struct apple_qspi_op_shape shape;
+	const struct spi_mem_op op_1_1_2 = SPI_MEM_OP(SPI_MEM_OP_CMD(0x3b, 1),
+		SPI_MEM_OP_ADDR(3, 0, 1), SPI_MEM_OP_DUMMY(1, 1),
+		SPI_MEM_OP_DATA_IN(64, NULL, 2));
+	const struct spi_mem_op op_1_1_4 = SPI_MEM_OP(SPI_MEM_OP_CMD(0x6b, 1),
+		SPI_MEM_OP_ADDR(3, 0, 1), SPI_MEM_OP_DUMMY(1, 1),
+		SPI_MEM_OP_DATA_IN(64, NULL, 4));
+	const struct spi_mem_op op_1_4_4 = SPI_MEM_OP(SPI_MEM_OP_CMD(0xeb, 1),
+		SPI_MEM_OP_ADDR(3, 0, 4), SPI_MEM_OP_DUMMY(3, 4),
+		SPI_MEM_OP_DATA_IN(64, NULL, 4));
+	const struct spi_mem_op op_bad_dummy = SPI_MEM_OP(SPI_MEM_OP_CMD(0x6b, 1),
+		SPI_MEM_OP_ADDR(3, 0, 1), SPI_MEM_OP_DUMMY(1, 2),
+		SPI_MEM_OP_DATA_IN(64, NULL, 4));
+
+	KUNIT_ASSERT_EQ(test, apple_qspi_shape_op(&op_1_1_2, &shape), 0);
+	KUNIT_EXPECT_EQ(test, shape.width, 2);
+	KUNIT_EXPECT_EQ(test, shape.shared_count, 4);
+	KUNIT_EXPECT_EQ(test, shape.multi_count, 0);
+	KUNIT_EXPECT_EQ(test, shape.turnaround, 8);
+
+	KUNIT_ASSERT_EQ(test, apple_qspi_shape_op(&op_1_1_4, &shape), 0);
+	KUNIT_EXPECT_EQ(test, shape.width, 4);
+	KUNIT_EXPECT_EQ(test, shape.shared_count, 4);
+	KUNIT_EXPECT_EQ(test, shape.multi_count, 0);
+	KUNIT_EXPECT_EQ(test, shape.turnaround, 8);
+
+	KUNIT_ASSERT_EQ(test, apple_qspi_shape_op(&op_1_4_4, &shape), 0);
+	KUNIT_EXPECT_EQ(test, shape.width, 4);
+	KUNIT_EXPECT_EQ(test, shape.shared_count, 1);
+	KUNIT_EXPECT_EQ(test, shape.multi_count, 3);
+	KUNIT_EXPECT_EQ(test, shape.turnaround, 6);
+
+	KUNIT_EXPECT_EQ(test, apple_qspi_shape_op(&op_bad_dummy, &shape), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, apple_qspi_poll_sleep_us(1), 20U);
+	KUNIT_EXPECT_EQ(test, apple_qspi_poll_sleep_us(2), 5U);
+	KUNIT_EXPECT_EQ(test, apple_qspi_poll_sleep_us(4), 5U);
 }
 
 static struct kunit_case apple_qspi_test_cases[] = {
@@ -2034,6 +2093,7 @@ static struct kunit_case apple_qspi_test_cases[] = {
 	KUNIT_CASE(apple_qspi_test_probe_resets_before_irq),
 	KUNIT_CASE(apple_qspi_test_suspend_resume_masks_irq_without_rpm),
 	KUNIT_CASE(apple_qspi_test_of_match_table),
+	KUNIT_CASE(apple_qspi_test_shape_multi_io_dummy),
 	{}
 };
 

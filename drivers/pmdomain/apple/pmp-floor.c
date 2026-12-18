@@ -101,6 +101,7 @@ struct pmp_floor {
 	/* Counters. */
 	u64 samples, raises, drops, raise_ok, raise_unconfirmed;
 	u64 drop_ok, drop_unconfirmed, superseded, held_ns, raised_at;
+	u64 ps_reclaimed;
 };
 
 /* GPU busy state, pushed by the GPU driver on idle/busy edges. */
@@ -839,6 +840,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	n = sysfs_emit(buf,
 		       "admitted=%u enabled=%u faulted=%u stopped=%u suspended=%u why=%s\n"
 		       "raised=%u on=%#llx word=%#llx initial=%#llx writes=%llu all=%u clients=%u confirm=%u\n"
+		       "ps_mask=%#llx ps_claimed=%#llx ps_reclaimed=%llu\n"
 		       "dvfs_state=%#llx/%#llx/%#llx/%#llx\n"
 		       "raises=%llu drops=%llu rate_limited=%llu superseded=%llu\n"
 		       "raise_confirmed=%llu raise_unconfirmed=%llu drop_confirmed=%llu drop_unconfirmed=%llu last_confirm_us=%llu\n"
@@ -847,6 +849,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 		       f->admitted, f->enabled, f->faulted, f->stopped, f->suspended, f->why ?: "-",
 		       f->gov.raised, f->on, f->word, f->initial, f->writes,
 		       f->all, f->all ? f->layout.clients : 1, f->confirm,
+		       f->ps_mask, f->ps_claimed, f->ps_reclaimed,
 		       f->resp[0], f->resp[1], f->resp[2], f->resp[3],
 		       f->raises, f->drops, f->gov.rate_limited, f->superseded,
 		       f->raise_ok, f->raise_unconfirmed, f->drop_ok, f->drop_unconfirmed,
@@ -1036,6 +1039,34 @@ static int pmp_floor_claim_ps(struct pmp_floor *f)
 		}
 	}
 	return 0;
+}
+
+/*
+ * After a system sleep: assert again the claimed CPU-client PS requests the
+ * PMP no longer has. A deep sleep can clear SOC-DEV-PS-REQ; the report's wake
+ * replays its request shadow, which holds these bits, so this normally finds
+ * none. ps_reclaimed counts the ones it did.
+ */
+static void pmp_floor_reclaim_ps(struct pmp_floor *f)
+{
+	struct apple_pmp_report *rep = f->rep;
+	unsigned int id;
+	u64 lost;
+	int ret;
+
+	lockdep_assert_held(&f->lock);
+	if (!f->ps_claimed || !apple_pmp_report_fw_valid(rep))
+		return;
+	lost = f->ps_claimed & ~readq(rep->base + rep->offsets->tgt_read);
+	for (id = 0; id < 64; id++) {
+		if (!(lost & BIT_ULL(id)))
+			continue;
+		f->ps_reclaimed++;
+		ret = apple_pmp_report_set_state(rep, id, true, false);
+		if (ret)
+			dev_warn(f->dev, "memory floor: PS request %u not acknowledged after resume (%d)\n",
+				 id, ret);
+	}
 }
 
 static void pmp_floor_unclaim_ps(struct pmp_floor *f)

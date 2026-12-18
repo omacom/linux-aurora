@@ -102,6 +102,7 @@ enum t6030_reg_blk {
 /* SPMI / PMU registers (USID 0xb) */
 #define T6030_SPMI_EXT_WRITEL		0x30
 #define T6030_SPMI_EXT_READL		0x38
+#define T6030_SPMI_FRAME_PARITY		GENMASK(31, 16)
 #define T6030_SPMI_RX_EMPTY		BIT(24)
 #define T6030_SPMI_DONE			BIT(0)
 #define T6030_SPMI_MASK(n)		(0x20 + 4 * (n))
@@ -999,6 +1000,9 @@ static int t6030_spmi_xfer(void __iomem *spmi, u8 usid, u32 mask, u8 opcode, u16
 	value = readl(spmi + SPMI_REPLY);
 	if ((value & 0xff) != command || ((value >> 8) & 0x7f) != usid ||
 	    (wr && !(value & SPMI_CMD_ACTIVE)))
+		ret = -EIO;
+	/* Each received byte must pass parity, just as in the SPMI driver. */
+	if (rd && (~FIELD_GET(T6030_SPMI_FRAME_PARITY, value) & GENMASK(len - 1, 0)))
 		ret = -EIO;
 	for (i = 0; !ret && rd && i < len; i += 4) {
 		if (readl(spmi + SPMI_STATUS) & T6030_SPMI_RX_EMPTY) {

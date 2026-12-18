@@ -127,7 +127,8 @@ static inline void
 nvkm_vmm_flush(struct nvkm_vmm_iter *it)
 {
 	if (it->flush != NVKM_VMM_LEVELS_MAX) {
-		if (it->vmm->func->flush) {
+		if (it->vmm->func->flush &&
+		    !nvkm_device_is_gone(it->vmm->mmu->subdev.device)) {
 			TRA(it, "flush: %d", it->flush);
 			it->vmm->func->flush(it->vmm, it->flush);
 		}

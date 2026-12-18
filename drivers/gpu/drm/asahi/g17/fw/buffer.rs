@@ -25,6 +25,8 @@ pub(crate) const NORMAL_MAX_BLOCKS: usize = 0x45e;
 /// The normal maximum of a four-cluster G17P heap: every slot of the block table.
 pub(crate) const NORMAL_MAX_BLOCKS_FOUR_CLUSTERS: usize = cfg::TVB_MAX_BLOCKS;
 pub(crate) const GROW_BLOCKS: usize = 10;
+/// Blocks added per firmware grow request on a four-cluster G17P heap.
+pub(crate) const GROW_BLOCKS_FOUR_CLUSTERS: usize = 32;
 
 /// Firmware's active parameter-buffer state. Pointers at +0x44, +0x4c,
 /// +0x64 and +0x84 are intentionally unaligned.

@@ -219,9 +219,13 @@ impl<'a> InitDataBuilder::ver<'a> {
         })
     }
 
-    /// Create the HwDataA structure. This mostly contains power-related configuration.
-    fn hwdata_a(&mut self) -> Result<GpuObject<HwDataA::ver>> {
-        let pwr = &self.dyncfg.pwr;
+    /// Build the initializer for `raw::HwDataA::ver`, shared between probe and cold restart.
+    fn hwdata_a_init(
+        dev: &'a AsahiDrmDevice,
+        cfg: &'static hw::HwConfig,
+        dyncfg: &'a hw::DynConfig,
+    ) -> impl Init<raw::HwDataA::ver, Error> + 'a {
+        let pwr = &dyncfg.pwr;
         let period_ms = pwr.power_sample_period;
         let period_s = F32::from(period_ms) / f32!(1000.0);
         let ppm_filter_tc_periods = pwr.ppm_filter_time_constant_ms / period_ms;
@@ -244,18 +248,13 @@ impl<'a> InitDataBuilder::ver<'a> {
         let boost_ps_count = max_ps - base_ps;
 
         #[allow(unused_variables)]
-        let base_clock_khz = self.cfg.base_clock_hz / 1000;
+        let base_clock_khz = cfg.base_clock_hz / 1000;
         let v_clocks_per_period = pwr.pwr_sample_period_aic_clks;
 
         #[allow(unused_variables)]
-        let clocks_per_period_coarse = self.cfg.base_clock_hz / 1000 * pwr.power_sample_period;
+        let clocks_per_period_coarse = cfg.base_clock_hz / 1000 * pwr.power_sample_period;
 
-        self.alloc
-            .private
-            .new_init(pin_init::init_zeroed(), |_inner, _ptr| {
-                let cfg = &self.cfg;
-                let dyncfg = &self.dyncfg;
-                try_init!(raw::HwDataA::ver {
+        try_init!(raw::HwDataA::ver {
                     clocks_per_period: v_clocks_per_period,
                     #[ver(V >= V13_0B4)]
                     clocks_per_period_2: v_clocks_per_period,
@@ -437,9 +436,9 @@ impl<'a> InitDataBuilder::ver<'a> {
                     unk_3ce8: 1,
                     ..Zeroable::init_zeroed()
                 })
-                .chain(|raw| {
-                    for i in 0..self.dyncfg.pwr.perf_states.len() {
-                        raw.sram_k[i] = self.cfg.sram_k;
+                .chain(move |raw| {
+                    for i in 0..dyncfg.pwr.perf_states.len() {
+                        raw.sram_k[i] = cfg.sram_k;
                     }
 
                     for (i, coef) in pwr.core_leak_coef.iter().enumerate() {
@@ -463,12 +462,12 @@ impl<'a> InitDataBuilder::ver<'a> {
                         }
                     }
 
-                    for i in 0..self.dyncfg.id.num_clusters as usize {
-                        if let Some(coef_a) = self.cfg.unk_coef_a.get(i) {
+                    for i in 0..dyncfg.id.num_clusters as usize {
+                        if let Some(coef_a) = cfg.unk_coef_a.get(i) {
                             (*raw.unk_coef_a1[i])[..coef_a.len()].copy_from_slice(coef_a);
                             (*raw.unk_coef_a2[i])[..coef_a.len()].copy_from_slice(coef_a);
                         }
-                        if let Some(coef_b) = self.cfg.unk_coef_b.get(i) {
+                        if let Some(coef_b) = cfg.unk_coef_b.get(i) {
                             (*raw.unk_coef_b1[i])[..coef_b.len()].copy_from_slice(coef_b);
                             (*raw.unk_coef_b2[i])[..coef_b.len()].copy_from_slice(coef_b);
                         }
@@ -503,7 +502,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                             if sla.len() != dyncfg.hw_data_a.len() {
                                 matches = false;
                                 dev_err!(
-                                    self.dev.as_ref(),
+                                    dev.as_ref(),
                                     "!!! Hwdata A size mismatch: {} {}",
                                     sla.len(),
                                     dyncfg.hw_data_a.len(),
@@ -514,18 +513,29 @@ impl<'a> InitDataBuilder::ver<'a> {
                             {
                                 if actual != expected {
                                     matches = false;
-                                    dev_err!(self.dev.as_ref(), "!!! Hwdata A first mismatch: {i}");
+                                    dev_err!(dev.as_ref(), "!!! Hwdata A first mismatch: {i}");
                                     break;
                                 }
                             }
                             if matches {
-                                dev_info!(self.dev.as_ref(), "!!! Hwdata A match");
+                                dev_info!(dev.as_ref(), "!!! Hwdata A match");
                             }
                         }
                     }
 
                     Ok(())
                 })
+    }
+
+    /// Create the HwDataA structure. This mostly contains power-related configuration.
+    fn hwdata_a(&mut self) -> Result<GpuObject<HwDataA::ver>> {
+        let dev = self.dev;
+        let cfg = self.cfg;
+        let dyncfg = self.dyncfg;
+        self.alloc
+            .private
+            .new_init(pin_init::init_zeroed(), |_inner, _ptr| {
+                Self::hwdata_a_init(dev, cfg, dyncfg)
             })
     }
 
@@ -716,23 +726,21 @@ impl<'a> InitDataBuilder::ver<'a> {
             })
     }
 
-    /// Create the Globals structure, which contains global firmware config including more power
-    /// configuration data and globals used to exchange state between the firmware and driver.
-    fn globals(&mut self) -> Result<GpuObject<Globals::ver>> {
-        self.alloc
-            .private
-            .new_init(pin_init::init_zeroed(), |_inner, _ptr| {
-                let cfg = &self.cfg;
-                let dyncfg = &self.dyncfg;
-                let pwr = &dyncfg.pwr;
-                let period_ms = pwr.power_sample_period;
-                let period_s = F32::from(period_ms) / f32!(1000.0);
-                let avg_power_filter_tc_periods = pwr.avg_power_filter_tc_ms / period_ms;
+    /// Build the initializer for `raw::Globals::ver`, shared between probe and cold restart.
+    fn globals_init(
+        dev: &'a AsahiDrmDevice,
+        cfg: &'static hw::HwConfig,
+        dyncfg: &'a hw::DynConfig,
+    ) -> impl Init<raw::Globals::ver, Error> + 'a {
+        let pwr = &dyncfg.pwr;
+        let period_ms = pwr.power_sample_period;
+        let period_s = F32::from(period_ms) / f32!(1000.0);
+        let avg_power_filter_tc_periods = pwr.avg_power_filter_tc_ms / period_ms;
 
-                let max_ps = pwr.perf_max_pstate;
-                let max_ps_scaled = 100 * max_ps;
+        let max_ps = pwr.perf_max_pstate;
+        let max_ps_scaled = 100 * max_ps;
 
-                try_init!(raw::Globals::ver {
+        try_init!(raw::Globals::ver {
                     //ktrace_enable: 0xffffffff,
                     ktrace_enable: 0,
                     #[ver(V >= V13_2)]
@@ -822,14 +830,14 @@ impl<'a> InitDataBuilder::ver<'a> {
                     unk_11efc: 0,
                     ..Zeroable::init_zeroed()
                 })
-                .chain(|raw| {
-                    for (i, pz) in self.dyncfg.pwr.power_zones.iter().enumerate() {
+                .chain(move |raw| {
+                    for (i, pz) in dyncfg.pwr.power_zones.iter().enumerate() {
                         raw.power_zones[i].target = pz.target;
                         raw.power_zones[i].target_off = pz.target - pz.target_offset;
                         raw.power_zones[i].filter_tc = pz.filter_tc;
                     }
 
-                    if let Some(tab) = self.cfg.global_tab.as_ref() {
+                    if let Some(tab) = cfg.global_tab.as_ref() {
                         for (i, x) in tab.iter().enumerate() {
                             raw.unk_118ec[i] = *x;
                         }
@@ -848,7 +856,7 @@ impl<'a> InitDataBuilder::ver<'a> {
                             if sla.len() != dyncfg.hw_globals.len() {
                                 matches = false;
                                 dev_err!(
-                                    self.dev.as_ref(),
+                                    dev.as_ref(),
                                     "!!! Globals size mismatch: {} {}",
                                     sla.len(),
                                     dyncfg.hw_globals.len(),
@@ -859,18 +867,30 @@ impl<'a> InitDataBuilder::ver<'a> {
                             {
                                 if actual != expected {
                                     matches = false;
-                                    dev_err!(self.dev.as_ref(), "!!! Globals first mismatch: {i}");
+                                    dev_err!(dev.as_ref(), "!!! Globals first mismatch: {i}");
                                     break;
                                 }
                             }
                             if matches {
-                                dev_info!(self.dev.as_ref(), "!!! Globals match");
+                                dev_info!(dev.as_ref(), "!!! Globals match");
                             }
                         }
                     }
 
                     Ok(())
                 })
+    }
+
+    /// Create the Globals structure, which contains global firmware config including more power
+    /// configuration data and globals used to exchange state between the firmware and driver.
+    fn globals(&mut self) -> Result<GpuObject<Globals::ver>> {
+        let dev = self.dev;
+        let cfg = self.cfg;
+        let dyncfg = self.dyncfg;
+        self.alloc
+            .private
+            .new_init(pin_init::init_zeroed(), |_inner, _ptr| {
+                Self::globals_init(dev, cfg, dyncfg)
             })
     }
 
@@ -1046,5 +1066,75 @@ impl<'a> InitDataBuilder::ver<'a> {
             },
         )?;
         Ok(KBox::new(obj, GFP_KERNEL)?)
+    }
+
+    /// Resets all firmware-mutated `InitData` structures in place to their cold-boot state,
+    /// keeping every existing GPU VA, channel ring pointer, and MMIO mapping intact.
+    ///
+    /// # Safety
+    ///
+    /// The GPU firmware must not be running, and no other CPU thread may access `initdata`
+    /// concurrently (called during cold hibernation restore while submissions are sealed).
+    pub(crate) unsafe fn reset_for_cold_restart(
+        dev: &'a AsahiDrmDevice,
+        cfg: &'static hw::HwConfig,
+        dyncfg: &'a hw::DynConfig,
+        initdata: &GpuObject<InitData::ver>,
+    ) -> Result {
+        // SAFETY: Caller guarantees exclusive access while firmware is stopped.
+        unsafe {
+            initdata.unk_buf.zero_all();
+            initdata.fw_status.with_raw_mut(|raw, _| {
+                raw.flags = Default::default();
+            });
+            initdata
+                .globals
+                .reinit_raw(|_, _| Self::globals_init(dev, cfg, dyncfg))?;
+            initdata
+                .runtime_pointers
+                .hwdata_a
+                .reinit_raw(|_, _| Self::hwdata_a_init(dev, cfg, dyncfg))?;
+            initdata
+                .runtime_pointers
+                .stats
+                .vtx
+                .with_raw_mut(|raw, _| core::ptr::write_bytes(raw, 0, 1));
+            initdata.runtime_pointers.stats.frag.with_raw_mut(|raw, _| {
+                core::ptr::write_bytes(raw, 0, 1);
+                raw.stats.cur_stamp_id = -1;
+                raw.stats.unk_id = -1;
+            });
+            initdata
+                .runtime_pointers
+                .stats
+                .comp
+                .with_raw_mut(|raw, _| core::ptr::write_bytes(raw, 0, 1));
+            initdata.runtime_pointers.unkptr_190.zero_all();
+            initdata.runtime_pointers.unkptr_198.zero_all();
+            initdata.runtime_pointers.unkptr_1b8.zero_all();
+            initdata.runtime_pointers.unkptr_1c0.zero_all();
+            initdata.runtime_pointers.unkptr_1c8.zero_all();
+            initdata.runtime_pointers.with_raw_mut(|raw, _| {
+                raw.unk_160 = U64(0);
+                raw.unk_168 = U64(0);
+                raw.unk_1d0 = 0;
+                raw.unk_1d4 = 0;
+                raw.unk_1d8 = Default::default();
+                core::ptr::write_bytes(&mut raw.gpu_scratch, 0, 1);
+                raw.gpu_scratch.unk_6b38 = 0xff;
+            });
+        }
+        let size = initdata.runtime_pointers.buffer_mgr_ctl.size();
+        let vmap = initdata
+            .runtime_pointers
+            .buffer_mgr_ctl
+            .vmap_ref()
+            .ok_or(EINVAL)?;
+        // SAFETY: Caller guarantees exclusive access while firmware is stopped;
+        // `vmap.addr` is valid for `size` bytes per `VMap` invariants.
+        unsafe {
+            core::ptr::write_bytes(vmap.addr.cast::<u8>(), 0, size);
+        }
+        Ok(())
     }
 }

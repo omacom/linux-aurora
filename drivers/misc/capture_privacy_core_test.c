@@ -678,8 +678,49 @@ static void cp_core_position_hint(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->fake.frames, first + 1);
 	KUNIT_EXPECT_EQ(test, cp_position_set("5", NULL), -EINVAL);
 	KUNIT_EXPECT_EQ(test, cp_position_set("2000,0", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("-2147483648,0", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("0,-2147483648", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("4294967296,0", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("10,20foo", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("10\n,20", NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, cp_position_set("-1000,1000\n", NULL), 0);
+	KUNIT_EXPECT_EQ(test, ctx->fake.dx_pt, -1000);
+	KUNIT_EXPECT_EQ(test, ctx->fake.dy_pt, 1000);
 	KUNIT_EXPECT_EQ(test, ctx->revoked, 0);
 	capture_privacy_release(h);
+}
+
+/*
+ * Revoking a dark panel clears sm.continued: a new capture later admitted
+ * while the panel is already off (desktop-covered) is not wrongly revoked
+ * when panel_off is raised to revoke.
+ */
+static void cp_core_dark_revoke_clears_continued(struct kunit *test)
+{
+	struct cp_test_ctx *ctx = test->priv;
+	struct capture_privacy_handle *h1, *h2;
+
+	cp_mode = CP_MODE_OFF;
+	cp_lit(test, ctx);
+	h1 = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h1));
+	ctx->fake.panel_off = true;
+	capture_privacy_output_lost(&ctx->fake.p);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, cp_mode_set("1", NULL), 0);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	capture_privacy_release(h1);
+
+	ctx->fake.other_lit = true;
+	h2 = cp_acq(ctx, CAPTURE_PRIVACY_CAMERA);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(h2));
+	KUNIT_EXPECT_EQ(test, capture_privacy_cover(h2), CAPTURE_PRIVACY_COVER_DESKTOP);
+	KUNIT_EXPECT_EQ(test, cp_panel_off_set("revoke", NULL), 0);
+	cp_drain(ctx);
+	KUNIT_EXPECT_EQ(test, ctx->revoked, 1);
+	KUNIT_EXPECT_FALSE(test, h2->revoked);
+	capture_privacy_release(h2);
 }
 
 /* The display reports a frame without the indicator: counted, and the capture is revoked. */
@@ -983,6 +1024,7 @@ static struct kunit_case cp_core_cases[] = {
 	KUNIT_CASE(cp_core_panel_off_raise_dark),
 	KUNIT_CASE(cp_core_style_flip_active),
 	KUNIT_CASE(cp_core_position_hint),
+	KUNIT_CASE(cp_core_dark_revoke_clears_continued),
 	KUNIT_CASE(cp_core_uncovered_revokes),
 	KUNIT_CASE(cp_core_uncovered_mode_off),
 	{}

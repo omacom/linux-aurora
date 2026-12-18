@@ -94,7 +94,7 @@ enum nvkm_acr_lsf_id {
 struct nvkm_device;
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_falcon { struct nvkm_subdev *owner; };
-struct nvkm_pmu { struct nvkm_falcon falcon; };
+struct nvkm_pmu { struct nvkm_falcon falcon; bool ls_ready; };
 struct nvkm_devinit { struct nvkm_subdev subdev; };
 struct nv50_devinit { struct nvkm_devinit base; };
 
@@ -189,14 +189,19 @@ static int nvkm_acr_hsfw_boot(struct nvkm_acr *acr, const char *name)
 	return 0;
 }
 
-static int gm200_devinit_preos_restart(struct nvkm_devinit *base);
+static bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu)
+{
+	return pmu->ls_ready;
+}
+
+static int gm200_devinit_preos_handoff(struct nvkm_devinit *base);
 
 static __attribute__((unused)) int nvkm_devinit_preos(struct nvkm_devinit *init)
 {
 	if (!init)
 		return 0;
 	init->subdev.device->preos_calls++;
-	return gm200_devinit_preos_restart(init);
+	return gm200_devinit_preos_handoff(init);
 }
 
 /* ==== EXACT KERNEL CODE UNDER TEST ==== */
@@ -254,6 +259,10 @@ static void test_preos_restart_guards(void)
 	dev.pmu_managed = true;
 	assert(gm200_devinit_preos_restart(&dinit.base) == 0);
 	assert(dev.pmu_load_calls == 1);
+	pmu.ls_ready = true;
+	assert(gm200_devinit_preos_handoff(&dinit.base) == 0);
+	assert(dev.pmu_load_calls == 1);
+	pmu.ls_ready = false;
 	dev.pmu_managed = false;
 
 	/* 6. Missing VBIOS PRE_OS entry propagates -EINVAL cleanly */
@@ -282,6 +291,8 @@ static void test_acr_unload_restarts_preos(void)
 	dev.pmu = &pmu;
 	dev.devinit = &dinit.base;
 
+	/* The management bit outlives the RTOS on an LS boot. */
+	dev.pmu_managed = true;
 	/* GP104 unload runs on PMU -> halts PMU with mbox0=0x1d -> immediately restarts PRE_OS */
 	acr.done = true;
 	acr.unload_fw = &unload_pmu;

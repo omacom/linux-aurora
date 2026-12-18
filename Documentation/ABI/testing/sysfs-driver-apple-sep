@@ -579,6 +579,27 @@ Description:
 				indeterminate; the kernel log says why.
 		========	=============================================
 
+What:		/sys/bus/platform/devices/<unit>.sep/diag/hdcp
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		(RO) The enclave's HDCP 2.2 transmitter service (endpoint
+		hdcp). The driver sends nothing on hdcp at boot and registers
+		its out-of-line buffers lazily when the display driver starts
+		a Content Protection session.
+
+		===========	=============================================
+		pending		Bring-up has not ended yet.
+		ready		The endpoint is offered with a known layout;
+				ready for display Content Protection sessions.
+		absent		The endpoint was not offered or advertised an
+				unknown layout; left alone.
+		quarantined	An HDCP exchange went unanswered; the endpoint
+				is quarantined until reset (the kernel log
+				says which command timed out).
+		===========	=============================================
+
 What:		/sys/bus/platform/devices/<unit>.sep/diag/sse
 What:		/sys/bus/platform/devices/<unit>.sep/diag/hibe
 What:		/sys/bus/platform/devices/<unit>.sep/diag/skdl

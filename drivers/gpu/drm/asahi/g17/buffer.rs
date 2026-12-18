@@ -1015,7 +1015,12 @@ impl Manager {
             .try_into().map_err(|_| EOVERFLOW)
     }
     pub(crate) fn firmware_target(&self) -> usize {
-        self.blocks().saturating_add(fw::GROW_BLOCKS).min(self.tvb.geometry.max_blocks())
+        let step = if self.variant_normal_blocks >= fw::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS {
+            fw::GROW_BLOCKS_FOUR_CLUSTERS
+        } else {
+            fw::GROW_BLOCKS
+        };
+        self.blocks().saturating_add(step).min(self.tvb.geometry.max_blocks())
     }
     /// The most blocks this buffer's geometry can hold.
     pub(crate) fn max_blocks(&self) -> usize {

@@ -72,7 +72,14 @@ def fence_source(mutation):
         item(text, 'pub(crate) struct Submission {'),
         item(text, 'impl Submission {'),
         item(text, 'pub(crate) struct ChunkWork {'),
+        item(text, 'pub(crate) struct ChunkWorkRef {'),
+        item(text, 'impl Clone for ChunkWorkRef {'),
+        item(text, 'impl Deref for ChunkWorkRef {'),
+        item(text, 'impl Drop for ChunkWorkRef {'),
+        '#[derive(Clone)]\n' + item(text, 'pub(crate) enum WorkStateRef {'),
+        item(text, 'impl Deref for WorkStateRef {'),
         item(text, 'impl ChunkWork {'),
+        item(text, 'impl Drop for ChunkWork {'),
         '#[derive(Clone)]\npub(crate) struct Aggregate(UserFence<ExportFence>);',
         item(text, 'impl Aggregate {'),
         item(text, 'pub(crate) struct Member {'),
@@ -82,11 +89,10 @@ def fence_source(mutation):
     source = '\n\n'.join(parts)
     source = source.replace('    #[pin]\n', '')
     # The submitter creates the work-state lease, so Submission itself has no Arc::new.
-    source = replace(source, 'Arc::new(', 'arc_new(', count=0)
-    source = replace(source, 'Arc::pin_init(', 'arc_pin_init(', count=2)
-    source = replace(source, 'pin_init!(Self {', '(Self {', count=2)
+    source = replace(source, 'Arc::new(', 'arc_new(', count=1)
+    source = replace(source, 'Arc::pin_init(', 'arc_pin_init(', count=1)
+    source = replace(source, 'pin_init!(Self {', '(Self {', count=1)
     source = replace(source, 'state <- new_mutex!(', 'state: new_mutex!(')
-    source = replace(source, 'work <- new_mutex!(', 'work: new_mutex!(')
     if mutation == 'unlocked-member-done':
         source = replace(source, 'finish_exported(fence, error, fence.scoped);',
                          'if error != 0 { fence.set_error(Error::from_errno(error)); } fence.signal();')
@@ -258,6 +264,7 @@ pub type Result<T = ()> = core::result::Result<T, Error>;
 pub const EIO: Error = Error(-5);
 pub const ENOMEM: Error = Error(-12);
 pub const EBUSY: Error = Error(-16);
+pub const EOVERFLOW: Error = Error(-75);
 pub const ECANCELED: Error = Error(-125);
 #[derive(Clone, Copy)] pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
@@ -396,8 +403,11 @@ pub mod g17 {
     pub mod fence {
         use super::context::{Context, WorkStateLease};
         use crate::kernel::{bindings, dma_fence::{Fence, RawDmaFence, UserFence}, sync::{Arc, Mutex}};
-        use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, GFP_KERNEL};
+        use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, EOVERFLOW, GFP_KERNEL};
         use crate::{race_before_lock, seen, warns, Seen};
+        use core::cell::UnsafeCell;
+        use core::mem::ManuallyDrop;
+        use core::ops::Deref;
         use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
         static WAITERS: AtomicU32 = AtomicU32::new(0);

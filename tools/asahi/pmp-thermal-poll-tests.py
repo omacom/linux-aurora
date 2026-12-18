@@ -73,6 +73,7 @@ enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define pr_info_ratelimited(...) discard(__VA_ARGS__)
+#define pr_debug_ratelimited(...) discard(__VA_ARGS__)
 #define pr_warn_ratelimited(...) discard(__VA_ARGS__)
 
 static void discard(const char *fmt, ...) { (void)fmt; }

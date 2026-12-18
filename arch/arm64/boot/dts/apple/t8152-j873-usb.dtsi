@@ -384,8 +384,10 @@
 		atc2_phy: phy@383000000 {
 			compatible = "apple,t8152-atcphy";
 			reg = <0x3 0x83000000 0x0 0x84000>,
-			      <0x3 0x82414000 0x0 0x4000>;
-			reg-names = "core", "pipehandler";
+			      <0x3 0x82414000 0x0 0x4000>,
+			      <0x3 0x82418000 0x0 0x4000>,
+			      <0x3 0x82448000 0x0 0x4000>;
+			reg-names = "core", "pipehandler", "usb2phy", "usb2evt";
 			#phy-cells = <1>;
 			power-domains = <&ps_atc2_usb_aon>, <&ps_atc2_common>,
 					<&ps_atc2_common_dp_0>, <&ps_atc2_common_dp_1>;

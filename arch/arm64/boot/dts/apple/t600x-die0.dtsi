@@ -720,8 +720,15 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@28e580000 {
+		compatible = "apple,t6000-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e580000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@38bc00000 {
 		compatible = "apple,t6000-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
@@ -846,7 +853,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
-		status = "disabled";
 	};
 
 	i2c5: i2c@39b054000 {
@@ -1064,9 +1070,15 @@
 		#mbox-cells = <0>;
 	};
 
+	/*
+	 * The ISP's CPU DART. Its address filter is the page at
+	 * 0x3860ec000 (ADT dart-isp0 reg[5]), which the bootloader programs.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 543 IRQ_TYPE_LEVEL_HIGH>;

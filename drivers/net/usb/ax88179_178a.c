@@ -530,6 +530,7 @@ ax88179_set_wol(struct net_device *net, struct ethtool_wolinfo *wolinfo)
 		return -EINVAL;
 
 	priv->wolopts = wolinfo->wolopts;
+	device_set_wakeup_enable(&dev->udev->dev, !!priv->wolopts);
 
 	return 0;
 }

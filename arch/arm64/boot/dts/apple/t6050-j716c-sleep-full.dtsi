@@ -4428,9 +4428,11 @@
 };
 
 /* GPU: the PS automatic state (bits 27:24) its domain is raised with after a sleep */
+#if defined(T6050_J716C) || defined(T6050_GPU_BUS)
 &gpu {
 	apple,sleep-ps-auto = <0xf>;
 };
+#endif
 
 &{/soc@200000000} {
 	/*

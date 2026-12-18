@@ -21,6 +21,10 @@ void nouveau_ttm_fini(struct nouveau_drm *drm);
 int  nouveau_ttm_global_init(struct nouveau_drm *);
 void nouveau_ttm_global_release(struct nouveau_drm *);
 
+int nouveau_sgdma_populate(struct nouveau_drm *drm, struct ttm_tt *tt,
+			   struct ttm_operation_ctx *ctx);
+void nouveau_sgdma_unpopulate(struct nouveau_drm *drm, struct ttm_tt *tt);
+void nouveau_sgdma_unmap_all(struct nouveau_drm *drm);
 int nouveau_sgdma_bind(struct ttm_device *bdev, struct ttm_tt *ttm, struct ttm_resource *reg);
 void nouveau_sgdma_unbind(struct ttm_device *bdev, struct ttm_tt *ttm);
 void nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm);

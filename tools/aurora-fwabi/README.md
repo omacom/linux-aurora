@@ -44,9 +44,9 @@ that must fail.
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
   (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
   structures, not an allocation table (`"model": "struct"`), so their facts
-  are the root version word only; the check binds it to the `version` of the
-  G15G/G15S 27.2 `Layout` and of `V26B123` (G16G) in `g16/fw/initdata.rs`. The G15C word (T6031/T6034) is computed but no driver
-  layout uses it yet.
+  contain only the root version word. The check compares that word with
+  the G15G, G15S, G15C and G16G layouts in `g16/fw/initdata.rs`. The G15C
+  check covers T6031. T6034 shares the image but needs its own topology.
 - `ane-pin-check.py`: `drivers/accel/ane/ane-legacy-facts.json` (the ANE
   images a 13.5 boot stub preloads: payload size and SHA-256, the Mach-O
   header, both segments, the five `__rtk_patch` record addresses and the ASC

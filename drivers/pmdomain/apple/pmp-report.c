@@ -993,7 +993,6 @@ static int apple_pmp_report_wait_disp_14(struct device *supplier,
 static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
 {
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -1786,7 +1785,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 	deadline = jiffies + msecs_to_jiffies(timing->bind);
 	while (!st->ops->bound(st) && time_before(jiffies, deadline) &&
 	       !apple_pmp_start_stopping(st))
-		msleep(50);
+		usleep_range(5000, 10000);
 	if (apple_pmp_start_stopping(st))
 		return;
 	if (!st->ops->bound(st)) {
@@ -1812,7 +1811,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 		}
 		if (status == PMP_REPORT_READY || apple_pmp_start_stopping(st))
 			break;
-		msleep(50);
+		usleep_range(5000, 10000);
 	} while (time_before(jiffies, deadline));
 	if (status == PMP_REPORT_READY && apple_pmp_report_fw_valid(rep)) {
 		deadline = jiffies + msecs_to_jiffies(timing->ack);
@@ -1829,7 +1828,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 			if ((ack & st->startup_ack) == st->startup_ack ||
 			    apple_pmp_start_stopping(st))
 				break;
-			msleep(20);
+			usleep_range(5000, 10000);
 		} while (time_before(jiffies, deadline));
 	}
 	if (apple_pmp_start_stopping(st))
@@ -2225,6 +2224,9 @@ static int apple_pmp_report_resume(struct device *dev)
 	WRITE_ONCE(f->suspended, false);
 	if (!f->stopped && !f->admitted && !f->why)
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->start_work, 0);
+	/* The PMP runs again by now: woken in its resume_early, or never stopped (s2idle). */
+	if (f->admitted && !f->stopped)
+		pmp_floor_reclaim_ps(f);
 	pmp_floor_prime(f);
 	pmp_floor_queue(f);
 	mutex_unlock(&f->lock);
@@ -2395,8 +2397,19 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
 	.floor_all_clients = true,
 };
 
+/*
+ * T6020/T6021 (M2 Pro/Max), from their PMP tables: the T6031 apertures
+ * (SOC-DEV-PS-REQ 0x200, SOC-DEV-PS-ACK 0x208, SOC-DEV-DVFS 0x210..0x23f,
+ * DVFS-STATE 0x8). EACC0, PACC0 and PACC1 own SOC-DEV-DVFS entries 0 to 2, in
+ * soc-device record order, and macOS's sleep entry on J414s publishes a valid
+ * level 0 to all three, so a CPU memory floor is stored to each. Only PACC0 and
+ * PACC1 are in the soc-device PS group; their PS requests are claimed as on
+ * T6031. T6022 adds a second die's clusters, which this floor does not cover.
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	PMP_PTD_OFFSETS(0x200, 0x208),
+	.floor_ordered_slots = true,
+	.floor_all_clients = true,
 };
 
 /*
@@ -2486,6 +2499,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
 	.floor_confirm = true,
+	.start_at_probe = true,
+	.floor_through_sleep_entry = true,
+	.sleep_keep = BIT_ULL(33),
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
@@ -2581,6 +2597,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 
@@ -2941,27 +2958,38 @@ void apple_pmp_agx_activity_resume(void)
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_resume);
 
 /*
- * System sleep: withdraw the request before the devices suspend and decide again after resume. Whether bit 9 held through s2idle costs power is not
- * measured (a held display request cost about 0.25 W on J514S), and the PMP may drop the word across sleep, which would leave voted true with nothing
- * on the wire. Clearing and re-voting covers both.
+ * System sleep and hibernation: withdraw the request before devices suspend or
+ * quiesce for a restore, and decide again after resume or an aborted restore.
+ * Whether bit 9 held through s2idle costs power is not measured (a held display
+ * request cost about 0.25 W on J514S), and the PMP may drop the word across
+ * sleep, which would leave voted true with nothing on the wire. Clearing and
+ * re-voting covers both.
  */
-static int apple_pmp_agx_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+static int apple_pmp_agx_pm_notify_ctrl(struct apple_pmp_agx_ctrl *ctrl,
+					unsigned long action)
 {
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-	case PM_HIBERNATION_PREPARE: {
-		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
-		apple_pmp_agx_release_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE: {
+		guard(mutex)(&ctrl->lifecycle_mutex);
+		apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_PM);
 		break;
 	}
 	case PM_POST_SUSPEND:
-	case PM_POST_HIBERNATION: {
-		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
-		apple_pmp_agx_resume_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE: {
+		guard(mutex)(&ctrl->lifecycle_mutex);
+		apple_pmp_agx_resume_locked(ctrl, AGX_VOTE_STOP_PM);
 		break;
 	}
 	}
 	return NOTIFY_DONE;
+}
+
+static int apple_pmp_agx_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return apple_pmp_agx_pm_notify_ctrl(&apple_pmp_agx, action);
 }
 
 static struct notifier_block apple_pmp_agx_pm_nb = {
@@ -2977,7 +3005,6 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 	int len = 0, ret = -ENODEV;
 
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -3426,6 +3453,7 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 	rep = apple_pmp_report_of_entry(entry, &id);
 	if (rep && id < 64 &&
 	    (rep->offsets == &apple_pmp_offsets_t6030 ||
+	     rep->offsets == &apple_pmp_offsets_t6031 ||
 	     rep->offsets == &apple_pmp_offsets_t8122))
 		ret = apple_pmp_report_ready_ack(rep, id, true, true) ? 0 : -EIO;
 	rcu_read_unlock();

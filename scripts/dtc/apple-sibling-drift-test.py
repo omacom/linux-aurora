@@ -83,5 +83,16 @@ class SiblingDriftTest(unittest.TestCase):
         self.assertIn("drift 0, new 0, resolved 1", result.stderr)
 
 
+    def test_k_series_boards_are_checked(self):
+        for directory in (self.base, self.head):
+            self.dtb(directory, "t6050-k114s", dts("k114s", "shared;"))
+            self.dtb(directory, "t6050-k116s", dts("k116s", "shared;"))
+        self.dtb(self.head, "t6050-k114s", dts("k114s", "shared;", "apple,k-fix;"))
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("t6050 /dcp@1000 apple,k-fix: only on k114s; k116s have the node without it",
+                      result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

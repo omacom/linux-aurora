@@ -146,9 +146,121 @@ static void apple_rtkit_helper_shmem_destroy(void *cookie, struct apple_rtkit_sh
 	// no-op
 }
 
+static bool apple_rtkit_helper_ctx_is(const char *ctx, const char *file)
+{
+	size_t len = strlen(file);
+	const char *p;
+
+	if (strncmp(ctx, file, len) || ctx[len] != ':' || !ctx[len + 1])
+		return false;
+	for (p = ctx + len + 1; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return false;
+	}
+	return true;
+}
+
+static bool apple_rtkit_helper_contains_ci(const char *haystack,
+					   const char *needle)
+{
+	size_t nlen = strlen(needle);
+	const char *p;
+
+	for (p = haystack; *p; p++) {
+		size_t i;
+
+		for (i = 0; i < nlen && p[i]; i++) {
+			char c = p[i];
+
+			if (c >= 'A' && c <= 'Z')
+				c += 'a' - 'A';
+			if (c != needle[i])
+				break;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool apple_rtkit_helper_no_fault(const char *msg)
+{
+	return !apple_rtkit_helper_contains_ci(msg, "fail") &&
+	       !apple_rtkit_helper_contains_ci(msg, "error") &&
+	       !apple_rtkit_helper_contains_ci(msg, "timeout") &&
+	       !apple_rtkit_helper_contains_ci(msg, "timed out") &&
+	       !apple_rtkit_helper_contains_ci(msg, "fault") &&
+	       !apple_rtkit_helper_contains_ci(msg, "panic") &&
+	       !apple_rtkit_helper_contains_ci(msg, "abort") &&
+	       !apple_rtkit_helper_contains_ci(msg, "assert") &&
+	       !apple_rtkit_helper_contains_ci(msg, "warn") &&
+	       !apple_rtkit_helper_contains_ci(msg, "bug") &&
+	       !apple_rtkit_helper_contains_ci(msg, "unable") &&
+	       !apple_rtkit_helper_contains_ci(msg, "cannot");
+}
+
+/*
+ * Routine MTP startup syslog records emitted on every cold boot (all current
+ * apple,rtk-helper-asc4 DT users are MTP coprocessors). Non-zero return/status
+ * codes, errors, and unrecognized contexts stay at info.
+ */
+static bool apple_rtkit_helper_syslog_is_debug(void *cookie, const char *context,
+					       const char *message)
+{
+	if (apple_rtkit_helper_ctx_is(context, "main.c"))
+		return !strcmp(message, "MTP Says Hello") ||
+		       (apple_rtkit_helper_no_fault(message) &&
+			(str_has_prefix(message, "Version: ") ||
+			 str_has_prefix(message, "Personality: ") ||
+			 str_has_prefix(message, "SDK: ") ||
+			 str_has_prefix(message, "Built on: ")));
+
+	if (apple_rtkit_helper_ctx_is(context, "kb_transport.c"))
+		return !strcmp(message, "IPD HIDSPI attached");
+
+	if (apple_rtkit_helper_ctx_is(context, "touch_pwr_mgr.c"))
+		return !strcmp(message,
+			       "[TPM] Mac Power Manager State Machine Initialized ret(0) status(0)");
+
+	if (apple_rtkit_helper_ctx_is(context, "act_mgr.c"))
+		return !strcmp(message, "Called act_mgr_init()");
+
+	if (apple_rtkit_helper_ctx_is(context, "comm.c"))
+		return apple_rtkit_helper_no_fault(message) &&
+		       str_has_prefix(message, "Initializing comm interface <");
+
+	if (apple_rtkit_helper_ctx_is(context, "stm.c"))
+		return !strcmp(message, "ST IF complete enumeration: SENT (0x0)");
+
+	if (apple_rtkit_helper_ctx_is(context, "touch_iface.c"))
+		return !strcmp(message, "Grape interface initializing") ||
+		       !strcmp(message, "Grape interface initialized") ||
+		       !strcmp(message, "Grape interface configuration completed");
+
+	if (apple_rtkit_helper_ctx_is(context, "touch_mgr.c"))
+		return !strcmp(message, "Touch IF complete enumeration: SENT");
+
+	if (apple_rtkit_helper_ctx_is(context, "keyboard.c"))
+		return !strcmp(message, "Keyboard initialized") ||
+		       !strcmp(message, "Keyboard ready");
+
+	if (apple_rtkit_helper_ctx_is(context, "keyboard_cr.c"))
+		return !strcmp(message, "Keyboard interface configuration completed");
+
+	if (apple_rtkit_helper_ctx_is(context, "actuator_cr.c"))
+		return !strcmp(message, "Actuator interface configuration completed") ||
+		       !strcmp(message, "Intercepted 0x21 click handoff: 00");
+
+	if (apple_rtkit_helper_ctx_is(context, "actuator.c"))
+		return !strcmp(message, "Actuator ready");
+
+	return false;
+}
+
 static const struct apple_rtkit_ops apple_rtkit_helper_ops = {
 	.shmem_setup = apple_rtkit_helper_shmem_setup,
 	.shmem_destroy = apple_rtkit_helper_shmem_destroy,
+	.syslog_is_debug = apple_rtkit_helper_syslog_is_debug,
 };
 
 /* Whether the coprocessor's CPU runs: halted, nothing answers on its mailbox. */
@@ -158,12 +270,38 @@ static bool apple_rtkit_helper_cpu_running(struct apple_rtkit_helper *helper)
 	       APPLE_ASC_CPU_CONTROL_RUN;
 }
 
+static struct apple_rtkit *
+apple_rtkit_helper_init_adopted(struct device *dev,
+				struct apple_rtkit_helper *helper,
+				const struct apple_rtkit_inherited_buffer *buffers,
+				size_t count)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_init_adopted, dev, helper,
+				   buffers, count);
+#endif
+	return apple_rtkit_init_adopted_with_buffers(dev, helper, NULL, 0,
+						     &apple_rtkit_helper_ops,
+						     buffers, count);
+}
+
+static void apple_rtkit_helper_free_retaining(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_free_retaining, rtk);
+#endif
+	apple_rtkit_free_retaining_buffers(rtk);
+}
+
 static void apple_rtkit_helper_release(void *data)
 {
 	struct apple_rtkit_helper *helper = data;
 
-	/* The current session object: a hibernation restore may have replaced it. */
-	apple_rtkit_free_retaining_buffers(helper->rtk);
+	/* The current session object: a hibernation restore may have replaced or cleared it. */
+	if (helper->rtk) {
+		apple_rtkit_helper_free_retaining(helper->rtk);
+		helper->rtk = NULL;
+	}
 }
 
 static void apple_rtkit_helper_release_slp_ddr(void *unused)
@@ -329,6 +467,30 @@ static int apple_rtkit_helper_pm_register(struct apple_rtkit_helper *helper);
 static void apple_rtkit_helper_pm_unregister(void *data);
 static void apple_rtkit_helper_stop_own(struct apple_rtkit_helper *helper);
 
+/*
+ * Parse the loader's preserved-input flag ("linux-enablement-mac,rtkit-inherited"):
+ * absent -> 0, empty or 1 -> 1, explicit 0 -> 0, anything else -> -EINVAL.
+ */
+static int apple_rtkit_helper_inherited_input(struct device_node *np)
+{
+	struct property *prop;
+	u32 inherited;
+	int len, ret;
+
+	prop = of_find_property(np, "linux-enablement-mac,rtkit-inherited", &len);
+	if (!prop)
+		return 0;
+	if (!len)
+		return 1;
+	if (len != sizeof(inherited))
+		return -EINVAL;
+	ret = of_property_read_u32(np, "linux-enablement-mac,rtkit-inherited",
+				   &inherited);
+	if (ret || inherited > 1)
+		return -EINVAL;
+	return inherited;
+}
+
 static int apple_rtkit_helper_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -349,6 +511,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	/* Give DockChannel HID time to finish before idling MTP. */
 	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp") ||
 			    of_device_is_compatible(helper->dev->of_node, "apple,t6030-mtp") ||
+			    of_device_is_compatible(helper->dev->of_node, "apple,t6031-mtp") ||
 			    of_device_is_compatible(helper->dev->of_node, "apple,t8122-mtp");
 	platform_set_drvdata(pdev, helper);
 
@@ -369,10 +532,17 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (live < 0)
 		return dev_err_probe(dev, live, "Invalid live RTKit handoff\n");
 	if (live) {
+		int inherited;
+
 		count = apple_rtkit_helper_inherit_buffers(helper, buffers);
 		if (count < 0)
 			return dev_err_probe(dev, count, "Invalid inherited RTKit buffers\n");
-		if ((apple_t8132_live_mtp() &&
+		inherited = apple_rtkit_helper_inherited_input(dev->of_node);
+		if (inherited < 0)
+			return dev_err_probe(dev, inherited,
+					     "Invalid inherited helper state\n");
+		if (inherited ||
+		    (apple_t8132_live_mtp() &&
 		     of_device_is_compatible(dev->of_node, "apple,t8132-mtp")) ||
 		    of_device_is_compatible(dev->of_node, "apple,t6041-mtp") ||
 		    of_device_is_compatible(dev->of_node, "apple,t8142-mtp"))
@@ -380,36 +550,20 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	}
 
 	if (!live && apple_t8132_live_mtp()) {
-		struct property *prop;
-		u32 inherited;
-		int len;
+		int inherited = apple_rtkit_helper_inherited_input(dev->of_node);
 
-		prop = of_find_property(dev->of_node,
-				"linux-enablement-mac,rtkit-inherited", &len);
-		if (prop) {
-			if (!len) {
-				inherited = 1;
-			} else if (len == sizeof(inherited)) {
-				ret = of_property_read_u32(dev->of_node,
-					"linux-enablement-mac,rtkit-inherited",
-					&inherited);
-				if (ret || inherited > 1)
-					return dev_err_probe(dev, -EINVAL,
-						"Invalid inherited helper state\n");
-			} else {
-				return dev_err_probe(dev, -EINVAL,
-						"Invalid inherited helper length\n");
-			}
-			if (inherited) {
-				if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) &
-				      APPLE_ASC_CPU_CONTROL_RUN))
-					return dev_err_probe(dev, -ENODEV,
-						"Inherited helper is stopped\n");
-				helper->preserved = true;
-				live = 1;
-				dev_warn(dev,
-					 "Legacy MTP handoff: servicing notifications without a buffer inventory\n");
-			}
+		if (inherited < 0)
+			return dev_err_probe(dev, inherited,
+					     "Invalid inherited helper state\n");
+		if (inherited) {
+			if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) &
+			      APPLE_ASC_CPU_CONTROL_RUN))
+				return dev_err_probe(dev, -ENODEV,
+					"Inherited helper is stopped\n");
+			helper->preserved = true;
+			live = 1;
+			dev_warn(dev,
+				 "Legacy MTP handoff: servicing notifications without a buffer inventory\n");
 		}
 	}
 
@@ -423,7 +577,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		if (IS_ERR(helper->rtk))
 			return dev_err_probe(dev, PTR_ERR(helper->rtk),
 					     "Failed to adopt RTKit\n");
-		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp") ||
+		    of_device_is_compatible(dev->of_node, "apple,t6031-mtp"))
 			apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 		ret = devm_add_action_or_reset(dev, apple_rtkit_helper_release,
@@ -453,7 +608,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (IS_ERR(helper->rtk))
 		return dev_err_probe(dev, PTR_ERR(helper->rtk),
 				     "Failed to initialize RTKit\n");
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp") ||
+	    of_device_is_compatible(dev->of_node, "apple,t6031-mtp"))
 		apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
@@ -474,6 +630,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		apple_rtkit_helper_stop_own(helper);
 		return ret;
 	}
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
@@ -533,6 +690,8 @@ static int apple_rtkit_helper_send_ap_power(struct apple_rtkit_helper *helper, b
 #if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_send_ap_power, helper, on);
 #endif
+	if (!helper->rtk)
+		return -ENODEV;
 	return apple_rtkit_ap_power(helper->rtk, on);
 }
 
@@ -558,6 +717,8 @@ static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *helper)
 
 	if (helper->ap_idle)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	/*
 	 * A firmware that never answered the last idle notice still holds it: T8142's MTP
 	 * asserts on a second ("Invalid AP power") and takes the keyboard and trackpad with
@@ -618,6 +779,12 @@ static int __maybe_unused apple_rtkit_helper_suspend_late(struct device *dev)
 
 static void apple_rtkit_helper_sleep_end(struct apple_rtkit_helper *helper)
 {
+	if (!helper->rtk) {
+		helper->idle_unanswered = false;
+		helper->idle_pending = false;
+		helper->ap_idle = false;
+		return;
+	}
 	if (helper->idle_unanswered) {
 		bool late = !apple_rtkit_is_running(helper->rtk);
 
@@ -691,6 +858,8 @@ static int __maybe_unused apple_rtkit_helper_suspend(struct device *dev)
 	 */
 	if (!helper->adopted)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) & APPLE_ASC_CPU_CONTROL_RUN))
 		return -EHOSTDOWN;
 	/* mtp-live-v1 cannot be restarted: keep its ASC suppliers awake. */
@@ -707,6 +876,8 @@ static int __maybe_unused apple_rtkit_helper_resume(struct device *dev)
 	apple_rtkit_helper_ap_on(helper);
 	if (!helper->adopted)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) & APPLE_ASC_CPU_CONTROL_RUN)) {
 		dev_err(dev, "adopted MTP lost ASC RUN; refusing firmware restart\n");
 		return -EHOSTDOWN;
@@ -891,17 +1062,28 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	/* As at probe, before the new session's RX starts. */
 	helper->strict_buffers = count > 0 ||
 		apple_rtkit_helper_retained_mtp(dev->of_node);
-	rtk = apple_rtkit_init_adopted_with_buffers(dev, helper, NULL, 0,
-						    &apple_rtkit_helper_ops, buffers, count);
+
+	/*
+	 * Discard PM idle-notice state from the pre-hibernation session and
+	 * release its RTKit instance before re-adopting so the mailbox RX
+	 * handler and cookie are free for the new session.
+	 */
+	helper->ap_idle = false;
+	helper->idle_unanswered = false;
+	helper->idle_pending = false;
+	if (helper->rtk) {
+		old = helper->rtk;
+		helper->rtk = NULL;
+		apple_rtkit_helper_free_retaining(old);
+	}
+
+	rtk = apple_rtkit_helper_init_adopted(dev, helper, buffers, count);
 	if (IS_ERR(rtk)) {
 		dev_err(dev, "hibernation restore: failed to re-adopt RTKit: %pe\n", rtk);
 		return PTR_ERR(rtk);
 	}
 
-	/* The old object described an instance that no longer exists. */
-	old = helper->rtk;
 	helper->rtk = rtk;
-	apple_rtkit_free_retaining_buffers(old);
 	dev_dbg(dev, "re-adopted the running RTKit session after hibernation (%d retained buffers)\n",
 		count);
 	return 0;
@@ -934,6 +1116,7 @@ static struct platform_driver apple_rtkit_helper_driver = {
 		/* The live MTP input session is announced only once per boot. */
 		.suppress_bind_attrs = true,
 		.pm = pm_sleep_ptr(&apple_rtkit_helper_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = apple_rtkit_helper_probe,
 	.remove = apple_rtkit_helper_remove,

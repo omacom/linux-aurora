@@ -1987,6 +1987,28 @@
     "23J220",
     "23J30"
    ],
+   "file": "drivers/gpu/drm/apple/dcp.c",
+   "kind": "uuid",
+   "name": "char",
+   "value": "DDF38191-93B3-324A-BC8F-643006F5AC82",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23J220",
+    "23J30"
+   ],
+   "file": "drivers/gpu/drm/apple/dcp.c",
+   "kind": "uuid",
+   "name": "char",
+   "value": "F493F03E-CC40-3D89-9A08-5F259BA2B246",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "23J220",
+    "23J30"
+   ],
    "file": "drivers/gpu/drm/apple/iomfb_v14_7.c",
    "kind": "uuid",
    "name": "DCP_V14_FIRMWARE_UUID",

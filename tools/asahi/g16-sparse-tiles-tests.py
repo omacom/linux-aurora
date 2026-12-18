@@ -36,7 +36,7 @@ def uapi_constants(directory: Path) -> str:
     enums = ('PER_COMMAND_INPUT_SYNCS EXACT_PRIOR_BARRIERS FRAGMENT_BARRIERS '
              'COMPUTE_NO_QUERY_ACCESS FEW_PRIMITIVES RENDER_RAY_QUERY '
              'BOUNDED_AS_BUILD SPARSE_TILES CUMULATIVE_SIGNALS').split()
-    macros = ('ORDERED_FRAGMENT_BARRIERS SUBMIT_REFUSAL_UNTOUCHED RENDER_MESH_OUTPUT '
+    macros = ('ORDERED_FRAGMENT_BARRIERS SUBMIT_REFUSAL_UNTOUCHED RENDER_MESH_OUTPUT ZLS_DEPTH_ONLY '
               'TILE_BUFFER_48K COMPUTE_TI_SPILL_LAUNCH RENDER_STAGE_PREFIXES_V2').split()
     source = directory / 'params.c'
     binary = directory / 'params'
@@ -47,6 +47,7 @@ def uapi_constants(directory: Path) -> str:
              '_Static_assert(sizeof(((Params *)0)->features) == 8, "feature width");',
              '_Static_assert(offsetof(Params, max_mesh_workgroups) == 616, "mesh offset");',
              '_Static_assert(sizeof(((Params *)0)->max_mesh_workgroups) == 4, "mesh width");',
+             '_Static_assert(DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY == (1ULL << 58), "depth-only bit");',
              '_Static_assert(DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT == (1ULL << 38), "mesh bit");',
              '_Static_assert(DRM_ASAHI_RENDER_MESH_OUTPUT == (1U << 26), "render bit");',
              'int main(void) {']
@@ -71,7 +72,7 @@ def chip_rows(hardware: str) -> str:
         values = [re.search(rf'\b{field}: (\w+),', cfg)[1] for field in fields]
         tile_kib = re.search(r'max_tile_buffer: super::sizes::TILE_BUFFER_(\d+)K,', cfg)[1]
         variant = re.search(r'gpu_variant: crate::hw::GpuVariant::(\w),', cfg)[1]
-        rows.append('(' + ', '.join(values) + f", {tile_kib}, b'{variant}')")
+        rows.append('(' + ', '.join(values) + f", {tile_kib}, hw::GpuVariant::{variant})")
     return ',\n'.join(rows)
 
 
@@ -124,7 +125,17 @@ mod g17 {
     }
 }
 
+mod mmu {
+    pub fn idle_vm_reclaim_feature() -> u64 {
+        0
+    }
+}
+
 mod hw {
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    __GPU_VARIANT__
+
     pub mod sizes {
         pub const TILE_BUFFER_48K: u32 = 48 * 1024;
         pub const MAX_ATTACHMENTS: usize = 16;
@@ -137,7 +148,7 @@ mod command {
 
 struct Cfg {
     gpu_generation: u32,
-    gpu_variant: u8,
+    gpu_variant: hw::GpuVariant,
     gpu_revision: u32,
     chip_id: u32,
     num_clusters: u32,
@@ -149,7 +160,10 @@ struct Cfg {
     pub max_mesh_workgroups: u32,
 }
 
-impl Cfg { __MESH_PREDICATE__ }
+impl Cfg {
+    __MESH_PREDICATE__
+    __ZLS_PREDICATE__
+}
 
 struct Abi(bool);
 impl Abi {
@@ -178,7 +192,7 @@ fn mock_gpu(gen: u32, chip_id: u32, supports_render_scs: bool) -> Gpu {
     Gpu {
         cfg: Cfg {
             gpu_generation: gen,
-            gpu_variant: b'G',
+            gpu_variant: hw::GpuVariant::G,
             gpu_revision: 0x20,
             chip_id,
             num_clusters: 1,
@@ -227,6 +241,8 @@ fn g16_and_g15_advertise_sparse_tiles() {
             assert_ne!(params.features & (1 << 15), 0, "ray query {chip:#x}");
         }
         assert_eq!(params.features & (1 << 38) != 0, qualified, "mesh {chip:#x}");
+        assert_eq!(params.features & uapi::DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY != 0,
+                   chip == 0x8132, "depth only {chip:#x}");
         assert_eq!(params.max_mesh_workgroups, bound);
         assert_eq!(bound != 0, qualified);
         assert_eq!(params.pad, 0);
@@ -355,6 +371,8 @@ def main() -> int:
         .replace('__CHIP_ROWS__', chip_rows(hardware))
         .replace('__FILL_FN__', fill_host)
         .replace('__MESH_PREDICATE__', mesh_predicate)
+        .replace('__GPU_VARIANT__', extract_fn((ASAHI / 'hw/mod.rs').read_text(), 'pub(crate) enum GpuVariant'))
+        .replace('__ZLS_PREDICATE__', extract_fn(hardware, 'pub(crate) const fn supports_zls_depth_only('))
     )
 
     rustc = os.environ.get('RUSTC', 'rustc')

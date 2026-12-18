@@ -65,6 +65,8 @@
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
+#define AJ_T6050_DEC_WIDTH		0x360	/* T6050: decode output width */
+#define AJ_T6050_DEC_HEIGHT		0x364	/* T6050: decode output height */
 /* Decode geometry and output format, from layout->decode_block_base. */
 #define AJ_DEC_MCUS_W			0x00
 #define AJ_DEC_MCUS_H			0x04

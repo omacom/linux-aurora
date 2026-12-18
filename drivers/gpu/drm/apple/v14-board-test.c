@@ -195,14 +195,14 @@ static void v14_board_swap_timestamps(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
-	KUNIT_EXPECT_FALSE(test, j514c_b->swap_timestamps);
+	KUNIT_EXPECT_TRUE(test, j514c_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, t6030_b->swap_timestamps);
 	KUNIT_EXPECT_FALSE(test, j613_b->swap_timestamps);
 	KUNIT_EXPECT_TRUE(test, j504_b->swap_timestamps);
 
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j516c_b, false));
-	/* The J514C, the external role, the 60 Hz Air panel, no record. */
-	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(j514c_b, false));
+	/* The external role, the 60 Hz Air panel, no record. */
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j516c_b, true));
 	KUNIT_EXPECT_TRUE(test, dcp_v14_board_stamps_swaps(t6030_b, false));
 	KUNIT_EXPECT_FALSE(test, dcp_v14_board_stamps_swaps(j613_b, false));

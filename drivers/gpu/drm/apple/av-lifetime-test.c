@@ -1060,8 +1060,268 @@ static void av_lifetime_v27_sink_needs_link(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
 }
 
+/*
+ * After DCP platform driver unbind (dev_get_drvdata(dev) == NULL) or with a
+ * NULL dev, every dcp_audiosrv_*() helper must fail cleanly without a NULL
+ * pointer dereference.
+ */
+static void av_lifetime_unbind_null_drvdata_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct dcp_sound_cookie cookie = {};
+	u8 buf[32] = {};
+	u64 gen = 99;
+	struct device *devs[2] = { NULL, t->dev };
+	unsigned int i;
+
+	dev_set_drvdata(t->dev, NULL);
+
+	for (i = 0; i < ARRAY_SIZE(devs); i++) {
+		struct device *dev = devs[i];
+
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_prepare(dev, &cookie), -ENODEV);
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_startlink(dev, &cookie, &gen), -ENODEV);
+		KUNIT_EXPECT_EQ(test, gen, 99ULL);
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_stoplink(dev), -ENODEV);
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_unprepare(dev), -ENODEV);
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_get_elements(dev, buf, sizeof(buf)), -ENODEV);
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_get_product_attrs(dev, buf, sizeof(buf)),
+				-ENODEV);
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(dev, buf, sizeof(buf)), -ENODEV);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+		KUNIT_EXPECT_FALSE(test, dcp_audiosrv_link_by_format(dev));
+		KUNIT_EXPECT_FALSE(test, dcp_audiosrv_native_link(dev));
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_instance(dev), 0ULL);
+		KUNIT_EXPECT_FALSE(test, dcp_audiosrv_replaced(dev, 1));
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_open(dev), -ENODEV);
+		dcp_audiosrv_close(dev);
+		KUNIT_EXPECT_FALSE(test, dcp_audiosrv_link_on(dev, 1));
+		KUNIT_EXPECT_FALSE(test, dcp_audiosrv_link_live(dev));
+		KUNIT_EXPECT_EQ(test, dcp_audiosrv_link(dev, DCP_AUDIO_LINK_PREPARE, &cookie),
+				-ENODEV);
+#endif
+	}
+
+	dev_set_drvdata(t->dev, t->dcp);
+}
+
+struct av_life_classic_ctx {
+	struct apple_dcp *dcp;
+	struct apple_epic_service *srv1;
+	struct apple_epic_service *srv2;
+	atomic_t open_calls;
+	atomic_t close_calls;
+	struct work_struct second_disc;
+	struct completion second_done;
+	bool saw_srv1_alive_after_second_and_init;
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	struct work_struct replace_wait;
+	struct completion replace_done;
+	bool replace_result;
+	bool saw_open_on_wake;
+#endif
+};
+
+static struct av_life_classic_ctx *av_life_classic_cur;
+
+static int av_life_classic_call_stub(struct apple_epic_service *srv,
+				     u32 command, size_t pad)
+{
+	struct av_life_classic_ctx *c = av_life_classic_cur;
+
+	if (command == c->dcp->audiosrv->cmds.open) {
+		atomic_inc(&c->open_calls);
+		return 0;
+	}
+	if (command == c->dcp->audiosrv->cmds.close) {
+		if (atomic_inc_return(&c->close_calls) == 1) {
+			/*
+			 * While this Close is in flight:
+			 * 1) A second concurrent av_service_disconnect() must
+			 *    see !is_open / closing_srv and exit without
+			 *    sending a second Close or retiring srv1 early.
+			 * 2) A successor arriving via av_audiosrv_init() must
+			 *    leave srv1 held for this Close to retire once.
+			 */
+			schedule_work(&c->second_disc);
+			wait_for_completion_timeout(&c->second_done,
+						    msecs_to_jiffies(2000));
+			flush_work(&c->second_disc);
+			av_audiosrv_init(c->srv2, "dcpav-audio", "audio", 0);
+			c->saw_srv1_alive_after_second_and_init =
+				c->srv1->enabled && !c->srv1->torndown &&
+				c->dcp->audiosrv->closing_srv == c->srv1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static void av_life_second_disc_fn(struct work_struct *work)
+{
+	struct av_life_classic_ctx *c =
+		container_of(work, struct av_life_classic_ctx, second_disc);
+
+	av_service_disconnect(c->dcp);
+	complete(&c->second_done);
+}
+
+/*
+ * Two concurrent classic __av_service_disconnect() calls must send only one
+ * Close RPC, and retiring a replaced instance must happen once on the
+ * snapshotted channel when the first Close finishes.
+ */
+static void av_lifetime_concurrent_disconnect_single_close_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct av_life_classic_ctx *c;
+	struct apple_epic_service *srv1, *srv2;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	srv1 = kunit_kzalloc(test, sizeof(*srv1), GFP_KERNEL);
+	srv2 = kunit_kzalloc(test, sizeof(*srv2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv1);
+	KUNIT_ASSERT_NOT_NULL(test, srv2);
+
+	t->ep->dcp = t->dcp;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	t->asrv->reports_stopped = true;
+	spin_lock_init(&srv1->lock);
+	spin_lock_init(&srv2->lock);
+	srv1->ep = t->ep;
+	srv1->channel = 7;
+	srv1->enabled = true;
+	srv1->users = 1;
+	srv2->ep = t->ep;
+	srv2->channel = 8;
+	srv2->enabled = true;
+	srv2->users = 1;
+
+	t->asrv->srv = srv1;
+	t->asrv->is_open = true;
+
+	c->dcp = t->dcp;
+	c->srv1 = srv1;
+	c->srv2 = srv2;
+	init_completion(&c->second_done);
+	INIT_WORK(&c->second_disc, av_life_second_disc_fn);
+	av_life_classic_cur = c;
+	kunit_activate_static_stub(test, av_audiosrv_classic_call,
+				   av_life_classic_call_stub);
+
+	/*
+	 * Run first disconnect on the KUnit thread (where the static stub is
+	 * active); inside its Close RPC, the stub drives the concurrent second
+	 * disconnect and successor init.
+	 */
+	av_service_disconnect(t->dcp);
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->close_calls), 1);
+	KUNIT_EXPECT_TRUE(test, c->saw_srv1_alive_after_second_and_init);
+	KUNIT_EXPECT_PTR_EQ(test, t->asrv->srv, srv2);
+	KUNIT_EXPECT_NULL(test, t->asrv->closing_srv);
+	KUNIT_EXPECT_FALSE(test, srv1->enabled);
+	KUNIT_EXPECT_TRUE(test, srv1->torndown);
+	KUNIT_EXPECT_TRUE(test, srv2->enabled);
+	KUNIT_EXPECT_FALSE(test, srv2->torndown);
+
+	t->asrv->srv = NULL;
+	afk_service_put(srv2);
+	av_life_classic_cur = NULL;
+}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+static void av_life_replace_wait_fn(struct work_struct *work)
+{
+	struct av_life_classic_ctx *c =
+		container_of(work, struct av_life_classic_ctx, replace_wait);
+
+	c->replace_result = dcp_audiosrv_replaced(c->dcp->dev, 1);
+	c->saw_open_on_wake = READ_ONCE(c->dcp->audiosrv->is_open);
+	complete(&c->replace_done);
+}
+
+/*
+ * On classic-layout DCPs, dcp_audiosrv_replaced() must wait until
+ * av_service_connect() opens the successor rather than waking immediately
+ * on av_audiosrv_init() while is_open is still false.
+ */
+static void av_lifetime_classic_replaced_waits_for_open_test(struct kunit *test)
+{
+	struct av_life_test *t = av_life_setup(test, av_life_owner_fn);
+	struct av_life_classic_ctx *c;
+	struct apple_epic_service *srv1, *srv2;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	srv1 = kunit_kzalloc(test, sizeof(*srv1), GFP_KERNEL);
+	srv2 = kunit_kzalloc(test, sizeof(*srv2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, srv1);
+	KUNIT_ASSERT_NOT_NULL(test, srv2);
+
+	t->ep->dcp = t->dcp;
+	t->dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	t->asrv->cmds = dcp_av_audio_cmds_v13_5;
+	t->asrv->reports_stopped = true;
+	spin_lock_init(&srv1->lock);
+	spin_lock_init(&srv2->lock);
+	srv1->ep = t->ep;
+	srv1->channel = 3;
+	srv1->enabled = true;
+	srv1->users = 1;
+	srv2->ep = t->ep;
+	srv2->channel = 4;
+	srv2->enabled = true;
+	srv2->users = 1;
+
+	t->asrv->srv = srv1;
+	t->asrv->gen = 1;
+	t->asrv->is_open = true;
+
+	c->dcp = t->dcp;
+	init_completion(&c->replace_done);
+	INIT_WORK(&c->replace_wait, av_life_replace_wait_fn);
+	av_life_classic_cur = c;
+	kunit_activate_static_stub(test, av_audiosrv_classic_call,
+				   av_life_classic_call_stub);
+
+	/* Publish successor while Open has not run yet: is_open becomes false. */
+	av_audiosrv_init(srv2, "dcpav-audio", "audio", 0);
+	KUNIT_ASSERT_EQ(test, t->asrv->gen, 2ULL);
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(t->asrv->is_open));
+
+	/* Waiter must stay asleep until av_service_connect() opens srv2. */
+	schedule_work(&c->replace_wait);
+	KUNIT_EXPECT_EQ(test,
+			wait_for_completion_timeout(&c->replace_done,
+						    msecs_to_jiffies(50)),
+			0UL);
+
+	/* Now open the successor: waiter must wake and observe is_open == true. */
+	av_service_connect(t->dcp);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&c->replace_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	flush_work(&c->replace_wait);
+	KUNIT_EXPECT_TRUE(test, c->replace_result);
+	KUNIT_EXPECT_TRUE(test, c->saw_open_on_wake);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->open_calls), 1);
+
+	t->asrv->srv = NULL;
+	afk_service_put(srv2);
+	av_life_classic_cur = NULL;
+}
+#endif
+
 static struct kunit_case av_lifetime_cases[] = {
 	KUNIT_CASE(av_lifetime_v27_sink_needs_link),
+	KUNIT_CASE(av_lifetime_unbind_null_drvdata_test),
+	KUNIT_CASE(av_lifetime_concurrent_disconnect_single_close_test),
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	KUNIT_CASE(av_lifetime_classic_replaced_waits_for_open_test),
+#endif
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),
 	KUNIT_CASE(av_lifetime_unplug_aborts_close_waiter),

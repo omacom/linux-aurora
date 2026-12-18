@@ -2823,8 +2823,8 @@ static void host_setup_commands(struct centauri_t6050_wifi *wifi)
 		return;
 	if (!wifi->host_awake_sent) {
 		ret = command(wifi, 6, awake, sizeof(awake));
-		dev_info(dev, "host power state awake: rc=%d status=%u\n", ret,
-			 wifi->reply_status);
+		dev_dbg(dev, "host power state awake: rc=%d status=%u\n", ret,
+			wifi->reply_status);
 		wifi->host_awake_sent = !ret;
 	}
 	if (!(wifi->tx_defaults_applied & BIT(0))) {
@@ -2833,13 +2833,13 @@ static void host_setup_commands(struct centauri_t6050_wifi *wifi)
 		ret = command(wifi, 43, lifetime, sizeof(lifetime));
 		if (!ret)
 			wifi->tx_defaults_applied |= BIT(0);
-		dev_info(dev, "TX packet lifetime defaults: rc=%d\n", ret);
+		dev_dbg(dev, "TX packet lifetime defaults: rc=%d\n", ret);
 	}
 	if (!(wifi->tx_defaults_applied & BIT(1))) {
 		ret = command(wifi, 52, control_profile, sizeof(control_profile));
 		if (!ret)
 			wifi->tx_defaults_applied |= BIT(1);
-		dev_info(dev, "TX control profile defaults: rc=%d\n", ret);
+		dev_dbg(dev, "TX control profile defaults: rc=%d\n", ret);
 	}
 }
 
@@ -3112,6 +3112,8 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	if (!wifi || !smp_load_acquire(&wifi->irq_ready) ||
 	    READ_ONCE(wifi->stopping) || READ_ONCE(wifi->transport_paused))
 		return IRQ_HANDLED;
+	if (READ_ONCE(c->alpha_irq_wake))
+		pm_wakeup_hard_event(&c->pdev->dev);
 	/*
 	 * The data vectors go straight to rx_napi, whose poll takes both the
 	 * TX completions and the RX ring. The link worker runs for every
@@ -3440,13 +3442,12 @@ bool centauri_t6050_wifi_pm_disconnected(struct centauri_t6050 *c)
 bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
 {
 	struct centauri_t6050_wifi *wifi = c->wifi;
-	bool armed = false;
+	bool armed;
 
 	if (!wifi)
 		return false;
 	mutex_lock(&wifi->lock);
-	if (wifi->pm_prepared)
-		armed = wifi->pm_wowlan_armed;
+	armed = wifi->pm_wowlan_armed;
 	mutex_unlock(&wifi->lock);
 	return armed;
 }
@@ -3891,6 +3892,7 @@ void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
 	if (!wifi)
 		return;
 	mutex_lock(&wifi->lock);
+	wifi->pm_wowlan_armed = false;
 	if (!s2idle_resume_can_kick(wifi->configured,
 				    READ_ONCE(wifi->stopping),
 				    READ_ONCE(wifi->command_failed),
@@ -5246,6 +5248,7 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 #ifdef CONFIG_PM
 	wifi->wiphy->wowlan = &centauri_t6050_wowlan_support;
+	device_wakeup_enable(&c->pdev->dev);
 #endif
 
 	ret = eth_platform_get_mac_address(&wifi->a.pdev->dev, address);

@@ -49,6 +49,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 macro_rules! dev_err_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
+#[allow(unused_macros)]
+macro_rules! dev_dbg { ($($args:tt)*) => {} }
 
 const LATE_ATTACH_DELAY_MS: u32 = 10_000;
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
@@ -360,6 +362,194 @@ class VerifyBringupTest(unittest.TestCase):
                     + '\n' + item(source, 'impl registration::Authentication for SensorAuthentication'))
         program = (PRELUDE + '\n'.join(methods) + MAIN
                    + registration_module() + adapters)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'test.rs').write_text(program)
+            subprocess.run(['rustc', '--edition=2021', str(root / 'test.rs'),
+                            '-o', str(root / 'test')], check=True)
+            subprocess.run([str(root / 'test')], check=True)
+
+    def test_idle_and_settle_after_no_frame_or_lift_timeout(self):
+        source = (APPLE / 'sbio.rs').read_text()
+        methods = [method(source, name) for name in (
+            'forget_finger_lift', 'idle_and_settle', 'await_finger_lift', 'await_sensor_state')]
+        self.assertTrue(all(methods))
+        post_enum = item(source, '#[derive(Clone, Copy, PartialEq, Eq, Debug)]\nenum PostCaptureSensor {')
+        post_fn = item(source, 'fn post_capture_sensor(')
+        prelude = r'''
+#![allow(dead_code, unused_variables, unused_imports)]
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::CStr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
+macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
+#[allow(unused_macros)]
+macro_rules! dev_dbg { ($($args:tt)*) => {} }
+
+const LIFT_WAIT_MS: u32 = 60_000;
+const LIFT_IRQ_WAIT_MS: u32 = 250;
+const PATCH_POLL_MS: u32 = 20;
+const PATCH_POLL_ATTEMPTS: u32 = 250;
+
+#[derive(Default)]
+struct State {
+    clock_ms: u64,
+    idles: usize,
+    statuses: VecDeque<Result<sensor::Status, ()>>,
+    state_after_idle: VecDeque<Result<sensor::Status, ()>>,
+    guided: usize,
+}
+thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
+
+struct Hex<'a>(&'a [u8]);
+impl core::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "hex")
+    }
+}
+mod shim {
+    pub fn boottime_ns() -> u64 {
+        super::STATE.with(|s| (1 + s.borrow().clock_ms) * 1_000_000)
+    }
+}
+mod kernel {
+    pub mod time {
+        pub struct Delta(pub i64);
+        impl Delta { pub fn from_millis(ms: i64) -> Self { Delta(ms) } }
+        pub mod delay {
+            pub fn fsleep(d: super::Delta) {
+                crate::STATE.with(|s| s.borrow_mut().clock_ms += d.0 as u64);
+            }
+        }
+    }
+}
+mod bio {
+    pub enum Guidance { Lift }
+    pub fn capture_guide(_: &mut (), _: u64, _: Guidance) -> bool {
+        super::STATE.with(|s| s.borrow_mut().guided += 1);
+        true
+    }
+}
+mod sensor {
+    pub const STATUS_LEN: usize = 9;
+    pub const STATE_IDLE: u8 = 0x00;
+    pub const STATE_ARMED: u8 = 0x11;
+    pub const STATE_READING: u8 = 0x13;
+    #[derive(Clone, Copy)]
+    pub struct Status { pub state: u8, pub raw: [u8; STATUS_LEN] }
+    impl Status {
+        pub fn new(state: u8) -> Self { Self { state, raw: [state; STATUS_LEN] } }
+        pub fn finger_off(&self) -> bool { matches!(self.state, STATE_IDLE | STATE_ARMED) }
+        pub fn available(&self) -> Option<u32> { None }
+    }
+    pub fn irq_available() -> bool { true }
+    pub fn irq_arm() {}
+    pub fn irq_wait(ms: u32) -> Result<(), ()> {
+        super::STATE.with(|s| s.borrow_mut().clock_ms += u64::from(ms));
+        Ok(())
+    }
+    pub fn read_capture(_: u32) -> Result<(), ()> { Ok(()) }
+    pub fn idle() -> Result<(), ()> {
+        super::STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.idles += 1;
+            let next = core::mem::take(&mut s.state_after_idle);
+            if !next.is_empty() {
+                s.statuses = next;
+            }
+        });
+        Ok(())
+    }
+    pub fn status() -> Result<Status, ()> {
+        super::STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.statuses.pop_front().unwrap_or(Ok(Status::new(STATE_READING)))
+        })
+    }
+}
+struct Lock<T>(RefCell<T>);
+impl<T> Lock<T> { fn lock(&self) -> std::cell::RefMut<'_, T> { self.0.borrow_mut() } }
+struct Driver {
+    dev: (),
+    paused_at_ns: AtomicU64,
+    bio_session: Lock<()>,
+    capture_epoch: AtomicU64,
+}
+impl Driver {
+    fn new(paused_at: u64) -> Self {
+        Self { dev: (), paused_at_ns: AtomicU64::new(paused_at),
+            bio_session: Lock(RefCell::new(())), capture_epoch: AtomicU64::new(1) }
+    }
+    fn capture_live(&self) -> bool { true }
+    fn bio_wake(&self) {}
+'''
+        main = r'''
+}
+
+fn main() {
+    use sensor::{Status, STATE_ARMED, STATE_IDLE, STATE_READING};
+
+    // No-frame capture timeout selects IdleAndSettle rather than PauseAfterTouch.
+    assert_eq!(post_capture_sensor(false, false, true), PostCaptureSensor::IdleAndSettle);
+    assert_eq!(post_capture_sensor(false, false, false), PostCaptureSensor::PauseAfterTouch);
+    assert_eq!(post_capture_sensor(true, false, true), PostCaptureSensor::Idle);
+    assert_eq!(post_capture_sensor(false, true, true), PostCaptureSensor::Idle);
+
+    // idle_and_settle clears paused_at_ns, sends IDLE, and polls until STATE_IDLE.
+    STATE.with(|s| *s.borrow_mut() = State {
+        state_after_idle: VecDeque::from([
+            Ok(Status::new(STATE_ARMED)),
+            Ok(Status::new(STATE_ARMED)),
+            Ok(Status::new(STATE_IDLE)),
+        ]),
+        ..State::default()
+    });
+    let driver = Driver::new(12345);
+    driver.idle_and_settle(c"verify");
+    assert_eq!(driver.paused_at_ns.load(Relaxed), 0);
+    STATE.with(|s| {
+        let s = s.borrow();
+        assert_eq!(s.idles, 1);
+        assert_eq!(s.clock_ms, 40);
+        assert!(s.statuses.is_empty());
+    });
+
+    // await_finger_lift hitting the 60 s lift deadline sends IDLE and waits
+    // until STATE_IDLE before returning true for the next START_CAPTURE.
+    STATE.with(|s| *s.borrow_mut() = State {
+        state_after_idle: VecDeque::from([
+            Ok(Status::new(STATE_READING)),
+            Ok(Status::new(STATE_IDLE)),
+        ]),
+        ..State::default()
+    });
+    let held = Driver::new(1);
+    assert!(held.await_finger_lift(c"verify"));
+    assert_eq!(held.paused_at_ns.load(Relaxed), 0);
+    STATE.with(|s| {
+        let s = s.borrow();
+        assert_eq!(s.idles, 1);
+        assert!(s.statuses.is_empty(), "await_finger_lift returned before STATE_IDLE");
+        assert_eq!(s.clock_ms, u64::from(LIFT_WAIT_MS) + u64::from(PATCH_POLL_MS));
+    });
+
+    // A sensor that never reports idle stops after PATCH_POLL_ATTEMPTS.
+    STATE.with(|s| *s.borrow_mut() = State {
+        state_after_idle: VecDeque::from(vec![Ok(Status::new(STATE_ARMED)); PATCH_POLL_ATTEMPTS as usize]),
+        ..State::default()
+    });
+    let stuck = Driver::new(99);
+    stuck.idle_and_settle(c"verify");
+    assert_eq!(stuck.paused_at_ns.load(Relaxed), 0);
+    STATE.with(|s| {
+        let s = s.borrow();
+        assert_eq!(s.idles, 1);
+        assert_eq!(s.clock_ms, u64::from(PATCH_POLL_ATTEMPTS) * u64::from(PATCH_POLL_MS));
+    });
+}
+'''
+        program = prelude + '\n'.join(methods) + main + '\n' + post_enum + '\n' + post_fn + '\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'test.rs').write_text(program)

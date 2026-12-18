@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <asm/arch_timer.h>
 #include <linux/atomic.h>
+#include <linux/compiler.h>
 #include <linux/dma-map-ops.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -16,6 +17,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -649,7 +651,8 @@ int asahi_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}
@@ -875,4 +878,14 @@ unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_put(gpu);
+}
+
+static unsigned int g16_vertex_clustering = 1;
+module_param(g16_vertex_clustering, uint, 0644);
+MODULE_PARM_DESC(g16_vertex_clustering,
+		 "G16: multi-cluster vertex clustering (0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer)");
+
+unsigned int asahi_g16_vertex_clustering(void)
+{
+	return READ_ONCE(g16_vertex_clustering);
 }

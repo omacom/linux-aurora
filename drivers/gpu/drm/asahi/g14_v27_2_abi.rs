@@ -945,6 +945,13 @@ pub(crate) fn spare_buffer(published: u64, slot: usize) -> bool {
     published & (1 << slot) == 0
 }
 
+/// Whether slot `slot`'s last published command used its second buffer: the complement of
+/// [`spare_buffer`], used by retirement and registration queries to inspect the published
+/// tracking record and cursor while leaving the spare untouched.
+pub(crate) fn published_buffer(published: u64, slot: usize) -> bool {
+    published & (1 << slot) != 0
+}
+
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
 /// the boot job already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1708,6 +1715,105 @@ pub(crate) fn g14x_kick_masks(id_unk18: u32) -> [u32; 3] {
     ]
 }
 
+/// The G13 tiler, fragment and compute kick masks (hardware +0x2668/+0x266c/+0x2670), from
+/// ID registers +0xd04018 (nibbles 4/5/6) and +0xd0401c (nibbles 0/1/2).
+pub(crate) fn g13_kick_masks(id_unk18: u32, id_clusters: u32) -> [u32; 3] {
+    let n18 = |shift: u32| (id_unk18 >> shift) & 0xf;
+    let n1c = |shift: u32| (id_clusters >> shift) & 0xf;
+    [
+        engine_mask(n18(16) * n1c(0)),
+        engine_mask(n18(20) * n1c(4)),
+        engine_mask(n18(24) * n1c(8)),
+    ]
+}
+
+/// Validates a chip's fast-die sensor selection and inventory masks against the layout's
+/// sensor-entry capacity and die-1 support. Every selected sensor must lie in the chip's
+/// inventory, and any bit outside `[0, sensor_entries)` (or on die 1 when `!has_die1`) is refused.
+pub(crate) fn sensor_masks_valid(
+    sensors: [u64; 2],
+    inventory: [u64; 2],
+    sensor_entries: usize,
+    has_die1: bool,
+) -> bool {
+    if sensors[0] == 0 || sensor_entries == 0 || sensor_entries > 128 {
+        return false;
+    }
+    if (0..2).any(|die| (sensors[die] & !inventory[die]) != 0) {
+        return false;
+    }
+    if !has_die1 && (sensors[1] | inventory[1]) != 0 {
+        return false;
+    }
+    let die0_limit = sensor_entries.min(64);
+    let die0_allowed = if die0_limit == 64 { u64::MAX } else { (1u64 << die0_limit) - 1 };
+    if ((sensors[0] | inventory[0]) & !die0_allowed) != 0 {
+        return false;
+    }
+    let die1_limit = sensor_entries.saturating_sub(64).min(64);
+    let die1_allowed = if die1_limit == 64 { u64::MAX } else { (1u64 << die1_limit) - 1 };
+    if ((sensors[1] | inventory[1]) & !die1_allowed) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Physical/virtual layout of one 27.2 firmware register-table slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RegisterWindowLayout {
+    pub(crate) subpage: usize,
+    pub(crate) range_span: usize,
+    pub(crate) total_span: usize,
+    pub(crate) total_size: u32,
+    pub(crate) range_size: u32,
+    pub(crate) second_physical: Option<u64>,
+}
+
+/// Computes the mapping span and 40-byte record sizes for a register-table slot.
+///
+/// Single-range slots (`die_stride == 0`) allow sub-page physical offsets and map one rounded
+/// page span (`total_size == range_size == size`). Dual-die slots (`die_stride != 0`) require
+/// page-aligned `physical`, `size`, and `die_stride`, map `[physical, physical + size)` followed
+/// contiguously in firmware VA by `[physical + die_stride, physical + die_stride + size)`, and
+/// record `total_size = 2 * size`, `range_size = size`.
+pub(crate) fn register_window_layout(
+    physical: u64,
+    size: u32,
+    die_stride: u64,
+    page_mask: usize,
+) -> Option<RegisterWindowLayout> {
+    if size == 0 {
+        return None;
+    }
+    let subpage = (physical as usize) & page_mask;
+    if die_stride == 0 {
+        let range_span = subpage.checked_add(size as usize)?.checked_add(page_mask)? & !page_mask;
+        return Some(RegisterWindowLayout {
+            subpage,
+            range_span,
+            total_span: range_span,
+            total_size: size,
+            range_size: size,
+            second_physical: None,
+        });
+    }
+    if subpage != 0 || ((size as usize) & page_mask) != 0 || ((die_stride as usize) & page_mask) != 0 {
+        return None;
+    }
+    let second_physical = physical.checked_add(die_stride)?;
+    let total_size = size.checked_mul(2)?;
+    let range_span = size as usize;
+    let total_span = range_span.checked_mul(2)?;
+    Some(RegisterWindowLayout {
+        subpage: 0,
+        range_span,
+        total_span,
+        total_size,
+        range_size: size,
+        second_physical: Some(second_physical),
+    })
+}
+
 /// The 13.5 per-cluster coefficient of fast-die sensor `sid`: the 27.2 tables are indexed by
 /// sensor id, `per_cluster` per cluster (8 on G13, 16 on G14), with each cluster's first
 /// sensor id at 7 (T600x sensor 7/15/... takes row 0/1/... index 0; T6020 sensors 8, 10, 11,
@@ -2164,11 +2270,16 @@ mod tests {
                 owner[c] = slot;
                 // Never the buffer the slot last published.
                 assert_ne!(c, last[slot]);
+                assert_ne!(spare_buffer(published, slot), published_buffer(published, slot));
+                if last[slot] != usize::MAX {
+                    assert_eq!(pool_command(slot, published_buffer(published, slot)), last[slot]);
+                }
                 // Every third slot's publication fails once: the retry takes the same spare.
                 if (slot + round) % 3 == 0 {
                     assert_eq!(pool_command(slot, spare_buffer(published, slot)), c);
                 }
                 published ^= 1 << slot;
+                assert_eq!(pool_command(slot, published_buffer(published, slot)), c);
                 last[slot] = c;
             }
         }
@@ -3496,5 +3607,106 @@ mod tests {
             assert_eq!(at % 4, 0);
             assert!(at + 4 <= POWER_RECORD_BYTES);
         }
+    }
+
+    #[test]
+    fn g13_kick_masks_decode_id_registers() {
+        // Real J316s (T6000) hardware ID registers +0x18 / +0x1c -> 2 TA, 3 3D, 3 CL.
+        assert_eq!(g13_kick_masks(0x0132_0200, 0x0020_2311), [0x3, 0x7, 0x7]);
+        // Dual-die doubling (4 TA, 6 3D, 6 CL).
+        assert_eq!(g13_kick_masks(0x0264_0200, 0x0020_2311), [0xf, 0x3f, 0x3f]);
+        assert_eq!(g13_kick_masks(0, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn sensor_masks_accept_t6002_and_t6022_and_reject_invalid() {
+        // T6002 (M1 Ultra, G13D): 64-bit die0 mask fits LAYOUT_G14G's 64 sensor entries.
+        assert!(sensor_masks_valid(
+            [0x8080_8080_8080_8080, 0],
+            [0x9090_9090_9090_9090, 0],
+            LAYOUT_G14G.sensor_entries,
+            LAYOUT_G14G.die1_words.is_some(),
+        ));
+        // T6022 (M2 Ultra, G14D): 128-bit die0+die1 masks fit LAYOUT_G14X's 128 sensor entries.
+        assert!(sensor_masks_valid(
+            [0x0400_0500_0c00_0d00, 0x0d00_0c00_0500_0400],
+            [0x1400_1500_1d00_1d00, 0x1d00_1c00_1500_1400],
+            LAYOUT_G14X.sensor_entries,
+            LAYOUT_G14X.die1_words.is_some(),
+        ));
+        // Die-1 bits are rejected when the layout has no die-1 fields.
+        assert!(!sensor_masks_valid([0x8080, 0x8080], [0x9090, 0x9090], 64, false));
+        // Any selected sensor outside the chip's inventory is rejected.
+        assert!(!sensor_masks_valid([0x8081, 0], [0x9090, 0], 64, false));
+        assert!(!sensor_masks_valid([0x0400, 0x0d01], [0x1400, 0x1d00], 128, true));
+        // Sensor bit past the layout's coefficient capacity is rejected.
+        assert!(!sensor_masks_valid([1 << 32, 0], [1 << 32, 0], 32, false));
+    }
+
+    #[test]
+    fn dual_die_sensor_coefficients_cover_all_eight_clusters() {
+        // T6002: 8 clusters, 8 sensors/cluster, sensor index 7 in each cluster.
+        let t6002_a: [&[u32]; 8] = [
+            &[9838], &[9819], &[9826], &[9799], &[9799], &[9826], &[9819], &[9838],
+        ];
+        let mut count = 0;
+        for sid in 0..64 {
+            if (0x8080_8080_8080_8080u64 & (1u64 << sid)) != 0 {
+                assert_eq!(sensor_coefficient(&t6002_a, sid, 8), Some(t6002_a[sid / 8][0]));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 8);
+
+        // T6022: 8 clusters (4 per die), 16 sensors/cluster, die 1 starts at sid 64.
+        let t6022_a: [&[u32]; 8] = [
+            &[0, 82, 0, 69, 69],
+            &[0, 0, 0, 69, 69],
+            &[0, 82, 0, 69, 0],
+            &[0, 0, 0, 69, 0],
+            &[0, 0, 0, 69, 0],
+            &[0, 82, 0, 69, 0],
+            &[0, 0, 0, 69, 69],
+            &[0, 82, 0, 69, 69],
+        ];
+        let masks = [0x0400_0500_0c00_0d00u64, 0x0d00_0c00_0500_0400u64];
+        let mut hits = 0;
+        for sid in 0..128 {
+            if (masks[sid / 64] & (1u64 << (sid % 64))) != 0 {
+                let v = sensor_coefficient(&t6022_a, sid, 16);
+                assert!(matches!(v, Some(69 | 82)));
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 16);
+    }
+
+    #[test]
+    fn register_window_layout_handles_single_and_dual_die_ranges() {
+        const PAGE_MASK: usize = 0x3fff;
+        // Single-range subpage offset (e.g. NIA idle at 0x2643c4000, 0x1000).
+        let single = register_window_layout(0x2_643c_4000, 0x1000, 0, PAGE_MASK).unwrap();
+        assert_eq!(single.subpage, 0);
+        assert_eq!(single.range_span, 0x4000);
+        assert_eq!(single.total_span, 0x4000);
+        assert_eq!(single.total_size, 0x1000);
+        assert_eq!(single.range_size, 0x1000);
+        assert_eq!(single.second_physical, None);
+
+        // Dual-die page-aligned (e.g. T6002/T6022 temp sensor or T6022 AFR clock gen).
+        let dual = register_window_layout(0x2_8e47_8000, 0x4000, 0x20_0000_0000, PAGE_MASK).unwrap();
+        assert_eq!(dual.subpage, 0);
+        assert_eq!(dual.range_span, 0x4000);
+        assert_eq!(dual.total_span, 0x8000);
+        assert_eq!(dual.total_size, 0x8000);
+        assert_eq!(dual.range_size, 0x4000);
+        assert_eq!(dual.second_physical, Some(0x22_8e47_8000));
+
+        // Dual-die requires page-aligned physical, size, and stride, and rejects overflow/zero.
+        assert_eq!(register_window_layout(0x2_8e47_9000, 0x4000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0x1000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0x4000, 0x1000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(u64::MAX - 0x3fff, 0x4000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0, 0, PAGE_MASK), None);
     }
 }

@@ -34,8 +34,7 @@ pub(crate) mod render_params;
 pub(crate) mod render_passthrough;
 #[allow(dead_code)]
 pub(crate) mod scheduler;
-#[allow(dead_code)]
-pub(crate) mod sksm;
+pub(crate) use crate::sksm;
 #[allow(dead_code)]
 pub(crate) mod store;
 #[allow(dead_code)]

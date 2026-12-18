@@ -27,11 +27,11 @@ AUDIO = 'drivers/gpu/drm/apple/audio.c'
 
 MUTATIONS = {
     # Fail the open when the instance is being replaced.
-    'no-retry': ('\tif (ret == -EINVAL && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {',
+    'no-retry': ('\tif (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {',
                  '\tif (0 && gen) {'),
     # Wait for a successor on any failure, not only a refusal.
-    'wait-any': ('\tif (ret == -EINVAL && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {',
-                 '\tif (ret < 0 && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {'),
+    'wait-any': ('\tif (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {',
+                 '\tif (ret < 0 && dcp_audiosrv_replaced(dcp_dev, gen)) {'),
     # Fail the open when the service is gone.
     'gone-fails': ('\tif (ret == -ENODEV) {\n\t\t/*\n\t\t * No instance answers',
                    '\tif (0) {\n\t\t/*\n\t\t * No instance answers'),
@@ -45,7 +45,7 @@ MUTATIONS = {
                           '\tdcp_audio_dma_put(dcpaud->dcp_dev);\n\thave_dma = false;\n',
                           'fallback_unplugged:\n'),
     # Drop the DCP idle pin release on open failure.
-    'drop-put-dma': ('err_put_dma:\n\tdcp_audio_dma_put(dcpaud->dcp_dev);\n',
+    'drop-put-dma': ('err_put_dma:\n\tdcp_audio_dma_put(dcp_dev);\n',
                      'err_put_dma:\n'),
     # Free the uncounted void buffer through snd_pcm_lib_free_pages in hw_free.
     'void-lib-free': ('static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)\n'
@@ -135,6 +135,7 @@ HARNESS = r'''
 #define dev_info(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define IS_ENABLED(x) 1
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define GFP_KERNEL 0
 #define DCPAUD_SILENCE_BYTES 16384
@@ -226,6 +227,8 @@ static int vmalloc_live, dmab_live, lib_free_calls, lib_free_underflows;
 static bool replaced, successor_connected;
 static struct dcp_audio *cur;
 static struct device mock_dma_dev;
+/* The display coprocessor the audio device is linked to (dcpaud->dcp_dev). */
+static struct device mock_dcp_dev;
 static struct dma_device mock_dma_device = { .dev = &mock_dma_dev };
 static struct dma_chan mock_chan = { .device = &mock_dma_device };
 static struct dma_chan *of_dma_request_slave_channel(void *np, const char *name)
@@ -241,7 +244,9 @@ static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *add
 static void dcpaud_release_dma(struct dcp_audio *d) { dma_releases++; d->chan = NULL; }
 static int dcp_audio_dma_get(struct device *d) { dma_pins++; return 0; }
 static void dcp_audio_dma_put(struct device *d) { dma_pins--; }
-static int dcpaud_read_remote_info(struct dcp_audio *d) { return info_errors[reads++ ? 1 : 0]; }
+static int dcpaud_read_remote_info_dev(struct dcp_audio *d, struct device *dcp_dev)
+{ assert(dcp_dev); return info_errors[reads++ ? 1 : 0]; }
+static int dcpaud_read_remote_info(struct dcp_audio *d) { return dcpaud_read_remote_info_dev(d, d->dcp_dev); }
 static int dcp_audiosrv_unprepare(struct device *d) { return 0; }
 static bool dcpaud_native_link(struct dcp_audio *d) { return false; }
 static u64 dcp_audiosrv_instance(struct device *d) { return 4; }
@@ -410,7 +415,7 @@ static int run(bool connected, int ierr, int e0, int e1, bool repl, bool succ,
 	struct snd_pcm_substream s = { .pcm = &pcm, .runtime = rt };
 	int ret;
 
-	*d = (struct dcp_audio){ .dev = &dev, .substream = &s,
+	*d = (struct dcp_audio){ .dev = &dev, .dcp_dev = &mock_dcp_dev, .substream = &s,
 				 .connected = connected, .connection_cookie = 7 };
 	*rt = (struct snd_pcm_runtime){ 0 };
 	pcm.private_data = d;
@@ -500,7 +505,7 @@ int main(void)
 		void *dma_prtd = (void *)0x1;
 
 		guarded_substream_dmab = &s.dma_buffer;
-		d = (struct dcp_audio){ .dev = &dev, .substream = &s,
+		d = (struct dcp_audio){ .dev = &dev, .dcp_dev = &mock_dcp_dev, .substream = &s,
 					.connected = false, .connection_cookie = 7 };
 		rt = (struct snd_pcm_runtime){ 0 };
 		cur = &d;

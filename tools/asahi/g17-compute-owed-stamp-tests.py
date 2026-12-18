@@ -239,6 +239,7 @@ impl Packet {
 }
 pub struct WorkStateLease { drained: Cell<bool> }
 impl WorkStateLease { fn drained(&self) -> Result<bool> { Ok(self.drained.get()) } }
+pub type WorkStateRef = Arc<WorkStateLease>;
 
 /// The queue's stamp word: each read takes the next queued value, then keeps the last.
 pub struct Graph { m5: bool, stamps: RefCell<VecDeque<u32>>, stamp: Cell<u32>, cursors: Cell<Cursors> }

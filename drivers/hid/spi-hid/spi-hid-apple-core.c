@@ -1349,6 +1349,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 			spihid->wait, iface->hid_desc_len, SPIHID_DEF_WAIT);
 	}
 
+	device_enable_async_suspend(dev);
 	return 0;
 err_stop:
 	spihid_apple_core_stop(spihid);
@@ -1377,27 +1378,33 @@ void spihid_apple_core_shutdown(struct spi_device *spi)
 EXPORT_SYMBOL_GPL(spihid_apple_core_shutdown);
 
 #ifdef CONFIG_PM_SLEEP
-static int spihid_apple_core_suspend(struct device *dev)
+static int spihid_apple_core_suspend_common(struct device *dev,
+					    pm_message_t message,
+					    bool allow_wake)
 {
 	int ret;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
 	/*
 	 * A firmware sleep wakes through the SMC, and an armed interrupt would be
-	 * counted as a wakeup event after every wake.
+	 * counted as a wakeup event after every wake. Hibernation transitions
+	 * (freeze/poweroff) must always power the controller off and leave
+	 * irq_wake_enabled clear so the saved image does not skip a full reset
+	 * or call disable_irq_wake() unbalanced on cold-boot restore.
 	 */
-	bool wake = device_may_wakeup(dev) && !pm_suspend_via_firmware();
+	bool wake = allow_wake && device_may_wakeup(dev) &&
+		    !pm_suspend_via_firmware();
 
 	if (!spihid->irq_enabled)
 		return 0;
 
 	if (spihid->tp.hid) {
-		ret = hid_driver_suspend(spihid->tp.hid, PMSG_SUSPEND);
+		ret = hid_driver_suspend(spihid->tp.hid, message);
 		if (ret < 0)
 			return ret;
 	}
 
 	if (spihid->kbd.hid) {
-		ret = hid_driver_suspend(spihid->kbd.hid, PMSG_SUSPEND);
+		ret = hid_driver_suspend(spihid->kbd.hid, message);
 		if (ret < 0) {
 			if (spihid->tp.hid)
 				hid_driver_resume(spihid->tp.hid);
@@ -1417,12 +1424,13 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid_disable_irq(spihid);
 
 	/*
-	 * A wakeup device stays powered: the controller asserts its
-	 * interrupt on a key press or a trackpad click, which wakes the
-	 * system. Its state is kept, so resume does not reboot it.
+	 * A wakeup device stays powered during suspend: the controller
+	 * asserts its interrupt on a key press or a trackpad click, which
+	 * wakes the system. Its state is kept, so resume does not reboot it.
 	 */
 	spihid->irq_wake_enabled = false;
-	if (wake) {
+	if (wake && spihid->ops->enable_irq_wake &&
+	    spihid->ops->disable_irq_wake) {
 		ret = spihid->ops->enable_irq_wake(spihid->ops);
 		if (!ret) {
 			spihid->irq_wake_enabled = true;
@@ -1435,6 +1443,21 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid->ops->power_off(spihid->ops);
 
 	return 0;
+}
+
+static int spihid_apple_core_suspend(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_SUSPEND, true);
+}
+
+static int spihid_apple_core_freeze(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_FREEZE, false);
+}
+
+static int spihid_apple_core_poweroff(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_HIBERNATE, false);
 }
 
 static int spihid_wake_controller(struct spihid_apple *spihid)
@@ -1503,8 +1526,14 @@ static int spihid_apple_core_resume(struct device *dev)
 #endif
 
 const struct dev_pm_ops spihid_apple_core_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(spihid_apple_core_suspend,
-				spihid_apple_core_resume)
+#ifdef CONFIG_PM_SLEEP
+	.suspend = spihid_apple_core_suspend,
+	.resume = spihid_apple_core_resume,
+	.freeze = spihid_apple_core_freeze,
+	.thaw = spihid_apple_core_resume,
+	.poweroff = spihid_apple_core_poweroff,
+	.restore = spihid_apple_core_resume,
+#endif
 };
 EXPORT_SYMBOL_GPL(spihid_apple_core_pm);
 

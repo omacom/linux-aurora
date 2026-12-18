@@ -1891,7 +1891,7 @@ struct atc_rate_op {
 };
 
 #include "atc-t6050-dp-data.h"
-#include "atc-t6040-dp2-data.h"
+#include "atc-dp-lane-groups-data.h"
 
 static const struct { u8 bank; u32 offset; } t6040_dp_core_banks[] = {
 	{2, 0}, {3, 0x400}, {4, 0x800}, {5, 0xa00}, {6, 0x1000},
@@ -3792,7 +3792,11 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		return ret;
 
 	provider = devm_of_phy_provider_register(dev, t6040_usb2_xlate);
-	return PTR_ERR_OR_ZERO(provider);
+	if (IS_ERR(provider))
+		return PTR_ERR(provider);
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 /* ---- a sleep with the host kept (linux/phy/apple-atc.h) ----

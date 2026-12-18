@@ -1,0 +1,17 @@
+What:		/sys/class/power_supply/macsmc-battery/charge_full_nominal
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	Erik Bourget <erik@ebourget.net>
+Description:
+		Nominal full-charge capacity of the Apple SMC battery in
+		microamp-hours (uAh), read from SMC key B0NC. Unlike
+		charge_full (SMC key B0FC), which tracks the gas gauge's
+		load- and temperature-compensated full-charge capacity paired
+		with charge_now (B0RM), charge_full_nominal reports the
+		uncompensated nominal capacity suitable for battery health
+		calculation against charge_full_design (B0DC).
+
+		Present only when the SMC exposes a readable ui16 B0NC key on
+		firmware with native-endian gas-gauge capacity keys.
+
+		Access: Read

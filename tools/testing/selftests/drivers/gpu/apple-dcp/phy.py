@@ -54,7 +54,7 @@ struct apple_atcphy {
     void *dev;
     int lock, dp_link_rate;
     bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
-    bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
+    bool aux_power_requested, mode_dirty, pipe_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;
@@ -1094,9 +1094,55 @@ static void shared_bist(void)
             int ret=gen ? atcphy_configure_pipehandler_usb3_host_t8122(&p) :
                           atcphy_configure_pipehandler_usb3_host_t8103(&p);
             assert(ret==-EIO && polls==count);
-            if (gen) assert(!(registers[ACIOPHY_BIST_CFG1/4] &
-                              (ACIOPHY_BIST_CFG1_CLOCK_EN|ACIOPHY_BIST_CFG1_USB_EN)));
+            if (gen) {
+                assert(!(registers[ACIOPHY_BIST_CFG1/4] &
+                         (ACIOPHY_BIST_CFG1_CLOCK_EN|ACIOPHY_BIST_CFG1_USB_EN)));
+            } else {
+                assert(!registers[ACIOPHY_TOP_BIST_CIOPHY_CFG1/4]);
+                assert(!registers[ACIOPHY_TOP_BIST_OV_CFG/4]);
+                assert(!(registers[ACIOPHY_TOP_BIST_PHY_CFG0/4] &
+                         ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N));
+                assert(!(registers[ACIOPHY_TOP_BIST_PHY_CFG1/4] &
+                         ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN));
+            }
         }
+    }
+    /* T8103 host BIST must leave clean state for a second call after USB3_DP power_off. */
+    {
+        struct apple_atcphy p;
+        struct phy phy = { &p };
+        legacy_setup(&p, 0, false);
+        p.mode = p.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+        pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] =
+            PIPEHANDLER_NATIVE_RESET | FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 2);
+        assert(atcphy_configure_pipehandler_usb3_host_t8103(&p) == 0);
+        assert(!registers[ACIOPHY_TOP_BIST_CIOPHY_CFG1/4]);
+        assert(!registers[ACIOPHY_TOP_BIST_OV_CFG/4]);
+        assert(!(registers[ACIOPHY_TOP_BIST_PHY_CFG0/4] &
+                 ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N));
+        assert(!(registers[ACIOPHY_TOP_BIST_PHY_CFG1/4] &
+                 ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN));
+        assert(!(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] &
+                 PIPEHANDLER_NATIVE_RESET));
+        p.pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+        assert(atcphy_usb3_power_off(&phy) == 0);
+        assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP);
+        assert(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] &
+               PIPEHANDLER_NATIVE_RESET);
+        assert(atcphy_configure_pipehandler_usb3_host_t8103(&p) == 0);
+        assert(!registers[ACIOPHY_TOP_BIST_CIOPHY_CFG1/4]);
+        assert(!(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] &
+                 PIPEHANDLER_NATIVE_RESET));
+        /* On error, native reset must stay asserted. */
+        pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] =
+            PIPEHANDLER_NATIVE_RESET | FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 2);
+        memset(poll_errors, 0, sizeof(poll_errors));
+        polls = 0;
+        poll_errors[2] = -ETIMEDOUT;
+        assert(atcphy_configure_pipehandler_usb3_host_t8103(&p) == -ETIMEDOUT);
+        assert(pipe_regs[PIPEHANDLER_NONSELECTED_OVERRIDE/4] &
+               PIPEHANDLER_NATIVE_RESET);
+        assert(!registers[ACIOPHY_TOP_BIST_CIOPHY_CFG1/4]);
     }
     puts("PASS: every T8103/T8122 BIST poll propagates first error through full cleanup");
 }
@@ -1981,7 +2027,7 @@ struct apple_atcphy {
     struct { unsigned char *core, *pipehandler; } regs;
     void *dev;
     int lock;
-    bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
+    bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, ss_tunables, usb3_tunables, dp_tunables, mode_dirty, pipe_dirty;
     unsigned int dp_owned_pmas, dp_idle_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;
     u32 dp_usb_context[2][27];
@@ -2399,7 +2445,7 @@ struct apple_atcphy {
     void *dev;
     int lock, dp_link_rate;
     bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
-    bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
+    bool aux_power_requested, mode_dirty, pipe_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;

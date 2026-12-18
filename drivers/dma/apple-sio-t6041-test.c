@@ -316,9 +316,15 @@ static void sio_t6041_t6031_test(struct kunit *test)
 		if (!strcmp(id->compatible, "apple,t6031-sio"))
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
-	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6041);
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6031);
+	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t6031.arrays, &sio_t6041_arrays);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.check_boot_tables == sio_t6041_check_boot_tables);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.send_dt_params == sio_t6041_send_dt_params);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.stop_at_commit);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.commit_no_cpu_down);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6031.commit_early);
 	/* A table mismatch leaves the SIO stopped rather than firmware-only. */
-	KUNIT_EXPECT_FALSE(test, sio_hw_t6041.firmware_without_tables);
+	KUNIT_EXPECT_FALSE(test, sio_hw_t6031.firmware_without_tables);
 
 	/* Any loader order: the firmware's order, with 0x2a = 0 before the shims */
 	for (rot = 0; rot < n; rot += 2) {

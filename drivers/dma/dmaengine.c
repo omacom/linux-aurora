@@ -1125,6 +1125,7 @@ static int __dma_async_device_channel_register(struct dma_device *device,
 	rc = device_register(&chan->dev->device);
 	if (rc)
 		goto err_out_ida;
+	device_enable_async_suspend(&chan->dev->device);
 	chan->client_count = 0;
 	device->chancnt++;
 

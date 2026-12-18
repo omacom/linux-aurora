@@ -319,6 +319,7 @@ struct usb4_port *usb4_port_device_add(struct tb_port *port)
 		put_device(&usb4->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&usb4->dev);
 
 	ret = component_add(&usb4->dev, &connector_ops);
 	if (ret) {

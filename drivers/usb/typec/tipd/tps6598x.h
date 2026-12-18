@@ -12,6 +12,7 @@
 #include <linux/interrupt.h>
 #include <linux/notifier.h>
 #include <linux/power_supply.h>
+#include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
 
@@ -387,10 +388,17 @@ struct sn201202x_ldcm_wait {
 	unsigned int holds;
 };
 
+struct tipd_pd_contract {
+	int voltage_uv;
+	int current_now_ua;
+	int current_max_ua;
+};
+
 struct tipd_data {
 	irq_handler_t irq_handler;
 	u64 irq_mask1;
 	size_t tps_struct_size;
+	bool apple_pd_contract;
 	int (*remove)(struct tps6598x *tps);
 	int (*register_port)(struct tps6598x *tps, struct fwnode_handle *node);
 	void (*unregister_port)(struct tps6598x *tps);
@@ -432,6 +440,10 @@ struct tps6598x {
 	struct typec_port *port;
 	struct typec_partner *partner;
 	struct usb_pd_identity partner_identity;
+	struct usb_power_delivery *partner_pd;
+	struct usb_power_delivery_capabilities *partner_source_caps;
+	u32 source_caps[PDO_MAX_OBJECTS];
+	unsigned int nr_source_caps;
 	struct usb_role_switch *role_sw;
 	struct typec_capability typec_cap;
 	struct typec_mux *mux;
@@ -444,8 +456,12 @@ struct tps6598x {
 	struct power_supply *psy;
 	struct power_supply_desc psy_desc;
 	enum power_supply_usb_type usb_type;
+	int contract_voltage_uv;
+	int contract_current_now_ua;
+	int contract_current_max_ua;
 
 	int wakeup;
+	bool irq_wake_armed;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */
@@ -500,6 +516,8 @@ struct cd321x_status {
 	u32 status_changed;
 	u32 data_status_changed;
 	struct usb_pd_identity partner_identity;
+	u32 source_caps[PDO_MAX_OBJECTS];
+	unsigned int nr_source_caps;
 	struct tps6598x_dp_sid_status_reg dp_sid_status;
 	struct tps6598x_intel_vid_status_reg intel_vid_status;
 	struct tps6598x_usb4_status_reg usb4_status;
@@ -574,6 +592,8 @@ struct cd321x {
 	struct delayed_work rearm_work;
 	struct cd321x_pm_state pm;
 	struct usb_pd_identity cur_partner_identity;
+	u32 cur_source_caps[PDO_MAX_OBJECTS];
+	unsigned int cur_nr_source_caps;
 	bool cur_partner_is_pd;
 
 	struct fwnode_handle *connector_fwnode;
@@ -702,6 +722,12 @@ int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
 		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
 int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role);
 int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
+void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
+			     struct tipd_pd_contract *contract);
+unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
+				       u32 pdos[PDO_MAX_OBJECTS]);
+int devm_tps6598_psy_register(struct tps6598x *tps);
+void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

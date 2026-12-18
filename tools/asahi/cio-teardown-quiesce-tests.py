@@ -241,6 +241,15 @@ static void typec_thunderbolt_switch_unregister(struct typec_thunderbolt_switch_
 	sw->unregistered = ++g_seq;
 }
 
+/* linux#6133: teardown also drops the idle-port standby domain, under acio->lock
+ * and after the ACIO itself is stopped. */
+static int g_standby_stop_calls;
+static void apple_cio_standby_stop(struct apple_cio *acio)
+{
+	CHECK(acio->lock.held);
+	g_standby_stop_calls++;
+}
+
 static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 {
 	CHECK(acio->lock.held);

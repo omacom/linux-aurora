@@ -19,38 +19,20 @@ on:
       - 'include/linux/phy/apple-atc.h'
       - 'scripts/ci/apple-dwc3-atc-compile.sh'
       - '.github/workflows/sep-source.yml'
-  pull_request_target:
-    branches: [main]
-    paths:
-      - 'drivers/soc/apple/*.rs'
-      - 'drivers/soc/apple/*shim*'
-      - 'drivers/soc/apple/sep*'
-      - 'drivers/pmdomain/apple/pmp-report.c'
-      - 'include/linux/apple-sep-hdcp.h'
-      - 'include/uapi/linux/apple-sep.h'
-      - 'tools/aurora-sep/**'
-      - 'drivers/usb/dwc3/**'
-      - 'drivers/phy/apple/**'
-      - 'include/linux/phy/apple-atc.h'
-      - 'scripts/ci/apple-dwc3-atc-compile.sh'
-      - '.github/workflows/sep-source.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
-  group: sep-source-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
+  group: sep-source-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 jobs:
   source:
-    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
           persist-credentials: false
           fetch-depth: 1
           filter: blob:none
@@ -60,13 +42,6 @@ jobs:
             include/linux/apple-sep-hdcp.h
             include/uapi/linux/apple-sep.h
             tools/aurora-sep/**
-      - name: Verify the PR merge ref matches this event
-        if: github.event_name == 'pull_request_target'
-        env:
-          WANT: ${{ github.event.pull_request.head.sha }}
-        run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
-          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Check biometric ioctl ABI sizes
         run: |
           cat > /tmp/sep-abi.c <<'EOF'
@@ -129,22 +104,13 @@ jobs:
 
   dwc3-atc-compile:
     name: DWC3/ATC
-    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
           persist-credentials: false
           fetch-depth: 1
-      - name: Verify the PR merge ref matches this event
-        if: github.event_name == 'pull_request_target'
-        env:
-          WANT: ${{ github.event.pull_request.head.sha }}
-        run: |
-          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
-          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - name: Install arm64 C build dependencies
         run: |
           if [ -f /etc/apt/apt-mirrors.txt ]; then

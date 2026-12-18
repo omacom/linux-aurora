@@ -217,7 +217,14 @@ static struct device *dcpaud_substream_dcp_dev(struct snd_pcm_substream *substre
 	struct snd_card *card = substream->pcm->card;
 	struct dcpaud_card *cpriv = card ? card->private_data : NULL;
 
-	return cpriv && cpriv->dcp_dev ? cpriv->dcp_dev : dcpaud->dcp_dev;
+	return cpriv && cpriv->dcp_dev ? cpriv->dcp_dev : READ_ONCE(dcpaud->dcp_dev);
+}
+
+static struct apple_dcp *dcpaud_get_dcp(struct dcp_audio *dcpaud)
+{
+	struct device *dcp_dev = READ_ONCE(dcpaud->dcp_dev);
+
+	return dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
 }
 
 /* Native external audio service (DRM_APPLE_DCP_T6030_AUDIO only). */
@@ -273,21 +280,27 @@ static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {
 	.periods_max		= DCPAUD_PERIODS_MAX,
 };
 
-static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
+static int dcpaud_read_remote_info_dev(struct dcp_audio *dcpaud,
+				       struct device *dcp_dev)
 {
 	int ret;
 
-	ret = dcp_audiosrv_get_elements(dcpaud->dcp_dev, dcpaud->elements,
+	ret = dcp_audiosrv_get_elements(dcp_dev, dcpaud->elements,
 					DCPAUD_ELEMENTS_MAXSIZE);
 	if (ret < 0)
 		return ret;
 
-	ret = dcp_audiosrv_get_product_attrs(dcpaud->dcp_dev, dcpaud->productattrs,
+	ret = dcp_audiosrv_get_product_attrs(dcp_dev, dcpaud->productattrs,
 					     DCPAUD_PRODUCTATTRS_MAXSIZE);
 	if (ret < 0)
 		return ret;
 
 	return 0;
+}
+
+static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
+{
+	return dcpaud_read_remote_info_dev(dcpaud, READ_ONCE(dcpaud->dcp_dev));
 }
 
 static int dcpaud_interval_bitmask(struct snd_interval *i,
@@ -334,7 +347,7 @@ static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
 {
 	struct dcp_sound_format_mask sieve;
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -388,7 +401,7 @@ static int dcpaud_select_cookie(struct dcp_audio *dcpaud,
 {
 	struct dcp_sound_format_mask sieve;
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -551,6 +564,7 @@ static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)
 static int dcp_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	struct snd_dmaengine_dai_dma_data dma_data = {
 		.flags = SND_DMAENGINE_PCM_DAI_FLAG_PACK,
 	};
@@ -580,7 +594,10 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto refine;
 	}
 
-	ret = dcp_audio_dma_get(dcpaud->dcp_dev);
+	if (!dcp_dev)
+		return -ENODEV;
+
+	ret = dcp_audio_dma_get(dcp_dev);
 	if (ret < 0)
 		return ret;
 
@@ -591,9 +608,9 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto err_put_dma;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	gen = dcp_audiosrv_instance(dcpaud->dcp_dev);
+	gen = dcp_audiosrv_instance(dcp_dev);
 #endif
-	ret = dcpaud_read_remote_info(dcpaud);
+	ret = dcpaud_read_remote_info_dev(dcpaud, dcp_dev);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/*
 	 * The firmware announces the audio service again while the display
@@ -604,7 +621,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 	 * (a non-zero retcode); a missing service, a timeout or no memory is
 	 * not waited out.
 	 */
-	if (ret == -EINVAL && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {
+	if (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {
 		dev_dbg(dcpaud->dev, "sink info read failed on a replaced instance (%d), retrying\n",
 			ret);
 		mutex_lock(&dcpaud->data_lock);
@@ -613,7 +630,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		mutex_unlock(&dcpaud->data_lock);
 		if (dcpaud->open_unplugged)
 			goto fallback_unplugged;
-		ret = dcpaud_read_remote_info(dcpaud);
+		ret = dcpaud_read_remote_info_dev(dcpaud, dcp_dev);
 	}
 #endif
 	if (ret == -ENODEV) {
@@ -647,7 +664,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 
 fallback_unplugged:
 	dcpaud_release_dma(dcpaud);
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	have_dma = false;
 	hw = dcp_pcm_hw_unplugged;
 refine:
@@ -706,7 +723,7 @@ opened:
 err_release_dma:
 	dcpaud_release_dma(dcpaud);
 err_put_dma:
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	return ret;
 }
 
@@ -1138,7 +1155,7 @@ static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
 	};
 	struct dcp_sound_format_mask hits = { 0, 0, 0 };
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -1704,7 +1721,7 @@ static int dcpaud_select_default_cookie(struct dcp_audio *dcpaud)
 	};
 	struct dcp_sound_format_mask hits = { 0, 0, 0 };
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -2449,7 +2466,7 @@ static void dcpaud_put_devices(struct dcp_audio *dcpaud)
 		dma_dev = dcpaud->dma_dev;
 		dcpaud->dma_dev = NULL;
 		dcp_dev = dcpaud->dcp_dev;
-		dcpaud->dcp_dev = NULL;
+		WRITE_ONCE(dcpaud->dcp_dev, NULL);
 	}
 	put_device(dma_dev);
 	put_device(dcp_dev);
@@ -2802,6 +2819,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 			return -ENODEV;
 		}
 		dcpaud->standalone = true;
+		device_enable_async_suspend(&pdev->dev);
 		ret = dcpaud_bind(&pdev->dev);
 		if (ret) {
 			dcpaud->standalone = false;
@@ -2814,6 +2832,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 	}
 	of_node_put(dcp_node);
 
+	device_enable_async_suspend(&pdev->dev);
 	return component_add(&pdev->dev, &dcpaud_comp_ops);
 }
 

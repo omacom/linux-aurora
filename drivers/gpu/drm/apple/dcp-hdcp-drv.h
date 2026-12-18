@@ -31,6 +31,8 @@ void dcp_hdcp_fini(struct apple_dcp *dcp);
 void dcp_hdcp_start_endpoints(struct apple_dcp *dcp);
 /* Routes the endpoints this file started. */
 struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, u32 endpoint);
+/* Flushes the workqueues of endpoints this file started before firmware idle. */
+void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp);
 /* The HDCP services, matched by name ahead of a catch-all. */
 const struct apple_epic_service_ops *
 dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
@@ -61,6 +63,8 @@ static inline struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp,
 {
 	return NULL;
 }
+
+static inline void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp) { }
 
 static inline const struct apple_epic_service_ops *
 dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,

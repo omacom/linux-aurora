@@ -11,12 +11,14 @@
 
 #include "t8122-usbpd-i2c.dtsi"
 #include "t8122-jxxx.dtsi"
+#include "t8122-j613-qspi.dtsi"
 
 / {
 	chassis-type = "all-in-one";
 
 	aliases {
 		ethernet0 = &ethernet0;
+		sep = &sep;
 	};
 };
 
@@ -106,3 +108,48 @@
 };
 
 #include "hwmon-fan-dual.dtsi"
+
+&mcc {
+	apple,boot-dma-devices = <&pmp>;
+	status = "okay";
+};
+
+&dcp {
+	/*
+	 * Firmware 27.2's display sleep calls, as on the J613 and J615 with the
+	 * same internal DCP ABI (A534, A550, A534, A464, A537).
+	 */
+	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
+	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
+	apple,sleep-display-power-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa>;
+	apple,sleep-display-stage-args = /bits/ 8 <0x00 0x00 0x00 0x00 0x00 0xaa 0xaa 0xaa
+						   0x01 0x00 0x00 0x00>;
+	apple,panel-video-open-delay-us = <10000>;
+	apple,panel-hdcp-open-arg = <3>;
+};
+
+/* No NVRAM write entry exists for this board yet: keep it read-only. */
+&nvram_qspi {
+	read-only;
+};
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};
+
+/* CPU memory floor, class 0x25 at 4 and 0x21 at 2, as on J613 and J615. */
+&pmp_report {
+	apple,cpu-memory-floor = <0x21 2 0x25 4>;
+};

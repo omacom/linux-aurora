@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Kernel release channels (see RELEASES.md):
-#   aurora-edge     prerelease, rebuilt on every push to main
+#   aurora-edge     built on every main push, published only for a tested commit
+#                   containing the #6400 revert floor (74ef1cca) with both
+#                   AURORA_EDGE_J473_BOOT_SHA and AURORA_EDGE_J413_GPU_SHA
+#                   matching the planned commit SHA (missing/mismatched skips publish)
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
-# A running edge or nightly build always finishes and publishes; a newer one
-# waits, and only the newest waiting build is kept. Publishing never runs twice
-# at once for a channel and never moves a channel tag backwards.
+# For main-branch pushes (aurora-edge), superseded queued plan jobs cancel
+# immediately, while an active build always finishes and publishes with at
+# most one newest waiting build queued behind it (preventing merge-train
+# build starvation). Nightly builds behave the same way. Publishing never
+# runs twice at once for a channel and never moves a channel tag backwards.
 #
 # workflow_dispatch builds without publishing (publish: none) or publishes
 # one rolling channel by hand (publish: edge | nightly). Pull requests that
@@ -39,6 +44,7 @@ on:
       - '.github/workflows/kernel-release.yml'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
+      - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
@@ -69,7 +75,16 @@ env:
 
 jobs:
   plan:
-    runs-on: ubuntu-slim
+    runs-on: >-
+      ${{ vars.AURORA_SELF_HOSTED == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          github.ref == 'refs/heads/main' &&
+          !endsWith(github.actor, '[bot]') &&
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          fromJSON('["self-hosted","aurora-buildbox-api","x64"]') || 'ubuntu-slim' }}
+    concurrency:
+      group: kernel-release-plan-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -103,10 +118,11 @@ jobs:
           *) echo "::error::unexpected trigger $EVENT $REF"; exit 1 ;;
           esac
           if [ "$channel" = nightly ]; then
-            sha=$(gh api "repos/$REPO/git/ref/heads/main" -q .object.sha)
-            # On a missing tag (the first nightly) gh api exits non-zero and
-            # prints the 404 body on stdout, so keep only a commit id.
-            last=$(gh api "repos/$REPO/git/ref/tags/aurora-nightly" -q .object.sha 2>/dev/null | grep -xE '[0-9a-f]{40}' || true)
+            api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/$1"; }
+            sha=$(api "repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+            [ -n "$sha" ] || { echo "::error::cannot read refs/heads/main SHA"; exit 1; }
+            # On a missing tag (the first nightly) curl exits non-zero; keep only a commit id.
+            last=$(api "repos/$REPO/git/ref/tags/aurora-nightly" 2>/dev/null | jq -r '.object.sha // empty' | grep -xE '[0-9a-f]{40}' || true)
             if [ "$EVENT" = schedule ] && [ "$last" = "$sha" ]; then
               echo "main is still at the last nightly ($sha); nothing to build"
               build=false
@@ -178,12 +194,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             ccache cpio kmod rsync zstd xz-utils python3 \
-            fakeroot libarchive-tools
-
-      - name: Install makepkg (for make pacman-pkg)
-        continue-on-error: true
-        # makepkg looks pacman up at start and exits without it.
-        run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
+            fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          command -v hexdump
+          command -v makepkg
+          command -v pacman
 
       - name: Install Rust
         run: |
@@ -391,6 +405,11 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
+      - name: Verify the downloaded release contents
+        env:
+          PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+        run: bash .github/scripts/kernel-smoke-packages.sh dist "$PKGBASE"
+
       - name: Check shard logs against the built kernel
         shell: bash
         env:
@@ -430,7 +449,11 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
       needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
-      needs.plan.outputs.build == 'true' }}
+      needs.plan.outputs.build == 'true' &&
+      (needs.plan.outputs.channel != 'edge' ||
+       (needs.plan.outputs.sha != '' &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J473_BOOT_SHA &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J413_GPU_SHA)) }}
     runs-on: ubuntu-24.04-arm
     # The release environment only deploys from main and v* tags and holds
     # RELEASE_DEPLOY_KEY, so no other branch's run can read the key.
@@ -471,7 +494,9 @@ jobs:
 
           Modules are signed with a key generated for this build only and discarded after it (certificate: \`module-signing-cert-$krel.der\`). These are not the lab-signed fleet kits.
 
-          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch packages (\`make pacman-pkg\`, when they built) and \`SHA256SUMS\`.
+          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
+
+          With EFI zboot and Zstandard, \`zboot-$krel.efi\` is the unsigned kernel input for UKI builders.
 
           Build: $RUN_URL
           EOF
@@ -485,6 +510,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="aurora-$CHANNEL"
+          # Refuse any rolling edge/nightly publication that does not contain
+          # the #6400 revert (74ef1ccab97a4d984d6e19297a44cb625c20045a), so a
+          # pre-revert commit carrying #6324 can never be published even if
+          # channel ancestry alone permits moving the tag forward.
+          floor="74ef1ccab97a4d984d6e19297a44cb625c20045a"
+          floor_status=$(gh api "repos/$GH_REPO/compare/$floor...$SHA" -q .status)
+          case "$floor_status" in
+          ahead|identical) ;;
+          *)
+            echo "::error::$SHA does not contain required floor $floor (#6400 revert): $floor_status"
+            exit 1 ;;
+          esac
           # Channel tags are always addressed as refs/tags/<name>, never by the
           # bare name, which may also be a branch. They only move forward: the
           # new commit must contain the tagged one (a rewritten main stops here).

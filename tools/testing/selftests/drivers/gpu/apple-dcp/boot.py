@@ -241,7 +241,6 @@ def _v27_prelude(root):
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
                'static inline bool apple_t8122_dcpext_v27_2(',
-               'static inline bool apple_t6030_dcp_uuid_v27_2(',
                'static inline bool apple_t6030_dcpext_v27_2(')
     # The T8132 27.2 dcpext admission: by processor and image, never by board. No
     # of_machine_is_compatible() exists in these units, so neither it nor the display.h
@@ -335,7 +334,7 @@ static void of_node_put(struct device_node *np)
     if (np)
         assert(of_node_refs-- > 0);
 }
-static int of_property_count_strings(const struct device_node *np, const char *name)
+static int __attribute__((unused)) of_property_count_strings(const struct device_node *np, const char *name)
 {
     assert(!strcmp(name, "apple,firmware-uuid"));
     return np ? np->uuid_count : -1;
@@ -606,17 +605,25 @@ int main(void)
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
     for (unsigned ext = 0; ext < 2; ext++) {
-        /* Admit macOS 27.2.1 (26B131) on both internal and external T6041 DCP. */
+        /* Admit 26B131, newer point-release UUIDs, and absent UUIDs on 27.2.0 compat. */
         reset_t6041_26b123(ext);
         node.uuid = APPLE_T6041_DCP_26B131_UUID;
         assert(apple_t6041_dcp_v27_2(&node) == !ext);
         assert(apple_t6041_dcpext_v27_2(&node) == !!ext);
         assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
-        /* Reject missing, multi-string, or unknown firmware UUIDs. */
-        reset_t6041_26b123(ext); node.uuid_count = 0; expect_rejected();
-        reset_t6041_26b123(ext); node.uuid_count = 2; expect_rejected();
-        reset_t6041_26b123(ext); node.uuid = "00000000-0000-0000-0000-000000000000"; expect_rejected();
+        reset_t6041_26b123(ext);
+        node.uuid = "11111111-2222-3333-4444-555555555555";
+        node.fw[2] = 1;
+        assert(apple_t6041_dcp_v27_2(&node) == !ext);
+        assert(apple_t6041_dcpext_v27_2(&node) == !!ext);
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+
+        reset_t6041_26b123(ext);
+        node.uuid_count = 0;
+        assert(apple_t6041_dcp_v27_2(&node) == !ext);
+        assert(apple_t6041_dcpext_v27_2(&node) == !!ext);
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
         /* Reject malformed or non-27.2.0 firmware/compat tuples. */
         reset_t6041_26b123(ext); node.fw_cells = 2; expect_rejected();
@@ -649,40 +656,28 @@ int main(void)
     assert(apple_t8122_dcp_v27_2(&node));
     assert(!apple_t6041_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
-    /* macOS 27.2.1 (26B131) ships a new T8122 image on the same 27.2.0 protocol. */
+    /* macOS 27.2.1 (26B131), newer point-release, and absent UUIDs are admitted on 27.2.0. */
     node.uuid = APPLE_T8122_DCP_26B131_UUID;
     assert(apple_t8122_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
-    /* Another SoC's 26B131 image is not it. */
-    node.uuid = APPLE_T6031_DCP_26B131_UUID;
-    assert(!apple_t8122_dcp_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    /* T6031 admits its own 26B123 and 26B131 images, and not T8122's. */
+    node.uuid = "11111111-2222-3333-4444-555555555555";
+    assert(apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid_count = 0;
+    assert(apple_t8122_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid_count = 1;
+    /* T6031 admits 27.2.0 regardless of UUID, and not T8122's compatible. */
     node.compatible = "apple,t6031-dcp";
     assert(apple_t6031_dcp_v27_2(&node));
+    assert(!apple_t8122_dcp_v27_2(&node));
     node.uuid = APPLE_T6031_DCP_26B123_UUID;
     assert(apple_t6031_dcp_v27_2(&node));
-    node.uuid = APPLE_T8122_DCP_26B131_UUID;
-    assert(!apple_t6031_dcp_v27_2(&node));
-    node.compatible = "apple,t8122-dcp";
-    node.uuid = APPLE_T8122_DCP_26B123_UUID;
-    /* T6030 images: 26B123 and 26B131 only. */
-    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B123_UUID));
-    assert(apple_t6030_dcp_uuid_v27_2(APPLE_T6030_DCP_26B131_UUID));
-    assert(!apple_t6030_dcp_uuid_v27_2(APPLE_T6031_DCP_26B131_UUID));
-    assert(!apple_t6030_dcp_uuid_v27_2("00000000-0000-0000-0000-000000000000"));
     node.compatible = "apple,t8122-dcpext";
     assert(!apple_t8122_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.compatible = "apple,t8122-dcp";
-    node.uuid = APPLE_T6041_DCP_26B123_UUID;
-    assert(!apple_t8122_dcp_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.uuid = APPLE_T8122_DCP_26B123_UUID;
-    node.uuid_count = 0; assert(!apple_t8122_dcp_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    node.uuid_count = 2; assert(!apple_t8122_dcp_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.uuid_count = 1;
     node.fw[0] = 14; node.fw[1] = 7; node.fw[2] = 0;
     node.compat[0] = 14; node.compat[1] = 7; node.compat[2] = 0;
@@ -748,19 +743,18 @@ int main(void)
     node.compatible = "apple,t8132-dcp";
     assert(!apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    /* The T6041 image, a missing or second UUID, and other releases are refused. */
+    /* Point-release and absent UUIDs on 27.2.0 are admitted; other compat releases are refused. */
     node.compatible = "apple,t8132-dcpext";
-    node.uuid = APPLE_T6041_DCP_26B123_UUID;
-    assert(!apple_t8132_dcpext_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    node.uuid = APPLE_T8132_DCP_26B123_UUID;
-    node.uuid_count = 0; assert(!apple_t8132_dcpext_v27_2(&node));
-    node.uuid_count = 2; assert(!apple_t8132_dcpext_v27_2(&node));
+    node.uuid = "11111111-2222-3333-4444-555555555555";
+    assert(apple_t8132_dcpext_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid_count = 0; assert(apple_t8132_dcpext_v27_2(&node));
     node.uuid_count = 1;
     node.compat[1] = 0; assert(!apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    node.compat[1] = 2; node.fw[2] = 1; assert(!apple_t8132_dcpext_v27_2(&node));
-    node.fw[2] = 0; assert(apple_t8132_dcpext_v27_2(&node));
+    node.compat[1] = 2; node.fw[2] = 1; assert(apple_t8132_dcpext_v27_2(&node));
+    node.compat[2] = 1; assert(!apple_t8132_dcpext_v27_2(&node));
+    node.fw[2] = 0; node.compat[2] = 0; assert(apple_t8132_dcpext_v27_2(&node));
 
     /*
      * The internal DCP handed over with the T8132 27.2 image and its
@@ -789,14 +783,13 @@ int main(void)
         assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
         node.clock_ids = true;
     }
-    /* Not on a dcpext, nor with the T6041 image, a missing UUID or another release. */
+    /* Not on a dcpext or another release; any/absent UUID on 27.2.0 is admitted. */
     node.has_dcp_ready = false;
     node.compatible = "apple,t8132-dcpext"; assert(!apple_t8132_dcp_v27_2(&node));
     node.compatible = "apple,t8132-dcp";
-    node.uuid = APPLE_T6041_DCP_26B123_UUID; assert(!apple_t8132_dcp_v27_2(&node));
-    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
-    node.uuid = APPLE_T8132_DCP_26B123_UUID;
-    node.uuid_count = 0; assert(!apple_t8132_dcp_v27_2(&node));
+    node.uuid = "11111111-2222-3333-4444-555555555555"; assert(apple_t8132_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid_count = 0; assert(apple_t8132_dcp_v27_2(&node));
     node.uuid_count = 1;
     node.compat[1] = 0; assert(!apple_t8132_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
@@ -870,9 +863,9 @@ int main(void)
     reset(); dcp.uuid = APPLE_T8122_DCP_26B131_UUID; expect(true, DCP_FIRMWARE_V_27_0);
     puts("PASS T8122 dcpext on 27.2 beside the 26B131 internal DCP runs the 27.2 table");
 
-    /* Only beside an internal DCP handed over on the 27.2 image. */
-    reset(); dcp.uuid = APPLE_T6041_DCP_26B123_UUID; expect(false, DCP_FIRMWARE_UNKNOWN);
-    reset(); dcp.uuid_count = 0; expect(false, DCP_FIRMWARE_UNKNOWN);
+    /* Any or absent UUID on a 27.2 internal DCP is admitted; non-27.2 internal is refused. */
+    reset(); dcp.uuid = "11111111-2222-3333-4444-555555555555"; expect(true, DCP_FIRMWARE_V_27_0);
+    reset(); dcp.uuid_count = 0; expect(true, DCP_FIRMWARE_V_27_0);
     reset(); set(dcp.fw, 14, 7, 0); set(dcp.compat, 14, 7, 0); expect(false, DCP_FIRMWARE_UNKNOWN);
     reset(); of_nodes[0] = NULL; expect(false, DCP_FIRMWARE_UNKNOWN);
     reset(); dcp.compatible = "apple,t6041-dcp"; expect(false, DCP_FIRMWARE_UNKNOWN);
@@ -890,7 +883,7 @@ int main(void)
     reset(); dcpext.fw_cells = 0; expect(false, DCP_FIRMWARE_UNKNOWN);
     reset(); dcpext.compat_cells = 4; expect(false, DCP_FIRMWARE_UNKNOWN);
     /* A 27.x refusal is terminal even if the legacy gate would admit it. */
-    reset(); ext26 = true; dcp.uuid_count = 0; expect(false, DCP_FIRMWARE_UNKNOWN);
+    reset(); ext26 = true; set(dcp.compat, 27, 0, 0); expect(false, DCP_FIRMWARE_UNKNOWN);
     puts("PASS T8122 dcpext 27.2 refuses other or malformed versions");
 
     /* The 14.7 template and the native 26.x path are as before. */
@@ -1252,10 +1245,10 @@ int main(void)
 {
     reset(); expect(true, true);
     reset(); ext.dcpext_ready = 2; expect(true, true);
-    /* Linux accepts the second pin independently of loader support. */
+    /* Linux admits 26B131, newer point-release, and absent UUIDs on 27.2.0. */
     reset(); panel.uuid = APPLE_T6031_DCP_26B131_UUID; expect(true, true);
-    reset(); panel.uuid = APPLE_T8122_DCP_26B123_UUID; expect(false, false);
-    reset(); panel.uuid_count = 0; expect(false, false);
+    reset(); panel.uuid = "11111111-2222-3333-4444-555555555555"; expect(true, true);
+    reset(); panel.uuid_count = 0; expect(true, true);
     reset(); of_nodes[0] = NULL; expect(false, false);
     reset(); panel.compat[2] = 1; expect(false, false);
     for (unsigned n = 0; n <= 4; n++) {
@@ -1263,7 +1256,8 @@ int main(void)
         reset(); ext.fw_cells = n; expect(false, false);
         reset(); ext.compat_cells = n; expect(false, false);
     }
-    reset(); ext.fw[2] = 1; expect(false, false);
+    reset(); ext.fw[2] = 1; expect(true, true);
+    reset(); ext.fw[1] = 0; expect(false, false);
     reset(); ext.compat[1] = 0; expect(false, false);
     reset(); ext.dcpext_ready = 0; expect(true, false);
     reset(); ext.dcpext_ready = 3; expect(true, false);

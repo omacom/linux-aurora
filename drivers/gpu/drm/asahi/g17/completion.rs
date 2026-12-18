@@ -7,8 +7,8 @@
 //! witness or processor stop. An error fence never substitutes for that ownership boundary.
 
 use super::{
-    context::{Context, WorkStateLease},
-    fence::{self, CompletionFence, Member},
+    context::Context,
+    fence::{self, CompletionFence, Member, WorkStateRef},
     object::{CpuMap, KernelObject},
     recovery::Class,
     status::VmStatus,
@@ -34,10 +34,91 @@ use kernel::{
 mod publication;
 pub(crate) use publication::{Prepared as PreparedPublication, Publication};
 
-struct Destination {
+/// Maximum number of end-timestamp copies carried by a render or compute command
+/// (`drm_asahi_cmd_render::ts_frag_end_copies`, `drm_asahi_cmd_compute::ts_end_copies`).
+pub(crate) const MAX_TIMESTAMP_COPIES: usize = 8;
+
+const _: () = {
+    assert!(
+        core::mem::offset_of!(uapi::drm_asahi_cmd_render, prior_vdm)
+            - core::mem::offset_of!(uapi::drm_asahi_cmd_render, ts_frag_end_copies)
+            == MAX_TIMESTAMP_COPIES * size_of::<uapi::drm_asahi_timestamp>()
+    );
+    assert!(
+        core::mem::offset_of!(uapi::drm_asahi_cmd_compute, scs_layout)
+            - core::mem::offset_of!(uapi::drm_asahi_cmd_compute, ts_end_copies)
+            == MAX_TIMESTAMP_COPIES * size_of::<uapi::drm_asahi_timestamp>()
+    );
+};
+
+/// Validate a timestamp-copy UAPI slot before looking up its buffer handle.
+/// Unused slots (`handle == 0`) must have a zero offset; active slots must be 8-byte aligned.
+fn check_copy_slot(timestamp: uapi::drm_asahi_timestamp) -> Result<Option<(u32, usize)>> {
+    if timestamp.handle == 0 {
+        if timestamp.offset != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(None);
+    }
+    let offset: usize = timestamp.offset.try_into()?;
+    if offset % size_of::<u64>() != 0 {
+        return Err(EINVAL);
+    }
+    Ok(Some((timestamp.handle, offset)))
+}
+
+/// Check that an 8-byte timestamp at `offset` fits within a bound buffer of `size` bytes.
+fn check_bounds(offset: usize, size: usize) -> Result {
+    if offset.checked_add(size_of::<u64>()).ok_or(EINVAL)? > size {
+        return Err(ERANGE);
+    }
+    Ok(())
+}
+
+/// A validated host-written timestamp destination (buffer + object byte offset).
+struct Target {
     // The buffer keeps its GPU alias and its CPU mapping alive.
     buffer: Arc<crate::timestamp::Bound>,
     offset: usize,
+}
+
+impl Target {
+    fn resolve_handle(
+        objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        handle: u32,
+        offset: usize,
+    ) -> Result<(Self, Option<u64>)> {
+        let object = objects
+            .lock()
+            .get(handle.try_into()?)
+            .ok_or(ENOENT)?
+            .clone();
+        let file::Object::TimestampBuffer(buffer) = object;
+        check_bounds(offset, buffer.size())?;
+        let window_va = buffer.window_va(offset);
+        let offset = buffer.timestamp_offset(offset)?;
+        Ok((Self { buffer, offset }, window_va))
+    }
+
+    fn resolve_copy(
+        objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        timestamp: uapi::drm_asahi_timestamp,
+    ) -> Result<Option<Self>> {
+        let Some((handle, offset)) = check_copy_slot(timestamp)? else {
+            return Ok(None);
+        };
+        let (target, _) = Self::resolve_handle(objects, handle, offset)?;
+        Ok(Some(target))
+    }
+
+    fn write(&self, ticks: u64) {
+        self.buffer.write_timestamp(self.offset, ticks_to_ns(ticks));
+        barrier(Ordering::Release);
+    }
+}
+
+struct Destination {
+    target: Target,
     /// The destination's address in the firmware timestamp window, if its buffer is mapped there.
     window_va: Option<u64>,
 }
@@ -50,24 +131,13 @@ impl Destination {
         if timestamp.handle == 0 {
             return Ok(None);
         }
-        let object = objects
-            .lock()
-            .get(timestamp.handle.try_into()?)
-            .ok_or(ENOENT)?
-            .clone();
-        let file::Object::TimestampBuffer(buffer) = object;
         let offset: usize = timestamp.offset.try_into()?;
-        if offset.checked_add(size_of::<u64>()).ok_or(EINVAL)? > buffer.size() {
-            return Err(ERANGE);
-        }
-        let window_va = buffer.window_va(offset);
-        let offset = buffer.timestamp_offset(offset)?;
-        Ok(Some(Self { buffer, offset, window_va }))
+        let (target, window_va) = Target::resolve_handle(objects, timestamp.handle, offset)?;
+        Ok(Some(Self { target, window_va }))
     }
 
     fn write(&self, ticks: u64) {
-        self.buffer.write_timestamp(self.offset, ticks_to_ns(ticks));
-        barrier(Ordering::Release);
+        self.target.write(ticks);
     }
 
     /// An end stamp the firmware writes itself, through the window, as the same nanoseconds the
@@ -77,7 +147,7 @@ impl Destination {
     fn write_window(&self, ticks: u64) {
         let ns = ticks_to_ns(ticks);
         let mut polls = 0;
-        while self.buffer.read_timestamp(self.offset) != Some(ns) {
+        while self.target.buffer.read_timestamp(self.target.offset) != Some(ns) {
             if polls == WINDOW_POLLS {
                 WINDOW_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 WINDOW_MISSES.fetch_add(1, Ordering::Relaxed);
@@ -129,6 +199,12 @@ const fn window_slot(index: usize) -> bool {
 /// one releases only a buffer reference; the buffer defers its own mapping release.
 pub(crate) struct Destinations {
     stamps: [Option<Destination>; 4],
+    /// Host-written end-timestamp copies (`ts_frag_end_copies` for render, `ts_end_copies`
+    /// for compute), densely packed into `0..copy_count`.
+    end_copies: [Option<Target>; MAX_TIMESTAMP_COPIES],
+    copy_count: u8,
+    /// Index in `ticks: [u64; 4]` written to `end_copies` (3 = fragment end, 1 = compute end).
+    end_slot: u8,
     /// A render whose fragment end destination may be written directly by
     /// firmware through the timestamp window. Cleared when ordered behind
     /// pending host timestamp predecessors so firmware cannot race with their
@@ -143,8 +219,9 @@ impl Destinations {
     pub(crate) fn resolve(
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
         timestamps: &[uapi::drm_asahi_timestamps],
+        copies: &[uapi::drm_asahi_timestamp],
     ) -> Result<Self> {
-        if timestamps.is_empty() || timestamps.len() > 2 {
+        if timestamps.is_empty() || timestamps.len() > 2 || copies.len() > MAX_TIMESTAMP_COPIES {
             return Err(EINVAL);
         }
         let mut destinations = core::array::from_fn(|_| None);
@@ -152,9 +229,21 @@ impl Destinations {
             destinations[2 * index] = Destination::resolve(objects, timestamp.start)?;
             destinations[2 * index + 1] = Destination::resolve(objects, timestamp.end)?;
         }
+        let mut end_copies = core::array::from_fn(|_| None);
+        let mut copy_count = 0usize;
+        for &copy in copies {
+            if let Some(target) = Target::resolve_copy(objects, copy)? {
+                end_copies[copy_count] = Some(target);
+                copy_count += 1;
+            }
+        }
+        let is_render = timestamps.len() == 2;
         Ok(Self {
             stamps: destinations,
-            allow_window: timestamps.len() == 2,
+            end_copies,
+            copy_count: copy_count as u8,
+            end_slot: if is_render { 3 } else { 1 },
+            allow_window: is_render,
             handed: AtomicBool::new(false),
         })
     }
@@ -186,13 +275,16 @@ impl Destinations {
     /// ordered behind that host step, so a window stamp keeps the command an ordered
     /// [`Publication`] like any other.
     pub(crate) fn has_outputs(&self) -> bool {
-        self.stamps.iter().any(Option::is_some)
+        self.copy_count != 0 || self.stamps.iter().any(Option::is_some)
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
     pub(super) fn empty() -> Self {
         Self {
             stamps: core::array::from_fn(|_| None),
+            end_copies: core::array::from_fn(|_| None),
+            copy_count: 0,
+            end_slot: 1,
             allow_window: false,
             handed: AtomicBool::new(false),
         }
@@ -201,10 +293,6 @@ impl Destinations {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(super) fn allows_window(&self) -> bool {
         self.allow_window
-    }
-
-    fn iter(&self) -> core::slice::Iter<'_, Option<Destination>> {
-        self.stamps.iter()
     }
 
     fn write(&self, ticks: [u64; 4]) {
@@ -217,6 +305,10 @@ impl Destinations {
                 Some(destination) => destination.write(ticks),
                 None => {}
             }
+        }
+        let end_ticks = ticks[usize::from(self.end_slot)];
+        for target in self.end_copies[..usize::from(self.copy_count)].iter().flatten() {
+            target.write(end_ticks);
         }
     }
 }
@@ -728,15 +820,11 @@ impl Completion {
         Ok(())
     }
 
-    pub(crate) fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+    pub(crate) fn work_state(&self) -> Result<WorkStateRef> {
         self.output.output().member.work_state()
     }
     pub(crate) fn has_timestamps(&self) -> bool {
-        self.output
-            .output()
-            .destinations
-            .iter()
-            .any(Option::is_some)
+        self.output.output().destinations.has_outputs()
     }
 
     /// The firmware window addresses of a render's vertex and fragment start/end stamps.
@@ -1028,6 +1116,7 @@ impl Completion {
             lease.rehabilitate_after_firmware_drain();
         }
         drop(lease);
+        self.output.output().member.release_owner();
     }
 
     /// Whether the command still holds its VM pin: firmware may still own or replay it.
@@ -1095,6 +1184,7 @@ impl Completion {
         }
         self.release_healthy();
         self.signal_result(result);
+        self.output.output().member.release_owner();
         // Feed detector and busy-run tracking are internal host heuristics: update them
         // after signalling the fence so their spinlocks stay off the wakeup critical path.
         if let (Some(feed), Ok(ticks)) = (&self.feed, &result) {
@@ -1129,6 +1219,7 @@ impl Completion {
         }
         self.release_healthy();
         self.signal_result(Err(error));
+        self.output.output().member.release_owner();
     }
 
     /// The physical queue must already be quarantined. Keep mappings pinned while
@@ -1216,14 +1307,53 @@ mod window_tests {
     fn disable_window_clears_allow_window_and_leaves_handed_false() {
         let mut dest = Destinations {
             stamps: core::array::from_fn(|_| None),
+            end_copies: core::array::from_fn(|_| None),
+            copy_count: 0,
+            end_slot: 3,
             allow_window: true,
             handed: AtomicBool::new(false),
         };
         assert!(dest.allows_window());
         dest.disable_window();
         assert!(!dest.allows_window());
+        assert_eq!(dest.end_slot, 3);
         assert_eq!(dest.window_vas(), [0; 4]);
         assert!(!dest.handed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn timestamp_copy_slot_validation_enforces_zero_and_alignment() {
+        assert_eq!(
+            check_copy_slot(uapi::drm_asahi_timestamp { handle: 0, offset: 0 }),
+            Ok(None)
+        );
+        assert_eq!(
+            check_copy_slot(uapi::drm_asahi_timestamp { handle: 0, offset: 8 }),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            check_copy_slot(uapi::drm_asahi_timestamp { handle: 1, offset: 0 }),
+            Ok(Some((1, 0)))
+        );
+        assert_eq!(
+            check_copy_slot(uapi::drm_asahi_timestamp { handle: 1, offset: 16 }),
+            Ok(Some((1, 16)))
+        );
+        for misaligned in [1u32, 2, 4, 7, 9, 15, u32::MAX] {
+            assert_eq!(
+                check_copy_slot(uapi::drm_asahi_timestamp { handle: 1, offset: misaligned }),
+                Err(EINVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_bounds_check_rejects_overflow_and_out_of_range() {
+        assert_eq!(check_bounds(0, 8), Ok(()));
+        assert_eq!(check_bounds(8, 16), Ok(()));
+        assert_eq!(check_bounds(16, 16), Err(ERANGE));
+        assert_eq!(check_bounds(12, 16), Err(ERANGE));
+        assert_eq!(check_bounds(usize::MAX - 4, usize::MAX), Err(EINVAL));
     }
 
     #[test]

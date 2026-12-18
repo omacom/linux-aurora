@@ -71,6 +71,7 @@ mod mmu {
  pub fn kernel_lower_root(&self)->u64 {self.lower} pub fn kernel_window_root(&self)->u64 {self.shadow}
  pub fn lock_m4_handoff(&self)->super::Result<HandoffGuard>{super::note("ppl-lock");Ok(HandoffGuard)} } }
 macro_rules! dev_info {($($tt:tt)*)=>{()};}
+macro_rules! pr_err { ($($t:tt)*) => { let _ = format_args!($($t)*); }; }
 macro_rules! dev_err {($($tt:tt)*)=>{()};}
 thread_local!{static TRACE:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};}
 fn note(s:impl Into<String>){TRACE.with(|t|t.borrow_mut().push(s.into()));}
@@ -136,10 +137,15 @@ fn root_admission_tests(){
  for i in 0..128{w.ttbs.try_write64(1,i*8).unwrap();assert_eq!(w.admit_new(),Err(EBUSY));w.ttbs.try_write64(0,i*8).unwrap();}
 }
 fn live_root_tests() {
-    for abi in [hw::FwAbi::V25G83, hw::FwAbi::V26B123, hw::FwAbi::V26B123G15S] {
+    for abi in [
+        hw::FwAbi::V25G83,
+        hw::FwAbi::V26B123,
+        hw::FwAbi::V26B123G15S,
+        hw::FwAbi::V26B123G15C,
+    ] {
         let mut w = Window::blank();
         w.abi = abi;
-        let compact = abi == hw::FwAbi::V26B123G15S;
+        let compact = matches!(abi, hw::FwAbi::V26B123G15S | hw::FwAbi::V26B123G15C);
         let g15_table = (w.root.pa + 3 * hw::PAGE) | 0x403;
         let g16_table = (w.root.pa + 4 * hw::PAGE) | 0x00200000000004cb;
         let (table, other) = if compact { (g15_table, g16_table) } else { (g16_table, g15_table) };

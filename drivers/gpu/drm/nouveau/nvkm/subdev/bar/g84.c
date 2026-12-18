@@ -30,10 +30,21 @@ g84_bar_flush(struct nvkm_bar *bar)
 {
 	struct nvkm_device *device = bar->subdev.device;
 	unsigned long flags;
+
+	if (nvkm_device_is_gone(device))
+		return;
+
 	spin_lock_irqsave(&bar->lock, flags);
 	nvkm_wr32(device, 0x070000, 0x00000001);
 	nvkm_msec(device, 2000,
-		if (!(nvkm_rd32(device, 0x070000) & 0x00000002))
+		u32 val = nvkm_rd32(device, 0x070000);
+
+		if (val == 0xffffffff &&
+		    nvkm_rd32(device, 0x000000) == 0xffffffff) {
+			nvkm_device_mark_gone(device);
+			break;
+		}
+		if (!(val & 0x00000002))
 			break;
 	);
 	spin_unlock_irqrestore(&bar->lock, flags);

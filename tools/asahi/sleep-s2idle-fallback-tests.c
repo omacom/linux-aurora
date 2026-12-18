@@ -54,6 +54,7 @@ static inline int notifier_to_errno(int ret)
 
 static unsigned int pm_suspend_global_flags;
 static unsigned int pm_dark_wake_irq;
+static bool pm_dark_reentry;
 static suspend_state_t mem_sleep_current = PM_SUSPEND_MEM;
 
 static const char * const __attribute__((unused)) mem_sleep_labels[] = {

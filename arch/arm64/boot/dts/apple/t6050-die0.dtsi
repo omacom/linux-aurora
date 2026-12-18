@@ -810,8 +810,9 @@
 
 	/*
 	 * AUSS, ADT gate 63 (+0x248), parent FAB5_SOC: the shared parent of die 0's
-	 * router CIO_AUSS domains. Its other users are not described, so Linux never
-	 * turns it off under them.
+	 * router CIO_AUSS domains. The boot loader leaves it power-gated, and every
+	 * enabled consumer holds it through its CIO_AUSS subdomain, so genpd powers
+	 * it on only while a USB4 router is active.
 	 */
 	ps_auss: power-controller@248 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -819,7 +820,6 @@
 		label = "auss";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
-		apple,always-on;
 	};
 
 	/*

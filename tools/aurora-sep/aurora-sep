@@ -163,6 +163,8 @@ def status(live=True):
             served["pnon"] = "LocalPolicy nonce digest"
         if d("xars") is not None:
             served["xars"] = "xART shutdown barrier"
+        if d("hdcp") is not None:
+            served["hdcp"] = "HDCP 2.2 transmitter"
         for ep in ("sse", "hibe", "skdl", "srep"):
             if d(ep) is not None:
                 served[ep] = "checked at boot, nothing sent"
@@ -291,6 +293,20 @@ def status(live=True):
         else:
             r.add(WARN, "xars", xars, "the xART shutdown barrier failed or ended indeterminate "
                   "(the kernel log says why)")
+
+    hdcp = d("hdcp")
+    if hdcp is not None:
+        if hdcp == "ready":
+            r.add(PASS, "hdcp", hdcp, "the HDCP 2.2 transmitter endpoint is offered as the driver "
+                  "knows it; buffers register lazily on display sessions")
+        elif hdcp == "absent":
+            r.add(INFO, "hdcp", hdcp, "this enclave does not offer the HDCP 2.2 endpoint "
+                  "as the driver knows it")
+        elif hdcp == "pending":
+            r.add(INFO, "hdcp", hdcp, "the bring-up has not ended yet")
+        else:
+            r.add(WARN, "hdcp", hdcp, "the HDCP 2.2 endpoint was quarantined after an unanswered "
+                  "exchange (the kernel log says why)")
 
     for ep, what, reason in (
             ("sse", "secure-element sharing",

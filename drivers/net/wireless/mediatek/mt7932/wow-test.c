@@ -201,7 +201,44 @@ static void mt_wow_reason_event_test(struct kunit *test)
 }
 #endif
 
+static void mt_idle_irq_test(struct kunit *test)
+{
+	struct mt7932_s2idle s = {};
+
+	/* Failed preparation never holds. Deep, unarmed and early abort
+	 * retain the suspend hold until resume, even if noirq was skipped.
+	 */
+	KUNIT_EXPECT_FALSE(test, mt7932_idle_irq_change(&s, false));
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, true));
+	KUNIT_EXPECT_FALSE(test, mt7932_idle_irq_change(&s, true));
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, false));
+	KUNIT_EXPECT_FALSE(test, mt7932_idle_irq_change(&s, false));
+
+	/* Armed: suspend, suspend_noirq, resume_noirq, resume. */
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, true));
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, false));
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, true));
+	KUNIT_EXPECT_FALSE(test, mt7932_idle_irq_change(&s, true));
+	KUNIT_EXPECT_TRUE(test, mt7932_idle_irq_change(&s, false));
+	KUNIT_EXPECT_FALSE(test, s.irq_held);
+}
+
+static void mt_idle_report_test(struct kunit *test)
+{
+	struct mt7932_s2idle s = { .match_enabled = true };
+
+	KUNIT_EXPECT_TRUE(test, mt7932_s2idle_latch(&s));
+	KUNIT_EXPECT_TRUE(test, mt7932_s2idle_report(&s));
+	/* A later RTC resume and a late frame cannot reuse the latch. */
+	s.match_enabled = true;
+	KUNIT_EXPECT_FALSE(test, mt7932_s2idle_report(&s));
+	KUNIT_EXPECT_FALSE(test, mt7932_s2idle_latch(&s));
+	KUNIT_EXPECT_FALSE(test, mt7932_s2idle_report(&s));
+}
+
 static struct kunit_case mt_wow_test_cases[] = {
+	KUNIT_CASE(mt_idle_irq_test),
+	KUNIT_CASE(mt_idle_report_test),
 	KUNIT_CASE(mt_wow_detect_test),
 	KUNIT_CASE(mt_wow_ctrl_test),
 	KUNIT_CASE(mt_wow_suspend_mode_test),

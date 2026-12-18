@@ -89,6 +89,14 @@ pub(crate) struct Policy {
     /// Minimum utilization of the completion receive thread while the GPU itself is the
     /// bottleneck (`Feed::gpu_bound`), or None to keep the thread at the RT default.
     gpu_bound_rx_util_min: Option<u32>,
+    /// Maximum inter-command gap (ms) that preserves a client's [`super::power::BusyRuns`]
+    /// streak. Defaults to [`super::power::FIRMWARE_IDLE_OFF_MS`] (2 ms); T6041 tolerates
+    /// short mid-frame ANE/sync pauses (< 10 ms) without dropping GPU effort or idle hold.
+    busy_run_gap_ms: u32,
+    /// Treat host fence waiters (`Effort::waited()`) as GPU-bound for submission effort and
+    /// effective idle hold so frames resuming across short mid-frame ANE/sync pauses do not
+    /// drop to base effort.
+    waited_counts_as_bound: bool,
 }
 
 impl Policy {
@@ -109,6 +117,8 @@ impl Policy {
         // 0.4-0.5 W less; 512 left idle.wake 5% slower after a pause and 0 cost one
         // completion per 250 ms on single-submit heavy compute.
         gpu_bound_rx_util_min: Some(256),
+        busy_run_gap_ms: super::power::FIRMWARE_IDLE_OFF_MS,
+        waited_counts_as_bound: false,
     };
 
     /// The M5 policy (M5 protocol firmware, J714/J716C/J775D/J813).
@@ -125,6 +135,17 @@ impl Policy {
         // at a lowered clock were slow (commit "drm/asahi: g17: M5: Fix M5 GPU completions
         // being handled at a lowered CPU clock").
         gpu_bound_rx_util_min: None,
+        ..Self::DEFAULT
+    };
+
+    /// The T6041 (M4 Max) policy: full refill floor, unclamped RT completion receive thread,
+    /// 10 ms BusyRuns gap tolerance, and host-waiter effort retention so mid-frame ANE/sync
+    /// pauses do not drop GPU effort or idle hold.
+    pub(crate) const T6041: Self = Self {
+        floor_percent: 100,
+        gpu_bound_rx_util_min: None,
+        busy_run_gap_ms: 10,
+        waited_counts_as_bound: true,
         ..Self::DEFAULT
     };
 }
@@ -680,10 +701,10 @@ impl Feed {
     }
 
     /// A command of `client` (its context id) executed from `start` to `end`, in the firmware
-    /// timestamp domain, for the performance effort's busy runs. A gap of the firmware's idle
-    /// power-off delay between the client's commands ends its run.
+    /// timestamp domain, for the performance effort's busy runs. A gap of at least the policy's
+    /// `busy_run_gap_ms` between the client's commands ends its run.
     pub(crate) fn note_work(&self, client: u32, start: u64, end: u64) {
-        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (self.counter_hz / 1000);
+        let idle_ticks = u64::from(self.policy.busy_run_gap_ms) * (self.counter_hz / 1000);
         self.runs.lock().note(client, start, end, idle_ticks);
     }
 
@@ -696,10 +717,16 @@ impl Feed {
             return false;
         }
         let hold_ticks = super::power::IDLE_HOLD_NS * hz / 1_000_000_000;
-        let idle_ticks = u64::from(super::power::FIRMWARE_IDLE_OFF_MS) * (hz / 1000);
+        let idle_ticks = u64::from(self.policy.busy_run_gap_ms) * (hz / 1000);
         // SAFETY: Reads the system counter; plain value in and out.
         let now = unsafe { asahi_g17_firmware_clock(hz) };
         self.runs.lock().bound(now, hold_ticks, idle_ticks)
+    }
+
+    /// Whether this SoC's policy counts host fence waiters as GPU-bound for submission effort
+    /// and effective idle hold.
+    pub(crate) fn waited_counts_as_bound(&self) -> bool {
+        self.policy.waited_counts_as_bound
     }
 
     /// The effort was taken down after the hold: every client's next command begins a new run.

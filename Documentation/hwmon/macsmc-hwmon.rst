@@ -89,7 +89,12 @@ enabled, their hottest reading supplies the ``macsmc_soc_die`` thermal zone.
 A failed or implausible reading fails the zone read rather than reporting a
 partial result. Keys absent from the firmware are skipped.
 With ``apple,discover-temperatures`` the listed keys add no channels: the
-discovered channel of each listed key, labelled with the key, joins the zone.
+discovered channel of each listed key joins the zone.
+
+Discovered temperatures use their SMC key as ``tempX_label`` by default.
+The optional ``apple,temperature-labels`` property can give discovered
+channels physical labels where their locations are known. It does not
+change which channels are exposed or which keys are used for thermal policy.
 
 Each optional ``die-group-*`` child describes a region of the die by its
 ``label`` and an explicit subset of the die keys in ``apple,sensor-keys``.

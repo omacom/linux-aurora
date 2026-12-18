@@ -27,7 +27,17 @@ s64
 nvkm_timer_wait_test(struct nvkm_timer_wait *wait)
 {
 	struct nvkm_subdev *subdev = &wait->tmr->subdev;
-	u64 time = nvkm_timer_read(wait->tmr);
+	struct nvkm_device *device = subdev->device;
+	u64 time;
+
+	if (nvkm_device_is_gone(device))
+		return -ENODEV;
+
+	time = nvkm_timer_read(wait->tmr);
+	if (time == ~0ULL && nvkm_rd32(device, 0x000000) == 0xffffffff) {
+		nvkm_device_mark_gone(device);
+		return -ENODEV;
+	}
 
 	if (wait->reads == 0) {
 		wait->time0 = time;
@@ -116,9 +126,17 @@ nvkm_timer_alarm(struct nvkm_timer *tmr, u32 nsec, struct nvkm_alarm *alarm)
 	spin_lock_irqsave(&tmr->lock, flags);
 	list_del_init(&alarm->head);
 
-	if (nsec) {
+	if (nsec && !nvkm_device_is_gone(tmr->subdev.device)) {
 		/* Insert into pending list, ordered earliest to latest. */
-		alarm->timestamp = nvkm_timer_read(tmr) + nsec;
+		u64 now = nvkm_timer_read(tmr);
+
+		if (now == ~0ULL &&
+		    nvkm_rd32(tmr->subdev.device, 0x000000) == 0xffffffff) {
+			nvkm_device_mark_gone(tmr->subdev.device);
+			spin_unlock_irqrestore(&tmr->lock, flags);
+			return;
+		}
+		alarm->timestamp = now + nsec;
 		list_for_each_entry(list, &tmr->alarms, head) {
 			if (list->timestamp > alarm->timestamp)
 				break;
@@ -135,7 +153,14 @@ nvkm_timer_alarm(struct nvkm_timer *tmr, u32 nsec, struct nvkm_alarm *alarm)
 			 * Worst case scenario is that it'll take roughly
 			 * 4 seconds for the next alarm to trigger.
 			 */
-			WARN_ON(alarm->timestamp <= nvkm_timer_read(tmr));
+			if (!nvkm_device_is_gone(tmr->subdev.device)) {
+				now = nvkm_timer_read(tmr);
+				if (now == ~0ULL &&
+				    nvkm_rd32(tmr->subdev.device, 0x000000) == 0xffffffff)
+					nvkm_device_mark_gone(tmr->subdev.device);
+				else
+					WARN_ON(alarm->timestamp <= now);
+			}
 		}
 	}
 	spin_unlock_irqrestore(&tmr->lock, flags);

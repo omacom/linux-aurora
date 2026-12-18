@@ -13,6 +13,103 @@ use kernel::sync::atomic::Relaxed;
 
 pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
 
+/// System key types allowed by read-only system-key queries (`oskgp`, `oskc2`)
+/// and ref-key attestation (`oska`).
+pub(crate) const SYSKEY_SIK: u32 = 1;
+pub(crate) const ATTEST_KEY_UIK: u32 = 2;
+pub(crate) const SYSKEY_OIK: u32 = 6;
+pub(crate) const ATTEST_KEY_DAK: u32 = 9;
+pub(crate) const SYSKEY_SDAK: u32 = 10;
+/// System key generations allowed for read-only queries: factory (1, SIK only)
+/// and committed (2, UIK/OIK/DAK/SDAK). Proposed (3) is never admitted.
+pub(crate) const SYSKEY_GEN_FACTORY: u32 = 1;
+pub(crate) const ATTEST_GEN_COMMITTED: u32 = 2;
+
+/// Strict read-only `(skt, skg)` allowlist for `oskgp` and `oskc2`.
+/// Never permits generation 3 (proposed) or unknown key types.
+pub(crate) const fn syskey_readonly_allowed(skt: u32, skg: u32) -> bool {
+    matches!(
+        (skt, skg),
+        (SYSKEY_SIK, SYSKEY_GEN_FACTORY)
+            | (ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED)
+            | (SYSKEY_OIK, ATTEST_GEN_COMMITTED)
+            | (ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED)
+            | (SYSKEY_SDAK, ATTEST_GEN_COMMITTED)
+    )
+}
+
+/// Builds the canonical key-sorted DER `SET OF SEQUENCE` for read-only SKS
+/// system-key public-key lookup (`o = "oskgp"`).
+pub(crate) fn build_syskey_pub_der(skt: u32, skg: u32) -> Result<KVec<u8>> {
+    use crate::der::RefKeyValue as RV;
+
+    if !syskey_readonly_allowed(skt, skg) {
+        return Err(EINVAL);
+    }
+    crate::der::encode_refkey_set(&[
+        (b"o".as_slice(), RV::Utf8(b"oskgp")),
+        (b"skg".as_slice(), RV::Integer(skg)),
+        (b"skt".as_slice(), RV::Integer(skt)),
+    ])
+}
+
+/// Builds the canonical key-sorted DER `SET OF SEQUENCE` for read-only SKS
+/// system-key certification (`o = "oskc2"`) with an optional bounded `salt`.
+pub(crate) fn build_syskey_cert_der(skt: u32, skg: u32, salt: &[u8]) -> Result<KVec<u8>> {
+    use crate::der::RefKeyValue as RV;
+
+    if !syskey_readonly_allowed(skt, skg) || salt.len() > crate::key::ATTEST_SALT_MAX {
+        return Err(EINVAL);
+    }
+    let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+    items.push((b"o", RV::Utf8(b"oskc2")), GFP_KERNEL)?;
+    items.push((b"skt", RV::Integer(skt)), GFP_KERNEL)?;
+    items.push((b"skg", RV::Integer(skg)), GFP_KERNEL)?;
+    if !salt.is_empty() {
+        items.push((b"salt", RV::Octets(salt)), GFP_KERNEL)?;
+    }
+    crate::der::encode_refkey_set(&items)
+}
+
+/// Builds the canonical key-sorted DER `SET OF SEQUENCE` for read-only SKS
+/// system-key attestation (`o = "oska"`) of a validated ref-key record.
+///
+/// Mutating SKS operations (`osko`, key creation, keybag updates) have no
+/// representation here; only committed UIK (`skt = 2, skg = 2`) and DAK
+/// (`skt = 9, skg = 2`) are admitted.
+pub(crate) fn build_refkey_attest_der(
+    skt: u32,
+    skg: u32,
+    refkey_blob: &[u8],
+    salt: &[u8],
+    data: &[u8],
+) -> Result<KVec<u8>> {
+    use crate::der::RefKeyValue as RV;
+
+    if !matches!(skt, ATTEST_KEY_UIK | ATTEST_KEY_DAK) || skg != ATTEST_GEN_COMMITTED {
+        return Err(EINVAL);
+    }
+    if refkey_blob.is_empty()
+        || salt.len() > crate::key::ATTEST_SALT_MAX
+        || data.len() > crate::key::ATTEST_DATA_MAX
+    {
+        return Err(EINVAL);
+    }
+
+    let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
+    items.push((b"o", RV::Utf8(b"oska")), GFP_KERNEL)?;
+    items.push((b"skt", RV::Integer(skt)), GFP_KERNEL)?;
+    items.push((b"skg", RV::Integer(skg)), GFP_KERNEL)?;
+    items.push((b"rk", RV::Der(refkey_blob)), GFP_KERNEL)?;
+    if !salt.is_empty() {
+        items.push((b"salt", RV::Octets(salt)), GFP_KERNEL)?;
+    }
+    if !data.is_empty() {
+        items.push((b"d", RV::Octets(data)), GFP_KERNEL)?;
+    }
+    crate::der::encode_refkey_set(&items)
+}
+
 fn refkey_target(key_store: profile::KeyStore, keybag: i32) -> Result<(i32, u32)> {
     match key_store {
         // Explicit user designations retain their own bag on the 13.5 protocol.
@@ -634,6 +731,98 @@ impl SepData {
         self.with_identity_bag(|handle, _secret| self.sks_refkey_sign(handle, blob, digest, acm))
     }
 
+    /// Executes a strictly read-only SKS `PERFORM_OP` DER query (`oska`,
+    /// `oskgp`, or `oskc2`) under the identity bag and returns its raw reply
+    /// blob. Never creates keys, bumps generations, or mutates xART/keybags.
+    fn sks_readonly_blob_op(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        op_name: &str,
+        skt: u32,
+        skg: u32,
+        der: &[u8],
+    ) -> Result<KVec<u8>> {
+        let Some(out) = self.sks_send(self.sks_req_refkey(handle.value(), der)) else {
+            self.last_key_status.store(i32::MIN as u32, Relaxed);
+            return Err(EIO);
+        };
+        self.last_key_status.store(i32::from(out.reply.status) as u32, Relaxed);
+        if out.reply.status != 0 {
+            dev_info_refusal!(
+                self.dev,
+                "sks: {} (skt {}, skg {}) refused by the enclave (status {})\n",
+                op_name,
+                skt,
+                skg,
+                out.reply.status
+            );
+            return Err(EKEYREJECTED);
+        }
+        let body = self
+            .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
+            .ok_or(EIO)?;
+        let mut f = proto::FieldCursor::new(body);
+        let Some(op_status) = f.i32() else {
+            return Err(EIO);
+        };
+        if op_status != 0 {
+            self.last_key_status.store(op_status as u32, Relaxed);
+            dev_info_refusal!(
+                self.dev,
+                "sks: {} (skt {}, skg {}) operation failed (status {})\n",
+                op_name,
+                skt,
+                skg,
+                op_status
+            );
+            return Err(EKEYREJECTED);
+        }
+        let Some(reply_blob) = f.blob() else {
+            return Err(EIO);
+        };
+        if reply_blob.is_empty() {
+            return Err(EIO);
+        }
+        let mut owned: KVec<u8> = KVec::new();
+        owned.extend_from_slice(reply_blob, GFP_KERNEL)?;
+        Ok(owned)
+    }
+
+    /// `/dev/sep-key` attest: strictly read-only system-key (`oska`)
+    /// attestation of a validated identity-bag ref-key record.
+    pub(crate) fn user_key_attest(
+        &self,
+        blob: &[u8],
+        skt: u32,
+        skg: u32,
+        salt: &[u8],
+        data: &[u8],
+    ) -> Result<KVec<u8>> {
+        Self::refkey_pub(blob).ok_or(EINVAL)?;
+        let der = build_refkey_attest_der(skt, skg, blob, salt, data)?;
+        self.with_identity_bag(|handle, _secret| {
+            self.sks_readonly_blob_op(handle, "ref-key attest", skt, skg, &der)
+        })
+    }
+
+    /// `/dev/sep-key` syskey public key: strictly read-only `oskgp` query for
+    /// an allowlisted committed/factory system key.
+    pub(crate) fn user_syskey_pub(&self, skt: u32, skg: u32) -> Result<KVec<u8>> {
+        let der = build_syskey_pub_der(skt, skg)?;
+        self.with_identity_bag(|handle, _secret| {
+            self.sks_readonly_blob_op(handle, "syskey pub", skt, skg, &der)
+        })
+    }
+
+    /// `/dev/sep-key` syskey certification: strictly read-only `oskc2` query
+    /// for an allowlisted committed/factory system key.
+    pub(crate) fn user_syskey_cert(&self, skt: u32, skg: u32, salt: &[u8]) -> Result<KVec<u8>> {
+        let der = build_syskey_cert_der(skt, skg, salt)?;
+        self.with_identity_bag(|handle, _secret| {
+            self.sks_readonly_blob_op(handle, "syskey cert", skt, skg, &der)
+        })
+    }
+
     /// Volume-key sealing: a ref-key without an access-control list under
     /// the designated user bag `user` (outer handle `-uid`), protection
     /// class 9, so the enclave uses it only while that bag is unlocked. The
@@ -912,5 +1101,121 @@ mod tests {
             crate::diag::clear_trusted_refusal_for_test(&state)
         }));
         assert_eq!(state.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn attest_der_enforces_readonly_allowlist_and_canonical_order() {
+        let rk = [0x31u8, 0x02, 0x05, 0x00];
+        let salt = [0xaa; 32];
+        let data = [0x55; 16];
+
+        // Allowed: committed UIK (2, 2) and committed DAK (9, 2).
+        let uik_der = build_refkey_attest_der(ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED, &rk, &salt, &[])
+            .unwrap();
+        assert_eq!(uik_der[0], 0x31);
+        assert!(uik_der.windows(4).any(|w| w == b"oska"));
+        assert!(!uik_der.windows(4).any(|w| w == b"osko"));
+        assert!(uik_der.windows(4).any(|w| w == b"salt"));
+
+        let dak_der = build_refkey_attest_der(ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED, &rk, &salt, &data)
+            .unwrap();
+        // Canonical sort places "d" before "o", "rk", "salt", "skg", "skt".
+        let pos_o = dak_der.windows(3).position(|w| w == b"\x0c\x01o").unwrap();
+        let pos_d = dak_der.windows(3).position(|w| w == b"\x0c\x01d").unwrap();
+        let pos_rk = dak_der.windows(4).position(|w| w == b"\x0c\x02rk").unwrap();
+        let pos_salt = dak_der.windows(6).position(|w| w == b"\x0c\x04salt").unwrap();
+        let pos_skg = dak_der.windows(5).position(|w| w == b"\x0c\x03skg").unwrap();
+        let pos_skt = dak_der.windows(5).position(|w| w == b"\x0c\x03skt").unwrap();
+        assert!(pos_d < pos_o && pos_o < pos_rk && pos_rk < pos_salt && pos_salt < pos_skg && pos_skg < pos_skt);
+
+        // Disallowed system key types (SIK=1, OIK=6, SDAK=10, 0, arbitrary).
+        for bad_skt in [0u32, 1, 3, 6, 10, 255] {
+            assert_eq!(
+                build_refkey_attest_der(bad_skt, ATTEST_GEN_COMMITTED, &rk, &[], &[]).err(),
+                Some(EINVAL)
+            );
+        }
+        // Disallowed generations (none=1, proposed=3, 0, arbitrary).
+        for bad_skg in [0u32, 1, 3, 4, 255] {
+            assert_eq!(
+                build_refkey_attest_der(ATTEST_KEY_UIK, bad_skg, &rk, &[], &[]).err(),
+                Some(EINVAL)
+            );
+        }
+        // Empty refkey and oversized salt/data refused.
+        assert_eq!(build_refkey_attest_der(ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED, &[], &[], &[]).err(), Some(EINVAL));
+        assert_eq!(
+            build_refkey_attest_der(ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED, &rk, &[0; crate::key::ATTEST_SALT_MAX + 1], &[]).err(),
+            Some(EINVAL)
+        );
+        assert_eq!(
+            build_refkey_attest_der(ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED, &rk, &[], &[0; crate::key::ATTEST_DATA_MAX + 1]).err(),
+            Some(EINVAL)
+        );
+    }
+
+    #[test]
+    fn syskey_pub_and_cert_der_enforce_readonly_allowlist_and_canonical_order() {
+        let salt = [0x42u8; 32];
+
+        for &(skt, skg) in &[
+            (SYSKEY_SIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_UIK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_OIK, ATTEST_GEN_COMMITTED),
+            (ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_SDAK, ATTEST_GEN_COMMITTED),
+        ] {
+            let pub_der = build_syskey_pub_der(skt, skg).unwrap();
+            assert_eq!(pub_der[0], 0x31);
+            assert_eq!(pub_der.len(), 34);
+            let pos_o = pub_der.windows(3).position(|w| w == b"\x0c\x01o").unwrap();
+            let pos_skg = pub_der.windows(5).position(|w| w == b"\x0c\x03skg").unwrap();
+            let pos_skt = pub_der.windows(5).position(|w| w == b"\x0c\x03skt").unwrap();
+            assert!(pos_o < pos_skg && pos_skg < pos_skt);
+            assert!(pub_der.windows(5).any(|w| w == b"oskgp"));
+            assert!(!pub_der.windows(4).any(|w| w == b"osko"));
+
+            let cert_nosalt = build_syskey_cert_der(skt, skg, &[]).unwrap();
+            assert_eq!(cert_nosalt[0], 0x31);
+            assert_eq!(cert_nosalt.len(), 34);
+            assert!(cert_nosalt.windows(5).any(|w| w == b"oskc2"));
+
+            let cert_salt = build_syskey_cert_der(skt, skg, &salt).unwrap();
+            assert_eq!(cert_salt[0], 0x31);
+            assert_eq!(cert_salt.len(), 76);
+            let c_o = cert_salt.windows(3).position(|w| w == b"\x0c\x01o").unwrap();
+            let c_salt = cert_salt.windows(6).position(|w| w == b"\x0c\x04salt").unwrap();
+            let c_skg = cert_salt.windows(5).position(|w| w == b"\x0c\x03skg").unwrap();
+            let c_skt = cert_salt.windows(5).position(|w| w == b"\x0c\x03skt").unwrap();
+            assert!(c_o < c_salt && c_salt < c_skg && c_skg < c_skt);
+        }
+
+        // Mismatched generations and proposed generation (3) are always refused.
+        for &(bad_skt, bad_skg) in &[
+            (0u32, 2u32),
+            (SYSKEY_SIK, ATTEST_GEN_COMMITTED),
+            (SYSKEY_SIK, 3),
+            (ATTEST_KEY_UIK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_UIK, 3),
+            (SYSKEY_OIK, 3),
+            (ATTEST_KEY_DAK, SYSKEY_GEN_FACTORY),
+            (ATTEST_KEY_DAK, 3),
+            (SYSKEY_SDAK, 3),
+            (11, 2),
+        ] {
+            assert_eq!(build_syskey_pub_der(bad_skt, bad_skg).err(), Some(EINVAL));
+            assert_eq!(build_syskey_cert_der(bad_skt, bad_skg, &[]).err(), Some(EINVAL));
+        }
+
+        // Oversized salt refused.
+        assert_eq!(
+            build_syskey_cert_der(
+                ATTEST_KEY_UIK,
+                ATTEST_GEN_COMMITTED,
+                &[0u8; crate::key::ATTEST_SALT_MAX + 1],
+            )
+            .err(),
+            Some(EINVAL)
+        );
     }
 }

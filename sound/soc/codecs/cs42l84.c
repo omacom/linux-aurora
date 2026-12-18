@@ -2233,6 +2233,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	if (ret < 0)
 		goto err_shutdown;
 
+	device_enable_async_suspend(&i2c_client->dev);
 	return 0;
 
 err_shutdown:

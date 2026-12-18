@@ -120,7 +120,7 @@ struct apple_atcphy {
     const struct atcphy_hw *hw;
     struct device *dev;
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
-    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
+    bool ss_tunables, mode_dirty, pipe_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
     bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
@@ -254,6 +254,7 @@ static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
+static inline bool atcphy_t8152_resume_fw(struct apple_atcphy *a) { (void)a; return false; }
 static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
@@ -271,7 +272,7 @@ static void apple_tunable_apply(void *regs, struct apple_tunable *t)
              "atcphy_cfg", "atcphy_usb2_power_off", "atcphy_power_off", "atcphy_usb2_power_on",
              "atcphy_t8132_cold", "atcphy_t8132_common_start", "atcphy_t8132_phy_stop",
              "atcphy_t8132_full_stop",
-             "atcphy_configure_t8132", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
+             "atcphy_configure_t8132", "atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
              "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132",
              "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_resume",
              "atcphy_pd_hold_release", "atcphy_pd_hold_reclaim"]
@@ -1068,7 +1069,7 @@ int main(void)
         for name in ["atcphy_generation", "atcphy_mode", "atcphy_pipehandler_state", "atcphy_t8132_bank"]:
             mode4_program += enum(source,name)
         mode4_names = [name for name in names if name not in
-                       {"atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
+                       {"atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
                         "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132"}]
         mode4_program += declarations + "\n".join(function(source,name) for name in mode4_names)
         mode4_program += function(source,"atcphy_usb3_exit") + mode4_tests

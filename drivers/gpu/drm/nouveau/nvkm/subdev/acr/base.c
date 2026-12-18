@@ -375,15 +375,23 @@ nvkm_acr_oneinit(struct nvkm_subdev *subdev)
 
 	/* Write WPR to ucode blob. */
 	nvkm_kmap(acr->wpr);
-	if (acr->wpr_fw && !acr->wpr_comp)
+	if (acr->wpr_fw && !acr->wpr_comp) {
 		nvkm_wobj(acr->wpr, 0, acr->wpr_fw->data, acr->wpr_fw->size);
+	} else {
+		ret = acr->func->wpr_build(acr, rtos);
+		if (ret) {
+			nvkm_done(acr->wpr);
+			return ret;
+		}
+	}
 
-	if (!acr->wpr_fw || acr->wpr_comp)
-		acr->func->wpr_build(acr, rtos);
-	acr->func->wpr_patch(acr, (s64)acr->wpr_start - acr->wpr_prev);
+	ret = acr->func->wpr_patch(acr, (s64)acr->wpr_start - acr->wpr_prev);
+	if (ret) {
+		nvkm_done(acr->wpr);
+		return ret;
+	}
 
 	if (acr->wpr_fw && acr->wpr_comp) {
-		nvkm_kmap(acr->wpr);
 		for (i = 0; i < acr->wpr_fw->size; i += 4) {
 			u32 us = nvkm_ro32(acr->wpr, i);
 			u32 fw = ((u32 *)acr->wpr_fw->data)[i/4];

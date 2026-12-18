@@ -153,6 +153,31 @@ static struct apple_radio_function *apple_radio_endpoint(struct device *dev)
 	return NULL;
 }
 
+/*
+ * True when @dev sits below a PCIe host bridge that owns the managed radio
+ * sleep contract (DT apple,managed-sids). Unlike apple_radio_sleep_owned(),
+ * this is stable at endpoint probe time outside any active sleep transaction.
+ */
+bool apple_radio_sleep_managed(struct device *dev)
+{
+	struct pci_bus *bus;
+	struct device *host;
+
+	if (!dev || !dev_is_pci(dev))
+		return false;
+	bus = to_pci_dev(dev)->bus;
+	if (!bus)
+		return false;
+	while (bus->parent)
+		bus = bus->parent;
+	if (!bus->bridge)
+		return false;
+	host = bus->bridge->parent;
+	return host && host->of_node &&
+	       of_property_present(host->of_node, "apple,managed-sids");
+}
+EXPORT_SYMBOL_GPL(apple_radio_sleep_managed);
+
 bool apple_radio_sleep_owned(struct device *dev)
 {
 	return apple_radio_endpoint(dev) != NULL;

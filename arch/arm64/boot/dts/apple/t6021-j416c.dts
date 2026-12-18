@@ -82,4 +82,15 @@
 	};
 };
 
+/*
+ * With the PMP managing DCS and fabric, CPU-only load stays at the idle
+ * memory state; the CPU clients' floor raises it while the CPUs are busy:
+ * request class 0x21 (fabric) at 3 and class 0x25 (DCS) at 3, the top of
+ * this SoC's four fabric and four DCS states.
+ */
+&pmp_report {
+	apple,pmp-tables = <&pmp>;
+	apple,cpu-memory-floor = <0x21 3 0x25 3>;
+};
+
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"

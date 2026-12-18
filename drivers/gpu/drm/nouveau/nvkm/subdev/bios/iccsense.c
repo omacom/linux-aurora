@@ -103,8 +103,14 @@ nvbios_iccsense_parse(struct nvkm_bios *bios, struct nvbios_iccsense *iccsense)
 			break;
 		}
 
-		if (nvbios_extdev_parse(bios, rail->extdev_id, &extdev))
-			continue;
+		if (nvbios_extdev_parse(bios, rail->extdev_id, &extdev)) {
+			if (rail->mode != 1)
+				continue;
+			kfree(iccsense->rail);
+			iccsense->rail = NULL;
+			iccsense->nr_entry = 0;
+			return -EINVAL;
+		}
 
 		switch (extdev.type) {
 		case NVBIOS_EXTDEV_INA209:

@@ -133,7 +133,7 @@ mod t8152;
 pub(crate) use bind::PreparedUserBindBatch;
 pub(crate) use lifetime::{RenderPoolMappings, VmJobGuard};
 #[cfg(CONFIG_DRM_ASAHI_G18)]
-pub(crate) use t8152::G18ExecutionContext;
+pub(crate) use t8152::{validate_t8152_reserved_region, G18ExecutionContext};
 /// The module-1134 name of the job guard G18 holds while a job uses a VM.
 #[cfg(CONFIG_DRM_ASAHI_G18)]
 pub(crate) type T8140VmJobGuard = VmJobGuard;
@@ -388,6 +388,9 @@ const KERNEL_WINDOW_TABLE: usize = 1;
 pub(crate) struct ReservedCopy {
     ttbs: KVVec<u8>,
     tables: KVec<KVVec<u8>>,
+    /// Saved linear-mapped `pagetables` root page for `UatFirmware::Handoff` (G13/G14),
+    /// where `self.inner.reserved` is `None`.
+    kernel_root: Option<KVVec<u8>>,
 }
 
 /// Entries of one reserved table after a cold boot, compared with the copy.
@@ -1969,33 +1972,6 @@ impl TimestampVmap {
     }
 }
 
-/// Prepared CPU timestamp access with its own vmap; destruction happens after completion
-/// signalling.
-#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-pub(crate) struct TimestampMapping {
-    mapping: TimestampVmap,
-    offset: usize,
-}
-
-#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-impl TimestampMapping {
-    /// Prepare one bounded CPU timestamp destination on retained GEM backing.
-    pub(crate) fn new(gem: &gem::Object, offset: usize) -> Result<Self> {
-        use kernel::drm::gem::BaseObject;
-        if offset.checked_add(size_of::<u64>()).ok_or(EOVERFLOW)? > gem.size() {
-            return Err(ERANGE);
-        }
-        Ok(Self {
-            mapping: TimestampVmap::new(gem)?,
-            offset,
-        })
-    }
-
-    pub(crate) fn write(&self, value: u64) {
-        self.mapping.write(self.offset, value);
-    }
-}
-
 /// An object mapping into a [`Vm`], which reserves the address range from use by other mappings.
 pub(crate) struct KernelMapping(ManuallyDrop<mm::Node<(), KernelMappingInner>>);
 
@@ -2039,16 +2015,6 @@ impl KernelMapping {
         }
         let address = self.iova().checked_add(offset as u64).ok_or(EOVERFLOW)?;
         self.0.owner.lock_inner().page_table.translate_iova(address)
-    }
-
-    /// Writes a userspace timestamp through the retained GEM mapping. Aligned results
-    /// use a complete atomic store; byte stores support unaligned destinations without
-    /// creating mutable aliases. An unaligned complete timestamp is not atomic.
-    /// Retain CPU access before this destination's completion fence is published.
-    #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-    pub(crate) fn timestamp_mapping(&self, offset: usize) -> Result<TimestampMapping> {
-        let gem = self.0._gem.as_ref().ok_or(EINVAL)?;
-        TimestampMapping::new(gem, self.timestamp_offset(offset)?)
     }
 
     /// The GEM object offset of the timestamp at `offset` in this mapping, whose complete
@@ -3436,7 +3402,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3546,7 +3512,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3628,7 +3594,7 @@ impl Vm {
         &self,
         maps: &[(u64, usize, &gem::Object, Prot)],
     ) -> Result<KVec<KernelMapping>> {
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         let mut leases = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         let mut bos = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         {
@@ -5000,9 +4966,15 @@ impl Uat {
                 tables.push(KVVec::from_elem(0u8, map.size(), GFP_KERNEL)?, GFP_KERNEL)?;
             }
         }
+        let kernel_root = if self.inner.reserved.is_none() {
+            Some(KVVec::from_elem(0u8, UAT_PGSZ, GFP_KERNEL)?)
+        } else {
+            None
+        };
         Ok(ReservedCopy {
             ttbs: KVVec::from_elem(0u8, SLOTS_SIZE, GFP_KERNEL)?,
             tables,
+            kernel_root,
         })
     }
 
@@ -5024,6 +4996,28 @@ impl Uat {
                 unsafe { core::ptr::copy_nonoverlapping(map.ptr(), buf.as_mut_ptr(), size) };
             }
         }
+        if let Some(buf) = copy.kernel_root.as_mut() {
+            let count = UAT_PGSZ / size_of::<u64>();
+            // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
+            // page in linear-mapped RAM when `self.inner.reserved` is `None`.
+            let res = unsafe {
+                pgtable::with_root_entries(None, self.kernel_vm.ttb(), count, |entries| {
+                    pgtable::clean_invalidate_poc(entries.as_ptr().cast::<u8>(), UAT_PGSZ);
+                    pgtable::poc_barrier();
+                    for (index, entry) in entries.iter().enumerate() {
+                        let val = entry.load(Ordering::Relaxed);
+                        // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
+                        buf.as_mut_ptr()
+                            .cast::<u64>()
+                            .add(index)
+                            .write_unaligned(val);
+                    }
+                })
+            };
+            if res.is_err() {
+                copy.kernel_root = None;
+            }
+        }
     }
 
     /// The firmware boots afresh and keeps none of the clients' address spaces: every VM
@@ -5031,6 +5025,11 @@ impl Uat {
     pub(crate) fn outlive_client_vms(&self) {
         self.inner.client_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.firmware_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current firmware boot epoch for client contexts.
+    pub(crate) fn firmware_epoch(&self) -> u32 {
+        self.inner.firmware_epoch.load(Ordering::Acquire)
     }
 
     /// The firmware boots afresh and keeps the clients' address spaces: their VMs stay, but
@@ -5042,9 +5041,14 @@ impl Uat {
 
     /// Before a cold boot on a restored image: the handoff starts afresh, the context table and
     /// the kernel window's table go back as the image left them, and contexts 0 and 1 name the
-    /// kernel roots again, as [`Uat::new`] leaves them for a boot. The roots stay as this boot
-    /// handed them over: the firmware builds them while booting.
+    /// kernel roots again, as [`Uat::new`] leaves them for a boot. On `UatFirmware::Handoff`
+    /// backends without `reserved` regions, kernel-VA top-level entries
+    /// (`IOVA_KERN_TOP_LEVEL_INDEX..`) are restored into the kernel root before unlocking the
+    /// handoff, while firmware-owned lower entries stay as this boot handed them over.
     pub(crate) fn restore_reserved(&self, copy: &ReservedCopy) -> Result {
+        if self.inner.reserved.is_none() && copy.kernel_root.is_none() {
+            return Err(EINVAL);
+        }
         let ttb0 = self.kernel_lower_vm.ttb();
         let ttb1 = self.kernel_vm.ttb();
         let inner = self.inner.lock();
@@ -5082,8 +5086,33 @@ impl Uat {
             pgtable::clean_poc(ttbs.as_ptr().cast::<u8>(), SLOTS_SIZE);
             pgtable::poc_barrier();
         }
+        let root_res = if let Some(buf) = copy.kernel_root.as_ref() {
+            let count = UAT_PGSZ / size_of::<u64>();
+            let first = IOVA_KERN_TOP_LEVEL_INDEX as usize;
+            // SAFETY: `self.kernel_vm.ttb()` is the bootloader-reserved `pagetables` root
+            // page in linear-mapped RAM (`self.inner.reserved` is `None`). Restored under
+            // `handoff_lock()` before unlocking so firmware sees the kernel-VA L1 entries
+            // `[first..]` already in place alongside its own lower entries `[..first]`.
+            unsafe {
+                pgtable::with_root_entries(None, self.kernel_vm.ttb(), count, |entries| {
+                    for (offset, entry) in entries.iter().enumerate().skip(first) {
+                        // SAFETY: `buf` is `UAT_PGSZ` bytes (`count` u64 entries).
+                        let val = buf.as_ptr().cast::<u64>().add(offset).read_unaligned();
+                        entry.store(val, Ordering::Relaxed);
+                    }
+                    pgtable::clean_poc(
+                        entries[first..].as_ptr().cast::<u8>(),
+                        (count - first) * size_of::<u64>(),
+                    );
+                    pgtable::poc_barrier();
+                })
+            }
+        } else {
+            Ok(())
+        };
         inner.handoff_unlock();
         core::mem::drop(inner);
+        root_res?;
         if let Some(reserved) = self.inner.reserved.as_deref() {
             if let (Some(map), Some(buf)) =
                 (reserved.regions().nth(KERNEL_WINDOW_TABLE), copy.tables.get(KERNEL_WINDOW_TABLE))
@@ -5232,7 +5261,7 @@ impl Uat {
         // and the region is at least large enough per the size specified above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
-        dev_info!(dev.as_ref(), "MMU: Initializing kernel page table\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing kernel page table\n");
         let shared_quirks = quirks;
 
         Arc::pin_init(
@@ -5291,7 +5320,7 @@ impl Uat {
         firmware: UatFirmware,
         quirks: UatQuirks,
     ) -> Result<Self> {
-        dev_info!(dev.as_ref(), "MMU: Initializing...\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing...\n");
 
         mem::set_page_tlbi(quirks.page_tlbi);
         let of_node = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
@@ -5335,7 +5364,7 @@ impl Uat {
             return Err(ENOMEM);
         }
 
-        dev_info!(dev.as_ref(), "MMU: Creating kernel page tables\n");
+        dev_dbg!(dev.as_ref(), "MMU: Creating kernel page tables\n");
         let kernel_lower_vm = Vm::new(
             dev.clone(),
             inner.clone(),
@@ -5353,7 +5382,7 @@ impl Uat {
             0,
         )?;
 
-        dev_info!(dev.as_ref(), "MMU: Kernel page tables created\n");
+        dev_dbg!(dev.as_ref(), "MMU: Kernel page tables created\n");
 
         let ttb0 = kernel_lower_vm.ttb();
 
@@ -5389,7 +5418,7 @@ impl Uat {
             pgtable::poc_barrier();
         }
 
-        dev_info!(dev.as_ref(), "MMU: Initializing TTBs\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing TTBs\n");
 
         inner.handoff_lock();
 
@@ -5421,7 +5450,7 @@ impl Uat {
 
         core::mem::drop(inner);
 
-        dev_info!(dev.as_ref(), "MMU: initialized\n");
+        dev_dbg!(dev.as_ref(), "MMU: initialized\n");
 
         Ok(uat)
     }
@@ -5441,6 +5470,11 @@ impl Vm {
     /// address spaces from before it, so nothing of this VM runs any more.
     pub(crate) fn outlived_firmware(&self) -> bool {
         self.uat_inner.client_epoch.load(Ordering::Acquire) != self.firmware_epoch
+    }
+
+    /// Current firmware boot epoch on the owning UAT for client contexts.
+    pub(crate) fn current_firmware_epoch(&self) -> u32 {
+        self.uat_inner.firmware_epoch.load(Ordering::Acquire)
     }
 
     /// Diagnostic reservation occupancy (including guards), not a placement promise.

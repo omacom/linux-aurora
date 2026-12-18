@@ -79,6 +79,10 @@ def build_source(mutation: str | None) -> str:
         old = "inverted ? cur_duty - 1 : cur_duty + 1"
         assert old in gp100_code
         gp100_code = gp100_code.replace(old, "inverted ? cur_duty + 1 : cur_duty - 1", 1)
+    elif mutation == "ignore-divider-rejection":
+        old = "rb == 0xffffffff || (rb & GP100_FAN_PWM_MASK) != divs"
+        assert old in gp100_code
+        gp100_code = gp100_code.replace(old, "rb == 0xffffffff", 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -149,6 +153,9 @@ struct mock_mmio {
 	u32 reg_pwm_act_div;
 	u32 reg_pwm_act_duty;
 	bool pwm_write_locked;
+	bool div_locked;
+	bool lose_div_after_write;
+	int div_writes;
 	int pwm_writes;
 	u32 first_duty;
 };
@@ -271,7 +278,10 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	switch (addr) {
 	case 0x020460: return dev->mmio.reg_tsensor;
 	case 0x10a100: return dev->mmio.reg_cpuctl;
-	case 0x10eb10: return dev->mmio.reg_pwm_div;
+	case 0x10eb10:
+		if (dev->mmio.lose_div_after_write && dev->mmio.div_writes)
+			return 0xffffffff;
+		return dev->mmio.reg_pwm_div;
 	case 0x10eb14: return dev->mmio.reg_pwm_duty;
 	case 0x10eb20: return dev->mmio.reg_pwm_act_div;
 	case 0x10eb24: return dev->mmio.reg_pwm_act_duty;
@@ -282,7 +292,8 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 {
 	if (addr == 0x10eb10) {
-		if (!dev->mmio.pwm_write_locked) {
+		dev->mmio.div_writes++;
+		if (!dev->mmio.pwm_write_locked && !dev->mmio.div_locked) {
 			dev->mmio.reg_pwm_div = val;
 			dev->mmio.reg_pwm_act_div = val & 0x1fff;
 		}
@@ -294,12 +305,6 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 			dev->mmio.reg_pwm_act_duty = val & 0x1fff;
 		}
 	}
-}
-
-static void nvkm_mask(struct nvkm_device *dev, u32 addr, u32 mask, u32 val)
-{
-	u32 cur = nvkm_rd32(dev, addr);
-	nvkm_wr32(dev, addr, (cur & ~mask) | (val & mask));
 }
 
 /* ==== EXACT KERNEL CODE UNDER TEST ==== */
@@ -478,7 +483,7 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(dev.mmio.pwm_writes == 0);
 	assert(!fan.bios.policy.valid); /* PREOS retains its own curve. */
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
-	assert(dev.mmio.pwm_writes == 0);
+	assert(!dev.mmio.div_writes && !dev.mmio.pwm_writes);
 
 	/* A missing policy cannot be replaced with a made-up host curve. */
 	for (int ls = 0; ls < 2; ls++) {
@@ -569,11 +574,59 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_temp_get(&gt.base) == -ENODEV);
 }
 
+static void test_pwm_divider(void)
+{
+	struct gp100_therm gt;
+	struct nvkm_device dev;
+	struct nvkm_gpio gpio;
+	struct nvkm_fan fan;
+	int writes;
+
+	/* A writable duty register alone cannot establish the requested ratio. */
+	init_mock_therm(&gt, &dev, &gpio, &fan, BIT(4), false);
+	assert(!gp100_therm_fan_hw_controlled(&gt.base));
+	writes = dev.mmio.pwm_writes;
+	dev.mmio.div_locked = true;
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1500, 900) == -EACCES);
+	assert(dev.mmio.div_writes == 1 && dev.mmio.pwm_writes == writes);
+	assert(gp100_therm_fan_degraded(&gt.base));
+	assert(gp100_therm_fan_hw_controlled(&gt.base));
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 400) == -EACCES);
+	assert(dev.mmio.pwm_writes == writes);
+
+	/* Preserve the high bits and reuse an already programmed divider. */
+	init_mock_therm(&gt, &dev, &gpio, &fan, BIT(4), false);
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1500, 900) == 0);
+	assert(dev.mmio.reg_pwm_div == 0x190005dc && dev.mmio.reg_pwm_duty == 900);
+	assert(gp100_fan_pwm_set(&gt.base, 16, 1500, 750) == 0);
+	assert(dev.mmio.div_writes == 1 && dev.mmio.reg_pwm_duty == 750);
+	assert(!gp100_therm_fan_degraded(&gt.base));
+
+	/* All ones must not look like a matching maximum divider. */
+	writes = dev.mmio.pwm_writes;
+	dev.mmio.reg_pwm_div = 0xffffffff;
+	assert(gp100_fan_pwm_set(&gt.base, 16, GP100_FAN_PWM_MASK, 750) == -EACCES);
+	assert(dev.mmio.div_writes == 1 && dev.mmio.pwm_writes == writes);
+	assert(gp100_therm_fan_degraded(&gt.base));
+
+	/* Losing readback after the write must fail under host PMU LS too. */
+	g_pmu_ls_ready = true;
+	init_mock_therm(&gt, &dev, &gpio, &fan, 0x20, false);
+	assert(!gp100_therm_fan_hw_controlled(&gt.base));
+	writes = dev.mmio.pwm_writes;
+	dev.mmio.lose_div_after_write = true;
+	assert(gp100_fan_pwm_set(&gt.base, 16, GP100_FAN_PWM_MASK, 750) == -EACCES);
+	assert(dev.mmio.div_writes == 1 && dev.mmio.pwm_writes == writes);
+	assert(gp100_therm_fan_degraded(&gt.base));
+	g_pmu_ls_ready = false;
+}
+
 int main(void)
 {
 	test_vbios_fan_and_policy_parse();
 	test_dual_slope_curve_hysteresis_and_failsafe();
 	test_ownership_probe_and_safe_fallback();
+	test_pwm_divider();
 	printf("nouveau-gp10x-fan-tests: ALL PASSED\n");
 	return 0;
 }

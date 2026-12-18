@@ -637,12 +637,7 @@ impl Session {
     pub(crate) fn set_generation(&self, value: u32) -> Result {
         // On G15S this word belongs to submit channel 0. The device-control
         // producer is supplied by its separate InitData pointer.
-        if self
-            .adt
-            .layout
-            .initdata
-            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
-        {
+        if self.adt.layout.initdata.tx == super::fw::initdata::TxLayout::RingHeader {
             return Ok(());
         }
         if !self.booted {

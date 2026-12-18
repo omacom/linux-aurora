@@ -1863,6 +1863,7 @@ static int admac_probe(struct platform_device *pdev)
 	}
 
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
+	device_enable_async_suspend(ad->dev);
 	pm_runtime_put_autosuspend(ad->dev);
 
 	return 0;

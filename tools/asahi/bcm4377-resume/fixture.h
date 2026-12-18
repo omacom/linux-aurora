@@ -70,7 +70,7 @@ struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
 	bool wake_armed, quiesced, hci_quiesced, unquiesce_pending, dark_held, needs_reset, cal_needed, cal_loaded;
-	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting;
+	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting, removing;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
@@ -305,6 +305,11 @@ static int pci_reset_function_locked(struct pci_dev *p)
 		rom_rti = 0;
 	}
 	return 0;
+}
+
+static int pci_try_reset_function(struct pci_dev *p)
+{
+	return pci_reset_function_locked(p);
 }
 
 static void msleep(unsigned int ms) { assert(ms == 100); }

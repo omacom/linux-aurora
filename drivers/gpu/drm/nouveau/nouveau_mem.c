@@ -103,10 +103,12 @@ nouveau_mem_map(struct nouveau_mem *mem,
 void
 nouveau_mem_fini(struct nouveau_mem *mem)
 {
-	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
-	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
 	mutex_lock(&mem->drm->client_mutex);
-	nvif_mem_dtor(&mem->mem);
+	if (!mem->drm->ttm.detached && !nvkm_device_is_gone(mem->drm->nvkm)) {
+		nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
+		nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
+		nvif_mem_dtor(&mem->mem);
+	}
 	mutex_unlock(&mem->drm->client_mutex);
 }
 

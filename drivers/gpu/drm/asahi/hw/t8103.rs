@@ -113,6 +113,7 @@ const fn reg(
         size,
         relative,
         install,
+        die_stride: 0,
     }
 }
 

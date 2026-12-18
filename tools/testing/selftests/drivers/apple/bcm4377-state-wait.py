@@ -29,7 +29,7 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
+    bool needs_reset, own_reset, rom_ready, irq_blocked, removing, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
@@ -78,7 +78,8 @@ static void disable_irq(int irq) { assert(irq==1);irq_disables++; }
 static void enable_irq(int irq) { assert(irq==1);irq_enables++; }
 static void bcm4377_disable_aspm(struct bcm4377_data *b) { (void)b; }
 /* bcm4377_reset_prepare/done must see own_reset across the driver's own reset. */
-static int pci_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
+static int pci_try_reset_function(struct pci_dev *p) { assert(p==resetting->pdev && resetting->own_reset && !p->locked);pci_resets++;return reset_error; }
+static void usleep_range(unsigned min, unsigned max) { (void)min; (void)max; }
 /* A PM callback already holds the device lock: taking it again would deadlock. */
 static int pci_reset_function_locked(struct pci_dev *p)
 {
@@ -94,6 +95,7 @@ static int bcm4377_setup_rti(struct bcm4377_data *b) { (void)b;return 0; }
 '''
     body = definition(source, 'static void bcm4377_queue_rebind(')
     body += definition(source, 'static void bcm4377_hci_reset(struct hci_dev *hdev)\n{')
+    body += definition(source, 'static int bcm4377_reset_function(')
     body += definition(source, 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
     tests = r'''
 int main(void)

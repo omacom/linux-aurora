@@ -7,12 +7,13 @@
 //! clear values, and USC program offsets change. The remaining ~175 register
 //! entries and descriptor fields stay identical.
 //!
-//! Each render pair owns one heap-backed [`TemplateSlot`] holding the static
-//! [`Key`], golden [`TaDescriptor`] and [`FragmentDescriptor`] templates, and
-//! per-ring-slot template generation tracking. A new template enters
-//! [`State::Pending`] and is admitted only after the next matching render
-//! verifies byte-for-byte against a full encoding; any mismatch permanently
-//! rejects that key until the key changes.
+//! Each render pair owns one heap-backed [`TemplateSlot`] caching up to
+//! [`TEMPLATE_CACHE_ENTRIES`] distinct pass templates with LRU eviction,
+//! shared verification scratch descriptors, and per-ring-slot template
+//! generation tracking. A new template enters [`State::Pending`] and is
+//! admitted only after the next matching render verifies byte-for-byte
+//! against a full encoding; any mismatch permanently rejects that key until
+//! evicted.
 
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,12 @@ use super::{offset_va, sampler_max, timestamp_end_va, work_key, ObjectIds};
 
 /// Number of descriptor slots in a render pair's ring (`memory::RECORDS`).
 pub(crate) const RING_SLOTS: usize = 32;
+
+/// Number of distinct render-pass templates cached per render pair.
+/// Covers multi-pass chains (e.g. 11-pass postfx, 5-pass shadow, 2-pass deferred)
+/// without thrashing.
+pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 16;
+const _: () = assert!(TEMPLATE_CACHE_ENTRIES >= 1 && TEMPLATE_CACHE_ENTRIES <= 16);
 
 /// Device-lifetime G17P/V25G83 render-template counters:
 /// `[full, patched, verified, mismatched, unmapped]`.
@@ -83,6 +90,41 @@ struct Key {
 }
 
 impl Key {
+    /// Fast tag over a subset of keyed fields to skip full key comparisons on
+    /// non-matching cache entries. Never hashes any per-render masked field.
+    #[inline]
+    fn quick_tag(args: &RenderArgs<'_>) -> u64 {
+        const MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(MUL);
+        let p = args.pass;
+        let r = args.resources;
+        let mut h = u64::from(p.height)
+            | (u64::from(p.layers) << 32)
+            | (u64::from(p.utile_width) << 48)
+            | (u64::from(p.utile_height) << 56);
+        h = mix(
+            h,
+            (u64::from(p.samples_log2) << 40)
+                | (u64::from(p.sample_size) << 32)
+                | (u64::from(args.clusters) << 16)
+                | (u64::from(args.programs == RegisterPrograms::V25G83) << 8)
+                | (u64::from(args.ta_mode_1) << 9)
+                | (u64::from(args.ray_query[0].scratch.enabled()) << 10)
+                | (u64::from(args.ray_query[1].scratch.enabled()) << 11),
+        );
+        h = mix(h, p.ppp_control);
+        h = mix(h, p.zls_control);
+        h = mix(h, p.msaa_control);
+        h = mix(h, p.usc_base);
+        h = mix(h, r.tpc_va);
+        h = mix(h, r.gtp_va[1]);
+        h = mix(
+            h,
+            (u64::from(p.bg.rsrc_spec) << 32) | u64::from(p.eot_rsrc_spec),
+        );
+        h ^ (h >> 33)
+    }
+
     /// Compares the cached template key against `args` out of line so the
     /// masked temporary values pop before `patch()` or full encoding runs.
     #[inline(never)]
@@ -277,7 +319,7 @@ impl Key {
             heapmeta_va: 0,
             tpc_va,
             tpc_size,
-            gtp_va,
+            gtp_va: [gtp_va[0], gtp_va[1], gtp_va[2], gtp_va[3], 0, 0, 0, 0],
             deflake_va: 0,
             ta_status_va: 0,
             mesh_storage,
@@ -334,6 +376,10 @@ struct TaIndices {
     ids: [u8; 3],
     key: [u8; 3],
     ta_status: u8,
+    gtp4: Option<u8>,
+    gtp5: Option<u8>,
+    gtp6: Option<[u8; 2]>,
+    gtp7: Option<u8>,
 }
 
 /// Entry indices of per-render registers inside `FragmentDescriptor.arrays[0..4]`.
@@ -372,9 +418,19 @@ fn find_reg(entries: &[RegisterWrite], reg: u32, nth: usize) -> Option<u8> {
 }
 
 impl TaIndices {
-    fn discover(ta: &TaDescriptor) -> Option<Self> {
+    fn discover(ta: &TaDescriptor, programs: RegisterPrograms) -> Option<Self> {
         let count = (ta.registers.size & 0xffff) as usize;
         let e = ta.registers.entries.get(..count)?;
+        let (gtp4, gtp5, gtp6, gtp7) = if programs == RegisterPrograms::V25G83 {
+            (
+                Some(find_reg(e, 0x1c948, 0)?),
+                Some(find_reg(e, 0x1c888, 0)?),
+                Some([find_reg(e, 0x16c41, 0)?, find_reg(e, 0x1ca40, 0)?]),
+                Some(find_reg(e, 0x1c920, 0)?),
+            )
+        } else {
+            (None, None, None, None)
+        };
         Some(Self {
             tilemap: [find_reg(e, 0x1c039, 0)?, find_reg(e, 0x1c9c8, 0)?],
             heapmeta: [find_reg(e, 0x1c031, 0)?, find_reg(e, 0x1c9c0, 0)?],
@@ -400,6 +456,10 @@ impl TaIndices {
                 find_reg(e, 0x14320, 0)?,
             ],
             ta_status: find_reg(e, 0x14318, 0)?,
+            gtp4,
+            gtp5,
+            gtp6,
+            gtp7,
         })
     }
 }
@@ -444,39 +504,33 @@ impl FragIndices {
     }
 }
 
-/// Heap-backed template state for one non-M5 render pair.
-pub(crate) struct TemplateSlot {
+struct TemplateEntry {
     state: State,
     generation: u64,
+    last_used: u64,
     key: MaybeUninit<Key>,
     ta_idx: MaybeUninit<TaIndices>,
     frag_idx: MaybeUninit<FragIndices>,
-    slot_gen: [u64; RING_SLOTS],
     ta: TaDescriptor,
     fragment: FragmentDescriptor,
-    verify_ta: TaDescriptor,
-    verify_fragment: FragmentDescriptor,
 }
 
-impl TemplateSlot {
-    /// Allocates an empty heap-backed template slot without placing descriptors on the stack.
-    pub(crate) fn new_box() -> Result<KBox<Self>> {
-        let mut storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
-        // SAFETY: `TemplateSlot` contains only integers, enums where zero is valid?
-        // No: `State` is not `Zeroable`; zero the descriptor arrays then initialize
-        // non-zeroable metadata fields explicitly.
-        unsafe {
-            let ptr = storage.as_mut_ptr();
-            core::ptr::write_bytes(ptr, 0, 1);
-            core::ptr::addr_of_mut!((*ptr).state).write(State::Empty);
-            Ok(storage.assume_init())
-        }
-    }
-
-    fn capture(&mut self, args: &RenderArgs<'_>, ta: &TaDescriptor, frag: &FragmentDescriptor) -> bool {
-        let (Some(ta_idx), Some(frag_idx)) = (TaIndices::discover(ta), FragIndices::discover(frag))
-        else {
+impl TemplateEntry {
+    fn capture(
+        &mut self,
+        generation: u64,
+        last_used: u64,
+        args: &RenderArgs<'_>,
+        ta: &TaDescriptor,
+        frag: &FragmentDescriptor,
+    ) -> bool {
+        let (Some(ta_idx), Some(frag_idx)) = (
+            TaIndices::discover(ta, args.programs),
+            FragIndices::discover(frag),
+        ) else {
             self.state = State::Empty;
+            self.generation = 0;
+            self.last_used = 0;
             return false;
         };
         // SAFETY: Both descriptors are POD packed integer structs.
@@ -487,9 +541,105 @@ impl TemplateSlot {
         Key::write_into(&mut self.key, args);
         self.ta_idx.write(ta_idx);
         self.frag_idx.write(frag_idx);
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = generation;
+        self.last_used = last_used;
         self.state = State::Pending;
         true
+    }
+}
+
+/// Heap-backed 16-way LRU template cache for one non-M5 render pair.
+pub(crate) struct TemplateSlot {
+    next_generation: u64,
+    use_clock: u64,
+    last_hit: u8,
+    occupied_mask: u16,
+    tags: [u64; TEMPLATE_CACHE_ENTRIES],
+    slot_gen: [u64; RING_SLOTS],
+    verify_ta: TaDescriptor,
+    verify_fragment: FragmentDescriptor,
+    entries: [TemplateEntry; TEMPLATE_CACHE_ENTRIES],
+}
+
+impl TemplateSlot {
+    /// Allocates an empty heap-backed template cache without placing descriptors on the stack.
+    pub(crate) fn new_box() -> Result<KVBox<Self>> {
+        let mut storage = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: Zero all descriptor arrays and scalar metadata, then initialize
+        // each entry's non-Zeroable `State` enum explicitly in place.
+        unsafe {
+            let ptr = storage.as_mut_ptr();
+            core::ptr::write_bytes(ptr, 0, 1);
+            let entries_ptr = core::ptr::addr_of_mut!((*ptr).entries).cast::<TemplateEntry>();
+            for i in 0..TEMPLATE_CACHE_ENTRIES {
+                core::ptr::addr_of_mut!((*entries_ptr.add(i)).state).write(State::Empty);
+            }
+            Ok(storage.assume_init())
+        }
+    }
+
+    #[inline]
+    fn bump_clock(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1).max(1);
+        self.use_clock
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    #[inline]
+    fn clear_entry(&mut self, idx: usize) {
+        self.entries[idx].state = State::Empty;
+        self.entries[idx].generation = 0;
+        self.entries[idx].last_used = 0;
+        self.occupied_mask &= !(1u16 << idx);
+        self.tags[idx] = 0;
+    }
+
+    #[inline]
+    fn lookup(&self, tag: u64, args: &RenderArgs<'_>) -> Option<usize> {
+        let last = usize::from(self.last_hit);
+        if last < TEMPLATE_CACHE_ENTRIES
+            && (self.occupied_mask & (1u16 << last)) != 0
+            && self.tags[last] == tag
+        {
+            // SAFETY: `key` is initialized whenever bit `last` is set in `occupied_mask`.
+            if unsafe { self.entries[last].key.assume_init_ref().matches(args) } {
+                return Some(last);
+            }
+        }
+        let mut mask = self.occupied_mask & !(1u16 << last);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.tags[idx] == tag {
+                // SAFETY: `key` is initialized whenever bit `idx` is set in `occupied_mask`.
+                if unsafe { self.entries[idx].key.assume_init_ref().matches(args) } {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    fn select_victim(&self) -> usize {
+        let valid = ((1u32 << TEMPLATE_CACHE_ENTRIES) - 1) as u16;
+        let free = !self.occupied_mask & valid;
+        if free != 0 {
+            return free.trailing_zeros() as usize;
+        }
+        let mut victim = 0;
+        let mut oldest = u64::MAX;
+        for idx in 0..TEMPLATE_CACHE_ENTRIES {
+            if self.entries[idx].last_used < oldest {
+                oldest = self.entries[idx].last_used;
+                victim = idx;
+            }
+        }
+        victim
     }
 
     /// Patches per-render fields into `ta` and `frag`, validating every input
@@ -518,6 +668,23 @@ impl TemplateSlot {
         if vdm >= render::VDM_OFFSET_LIMIT {
             return Err(EINVAL);
         }
+        let gtp_offset = |va: u64| -> Result<u64> {
+            match va {
+                0 => Ok(0),
+                va => render::user_offset(va),
+            }
+        };
+        let gtp_v25g83 = if let (Some(i4), Some(i5), Some(i6), Some(i7)) =
+            (ta_idx.gtp4, ta_idx.gtp5, ta_idx.gtp6, ta_idx.gtp7)
+        {
+            let gtp4 = gtp_offset(r.gtp_va[4])?;
+            let gtp5 = gtp_offset(r.gtp_va[5])?;
+            let gtp6 = gtp_offset(r.gtp_va[6])? & !127;
+            let gtp7 = gtp_offset(r.gtp_va[7])?;
+            Some(((i4, gtp4), (i5, gtp5), (i6, gtp6), (i7, gtp7)))
+        } else {
+            None
+        };
         let ta_array_va = offset_va(args.ta.descriptor_va, TaDescriptor::ARRAY_OFFSET)?;
         let frag_base = args.fragment.descriptor_va;
         let frag_arrays = [
@@ -570,6 +737,13 @@ impl TemplateSlot {
         ta.registers.entries[usize::from(ta_idx.key[1])].value = ta_key;
         ta.registers.entries[usize::from(ta_idx.key[2])].value = ta_key;
         ta.registers.entries[usize::from(ta_idx.ta_status)].value = r.ta_status_va | 1;
+        if let Some(((i4, gtp4), (i5, gtp5), (i6, gtp6), (i7, gtp7))) = gtp_v25g83 {
+            ta.registers.entries[usize::from(i4)].value = gtp4;
+            ta.registers.entries[usize::from(i5)].value = gtp5;
+            ta.registers.entries[usize::from(i6[0])].value = gtp6;
+            ta.registers.entries[usize::from(i6[1])].value = gtp6;
+            ta.registers.entries[usize::from(i7)].value = gtp7;
+        }
 
         ta.stamp_value = stamp;
         ta.fragment_busy = 0;
@@ -676,123 +850,174 @@ pub(crate) fn encode(
     template: &mut TemplateSlot,
 ) -> Result<Path> {
     let slot = args.ordinal as usize % RING_SLOTS;
-    let key_matches = template.state != State::Empty
-        // SAFETY: `key` is initialized whenever `state != State::Empty`.
-        && unsafe { template.key.assume_init_ref().matches(args) };
+    let tag = Key::quick_tag(args);
+    let hit = template.lookup(tag, args);
 
-    let path = match (template.state, key_matches) {
-        (State::Admitted, true) => {
-            if template.slot_gen[slot] != template.generation {
-                // SAFETY: Both descriptors are POD packed integer structs.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(&template.ta, ta, 1);
-                    core::ptr::copy_nonoverlapping(&template.fragment, &mut fragment.descriptor, 1);
-                }
-                template.slot_gen[slot] = template.generation;
-            }
-            // SAFETY: Indices are initialized while `state == State::Admitted`.
-            let (ta_idx, frag_idx) = unsafe {
-                (
-                    template.ta_idx.assume_init_ref(),
-                    template.frag_idx.assume_init_ref(),
-                )
+    let path = match hit {
+        Some(idx) => {
+            let now = template.bump_clock();
+            template.last_hit = idx as u8;
+            let (state, generation) = {
+                let entry = &mut template.entries[idx];
+                entry.last_used = now;
+                (entry.state, entry.generation)
             };
-            match TemplateSlot::patch(ta_idx, frag_idx, ta, &mut fragment.descriptor, args) {
-                Ok(()) => Path::Patched,
-                Err(_) => {
-                    // Fall back to full encode; propagate real validation errors.
-                    template.slot_gen[slot] = 0;
-                    template.state = State::Empty;
-                    render::write_pair(ta, fragment, args)?;
-                    Path::Full
-                }
-            }
-        }
-        (State::Pending, true) => {
-            // Copy golden template, patch it, and verify byte-for-byte against a full encode.
-            // SAFETY: Both descriptors are POD packed integer structs; template is initialized.
-            unsafe {
-                core::ptr::copy_nonoverlapping(&template.ta, ta, 1);
-                core::ptr::copy_nonoverlapping(&template.fragment, &mut fragment.descriptor, 1);
-            }
-            let (ta_idx, frag_idx) = unsafe {
-                (
-                    template.ta_idx.assume_init_ref(),
-                    template.frag_idx.assume_init_ref(),
-                )
-            };
-            let patch_res =
-                TemplateSlot::patch(ta_idx, frag_idx, ta, &mut fragment.descriptor, args);
-            let full_res =
-                render::write_pair_descriptors(&mut template.verify_ta, &mut template.verify_fragment, args);
-            match (patch_res, full_res) {
-                (Ok(()), Ok(())) => {
-                    if let Some(offset) = first_diff(ta, &template.verify_ta) {
+            match state {
+                State::Admitted => {
+                    if template.slot_gen[slot] != generation {
+                        // SAFETY: Both descriptors are POD packed integer structs.
                         unsafe {
-                            core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
+                            core::ptr::copy_nonoverlapping(&template.entries[idx].ta, ta, 1);
                             core::ptr::copy_nonoverlapping(
-                                &template.verify_fragment,
+                                &template.entries[idx].fragment,
                                 &mut fragment.descriptor,
                                 1,
                             );
                         }
-                        template.state = State::Rejected;
-                        template.slot_gen[slot] = 0;
-                        Path::Mismatch { stage: 0, offset }
-                    } else if let Some(offset) =
-                        first_diff(&fragment.descriptor, &template.verify_fragment)
+                        template.slot_gen[slot] = generation;
+                    }
+                    // SAFETY: Indices are initialized while `state == State::Admitted`.
+                    let (ta_idx, frag_idx) = unsafe {
+                        (
+                            template.entries[idx].ta_idx.assume_init_ref(),
+                            template.entries[idx].frag_idx.assume_init_ref(),
+                        )
+                    };
+                    match TemplateSlot::patch(ta_idx, frag_idx, ta, &mut fragment.descriptor, args)
                     {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
-                            core::ptr::copy_nonoverlapping(
-                                &template.verify_fragment,
-                                &mut fragment.descriptor,
-                                1,
-                            );
+                        Ok(()) => Path::Patched,
+                        Err(_) => {
+                            // Fall back to full encode; propagate real validation errors.
+                            template.slot_gen[slot] = 0;
+                            template.clear_entry(idx);
+                            render::write_pair(ta, fragment, args)?;
+                            Path::Full
                         }
-                        template.state = State::Rejected;
-                        template.slot_gen[slot] = 0;
-                        Path::Mismatch { stage: 1, offset }
-                    } else {
-                        template.state = State::Admitted;
-                        template.slot_gen[slot] = template.generation;
-                        Path::Verified
                     }
                 }
-                (Err(_), Ok(())) => {
+                State::Pending => {
+                    // Copy golden template, patch it, and verify byte-for-byte
+                    // against a full encode.
+                    // SAFETY: Both descriptors are POD packed integer structs;
+                    // template is initialized.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
+                        core::ptr::copy_nonoverlapping(&template.entries[idx].ta, ta, 1);
                         core::ptr::copy_nonoverlapping(
-                            &template.verify_fragment,
+                            &template.entries[idx].fragment,
                             &mut fragment.descriptor,
                             1,
                         );
                     }
-                    template.state = State::Rejected;
-                    template.slot_gen[slot] = 0;
-                    Path::Mismatch {
-                        stage: 2,
-                        offset: 0,
+                    let (ta_idx, frag_idx) = unsafe {
+                        (
+                            template.entries[idx].ta_idx.assume_init_ref(),
+                            template.entries[idx].frag_idx.assume_init_ref(),
+                        )
+                    };
+                    let patch_res =
+                        TemplateSlot::patch(ta_idx, frag_idx, ta, &mut fragment.descriptor, args);
+                    let full_res = render::write_pair_descriptors(
+                        &mut template.verify_ta,
+                        &mut template.verify_fragment,
+                        args,
+                    );
+                    match (patch_res, full_res) {
+                        (Ok(()), Ok(())) => {
+                            if let Some(offset) = first_diff(ta, &template.verify_ta) {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
+                                    core::ptr::copy_nonoverlapping(
+                                        &template.verify_fragment,
+                                        &mut fragment.descriptor,
+                                        1,
+                                    );
+                                }
+                                template.entries[idx].state = State::Rejected;
+                                template.slot_gen[slot] = 0;
+                                Path::Mismatch { stage: 0, offset }
+                            } else if let Some(offset) =
+                                first_diff(&fragment.descriptor, &template.verify_fragment)
+                            {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
+                                    core::ptr::copy_nonoverlapping(
+                                        &template.verify_fragment,
+                                        &mut fragment.descriptor,
+                                        1,
+                                    );
+                                }
+                                template.entries[idx].state = State::Rejected;
+                                template.slot_gen[slot] = 0;
+                                Path::Mismatch { stage: 1, offset }
+                            } else {
+                                template.entries[idx].state = State::Admitted;
+                                template.slot_gen[slot] = generation;
+                                Path::Verified
+                            }
+                        }
+                        (Err(_), Ok(())) => {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(&template.verify_ta, ta, 1);
+                                core::ptr::copy_nonoverlapping(
+                                    &template.verify_fragment,
+                                    &mut fragment.descriptor,
+                                    1,
+                                );
+                            }
+                            template.entries[idx].state = State::Rejected;
+                            template.slot_gen[slot] = 0;
+                            Path::Mismatch {
+                                stage: 2,
+                                offset: 0,
+                            }
+                        }
+                        (_, Err(err)) => {
+                            template.slot_gen[slot] = 0;
+                            return Err(err);
+                        }
                     }
                 }
-                (_, Err(err)) => {
+                State::Rejected => {
                     template.slot_gen[slot] = 0;
-                    return Err(err);
+                    render::write_pair(ta, fragment, args)?;
+                    Path::Full
+                }
+                State::Empty => {
+                    template.slot_gen[slot] = 0;
+                    render::write_pair(ta, fragment, args)?;
+                    let generation = template.next_gen();
+                    if template.entries[idx].capture(
+                        generation,
+                        now,
+                        args,
+                        ta,
+                        &fragment.descriptor,
+                    ) {
+                        template.occupied_mask |= 1u16 << idx;
+                        template.tags[idx] = tag;
+                        template.slot_gen[slot] = generation;
+                        Path::Full
+                    } else {
+                        template.clear_entry(idx);
+                        Path::Unmapped
+                    }
                 }
             }
         }
-        (State::Rejected, true) => {
-            render::write_pair(ta, fragment, args)?;
+        None => {
             template.slot_gen[slot] = 0;
-            Path::Full
-        }
-        _ => {
             render::write_pair(ta, fragment, args)?;
-            if template.capture(args, ta, &fragment.descriptor) {
-                template.slot_gen[slot] = template.generation;
+            let victim = template.select_victim();
+            let now = template.bump_clock();
+            let generation = template.next_gen();
+            if template.entries[victim].capture(generation, now, args, ta, &fragment.descriptor) {
+                template.occupied_mask |= 1u16 << victim;
+                template.tags[victim] = tag;
+                template.last_hit = victim as u8;
+                template.slot_gen[slot] = generation;
                 Path::Full
             } else {
-                template.slot_gen[slot] = 0;
+                template.clear_entry(victim);
                 Path::Unmapped
             }
         }
@@ -909,6 +1134,11 @@ mod template_tests {
         resources.tilemap_va = USER_BASE + 0x50_0000 + step;
         resources.layermeta_va = USER_BASE + 0x51_0000 + step;
         resources.heapmeta_va = USER_BASE + 0x52_0000 + step;
+        let meta_slot = (ordinal % RING_SLOTS as u64) * 0xc000;
+        resources.gtp_va[4] = USER_BASE + 0x64_0000 + meta_slot;
+        resources.gtp_va[5] = USER_BASE + 0x64_1180 + meta_slot;
+        resources.gtp_va[6] = USER_BASE + 0x64_3980 + meta_slot + ((ordinal & 3) * 0x20);
+        resources.gtp_va[7] = USER_BASE + 0x64_5580 + meta_slot;
         resources.deflake_va = USER_BASE + 0x70_0000 + step;
         resources.ta_status_va = 0xffff_f000_0003_0000 + step;
         resources.fragment_status_va = 0xffff_f000_0004_0000 + step;
@@ -1013,7 +1243,7 @@ mod template_tests {
         let args0 = make_args(&mut pass, &mut resources, 0, RegisterPrograms::G17P, false);
         assert_eq!(encode(&mut ta, &mut frag, &args0, &mut slot).unwrap(), Path::Full);
         // Corrupt golden template in Pending state.
-        slot.ta.unk_876 ^= 1;
+        slot.entries[0].ta.unk_876 ^= 1;
 
         let args1 = make_args(&mut pass, &mut resources, 1, RegisterPrograms::G17P, false);
         let path1 = encode(&mut ta, &mut frag, &args1, &mut slot).unwrap();
@@ -1033,5 +1263,102 @@ mod template_tests {
         assert_eq!(encode(&mut ta, &mut frag, &args3, &mut slot).unwrap(), Path::Full);
         let args4 = make_args(&mut pass, &mut resources, 4, RegisterPrograms::G17P, false);
         assert_eq!(encode(&mut ta, &mut frag, &args4, &mut slot).unwrap(), Path::Verified);
+    }
+
+    #[test]
+    fn multipass_11_pass_cycle_and_17_pass_lru_eviction() {
+        let mut ta_ring: KVBox<[TaDescriptor; RING_SLOTS]> = zero_kvbox();
+        let mut frag_ring: KVBox<[FragmentSlot; RING_SLOTS]> = zero_kvbox();
+        let mut ref_ta: KBox<TaDescriptor> = zero_box();
+        let mut ref_frag: KBox<FragmentSlot> = zero_box();
+        let mut slot = TemplateSlot::new_box().unwrap();
+
+        let mut ordinal = 0u64;
+        for frame in 0..4u64 {
+            for p_idx in 0..11u32 {
+                let (mut pass, mut resources) = base_fixture();
+                pass.width = (2560 >> (p_idx % 4)).max(64);
+                pass.height = (1440 >> (p_idx % 4)).max(64);
+                pass.ppp_control = 0x100 + u64::from(p_idx);
+                let idx = (ordinal as usize) % RING_SLOTS;
+                let mut args = make_args(
+                    &mut pass,
+                    &mut resources,
+                    ordinal,
+                    RegisterPrograms::V25G83,
+                    p_idx % 3 == 0,
+                );
+                args.clusters = 4;
+                let path =
+                    encode(&mut ta_ring[idx], &mut frag_ring[idx], &args, &mut slot).unwrap();
+                let expected = match frame {
+                    0 => Path::Full,
+                    1 => Path::Verified,
+                    _ => Path::Patched,
+                };
+                assert_eq!(path, expected);
+                ref_ta.write(&args).unwrap();
+                ref_frag.write(&args).unwrap();
+                assert_eq!(bytes_of(&ta_ring[idx]), bytes_of(&*ref_ta));
+                assert_eq!(
+                    bytes_of(&frag_ring[idx].descriptor),
+                    bytes_of(&ref_frag.descriptor)
+                );
+                ordinal += 1;
+            }
+        }
+
+        // Fill remaining 5 slots (11..16) and insert a 17th pass to evict pass 0 (LRU).
+        for extra in 11..17u32 {
+            let (mut pass, mut resources) = base_fixture();
+            pass.ppp_control = 0x100 + u64::from(extra);
+            let idx = (ordinal as usize) % RING_SLOTS;
+            let mut args = make_args(
+                &mut pass,
+                &mut resources,
+                ordinal,
+                RegisterPrograms::V25G83,
+                false,
+            );
+            args.clusters = 4;
+            assert_eq!(
+                encode(&mut ta_ring[idx], &mut frag_ring[idx], &args, &mut slot).unwrap(),
+                Path::Full
+            );
+            ordinal += 1;
+        }
+
+        // Pass 1 must still be cached (Patched); pass 0 was evicted and re-captures (Full).
+        let (mut p1, mut r1) = base_fixture();
+        p1.width = 2560 >> 1;
+        p1.height = 1440 >> 1;
+        p1.ppp_control = 0x101;
+        let idx1 = (ordinal as usize) % RING_SLOTS;
+        let mut a1 = make_args(&mut p1, &mut r1, ordinal, RegisterPrograms::V25G83, false);
+        a1.clusters = 4;
+        assert_eq!(
+            encode(&mut ta_ring[idx1], &mut frag_ring[idx1], &a1, &mut slot).unwrap(),
+            Path::Patched
+        );
+        ordinal += 1;
+
+        let (mut p0, mut r0) = base_fixture();
+        p0.width = 2560;
+        p0.height = 1440;
+        p0.ppp_control = 0x100;
+        let idx0 = (ordinal as usize) % RING_SLOTS;
+        let mut a0 = make_args(&mut p0, &mut r0, ordinal, RegisterPrograms::V25G83, true);
+        a0.clusters = 4;
+        assert_eq!(
+            encode(&mut ta_ring[idx0], &mut frag_ring[idx0], &a0, &mut slot).unwrap(),
+            Path::Full
+        );
+        ref_ta.write(&a0).unwrap();
+        ref_frag.write(&a0).unwrap();
+        assert_eq!(bytes_of(&ta_ring[idx0]), bytes_of(&*ref_ta));
+        assert_eq!(
+            bytes_of(&frag_ring[idx0].descriptor),
+            bytes_of(&ref_frag.descriptor)
+        );
     }
 }

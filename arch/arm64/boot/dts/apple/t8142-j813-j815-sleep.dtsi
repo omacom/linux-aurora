@@ -100,11 +100,12 @@
 			    "mem-clk", "clk-slots",
 			    "amcc-cfg0", "amcc-cfg1", "amcc-cfg2", "amcc-cfg3";
 		/*
-		 * From the J815 ADT's /arm-io/pmgr ap-wake-sources, the same sources
-		 * as T8132's by name: NUB.SPMI0.SW3, ATC0.USBWakeup, SMC.CPUWakeupAP,
-		 * SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ and MTP.OutboxNotEmpty.
+		 * From the J815 ADT's /arm-io/pmgr ap-wake-sources:
+		 * NUB.SPMI0.SW3, ATC0..3.USBWakeup, SMC.CPUWakeupAP,
+		 * SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ and
+		 * MTP.OutboxNotEmpty.
 		 */
-		apple,wake-enable = <152 72 168 190 89 108>;
+		apple,wake-enable = <152 72 74 76 78 168 190 89 108>;
 		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 152). */
 		apple,spmi-pmu-sources = <0x600 0x4>;
 		/*

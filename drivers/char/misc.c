@@ -261,6 +261,7 @@ int misc_register(struct miscdevice *misc)
 		err = PTR_ERR(misc->this_device);
 		goto out;
 	}
+	device_enable_async_suspend(misc->this_device);
 
 	/*
 	 * Add it to the front, so that later devices can "override"

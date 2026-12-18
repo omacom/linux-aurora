@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('chk', ROOT / 'tools/aurora-fwabi/ave-command-check.py')
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
-MACRO = '#define AVE_LAYOUT_26A428_FIELDS'
+MACRO = '#define AVE_26A428_START_COMMON'
 
 
 def swap(old, new, nth=0):
@@ -92,7 +92,7 @@ MUTATIONS = {
     'hevc-process-bytes': swap('{ 0x13ee0, 0x78c8 }', '{ 0x13ee0, 0x78b8 }'),
     'header': swap('.header = AVE_SURFACE(0x48,', '.header = AVE_SURFACE(0x40,'),
     'coded-count': swap('.slots_count = 0x918', '.slots_count = 0x90c'),
-    'tile': swap('AVE_SURFACE(0x1e18,', 'AVE_SURFACE(0x1e3c,', 1),
+    'tile': swap('AVE_SURFACE(0x1e18,', 'AVE_SURFACE(0x1e3c,'),
     'bitrate': swap('.bitrate = 0x3618', '.bitrate = 0x3604'),
     'avc-profile': swap('.profile_idc = 0x3a98', '.profile_idc = 0x3a96'),
     'hevc-width': swap('.hevc_width = 0x66b8', '.hevc_width = 0x66ba'),

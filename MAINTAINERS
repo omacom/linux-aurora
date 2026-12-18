@@ -2116,6 +2116,8 @@ F:	Documentation/PCI/controller/apple-t8140.rst
 F:	Documentation/devicetree/bindings/iio/imu/apple,aop-motion.yaml
 F:	Documentation/devicetree/bindings/iio/light/apple,t8140-aop-als.yaml
 F:	Documentation/devicetree/bindings/input/apple,dockchannel-hid.yaml
+F:	Documentation/devicetree/bindings/input/apple,mtp-trackpad.yaml
+F:	Documentation/devicetree/bindings/input/apple,spi-hid-transport.yaml
 F:	Documentation/devicetree/bindings/mailbox/apple,ascwrap-v6.yaml
 F:	Documentation/devicetree/bindings/media/apple,t8132-isp.yaml
 F:	Documentation/devicetree/bindings/media/apple,t8140-isp.yaml
@@ -2157,6 +2159,7 @@ F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
+F:	drivers/soc/apple/sleep.kunitconfig
 F:	drivers/tty/serial/apple_dockchannel*
 F:	include/linux/soc/apple/aura-hibernate.h
 F:	include/linux/soc/apple/pci-apple-piodma.h
@@ -2164,6 +2167,7 @@ F:	include/linux/soc/apple/sleep.h
 F:	rust/kernel/iio/common/aop_sensors.rs
 F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
+F:	tools/asahi/hibernate-layout-tests.py
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
 F:	tools/aurora-fwabi/mt7932-*
@@ -2799,6 +2803,7 @@ F:	Documentation/devicetree/bindings/soc/apple/apple,aon-ptd.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,cluster-pwrgate.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6000-pmgr-misc.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,sep.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6031-sleep.yaml
 F:	Documentation/devicetree/bindings/spi/apple,spi.yaml
 F:	Documentation/devicetree/bindings/spmi/apple,spmi.yaml
 F:	Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
@@ -2820,6 +2825,7 @@ F:	drivers/dma/apple-admac.c
 F:	drivers/dma/apple-piodma-test.c
 F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
+F:	drivers/gpu/drm/aurora/sleep.*
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon-test.dtso
@@ -2876,6 +2882,7 @@ F:	drivers/thermal/apple-pmp*
 F:	drivers/thunderbolt/.kunitconfig.apple-dpin
 F:	drivers/thunderbolt/apple-dpin*
 F:	drivers/thunderbolt/apple.c
+F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
@@ -8289,6 +8296,7 @@ F:	Documentation/devicetree/bindings/npu/apple,ane.yaml
 F:	drivers/accel/ane/
 F:	include/uapi/drm/ane_accel.h
 F:	tools/accel/ane-bench.py
+F:	tools/asahi/ane-dart-cycle-tests.py
 F:	tools/testing/selftests/drivers/ane/
 K:	\b(?:ane-run|test_ane_run)\.py\b
 

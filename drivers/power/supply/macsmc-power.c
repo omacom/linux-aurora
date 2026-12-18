@@ -26,6 +26,7 @@
 #include <linux/reboot.h>
 #include <linux/seq_buf.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -540,6 +541,13 @@ static bool macsmc_chie_key_usable(const struct apple_smc_key_info *info)
 	return info->size == sizeof(u8) &&
 	       (info->flags & (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE)) ==
 	       (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE);
+}
+
+static bool macsmc_b0nc_key_usable(const struct apple_smc_key_info *info)
+{
+	return info->type_code == __SMC_KEY('u', 'i', '1', '6') &&
+	       info->size == sizeof(u16) &&
+	       (info->flags & APPLE_SMC_READABLE);
 }
 
 /*
@@ -1101,6 +1109,42 @@ static const struct power_supply_desc macsmc_battery_desc_template = {
 	.property_is_writeable	= macsmc_battery_property_is_writeable,
 };
 
+static int macsmc_battery_read_nominal(struct macsmc_power *power, u32 *uah)
+{
+	u16 vu16;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0NC), &vu16);
+	if (ret < 0)
+		return ret;
+
+	*uah = (u32)vu16 * 1000;
+	return 0;
+}
+
+static ssize_t charge_full_nominal_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+	u32 uah;
+	int ret;
+
+	ret = macsmc_battery_read_nominal(power, &uah);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", uah);
+}
+static DEVICE_ATTR_RO(charge_full_nominal);
+
+static struct attribute *macsmc_battery_attrs[] = {
+	&dev_attr_charge_full_nominal.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(macsmc_battery);
+
 /*
  * PDTR is the power the system takes from the adapter (DC in) now, in watts.
  * With ACPW (what the adapter may deliver) it tells how much of the adapter is
@@ -1526,7 +1570,19 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		/* Enable critical shutdown notifications by reading status once */
 		macsmc_battery_read_bcf0(power, &val32);
 
-		psy_cfg.drv_data = power;
+		psy_cfg = (struct power_supply_config){
+			.drv_data = power,
+		};
+		/*
+		 * Only expose B0NC where gas-gauge capacities are known to be
+		 * native little-endian; older 4-byte-BCF0 firmware has not been
+		 * checked for B0NC byte order.
+		 */
+		if (power->b0rm_native &&
+		    apple_smc_get_key_info(power->smc, SMC_KEY(B0NC), &info) >= 0 &&
+		    macsmc_b0nc_key_usable(&info))
+			psy_cfg.attr_grp = macsmc_battery_groups;
+
 		power->batt = devm_power_supply_register(dev, &power->batt_desc, &psy_cfg);
 		if (IS_ERR(power->batt)) {
 			dev_err_probe(dev, PTR_ERR(power->batt),
@@ -1568,7 +1624,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		power->ac_desc.properties = props;
 		power->ac_desc.num_properties = nprops;
 
-		psy_cfg.drv_data = power;
+		psy_cfg = (struct power_supply_config){
+			.drv_data = power,
+		};
 		power->ac = devm_power_supply_register(dev, &power->ac_desc, &psy_cfg);
 		if (IS_ERR(power->ac)) {
 			dev_err_probe(dev, PTR_ERR(power->ac),
@@ -1591,6 +1649,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		schedule_delayed_work(&power->dbg_log_work, 0);
 	mutex_unlock(&macsmc_power_dbg_lock);
 
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

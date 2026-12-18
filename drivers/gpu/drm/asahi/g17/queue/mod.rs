@@ -11,7 +11,7 @@ use super::{
     completion::{Completion, Destinations, PreparedPublication, Publication},
     context::{Context, WorkStateLease},
     dependency::{FailureLog, FailureRecord},
-    fence::{ChunkWork, Outputs},
+    fence::{ChunkWork, InlineFences, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
     sync_input::{CollectedInputs, Inputs},
     validation::Proof,
@@ -36,6 +36,80 @@ const WORK_STATE_BATCH_LIMIT: usize = (crate::hw::t8140::queues::RENDER_DEPTH as
 
 fn work_state_batch_limit(render_depth: u32) -> usize {
     ((render_depth as usize) / 8).max(WORK_STATE_BATCH_LIMIT)
+}
+
+/// Maximum renders published synchronously via `try_render_early()` inside a
+/// single `submit()` ioctl when the render scheduler uses the asynchronous
+/// `RtScheduler` worker.
+///
+/// One- and two-render submits stay completely synchronous with zero cold-start
+/// penalty; larger multi-render submits publish only the head synchronously
+/// (ringing the GPU doorbell before returning) and hand the tail to the
+/// `RtScheduler` worker so the calling thread leaves the ioctl promptly and
+/// avoids mid-submit lock contention with retirement.
+const MAX_INLINE_RENDERS_PER_SUBMIT: usize = 2;
+
+/// Per-submit synchronous render publication budget.
+///
+/// Active only when the queue's render scheduler uses `RtScheduler`. Without
+/// `RtScheduler`, every dependency-free render retains its unbounded inline
+/// publication behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderEarlyBudget {
+    remaining: Option<usize>,
+    stopped: bool,
+}
+
+impl RenderEarlyBudget {
+    const fn new(uses_rt_scheduler: bool) -> Self {
+        Self {
+            remaining: if uses_rt_scheduler {
+                Some(MAX_INLINE_RENDERS_PER_SUBMIT)
+            } else {
+                None
+            },
+            stopped: false,
+        }
+    }
+
+    const fn allow_early(&self, engine: Option<Engine>) -> bool {
+        match engine {
+            Some(Engine::Render) => match self.remaining {
+                Some(left) => !self.stopped && left > 0,
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// Whether another command of `engine` later in this submit can still
+    /// publish inline, allowing the current command to defer its doorbell.
+    const fn has_later_inline(&self, engine: Option<Engine>, remaining_engine: usize) -> bool {
+        if remaining_engine == 0 {
+            return false;
+        }
+        match engine {
+            Some(Engine::Render) => match self.remaining {
+                Some(left) => !self.stopped && left > 1,
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn note_result(&mut self, engine: Option<Engine>, inline_published: bool) {
+        if engine != Some(Engine::Render) {
+            return;
+        }
+        let Some(left) = self.remaining.as_mut() else {
+            return;
+        };
+        if inline_published {
+            *left = left.saturating_sub(1);
+        } else {
+            self.stopped = true;
+        }
+    }
 }
 
 fn work_state_split_before(
@@ -255,6 +329,25 @@ impl<B: Backend> Queue<B> {
         Ok(())
     }
 
+    fn flush_rt_batch(&mut self, engine: Engine) {
+        let scheduler = match engine {
+            Engine::Render => self.render.as_mut(),
+            Engine::Compute => self.compute.as_mut(),
+        };
+        if let Some(sched) = scheduler {
+            sched.flush_rt_batch();
+        }
+    }
+
+    fn end_rt_batches(&mut self) {
+        if let Some(sched) = self.render.as_mut() {
+            sched.end_rt_batch();
+        }
+        if let Some(sched) = self.compute.as_mut() {
+            sched.end_rt_batch();
+        }
+    }
+
     fn prune_frontier(&mut self, index: usize) {
         outstanding::prune_engine(
             &mut self.frontiers[index],
@@ -287,6 +380,7 @@ impl<B: Backend> Queue<B> {
         inputs: &CollectedInputs,
         shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
+        allow_early: bool,
         doorbells: &mut job::InlineDoorbellGuard<'_, B>,
         defer_doorbell: bool,
     ) -> Result<bool> {
@@ -500,9 +594,9 @@ impl<B: Backend> Queue<B> {
             .map_or(0, |sources| sources.publication_waits().len())
             + chained_waits.len();
         // These grow with the producers this command waits for, which userspace decides: the
-        // other engine's unfinished commands alone can number thousands. So they need no
-        // contiguous pages and are charged to the caller.
-        let mut dependencies = KVVec::with_capacity(
+        // other engine's unfinished commands alone can number thousands. Small fence lists stay
+        // inline without heap allocation and spill to `KVVec` charged to the caller.
+        let mut dependencies = InlineFences::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
             input_dependencies.len()
                 + source_waits
@@ -512,10 +606,9 @@ impl<B: Backend> Queue<B> {
             GFP_KERNEL_ACCOUNT,
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
-        let mut checked_inputs = KVVec::with_capacity(
+        let mut checked_inputs = InlineFences::with_capacity(
             ordering_host_waits.len() + failure_count + source_waits,
             GFP_KERNEL_ACCOUNT,
-
         )?;
         for fence in failures.into_iter().flatten() {
             checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
@@ -569,9 +662,10 @@ impl<B: Backend> Queue<B> {
                 + inherited_timestamp_waits.as_ref().map_or(0, |waits| waits.len()),
         );
         let publication = publication.map(|publication| publication.with_charges(&self.budget));
-        // Publish from the ioctl whenever nothing has to wait, at any depth.
-        // The backend falls back to the scheduler behind any backlog or on any
-        // capacity miss, so submission order is preserved.
+        // Publish from the ioctl when nothing has to wait and the per-submit
+        // inline budget (`allow_early`) permits it. The backend still falls
+        // back to the scheduler behind any backlog or on any capacity miss,
+        // so submission order is preserved.
         let early = dependencies.is_empty();
         let source_waits = sources
             .as_ref()
@@ -602,11 +696,10 @@ impl<B: Backend> Queue<B> {
             Engine::Render => &mut self.render,
             Engine::Compute => &mut self.compute,
         };
-        let mut fences =
-            scheduler
-                .as_mut()
-                .ok_or(ENODEV)?
-                .enqueue(packet, dependencies, early, publication, doorbells, defer_doorbell)?;
+        let mut fences = scheduler
+            .as_mut()
+            .ok_or(ENODEV)?
+            .enqueue(packet, dependencies, early && allow_early, publication, doorbells, defer_doorbell)?;
         let inline_published = fences.inline_published;
         fences.timestamp_waits = inherited_timestamp_waits;
         fences.producers = producer_check;
@@ -916,17 +1009,13 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         Some(Validated::Compute { query_access: true, .. })
                     );
                     if current.is_none() {
-                        let lease = Arc::new(
-                            WorkStateLease::deferred(self.context.clone())?,
-                            GFP_KERNEL,
-                        )?;
+                        let lease = WorkStateLease::deferred(self.context.clone())?;
                         let chunk = ChunkWork::new(lease)?;
                         chunks.push(chunk.clone(), GFP_KERNEL)?;
                         current = Some(chunk);
                         chunk_len = 0;
                     } else if work_state_split_before(chunk_len, batch_limit, prev_has_outputs, query_access) {
                         if let Some(lease) = WorkStateLease::deferred_split(self.context.clone()) {
-                            let lease = Arc::new(lease, GFP_KERNEL)?;
                             let chunk = ChunkWork::new(lease)?;
                             chunks.push(chunk.clone(), GFP_KERNEL)?;
                             current = Some(chunk);
@@ -980,21 +1069,49 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let mut work_states = work_states.into_iter();
             let backend = self.backend.clone();
             let mut doorbells = job::InlineDoorbellGuard::new(&*backend);
-            let mut active_inline_engine: Option<Engine> = None;
+            let mut remaining = [0usize; 2];
+            for entry in pending.iter() {
+                if let Some(engine) = entry.command.as_ref().map(Engine::of) {
+                    remaining[engine.index()] += 1;
+                }
+            }
+            let mut started = [false; 2];
+            let mut render_early = RenderEarlyBudget::new(
+                self.render
+                    .as_ref()
+                    .is_some_and(Scheduler::uses_rt_scheduler),
+            );
+            if room[Engine::Render.index()] > 1 {
+                if let Some(sched) = self.render.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Render.index()])?;
+                }
+            }
+            if room[Engine::Compute.index()] > 1 {
+                if let Some(sched) = self.compute.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Compute.index()])?;
+                }
+            }
             let total = pending.len();
+            let mut prev_engine: Option<Engine> = None;
             for i in 0..total {
                 let engine = pending[i].command.as_ref().map(Engine::of);
-                if active_inline_engine.is_some() && active_inline_engine != engine {
-                    doorbells.flush()?;
-                    active_inline_engine = None;
+                if let Some(prev) = prev_engine {
+                    if Some(prev) != engine {
+                        self.flush_rt_batch(prev);
+                    }
                 }
-                let next_same_engine = engine.is_some()
-                    && i + 1 < total
-                    && pending[i + 1].command.as_ref().map(Engine::of) == engine;
+                prev_engine = engine;
+                let has_later_same_engine = if let Some(engine) = engine {
+                    remaining[engine.index()] -= 1;
+                    render_early.has_later_inline(Some(engine), remaining[engine.index()])
+                } else {
+                    false
+                };
+                let allow_early = render_early.allow_early(engine);
                 let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(
-                    active_inline_engine,
+                    started,
                     engine,
-                    next_same_engine,
+                    has_later_same_engine,
                 );
                 let guard = guards.next().ok_or(EIO)?;
                 let inline_published = self.enqueue(
@@ -1006,21 +1123,25 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     &collected_inputs,
                     shared_inputs.as_ref(),
                     batch_renders,
+                    allow_early,
                     &mut doorbells,
                     defer_doorbell,
                 )?;
                 enqueued += 1;
-                if !next_same_engine || !inline_published {
+                render_early.note_result(engine, inline_published);
+                if !inline_published {
                     doorbells.flush()?;
-                    active_inline_engine = None;
-                } else {
-                    active_inline_engine = engine;
+                    started = [false; 2];
+                } else if let Some(engine) = engine {
+                    started[engine.index()] = has_later_same_engine;
                 }
             }
+            self.end_rt_batches();
             doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();
+        self.end_rt_batches();
         // Queued commands need their outputs to carry the submission's fence. A refusal, or a
         // restart (a compute command's provisioning waits interruptibly), before the first one was
         // queued leaves them untouched.
@@ -2344,5 +2465,107 @@ mod tests {
         pub_a.finish(Ok([1, 2, 0, 0]));
         pub_b.finish(Ok([3, 4, 0, 0]));
         pub_q1.finish(Ok([5, 6, 0, 0]));
+    }
+}
+
+#[kunit_tests(asahi_g17_render_early_budget)]
+mod render_early_budget_tests {
+    use super::{Engine, RenderEarlyBudget, MAX_INLINE_RENDERS_PER_SUBMIT};
+    use crate::g17::job::{InlineDoorbellBackend, InlineDoorbellGuard};
+    use kernel::prelude::*;
+
+    struct DummyDoorbell;
+    impl InlineDoorbellBackend for DummyDoorbell {
+        type InlineDoorbell = ();
+        fn begin_inline_doorbells(&self) {}
+        fn flush_inline_doorbell(&self, _: &mut ()) -> Result {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn small_render_submits_stay_synchronous() {
+        for count in 1..=MAX_INLINE_RENDERS_PER_SUBMIT {
+            let mut budget = RenderEarlyBudget::new(true);
+            let mut started = [false; 2];
+            let mut early = 0usize;
+            for i in 0..count {
+                let rem = count - 1 - i;
+                assert!(budget.allow_early(Some(Engine::Render)));
+                let has_later = budget.has_later_inline(Some(Engine::Render), rem);
+                let defer = InlineDoorbellGuard::<DummyDoorbell>::should_defer(
+                    started,
+                    Some(Engine::Render),
+                    has_later,
+                );
+                assert!(!defer);
+                budget.note_result(Some(Engine::Render), true);
+                started[Engine::Render.index()] = has_later;
+                early += 1;
+            }
+            assert_eq!(early, count);
+        }
+    }
+
+    #[test]
+    fn multi_render_submit_bounds_head_and_flushes_before_tail() {
+        let total = 11usize;
+        let mut budget = RenderEarlyBudget::new(true);
+        let mut started = [false; 2];
+        let mut early = 0usize;
+        let mut queued = 0usize;
+        let mut head_deferred = 0usize;
+        for i in 0..total {
+            let rem = total - 1 - i;
+            let allow = budget.allow_early(Some(Engine::Render));
+            let has_later = budget.has_later_inline(Some(Engine::Render), rem);
+            let defer = InlineDoorbellGuard::<DummyDoorbell>::should_defer(
+                started,
+                Some(Engine::Render),
+                has_later,
+            );
+            if allow {
+                if defer {
+                    head_deferred += 1;
+                }
+                early += 1;
+                budget.note_result(Some(Engine::Render), true);
+                started[Engine::Render.index()] = has_later;
+            } else {
+                assert!(!has_later);
+                assert!(!defer);
+                queued += 1;
+                budget.note_result(Some(Engine::Render), false);
+                started = [false; 2];
+            }
+        }
+        assert_eq!(early, MAX_INLINE_RENDERS_PER_SUBMIT);
+        assert_eq!(queued, total - MAX_INLINE_RENDERS_PER_SUBMIT);
+        assert_eq!(head_deferred, 0);
+    }
+
+    #[test]
+    fn fallback_on_first_render_stops_remaining_probes() {
+        let mut budget = RenderEarlyBudget::new(true);
+        assert!(budget.allow_early(Some(Engine::Render)));
+        budget.note_result(Some(Engine::Render), false);
+        for rem in (0..4).rev() {
+            assert!(!budget.allow_early(Some(Engine::Render)));
+            assert!(!budget.has_later_inline(Some(Engine::Render), rem));
+        }
+        // Compute remains unaffected by a render fallback.
+        assert!(budget.allow_early(Some(Engine::Compute)));
+        assert!(budget.has_later_inline(Some(Engine::Compute), 1));
+    }
+
+    #[test]
+    fn without_rt_scheduler_keeps_unbounded_behavior() {
+        let mut budget = RenderEarlyBudget::new(false);
+        for i in 0..11usize {
+            let rem = 10 - i;
+            assert!(budget.allow_early(Some(Engine::Render)));
+            assert_eq!(budget.has_later_inline(Some(Engine::Render), rem), rem > 0);
+            budget.note_result(Some(Engine::Render), i != 0);
+        }
     }
 }

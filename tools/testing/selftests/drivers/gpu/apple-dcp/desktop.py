@@ -254,7 +254,8 @@ static bool pm_suspend_via_firmware(void) {return firmware_sleep;}
 #define spin_unlock_irqrestore(p,f) do {assert(*(p));*(p)=false;(void)(f);} while(0)
 struct device {int unused;};
 struct backlight_properties {int type,brightness,max_brightness,scale,state,power;};
-struct backlight_device {struct backlight_properties props;void *data;bool ops_lock,ops;};
+struct backlight_device {struct backlight_properties props;void *data;bool ops_lock,ops;struct device dev;};
+static void device_enable_async_suspend(struct device *dev) {(void)dev;}
 struct apple_dcp {
     int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;

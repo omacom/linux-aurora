@@ -1693,6 +1693,30 @@ static void macsmc_hwmon_add_temp_channel(struct macsmc_hwmon_sensors *temp,
 		sensor->attrs |= HWMON_T_LABEL;
 }
 
+static void macsmc_hwmon_label_discovered_temperatures(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	struct macsmc_hwmon_sensor *sensor;
+	const struct property *prop;
+	const char *entry, *label;
+
+	if (of_property_count_strings(np, "apple,temperature-labels") <= 0)
+		return;
+
+	of_property_for_each_string(np, "apple,temperature-labels", prop, entry) {
+		label = strchr(entry, ':');
+		if (!label || label - entry != 4)
+			continue;
+		label++;
+		if (!*label || strlen(label) >= MAX_LABEL_LENGTH)
+			continue;
+
+		sensor = macsmc_hwmon_find_temp(hwmon, _SMC_KEY(entry));
+		if (sensor)
+			strscpy(sensor->label, label, sizeof(sensor->label));
+	}
+}
+
 /* Discover reporting-only temperatures without a board-specific key table. */
 static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 {
@@ -1700,7 +1724,7 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	struct macsmc_hwmon_sensor *sensor;
 	struct apple_smc_key_info info;
 	smc_key key, previous = 0;
-	u32 i;
+	u32 i, lo, hi;
 	int ret;
 
 	if (!of_property_read_bool(hwmon->dev->of_node, "apple,discover-temperatures"))
@@ -1722,16 +1746,43 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	if (!hwmon->temp.sensors)
 		return -ENOMEM;
 
-	for (i = 0; i < smc->key_count; i++) {
+	/*
+	 * SMC key tables are strictly sorted by FourCC; binary-search for the
+	 * first key with leading byte >= 'T' instead of reading every earlier
+	 * key synchronously over the SMC mailbox.
+	 */
+	lo = 0;
+	hi = smc->key_count;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		ret = apple_smc_get_key_by_index(smc, mid, &key);
+		if (ret < 0)
+			return ret;
+		if ((key >> 24) < 'T')
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	if (lo > 0) {
+		ret = apple_smc_get_key_by_index(smc, lo - 1, &previous);
+		if (ret < 0)
+			return ret;
+		if ((previous >> 24) >= 'T')
+			return -EINVAL;
+	}
+
+	for (i = lo; i < smc->key_count; i++) {
 		ret = apple_smc_get_key_by_index(smc, i, &key);
 		if (ret < 0)
 			return ret;
 		/* SMC key tables are strictly ordered; reject duplicates as well. */
-		if (i && key <= previous)
+		if ((i > lo || lo > 0) && key <= previous)
 			return -EINVAL;
 		previous = key;
 		if ((key >> 24) < 'T')
-			continue;
+			return -EINVAL;
 		if ((key >> 24) > 'T')
 			break;
 
@@ -1757,6 +1808,8 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 			hwmon->die_count++;
 		}
 	}
+
+	macsmc_hwmon_label_discovered_temperatures(hwmon);
 
 	return 0;
 }
@@ -3036,6 +3089,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	device_enable_async_suspend(hwmon->dev);
+
 	dev_dbg(hwmon->dev, "Registered SMC hwmon device. Sensors:\n");
 	dev_dbg(hwmon->dev,
 		"Current: %d, Fans: %d, Power: %d, Temperature: %d, Voltage: %d",
@@ -3095,6 +3150,7 @@ static struct platform_driver macsmc_hwmon_driver = {
 	.driver = {
 		.name = "macsmc-hwmon",
 		.of_match_table = macsmc_hwmon_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&macsmc_hwmon_pm_ops),
 	},
 };

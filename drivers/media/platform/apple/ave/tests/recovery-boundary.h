@@ -92,7 +92,7 @@ struct ave_dev {
 	unsigned int n_darts;
 	void *dart_regs[2];
 	u32 dart_sid[2], dart_sid_mask[2];
-	void *wq, *m2m_dev, *coproc, *mbox;
+	void *wq, *m2m_dev, *mctf_m2m, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;
 	u32 data_crc;

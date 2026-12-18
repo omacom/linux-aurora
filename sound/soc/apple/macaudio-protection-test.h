@@ -868,6 +868,31 @@ static void macaudio_spk_hibernation_floors(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
 }
 
+/* Hibernation restore also freezes userspace and must floor before the freeze */
+static void macaudio_spk_restore_prepare_floors(struct kunit *test)
+{
+	struct macaudio_test_spk t;
+	unsigned int sleeps;
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+	sleeps = READ_ONCE(t.ma->pm_sleeps);
+
+	KUNIT_EXPECT_EQ(test, macaudio_pm_notify(&t.ma->pm_nb, PM_RESTORE_PREPARE, NULL),
+			NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(t.ma->pm_sleeps), sleeps + 1);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(t.ma->pm_quiesced));
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&t.ma->spk_lease_timer));
+	macaudio_test_expect_vols(test, &t, 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
+
+	KUNIT_EXPECT_EQ(test, macaudio_pm_notify(&t.ma->pm_nb, PM_POST_RESTORE, NULL), NOTIFY_OK);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t.ma->pm_quiesced));
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+}
+
 /* The floor runs first in the sleep notifier chain */
 static void macaudio_spk_sleep_notifier_is_first(struct kunit *test)
 {
@@ -1466,6 +1491,7 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_amp_gain_is_fixed),
 	KUNIT_CASE(macaudio_spk_sleep_closes_the_gate_first),
 	KUNIT_CASE(macaudio_spk_hibernation_floors),
+	KUNIT_CASE(macaudio_spk_restore_prepare_floors),
 	KUNIT_CASE(macaudio_spk_sleep_notifier_is_first),
 	KUNIT_CASE(macaudio_spk_sleep_skips_a_card_without_speakers),
 	KUNIT_CASE(macaudio_spk_refused_starts_are_counted),

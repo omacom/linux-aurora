@@ -583,6 +583,7 @@ const PB_INITBM_OFF: usize = super::hw::sizes::PB_SLOTS * PB_MANAGER_STRIDE;
 const PB_CACHED_SIZE: usize = PB_INITBM_OFF + 0x100;
 const PB_PAGES_GPU_STRIDE: u64 = super::fw::buffer::PAGE_LIST_SIZE as u64 + super::hw::PAGE;
 const _: () = assert!(PB_MANAGER_STRIDE >= super::fw::buffer::pb_manager::SIZE);
+const _: () = assert!(super::hw::client::SCENE_LIST + super::fw::buffer::SCENE_LIST_SIZE as u64 <= super::hw::client::CT_META);
 const _: () = assert!(PB_MANAGER_STRIDE % 128 == 0);
 const _: () = assert!(PB_CACHED_SIZE <= super::hw::PAGE as usize);
 
@@ -1097,7 +1098,7 @@ impl ComputeArena {
         let cmds = factory.compute_cmds(hw_slot)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_in(&mut objects, factory, local as u64, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
@@ -1693,6 +1694,7 @@ pub(crate) struct ScsPools {
 
 pub(crate) struct RenderInner {
     pub(crate) passes: KVec<PassSlot>,
+    pub(crate) ct: Option<Arc<super::object::FwObject>>,
     pub(crate) pools: PoolSet,
     /// Device-wide physical PB/UMA allocator slots `[home, alt]` bound to `pools.unit(0..2)`.
     pub(crate) base_pb_slots: [usize; BASE_PB_SLOTS],
@@ -1704,6 +1706,7 @@ pub(crate) struct RenderInner {
     pub(crate) tilemap_last: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) tilemap_clean: [AtomicU64; BASE_RENDER_SLOTS],
     pub(crate) heap_dirty: [AtomicU64; BASE_RENDER_SLOTS],
+    pub(crate) ct_meta_dirty: [AtomicU64; BASE_RENDER_SLOTS],
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1716,6 +1719,7 @@ pub(crate) struct PassDirty<'a> {
     pub(crate) tilemap_last: &'a AtomicU64,
     pub(crate) tilemap_clean: &'a AtomicU64,
     pub(crate) heap: &'a AtomicU64,
+    pub(crate) ct_meta: &'a AtomicU64,
 }
 impl RenderArena {
     fn new(
@@ -1729,13 +1733,29 @@ impl RenderArena {
         let mut passes = KVec::with_capacity(BASE_RENDER_SLOTS, GFP_KERNEL)?;
         for k in 0..BASE_RENDER_SLOTS {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
         }
+        let ct = if factory.cluster_meta_size > 0 {
+            Some(super::graph::alloc(
+                &mut objects,
+                super::hw::client::CT_SIZE as usize,
+                super::object::Class::Shared,
+                super::graph::Client::nc(super::hw::client::CT),
+                0,
+                false,
+            )?)
+        } else {
+            None
+        };
         let pools = PoolSet::new_with_slots_shrinkable(&mut objects, factory, vm, base_pb_slots)?;
         objects.finish_private()?;
         Ok(Arc::new(
             Self(crate::cleanup::Deferred::new(RenderInner {
                 passes,
+                ct,
                 pools,
                 base_pb_slots,
                 scs: SetOnce::new(),
@@ -1744,6 +1764,7 @@ impl RenderArena {
                 tilemap_last: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 tilemap_clean: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 heap_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
+                ct_meta_dirty: [const { AtomicU64::new(0) }; BASE_RENDER_SLOTS],
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -1853,6 +1874,7 @@ pub(crate) struct RenderExtInner {
     pub(crate) tilemap_last: KVec<AtomicU64>,
     pub(crate) tilemap_clean: KVec<AtomicU64>,
     pub(crate) heap_dirty: KVec<AtomicU64>,
+    pub(crate) ct_meta_dirty: KVec<AtomicU64>,
     _objects: Objects,
     _bind: mmu::VmBind,
     _live: Arc<super::vm::LiveToken>,
@@ -1873,14 +1895,19 @@ impl RenderExtArena {
         let mut tilemap_last = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut tilemap_clean = KVec::with_capacity(count, GFP_KERNEL)?;
         let mut heap_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
+        let mut ct_meta_dirty = KVec::with_capacity(count, GFP_KERNEL)?;
         for k in slots.clone() {
             let cmds = factory.pass_cmds(k)?;
-            passes.push(PassSlot::new(&mut objects, k as u64, 1, &cmds)?, GFP_KERNEL)?;
+            passes.push(
+                PassSlot::new(&mut objects, k as u64, 1, &cmds, factory.cluster_meta_size)?,
+                GFP_KERNEL,
+            )?;
             tpc_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_last.push(AtomicU64::new(0), GFP_KERNEL)?;
             tilemap_clean.push(AtomicU64::new(0), GFP_KERNEL)?;
             heap_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
+            ct_meta_dirty.push(AtomicU64::new(0), GFP_KERNEL)?;
         }
         objects.finish_private()?;
         Ok(Arc::new(
@@ -1892,6 +1919,7 @@ impl RenderExtArena {
                 tilemap_last,
                 tilemap_clean,
                 heap_dirty,
+                ct_meta_dirty,
                 _objects: objects,
                 _bind: bind.clone(),
                 _live: live.clone(),
@@ -2026,6 +2054,7 @@ impl PassOwnerArena {
                     tilemap_last: arena.tilemap_last.get(k)?,
                     tilemap_clean: arena.tilemap_clean.get(k)?,
                     heap: arena.heap_dirty.get(k)?,
+                    ct_meta: arena.ct_meta_dirty.get(k)?,
                 },
             )),
             Self::Ext(arena) => {
@@ -2038,6 +2067,7 @@ impl PassOwnerArena {
                         tilemap_last: arena.tilemap_last.get(idx)?,
                         tilemap_clean: arena.tilemap_clean.get(idx)?,
                         heap: arena.heap_dirty.get(idx)?,
+                        ct_meta: arena.ct_meta_dirty.get(idx)?,
                     },
                 ))
             }
@@ -3591,6 +3621,7 @@ impl Prepared {
                 tilemap_last: &base.tilemap_last[k],
                 tilemap_clean: &base.tilemap_clean[k],
                 heap: &base.heap_dirty[k],
+                ct_meta: &base.ct_meta_dirty[k],
             })
         } else {
             let (tier, idx) = self.render_ext_for(k).ok_or(EINVAL)?;
@@ -3600,15 +3631,28 @@ impl Prepared {
                 tilemap_last: &tier.tilemap_last[idx],
                 tilemap_clean: &tier.tilemap_clean[idx],
                 heap: &tier.heap_dirty[idx],
+                ct_meta: &tier.ct_meta_dirty[idx],
             })
         }
     }
+    /// The VM's shared 64-segment clustered tilemap buffer, if vertex clustering is supported.
+    pub(crate) fn render_ct(&self) -> Option<&super::object::FwObject> {
+        self.render.as_ref()?.ct.as_deref()
+    }
     /// Updates dirty high-water marks and last-used spans for pass slot `k` (base or extension).
-    pub(crate) fn set_pass_dirty(&self, k: usize, tpc: u64, tilemap: u64, heap: u64) -> Result {
+    pub(crate) fn set_pass_dirty(
+        &self,
+        k: usize,
+        tpc: u64,
+        tilemap: u64,
+        heap: u64,
+        ct_meta: u64,
+    ) -> Result {
         let pass = self.render_pass(k)?;
         if tpc > pass.tpc.size as u64
             || tilemap > pass.tilemap.size as u64
             || heap > pass.heap.size as u64
+            || (ct_meta != 0 && pass.ct_meta.as_deref().is_none_or(|m| ct_meta > m.size as u64))
         {
             return Err(E2BIG);
         }
@@ -3618,6 +3662,7 @@ impl Prepared {
         dirty.tilemap_last.store(tilemap, Ordering::Relaxed);
         dirty.tilemap_clean.store(0, Ordering::Relaxed);
         dirty.heap.fetch_max(heap, Ordering::Relaxed);
+        dirty.ct_meta.fetch_max(ct_meta, Ordering::Relaxed);
         Ok(())
     }
     /// The arena owning render pass slot `k`.

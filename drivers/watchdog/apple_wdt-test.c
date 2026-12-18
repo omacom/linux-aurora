@@ -664,6 +664,118 @@ static void apple_wdt_test_route_reset(struct kunit *test)
 	ctx->wdt.reconfig = NULL;
 }
 
+/*
+ * Restore must disarm a live SMC AP deadline even when the hibernated image
+ * did not have hib_backstop set (for example, when the restore kernel armed
+ * the backstop before jumping into the image).
+ */
+static void apple_wdt_test_restore_smc_deadline_unflagged_idle(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000008;
+	u32 deadline = 1234;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	wdt->deadline = (void __iomem __force *)&deadline;
+	wdt->hib_backstop = false;
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, 0);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_restore(ctx->dev), 0);
+
+	KUNIT_EXPECT_EQ(test, deadline, 0U);
+	KUNIT_EXPECT_FALSE(test, wdt->hib_backstop);
+	KUNIT_EXPECT_FALSE(test, watchdog_hw_running(&wdt->wdd));
+	apple_wdt_test_check(test);
+
+	wdt->deadline = NULL;
+	wdt->reconfig = NULL;
+}
+
+static void apple_wdt_test_restore_smc_deadline_unflagged_active(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000008;
+	u32 deadline = 1234;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	wdt->deadline = (void __iomem __force *)&deadline;
+	wdt->hib_backstop = false;
+	wdt->wdd.timeout = 45;
+	set_bit(WDOG_ACTIVE, &wdt->wdd.status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, 0);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_restore(ctx->dev), 0);
+
+	KUNIT_EXPECT_EQ(test, deadline, 0U);
+	KUNIT_EXPECT_FALSE(test, wdt->hib_backstop);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      45 * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+	apple_wdt_test_check(test);
+
+	wdt->deadline = NULL;
+	wdt->reconfig = NULL;
+}
+
+/*
+ * On WD2 simple-reconfig, restoring with an active watchdog must clear
+ * hib_backstop so a subsequent freeze does not leave the shorter runtime
+ * watchdog ticking during snapshot creation.
+ */
+static void apple_wdt_test_restore_wd2_backstop_active(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000018;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	wdt->hib_backstop = true;
+	wdt->wdd.timeout = 30;
+	set_bit(WDOG_ACTIVE, &wdt->wdd.status);
+	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_restore(ctx->dev), 0);
+
+	KUNIT_EXPECT_FALSE(test, wdt->hib_backstop);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BITE_TIME, U32_MAX);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME,
+			      30 * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+	apple_wdt_test_check(test);
+
+	wdt->reconfig = NULL;
+}
+
+/*
+ * If the image saved hib_backstop + WDOG_HW_RUNNING for an idle watchdog but
+ * the restore kernel left WD2 disarmed, restore must clear both rather than
+ * re-arming an unowned watchdog.
+ */
+static void apple_wdt_test_restore_wd2_backstop_disarmed_idle(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct apple_wdt *wdt = &ctx->wdt;
+	u32 reconfig = 0xa0000018;
+
+	wdt->reconfig = (void __iomem __force *)&reconfig;
+	wdt->hib_backstop = true;
+	set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CTRL, 0);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_restore(ctx->dev), 0);
+
+	KUNIT_EXPECT_FALSE(test, wdt->hib_backstop);
+	KUNIT_EXPECT_FALSE(test, watchdog_hw_running(&wdt->wdd));
+	apple_wdt_test_check(test);
+
+	wdt->reconfig = NULL;
+}
+
 static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_start),
 	KUNIT_CASE(apple_wdt_test_stop),
@@ -684,6 +796,10 @@ static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd2),
 	KUNIT_CASE(apple_wdt_test_wd2_reconfig_ops),
 	KUNIT_CASE(apple_wdt_test_route_reset),
+	KUNIT_CASE(apple_wdt_test_restore_smc_deadline_unflagged_idle),
+	KUNIT_CASE(apple_wdt_test_restore_smc_deadline_unflagged_active),
+	KUNIT_CASE(apple_wdt_test_restore_wd2_backstop_active),
+	KUNIT_CASE(apple_wdt_test_restore_wd2_backstop_disarmed_idle),
 	{}
 };
 

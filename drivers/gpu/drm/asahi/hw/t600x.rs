@@ -139,14 +139,21 @@ pub(crate) const HWCONFIG_T6002: super::HwConfig = HwConfig {
     sram_base: None,
     sram_size: None,
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    v27_2: None,
+    v27_2: Some(HwConfigV27_2 {
+        registers: REGISTERS_V27_2_T6002,
+        writable: WRITABLE_V27_2_T6002,
+        active_mccs: Some(ACTIVE_MCCS_V27_2_T6002),
+    }),
 };
 
-/// Memory cache controllers (MCCs) on single-die T600x SoCs.
+/// Memory cache controllers (MCCs) on T600x SoCs (T6002 has 8 per die).
 const MCC_COUNT_T6000: usize = 4;
 const MCC_COUNT_T6001: usize = 8;
+const MCC_COUNT_T6002: usize = 16;
 
 pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
+    // Parked and restarted as on T6000. Its sleep controller is still untested.
+    sleep_restart: true,
     chip_id: 0x6001,
     gpu_variant: GpuVariant::C,
     gpu_core: GpuCore::G13C,
@@ -168,7 +175,7 @@ pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
 
 pub(crate) const HWCONFIG_T6000: super::HwConfig = HwConfig {
     chip_id: 0x6000,
-    // Qualified on the M1 Pro alone; T6001 and T6002 have no sleep controller.
+    // Qualified on the M1 Pro; T6001 shares the path untested, T6002 has no sleep controller.
     sleep_restart: true,
     gpu_variant: GpuVariant::S,
     gpu_core: GpuCore::G13S,
@@ -201,6 +208,25 @@ const fn reg(
         size,
         relative,
         install,
+        die_stride: 0,
+    }
+}
+
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const fn reg_dual(
+    slot: usize,
+    base: RegisterBaseV27_2,
+    size: u32,
+    relative: u64,
+    install: Option<u64>,
+) -> RegisterV27_2 {
+    RegisterV27_2 {
+        slot,
+        base,
+        size,
+        relative,
+        install,
+        die_stride: DIE_STRIDE_V27_2,
     }
 }
 
@@ -254,11 +280,42 @@ const REGISTERS_V27_2_T6001: &[RegisterV27_2] = {
     ]
 };
 
+/// The firmware 27.2 register table for T6002 (G13D, M1 Ultra): T6001's windows plus the
+/// die-1 analog temperature controller mapped contiguously in slot 1 (`0x28e494000` and
+/// `0x228e494000`, `0x4000` per die), the die-1 NIA special-agent idle register (slot 7),
+/// and the die-1 ANE doorbell (slot 13, unmapped).
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const REGISTERS_V27_2_T6002: &[RegisterV27_2] = {
+    use RegisterBaseV27_2::{Physical, Sgx};
+    &[
+        reg(0, Physical(0x28e104000), 0x4000, 0, Some(0)), // AIC software interrupt
+        reg_dual(1, Physical(0x28e494000), 0x4000, 0, Some(0)), // Analog temperature controller (die 0 + die 1)
+        reg(3, Physical(0x200004000), 0x14000, 0, None),   // Memory cache (bank 0)
+        reg(6, Physical(0x2643c4000), 0x1000, 0, Some(0)), // NIA special-agent idle die 0
+        reg(7, Physical(0x22643c4000), 0x1000, 0, Some(0)), // NIA special-agent idle die 1
+        reg(9, Physical(0x28e3d0000), 0x1000, 0, Some(0x10_0000)), // Push telemetry
+        reg(10, Physical(0x28e3c0000), 0x2000, 0, Some(0)), // Push telemetry readback
+        reg(12, Physical(0x28545c000), 0x4000, 0, None),    // ANE0 doorbell
+        reg(13, Physical(0x228545c000), 0x4000, 0, None),   // ANE1 doorbell
+        reg(17, Sgx(0), 0x20000, 0, Some(0)),               // GPU core
+        reg(31, Sgx(0xd04000), 0xc000, 0xd04000, Some(0)),  // Fender configuration
+        reg(32, Sgx(0xd61000), 0x1000, 0xd61000, Some(0)),  // GIFAF
+        reg(34, Sgx(0xd10000), 0x4000, 0xd10000, Some(0)),  // CPMS
+        reg(37, Sgx(0xe10000), 0x1000, 0xe10000, Some(0)),  // Fender scratch RAM
+        reg(38, Sgx(0xd18000), 0x4000, 0xd18000, Some(0)),  // Fender clock/power
+        reg(40, Sgx(0xd00000), 0x4000, 0xd00000, Some(0)),  // Fender multi-GPU configuration
+        reg(44, Sgx(0xd80000), 0x8000, 0, Some(0)),         // Metrology sensors
+    ]
+};
+
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const ACTIVE_MCCS_V27_2_T6000: u64 = (1 << MCC_COUNT_T6000) - 1;
 
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const ACTIVE_MCCS_V27_2_T6001: u64 = (1 << MCC_COUNT_T6001) - 1;
+
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const ACTIVE_MCCS_V27_2_T6002: u64 = (1 << MCC_COUNT_T6002) - 1;
 
 /// Slots of the T600x 27.2 register table whose mode is read-write: T8103's set plus slot 9
 /// (push telemetry dashboard). Analog temperature (1) and telemetry readback (10) stay read-only.
@@ -277,3 +334,7 @@ const WRITABLE_V27_2_T600X: u64 = {
     }
     mask
 };
+
+/// T6002 adds slot 13 (ANE1 doorbell) as read-write.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const WRITABLE_V27_2_T6002: u64 = WRITABLE_V27_2_T600X | (1 << 13);

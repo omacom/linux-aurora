@@ -19,6 +19,7 @@ PROFILE = (ROOT / "drivers/soc/apple/profile.rs").read_text()
 
 SEP_DART = "/soc/iommu@29cac0000"
 SEP = "/soc/sep@29e400000"
+SPI1 = "/soc/spi@289104000"
 BUS = "/soc/spi@289108000"
 SPI4 = "/soc/spi@289110000"
 CLKREF = "/clock-ref"
@@ -118,6 +119,7 @@ class T6030SepTest(unittest.TestCase):
         self.assertEqual(self.irqs(dtb, BUS), [876])
         clkref = int(self.prop(dtb, CLKREF, "phandle")[0], 16)
         self.assertEqual(self.prop(dtb, CLKREF, "clock-frequency", "u"), ["24000000"])
+        self.assertEqual(self.cells(dtb, SPI1, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, BUS, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SPI4, "clocks"), [clkref])
         self.assertEqual(self.cells(dtb, SENSOR, "reg"), [0])

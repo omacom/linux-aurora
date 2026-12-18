@@ -33,7 +33,7 @@ struct ave_transport { bool scratch_halt; };
 struct ave_abi { const struct ave_transport *transport; };
 struct ave_layout { const struct ave_abi *abi; };
 enum ave_fw_state { AVE_FW_OFF, AVE_FW_RUNNING, AVE_FW_HALTED, AVE_FW_BROKEN };
-struct ave_dev { struct scheduler *m2m_dev; int hw_lock; const struct ave_layout *layout; enum ave_fw_state fw_state; };
+struct ave_dev { struct scheduler *m2m_dev; struct scheduler *mctf_m2m; int hw_lock; const struct ave_layout *layout; enum ave_fw_state fw_state; };
 struct device { struct ave_dev *data; };
 static int shutdown_error;
 static unsigned closes, halts, releases, wakes;
@@ -47,10 +47,13 @@ static void v4l2_m2m_resume(struct scheduler *s) {
     assert(s->stopped); s->stopped = false; s->restarts++;
 }
 static void ave_v4l2_suspend(struct ave_dev *a) {
-    assert(a->hw_lock && a->m2m_dev->stopped); closes++;
+    assert(a->hw_lock && a->m2m_dev->stopped &&
+           (!a->mctf_m2m || a->mctf_m2m->stopped));
+    closes++;
 }
 static int ave_fw_shutdown(struct ave_dev *a) {
-    assert(a->hw_lock && a->m2m_dev->stopped && closes > halts);
+    assert(a->hw_lock && a->m2m_dev->stopped &&
+           (!a->mctf_m2m || a->mctf_m2m->stopped) && closes > halts);
     halts++;
     /* A hung 6070 firmware that could be stopped ends up halted, unconfirmed. */
     if (!shutdown_error && a->fw_state == AVE_FW_BROKEN)
@@ -109,7 +112,17 @@ int main(void) {
     a.fw_state = AVE_FW_HALTED;
     assert(ave_suspend(&d) == 0 && releases == 2);
     assert(ave_resume(&d) == 0 && wakes == 7);
-    puts("AVE PM: normal/repeated sleep, halt refusal, error propagation, rollback, retry, boot-buffer release and hung-stop retention passed");
+    /* When MCTF is registered, both m2m schedulers pause, roll back, and resume together. */
+    struct scheduler mctf = {0};
+    a.mctf_m2m = &mctf;
+    shutdown_error = -EBUSY;
+    assert(ave_suspend(&d) == -EBUSY && !s.stopped && !mctf.stopped);
+    assert(mctf.pauses == 1 && mctf.restarts == 1);
+    shutdown_error = 0;
+    assert(ave_suspend(&d) == 0 && s.stopped && mctf.stopped);
+    assert(ave_resume(&d) == 0 && !s.stopped && !mctf.stopped);
+    assert(mctf.pauses == 2 && mctf.restarts == 2 && wakes == 8);
+    puts("AVE PM: normal/repeated sleep, halt refusal, error propagation, rollback, retry, boot-buffer release, hung-stop retention and MCTF sync passed");
 }
 '''
 

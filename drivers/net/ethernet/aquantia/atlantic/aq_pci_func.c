@@ -318,6 +318,8 @@ static int aq_pci_probe(struct pci_dev *pdev,
 
 	aq_drvinfo_init(ndev);
 
+	device_set_wakeup_enable(&pdev->dev, !!aq_nic_get_cfg(self)->wol);
+
 	return 0;
 
 err_register:
@@ -391,7 +393,7 @@ static int aq_suspend_common(struct device *dev)
 	if (netif_running(nic->ndev))
 		aq_nic_stop(nic);
 
-	aq_nic_deinit(nic, !nic->aq_hw->aq_nic_cfg->wol);
+	aq_nic_deinit(nic, !(nic->aq_hw->aq_nic_cfg->wol && device_may_wakeup(dev)));
 	aq_nic_set_power(nic);
 
 	rtnl_unlock();

@@ -90,7 +90,9 @@ properties:
       sleep data the driver still marks untested, deep sleep is then offered,
       is the default and commits, with no opt-in. Without it, such a SoC's
       deep sleep is offered only on request and stops before the commit
-      unless that is requested too.
+      unless that is requested too. The display coprocessors also require
+      this flag to use their static power layouts for firmware 27 sleep
+      and idle transitions.
 
 required:
   - compatible

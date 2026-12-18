@@ -181,10 +181,11 @@ static u64 hibernate_boot_layout(void)
 		h = hibernate_platform->layout(h, &lay);
 
 	for_each_of_cpu_node(np) {
-		if (of_property_read_u64(np, "cpu-release-addr", &rel))
+		if (of_property_read_u64(np, "cpu-release-addr", &rel) || !rel)
 			continue;
 		hwid = of_get_cpu_hwid(np, 0);
-		kept = hibernate_platform_pfn_nosave(PHYS_PFN(rel));
+		kept = !memblock_is_map_memory(rel) ||
+		       hibernate_platform_pfn_nosave(PHYS_PFN(rel));
 		if (lay.have_base)
 			rel -= lay.base;
 		h = arm64_hibernate_layout_mix(h, &hwid, sizeof(hwid));

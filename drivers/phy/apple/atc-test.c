@@ -2030,6 +2030,182 @@ static void atcphy_test_t6030_restore_dp_mode_fail(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_state_forgotten);
 }
 
+struct atcphy_test_sleep_flags {
+	bool fw_resume;
+	bool cold_restore;
+};
+
+static bool atcphy_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct atcphy_test_sleep_flags *flags = test->priv;
+
+	return flags->fw_resume;
+}
+
+static bool atcphy_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct atcphy_test_sleep_flags *flags = test->priv;
+
+	return flags->cold_restore;
+}
+
+/*
+ * A cold hibernation restore resets the PHY power domains across reboot even
+ * though pm_resume_via_firmware() is false. Ensure restore_noirq marks
+ * pd_was_off (and clears pd_state_forgotten) for restore-capable variants,
+ * while leaving s2idle/thaw, cio_sleep.prepared, and T8152 untouched.
+ */
+static void atcphy_test_resume_noirq_hibernation_cold_restore(struct kunit *test)
+{
+	static const struct {
+		const struct atcphy_hw *hw;
+		const char *compat;
+		bool expect_pd_off;
+	} cases[] = {
+		{ &atcphy_hw_t8103, NULL, true },
+		{ &atcphy_hw_t8122, NULL, true },
+		{ &atcphy_hw_t6030, NULL, true },
+		{ &atcphy_hw_t8132, NULL, true },
+		{ &atcphy_hw_t8140, NULL, true },
+		{ &atcphy_hw_t8142, "apple,t8142-atcphy", true },
+		{ &atcphy_hw_t8152, NULL, false },
+	};
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t6030_pd_off(test, APPLE_ATCPHY_MODE_DP,
+								     true);
+	struct atcphy_test_sleep_flags flags = {};
+	struct atcphy_test_configure config = {};
+
+	test->priv = &flags;
+	kunit_activate_static_stub(test, atcphy_resume_via_firmware,
+				   atcphy_test_resume_via_firmware);
+	kunit_activate_static_stub(test, atcphy_hibernate_restored_cold,
+				   atcphy_test_hibernate_restored_cold);
+
+	/*
+	 * Cold hibernation restore: fw_resume=false, cold_restore=true.
+	 * .restore_noirq marks pd_was_off; .resume_noirq and .thaw_noirq must
+	 * ignore the sticky cold_restore flag so later s2idle or refused-s2ram
+	 * wakes do not tear down live controllers.
+	 */
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct property compatible = { .name = "compatible" };
+		struct device_node np = { .properties = &compatible };
+
+		atcphy->hw = cases[i].hw;
+		atcphy->np = NULL;
+		if (cases[i].compat) {
+			compatible.value = (void *)cases[i].compat;
+			compatible.length = strlen(cases[i].compat) + 1;
+			atcphy->np = &np;
+		}
+		atcphy->cio_sleep.prepared = false;
+		atcphy->pd_was_off = false;
+		atcphy->pd_state_forgotten = true;
+
+		KUNIT_EXPECT_EQ(test, atcphy_sleep_resume_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+		KUNIT_EXPECT_TRUE(test, atcphy->pd_state_forgotten);
+
+		KUNIT_EXPECT_EQ(test, atcphy_resume_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+		KUNIT_EXPECT_TRUE(test, atcphy->pd_state_forgotten);
+
+		KUNIT_EXPECT_EQ(test, atcphy_restore_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_EQ(test, atcphy->pd_was_off, cases[i].expect_pd_off);
+		KUNIT_EXPECT_EQ(test, atcphy->pd_state_forgotten, !cases[i].expect_pd_off);
+	}
+
+	/* ACIO-managed sleep handoff owns PHY restore itself. */
+	atcphy->hw = &atcphy_hw_t6030;
+	atcphy->np = NULL;
+	atcphy->cio_sleep.prepared = true;
+	atcphy->pd_was_off = false;
+	atcphy->pd_state_forgotten = false;
+	KUNIT_EXPECT_EQ(test, atcphy_restore_noirq(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+	atcphy->cio_sleep.prepared = false;
+
+	/* In-place thaw / test_resume / s2idle: neither fw_resume nor cold_restore. */
+	flags.fw_resume = false;
+	flags.cold_restore = false;
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct property compatible = { .name = "compatible" };
+		struct device_node np = { .properties = &compatible };
+
+		atcphy->hw = cases[i].hw;
+		atcphy->np = NULL;
+		if (cases[i].compat) {
+			compatible.value = (void *)cases[i].compat;
+			compatible.length = strlen(cases[i].compat) + 1;
+			atcphy->np = &np;
+		}
+		atcphy->pd_was_off = false;
+		atcphy->pd_state_forgotten = false;
+
+		KUNIT_EXPECT_EQ(test, atcphy_restore_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+
+		KUNIT_EXPECT_EQ(test, atcphy_resume_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+
+		KUNIT_EXPECT_EQ(test, atcphy_sleep_resume_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+	}
+
+	/* Firmware deep sleep marks pd_was_off on .resume_noirq, not .restore_noirq. */
+	flags.fw_resume = true;
+	flags.cold_restore = false;
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct property compatible = { .name = "compatible" };
+		struct device_node np = { .properties = &compatible };
+
+		atcphy->hw = cases[i].hw;
+		atcphy->np = NULL;
+		if (cases[i].compat) {
+			compatible.value = (void *)cases[i].compat;
+			compatible.length = strlen(cases[i].compat) + 1;
+			atcphy->np = &np;
+		}
+		atcphy->pd_was_off = false;
+		atcphy->pd_state_forgotten = true;
+
+		KUNIT_EXPECT_EQ(test, atcphy_restore_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+		KUNIT_EXPECT_TRUE(test, atcphy->pd_state_forgotten);
+
+		KUNIT_EXPECT_EQ(test, atcphy_sleep_resume_noirq(atcphy->dev), 0);
+		KUNIT_EXPECT_EQ(test, atcphy->pd_was_off, cases[i].expect_pd_off);
+		KUNIT_EXPECT_EQ(test, atcphy->pd_state_forgotten, !cases[i].expect_pd_off);
+	}
+
+	/* End-to-end restore_noirq -> restore replays the tracked DP mode on cold restore. */
+	flags.fw_resume = false;
+	flags.cold_restore = true;
+	atcphy->hw = &atcphy_hw_t6030;
+	atcphy->np = NULL;
+	atcphy->dp_only = true;
+	atcphy->mode = APPLE_ATCPHY_MODE_DP;
+	atcphy->pd_was_off = false;
+	atcphy->pd_state_forgotten = false;
+	KUNIT_EXPECT_EQ(test, atcphy_restore_noirq(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_was_off);
+
+	kunit_deactivate_static_stub(test, atcphy_resume_via_firmware);
+	kunit_deactivate_static_stub(test, atcphy_hibernate_restored_cold);
+	test->priv = &config;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, config.calls, 1U);
+	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_state_forgotten);
+}
+
 static void atcphy_test_t8103_usb3_machine_scope(struct kunit *test)
 {
 	static const struct {
@@ -2222,6 +2398,7 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8132_restore_mode),
 	KUNIT_CASE(atcphy_test_t6030_restore_pipe_park_fail),
 	KUNIT_CASE(atcphy_test_t6030_restore_dp_mode_fail),
+	KUNIT_CASE(atcphy_test_resume_noirq_hibernation_cold_restore),
 #ifdef CONFIG_SUSPEND
 	KUNIT_CASE(atcphy_test_t8132_system_suspend),
 	KUNIT_CASE(atcphy_test_cio_pd_hold_eligibility),
@@ -3021,10 +3198,82 @@ static void atcphy_test_dpphy_submode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(phy, PHY_MODE_USB_HOST, 0, &opts), -EINVAL);
 }
 
+static void atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8103_dp(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	void *pipe = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	void __iomem *core = atcphy->regs.core;
+	void __iomem *pipe_io;
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	KUNIT_ASSERT_NOT_NULL(test, pipe);
+	pipe_io = (__force void __iomem *)pipe;
+	atcphy->regs.pipehandler = pipe_io;
+	phy_set_drvdata(phy, atcphy);
+
+	/*
+	 * Simulate T6000/T8103 in USB3_DP: first host BIST leaves every BIST
+	 * register clean so a second BIST after DP-preserving usb3_power_off()
+	 * starts from the exact same post-reset state.
+	 */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	writel(ACIOPHY_TOP_PHY_STAT_LN0_UNK0, core + ACIOPHY_TOP_PHY_STAT);
+	writel(PIPEHANDLER_NATIVE_RESET | FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 2),
+	       pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE);
+
+	KUNIT_EXPECT_EQ(test, atcphy_configure_pipehandler_usb3_host_t8103(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_CIOPHY_CFG1), 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_OV_CFG), 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_PHY_CFG0) &
+			(u32)ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N, 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_PHY_CFG1) &
+			(u32)ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN, 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/* Park PIPE via usb3_power_off() in USB3_DP; DP lanes stay active. */
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_NE(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/* Second BIST succeeds and leaves BIST registers clean. */
+	KUNIT_EXPECT_EQ(test, atcphy_configure_pipehandler_usb3_host_t8103(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_CIOPHY_CFG1), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/*
+	 * A PIPE/BIST-only failure sets mode_dirty + pipe_dirty; parking via
+	 * usb3_power_off() clears both without dropping USB3_DP, whereas a real
+	 * lane-dirty mark (pipe_dirty == false) is preserved.
+	 */
+	atcphy->mode_dirty = true;
+	atcphy->pipe_dirty = true;
+	atcphy->pipe_pending = true;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_FALSE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
+
+	atcphy->mode_dirty = true;
+	atcphy->pipe_dirty = false;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
+}
+
 static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop),
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
 	KUNIT_CASE(atcphy_test_dpphy_submode),
+	KUNIT_CASE(atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery),
 	{}
 };
 

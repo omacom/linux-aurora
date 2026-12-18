@@ -2,6 +2,7 @@
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/dma-map-ops.h>
+#include <drm/drm_drv.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "nouveau_drv.h"
@@ -15,7 +16,55 @@ struct nouveau_sgdma_be {
 	 */
 	struct ttm_tt ttm;
 	struct nouveau_mem *mem;
+	struct list_head mapped;
 };
+
+int
+nouveau_sgdma_populate(struct nouveau_drm *drm, struct ttm_tt *tt,
+		       struct ttm_operation_ctx *ctx)
+{
+	struct nouveau_sgdma_be *be = container_of(tt, struct nouveau_sgdma_be, ttm);
+	int idx, ret;
+
+	if (!drm_dev_enter(drm->dev, &idx))
+		return -ENODEV;
+	ret = ttm_pool_alloc(&drm->ttm.bdev.pool, tt, ctx);
+	if (!ret) {
+		mutex_lock(&drm->client_mutex);
+		list_add(&be->mapped, &drm->ttm.sgdma);
+		mutex_unlock(&drm->client_mutex);
+	}
+	drm_dev_exit(idx);
+	return ret;
+}
+
+void
+nouveau_sgdma_unpopulate(struct nouveau_drm *drm, struct ttm_tt *tt)
+{
+	struct nouveau_sgdma_be *be = container_of(tt, struct nouveau_sgdma_be, ttm);
+	int idx;
+	bool live = drm_dev_enter(drm->dev, &idx);
+
+	mutex_lock(&drm->client_mutex);
+	if (!live)
+		ttm_pool_unmap_dma(&drm->ttm.bdev.pool, tt);
+	list_del(&be->mapped);
+	mutex_unlock(&drm->client_mutex);
+
+	ttm_pool_free(&drm->ttm.bdev.pool, tt);
+	if (live)
+		drm_dev_exit(idx);
+}
+
+void
+nouveau_sgdma_unmap_all(struct nouveau_drm *drm)
+{
+	struct nouveau_sgdma_be *be;
+
+	lockdep_assert_held(&drm->client_mutex);
+	list_for_each_entry(be, &drm->ttm.sgdma, mapped)
+		ttm_pool_unmap_dma(&drm->ttm.bdev.pool, &be->ttm);
+}
 
 void
 nouveau_sgdma_destroy(struct ttm_device *bdev, struct ttm_tt *ttm)

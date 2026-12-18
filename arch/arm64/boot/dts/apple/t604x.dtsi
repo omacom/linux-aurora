@@ -369,6 +369,11 @@
 	 * seconds; the E values are the idle cluster plus a quarter of the
 	 * four-core increase, since one E core does not register below
 	 * 2352 MHz.
+	 *
+	 * clock-latency-ns on opp_e uses a uniform 56 us conservative bound
+	 * matching the T6041 P-cluster maximum (56,000 ns) and M3-family
+	 * E-cluster maxima (46-57 us), avoiding the driver's 4 ms timeout
+	 * fallback (6 ms schedutil rate_limit_us).
 	 */
 	opp_e: opp-table-e {
 		compatible = "operating-points-v2";
@@ -377,30 +382,37 @@
 		opp01 {
 			opp-hz = /bits/ 64 <1020000000>;
 			opp-level = <1>;
+			clock-latency-ns = <56000>;
 		};
 		opp02 {
 			opp-hz = /bits/ 64 <1404000000>;
 			opp-level = <2>;
+			clock-latency-ns = <56000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1788000000>;
 			opp-level = <3>;
+			clock-latency-ns = <56000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <2112000000>;
 			opp-level = <4>;
+			clock-latency-ns = <56000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2352000000>;
 			opp-level = <5>;
+			clock-latency-ns = <56000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2532000000>;
 			opp-level = <6>;
+			clock-latency-ns = <56000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2592000000>;
 			opp-level = <7>;
+			clock-latency-ns = <56000>;
 		};
 	};
 

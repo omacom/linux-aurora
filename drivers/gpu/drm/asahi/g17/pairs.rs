@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Render pairs one logical render queue may hold: two on G17C and G17D (4+ clusters),
-//! one elsewhere.
+//! Render pairs one logical render queue may hold: two on G17C, G17D, and 4-cluster T6041
+//! `26B123` 32-core (4+ clusters), one elsewhere.
 //!
 //! A second pair lets one queue's depth run on two physical render rings. It comes only from
 //! surplus: the QID budget ([`super::kick::render_reserve`]) reserves one pair for every live
@@ -69,6 +69,11 @@ pub(crate) const fn render_depth_for(scratch_slots: usize, pairs_per_owner: u8) 
 pub(crate) fn select_board(board: &crate::g17::fw::m5::initdata::Board) {
     PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);
     COMPUTE_CHANNELS.store(board.compute_channels(), Relaxed);
+}
+
+/// Render pair count for a non-M5 GPU with `clusters` GPU clusters, set once at probe.
+pub(crate) fn select_clusters(clusters: u32) {
+    PAIRS.store(pairs_for_clusters(clusters), Relaxed);
 }
 
 /// Render pairs a logical render queue created now may hold.

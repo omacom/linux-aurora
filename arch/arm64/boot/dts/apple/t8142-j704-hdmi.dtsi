@@ -16,7 +16,7 @@
  * audio (dp-audio2/admac-dispext1: firmware-27 AV audio is not supported).
  *
  * Nodes follow Dmitriy's (dmitzsaz) J704 tree (wip/j704/display: t8142-display.dtsi,
- * t8142-j704-display.dtsi, t8142.dtsi ATC2/AOP pinctrl/PMP report); addresses,
+ * t8142-display.dtsi, t8142.dtsi ATC2/AOP pinctrl/PMP report); addresses,
  * IRQs and GPIOs checked against this machine's ADT (display-crossbar0 dfp atc2,
  * atc2-dpphy port-type 6, dp2hdmi-gpio0, aop-gpio 0x180824000 + arm-io base).
  */

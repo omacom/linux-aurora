@@ -291,6 +291,9 @@ mod g17 {
     pub(crate) mod context {
         pub(crate) type WorkStateLease = crate::WorkState;
     }
+    pub(crate) mod fence {
+        pub(crate) type WorkStateRef = std::sync::Arc<crate::WorkState>;
+    }
     pub(crate) mod pairs {
         pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
         pub(crate) fn sustained(_run: u8) -> bool { false }

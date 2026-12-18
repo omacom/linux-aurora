@@ -105,6 +105,40 @@ nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 	return pmu->func->power_mw(pmu, mw);
 }
 
+bool
+nvkm_pmu_nafll_ready(struct nvkm_pmu *pmu)
+{
+	if (!pmu || !pmu->func || !pmu->func->nafll_ready)
+		return false;
+	return pmu->func->nafll_ready(pmu);
+}
+
+u32
+nvkm_pmu_nafll_snap_khz(struct nvkm_pmu *pmu, u32 target_khz)
+{
+	if (!pmu || !pmu->func || !pmu->func->nafll_snap_khz)
+		return 0;
+	return pmu->func->nafll_snap_khz(pmu, target_khz);
+}
+
+u32
+nvkm_pmu_nafll_step_khz(struct nvkm_pmu *pmu)
+{
+	if (!pmu || !pmu->func || !pmu->func->nafll_step_khz)
+		return 0;
+	return pmu->func->nafll_step_khz(pmu);
+}
+
+int
+nvkm_pmu_nafll_set_khz(struct nvkm_pmu *pmu, u32 gpc2_khz)
+{
+	if (!pmu || !pmu->func || !pmu->func->nafll_set_khz)
+		return -ENODEV;
+	if (!nvkm_pmu_nafll_ready(pmu))
+		return -ENODEV;
+	return pmu->func->nafll_set_khz(pmu, gpc2_khz);
+}
+
 void
 nvkm_pmu_pgob(struct nvkm_pmu *pmu, bool enable)
 {

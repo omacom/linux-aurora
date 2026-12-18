@@ -4428,6 +4428,84 @@ static void tb_test_dp_shared_rate_arrival(struct kunit *test, bool bw_mode, boo
  * gets HBR2 x4 and the debounce timer is stopped, whether the tunnel left
  * alone is counted from its caps or from its allocated bandwidth.
  */
+static bool tb_test_cm_dp_listed(struct tb_test_cm *cm, struct tb_port *port)
+{
+	struct tb_port *p;
+
+	list_for_each_entry(p, tb_test_cm_dp_resources(cm->tb), list) {
+		if (p == port)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE, through the connection manager: a dock with two
+ * displays sends the plug event of DP OUT 13 first. Pairing is left to the
+ * queued pass each time. With no display on DP OUT 14 that pass has one pair
+ * and HBR3. With DP OUT 14 reporting HPD ahead of its own plug event, both
+ * are listed and the pass has two pairs and HBR2: no tunnel is set up alone
+ * and re-linked. The second event finds its adapter listed, and an adapter
+ * that is paired already is not listed again.
+ */
+static void tb_test_dp_shared_rate_sibling_hpd(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_port *first = &cm->dev->ports[13];
+	struct tb_port *second = &cm->dev->ports[14];
+	u32 *regs = cm->regs[1][second->port];
+
+	/* The queued pass runs on this queue and stops at the missing root switch. */
+	cm->tb->wq = alloc_ordered_workqueue("tb-cm-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, cm->tb->wq);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+
+	/* No display on DP OUT 14: one pair, HBR3 */
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+	list_del_init(&first->list);
+
+	/* DP OUT 14 reports HPD, its plug event is still to come: two pairs, HBR2 */
+	regs[ADP_DP_CS_2] = ADP_DP_CS_2_HPD;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* Its own plug event finds it listed */
+	tb_test_cm_dp_plug(cm->tb, second);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(resources), 4U);
+
+	/* Paired already when the first event is handled: left alone */
+	list_del_init(&first->list);
+	list_del_init(&second->list);
+	regs[ADP_DP_CS_0] = ADP_DP_CS_0_VE | ADP_DP_CS_0_AE;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+
+	tb_test_cm_set_state(cm->tb, false, true);
+	mutex_unlock(&cm->tb->lock);
+
+	/* Outside the domain lock, which the pass takes: drain the queue */
+	flush_workqueue(cm->tb->wq);
+	tb_test_cm_stop(cm->tb);
+	destroy_workqueue(cm->tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&cm->tb->dev.kobj.kref), 1U);
+	INIT_LIST_HEAD(resources);
+	put_device(&cm->tb->dev);
+}
+
 static void tb_test_dp_shared_rate_debounce(struct kunit *test)
 {
 	tb_test_dp_shared_rate_arrival(test, false, false);
@@ -5634,6 +5712,330 @@ static void tb_test_path_discover_shorter(struct kunit *test)
 	tb_port_release_out_hopid(unlinked, 8);
 }
 
+static void tb_test_drom_parse_host_info(struct kunit *test)
+{
+	/* Synthetic v1 host DROM: 22-byte header + vendor "Apple Inc." + device "Host" */
+	u8 v1[] = {
+		0x00, /* uid_crc8 filled below */
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, /* uid */
+		0x00, 0x00, 0x00, 0x00, /* data_crc32 */
+		0x01, /* rev 1 */
+		0x00, 0x00, /* data_len filled below */
+		0x01, 0x00, /* vendor 0x0001 */
+		0x0f, 0x00, /* device 0x000f */
+		0x01, 0x00, /* model_rev, eeprom_rev */
+		TB_TEST_DROM_GENERIC(13, 1), 'A', 'p', 'p', 'l', 'e', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(7, 2), 'H', 'o', 's', 't', 0,
+	};
+	/* Synthetic v0 host DROM with zero UID and trailing DT padding (as on T6050 DT) */
+	u8 v0[] = {
+		0xdb,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x00,
+		0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		TB_TEST_DROM_GENERIC(14, 1),
+		'A', 'p', 'p', 'l', 'e', ',', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(6, 2), 'i', 'O', 'S', 0,
+		0x00, 0x00, 0x00, /* trailing zero padding as in Apple DT */
+	};
+	struct tb_standby_host_info info = {};
+	char vendor[32] = "";
+	char device[32] = "";
+	u64 uid = 0;
+
+	v1[0] = tb_test_crc8(v1 + 1, 8);
+	v1[14] = sizeof(v1) - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0x8877665544332211ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0x0001);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0x000f);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "Host");
+
+	memset(&info, 0, sizeof(info));
+	uid = 0xdeadbeefULL;
+	v0[14] = sizeof(v0) - 3 - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v0, sizeof(v0), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple, Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "iOS");
+
+	/* Malformed or truncated DROM returns -EINVAL without OOB reads */
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, 8, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1) - 1, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+}
+
+static void tb_test_standby_domain_lifecycle(struct kunit *test)
+{
+	struct tb_standby_host_info info = {
+		.vendor = 0x0001,
+		.device = 0x000f,
+		.vendor_name = "Apple Inc.",
+		.device_name = "Host",
+		.generation = 4,
+		.usb4_major = 2,
+		.usb4_minor = 0,
+		.security_level = TB_SECURITY_USER,
+		.iommu_dma_protection = true,
+		.deauthorization = true,
+	};
+	struct tb_standby_domain *sd;
+	struct device *parent, *dom_dev, *host_dev;
+	char dom_name[16], host_name[16];
+	int idx;
+
+	uuid_gen(&info.uuid);
+	parent = kunit_device_register(test, "tb-test-standby-parent");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(dom_dev));
+	KUNIT_ASSERT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	KUNIT_ASSERT_EQ(test, kstrtoint(dev_name(dom_dev) + 6, 10, &idx), 0);
+	scnprintf(dom_name, sizeof(dom_name), "domain%d", idx);
+	scnprintf(host_name, sizeof(host_name), "%d-0", idx);
+
+	host_dev = device_find_any_child(dom_dev);
+	KUNIT_ASSERT_NOT_NULL(test, host_dev);
+	KUNIT_EXPECT_STREQ(test, dev_name(host_dev), host_name);
+	KUNIT_EXPECT_STREQ(test, host_dev->type->name, "thunderbolt_device");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(host_dev));
+
+	put_device(host_dev);
+	put_device(dom_dev);
+
+	tb_standby_domain_remove(sd);
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, dom_name));
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, host_name));
+
+	/*
+	 * Re-adding registers a fresh standby domain under the same parent. Its
+	 * index need not be the one just freed: with CONFIG_DEBUG_KOBJECT_RELEASE
+	 * the old domain's release (and its index) can still be pending here.
+	 */
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	put_device(dom_dev);
+	tb_standby_domain_remove(sd);
+	kunit_device_unregister(test, parent);
+}
+
+/*
+ * A delayed config response from an earlier timed-out request can share route,
+ * size, and 2-bit sequence number with the active request. tb_cfg_match() must
+ * reject mismatches in space, offset, and length while still allowing the
+ * responses port field to name the routers upstream adapter.
+ */
+static void tb_test_cfg_match(struct kunit *test)
+{
+	struct cfg_read_pkg read_req = {
+		.header = tb_cfg_make_header(0),
+		.addr = {
+			.port = 6,
+			.space = TB_CFG_PORT,
+			.offset = 0x18,
+			.length = 1,
+			.seq = 0,
+		},
+	};
+	struct cfg_write_pkg read_res = {
+		.header = tb_cfg_make_header(0),
+		.addr = {
+			.port = 1,
+			.space = TB_CFG_PORT,
+			.offset = 0x18,
+			.length = 1,
+			.seq = 0,
+		},
+	};
+	struct cfg_write_pkg write_req = {
+		.header = tb_cfg_make_header(0x1),
+		.addr = {
+			.port = 0,
+			.space = TB_CFG_SWITCH,
+			.offset = 0x5,
+			.length = 2,
+			.seq = 2,
+		},
+	};
+	struct cfg_read_pkg write_res = {
+		.header = tb_cfg_make_header(0x1),
+		.addr = {
+			.port = 7,
+			.space = TB_CFG_SWITCH,
+			.offset = 0x5,
+			.length = 2,
+			.seq = 2,
+		},
+	};
+	struct tb_cfg_request req = {
+		.request = &read_req,
+		.request_size = sizeof(read_req),
+		.request_type = TB_CFG_PKG_READ,
+		.response_size = 12 + 4 * 1,
+		.response_type = TB_CFG_PKG_READ,
+	};
+	struct ctl_pkg pkg = {
+		.buffer = &read_res,
+		.frame = {
+			.eof = TB_CFG_PKG_READ,
+			.size = 12 + 4 * 1,
+		},
+	};
+
+	read_res.header.unknown = 1 << 9;
+	KUNIT_EXPECT_TRUE(test, tb_cfg_match(&req, &pkg));
+
+	/* Stale reply from a timed-out read at offset 0x10 must be rejected */
+	read_res.addr.offset = 0x10;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	read_res.addr.offset = 0x18;
+
+	read_res.addr.space = TB_CFG_SWITCH;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	read_res.addr.space = TB_CFG_PORT;
+
+	read_res.addr.length = 2;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	read_res.addr.length = 1;
+
+	read_res.addr.seq = 1;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	read_res.addr.seq = 0;
+
+	/* Write responses are always 12 bytes regardless of length */
+	req.request = &write_req;
+	req.request_size = 12 + 4 * 2;
+	req.request_type = TB_CFG_PKG_WRITE;
+	req.response_size = sizeof(write_res);
+	req.response_type = TB_CFG_PKG_WRITE;
+
+	write_res.header.unknown = 1 << 9;
+	pkg.buffer = &write_res;
+	pkg.frame.eof = TB_CFG_PKG_WRITE;
+	pkg.frame.size = sizeof(write_res);
+	KUNIT_EXPECT_TRUE(test, tb_cfg_match(&req, &pkg));
+
+	write_res.addr.length = 1;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	write_res.addr.length = 2;
+
+	write_res.addr.offset = 0x6;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	write_res.addr.offset = 0x5;
+
+	write_res.addr.space = TB_CFG_PORT;
+	KUNIT_EXPECT_FALSE(test, tb_cfg_match(&req, &pkg));
+	write_res.addr.space = TB_CFG_SWITCH;
+
+	/* Error responses still match the active request */
+	pkg.frame.eof = TB_CFG_PKG_ERROR;
+	KUNIT_EXPECT_TRUE(test, tb_cfg_match(&req, &pkg));
+}
+
+struct tb_test_cfg_seq {
+	unsigned int count;
+	unsigned int fail_before;
+	u32 seqs[8];
+};
+
+static struct tb_cfg_result tb_test_cfg_seq_sync(struct tb_ctl *ctl,
+						 struct tb_cfg_request *req,
+						 int timeout_msec)
+{
+	struct tb_test_cfg_seq *rec = kunit_get_current_test()->priv;
+	const struct cfg_read_pkg *hdr = req->request;
+	struct tb_cfg_result res = {};
+
+	if (rec->count < ARRAY_SIZE(rec->seqs))
+		rec->seqs[rec->count] = hdr->addr.seq;
+	rec->count++;
+
+	if (rec->count <= rec->fail_before) {
+		res.err = -ETIMEDOUT;
+		return res;
+	}
+
+	if (req->response_type == TB_CFG_PKG_READ) {
+		struct cfg_write_pkg *reply = req->response;
+
+		memset(reply, 0, req->response_size);
+		reply->header = hdr->header;
+		reply->addr = hdr->addr;
+		reply->data[0] = 0x12345678;
+	} else {
+		struct cfg_read_pkg *reply = req->response;
+
+		memset(reply, 0, req->response_size);
+		reply->header = hdr->header;
+		reply->addr = hdr->addr;
+	}
+	return res;
+}
+
+/*
+ * Sequence numbers advance across consecutive config reads and writes instead
+ * of resetting to zero on every call, so a late reply from a timed-out attempt
+ * does not collide with the next request to the same address.
+ */
+static void tb_test_cfg_seq_roll(struct kunit *test)
+{
+	struct tb_test_cfg_seq *rec;
+	struct tb_ctl *ctl;
+	struct tb_cfg_result res;
+	u32 val = 0;
+
+	rec = kunit_kzalloc(test, sizeof(*rec), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, rec);
+	ctl = kunit_kzalloc(test, tb_test_ctl_size(), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctl);
+	test->priv = rec;
+
+	kunit_activate_static_stub(test, tb_cfg_request_sync, tb_test_cfg_seq_sync);
+
+	/* Attempt 0 times out (seq 0); retry 1 succeeds (seq 1). */
+	rec->fail_before = 1;
+	res = tb_cfg_read_raw(ctl, &val, 0, 6, TB_CFG_PORT, 0x10, 1, 100);
+	KUNIT_ASSERT_EQ(test, res.err, 0);
+	KUNIT_EXPECT_EQ(test, val, 0x12345678U);
+
+	/* Next read starts at seq 2, not 0; following write uses seq 3, then 0. */
+	res = tb_cfg_read_raw(ctl, &val, 0, 6, TB_CFG_PORT, 0x10, 1, 100);
+	KUNIT_ASSERT_EQ(test, res.err, 0);
+	res = tb_cfg_write_raw(ctl, &val, 0, 6, TB_CFG_PORT, 0x10, 1, 100);
+	KUNIT_ASSERT_EQ(test, res.err, 0);
+	res = tb_cfg_read_raw(ctl, &val, 0, 6, TB_CFG_PORT, 0x10, 1, 100);
+	KUNIT_ASSERT_EQ(test, res.err, 0);
+
+	KUNIT_ASSERT_EQ(test, rec->count, 5U);
+	KUNIT_EXPECT_EQ(test, rec->seqs[0], 0U);
+	KUNIT_EXPECT_EQ(test, rec->seqs[1], 1U);
+	KUNIT_EXPECT_EQ(test, rec->seqs[2], 2U);
+	KUNIT_EXPECT_EQ(test, rec->seqs[3], 3U);
+	KUNIT_EXPECT_EQ(test, rec->seqs[4], 0U);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -5647,6 +6049,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce_deferred),
 	KUNIT_CASE(tb_test_dp_shared_rate_settle),
+	KUNIT_CASE(tb_test_dp_shared_rate_sibling_hpd),
 	KUNIT_CASE(tb_test_dp_shared_rate_dprx_hold),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_pipeline_wait),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_retry_admitted),
@@ -5720,12 +6123,16 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_drom_entry_lengths),
 	KUNIT_CASE(tb_test_drom_product_descriptor),
 	KUNIT_CASE(tb_test_drom_header_size),
+	KUNIT_CASE(tb_test_drom_parse_host_info),
+	KUNIT_CASE(tb_test_standby_domain_lifecycle),
 	KUNIT_CASE(tb_test_dp_bandwidth_request_port),
 	KUNIT_CASE(tb_test_xdp_properties_progress),
 	KUNIT_CASE(tb_test_path_discover_out_port),
 	KUNIT_CASE(tb_test_path_discover_shorter),
 	KUNIT_CASE(tb_test_path_discover_out_port_zero),
 	KUNIT_CASE(tb_test_path_discover_hop_disabled),
+	KUNIT_CASE(tb_test_cfg_match),
+	KUNIT_CASE(tb_test_cfg_seq_roll),
 	{ }
 };
 

@@ -101,7 +101,7 @@ struct apple_atcphy {
     enum atcphy_mode mode;
     enum atcphy_pipehandler_state pipe_state;
     enum atcphy_mode typec_mode;
-    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, usb_off_pending;
+    bool pipe_pending, t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround, mode_dirty, pipe_dirty, usb_off_pending;
     bool host_active, dwc3_running, usb3_port_off, dp_only, ss_tunables, fixed_usb2, fixed_usb3, t8140_dp_tunables, dp_tunables, cio_only, usb3_tunables;
     /* Fixed SuperSpeed lanes: their start before the reset release is modeled. */
     bool fixed_ss;
@@ -200,8 +200,8 @@ static int atcphy_configure_t8132(struct apple_atcphy *a, enum atcphy_mode mode)
     if (a->t8132_common_owned && a->host_active)
         return -EBUSY;
     configure_calls++;
-    if (configure_ret) { a->mode_dirty = true; return configure_ret; }
-    a->mode = mode; a->mode_dirty = false; return 0;
+    if (configure_ret) { a->mode_dirty = true; a->pipe_dirty = false; return configure_ret; }
+    a->mode = mode; a->mode_dirty = false; a->pipe_dirty = false; return 0;
 }
 static int atcphy_configure_pipehandler_usb3_host_t8132(struct apple_atcphy *a) {
     (void)a;
@@ -227,8 +227,8 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) 
     struct apple_atcphy *a = atcphy;
     configure_calls++;
     assert(!a->t8103_dummy_pending);
-    if (!configure_ret) { a->mode = mode; a->mode_dirty = false; }
-    else a->mode_dirty = true;
+    if (!configure_ret) { a->mode = mode; a->mode_dirty = false; a->pipe_dirty = false; }
+    else { a->mode_dirty = true; a->pipe_dirty = false; }
     return configure_ret;
 }
 static void reset(enum atcphy_generation generation, bool t8140) {
@@ -800,6 +800,31 @@ static void lock_timeout_left_to_caller(void) {
  assert(!atcphy_configure_pipehandler_usb4(&p));
  assert(polls==1&&reports==1);
 }
+static void usb3_dp_pipe_dirty_recovers_without_dropping_dp(void) {
+ for (unsigned no_ss = 0; no_ss < 2; no_ss++) {
+  reset_machine(no_ss ? ATCPHY_GENERATION_T8103 : ATCPHY_GENERATION_T8122,
+                no_ss ? "apple,t6000" : "apple,t8122");
+  hw.no_ss_device = !!no_ss;
+  hw.park_pipe_unlocked = true;
+  p.mode = p.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+  bist_ret = -ETIMEDOUT;
+  assert(atcphy_usb3_set_mode(&phy, PHY_MODE_USB_HOST, 0) == -ETIMEDOUT);
+  assert(p.mode_dirty && p.pipe_dirty && p.pipe_pending);
+  assert(atcphy_usb3_power_off(&phy) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && !configure_calls);
+  assert(p.pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY && !p.pipe_pending);
+  assert(!p.mode_dirty && !p.pipe_dirty);
+  bist_ret = 0;
+  assert(atcphy_usb3_set_mode(&phy, PHY_MODE_USB_HOST, 0) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && !configure_calls);
+  assert(p.pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3 && !p.pipe_pending);
+
+  /* Real lane dirty (pipe_dirty == false) must NOT be cleared on DP power_off. */
+  p.mode_dirty = true; p.pipe_dirty = false;
+  assert(atcphy_usb3_power_off(&phy) == 0);
+  assert(p.mode == APPLE_ATCPHY_MODE_USB3_DP && p.mode_dirty && !p.pipe_dirty);
+ }
+}
 int main(void) {
  TEST(both_role_and_typec_orders_complete_usb3);
  TEST(usb2_device_role_runs_usb2);
@@ -818,6 +843,7 @@ int main(void) {
  TEST(fixed_hub_host_dispatch);TEST(reset_release_retries_before_writes);TEST(reset_assert_failure_and_stop);TEST(power_off_preserves_dp_and_finishes_pending);TEST(usb_stop_keeps_cio_until_mux_disconnect);TEST(setup_known_reset_clears_obligations);TEST(target_mode_table_and_dirty);
  TEST(lock_timeout_left_to_caller);TEST(fixed_ss_handover_before_reset_release);
  TEST(fixed_hub_start_queues_handoff_retry);
+ TEST(usb3_dp_pipe_dirty_recovers_without_dropping_dp);
  printf("%u ATCPHY USB3 host cases passed\n",tests);
 }
 '''
@@ -903,6 +929,7 @@ def harness(source):
         ("int", "atcphy_park_live_t8103_pipehandler"),
         ("int", "atcphy_park_pipehandler"),
         ("int", "atcphy_usb3_route"),
+        ("int", "atcphy_restore_for_usb_mode"),
         ("int", "atcphy_usb3_set_mode"),
         ("bool", "atcphy_usb3_port_ready"),
         ("enum atcphy_mode", "atcphy_typec_target_mode"),

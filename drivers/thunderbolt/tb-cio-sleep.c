@@ -542,8 +542,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
 		tb_restore_dp_resources(tb->root_switch);
-		tcm->dp_tunnel_pending = false;
-		tb_tunnel_dp(tb);
+		/*
+		 * Let tb_complete() or tb_cio_sleep_refused() queue DP pairing on
+		 * tb->wq after tb_resume_cleanup() and tb_scan_switch() instead of
+		 * stalling dpm_complete() on DP/USB3 bandwidth negotiation.
+		 */
+		tcm->dp_tunnel_pending = true;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (tcm->cio_bw_pending & BIT(i))
@@ -575,7 +579,10 @@ void tb_cio_sleep_refused(struct tb *tb)
 	tb_domain_unregister_unplugged_xdomains(tb);
 	guard(mutex)(&tb->lock);
 	/* Not while the connection manager stops, or before it scans at all. */
-	if (tcm->hotplug_active && !tcm->stopping)
+	if (tcm->hotplug_active && !tcm->stopping) {
 		tb_scan_switch(tb->root_switch);
+		if (tcm->dp_tunnel_pending)
+			tb_queue_dp_tunnels(tb);
+	}
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_refused, "thunderbolt_apple");

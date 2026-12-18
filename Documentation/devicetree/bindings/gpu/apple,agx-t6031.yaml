@@ -4,14 +4,14 @@
 $id: http://devicetree.org/schemas/gpu/apple,agx-t6031.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple T6031 GPU
+title: Apple G15C/G15D GPU (T6031, T6034 and T6032)
 
 maintainers:
   - Sasha Finkelstein <k@chaosmail.tech>
 
 description:
-  The T6031 GPU exposes seven block interrupts in addition to the
-  coprocessor mailbox. The disabled source node reserves four slots
+  The G15C and dual-die G15D GPUs expose seven block interrupts in addition
+  to the coprocessor mailbox. The disabled source node reserves four slots
   for the GPU MMU and its handoff structure. Older boot loaders can
   enable a 14.8.3 GPU with just these slots if they cannot publish
   the firmware segments. This fallback lacks the regions needed to
@@ -24,7 +24,10 @@ description:
 
 properties:
   compatible:
-    const: apple,agx-t6031
+    enum:
+      - apple,agx-t6031
+      - apple,agx-t6032
+      - apple,agx-t6034
 
   reg:
     items:
@@ -48,6 +51,19 @@ properties:
 
   post-init-providers:
     maxItems: 1
+
+  apple,clpc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      Host performance controller receiving GPU submission and idle demand
+      and providing the low-power GPU cap.
+
+  apple,pmp-report-entry:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      PMP report entry that tells the PMP the GPU is in use. The driver withdraws
+      this request before it lowers the GPU's power state for a system sleep, and
+      makes it again after raising it.
 
   memory-region:
     minItems: 4

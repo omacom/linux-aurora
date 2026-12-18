@@ -624,6 +624,21 @@ static inline void dcp_m4_swap_set_edr(void *output, u32 bri_nits, u64 edr_scale
 }
 
 /*
+ * Wind EDR scale and headroom to 1.0 on a power-off clear swap without setting
+ * BL_UPDATE or BL_NITS (so the clear swap keeps the panel dark).
+ */
+static inline void dcp_m4_swap_clear_edr(void *output)
+{
+	u8 *data = output;
+	u64 unity = dcp_m4_nits_binary64(1);
+
+	data[DCP_M4_SWAP_EDR_SCALE_FLAG] = 1;
+	put_unaligned_le64(unity, data + DCP_M4_SWAP_EDR_SCALE);
+	data[DCP_M4_SWAP_EDR_HEADROOM_FLAG] = 1;
+	put_unaligned_le64(unity, data + DCP_M4_SWAP_EDR_HEADROOM);
+}
+
+/*
  * Give the surfaces of an encoded swap (surface 0 if it presents @primary, and
  * @upper's) other primaries than the panel's.
  */

@@ -737,6 +737,15 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES ((1ULL) << 57)
 
+/*
+ * DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY: G16 render commands accept ZLS_CTRL
+ * bit 0 for single-sample depth loads and/or stores with no colour or
+ * stencil attachment and zero tilebuffer bytes per sample. This mode can
+ * suppress colour output. Userspace must exclude shader memory writes.
+ * On G16 leave bit 0 clear unless this feature is advertised.
+ */
+#define DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY ((1ULL) << 58)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 

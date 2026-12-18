@@ -571,7 +571,14 @@ impl crate::g17::Shared {
         };
         crate::g17::trace::event(0);
         let result = self.runtime_event_turn(&mut deferred);
+        let freed_lower = !deferred.render.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed_lower {
+            self.channels.notify();
+            self.renders.notify();
+        }
         crate::g17::trace::event(2);
         self.queue_feed();
         *self.worker_deferred.lock() = Some(deferred);

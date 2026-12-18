@@ -152,6 +152,7 @@ static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
 static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
 static void tb_dp_tunnel_awaits(struct tb_tunnel *tunnel, void *data);
 static void tb_queue_dp_tunnels(struct tb *tb);
+static bool tb_dp_resource_listed(struct tb *tb, struct tb_port *port);
 static void tb_dp_relink_unhold(struct tb *tb);
 static void tb_dp_relink_pair_again(struct tb *tb);
 static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel);
@@ -3587,6 +3588,31 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
 	tb_queue_dp_tunnels(tb);
 }
 
+/*
+ * TB_HOST_DP_SHARED_RATE: the other DP OUT adapters of @port's router that
+ * report a display by their HPD status and are neither paired nor listed.
+ * Their plug events have not been handled yet, or not been received: a
+ * router sends the next one only once this one is acknowledged. List them
+ * with @port, as tb_scan_port() and tb_restore_dp_resources() take the HPD
+ * status for a plug, so that the pairing pass counts every display of the
+ * router. Their own plug events find them listed or paired then.
+ */
+static void tb_dp_list_plugged_siblings(struct tb *tb, struct tb_port *port)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *p;
+
+	tb_switch_for_each_port(port->sw, p) {
+		if (p == port || !tb_port_is_dpout(p) ||
+		    tb_dp_resource_listed(tb, p))
+			continue;
+		if (tb_dp_port_hpd_is_active(p) != 1 || tb_dp_port_is_enabled(p))
+			continue;
+		tb_port_dbg(p, "DP OUT resource available: HPD set ahead of its plug event\n");
+		list_add_tail(&p->list, &tcm->dp_resources);
+	}
+}
+
 static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 {
 	struct tb_cm *tcm = tb_priv(tb);
@@ -3604,6 +3630,21 @@ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
 		    tb_port_is_dpin(port) ? "IN" : "OUT");
 	list_add_tail(&port->list, &tcm->dp_resources);
 	tb_exit_redrive(port);
+
+	/*
+	 * TB_HOST_DP_SHARED_RATE: the rate of the host DP tunnels follows from
+	 * how many pairing can set up, and a router with several displays
+	 * sends one plug event for each of its DP OUT adapters. Pair from the
+	 * domain queue, behind the plug events it holds already, so that the
+	 * pass counts all of them: pairing here would set the first tunnel up
+	 * as the only one and re-link it when the next event is handled. An
+	 * event still to come shows in its adapter's HPD status.
+	 */
+	if (tb_port_is_dpout(port) && tb_dp_host_shares_rate(tb)) {
+		tb_dp_list_plugged_siblings(tb, port);
+		tb_queue_dp_tunnels(tb);
+		return;
+	}
 
 	/* Look for suitable DP IN <-> DP OUT pairs now */
 	tb_tunnel_dp(tb);
@@ -5161,6 +5202,12 @@ void tb_test_cm_stop(struct tb *tb)
 		tb_domain_put(tb);
 	if (cancel_work_sync(&tcm->dp_relink_run))
 		tb_domain_put(tb);
+}
+
+/* Handle the plug of the DP adapter @port as its plug event's work does. */
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port)
+{
+	tb_dp_resource_available(tb, port);
 }
 
 /* Handle a DP bandwidth notification from @port of the router at @route, with no retry. */

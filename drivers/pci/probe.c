@@ -1065,6 +1065,7 @@ static int pci_register_host_bridge(struct pci_host_bridge *bridge)
 	bus_registered = true;
 	if (err)
 		goto unregister;
+	device_enable_async_suspend(&bus->dev);
 
 	pcibios_add_bus(bus);
 
@@ -1270,6 +1271,7 @@ add_dev:
 		put_device(&child->dev);
 		return NULL;
 	}
+	device_enable_async_suspend(&child->dev);
 
 	pcibios_add_bus(child);
 

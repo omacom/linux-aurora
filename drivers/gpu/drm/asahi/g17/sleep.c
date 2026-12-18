@@ -61,7 +61,8 @@
 static bool asahi_g17_m5_provider(struct device *dev)
 {
 	return apple_t6050_sleep_described() &&
-	       of_device_is_compatible(dev->of_node, "apple,agx-g17s");
+	       (of_device_is_compatible(dev->of_node, "apple,agx-g17s") ||
+		of_device_is_compatible(dev->of_node, "apple,agx-t6050"));
 }
 
 static bool asahi_g17_m5_zero_cells(struct device_node *np)
@@ -1105,9 +1106,95 @@ static int asahi_g16_commit_stop_quiet(void *data)
 	return (c->idle[0] ? 1 : 0) | (c->request_ret ? 2 : 0);
 }
 
+/* The mailbox +0x0 bit set after the receive goes off (0x2c -> 0x2e). */
+#define G16_MBOX_STOPPED	BIT(1)
+
 /*
- * The same stop for G16, made by the sleep's commit. @quiet: G15S's, which touches neither the
- * ASC's page nor GFX. The mailbox's interrupt stays live until the commit, which turns its
+ * J516c firmware will not respond to a warm restart after a refused sleep.
+ * Hold the single GFX domain across noirq and verify manual full power
+ * before the last reversible check. A partial or automatic vote does not
+ * establish that ASC or the SRAM window will answer.
+ */
+static bool asahi_g15c_gfx_on(u32 v)
+{
+	/* PMGR reset, automatic power, nonzero floor, domain reset, busy or disabled. */
+	u32 invalid = BIT(31) | PS_AUTO_ENABLE | PS_MIN | GENMASK(12, 10);
+
+	return !(v & invalid) && (v & (PS_ACTUAL | PS_TARGET)) == (PS_ACTUAL | PS_TARGET);
+}
+
+static int asahi_g15c_commit_check(void *data)
+{
+	struct asahi_g17_commit *c = data;
+	u32 v;
+
+	return readl_poll_timeout_atomic(c->ps, v, asahi_g15c_gfx_on(v), 1, PS_TIMEOUT_US);
+}
+
+/*
+ * Keep the G15C control sequence that returned on J516c. Unlike a stop in
+ * prepare, this runs with interrupts off, after all returning checks. Use
+ * the polled mailbox path, never flush work or take a second RX IRQ hold.
+ * G15S must not touch the ASC page after idle.
+ */
+static int asahi_g15c_commit_stop(void *data)
+{
+	struct asahi_g17_commit *c = data;
+	u32 v;
+	int ret;
+
+	c->entry = readl(c->ps);
+	if (!asahi_g15c_gfx_on(c->entry))
+		return -EBUSY;
+	c->saved = c->entry;
+	c->ran = true;
+	c->idle[0] = apple_rtkit_sleep_idle_polled(c->rtk[0], NULL, &c->idle_us[0]);
+	if (c->idle[0])
+		return c->idle[0];
+	apple_rtkit_mailbox_recv_off(c->rtk[0]);
+	ret = read_poll_timeout_atomic(apple_rtkit_mailbox_status, c->words[0],
+				       c->words[0] & G16_MBOX_STOPPED, 10, 10000, false,
+				       c->rtk[0]);
+	/* A failed read also has the stopped bit set. Do not touch the ASC. */
+	if (!ret && c->words[0] == U32_MAX)
+		ret = -EIO;
+	if (ret) {
+		c->idle[0] = ret;
+		return ret;
+	}
+
+	v = readl(c->ps);
+	if (!asahi_g15c_gfx_on(v))
+		return -EIO;
+	c->status[0] = readl(c->cpu[0]);
+	if (c->status[0] == U32_MAX)
+		return -EIO;
+	writel(0, c->cpu[0]);
+	if (readl(c->cpu[0]) == U32_MAX)
+		return -EIO;
+	writel(0, c->cpu[0]);
+	if (c->request)
+		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
+	if (c->request_ret)
+		return c->request_ret;
+	v = readl(c->ps);
+	if (!asahi_g15c_gfx_on(v))
+		return -EIO;
+	writel(v & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c->ps);
+	c->words[1] = readl(c->ps);
+	if (!asahi_g15c_gfx_on(c->words[1]))
+		return -EIO;
+	writel((c->words[1] & ~PS_TARGET) | PS_FLAGS, c->ps);
+	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
+						 !(c->lowered & (PS_ACTUAL | PS_TARGET |
+								 PS_BUSY | PS_AUTO_ENABLE)),
+						 10, PS_TIMEOUT_US);
+	return c->lower_ret;
+}
+
+/*
+ * A full stop with SRAM uses the G15C control sequence. A quiet stop must
+ * avoid the ASC page and GFX after idle. The mailbox IRQ stays live until commit, which turns its
  * receive off (J516s: masked from .prepare instead, the firmware's messages went unanswered
  * through the suspend and its stop failed at the commit, PMU +4 0xff).
  */
@@ -1115,12 +1202,22 @@ struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct 
 						     bool quiet, u64 sram_offset,
 						     size_t save_len, size_t restore_len)
 {
+	bool full_sram_stop = !quiet && save_len;
 	struct asahi_g17_commit *c;
+	int (*stop)(void *data);
 	int ret;
+
+	if (full_sram_stop && (!restore_len || !apple_sleep_commit_stops_coprocs()))
+		return ERR_PTR(-EOPNOTSUPP);
 
 	c = asahi_g16_commit_alloc(dev, rtk);
 	if (IS_ERR(c))
 		return c;
+	if (full_sram_stop) {
+		ret = asahi_g15c_commit_check(c);
+		if (ret)
+			goto err;
+	}
 	if (!quiet)
 		asahi_g16_fabric_save(dev, c->ps);
 	if (save_len) {
@@ -1139,10 +1236,19 @@ struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct 
 		c->request_owned = true;
 	}
 
-	ret = apple_sleep_coproc_register_first(dev, quiet ? asahi_g16_commit_stop_quiet :
-							     asahi_g17_commit_stop, c);
+	stop = quiet ? asahi_g16_commit_stop_quiet : asahi_g17_commit_stop;
+	if (full_sram_stop)
+		stop = asahi_g15c_commit_stop;
+	ret = apple_sleep_coproc_register_first(dev, stop, c);
 	if (ret)
 		goto err;
+	if (full_sram_stop) {
+		ret = apple_sleep_coproc_set_last_check(dev, asahi_g15c_commit_check);
+		if (ret) {
+			apple_sleep_coproc_unregister(dev);
+			goto err;
+		}
+	}
 	apple_sleep_coproc_set_ready(dev, true);
 
 	return c;
@@ -1205,9 +1311,6 @@ int asahi_g16_sram_restore(void)
 	asahi_g16_sram_restore_len = 0;
 	return 0;
 }
-
-/* The mailbox +0x0 bit macOS waits for after the receive goes off (0x2c -> 0x2e) */
-#define G16_MBOX_STOPPED	BIT(1)
 
 /*
  * The G15S stop as macOS 27.2 makes it on J516s, in its device sleep before any display request

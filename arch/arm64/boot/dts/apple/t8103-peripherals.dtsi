@@ -421,7 +421,6 @@
 		interrupts = <AIC_IRQ 515 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_pmp>;
-		status = "disabled";
 	};
 
 	pmp: coprocessor@23bc00000 {
@@ -481,7 +480,6 @@
 		power-domains = <&ps_pmp>, <&ps_pms_sram>;
 		#mbox-cells = <0>;
 		interrupt-names = "send-empty", "send-not-empty", "recv-empty", "recv-not-empty";
-		status = "disabled";
 	};
 
 	/* Keep disabled until qualified on live T8103: apple-spmi clears IRQ masks on probe. */

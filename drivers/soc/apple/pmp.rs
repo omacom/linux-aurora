@@ -1466,6 +1466,11 @@ const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
     ..HW_CFG_DEFAULT
 };
 
+const HW_CFG_T6031: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x58000, 0xa2000)),
+    ..HW_CFG_T6030
+};
+
 impl Drop for PmpDriver {
     fn drop(&mut self) {
         self.0.teardown(ENODEV);
@@ -1485,6 +1490,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,t6041-pmp-v2"), &HW_CFG_T6041),
         (of::DeviceId::new(c"apple,t6050-pmp-v2"), &HW_CFG_T6050),
         (of::DeviceId::new(c"apple,t6030-pmp-v2"), &HW_CFG_T6030),
+        (of::DeviceId::new(c"apple,t6031-pmp-v2"), &HW_CFG_T6031),
         (of::DeviceId::new(c"apple,t6020-pmp-v2"), &HW_CFG_T6020),
         (of::DeviceId::new(c"apple,t6000-pmp-v2"), &HW_CFG_DEFAULT),
     ]

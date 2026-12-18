@@ -981,7 +981,7 @@ static bool dcpep_cb_idle_caching_state_v27(struct apple_dcp *dcp, int tag,
 
 	if (prev != state) {
 		if (state == DCP_V27_IDLE_STATE_ACTIVE && replays == 1)
-			dev_info(dcp->dev,
+			dev_dbg(dcp->dev,
 				 "v27 idle cache active (mem=%u host=%u)\n",
 				 mem, uses_host);
 		else

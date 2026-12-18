@@ -4007,7 +4007,7 @@ void dcp_hotplug(struct work_struct *work)
 		return;
 	}
 	dcp = platform_get_drvdata(pdev);
-	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
+	dev_dbg(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
 		dcp->tunnel_power_cycles = 0;
@@ -4755,6 +4755,23 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	return ret;
 }
 
+/*
+ * The catalog no longer describes the display, though no replacement
+ * parsed: its mode ids refer to a description since changed or withdrawn.
+ * It stays allocated for readers holding a snapshot, but is no longer
+ * offered or matched. A transfer started before the current attachment
+ * changes nothing (-ESTALE).
+ */
+int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation)
+{
+	guard(mutex)(&dcp->modes_lock);
+	if (generation != dcp->modes_generation)
+		return -ESTALE;
+	dcp->modes_admitted = false;
+	dcp->modes_provisional = false;
+	return 0;
+}
+
 /* Caller holds hpd_mutex -> dcpavserv.lock -> metadata.lock. */
 static bool dcp_exception_mode_current_locked(struct apple_dcp *dcp,
 					     const struct dcp_display_mode *mode)
@@ -5197,7 +5214,7 @@ int dcp_get_modes(struct drm_connector *connector)
 				drm_edid_connector_update(connector, NULL);
 				apple_connector->drm_edid_firmware_derived = false;
 			} else if (log) {
-				dev_info(dcp->dev, "using firmware-derived EDID metadata for connection %llu%s%s%s%s%s%s%s\n",
+				dev_dbg(dcp->dev, "using firmware-derived EDID metadata for connection %llu%s%s%s%s%s%s%s\n",
 					 generation, defaults ? "; not reported:" : "",
 					 defaults & DCP_METADATA_DEFAULT_SIZE ? " size" : "",
 					 defaults & DCP_METADATA_DEFAULT_COLOR ? " colour" : "",
@@ -8857,7 +8874,7 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		    !apple_rtkit_has_endpoint(dcp->rtk, REMOTE_ALLOC_ENDPOINT)) {
-			dev_info(dcp->dev, "remote allocator not advertised; IOMFB endpoint %sadvertised\n",
+			dev_dbg(dcp->dev, "remote allocator not advertised; IOMFB endpoint %sadvertised\n",
 				 apple_rtkit_has_endpoint(dcp->rtk, IOMFB_ENDPOINT) ? "" : "not ");
 		} else {
 			ret = apple_rtkit_start_ep(dcp->rtk, REMOTE_ALLOC_ENDPOINT);

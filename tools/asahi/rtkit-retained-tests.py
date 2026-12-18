@@ -57,7 +57,7 @@ struct apple_rtkit {
 	bool retained_wake, retained_on_sent;
 	int boot_result;
 	unsigned int iop_power_state, ap_power_state;
-	bool crashed, pwrgate_wake_pending;
+	bool crashed, pwrgate_wake_pending, crashlog_retained;
 	unsigned long endpoints[APPLE_RTKIT_MAX_ENDPOINTS / 64];
 	int coreanalytics_completion;
 	int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion;

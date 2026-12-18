@@ -143,6 +143,7 @@ int wndwca7e_new(struct nouveau_drm *, enum drm_plane_type, int, s32,
 
 int nv50_wndw_new(struct nouveau_drm *, enum drm_plane_type, int index,
 		  struct nv50_wndw **);
+void nv50_wndw_fini_hw(struct nv50_wndw *wndw);
 
 /* A set of blend modes supported by all wndws */
 #define WNDW_BLEND_MODES                \

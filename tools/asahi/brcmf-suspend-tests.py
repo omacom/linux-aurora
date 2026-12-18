@@ -272,6 +272,8 @@ static int last_resumed_err;
 static u32 tcm_shared;
 /* The SMC relays the radio's wake in this (firmware) sleep. */
 static bool apple_sleep_radio_wake_relayed(void) {return relayed;}
+#define APPLE_SLEEP_RADIO_WAKE_WIFI (1U << 0)
+static void apple_sleep_radio_wake_set(unsigned int mask, bool armed) {(void)mask; (void)armed;}
 /* The last word of the dongle's RAM: the shared area's address, if the firmware kept it. */
 static u32 brcmf_pcie_read_ram32(struct brcmf_pciedev_info *d,u32 off) {
  assert(device_present && off==d->ci->ramsize-4);return tcm_shared;}

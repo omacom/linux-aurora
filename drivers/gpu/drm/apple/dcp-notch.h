@@ -41,9 +41,21 @@ struct dcp_panel_corner_radius {
 struct dcp_panel_geometry {
 	u32 panel_width, panel_height;
 	struct dcp_panel_corner_radius corners;
+	u32 corner_exponent;
 	u32 cutout_join_left, cutout_join_right;
 	u32 safe_top, safe_bottom, safe_left, safe_right;
 	bool valid;
+};
+
+struct dcp_panel_rect {
+	u32 x, y, width, height;
+};
+
+struct dcp_panel_safe_bands {
+	u32 top_left_inset, top_right_inset;
+	u32 bottom_left_inset, bottom_right_inset;
+	struct dcp_panel_rect top_left;
+	struct dcp_panel_rect top_right;
 };
 
 static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
@@ -64,6 +76,21 @@ static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
 }
 
 #define DCP_PANEL_MAX_CORNER_RADIUS 512U
+#define DCP_PANEL_CORNER_EXPONENT_CIRCULAR 2000U
+#define DCP_PANEL_CORNER_EXPONENT_MAX 10000U
+
+static inline bool dcp_panel_corner_exponent_valid(u32 exp)
+{
+	return exp >= DCP_PANEL_CORNER_EXPONENT_CIRCULAR &&
+	       exp <= DCP_PANEL_CORNER_EXPONENT_MAX;
+}
+
+static inline u32
+dcp_panel_effective_corner_exponent(const struct dcp_panel_geometry *geo)
+{
+	return (geo && geo->corner_exponent) ?
+	       geo->corner_exponent : DCP_PANEL_CORNER_EXPONENT_CIRCULAR;
+}
 
 static inline bool
 dcp_panel_corner_radius_valid(const struct dcp_panel_corner_radius *corners,
@@ -177,6 +204,9 @@ dcp_panel_geometry_valid(const struct dcp_panel_geometry *geo,
 	    !dcp_panel_corner_radius_valid(&geo->corners, geo->panel_width,
 					   geo->panel_height))
 		return false;
+	if (geo->corner_exponent &&
+	    !dcp_panel_corner_exponent_valid(geo->corner_exponent))
+		return false;
 	if (!dcp_panel_cutout_join_valid(geo->cutout_join_left,
 					 geo->cutout_join_right,
 					 cutout, &geo->corners))
@@ -185,6 +215,120 @@ dcp_panel_geometry_valid(const struct dcp_panel_geometry *geo,
 					   geo->safe_left, geo->safe_right,
 					   geo->panel_width, geo->panel_height,
 					   notch_rows, &geo->corners);
+}
+
+static inline u32 dcp_isqrt_u64(u64 x)
+{
+	u64 op = x, res = 0, one = 1ULL << 62;
+
+	while (one > op)
+		one >>= 2;
+	while (one) {
+		if (op >= res + one) {
+			op -= res + one;
+			res = (res >> 1) + one;
+		} else {
+			res >>= 1;
+		}
+		one >>= 2;
+	}
+	return (u32)res;
+}
+
+/*
+ * Minimum horizontal inset (in native pixels) so that a point at vertical
+ * distance @y from a rounded corner edge of radius @radius clears the circular
+ * corner arc (dcp_panel_corner_clears(y, inset, radius) is true). Because
+ * apple,panel-corner-exponent defines an inscribed superellipse in
+ * [0, R] x [0, R] with p >= 2.0 (u_x^p + u_y^p <= u_x^2 + u_y^2), this circular
+ * inset is also a conservative clearance bound for every valid corner_exponent.
+ */
+static inline u32 dcp_panel_corner_x_inset(u32 radius, u32 y)
+{
+	if (!radius || y >= radius)
+		return 0;
+	if (!y)
+		return radius;
+	return radius - dcp_isqrt_u64((u64)y * (2ULL * radius - y));
+}
+
+/*
+ * Derive per-edge corner clearance insets and unobstructed top-bar rectangles
+ * (in full-panel native pixels) for the active scanout starting at @scanout_y.
+ */
+static inline void
+dcp_panel_compute_safe_bands(const struct dcp_panel_geometry *geo,
+			     const struct dcp_panel_cutout *cutout,
+			     u32 notch_rows, u32 scanout_y,
+			     struct dcp_panel_safe_bands *out)
+{
+	u32 tl, tr, br, bl;
+	u32 band_end = 0, band_h, x_min, x_max;
+
+	*out = (struct dcp_panel_safe_bands){};
+	if (!geo || !geo->valid || !geo->panel_width || !geo->panel_height ||
+	    scanout_y >= geo->panel_height)
+		return;
+
+	tl = geo->corners.valid ? geo->corners.top_left : 0;
+	tr = geo->corners.valid ? geo->corners.top_right : 0;
+	br = geo->corners.valid ? geo->corners.bottom_right : 0;
+	bl = geo->corners.valid ? geo->corners.bottom_left : 0;
+
+	out->top_left_inset = dcp_panel_corner_x_inset(tl, scanout_y);
+	out->top_right_inset = dcp_panel_corner_x_inset(tr, scanout_y);
+	out->bottom_left_inset = bl;
+	out->bottom_right_inset = br;
+
+	if (notch_rows > scanout_y)
+		band_end = notch_rows;
+	if (tl > band_end)
+		band_end = tl;
+	if (tr > band_end)
+		band_end = tr;
+	if (band_end > geo->panel_height)
+		band_end = geo->panel_height;
+	if (band_end <= scanout_y)
+		return;
+
+	band_h = band_end - scanout_y;
+	x_min = out->top_left_inset;
+	x_max = geo->panel_width > out->top_right_inset ?
+		geo->panel_width - out->top_right_inset : 0;
+	if (x_max <= x_min)
+		return;
+
+	if (cutout && cutout->width && cutout->height &&
+	    (u64)cutout->y + cutout->height > scanout_y &&
+	    cutout->y < band_end) {
+		u32 cut_l = cutout->x > geo->cutout_join_left ?
+			    cutout->x - geo->cutout_join_left : 0;
+		u64 cut_r64 = (u64)cutout->x + cutout->width +
+			      geo->cutout_join_right;
+		u32 cut_r = cut_r64 > x_max ? x_max : (u32)cut_r64;
+
+		if (cut_l > x_max)
+			cut_l = x_max;
+		if (cut_r < x_min)
+			cut_r = x_min;
+		if (cut_l > x_min) {
+			out->top_left = (struct dcp_panel_rect){
+				.x = x_min, .y = scanout_y,
+				.width = cut_l - x_min, .height = band_h,
+			};
+		}
+		if (x_max > cut_r) {
+			out->top_right = (struct dcp_panel_rect){
+				.x = cut_r, .y = scanout_y,
+				.width = x_max - cut_r, .height = band_h,
+			};
+		}
+	} else {
+		out->top_left = (struct dcp_panel_rect){
+			.x = x_min, .y = scanout_y,
+			.width = x_max - x_min, .height = band_h,
+		};
+	}
 }
 
 static inline u32 dcp_panel_ppi(u32 panel_width, int width_mm)

@@ -30,9 +30,38 @@ class HdcpClientChecks(unittest.TestCase):
         self.assertIn("self.hdcp_discovered(&f);", sep)
         self.assertIn("data.register_hdcp_kernel()", sep)
         self.assertIn("self.unregister_hdcp_kernel();", sep)
+        ool_fn = sep[sep.index("fn ool_slots(&self)"):sep.index("fn wake_all_waiters(&self)")]
+        for slot in (
+            "&self.ool_xarm,",
+            "&self.ool_xars,",
+            "&self.ool_sbio,",
+            "&self.ool_sks,",
+            "&self.ool_scrd,",
+            "&self.ool_stac,",
+            "&self.ool_hdcp,",
+            "&self.ool_pnon,",
+            "&self.ool_hibe,",
+        ):
+            self.assertIn(slot, ool_fn)
+        wake_fn = sep[sep.index("fn wake_all_waiters(&self)"):sep.index("pub(crate) fn resume_after_hibernation")]
+        for wq in (
+            "self.control_wq.notify_all();",
+            "self.sbio_wq.notify_all();",
+            "self.sks_wq.notify_all();",
+            "self.scrd_wq.notify_all();",
+            "self.stac_wq.notify_all();",
+            "self.pnon_wq.notify_all();",
+            "self.hibe_wq.notify_all();",
+            "self.xars_wq.notify_all();",
+            "self.hdcp_wq.notify_all();",
+        ):
+            self.assertIn(wq, wake_fn)
+        resume_fn = sep[sep.index("pub(crate) fn resume_after_hibernation"):sep.index("pub(crate) fn hibe_flow_enter")]
+        self.assertIn("this.ool_slots()", resume_fn)
+        self.assertIn("this.wake_all_waiters();", resume_fn)
         remove_fn = sep[sep.index("fn remove(&self)"):]
-        self.assertIn("self.hdcp_wq.notify_all();", remove_fn)
-        self.assertIn("&self.ool_hdcp,", remove_fn)
+        self.assertEqual(remove_fn.count("self.wake_all_waiters();"), 2)
+        self.assertIn("self.ool_slots()", remove_fn)
 
     def test_hdcp_uses_runtime_enumeration_and_ool_sync(self):
         hdcp = (APPLE / "hdcp.rs").read_text()

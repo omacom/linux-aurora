@@ -447,6 +447,39 @@ impl<T: GpuStruct, U: Allocation<T>> GpuObject<T, U> {
         unsafe { callback(&mut *self.raw, &mut *core::ptr::from_mut(&mut *self.inner)) }
     }
 
+    /// Mutate the raw firmware structure through a shared `GpuObject` reference.
+    ///
+    /// # Safety
+    ///
+    /// No other CPU reference to `self.raw` may be live, and no device or firmware may access
+    /// this object concurrently.
+    pub(crate) unsafe fn with_raw_mut<RetVal>(
+        &self,
+        callback: impl for<'a> FnOnce(&'a mut <T as GpuStruct>::Raw<'a>, &'a T) -> RetVal,
+    ) -> RetVal {
+        // SAFETY: `self.raw` is valid per the type invariant; caller guarantees exclusive access.
+        unsafe { callback(&mut *self.raw, &*core::ptr::from_ref(&*self.inner)) }
+    }
+
+    /// Re-initialize the raw firmware structure in place using `raw_init`.
+    ///
+    /// # Safety
+    ///
+    /// No other CPU reference to `self.raw` may be live, no device or firmware may access this
+    /// object concurrently, and `T::Raw` must not require dropping its previous contents.
+    pub(crate) unsafe fn reinit_raw<'a, R: PinInit<T::Raw<'a>, E>, E>(
+        &'a self,
+        raw_init: impl FnOnce(&'a T, GpuWeakPointer<T>) -> R,
+    ) -> Result
+    where
+        kernel::error::Error: core::convert::From<E>,
+    {
+        let p = self.raw.cast::<T::Raw<'a>>();
+        // SAFETY: `self.raw` is valid per the type invariant; caller guarantees exclusive access.
+        unsafe { pin_init::raw_try_init(p, raw_init(&*self.inner, self.gpu_ptr)) }?;
+        Ok(())
+    }
+
     /// Access the inner `Raw` data given a user-supplied callback.
     ///
     /// The callback gets a reference to the `GpuStruct` type.
@@ -693,6 +726,20 @@ impl<T, U: Allocation<T>> GpuArray<T, U> {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: self.raw / self.len are valid per the type invariant
         unsafe { slice::from_raw_parts_mut(self.raw, self.len) }
+    }
+}
+
+impl<U: Allocation<u8>> GpuArray<u8, U> {
+    /// Zeroes the entire array through the raw CPU mapping.
+    ///
+    /// # Safety
+    ///
+    /// No CPU reference into the array may be live, and no device or firmware may access it
+    /// concurrently.
+    pub(crate) unsafe fn zero_all(&self) {
+        // SAFETY: `self.raw` is valid for `self.len` bytes per the type invariant; caller
+        // guarantees exclusive access.
+        unsafe { ptr::write_bytes(self.raw, 0, self.len) };
     }
 }
 

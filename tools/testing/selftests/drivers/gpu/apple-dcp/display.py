@@ -255,6 +255,7 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static bool dcp_present_complete_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_aborted_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
 static bool dcp_present_was_retired_h17p(void *s, u32 id) { (void)s; (void)id; abort(); }
@@ -833,7 +834,113 @@ int main(void)
     assert(dcp_panel_ppi(2560, 0) == 0);
     assert(dcp_panel_ppi(0xffffffffU, 1) == 0xffffffffU);
 
-    puts("PASS: full panel geometry validation (per-corner radii, notch joins, pill, safe area, PPI)");
+    /* Optional superellipse corner exponent bounds & default. */
+    assert(dcp_panel_effective_corner_exponent(&g_k114) == 2000);
+    assert(dcp_panel_corner_exponent_valid(2000));
+    assert(dcp_panel_corner_exponent_valid(2800));
+    assert(dcp_panel_corner_exponent_valid(10000));
+    assert(!dcp_panel_corner_exponent_valid(1999));
+    assert(!dcp_panel_corner_exponent_valid(10001));
+    struct dcp_panel_geometry g_bad_exp = g_k114;
+    g_bad_exp.corner_exponent = 1500;
+    assert(!dcp_panel_geometry_valid(&g_bad_exp, &k114, 96));
+    g_bad_exp.corner_exponent = 2600;
+    assert(dcp_panel_geometry_valid(&g_bad_exp, &k114, 96));
+    assert(dcp_panel_effective_corner_exponent(&g_bad_exp) == 2600);
+
+    /* Exact minimal horizontal corner clearance across every row y. */
+    assert(dcp_panel_corner_x_inset(0, 0) == 0);
+    assert(dcp_panel_corner_x_inset(62, 0) == 62);
+    assert(dcp_panel_corner_x_inset(62, 62) == 0);
+    assert(dcp_panel_corner_x_inset(62, 96) == 0);
+    const u32 test_radii[] = { 1, 34, 39, 62 };
+    const u32 test_exps[] = { 2, 3, 4, 10 };
+    for (size_t ri = 0; ri < sizeof(test_radii) / sizeof(test_radii[0]); ri++) {
+        u32 r = test_radii[ri];
+        for (u32 y = 0; y <= r + 2; y++) {
+            u32 x = dcp_panel_corner_x_inset(r, y);
+            assert(dcp_panel_corner_clears(y, x, r));
+            if (x > 0)
+                assert(!dcp_panel_corner_clears(y, x - 1, r));
+            if (y < r && x < r) {
+                double ux = (double)(r - x) / (double)r;
+                double uy = (double)(r - y) / (double)r;
+                for (size_t ei = 0; ei < sizeof(test_exps) / sizeof(test_exps[0]); ei++) {
+                    double px = 1.0, py = 1.0;
+                    for (u32 k = 0; k < test_exps[ei]; k++) {
+                        px *= ux;
+                        py *= uy;
+                    }
+                    assert(px + py <= 1.0 + 1e-12);
+                }
+            }
+        }
+    }
+
+    /* Derived top/bottom safe-area insets and top-bar rectangles. */
+    struct dcp_panel_safe_bands b;
+
+    /* K114s full-panel (62x4 corners, 96-px pill band). */
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 0, &b);
+    assert(b.top_left_inset == 62 && b.top_right_inset == 62);
+    assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
+    assert(b.top_left.x == 62 && b.top_left.y == 0 &&
+           b.top_left.width == 1391 && b.top_left.height == 96);
+    assert(b.top_right.x == 1571 && b.top_right.y == 0 &&
+           b.top_right.width == 1391 && b.top_right.height == 96);
+
+    /* K114s notch-hidden (scanout_y = 96): top clear, bottom still 62. */
+    dcp_panel_compute_safe_bands(&g_k114, &k114, 96, 96, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0);
+    assert(b.bottom_left_inset == 62 && b.bottom_right_inset == 62);
+    assert(b.top_left.width == 0 && b.top_right.width == 0);
+
+    /* J713 Air 13 full-panel (34 top corners, 9-px concave notch joins). */
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 0, &b);
+    assert(b.top_left_inset == 34 && b.top_right_inset == 34);
+    assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
+    assert(b.top_left.x == 34 && b.top_left.y == 0 &&
+           b.top_left.width == 1082 && b.top_left.height == 64);
+    assert(b.top_right.x == 1444 && b.top_right.y == 0 &&
+           b.top_right.width == 1082 && b.top_right.height == 64);
+
+    /* J713 notch-hidden (scanout_y = 64): all zero. */
+    dcp_panel_compute_safe_bands(&g_air13, &air13, 64, 64, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
+           b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
+           b.top_left.width == 0 && b.top_right.width == 0);
+
+    /* J616s MBP 16 full-panel (39 top corners, 10-px concave notch joins). */
+    dcp_panel_compute_safe_bands(&g_mbp16, &mbp16, 74, 0, &b);
+    assert(b.top_left_inset == 39 && b.top_right_inset == 39);
+    assert(b.top_left.x == 39 && b.top_left.width == 1495 && b.top_left.height == 74);
+    assert(b.top_right.x == 1922 && b.top_right.width == 1495 && b.top_right.height == 74);
+
+    /* Neo J700 (no cutout, 34-px top corners): single continuous top strip. */
+    dcp_panel_compute_safe_bands(&g_neo, &none, 0, 0, &b);
+    assert(b.top_left_inset == 34 && b.top_right_inset == 34);
+    assert(b.bottom_left_inset == 0 && b.bottom_right_inset == 0);
+    assert(b.top_left.x == 34 && b.top_left.y == 0 &&
+           b.top_left.width == 2340 && b.top_left.height == 34);
+    assert(b.top_right.width == 0 && b.top_right.height == 0);
+
+    /* Asymmetric corners + partial scanout_y inside top corners. */
+    dcp_panel_compute_safe_bands(&g_asym, &none, 0, 10, &b);
+    assert(b.top_left_inset == dcp_panel_corner_x_inset(40, 10));
+    assert(b.top_right_inset == dcp_panel_corner_x_inset(30, 10));
+    assert(b.bottom_left_inset == 20 && b.bottom_right_inset == 10);
+    assert(b.top_left.x == b.top_left_inset && b.top_left.y == 10 &&
+           b.top_left.width == 2408 - b.top_left_inset - b.top_right_inset &&
+           b.top_left.height == 30);
+    assert(b.top_right.width == 0);
+
+    /* Sharp rectangular display (M1 Air / iMac): all insets & bands zero. */
+    dcp_panel_compute_safe_bands(&g_flat, &none, 0, 0, &b);
+    assert(b.top_left_inset == 0 && b.top_right_inset == 0 &&
+           b.bottom_left_inset == 0 && b.bottom_right_inset == 0 &&
+           b.top_left.width == 0 && b.top_right.width == 0);
+
+    puts("PASS: full panel geometry validation (per-corner radii, exponent, notch joins, pill, safe bands, PPI)");
     return 0;
 }
 '''
@@ -1252,6 +1359,7 @@ typedef uint64_t u64;
 #define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define msecs_to_jiffies(n) (n)

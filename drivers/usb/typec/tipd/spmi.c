@@ -1380,6 +1380,9 @@ static int sn201202x_probe(struct spmi_device *device)
 		if (ret)
 			dev_warn(tps->dev, "USB wake arm: not registered: %d\n", ret);
 	}
+	/* Ports without USB2 remote-wake handoff need no xHCI registration-order lockstep. */
+	if (!device_property_read_bool(&device->dev, "apple,usb-remote-wake"))
+		device_enable_async_suspend(&device->dev);
 	if (sn201202x_sleep_board(sn))
 		dev_info(tps->dev, "port controller ready%s\n", sn->polled ? ", polled" : "");
 	return 0;

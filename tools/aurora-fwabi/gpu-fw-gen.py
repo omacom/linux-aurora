@@ -61,6 +61,7 @@ BINDINGS = [
     # M3 (G15, struct model): the root version word of the 27.2 InitData layouts.
     ('g16/fw/initdata.rs', 'G15G_26B123', 'layout-version', '26B123', 'G15G', 'word'),
     ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
+    ('g16/fw/initdata.rs', 'G15C_26B123', 'layout-version', '26B123', 'G15C', 'word'),
     # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
     ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
     # 26.6 (25G76; 25G83 is the same interface): the T8132 layout J713 ran on 26.6.2.
@@ -93,7 +94,6 @@ BINDINGS = [
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.
 NOTES = {
     ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
-    ('26B123', 'G15C'): 'T6031/T6034 27.2 start not written yet (g16 t6031 LAYOUT has no InitData)',
     ('25G76', 'G17X'): 'no 26.x M5 path: T6050 shipped with 27.0',
     ('26A428', 'G16X'): 'the M4 Pro/Max paths are 26.6 (25G83) and 27.2 (26B123); no 27.0 path',
     ('26A428', 'G17G'): 'the J813 paths are 26.6 (25G76) and 27.2 (26B123, common table); no 27.0 path',

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Replay retained suspend/resume branch pairing; route/MMIO calls are mocks."""
 from pathlib import Path
+import json
 import re
 import resource
 import subprocess
@@ -46,6 +47,7 @@ pre = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#include <string.h>
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dev_dbg(...) ((void)0)
@@ -58,10 +60,10 @@ struct device { int unused; };
 struct apple_dcp {
  struct { int iomfb_method_profile; } hw;
  void *coproc_reg;
- bool crashed, ext26_blocked, external_suspended, sleep_fw_runs;
+ bool crashed, ext26_blocked, external, external_suspended, sleep_fw_runs;
  int external_error;
 };
-static unsigned run=1, parks, unparks, wake_paths, disabled, enabled;
+static unsigned run=1, parks, unparks, wake_paths, disabled, enabled, pmp_idles, bl_resumes;
 static int disconnect_error;
 static unsigned readl(const void *p) { return run; }
 static void dcp_typec_route_park(struct apple_dcp *d) { parks++; }
@@ -70,11 +72,15 @@ static void dcp_disable_typec_work(struct apple_dcp *d,bool sync) { disabled++; 
 static void dcp_enable_typec_work(struct apple_dcp *d) { enabled++; }
 static int dcp_external_disconnect(struct apple_dcp *d,bool wait) { return disconnect_error; }
 static void device_set_wakeup_path(struct device *d) { wake_paths++; }
+/* The error unwind of a retained stop: the PMP vote and the backlight go back. */
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { pmp_idles++; }
+static void iomfb_v14_7_backlight_resume(struct apple_dcp *d) { bl_resumes++; }
 /* The DP PHY hold has its own test (dcp-sleep-phy-hold-tests.py). */
 static void dcp_sleep_hold_phys(struct apple_dcp *d) { (void)d; }
-static void reset_counts(void) { parks=unparks=wake_paths=disabled=enabled=0; }
+static void reset_counts(void) { parks=unparks=wake_paths=disabled=enabled=pmp_idles=bl_resumes=0; }
 '''
 code = pre + function(header, 'dcp_is_ext26') + '\n' + function(source, 'dcp_is_external_h17p') + '\n' + function(source, 'dcp_is_retained_external')
+code += '\n#define SUSPEND_SRC ' + json.dumps(suspend) + '\n'
 code += '\nstatic int suspend_path(struct device *dev,struct apple_dcp *dcp) {\n' + suspend + '\nreturn 0; }\n'
 code += '\nstatic int resume_path(struct device *dev,struct apple_dcp *dcp) {\n' + resume_native + '\n' + unpark.group(0) + '\nreturn 0; }\n'
 code += r'''
@@ -87,9 +93,12 @@ int main(void) {
  assert(resume_path(&dev,&native)==0 && unparks==0 && !native.external_suspended);
  reset_counts();run=0;native.sleep_fw_runs=false;
  assert(suspend_path(&dev,&native)==-EHOSTDOWN && parks==0 && wake_paths==0 && !native.sleep_fw_runs);
+ if (strstr(SUSPEND_SRC, "dcp_fabric_pmp_idle")) assert(pmp_idles==1 && bl_resumes==1);
  assert(resume_path(&dev,&native)==-EHOSTDOWN && native.ext26_blocked && native.external_error==-EHOSTDOWN);
  run=1;reset_counts();disconnect_error=-EBUSY;
+ native.external=native.external_suspended=true;
  assert(suspend_path(&dev,&native)==-EBUSY && parks==0 && wake_paths==0 && enabled==0);
+ if (strstr(SUSPEND_SRC, "dcp_fabric_pmp_idle")) assert(pmp_idles==1 && bl_resumes==1 && !native.external_suspended);
  struct apple_dcp h17p={.hw.iomfb_method_profile=DCP_IOMFB_METHODS_H17P_EXTERNAL};
  disconnect_error=0;reset_counts();
  assert(suspend_path(&dev,&h17p)==0 && parks==1 && disabled==1 && wake_paths==1 && h17p.sleep_fw_runs);

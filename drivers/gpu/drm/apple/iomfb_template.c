@@ -1067,7 +1067,7 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 		    !iomfb_present_brightness_only_h17p(dcp) &&
 		    (DCP_FW_SWAP(dcp).swap.swap_enabled & BIT(0))) {
 			WRITE_ONCE(dcp->boot_surface_pending, false);
-			dev_info(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
+			dev_dbg(dcp->dev, "boot scanout retired by displayed swap %u\n", id);
 			if (dcp->boot_scanout_reserved)
 				apple_mcc_boot_scanout_retired(dcp->dev->of_node);
 		}
@@ -1479,22 +1479,21 @@ static bool dcpep_map_piodma(struct apple_dcp *dcp,
 		goto reject;
 	}
 
-#if DCP_FW_H17(DCP_FW_VER)
+	/*
+	 * Tracked on every firmware version: a buffer released, or a session
+	 * dropped after a resume from disk, must not leave its piodma
+	 * translation behind, or the next mapping at the same address fails
+	 * with -EEXIST.
+	 */
 	memdesc->piodma_mapped = true;
 
+#if DCP_FW_H17(DCP_FW_VER)
 	/* the H17P reply echoes the buffer index */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
 		.dva = memdesc->dva,
 	};
 #elif DCP_FW_DESKTOP_26(DCP_FW_VER)
-	/*
-	 * Tracked as on H17P: a buffer released, or a session dropped after a
-	 * resume from disk, must not leave its piodma translation behind, or
-	 * the next mapping at the same address fails with -EEXIST.
-	 */
-	memdesc->piodma_mapped = true;
-
 	/* the desktop 26.x reply echoes the buffer index too */
 	*resp = (struct DCP_FW_NAME(dcp_map_buf_resp)) {
 		.buffer = req->buffer,
@@ -1545,12 +1544,8 @@ static bool dcpep_unmap_piodma(struct apple_dcp *dcp,
 	memdesc = &dcp->memdesc[request->buffer];
 
 	if (!test_bit(request->buffer, dcp->memdesc_map) || !memdesc->buf ||
-	    !dcp->iommu_dom)
+	    !dcp->iommu_dom || !memdesc->piodma_mapped)
 		goto not_mapped;
-#if DCP_FW_H17(DCP_FW_VER) || DCP_FW_DESKTOP_26(DCP_FW_VER)
-	if (!memdesc->piodma_mapped)
-		goto not_mapped;
-#endif
 
 	if (memdesc->dva != request->dva) {
 		dev_warn(dcp->dev,
@@ -2815,7 +2810,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
 	u32 handle;
 #endif
-	dev_info(dcp->dev, "dcp_poweron() starting\n");
+	dev_dbg(dcp->dev, "dcp_poweron() starting\n");
 	WRITE_ONCE(dcp->pipe_off, false);
 	WRITE_ONCE(dcp->pipe_off_since_start, false);
 #if DCP_FW_H17(DCP_FW_VER)
@@ -2887,7 +2882,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	} else if (ret > 0) {
 		int msecs = jiffies_to_msecs(ret);
 		if (msecs > 6000)
-			dev_info(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
+			dev_dbg(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
 		else
 			dev_warn(dcp->dev, "dcp_set_power_state_req returned, %d ms remaining\n", msecs);
 	} else {
@@ -4914,7 +4909,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* The connection's audio link runs through the mode set. */
 	av_audio_before_modeset(dcp);
 
-	dev_info(dcp->dev,
+	dev_dbg(dcp->dev,
 		 "set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
 		 mode->color_mode_id, mode->timing_mode_id,
 		 DRM_MODE_ARG(phys));
@@ -4927,7 +4922,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		cmode = &mode->sdr_rgb;
 	}
 	if (cmode)
-		dev_info(dcp->dev,
+		dev_dbg(dcp->dev,
 			"set_digital_out_mode() color mode depth:%hhu format:%u "
 			"colorimetry:%u eotf:%u range:%u vrr:%u\n", cmode->depth,
 			cmode->format, cmode->colorimetry, cmode->eotf,
@@ -5024,7 +5019,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	    !dcp_is_ext26(dcp) &&
 	    dcp->hw.iomfb_method_profile !=
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL) {
-		dev_info(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
+		dev_dbg(dcp->dev, "inheriting the bootloader's display mode (%u fixed timing(s))\n",
 			 dcp_nr_timings(dcp));
 		complete_set_digital_out_mode(dcp, NULL, cookie);
 	} else
@@ -5062,7 +5057,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	ret = wait_for_completion_timeout(&cookie->done,
 					  msecs_to_jiffies(8500));
 
-	dev_info(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
+	dev_dbg(dcp->dev, "set_digital_out_mode finished:%d\n", ret);
 	/*
 	 * Give up before the reference goes. The reply callback and this
 	 * waiter both move the stage from DCP_MODESET_WAITING, and only the
@@ -5668,7 +5663,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 	 */
 	result = *(u8 *)out;
 
-	dev_info(dcp->dev, "DCP is_main_display: %d\n", result);
+	dev_dbg(dcp->dev, "DCP is_main_display: %d\n", result);
 
 	dcp->main_display = result;
 
@@ -5676,6 +5671,16 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 	if (connector) {
 		connector->connected = dcp->nr_modes > 0;
 		dcp_queue_hotplug(connector);
+	}
+	/*
+	 * An internal main display that finished start-up with no modes (no HPD:
+	 * disconnected or broken panel) has no active pipe even if firmware took
+	 * the pipe down without emitting D572(0). iomfb_poweron() clears both
+	 * flags if the display is ever powered on later.
+	 */
+	if (result && !dcp->external && !dcp->nr_modes) {
+		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
 	}
 
 	dcp->active = true;
@@ -5829,7 +5834,7 @@ static void dcp_client_open_run(struct apple_dcp *dcp, void *out, void *cookie)
 		if (dcp->a031_step < states)
 			ncookie = (void *)idx;
 		else
-			dev_info(dcp->dev, "notify clients: form %d, %u states\n",
+			dev_dbg(dcp->dev, "notify clients: form %d, %u states\n",
 				 form, states);
 
 		dcp_pipe_cfg_031(dcp, false, &cfg, next, ncookie);
@@ -5896,7 +5901,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 			.mode = 6,
 		};
 
-	dev_info(dcp->dev, "DCP booted\n");
+	dev_dbg(dcp->dev, "DCP booted\n");
 
 	iomfb_get_color_remap_mode(dcp, false, &color_remap, init_1, cookie);
 }
@@ -5937,7 +5942,7 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	 * call, so asking it to stop scanout only waits out the timeout. Its
 	 * buffers stay retained, as after an unconfirmed stop.
 	 */
-	if (READ_ONCE(dcp->crashed)) {
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down)) {
 		dev_info(dcp->dev, "shutdown scanout stop skipped: firmware is down\n");
 	} else {
 		cookie = kzalloc_obj(*cookie);

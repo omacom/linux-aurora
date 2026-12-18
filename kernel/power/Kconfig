@@ -412,3 +412,15 @@ config ENERGY_MODEL
 	  The exact usage of the energy model is subsystem-dependent.
 
 	  If in doubt, say N.
+
+config PM_HIBERNATE_KUNIT_TEST
+	bool "KUnit tests for hibernation state transitions" if !KUNIT_ALL_TESTS
+	depends on HIBERNATION && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Enable KUnit tests for hibernation restore-state lifetime across
+	  PM notifier transitions.  This verifies that pm_hibernate_is_restored()
+	  and pm_hibernate_restored_cold() are cleared before new suspend,
+	  hibernation, or restore transitions begin.
+
+	  If unsure, say N.

@@ -277,13 +277,7 @@
 				apple,power-method = <2>;
 				/* Touch states verified from J704 hid-recorder traces (#4850). */
 				apple,touch-states;
-				/*
-				 * Hand classes (6, 7, 8, 12) past 11 mm on two reports, any
-				 * contact past 22 mm at once: J704 fingers peak at 1033 (one
-				 * class-12 report at 950), flat thumbs peak at 1684 (class 1),
-				 * and resting palms report classes 6/7/12 at 828-2896.
-				 */
-				apple,palm-tool-area = <1100 2200>;
+				apple,tool-resolution = <100>;
 			};
 
 			/* Layout is filled by the loader using this machine's own data. */

@@ -429,11 +429,12 @@ int apple_mbox_ascwrap_v6_start_cpu(struct apple_mbox *mbox)
 	}
 
 	if (mbox->hw->is_ascwrap_v8) {
-		/* As m1n1 asc_cpu_start(): set RUN at reg[0] + 0x44. */
+		/* As m1n1 asc_cpu_start(): set RUN at reg[0] + 0x44 if not already set. */
 		cpu_control = (u8 __iomem *)mbox->wrapper_regs +
 			      APPLE_ASCWRAP_V8_CPU_CONTROL;
 		val = readl(cpu_control);
-		writel(val | APPLE_ASCWRAP_V8_CPU_RUN, cpu_control);
+		if (!(val & APPLE_ASCWRAP_V8_CPU_RUN))
+			writel(val | APPLE_ASCWRAP_V8_CPU_RUN, cpu_control);
 	} else {
 		cpu_control = (u8 __iomem *)mbox->wrapper_regs +
 			      APPLE_ASCWRAP_V6_CPU_CONTROL;
@@ -477,9 +478,11 @@ EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_stop_cpu);
 
 void __iomem *apple_mbox_ascwrap_v6_cpu_control(struct apple_mbox *mbox)
 {
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs)
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
 		return NULL;
 
+	if (mbox->hw->is_ascwrap_v8)
+		return (u8 __iomem *)mbox->wrapper_regs + APPLE_ASCWRAP_V8_CPU_CONTROL;
 	return (u8 __iomem *)mbox->wrapper_regs + APPLE_ASCWRAP_V6_CPU_CONTROL;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_cpu_control);
@@ -487,8 +490,9 @@ EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_cpu_control);
 /* No lock and no runtime PM: the registers alone, as apple_mbox_ascwrap_v6_stop_cpu() has them. */
 void apple_mbox_ascwrap_v6_stop_cpu_atomic(struct apple_mbox *mbox)
 {
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs ||
-	    !READ_ONCE(mbox->ascwrap_v6_cpu_running))
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
+		return;
+	if (!mbox->hw->is_ascwrap_v8 && !READ_ONCE(mbox->ascwrap_v6_cpu_running))
 		return;
 
 	apple_mbox_ascwrap_v6_run_off(mbox);
@@ -499,7 +503,7 @@ int apple_mbox_ascwrap_v6_cpu_stopped(struct apple_mbox *mbox)
 {
 	int ret = 0;
 
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs)
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&mbox->lifecycle_lock);
@@ -1240,6 +1244,9 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	unsigned long flags;
 	u32 val;
 
+	if (mbox->hw->counted_fifo)
+		return;
+
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	val = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	val = enabled ? val | APPLE_ASC_MBOX_CONTROL_RECV_ENABLE :
@@ -1248,6 +1255,12 @@ void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled)
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_recv_enabled);
+
+bool apple_mbox_is_counted_fifo(const struct apple_mbox *mbox)
+{
+	return mbox->hw->counted_fifo;
+}
+EXPORT_SYMBOL_GPL(apple_mbox_is_counted_fifo);
 
 /**
  * apple_mbox_set_send_enabled() - Set or clear the inbox enable in the send control word
@@ -1754,6 +1767,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, mbox);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

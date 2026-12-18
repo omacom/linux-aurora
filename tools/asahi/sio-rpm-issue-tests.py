@@ -69,6 +69,7 @@ FUNCTIONS = [
     "sio_ring_report_locked",
     "sio_process_report",
     "sio_device_config",
+    "sio_free_v9_shmem",
     "sio_can_runtime_suspend",
     "sio_remove",
     "sio_chan_busy",
@@ -150,6 +151,17 @@ MUTATIONS = {
         "\t\tif (0 && sio->arrays) {\n"
         "\t\t\tint err = apple_rtkit_shutdown(sio->rtk);",
     ),
+    "ignore-hib-off": (
+        "\tif (READ_ONCE(sio->hib_off))\n"
+        "\t\treturn 0;\n"
+        "\tif (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->rtk_unavailable))",
+        "\tif (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->rtk_unavailable))",
+    ),
+    "free-v9-shmem-ignores-hib-off": (
+        "\tif (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped &&\n"
+        "\t    !READ_ONCE(sio->hib_off)) {",
+        "\tif (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped) {",
+    ),
 }
 
 
@@ -218,6 +230,8 @@ def main():
         prelude = "#define SIO_STOP_QUIET_TERMINATE\n"
     if "guard(mutex)(&sio->config_lock)" in sio_src:
         prelude += "#define SIO_CONFIG_LOCK\n"
+    if "bool hib_off;" in sio_src:
+        prelude += "#define SIO_HIB_OFF\n"
     code = prelude + (
         Path(__file__).with_suffix(".c")
         .read_text()

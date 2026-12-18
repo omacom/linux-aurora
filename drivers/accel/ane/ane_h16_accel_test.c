@@ -1536,7 +1536,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	struct ane_h16_test_rpm_waker *w;
 	struct ane_h16_test_enter_holder *eh;
 	struct dma_buf *dmabuf;
-	struct dma_fence *out = NULL;
+	struct dma_fence *in, *out = NULL;
 	struct task_struct *thread;
 	void *in_cpu, *out_cpu;
 	unsigned long waited;
@@ -1596,7 +1596,14 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	dma_buf_put(dmabuf);
 	flush_delayed_fput();
 
-	/* 4. H16_EXEC_SYNC wakes once, submits while unparked, then releases ref. */
+	/*
+	 * 4. H16_EXEC_SYNC wakes once, submits while unparked, then releases
+	 * the wake ref with no lock held. Gate worker dispatch on an unsignaled
+	 * input fence across submit so ane_h16_sync_work() cannot run on
+	 * another CPU and acquire s->lock while ane_h16_exec_sync_submit()
+	 * drops the wake ref, where mutex_is_locked() would observe the
+	 * worker's lock rather than the caller's.
+	 */
 	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-rpm", 0);
 	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
 	KUNIT_ASSERT_EQ(test,
@@ -1605,17 +1612,24 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 			0);
 	n->s.quarantined = true;
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
 	KUNIT_EXPECT_EQ(test,
-			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL,
+			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in,
 						 &out, NULL),
 			0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 4);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 4);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
-	flush_workqueue(n->a.sync_wq);
 	if (out)
+		KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out));
+	dma_fence_signal(in);
+	dma_fence_put(in);
+	flush_workqueue(n->a.sync_wq);
+	if (out) {
+		KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out));
 		dma_fence_put(out);
+	}
 	n->s.quarantined = false;
 
 	/*

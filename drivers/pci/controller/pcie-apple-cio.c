@@ -131,7 +131,7 @@ static int apple_pcie_cio_resume(struct apple_pcie *pcie)
 		return ret;
 	}
 	apple_pcie_tunnel_link_up(pcie);
-	apple_pcie_tunnel_wait_ready(pcie);
+	apple_pcie_tunnel_wait_resume_ready(pcie);
 	if (!(apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
 		return -ENOLINK;
 	WRITE_ONCE(port->started, true);

@@ -412,6 +412,22 @@ void __weak arch_suspend_enable_irqs(void)
 	local_irq_enable();
 }
 
+/* Set while the system goes back to sleep after a dark wake, with user space still frozen. */
+static bool pm_dark_reentry;
+
+/**
+ * pm_dark_wake_window - Check if the system is in a dark wake or going back to sleep after one.
+ *
+ * True from a dark wake's classification until its re-entry into the sleep state ends, and
+ * through that re-entry's own resume. A wakeup that only matters there, as an RTC alarm the
+ * re-entry would otherwise go through, can report itself as a hard one then and nowhere else.
+ */
+bool pm_dark_wake_window(void)
+{
+	return pm_dark_wake() || READ_ONCE(pm_dark_reentry);
+}
+EXPORT_SYMBOL_GPL(pm_dark_wake_window);
+
 void pm_consume_dark_wake(void)
 {
 	unsigned int irq;
@@ -676,7 +692,9 @@ static int enter_state(suspend_state_t state)
 	while (!error && pm_dark_wake()) {
 		pr_info("dark wake: suspending again (%s)\n", mem_sleep_labels[state]);
 		pm_suspend_clear_flags();
+		WRITE_ONCE(pm_dark_reentry, true);
 		error = suspend_devices_and_enter(state);
+		WRITE_ONCE(pm_dark_reentry, false);
 	}
 
  Finish:

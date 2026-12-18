@@ -343,14 +343,15 @@ struct macaudio_snd_data {
 	 */
 	bool spk_route_moved;
 	/*
-	 * Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND: no grant. Set
-	 * without spk_mutex (macaudio_pm_notify()), cleared under it.
+	 * Between PM_*_PREPARE and PM_POST_*: no grant. Set without
+	 * spk_mutex (macaudio_pm_notify()), cleared under it.
 	 */
 	bool pm_quiesced;
 	/*
 	 * System sleeps begun since bind ("Speaker Protection Sleeps"): bumped
-	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE, before any task
-	 * freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE, no lock.
+	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE,
+	 * before any task freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE,
+	 * no lock.
 	 */
 	unsigned int pm_sleeps;
 	/*
@@ -1883,12 +1884,12 @@ static int macaudio_spk_init(struct macaudio_snd_data *ma)
 }
 
 /*
- * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE (and
- * PM_HIBERNATION_PREPARE), first in the notifier chain and before any task
- * freezes, not in a device suspend callback: a sleep that stops short of
- * the devices (pm_test=freezer) withdraws it too. The gate closes and the
- * streams stop before anything can wait; the safe level follows under
- * spk_mutex. The lease timer is never stopped without that floor, so a
+ * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, and PM_RESTORE_PREPARE, first in the notifier chain
+ * and before any task freezes, not in a device suspend callback: a sleep that
+ * stops short of the devices (pm_test=freezer) withdraws it too. The gate
+ * closes and the streams stop before anything can wait; the safe level follows
+ * under spk_mutex. The lease timer is never stopped without that floor, so a
  * lease still ends at its deadline while the floor waits.
  *
  * The owner was frozen with the rest of userspace, so the state of its
@@ -1911,6 +1912,7 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		/*
 		 * Counted first: the owner reads the count after the thaw and
 		 * must see this sleep whatever else the chain does (see
@@ -5155,28 +5157,6 @@ static struct macaudio_platform_cfg macaudio_j716_cfg = {
 	.spk_v2_only = true,
 };
 
-/*
- * J815 (T8142, MacBook Air M5 15"): J813's AOP-fed card with six SN012776,
- * two woofers and a tweeter per side, in ADT speaker-config order (left
- * woofer 1, right woofer 1, left tweeter, right tweeter, left woofer 2,
- * right woofer 2: left in even slots, right in odd), and twelve V/I sense
- * words on the same stream. Locked to the safe level until speakersafetyd
- * holds the volume, as on J813. Each amp's level is its apple,speaker-config
- * from the boot loader (15 on all six in the J815 ADT).
- */
-static struct macaudio_platform_cfg macaudio_j815_cfg = {
-	.enable_speakers = true,
-	.amp = AMP_SN012776,
-	.speakers = SPKR_2W1T,
-	.stereo = true,
-	.safe_vol = -20,
-	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
-	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
-	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
-		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
-	.spk_secondary_only = true,
-};
-
 static struct macaudio_platform_cfg macaudio_j314_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	-20,
 };
@@ -5233,29 +5213,6 @@ static struct macaudio_platform_cfg macaudio_j616_cfg = {
 	/* No headphone codec on this card: the jack is a card of its own. */
 	.route_only_fes = BIT(0),
 	/* Granted, the tweeters restore their DT corner */
-	.tweeter_hpf_granted = true,
-};
-
-/*
- * J614s: the same amps and frame as the J616s. Its speakers are bound like
- * the J616s's; playback still waits for a protection lease (see
- * macaudio_spk_admitted()), which speakerguardd v2 takes only once it has
- * compiled and self-checked this Mac's own tuning (AID34). The legacy
- * protection has no J614 profile, so without v2 the amps stay at the floor.
- */
-static struct macaudio_platform_cfg macaudio_j614_cfg = {
-	.enable_speakers = true,
-	.amp = AMP_SN012776,
-	.speakers = SPKR_2W1T,
-	.stereo = true,
-	.safe_vol = -20,
-	.fe_dai_names = { "j616-pcm-0", "j616-pcm-1", "j616-pcm-2" },
-	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
-		   SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
-	.secondary_bclk_ratio = 250,
-	.fe_cpu_is_platform = true,
-	.route_only_fes = BIT(0),
-	/* Granted, the tweeters restore their DT corner, as on the J616s */
 	.tweeter_hpf_granted = true,
 };
 
@@ -5477,7 +5434,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j604    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j604-macaudio-jack", .data = &macaudio_j616_jack_cfg },
 	/* j614    AID34   sn012776    15      2x 2W+1T (AOP-fed; speakers off until bring-up) */
-	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j614_cfg },
+	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j616_cfg },
 	/* j614    AID34   cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j614-macaudio-jack", .data = &macaudio_j616_jack_cfg },
 	/* j616    AID35   sn012776    15      2x 2W+1T (AOP-fed, one serializer) */
@@ -5496,8 +5453,8 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j716-macaudio", .data = &macaudio_j716_cfg },
 	/* k116    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 16" PROLED chassis, J714's amps and frame) */
 	{ .compatible = "apple,k116-macaudio", .data = &macaudio_j714_cfg },
-	/* k114    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 14" PROLED chassis, J714's amps and frame) */
-	{ .compatible = "apple,k114-macaudio", .data = &macaudio_j714_cfg },
+	/* k114    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 14" PROLED chassis, v2-only protection) */
+	{ .compatible = "apple,k114-macaudio", .data = &macaudio_j716_cfg },
 	/* j713    -       sn012776    15      2x 1W+1T (AOP-fed, one serializer) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
 	/* The J713 jack runs on the AOP like the J616s one. */
@@ -5522,7 +5479,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j813    AID?    sn012776    15      2x 1W+1T (AOP-fed, V/I sense) */
 	{ .compatible = "apple,j813-macaudio", .data = &macaudio_j813_cfg },
 	/* j815    AID43   sn012776    15      2x 2W+1T (AOP-fed, V/I sense) */
-	{ .compatible = "apple,j815-macaudio", .data = &macaudio_j815_cfg },
+	{ .compatible = "apple,j815-macaudio", .data = &macaudio_j704_cfg },
 	/* Fallback, jack only */
 	{ .compatible = "apple,macaudio"},
 	{ }
@@ -5640,7 +5597,10 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return snd_soc_register_card(card);
+	ret = snd_soc_register_card(card);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void macaudio_snd_platform_remove(struct platform_device *pdev)

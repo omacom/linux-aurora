@@ -902,6 +902,7 @@ static int t6050_aop_probe(struct platform_device *pdev)
 		aop->registered = true;
 	if (aop->registered)
 		t6050_aop_order_before_aop(aop);
+	device_enable_async_suspend(dev);
 	dev_info(dev, "firmware started (control %#x), %u endpoints started\n",
 		 readl(aop->asc + AOP_CPU_CONTROL), started);
 

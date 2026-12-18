@@ -6,6 +6,27 @@
 //! owner, so a familiar record count cannot silently select another generation's layout.
 
 pub(crate) const MAX_STATES: usize = 32;
+/// Most voltage tables (GPU clusters) of a tree.
+pub(crate) const MAX_TABLES: usize = 4;
+/// Most states of a CS or AFR table.
+pub(crate) const MAX_AUX_STATES: usize = 16;
+
+/// The voltages of one cluster's table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClusterVoltages {
+    pub(crate) core_mv: [u32; MAX_STATES],
+    pub(crate) sram_mv: [u32; MAX_STATES],
+}
+
+/// The operating points of the CS or AFR clock domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AuxStates {
+    pub(crate) count: usize,
+    pub(crate) frequency_mhz: [u32; MAX_AUX_STATES],
+    pub(crate) mv: [u32; MAX_AUX_STATES],
+    /// The lowest voltage of the domain's SRAM, which the table ends with.
+    pub(crate) sram_floor_mv: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -20,8 +41,10 @@ pub(crate) enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Source {
     pub(crate) count: usize,
-    /// Voltage tables of `count` states each. Only the first is decoded.
+    /// Voltage tables of `count` states each, one per cluster, all with the first one's
+    /// frequencies. The first is in `core_mv` and `sram_mv`, the others in `clusters`.
     pub(crate) tables: usize,
+    pub(crate) clusters: [ClusterVoltages; MAX_TABLES - 1],
     pub(crate) frequency_mhz: [u32; MAX_STATES],
     pub(crate) core_mv: [u32; MAX_STATES],
     pub(crate) sram_frequency_mhz: [u32; MAX_STATES],
@@ -57,6 +80,11 @@ fn u32_at(data: &[u8], at: usize) -> Result<u32, Error> {
             .try_into()
             .map_err(|_| Error::Malformed)?,
     ))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Result<u64, Error> {
+    let high = at.checked_add(4).ok_or(Error::Malformed)?;
+    Ok(u64::from(u32_at(data, at)?) | u64::from(u32_at(data, high)?) << 32)
 }
 
 fn string_is(data: &[u8], expected: &[u8]) -> bool {
@@ -197,6 +225,7 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8], tables: usize) -> Result
     }
     let count = tree.cell(sgx, b"perf-state-count")? as usize;
     if !(2..=MAX_STATES).contains(&count)
+        || !(1..=MAX_TABLES).contains(&tables)
         || tree.cell(sgx, b"perf-state-table-count")? as usize != tables
         || tree.cell(sgx, b"gpu-num-perf-states")? != count as u32 - 1
     {
@@ -254,6 +283,7 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8], tables: usize) -> Result
     let mut source = Source {
         count,
         tables,
+        clusters: [ClusterVoltages::default(); MAX_TABLES - 1],
         frequency_mhz: [0; MAX_STATES],
         core_mv: [0; MAX_STATES],
         sram_frequency_mhz: [0; MAX_STATES],
@@ -270,5 +300,100 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8], tables: usize) -> Result
         (source.frequency_mhz[i], source.core_mv[i]) = decode_record(core, i)?;
         (source.sram_frequency_mhz[i], source.sram_mv[i]) = decode_record(sram, i)?;
     }
+    for table in 1..tables {
+        let first = table * count * 8;
+        let (core, sram) = (&core[first..], &sram[first..]);
+        for i in 0..count {
+            let (core_mhz, core_mv) = decode_record(core, i)?;
+            let (sram_mhz, sram_mv) = decode_record(sram, i)?;
+            if core_mhz != source.frequency_mhz[i] || sram_mhz != source.sram_frequency_mhz[i] {
+                return Err(Error::Shape);
+            }
+            source.clusters[table - 1].core_mv[i] = core_mv;
+            source.clusters[table - 1].sram_mv[i] = sram_mv;
+        }
+    }
     Ok(source)
+}
+
+/// Decodes a CS or AFR table: `{u64 dies, u64 count}`, `count` times `{u64 uV, u64 Hz}`, and the
+/// domain's SRAM floor in uV. Only one die is supported.
+fn decode_aux(data: &[u8]) -> Result<AuxStates, Error> {
+    let count = usize::try_from(u64_at(data, 8)?).map_err(|_| Error::Shape)?;
+    if u64_at(data, 0)? != 1
+        || !(2..=MAX_AUX_STATES).contains(&count)
+        || data.len() != 16 + count * 16 + 8
+    {
+        return Err(Error::Shape);
+    }
+    let mv = |at| match u64_at(data, at)? {
+        uv @ 100_000..=1_300_000 => Ok(uv),
+        _ => Err(Error::Range),
+    };
+    let mut states = AuxStates {
+        count,
+        sram_floor_mv: (mv(16 + count * 16)? / 1000) as u32,
+        ..AuxStates::default()
+    };
+    for i in 0..count {
+        let hz = u64_at(data, 16 + i * 16 + 8)?;
+        if !(1_000_000..=3_000_000_000).contains(&hz) {
+            return Err(Error::Range);
+        }
+        states.frequency_mhz[i] = (hz / 1_000_000) as u32;
+        states.mv[i] = mv(16 + i * 16)?.div_ceil(1000) as u32;
+    }
+    Ok(states)
+}
+
+/// What the firmware of a GPU with CS and AFR clock domains needs of the tree beyond [`parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fabric {
+    /// The CS and AFR operating points.
+    pub(crate) aux: [AuxStates; 2],
+    /// Memory controllers of the machine.
+    pub(crate) memory_controllers: u32,
+}
+
+/// Bytes of one memory controller's window, and its place in `/arm-io/mcc`'s `reg`, which lists
+/// the controllers last.
+const CONTROLLER_WINDOW: u64 = 0x200_0000;
+
+/// Reads the sgx node's `cs-perf-states` and `afr-perf-states` and counts the memory controller
+/// windows of `/arm-io/mcc`, for a tree [`parse`] accepts. The caller's obligations are the same.
+pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
+    let tree = Tree { data };
+    let armio = tree.child(0, b"arm-io")?;
+    let sgx = tree.child(armio, b"sgx")?;
+    let aux = [
+        decode_aux(tree.property(sgx, b"cs-perf-states")?)?,
+        decode_aux(tree.property(sgx, b"afr-perf-states")?)?,
+    ];
+    let mcc = tree.property(tree.child(armio, b"mcc")?, b"reg")?;
+    if mcc.len() % 16 != 0 {
+        return Err(Error::Shape);
+    }
+    let mut memory_controllers = 0;
+    let mut next = None;
+    for at in (0..mcc.len()).step_by(16) {
+        let (base, size) = (u64_at(mcc, at)?, u64_at(mcc, at + 8)?);
+        if size != CONTROLLER_WINDOW {
+            if memory_controllers != 0 {
+                return Err(Error::Shape);
+            }
+            continue;
+        }
+        if next.is_some_and(|next| next != base) {
+            return Err(Error::Shape);
+        }
+        next = base.checked_add(size);
+        memory_controllers += 1;
+    }
+    if !(1..=u64::BITS).contains(&memory_controllers) {
+        return Err(Error::Shape);
+    }
+    Ok(Fabric {
+        aux,
+        memory_controllers,
+    })
 }

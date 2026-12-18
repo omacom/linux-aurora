@@ -2587,10 +2587,11 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	unsigned long flags;
 	bool start = false, stay_stopped = false, stop_busy, core_busy, finish_pending;
 
-	if (action == PM_POST_HIBERNATION)
+	if (action == PM_POST_HIBERNATION || action == PM_POST_RESTORE)
 		dwc3_apple_set_tree_async(appledwc, true);
 
-	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION) {
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION ||
+	    action == PM_POST_RESTORE) {
 		spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 		if (appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARING ||
 		    appledwc->sleep_phase == DWC3_APPLE_SLEEP_PREPARED) {
@@ -2611,7 +2612,9 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 					   msecs_to_jiffies(DWC3_APPLE_SLEEP_START_MS) : 0);
 		return NOTIFY_DONE;
 	}
-	if ((action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE) ||
+	if ((action != PM_SUSPEND_PREPARE &&
+	     action != PM_HIBERNATION_PREPARE &&
+	     action != PM_RESTORE_PREPARE) ||
 	    !READ_ONCE(appledwc->sleep_pm_online))
 		return NOTIFY_DONE;
 	if (!mutex_trylock(&appledwc->lock))
@@ -2673,7 +2676,8 @@ static int dwc3_apple_pm_notify(struct notifier_block *nb, unsigned long action,
 	 * stopped before the image, the way a cable disconnect does, and started again from
 	 * scratch once the restored system runs, as after a deep sleep that lost it.
 	 */
-	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE;
+	appledwc->sleep_hibernate = action == PM_HIBERNATION_PREPARE ||
+				    action == PM_RESTORE_PREPARE;
 	if (appledwc->sleep_hibernate)
 		dwc3_apple_set_tree_async(appledwc, false);
 	/* Every admitted epoch must reach device prepare, including a retained host. */
@@ -3118,6 +3122,7 @@ static const struct of_device_id dwc3_apple_of_match[] = {
 	{ .compatible = "apple,t8142-dwc3", .data = &dwc3_apple_t8142_hw },
 	{ .compatible = "apple,t8122-dwc3", .data = &dwc3_apple_t8122_hw },
 	{ .compatible = "apple,t6030-dwc3", .data = &dwc3_apple_t6030_hw },
+	{ .compatible = "apple,t6031-dwc3", .data = &dwc3_apple_t6030_hw },
 	{ .compatible = "apple,t6040-dwc3", .data = &dwc3_apple_t6040_hw },
 	{ .compatible = "apple,t6050-dwc3", .data = &dwc3_apple_t6050_hw },
 	{ .compatible = "apple,t8103-dwc3", .data = &dwc3_apple_t8103_hw },
@@ -3142,3 +3147,168 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_DESCRIPTION("DesignWare DWC3 Apple Silicon Glue Driver");
 MODULE_SOFTDEP("pre: xhci_plat_hcd");
+
+#if IS_ENABLED(CONFIG_USB_DWC3_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct dwc3_apple_pm_test_ctx {
+	struct dwc3_apple appledwc;
+	atomic_t stop_runs;
+	atomic_t start_runs;
+};
+
+static void dwc3_apple_pm_test_stop_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(work, struct dwc3_apple,
+						   sleep_stop_work);
+	struct dwc3_apple_pm_test_ctx *ctx =
+		container_of(appledwc, struct dwc3_apple_pm_test_ctx, appledwc);
+
+	atomic_inc(&ctx->stop_runs);
+	complete_all(&appledwc->sleep_stop_done);
+}
+
+static void dwc3_apple_pm_test_start_work(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(to_delayed_work(work),
+						   struct dwc3_apple,
+						   sleep_start_work);
+	struct dwc3_apple_pm_test_ctx *ctx =
+		container_of(appledwc, struct dwc3_apple_pm_test_ctx, appledwc);
+
+	atomic_inc(&ctx->start_runs);
+}
+
+static void dwc3_apple_pm_test_hub_check(struct work_struct *work)
+{
+}
+
+static struct dwc3_apple_pm_test_ctx *
+dwc3_apple_pm_test_alloc(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx;
+	struct dwc3_apple *appledwc;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dev = kunit_device_register(test, "dwc3-apple-pm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	appledwc = &ctx->appledwc;
+	appledwc->dev = dev;
+	mutex_init(&appledwc->lock);
+	spin_lock_init(&appledwc->sleep_pm_lock);
+	init_completion(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
+	INIT_WORK(&appledwc->sleep_stop_work, dwc3_apple_pm_test_stop_work);
+	INIT_DELAYED_WORK(&appledwc->sleep_start_work,
+			  dwc3_apple_pm_test_start_work);
+	INIT_DELAYED_WORK(&appledwc->hub_check, dwc3_apple_pm_test_hub_check);
+	appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+	appledwc->sleep_pm_online = true;
+	device_enable_async_suspend(dev);
+
+	return ctx;
+}
+
+static void dwc3_apple_pm_restore_prepare_and_post_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	dev_pm_syscore_device(appledwc->dev, true);
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_PREPARING);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_hibernate);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_FALSE(test,
+				   device_async_suspend_enabled(appledwc->dev));
+#ifdef CONFIG_PM_SLEEP
+	KUNIT_EXPECT_FALSE(test, appledwc->dev->power.syscore);
+#endif
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->stop_runs), 1);
+
+	/* An aborted restore must re-enable async suspend and queue recovery. */
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_TRUE(test,
+				  device_async_suspend_enabled(appledwc->dev));
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_FINISHING);
+	flush_delayed_work(&appledwc->sleep_start_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 1);
+
+	cancel_delayed_work_sync(&appledwc->sleep_start_work);
+	cancel_work_sync(&appledwc->sleep_stop_work);
+}
+
+static void dwc3_apple_pm_restore_cancels_pending_start_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+
+	/*
+	 * Simulate a controller stopped for an earlier sleep whose delayed
+	 * restart work has not run yet when PM_RESTORE_PREPARE arrives.
+	 */
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
+	appledwc->sleep_stopped = true;
+	queue_delayed_work(system_dfl_wq, &appledwc->sleep_start_work,
+			   msecs_to_jiffies(60000));
+
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_PREPARING);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_stay_stopped);
+	KUNIT_EXPECT_TRUE(test, appledwc->sleep_hibernate);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_FALSE(test,
+				   device_async_suspend_enabled(appledwc->dev));
+	flush_work(&appledwc->sleep_stop_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->stop_runs), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 0);
+
+	/* Unwind on PM_POST_RESTORE re-enables async and schedules start_work. */
+	KUNIT_EXPECT_EQ(test,
+			dwc3_apple_pm_notify(&appledwc->pm_nb,
+					     PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		KUNIT_EXPECT_TRUE(test,
+				  device_async_suspend_enabled(appledwc->dev));
+	KUNIT_EXPECT_EQ(test, appledwc->sleep_phase,
+			DWC3_APPLE_SLEEP_FINISHING);
+	flush_delayed_work(&appledwc->sleep_start_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->start_runs), 1);
+
+	cancel_delayed_work_sync(&appledwc->sleep_start_work);
+	cancel_work_sync(&appledwc->sleep_stop_work);
+}
+
+static struct kunit_case dwc3_apple_pm_test_cases[] = {
+	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
+	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
+	{}
+};
+
+static struct kunit_suite dwc3_apple_pm_test_suite = {
+	.name = "dwc3-apple-pm",
+	.test_cases = dwc3_apple_pm_test_cases,
+};
+
+kunit_test_suite(dwc3_apple_pm_test_suite);
+#endif

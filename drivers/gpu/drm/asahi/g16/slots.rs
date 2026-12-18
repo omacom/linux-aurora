@@ -424,7 +424,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(state + client::COMPUTE_CONTEXT_OFF),
                 0,
@@ -454,7 +454,12 @@ impl ComputeSlot {
     /// Unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor and pool.
     /// Keeps no reference to any specific UMA slot so the VM can migrate on quarantine without
     /// rebuilding per-unit arenas.
-    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+    pub(crate) fn new_shared_in(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        k: u64,
+        cmds: &UnitCmds,
+    ) -> Result<Self> {
         let sh = Class::Shared;
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
@@ -471,7 +476,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(client::compute_context(k)),
                 0,
@@ -499,7 +504,7 @@ impl ComputeSlot {
         }
         self.seq.fill(0, 0, 0x300)?;
         self.aux.fill(0, 0, 0x4000)?;
-        self.context_store.fill(0, 0, 0x40000)?;
+        self.context_store.fill(0, 0, self.context_store.size)?;
         self.preempt.fill(0, 0, 0x4000)
     }
 }
@@ -588,6 +593,7 @@ pub(crate) struct PassSlot {
     pub(crate) pre: KVec<Arc<FwObject>>,
     pub(crate) tpc: Arc<FwObject>,
     pub(crate) tilemap: Arc<FwObject>,
+    pub(crate) ct_meta: Option<Arc<FwObject>>,
     pub(crate) heap: Arc<FwObject>,
     pub(crate) scene_user: Arc<FwObject>,
     pub(crate) scene_list: Arc<FwObject>,
@@ -612,7 +618,13 @@ pub(crate) struct PassSlot {
 impl PassSlot {
     /// Allocates pass slot `i`'s objects, with their client leaf classes, around the
     /// device-lifetime command records `cmds` of index `i`.
-    pub(crate) fn new(o: &mut Objects, i: u64, pre_records: u32, cmds: &PassCmds) -> Result<Self> {
+    pub(crate) fn new(
+        o: &mut Objects,
+        i: u64,
+        pre_records: u32,
+        cmds: &PassCmds,
+        ct_meta_size: usize,
+    ) -> Result<Self> {
         let sh = Class::Shared;
         let off = client::pass_off(i);
         let tpc = if i >= sizes::BASE_RENDER_SLOTS as u64 {
@@ -657,6 +669,18 @@ impl PassSlot {
             0,
             false,
         )?;
+        let ct_meta = if ct_meta_size > 0 {
+            Some(alloc(
+                o,
+                ct_meta_size,
+                sh,
+                Client::nc(client::CT_META + off),
+                0,
+                false,
+            )?)
+        } else {
+            None
+        };
         let heap = alloc(
             o,
             0x4000,
@@ -694,6 +718,7 @@ impl PassSlot {
             pre,
             tpc,
             tilemap,
+            ct_meta,
             heap,
             scene_user,
             scene_list,
@@ -733,6 +758,7 @@ impl PassSlot {
         tilemap_start: u64,
         tilemap_len: u64,
         heap_dirty: u64,
+        ct_meta_dirty: u64,
     ) -> Result {
         if tilemap_len != 0 {
             self.tilemap
@@ -740,6 +766,11 @@ impl PassSlot {
         }
         if heap_dirty != 0 {
             self.heap.fill(0, 0, heap_dirty as usize)?;
+        }
+        if ct_meta_dirty != 0 {
+            if let Some(ct_meta) = self.ct_meta.as_deref() {
+                ct_meta.fill(0, 0, ct_meta_dirty as usize)?;
+            }
         }
         Ok(())
     }
@@ -750,11 +781,12 @@ impl PassSlot {
         tilemap_start: u64,
         tilemap_len: u64,
         heap_dirty: u64,
+        ct_meta_dirty: u64,
         full: bool,
         stats: &mut SlotStats,
     ) -> Result {
         if !full {
-            self.scrub_clean(tilemap_start, tilemap_len, heap_dirty)?;
+            self.scrub_clean(tilemap_start, tilemap_len, heap_dirty, ct_meta_dirty)?;
             stats.tilemap_clear_bytes = stats.tilemap_clear_bytes.saturating_add(tilemap_len);
             stats.pass_scrubs = stats.pass_scrubs.saturating_add(1);
             return Ok(());
@@ -773,6 +805,9 @@ impl PassSlot {
         stats.tilemap_clear_bytes = stats.tilemap_clear_bytes.saturating_add(tilemap_len);
         self.aux.fill(0, 0, 0x20000)?;
         self.heap.fill(0, 0, 0x4000)?;
+        if let Some(ct_meta) = self.ct_meta.as_deref() {
+            ct_meta.fill(0, 0, ct_meta.size)?;
+        }
         self.scene.fill(0, 0, super::fw::work::scene::SIZE)?;
         self.scene_user.fill(0, 0, 0x10000)?;
         self.scene_list
@@ -1107,13 +1142,15 @@ impl PendingScrub {
             let last = d.tilemap_last.load(Ordering::Acquire);
             let already = d.tilemap_clean.load(Ordering::Acquire);
             let heap = d.heap.load(Ordering::Acquire);
+            let ct_meta = d.ct_meta.load(Ordering::Acquire);
             let target = if last != 0 { dirty.min(last) } else { dirty };
             let len = target.saturating_sub(already);
-            match pass.scrub_clean(already, len, heap) {
+            match pass.scrub_clean(already, len, heap, ct_meta) {
                 Ok(()) => {
                     // Order scrubbed WC bytes before clearing dirty / publishing clean_mask.
                     super::engine::wmb();
                     d.heap.store(0, Ordering::Release);
+                    d.ct_meta.store(0, Ordering::Release);
                     if target >= dirty {
                         d.tilemap.store(0, Ordering::Release);
                         d.tilemap_clean.store(0, Ordering::Release);
@@ -1987,8 +2024,8 @@ impl Slots {
         self.pick_pass_in_for(resources, geo, picked, None)
     }
     /// Selects a render pass slot in `resources` with capacity for `geo`, preferring slots
-    /// already owned by `vm_id` (clean before dirty) and unowned slots before retargeting
-    /// another VM's warm pass slot.
+    /// already owned by `vm_id` (already-scrubbed first, then smallest remaining synchronous WC
+    /// scrub span) and unowned slots before retargeting another VM's warm pass slot.
     pub(crate) fn pick_pass_in_for(
         &self,
         resources: &super::resources::Prepared,
@@ -2000,14 +2037,24 @@ impl Slots {
             return None;
         }
         let n = resources.render_passes().ok()?.min(sizes::RENDER_SLOTS);
-        let mut same_clean_partial = None;
-        let mut same_dirty = None;
+        let mut same_fallback: Option<(usize, u64, bool)> = None;
         let mut unowned_clean = None;
         let mut unowned_dirty = None;
         let mut other_full_clean = None;
-        let mut other_clean_partial = None;
-        let mut other_dirty = None;
+        let mut other_fallback: Option<(usize, u64, bool)> = None;
         let mut saw_scrubbing = false;
+        let better_fallback =
+            |best: &mut Option<(usize, u64, bool)>, k: usize, bytes: u64, clean: bool| {
+                let replace = match *best {
+                    None => true,
+                    Some((_, best_bytes, best_clean)) => {
+                        bytes < best_bytes || (bytes == best_bytes && clean && !best_clean)
+                    }
+                };
+                if replace {
+                    *best = Some((k, bytes, clean));
+                }
+            };
         for i in 0..n {
             let k = (self.pass_cursor as usize + i) % n;
             let Ok(p) = resources.render_pass(k) else {
@@ -2023,12 +2070,16 @@ impl Slots {
                     continue;
                 }
                 let clean = self.scrub.is_clean(k);
-                let full_clean = clean
-                    && resources.render_pass_dirty(k).is_ok_and(|d| {
-                        let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
-                        need <= d.tilemap_clean.load(Ordering::Acquire)
-                            && d.heap.load(Ordering::Acquire) == 0
-                    });
+                let sync_bytes = resources.render_pass_dirty(k).map_or(u64::MAX, |d| {
+                    let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
+                    let already = d.tilemap_clean.load(Ordering::Acquire);
+                    let heap = d.heap.load(Ordering::Acquire);
+                    let ct_meta = d.ct_meta.load(Ordering::Acquire);
+                    need.saturating_sub(already)
+                        .saturating_add(heap)
+                        .saturating_add(ct_meta)
+                });
+                let full_clean = clean && sync_bytes == 0;
                 if let Some(id) = vm_id {
                     let same_vm = !self.render.scrub_full[k]
                         && self.render.owner[k].as_ref().is_some_and(|o| o.id == id);
@@ -2036,11 +2087,7 @@ impl Slots {
                         if full_clean {
                             return Some(k);
                         }
-                        if clean {
-                            same_clean_partial.get_or_insert(k);
-                        } else {
-                            same_dirty.get_or_insert(k);
-                        }
+                        better_fallback(&mut same_fallback, k, sync_bytes, clean);
                     } else if self.render.owner[k].is_none() {
                         if full_clean {
                             unowned_clean.get_or_insert(k);
@@ -2049,27 +2096,22 @@ impl Slots {
                         }
                     } else if full_clean {
                         other_full_clean.get_or_insert(k);
-                    } else if clean {
-                        other_clean_partial.get_or_insert(k);
                     } else {
-                        other_dirty.get_or_insert(k);
+                        better_fallback(&mut other_fallback, k, sync_bytes, clean);
                     }
                 } else if full_clean {
                     return Some(k);
-                } else if clean {
-                    other_clean_partial.get_or_insert(k);
                 } else {
-                    other_dirty.get_or_insert(k);
+                    better_fallback(&mut other_fallback, k, sync_bytes, clean);
                 }
             }
         }
-        if let Some(k) = same_clean_partial
-            .or(same_dirty)
+        if let Some(k) = same_fallback
+            .map(|(k, _, _)| k)
             .or(unowned_clean)
             .or(unowned_dirty)
             .or(other_full_clean)
-            .or(other_clean_partial)
-            .or(other_dirty)
+            .or(other_fallback.map(|(k, _, _)| k))
         {
             return Some(k);
         }
@@ -2128,7 +2170,7 @@ impl Slots {
         if full {
             let prev_tpc = arena.tpc_dirty[k].load(Ordering::Acquire);
             let prev_tilemap = arena.tilemap_dirty[k].load(Ordering::Acquire);
-            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, true, &mut self.stats) {
+            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, 0, true, &mut self.stats) {
                 self.render.lifetime.cancel(k);
                 return Err(e);
             }
@@ -2137,17 +2179,20 @@ impl Slots {
             arena.tilemap_last[k].store(0, Ordering::Relaxed);
             arena.tilemap_clean[k].store(0, Ordering::Relaxed);
             arena.heap_dirty[k].store(0, Ordering::Relaxed);
+            arena.ct_meta_dirty[k].store(0, Ordering::Relaxed);
         } else {
             let prev_dirty = arena.tilemap_dirty[k].load(Ordering::Acquire);
             let already = arena.tilemap_clean[k].load(Ordering::Acquire);
             let heap = arena.heap_dirty[k].load(Ordering::Acquire);
+            let ct_meta = arena.ct_meta_dirty[k].load(Ordering::Acquire);
             let delta = prev_dirty.saturating_sub(already);
-            if !(pre_cleaned && delta == 0 && heap == 0) {
-                if let Err(e) = p.scrub(0, already, delta, heap, false, &mut self.stats) {
+            if !(pre_cleaned && delta == 0 && heap == 0 && ct_meta == 0) {
+                if let Err(e) = p.scrub(0, already, delta, heap, ct_meta, false, &mut self.stats) {
                     self.render.lifetime.cancel(k);
                     return Err(e);
                 }
                 arena.heap_dirty[k].store(0, Ordering::Relaxed);
+                arena.ct_meta_dirty[k].store(0, Ordering::Relaxed);
                 arena.tilemap_dirty[k].store(0, Ordering::Relaxed);
                 arena.tilemap_clean[k].store(0, Ordering::Relaxed);
             }
@@ -2182,7 +2227,7 @@ impl Slots {
         if full {
             let prev_tpc = d.tpc.load(Ordering::Acquire);
             let prev_tilemap = d.tilemap.load(Ordering::Acquire);
-            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, true, &mut self.stats) {
+            if let Err(e) = p.scrub(prev_tpc, 0, prev_tilemap, 0x4000, 0, true, &mut self.stats) {
                 self.render.lifetime.cancel(k);
                 return Err(e);
             }
@@ -2191,21 +2236,24 @@ impl Slots {
             d.tilemap_last.store(0, Ordering::Relaxed);
             d.tilemap_clean.store(0, Ordering::Relaxed);
             d.heap.store(0, Ordering::Relaxed);
+            d.ct_meta.store(0, Ordering::Relaxed);
         } else {
             // On clean same-VM reuse, zero only the uncleaned overlap with the current pass's
-            // tilemap (`already..need`) and the active heap span; preserve the high-water mark
-            // in `d.tilemap` for cross-VM or recovery full scrubs.
+            // tilemap (`already..need`), active heap span, and clustering metadata; preserve the
+            // high-water mark in `d.tilemap` for cross-VM or recovery full scrubs.
             let prev_dirty = d.tilemap.load(Ordering::Acquire);
             let already = d.tilemap_clean.load(Ordering::Acquire);
             let heap = d.heap.load(Ordering::Acquire);
+            let ct_meta = d.ct_meta.load(Ordering::Acquire);
             let need = prev_dirty.min(tilemap_bytes);
             let delta = need.saturating_sub(already);
-            if !(pre_cleaned && delta == 0 && heap == 0) {
-                if let Err(e) = p.scrub(0, already, delta, heap, false, &mut self.stats) {
+            if !(pre_cleaned && delta == 0 && heap == 0 && ct_meta == 0) {
+                if let Err(e) = p.scrub(0, already, delta, heap, ct_meta, false, &mut self.stats) {
                     self.render.lifetime.cancel(k);
                     return Err(e);
                 }
                 d.heap.store(0, Ordering::Relaxed);
+                d.ct_meta.store(0, Ordering::Relaxed);
                 if prev_dirty != 0 && need >= prev_dirty {
                     d.tilemap.store(0, Ordering::Relaxed);
                     d.tilemap_clean.store(0, Ordering::Relaxed);

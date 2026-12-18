@@ -19,6 +19,7 @@ struct nvkm_iccsense_pmu_sensor {
 
 struct nvkm_iccsense {
 	struct nvkm_subdev subdev;
+	bool host_rails_valid;
 	bool data_valid;
 	bool pmu_plm_locked;
 	struct nvkm_iccsense_rail *pmu_rail;
@@ -31,5 +32,6 @@ struct nvkm_iccsense {
 };
 
 int gf100_iccsense_new(struct nvkm_device *, enum nvkm_subdev_type, int, struct nvkm_iccsense **);
+bool nvkm_iccsense_ina3221_valid(u16 cfg, u8 rail_mask);
 int nvkm_iccsense_read_all(struct nvkm_iccsense *iccsense);
 #endif

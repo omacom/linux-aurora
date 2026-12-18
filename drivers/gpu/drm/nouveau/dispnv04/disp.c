@@ -23,6 +23,7 @@
  */
 
 #include <drm/drm_crtc_helper.h>
+#include <drm/drm_drv.h>
 
 #include "nouveau_drv.h"
 #include "nouveau_reg.h"
@@ -192,18 +193,38 @@ nv04_display_destroy(struct drm_device *dev)
 	struct nouveau_encoder *encoder;
 	struct nouveau_crtc *nv_crtc;
 
-	/* Restore state */
-	list_for_each_entry(encoder, &dev->mode_config.encoder_list, base.base.head)
-		encoder->enc_restore(&encoder->base.base);
+	if (!disp)
+		return;
 
-	list_for_each_entry(nv_crtc, &dev->mode_config.crtc_list, base.head)
-		nv_crtc->restore(&nv_crtc->base);
+	if (!drm_dev_is_unplugged(dev)) {
+		/* Restore state */
+		list_for_each_entry(encoder, &dev->mode_config.encoder_list, base.base.head)
+			encoder->enc_restore(&encoder->base.base);
 
-	nouveau_hw_save_vga_fonts(dev, 0);
+		list_for_each_entry(nv_crtc, &dev->mode_config.crtc_list, base.head)
+			nv_crtc->restore(&nv_crtc->base);
+
+		nouveau_hw_save_vga_fonts(dev, 0);
+	}
+
+	list_for_each_entry(nv_crtc, &dev->mode_config.crtc_list, base.head) {
+		if (disp->image[nv_crtc->index]) {
+			struct nouveau_bo *bo = disp->image[nv_crtc->index];
+
+			nouveau_bo_unpin(bo);
+			drm_gem_object_put(&bo->bo.base);
+			disp->image[nv_crtc->index] = NULL;
+		}
+
+		nouveau_bo_unpin_del(&nv_crtc->cursor.nvbo);
+		nvif_event_dtor(&nv_crtc->vblank);
+		nvif_head_dtor(&nv_crtc->head);
+	}
 
 	nvif_event_dtor(&disp->flip);
 
 	nouveau_display(dev)->priv = NULL;
+	nouveau_display(dev)->dtor = NULL;
 	vfree(disp);
 }
 

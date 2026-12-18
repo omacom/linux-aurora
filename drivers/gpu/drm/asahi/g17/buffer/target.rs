@@ -28,14 +28,27 @@ fn aligned(value: usize, alignment: usize) -> Result<usize> {
 
 /// The 25G83 tiler parameter block: the TPC and seven sub-buffers the tiling registers name, at
 /// the default parameter-buffer sizes. Sizes are
-/// [TPC, tile map × 64, 0x4000 for layered targets, 0, 0xc00, 0xa00, 0x600, 0x80].
+/// [TPC, tile map × 64, 0x4000 for layered targets, 0, 0xc00, 0xa00, 0x1c00, 0x80].
 const GTP_ALIGNMENTS: [usize; 8] = [0x40, 0x40, 0x100, 1, 0x20, 0x20, 0x80, 0x40];
 const GTP_FIXED_SIZES: [usize; 4] = [0xc00, 0xa00, GTP6_SIZE, 0x80];
-/// Room for the tiler's records across a partial render. macOS uses 0x1c00, so this is a superset,
-/// and the size every partial-render test ran with.
+/// Room for the tiler's records across a partial render. Matches the M5 formula
+/// (`g17/fw/m5/target.rs`: 32 KiB TVB pages grouped by 0x1800) with macOS's
+/// 0x1c00 floor so M4 Pro (0x1c00) and M4 Max (0x1600) remain supersets.
 const GTP_SLOTS: usize = 64;
-const GTP6_SIZE: usize = GTP_SLOTS
-    * (((cfg::TVB_MAX_BLOCKS * cfg::TVB_BLOCK_SIZE).div_ceil(0x8000) + 0x17ff) / 24 * 8 + 8);
+const GTP6_MACOS_MIN: usize = 0x1c00;
+const GTP6_DERIVED: usize = GTP_SLOTS
+    * (((cfg::TVB_MAX_BLOCKS * cfg::TVB_BLOCK_SIZE).div_ceil(0x8000) + 0x17ff) / 0x1800 * 8 + 8);
+const GTP6_SIZE: usize = if GTP6_DERIVED > GTP6_MACOS_MIN {
+    GTP6_DERIVED
+} else {
+    GTP6_MACOS_MIN
+};
+/// Alignment of the active record span zeroed per render in `Target::prepare`.
+const RECORD_CLEAR_ALIGN: usize = 0x100;
+
+fn record_clear_span(used: usize, stride: usize) -> Result<usize> {
+    Ok(aligned(used, RECORD_CLEAR_ALIGN)?.min(stride))
+}
 /// Clustering metadata 2-4 (0x1c948, 0x1c888, 0x16c41/0x1ca40) on GPUs with more than two
 /// clusters, at the sizes the M2 Pro/Max path gives them (`hw/t602x.rs` clustering config).
 /// Metadata 1 (0x1c920) is sized per target there: [`META1_BLOCK_SIZE`] per block of tiles.
@@ -426,7 +439,7 @@ impl Target {
             return Err(ERANGE);
         }
         let offset = slot * self.stride;
-        let span = aligned(layout.used, mmu::UAT_PGSZ)?.min(self.stride);
+        let span = record_clear_span(layout.used, self.stride)?;
         self.records
             .backing
             .bytes_mut()
@@ -648,8 +661,9 @@ mod tests {
         let layout = Layout::new(&p, 4, RegisterPrograms::V25G83).unwrap();
         let start = layout.gtp[4].unwrap();
         assert!(layout.meta_base() <= start && start - layout.meta_base() < mmu::UAT_PGSZ);
-        // Metadata 4 (GTP 6) has room for 64 partial renders: 0x65e00 bytes.
-        assert!(layout.meta_capacity().unwrap() <= 0x8_0000);
+        // Metadata 4 (GTP 6) is bounded by GTP6_SIZE (0x1c00), keeping one render's copy well
+        // under 64 KiB.
+        assert!(layout.meta_capacity().unwrap() <= 0x1_0000);
         assert!(layout.meta_capacity().unwrap() < layout.tilemap_size * 64);
         fits(&layout);
     }
@@ -725,5 +739,48 @@ mod tests {
         let two = Layout::new(&retina, 2, RegisterPrograms::V25G83).unwrap();
         assert_eq!(two.gtp[5].unwrap() - two.gtp[4].unwrap(), GTP_FIXED_SIZES[0]);
         assert_eq!(two.tpc_end - two.gtp[7].unwrap(), GTP_FIXED_SIZES[3]);
+    }
+
+    #[test]
+    fn gtp6_size_matches_m5_formula_with_macos_floor() {
+        assert_eq!(GTP6_DERIVED, 0x800);
+        assert_eq!(GTP6_SIZE, 0x1c00);
+        assert_eq!(GTP6_SIZE % GTP_ALIGNMENTS[6], 0);
+        assert!(GTP6_SIZE >= GTP6_DERIVED);
+        assert!(GTP6_SIZE >= GTP6_MACOS_MIN);
+
+        let mut retina = pass(3456, 32);
+        retina.height = 2234;
+        let four = Layout::new(&retina, 4, RegisterPrograms::V25G83).unwrap();
+        assert_eq!(four.tpc_end - four.gtp[4].unwrap(), 0x9580);
+        assert!(four.meta_capacity().unwrap() <= 0x1_0000);
+        fits(&four);
+
+        let two = Layout::new(&retina, 2, RegisterPrograms::V25G83).unwrap();
+        assert_eq!(two.tpc_end - two.gtp[4].unwrap(), 0x3280);
+        assert!(two.meta_capacity().unwrap() <= 0x8000);
+        fits(&two);
+    }
+
+    #[test]
+    fn record_clear_span_is_bounded_and_256b_aligned() {
+        // 80x45 bloom pass: layout.used is 0x1200, well below a 16 KiB UAT page.
+        let mut bloom = pass(80, 32);
+        bloom.height = 45;
+        let layout = Layout::new(&bloom, 4, RegisterPrograms::V25G83).unwrap();
+        let stride = layout.record_stride().unwrap();
+        let span = record_clear_span(layout.used, stride).unwrap();
+        assert_eq!(span, 0x1200);
+        assert!(span >= layout.used);
+        assert!(span < mmu::UAT_PGSZ);
+        assert_eq!(span % RECORD_CLEAR_ALIGN, 0);
+
+        // Layered pass adds 0x100 layer metadata before the 0x200 heap header.
+        bloom.layers = 2;
+        let layered = Layout::new(&bloom, 4, RegisterPrograms::V25G83).unwrap();
+        let lstride = layered.record_stride().unwrap();
+        let lspan = record_clear_span(layered.used, lstride).unwrap();
+        assert_eq!(lspan, aligned(layered.used, RECORD_CLEAR_ALIGN).unwrap());
+        assert!(lspan >= layered.used && lspan <= lstride);
     }
 }

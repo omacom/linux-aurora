@@ -1,9 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Two-lane DisplayPort link sequences for the T6040 ATC core.
- * From Dj's public T6050 combo PHY tables, licensed GPL-2.0-only OR MIT:
- * https://github.com/aurora-silicon/linux/pull/480
- * The common ATC banks and two USB3/DP lane groups match the T6040 core.
+ * Shared two-lane DisplayPort link group sequences for T6040 and T6050 ATC PHYs.
  */
 static const struct atc_op dp_group0_off[] = {
 	{ ATC_MASK, 39, 0x14, 0x1007, 0x7, 0 },

@@ -107,6 +107,34 @@ fn prompt_step(
         PromptStep::End
     }
 }
+
+/// How `run_verify` leaves the sensor after a capture finishes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PostCaptureSensor {
+    /// Sensor fault or self-reset: idle immediately (the sensor is dropped).
+    Idle,
+    /// Capture timed out without a finger: the sensor is still armed and
+    /// `PAUSE_CAPTURE` would leave it so, causing the next `START_CAPTURE` to
+    /// cancel it back to idle. Send `IDLE` and wait for `STATE_IDLE`.
+    IdleAndSettle,
+    /// A touch was captured: `PAUSE_CAPTURE` stops imaging while keeping
+    /// finger-lift detection running until the next capture.
+    PauseAfterTouch,
+}
+
+fn post_capture_sensor(
+    sensor_error: bool,
+    sensor_reset: bool,
+    no_frame: bool,
+) -> PostCaptureSensor {
+    if sensor_error || sensor_reset {
+        PostCaptureSensor::Idle
+    } else if no_frame {
+        PostCaptureSensor::IdleAndSettle
+    } else {
+        PostCaptureSensor::PauseAfterTouch
+    }
+}
 /// Further frames of a no-match touch relayed before the retry pass ends.
 const NOMATCH_EXTRA_FRAMES: u32 = 3;
 /// How long the retry pass waits for each extra frame of the same touch.
@@ -191,6 +219,41 @@ mod lockout_tests {
         assert_eq!(prompt_step(false, true, 2, 4), PromptStep::KeepOpen);
         // A match or an error ends it.
         assert_eq!(prompt_step(false, false, 0, 0), PromptStep::End);
+    }
+
+    #[test]
+    fn no_frame_timeout_idles_and_settles_sensor() {
+        // A capture that timed out without a finger leaves the sensor armed:
+        // PAUSE_CAPTURE would leave it armed and the next START_CAPTURE would
+        // cancel it into a deaf idle window.
+        assert_eq!(
+            post_capture_sensor(false, false, true),
+            PostCaptureSensor::IdleAndSettle
+        );
+        // Normal touches (match, no-match, or frame-level retries) still pause
+        // and wait for the finger to lift.
+        assert_eq!(
+            post_capture_sensor(false, false, false),
+            PostCaptureSensor::PauseAfterTouch
+        );
+        // Sensor errors and self-resets drop the sensor and idle without
+        // settling, even if no frame was captured.
+        assert_eq!(
+            post_capture_sensor(true, false, false),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(true, false, true),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(false, true, false),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(false, true, true),
+            PostCaptureSensor::Idle
+        );
     }
 
     #[test]
@@ -867,6 +930,35 @@ impl SepData {
         self.paused_at_ns.store(0, Relaxed);
     }
 
+    /// Idles the sensor and waits until its status shows idle (state 0), so
+    /// that the START_CAPTURE that follows arms it. A sensor that is still
+    /// armed and waiting for a finger takes a START_CAPTURE as a cancel: it
+    /// falls to idle within ~40 ms and stays there, and that capture sees no
+    /// finger for its whole wait. macOS also arms the next capture only once
+    /// the sensor reports state 0.
+    fn idle_and_settle(&self, what: &CStr) {
+        self.forget_finger_lift();
+        let _ = sensor::idle();
+        let started = shim::boottime_ns();
+        let idle = self.await_sensor_state(sensor::STATE_IDLE, c"idle, before arming a capture");
+        let waited_ms = shim::boottime_ns().saturating_sub(started) / 1_000_000;
+        if idle {
+            dev_info_ratelimited!(
+                self.dev,
+                "{}: the sensor reached idle {} ms after IDLE\n",
+                what,
+                waited_ms
+            );
+        } else {
+            dev_warn_ratelimited!(
+                self.dev,
+                "{}: the sensor did not reach idle {} ms after IDLE\n",
+                what,
+                waited_ms
+            );
+        }
+    }
+
     /// Names why a verify capture did not count, in the poll's `guidance`
     /// that comes with its `SEP_BIO_STATUS_RETRY`: PLACE when no finger came,
     /// CENTER for partial contact, LIFT_AND_MOVE for a bad frame.
@@ -952,8 +1044,7 @@ impl SepData {
                     what,
                     LIFT_WAIT_MS
                 );
-                self.forget_finger_lift();
-                let _ = sensor::idle();
+                self.idle_and_settle(what);
                 return true;
             }
             let _ = sensor::irq_wait(LIFT_IRQ_WAIT_MS);
@@ -1205,7 +1296,7 @@ impl SepData {
                 sensor::power_source().name()
             );
         } else if bound {
-            dev_info_ratelimited!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
+            dev_dbg!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
         }
     }
 
@@ -1373,7 +1464,7 @@ impl SepData {
             return;
         };
         match crate::sbio::ProtectedConfig::parse(&raw) {
-            Some(config) => dev_info_ratelimited!(
+            Some(config) => dev_dbg!(
                 self.dev,
                 "sbio: protected unlock for user {}: set={}, effective={}, admits an unlock match {}\n",
                 user.value(),
@@ -2176,7 +2267,7 @@ impl SepData {
             match result {
                 Ok(done) if done.status.is_ok()
                     && (self.profile.nonce_session || done.payload.is_empty()) => {
-                    dev_info_ratelimited!(self.dev, "sbio: communication initialization accepted\n");
+                    dev_dbg!(self.dev, "sbio: communication initialization accepted\n");
                 }
                 Ok(done) => {
                     self.sbio_ready.store(false, Relaxed);
@@ -2473,7 +2564,7 @@ impl SepData {
         // capture.
         if ok && !sensor::irq_available() {
             if sensor::irq_setup() {
-                dev_info_ratelimited!(self.dev, "sensor: data-ready interrupt configured\n");
+                dev_dbg!(self.dev, "sensor: data-ready interrupt configured\n");
             } else {
                 dev_err_ratelimited!(
                     self.dev,
@@ -3107,17 +3198,29 @@ impl SepData {
         // not a capture retry here: the prompt's match operation ends and the
         // sensor is dropped (below), so the next try starts from a bring-up.
         let sensor_reset = self.sensor_reset_in_capture.xchg(false, Relaxed);
+        let no_frame = self.no_frame_in_capture.xchg(false, Relaxed);
         let capture_retry =
             matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY)) && !sensor_reset;
         let touched_at = shim::boottime_ns();
-        // The touch's frames are taken: stop imaging but keep watching the
-        // finger, as macOS does right after the image cleanup. The next
-        // capture is armed when it is lifted.
-        if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)) || sensor_reset {
-            self.forget_finger_lift();
-            let _ = sensor::idle();
-        } else {
-            self.pause_after_touch(c"verify");
+        // After a touch, stop imaging while keeping finger-lift detection
+        // active. After a no-frame capture timeout, there is no touch to
+        // pause: the sensor is still armed and PAUSE_CAPTURE leaves it so,
+        // so idle it and wait for STATE_IDLE before the next START_CAPTURE.
+        match post_capture_sensor(
+            matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)),
+            sensor_reset,
+            no_frame,
+        ) {
+            PostCaptureSensor::Idle => {
+                self.forget_finger_lift();
+                let _ = sensor::idle();
+            }
+            PostCaptureSensor::IdleAndSettle => {
+                self.idle_and_settle(c"verify");
+            }
+            PostCaptureSensor::PauseAfterTouch => {
+                self.pause_after_touch(c"verify");
+            }
         }
         let answered = matches!(
             outcome,
@@ -3419,6 +3522,7 @@ impl SepData {
                 dev_info_ratelimited!(self.dev, "verify: the capture ended without a frame\n");
                 // No finger came: nothing was compared, so ask again rather
                 // than report an error. PLACE names the cause.
+                self.no_frame_in_capture.store(true, Relaxed);
                 self.retry_cause(bio::Guidance::Place);
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
@@ -3871,7 +3975,7 @@ impl SepData {
             self.profile.nonce_session,
             matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. }),
         );
-        dev_info_ratelimited!(
+        dev_dbg!(
             self.dev,
             "sbio: registering sensor at bring-up stage {}{}\n",
             stage,
@@ -4970,7 +5074,7 @@ impl SepData {
             let user = (msg.msg0 >> proto::MSG_DATA_SHIFT) as u32;
             let count = (msg.msg0 >> proto::MSG_TYPE_SHIFT) as u16;
             let plural = if count == 1 { "y" } else { "ies" };
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: user {} now has {} enrolled identit{} in the enclave\n",
                 user,
@@ -4978,7 +5082,7 @@ impl SepData {
                 plural
             );
         } else if marker == SBIO_NOTIFY_DEVICE_LIST {
-            dev_info_ratelimited!(self.dev, "sbio: the enclave's biometric device list changed\n");
+            dev_dbg!(self.dev, "sbio: the enclave's biometric device list changed\n");
         } else if marker < transfer::MARKER_FIRST {
             dev_info_ratelimited!(self.dev, "sbio: unhandled notification, tag {:#04x}\n", marker);
         }
@@ -5059,10 +5163,10 @@ impl SepData {
         self.bio_lock_state_seq.fetch_add(1, Relaxed);
         let lockout = if state & LOCK_STATE_NEEDS_PASSWORD != 0 { "set" } else { "clear" };
         let n = lock_state_names(state);
-        // The enclave repeats a user's state after each query; log each
-        // user's state when it changes, and a repeat only at debug level.
+        // The enclave repeats a user's state after each query; distinguish
+        // state transitions from repeats in debug output.
         if self.lock_state_changed(word) {
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: lock state of user {} is {:#06x} (lockout {}:{}{}{}{}{}{}{})\n",
                 user,
@@ -6783,10 +6887,10 @@ impl SepData {
         let match_context = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)
             .map(|user| self.establish_scrd_match_context(user))
             .unwrap_or(false);
-        dev_info_ratelimited!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
+        dev_dbg!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
 
         let restored = self.restore_all_components();
-        dev_info_ratelimited!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
+        dev_dbg!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
         // Restore can replace the credential and the device's identity view.
         // Refresh both after loading J700's persistent components, before
         // admitting a verify operation.
@@ -6819,7 +6923,7 @@ impl SepData {
             );
             return;
         }
-        dev_info_ratelimited!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
+        dev_dbg!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
 
     }
 
@@ -6867,7 +6971,7 @@ impl SepData {
             return false;
         };
         material.snapshot_identity = Some(identity);
-        dev_info_ratelimited!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
+        dev_dbg!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
 
         true
     }
@@ -6939,7 +7043,7 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "sbio: identity list unavailable {}\n", when);
             return None;
         };
-        dev_info_ratelimited!(self.dev, "sbio: identity count {} {}\n", count, when);
+        dev_dbg!(self.dev, "sbio: identity count {} {}\n", count, when);
         Some(count)
     }
 

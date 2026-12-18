@@ -169,23 +169,36 @@ static u64 aura_hibernate_layout(u64 h, struct arm64_hibernate_layout *lay)
 	if (np && !of_property_read_u64(np, "aurora,s2r-mailbox", &mbox)) {
 		lay->have_base = true;
 		lay->base = mbox;
-		kept = aura_hibernate_pfn_nosave(PHYS_PFN(mbox));
+		kept = aura_hibernate_range_nosave(mbox, mbox + 1);
 		h = arm64_hibernate_layout_mix(h, "aurora,s2r-mailbox",
 					       strlen("aurora,s2r-mailbox"));
 		h = arm64_hibernate_layout_mix(h, &kept, sizeof(kept));
 	}
-	/* aura's layout less the OS window, only where all of it is kept out of the image */
-	if (np && !of_property_read_u64_array(np, "aura,hibernate-layout", layout, 2) &&
-	    !of_property_read_u64_array(np, "aurora,ctxr-exec-window", win, 2) &&
-	    layout[0] <= win[0] && win[0] + win[1] <= layout[1]) {
-		lay->ex[lay->nex][0] = layout[0];
-		lay->ex[lay->nex][1] = win[0];
-		if (aura_hibernate_range_nosave(lay->ex[lay->nex][0], lay->ex[lay->nex][1]))
+	/*
+	 * Exclude aura's fixed range (minus any CTXR execute window inside it)
+	 * from the memblock layout hash when every page in it is kept out of
+	 * the image: moving firmware/aura sub-ranges inside it must not break
+	 * cold restore matching on SoCs with or without a CTXR execute window.
+	 */
+	if (np && !of_property_read_u64_array(np, "aura,hibernate-layout", layout, 2)) {
+		if (!of_property_read_u64_array(np, "aurora,ctxr-exec-window", win, 2) &&
+		    layout[0] <= win[0] && win[0] + win[1] <= layout[1]) {
+			lay->ex[lay->nex][0] = layout[0];
+			lay->ex[lay->nex][1] = win[0];
+			if (aura_hibernate_range_nosave(lay->ex[lay->nex][0],
+							lay->ex[lay->nex][1]))
+				lay->nex++;
+			lay->ex[lay->nex][0] = win[0] + win[1];
+			lay->ex[lay->nex][1] = layout[1];
+			if (aura_hibernate_range_nosave(lay->ex[lay->nex][0],
+							lay->ex[lay->nex][1]))
+				lay->nex++;
+		} else if (layout[0] < layout[1] &&
+			   aura_hibernate_range_nosave(layout[0], layout[1])) {
+			lay->ex[lay->nex][0] = layout[0];
+			lay->ex[lay->nex][1] = layout[1];
 			lay->nex++;
-		lay->ex[lay->nex][0] = win[0] + win[1];
-		lay->ex[lay->nex][1] = layout[1];
-		if (aura_hibernate_range_nosave(lay->ex[lay->nex][0], lay->ex[lay->nex][1]))
-			lay->nex++;
+		}
 	}
 	of_node_put(np);
 	return h;
@@ -307,6 +320,66 @@ static bool aura_fw_region_kept(u64 start, u64 size)
 	return true;
 }
 
+static u64 aura_fdt_read_cells(const fdt32_t *cells, int count)
+{
+	u64 val = fdt32_to_cpu(cells[0]);
+
+	if (count == 2)
+		val = (val << 32) | fdt32_to_cpu(cells[1]);
+	return val;
+}
+
+/*
+ * Whether @parent and its ancestors impose no non-identity DMA translation on
+ * [addr, addr + size): absent dma-ranges, empty dma-ranges, or a 1:1 identity
+ * entry (child == parent) covering the range.
+ */
+static bool aura_fdt_dma_ranges_identity(const void *fdt, int parent, u64 addr, u64 size)
+{
+	const fdt32_t *ranges;
+	int cur = parent;
+
+	while (cur >= 0) {
+		int gp, ac, pac, sc, stride, plen, pos;
+		bool covered = false;
+
+		ranges = fdt_getprop(fdt, cur, "dma-ranges", &plen);
+		if (!ranges || plen == 0) {
+			cur = fdt_parent_offset(fdt, cur);
+			continue;
+		}
+		if (plen < 0 || plen % sizeof(*ranges))
+			return false;
+
+		gp = fdt_parent_offset(fdt, cur);
+		if (gp < 0)
+			return false;
+		ac = fdt_address_cells(fdt, cur);
+		sc = fdt_size_cells(fdt, cur);
+		pac = fdt_address_cells(fdt, gp);
+		if (ac < 1 || ac > 2 || pac < 1 || pac > 2 || sc < 1 || sc > 2)
+			return false;
+		stride = ac + pac + sc;
+		if ((plen / (int)sizeof(*ranges)) % stride)
+			return false;
+
+		for (pos = 0; pos < plen / (int)sizeof(*ranges); pos += stride) {
+			u64 child = aura_fdt_read_cells(ranges + pos, ac);
+			u64 paddr = aura_fdt_read_cells(ranges + pos + ac, pac);
+			u64 rlen = aura_fdt_read_cells(ranges + pos + ac + pac, sc);
+
+			if (child != paddr)
+				return false;
+			if (addr >= child && size <= rlen && addr - child <= rlen - size)
+				covered = true;
+		}
+		if (!covered)
+			return false;
+		cur = gp;
+	}
+	return true;
+}
+
 /*
  * Reads the firmware memory-regions of @np (its memory-region phandles, each
  * region's reg and the iommu-addresses entry naming @np) from the device tree
@@ -314,7 +387,7 @@ static bool aura_fw_region_kept(u64 start, u64 size)
  * kernel was started with. Returns the number of regions, at most @max, or a
  * negative errno: -ENODEV when aura does not hand the tree over at a fixed
  * address. Only flat, untranslated layouts are accepted: @np's parent without
- * dma-ranges, a /reserved-memory without a non-empty ranges.
+ * non-identity dma-ranges, a /reserved-memory without a non-empty ranges.
  */
 int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region *out,
 				   unsigned int max)
@@ -349,7 +422,7 @@ int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region
 	ret = -EINVAL;
 	own = fdt_get_phandle(fdt, node);
 	parent = fdt_parent_offset(fdt, node);
-	if (!own || parent < 0 || fdt_getprop(fdt, parent, "dma-ranges", NULL))
+	if (!own || parent < 0)
 		goto out;
 	phandles = fdt_getprop(fdt, node, "memory-region", &len);
 	if (!phandles || len <= 0 || len % sizeof(*phandles))
@@ -376,12 +449,8 @@ int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region
 		if (ac < 1 || ac > 2 || sc < 1 || sc > 2 || !reg ||
 		    plen < (int)((ac + sc) * sizeof(*reg)))
 			goto out;
-		phys = fdt32_to_cpu(reg[0]);
-		if (ac == 2)
-			phys = phys << 32 | fdt32_to_cpu(reg[1]);
-		size = fdt32_to_cpu(reg[ac]);
-		if (sc == 2)
-			size = size << 32 | fdt32_to_cpu(reg[ac + 1]);
+		phys = aura_fdt_read_cells(reg, ac);
+		size = aura_fdt_read_cells(reg + ac, sc);
 
 		/* Entries: owner phandle, then an address and a size in the owner's bus cells. */
 		iommu = fdt_getprop(fdt, region, "iommu-addresses", &plen);
@@ -405,16 +474,15 @@ int aura_hibernate_boot_fw_regions(struct device_node *np, struct aura_fw_region
 				if (found)
 					goto out;
 				found = true;
-				iova = fdt32_to_cpu(iommu[pos]);
-				if (oac == 2)
-					iova = iova << 32 | fdt32_to_cpu(iommu[pos + 1]);
-				length = fdt32_to_cpu(iommu[pos + oac]);
-				if (osc == 2)
-					length = length << 32 | fdt32_to_cpu(iommu[pos + oac + 1]);
+				iova = aura_fdt_read_cells(iommu + pos, oac);
+				length = aura_fdt_read_cells(iommu + pos + oac, osc);
 			}
 			pos += oac + osc;
 		}
 		if (!found || length != size || !size)
+			goto out;
+		if (!aura_fdt_dma_ranges_identity(fdt, parent, phys, size) ||
+		    !aura_fdt_dma_ranges_identity(fdt, parent, iova, size))
 			goto out;
 		if (!aura_fw_region_kept(phys, size)) {
 			pr_warn("%pOF: this boot's firmware region [%#llx, +%#llx) is memory Linux owns\n",

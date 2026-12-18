@@ -91,7 +91,12 @@ static bool usb_of_has_devices_or_graph(const struct usb_device *hub)
 	return false;
 }
 
-/* Prefer raw controller numbering, retaining older logical root-port graphs. */
+/*
+ * Prefer raw controller numbering, retaining older logical root-port graphs.
+ * USB role-switch controllers (e.g. snps,dwc3-common.yaml) use 0-based OF
+ * graph ports (port or ports/port@0 for HS, optional port@1 for SS); when a
+ * root hub has no 1-based endpoint, fall back to port 0 for port 1.
+ */
 static struct device_node *usb_of_get_port_endpoint(struct usb_device *hub, int port1)
 {
 	struct device_node *ep;
@@ -102,6 +107,9 @@ static struct device_node *usb_of_get_port_endpoint(struct usb_device *hub, int 
 	ep = of_graph_get_endpoint_by_regs(hub->dev.of_node, raw_port, -1);
 	if (!ep && raw_port != port1)
 		ep = of_graph_get_endpoint_by_regs(hub->dev.of_node, port1, -1);
+	if (!ep && !hub->parent && port1 == 1 &&
+	    of_property_present(hub->dev.of_node, "usb-role-switch"))
+		ep = of_graph_get_endpoint_by_regs(hub->dev.of_node, 0, -1);
 	return ep;
 }
 

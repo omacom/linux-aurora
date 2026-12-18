@@ -766,10 +766,9 @@ nv50_wndw_reset(struct drm_plane *plane)
 	__drm_atomic_helper_plane_reset(plane, &asyw->state);
 }
 
-static void
-nv50_wndw_destroy(struct drm_plane *plane)
+void
+nv50_wndw_fini_hw(struct nv50_wndw *wndw)
 {
-	struct nv50_wndw *wndw = nv50_wndw(plane);
 	struct nv50_wndw_ctxdma *ctxdma, *ctxtmp;
 
 	list_for_each_entry_safe(ctxdma, ctxtmp, &wndw->ctxdma.list, head) {
@@ -780,6 +779,14 @@ nv50_wndw_destroy(struct drm_plane *plane)
 	nv50_dmac_destroy(&wndw->wndw);
 
 	nv50_lut_fini(&wndw->ilut);
+}
+
+static void
+nv50_wndw_destroy(struct drm_plane *plane)
+{
+	struct nv50_wndw *wndw = nv50_wndw(plane);
+
+	nv50_wndw_fini_hw(wndw);
 
 	drm_plane_cleanup(&wndw->plane);
 	kfree(wndw);

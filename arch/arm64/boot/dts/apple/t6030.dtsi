@@ -600,7 +600,6 @@
 			#address-cells = <0x1>;
 			#size-cells = <0x0>;
 			power-domains = <&ps_i2c4>;
-			status = "disabled";
 		};
 
 		i2c6: i2c@289028000 {
@@ -647,7 +646,7 @@
 			interrupts = <AIC_IRQ 875 IRQ_TYPE_LEVEL_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
-			clocks = <&clk_200m>;
+			clocks = <&clkref>;
 			pinctrl-0 = <&spi1_pins>;
 			pinctrl-names = "default";
 			power-domains = <&ps_spi1>;

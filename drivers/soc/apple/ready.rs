@@ -9,7 +9,7 @@
 //! [`publish`] reports them again after the store: an advertisement before
 //! the store is in the table by then, one after it takes the late refresh.
 
-use crate::{hibe, skdl, srep, sse};
+use crate::{hdcp, hibe, skdl, srep, sse};
 
 /// What the end of the bring-up needs from the driver.
 pub(crate) trait Bringup {
@@ -43,7 +43,9 @@ pub(crate) fn publish<T: Bringup>(
 /// [`publish`] covers it.
 pub(crate) fn late_refresh(ready: bool, ep: u8) -> Option<u8> {
     match ep {
-        sse::EP_SSE | hibe::EP_HIBE | skdl::EP_SKDL | srep::EP_SREP if ready => Some(ep),
+        hdcp::EP_HDCP | sse::EP_SSE | hibe::EP_HIBE | skdl::EP_SKDL | srep::EP_SREP if ready => {
+            Some(ep)
+        }
         _ => None,
     }
 }
@@ -55,7 +57,13 @@ mod tests {
     use crate::diag::Offer;
     use core::cell::{Cell, RefCell};
 
-    const ATTACH_ONLY: [u8; 4] = [sse::EP_SSE, hibe::EP_HIBE, skdl::EP_SKDL, srep::EP_SREP];
+    const ATTACH_ONLY: [u8; 5] = [
+        hdcp::EP_HDCP,
+        sse::EP_SSE,
+        hibe::EP_HIBE,
+        skdl::EP_SKDL,
+        srep::EP_SREP,
+    ];
 
     /// The driver state the end of the bring-up touches: the endpoint table,
     /// the phase and the attach-only reports. A discovery can be
@@ -64,7 +72,7 @@ mod tests {
     struct Fixture {
         table: RefCell<[Option<u8>; 8]>,
         ready: Cell<bool>,
-        reports: RefCell<[Offer; 4]>,
+        reports: RefCell<[Offer; 5]>,
         report_calls: Cell<u32>,
         last_report_saw_ready: Cell<bool>,
         hook: Cell<Option<u8>>,
@@ -76,7 +84,7 @@ mod tests {
             Fixture {
                 table: RefCell::new([None; 8]),
                 ready: Cell::new(false),
-                reports: RefCell::new([Offer::Absent; 4]),
+                reports: RefCell::new([Offer::Absent; 5]),
                 report_calls: Cell::new(0),
                 last_report_saw_ready: Cell::new(false),
                 hook: Cell::new(None),

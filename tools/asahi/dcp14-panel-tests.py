@@ -162,6 +162,7 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      assert(!strcmp(c14->name,"J514C")&&!strcmp(c14->debugfs,"dcp-j514c"));
      assert(!strcmp(c14->firmware_uuid,"F493F03E-CC40-3D89-9A08-5F259BA2B246"));
      assert(!strcmp(c14->handoff,"apple,t6031-handoff")&&c14->promotion&&c14->log_bringup);
+     assert(c14->swap_timestamps&&c14->panel_nits);
      assert(!c14->panel_width&&!c14->panel_height);
      image_uuid=c14->firmware_uuid;assert(probe_gate(&dev,c14)==0);
      image_uuid="90F849E1-B422-367E-B389-50246F8DEC47";assert(probe_gate(&dev,c14)==-ENODEV);

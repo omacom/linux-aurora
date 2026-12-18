@@ -28,6 +28,7 @@ What it shows:
 import argparse
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,9 @@ impl Errno for i32 { fn to_errno(&self) -> i32 { -*self } fn from_errno(errno: i
 pub struct Status(u64);
 impl Status { pub fn record(&self, _: Error) { POISONED.with(|p| p.borrow_mut().push(self.0)); } }
 macro_rules! dev_err { ($($t:tt)*) => {}; }
+struct Delta;
+impl Delta { fn from_millis(_: i64) -> Self { Self } }
+fn fsleep(_: Delta) {}
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 #[derive(Debug)] struct G18Recovery;
 #[derive(Debug, Clone, Copy)] enum JobPath { Render, Compute }
@@ -100,7 +104,7 @@ impl G18FirmwareMemory {
 @@COMPUTE@@
 }
 
-struct Device { session: Mutex<Retained>, failed: AtomicBool, quarantined: AtomicU32 }
+struct Device { session: Mutex<Retained>, failed: AtomicBool, quarantined: AtomicU32, sleeping: AtomicBool }
 impl Device {
     fn job<R>(&self, f: impl FnOnce(&mut ApplicationJob) -> R) -> R {
         f(self.session.lock().0.as_mut().unwrap().application_job.as_mut().unwrap())
@@ -110,7 +114,7 @@ impl Device {
         let v = mmu::Vm { id: vm };
         let mut r = render(target);
         r.parameters.scissor_array = scissor;
-        let code = ApplicationOwner::outcome(&self.session, &self.failed, &self.quarantined, |s| s.submit_prepare(&v, &r));
+        let code = ApplicationOwner::outcome(&self.session, &self.failed, &self.quarantined, @@SLEEPING@@|s| s.submit_prepare(&v, &r));
         let result = ApplicationOwner::finish(&v, ApplicationOwner::decode(code));
         if result.is_ok() && retire { self.job(|j| j.retired()); }
         result
@@ -122,7 +126,7 @@ fn device(crashed: bool) -> Device {
         application_job: Some(new_job()), memory: Some(Memory), crashed };
     STOPPED.with(|s| *s.borrow_mut() = false);
     Device { session: Mutex(std::sync::Mutex::new(Retained(Some(session)))), failed: AtomicBool::new(false),
-        quarantined: AtomicU32::new(0) }
+        quarantined: AtomicU32::new(0), sleeping: AtomicBool::new(false) }
 }
 fn refused(d: &Device, result: Result, errno: i32, what: &str, generation: u32) {
     assert_eq!(result, Err(errno), "{}: the submitter must get the job's own errno", what);
@@ -226,9 +230,10 @@ def build(read):
     end = submit.index('if job.pool_aliases.is_empty()')
     owner = '\n'.join(item(session, s) for s in ('fn outcome<F>(', 'fn decode(', 'fn finish('))
     compute = item(read(COMPUTE), 'pub(crate) fn application_compute_unpublished(', optional=True)
+    sleeping = '&self.sleeping, ' if re.search(r'\bsleeping\s*:\s*&AtomicBool', owner) else ''
     extra = (EXTRA.replace('@@RECOVERY@@', rec).replace('@@SUBMIT@@', submit[start:end])
              .replace('@@OUTCOME_ENUM@@', item(session, 'enum JobOutcome {')).replace('@@OWNER@@', owner)
-             .replace('@@COMPUTE@@', compute))
+             .replace('@@SLEEPING@@', sleeping).replace('@@COMPUTE@@', compute))
     extra += COMPUTE_MAIN if compute else 'fn compute() {}\n'
     return code + extra
 

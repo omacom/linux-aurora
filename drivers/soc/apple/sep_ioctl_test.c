@@ -33,10 +33,15 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define SK_CANCEL _IOC(_IOC_NONE, SK_MAGIC, 0x25, 0)
 #define SK_SEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x26, 2384)
 #define SK_UNSEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x27, 2384)
+#define SK_ATTEST _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2b, 6752)
+#define SK_SYSKEY_PUB _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2c, 152)
+#define SK_SYSKEY_CERT _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2d, 16352)
 
 #define SK_HANDLE_MAX 2048
 #define SK_SECRET_MAX 64
 #define SK_SEALED_MAX 256
+#define SK_ATTEST_SALT_MAX 64
+#define SK_ATTEST_DATA_MAX 512
 
 /* Offsets inside the requests (repr(C), no padding). */
 #define SIGN_HANDLE_LEN 4
@@ -48,6 +53,16 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define SEAL_SEALED_LEN 12
 #define SEAL_SEALED 80
 #define SEAL_HANDLE 336
+#define ATTEST_SKT 4
+#define ATTEST_SKG 8
+#define ATTEST_HANDLE_LEN 12
+#define ATTEST_SALT_LEN 16
+#define ATTEST_DATA_LEN 20
+#define ATTEST_RESERVED 28
+#define ATTEST_HANDLE 32
+#define SYSKEY_SKT 4
+#define SYSKEY_SKG 8
+#define SYSKEY_CERT_SALT_LEN 12
 
 /* /dev/sep-bio session ioctls (bio.rs). */
 #define SB_GET_INFO _IOC(_IOC_READ, SK_MAGIC, 0x01, 32)
@@ -135,13 +150,29 @@ static void *sep_request(struct kunit *test, unsigned int cmd, u8 hflags)
 		memset(r + SEAL_SEALED + 1, 7, 64 + 16 + 8);
 		put_unaligned_le32(1 + 64 + 16 + 8, r + SEAL_SEALED_LEN);
 		break;
+	case SK_ATTEST:
+		put_unaligned_le32(2, r + ATTEST_SKT); /* UIK */
+		put_unaligned_le32(2, r + ATTEST_SKG); /* committed */
+		put_unaligned_le32(sep_handle(r + ATTEST_HANDLE, hflags), r + ATTEST_HANDLE_LEN);
+		put_unaligned_le32(32, r + ATTEST_SALT_LEN);
+		put_unaligned_le32(0, r + ATTEST_DATA_LEN);
+		break;
+	case SK_SYSKEY_PUB:
+		put_unaligned_le32(9, r + SYSKEY_SKT); /* DAK */
+		put_unaligned_le32(2, r + SYSKEY_SKG); /* committed */
+		break;
+	case SK_SYSKEY_CERT:
+		put_unaligned_le32(2, r + SYSKEY_SKT); /* UIK */
+		put_unaligned_le32(2, r + SYSKEY_SKG); /* committed */
+		put_unaligned_le32(32, r + SYSKEY_CERT_SALT_LEN);
+		break;
 	}
 	return r;
 }
 
 static const unsigned int sep_key_cmds[] = {
 	SK_INFO, SK_CREATE, SK_SIGN, SK_PUBLIC, SK_SELFTEST, SK_CANCEL,
-	SK_SEAL, SK_UNSEAL,
+	SK_SEAL, SK_UNSEAL, SK_ATTEST, SK_SYSKEY_PUB, SK_SYSKEY_CERT,
 };
 
 static bool sep_key_reads(unsigned int cmd)
@@ -257,6 +288,26 @@ static void sep_key_lengths_and_enums(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_SIGN, m.base),
 				(i == 0 || i == 1 || i == 3) ? 0 : -EINVAL);
 	}
+	/* ATTEST: allowlist (skt in {2,9}, skg == 2) and salt/data bounds. */
+	r = sep_request(test, SK_ATTEST, 0);
+	put_unaligned_le32(9, r + ATTEST_SKT); /* DAK */
+	put(test, &m, 0, r, _IOC_SIZE(SK_ATTEST));
+	KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_ATTEST, m.base), 0);
+	put_unaligned_le32(1, r + ATTEST_SKT); /* SIK refused */
+	put(test, &m, 0, r, _IOC_SIZE(SK_ATTEST));
+	KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_ATTEST, m.base), -EINVAL);
+	put_unaligned_le32(2, r + ATTEST_SKT);
+	put_unaligned_le32(3, r + ATTEST_SKG); /* proposed generation refused */
+	put(test, &m, 0, r, _IOC_SIZE(SK_ATTEST));
+	KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_ATTEST, m.base), -EINVAL);
+	put_unaligned_le32(2, r + ATTEST_SKG);
+	put_unaligned_le32(SK_ATTEST_SALT_MAX + 1, r + ATTEST_SALT_LEN);
+	put(test, &m, 0, r, _IOC_SIZE(SK_ATTEST));
+	KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_ATTEST, m.base), -EINVAL);
+	put_unaligned_le32(0, r + ATTEST_SALT_LEN);
+	put_unaligned_le32(SK_ATTEST_DATA_MAX + 1, r + ATTEST_DATA_LEN);
+	put(test, &m, 0, r, _IOC_SIZE(SK_ATTEST));
+	KUNIT_EXPECT_EQ(test, sep_kunit_key_read_request(SK_ATTEST, m.base), -EINVAL);
 }
 
 /* Unknown commands, and known numbers with the wrong size or direction. */

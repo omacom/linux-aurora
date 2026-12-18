@@ -96,7 +96,7 @@ struct cen_bt {
 	bool sleep_registered;
 	/* Host quiesced for sleep; arena ownership is tracked independently. */
 	bool asleep;
-	bool transport_paused, transport_sleep_sent;
+	bool transport_paused, transport_sleep_sent, pme_armed;
 	int suspend_error;
 	u8 native_startup_steps;
 	bool connection_command_supported, connection_status_pending;
@@ -993,6 +993,21 @@ static int cen_hci_open(struct hci_dev *hdev)
 	return 0;
 }
 
+/*
+ * Remote wake has one route: across s2idle the N1 stays in D0 on its kept link
+ * and Beta signals PME from D0 (cen_suspend_noirq). A firmware sleep keeps the
+ * N1 only for Wi-Fi's WoWLAN and otherwise tears Bluetooth down, so it offers
+ * no Bluetooth wake. HCI asks before the sleep state is chosen, so this goes by
+ * the default.
+ */
+static bool cen_hci_wakeup(struct hci_dev *hdev)
+{
+	struct cen_bt *bt = hci_get_drvdata(hdev);
+
+	return device_may_wakeup(&bt->pdev->dev) && pm_suspend_default_s2idle() &&
+	       pci_pme_capable(bt->pdev, PCI_D0);
+}
+
 static int cen_hci_close(struct hci_dev *hdev)
 {
 	struct cen_bt *bt = hci_get_drvdata(hdev);
@@ -1567,6 +1582,7 @@ static int cen_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	hdev->set_bdaddr = cen_hci_set_bdaddr;
 	hdev->post_init = cen_hci_post_init;
 	hdev->reset = cen_hci_reset;
+	hdev->wakeup = cen_hci_wakeup;
 	hdev->reset_dup_filter = cen_hci_reset_dup_filter;
 
 	hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
@@ -1643,30 +1659,83 @@ static int cen_transport_state(struct cen_bt *bt, bool asleep)
 	return ret;
 }
 
+static u32 cen_pci_id(const struct pci_dev *pdev)
+{
+	return ((u32)pdev->device << 16) | pdev->vendor;
+}
+
+/* Beta's firmware runs and the host owns its IPC: it can take a host sleep. */
+static bool cen_host_sleep_ready(struct cen_bt *bt)
+{
+	return bt->arena && bt->bar && bt->ipc_requested &&
+	       readl(bt->bar + 0x18) == 2 && readl(bt->bar) == 2;
+}
+
+/* Pause the rings and their work, then tell Beta the host sleeps. */
+static int cen_host_sleep(struct cen_bt *bt)
+{
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&bt->lock);
+	WRITE_ONCE(bt->transport_paused, true);
+	mutex_unlock(&bt->lock);
+	for (i = 0; i < bt->irq_count; i++)
+		synchronize_irq(pci_irq_vector(bt->pdev, i));
+	cancel_work_sync(&bt->io_work);
+	ret = cen_transport_state(bt, true);
+	if (!ret)
+		bt->transport_sleep_sent = true;
+	return ret;
+}
+
+/*
+ * Tell Beta the host is awake again and restart the rings. If Beta does not
+ * answer, close transport admission so HCI fails fast instead of queueing
+ * behind a paused transport; the caller asks for warm-reset recovery.
+ */
+static int cen_host_wake(struct cen_bt *bt)
+{
+	struct pci_dev *pdev = bt->pdev;
+	u32 id = 0;
+	int ret;
+
+	bt->transport_sleep_sent = false;
+	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id != cen_pci_id(pdev))
+		ret = -ENODEV;
+	else
+		ret = cen_transport_state(bt, false);
+	mutex_lock(&bt->lock);
+	if (ret) {
+		/* Recovery reprobes Beta; until then HCI must not reopen it. */
+		bt->quiescing = true;
+		bt->running = false;
+	} else {
+		WRITE_ONCE(bt->transport_paused, false);
+	}
+	if (bt->running)
+		schedule_work(&bt->io_work);
+	mutex_unlock(&bt->lock);
+	return ret;
+}
+
 /*
  * Keep firmware and HCI alive across deep sleep via ACIPC host-sleep;
- * fall back to teardown on fault.
+ * fall back to teardown on fault. Across s2idle the N1 stays in D0 on its
+ * kept link and Beta only takes the host sleep. Hibernation's freeze and
+ * poweroff leave the transport running.
  */
 static int cen_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct cen_bt *bt = pci_get_drvdata(pdev);
-	unsigned int i;
-	int ret, save_ret;
+	int ret, wake_ret, save_ret;
 
 	ret = bt->suspend_error;
 	if (!bt->asleep && apple_centauri_sleep_reboot(pdev)) {
-		if (!ret && bt->arena && bt->bar && bt->ipc_requested &&
-		    readl(bt->bar + 0x18) == 2 && readl(bt->bar) == 2) {
-			mutex_lock(&bt->lock);
-			WRITE_ONCE(bt->transport_paused, true);
-			mutex_unlock(&bt->lock);
-			for (i = 0; i < bt->irq_count; i++)
-				synchronize_irq(pci_irq_vector(pdev, i));
-			cancel_work_sync(&bt->io_work);
-			ret = cen_transport_state(bt, true);
+		if (!ret && cen_host_sleep_ready(bt)) {
+			ret = cen_host_sleep(bt);
 			if (!ret) {
-				bt->transport_sleep_sent = true;
 				ret = pci_save_state(pdev);
 				if (!ret)
 					return 0;
@@ -1686,8 +1755,28 @@ static int cen_suspend(struct device *dev)
 		if (ret)
 			dev_warn(dev, "Beta before sleep: DMA fence failed: %d; retaining arena\n",
 				 ret);
+	} else if (!bt->asleep && !ret && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+		   cen_host_sleep_ready(bt)) {
+		ret = cen_host_sleep(bt);
+		if (ret) {
+			dev_warn(dev, "Beta ACIPC host sleep failed (%d); staying awake through s2idle\n",
+				 ret);
+			/* Beta may have heard part of it: wake it, or stop the sleep. */
+			ret = cen_host_wake(bt);
+			if (ret) {
+				dev_err(dev, "Beta ACIPC host wake failed (%d); aborting suspend\n",
+					ret);
+				apple_centauri_sleep_recovery_needed(pdev, ret);
+				return ret;
+			}
+		}
 	}
 	save_ret = pci_save_state(pdev);
+	if (save_ret && bt->transport_sleep_sent && !bt->asleep) {
+		wake_ret = cen_host_wake(bt);
+		if (wake_ret)
+			apple_centauri_sleep_recovery_needed(pdev, wake_ret);
+	}
 	/* A failed suspend is not guaranteed to receive its own resume callback. */
 	if (bt->asleep && (ret || save_ret)) {
 		if (!bt->suspend_error)
@@ -1703,6 +1792,20 @@ static int cen_suspend_noirq(struct device *dev)
 	struct cen_bt *bt = pci_get_drvdata(pdev);
 	u16 pmctrl;
 
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * The PCI core skips wake setup for a function whose driver saved
+		 * its state, and leaves one in D0 alone across s2idle: arm and
+		 * disarm Beta's D0 PME here, whether or not Beta took the host
+		 * sleep.
+		 */
+		if (!bt->asleep && device_may_wakeup(dev) && READ_ONCE(bt->running) &&
+		    pci_pme_capable(pdev, PCI_D0)) {
+			pci_pme_active(pdev, true);
+			bt->pme_armed = true;
+		}
+		return 0;
+	}
 	if (!bt->transport_sleep_sent || !pm_suspend_via_firmware() || !pdev->pm_cap)
 		return 0;
 	if (!pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmctrl)) {
@@ -1716,11 +1819,6 @@ static int cen_suspend_noirq(struct device *dev)
 	return 0;
 }
 
-static u32 cen_pci_id(const struct pci_dev *pdev)
-{
-	return ((u32)pdev->device << 16) | pdev->vendor;
-}
-
 static int cen_resume_noirq(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1728,6 +1826,10 @@ static int cen_resume_noirq(struct device *dev)
 	u32 id = 0;
 	u16 cmd = 0, pmctrl = 0;
 
+	if (bt->pme_armed) {
+		pci_pme_active(pdev, false);
+		bt->pme_armed = false;
+	}
 	if (!bt->transport_sleep_sent)
 		return 0;
 	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id != cen_pci_id(pdev)) {
@@ -1763,26 +1865,12 @@ static int cen_resume(struct device *dev)
 	}
 	if (!bt->transport_sleep_sent)
 		return 0;
-	bt->transport_sleep_sent = false;
-	{
-		u32 id = 0;
-
-		if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) || id != cen_pci_id(pdev))
-			ret = -ENODEV;
-		else
-			ret = cen_transport_state(bt, false);
-	}
+	ret = cen_host_wake(bt);
 	if (ret) {
 		dev_err(dev, "Beta ACIPC host wake failed (%d); scheduling warm-reset recovery\n",
 			ret);
 		apple_centauri_sleep_recovery_needed(pdev, ret);
-		return 0;
 	}
-	mutex_lock(&bt->lock);
-	WRITE_ONCE(bt->transport_paused, false);
-	if (bt->running)
-		schedule_work(&bt->io_work);
-	mutex_unlock(&bt->lock);
 	return 0;
 }
 
@@ -1802,7 +1890,10 @@ static struct pci_driver cen_driver = {
 	.id_table = cen_ids,
 	.probe = cen_probe,
 	.remove = cen_remove,
-	.driver.pm = pm_sleep_ptr(&cen_pm_ops),
+	.driver = {
+		.pm = pm_sleep_ptr(&cen_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+	},
 };
 module_pci_driver(cen_driver);
 MODULE_LICENSE("GPL");

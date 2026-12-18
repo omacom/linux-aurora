@@ -59,6 +59,17 @@ is set up at HBR2, not at the rate that just failed, as with the gate
 open. A negative control takes the gate out of the admission point, and
 one per path goes around it.
 
+On these hosts a DP OUT plug pairs from the domain queue, behind the plug
+events the queue holds already, and lists the router's other DP OUT adapters
+whose HPD status shows a display. In the cases above the dock's plug events
+come one at a time: each is handled and the pass it queued runs before the
+next one (locked_plug()), which is when a tunnel is set up alone and
+re-linked. Two more cases have both displays there for the first pairing
+pass, with the two plug events handled back to back and with the second
+display in its adapter's HPD status only: one pass sets both tunnels up at
+HBR2, nothing is re-linked, and the displays keep the requests they were
+handed first.
+
 Each negative control puts one piece back as it was, or takes a fix out; the
 replay must then fail (exit 77 from a CHECK).
 """
@@ -106,6 +117,7 @@ FUNCTIONS = [
     ('tb', 'tb_dp_relink_pair_again'),
     ('tb', 'tb_dp_relink_unhold'), ('tb', 'tb_tunnel_dp'), ('tb', 'tb_dp_tunnel_work'), ('tb', 'tb_dp_relink_work'),
     ('tb', 'tb_dp_relink_run'), ('tb', 'tb_queue_dp_tunnels'), ('tb', 'tb_dp_resource_unavailable'),
+    ('tb', 'tb_dp_resource_listed'), ('tb', 'tb_dp_list_plugged_siblings'),
     ('tb', 'tb_dp_resource_available'), ('tb', 'tb_dp_tunnel_active'), ('tb', 'tb_dp_tunnel_awaits'),
     ('tb', 'tb_freeze_noirq'), ('tb', 'tb_thaw_noirq'),
 ]
@@ -202,6 +214,15 @@ MUTATIONS = {
     'cap-dropped-when-deferred': ('tb', '\t\trecovering = tcm->dp_host_hold_shared;\n\t}\n',
                                   '\t\trecovering = tcm->dp_host_hold_shared;\n'
                                   '\t\ttcm->dp_host_hold_shared = false;\n\t}\n'),
+    # A DP OUT plug pairs at once, as before, not from the queue.
+    'pairs-at-plug': ('tb', '\t\ttb_dp_list_plugged_siblings(tb, port);\n\t\ttb_queue_dp_tunnels(tb);\n\t\treturn;\n',
+                      '\t\ttb_dp_list_plugged_siblings(tb, port);\n'),
+    # The HPD status of the router's other DP OUT adapters is not looked at.
+    'siblings-not-listed': ('tb', '\t\ttb_dp_list_plugged_siblings(tb, port);\n\t\ttb_queue_dp_tunnels(tb);\n\t\treturn;\n',
+                            '\t\ttb_queue_dp_tunnels(tb);\n\t\treturn;\n'),
+    # An adapter without a display is listed as well.
+    'siblings-listed-without-hpd': ('tb', '\t\tif (tb_dp_port_hpd_is_active(p) != 1 || tb_dp_port_is_enabled(p))',
+                                    '\t\tif (tb_dp_port_is_enabled(p))'),
 }
 
 
@@ -445,7 +466,7 @@ struct tb_switch;
 #define DP_COMMON_CAP_LANES_SHIFT 12
 #define DP_COMMON_CAP_2_LANES 0x1
 #define DP_COMMON_CAP_DPRX_DONE BIT(31)
-struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; int hopids; int cap_adap; u32 dp_local_cap; u32 dp_common_cap; int dp_common_reads_left; struct list_head list; };
+struct tb_port { struct tb_switch *sw; u8 port; int kind; bool enabled; bool hpd; int hopids; int cap_adap; u32 dp_local_cap; u32 dp_common_cap; int dp_common_reads_left; struct list_head list; };
 struct tb_switch { struct tb *tb; u64 route; unsigned int generation; struct { int max_port_number; } config; struct tb_port ports[16]; struct device dev; };
 static int tb_port_read(struct tb_port *p, void *b, int s, u32 o, u32 l)
 {
@@ -541,6 +562,9 @@ static void tb_tunnel_event(struct tb *tb, int e, int type, struct tb_port *a, s
 static bool tb_port_is_dpin(const struct tb_port *p) { return p->kind == PORT_DPIN; }
 static bool tb_port_is_dpout(const struct tb_port *p) { return p->kind == PORT_DPOUT; }
 static bool tb_port_is_enabled(struct tb_port *p) { return p->enabled; }
+/* A DP OUT adapter's HPD status and its video and AUX enables, as read from the adapter */
+static int tb_dp_port_hpd_is_active(struct tb_port *p) { return p->hpd; }
+static bool tb_dp_port_is_enabled(struct tb_port *p) { return p->enabled; }
 static u64 tb_route(const struct tb_switch *sw) { return sw->route; }
 static bool tb_port_is_apple_host_dpin(const struct tb_port *p) { return tb_port_is_dpin(p) && !tb_route(p->sw); }
 static bool tb_host_dp_policy(struct tb_nhi *nhi, unsigned long f) { return nhi->host_dp_policy & f; }
@@ -938,16 +962,52 @@ static void advance(unsigned int ms)
             jiffies++;
     }
 }
-static void locked_plug(struct tb_port *p)
+/* The plug event of @p is handled: its HPD status is set by then. */
+static void plug_event(struct tb_port *p)
 {
+    p->hpd = true;
     mutex_lock(&domain_tb.lock);
     tb_dp_resource_available(&domain_tb, p);
     mutex_unlock(&domain_tb.lock);
+}
+/*
+ * The pairing pass a DP OUT plug queued runs: the domain queue is ordered, so
+ * what was queued ahead of it (a tunnel's DPRX work) runs first.
+ */
+static void run_pass(void)
+{
+    struct work_struct *pass = &domain_cm.dp_tunnel_work;
+
+    CHECK(pass->pending && pass->wq == &domain_q && !domain_q.frozen);
+    for (;;) {
+        struct work_struct *w;
+
+        CHECK(domain_q.n);
+        w = domain_q.items[0];
+        wq_remove(w);
+        run_one(w);
+        if (w == pass)
+            break;
+    }
+}
+/*
+ * A plug event that comes alone: the domain queue holds no other event, so
+ * the pairing pass a DP OUT plug queues on a shared-rate host runs next on
+ * the ordered queue, behind what is queued ahead of it. What that pass
+ * queues, itself included, waits for the next advance(), as it did when the
+ * plug paired at once.
+ */
+static void locked_plug(struct tb_port *p)
+{
+    plug_event(p);
+    if (domain_cm.dp_tunnel_work.pending)
+        run_pass();
 }
 static void locked_unplug(struct tb_port *p)
 {
     unsigned int up;
 
+    p->hpd = false;
     mutex_lock(&domain_tb.lock);
     up = tb_dp_host_tunnels(&domain_tb, NULL);
     tb_dp_resource_unavailable(&domain_tb, p, "adapter unplug");
@@ -1601,6 +1661,7 @@ static void case_relink_up_replaced(void)
     locked_unplug(OUT1);
     CHECK(!tunnel_on(IN1) && !live_tunnels);
     mutex_lock(&domain_tb.lock);
+    OUT1->hpd = true;
     list_add_tail(&OUT1->list, &domain_cm.dp_resources);
     CHECK(!tb_thaw_noirq(&domain_tb));
     mutex_unlock(&domain_tb.lock);
@@ -2054,6 +2115,61 @@ static void case_fallback_retry(bool gate)
     CHECK(t->state == TB_TUNNEL_ACTIVE);
 }
 
+/*
+ * Both displays of the dock are there for the first pairing pass: their plug
+ * events are handled back to back, before the pass the first one queued runs,
+ * or (@hpd_ahead) the second display shows in its adapter's HPD status while
+ * its plug event is still to come. One pass sets both tunnels up at HBR2:
+ * none is set up alone and re-linked, and each display is handed the request
+ * it keeps.
+ */
+static void case_one_pass(bool hpd_ahead)
+{
+    struct tb_tunnel *a, *b;
+
+    if (hpd_ahead) {
+        OUT1->hpd = true;
+        plug_event(OUT0);
+        CHECK(listed(OUT0) && listed(OUT1));
+    } else {
+        plug_event(OUT0);
+        CHECK(listed(OUT0) && !listed(OUT1));
+        plug_event(OUT1);
+    }
+    /* pairing is left to the queued pass */
+    CHECK(!tunnel_on(IN0) && !tunnel_on(IN1) && !live_tunnels);
+    run_pass();
+    both_at_hbr2();
+    a = tunnel_on(IN0);
+    b = tunnel_on(IN1);
+    CHECK(a->dst_port == OUT0 && b->dst_port == OUT1);
+    CHECK(a->host_rate_limit == TB_DP_HOST_RATE_SHARED && b->host_rate_limit == TB_DP_HOST_RATE_SHARED);
+    CHECK(live_tunnels == 2 && next_generation == 3 && !domain_cm.dp_relink_held);
+    if (hpd_ahead) {
+        struct tb_port *p;
+        unsigned int n = 0;
+
+        /* its own plug event finds the adapter paired, and listed once */
+        locked_plug(OUT1);
+        list_for_each_entry(p, &domain_cm.dp_resources, list)
+            n++;
+        CHECK(tunnel_on(IN0) == a && tunnel_on(IN1) == b && n == 4);
+    }
+    /* each display takes the request it was handed first, and the tunnels come up */
+    CHECK(display_takes(DP0) == a->host_dp_generation);
+    CHECK(display_takes(DP1) == b->host_dp_generation);
+    dprx_done(a);
+    dprx_done(b);
+    advance(100);
+    CHECK(tunnel_on(IN0) == a && tunnel_on(IN1) == b);
+    CHECK(a->state == TB_TUNNEL_ACTIVE && b->state == TB_TUNNEL_ACTIVE);
+    /* and stay as they are: nothing was held, nothing is re-linked later */
+    advance(3000);
+    both_at_hbr2();
+    CHECK(tunnel_on(IN0) == a && tunnel_on(IN1) == b && live_tunnels == 2 && next_generation == 3);
+    CHECK(!logged("re-linking") && !logged("re-pairing"));
+}
+
 static const struct apple_dpin_policy *policy_for(const char *c)
 {
     static const struct { const char *name; const struct apple_dpin_policy *p; } p[] = {
@@ -2148,6 +2264,10 @@ int main(int argc, char **argv)
         case_relink_up(false);
     else if (!strcmp(c, "relink-up-pipeline-wait"))
         case_relink_up(true);
+    else if (!strcmp(c, "plug-events-queued"))
+        case_one_pass(false);
+    else if (!strcmp(c, "hpd-ahead-of-plug"))
+        case_one_pass(true);
     else
         return 78;
     printf("ok %s\n", c);
@@ -2165,7 +2285,8 @@ CASES = ['shared-hbr3-wide-repair', 'shared-hbr3-wide-read-error', 'cold-plug-re
          'replug-under-relink-up', 'replug-under-relink-up-sleep-gate', 'replug-under-relink-up-gone',
          'replug-under-relink-up-gone-sleep-gate', 'replug-under-relink-up-gone-thaw-gate',
          'fallback-sleep-gate', 'teardown-pairing-gate', 'retry-pass-gate', 'relink-up-gate-race',
-         'relink-down-pairing-gate', 'fallback-retry', 'fallback-retry-gate']
+         'relink-down-pairing-gate', 'fallback-retry', 'fallback-retry-gate',
+         'plug-events-queued', 'hpd-ahead-of-plug']
 POLICIES = ['apple_dpin_m1', 'apple_dpin_m3', 'apple_dpin_m4', 'apple_dpin_m5']
 
 

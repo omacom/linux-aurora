@@ -1143,8 +1143,13 @@ impl Firmware {
     /// A render unfinished at the halt on a failed render's queue pair fails as well,
     /// whatever its VM. While it recovers, the firmware completes the notifier records of the
     /// render work it aborts as if that work had finished, and moves the service stamps to its
-    /// targets, so no later receipt proves that the render ran. Only flights matched by
-    /// `fault_asid` are reported to `note_guilty`; collateral renders on `failed_pairs` are not.
+    /// targets, so no later receipt proves that the render ran. The same holds across compute
+    /// pipes when recovery fails compute work: every compute pipe shares the single hardware
+    /// CDM (and distinct VMs never share a live compute pipe), and the firmware can still
+    /// advance the service stamp, queue ring, and unit timestamp pair of an aborted collateral
+    /// compute flight as if it had run. Only flights matched by `fault_asid` are reported to
+    /// `note_guilty`; collateral renders on `failed_pairs` and collateral compute flights are
+    /// not.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
@@ -1158,20 +1163,24 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
+        let compute_unfinished = |computes: u32, target_val: u32, pipe: usize| {
+            computes != 0 && !reached(stage[2 + pipe], target_val, target[pipe])
+        };
         let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
             renders != 0
                 && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
                     || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
         };
-        // The queue pairs of the renders this recovery fails.
+        // The queue pairs of the renders and whether any compute flight failed in this recovery.
         let mut failed_pairs = 0u32;
+        let mut failed_compute = false;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
             // `recovery_prepare` failed the flights the snapshot names.
             let mut failed = f.doomed && f.recovery_suspect;
-            let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
+            let unfinished = compute_unfinished(f.computes, f.target, pipe)
                 || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
             if unfinished {
                 f.recovery_suspect = true;
@@ -1184,12 +1193,19 @@ impl Firmware {
                     note_guilty(f.job.vm.status.clone());
                 }
             }
+            if failed && f.computes != 0 {
+                failed_compute = true;
+            }
             if failed && f.renders != 0 {
                 failed_pairs |= 1 << pair;
             }
         }
         for f in self.engine.flights.iter_mut() {
+            let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            if failed_compute && compute_unfinished(f.computes, f.target, pipe) {
+                f.doomed = true;
+            }
             if failed_pairs & (1 << pair) != 0
                 && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
             {
@@ -1975,63 +1991,32 @@ impl Firmware {
             Some(Command::Compute(c)) => {
                 if head.resources.compute_scs()
                     || c.is_rt()
-                    || head_order.wait_through != [None, None]
+                    || head_order.wait_through[super::command::RENDER].is_some_and(|last| {
+                        head.queue.completed[super::command::RENDER].load(Ordering::Acquire) < last
+                    })
                     || !head.fw_waits.is_empty()
                     || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
                     return false;
                 }
-                let queue_active: usize = self
-                    .engine
-                    .flights
-                    .iter()
-                    .filter(|fl| fl.computes != 0 && Arc::ptr_eq(&fl.job.queue, &head.queue))
-                    .map(|fl| fl.computes as usize)
-                    .sum();
+                let mut queue_active = 0usize;
+                let mut active_pipe: Option<usize> = None;
+                let mut single_pipe = true;
+                for fl in &self.engine.flights {
+                    if fl.computes != 0 && Arc::ptr_eq(&fl.job.queue, &head.queue) {
+                        queue_active += fl.computes as usize;
+                        let p = (fl.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
+                        match active_pipe {
+                            None => active_pipe = Some(p),
+                            Some(prev) if prev == p => {}
+                            Some(_) => single_pipe = false,
+                        }
+                    }
+                }
                 if queue_active < 2 {
                     return false;
                 }
-                let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
-                    return false;
-                };
-                let mut pending_cmds = 1usize;
-                for k in (head_sent + 1)..head.progress.count() {
-                    let Some(Command::Compute(c2)) = command(head, k) else {
-                        return false;
-                    };
-                    if c2.is_rt() || !head.can_fold_horizon_cmd(k, next_seq) {
-                        return false;
-                    }
-                    let Some(s) = next_seq.checked_add(1) else {
-                        return false;
-                    };
-                    next_seq = s;
-                    pending_cmds += 1;
-                }
-                for j in &self.engine.pending[1..] {
-                    let n = j.progress.count();
-                    if j.long()
-                        || j.resources.compute_scs()
-                        || !j.can_fold_horizon_job(next_seq)
-                        || (0..n).any(|k| {
-                            matches!(command(j, k), Some(Command::Compute(c2)) if c2.is_rt())
-                        })
-                    {
-                        return false;
-                    }
-                    let Some(s) = next_seq.checked_add(u64::from(n)) else {
-                        return false;
-                    };
-                    next_seq = s;
-                    pending_cmds += n as usize;
-                }
-                let active_computes: usize = self
-                    .engine
-                    .flights
-                    .iter()
-                    .map(|fl| fl.computes as usize)
-                    .sum();
                 let Ok(slot_mask) = head.resources.compute_slot_mask() else {
                     return false;
                 };
@@ -2045,6 +2030,76 @@ impl Firmware {
                 ) else {
                     return false;
                 };
+                let same_pipe_all = single_pipe && active_pipe == Some(pipe);
+                if head_order.wait_through[super::command::COMPUTE].is_some() && !same_pipe_all {
+                    return false;
+                }
+                let compute_wait_cap = if same_pipe_all { u64::MAX } else { 0 };
+                let mut compute_ts_floor = self.compute_horizon_timestamp_floor(&head.queue);
+                if c.has_timestamps() {
+                    let head_seq = head_order.sequence;
+                    compute_ts_floor =
+                        Some(compute_ts_floor.map_or(head_seq, |cur| cur.min(head_seq)));
+                }
+                let Some(mut next_seq) = head_order.sequence.checked_add(1) else {
+                    return false;
+                };
+                let mut pending_cmds = 1usize;
+                for k in (head_sent + 1)..head.progress.count() {
+                    let Some(Command::Compute(c2)) = command(head, k) else {
+                        return false;
+                    };
+                    if c2.is_rt()
+                        || !head.can_fold_horizon_cmd(
+                            k,
+                            next_seq,
+                            compute_wait_cap,
+                            compute_ts_floor,
+                        )
+                    {
+                        return false;
+                    }
+                    if c2.has_timestamps() {
+                        compute_ts_floor =
+                            Some(compute_ts_floor.map_or(next_seq, |cur| cur.min(next_seq)));
+                    }
+                    let Some(s) = next_seq.checked_add(1) else {
+                        return false;
+                    };
+                    next_seq = s;
+                    pending_cmds += 1;
+                }
+                for j in &self.engine.pending[1..] {
+                    let n = j.progress.count();
+                    if j.long()
+                        || j.resources.compute_scs()
+                        || !j.can_fold_horizon_job(next_seq, compute_wait_cap, compute_ts_floor)
+                        || (0..n).any(|k| {
+                            matches!(command(j, k), Some(Command::Compute(c2)) if c2.is_rt())
+                        })
+                    {
+                        return false;
+                    }
+                    for k in 0..n {
+                        if matches!(command(j, k), Some(Command::Compute(c2)) if c2.has_timestamps())
+                        {
+                            let seq = next_seq + u64::from(k);
+                            compute_ts_floor =
+                                Some(compute_ts_floor.map_or(seq, |cur| cur.min(seq)));
+                        }
+                    }
+                    let Some(s) = next_seq.checked_add(u64::from(n)) else {
+                        return false;
+                    };
+                    next_seq = s;
+                    pending_cmds += n as usize;
+                }
+                let active_computes: usize = self
+                    .engine
+                    .flights
+                    .iter()
+                    .map(|fl| fl.computes as usize)
+                    .sum();
                 let free_c = self.slots.free_compute_in_mask_for_pipe(slot_mask, pipe) as usize;
                 let cap = super::hw::sizes::COALESCE_MAX_CMDS
                     .min(free_c)
@@ -2404,6 +2459,74 @@ impl Firmware {
             }
         }
         Ok(waits)
+    }
+
+    /// Highest same-queue compute ordinal a command folded onto `compute_pipe` may wait on
+    /// without needing any cross-pipe `c2c` barrier beyond what the flight head already emitted
+    /// (`head_waited_compute`).
+    ///
+    /// Because a queue publishes compute commands in strict ordinal order, every unretired
+    /// predecessor of `queue` already lives in `self.engine.flights` (at an ordinal below the
+    /// flight head) or earlier in this flight on `compute_pipe`. If `queue` has no in-flight
+    /// compute command on another pipe above `head_waited_compute`, every later same-queue
+    /// compute wait is satisfied by `compute_pipe`'s own in-order ring (and the head's existing
+    /// cross-pipe waits), so folding requires zero extra barriers.
+    fn compute_horizon_wait_cap(
+        &self,
+        queue: &Arc<super::queue::QueueState>,
+        compute_pipe: usize,
+        head_waited_compute: u64,
+    ) -> u64 {
+        for fl in &self.engine.flights {
+            if fl.computes == 0
+                || fl.compute_pipe as usize == compute_pipe
+                || !Arc::ptr_eq(&fl.job.queue, queue)
+            {
+                continue;
+            }
+            for k in fl.first..fl.first + fl.count {
+                if let Some(fo) = fl.job.command_order(k as u32) {
+                    if fo.engine == super::command::COMPUTE && fo.sequence > head_waited_compute {
+                        return head_waited_compute;
+                    }
+                }
+            }
+            for j2 in fl.group.iter() {
+                for k in 0..j2.progress.count() {
+                    if let Some(fo) = j2.command_order(k) {
+                        if fo.engine == super::command::COMPUTE && fo.sequence > head_waited_compute
+                        {
+                            return head_waited_compute;
+                        }
+                    }
+                }
+            }
+        }
+        u64::MAX
+    }
+
+    /// Earliest unretired timestamped compute ordinal of `queue` currently in `self.engine.flights`,
+    /// or `None` when no in-flight compute flight of `queue` carries timestamp outputs.
+    ///
+    /// A folded `query_access` compute command whose `wait_through[COMPUTE]` reaches this floor
+    /// (or any earlier timestamped command already folded into the in-progress flight) must break
+    /// the horizon so CPU `publish_timestamps()` runs on retirement before the dispatch executes.
+    fn compute_horizon_timestamp_floor(
+        &self,
+        queue: &Arc<super::queue::QueueState>,
+    ) -> Option<u64> {
+        let mut floor: Option<u64> = None;
+        for fl in &self.engine.flights {
+            if fl.computes == 0 || !fl.has_timestamps || !Arc::ptr_eq(&fl.job.queue, queue) {
+                continue;
+            }
+            let seq = fl
+                .job
+                .command_order(fl.first as u32)
+                .map_or(0, |fo| fo.sequence);
+            floor = Some(floor.map_or(seq, |cur| cur.min(seq)));
+        }
+        floor
     }
 
     /// Once per publication pass, before anything is posted. The firmware saves a compute UMA
@@ -3238,12 +3361,25 @@ impl Firmware {
                     .min(ring_more)
                     .min(pipe_fold_cap);
                 let rt_head = job.resources.compute_scs() || c.is_rt();
-                // Fold trailing barrier-free compute commands of the base job first.
+                let head_waited_compute = job
+                    .command_order(index)
+                    .and_then(|o| o.wait_through[super::command::COMPUTE])
+                    .unwrap_or(0);
+                let compute_wait_cap =
+                    self.compute_horizon_wait_cap(&job.queue, compute_pipe, head_waited_compute);
+                let mut compute_ts_floor = self.compute_horizon_timestamp_floor(&job.queue);
+                if f.has_timestamps {
+                    let head_seq = last_seq.unwrap_or(0);
+                    compute_ts_floor =
+                        Some(compute_ts_floor.map_or(head_seq, |cur| cur.min(head_seq)));
+                }
+                // Fold trailing compute commands of the base job whose waits are satisfied by
+                // this pipe's in-order ring (and any cross-pipe waits the head already emitted).
                 while !rt_head && more_slots > 0 && end < job.progress.count() {
                     let Some(next_seq) = last_seq.and_then(|s| s.checked_add(1)) else {
                         break;
                     };
-                    if !job.can_fold_horizon_cmd(end, next_seq)
+                    if !job.can_fold_horizon_cmd(end, next_seq, compute_wait_cap, compute_ts_floor)
                         || super::recovery::logic::next_ordinal(prefix.n).is_none()
                     {
                         break;
@@ -3264,13 +3400,18 @@ impl Firmware {
                         f,
                         false,
                     )?;
+                    if f.has_timestamps {
+                        compute_ts_floor =
+                            Some(compute_ts_floor.map_or(next_seq, |cur| cur.min(next_seq)));
+                    }
                     last_seq = Some(next_seq);
                     end += 1;
                     more_slots -= 1;
                 }
-                // Compute horizon: fold subsequent ready, barrier-free compute-only jobs of
-                // the same queue and VM into the same CDM producer advance and doorbell.
-                // Any non-qualifying job of this queue ends the scan so no later job overtakes it.
+                // Compute horizon: fold subsequent ready compute-only jobs of the same queue and
+                // VM (including same-pipe compute barriers) into the same CDM producer advance and
+                // doorbell. Any non-qualifying job of this queue ends the scan so no later job
+                // overtakes it.
                 if !rt_head && !job.long() && end == job.progress.count() {
                     hz_stop = Some(0);
                     let mut idx = 0;
@@ -3297,7 +3438,11 @@ impl Firmware {
                             || (0..n2).any(|k| {
                                 matches!(command(&j2, k), Some(Command::Compute(c2)) if c2.is_rt())
                             })
-                            || !j2.can_fold_horizon_job(first_seq)
+                            || !j2.can_fold_horizon_job(
+                                first_seq,
+                                compute_wait_cap,
+                                compute_ts_floor,
+                            )
                         {
                             hz_stop = Some(3);
                             break;
@@ -3339,6 +3484,11 @@ impl Firmware {
                                         f,
                                         false,
                                     )?;
+                                    if f.has_timestamps {
+                                        let seq = first_seq + u64::from(k);
+                                        compute_ts_floor =
+                                            Some(compute_ts_floor.map_or(seq, |cur| cur.min(seq)));
+                                    }
                                 }
                                 Command::Render(_) => return Err(EINVAL),
                             }
@@ -4340,7 +4490,40 @@ impl Firmware {
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
         geometry.layer_metadata = pass.heap_gva + if cmd.cmd.layers > 1 { 0x200 } else { 0 };
         geometry.validate_capacity(p.tpc.size as u64, p.tilemap.size as u64)?;
-        resources.set_pass_dirty(k, geometry.tpc_bytes, geometry.tilemap_bytes, heap_bytes)?;
+        // Pair 0 has a single serialized TA ring, so consecutive clustered TAs on the same VM
+        // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
+        // owns its own zeroed clustering metadata (`CT_META`).
+        let cl = if pair == 0
+            && encode::cluster_eligible(&cmd.cmd, &geometry, self.cfg.num_clusters, self.init.abi.ta().profile, super::params::vertex_clustering_mode())
+        {
+            match (resources.render_ct(), p.ct_meta.as_deref()) {
+                (Some(ct), Some(ct_meta)) => ct.gva.zip(ct_meta.gva).and_then(|(ct_gva, meta_gva)| {
+                    encode::ClusterLayout::new_for(
+                        &geometry,
+                        ct_gva,
+                        meta_gva,
+                        self.cfg.num_clusters,
+                    )
+                    .filter(|cl| {
+                        cl.ct_bytes <= ct.size as u64 && cl.meta_bytes <= ct_meta.size as u64
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ct_meta_dirty = cl.as_ref().map_or(0, |c| c.meta_bytes);
+        resources.set_pass_dirty(
+            k,
+            geometry.tpc_bytes,
+            geometry.tilemap_bytes,
+            heap_bytes,
+            ct_meta_dirty,
+        )?;
+        if cl.is_some() {
+            self.engine.stats.clustered = self.engine.stats.clustered.saturating_add(1);
+        }
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let [vertex_rt, fragment_rt] = cmd.ray_query.map(|stage| stage_rt(&stage));
         encode::encode_ta_rt(
@@ -4352,7 +4535,7 @@ impl Firmware {
             job.vm.slot,
             target,
             &geometry,
-            None,
+            cl.as_ref(),
             &vertex_rt,
             image(&mut scratch.ta)?,
             image(&mut scratch.tas)?,

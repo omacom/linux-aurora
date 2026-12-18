@@ -142,6 +142,7 @@ def apply_mutation(body, t6050_helpers, mutation):
                 '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
                 '\t\treturn ret;\n'
                 '\t}\n\n'
+                '\tdevice_enable_async_suspend(dev);\n'
                 '\treturn 0;')
         if reg_block not in body or tail not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
@@ -178,6 +179,29 @@ def apply_mutation(body, t6050_helpers, mutation):
         if old not in t6050_helpers:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body, t6050_helpers.replace(old, '\t/* omitted wake restore */')
+    if mutation == 'wd1-hib-no-arm':
+        old = ('\twritel_relaxed(APPLE_WDT_CTRL_RESET_EN,\n'
+               '\t\t       wdt->regs + APPLE_WDT_WD1_CTRL);')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        return body.replace(old, '\t/* omitted WD1 RESET_EN */'), t6050_helpers
+    if mutation == 'thaw-clobbers-backstop':
+        old = ('static int apple_wdt_thaw(struct device *dev)\n'
+               '{\n'
+               '\tstruct apple_wdt *wdt = dev_get_drvdata(dev);\n'
+               '\n'
+               '\tif (wdt->hib_backstop)\n'
+               '\t\treturn 0;\n'
+               '\n'
+               '\treturn apple_wdt_resume(dev);\n'
+               '}')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        new = ('static int apple_wdt_thaw(struct device *dev)\n'
+               '{\n'
+               '\treturn apple_wdt_resume(dev);\n'
+               '}')
+        return body.replace(old, new), t6050_helpers
     raise SystemExit(f'unknown mutation: {mutation}')
 
 
@@ -268,9 +292,17 @@ static inline long PTR_ERR(const void *ptr)
 	return (long)(intptr_t)ptr;
 }
 
+struct device_node;
+
 struct device {
 	void *drvdata;
+	struct device_node *of_node;
 };
+
+static inline void device_enable_async_suspend(struct device *dev)
+{
+	(void)dev;
+}
 
 struct platform_device {
 	struct device dev;
@@ -344,6 +376,7 @@ static unsigned int write_log_len;
 
 static unsigned int mdelay_total_ms;
 static bool mock_has_reconfig;
+static bool mock_wd1_hib_backstop;
 static resource_size_t mock_reconfig_size = 4;
 static struct resource mock_wdt_res;
 static struct resource mock_reconfig_res;
@@ -378,6 +411,14 @@ static struct devm_entry devm_stack[16];
 static unsigned int devm_stack_len;
 static enum devm_kind teardown_order[16];
 static unsigned int teardown_order_len;
+
+static bool of_property_read_bool(const struct device_node *np, const char *propname)
+{
+	(void)np;
+	if (!strcmp(propname, "apple,wd1-hibernation-backstop"))
+		return mock_wd1_hib_backstop;
+	return false;
+}
 
 static void record_write(const volatile void *addr, u32 val)
 {
@@ -653,6 +694,7 @@ static void reset_hw(bool has_reconfig, unsigned long clk_rate, bool kdump)
 	write_log_len = 0;
 	mdelay_total_ms = 0;
 	mock_has_reconfig = has_reconfig;
+	mock_wd1_hib_backstop = false;
 	mock_reconfig_size = 4;
 	mock_clk.rate = clk_rate;
 	mock_kdump = kdump;
@@ -1119,6 +1161,84 @@ int main(void)
 		t6050_sleep_wake_wdt(&s);
 		assert(find_write(true, 0x2c, 0x10u, 0) < 0);
 		assert(reconfig_reg == 0x10u);
+	}
+
+	/* 11. WD1 hibernation backstop: opt-in DT gate, arm, clamp, freeze/thaw preservation, disarm, restore */
+	{
+		struct apple_wdt *wdt;
+
+		/* Without apple,wd1-hibernation-backstop, WD1 backstop stays refused (-ENODEV) */
+		reset_hw(false, 24000000UL, false);
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdt = dev_get_drvdata(&pdev.dev);
+		assert(wdt != NULL);
+		assert(!wdt->wd1_hib_backstop);
+		assert(apple_wdt_hib_arm() == -ENODEV);
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x1c / 4] == 0);
+		teardown_pdev(&pdev);
+
+		/* With apple,wd1-hibernation-backstop, WD1 arms and preserves across thaw */
+		reset_hw(false, 24000000UL, false);
+		mock_wd1_hib_backstop = true;
+		assert(apple_wdt_probe(&pdev) == 0);
+		wdd = registered_wdd;
+		wdt = dev_get_drvdata(&pdev.dev);
+		assert(wdt != NULL);
+		assert(wdt->wd1_hib_backstop);
+
+		/* Active 30 s systemd watchdog before hibernation */
+		set_bit(WDOG_ACTIVE, &wdd->status);
+		assert(wdd->ops->set_timeout(wdd, 30) == 0);
+		assert(wdd->ops->start(wdd) == 0);
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+
+		/* Arm backstop with >max timeout (300 s -> clamped to 178 s at 24 MHz) */
+		hibernation_restore_timeout = 300;
+		assert(apple_wdt_hib_arm() == 0);
+		assert(wdt->hib_backstop);
+		assert(watchdog_hw_running(wdd));
+		assert(mmio_regs[0x14 / 4] == 178u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(mmio_regs[0x2c / 4] == 0);
+
+		/* freeze and thaw must leave the 178 s WD1 backstop untouched */
+		assert(apple_wdt_freeze(&pdev.dev) == 0);
+		assert(mmio_regs[0x14 / 4] == 178u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		assert(apple_wdt_thaw(&pdev.dev) == 0);
+		assert(wdt->hib_backstop);
+		assert(mmio_regs[0x14 / 4] == 178u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+
+		/* Disarm restores the active 30 s watchdog */
+		apple_wdt_hib_disarm();
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+
+		/* Arm with inactive watchdog, then disarm -> WD1 stopped */
+		clear_bit(WDOG_ACTIVE, &wdd->status);
+		hibernation_restore_timeout = 150;
+		assert(apple_wdt_hib_arm() == 0);
+		assert(mmio_regs[0x14 / 4] == 150u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+		apple_wdt_hib_disarm();
+		assert(!wdt->hib_backstop);
+		assert(!watchdog_hw_running(wdd));
+		assert(mmio_regs[0x1c / 4] == 0);
+
+		/* Restore with active watchdog clears hib_backstop and refreshes 30 s timeout */
+		set_bit(WDOG_ACTIVE, &wdd->status);
+		assert(apple_wdt_hib_arm() == 0);
+		assert(apple_wdt_restore(&pdev.dev) == 0);
+		assert(!wdt->hib_backstop);
+		assert(mmio_regs[0x14 / 4] == 30u * 24000000u);
+		assert(mmio_regs[0x1c / 4] == BIT(2));
+
+		hibernation_restore_timeout = APPLE_WDT_HIBERNATION_RESTORE_TIMEOUT_DEFAULT;
+		teardown_pdev(&pdev);
 	}
 #endif
 

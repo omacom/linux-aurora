@@ -59,7 +59,12 @@ typedef unsigned char u8;
 static unsigned warnings;
 struct hid_haptic_device { int mode; void *wq; int auto_trigger_mutex; };
 struct delayed_work { bool pending; unsigned queued; };
-struct work_struct { unsigned cancels, queued; };
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct work_struct { unsigned cancels, queued; bool pending; };
+struct magicmouse_click_work { struct work_struct press, release; };
+/* The old-mouse negative control uses a single pair. */
+#define haptic_press_work clicks[0].press
+#define haptic_release_work clicks[0].release
 struct hid_device;
 struct input_dev { struct hid_device *data; };
 enum magicmouse_click_level {
@@ -83,7 +88,11 @@ static void magicmouse_force_reset(struct magicmouse_force_state *st) {
 static enum magicmouse_click_event magicmouse_haptic_force_step(
     struct magicmouse_force_state *st, const struct magicmouse_force_sample *s,
     u16 p, u16 r, u16 dp, u16 dr) {
-    (void)r; (void)dp; (void)dr;
+    (void)dp; (void)dr;
+    if (st->button_down && s->max_pressure <= r) {
+        st->button_down = false;
+        return MAGICMOUSE_CLICK_RELEASE;
+    }
     if (!st->button_down && s->active_fingers && s->max_pressure >= p) {
         st->button_down = true;
         return MAGICMOUSE_CLICK_PRESS;
@@ -96,7 +105,8 @@ struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_dow
     int haptic_lock;
     struct magicmouse_haptic_motion haptic_motion;
     struct { bool read; u8 len, body[63]; } fw_click[2];
-    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
+    struct magicmouse_click_work clicks[2], *active_click;
+    struct work_struct haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
     struct effect_job *haptic_effects; struct hid_device *hdev;
     struct delayed_work work; bool work_held; };
 typedef int pm_message_t;
@@ -116,6 +126,9 @@ static u16 magicmouse_haptic_threshold(unsigned configured, bool explicit, enum 
 static void magicmouse_haptic_motion_reset(struct magicmouse_haptic_motion *state) {
     memset(state, 0, sizeof(*state));
 }
+static void magicmouse_haptic_motion_reanchor(struct magicmouse_haptic_motion *state) {
+    state->press_boost_permille = 0;
+}
 static u32 magicmouse_haptic_effective_press_threshold(u16 press_thr, const struct magicmouse_haptic_motion *state) {
     if (!press_thr || !state || !state->press_boost_permille)
         return press_thr;
@@ -129,8 +142,16 @@ static bool magicmouse_haptic_should_press(u32 pressure, u16 press_thr, const st
 static u16 magicmouse_haptic_motion_press_threshold(u16 press_thr, const struct magicmouse_haptic_motion *state) {
     (void)state; return press_thr;
 }
-static void cancel_work_sync(struct work_struct *w) { w->cancels++; }
-static bool queue_work(void *q, struct work_struct *w) { (void)q; w->queued++; return true; }
+static void cancel_work_sync(struct work_struct *w) { w->cancels++; w->pending = false; }
+static bool work_pending(struct work_struct *w) { return w->pending; }
+static bool queue_work(void *q, struct work_struct *w) {
+    (void)q;
+    if (w->pending)
+        return false;
+    w->pending = true;
+    w->queued++;
+    return true;
+}
 static void flush_workqueue(void *q) { (void)q; }
 static unsigned long msecs_to_jiffies(unsigned m) { return m; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { bool p = w->pending; w->pending = false; return p; }
@@ -300,6 +321,35 @@ int main(void) {
     assert(!magicmouse_reset_resume(&h0) && !m.haptic_suspended && hap.mode == HID_HAPTIC_MODE_HOST);
     ASSERT_PALM_RESET();
     assert(!magicmouse_suspend(&h4,PMSG_SUSPEND) && !magicmouse_resume(&h4));
+#ifdef CHECK_DOUBLE_CLICK
+    /* First press executing, first release stuck behind it. */
+    struct magicmouse_force_sample down = { .max_pressure = 150, .active_fingers = 1 };
+    struct magicmouse_force_sample up = {0};
+    haptic_press = true;
+    assert(magicmouse_haptic_click(&m, &down, false));
+    assert(m.clicks[0].press.pending);
+    m.clicks[0].press.pending = false;
+    assert(!magicmouse_haptic_click(&m, &up, false));
+    assert(m.clicks[0].release.pending);
+    assert(magicmouse_haptic_click(&m, &down, false));
+    assert(!magicmouse_haptic_click(&m, &up, false));
+    assert(m.clicks[1].press.pending && m.clicks[1].release.pending);
+
+    /* A full queue still reports the button. Freeing a slot mid-click
+     * must not leave a lone release. The next press can reuse the slot. */
+    assert(magicmouse_haptic_click(&m, &down, false));
+    assert(!m.clicks[0].press.pending);
+    m.clicks[0].release.pending = false;
+    assert(!magicmouse_haptic_click(&m, &up, false));
+    assert(!m.clicks[0].release.pending);
+    assert(magicmouse_haptic_click(&m, &down, false));
+    assert(m.clicks[0].press.pending);
+    magicmouse_haptic_suspend(&m);
+    for (unsigned i = 0; i < ARRAY_SIZE(m.clicks); i++)
+        assert(!m.clicks[i].press.pending && !m.clicks[i].release.pending);
+    magicmouse_haptic_resume(&m);
+    assert(!m.active_click && !m.haptic_force.button_down);
+#endif
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }
 '''
@@ -324,6 +374,10 @@ def main():
             'magicmouse_haptic_effects_loaded', 'magicmouse_haptic_click',
             'magicmouse_haptic_suspend', 'magicmouse_haptic_resume', 'magicmouse_switch_mode',
             'apple_upload_effects', 'apple_taptic_playback', 'apple_taptic_erase')) + '\n'
+        if 'magicmouse_queue_press(' in mouse:
+            haptics = (function(mouse, 'magicmouse_queue_press') + '\n' +
+                       function(mouse, 'magicmouse_queue_release') + '\n' +
+                       function(mouse, 'magicmouse_cancel_clicks') + '\n' + haptics)
         waveform = (WAVEFORM if ('static void magicmouse_haptic_waveform(' in mouse or
                                  'magicmouse_haptic_waveform_level(' in mouse)
                     else LEGACY_WAVEFORM)
@@ -332,7 +386,7 @@ def main():
         else:
             palm_assert = '#define ASSERT_PALM_RESET() ((void)0)\n'
         if 'magicmouse_haptic_force_step(' in mouse:
-            click_call = (palm_assert +
+            click_call = (palm_assert + '#define CHECK_DOUBLE_CLICK\n' +
                           '#define HAPTIC_CLICK_CALL(m, p, b) do { '
                           'struct magicmouse_force_sample _s = {(p), 0, 1}; '
                           'assert(!magicmouse_haptic_click((m), &_s, (b))); } while (0)\n')

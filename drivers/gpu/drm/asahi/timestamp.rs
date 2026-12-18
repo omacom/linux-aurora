@@ -75,6 +75,19 @@ pub(crate) struct HostBuffer {
     size: usize,
 }
 
+/// A CPU-retired timestamp buffer with a persistent kernel CPU mapping of its backing, kept for
+/// the buffer's lifetime so that commands need no per-submit vmap or cleanup allocation.
+#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
+pub(crate) struct CpuBuffer {
+    /// Dropped before `_gem` so the object stays pinned out of idle reclaim while unmapping.
+    cpu: mmu::TimestampVmap,
+    /// The GEM pin keeps the object's held SG table alive through CPU publication.
+    _gem: gem::KernelMappingPin,
+    /// The bound range of the object.
+    start: usize,
+    size: usize,
+}
+
 /// A bound timestamp destination. Only backends which publish firmware writes need a UAT alias.
 /// CPU-retired timestamps retain their backing without consuming global firmware address space.
 pub(crate) enum Buffer {
@@ -84,12 +97,10 @@ pub(crate) enum Buffer {
     Firmware(crate::cleanup::Deferred<FirmwareBuffer>),
     /// Host-written, with the same deferred release as [`Self::Firmware`].
     Host(crate::cleanup::Deferred<HostBuffer>),
+    /// CPU-retired, with a persistent CPU mapping and the same deferred release as
+    /// [`Self::Firmware`] and [`Self::Host`].
     #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-    Cpu {
-        // The GEM pin keeps the object's held SG table alive through CPU publication.
-        gem: gem::KernelMappingPin,
-        range: Range<usize>,
-    },
+    Cpu(crate::cleanup::Deferred<CpuBuffer>),
 }
 
 /// A timestamp buffer bound to a file, holding the charge for the kernel memory its records take
@@ -123,12 +134,19 @@ const fn max(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 
+#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
+const CPU_BUFFER_HEAP_BYTES: usize = crate::cleanup::Deferred::<CpuBuffer>::HEAP_BYTES;
+#[cfg(not(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18)))]
+const CPU_BUFFER_HEAP_BYTES: usize = 0;
+
 impl Buffer {
-    /// Kernel heap bytes a buffer's own records take, at most: its deferred-release item. A CPU
-    /// buffer keeps its records inline.
+    /// Kernel heap bytes a buffer's own records take, at most: its deferred-release item.
     pub(crate) const HEAP_BYTES: usize = max(
-        crate::cleanup::Deferred::<FirmwareBuffer>::HEAP_BYTES,
-        crate::cleanup::Deferred::<HostBuffer>::HEAP_BYTES,
+        max(
+            crate::cleanup::Deferred::<FirmwareBuffer>::HEAP_BYTES,
+            crate::cleanup::Deferred::<HostBuffer>::HEAP_BYTES,
+        ),
+        CPU_BUFFER_HEAP_BYTES,
     );
 
     pub(crate) fn firmware(
@@ -204,19 +222,29 @@ impl Buffer {
             Self::Firmware(buffer) => buffer.cpu.read(offset),
             Self::Host(buffer) => buffer.cpu.read(offset),
             #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { .. } => None,
+            Self::Cpu(buffer) => buffer.cpu.read(offset),
         }
     }
 
-    /// Retain a CPU-written byte range without publishing any firmware address.
+    /// Retain a CPU-written byte range with a persistent kernel CPU mapping, without publishing
+    /// any firmware address. Not under the device mutex (the CPU mapping takes the reservation
+    /// lock).
     #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
     pub(crate) fn cpu(bo: gem::ObjectRef, range: Range<usize>) -> Result<Self> {
-        bound_size(&range, bo.size())?;
+        let size = bound_size(&range, bo.size())?;
         let gem = gem::KernelMappingPin::new(&bo.gem);
-        let registered = bo.gem.dev().registration_guard().ok_or(ENODEV)?;
-        let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
-        let _ = gem::held_sg_table(&gem, parent.as_ref())?;
-        Ok(Self::Cpu { gem, range })
+        {
+            let registered = bo.gem.dev().registration_guard().ok_or(ENODEV)?;
+            let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
+            let _ = gem::held_sg_table(&gem, parent.as_ref())?;
+        }
+        let cpu = mmu::TimestampVmap::new(&gem)?;
+        Ok(Self::Cpu(crate::cleanup::Deferred::new(CpuBuffer {
+            cpu,
+            _gem: gem,
+            start: range.start,
+            size,
+        })?))
     }
 
     pub(crate) fn size(&self) -> usize {
@@ -224,33 +252,18 @@ impl Buffer {
             Self::Firmware(buffer) => buffer.mapping.size(),
             Self::Host(buffer) => buffer.size,
             #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { range, .. } => range.end - range.start,
+            Self::Cpu(buffer) => buffer.size,
         }
     }
 
-    #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-    pub(crate) fn timestamp_mapping(&self, offset: usize) -> Result<mmu::TimestampMapping> {
-        match self {
-            Self::Firmware(buffer) => buffer.mapping.timestamp_mapping(offset),
-            Self::Host(_) => Err(EINVAL),
-            #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { gem, range, .. } => {
-                if offset.checked_add(size_of::<u64>()).ok_or(EOVERFLOW)? > self.size() {
-                    return Err(ERANGE);
-                }
-                mmu::TimestampMapping::new(gem, range.start.checked_add(offset).ok_or(EOVERFLOW)?)
-            }
-        }
-    }
-
-    /// The object offset of the timestamp at `offset` of a firmware or host buffer, for
+    /// The object offset of the timestamp at `offset` of a firmware, host, or CPU buffer, for
     /// [`Self::write_timestamp`].
     pub(crate) fn timestamp_offset(&self, offset: usize) -> Result<usize> {
         match self {
             Self::Firmware(buffer) => buffer.mapping.timestamp_offset(offset),
             Self::Host(buffer) => host_offset(buffer.start, buffer.size, offset),
             #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { .. } => Err(EINVAL),
+            Self::Cpu(buffer) => host_offset(buffer.start, buffer.size, offset),
         }
     }
 
@@ -261,7 +274,7 @@ impl Buffer {
             Self::Firmware(buffer) => buffer.cpu.write(offset, value),
             Self::Host(buffer) => buffer.cpu.write(offset, value),
             #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { .. } => {}
+            Self::Cpu(buffer) => buffer.cpu.write(offset, value),
         }
     }
 
@@ -273,7 +286,7 @@ impl Buffer {
             Self::Firmware(buffer) => Ok(&buffer.mapping),
             Self::Host(_) => Err(EINVAL),
             #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-            Self::Cpu { .. } => Err(EINVAL),
+            Self::Cpu(_) => Err(EINVAL),
         }
     }
 }
@@ -293,9 +306,9 @@ fn checked_offset(offset: u64, size: usize, aligned: bool) -> Result<usize> {
 
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
 struct Destination {
-    // Retain the bound range and backing along with its prepared CPU view.
-    _mapping: Arc<Bound>,
-    cpu: mmu::TimestampMapping,
+    // Retain the bound range and its persistent CPU mapping.
+    buffer: Arc<Bound>,
+    offset: usize,
 }
 
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
@@ -313,13 +326,10 @@ impl Destination {
             .get(timestamp.handle.try_into()?)
             .ok_or(ENOENT)?
             .clone();
-        let file::Object::TimestampBuffer(mapping) = object;
-        let offset = checked_offset(timestamp.offset.into(), mapping.size(), aligned)?;
-        let cpu = mapping.timestamp_mapping(offset)?;
-        Ok(Some(Self {
-            _mapping: mapping,
-            cpu,
-        }))
+        let file::Object::TimestampBuffer(buffer) = object;
+        let offset = checked_offset(timestamp.offset.into(), buffer.size(), aligned)?;
+        let offset = buffer.timestamp_offset(offset)?;
+        Ok(Some(Self { buffer, offset }))
     }
 
     fn write(&self, ticks: u64, frequency_hz: u64) {
@@ -327,29 +337,29 @@ impl Destination {
         let ns = (ticks / frequency_hz)
             .wrapping_mul(NSEC_PER_SEC)
             .wrapping_add(ticks % frequency_hz * NSEC_PER_SEC / frequency_hz);
-        self.cpu.write(ns);
+        self.buffer.write_timestamp(self.offset, ns);
         barrier(Ordering::Release);
     }
 }
 
-/// Timestamp mappings resolved and retained before any command is enqueued.
+/// Timestamp destinations resolved and retained before any command is enqueued.
+/// Dropping one releases only buffer references; each buffer defers its own
+/// CPU mapping release on the cleanup queue.
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-pub(crate) struct Destinations(Option<crate::cleanup::Deferred<[Option<Destination>; 4]>>);
+pub(crate) struct Destinations([Option<Destination>; 4]);
 
 #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
 impl Destinations {
     /// Empty placeholder before timestamp destinations are resolved.
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     pub(crate) const fn empty() -> Self {
-        Self(None)
+        Self([None, None, None, None])
     }
 
     /// No timestamp is written for this command.
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0
-            .as_deref()
-            .is_none_or(|destinations| destinations.iter().all(Option::is_none))
+        self.0.iter().all(Option::is_none)
     }
 
     /// G16 retains its eight-byte destination alignment and EINVAL contract.
@@ -383,14 +393,7 @@ impl Destinations {
             destinations[2 * index] = Destination::resolve(objects, timestamp.start, aligned)?;
             destinations[2 * index + 1] = Destination::resolve(objects, timestamp.end, aligned)?;
         }
-        // Empty submissions need no cleanup allocation. Timestamped commands
-        // prepare the unique work item before any output fence is published.
-        let retained = if destinations.iter().any(Option::is_some) {
-            Some(crate::cleanup::Deferred::new(destinations)?)
-        } else {
-            None
-        };
-        Ok(Self(retained))
+        Ok(Self(destinations))
     }
 
     /// Publish measured timestamps before signalling completion or releasing dependent work.
@@ -403,11 +406,7 @@ impl Destinations {
     }
 
     fn iter(&self) -> core::slice::Iter<'_, Option<Destination>> {
-        let destinations: &[Option<Destination>] = self
-            .0
-            .as_deref()
-            .map_or(&[], |destinations| destinations.as_slice());
-        destinations.iter()
+        self.0.iter()
     }
 }
 

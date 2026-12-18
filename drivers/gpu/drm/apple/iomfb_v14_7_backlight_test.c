@@ -168,7 +168,7 @@ static void v14_bl_boards(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	board = v14_bl_board(j514c, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
-	KUNIT_EXPECT_FALSE(test, board->panel_nits);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
 	/* Without a panel node a T8122 or T6031 DCP gets no record. */
 	KUNIT_EXPECT_NULL(test, v14_bl_board(t8122_no_panel, &known));
 	KUNIT_EXPECT_TRUE(test, known);
@@ -366,14 +366,17 @@ static bool v14_bl_queued(struct apple_dcp_v14 *v14)
 }
 
 /*
- * The production paths on J514C: no policy is consulted, no
- * level is encoded, the work does nothing, sleep leaves the gate alone.
+ * The production paths on a board without panel_nits: no policy is consulted,
+ * no level is encoded, the work does nothing, sleep leaves the gate alone.
  */
 static void v14_bl_other_boards_untouched(struct kunit *test)
 {
+	struct dcp_v14_board no_panel_nits = dcp_v14_board_j514c;
 	const struct dcp_v14_board *boards[] = {
-		&dcp_v14_board_j514c,
+		&no_panel_nits,
 	};
+
+	no_panel_nits.panel_nits = false;
 	struct dcp_backlight_present present;
 	unsigned int i;
 

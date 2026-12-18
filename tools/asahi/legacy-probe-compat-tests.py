@@ -183,13 +183,13 @@ fn main() {{
 
     // A 27.2 handoff has its own layout, separate from the legacy manager.
     let layout = |gpu_gen, gpu_variant| family_layout(&hw::HwConfig {{gpu_gen, gpu_variant}});
-    for g in [hw::GpuGen::G13, hw::GpuGen::G14] {{
-        assert_eq!(layout(g, hw::GpuVariant::G), Ok(&g14_v27_2_abi::LAYOUT_G14G));
+    for v in [hw::GpuVariant::G, hw::GpuVariant::S, hw::GpuVariant::C, hw::GpuVariant::D] {{
+        assert_eq!(layout(hw::GpuGen::G13, v), Ok(&g14_v27_2_abi::LAYOUT_G14G));
     }}
-    for v in [hw::GpuVariant::S, hw::GpuVariant::C] {{
+    assert_eq!(layout(hw::GpuGen::G14, hw::GpuVariant::G), Ok(&g14_v27_2_abi::LAYOUT_G14G));
+    for v in [hw::GpuVariant::S, hw::GpuVariant::C, hw::GpuVariant::D] {{
         assert_eq!(layout(hw::GpuGen::G14, v), Ok(&g14_v27_2_abi::LAYOUT_G14X));
     }}
-    assert_eq!(layout(hw::GpuGen::G14, hw::GpuVariant::D), Err(ENODEV));
 
     println!("legacy-probe-compat-tests: PASS");
 }}

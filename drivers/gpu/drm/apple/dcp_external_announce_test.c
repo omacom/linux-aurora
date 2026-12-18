@@ -101,6 +101,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 
 	dcp->dev = &t->pdev->dev;
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	dcp_indicator_init(dcp);
 	iomfb_queue_init(dcp);
 	mutex_init(&dcp->hpd_mutex);
 	mutex_init(&dcp->tb_event_lock);

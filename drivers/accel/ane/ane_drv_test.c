@@ -9,6 +9,7 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/sizes.h>
+#include <linux/vmalloc.h>
 
 #include <drm/drm_mm.h>
 
@@ -452,6 +453,103 @@ static void ane_dart_scratch_in_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, ane_dart_scratch_in(ane, NULL));
 }
 
+static void ane_release_preserved_pages_test(struct kunit *test)
+{
+	struct folio *full, *tail, *single, *mid, *after;
+	struct page **pages;
+	unsigned int i;
+
+	ane_release_preserved_pages(NULL, 4);
+
+	/*
+	 * Mirror drm_gem_get_pages(): kvmalloc (exercise vmalloc backing) plus
+	 * one reference per shmem folio spread across consecutive subpages,
+	 * including a multi-page folio truncated at the end of the BO.
+	 */
+	full = folio_alloc(GFP_KERNEL, 2);
+	tail = folio_alloc(GFP_KERNEL, 2);
+	single = folio_alloc(GFP_KERNEL, 0);
+	pages = vmalloc_array(7, sizeof(*pages));
+	if (!full || !tail || !single || !pages) {
+		if (full)
+			folio_put(full);
+		if (tail)
+			folio_put(tail);
+		if (single)
+			folio_put(single);
+		kvfree(pages);
+		KUNIT_FAIL_AND_ABORT(test, "allocation failed");
+	}
+
+	/*
+	 * Hold extra guard references above the single pages[] reference so a
+	 * regression to one put per slot fails the refcount check cleanly
+	 * instead of freeing the folio before inspection.
+	 */
+	for (i = 0; i < 4; i++) {
+		folio_get(full);
+		folio_get(tail);
+	}
+	for (i = 0; i < 2; i++)
+		folio_get(single);
+
+	for (i = 0; i < 4; i++)
+		pages[i] = folio_page(full, i);
+	pages[4] = folio_page(single, 0);
+	pages[5] = folio_page(tail, 0);
+	pages[6] = folio_page(tail, 1);
+
+	ane_release_preserved_pages(pages, 7);
+
+	KUNIT_EXPECT_EQ(test, folio_ref_count(full), 4);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(single), 2);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(tail), 4);
+
+	for (i = 0; i < 4; i++) {
+		folio_put(full);
+		folio_put(tail);
+	}
+	for (i = 0; i < 2; i++)
+		folio_put(single);
+
+	/*
+	 * Also verify NULL slots and an entry starting mid-folio: the skip
+	 * must account for folio_page_idx() so the next folio is still put.
+	 */
+	mid = folio_alloc(GFP_KERNEL, 2);
+	after = folio_alloc(GFP_KERNEL, 0);
+	pages = vmalloc_array(5, sizeof(*pages));
+	if (!mid || !after || !pages) {
+		if (mid)
+			folio_put(mid);
+		if (after)
+			folio_put(after);
+		kvfree(pages);
+		KUNIT_FAIL_AND_ABORT(test, "allocation failed");
+	}
+
+	for (i = 0; i < 4; i++)
+		folio_get(mid);
+	for (i = 0; i < 2; i++)
+		folio_get(after);
+
+	pages[0] = NULL;
+	pages[1] = folio_page(mid, 1);
+	pages[2] = folio_page(mid, 2);
+	pages[3] = folio_page(mid, 3);
+	pages[4] = folio_page(after, 0);
+
+	ane_release_preserved_pages(pages, 5);
+
+	KUNIT_EXPECT_EQ(test, folio_ref_count(mid), 4);
+	KUNIT_EXPECT_EQ(test, folio_ref_count(after), 2);
+
+	for (i = 0; i < 4; i++)
+		folio_put(mid);
+	for (i = 0; i < 2; i++)
+		folio_put(after);
+}
+
 static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_bo_iova_size_test),
 	KUNIT_CASE_PARAM(ane_bo_check_size_test, ane_bo_size_gen_params),
@@ -460,6 +558,7 @@ static struct kunit_case ane_bo_test_cases[] = {
 	KUNIT_CASE(ane_dart_scratch_in_test),
 	KUNIT_CASE(ane_dart_scratch_slot_bounds_test),
 	KUNIT_CASE(ane_dart_scratch_in_bounds_test),
+	KUNIT_CASE(ane_release_preserved_pages_test),
 	{}
 };
 

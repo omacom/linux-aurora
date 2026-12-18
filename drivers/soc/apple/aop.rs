@@ -810,16 +810,23 @@ impl AFKEndpoint {
         }
         Ok(())
     }
-    /// A reply with no matching call after a hibernation restore is leftover
-    /// firmware completion for a request that is not in this kernel. Drop it
-    /// without a warning. Any other unmatched reply is still an error.
-    fn stale_reply_after_restore() -> Result<()> {
-        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
-        if unsafe { bindings::pm_hibernate_is_restored() } {
+    /// A reply with no matching call on a session restored from hibernation is
+    /// a leftover firmware completion for a request that is not in this
+    /// kernel. Drop it without a warning. Any other unmatched reply — including
+    /// one on a fresh post-restore session — is still an error.
+    fn stale_reply_result(hib_frozen: bool, hibernate_restored: bool) -> Result<()> {
+        if hib_frozen && hibernate_restored {
             Ok(())
         } else {
             Err(ENOENT)
         }
+    }
+
+    fn stale_reply_after_restore(client: ArcBorrow<'_, AopData>) -> Result<()> {
+        // SAFETY: only reads a flag the PM core keeps until the next snapshot.
+        Self::stale_reply_result(client.hib_frozen.load(Acquire), unsafe {
+            bindings::pm_hibernate_is_restored()
+        })
     }
 
     /// Counts a message the endpoint could not handle and logs it. The log
@@ -893,11 +900,11 @@ impl AFKEndpoint {
                     _ if client.epic_v4 => {
                         match self.calls.iter().position(|c| c.is_some()) {
                             Some(slot) => slot,
-                            None => return Self::stale_reply_after_restore(),
+                            None => return Self::stale_reply_after_restore(client),
                         }
                     }
                     _ if tag == 0 || tag > self.calls.len() => return Err(EINVAL),
-                    _ => return Self::stale_reply_after_restore(),
+                    _ => return Self::stale_reply_after_restore(client),
                 };
                 let tag = slot + 1;
                 let (future, ret) = match self.calls[slot].take() {
@@ -905,7 +912,7 @@ impl AFKEndpoint {
                     Some(CallSlot::Abandoned) => {
                         // The late reply to a call that timed out; its slot
                         // is free again.
-                        if Self::stale_reply_after_restore().is_err() {
+                        if Self::stale_reply_after_restore(client).is_err() {
                             dev_warn!(
                                 client.dev,
                                 "Late reply for tag {} on endpoint {}",
@@ -915,7 +922,7 @@ impl AFKEndpoint {
                         }
                         return Ok(());
                     }
-                    None => return Self::stale_reply_after_restore(),
+                    None => return Self::stale_reply_after_restore(client),
                 };
                 let extra_data = ret.map(|mut ret| {
                     let len = cmp::min(data.len() - 4, ret.len());
@@ -1445,6 +1452,11 @@ struct AopData {
     removing: Atomic<bool>,
     /// Set when the transport starts closing; no call is started after it.
     transport_closing: Atomic<bool>,
+    /// Set by `aop_freeze` before a hibernation snapshot (and reinforced by
+    /// `aop_restore`), cleared by `aop_thaw`. Carried into the restored image
+    /// so stale-reply suppression applies only to the pre-hibernation session,
+    /// not to a freshly reprobed `AopData` after restore.
+    hib_frozen: Atomic<bool>,
     /// The co-processor was started; only then is there anything to shut
     /// down and to retain.
     cpu_started: Atomic<bool>,
@@ -1676,6 +1688,7 @@ impl AopData {
                     motion,
                     removing: Atomic::new(false),
                     transport_closing: Atomic::new(false),
+                    hib_frozen: Atomic::new(false),
                     cpu_started: Atomic::new(false),
                     quiesce_on_unbind: cfg.quiesce_on_unbind,
                     required_endpoints: cfg.required_endpoints,
@@ -3722,20 +3735,14 @@ const HW_CFG_T6040: AopHwConfig = AopHwConfig {
     without_fw_regions: None,
     s2r_notice: AOP_S2R_ENDPOINTS | AOP_S2R_AP_IDLE,
 };
-/// T6040 (J616s) AFK sleep and wake order: the same endpoint sequence T6041
-/// uses. T6040 already used that order under the shared t604x compatible
-/// `apple,t6041-aop`. HW_CFG_T6040 itself stays empty so SoCs that copy it
-/// do not inherit a T604x-only sequence.
+/// T6040 (J616s) and T6041 (J616C) AFK sleep and wake order, as macOS 26.6.2
+/// uses it on the J616C (trace, 8 Nov 2026: sleep to these endpoints in this
+/// order, then the AP idle notice). T6040 already used that order under the
+/// shared t604x compatible `apple,t6041-aop`. HW_CFG_T6040 itself stays empty
+/// so SoCs that copy it do not inherit a T604x-only sequence.
 const HW_CFG_T6040_AFK: AopHwConfig = AopHwConfig {
     sleep_endpoints: &[0x2b, 0x2a, 0x24, 0x20, 0x27, 0x26, 0x28, 0x25, 0x21, 0x29, 0x23, 0x22],
     wake_endpoints: &[0x22, 0x23, 0x29, 0x21, 0x25, 0x28, 0x26, 0x27, 0x20, 0x24, 0x2a, 0x2b],
-    ..HW_CFG_T6040
-};
-/// T6041 (J616C): as T6040, with the AFK sleep and wake order macOS 26.6.2 uses on the J616C
-/// (trace, 8 Nov 2026: sleep to these endpoints in this order, then the AP idle notice).
-const HW_CFG_T6041: AopHwConfig = AopHwConfig {
-    sleep_endpoints: HW_CFG_T6040_AFK.sleep_endpoints,
-    wake_endpoints: HW_CFG_T6040_AFK.wake_endpoints,
     ..HW_CFG_T6040
 };
 /// T8132 (J713): as T6040. The bootloader hands the AOP over the same way, with
@@ -3888,6 +3895,11 @@ unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
     0
 }
 
+/// Before taking a hibernation snapshot, mark this session as frozen so that
+/// if it is later resumed from disk, leftover replies arriving on the restored
+/// session before reprobe are dropped without warnings, whereas a newly
+/// reprobed session starts with `hib_frozen` clear.
+///
 /// The kernel that loads a hibernation image started this co-processor for
 /// its own boot, and its buffers are about to be overwritten by the image:
 /// shut the firmware down first, so that it stops writing into them. It
@@ -3898,12 +3910,29 @@ unsafe extern "C" fn aop_resume(dev: *mut bindings::device) -> c_int {
 ///
 /// Called by the PM core with a bound AOP device.
 unsafe extern "C" fn aop_freeze(dev: *mut bindings::device) -> c_int {
+    // SAFETY: by this function's contract.
+    let data = unsafe { aop_from_dev(dev) };
     // SAFETY: only reads a flag.
     if !unsafe { bindings::apple_rtkit_hib_restoring() } {
+        data.hib_frozen.store(true, Release);
         return 0;
     }
+    data.quiesce_for_image();
+    0
+}
+
+/// After the hibernation snapshot is taken (or if hibernation is aborted),
+/// this kernel continues running its live session: clear the freeze mark so
+/// unmatched replies are reported as errors again.
+///
+/// # Safety
+///
+/// Called by the PM core with a bound AOP device.
+unsafe extern "C" fn aop_thaw(dev: *mut bindings::device) -> c_int {
     // SAFETY: by this function's contract.
-    unsafe { aop_from_dev(dev) }.quiesce_for_image();
+    unsafe { aop_from_dev(dev) }
+        .hib_frozen
+        .store(false, Release);
     0
 }
 
@@ -3929,6 +3958,7 @@ unsafe extern "C" fn aop_restore(dev: *mut bindings::device) -> c_int {
     }
     // SAFETY: by this function's contract.
     let data = unsafe { aop_from_dev(dev) };
+    data.hib_frozen.store(true, Release);
     if !data.cpu_started.load(Acquire) || data.removing.load(Acquire) {
         return 0;
     }
@@ -3972,6 +4002,7 @@ static AOP_PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
     suspend_late: Some(aop_suspend_late),
     resume: Some(aop_resume),
     freeze: Some(aop_freeze),
+    thaw: Some(aop_thaw),
     restore: Some(aop_restore),
     // SAFETY: all-zero is a valid `dev_pm_ops`: no callbacks.
     ..unsafe { core::mem::zeroed() }
@@ -3990,7 +4021,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c_str!("apple,t6020-aop")), &HW_CFG_T6020),
         (of::DeviceId::new(c_str!("apple,t8140-aop")), &HW_CFG_T8140),
         (of::DeviceId::new(c_str!("apple,t6040-aop")), &HW_CFG_T6040_AFK),
-        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6041),
+        (of::DeviceId::new(c_str!("apple,t6041-aop")), &HW_CFG_T6040_AFK),
         (of::DeviceId::new(c_str!("apple,t8132-aop")), &HW_CFG_T8132),
         (of::DeviceId::new(c_str!("apple,t6050-aop")), &HW_CFG_T6050),
         (of::DeviceId::new(c_str!("apple,t8142-aop")), &HW_CFG_T8142),
@@ -4012,6 +4043,12 @@ impl platform::Driver for AopDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        // Do not start AOP firmware in a restore kernel while a resume-from-disk attempt
+        // is pending: firmware started by the loading boot cannot be restarted until reboot.
+        // SAFETY: Only reads a global hibernation state flag.
+        if unsafe { bindings::pm_hibernate_resume_pending() } {
+            return Err(EPROBE_DEFER);
+        }
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
 
         // OF lists all children. Its fwnode iterator lists only available
@@ -4207,5 +4244,17 @@ mod tests {
         assert!(should_sleep_enter(false, true));
         assert!(should_sleep_enter(true, true));
         assert!(!should_sleep_enter(false, false));
+    }
+
+    #[test]
+    fn test_stale_reply_restore_scope() {
+        // Normal boot: unmatched reply is an error.
+        assert_eq!(AFKEndpoint::stale_reply_result(false, false), Err(ENOENT));
+        // Hibernating kernel between freeze and thaw: still an error.
+        assert_eq!(AFKEndpoint::stale_reply_result(true, false), Err(ENOENT));
+        // Restored pre-hibernation session: leftover reply silently dropped.
+        assert_eq!(AFKEndpoint::stale_reply_result(true, true), Ok(()));
+        // Freshly reprobed session after restore while sticky flag stays set: error.
+        assert_eq!(AFKEndpoint::stale_reply_result(false, true), Err(ENOENT));
     }
 }

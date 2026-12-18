@@ -1050,6 +1050,7 @@ int thermal_cooling_device_add(struct thermal_cooling_device *cdev, void *devdat
 	cdev->device.class = &thermal_class;
 	cdev->device.release = thermal_cdev_release;
 	device_initialize(&cdev->device);
+	device_enable_async_suspend(&cdev->device);
 	cdev->devdata = devdata;
 
 	ret = dev_set_name(&cdev->device, "cooling_device%d", cdev->id);
@@ -1563,6 +1564,7 @@ thermal_zone_device_register_with_trips(const char *type,
 	result = device_register(&tz->device);
 	if (result)
 		goto release_device;
+	device_enable_async_suspend(&tz->device);
 
 	if (!tz->tzp || !tz->tzp->no_hwmon) {
 		result = thermal_add_hwmon_sysfs(tz);

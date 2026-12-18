@@ -16,6 +16,7 @@
 #include <linux/bcma/bcma.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/kthread.h>
 #include <linux/io.h>
@@ -473,12 +474,13 @@ struct brcmf_pciedev_info {
 	struct brcmf_mp_device *settings;
 	struct brcmf_otp_params otp;
 	bool fwseed;
+	spinlock_t recovery_lock; /* serializes fw_dead and recovery budgets */
 	bool fw_dead;
 	bool d3_suspended; /* Block IRQ BAR access, including across D0 sleep. */
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
-	u32 recoveries;
-	unsigned long recovery_window;
+	struct brcmf_pcie_recovery_budget crash_budget;
+	struct brcmf_pcie_recovery_budget wedge_budget;
 #ifdef DEBUG
 	u32 console_interval;
 	bool console_active;
@@ -1011,43 +1013,71 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
 }
 
 /*
- * The dongle firmware is dead: a halt notice, a trap or assert recorded in
- * shared RAM or on its console, or a control ring that stopped moving. Stop
- * using it and reset the chip the way the debugfs "reset" entry does, which
- * reloads the firmware and registers the interfaces again. A firmware that
- * keeps dying is left alone after BRCMF_PCIE_RECOVERY_MAX resets in
- * BRCMF_PCIE_RECOVERY_WINDOW_S seconds. Returns true when it starts a reset.
+ * Trigger a chip reset for a crashed or wedged firmware, bounded to
+ * BRCMF_PCIE_RECOVERY_MAX attempts per BRCMF_PCIE_RECOVERY_WINDOW_S seconds on
+ * separate crash and wedge budgets. Returns true when it starts a reset.
+ *
+ * A crashed firmware is already gone, so fw_dead stays set when the crash
+ * budget is spent. A wedged join engine is still running, so spending the
+ * wedge budget only skips that reload: fw_dead stays clear so the crash
+ * watchdog keeps watching and the wedge window can reopen later.
  */
-static bool brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
-			       const char *reason)
+static bool brcmf_pcie_recover(struct brcmf_pciedev_info *devinfo,
+			       const char *reason, bool wedged)
 {
 	struct device *dev = &devinfo->pdev->dev;
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pcie_recovery_budget *budget =
+		wedged ? &devinfo->wedge_budget : &devinfo->crash_budget;
+	unsigned long flags;
+	u32 attempt;
 
-	if (xchg(&devinfo->fw_dead, true))
-		return false;
-
-	if (!devinfo->recoveries ||
-	    time_after(jiffies, devinfo->recovery_window +
-				BRCMF_PCIE_RECOVERY_WINDOW_S * HZ)) {
-		devinfo->recovery_window = jiffies;
-		devinfo->recoveries = 0;
-	}
-	if (++devinfo->recoveries > BRCMF_PCIE_RECOVERY_MAX) {
-		brcmf_err(bus, "firmware died (%s), %d resets in %d s, not resetting again\n",
-			  reason, BRCMF_PCIE_RECOVERY_MAX,
-			  BRCMF_PCIE_RECOVERY_WINDOW_S);
+	spin_lock_irqsave(&devinfo->recovery_lock, flags);
+	if (devinfo->fw_dead ||
+	    (wedged && devinfo->state != BRCMFMAC_PCIE_STATE_UP)) {
+		spin_unlock_irqrestore(&devinfo->recovery_lock, flags);
 		return false;
 	}
 
-	brcmf_err(bus, "firmware died (%s), resetting the chip (%u/%u)\n",
-		  reason, devinfo->recoveries, (u32)BRCMF_PCIE_RECOVERY_MAX);
+	attempt = brcmf_pcie_recovery_budget_take(budget, jiffies,
+						  BRCMF_PCIE_RECOVERY_MAX,
+						  BRCMF_PCIE_RECOVERY_WINDOW_S * HZ);
+	if (!attempt) {
+		if (!wedged)
+			WRITE_ONCE(devinfo->fw_dead, true);
+		spin_unlock_irqrestore(&devinfo->recovery_lock, flags);
+		if (wedged)
+			brcmf_err(bus, "firmware wedged (%s), %d reloads in %d s, skipping reload\n",
+				  reason, BRCMF_PCIE_RECOVERY_MAX,
+				  BRCMF_PCIE_RECOVERY_WINDOW_S);
+		else
+			brcmf_err(bus, "firmware died (%s), %d resets in %d s, not resetting again\n",
+				  reason, BRCMF_PCIE_RECOVERY_MAX,
+				  BRCMF_PCIE_RECOVERY_WINDOW_S);
+		return false;
+	}
+
+	WRITE_ONCE(devinfo->fw_dead, true);
+	spin_unlock_irqrestore(&devinfo->recovery_lock, flags);
+
+	if (wedged)
+		brcmf_err(bus, "firmware wedged (%s), reloading the chip (%u/%u)\n",
+			  reason, attempt, (u32)BRCMF_PCIE_RECOVERY_MAX);
+	else
+		brcmf_err(bus, "firmware died (%s), resetting the chip (%u/%u)\n",
+			  reason, attempt, (u32)BRCMF_PCIE_RECOVERY_MAX);
 	/* Fail further firmware commands at once instead of timing out. */
 	if (bus)
 		brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 	WRITE_ONCE(devinfo->reset_wanted, true);
 	brcmf_fw_crashed(dev);
 	return true;
+}
+
+static bool brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
+			       const char *reason)
+{
+	return brcmf_pcie_recover(devinfo, reason, false);
 }
 
 /*
@@ -1134,8 +1164,7 @@ static void brcmf_pcie_ctl_stall(struct device *dev, u32 stalls)
 
 /*
  * The common layer saw the firmware stop doing its job while still answering
- * commands (a wedged join engine). Recover it the way a dead firmware is
- * recovered, under the same reset budget.
+ * commands (a wedged join engine). Reload it under its own reset budget.
  */
 static bool brcmf_pcie_fw_wedged(struct device *dev, const char *reason)
 {
@@ -1145,7 +1174,7 @@ static bool brcmf_pcie_fw_wedged(struct device *dev, const char *reason)
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP || READ_ONCE(devinfo->fw_dead))
 		return false;
 
-	return brcmf_pcie_fw_died(devinfo, reason);
+	return brcmf_pcie_recover(devinfo, reason, true);
 }
 
 static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo, u32 data)
@@ -3432,6 +3461,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 
 	devinfo->pdev = pdev;
+	spin_lock_init(&devinfo->recovery_lock);
 	mutex_init(&devinfo->l1_hold_lock);
 	INIT_WORK(&devinfo->l1_hold_work, brcmf_pcie_l1_hold_work);
 	init_waitqueue_head(&devinfo->setup_wait);
@@ -3810,6 +3840,7 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
 		 hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
 		 intmask, shared, devinfo->shared.tcm_base_address);
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 }
 
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
@@ -3910,6 +3941,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
+	else if (devinfo->wowl_deep)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 	return ret;
 }
 
@@ -4151,6 +4184,8 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	if (devinfo->wowl_deep)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	bus->wowl_deep_relay = false;
 	devinfo->wowl_deep = false;
 	if (bus->dark_held && !pm_dark_wake()) {
@@ -4215,6 +4250,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,
 	.thaw = brcmf_pcie_pm_leave_D3,
+	.poweroff = brcmf_pcie_pm_enter_D3,
 	.restore = brcmf_pcie_pm_restore,
 };
 
@@ -4310,3 +4346,59 @@ void brcmf_pcie_exit(void)
 #endif
 	pci_unregister_driver(&brcmf_pciedrvr);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	defined(CONFIG_PM) && !defined(MODULE)
+#include <kunit/test.h>
+
+static void brcmf_pcie_pm_poweroff_wired(struct kunit *test)
+{
+	struct brcmf_pciedev_info *devinfo;
+	struct brcmf_pciedev pciedev = {};
+	struct brcmf_bus bus = {};
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, brcmf_pciedrvr_pm.poweroff);
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_pciedrvr_pm.poweroff,
+			    brcmf_pciedrvr_pm.freeze);
+
+	/* Unbound device returns 0 without touching hardware. */
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+
+	devinfo = kunit_kzalloc(test, sizeof(*devinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, devinfo);
+
+	mutex_init(&bus.bus_reset_lock);
+	pciedev.bus = &bus;
+	pciedev.devinfo = devinfo;
+	bus.bus_priv.pcie = &pciedev;
+	dev_set_drvdata(&dev, &bus);
+
+	/* Dark-held radio stays down without re-entering D3. */
+	bus.dark_held = true;
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+
+	/*
+	 * With async firmware setup still incomplete, poweroff must enter
+	 * brcmf_pcie_pm_enter_D3() and refuse sleep with -EBUSY while
+	 * leaving reset work unblocked.
+	 */
+	bus.dark_held = false;
+	devinfo->setup_complete = false;
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, devinfo->sleep_reset_blocked);
+	KUNIT_EXPECT_FALSE(test, bus.removing);
+}
+
+static struct kunit_case brcmf_pcie_pm_cases[] = {
+	KUNIT_CASE(brcmf_pcie_pm_poweroff_wired),
+	{}
+};
+
+static struct kunit_suite brcmf_pcie_pm_suite = {
+	.name = "brcmfmac-pcie-pm",
+	.test_cases = brcmf_pcie_pm_cases,
+};
+
+kunit_test_suite(brcmf_pcie_pm_suite);
+#endif

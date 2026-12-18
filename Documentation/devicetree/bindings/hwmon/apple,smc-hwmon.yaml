@@ -64,7 +64,7 @@ properties:
       unsupported format are skipped. These channels do not change the indices
       used by thermal-sensors references to temperature-* children. With
       apple,discover-temperatures, a listed key adds no channel; its
-      discovered channel (labelled with the key) supplies the zone. Likewise,
+      discovered channel supplies the zone regardless of its label. Likewise,
       a listed key whose temperature-* child has
       apple,no-data-below-millicelsius adds no channel; that child supplies
       the zone, and its readings below the threshold are left out of it.
@@ -167,9 +167,21 @@ properties:
       Enumerate readable, non-function temperature keys from the running SMC
       instead of providing a board-specific temperature table. Only keys
       beginning with T and reporting a four-byte floating-point value are
-      exposed. Labels are the key identifiers, without inferred locations.
-      Channels are reporting-only; their indices depend on the firmware and
-      must not be used by a static thermal policy.
+      exposed. Labels default to the key identifiers. Channels are
+      reporting-only; their indices depend on the firmware and must not be
+      used by a static thermal policy.
+
+  apple,temperature-labels:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    items:
+      pattern: '^T[A-Za-z0-9]{3}:[!-~][ -~]{0,30}$'
+    description: |
+      Labels for discovered temperatures, each a case-sensitive SMC FourCC
+      followed by a colon and a human-readable label (e.g. "Tm00:Core 0").
+      List each key at most once. Entries for keys that were not discovered
+      are ignored. Labels do not affect channel order, thermal zones or fan
+      control.
 
   "#thermal-sensor-cells":
     const: 1
@@ -267,6 +279,8 @@ patternProperties:
     unevaluatedProperties: false
 
 dependentRequired:
+  apple,temperature-labels:
+    - apple,discover-temperatures
   apple,soc-die-fan-trip-millicelsius:
     - apple,soc-die-keys
     - apple,soc-die-fan-hysteresis-millicelsius

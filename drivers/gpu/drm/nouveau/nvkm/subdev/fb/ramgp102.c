@@ -9,6 +9,8 @@ gp102_ram = {
 	.init = gp100_ram_init,
 	.fb_active_get = gp100_ram_fb_active_get,
 	.fb_active_put = gp100_ram_fb_active_put,
+	.fb_pause_lock = gp100_ram_fb_pause_lock,
+	.fb_pause_unlock = gp100_ram_fb_pause_unlock,
 };
 
 int

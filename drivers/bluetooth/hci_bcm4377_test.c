@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * KUnit tests for the hci_bcm4377 ring bookkeeping. Built as part of
+ * KUnit tests for hci_bcm4377 transport and recovery. Built as part of
  * hci_bcm4377.c, so the tests reach its static helpers. They run without
  * the radio: BAR0 and the shared ring state are plain kernel memory.
  */
@@ -656,6 +656,239 @@ static void bcm4377_hci_open_rings_d2h_fail_unwind_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
 }
 
+/*
+ * Hibernation restore must block the MSI handler before resume_device_irqs()
+ * unmasks interrupts, because the frozen image's rings do not match the
+ * controller and private BAR windows may be unprogrammed until rebind.
+ */
+static void bcm4377_restore_noirq_blocks_irq_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP is disabled");
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	/* NULL BAR2 ensures any unblocked bcm4377_irq() MMIO read faults. */
+	bcm4377->bar2 = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, bcm4377_ops.restore_noirq);
+	KUNIT_EXPECT_EQ(test, bcm4377_ops.restore_noirq(&ctx->pdev->dev), 0);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 0);
+}
+
+/*
+ * bcm4377_restore() must keep IRQs blocked and clear stale sleep-tracking
+ * state so neither a pending MSI nor a high-window radio (where rebind is
+ * skipped) touches stale rings or BAR2.
+ */
+static void bcm4377_restore_blocks_irq_and_clears_state_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->bar2 = NULL;
+	bcm4377->quiesced = true;
+	bcm4377->hci_quiesced = true;
+	WRITE_ONCE(bcm4377->unquiesce_pending, true);
+	bcm4377->windows_reset = true;
+	bcm4377->rom_ready = true;
+	bcm4377->dark_held = true;
+	bcm4377->resume_powered = true;
+	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
+
+	KUNIT_EXPECT_EQ(test, bcm4377_restore(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->dark_held);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->unquiesce_pending));
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_powered);
+	KUNIT_EXPECT_FALSE(test, bcm4377->windows_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->setup_retry_blocked));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 0);
+}
+
+static void bcm4377_kunit_free_hdev(void *data)
+{
+	struct hci_dev *hdev = data;
+
+	clear_bit(HCI_UP, &hdev->flags);
+	hci_free_dev(hdev);
+}
+
+static struct hci_dev *bcm4377_test_attach_hci(struct kunit *test,
+					       struct bcm4377_data *bcm4377)
+{
+	struct hci_dev *hdev = hci_alloc_dev();
+
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_free_hdev, hdev), 0);
+	hci_set_drvdata(hdev, bcm4377);
+	bcm4377->hdev = hdev;
+	return hdev;
+}
+
+/* An open that won req_lock has already booted firmware, with rom_ready false. */
+static void bcm4377_power_lost_after_open_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+
+	bcm4377->bar2 = NULL;
+	bcm4377->hci_h2d_ring.enabled = true;
+	bcm4377->hci_h2d_ring.head = 3;
+	set_bit(HCI_UP, &hdev->flags);
+
+	KUNIT_EXPECT_EQ(test, bcm4377_recover_power_lost(bcm4377, false), 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(HCI_UP, &hdev->flags));
+	KUNIT_EXPECT_TRUE(test, bcm4377->hci_h2d_ring.enabled);
+	KUNIT_EXPECT_EQ(test, bcm4377->hci_h2d_ring.head, 3);
+	KUNIT_EXPECT_FALSE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_FALSE(test, bcm4377->power_lost_booting);
+
+	/* Closing again before the worker runs must also leave firmware alone. */
+	clear_bit(HCI_UP, &hdev->flags);
+	KUNIT_EXPECT_EQ(test, bcm4377_recover_power_lost(bcm4377, false), 0);
+}
+
+struct bcm4377_kunit_recovery {
+	struct bcm4377_data *bcm4377;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int bcm4377_kunit_recovery_fn(void *data)
+{
+	struct bcm4377_kunit_recovery *recovery = data;
+
+	complete(&recovery->started);
+	recovery->ret = bcm4377_recover_power_lost(recovery->bcm4377, false);
+	complete(&recovery->done);
+	return 0;
+}
+
+static void bcm4377_power_lost_serializes_open_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	struct bcm4377_kunit_recovery recovery = { .bcm4377 = bcm4377 };
+	struct task_struct *task;
+	unsigned long started, done;
+
+	init_completion(&recovery.started);
+	init_completion(&recovery.done);
+	bcm4377->bar2 = NULL;
+	bcm4377->needs_reset = true;
+	hci_req_sync_lock(hdev);
+	task = kthread_create(bcm4377_kunit_recovery_fn, &recovery, "bcm4377-recovery");
+	if (IS_ERR(task)) {
+		hci_req_sync_unlock(hdev);
+		KUNIT_FAIL(test, "cannot start recovery thread");
+		return;
+	}
+	get_task_struct(task);
+	wake_up_process(task);
+	started = wait_for_completion_timeout(&recovery.started, HZ);
+	/* Model the open finishing while the deferred worker waits for req_lock. */
+	bcm4377->needs_reset = false;
+	set_bit(HCI_UP, &hdev->flags);
+	hci_req_sync_unlock(hdev);
+	done = wait_for_completion_timeout(&recovery.done, HZ);
+	kthread_stop_put(task);
+
+	KUNIT_EXPECT_NE(test, started, 0UL);
+	KUNIT_EXPECT_NE(test, done, 0UL);
+	KUNIT_EXPECT_EQ(test, recovery.ret, 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(HCI_UP, &hdev->flags));
+}
+
+static int bcm4377_kunit_device_lock_fn(void *data)
+{
+	struct bcm4377_kunit_recovery *recovery = data;
+	struct bcm4377_data *bcm4377 = recovery->bcm4377;
+
+	/* The lock order used by suspend and unregister. */
+	device_lock(&bcm4377->pdev->dev);
+	complete(&recovery->started);
+	hci_req_sync_lock(bcm4377->hdev);
+	hci_req_sync_unlock(bcm4377->hdev);
+	device_unlock(&bcm4377->pdev->dev);
+	complete(&recovery->done);
+	return 0;
+}
+
+static void bcm4377_open_reset_lock_contention_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	struct bcm4377_kunit_recovery recovery = { .bcm4377 = bcm4377 };
+	struct task_struct *task;
+	unsigned long started, done;
+	int ret = 0;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	mutex_init(&ctx->pdev->dev.mutex);
+	/* Advertise reset support; contention prevents any method from running. */
+	ctx->pdev->reset_methods[0] = 1;
+	bcm4377->needs_reset = true;
+	init_completion(&recovery.started);
+	init_completion(&recovery.done);
+	hci_req_sync_lock(hdev);
+	task = kthread_create(bcm4377_kunit_device_lock_fn, &recovery, "bcm4377-lock");
+	if (IS_ERR(task)) {
+		hci_req_sync_unlock(hdev);
+		KUNIT_FAIL(test, "cannot start device lock thread");
+		return;
+	}
+	get_task_struct(task);
+	wake_up_process(task);
+	started = wait_for_completion_timeout(&recovery.started, HZ);
+	if (started)
+		ret = bcm4377_hci_open(hdev);
+	hci_req_sync_unlock(hdev);
+	done = wait_for_completion_timeout(&recovery.done, HZ);
+	kthread_stop_put(task);
+
+	KUNIT_EXPECT_NE(test, started, 0UL);
+	KUNIT_EXPECT_NE(test, done, 0UL);
+	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->own_reset);
+}
+
+static void bcm4377_open_reset_removing_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	int ret;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->needs_reset = true;
+	WRITE_ONCE(bcm4377->removing, true);
+	hci_req_sync_lock(hdev);
+	ret = bcm4377_hci_open(hdev);
+	hci_req_sync_unlock(hdev);
+
+	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->own_reset);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -671,6 +904,12 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_handle_event_disabled_ring_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_enqueue_error_test),
 	KUNIT_CASE(bcm4377_hci_open_rings_d2h_fail_unwind_test),
+	KUNIT_CASE(bcm4377_restore_noirq_blocks_irq_test),
+	KUNIT_CASE(bcm4377_restore_blocks_irq_and_clears_state_test),
+	KUNIT_CASE(bcm4377_power_lost_after_open_test),
+	KUNIT_CASE(bcm4377_power_lost_serializes_open_test),
+	KUNIT_CASE(bcm4377_open_reset_lock_contention_test),
+	KUNIT_CASE(bcm4377_open_reset_removing_test),
 	{}
 };
 

@@ -591,6 +591,12 @@ int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
  * released the link. Called from the connector's detect with the display
  * lock held.
  */
+void t8152_hdmi_port_reset(struct t8152_display *disp)
+{
+	if (disp->hdmi_port)
+		disp->hdmi_port->active = false;
+}
+
 void t8152_hdmi_port_poll(struct t8152_display *disp)
 {
 	struct t8152_hdmi *hdmi = disp->hdmi_port;

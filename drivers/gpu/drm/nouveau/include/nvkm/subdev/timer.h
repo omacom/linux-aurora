@@ -54,13 +54,17 @@ s64 nvkm_timer_wait_test(struct nvkm_timer_wait *);
 	bool _warn = true;                                                     \
 	s64 _taken = 0;                                                        \
                                                                                \
-	nvkm_timer_wait_init((d), (n), &_wait);                                \
-	do {                                                                   \
-		cond                                                           \
-	} while ((_taken = nvkm_timer_wait_test(&_wait)) >= 0);                \
+	if (nvkm_device_is_gone((d))) {                                        \
+		_taken = -ENODEV;                                              \
+	} else {                                                               \
+		nvkm_timer_wait_init((d), (n), &_wait);                        \
+		do {                                                           \
+			cond                                                   \
+		} while ((_taken = nvkm_timer_wait_test(&_wait)) >= 0);        \
                                                                                \
-	if (_warn && _taken < 0)                                               \
-		dev_WARN(_wait.tmr->subdev.device->dev, "timeout\n");          \
+		if (_warn && _taken < 0 && _taken != -ENODEV)                  \
+			dev_WARN(_wait.tmr->subdev.device->dev, "timeout\n");  \
+	}                                                                      \
 	_taken;                                                                \
 })
 #define nvkm_usec(d, u, cond...) nvkm_nsec((d), (u) * 1000ULL, ##cond)

@@ -89,6 +89,7 @@ FUNCTIONS = (
     "apple_dart_isp_host_retained",
     "apple_dart_isp_host_restore",
     "apple_dart_free_master",
+    "apple_dart_consumer_link_flags",
     "apple_dart_probe_device",
     "apple_dart_release_device",
 )
@@ -258,6 +259,7 @@ static bool apple_dart_has_borrowed(struct apple_dart *d) { (void)d; return fals
 static struct apple_dart_dcp *apple_dart_borrowed_cfg(struct apple_dart_master_cfg *c) { (void)c; return NULL; }
 static bool apple_dart_pm_get(struct apple_dart *d) { (void)d; return false; }
 static void apple_dart_pm_put(struct apple_dart *d) { (void)d; }
+static bool apple_dart_consumer_manages_rpm(struct device *d) { (void)d; return false; }
 static int apple_dart_dcp_validate(struct apple_dart_dcp *b, struct device *d) { (void)b; (void)d; return 0; }
 static void apple_dart_sleep_release_failed(void) { abort(); }
 static int apple_dart_sleep_writer_get(struct apple_dart *d) { (void)d; return 0; }
@@ -570,16 +572,14 @@ def main():
 
     # Negative control 2 (S2): adding DL_FLAG_STATELESS drops managed unbind ordering.
     flags_old = (
-        "\t\tif (!stream_map->dart->isp_host)\n"
-        "\t\t\tflags |= DL_FLAG_AUTOREMOVE_SUPPLIER | DL_FLAG_RPM_ACTIVE;"
+        "\tif (dart->isp_host)\n"
+        "\t\treturn flags;"
     )
     assert prod.count(flags_old) == 1, "S2 managed flags target not found"
     mut_s2_stateless = prod.replace(
         flags_old,
-        "\t\tif (stream_map->dart->isp_host)\n"
-        "\t\t\tflags |= DL_FLAG_STATELESS;\n"
-        "\t\telse\n"
-        "\t\t\tflags |= DL_FLAG_AUTOREMOVE_SUPPLIER | DL_FLAG_RPM_ACTIVE;",
+        "\tif (dart->isp_host)\n"
+        "\t\treturn flags | DL_FLAG_STATELESS;",
     )
 
     # Negative control 3 (S2 link failure): ignoring failed ISP supplier link leaves unbound DARTs.

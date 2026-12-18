@@ -41,10 +41,13 @@ use kernel::drm::gem::BaseObject;
 use kernel::drm::Registered;
 use kernel::error::code::*;
 use kernel::new_mutex;
+use kernel::new_spinlock;
 use kernel::prelude::*;
 use kernel::sync::{
     Arc,
-    Mutex, //
+    Mutex,
+    MutexGuard,
+    SpinLock, //
 };
 use kernel::time::NSEC_PER_SEC;
 use kernel::types::ScopeGuard;
@@ -553,10 +556,20 @@ pub(crate) struct TableQueue {
     /// What the queue was created with, to build it again on the same VM
     /// ([`queue::Queue::needs_rebuild`]).
     created: QueueArgs,
-    /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit heap
-    /// allocations and keeping large command buffers off the kernel stack.
-    cmdbuf: KVVec<u8>,
     _share: Option<queue_share::Share>,
+}
+
+/// Queue table entry pairing the serialized submission queue with a dedicated
+/// uncontended command-buffer staging cache so `SUBMIT` copies from userspace
+/// without acquiring the heavy queue mutex twice.
+#[pin_data]
+pub(crate) struct QueueSlot {
+    #[pin]
+    inner: Mutex<TableQueue>,
+    /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit
+    /// heap allocations and keeping large command buffers off the kernel stack.
+    #[pin]
+    cmdbuf: SpinLock<KVVec<u8>>,
 }
 
 /// The arguments of `QUEUE_CREATE` that a rebuilt queue is given again.
@@ -611,26 +624,66 @@ impl TableQueue {
         drop(core::mem::replace(&mut self.queue, queue));
         Ok(())
     }
+}
 
+impl QueueSlot {
     /// Maximum command-buffer capacity retained on a queue between submissions.
     const REUSE_CMDBUF_CAP: usize = 4096;
 
-    /// Takes the cached command-buffer staging allocation so userspace copies run outside the
-    /// queue mutex (preventing `queue.lock()` -> `mmap_lock` lock-order inversion).
-    fn take_cmdbuf(&mut self) -> KVVec<u8> {
-        core::mem::take(&mut self.cmdbuf)
+    fn lock(&self) -> MutexGuard<'_, TableQueue> {
+        self.inner.lock()
     }
 
-    /// Returns a cleared command-buffer allocation to the per-queue cache when within the
-    /// reuse capacity cap; oversized buffers are dropped.
-    fn return_cmdbuf(&mut self, mut buf: KVVec<u8>) {
+    /// Takes the cached command-buffer staging allocation from its dedicated
+    /// spinlock so userspace copies run without touching `inner` (preventing
+    /// `queue.lock()` -> `mmap_lock` lock-order inversion and double mutex lock).
+    fn take_cmdbuf(&self) -> KVVec<u8> {
+        core::mem::take(&mut *self.cmdbuf.lock())
+    }
+
+    /// Returns a cleared command-buffer allocation to the per-queue cache when
+    /// within the reuse capacity cap; oversized or replaced buffers drop off-lock.
+    fn return_cmdbuf(&self, mut buf: KVVec<u8>) {
         buf.clear();
-        if buf.capacity() > 0
-            && buf.capacity() <= Self::REUSE_CMDBUF_CAP
-            && buf.capacity() >= self.cmdbuf.capacity()
-        {
-            self.cmdbuf = buf;
+        if buf.capacity() > 0 && buf.capacity() <= Self::REUSE_CMDBUF_CAP {
+            let mut slot = self.cmdbuf.lock();
+            if buf.capacity() > slot.capacity() {
+                let old = core::mem::replace(&mut *slot, buf);
+                drop(slot);
+                drop(old);
+            }
         }
+    }
+}
+
+struct StagedCmdbuf<'a> {
+    queue: &'a QueueSlot,
+    buf: KVVec<u8>,
+}
+
+impl<'a> StagedCmdbuf<'a> {
+    fn copy_from_user(queue: &'a QueueSlot, addr: u64, size: usize) -> Result<Self> {
+        let mut staged = Self {
+            queue,
+            buf: if size == 0 {
+                KVVec::new()
+            } else {
+                queue.take_cmdbuf()
+            },
+        };
+        copy_cmdbuf_from_user(&mut staged.buf, addr, size)?;
+        Ok(staged)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+}
+
+impl Drop for StagedCmdbuf<'_> {
+    fn drop(&mut self) {
+        let buf = core::mem::take(&mut self.buf);
+        self.queue.return_cmdbuf(buf);
     }
 }
 
@@ -664,7 +717,7 @@ pub(crate) struct File {
     // Fields drop in order: the queues go first, so that a closing client's submitted work
     // can finish before its VMs unmap the user ranges.
     // #[pin]
-    queues: xarray::XArray<Arc<Mutex<TableQueue>>>,
+    queues: xarray::XArray<Arc<QueueSlot>>,
     // #[pin]
     vms: xarray::XArray<KBox<Vm>>,
     // #[pin]
@@ -778,7 +831,7 @@ impl File {
                 let raw_queues = addr_of_mut!((*slot).queues);
                 pin_init::raw_try_init(
                     raw_queues,
-                    xarray::XArray::<Arc<Mutex<TableQueue>>>::new(
+                    xarray::XArray::<Arc<QueueSlot>>::new(
                         xarray::AllocKind::Alloc1,
                     ),
                 )?;
@@ -809,7 +862,7 @@ impl File {
     }
 
     #[allow(clippy::type_complexity)]
-    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<Mutex<TableQueue>>>> {
+    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<QueueSlot>>> {
         // SAFETY: Structural pinned projection for queues.
         // We never move out of this field.
         unsafe { self.map_unchecked(|s| &s.queues) }
@@ -1185,12 +1238,12 @@ impl File {
                 size
             );
         })?;
-        // Large G17 user objects are populated in full by the first VM_BIND.
+        // Large G16/G17 user objects are populated in full by the first VM_BIND.
         // Let them release clean page cache, but do not swap out the rest of
         // the system for them folio by folio. Userspace can evict its BO
         // cache and retry after ENOMEM.
         let pages_bounded_reclaim =
-            gem::user_pages_bounded_reclaim(size, reg_data.gpu.as_any().is::<crate::g17::Gpu>());
+            gem::user_pages_bounded_reclaim(size, Self::supports_residency_control(reg_data));
         let gem = gem::new_object(
             device,
             size,
@@ -1337,9 +1390,13 @@ impl File {
         Ok(0)
     }
 
-    /// Whether this GPU takes residency requests (DRM_IOCTL_ASAHI_GEM_RESIDENCY): only G17 user
+    /// Whether this GPU takes residency requests (DRM_IOCTL_ASAHI_GEM_RESIDENCY): G16 and G17 user
     /// VMs release idle memory under pressure.
     fn supports_residency_control(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        #[cfg(CONFIG_DRM_ASAHI_G16)]
+        if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
     }
 
@@ -1845,7 +1902,7 @@ impl File {
                     .queues()
                     .find(index, usize::MAX)
                     .map(|(idx, guard)| {
-                        let queue: Arc<Mutex<TableQueue>> = guard.borrow().into();
+                        let queue: Arc<QueueSlot> = guard.borrow().into();
                         (idx, queue)
                     })
             else {
@@ -2168,11 +2225,13 @@ impl File {
 
         data.queue_id = resv.index().try_into()?;
         resv.fill(Arc::pin_init(
-            new_mutex!(TableQueue {
-                queue,
-                created,
-                cmdbuf: KVVec::new(),
-                _share: share,
+            pin_init!(QueueSlot {
+                inner <- new_mutex!(TableQueue {
+                    queue,
+                    created,
+                    _share: share,
+                }),
+                cmdbuf <- new_spinlock!(KVVec::new(), "asahi_queue_cmdbuf"),
             }),
             GFP_KERNEL,
         )?)?;
@@ -2227,7 +2286,7 @@ impl File {
         }
 
         // Upgrade to Arc<T> to drop the XArray lock early
-        let queue: Arc<Mutex<TableQueue>> = file
+        let queue: Arc<QueueSlot> = file
             .inner()
             .queues()
             .lock()
@@ -2256,15 +2315,14 @@ impl File {
         // Once G17 output syncobjs are resolved, its queue must install a fence
         // on every failure but a refusal (ENOMEM, ENOSPC), which leaves them
         // untouched (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Take the fallible userspace snapshot before that point,
-        // staging into a buffer taken from the queue's reusable cache so user
-        // copies never execute under `queue.lock()`.
+        // staging into the queue's dedicated cmdbuf cache so user copies run
+        // without touching `queue.lock()`.
         let mut cmdbuf = if guarded {
-            let mut buf = queue.lock().take_cmdbuf();
-            if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
-                queue.lock().return_cmdbuf(buf);
-                return Err(e);
-            }
-            Some(buf)
+            Some(StagedCmdbuf::copy_from_user(
+                &queue,
+                data.cmdbuf,
+                cmdbuf_size,
+            )?)
         } else {
             None
         };
@@ -2279,21 +2337,13 @@ impl File {
             let g18 = false;
             g16 || g18
         };
-        let syncs = match SyncItem::parse_array(
+        let syncs = SyncItem::parse_array(
             file,
             data.syncs,
             data.in_sync_count,
             data.out_sync_count,
             cumulative_sync,
-        ) {
-            Ok(syncs) => syncs,
-            Err(e) => {
-                if let Some(buf) = cmdbuf {
-                    queue.lock().return_cmdbuf(buf);
-                }
-                return Err(e);
-            }
-        };
+        )?;
 
         mod_dev_dbg!(
             device,
@@ -2308,14 +2358,7 @@ impl File {
         // to avoid TOCTOU issues.
         let cmdbuf = match cmdbuf.take() {
             Some(buf) => buf,
-            None => {
-                let mut buf = queue.lock().take_cmdbuf();
-                if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
-                    queue.lock().return_cmdbuf(buf);
-                    return Err(e);
-                }
-                buf
-            }
+            None => StagedCmdbuf::copy_from_user(&queue, data.cmdbuf, cmdbuf_size)?,
         };
 
         let objects = file.inner().objects();
@@ -2328,7 +2371,6 @@ impl File {
         let mut guard = loop {
             let mut guard = queue.lock();
             if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
-                guard.return_cmdbuf(cmdbuf);
                 return Err(e);
             }
             let Some(room) = guard.queue.admission().filter(|room| room.must_wait()) else {
@@ -2338,7 +2380,6 @@ impl File {
             if let Err(error) = room.wait() {
                 let mut guard = queue.lock();
                 guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
-                guard.return_cmdbuf(cmdbuf);
                 return Err(error);
             }
         };
@@ -2350,8 +2391,8 @@ impl File {
             cmdbuf.as_slice(),
             objects,
         );
-        guard.return_cmdbuf(cmdbuf);
         drop(guard);
+        drop(cmdbuf);
 
         if ret.is_ok() {
             if let Some((util_min, duration_ms)) = gpu

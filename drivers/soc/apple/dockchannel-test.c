@@ -67,6 +67,7 @@ struct dct_ctx {
 	unsigned int rx_refill_pos;
 	u32 rx_thresh[DCT_STEPS];
 	unsigned int rx_nthresh;
+	unsigned int rx_thresh_writes;
 
 	/* Accesses the FIFO would not allow (write without room, etc.). */
 	unsigned int violations;
@@ -173,6 +174,7 @@ static void dct_writel(u32 val, void __iomem *addr)
 			atomic_set(&ctx->fire_tx, 1);
 		}
 	} else if (p == ctx->cfg + CONFIG_RX_THRESH) {
+		ctx->rx_thresh_writes++;
 		if (ctx->rx_nthresh < DCT_STEPS)
 			ctx->rx_thresh[ctx->rx_nthresh++] = val;
 		if (ctx->rx_refill_pos < ctx->rx_nrefill) {
@@ -1258,6 +1260,80 @@ fail:
 	KUNIT_FAIL_AND_ABORT(test, "%s", fail_msg);
 }
 
+static void dct_rx_spurious_restore_window(struct kunit *test)
+{
+	struct dct_ctx *ctx = test->priv;
+	struct dockchannel_common dcc = {
+		.domain = ctx->domain,
+		.irq_base = (void __force __iomem *)ctx->irqregs,
+	};
+	struct device dev = {};
+	unsigned int i;
+
+	raw_spin_lock_init(&dcc.lock);
+	INIT_LIST_HEAD(&dcc.channels);
+	INIT_LIST_HEAD(&ctx->dc.node);
+	list_add_tail(&ctx->dc.node, &dcc.channels);
+	dev_set_drvdata(&dev, &dcc);
+	WRITE_ONCE(ctx->dc.rx_thresh, 4);
+
+	/* Normal boot: below-threshold RX IRQ is delivered immediately. */
+	ctx->rx_thresh_writes = 0;
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 0U);
+
+	/* Hibernation restore arms post-restore spurious suppression. */
+	KUNIT_EXPECT_EQ(test, dockchannel_restore_noirq(&dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+
+	/* Below-threshold IRQ after restore reprograms threshold and is suppressed. */
+	ctx->rx_thresh_writes = 0;
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	KUNIT_EXPECT_TRUE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+
+	/* Real RX delivery ends the post-restore suppression window. */
+	dct_set_reg(ctx, DATA_RX_COUNT, 4);
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+
+	/* Subsequent below-threshold IRQ later in the same boot must not be suppressed. */
+	ctx->rx_thresh_writes = 0;
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 0U);
+
+	/* Second hibernation restore re-arms suppression; explicit await clears it. */
+	KUNIT_EXPECT_EQ(test, dockchannel_restore_noirq(&dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, dct_callback, ctx, 4), 4);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+	ctx->rx_thresh_writes = 0;
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 0U);
+	KUNIT_EXPECT_EQ(test, dockchannel_await(&ctx->dc, NULL, NULL, 0), 0);
+
+	/* Exhausting the spurious budget delivers and closes the restore window. */
+	ctx->rx_count_reads = 0;
+	ctx->rx_thresh_writes = 0;
+	WRITE_ONCE(ctx->dc.rx_thresh, 4);
+	KUNIT_EXPECT_EQ(test, dockchannel_restore_noirq(&dev), 0);
+	dct_set_reg(ctx, DATA_RX_COUNT, 0);
+	for (i = 0; i < DOCKCHANNEL_RX_SPURIOUS_MAX; i++)
+		KUNIT_EXPECT_TRUE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dc.rx_restore_pending));
+
+	ctx->rx_thresh_writes = 0;
+	KUNIT_EXPECT_FALSE(test, dockchannel_rx_spurious(&ctx->dc));
+	KUNIT_EXPECT_EQ(test, ctx->rx_thresh_writes, 0U);
+
+	list_del_init(&ctx->dc.node);
+}
+
 static struct kunit_case dockchannel_test_cases[] = {
 	KUNIT_CASE(dct_send_whole_words),
 	KUNIT_CASE(dct_send_tail_bytes),
@@ -1294,6 +1370,7 @@ static struct kunit_case dockchannel_test_cases[] = {
 	KUNIT_CASE(dct_irqchip_mask_unmask),
 	KUNIT_CASE(dct_irqchip_ack),
 	KUNIT_CASE(dct_irqchip_concurrent_mask_unmask),
+	KUNIT_CASE(dct_rx_spurious_restore_window),
 	{}
 };
 

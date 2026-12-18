@@ -2,6 +2,106 @@
 /* Apple AVE command layouts, identified by firmware TEXT CRC. */
 #include "ave.h"
 
+#define AVE_9003_START_COMMON \
+	.header = AVE_SURFACE(0x48, 0x10), \
+	.secondary = AVE_SURFACE(0x58, 0x10), \
+	.ref_a = AVE_SURFACE(0x390, 0x20), \
+	.ref_b = AVE_SURFACE(0x3a0, 0x20), \
+	.ref_c = AVE_SURFACE(0x7d0, 0x20), \
+	.ref_c_alias = AVE_SURFACE(0x7e0, 0x20), \
+	.ref_d = AVE_SURFACE(0x1130, 0x10), \
+	.mb = AVE_SURFACE(0xc10, 0x10), \
+	.coded = AVE_SURFACE(0xd50, 0x10), \
+	.meta = AVE_SURFACE(0xf50, 0x10), \
+	.row_a = AVE_SURFACE(0x1350, 0x10), \
+	.row_b = AVE_SURFACE(0x1390, 0x10), \
+	.fixed = AVE_SURFACE(0x13d0, 0x10), \
+	.hevc_extra = AVE_SURFACE(0x2520, 0x10), \
+	.tiles = { AVE_SURFACE(0x1410, 0x10), \
+	AVE_SURFACE(0x1430, 0x10), \
+	AVE_SURFACE(0x1490, 0x10), \
+	AVE_SURFACE(0x14b0, 0x10), \
+	AVE_SURFACE(0x1510, 0x10), \
+	AVE_SURFACE(0x1530, 0x10), \
+	AVE_SURFACE(0x1590, 0x10), \
+	AVE_SURFACE(0x15b0, 0x10) }, \
+	.codec = 0xc0, \
+	.flag_8bit = 0x208, \
+	.const_214 = 0x214, \
+	.const_218 = 0x218, \
+	.fps = { .numerator = 0x220 }, \
+	.rc_mode = 0x234, \
+	.bitrate = 0x238, \
+	.init_qp = 0x240, \
+	.limits = 0x250, \
+	.limit_bytes = 0x258, \
+	.limit_secs = 0x260, \
+	.f64_288 = 0x288, \
+	.f64_290 = 0x290, \
+	.min_qp = 0x298, \
+	.max_qp = 0x29c, \
+	.gop_flags = 0x2a0, \
+	.p_frames = 0x2ac, \
+	.max_b = 0x2b0, \
+	.ref_depth = 0x2b4, \
+	.idr_interval = 0x2b8, \
+	.f64_2c0 = 0x2c0, \
+	.f64_2c8 = 0x2c8, \
+	.rc_flags = 0x300, \
+	.min_qp2 = 0x308, \
+	.max_qp2 = 0x30c, \
+	.rc_310 = 0x310, \
+	.size_class = 0x320, \
+	.coded_w = 0x368, \
+	.coded_h = 0x36c, \
+	.codec_flags = 0x370, \
+	.h264_380 = 0x380, \
+	.h264_384 = 0x384, \
+	.codec_2588 = 0x2588, \
+	.bit_depth = 0x2598, \
+	.coded_h2 = 0x25dc, \
+	.h264_profile = 0x291c, \
+	.h264_level = 0x2938, \
+	.h264_max_refs = 0x2d44, \
+	.h264_width_mbs = 0x2d4c, \
+	.h264_height_mbs = 0x2d50, \
+	.h264_crop = 0x2db4, \
+	.h264_crop_left = 0x2db8, \
+	.h264_crop_right = 0x2dbc, \
+	.h264_crop_top = 0x2dc0, \
+	.h264_crop_bottom = 0x2dc4, \
+	.h264_cabac = 0x2fd8, \
+	.h264_8x8 = 0x3023, \
+	.hevc_pad = 0x26e0, \
+	.hevc_rc_270c = 0x270c, \
+	.hevc_rc_9604 = 0x9604, \
+	.hevc_rc_9608 = 0x9608, \
+	.hevc_rc_960c = 0x960c, \
+	.hevc_profile_a = 0x2938, \
+	.hevc_compat_a = 0x293d, \
+	.hevc_8bit_a = 0x2962, \
+	.hevc_level_a = 0x296c, \
+	.hevc_profile_b = 0x5904, \
+	.hevc_compat_b = 0x5909, \
+	.hevc_8bit_b = 0x592e, \
+	.hevc_level_b = 0x5938, \
+	.hevc_width = 0x5ab4, \
+	.hevc_height = 0x5ab8, \
+	.hevc_width_ctb = 0x5abc, \
+	.hevc_height_ctb = 0x5ac0, \
+	.hevc_conf = 0x5ac4, \
+	.hevc_conf_left = 0x5ac8, \
+	.hevc_conf_right = 0x5acc, \
+	.hevc_conf_top = 0x5ad0, \
+	.hevc_conf_bottom = 0x5ad4, \
+	.hevc_depth_luma = 0x5ad8, \
+	.hevc_depth_chroma = 0x5adc, \
+	.hevc_refs = 0x259c, \
+	.hevc_reorder_copy = 0x2e54, \
+	.hevc_dpb_minus1 = 0x5b00, \
+	.hevc_reorder = 0x5b04, \
+	.hevc_reorder_on = 0x95fc,
+
 const struct ave_fw_layout ave_layout_9003_78_0 = {
 	.name = "9003.78.0 / 25G83",
 	.abi = &ave_abi_9003,
@@ -15,204 +115,10 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 	.mcc_dsid = 0x12,
 	.start = {
 		[0] = {
-			.header = AVE_SURFACE(0x48, 0x10),
-			.secondary = AVE_SURFACE(0x58, 0x10),
-			.ref_a = AVE_SURFACE(0x390, 0x20),
-			.ref_b = AVE_SURFACE(0x3a0, 0x20),
-			.ref_c = AVE_SURFACE(0x7d0, 0x20),
-			.ref_c_alias = AVE_SURFACE(0x7e0, 0x20),
-			.ref_d = AVE_SURFACE(0x1130, 0x10),
-			.mb = AVE_SURFACE(0xc10, 0x10),
-			.coded = AVE_SURFACE(0xd50, 0x10),
-			.meta = AVE_SURFACE(0xf50, 0x10),
-			.row_a = AVE_SURFACE(0x1350, 0x10),
-			.row_b = AVE_SURFACE(0x1390, 0x10),
-			.fixed = AVE_SURFACE(0x13d0, 0x10),
-			.hevc_extra = AVE_SURFACE(0x2520, 0x10),
-			.tiles = { AVE_SURFACE(0x1410, 0x10),
-				AVE_SURFACE(0x1430, 0x10),
-				AVE_SURFACE(0x1490, 0x10),
-				AVE_SURFACE(0x14b0, 0x10),
-				AVE_SURFACE(0x1510, 0x10),
-				AVE_SURFACE(0x1530, 0x10),
-				AVE_SURFACE(0x1590, 0x10),
-				AVE_SURFACE(0x15b0, 0x10) },
-			.codec = 0xc0,
-			.flag_8bit = 0x208,
-			.const_214 = 0x214,
-			.const_218 = 0x218,
-			.fps = { .numerator = 0x220 },
-			.rc_mode = 0x234,
-			.bitrate = 0x238,
-			.init_qp = 0x240,
-			.limits = 0x250,
-			.limit_bytes = 0x258,
-			.limit_secs = 0x260,
-			.f64_288 = 0x288,
-			.f64_290 = 0x290,
-			.min_qp = 0x298,
-			.max_qp = 0x29c,
-			.gop_flags = 0x2a0,
-			.p_frames = 0x2ac,
-			.max_b = 0x2b0,
-			.ref_depth = 0x2b4,
-			.idr_interval = 0x2b8,
-			.f64_2c0 = 0x2c0,
-			.f64_2c8 = 0x2c8,
-			.rc_flags = 0x300,
-			.min_qp2 = 0x308,
-			.max_qp2 = 0x30c,
-			.rc_310 = 0x310,
-			.size_class = 0x320,
-			.coded_w = 0x368,
-			.coded_h = 0x36c,
-			.codec_flags = 0x370,
-			.h264_380 = 0x380,
-			.h264_384 = 0x384,
-			.codec_2588 = 0x2588,
-			.bit_depth = 0x2598,
-			.coded_h2 = 0x25dc,
-			.h264_profile = 0x291c,
-			.h264_level = 0x2938,
-			.h264_max_refs = 0x2d44,
-			.h264_width_mbs = 0x2d4c,
-			.h264_height_mbs = 0x2d50,
-			.h264_crop = 0x2db4,
-			.h264_crop_left = 0x2db8,
-			.h264_crop_right = 0x2dbc,
-			.h264_crop_top = 0x2dc0,
-			.h264_crop_bottom = 0x2dc4,
-			.h264_cabac = 0x2fd8,
-			.h264_8x8 = 0x3023,
-			.hevc_pad = 0x26e0,
-			.hevc_rc_270c = 0x270c,
-			.hevc_rc_9604 = 0x9604,
-			.hevc_rc_9608 = 0x9608,
-			.hevc_rc_960c = 0x960c,
-			.hevc_profile_a = 0x2938,
-			.hevc_compat_a = 0x293d,
-			.hevc_8bit_a = 0x2962,
-			.hevc_level_a = 0x296c,
-			.hevc_profile_b = 0x5904,
-			.hevc_compat_b = 0x5909,
-			.hevc_8bit_b = 0x592e,
-			.hevc_level_b = 0x5938,
-			.hevc_width = 0x5ab4,
-			.hevc_height = 0x5ab8,
-			.hevc_width_ctb = 0x5abc,
-			.hevc_height_ctb = 0x5ac0,
-			.hevc_conf = 0x5ac4,
-			.hevc_conf_left = 0x5ac8,
-			.hevc_conf_right = 0x5acc,
-			.hevc_conf_top = 0x5ad0,
-			.hevc_conf_bottom = 0x5ad4,
-			.hevc_depth_luma = 0x5ad8,
-			.hevc_depth_chroma = 0x5adc,
-			.hevc_refs = 0x259c,
-			.hevc_reorder_copy = 0x2e54,
-			.hevc_dpb_minus1 = 0x5b00,
-			.hevc_reorder = 0x5b04,
-			.hevc_reorder_on = 0x95fc,
+			AVE_9003_START_COMMON
 		},
 		[1] = {
-			.header = AVE_SURFACE(0x48, 0x10),
-			.secondary = AVE_SURFACE(0x58, 0x10),
-			.ref_a = AVE_SURFACE(0x390, 0x20),
-			.ref_b = AVE_SURFACE(0x3a0, 0x20),
-			.ref_c = AVE_SURFACE(0x7d0, 0x20),
-			.ref_c_alias = AVE_SURFACE(0x7e0, 0x20),
-			.ref_d = AVE_SURFACE(0x1130, 0x10),
-			.mb = AVE_SURFACE(0xc10, 0x10),
-			.coded = AVE_SURFACE(0xd50, 0x10),
-			.meta = AVE_SURFACE(0xf50, 0x10),
-			.row_a = AVE_SURFACE(0x1350, 0x10),
-			.row_b = AVE_SURFACE(0x1390, 0x10),
-			.fixed = AVE_SURFACE(0x13d0, 0x10),
-			.hevc_extra = AVE_SURFACE(0x2520, 0x10),
-			.tiles = { AVE_SURFACE(0x1410, 0x10),
-				AVE_SURFACE(0x1430, 0x10),
-				AVE_SURFACE(0x1490, 0x10),
-				AVE_SURFACE(0x14b0, 0x10),
-				AVE_SURFACE(0x1510, 0x10),
-				AVE_SURFACE(0x1530, 0x10),
-				AVE_SURFACE(0x1590, 0x10),
-				AVE_SURFACE(0x15b0, 0x10) },
-			.codec = 0xc0,
-			.flag_8bit = 0x208,
-			.const_214 = 0x214,
-			.const_218 = 0x218,
-			.fps = { .numerator = 0x220 },
-			.rc_mode = 0x234,
-			.bitrate = 0x238,
-			.init_qp = 0x240,
-			.limits = 0x250,
-			.limit_bytes = 0x258,
-			.limit_secs = 0x260,
-			.f64_288 = 0x288,
-			.f64_290 = 0x290,
-			.min_qp = 0x298,
-			.max_qp = 0x29c,
-			.gop_flags = 0x2a0,
-			.p_frames = 0x2ac,
-			.max_b = 0x2b0,
-			.ref_depth = 0x2b4,
-			.idr_interval = 0x2b8,
-			.f64_2c0 = 0x2c0,
-			.f64_2c8 = 0x2c8,
-			.rc_flags = 0x300,
-			.min_qp2 = 0x308,
-			.max_qp2 = 0x30c,
-			.rc_310 = 0x310,
-			.size_class = 0x320,
-			.coded_w = 0x368,
-			.coded_h = 0x36c,
-			.codec_flags = 0x370,
-			.h264_380 = 0x380,
-			.h264_384 = 0x384,
-			.codec_2588 = 0x2588,
-			.bit_depth = 0x2598,
-			.coded_h2 = 0x25dc,
-			.h264_profile = 0x291c,
-			.h264_level = 0x2938,
-			.h264_max_refs = 0x2d44,
-			.h264_width_mbs = 0x2d4c,
-			.h264_height_mbs = 0x2d50,
-			.h264_crop = 0x2db4,
-			.h264_crop_left = 0x2db8,
-			.h264_crop_right = 0x2dbc,
-			.h264_crop_top = 0x2dc0,
-			.h264_crop_bottom = 0x2dc4,
-			.h264_cabac = 0x2fd8,
-			.h264_8x8 = 0x3023,
-			.hevc_pad = 0x26e0,
-			.hevc_rc_270c = 0x270c,
-			.hevc_rc_9604 = 0x9604,
-			.hevc_rc_9608 = 0x9608,
-			.hevc_rc_960c = 0x960c,
-			.hevc_profile_a = 0x2938,
-			.hevc_compat_a = 0x293d,
-			.hevc_8bit_a = 0x2962,
-			.hevc_level_a = 0x296c,
-			.hevc_profile_b = 0x5904,
-			.hevc_compat_b = 0x5909,
-			.hevc_8bit_b = 0x592e,
-			.hevc_level_b = 0x5938,
-			.hevc_width = 0x5ab4,
-			.hevc_height = 0x5ab8,
-			.hevc_width_ctb = 0x5abc,
-			.hevc_height_ctb = 0x5ac0,
-			.hevc_conf = 0x5ac4,
-			.hevc_conf_left = 0x5ac8,
-			.hevc_conf_right = 0x5acc,
-			.hevc_conf_top = 0x5ad0,
-			.hevc_conf_bottom = 0x5ad4,
-			.hevc_depth_luma = 0x5ad8,
-			.hevc_depth_chroma = 0x5adc,
-			.hevc_refs = 0x259c,
-			.hevc_reorder_copy = 0x2e54,
-			.hevc_dpb_minus1 = 0x5b00,
-			.hevc_reorder = 0x5b04,
-			.hevc_reorder_on = 0x95fc,
+			AVE_9003_START_COMMON
 			.hevc_vui = 0x74a0,
 		},
 	},
@@ -289,6 +195,74 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
  * per-frame rate-control and forced-keyframe Process offsets; each is 0
  * where a build's sessions have not been run with it.
  */
+#define AVE_26A428_START_COMMON(rate_copy) \
+	.header = AVE_SURFACE(0x48, 0x10), \
+	.secondary = AVE_SURFACE(0x58, 0x10), \
+	.ref_a = AVE_SURFACE(0x98, 0x40), \
+	.ref_b = AVE_SURFACE(0xa8, 0x40), \
+	.ref_c = AVE_SURFACE(0xfe8, 0x40), \
+	.ref_c_alias = AVE_SURFACE(0xff8, 0x40), \
+	.ref_d = AVE_SURFACE(0xdc0, 0x10), \
+	.ref_e = AVE_SURFACE(0xb8, 0x40), \
+	.ref_f = AVE_SURFACE(0xc8, 0x40), \
+	.mb = AVE_SURFACE(0x1870, 0x10), \
+	.coded = AVE_SURFACE(0x920, 0x10), \
+	.meta = AVE_SURFACE(0xb08, 0x10), \
+	.row_a = AVE_SURFACE(0x19c0, 0x10), \
+	.row_b = AVE_SURFACE(0x1a08, 0x10), \
+	.fixed = AVE_SURFACE(0x1a50, 0x10), \
+	.hevc_extra = AVE_SURFACE(0x70, 0x10), \
+	.lrs_neighbor_mv = AVE_SURFACE(0x29d8, 0x10), \
+	.tiles = { AVE_SURFACE(0x1bb8, 0x10), \
+	AVE_SURFACE(0x1bd8, 0x10), \
+	AVE_SURFACE(0x1db8, 0x10), \
+	AVE_SURFACE(0x1dd8, 0x10), \
+	AVE_SURFACE(0x1bf8, 0x10), \
+	AVE_SURFACE(0x1c18, 0x10), \
+	AVE_SURFACE(0x1df8, 0x10), \
+	AVE_SURFACE(0x1e18, 0x10) }, \
+	.refs_count = 0x94, \
+	.work_count = 0xdbc, \
+	.lfs_count = 0xfe4, \
+	.slots_count = 0x918, \
+	.meta_count = 0xb00, \
+	.mb_count = 0x1868, \
+	.row_a_count = 0x19b8, \
+	.row_b_count = 0x1a00, \
+	.fixed_count = 0x1a48, \
+	.tiles_count = 0x1bb4, \
+	.codec = 0x3248, \
+	.flag_8bit = 0x35e8, \
+	.const_214 = 0x35f4, \
+	.const_218 = 0x35f8, \
+	.fps = { .numerator = 0x3600 }, \
+	.fps_int_copy = rate_copy, \
+	.rc_mode = 0x3614, \
+	.bitrate = 0x3618, \
+	.init_qp = 0x3620, \
+	.limits = 0x3630, \
+	.limit_bytes = 0x3638, \
+	.limit_secs = 0x3640, \
+	.f64_288 = 0x3668, \
+	.f64_290 = 0x3670, \
+	.min_qp = 0x3678, \
+	.max_qp = 0x367c, \
+	.gop_flags = 0x36d0, \
+	.p_frames = 0x36dc, \
+	.max_b = 0x36e0, \
+	.ref_depth = 0x36e4, \
+	.idr_interval = 0x36e8, \
+	.f64_2c0 = 0x36f0, \
+	.f64_2c8 = 0x36f8, \
+	.rc_flags = 0x3734, \
+	.min_qp2 = 0x3740, \
+	.max_qp2 = 0x3744, \
+	.rc_310 = 0x3748, \
+	.size_class = 0x3760, \
+	.coded_w = 0x322c, \
+	.coded_h = 0x3230, \
+	.coded_h2 = 0x32a0,
+
 #define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc) \
 	.abi = &ave_abi_9003, \
 	.kind = AVE_LAYOUT_26A428, \
@@ -302,72 +276,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 	.counted = true, \
 	.start = { \
 		[0] = { \
-			.header = AVE_SURFACE(0x48, 0x10), \
-			.secondary = AVE_SURFACE(0x58, 0x10), \
-			.ref_a = AVE_SURFACE(0x98, 0x40), \
-			.ref_b = AVE_SURFACE(0xa8, 0x40), \
-			.ref_c = AVE_SURFACE(0xfe8, 0x40), \
-			.ref_c_alias = AVE_SURFACE(0xff8, 0x40), \
-			.ref_d = AVE_SURFACE(0xdc0, 0x10), \
-			.ref_e = AVE_SURFACE(0xb8, 0x40), \
-			.ref_f = AVE_SURFACE(0xc8, 0x40), \
-			.mb = AVE_SURFACE(0x1870, 0x10), \
-			.coded = AVE_SURFACE(0x920, 0x10), \
-			.meta = AVE_SURFACE(0xb08, 0x10), \
-			.row_a = AVE_SURFACE(0x19c0, 0x10), \
-			.row_b = AVE_SURFACE(0x1a08, 0x10), \
-			.fixed = AVE_SURFACE(0x1a50, 0x10), \
-			.hevc_extra = AVE_SURFACE(0x70, 0x10), \
-			.lrs_neighbor_mv = AVE_SURFACE(0x29d8, 0x10), \
-			.tiles = { AVE_SURFACE(0x1bb8, 0x10), \
-				AVE_SURFACE(0x1bd8, 0x10), \
-				AVE_SURFACE(0x1db8, 0x10), \
-				AVE_SURFACE(0x1dd8, 0x10), \
-				AVE_SURFACE(0x1bf8, 0x10), \
-				AVE_SURFACE(0x1c18, 0x10), \
-				AVE_SURFACE(0x1df8, 0x10), \
-				AVE_SURFACE(0x1e18, 0x10) }, \
-			.refs_count = 0x94, \
-			.work_count = 0xdbc, \
-			.lfs_count = 0xfe4, \
-			.slots_count = 0x918, \
-			.meta_count = 0xb00, \
-			.mb_count = 0x1868, \
-			.row_a_count = 0x19b8, \
-			.row_b_count = 0x1a00, \
-			.fixed_count = 0x1a48, \
-			.tiles_count = 0x1bb4, \
-			.codec = 0x3248, \
-			.flag_8bit = 0x35e8, \
-			.const_214 = 0x35f4, \
-			.const_218 = 0x35f8, \
-			.fps = { .numerator = 0x3600 }, \
-			.fps_int_copy = rate_copy, \
-			.rc_mode = 0x3614, \
-			.bitrate = 0x3618, \
-			.init_qp = 0x3620, \
-			.limits = 0x3630, \
-			.limit_bytes = 0x3638, \
-			.limit_secs = 0x3640, \
-			.f64_288 = 0x3668, \
-			.f64_290 = 0x3670, \
-			.min_qp = 0x3678, \
-			.max_qp = 0x367c, \
-			.gop_flags = 0x36d0, \
-			.p_frames = 0x36dc, \
-			.max_b = 0x36e0, \
-			.ref_depth = 0x36e4, \
-			.idr_interval = 0x36e8, \
-			.f64_2c0 = 0x36f0, \
-			.f64_2c8 = 0x36f8, \
-			.rc_flags = 0x3734, \
-			.min_qp2 = 0x3740, \
-			.max_qp2 = 0x3744, \
-			.rc_310 = 0x3748, \
-			.size_class = 0x3760, \
-			.coded_w = 0x322c, \
-			.coded_h = 0x3230, \
-			.coded_h2 = 0x32a0, \
+			AVE_26A428_START_COMMON(rate_copy) \
 			.bit_depth = 0x383c, \
 			.h264_profile = 0x37b0, \
 			.h264_level = 0x37b8, \
@@ -392,72 +301,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.transform_copy = 0x3b0d, \
 		}, \
 		[1] = { \
-			.header = AVE_SURFACE(0x48, 0x10), \
-			.secondary = AVE_SURFACE(0x58, 0x10), \
-			.ref_a = AVE_SURFACE(0x98, 0x40), \
-			.ref_b = AVE_SURFACE(0xa8, 0x40), \
-			.ref_c = AVE_SURFACE(0xfe8, 0x40), \
-			.ref_c_alias = AVE_SURFACE(0xff8, 0x40), \
-			.ref_d = AVE_SURFACE(0xdc0, 0x10), \
-			.ref_e = AVE_SURFACE(0xb8, 0x40), \
-			.ref_f = AVE_SURFACE(0xc8, 0x40), \
-			.mb = AVE_SURFACE(0x1870, 0x10), \
-			.coded = AVE_SURFACE(0x920, 0x10), \
-			.meta = AVE_SURFACE(0xb08, 0x10), \
-			.row_a = AVE_SURFACE(0x19c0, 0x10), \
-			.row_b = AVE_SURFACE(0x1a08, 0x10), \
-			.fixed = AVE_SURFACE(0x1a50, 0x10), \
-			.hevc_extra = AVE_SURFACE(0x70, 0x10), \
-			.lrs_neighbor_mv = AVE_SURFACE(0x29d8, 0x10), \
-			.tiles = { AVE_SURFACE(0x1bb8, 0x10), \
-				AVE_SURFACE(0x1bd8, 0x10), \
-				AVE_SURFACE(0x1db8, 0x10), \
-				AVE_SURFACE(0x1dd8, 0x10), \
-				AVE_SURFACE(0x1bf8, 0x10), \
-				AVE_SURFACE(0x1c18, 0x10), \
-				AVE_SURFACE(0x1df8, 0x10), \
-				AVE_SURFACE(0x1e18, 0x10) }, \
-			.refs_count = 0x94, \
-			.work_count = 0xdbc, \
-			.lfs_count = 0xfe4, \
-			.slots_count = 0x918, \
-			.meta_count = 0xb00, \
-			.mb_count = 0x1868, \
-			.row_a_count = 0x19b8, \
-			.row_b_count = 0x1a00, \
-			.fixed_count = 0x1a48, \
-			.tiles_count = 0x1bb4, \
-			.codec = 0x3248, \
-			.flag_8bit = 0x35e8, \
-			.const_214 = 0x35f4, \
-			.const_218 = 0x35f8, \
-			.fps = { .numerator = 0x3600 }, \
-			.fps_int_copy = rate_copy, \
-			.rc_mode = 0x3614, \
-			.bitrate = 0x3618, \
-			.init_qp = 0x3620, \
-			.limits = 0x3630, \
-			.limit_bytes = 0x3638, \
-			.limit_secs = 0x3640, \
-			.f64_288 = 0x3668, \
-			.f64_290 = 0x3670, \
-			.min_qp = 0x3678, \
-			.max_qp = 0x367c, \
-			.gop_flags = 0x36d0, \
-			.p_frames = 0x36dc, \
-			.max_b = 0x36e0, \
-			.ref_depth = 0x36e4, \
-			.idr_interval = 0x36e8, \
-			.f64_2c0 = 0x36f0, \
-			.f64_2c8 = 0x36f8, \
-			.rc_flags = 0x3734, \
-			.min_qp2 = 0x3740, \
-			.max_qp2 = 0x3744, \
-			.rc_310 = 0x3748, \
-			.size_class = 0x3760, \
-			.coded_w = 0x322c, \
-			.coded_h = 0x3230, \
-			.coded_h2 = 0x32a0, \
+			AVE_26A428_START_COMMON(rate_copy) \
 			.bit_depth = 0x37c0, \
 			.hevc_pad = 0x37ec, \
 			.hevc_refs = 0x37c4, \

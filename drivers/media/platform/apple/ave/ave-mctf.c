@@ -259,7 +259,7 @@ static const struct ave_mctf_word ave_mctf_process_25g83[] = {
 	{ 0xadf4, 0x7800 },
 };
 
-#define AVE_MCTF_25G83(crc, ok)						\
+#define AVE_MCTF_25G83(crc, sid, ok)					\
 	{								\
 		.text_crc = (crc),					\
 		.start_bytes = 0x13f28, .process_bytes = 0xb1c0,	\
@@ -285,7 +285,7 @@ static const struct ave_mctf_word ave_mctf_process_25g83[] = {
 		.next_value = 4,					\
 		.slot = 0xac84, .frame = 0xacf8, .level = 0xad68,	\
 		.strength = 0x26f8,					\
-		.stream = 12,						\
+		.stream = (sid),					\
 		.qualified = (ok),					\
 	}
 
@@ -320,14 +320,22 @@ static const struct ave_mctf_word ave_mctf_process_25g83[] = {
 
 static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	/* MacBook Neo (T8140), encoder firmware 9003.78.0: captured at 1080p */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_9003_78_0, true),
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_9003_78_0, 12, true),
 	/*
 	 * M4 Pro (T6040): the same encoder firmware version built for its
 	 * chip, whose H.264 and HEVC sessions use the Neo's command layout
 	 */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, true),
-	/* M4 Max (J575c): same build, no capture yet */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, false),
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, 12, true),
+	/*
+	 * M4 Max (T6041): the same 25G83 build as the M4 Pro, built for its
+	 * chip; captured at 1080p on both encoders of a J614c.
+	 */
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, 12, true),
+	/*
+	 * M4 (T8132), 25G83 (9003.78.0): DART stream 15, same 25G83 command
+	 * layout as Neo and T6040.
+	 */
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T8132_25G83, 15, true),
 	/* M4 (T8132), macOS 27.2 (26B123): captured at 1080p */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8132_26B123, 15, true),
 	/*

@@ -364,7 +364,7 @@ impl G18Stats {
         self.inner.lock().read_qualified(frequencies)
     }
 
-    fn suspend(&self, suspended: bool) {
+    pub(crate) fn suspend(&self, suspended: bool) {
         let mut inner = self.inner.lock();
         inner.suspended = suspended;
         inner.invalidate();

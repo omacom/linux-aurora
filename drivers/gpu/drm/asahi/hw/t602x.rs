@@ -147,8 +147,16 @@ pub(crate) const HWCONFIG_T6022: super::HwConfig = HwConfig {
     sram_base: Some(0x404d60000),
     sram_size: Some(0x20000),
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    v27_2: None,
+    v27_2: Some(HwConfigV27_2 {
+        registers: REGISTERS_V27_2_T6022,
+        writable: WRITABLE_V27_2_T6022,
+        active_mccs: Some(ACTIVE_MCCS_V27_2_T6022),
+    }),
 };
+
+/// Memory cache controllers (MCCs) on T6022 (8 per die).
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const MCC_COUNT_T6022: usize = 16;
 
 pub(crate) const HWCONFIG_T6021: super::HwConfig = HwConfig {
     chip_id: 0x6021,
@@ -214,6 +222,25 @@ const fn reg(
         size,
         relative,
         install,
+        die_stride: 0,
+    }
+}
+
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const fn reg_dual(
+    slot: usize,
+    base: RegisterBaseV27_2,
+    size: u32,
+    relative: u64,
+    install: Option<u64>,
+) -> RegisterV27_2 {
+    RegisterV27_2 {
+        slot,
+        base,
+        size,
+        relative,
+        install,
+        die_stride: DIE_STRIDE_V27_2,
     }
 }
 
@@ -284,6 +311,42 @@ const REGISTERS_V27_2_T6021: &[RegisterV27_2] = {
     ]
 };
 
+/// The firmware 27.2 register table for T6022 (G14D, M2 Ultra): T6021's windows with
+/// dual-die contiguous mappings for the analog temperature controller (slot 1: `0x28e478000`
+/// and `0x228e478000`) and the AFR clock generator (slot 18: `SGX + 0xeac000` on die 0 and
+/// die 1), plus the die-1 ANE doorbell (slot 13, unmapped).
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const REGISTERS_V27_2_T6022: &[RegisterV27_2] = {
+    use RegisterBaseV27_2::{Physical, Sgx};
+    &[
+        reg(0, Physical(0x28e106000), 0x4000, 0, Some(0)), // AIC software interrupt
+        reg_dual(1, Physical(0x28e478000), 0x4000, 0, Some(0)), // Analog temperature controller (die 0 + die 1)
+        reg(3, Physical(0x2001c4000), 0x18000, 0, None),   // Memory cache (bank 0)
+        reg(4, Physical(0x28e118000), 0x4000, 0, Some(0)), // AIC banked registers
+        reg(9, Physical(0x28e3d0000), 0x4000, 0, Some(0x10_0000)), // Push telemetry
+        reg(10, Physical(0x28e3c0000), 0x4000, 0, Some(0)), // Push telemetry readback
+        reg(11, Physical(0x28e3d8000), 0x4000, 0, Some(0)), // Push telemetry configuration
+        reg(12, Physical(0x28545c000), 0x4000, 0, None),   // ANE0 doorbell
+        reg(13, Physical(0x228545c000), 0x4000, 0, None),  // ANE1 doorbell
+        reg(17, Sgx(0), 0x20000, 0, Some(0)),              // GPU core
+        reg_dual(18, Sgx(0xeac000), 0x4000, 0, Some(0)),   // AFR clock generator (die 0 + die 1)
+        reg(31, Sgx(0xd04000), 0x8000, 0xd04000, Some(0)), // Fender configuration
+        reg(33, Sgx(0xd50000), 0x4000, 0xd50000, Some(0)), // CRE
+        reg(34, Sgx(0xd10000), 0x4000, 0xd10000, Some(0)), // CPMS
+        reg(36, Sgx(0xd40000), 0x4000, 0xd40000, Some(0)),
+        reg(37, Sgx(0xd60000), 0x20000, 0xd60000, Some(0)), // Fender SRAM
+        reg(38, Sgx(0xd44000), 0x4000, 0xd44000, Some(0)),
+        reg(39, Sgx(0xd4c000), 0x200, 0xd4c000, Some(0)),
+        reg(40, Sgx(0xe40000), 0x4000, 0xe40000, Some(0)),
+        reg(42, Sgx(0xe00000), 0x4000, 0xe00000, Some(0)),
+        reg(44, Sgx(0xe08000), 0x8000, 0, Some(0)), // Metrology sensors
+    ]
+};
+
+/// The memory caches the T6022 GPU uses, one bit per MCC (8 per die, 0xffff).
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const ACTIVE_MCCS_V27_2_T6022: u64 = (1 << MCC_COUNT_T6022) - 1;
+
 /// The memory caches the T6021 GPU uses, one bit per MCC: every MCC (0xff), as T6020's mask
 /// is every one of its 4.
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
@@ -313,3 +376,7 @@ const WRITABLE_V27_2_T6020: u64 = {
     }
     mask
 };
+
+/// T6022 adds slot 13 (ANE1 doorbell) as read-write.
+#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+const WRITABLE_V27_2_T6022: u64 = WRITABLE_V27_2_T6020 | (1 << 13);

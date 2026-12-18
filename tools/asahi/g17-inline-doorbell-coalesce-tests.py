@@ -141,22 +141,23 @@ def build_harness(mutation=None):
         assert needle in notify_deferred_fn
         notify_deferred_fn = notify_deferred_fn.replace(needle, '|| false', 1)
     elif mutation == 'clear-mismatched-pending':
-        needle = '        if !matched && self.is_pending() {\n            self.flush_with(flush_pending)?;\n        }'
+        needle = '        if !matched && self.is_pending_for(engine) {\n            self.flush_engine(engine, flush_pending)?;\n        }'
         assert needle in inline_impl
         inline_impl = inline_impl.replace(
             needle,
-            '        if !matched && self.is_pending() {\n            self.pending = None;\n        }',
+            '        if !matched && self.is_pending_for(engine) {\n            self.pending[engine.index()] = None;\n            self.remove_order(engine);\n        }',
             1,
         )
     elif mutation == 'ring-new-before-flush-mismatch':
         needle = (
             '        let matched = self.matches(engine, message, generation);\n'
-            '        if !matched && self.is_pending() {\n'
-            '            self.flush_with(flush_pending)?;\n'
+            '        if !matched && self.is_pending_for(engine) {\n'
+            '            self.flush_engine(engine, flush_pending)?;\n'
             '        }\n'
             '        let result = ring_new();\n'
             '        if result.is_ok() && matched {\n'
-            '            self.pending = None;\n'
+            '            self.pending[engine.index()] = None;\n'
+            '            self.remove_order(engine);\n'
             '        }\n'
             '        result'
         )
@@ -167,9 +168,10 @@ def build_harness(mutation=None):
             '        let result = ring_new();\n'
             '        if result.is_ok() {\n'
             '            if matched {\n'
-            '                self.pending = None;\n'
-            '            } else if self.is_pending() {\n'
-            '                self.flush_with(flush_pending)?;\n'
+            '                self.pending[engine.index()] = None;\n'
+            '                self.remove_order(engine);\n'
+            '            } else if self.is_pending_for(engine) {\n'
+            '                self.flush_engine(engine, flush_pending)?;\n'
             '            }\n'
             '        }\n'
             '        result',
@@ -178,12 +180,13 @@ def build_harness(mutation=None):
     elif mutation == 'drop-lease-before-matching-ring':
         needle = (
             '        let matched = self.matches(engine, message, generation);\n'
-            '        if !matched && self.is_pending() {\n'
-            '            self.flush_with(flush_pending)?;\n'
+            '        if !matched && self.is_pending_for(engine) {\n'
+            '            self.flush_engine(engine, flush_pending)?;\n'
             '        }\n'
             '        let result = ring_new();\n'
             '        if result.is_ok() && matched {\n'
-            '            self.pending = None;\n'
+            '            self.pending[engine.index()] = None;\n'
+            '            self.remove_order(engine);\n'
             '        }'
         )
         assert needle in inline_impl
@@ -191,19 +194,20 @@ def build_harness(mutation=None):
             needle,
             '        let matched = self.matches(engine, message, generation);\n'
             '        if matched {\n'
-            '            self.pending = None;\n'
-            '        } else if self.is_pending() {\n'
-            '            self.flush_with(flush_pending)?;\n'
+            '            self.pending[engine.index()] = None;\n'
+            '            self.remove_order(engine);\n'
+            '        } else if self.is_pending_for(engine) {\n'
+            '            self.flush_engine(engine, flush_pending)?;\n'
             '        }\n'
             '        let result = ring_new();',
             1,
         )
     elif mutation == 'defer-first-command':
-        needle = 'engine.is_some() && active_inline_engine == engine && next_same_engine'
+        needle = 'engine.is_some_and(|engine| started[engine.index()] && has_later_same_engine)'
         assert needle in guard_impl
         guard_impl = guard_impl.replace(
             needle,
-            'engine.is_some() && next_same_engine',
+            'engine.is_some() && has_later_same_engine',
             1,
         )
 
@@ -235,17 +239,17 @@ def build_harness(mutation=None):
     queue_submit_ok = ordered_ok(
         submit_fn,
         'let mut doorbells = job::InlineDoorbellGuard::new(&*backend);',
-        'if active_inline_engine.is_some() && active_inline_engine != engine {',
-        'doorbells.flush()?;',
-        'active_inline_engine = None;',
+        'let mut remaining = [0usize; 2];',
+        'let mut started = [false; 2];',
         'let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(',
-        'active_inline_engine,',
+        'started,',
         'engine,',
-        'next_same_engine,',
+        'has_later_same_engine,',
         '&mut doorbells,',
         'defer_doorbell,',
-        'if !next_same_engine || !inline_published {',
+        'if !inline_published {',
         'doorbells.flush()?;',
+        'started = [false; 2];',
         'doorbells.flush()?;',
     )
     compute_direct_ring_ok = ordered_ok(
@@ -343,6 +347,14 @@ const ETIMEDOUT: Error = -110;
 enum Engine {{
     Render,
     Compute,
+}}
+impl Engine {{
+    fn index(self) -> usize {{
+        match self {{
+            Self::Render => 0,
+            Self::Compute => 1,
+        }}
+    }}
 }}
 
 struct Gate {{
@@ -530,6 +542,7 @@ fn main() {{
 
     // Run the production KUnit suite directly on the host as well.
     inline_doorbell_tests::first_and_last_policy_and_engine_switch();
+    inline_doorbell_tests::interleaved_engines_coalesce_independently_and_flush_in_order();
     inline_doorbell_tests::mismatch_rings_older_deferred_before_newer_doorbell();
     inline_doorbell_tests::generation_change_recovery_and_crash_suppress_notify_and_release_lease();
     inline_doorbell_tests::guard_drop_flushes_once_and_surfaces_notify_error();
@@ -632,6 +645,31 @@ fn main() {{
         assert_eq!(guard.flush(), Ok(()));
     }}
     assert!(rt.shared.lost.get());
+    assert_eq!(rt.held_leases(), 0);
+
+    // 7. Simultaneous pending Render + Compute doorbells flush in FIFO order and
+    //    release BOTH leases even when the first notify fails.
+    let rt = RuntimeBackend::new();
+    {{
+        let mut guard = InlineDoorbellGuard::new(&rt);
+        rt.direct_publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+        rt.direct_publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+        assert_eq!(rt.held_leases(), 2);
+        assert_eq!(rt.rings(), Vec::<u64>::new());
+        guard.flush().unwrap();
+    }}
+    assert_eq!(rt.rings(), vec![0x100, 0x102]);
+    assert_eq!(rt.held_leases(), 0);
+
+    let rt = RuntimeBackend::new();
+    {{
+        let mut guard = InlineDoorbellGuard::new(&rt);
+        rt.direct_publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+        rt.direct_publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+        assert_eq!(rt.held_leases(), 2);
+        rt.shared.port.as_ref().unwrap().fail_notify.set(true);
+        assert_eq!(guard.flush(), Err(EIO));
+    }}
     assert_eq!(rt.held_leases(), 0);
 }}
 '''

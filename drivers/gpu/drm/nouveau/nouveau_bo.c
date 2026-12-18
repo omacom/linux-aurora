@@ -28,6 +28,7 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <drm/drm_drv.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "nouveau_drv.h"
@@ -145,7 +146,7 @@ nouveau_bo_del_ttm(struct ttm_buffer_object *bo)
 	nv10_bo_put_tile_region(dev, nvbo->tile, NULL);
 
 	if (drm_gem_is_imported(&bo->base))
-		drm_prime_gem_destroy(&bo->base, bo->sg);
+		nouveau_prime_destroy(nvbo);
 
 	/*
 	 * If nouveau_bo_new() allocated this buffer, the GEM object was never
@@ -694,19 +695,19 @@ void
 nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 {
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct ttm_tt *ttm_dma = (struct ttm_tt *)nvbo->bo.ttm;
-	int i, j;
+	struct ttm_tt *ttm_dma;
+	int i, j, idx;
 
-	if (!ttm_dma || !ttm_dma->dma_address)
+	if (nvbo->force_coherent || !drm_dev_enter(drm->dev, &idx))
 		return;
+
+	ttm_dma = nvbo->bo.ttm;
+	if (!ttm_dma || !ttm_dma->dma_address)
+		goto out;
 	if (!ttm_dma->pages) {
 		NV_DEBUG(drm, "ttm_dma 0x%p: pages NULL\n", ttm_dma);
-		return;
+		goto out;
 	}
-
-	/* Don't waste time looping if the object is coherent */
-	if (nvbo->force_coherent)
-		return;
 
 	i = 0;
 	while (i < ttm_dma->num_pages) {
@@ -724,25 +725,27 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
 					   num_pages * PAGE_SIZE, DMA_TO_DEVICE);
 		i += num_pages;
 	}
+out:
+	drm_dev_exit(idx);
 }
 
 void
 nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 {
 	struct nouveau_drm *drm = nouveau_bdev(nvbo->bo.bdev);
-	struct ttm_tt *ttm_dma = (struct ttm_tt *)nvbo->bo.ttm;
-	int i, j;
+	struct ttm_tt *ttm_dma;
+	int i, j, idx;
 
-	if (!ttm_dma || !ttm_dma->dma_address)
+	if (nvbo->force_coherent || !drm_dev_enter(drm->dev, &idx))
 		return;
+
+	ttm_dma = nvbo->bo.ttm;
+	if (!ttm_dma || !ttm_dma->dma_address)
+		goto out;
 	if (!ttm_dma->pages) {
 		NV_DEBUG(drm, "ttm_dma 0x%p: pages NULL\n", ttm_dma);
-		return;
+		goto out;
 	}
-
-	/* Don't waste time looping if the object is coherent */
-	if (nvbo->force_coherent)
-		return;
 
 	i = 0;
 	while (i < ttm_dma->num_pages) {
@@ -760,6 +763,8 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
 					num_pages * PAGE_SIZE, DMA_FROM_DEVICE);
 		i += num_pages;
 	}
+out:
+	drm_dev_exit(idx);
 }
 
 void nouveau_bo_add_io_reserve_lru(struct ttm_buffer_object *bo)
@@ -1379,7 +1384,8 @@ nouveau_ttm_io_mem_free(struct ttm_device *bdev, struct ttm_resource *reg)
 	struct nouveau_drm *drm = nouveau_bdev(bdev);
 
 	mutex_lock(&drm->ttm.io_reserve_mutex);
-	nouveau_ttm_io_mem_free_locked(drm, reg);
+	if (!drm->ttm.detached && !nvkm_device_is_gone(drm->nvkm))
+		nouveau_ttm_io_mem_free_locked(drm, reg);
 	mutex_unlock(&drm->ttm.io_reserve_mutex);
 }
 
@@ -1454,7 +1460,9 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 	if (ttm_tt_is_populated(ttm))
 		return 0;
 
-	if (slave && ttm->sg) {
+	if (slave) {
+		if (!ttm->sg)
+			return -ENODEV;
 		drm_prime_sg_to_dma_addr_array(ttm->sg, ttm_dma->dma_address,
 					       ttm->num_pages);
 		return 0;
@@ -1462,7 +1470,9 @@ nouveau_ttm_tt_populate(struct ttm_device *bdev,
 
 	drm = nouveau_bdev(bdev);
 
-	return ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	if (drm->agp.bridge)
+		return ttm_pool_alloc(&drm->ttm.bdev.pool, ttm, ctx);
+	return nouveau_sgdma_populate(drm, ttm, ctx);
 }
 
 static void
@@ -1479,7 +1489,10 @@ nouveau_ttm_tt_unpopulate(struct ttm_device *bdev,
 
 	drm = nouveau_bdev(bdev);
 
-	return ttm_pool_free(&drm->ttm.bdev.pool, ttm);
+	if (drm->agp.bridge)
+		ttm_pool_free(&drm->ttm.bdev.pool, ttm);
+	else
+		nouveau_sgdma_unpopulate(drm, ttm);
 }
 
 static void
@@ -1511,7 +1524,29 @@ nouveau_bo_fence(struct nouveau_bo *nvbo, struct nouveau_fence *fence, bool excl
 static void
 nouveau_bo_delete_mem_notify(struct ttm_buffer_object *bo)
 {
-	nouveau_bo_move_ntfy(bo, NULL);
+	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+	struct nouveau_vma *vma, *next;
+	int idx;
+
+	if (drm_dev_enter(drm->dev, &idx)) {
+		if (!nvkm_device_is_gone(drm->nvkm)) {
+			nouveau_bo_move_ntfy(bo, NULL);
+			drm_dev_exit(idx);
+			return;
+		}
+		drm_dev_exit(idx);
+	}
+
+	if (bo->destroy == nouveau_bo_del_ttm) {
+		/* Legacy handles can outlive their client's VMM. Only our
+		 * software bookkeeping and fence references remain here.
+		 */
+		list_for_each_entry_safe(vma, next, &nouveau_bo(bo)->vma_list, head) {
+			list_del(&vma->head);
+			nouveau_fence_unref(&vma->fence);
+			kfree(vma);
+		}
+	}
 }
 
 struct ttm_device_funcs nouveau_bo_driver = {
