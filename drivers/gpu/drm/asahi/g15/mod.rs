@@ -15,7 +15,7 @@
 //! # Plugging into the shared driver
 //!
 //! - [`Driver`] is a separate platform driver with a module alias. Its probe must wait for
-//!   the native display (T6030 and T6031) and the PMP supplier (T6030) before booting
+//!   the native display (T6030, T6031 and T6034) and the PMP supplier (T6030) before booting
 //!   firmware. It calls [`crate::driver::AsahiPlatformDriver::probe_g15`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
@@ -140,7 +140,7 @@ impl Config {
 }
 
 /// OF match table of the G15 platform driver.
-const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 2> =
+const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
     kernel::device_id::IdArray::new([
         (
             of::DeviceId::new(c_str!("apple,agx-t6030")),
@@ -149,6 +149,10 @@ const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 2> =
         (
             of::DeviceId::new(c_str!("apple,agx-t6031")),
             &&hw::t6031::CONFIG,
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,agx-t6034")),
+            &&hw::t6034::CONFIG,
         ),
     ]);
 
@@ -160,6 +164,7 @@ kernel::of_device_table!(
     [
         of::DeviceId::new(c_str!("apple,agx-t6030")),
         of::DeviceId::new(c_str!("apple,agx-t6031")),
+        of::DeviceId::new(c_str!("apple,agx-t6034")),
     ]
 );
 
