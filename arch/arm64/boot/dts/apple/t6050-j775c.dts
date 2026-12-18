@@ -827,6 +827,8 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,soc-die-passive-millicelsius = <100000>;
+				apple,soc-die-hot-millicelsius = <110000>;
 				apple,thermal-pressure-key = "mTPL";
 
 				power-PD0R {
@@ -4625,6 +4627,7 @@
 
 		sep: sep@502600000 {
 			compatible = "apple,t6050-sep", "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x05 0x2600000 0x00 0x88000 0x05 0x2050000 0x00 0x4000>;
 			mboxes = <&{/soc/mailbox@502608000}>;
 			mbox-names = "mbox";

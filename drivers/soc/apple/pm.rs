@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use kernel::error::to_result;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 use kernel::types::ForeignOwnable;
 
@@ -26,6 +27,21 @@ use crate::SepData;
 /// global, as in `trusted.rs`. Holds the [`ForeignOwnable::into_foreign`]
 /// pointer while registered; `null` otherwise.
 static SEP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+// The restored device tree still describes the enclave from the saved
+// image. Invalidate it before rebind, including for deferred probe retries.
+// An aborted hibernation or an in-place test_resume keeps the same enclave.
+static HANDOFF_INVALIDATED_BY_HIBERNATION: Atomic<bool> = Atomic::new(false);
+
+fn note_hibernation_phase(invalidated: &Atomic<bool>, phase: c_int) {
+    if phase == 2 {
+        invalidated.store(true, Release);
+    }
+}
+
+pub(crate) fn handoff_invalidated() -> bool {
+    HANDOFF_INVALIDATED_BY_HIBERNATION.load(Acquire)
+}
 
 extern "C" {
     fn sep_pm_register(
@@ -293,6 +309,7 @@ unsafe extern "C" fn pm_shutdown() {
 /// `phase`: 0 entering hibernation, 1 leaving it, 2 leaving it on a resume
 /// from a saved image (the enclave was re-booted by the boot loader).
 unsafe extern "C" fn pm_hibernation(phase: c_int) {
+    note_hibernation_phase(&HANDOFF_INVALIDATED_BY_HIBERNATION, phase);
     let ptr = SEP.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -420,6 +437,19 @@ mod tests {
         }
         fn release_entropy(&self) {
             self.call(RELEASE_ENTROPY);
+        }
+    }
+
+    #[test]
+    fn only_cold_restore_invalidates_handoff_and_it_stays_invalid() {
+        let invalidated = Atomic::new(false);
+        for phase in [0, 1, 0] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(!invalidated.load(Acquire));
+        }
+        for phase in [2, 0, 1, 2] {
+            note_hibernation_phase(&invalidated, phase);
+            assert!(invalidated.load(Acquire));
         }
     }
 

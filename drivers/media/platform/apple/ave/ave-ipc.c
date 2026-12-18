@@ -109,7 +109,6 @@ int ave_ipc_parse_channels(struct ave_dev *ave)
 	} chans[AVE_IPC_MAX_CHANNELS] = {};
 	struct ave_ring rings[AVE_RINGS] = {};
 	bool found[AVE_RINGS] = {};
-
 	memset(ave->ring, 0, sizeof(ave->ring));
 	if (t->descriptors > ARRAY_SIZE(chans))
 		return -EPROTO;
@@ -694,9 +693,12 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 	int off;
 	u8 *cmd;
 	const struct ave_fw_abi *abi = ave->layout->abi;
+	bool strict = ave->variant && ave->variant->strict_reply;
+	bool route_check = !abi->transport->boot_config || strict;
 	u32 wire_id;
 	enum ave_opcode op = 0;
-	u64 created;
+	u64 created, expected_client = 0;
+	u32 expected_subtype = 0;
 	int ret;
 
 	if (buf >= AVE_BUF_COUNT)
@@ -725,9 +727,14 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 	    (reply && op >= ARRAY_SIZE(ave->want)))
 		return -EINVAL;
 
-	if (!abi->transport->boot_config && reply && ave->want[op] &&
-	    op != AVE_OP_COMPLETE)
-		return -EBUSY;
+	if (route_check && reply) {
+		if (op == AVE_OP_COMPLETE) {
+			if (ave_complete_pending_full(&ave->complete_pending))
+				return -EBUSY;
+		} else if (ave->want[op]) {
+			return -EBUSY;
+		}
+	}
 	if (abi->transport->sync_host_clock) {
 		created = div_u64(ktime_get_ns(), NSEC_PER_USEC);
 	} else {
@@ -736,9 +743,14 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 			return ret;
 	}
 	ave_stamp_command(abi, cmd, timeout_us, created);
-	if (!abi->transport->boot_config && reply) {
-		ave->expected[op].client = get_unaligned_le32(cmd + 0x10);
-		ave->expected[op].subtype = get_unaligned_le32(cmd + 0x1c);
+	if (route_check && reply) {
+		if (!abi->transport->boot_config) {
+			expected_client = get_unaligned_le32(cmd + 0x10);
+			expected_subtype = get_unaligned_le32(cmd + 0x1c);
+		} else {
+			expected_client = get_unaligned_le64(cmd + 0x10);
+			expected_subtype = get_unaligned_le32(cmd + 0x20);
+		}
 	}
 
 	ret = ave_ring_send(ave, &ave->ring[AVE_RING_IO], ave->ipc_fw_base + off,
@@ -748,19 +760,32 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 		return ret;
 	}
 	ave->unacked |= BIT(buf);
-	if (reply)
+	if (reply) {
+		if (route_check) {
+			if (op == AVE_OP_COMPLETE) {
+				ave_complete_pending_push(&ave->complete_pending,
+							  expected_client,
+							  expected_subtype);
+			} else {
+				ave->expected[op].client = expected_client;
+				ave->expected[op].subtype = expected_subtype;
+			}
+		}
 		ave->want[op]++;
+	}
 	return 0;
 }
 
 static int ave_ipc_dispatch(struct ave_dev *ave)
 {
 	const struct ave_fw_abi *abi = ave->layout->abi;
+	bool strict = ave->variant && ave->variant->strict_reply;
+	bool route_check = !abi->transport->boot_config || strict;
 	struct ave_reply reply;
 	int ret = abi->parse_reply(abi, ave->msg, ave->msg_len, &reply);
 
 	if (ret) {
-		if (!abi->transport->boot_config)
+		if (route_check)
 			return ret;
 		dev_warn(ave->dev, "short firmware message (%u bytes)\n",
 			 ave->msg_len);
@@ -771,15 +796,28 @@ static int ave_ipc_dispatch(struct ave_dev *ave)
 	dev_dbg(ave->dev, "message op %u client %llu subtype %#x status %#x len %u\n",
 		reply.op, reply.client, reply.subtype, reply.raw_status, reply.bytes);
 	if (reply.op == AVE_OP_PROCESS) {
-		if (!ave->layout->encode_ready)
+		if (!ave->layout->encode_ready || (strict && reply.status))
 			return -EPROTO;
 		ave_sess_reply(ave, &reply);
 		return 0;
 	}
 	if (reply.op && ave->want[reply.op]) {
-		if (!abi->transport->boot_config &&
-		    (reply.client != ave->expected[reply.op].client ||
-		     reply.subtype != ave->expected[reply.op].subtype)) {
+		bool matched = true;
+
+		if (route_check) {
+			if (reply.op == AVE_OP_COMPLETE) {
+				struct ave_complete_pending *cp =
+					&ave->complete_pending;
+
+				matched = ave_complete_pending_consume(cp,
+								       reply.client,
+								       reply.subtype);
+			} else {
+				matched = reply.client == ave->expected[reply.op].client &&
+					  reply.subtype == ave->expected[reply.op].subtype;
+			}
+		}
+		if (!matched) {
 			dev_err(ave->dev,
 				"reply %#x has wrong route: client %llu subtype %#x\n",
 				abi->reply_id[reply.op], reply.client,
@@ -802,7 +840,7 @@ static int ave_ipc_dispatch(struct ave_dev *ave)
 	dev_warn_ratelimited(ave->dev,
 			     "unexpected firmware message (op %u status %#x)\n",
 			     reply.op, reply.raw_status);
-	return abi->transport->boot_config ? 0 : -EPROTO;
+	return route_check ? -EPROTO : 0;
 }
 
 /*

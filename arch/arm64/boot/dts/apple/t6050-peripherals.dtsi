@@ -3684,6 +3684,7 @@
 	/* iBoot hands over a running SEP; apple_sep enables it and its DART when it loads. */
 	sep: sep@502600000 {
 		compatible = "apple,t6050-sep", "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x5 0x2600000 0x0 0x88000>,
 		      <0x5 0x2050000 0x0 0x4000>;
 		mboxes = <&sep_mbox>;

@@ -646,3 +646,42 @@ mod tests {
         assert!(biometric_sensor_absent(true, false));
     }
 }
+
+/// Absence is the legacy boot path. Never treat a malformed handoff as absent.
+pub(crate) fn sep_handoff() -> Result<Option<crate::handoff::SepHandoff>> {
+    // A cold restore must attach from scratch, even if /chosen survived.
+    if crate::pm::handoff_invalidated() {
+        return Ok(None);
+    }
+    // SAFETY: the path is NUL-terminated and a returned reference belongs to us.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            c"/chosen/aurora,sep-handoff".as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let node = DtNode(raw);
+    crate::handoff::SepHandoff::parse(|name| node.bytes(name)).map(Some)
+}
+
+impl DtNode {
+    fn bytes(&self, name: &CStr) -> Result<&[u8]> {
+        let mut len = 0;
+        // SAFETY: the node is referenced, the name terminated and len writable.
+        let data = unsafe { bindings::of_get_property(self.0, name.as_char_ptr(), &mut len) };
+        // Early v1 producers saved only IDs. Missing or empty is equivalent
+        // to no messages; the parser validates every nonempty array.
+        if name == c"discovered-messages" && len == 0 {
+            return Ok(&[]);
+        }
+        if data.is_null() || len <= 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: OF keeps even replaced properties until node release. This
+        // slice borrows the node and covers only the returned property bytes.
+        Ok(unsafe { core::slice::from_raw_parts(data.cast(), len as usize) })
+    }
+}

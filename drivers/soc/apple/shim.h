@@ -18,6 +18,15 @@
 
 #include <linux/types.h>
 
+struct device;
+
+int sep_copy_mbl(u64 pa, u8 *out, size_t size);
+int sep_check_dma(struct device *dev, u64 pa, u64 iova, size_t size);
+u8 *sep_map_ool(struct device *dev, u64 pa, size_t size);
+void sep_unmap_ool(u8 *ptr);
+int sep_handoff_publish(struct device *dev, const u8 *log, size_t size);
+void sep_handoff_unpublish(struct device *dev);
+
 /* -- application-key files and waits ------------------------------------ */
 
 void *sep_key_register(const char *name, u16 mode, void *ctx,

@@ -4043,10 +4043,10 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret)
 		goto stop;
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_v27_early_reopen(dcp, e);
-	if (READ_ONCE(dcp->pipe_enabled_h17p))
+	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))
 		iomfb_v27_wake_present(dcp);
 	dcp_s2r_put_darts(dcp);
 	dev_info(dcp->dev, "V27 wake: firmware %s:%s\n",
@@ -4222,7 +4222,7 @@ undo:
 		dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
-	WRITE_ONCE(dcp->v27_keep_mode, true);
+	WRITE_ONCE(dcp->v27_keep_mode, !READ_ONCE(dcp->v27_dpms_was_soft_off));
 reopen:
 	dcp_v27_early_reopen(dcp, e);
 	if (READ_ONCE(dcp->v27_keep_mode) && READ_ONCE(dcp->pipe_enabled_h17p))

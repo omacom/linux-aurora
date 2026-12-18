@@ -625,6 +625,20 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     if ".port_pme_turn_off\t= PORT_PME_TURN_OFF," not in t8103_hw_block:
         raise AssertionError("t8103_hw must use conventional PORT_PME_TURN_OFF (0x88)")
 
+    t8103_s2r_start = src.find("static const struct hw_info t8103_s2r_hw = {")
+    t8103_s2r_end = src.find("};", t8103_s2r_start) if t8103_s2r_start >= 0 else -1
+    if t8103_s2r_start < 0 or t8103_s2r_end < 0:
+        raise AssertionError("t8103_s2r_hw definition missing")
+    t8103_s2r_block = src[t8103_s2r_start:t8103_s2r_end]
+    if ".port_pme_turn_off\t= PORT_PME_TURN_OFF," not in t8103_s2r_block:
+        raise AssertionError("t8103_s2r_hw must use conventional PORT_PME_TURN_OFF (0x88)")
+    if ".s2r_noirq\t\t= true," not in t8103_s2r_block:
+        raise AssertionError("t8103_s2r_hw must set s2r_noirq = true")
+    idx_t8103_match = src.find('{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },')
+    idx_fallback_match = src.find('{ .compatible = "apple,pcie",\t\t.data = &t8103_hw },')
+    if idx_t8103_match < 0 or idx_fallback_match < 0 or idx_t8103_match > idx_fallback_match:
+        raise AssertionError("apple,t8103-pcie must match t8103_s2r_hw before apple,pcie fallback")
+
     quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
     if "s->pcie_quiesce_l2_timeout++" not in quiesce_fn:
         raise AssertionError("apple_sleep_pcie_ports_quiesce must track L2 poll timeouts")
@@ -726,6 +740,10 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\t.port_pme_turn_off\t= PORT_PME_TURN_OFF,"
         assert old in src
         return src.replace(old, "\t.port_pme_turn_off\t= PORT_T6050_PCIEC_PME_TURN_OFF,", 1), sleep_src, smc_src
+    if mutation == "drop-t8103-s2r-noirq":
+        old = '{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },'
+        assert old in src
+        return src.replace(old, "", 1), sleep_src, smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -746,6 +764,7 @@ def main() -> int:
         "pre-commit-port-quiesce",
         "quiesce-after-perst",
         "wrong-pme-turn-off-offset",
+        "drop-t8103-s2r-noirq",
     ])
     args = ap.parse_args()
 

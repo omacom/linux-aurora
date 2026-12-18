@@ -790,7 +790,12 @@
 	status = "okay";
 };
 
+/* The SMC PMU's event names (J700 ADT, smc-pmu event_name-bitN). */
 &smc {
+	apple,wake-reasons = <0 9 10 16 18 23 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "ipd_touch", "lid", "ipd_kbd", "charger",
+				  "wifibt", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 	status = "okay";
 };
 

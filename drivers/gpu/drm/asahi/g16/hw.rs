@@ -119,6 +119,9 @@ pub(crate) struct Config {
     pub(crate) compute_seeds: u32,
     /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
+    /// Default multi-cluster vertex-clustering mode when `g16_vertex_clustering` is `-1` (auto):
+    /// `0` = off, `1` = 32x32 1x utiles. Still overridable by the module parameter.
+    pub(crate) default_vertex_clustering: u32,
 }
 
 /// SRAM in the "sgx" window that `.prepare` saves with the firmware running and the
@@ -165,6 +168,17 @@ impl Config {
             && matches!(abi, FwAbi::V26B123G15S | FwAbi::V26B123G15C)
             && cluster_meta_capacity(self.num_clusters) > 0
     }
+
+    /// Effective vertex-clustering mode: negative parameter values (`-1`, default) select this
+    /// GPU's qualified default (`default_vertex_clustering`), while non-negative values override
+    /// it at boot or runtime.
+    pub(crate) const fn vertex_clustering_mode(&self, param: i32) -> u32 {
+        if param < 0 {
+            self.default_vertex_clustering
+        } else {
+            param as u32
+        }
+    }
 }
 
 /// Per-pass clustering metadata buffer capacity (bytes) for a multi-cluster GPU, or zero when
@@ -192,6 +206,12 @@ const _: () = {
     assert!(!t8122::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
     assert!(!t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
     assert!(!t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(t6030::CONFIG.vertex_clustering_mode(-1) == 1);
+    assert!(t6030::CONFIG.vertex_clustering_mode(0) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t6031::CONFIG.vertex_clustering_mode(1) == 1);
+    assert!(t8132::CONFIG.vertex_clustering_mode(-1) == 0);
+    assert!(t8122::CONFIG.vertex_clustering_mode(-1) == 0);
 };
 
 /// The J713/J773g T8132 configuration. Hardware admission also checks the exact TEXT image.
@@ -355,6 +375,7 @@ pub(crate) mod t8132 {
         max_mesh_workgroups: 128,
         compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 0,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -555,6 +576,7 @@ pub(crate) mod t6030 {
         // Qualified on J516s (T6030 / G15S B1, firmware 26B123): 8 ms cadence
         // (tags 0x13/0x19/0x1b, 9-row firmware DVFS table S0..S8 up to 1380 MHz).
         telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+        default_vertex_clustering: 1,
     };
 
     pub(crate) const LAYOUT: FwLayout = FwLayout {
@@ -711,6 +733,11 @@ pub(crate) mod t6031 {
         // second submission with a 32 MiB pool; builds with 128 MiB pools ran them.
         compute_seeds: super::sizes::T6031_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        // Measured on J516c (T6031 / G15C B2, firmware 26B123): clustered vertex tiling hangs
+        // pair-0 TA in <3 s under vkmark --winsys headless, while clustering off passes all 12
+        // scenes cleanly for 120 s (score 9677, 0 errors). Keep off by default until 4-cluster
+        // tiling is fixed; still overridable via g16_vertex_clustering=1..3.
+        default_vertex_clustering: 0,
     };
 
     /// 26B123 G15C: G15S's segments, start and host block with its own InitData.
@@ -864,6 +891,7 @@ pub(crate) mod t8122 {
         max_mesh_workgroups: 128,
         compute_seeds: super::sizes::BASE_COMPUTE_SEEDS,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+        default_vertex_clustering: 0,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO

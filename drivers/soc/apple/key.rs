@@ -88,6 +88,7 @@ pub(crate) const FEATURE_PASSWORD: u32 = 4;
 /// while the bag is loaded (the wrapped bag carries no count and the
 /// enclave keeps no anti-replay record for it), so a FIDO PIN retry budget
 /// built on it would not be root-proof. aurora-fido offers no PIN without it.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) const FEATURE_PERSISTENT_ATTEMPTS: u32 = 8;
 /// `INFO.features`: the authorization-context requests (`SEP_KEY_CTX_*`)
 /// are accepted, as `key_device` gates them.
@@ -115,16 +116,16 @@ pub(crate) const SYSKEY_PUB_MAX: usize = 128;
 pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
 
 /// System key types (`skt` wire values).
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
 pub(crate) const ATTEST_KEY_UIK: u32 = crate::refkey::ATTEST_KEY_UIK;
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_OIK: u32 = crate::refkey::SYSKEY_OIK;
 pub(crate) const ATTEST_KEY_DAK: u32 = crate::refkey::ATTEST_KEY_DAK;
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
 /// System key generations (`skg` wire values): factory (1, SIK) and committed (2).
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
 pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
 
@@ -836,6 +837,7 @@ pub(crate) fn read_request(cmd: u32, arg: usize) -> Result<KeyRequest> {
     })
 }
 
+#[cfg(CONFIG_KUNIT)]
 pub(crate) fn info() -> Info {
     info_for(false)
 }
@@ -1793,6 +1795,7 @@ impl SepData {
     }
 
     /// One operation of the waiting job in `evaluation`.
+    #[cfg(CONFIG_APPLE_SEP_KEY_RESEARCH)]
     fn key_touch_op(
         &self,
         op: TouchOp,
@@ -1929,15 +1932,8 @@ impl SepData {
         }
     }
 
-    /// A touch-gated signature: one fresh credential context, one Touch ID
-    /// match in it, the signature, and the context deleted, all inside this
-    /// call. Waits about a minute for a finger.
-    fn key_sign_with_touch(&self, blob: &[u8], flags: u8, digest: &[u8; DIGEST_LEN]) -> Result<KeyTouch> {
-        self.key_touch_run(blob, flags, TouchOp::Sign, digest, &[], None, None)
-    }
-
-    /// A touch-gated operation (see `key_sign_with_touch`). `CANCEL` ends
-    /// the wait with `ECANCELED`, a signal to the caller (including its
+    /// A touch-gated operation waits for a fresh match in its own context.
+    /// `CANCEL` ends the wait with `ECANCELED`, a signal to the caller (including its
     /// death) with `EINTR`, and an enrolment or a verify that `/dev/sep-bio`
     /// starts meanwhile with `EBUSY`: the sensor goes to that prompt.
     fn key_touch_run(
@@ -2815,7 +2811,7 @@ impl SepData {
 /// addresses (unaligned, faulting, truncated) with no hardware.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_key_read_request(cmd: c_uint, arg: c_ulong) -> c_int {
+pub(crate) extern "C" fn sep_kunit_key_read_request(cmd: c_uint, arg: c_ulong) -> c_int {
     match read_request(cmd, arg as usize) {
         Ok(_) => 0,
         Err(e) => e.to_errno(),

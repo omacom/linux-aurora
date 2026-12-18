@@ -9,13 +9,18 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_device.h>
+#include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_vblank.h>
 
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb_internal.h"
+#include "plane.h"
 
 /*
  * A dock leaves during the first mode set of an external H17P display.  The
@@ -226,6 +231,91 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 static struct dropped_test *dropped_test_external(struct kunit *test)
 {
 	return dropped_test_init(test, DCP_FIRMWARE_H17P, DCP_IOMFB_METHODS_H17P_EXTERNAL);
+}
+
+/* A 4K external primary on H17P. No DMA or firmware calls in either hook. */
+static void h17p_external_primary_test(struct kunit *test)
+{
+	const struct drm_plane_helper_funcs *ops = &apple_primary_plane_helper_funcs;
+	struct dropped_test *t = dropped_test_external(test);
+	struct drm_framebuffer *fb = &t->fb[1];
+	struct {
+		struct apple_plane plane;
+		struct apple_plane_state old, new;
+		struct drm_crtc_state cs;
+		struct drm_modeset_acquire_ctx ctx;
+		struct drm_gem_dma_object obj;
+	} *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct __drm_planes_state planes = {};
+	struct __drm_crtcs_state crtcs = {};
+	struct drm_atomic_commit commit = { .dev = &t->drm, .planes = &planes, .crtcs = &crtcs };
+	struct drm_plane_state *s;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	t->drm.dev = &t->pdev->dev;
+	t->crtc.dcp = t->pdev;
+	commit.acquire_ctx = &f->ctx;
+	crtcs.new_state = &f->cs;
+	f->cs.crtc = &t->crtc.base;
+	f->cs.enable = true;
+	f->cs.mode.hdisplay = 3840;
+	f->cs.mode.vdisplay = 2160;
+	f->plane.base.dev = &t->drm;
+	f->plane.base.type = DRM_PLANE_TYPE_PRIMARY;
+	planes.old_state = &f->old.base;
+	planes.new_state = s = &f->new.base;
+	s->state = &commit;
+	s->plane = &f->plane.base;
+	s->crtc = f->cs.crtc;
+	s->fb = fb;
+	s->rotation = DRM_MODE_ROTATE_0;
+	fb->format = drm_format_info(DRM_FORMAT_XRGB8888);
+	fb->width = 3840;
+	fb->height = 2160;
+	fb->pitches[0] = fb->width * 4;
+	f->obj.base.size = fb->pitches[0] * fb->height;
+	fb->obj[0] = &f->obj.base;
+
+	/* J700: scaled and a pixel short after clipping. Test each constraint too. */
+	KUNIT_EXPECT_FALSE(test, dcp_scaling_supported(&t->dcp));
+	s->src_w = 2477 << 16;
+	s->src_h = 1394 << 16;
+	s->crtc_w = 3839;
+	s->crtc_h = 2161;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+	s->crtc_w = 3840;
+	s->crtc_h = 2160;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -ERANGE);
+	s->crtc_w = 3839;
+	s->src_w = s->crtc_w << 16;
+	s->src_h = s->crtc_h << 16;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), -EINVAL);
+	s->crtc_w = 3840;
+	s->src_w = s->crtc_w << 16;
+	KUNIT_EXPECT_EQ(test, ops->atomic_check(s->plane, &commit), 0);
+
+	/* DRM displaced fb[1] after a rejection. Only fb[0] is on screen. */
+	f->old.base.crtc = s->crtc;
+	f->old.base.fb = fb;
+	s->crtc = NULL;
+	s->fb = NULL;
+	KUNIT_ASSERT_EQ(test, ops->prepare_fb(s->plane, s), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->new.retirement, NULL);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
+	ops->cleanup_fb(s->plane, s);
+
+	/* T8140 on 27.2 selects the variant, without the 26.x method profile. */
+	t->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.hw.external_processor = true;
+	t->dcp.hw.v27_variant = DCP_V27_VARIANT_H17P;
+	KUNIT_EXPECT_TRUE(test, dcp_scaling_supported(&t->dcp));
+	KUNIT_ASSERT_EQ(test, ops->prepare_fb(s->plane, s), 0);
+	KUNIT_EXPECT_PTR_EQ(test, f->new.retirement, NULL);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(fb), 1);
+	KUNIT_EXPECT_EQ(test, dropped_test_refs(&t->fb[0]), 2);
+	ops->cleanup_fb(s->plane, s);
 }
 
 /* Queue present @i and let the queue send it; the firmware accepts it. */
@@ -1420,6 +1510,7 @@ static struct kunit_case dropped_swap_cases[] = {
 	KUNIT_CASE(unqueued_unplugged_session_test),
 	KUNIT_CASE(dropped_present_fixed_hdmi_test),
 	KUNIT_CASE(panel_swap_unwatched_test),
+	KUNIT_CASE(h17p_external_primary_test),
 	KUNIT_CASE(dropped_present_buffers_test),
 	KUNIT_CASE(completed_present_kept_test),
 	KUNIT_CASE(stop_deferred_test),

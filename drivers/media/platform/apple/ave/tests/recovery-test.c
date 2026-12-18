@@ -24,7 +24,13 @@ static void init(void)
 	memset(coproc, 0, sizeof(coproc));
 	memset(mailbox, 0, sizeof(mailbox));
 	halts = closes = freed = suspends = resumes = schedules = polls = sleep_ms = 0;
+	barriers = 0;
+	completes = 0;
+	settles = 0;
 	halt_result = close_result = poll_result = 0;
+	complete_result = 0;
+	settle_result = 0;
+	test_dart_map_tbl = NULL;
 	irq_waits = 0;
 	irq_wait_max = 0;
 	map_fail = ctrl_sticky = stopped_for_sleep = false;
@@ -287,8 +293,10 @@ static void restore_data(void)
 	assert(ave_fw_restore_data(&ave) == -ENOMEM && ave.data_dirty);
 	map_fail = false;
 	assert(!ave_fw_restore_data(&ave) && !ave.data_dirty);
+	assert(barriers == 1);
 	assert(!memcmp(live, pristine, sizeof(live)));
 	assert(!ave_fw_restore_data(&ave));
+	assert(barriers == 1);
 }
 
 static void restart_after_scratch_halt(void)
@@ -433,6 +441,7 @@ static void failed_start(void)
 	submit_result = -EIO;
 	mutex_lock(&ave.hw_lock);
 	assert(ave_cmd_start(&ctx[0]) == -EIO);
+	assert(!completes && !settles);
 	assert(ctx[0].sess->handed);
 	mutex_unlock(&ave.hw_lock);
 	ave_poll_work(&ctx[0].poll_work.work);
@@ -871,6 +880,714 @@ static void quarantine_no_witness(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+#ifdef TEST_AVE_DUAL_ENGINE
+/*
+ * Synthetic T8110 DART register bank tests for ave_dart_audit() and
+ * ave_dart_classify(): valid alternate SID, valid single-hop remap,
+ * mismatched FOUR_LEVEL depth (BUG-AVE-1a), self-remap (BUG-AVE-1b),
+ * and unavailable owning endpoint.
+ */
+static void dart_stream_audit(void)
+{
+	const u32 tcr_3l = AVE_DART_TCR_TRANSLATE;
+	const u32 tcr_4l = AVE_DART_TCR_TRANSLATE | AVE_DART_TCR_FOUR_LEVEL;
+	const u32 root = 0x40001;
+	const u32 bad_root = 0x40000;
+	u8 regs[0x1800];
+
+	/* Valid alternate SID (3-level) + valid single-hop remap onto own SID 2. */
+	init();
+	memset(regs, 0, sizeof(regs));
+	*(u32 *)(regs + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(regs + AVE_DART_TCR(2)) = tcr_3l;
+	*(u32 *)(regs + AVE_DART_TTBR(2)) = root;
+	*(u32 *)(regs + AVE_DART_TCR(5)) = tcr_3l;
+	*(u32 *)(regs + AVE_DART_TTBR(5)) = root;
+	*(u32 *)(regs + AVE_DART_TCR(7)) = AVE_DART_TCR_REMAP_EN | (2U << 8);
+	ave.n_darts = 1;
+	ave.dart_regs[0] = regs;
+	ave.dart_sid[0] = 2;
+	ave.dart_sid_mask[0] = BIT(2);
+	assert(!ave_dart_audit(&ave, "valid-3l"));
+
+	/* Valid 4-level owning + alternate SID + single-hop remap. */
+	*(u32 *)(regs + AVE_DART_TCR(2)) = tcr_4l;
+	*(u32 *)(regs + AVE_DART_TCR(5)) = tcr_4l;
+	assert(!ave_dart_audit(&ave, "valid-4l"));
+
+	/* Mismatched FOUR_LEVEL depth on secondary translating SID (BUG-AVE-1a). */
+	*(u32 *)(regs + AVE_DART_TCR(5)) = tcr_3l;
+	assert(ave_dart_audit(&ave, "depth-mismatch-3l-vs-4l") == -EPERM);
+	*(u32 *)(regs + AVE_DART_TCR(2)) = tcr_3l;
+	*(u32 *)(regs + AVE_DART_TCR(5)) = tcr_4l;
+	assert(ave_dart_audit(&ave, "depth-mismatch-4l-vs-3l") == -EPERM);
+
+	/* Self-remap on owning SID (BUG-AVE-1b). */
+	memset(regs, 0, sizeof(regs));
+	*(u32 *)(regs + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(regs + AVE_DART_TCR(2)) = AVE_DART_TCR_REMAP_EN | (2U << 8);
+	*(u32 *)(regs + AVE_DART_TTBR(2)) = root;
+	assert(ave_dart_audit(&ave, "self-remap") == -EPERM);
+
+	/* Unavailable endpoint: own stream OFF while secondary remaps or translates. */
+	memset(regs, 0, sizeof(regs));
+	*(u32 *)(regs + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(regs + AVE_DART_TCR(7)) = AVE_DART_TCR_REMAP_EN | (2U << 8);
+	assert(ave_dart_audit(&ave, "own-off-remap") == -EPERM);
+	*(u32 *)(regs + AVE_DART_TCR(7)) = tcr_3l;
+	*(u32 *)(regs + AVE_DART_TTBR(7)) = 0;
+	assert(ave_dart_audit(&ave, "own-off-translate") == -EPERM);
+
+	/* Unavailable endpoint: own stream has invalid TTBR (bit 0 clear). */
+	memset(regs, 0, sizeof(regs));
+	*(u32 *)(regs + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(regs + AVE_DART_TCR(2)) = tcr_3l;
+	*(u32 *)(regs + AVE_DART_TTBR(2)) = bad_root;
+	assert(ave_dart_audit(&ave, "own-invalid-ttbr") == -EPERM);
+
+	/* Unavailable endpoint: own stream out of DART SID range. */
+	memset(regs, 0, sizeof(regs));
+	*(u32 *)(regs + AVE_DART_PARAMS4) = 2;
+	*(u32 *)(regs + AVE_DART_TCR(1)) = AVE_DART_TCR_REMAP_EN | (2U << 8);
+	assert(ave_dart_audit(&ave, "own-oob") == -EPERM);
+}
+
+static u64 host_dart_tbl[6][2048];
+
+static const u64 *host_dart_map_tbl(phys_addr_t phys)
+{
+	switch (phys) {
+	case 0x100000:
+		return host_dart_tbl[0];
+	case 0x104000:
+		return host_dart_tbl[1];
+	case 0x108000:
+		return host_dart_tbl[2];
+	case 0x200000:
+		return host_dart_tbl[3];
+	case 0x204000:
+		return host_dart_tbl[4];
+	case 0x208000:
+		return host_dart_tbl[5];
+	default:
+		return NULL;
+	}
+}
+
+static u64 host_dart2_tbl(phys_addr_t phys)
+{
+	return AVE_DART2_PTE_VALID |
+	       (((u64)phys >> AVE_DART2_PTE_ADDR_SHIFT) &
+		AVE_DART2_PTE_ADDR_MASK);
+}
+
+static u64 host_dart2_pte(phys_addr_t phys, bool ro, bool no_read)
+{
+	u64 pte = AVE_DART2_PTE_VALID | AVE_DART2_PTE_SUBPAGE_END |
+		  (((u64)phys >> AVE_DART2_PTE_ADDR_SHIFT) &
+		   AVE_DART2_PTE_ADDR_MASK);
+
+	if (ro)
+		pte |= AVE_DART2_PTE_NO_WRITE;
+	if (no_read)
+		pte |= AVE_DART2_PTE_NO_READ;
+	return pte;
+}
+
+static u32 host_dart_ttbr(phys_addr_t phys)
+{
+	return (((u32)(phys >> AVE_DART_TTBR_SHIFT)) <<
+		AVE_DART_TTBR_ADDR_SHIFT) | AVE_DART_TTBR_VALID;
+}
+
+/*
+ * Strict T6031 dual-bank DART audit: requires exactly 2 mapped banks with zero
+ * map errors, exact SID 0 owner translating, matching TTBR root and FOUR_LEVEL
+ * table depth across both banks, live DART2 PTE effective permissions (RO TEXT,
+ * RW DATA), zero attached OFF streams, and zero unsafe SIDs.
+ */
+static phys_addr_t host_dart_iova_to_phys(struct iommu_domain *dom, dma_addr_t iova)
+{
+	if (!dom)
+		return 0;
+	if (iova == 0x1000000c000ULL)
+		return dom->type == 1 ? 0x3000c000 : 0x2000c000;
+	if (iova == 0x10000010000ULL)
+		return dom->type == 1 ? 0x30010000 : 0x20010000;
+	return 0;
+}
+
+static void t6031_strict_dart_audit(void)
+{
+	static const struct ave_variant strict_variant = {
+		.regs = &regs,
+		.vcbar_mask = ~0ULL,
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+		.expected_darts = 2,
+		.require_local_crc = true,
+		.strict_reply = true,
+	};
+	struct iommu_domain strict_dom = { .type = 0 };
+	const u32 tcr_3l = AVE_DART_TCR_TRANSLATE;
+	const u32 tcr_4l = AVE_DART_TCR_TRANSLATE | AVE_DART_TCR_FOUR_LEVEL;
+	const u32 root0 = host_dart_ttbr(0x100000);
+	const u32 root1 = host_dart_ttbr(0x200000);
+	u8 bank0[0x1800], bank1[0x1800];
+
+	init();
+	memset(host_dart_tbl, 0, sizeof(host_dart_tbl));
+	test_dart_map_tbl = host_dart_map_tbl;
+	test_iova_to_phys = host_dart_iova_to_phys;
+	ave.variant = &strict_variant;
+	ave.domain = &strict_dom;
+	ave.text.iova = 0x10000000000ULL;
+	ave.text.phys = 0x20000000;
+	ave.text.size = 2 * SZ_16K;
+	ave.data.iova = 0x10000008000ULL;
+	ave.data.phys = 0x20008000;
+	ave.data.size = SZ_16K;
+	ave.ipc.dma = 0x1000000c000ULL;
+	ave.ipc.size = SZ_16K;
+	ave.boot_cfg.dma = 0x10000010000ULL;
+	ave.boot_cfg.size = SZ_16K;
+	/* Populate valid 4-level (root[16]->mid[0]->leaf) and 3-level (root[0]->leaf). */
+	host_dart_tbl[0][16] = host_dart2_tbl(0x104000);
+	host_dart_tbl[0][0] = host_dart2_tbl(0x108000);
+	host_dart_tbl[1][0] = host_dart2_tbl(0x108000);
+	host_dart_tbl[2][0] = host_dart2_pte(ave.text.phys, true, false);
+	host_dart_tbl[2][1] = host_dart2_pte(ave.text.phys + SZ_16K, true, false);
+	host_dart_tbl[2][2] = host_dart2_pte(ave.data.phys, false, false);
+	host_dart_tbl[2][3] = host_dart2_pte(0x2000c000, false, false);
+	host_dart_tbl[2][4] = host_dart2_pte(0x20010000, false, false);
+
+	memset(bank0, 0, sizeof(bank0));
+	memset(bank1, 0, sizeof(bank1));
+	*(u32 *)(bank0 + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(bank1 + AVE_DART_PARAMS4) = 16;
+	*(u32 *)(bank0 + AVE_DART_ENABLE) = BIT(0);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = BIT(0);
+	*(u32 *)(bank0 + AVE_DART_TCR(0)) = tcr_4l;
+	*(u32 *)(bank0 + AVE_DART_TTBR(0)) = root0;
+	*(u32 *)(bank1 + AVE_DART_TCR(0)) = tcr_4l;
+	*(u32 *)(bank1 + AVE_DART_TTBR(0)) = root0;
+	ave.dart_regs[0] = bank0;
+	ave.dart_regs[1] = bank1;
+	ave.dart_sid[0] = 0;
+	ave.dart_sid[1] = 0;
+	ave.dart_sid_mask[0] = BIT(0);
+	ave.dart_sid_mask[1] = BIT(0);
+
+	/* 0, 1, or 3 mapped banks and map errors are all rejected. */
+	ave.n_darts = 0;
+	assert(ave_dart_audit(&ave, "strict-0-banks") == -EPERM);
+	ave.n_darts = 1;
+	assert(ave_dart_audit(&ave, "strict-1-bank") == -EPERM);
+	ave.n_darts = 3;
+	assert(ave_dart_audit(&ave, "strict-3-banks") == -EPERM);
+	ave.n_darts = 2;
+	ave.dart_map_err = true;
+	assert(ave_dart_audit(&ave, "strict-map-err") == -EPERM);
+	ave.dart_map_err = false;
+
+	/* Before boot, debugfs can check the banks but cannot verify IPC yet. */
+	ave.fw_state = AVE_FW_OFF;
+	ave.ipc.size = 0;
+	ave.boot_cfg.size = 0;
+	assert(ave_dart_audit_debugfs(&ave) == -ENODATA);
+	assert(ave_dart_audit(&ave, "before start") == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = 0;
+	assert(ave_dart_audit_debugfs(&ave) == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = BIT(0);
+	ave.fw_state = AVE_FW_RUNNING;
+	assert(ave_dart_audit_debugfs(&ave) == -EPERM);
+	ave.ipc.size = SZ_16K;
+	ave.boot_cfg.size = SZ_16K;
+	assert(!ave_dart_audit_debugfs(&ave));
+
+	/* Both banks matching 4-level and 3-level with RO TEXT and RW DATA pass. */
+	assert(!ave_dart_audit(&ave, "strict-valid-4l"));
+	*(u32 *)(bank0 + AVE_DART_TCR(0)) = tcr_3l;
+	*(u32 *)(bank1 + AVE_DART_TCR(0)) = tcr_3l;
+	assert(!ave_dart_audit(&ave, "strict-valid-3l"));
+
+	/* Nonzero DART owner (e.g. SID 1 or SID 15) is strictly rejected. */
+	*(u32 *)(bank0 + AVE_DART_TCR(15)) = tcr_3l;
+	*(u32 *)(bank0 + AVE_DART_TTBR(15)) = root0;
+	*(u32 *)(bank1 + AVE_DART_TCR(15)) = tcr_3l;
+	*(u32 *)(bank1 + AVE_DART_TTBR(15)) = root0;
+	ave.dart_sid[0] = 15;
+	ave.dart_sid[1] = 15;
+	ave.dart_sid_mask[0] = BIT(15);
+	ave.dart_sid_mask[1] = BIT(15);
+	assert(ave_dart_audit(&ave, "strict-nonzero-owner") == -EPERM);
+	ave.dart_sid[0] = 0;
+	ave.dart_sid[1] = 0;
+	assert(ave_dart_audit(&ave, "strict-mask-no-sid0") == -EPERM);
+	*(u32 *)(bank0 + AVE_DART_TCR(15)) = 0;
+	*(u32 *)(bank0 + AVE_DART_TTBR(15)) = 0;
+	*(u32 *)(bank1 + AVE_DART_TCR(15)) = 0;
+	*(u32 *)(bank1 + AVE_DART_TTBR(15)) = 0;
+	ave.dart_sid_mask[0] = BIT(0);
+	ave.dart_sid_mask[1] = BIT(0);
+
+	/* Effective TEXT permission checks: writable, non-readable, or misrouted TEXT fail. */
+	host_dart_tbl[2][1] = host_dart2_pte(ave.text.phys + SZ_16K, false, false);
+	assert(ave_dart_audit(&ave, "strict-writable-text") == -EPERM);
+	host_dart_tbl[2][1] = host_dart2_pte(ave.text.phys + SZ_16K, true, true);
+	assert(ave_dart_audit(&ave, "strict-noread-text") == -EPERM);
+	host_dart_tbl[2][1] = host_dart2_pte(ave.text.phys + 4 * SZ_16K, true, false);
+	assert(ave_dart_audit(&ave, "strict-misrouted-text") == -EPERM);
+	host_dart_tbl[2][1] = host_dart2_pte(ave.text.phys + SZ_16K, true, false);
+
+	/* Read-only DATA or missing segment sizing fail closed. */
+	host_dart_tbl[2][2] = host_dart2_pte(ave.data.phys, true, false);
+	assert(ave_dart_audit(&ave, "strict-ro-data") == -EPERM);
+	host_dart_tbl[2][2] = host_dart2_pte(ave.data.phys, false, false);
+	ave.text.size = 0;
+	assert(ave_dart_audit(&ave, "strict-empty-text") == -EPERM);
+	ave.text.size = 2 * SZ_16K;
+	ave.data.size = 0;
+	assert(ave_dart_audit(&ave, "strict-empty-data") == -EPERM);
+	ave.data.size = SZ_16K;
+
+	/* Cross-bank TTBR root mismatch and table-depth mismatch are rejected. */
+	*(u32 *)(bank1 + AVE_DART_TTBR(0)) = root1;
+	assert(ave_dart_audit(&ave, "strict-root-mismatch") == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_TTBR(0)) = root0;
+	*(u32 *)(bank1 + AVE_DART_TCR(0)) = tcr_4l;
+	assert(ave_dart_audit(&ave, "strict-depth-mismatch") == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_TCR(0)) = tcr_3l;
+
+	/* Attached OFF stream (owner or secondary) is rejected under strict mode. */
+	*(u32 *)(bank0 + AVE_DART_TCR(0)) = 0;
+	assert(ave_dart_audit(&ave, "strict-own-off") == -EPERM);
+	*(u32 *)(bank0 + AVE_DART_TCR(0)) = tcr_3l;
+	ave.dart_sid_mask[1] = BIT(0) | BIT(1);
+	assert(ave_dart_audit(&ave, "strict-attached-off") == -EPERM);
+	ave.dart_sid_mask[1] = BIT(0);
+
+	/* Attached SID outside PARAMS4 SID count is rejected. */
+	*(u32 *)(bank0 + AVE_DART_PARAMS4) = 1;
+	ave.dart_sid_mask[0] = BIT(0) | BIT(1);
+	assert(ave_dart_audit(&ave, "strict-mask-oob") == -EPERM);
+	*(u32 *)(bank0 + AVE_DART_PARAMS4) = 16;
+	ave.dart_sid_mask[0] = BIT(0);
+
+	/* Disabled hardware stream bit on either bank is rejected. */
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = 0;
+	assert(ave_dart_audit(&ave, "strict-stream-disabled") == -EPERM);
+	*(u32 *)(bank1 + AVE_DART_ENABLE) = BIT(0);
+
+	/* Stale root missing current-domain IPC or boot_cfg (or RO IPC) is rejected. */
+	host_dart_tbl[2][3] = 0;
+	assert(ave_dart_audit(&ave, "strict-stale-root-missing-ipc") == -EPERM);
+	host_dart_tbl[2][3] = host_dart2_pte(0x2000c000, true, false);
+	assert(ave_dart_audit(&ave, "strict-ro-ipc") == -EPERM);
+	host_dart_tbl[2][3] = host_dart2_pte(0x2000c000, false, false);
+	host_dart_tbl[2][4] = 0;
+	assert(ave_dart_audit(&ave, "strict-stale-root-missing-boot-cfg") == -EPERM);
+	host_dart_tbl[2][4] = host_dart2_pte(0x20010000, false, false);
+
+	/* Bypass on any secondary SID (e.g. SID 15) is rejected. */
+	*(u32 *)(bank1 + AVE_DART_TCR(15)) = AVE_DART_TCR_BYPASS;
+	assert(ave_dart_audit(&ave, "strict-sid15-bypass") == -EPERM);
+	test_dart_map_tbl = NULL;
+	test_iova_to_phys = NULL;
+}
+
+/*
+ * Dual-engine T6031 isolation: ave0 fault, teardown, runtime suspend, and
+ * cold-start power cycle leave an active ave1 instance, its DART banks,
+ * its session, its in-flight frame completion, and its runtime/sleep PM
+ * lifecycle completely untouched.
+ */
+static void dual_engine_independent_pm(void)
+{
+	static const struct ave_variant t6031_v = {
+		.regs = &regs,
+		.vcbar_mask = ~0ULL,
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+		.expected_darts = 2,
+		.require_local_crc = true,
+		.strict_reply = true,
+	};
+	struct ave_dev ave1 = {};
+	struct device dev1 = {};
+	struct ave_ctx ctx1 = {};
+	struct v4l2_m2m_ctx m2m1 = {};
+	u64 coproc1[4] = {};
+	struct iommu_domain dom0 = { .type = 0 }, dom1 = { .type = 1 };
+	u32 mailbox1[16] = {};
+	u8 d0[2][0x1800], d1[2][0x1800];
+	const u32 tcr = AVE_DART_TCR_TRANSLATE | AVE_DART_TCR_FOUR_LEVEL;
+	const u32 root0 = host_dart_ttbr(0x100000);
+	const u32 root1 = host_dart_ttbr(0x200000);
+
+	init();
+	memset(host_dart_tbl, 0, sizeof(host_dart_tbl));
+	test_dart_map_tbl = host_dart_map_tbl;
+	test_iova_to_phys = host_dart_iova_to_phys;
+	ave.variant = &t6031_v;
+	ave.domain = &dom0;
+	ave.text.iova = 0x10000000000ULL;
+	ave.text.phys = 0x20000000;
+	ave.text.size = SZ_16K;
+	ave.data.iova = 0x10000004000ULL;
+	ave.data.phys = 0x20004000;
+	ave.data.size = SZ_16K;
+	ave.ipc.dma = 0x1000000c000ULL;
+	ave.ipc.size = SZ_16K;
+	*(u64 *)((char *)coproc + regs.vcbar) = ave.text.iova | AVE_COPROC_VCBAR_VALID;
+	host_dart_tbl[0][16] = host_dart2_tbl(0x104000);
+	host_dart_tbl[1][0] = host_dart2_tbl(0x108000);
+	host_dart_tbl[2][0] = host_dart2_pte(ave.text.phys, true, false);
+	host_dart_tbl[2][1] = host_dart2_pte(ave.data.phys, false, false);
+	host_dart_tbl[2][3] = host_dart2_pte(0x2000c000, false, false);
+
+	ave1.domain = &dom1;
+	ave1.text.iova = 0x10000000000ULL;
+	ave1.text.phys = 0x30000000;
+	ave1.text.size = SZ_16K;
+	ave1.data.iova = 0x10000004000ULL;
+	ave1.data.phys = 0x30004000;
+	ave1.data.size = SZ_16K;
+	ave1.ipc.dma = 0x1000000c000ULL;
+	ave1.ipc.size = SZ_16K;
+	host_dart_tbl[3][16] = host_dart2_tbl(0x204000);
+	host_dart_tbl[4][0] = host_dart2_tbl(0x208000);
+	host_dart_tbl[5][0] = host_dart2_pte(ave1.text.phys, true, false);
+	host_dart_tbl[5][1] = host_dart2_pte(ave1.data.phys, false, false);
+	host_dart_tbl[5][3] = host_dart2_pte(0x3000c000, false, false);
+
+	memset(d0, 0, sizeof(d0));
+	memset(d1, 0, sizeof(d1));
+	for (unsigned int i = 0; i < 2; i++) {
+		*(u32 *)(d0[i] + AVE_DART_PARAMS4) = 16;
+		*(u32 *)(d0[i] + AVE_DART_ENABLE) = BIT(0);
+		*(u32 *)(d0[i] + AVE_DART_TCR(0)) = tcr;
+		*(u32 *)(d0[i] + AVE_DART_TTBR(0)) = root0;
+		ave.dart_regs[i] = d0[i];
+		ave.dart_sid[i] = 0;
+		ave.dart_sid_mask[i] = BIT(0);
+
+		*(u32 *)(d1[i] + AVE_DART_PARAMS4) = 16;
+		*(u32 *)(d1[i] + AVE_DART_ENABLE) = BIT(0);
+		*(u32 *)(d1[i] + AVE_DART_TCR(0)) = tcr;
+		*(u32 *)(d1[i] + AVE_DART_TTBR(0)) = root1;
+		ave1.dart_regs[i] = d1[i];
+		ave1.dart_sid[i] = 0;
+		ave1.dart_sid_mask[i] = BIT(0);
+	}
+	ave.n_darts = 2;
+
+	ave1.dev = &dev1;
+	dev1.drvdata = &ave1;
+	ave1.variant = &t6031_v;
+	ave1.layout = &test_layout;
+	ave1.coproc = coproc1;
+	ave1.mbox = mailbox1;
+	*(u64 *)((char *)coproc1 + regs.vcbar) = ave1.text.iova | AVE_COPROC_VCBAR_VALID;
+	*(u32 *)((char *)coproc1 + regs.ctrl) = AVE_COPROC_CTRL_RUN;
+	*(u32 *)((char *)coproc1 + regs.boot_arg) = AVE_COPROC_BOOT_ARG_VALUE;
+	ave1.fw_state = AVE_FW_RUNNING;
+	ave1.ring[0].slots = 4;
+	ave1.ipc_fw_base = 0x5678;
+	ave1.n_darts = 2;
+
+	ctx1.ave = &ave1;
+	ctx1.fh.m2m_ctx = &m2m1;
+	m2m1.src.type = 1;
+	m2m1.src.priv = &ctx1;
+	m2m1.dst.priv = &ctx1;
+	ctx1.sess = calloc(1, sizeof(*ctx1.sess));
+	assert(ctx1.sess);
+	ctx1.sess->handed = true;
+	ctx1.sess->fw_open = true;
+	ctx1.sess->p.slots = 2;
+	ctx1.sess->p.codec = AVE_CODEC_HEVC;
+	ctx1.sess->hdr.cpu = (void *)1;
+	ctx1.sess->client = 1;
+	ctx1.sess->slot[0].busy = true;
+	ctx1.sess->slot[0].issue_gen = 1;
+	ctx1.sess->busy = 1;
+	ave1.sessions[0] = &ctx1;
+	dev1.refs = 1;
+
+	owners();
+	assert(!ave_dart_audit(&ave, "dual-ave0-start"));
+	assert(!ave_dart_audit(&ave1, "dual-ave1-start"));
+
+	/* Wedge, tear down, runtime-suspend and power-cycle ave0. */
+	assert(!ave_inject_wedge(&ave, 1));
+	assert(ave.fw_state == AVE_FW_BROKEN);
+	assert(ave1.fw_state == AVE_FW_RUNNING);
+	ave_poll_work(&ctx[0].poll_work.work);
+	ave_poll_work(&ctx[1].poll_work.work);
+	assert(!dev.refs && dev1.refs == 1);
+	assert(!ave_runtime_suspend(&dev));
+	assert(ave.fw_state == AVE_FW_RECOVERING);
+	assert(ave1.fw_state == AVE_FW_RUNNING);
+	assert(readl(ave1.coproc + regs.ctrl) == AVE_COPROC_CTRL_RUN);
+	assert(ave1.sessions[0] == &ctx1 && !ctx1.failed);
+	assert(!ave_dart_audit(&ave1, "dual-ave1-during-ave0-suspend"));
+
+	*(u32 *)(ave.coproc + regs.boot_arg) = 0;
+	power_seen = true;
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	mutex_unlock(&ave.hw_lock);
+	assert(ave.fw_state == AVE_FW_HALTED && freed == 2);
+
+	/* ave1 still completes its in-flight frame and suspends/resumes cleanly. */
+	assert(ave1.fw_state == AVE_FW_RUNNING && !ave1.failed_sessions);
+	assert(!ave_dart_audit(&ave1, "dual-ave1-after-ave0-restart"));
+	mutex_lock(&ave1.hw_lock);
+	assert(ctx1.sess->busy == 1 && !ctx1.sess->done_count);
+	ave_sess_reply(&ave1, &(struct ave_reply) {
+		.op = AVE_OP_PROCESS, .client = ctx1.sess->client,
+		.subtype = ave1.layout->process_subtype, .bytes = 0x50,
+	});
+	assert(!ctx1.sess->busy && ctx1.sess->slot[0].done);
+	assert(ctx1.sess->done_count == 1 && ctx1.ready == 1);
+	ave_session_close(&ctx1, false);
+	mutex_unlock(&ave1.hw_lock);
+	assert(!ave1.sessions[0]);
+	ave_sess_destroy(&ctx1);
+	assert(ave1.failed_sessions && !ctx1.sess);
+	assert(!ave_suspend(&dev1));
+	assert(ave1.fw_state == AVE_FW_HALTED);
+	assert(!ave_resume(&dev1));
+	*(u32 *)(ave1.coproc + regs.ctrl) = 0;
+	*(u32 *)(ave1.coproc + regs.boot_arg) = 0;
+	mutex_lock(&ave1.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave1));
+	mutex_unlock(&ave1.hw_lock);
+	assert(!ave1.failed_sessions && freed == 3);
+	test_dart_map_tbl = NULL;
+}
+
+static void build_9003_reply(u8 *msg, u16 op, u64 client, u32 subtype, u32 status)
+{
+	memset(msg, 0, 0x50);
+	put_unaligned_le16(op, msg);
+	put_unaligned_le64(client, msg + 0x10);
+	put_unaligned_le32(subtype, msg + 0x20);
+	put_unaligned_le32(status, msg + 0x40);
+}
+
+/*
+ * Strict reply freshness and provenance: slot reuse requires a Complete drain
+ * barrier, nonzero-status Process replies fail as -EPROTO without retiring the
+ * slot, un-drained reused slots cannot retire, and scalar replies must match
+ * expected client and subtype.
+ */
+static void t6031_reply_freshness(void)
+{
+	static const struct ave_variant strict_v = {
+		.regs = &regs,
+		.vcbar_mask = ~0ULL,
+		.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+		.expected_darts = 2,
+		.require_local_crc = true,
+		.strict_reply = true,
+	};
+	static const struct ave_fw_abi strict_abi = {
+		.transport = &test_transport,
+		.parse_reply = ave_reply_9003,
+	};
+	static const struct ave_fw_layout strict_layout = {
+		.abi = &strict_abi,
+		.encode_ready = true,
+		.max_slots = 2,
+		.process_subtype = 0x13,
+	};
+	struct vb2_v4l2_buffer src0 = {}, src1 = {};
+	void *mem0, *mem1;
+
+	init();
+	ave.variant = &strict_v;
+	ave.layout = &strict_layout;
+	owners();
+	ctx[0].sess->client = 0x100;
+	mem0 = ave_vb2_memops.alloc(&src0.vb2_buf, &dev, SZ_16K);
+	mem1 = ave_vb2_memops.alloc(&src1.vb2_buf, &dev, SZ_16K);
+	assert(!IS_ERR(mem0) && !IS_ERR(mem1));
+	src0.vb2_buf.planes[0].mem_priv = mem0;
+	src1.vb2_buf.planes[0].mem_priv = mem1;
+
+	/* First issue on slot 0 needs no Complete barrier. */
+	submit_ctx = &ctx[0];
+	submit_slot = 0;
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_cmd_process(&ctx[0], 0, &src0, 0, 0, false, false));
+	mutex_unlock(&ave.hw_lock);
+	assert(completes == 0 && settles == 0);
+	assert(ctx[0].sess->slot[0].issue_gen == 1);
+	assert(ctx[0].sess->slot[0].drained_gen == 0);
+	assert(ctx[0].sess->slot[0].busy && ctx[0].sess->busy == 1);
+
+	/* Nonzero-status Process reply fails closed (-EPROTO) and does not retire. */
+	build_9003_reply(ave.msg, AVE_OP_PROCESS, 0x100, 0x13, 0xdeadbeefU);
+	ave.msg_len = 0x50;
+	assert(ave_ipc_dispatch(&ave) == -EPROTO);
+	assert(ctx[0].sess->slot[0].busy && !ctx[0].sess->slot[0].done);
+	assert(ctx[0].sess->busy == 1 && !ctx[0].sess->done_count && !ctx[0].ready);
+
+	/* Direct nonzero-status ave_sess_reply() also refuses retirement. */
+	ave_sess_reply(&ave, &(struct ave_reply) {
+		.op = AVE_OP_PROCESS, .client = 0x100, .subtype = 0x13,
+		.status = 1, .bytes = 0x50,
+	});
+	assert(ctx[0].sess->slot[0].busy && !ctx[0].sess->slot[0].done);
+
+	/* Valid status-0 Process reply retires first issue cleanly. */
+	build_9003_reply(ave.msg, AVE_OP_PROCESS, 0x100, 0x13, 0);
+	ave.msg_len = 0x50;
+	assert(!ave_ipc_dispatch(&ave));
+	assert(!ctx[0].sess->slot[0].busy && ctx[0].sess->slot[0].done);
+	assert(!ctx[0].sess->busy && ctx[0].sess->done_count == 1 && ctx[0].ready == 1);
+	ctx[0].sess->slot[0].done = false;
+	ctx[0].sess->done_count = 0;
+	ctx[0].ready = 0;
+	ave_vb2_put(ctx[0].sess->slot[0].input_mem);
+	ctx[0].sess->slot[0].input_mem = NULL;
+
+	/* Slot reuse fails closed if Complete or settle barrier fails. */
+	complete_result = -ETIMEDOUT;
+	mutex_lock(&ave.hw_lock);
+	assert(ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -ETIMEDOUT);
+	mutex_unlock(&ave.hw_lock);
+	assert(completes == 1 && settles == 0);
+	assert(ctx[0].sess->slot[0].issue_gen == 1 && ctx[0].sess->slot[0].drained_gen == 0);
+	assert(!ctx[0].sess->slot[0].busy);
+
+	complete_result = 0;
+	settle_result = -EIO;
+	mutex_lock(&ave.hw_lock);
+	assert(ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false) == -EIO);
+	mutex_unlock(&ave.hw_lock);
+	assert(completes == 2 && settles == 1);
+	assert(ctx[0].sess->slot[0].issue_gen == 1 && ctx[0].sess->slot[0].drained_gen == 0);
+	assert(!ctx[0].sess->slot[0].busy);
+
+	/* Healthy barrier drains prior gen, reissues slot 0, and allows retirement. */
+	settle_result = 0;
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_cmd_process(&ctx[0], 0, &src1, 0, 0, false, false));
+	mutex_unlock(&ave.hw_lock);
+	assert(completes == 3 && settles == 2);
+	assert(ctx[0].sess->slot[0].drained_gen == 1);
+	assert(ctx[0].sess->slot[0].issue_gen == 2);
+	assert(ctx[0].sess->slot[0].busy && ctx[0].sess->busy == 1);
+
+	build_9003_reply(ave.msg, AVE_OP_PROCESS, 0x100, 0x13, 0);
+	ave.msg_len = 0x50;
+	assert(!ave_ipc_dispatch(&ave));
+	assert(!ctx[0].sess->slot[0].busy && ctx[0].sess->slot[0].done);
+	assert(!ctx[0].sess->busy && ctx[0].sess->done_count == 1 && ctx[0].ready == 1);
+	ave_vb2_put(ctx[0].sess->slot[0].input_mem);
+	ctx[0].sess->slot[0].input_mem = NULL;
+
+	/* Synthetic un-drained reuse (issue_gen=2, drained_gen=0) cannot retire. */
+	ctx[0].sess->slot[1].busy = true;
+	ctx[0].sess->slot[1].issue_gen = 2;
+	ctx[0].sess->slot[1].drained_gen = 0;
+	ctx[0].sess->busy = 1;
+	ctx[0].sess->done_count = 0;
+	ctx[0].ready = 0;
+	ave_sess_reply(&ave, &(struct ave_reply) {
+		.op = AVE_OP_PROCESS, .client = 0x100, .subtype = 0x14,
+		.status = 0, .bytes = 0x50,
+	});
+	assert(ctx[0].sess->slot[1].busy && !ctx[0].sess->slot[1].done);
+	assert(ctx[0].sess->busy == 1 && !ctx[0].sess->done_count && !ctx[0].ready);
+
+	/* Strict scalar reply correlation rejects wrong client/subtype/truncated/unexpected. */
+	assert(ave_complete_pending_push(&ave.complete_pending, 0x100,
+					 AVE_OP_COMPLETE));
+	ave.want[AVE_OP_COMPLETE] = 1;
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 0x200, AVE_OP_COMPLETE, 0);
+	ave.msg_len = 0x48;
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 0x100, AVE_OP_STOP, 0);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	ave.msg_len = 0x40;
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 0x100, AVE_OP_COMPLETE, 0);
+	ave.msg_len = 0x48;
+	assert(!ave_ipc_dispatch(&ave) && !ave.want[AVE_OP_COMPLETE] &&
+	       !ave.complete_pending.count);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO);
+
+	/*
+	 * Two concurrent valid Complete requests on one encoder (clients 10 and
+	 * 20): both succeed in-order and out-of-order and drain to zero, while
+	 * foreign, wrong-subtype, duplicate, and stale replies fail with -EPROTO.
+	 */
+	assert(ave_complete_pending_push(&ave.complete_pending, 10,
+					 AVE_OP_COMPLETE));
+	assert(ave_complete_pending_push(&ave.complete_pending, 20,
+					 AVE_OP_COMPLETE));
+	ave.want[AVE_OP_COMPLETE] = 2;
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 30, AVE_OP_COMPLETE, 0);
+	ave.msg_len = 0x48;
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 2 &&
+	       ave.complete_pending.count == 2);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 10, AVE_OP_STOP, 0);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 2 &&
+	       ave.complete_pending.count == 2);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+	assert(!ave_ipc_dispatch(&ave) && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	/* Duplicate client 10 after retirement must not satisfy client 20. */
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 20, AVE_OP_COMPLETE, 0);
+	assert(!ave_ipc_dispatch(&ave) && !ave.want[AVE_OP_COMPLETE] &&
+	       !ave.complete_pending.count);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO);
+
+	/* Out-of-order concurrent Complete replies (20 then 10) also drain to 0. */
+	assert(ave_complete_pending_push(&ave.complete_pending, 10,
+					 AVE_OP_COMPLETE));
+	assert(ave_complete_pending_push(&ave.complete_pending, 20,
+					 AVE_OP_COMPLETE));
+	ave.want[AVE_OP_COMPLETE] = 2;
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 20, AVE_OP_COMPLETE, 0);
+	assert(!ave_ipc_dispatch(&ave) && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_COMPLETE] == 1 &&
+	       ave.complete_pending.count == 1);
+	build_9003_reply(ave.msg, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+	assert(!ave_ipc_dispatch(&ave) && !ave.want[AVE_OP_COMPLETE] &&
+	       !ave.complete_pending.count);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO);
+
+	/* Non-Complete scalar correlation (OPEN) still routes through expected[]. */
+	ave.want[AVE_OP_OPEN] = 1;
+	ave.expected[AVE_OP_OPEN].client = 10;
+	ave.expected[AVE_OP_OPEN].subtype = AVE_OP_OPEN;
+	build_9003_reply(ave.msg, AVE_OP_OPEN, 20, AVE_OP_OPEN, 0);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO && ave.want[AVE_OP_OPEN] == 1);
+	build_9003_reply(ave.msg, AVE_OP_OPEN, 10, AVE_OP_OPEN, 0);
+	assert(!ave_ipc_dispatch(&ave) && !ave.want[AVE_OP_OPEN]);
+	assert(ave_ipc_dispatch(&ave) == -EPROTO);
+
+	stop_seen = true;
+	power_seen = true;
+	ave_vb2_memops.put(mem0);
+	ave_vb2_memops.put(mem1);
+	free(ctx[0].sess);
+	free(ctx[1].sess);
+	ctx[0].sess = NULL;
+	ctx[1].sess = NULL;
+}
+
+#endif
+
 /* A stream outside the domain refuses the start before any mailbox write. */
 static void dart_audit_before_mailbox(void)
 {
@@ -903,10 +1620,10 @@ static void dart_audit_before_mailbox(void)
 
 int main(void)
 {
-	dart_audit_before_mailbox();
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();
+	dart_audit_before_mailbox();
 	session_lifetime();
 	unconfirmed_close();
 	unusable_witness();
@@ -921,6 +1638,13 @@ int main(void)
 	busy_ring_deadline();
 	quiet_ring_deadline();
 	restore_data();
+#ifdef TEST_AVE_DUAL_ENGINE
+	dart_stream_audit();
+	t6031_strict_dart_audit();
+	dual_engine_independent_pm();
+	t6031_reply_freshness();
+	puts("ok: strict T6031 DART audit, dual-engine independent PM, reply freshness");
+#endif
 	puts("ok: recovery ownership, queues, quarantine, reset proof, rate limit, "
 	     "PM rollback, DATA, IPC deadline and interrupt wait, MMAP/dma-buf release ordering, "
 	     "session and MCTF pool lifetime, canary, unconfirmed Close, unusable witness, "

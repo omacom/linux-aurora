@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/aurora,sep-handoff.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Aurora live Apple Secure Enclave Processor handoff
+
+maintainers:
+  - Ryan Murray <ryan@aurorasilicon.org>
+
+description: |
+  /chosen/aurora,sep-handoff records the live boot session. Omit the node
+  unless the bootloader attached to the SEP. See apple,sep.yaml for the
+  matching six reserved-memory nodes. Each -pa is a physical base and
+  each -iova is a SEP bus address before the DART offset. Addresses and
+  DMA lengths are 16 KiB aligned. Input and output each have the full
+  size specified for their endpoint.
+
+properties:
+  $nodename:
+    const: aurora,sep-handoff
+
+  version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+
+  flags:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      Bit 0 marks registered shared memory, bits 1 and 2 mark registered
+      xARM and SKS out-of-line buffers respectively, and bit 3 marks the
+      locked CSR slot. A complete live handoff sets all four bits.
+    const: 15
+
+  shmem-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  shmem-iova:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  shmem-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0x30000, 0x40000]
+
+  xarm-in-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  xarm-in-iova:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  xarm-out-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  xarm-out-iova:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  xarm-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 0x8000
+
+  sks-in-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  sks-in-iova:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  sks-out-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  sks-out-iova:
+    $ref: /schemas/types.yaml#/definitions/uint64
+  sks-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 0x8000
+
+  discovered-endpoints:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description: Distinct endpoint IDs including xARM (0x13) and SKS (0x12).
+    minItems: 2
+    maxItems: 64
+    uniqueItems: true
+
+  discovered-messages:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    description: |
+      Raw msg0 words in receive order on discovery endpoint 0xfd (bits
+      7..0). Bits 23..16 are descriptor (0) or configuration (1), bits
+      31..24 name an ID in discovered-endpoints and bits 63..32 carry
+      the name or layout. Legacy consumers of ID-only trees cannot infer
+      missing layouts. New producers must supply the complete sequence.
+    minItems: 1
+    maxItems: 64
+
+  sks-seq:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Next SKS counter before conversion to the wire sequence.
+    minimum: 1
+
+  mbl-pa:
+    $ref: /schemas/types.yaml#/definitions/uint64
+    description: Physical base of the separate AURMBL01 log reservation.
+  mbl-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      Exact log length excluding reservation padding. The little-endian
+      88-byte header is followed by one or more 128-byte events.
+    minimum: 216
+    maximum: 16384
+
+  csr-slot-uuid:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description: Aurora slot ebf955d9-c565-5d26-a59b-abedaafdcc7f in network order.
+    minItems: 16
+    maxItems: 16
+  csr-slot-flags:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Write-once read-only (0) or locked ratchet (6), matching the log.
+    enum: [0, 6]
+  csr-digest:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description: Final SHA-384 digest of the event hashes sealed in this slot.
+    minItems: 48
+    maxItems: 48
+
+required:
+  - version
+  - flags
+  - shmem-pa
+  - shmem-iova
+  - shmem-size
+  - xarm-in-pa
+  - xarm-in-iova
+  - xarm-out-pa
+  - xarm-out-iova
+  - xarm-size
+  - sks-in-pa
+  - sks-in-iova
+  - sks-out-pa
+  - sks-out-iova
+  - sks-size
+  - discovered-endpoints
+  - discovered-messages
+  - sks-seq
+  - mbl-pa
+  - mbl-size
+  - csr-slot-uuid
+  - csr-slot-flags
+  - csr-digest
+
+additionalProperties: false
+...

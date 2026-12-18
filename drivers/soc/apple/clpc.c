@@ -3760,6 +3760,8 @@ static int apple_clpc_init_profile(struct apple_clpc *clpc, bool *has_profile)
 						     "invalid apple,power-key-id \"%s\"\n", key);
 			clpc->power_key = _SMC_KEY(key);
 		} else {
+			dev_warn_once(dev,
+				      "DT missing apple,power-key-id; falling back to PHPC\n");
 			clpc->power_key = SMC_KEY(PHPC);
 		}
 		clpc->gpu_power_cap = of_property_read_bool(dev->of_node,

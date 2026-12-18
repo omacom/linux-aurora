@@ -13,6 +13,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 mod ratelimit;
 mod apfs_read;
 mod attach;
+mod attest;
 mod bio;
 mod capture;
 mod catacomb;
@@ -21,6 +22,7 @@ mod der;
 mod diag;
 mod dt;
 mod fv;
+mod handoff;
 mod hdcp;
 mod hibe;
 mod hwrng;
@@ -289,8 +291,8 @@ struct OolPair {
     allocated: usize,
     declared_in: usize,
     declared_out: usize,
-    inbound: shmem::ShMem,
-    outbound: shmem::ShMem,
+    inbound: handoff::Buffer,
+    outbound: handoff::Buffer,
     registered: bool,
 }
 
@@ -766,6 +768,8 @@ struct SepData {
 
     profile: &'static profile::PlatformProfile,
 
+    handoff: Option<handoff::SepHandoff>,
+
     // Serialises completion, including concurrent sysfs writers and retries.
     #[pin]
     attach_phase: Mutex<attach::Phase>,
@@ -1037,6 +1041,8 @@ struct SepData {
     // whether that file holds a nonce transaction and its owner context.
     #[pin]
     pnon_dev: Mutex<Option<shim::BioChardev>>,
+    #[pin]
+    attest_dev: Mutex<Option<shim::BioChardev>>,
     pnon_open: Atomic<bool>,
     pnon_txn: Atomic<u32>,
     /// A policy create or re-sign got result 0 in the open transaction.
@@ -1307,18 +1313,33 @@ unsafe impl Sync for SepData {}
 impl SepData {
     fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let profile = profile::detect()?;
-        let built = shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?;
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
         dev_info_ratelimited!(dev, "SEP platform profile: {}\n", profile.name);
 
-        let buf = built.buf;
-
-        let ool_xarm = Self::alloc_ool(
-            dev,
-            xarm::EP_XARM,
-            OOL_SIZE_XARM,
-            (OOL_SIZE_XARM, OOL_SIZE_XARM),
-        )?;
+        let mut endpoints = EndpointTable::new();
+        let handoff = handoff::SepHandoff::load(dev, &mut endpoints).inspect_err(|e| {
+            dev_err_ratelimited!(
+                dev,
+                "invalid SEP handoff ({:?}), refusing to repeat registration\n",
+                e
+            );
+        })?;
+        let sks_seq = handoff.as_ref().map_or(0, |h| h.sks_seq);
+        let buf = if handoff.is_some() {
+            // The table stays in reserved memory. No CPU access is needed.
+            None
+        } else {
+            Some(shmem::build(pdev, profile.shmem_capacity, profile.shmem_first_item)?.buf)
+        };
+        let pair = |ep, size, declared| {
+            if let Some(h) = &handoff {
+                if let Some(pair) = h.pair(dev, ep)? {
+                    return Ok(pair);
+                }
+            }
+            Self::alloc_ool(dev, ep, size, declared)
+        };
+        let ool_xarm = pair(xarm::EP_XARM, OOL_SIZE_XARM, (OOL_SIZE_XARM, OOL_SIZE_XARM))?;
         let ool_sbio = Self::alloc_ool(
             dev,
             proto::EP_SBIO,
@@ -1326,7 +1347,7 @@ impl SepData {
             (OOL_SIZE_SBIO, OOL_SIZE_SBIO),
         )?;
         let sks_declared = sks_declared_sizes();
-        let ool_sks = Self::alloc_ool(dev, proto::EP_SKS, SKS_ALLOC, sks_declared)?;
+        let ool_sks = pair(proto::EP_SKS, SKS_ALLOC, sks_declared)?;
         let ool_scrd = Self::alloc_ool(
             dev,
             proto::EP_SCRD,
@@ -1458,12 +1479,13 @@ impl SepData {
                 identity_keybag <- new_mutex!(None),
                 fw_map <- new_mutex!(None),
                 mbox <- new_mutex!(None),
-                shmem <- new_mutex!(Some(buf)),
-                endpoints <- new_mutex!(EndpointTable::new()),
+                handoff,
+                shmem <- new_mutex!(buf),
+                endpoints <- new_mutex!(endpoints),
                 trusted_ready <- new_condvar!("SepData::trusted_ready"),
                 control <- new_mutex!(control::ControlState::new()),
                 control_wq <- new_condvar!("SepData::control_wq"),
-                sks_seq: Atomic::new(0),
+                sks_seq: Atomic::new(sks_seq),
                 sks_header_version: Atomic::new(1),
                 sks_initialized: Atomic::new(false),
                 sks_wedged: Atomic::new(0),
@@ -1541,6 +1563,7 @@ impl SepData {
                 pnon_done: Atomic::new(false),
                 pnon_serial <- new_mutex!(()),
                 pnon_dev <- new_mutex!(None),
+                attest_dev <- new_mutex!(None),
                 pnon_open: Atomic::new(false),
                 pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
                 pnon_signed: Atomic::new(false),
@@ -1643,6 +1666,12 @@ impl SepData {
 
     /// Bring the shared-memory table to the SEP using the profile's bootstrap.
     fn attach(&self, sep_node: &dt::DtNode) -> Result<()> {
+        if let Some(h) = &self.handoff {
+            diag::endpoints(self.endpoint_count());
+            dt::mark_registration_sent(sep_node, h.shmem_iova())?;
+            self.registered.store(true, Relaxed);
+            return Ok(());
+        }
         match self.profile.bootstrap {
             profile::Bootstrap::WarmRegister => self.attach_warm(sep_node),
             profile::Bootstrap::Boot => self.attach_m1(sep_node),
@@ -1705,6 +1734,9 @@ impl SepData {
 
     /// Handle a message from the boot endpoint during the cold-boot handshake.
     fn on_boot(&self, msg: Message) {
+        if self.handoff.is_some() {
+            return;
+        }
         let ty = (msg.msg0 >> proto::MSG_TYPE_SHIFT) & 0xff;
         match ty {
             proto::MSG_BOOT_TZ0_ACK1 => {
@@ -2652,8 +2684,8 @@ impl SepData {
             allocated,
             declared_in: declared.0,
             declared_out: declared.1,
-            inbound,
-            outbound,
+            inbound: handoff::Buffer::Allocated(inbound),
+            outbound: handoff::Buffer::Allocated(outbound),
             registered: false,
         })
     }
@@ -3999,6 +4031,8 @@ impl SepData {
         drop(dev);
         let dev = self.rearm_dev.lock().take();
         drop(dev);
+        let dev = self.attest_dev.lock().take();
+        drop(dev);
         let dev = self.key_dev.lock().take();
         drop(dev);
         // Files outlive the registration; their calls end before the
@@ -4042,7 +4076,8 @@ impl SepData {
 
         for slot in self.ool_slots() {
             if let Some(buffers) = slot.lock().take() {
-                if buffers.registered {
+                // Firmware pages stay reserved without retaining CPU mappings.
+                if buffers.registered && matches!(buffers.inbound, handoff::Buffer::Allocated(_)) {
                     core::mem::forget(buffers);
                 }
             }
@@ -4372,6 +4407,11 @@ impl platform::Driver for SepDriver {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
+        // Restore names and layouts before new mailbox traffic can supersede
+        // them and before the settle worker starts endpoint bring-up.
+        if let Some(h) = &data.handoff {
+            h.replay(|msg, fields| data.on_discovery(msg, fields));
+        }
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
 
         data.attach(&sep_node)?;
@@ -4413,12 +4453,19 @@ impl platform::Driver for SepDriver {
                 return Err(e);
             }
         };
+        if let Err(e) = data.publish_handoff() {
+            dev_warn_ratelimited!(dev, "could not publish SEP boot attributes ({:?})\n", e);
+        }
+        if let Err(e) = data.register_attest() {
+            dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
+        }
         Ok(SepDriver(data, attribute))
     }
 }
 
 impl Drop for SepDriver {
     fn drop(&mut self) {
+        self.0.unpublish_handoff();
         self.1.unregister();
         self.0.remove();
     }

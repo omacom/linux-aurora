@@ -1198,6 +1198,16 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 		return;
 	}
 	s = &sess->slot[slot];
+	if (ave->variant && ave->variant->strict_reply &&
+	    (reply->status ||
+	     !ave_slot_reply_fresh(s->issue_gen, s->drained_gen))) {
+		dev_err(ave->dev,
+			"refusing frame reply in slot %u: status %#x gen %llu/%llu\n",
+			slot, reply->status,
+			(unsigned long long)s->issue_gen,
+			(unsigned long long)s->drained_gen);
+		return;
+	}
 	sess->progress = jiffies;
 	s->status = reply->status;
 	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {

@@ -46,6 +46,7 @@
 #include <asm/suspend.h>
 
 static bool aura_layout_fixed;
+static bool aura_sep_handoff __ro_after_init;
 static u64 aura_layout[2];
 /* Where aura puts the device tree on every boot; 0 when it does not. */
 static phys_addr_t aura_boot_dt;
@@ -75,7 +76,8 @@ static unsigned int aura_nosave_count;
  */
 static bool aura_hibernate_blocked(void)
 {
-	return of_machine_is_compatible("apple,arm-platform") && !aura_layout_fixed;
+	return of_machine_is_compatible("apple,arm-platform") &&
+		(!aura_layout_fixed || aura_sep_handoff);
 }
 
 static bool aura_hibernate_pfn_nosave(unsigned long pfn)
@@ -558,8 +560,17 @@ static int __init aura_hibernate_init(void)
 	if (!of_machine_is_compatible("apple,arm-platform"))
 		return 0;
 
-	hibernation_set_platform_check(aura_hibernate_blocked,
-				       "coprocessor firmware state is not restored from an image");
+	/*
+	 * A restored image cannot adopt the new boot's live SEP session.
+	 * Rebinding from the saved tree would register a second time. Keep
+	 * both image creation and restore closed even with a fixed layout.
+	 */
+	child = of_find_node_by_path("/chosen/aurora,sep-handoff");
+	aura_sep_handoff = !!child;
+	of_node_put(child);
+	hibernation_set_platform_check(aura_hibernate_blocked, aura_sep_handoff ?
+			"the boot loader has already registered the SEP session" :
+			"coprocessor firmware state is not restored from an image");
 	arm64_hibernate_set_platform(&aura_hibernate_platform);
 
 	/* Only a boot loader that keeps the layout fixed publishes it. */

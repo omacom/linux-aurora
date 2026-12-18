@@ -62,6 +62,8 @@ def build_production(src: str) -> str:
         "apple_pcie_rc_running",
         "apple_pcie_hib_save",
         "apple_pcie_hib_restore_noirq",
+        "apple_pcie_hib_port_failed",
+        "apple_pcie_hib_ports_up_noirq",
         "apple_pcie_hib_resume",
         "apple_pcie_resume",
         "apple_pcie_freeze_noirq",
@@ -242,6 +244,9 @@ static int g_walk_calls;
 static int g_free_fns_calls;
 static int g_msleep_100_calls;
 static int g_links_no_l1_2_calls;
+static int g_phased_calls;
+static bool g_phased_ok;
+static int g_dev_warn_calls;
 static int g_restore_order_idx;
 static int g_restore_order[8];
 static struct apple_pcie_hib_fn g_fake_root_fn;
@@ -444,9 +449,36 @@ static void msleep(unsigned int ms)
 		g_msleep_100_calls++;
 }
 
+static bool apple_pcie_hib_phased_ok(struct apple_pcie *pcie)
+{
+	(void)pcie;
+	return g_phased_ok;
+}
+
+static void apple_pcie_hib_port_failed(struct apple_pcie *pcie,
+				       struct apple_pcie_port *port, int ret);
+
+static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	g_phased_calls++;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!port->hib_cold)
+			continue;
+		if (port->port_up_ret) {
+			apple_pcie_hib_port_failed(pcie, port, port->port_up_ret);
+			continue;
+		}
+		port->reg_linksts = PORT_LINKSTS_UP;
+		port->reg_appclk = PORT_APPCLK_EN;
+		port->hib_retrained = true;
+	}
+}
+
 #define dev_dbg(dev, fmt, ...) do { (void)(dev); } while (0)
 #define dev_info(dev, fmt, ...) do { (void)(dev); } while (0)
-#define dev_warn(dev, fmt, ...) do { (void)(dev); } while (0)
+#define dev_warn(dev, fmt, ...) do { (void)(dev); g_dev_warn_calls++; } while (0)
 #define dev_err(dev, fmt, ...) do { (void)(dev); } while (0)
 #define pci_err(pdev, fmt, ...) do { (void)(pdev); } while (0)
 #define pci_warn(pdev, fmt, ...) do { (void)(pdev); } while (0)
@@ -460,6 +492,9 @@ static void reset_globals(void)
 	g_free_fns_calls = 0;
 	g_msleep_100_calls = 0;
 	g_links_no_l1_2_calls = 0;
+	g_phased_calls = 0;
+	g_phased_ok = false;
+	g_dev_warn_calls = 0;
 	g_restore_order_idx = 0;
 	memset(g_restore_order, 0, sizeof(g_restore_order));
 }
@@ -700,6 +735,182 @@ int main(void)
 	set_rc_regs(CORE_RC_CTL_RUN, CORE_RC_STAT_READY);
 	assert(apple_pcie_rc_running(&pcie) == true);
 
+	/*
+	 * 10. s2r_noirq=true with stopped RC fails closed in noirq bring-up:
+	 *     does not train ports or sleep 100 ms, disconnects cold ports, and
+	 *     clears hib_saved and hib_link_up so apple_pcie_resume() skips the
+	 *     stopped complex without a duplicate RC-stopped warning or warm-path
+	 *     restoration.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	port.cold_dart = &cold_dart;
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	set_rc_running(false);
+	g_fw_resume = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(port.hib_config_blocked == true);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(port.port_up_calls == 0);
+	assert(g_phased_calls == 0);
+	assert(g_msleep_100_calls == 0);
+	assert(port.disconnect_calls == 1);
+	assert(port.hib_cold == false);
+	assert(port.hib_link_up == false);
+	assert(port.hib_config_blocked == true);
+	assert(pcie.hib_saved == false);
+	assert(g_dev_warn_calls == 1);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(g_dev_warn_calls == 1);
+	assert(port.disconnect_calls == 1);
+	assert(port.irq_disabled == true);
+
+	/* Even if RC runs again before .resume, cleared hib_saved prevents warm-path unmask */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	port.cold_dart = &cold_dart;
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	set_rc_running(false);
+	g_fw_resume = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(pcie.hib_saved == false);
+	set_rc_running(true);
+	port.reg_intmsk = ~0U;
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.rid2sid_calls == 0);
+	assert(port.dart_resume_calls == 0);
+	assert(port.enable_irq_calls == 0);
+	assert(port.reg_intmsk == ~0U);
+	assert(port.hib_config_blocked == true);
+
+	/*
+	 * 11. s2r_noirq=true with running RC and cold port brings link up in
+	 *     noirq before normal resume, then apple_pcie_resume() only
+	 *     reprograms RID2SID and disables L1.2 without re-training.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	g_fw_resume = true;
+	g_phased_ok = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(g_walk_calls == 0);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(g_phased_calls == 1);
+	assert(g_msleep_100_calls == 1);
+	assert(port.hib_retrained == true);
+	assert(port.hib_cold == false);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.port_up_calls == 0);
+	assert(port.rid2sid_calls == 1);
+	assert(g_links_no_l1_2_calls == 1);
+
+	/* 12. s2r_noirq=true with all ports warm is a no-op in noirq bring-up */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	g_fw_resume = true;
+	g_phased_ok = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == false);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(g_phased_calls == 0);
+	assert(port.port_up_calls == 0);
+	assert(g_msleep_100_calls == 0);
+
+	/*
+	 * 13. s2r_noirq=true cold port failure in noirq (fallback path):
+	 *     apple_pcie_hib_port_failed() masks INTMSK/INTSTAT, blocks ECAM,
+	 *     disconnects the port, and clears hib_link_up/hib_cold before the
+	 *     PCI core runs; apple_pcie_resume() then takes the !hib_link_up
+	 *     branch, keeping interrupts masked and skipping RID2SID/DART resume.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	port.cold_dart = &cold_dart;
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	port.port_up_ret = -ETIMEDOUT;
+	g_fw_resume = true;
+	g_phased_ok = false;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(port.hib_config_blocked == false);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(port.port_up_calls == 1);
+	assert(g_phased_calls == 0);
+	assert(g_msleep_100_calls == 0);
+	assert(port.hib_retrained == false);
+	assert(port.hib_cold == false);
+	assert(port.hib_link_up == false);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	assert(port.reg_intmsk == ~0U);
+	assert(port.reg_intstat == ~0U);
+	assert(port.irq_disabled == true);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	assert(port.port_up_calls == 1);
+	assert(port.rid2sid_calls == 0);
+	assert(port.dart_resume_calls == 0);
+	assert(port.reg_intmsk == ~0U);
+	assert(port.reg_intstat == ~0U);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	assert(port.irq_disabled == false);
+	/* Next suspend sees hib_config_blocked and keeps hib_link_up false */
+	apple_pcie_hib_save(&pcie);
+	assert(port.hib_link_up == false);
+
+	/*
+	 * 14. s2r_noirq=true cold port failure in noirq (phased path):
+	 *     same post-noirq and post-resume invariants.
+	 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	port.cold_dart = &cold_dart;
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	port.port_up_ret = -ETIMEDOUT;
+	g_fw_resume = true;
+	g_phased_ok = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(port.hib_config_blocked == false);
+	apple_pcie_hib_ports_up_noirq(&pcie);
+	assert(g_phased_calls == 1);
+	assert(g_msleep_100_calls == 0);
+	assert(port.hib_retrained == false);
+	assert(port.hib_cold == false);
+	assert(port.hib_link_up == false);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	assert(port.reg_intmsk == ~0U);
+	assert(port.reg_intstat == ~0U);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.rid2sid_calls == 0);
+	assert(port.dart_resume_calls == 0);
+	assert(port.reg_intmsk == ~0U);
+	assert(port.hib_config_blocked == true);
+	assert(port.disconnect_calls == 1);
+	assert(port.irq_disabled == false);
+
 	printf("pcie-apple-hibernate-tests: all assertions passed\n");
 	return 0;
 }
@@ -737,6 +948,23 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\t\tif ((pcie->hw->pipe_rst && defer_bringup) || !rc_up)"
         assert old in src
         return src.replace(old, "\t\tif (defer_bringup || !rc_up)", 1)
+    if mutation == "noirq-skip-rc-check":
+        old = "\tif (!apple_pcie_rc_running(pcie)) {"
+        assert old in src
+        return src.replace(old, "\tif (false && !apple_pcie_rc_running(pcie)) {", 1)
+    if mutation == "noirq-port-failed-no-disconnect":
+        old = (
+            "\tWRITE_ONCE(port->hib_config_blocked, true);\n"
+            "\tapple_pcie_hib_disconnect_port(pcie, port);\n"
+            "\tport->hib_link_up = false;\n"
+            "\tport->hib_cold = false;"
+        )
+        assert old in src
+        return src.replace(old, "\tport->hib_cold = false;", 1)
+    if mutation == "noirq-rc-stopped-keep-hib-saved":
+        old = "\t\tapple_pcie_hib_free_fns(pcie);\n\t\tpcie->hib_saved = false;\n\t\treturn;"
+        assert old in src
+        return src.replace(old, "\t\tapple_pcie_hib_free_fns(pcie);\n\t\treturn;", 1)
     raise ValueError(f"unknown mutation: {mutation}")
 
 

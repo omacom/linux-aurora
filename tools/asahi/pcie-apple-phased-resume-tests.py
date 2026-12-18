@@ -64,6 +64,7 @@ typedef uint32_t u32;
 #define PORT_APPCLK 0x800
 #define PORT_APPCLK_EN BIT(0)
 #define PORT_PERST_OFF BIT(0)
+#define WRITE_ONCE(x, val) do { (x) = (val); } while (0)
 
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
@@ -120,7 +121,9 @@ struct apple_pcie_port {
 	uint8_t *base;
 	struct gpio_desc *perst_gpio;
 	struct gpio_desc *pwren_gpio;
+	bool hib_link_up;
 	bool hib_cold;
+	bool hib_config_blocked;
 	bool hib_retrained;
 	bool irq_enabled;
 	bool cg_enabled;
@@ -136,6 +139,7 @@ struct apple_pcie_port {
 	unsigned int link_polls;
 	int enable_irq_calls;
 	int start_calls;
+	int disconnect_calls;
 	int refclk_ret;
 };
 
@@ -179,6 +183,13 @@ static int gpiod_set_value_cansleep(struct gpio_desc *g, int val)
 	if (g)
 		g->value = val;
 	return 0;
+}
+
+static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
+					   struct apple_pcie_port *port)
+{
+	(void)pcie;
+	port->disconnect_calls++;
 }
 
 static int apple_pcie_setup_refclk(struct apple_pcie *pcie, struct apple_pcie_port *port)
@@ -277,6 +288,7 @@ static void init_port(struct apple_pcie *pcie, struct apple_pcie_port *port,
 	port->base = g_fake_base[idx];
 	port->perst_gpio = perst;
 	port->pwren_gpio = pwren;
+	port->hib_link_up = true;
 	port->hib_cold = true;
 	port->saved_intmask = 0x55aaU;
 	port->reg_intmsk = ~0U;
@@ -322,6 +334,8 @@ int main(void)
 	assert(p0.link_up_acked_before_unmask && p1.link_up_acked_before_unmask);
 	assert(p0.reg_intmsk == p0.saved_intmask);
 	assert(p1.reg_intmsk == p1.saved_intmask);
+	assert(!p0.hib_config_blocked && p0.hib_link_up && p0.disconnect_calls == 0);
+	assert(!p1.hib_config_blocked && p1.hib_link_up && p1.disconnect_calls == 0);
 
 	/*
 	 * 2. Shared deadline + sibling isolation: p0 trains immediately, p1
@@ -346,6 +360,8 @@ int main(void)
 	assert(!p1.hib_retrained && !p1.hib_cold && !p1.irq_enabled);
 	assert(p1.enable_irq_calls == 0);
 	assert(p1.reg_intmsk == ~0U);
+	assert(!p0.hib_config_blocked && p0.hib_link_up && p0.disconnect_calls == 0);
+	assert(p1.hib_config_blocked && !p1.hib_link_up && p1.disconnect_calls == 1);
 
 	/* 3. All ports failing refclk skip the link poll without sleeping. */
 	memset(&pcie, 0, sizeof(pcie));
@@ -362,6 +378,7 @@ int main(void)
 
 	assert(g_usleep_link_calls == 0);
 	assert(!p0.hib_retrained && !p0.hib_cold && p0.start_calls == 0);
+	assert(p0.hib_config_blocked && !p0.hib_link_up && p0.disconnect_calls == 1);
 
 	printf("pcie-apple-phased-resume-tests: all assertions passed\n");
 	return 0;

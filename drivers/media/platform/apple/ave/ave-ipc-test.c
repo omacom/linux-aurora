@@ -900,6 +900,107 @@ static void ave_ipc_test_poll_dispatch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_ipc_poll_once(ave), -EPROTO);
 }
 
+static void t_9003_reply(struct ave_dev *ave, enum ave_opcode op, u64 client,
+			 u32 subtype, u32 status)
+{
+	memset(ave->msg, 0, 0x48);
+	put_unaligned_le16(ave->layout->abi->reply_id[op], ave->msg);
+	put_unaligned_le64(client, ave->msg + 0x10);
+	put_unaligned_le32(subtype, ave->msg + 0x20);
+	put_unaligned_le32(status, ave->msg + 0x40);
+	ave->msg_len = 0x48;
+}
+
+static int t_9003_submit_scalar(struct ave_dev *ave, unsigned int scalar_idx,
+				enum ave_opcode op, u32 client)
+{
+	const struct ave_fw_abi *abi = ave->layout->abi;
+	unsigned int buf = AVE_BUF_SCALAR(scalar_idx);
+	struct ave_command h = {
+		.op = op,
+		.codec = AVE_CODEC_H264,
+		.client = client,
+		.subtype = op,
+	};
+	u8 *cmd = ave_ipc_cmd(ave, buf, abi->header_bytes);
+
+	if (!cmd)
+		return -EBUSY;
+	abi->write_header(cmd, abi, &h);
+	return ave_ipc_submit(ave, buf, abi->header_bytes, 1000, true);
+}
+
+/*
+ * Two sessions on one strict encoder may both have valid Complete barriers
+ * outstanding before either reply arrives. Both routes must match in-order or
+ * out-of-order while foreign, wrong-subtype, duplicate and stale replies fail
+ * closed with -EPROTO, and overlapping non-Complete scalar commands return
+ * -EBUSY.
+ */
+static void ave_ipc_test_concurrent_complete(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct t_ipc ti;
+
+	t_ipc_init(test, &ti, &ave_layout_26b123, T_IPC_BYTES);
+	ave = ti.ave;
+	ave->variant = &ave_t6031;
+	t_rings(ave);
+	mutex_init(&ave->hw_lock);
+	mutex_lock(&ave->hw_lock);
+
+	/* Two valid concurrent Complete requests: in-order replies drain to 0. */
+	KUNIT_ASSERT_EQ(test, t_9003_submit_scalar(ave, 0, AVE_OP_COMPLETE, 10), 0);
+	KUNIT_ASSERT_EQ(test, t_9003_submit_scalar(ave, 1, AVE_OP_COMPLETE, 20), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)2);
+	KUNIT_EXPECT_EQ(test, ave->complete_pending.count, (u8)2);
+
+	t_9003_reply(ave, AVE_OP_COMPLETE, 30, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+	t_9003_reply(ave, AVE_OP_COMPLETE, 10, AVE_OP_STOP, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)2);
+
+	t_9003_reply(ave, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)1);
+	KUNIT_EXPECT_EQ(test, ave->complete_pending.count, (u8)1);
+	/* Duplicate reply for already-retired client 10 fails closed. */
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)1);
+
+	t_9003_reply(ave, AVE_OP_COMPLETE, 20, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)0);
+	KUNIT_EXPECT_EQ(test, ave->complete_pending.count, (u8)0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+
+	/* Out-of-order replies for clients 10 and 20 also drain to 0. */
+	ave->unacked = 0;
+	t_rings(ave);
+	KUNIT_ASSERT_EQ(test, t_9003_submit_scalar(ave, 0, AVE_OP_COMPLETE, 10), 0);
+	KUNIT_ASSERT_EQ(test, t_9003_submit_scalar(ave, 1, AVE_OP_COMPLETE, 20), 0);
+	t_9003_reply(ave, AVE_OP_COMPLETE, 20, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)1);
+	t_9003_reply(ave, AVE_OP_COMPLETE, 20, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), -EPROTO);
+	t_9003_reply(ave, AVE_OP_COMPLETE, 10, AVE_OP_COMPLETE, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_COMPLETE], (u8)0);
+	KUNIT_EXPECT_EQ(test, ave->complete_pending.count, (u8)0);
+
+	/* Overlapping non-Complete lifecycle commands remain serialized. */
+	KUNIT_ASSERT_EQ(test, t_9003_submit_scalar(ave, 2, AVE_OP_OPEN, 10), 0);
+	KUNIT_EXPECT_EQ(test, t_9003_submit_scalar(ave, 3, AVE_OP_OPEN, 20), -EBUSY);
+	t_9003_reply(ave, AVE_OP_OPEN, 10, AVE_OP_OPEN, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_dispatch(ave), 0);
+	KUNIT_EXPECT_EQ(test, ave->want[AVE_OP_OPEN], (u8)0);
+
+	mutex_unlock(&ave->hw_lock);
+	t_canary_intact(test, ave);
+}
+
 /* Log lines: every slot is handed back, wherever the line claims to be. */
 static void ave_ipc_test_drain_log(struct kunit *test)
 {
@@ -1331,6 +1432,7 @@ static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_poll_acks),
 	KUNIT_CASE(ave_ipc_test_poll_msg_bounds),
 	KUNIT_CASE(ave_ipc_test_poll_dispatch),
+	KUNIT_CASE(ave_ipc_test_concurrent_complete),
 	KUNIT_CASE(ave_ipc_test_drain_log),
 	KUNIT_CASE(ave_ipc_test_smalloc_bounds),
 	KUNIT_CASE(ave_ipc_test_smalloc_slots),

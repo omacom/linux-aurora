@@ -50,6 +50,7 @@ static void host_log(const char *format, ...)
 #define dev_err(dev, ...) ((void)(dev), host_log(__VA_ARGS__))
 #define dev_info dev_err
 #define dev_warn dev_err
+#define dev_warn_once dev_err
 #define dev_err_probe(dev, err, ...) ((void)(dev), (err))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define max_t(type, x, y) ({ type __x = (x); type __y = (y); __x > __y ? __x : __y; })

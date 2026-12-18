@@ -126,9 +126,28 @@ static const struct {
 	{ "once", "descriptor bytes fetched more than once", FW_ONCE },
 };
 
+static void unrecognized_overlap(void)
+{
+	u8 *desc, *snapshot;
+
+	setup(0);
+	/* Point unrecognized DEBUG (index 2) into recognized IO (index 1). */
+	desc = (u8 *)ave.ipc.cpu + AVE_IPC_CHANNEL_OFF +
+	       2 * AVE_CHAN_DESC_STRIDE;
+	put_unaligned_le64(ave.ipc_fw_base + AVE_IPC_CHANNEL_OFF +
+			   channels[1].offset, desc + AVE_CHAN_DESC_ADDR);
+	snapshot = malloc(ave.ipc.size);
+	assert(snapshot);
+	memcpy(snapshot, ave.ipc.cpu, ave.ipc.size);
+	assert(ave_ipc_parse_channels(&ave) == -EPROTO);
+	assert(!memcmp(ave.ipc.cpu, snapshot, ave.ipc.size));
+	free(snapshot);
+}
+
 int main(int argc, char **argv)
 {
 	well_behaved();
+	unrecognized_overlap();
 	for (unsigned int c = 0; c < ARRAY_SIZE(cases); c++) {
 		int ret;
 

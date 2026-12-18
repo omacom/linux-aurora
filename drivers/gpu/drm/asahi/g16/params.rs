@@ -84,13 +84,15 @@ pub(crate) fn recovery() -> bool {
 }
 
 unsafe extern "C" {
-    fn asahi_g16_vertex_clustering() -> u32;
+    fn asahi_g16_vertex_clustering() -> i32;
 }
 
-/// Multi-cluster vertex clustering policy (0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer).
-pub(crate) fn vertex_clustering_mode() -> u32 {
+/// Multi-cluster vertex clustering policy (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles,
+/// 3=all single-layer).
+pub(crate) fn vertex_clustering_mode(cfg: &super::Config) -> u32 {
     // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
-    unsafe { asahi_g16_vertex_clustering() }
+    let raw = unsafe { asahi_g16_vertex_clustering() };
+    cfg.vertex_clustering_mode(raw)
 }
 
 /// Fills the generation part of GET_PARAMS group 0.
