@@ -17,9 +17,9 @@ and the idle reclaim became fixed tuning constants instead of module
 parameters (four constants; the tables are unchanged), and when the two stamp
 renumbering margins became tuning constants (the tables are unchanged), and when
 the T6030/T6031 tables were gated on CONFIG_DRM_ASAHI_G15 for the T8122 runtime's
-UAT adoption (two #[cfg] lines; the tables are unchanged). Its T6030
-configuration module is
-independently pinned to the original bytes,
+UAT adoption (two #[cfg] lines; the tables are unchanged). The T6034 module
+declaration changed only the full hw.rs hash. The T6030 configuration module
+is independently pinned to the original bytes,
 except for its firmware table: the J516S and J514S B0 FirmwareBuild rows were
 merged into one board-independent T6030 B0 row (the same image on both), the
 board-independent cd05 and 4118 FirmwareBuild rows were added, and the
@@ -44,7 +44,7 @@ G15 = "drivers/gpu/drm/asahi/g15"
 GOLDEN_FILES = {
     "board/data.rs": "7c5ff1077ca3296cbfc9e7144294162b6dea78a3774c38eeed4b0f59a14d7a5c",
     "board/template.rs": "286872f5474a67534f214e83e659253299f85143f3dc59035fa80894022e2549",
-    "hw.rs": "0cabcaf3116024a778d18c32ec3c4f3d56cd85bf17f84a45345fa1a2ac7cff9e",
+    "hw.rs": "4010be76e2b2b58052b66f245dd6744588a17175020464ea91cdb706a306b8e3",
     "power/idle.rs": "4928ecf7699b3ca85ff5143eb6e996efd40d47321e29a238a02c8873bc9f102c",
 }
 GOLDEN_FUNCTIONS = {
@@ -133,7 +133,7 @@ mod zero_words_regressions {
     }
 
     fn inputs<'a>(main: &'a [Opp], cs: &'a [Opp], props: [u32; PROPS.len()]) -> Inputs<'a> {
-        Inputs {props, zones:&[], main, cs, afr:cs, slots:&[], empty_writable:&[],
+        Inputs {chip_id:0x6031, props, zones:&[], main, cs, afr:cs, slots:&[], empty_writable:&[],
             ttbat:0x100000, usc_base:0x1000000000, user_end:0x2000000000,
             timestamps:0xfffffc2ffc000000, sensor_rows: rows(), reference: &REF}
     }
