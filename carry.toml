@@ -79,3 +79,24 @@ commit = "ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"
 commits = ["ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"]
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
 upstream = "cherry-picked from 2de980335244 onto rtb-1 e5ad5200035c; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#6704"
+commit = "786629bbf7770e5043e57cfe0cd2cd71a57784b9"
+commits = ["ff5a8ed698474e3ba3e64e05c042b21a05117883", "786629bbf7770e5043e57cfe0cd2cd71a57784b9"]
+why = "T6031 (M3 Max): add MxWrap cpu reg windows to USB4 ACIO nodes so apple_cio_probe() stops failing with -EINVAL (aurora-silicon/linux#6704, rtb-1 backport in #6737)"
+upstream = "clean cherry-pick of upstream #6737 commits ff5a8ed69847..786629bbf777 (aurora-silicon/linux#6704) onto frozen rtb-1 intake e5ad5200035c; drops when [upstream].intake advances past 3c82b3ccde8e"
+
+[[carry]]
+pr = "aurora-silicon/linux#5531"
+commit = "b9a89805d1435c514e6ac7377f4c416aefd99c90"
+commits = ["5e5e8c84aabca486f726728ad69f68bd3383b4f9", "f89617e867bcec2edf7766b217c66d278d7e2372", "538e180997650ca8aa88a8c2d981ac676b51060a", "b9a89805d1435c514e6ac7377f4c416aefd99c90"]
+why = "T6031 (M3 Max): enable dual H.264 and HEVC AVE hardware encoders with macOS 27.2 firmware and qualify T6031 27.2 CRCs (aurora-silicon/linux#5531, rtb-1 backport in #6737)"
+upstream = "clean cherry-pick of upstream #6737 commits 5e5e8c84aabc..b9a89805d143 (aurora-silicon/linux#5531) onto frozen rtb-1 intake e5ad5200035c; drops when [upstream].intake advances past 3c82b3ccde8e"
+
+[[carry]]
+pr = "aurora-silicon/linux#6733"
+commit = "bccfdb100516f8d98fc4cfe2a6f23e15534db785"
+commits = ["bccfdb100516f8d98fc4cfe2a6f23e15534db785"]
+why = "T6031 (M3 Max, G15C): default g16_vertex_clustering off (-1 -> 0) on G15C while keeping G15S=1 and runtime 0..3 override intact (aurora-silicon/linux#6733, rtb-1 backport in #6737)"
+upstream = "clean cherry-pick of upstream #6737 commit bccfdb100516 (aurora-silicon/linux#6733) onto frozen rtb-1 intake e5ad5200035c; drops when [upstream].intake advances past 3c82b3ccde8e"
