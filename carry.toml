@@ -85,3 +85,10 @@ commit = "962be09a6aee30a5beb248d2ffc96758ba4f41aa"
 commits = ["962be09a6aee30a5beb248d2ffc96758ba4f41aa"]
 why = "M5 / M6 (J813): auto-boot Centauri N1 Wi-Fi / Bluetooth firmware on PCI probe instead of leaving firmware_boot=not-started until manual debugfs steps (requested for edge installer M5/M6 enablement)"
 upstream = "squashed net diff of upstream merge 9bc9a19a24926f712fe831e661182a5f780f0591 (aurora-silicon/linux#4624, merged 2026-12-14 onto dd0eb9be31b8) onto frozen 1ade2939537b; drops once [upstream].intake advances past 9bc9a19a24926f712fe831e661182a5f780f0591"
+
+[[carry]]
+pr = "aurora-silicon/linux#6671"
+commit = "4a45e1610ab08ff3eaec021ddec2fe27f3fa8757"
+commits = ["4a45e1610ab08ff3eaec021ddec2fe27f3fa8757"]
+why = "T6040 (M4 Pro): switch the shared GPU lower pool window from narrow (1,984 MiB LOWER / 2,048 MiB CLIENT_LOWER) to wide (3,264 MiB WIDE_LOWER / 768 MiB WIDE_CLIENT_LOWER), matching T6041 (M4 Max) and T8140 (A18 Pro) so concurrent ray-query Vulkan workloads alongside a desktop do not exhaust the shared pool window with LowerVa refusals and SUBMIT ENOSPC (VK_ERROR_OUT_OF_DEVICE_MEMORY)"
+note = "clean single-commit carry of approved upstream aurora-silicon/linux#6671 (4a45e1610ab0, tag carry-input/6671-4a45e1610ab0); cherry-picks cleanly with zero conflicts onto both carry/aurora-7.3.0-18 (18caeca80831) and carry/aurora-7.3.0-19 (9e90433b4942); retires automatically on the intake sync that includes #6671's merge"
