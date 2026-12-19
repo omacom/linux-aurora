@@ -81,7 +81,21 @@
 	model = "MacBook Air J715 Jack";
 };
 
+/*
+ * The cold-started MTP runs on DART stream 0, as on the J604, instead of
+ * the stream 1 the J713's running MTP is handed over on.
+ */
+&mtp_dart {
+	apple,remap-streams = <1 0>, <2 0>, <3 0>;
+};
+
+&mtp {
+	iommus = <&mtp_dart 0>;
+};
+
 &mtp_hid {
+	iommus = <&mtp_dart 0>;
+
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j715.bin";
 	};
