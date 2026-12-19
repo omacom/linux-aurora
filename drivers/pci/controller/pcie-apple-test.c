@@ -243,6 +243,24 @@ static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8103_pciec = NULL;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, "apple,t8103-pciec")) {
+			t8103_pciec = id->data;
+			break;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8103_pciec);
+	KUNIT_EXPECT_TRUE(test, t8103_pciec->tunneled);
+	KUNIT_EXPECT_FALSE(test, t8103_pciec->tunnel_intr2axi);
+	KUNIT_EXPECT_TRUE(test, t8103_pciec->s2idle_hold_domain);
+}
+
 static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
@@ -250,6 +268,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_radio_sleep_managed_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	{}
 };
 
