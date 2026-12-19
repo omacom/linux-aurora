@@ -507,67 +507,6 @@
 };
 
 /*
- * On macOS 27.2 iBoot leaves dcpext0 and dcpext1 running the internal DCP's
- * 26B123 image; the boot loader fills these with their firmware memory, as
- * the J773g's, and the display gate then enables their Type-C routes.
- */
-/ {
-	reserved-memory {
-		dcpext0_text: dcpext0-text@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-
-		dcpext0_data: dcpext0-data@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-
-		dcpext0_heap: dcpext0-heap@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-
-		dcpext1_text: dcpext1-text@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-
-		dcpext1_data: dcpext1-data@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-
-		dcpext1_heap: dcpext1-heap@0 {
-			compatible = "apple,asc-mem";
-			reg = <0x0 0x0 0x0 0x4000>;
-			no-map;
-			status = "disabled";
-		};
-	};
-};
-
-&dcpext0 {
-	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
-	memory-region-names = "text", "data", "heap";
-};
-
-&dcpext1 {
-	memory-region = <&dcpext1_text>, <&dcpext1_data>, <&dcpext1_heap>;
-	memory-region-names = "text", "data", "heap";
-};
-
-/*
  * SWDF/SWUF can stay busy without end in CMD1 on the SN201202x Type-C PD
  * controllers (reproduced against a dual-role PD partner), wedging
  * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
