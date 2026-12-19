@@ -19036,6 +19036,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.ext_failsafe = true,
 	.fw_14_7_endpoints = true,
 	.fw27_no_clock_ids = true,
+	.bw_scratch_ram = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {
