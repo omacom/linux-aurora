@@ -517,6 +517,8 @@
  * upscaling, so those two are listed as well.
  */
 &isp0 {
+	/* MLVNR (ispane-j714s.afpp) needs full-resolution config 7; on config 8 the stream hangs. */
+	apple,mlvnr-sensor-config = <8 7>;
 	/delete-node/ sensor-presets;
 
 	sensor-presets {
