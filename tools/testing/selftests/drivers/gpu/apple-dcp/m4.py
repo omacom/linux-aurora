@@ -487,10 +487,16 @@ int main(void)
 
 def prepare(root):
     source = (root / APPLE / 'plane.c').read_text()
+    hw = (root / APPLE / 'dcp-internal.h').read_text()
+    queue = (root / APPLE / 'iomfb.c').read_text()
     return PREFIX + r'''
 #include <stdlib.h>
 struct drm_framebuffer { unsigned refs; };
-struct apple_dcp { bool v26_6; };
+enum { DCP_IOMFB_METHODS_DEFAULT, DCP_IOMFB_METHODS_H17G, DCP_IOMFB_METHODS_H17P_EXTERNAL };
+enum { DCP_V27_VARIANT_COMMON, DCP_V27_VARIANT_H17P };
+enum { UNQUEUED, DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_27_0 };
+struct apple_dcp_hw_data { int iomfb_method_profile, v27_variant; bool external_processor; };
+struct apple_dcp { bool v26_6; int fw_compat; struct apple_dcp_hw_data hw; };
 struct drm_crtc { struct apple_dcp *dcp; };
 struct drm_atomic_commit;
 struct drm_plane_state {
@@ -509,6 +515,7 @@ struct apple_plane_state {
 #define to_apple_crtc(c) (c)
 static struct apple_dcp *platform_get_drvdata(struct apple_dcp *p) { return p; }
 static bool iomfb_is_m4(struct apple_dcp *dcp) { return dcp->v26_6; }
+''' + block(hw, 'static inline bool dcp_hw_is_h17p_external(') + '\n' + block(queue, 'bool iomfb_uses_queue(') + r'''
 static unsigned prepare_calls, allocations, frees;
 static int prepare_error;
 static bool fail_alloc;
@@ -553,8 +560,42 @@ int main(void)
     state.old=NULL;
     assert(!apple_plane_prepare_fb(&plane,&next.base) && !next.retirement);
     assert(prepare_calls==6);
+    /* Only the queued H17P external path owns its own scanout snapshots here. */
+    state.old=&old;
+    next.base.fb=&fb2;
+    dcp.hw.iomfb_method_profile=DCP_IOMFB_METHODS_H17P_EXTERNAL;
+    dcp.fw_compat=DCP_FIRMWARE_H17P;
+    unsigned before=allocations;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(prepare_calls==7 && allocations==before && !next.retirement && fb1.refs==1);
+    dcp.fw_compat=UNQUEUED;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    dcp.hw.iomfb_method_profile=DCP_IOMFB_METHODS_DEFAULT;
+    dcp.fw_compat=DCP_FIRMWARE_V_27_0;
+    dcp.hw.v27_variant=DCP_V27_VARIANT_H17P;
+    /* The internal panel shares the variant. */
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==9 && frees==3);
+    dcp.hw.external_processor=true;
+    fail_alloc=true;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==10 && allocations==4);
+    prepare_error=-EIO;
+    assert(apple_plane_prepare_fb(&plane,&next.base)==-EIO);
+    prepare_error=0;
+    fail_alloc=false;
+    dcp.hw.v27_variant=DCP_V27_VARIANT_COMMON;
+    assert(!apple_plane_prepare_fb(&plane,&next.base));
+    assert(next.retirement && next.retirement->fb==&fb1 && fb1.refs==2);
+    apple_plane_cleanup_fb(&plane,&next.base);
+    assert(!next.retirement && fb1.refs==1 && prepare_calls==12 && frees==4);
     puts("PASS v26_6 keeps real GEM producer preparation without redundant old-FB retirement");
     puts("PASS legacy retirement keeps its reference, cleanup and allocation error behavior");
+    puts("PASS queued H17P external retirement on the legacy profile and firmware 27 variant");
     return 0;
 }
 '''

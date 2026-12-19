@@ -3026,10 +3026,15 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	    macsmc_hwmon_parse_fan_assist(hwmon->dev->of_node, &hwmon->fan_assist))
 		hwmon->fan_assist_valid = true;
 
-	if (hwmon->die_count &&
-	    macsmc_hwmon_parse_die_limits(hwmon->dev->of_node, &hwmon->die_passive_mc,
-					  &hwmon->die_hot_mc))
-		hwmon->die_limits_valid = true;
+	if (hwmon->die_count) {
+		if (macsmc_hwmon_parse_die_limits(hwmon->dev->of_node,
+						  &hwmon->die_passive_mc,
+						  &hwmon->die_hot_mc))
+			hwmon->die_limits_valid = true;
+		else
+			dev_warn_once(hwmon->dev,
+				      "DT missing apple,soc-die-{passive,hot}-millicelsius; macsmc_soc_die has no thermal trips\n");
+	}
 
 	if (!hwmon->curr.count && !hwmon->fan.count &&
 	    !hwmon->power.count && !hwmon->temp.count &&

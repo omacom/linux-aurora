@@ -114,6 +114,14 @@
 			apple,thermal-pressure-key = "mTPL";
 			/* macsmc_soc_die: the SoC hotspot the SMC computes (TCMb, 47.8 C at idle) */
 			apple,soc-die-keys = "TCMb";
+			/*
+			 * SoC die limits from the ADT /arm-io/pmp0/iop-pmp0-nub
+			 * (live J714s, J716c, K114s, K116s ADTs): fast-die-ctrl-ts-avg-temp
+			 * is 100 C (0x640000 in Q16.16) and lts-config carries the 110 C
+			 * hot limit (0x6e).
+			 */
+			apple,soc-die-passive-millicelsius = <100000>;
+			apple,soc-die-hot-millicelsius = <110000>;
 		};
 
 		/*

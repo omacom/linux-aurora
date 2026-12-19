@@ -197,6 +197,10 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "sks: ref-key identity designation failed\n");
             return false;
         }
+        self.sks_unlock_designated_identity(secret)
+    }
+
+    fn sks_unlock_designated_identity(&self, secret: &[u8]) -> bool {
         let Some(user) = crate::sks::DesignateUser::new(crate::SBIO_PROBE_USER_ID) else {
             return false;
         };
@@ -335,22 +339,42 @@ impl SepData {
         (pub_raw.len() == refkey_seal::POINT_LEN).then_some(pub_raw)
     }
 
-    pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
+    fn machine_refkey_path() -> &'static CStr {
         const MACHINE_REFKEY_PATH: &CStr = c"/var/lib/aurora-sep-refkey.bin";
         const MACHINE_REFKEY_V2_PATH: &CStr = c"/var/lib/aurora-sep-refkey-v2.bin";
-        let path = if crate::module_parameters::refkey_v2.value() != 0 {
+        if crate::module_parameters::refkey_v2.value() != 0 {
             MACHINE_REFKEY_V2_PATH
         } else {
             MACHINE_REFKEY_PATH
-        };
-
-        if self.machine_refkey.lock().is_some() {
-            return;
         }
+    }
 
-        let existing = match shim::StoreFile::open_readonly(path) {
-            Ok(file) => Some(file),
-            Err(ENOENT) => None,
+    /// Loads an existing persisted machine ref-key read-only without ever
+    /// provisioning new material. Returns `Err(ENOENT)` only when no file
+    /// exists at the active path.
+    pub(crate) fn load_cached_machine_refkey(&self) -> Result<()> {
+        if self.machine_refkey.lock().is_some() {
+            return Ok(());
+        }
+        let f = shim::StoreFile::open_readonly(Self::machine_refkey_path())?;
+        let sz = f.size().unwrap_or(0);
+        if (1..=8192).contains(&sz) {
+            let mut blob: KVec<u8> = KVec::new();
+            if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
+                && f.read_exact(0, &mut blob).is_ok()
+                && self.cache_machine_refkey(blob)
+            {
+                return Ok(());
+            }
+        }
+        Err(EIO)
+    }
+
+    pub(crate) fn sks_machine_refkey(&self, handle: crate::sks::KeyBagHandle, secret: &[u8]) {
+        let path = Self::machine_refkey_path();
+        match self.load_cached_machine_refkey() {
+            Ok(()) => return,
+            Err(ENOENT) => {}
             Err(error) => {
                 dev_err_ratelimited!(
                     self.dev,
@@ -359,23 +383,6 @@ impl SepData {
                 );
                 return;
             }
-        };
-        if let Some(f) = existing {
-            let sz = f.size().unwrap_or(0);
-            if (1..=8192).contains(&sz) {
-                let mut blob: KVec<u8> = KVec::new();
-                if blob.resize(sz as usize, 0u8, GFP_KERNEL).is_ok()
-                    && f.read_exact(0, &mut blob).is_ok()
-                    && self.cache_machine_refkey(blob)
-                {
-                    return;
-                }
-            }
-            dev_err_ratelimited!(
-                self.dev,
-                "sks: existing machine ref-key is unreadable or invalid; refusing replacement\n"
-            );
-            return;
         }
 
         if self.keystore_only.load(Relaxed) {
@@ -786,6 +793,85 @@ impl SepData {
         let mut owned: KVec<u8> = KVec::new();
         owned.extend_from_slice(reply_blob, GFP_KERNEL)?;
         Ok(owned)
+    }
+
+    fn sks_unlock_variant5(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+        why: &CStr,
+    ) -> bool {
+        let Some(healthy) = self.sks_health_check(why) else {
+            dev_warn_ratelimited!(self.dev, "sks: {}: health check failed\n", why);
+            return false;
+        };
+        let Some(out) = self.sks_send(self.sks_req_change_lock_state(
+            handle,
+            LockState::Unlocked,
+            secret,
+            healthy,
+        )) else {
+            dev_warn_ratelimited!(self.dev, "sks: {}: unlock got no reply\n", why);
+            return false;
+        };
+        if !crate::attest::variant5_unlock_ok(out.reply.status) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: {}: unlock refused (status {}, {} B)\n",
+                why,
+                out.reply.status,
+                out.response.len()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Attestation borrows a previously provisioned machine key without
+    /// provisioning missing material. Prepares and unlocks the existing
+    /// identity keybag inside the boot policy window (matching
+    /// `with_identity_bag`) and unloads the recovered handle on every exit.
+    pub(crate) fn attest_cached_machine(&self, salt: &[u8]) -> Result<KVec<u8>> {
+        crate::attest::validate_dak_salt(salt)?;
+        self.load_cached_machine_refkey()?;
+        let der = {
+            let cache = self.machine_refkey.lock();
+            crate::attest::dak_der(&cache.as_ref().ok_or(ENOENT)?.blob, salt)?
+        };
+        self.wait_for_trusted_ready()?;
+        let _bag = self.key_bag_lock.lock();
+        self.with_identity_keybag(|stored| {
+            let Some((handle, _)) = self.sks_recover(stored) else {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: machine attest could not recover identity keybag\n"
+                );
+                return Err(EIO);
+            };
+            let unlock = || match self.profile.key_store {
+                profile::KeyStore::Variant5 => {
+                    self.sks_unlock_variant5(handle, stored.secret(), c"attest unlock")
+                }
+                profile::KeyStore::Sepos13 { .. } => {
+                    self.sks_prepare_identity_refkey(handle, stored.secret())
+                }
+            };
+            // As in refkey_unseal_cached, reserve the policy window for real root.
+            let unlocked = if self.keystore_only.load(Relaxed) {
+                unlock()
+            } else {
+                crate::xart_guard::policy_window(unlock)
+            };
+            let result = if unlocked {
+                self.sks_readonly_blob_op(
+                    handle, "machine attest", ATTEST_KEY_DAK, ATTEST_GEN_COMMITTED, &der,
+                )
+            } else {
+                Err(EIO)
+            };
+            let _ = self.sks_send(self.sks_req_unload_keybag(handle));
+            result
+        })
     }
 
     /// `/dev/sep-key` attest: strictly read-only system-key (`oska`)

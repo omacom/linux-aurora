@@ -97,19 +97,22 @@ class PolicyWindowTests(unittest.TestCase):
         # after a ref-key create has closed the window for the boot.
         callers = calls(PREPARE)
         self.assertTrue(callers)
-        deferred = 0
+        deferred = set()
         for f, outer, body, at in callers:
             with self.subTest(caller=outer):
                 before = body[:at]
+                if outer in {"refkey_unseal_cached", "attest_cached_machine"}:
+                    self.assertEqual(f, "refkey.rs")
+                    self.assertIn("let unlock = ||", before)
+                    self.assertNotIn("crate::xart_guard::policy_window(", before)
+                    self.assert_unlock_runs_in_the_window_or_the_initrd(body[at:])
+                    deferred.add(outer)
+                    continue
                 if ("crate::xart_guard::policy_window(" in before
                         or "crate::xart_guard::close_policy_window(" in before):
                     continue
-                # The call sits in a closure that is run later.
-                self.assertEqual((f, outer), ("refkey.rs", "refkey_unseal_cached"))
-                self.assertIn("let unlock = || {", before)
-                deferred += 1
-                self.assert_unlock_runs_in_the_window_or_the_initrd(body[at:])
-        self.assertEqual(deferred, 1)
+                self.fail(f"{f}: {outer} designates outside a policy window")
+        self.assertEqual(deferred, {"refkey_unseal_cached", "attest_cached_machine"})
 
     def assert_unlock_runs_in_the_window_or_the_initrd(self, after):
         """`unlock` is run twice: in the window, or bare in the initrd.

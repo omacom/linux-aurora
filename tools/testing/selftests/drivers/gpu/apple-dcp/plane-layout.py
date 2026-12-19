@@ -159,7 +159,7 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_MODE_ROTATE_0 1
 struct platform_device { int unused; };
-struct apple_dcp { int unused; };
+struct apple_dcp { bool external_h17p; };
 struct apple_crtc { struct platform_device *dcp; };
 static struct platform_device host_dcp_pdev;
 static struct apple_dcp host_dcp_inst;
@@ -168,6 +168,7 @@ static bool host_scaling_enabled;
 static unsigned int host_scaling_mode = DRM_MODE_SCALE_ASPECT;
 static struct apple_crtc *to_apple_crtc(void *crtc) { return &host_crtc; }
 static struct apple_dcp *platform_get_drvdata(struct platform_device *pdev) { return pdev == &host_dcp_pdev ? &host_dcp_inst : NULL; }
+static bool dcp_is_external_h17p(const struct apple_dcp *dcp) { return dcp->external_h17p; }
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return false; }
 static bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp,struct drm_framebuffer *fb) { return true; }
 #define to_apple_plane_state(p) container_of(p,struct apple_plane_state,base)
@@ -193,6 +194,7 @@ static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) 
  dst->x2 = dst->x1 + (drm_rect_width(src) >> 16);
  dst->y2 = dst->y1 + (drm_rect_height(src) >> 16);
 }
+#define DRM_PLANE_NO_SCALING (1 << 16)
 #define FRAC_16_16(mult,div) (((mult)<<16)/(div))
 '''
     for name in ('static int drm_calc_scale(',
@@ -217,10 +219,12 @@ static int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_sta
 }
 #endif
 static int last_min_scale, last_max_scale;
+static bool last_can_position;
 static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) {
  int hscale, vscale;
  last_min_scale = min;
  last_max_scale = max;
+ last_can_position = pos;
  if (!s->fb || !s->crtc) {
   s->visible = false;
   return 0;
@@ -311,6 +315,9 @@ static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm
     if 'int apple_surface_describe(' in plane:
         prefix += block(plane, 'int apple_surface_describe(') + '\n'
     prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
+    # A historical --ref must reproduce a layout failure on its own.
+    if ref and 'dcp_is_external_h17p(target)' not in plane:
+        prefix += '#define LEGACY_H17P_REF 1\n'
     return prefix + MAIN
 
 
@@ -497,12 +504,34 @@ int main(int argc,char **argv) {
 #endif
   return 0;
  }
+ if(!strcmp(test,"h17p-external")) {
+#ifdef LEGACY_H17P_REF
+  puts("SKIP historical reference without H17P external policy");
+#else
+  init(&fmt_XRGB8888,3840,2160,DRM_FORMAT_MOD_LINEAR);
+  host_crtc.dcp=&host_dcp_pdev;
+  plane.type=DRM_PLANE_TYPE_PRIMARY;
+  state.base.src=(struct drm_rect){0,0,2477<<16,1394<<16};
+  state.base.dst=(struct drm_rect){0,0,3840,2160};
+  assert(check()==0 && last_can_position);
+  host_dcp_inst.external_h17p=true;
+  assert(check()==-ERANGE);
+  assert(last_min_scale==DRM_PLANE_NO_SCALING && last_max_scale==DRM_PLANE_NO_SCALING);
+  state.base.src=(struct drm_rect){0,0,3840<<16,2160<<16};
+  assert(check()==0 && !last_can_position);
+  plane.type=0; /* non-primary */
+  assert(check()==0 && last_can_position);
+  puts("PASS H17P external scale bounds and primary positioning policy");
+#endif
+  return 0;
+ }
  if(!strcmp(test,"scale-bounds")) {
   init(&fmt_XRGB8888,512,512,DRM_FORMAT_MOD_LINEAR);
   /* Verify non-inverted DRM helper bounds (4x upscale, 2x downscale). */
   state.base.src=(struct drm_rect){0,0,64<<16,64<<16};
   state.base.dst=(struct drm_rect){0,0,256,256};
   assert(check()==0);
+  assert(last_can_position);
   assert(last_min_scale==FRAC_16_16(1,4)&&last_max_scale==FRAC_16_16(2,1));
   /* >4x upscale rejected on X and Y. */
   state.base.src=(struct drm_rect){0,0,63<<16,64<<16};
@@ -673,7 +702,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable', 'scale-bounds', 'scaled-plane')
+         'nonvisible-valid', 'invisible-disable', 'h17p-external', 'scale-bounds', 'scaled-plane')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -691,6 +720,8 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
+    'h17p-external-scale-allowed': ('if (target && dcp_is_external_h17p(target))', 'if (false)'),
+    'h17p-primary-position-allowed': ('plane->type != DRM_PLANE_TYPE_PRIMARY,', 'true,'),
     'inverted-scale-bounds': ('scaled ? 1 : FRAC_16_16(1, 4),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(2, 1),',
                               'scaled ? 1 : FRAC_16_16(1, 2),\n\t\t\t\t\t\t  scaled ? INT_MAX : FRAC_16_16(4, 1),'),
     'post-clip-scale-removed': ('if ((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||\n\t    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2)',

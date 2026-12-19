@@ -906,6 +906,7 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	    crc == AVE_FW_TEXT_CRC_T6040_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8122_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6030_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T6031_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8112_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T8103_26B123 ||
 	    crc == AVE_FW_TEXT_CRC_T6000_26B123 ||

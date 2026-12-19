@@ -9,12 +9,39 @@ title: Apple Secure Enclave Processor
 maintainers:
   - Ryan Murray <ryan@aurorasilicon.org>
 
-description:
+description: |
   The Secure Enclave Processor (SEP) is a coprocessor on Apple SoCs that
   holds device keys, provides a hardware random number generator and runs
   the Touch ID matcher. The bootloader starts it. The operating system talks
   to it through an ASC mailbox and through shared memory that the SEP
   reaches via its own DART.
+
+  A bootloader which has already attached to the running SEP must preserve
+  the session. It MUST omit /chosen/aurora,sep-handoff when live SEP attach
+  did not run. An absent node selects normal attach. An invalid descriptor
+  cannot be treated as absent because repeating registration may strand the
+  enclave. A cold hibernation restore invalidates the saved tree's session.
+
+  Version 1 of /chosen/aurora,sep-handoff (aurora,sep-handoff.yaml) carries
+  version and flags, shmem-pa, shmem-iova and shmem-size, xarm-in-pa,
+  xarm-in-iova, xarm-out-pa, xarm-out-iova and xarm-size, sks-in-pa,
+  sks-in-iova, sks-out-pa, sks-out-iova and sks-size, discovered-endpoints,
+  discovered-messages and sks-seq. The measured boot log and its sealed
+  slot are described by mbl-pa, mbl-size, csr-slot-uuid, csr-slot-flags
+  and csr-digest. All addresses and raw discovery words are big-endian
+  u64. Sizes in bytes, counters, version and flags are big-endian u32.
+  Endpoint IDs, UUID and SHA-384 digest are raw byte arrays.
+
+  Provide six disjoint, 16 KiB-aligned /reserved-memory children, each
+  with reg and no-map, without reusable. The five DMA reservations
+  aurora-sep-shmem, aurora-sep-xarm-in, aurora-sep-xarm-out,
+  aurora-sep-sks-in and aurora-sep-sks-out each have iommu-addresses
+  containing the SEP phandle, the corresponding bus IOVA and the size.
+  The reg address and length must match the physical address and buffer
+  size in the descriptor. Preserve each read/write DART translation.
+  The sixth reservation, aurora-sep-mbl, covers the entire log and has
+  no iommu-addresses or SEP memory-region reference. Its reg length can
+  include padding beyond mbl-size.
 
 properties:
   compatible:
@@ -55,9 +82,19 @@ properties:
           once that is switched off.
 
   memory-region:
-    maxItems: 1
+    minItems: 1
+    maxItems: 6
     description:
-      The SEP firmware carveout, added by the bootloader.
+      Optional firmware carveout first, followed for live handoff by
+      the shmem, xarm-in, xarm-out, sks-in and sks-out reservations in
+      that order.
+
+  memory-region-names:
+    minItems: 1
+    maxItems: 6
+    description:
+      When supplied, preserve the firmware region name and append shmem,
+      xarm-in, xarm-out, sks-in and sks-out in memory-region order.
 
   apple,sep-boot-timeout-ms:
     description:
@@ -67,6 +104,17 @@ properties:
       Depends on the SoC and the signed firmware; when absent the driver uses
       a built-in default.
     default: 5000
+
+  aurora,sep-handoff-version:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description:
+      Highest /chosen/aurora,sep-handoff version that the kernel shipped with
+      this devicetree can take over. A bootloader may attach to the running
+      SEP and publish a handoff only when this is present and covers the
+      version it writes; otherwise it must leave the SEP for the operating
+      system's own attach, because a kernel that cannot read the handoff
+      registers again and the key store stays closed for that boot.
 
   iboot-manifest:
     $ref: /schemas/types.yaml#/definitions/uint8-array

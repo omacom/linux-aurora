@@ -210,7 +210,7 @@ int dcp_dptx_connect_report(struct apple_dcp *dcp, u32 port, bool *released_low)
 int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port);
 int dcp_ext_idle_wake(struct apple_dcp *dcp);
 void dcp_ext_idle_kick(struct apple_dcp *dcp);
-bool dcp_is_external_h17p(struct apple_dcp *dcp);
+bool dcp_is_external_h17p(const struct apple_dcp *dcp);
 bool dcp_is_retained_external(struct apple_dcp *dcp);
 
 int dcp_typec_test_link(struct platform_device *pdev, bool enabled);

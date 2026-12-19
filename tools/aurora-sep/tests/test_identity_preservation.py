@@ -322,12 +322,16 @@ class Preservation(unittest.TestCase):
 
     def test_refkey_requires_genuine_absence(self):
         text=(ROOT/'refkey.rs').read_text()
+        helpers='\n'.join((
+            body(text,'    fn machine_refkey_path('),
+            body(text,'    pub(crate) fn load_cached_machine_refkey('),
+        ))
         method=body(text,'    pub(crate) fn sks_machine_refkey(')
-        self.run_rust(REFKEY.replace('METHOD',method))
-        old=re.sub(r'        let existing = match.*?        if let Some\(f\) = existing \{',
-                   '        if let Ok(f) = shim::StoreFile::open_readonly(path) {',method,flags=re.S)
+        self.run_rust(REFKEY.replace('METHOD',helpers+'\n'+method))
+        old=re.sub(r'        match self\.load_cached_machine_refkey\(\) \{.*?\n        \}',
+                   '        if self.load_cached_machine_refkey().is_ok() { return; }',method,flags=re.S)
         self.assertNotEqual(old,method)
-        self.run_rust(REFKEY.replace('METHOD',old),should_pass=False)
+        self.run_rust(REFKEY.replace('METHOD',helpers+'\n'+old),should_pass=False)
 
     def test_index_requires_complete_record(self):
         method=body((ROOT/'bio.rs').read_text(),'    pub(crate) fn load(store:')

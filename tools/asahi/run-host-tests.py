@@ -1414,7 +1414,10 @@ ASAHI_TESTS = {
                                    'require-fw-resume',
                                    'skip-warm-irq-hw',
                                    'rc-ctl-only',
-                                   'block-non-pipe-rst'), []),
+                                   'block-non-pipe-rst',
+                                   'noirq-skip-rc-check',
+                                   'noirq-port-failed-no-disconnect',
+                                   'noirq-rc-stopped-keep-hib-saved'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1433,7 +1436,8 @@ ASAHI_TESTS = {
                                    'restore-perst-high-while-unpowered',
                                    'pre-commit-port-quiesce',
                                    'quiesce-after-perst',
-                                   'wrong-pme-turn-off-offset'), []),
+                                   'wrong-pme-turn-off-offset',
+                                   'drop-t8103-s2r-noirq'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]

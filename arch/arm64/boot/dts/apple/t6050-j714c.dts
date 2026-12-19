@@ -639,6 +639,7 @@
 
 /* Keep the 14-inch panel dimensions after the Max device overlay. */
 &panel {
+	apple,max-brightness = <600>;
 	width-mm = <302>;
 	height-mm = <196>;
 	adj-height-mm = <189>;

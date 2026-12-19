@@ -110,7 +110,19 @@ static void facts(void)
 	probe_only.regs = NULL;
 	dev.variant = &probe_only;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc = AVE_FW_TEXT_CRC_T6031_26B123;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_boot(&dev) == 0);
+	assert(ave_fw_check_build(&dev) == 0);
+	dev.variant = &ave_t6031_probe_only;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	dev.variant = &ave_t6031;
+	dev.text_crc ^= 1U;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
 	dev.variant = &test_variant;
+	dev.text_crc = 0x87279429;
 	dev.layout = &ave_layout_26a428;
 
 	for (unsigned int codec = 1; codec <= 2; codec++) {

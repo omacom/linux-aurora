@@ -65,6 +65,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 				      unsigned long possible_crtcs, u32 iomfb_surf);
 
 #if IS_ENABLED(CONFIG_KUNIT)
+extern const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs;
 const u32 *apple_plane_primary_formats(bool supports_l10r,
 				       bool supports_xrgb2101010,
 				       bool xrgb_is_alpha, bool xrgb_opaque_x,

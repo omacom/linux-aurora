@@ -17,7 +17,7 @@
   "26B8125": "27.2",
   "26C5035r": "27.3 beta 1"
  },
- "driver_ref": "70e3fa2b",
+ "driver_ref": "91336fecb835",
  "gpu_abi": {
   "25G76": {
    "G16X": {
@@ -1304,6 +1304,46 @@
    "verdict": "MATCH"
   },
   {
+   "builds": [],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6031_14_7_CANONICAL",
+   "value": "0x2e18ad5d",
+   "verdict": "GAP"
+  },
+  {
+   "builds": [
+    "23J220",
+    "23J30"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6031_14_7_RAW",
+   "value": "0x4cd62f12",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6031_25G83",
+   "value": "0xe7254c17",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6031_26B123",
+   "value": "0xd9f7ebdf",
+   "verdict": "MATCH"
+  },
+  {
    "builds": [
     "25G83"
    ],
@@ -1801,6 +1841,16 @@
   },
   {
    "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)",
+   "value": "c30b060100ad4336f8e17fcff8545bbb6f8eaaa00c7f4780ab79784942ba3f88",
+   "verdict": "LOADED"
+  },
+  {
+   "builds": [
     "26B123",
     "26B131"
    ],
@@ -2234,16 +2284,6 @@
    "name": "APPLE_T8132_DCP_26B131_UUID",
    "value": "11B730B3-14E7-3271-BCE4-286253FEA170",
    "verdict": "MATCH"
-  },
-  {
-   "builds": [
-    "25G83"
-   ],
-   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
-   "kind": "gpu-sha256",
-   "name": "Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)",
-   "value": "c30b060100ad4336f8e17fcff8545bbb6f8eaaa00c7f4780ab79784942ba3f88",
-   "verdict": "LOADED"
   }
  ],
  "kind": "ipsw-sweep",
@@ -5719,7 +5759,7 @@
   ]
  },
  "note": "Values computed from Apple restore images and debug kits by the firmware-ABI ingest; traces/fwabi/20261208-ipsw-validation/README.md. Regenerate with the private sweep, do not hand-edit.",
- "run": "r20261212-pr5676",
+ "run": "r20261217-pr5531",
  "tables": {
   "iomfb_h17p.c:dcp_methods": [
    "25F84",

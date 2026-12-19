@@ -2322,6 +2322,9 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	ret = apple_pmp_dram_parse(dev_fwnode(dev), &rep->dram);
 	if (ret && ret != -ENODATA)
 		return dev_err_probe(dev, ret, "invalid DRAM description\n");
+	if (ret == -ENODATA)
+		dev_warn_once(dev,
+			      "DT missing DRAM bandwidth description; DRAM sysfs reporting disabled\n");
 	if (!ret) {
 		ret = devm_device_add_group(dev, &apple_pmp_dram_group);
 		if (ret)

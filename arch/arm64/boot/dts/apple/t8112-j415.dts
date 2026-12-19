@@ -109,6 +109,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		apple,sleep-ssps;
 	};
 };
 

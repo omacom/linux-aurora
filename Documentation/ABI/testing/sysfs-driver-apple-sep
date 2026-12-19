@@ -728,3 +728,37 @@ Description:
 		works clears a stale refusal back to "unknown", and a later
 		unseal that works changes the value to "ready". The value
 		resets to "unknown" when the driver binds.
+
+What:		/sys/bus/platform/devices/<unit>.sep/handoff_active
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		Reads 1 if probe accepted a version 1 Aurora SEP handoff or
+		0 for the normal attach path. The following four read-only
+		attributes exist only when this value is 1. They describe
+		the snapshot taken at probe. Establishing trust requires
+		comparing it with a verified, fresh SEP attestation.
+
+What:		/sys/bus/platform/devices/<unit>.sep/csr_slot_uuid
+What:		/sys/bus/platform/devices/<unit>.sep/csr_slot_flags
+What:		/sys/bus/platform/devices/<unit>.sep/csr_digest
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		The measured boot slot UUID in standard hyphenated form,
+		its flags as a 0x-prefixed 32-bit hexadecimal word, and the
+		final SHA-384 digest as 96 lowercase hexadecimal digits.
+		Each file contains one value followed by a newline.
+
+What:		/sys/bus/platform/devices/<unit>.sep/measured_boot_log
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		Binary AURMBL01 log, identical to ATTEST_MBL_READ_CMD on
+		/dev/sep-attest. The 88-byte header holds the 8-byte magic,
+		version, event count, slot flags, total bytes, 16-byte slot
+		UUID and 48-byte final digest. Each 128-byte record contains
+		a zero-based sequence, event type, verdict, data length,
+		48-byte component digest and 64-byte NUL-padded ASCII name.
+		All integers are little-endian u32. No allocation padding
+		is included. Reads do not issue SEP requests.

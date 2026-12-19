@@ -2338,25 +2338,29 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
-	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
-		ktime_t start = ktime_get();
+	if (pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		if (!device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+			dev_warn_once(tps->dev,
+				      "DT missing apple,sleep-ssps; skipping PD S3 power-state switch\n");
+		} else {
+			ktime_t start = ktime_get();
 
-		guard(mutex)(&tps->lock);
-		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
-		if (!ret)
-			cd321x->ssps_s3_sent = true;
-		/* Without the rules: the lines and their levels as they were */
-		if (!tipd_sleep_ssps_rules(tps) && ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
-		else if (!tipd_sleep_ssps_rules(tps))
-			dev_dbg(tps->dev, "system power state S3\n");
-		else if (ret)
-			dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
-				 ret, ktime_ms_delta(ktime_get(), start));
-		else
-			dev_info(tps->dev, "system power state S3 in %lld ms\n",
-				 ktime_ms_delta(ktime_get(), start));
+			guard(mutex)(&tps->lock);
+			ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+			if (!ret)
+				cd321x->ssps_s3_sent = true;
+			/* Without the rules: the lines and their levels as they were */
+			if (!tipd_sleep_ssps_rules(tps) && ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
+			else if (!tipd_sleep_ssps_rules(tps))
+				dev_dbg(tps->dev, "system power state S3\n");
+			else if (ret)
+				dev_warn(tps->dev, "didn't take system power state S3: %d after %lld ms: sleep refused\n",
+					 ret, ktime_ms_delta(ktime_get(), start));
+			else
+				dev_info(tps->dev, "system power state S3 in %lld ms\n",
+					 ktime_ms_delta(ktime_get(), start));
+		}
 	}
 	/*
 	 * A port controller that did not take S3 refuses the sleep. The one sleep entered after

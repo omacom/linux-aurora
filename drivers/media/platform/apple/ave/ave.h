@@ -32,6 +32,7 @@
 struct debugfs_blob_wrapper;
 struct dentry;
 struct dev_pm_domain_list;
+struct device_node;
 struct iommu_domain;
 struct ave_vb2_mem;
 struct ave_mctf_layout;
@@ -281,6 +282,31 @@ enum ave_opcode {
  * TEXT->DATA link cell at 0x423c zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6001_6070 0x65d16c38
+/*
+ * The M3 Max (T6031, J514c/J516c) build preloaded by the macOS 27.2
+ * (26B123; 27.2.1 26B131 ships it unchanged) stub: AppleAVE2FW 9013.55.1,
+ * TEXT 0x154000 (raw CRC, +0x4234 constant in image, +0x4224 zero),
+ * DATA 0x134000.
+ */
+#define AVE_FW_TEXT_CRC_T6031_26B123 0xd9f7ebdf
+
+/* Validated T6031 encoder MMIO and DART bases for engine identity checks. */
+#define AVE_T6031_AVE0_CODEC_BASE	0x285100000ULL
+#define AVE_T6031_AVE1_CODEC_BASE	0x3c5100000ULL
+#define AVE_T6031_AVE0_DART0_BASE	0x285030000ULL
+#define AVE_T6031_AVE0_DART1_BASE	0x285040000ULL
+#define AVE_T6031_AVE1_DART0_BASE	0x3c5030000ULL
+#define AVE_T6031_AVE1_DART1_BASE	0x3c5040000ULL
+/*
+ * Diagnostics-only T6031 (M3 Max) probe-only firmware identities:
+ * 14.7 (7060.21.0, TEXT 0x104000 / DATA 0x134000, link cell at +0x4234)
+ * and 25G83 (TEXT 0x148000 / DATA 0x134000). Kept outside
+ * ave_known_text_crc[] and ave_layout_for_crc() so neither can boot or encode.
+ */
+#define AVE_FW_TEXT_CRC_T6031_14_7_RAW		0x4cd62f12
+#define AVE_FW_TEXT_CRC_T6031_14_7_CANONICAL	0x2e18ad5d
+#define AVE_FW_TEXT_LINK_CELL_T6031_14_7	0x4234
+#define AVE_FW_TEXT_CRC_T6031_25G83		0xe7254c17
 
 struct ave_ctx;
 
@@ -366,6 +392,20 @@ struct ave_variant {
 	/* Map the named power-control resource in full instead of a fixed span. */
 	bool map_power_control;
 	size_t extra0_size;
+	/*
+	 * When non-zero, ave_dart_audit() requires exactly this many mapped
+	 * DART banks, an in-range translating owner matching root and table
+	 * depth across banks, and zero attached OFF streams.
+	 */
+	u8 expected_darts;
+	/* Require node-local aurora,ave-{text,data}-crc32 without /chosen fallback. */
+	bool require_local_crc;
+	/*
+	 * Enforce strict reply provenance: reject nonzero Process status as a
+	 * protocol error, correlate scalar replies by client and subtype, and
+	 * drain prior completions before reusing a frame slot.
+	 */
+	bool strict_reply;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;
 	/* 6070 Config carries a 64 KiB shared area (T6022). */
@@ -432,8 +472,9 @@ struct ave_dev {
 	/* Config's shared area, for a variant with config_shared */
 	struct ave_buf config_shared;
 	bool module_pinned;
-	/* A 6070 lifecycle command is serialized per logical operation. */
+	/* Non-Complete lifecycle commands are serialized per logical operation. */
 	struct ave_reply expected[AVE_OP_COUNT];
+	struct ave_complete_pending complete_pending;
 	u64 ipc_fw_base;
 	u32 channel_bytes;
 	struct ave_ring ring[AVE_RINGS];
@@ -491,6 +532,8 @@ struct ave_dev {
 	 */
 	void __iomem *dapf;
 	phys_addr_t dapf_phys;
+	bool dart_map_err;
+	unsigned int engine_index;
 	bool witness_unusable;
 	/* Times the MCTF pool CRC changed while no session held it */
 	u32 mctf_pool_changed;
@@ -569,6 +612,8 @@ struct ave_slot {
 	u32 status;
 	u64 dma_faults; /* auxiliary DMA fault count before submit */
 	u32 bitrate; /* bit rate requested for this picture */
+	u64 issue_gen; /* Process commands issued on this slot */
+	u64 drained_gen; /* latest issue proven drained by a Complete barrier */
 	bool busy; /* Process sent, reply pending */
 	bool done; /* reply in, output not delivered yet */
 	bool dma_faulted; /* auxiliary DMA fault fired while frame ran */
@@ -744,11 +789,27 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
-	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_t8140, ave_m3;
+extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6031,
+	ave_t6031_probe_only, ave_t6041, ave_t6050, ave_t8103, ave_t8112,
+	ave_t8122, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
+int ave_t6031_engine_index(u64 codec_base);
+bool ave_t6031_dart_matches_engine(int engine, u64 dart_phys);
+int ave_t6031_check_resources(u64 codec_base, unsigned int n_darts,
+			      const phys_addr_t *dart_phys, bool dart_map_err);
+int ave_fw_read_crc(const struct device_node *np,
+		    const struct device_node *chosen,
+		    const char *name, u32 *crc);
+int ave_fw_read_variant_crc(const struct ave_variant *variant,
+			    const struct device_node *np,
+			    const struct device_node *chosen,
+			    const char *name, u32 *crc);
+const struct ave_variant *ave_fw_guard_variant(const struct ave_variant *v,
+					       bool is_t6031_compat,
+					       bool is_t6031_machine,
+					       bool is_t6034_machine);
 int ave_fw_probe(struct ave_dev *ave);
 bool ave_fw_sizes_match(const struct ave_variant *v, size_t text, size_t data);
 bool ave_fw_known_crc(u32 crc);
@@ -769,7 +830,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 int ave_fw_check_filter(struct ave_dev *ave);
 void ave_fw_remove(struct ave_dev *ave);
 int ave_fw_ensure_running(struct ave_dev *ave);
-int ave_dart_audit(struct ave_dev *ave, const char *when);
+int ave_dart_audit_debugfs(struct ave_dev *ave);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);
 void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m);
@@ -887,6 +948,7 @@ void ave_job_fail(struct ave_ctx *ctx, int err);
 void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
+bool ave_mctf_has_stream(const struct ave_dev *ave, u32 stream);
 int ave_mctf_check_build(struct ave_dev *ave);
 int ave_mctf_cmd_start(struct ave_ctx *ctx);
 int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,

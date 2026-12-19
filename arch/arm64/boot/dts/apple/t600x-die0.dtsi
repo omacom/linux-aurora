@@ -661,6 +661,7 @@
 
 	sep: sep@396400000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x3 0x96400000 0x0 0x6C000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -1011,6 +1012,7 @@
 			<0x4 0x4000000 0 0x1000000>;
 		reg-names = "asc", "sgx";
 		mboxes = <&agx_mbox>;
+		apple,clpc = <&clpc>;
 		power-domains = <&ps_gfx>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 				<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;

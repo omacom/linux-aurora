@@ -224,6 +224,7 @@ static const struct ave_mctf_surface ave_mctf_surfaces_26b123[] = {
 	ALIAS(0x2ae0, 0x2aa0),
 };
 
+static_assert(ARRAY_SIZE(ave_mctf_surfaces_26b123) <= AVE_MCTF_BUFS);
 #undef S
 #undef ALIAS
 
@@ -348,6 +349,12 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
 	 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6030_26B123, 0, true),
+	/*
+	 * M3 Max (T6031), macOS 27.2 (26B123): runs on DART stream 0 (attaching
+	 * stream 15 faults on M3-family DARTs). Kept unqualified until a 27.2
+	 * hardware capture passes on J516c.
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6031_26B123, 0, false),
 	/* M4 Max (T6041), macOS 27.2 (26B123/26B131): captured at 1080p, stream 12 */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, true),
 	/*
@@ -490,6 +497,19 @@ int ave_mctf_build_process(const struct ave_mctf_layout *l, u8 *cmd,
 	return 0;
 }
 
+bool ave_mctf_has_stream(const struct ave_dev *ave, u32 stream)
+{
+	if (!ave->n_darts || stream >= 32)
+		return false;
+	if (ave->variant->expected_darts &&
+	    (ave->dart_map_err || ave->n_darts != ave->variant->expected_darts))
+		return false;
+	for (unsigned int d = 0; d < ave->n_darts; d++)
+		if (!(ave->dart_sid_mask[d] & BIT(stream)))
+			return false;
+	return true;
+}
+
 /*
  * MCTF needs a qualified boot, a qualified MCTF layout for this build and
  * the layout's DART stream attached on every encoder DART.
@@ -504,14 +524,8 @@ int ave_mctf_check_build(struct ave_dev *ave)
 	l = ave_mctf_qualified(ave->text_crc);
 	if (!l)
 		return -EOPNOTSUPP;
-	if (!ave->n_darts)
-		goto no_stream;
-	for (unsigned int d = 0; d < ave->n_darts; d++)
-		if (l->stream >= 32 || !(ave->dart_sid_mask[d] & BIT(l->stream)))
-			goto no_stream;
-	return 0;
-
-no_stream:
+	if (ave_mctf_has_stream(ave, l->stream))
+		return 0;
 	dev_warn_once(ave->dev,
 		      "MCTF disabled: DART stream %u is not attached on every encoder DART\n",
 		      l->stream);

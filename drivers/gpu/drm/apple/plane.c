@@ -529,14 +529,21 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * which is required for correct operation. Partially off-screen
 	 * surfaces may appear corrupted.
 	 *
-	 * DCP does not distinguish plane types in the hardware, so we set
-	 * can_position. If the primary plane does not fill the screen, the
-	 * hardware will fill in zeroes (black).
+	 * H17P's external pipe rejects scaling and requires the primary
+	 * to cover the frame. Check both here so a TEST_ONLY commit can
+	 * fall back to composition. A 1:1 crop covering the CRTC is fine.
 	 */
-	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  scaled ? 1 : FRAC_16_16(1, 4),
-						  scaled ? INT_MAX : FRAC_16_16(2, 1),
-						  true, true);
+	if (target && dcp_is_external_h17p(target))
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  DRM_PLANE_NO_SCALING,
+							  DRM_PLANE_NO_SCALING,
+							  plane->type != DRM_PLANE_TYPE_PRIMARY,
+							  true);
+	else
+		ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+							  scaled ? 1 : FRAC_16_16(1, 4),
+							  scaled ? INT_MAX : FRAC_16_16(2, 1),
+							  true, true);
 	if (ret < 0)
 		return ret;
 
@@ -877,6 +884,7 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 				  struct drm_plane_state *state)
 {
 	struct drm_plane_state *old;
+	struct apple_dcp *dcp;
 	struct dcp_fb_reference *entry;
 	int ret;
 
@@ -888,8 +896,14 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	if (!old || !old->crtc || !old->fb || old->fb == state->fb)
 		return 0;
 
-	/* The M4 backend retains accepted and uncertain scanout itself. */
-	if (iomfb_is_m4(platform_get_drvdata(to_apple_crtc(old->crtc)->dcp)))
+	/*
+	 * M4 and the H17P external queue pin their own scanout. On H17P
+	 * the completed, pending and dropped snapshots cover every surface
+	 * firmware may still read. DRM's old state can instead be a rejected
+	 * present. Retaining each of those until a completion is unbounded.
+	 */
+	dcp = platform_get_drvdata(to_apple_crtc(old->crtc)->dcp);
+	if (iomfb_is_m4(dcp) || (dcp_hw_is_h17p_external(&dcp->hw) && iomfb_uses_queue(dcp)))
 		return 0;
 
 	entry = kzalloc_obj(*entry);
@@ -902,7 +916,7 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	return 0;
 }
 
-static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
+VISIBLE_IF_KUNIT const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
 	.prepare_fb	= apple_plane_prepare_fb,
 	.cleanup_fb	= apple_plane_cleanup_fb,
 	.atomic_check	= apple_plane_atomic_check,

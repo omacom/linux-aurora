@@ -843,6 +843,7 @@
 		/* The enclave must take the sleep request, so its driver has to bind. */
 		sep: sep@3aa600000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x3 0xaa600000 0x0 0x88000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";

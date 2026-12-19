@@ -1663,6 +1663,14 @@
 				 */
 				apple,soc-die-keys = "Tg0f", "Tg0n", "Tg0r", "Te05",
 						     "Tp01", "Tp05", "Tp09", "Tp0D";
+				/*
+				 * SoC die limits from the ADT /arm-io/pmp/iop-pmp-nub
+				 * (live J413 and J473 ADTs): fast-die-ctrl-ts-avg-temp
+				 * is 100 C (0x640000 in Q16.16) and fast-die-ctrl-loop
+				 * targets 110 C (0x6e0000 in Q16.16).
+				 */
+				apple,soc-die-passive-millicelsius = <100000>;
+				apple,soc-die-hot-millicelsius = <110000>;
 
 				/* SoC die temperatures, first: thermal zones index them. */
 				temperature-TCMz {
@@ -1959,6 +1967,7 @@
 		 */
 		sep: sep@25e400000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x5e400000 0x0 0x6C000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";

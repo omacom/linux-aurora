@@ -37,6 +37,7 @@
 
 	sep: sep@29e400000 {
 		compatible = "apple,t6030-sep", "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x2 0x9e400000 0 0x6c000>,
 		      <0x2 0x9e050000 0 0x60000>;
 		mboxes = <&sep_mbox>;

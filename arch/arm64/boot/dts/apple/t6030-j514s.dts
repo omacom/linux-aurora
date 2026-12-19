@@ -120,4 +120,28 @@
 	firmware-name = "apple/mesacal-j514s.bin";
 };
 
+/* The SMC PMU's event names (J514s ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+&hpm0 {
+	apple,sleep-ssps;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+};
+
+&hpm2 {
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

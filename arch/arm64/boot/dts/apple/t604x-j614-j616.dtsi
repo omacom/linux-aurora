@@ -2777,6 +2777,12 @@
 	apple,camera-indicator-surface = <3>;
 
 	panel: panel {
+		/*
+		 * User-accessible SDR maximum in nits from the ADT /backlight
+		 * user-accessible-max-nits (0x02580000 in Q16.16 = 600 nits),
+		 * matching t6041-j614c-j616c.dtsi.
+		 */
+		apple,max-brightness = <600>;
 		status = "disabled";
 	};
 };

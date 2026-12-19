@@ -1485,6 +1485,14 @@
 	apple,platform-id = <3>;
 };
 
+/* The SMC PMU's event names (J314s/J316s/J314c/J316c ADTs, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 10 11 12 14 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "sdconn", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 &pmp_report_isp_sys {
 	status = "okay";
 };
