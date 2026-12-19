@@ -1746,6 +1746,588 @@ static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
 }
 
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+struct apple_sleep_test_cs {
+	struct of_changeset cs;
+	bool applied;
+};
+
+static void apple_sleep_test_cs_release(void *data)
+{
+	struct apple_sleep_test_cs *t = data;
+
+	if (t->applied)
+		of_changeset_revert(&t->cs);
+	of_changeset_destroy(&t->cs);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(apple_sleep_test_node_put, of_node_put, struct device_node *);
+
+static struct device_node *apple_sleep_test_node(struct kunit *test, struct of_changeset *cs,
+						 struct device_node *parent, const char *name)
+{
+	struct device_node *np = of_changeset_create_node(cs, parent, name);
+
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_sleep_test_node_put, np), 0);
+	return np;
+}
+
+struct apple_sleep_test_iomap {
+	unsigned long mapped_mask;
+	unsigned long unmapped_mask;
+	unsigned int maps;
+	unsigned int unmaps;
+	unsigned int double_unmaps;
+	unsigned int unknown_unmaps;
+	unsigned int calls;
+	unsigned int fail_at;
+};
+
+static struct apple_sleep_test_iomap *apple_sleep_test_iomap_ctx;
+
+static void apple_sleep_test_iomap_clear(void *data)
+{
+	apple_sleep_test_iomap_ctx = NULL;
+}
+
+static void __iomem *apple_sleep_test_of_iomap_stub(struct device_node *np,
+						    int index)
+{
+	struct apple_sleep_test_iomap *ctx = apple_sleep_test_iomap_ctx;
+	unsigned int bit;
+
+	ctx->calls++;
+	if (ctx->fail_at && ctx->calls == ctx->fail_at)
+		return NULL;
+	bit = ctx->maps++;
+	if (bit < BITS_PER_LONG)
+		ctx->mapped_mask |= BIT(bit);
+	return (void __iomem *)(uintptr_t)(0x100000UL + (bit + 1UL) * 0x1000UL);
+}
+
+static void apple_sleep_test_iounmap_stub(void *base)
+{
+	struct apple_sleep_test_iomap *ctx = apple_sleep_test_iomap_ctx;
+	uintptr_t addr = (uintptr_t)base;
+	unsigned int bit;
+
+	if (addr < 0x101000UL || ((addr - 0x100000UL) % 0x1000UL) != 0) {
+		ctx->unknown_unmaps++;
+		return;
+	}
+	bit = (addr - 0x100000UL) / 0x1000UL - 1;
+	if (bit >= BITS_PER_LONG || !(ctx->mapped_mask & BIT(bit))) {
+		ctx->unknown_unmaps++;
+		return;
+	}
+	if (ctx->unmapped_mask & BIT(bit)) {
+		ctx->double_unmaps++;
+		return;
+	}
+	ctx->unmapped_mask |= BIT(bit);
+	ctx->unmaps++;
+}
+
+static struct apple_sleep_test_iomap *
+apple_sleep_test_iomap_init(struct kunit *test)
+{
+	struct apple_sleep_test_iomap *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	apple_sleep_test_iomap_ctx = ctx;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_sleep_test_iomap_clear,
+						  NULL),
+			0);
+	kunit_activate_static_stub(test, apple_sleep_of_iomap,
+				   apple_sleep_test_of_iomap_stub);
+	kunit_activate_static_stub(test, apple_sleep_iounmap,
+				   apple_sleep_test_iounmap_stub);
+	return ctx;
+}
+
+static struct device *apple_sleep_test_dev_setup(struct kunit *test,
+						 struct device_node *of_node)
+{
+	struct device *dev = kunit_device_register(test, "apple-sleep-res");
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->of_node = of_node;
+	return dev;
+}
+
+static void apple_sleep_test_map_displays_unwind(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const u32 disp_reg[2] = { 0x7f200000, 0x1000 };
+	struct apple_sleep_test_iomap *iomap;
+	struct apple_sleep_test_cs *tree;
+	struct device_node *box, *sleep_np, *disp0, *disp1;
+	struct apple_sleep_soc soc = {};
+	struct apple_sleep *s;
+	struct device *dev;
+	u32 phandles[2];
+	unsigned int kref0, kref1;
+	void *group;
+	char name[48];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	iomap = apple_sleep_test_iomap_init(test);
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_sleep_test_cs_release,
+						  tree),
+			0);
+
+	id = atomic_inc_return(&instance);
+	phandles[0] = 0x7f100000U + id * 4;
+	phandles[1] = 0x7f100001U + id * 4;
+	snprintf(name, sizeof(name), "kunit-sleep-disp-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	disp0 = apple_sleep_test_node(test, &tree->cs, box, "dcp0@7f200000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, disp0, "reg-names",
+							   "coproc"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&tree->cs, disp0, "reg",
+							      disp_reg, ARRAY_SIZE(disp_reg)), 0);
+
+	disp1 = apple_sleep_test_node(test, &tree->cs, box, "dcp1@7f201000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, disp1, "reg-names",
+							   "other"), 0);
+
+	sleep_np = apple_sleep_test_node(test, &tree->cs, box, "sleep-controller");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, sleep_np,
+							"apple,display-coprocessors",
+							phandles, ARRAY_SIZE(phandles)),
+			0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+	disp0->phandle = phandles[0];
+	disp1->phandle = phandles[1];
+
+	dev = apple_sleep_test_dev_setup(test, sleep_np);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	soc.ndisp = 2;
+	s->dev = dev;
+	s->soc = &soc;
+
+	kref0 = kref_read(&disp0->kobj.kref);
+	kref1 = kref_read(&disp1->kobj.kref);
+
+	/* Second display misses reg-names="coproc": devres unwind frees disp0+disp1. */
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_EXPECT_LT(test, apple_sleep_map_displays(s), 0);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&disp0->kobj.kref), kref0 + 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&disp1->kobj.kref), kref1 + 1);
+	devres_release_group(dev, group);
+
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, iomap->maps);
+	KUNIT_EXPECT_EQ(test, iomap->double_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, iomap->unknown_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&disp0->kobj.kref), kref0);
+	KUNIT_EXPECT_EQ(test, kref_read(&disp1->kobj.kref), kref1);
+}
+
+static void apple_sleep_test_map_apcie_fallback_and_unwind(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const char *const apcie_names[] = {
+		"axi2af", "cio3pll", "clkgen", "phy-block",
+		"rc", "phy-ip", "port0", "phy0", "port1",
+	};
+	static const u32 apcie_regs[] = {
+		0x7f210000, 0x1000, 0x7f211000, 0x1000, 0x7f212000, 0x1000,
+		0x7f213000, 0x1000, 0x7f214000, 0x1000, 0x7f215000, 0x1000,
+		0x7f216000, 0x1000, 0x7f217000, 0x1000, 0x7f218000, 0x1000,
+	};
+	static const u32 axi_tunable[] = { 0x0, 0x0, 0x1, 0x1 };
+	static const u32 phy_tunable[] = { 0x0, 0x0, 0x1, 0x1 };
+	static const u32 pci0_reg[] = { 0x00000000, 0, 0, 0, 0 };
+	static const u32 pci1_reg[] = { 0x00000800, 0, 0, 0, 0 };
+	static const char *const eng_names[] = { "engine", "fabric" };
+	static const u32 eng_regs[] = { 0x7f220000, 0x1000, 0x7f221000, 0x1000 };
+	struct apple_sleep_test_iomap *iomap;
+	struct apple_sleep_test_cs *tree;
+	struct device_node *box, *sleep_np, *apcie_np, *eng_np, *p0, *p1;
+	struct apple_sleep_soc soc = {};
+	struct apple_sleep *s;
+	struct device *dev;
+	u32 ph_apcie, ph_eng;
+	unsigned int kref_apcie, kref_eng;
+	void *group;
+	char name[48];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	iomap = apple_sleep_test_iomap_init(test);
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_sleep_test_cs_release,
+						  tree),
+			0);
+
+	id = atomic_inc_return(&instance);
+	ph_apcie = 0x7f110000U + id * 4;
+	ph_eng = 0x7f110001U + id * 4;
+	snprintf(name, sizeof(name), "kunit-sleep-apcie-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	eng_np = apple_sleep_test_node(test, &tree->cs, box, "piodma@7f220000");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_string_array(&tree->cs, eng_np, "reg-names",
+							   eng_names, ARRAY_SIZE(eng_names)),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, eng_np, "reg",
+							eng_regs, ARRAY_SIZE(eng_regs)),
+			0);
+
+	apcie_np = apple_sleep_test_node(test, &tree->cs, box, "pcie@7f210000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, apcie_np, "#address-cells", 3),
+			0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, apcie_np, "#size-cells", 2), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_string_array(&tree->cs, apcie_np, "reg-names",
+							   apcie_names, ARRAY_SIZE(apcie_names)),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, apcie_np, "reg",
+							apcie_regs, ARRAY_SIZE(apcie_regs)),
+			0);
+	/* Provide axi2af + phy tunables, omit cio3pll/clkgen/phy-ip tunables -> fallback. */
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, apcie_np, "apple,tunable-axi2af",
+							axi_tunable, ARRAY_SIZE(axi_tunable)),
+			0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, apcie_np, "apple,tunable-phy",
+							phy_tunable, ARRAY_SIZE(phy_tunable)),
+			0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, apcie_np, "apple,piodma",
+							ph_eng), 0);
+
+	/* Slot 0 has port0 + phy0; slot 1 has port1 only (partial pair must unmap). */
+	p0 = apple_sleep_test_node(test, &tree->cs, apcie_np, "pci@0,0");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, p0, "reg",
+							pci0_reg, ARRAY_SIZE(pci0_reg)),
+			0);
+	p1 = apple_sleep_test_node(test, &tree->cs, apcie_np, "pci@1,0");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, p1, "reg",
+							pci1_reg, ARRAY_SIZE(pci1_reg)),
+			0);
+
+	sleep_np = apple_sleep_test_node(test, &tree->cs, box, "sleep-controller");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, sleep_np, "apple,apcie",
+							ph_apcie), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+	apcie_np->phandle = ph_apcie;
+	eng_np->phandle = ph_eng;
+
+	dev = apple_sleep_test_dev_setup(test, sleep_np);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = dev;
+	s->soc = &soc;
+
+	kref_apcie = kref_read(&apcie_np->kobj.kref);
+	kref_eng = kref_read(&eng_np->kobj.kref);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	apple_sleep_map_apcie(s);
+
+	/* All 6 core blocks cleared & immediately unmapped on incomplete tunables. */
+	KUNIT_EXPECT_NULL(test, s->apcie_axi);
+	KUNIT_EXPECT_NULL(test, s->apcie_cio3pll);
+	KUNIT_EXPECT_NULL(test, s->apcie_clkgen);
+	KUNIT_EXPECT_NULL(test, s->apcie_phy);
+	KUNIT_EXPECT_NULL(test, s->apcie_rc);
+	KUNIT_EXPECT_NULL(test, s->apcie_phy_ip);
+	/* Only port0+phy0 and engine+fabric remain mapped (4 live mappings). */
+	KUNIT_EXPECT_EQ(test, s->napcie_ports, 1U);
+	KUNIT_EXPECT_NOT_NULL(test, s->apcie_engine);
+	KUNIT_EXPECT_NOT_NULL(test, s->apcie_fabric);
+	KUNIT_EXPECT_EQ(test, iomap->maps - iomap->unmaps, 4U);
+	KUNIT_EXPECT_EQ(test, iomap->double_unmaps, 0U);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, iomap->maps);
+	KUNIT_EXPECT_EQ(test, iomap->double_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, iomap->unknown_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&apcie_np->kobj.kref), kref_apcie);
+	KUNIT_EXPECT_EQ(test, kref_read(&eng_np->kobj.kref), kref_eng);
+}
+
+static void apple_sleep_test_map_pins_and_debug_port_unwind(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const u32 pins_reg[] = { 0x7f230000, 0x1000 };
+	static const u32 spmi_reg[] = { 0x7f240000, 0x1000 };
+	struct apple_sleep_test_iomap *iomap;
+	struct apple_sleep_test_cs *tree;
+	struct device_node *box, *sleep_np, *pins_np, *spmi_np, *hpm_np;
+	struct apple_sleep_soc soc = {};
+	struct apple_sleep *s;
+	struct device *dev;
+	u32 ph_pins, ph_hpm;
+	unsigned int kref_pins, kref_spmi, kref_hpm;
+	void *group;
+	char name[48];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	iomap = apple_sleep_test_iomap_init(test);
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_sleep_test_cs_release,
+						  tree),
+			0);
+
+	id = atomic_inc_return(&instance);
+	ph_pins = 0x7f120000U + id * 4;
+	ph_hpm = 0x7f120001U + id * 4;
+	snprintf(name, sizeof(name), "kunit-sleep-pins-dbg-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	pins_np = apple_sleep_test_node(test, &tree->cs, box, "pinctrl@7f230000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, pins_np, "apple,npins", 32), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, pins_np, "reg",
+							pins_reg, ARRAY_SIZE(pins_reg)),
+			0);
+
+	spmi_np = apple_sleep_test_node(test, &tree->cs, box, "spmi@7f240000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, spmi_np, "#address-cells", 1),
+			0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, spmi_np, "#size-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, spmi_np, "reg",
+							spmi_reg, ARRAY_SIZE(spmi_reg)),
+			0);
+
+	hpm_np = apple_sleep_test_node(test, &tree->cs, spmi_np, "hpm@5");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, hpm_np, "reg", 5), 0);
+
+	sleep_np = apple_sleep_test_node(test, &tree->cs, box, "sleep-controller");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, sleep_np, "apple,pinctrl",
+							ph_pins), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, sleep_np, "apple,debug-port",
+							ph_hpm), 0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+	pins_np->phandle = ph_pins;
+	hpm_np->phandle = ph_hpm;
+
+	dev = apple_sleep_test_dev_setup(test, sleep_np);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = dev;
+	s->soc = &soc;
+
+	kref_pins = kref_read(&pins_np->kobj.kref);
+	kref_spmi = kref_read(&spmi_np->kobj.kref);
+	kref_hpm = kref_read(&hpm_np->kobj.kref);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	apple_sleep_map_pins(s);
+	apple_sleep_map_debug_port(s);
+
+	KUNIT_EXPECT_NOT_NULL(test, s->pins);
+	KUNIT_EXPECT_PTR_EQ(test, s->pins_np, pins_np);
+	KUNIT_EXPECT_NOT_NULL(test, s->hpm_spmi);
+	KUNIT_EXPECT_PTR_EQ(test, s->hpm_np, hpm_np);
+	KUNIT_EXPECT_EQ(test, s->hpm_sid, 5U);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 2U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pins_np->kobj.kref), kref_pins + 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&hpm_np->kobj.kref), kref_hpm + 1);
+	KUNIT_EXPECT_EQ(test, kref_read(&spmi_np->kobj.kref), kref_spmi);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 2U);
+	KUNIT_EXPECT_EQ(test, iomap->double_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, iomap->unknown_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, kref_read(&pins_np->kobj.kref), kref_pins);
+	KUNIT_EXPECT_EQ(test, kref_read(&hpm_np->kobj.kref), kref_hpm);
+	KUNIT_EXPECT_EQ(test, kref_read(&spmi_np->kobj.kref), kref_spmi);
+}
+
+static void apple_sleep_test_gate_prepare_refcount_and_release(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	static const u32 asc_reg[] = { 0x7f250000, 0x1000 };
+	struct apple_sleep_test_iomap *iomap;
+	struct apple_sleep_test_cs *tree;
+	struct device_node *box, *coproc_a, *coproc_b;
+	struct apple_sleep_gate_coproc gates[1] = {};
+	struct apple_sleep_soc soc = {};
+	struct apple_sleep *s;
+	struct device *dev;
+	void __iomem *first_asc;
+	unsigned int kref_a, kref_b;
+	void *group;
+	char box_name[48], path_a[96], path_b[96];
+	int id;
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	iomap = apple_sleep_test_iomap_init(test);
+	tree = kunit_kzalloc(test, sizeof(*tree), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tree);
+	of_changeset_init(&tree->cs);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_sleep_test_cs_release,
+						  tree),
+			0);
+
+	id = atomic_inc_return(&instance);
+	snprintf(box_name, sizeof(box_name), "kunit-sleep-gate-%d", id);
+	box = apple_sleep_test_node(test, &tree->cs, of_root, box_name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#address-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(&tree->cs, box, "#size-cells", 1), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_bool(&tree->cs, box, "ranges"), 0);
+
+	coproc_a = apple_sleep_test_node(test, &tree->cs, box, "dcp-a@7f250000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, coproc_a, "reg-names",
+							   "coproc"), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, coproc_a, "reg",
+							asc_reg, ARRAY_SIZE(asc_reg)),
+			0);
+
+	coproc_b = apple_sleep_test_node(test, &tree->cs, box, "dcp-b@7f251000");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(&tree->cs, coproc_b, "reg-names",
+							   "coproc"), 0);
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_u32_array(&tree->cs, coproc_b, "reg",
+							asc_reg, ARRAY_SIZE(asc_reg)),
+			0);
+
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&tree->cs), 0);
+	tree->applied = true;
+
+	snprintf(path_a, sizeof(path_a), "/%s/dcp-a@7f250000", box_name);
+	snprintf(path_b, sizeof(path_b), "/%s/dcp-b@7f251000", box_name);
+	gates[0].path = path_a;
+	gates[0].must_stop = true;
+	soc.gate_coprocs = gates;
+	soc.ngate_coprocs = 1;
+
+	dev = apple_sleep_test_dev_setup(test, box);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = dev;
+	s->soc = &soc;
+
+	kref_a = kref_read(&coproc_a->kobj.kref);
+	kref_b = kref_read(&coproc_b->kobj.kref);
+
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, group);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, apple_sleep_gates_release, s), 0);
+
+	/* First prepare takes a reference on coproc_a and maps its ASC once. */
+	apple_sleep_gate_prepare(s);
+	KUNIT_ASSERT_EQ(test, s->gate_count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, s->gate[0].np, coproc_a);
+	KUNIT_EXPECT_NOT_NULL(test, s->gate[0].asc);
+	first_asc = s->gate[0].asc;
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_a->kobj.kref), kref_a + 1);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 1U);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 0U);
+
+	/* Repeated prepare (subsequent suspend) reuses node ref and mapping without growth. */
+	apple_sleep_gate_prepare(s);
+	KUNIT_EXPECT_EQ(test, s->gate_count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, s->gate[0].np, coproc_a);
+	KUNIT_EXPECT_PTR_EQ(test, s->gate[0].asc, first_asc);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_a->kobj.kref), kref_a + 1);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 1U);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 0U);
+
+	/* Switching slot target releases coproc_a's ref/mapping before taking coproc_b. */
+	gates[0].path = path_b;
+	apple_sleep_gate_prepare(s);
+	KUNIT_EXPECT_EQ(test, s->gate_count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, s->gate[0].np, coproc_b);
+	KUNIT_EXPECT_NOT_NULL(test, s->gate[0].asc);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_a->kobj.kref), kref_a);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_b->kobj.kref), kref_b + 1);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 2U);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 1U);
+
+	/* Vanished node under strict inventory clears the slot without leaking ref/MMIO. */
+	soc.strict_gate_inventory = true;
+	gates[0].path = "/kunit-sleep-nonexistent-coproc";
+	apple_sleep_gate_prepare(s);
+	KUNIT_EXPECT_EQ(test, s->gate_count, 1U);
+	KUNIT_EXPECT_NULL(test, s->gate[0].np);
+	KUNIT_EXPECT_NULL(test, s->gate[0].asc);
+	KUNIT_EXPECT_TRUE(test, s->gate[0].strict_unbound);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_b->kobj.kref), kref_b);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 2U);
+
+	/* Re-populate coproc_b, then verify single devm release frees ref and MMIO cleanly. */
+	soc.strict_gate_inventory = false;
+	gates[0].path = path_b;
+	apple_sleep_gate_prepare(s);
+	KUNIT_EXPECT_EQ(test, s->gate_count, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, s->gate[0].np, coproc_b);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_b->kobj.kref), kref_b + 1);
+	KUNIT_EXPECT_EQ(test, iomap->maps, 3U);
+
+	devres_release_group(dev, group);
+	KUNIT_EXPECT_EQ(test, s->gate_count, 0U);
+	KUNIT_EXPECT_NULL(test, s->gate[0].np);
+	KUNIT_EXPECT_NULL(test, s->gate[0].asc);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_a->kobj.kref), kref_a);
+	KUNIT_EXPECT_EQ(test, kref_read(&coproc_b->kobj.kref), kref_b);
+	KUNIT_EXPECT_EQ(test, iomap->unmaps, 3U);
+	KUNIT_EXPECT_EQ(test, iomap->double_unmaps, 0U);
+	KUNIT_EXPECT_EQ(test, iomap->unknown_unmaps, 0U);
+}
+#endif
+
 static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 {
 	struct apple_sleep *s;
@@ -2208,6 +2790,12 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
+#if IS_ENABLED(CONFIG_OF_DYNAMIC)
+	KUNIT_CASE(apple_sleep_test_map_displays_unwind),
+	KUNIT_CASE(apple_sleep_test_map_apcie_fallback_and_unwind),
+	KUNIT_CASE(apple_sleep_test_map_pins_and_debug_port_unwind),
+	KUNIT_CASE(apple_sleep_test_gate_prepare_refcount_and_release),
+#endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
