@@ -60,7 +60,7 @@ class HdcpClientChecks(unittest.TestCase):
         self.assertIn("this.ool_slots()", resume_fn)
         self.assertIn("this.wake_all_waiters();", resume_fn)
         remove_fn = sep[sep.index("fn remove(&self)"):]
-        self.assertEqual(remove_fn.count("self.wake_all_waiters();"), 2)
+        self.assertEqual(remove_fn.count("self.wake_all_waiters();"), 3)
         self.assertIn("self.ool_slots()", remove_fn)
 
     def test_hdcp_uses_runtime_enumeration_and_ool_sync(self):
