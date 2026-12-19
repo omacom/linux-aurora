@@ -57,6 +57,7 @@ static struct write_event writes[16];
 static unsigned n_writes, fail_phase, failures, waits;
 static u32 capabilities;
 #define BCM4377_TIMEOUT 1000
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lower_32_bits(v) ((u32)(v))
 #define upper_32_bits(v) ((u32)((u64)(v)>>32))
 #define dev_dbg(...) ((void)0)

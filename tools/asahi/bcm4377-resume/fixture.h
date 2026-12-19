@@ -57,6 +57,10 @@ static int bacmp(const bdaddr_t *a,const bdaddr_t *b) { return memcmp(a,b,6); }
 struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
 struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
+struct bcm4377_transfer_ring {
+	bool enabled;
+	pthread_mutex_t lock;
+};
 struct ring { bool enabled; };
 struct pci_dev;
 struct device { struct pci_dev *pci; };
@@ -81,7 +85,10 @@ struct bcm4377_data {
 	uint64_t dma_window_base;
 	bool resume_guarded, resume_recovering;
 	struct work_struct resume_work, power_lost_work;
- struct ring acl_d2h_ring,acl_h2d_ring,sco_d2h_ring,sco_h2d_ring,hci_d2h_ring,hci_h2d_ring,sco_event_ring,sco_ack_ring,hci_acl_event_ring,hci_acl_ack_ring;
+	struct bcm4377_transfer_ring acl_d2h_ring, acl_h2d_ring, sco_d2h_ring,
+		sco_h2d_ring, hci_d2h_ring, hci_h2d_ring;
+	struct ring sco_event_ring, sco_ack_ring, hci_acl_event_ring,
+		hci_acl_ack_ring;
 };
 static int cal_count,ptb_count,reset_count,open_count,queued_count,addr_count,cal_failures,ptb_error,addr_error,reset_error,rings_error,close_error;
 static int rebind_count;
@@ -106,7 +113,12 @@ static void release_firmware(const struct firmware *f) { assert(f==&fw); }
 static int bcm4377_check_bdaddr(struct bcm4377_data *b) { return 0; }
 static unsigned int rom_cfg_calls;
 static int bcm4377_init_cfg(struct bcm4377_data *b) { rom_cfg_calls++; return 0; }
-static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
+static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,
+					 struct bcm4377_transfer_ring *r)
+{
+	r->enabled = false;
+	return close_error;
+}
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int locked_resets;

@@ -39,6 +39,12 @@ int main(int argc,char **argv) {
 	active = &b;
 	pci.data = &b;
 	pthread_mutex_init(&b.resume_lock, NULL);
+	pthread_mutex_init(&b.acl_d2h_ring.lock, NULL);
+	pthread_mutex_init(&b.acl_h2d_ring.lock, NULL);
+	pthread_mutex_init(&b.sco_d2h_ring.lock, NULL);
+	pthread_mutex_init(&b.sco_h2d_ring.lock, NULL);
+	pthread_mutex_init(&b.hci_d2h_ring.lock, NULL);
+	pthread_mutex_init(&b.hci_h2d_ring.lock, NULL);
 	if (bcm4377_resume_recovery_supported(&b))
 		h.reset = bcm4377_hci_timeout;
  bdaddr_t own={{2,3,4,5,6,7}},setup={{8,9,10,11,12,13}},pub={{14,15,16,17,18,19}};b.bdaddr=own;h.setup_addr=setup;h.public_addr=pub;
@@ -100,7 +106,17 @@ int main(int argc,char **argv) {
  case 24: resume_cycle(&dev);bcm4377_hci_timeout(&h);deliver_work(&b);bcm4377_hci_unregister_dev(&h);assert(unregistered==1&&!reset_count&&!request.fn);break;
  case 25: resume_cycle(&dev);allocation_error=true;recover(&b);allocation_error=false;recover(&b);assert(!reset_count&&!request.fn);break;
  case 26: resume_cycle(&dev);submit_error=-ENODEV;recover(&b);submit_error=0;recover(&b);assert(!reset_count&&!request.fn);break;
- case 27: suspend_error=-EBUSY;assert(bcm4377_suspend(&dev)==-EBUSY);assert(!quiesces&&!b.resume_powered);recover(&b);assert(!reset_count&&(h.flags&HCI_UP));suspend_error=0;resume_cycle(&dev);recover(&b);assert(reset_count==1);break;
+	case 27:
+		suspend_error = -EBUSY;
+		assert(bcm4377_suspend(&dev) == -EBUSY);
+		assert(!quiesces && !b.resume_powered && !b.resume_blocked);
+		recover(&b);
+		assert(!reset_count && rebind_count == 1 && (h.flags & HCI_UP));
+		suspend_error = 0;
+		resume_cycle(&dev);
+		recover(&b);
+		assert(reset_count == 1);
+		break;
  case 28: resume_cycle(&dev);recover(&b);resume_cycle(&dev);recover(&b);assert(reset_count==2&&cal_count==2&&addr_count==2);break;
  case 29: h.flags=HCI_SETUP|HCI_AUTO_OFF;cal_failures=1;assert(bcm4377_hci_setup(&h)==-ETIMEDOUT);bcm4377_hci_close(&h);assert(b.setup_retry_pending&&b.setup_retry_work.work.queued);assert(!reset_count&&!b.resume_work.queued);break;
  case 30: resume_cycle(&dev);b.bdaddr=zero;recover(&b);assert(!bacmp(&h.bdaddr,&setup));break;
@@ -506,11 +522,25 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_suspend(&dev));
 		assert(reset_count == 1 && !active_running && b.resume_blocked);
 		break;
+	case 71:
+		/* Deep sleep clears an exhausted guarded epoch and unblocks recovery. */
+		resume_cycle(&dev);
+		recover(&b);
+		assert(reset_count == 1 && b.resume_guarded && !rebind_count);
+		firmware_resume = true;
+		resume_cycle(&dev);
+		assert(!b.resume_blocked && !b.resume_guarded && !b.resume_armed);
+		run_power_lost_work(&b);
+		assert(reset_count == 2 && !b.resume_blocked && !b.resume_guarded);
+		recover(&b);
+		assert(reset_count == 2 && rebind_count == 1);
+		break;
  default:abort();
  }
-	if ((control >= 3 && control <= 6) || control == 32 ||
+	if ((control >= 3 && control <= 6) || control == 27 || control == 32 ||
 	    control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50) || control == 57)
+	    (control >= 48 && control <= 50) || control == 57 ||
+	    control == 71)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);
