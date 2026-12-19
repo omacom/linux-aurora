@@ -889,6 +889,119 @@ static void bcm4377_open_reset_removing_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->own_reset);
 }
 
+static struct hci_dev *bcm4377_test_init_resume_recovery(struct kunit *test,
+							 struct bcm4377_data *bcm4377)
+{
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->hw = &bcm4377_hw_variants[BCM4378];
+	spin_lock_init(&bcm4377->resume_lock);
+	INIT_WORK(&bcm4377->resume_work, bcm4377_resume_recovery_work);
+	INIT_WORK(&bcm4377->power_lost_work, bcm4377_power_lost_work);
+	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
+	/* Nonzero sentinel lets bcm4377_queue_rebind() record hits without PCI rebind. */
+	bcm4377->dma_window_base = 1;
+	set_bit(HCI_UP, &hdev->flags);
+	return hdev;
+}
+
+/*
+ * After a deep sleep that takes the power-lost resume path, timeout recovery
+ * must be unblocked once power_lost_work is queued, while still deferring
+ * rebind until firmware boot finishes.
+ */
+static void bcm4377_resume_power_lost_unblocks_timeout_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_init_resume_recovery(test, bcm4377);
+	int i;
+
+	bcm4377->resume_epoch = 3;
+	bcm4377->resume_armed = true;
+	bcm4377->resume_guarded = true;
+
+	bcm4377_resume_recovery_stop(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->resume_blocked);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_armed);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_guarded);
+	KUNIT_EXPECT_EQ(test, bcm4377->resume_epoch, 4ULL);
+
+	/* Timeouts while suspended stay blocked. */
+	bcm4377_hci_timeout(hdev);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	/* Hold req_lock so power_lost_work blocks at boot entry during the check. */
+	hci_req_sync_lock(hdev);
+	KUNIT_ASSERT_EQ(test, bcm4377_resume_power_lost(&ctx->pdev->dev, bcm4377), 0);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_blocked);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_guarded);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+
+	/* Let power_lost_work enter bcm4377_recover_power_lost() and block on req_lock. */
+	for (i = 0; i < 200 && !READ_ONCE(bcm4377->power_lost_booting); i++)
+		usleep_range(500, 1000);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(bcm4377->power_lost_booting));
+
+	/* Timeout while firmware is still booting after sleep does not rebind. */
+	bcm4377_hci_timeout(hdev);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	/* Model boot completion and drain power_lost_work cleanly. */
+	bcm4377->needs_reset = false;
+	hci_req_sync_unlock(hdev);
+	flush_work(&bcm4377->power_lost_work);
+
+	/* Ordinary runtime timeout recovery must work after deep sleep. */
+	bcm4377_hci_timeout(hdev);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &bcm4377->reboot_reported));
+}
+
+/*
+ * bcm4377_resume_recovery_stop() must clear resume_guarded so a subsequent
+ * sleep_finish/unblock restores ordinary timeout recovery, while sleep_finish
+ * after a hot resume must not clobber active resume_armed/resume_guarded state,
+ * and unblock must remain a no-op once device removal begins.
+ */
+static void bcm4377_resume_recovery_unblock_and_sleep_finish_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_init_resume_recovery(test, bcm4377);
+
+	/* Exhausted guarded epoch entering suspend, then unwinding via sleep_finish. */
+	bcm4377->resume_guarded = true;
+	bcm4377->resume_armed = false;
+	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
+
+	bcm4377_resume_recovery_stop(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->resume_blocked);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_guarded);
+
+	bcm4377_sleep_finish(&ctx->pdev->dev);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->setup_retry_blocked));
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_blocked);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_guarded);
+
+	bcm4377_hci_timeout(hdev);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, &bcm4377->reboot_reported));
+
+	/* Hot resume followed by sleep_finish preserves resume_armed/resume_guarded. */
+	bcm4377->resume_armed = true;
+	bcm4377->resume_guarded = true;
+	bcm4377_sleep_finish(&ctx->pdev->dev);
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_blocked);
+	KUNIT_EXPECT_TRUE(test, bcm4377->resume_armed);
+	KUNIT_EXPECT_TRUE(test, bcm4377->resume_guarded);
+
+	/* Removal keeps resume_blocked latched even if unblock is called. */
+	WRITE_ONCE(bcm4377->removing, true);
+	bcm4377_resume_recovery_stop(bcm4377);
+	bcm4377_resume_recovery_unblock(bcm4377);
+	KUNIT_EXPECT_TRUE(test, bcm4377->resume_blocked);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -910,6 +1023,8 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_power_lost_serializes_open_test),
 	KUNIT_CASE(bcm4377_open_reset_lock_contention_test),
 	KUNIT_CASE(bcm4377_open_reset_removing_test),
+	KUNIT_CASE(bcm4377_resume_power_lost_unblocks_timeout_test),
+	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
 	{}
 };
 

@@ -1933,6 +1933,7 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 	bcm4377->resume_blocked = true;
 	bcm4377->resume_epoch++;
 	bcm4377->resume_armed = false;
+	bcm4377->resume_guarded = false;
 	bcm4377->resume_pending = 0;
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 	cancel_work_sync(&bcm4377->resume_work);
@@ -1940,6 +1941,19 @@ static void bcm4377_resume_recovery_stop(struct bcm4377_data *bcm4377)
 			     NULL, NULL);
 	/* A callback already removed from the queue must retire before PCI quiesces. */
 	flush_work(&bcm4377->hdev->cmd_sync_work);
+}
+
+static void bcm4377_resume_recovery_unblock(struct bcm4377_data *bcm4377)
+{
+	unsigned long flags;
+
+	if (!bcm4377_resume_recovery_supported(bcm4377))
+		return;
+
+	spin_lock_irqsave(&bcm4377->resume_lock, flags);
+	if (!READ_ONCE(bcm4377->removing))
+		bcm4377->resume_blocked = false;
+	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
 static int bcm4377_hci_open(struct hci_dev *hdev)
@@ -3484,6 +3498,7 @@ static void bcm4377_sleep_finish(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+	bcm4377_resume_recovery_unblock(bcm4377);
 	bcm4377_queue_setup_retry(bcm4377);
 }
 
@@ -3594,6 +3609,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		bcm4377->resume_powered = false;
 		if (!apple_radio_sleep_owned(dev)) {
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+			bcm4377_resume_recovery_unblock(bcm4377);
 			bcm4377_queue_setup_retry(bcm4377);
 		}
 		return ret;
@@ -3818,6 +3834,7 @@ static int bcm4377_resume_power_lost(struct device *dev,
 	WRITE_ONCE(bcm4377->irq_blocked, true);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 	queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+	bcm4377_resume_recovery_unblock(bcm4377);
 	return 0;
 }
 
@@ -3901,6 +3918,7 @@ static int bcm4377_resume(struct device *dev)
 			bcm4377->rom_ready = true;
 			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 			queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+			bcm4377_resume_recovery_unblock(bcm4377);
 			apple_radio_sleep_endpoint_resumed(dev, 0);
 			return 0;
 		}
