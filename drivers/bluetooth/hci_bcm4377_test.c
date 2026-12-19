@@ -7,6 +7,7 @@
 #include <kunit/test.h>
 #include <linux/delay.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/vmalloc.h>
 
 #define BCM4377_TEST_BAR0_SIZE 0x200
@@ -1002,6 +1003,208 @@ static void bcm4377_resume_recovery_unblock_and_sleep_finish_test(struct kunit *
 	KUNIT_EXPECT_TRUE(test, bcm4377->resume_blocked);
 }
 
+/*
+ * Recreating a transfer ring after unacknowledged H2D frames must clear
+ * ring->msgids (and any stale ring->events pointers) alongside bumping
+ * ring->generation, so old unacked packets cannot exhaust message IDs.
+ */
+static void bcm4377_create_transfer_ring_resets_msgids_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct bcm4377_transfer_ring *ctrl = &bcm4377->control_h2d_ring;
+	struct bcm4377_transfer_ring *ring = &bcm4377->hci_h2d_ring;
+	struct bcm4377_kunit_ctrl_responder *resp;
+	struct bcm4377_xfer_ring_entry *entry;
+	struct completion stale_event;
+	struct task_struct *task;
+	size_t ctrl_slot, ring_slot;
+	u8 payload[8];
+	u16 expected_id;
+	int ret;
+
+	resp = kunit_kzalloc(test, sizeof(*resp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, resp);
+
+	ctrl->ring_id = BCM4377_XFER_RING_CONTROL;
+	ctrl->doorbell = BCM4377_DOORBELL_CONTROL;
+	ctrl->payload_size = BCM4377_CONTROL_MSG_SIZE;
+	ctrl->allow_wait = true;
+	ctrl->n_entries = 16;
+	spin_lock_init(&ctrl->lock);
+	ctrl_slot = sizeof(struct bcm4377_xfer_ring_entry) + ctrl->payload_size;
+	ctrl->ring = kunit_kzalloc(test, ctrl->n_entries * ctrl_slot, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->ring);
+	ctrl->events = kunit_kcalloc(test, ctrl->n_entries, sizeof(*ctrl->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl->events);
+
+	ring->ring_id = BCM4377_XFER_RING_HCI_H2D;
+	ring->doorbell = BCM4377_DOORBELL_HCI_H2D;
+	ring->payload_size = 16;
+	ring->n_entries = 4;
+	ring->sync = true;
+	spin_lock_init(&ring->lock);
+	ring_slot = sizeof(struct bcm4377_xfer_ring_entry) + ring->payload_size;
+	ring->ring = kunit_kzalloc(test, ring->n_entries * ring_slot, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->ring);
+	ring->events = kunit_kcalloc(test, ring->n_entries, sizeof(*ring->events),
+				     GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring->events);
+	init_completion(&stale_event);
+	memset(payload, 0xa5, sizeof(payload));
+
+	/* Exhaust all msgids as if prior packets went unacknowledged before reset. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	/* Advance tail without ACKs so the fourth slot has room but exhausts msgids. */
+	bcm4377->ring_state->xfer_ring_tail[ring->ring_id] = cpu_to_le16(1);
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	bcm4377->ring_state->xfer_ring_tail[ring->ring_id] = cpu_to_le16(2);
+	KUNIT_EXPECT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false),
+			-EINVAL);
+	ring->events[0] = &stale_event;
+
+	resp->bcm4377 = bcm4377;
+	resp->fail_create_xfer_ring_id = U16_MAX;
+	task = kthread_run(bcm4377_kunit_ctrl_responder_fn, resp,
+			   "bcm4377-kunit-msgids");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, bcm4377_kunit_stop_kthread,
+						  task),
+			0);
+
+	ret = bcm4377_create_transfer_ring(bcm4377, ring);
+	kunit_release_action(test, bcm4377_kunit_stop_kthread, task);
+
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_TRUE(test, ring->enabled);
+	KUNIT_EXPECT_EQ(test, ring->generation, 1);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(ring->msgids, ring->n_entries));
+	KUNIT_EXPECT_NULL(test, ring->events[0]);
+
+	/* A late ACK from the previous generation is ignored cleanly. */
+	bcm4377_handle_ack(bcm4377, ring, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(ring->msgids, ring->n_entries));
+
+	/* Fresh enqueue succeeds immediately with the new generation and msgid 0. */
+	KUNIT_ASSERT_EQ(test, bcm4377_enqueue(bcm4377, ring, payload, sizeof(payload), false), 0);
+	entry = ring->ring;
+	expected_id = FIELD_PREP(BCM4377_MSGID_GENERATION, 1) |
+		      FIELD_PREP(BCM4377_MSGID_ID, 0);
+	KUNIT_EXPECT_EQ(test, le16_to_cpu(entry->id), expected_id);
+}
+
+struct bcm4377_kunit_close_sync {
+	struct hci_dev *hdev;
+	atomic_t started;
+	atomic_t done;
+	struct completion finished;
+	int ret;
+};
+
+static int bcm4377_kunit_close_fn(void *data)
+{
+	struct bcm4377_kunit_close_sync *sync = data;
+
+	atomic_set(&sync->started, 1);
+	sync->ret = bcm4377_hci_close(sync->hdev);
+	atomic_set(&sync->done, 1);
+	complete(&sync->finished);
+	return 0;
+}
+
+/*
+ * When bcm4377_hci_close() runs with needs_reset set, disabling transfer rings
+ * must synchronize with ring->lock so an in-flight bcm4377_handle_event() in
+ * IRQ context finishes before ring->enabled turns false.
+ */
+static void bcm4377_hci_close_needs_reset_locks_rings_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+	struct hci_dev *hdev = bcm4377_test_attach_hci(test, bcm4377);
+	struct bcm4377_kunit_close_sync sync = {
+		.hdev = hdev,
+		.started = ATOMIC_INIT(0),
+		.done = ATOMIC_INIT(0),
+	};
+	struct task_struct *task;
+	unsigned long flags;
+	u64 deadline;
+	bool started_under_lock = false;
+	bool still_enabled = true;
+	bool finished_early = false;
+
+	spin_lock_init(&bcm4377->resume_lock);
+	spin_lock_init(&bcm4377->acl_d2h_ring.lock);
+	spin_lock_init(&bcm4377->acl_h2d_ring.lock);
+	spin_lock_init(&bcm4377->sco_d2h_ring.lock);
+	spin_lock_init(&bcm4377->sco_h2d_ring.lock);
+	spin_lock_init(&bcm4377->hci_d2h_ring.lock);
+	spin_lock_init(&bcm4377->hci_h2d_ring.lock);
+
+	bcm4377->acl_d2h_ring.enabled = true;
+	bcm4377->acl_h2d_ring.enabled = true;
+	bcm4377->sco_d2h_ring.enabled = true;
+	bcm4377->sco_h2d_ring.enabled = true;
+	bcm4377->hci_d2h_ring.enabled = true;
+	bcm4377->hci_h2d_ring.enabled = true;
+	bcm4377->sco_event_ring.enabled = true;
+	bcm4377->sco_ack_ring.enabled = true;
+	bcm4377->hci_acl_event_ring.enabled = true;
+	bcm4377->hci_acl_ack_ring.enabled = true;
+	bcm4377->needs_reset = true;
+
+	if (num_online_cpus() >= 2) {
+		init_completion(&sync.finished);
+		task = kthread_create(bcm4377_kunit_close_fn, &sync,
+				      "bcm4377-close-lock");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+		get_task_struct(task);
+
+		spin_lock_irqsave(&bcm4377->hci_d2h_ring.lock, flags);
+		wake_up_process(task);
+		deadline = ktime_get_mono_fast_ns() + 200 * NSEC_PER_MSEC;
+		while (!atomic_read(&sync.started) &&
+		       ktime_get_mono_fast_ns() < deadline)
+			cpu_relax();
+		started_under_lock = atomic_read(&sync.started);
+		if (started_under_lock) {
+			deadline = ktime_get_mono_fast_ns() + 2 * NSEC_PER_MSEC;
+			while (ktime_get_mono_fast_ns() < deadline)
+				cpu_relax();
+		}
+		still_enabled = READ_ONCE(bcm4377->hci_d2h_ring.enabled);
+		finished_early = atomic_read(&sync.done);
+		spin_unlock_irqrestore(&bcm4377->hci_d2h_ring.lock, flags);
+
+		KUNIT_EXPECT_NE(test,
+				wait_for_completion_timeout(&sync.finished, HZ),
+				0UL);
+		kthread_stop_put(task);
+		KUNIT_EXPECT_TRUE(test, started_under_lock);
+		KUNIT_EXPECT_TRUE(test, still_enabled);
+		KUNIT_EXPECT_FALSE(test, finished_early);
+		KUNIT_EXPECT_EQ(test, sync.ret, 0);
+	} else {
+		KUNIT_EXPECT_EQ(test, bcm4377_hci_close(hdev), 0);
+	}
+
+	KUNIT_EXPECT_FALSE(test, bcm4377->acl_d2h_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->acl_h2d_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_d2h_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_h2d_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_d2h_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_h2d_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->sco_ack_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_event_ring.enabled);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1025,6 +1228,8 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_open_reset_removing_test),
 	KUNIT_CASE(bcm4377_resume_power_lost_unblocks_timeout_test),
 	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
+	KUNIT_CASE(bcm4377_create_transfer_ring_resets_msgids_test),
+	KUNIT_CASE(bcm4377_hci_close_needs_reset_locks_rings_test),
 	{}
 };
 
