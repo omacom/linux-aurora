@@ -2104,14 +2104,15 @@ static void dcp_firmware_t6034_ext_admission(struct kunit *test)
 	props[1].value = (void *)bad_uuid;
 	KUNIT_EXPECT_FALSE(test, dcp_ext_firmware_admitted(&node));
 
-	/* T6031 external nodes also match 14.7 and admit the M3 Max image. */
+	/* T6031 external nodes run 14.7 via the classic IOMFB template (like T8122). */
 	props[2].length = sizeof(t6031_ext);
 	props[2].value = (void *)t6031_ext;
 	props[1].length = sizeof(m3_max_uuid);
 	props[1].value = (void *)m3_max_uuid;
 	KUNIT_EXPECT_PTR_EQ(test, of_device_get_match_data(&dev), &apple_dcp_hw_t6031_dcpext);
-	KUNIT_EXPECT_TRUE(test, apple_dcp_hw_t6031_dcpext.ext_session_14_7);
-	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&dev), DCP_FIRMWARE_V_14_7);
+	KUNIT_EXPECT_TRUE(test, apple_dcp_hw_t6031_dcpext.fw_14_7_endpoints);
+	KUNIT_EXPECT_TRUE(test, apple_dcp_hw_t6031_dcpext.bw_scratch_ram);
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&dev), DCP_FIRMWARE_V_14_7_TEMPLATE);
 	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
 
 	props[1].length = sizeof(bad_uuid);
