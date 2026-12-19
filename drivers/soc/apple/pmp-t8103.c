@@ -371,7 +371,7 @@ static int t8103_pmp_resolve_sram_range(struct device *dev, void __iomem *sram,
 					u32 sram_size, u32 *out_off, u32 *out_size)
 {
 	u32 keep[2];
-	u64 data_off;
+	u32 data_off;
 	int ret;
 
 	if (device_property_present(dev, "apple,sram-keep")) {
@@ -393,8 +393,12 @@ static int t8103_pmp_resolve_sram_range(struct device *dev, void __iomem *sram,
 		return 0;
 	}
 
-	data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START) |
-		   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);
+	/*
+	 * RTKit header word 0x234 is a 32-bit SRAM offset (matching pmp.rs and
+	 * pmp-telemetry.c); word 0x238 is an adjacent 32-bit field (e.g. 0x40
+	 * on OS firmware 27.2).
+	 */
+	data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START);
 	if (!data_off)
 		return dev_err_probe(dev, -EINVAL,
 				     "missing PMP firmware data segment offset in SRAM header\n");
@@ -405,7 +409,7 @@ static int t8103_pmp_resolve_sram_range(struct device *dev, void __iomem *sram,
 					    out_off, out_size);
 	if (ret)
 		return dev_err_probe(dev, ret,
-				     "invalid PMP firmware data segment offset %#llx (SRAM %#x)\n",
+				     "invalid PMP firmware data segment offset %#x (SRAM %#x)\n",
 				     data_off, sram_size);
 
 	return 0;
