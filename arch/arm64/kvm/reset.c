@@ -199,6 +199,8 @@ void kvm_reset_vcpu(struct kvm_vcpu *vcpu)
 
 	/* Reset core registers */
 	kvm_reset_vcpu_core(vcpu);
+	vcpu->mmio_needed = 0;
+	vcpu->arch.mmio_wb.pending = false;
 
 	/* Reset system registers */
 	kvm_reset_sys_regs(vcpu);

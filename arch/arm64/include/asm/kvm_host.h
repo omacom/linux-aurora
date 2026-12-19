@@ -367,6 +367,8 @@ struct kvm_arch {
 #define KVM_ARCH_FLAG_WRITABLE_IMP_ID_REGS		10
 	/* Unhandled SEAs are taken to userspace */
 #define KVM_ARCH_FLAG_EXIT_SEA				11
+#define KVM_ARCH_FLAG_NISV_LDST				12
+#define KVM_ARCH_FLAG_APPLE_PAUTH			13
 	unsigned long flags;
 
 	/* VM-wide vCPU feature set */
@@ -414,6 +416,8 @@ struct kvm_arch {
 	/* Masks for VNCR-backed and general EL2 sysregs */
 	struct kvm_sysreg_masks	*sysreg_masks;
 
+	u64 apple_vmkey[2];
+
 	/* Count the number of VNCR_EL2 TLBs */
 	atomic_t vncr_tlb_count;
 
@@ -434,6 +438,12 @@ struct kvm_vcpu_fault_info {
 	u64 far_el2;		/* Hyp Fault Address Register */
 	u64 hpfar_el2;		/* Hyp IPA Fault Address Register */
 	u64 disr_el1;		/* Deferred [SError] Status Register */
+};
+
+struct kvm_mmio_wb {
+	u64 val;
+	u8 rn;
+	bool pending;
 };
 
 /*
@@ -492,6 +502,10 @@ enum vcpu_sysreg {
 	APDBKEYHI_EL1,
 	APGAKEYLO_EL1,
 	APGAKEYHI_EL1,
+
+	APPLE_APCTL_EL1,
+	APPLE_KERNKEYLO_EL1,
+	APPLE_KERNKEYHI_EL1,
 
 	/* Memory Tagging Extension registers */
 	RGSR_EL1,	/* Random Allocation Tag Seed Register */
@@ -885,6 +899,8 @@ struct kvm_vcpu_arch {
 
 	/* Exception Information */
 	struct kvm_vcpu_fault_info fault;
+
+	struct kvm_mmio_wb mmio_wb;
 
 	/* Configuration flags, set once and for all before the vcpu can run */
 	u8 cflags;
@@ -1437,6 +1453,17 @@ static inline bool kvm_system_needs_idmapped_vectors(void)
 {
 	return cpus_have_final_cap(ARM64_SPECTRE_V3A);
 }
+
+DECLARE_STATIC_KEY_FALSE(kvm_apple_pauth);
+
+static inline bool kvm_supports_apple_pauth(void)
+{
+	return static_branch_unlikely(&kvm_apple_pauth);
+}
+
+#define kvm_has_apple_pauth(kvm)					\
+	(kvm_supports_apple_pauth() &&					\
+	 test_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &(kvm)->arch.flags))
 
 void kvm_init_host_debug_data(void);
 void kvm_debug_init_vhe(void);
