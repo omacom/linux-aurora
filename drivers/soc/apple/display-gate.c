@@ -2378,10 +2378,10 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 		gate_ext_refuse(np, "the boot loader did not reserve its firmware");
 		return;
 	}
-	if (is_t6031 ? !apple_t6031_dcpext_v27_2(np)
-		     : (!gate_ext_firmware_ok(np) && !apple_t8122_dcpext_v27_2(np))) {
-		gate_ext_refuse(np, is_t6031 ? "its firmware is not the 27.2 image"
-					     : "its firmware is neither 14.7.0 nor the 27.2 image");
+	if (!gate_ext_firmware_ok(np) &&
+	    !(is_t6031 ? apple_t6031_dcpext_v27_2(np)
+		       : apple_t8122_dcpext_v27_2(np))) {
+		gate_ext_refuse(np, "its firmware is neither 14.7.0 nor the 27.2 image");
 		return;
 	}
 	if (!of_property_present(np, "memory-region")) {
