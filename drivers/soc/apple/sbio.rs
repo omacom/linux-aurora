@@ -5594,18 +5594,7 @@ impl SepData {
         slot: &Mutex<Option<shim::BioChardev>>,
         register: impl FnOnce() -> Result<shim::BioChardev>,
     ) -> Result<bool> {
-        if slot.lock().is_some() {
-            return Ok(false);
-        }
-        let dev = register()?;
-        let mut guard = slot.lock();
-        if guard.is_some() || self.shutting_down.load(Relaxed) {
-            drop(guard);
-            drop(dev);
-            return Ok(false);
-        }
-        *guard = Some(dev);
-        Ok(true)
+        crate::publish_slot(slot, &self.shutting_down, register)
     }
 
     pub(crate) fn register_bio(&self) -> Result<()> {

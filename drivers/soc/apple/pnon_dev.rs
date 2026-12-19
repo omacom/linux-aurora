@@ -512,23 +512,24 @@ impl SepData {
 
     pub(crate) fn register_pnon(&self) -> Result<()> {
         let ctx = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        // SAFETY: as `register_key`: `remove()` drops the registration before
-        // the `Arc` keeping `ctx` alive, and the shim serialises open,
-        // release and the ioctls under its device lock and waits for them on
-        // unregister.
-        let dev = unsafe {
-            crate::shim::BioChardev::register(
-                DEVICE_NAME,
-                DEVICE_MODE,
-                ctx,
-                pnon_open_trampoline,
-                pnon_release_trampoline,
-                pnon_ioctl_trampoline,
-                pnon_ready_trampoline,
-            )
-        }?;
-        *self.pnon_dev.lock() = Some(dev);
-        Ok(())
+        self.publish_chardev(&self.pnon_dev, || {
+            // SAFETY: as `register_bio`: `remove()` drops the registration
+            // before the `Arc` keeping `ctx` alive, and the shim serialises
+            // open, release and the ioctls under its device lock and waits
+            // for them on unregister.
+            unsafe {
+                crate::shim::BioChardev::register(
+                    DEVICE_NAME,
+                    DEVICE_MODE,
+                    ctx,
+                    pnon_open_trampoline,
+                    pnon_release_trampoline,
+                    pnon_ioctl_trampoline,
+                    pnon_ready_trampoline,
+                )
+            }
+        })
+        .map(|_| ())
     }
 }
 
