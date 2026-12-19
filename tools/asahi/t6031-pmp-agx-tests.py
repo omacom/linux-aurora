@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Host controls for the T6031 AGX request of the PMP report.
+"""Host controls for the M3 Max (T6031/T6034) AGX request of the PMP report.
 
-apple_pmp_report_t6031_gfx(), apple_pmp_report_set_state(), the T6031 offsets
-and the soc-device lookup and validator are extracted from the source and compiled
-against host models of OF, the report list, locks and the PTD registers.
+apple_pmp_report_t6031_gfx(), apple_pmp_report_set_state(), the T6031 and T6034
+offsets and the soc-device lookup and validator are extracted from the source and
+compiled against host models of OF, the report list, locks and the PTD registers.
 Each mutant changes one guard of the production text and must fail.
 """
 import argparse
@@ -80,8 +80,12 @@ MUTATIONS = [
      "ret = apple_pmp_report_t6031_step(found, bit, false);\n\t\tif (!ret && enable)",
      "ret = 0;\n\t\tif (enable)"),
     ("duplicate-report", "\t\tif (found)\n\t\t\tgoto out;", "\t\tif (false)\n\t\t\tgoto out;"),
-    ("offsets-scope", "if (rep->offsets != &apple_pmp_offsets_t6031)", "if (false)"),
-    ("supplier-compat", 'pmp && of_device_is_compatible(pmp, "apple,t6031-pmp-v2")', "pmp"),
+    ("offsets-scope", "if (rep->offsets != &apple_pmp_offsets_t6031 &&\n\t\t    rep->offsets != &apple_pmp_offsets_t6034)",
+     "if (false)"),
+    ("offsets-no-t6034", " &&\n\t\t    rep->offsets != &apple_pmp_offsets_t6034)", ")"),
+    ("supplier-compat", 'pmp && (of_device_is_compatible(pmp, "apple,t6031-pmp-v2") ||\n'
+     '\t\t    of_device_is_compatible(pmp, "apple,t6034-pmp-v2"))', "pmp"),
+    ("supplier-no-t6034", ' ||\n\t\t    of_device_is_compatible(pmp, "apple,t6034-pmp-v2"))', ")"),
     ("agx-by-index", 'bit = apple_pmp_record_of_name(table, len, "AGX\\0\\0\\0\\0\\0");', "bit = 13;"),
     ("record-id-unchecked", "\tif (bit < 0 || bit > 63 ||\n\t    !apple_pmp_devices_valid(table, len, BIT_ULL(bit), BIT_ULL(bit), true)) {",
      "\tif (bit < 0 || bit > 63) {"),
@@ -128,6 +132,7 @@ def main():
         function(validation, "static inline bool apple_pmp_devices_valid("),
         function(validation, "static inline int apple_pmp_record_of_name("),
         block(report, r"static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};"),
+        block(report, r"static const struct apple_pmp_report_offsets apple_pmp_offsets_t6034 = \{.*?\n\};"),
         function(report, "static bool apple_pmp_report_fw_valid("),
         function(report, "static bool apple_pmp_report_running("),
         block(report, r"struct apple_pmp_entry_snap \{.*?\n\};"),
