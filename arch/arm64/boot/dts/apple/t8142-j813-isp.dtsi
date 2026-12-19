@@ -240,8 +240,7 @@
 	 *
 	 * The driver derives the other call sizes from these crops only
 	 * without upscaling. The binned crops are too small for the portrait
-	 * sizes, 1760x1328 and 1552x1552, so those are listed too, with the
-	 * crops the driver derived in config 7, halved.
+	 * sizes, 1760x1328, 1552x1552 and 1280x960, so those are listed too.
 	 */
 	sensor-presets {
 		/* 1280x720 */
@@ -249,14 +248,14 @@
 			apple,config-index = <8>;
 			apple,input-size = <1520 1440>;
 			apple,output-size = <1280 720>;
-			apple,crop = <0 292 1520 856>;
+			apple,crop = <88 342 1344 756>;
 		};
 		/* 1440x1080 (4:3) */
 		preset1 {
 			apple,config-index = <8>;
 			apple,input-size = <1520 1440>;
 			apple,output-size = <1440 1080>;
-			apple,crop = <40 180 1440 1080>;
+			apple,crop = <168 276 1184 888>;
 		};
 		/* 1080x1080 (1:1) */
 		preset2 {
@@ -270,7 +269,7 @@
 			apple,config-index = <8>;
 			apple,input-size = <1520 1440>;
 			apple,output-size = <1920 1080>;
-			apple,crop = <0 292 1520 856>;
+			apple,crop = <88 342 1344 756>;
 		};
 		/* 1080x1920 */
 		preset4 {
@@ -284,7 +283,7 @@
 			apple,config-index = <8>;
 			apple,input-size = <1520 1440>;
 			apple,output-size = <1760 1328>;
-			apple,crop = <44 180 1432 1080>;
+			apple,crop = <168 274 1184 892>;
 		};
 		/* 1328x1760 */
 		preset6 {
@@ -306,6 +305,13 @@
 			apple,input-size = <1520 1440>;
 			apple,output-size = <960 1280>;
 			apple,crop = <356 180 808 1080>;
+		};
+		/* 1280x960 (4:3) */
+		preset9 {
+			apple,config-index = <8>;
+			apple,input-size = <1520 1440>;
+			apple,output-size = <1280 960>;
+			apple,crop = <168 276 1184 888>;
 		};
 	};
 };
