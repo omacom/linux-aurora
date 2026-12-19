@@ -120,9 +120,12 @@ static void seed_sram(u32 data_off)
 	for (k = 0; k < ARRAY_SIZE(sram_mem); k++)
 		sram_mem[k] = 0x10000000U + k * 0x101U;
 
-	/* RTKit header: 0x234=__DATA offset, 0x23c..0x244=__DATA cold phys addr. */
+	/*
+	 * RTKit header: 0x234=u32 __DATA offset, 0x238=adjacent u32 field
+	 * (non-zero 0x40 on OS firmware 27.2), 0x23c..0x244=__DATA cold phys addr.
+	 */
 	sram_mem[PMP_SRAM_HDR_DATA_START / 4] = data_off;
-	sram_mem[(PMP_SRAM_HDR_DATA_START + 4) / 4] = 0;
+	sram_mem[(PMP_SRAM_HDR_DATA_START + 4) / 4] = 0x40U;
 	sram_mem[0x23c / 4] = 0x3b500000U + data_off;
 	sram_mem[0x240 / 4] = 0x00000002U;
 }
@@ -262,25 +265,19 @@ static void test_sram_keep_dt(void)
 static void test_bad_headers(void)
 {
 	u32 off = 0, size = 0;
-	struct {
-		u32 lo;
-		u32 hi;
-	} bad_hdr[] = {
-		{ 0x00000000U, 0x00000000U },
-		{ 0x0002c800U, 0x00000000U },
-		{ 0x0002c004U, 0x00000000U },
-		{ PMP_SRAM_SIZE, 0x00000000U },
-		{ 0x00090000U, 0x00000000U },
-		{ 0x0002c000U, 0x00000001U },
-		{ 0x00000000U, 0x00000001U },
+	u32 bad_hdr[] = {
+		0x00000000U,
+		0x0002c800U,
+		0x0002c004U,
+		PMP_SRAM_SIZE,
+		0x00090000U,
 	};
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(bad_hdr); i++) {
 		struct device dev = {};
 
 		seed_sram(0x2c000U);
-		sram_mem[PMP_SRAM_HDR_DATA_START / 4] = bad_hdr[i].lo;
-		sram_mem[(PMP_SRAM_HDR_DATA_START + 4) / 4] = bad_hdr[i].hi;
+		sram_mem[PMP_SRAM_HDR_DATA_START / 4] = bad_hdr[i];
 		assert(t8103_pmp_resolve_sram_range(&dev, sram_mem, PMP_SRAM_SIZE,
 						    &off, &size) == -EINVAL);
 		assert(dev.errors == 1);
@@ -307,10 +304,7 @@ def extract_function(source: str, signature_prefix: str) -> str:
 
 def apply_mutation(funcs: str, mutation: str) -> str:
     if mutation == "fixed-2f000":
-        old = (
-            "data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START) |\n"
-            "\t\t   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);"
-        )
+        old = "data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START);"
         new = "(void)sram; data_off = 0x2f000U;"
     elif mutation == "include-text":
         old = "void __iomem *sram_data = p->sram + p->sram_off;"
@@ -321,9 +315,15 @@ def apply_mutation(funcs: str, mutation: str) -> str:
     elif mutation == "ignore-sram-keep":
         old = 'if (device_property_present(dev, "apple,sram-keep")) {'
         new = 'if (0 && device_property_present(dev, "apple,sram-keep")) {'
-    elif mutation == "drop-hi-check":
-        old = "((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);"
-        new = "0ULL;"
+    elif mutation == "read-u64":
+        old = "\tu32 data_off;"
+        new = "\tu64 data_off;"
+        funcs = funcs.replace(old, new, 1)
+        old = "data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START);"
+        new = (
+            "data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START) |\n"
+            "\t\t   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);"
+        )
     else:
         raise SystemExit(f"unknown mutation: {mutation}")
     mutated = funcs.replace(old, new)
