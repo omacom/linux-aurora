@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Host boundaries for the extracted T6031 AGX request of the PMP report:
+ * Host boundaries for the extracted M3 Max (T6031/T6034) AGX request of the PMP report:
  * apple_pmp_report_t6031_gfx(), the report's word update and the soc-device
  * table lookup and validator run as written; OF lookup, the report list, locks and the
  * PTD request/acknowledge registers are host models.
@@ -237,7 +237,7 @@ static struct device_node pmp_node, report_node, report2_node, other_pmp;
 static struct device report_dev, report2_dev;
 static int cases;
 
-/* J516C: 35 records in ID order; AGX is ID 14 (record 13) with ACK. */
+/* J516C and J514M: 35 records in ID order; AGX is ID 14 (record 13) with ACK. */
 static void j516c(void)
 {
 	unsigned int i;
@@ -277,6 +277,14 @@ static void reset(void)
 	cases++;
 }
 
+/* J514M (T6034): its own report offsets and PMP compatible, the same table. */
+static void j514m(void)
+{
+	pmp_node.compatible = "apple,t6034-pmp-v2";
+	rep.offsets = &apple_pmp_offsets_t6034;
+	cur_offsets = &apple_pmp_offsets_t6034;
+}
+
 static void check_untouched(void)
 {
 	assert(ptd.writes == 0);
@@ -299,6 +307,15 @@ int main(void)
 
 	/* valid J516C table: clear-then-set edge, neighbors kept */
 	reset();
+	seed = ptd.request;
+	assert(apple_pmp_report_t6031_gfx(true) == 0);
+	expect_edge(seed);
+	assert(!warns && !rcu_depth && !lock_depth && !pmp_node.refs);
+	assert(rep.known == BIT_ULL(13) && rep.shadow == BIT_ULL(13));
+
+	/* valid J514M (T6034) report and PMP: the same edge */
+	reset();
+	j514m();
 	seed = ptd.request;
 	assert(apple_pmp_report_t6031_gfx(true) == 0);
 	expect_edge(seed);
@@ -383,7 +400,7 @@ int main(void)
 	assert(apple_pmp_report_t6031_gfx(true) == -EINVAL);
 	check_untouched();
 
-	/* supplier is not a T6031 PMP, or no supplier */
+	/* supplier is not an M3 Max PMP, or no supplier */
 	reset();
 	report_node.pmp = &other_pmp;
 	assert(apple_pmp_report_t6031_gfx(true) == -EINVAL);
@@ -406,6 +423,13 @@ int main(void)
 	/* two T6031 reports: ambiguous */
 	reset();
 	rep.list = &rep2;
+	assert(apple_pmp_report_t6031_gfx(true) == -ENODEV);
+	check_untouched();
+
+	/* a T6031 and a T6034 report: ambiguous */
+	reset();
+	rep.list = &rep2;
+	rep2.offsets = &apple_pmp_offsets_t6034;
 	assert(apple_pmp_report_t6031_gfx(true) == -ENODEV);
 	check_untouched();
 
