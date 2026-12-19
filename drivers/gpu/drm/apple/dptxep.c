@@ -719,7 +719,7 @@ unsupported:
 			ret = dcp_tunnel_set_rate(service->ep->dcp, dptx->atcphy,
 						 dptx->unit, link_rate);
 			/* 14.7 and 27: refuse a rate whose tunnel clock failed. */
-			if (ret && (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			if (ret && (dcp_fw_is_14_7(service->ep->dcp) ||
 				    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)) {
 				reply->retcode = cpu_to_le32(1);
 				reply->link_rate = cpu_to_le32(dptx->link_rate);
@@ -890,8 +890,8 @@ dptxport_call_activate(struct apple_epic_service *service,
 		ret = dcp_tunnel_dpin_activate(dcp, dptx->unit, true);
 		if (ret)
 			dev_err(dcp->dev, "DPTX tunnel activation failed: %d\n", ret);
-		/* T6030 14.7 and firmware 27: report a failed tunnel activation to DCP. */
-		if (ret && (dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+		/* 14.7 and firmware 27: report a failed tunnel activation to DCP. */
+		if (ret && (dcp_fw_is_14_7(dcp) ||
 			    dcp->fw_compat == DCP_FIRMWARE_V_27_0)) {
 			if (reply_size < sizeof(__le32))
 				return -EINVAL;
@@ -1022,8 +1022,8 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			if (xret)
 				dev_err(service->ep->dcp->dev,
 					"DPTX tunnel crossbar up failed: %d\n", xret);
-			/* T6030 14.7 and firmware 27: fail the link config without a crossbar. */
-			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			/* 14.7 and firmware 27: fail the link config without a crossbar. */
+			if (dcp_fw_is_14_7(service->ep->dcp) ||
 			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 				ret = xret;
 		} else if (!ret && dptx->link_rate) {
@@ -1031,7 +1031,7 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 		}
 		if (!ret)
 			dcp_hdmi_link_configured(service->ep->dcp, dptx->link_rate);
-		if (ret && (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+		if (ret && (dcp_fw_is_14_7(service->ep->dcp) ||
 			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 		    service->ep->dcp->dptx_tunnel && reply_size >= sizeof(__le32)) {
 			put_unaligned_le32(1, reply);

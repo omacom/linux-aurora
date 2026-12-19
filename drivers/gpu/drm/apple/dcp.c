@@ -9035,7 +9035,7 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		if (apple_t6031_dcpext_v27_2(dev->of_node))
 			return dcp_v27_method_table(dev, compat_str);
 		if (!strcmp(compat_str, "14.7.0"))
-			return DCP_FIRMWARE_V_14_7;
+			return DCP_FIRMWARE_V_14_7_TEMPLATE;
 		dev_err(dev, "T6031 external display not started: DCP firmware-compat %s is neither 14.7.0 nor the 27.2 image\n",
 			compat_str);
 		return DCP_FIRMWARE_UNKNOWN;
@@ -19034,8 +19034,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.afk_name_fallback = true,
 	.no_ext_idle = true,
 	.ext_failsafe = true,
-	.ext_session_14_7 = true,
+	.fw_14_7_endpoints = true,
 	.fw27_no_clock_ids = true,
+	.bw_scratch_ram = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8122_dcpext = {

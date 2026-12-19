@@ -1490,6 +1490,51 @@ static void __init gate_t8122_dcpext_xbar_t6031_common(struct kunit *test)
 						       "apple,always-on"));
 }
 
+static void __init gt_t6031_dcpext_prepare(struct kunit *test, bool ready)
+{
+	const char *dcpext = "/soc/dcpext@38ac00000";
+
+	gt_set_compat_pair(test, dcpext, "apple,t6031-dcpext", "apple,dcpext");
+	if (ready)
+		gt_add_u32(test, dcpext, "apple,t6031-dcpext-firmware-ready", 1);
+	gt_set_u32_array(test, dcpext, "apple,firmware-version", gt_v14_7, 3);
+	gt_set_u32_array(test, dcpext, "apple,firmware-compat", gt_v14_7, 3);
+	gt_add_u32(test, dcpext, "memory-region", 1);
+}
+
+/* T6031 dcpext0 on 14.7.0 starts with its power domains, PMP request and PIODMA window. */
+static void __init gate_t6031_dcpext_v14_7(struct kunit *test)
+{
+	gt_t6031_dcpext_prepare(test, true);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/soc/dcpext@38ac00000"));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/soc/iommu@38930c000"));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/soc/iommu@389304000"));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/soc/mailbox@38ac08000"));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, "/soc/pmp_report@2903c0000/report@11"));
+	KUNIT_EXPECT_EQ(test, gt_u32(test, "/soc/power-management@292280000/power-controller@310",
+				     "apple,min-state"), PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, gt_u32(test, "/soc/power-management@292280000/power-controller@318",
+				     "apple,min-state"), PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, "/soc/iommu@389304000"),
+						     "apple,dma-range"));
+	KUNIT_EXPECT_TRUE(test, of_property_present(gt_node(test, "/soc/dcpext@38ac00000/piodma"),
+						    "apple,dma-range"));
+}
+
+/* Without the boot loader's ready marker, T6031 dcpext0 stays disabled. */
+static void __init gate_t6031_dcpext_not_ready(struct kunit *test)
+{
+	gt_t6031_dcpext_prepare(test, false);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/soc/dcpext@38ac00000"));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/soc/iommu@38930c000"));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/soc/iommu@389304000"));
+	KUNIT_EXPECT_FALSE(test, gt_okay(test, "/soc/mailbox@38ac08000"));
+}
+
 /* The case and suite structs outlive init: only the functions are init code. */
 static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_default_on),
@@ -1515,6 +1560,8 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_ext_cpu_first_rejected),
 	KUNIT_CASE(gate_t6031_ext_dart_on_fe_rejected),
 	KUNIT_CASE(gate_t6031_ext_cpu_before_fe),
+	KUNIT_CASE(gate_t6031_dcpext_v14_7),
+	KUNIT_CASE(gate_t6031_dcpext_not_ready),
 	KUNIT_CASE(gate_t6034_handoff),
 	KUNIT_CASE(gate_t6034_t6031_markers),
 	KUNIT_CASE(gate_t6034_t6031_values_only),

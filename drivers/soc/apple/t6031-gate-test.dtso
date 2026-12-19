@@ -272,6 +272,17 @@
 					status = "disabled";
 				};
 
+				dispext0_dart: iommu@389304000 {
+					compatible = "apple,t6031-dart", "apple,t8110-dart";
+					reg = <0x3 0x89304000 0x0 0x4000>;
+					interrupt-parent = <&test_aic>;
+					interrupts = <0 0 1027 4>;
+					#iommu-cells = <1>;
+					apple,dma-range = <0x100 0x0 0x10 0x0>;
+					power-domains = <&ps_dispext0_fe>;
+					status = "disabled";
+				};
+
 				dcpext0: dcpext@38ac00000 {
 					compatible = "apple,t6034-dcpext", "apple,t6030-dcpext", "apple,dcpext";
 					mboxes = <&dcpext0_mbox>;
@@ -282,6 +293,10 @@
 					power-domains = <&ps_dispext0_fe>;
 					apple,pmp-report = <&pmp_report_dispext0>;
 					status = "disabled";
+
+					piodma {
+						iommus = <&dispext0_dart 4>;
+					};
 				};
 			};
 		};
