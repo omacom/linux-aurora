@@ -543,28 +543,42 @@ static int t8103_pmp_commit_stop(void *data)
 
 	if (!p->rx_held)
 		return -EINVAL;
+	if (READ_ONCE(p->error) || !apple_rtkit_is_running(p->rtk))
+		return READ_ONCE(p->error) ?: -EIO;
 
 	apple_rtkit_polled_begin(p->rtk);
 	for (i = 0; i < ARRAY_SIZE(sleep_seq); i++) {
-		if (sleep_seq[i].reply)
+		if (sleep_seq[i].reply) {
 			ret = apple_rtkit_polled_exchange(p->rtk, sleep_seq[i].ep,
 							  sleep_seq[i].tx, U64_MAX,
 							  sleep_seq[i].reply);
-		else
+		} else {
 			ret = apple_rtkit_send_message(p->rtk, sleep_seq[i].ep,
 						       sleep_seq[i].tx, NULL, true);
+			if (!ret) {
+				ret = apple_rtkit_poll(p->rtk);
+				if (ret > 0)
+					ret = 0;
+			}
+			if (!ret)
+				ret = READ_ONCE(p->error);
+		}
 		if (ret)
 			break;
 	}
 	apple_rtkit_polled_end(p->rtk);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(p->error, ret);
 		return ret;
+	}
 
 	ret = readl_poll_timeout_atomic(p->asc + ASC_CPU_STATUS, status,
 					(status & ASC_CPU_STATUS_DOWN) == ASC_CPU_STATUS_DOWN,
 					1, PMP_SLEEP_IDLE_US);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(p->error, ret);
 		return ret;
+	}
 
 	t8103_pmp_sram_save(p);
 
@@ -592,12 +606,29 @@ static void t8103_pmp_sleep_unregister(void *data)
 static int t8103_pmp_suspend_late(struct device *dev)
 {
 	struct t8103_pmp *p = dev_get_drvdata(dev);
+	int err;
 
 	if (!pm_suspend_via_firmware() || !p->sleep_registered)
 		return 0;
 
+	err = READ_ONCE(p->error);
+	if (err || !apple_rtkit_is_running(p->rtk)) {
+		dev_err(dev,
+			"refusing firmware suspend: PMP unhealthy (error=%d, running=%d)\n",
+			err, apple_rtkit_is_running(p->rtk));
+		return -EIO;
+	}
+
 	apple_rtkit_hold_rx(p->rtk);
 	apple_rtkit_flush_rx(p->rtk);
+	err = READ_ONCE(p->error);
+	if (err || !apple_rtkit_is_running(p->rtk)) {
+		apple_rtkit_resume_rx(p->rtk);
+		dev_err(dev,
+			"refusing firmware suspend: PMP failed during RX flush (error=%d, running=%d)\n",
+			err, apple_rtkit_is_running(p->rtk));
+		return -EIO;
+	}
 	p->rx_held = true;
 	apple_sleep_coproc_set_ready(dev, true);
 
@@ -628,6 +659,7 @@ static int t8103_pmp_resume_early(struct device *dev)
 	}
 
 	if (!pm_resume_via_firmware() || !p->sram_saved) {
+		WRITE_ONCE(p->error, -EPROTO);
 		p->sram_saved = false;
 		p->rx_held = false;
 		apple_rtkit_resume_rx(p->rtk);
@@ -637,6 +669,7 @@ static int t8103_pmp_resume_early(struct device *dev)
 	ret = t8103_pmp_sram_restore(p);
 	p->sram_saved = false;
 	if (ret) {
+		WRITE_ONCE(p->error, ret);
 		p->rx_held = false;
 		apple_rtkit_resume_rx(p->rtk);
 		dev_err(dev, "failed to restore PMS SRAM across wake: %d\n", ret);
@@ -646,15 +679,20 @@ static int t8103_pmp_resume_early(struct device *dev)
 	p->rx_held = false;
 	ret = apple_rtkit_sleep_return(p->rtk, p->asc + ASC_CPU_CONTROL);
 	if (ret) {
+		WRITE_ONCE(p->error, ret);
 		dev_err(dev, "RTKit warm sleep return failed: %d\n", ret);
 		return ret;
 	}
 
 	ret = t8103_pmp_awake_queries(p);
-	if (ret)
+	if (ret) {
+		WRITE_ONCE(p->error, ret);
 		dev_err(dev, "post-wake PMP health query failed: %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	WRITE_ONCE(p->error, 0);
+	return 0;
 }
 
 static const struct dev_pm_ops t8103_pmp_pm_ops = {
